@@ -144,3 +144,40 @@ Direct measurement on a 270 MiB scratch file (`12 × 22.5 MiB` exact `PrefixRing
    - Add unit tests in `ctest` + live GPU E2E restore benchmark (100K–400K cold-after-restart vs PHOTON/Exact).
 2. **Evaluate Phase 2 feasibility on real Qwen4 decode traces:**
    - Instrument `qsa_paged_int8.cu` to measure Top-512 block overlap across consecutive decode steps and across layers (`l-1`, `l-2`, `l-3`) on 100K+ prompts to quantify working-set size, global exact-LRU hit rate, and whether a tiny 13.1M-param distilled lookahead QSA indexer is worth building.
+
+---
+
+## 7. Revised 3-Tier Architecture for Nefon (`VRAM Global LRU` <-> `Unified DRAM` <-> `Compressed SSD Archive`)
+
+Adapting MFlashKV's core ideas to **Qwen4-35B-A3B on a workstation with abundant Host DRAM (247 GiB on SV41) + NVMe SSD** gives **better latency than raw SSD offloading, zero model retraining, zero kernel modules, and massive multi-session capacity**:
+
+### Tier 1 — GPU VRAM (Hot Working Set + Full Index + Pinned Sink/Local)
+- **Full `idx_pool` always resident in VRAM** (`640 B/tok` across all 10 QSA layers -> only **62.5 MiB** at 100K tokens, **610 MiB** at 1M tokens). Top-512 block scoring NEVER touches PCIe.
+- **Pinned Sink + Local Tail blocks** (e.g. first 512 + last 2,048 tokens) stay pinned in VRAM.
+- **Global Exact-LRU VRAM Block Cache** (MFlashKV Section 6.1, unit = 1 QSA 4-token block = `4,352 B` = K_int8 + V_int8 + scales):
+  - Shared across all 10 QSA layers (eliminates per-layer miss valleys).
+  - Seeded on prefill completion by **Prefill Tail Warm-Up** (union of Top-512 blocks from the last `min(L_ext, 512)` prompt tokens -> step-1 hit rate jumps from `0% -> ~84–90%`).
+  - On a decode miss (~25–50 blocks/layer = `108–216 KiB`), GPU warp-coalesced zero-copy gather pulls directly from Tier-2 Pinned DRAM into the reserved VRAM LRU slot inside the **same CUDA Graph** (`~12–20 µs/layer × 10 QSA layers ≈ 0.15–0.20 ms/step`, ~2–3% of a 6.5 ms decode step, **0% recall loss, zero model retraining**!).
+
+### Tier 2 — Host DRAM (Pinned 2MB HugePages — Dual Role)
+1. **Active Session Cold KV Backing (MFlashKV's SSD tier replaced by DRAM):**
+   - Stores 100% of full-history INT8 KV + scales (`10.625 KiB/tok` -> **1M tokens = 10.1 GiB DRAM**, **4M tokens = 40.5 GiB DRAM**).
+   - Serves VRAM LRU misses over PCIe Gen4 x16 (`~22–26 GB/s`, `~2–5 µs` latency) — **4x faster bandwidth and 15x lower latency than single-drive NVMe**.
+2. **Warm Multi-Session Pool (replaces/extends `PrefixRingCache`):**
+   - Holds multiple paused/recent conversations directly in DRAM slabs (e.g., 64 GiB DRAM holds **~54 full 100K-token sessions**).
+   - **Instant session switching (~10–25 ms!):** Because full historical KV stays in Tier-2 DRAM and only the working set lives in VRAM, switching back to a paused 100K-token conversation only needs to load **~200 MiB into VRAM** (`60 MiB` GDN state + `62.5 MiB` `idx_pool` + `~80 MiB` warm-up blocks = **`~9 ms` over PCIe Gen4** instead of `1.18 GiB`!).
+
+### Tier 3 — NVMe SSD (Compressed Cold Conversation Archive)
+- When a conversation ages out of Tier-2 DRAM (LRU eviction or idle timeout / graceful shutdown), background CPU threads **compress** its 2,048-token chunks + GDN state and flush them asynchronously (`O_DIRECT`, `5.70 GB/s` raw) to a BLAKE3-128 content-addressed NVMe archive.
+- **Compression note (to benchmark on real Qwen4 KV tensors):**
+  - Quantized INT8 KV has high entropy (~1.05x–1.25x with lossless LZ4/Zstd), whereas FP32 GDN state + FP16 scales/indexer compress ~1.3x–1.8x with byte-shuffle + Zstd/LZ4.
+  - Optional cold-archive **INT4 bit-packing** for archived K/V guarantees a deterministic **2.0x** SSD footprint reduction at >20 GB/s CPU SIMD speed (zero external libs), worth ablating against lossless compression on recall tests.
+- Resuming an archived 100K-token conversation from SSD loads into Tier-2 DRAM in **`~170–300 ms`** (`7.14 GB/s` measured raw NVMe read), then activates in VRAM in **`~10 ms`** — **~20x–100x faster** than cold prefill and fully persistent across server restarts!
+
+### Build Order (Incremental, Testable Milestones on `exp/ssd-kv-mflashkv`)
+1. **Milestone A — Measure Real Qwen4 Working Set & Compressibility (1 quick probe):**
+   - Log Top-512 block reuse / working-set size across decode steps on 100K+ prompts AND measure real Zstd/LZ4/INT4 compression ratios on live Qwen4 KV + GDN tensors.
+2. **Milestone B — Tier-1 VRAM Global Exact-LRU Cache + Tier-2 Pinned DRAM Backing:**
+   - Keep `idx_pool` 100% in VRAM; add GPU Exact-LRU block cache + Prefill Tail Warm-Up + zero-copy PCIe miss fill inside CUDA Graphs; support fast multi-session switching (~10–20 ms) + `--session-resume` compatibility with Tier-2!
+3. **Milestone C — Tier-3 Compressed NVMe Cold Archive:**
+   - Async LRU spill from Tier-2 DRAM -> compressed BLAKE3-128 NVMe slab (`O_DIRECT`), persistent across restarts, with unit tests (`ctest`) + live 100K–500K multi-session benchmark.
