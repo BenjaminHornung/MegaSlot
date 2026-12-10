@@ -138,6 +138,11 @@ include(CTest)
 set(NEFON_TEST_MODEL_DIR "" CACHE PATH
     "Qwen4-35B-A3B EXL3 model directory; when set, model-backed tests are registered in ctest")
 if(BUILD_TESTING)
+    if(NEFON_USE_HIP)
+        set_source_files_properties(
+            tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
+            PROPERTIES LANGUAGE HIP)
+    endif()
     # Streaming UTF-8 decoder (CPU).
     add_executable(test_utf8_stream tests/test_utf8_stream.cpp)
     target_link_libraries(test_utf8_stream PRIVATE nefon_core)
