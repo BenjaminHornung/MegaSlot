@@ -357,6 +357,123 @@ private:
     int tool_count_ = 0;
 };
 
+void convert_anthropic_request(
+    const nlohmann::json& body,
+    nlohmann::json& oai_msgs,
+    nlohmann::json& oai_tools,
+    bool& disable_thinking,
+    int& req_think_budget,
+    std::string& effort)
+{
+    oai_msgs = nlohmann::json::array();
+    if (body.contains("system")) {
+        std::string sys_text;
+        if (body["system"].is_string()) {
+            sys_text = body["system"].get<std::string>();
+        } else if (body["system"].is_array()) {
+            for (const auto& blk : body["system"]) {
+                if (blk.is_object() && blk.value("type", "") == "text") {
+                    if (!sys_text.empty()) sys_text += "\n";
+                    sys_text += blk.value("text", "");
+                }
+            }
+        }
+        if (!sys_text.empty()) {
+            oai_msgs.push_back({{"role", "system"}, {"content", sys_text}});
+        }
+    }
+
+    if (body.contains("messages") && body["messages"].is_array()) {
+        for (const auto& m : body["messages"]) {
+            const std::string role = m.value("role", "user");
+            if (!m.contains("content") || m["content"].is_string()) {
+                oai_msgs.push_back({{"role", role}, {"content", m.value("content", "")}});
+                continue;
+            }
+            if (!m["content"].is_array()) continue;
+
+            std::string text_acc;
+            std::string think_acc;
+            nlohmann::json tool_calls = nlohmann::json::array();
+            std::vector<nlohmann::json> tool_results;
+
+            for (const auto& blk : m["content"]) {
+                if (!blk.is_object()) continue;
+                const std::string btype = blk.value("type", "");
+                if (btype == "text") {
+                    text_acc += blk.value("text", "");
+                } else if (btype == "thinking") {
+                    think_acc += blk.value("thinking", "");
+                } else if (btype == "tool_use") {
+                    const std::string tid = blk.value("id", "call_inkling2");
+                    const std::string tname = blk.value("name", "");
+                    const std::string targs = blk.contains("input") ? blk["input"].dump() : "{}";
+                    tool_calls.push_back({
+                        {"id", tid},
+                        {"type", "function"},
+                        {"function", {{"name", tname}, {"arguments", targs}}}
+                    });
+                } else if (btype == "tool_result") {
+                    std::string out_str;
+                    if (blk.contains("content")) {
+                        if (blk["content"].is_string()) {
+                            out_str = blk["content"].get<std::string>();
+                        } else if (blk["content"].is_array()) {
+                            for (const auto& sub : blk["content"]) {
+                                if (sub.is_object() && sub.value("type", "") == "text") {
+                                    if (!out_str.empty()) out_str += "\n";
+                                    out_str += sub.value("text", "");
+                                }
+                            }
+                        } else {
+                            out_str = blk["content"].dump();
+                        }
+                    }
+                    tool_results.push_back({
+                        {"role", "tool"},
+                        {"tool_call_id", blk.value("tool_use_id", "")},
+                        {"content", out_str}
+                    });
+                }
+            }
+
+            for (auto& tr : tool_results) oai_msgs.push_back(std::move(tr));
+            if (!text_acc.empty() || !think_acc.empty() || !tool_calls.empty()) {
+                nlohmann::json om = {{"role", role}, {"content", text_acc}};
+                if (!think_acc.empty()) om["reasoning_content"] = think_acc;
+                if (!tool_calls.empty()) om["tool_calls"] = std::move(tool_calls);
+                oai_msgs.push_back(std::move(om));
+            }
+        }
+    }
+
+    oai_tools = nlohmann::json();
+    if (body.contains("tools") && body["tools"].is_array() && !body["tools"].empty()) {
+        oai_tools = nlohmann::json::array();
+        for (const auto& t : body["tools"]) {
+            if (!t.is_object()) continue;
+            nlohmann::json fn = {
+                {"name", t.value("name", "")},
+                {"description", t.value("description", "")},
+                {"parameters", t.contains("input_schema") ? t["input_schema"] : nlohmann::json::object()}
+            };
+            oai_tools.push_back({{"type", "function"}, {"function", std::move(fn)}});
+        }
+    }
+
+    disable_thinking = false;
+    req_think_budget = -1;
+    if (body.contains("thinking") && body["thinking"].is_object()) {
+        const std::string ttype = body["thinking"].value("type", "enabled");
+        if (ttype == "disabled") {
+            disable_thinking = true;
+        } else if (body["thinking"].contains("budget_tokens") && body["thinking"]["budget_tokens"].is_number_integer()) {
+            req_think_budget = body["thinking"]["budget_tokens"].get<int>();
+        }
+    }
+    effort = body.value("reasoning_effort", disable_thinking ? "none" : "high");
+}
+
 } // namespace
 
 Inkling2HttpServer::Inkling2HttpServer(
@@ -950,7 +1067,30 @@ void Inkling2HttpServer::run() {
             });
     });
 
-    // Anthropic Messages API (/v1/messages) — supports streaming & non-streaming, thinking, and tools
+    // Anthropic Messages API (/v1/messages/count_tokens & /v1/messages)
+    svr.Post("/v1/messages/count_tokens", [this](const httplib::Request& req, httplib::Response& res) {
+        try {
+            const nlohmann::json body = nlohmann::json::parse(req.body);
+            nlohmann::json oai_msgs, oai_tools;
+            bool disable_thinking = false;
+            int req_think_budget = -1;
+            std::string effort;
+            convert_anthropic_request(body, oai_msgs, oai_tools, disable_thinking, req_think_budget, effort);
+            std::string prompt = format_inkling2_chat_prompt(oai_msgs, oai_tools, effort);
+            if (disable_thinking) {
+                prompt += "<|message_model|><|content_text|>";
+            }
+            const auto prompt_ids = tok_.encode(prompt, true);
+            res.set_content(nlohmann::json({{"input_tokens", prompt_ids.size()}}).dump(), "application/json");
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(nlohmann::json({
+                {"type", "error"},
+                {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}
+            }).dump(), "application/json");
+        }
+    });
+
     svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
         nlohmann::json body;
         try {
@@ -961,114 +1101,11 @@ void Inkling2HttpServer::run() {
             return;
         }
 
-        // Convert Anthropic system + messages + tools -> OpenAI-style JSON for format_inkling2_chat_prompt
-        nlohmann::json oai_msgs = nlohmann::json::array();
-        if (body.contains("system")) {
-            std::string sys_text;
-            if (body["system"].is_string()) {
-                sys_text = body["system"].get<std::string>();
-            } else if (body["system"].is_array()) {
-                for (const auto& blk : body["system"]) {
-                    if (blk.is_object() && blk.value("type", "") == "text") {
-                        if (!sys_text.empty()) sys_text += "\n";
-                        sys_text += blk.value("text", "");
-                    }
-                }
-            }
-            if (!sys_text.empty()) {
-                oai_msgs.push_back({{"role", "system"}, {"content", sys_text}});
-            }
-        }
-
-        if (body.contains("messages") && body["messages"].is_array()) {
-            for (const auto& m : body["messages"]) {
-                const std::string role = m.value("role", "user");
-                if (!m.contains("content") || m["content"].is_string()) {
-                    oai_msgs.push_back({{"role", role}, {"content", m.value("content", "")}});
-                    continue;
-                }
-                if (!m["content"].is_array()) continue;
-
-                std::string text_acc;
-                std::string think_acc;
-                nlohmann::json tool_calls = nlohmann::json::array();
-                std::vector<nlohmann::json> tool_results;
-
-                for (const auto& blk : m["content"]) {
-                    if (!blk.is_object()) continue;
-                    const std::string btype = blk.value("type", "");
-                    if (btype == "text") {
-                        text_acc += blk.value("text", "");
-                    } else if (btype == "thinking") {
-                        think_acc += blk.value("thinking", "");
-                    } else if (btype == "tool_use") {
-                        const std::string tid = blk.value("id", "call_inkling2");
-                        const std::string tname = blk.value("name", "");
-                        const std::string targs = blk.contains("input") ? blk["input"].dump() : "{}";
-                        tool_calls.push_back({
-                            {"id", tid},
-                            {"type", "function"},
-                            {"function", {{"name", tname}, {"arguments", targs}}}
-                        });
-                    } else if (btype == "tool_result") {
-                        std::string out_str;
-                        if (blk.contains("content")) {
-                            if (blk["content"].is_string()) {
-                                out_str = blk["content"].get<std::string>();
-                            } else if (blk["content"].is_array()) {
-                                for (const auto& sub : blk["content"]) {
-                                    if (sub.is_object() && sub.value("type", "") == "text") {
-                                        if (!out_str.empty()) out_str += "\n";
-                                        out_str += sub.value("text", "");
-                                    }
-                                }
-                            } else {
-                                out_str = blk["content"].dump();
-                            }
-                        }
-                        tool_results.push_back({
-                            {"role", "tool"},
-                            {"tool_call_id", blk.value("tool_use_id", "")},
-                            {"content", out_str}
-                        });
-                    }
-                }
-
-                for (auto& tr : tool_results) oai_msgs.push_back(std::move(tr));
-                if (!text_acc.empty() || !think_acc.empty() || !tool_calls.empty()) {
-                    nlohmann::json om = {{"role", role}, {"content", text_acc}};
-                    if (!think_acc.empty()) om["reasoning_content"] = think_acc;
-                    if (!tool_calls.empty()) om["tool_calls"] = std::move(tool_calls);
-                    oai_msgs.push_back(std::move(om));
-                }
-            }
-        }
-
-        nlohmann::json oai_tools = nlohmann::json();
-        if (body.contains("tools") && body["tools"].is_array() && !body["tools"].empty()) {
-            oai_tools = nlohmann::json::array();
-            for (const auto& t : body["tools"]) {
-                if (!t.is_object()) continue;
-                nlohmann::json fn = {
-                    {"name", t.value("name", "")},
-                    {"description", t.value("description", "")},
-                    {"parameters", t.contains("input_schema") ? t["input_schema"] : nlohmann::json::object()}
-                };
-                oai_tools.push_back({{"type", "function"}, {"function", std::move(fn)}});
-            }
-        }
-
+        nlohmann::json oai_msgs, oai_tools;
         bool disable_thinking = false;
         int req_think_budget = -1;
-        if (body.contains("thinking") && body["thinking"].is_object()) {
-            const std::string ttype = body["thinking"].value("type", "enabled");
-            if (ttype == "disabled") {
-                disable_thinking = true;
-            } else if (body["thinking"].contains("budget_tokens") && body["thinking"]["budget_tokens"].is_number_integer()) {
-                req_think_budget = body["thinking"]["budget_tokens"].get<int>();
-            }
-        }
-        std::string effort = body.value("reasoning_effort", disable_thinking ? "none" : "high");
+        std::string effort;
+        convert_anthropic_request(body, oai_msgs, oai_tools, disable_thinking, req_think_budget, effort);
 
         Inkling2GenParams params;
         params.temperature = body.value("temperature", 0.0f);
