@@ -69,6 +69,7 @@ set(NEFON_GPU_SOURCES
     csrc/spec_decode/mtp_drafter.cu
     csrc/spec_decode/dfly2_graph_runner.cu
     csrc/inkling2/inkling2_primitives.cu
+    csrc/inkling2/inkling2_moe.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -212,6 +213,7 @@ if(BUILD_TESTING)
     if(NEFON_USE_HIP)
         set_source_files_properties(tests/test_nvfp4_mxfp8.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_inkling2_primitives.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_inkling2_moe.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_nvfp4_mxfp8 tests/test_nvfp4_mxfp8.cu)
     target_link_libraries(test_nvfp4_mxfp8 PRIVATE nefon_core)
@@ -222,6 +224,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_inkling2_primitives PRIVATE nefon_core)
     add_test(NAME inkling2_primitives COMMAND test_inkling2_primitives)
     set_tests_properties(inkling2_primitives PROPERTIES LABELS "gpu")
+
+    add_executable(test_inkling2_moe tests/test_inkling2_moe.cu)
+    target_link_libraries(test_inkling2_moe PRIVATE nefon_core)
+    add_test(NAME inkling2_moe COMMAND test_inkling2_moe)
+    set_tests_properties(inkling2_moe PROPERTIES LABELS "gpu")
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

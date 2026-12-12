@@ -1,0 +1,71 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace hf {
+namespace inkling2 {
+
+// NVFP4 MoE layer descriptors (layers 0..19, weight_block_shape = [1, 16]).
+struct Nvfp4ExpertsView {
+    const uint8_t* w13_weight;          // [E, 2*inter, H/2] packed E2M1
+    const uint8_t* w13_scale;           // [E, 2*inter, H/16] E4M3FN
+    const float*   w13_amax;            // [E] or [1] FP32
+    float          w13_outer_denom;     // scalar FP32 (e.g. 2688.0)
+    bool           w13_amax_per_expert; // true if w13_amax has E elements, false if scalar
+
+    const uint8_t* w2_weight;           // [E, H, inter/2] packed E2M1
+    const uint8_t* w2_scale;            // [E, H, inter/16] E4M3FN
+    const float*   w2_amax;             // [E] or [1] FP32
+    float          w2_outer_denom;      // scalar FP32
+    bool           w2_amax_per_expert;
+};
+
+// MXFP8 MoE layer descriptors (layers 20..23, weight_block_shape = [32, 32]).
+struct Mxfp8ExpertsView {
+    const uint8_t* w13_weight;          // [E, 2*inter, H] E4M3FN
+    const uint8_t* w13_scale;           // [E, (2*inter)/32, H/32] UE8M0
+
+    const uint8_t* w2_weight;           // [E, H, inter] E4M3FN
+    const uint8_t* w2_scale;            // [E, H/32, inter/32] UE8M0
+};
+
+// Execute full Sparse MoE forward (w13 + softcapped SwiGLU -> inter_buf -> w2 weighted sum):
+//   x:           [T, H] BF16
+//   top_k_idx:   [T, top_k] int32
+//   top_k_w:     [T, top_k] FP32
+//   inter_buf:   [T, top_k, inter] BF16 scratch
+//   out:         [T, H] BF16
+void launch_moe_nvfp4_bf16(
+    const __nv_bfloat16* x,
+    const int32_t* top_k_idx,
+    const float* top_k_w,
+    const Nvfp4ExpertsView& experts,
+    __nv_bfloat16* inter_buf,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    int inter_size,
+    int top_k,
+    float gate_softcap,
+    float up_softcap,
+    cudaStream_t stream);
+
+void launch_moe_mxfp8_bf16(
+    const __nv_bfloat16* x,
+    const int32_t* top_k_idx,
+    const float* top_k_w,
+    const Mxfp8ExpertsView& experts,
+    __nv_bfloat16* inter_buf,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    int inter_size,
+    int top_k,
+    float gate_softcap,
+    float up_softcap,
+    cudaStream_t stream);
+
+} // namespace inkling2
+} // namespace hf
