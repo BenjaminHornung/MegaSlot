@@ -2,6 +2,7 @@
 
 #include "http_server.hpp"
 #include "inkling2_chat.hpp"
+#include "inkling2_dflash2.cuh"
 #include "inkling2_dspark.cuh"
 #include "inkling2_engine.hpp"
 #include <atomic>
@@ -16,7 +17,9 @@ public:
     Inkling2HttpServer(Inkling2Engine& engine,
                        const Inkling2Tokenizer& tokenizer,
                        const ServerConfig& cfg,
-                       DSparkDrafter* dspark = nullptr);
+                       DSparkDrafter* dspark = nullptr,
+                       DFlash2Drafter* dflash2 = nullptr,
+                       bool is_igpu = false);
 
     void run();
     void stop();
@@ -34,6 +37,8 @@ private:
     const Inkling2Tokenizer& tok_;
     ServerConfig cfg_;
     DSparkDrafter* dspark_ = nullptr;
+    DFlash2Drafter* dflash2_ = nullptr;
+    bool is_igpu_ = false;
     std::mutex gen_mtx_;
     std::atomic<uint64_t> req_count_{0};
     void* svr_ptr_ = nullptr;

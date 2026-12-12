@@ -55,14 +55,40 @@ int draft_ngram_tokens(
     return 0;
 }
 
+// Choose adaptive draft length n_draft in {0, 2..max_d} maximizing E[tokens] / verify_cost(1 + n_draft).
+int choose_adaptive_draft_len(const float conf[7], int max_d, bool is_igpu) {
+    if (max_d < 2) return 0;
+    const int limit = std::min(7, max_d);
+    const float slope = is_igpu ? 0.28f : 0.08f;
+    float best_rate = 1.0f; // T=1 baseline (1.0 token / 1.0 cost)
+    int best_n = 0;
+    float cum_p = 1.0f;
+    float exp_tok = 1.0f;
+    for (int d = 0; d < limit; ++d) {
+        cum_p *= std::max(0.0f, std::min(1.0f, conf[d]));
+        exp_tok += cum_p;
+        if (d + 1 >= 2) {
+            const float cost = 1.0f + slope * float(d + 1);
+            const float rate = exp_tok / cost;
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_n = d + 1;
+            }
+        }
+    }
+    return best_n;
+}
+
 } // namespace
 
 Inkling2HttpServer::Inkling2HttpServer(
     Inkling2Engine& engine,
     const Inkling2Tokenizer& tokenizer,
     const ServerConfig& cfg,
-    DSparkDrafter* dspark)
-    : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark) {}
+    DSparkDrafter* dspark,
+    DFlash2Drafter* dflash2,
+    bool is_igpu)
+    : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark), dflash2_(dflash2), is_igpu_(is_igpu) {}
 
 void Inkling2HttpServer::stop() {
     if (svr_ptr_) {
@@ -183,6 +209,7 @@ void Inkling2HttpServer::run() {
             const auto t0 = std::chrono::steady_clock::now();
             engine_.reset_cache();
             if (dspark_) dspark_->reset();
+            if (dflash2_) dflash2_->reset();
             const int V = engine_.vocab_size();
             std::vector<float> logits(V);
             engine_.forward(prompt_ids.data(), int(prompt_ids.size()), logits.data());
@@ -194,8 +221,9 @@ void Inkling2HttpServer::run() {
             history.reserve(prompt_ids.size() + size_t(max_tokens));
             std::string finish_reason = "length";
 
-            const bool has_dspark = (dspark_ != nullptr && dspark_->is_ready());
-            const bool use_spec = (has_dspark || cfg_.ngram_draft) && (temperature <= 1e-5f);
+            const bool has_dflash2 = (dflash2_ != nullptr && dflash2_->is_ready());
+            const bool has_dspark  = (dspark_ != nullptr && dspark_->is_ready());
+            const bool use_spec = (has_dflash2 || has_dspark || cfg_.ngram_draft) && (temperature <= 1e-5f);
             std::vector<float> verify_logits;
             if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
             int spec_steps = 0, spec_accepted_total = 0;
@@ -214,7 +242,18 @@ void Inkling2HttpServer::run() {
                 int n_draft = 0;
                 if (use_spec) {
                     int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - int(gen_ids.size()));
-                    if (has_dspark && max_d >= 2) {
+                    if (has_dflash2 && max_d >= 2) {
+                        int32_t d7[7];
+                        float c7[7];
+                        int nd = dflash2_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
+                        int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_);
+                        if (adapt >= 2) {
+                            n_draft = adapt;
+                            for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                        } else if (cfg_.ngram_draft) {
+                            n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                        }
+                    } else if (has_dspark && max_d >= 2) {
                         int32_t d7[7];
                         int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7);
                         n_draft = std::min(nd, max_d);
@@ -312,6 +351,7 @@ void Inkling2HttpServer::run() {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
                 engine_.reset_cache();
             if (dspark_) dspark_->reset();
+            if (dflash2_) dflash2_->reset();
                 const int V = engine_.vocab_size();
                 std::vector<float> logits(V);
                 engine_.forward(prompt_ids.data(), int(prompt_ids.size()), logits.data());
@@ -335,8 +375,9 @@ void Inkling2HttpServer::run() {
 
                 std::vector<int32_t> history = prompt_ids;
                 history.reserve(prompt_ids.size() + size_t(max_tokens));
-                const bool has_dspark = (dspark_ != nullptr && dspark_->is_ready());
-                const bool use_spec = (has_dspark || cfg_.ngram_draft) && (temperature <= 1e-5f);
+                const bool has_dflash2 = (dflash2_ != nullptr && dflash2_->is_ready());
+                const bool has_dspark  = (dspark_ != nullptr && dspark_->is_ready());
+                const bool use_spec = (has_dflash2 || has_dspark || cfg_.ngram_draft) && (temperature <= 1e-5f);
                 std::vector<float> verify_logits;
                 if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
 
@@ -357,7 +398,18 @@ void Inkling2HttpServer::run() {
                     int n_draft = 0;
                     if (use_spec) {
                         int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - emitted);
-                        if (has_dspark && max_d >= 2) {
+                        if (has_dflash2 && max_d >= 2) {
+                            int32_t d7[7];
+                            float c7[7];
+                            int nd = dflash2_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
+                            int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_);
+                            if (adapt >= 2) {
+                                n_draft = adapt;
+                                for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                            } else if (cfg_.ngram_draft) {
+                                n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                            }
+                        } else if (has_dspark && max_d >= 2) {
                             int32_t d7[7];
                             int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7);
                             n_draft = std::min(nd, max_d);

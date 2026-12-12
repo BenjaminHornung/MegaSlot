@@ -4,6 +4,7 @@
 #include "serve_cli.hpp"
 #include "inkling2_config.hpp"
 #include "inkling2_chat.hpp"
+#include "inkling2_dflash2.cuh"
 #include "inkling2_dspark.cuh"
 #include "inkling2_engine.hpp"
 #include "inkling2_http_server.hpp"
@@ -73,29 +74,43 @@ int main(int argc, char** argv) {
             engine.init(opt.model_dir, iopt);
 
             inkling2::DSparkDrafter dspark;
+            inkling2::DFlash2Drafter dflash2;
             inkling2::DSparkDrafter* dspark_ptr = nullptr;
+            inkling2::DFlash2Drafter* dflash2_ptr = nullptr;
+            cudaDeviceProp prop{};
+            (void)cudaGetDeviceProperties(&prop, iopt.device_id);
+            const bool is_igpu = (prop.integrated != 0);
             {
-                cudaDeviceProp prop{};
-                (void)cudaGetDeviceProperties(&prop, iopt.device_id);
-                const bool force_on  = (std::getenv("NEFON_DSPARK") != nullptr);
-                const bool force_off = (std::getenv("NEFON_NO_DSPARK") != nullptr);
-                // Auto-enable Block-8 DSpark on discrete GPUs; on bandwidth-bound iGPUs, opt-in via NEFON_DSPARK=1.
-                const bool want_dspark = force_on || (!force_off && prop.integrated == 0);
-                const std::string dspark_path = tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf";
-                if (want_dspark && std::filesystem::exists(dspark_path)) {
-                    dspark.init(dspark_path, engine, iopt.max_seq_len);
+                const std::string df2_path = tok_dir + "/dflash2.safetensors";
+                const bool want_df2 = (std::getenv("NEFON_NO_DFLASH2") == nullptr) &&
+                                      (std::getenv("NEFON_DSPARK") == nullptr);
+                if (want_df2 && std::filesystem::exists(df2_path)) {
+                    dflash2.init(df2_path, engine);
                     engine.enable_tap_capture(true);
-                    engine.set_tap_callback([&dspark](float* const taps[4], int p0, int M) {
-                        dspark.ingest_taps(taps, p0, M);
+                    engine.set_tap_callback([&dflash2](float* const taps[4], int p0, int M) {
+                        dflash2.ingest_taps(taps, p0, M);
                     });
-                    dspark_ptr = &dspark;
+                    dflash2_ptr = &dflash2;
+                } else {
+                    const bool force_on  = (std::getenv("NEFON_DSPARK") != nullptr);
+                    const bool force_off = (std::getenv("NEFON_NO_DSPARK") != nullptr);
+                    const bool want_dspark = force_on || (!force_off && !is_igpu);
+                    const std::string dspark_path = tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf";
+                    if (want_dspark && std::filesystem::exists(dspark_path)) {
+                        dspark.init(dspark_path, engine, iopt.max_seq_len);
+                        engine.enable_tap_capture(true);
+                        engine.set_tap_callback([&dspark](float* const taps[4], int p0, int M) {
+                            dspark.ingest_taps(taps, p0, M);
+                        });
+                        dspark_ptr = &dspark;
+                    }
                 }
             }
 
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "inkling-2-mini";
             }
-            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr);
+            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu);
             g_inkling2_server = &server;
             std::signal(SIGPIPE, SIG_IGN);
             std::signal(SIGINT, on_signal);
