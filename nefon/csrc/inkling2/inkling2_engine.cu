@@ -292,6 +292,10 @@ void Inkling2Engine::apply_message_gate(
         launch_message_gate_fused_m1(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_out, H, R, stream_);
         return;
     }
+    if (num_tokens <= 8 && (R & 3) == 0 && R <= 256) {
+        launch_message_gate_fused_batch(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_out, num_tokens, H, R, stream_);
+        return;
+    }
     gemm_f32(d_mg_z_, gw.forget_weight, d_mg_forget_, num_tokens, H, R);
     gemm_f32(d_mg_z_, gw.gain_weight, d_mg_gain_, num_tokens, H, R);
     launch_message_gate_apply(d_h, d_m, d_mg_forget_, d_mg_gain_, d_out, num_tokens, H, stream_);

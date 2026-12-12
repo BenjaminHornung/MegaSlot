@@ -171,6 +171,19 @@ void launch_gemm_small_m_bf16_to_f32(
     int M, int N, int K,
     cudaStream_t stream);
 
+// Fused batched MessageGate second stage for small num_tokens <= 8 (R multiple of 4):
+void launch_message_gate_fused_batch(
+    const float* z,                   // [T, R]
+    const float* forget_w,            // [H, R]
+    const float* gain_w,              // [H, R]
+    const float* h,                   // [T, H]
+    const float* m,                   // [T, H]
+    float* out,                       // [T, H]
+    int num_tokens,
+    int hidden_size,
+    int gate_rank,
+    cudaStream_t stream);
+
 void launch_gemv_f32_to_f32(
     const float* x,
     const float* W,

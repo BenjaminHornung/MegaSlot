@@ -851,6 +851,282 @@ __global__ void inkling2_attention_d128_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+using fa_bf16x16_t = short __attribute__((ext_vector_type(16)));
+using fa_f32x8_t   = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ fa_bf16x16_t fa_ld_bf16x16(const __nv_bfloat16* p) {
+    fa_bf16x16_t v;
+    const short* sp = reinterpret_cast<const short*>(p);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = sp[i];
+    return v;
+}
+
+__device__ __forceinline__ fa_f32x8_t fa_wmma_16x16x16(
+    fa_bf16x16_t a, fa_bf16x16_t b, fa_f32x8_t c)
+{
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+
+// RDNA 3.5 Wave32 BF16 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, D=128)
+// Grid: (num_q_heads, (num_tokens + 63)/64), Block: 128 (4 warps x 16 Q rows)
+// Exact parity with inkling2_attention_d128_kernel (causal, SWA ring, rel_logits, attention sinks).
+__global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ rel_logits,
+    const __nv_bfloat16* __restrict__ sinks,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens,
+    int start_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int cache_slots,
+    int sliding_window)
+{
+    constexpr int D_STRIDE = 136; // 128 + 8 BF16 padding
+    constexpr int K_STRIDE = 72;  // 64 + 8 BF16 padding
+    union SharedKV {
+        __nv_bfloat16 k[64][D_STRIDE];
+        __nv_bfloat16 vt[128][K_STRIDE];
+    };
+    __shared__ SharedKV s_kv;
+    __shared__ __nv_bfloat16 s_p[64][K_STRIDE];
+
+    const int qh = blockIdx.x;
+    const int q_blk = blockIdx.y * 64;
+    if (q_blk >= num_tokens) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+
+    const int gqa = num_q_heads / num_kv_heads;
+    const int kvh = qh / gqa;
+    const int q_cnt = min(64, num_tokens - q_blk);
+
+    // 1. Stage Q[64][128] into s_kv.k (coalesced uint4 loads), then load q_frag[8] into registers
+    const int ld_r0 = tid >> 4; // 0..7 (8 passes -> 64 rows)
+    const int ld_d8 = tid & 15; // 0..15 (16 x 8 = 128 BF16s)
+#pragma unroll
+    for (int pass = 0; pass < 8; ++pass) {
+        const int r = pass * 8 + ld_r0;
+        const int t_idx = q_blk + min(r, q_cnt - 1);
+        const uint4* q8 = reinterpret_cast<const uint4*>(q + ((size_t)t_idx * num_q_heads + qh) * 128);
+        *reinterpret_cast<uint4*>(&s_kv.k[r][ld_d8 * 8]) = q8[ld_d8];
+    }
+    __syncthreads();
+
+    fa_bf16x16_t q_frag[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+        q_frag[d] = fa_ld_bf16x16(&s_kv.k[warp * 16 + l16][d * 16]);
+    }
+    __syncthreads();
+
+    // Per-Q-row online softmax state (l16 = local Q row in warp; hi=0/1 split K & D indices)
+    const int q_local = warp * 16 + l16;
+    const int q_tok = q_blk + q_local;
+    const bool q_valid = (q_tok < num_tokens);
+    const int pos_q = start_pos + q_tok;
+    const __nv_bfloat16* rel_row = q_valid
+        ? (rel_logits + ((size_t)q_tok * num_q_heads + qh) * rel_extent)
+        : nullptr;
+
+    float m_row = -FLT_MAX;
+    float l_row = 0.0f;
+    fa_f32x8_t o_acc[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) o_acc[d] = {0,0,0,0,0,0,0,0};
+
+    const int pos_q_first = start_pos + q_blk;
+    const int pos_q_last  = start_pos + q_blk + q_cnt - 1;
+    const int k_min = (sliding_window > 0 && pos_q_first >= sliding_window)
+        ? (pos_q_first - sliding_window + 1)
+        : 0;
+    const int k_max = pos_q_last;
+
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
+
+    for (int k0 = k_min; k0 <= k_max; k0 += 64) {
+        const int k_cnt = min(64, k_max - k0 + 1);
+
+        // 2. Coalesced load of K[64][128] into s_kv.k
+#pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+            const int r = pass * 8 + ld_r0;
+            const int pos_k = k0 + min(r, k_cnt - 1);
+            const int slot = (sliding_window > 0) ? (pos_k % cache_slots) : pos_k;
+            const uint4* k8 = reinterpret_cast<const uint4*>(
+                k_cache + ((size_t)slot * num_kv_heads + kvh) * 128);
+            *reinterpret_cast<uint4*>(&s_kv.k[r][ld_d8 * 8]) = k8[ld_d8];
+        }
+        __syncthreads();
+
+        // 3. S^T = K @ Q^T: 4 tiles of 16 keys -> s_acc[4] (l16 = Q row, 2*i+hi = K col)
+        fa_f32x8_t s_acc[4];
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) s_acc[kt] = {0,0,0,0,0,0,0,0};
+
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+#pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                const fa_bf16x16_t k_frag = fa_ld_bf16x16(&s_kv.k[kt * 16 + l16][d * 16]);
+                s_acc[kt] = fa_wmma_16x16x16(k_frag, q_frag[d], s_acc[kt]);
+            }
+        }
+        __syncthreads();
+
+        // 4. Online softmax + relative bias + causal/SWA mask (zero LDS reduction!)
+        float tile_max = -FLT_MAX;
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int k_off = kt * 16 + 2 * i + hi;
+                const int pos_k = k0 + k_off;
+                const int dist = pos_q - pos_k;
+                if (q_valid && k_off < k_cnt && pos_k <= pos_q &&
+                    (sliding_window <= 0 || dist < sliding_window)) {
+                    float sc = s_acc[kt][i] * INV_SQRT128;
+                    if (dist >= 0 && dist < rel_extent) {
+                        sc += bf16_to_f32(rel_row[dist]);
+                    }
+                    s_acc[kt][i] = sc;
+                    if (sc > tile_max) tile_max = sc;
+                } else {
+                    s_acc[kt][i] = -FLT_MAX;
+                }
+            }
+        }
+        // Exchange max across hi=0 and hi=1 for the same Q row (l16)
+        tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFFu, tile_max, 16));
+
+        const float m_new = fmaxf(m_row, tile_max);
+        const float alpha = (m_row == -FLT_MAX) ? 0.0f : expf(m_row - m_new);
+
+        float tile_sum = 0.0f;
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int k_off = kt * 16 + 2 * i + hi;
+                float p = (s_acc[kt][i] > -1e30f) ? expf(s_acc[kt][i] - m_new) : 0.0f;
+                tile_sum += p;
+                s_p[q_local][k_off] = f32_to_bf16(p);
+            }
+        }
+        tile_sum += __shfl_xor_sync(0xFFFFFFFFu, tile_sum, 16);
+
+        // Rescale running O_acc and l_row in registers
+        if (alpha != 1.0f) {
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o_acc[d][i] *= alpha;
+            }
+        }
+        l_row = l_row * alpha + tile_sum;
+        m_row = m_new;
+
+        // 5. Coalesced load of V[64][128] and transpose into s_kv.vt[128][64]
+#pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+            const int r = pass * 8 + ld_r0;
+            const int pos_k = k0 + min(r, k_cnt - 1);
+            const int slot = (sliding_window > 0) ? (pos_k % cache_slots) : pos_k;
+            const uint4* v8 = reinterpret_cast<const uint4*>(
+                v_cache + ((size_t)slot * num_kv_heads + kvh) * 128);
+            const uint4 vv = v8[ld_d8];
+            const __nv_bfloat16* vb = reinterpret_cast<const __nv_bfloat16*>(&vv);
+            const int d_base = ld_d8 * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s_kv.vt[d_base + j][r] = vb[j];
+            }
+        }
+        __syncthreads();
+
+        // 6. O^T += V^T @ P^T: l16 = Q row, 2*i+hi = D col!
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            const fa_bf16x16_t p_frag = fa_ld_bf16x16(&s_p[q_local][kt * 16]);
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                const fa_bf16x16_t v_frag = fa_ld_bf16x16(&s_kv.vt[d * 16 + l16][kt * 16]);
+                o_acc[d] = fa_wmma_16x16x16(v_frag, p_frag, o_acc[d]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 7. Apply attention sink + final normalization and store O[q_tok, qh, 0..127]
+    if (q_valid) {
+        const float sink_logit = bf16_to_f32(sinks[(size_t)q_tok * num_q_heads + qh]);
+        const float m_final = fmaxf(m_row, sink_logit);
+        const float o_sc = (m_row == -FLT_MAX) ? 0.0f : expf(m_row - m_final);
+        const float l_final = l_row * o_sc + expf(sink_logit - m_final);
+        const float inv_l = (l_final > 0.0f) ? (o_sc / l_final) : 0.0f;
+
+        __nv_bfloat16* o_ptr = out + ((size_t)q_tok * num_q_heads + qh) * 128;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                o_ptr[d * 16 + 2 * i + hi] = f32_to_bf16(o_acc[d][i] * inv_l);
+            }
+        }
+    }
+}
+#endif
+
+// Fused batched MessageGate second stage (R <= 64, R % 4 == 0):
+// Grid: ((H + 255)/256, T), Block: 256. Eliminates 2x F32 GEMM + 2x intermediate DRAM buffers!
+__global__ void __launch_bounds__(256) message_gate_fused_batch_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ forget_w,
+    const float* __restrict__ gain_w,
+    const float* __restrict__ h,
+    const float* __restrict__ m,
+    float* __restrict__ out,
+    int hidden_size,
+    int gate_rank)
+{
+    extern __shared__ float s_z[];
+    const int t = blockIdx.y;
+    const float* z_t = z + (size_t)t * gate_rank;
+    for (int i = threadIdx.x; i < gate_rank; i += blockDim.x) {
+        s_z[i] = z_t[i];
+    }
+    __syncthreads();
+
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= hidden_size) return;
+
+    const float4* z4  = reinterpret_cast<const float4*>(s_z);
+    const float4* fw4 = reinterpret_cast<const float4*>(forget_w + (size_t)row * gate_rank);
+    const float4* gw4 = reinterpret_cast<const float4*>(gain_w + (size_t)row * gate_rank);
+    const int r4 = gate_rank >> 2;
+
+    float f_acc = 0.0f;
+    float g_acc = 0.0f;
+    for (int i = 0; i < r4; ++i) {
+        const float4 zv = z4[i];
+        const float4 fv = fw4[i];
+        const float4 gv = gw4[i];
+        f_acc += zv.x * fv.x + zv.y * fv.y + zv.z * fv.z + zv.w * fv.w;
+        g_acc += zv.x * gv.x + zv.y * gv.y + zv.z * gv.z + zv.w * gv.w;
+    }
+    const size_t idx = (size_t)t * hidden_size + row;
+    out[idx] = (1.0f - tanhf(f_acc)) * h[idx] + tanhf(g_acc) * m[idx];
+}
+
 // Relative position logits: out[row, e] = sum_{r=0..d_rel-1} rel_st[row, r] * rel_proj[r, e]
 // Grid: ((rel_extent + 255) / 256, num_rows), Block: 256
 __global__ void rel_logits_bf16_kernel(
@@ -1085,6 +1361,24 @@ void launch_gemm_small_m_bf16_to_f32(
     gemm_small_m_bf16_vec8_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, B, C, M, N, K);
 }
 
+void launch_message_gate_fused_batch(
+    const float* z,
+    const float* forget_w,
+    const float* gain_w,
+    const float* h,
+    const float* m,
+    float* out,
+    int num_tokens,
+    int hidden_size,
+    int gate_rank,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || hidden_size <= 0 || gate_rank <= 0) return;
+    dim3 grid((hidden_size + 255) / 256, num_tokens);
+    message_gate_fused_batch_kernel<<<grid, 256, (size_t)gate_rank * sizeof(float), stream>>>(
+        z, forget_w, gain_w, h, m, out, hidden_size, gate_rank);
+}
+
 void launch_gemv_f32_to_f32(
     const float* x,
     const float* W,
@@ -1242,6 +1536,15 @@ void launch_inkling2_attention_bf16(
     const int32_t* d_pos)
 {
     if (num_tokens <= 0 || head_dim != 128) return;
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+    if (num_tokens >= 16 && d_pos == nullptr) {
+        dim3 grid(num_q_heads, (num_tokens + 63) / 64);
+        inkling2_flash_attn_wmma_d128_kernel<<<grid, 128, 0, stream>>>(
+            q, k_cache, v_cache, rel_logits, sinks, out,
+            num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window);
+        return;
+    }
+#endif
     dim3 grid(num_q_heads, num_tokens);
     inkling2_attention_d128_kernel<<<grid, 256, 0, stream>>>(
         q, k_cache, v_cache, rel_logits, sinks, out,
