@@ -62,6 +62,7 @@ public:
     const __nv_bfloat16* embed_norm() const { return weights_.embed_norm; }
     const __nv_bfloat16* unembed_weight() const { return weights_.unembed; }
     const Int8Matrix& unembed_i8() const { return weights_.unembed_i8; }
+    const Q4Matrix& unembed_q4() const { return weights_.unembed_q4; }
     float* const* tap_buffers() const { return d_taps_; }
 
     // Register a callback invoked after each chunk with (d_taps[4], start_pos, num_tokens).
@@ -118,10 +119,11 @@ private:
         __nv_bfloat16* C,       // [M, N] row-major
         int M, int N, int K);
 
-    void gemm_bf16_or_i8(
+    void gemm_bf16_or_quant(
         const __nv_bfloat16* A,
         const __nv_bfloat16* B_bf16,
         const Int8Matrix& B_i8,
+        const Q4Matrix& B_q4,
         __nv_bfloat16* C,
         int M, int N, int K);
 

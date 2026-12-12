@@ -22,6 +22,11 @@ struct Int8Matrix {
     float*  scale = nullptr; // [N] FP32 per-row scale
 };
 
+struct Q4Matrix {
+    uint8_t*       w     = nullptr; // [N, K/2] packed symmetric Q4_0 (nibble - 8 in [-7..+7])
+    __nv_bfloat16* scale = nullptr; // [N, K/32] BF16 per-32-element group scale
+};
+
 enum class ExpertFormat : uint8_t {
     NVFP4 = 0,
     MXFP8 = 1,
@@ -58,6 +63,11 @@ struct PhysicalLayerWeights {
     Int8Matrix wv_i8{};
     Int8Matrix wo_i8{};
     Int8Matrix gate_attn_i8{};
+    Q4Matrix   wq_q4{};
+    Q4Matrix   wk_q4{};
+    Q4Matrix   wv_q4{};
+    Q4Matrix   wo_q4{};
+    Q4Matrix   gate_attn_q4{};
     __nv_bfloat16* sink_proj      = nullptr; // [H_q, H]
     __nv_bfloat16* wr_du          = nullptr; // [H_q * d_rel, H]
     __nv_bfloat16* rel_proj       = nullptr; // [d_rel, rel_extent]
@@ -96,8 +106,9 @@ struct Inkling2Weights {
     __nv_bfloat16* embed_norm   = nullptr; // [H]
     float* final_res_query      = nullptr; // [H]
     __nv_bfloat16* final_norm   = nullptr; // [H]
-    __nv_bfloat16* unembed      = nullptr; // [unpadded_vocab_size, H] (nullable if unembed_i8 is used)
-    Int8Matrix     unembed_i8{};           // [unpadded_vocab_size, H] per-row INT8 (2x faster decode)
+    __nv_bfloat16* unembed      = nullptr; // [unpadded_vocab_size, H] (nullable if quantized)
+    Int8Matrix     unembed_i8{};           // [unpadded_vocab_size, H] per-row INT8
+    Q4Matrix       unembed_q4{};           // [unpadded_vocab_size, H] group-32 Q4_0 (3.55x faster decode)
 
     // Cross-pass message queries for loop layers [loop_num_layers, 4, H] FP32
     // Ordered as (q, k, v, mlp) per loop layer idx in [0..12).

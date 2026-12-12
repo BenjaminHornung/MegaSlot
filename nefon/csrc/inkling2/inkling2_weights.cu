@@ -438,8 +438,57 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
         return mat;
     };
 
+    // Host OpenMP group-32 symmetric BF16 -> Q4_0 quantizer (18 bytes per 32 elements = 0.5625 B/param).
+    auto gg_quantize_bf16_to_q4 = [&](const std::string& name, size_t rows, size_t cols) -> Q4Matrix {
+        const auto& ti = gg.get_tensor(name);
+        if (ti.type != uint32_t(GgmlType::BF16)) {
+            throw std::runtime_error("Inkling2Weights::load_gguf: expected BF16 for Q4 quant of " + name);
+        }
+        const uint16_t* src = static_cast<const uint16_t*>(gg.raw_ptr(name));
+        const size_t n_blk = cols / 32;
+        std::vector<uint8_t>  h_w(rows * (cols / 2));
+        std::vector<uint16_t> h_s(rows * n_blk);
+#pragma omp parallel for schedule(static)
+        for (size_t r = 0; r < rows; ++r) {
+            const uint16_t* row = src + r * cols;
+            uint8_t*  dst_w = h_w.data() + r * (cols / 2);
+            uint16_t* dst_s = h_s.data() + r * n_blk;
+            for (size_t b = 0; b < n_blk; ++b) {
+                const uint16_t* blk = row + b * 32;
+                float vals[32];
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    uint32_t u = uint32_t(blk[i]) << 16;
+                    std::memcpy(&vals[i], &u, 4);
+                    float av = std::fabs(vals[i]);
+                    if (av > amax) amax = av;
+                }
+                const float sc = (amax > 0.0f) ? (amax / 7.0f) : 1.0f;
+                const float inv = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+                dst_s[b] = f32_to_bf16_bits(sc);
+                uint8_t* out = dst_w + b * 16;
+                for (int i = 0; i < 16; ++i) {
+                    int q0 = std::max(-7, std::min(7, int(std::lrintf(vals[2 * i + 0] * inv)))) + 8;
+                    int q1 = std::max(-7, std::min(7, int(std::lrintf(vals[2 * i + 1] * inv)))) + 8;
+                    out[i] = uint8_t((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                }
+            }
+        }
+        Q4Matrix mat;
+        mat.w     = arena.alloc_typed<uint8_t>(h_w.size(), (name + ".q4").c_str());
+        mat.scale = arena.alloc_typed<__nv_bfloat16>(h_s.size(), (name + ".q4s").c_str());
+        HF_CUDA_CHECK(cudaMemcpyAsync(mat.w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(mat.scale, h_s.data(), h_s.size() * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        return mat;
+    };
+
     const bool use_int8_decode = (std::getenv("NEFON_NO_INT8_DECODE") == nullptr);
-    if (use_int8_decode) {
+    const bool use_q4_decode   = use_int8_decode && (std::getenv("NEFON_NO_Q4_DECODE") == nullptr);
+    if (use_q4_decode) {
+        unembed_q4 = gg_quantize_bf16_to_q4("output.weight", size_t(cfg.unpadded_vocab_size), size_t(H));
+        unembed    = nullptr;
+    } else if (use_int8_decode) {
         unembed_i8 = gg_quantize_bf16_to_int8("output.weight", size_t(cfg.unpadded_vocab_size), size_t(H));
         unembed    = nullptr;
     } else {
@@ -492,7 +541,14 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
         lw.wv           = gg_copy_bf16(b + "attn_v.weight");
         lw.wo           = gg_copy_bf16(b + "attn_output.weight");
         lw.gate_attn    = gg_copy_bf16(b + "attn_gate.weight");
-        if (use_int8_decode) {
+        if (use_q4_decode) {
+            const int q_dim = cfg.num_attention_heads * D;
+            lw.wq_q4        = gg_quantize_bf16_to_q4(b + "attn_q.weight", size_t(q_dim), size_t(H));
+            lw.wk_q4        = gg_quantize_bf16_to_q4(b + "attn_k.weight", size_t(H_kv * D), size_t(H));
+            lw.wv_q4        = gg_quantize_bf16_to_q4(b + "attn_v.weight", size_t(H_kv * D), size_t(H));
+            lw.wo_q4        = gg_quantize_bf16_to_q4(b + "attn_output.weight", size_t(H), size_t(q_dim));
+            lw.gate_attn_q4 = gg_quantize_bf16_to_q4(b + "attn_gate.weight", size_t(q_dim), size_t(H));
+        } else if (use_int8_decode) {
             const int q_dim = cfg.num_attention_heads * D;
             lw.wq_i8        = gg_quantize_bf16_to_int8(b + "attn_q.weight", size_t(q_dim), size_t(H));
             lw.wk_i8        = gg_quantize_bf16_to_int8(b + "attn_k.weight", size_t(H_kv * D), size_t(H));

@@ -215,10 +215,14 @@ void Inkling2Engine::gemm_bf16(
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
 
-void Inkling2Engine::gemm_bf16_or_i8(
-    const __nv_bfloat16* A, const __nv_bfloat16* B_bf16, const Int8Matrix& B_i8,
+void Inkling2Engine::gemm_bf16_or_quant(
+    const __nv_bfloat16* A, const __nv_bfloat16* B_bf16, const Int8Matrix& B_i8, const Q4Matrix& B_q4,
     __nv_bfloat16* C, int M, int N, int K)
 {
+    if (M >= 1 && M <= 8 && B_q4.w != nullptr && (K & 31) == 0) {
+        launch_gemv_q4_to_bf16(A, B_q4.w, B_q4.scale, C, M, N, K, stream_);
+        return;
+    }
     if (M >= 1 && M <= 8 && B_i8.w != nullptr && (K & 15) == 0) {
         launch_gemv_int8_to_bf16(A, B_i8.w, B_i8.scale, C, M, N, K, stream_);
         return;
@@ -380,14 +384,14 @@ void Inkling2Engine::run_layer(
     }
 
     // 2. Q / K / V projections + Short Convolutions + L2Clip / RMSNorm
-    gemm_bf16_or_i8(q_in, lw.wq, lw.wq_i8, d_q_, num_tokens, H_q * D, H);
+    gemm_bf16_or_quant(q_in, lw.wq, lw.wq_i8, lw.wq_q4, d_q_, num_tokens, H_q * D, H);
     launch_l2_clip_bf16(
         d_q_, lw.q_l2_scale, d_q_,
         num_tokens, H_q, D, cfg.qk_l2_clip_threshold,
         lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos);
 
-    gemm_bf16_or_i8(k_in, lw.wk, lw.wk_i8, d_k_, num_tokens, H_kv * D, H);
-    gemm_bf16_or_i8(v_in, lw.wv, lw.wv_i8, d_v_, num_tokens, H_kv * D, H);
+    gemm_bf16_or_quant(k_in, lw.wk, lw.wk_i8, lw.wk_q4, d_k_, num_tokens, H_kv * D, H);
+    gemm_bf16_or_quant(v_in, lw.wv, lw.wv_i8, lw.wv_q4, d_v_, num_tokens, H_kv * D, H);
 
     if (!lw.is_global) {
         launch_sconv_static_bf16(d_k_, lw.k_sconv_static, st.k_conv_state, d_k_conv_, num_tokens, H_kv * D, stream_,
@@ -433,9 +437,9 @@ void Inkling2Engine::run_layer(
         num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
         lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos);
 
-    gemm_bf16_or_i8(q_in, lw.gate_attn, lw.gate_attn_i8, d_gate_out_, num_tokens, H_q * D, H);
+    gemm_bf16_or_quant(q_in, lw.gate_attn, lw.gate_attn_i8, lw.gate_attn_q4, d_gate_out_, num_tokens, H_q * D, H);
     launch_gated_sigmoid_mul_bf16(d_attn_out_, d_gate_out_, d_attn_out_, num_tokens * H_q * D, stream_);
-    gemm_bf16_or_i8(d_attn_out_, lw.wo, lw.wo_i8, d_proj_bf16_, num_tokens, H, H_q * D);
+    gemm_bf16_or_quant(d_attn_out_, lw.wo, lw.wo_i8, lw.wo_q4, d_proj_bf16_, num_tokens, H, H_q * D);
     launch_sconv_static_bf16(d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_sconv_bf16_, num_tokens, H, stream_,
                              record_conv_hist ? st.attn_conv_hist : nullptr);
 
@@ -570,7 +574,9 @@ void Inkling2Engine::run_decode_step_body() {
         d_block_states_, d_hidden_, weights_.final_res_query, d_mlp_in_,
         num_blocks, 1, H, 1, cfg.rms_norm_eps, stream_);
     launch_rmsnorm_f32_to_bf16(d_mlp_in_, weights_.final_norm, d_proj_bf16_, 1, H, cfg.rms_norm_eps, stream_);
-    if (weights_.unembed_i8.w != nullptr) {
+    if (weights_.unembed_q4.w != nullptr) {
+        launch_gemv_q4_to_f32(d_proj_bf16_, weights_.unembed_q4.w, weights_.unembed_q4.scale, d_logits_, 1, cfg.unpadded_vocab_size, H, stream_);
+    } else if (weights_.unembed_i8.w != nullptr) {
         launch_gemv_int8_to_f32(d_proj_bf16_, weights_.unembed_i8.w, weights_.unembed_i8.scale, d_logits_, 1, cfg.unpadded_vocab_size, H, stream_);
     } else {
         gemm_bf16_to_f32(d_proj_bf16_, weights_.unembed, d_logits_, 1, cfg.unpadded_vocab_size, H);
@@ -717,7 +723,9 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
             if (tap_cb_ && !verify_all_logits) tap_cb_(d_taps_, start_pos, num_tokens);
         }
         if (verify_all_logits) {
-            if (weights_.unembed_i8.w != nullptr) {
+            if (weights_.unembed_q4.w != nullptr) {
+                launch_gemv_q4_to_f32(d_proj_bf16_, weights_.unembed_q4.w, weights_.unembed_q4.scale, d_logits_, num_tokens, cfg.unpadded_vocab_size, H, stream_);
+            } else if (weights_.unembed_i8.w != nullptr) {
                 launch_gemv_int8_to_f32(d_proj_bf16_, weights_.unembed_i8.w, weights_.unembed_i8.scale, d_logits_, num_tokens, cfg.unpadded_vocab_size, H, stream_);
             } else {
                 gemm_bf16_to_f32(d_proj_bf16_, weights_.unembed, d_logits_, num_tokens, cfg.unpadded_vocab_size, H);
@@ -725,7 +733,9 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
             launch_softcap_f32(d_logits_, num_tokens * cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream_);
         } else if (compute_last_logits) {
             const __nv_bfloat16* last_bf16 = d_proj_bf16_ + (size_t)(num_tokens - 1) * H;
-            if (weights_.unembed_i8.w != nullptr) {
+            if (weights_.unembed_q4.w != nullptr) {
+                launch_gemv_q4_to_f32(last_bf16, weights_.unembed_q4.w, weights_.unembed_q4.scale, d_logits_, 1, cfg.unpadded_vocab_size, H, stream_);
+            } else if (weights_.unembed_i8.w != nullptr) {
                 launch_gemv_int8_to_f32(last_bf16, weights_.unembed_i8.w, weights_.unembed_i8.scale, d_logits_, 1, cfg.unpadded_vocab_size, H, stream_);
             } else {
                 gemm_bf16_to_f32(last_bf16, weights_.unembed, d_logits_, 1, cfg.unpadded_vocab_size, H);
@@ -738,7 +748,9 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
             num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
         const float* last_h = d_mlp_in_ + (size_t)(num_tokens - 1) * H;
         launch_rmsnorm_f32_to_bf16(last_h, weights_.final_norm, d_proj_bf16_, 1, H, cfg.rms_norm_eps, stream_);
-        if (weights_.unembed_i8.w != nullptr) {
+        if (weights_.unembed_q4.w != nullptr) {
+            launch_gemv_q4_to_f32(d_proj_bf16_, weights_.unembed_q4.w, weights_.unembed_q4.scale, d_logits_, 1, cfg.unpadded_vocab_size, H, stream_);
+        } else if (weights_.unembed_i8.w != nullptr) {
             launch_gemv_int8_to_f32(d_proj_bf16_, weights_.unembed_i8.w, weights_.unembed_i8.scale, d_logits_, 1, cfg.unpadded_vocab_size, H, stream_);
         } else {
             gemm_bf16_to_f32(d_proj_bf16_, weights_.unembed, d_logits_, 1, cfg.unpadded_vocab_size, H);

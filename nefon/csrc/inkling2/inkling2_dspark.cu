@@ -644,6 +644,53 @@ __global__ void __launch_bounds__(256) k_dspark_score_cand_i8(
     }
 }
 
+__global__ void __launch_bounds__(256) k_dspark_score_cand_q4(
+    const uint8_t* __restrict__ unembed_q4,
+    const __nv_bfloat16* __restrict__ unembed_scale,
+    const float* __restrict__ corr,
+    const int32_t* __restrict__ cand_ids,
+    const float* __restrict__ cand_base,
+    int K_cand,
+    float* __restrict__ cand_scores)
+{
+    __shared__ float s_corr[kH];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int d = tid; d < kH; d += 256) s_corr[d] = corr[d];
+    __syncthreads();
+
+    const int k = blockIdx.x * 8 + warp;
+    if (k >= K_cand) return;
+    const int32_t row = cand_ids[k];
+    constexpr int H32 = kH / 32;
+    const uint4* w32 = reinterpret_cast<const uint4*>(unembed_q4 + (size_t)row * (kH / 2));
+    const __nv_bfloat16* sc_row = unembed_scale + (size_t)row * H32;
+    float acc = 0.0f;
+    for (int blk = lane; blk < H32; blk += 32) {
+        const uint4 wv = w32[blk];
+        const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+        const float sc = __bfloat162float(sc_row[blk]);
+        const int base = blk * 32;
+        float bacc = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t w = words[p];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t byte = (w >> (j * 8)) & 0xFFu;
+                bacc += float(int(byte & 0x0Fu) - 8) * s_corr[base + p * 8 + j * 2 + 0];
+                bacc += float(int(byte >> 4) - 8)    * s_corr[base + p * 8 + j * 2 + 1];
+            }
+        }
+        acc += bacc * sc;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        cand_scores[k] = cand_base[k] + acc;
+    }
+}
+
 // Argmax over K_cand=256 scores -> writes winning token ID to draft_out[step] and prev_tok[0]
 __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
     const float* __restrict__ cand_scores,
@@ -948,8 +995,11 @@ int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_
     k_dspark_final_norm<<<B, 256, 0, stream>>>(d_cur_, d_output_norm_, d_h_, B);
 
     // 4. Base logits for slots 1..7: [7, H] @ target_unembed[V, H]^T -> [7, V] FP32
+    const auto& u_q4 = engine_->unembed_q4();
     const auto& u_i8 = engine_->unembed_i8();
-    if (u_i8.w != nullptr) {
+    if (u_q4.w != nullptr) {
+        launch_gemv_q4_to_f32(d_h_ + H, u_q4.w, u_q4.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
+    } else if (u_i8.w != nullptr) {
         launch_gemv_int8_to_f32(d_h_ + H, u_i8.w, u_i8.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
     } else {
         gemm_bf16_to_f32(d_h_ + H, engine_->unembed_weight(), d_base_logits_, B - 1, vocab_unpadded_, H);
@@ -980,7 +1030,10 @@ int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_
 
         const int32_t* cids = d_cand_ids_ + size_t(s) * K_CAND;
         const float* cbase  = d_cand_base_ + size_t(s) * K_CAND;
-        if (u_i8.w != nullptr) {
+        if (u_q4.w != nullptr) {
+            k_dspark_score_cand_q4<<<K_CAND / 8, 256, 0, stream>>>(
+                u_q4.w, u_q4.scale, d_corr_, cids, cbase, K_CAND, d_cand_scores_);
+        } else if (u_i8.w != nullptr) {
             k_dspark_score_cand_i8<<<K_CAND / 8, 256, 0, stream>>>(
                 u_i8.w, u_i8.scale, d_corr_, cids, cbase, K_CAND, d_cand_scores_);
         } else {

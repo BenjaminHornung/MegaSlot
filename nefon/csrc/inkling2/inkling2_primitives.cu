@@ -663,6 +663,97 @@ __global__ void __launch_bounds__(128) gemm_small_m_int8_vec16_kernel(
     }
 }
 
+// Group-32 symmetric Q4_0 helper: dot 32 packed nibbles (uint4, nibble - 8) with 32 BF16 activations (4 x uint4)
+__device__ __forceinline__ float q4_dot32_bf16(
+    uint4 wv, float sc,
+    uint4 x0, uint4 x1, uint4 x2, uint4 x3)
+{
+    const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+    const uint4 xs[4] = {x0, x1, x2, x3};
+    float acc = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t w = words[p];
+        const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xs[p]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t byte = (w >> (j * 8)) & 0xFFu;
+            const float w_lo = float(int(byte & 0x0Fu) - 8);
+            const float w_hi = float(int(byte >> 4) - 8);
+            acc += w_lo * bf16_to_f32(xb[j * 2 + 0]) + w_hi * bf16_to_f32(xb[j * 2 + 1]);
+        }
+    }
+    return acc * sc;
+}
+
+template <typename OutT>
+__global__ void __launch_bounds__(128) gemv_q4_m1_vec32_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W_q4,
+    const __nv_bfloat16* __restrict__ blk_scale,
+    OutT* __restrict__ C,
+    int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const int K32 = K >> 5;
+    const uint4* w32 = reinterpret_cast<const uint4*>(W_q4 + (size_t)row * (K >> 1));
+    const __nv_bfloat16* sc_row = blk_scale + (size_t)row * K32;
+    const uint4* x8 = reinterpret_cast<const uint4*>(A);
+
+    float acc = 0.0f;
+    for (int blk = lane; blk < K32; blk += 32) {
+        acc += q4_dot32_bf16(
+            w32[blk], bf16_to_f32(sc_row[blk]),
+            x8[blk * 4 + 0], x8[blk * 4 + 1], x8[blk * 4 + 2], x8[blk * 4 + 3]);
+    }
+    const float v = warp_sum(acc);
+    if (lane == 0) {
+        if constexpr (std::is_same_v<OutT, float>) C[row] = v;
+        else C[row] = f32_to_bf16(v);
+    }
+}
+
+template <typename OutT>
+__global__ void __launch_bounds__(128) gemm_small_m_q4_vec32_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W_q4,
+    const __nv_bfloat16* __restrict__ blk_scale,
+    OutT* __restrict__ C,
+    int M, int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const int K32 = K >> 5;
+    const uint4* w32 = reinterpret_cast<const uint4*>(W_q4 + (size_t)row * (K >> 1));
+    const __nv_bfloat16* sc_row = blk_scale + (size_t)row * K32;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int blk = lane; blk < K32; blk += 32) {
+        const uint4 wv = w32[blk];
+        const float sc = bf16_to_f32(sc_row[blk]);
+        for (int m = 0; m < M; ++m) {
+            const uint4* x8 = reinterpret_cast<const uint4*>(A + (size_t)m * K);
+            acc[m] += q4_dot32_bf16(
+                wv, sc,
+                x8[blk * 4 + 0], x8[blk * 4 + 1], x8[blk * 4 + 2], x8[blk * 4 + 3]);
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        const float v = warp_sum(acc[m]);
+        if (lane == 0) {
+            if constexpr (std::is_same_v<OutT, float>) C[(size_t)m * N + row] = v;
+            else C[(size_t)m * N + row] = f32_to_bf16(v);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 8. Elementwise helpers: gated sigmoid mul, residual add, conversions, softcap, SwiGLU
 // ---------------------------------------------------------------------------
@@ -1479,6 +1570,38 @@ void launch_gemv_int8_to_f32(
         gemv_int8_m1_vec16_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W_i8, row_scale, C, N, K);
     } else {
         gemm_small_m_int8_vec16_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W_i8, row_scale, C, M, N, K);
+    }
+}
+
+void launch_gemv_q4_to_bf16(
+    const __nv_bfloat16* A,
+    const uint8_t* W_q4,
+    const __nv_bfloat16* blk_scale,
+    __nv_bfloat16* C,
+    int M, int N, int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (M == 1) {
+        gemv_q4_m1_vec32_kernel<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W_q4, blk_scale, C, N, K);
+    } else {
+        gemm_small_m_q4_vec32_kernel<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W_q4, blk_scale, C, M, N, K);
+    }
+}
+
+void launch_gemv_q4_to_f32(
+    const __nv_bfloat16* A,
+    const uint8_t* W_q4,
+    const __nv_bfloat16* blk_scale,
+    float* C,
+    int M, int N, int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (M == 1) {
+        gemv_q4_m1_vec32_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W_q4, blk_scale, C, N, K);
+    } else {
+        gemm_small_m_q4_vec32_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W_q4, blk_scale, C, M, N, K);
     }
 }
 
