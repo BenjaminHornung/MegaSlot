@@ -45,6 +45,16 @@ Inkling2Engine::~Inkling2Engine() {
 }
 
 void Inkling2Engine::release() {
+    for (int k = 0; k <= MAX_VERIFY_K; ++k) {
+        if (verify_graph_execs_[k]) {
+            (void)cudaGraphExecDestroy(verify_graph_execs_[k]);
+            verify_graph_execs_[k] = nullptr;
+        }
+        if (verify_graphs_[k]) {
+            (void)cudaGraphDestroy(verify_graphs_[k]);
+            verify_graphs_[k] = nullptr;
+        }
+    }
     if (decode_graph_exec_) {
         (void)cudaGraphExecDestroy(decode_graph_exec_);
         decode_graph_exec_ = nullptr;
@@ -142,6 +152,7 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     d_rel_log_   = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * cfg.rel_extent, "rel_log");
     d_sinks_     = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q, "sinks");
     d_attn_out_  = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * D, "attn_out");
+    d_attn_split_= arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * H_q * 8 * 130, "attn_split");
     d_gate_out_  = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * D, "gate_out");
     d_proj_bf16_ = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H, "proj_bf16");
     d_sconv_bf16_= arena_.alloc_typed<__nv_bfloat16>((size_t)T * H, "sconv_bf16");
@@ -452,7 +463,7 @@ void Inkling2Engine::run_layer(
     launch_inkling2_attention_bf16(
         d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
         num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
-        lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos);
+        lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_);
     double lt4 = lnow(); // after attention
 
     gemm_bf16_or_quant(q_in, lw.gate_attn, lw.gate_attn_i8, lw.gate_attn_q4, d_gate_out_, num_tokens, H_q * D, H);
@@ -609,6 +620,97 @@ void Inkling2Engine::run_decode_step_body() {
         gemm_bf16_to_f32(d_proj_bf16_, weights_.unembed, d_logits_, 1, cfg.unpadded_vocab_size, H);
     }
     launch_softcap_f32(d_logits_, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream_);
+}
+
+void Inkling2Engine::run_verify_step_body(int K) {
+    const auto& cfg = weights_.cfg;
+    const int H = cfg.hidden_size;
+    const size_t th = (size_t)K * H;
+    const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
+    const size_t h_conv_bytes  = (size_t)H * 3 * sizeof(float);
+
+    // 0. Snapshot all 48 logical layers' conv states inside the graph
+    for (auto& st : logical_states_) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+    }
+
+    // 1. Embed + embed_norm -> d_hidden_ (FP32)
+    dim3 emb_grid((H + 255) / 256, K);
+    embed_lookup_bf16_kernel<<<emb_grid, 256, 0, stream_>>>(
+        d_token_ids_, weights_.embed_weight, d_proj_bf16_, K, H, cfg.vocab_size);
+    launch_rmsnorm_bf16(d_proj_bf16_, weights_.embed_norm, d_sconv_bf16_, K, H, cfg.rms_norm_eps, stream_);
+    launch_bf16_to_f32(d_sconv_bf16_, d_hidden_, int(th), stream_);
+
+    int num_blocks = 0;
+    const int loop_start = cfg.core_start;
+    const int loop_end   = cfg.core_end;
+    const int n_loop     = loop_end - loop_start;
+    int logical_idx = 0;
+
+    for (int l = 0; l < loop_start; ++l, ++logical_idx) {
+        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true);
+    }
+
+    const int num_pre_loop_blocks = num_blocks;
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_pre_loop_hidden_, d_hidden_, th * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+    if (num_pre_loop_blocks > 0) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_pre_loop_blocks_, d_block_states_, (size_t)num_pre_loop_blocks * th * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, stream_));
+    }
+
+    for (int i = 0; i < n_loop; ++i, ++logical_idx) {
+        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true);
+    }
+
+    for (int pass = 1; pass < cfg.num_passes; ++pass) {
+        const int skip = num_pre_loop_blocks + 1;
+        const int num_prev_blocks = std::max(0, num_blocks - skip);
+        if (num_prev_blocks > 0) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_prev_pass_blocks_, d_block_states_ + (size_t)skip * th,
+                (size_t)num_prev_blocks * th * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, stream_));
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_prev_pass_hidden_, d_hidden_, th * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_hidden_, d_pre_loop_hidden_, th * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        if (num_pre_loop_blocks > 0) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_block_states_, d_pre_loop_blocks_, (size_t)num_pre_loop_blocks * th * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, stream_));
+        }
+        num_blocks = num_pre_loop_blocks;
+
+        for (int i = 0; i < n_loop; ++i, ++logical_idx) {
+            const float* q_ptr = weights_.cross_pass_queries + (size_t)i * 4 * H;
+            launch_block_attn_res_bf16_to_bf16(
+                d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
+                num_prev_blocks, K, H, 4, cfg.rms_norm_eps, stream_);
+            run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, d_messages_, true);
+        }
+    }
+
+    for (int l = loop_end; l < cfg.num_physical_layers; ++l, ++logical_idx) {
+        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true);
+    }
+
+    launch_block_attn_res_bf16_to_f32(
+        d_block_states_, d_hidden_, weights_.final_res_query, d_mlp_in_,
+        num_blocks, K, H, 1, cfg.rms_norm_eps, stream_);
+    launch_rmsnorm_f32_to_bf16(d_mlp_in_, weights_.final_norm, d_proj_bf16_, K, H, cfg.rms_norm_eps, stream_);
+    if (weights_.unembed_q4.w != nullptr) {
+        launch_gemv_q4_to_f32(d_proj_bf16_, weights_.unembed_q4.w, weights_.unembed_q4.scale, d_logits_, K, cfg.unpadded_vocab_size, H, stream_);
+    } else if (weights_.unembed_i8.w != nullptr) {
+        launch_gemv_int8_to_f32(d_proj_bf16_, weights_.unembed_i8.w, weights_.unembed_i8.scale, d_logits_, K, cfg.unpadded_vocab_size, H, stream_);
+    } else {
+        gemm_bf16_to_f32(d_proj_bf16_, weights_.unembed, d_logits_, K, cfg.unpadded_vocab_size, H);
+    }
+    launch_softcap_f32(d_logits_, K * cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream_);
 }
 
 void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool compute_last_logits, bool verify_all_logits) {
@@ -835,15 +937,34 @@ void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_log
     verify_saved_pos_ = cur_pos_;
     verify_k_ = K;
 
-    // Snapshot all 48 logical layers' conv states before speculative verification
-    for (auto& st : logical_states_) {
-        HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-    }
+    const bool use_graph = (K >= 2 && K <= MAX_VERIFY_K && !capture_taps_ &&
+                            std::getenv("NEFON_INK2_PROF") == nullptr &&
+                            std::getenv("NEFON_NO_GRAPH") == nullptr);
+    if (use_graph) {
+        if (cur_pos_ + K > opts_.max_seq_len) {
+            throw std::runtime_error("Inkling2Engine: sequence length exceeds max_seq_len");
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_tokens, (size_t)K * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_cur_pos_, &cur_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        if (!verify_graph_execs_[K]) {
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+            run_verify_step_body(K);
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &verify_graphs_[K]));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&verify_graph_execs_[K], verify_graphs_[K], nullptr, nullptr, 0));
+        }
+        HF_CUDA_CHECK(cudaGraphLaunch(verify_graph_execs_[K], stream_));
+        cur_pos_ += K;
+    } else {
+        // Snapshot all 48 logical layers' conv states before speculative verification
+        for (auto& st : logical_states_) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        }
 
-    forward_chunk(h_tokens, K, true, true);
+        forward_chunk(h_tokens, K, true, true);
+    }
 
     if (h_logits_out != nullptr) {
         HF_CUDA_CHECK(cudaMemcpyAsync(

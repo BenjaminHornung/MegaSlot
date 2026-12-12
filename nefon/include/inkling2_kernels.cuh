@@ -392,7 +392,8 @@ void launch_inkling2_attention_bf16(
     int cache_slots,
     int sliding_window,
     cudaStream_t stream,
-    const int32_t* d_pos = nullptr);
+    const int32_t* d_pos = nullptr,
+    float* split_scratch = nullptr);
 
 // Scatter newly computed K/V [T, num_kv_heads, head_dim] into ring/linear KV cache at [start_pos..start_pos+T).
 void launch_kv_cache_write_bf16(

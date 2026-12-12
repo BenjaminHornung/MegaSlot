@@ -105,6 +105,7 @@ private:
         bool record_conv_hist = false);
 
     void run_decode_step_body();
+    void run_verify_step_body(int K);
 
     void apply_message_gate_norm(
         const MessageGateWeights& gw,
@@ -158,6 +159,8 @@ private:
     cublasHandle_t cublas_ = nullptr;
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
+    cudaGraph_t verify_graphs_[MAX_VERIFY_K + 1] = {};
+    cudaGraphExec_t verify_graph_execs_[MAX_VERIFY_K + 1] = {};
     int cur_pos_ = 0;
     int verify_saved_pos_ = 0;
     int verify_k_ = 0;
@@ -190,6 +193,7 @@ private:
     __nv_bfloat16* d_rel_log_   = nullptr; // [T, H_q * rel_extent]
     __nv_bfloat16* d_sinks_     = nullptr; // [T, H_q]
     __nv_bfloat16* d_attn_out_  = nullptr; // [T, H_q * D]
+    float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, 8, 130] Split-KV decode scratch
     __nv_bfloat16* d_gate_out_  = nullptr; // [T, H_q * D]
     __nv_bfloat16* d_proj_bf16_ = nullptr; // [T, H]
     __nv_bfloat16* d_sconv_bf16_= nullptr; // [T, H]
