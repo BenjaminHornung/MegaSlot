@@ -538,7 +538,9 @@ void gdn_wy_invert_tril_64x64_kernel(
     float* __restrict__ kk_to_ainv,       // [num_chunks, 32, 64, 64] KK -> A_inv in-place!
     float* __restrict__ qk_to_lintra,     // [num_chunks, 32, 64, 64] QK -> L_intra in-place!
     const float* __restrict__ g_cum,      // [num_chunks, 32, 64]
-    const float* __restrict__ beta_chunk  // [num_chunks, 32, 64]
+    const float* __restrict__ beta_chunk, // [num_chunks, 32, 64]
+    half* __restrict__ ainv_f16 = nullptr,
+    half* __restrict__ lintra_f16 = nullptr
 ) {
     constexpr int C = GDN_WY_CHUNK; // 64
     const size_t ch_idx = static_cast<size_t>(blockIdx.x) * 32 + blockIdx.y;
@@ -564,10 +566,13 @@ void gdn_wy_invert_tril_64x64_kernel(
         const int j = idx & 63;
         if (i >= j) {
             const float decay = __expf(s_G[i] - s_G[j]);
-            qk_to_lintra[sq_base + idx] *= decay;
+            const float lv = qk_to_lintra[sq_base + idx] * decay;
+            if (lintra_f16 != nullptr) lintra_f16[sq_base + idx] = __float2half(lv);
+            else                       qk_to_lintra[sq_base + idx] = lv;
             s_M[i][j] = (i > j) ? (s_B[i] * decay * kk_to_ainv[sq_base + idx]) : 1.0f;
         } else {
-            qk_to_lintra[sq_base + idx] = 0.0f;
+            if (lintra_f16 != nullptr) lintra_f16[sq_base + idx] = __float2half(0.0f);
+            else                       qk_to_lintra[sq_base + idx] = 0.0f;
             s_M[i][j] = 0.0f;
         }
     }
@@ -663,11 +668,12 @@ void gdn_wy_invert_tril_64x64_kernel(
     }
     __syncthreads();
 
-    // 4. Write exact 64x64 inverse M back into kk_to_ainv (coalesced!)
+    // 4. Write exact 64x64 inverse M back into kk_to_ainv (or directly as FP16 on HIP!)
     for (int idx = tid; idx < C * C; idx += 128) {
         const int i = idx >> 6;
         const int j = idx & 63;
-        kk_to_ainv[sq_base + idx] = s_M[i][j];
+        if (ainv_f16 != nullptr) ainv_f16[sq_base + idx] = __float2half(s_M[i][j]);
+        else                     kk_to_ainv[sq_base + idx] = s_M[i][j];
     }
 }
 
@@ -881,7 +887,7 @@ void gdn_wy_state_recurrence_tf32_kernel(
             }
         }
 
-        #pragma unroll
+        #pragma unroll 1
         for (int tb = 0; tb < C; tb += 16) {
             // 16x128 floats = 512 float4s = ONLY 2 coalesced float4 loads/thread!
             #pragma unroll
@@ -956,7 +962,8 @@ void gdn_wy_state_recurrence_tf32_kernel(
 // transposed FP16 tiles in ~33 KiB LDS (half the FP32 footprint -> 2x occupancy!).
 __global__ __launch_bounds__(256)
 void gdn_wy_state_recurrence_wmma_kernel(
-    float* __restrict__ u_to_delta,       // [num_chunks, 32, 64, 128] (in-place U -> Delta!)
+    const float* __restrict__ u_in,       // [num_chunks, 32, 64, 128]
+    half* __restrict__ delta_f16_out,     // [num_chunks, 32, 64, 128] FP16 Delta for intra GEMM!
     const float* __restrict__ w_buf,      // [num_chunks, 32, 64, 128]
     const float* __restrict__ q_scaled,   // [num_chunks, 32, 64, 128]
     const float* __restrict__ k_end,      // [num_chunks, 32, 64, 128]
@@ -1024,18 +1031,19 @@ void gdn_wy_state_recurrence_wmma_kernel(
         }
         const size_t ch_idx   = static_cast<size_t>(c) * 32 + vh;
         const size_t mat_base = ch_idx * C * D;
-        float*       u_ptr = u_to_delta + mat_base;
-        const float* w_ptr = w_buf      + mat_base;
-        const float* q_ptr = q_scaled   + mat_base;
-        const float* k_ptr = k_end      + mat_base;
-        float*       o_ptr = o_chunks   + mat_base;
+        const float* u_ptr    = u_in          + mat_base;
+        half*        d_ptr    = delta_f16_out + mat_base;
+        const float* w_ptr    = w_buf         + mat_base;
+        const float* q_ptr    = q_scaled      + mat_base;
+        const float* k_ptr    = k_end         + mat_base;
+        float*       o_ptr    = o_chunks      + mat_base;
 
         // 1. Delta_c[64, 64] = U_c[64, 64] - W_c[64, 128] @ S[128, 64]
         wmma_fv8_t wacc[2] = {
             wmma_fv8_t{0,0,0,0,0,0,0,0},
             wmma_fv8_t{0,0,0,0,0,0,0,0}
         };
-        #pragma unroll
+        #pragma unroll 1
         for (int kb = 0; kb < D; kb += 32) {
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
@@ -1073,15 +1081,16 @@ void gdn_wy_state_recurrence_wmma_kernel(
             for (int i = 0; i < 8; ++i) {
                 const int tr = t_w + wmma_acc_row(i, hi);
                 const float dv = __ldg(u_ptr + static_cast<size_t>(tr) * D + vg) - wacc[ni][i];
-                s_DeltaT[vc][tr] = __float2half(dv);
-                u_ptr[static_cast<size_t>(tr) * D + vg] = dv;
+                const half  dh = __float2half(dv);
+                s_DeltaT[vc][tr] = dh;
+                d_ptr[static_cast<size_t>(tr) * D + vg] = dh;
             }
         }
 
         // 2. O_inter_c[64, 64] = Q_scaled_c[64, 128] @ S[128, 64]
         wacc[0] = wmma_fv8_t{0,0,0,0,0,0,0,0};
         wacc[1] = wmma_fv8_t{0,0,0,0,0,0,0,0};
-        #pragma unroll
+        #pragma unroll 1
         for (int kb = 0; kb < D; kb += 32) {
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
@@ -1133,7 +1142,7 @@ void gdn_wy_state_recurrence_wmma_kernel(
             }
         }
 
-        #pragma unroll
+        #pragma unroll 1
         for (int tb = 0; tb < C; tb += 16) {
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
@@ -1300,9 +1309,10 @@ static void launch_gdn_wy_prefill(
     const long long stride_mat = C * D;
     const long long stride_sq  = C * C;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-    // On AMD gfx11/12 (no TF32), q_norm/k_norm/v_scaled/k_scaled are emitted directly as FP16
-    // so hipBLAS dispatches native WMMA without 4 redundant FP32->FP16 cast passes!
-    auto* tmp_sq_a  = sb.alloc_typed<half>(sq_elems);
+    // On AMD gfx11/12 (no TF32), q_norm/k_norm/v_scaled/k_scaled, ainv/lintra, and Delta
+    // are all emitted directly as FP16 so hipBLAS dispatches native WMMA with ZERO cast kernels!
+    auto* ainv_f16   = sb.alloc_typed<half>(sq_elems);
+    auto* lintra_f16 = sb.alloc_typed<half>(sq_elems);
     auto cvt_f16 = [&](const float* src, half* dst, size_t n) {
         gdn_f32_to_f16_vec_kernel<<<((n + 3) / 4 + 255) / 256, 256, 0, stream>>>(src, dst, n);
     };
@@ -1323,28 +1333,26 @@ static void launch_gdn_wy_prefill(
         qk_lintra, CUDA_R_32F, C, stride_sq,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
-    // 3. FLA 4-Level Block Inverse M = (I + A)^(-1) [64x64] + WMMA U = M @ V_scaled, W = M @ K_scaled!
+    // 3. FLA 4-Level Block Inverse M = (I + A)^(-1) [64x64] -> direct FP16 ainv_f16 & lintra_f16!
     gdn_wy_invert_tril_64x64_kernel<<<dim3(num_chunks, 32), 128, 0, stream>>>(
-        kk_ainv, qk_lintra, g_cum, beta_chunk);
+        kk_ainv, qk_lintra, g_cum, beta_chunk, ainv_f16, lintra_f16);
 
-    cvt_f16(kk_ainv, tmp_sq_a, sq_elems);
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_N, CUBLAS_OP_N,
         D, C, C, &one,
         v_scaled_f16, CUDA_R_16F, D, stride_mat,
-        tmp_sq_a,     CUDA_R_16F, C, stride_sq,
+        ainv_f16,     CUDA_R_16F, C, stride_sq,
         &zero,
         u_solved, CUDA_R_32F, D, stride_mat,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
     if (reset_per_64 && s_anchor_layer_f16 == nullptr) {
-        cvt_f16(u_solved,  q_norm_f16, mat_elems);
-        cvt_f16(qk_lintra, tmp_sq_a,   sq_elems);
+        cvt_f16(u_solved, q_norm_f16, mat_elems);
         cublasGemmStridedBatchedEx(
             cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             D, C, C, &one,
             q_norm_f16, CUDA_R_16F, D, stride_mat,
-            tmp_sq_a,   CUDA_R_16F, C, stride_sq,
+            lintra_f16, CUDA_R_16F, C, stride_sq,
             &zero,
             o_chunks,  CUDA_R_32F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -1367,23 +1375,21 @@ static void launch_gdn_wy_prefill(
             cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             D, C, C, &one,
             k_scaled_f16, CUDA_R_16F, D, stride_mat,
-            tmp_sq_a,     CUDA_R_16F, C, stride_sq,
+            ainv_f16,     CUDA_R_16F, C, stride_sq,
             &zero,
             w_solved, CUDA_R_32F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
-        // 4. Native RDNA3/3.5/4 16x16x16 FP16->FP32 WMMA Chunk-State Recurrence (~33 KiB LDS!)
+        // 4. Native RDNA3/3.5/4 16x16x16 FP16->FP32 WMMA Chunk-State Recurrence (writes FP16 Delta directly!)
         gdn_wy_state_recurrence_wmma_kernel<<<dim3(32, 2), 256, 0, stream>>>(
-            u_solved, w_solved, q_scaled, k_end, decay_ch, eff_s_in, eff_s_out, o_chunks, num_chunks, eff_rmask);
+            u_solved, q_norm_f16, w_solved, q_scaled, k_end, decay_ch, eff_s_in, eff_s_out, o_chunks, num_chunks, eff_rmask);
 
         // 4b. Single batched FP16->FP32 WMMA GEMM across ALL chunks & heads: O_chunks += L_intra @ Delta!
-        cvt_f16(u_solved,  q_norm_f16, mat_elems);
-        cvt_f16(qk_lintra, tmp_sq_a,   sq_elems);
         cublasGemmStridedBatchedEx(
             cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             D, C, C, &one,
             q_norm_f16, CUDA_R_16F, D, stride_mat,
-            tmp_sq_a,   CUDA_R_16F, C, stride_sq,
+            lintra_f16, CUDA_R_16F, C, stride_sq,
             &one,
             o_chunks,  CUDA_R_32F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
