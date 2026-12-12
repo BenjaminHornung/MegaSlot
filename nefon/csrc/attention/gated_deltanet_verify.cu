@@ -415,15 +415,16 @@ static constexpr int GDN_WY_CHUNK = 64;
 
 // Step 1: L2-norm q & k, compute cumulative G[t] <= 0, emit chunk-padded [num_chunks, 32, 64, 128] tensors!
 // Grid: (num_chunks, 32 V-heads), 128 threads/CTA (1 thread = 1 feature dim d = 0..127)
+template<typename GemmInT>
 __global__ __launch_bounds__(128)
 void gdn_wy_norm_prep_kernel(
     const float* __restrict__ qkv,       // [M, 8192] post-conv+SiLU
     const float* __restrict__ g_buf,     // [M, 32]
     const float* __restrict__ beta_buf,  // [M, 32]
-    float* __restrict__ q_norm_out,      // [num_chunks, 32, 64, 128]
-    float* __restrict__ k_norm_out,      // [num_chunks, 32, 64, 128]
-    float* __restrict__ v_scaled_out,    // [num_chunks, 32, 64, 128] (beta * v -> solved into U)
-    float* __restrict__ k_scaled_out,    // [num_chunks, 32, 64, 128] (beta * exp(G) * k -> solved into W)
+    GemmInT* __restrict__ q_norm_out,    // [num_chunks, 32, 64, 128]
+    GemmInT* __restrict__ k_norm_out,    // [num_chunks, 32, 64, 128]
+    GemmInT* __restrict__ v_scaled_out,  // [num_chunks, 32, 64, 128] (beta * v -> solved into U)
+    GemmInT* __restrict__ k_scaled_out,  // [num_chunks, 32, 64, 128] (beta * exp(G) * k -> solved into W)
     float* __restrict__ q_scaled_out,    // [num_chunks, 32, 64, 128] (exp(G) * q)
     float* __restrict__ k_end_out,       // [num_chunks, 32, 64, 128] (exp(G_last - G) * k)
     float* __restrict__ g_cum_out,       // [num_chunks, 32, 64]
@@ -473,13 +474,18 @@ void gdn_wy_norm_prep_kernel(
     const int warp = d >> 5;
     const int lane = d & 31;
 
+    auto to_gemm = [](float x) -> GemmInT {
+        if constexpr (std::is_same_v<GemmInT, half>) return __float2half(x);
+        else return x;
+    };
+
     for (int t = 0; t < C; ++t) {
         const size_t off = mat_base + static_cast<size_t>(t) * D + d;
         if (t >= c_actual) {
-            q_norm_out[off]   = 0.0f;
-            k_norm_out[off]   = 0.0f;
-            v_scaled_out[off] = 0.0f;
-            k_scaled_out[off] = 0.0f;
+            q_norm_out[off]   = to_gemm(0.0f);
+            k_norm_out[off]   = to_gemm(0.0f);
+            v_scaled_out[off] = to_gemm(0.0f);
+            k_scaled_out[off] = to_gemm(0.0f);
             q_scaled_out[off] = 0.0f;
             k_end_out[off]    = 0.0f;
             continue;
@@ -513,10 +519,10 @@ void gdn_wy_norm_prep_kernel(
         const float exp_gt = expf(gt);
         const float exp_end = expf(g_last - gt);
 
-        q_norm_out[off]   = qv;
-        k_norm_out[off]   = kv;
-        v_scaled_out[off] = bt * vv;
-        k_scaled_out[off] = bt * exp_gt * kv;
+        q_norm_out[off]   = to_gemm(qv);
+        k_norm_out[off]   = to_gemm(kv);
+        v_scaled_out[off] = to_gemm(bt * vv);
+        k_scaled_out[off] = to_gemm(bt * exp_gt * kv);
         q_scaled_out[off] = exp_gt * qv;
         k_end_out[off]    = exp_end * kv;
     }
@@ -1253,10 +1259,19 @@ static void launch_gdn_wy_prefill(
     const size_t sq_elems  = static_cast<size_t>(total_ch) * C * C;
 
     ScratchBumpAllocator sb(wy_scratch, (M > 1024) ? (448ULL << 20) : (224ULL << 20));
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    auto* q_norm_f16   = sb.alloc_typed<half>(mat_elems);
+    auto* k_norm_f16   = sb.alloc_typed<half>(mat_elems);
+    auto* v_scaled_f16 = sb.alloc_typed<half>(mat_elems);
+    auto* k_scaled_f16 = sb.alloc_typed<half>(mat_elems);
+    auto* u_solved     = sb.alloc_typed<float>(mat_elems);
+    auto* w_solved     = sb.alloc_typed<float>(mat_elems);
+#else
     auto* q_norm     = sb.alloc_typed<float>(mat_elems); // reused as u_solved after step 2!
     auto* k_norm     = sb.alloc_typed<float>(mat_elems); // reused as w_solved after step 2!
     auto* v_scaled   = sb.alloc_typed<float>(mat_elems);
     auto* k_scaled   = sb.alloc_typed<float>(mat_elems);
+#endif
     auto* q_scaled   = sb.alloc_typed<float>(mat_elems);
     auto* k_end      = sb.alloc_typed<float>(mat_elems);
     auto* o_chunks   = sb.alloc_typed<float>(mat_elems);
@@ -1267,10 +1282,17 @@ static void launch_gdn_wy_prefill(
     auto* decay_ch   = sb.alloc_typed<float>(total_ch);
 
     // 1. Normalize & prepare chunked tensors
-    gdn_wy_norm_prep_kernel<<<dim3(num_chunks, 32), 128, 0, stream>>>(
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    gdn_wy_norm_prep_kernel<half><<<dim3(num_chunks, 32), 128, 0, stream>>>(
+        qkv_conv_f32, g_f32, beta_f32,
+        q_norm_f16, k_norm_f16, v_scaled_f16, k_scaled_f16, q_scaled, k_end,
+        g_cum, beta_chunk, decay_ch, M);
+#else
+    gdn_wy_norm_prep_kernel<float><<<dim3(num_chunks, 32), 128, 0, stream>>>(
         qkv_conv_f32, g_f32, beta_f32,
         q_norm, k_norm, v_scaled, k_scaled, q_scaled, k_end,
         g_cum, beta_chunk, decay_ch, M);
+#endif
 
     // 2. Batched Tensor-Core KK = K_n @ K_n^T and QK = Q_n @ K_n^T across ALL chunks & heads
     cublasSetStream(cublas, stream);
@@ -1278,29 +1300,25 @@ static void launch_gdn_wy_prefill(
     const long long stride_mat = C * D;
     const long long stride_sq  = C * C;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-    // On AMD gfx11/12 (no TF32), cast GEMM inputs to FP16 so hipBLAS dispatches native WMMA
-    // kernels (~4x faster than FP32 VALU) while keeping FP32 accumulation & outputs!
-    auto* tmp_mat_a = sb.alloc_typed<half>(mat_elems);
-    auto* tmp_mat_b = sb.alloc_typed<half>(mat_elems);
+    // On AMD gfx11/12 (no TF32), q_norm/k_norm/v_scaled/k_scaled are emitted directly as FP16
+    // so hipBLAS dispatches native WMMA without 4 redundant FP32->FP16 cast passes!
     auto* tmp_sq_a  = sb.alloc_typed<half>(sq_elems);
     auto cvt_f16 = [&](const float* src, half* dst, size_t n) {
         gdn_f32_to_f16_vec_kernel<<<((n + 3) / 4 + 255) / 256, 256, 0, stream>>>(src, dst, n);
     };
-    cvt_f16(k_norm, tmp_mat_a, mat_elems);
-    cvt_f16(q_norm, tmp_mat_b, mat_elems);
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N,
         C, C, D, &one,
-        tmp_mat_a, CUDA_R_16F, D, stride_mat,
-        tmp_mat_a, CUDA_R_16F, D, stride_mat,
+        k_norm_f16, CUDA_R_16F, D, stride_mat,
+        k_norm_f16, CUDA_R_16F, D, stride_mat,
         &zero,
         kk_ainv, CUDA_R_32F, C, stride_sq,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N,
         C, C, D, &one,
-        tmp_mat_a, CUDA_R_16F, D, stride_mat,
-        tmp_mat_b, CUDA_R_16F, D, stride_mat,
+        k_norm_f16, CUDA_R_16F, D, stride_mat,
+        q_norm_f16, CUDA_R_16F, D, stride_mat,
         &zero,
         qk_lintra, CUDA_R_32F, C, stride_sq,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -1309,27 +1327,24 @@ static void launch_gdn_wy_prefill(
     gdn_wy_invert_tril_64x64_kernel<<<dim3(num_chunks, 32), 128, 0, stream>>>(
         kk_ainv, qk_lintra, g_cum, beta_chunk);
 
-    float* u_solved = q_norm;
-    float* w_solved = k_norm;
-    cvt_f16(v_scaled, tmp_mat_a, mat_elems);
-    cvt_f16(kk_ainv,  tmp_sq_a,  sq_elems);
+    cvt_f16(kk_ainv, tmp_sq_a, sq_elems);
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_N, CUBLAS_OP_N,
         D, C, C, &one,
-        tmp_mat_a, CUDA_R_16F, D, stride_mat,
-        tmp_sq_a,  CUDA_R_16F, C, stride_sq,
+        v_scaled_f16, CUDA_R_16F, D, stride_mat,
+        tmp_sq_a,     CUDA_R_16F, C, stride_sq,
         &zero,
         u_solved, CUDA_R_32F, D, stride_mat,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
     if (reset_per_64 && s_anchor_layer_f16 == nullptr) {
-        cvt_f16(u_solved,  tmp_mat_a, mat_elems);
-        cvt_f16(qk_lintra, tmp_sq_a,  sq_elems);
+        cvt_f16(u_solved,  q_norm_f16, mat_elems);
+        cvt_f16(qk_lintra, tmp_sq_a,   sq_elems);
         cublasGemmStridedBatchedEx(
             cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             D, C, C, &one,
-            tmp_mat_a, CUDA_R_16F, D, stride_mat,
-            tmp_sq_a,  CUDA_R_16F, C, stride_sq,
+            q_norm_f16, CUDA_R_16F, D, stride_mat,
+            tmp_sq_a,   CUDA_R_16F, C, stride_sq,
             &zero,
             o_chunks,  CUDA_R_32F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -1348,12 +1363,11 @@ static void launch_gdn_wy_prefill(
             eff_rmask = span_reset_mask;
         }
 
-        cvt_f16(k_scaled, tmp_mat_a, mat_elems);
         cublasGemmStridedBatchedEx(
             cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             D, C, C, &one,
-            tmp_mat_a, CUDA_R_16F, D, stride_mat,
-            tmp_sq_a,  CUDA_R_16F, C, stride_sq,
+            k_scaled_f16, CUDA_R_16F, D, stride_mat,
+            tmp_sq_a,     CUDA_R_16F, C, stride_sq,
             &zero,
             w_solved, CUDA_R_32F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -1363,13 +1377,13 @@ static void launch_gdn_wy_prefill(
             u_solved, w_solved, q_scaled, k_end, decay_ch, eff_s_in, eff_s_out, o_chunks, num_chunks, eff_rmask);
 
         // 4b. Single batched FP16->FP32 WMMA GEMM across ALL chunks & heads: O_chunks += L_intra @ Delta!
-        cvt_f16(u_solved,  tmp_mat_a, mat_elems);
-        cvt_f16(qk_lintra, tmp_sq_a,  sq_elems);
+        cvt_f16(u_solved,  q_norm_f16, mat_elems);
+        cvt_f16(qk_lintra, tmp_sq_a,   sq_elems);
         cublasGemmStridedBatchedEx(
             cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             D, C, C, &one,
-            tmp_mat_a, CUDA_R_16F, D, stride_mat,
-            tmp_sq_a,  CUDA_R_16F, C, stride_sq,
+            q_norm_f16, CUDA_R_16F, D, stride_mat,
+            tmp_sq_a,   CUDA_R_16F, C, stride_sq,
             &one,
             o_chunks,  CUDA_R_32F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
