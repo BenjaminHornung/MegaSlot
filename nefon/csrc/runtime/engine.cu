@@ -1054,6 +1054,19 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                          prop.gcnArchName, prop.multiProcessorCount,
                          cfg_.max_prefill_chunk, guard.max_prefill_chunk);
             cfg_.max_prefill_chunk = guard.max_prefill_chunk;
+            char cbuf[16];
+            std::snprintf(cbuf, sizeof(cbuf), "%d", cfg_.max_prefill_chunk);
+            setenv("HF_PREFILL_CHUNK", cbuf, 1);
+        }
+        if (guard.prefer_fused_exl3_prefill && std::getenv("HF_EXL3_CUBLAS_EXPLICIT") == nullptr) {
+            const char* cm = std::getenv("HF_EXL3_CUBLAS");
+            if (cm != nullptr && std::atoi(cm) != 0) {
+                std::fprintf(stderr,
+                             "[Engine] HIP dispatch guard (%s, %d CUs): keeping HF_EXL3_CUBLAS=0 on integrated APU "
+                             "(was %s; override with --exl3-cublas)\n",
+                             prop.gcnArchName, prop.multiProcessorCount, cm);
+                setenv("HF_EXL3_CUBLAS", "0", 1);
+            }
         }
         lazy_max_triggers_    = guard.lazy_photon_max_triggers;
         lazy_max_tiles_burst_ = guard.lazy_photon_max_tiles_per_burst;

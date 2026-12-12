@@ -79,7 +79,10 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
 
     // 2. Apply explicit individual CLI overrides
     if (opt.prefill_chunk > 0)          set_i("HF_PREFILL_CHUNK", opt.prefill_chunk);
-    if (opt.exl3_cublas_mode >= 0)      set_i("HF_EXL3_CUBLAS", opt.exl3_cublas_mode);
+    if (opt.exl3_cublas_mode >= 0) {
+        set_i("HF_EXL3_CUBLAS", opt.exl3_cublas_mode);
+        setenv("HF_EXL3_CUBLAS_EXPLICIT", "1", 1);
+    }
     if (opt.moe_fused_gather >= 0)      set_i("HF_MOE_FUSED_GATHER", opt.moe_fused_gather);
     if (opt.moe_tile_m > 0)             set_i("HF_MOE_TILE_M", opt.moe_tile_m);
     if (opt.photon_dsa >= 0)            set_i("HF_PHOTON_DSA", opt.photon_dsa);
