@@ -118,12 +118,12 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     d_token_ids_      = arena_.alloc_typed<int32_t>(T, "token_ids");
     d_cur_pos_        = arena_.alloc_typed<int32_t>(1, "cur_pos");
     d_hidden_         = arena_.alloc_typed<float>((size_t)T * H, "hidden");
-    d_block_states_   = arena_.alloc_typed<float>((size_t)MAX_BLOCKS * T * H, "block_states");
+    d_block_states_   = arena_.alloc_typed<__nv_bfloat16>((size_t)MAX_BLOCKS * T * H, "block_states");
     d_pre_loop_hidden_= arena_.alloc_typed<float>((size_t)T * H, "pre_loop_hidden");
-    d_pre_loop_blocks_= arena_.alloc_typed<float>((size_t)MAX_BLOCKS * T * H, "pre_loop_blocks");
+    d_pre_loop_blocks_= arena_.alloc_typed<__nv_bfloat16>((size_t)MAX_BLOCKS * T * H, "pre_loop_blocks");
     d_prev_pass_hidden_= arena_.alloc_typed<float>((size_t)T * H, "prev_pass_hidden");
-    d_prev_pass_blocks_= arena_.alloc_typed<float>((size_t)MAX_BLOCKS * T * H, "prev_pass_blocks");
-    d_messages_       = arena_.alloc_typed<float>((size_t)4 * T * H, "messages");
+    d_prev_pass_blocks_= arena_.alloc_typed<__nv_bfloat16>((size_t)MAX_BLOCKS * T * H, "prev_pass_blocks");
+    d_messages_       = arena_.alloc_typed<__nv_bfloat16>((size_t)4 * T * H, "messages");
     d_attn_in_        = arena_.alloc_typed<float>((size_t)3 * T * H, "attn_in");
     d_mlp_in_         = arena_.alloc_typed<float>((size_t)T * H, "mlp_in");
     d_residual_       = arena_.alloc_typed<float>((size_t)T * H, "residual");
@@ -148,6 +148,7 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
 
     d_mg_concat_ = arena_.alloc_typed<__nv_bfloat16>((size_t)T * 2 * H, "mg_concat");
     d_mg_z_      = arena_.alloc_typed<float>((size_t)T * cfg.gate_rank, "mg_z");
+    d_mg_sq_     = arena_.alloc_typed<float>((size_t)T, "mg_sq");
     d_mg_forget_ = arena_.alloc_typed<float>((size_t)T * H, "mg_forget");
     d_mg_gain_   = arena_.alloc_typed<float>((size_t)T * H, "mg_gain");
 
@@ -292,29 +293,35 @@ void Inkling2Engine::gemm_f32(
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
 
-void Inkling2Engine::apply_message_gate(
+void Inkling2Engine::apply_message_gate_norm(
     const MessageGateWeights& gw,
     const float* d_h,
-    const float* d_m,
-    float* d_out,
+    const __nv_bfloat16* d_m,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* d_out_bf16,
     int num_tokens)
 {
     const auto& cfg = weights_.cfg;
     const int H = cfg.hidden_size;
     const int R = cfg.gate_rank;
-    launch_message_gate_prep(d_h, d_m, d_mg_concat_, num_tokens, H, cfg.rms_norm_eps, stream_);
+    launch_message_gate_prep_m_bf16(d_h, d_m, d_mg_concat_, num_tokens, H, cfg.rms_norm_eps, stream_);
     gemm_bf16_to_f32(d_mg_concat_, gw.down_weight, d_mg_z_, num_tokens, R, 2 * H);
     if (num_tokens == 1 && (R & 3) == 0) {
-        launch_message_gate_fused_m1(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_out, H, R, stream_);
+        launch_message_gate_fused_m1_m_bf16(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_mlp_in_, H, R, stream_);
+        launch_rmsnorm_f32_to_bf16(d_mlp_in_, norm_w, d_out_bf16, 1, H, cfg.rms_norm_eps, stream_);
         return;
     }
     if ((R & 3) == 0 && R <= 64) {
-        launch_message_gate_fused_batch(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_out, num_tokens, H, R, stream_);
+        launch_message_gate_fused_batch_bf16_norm(
+            d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, norm_w,
+            d_mg_sq_, d_out_bf16, num_tokens, H, R, cfg.rms_norm_eps, stream_);
         return;
     }
+    launch_bf16_to_f32(d_m, d_router_x_, num_tokens * H, stream_);
     gemm_f32(d_mg_z_, gw.forget_weight, d_mg_forget_, num_tokens, H, R);
     gemm_f32(d_mg_z_, gw.gain_weight, d_mg_gain_, num_tokens, H, R);
-    launch_message_gate_apply(d_h, d_m, d_mg_forget_, d_mg_gain_, d_out, num_tokens, H, stream_);
+    launch_message_gate_apply(d_h, d_router_x_, d_mg_forget_, d_mg_gain_, d_mlp_in_, num_tokens, H, stream_);
+    launch_rmsnorm_f32_to_bf16(d_mlp_in_, norm_w, d_out_bf16, num_tokens, H, cfg.rms_norm_eps, stream_);
 }
 
 void Inkling2Engine::run_layer(
@@ -323,9 +330,9 @@ void Inkling2Engine::run_layer(
     int start_pos,
     const int32_t* d_pos,
     float* d_hidden,
-    float* d_block_states,
+    __nv_bfloat16* d_block_states,
     int& num_blocks,
-    const float* d_messages,
+    const __nv_bfloat16* d_messages,
     bool record_conv_hist)
 {
     const auto& cfg = weights_.cfg;
@@ -357,7 +364,7 @@ void Inkling2Engine::run_layer(
     if (!lw.is_global) {
         const float* attn_h = d_hidden;
         if (lw.attn_res_query != nullptr) {
-            launch_block_attn_res_f32(
+            launch_block_attn_res_bf16_to_f32(
                 d_block_states, d_hidden, lw.attn_res_query, d_attn_in_,
                 num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
             attn_h = d_attn_in_;
@@ -367,29 +374,27 @@ void Inkling2Engine::run_layer(
             k_in = d_norm_q_;
             v_in = d_norm_q_;
         } else {
-            apply_message_gate(lw.ctrl_q, attn_h, d_messages + 0 * th, d_mlp_in_, num_tokens);
-            launch_rmsnorm_f32_to_bf16(d_mlp_in_, lw.attn_norm, d_norm_q_, num_tokens, H, cfg.rms_norm_eps, stream_);
-            apply_message_gate(lw.ctrl_k, attn_h, d_messages + 1 * th, d_mlp_in_, num_tokens);
-            launch_rmsnorm_f32_to_bf16(d_mlp_in_, lw.attn_norm, d_norm_k_, num_tokens, H, cfg.rms_norm_eps, stream_);
-            apply_message_gate(lw.ctrl_v, attn_h, d_messages + 2 * th, d_mlp_in_, num_tokens);
-            launch_rmsnorm_f32_to_bf16(d_mlp_in_, lw.attn_norm, d_norm_v_, num_tokens, H, cfg.rms_norm_eps, stream_);
+            apply_message_gate_norm(lw.ctrl_q, attn_h, d_messages + 0 * th, lw.attn_norm, d_norm_q_, num_tokens);
+            apply_message_gate_norm(lw.ctrl_k, attn_h, d_messages + 1 * th, lw.attn_norm, d_norm_k_, num_tokens);
+            apply_message_gate_norm(lw.ctrl_v, attn_h, d_messages + 2 * th, lw.attn_norm, d_norm_v_, num_tokens);
         }
     } else {
         // Global attention layer: 3 separate attention_input queries (q, k, v)
-        launch_block_attn_res_f32(
+        launch_block_attn_res_bf16_to_f32(
             d_block_states, d_hidden, lw.attn_res_query, d_attn_in_,
             num_blocks, num_tokens, H, 3, cfg.rms_norm_eps, stream_);
         float* q_h = d_attn_in_ + 0 * th;
         float* k_h = d_attn_in_ + 1 * th;
         float* v_h = d_attn_in_ + 2 * th;
         if (d_messages != nullptr) {
-            apply_message_gate(lw.ctrl_q, q_h, d_messages + 0 * th, q_h, num_tokens);
-            apply_message_gate(lw.ctrl_k, k_h, d_messages + 1 * th, k_h, num_tokens);
-            apply_message_gate(lw.ctrl_v, v_h, d_messages + 2 * th, v_h, num_tokens);
+            apply_message_gate_norm(lw.ctrl_q, q_h, d_messages + 0 * th, lw.q_input_norm, d_norm_q_, num_tokens);
+            apply_message_gate_norm(lw.ctrl_k, k_h, d_messages + 1 * th, lw.k_input_norm, d_norm_k_, num_tokens);
+            apply_message_gate_norm(lw.ctrl_v, v_h, d_messages + 2 * th, lw.v_input_norm, d_norm_v_, num_tokens);
+        } else {
+            launch_rmsnorm_f32_to_bf16(q_h, lw.q_input_norm, d_norm_q_, num_tokens, H, cfg.rms_norm_eps, stream_);
+            launch_rmsnorm_f32_to_bf16(k_h, lw.k_input_norm, d_norm_k_, num_tokens, H, cfg.rms_norm_eps, stream_);
+            launch_rmsnorm_f32_to_bf16(v_h, lw.v_input_norm, d_norm_v_, num_tokens, H, cfg.rms_norm_eps, stream_);
         }
-        launch_rmsnorm_f32_to_bf16(q_h, lw.q_input_norm, d_norm_q_, num_tokens, H, cfg.rms_norm_eps, stream_);
-        launch_rmsnorm_f32_to_bf16(k_h, lw.k_input_norm, d_norm_k_, num_tokens, H, cfg.rms_norm_eps, stream_);
-        launch_rmsnorm_f32_to_bf16(v_h, lw.v_input_norm, d_norm_v_, num_tokens, H, cfg.rms_norm_eps, stream_);
     }
 
     double lt1 = lnow(); // after pre_norm + msg_gate
@@ -456,11 +461,9 @@ void Inkling2Engine::run_layer(
     launch_sconv_static_bf16(d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_sconv_bf16_, num_tokens, H, stream_,
                              record_conv_hist ? st.attn_conv_hist : nullptr);
 
-    // 6. Block boundary & attention residual
+    // 6. Block boundary & attention residual (block_states stored in BF16)
     if (is_block_boundary) {
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_block_states + (size_t)num_blocks * th, d_block_res_, th * sizeof(float),
-            cudaMemcpyDeviceToDevice, stream_));
+        launch_f32_to_bf16(d_block_res_, d_block_states + (size_t)num_blocks * th, int(th), stream_);
         num_blocks++;
         launch_bf16_to_f32(d_sconv_bf16_, d_residual_, int(th), stream_);
     } else {
@@ -468,13 +471,14 @@ void Inkling2Engine::run_layer(
     }
 
     // 7. Block Attention Residual for MLP input + optional MLP message gate
-    launch_block_attn_res_f32(
+    launch_block_attn_res_bf16_to_f32(
         d_block_states, d_residual_, lw.mlp_res_query, d_mlp_in_,
         num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
     if (d_messages != nullptr) {
-        apply_message_gate(lw.ctrl_mlp, d_mlp_in_, d_messages + 3 * th, d_mlp_in_, num_tokens);
+        apply_message_gate_norm(lw.ctrl_mlp, d_mlp_in_, d_messages + 3 * th, lw.mlp_norm, d_proj_bf16_, num_tokens);
+    } else {
+        launch_rmsnorm_f32_to_bf16(d_mlp_in_, lw.mlp_norm, d_proj_bf16_, num_tokens, H, cfg.rms_norm_eps, stream_);
     }
-    launch_rmsnorm_f32_to_bf16(d_mlp_in_, lw.mlp_norm, d_proj_bf16_, num_tokens, H, cfg.rms_norm_eps, stream_);
     double lt5 = lnow(); // after gate+wo+sconv+mlp_res+mlp_mg+mlp_norm
 
     // 8. Sparse MoE Router (BF16 WMMA on prefill, FP32 on decode) + NVFP4 / MXFP8 Experts + Post-MLP ShortConv
@@ -552,7 +556,7 @@ void Inkling2Engine::run_decode_step_body() {
     HF_CUDA_CHECK(cudaMemcpyAsync(d_pre_loop_hidden_, d_hidden_, th * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
     if (num_pre_loop_blocks > 0) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_pre_loop_blocks_, d_block_states_, (size_t)num_pre_loop_blocks * th * sizeof(float),
+            d_pre_loop_blocks_, d_block_states_, (size_t)num_pre_loop_blocks * th * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream_));
     }
 
@@ -566,7 +570,7 @@ void Inkling2Engine::run_decode_step_body() {
         if (num_prev_blocks > 0) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_prev_pass_blocks_, d_block_states_ + (size_t)skip * th,
-                (size_t)num_prev_blocks * th * sizeof(float),
+                (size_t)num_prev_blocks * th * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, stream_));
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -575,14 +579,14 @@ void Inkling2Engine::run_decode_step_body() {
             d_hidden_, d_pre_loop_hidden_, th * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
         if (num_pre_loop_blocks > 0) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_block_states_, d_pre_loop_blocks_, (size_t)num_pre_loop_blocks * th * sizeof(float),
+                d_block_states_, d_pre_loop_blocks_, (size_t)num_pre_loop_blocks * th * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, stream_));
         }
         num_blocks = num_pre_loop_blocks;
 
         for (int i = 0; i < n_loop; ++i, ++logical_idx) {
             const float* q_ptr = weights_.cross_pass_queries + (size_t)i * 4 * H;
-            launch_block_attn_res_f32(
+            launch_block_attn_res_bf16_to_bf16(
                 d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
                 num_prev_blocks, 1, H, 4, cfg.rms_norm_eps, stream_);
             run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, d_messages_);
@@ -593,7 +597,7 @@ void Inkling2Engine::run_decode_step_body() {
         run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr);
     }
 
-    launch_block_attn_res_f32(
+    launch_block_attn_res_bf16_to_f32(
         d_block_states_, d_hidden_, weights_.final_res_query, d_mlp_in_,
         num_blocks, 1, H, 1, cfg.rms_norm_eps, stream_);
     launch_rmsnorm_f32_to_bf16(d_mlp_in_, weights_.final_norm, d_proj_bf16_, 1, H, cfg.rms_norm_eps, stream_);
@@ -683,7 +687,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
     HF_CUDA_CHECK(cudaMemcpyAsync(d_pre_loop_hidden_, d_hidden_, th * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
     if (num_pre_loop_blocks > 0) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_pre_loop_blocks_, d_block_states_, (size_t)num_pre_loop_blocks * th * sizeof(float),
+            d_pre_loop_blocks_, d_block_states_, (size_t)num_pre_loop_blocks * th * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream_));
     }
 
@@ -701,7 +705,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
         if (num_prev_blocks > 0) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_prev_pass_blocks_, d_block_states_ + (size_t)skip * th,
-                (size_t)num_prev_blocks * th * sizeof(float),
+                (size_t)num_prev_blocks * th * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, stream_));
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -712,14 +716,14 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
             d_hidden_, d_pre_loop_hidden_, th * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
         if (num_pre_loop_blocks > 0) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_block_states_, d_pre_loop_blocks_, (size_t)num_pre_loop_blocks * th * sizeof(float),
+                d_block_states_, d_pre_loop_blocks_, (size_t)num_pre_loop_blocks * th * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, stream_));
         }
         num_blocks = num_pre_loop_blocks;
 
         for (int i = 0; i < n_loop; ++i, ++logical_idx) {
             const float* q_ptr = weights_.cross_pass_queries + (size_t)i * 4 * H;
-            launch_block_attn_res_f32(
+            launch_block_attn_res_bf16_to_bf16(
                 d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
                 num_prev_blocks, num_tokens, H, 4, cfg.rms_norm_eps, stream_);
             maybe_tap(logical_idx);
@@ -737,7 +741,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
 
     // 6. Final Block Attention Residual -> Final RMSNorm -> Unembed -> Logit Softcap
     if (verify_all_logits || capture_taps_) {
-        launch_block_attn_res_f32(
+        launch_block_attn_res_bf16_to_f32(
             d_block_states_, d_hidden_, weights_.final_res_query, d_mlp_in_,
             num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
         launch_rmsnorm_f32_to_bf16(d_mlp_in_, weights_.final_norm, d_proj_bf16_, num_tokens, H, cfg.rms_norm_eps, stream_);
@@ -766,7 +770,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
             launch_softcap_f32(d_logits_, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream_);
         }
     } else if (compute_last_logits) {
-        launch_block_attn_res_f32(
+        launch_block_attn_res_bf16_to_f32(
             d_block_states_, d_hidden_, weights_.final_res_query, d_mlp_in_,
             num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
         const float* last_h = d_mlp_in_ + (size_t)(num_tokens - 1) * H;

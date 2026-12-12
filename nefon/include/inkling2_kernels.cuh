@@ -207,7 +207,7 @@ void launch_gemv_q4_to_f32(
     int M, int N, int K,
     cudaStream_t stream);
 
-// Fused batched MessageGate second stage for small num_tokens <= 8 (R multiple of 4):
+// Fused batched MessageGate second stage (R multiple of 4):
 void launch_message_gate_fused_batch(
     const float* z,                   // [T, R]
     const float* forget_w,            // [H, R]
@@ -218,6 +218,69 @@ void launch_message_gate_fused_batch(
     int num_tokens,
     int hidden_size,
     int gate_rank,
+    cudaStream_t stream);
+
+// BF16 block_states BlockAttnRes (halves DRAM reads on block_states; partial remains FP32):
+void launch_block_attn_res_bf16_to_f32(
+    const __nv_bfloat16* block_states, // [num_blocks, T, H] BF16
+    const float* partial,              // [T, H] FP32
+    const float* queries,              // [num_queries, H] FP32
+    float* out,                        // [num_queries, T, H] FP32
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps,
+    cudaStream_t stream);
+
+void launch_block_attn_res_bf16_to_bf16(
+    const __nv_bfloat16* block_states, // [num_blocks, T, H] BF16
+    const float* partial,              // [T, H] FP32
+    const float* queries,              // [num_queries, H] FP32
+    __nv_bfloat16* out,                // [num_queries, T, H] BF16
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps,
+    cudaStream_t stream);
+
+// MessageGate prep reading BF16 messages m:
+void launch_message_gate_prep_m_bf16(
+    const float* h,                    // [T, H] FP32
+    const __nv_bfloat16* m,            // [T, H] BF16
+    __nv_bfloat16* out_concat,         // [T, 2*H] BF16
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+// Fused M=1 MessageGate reading BF16 messages m:
+void launch_message_gate_fused_m1_m_bf16(
+    const float* z,                    // [R]
+    const float* forget_w,             // [H, R]
+    const float* gain_w,               // [H, R]
+    const float* h,                    // [H] FP32
+    const __nv_bfloat16* m,            // [H] BF16
+    float* out,                        // [H] FP32
+    int hidden_size,
+    int gate_rank,
+    cudaStream_t stream);
+
+// Fused MessageGate -> BF16 output + per-token sum-of-squares, followed by in-place BF16 RMSNorm:
+void launch_message_gate_fused_batch_bf16_norm(
+    const float* z,                    // [T, R]
+    const float* forget_w,             // [H, R]
+    const float* gain_w,               // [H, R]
+    const float* h,                    // [T, H] FP32
+    const __nv_bfloat16* m,            // [T, H] BF16
+    const __nv_bfloat16* norm_w,       // [H] BF16
+    float* sq_scratch,                 // [T] FP32
+    __nv_bfloat16* out_bf16,           // [T, H] BF16 (normalized!)
+    int num_tokens,
+    int hidden_size,
+    int gate_rank,
+    float eps,
     cudaStream_t stream);
 
 void launch_gemv_f32_to_f32(

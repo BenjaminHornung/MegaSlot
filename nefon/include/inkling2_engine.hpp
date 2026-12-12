@@ -98,19 +98,20 @@ private:
         int num_tokens,
         int start_pos,
         const int32_t* d_pos,
-        float* d_hidden,          // [T, H] FP32 (in/out)
-        float* d_block_states,    // [MAX_BLOCKS, T, H] FP32
+        float* d_hidden,                  // [T, H] FP32 (in/out)
+        __nv_bfloat16* d_block_states,    // [MAX_BLOCKS, T, H] BF16
         int& num_blocks,
-        const float* d_messages,  // nullable [4, T, H] FP32 (q, k, v, mlp)
+        const __nv_bfloat16* d_messages,  // nullable [4, T, H] BF16 (q, k, v, mlp)
         bool record_conv_hist = false);
 
     void run_decode_step_body();
 
-    void apply_message_gate(
+    void apply_message_gate_norm(
         const MessageGateWeights& gw,
         const float* d_h,
-        const float* d_m,
-        float* d_out,
+        const __nv_bfloat16* d_m,
+        const __nv_bfloat16* norm_w,
+        __nv_bfloat16* d_out_bf16,
         int num_tokens);
 
     void gemm_bf16(
@@ -164,13 +165,13 @@ private:
     // Pre-allocated scratch buffers (for up to max_chunk_tokens)
     int32_t* d_token_ids_       = nullptr; // [T]
     int32_t* d_cur_pos_         = nullptr; // [1] device scalar for HIP graph decode
-    float* d_hidden_            = nullptr; // [T, H]
-    float* d_block_states_      = nullptr; // [MAX_BLOCKS, T, H]
-    float* d_pre_loop_hidden_   = nullptr; // [T, H]
-    float* d_pre_loop_blocks_   = nullptr; // [MAX_BLOCKS, T, H]
-    float* d_prev_pass_hidden_  = nullptr; // [T, H]
-    float* d_prev_pass_blocks_  = nullptr; // [MAX_BLOCKS, T, H]
-    float* d_messages_          = nullptr; // [4, T, H]
+    float* d_hidden_                  = nullptr; // [T, H] FP32
+    __nv_bfloat16* d_block_states_    = nullptr; // [MAX_BLOCKS, T, H] BF16
+    float* d_pre_loop_hidden_         = nullptr; // [T, H] FP32
+    __nv_bfloat16* d_pre_loop_blocks_ = nullptr; // [MAX_BLOCKS, T, H] BF16
+    float* d_prev_pass_hidden_        = nullptr; // [T, H] FP32
+    __nv_bfloat16* d_prev_pass_blocks_= nullptr; // [MAX_BLOCKS, T, H] BF16
+    __nv_bfloat16* d_messages_        = nullptr; // [4, T, H] BF16
     float* d_attn_in_           = nullptr; // [3, T, H]
     float* d_mlp_in_            = nullptr; // [T, H]
     float* d_residual_          = nullptr; // [T, H]
@@ -196,6 +197,7 @@ private:
     // MessageGate scratch
     __nv_bfloat16* d_mg_concat_ = nullptr; // [T, 2 * H]
     float* d_mg_z_              = nullptr; // [T, gate_rank]
+    float* d_mg_sq_             = nullptr; // [T]
     float* d_mg_forget_         = nullptr; // [T, H]
     float* d_mg_gain_           = nullptr; // [T, H]
 

@@ -1541,6 +1541,377 @@ __global__ void rel_logits_bf16_kernel(
     out[(size_t)row * rel_extent + e] = f32_to_bf16(acc);
 }
 
+// Helper: load 4 BF16s from aligned address as float4
+__device__ __forceinline__ float4 ld_bf16x4_as_f32(const __nv_bfloat16* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const __nv_bfloat16* b = reinterpret_cast<const __nv_bfloat16*>(&u);
+    return make_float4(bf16_to_f32(b[0]), bf16_to_f32(b[1]), bf16_to_f32(b[2]), bf16_to_f32(b[3]));
+}
+
+__device__ __forceinline__ void st_f32x4_as_bf16(__nv_bfloat16* p, float4 v) {
+    __nv_bfloat16 b[4] = {f32_to_bf16(v.x), f32_to_bf16(v.y), f32_to_bf16(v.z), f32_to_bf16(v.w)};
+    *reinterpret_cast<uint2*>(p) = *reinterpret_cast<const uint2*>(b);
+}
+
+// BF16 block_states BlockAttnRes (halves DRAM reads on block_states; partial remains FP32)
+template <int BLOCK_THREADS, typename OutT>
+__global__ void block_attn_res_bf16_states_kernel(
+    const __nv_bfloat16* __restrict__ block_states, // [num_blocks, T, H] BF16
+    const float* __restrict__ partial,              // [T, H] FP32
+    const float* __restrict__ queries,              // [num_queries, H] FP32
+    OutT* __restrict__ out,                         // [num_queries, T, H]
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps)
+{
+    constexpr int MAX_S = 8;
+    constexpr int MAX_Q = 4;
+    __shared__ float smem[BLOCK_THREADS / 32];
+    __shared__ float inv_rms_s[MAX_S];
+    __shared__ float weights_qs[MAX_Q][MAX_S];
+
+    const int t = blockIdx.x;
+    const int num_states = num_blocks + 1;
+    const float scale = rsqrtf(float(hidden_size));
+    const bool vec4 = ((hidden_size & 3) == 0);
+    const int h4 = hidden_size >> 2;
+
+    for (int s = 0; s < num_states; ++s) {
+        const bool is_blk = (s < num_blocks);
+        const __nv_bfloat16* b_src = is_blk ? (block_states + ((size_t)s * num_tokens + t) * hidden_size) : nullptr;
+        const float* p_src = is_blk ? nullptr : (partial + (size_t)t * hidden_size);
+        float sq = 0.0f;
+        float dots[MAX_Q];
+#pragma unroll
+        for (int q = 0; q < MAX_Q; ++q) dots[q] = 0.0f;
+
+        if (vec4) {
+            for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+                const float4 v = is_blk ? ld_bf16x4_as_f32(b_src + i * 4)
+                                        : reinterpret_cast<const float4*>(p_src)[i];
+                sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#pragma unroll
+                for (int q = 0; q < MAX_Q; ++q) {
+                    if (q < num_queries) {
+                        const float4 qv = reinterpret_cast<const float4*>(queries + (size_t)q * hidden_size)[i];
+                        dots[q] += qv.x * v.x + qv.y * v.y + qv.z * v.z + qv.w * v.w;
+                    }
+                }
+            }
+        } else {
+            for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+                const float v = is_blk ? bf16_to_f32(b_src[i]) : p_src[i];
+                sq += v * v;
+#pragma unroll
+                for (int q = 0; q < MAX_Q; ++q) {
+                    if (q < num_queries) {
+                        dots[q] += queries[(size_t)q * hidden_size + i] * v;
+                    }
+                }
+            }
+        }
+        const float sum_sq = block_sum<BLOCK_THREADS>(sq, smem);
+        const float ir = rsqrtf(sum_sq / float(hidden_size) + eps);
+        if (threadIdx.x == 0) inv_rms_s[s] = ir;
+#pragma unroll
+        for (int q = 0; q < MAX_Q; ++q) {
+            if (q < num_queries) {
+                const float total = block_sum<BLOCK_THREADS>(dots[q], smem);
+                if (threadIdx.x == 0) weights_qs[q][s] = total * ir * scale;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        for (int q = 0; q < num_queries; ++q) {
+            float m = -FLT_MAX;
+            for (int s = 0; s < num_states; ++s) {
+                if (weights_qs[q][s] > m) m = weights_qs[q][s];
+            }
+            float denom = 0.0f;
+            for (int s = 0; s < num_states; ++s) {
+                weights_qs[q][s] = expf(weights_qs[q][s] - m);
+                denom += weights_qs[q][s];
+            }
+            const float inv_denom = 1.0f / denom;
+            for (int s = 0; s < num_states; ++s) {
+                weights_qs[q][s] *= inv_denom;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (vec4) {
+        for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+            float4 acc[MAX_Q];
+#pragma unroll
+            for (int q = 0; q < MAX_Q; ++q) acc[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+            for (int s = 0; s < num_states; ++s) {
+                const bool is_blk = (s < num_blocks);
+                const float4 v = is_blk
+                    ? ld_bf16x4_as_f32(block_states + ((size_t)s * num_tokens + t) * hidden_size + i * 4)
+                    : reinterpret_cast<const float4*>(partial + (size_t)t * hidden_size)[i];
+                const float ir = inv_rms_s[s];
+                const float vx = v.x * ir, vy = v.y * ir, vz = v.z * ir, vw = v.w * ir;
+#pragma unroll
+                for (int q = 0; q < MAX_Q; ++q) {
+                    if (q < num_queries) {
+                        const float w = weights_qs[q][s];
+                        acc[q].x += w * vx;
+                        acc[q].y += w * vy;
+                        acc[q].z += w * vz;
+                        acc[q].w += w * vw;
+                    }
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < MAX_Q; ++q) {
+                if (q < num_queries) {
+                    OutT* dst = out + ((size_t)q * num_tokens + t) * hidden_size + i * 4;
+                    if constexpr (sizeof(OutT) == 4) {
+                        *reinterpret_cast<float4*>(dst) = acc[q];
+                    } else {
+                        st_f32x4_as_bf16(dst, acc[q]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+            float acc[MAX_Q];
+#pragma unroll
+            for (int q = 0; q < MAX_Q; ++q) acc[q] = 0.0f;
+
+            for (int s = 0; s < num_states; ++s) {
+                const float raw = (s < num_blocks)
+                    ? bf16_to_f32(block_states[((size_t)s * num_tokens + t) * hidden_size + i])
+                    : partial[(size_t)t * hidden_size + i];
+                const float val = raw * inv_rms_s[s];
+#pragma unroll
+                for (int q = 0; q < MAX_Q; ++q) {
+                    if (q < num_queries) acc[q] += weights_qs[q][s] * val;
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < MAX_Q; ++q) {
+                if (q < num_queries) {
+                    OutT* dst = out + ((size_t)q * num_tokens + t) * hidden_size + i;
+                    if constexpr (sizeof(OutT) == 4) {
+                        *dst = acc[q];
+                    } else {
+                        *dst = f32_to_bf16(acc[q]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int BLOCK_THREADS>
+__global__ void message_gate_prep_m_bf16_kernel(
+    const float* __restrict__ h,
+    const __nv_bfloat16* __restrict__ m,
+    __nv_bfloat16* __restrict__ out_concat,
+    int hidden_size,
+    float eps)
+{
+    __shared__ float smem[BLOCK_THREADS / 32];
+    const int t = blockIdx.x;
+    const float* h_row = h + (size_t)t * hidden_size;
+    const __nv_bfloat16* m_row = m + (size_t)t * hidden_size;
+    __nv_bfloat16* out_row = out_concat + (size_t)t * (2 * hidden_size);
+
+    float sq_h = 0.0f, sq_m = 0.0f;
+    if ((hidden_size & 3) == 0) {
+        const int h4 = hidden_size >> 2;
+        const float4* h4p = reinterpret_cast<const float4*>(h_row);
+        for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+            const float4 vh = h4p[i];
+            const float4 vm = ld_bf16x4_as_f32(m_row + i * 4);
+            sq_h += vh.x * vh.x + vh.y * vh.y + vh.z * vh.z + vh.w * vh.w;
+            sq_m += vm.x * vm.x + vm.y * vm.y + vm.z * vm.z + vm.w * vm.w;
+        }
+        const float inv_h = rsqrtf(block_sum<BLOCK_THREADS>(sq_h, smem) / float(hidden_size) + eps);
+        const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+        for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+            const float4 vh = h4p[i];
+            const float4 vm = ld_bf16x4_as_f32(m_row + i * 4);
+            st_f32x4_as_bf16(out_row + i * 4,
+                             make_float4(vh.x * inv_h, vh.y * inv_h, vh.z * inv_h, vh.w * inv_h));
+            st_f32x4_as_bf16(out_row + hidden_size + i * 4,
+                             make_float4(vm.x * inv_m, vm.y * inv_m, vm.z * inv_m, vm.w * inv_m));
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+            const float vh = h_row[i];
+            const float vm = bf16_to_f32(m_row[i]);
+            sq_h += vh * vh;
+            sq_m += vm * vm;
+        }
+        const float inv_h = rsqrtf(block_sum<BLOCK_THREADS>(sq_h, smem) / float(hidden_size) + eps);
+        const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+        for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+            out_row[i]               = f32_to_bf16(h_row[i] * inv_h);
+            out_row[hidden_size + i] = f32_to_bf16(bf16_to_f32(m_row[i]) * inv_m);
+        }
+    }
+}
+
+__global__ void message_gate_fused_m1_m_bf16_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ forget_w,
+    const float* __restrict__ gain_w,
+    const float* __restrict__ h,
+    const __nv_bfloat16* __restrict__ m,
+    float* __restrict__ out,
+    int hidden_size,
+    int gate_rank)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + warp;
+    if (row >= hidden_size) return;
+
+    const float4* z4  = reinterpret_cast<const float4*>(z);
+    const float4* fw4 = reinterpret_cast<const float4*>(forget_w + (size_t)row * gate_rank);
+    const float4* gw4 = reinterpret_cast<const float4*>(gain_w   + (size_t)row * gate_rank);
+    const int r4 = gate_rank >> 2;
+
+    float f_acc = 0.0f, g_acc = 0.0f;
+    for (int i = lane; i < r4; i += 32) {
+        const float4 zv = z4[i];
+        const float4 fv = fw4[i];
+        const float4 gv = gw4[i];
+        f_acc += zv.x * fv.x + zv.y * fv.y + zv.z * fv.z + zv.w * fv.w;
+        g_acc += zv.x * gv.x + zv.y * gv.y + zv.z * gv.z + zv.w * gv.w;
+    }
+    f_acc = warp_sum(f_acc);
+    g_acc = warp_sum(g_acc);
+    if (lane == 0) {
+        out[row] = (1.0f - tanhf(f_acc)) * h[row] + tanhf(g_acc) * bf16_to_f32(m[row]);
+    }
+}
+
+__global__ void message_gate_fused_batch_bf16_sq_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ forget_w,
+    const float* __restrict__ gain_w,
+    const float* __restrict__ h,
+    const __nv_bfloat16* __restrict__ m,
+    __nv_bfloat16* __restrict__ out_bf16,
+    float* __restrict__ sq_out,
+    int num_tokens,
+    int hidden_size,
+    int gate_rank)
+{
+    constexpr int TILE_T = 64;
+    constexpr int TILE_N = 64;
+    constexpr int T_PER_THR = 16;
+    __shared__ float s_z[TILE_T][64];
+    __shared__ float s_fw[TILE_N][16];
+    __shared__ float s_gw[TILE_N][16];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int n0   = blockIdx.x * TILE_N;
+    const int t0   = blockIdx.y * TILE_T;
+    const int cnt  = min(TILE_T, num_tokens - t0);
+
+    const int total_z = cnt * gate_rank;
+    for (int idx = tid; idx < total_z; idx += 256) {
+        const int dt = idx / gate_rank;
+        const int r  = idx - dt * gate_rank;
+        s_z[dt][r] = z[(size_t)(t0 + dt) * gate_rank + r];
+    }
+
+    const int row_local = tid & 63;
+    const int t_grp     = tid >> 6;
+    const int dt_base   = t_grp * T_PER_THR;
+    const int row       = n0 + row_local;
+
+    const int w_r   = tid >> 2;
+    const int w_k4  = tid & 3;
+    const int w_glb = min(n0 + w_r, hidden_size - 1);
+
+    float f_acc[T_PER_THR] = {};
+    float g_acc[T_PER_THR] = {};
+
+    for (int k0 = 0; k0 < gate_rank; k0 += 16) {
+        const int k_off = k0 + w_k4 * 4;
+        if (k_off < gate_rank) {
+            *reinterpret_cast<float4*>(&s_fw[w_r][w_k4 * 4]) =
+                *reinterpret_cast<const float4*>(forget_w + (size_t)w_glb * gate_rank + k_off);
+            *reinterpret_cast<float4*>(&s_gw[w_r][w_k4 * 4]) =
+                *reinterpret_cast<const float4*>(gain_w + (size_t)w_glb * gate_rank + k_off);
+        }
+        __syncthreads();
+
+        if (row < hidden_size && dt_base < cnt) {
+            const int k_iters = min(4, (gate_rank - k0) >> 2);
+            for (int i4 = 0; i4 < k_iters; ++i4) {
+                const float4 fv = reinterpret_cast<const float4*>(s_fw[row_local])[i4];
+                const float4 gv = reinterpret_cast<const float4*>(s_gw[row_local])[i4];
+                const int zk4 = (k0 >> 2) + i4;
+#pragma unroll
+                for (int dt = 0; dt < T_PER_THR; ++dt) {
+                    const float4 zv = reinterpret_cast<const float4*>(s_z[dt_base + dt])[zk4];
+                    f_acc[dt] += zv.x * fv.x + zv.y * fv.y + zv.z * fv.z + zv.w * fv.w;
+                    g_acc[dt] += zv.x * gv.x + zv.y * gv.y + zv.z * gv.z + zv.w * gv.w;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const bool valid_row = (row < hidden_size);
+#pragma unroll
+    for (int dt = 0; dt < T_PER_THR; ++dt) {
+        const int t_loc = dt_base + dt;
+        if (t_loc < cnt) {
+            float v = 0.0f;
+            if (valid_row) {
+                const size_t idx = (size_t)(t0 + t_loc) * hidden_size + row;
+                v = (1.0f - tanhf(f_acc[dt])) * h[idx] + tanhf(g_acc[dt]) * bf16_to_f32(m[idx]);
+                out_bf16[idx] = f32_to_bf16(v);
+            }
+            const float wsq = warp_sum(v * v);
+            if (lane == 0) {
+                atomicAdd(&sq_out[t0 + t_loc], wsq);
+            }
+        }
+    }
+}
+
+__global__ void rmsnorm_scale_bf16_inplace_kernel(
+    __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ sq,
+    const __nv_bfloat16* __restrict__ norm_w,
+    int hidden_size,
+    float eps)
+{
+    const int t = blockIdx.y;
+    const float inv_rms = rsqrtf(sq[t] / float(hidden_size) + eps);
+    __nv_bfloat16* row = x + (size_t)t * hidden_size;
+    if ((hidden_size & 3) == 0) {
+        const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+        const int h4 = hidden_size >> 2;
+        if (i4 >= h4) return;
+        const float4 v = ld_bf16x4_as_f32(row + i4 * 4);
+        const float4 w = ld_bf16x4_as_f32(norm_w + i4 * 4);
+        st_f32x4_as_bf16(row + i4 * 4,
+                         make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y,
+                                     v.z * inv_rms * w.z, v.w * inv_rms * w.w));
+    } else {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= hidden_size) return;
+        row[i] = f32_to_bf16(bf16_to_f32(row[i]) * inv_rms * bf16_to_f32(norm_w[i]));
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -2028,6 +2399,96 @@ void launch_rel_logits_bf16(
     if (num_rows <= 0 || rel_extent <= 0) return;
     dim3 grid((rel_extent + 255) / 256, num_rows);
     rel_logits_bf16_kernel<<<grid, 256, 0, stream>>>(rel_st, rel_proj, out, rel_extent, d_rel);
+}
+
+void launch_block_attn_res_bf16_to_f32(
+    const __nv_bfloat16* block_states,
+    const float* partial,
+    const float* queries,
+    float* out,
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    block_attn_res_bf16_states_kernel<256, float><<<num_tokens, 256, 0, stream>>>(
+        block_states, partial, queries, out, num_blocks, num_tokens, hidden_size, num_queries, eps);
+}
+
+void launch_block_attn_res_bf16_to_bf16(
+    const __nv_bfloat16* block_states,
+    const float* partial,
+    const float* queries,
+    __nv_bfloat16* out,
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    block_attn_res_bf16_states_kernel<256, __nv_bfloat16><<<num_tokens, 256, 0, stream>>>(
+        block_states, partial, queries, out, num_blocks, num_tokens, hidden_size, num_queries, eps);
+}
+
+void launch_message_gate_prep_m_bf16(
+    const float* h,
+    const __nv_bfloat16* m,
+    __nv_bfloat16* out_concat,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    message_gate_prep_m_bf16_kernel<256><<<num_tokens, 256, 0, stream>>>(
+        h, m, out_concat, hidden_size, eps);
+}
+
+void launch_message_gate_fused_m1_m_bf16(
+    const float* z,
+    const float* forget_w,
+    const float* gain_w,
+    const float* h,
+    const __nv_bfloat16* m,
+    float* out,
+    int hidden_size,
+    int gate_rank,
+    cudaStream_t stream)
+{
+    if (hidden_size <= 0 || gate_rank <= 0) return;
+    message_gate_fused_m1_m_bf16_kernel<<<(hidden_size + 3) / 4, 128, 0, stream>>>(
+        z, forget_w, gain_w, h, m, out, hidden_size, gate_rank);
+}
+
+void launch_message_gate_fused_batch_bf16_norm(
+    const float* z,
+    const float* forget_w,
+    const float* gain_w,
+    const float* h,
+    const __nv_bfloat16* m,
+    const __nv_bfloat16* norm_w,
+    float* sq_scratch,
+    __nv_bfloat16* out_bf16,
+    int num_tokens,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || hidden_size <= 0 || gate_rank <= 0 || gate_rank > 64) return;
+    (void)cudaMemsetAsync(sq_scratch, 0, (size_t)num_tokens * sizeof(float), stream);
+    dim3 g_mg((hidden_size + 63) / 64, (num_tokens + 63) / 64);
+    message_gate_fused_batch_bf16_sq_kernel<<<g_mg, 256, 0, stream>>>(
+        z, forget_w, gain_w, h, m, out_bf16, sq_scratch, num_tokens, hidden_size, gate_rank);
+    const int n_units = ((hidden_size & 3) == 0) ? (hidden_size >> 2) : hidden_size;
+    dim3 g_rn((n_units + 255) / 256, num_tokens);
+    rmsnorm_scale_bf16_inplace_kernel<<<g_rn, 256, 0, stream>>>(
+        out_bf16, sq_scratch, norm_w, hidden_size, eps);
 }
 
 } // namespace inkling2
