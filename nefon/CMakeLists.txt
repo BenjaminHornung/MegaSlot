@@ -82,6 +82,8 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/inkling2/inkling2_chat.cpp
+    csrc/inkling2/inkling2_http_server.cpp
 )
 
 set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
@@ -237,6 +239,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_inkling2_engine PRIVATE nefon_core)
     add_test(NAME inkling2_engine COMMAND test_inkling2_engine)
     set_tests_properties(inkling2_engine PROPERTIES LABELS "gpu")
+
+    add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
+    target_link_libraries(test_inkling2_chat PRIVATE nefon_core)
+    add_test(NAME inkling2_chat COMMAND test_inkling2_chat)
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

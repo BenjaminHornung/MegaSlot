@@ -2,6 +2,10 @@
 #include "tokenizer.hpp"
 #include "http_server.hpp"
 #include "serve_cli.hpp"
+#include "inkling2_config.hpp"
+#include "inkling2_chat.hpp"
+#include "inkling2_engine.hpp"
+#include "inkling2_http_server.hpp"
 
 #include <csignal>
 #include <cstdio>
@@ -11,8 +15,10 @@
 using namespace hf;
 
 static OpenAiHttpServer* g_server = nullptr;
+static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
 static void on_signal(int) {
     if (g_server) g_server->stop();
+    if (g_inkling2_server) g_inkling2_server->stop();
 }
 
 int main(int argc, char** argv) {
@@ -44,6 +50,33 @@ int main(int argc, char** argv) {
     apply_serve_cli_env(opt);
 
     try {
+        if (detect_model_arch(opt.model_dir) == ModelArch::Inkling2_Loop) {
+            inkling2::Inkling2Tokenizer tok;
+            tok.load(opt.model_dir);
+
+            inkling2::Inkling2Engine engine;
+            inkling2::Inkling2EngineOptions iopt;
+            iopt.device_id = opt.ecfg.device_id;
+            if (opt.scfg.max_context_override > 0) {
+                iopt.max_seq_len = opt.scfg.max_context_override;
+            }
+            if (opt.ecfg.vram_arena_mib > 0) {
+                iopt.vram_budget_bytes = opt.ecfg.vram_arena_mib << 20;
+            }
+            engine.init(opt.model_dir, iopt);
+
+            if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
+                opt.scfg.model_id = "inkling-2-mini";
+            }
+            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg);
+            g_inkling2_server = &server;
+            std::signal(SIGPIPE, SIG_IGN);
+            std::signal(SIGINT, on_signal);
+            std::signal(SIGTERM, on_signal);
+            server.run();
+            return 0;
+        }
+
         Qwen4Tokenizer tok;
         tok.load(opt.model_dir);
 
