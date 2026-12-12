@@ -1584,7 +1584,12 @@ void launch_gdn_forward(
     auto* normed_f16  = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
     void* lin_scratch = sb.alloc((M > 1024) ? (448ULL << 20) : (224ULL << 20));
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Single-stream on HIP avoids 60 cross-stream MES event syncs per decode step for a 3.7 us kernel!
+    const bool overlap_ab = false;
+#else
     const bool overlap_ab = (M <= 8 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr);
+#endif
     if (overlap_ab) {
         // Fork gdn_proj_ab_gates onto stream_aux in parallel with qkv+z & conv1d (hides 3.7 us x 30 = 0.111 ms FREE!)
         HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
