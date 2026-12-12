@@ -21,7 +21,8 @@ public:
 
 private:
     int32_t sample_logits(
-        const std::vector<float>& logits,
+        const float* logits,
+        int vocab_size,
         float temperature,
         float top_p,
         int top_k,

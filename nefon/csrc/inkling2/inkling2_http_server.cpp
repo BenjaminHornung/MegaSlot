@@ -22,6 +22,39 @@ uint64_t xorshift64(uint64_t& state) {
     return x;
 }
 
+// Prompt-lookup N-gram drafter: searches `history` backwards for the longest match (n=4,3,2)
+// ending with the current suffix, and proposes up to `max_draft` continuation tokens.
+int draft_ngram_tokens(
+    const std::vector<int32_t>& history,
+    int max_draft,
+    int32_t* out_draft)
+{
+    const int n_hist = int(history.size());
+    if (n_hist < 3 || max_draft <= 0) return 0;
+    for (int ng = 4; ng >= 3; --ng) {
+        if (n_hist < ng + 1) continue;
+        // Search from most recent occurrence backwards (capped to last 4096 tokens for speed)
+        const int start_i = std::max(0, n_hist - 4096);
+        for (int i = n_hist - ng - 1; i >= start_i; --i) {
+            bool match = true;
+            for (int j = 0; j < ng; ++j) {
+                if (history[size_t(i + j)] != history[size_t(n_hist - ng + j)]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                int avail = std::min(max_draft, n_hist - (i + ng));
+                for (int k = 0; k < avail; ++k) {
+                    out_draft[k] = history[size_t(i + ng + k)];
+                }
+                return avail;
+            }
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 Inkling2HttpServer::Inkling2HttpServer(
@@ -37,13 +70,13 @@ void Inkling2HttpServer::stop() {
 }
 
 int32_t Inkling2HttpServer::sample_logits(
-    const std::vector<float>& logits,
+    const float* logits,
+    int V,
     float temperature,
     float top_p,
     int top_k,
     uint64_t& rng_state) const
 {
-    const int V = int(logits.size());
     if (temperature <= 1e-5f) {
         int32_t best = 0;
         float best_v = logits[0];
@@ -148,32 +181,93 @@ void Inkling2HttpServer::run() {
             std::lock_guard<std::mutex> lk(gen_mtx_);
             const auto t0 = std::chrono::steady_clock::now();
             engine_.reset_cache();
-            std::vector<float> logits(engine_.vocab_size());
+            const int V = engine_.vocab_size();
+            std::vector<float> logits(V);
             engine_.forward(prompt_ids.data(), int(prompt_ids.size()), logits.data());
             const auto t_prefill = std::chrono::steady_clock::now();
 
             std::vector<int32_t> gen_ids;
             gen_ids.reserve(size_t(max_tokens));
+            std::vector<int32_t> history = prompt_ids;
+            history.reserve(prompt_ids.size() + size_t(max_tokens));
             std::string finish_reason = "length";
 
-            for (int step = 0; step < max_tokens; ++step) {
-                int32_t next_tok = sample_logits(logits, temperature, top_p, top_k, rng);
-                if (tok_.is_stop_token(next_tok)) {
+            const bool use_spec = cfg_.ngram_draft && (temperature <= 1e-5f);
+            std::vector<float> verify_logits;
+            if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
+            int spec_steps = 0, spec_accepted_total = 0;
+
+            int32_t pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
+            while (int(gen_ids.size()) < max_tokens) {
+                if (tok_.is_stop_token(pending_tok)) {
                     finish_reason = "stop";
                     break;
                 }
-                gen_ids.push_back(next_tok);
-                if (step + 1 < max_tokens) {
-                    engine_.forward(&next_tok, 1, logits.data());
+                gen_ids.push_back(pending_tok);
+                history.push_back(pending_tok);
+                if (int(gen_ids.size()) >= max_tokens) break;
+
+                int32_t draft[Inkling2Engine::MAX_VERIFY_K];
+                int n_draft = 0;
+                if (use_spec) {
+                    int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - int(gen_ids.size()));
+                    n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                }
+
+                if (n_draft >= 2) {
+                    // Speculative parallel verification: [pending_tok, draft[1..n_draft]]
+                    draft[0] = pending_tok;
+                    const int K = 1 + n_draft;
+                    engine_.forward_verify(draft, K, verify_logits.data());
+
+                    int accepted_drafts = 0;
+                    int32_t bonus_tok = 0;
+                    for (int i = 0; i < K; ++i) {
+                        const float* row = verify_logits.data() + (size_t)i * V;
+                        int32_t target_tok = sample_logits(row, V, temperature, top_p, top_k, rng);
+                        if (i < n_draft && target_tok == draft[i + 1]) {
+                            accepted_drafts++;
+                        } else {
+                            bonus_tok = target_tok;
+                            break;
+                        }
+                        if (i == n_draft) {
+                            bonus_tok = target_tok;
+                        }
+                    }
+
+                    // Commit 1 (pending_tok) + accepted_drafts into KV & conv state
+                    engine_.commit_verify(1 + accepted_drafts);
+                    spec_steps++;
+                    spec_accepted_total += 1 + accepted_drafts;
+
+                    bool hit_stop = false;
+                    for (int a = 0; a < accepted_drafts && int(gen_ids.size()) < max_tokens; ++a) {
+                        int32_t t = draft[1 + a];
+                        if (tok_.is_stop_token(t)) {
+                            finish_reason = "stop";
+                            hit_stop = true;
+                            break;
+                        }
+                        gen_ids.push_back(t);
+                        history.push_back(t);
+                    }
+                    if (hit_stop) break;
+                    pending_tok = bonus_tok;
+                } else {
+                    engine_.forward(&pending_tok, 1, logits.data());
+                    pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
                 }
             }
             const auto t_end = std::chrono::steady_clock::now();
             const double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
             const double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
             const double dec_tps    = (decode_ms > 0.0 && !gen_ids.empty()) ? (1000.0 * double(gen_ids.size()) / decode_ms) : 0.0;
+            const double avg_acc    = (spec_steps > 0) ? (double(spec_accepted_total) / double(spec_steps)) : 1.0;
 
-            std::printf("[Inkling2 Req #%llu] in=%zu out=%zu | prefill=%.1fms | dec=%.2f tok/s\n",
-                        static_cast<unsigned long long>(rid), prompt_ids.size(), gen_ids.size(), prefill_ms, dec_tps);
+            std::printf("[Inkling2 Req #%llu] in=%zu out=%zu | prefill=%.1fms | dec=%.2f tok/s | spec=%d acc=%.2f\n",
+                        static_cast<unsigned long long>(rid), prompt_ids.size(), gen_ids.size(),
+                        prefill_ms, dec_tps, spec_steps, avg_acc);
 
             const std::string raw = tok_.decode(gen_ids, false);
             const auto parsed = parse_inkling2_response(raw);
@@ -207,33 +301,87 @@ void Inkling2HttpServer::run() {
             [this, prompt_ids, max_tokens, temperature, top_p, top_k, req_id, rng](size_t, httplib::DataSink& sink) mutable {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
                 engine_.reset_cache();
-                std::vector<float> logits(engine_.vocab_size());
+                const int V = engine_.vocab_size();
+                std::vector<float> logits(V);
                 engine_.forward(prompt_ids.data(), int(prompt_ids.size()), logits.data());
 
+                auto emit_tok = [&](int32_t tok_id) -> bool {
+                    std::string piece = tok_.decode_one(tok_id, true);
+                    if (piece.empty()) return true;
+                    nlohmann::json chunk = {
+                        {"id", req_id},
+                        {"object", "chat.completion.chunk"},
+                        {"model", cfg_.model_id},
+                        {"choices", {{
+                            {"index", 0},
+                            {"delta", {{"content", piece}}},
+                            {"finish_reason", nullptr}
+                        }}}
+                    };
+                    std::string line = "data: " + chunk.dump() + "\n\n";
+                    return sink.write(line.data(), line.size());
+                };
+
+                std::vector<int32_t> history = prompt_ids;
+                history.reserve(prompt_ids.size() + size_t(max_tokens));
+                const bool use_spec = cfg_.ngram_draft && (temperature <= 1e-5f);
+                std::vector<float> verify_logits;
+                if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
+
                 std::string finish_reason = "length";
-                for (int step = 0; step < max_tokens; ++step) {
-                    int32_t next_tok = sample_logits(logits, temperature, top_p, top_k, rng);
-                    if (tok_.is_stop_token(next_tok)) {
+                int emitted = 0;
+                int32_t pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
+                while (emitted < max_tokens) {
+                    if (tok_.is_stop_token(pending_tok)) {
                         finish_reason = "stop";
                         break;
                     }
-                    std::string piece = tok_.decode_one(next_tok, true);
-                    if (!piece.empty()) {
-                        nlohmann::json chunk = {
-                            {"id", req_id},
-                            {"object", "chat.completion.chunk"},
-                            {"model", cfg_.model_id},
-                            {"choices", {{
-                                {"index", 0},
-                                {"delta", {{"content", piece}}},
-                                {"finish_reason", nullptr}
-                            }}}
-                        };
-                        std::string line = "data: " + chunk.dump() + "\n\n";
-                        if (!sink.write(line.data(), line.size())) return false;
+                    if (!emit_tok(pending_tok)) return false;
+                    history.push_back(pending_tok);
+                    ++emitted;
+                    if (emitted >= max_tokens) break;
+
+                    int32_t draft[Inkling2Engine::MAX_VERIFY_K];
+                    int n_draft = 0;
+                    if (use_spec) {
+                        int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - emitted);
+                        n_draft = draft_ngram_tokens(history, max_d, draft + 1);
                     }
-                    if (step + 1 < max_tokens) {
-                        engine_.forward(&next_tok, 1, logits.data());
+                    if (n_draft >= 2) {
+                        draft[0] = pending_tok;
+                        const int K = 1 + n_draft;
+                        engine_.forward_verify(draft, K, verify_logits.data());
+                        int accepted_drafts = 0;
+                        int32_t bonus_tok = 0;
+                        for (int i = 0; i < K; ++i) {
+                            const float* row = verify_logits.data() + (size_t)i * V;
+                            int32_t target_tok = sample_logits(row, V, temperature, top_p, top_k, rng);
+                            if (i < n_draft && target_tok == draft[i + 1]) {
+                                accepted_drafts++;
+                            } else {
+                                bonus_tok = target_tok;
+                                break;
+                            }
+                            if (i == n_draft) bonus_tok = target_tok;
+                        }
+                        engine_.commit_verify(1 + accepted_drafts);
+                        bool hit_stop = false;
+                        for (int a = 0; a < accepted_drafts && emitted < max_tokens; ++a) {
+                            int32_t t = draft[1 + a];
+                            if (tok_.is_stop_token(t)) {
+                                finish_reason = "stop";
+                                hit_stop = true;
+                                break;
+                            }
+                            if (!emit_tok(t)) return false;
+                            history.push_back(t);
+                            ++emitted;
+                        }
+                        if (hit_stop) break;
+                        pending_tok = bonus_tok;
+                    } else {
+                        engine_.forward(&pending_tok, 1, logits.data());
+                        pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
                     }
                 }
                 nlohmann::json done_chunk = {
