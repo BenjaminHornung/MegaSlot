@@ -723,9 +723,9 @@ struct AdaptiveSpecController {
     float ema_step_ms = 9.0f;
     float ema_emitted = 2.0f;
     float m1_ms_per_tok = 5.82f;
-    float k_ms[6] = {5.82f, 8.00f, 9.00f, 9.60f, 10.50f, 11.40f};
+    float k_ms[8] = {5.82f, 8.00f, 9.00f, 9.60f, 10.50f, 11.40f, 12.20f, 13.00f};
     bool  m1_seeded = false;
-    bool  spec_seeded[6] = {};
+    bool  spec_seeded[8] = {};
     int   steps_in_mode = 0;
     int   m1_cooldown = 0;
     int   m1_backoff = 10;
@@ -743,14 +743,14 @@ struct AdaptiveSpecController {
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0,
               bool deterministic_mode = false, float prior_m1_ms = 0.0f) {
         enabled       = has_dfly2;
-        max_k         = std::max(1, std::min(cfg_k, 5));
+        max_k         = std::max(1, std::min(cfg_k, 7));
         use_spec      = has_dfly2;
         deterministic = deterministic_mode && (temperature > 1e-5f);
         const bool sparse = (prompt_len >= 2048);
         if (prior_m1_ms > 0.5f && prior_m1_ms < 250.0f) {
             m1_ms_per_tok = prior_m1_ms;
             m1_seeded = true;
-            for (int k = 1; k <= 5; ++k) k_ms[k] = m1_ms_per_tok * expected_spec_to_m1_ratio(k);
+            for (int k = 1; k <= 7; ++k) k_ms[k] = m1_ms_per_tok * expected_spec_to_m1_ratio(k);
         } else {
             m1_ms_per_tok = sparse ? 6.36f : 5.82f;
             k_ms[1] = sparse ? 9.50f  : 8.20f;
@@ -758,10 +758,12 @@ struct AdaptiveSpecController {
             k_ms[3] = sparse ? 11.65f : 9.60f;
             k_ms[4] = sparse ? 13.00f : 10.50f;
             k_ms[5] = sparse ? 14.35f : 11.40f;
+            k_ms[6] = sparse ? 15.20f : 12.20f;
+            k_ms[7] = sparse ? 16.00f : 13.00f;
             m1_seeded = false;
         }
-        for (int i = 0; i < 6; ++i) spec_seeded[i] = false;
-        cur_k       = (temperature >= 0.45f) ? std::min(max_k, 2) : std::min(max_k, 3);
+        for (int i = 0; i < 8; ++i) spec_seeded[i] = false;
+        cur_k       = (max_k >= 6) ? max_k : ((temperature >= 0.45f) ? std::min(max_k, 2) : std::min(max_k, 3));
         ema_acc     = (cur_k >= 3) ? 1.4f : 0.9f;
         ema_step_ms = k_ms[cur_k];
         ema_emitted = 1.0f + ema_acc;

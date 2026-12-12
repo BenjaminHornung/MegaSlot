@@ -16,6 +16,7 @@
 #include "prefix_ring_cache.cuh"
 #include "sampler_248k.cuh"
 #include "dfly2_drafter.cuh"
+#include "qwen4_dflash2.cuh"
 #include "photon_adapter.cuh"
 
 namespace hf {
@@ -194,6 +195,15 @@ public:
         double* out_verify_ms = nullptr
     );
 
+    SpeculativeAcceptResult decode_step_speculative_dflash2(
+        int64_t pending_token,
+        int draft_k,
+        const SamplingParams& params,
+        uint64_t step_counter,
+        double* out_draft_ms = nullptr,
+        double* out_verify_ms = nullptr
+    );
+
     SpeculativeAcceptResult decode_step_speculative_external(
         int64_t pending_token,
         const int64_t* draft_tokens,
@@ -203,18 +213,20 @@ public:
     );
 
     bool has_dfly2() const { return dfly2_.loaded; }
+    bool has_dflash2() const { return dflash2_.loaded(); }
     // In-place session resume and guest requests are active for this server.
     bool session_resume_enabled() const {
         return initialized_ && !cfg_.photon_mode_b && cfg_.session_resume && !tier2_kv_.enabled;
     }
     bool has_mtp() const { return weights_.mtp.loaded; }
-    bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
+    bool has_spec_drafter() const { return dflash2_.loaded() || dfly2_.loaded || weights_.mtp.loaded; }
     bool has_ngram_lookup_match(int64_t pending_token) const {
         if (!cfg_.ngram_draft) return false;
         int64_t tmp[4];
         return lookup_ngram_draft(pending_token, 4, tmp) >= 2;
     }
     int  spec_max_draft_k() const {
+        if (dflash2_.loaded()) return std::min(cfg_.dfly2_draft_k, Qwen4DFlash2::MAX_DRAFT);
         if (dfly2_.loaded) return cfg_.dfly2_draft_k;
         if (weights_.mtp.loaded) return std::min(cfg_.dfly2_draft_k, 3);
         return 0;
@@ -228,6 +240,9 @@ public:
         const SamplingParams& params,
         uint64_t step_counter
     ) {
+        if (dflash2_.loaded()) {
+            return decode_step_speculative_dflash2(pending_token, draft_k, params, step_counter);
+        }
         int64_t lookup_draft[4] = {};
         const int max_lk = std::min({4, std::max(draft_k, 2),
                                      std::max(0, total_context_capacity() - kv_.seq_len - 1)});
@@ -242,6 +257,7 @@ public:
     }
     int  dfly2_draft_k() const { return cfg_.dfly2_draft_k; }
     size_t vram_dfly2_mib() const { return dfly2_.total_vram_bytes >> 20; }
+    size_t vram_dflash2_mib() const { return dflash2_.vram_bytes() >> 20; }
     bool has_photon() const { return photon_.loaded; }
     size_t vram_photon_mib() const { return photon_.total_vram_bytes >> 20; }
     const PrefixRingCache& prefix_ring() const { return prefix_ring_; }
@@ -288,6 +304,7 @@ private:
     QsaPagedKvCache mtp_kv_;
     PrefixRingCache prefix_ring_;
     DFly2Weights dfly2_;
+    Qwen4DFlash2 dflash2_;
     PhotonAdapterWeights photon_;
     Tier2ColdKvPool tier2_kv_;
     const __nv_bfloat16* d_embed_mapped_ = nullptr; // zero-copy GPU pointer to 2MB HugePage embed_tokens
