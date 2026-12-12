@@ -1054,6 +1054,124 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
     cp_async_wait<0>();
     __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    constexpr int W_CHUNKS = TILE_M / 16; // 2 (32) or 4 (64)
+    const int n_chunks16 = (cnt + 15) >> 4;
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    wmma_fv8_t wgd[W_CHUNKS];
+    wmma_fv8_t wud[W_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < W_CHUNKS; ++c) {
+        wgd[c] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        wud[c] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+
+    for (int step = 0; step < NUM_STEPS; ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+        if (step + 1 < NUM_STEPS) {
+            issue_stage(nxt, (step + 1) * BK);
+        }
+
+        #pragma unroll 1
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_base = ks * 16;
+            uint32_t gw = __ldg(g_tr + lane);
+            uint32_t uw = __ldg(u_tr + lane);
+            g_tr += KT_STRIDE_U32;
+            u_tr += KT_STRIDE_U32;
+
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(gw, lane, a0, a1, a2, a3);
+            const wmma_hv_t wg = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+            #pragma unroll
+            for (int c = 0; c < W_CHUNKS; ++c) {
+                if (c < n_chunks16) {
+                    wgd[c] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xg[cur][c * 16 + l16][k_base], hi), wg, wgd[c]);
+                }
+            }
+
+            dq8_mul1_4bit_reg_mma_a(uw, lane, a0, a1, a2, a3);
+            const wmma_hv_t wu = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+            #pragma unroll
+            for (int c = 0; c < W_CHUNKS; ++c) {
+                if (c < n_chunks16) {
+                    wud[c] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xu[cur][c * 16 + l16][k_base], hi), wu, wud[c]);
+                }
+            }
+        }
+
+        if (step + 1 < NUM_STEPS) {
+            cp_async_wait<0>();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    const int col4 = lane << 2;
+    const int g_col = nb128 * 128 + col4;
+    const uint2 gsv = __ldg(reinterpret_cast<const uint2*>(gate_svh + static_cast<size_t>(e) * ModelConfig::MOE_INTERMEDIATE + g_col));
+    const uint2 usv = __ldg(reinterpret_cast<const uint2*>(up_svh   + static_cast<size_t>(e) * ModelConfig::MOE_INTERMEDIATE + g_col));
+    const uint2 dsu = __ldg(reinterpret_cast<const uint2*>(down_suh + static_cast<size_t>(e) * ModelConfig::MOE_INTERMEDIATE + g_col));
+    const half2 gs0 = *reinterpret_cast<const half2*>(&gsv.x), gs1 = *reinterpret_cast<const half2*>(&gsv.y);
+    const half2 us0 = *reinterpret_cast<const half2*>(&usv.x), us1 = *reinterpret_cast<const half2*>(&usv.y);
+    const half2 ds0 = *reinterpret_cast<const half2*>(&dsu.x), ds1 = *reinterpret_cast<const half2*>(&dsu.y);
+
+    #pragma unroll
+    for (int ep_p = 0; ep_p < LD_PASSES; ++ep_p) {
+        const int r_base = ep_p * 32;
+        if (r_base >= cnt) break;
+        const int r_cnt = min(32, cnt - r_base);
+        const int n_col = warp * 16 + l16;
+        #pragma unroll
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = ep_p * 2 + lc;
+            if (c < n_chunks16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r_loc = lc * 16 + wmma_acc_row(i, hi);
+                    if (r_loc < r_cnt) {
+                        smem.ep.g[r_loc][n_col] = wgd[c][i];
+                        smem.ep.u[r_loc][n_col] = wud[c][i];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int r = warp; r < r_cnt; r += 8) {
+            float4 fg = *reinterpret_cast<const float4*>(&smem.ep.g[r][col4]);
+            float4 fu = *reinterpret_cast<const float4*>(&smem.ep.u[r][col4]);
+            wht128_warp_f32(fg.x, fg.y, fg.z, fg.w, lane);
+            wht128_warp_f32(fu.x, fu.y, fu.z, fu.w, lane);
+
+            auto swiglu_f16 = [](float gv, float gsv_f, float uv, float usv_f) -> half {
+                float g = gv * gsv_f;
+                float u = uv * usv_f;
+                return __float2half((g / (1.0f + __expf(-g))) * u);
+            };
+            half h0 = swiglu_f16(fg.x, __low2float(gs0),  fu.x, __low2float(us0));
+            half h1 = swiglu_f16(fg.y, __high2float(gs0), fu.y, __high2float(us0));
+            half h2 = swiglu_f16(fg.z, __low2float(gs1),  fu.z, __low2float(us1));
+            half h3 = swiglu_f16(fg.w, __high2float(gs1), fu.w, __high2float(us1));
+
+            float d0 = __half2float(__hmul(h0, __low2half(ds0)));
+            float d1 = __half2float(__hmul(h1, __high2half(ds0)));
+            float d2 = __half2float(__hmul(h2, __low2half(ds1)));
+            float d3 = __half2float(__hmul(h3, __high2half(ds1)));
+            wht128_warp_f32(d0, d1, d2, d3, lane);
+
+            uint2 ov;
+            half2 o0 = __floats2half2_rn(d0, d1);
+            half2 o1 = __floats2half2_rn(d2, d3);
+            ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+            ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+            *reinterpret_cast<uint2*>(h_down_rot + static_cast<size_t>(off + r_base + r) * ModelConfig::MOE_INTERMEDIATE + g_col) = ov;
+        }
+        if (ep_p + 1 < LD_PASSES) __syncthreads();
+    }
+#else
     float gd[MAX_C][4], ud[MAX_C][4];
     #pragma unroll
     for (int c = 0; c < MAX_C; ++c) {
@@ -1190,6 +1308,7 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
         }
         if (ep_p + 1 < LD_PASSES) __syncthreads();
     }
+#endif
 }
 
 template <int TILE_M>
@@ -1261,6 +1380,89 @@ void moe_prefill_grouped_down_store_t_kernel(
     cp_async_wait<0>();
     __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    constexpr int W_CHUNKS = TILE_M / 16; // 2 (32) or 4 (64)
+    const int n_chunks16 = (cnt + 15) >> 4;
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    wmma_fv8_t wd[W_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < W_CHUNKS; ++c) {
+        wd[c] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+
+    for (int step = 0; step < NUM_STEPS; ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+        if (step + 1 < NUM_STEPS) {
+            issue_stage(nxt, (step + 1) * BK);
+        }
+
+        #pragma unroll 1
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_base = ks * 16;
+            uint32_t dw = __ldg(d_tr + lane);
+            d_tr += KT_STRIDE_U32;
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(dw, lane, a0, a1, a2, a3);
+            const wmma_hv_t wmat = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+
+            #pragma unroll
+            for (int c = 0; c < W_CHUNKS; ++c) {
+                if (c < n_chunks16) {
+                    wd[c] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.h[cur][c * 16 + l16][k_base], hi), wmat, wd[c]);
+                }
+            }
+        }
+
+        if (step + 1 < NUM_STEPS) {
+            cp_async_wait<0>();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    const int col4 = lane << 2;
+    const int g_col = nb128 * 128 + col4;
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(down_svh + static_cast<size_t>(e) * ModelConfig::HIDDEN_SIZE + g_col));
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+    const float sv0 = __low2float(s0), sv1 = __high2float(s0);
+    const float sv2 = __low2float(s1), sv3 = __high2float(s1);
+
+    #pragma unroll
+    for (int ep_p = 0; ep_p < LD_PASSES; ++ep_p) {
+        const int r_base = ep_p * 32;
+        if (r_base >= cnt) break;
+        const int r_cnt = min(32, cnt - r_base);
+        const int n_col = warp * 16 + l16;
+        #pragma unroll
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = ep_p * 2 + lc;
+            if (c < n_chunks16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r_loc = lc * 16 + wmma_acc_row(i, hi);
+                    if (r_loc < r_cnt) smem.d[r_loc][n_col] = wd[c][i];
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int r = warp; r < r_cnt; r += 8) {
+            float4 f = *reinterpret_cast<const float4*>(&smem.d[r][col4]);
+            wht128_warp_f32(f.x, f.y, f.z, f.w, lane);
+            const float w = sorted_w[off + r_base + r];
+            const int pair_idx = sorted_pair_idx[off + r_base + r];
+            uint2 ov;
+            half2 o0 = __floats2half2_rn(f.x * sv0 * w, f.y * sv1 * w);
+            half2 o1 = __floats2half2_rn(f.z * sv2 * w, f.w * sv3 * w);
+            ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+            ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+            *reinterpret_cast<uint2*>(pair_out_f16 + static_cast<size_t>(pair_idx) * ModelConfig::HIDDEN_SIZE + g_col) = ov;
+        }
+        if (ep_p + 1 < LD_PASSES) __syncthreads();
+    }
+#else
     float d[MAX_C][4];
     #pragma unroll
     for (int c = 0; c < MAX_C; ++c) {
@@ -1353,6 +1555,7 @@ void moe_prefill_grouped_down_store_t_kernel(
         }
         if (ep_p + 1 < LD_PASSES) __syncthreads();
     }
+#endif
 }
 
 // Gather x[sorted_tok] and apply gate_suh[e] + up_suh[e] WHT-128 for all <=16 tokens in a task!
@@ -1502,7 +1705,7 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
         }
 
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-        #pragma unroll
+        #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
             uint32_t gw = __ldg(g_tr + lane);
@@ -1742,7 +1945,7 @@ void moe_prefill_grouped_down_store_kernel(
         }
 
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-        #pragma unroll
+        #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
             uint32_t dw = __ldg(d_tr + lane);
