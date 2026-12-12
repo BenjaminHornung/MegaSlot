@@ -1917,6 +1917,7 @@ const float* HyperFoldEngine::forward_tokens(
         check_cancel();
         const int chunk = std::min(M - offset, cfg_.max_prefill_chunk);
         const bool is_last_chunk = (offset + chunk == M);
+        const bool need_df2_taps = dflash2_.loaded() && (offset + chunk > M - Qwen4DFlash2::SWA);
         const int past_len = kv_.seq_len;
 
         // Build 2-token PLE history prefix + current chunk tokens
@@ -2061,7 +2062,7 @@ const float* HyperFoldEngine::forward_tokens(
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
-            if (dflash2_.loaded()) {
+            if (need_df2_taps) {
                 const int tap_slot = dflash2_.tap_slot_for_layer(l);
                 if (tap_slot >= 0) {
                     dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, chunk, stream_compute_);
@@ -2142,8 +2143,11 @@ const float* HyperFoldEngine::forward_tokens(
 
         // Advance committed state & PLE 2-token history
         kv_.seq_len += chunk;
-        if (dflash2_.loaded()) {
-            dflash2_.ingest_taps(past_len, chunk, stream_compute_);
+        if (need_df2_taps) {
+            const int skip = std::max(0, (M - Qwen4DFlash2::SWA) - offset);
+            dflash2_.ingest_taps(past_len + skip, chunk - skip, stream_compute_, cublas_, d_work_scratch_, skip);
+        } else if (dflash2_.loaded()) {
+            dflash2_.set_ctx_len(past_len + chunk);
         }
         state_.ple_last_ids[0] = hist[chunk];
         state_.ple_last_ids[1] = hist[chunk + 1];

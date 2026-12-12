@@ -3,6 +3,7 @@
 #include "arena_allocator.cuh"
 #include "hyperfold_config.hpp"
 #include "safetensors_loader.hpp"
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -73,9 +74,16 @@ public:
         int M,
         cudaStream_t stream);
 
-    // Project `M` captured tokens in `d_taps_[0..M-1]` into the 5 draft layers' SWA-2048 KV rings
-    // starting at sequence position `start_pos` (updates `ctx_len_ = start_pos + M`).
-    void ingest_taps(int start_pos, int M, cudaStream_t stream);
+    // Project `M` captured tokens in `d_taps_[tap_offset..tap_offset+M-1]` into the 5 draft layers'
+    // SWA-2048 KV rings starting at sequence position `start_pos` (updates `ctx_len_ = start_pos + M`).
+    // When `M > 8` and `cublas`/`d_work_scratch` are provided, uses hipBLAS/cuBLAS Tensor Core GEMM.
+    void ingest_taps(
+        int start_pos,
+        int M,
+        cudaStream_t stream,
+        cublasHandle_t cublas = nullptr,
+        void* d_work_scratch = nullptr,
+        int tap_offset = 0);
 
     // Rewind context length (e.g. on cache reset / prefix rollback).
     void set_ctx_len(int len) {

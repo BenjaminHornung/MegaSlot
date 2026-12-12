@@ -88,6 +88,24 @@ __device__ __forceinline__ float q4_dot32_bf16(
     return acc * sc;
 }
 
+// 2b. Fast Q4_0 -> BF16 dequantization for prefill hipBLAS/cuBLAS Tensor Core GEMM (M > 8)
+__global__ void __launch_bounds__(256) k_q4df2_dequant_q4_to_bf16(
+    const uint8_t* __restrict__ w_q4,
+    const __nv_bfloat16* __restrict__ w_sc,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int N, int K)
+{
+    const size_t total_bytes = size_t(N) * size_t(K >> 1);
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_bytes) return;
+    const uint8_t byte = w_q4[idx];
+    const float sc = bf16_to_f32(w_sc[idx >> 4]); // 16 bytes = 32 weights per scale group
+    const float v0 = float(int(byte & 0x0Fu) - 8) * sc;
+    const float v1 = float(int(byte >> 4) - 8) * sc;
+    out_bf16[idx * 2 + 0] = f32_to_bf16(v0);
+    out_bf16[idx * 2 + 1] = f32_to_bf16(v1);
+}
+
 // 3. Vectorized Wave32 Q4 GEMM (1 <= M <= 8, K % 32 == 0): reads each weight block ONCE for all M rows!
 template <int TILE_M>
 __global__ void __launch_bounds__(128) k_q4df2_gemm_q4(
@@ -708,25 +726,56 @@ void Qwen4DFlash2::capture_tap(
         d_streams, pend_y, pend_post, d_taps_, tap_slot, NUM_TAPS, H);
 }
 
-void Qwen4DFlash2::ingest_taps(int start_pos, int M, cudaStream_t stream) {
+void Qwen4DFlash2::ingest_taps(
+    int start_pos,
+    int M,
+    cudaStream_t stream,
+    cublasHandle_t cublas,
+    void* d_work_scratch,
+    int tap_offset)
+{
     if (!loaded_ || M <= 0) return;
-    if (M > max_tap_chunk_) M = max_tap_chunk_;
+    if (tap_offset < 0) tap_offset = 0;
+    if (tap_offset + M > max_tap_chunk_) M = max_tap_chunk_ - tap_offset;
+    if (M <= 0) return;
+
+    auto gemm_q4 = [&](const __nv_bfloat16* A, const Q4Mat& mat, __nv_bfloat16* C, int m, int n, int k) {
+        if (m > 8 && cublas != nullptr && d_work_scratch != nullptr) {
+            auto* w_bf16 = static_cast<__nv_bfloat16*>(d_work_scratch);
+            const size_t total_bytes = size_t(n) * size_t(k >> 1);
+            const int blocks = int((total_bytes + 255) / 256);
+            k_q4df2_dequant_q4_to_bf16<<<blocks, 256, 0, stream>>>(mat.w, mat.scale, w_bf16, n, k);
+            const float alpha = 1.0f, beta = 0.0f;
+            if (cublasGemmEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    n, m, k, &alpha,
+                    w_bf16, CUDA_R_16BF, k,
+                    A, CUDA_R_16BF, k,
+                    &beta,
+                    C, CUDA_R_16BF, n,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("Qwen4DFlash2::ingest_taps cublasGemmEx failed");
+            }
+        } else {
+            dim3 g((n + 3) / 4, (m + 7) / 8);
+            k_q4df2_gemm_q4<8><<<g, 128, 0, stream>>>(A, mat.w, mat.scale, C, m, n, k);
+        }
+    };
 
     // Project [M, 5*H] -> [M, H] via Q4 fc_ + hidden_norm_
-    dim3 g_fc((H + 3) / 4, (M + 7) / 8);
-    k_q4df2_gemm_q4<8><<<g_fc, 128, 0, stream>>>(d_taps_, fc_.w, fc_.scale, d_ctx_h_, M, H, NUM_TAPS * H);
+    const __nv_bfloat16* taps_ptr = d_taps_ + size_t(tap_offset) * NUM_TAPS * H;
+    gemm_q4(taps_ptr, fc_, d_ctx_h_, M, H, NUM_TAPS * H);
     k_q4df2_rmsnorm<<<M, 256, 0, stream>>>(d_ctx_h_, hidden_norm_, d_ctx_h_, H, rms_eps_);
 
     // Project K/V into each draft layer's SWA-2048 ring buffer
     const int kv_dim = H_KV * HEAD_DIM;
-    dim3 g_kv((kv_dim + 3) / 4, (M + 7) / 8);
     dim3 g_rope(H_KV, M);
     const int wr_blocks = (M * kv_dim + 255) / 256;
 
     for (int l = 0; l < NUM_LAYERS; ++l) {
         auto& lw = layers_[l];
-        k_q4df2_gemm_q4<8><<<g_kv, 128, 0, stream>>>(d_ctx_h_, lw.k_proj.w, lw.k_proj.scale, d_ctx_k_, M, kv_dim, H);
-        k_q4df2_gemm_q4<8><<<g_kv, 128, 0, stream>>>(d_ctx_h_, lw.v_proj.w, lw.v_proj.scale, d_ctx_v_, M, kv_dim, H);
+        gemm_q4(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
+        gemm_q4(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
         k_q4df2_headnorm_rope<<<g_rope, 64, 0, stream>>>(d_ctx_k_, lw.k_norm, H_KV, start_pos, nullptr, rope_theta_, rms_eps_);
         k_q4df2_kv_write_ring<<<wr_blocks, 256, 0, stream>>>(d_ctx_k_, d_ctx_v_, lw.k_ring, lw.v_ring, M, start_pos, SWA);
     }
