@@ -431,7 +431,23 @@ __global__ void moe_f32_to_bf16_kernel(
     if (idx < n) dst[idx] = f32_to_bf16(src[idx]);
 }
 
-// Batched NVFP4 w13 + SwiGLU: Grid ((inter+3)/4, num_experts), processes up to 4 tokens per weight load
+// Decode 8 packed NVFP4 nibbles into 8 floats scaled by sc_f32 (once per TILE_T tokens!)
+__device__ __forceinline__ void decode_nvfp4x8(uint32_t packed, float sc_f32, float out[8]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out[i] = kE2M1_LUT[(packed >> (i * 4)) & 0xFu] * sc_f32;
+    }
+}
+
+__device__ __forceinline__ float dot8_f32_bf16(const float w[8], uint4 xv) {
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    return w[0] * bf16_to_f32(xp[0].x) + w[1] * bf16_to_f32(xp[0].y) +
+           w[2] * bf16_to_f32(xp[1].x) + w[3] * bf16_to_f32(xp[1].y) +
+           w[4] * bf16_to_f32(xp[2].x) + w[5] * bf16_to_f32(xp[2].y) +
+           w[6] * bf16_to_f32(xp[3].x) + w[7] * bf16_to_f32(xp[3].y);
+}
+
+// Batched NVFP4 w13 + SwiGLU: Grid ((inter+3)/4, num_experts), decode-once per TILE_T=8 tokens!
 __global__ void moe_nvfp4_w13_batched_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ expert_offsets,
@@ -450,6 +466,7 @@ __global__ void moe_nvfp4_w13_batched_kernel(
     float up_cap,
     float inv_up_cap)
 {
+    constexpr int TILE_T = 8;
     const int e = blockIdx.y;
     const int p_begin = expert_offsets[e];
     const int p_end   = expert_offsets[e + 1];
@@ -471,51 +488,52 @@ __global__ void moe_nvfp4_w13_batched_kernel(
     const uint2* wu16 = reinterpret_cast<const uint2*>(w13_weight + expert_w_off + (size_t)(inter_size + row) * k_bytes);
     const uint8_t* su = w13_scale + expert_s_off + (size_t)(inter_size + row) * k_scales;
 
-    for (int p = p_begin; p < p_end; p += 4) {
-        const int cnt = min(4, p_end - p);
-        int toks[4], kslots[4];
-        const uint4* x8s[4];
+    for (int p = p_begin; p < p_end; p += TILE_T) {
+        const int cnt = min(TILE_T, p_end - p);
+        int toks[TILE_T], kslots[TILE_T];
+        const uint4* x8s[TILE_T];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < TILE_T; ++j) {
             const int pair = (j < cnt) ? sorted_pairs[p + j] : sorted_pairs[p];
             toks[j]   = pair >> 4;
             kslots[j] = pair & 15;
             x8s[j]    = reinterpret_cast<const uint4*>(x + (size_t)toks[j] * hidden_size);
         }
 
-        float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float g_acc[TILE_T] = {};
+        float u_acc[TILE_T] = {};
 
         for (int blk = lane; blk < k_scales; blk += 32) {
             const uint2 wg_v = wg16[blk];
             const float sg_v = hf::fp8_e4m3fn_to_f32(sg[blk]);
             const uint2 wu_v = wu16[blk];
             const float su_v = hf::fp8_e4m3fn_to_f32(su[blk]);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (j < cnt) {
-                    const uint4 x0 = x8s[j][blk * 2 + 0];
-                    const uint4 x1 = x8s[j][blk * 2 + 1];
-                    g_acc[j] += nvfp4_dot16_bf16(wg_v, sg_v, x0, x1);
-                    u_acc[j] += nvfp4_dot16_bf16(wu_v, su_v, x0, x1);
-                }
+
+            float gw0[8], gw1[8], uw0[8], uw1[8];
+            decode_nvfp4x8(wg_v.x, sg_v, gw0);
+            decode_nvfp4x8(wg_v.y, sg_v, gw1);
+            decode_nvfp4x8(wu_v.x, su_v, uw0);
+            decode_nvfp4x8(wu_v.y, su_v, uw1);
+
+            for (int j = 0; j < cnt; ++j) {
+                const uint4 x0 = x8s[j][blk * 2 + 0];
+                const uint4 x1 = x8s[j][blk * 2 + 1];
+                g_acc[j] += dot8_f32_bf16(gw0, x0) + dot8_f32_bf16(gw1, x1);
+                u_acc[j] += dot8_f32_bf16(uw0, x0) + dot8_f32_bf16(uw1, x1);
             }
         }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (j < cnt) {
-                const float g = warp_sum(g_acc[j]) * outer_sc;
-                const float u = warp_sum(u_acc[j]) * outer_sc;
-                if (lane == 0) {
-                    const float act = softcapped_swiglu(g, u, gate_cap, inv_gate_cap, up_cap, inv_up_cap);
-                    inter_buf[((size_t)toks[j] * top_k + kslots[j]) * inter_size + row] = f32_to_bf16(act);
-                }
+        for (int j = 0; j < cnt; ++j) {
+            const float g = warp_sum(g_acc[j]) * outer_sc;
+            const float u = warp_sum(u_acc[j]) * outer_sc;
+            if (lane == 0) {
+                const float act = softcapped_swiglu(g, u, gate_cap, inv_gate_cap, up_cap, inv_up_cap);
+                inter_buf[((size_t)toks[j] * top_k + kslots[j]) * inter_size + row] = f32_to_bf16(act);
             }
         }
     }
 }
 
-// Batched NVFP4 w2 + scatter-add to FP32 out_f32
+// Batched NVFP4 w2 + scatter-add to FP32 out_f32 (decode-once per TILE_T=8 tokens!)
 __global__ void moe_nvfp4_w2_batched_kernel(
     const __nv_bfloat16* __restrict__ inter_buf,
     const float* __restrict__ top_k_w,
@@ -531,6 +549,7 @@ __global__ void moe_nvfp4_w2_batched_kernel(
     int inter_size,
     int top_k)
 {
+    constexpr int TILE_T = 8;
     const int e = blockIdx.y;
     const int p_begin = expert_offsets[e];
     const int p_end   = expert_offsets[e + 1];
@@ -548,43 +567,41 @@ __global__ void moe_nvfp4_w2_batched_kernel(
         w2_weight + ((size_t)e * hidden_size + row) * k_bytes);
     const uint8_t* s_row = w2_scale + ((size_t)e * hidden_size + row) * k_scales;
 
-    for (int p = p_begin; p < p_end; p += 4) {
-        const int cnt = min(4, p_end - p);
-        int toks[4], kslots[4];
-        const uint4* x8s[4];
+    for (int p = p_begin; p < p_end; p += TILE_T) {
+        const int cnt = min(TILE_T, p_end - p);
+        int toks[TILE_T], kslots[TILE_T];
+        const uint4* x8s[TILE_T];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < TILE_T; ++j) {
             const int pair = (j < cnt) ? sorted_pairs[p + j] : sorted_pairs[p];
             toks[j]   = pair >> 4;
             kslots[j] = pair & 15;
             x8s[j]    = reinterpret_cast<const uint4*>(inter_buf + ((size_t)toks[j] * top_k + kslots[j]) * inter_size);
         }
 
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc[TILE_T] = {};
         for (int blk = lane; blk < k_scales; blk += 32) {
             const uint2 wv = w16[blk];
             const float sv = hf::fp8_e4m3fn_to_f32(s_row[blk]);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (j < cnt) {
-                    acc[j] += nvfp4_dot16_bf16(wv, sv, x8s[j][blk * 2 + 0], x8s[j][blk * 2 + 1]);
-                }
+            float fw0[8], fw1[8];
+            decode_nvfp4x8(wv.x, sv, fw0);
+            decode_nvfp4x8(wv.y, sv, fw1);
+            for (int j = 0; j < cnt; ++j) {
+                acc[j] += dot8_f32_bf16(fw0, x8s[j][blk * 2 + 0]) +
+                          dot8_f32_bf16(fw1, x8s[j][blk * 2 + 1]);
             }
         }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (j < cnt) {
-                const float dot = warp_sum(acc[j]) * outer_sc;
-                if (lane == 0) {
-                    const float rw = top_k_w[(size_t)toks[j] * top_k + kslots[j]];
-                    atomicAdd(&out_f32[(size_t)toks[j] * hidden_size + row], rw * dot);
-                }
+        for (int j = 0; j < cnt; ++j) {
+            const float dot = warp_sum(acc[j]) * outer_sc;
+            if (lane == 0) {
+                const float rw = top_k_w[(size_t)toks[j] * top_k + kslots[j]];
+                atomicAdd(&out_f32[(size_t)toks[j] * hidden_size + row], rw * dot);
             }
         }
     }
 }
 
-// Batched BF16 w13 + SwiGLU
+// Batched BF16 w13 + SwiGLU (decode-once per TILE_T=8 tokens!)
 __global__ void moe_bf16_w13_batched_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ expert_offsets,
@@ -599,6 +616,7 @@ __global__ void moe_bf16_w13_batched_kernel(
     float up_cap,
     float inv_up_cap)
 {
+    constexpr int TILE_T = 8;
     const int e = blockIdx.y;
     const int p_begin = expert_offsets[e];
     const int p_end   = expert_offsets[e + 1];
@@ -614,55 +632,51 @@ __global__ void moe_bf16_w13_batched_kernel(
     const uint4* wu8 = reinterpret_cast<const uint4*>(w13_weight + expert_off + (size_t)(inter_size + row) * hidden_size);
     const int k8 = hidden_size >> 3;
 
-    for (int p = p_begin; p < p_end; p += 4) {
-        const int cnt = min(4, p_end - p);
-        int toks[4], kslots[4];
-        const uint4* x8s[4];
+    for (int p = p_begin; p < p_end; p += TILE_T) {
+        const int cnt = min(TILE_T, p_end - p);
+        int toks[TILE_T], kslots[TILE_T];
+        const uint4* x8s[TILE_T];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < TILE_T; ++j) {
             const int pair = (j < cnt) ? sorted_pairs[p + j] : sorted_pairs[p];
             toks[j]   = pair >> 4;
             kslots[j] = pair & 15;
             x8s[j]    = reinterpret_cast<const uint4*>(x + (size_t)toks[j] * hidden_size);
         }
 
-        float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float g_acc[TILE_T] = {};
+        float u_acc[TILE_T] = {};
         for (int i = lane; i < k8; i += 32) {
             const uint4 gv = wg8[i];
             const uint4 uv = wu8[i];
             const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
             const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+            float gw[8], uw[8];
 #pragma unroll
-            for (int t_i = 0; t_i < 4; ++t_i) {
-                if (t_i < cnt) {
-                    const uint4 xv = x8s[t_i][i];
-                    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float x0 = bf16_to_f32(xp[j].x);
-                        const float x1 = bf16_to_f32(xp[j].y);
-                        g_acc[t_i] += bf16_to_f32(gp[j].x) * x0 + bf16_to_f32(gp[j].y) * x1;
-                        u_acc[t_i] += bf16_to_f32(up[j].x) * x0 + bf16_to_f32(up[j].y) * x1;
-                    }
-                }
+            for (int j = 0; j < 4; ++j) {
+                gw[j * 2 + 0] = bf16_to_f32(gp[j].x);
+                gw[j * 2 + 1] = bf16_to_f32(gp[j].y);
+                uw[j * 2 + 0] = bf16_to_f32(up[j].x);
+                uw[j * 2 + 1] = bf16_to_f32(up[j].y);
+            }
+            for (int t_i = 0; t_i < cnt; ++t_i) {
+                const uint4 xv = x8s[t_i][i];
+                g_acc[t_i] += dot8_f32_bf16(gw, xv);
+                u_acc[t_i] += dot8_f32_bf16(uw, xv);
             }
         }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (j < cnt) {
-                const float g = warp_sum(g_acc[j]);
-                const float u = warp_sum(u_acc[j]);
-                if (lane == 0) {
-                    const float act = softcapped_swiglu(g, u, gate_cap, inv_gate_cap, up_cap, inv_up_cap);
-                    inter_buf[((size_t)toks[j] * top_k + kslots[j]) * inter_size + row] = f32_to_bf16(act);
-                }
+        for (int j = 0; j < cnt; ++j) {
+            const float g = warp_sum(g_acc[j]);
+            const float u = warp_sum(u_acc[j]);
+            if (lane == 0) {
+                const float act = softcapped_swiglu(g, u, gate_cap, inv_gate_cap, up_cap, inv_up_cap);
+                inter_buf[((size_t)toks[j] * top_k + kslots[j]) * inter_size + row] = f32_to_bf16(act);
             }
         }
     }
 }
 
-// Batched BF16 w2 + scatter-add
+// Batched BF16 w2 + scatter-add (decode-once per TILE_T=8 tokens!)
 __global__ void moe_bf16_w2_batched_kernel(
     const __nv_bfloat16* __restrict__ inter_buf,
     const float* __restrict__ top_k_w,
@@ -674,6 +688,7 @@ __global__ void moe_bf16_w2_batched_kernel(
     int inter_size,
     int top_k)
 {
+    constexpr int TILE_T = 8;
     const int e = blockIdx.y;
     const int p_begin = expert_offsets[e];
     const int p_end   = expert_offsets[e + 1];
@@ -688,43 +703,37 @@ __global__ void moe_bf16_w2_batched_kernel(
         w2_weight + ((size_t)e * hidden_size + row) * inter_size);
     const int k8 = inter_size >> 3;
 
-    for (int p = p_begin; p < p_end; p += 4) {
-        const int cnt = min(4, p_end - p);
-        int toks[4], kslots[4];
-        const uint4* x8s[4];
+    for (int p = p_begin; p < p_end; p += TILE_T) {
+        const int cnt = min(TILE_T, p_end - p);
+        int toks[TILE_T], kslots[TILE_T];
+        const uint4* x8s[TILE_T];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < TILE_T; ++j) {
             const int pair = (j < cnt) ? sorted_pairs[p + j] : sorted_pairs[p];
             toks[j]   = pair >> 4;
             kslots[j] = pair & 15;
             x8s[j]    = reinterpret_cast<const uint4*>(inter_buf + ((size_t)toks[j] * top_k + kslots[j]) * inter_size);
         }
 
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc[TILE_T] = {};
         for (int i = lane; i < k8; i += 32) {
             const uint4 wv = w8[i];
             const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            float fw[8];
 #pragma unroll
-            for (int t_i = 0; t_i < 4; ++t_i) {
-                if (t_i < cnt) {
-                    const uint4 xv = x8s[t_i][i];
-                    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        acc[t_i] += bf16_to_f32(wp[j].x) * bf16_to_f32(xp[j].x) +
-                                    bf16_to_f32(wp[j].y) * bf16_to_f32(xp[j].y);
-                    }
-                }
+            for (int j = 0; j < 4; ++j) {
+                fw[j * 2 + 0] = bf16_to_f32(wp[j].x);
+                fw[j * 2 + 1] = bf16_to_f32(wp[j].y);
+            }
+            for (int t_i = 0; t_i < cnt; ++t_i) {
+                acc[t_i] += dot8_f32_bf16(fw, x8s[t_i][i]);
             }
         }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (j < cnt) {
-                const float dot = warp_sum(acc[j]);
-                if (lane == 0) {
-                    const float rw = top_k_w[(size_t)toks[j] * top_k + kslots[j]];
-                    atomicAdd(&out_f32[(size_t)toks[j] * hidden_size + row], rw * dot);
-                }
+        for (int j = 0; j < cnt; ++j) {
+            const float dot = warp_sum(acc[j]);
+            if (lane == 0) {
+                const float rw = top_k_w[(size_t)toks[j] * top_k + kslots[j]];
+                atomicAdd(&out_f32[(size_t)toks[j] * hidden_size + row], rw * dot);
             }
         }
     }

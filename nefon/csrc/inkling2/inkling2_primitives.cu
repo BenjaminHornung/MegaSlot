@@ -656,8 +656,9 @@ __global__ void kv_cache_write_bf16_kernel(
     v_cache[(size_t)slot * kv_stride + rem] = v_new[idx];
 }
 
-// 32 threads (1 Wave32) per (token, q_head), head_dim == 128: each lane holds 4 elements (uint2 = 4 BF16s).
-// Zero LDS, zero __syncthreads() barriers — pure register + warp shuffle online softmax!
+// 256 threads (8 Wave32 warps) per (token, q_head), head_dim == 128:
+// Split-K FlashDecoding across 8 warps! Each warp handles a strided slice of keys with
+// ZERO LDS / ZERO __syncthreads() in the K loop, then 1 final cross-warp merge + sink.
 __global__ void inkling2_attention_d128_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_cache,
@@ -673,12 +674,18 @@ __global__ void inkling2_attention_d128_kernel(
     int cache_slots,
     int sliding_window)
 {
+    constexpr int NW = 8;
+    __shared__ float s_m[NW];
+    __shared__ float s_l[NW];
+    __shared__ float s_a[NW][128];
+
     const int t = blockIdx.y;
     const int qh = blockIdx.x;
-    const int lane = threadIdx.x; // 0..31 -> handles dims [lane*4 .. lane*4 + 3]
+    const int warp = threadIdx.x >> 5;   // 0..7
+    const int lane = threadIdx.x & 31;   // 0..31 -> dims [lane*4 .. lane*4 + 3]
     const int gqa = num_q_heads / num_kv_heads;
     const int kvh = qh / gqa;
-    const int kv_stride_u2 = num_kv_heads * 32; // in uint2 units (4 BF16s per uint2)
+    const int kv_stride_u2 = num_kv_heads * 32;
 
     const uint2* q_u2 = reinterpret_cast<const uint2*>(q + ((size_t)t * num_q_heads + qh) * 128);
     const uint2 qv = q_u2[lane];
@@ -691,7 +698,6 @@ __global__ void inkling2_attention_d128_kernel(
     const uint2* k_base = reinterpret_cast<const uint2*>(k_cache);
     const uint2* v_base = reinterpret_cast<const uint2*>(v_cache);
     const __nv_bfloat16* rel_row = rel_logits + ((size_t)t * num_q_heads + qh) * rel_extent;
-    const float sink_logit = bf16_to_f32(sinks[(size_t)t * num_q_heads + qh]);
 
     const int pos_q = (d_pos ? *d_pos : start_pos) + t;
     const int k_start = (sliding_window > 0 && pos_q >= sliding_window)
@@ -705,7 +711,7 @@ __global__ void inkling2_attention_d128_kernel(
     float l = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
-    for (int pos_k = k_start; pos_k <= k_end; ++pos_k) {
+    for (int pos_k = k_start + warp; pos_k <= k_end; pos_k += NW) {
         const int slot = (sliding_window > 0) ? (pos_k % cache_slots) : pos_k;
         const size_t kv_off = (size_t)slot * kv_stride_u2 + (size_t)kvh * 32 + lane;
         const uint2 kv = k_base[kv_off];
@@ -735,17 +741,45 @@ __global__ void inkling2_attention_d128_kernel(
         m = m_new;
     }
 
-    const float m_final = fmaxf(m, sink_logit);
-    const float alpha_s = (m == -FLT_MAX) ? 0.0f : expf(m - m_final);
-    const float inv_l = alpha_s / (l * alpha_s + expf(sink_logit - m_final));
+    if (lane == 0) {
+        s_m[warp] = m;
+        s_l[warp] = l;
+    }
+    s_a[warp][lane * 4 + 0] = a0;
+    s_a[warp][lane * 4 + 1] = a1;
+    s_a[warp][lane * 4 + 2] = a2;
+    s_a[warp][lane * 4 + 3] = a3;
+    __syncthreads();
 
-    uint2 out_u2;
-    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u2);
-    op[0].x = f32_to_bf16(a0 * inv_l);
-    op[0].y = f32_to_bf16(a1 * inv_l);
-    op[1].x = f32_to_bf16(a2 * inv_l);
-    op[1].y = f32_to_bf16(a3 * inv_l);
-    reinterpret_cast<uint2*>(out + ((size_t)t * num_q_heads + qh) * 128)[lane] = out_u2;
+    if (warp == 0) {
+        const float sink_logit = bf16_to_f32(sinks[(size_t)t * num_q_heads + qh]);
+        float m_final = sink_logit;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            if (s_m[w] > m_final) m_final = s_m[w];
+        }
+        float l_final = expf(sink_logit - m_final);
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float sc = expf(s_m[w] - m_final);
+                l_final += s_l[w] * sc;
+                o0 += s_a[w][lane * 4 + 0] * sc;
+                o1 += s_a[w][lane * 4 + 1] * sc;
+                o2 += s_a[w][lane * 4 + 2] * sc;
+                o3 += s_a[w][lane * 4 + 3] * sc;
+            }
+        }
+        const float inv_l = 1.0f / l_final;
+        uint2 out_u2;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+        op[0].x = f32_to_bf16(o0 * inv_l);
+        op[0].y = f32_to_bf16(o1 * inv_l);
+        op[1].x = f32_to_bf16(o2 * inv_l);
+        op[1].y = f32_to_bf16(o3 * inv_l);
+        reinterpret_cast<uint2*>(out + ((size_t)t * num_q_heads + qh) * 128)[lane] = out_u2;
+    }
 }
 
 // Relative position logits: out[row, e] = sum_{r=0..d_rel-1} rel_st[row, r] * rel_proj[r, e]
@@ -1103,7 +1137,7 @@ void launch_inkling2_attention_bf16(
 {
     if (num_tokens <= 0 || head_dim != 128) return;
     dim3 grid(num_q_heads, num_tokens);
-    inkling2_attention_d128_kernel<<<grid, 32, 0, stream>>>(
+    inkling2_attention_d128_kernel<<<grid, 256, 0, stream>>>(
         q, k_cache, v_cache, rel_logits, sinks, out,
         start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window);
 }
