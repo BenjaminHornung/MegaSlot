@@ -49,10 +49,11 @@ void launch_l2_clip_bf16(
     int head_dim,
     float threshold,
     bool log_scaling,
-    int start_pos,                    // pos_id[t] = start_pos + t
+    int start_pos,                    // pos_id[t] = (d_pos ? *d_pos : start_pos) + t
     float log_alpha,
     float log_n_floor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos = nullptr);
 
 // Static causal depthwise short convolution (kernel_size = 4):
 //   weight: [C, 4] FP32 in PyTorch Conv1d order (weight[c*4 + 0] = lag 3, weight[c*4 + 3] = lag 0)
@@ -247,7 +248,8 @@ void launch_inkling2_attention_bf16(
     int rel_extent,
     int cache_slots,
     int sliding_window,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos = nullptr);
 
 // Scatter newly computed K/V [T, num_kv_heads, head_dim] into ring/linear KV cache at [start_pos..start_pos+T).
 void launch_kv_cache_write_bf16(
@@ -261,6 +263,18 @@ void launch_kv_cache_write_bf16(
     int head_dim,
     int cache_slots,
     bool is_ring,
+    cudaStream_t stream,
+    const int32_t* d_pos = nullptr);
+
+// Relative position logits: out[t, h, e] = sum_{r=0..d_rel-1} rel_st[t, h, r] * rel_proj[r, e]
+// Replaces hipblasGemmEx for M=1 decode so the entire decode pass is 100% HIP-graph capturable.
+void launch_rel_logits_bf16(
+    const __nv_bfloat16* rel_st,      // [T * H_q, d_rel]
+    const __nv_bfloat16* rel_proj,    // [d_rel, rel_extent]
+    __nv_bfloat16* out,               // [T * H_q, rel_extent]
+    int num_rows,                     // T * H_q
+    int rel_extent,
+    int d_rel,
     cudaStream_t stream);
 
 } // namespace inkling2

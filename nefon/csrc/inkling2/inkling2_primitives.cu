@@ -125,6 +125,7 @@ __global__ void l2_clip_bf16_kernel(
     float threshold,
     bool log_scaling,
     int start_pos,
+    const int32_t* __restrict__ d_pos,
     float log_alpha,
     float log_n_floor)
 {
@@ -132,6 +133,7 @@ __global__ void l2_clip_bf16_kernel(
     const int row = blockIdx.x; // token * num_heads + head
     const int token = row / num_heads;
     const int head = row % num_heads;
+    const int base_pos = d_pos ? *d_pos : start_pos;
     const __nv_bfloat16* x_row = x + (size_t)row * head_dim;
     __nv_bfloat16* out_row = out + (size_t)row * head_dim;
     const __nv_bfloat16* s_row = scale ? (scale + (size_t)head * head_dim) : nullptr;
@@ -148,7 +150,7 @@ __global__ void l2_clip_bf16_kernel(
 
     float tau = 1.0f;
     if (log_scaling) {
-        const float ratio = float(start_pos + token + 1) / log_n_floor;
+        const float ratio = float(base_pos + token + 1) / log_n_floor;
         if (ratio > 1.0f) {
             tau = 1.0f + log_alpha * logf(ratio);
         }
@@ -638,6 +640,7 @@ __global__ void kv_cache_write_bf16_kernel(
     __nv_bfloat16* __restrict__ v_cache,
     int num_tokens,
     int start_pos,
+    const int32_t* __restrict__ d_pos,
     int kv_stride,
     int cache_slots,
     bool is_ring)
@@ -647,7 +650,7 @@ __global__ void kv_cache_write_bf16_kernel(
     if (idx >= total) return;
     const int t = idx / kv_stride;
     const int rem = idx % kv_stride;
-    const int pos = start_pos + t;
+    const int pos = (d_pos ? *d_pos : start_pos) + t;
     const int slot = is_ring ? (pos % cache_slots) : pos;
     k_cache[(size_t)slot * kv_stride + rem] = k_new[idx];
     v_cache[(size_t)slot * kv_stride + rem] = v_new[idx];
@@ -662,6 +665,7 @@ __global__ void inkling2_attention_d128_kernel(
     const __nv_bfloat16* __restrict__ sinks,
     __nv_bfloat16* __restrict__ out,
     int start_pos,
+    const int32_t* __restrict__ d_pos,
     int num_q_heads,
     int num_kv_heads,
     int rel_extent,
@@ -680,7 +684,7 @@ __global__ void inkling2_attention_d128_kernel(
     const __nv_bfloat16* rel_row = rel_logits + ((size_t)t * num_q_heads + qh) * rel_extent;
     const float sink_logit = bf16_to_f32(sinks[(size_t)t * num_q_heads + qh]);
 
-    const int pos_q = start_pos + t;
+    const int pos_q = (d_pos ? *d_pos : start_pos) + t;
     const int k_start = (sliding_window > 0 && pos_q >= sliding_window)
         ? (pos_q - sliding_window + 1)
         : 0;
@@ -719,6 +723,31 @@ __global__ void inkling2_attention_d128_kernel(
     const float res = (acc * alpha_s) / l_final;
 
     out[((size_t)t * num_q_heads + qh) * 128 + d] = f32_to_bf16(res);
+}
+
+// Relative position logits: out[row, e] = sum_{r=0..d_rel-1} rel_st[row, r] * rel_proj[r, e]
+// Grid: ((rel_extent + 255) / 256, num_rows), Block: 256
+__global__ void rel_logits_bf16_kernel(
+    const __nv_bfloat16* __restrict__ rel_st,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    __nv_bfloat16* __restrict__ out,
+    int rel_extent,
+    int d_rel)
+{
+    __shared__ float s_st[32];
+    const int row = blockIdx.y;
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (threadIdx.x < d_rel) {
+        s_st[threadIdx.x] = bf16_to_f32(rel_st[(size_t)row * d_rel + threadIdx.x]);
+    }
+    __syncthreads();
+    if (e >= rel_extent) return;
+
+    float acc = 0.0f;
+    for (int r = 0; r < d_rel; ++r) {
+        acc += s_st[r] * bf16_to_f32(rel_proj[(size_t)r * rel_extent + e]);
+    }
+    out[(size_t)row * rel_extent + e] = f32_to_bf16(acc);
 }
 
 } // namespace
@@ -780,16 +809,17 @@ void launch_l2_clip_bf16(
     int start_pos,
     float log_alpha,
     float log_n_floor,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_pos)
 {
     const int rows = num_tokens * num_heads;
     if (rows <= 0) return;
     if (head_dim <= 32) {
         l2_clip_bf16_kernel<32><<<rows, 32, 0, stream>>>(
-            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, log_alpha, log_n_floor);
+            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor);
     } else {
         l2_clip_bf16_kernel<128><<<rows, 128, 0, stream>>>(
-            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, log_alpha, log_n_floor);
+            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor);
     }
 }
 
@@ -1013,7 +1043,8 @@ void launch_kv_cache_write_bf16(
     int head_dim,
     int cache_slots,
     bool is_ring,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_pos)
 {
     const int kv_stride = num_kv_heads * head_dim;
     if (is_ring && num_tokens > cache_slots) {
@@ -1026,7 +1057,7 @@ void launch_kv_cache_write_bf16(
     const int total = num_tokens * kv_stride;
     if (total <= 0) return;
     kv_cache_write_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        k_new, v_new, k_cache, v_cache, num_tokens, start_pos, kv_stride, cache_slots, is_ring);
+        k_new, v_new, k_cache, v_cache, num_tokens, start_pos, d_pos, kv_stride, cache_slots, is_ring);
 }
 
 void launch_inkling2_attention_bf16(
@@ -1044,13 +1075,28 @@ void launch_inkling2_attention_bf16(
     int rel_extent,
     int cache_slots,
     int sliding_window,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_pos)
 {
     if (num_tokens <= 0 || head_dim != 128) return;
     dim3 grid(num_q_heads, num_tokens);
     inkling2_attention_d128_kernel<<<grid, 128, 0, stream>>>(
         q, k_cache, v_cache, rel_logits, sinks, out,
-        start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window);
+        start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window);
+}
+
+void launch_rel_logits_bf16(
+    const __nv_bfloat16* rel_st,
+    const __nv_bfloat16* rel_proj,
+    __nv_bfloat16* out,
+    int num_rows,
+    int rel_extent,
+    int d_rel,
+    cudaStream_t stream)
+{
+    if (num_rows <= 0 || rel_extent <= 0) return;
+    dim3 grid((rel_extent + 255) / 256, num_rows);
+    rel_logits_bf16_kernel<<<grid, 256, 0, stream>>>(rel_st, rel_proj, out, rel_extent, d_rel);
 }
 
 } // namespace inkling2

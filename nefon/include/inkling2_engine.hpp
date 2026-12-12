@@ -64,10 +64,13 @@ private:
         int logical_idx,
         int num_tokens,
         int start_pos,
+        const int32_t* d_pos,
         float* d_hidden,          // [T, H] FP32 (in/out)
         float* d_block_states,    // [MAX_BLOCKS, T, H] FP32
         int& num_blocks,
         const float* d_messages); // nullable [4, T, H] FP32 (q, k, v, mlp)
+
+    void run_decode_step_body();
 
     void apply_message_gate(
         const MessageGateWeights& gw,
@@ -110,10 +113,13 @@ private:
 
     cudaStream_t stream_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
+    cudaGraph_t decode_graph_ = nullptr;
+    cudaGraphExec_t decode_graph_exec_ = nullptr;
     int cur_pos_ = 0;
 
     // Pre-allocated scratch buffers (for up to max_chunk_tokens)
     int32_t* d_token_ids_       = nullptr; // [T]
+    int32_t* d_cur_pos_         = nullptr; // [1] device scalar for HIP graph decode
     float* d_hidden_            = nullptr; // [T, H]
     float* d_block_states_      = nullptr; // [MAX_BLOCKS, T, H]
     float* d_pre_loop_hidden_   = nullptr; // [T, H]
