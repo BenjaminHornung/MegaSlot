@@ -1,0 +1,230 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace hf {
+namespace inkling2 {
+
+// Weighted RMSNorm: out = (weight * x * rsqrt(mean(x^2) + eps))
+// Supports BF16 input/output and BF16 or FP32 weight.
+void launch_rmsnorm_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* weight,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+void launch_rmsnorm_f32_to_bf16(
+    const float* x,
+    const __nv_bfloat16* weight,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+// Unweighted per-head RMSNorm (e.g. V states [T, num_heads, head_dim]).
+void launch_unweighted_rmsnorm_bf16(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* out,
+    int num_rows,
+    int row_dim,
+    float eps,
+    cudaStream_t stream);
+
+// L2Clip / ScaledL2Clip / LogScaledL2Clip per head:
+//   x_f = x * (scale ? scale[h, d] : 1.0f)
+//   x_f *= min(threshold / (||x_f||_2 + 1e-6f), 1.0f)
+//   if (log_scaling) x_f *= (1.0f + alpha * logf(fmaxf((pos_id[t] + 1) / n_floor, 1.0f)))
+void launch_l2_clip_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* scale,       // nullable [num_heads, head_dim]
+    __nv_bfloat16* out,
+    int num_tokens,
+    int num_heads,
+    int head_dim,
+    float threshold,
+    bool log_scaling,
+    int start_pos,                    // pos_id[t] = start_pos + t
+    float log_alpha,
+    float log_n_floor,
+    cudaStream_t stream);
+
+// Static causal depthwise short convolution (kernel_size = 4):
+//   weight: [C, 4] FP32 in PyTorch Conv1d order (weight[c*4 + 0] = lag 3, weight[c*4 + 3] = lag 0)
+//   state:  [C, 3] FP32 holding [t-3, t-2, t-1] (updated in-place to last 3 inputs)
+//   out = (conv + x) / sqrt(5.0f)
+void launch_sconv_static_bf16(
+    const __nv_bfloat16* x,           // [T, C]
+    const float* weight,              // [C, 4]
+    float* state,                     // [C, 3] (in/out)
+    __nv_bfloat16* out,               // [T, C]
+    int num_tokens,
+    int channels,
+    cudaStream_t stream);
+
+// Dynamic causal depthwise short convolution (kernel_size = 4):
+//   static_w: [4, C] FP32 where static_w[lag * C + c] weights x[t - lag] (lag 0 = current)
+//   dyn_w:    [T, num_heads, 4] BF16 projected from dynamic_input
+//   state:    [C, 3] FP32 holding [t-3, t-2, t-1] (updated in-place)
+//   out = (conv + x) / 3.0f  (sqrt(2*4 + 1))
+void launch_sconv_dynamic_bf16(
+    const __nv_bfloat16* x,           // [T, C]
+    const float* static_w,            // [4, C]
+    const __nv_bfloat16* dyn_w,       // [T, num_heads, 4]
+    float* state,                     // [C, 3] (in/out)
+    __nv_bfloat16* out,               // [T, C]
+    int num_tokens,
+    int num_heads,
+    int head_dim,
+    cudaStream_t stream);
+
+// Block Attention Residual (Inkling2LoopBlockAttentionResidual & MessageAttentionResidual):
+//   block_states: [num_blocks, T, H] FP32 (num_blocks in 0..5)
+//   partial:      [T, H] FP32 (current partial block state)
+//   queries:      [num_queries, H] FP32 (num_queries in 1, 3, or 4)
+//   out:          [num_queries, T, H] FP32
+// Computes unweighted RMSNorm on each of (num_blocks + 1) states, then softmax attention
+// with scale = 1/sqrt(H) and returns weighted sum of normalized states.
+void launch_block_attn_res_f32(
+    const float* block_states,
+    const float* partial,
+    const float* queries,
+    float* out,
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps,
+    cudaStream_t stream);
+
+// MessageGate prep: concat([unweighted_rmsnorm(h), unweighted_rmsnorm(m)]) -> [T, 2*H] BF16
+void launch_message_gate_prep(
+    const float* h,                   // [T, H]
+    const float* m,                   // [T, H]
+    __nv_bfloat16* out_concat,        // [T, 2*H]
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+// MessageGate apply: out = (1 - tanh(forget)) * h + tanh(gain) * m
+void launch_message_gate_apply(
+    const float* h,                   // [T, H]
+    const float* m,                   // [T, H]
+    const float* forget_raw,          // [T, H]
+    const float* gain_raw,            // [T, H]
+    float* out,                       // [T, H]
+    int num_tokens,
+    int hidden_size,
+    cudaStream_t stream);
+
+// Gated attention output: out = attn_out * sigmoid(gate)
+void launch_gated_sigmoid_mul_bf16(
+    const __nv_bfloat16* attn_out,    // [T, D]
+    const __nv_bfloat16* gate,        // [T, D]
+    __nv_bfloat16* out,               // [T, D]
+    int num_elements,
+    cudaStream_t stream);
+
+// Residual add helpers: dst_f32 = a_f32 + bf16_to_f32(b)
+void launch_add_f32_bf16(
+    const float* a,
+    const __nv_bfloat16* b,
+    float* out,
+    int num_elements,
+    cudaStream_t stream);
+
+void launch_bf16_to_f32(
+    const __nv_bfloat16* src,
+    float* dst,
+    int num_elements,
+    cudaStream_t stream);
+
+void launch_f32_to_bf16(
+    const float* src,
+    __nv_bfloat16* dst,
+    int num_elements,
+    cudaStream_t stream);
+
+// Top-K Router (128 experts, top-8, sigmoid + e_score_correction_bias):
+//   logits: [T, num_experts] FP32
+//   bias:   [num_experts] FP32
+//   out_indices: [T, top_k] int32
+//   out_weights: [T, top_k] FP32
+void launch_router_topk_f32(
+    const float* logits,
+    const float* bias,
+    int32_t* out_indices,
+    float* out_weights,
+    int num_tokens,
+    int num_experts,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream);
+
+// Softcap in-place: x = tanh(x / cap) * cap
+void launch_softcap_f32(
+    float* x,
+    int num_elements,
+    float cap,
+    cudaStream_t stream);
+
+// Softcapped SwiGLU: out = tanh(g / gate_cap)*gate_cap * sigmoid(g) * tanh(u / up_cap)*up_cap
+void launch_softcapped_swiglu_bf16(
+    const __nv_bfloat16* gate_up,     // [T, 2 * inter]
+    __nv_bfloat16* out,               // [T, inter]
+    int num_tokens,
+    int inter_size,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream);
+
+// Inkling-2 Causal Attention (supports both Sliding Window and Full Attention,
+// per-token relative position bias, and per-token attention sinks).
+//   q:          [T, num_q_heads, head_dim] BF16
+//   k_cache:    [cache_slots, num_kv_heads, head_dim] BF16 (ring buffer if sliding_window > 0)
+//   v_cache:    [cache_slots, num_kv_heads, head_dim] BF16
+//   rel_logits: [T, num_q_heads, rel_extent] BF16 (bias at backward distance d in [0, rel_extent))
+//   sinks:      [T, num_q_heads] BF16 (sink logit absorbing softmax mass with 0 value)
+//   out:        [T, num_q_heads, head_dim] BF16
+//   start_pos:  absolute sequence position of token 0 in this batch
+//   cache_slots: ring buffer capacity (for SWA, e.g. 1024; for full, max_seq_len)
+//   sliding_window: >0 for SWA (attends to keys with 0 <= pos_q - pos_k < sliding_window), 0 for full
+void launch_inkling2_attention_bf16(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    const __nv_bfloat16* rel_logits,
+    const __nv_bfloat16* sinks,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int start_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rel_extent,
+    int cache_slots,
+    int sliding_window,
+    cudaStream_t stream);
+
+// Scatter newly computed K/V [T, num_kv_heads, head_dim] into ring/linear KV cache at [start_pos..start_pos+T).
+void launch_kv_cache_write_bf16(
+    const __nv_bfloat16* k_new,
+    const __nv_bfloat16* v_new,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int num_tokens,
+    int start_pos,
+    int num_kv_heads,
+    int head_dim,
+    int cache_slots,
+    bool is_ring,
+    cudaStream_t stream);
+
+} // namespace inkling2
+} // namespace hf

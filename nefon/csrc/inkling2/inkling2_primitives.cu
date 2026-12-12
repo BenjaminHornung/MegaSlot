@@ -1,0 +1,907 @@
+#include "inkling2_kernels.cuh"
+#include <cmath>
+#include <cfloat>
+
+namespace hf {
+namespace inkling2 {
+
+namespace {
+
+__device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 v) {
+    return __bfloat162float(v);
+}
+
+__device__ __forceinline__ __nv_bfloat16 f32_to_bf16(float v) {
+    return __float2bfloat16(v);
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
+    }
+    return v;
+}
+
+template <int BLOCK_THREADS>
+__device__ __forceinline__ float block_sum(float v, float* smem) {
+    constexpr int NUM_WARPS = BLOCK_THREADS / 32;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    v = warp_sum(v);
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    float total = 0.0f;
+    if (warp == 0) {
+        total = (lane < NUM_WARPS) ? smem[lane] : 0.0f;
+        total = warp_sum(total);
+        if (lane == 0) smem[0] = total;
+    }
+    __syncthreads();
+    const float result = smem[0];
+    __syncthreads();
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Weighted RMSNorm (BF16 -> BF16 and F32 -> BF16)
+// ---------------------------------------------------------------------------
+template <typename InT, int BLOCK_THREADS>
+__global__ void rmsnorm_kernel(
+    const InT* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int hidden_size,
+    float eps)
+{
+    __shared__ float smem[BLOCK_THREADS / 32];
+    const int row = blockIdx.x;
+    const InT* x_row = x + (size_t)row * hidden_size;
+    __nv_bfloat16* out_row = out + (size_t)row * hidden_size;
+
+    float sq = 0.0f;
+    for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+        float v;
+        if constexpr (std::is_same_v<InT, __nv_bfloat16>) {
+            v = bf16_to_f32(x_row[i]);
+        } else {
+            v = x_row[i];
+        }
+        sq += v * v;
+    }
+    const float sum_sq = block_sum<BLOCK_THREADS>(sq, smem);
+    const float inv_rms = rsqrtf(sum_sq / float(hidden_size) + eps);
+
+    for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+        float v;
+        if constexpr (std::is_same_v<InT, __nv_bfloat16>) {
+            v = bf16_to_f32(x_row[i]);
+        } else {
+            v = x_row[i];
+        }
+        const float w = bf16_to_f32(weight[i]);
+        out_row[i] = f32_to_bf16(v * inv_rms * w);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unweighted RMSNorm (per head / row)
+// ---------------------------------------------------------------------------
+template <int BLOCK_THREADS>
+__global__ void unweighted_rmsnorm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int row_dim,
+    float eps)
+{
+    __shared__ float smem[BLOCK_THREADS / 32];
+    const int row = blockIdx.x;
+    const __nv_bfloat16* x_row = x + (size_t)row * row_dim;
+    __nv_bfloat16* out_row = out + (size_t)row * row_dim;
+
+    float sq = 0.0f;
+    for (int i = threadIdx.x; i < row_dim; i += BLOCK_THREADS) {
+        float v = bf16_to_f32(x_row[i]);
+        sq += v * v;
+    }
+    const float sum_sq = block_sum<BLOCK_THREADS>(sq, smem);
+    const float inv_rms = rsqrtf(sum_sq / float(row_dim) + eps);
+
+    for (int i = threadIdx.x; i < row_dim; i += BLOCK_THREADS) {
+        out_row[i] = f32_to_bf16(bf16_to_f32(x_row[i]) * inv_rms);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. L2Clip / ScaledL2Clip / LogScaledL2Clip per head
+// ---------------------------------------------------------------------------
+template <int BLOCK_THREADS>
+__global__ void l2_clip_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ scale,
+    __nv_bfloat16* __restrict__ out,
+    int num_heads,
+    int head_dim,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    float log_alpha,
+    float log_n_floor)
+{
+    __shared__ float smem[BLOCK_THREADS / 32];
+    const int row = blockIdx.x; // token * num_heads + head
+    const int token = row / num_heads;
+    const int head = row % num_heads;
+    const __nv_bfloat16* x_row = x + (size_t)row * head_dim;
+    __nv_bfloat16* out_row = out + (size_t)row * head_dim;
+    const __nv_bfloat16* s_row = scale ? (scale + (size_t)head * head_dim) : nullptr;
+
+    float sq = 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += BLOCK_THREADS) {
+        float v = bf16_to_f32(x_row[d]);
+        if (s_row) v *= bf16_to_f32(s_row[d]);
+        sq += v * v;
+    }
+    const float norm = sqrtf(block_sum<BLOCK_THREADS>(sq, smem));
+    float clip_factor = threshold / (norm + 1e-6f);
+    if (clip_factor > 1.0f) clip_factor = 1.0f;
+
+    float tau = 1.0f;
+    if (log_scaling) {
+        const float ratio = float(start_pos + token + 1) / log_n_floor;
+        if (ratio > 1.0f) {
+            tau = 1.0f + log_alpha * logf(ratio);
+        }
+    }
+
+    for (int d = threadIdx.x; d < head_dim; d += BLOCK_THREADS) {
+        float v = bf16_to_f32(x_row[d]);
+        if (s_row) v *= bf16_to_f32(s_row[d]);
+        // Match PyTorch: clip -> bf16 -> log_scale -> bf16
+        float clipped = bf16_to_f32(f32_to_bf16(v * clip_factor));
+        out_row[d] = f32_to_bf16(clipped * tau);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Static Short Convolution (K = 4, residual scaled by 1 / sqrt(5))
+// ---------------------------------------------------------------------------
+__global__ void sconv_static_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ state,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens,
+    int channels)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+
+    const float w0 = weight[c * 4 + 0]; // lag 3 (oldest)
+    const float w1 = weight[c * 4 + 1]; // lag 2
+    const float w2 = weight[c * 4 + 2]; // lag 1
+    const float w3 = weight[c * 4 + 3]; // lag 0 (current)
+
+    float s0 = state[c * 3 + 0]; // t - 3
+    float s1 = state[c * 3 + 1]; // t - 2
+    float s2 = state[c * 3 + 2]; // t - 1
+
+    constexpr float INV_SQRT5 = 0.44721359549995793928f;
+
+    for (int t = 0; t < num_tokens; ++t) {
+        const float cur = bf16_to_f32(x[(size_t)t * channels + c]);
+        const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+        out[(size_t)t * channels + c] = f32_to_bf16((conv + cur) * INV_SQRT5);
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+    }
+
+    state[c * 3 + 0] = s0;
+    state[c * 3 + 1] = s1;
+    state[c * 3 + 2] = s2;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Dynamic Short Convolution (K = 4, residual scaled by 1 / 3)
+// ---------------------------------------------------------------------------
+__global__ void sconv_dynamic_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ static_w,
+    const __nv_bfloat16* __restrict__ dyn_w,
+    float* __restrict__ state,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens,
+    int num_heads,
+    int head_dim)
+{
+    const int channels = num_heads * head_dim;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const int h = c / head_dim;
+
+    // static_w: [4, C], lag 0 = current token
+    const float sw0 = static_w[0 * channels + c];
+    const float sw1 = static_w[1 * channels + c];
+    const float sw2 = static_w[2 * channels + c];
+    const float sw3 = static_w[3 * channels + c];
+
+    float s0 = state[c * 3 + 0]; // t - 3 (lag 3)
+    float s1 = state[c * 3 + 1]; // t - 2 (lag 2)
+    float s2 = state[c * 3 + 2]; // t - 1 (lag 1)
+
+    constexpr float INV_3 = 1.0f / 3.0f;
+
+    for (int t = 0; t < num_tokens; ++t) {
+        const float cur = bf16_to_f32(x[(size_t)t * channels + c]);
+        const __nv_bfloat16* dw = dyn_w + ((size_t)t * num_heads + h) * 4;
+        const float d0 = bf16_to_f32(dw[0]); // lag 0
+        const float d1 = bf16_to_f32(dw[1]); // lag 1
+        const float d2 = bf16_to_f32(dw[2]); // lag 2
+        const float d3 = bf16_to_f32(dw[3]); // lag 3
+
+        const float conv = (sw0 + d0) * cur +
+                           (sw1 + d1) * s2  +
+                           (sw2 + d2) * s1  +
+                           (sw3 + d3) * s0;
+        out[(size_t)t * channels + c] = f32_to_bf16((conv + cur) * INV_3);
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+    }
+
+    state[c * 3 + 0] = s0;
+    state[c * 3 + 1] = s1;
+    state[c * 3 + 2] = s2;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Block Attention Residual (num_blocks <= 6, num_queries <= 4)
+// ---------------------------------------------------------------------------
+template <int BLOCK_THREADS>
+__global__ void block_attn_res_f32_kernel(
+    const float* __restrict__ block_states, // [num_blocks, T, H]
+    const float* __restrict__ partial,      // [T, H]
+    const float* __restrict__ queries,      // [num_queries, H]
+    float* __restrict__ out,                // [num_queries, T, H]
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps)
+{
+    constexpr int MAX_S = 8; // num_blocks + 1 <= 8
+    constexpr int MAX_Q = 4; // num_queries <= 4
+    __shared__ float smem[BLOCK_THREADS / 32];
+    __shared__ float inv_rms_s[MAX_S];
+    __shared__ float weights_qs[MAX_Q][MAX_S];
+
+    const int t = blockIdx.x;
+    const int num_states = num_blocks + 1;
+
+    // Pass 1: compute inv_rms for each state s in [0..num_blocks]
+    for (int s = 0; s < num_states; ++s) {
+        const float* src = (s < num_blocks)
+            ? (block_states + ((size_t)s * num_tokens + t) * hidden_size)
+            : (partial + (size_t)t * hidden_size);
+        float sq = 0.0f;
+        for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+            float v = src[i];
+            sq += v * v;
+        }
+        const float sum_sq = block_sum<BLOCK_THREADS>(sq, smem);
+        if (threadIdx.x == 0) {
+            inv_rms_s[s] = rsqrtf(sum_sq / float(hidden_size) + eps);
+        }
+        __syncthreads();
+    }
+
+    // Pass 2: compute dot(query[q], norm(state[s])) / sqrt(H) and softmax
+    const float scale = rsqrtf(float(hidden_size));
+    for (int q = 0; q < num_queries; ++q) {
+        const float* q_ptr = queries + (size_t)q * hidden_size;
+        for (int s = 0; s < num_states; ++s) {
+            const float* src = (s < num_blocks)
+                ? (block_states + ((size_t)s * num_tokens + t) * hidden_size)
+                : (partial + (size_t)t * hidden_size);
+            const float ir = inv_rms_s[s];
+            float dot = 0.0f;
+            for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+                dot += q_ptr[i] * (src[i] * ir);
+            }
+            const float total = block_sum<BLOCK_THREADS>(dot, smem);
+            if (threadIdx.x == 0) {
+                weights_qs[q][s] = total * scale;
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            float m = -FLT_MAX;
+            for (int s = 0; s < num_states; ++s) {
+                if (weights_qs[q][s] > m) m = weights_qs[q][s];
+            }
+            float denom = 0.0f;
+            for (int s = 0; s < num_states; ++s) {
+                weights_qs[q][s] = expf(weights_qs[q][s] - m);
+                denom += weights_qs[q][s];
+            }
+            const float inv_denom = 1.0f / denom;
+            for (int s = 0; s < num_states; ++s) {
+                weights_qs[q][s] *= inv_denom;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Pass 3: weighted sum of normalized states -> out[q, t, i]
+    for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+        float acc[MAX_Q];
+#pragma unroll
+        for (int q = 0; q < MAX_Q; ++q) acc[q] = 0.0f;
+
+        for (int s = 0; s < num_states; ++s) {
+            const float* src = (s < num_blocks)
+                ? (block_states + ((size_t)s * num_tokens + t) * hidden_size)
+                : (partial + (size_t)t * hidden_size);
+            const float val = src[i] * inv_rms_s[s];
+            for (int q = 0; q < num_queries; ++q) {
+                acc[q] += weights_qs[q][s] * val;
+            }
+        }
+        for (int q = 0; q < num_queries; ++q) {
+            out[((size_t)q * num_tokens + t) * hidden_size + i] = acc[q];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. MessageGate prep & apply
+// ---------------------------------------------------------------------------
+template <int BLOCK_THREADS>
+__global__ void message_gate_prep_kernel(
+    const float* __restrict__ h,
+    const float* __restrict__ m,
+    __nv_bfloat16* __restrict__ out_concat,
+    int hidden_size,
+    float eps)
+{
+    __shared__ float smem[BLOCK_THREADS / 32];
+    const int t = blockIdx.x;
+    const float* h_row = h + (size_t)t * hidden_size;
+    const float* m_row = m + (size_t)t * hidden_size;
+    __nv_bfloat16* out_row = out_concat + (size_t)t * (2 * hidden_size);
+
+    float sq_h = 0.0f, sq_m = 0.0f;
+    for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+        float vh = h_row[i];
+        float vm = m_row[i];
+        sq_h += vh * vh;
+        sq_m += vm * vm;
+    }
+    const float inv_h = rsqrtf(block_sum<BLOCK_THREADS>(sq_h, smem) / float(hidden_size) + eps);
+    const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+
+    for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+        out_row[i]               = f32_to_bf16(h_row[i] * inv_h);
+        out_row[hidden_size + i] = f32_to_bf16(m_row[i] * inv_m);
+    }
+}
+
+__global__ void message_gate_apply_kernel(
+    const float* __restrict__ h,
+    const float* __restrict__ m,
+    const float* __restrict__ forget_raw,
+    const float* __restrict__ gain_raw,
+    float* __restrict__ out,
+    int num_elements)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_elements) return;
+    const float f = tanhf(forget_raw[idx]);
+    const float g = tanhf(gain_raw[idx]);
+    out[idx] = (1.0f - f) * h[idx] + g * m[idx];
+}
+
+// ---------------------------------------------------------------------------
+// 8. Elementwise helpers: gated sigmoid mul, residual add, conversions, softcap, SwiGLU
+// ---------------------------------------------------------------------------
+__global__ void gated_sigmoid_mul_bf16_kernel(
+    const __nv_bfloat16* __restrict__ attn_out,
+    const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* __restrict__ out,
+    int num_elements)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_elements) return;
+    const float a = bf16_to_f32(attn_out[idx]);
+    const float g = bf16_to_f32(gate[idx]);
+    const float sig = 1.0f / (1.0f + expf(-g));
+    out[idx] = f32_to_bf16(a * sig);
+}
+
+__global__ void add_f32_bf16_kernel(
+    const float* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    float* __restrict__ out,
+    int num_elements)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_elements) return;
+    out[idx] = a[idx] + bf16_to_f32(b[idx]);
+}
+
+__global__ void bf16_to_f32_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    float* __restrict__ dst,
+    int num_elements)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_elements) return;
+    dst[idx] = bf16_to_f32(src[idx]);
+}
+
+__global__ void f32_to_bf16_kernel(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int num_elements)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_elements) return;
+    dst[idx] = f32_to_bf16(src[idx]);
+}
+
+__global__ void softcap_f32_kernel(float* __restrict__ x, int num_elements, float cap, float inv_cap) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_elements) return;
+    x[idx] = tanhf(x[idx] * inv_cap) * cap;
+}
+
+__global__ void softcapped_swiglu_bf16_kernel(
+    const __nv_bfloat16* __restrict__ gate_up,
+    __nv_bfloat16* __restrict__ out,
+    int inter_size,
+    float gate_cap,
+    float inv_gate_cap,
+    float up_cap,
+    float inv_up_cap)
+{
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= inter_size) return;
+    const __nv_bfloat16* row = gate_up + (size_t)t * (2 * inter_size);
+    const float g = bf16_to_f32(row[i]);
+    const float u = bf16_to_f32(row[inter_size + i]);
+    const float g_cap = tanhf(g * inv_gate_cap) * gate_cap;
+    const float g_sig = 1.0f / (1.0f + expf(-g));
+    const float u_cap = tanhf(u * inv_up_cap) * up_cap;
+    out[(size_t)t * inter_size + i] = f32_to_bf16(g_cap * g_sig * u_cap);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Top-K Router (128 experts, top-8, sigmoid + bias, route_scale)
+// ---------------------------------------------------------------------------
+__global__ void router_topk_f32_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_weights,
+    int num_experts,
+    int top_k,
+    float route_scale)
+{
+    __shared__ float s_scores[256];
+    __shared__ float s_biased[256];
+
+    const int t = blockIdx.x;
+    const float* row = logits + (size_t)t * num_experts;
+    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+        const float sc = 1.0f / (1.0f + expf(-row[e]));
+        s_scores[e] = sc;
+        s_biased[e] = sc + (bias ? bias[e] : 0.0f);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int32_t* idx_out = out_indices + (size_t)t * top_k;
+        float* w_out = out_weights + (size_t)t * top_k;
+        float sum_w = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float best_val = -FLT_MAX;
+            int best_e = 0;
+            for (int e = 0; e < num_experts; ++e) {
+                if (s_biased[e] > best_val) {
+                    best_val = s_biased[e];
+                    best_e = e;
+                }
+            }
+            s_biased[best_e] = -FLT_MAX;
+            idx_out[k] = best_e;
+            const float w = s_scores[best_e];
+            w_out[k] = w;
+            sum_w += w;
+        }
+        const float norm = route_scale / (sum_w + 1e-20f);
+        for (int k = 0; k < top_k; ++k) {
+            w_out[k] *= norm;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. KV Cache Write & Inkling-2 Causal Attention (SWA / Full + RelBias + Sink)
+// ---------------------------------------------------------------------------
+__global__ void kv_cache_write_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_new,
+    const __nv_bfloat16* __restrict__ v_new,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    int num_tokens,
+    int start_pos,
+    int kv_stride,
+    int cache_slots,
+    bool is_ring)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = num_tokens * kv_stride;
+    if (idx >= total) return;
+    const int t = idx / kv_stride;
+    const int rem = idx % kv_stride;
+    const int pos = start_pos + t;
+    const int slot = is_ring ? (pos % cache_slots) : pos;
+    k_cache[(size_t)slot * kv_stride + rem] = k_new[idx];
+    v_cache[(size_t)slot * kv_stride + rem] = v_new[idx];
+}
+
+// 128 threads (4 warps) per (token, q_head), head_dim == 128.
+__global__ void inkling2_attention_d128_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ rel_logits,
+    const __nv_bfloat16* __restrict__ sinks,
+    __nv_bfloat16* __restrict__ out,
+    int start_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int cache_slots,
+    int sliding_window)
+{
+    __shared__ float smem[4];
+    const int t = blockIdx.y;
+    const int qh = blockIdx.x;
+    const int d = threadIdx.x; // 0..127
+    const int gqa = num_q_heads / num_kv_heads;
+    const int kvh = qh / gqa;
+    const int kv_stride = num_kv_heads * 128;
+
+    const float q_val = bf16_to_f32(q[((size_t)t * num_q_heads + qh) * 128 + d]);
+    const __nv_bfloat16* rel_row = rel_logits + ((size_t)t * num_q_heads + qh) * rel_extent;
+    const float sink_logit = bf16_to_f32(sinks[(size_t)t * num_q_heads + qh]);
+
+    const int pos_q = start_pos + t;
+    const int k_start = (sliding_window > 0 && pos_q >= sliding_window)
+        ? (pos_q - sliding_window + 1)
+        : 0;
+    const int k_end = pos_q; // inclusive
+
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int pos_k = k_start; pos_k <= k_end; ++pos_k) {
+        const int slot = (sliding_window > 0) ? (pos_k % cache_slots) : pos_k;
+        const size_t kv_off = (size_t)slot * kv_stride + (size_t)kvh * 128 + d;
+        const float k_val = bf16_to_f32(k_cache[kv_off]);
+        const float v_val = bf16_to_f32(v_cache[kv_off]);
+
+        float score = block_sum<128>(q_val * k_val, smem) * INV_SQRT128;
+        const int dist = pos_q - pos_k;
+        if (dist >= 0 && dist < rel_extent) {
+            score += bf16_to_f32(rel_row[dist]);
+        }
+
+        const float m_new = fmaxf(m, score);
+        const float alpha = (m == -FLT_MAX) ? 0.0f : expf(m - m_new);
+        const float p = expf(score - m_new);
+        l = l * alpha + p;
+        acc = acc * alpha + p * v_val;
+        m = m_new;
+    }
+
+    // Absorb probability mass into per-token sink logit (value = 0)
+    const float m_final = fmaxf(m, sink_logit);
+    const float alpha_s = (m == -FLT_MAX) ? 0.0f : expf(m - m_final);
+    const float l_final = l * alpha_s + expf(sink_logit - m_final);
+    const float res = (acc * alpha_s) / l_final;
+
+    out[((size_t)t * num_q_heads + qh) * 128 + d] = f32_to_bf16(res);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Host launchers
+// ---------------------------------------------------------------------------
+void launch_rmsnorm_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* weight,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    rmsnorm_kernel<__nv_bfloat16, 256><<<num_tokens, 256, 0, stream>>>(x, weight, out, hidden_size, eps);
+}
+
+void launch_rmsnorm_f32_to_bf16(
+    const float* x,
+    const __nv_bfloat16* weight,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    rmsnorm_kernel<float, 256><<<num_tokens, 256, 0, stream>>>(x, weight, out, hidden_size, eps);
+}
+
+void launch_unweighted_rmsnorm_bf16(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* out,
+    int num_rows,
+    int row_dim,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_rows <= 0) return;
+    if (row_dim <= 128) {
+        unweighted_rmsnorm_bf16_kernel<128><<<num_rows, 128, 0, stream>>>(x, out, row_dim, eps);
+    } else {
+        unweighted_rmsnorm_bf16_kernel<256><<<num_rows, 256, 0, stream>>>(x, out, row_dim, eps);
+    }
+}
+
+void launch_l2_clip_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* scale,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int num_heads,
+    int head_dim,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    float log_alpha,
+    float log_n_floor,
+    cudaStream_t stream)
+{
+    const int rows = num_tokens * num_heads;
+    if (rows <= 0) return;
+    if (head_dim <= 32) {
+        l2_clip_bf16_kernel<32><<<rows, 32, 0, stream>>>(
+            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, log_alpha, log_n_floor);
+    } else {
+        l2_clip_bf16_kernel<128><<<rows, 128, 0, stream>>>(
+            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, log_alpha, log_n_floor);
+    }
+}
+
+void launch_sconv_static_bf16(
+    const __nv_bfloat16* x,
+    const float* weight,
+    float* state,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int channels,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || channels <= 0) return;
+    const int blocks = (channels + 255) / 256;
+    sconv_static_bf16_kernel<<<blocks, 256, 0, stream>>>(x, weight, state, out, num_tokens, channels);
+}
+
+void launch_sconv_dynamic_bf16(
+    const __nv_bfloat16* x,
+    const float* static_w,
+    const __nv_bfloat16* dyn_w,
+    float* state,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int num_heads,
+    int head_dim,
+    cudaStream_t stream)
+{
+    const int channels = num_heads * head_dim;
+    if (num_tokens <= 0 || channels <= 0) return;
+    const int blocks = (channels + 255) / 256;
+    sconv_dynamic_bf16_kernel<<<blocks, 256, 0, stream>>>(
+        x, static_w, dyn_w, state, out, num_tokens, num_heads, head_dim);
+}
+
+void launch_block_attn_res_f32(
+    const float* block_states,
+    const float* partial,
+    const float* queries,
+    float* out,
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    block_attn_res_f32_kernel<256><<<num_tokens, 256, 0, stream>>>(
+        block_states, partial, queries, out, num_blocks, num_tokens, hidden_size, num_queries, eps);
+}
+
+void launch_message_gate_prep(
+    const float* h,
+    const float* m,
+    __nv_bfloat16* out_concat,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    message_gate_prep_kernel<256><<<num_tokens, 256, 0, stream>>>(h, m, out_concat, hidden_size, eps);
+}
+
+void launch_message_gate_apply(
+    const float* h,
+    const float* m,
+    const float* forget_raw,
+    const float* gain_raw,
+    float* out,
+    int num_tokens,
+    int hidden_size,
+    cudaStream_t stream)
+{
+    const int n = num_tokens * hidden_size;
+    if (n <= 0) return;
+    message_gate_apply_kernel<<<(n + 255) / 256, 256, 0, stream>>>(h, m, forget_raw, gain_raw, out, n);
+}
+
+void launch_gated_sigmoid_mul_bf16(
+    const __nv_bfloat16* attn_out,
+    const __nv_bfloat16* gate,
+    __nv_bfloat16* out,
+    int num_elements,
+    cudaStream_t stream)
+{
+    if (num_elements <= 0) return;
+    gated_sigmoid_mul_bf16_kernel<<<(num_elements + 255) / 256, 256, 0, stream>>>(attn_out, gate, out, num_elements);
+}
+
+void launch_add_f32_bf16(
+    const float* a,
+    const __nv_bfloat16* b,
+    float* out,
+    int num_elements,
+    cudaStream_t stream)
+{
+    if (num_elements <= 0) return;
+    add_f32_bf16_kernel<<<(num_elements + 255) / 256, 256, 0, stream>>>(a, b, out, num_elements);
+}
+
+void launch_bf16_to_f32(
+    const __nv_bfloat16* src,
+    float* dst,
+    int num_elements,
+    cudaStream_t stream)
+{
+    if (num_elements <= 0) return;
+    bf16_to_f32_kernel<<<(num_elements + 255) / 256, 256, 0, stream>>>(src, dst, num_elements);
+}
+
+void launch_f32_to_bf16(
+    const float* src,
+    __nv_bfloat16* dst,
+    int num_elements,
+    cudaStream_t stream)
+{
+    if (num_elements <= 0) return;
+    f32_to_bf16_kernel<<<(num_elements + 255) / 256, 256, 0, stream>>>(src, dst, num_elements);
+}
+
+void launch_router_topk_f32(
+    const float* logits,
+    const float* bias,
+    int32_t* out_indices,
+    float* out_weights,
+    int num_tokens,
+    int num_experts,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    router_topk_f32_kernel<<<num_tokens, 128, 0, stream>>>(
+        logits, bias, out_indices, out_weights, num_experts, top_k, route_scale);
+}
+
+void launch_softcap_f32(
+    float* x,
+    int num_elements,
+    float cap,
+    cudaStream_t stream)
+{
+    if (num_elements <= 0) return;
+    softcap_f32_kernel<<<(num_elements + 255) / 256, 256, 0, stream>>>(x, num_elements, cap, 1.0f / cap);
+}
+
+void launch_softcapped_swiglu_bf16(
+    const __nv_bfloat16* gate_up,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int inter_size,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || inter_size <= 0) return;
+    dim3 grid((inter_size + 255) / 256, num_tokens);
+    softcapped_swiglu_bf16_kernel<<<grid, 256, 0, stream>>>(
+        gate_up, out, inter_size, gate_cap, 1.0f / gate_cap, up_cap, 1.0f / up_cap);
+}
+
+void launch_kv_cache_write_bf16(
+    const __nv_bfloat16* k_new,
+    const __nv_bfloat16* v_new,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int num_tokens,
+    int start_pos,
+    int num_kv_heads,
+    int head_dim,
+    int cache_slots,
+    bool is_ring,
+    cudaStream_t stream)
+{
+    const int kv_stride = num_kv_heads * head_dim;
+    if (is_ring && num_tokens > cache_slots) {
+        const int skip = num_tokens - cache_slots;
+        k_new += (size_t)skip * kv_stride;
+        v_new += (size_t)skip * kv_stride;
+        start_pos += skip;
+        num_tokens = cache_slots;
+    }
+    const int total = num_tokens * kv_stride;
+    if (total <= 0) return;
+    kv_cache_write_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        k_new, v_new, k_cache, v_cache, num_tokens, start_pos, kv_stride, cache_slots, is_ring);
+}
+
+void launch_inkling2_attention_bf16(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    const __nv_bfloat16* rel_logits,
+    const __nv_bfloat16* sinks,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int start_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rel_extent,
+    int cache_slots,
+    int sliding_window,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || head_dim != 128) return;
+    dim3 grid(num_q_heads, num_tokens);
+    inkling2_attention_d128_kernel<<<grid, 128, 0, stream>>>(
+        q, k_cache, v_cache, rel_logits, sinks, out,
+        start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window);
+}
+
+} // namespace inkling2
+} // namespace hf
