@@ -2559,10 +2559,11 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     };
 
     int pos = restored;
-    // System/tools prefix: always exact 1x (PHOTON never blurs tool schemas) and checkpointed for later turns.
-    if (resumable && pinned_prefix > pos && pinned_prefix < M) {
+    // System/tools prefix: always exact 1x when PHOTON is loaded (never blur tool schemas,
+    // even without --session-resume or on guest requests!), and checkpoint when resumable.
+    if ((resumable || (use_prefix_cache && photon_.loaded)) && pinned_prefix > pos && pinned_prefix < M) {
         exact_range(pos, pinned_prefix, false);
-        save_checkpoint(ckpt_sys_, pinned_prefix);
+        if (resumable) save_checkpoint(ckpt_sys_, pinned_prefix);
         pos = pinned_prefix;
     }
 
