@@ -33,6 +33,15 @@ private:
         int top_k,
         uint64_t& rng_state) const;
 
+    // Lossless multi-turn prefix cache helper (must be called under gen_mtx_).
+    // Returns number of prefix tokens reused without recomputation.
+    size_t prefill_with_prefix_cache(
+        const std::vector<int32_t>& prompt_ids,
+        const std::string& prompt_text,
+        float* logits_out);
+
+    void update_cached_tokens(const std::vector<int32_t>& history);
+
     Inkling2Engine& engine_;
     const Inkling2Tokenizer& tok_;
     ServerConfig cfg_;
@@ -40,6 +49,8 @@ private:
     DFlash2Drafter* dflash2_ = nullptr;
     bool is_igpu_ = false;
     std::mutex gen_mtx_;
+    std::vector<int32_t> cached_tokens_;
+    std::vector<int32_t> snap_tokens_[Inkling2Engine::NUM_PREFIX_SNAPS];
     std::atomic<uint64_t> req_count_{0};
     void* svr_ptr_ = nullptr;
 };

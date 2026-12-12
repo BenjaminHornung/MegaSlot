@@ -96,6 +96,96 @@ void Inkling2HttpServer::stop() {
     }
 }
 
+size_t Inkling2HttpServer::prefill_with_prefix_cache(
+    const std::vector<int32_t>& prompt_ids,
+    const std::string& prompt_text,
+    float* logits_out)
+{
+    const bool allow_cache = (std::getenv("NEFON_NO_PREFIX_CACHE") == nullptr);
+    const size_t N = prompt_ids.size();
+
+    if (allow_cache && N > 1) {
+        // 1. Exact multi-turn continuation: prompt_ids strictly extends cached_tokens_
+        if (!cached_tokens_.empty() &&
+            cached_tokens_.size() == size_t(engine_.seq_len()) &&
+            N > cached_tokens_.size() &&
+            std::equal(cached_tokens_.begin(), cached_tokens_.end(), prompt_ids.begin()))
+        {
+            const size_t hit = cached_tokens_.size();
+            engine_.forward(prompt_ids.data() + hit, int(N - hit), logits_out);
+            if (N > 64) {
+                engine_.save_prefix_snapshot(1);
+                snap_tokens_[1] = prompt_ids;
+            }
+            return hit;
+        }
+
+        // 2. Snapshot hit (slot 1 = last prefill, slot 0 = system/tools prefix).
+        // Valid iff global KV [0..snap_len-1] is intact (cached_tokens_ also begins with snap_tokens_[s]).
+        int best_slot = -1;
+        size_t best_len = 0;
+        for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
+            const auto& st = snap_tokens_[s];
+            if (!st.empty() && st.size() > best_len && N > st.size() &&
+                cached_tokens_.size() >= st.size() &&
+                std::equal(st.begin(), st.end(), cached_tokens_.begin()) &&
+                std::equal(st.begin(), st.end(), prompt_ids.begin()))
+            {
+                best_slot = s;
+                best_len = st.size();
+            }
+        }
+        if (best_slot >= 0) {
+            engine_.restore_prefix_snapshot(best_slot);
+            engine_.forward(prompt_ids.data() + best_len, int(N - best_len), logits_out);
+            if (N > 64 && best_slot != 1) {
+                engine_.save_prefix_snapshot(1);
+                snap_tokens_[1] = prompt_ids;
+            }
+            return best_len;
+        }
+    }
+
+    // 3. Cache miss: full reset + optional system/tools boundary snapshot (slot 0)
+    engine_.reset_cache();
+    if (dspark_) dspark_->reset();
+    if (dflash2_) dflash2_->reset();
+    cached_tokens_.clear();
+    for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) snap_tokens_[s].clear();
+
+    size_t sys_toks = 0;
+    if (allow_cache) {
+        const size_t user_pos = prompt_text.find("<|message_user|>");
+        if (user_pos != std::string::npos && user_pos > 32) {
+            auto sys_ids = tok_.encode(prompt_text.substr(0, user_pos), true);
+            if (sys_ids.size() >= 32 && sys_ids.size() < N &&
+                std::equal(sys_ids.begin(), sys_ids.end(), prompt_ids.begin()))
+            {
+                sys_toks = sys_ids.size();
+            }
+        }
+    }
+
+    if (sys_toks > 0) {
+        engine_.forward(prompt_ids.data(), int(sys_toks), nullptr);
+        engine_.save_prefix_snapshot(0);
+        snap_tokens_[0].assign(prompt_ids.begin(), prompt_ids.begin() + sys_toks);
+        engine_.forward(prompt_ids.data() + sys_toks, int(N - sys_toks), logits_out);
+    } else {
+        engine_.forward(prompt_ids.data(), int(N), logits_out);
+    }
+    if (allow_cache && N > 64) {
+        engine_.save_prefix_snapshot(1);
+        snap_tokens_[1] = prompt_ids;
+    }
+    return 0;
+}
+
+void Inkling2HttpServer::update_cached_tokens(const std::vector<int32_t>& history) {
+    const size_t n = std::min(history.size(), size_t(std::max(0, engine_.seq_len())));
+    cached_tokens_.assign(history.begin(), history.begin() + n);
+}
+
 int32_t Inkling2HttpServer::sample_logits(
     const float* logits,
     int V,
@@ -213,12 +303,9 @@ void Inkling2HttpServer::run() {
         if (!stream) {
             std::lock_guard<std::mutex> lk(gen_mtx_);
             const auto t0 = std::chrono::steady_clock::now();
-            engine_.reset_cache();
-            if (dspark_) dspark_->reset();
-            if (dflash2_) dflash2_->reset();
             const int V = engine_.vocab_size();
             std::vector<float> logits(V);
-            engine_.forward(prompt_ids.data(), int(prompt_ids.size()), logits.data());
+            const size_t prefix_hit = prefill_with_prefix_cache(prompt_ids, prompt, logits.data());
             const auto t_prefill = std::chrono::steady_clock::now();
 
             std::vector<int32_t> gen_ids;
@@ -328,13 +415,14 @@ void Inkling2HttpServer::run() {
                 }
             }
             const auto t_end = std::chrono::steady_clock::now();
+            update_cached_tokens(history);
             const double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
             const double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
             const double dec_tps    = (decode_ms > 0.0 && !gen_ids.empty()) ? (1000.0 * double(gen_ids.size()) / decode_ms) : 0.0;
             const double avg_acc    = (spec_steps > 0) ? (double(spec_accepted_total) / double(spec_steps)) : 1.0;
 
-            std::printf("[Inkling2 Req #%llu] in=%zu out=%zu | prefill=%.1fms | dec=%.2f tok/s | spec=%d acc=%.2f\n",
-                        static_cast<unsigned long long>(rid), prompt_ids.size(), gen_ids.size(),
+            std::printf("[Inkling2 Req #%llu] in=%zu(hit=%zu) out=%zu | prefill=%.1fms | dec=%.2f tok/s | spec=%d acc=%.2f\n",
+                        static_cast<unsigned long long>(rid), prompt_ids.size(), prefix_hit, gen_ids.size(),
                         prefill_ms, dec_tps, spec_steps, avg_acc);
 
             const std::string raw = tok_.decode(gen_ids, false);
@@ -363,6 +451,7 @@ void Inkling2HttpServer::run() {
                 {"timings", {
                     {"prompt_ms", prefill_ms},
                     {"prompt_per_second", prefill_tps},
+                    {"prefix_hit_tokens", prefix_hit},
                     {"predicted_ms", decode_ms},
                     {"predicted_per_second", dec_tps},
                     {"spec_steps", spec_steps},
@@ -376,14 +465,11 @@ void Inkling2HttpServer::run() {
 
         // Streaming SSE mode
         res.set_chunked_content_provider("text/event-stream",
-            [this, prompt_ids, max_tokens, temperature, top_p, top_k, req_id, rng](size_t, httplib::DataSink& sink) mutable {
+            [this, prompt_ids, prompt, max_tokens, temperature, top_p, top_k, req_id, rng](size_t, httplib::DataSink& sink) mutable {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
-                engine_.reset_cache();
-            if (dspark_) dspark_->reset();
-            if (dflash2_) dflash2_->reset();
                 const int V = engine_.vocab_size();
                 std::vector<float> logits(V);
-                engine_.forward(prompt_ids.data(), int(prompt_ids.size()), logits.data());
+                (void)prefill_with_prefix_cache(prompt_ids, prompt, logits.data());
 
                 auto emit_tok = [&](int32_t tok_id) -> bool {
                     std::string piece = tok_.decode_one(tok_id, true);
@@ -484,6 +570,7 @@ void Inkling2HttpServer::run() {
                         pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
                     }
                 }
+                update_cached_tokens(history);
                 nlohmann::json done_chunk = {
                     {"id", req_id},
                     {"object", "chat.completion.chunk"},

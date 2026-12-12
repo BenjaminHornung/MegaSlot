@@ -54,6 +54,10 @@ public:
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
     const Inkling2Config& config() const { return weights_.cfg; }
 
+    static constexpr int NUM_PREFIX_SNAPS = 2;
+    void save_prefix_snapshot(int slot);
+    void restore_prefix_snapshot(int slot);
+
     // Accessors for co-trained drafters (e.g. DSpark) sharing target embed/unembed/stream/cublas.
     cudaStream_t stream() const { return stream_; }
     cublasHandle_t cublas() const { return cublas_; }
@@ -164,6 +168,13 @@ private:
     int cur_pos_ = 0;
     int verify_saved_pos_ = 0;
     int verify_k_ = 0;
+
+    struct PrefixSnapshot {
+        uint8_t* buf = nullptr;
+        size_t bytes = 0;
+        int pos = -1;
+    };
+    PrefixSnapshot prefix_snaps_[NUM_PREFIX_SNAPS];
 
     // Pre-allocated scratch buffers (for up to max_chunk_tokens)
     int32_t* d_token_ids_       = nullptr; // [T]

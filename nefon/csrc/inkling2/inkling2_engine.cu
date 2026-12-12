@@ -179,6 +179,24 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
         d_taps_[ti] = arena_.alloc_typed<float>((size_t)T * H, "dspark_tap");
     }
 
+    // Allocate 2 compact prefix snapshots (SWA-512 rings + 48x4 ShortConv states, ~18.9 MiB each)
+    {
+        const size_t kv_conv_bytes = (size_t)H_kv * D * 3 * sizeof(float);
+        const size_t h_conv_bytes  = (size_t)H * 3 * sizeof(float);
+        size_t snap_bytes = 0;
+        for (const auto& st : logical_states_) {
+            if (!st.is_global) {
+                snap_bytes += 2 * (size_t)st.cache_slots * H_kv * D * sizeof(__nv_bfloat16);
+            }
+            snap_bytes += 2 * kv_conv_bytes + 2 * h_conv_bytes;
+        }
+        for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+            prefix_snaps_[s].buf   = arena_.alloc_typed<uint8_t>(snap_bytes, "prefix_snap");
+            prefix_snaps_[s].bytes = snap_bytes;
+            prefix_snaps_[s].pos   = -1;
+        }
+    }
+
     // Do not freeze arena yet if a drafter (e.g. DSpark) may allocate from it;
     // Inkling2Engine itself performs zero allocations after init().
     reset_cache();
@@ -201,6 +219,58 @@ void Inkling2Engine::reset_cache() {
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     cur_pos_ = 0;
+}
+
+void Inkling2Engine::save_prefix_snapshot(int slot) {
+    if (slot < 0 || slot >= NUM_PREFIX_SNAPS || !prefix_snaps_[slot].buf) return;
+    const auto& cfg = weights_.cfg;
+    const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
+    const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
+    uint8_t* dst = prefix_snaps_[slot].buf;
+    for (const auto& st : logical_states_) {
+        if (!st.is_global) {
+            const size_t ring_bytes = (size_t)st.cache_slots * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.k_cache, ring_bytes, cudaMemcpyDeviceToDevice, stream_));
+            dst += ring_bytes;
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.v_cache, ring_bytes, cudaMemcpyDeviceToDevice, stream_));
+            dst += ring_bytes;
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        dst += kv_conv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        dst += kv_conv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        dst += h_conv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        dst += h_conv_bytes;
+    }
+    prefix_snaps_[slot].pos = cur_pos_;
+}
+
+void Inkling2Engine::restore_prefix_snapshot(int slot) {
+    if (slot < 0 || slot >= NUM_PREFIX_SNAPS || !prefix_snaps_[slot].buf || prefix_snaps_[slot].pos < 0) return;
+    const auto& cfg = weights_.cfg;
+    const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
+    const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
+    const uint8_t* src = prefix_snaps_[slot].buf;
+    for (auto& st : logical_states_) {
+        if (!st.is_global) {
+            const size_t ring_bytes = (size_t)st.cache_slots * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.k_cache, src, ring_bytes, cudaMemcpyDeviceToDevice, stream_));
+            src += ring_bytes;
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.v_cache, src, ring_bytes, cudaMemcpyDeviceToDevice, stream_));
+            src += ring_bytes;
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_state, src, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        src += kv_conv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_state, src, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        src += kv_conv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_state, src, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        src += h_conv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_state, src, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        src += h_conv_bytes;
+    }
+    cur_pos_ = prefix_snaps_[slot].pos;
 }
 
 // Row-major C[M, N] = A[M, K] @ B[N, K]^T  <=>  Col-major C^T[N, M] = B^T[K, N]^T @ A^T[K, M]
