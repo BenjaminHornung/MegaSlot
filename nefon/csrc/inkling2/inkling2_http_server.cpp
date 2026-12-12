@@ -950,7 +950,295 @@ void Inkling2HttpServer::run() {
             });
     });
 
-    std::printf("[Server] Nefon Inkling-2-Mini (48-pass Looped MoE) listening on http://%s:%d/v1 (model=%s)\n",
+    // Anthropic Messages API (/v1/messages) — supports streaming & non-streaming, thinking, and tools
+    svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(nlohmann::json({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}).dump(), "application/json");
+            return;
+        }
+
+        // Convert Anthropic system + messages + tools -> OpenAI-style JSON for format_inkling2_chat_prompt
+        nlohmann::json oai_msgs = nlohmann::json::array();
+        if (body.contains("system")) {
+            std::string sys_text;
+            if (body["system"].is_string()) {
+                sys_text = body["system"].get<std::string>();
+            } else if (body["system"].is_array()) {
+                for (const auto& blk : body["system"]) {
+                    if (blk.is_object() && blk.value("type", "") == "text") {
+                        if (!sys_text.empty()) sys_text += "\n";
+                        sys_text += blk.value("text", "");
+                    }
+                }
+            }
+            if (!sys_text.empty()) {
+                oai_msgs.push_back({{"role", "system"}, {"content", sys_text}});
+            }
+        }
+
+        if (body.contains("messages") && body["messages"].is_array()) {
+            for (const auto& m : body["messages"]) {
+                const std::string role = m.value("role", "user");
+                if (!m.contains("content") || m["content"].is_string()) {
+                    oai_msgs.push_back({{"role", role}, {"content", m.value("content", "")}});
+                    continue;
+                }
+                if (!m["content"].is_array()) continue;
+
+                std::string text_acc;
+                std::string think_acc;
+                nlohmann::json tool_calls = nlohmann::json::array();
+                std::vector<nlohmann::json> tool_results;
+
+                for (const auto& blk : m["content"]) {
+                    if (!blk.is_object()) continue;
+                    const std::string btype = blk.value("type", "");
+                    if (btype == "text") {
+                        text_acc += blk.value("text", "");
+                    } else if (btype == "thinking") {
+                        think_acc += blk.value("thinking", "");
+                    } else if (btype == "tool_use") {
+                        const std::string tid = blk.value("id", "call_inkling2");
+                        const std::string tname = blk.value("name", "");
+                        const std::string targs = blk.contains("input") ? blk["input"].dump() : "{}";
+                        tool_calls.push_back({
+                            {"id", tid},
+                            {"type", "function"},
+                            {"function", {{"name", tname}, {"arguments", targs}}}
+                        });
+                    } else if (btype == "tool_result") {
+                        std::string out_str;
+                        if (blk.contains("content")) {
+                            if (blk["content"].is_string()) {
+                                out_str = blk["content"].get<std::string>();
+                            } else if (blk["content"].is_array()) {
+                                for (const auto& sub : blk["content"]) {
+                                    if (sub.is_object() && sub.value("type", "") == "text") {
+                                        if (!out_str.empty()) out_str += "\n";
+                                        out_str += sub.value("text", "");
+                                    }
+                                }
+                            } else {
+                                out_str = blk["content"].dump();
+                            }
+                        }
+                        tool_results.push_back({
+                            {"role", "tool"},
+                            {"tool_call_id", blk.value("tool_use_id", "")},
+                            {"content", out_str}
+                        });
+                    }
+                }
+
+                for (auto& tr : tool_results) oai_msgs.push_back(std::move(tr));
+                if (!text_acc.empty() || !think_acc.empty() || !tool_calls.empty()) {
+                    nlohmann::json om = {{"role", role}, {"content", text_acc}};
+                    if (!think_acc.empty()) om["reasoning_content"] = think_acc;
+                    if (!tool_calls.empty()) om["tool_calls"] = std::move(tool_calls);
+                    oai_msgs.push_back(std::move(om));
+                }
+            }
+        }
+
+        nlohmann::json oai_tools = nlohmann::json();
+        if (body.contains("tools") && body["tools"].is_array() && !body["tools"].empty()) {
+            oai_tools = nlohmann::json::array();
+            for (const auto& t : body["tools"]) {
+                if (!t.is_object()) continue;
+                nlohmann::json fn = {
+                    {"name", t.value("name", "")},
+                    {"description", t.value("description", "")},
+                    {"parameters", t.contains("input_schema") ? t["input_schema"] : nlohmann::json::object()}
+                };
+                oai_tools.push_back({{"type", "function"}, {"function", std::move(fn)}});
+            }
+        }
+
+        bool disable_thinking = false;
+        int req_think_budget = -1;
+        if (body.contains("thinking") && body["thinking"].is_object()) {
+            const std::string ttype = body["thinking"].value("type", "enabled");
+            if (ttype == "disabled") {
+                disable_thinking = true;
+            } else if (body["thinking"].contains("budget_tokens") && body["thinking"]["budget_tokens"].is_number_integer()) {
+                req_think_budget = body["thinking"]["budget_tokens"].get<int>();
+            }
+        }
+        std::string effort = body.value("reasoning_effort", disable_thinking ? "none" : "high");
+
+        Inkling2GenParams params;
+        params.temperature = body.value("temperature", 0.0f);
+        params.top_p = body.value("top_p", 0.95f);
+        params.top_k = body.value("top_k", 40);
+        params.max_tokens = std::min(body.value("max_tokens", cfg_.default_max_tokens), cfg_.cap_max_tokens);
+        params.start_in_text = disable_thinking;
+        params.think_budget = resolve_think_budget(req_think_budget, effort, params.max_tokens, disable_thinking);
+        const bool stream = body.value("stream", false);
+
+        std::string prompt = format_inkling2_chat_prompt(oai_msgs, oai_tools, effort);
+        if (disable_thinking) {
+            prompt += "<|message_model|><|content_text|>";
+        }
+        const std::vector<int32_t> prompt_ids = tok_.encode(prompt, true);
+
+        const uint64_t rid = ++req_count_;
+        const std::string msg_id = "msg_inkling2_" + std::to_string(rid);
+        uint64_t rng = 0x517CC1B727220A95ULL ^ rid;
+
+        if (!stream) {
+            auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng, nullptr);
+            const std::string raw = tok_.decode(gen.gen_ids, false);
+            const auto parsed = parse_inkling2_response(raw);
+
+            nlohmann::json content = nlohmann::json::array();
+            if (!parsed.reasoning_content.empty()) {
+                content.push_back({{"type", "thinking"}, {"thinking", parsed.reasoning_content}});
+            }
+            if (!parsed.content.empty()) {
+                content.push_back({{"type", "text"}, {"text", parsed.content}});
+            }
+            for (const auto& tc : parsed.tool_calls) {
+                nlohmann::json inp = nlohmann::json::object();
+                try {
+                    inp = nlohmann::json::parse(tc["function"].value("arguments", "{}"));
+                } catch (...) {}
+                content.push_back({
+                    {"type", "tool_use"},
+                    {"id", tc.value("id", "call_inkling2")},
+                    {"name", tc["function"].value("name", "")},
+                    {"input", std::move(inp)}
+                });
+            }
+            std::string stop_reason = !parsed.tool_calls.empty()
+                ? "tool_use"
+                : (gen.finish_reason == "length" ? "max_tokens" : "end_turn");
+
+            nlohmann::json resp = {
+                {"id", msg_id},
+                {"type", "message"},
+                {"role", "assistant"},
+                {"model", cfg_.model_id},
+                {"content", std::move(content)},
+                {"stop_reason", stop_reason},
+                {"stop_sequence", nullptr},
+                {"usage", {
+                    {"input_tokens", prompt_ids.size()},
+                    {"output_tokens", gen.gen_ids.size()}
+                }}
+            };
+            res.set_content(resp.dump(), "application/json");
+            return;
+        }
+
+        // Anthropic Messages SSE streaming
+        res.set_chunked_content_provider("text/event-stream",
+            [this, rid, prompt_ids, prompt, params, msg_id, rng](size_t, httplib::DataSink& sink) mutable {
+                auto send_evt = [&](const char* evt, const nlohmann::json& data) -> bool {
+                    std::string s = std::string("event: ") + evt + "\ndata: " + data.dump() + "\n\n";
+                    return sink.write(s.data(), s.size());
+                };
+
+                if (!send_evt("message_start", {
+                    {"type", "message_start"},
+                    {"message", {
+                        {"id", msg_id},
+                        {"type", "message"},
+                        {"role", "assistant"},
+                        {"model", cfg_.model_id},
+                        {"content", nlohmann::json::array()},
+                        {"stop_reason", nullptr},
+                        {"stop_sequence", nullptr},
+                        {"usage", {{"input_tokens", prompt_ids.size()}, {"output_tokens", 0}}}
+                    }}
+                })) return false;
+
+                int block_idx = -1;
+                std::string active_block_type;
+
+                auto close_block = [&]() -> bool {
+                    if (active_block_type.empty()) return true;
+                    active_block_type.clear();
+                    return send_evt("content_block_stop", {{"type", "content_block_stop"}, {"index", block_idx}});
+                };
+
+                auto ensure_block = [&](const std::string& btype) -> bool {
+                    if (active_block_type == btype) return true;
+                    if (!close_block()) return false;
+                    ++block_idx;
+                    active_block_type = btype;
+                    nlohmann::json cb = (btype == "thinking")
+                        ? nlohmann::json({{"type", "thinking"}, {"thinking", ""}})
+                        : nlohmann::json({{"type", "text"}, {"text", ""}});
+                    return send_evt("content_block_start", {
+                        {"type", "content_block_start"},
+                        {"index", block_idx},
+                        {"content_block", std::move(cb)}
+                    });
+                };
+
+                Inkling2StreamParser::Callbacks cb;
+                cb.on_thinking = [&](const std::string& s) {
+                    if (!ensure_block("thinking")) return false;
+                    return send_evt("content_block_delta", {
+                        {"type", "content_block_delta"},
+                        {"index", block_idx},
+                        {"delta", {{"type", "thinking_delta"}, {"thinking", s}}}
+                    });
+                };
+                cb.on_text = [&](const std::string& s) {
+                    if (!ensure_block("text")) return false;
+                    return send_evt("content_block_delta", {
+                        {"type", "content_block_delta"},
+                        {"index", block_idx},
+                        {"delta", {{"type", "text_delta"}, {"text", s}}}
+                    });
+                };
+                cb.on_tool_call = [&](const std::string& id, const std::string& name, const std::string& args) {
+                    if (!close_block()) return false;
+                    ++block_idx;
+                    if (!send_evt("content_block_start", {
+                        {"type", "content_block_start"},
+                        {"index", block_idx},
+                        {"content_block", {{"type", "tool_use"}, {"id", id}, {"name", name}, {"input", nlohmann::json::object()}}}
+                    })) return false;
+                    if (!send_evt("content_block_delta", {
+                        {"type", "content_block_delta"},
+                        {"index", block_idx},
+                        {"delta", {{"type", "input_json_delta"}, {"partial_json", args}}}
+                    })) return false;
+                    return send_evt("content_block_stop", {{"type", "content_block_stop"}, {"index", block_idx}});
+                };
+
+                Inkling2StreamParser parser(
+                    tok_, tok_think_, tok_text_, tok_tool_, tok_end_msg_, tok_model_,
+                    params.start_in_text, std::move(cb));
+
+                auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng,
+                    [&](int32_t tok_id) { return parser.feed(tok_id); });
+
+                if (gen.aborted) return false;
+                if (!parser.finish()) return false;
+                if (!close_block()) return false;
+
+                std::string stop_reason = parser.emitted_tool_call()
+                    ? "tool_use"
+                    : (gen.finish_reason == "length" ? "max_tokens" : "end_turn");
+                if (!send_evt("message_delta", {
+                    {"type", "message_delta"},
+                    {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
+                    {"usage", {{"output_tokens", gen.gen_ids.size()}}}
+                })) return false;
+                send_evt("message_stop", {{"type", "message_stop"}});
+                sink.done();
+                return true;
+            });
+    });
+
+    std::printf("[Server] Nefon Inkling-2-Mini (48-pass Looped MoE) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, model=%s)\n",
                 cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
     svr_ptr_ = nullptr;
