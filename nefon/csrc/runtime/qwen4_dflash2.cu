@@ -106,6 +106,133 @@ __global__ void __launch_bounds__(256) k_q4df2_dequant_q4_to_bf16(
     out_bf16[idx * 2 + 1] = f32_to_bf16(v1);
 }
 
+// 2c. Fast Q8_0 -> BF16 dequantization for prefill hipBLAS/cuBLAS Tensor Core GEMM (M > 8)
+__global__ void __launch_bounds__(256) k_q4df2_dequant_q8_to_bf16(
+    const int8_t* __restrict__ w_q8,
+    const __nv_bfloat16* __restrict__ w_sc,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int N, int K)
+{
+    const size_t total = size_t(N) * size_t(K);
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const float sc = bf16_to_f32(w_sc[idx >> 5]);
+    out_bf16[idx] = f32_to_bf16(float(w_q8[idx]) * sc);
+}
+
+// 2d. Group-32 symmetric Q8_0 helper: dot 32 int8 weights with 32 BF16 activations
+__device__ __forceinline__ float q8_dot32_bf16(
+    uint4 w0, uint4 w1, float sc, uint4 x0, uint4 x1, uint4 x2, uint4 x3)
+{
+    const int8_t* wb0 = reinterpret_cast<const int8_t*>(&w0);
+    const int8_t* wb1 = reinterpret_cast<const int8_t*>(&w1);
+    const __nv_bfloat16* xb0 = reinterpret_cast<const __nv_bfloat16*>(&x0);
+    const __nv_bfloat16* xb1 = reinterpret_cast<const __nv_bfloat16*>(&x1);
+    const __nv_bfloat16* xb2 = reinterpret_cast<const __nv_bfloat16*>(&x2);
+    const __nv_bfloat16* xb3 = reinterpret_cast<const __nv_bfloat16*>(&x3);
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc += float(wb0[i])     * bf16_to_f32(xb0[i]);
+        acc += float(wb0[i + 8]) * bf16_to_f32(xb1[i]);
+        acc += float(wb1[i])     * bf16_to_f32(xb2[i]);
+        acc += float(wb1[i + 8]) * bf16_to_f32(xb3[i]);
+    }
+    return acc * sc;
+}
+
+// 3b. Vectorized Wave32 Q8_0 GEMM (1 <= M <= 8, K % 32 == 0)
+template <int TILE_M>
+__global__ void __launch_bounds__(128) k_q4df2_gemm_q8(
+    const __nv_bfloat16* __restrict__ A,
+    const int8_t* __restrict__ W_q8,
+    const __nv_bfloat16* __restrict__ W_sc,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    const int m0  = blockIdx.y * TILE_M;
+    if (row >= N || m0 >= M) return;
+
+    const int cnt = min(TILE_M, M - m0);
+    const int K32 = K >> 5;
+    const uint4* w16 = reinterpret_cast<const uint4*>(W_q8 + (size_t)row * K);
+    const __nv_bfloat16* sc_row = W_sc + (size_t)row * K32;
+
+    float acc[TILE_M];
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) acc[m] = 0.0f;
+
+    for (int blk = lane; blk < K32; blk += 32) {
+        const uint4 w0 = w16[blk * 2 + 0];
+        const uint4 w1 = w16[blk * 2 + 1];
+        const float sc = bf16_to_f32(sc_row[blk]);
+#pragma unroll
+        for (int m = 0; m < TILE_M; ++m) {
+            if (m < cnt) {
+                const uint4* x8 = reinterpret_cast<const uint4*>(A + (size_t)(m0 + m) * K);
+                acc[m] += q8_dot32_bf16(
+                    w0, w1, sc, x8[blk * 4 + 0], x8[blk * 4 + 1], x8[blk * 4 + 2], x8[blk * 4 + 3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+        if (m < cnt) {
+            const float v = warp_sum(acc[m]);
+            if (lane == 0) C[(size_t)(m0 + m) * N + row] = f32_to_bf16(v);
+        }
+    }
+}
+
+// 3c. Vectorized Wave32 BF16 GEMM (1 <= M <= 8, K % 8 == 0): lossless reference precision!
+template <int TILE_M>
+__global__ void __launch_bounds__(128) k_q4df2_gemm_bf16(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W_bf16,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    const int m0  = blockIdx.y * TILE_M;
+    if (row >= N || m0 >= M) return;
+
+    const int cnt = min(TILE_M, M - m0);
+    const int K8 = K >> 3;
+    const uint4* w8 = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * K);
+
+    float acc[TILE_M];
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) acc[m] = 0.0f;
+
+    for (int blk = lane; blk < K8; blk += 32) {
+        const uint4 wv = w8[blk];
+        const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+#pragma unroll
+        for (int m = 0; m < TILE_M; ++m) {
+            if (m < cnt) {
+                const uint4 xv = reinterpret_cast<const uint4*>(A + (size_t)(m0 + m) * K)[blk];
+                const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+                float d = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d += bf16_to_f32(wb[i]) * bf16_to_f32(xb[i]);
+                acc[m] += d;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+        if (m < cnt) {
+            const float v = warp_sum(acc[m]);
+            if (lane == 0) C[(size_t)(m0 + m) * N + row] = f32_to_bf16(v);
+        }
+    }
+}
+
 // 3. Vectorized Wave32 Q4 GEMM (1 <= M <= 8, K % 32 == 0): reads each weight block ONCE for all M rows!
 template <int TILE_M>
 __global__ void __launch_bounds__(128) k_q4df2_gemm_q4(
@@ -599,10 +726,59 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
         return d_ptr;
     };
 
-    auto load_q4 = [&](const std::string& base, int N, int K) -> Q4Mat {
+    prec_ = WeightPrec::Q8;
+    if (const char* ps = std::getenv("HF_DFLASH2_PREC")) {
+        std::string s(ps);
+        if (s == "q4" || s == "Q4") prec_ = WeightPrec::Q4;
+        else if (s == "bf16" || s == "BF16") prec_ = WeightPrec::BF16;
+    }
+
+    auto load_mat = [&](const std::string& base, int N, int K) -> WeightMat {
         const std::string name = resolve_name(base);
         const uint16_t* src = static_cast<const uint16_t*>(st_.raw_ptr(name));
+        if (prec_ == WeightPrec::BF16) {
+            WeightMat m;
+            auto* d_w = arena.alloc_typed<__nv_bfloat16>(size_t(N) * size_t(K), (name + ".bf16").c_str());
+            st_.copy_to_gpu(name, d_w, size_t(N) * size_t(K) * 2, stream);
+            m.w = d_w;
+            m.scale = nullptr;
+            return m;
+        }
         const size_t n_blk = size_t(K) / 32;
+        if (prec_ == WeightPrec::Q8) {
+            std::vector<int8_t>   h_w(size_t(N) * size_t(K));
+            std::vector<uint16_t> h_s(size_t(N) * n_blk);
+#pragma omp parallel for schedule(static)
+            for (int r = 0; r < N; ++r) {
+                const uint16_t* row = src + size_t(r) * K;
+                int8_t*   dst_w = h_w.data() + size_t(r) * K;
+                uint16_t* dst_s = h_s.data() + size_t(r) * n_blk;
+                for (size_t b = 0; b < n_blk; ++b) {
+                    float vals[32];
+                    float amax = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        vals[i] = host_bf16_bits_to_f32(row[b * 32 + i]);
+                        float av = std::fabs(vals[i]);
+                        if (av > amax) amax = av;
+                    }
+                    const float sc  = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                    dst_s[b] = host_f32_to_bf16_bits(sc);
+                    int8_t* out = dst_w + b * 32;
+                    for (int i = 0; i < 32; ++i) {
+                        out[i] = int8_t(std::max(-127, std::min(127, int(std::lrintf(vals[i] * inv)))));
+                    }
+                }
+            }
+            WeightMat m;
+            auto* d_w = arena.alloc_typed<int8_t>(h_w.size(), (name + ".q8").c_str());
+            m.scale = arena.alloc_typed<__nv_bfloat16>(h_s.size(), (name + ".q8s").c_str());
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(m.scale, h_s.data(), h_s.size() * 2, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            m.w = d_w;
+            return m;
+        }
         std::vector<uint8_t>  h_w(size_t(N) * (size_t(K) / 2));
         std::vector<uint16_t> h_s(size_t(N) * n_blk);
 #pragma omp parallel for schedule(static)
@@ -629,19 +805,20 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
                 }
             }
         }
-        Q4Mat m;
-        m.w     = arena.alloc_typed<uint8_t>(h_w.size(), (name + ".q4").c_str());
+        WeightMat m;
+        auto* d_w = arena.alloc_typed<uint8_t>(h_w.size(), (name + ".q4").c_str());
         m.scale = arena.alloc_typed<__nv_bfloat16>(h_s.size(), (name + ".q4s").c_str());
-        HF_CUDA_CHECK(cudaMemcpyAsync(m.w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(m.scale, h_s.data(), h_s.size() * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        m.w = d_w;
         return m;
     };
 
-    fc_              = load_q4("fc.weight", H, NUM_TAPS * H);
+    fc_              = load_mat("fc.weight", H, NUM_TAPS * H);
     hidden_norm_     = load_bf16("hidden_norm.weight");
     final_norm_      = load_bf16("norm.weight");
-    sel_hidden_proj_ = load_q4("candidate_selector.hidden_projection.weight", SEL_RANK, H);
+    sel_hidden_proj_ = load_mat("candidate_selector.hidden_projection.weight", SEL_RANK, H);
 
     // Zero-VRAM mmap pointers for candidate_selector codebooks (read only 119 rows/step on host!)
     {
@@ -659,17 +836,17 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
         lw.post_attn_ln   = load_bf16(p + "post_attention_layernorm.weight");
         lw.q_norm         = load_bf16(p + "self_attn.q_norm.weight");
         lw.k_norm         = load_bf16(p + "self_attn.k_norm.weight");
-        lw.q_proj         = load_q4(p + "self_attn.q_proj.weight", H, H);
-        lw.k_proj         = load_q4(p + "self_attn.k_proj.weight", H_KV * HEAD_DIM, H);
-        lw.v_proj         = load_q4(p + "self_attn.v_proj.weight", H_KV * HEAD_DIM, H);
-        lw.o_proj         = load_q4(p + "self_attn.o_proj.weight", H, H);
-        lw.gate_proj      = load_q4(p + "mlp.gate_proj.weight", INTER, H);
-        lw.up_proj        = load_q4(p + "mlp.up_proj.weight", INTER, H);
-        lw.down_proj      = load_q4(p + "mlp.down_proj.weight", H, INTER);
+        lw.q_proj         = load_mat(p + "self_attn.q_proj.weight", H, H);
+        lw.k_proj         = load_mat(p + "self_attn.k_proj.weight", H_KV * HEAD_DIM, H);
+        lw.v_proj         = load_mat(p + "self_attn.v_proj.weight", H_KV * HEAD_DIM, H);
+        lw.o_proj         = load_mat(p + "self_attn.o_proj.weight", H, H);
+        lw.gate_proj      = load_mat(p + "mlp.gate_proj.weight", INTER, H);
+        lw.up_proj        = load_mat(p + "mlp.up_proj.weight", INTER, H);
+        lw.down_proj      = load_mat(p + "mlp.down_proj.weight", H, INTER);
         lw.attn_conv_base = load_bf16(p + "attention_conv.base_kernel");
-        lw.attn_conv_proj = load_q4(p + "attention_conv.kernel_projection.weight", CONV_PROJ_OUT, H);
+        lw.attn_conv_proj = load_mat(p + "attention_conv.kernel_projection.weight", CONV_PROJ_OUT, H);
         lw.mlp_conv_base  = load_bf16(p + "mlp_conv.base_kernel");
-        lw.mlp_conv_proj  = load_q4(p + "mlp_conv.kernel_projection.weight", CONV_PROJ_OUT, H);
+        lw.mlp_conv_proj  = load_mat(p + "mlp_conv.kernel_projection.weight", CONV_PROJ_OUT, H);
         lw.k_ring         = arena.alloc_typed<__nv_bfloat16>(size_t(SWA) * H_KV * HEAD_DIM, "df2_k_ring");
         lw.v_ring         = arena.alloc_typed<__nv_bfloat16>(size_t(SWA) * H_KV * HEAD_DIM, "df2_v_ring");
     }
@@ -705,8 +882,9 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
     ctx_len_ = 0;
     ctx_valid_start_ = 0;
 
-    std::printf("[Qwen4DFlash2] Loaded 5-layer Block-8 drafter from %s (%.1f MiB VRAM, taps=[%d,%d,%d,%d,%d], mask=%d)\n",
-                dir.c_str(), double(vram_bytes_) / (1024.0 * 1024.0),
+    const char* prec_name = (prec_ == WeightPrec::BF16) ? "BF16" : (prec_ == WeightPrec::Q8 ? "Q8" : "Q4");
+    std::printf("[Qwen4DFlash2] Loaded 5-layer Block-8 drafter (%s) from %s (%.1f MiB VRAM, taps=[%d,%d,%d,%d,%d], mask=%d)\n",
+                prec_name, dir.c_str(), double(vram_bytes_) / (1024.0 * 1024.0),
                 tap_layers_[0], tap_layers_[1], tap_layers_[2], tap_layers_[3], tap_layers_[4],
                 mask_token_id_);
 }
@@ -739,12 +917,24 @@ void Qwen4DFlash2::ingest_taps(
     if (tap_offset + M > max_tap_chunk_) M = max_tap_chunk_ - tap_offset;
     if (M <= 0) return;
 
-    auto gemm_q4 = [&](const __nv_bfloat16* A, const Q4Mat& mat, __nv_bfloat16* C, int m, int n, int k) {
-        if (m > 8 && cublas != nullptr && d_work_scratch != nullptr) {
-            auto* w_bf16 = static_cast<__nv_bfloat16*>(d_work_scratch);
-            const size_t total_bytes = size_t(n) * size_t(k >> 1);
-            const int blocks = int((total_bytes + 255) / 256);
-            k_q4df2_dequant_q4_to_bf16<<<blocks, 256, 0, stream>>>(mat.w, mat.scale, w_bf16, n, k);
+    auto gemm_mat = [&](const __nv_bfloat16* A, const WeightMat& mat, __nv_bfloat16* C, int m, int n, int k) {
+        if (m > 8 && cublas != nullptr && (prec_ == WeightPrec::BF16 || d_work_scratch != nullptr)) {
+            const __nv_bfloat16* w_bf16 = nullptr;
+            if (prec_ == WeightPrec::BF16) {
+                w_bf16 = static_cast<const __nv_bfloat16*>(mat.w);
+            } else if (prec_ == WeightPrec::Q8) {
+                auto* dst = static_cast<__nv_bfloat16*>(d_work_scratch);
+                const size_t total = size_t(n) * size_t(k);
+                k_q4df2_dequant_q8_to_bf16<<<int((total + 255) / 256), 256, 0, stream>>>(
+                    static_cast<const int8_t*>(mat.w), mat.scale, dst, n, k);
+                w_bf16 = dst;
+            } else {
+                auto* dst = static_cast<__nv_bfloat16*>(d_work_scratch);
+                const size_t total_bytes = size_t(n) * size_t(k >> 1);
+                k_q4df2_dequant_q4_to_bf16<<<int((total_bytes + 255) / 256), 256, 0, stream>>>(
+                    static_cast<const uint8_t*>(mat.w), mat.scale, dst, n, k);
+                w_bf16 = dst;
+            }
             const float alpha = 1.0f, beta = 0.0f;
             if (cublasGemmEx(
                     cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -758,13 +948,19 @@ void Qwen4DFlash2::ingest_taps(
             }
         } else {
             dim3 g((n + 3) / 4, (m + 7) / 8);
-            k_q4df2_gemm_q4<8><<<g, 128, 0, stream>>>(A, mat.w, mat.scale, C, m, n, k);
+            if (prec_ == WeightPrec::BF16) {
+                k_q4df2_gemm_bf16<8><<<g, 128, 0, stream>>>(A, static_cast<const __nv_bfloat16*>(mat.w), C, m, n, k);
+            } else if (prec_ == WeightPrec::Q8) {
+                k_q4df2_gemm_q8<8><<<g, 128, 0, stream>>>(A, static_cast<const int8_t*>(mat.w), mat.scale, C, m, n, k);
+            } else {
+                k_q4df2_gemm_q4<8><<<g, 128, 0, stream>>>(A, static_cast<const uint8_t*>(mat.w), mat.scale, C, m, n, k);
+            }
         }
     };
 
-    // Project [M, 5*H] -> [M, H] via Q4 fc_ + hidden_norm_
+    // Project [M, 5*H] -> [M, H] via fc_ + hidden_norm_
     const __nv_bfloat16* taps_ptr = d_taps_ + size_t(tap_offset) * NUM_TAPS * H;
-    gemm_q4(taps_ptr, fc_, d_ctx_h_, M, H, NUM_TAPS * H);
+    gemm_mat(taps_ptr, fc_, d_ctx_h_, M, H, NUM_TAPS * H);
     k_q4df2_rmsnorm<<<M, 256, 0, stream>>>(d_ctx_h_, hidden_norm_, d_ctx_h_, H, rms_eps_);
 
     // Project K/V into each draft layer's SWA-2048 ring buffer
@@ -774,8 +970,8 @@ void Qwen4DFlash2::ingest_taps(
 
     for (int l = 0; l < NUM_LAYERS; ++l) {
         auto& lw = layers_[l];
-        gemm_q4(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
-        gemm_q4(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
+        gemm_mat(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
+        gemm_mat(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
         k_q4df2_headnorm_rope<<<g_rope, 64, 0, stream>>>(d_ctx_k_, lw.k_norm, H_KV, start_pos, nullptr, rope_theta_, rms_eps_);
         k_q4df2_kv_write_ring<<<wr_blocks, 256, 0, stream>>>(d_ctx_k_, d_ctx_v_, lw.k_ring, lw.v_ring, M, start_pos, SWA);
     }
@@ -805,15 +1001,22 @@ void Qwen4DFlash2::forward_block8_hidden(
     }
 
     auto emit_kernels = [&]() {
+        auto launch_gemm = [&](const __nv_bfloat16* A, const WeightMat& mat, __nv_bfloat16* C, int m, int n, int k) {
+            dim3 g((n + 3) / 4, 1);
+            if (prec_ == WeightPrec::BF16) {
+                k_q4df2_gemm_bf16<8><<<g, 128, 0, stream>>>(A, static_cast<const __nv_bfloat16*>(mat.w), C, m, n, k);
+            } else if (prec_ == WeightPrec::Q8) {
+                k_q4df2_gemm_q8<8><<<g, 128, 0, stream>>>(A, static_cast<const int8_t*>(mat.w), mat.scale, C, m, n, k);
+            } else {
+                k_q4df2_gemm_q4<8><<<g, 128, 0, stream>>>(A, static_cast<const uint8_t*>(mat.w), mat.scale, C, m, n, k);
+            }
+        };
+
         dim3 g_emb((H + 255) / 256, BLOCK_SIZE);
         k_q4df2_embed_lookup<<<g_emb, 256, 0, stream>>>(d_block_ids_, d_embed_mapped, d_h_, H);
 
         const int kv_dim = H_KV * HEAD_DIM;
         dim3 g_conv((H + 255) / 256, BLOCK_SIZE);
-        dim3 g_q((H + 3) / 4, 1);
-        dim3 g_kv((kv_dim + 3) / 4, 1);
-        dim3 g_cproj((CONV_PROJ_OUT + 3) / 4, 1);
-        dim3 g_inter((INTER + 3) / 4, 1);
         dim3 g_rq(H_Q, BLOCK_SIZE);
         dim3 g_rk(H_KV, BLOCK_SIZE);
         dim3 g_attn(H_Q, BLOCK_SIZE);
@@ -822,17 +1025,17 @@ void Qwen4DFlash2::forward_block8_hidden(
             const auto& lw = layers_[l];
             // Pre-attention norm + grouped conv prepare
             k_q4df2_rmsnorm<<<BLOCK_SIZE, 256, 0, stream>>>(d_h_, lw.input_ln, d_norm_, H, rms_eps_);
-            k_q4df2_gemm_q4<8><<<g_cproj, 128, 0, stream>>>(d_norm_, lw.attn_conv_proj.w, lw.attn_conv_proj.scale, d_conv_coeff_, BLOCK_SIZE, CONV_PROJ_OUT, H);
+            launch_gemm(d_norm_, lw.attn_conv_proj, d_conv_coeff_, BLOCK_SIZE, CONV_PROJ_OUT, H);
             k_q4df2_grouped_conv<<<g_conv, 256, 0, stream>>>(d_norm_, d_conv_coeff_, lw.attn_conv_base, d_conv_out_, 0, H);
 
             // Self-attention (Q/K/V + QK-Norm + RoPE + Block-8 SWA-2048 non-causal attention + O)
-            k_q4df2_gemm_q4<8><<<g_q,  128, 0, stream>>>(d_conv_out_, lw.q_proj.w, lw.q_proj.scale, d_q_,     BLOCK_SIZE, H, H);
-            k_q4df2_gemm_q4<8><<<g_kv, 128, 0, stream>>>(d_conv_out_, lw.k_proj.w, lw.k_proj.scale, d_k_blk_, BLOCK_SIZE, kv_dim, H);
-            k_q4df2_gemm_q4<8><<<g_kv, 128, 0, stream>>>(d_conv_out_, lw.v_proj.w, lw.v_proj.scale, d_v_blk_, BLOCK_SIZE, kv_dim, H);
+            launch_gemm(d_conv_out_, lw.q_proj, d_q_,     BLOCK_SIZE, H, H);
+            launch_gemm(d_conv_out_, lw.k_proj, d_k_blk_, BLOCK_SIZE, kv_dim, H);
+            launch_gemm(d_conv_out_, lw.v_proj, d_v_blk_, BLOCK_SIZE, kv_dim, H);
             k_q4df2_headnorm_rope<<<g_rq, 64, 0, stream>>>(d_q_,     lw.q_norm, H_Q,  0, d_block_meta_, rope_theta_, rms_eps_);
             k_q4df2_headnorm_rope<<<g_rk, 64, 0, stream>>>(d_k_blk_, lw.k_norm, H_KV, 0, d_block_meta_, rope_theta_, rms_eps_);
             k_q4df2_block_attn<<<g_attn, 128, 0, stream>>>(d_q_, lw.k_ring, lw.v_ring, d_k_blk_, d_v_blk_, d_attn_out_, d_block_meta_, SWA);
-            k_q4df2_gemm_q4<8><<<g_q, 128, 0, stream>>>(d_attn_out_, lw.o_proj.w, lw.o_proj.scale, d_proj_, BLOCK_SIZE, H, H);
+            launch_gemm(d_attn_out_, lw.o_proj, d_proj_, BLOCK_SIZE, H, H);
 
             // Attention grouped conv finish + residual add
             k_q4df2_grouped_conv<<<g_conv, 256, 0, stream>>>(d_proj_, d_conv_coeff_, lw.attn_conv_base, d_conv_out_, 1, H);
@@ -840,14 +1043,14 @@ void Qwen4DFlash2::forward_block8_hidden(
 
             // Pre-MLP norm + grouped conv prepare
             k_q4df2_rmsnorm<<<BLOCK_SIZE, 256, 0, stream>>>(d_h_, lw.post_attn_ln, d_norm_, H, rms_eps_);
-            k_q4df2_gemm_q4<8><<<g_cproj, 128, 0, stream>>>(d_norm_, lw.mlp_conv_proj.w, lw.mlp_conv_proj.scale, d_conv_coeff_, BLOCK_SIZE, CONV_PROJ_OUT, H);
+            launch_gemm(d_norm_, lw.mlp_conv_proj, d_conv_coeff_, BLOCK_SIZE, CONV_PROJ_OUT, H);
             k_q4df2_grouped_conv<<<g_conv, 256, 0, stream>>>(d_norm_, d_conv_coeff_, lw.mlp_conv_base, d_conv_out_, 0, H);
 
             // SwiGLU MLP + grouped conv finish + residual add
-            k_q4df2_gemm_q4<8><<<g_inter, 128, 0, stream>>>(d_conv_out_, lw.gate_proj.w, lw.gate_proj.scale, d_gate_, BLOCK_SIZE, INTER, H);
-            k_q4df2_gemm_q4<8><<<g_inter, 128, 0, stream>>>(d_conv_out_, lw.up_proj.w,   lw.up_proj.scale,   d_up_,   BLOCK_SIZE, INTER, H);
+            launch_gemm(d_conv_out_, lw.gate_proj, d_gate_, BLOCK_SIZE, INTER, H);
+            launch_gemm(d_conv_out_, lw.up_proj,   d_up_,   BLOCK_SIZE, INTER, H);
             k_q4df2_silu_mul<<<(BLOCK_SIZE * INTER + 255) / 256, 256, 0, stream>>>(d_gate_, d_up_, BLOCK_SIZE * INTER);
-            k_q4df2_gemm_q4<8><<<g_q, 128, 0, stream>>>(d_gate_, lw.down_proj.w, lw.down_proj.scale, d_proj_, BLOCK_SIZE, H, INTER);
+            launch_gemm(d_gate_, lw.down_proj, d_proj_, BLOCK_SIZE, H, INTER);
             k_q4df2_grouped_conv<<<g_conv, 256, 0, stream>>>(d_proj_, d_conv_coeff_, lw.mlp_conv_base, d_conv_out_, 1, H);
             k_q4df2_add_inplace<<<(BLOCK_SIZE * H + 255) / 256, 256, 0, stream>>>(d_h_, d_conv_out_, BLOCK_SIZE * H);
         }
@@ -855,8 +1058,7 @@ void Qwen4DFlash2::forward_block8_hidden(
         // Final norm on slots 1..7 -> d_out_fp16 [7, H] + selector hidden projection [7, 256]
         k_q4df2_rmsnorm<<<MAX_DRAFT, 256, 0, stream>>>(d_h_ + H, final_norm_, d_norm_, H, rms_eps_);
         k_q4df2_bf16_to_fp16<<<(MAX_DRAFT * H + 255) / 256, 256, 0, stream>>>(d_norm_, d_out_fp16, MAX_DRAFT * H);
-        dim3 g_sel((SEL_RANK + 3) / 4, 1);
-        k_q4df2_gemm_q4<8><<<g_sel, 128, 0, stream>>>(d_norm_, sel_hidden_proj_.w, sel_hidden_proj_.scale, d_sel_h_, MAX_DRAFT, SEL_RANK, H);
+        launch_gemm(d_norm_, sel_hidden_proj_, d_sel_h_, MAX_DRAFT, SEL_RANK, H);
     };
 
     if (graph_blk8_exec_) {

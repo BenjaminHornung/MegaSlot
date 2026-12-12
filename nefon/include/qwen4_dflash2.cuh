@@ -127,9 +127,11 @@ public:
     const float*   draft_cand_probs() const { return d_cand_vals_; }
 
 private:
-    struct Q4Mat {
-        uint8_t*       w     = nullptr; // [N, K/2]
-        __nv_bfloat16* scale = nullptr; // [N, K/32]
+    enum class WeightPrec { Q4 = 0, Q8 = 1, BF16 = 2 };
+
+    struct WeightMat {
+        void*          w     = nullptr; // Q4: uint8_t[N,K/2], Q8: int8_t[N,K], BF16: bf16[N,K]
+        __nv_bfloat16* scale = nullptr; // Q4/Q8: bf16[N,K/32], BF16: nullptr
     };
 
     struct LayerWeights {
@@ -137,23 +139,24 @@ private:
         __nv_bfloat16* post_attn_ln   = nullptr; // [H]
         __nv_bfloat16* q_norm         = nullptr; // [HEAD_DIM]
         __nv_bfloat16* k_norm         = nullptr; // [HEAD_DIM]
-        Q4Mat q_proj{};                          // [H, H]
-        Q4Mat k_proj{};                          // [H_KV * HEAD_DIM, H]
-        Q4Mat v_proj{};                          // [H_KV * HEAD_DIM, H]
-        Q4Mat o_proj{};                          // [H, H]
-        Q4Mat gate_proj{};                       // [INTER, H]
-        Q4Mat up_proj{};                         // [INTER, H]
-        Q4Mat down_proj{};                       // [H, INTER]
+        WeightMat q_proj{};                      // [H, H]
+        WeightMat k_proj{};                      // [H_KV * HEAD_DIM, H]
+        WeightMat v_proj{};                      // [H_KV * HEAD_DIM, H]
+        WeightMat o_proj{};                      // [H, H]
+        WeightMat gate_proj{};                   // [INTER, H]
+        WeightMat up_proj{};                     // [INTER, H]
+        WeightMat down_proj{};                   // [H, INTER]
         __nv_bfloat16* attn_conv_base = nullptr; // [2, 2, H]
-        Q4Mat attn_conv_proj{};                  // [512, H]
+        WeightMat attn_conv_proj{};              // [512, H]
         __nv_bfloat16* mlp_conv_base  = nullptr; // [2, 2, H]
-        Q4Mat mlp_conv_proj{};                   // [512, H]
+        WeightMat mlp_conv_proj{};               // [512, H]
         // SWA-2048 ring buffer KV cache (context tokens only)
         __nv_bfloat16* k_ring         = nullptr; // [SWA, H_KV, HEAD_DIM]
         __nv_bfloat16* v_ring         = nullptr; // [SWA, H_KV, HEAD_DIM]
     };
 
     bool loaded_ = false;
+    WeightPrec prec_ = WeightPrec::Q4;
     size_t vram_bytes_ = 0;
     int max_tap_chunk_ = 1024;
     int ctx_len_ = 0;
@@ -173,10 +176,10 @@ private:
     int codebook_vocab_ = 0;
 
     // Weights in GPU arena
-    Q4Mat fc_{};                             // [H, NUM_TAPS * H]
+    WeightMat fc_{};                         // [H, NUM_TAPS * H]
     __nv_bfloat16* hidden_norm_ = nullptr;   // [H]
     __nv_bfloat16* final_norm_  = nullptr;   // [H]
-    Q4Mat sel_hidden_proj_{};                // [SEL_RANK, H]
+    WeightMat sel_hidden_proj_{};            // [SEL_RANK, H]
     LayerWeights layers_[NUM_LAYERS];
 
     // Scratch buffers in GPU arena
