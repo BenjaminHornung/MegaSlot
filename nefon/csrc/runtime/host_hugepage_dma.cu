@@ -68,12 +68,39 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
     return r;
 }
 
+HugePageRegion HostHugePageDma::alloc_mmap_file(const std::string& path, size_t bytes) {
+    HugePageRegion r{};
+    const size_t aligned = (bytes + HUGEPAGE_2M - 1) & ~(HUGEPAGE_2M - 1);
+    int fd = open(path.c_str(), O_RDWR | O_CREAT, 0600);
+    if (fd < 0) {
+        throw std::runtime_error("HostHugePageDma: failed to open prefix ring file: " + path);
+    }
+    if (ftruncate(fd, static_cast<off_t>(aligned)) != 0) {
+        close(fd);
+        throw std::runtime_error("HostHugePageDma: ftruncate failed for prefix ring file (" +
+                                 std::to_string(aligned >> 30) + " GiB): " + path);
+    }
+    void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        close(fd);
+        throw std::runtime_error("HostHugePageDma: mmap failed for prefix ring file: " + path);
+    }
+    r.ptr          = ptr;
+    r.bytes        = aligned;
+    r.is_mmap_file = true;
+    r.fd           = fd;
+    return r;
+}
+
 void HostHugePageDma::free_hugepage(HugePageRegion& r) {
     if (r.ptr != nullptr) {
         if (r.cuda_registered) {
             cudaHostUnregister(r.ptr);
         }
-        if (r.is_hugetlb) {
+        if (r.is_mmap_file) {
+            munmap(r.ptr, r.bytes);
+            if (r.fd >= 0) close(r.fd);
+        } else if (r.is_hugetlb) {
             munmap(r.ptr, r.bytes);
         } else {
             free(r.ptr);
@@ -88,7 +115,7 @@ HostHugePageDma::~HostHugePageDma() {
 
 void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_hugepages,
                            bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib,
-                           bool mmap_ngram) {
+                           bool mmap_ngram, const std::string& prefix_ring_file) {
     release();
     device_id_ = device_id;
     max_tokens_ = max_batch_tokens;
@@ -110,9 +137,13 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
     const size_t embed_bytes = static_cast<size_t>(ModelConfig::VOCAB_SIZE) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16);
     embed_region_ = alloc_hugepage(embed_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
 
-    // 3. Optional Prefix Imprint Ring Cache (default 24 GiB, configurable via --prefix-ring-gib)
+    // 3. Optional Prefix Imprint Ring Cache (default 24 GiB, or sparse SSD-backed mmap file!)
     if (alloc_prefix_ring && prefix_ring_gib > 0) {
-        prefix_ring_region_ = alloc_hugepage(prefix_ring_gib << 30, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+        if (!prefix_ring_file.empty()) {
+            prefix_ring_region_ = alloc_mmap_file(prefix_ring_file, prefix_ring_gib << 30);
+        } else {
+            prefix_ring_region_ = alloc_hugepage(prefix_ring_gib << 30, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+        }
     }
 
     // 4. Optional 20 GiB Tier-2 Overflow Cold QSA KV Pool
@@ -138,11 +169,12 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
 
     std::fprintf(stderr,
                  "[HostDMA] Pinned 2MB HugePages ready: ngram=%.2f GiB (%s), embed=%.2f GiB (%s), "
-                 "prefix_ring=%.1f GiB, tier2_kv=%.1f GiB\n",
+                 "prefix_ring=%.1f GiB (%s), tier2_kv=%.1f GiB\n",
                  double(ngram_region_.bytes) / double(1ULL << 30),
                  mmap_ngram_ ? "ssd-mmap" : (ngram_region_.is_hugetlb ? "hugetlb" : "thp"),
                  double(embed_region_.bytes) / double(1ULL << 30), embed_region_.is_hugetlb ? "hugetlb" : "thp",
                  double(prefix_ring_region_.bytes) / double(1ULL << 30),
+                 prefix_ring_region_.is_mmap_file ? "ssd-mmap" : (prefix_ring_region_.bytes ? "ram" : "off"),
                  double(tier2_kv_region_.bytes) / double(1ULL << 30));
 }
 

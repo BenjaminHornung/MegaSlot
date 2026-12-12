@@ -16,7 +16,9 @@ struct HugePageRegion {
     void* ptr = nullptr;
     size_t bytes = 0;
     bool is_hugetlb = false;
+    bool is_mmap_file = false;
     bool cuda_registered = false;
+    int fd = -1;
 };
 
 // Manages 2 MB HugePage pinned host DRAM for:
@@ -34,11 +36,12 @@ public:
 
     static HugePageRegion alloc_hugepage(size_t bytes, bool read_only, bool strict_hugepages,
                                          bool register_cuda = true);
+    static HugePageRegion alloc_mmap_file(const std::string& path, size_t bytes);
     static void free_hugepage(HugePageRegion& r);
 
     void init(int device_id, int max_batch_tokens, bool strict_hugepages,
               bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib = 24,
-              bool mmap_ngram = false);
+              bool mmap_ngram = false, const std::string& prefix_ring_file = "");
     void release();
 
     struct NgramMmapShardDesc {
