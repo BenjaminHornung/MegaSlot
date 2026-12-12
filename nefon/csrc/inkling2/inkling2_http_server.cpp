@@ -60,8 +60,9 @@ int draft_ngram_tokens(
 Inkling2HttpServer::Inkling2HttpServer(
     Inkling2Engine& engine,
     const Inkling2Tokenizer& tokenizer,
-    const ServerConfig& cfg)
-    : engine_(engine), tok_(tokenizer), cfg_(cfg) {}
+    const ServerConfig& cfg,
+    DSparkDrafter* dspark)
+    : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark) {}
 
 void Inkling2HttpServer::stop() {
     if (svr_ptr_) {
@@ -181,6 +182,7 @@ void Inkling2HttpServer::run() {
             std::lock_guard<std::mutex> lk(gen_mtx_);
             const auto t0 = std::chrono::steady_clock::now();
             engine_.reset_cache();
+            if (dspark_) dspark_->reset();
             const int V = engine_.vocab_size();
             std::vector<float> logits(V);
             engine_.forward(prompt_ids.data(), int(prompt_ids.size()), logits.data());
@@ -192,7 +194,8 @@ void Inkling2HttpServer::run() {
             history.reserve(prompt_ids.size() + size_t(max_tokens));
             std::string finish_reason = "length";
 
-            const bool use_spec = cfg_.ngram_draft && (temperature <= 1e-5f);
+            const bool has_dspark = (dspark_ != nullptr && dspark_->is_ready());
+            const bool use_spec = (has_dspark || cfg_.ngram_draft) && (temperature <= 1e-5f);
             std::vector<float> verify_logits;
             if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
             int spec_steps = 0, spec_accepted_total = 0;
@@ -211,7 +214,14 @@ void Inkling2HttpServer::run() {
                 int n_draft = 0;
                 if (use_spec) {
                     int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - int(gen_ids.size()));
-                    n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                    if (has_dspark && max_d >= 2) {
+                        int32_t d7[7];
+                        int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7);
+                        n_draft = std::min(nd, max_d);
+                        for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                    } else if (cfg_.ngram_draft) {
+                        n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                    }
                 }
 
                 if (n_draft >= 2) {
@@ -301,6 +311,7 @@ void Inkling2HttpServer::run() {
             [this, prompt_ids, max_tokens, temperature, top_p, top_k, req_id, rng](size_t, httplib::DataSink& sink) mutable {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
                 engine_.reset_cache();
+            if (dspark_) dspark_->reset();
                 const int V = engine_.vocab_size();
                 std::vector<float> logits(V);
                 engine_.forward(prompt_ids.data(), int(prompt_ids.size()), logits.data());
@@ -324,7 +335,8 @@ void Inkling2HttpServer::run() {
 
                 std::vector<int32_t> history = prompt_ids;
                 history.reserve(prompt_ids.size() + size_t(max_tokens));
-                const bool use_spec = cfg_.ngram_draft && (temperature <= 1e-5f);
+                const bool has_dspark = (dspark_ != nullptr && dspark_->is_ready());
+                const bool use_spec = (has_dspark || cfg_.ngram_draft) && (temperature <= 1e-5f);
                 std::vector<float> verify_logits;
                 if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
 
@@ -345,7 +357,14 @@ void Inkling2HttpServer::run() {
                     int n_draft = 0;
                     if (use_spec) {
                         int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - emitted);
-                        n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                        if (has_dspark && max_d >= 2) {
+                            int32_t d7[7];
+                            int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7);
+                            n_draft = std::min(nd, max_d);
+                            for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                        } else if (cfg_.ngram_draft) {
+                            n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                        }
                     }
                     if (n_draft >= 2) {
                         draft[0] = pending_tok;

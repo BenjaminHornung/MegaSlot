@@ -72,6 +72,7 @@ set(NEFON_GPU_SOURCES
     csrc/inkling2/inkling2_moe.cu
     csrc/inkling2/inkling2_weights.cu
     csrc/inkling2/inkling2_engine.cu
+    csrc/inkling2/inkling2_dspark.cu
 )
 
 set(NEFON_HOST_SOURCES
