@@ -138,6 +138,61 @@ int main() {
         }
         check(max_err < 5e-2f, "NVFP4 MoE (w13+SwiGLU+w2) matches FP32 reference");
 
+        // Also test batched WMMA prefill path with MoePrefillScratch (T=18 -> 16-tile + 2-tail)
+        {
+            const int TB = 18;
+            std::vector<__nv_bfloat16> hb_x(TB * H), hb_out(TB * H);
+            std::vector<int32_t> hb_idx(TB * K_TOP);
+            std::vector<float> hb_w(TB * K_TOP);
+            for (int i = 0; i < TB * H; ++i) hb_x[i] = to_bf16(0.2f * std::sin(0.11f * i));
+            for (int t = 0; t < TB; ++t) {
+                hb_idx[t * K_TOP + 0] = (t % E);
+                hb_idx[t * K_TOP + 1] = ((t + 1) % E);
+                hb_w[t * K_TOP + 0] = 3.5f;
+                hb_w[t * K_TOP + 1] = 4.5f;
+            }
+            __nv_bfloat16 *db_x, *db_inter, *db_out;
+            int32_t *db_idx;
+            float *db_tw;
+            MoePrefillScratch sc{};
+            chk(cudaMalloc(&db_x, TB * H * 2), "malloc");
+            chk(cudaMalloc(&db_inter, TB * K_TOP * INTER * 2), "malloc");
+            chk(cudaMalloc(&db_out, TB * H * 2), "malloc");
+            chk(cudaMalloc(&db_idx, TB * K_TOP * 4), "malloc");
+            chk(cudaMalloc(&db_tw, TB * K_TOP * 4), "malloc");
+            chk(cudaMalloc(&sc.expert_counts, E * 4), "malloc");
+            chk(cudaMalloc(&sc.expert_offsets, (E + 1) * 4), "malloc");
+            chk(cudaMalloc(&sc.sorted_pairs, TB * K_TOP * 4), "malloc");
+            chk(cudaMalloc(&sc.out_f32, TB * H * 4), "malloc");
+            chk(cudaMemcpy(db_x, hb_x.data(), TB * H * 2, cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(db_idx, hb_idx.data(), TB * K_TOP * 4, cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(db_tw, hb_w.data(), TB * K_TOP * 4, cudaMemcpyHostToDevice), "h2d");
+
+            // Compare batched WMMA path against per-token decode path (exact parity!)
+            std::vector<__nv_bfloat16> hb_ref(TB * H);
+            launch_moe_nvfp4_bf16(db_x, db_idx, db_tw, view, db_inter, db_out, TB, H, INTER, K_TOP, GATE_CAP, UP_CAP, nullptr, nullptr, E);
+            chk(cudaMemcpy(hb_ref.data(), db_out, TB * H * 2, cudaMemcpyDeviceToHost), "d2h");
+
+            launch_moe_nvfp4_bf16(db_x, db_idx, db_tw, view, db_inter, db_out, TB, H, INTER, K_TOP, GATE_CAP, UP_CAP, nullptr, &sc, E);
+            chk(cudaMemcpy(hb_out.data(), db_out, TB * H * 2, cudaMemcpyDeviceToHost), "d2h");
+
+            float b_err = 0.0f;
+            for (int i = 0; i < TB * H; ++i) {
+                b_err = std::max(b_err, std::fabs(from_bf16(hb_out[i]) - from_bf16(hb_ref[i])));
+            }
+            check(b_err < 5e-2f, "NVFP4 MoE batched WMMA prefill (T=18) matches decode kernel");
+
+            chk(cudaFree(db_x), "free");
+            chk(cudaFree(db_inter), "free");
+            chk(cudaFree(db_out), "free");
+            chk(cudaFree(db_idx), "free");
+            chk(cudaFree(db_tw), "free");
+            chk(cudaFree(sc.expert_counts), "free");
+            chk(cudaFree(sc.expert_offsets), "free");
+            chk(cudaFree(sc.sorted_pairs), "free");
+            chk(cudaFree(sc.out_f32), "free");
+        }
+
         chk(cudaFree(d_w13), "free");
         chk(cudaFree(d_s13), "free");
         chk(cudaFree(d_a13), "free");
