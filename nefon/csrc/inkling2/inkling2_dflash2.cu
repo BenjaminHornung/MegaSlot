@@ -153,9 +153,9 @@ __global__ void __launch_bounds__(256) k_df2_embed_norm_row(
     }
 }
 
-// Fill d_x[0] = RMSNorm(embed[anchor_tok], embed_norm), d_x[1..7] = mask_row[H]
+// Fill d_x[0] = RMSNorm(embed[*d_anchor_tok], embed_norm), d_x[1..7] = mask_row[H]
 __global__ void __launch_bounds__(256) k_df2_init_x(
-    int32_t anchor_tok,
+    const int32_t* __restrict__ d_anchor_tok,
     const __nv_bfloat16* __restrict__ target_embed,
     const __nv_bfloat16* __restrict__ target_embed_norm,
     const float* __restrict__ mask_row,
@@ -168,6 +168,7 @@ __global__ void __launch_bounds__(256) k_df2_init_x(
     float* dst = x + (size_t)b * kH;
     if (b == 0) {
         __shared__ float sh[8];
+        const int32_t anchor_tok = *d_anchor_tok;
         const __nv_bfloat16* row = target_embed + (size_t)anchor_tok * kH;
         float ss = 0.0f;
         for (int d = tid; d < kH; d += 256) {
@@ -232,6 +233,7 @@ __global__ void __launch_bounds__(128) k_df2_rmsnorm_rope_bf16(
     __nv_bfloat16* __restrict__ dst,
     const float* __restrict__ nw,
     int p0,
+    const int32_t* __restrict__ d_pos,
     float theta,
     int M, int num_heads, int ring_cap)
 {
@@ -250,7 +252,8 @@ __global__ void __launch_bounds__(128) k_df2_rmsnorm_rope_bf16(
     __syncthreads();
 
     if (d < 64) {
-        const int pos = p0 + m;
+        const int base_pos = d_pos ? *d_pos : p0;
+        const int pos = base_pos + m;
         const float freq = 1.0f / powf(theta, float(2 * d) * (1.0f / float(kD)));
         float sv, cv;
         __sincosf(float(pos) * freq, &sv, &cv);
@@ -283,13 +286,15 @@ __global__ void __launch_bounds__(128) k_df2_block_attn_bf16(
     const __nv_bfloat16* __restrict__ vd,     // [B, 8, 128]
     const __nv_bfloat16* __restrict__ ctx_k,  // [RING_CAP, 8, 128]
     const __nv_bfloat16* __restrict__ ctx_v,  // [RING_CAP, 8, 128]
-    int apos,
+    const int32_t* __restrict__ d_apos,
     int B,
     __nv_bfloat16* __restrict__ out)          // [B, 32, 128]
 {
     const int b = blockIdx.y;
     const int h = blockIdx.x;
     if (b >= B || h >= kHQ) return;
+
+    const int apos = *d_apos;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -568,7 +573,7 @@ __global__ void __launch_bounds__(256) k_df2_top16_and_tail(
 
 // 7-step rank-256 bilinear candidate selector (1 CTA x 512 threads = 16 warps, 1 warp per Top-16 candidate)
 __global__ void __launch_bounds__(512) k_df2_select_chain(
-    int32_t anchor_tok,
+    const int32_t* __restrict__ d_anchor_tok,
     const int32_t* __restrict__ cand_ids,  // [7, 16]
     const float* __restrict__ cand_raw,    // [7, 16]
     const float* __restrict__ tail_m,      // [7]
@@ -587,6 +592,7 @@ __global__ void __launch_bounds__(512) k_df2_select_chain(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int32_t anchor_tok = *d_anchor_tok;
 
     for (int d = 0; d < 7; ++d) {
         const int32_t prev = (d == 0) ? anchor_tok : prev_s;
@@ -835,6 +841,8 @@ void DFlash2Drafter::init(const std::string& safetensors_path, Inkling2Engine& e
     d_tail_l_      = arena.alloc_typed<float>(B - 1, "df2_tl");
     d_draft_out_   = arena.alloc_typed<int32_t>(B - 1, "df2_out");
     d_conf_out_    = arena.alloc_typed<float>(B - 1, "df2_conf");
+    d_anchor_tok_  = arena.alloc_typed<int32_t>(1, "df2_atok");
+    d_anchor_pos_  = arena.alloc_typed<int32_t>(1, "df2_apos");
 
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     ready_ = true;
@@ -843,6 +851,17 @@ void DFlash2Drafter::init(const std::string& safetensors_path, Inkling2Engine& e
                 safetensors_path.c_str(),
                 double(arena.used()) / double(1ULL << 30),
                 double(arena.capacity()) / double(1ULL << 30));
+}
+
+DFlash2Drafter::~DFlash2Drafter() {
+    if (draft_graph_exec_) {
+        (void)cudaGraphExecDestroy(draft_graph_exec_);
+        draft_graph_exec_ = nullptr;
+    }
+    if (draft_graph_) {
+        (void)cudaGraphDestroy(draft_graph_);
+        draft_graph_ = nullptr;
+    }
 }
 
 void DFlash2Drafter::reset() {
@@ -872,7 +891,7 @@ void DFlash2Drafter::ingest_taps(float* const taps[4], int p0, int M) {
             gemm_bf16(d_icn_bf16_, lw.wv, d_vc_tmp_, chunk, H_KV * D, H);
 
             k_df2_rmsnorm_rope_bf16<<<dim3(H_KV, chunk), 128, 0, stream>>>(
-                d_kc_tmp_, lw.k_cache, lw.k_norm, cp0, rope_theta_, chunk, H_KV, RING_CAP);
+                d_kc_tmp_, lw.k_cache, lw.k_norm, cp0, nullptr, rope_theta_, chunk, H_KV, RING_CAP);
             k_df2_scatter_v_ring<<<dim3((H_KV * D + 255) / 256, chunk), 256, 0, stream>>>(
                 d_vc_tmp_, lw.v_cache, cp0, chunk, RING_CAP);
         }
@@ -881,13 +900,12 @@ void DFlash2Drafter::ingest_taps(float* const taps[4], int p0, int M) {
     }
 }
 
-int DFlash2Drafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7], float out_conf[7]) {
-    if (!ready_) return 0;
+void DFlash2Drafter::run_draft_block8_body() {
     cudaStream_t stream = engine_->stream();
 
     // 1. Build block input d_x[8, H]
     k_df2_init_x<<<B, 256, 0, stream>>>(
-        anchor_tok, engine_->embed_weight(), engine_->embed_norm(), d_mask_row_, d_x_, B);
+        d_anchor_tok_, engine_->embed_weight(), engine_->embed_norm(), d_mask_row_, d_x_, B);
 
     // 2. 5 non-causal SWA-2048 layers wrapped in 2-tap dynamic causal convolutions
     for (int l = 0; l < NUM_LAYERS; ++l) {
@@ -903,12 +921,12 @@ int DFlash2Drafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out
         gemm_bf16(d_c_bf16_, lw.wv, d_vb_, B, H_KV * D, H);
 
         k_df2_rmsnorm_rope_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
-            d_q_, d_q_, lw.q_norm, anchor_pos, rope_theta_, B, H_Q, 0);
+            d_q_, d_q_, lw.q_norm, 0, d_anchor_pos_, rope_theta_, B, H_Q, 0);
         k_df2_rmsnorm_rope_bf16<<<dim3(H_KV, B), 128, 0, stream>>>(
-            d_kb_, d_kb_, lw.k_norm, anchor_pos, rope_theta_, B, H_KV, 0);
+            d_kb_, d_kb_, lw.k_norm, 0, d_anchor_pos_, rope_theta_, B, H_KV, 0);
 
         k_df2_block_attn_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
-            d_q_, d_kb_, d_vb_, lw.k_cache, lw.v_cache, anchor_pos, B, d_attn_bf16_);
+            d_q_, d_kb_, d_vb_, lw.k_cache, lw.v_cache, d_anchor_pos_, B, d_attn_bf16_);
 
         launch_gemv_int8_to_f32(d_attn_bf16_, lw.wo_i8, lw.so, d_z_f32_, B, H, H_Q * D, stream);
         k_df2_conv_post_add_f32<<<B, 256, 0, stream>>>(d_z_f32_, d_dyn_, lw.attn_conv_base, d_x_, B);
@@ -947,8 +965,28 @@ int DFlash2Drafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out
 
     // 6. 7-step rank-256 bilinear candidate selector
     k_df2_select_chain<<<1, 512, 0, stream>>>(
-        anchor_tok, d_cand_ids_, d_cand_raw_, d_tail_m_, d_tail_l_, d_gsel_,
+        d_anchor_tok_, d_cand_ids_, d_cand_raw_, d_tail_m_, d_tail_l_, d_gsel_,
         d_pred_, d_succ_, vocab_unpadded_, logit_cap_, d_draft_out_, d_conf_out_);
+}
+
+int DFlash2Drafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7], float out_conf[7]) {
+    if (!ready_) return 0;
+    cudaStream_t stream = engine_->stream();
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_tok_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_pos_, &anchor_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    if (std::getenv("NEFON_NO_GRAPH") == nullptr) {
+        if (!draft_graph_exec_) {
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            run_draft_block8_body();
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream, &draft_graph_));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&draft_graph_exec_, draft_graph_, nullptr, nullptr, 0));
+        }
+        HF_CUDA_CHECK(cudaGraphLaunch(draft_graph_exec_, stream));
+    } else {
+        run_draft_block8_body();
+    }
 
     HF_CUDA_CHECK(cudaMemcpyAsync(out_draft, d_draft_out_, (B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     HF_CUDA_CHECK(cudaMemcpyAsync(out_conf,  d_conf_out_,  (B - 1) * sizeof(float),   cudaMemcpyDeviceToHost, stream));

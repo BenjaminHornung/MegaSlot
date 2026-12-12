@@ -15,7 +15,7 @@ namespace inkling2 {
 class DFlash2Drafter {
 public:
     DFlash2Drafter() = default;
-    ~DFlash2Drafter() = default;
+    ~DFlash2Drafter();
 
     DFlash2Drafter(const DFlash2Drafter&) = delete;
     DFlash2Drafter& operator=(const DFlash2Drafter&) = delete;
@@ -63,6 +63,7 @@ private:
 
     void gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C, int M, int N, int K);
     void gemm_bf16_to_f32(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C, int M, int N, int K);
+    void run_draft_block8_body();
 
     static constexpr int B = 8;
     static constexpr int NUM_LAYERS = 5;
@@ -123,6 +124,10 @@ private:
     float* d_tail_l_              = nullptr; // [7]
     int32_t* d_draft_out_         = nullptr; // [7]
     float* d_conf_out_            = nullptr; // [7]
+    int32_t* d_anchor_tok_        = nullptr; // [1] device scalar for HIP graph
+    int32_t* d_anchor_pos_        = nullptr; // [1] device scalar for HIP graph
+    cudaGraph_t draft_graph_      = nullptr;
+    cudaGraphExec_t draft_graph_exec_ = nullptr;
 };
 
 } // namespace inkling2
