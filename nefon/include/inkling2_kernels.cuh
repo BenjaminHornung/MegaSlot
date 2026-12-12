@@ -123,6 +123,43 @@ void launch_message_gate_apply(
     int hidden_size,
     cudaStream_t stream);
 
+// Fast M=1 vectorized 128-bit Wave32 GEMV kernels (K must be multiple of 8 for BF16, 4 for F32):
+//   y[N] = x[K] @ W[N, K]^T
+void launch_gemv_bf16_to_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* W,
+    __nv_bfloat16* y,
+    int N, int K,
+    cudaStream_t stream);
+
+void launch_gemv_bf16_to_f32(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* W,
+    float* y,
+    int N, int K,
+    cudaStream_t stream);
+
+void launch_gemv_f32_to_f32(
+    const float* x,
+    const float* W,
+    float* y,
+    int N, int K,
+    cudaStream_t stream);
+
+// Fused M=1 MessageGate second stage:
+//   f[i] = dot(z[R], forget_w[i, R]), g[i] = dot(z[R], gain_w[i, R])
+//   out[i] = (1 - tanh(f[i])) * h[i] + tanh(g[i]) * m[i]
+void launch_message_gate_fused_m1(
+    const float* z,                   // [R]
+    const float* forget_w,            // [H, R]
+    const float* gain_w,              // [H, R]
+    const float* h,                   // [H]
+    const float* m,                   // [H]
+    float* out,                       // [H]
+    int hidden_size,
+    int gate_rank,
+    cudaStream_t stream);
+
 // Gated attention output: out = attn_out * sigmoid(gate)
 void launch_gated_sigmoid_mul_bf16(
     const __nv_bfloat16* attn_out,    // [T, D]

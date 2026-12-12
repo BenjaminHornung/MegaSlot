@@ -2,7 +2,9 @@
 #include "inkling2_kernels.cuh"
 #include "inkling2_moe.cuh"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace hf {
@@ -168,6 +170,10 @@ void Inkling2Engine::gemm_bf16(
     const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C,
     int M, int N, int K)
 {
+    if (M == 1 && (K & 7) == 0) {
+        launch_gemv_bf16_to_bf16(A, B, C, N, K, stream_);
+        return;
+    }
     const float alpha = 1.0f, beta = 0.0f;
     HF_CUBLAS_CHECK(cublasGemmEx(
         cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -201,6 +207,10 @@ void Inkling2Engine::gemm_bf16_to_f32(
     const __nv_bfloat16* A, const __nv_bfloat16* B, float* C,
     int M, int N, int K)
 {
+    if (M == 1 && (K & 7) == 0) {
+        launch_gemv_bf16_to_f32(A, B, C, N, K, stream_);
+        return;
+    }
     const float alpha = 1.0f, beta = 0.0f;
     HF_CUBLAS_CHECK(cublasGemmEx(
         cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -217,6 +227,10 @@ void Inkling2Engine::gemm_f32(
     const float* A, const float* B, float* C,
     int M, int N, int K)
 {
+    if (M == 1 && (K & 3) == 0) {
+        launch_gemv_f32_to_f32(A, B, C, N, K, stream_);
+        return;
+    }
     const float alpha = 1.0f, beta = 0.0f;
     HF_CUBLAS_CHECK(cublasGemmEx(
         cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -241,6 +255,10 @@ void Inkling2Engine::apply_message_gate(
     const int R = cfg.gate_rank;
     launch_message_gate_prep(d_h, d_m, d_mg_concat_, num_tokens, H, cfg.rms_norm_eps, stream_);
     gemm_bf16_to_f32(d_mg_concat_, gw.down_weight, d_mg_z_, num_tokens, R, 2 * H);
+    if (num_tokens == 1 && (R & 3) == 0) {
+        launch_message_gate_fused_m1(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_out, H, R, stream_);
+        return;
+    }
     gemm_f32(d_mg_z_, gw.forget_weight, d_mg_forget_, num_tokens, H, R);
     gemm_f32(d_mg_z_, gw.gain_weight, d_mg_gain_, num_tokens, H, R);
     launch_message_gate_apply(d_h, d_m, d_mg_forget_, d_mg_gain_, d_out, num_tokens, H, stream_);
@@ -423,6 +441,17 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
         throw std::runtime_error("Inkling2Engine: sequence length exceeds max_seq_len");
     }
 
+    // Optional lightweight stage timing when NEFON_INK2_PROF=1
+    const bool prof = (std::getenv("NEFON_INK2_PROF") != nullptr);
+    auto now_ms = [&]() -> double {
+        if (!prof) return 0.0;
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    double t_embed = 0, t_prelude = 0, t_loop0 = 0, t_loop12 = 0, t_epilogue = 0, t_unembed = 0;
+    double ts0 = now_ms();
+
     // 1. Embed + embed_norm -> d_hidden_ (FP32)
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_token_ids_, h_tokens, (size_t)num_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -431,6 +460,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
         d_token_ids_, weights_.embed_weight, d_proj_bf16_, num_tokens, H, cfg.vocab_size);
     launch_rmsnorm_bf16(d_proj_bf16_, weights_.embed_norm, d_sconv_bf16_, num_tokens, H, cfg.rms_norm_eps, stream_);
     launch_bf16_to_f32(d_sconv_bf16_, d_hidden_, int(th), stream_);
+    double ts1 = now_ms(); t_embed = ts1 - ts0;
 
     int num_blocks = 0;
     const int loop_start = cfg.core_start;
@@ -442,6 +472,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
     for (int l = 0; l < loop_start; ++l, ++logical_idx) {
         run_layer(logical_idx, num_tokens, start_pos, d_hidden_, d_block_states_, num_blocks, nullptr);
     }
+    double ts2 = now_ms(); t_prelude = ts2 - ts1;
 
     // Save pre-loop states
     const int num_pre_loop_blocks = num_blocks;
@@ -456,6 +487,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
     for (int i = 0; i < n_loop; ++i, ++logical_idx) {
         run_layer(logical_idx, num_tokens, start_pos, d_hidden_, d_block_states_, num_blocks, nullptr);
     }
+    double ts3 = now_ms(); t_loop0 = ts3 - ts2;
 
     // 4. Subsequent passes (passes 1..loop_num_passes-1) with cross-pass messages
     for (int pass = 1; pass < cfg.num_passes; ++pass) {
@@ -488,11 +520,13 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
             run_layer(logical_idx, num_tokens, start_pos, d_hidden_, d_block_states_, num_blocks, d_messages_);
         }
     }
+    double ts4 = now_ms(); t_loop12 = ts4 - ts3;
 
     // 5. Epilogue: physical layers 18..23 (logical 42..47)
     for (int l = loop_end; l < cfg.num_physical_layers; ++l, ++logical_idx) {
         run_layer(logical_idx, num_tokens, start_pos, d_hidden_, d_block_states_, num_blocks, nullptr);
     }
+    double ts5 = now_ms(); t_epilogue = ts5 - ts4;
 
     // 6. Final Block Attention Residual -> Final RMSNorm -> Unembed -> Logit Softcap (last token)
     if (compute_last_logits) {
@@ -503,6 +537,11 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
         launch_rmsnorm_f32_to_bf16(last_h, weights_.final_norm, d_proj_bf16_, 1, H, cfg.rms_norm_eps, stream_);
         gemm_bf16_to_f32(d_proj_bf16_, weights_.unembed, d_logits_, 1, cfg.unpadded_vocab_size, H);
         launch_softcap_f32(d_logits_, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream_);
+    }
+    double ts6 = now_ms(); t_unembed = ts6 - ts5;
+    if (prof) {
+        std::printf("[INK2 PROF T=%d pos=%d] embed=%.1fms prelude(6)=%.1fms loop0(12)=%.1fms loop1+2(24)=%.1fms epilogue(6)=%.1fms unembed=%.1fms TOTAL=%.1fms\n",
+                    num_tokens, start_pos, t_embed, t_prelude, t_loop0, t_loop12, t_epilogue, t_unembed, ts6 - ts0);
     }
 
     cur_pos_ += num_tokens;

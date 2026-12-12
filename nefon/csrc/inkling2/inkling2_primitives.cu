@@ -402,6 +402,107 @@ __global__ void message_gate_apply_kernel(
     out[idx] = (1.0f - f) * h[idx] + g * m[idx];
 }
 
+// Fast M=1 vectorized 128-bit Wave32 GEMV (8 BF16 elements per lane per step, 0 LDS, 0 syncthreads)
+template <typename OutT>
+__global__ void gemv_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ W,
+    OutT* __restrict__ y,
+    int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+    const uint4* w8 = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+    const int k8 = K >> 3;
+
+    float acc = 0.0f;
+    for (int i = lane; i < k8; i += 32) {
+        const uint4 xv = x8[i];
+        const uint4 wv = w8[i];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc += bf16_to_f32(xp[j].x) * bf16_to_f32(wp[j].x) +
+                   bf16_to_f32(xp[j].y) * bf16_to_f32(wp[j].y);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+            y[row] = f32_to_bf16(acc);
+        } else {
+            y[row] = acc;
+        }
+    }
+}
+
+__global__ void gemv_f32_vec4_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ W,
+    float* __restrict__ y,
+    int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const float4* w4 = reinterpret_cast<const float4*>(W + (size_t)row * K);
+    const int k4 = K >> 2;
+
+    float acc = 0.0f;
+    for (int i = lane; i < k4; i += 32) {
+        const float4 xv = x4[i];
+        const float4 wv = w4[i];
+        acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// Fused M=1 MessageGate second stage: each thread computes 1 output element (R=64 -> 16 float4 loads)
+__global__ void message_gate_fused_m1_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ forget_w,
+    const float* __restrict__ gain_w,
+    const float* __restrict__ h,
+    const float* __restrict__ m,
+    float* __restrict__ out,
+    int hidden_size,
+    int gate_rank)
+{
+    extern __shared__ float s_z[];
+    for (int i = threadIdx.x; i < gate_rank; i += blockDim.x) {
+        s_z[i] = z[i];
+    }
+    __syncthreads();
+
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= hidden_size) return;
+
+    const float4* z4 = reinterpret_cast<const float4*>(s_z);
+    const float4* fw4 = reinterpret_cast<const float4*>(forget_w + (size_t)row * gate_rank);
+    const float4* gw4 = reinterpret_cast<const float4*>(gain_w + (size_t)row * gate_rank);
+    const int r4 = gate_rank >> 2;
+
+    float f_acc = 0.0f;
+    float g_acc = 0.0f;
+    for (int i = 0; i < r4; ++i) {
+        const float4 zv = z4[i];
+        const float4 fv = fw4[i];
+        const float4 gv = gw4[i];
+        f_acc += zv.x * fv.x + zv.y * fv.y + zv.z * fv.z + zv.w * fv.w;
+        g_acc += zv.x * gv.x + zv.y * gv.y + zv.z * gv.z + zv.w * gv.w;
+    }
+    out[row] = (1.0f - tanhf(f_acc)) * h[row] + tanhf(g_acc) * m[row];
+}
+
 // ---------------------------------------------------------------------------
 // 8. Elementwise helpers: gated sigmoid mul, residual add, conversions, softcap, SwiGLU
 // ---------------------------------------------------------------------------
@@ -767,6 +868,55 @@ void launch_message_gate_apply(
     const int n = num_tokens * hidden_size;
     if (n <= 0) return;
     message_gate_apply_kernel<<<(n + 255) / 256, 256, 0, stream>>>(h, m, forget_raw, gain_raw, out, n);
+}
+
+void launch_gemv_bf16_to_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* W,
+    __nv_bfloat16* y,
+    int N, int K,
+    cudaStream_t stream)
+{
+    if (N <= 0 || K <= 0) return;
+    gemv_bf16_vec8_kernel<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(x, W, y, N, K);
+}
+
+void launch_gemv_bf16_to_f32(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* W,
+    float* y,
+    int N, int K,
+    cudaStream_t stream)
+{
+    if (N <= 0 || K <= 0) return;
+    gemv_bf16_vec8_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(x, W, y, N, K);
+}
+
+void launch_gemv_f32_to_f32(
+    const float* x,
+    const float* W,
+    float* y,
+    int N, int K,
+    cudaStream_t stream)
+{
+    if (N <= 0 || K <= 0) return;
+    gemv_f32_vec4_kernel<<<(N + 3) / 4, 128, 0, stream>>>(x, W, y, N, K);
+}
+
+void launch_message_gate_fused_m1(
+    const float* z,
+    const float* forget_w,
+    const float* gain_w,
+    const float* h,
+    const float* m,
+    float* out,
+    int hidden_size,
+    int gate_rank,
+    cudaStream_t stream)
+{
+    if (hidden_size <= 0 || gate_rank <= 0) return;
+    message_gate_fused_m1_kernel<<<(hidden_size + 255) / 256, 256, (size_t)gate_rank * sizeof(float), stream>>>(
+        z, forget_w, gain_w, h, m, out, hidden_size, gate_rank);
 }
 
 void launch_gated_sigmoid_mul_bf16(
