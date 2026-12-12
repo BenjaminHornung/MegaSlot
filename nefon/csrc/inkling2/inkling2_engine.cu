@@ -99,17 +99,29 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     const int T = opts_.max_chunk_tokens;
 
     // Allocate per-logical-layer KV caches and conv states (48 logical layers)
+    if (const char* env_bf16_kv = std::getenv("NEFON_INK2_BF16_KV"); env_bf16_kv && env_bf16_kv[0] == '1') {
+        opts_.int8_global_kv = false;
+    }
     logical_states_.resize(schedule_.size());
     for (size_t idx = 0; idx < schedule_.size(); ++idx) {
         const auto& sl = schedule_[idx];
         auto& st = logical_states_[idx];
         st.physical_idx = sl.phys_layer;
         st.is_global    = !sl.is_local;
+        st.use_int8_kv  = st.is_global && opts_.int8_global_kv && (D == 128);
         st.cache_slots  = st.is_global ? opts_.max_seq_len : cfg.sliding_window_size;
 
         const size_t kv_elems = (size_t)st.cache_slots * H_kv * D;
-        st.k_cache = arena_.alloc_typed<__nv_bfloat16>(kv_elems, st.is_global ? "kv_global_k" : "kv_swa_k");
-        st.v_cache = arena_.alloc_typed<__nv_bfloat16>(kv_elems, st.is_global ? "kv_global_v" : "kv_swa_v");
+        if (st.use_int8_kv) {
+            const size_t sc_elems = (size_t)st.cache_slots * H_kv * 4;
+            st.k_cache_i8 = arena_.alloc_typed<int8_t>(kv_elems, "kv_global_k_i8");
+            st.v_cache_i8 = arena_.alloc_typed<int8_t>(kv_elems, "kv_global_v_i8");
+            st.k_scale    = arena_.alloc_typed<__nv_bfloat16>(sc_elems, "kv_global_k_sc");
+            st.v_scale    = arena_.alloc_typed<__nv_bfloat16>(sc_elems, "kv_global_v_sc");
+        } else {
+            st.k_cache = arena_.alloc_typed<__nv_bfloat16>(kv_elems, st.is_global ? "kv_global_k" : "kv_swa_k");
+            st.v_cache = arena_.alloc_typed<__nv_bfloat16>(kv_elems, st.is_global ? "kv_global_v" : "kv_swa_v");
+        }
         st.k_conv_state    = arena_.alloc_typed<float>((size_t)H_kv * D * 3, "k_conv_state");
         st.v_conv_state    = arena_.alloc_typed<float>((size_t)H_kv * D * 3, "v_conv_state");
         st.attn_conv_state = arena_.alloc_typed<float>((size_t)H * 3, "attn_conv_state");
@@ -202,10 +214,11 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     // Inkling2Engine itself performs zero allocations after init().
     reset_cache();
 
-    std::printf("[Inkling2Engine] Ready. Total arena used: %.2f GiB / %.2f GiB (max_seq=%d, chunk=%d)\n",
+    std::printf("[Inkling2Engine] Ready. Total arena used: %.2f GiB / %.2f GiB (max_seq=%d, chunk=%d, global_kv=%s)\n",
                 double(arena_.used()) / (1024.0 * 1024.0 * 1024.0),
                 double(arena_.capacity()) / (1024.0 * 1024.0 * 1024.0),
-                opts_.max_seq_len, opts_.max_chunk_tokens);
+                opts_.max_seq_len, opts_.max_chunk_tokens,
+                opts_.int8_global_kv ? "INT8" : "BF16");
 }
 
 void Inkling2Engine::reset_cache() {
@@ -512,9 +525,15 @@ void Inkling2Engine::run_layer(
     launch_unweighted_rmsnorm_bf16(d_v_conv_, d_v_conv_, num_tokens * H_kv, D, cfg.rms_norm_eps, stream_);
 
     // 3. KV Cache write
-    launch_kv_cache_write_bf16(
-        d_k_conv_, d_v_conv_, st.k_cache, st.v_cache,
-        num_tokens, start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, d_pos);
+    if (st.use_int8_kv) {
+        launch_kv_cache_write_int8(
+            d_k_conv_, d_v_conv_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
+            num_tokens, start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, d_pos);
+    } else {
+        launch_kv_cache_write_bf16(
+            d_k_conv_, d_v_conv_, st.k_cache, st.v_cache,
+            num_tokens, start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, d_pos);
+    }
 
     double lt2 = lnow(); // after Q/K/V + sconv + KV write
     // 4. Relative Position Bias + Attention Sinks
@@ -532,11 +551,19 @@ void Inkling2Engine::run_layer(
 
     double lt3 = lnow(); // after rel_logits + sinks
     // 5. Causal Attention (SWA or Full) + Gated Output Projection + Post-Attention ShortConv
-    launch_inkling2_attention_bf16(
-        d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
-        num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
-        lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
-        lw.is_global ? d_kv_logit_bias_ : nullptr);
+    if (st.use_int8_kv) {
+        launch_inkling2_attention_int8kv(
+            d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
+            num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
+            lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
+            lw.is_global ? d_kv_logit_bias_ : nullptr);
+    } else {
+        launch_inkling2_attention_bf16(
+            d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
+            num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
+            lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
+            lw.is_global ? d_kv_logit_bias_ : nullptr);
+    }
     double lt4 = lnow(); // after attention
 
     gemm_bf16_or_quant(q_in, lw.gate_attn, lw.gate_attn_i8, lw.gate_attn_q4, d_gate_out_, num_tokens, H_q * D, H);

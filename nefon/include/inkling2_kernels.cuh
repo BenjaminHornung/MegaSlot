@@ -434,6 +434,48 @@ void launch_kv_cache_write_bf16(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr);
 
+// Per-group-32 symmetric INT8 KV cache write (head_dim == 128 -> 4 groups per head):
+//   k_cache_i8, v_cache_i8: [cache_slots, num_kv_heads, 128] int8_t
+//   k_scale,    v_scale:    [cache_slots, num_kv_heads, 4]   BF16
+void launch_kv_cache_write_int8(
+    const __nv_bfloat16* k_new,
+    const __nv_bfloat16* v_new,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    int num_tokens,
+    int start_pos,
+    int num_kv_heads,
+    int head_dim,
+    int cache_slots,
+    bool is_ring,
+    cudaStream_t stream,
+    const int32_t* d_pos = nullptr);
+
+// Inkling-2 Causal Attention reading per-group-32 INT8 KV cache (head_dim == 128):
+void launch_inkling2_attention_int8kv(
+    const __nv_bfloat16* q,
+    const int8_t* k_cache_i8,
+    const int8_t* v_cache_i8,
+    const __nv_bfloat16* k_scale,
+    const __nv_bfloat16* v_scale,
+    const __nv_bfloat16* rel_logits,
+    const __nv_bfloat16* sinks,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int start_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rel_extent,
+    int cache_slots,
+    int sliding_window,
+    cudaStream_t stream,
+    const int32_t* d_pos = nullptr,
+    float* split_scratch = nullptr,
+    const float* kv_logit_bias = nullptr);
+
 // Relative position logits: out[t, h, e] = sum_{r=0..d_rel-1} rel_st[t, h, r] * rel_proj[r, e]
 // Replaces hipblasGemmEx for M=1 decode so the entire decode pass is 100% HIP-graph capturable.
 void launch_rel_logits_bf16(

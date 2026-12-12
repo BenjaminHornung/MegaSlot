@@ -19,6 +19,7 @@ struct Inkling2EngineOptions {
     int max_seq_len = 32768;
     int max_chunk_tokens = 2048;
     size_t vram_budget_bytes = 24ULL << 30; // 24 GiB default (weights ~18.2 GiB + KV + scratch)
+    bool int8_global_kv = true;             // Per-group-32 INT8 KV cache for the 18 global layers
 };
 
 // Complete 48-logical-layer looped inference engine for thinkingmachines/Inkling-2-Mini.
@@ -81,9 +82,14 @@ private:
     struct LogicalLayerState {
         int physical_idx = 0;
         bool is_global = false;
+        bool use_int8_kv = false;
         int cache_slots = 0;
-        __nv_bfloat16* k_cache = nullptr;      // [cache_slots, H_kv, D]
-        __nv_bfloat16* v_cache = nullptr;      // [cache_slots, H_kv, D]
+        __nv_bfloat16* k_cache = nullptr;      // [cache_slots, H_kv, D] (BF16)
+        __nv_bfloat16* v_cache = nullptr;      // [cache_slots, H_kv, D] (BF16)
+        int8_t* k_cache_i8     = nullptr;      // [cache_slots, H_kv, D] (INT8 global)
+        int8_t* v_cache_i8     = nullptr;      // [cache_slots, H_kv, D] (INT8 global)
+        __nv_bfloat16* k_scale = nullptr;      // [cache_slots, H_kv, 4] (INT8 global)
+        __nv_bfloat16* v_scale = nullptr;      // [cache_slots, H_kv, 4] (INT8 global)
         float* k_conv_state    = nullptr;      // [H_kv * D, 3]
         float* v_conv_state    = nullptr;      // [H_kv * D, 3]
         float* attn_conv_state = nullptr;      // [H, 3]
