@@ -173,6 +173,7 @@ __global__ void sconv_static_bf16_kernel(
     const float* __restrict__ weight,
     float* __restrict__ state,
     __nv_bfloat16* __restrict__ out,
+    float* __restrict__ hist_out,
     int num_tokens,
     int channels)
 {
@@ -192,6 +193,7 @@ __global__ void sconv_static_bf16_kernel(
 
     for (int t = 0; t < num_tokens; ++t) {
         const float cur = bf16_to_f32(x[(size_t)t * channels + c]);
+        if (hist_out) hist_out[(size_t)t * channels + c] = cur;
         const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
         out[(size_t)t * channels + c] = f32_to_bf16((conv + cur) * INV_SQRT5);
         s0 = s1;
@@ -213,6 +215,7 @@ __global__ void sconv_dynamic_bf16_kernel(
     const __nv_bfloat16* __restrict__ dyn_w,
     float* __restrict__ state,
     __nv_bfloat16* __restrict__ out,
+    float* __restrict__ hist_out,
     int num_tokens,
     int num_heads,
     int head_dim)
@@ -236,6 +239,7 @@ __global__ void sconv_dynamic_bf16_kernel(
 
     for (int t = 0; t < num_tokens; ++t) {
         const float cur = bf16_to_f32(x[(size_t)t * channels + c]);
+        if (hist_out) hist_out[(size_t)t * channels + c] = cur;
         const __nv_bfloat16* dw = dyn_w + ((size_t)t * num_heads + h) * 4;
         const float d0 = bf16_to_f32(dw[0]); // lag 0
         const float d1 = bf16_to_f32(dw[1]); // lag 1
@@ -255,6 +259,26 @@ __global__ void sconv_dynamic_bf16_kernel(
     state[c * 3 + 0] = s0;
     state[c * 3 + 1] = s1;
     state[c * 3 + 2] = s2;
+}
+
+__global__ void sconv_commit_state_kernel(
+    const float* __restrict__ pre_state,
+    const float* __restrict__ hist,
+    float* __restrict__ state_out,
+    int channels,
+    int num_accepted)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    // Stream is [pre_state[0], pre_state[1], pre_state[2], hist[0], ..., hist[num_accepted - 1]]
+    // Final 3 elements are at indices (num_accepted), (num_accepted + 1), (num_accepted + 2)
+    auto get_val = [&](int idx) -> float {
+        if (idx < 3) return pre_state[c * 3 + idx];
+        return hist[(size_t)(idx - 3) * channels + c];
+    };
+    state_out[c * 3 + 0] = get_val(num_accepted + 0);
+    state_out[c * 3 + 1] = get_val(num_accepted + 1);
+    state_out[c * 3 + 2] = get_val(num_accepted + 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -887,11 +911,12 @@ void launch_sconv_static_bf16(
     __nv_bfloat16* out,
     int num_tokens,
     int channels,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float* hist_out)
 {
     if (num_tokens <= 0 || channels <= 0) return;
     const int blocks = (channels + 255) / 256;
-    sconv_static_bf16_kernel<<<blocks, 256, 0, stream>>>(x, weight, state, out, num_tokens, channels);
+    sconv_static_bf16_kernel<<<blocks, 256, 0, stream>>>(x, weight, state, out, hist_out, num_tokens, channels);
 }
 
 void launch_sconv_dynamic_bf16(
@@ -903,13 +928,27 @@ void launch_sconv_dynamic_bf16(
     int num_tokens,
     int num_heads,
     int head_dim,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float* hist_out)
 {
     const int channels = num_heads * head_dim;
     if (num_tokens <= 0 || channels <= 0) return;
     const int blocks = (channels + 255) / 256;
     sconv_dynamic_bf16_kernel<<<blocks, 256, 0, stream>>>(
-        x, static_w, dyn_w, state, out, num_tokens, num_heads, head_dim);
+        x, static_w, dyn_w, state, out, hist_out, num_tokens, num_heads, head_dim);
+}
+
+void launch_sconv_commit_state(
+    const float* pre_state,
+    const float* hist,
+    float* state_out,
+    int channels,
+    int num_accepted,
+    cudaStream_t stream)
+{
+    if (channels <= 0 || num_accepted < 0) return;
+    const int blocks = (channels + 255) / 256;
+    sconv_commit_state_kernel<<<blocks, 256, 0, stream>>>(pre_state, hist, state_out, channels, num_accepted);
 }
 
 void launch_block_attn_res_f32(

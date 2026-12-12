@@ -288,6 +288,35 @@ int main() {
     }
     check(max_diff < 1e-5f, "Logits are deterministic across reset_cache()");
 
+    // Speculative verify + partial rollback parity test:
+    //   Path A: prefill(5) -> verify({3, 9, 14, 21}, K=4) -> commit_verify(2) -> forward({11}, 1)
+    //   Path B: prefill(5) -> forward({3}, 1) -> forward({9}, 1) -> forward({11}, 1)
+    {
+        const int V = engine.vocab_size();
+        std::vector<int32_t> draft = {3, 9, 14, 21};
+        int32_t next_tok = 11;
+        std::vector<float> ver_logits(4 * V), after_rollback(V), ref_logits(V);
+
+        engine.reset_cache();
+        engine.forward(prompt.data(), int(prompt.size()), nullptr);
+        engine.forward_verify(draft.data(), 4, ver_logits.data());
+        engine.commit_verify(2);
+        check(engine.seq_len() == 7, "commit_verify(2) rewinds seq_len from 9 to 7");
+        engine.forward(&next_tok, 1, after_rollback.data());
+
+        engine.reset_cache();
+        engine.forward(prompt.data(), int(prompt.size()), nullptr);
+        engine.forward(&draft[0], 1, nullptr);
+        engine.forward(&draft[1], 1, nullptr);
+        engine.forward(&next_tok, 1, ref_logits.data());
+
+        float rb_diff = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            rb_diff = std::max(rb_diff, std::fabs(after_rollback[i] - ref_logits[i]));
+        }
+        check(rb_diff < 5e-2f, "Speculative verify + partial conv/KV rollback matches sequential decode");
+    }
+
     engine.release();
     fs::remove_all(dir);
     return g_fail ? 1 : 0;

@@ -58,6 +58,7 @@ void launch_l2_clip_bf16(
 // Static causal depthwise short convolution (kernel_size = 4):
 //   weight: [C, 4] FP32 in PyTorch Conv1d order (weight[c*4 + 0] = lag 3, weight[c*4 + 3] = lag 0)
 //   state:  [C, 3] FP32 holding [t-3, t-2, t-1] (updated in-place to last 3 inputs)
+//   hist:   nullable [K, C] FP32 recording x[0..K-1] for exact speculative rollback
 //   out = (conv + x) / sqrt(5.0f)
 void launch_sconv_static_bf16(
     const __nv_bfloat16* x,           // [T, C]
@@ -66,7 +67,8 @@ void launch_sconv_static_bf16(
     __nv_bfloat16* out,               // [T, C]
     int num_tokens,
     int channels,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* hist_out = nullptr);
 
 // Dynamic causal depthwise short convolution (kernel_size = 4):
 //   static_w: [4, C] FP32 where static_w[lag * C + c] weights x[t - lag] (lag 0 = current)
@@ -82,6 +84,19 @@ void launch_sconv_dynamic_bf16(
     int num_tokens,
     int num_heads,
     int head_dim,
+    cudaStream_t stream,
+    float* hist_out = nullptr);
+
+// Reconstruct exact conv_state[C, 3] after accepting `num_accepted` tokens (1..K) from a verify step:
+//   pre_state: [C, 3] saved before verify
+//   hist:      [K, C] inputs recorded during verify
+//   state_out: [C, 3] exact state after token `num_accepted - 1`
+void launch_sconv_commit_state(
+    const float* pre_state,
+    const float* hist,
+    float* state_out,
+    int channels,
+    int num_accepted,
     cudaStream_t stream);
 
 // Block Attention Residual (Inkling2LoopBlockAttentionResidual & MessageAttentionResidual):

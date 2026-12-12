@@ -42,6 +42,13 @@ public:
     // Convenience: greedy argmax of last token logits.
     int32_t forward_greedy(const int32_t* h_tokens, int num_tokens);
 
+    // Speculative verification (1 <= K <= MAX_VERIFY_K = 8):
+    //   Snapshots conv states, runs K tokens in parallel, returns all K logits [K, vocab_size].
+    //   Caller MUST follow with commit_verify(num_accepted) where 1 <= num_accepted <= K.
+    static constexpr int MAX_VERIFY_K = 8;
+    void forward_verify(const int32_t* h_tokens, int K, float* h_logits_out);
+    void commit_verify(int num_accepted);
+
     int seq_len() const { return cur_pos_; }
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
     const Inkling2Config& config() const { return weights_.cfg; }
@@ -57,9 +64,18 @@ private:
         float* v_conv_state    = nullptr;      // [H_kv * D, 3]
         float* attn_conv_state = nullptr;      // [H, 3]
         float* mlp_conv_state  = nullptr;      // [H, 3]
+        // Speculative verify snapshot & history buffers (MAX_VERIFY_K)
+        float* k_conv_pre      = nullptr;      // [H_kv * D, 3]
+        float* v_conv_pre      = nullptr;      // [H_kv * D, 3]
+        float* attn_conv_pre   = nullptr;      // [H, 3]
+        float* mlp_conv_pre    = nullptr;      // [H, 3]
+        float* k_conv_hist     = nullptr;      // [MAX_VERIFY_K, H_kv * D]
+        float* v_conv_hist     = nullptr;      // [MAX_VERIFY_K, H_kv * D]
+        float* attn_conv_hist  = nullptr;      // [MAX_VERIFY_K, H]
+        float* mlp_conv_hist   = nullptr;      // [MAX_VERIFY_K, H]
     };
 
-    void forward_chunk(const int32_t* h_tokens, int num_tokens, bool compute_last_logits);
+    void forward_chunk(const int32_t* h_tokens, int num_tokens, bool compute_last_logits, bool verify_all_logits = false);
     void run_layer(
         int logical_idx,
         int num_tokens,
@@ -68,7 +84,8 @@ private:
         float* d_hidden,          // [T, H] FP32 (in/out)
         float* d_block_states,    // [MAX_BLOCKS, T, H] FP32
         int& num_blocks,
-        const float* d_messages); // nullable [4, T, H] FP32 (q, k, v, mlp)
+        const float* d_messages,  // nullable [4, T, H] FP32 (q, k, v, mlp)
+        bool record_conv_hist = false);
 
     void run_decode_step_body();
 
@@ -116,6 +133,8 @@ private:
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     int cur_pos_ = 0;
+    int verify_saved_pos_ = 0;
+    int verify_k_ = 0;
 
     // Pre-allocated scratch buffers (for up to max_chunk_tokens)
     int32_t* d_token_ids_       = nullptr; // [T]
@@ -163,8 +182,8 @@ private:
     __nv_bfloat16* d_moe_inter_ = nullptr; // [T, top_k, inter]
     MoePrefillScratch moe_scratch_{};
 
-    // Final logits (last token only)
-    float* d_logits_            = nullptr; // [unpadded_vocab_size]
+    // Final logits (up to MAX_VERIFY_K tokens for speculative verify)
+    float* d_logits_            = nullptr; // [MAX_VERIFY_K * unpadded_vocab_size]
 };
 
 } // namespace inkling2
