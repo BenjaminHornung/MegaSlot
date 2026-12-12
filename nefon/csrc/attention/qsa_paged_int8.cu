@@ -3433,10 +3433,14 @@ void launch_qsa_forward(
             }();
             static const bool use_sp8q = []() {
                 const char* s = std::getenv("HF_QSA_SP8Q");
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+                return s ? (std::atoi(s) != 0) : true;
+#else
                 return s ? (std::atoi(s) != 0) : false;
+#endif
             }();
             if (use_sp8q && use_sparse && d_past_len == nullptr && d_span_starts == nullptr &&
-                (past_len + query_stride - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) {
+                eff_comp_bias == 0.0f) {
                 const int n_groups = (M + 7) / 8;
                 auto* u_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(n_groups) * QSA_UNION8_STRIDE);
                 auto* u_msks = sb.alloc_typed<uint8_t>(static_cast<size_t>(n_groups) * QSA_UNION8_STRIDE);
