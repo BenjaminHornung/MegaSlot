@@ -207,6 +207,15 @@ if(BUILD_TESTING)
     target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME think_budget COMMAND test_think_budget)
 
+    # Inkling-2 config schedule + NVFP4 / MXFP8 dequant primitives (GPU).
+    if(NEFON_USE_HIP)
+        set_source_files_properties(tests/test_nvfp4_mxfp8.cu PROPERTIES LANGUAGE HIP)
+    endif()
+    add_executable(test_nvfp4_mxfp8 tests/test_nvfp4_mxfp8.cu)
+    target_link_libraries(test_nvfp4_mxfp8 PRIVATE nefon_core)
+    add_test(NAME nvfp4_mxfp8 COMMAND test_nvfp4_mxfp8)
+    set_tests_properties(nvfp4_mxfp8 PROPERTIES LABELS "gpu")
+
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added
     # the API; checks for a missing feature report SKIP instead of failing.
