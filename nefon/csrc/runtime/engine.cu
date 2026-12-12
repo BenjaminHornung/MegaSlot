@@ -1209,6 +1209,23 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     reset_state();
     initialized_ = true;
+
+    // Pre-capture hot decode graphs (M=1 and active verify M) at startup so Request #1
+    // does not pay cold graph-capture latency (~1.5-1.8s on HIP) during its first decode!
+    for (int s = 0; s < 2; ++s) {
+        for (int sp = 0; sp < 2; ++sp) {
+            capture_m1_graph(s, sp);
+        }
+    }
+    if (dfly2_.loaded) {
+        const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 6));
+        for (int s = 0; s < 2; ++s) {
+            for (int sp = 0; sp < 2; ++sp) {
+                capture_verify_graph(s, ver_m, sp);
+                if (ver_m != 3) capture_verify_graph(s, 3, sp);
+            }
+        }
+    }
 }
 
 void HyperFoldEngine::destroy_m1_graphs() {
