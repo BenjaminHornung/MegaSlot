@@ -647,9 +647,9 @@ void test_adaptive_spec_controller() {
         for (int i = 0; i < 8; ++i) {
             sc.observe_spec(0, 1, 11.5, false); // 11.5 ms/tok >> 6.0 ms/tok
         }
-        check(!sc.use_spec && sc.m1_cooldown == 20,
+        check(!sc.use_spec && sc.m1_cooldown == 10,
               "low-acc spec cleanly falls back to M=1 cooldown");
-        for (int i = 0; i < 20; ++i) sc.observe_m1(6.0, false);
+        for (int i = 0; i < 10; ++i) sc.observe_m1(6.0, false);
         check(sc.use_spec && sc.cur_k == 2,
               "controller re-enables spec at K=2 after M=1 cooldown expires");
     }
