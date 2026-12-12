@@ -40,6 +40,9 @@ public:
     // Returns logits of the LAST token in `h_logits_out` (size = unpadded_vocab_size) if non-null.
     void forward(const int32_t* h_tokens, int num_tokens, float* h_logits_out = nullptr);
 
+    // Training-free PHOTON C=4 compressed middle prefill (L0..L5 exact 1x -> RMS-pool 4:1 -> L6..L47 coarse).
+    void forward_photon_middle(const int32_t* h_tokens, int num_tokens);
+
     // Convenience: greedy argmax of last token logits.
     int32_t forward_greedy(const int32_t* h_tokens, int num_tokens);
 
@@ -205,6 +208,7 @@ private:
     __nv_bfloat16* d_sinks_     = nullptr; // [T, H_q]
     __nv_bfloat16* d_attn_out_  = nullptr; // [T, H_q * D]
     float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, 8, 130] Split-KV decode scratch
+    float* d_kv_logit_bias_     = nullptr; // [max_seq_len] per-KV-slot bias (0.0 exact, log(4) C=4)
     __nv_bfloat16* d_gate_out_  = nullptr; // [T, H_q * D]
     __nv_bfloat16* d_proj_bf16_ = nullptr; // [T, H]
     __nv_bfloat16* d_sconv_bf16_= nullptr; // [T, H]

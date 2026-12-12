@@ -102,7 +102,27 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
     float* logits_out)
 {
     const bool allow_cache = (std::getenv("NEFON_NO_PREFIX_CACHE") == nullptr);
+    const bool use_photon  = (std::getenv("NEFON_INK2_PHOTON") != nullptr);
+    size_t photon_thresh = 4096;
+    if (const char* th_env = std::getenv("NEFON_INK2_PHOTON_THRESHOLD")) {
+        int v = std::atoi(th_env);
+        if (v >= 1024) photon_thresh = size_t(v);
+    }
+    constexpr size_t kExactTail = 512;
     const size_t N = prompt_ids.size();
+
+    auto run_suffix = [&](size_t start_idx) {
+        const size_t rem = N - start_idx;
+        if (use_photon && rem >= photon_thresh && rem > kExactTail + 256) {
+            const size_t raw_mid = rem - kExactTail;
+            const size_t mid_len = raw_mid & ~size_t(3);
+            const size_t tail_start = start_idx + mid_len;
+            engine_.forward_photon_middle(prompt_ids.data() + start_idx, int(mid_len));
+            engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start), logits_out);
+        } else {
+            engine_.forward(prompt_ids.data() + start_idx, int(rem), logits_out);
+        }
+    };
 
     if (allow_cache && N > 1) {
         // 1. Exact multi-turn continuation: prompt_ids strictly extends cached_tokens_
@@ -112,8 +132,8 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
             std::equal(cached_tokens_.begin(), cached_tokens_.end(), prompt_ids.begin()))
         {
             const size_t hit = cached_tokens_.size();
-            engine_.forward(prompt_ids.data() + hit, int(N - hit), logits_out);
-            if (N > 64) {
+            run_suffix(hit);
+            if (!use_photon && N > 64) {
                 engine_.save_prefix_snapshot(1);
                 snap_tokens_[1] = prompt_ids;
             }
@@ -137,8 +157,8 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         }
         if (best_slot >= 0) {
             engine_.restore_prefix_snapshot(best_slot);
-            engine_.forward(prompt_ids.data() + best_len, int(N - best_len), logits_out);
-            if (N > 64 && best_slot != 1) {
+            run_suffix(best_len);
+            if (!use_photon && N > 64 && best_slot != 1) {
                 engine_.save_prefix_snapshot(1);
                 snap_tokens_[1] = prompt_ids;
             }
@@ -164,6 +184,17 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                 sys_toks = sys_ids.size();
             }
         }
+    }
+
+    if (use_photon && N >= photon_thresh && N > sys_toks + kExactTail + 256) {
+        const size_t prefix_len = (sys_toks > 0) ? sys_toks : 64;
+        engine_.forward(prompt_ids.data(), int(prefix_len), nullptr);
+        if (sys_toks > 0) {
+            engine_.save_prefix_snapshot(0);
+            snap_tokens_[0].assign(prompt_ids.begin(), prompt_ids.begin() + sys_toks);
+        }
+        run_suffix(prefix_len);
+        return 0;
     }
 
     if (sys_toks > 0) {

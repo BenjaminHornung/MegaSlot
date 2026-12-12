@@ -393,7 +393,31 @@ void launch_inkling2_attention_bf16(
     int sliding_window,
     cudaStream_t stream,
     const int32_t* d_pos = nullptr,
-    float* split_scratch = nullptr);
+    float* split_scratch = nullptr,
+    const float* kv_logit_bias = nullptr);
+
+// Training-free PHOTON C=4 RMS-preserving pooling (4 consecutive tokens -> 1 coarse token):
+void launch_photon_rms_pool4_f32(
+    const float* in,
+    float* out,
+    int num_coarse,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+void launch_photon_rms_pool4_bf16(
+    const __nv_bfloat16* in,
+    __nv_bfloat16* out,
+    int num_coarse,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+void launch_fill_f32(
+    float* dst,
+    float val,
+    int num_elements,
+    cudaStream_t stream);
 
 // Scatter newly computed K/V [T, num_kv_heads, head_dim] into ring/linear KV cache at [start_pos..start_pos+T).
 void launch_kv_cache_write_bf16(
