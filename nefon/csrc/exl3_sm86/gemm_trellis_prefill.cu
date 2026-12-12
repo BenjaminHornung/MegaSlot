@@ -2079,6 +2079,44 @@ void moe_prefill_shared_swiglu_kernel(
     out_f16[i] = __float2half((g / (1.0f + __expf(-g))) * up_f32[i]);
 }
 
+// Fused Shared-Expert SwiGLU + shared_down.suh + WHT-128 -> pre-rotated FP16 for exl3_prefill_gemm_142t_kernel!
+// Grid: ((M + 1) / 2), Block: 256 (8 warps = 2 tokens x 4 WHT-128 blocks of SHARED_INTERMEDIATE=512)
+__global__ __launch_bounds__(256)
+void moe_prefill_shared_swiglu_wht128_kernel(
+    const float* __restrict__ gate_f32,
+    const float* __restrict__ up_f32,
+    const half* __restrict__ down_suh,
+    half* __restrict__ out_rot_f16,
+    int M
+) {
+    constexpr int K = ModelConfig::SHARED_INTERMEDIATE; // 512
+    const int warp = threadIdx.x >> 5; // 0..7
+    const int lane = threadIdx.x & 31; // 0..31
+    const int m    = blockIdx.x * 2 + (warp >> 2);
+    if (m >= M) return;
+    const int col4 = ((warp & 3) << 7) + (lane << 2);
+    const size_t off = static_cast<size_t>(m) * K + col4;
+
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(gate_f32 + off));
+    const float4 uv = __ldg(reinterpret_cast<const float4*>(up_f32 + off));
+    const uint2  sv = __ldg(reinterpret_cast<const uint2*>(down_suh + col4));
+    const half2  s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2  s1 = *reinterpret_cast<const half2*>(&sv.y);
+
+    float v0 = (gv.x / (1.0f + __expf(-gv.x))) * uv.x * __low2float(s0);
+    float v1 = (gv.y / (1.0f + __expf(-gv.y))) * uv.y * __high2float(s0);
+    float v2 = (gv.z / (1.0f + __expf(-gv.z))) * uv.z * __low2float(s1);
+    float v3 = (gv.w / (1.0f + __expf(-gv.w))) * uv.w * __high2float(s1);
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 ov;
+    half2 o0 = __floats2half2_rn(v0, v1);
+    half2 o1 = __floats2half2_rn(v2, v3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(out_rot_f16 + off) = ov;
+}
+
 // 100% Deterministic FP32 reduction over the 8 routed FP16 slots + shared expert (ZERO atomicAdd!)
 __global__ __launch_bounds__(256)
 void moe_prefill_reduce8_plus_shared_kernel(
@@ -2447,10 +2485,26 @@ void launch_moe_prefill(
     // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)
     launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);
     launch_exl3_linear(x, lin_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, stream);
-    const int sh_interm_n = M * ModelConfig::SHARED_INTERMEDIATE;
-    moe_prefill_shared_swiglu_kernel<<<(sh_interm_n + 255) / 256, 256, 0, stream>>>(
-        sh_gate_f32, sh_up_f32, sh_interm_f16, sh_interm_n);
-    launch_exl3_linear(sh_interm_f16, lin_scratch, moe.shared_down, sh_out_f32, nullptr, M, stream);
+    const bool fused_sh_down = (M >= 32) && (std::getenv("HF_EXL3_CUBLAS") == nullptr || std::atoi(std::getenv("HF_EXL3_CUBLAS")) == 0);
+    if (fused_sh_down) {
+        moe_prefill_shared_swiglu_wht128_kernel<<<(M + 1) / 2, 256, 0, stream>>>(
+            sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_f16, M);
+        dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 63) / 64);
+        if (moe.shared_down.bits == 4) {
+            exl3_prefill_gemm_142t_kernel<4, 64, true><<<grid_sh, 256, 0, stream>>>(
+                sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+        } else {
+            exl3_prefill_gemm_142t_kernel<6, 64, true><<<grid_sh, 256, 0, stream>>>(
+                sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+        }
+    } else {
+        const int sh_interm_n = M * ModelConfig::SHARED_INTERMEDIATE;
+        moe_prefill_shared_swiglu_kernel<<<(sh_interm_n + 255) / 256, 256, 0, stream>>>(
+            sh_gate_f32, sh_up_f32, sh_interm_f16, sh_interm_n);
+        launch_exl3_linear(sh_interm_f16, lin_scratch, moe.shared_down, sh_out_f32, nullptr, M, stream);
+    }
 
     // 5. 100% Deterministic reduction of 8 routed slots + shared expert (ZERO atomicAdd!)
     const int total_vec = M * (ModelConfig::HIDDEN_SIZE / 4);
