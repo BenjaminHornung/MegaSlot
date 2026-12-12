@@ -211,6 +211,152 @@ int choose_adaptive_draft_len(const float conf[7], int max_d, bool is_igpu) {
     return best_n;
 }
 
+// Extract the longest valid complete UTF-8 prefix from `buf`, leaving any trailing
+// incomplete multi-byte sequence in `buf` for the next token.
+std::string pop_complete_utf8(std::string& buf) {
+    if (buf.empty()) return {};
+    size_t n = buf.size();
+    // Inspect up to the last 3 bytes to see if a multi-byte sequence is cut short
+    size_t cut = n;
+    for (size_t back = 1; back <= 3 && back <= n; ++back) {
+        unsigned char c = static_cast<unsigned char>(buf[n - back]);
+        if ((c & 0xC0) == 0x80) continue; // continuation byte
+        size_t expected = 1;
+        if ((c & 0xE0) == 0xC0) expected = 2;
+        else if ((c & 0xF0) == 0xE0) expected = 3;
+        else if ((c & 0xF8) == 0xF0) expected = 4;
+        if (back < expected) cut = n - back;
+        break;
+    }
+    if (cut == 0) return {};
+    std::string out = buf.substr(0, cut);
+    buf.erase(0, cut);
+    return out;
+}
+
+// Token-by-token streaming parser for Inkling-2-Mini control tags:
+//   <|content_thinking|> ... <|end_message|>
+//   <|content_text|>     ... <|end_message|>
+//   <|content_invoke_tool_json|> ... <|end_message|>
+class Inkling2StreamParser {
+public:
+    enum class Mode { None, Thinking, Text, ToolCall };
+
+    struct Callbacks {
+        std::function<bool(const std::string&)> on_thinking;
+        std::function<bool(const std::string&)> on_text;
+        std::function<bool(const std::string& id, const std::string& name, const std::string& args_json)> on_tool_call;
+    };
+
+    Inkling2StreamParser(
+        const Inkling2Tokenizer& tok,
+        int32_t tok_think,
+        int32_t tok_text,
+        int32_t tok_tool,
+        int32_t tok_end_msg,
+        int32_t tok_model,
+        bool start_in_text,
+        Callbacks cb)
+        : tok_(tok),
+          tok_think_(tok_think),
+          tok_text_(tok_text),
+          tok_tool_(tok_tool),
+          tok_end_msg_(tok_end_msg),
+          tok_model_(tok_model),
+          mode_(start_in_text ? Mode::Text : Mode::None),
+          cb_(std::move(cb)) {}
+
+    bool feed(int32_t tok_id) {
+        if (tok_id == tok_think_) {
+            if (!flush_utf8()) return false;
+            mode_ = Mode::Thinking;
+            return true;
+        }
+        if (tok_id == tok_text_) {
+            if (!flush_utf8()) return false;
+            mode_ = Mode::Text;
+            return true;
+        }
+        if (tok_id == tok_tool_) {
+            if (!flush_utf8()) return false;
+            mode_ = Mode::ToolCall;
+            tool_buf_.clear();
+            return true;
+        }
+        if (tok_id == tok_end_msg_) {
+            if (!flush_utf8()) return false;
+            if (mode_ == Mode::ToolCall) {
+                if (!emit_tool_call()) return false;
+            }
+            mode_ = Mode::None;
+            return true;
+        }
+        if (tok_id == tok_model_) return true;
+
+        std::string piece = tok_.decode_one(tok_id, true);
+        if (piece.empty()) return true;
+
+        if (mode_ == Mode::ToolCall) {
+            tool_buf_ += piece;
+            return true;
+        }
+        utf8_buf_ += piece;
+        std::string ready = pop_complete_utf8(utf8_buf_);
+        if (ready.empty()) return true;
+        if (mode_ == Mode::Thinking) {
+            return cb_.on_thinking ? cb_.on_thinking(ready) : true;
+        }
+        return cb_.on_text ? cb_.on_text(ready) : true;
+    }
+
+    bool finish() {
+        if (!flush_utf8()) return false;
+        if (mode_ == Mode::ToolCall && !tool_buf_.empty()) {
+            if (!emit_tool_call()) return false;
+        }
+        return true;
+    }
+
+    bool emitted_tool_call() const { return tool_count_ > 0; }
+
+private:
+    bool flush_utf8() {
+        if (utf8_buf_.empty()) return true;
+        std::string rem = std::move(utf8_buf_);
+        utf8_buf_.clear();
+        if (mode_ == Mode::Thinking) {
+            return cb_.on_thinking ? cb_.on_thinking(rem) : true;
+        }
+        return cb_.on_text ? cb_.on_text(rem) : true;
+    }
+
+    bool emit_tool_call() {
+        std::string body = std::move(tool_buf_);
+        tool_buf_.clear();
+        try {
+            auto j = nlohmann::json::parse(body);
+            std::string name = j.value("name", "");
+            std::string args_str = j.contains("args") ? j["args"].dump() : "{}";
+            std::string id = "call_inkling2_" + std::to_string(++tool_count_);
+            if (cb_.on_tool_call) return cb_.on_tool_call(id, name, args_str);
+        } catch (...) {
+        }
+        return true;
+    }
+
+    const Inkling2Tokenizer& tok_;
+    int32_t tok_think_ = -1;
+    int32_t tok_text_ = -1;
+    int32_t tok_tool_ = -1;
+    int32_t tok_end_msg_ = -1;
+    int32_t tok_model_ = -1;
+    Mode mode_ = Mode::None;
+    Callbacks cb_;
+    std::string utf8_buf_;
+    std::string tool_buf_;
+    int tool_count_ = 0;
+};
+
 } // namespace
 
 Inkling2HttpServer::Inkling2HttpServer(
@@ -220,7 +366,19 @@ Inkling2HttpServer::Inkling2HttpServer(
     DSparkDrafter* dspark,
     DFlash2Drafter* dflash2,
     bool is_igpu)
-    : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark), dflash2_(dflash2), is_igpu_(is_igpu) {}
+    : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark), dflash2_(dflash2), is_igpu_(is_igpu)
+{
+    auto one_id = [&](std::string_view tag) -> int32_t {
+        auto v = tok_.encode(tag, true);
+        return v.size() == 1 ? v[0] : -1;
+    };
+    tok_think_   = one_id("<|content_thinking|>");
+    tok_text_    = one_id("<|content_text|>");
+    tok_tool_    = one_id("<|content_invoke_tool_json|>");
+    tok_end_msg_ = one_id("<|end_message|>");
+    tok_model_   = one_id("<|message_model|>");
+    forced_close_think_ = tok_.encode("<|end_message|><|message_model|><|content_text|>", true);
+}
 
 void Inkling2HttpServer::stop() {
     if (svr_ptr_) {
@@ -302,7 +460,10 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         if (best_slot >= 0) {
             engine_.restore_prefix_snapshot(best_slot);
             run_suffix(best_len);
-            if (!use_photon && N > 64 && best_slot != 1) {
+            // Advance slot 1 across multi-turn conversations (even when clients strip thinking
+            // between turns), while avoiding clobbering a long session with a short sidecar request.
+            const bool is_short_sidecar = (best_slot == 0 && snap_tokens_[1].size() >= 1024 && N * 2 < snap_tokens_[1].size());
+            if (!use_photon && N > 64 && !is_short_sidecar) {
                 engine_.save_prefix_snapshot(1);
                 snap_tokens_[1] = prompt_ids;
             }
@@ -423,6 +584,205 @@ int32_t Inkling2HttpServer::sample_logits(
     return idx[cut - 1];
 }
 
+int Inkling2HttpServer::resolve_think_budget(
+    int req_budget,
+    const std::string& effort,
+    int max_tokens,
+    bool disable_thinking) const
+{
+    if (disable_thinking || effort == "none") return -1;
+    int b = (req_budget >= 0) ? req_budget : cfg_.think_budget;
+    if (b < 0 && cfg_.think_budget_from_effort) {
+        if (effort == "minimal") b = 256;
+        else if (effort == "low") b = 512;
+        else if (effort == "medium") b = 1024;
+        else if (effort == "high") b = 2048;
+        else if (effort == "xhigh" || effort == "max") b = 4096;
+    }
+    if (b == 0) return std::max(64, max_tokens / 2);
+    return b;
+}
+
+Inkling2GenResult Inkling2HttpServer::run_generation_loop(
+    uint64_t rid,
+    const std::vector<int32_t>& prompt_ids,
+    const std::string& prompt_text,
+    const Inkling2GenParams& params,
+    uint64_t& rng,
+    const std::function<bool(int32_t)>& on_token)
+{
+    std::lock_guard<std::mutex> lk(gen_mtx_);
+    Inkling2GenResult res;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int V = engine_.vocab_size();
+    std::vector<float> logits(V);
+    res.prefix_hit = prefill_with_prefix_cache(prompt_ids, prompt_text, logits.data());
+    const auto t_prefill = std::chrono::steady_clock::now();
+
+    const int max_tokens = std::max(1, params.max_tokens);
+    res.gen_ids.reserve(size_t(max_tokens));
+    std::vector<int32_t> history = prompt_ids;
+    history.reserve(prompt_ids.size() + size_t(max_tokens));
+
+    const bool has_dflash2 = (dflash2_ != nullptr && dflash2_->is_ready());
+    const bool has_dspark  = (dspark_ != nullptr && dspark_->is_ready());
+    const bool use_spec = (has_dflash2 || has_dspark || cfg_.ngram_draft) && (params.temperature <= 1e-5f);
+    std::vector<float> verify_logits;
+    if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
+
+    bool in_thinking = false;
+    bool think_closed_by_budget = false;
+    int thinking_tokens = 0;
+
+    auto emit_one = [&](int32_t t) -> bool {
+        res.gen_ids.push_back(t);
+        history.push_back(t);
+        if (t == tok_think_) {
+            in_thinking = true;
+        } else if (t == tok_end_msg_ || t == tok_text_ || t == tok_tool_) {
+            in_thinking = false;
+        } else if (in_thinking) {
+            ++thinking_tokens;
+        }
+        if (on_token && !on_token(t)) {
+            res.aborted = true;
+            return false;
+        }
+        return true;
+    };
+
+    auto force_close_thinking_if_needed = [&](int32_t& next_tok) -> bool {
+        if (params.think_budget <= 0 || !in_thinking || think_closed_by_budget ||
+            thinking_tokens < params.think_budget || forced_close_think_.empty()) {
+            return true;
+        }
+        think_closed_by_budget = true;
+        in_thinking = false;
+        engine_.forward(forced_close_think_.data(), int(forced_close_think_.size()), logits.data());
+        for (int32_t ft : forced_close_think_) {
+            if (!emit_one(ft)) return false;
+        }
+        next_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
+        return true;
+    };
+
+    int32_t pending_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
+    while (int(res.gen_ids.size()) < max_tokens) {
+        if (tok_.is_stop_token(pending_tok)) {
+            res.finish_reason = "stop";
+            break;
+        }
+        if (!emit_one(pending_tok)) break;
+        if (int(res.gen_ids.size()) >= max_tokens) break;
+
+        if (params.think_budget > 0 && in_thinking && !think_closed_by_budget &&
+            thinking_tokens >= params.think_budget && !forced_close_think_.empty())
+        {
+            engine_.forward(&pending_tok, 1, logits.data());
+            if (!force_close_thinking_if_needed(pending_tok)) break;
+            continue;
+        }
+
+        int32_t draft[Inkling2Engine::MAX_VERIFY_K];
+        int n_draft = 0;
+        const bool dec_prof = (std::getenv("NEFON_INK2_DEC_PROF") != nullptr && res.spec_steps < 5);
+        const auto td0 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (use_spec) {
+            int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - int(res.gen_ids.size()));
+            if (params.think_budget > 0 && in_thinking && !think_closed_by_budget) {
+                max_d = std::min(max_d, std::max(0, params.think_budget - thinking_tokens));
+            }
+            if (has_dflash2 && max_d >= 2) {
+                int32_t d7[7];
+                float c7[7];
+                int nd = dflash2_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
+                int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_);
+                if (adapt >= 2) {
+                    n_draft = adapt;
+                    for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                } else if (cfg_.ngram_draft) {
+                    n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                }
+            } else if (has_dspark && max_d >= 2) {
+                int32_t d7[7];
+                int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7);
+                n_draft = std::min(nd, max_d);
+                for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+            } else if (cfg_.ngram_draft && max_d >= 2) {
+                n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+            }
+        }
+        const auto td1 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+        if (n_draft >= 2) {
+            draft[0] = pending_tok;
+            const int K = 1 + n_draft;
+            engine_.forward_verify(draft, K, verify_logits.data());
+            const auto td2 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+            int accepted_drafts = 0;
+            int32_t bonus_tok = 0;
+            for (int i = 0; i < K; ++i) {
+                const float* row = verify_logits.data() + (size_t)i * V;
+                int32_t target_tok = sample_logits(row, V, params.temperature, params.top_p, params.top_k, rng);
+                if (i < n_draft && target_tok == draft[i + 1]) {
+                    accepted_drafts++;
+                } else {
+                    bonus_tok = target_tok;
+                    break;
+                }
+                if (i == n_draft) bonus_tok = target_tok;
+            }
+            engine_.commit_verify(1 + accepted_drafts);
+            const auto td3 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (dec_prof) {
+                double d_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                double v_ms = std::chrono::duration<double, std::milli>(td2 - td1).count();
+                double c_ms = std::chrono::duration<double, std::milli>(td3 - td2).count();
+                std::printf("[INK2 DEC_PROF step=%d pos=%d K=%d acc=%d] draft=%.1fms verify=%.1fms commit=%.1fms total=%.1fms\n",
+                            res.spec_steps, engine_.seq_len(), K, 1 + accepted_drafts, d_ms, v_ms, c_ms, d_ms + v_ms + c_ms);
+                std::fflush(stdout);
+            }
+            res.spec_steps++;
+            res.spec_accepted_total += 1 + accepted_drafts;
+
+            bool stop_now = false;
+            for (int a = 0; a < accepted_drafts && int(res.gen_ids.size()) < max_tokens; ++a) {
+                int32_t t = draft[1 + a];
+                if (tok_.is_stop_token(t)) {
+                    res.finish_reason = "stop";
+                    stop_now = true;
+                    break;
+                }
+                if (!emit_one(t)) {
+                    stop_now = true;
+                    break;
+                }
+            }
+            if (stop_now) break;
+            pending_tok = bonus_tok;
+            if (!force_close_thinking_if_needed(pending_tok)) break;
+        } else {
+            engine_.forward(&pending_tok, 1, logits.data());
+            pending_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
+            if (!force_close_thinking_if_needed(pending_tok)) break;
+        }
+    }
+
+    const auto t_end = std::chrono::steady_clock::now();
+    update_cached_tokens(history);
+    res.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
+    res.decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
+    const double dec_tps = (res.decode_ms > 0.0 && !res.gen_ids.empty()) ? (1000.0 * double(res.gen_ids.size()) / res.decode_ms) : 0.0;
+    const double avg_acc = (res.spec_steps > 0) ? (double(res.spec_accepted_total) / double(res.spec_steps)) : 1.0;
+
+    std::printf("[Inkling2 Req #%llu] in=%zu(hit=%zu) out=%zu%s | prefill=%.1fms | dec=%.2f tok/s | spec=%d acc=%.2f\n",
+                static_cast<unsigned long long>(rid), prompt_ids.size(), res.prefix_hit, res.gen_ids.size(),
+                res.aborted ? "(aborted)" : "", res.prefill_ms, dec_tps, res.spec_steps, avg_acc);
+    std::fflush(stdout);
+    return res;
+}
+
 void Inkling2HttpServer::run() {
     httplib::Server svr;
     svr_ptr_ = &svr;
@@ -459,10 +819,18 @@ void Inkling2HttpServer::run() {
             body.contains("enable_thinking") && body["enable_thinking"].is_boolean() &&
             !body["enable_thinking"].get<bool>();
         std::string effort = body.value("reasoning_effort", disable_thinking ? "none" : "high");
-        const float temperature = body.value("temperature", 0.0f);
-        const float top_p = body.value("top_p", 0.95f);
-        const int top_k = body.value("top_k", 40);
-        const int max_tokens = std::min(body.value("max_tokens", cfg_.default_max_tokens), cfg_.cap_max_tokens);
+
+        Inkling2GenParams params;
+        params.temperature = body.value("temperature", 0.0f);
+        params.top_p = body.value("top_p", 0.95f);
+        params.top_k = body.value("top_k", 40);
+        const int req_max = body.contains("max_completion_tokens")
+            ? body.value("max_completion_tokens", cfg_.default_max_tokens)
+            : body.value("max_tokens", cfg_.default_max_tokens);
+        params.max_tokens = std::min(req_max, cfg_.cap_max_tokens);
+        params.start_in_text = disable_thinking;
+        const int req_think_budget = body.value("think_budget", -1);
+        params.think_budget = resolve_think_budget(req_think_budget, effort, params.max_tokens, disable_thinking);
         const bool stream = body.value("stream", false);
 
         std::string prompt = format_inkling2_chat_prompt(messages, tools, effort);
@@ -476,139 +844,20 @@ void Inkling2HttpServer::run() {
         uint64_t rng = 0x517CC1B727220A95ULL ^ rid;
 
         if (!stream) {
-            std::lock_guard<std::mutex> lk(gen_mtx_);
-            const auto t0 = std::chrono::steady_clock::now();
-            const int V = engine_.vocab_size();
-            std::vector<float> logits(V);
-            const size_t prefix_hit = prefill_with_prefix_cache(prompt_ids, prompt, logits.data());
-            const auto t_prefill = std::chrono::steady_clock::now();
-
-            std::vector<int32_t> gen_ids;
-            gen_ids.reserve(size_t(max_tokens));
-            std::vector<int32_t> history = prompt_ids;
-            history.reserve(prompt_ids.size() + size_t(max_tokens));
-            std::string finish_reason = "length";
-
-            const bool has_dflash2 = (dflash2_ != nullptr && dflash2_->is_ready());
-            const bool has_dspark  = (dspark_ != nullptr && dspark_->is_ready());
-            const bool use_spec = (has_dflash2 || has_dspark || cfg_.ngram_draft) && (temperature <= 1e-5f);
-            std::vector<float> verify_logits;
-            if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
-            int spec_steps = 0, spec_accepted_total = 0;
-
-            int32_t pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
-            while (int(gen_ids.size()) < max_tokens) {
-                if (tok_.is_stop_token(pending_tok)) {
-                    finish_reason = "stop";
-                    break;
-                }
-                gen_ids.push_back(pending_tok);
-                history.push_back(pending_tok);
-                if (int(gen_ids.size()) >= max_tokens) break;
-
-                int32_t draft[Inkling2Engine::MAX_VERIFY_K];
-                int n_draft = 0;
-                const bool dec_prof = (std::getenv("NEFON_INK2_DEC_PROF") != nullptr && spec_steps < 5);
-                const auto td0 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                if (use_spec) {
-                    int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - int(gen_ids.size()));
-                    if (has_dflash2 && max_d >= 2) {
-                        int32_t d7[7];
-                        float c7[7];
-                        int nd = dflash2_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
-                        int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_);
-                        if (adapt >= 2) {
-                            n_draft = adapt;
-                            for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
-                        } else if (cfg_.ngram_draft) {
-                            n_draft = draft_ngram_tokens(history, max_d, draft + 1);
-                        }
-                    } else if (has_dspark && max_d >= 2) {
-                        int32_t d7[7];
-                        int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7);
-                        n_draft = std::min(nd, max_d);
-                        for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
-                    } else if (cfg_.ngram_draft) {
-                        n_draft = draft_ngram_tokens(history, max_d, draft + 1);
-                    }
-                }
-                const auto td1 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-
-                if (n_draft >= 2) {
-                    // Speculative parallel verification: [pending_tok, draft[1..n_draft]]
-                    draft[0] = pending_tok;
-                    const int K = 1 + n_draft;
-                    engine_.forward_verify(draft, K, verify_logits.data());
-                    const auto td2 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-
-                    int accepted_drafts = 0;
-                    int32_t bonus_tok = 0;
-                    for (int i = 0; i < K; ++i) {
-                        const float* row = verify_logits.data() + (size_t)i * V;
-                        int32_t target_tok = sample_logits(row, V, temperature, top_p, top_k, rng);
-                        if (i < n_draft && target_tok == draft[i + 1]) {
-                            accepted_drafts++;
-                        } else {
-                            bonus_tok = target_tok;
-                            break;
-                        }
-                        if (i == n_draft) {
-                            bonus_tok = target_tok;
-                        }
-                    }
-
-                    // Commit 1 (pending_tok) + accepted_drafts into KV & conv state
-                    engine_.commit_verify(1 + accepted_drafts);
-                    const auto td3 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    if (dec_prof) {
-                        double d_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
-                        double v_ms = std::chrono::duration<double, std::milli>(td2 - td1).count();
-                        double c_ms = std::chrono::duration<double, std::milli>(td3 - td2).count();
-                        std::printf("[INK2 DEC_PROF step=%d pos=%d K=%d acc=%d] draft=%.1fms verify=%.1fms commit=%.1fms total=%.1fms\n",
-                                    spec_steps, engine_.seq_len(), K, 1 + accepted_drafts, d_ms, v_ms, c_ms, d_ms + v_ms + c_ms);
-                        std::fflush(stdout);
-                    }
-                    spec_steps++;
-                    spec_accepted_total += 1 + accepted_drafts;
-
-                    bool hit_stop = false;
-                    for (int a = 0; a < accepted_drafts && int(gen_ids.size()) < max_tokens; ++a) {
-                        int32_t t = draft[1 + a];
-                        if (tok_.is_stop_token(t)) {
-                            finish_reason = "stop";
-                            hit_stop = true;
-                            break;
-                        }
-                        gen_ids.push_back(t);
-                        history.push_back(t);
-                    }
-                    if (hit_stop) break;
-                    pending_tok = bonus_tok;
-                } else {
-                    engine_.forward(&pending_tok, 1, logits.data());
-                    pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
-                }
-            }
-            const auto t_end = std::chrono::steady_clock::now();
-            update_cached_tokens(history);
-            const double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
-            const double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
-            const double dec_tps    = (decode_ms > 0.0 && !gen_ids.empty()) ? (1000.0 * double(gen_ids.size()) / decode_ms) : 0.0;
-            const double avg_acc    = (spec_steps > 0) ? (double(spec_accepted_total) / double(spec_steps)) : 1.0;
-
-            std::printf("[Inkling2 Req #%llu] in=%zu(hit=%zu) out=%zu | prefill=%.1fms | dec=%.2f tok/s | spec=%d acc=%.2f\n",
-                        static_cast<unsigned long long>(rid), prompt_ids.size(), prefix_hit, gen_ids.size(),
-                        prefill_ms, dec_tps, spec_steps, avg_acc);
-
-            const std::string raw = tok_.decode(gen_ids, false);
+            auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng, nullptr);
+            const std::string raw = tok_.decode(gen.gen_ids, false);
             const auto parsed = parse_inkling2_response(raw);
+            std::string finish_reason = gen.finish_reason;
             if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
 
             nlohmann::json msg = {{"role", "assistant"}, {"content", parsed.content}};
             if (!parsed.reasoning_content.empty()) msg["reasoning_content"] = parsed.reasoning_content;
             if (!parsed.tool_calls.empty()) msg["tool_calls"] = parsed.tool_calls;
 
-            const double prefill_tps = (prefill_ms > 0.0) ? (1000.0 * double(prompt_ids.size()) / prefill_ms) : 0.0;
+            const double prefill_tps = (gen.prefill_ms > 0.0) ? (1000.0 * double(prompt_ids.size()) / gen.prefill_ms) : 0.0;
+            const double dec_tps = (gen.decode_ms > 0.0 && !gen.gen_ids.empty()) ? (1000.0 * double(gen.gen_ids.size()) / gen.decode_ms) : 0.0;
+            const double avg_acc = (gen.spec_steps > 0) ? (double(gen.spec_accepted_total) / double(gen.spec_steps)) : 1.0;
+
             nlohmann::json resp = {
                 {"id", req_id},
                 {"object", "chat.completion"},
@@ -620,16 +869,16 @@ void Inkling2HttpServer::run() {
                 }}},
                 {"usage", {
                     {"prompt_tokens", prompt_ids.size()},
-                    {"completion_tokens", gen_ids.size()},
-                    {"total_tokens", prompt_ids.size() + gen_ids.size()}
+                    {"completion_tokens", gen.gen_ids.size()},
+                    {"total_tokens", prompt_ids.size() + gen.gen_ids.size()}
                 }},
                 {"timings", {
-                    {"prompt_ms", prefill_ms},
+                    {"prompt_ms", gen.prefill_ms},
                     {"prompt_per_second", prefill_tps},
-                    {"prefix_hit_tokens", prefix_hit},
-                    {"predicted_ms", decode_ms},
+                    {"prefix_hit_tokens", gen.prefix_hit},
+                    {"predicted_ms", gen.decode_ms},
                     {"predicted_per_second", dec_tps},
-                    {"spec_steps", spec_steps},
+                    {"spec_steps", gen.spec_steps},
                     {"m1_steps", 0},
                     {"avg_accepted", avg_acc}
                 }}
@@ -638,24 +887,17 @@ void Inkling2HttpServer::run() {
             return;
         }
 
-        // Streaming SSE mode
+        // Streaming SSE mode with structured reasoning_content, content, and tool_calls deltas
         res.set_chunked_content_provider("text/event-stream",
-            [this, prompt_ids, prompt, max_tokens, temperature, top_p, top_k, req_id, rng](size_t, httplib::DataSink& sink) mutable {
-                std::lock_guard<std::mutex> lk(gen_mtx_);
-                const int V = engine_.vocab_size();
-                std::vector<float> logits(V);
-                (void)prefill_with_prefix_cache(prompt_ids, prompt, logits.data());
-
-                auto emit_tok = [&](int32_t tok_id) -> bool {
-                    std::string piece = tok_.decode_one(tok_id, true);
-                    if (piece.empty()) return true;
+            [this, rid, prompt_ids, prompt, params, req_id, rng](size_t, httplib::DataSink& sink) mutable {
+                auto send_delta = [&](const nlohmann::json& delta) -> bool {
                     nlohmann::json chunk = {
                         {"id", req_id},
                         {"object", "chat.completion.chunk"},
                         {"model", cfg_.model_id},
                         {"choices", {{
                             {"index", 0},
-                            {"delta", {{"content", piece}}},
+                            {"delta", delta},
                             {"finish_reason", nullptr}
                         }}}
                     };
@@ -663,89 +905,34 @@ void Inkling2HttpServer::run() {
                     return sink.write(line.data(), line.size());
                 };
 
-                std::vector<int32_t> history = prompt_ids;
-                history.reserve(prompt_ids.size() + size_t(max_tokens));
-                const bool has_dflash2 = (dflash2_ != nullptr && dflash2_->is_ready());
-                const bool has_dspark  = (dspark_ != nullptr && dspark_->is_ready());
-                const bool use_spec = (has_dflash2 || has_dspark || cfg_.ngram_draft) && (temperature <= 1e-5f);
-                std::vector<float> verify_logits;
-                if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
+                int tc_out_idx = 0;
+                Inkling2StreamParser::Callbacks cb;
+                cb.on_thinking = [&](const std::string& s) {
+                    return send_delta({{"reasoning_content", s}});
+                };
+                cb.on_text = [&](const std::string& s) {
+                    return send_delta({{"content", s}});
+                };
+                cb.on_tool_call = [&](const std::string& id, const std::string& name, const std::string& args) {
+                    return send_delta({{"tool_calls", {{
+                        {"index", tc_out_idx++},
+                        {"id", id},
+                        {"type", "function"},
+                        {"function", {{"name", name}, {"arguments", args}}}
+                    }}}});
+                };
 
-                std::string finish_reason = "length";
-                int emitted = 0;
-                int32_t pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
-                while (emitted < max_tokens) {
-                    if (tok_.is_stop_token(pending_tok)) {
-                        finish_reason = "stop";
-                        break;
-                    }
-                    if (!emit_tok(pending_tok)) return false;
-                    history.push_back(pending_tok);
-                    ++emitted;
-                    if (emitted >= max_tokens) break;
+                Inkling2StreamParser parser(
+                    tok_, tok_think_, tok_text_, tok_tool_, tok_end_msg_, tok_model_,
+                    params.start_in_text, std::move(cb));
 
-                    int32_t draft[Inkling2Engine::MAX_VERIFY_K];
-                    int n_draft = 0;
-                    if (use_spec) {
-                        int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - emitted);
-                        if (has_dflash2 && max_d >= 2) {
-                            int32_t d7[7];
-                            float c7[7];
-                            int nd = dflash2_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
-                            int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_);
-                            if (adapt >= 2) {
-                                n_draft = adapt;
-                                for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
-                            } else if (cfg_.ngram_draft) {
-                                n_draft = draft_ngram_tokens(history, max_d, draft + 1);
-                            }
-                        } else if (has_dspark && max_d >= 2) {
-                            int32_t d7[7];
-                            int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7);
-                            n_draft = std::min(nd, max_d);
-                            for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
-                        } else if (cfg_.ngram_draft) {
-                            n_draft = draft_ngram_tokens(history, max_d, draft + 1);
-                        }
-                    }
-                    if (n_draft >= 2) {
-                        draft[0] = pending_tok;
-                        const int K = 1 + n_draft;
-                        engine_.forward_verify(draft, K, verify_logits.data());
-                        int accepted_drafts = 0;
-                        int32_t bonus_tok = 0;
-                        for (int i = 0; i < K; ++i) {
-                            const float* row = verify_logits.data() + (size_t)i * V;
-                            int32_t target_tok = sample_logits(row, V, temperature, top_p, top_k, rng);
-                            if (i < n_draft && target_tok == draft[i + 1]) {
-                                accepted_drafts++;
-                            } else {
-                                bonus_tok = target_tok;
-                                break;
-                            }
-                            if (i == n_draft) bonus_tok = target_tok;
-                        }
-                        engine_.commit_verify(1 + accepted_drafts);
-                        bool hit_stop = false;
-                        for (int a = 0; a < accepted_drafts && emitted < max_tokens; ++a) {
-                            int32_t t = draft[1 + a];
-                            if (tok_.is_stop_token(t)) {
-                                finish_reason = "stop";
-                                hit_stop = true;
-                                break;
-                            }
-                            if (!emit_tok(t)) return false;
-                            history.push_back(t);
-                            ++emitted;
-                        }
-                        if (hit_stop) break;
-                        pending_tok = bonus_tok;
-                    } else {
-                        engine_.forward(&pending_tok, 1, logits.data());
-                        pending_tok = sample_logits(logits.data(), V, temperature, top_p, top_k, rng);
-                    }
-                }
-                update_cached_tokens(history);
+                auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng,
+                    [&](int32_t tok_id) { return parser.feed(tok_id); });
+
+                if (gen.aborted) return false;
+                if (!parser.finish()) return false;
+
+                std::string finish_reason = parser.emitted_tool_call() ? "tool_calls" : gen.finish_reason;
                 nlohmann::json done_chunk = {
                     {"id", req_id},
                     {"object", "chat.completion.chunk"},

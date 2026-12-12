@@ -6,12 +6,33 @@
 #include "inkling2_dspark.cuh"
 #include "inkling2_engine.hpp"
 #include <atomic>
+#include <functional>
 #include <mutex>
 
 namespace hf {
 namespace inkling2 {
 
-// OpenAI-compatible HTTP/1.1 + SSE server backed by Inkling2Engine.
+struct Inkling2GenParams {
+    int max_tokens = 4096;
+    float temperature = 0.0f;
+    float top_p = 0.95f;
+    int top_k = 40;
+    int think_budget = -1; // >0 fixed cap, 0 = max_tokens/2, <0 unlimited
+    bool start_in_text = false;
+};
+
+struct Inkling2GenResult {
+    std::vector<int32_t> gen_ids;
+    std::string finish_reason = "length";
+    size_t prefix_hit = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int spec_steps = 0;
+    int spec_accepted_total = 0;
+    bool aborted = false;
+};
+
+// OpenAI + Anthropic Messages HTTP/1.1 + SSE server backed by Inkling2Engine.
 class Inkling2HttpServer {
 public:
     Inkling2HttpServer(Inkling2Engine& engine,
@@ -42,6 +63,18 @@ private:
 
     void update_cached_tokens(const std::vector<int32_t>& history);
 
+    // Unified speculative + thinking-budget generation loop (acquires gen_mtx_).
+    // `on_token(tok_id)` returns false to abort generation immediately on client disconnect.
+    Inkling2GenResult run_generation_loop(
+        uint64_t rid,
+        const std::vector<int32_t>& prompt_ids,
+        const std::string& prompt_text,
+        const Inkling2GenParams& params,
+        uint64_t& rng,
+        const std::function<bool(int32_t)>& on_token);
+
+    int resolve_think_budget(int req_budget, const std::string& effort, int max_tokens, bool disable_thinking) const;
+
     Inkling2Engine& engine_;
     const Inkling2Tokenizer& tok_;
     ServerConfig cfg_;
@@ -53,6 +86,14 @@ private:
     std::vector<int32_t> snap_tokens_[Inkling2Engine::NUM_PREFIX_SNAPS];
     std::atomic<uint64_t> req_count_{0};
     void* svr_ptr_ = nullptr;
+
+    // Cached special token IDs for streaming & thinking-budget enforcement
+    int32_t tok_think_ = -1;
+    int32_t tok_text_  = -1;
+    int32_t tok_tool_  = -1;
+    int32_t tok_end_msg_ = -1;
+    int32_t tok_model_ = -1;
+    std::vector<int32_t> forced_close_think_;
 };
 
 } // namespace inkling2
