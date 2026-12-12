@@ -354,7 +354,30 @@ __global__ void __launch_bounds__(128) k_df2_block_attn_bf16(
     }
 }
 
-// Fused NVFP4 (SF4) gate + up + SiLU for B=8 rows: reads each weight row ONCE across all 8 rows!
+__device__ __forceinline__ float df2_e2m1_fast(uint32_t nib) {
+    const uint32_t s = (nib & 8u) << 28;
+    const uint32_t e = (nib >> 1) & 3u;
+    const uint32_t m = nib & 1u;
+    const uint32_t bits = (e == 0u) ? (m ? 0x3F000000u : 0u) : (((126u + e) << 23) | (m << 22));
+    return __uint_as_float(s | bits);
+}
+
+__device__ __forceinline__ void df2_decode_nvfp4x8(uint32_t packed, float sc, float out[8]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out[i] = df2_e2m1_fast((packed >> (i * 4)) & 0xFu) * sc;
+    }
+}
+
+__device__ __forceinline__ float df2_dot8_f32_bf16(const float w[8], uint4 x) {
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&x);
+    return w[0] * __bfloat162float(xp[0].x) + w[1] * __bfloat162float(xp[0].y) +
+           w[2] * __bfloat162float(xp[1].x) + w[3] * __bfloat162float(xp[1].y) +
+           w[4] * __bfloat162float(xp[2].x) + w[5] * __bfloat162float(xp[2].y) +
+           w[6] * __bfloat162float(xp[3].x) + w[7] * __bfloat162float(xp[3].y);
+}
+
+// Fused NVFP4 (SF4) gate + up + SiLU for B=8 rows: reads & decodes each weight row ONCE across all 8 rows!
 __global__ void __launch_bounds__(128) k_df2_sf4_gate_up_swiglu8(
     const __nv_bfloat16* __restrict__ x, // [8, H]
     const uint8_t* __restrict__ wg_q, const uint8_t* __restrict__ wg_s, float wg_o,
@@ -379,13 +402,18 @@ __global__ void __launch_bounds__(128) k_df2_sf4_gate_up_swiglu8(
         const float gsc = hf::fp8_e4m3fn_to_f32(sg[blk]);
         const uint2 uv = wu[blk];
         const float usc = hf::fp8_e4m3fn_to_f32(su[blk]);
+        float gw0[8], gw1[8], uw0[8], uw1[8];
+        df2_decode_nvfp4x8(gv.x, gsc, gw0);
+        df2_decode_nvfp4x8(gv.y, gsc, gw1);
+        df2_decode_nvfp4x8(uv.x, usc, uw0);
+        df2_decode_nvfp4x8(uv.y, usc, uw1);
 #pragma unroll
         for (int b = 0; b < 8; ++b) {
             const uint4* x8 = reinterpret_cast<const uint4*>(x + (size_t)b * K);
             const uint4 x0 = x8[blk * 2 + 0];
             const uint4 x1 = x8[blk * 2 + 1];
-            ga[b] += df2_nvfp4_dot16(gv, gsc, x0, x1);
-            ua[b] += df2_nvfp4_dot16(uv, usc, x0, x1);
+            ga[b] += df2_dot8_f32_bf16(gw0, x0) + df2_dot8_f32_bf16(gw1, x1);
+            ua[b] += df2_dot8_f32_bf16(uw0, x0) + df2_dot8_f32_bf16(uw1, x1);
         }
     }
 #pragma unroll
@@ -398,7 +426,7 @@ __global__ void __launch_bounds__(128) k_df2_sf4_gate_up_swiglu8(
     }
 }
 
-// NVFP4 (SF4) down_proj for B=8 rows -> FP32 [8, H]
+// NVFP4 (SF4) down_proj for B=8 rows -> FP32 [8, H] (decodes weights ONCE across all 8 rows!)
 __global__ void __launch_bounds__(128) k_df2_sf4_down8(
     const __nv_bfloat16* __restrict__ act, // [8, INTER]
     const uint8_t* __restrict__ wd_q, const uint8_t* __restrict__ wd_s, float wd_o,
@@ -418,10 +446,13 @@ __global__ void __launch_bounds__(128) k_df2_sf4_down8(
     for (int blk = lane; blk < K16; blk += 32) {
         const uint2 wv = wd[blk];
         const float wsc = hf::fp8_e4m3fn_to_f32(sd[blk]);
+        float fw0[8], fw1[8];
+        df2_decode_nvfp4x8(wv.x, wsc, fw0);
+        df2_decode_nvfp4x8(wv.y, wsc, fw1);
 #pragma unroll
         for (int b = 0; b < 8; ++b) {
             const uint4* x8 = reinterpret_cast<const uint4*>(act + (size_t)b * K);
-            acc[b] += df2_nvfp4_dot16(wv, wsc, x8[blk * 2 + 0], x8[blk * 2 + 1]);
+            acc[b] += df2_dot8_f32_bf16(fw0, x8[blk * 2 + 0]) + df2_dot8_f32_bf16(fw1, x8[blk * 2 + 1]);
         }
     }
 #pragma unroll

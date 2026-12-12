@@ -246,6 +246,8 @@ void Inkling2HttpServer::run() {
 
                 int32_t draft[Inkling2Engine::MAX_VERIFY_K];
                 int n_draft = 0;
+                const bool dec_prof = (std::getenv("NEFON_INK2_DEC_PROF") != nullptr && spec_steps < 5);
+                const auto td0 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (use_spec) {
                     int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - int(gen_ids.size()));
                     if (has_dflash2 && max_d >= 2) {
@@ -268,12 +270,14 @@ void Inkling2HttpServer::run() {
                         n_draft = draft_ngram_tokens(history, max_d, draft + 1);
                     }
                 }
+                const auto td1 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
                 if (n_draft >= 2) {
                     // Speculative parallel verification: [pending_tok, draft[1..n_draft]]
                     draft[0] = pending_tok;
                     const int K = 1 + n_draft;
                     engine_.forward_verify(draft, K, verify_logits.data());
+                    const auto td2 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
                     int accepted_drafts = 0;
                     int32_t bonus_tok = 0;
@@ -293,6 +297,15 @@ void Inkling2HttpServer::run() {
 
                     // Commit 1 (pending_tok) + accepted_drafts into KV & conv state
                     engine_.commit_verify(1 + accepted_drafts);
+                    const auto td3 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    if (dec_prof) {
+                        double d_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                        double v_ms = std::chrono::duration<double, std::milli>(td2 - td1).count();
+                        double c_ms = std::chrono::duration<double, std::milli>(td3 - td2).count();
+                        std::printf("[INK2 DEC_PROF step=%d pos=%d K=%d acc=%d] draft=%.1fms verify=%.1fms commit=%.1fms total=%.1fms\n",
+                                    spec_steps, engine_.seq_len(), K, 1 + accepted_drafts, d_ms, v_ms, c_ms, d_ms + v_ms + c_ms);
+                        std::fflush(stdout);
+                    }
                     spec_steps++;
                     spec_accepted_total += 1 + accepted_drafts;
 
