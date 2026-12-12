@@ -1070,6 +1070,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         }
         lazy_max_triggers_    = guard.lazy_photon_max_triggers;
         lazy_max_tiles_burst_ = guard.lazy_photon_max_tiles_per_burst;
+        if (guard.default_photon_dsa_turn_budget > 0 && std::getenv("HF_PHOTON_DSA_TURN_BUDGET") == nullptr) {
+            std::string tb = std::to_string(guard.default_photon_dsa_turn_budget);
+            setenv("HF_PHOTON_DSA_TURN_BUDGET", tb.c_str(), 1);
+        }
         if (!cfg_.dfly2_draft_k_explicit && cfg_.dfly2_draft_k != guard.default_dfly2_draft_k) {
             std::fprintf(stderr,
                          "[Engine] HIP dispatch guard (%s, %d CUs): defaulting dfly2_draft_k %d -> %d (override with --draft-k)\n",

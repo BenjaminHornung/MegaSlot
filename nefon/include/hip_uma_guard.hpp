@@ -76,6 +76,7 @@ struct DispatchGuard {
     int lazy_photon_max_triggers = 4;
     int lazy_photon_max_tiles_per_burst = 6;
     int default_dfly2_draft_k = 5;
+    int default_photon_dsa_turn_budget = 0; // 0 = engine default (108 tiles)
     bool prefer_fused_exl3_prefill = false; // Keep HF_EXL3_CUBLAS=0 on bandwidth-bound UMA iGPUs
 };
 
@@ -113,6 +114,7 @@ inline DispatchGuard compute_dispatch_guard(const char* gcn_arch, int cu_count, 
             g.lazy_photon_max_triggers = 0;
             g.lazy_photon_max_tiles_per_burst = 2;
             g.default_dfly2_draft_k = 2;
+            g.default_photon_dsa_turn_budget = 48;
         } else if (arch_is_exact(gcn_arch, "gfx1103") || cus <= 12) {
             g.max_prefill_chunk = 512;
             g.visit_flush_stride = 8;
