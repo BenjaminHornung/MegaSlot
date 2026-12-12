@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "server_helpers.hpp"
+#include "think_budget.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
 #endif
@@ -95,6 +96,18 @@ struct CancelScope {
     CancelScope& operator=(const CancelScope&) = delete;
 };
 
+// A thinking budget the client asked for in this request: `thinking_budget` (Qwen/DashScope style) or
+// Anthropic's `thinking.budget_tokens`. 0 = none given.
+static int client_think_budget(const nlohmann::json& body) {
+    const nlohmann::json* v = nullptr;
+    if (body.contains("thinking_budget")) {
+        v = &body["thinking_budget"];
+    } else if (body.contains("thinking") && body["thinking"].is_object() && body["thinking"].contains("budget_tokens")) {
+        v = &body["thinking"]["budget_tokens"];
+    }
+    return (v && v->is_number_integer()) ? std::max(0, v->get<int>()) : 0;
+}
+
 // Server-side thinking budget: once a request has spent `limit` tokens inside <think> without closing it, a
 // closing phrase is forced so the rest of max_tokens goes to the answer / tool call. Without it a long
 // reasoning pass hits max_tokens mid-thought and the client sees finish_reason=length with no tool call.
@@ -105,11 +118,12 @@ struct ThinkBudget {
     int64_t close_id = 0;
     std::vector<int64_t> forced;
 
-    // cfg_budget: >0 fixed token budget, 0 = half of max_tokens, <0 disabled.
-    static ThinkBudget make(bool start_in_think, int cfg_budget, int max_tokens, const Qwen4Tokenizer& tok) {
+    // cfg_budget: server default, >0 fixed token budget, 0 = half of max_tokens, <0 disabled.
+    // client_budget: >0 asked for by the request; see think_limit.
+    static ThinkBudget make(bool start_in_think, int cfg_budget, int client_budget, int max_tokens, const Qwen4Tokenizer& tok) {
         ThinkBudget b;
-        const int limit = compute_think_budget_limit(start_in_think, cfg_budget, max_tokens);
-        if (limit <= 0) return b;
+        const int limit = think_limit(cfg_budget, client_budget, max_tokens);
+        if (limit <= 0 || !start_in_think) return b;
         b.in_think = true;
         b.limit = limit;
         b.close_id = tok.think_close_id();
@@ -123,7 +137,7 @@ struct ThinkBudget {
         if (!in_think) return;
         if (t == close_id) in_think = false; else ++used;
     }
-    bool due() const { return in_think && used >= limit; }
+    bool due() const { return in_think && limit > 0 && used >= limit; }
 
     // `pending` is the last emitted, not yet fed token. Feeds it plus the closing phrase in one pass, emits the
     // phrase, then samples and emits the first token of the answer. Returns false when generation must stop.
@@ -633,6 +647,7 @@ void OpenAiHttpServer::run() {
             max_tokens = body["max_completion_tokens"].get<int>();
         }
         max_tokens = std::clamp(max_tokens, 1, cfg_.cap_max_tokens);
+        int client_think = client_think_budget(body);
         const bool has_explicit_seed = body.contains("seed") && body["seed"].is_number_integer();
         uint64_t seed = has_explicit_seed
             ? static_cast<uint64_t>(body["seed"].get<int64_t>())
@@ -659,6 +674,9 @@ void OpenAiHttpServer::run() {
             copts.reasoning_effort = body["reasoning_effort"].get<std::string>();
         } else if (ctk && ctk->contains("reasoning_effort") && (*ctk)["reasoning_effort"].is_string()) {
             copts.reasoning_effort = (*ctk)["reasoning_effort"].get<std::string>();
+        }
+        if (client_think == 0 && cfg_.think_budget_from_effort) {
+            client_think = effort_think_budget(copts.reasoning_effort, max_tokens);
         }
         if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
             copts.preserve_thinking = body["preserve_thinking"].get<bool>();
@@ -773,7 +791,7 @@ void OpenAiHttpServer::run() {
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
 
-                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -954,7 +972,7 @@ void OpenAiHttpServer::run() {
                     const auto& stop_list = *sp_stops;
 
                     ToolCallStreamParser tc_parser(tdefs, call_prefix, tdefs.is_array() && !tdefs.empty(), max_tools_cap);
-                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
                     Utf8StreamDecoder utf8;
@@ -1281,8 +1299,8 @@ void OpenAiHttpServer::run() {
             max_tokens = body["max_tokens"].get<int>();
         }
         max_tokens = std::clamp(max_tokens, 1, cfg_.cap_max_tokens);
+        const int client_think = client_think_budget(body);
         const std::string req_model = body.value("model", cfg_.model_id);
-        const int anthropic_think_budget = resolve_anthropic_think_budget(body, cfg_.think_budget);
         const bool has_explicit_seed = body.contains("seed") && body["seed"].is_number_integer();
         const uint64_t seed = parse_request_seed(
             body, static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
@@ -1398,7 +1416,7 @@ void OpenAiHttpServer::run() {
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
 
-                auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
+                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -1584,7 +1602,7 @@ void OpenAiHttpServer::run() {
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
 
-                    auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
+                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
                     Utf8StreamDecoder utf8;

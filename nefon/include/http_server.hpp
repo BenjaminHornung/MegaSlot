@@ -38,6 +38,9 @@ struct ServerConfig {
     // >0 fixed budget, 0 = half of the request's max_tokens, <0 off (the default: forcing
     // </think> changes what the model writes, so an operator has to ask for it).
     int think_budget = -1;
+    // Derive a thinking budget from the request's reasoning_effort (see effort_think_budget) when the
+    // request sends no explicit budget. Off by default for the same reason as think_budget.
+    bool think_budget_from_effort = false;
     int photon_threshold = 8192;
 };
 

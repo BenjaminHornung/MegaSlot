@@ -205,6 +205,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.scfg.cap_max_tokens = cap;
         }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
+        else if (a == "--think-budget-from-effort") opt.scfg.think_budget_from_effort = true;
         else if (a == "--no-vision") opt.scfg.vision_enabled = false;
         else if (a == "--vision-max-attachments") {
             int n = std::stoi(next());
@@ -260,7 +261,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--think-budget <tok>] [--session-resume]\n"
+                "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"

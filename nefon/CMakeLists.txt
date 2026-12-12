@@ -197,6 +197,11 @@ if(BUILD_TESTING)
     target_include_directories(test_photon_prefix_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME photon_prefix_layout COMMAND test_photon_prefix_layout)
 
+    # CPU-only: how a client's thinking budget combines with the server default.
+    add_executable(test_think_budget tests/test_think_budget.cpp)
+    target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME think_budget COMMAND test_think_budget)
+
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added
     # the API; checks for a missing feature report SKIP instead of failing.
