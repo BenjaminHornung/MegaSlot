@@ -173,4 +173,20 @@ void SafetensorsLoader::load_ngram_shards_to_host(int16_t* dst_base, size_t dst_
                  double(total_copied) / double(1ULL << 30));
 }
 
+std::vector<SafetensorsLoader::NgramShardLocation> SafetensorsLoader::get_ngram_shard_locations() const {
+    const std::string pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
+    std::vector<NgramShardLocation> out;
+    out.reserve(ModelConfig::PLE_NGRAM_SHARDS);
+    for (int s = 0; s < ModelConfig::PLE_NGRAM_SHARDS; ++s) {
+        std::string key = pfx + std::to_string(s) + ".trellis";
+        const auto& info = get_info(key);
+        NgramShardLocation loc;
+        loc.path        = files_[static_cast<size_t>(info.file_idx)].path;
+        loc.file_offset = info.data_offset;
+        loc.nbytes      = info.nbytes;
+        out.push_back(std::move(loc));
+    }
+    return out;
+}
+
 } // namespace hf

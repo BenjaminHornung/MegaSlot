@@ -1104,7 +1104,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // 2. Host 2 MB HugePages DMA Subsystem (10.07 GiB Engram + 0.95 GiB Embed + optional Prefix Ring/Tier2)
     host_dma_.init(cfg_.device_id, cfg_.max_prefill_chunk, cfg_.strict_hugepages,
-                   cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv, cfg_.prefix_ring_gib);
+                   cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv, cfg_.prefix_ring_gib,
+                   cfg_.mmap_ngram);
     if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes());
     }

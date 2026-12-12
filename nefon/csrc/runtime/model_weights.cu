@@ -222,7 +222,17 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     loader.copy_to_host(ng_pfx + "head_vocab_sizes", szs, sizeof(szs));
     loader.copy_to_host(ng_pfx + "layer_multipliers", mults, sizeof(mults));
     host_dma.set_ngram_metadata(offs, szs, mults);
-    loader.load_ngram_shards_to_host(host_dma.ngram_table_ptr(), host_dma.ngram_table_bytes());
+    if (host_dma.uses_mmap_ngram()) {
+        auto locs = loader.get_ngram_shard_locations();
+        std::vector<HostHugePageDma::NgramMmapShardDesc> descs;
+        descs.reserve(locs.size());
+        for (auto& l : locs) {
+            descs.push_back({std::move(l.path), l.file_offset, l.nbytes});
+        }
+        host_dma.mount_mmap_ngram_shards(descs);
+    } else {
+        loader.load_ngram_shards_to_host(host_dma.ngram_table_ptr(), host_dma.ngram_table_bytes());
+    }
 
     // 2. GPU PLE weights (layers.1.ple)
     const std::string ple_pfx = "model.language_model.layers.1.ple";

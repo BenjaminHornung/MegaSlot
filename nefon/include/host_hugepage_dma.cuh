@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -36,8 +37,17 @@ public:
     static void free_hugepage(HugePageRegion& r);
 
     void init(int device_id, int max_batch_tokens, bool strict_hugepages,
-              bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib = 24);
+              bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib = 24,
+              bool mmap_ngram = false);
     void release();
+
+    struct NgramMmapShardDesc {
+        std::string path;
+        size_t file_offset = 0;
+        size_t nbytes = 0;
+    };
+    void mount_mmap_ngram_shards(const std::vector<NgramMmapShardDesc>& shards);
+    bool uses_mmap_ngram() const { return mmap_ngram_; }
 
     // Populate metadata copied from ngram_embedding.safetensors
     void set_ngram_metadata(const int64_t head_offsets[ModelConfig::PLE_NUM_HEADS],
@@ -107,6 +117,7 @@ public:
     int16_t* ngram_table_ptr() { return static_cast<int16_t*>(ngram_region_.ptr); }
     const int16_t* ngram_table_ptr() const { return static_cast<const int16_t*>(ngram_region_.ptr); }
     size_t ngram_table_bytes() const { return ngram_region_.bytes; }
+    const int16_t* ngram_row_ptr(int64_t row_id) const;
 
     __nv_bfloat16* embed_table_ptr() { return static_cast<__nv_bfloat16*>(embed_region_.ptr); }
     const __nv_bfloat16* embed_table_ptr() const { return static_cast<const __nv_bfloat16*>(embed_region_.ptr); }
@@ -139,6 +150,20 @@ private:
     HugePageRegion embed_region_;
     HugePageRegion prefix_ring_region_;
     HugePageRegion tier2_kv_region_;
+
+    bool mmap_ngram_ = false;
+    struct NgramMmapFile {
+        int fd = -1;
+        void* addr = nullptr;
+        size_t size = 0;
+    };
+    struct NgramShardView {
+        const uint8_t* ptr = nullptr;
+        size_t row_start = 0;
+        size_t row_end = 0;
+    };
+    std::vector<NgramMmapFile> ngram_mmap_files_;
+    std::vector<NgramShardView> ngram_shards_;
 
     // Pinned host staging buffers for low-latency DMA bursts
     __nv_bfloat16* h_embed_stage_ = nullptr;
