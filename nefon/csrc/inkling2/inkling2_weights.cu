@@ -1,4 +1,5 @@
 #include "inkling2_weights.cuh"
+#include "gguf_loader.hpp"
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -136,6 +137,10 @@ void load_message_gate(
 } // namespace
 
 void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, cudaStream_t stream) {
+    if (model_dir.size() >= 5 && model_dir.compare(model_dir.size() - 5, 5, ".gguf") == 0) {
+        load_gguf(model_dir, arena, stream);
+        return;
+    }
     cfg = Inkling2Config::from_json_file(model_dir + "/config.json");
 
     SafetensorsLoader st;
@@ -241,8 +246,9 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
 
         // MoE Experts: detect NVFP4 (has w13_weight_amax) vs MXFP8
         const std::string ep = lp + ".mlp.experts";
-        lw.is_mxfp8 = !st.has_tensor(ep + ".w13_weight_amax");
-        if (!lw.is_mxfp8) {
+        const bool is_mxfp8 = !st.has_tensor(ep + ".w13_weight_amax");
+        lw.expert_format = is_mxfp8 ? ExpertFormat::MXFP8 : ExpertFormat::NVFP4;
+        if (!is_mxfp8) {
             auto& ex = lw.nvfp4_experts;
             ex.w13_weight      = load_u8(st, ep + ".w13_weight", arena, stream);
             ex.w13_scale       = load_u8(st, ep + ".w13_weight_scale", arena, stream);
@@ -276,6 +282,289 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
 
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     std::printf("[Inkling2Weights] Loaded successfully. Arena used: %.2f GiB\n",
+                double(arena.used()) / (1024.0 * 1024.0 * 1024.0));
+}
+
+void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& arena, cudaStream_t stream) {
+    GgufLoader gg;
+    gg.open(gguf_path);
+
+    // Populate Inkling2Config from GGUF KV metadata
+    cfg = Inkling2Config{};
+    cfg.hidden_size                 = int(gg.get_int("inkling2.embedding_length", 2304));
+    cfg.vocab_size                  = int(gg.get_int("inkling2.vocab_size", 201024));
+    cfg.unpadded_vocab_size         = int(gg.get_int("inkling2.vocab_size_unpadded", 200058));
+    cfg.head_dim                    = int(gg.get_int("inkling2.attention.key_length", 128));
+    cfg.sliding_window_size         = int(gg.get_int("inkling2.attention.sliding_window", 1024));
+    cfg.d_rel                       = int(gg.get_int("inkling2.attention.relative_length", 16));
+    cfg.rel_extent                  = int(gg.get_int("inkling2.attention.relative_extent", 1024));
+    cfg.sconv_kernel_size           = int(gg.get_int("inkling2.shortconv.l_cache", 4));
+    cfg.log_scaling_n_floor         = int(gg.get_int("inkling2.attention.log_scale_floor", 8192));
+    cfg.log_scaling_alpha           = float(gg.get_float("inkling2.attention.log_scale_alpha", 0.1));
+    cfg.rms_norm_eps                = float(gg.get_float("inkling2.attention.layer_norm_rms_epsilon", 1e-6));
+    cfg.qk_l2_clip_threshold        = float(gg.get_float("inkling2.attention.qk_clip", 22.627416997969522));
+    cfg.rel_l2_clip_threshold       = float(gg.get_float("inkling2.attention.relative_clip", 8.0));
+    cfg.final_logit_softcapping     = float(gg.get_float("inkling2.final_logit_softcapping", 30.0));
+    cfg.n_layers_per_attn_res_block = int(gg.get_int("inkling2.attn_res.block_size", 6));
+    cfg.n_routed_experts            = int(gg.get_int("inkling2.expert_count", 128));
+    cfg.num_experts_per_tok         = int(gg.get_int("inkling2.expert_used_count", 8));
+    cfg.intermediate_size           = int(gg.get_int("inkling2.expert_feed_forward_length", 1152));
+    cfg.mlp_gate_softcap            = float(gg.get_float("inkling2.activation.situ_beta", 4.0));
+    cfg.mlp_up_softcap              = float(gg.get_float("inkling2.activation.situ_linear_beta", 25.0));
+    cfg.route_scale                 = float(gg.get_float("inkling2.expert_weights_scale", 8.0));
+    cfg.core_start                  = int(gg.get_int("inkling2.loop.core_start", 6));
+    cfg.core_end                    = int(gg.get_int("inkling2.loop.core_end", 18));
+    cfg.num_passes                  = int(gg.get_int("inkling2.num_loops", 3));
+    cfg.gate_rank                   = int(gg.get_int("inkling2.loop.gate_rank", 64));
+
+    // Count physical layers present in GGUF
+    int n_phys = 0;
+    while (gg.has_tensor("blk." + std::to_string(n_phys) + ".attn_q.weight")) ++n_phys;
+    cfg.num_physical_layers = n_phys;
+    cfg.is_local_layer.fill(false);
+    for (int l = 0; l < n_phys; ++l) {
+        cfg.is_local_layer[l] = !gg.has_tensor("blk." + std::to_string(l) + ".attn_q_inp_norm.weight");
+    }
+
+    const int H = cfg.hidden_size;
+    const int H_kv = cfg.num_key_value_heads;
+    const int D = cfg.head_dim;
+    const int E = cfg.n_routed_experts;
+    const int inter = cfg.intermediate_size;
+
+    std::printf("[Inkling2Weights] Loading GGUF (%d physical, %d logical) from %s...\n",
+                cfg.num_physical_layers, cfg.num_logical_layers(), gguf_path.c_str());
+
+    auto gg_copy_bf16 = [&](const std::string& name, size_t max_elems = 0) -> __nv_bfloat16* {
+        const auto& ti = gg.get_tensor(name);
+        size_t ne = 1;
+        for (int64_t d : ti.dims) ne *= size_t(d);
+        if (max_elems > 0 && max_elems < ne) ne = max_elems;
+        auto* d_ptr = arena.alloc_typed<__nv_bfloat16>(ne, name.c_str());
+        const void* src = gg.raw_ptr(name);
+        if (ti.type == uint32_t(GgmlType::BF16)) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, src, ne * 2, cudaMemcpyHostToDevice, stream));
+        } else if (ti.type == uint32_t(GgmlType::F32)) {
+            const auto* fp = static_cast<const float*>(src);
+            std::vector<uint16_t> bf(ne);
+            for (size_t i = 0; i < ne; ++i) bf[i] = f32_to_bf16_bits(fp[i]);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, bf.data(), ne * 2, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else {
+            throw std::runtime_error("Inkling2Weights::load_gguf: unsupported BF16 tensor type for " + name);
+        }
+        return d_ptr;
+    };
+
+    auto gg_copy_f32 = [&](const std::string& name) -> float* {
+        const auto& ti = gg.get_tensor(name);
+        size_t ne = 1;
+        for (int64_t d : ti.dims) ne *= size_t(d);
+        auto* d_ptr = arena.alloc_typed<float>(ne, name.c_str());
+        const void* src = gg.raw_ptr(name);
+        if (ti.type == uint32_t(GgmlType::F32)) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, src, ne * 4, cudaMemcpyHostToDevice, stream));
+        } else if (ti.type == uint32_t(GgmlType::BF16)) {
+            const auto* bp = static_cast<const uint16_t*>(src);
+            std::vector<float> f32(ne);
+            for (size_t i = 0; i < ne; ++i) f32[i] = bf16_bits_to_f32(bp[i]);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, f32.data(), ne * 4, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else {
+            throw std::runtime_error("Inkling2Weights::load_gguf: unsupported F32 tensor type for " + name);
+        }
+        return d_ptr;
+    };
+
+    auto gg_read_f32_host = [&](const std::string& name, std::vector<float>& out) {
+        const auto& ti = gg.get_tensor(name);
+        size_t ne = 1;
+        for (int64_t d : ti.dims) ne *= size_t(d);
+        out.resize(ne);
+        const void* src = gg.raw_ptr(name);
+        if (ti.type == uint32_t(GgmlType::F32)) {
+            std::memcpy(out.data(), src, ne * 4);
+        } else if (ti.type == uint32_t(GgmlType::BF16)) {
+            const auto* bp = static_cast<const uint16_t*>(src);
+            for (size_t i = 0; i < ne; ++i) out[i] = bf16_bits_to_f32(bp[i]);
+        } else {
+            throw std::runtime_error("Inkling2Weights::load_gguf: unsupported host F32 type for " + name);
+        }
+    };
+
+    // Embeddings & output head
+    embed_weight    = gg_copy_bf16("token_embd.weight");
+    embed_norm      = gg_copy_bf16("token_embd_norm.weight");
+    final_res_query = gg_copy_f32("output_res_query.weight");
+    final_norm      = gg_copy_bf16("output_norm.weight");
+    unembed         = gg_copy_bf16("output.weight", size_t(cfg.unpadded_vocab_size) * H);
+
+    // Cross-pass message queries: loop_res_query [2*n_loop, H] + loop_kv_res_query [2*n_loop, H]
+    const int n_loop = cfg.core_end - cfg.core_start;
+    {
+        std::vector<float> q_am, q_kv;
+        gg_read_f32_host("loop_res_query.weight", q_am);
+        gg_read_f32_host("loop_kv_res_query.weight", q_kv);
+        std::vector<float> packed((size_t)n_loop * 4 * H, 0.0f);
+        for (int i = 0; i < n_loop; ++i) {
+            float* dst = packed.data() + (size_t)i * 4 * H;
+            std::memcpy(dst + 0 * H, q_am.data() + ((size_t)i * 2 + 0) * H, (size_t)H * 4);
+            std::memcpy(dst + 1 * H, q_kv.data() + ((size_t)i * 2 + 0) * H, (size_t)H * 4);
+            std::memcpy(dst + 2 * H, q_kv.data() + ((size_t)i * 2 + 1) * H, (size_t)H * 4);
+            std::memcpy(dst + 3 * H, q_am.data() + ((size_t)i * 2 + 1) * H, (size_t)H * 4);
+        }
+        cross_pass_queries = arena.alloc_typed<float>(packed.size(), "cross_pass_queries");
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            cross_pass_queries, packed.data(), packed.size() * 4, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    // Physical layers
+    layers.resize(cfg.num_physical_layers);
+    for (int l = 0; l < cfg.num_physical_layers; ++l) {
+        auto& lw = layers[l];
+        lw.layer_idx    = l;
+        lw.is_global    = !cfg.is_local_layer[l];
+        lw.is_loop_core = (l >= cfg.core_start && l < cfg.core_end);
+        const std::string b = "blk." + std::to_string(l) + ".";
+
+        if (l > 0) lw.attn_res_query = gg_copy_f32(b + "attn_res_query.weight");
+        lw.mlp_res_query = gg_copy_f32(b + "ffn_res_query.weight");
+
+        if (lw.is_global) {
+            lw.q_input_norm = gg_copy_bf16(b + "attn_q_inp_norm.weight");
+            lw.k_input_norm = gg_copy_bf16(b + "attn_k_inp_norm.weight");
+            lw.v_input_norm = gg_copy_bf16(b + "attn_v_inp_norm.weight");
+        } else {
+            lw.attn_norm = gg_copy_bf16(b + "attn_norm.weight");
+        }
+        lw.mlp_norm = gg_copy_bf16(b + "ffn_norm.weight");
+
+        lw.wq           = gg_copy_bf16(b + "attn_q.weight");
+        lw.wk           = gg_copy_bf16(b + "attn_k.weight");
+        lw.wv           = gg_copy_bf16(b + "attn_v.weight");
+        lw.wo           = gg_copy_bf16(b + "attn_output.weight");
+        lw.gate_attn    = gg_copy_bf16(b + "attn_gate.weight");
+        lw.sink_proj    = gg_copy_bf16(b + "attn_sink_proj.weight");
+        lw.wr_du        = gg_copy_bf16(b + "attn_rel.weight");
+        lw.q_l2_scale   = gg_copy_bf16(b + "attn_q_clip.weight");
+        lw.rel_l2_scale = gg_copy_bf16(b + "attn_rel_clip.weight");
+
+        // attn_rel_bias.weight: GGUF stores [rel_extent, d_rel]; transpose to [d_rel, rel_extent] BF16
+        {
+            std::vector<float> rp;
+            gg_read_f32_host(b + "attn_rel_bias.weight", rp);
+            std::vector<uint16_t> tr((size_t)cfg.d_rel * cfg.rel_extent);
+            for (int e = 0; e < cfg.rel_extent; ++e) {
+                for (int r = 0; r < cfg.d_rel; ++r) {
+                    tr[(size_t)r * cfg.rel_extent + e] = f32_to_bf16_bits(rp[(size_t)e * cfg.d_rel + r]);
+                }
+            }
+            lw.rel_proj = arena.alloc_typed<__nv_bfloat16>(tr.size(), "rel_proj");
+            HF_CUDA_CHECK(cudaMemcpyAsync(lw.rel_proj, tr.data(), tr.size() * 2, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+
+        // Short convolutions
+        lw.attn_sconv_weight = gg_copy_f32(b + "attn_post_conv.weight");
+        lw.mlp_sconv_weight  = gg_copy_f32(b + "ffn_post_conv.weight");
+        if (!lw.is_global) {
+            lw.k_sconv_static = gg_copy_f32(b + "attn_k_conv.weight");
+            lw.v_sconv_static = gg_copy_f32(b + "attn_v_conv.weight");
+        } else {
+            // Global GGUF stores [kv_dim, 4] lag 3..0 -> reverse & transpose to [4, kv_dim] lag 0..3
+            const int kv_dim = H_kv * D;
+            std::vector<float> kc, vc;
+            gg_read_f32_host(b + "attn_k_conv.weight", kc);
+            gg_read_f32_host(b + "attn_v_conv.weight", vc);
+            std::vector<float> ks((size_t)4 * kv_dim), vs((size_t)4 * kv_dim);
+            for (int ch = 0; ch < kv_dim; ++ch) {
+                for (int lag = 0; lag < 4; ++lag) {
+                    ks[(size_t)lag * kv_dim + ch] = kc[(size_t)ch * 4 + (3 - lag)];
+                    vs[(size_t)lag * kv_dim + ch] = vc[(size_t)ch * 4 + (3 - lag)];
+                }
+            }
+            lw.k_sconv_static = arena.alloc_typed<float>(ks.size(), "k_sconv_static");
+            lw.v_sconv_static = arena.alloc_typed<float>(vs.size(), "v_sconv_static");
+            HF_CUDA_CHECK(cudaMemcpyAsync(lw.k_sconv_static, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(lw.v_sconv_static, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            lw.k_sconv_proj = gg_copy_bf16(b + "attn_k_conv_proj.weight");
+            lw.v_sconv_proj = gg_copy_bf16(b + "attn_v_conv_proj.weight");
+        }
+
+        // Cross-loop controllers
+        if (lw.is_loop_core) {
+            auto load_ctrl = [&](const std::string& tag, MessageGateWeights& dst) {
+                dst.down_weight   = gg_copy_bf16(b + "loop_" + tag + "_down.weight");
+                dst.forget_weight = gg_copy_f32(b + "loop_" + tag + "_forget.weight");
+                dst.gain_weight   = gg_copy_f32(b + "loop_" + tag + "_gain.weight");
+            };
+            load_ctrl("attn", lw.ctrl_q);
+            load_ctrl("k",    lw.ctrl_k);
+            load_ctrl("v",    lw.ctrl_v);
+            load_ctrl("mlp",  lw.ctrl_mlp);
+        }
+
+        // MoE router
+        lw.router_weight = gg_copy_f32(b + "ffn_gate_inp.weight");
+        lw.router_bias   = gg_copy_f32(b + "exp_probs_b.bias");
+
+        // MoE experts: GGML_TYPE_NVFP4 (40) or GGML_TYPE_BF16 (30)
+        const auto& w13_ti = gg.get_tensor(b + "ffn_gate_up_exps.weight");
+        if (w13_ti.type == uint32_t(GgmlType::NVFP4)) {
+            lw.expert_format = ExpertFormat::NVFP4;
+            auto& ex = lw.nvfp4_experts;
+
+            auto repack_3d_nvfp4 = [&](const std::string& wname, int rows_per_exp, int cols,
+                                       const uint8_t*& d_w_out, const uint8_t*& d_s_out) {
+                const uint8_t* src = static_cast<const uint8_t*>(gg.raw_ptr(wname));
+                const size_t total_rows = (size_t)E * rows_per_exp;
+                const size_t src_row_bytes = (size_t)(cols / 64) * 36;
+                const size_t dst_w_row = (size_t)(cols / 2);
+                const size_t dst_s_row = (size_t)(cols / 16);
+
+                std::vector<uint8_t> h_w(total_rows * dst_w_row);
+                std::vector<uint8_t> h_s(total_rows * dst_s_row);
+#pragma omp parallel for schedule(static)
+                for (size_t r = 0; r < total_rows; ++r) {
+                    repack_gguf_nvfp4_row(
+                        src + r * src_row_bytes,
+                        h_w.data() + r * dst_w_row,
+                        h_s.data() + r * dst_s_row,
+                        cols);
+                }
+                auto* dw = arena.alloc_typed<uint8_t>(h_w.size(), (wname + ".w").c_str());
+                auto* ds = arena.alloc_typed<uint8_t>(h_s.size(), (wname + ".s").c_str());
+                HF_CUDA_CHECK(cudaMemcpyAsync(dw, h_w.data(), h_w.size(), cudaMemcpyHostToDevice, stream));
+                HF_CUDA_CHECK(cudaMemcpyAsync(ds, h_s.data(), h_s.size(), cudaMemcpyHostToDevice, stream));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                d_w_out = dw;
+                d_s_out = ds;
+            };
+
+            repack_3d_nvfp4(b + "ffn_gate_up_exps.weight", 2 * inter, H, ex.w13_weight, ex.w13_scale);
+            ex.w13_amax            = gg_copy_f32(b + "ffn_gate_up_exps.scale");
+            ex.w13_outer_denom     = 1.0f;
+            ex.w13_amax_per_expert = true;
+
+            repack_3d_nvfp4(b + "ffn_down_exps.weight", H, inter, ex.w2_weight, ex.w2_scale);
+            ex.w2_amax            = gg_copy_f32(b + "ffn_down_exps.scale");
+            ex.w2_outer_denom     = 1.0f;
+            ex.w2_amax_per_expert = true;
+        } else if (w13_ti.type == uint32_t(GgmlType::BF16)) {
+            lw.expert_format = ExpertFormat::BF16;
+            lw.bf16_experts.w13_weight = gg_copy_bf16(b + "ffn_gate_up_exps.weight");
+            lw.bf16_experts.w2_weight  = gg_copy_bf16(b + "ffn_down_exps.weight");
+        } else {
+            throw std::runtime_error("Inkling2Weights::load_gguf: unsupported expert GGML type " +
+                                     std::to_string(w13_ti.type) + " at layer " + std::to_string(l));
+        }
+    }
+
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::printf("[Inkling2Weights] GGUF loaded successfully. Arena used: %.2f GiB\n",
                 double(arena.used()) / (1024.0 * 1024.0 * 1024.0));
 }
 

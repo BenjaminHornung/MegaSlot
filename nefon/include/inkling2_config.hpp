@@ -17,9 +17,12 @@ enum class ModelArch : uint8_t {
     Inkling2_Loop = 1,
 };
 
-// Detect model architecture from <model_dir>/config.json (defaults to Qwen4_35B_A3B if absent).
-inline ModelArch detect_model_arch(const std::string& model_dir) {
-    std::ifstream f(model_dir + "/config.json");
+// Detect model architecture from <model_dir>/config.json or a .gguf file path.
+inline ModelArch detect_model_arch(const std::string& model_path) {
+    if (model_path.size() >= 5 && model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
+        return ModelArch::Inkling2_Loop;
+    }
+    std::ifstream f(model_path + "/config.json");
     if (!f.is_open()) return ModelArch::Qwen4_35B_A3B;
     try {
         nlohmann::json j;

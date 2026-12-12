@@ -77,6 +77,7 @@ set(NEFON_GPU_SOURCES
 set(NEFON_HOST_SOURCES
     csrc/runtime/safetensors_loader.cpp
     csrc/runtime/prefix_disk_spill.cpp
+    csrc/runtime/gguf_loader.cpp
     csrc/tokenizer/qwen4_tokenizer.cpp
     csrc/tokenizer/qwen4_chat_encoder.cpp
       csrc/multimodal/video_ingest.cpp

@@ -310,6 +310,109 @@ __global__ void moe_mxfp8_w2_reduce_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// BF16 w13 + fused Softcapped SwiGLU (for GGUF layers 20..23)
+// ---------------------------------------------------------------------------
+__global__ void moe_bf16_w13_swiglu_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int32_t* __restrict__ top_k_idx,
+    const __nv_bfloat16* __restrict__ w13_weight,
+    __nv_bfloat16* __restrict__ inter_buf,
+    int hidden_size,
+    int inter_size,
+    int top_k,
+    float gate_cap,
+    float inv_gate_cap,
+    float up_cap,
+    float inv_up_cap)
+{
+    extern __shared__ float s_x[];
+    const int t = blockIdx.z;
+    const int k_slot = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+
+    const __nv_bfloat16* x_row = x + (size_t)t * hidden_size;
+    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {
+        s_x[i] = bf16_to_f32(x_row[i]);
+    }
+    __syncthreads();
+
+    if (row >= inter_size) return;
+
+    const int e = top_k_idx[(size_t)t * top_k + k_slot];
+    const size_t expert_off = (size_t)e * (2 * inter_size) * hidden_size;
+    const __nv_bfloat162* wg_row = reinterpret_cast<const __nv_bfloat162*>(w13_weight + expert_off + (size_t)row * hidden_size);
+    const __nv_bfloat162* wu_row = reinterpret_cast<const __nv_bfloat162*>(w13_weight + expert_off + (size_t)(inter_size + row) * hidden_size);
+    const int k_pairs = hidden_size >> 1;
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+    for (int p = lane; p < k_pairs; p += 32) {
+        const float x0 = s_x[p * 2 + 0];
+        const float x1 = s_x[p * 2 + 1];
+        const __nv_bfloat162 gv = wg_row[p];
+        const __nv_bfloat162 uv = wu_row[p];
+        g_acc += bf16_to_f32(gv.x) * x0 + bf16_to_f32(gv.y) * x1;
+        u_acc += bf16_to_f32(uv.x) * x0 + bf16_to_f32(uv.y) * x1;
+    }
+
+    g_acc = warp_sum(g_acc);
+    u_acc = warp_sum(u_acc);
+
+    if (lane == 0) {
+        const float act = softcapped_swiglu(g_acc, u_acc, gate_cap, inv_gate_cap, up_cap, inv_up_cap);
+        inter_buf[((size_t)t * top_k + k_slot) * inter_size + row] = f32_to_bf16(act);
+    }
+}
+
+__global__ void moe_bf16_w2_reduce_kernel(
+    const __nv_bfloat16* __restrict__ inter_buf,
+    const int32_t* __restrict__ top_k_idx,
+    const float* __restrict__ top_k_w,
+    const __nv_bfloat16* __restrict__ w2_weight,
+    __nv_bfloat16* __restrict__ out,
+    int hidden_size,
+    int inter_size,
+    int top_k)
+{
+    extern __shared__ float s_inter[];
+    const int t = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    const int k_pairs = inter_size >> 1;
+
+    float total_acc = 0.0f;
+    for (int k_slot = 0; k_slot < top_k; ++k_slot) {
+        const __nv_bfloat16* in_row = inter_buf + ((size_t)t * top_k + k_slot) * inter_size;
+        for (int i = threadIdx.x; i < inter_size; i += blockDim.x) {
+            s_inter[i] = bf16_to_f32(in_row[i]);
+        }
+        __syncthreads();
+
+        if (row < hidden_size) {
+            const int e = top_k_idx[(size_t)t * top_k + k_slot];
+            const float rw = top_k_w[(size_t)t * top_k + k_slot];
+            const __nv_bfloat162* w_row = reinterpret_cast<const __nv_bfloat162*>(
+                w2_weight + ((size_t)e * hidden_size + row) * inter_size);
+
+            float dot = 0.0f;
+            for (int p = lane; p < k_pairs; p += 32) {
+                const __nv_bfloat162 wv = w_row[p];
+                dot += bf16_to_f32(wv.x) * s_inter[p * 2 + 0] + bf16_to_f32(wv.y) * s_inter[p * 2 + 1];
+            }
+            total_acc += rw * warp_sum(dot);
+        }
+        __syncthreads();
+    }
+
+    if (row < hidden_size && lane == 0) {
+        out[(size_t)t * hidden_size + row] = f32_to_bf16(total_acc);
+    }
+}
+
 } // namespace
 
 void launch_moe_nvfp4_bf16(
@@ -369,6 +472,34 @@ void launch_moe_mxfp8_bf16(
     dim3 g2((hidden_size + 3) / 4, num_tokens);
     moe_mxfp8_w2_reduce_kernel<<<g2, 128, (size_t)inter_size * sizeof(float), stream>>>(
         inter_buf, top_k_idx, top_k_w, experts.w2_weight, experts.w2_scale,
+        out, hidden_size, inter_size, top_k);
+}
+
+void launch_moe_bf16(
+    const __nv_bfloat16* x,
+    const int32_t* top_k_idx,
+    const float* top_k_w,
+    const Bf16ExpertsView& experts,
+    __nv_bfloat16* inter_buf,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    int inter_size,
+    int top_k,
+    float gate_softcap,
+    float up_softcap,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    dim3 g13((inter_size + 3) / 4, top_k, num_tokens);
+    moe_bf16_w13_swiglu_kernel<<<g13, 128, (size_t)hidden_size * sizeof(float), stream>>>(
+        x, top_k_idx, experts.w13_weight, inter_buf,
+        hidden_size, inter_size, top_k,
+        gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
+
+    dim3 g2((hidden_size + 3) / 4, num_tokens);
+    moe_bf16_w2_reduce_kernel<<<g2, 128, (size_t)inter_size * sizeof(float), stream>>>(
+        inter_buf, top_k_idx, top_k_w, experts.w2_weight,
         out, hidden_size, inter_size, top_k);
 }
 

@@ -389,15 +389,21 @@ void Inkling2Engine::run_layer(
         d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
         num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
 
-    if (!lw.is_mxfp8) {
+    if (lw.expert_format == ExpertFormat::NVFP4) {
         launch_moe_nvfp4_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.nvfp4_experts,
             d_moe_inter_, d_sconv_bf16_,
             num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_);
-    } else {
+    } else if (lw.expert_format == ExpertFormat::MXFP8) {
         launch_moe_mxfp8_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.mxfp8_experts,
+            d_moe_inter_, d_sconv_bf16_,
+            num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
+            cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_);
+    } else {
+        launch_moe_bf16(
+            d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.bf16_experts,
             d_moe_inter_, d_sconv_bf16_,
             num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_);

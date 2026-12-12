@@ -17,11 +17,17 @@ struct MessageGateWeights {
     float* gain_weight         = nullptr; // [H, gate_rank] FP32
 };
 
+enum class ExpertFormat : uint8_t {
+    NVFP4 = 0,
+    MXFP8 = 1,
+    BF16  = 2,
+};
+
 struct PhysicalLayerWeights {
     int layer_idx = 0;
     bool is_global = false;
     bool is_loop_core = false;
-    bool is_mxfp8 = false; // layers 20..23
+    ExpertFormat expert_format = ExpertFormat::NVFP4;
 
     // Block attention residual queries (FP32)
     // Sliding: [1, H], Global: [3, H] (layer 0 has null attn_query)
@@ -65,9 +71,10 @@ struct PhysicalLayerWeights {
     float* router_weight = nullptr; // [E, H]
     float* router_bias   = nullptr; // [E]
 
-    // Sparse MoE experts (NVFP4 for layers 0..19, MXFP8 for layers 20..23)
+    // Sparse MoE experts (NVFP4, MXFP8, or BF16)
     Nvfp4ExpertsView nvfp4_experts{};
     Mxfp8ExpertsView mxfp8_experts{};
+    Bf16ExpertsView  bf16_experts{};
 };
 
 struct Inkling2Weights {
@@ -85,8 +92,9 @@ struct Inkling2Weights {
 
     std::vector<PhysicalLayerWeights> layers; // size = num_hidden_layers (24)
 
-    // Load all text LLM weights from `model_dir` into `arena`.
-    void load(const std::string& model_dir, StaticGpuArena& arena, cudaStream_t stream = nullptr);
+    // Load all text LLM weights from a safetensors directory OR a .gguf file into `arena`.
+    void load(const std::string& model_path, StaticGpuArena& arena, cudaStream_t stream = nullptr);
+    void load_gguf(const std::string& gguf_path, StaticGpuArena& arena, cudaStream_t stream = nullptr);
 };
 
 } // namespace inkling2

@@ -31,6 +31,12 @@ struct Mxfp8ExpertsView {
     const uint8_t* w2_scale;            // [E, H/32, inter/32] UE8M0
 };
 
+// BF16 MoE layer descriptors (e.g. GGUF layers 20..23).
+struct Bf16ExpertsView {
+    const __nv_bfloat16* w13_weight;    // [E, 2*inter, H] BF16
+    const __nv_bfloat16* w2_weight;     // [E, H, inter] BF16
+};
+
 // Execute full Sparse MoE forward (w13 + softcapped SwiGLU -> inter_buf -> w2 weighted sum):
 //   x:           [T, H] BF16
 //   top_k_idx:   [T, top_k] int32
@@ -57,6 +63,21 @@ void launch_moe_mxfp8_bf16(
     const int32_t* top_k_idx,
     const float* top_k_w,
     const Mxfp8ExpertsView& experts,
+    __nv_bfloat16* inter_buf,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    int inter_size,
+    int top_k,
+    float gate_softcap,
+    float up_softcap,
+    cudaStream_t stream);
+
+void launch_moe_bf16(
+    const __nv_bfloat16* x,
+    const int32_t* top_k_idx,
+    const float* top_k_w,
+    const Bf16ExpertsView& experts,
     __nv_bfloat16* inter_buf,
     __nv_bfloat16* out,
     int num_tokens,

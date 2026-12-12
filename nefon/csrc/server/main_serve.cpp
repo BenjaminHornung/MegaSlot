@@ -51,8 +51,13 @@ int main(int argc, char** argv) {
 
     try {
         if (detect_model_arch(opt.model_dir) == ModelArch::Inkling2_Loop) {
+            std::string tok_dir = opt.model_dir;
+            if (tok_dir.size() >= 5 && tok_dir.compare(tok_dir.size() - 5, 5, ".gguf") == 0) {
+                auto slash = tok_dir.find_last_of('/');
+                tok_dir = (slash == std::string::npos) ? "." : tok_dir.substr(0, slash);
+            }
             inkling2::Inkling2Tokenizer tok;
-            tok.load(opt.model_dir);
+            tok.load(tok_dir);
 
             inkling2::Inkling2Engine engine;
             inkling2::Inkling2EngineOptions iopt;
