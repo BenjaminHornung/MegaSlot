@@ -242,6 +242,8 @@ ParsedInkling2Response parse_inkling2_response(std::string_view raw_text) {
     if (raw_text.find(kThink) == std::string_view::npos &&
         raw_text.find(kText) == std::string_view::npos &&
         raw_text.find(kTool) == std::string_view::npos) {
+        size_t end_m = raw_text.find(kEndMsg);
+        if (end_m != std::string_view::npos) raw_text = raw_text.substr(0, end_m);
         res.content = std::string(raw_text);
         return res;
     }

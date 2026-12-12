@@ -190,14 +190,20 @@ void Inkling2HttpServer::run() {
 
         const auto messages = body.contains("messages") ? body["messages"] : nlohmann::json::array();
         const auto tools    = body.contains("tools") ? body["tools"] : nlohmann::json();
-        const std::string effort = body.value("reasoning_effort", "high");
+        const bool disable_thinking =
+            body.contains("enable_thinking") && body["enable_thinking"].is_boolean() &&
+            !body["enable_thinking"].get<bool>();
+        std::string effort = body.value("reasoning_effort", disable_thinking ? "none" : "high");
         const float temperature = body.value("temperature", 0.0f);
         const float top_p = body.value("top_p", 0.95f);
         const int top_k = body.value("top_k", 40);
         const int max_tokens = std::min(body.value("max_tokens", cfg_.default_max_tokens), cfg_.cap_max_tokens);
         const bool stream = body.value("stream", false);
 
-        const std::string prompt = format_inkling2_chat_prompt(messages, tools, effort);
+        std::string prompt = format_inkling2_chat_prompt(messages, tools, effort);
+        if (disable_thinking) {
+            prompt += "<|message_model|><|content_text|>";
+        }
         const std::vector<int32_t> prompt_ids = tok_.encode(prompt, true);
 
         const uint64_t rid = ++req_count_;
@@ -326,6 +332,7 @@ void Inkling2HttpServer::run() {
             if (!parsed.reasoning_content.empty()) msg["reasoning_content"] = parsed.reasoning_content;
             if (!parsed.tool_calls.empty()) msg["tool_calls"] = parsed.tool_calls;
 
+            const double prefill_tps = (prefill_ms > 0.0) ? (1000.0 * double(prompt_ids.size()) / prefill_ms) : 0.0;
             nlohmann::json resp = {
                 {"id", req_id},
                 {"object", "chat.completion"},
@@ -339,6 +346,15 @@ void Inkling2HttpServer::run() {
                     {"prompt_tokens", prompt_ids.size()},
                     {"completion_tokens", gen_ids.size()},
                     {"total_tokens", prompt_ids.size() + gen_ids.size()}
+                }},
+                {"timings", {
+                    {"prompt_ms", prefill_ms},
+                    {"prompt_per_second", prefill_tps},
+                    {"predicted_ms", decode_ms},
+                    {"predicted_per_second", dec_tps},
+                    {"spec_steps", spec_steps},
+                    {"m1_steps", 0},
+                    {"avg_accepted", avg_acc}
                 }}
             };
             res.set_content(resp.dump(), "application/json");
