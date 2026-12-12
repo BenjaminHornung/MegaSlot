@@ -54,8 +54,10 @@ int main(int argc, char** argv) {
 
     try {
         if (detect_model_arch(opt.model_dir) == ModelArch::Inkling2_Loop) {
-            std::string tok_dir = opt.model_dir;
-            if (tok_dir.size() >= 5 && tok_dir.compare(tok_dir.size() - 5, 5, ".gguf") == 0) {
+            const std::string resolved_model = resolve_inkling2_model_path(opt.model_dir);
+            std::string tok_dir = resolved_model;
+            const bool is_gguf = (tok_dir.size() >= 5 && tok_dir.compare(tok_dir.size() - 5, 5, ".gguf") == 0);
+            if (is_gguf) {
                 auto slash = tok_dir.find_last_of('/');
                 tok_dir = (slash == std::string::npos) ? "." : tok_dir.substr(0, slash);
             }
@@ -68,10 +70,38 @@ int main(int argc, char** argv) {
             if (opt.scfg.max_context_override > 0) {
                 iopt.max_seq_len = opt.scfg.max_context_override;
             }
-            if (opt.ecfg.vram_arena_mib > 0) {
-                iopt.vram_budget_bytes = opt.ecfg.vram_arena_mib << 20;
+            if (opt.prefill_chunk > 0) {
+                iopt.max_chunk_tokens = opt.prefill_chunk;
             }
-            engine.init(opt.model_dir, iopt);
+            if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
+                iopt.vram_budget_bytes = opt.ecfg.vram_arena_mib << 20;
+            } else {
+                // Auto-size static arena tightly so unified RAM is returned to the laptop OS.
+                std::error_code ec;
+                size_t weights_est = 18ULL << 30;
+                if (is_gguf) {
+                    const uintmax_t fsz = std::filesystem::file_size(resolved_model, ec);
+                    if (!ec && fsz > 0) {
+                        weights_est = std::max<size_t>(size_t(fsz * 82 / 100), 1ULL << 30);
+                    }
+                }
+                const bool bf16_kv = (std::getenv("NEFON_INK2_BF16_KV") != nullptr &&
+                                      std::getenv("NEFON_INK2_BF16_KV")[0] == '1');
+                const size_t kv_est = size_t(iopt.max_seq_len) * (bf16_kv ? (18ULL * 1024) : (18ULL * 544));
+                const size_t scratch_est = 2100ULL << 20; // chunk scratch + SWA-512 rings + conv states + 2 snaps
+                size_t drafter_est = 0;
+                if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&
+                    std::filesystem::exists(tok_dir + "/dflash2.safetensors", ec)) {
+                    drafter_est = 640ULL << 20;
+                } else if (std::getenv("NEFON_NO_DSPARK") == nullptr &&
+                           std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec)) {
+                    drafter_est = 1280ULL << 20;
+                }
+                const size_t headroom = 384ULL << 20;
+                const size_t total = weights_est + kv_est + scratch_est + drafter_est + headroom;
+                iopt.vram_budget_bytes = (total + ((256ULL << 20) - 1)) & ~((256ULL << 20) - 1);
+            }
+            engine.init(resolved_model, iopt);
 
             inkling2::DSparkDrafter dspark;
             inkling2::DFlash2Drafter dflash2;

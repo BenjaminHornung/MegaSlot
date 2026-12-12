@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -17,12 +18,48 @@ enum class ModelArch : uint8_t {
     Inkling2_Loop = 1,
 };
 
-// Detect model architecture from <model_dir>/config.json or a .gguf file path.
-inline ModelArch detect_model_arch(const std::string& model_path) {
+// If `model_path` is a directory containing an Inkling-2 GGUF checkpoint (ignoring dspark-* drafter GGUFs),
+// return the path to that GGUF file; otherwise return `model_path` unchanged.
+inline std::string resolve_inkling2_model_path(const std::string& model_path) {
     if (model_path.size() >= 5 && model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
+        return model_path;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(model_path, ec)) return model_path;
+    if (std::filesystem::exists(model_path + "/config.json", ec)) {
+        std::ifstream f(model_path + "/config.json");
+        if (f.is_open()) {
+            try {
+                nlohmann::json j;
+                f >> j;
+                const std::string mt = j.value("model_type", "");
+                if (mt == "inkling2_loop" || mt == "inkling2_loop_text") return model_path;
+            } catch (...) {}
+        }
+    }
+    std::string best_gguf;
+    uintmax_t best_size = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(model_path, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string fname = entry.path().filename().string();
+        if (fname.size() < 5 || fname.compare(fname.size() - 5, 5, ".gguf") != 0) continue;
+        if (fname.rfind("dspark", 0) == 0 || fname.rfind("DSpark", 0) == 0) continue;
+        const uintmax_t sz = entry.file_size(ec);
+        if (sz > best_size) {
+            best_size = sz;
+            best_gguf = entry.path().string();
+        }
+    }
+    return best_gguf.empty() ? model_path : best_gguf;
+}
+
+// Detect model architecture from <model_dir>/config.json or a .gguf file path (or directory with a .gguf).
+inline ModelArch detect_model_arch(const std::string& model_path) {
+    const std::string resolved = resolve_inkling2_model_path(model_path);
+    if (resolved.size() >= 5 && resolved.compare(resolved.size() - 5, 5, ".gguf") == 0) {
         return ModelArch::Inkling2_Loop;
     }
-    std::ifstream f(model_path + "/config.json");
+    std::ifstream f(resolved + "/config.json");
     if (!f.is_open()) return ModelArch::Qwen4_35B_A3B;
     try {
         nlohmann::json j;
