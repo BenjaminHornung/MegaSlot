@@ -1,3 +1,6 @@
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
+
 #include "inkling2_chat.hpp"
 #include <algorithm>
 #include <cmath>
@@ -289,7 +292,18 @@ ParsedInkling2Response parse_inkling2_response(std::string_view raw_text) {
     return res;
 }
 
+Inkling2Tokenizer::~Inkling2Tokenizer() {
+    if (regex_) {
+        pcre2_code_free(regex_);
+        regex_ = nullptr;
+    }
+}
+
 void Inkling2Tokenizer::load(const std::string& model_dir) {
+    if (regex_) {
+        pcre2_code_free(regex_);
+        regex_ = nullptr;
+    }
     const std::string tj_path = model_dir + "/tokenizer.json";
     std::ifstream f(tj_path);
     if (!f.is_open()) {
@@ -297,6 +311,36 @@ void Inkling2Tokenizer::load(const std::string& model_dir) {
     }
     nlohmann::json root;
     f >> root;
+
+    // Extract PCRE2 pre-tokenizer regex from tokenizer.json (default: o200k_base pattern)
+    std::string pat =
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        "|\\p{N}{1,3}"
+        "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*"
+        "|\\s*[\\r\\n]+"
+        "|\\s+(?!\\S)"
+        "|\\s+";
+    if (root.contains("pre_tokenizer") && root["pre_tokenizer"].is_object()) {
+        const auto& pt = root["pre_tokenizer"];
+        if (pt.contains("pretokenizers") && pt["pretokenizers"].is_array()) {
+            for (const auto& sub : pt["pretokenizers"]) {
+                if (sub.value("type", "") == "Split" && sub.contains("pattern") &&
+                    sub["pattern"].is_object() && sub["pattern"].contains("Regex")) {
+                    pat = sub["pattern"]["Regex"].get<std::string>();
+                    break;
+                }
+            }
+        }
+    }
+    int errcode = 0;
+    PCRE2_SIZE erroff = 0;
+    regex_ = pcre2_compile(
+        reinterpret_cast<PCRE2_SPTR>(pat.data()), pat.size(),
+        PCRE2_UTF | PCRE2_UCP, &errcode, &erroff, nullptr);
+    if (regex_) {
+        pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE);
+    }
 
     std::string byte_to_utf8[256];
     std::unordered_map<std::string, uint8_t> utf8_to_byte;
@@ -428,7 +472,39 @@ std::vector<int32_t> Inkling2Tokenizer::encode(std::string_view text, bool allow
     auto flush_seg = [&](size_t end) {
         if (end <= seg_start) return;
         std::string_view seg = text.substr(seg_start, end - seg_start);
-        // Split on whitespace boundaries so BPE stays fast on long prompts
+        if (regex_) {
+            pcre2_match_data* md = pcre2_match_data_create_from_pattern(regex_, nullptr);
+            PCRE2_SIZE offset = 0;
+            while (offset < seg.size()) {
+                int rc = pcre2_match(
+                    regex_,
+                    reinterpret_cast<PCRE2_SPTR>(seg.data()),
+                    seg.size(),
+                    offset,
+                    0,
+                    md,
+                    nullptr);
+                if (rc <= 0) {
+                    bpe_encode_bytes(seg.substr(offset, 1), out);
+                    offset += 1;
+                    continue;
+                }
+                PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
+                PCRE2_SIZE s = ov[0], e = ov[1];
+                if (s > offset) {
+                    bpe_encode_bytes(seg.substr(offset, s - offset), out);
+                }
+                if (e > s) {
+                    bpe_encode_bytes(seg.substr(s, e - s), out);
+                    offset = e;
+                } else {
+                    offset = s + 1;
+                }
+            }
+            pcre2_match_data_free(md);
+            return;
+        }
+        // Fallback: split on whitespace boundaries
         size_t i = 0;
         while (i < seg.size()) {
             size_t j = i + 1;

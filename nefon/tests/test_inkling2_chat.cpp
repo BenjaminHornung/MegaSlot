@@ -18,7 +18,7 @@ void check(bool cond, const char* msg) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace hf::inkling2;
 
     // 1. Standard system + user prompt with reasoning_effort = "high" (0.9)
@@ -80,6 +80,21 @@ int main() {
         check(parsed.tool_calls.size() == 1 &&
               parsed.tool_calls[0]["function"]["name"] == "get_weather",
               "Parsed tool_calls JSON");
+    }
+
+    // 4. Optional real tokenizer.json round-trip check when dir is passed
+    if (argc > 1) {
+        Inkling2Tokenizer tok;
+        tok.load(argv[1]);
+        check(tok.vocab_size() == 200058, "Real tokenizer.json vocab_size == 200058");
+        check(tok.eos_token_id() == 200006, "Real tokenizer.json eos_token_id == 200006");
+        std::string sample =
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+            "<|message_user|><|content_text|>Explain in one sentence why the sky's blue in 2026.<|end_message|>";
+        auto ids = tok.encode(sample, true);
+        std::string decoded = tok.decode(ids, false);
+        check(decoded == sample, "Real tokenizer.json encode -> decode round-trips bit-exact");
+        std::printf("[INFO] Encoded %zu bytes -> %zu tokens\n", sample.size(), ids.size());
     }
 
     return g_fail ? 1 : 0;

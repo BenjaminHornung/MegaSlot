@@ -8,6 +8,9 @@
 #include <utility>
 #include <vector>
 
+struct pcre2_real_code_8;
+typedef struct pcre2_real_code_8 pcre2_code_8;
+
 namespace hf {
 namespace inkling2 {
 
@@ -32,6 +35,10 @@ ParsedInkling2Response parse_inkling2_response(std::string_view raw_text);
 class Inkling2Tokenizer {
 public:
     Inkling2Tokenizer() = default;
+    ~Inkling2Tokenizer();
+
+    Inkling2Tokenizer(const Inkling2Tokenizer&) = delete;
+    Inkling2Tokenizer& operator=(const Inkling2Tokenizer&) = delete;
 
     void load(const std::string& model_dir);
 
@@ -51,6 +58,7 @@ private:
     std::unordered_map<std::string, int32_t> piece_to_id_;
     std::unordered_map<std::string, int32_t> merge_ranks_; // "pieceA\0pieceB" -> rank
     std::vector<std::pair<std::string, int32_t>> specials_; // sorted longest-first
+    pcre2_code_8* regex_ = nullptr;
     bool byte_level_ = true;
 
     int32_t eos_id_ = 200006; // <|content_model_end_sampling|>
