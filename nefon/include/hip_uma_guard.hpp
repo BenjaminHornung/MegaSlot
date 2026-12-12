@@ -104,11 +104,13 @@ inline DispatchGuard compute_dispatch_guard(const char* gcn_arch, int cu_count, 
         } else if (arch_is_exact(gcn_arch, "gfx1150")) {
             // Strix Point 880M/890M (12-16 CUs): 1024-tok chunks double MoE expert reuse
             // (~32 tok/expert, saturating both 16-tok WMMA tiles) while staying well under MES timeout.
-            // Cap synchronous decode-time LazyPHOTON bursts (2 x 2 tiles = 256 tok instead of 4 x 6 = 1536 tok)
-            // and default DFly2 draft_k=2 (M=3 verify instead of M=6 -> ~2x fewer MoE experts per verify step).
+            // Disable synchronous mid-decode LazyPHOTON bursts by default (even a 2-tile 96-tok burst
+            // streams all 15.36 GiB of 256-expert MoE weights ~700 ms on LPDDR5X; Stage 3b prefill probe
+            // already covers needle tiles, and users can re-enable via --photon-lazy-bursts <N>).
+            // Default DFly2 draft_k=2 (M=3 verify instead of M=6 -> ~2x fewer MoE experts per verify step).
             g.max_prefill_chunk = 1024;
             g.visit_flush_stride = 12;
-            g.lazy_photon_max_triggers = 2;
+            g.lazy_photon_max_triggers = 0;
             g.lazy_photon_max_tiles_per_burst = 2;
             g.default_dfly2_draft_k = 2;
         } else if (arch_is_exact(gcn_arch, "gfx1103") || cus <= 12) {
