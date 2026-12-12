@@ -256,15 +256,18 @@ public:
         int32_t tok_end_msg,
         int32_t tok_model,
         bool start_in_text,
-        Callbacks cb)
+        Callbacks cb,
+        bool start_in_tool = false,
+        std::string initial_tool_prefix = {})
         : tok_(tok),
           tok_think_(tok_think),
           tok_text_(tok_text),
           tok_tool_(tok_tool),
           tok_end_msg_(tok_end_msg),
           tok_model_(tok_model),
-          mode_(start_in_text ? Mode::Text : Mode::None),
-          cb_(std::move(cb)) {}
+          mode_(start_in_tool ? Mode::ToolCall : (start_in_text ? Mode::Text : Mode::None)),
+          cb_(std::move(cb)),
+          tool_buf_(std::move(initial_tool_prefix)) {}
 
     bool feed(int32_t tok_id) {
         if (tok_id == tok_think_) {
@@ -472,6 +475,65 @@ void convert_anthropic_request(
         }
     }
     effort = body.value("reasoning_effort", disable_thinking ? "none" : "high");
+}
+
+struct Inkling2ToolChoice {
+    enum class Kind { Auto, None, Required, Named };
+    Kind kind = Kind::Auto;
+    std::string name;
+};
+
+Inkling2ToolChoice parse_inkling2_tool_choice(const nlohmann::json& body, bool is_anthropic) {
+    Inkling2ToolChoice tc;
+    if (!body.contains("tool_choice") || body["tool_choice"].is_null()) return tc;
+    const auto& v = body["tool_choice"];
+    if (v.is_string()) {
+        const std::string s = v.get<std::string>();
+        if (s == "none") tc.kind = Inkling2ToolChoice::Kind::None;
+        else if (s == "required" || s == "any") tc.kind = Inkling2ToolChoice::Kind::Required;
+        return tc;
+    }
+    if (v.is_object()) {
+        const std::string t = v.value("type", "");
+        if (t == "none") {
+            tc.kind = Inkling2ToolChoice::Kind::None;
+        } else if (t == "any" || t == "required") {
+            tc.kind = Inkling2ToolChoice::Kind::Required;
+        } else if (is_anthropic && t == "tool") {
+            tc.kind = Inkling2ToolChoice::Kind::Named;
+            tc.name = v.value("name", "");
+        } else if (!is_anthropic && t == "function" && v.contains("function") && v["function"].is_object()) {
+            tc.kind = Inkling2ToolChoice::Kind::Named;
+            tc.name = v["function"].value("name", "");
+        }
+    }
+    return tc;
+}
+
+std::vector<std::string> parse_stop_sequences(const nlohmann::json& body, const char* key) {
+    std::vector<std::string> out;
+    if (!body.contains(key) || body[key].is_null()) return out;
+    const auto& v = body[key];
+    if (v.is_string()) {
+        std::string s = v.get<std::string>();
+        if (!s.empty()) out.push_back(std::move(s));
+    } else if (v.is_array()) {
+        for (const auto& item : v) {
+            if (item.is_string()) {
+                std::string s = item.get<std::string>();
+                if (!s.empty()) out.push_back(std::move(s));
+            }
+        }
+    }
+    return out;
+}
+
+void strip_stop_sequence(std::string& text, const std::string& stop) {
+    if (stop.empty()) return;
+    size_t pos = text.rfind(stop);
+    if (pos != std::string::npos && pos + stop.size() == text.size()) {
+        text.erase(pos);
+    }
 }
 
 } // namespace
@@ -701,6 +763,82 @@ int32_t Inkling2HttpServer::sample_logits(
     return idx[cut - 1];
 }
 
+bool Inkling2HttpServer::verify_draft_token_stochastic(
+    const float* logits,
+    int V,
+    int32_t draft_tok,
+    float temperature,
+    float top_p,
+    int top_k,
+    uint64_t& rng_state,
+    int32_t& resample_tok) const
+{
+    const int K = (top_k > 0 && top_k < V) ? top_k : std::min(V, 64);
+    std::vector<int32_t> idx(V);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+                      [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+    idx.resize(K);
+
+    const float inv_t = 1.0f / temperature;
+    const float max_l = logits[idx[0]] * inv_t;
+    std::vector<float> probs(K);
+    float sum = 0.0f;
+    for (int i = 0; i < K; ++i) {
+        probs[i] = std::exp(logits[idx[i]] * inv_t - max_l);
+        sum += probs[i];
+    }
+    for (float& p : probs) p /= sum;
+
+    int cut = K;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float cum = 0.0f;
+        for (int i = 0; i < K; ++i) {
+            cum += probs[i];
+            if (cum >= top_p) {
+                cut = i + 1;
+                break;
+            }
+        }
+    }
+    float total_cut = 0.0f;
+    int draft_pos = -1;
+    for (int i = 0; i < cut; ++i) {
+        total_cut += probs[i];
+        if (idx[i] == draft_tok) draft_pos = i;
+    }
+    const float inv_cut = (total_cut > 0.0f) ? (1.0f / total_cut) : 0.0f;
+    const float p_draft = (draft_pos >= 0) ? (probs[draft_pos] * inv_cut) : 0.0f;
+
+    // Exact rejection sampling for deterministic drafter q(draft_tok) = 1:
+    // accept with probability p_target(draft_tok); else resample from residual (p_target with draft_tok zeroed).
+    const float u = float(xorshift64(rng_state) & 0xFFFFFFu) / float(0x1000000u);
+    if (u < p_draft) {
+        return true;
+    }
+
+    float rem_sum = 0.0f;
+    for (int i = 0; i < cut; ++i) {
+        if (i != draft_pos) rem_sum += probs[i];
+    }
+    if (rem_sum <= 1e-12f) {
+        resample_tok = idx[0];
+        return (resample_tok == draft_tok);
+    }
+    float r = (float(xorshift64(rng_state) & 0xFFFFFFu) / float(0x1000000u)) * rem_sum;
+    float cum = 0.0f;
+    for (int i = 0; i < cut; ++i) {
+        if (i == draft_pos) continue;
+        cum += probs[i];
+        if (r <= cum) {
+            resample_tok = idx[i];
+            return false;
+        }
+    }
+    resample_tok = idx[(cut - 1 == draft_pos && cut > 1) ? (cut - 2) : (cut - 1)];
+    return false;
+}
+
 int Inkling2HttpServer::resolve_think_budget(
     int req_budget,
     const std::string& effort,
@@ -743,17 +881,23 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 
     const bool has_dflash2 = (dflash2_ != nullptr && dflash2_->is_ready());
     const bool has_dspark  = (dspark_ != nullptr && dspark_->is_ready());
-    const bool use_spec = (has_dflash2 || has_dspark || cfg_.ngram_draft) && (params.temperature <= 1e-5f);
+    const bool use_spec = (has_dflash2 || has_dspark || cfg_.ngram_draft);
+    const bool is_greedy = (params.temperature <= 1e-5f);
     std::vector<float> verify_logits;
     if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
 
     bool in_thinking = false;
     bool think_closed_by_budget = false;
+    bool forced_tool_injected = params.start_in_tool;
     int thinking_tokens = 0;
+    std::string text_tail;
+    size_t max_stop_len = 0;
+    for (const auto& s : params.stop_sequences) max_stop_len = std::max(max_stop_len, s.size());
 
-    auto emit_one = [&](int32_t t) -> bool {
+    auto emit_one = [&](int32_t t, bool& hit_stop_seq) -> bool {
         res.gen_ids.push_back(t);
         history.push_back(t);
+        bool was_thinking = in_thinking;
         if (t == tok_think_) {
             in_thinking = true;
         } else if (t == tok_end_msg_ || t == tok_text_ || t == tok_tool_) {
@@ -761,10 +905,43 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         } else if (in_thinking) {
             ++thinking_tokens;
         }
+        (void)was_thinking;
+        if (!params.stop_sequences.empty() && !in_thinking &&
+            t != tok_think_ && t != tok_text_ && t != tok_tool_ && t != tok_end_msg_ && t != tok_model_)
+        {
+            std::string piece = tok_.decode_one(t, true);
+            if (!piece.empty()) {
+                text_tail += piece;
+                if (text_tail.size() > max_stop_len + 64) {
+                    text_tail.erase(0, text_tail.size() - (max_stop_len + 64));
+                }
+                for (const auto& stop : params.stop_sequences) {
+                    if (text_tail.size() >= stop.size() &&
+                        text_tail.compare(text_tail.size() - stop.size(), stop.size(), stop) == 0)
+                    {
+                        res.finish_reason = "stop";
+                        res.matched_stop_sequence = stop;
+                        hit_stop_seq = true;
+                        break;
+                    }
+                }
+            }
+        }
         if (on_token && !on_token(t)) {
             res.aborted = true;
             return false;
         }
+        return true;
+    };
+
+    auto inject_sequence = [&](const std::vector<int32_t>& seq, int32_t& next_tok) -> bool {
+        if (seq.empty()) return true;
+        engine_.forward(seq.data(), int(seq.size()), logits.data());
+        bool dummy_stop = false;
+        for (int32_t ft : seq) {
+            if (!emit_one(ft, dummy_stop)) return false;
+        }
+        next_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
         return true;
     };
 
@@ -775,12 +952,14 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         }
         think_closed_by_budget = true;
         in_thinking = false;
-        engine_.forward(forced_close_think_.data(), int(forced_close_think_.size()), logits.data());
-        for (int32_t ft : forced_close_think_) {
-            if (!emit_one(ft)) return false;
+        if (!params.forced_after_think.empty() && !forced_tool_injected) {
+            forced_tool_injected = true;
+            std::vector<int32_t> seq;
+            if (tok_end_msg_ >= 0) seq.push_back(tok_end_msg_);
+            seq.insert(seq.end(), params.forced_after_think.begin(), params.forced_after_think.end());
+            return inject_sequence(seq, next_tok);
         }
-        next_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
-        return true;
+        return inject_sequence(forced_close_think_, next_tok);
     };
 
     int32_t pending_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
@@ -789,8 +968,19 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             res.finish_reason = "stop";
             break;
         }
-        if (!emit_one(pending_tok)) break;
+        const bool closing_think_naturally = (in_thinking && pending_tok == tok_end_msg_ &&
+                                              !params.forced_after_think.empty() && !forced_tool_injected);
+        bool hit_stop_seq = false;
+        if (!emit_one(pending_tok, hit_stop_seq)) break;
+        if (hit_stop_seq) break;
         if (int(res.gen_ids.size()) >= max_tokens) break;
+
+        if (closing_think_naturally) {
+            forced_tool_injected = true;
+            engine_.forward(&pending_tok, 1, logits.data());
+            if (!inject_sequence(params.forced_after_think, pending_tok)) break;
+            continue;
+        }
 
         if (params.think_budget > 0 && in_thinking && !think_closed_by_budget &&
             thinking_tokens >= params.think_budget && !forced_close_think_.empty())
@@ -841,14 +1031,27 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             int32_t bonus_tok = 0;
             for (int i = 0; i < K; ++i) {
                 const float* row = verify_logits.data() + (size_t)i * V;
-                int32_t target_tok = sample_logits(row, V, params.temperature, params.top_p, params.top_k, rng);
-                if (i < n_draft && target_tok == draft[i + 1]) {
-                    accepted_drafts++;
+                if (i < n_draft) {
+                    if (is_greedy) {
+                        int32_t target_tok = sample_logits(row, V, 0.0f, params.top_p, params.top_k, rng);
+                        if (target_tok == draft[i + 1]) {
+                            accepted_drafts++;
+                        } else {
+                            bonus_tok = target_tok;
+                            break;
+                        }
+                    } else {
+                        int32_t resampled = 0;
+                        if (verify_draft_token_stochastic(row, V, draft[i + 1], params.temperature, params.top_p, params.top_k, rng, resampled)) {
+                            accepted_drafts++;
+                        } else {
+                            bonus_tok = resampled;
+                            break;
+                        }
+                    }
                 } else {
-                    bonus_tok = target_tok;
-                    break;
+                    bonus_tok = sample_logits(row, V, params.temperature, params.top_p, params.top_k, rng);
                 }
-                if (i == n_draft) bonus_tok = target_tok;
             }
             engine_.commit_verify(1 + accepted_drafts);
             const auto td3 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -864,6 +1067,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             res.spec_accepted_total += 1 + accepted_drafts;
 
             bool stop_now = false;
+            bool need_forced_tool = false;
             for (int a = 0; a < accepted_drafts && int(res.gen_ids.size()) < max_tokens; ++a) {
                 int32_t t = draft[1 + a];
                 if (tok_.is_stop_token(t)) {
@@ -871,12 +1075,24 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     stop_now = true;
                     break;
                 }
-                if (!emit_one(t)) {
+                const bool closing_think = (in_thinking && t == tok_end_msg_ &&
+                                            !params.forced_after_think.empty() && !forced_tool_injected);
+                bool hit_ss = false;
+                if (!emit_one(t, hit_ss) || hit_ss) {
                     stop_now = true;
+                    break;
+                }
+                if (closing_think) {
+                    need_forced_tool = true;
                     break;
                 }
             }
             if (stop_now) break;
+            if (need_forced_tool) {
+                forced_tool_injected = true;
+                if (!inject_sequence(params.forced_after_think, pending_tok)) break;
+                continue;
+            }
             pending_tok = bonus_tok;
             if (!force_close_thinking_if_needed(pending_tok)) break;
         } else {
@@ -888,6 +1104,11 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 
     const auto t_end = std::chrono::steady_clock::now();
     update_cached_tokens(history);
+    total_prompt_tokens_.fetch_add(prompt_ids.size(), std::memory_order_relaxed);
+    total_prefix_hit_tokens_.fetch_add(res.prefix_hit, std::memory_order_relaxed);
+    total_gen_tokens_.fetch_add(res.gen_ids.size(), std::memory_order_relaxed);
+    total_spec_steps_.fetch_add(uint64_t(res.spec_steps), std::memory_order_relaxed);
+    total_spec_accepted_.fetch_add(uint64_t(res.spec_accepted_total), std::memory_order_relaxed);
     res.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
     res.decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
     const double dec_tps = (res.decode_ms > 0.0 && !res.gen_ids.empty()) ? (1000.0 * double(res.gen_ids.size()) / res.decode_ms) : 0.0;
@@ -904,8 +1125,66 @@ void Inkling2HttpServer::run() {
     httplib::Server svr;
     svr_ptr_ = &svr;
 
-    svr.Get("/health", [](const httplib::Request&, httplib::Response& res) {
-        res.set_content(R"({"status":"ok","arch":"inkling2_loop"})", "application/json");
+    svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+        const char* drafter = (dflash2_ && dflash2_->is_ready()) ? "dflash2"
+                            : ((dspark_ && dspark_->is_ready()) ? "dspark"
+                            : (cfg_.ngram_draft ? "ngram" : "none"));
+        const bool photon_on = (std::getenv("NEFON_INK2_PHOTON") != nullptr);
+        nlohmann::json body = {
+            {"status", "ok"},
+            {"arch", "inkling2_loop"},
+            {"model", cfg_.model_id},
+            {"max_seq_len", engine_.max_seq_len()},
+            {"global_kv", engine_.int8_global_kv() ? "int8" : "bf16"},
+            {"drafter", drafter},
+            {"photon_enabled", photon_on},
+            {"arena_used_bytes", engine_.arena().used()},
+            {"arena_capacity_bytes", engine_.arena().capacity()},
+            {"requests_total", req_count_.load(std::memory_order_relaxed)},
+            {"features", nlohmann::json::array({
+                "openai_chat", "anthropic_messages", "count_tokens",
+                "sse_streaming", "tool_choice", "stop_sequences",
+                "think_budget", "prefix_cache", "stochastic_spec"
+            })}
+        };
+        res.set_content(body.dump(), "application/json");
+    });
+
+    svr.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
+        const uint64_t reqs   = req_count_.load(std::memory_order_relaxed);
+        const uint64_t pt     = total_prompt_tokens_.load(std::memory_order_relaxed);
+        const uint64_t hit    = total_prefix_hit_tokens_.load(std::memory_order_relaxed);
+        const uint64_t gt     = total_gen_tokens_.load(std::memory_order_relaxed);
+        const uint64_t ss     = total_spec_steps_.load(std::memory_order_relaxed);
+        const uint64_t sa     = total_spec_accepted_.load(std::memory_order_relaxed);
+        char buf[1024];
+        int n = std::snprintf(
+            buf, sizeof(buf),
+            "# TYPE nefon_requests_total counter\n"
+            "nefon_requests_total %llu\n"
+            "# TYPE nefon_prompt_tokens_total counter\n"
+            "nefon_prompt_tokens_total %llu\n"
+            "# TYPE nefon_prefix_hit_tokens_total counter\n"
+            "nefon_prefix_hit_tokens_total %llu\n"
+            "# TYPE nefon_generated_tokens_total counter\n"
+            "nefon_generated_tokens_total %llu\n"
+            "# TYPE nefon_spec_steps_total counter\n"
+            "nefon_spec_steps_total %llu\n"
+            "# TYPE nefon_spec_accepted_total counter\n"
+            "nefon_spec_accepted_total %llu\n"
+            "# TYPE nefon_arena_used_bytes gauge\n"
+            "nefon_arena_used_bytes %zu\n"
+            "# TYPE nefon_arena_capacity_bytes gauge\n"
+            "nefon_arena_capacity_bytes %zu\n",
+            static_cast<unsigned long long>(reqs),
+            static_cast<unsigned long long>(pt),
+            static_cast<unsigned long long>(hit),
+            static_cast<unsigned long long>(gt),
+            static_cast<unsigned long long>(ss),
+            static_cast<unsigned long long>(sa),
+            engine_.arena().used(),
+            engine_.arena().capacity());
+        res.set_content(std::string(buf, size_t(std::max(0, n))), "text/plain; version=0.0.4");
     });
 
     svr.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) {
@@ -931,7 +1210,11 @@ void Inkling2HttpServer::run() {
         }
 
         const auto messages = body.contains("messages") ? body["messages"] : nlohmann::json::array();
-        const auto tools    = body.contains("tools") ? body["tools"] : nlohmann::json();
+        nlohmann::json tools = body.contains("tools") ? body["tools"] : nlohmann::json();
+        const Inkling2ToolChoice tc = parse_inkling2_tool_choice(body, /*is_anthropic=*/false);
+        if (tc.kind == Inkling2ToolChoice::Kind::None) {
+            tools = nlohmann::json();
+        }
         const bool disable_thinking =
             body.contains("enable_thinking") && body["enable_thinking"].is_boolean() &&
             !body["enable_thinking"].get<bool>();
@@ -945,25 +1228,54 @@ void Inkling2HttpServer::run() {
             ? body.value("max_completion_tokens", cfg_.default_max_tokens)
             : body.value("max_tokens", cfg_.default_max_tokens);
         params.max_tokens = std::min(req_max, cfg_.cap_max_tokens);
-        params.start_in_text = disable_thinking;
+        params.stop_sequences = parse_stop_sequences(body, "stop");
         const int req_think_budget = body.value("think_budget", -1);
         params.think_budget = resolve_think_budget(req_think_budget, effort, params.max_tokens, disable_thinking);
         const bool stream = body.value("stream", false);
 
+        const bool force_tool = (tc.kind == Inkling2ToolChoice::Kind::Required ||
+                                 (tc.kind == Inkling2ToolChoice::Kind::Named && !tc.name.empty())) &&
+                                tools.is_array() && !tools.empty();
+        std::string forced_tool_str;
+        std::string forced_tool_json_prefix;
+        if (force_tool) {
+            forced_tool_str = "<|message_model|><|content_invoke_tool_json|>";
+            if (tc.kind == Inkling2ToolChoice::Kind::Named) {
+                forced_tool_json_prefix = "{\"name\":" + nlohmann::json(tc.name).dump() + ",\"args\":";
+                forced_tool_str += forced_tool_json_prefix;
+            }
+        }
+
         std::string prompt = format_inkling2_chat_prompt(messages, tools, effort);
         if (disable_thinking) {
-            prompt += "<|message_model|><|content_text|>";
+            if (force_tool) {
+                prompt += forced_tool_str;
+                params.start_in_tool = true;
+                params.initial_tool_prefix = forced_tool_json_prefix;
+            } else {
+                prompt += "<|message_model|><|content_text|>";
+                params.start_in_text = true;
+            }
+        } else if (force_tool) {
+            params.forced_after_think = tok_.encode(forced_tool_str, true);
         }
         const std::vector<int32_t> prompt_ids = tok_.encode(prompt, true);
 
         const uint64_t rid = ++req_count_;
         const std::string req_id = "chatcmpl-inkling2-" + std::to_string(rid);
         uint64_t rng = 0x517CC1B727220A95ULL ^ rid;
+        if (body.contains("seed") && body["seed"].is_number_integer()) {
+            rng = static_cast<uint64_t>(body["seed"].get<int64_t>()) ^ 0x9E3779B97F4A7C15ULL;
+        }
 
         if (!stream) {
             auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng, nullptr);
-            const std::string raw = tok_.decode(gen.gen_ids, false);
-            const auto parsed = parse_inkling2_response(raw);
+            std::string raw = tok_.decode(gen.gen_ids, false);
+            if (params.start_in_tool) {
+                raw = "<|content_invoke_tool_json|>" + params.initial_tool_prefix + raw;
+            }
+            auto parsed = parse_inkling2_response(raw);
+            strip_stop_sequence(parsed.content, gen.matched_stop_sequence);
             std::string finish_reason = gen.finish_reason;
             if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
 
@@ -1041,7 +1353,7 @@ void Inkling2HttpServer::run() {
 
                 Inkling2StreamParser parser(
                     tok_, tok_think_, tok_text_, tok_tool_, tok_end_msg_, tok_model_,
-                    params.start_in_text, std::move(cb));
+                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix);
 
                 auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng,
                     [&](int32_t tok_id) { return parser.feed(tok_id); });
@@ -1106,30 +1418,63 @@ void Inkling2HttpServer::run() {
         int req_think_budget = -1;
         std::string effort;
         convert_anthropic_request(body, oai_msgs, oai_tools, disable_thinking, req_think_budget, effort);
+        const Inkling2ToolChoice tc = parse_inkling2_tool_choice(body, /*is_anthropic=*/true);
+        if (tc.kind == Inkling2ToolChoice::Kind::None) {
+            oai_tools = nlohmann::json();
+        }
 
         Inkling2GenParams params;
         params.temperature = body.value("temperature", 0.0f);
         params.top_p = body.value("top_p", 0.95f);
         params.top_k = body.value("top_k", 40);
         params.max_tokens = std::min(body.value("max_tokens", cfg_.default_max_tokens), cfg_.cap_max_tokens);
-        params.start_in_text = disable_thinking;
+        params.stop_sequences = parse_stop_sequences(body, "stop_sequences");
         params.think_budget = resolve_think_budget(req_think_budget, effort, params.max_tokens, disable_thinking);
         const bool stream = body.value("stream", false);
 
+        const bool force_tool = (tc.kind == Inkling2ToolChoice::Kind::Required ||
+                                 (tc.kind == Inkling2ToolChoice::Kind::Named && !tc.name.empty())) &&
+                                oai_tools.is_array() && !oai_tools.empty();
+        std::string forced_tool_str;
+        std::string forced_tool_json_prefix;
+        if (force_tool) {
+            forced_tool_str = "<|message_model|><|content_invoke_tool_json|>";
+            if (tc.kind == Inkling2ToolChoice::Kind::Named) {
+                forced_tool_json_prefix = "{\"name\":" + nlohmann::json(tc.name).dump() + ",\"args\":";
+                forced_tool_str += forced_tool_json_prefix;
+            }
+        }
+
         std::string prompt = format_inkling2_chat_prompt(oai_msgs, oai_tools, effort);
         if (disable_thinking) {
-            prompt += "<|message_model|><|content_text|>";
+            if (force_tool) {
+                prompt += forced_tool_str;
+                params.start_in_tool = true;
+                params.initial_tool_prefix = forced_tool_json_prefix;
+            } else {
+                prompt += "<|message_model|><|content_text|>";
+                params.start_in_text = true;
+            }
+        } else if (force_tool) {
+            params.forced_after_think = tok_.encode(forced_tool_str, true);
         }
         const std::vector<int32_t> prompt_ids = tok_.encode(prompt, true);
 
         const uint64_t rid = ++req_count_;
         const std::string msg_id = "msg_inkling2_" + std::to_string(rid);
         uint64_t rng = 0x517CC1B727220A95ULL ^ rid;
+        if (body.contains("seed") && body["seed"].is_number_integer()) {
+            rng = static_cast<uint64_t>(body["seed"].get<int64_t>()) ^ 0x9E3779B97F4A7C15ULL;
+        }
 
         if (!stream) {
             auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng, nullptr);
-            const std::string raw = tok_.decode(gen.gen_ids, false);
-            const auto parsed = parse_inkling2_response(raw);
+            std::string raw = tok_.decode(gen.gen_ids, false);
+            if (params.start_in_tool) {
+                raw = "<|content_invoke_tool_json|>" + params.initial_tool_prefix + raw;
+            }
+            auto parsed = parse_inkling2_response(raw);
+            strip_stop_sequence(parsed.content, gen.matched_stop_sequence);
 
             nlohmann::json content = nlohmann::json::array();
             if (!parsed.reasoning_content.empty()) {
@@ -1138,21 +1483,23 @@ void Inkling2HttpServer::run() {
             if (!parsed.content.empty()) {
                 content.push_back({{"type", "text"}, {"text", parsed.content}});
             }
-            for (const auto& tc : parsed.tool_calls) {
+            for (const auto& tc_item : parsed.tool_calls) {
                 nlohmann::json inp = nlohmann::json::object();
                 try {
-                    inp = nlohmann::json::parse(tc["function"].value("arguments", "{}"));
+                    inp = nlohmann::json::parse(tc_item["function"].value("arguments", "{}"));
                 } catch (...) {}
                 content.push_back({
                     {"type", "tool_use"},
-                    {"id", tc.value("id", "call_inkling2")},
-                    {"name", tc["function"].value("name", "")},
+                    {"id", tc_item.value("id", "call_inkling2")},
+                    {"name", tc_item["function"].value("name", "")},
                     {"input", std::move(inp)}
                 });
             }
             std::string stop_reason = !parsed.tool_calls.empty()
                 ? "tool_use"
-                : (gen.finish_reason == "length" ? "max_tokens" : "end_turn");
+                : (!gen.matched_stop_sequence.empty()
+                    ? "stop_sequence"
+                    : (gen.finish_reason == "length" ? "max_tokens" : "end_turn"));
 
             nlohmann::json resp = {
                 {"id", msg_id},
@@ -1161,7 +1508,7 @@ void Inkling2HttpServer::run() {
                 {"model", cfg_.model_id},
                 {"content", std::move(content)},
                 {"stop_reason", stop_reason},
-                {"stop_sequence", nullptr},
+                {"stop_sequence", gen.matched_stop_sequence.empty() ? nlohmann::json(nullptr) : nlohmann::json(gen.matched_stop_sequence)},
                 {"usage", {
                     {"input_tokens", prompt_ids.size()},
                     {"output_tokens", gen.gen_ids.size()}
@@ -1252,7 +1599,7 @@ void Inkling2HttpServer::run() {
 
                 Inkling2StreamParser parser(
                     tok_, tok_think_, tok_text_, tok_tool_, tok_end_msg_, tok_model_,
-                    params.start_in_text, std::move(cb));
+                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix);
 
                 auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng,
                     [&](int32_t tok_id) { return parser.feed(tok_id); });
@@ -1263,10 +1610,15 @@ void Inkling2HttpServer::run() {
 
                 std::string stop_reason = parser.emitted_tool_call()
                     ? "tool_use"
-                    : (gen.finish_reason == "length" ? "max_tokens" : "end_turn");
+                    : (!gen.matched_stop_sequence.empty()
+                        ? "stop_sequence"
+                        : (gen.finish_reason == "length" ? "max_tokens" : "end_turn"));
                 if (!send_evt("message_delta", {
                     {"type", "message_delta"},
-                    {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
+                    {"delta", {
+                        {"stop_reason", stop_reason},
+                        {"stop_sequence", gen.matched_stop_sequence.empty() ? nlohmann::json(nullptr) : nlohmann::json(gen.matched_stop_sequence)}
+                    }},
                     {"usage", {{"output_tokens", gen.gen_ids.size()}}}
                 })) return false;
                 send_evt("message_stop", {{"type", "message_stop"}});

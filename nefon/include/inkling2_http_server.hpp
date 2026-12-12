@@ -19,11 +19,16 @@ struct Inkling2GenParams {
     int top_k = 40;
     int think_budget = -1; // >0 fixed cap, 0 = max_tokens/2, <0 unlimited
     bool start_in_text = false;
+    bool start_in_tool = false;
+    std::string initial_tool_prefix; // if start_in_tool: partial tool JSON already injected in prompt
+    std::vector<std::string> stop_sequences;
+    std::vector<int32_t> forced_after_think; // if non-empty, inject after </think> instead of <|content_text|>
 };
 
 struct Inkling2GenResult {
     std::vector<int32_t> gen_ids;
     std::string finish_reason = "length";
+    std::string matched_stop_sequence;
     size_t prefix_hit = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
@@ -53,6 +58,19 @@ private:
         float top_p,
         int top_k,
         uint64_t& rng_state) const;
+
+    // Exact rejection-sampling verification for a deterministic draft token at temperature > 0.
+    // Returns true if `draft_tok` is accepted; otherwise sets `resample_tok` from the exact
+    // residual distribution (p_target with draft_tok zeroed out and renormalized).
+    bool verify_draft_token_stochastic(
+        const float* logits,
+        int vocab_size,
+        int32_t draft_tok,
+        float temperature,
+        float top_p,
+        int top_k,
+        uint64_t& rng_state,
+        int32_t& resample_tok) const;
 
     // Lossless multi-turn prefix cache helper (must be called under gen_mtx_).
     // Returns number of prefix tokens reused without recomputation.
@@ -85,6 +103,11 @@ private:
     std::vector<int32_t> cached_tokens_;
     std::vector<int32_t> snap_tokens_[Inkling2Engine::NUM_PREFIX_SNAPS];
     std::atomic<uint64_t> req_count_{0};
+    std::atomic<uint64_t> total_prompt_tokens_{0};
+    std::atomic<uint64_t> total_prefix_hit_tokens_{0};
+    std::atomic<uint64_t> total_gen_tokens_{0};
+    std::atomic<uint64_t> total_spec_steps_{0};
+    std::atomic<uint64_t> total_spec_accepted_{0};
     void* svr_ptr_ = nullptr;
 
     // Cached special token IDs for streaming & thinking-budget enforcement

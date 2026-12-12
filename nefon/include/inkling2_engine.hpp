@@ -55,6 +55,8 @@ public:
     void commit_verify(int num_accepted);
 
     int seq_len() const { return cur_pos_; }
+    int max_seq_len() const { return opts_.max_seq_len; }
+    bool int8_global_kv() const { return opts_.int8_global_kv; }
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
     const Inkling2Config& config() const { return weights_.cfg; }
 
