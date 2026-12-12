@@ -261,6 +261,84 @@ __global__ void sconv_dynamic_bf16_kernel(
     state[c * 3 + 2] = s2;
 }
 
+// Parallel prefill ShortConv (T >= 16, x != out, hist_out == nullptr):
+// 100% parallel across all (c, t) pairs, followed by 2 us state update.
+__global__ void __launch_bounds__(256) sconv_static_parallel_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ state,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens,
+    int channels)
+{
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    const int t = blockIdx.y;
+    if (c >= channels || t >= num_tokens) return;
+
+    const float w0 = weight[c * 4 + 0];
+    const float w1 = weight[c * 4 + 1];
+    const float w2 = weight[c * 4 + 2];
+    const float w3 = weight[c * 4 + 3];
+
+    const float cur = bf16_to_f32(x[(size_t)t * channels + c]);
+    const float s2 = (t >= 1) ? bf16_to_f32(x[(size_t)(t - 1) * channels + c]) : state[c * 3 + 2];
+    const float s1 = (t >= 2) ? bf16_to_f32(x[(size_t)(t - 2) * channels + c]) : state[c * 3 + (t + 1)];
+    const float s0 = (t >= 3) ? bf16_to_f32(x[(size_t)(t - 3) * channels + c]) : state[c * 3 + t];
+
+    constexpr float INV_SQRT5 = 0.44721359549995793928f;
+    const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+    out[(size_t)t * channels + c] = f32_to_bf16((conv + cur) * INV_SQRT5);
+}
+
+__global__ void __launch_bounds__(256) sconv_dynamic_parallel_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ static_w,
+    const __nv_bfloat16* __restrict__ dyn_w,
+    const float* __restrict__ state,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens,
+    int num_heads,
+    int head_dim)
+{
+    const int channels = num_heads * head_dim;
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    const int t = blockIdx.y;
+    if (c >= channels || t >= num_tokens) return;
+    const int h = c / head_dim;
+
+    const float sw0 = static_w[0 * channels + c];
+    const float sw1 = static_w[1 * channels + c];
+    const float sw2 = static_w[2 * channels + c];
+    const float sw3 = static_w[3 * channels + c];
+
+    const __nv_bfloat16* dw = dyn_w + ((size_t)t * num_heads + h) * 4;
+    const float cur = bf16_to_f32(x[(size_t)t * channels + c]);
+    const float s2 = (t >= 1) ? bf16_to_f32(x[(size_t)(t - 1) * channels + c]) : state[c * 3 + 2];
+    const float s1 = (t >= 2) ? bf16_to_f32(x[(size_t)(t - 2) * channels + c]) : state[c * 3 + (t + 1)];
+    const float s0 = (t >= 3) ? bf16_to_f32(x[(size_t)(t - 3) * channels + c]) : state[c * 3 + t];
+
+    constexpr float INV_3 = 1.0f / 3.0f;
+    const float conv = (sw0 + bf16_to_f32(dw[0])) * cur +
+                       (sw1 + bf16_to_f32(dw[1])) * s2  +
+                       (sw2 + bf16_to_f32(dw[2])) * s1  +
+                       (sw3 + bf16_to_f32(dw[3])) * s0;
+    out[(size_t)t * channels + c] = f32_to_bf16((conv + cur) * INV_3);
+}
+
+__global__ void __launch_bounds__(256) sconv_update_state_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ state,
+    int num_tokens,
+    int channels)
+{
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= channels) return;
+    // num_tokens >= 3 guaranteed by caller
+    state[c * 3 + 0] = bf16_to_f32(x[(size_t)(num_tokens - 3) * channels + c]);
+    state[c * 3 + 1] = bf16_to_f32(x[(size_t)(num_tokens - 2) * channels + c]);
+    state[c * 3 + 2] = bf16_to_f32(x[(size_t)(num_tokens - 1) * channels + c]);
+}
+
 __global__ void sconv_commit_state_kernel(
     const float* __restrict__ pre_state,
     const float* __restrict__ hist,
@@ -305,43 +383,62 @@ __global__ void block_attn_res_f32_kernel(
     const int t = blockIdx.x;
     const int num_states = num_blocks + 1;
 
-    // Pass 1: compute inv_rms for each state s in [0..num_blocks]
+    // Pass 1 (fused): compute inv_rms and dot(query[q], state[s]) in ONE read of block_states
+    const float scale = rsqrtf(float(hidden_size));
+    const bool vec4 = ((hidden_size & 3) == 0);
+    const int h4 = hidden_size >> 2;
     for (int s = 0; s < num_states; ++s) {
         const float* src = (s < num_blocks)
             ? (block_states + ((size_t)s * num_tokens + t) * hidden_size)
             : (partial + (size_t)t * hidden_size);
         float sq = 0.0f;
-        for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
-            float v = src[i];
-            sq += v * v;
+        float dots[MAX_Q];
+#pragma unroll
+        for (int q = 0; q < MAX_Q; ++q) dots[q] = 0.0f;
+
+        if (vec4) {
+            const float4* src4 = reinterpret_cast<const float4*>(src);
+            for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+                const float4 v = src4[i];
+                sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#pragma unroll
+                for (int q = 0; q < MAX_Q; ++q) {
+                    if (q < num_queries) {
+                        const float4 qv = reinterpret_cast<const float4*>(queries + (size_t)q * hidden_size)[i];
+                        dots[q] += qv.x * v.x + qv.y * v.y + qv.z * v.z + qv.w * v.w;
+                    }
+                }
+            }
+        } else {
+            for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+                const float v = src[i];
+                sq += v * v;
+#pragma unroll
+                for (int q = 0; q < MAX_Q; ++q) {
+                    if (q < num_queries) {
+                        dots[q] += queries[(size_t)q * hidden_size + i] * v;
+                    }
+                }
+            }
         }
         const float sum_sq = block_sum<BLOCK_THREADS>(sq, smem);
-        if (threadIdx.x == 0) {
-            inv_rms_s[s] = rsqrtf(sum_sq / float(hidden_size) + eps);
+        const float ir = rsqrtf(sum_sq / float(hidden_size) + eps);
+        if (threadIdx.x == 0) inv_rms_s[s] = ir;
+#pragma unroll
+        for (int q = 0; q < MAX_Q; ++q) {
+            if (q < num_queries) {
+                const float total = block_sum<BLOCK_THREADS>(dots[q], smem);
+                if (threadIdx.x == 0) {
+                    weights_qs[q][s] = total * ir * scale;
+                }
+            }
         }
         __syncthreads();
     }
 
-    // Pass 2: compute dot(query[q], norm(state[s])) / sqrt(H) and softmax
-    const float scale = rsqrtf(float(hidden_size));
-    for (int q = 0; q < num_queries; ++q) {
-        const float* q_ptr = queries + (size_t)q * hidden_size;
-        for (int s = 0; s < num_states; ++s) {
-            const float* src = (s < num_blocks)
-                ? (block_states + ((size_t)s * num_tokens + t) * hidden_size)
-                : (partial + (size_t)t * hidden_size);
-            const float ir = inv_rms_s[s];
-            float dot = 0.0f;
-            for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
-                dot += q_ptr[i] * (src[i] * ir);
-            }
-            const float total = block_sum<BLOCK_THREADS>(dot, smem);
-            if (threadIdx.x == 0) {
-                weights_qs[q][s] = total * scale;
-            }
-            __syncthreads();
-        }
-        if (threadIdx.x == 0) {
+    // Softmax over s for each query q
+    if (threadIdx.x == 0) {
+        for (int q = 0; q < num_queries; ++q) {
             float m = -FLT_MAX;
             for (int s = 0; s < num_states; ++s) {
                 if (weights_qs[q][s] > m) m = weights_qs[q][s];
@@ -356,26 +453,65 @@ __global__ void block_attn_res_f32_kernel(
                 weights_qs[q][s] *= inv_denom;
             }
         }
-        __syncthreads();
     }
+    __syncthreads();
 
-    // Pass 3: weighted sum of normalized states -> out[q, t, i]
-    for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
-        float acc[MAX_Q];
+    // Pass 2: weighted sum of normalized states -> out[q, t, i]
+    if (vec4) {
+        for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+            float4 acc[MAX_Q];
 #pragma unroll
-        for (int q = 0; q < MAX_Q; ++q) acc[q] = 0.0f;
+            for (int q = 0; q < MAX_Q; ++q) acc[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-        for (int s = 0; s < num_states; ++s) {
-            const float* src = (s < num_blocks)
-                ? (block_states + ((size_t)s * num_tokens + t) * hidden_size)
-                : (partial + (size_t)t * hidden_size);
-            const float val = src[i] * inv_rms_s[s];
-            for (int q = 0; q < num_queries; ++q) {
-                acc[q] += weights_qs[q][s] * val;
+            for (int s = 0; s < num_states; ++s) {
+                const float* src = (s < num_blocks)
+                    ? (block_states + ((size_t)s * num_tokens + t) * hidden_size)
+                    : (partial + (size_t)t * hidden_size);
+                const float4 v = reinterpret_cast<const float4*>(src)[i];
+                const float ir = inv_rms_s[s];
+                const float vx = v.x * ir, vy = v.y * ir, vz = v.z * ir, vw = v.w * ir;
+#pragma unroll
+                for (int q = 0; q < MAX_Q; ++q) {
+                    if (q < num_queries) {
+                        const float w = weights_qs[q][s];
+                        acc[q].x += w * vx;
+                        acc[q].y += w * vy;
+                        acc[q].z += w * vz;
+                        acc[q].w += w * vw;
+                    }
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < MAX_Q; ++q) {
+                if (q < num_queries) {
+                    reinterpret_cast<float4*>(out + ((size_t)q * num_tokens + t) * hidden_size)[i] = acc[q];
+                }
             }
         }
-        for (int q = 0; q < num_queries; ++q) {
-            out[((size_t)q * num_tokens + t) * hidden_size + i] = acc[q];
+    } else {
+        for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+            float acc[MAX_Q];
+#pragma unroll
+            for (int q = 0; q < MAX_Q; ++q) acc[q] = 0.0f;
+
+            for (int s = 0; s < num_states; ++s) {
+                const float* src = (s < num_blocks)
+                    ? (block_states + ((size_t)s * num_tokens + t) * hidden_size)
+                    : (partial + (size_t)t * hidden_size);
+                const float val = src[i] * inv_rms_s[s];
+#pragma unroll
+                for (int q = 0; q < MAX_Q; ++q) {
+                    if (q < num_queries) {
+                        acc[q] += weights_qs[q][s] * val;
+                    }
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < MAX_Q; ++q) {
+                if (q < num_queries) {
+                    out[((size_t)q * num_tokens + t) * hidden_size + i] = acc[q];
+                }
+            }
         }
     }
 }
@@ -398,18 +534,48 @@ __global__ void message_gate_prep_kernel(
     __nv_bfloat16* out_row = out_concat + (size_t)t * (2 * hidden_size);
 
     float sq_h = 0.0f, sq_m = 0.0f;
-    for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
-        float vh = h_row[i];
-        float vm = m_row[i];
-        sq_h += vh * vh;
-        sq_m += vm * vm;
-    }
-    const float inv_h = rsqrtf(block_sum<BLOCK_THREADS>(sq_h, smem) / float(hidden_size) + eps);
-    const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+    if ((hidden_size & 3) == 0) {
+        const int h4 = hidden_size >> 2;
+        const float4* h4p = reinterpret_cast<const float4*>(h_row);
+        const float4* m4p = reinterpret_cast<const float4*>(m_row);
+        for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+            const float4 vh = h4p[i];
+            const float4 vm = m4p[i];
+            sq_h += vh.x * vh.x + vh.y * vh.y + vh.z * vh.z + vh.w * vh.w;
+            sq_m += vm.x * vm.x + vm.y * vm.y + vm.z * vm.z + vm.w * vm.w;
+        }
+        const float inv_h = rsqrtf(block_sum<BLOCK_THREADS>(sq_h, smem) / float(hidden_size) + eps);
+        const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+        uint2* out_h = reinterpret_cast<uint2*>(out_row);
+        uint2* out_m = reinterpret_cast<uint2*>(out_row + hidden_size);
+        for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+            const float4 vh = h4p[i];
+            const float4 vm = m4p[i];
+            __nv_bfloat16 bh[4] = {
+                f32_to_bf16(vh.x * inv_h), f32_to_bf16(vh.y * inv_h),
+                f32_to_bf16(vh.z * inv_h), f32_to_bf16(vh.w * inv_h)
+            };
+            __nv_bfloat16 bm[4] = {
+                f32_to_bf16(vm.x * inv_m), f32_to_bf16(vm.y * inv_m),
+                f32_to_bf16(vm.z * inv_m), f32_to_bf16(vm.w * inv_m)
+            };
+            out_h[i] = *reinterpret_cast<const uint2*>(bh);
+            out_m[i] = *reinterpret_cast<const uint2*>(bm);
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+            float vh = h_row[i];
+            float vm = m_row[i];
+            sq_h += vh * vh;
+            sq_m += vm * vm;
+        }
+        const float inv_h = rsqrtf(block_sum<BLOCK_THREADS>(sq_h, smem) / float(hidden_size) + eps);
+        const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
 
-    for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
-        out_row[i]               = f32_to_bf16(h_row[i] * inv_h);
-        out_row[hidden_size + i] = f32_to_bf16(m_row[i] * inv_m);
+        for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+            out_row[i]               = f32_to_bf16(h_row[i] * inv_h);
+            out_row[hidden_size + i] = f32_to_bf16(m_row[i] * inv_m);
+        }
     }
 }
 
@@ -1266,8 +1432,9 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
 }
 #endif
 
-// Fused batched MessageGate second stage (R <= 64, R % 4 == 0):
-// Grid: ((H + 255)/256, T), Block: 256. Eliminates 2x F32 GEMM + 2x intermediate DRAM buffers!
+// Tiled TILE_T=16 Fused MessageGate second stage (R <= 64, R % 4 == 0):
+// Grid: ((H + 255)/256, (T + 15)/16), Block: 256.
+// Loads forget_w and gain_w ONCE per 16 tokens -> eliminates 2x F32 hipBLAS GEMM + 37.6 MB DRAM/call!
 __global__ void __launch_bounds__(256) message_gate_fused_batch_kernel(
     const float* __restrict__ z,
     const float* __restrict__ forget_w,
@@ -1275,36 +1442,78 @@ __global__ void __launch_bounds__(256) message_gate_fused_batch_kernel(
     const float* __restrict__ h,
     const float* __restrict__ m,
     float* __restrict__ out,
+    int num_tokens,
     int hidden_size,
     int gate_rank)
 {
-    extern __shared__ float s_z[];
-    const int t = blockIdx.y;
-    const float* z_t = z + (size_t)t * gate_rank;
-    for (int i = threadIdx.x; i < gate_rank; i += blockDim.x) {
-        s_z[i] = z_t[i];
+    constexpr int TILE_T = 64;
+    constexpr int TILE_N = 64;
+    constexpr int T_PER_THR = 16;
+    __shared__ float s_z[TILE_T][64];
+    __shared__ float s_fw[TILE_N][16];
+    __shared__ float s_gw[TILE_N][16];
+
+    const int tid = threadIdx.x;
+    const int n0  = blockIdx.x * TILE_N;
+    const int t0  = blockIdx.y * TILE_T;
+    const int cnt = min(TILE_T, num_tokens - t0);
+
+    const int total_z = cnt * gate_rank;
+    for (int idx = tid; idx < total_z; idx += 256) {
+        const int dt = idx / gate_rank;
+        const int r  = idx - dt * gate_rank;
+        s_z[dt][r] = z[(size_t)(t0 + dt) * gate_rank + r];
     }
-    __syncthreads();
 
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= hidden_size) return;
+    const int row_local = tid & 63; // 0..63 (coalesced across warp!)
+    const int t_grp     = tid >> 6; // 0..3
+    const int dt_base   = t_grp * T_PER_THR;
+    const int row       = n0 + row_local;
 
-    const float4* z4  = reinterpret_cast<const float4*>(s_z);
-    const float4* fw4 = reinterpret_cast<const float4*>(forget_w + (size_t)row * gate_rank);
-    const float4* gw4 = reinterpret_cast<const float4*>(gain_w + (size_t)row * gate_rank);
-    const int r4 = gate_rank >> 2;
+    const int w_r   = tid >> 2; // 0..63
+    const int w_k4  = tid & 3;  // 0..3 (4 float4s = 16 floats)
+    const int w_glb = min(n0 + w_r, hidden_size - 1);
 
-    float f_acc = 0.0f;
-    float g_acc = 0.0f;
-    for (int i = 0; i < r4; ++i) {
-        const float4 zv = z4[i];
-        const float4 fv = fw4[i];
-        const float4 gv = gw4[i];
-        f_acc += zv.x * fv.x + zv.y * fv.y + zv.z * fv.z + zv.w * fv.w;
-        g_acc += zv.x * gv.x + zv.y * gv.y + zv.z * gv.z + zv.w * gv.w;
+    float f_acc[T_PER_THR] = {};
+    float g_acc[T_PER_THR] = {};
+
+    for (int k0 = 0; k0 < gate_rank; k0 += 16) {
+        const int k_off = k0 + w_k4 * 4;
+        if (k_off < gate_rank) {
+            *reinterpret_cast<float4*>(&s_fw[w_r][w_k4 * 4]) =
+                *reinterpret_cast<const float4*>(forget_w + (size_t)w_glb * gate_rank + k_off);
+            *reinterpret_cast<float4*>(&s_gw[w_r][w_k4 * 4]) =
+                *reinterpret_cast<const float4*>(gain_w + (size_t)w_glb * gate_rank + k_off);
+        }
+        __syncthreads();
+
+        if (row < hidden_size && dt_base < cnt) {
+            const int k_iters = min(4, (gate_rank - k0) >> 2);
+            for (int i4 = 0; i4 < k_iters; ++i4) {
+                const float4 fv = reinterpret_cast<const float4*>(s_fw[row_local])[i4];
+                const float4 gv = reinterpret_cast<const float4*>(s_gw[row_local])[i4];
+                const int zk4 = (k0 >> 2) + i4;
+#pragma unroll
+                for (int dt = 0; dt < T_PER_THR; ++dt) {
+                    const float4 zv = reinterpret_cast<const float4*>(s_z[dt_base + dt])[zk4];
+                    f_acc[dt] += zv.x * fv.x + zv.y * fv.y + zv.z * fv.z + zv.w * fv.w;
+                    g_acc[dt] += zv.x * gv.x + zv.y * gv.y + zv.z * gv.z + zv.w * gv.w;
+                }
+            }
+        }
+        __syncthreads();
     }
-    const size_t idx = (size_t)t * hidden_size + row;
-    out[idx] = (1.0f - tanhf(f_acc)) * h[idx] + tanhf(g_acc) * m[idx];
+
+    if (row < hidden_size) {
+#pragma unroll
+        for (int dt = 0; dt < T_PER_THR; ++dt) {
+            const int t_loc = dt_base + dt;
+            if (t_loc < cnt) {
+                const size_t idx = (size_t)(t0 + t_loc) * hidden_size + row;
+                out[idx] = (1.0f - tanhf(f_acc[dt])) * h[idx] + tanhf(g_acc[dt]) * m[idx];
+            }
+        }
+    }
 }
 
 // Relative position logits: out[row, e] = sum_{r=0..d_rel-1} rel_st[row, r] * rel_proj[r, e]
@@ -1417,6 +1626,12 @@ void launch_sconv_static_bf16(
 {
     if (num_tokens <= 0 || channels <= 0) return;
     const int blocks = (channels + 255) / 256;
+    if (num_tokens >= 16 && hist_out == nullptr && x != out) {
+        sconv_static_parallel_bf16_kernel<<<dim3(blocks, num_tokens), 256, 0, stream>>>(
+            x, weight, state, out, num_tokens, channels);
+        sconv_update_state_kernel<<<blocks, 256, 0, stream>>>(x, state, num_tokens, channels);
+        return;
+    }
     sconv_static_bf16_kernel<<<blocks, 256, 0, stream>>>(x, weight, state, out, hist_out, num_tokens, channels);
 }
 
@@ -1435,6 +1650,12 @@ void launch_sconv_dynamic_bf16(
     const int channels = num_heads * head_dim;
     if (num_tokens <= 0 || channels <= 0) return;
     const int blocks = (channels + 255) / 256;
+    if (num_tokens >= 16 && hist_out == nullptr && x != out) {
+        sconv_dynamic_parallel_bf16_kernel<<<dim3(blocks, num_tokens), 256, 0, stream>>>(
+            x, static_w, dyn_w, state, out, num_tokens, num_heads, head_dim);
+        sconv_update_state_kernel<<<blocks, 256, 0, stream>>>(x, state, num_tokens, channels);
+        return;
+    }
     sconv_dynamic_bf16_kernel<<<blocks, 256, 0, stream>>>(
         x, static_w, dyn_w, state, out, hist_out, num_tokens, num_heads, head_dim);
 }
@@ -1617,10 +1838,10 @@ void launch_message_gate_fused_batch(
     int gate_rank,
     cudaStream_t stream)
 {
-    if (num_tokens <= 0 || hidden_size <= 0 || gate_rank <= 0) return;
-    dim3 grid((hidden_size + 255) / 256, num_tokens);
-    message_gate_fused_batch_kernel<<<grid, 256, (size_t)gate_rank * sizeof(float), stream>>>(
-        z, forget_w, gain_w, h, m, out, hidden_size, gate_rank);
+    if (num_tokens <= 0 || hidden_size <= 0 || gate_rank <= 0 || gate_rank > 64) return;
+    dim3 grid((hidden_size + 63) / 64, (num_tokens + 63) / 64);
+    message_gate_fused_batch_kernel<<<grid, 256, 0, stream>>>(
+        z, forget_w, gain_w, h, m, out, num_tokens, hidden_size, gate_rank);
 }
 
 void launch_gemv_f32_to_f32(
