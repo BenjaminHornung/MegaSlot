@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,20 @@ public:
     int seq_len() const { return cur_pos_; }
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
     const Inkling2Config& config() const { return weights_.cfg; }
+
+    // Accessors for co-trained drafters (e.g. DSpark) sharing target embed/unembed/stream/cublas.
+    cudaStream_t stream() const { return stream_; }
+    cublasHandle_t cublas() const { return cublas_; }
+    StaticGpuArena& arena() { return arena_; }
+    const __nv_bfloat16* embed_weight() const { return weights_.embed_weight; }
+    const __nv_bfloat16* embed_norm() const { return weights_.embed_norm; }
+    const __nv_bfloat16* unembed_weight() const { return weights_.unembed; }
+    float* const* tap_buffers() const { return d_taps_; }
+
+    // Register a callback invoked after each chunk with (d_taps[4], start_pos, num_tokens).
+    using TapCallback = std::function<void(float* const taps[4], int start_pos, int num_tokens)>;
+    void set_tap_callback(TapCallback cb) { tap_cb_ = std::move(cb); }
+    void enable_tap_capture(bool en) { capture_taps_ = en; }
 
 private:
     struct LogicalLayerState {
@@ -184,6 +199,11 @@ private:
 
     // Final logits (up to MAX_VERIFY_K tokens for speculative verify)
     float* d_logits_            = nullptr; // [MAX_VERIFY_K * unpadded_vocab_size]
+
+    // 4-layer tap buffers [T, H] FP32 for DSpark (captured before logical 5, 23, 41 and after final_norm)
+    float* d_taps_[4]           = {nullptr, nullptr, nullptr, nullptr};
+    bool capture_taps_          = false;
+    TapCallback tap_cb_;
 };
 
 } // namespace inkling2

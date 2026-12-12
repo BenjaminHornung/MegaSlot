@@ -529,6 +529,51 @@ __global__ void message_gate_fused_m1_kernel(
     out[row] = (1.0f - tanhf(f_acc)) * h[row] + tanhf(g_acc) * m[row];
 }
 
+// Small-M (2 <= M <= 8) vectorized 128-bit Wave32 BF16 GEMM:
+// reads each weight row B[row, 0..K-1] ONCE from DRAM and dots against all M rows of A.
+template <typename OutT>
+__global__ void __launch_bounds__(128) gemm_small_m_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    OutT* __restrict__ C,
+    int M, int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const int K8 = K >> 3;
+    const uint4* w4 = reinterpret_cast<const uint4*>(B + (size_t)row * K);
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int i = lane; i < K8; i += 32) {
+        const uint4 wv = w4[i];
+        const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        float wf[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = bf16_to_f32(wb[j]);
+        for (int m = 0; m < M; ++m) {
+            const uint4 xv = reinterpret_cast<const uint4*>(A + (size_t)m * K)[i];
+            const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s += wf[j] * bf16_to_f32(xb[j]);
+            acc[m] += s;
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        const float v = warp_sum(acc[m]);
+        if (lane == 0) {
+            if constexpr (std::is_same_v<OutT, float>) {
+                C[(size_t)m * N + row] = v;
+            } else {
+                C[(size_t)m * N + row] = f32_to_bf16(v);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 8. Elementwise helpers: gated sigmoid mul, residual add, conversions, softcap, SwiGLU
 // ---------------------------------------------------------------------------
@@ -1016,6 +1061,28 @@ void launch_gemv_bf16_to_f32(
 {
     if (N <= 0 || K <= 0) return;
     gemv_bf16_vec8_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(x, W, y, N, K);
+}
+
+void launch_gemm_small_m_bf16_to_bf16(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* B,
+    __nv_bfloat16* C,
+    int M, int N, int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    gemm_small_m_bf16_vec8_kernel<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, B, C, M, N, K);
+}
+
+void launch_gemm_small_m_bf16_to_f32(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* B,
+    float* C,
+    int M, int N, int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    gemm_small_m_bf16_vec8_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, B, C, M, N, K);
 }
 
 void launch_gemv_f32_to_f32(

@@ -155,6 +155,22 @@ void launch_gemv_bf16_to_f32(
     int N, int K,
     cudaStream_t stream);
 
+// Fast small-M (2 <= M <= 8) vectorized 128-bit Wave32 GEMM (reads each W row ONCE from DRAM):
+//   C[M, N] = A[M, K] @ B[N, K]^T
+void launch_gemm_small_m_bf16_to_bf16(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* B,
+    __nv_bfloat16* C,
+    int M, int N, int K,
+    cudaStream_t stream);
+
+void launch_gemm_small_m_bf16_to_f32(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* B,
+    float* C,
+    int M, int N, int K,
+    cudaStream_t stream);
+
 void launch_gemv_f32_to_f32(
     const float* x,
     const float* W,
