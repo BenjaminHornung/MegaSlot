@@ -1,0 +1,164 @@
+#pragma once
+
+#include "arena_allocator.cuh"
+#include "inkling2_config.hpp"
+#include "inkling2_weights.cuh"
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hf {
+namespace inkling2 {
+
+struct Inkling2EngineOptions {
+    int device_id = 0;
+    int max_seq_len = 32768;
+    int max_chunk_tokens = 128;
+    size_t vram_budget_bytes = 24ULL << 30; // 24 GiB default (weights ~18.2 GiB + KV + scratch)
+};
+
+// Complete 48-logical-layer looped inference engine for thinkingmachines/Inkling-2-Mini.
+class Inkling2Engine {
+public:
+    Inkling2Engine() = default;
+    ~Inkling2Engine();
+
+    Inkling2Engine(const Inkling2Engine&) = delete;
+    Inkling2Engine& operator=(const Inkling2Engine&) = delete;
+
+    void init(const std::string& model_dir, const Inkling2EngineOptions& opts = {});
+    void release();
+
+    // Reset KV cache, conv states, and sequence position to 0.
+    void reset_cache();
+
+    // Process `num_tokens` tokens (prefill or decode).
+    // Returns logits of the LAST token in `h_logits_out` (size = unpadded_vocab_size) if non-null.
+    void forward(const int32_t* h_tokens, int num_tokens, float* h_logits_out = nullptr);
+
+    // Convenience: greedy argmax of last token logits.
+    int32_t forward_greedy(const int32_t* h_tokens, int num_tokens);
+
+    int seq_len() const { return cur_pos_; }
+    int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
+    const Inkling2Config& config() const { return weights_.cfg; }
+
+private:
+    struct LogicalLayerState {
+        int physical_idx = 0;
+        bool is_global = false;
+        int cache_slots = 0;
+        __nv_bfloat16* k_cache = nullptr;      // [cache_slots, H_kv, D]
+        __nv_bfloat16* v_cache = nullptr;      // [cache_slots, H_kv, D]
+        float* k_conv_state    = nullptr;      // [H_kv * D, 3]
+        float* v_conv_state    = nullptr;      // [H_kv * D, 3]
+        float* attn_conv_state = nullptr;      // [H, 3]
+        float* mlp_conv_state  = nullptr;      // [H, 3]
+    };
+
+    void forward_chunk(const int32_t* h_tokens, int num_tokens, bool compute_last_logits);
+    void run_layer(
+        int logical_idx,
+        int num_tokens,
+        int start_pos,
+        float* d_hidden,          // [T, H] FP32 (in/out)
+        float* d_block_states,    // [MAX_BLOCKS, T, H] FP32
+        int& num_blocks,
+        const float* d_messages); // nullable [4, T, H] FP32 (q, k, v, mlp)
+
+    void apply_message_gate(
+        const MessageGateWeights& gw,
+        const float* d_h,
+        const float* d_m,
+        float* d_out,
+        int num_tokens);
+
+    void gemm_bf16(
+        const __nv_bfloat16* A, // [M, K] row-major
+        const __nv_bfloat16* B, // [N, K] row-major (transposed)
+        __nv_bfloat16* C,       // [M, N] row-major
+        int M, int N, int K);
+
+    void gemm_bf16_nt(
+        const __nv_bfloat16* A, // [M, K] row-major
+        const __nv_bfloat16* B, // [K, N] row-major (not transposed)
+        __nv_bfloat16* C,       // [M, N] row-major
+        int M, int N, int K);
+
+    void gemm_bf16_to_f32(
+        const __nv_bfloat16* A, // [M, K] row-major
+        const __nv_bfloat16* B, // [N, K] row-major (transposed)
+        float* C,               // [M, N] row-major
+        int M, int N, int K);
+
+    void gemm_f32(
+        const float* A,         // [M, K] row-major
+        const float* B,         // [N, K] row-major (transposed)
+        float* C,               // [M, N] row-major
+        int M, int N, int K);
+
+    static constexpr int MAX_BLOCKS = 6;
+
+    Inkling2EngineOptions opts_{};
+    StaticGpuArena arena_;
+    Inkling2Weights weights_;
+    std::vector<LogicalLayerState> logical_states_;
+    std::vector<Inkling2Config::LogicalStep> schedule_;
+
+    cudaStream_t stream_ = nullptr;
+    cublasHandle_t cublas_ = nullptr;
+    int cur_pos_ = 0;
+
+    // Pre-allocated scratch buffers (for up to max_chunk_tokens)
+    int32_t* d_token_ids_       = nullptr; // [T]
+    float* d_hidden_            = nullptr; // [T, H]
+    float* d_block_states_      = nullptr; // [MAX_BLOCKS, T, H]
+    float* d_pre_loop_hidden_   = nullptr; // [T, H]
+    float* d_pre_loop_blocks_   = nullptr; // [MAX_BLOCKS, T, H]
+    float* d_prev_pass_hidden_  = nullptr; // [T, H]
+    float* d_prev_pass_blocks_  = nullptr; // [MAX_BLOCKS, T, H]
+    float* d_messages_          = nullptr; // [4, T, H]
+    float* d_attn_in_           = nullptr; // [3, T, H]
+    float* d_mlp_in_            = nullptr; // [T, H]
+    float* d_residual_          = nullptr; // [T, H]
+    float* d_block_res_         = nullptr; // [T, H]
+
+    __nv_bfloat16* d_norm_q_    = nullptr; // [T, H]
+    __nv_bfloat16* d_norm_k_    = nullptr; // [T, H]
+    __nv_bfloat16* d_norm_v_    = nullptr; // [T, H]
+    __nv_bfloat16* d_q_         = nullptr; // [T, H_q * D]
+    __nv_bfloat16* d_k_         = nullptr; // [T, H_kv * D]
+    __nv_bfloat16* d_v_         = nullptr; // [T, H_kv * D]
+    __nv_bfloat16* d_k_conv_    = nullptr; // [T, H_kv * D]
+    __nv_bfloat16* d_v_conv_    = nullptr; // [T, H_kv * D]
+    __nv_bfloat16* d_dyn_w_     = nullptr; // [T, H_kv * 4]
+    __nv_bfloat16* d_rel_st_    = nullptr; // [T, H_q * d_rel]
+    __nv_bfloat16* d_rel_log_   = nullptr; // [T, H_q * rel_extent]
+    __nv_bfloat16* d_sinks_     = nullptr; // [T, H_q]
+    __nv_bfloat16* d_attn_out_  = nullptr; // [T, H_q * D]
+    __nv_bfloat16* d_gate_out_  = nullptr; // [T, H_q * D]
+    __nv_bfloat16* d_proj_bf16_ = nullptr; // [T, H]
+    __nv_bfloat16* d_sconv_bf16_= nullptr; // [T, H]
+
+    // MessageGate scratch
+    __nv_bfloat16* d_mg_concat_ = nullptr; // [T, 2 * H]
+    float* d_mg_z_              = nullptr; // [T, gate_rank]
+    float* d_mg_forget_         = nullptr; // [T, H]
+    float* d_mg_gain_           = nullptr; // [T, H]
+
+    // MoE scratch
+    float* d_router_x_          = nullptr; // [T, H]
+    float* d_router_logits_     = nullptr; // [T, E]
+    int32_t* d_topk_idx_        = nullptr; // [T, top_k]
+    float* d_topk_w_            = nullptr; // [T, top_k]
+    __nv_bfloat16* d_moe_inter_ = nullptr; // [T, top_k, inter]
+
+    // Final logits (last token only)
+    float* d_logits_            = nullptr; // [unpadded_vocab_size]
+};
+
+} // namespace inkling2
+} // namespace hf

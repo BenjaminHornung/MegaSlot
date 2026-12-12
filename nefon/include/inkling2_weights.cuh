@@ -1,0 +1,93 @@
+#pragma once
+
+#include "arena_allocator.cuh"
+#include "inkling2_config.hpp"
+#include "inkling2_moe.cuh"
+#include "safetensors_loader.hpp"
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <vector>
+
+namespace hf {
+namespace inkling2 {
+
+struct MessageGateWeights {
+    __nv_bfloat16* down_weight = nullptr; // [gate_rank, 2 * H] BF16
+    float* forget_weight       = nullptr; // [H, gate_rank] FP32
+    float* gain_weight         = nullptr; // [H, gate_rank] FP32
+};
+
+struct PhysicalLayerWeights {
+    int layer_idx = 0;
+    bool is_global = false;
+    bool is_loop_core = false;
+    bool is_mxfp8 = false; // layers 20..23
+
+    // Block attention residual queries (FP32)
+    // Sliding: [1, H], Global: [3, H] (layer 0 has null attn_query)
+    float* attn_res_query = nullptr;
+    float* mlp_res_query  = nullptr; // [1, H]
+
+    // Input norms (BF16)
+    __nv_bfloat16* attn_norm    = nullptr; // sliding layers [H]
+    __nv_bfloat16* q_input_norm = nullptr; // global layers [H]
+    __nv_bfloat16* k_input_norm = nullptr; // global layers [H]
+    __nv_bfloat16* v_input_norm = nullptr; // global layers [H]
+    __nv_bfloat16* mlp_norm     = nullptr; // [H]
+
+    // Attention projections (BF16)
+    __nv_bfloat16* wq             = nullptr; // [H_q * D, H]
+    __nv_bfloat16* wk             = nullptr; // [H_kv * D, H]
+    __nv_bfloat16* wv             = nullptr; // [H_kv * D, H]
+    __nv_bfloat16* wo             = nullptr; // [H, H_q * D]
+    __nv_bfloat16* gate_attn      = nullptr; // [H_q * D, H]
+    __nv_bfloat16* sink_proj      = nullptr; // [H_q, H]
+    __nv_bfloat16* wr_du          = nullptr; // [H_q * d_rel, H]
+    __nv_bfloat16* rel_proj       = nullptr; // [d_rel, rel_extent]
+    __nv_bfloat16* q_l2_scale     = nullptr; // [H_q, D]
+    __nv_bfloat16* rel_l2_scale   = nullptr; // [H_q, d_rel]
+
+    // Short convolutions (FP32 static weights, BF16 dynamic projections)
+    float* k_sconv_static         = nullptr; // sliding: [H_kv*D, 4]; global: [4, H_kv*D]
+    __nv_bfloat16* k_sconv_proj   = nullptr; // global only: [H_kv * 4, H]
+    float* v_sconv_static         = nullptr; // sliding: [H_kv*D, 4]; global: [4, H_kv*D]
+    __nv_bfloat16* v_sconv_proj   = nullptr; // global only: [H_kv * 4, H]
+    float* attn_sconv_weight      = nullptr; // [H, 4]
+    float* mlp_sconv_weight       = nullptr; // [H, 4]
+
+    // Loop core message gates (layers 6..17 only)
+    MessageGateWeights ctrl_q;
+    MessageGateWeights ctrl_k;
+    MessageGateWeights ctrl_v;
+    MessageGateWeights ctrl_mlp;
+
+    // Sparse MoE router (FP32)
+    float* router_weight = nullptr; // [E, H]
+    float* router_bias   = nullptr; // [E]
+
+    // Sparse MoE experts (NVFP4 for layers 0..19, MXFP8 for layers 20..23)
+    Nvfp4ExpertsView nvfp4_experts{};
+    Mxfp8ExpertsView mxfp8_experts{};
+};
+
+struct Inkling2Weights {
+    Inkling2Config cfg;
+
+    __nv_bfloat16* embed_weight = nullptr; // [vocab_size, H]
+    __nv_bfloat16* embed_norm   = nullptr; // [H]
+    float* final_res_query      = nullptr; // [H]
+    __nv_bfloat16* final_norm   = nullptr; // [H]
+    __nv_bfloat16* unembed      = nullptr; // [unpadded_vocab_size, H]
+
+    // Cross-pass message queries for loop layers [loop_num_layers, 4, H] FP32
+    // Ordered as (q, k, v, mlp) per loop layer idx in [0..12).
+    float* cross_pass_queries   = nullptr;
+
+    std::vector<PhysicalLayerWeights> layers; // size = num_hidden_layers (24)
+
+    // Load all text LLM weights from `model_dir` into `arena`.
+    void load(const std::string& model_dir, StaticGpuArena& arena, cudaStream_t stream = nullptr);
+};
+
+} // namespace inkling2
+} // namespace hf
