@@ -689,6 +689,57 @@ void moe_prefill_router_gemm_kernel(
     __shared__ half sA[32][72];
     __shared__ half sB[32][72];
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    // Native 16x16x16 WMMA: 8 warps = 2x2 output tiles (16x16 each) x 2 K-split halves (0 shuffles!)
+    const int tile = warp >> 1; // 0..3
+    const int wk   = warp & 1;  // 0..1 (K half)
+    const int wm_w = tile >> 1; // 0..1
+    const int wn_w = tile & 1;  // 0..1
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int kb = 0; kb < K; kb += 64) {
+        const int r = tid >> 3;       // 0..31
+        const int c = (tid & 7) << 3; // 0..56
+        uint4 va = (bm + r < M)
+            ? __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(bm + r) * K + kb + c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint4 vb = __ldg(reinterpret_cast<const uint4*>(router_gate + static_cast<size_t>(bn + r) * K + kb + c));
+        *reinterpret_cast<uint4*>(&sA[r][c]) = va;
+        *reinterpret_cast<uint4*>(&sB[r][c]) = vb;
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int k_base = (wk * 2 + ks) * 16;
+            const wmma_hv_t fa = ld_wmma_hv(&sA[wm_w * 16 + l16][k_base], hi);
+            const wmma_hv_t fb = ld_wmma_hv(&sB[wn_w * 16 + l16][k_base], hi);
+            wacc = wmma_f16_f32_16x16x16(fa, fb, wacc);
+        }
+        __syncthreads();
+    }
+
+    __shared__ float sC[4][16][16];
+    if (wk == 1) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sC[tile][wmma_acc_row(i, hi)][l16] = wacc[i];
+        }
+    }
+    __syncthreads();
+    if (wk == 0) {
+        const int col = bn + wn_w * 16 + l16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r_loc = wmma_acc_row(i, hi);
+            const int row = bm + wm_w * 16 + r_loc;
+            if (row < M) {
+                router_logits[static_cast<size_t>(row) * 256 + col] = wacc[i] + sC[tile][r_loc][l16];
+            }
+        }
+    }
+#else
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     for (int kb = 0; kb < K; kb += 64) {
         // 32x64 = 256 uint4 -> 1 uint4/thread for A and 1 uint4/thread for B!
@@ -731,6 +782,7 @@ void moe_prefill_router_gemm_kernel(
         router_logits[static_cast<size_t>(r1) * 256 + c0]     = d2;
         router_logits[static_cast<size_t>(r1) * 256 + c0 + 1] = d3;
     }
+#endif
 }
 
 // Per-token parallel warp-reduced Top-8-before-expf softmax + expert histogram (20x faster than serial!)
