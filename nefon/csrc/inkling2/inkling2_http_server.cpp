@@ -7,6 +7,8 @@
 #include <json.hpp>
 #include <numeric>
 #include <random>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace hf {
 namespace inkling2 {
@@ -20,6 +22,136 @@ uint64_t xorshift64(uint64_t& state) {
     x ^= x << 17;
     state = x;
     return x;
+}
+
+// Stage-3 Question-Probed Sparse Exact Span Refresh for PHOTON C=4:
+// Scores 64-token spans in `middle` [mid_begin .. mid_end) against the query at the end of `tail`
+// using IDF-weighted unigram + bigram overlap, returning up to `max_tokens` exact tokens.
+std::vector<int32_t> select_photon_refresh_tokens(
+    const std::vector<int32_t>& prompt_ids,
+    size_t mid_begin,
+    size_t mid_end,
+    size_t max_spans,
+    size_t max_tokens = 320)
+{
+    if (max_spans == 0 || mid_end <= mid_begin + 64 || mid_end >= prompt_ids.size()) return {};
+
+    constexpr int32_t kSpecialStart = 200000;
+    const size_t tail_len = prompt_ids.size() - mid_end;
+    const size_t q_begin = prompt_ids.size() - std::min(tail_len, size_t(160));
+
+    std::unordered_set<int32_t> q_unigrams;
+    std::unordered_set<uint64_t> q_bigrams;
+    int32_t prev_tok = -1;
+    for (size_t i = q_begin; i < prompt_ids.size(); ++i) {
+        const int32_t tok = prompt_ids[i];
+        if (tok < 0 || tok >= kSpecialStart) {
+            prev_tok = -1;
+            continue;
+        }
+        q_unigrams.insert(tok);
+        if (prev_tok >= 0) {
+            q_bigrams.insert((uint64_t(uint32_t(prev_tok)) << 32) | uint32_t(tok));
+        }
+        prev_tok = tok;
+    }
+    if (q_unigrams.empty()) return {};
+
+    constexpr size_t kSpanSize = 64;
+    const size_t mid_len = mid_end - mid_begin;
+    const size_t num_spans = (mid_len + kSpanSize - 1) / kSpanSize;
+
+    std::unordered_map<int32_t, uint32_t> df;
+    df.reserve(q_unigrams.size() * 2);
+
+    std::vector<std::vector<int32_t>> span_uni(num_spans);
+    std::vector<std::vector<uint64_t>> span_bi(num_spans);
+    std::unordered_set<int32_t> seen_u;
+    std::unordered_set<uint64_t> seen_b;
+
+    for (size_t s = 0; s < num_spans; ++s) {
+        const size_t sb = mid_begin + s * kSpanSize;
+        const size_t se = std::min(mid_end, sb + kSpanSize);
+        seen_u.clear();
+        seen_b.clear();
+        int32_t prev = -1;
+        for (size_t i = sb; i < se; ++i) {
+            const int32_t tok = prompt_ids[i];
+            if (tok < 0 || tok >= kSpecialStart) {
+                prev = -1;
+                continue;
+            }
+            if (q_unigrams.count(tok) && seen_u.insert(tok).second) {
+                span_uni[s].push_back(tok);
+                df[tok] += 1;
+            }
+            if (prev >= 0) {
+                const uint64_t bg = (uint64_t(uint32_t(prev)) << 32) | uint32_t(tok);
+                if (q_bigrams.count(bg) && seen_b.insert(bg).second) {
+                    span_bi[s].push_back(bg);
+                }
+            }
+            prev = tok;
+        }
+    }
+
+    auto idf_of = [&](int32_t tok) -> float {
+        auto it = df.find(tok);
+        if (it == df.end() || it->second == 0 || it->second >= num_spans) return 0.0f;
+        return std::log((float(num_spans) + 1.0f) / (float(it->second) + 1.0f));
+    };
+
+    std::vector<std::pair<float, size_t>> scored;
+    scored.reserve(num_spans);
+    for (size_t s = 0; s < num_spans; ++s) {
+        if (span_uni[s].empty()) continue;
+        float sc = 0.0f;
+        for (int32_t tok : span_uni[s]) sc += idf_of(tok);
+        for (uint64_t bg : span_bi[s]) {
+            const int32_t a = int32_t(uint32_t(bg >> 32));
+            const int32_t b = int32_t(uint32_t(bg & 0xFFFFFFFFu));
+            sc += 2.0f * (idf_of(a) + idf_of(b));
+        }
+        if (sc > 1.5f) scored.emplace_back(sc, s);
+    }
+    if (scored.empty()) return {};
+
+    const size_t take = std::min(max_spans, scored.size());
+    std::partial_sort(scored.begin(), scored.begin() + take, scored.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    std::vector<std::pair<size_t, size_t>> intervals;
+    intervals.reserve(take);
+    for (size_t i = 0; i < take; ++i) {
+        const size_t s = scored[i].second;
+        const size_t sb = mid_begin + s * kSpanSize;
+        const size_t se = std::min(mid_end, sb + kSpanSize);
+        const size_t eb = (sb >= mid_begin + 16) ? (sb - 16) : mid_begin;
+        const size_t ee = std::min(mid_end, se + 16);
+        intervals.emplace_back(eb, ee);
+    }
+    std::sort(intervals.begin(), intervals.end());
+
+    std::vector<int32_t> out;
+    out.reserve(max_tokens);
+    size_t cur_b = intervals[0].first;
+    size_t cur_e = intervals[0].second;
+    auto flush_iv = [&](size_t b, size_t e) {
+        for (size_t i = b; i < e && out.size() < max_tokens; ++i) {
+            out.push_back(prompt_ids[i]);
+        }
+    };
+    for (size_t i = 1; i < intervals.size(); ++i) {
+        if (intervals[i].first <= cur_e) {
+            cur_e = std::max(cur_e, intervals[i].second);
+        } else {
+            flush_iv(cur_b, cur_e);
+            cur_b = intervals[i].first;
+            cur_e = intervals[i].second;
+        }
+    }
+    flush_iv(cur_b, cur_e);
+    return out;
 }
 
 // Prompt-lookup N-gram drafter: searches `history` backwards for the longest match (n=4,3,2)
@@ -108,6 +240,11 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         int v = std::atoi(th_env);
         if (v >= 1024) photon_thresh = size_t(v);
     }
+    size_t photon_refresh_spans = 4;
+    if (const char* rs_env = std::getenv("NEFON_INK2_PHOTON_REFRESH_SPANS")) {
+        int v = std::atoi(rs_env);
+        photon_refresh_spans = (v <= 0) ? 0 : size_t(std::min(v, 16));
+    }
     constexpr size_t kExactTail = 512;
     const size_t N = prompt_ids.size();
 
@@ -118,6 +255,13 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
             const size_t mid_len = raw_mid & ~size_t(3);
             const size_t tail_start = start_idx + mid_len;
             engine_.forward_photon_middle(prompt_ids.data() + start_idx, int(mid_len));
+            if (photon_refresh_spans > 0) {
+                auto refresh_toks = select_photon_refresh_tokens(
+                    prompt_ids, start_idx, tail_start, photon_refresh_spans);
+                if (!refresh_toks.empty()) {
+                    engine_.forward(refresh_toks.data(), int(refresh_toks.size()), nullptr);
+                }
+            }
             engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start), logits_out);
         } else {
             engine_.forward(prompt_ids.data() + start_idx, int(rem), logits_out);

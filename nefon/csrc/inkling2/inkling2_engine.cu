@@ -286,6 +286,11 @@ void Inkling2Engine::restore_prefix_snapshot(int slot) {
         src += h_conv_bytes;
     }
     cur_pos_ = prefix_snaps_[slot].pos;
+    if (cur_pos_ < opts_.max_seq_len) {
+        HF_CUDA_CHECK(cudaMemsetAsync(
+            d_kv_logit_bias_ + cur_pos_, 0,
+            (size_t)(opts_.max_seq_len - cur_pos_) * sizeof(float), stream_));
+    }
 }
 
 // Row-major C[M, N] = A[M, K] @ B[N, K]^T  <=>  Col-major C^T[N, M] = B^T[K, N]^T @ A^T[K, M]
