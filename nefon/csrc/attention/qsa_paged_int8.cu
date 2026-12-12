@@ -43,7 +43,7 @@ __device__ __forceinline__ float qsa_rope_pos(int pair, int slot) {
 void qsa_set_rope_override(const int32_t* d_table, int32_t count, int32_t delta) {
     QsaRopeOverride ov{d_table, count, delta};
 #if defined(NEFON_USE_HIP)
-    HF_CUDA_CHECK(hipMemcpyToSymbol(hipSymbol(g_qsa_rope_ov), &ov, sizeof(ov)));
+    HF_CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_qsa_rope_ov), &ov, sizeof(ov)));
 #else
     HF_CUDA_CHECK(cudaMemcpyToSymbol(g_qsa_rope_ov, &ov, sizeof(ov)));
 #endif
