@@ -52,8 +52,26 @@ void exl3_prefill_gemm_142t_kernel(
     constexpr int WN_TILES = 8;      // 2 warps along N -> WN = 64 (8 x n8 tiles)
     constexpr int TILE_U32 = 8 * K_BITS; // 32 (4-bit) or 48 (6-bit)
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // 2D L2 cache swizzle: group 4 M-tiles across N-tiles so both x_rot (1 MiB)
+    // and trellis tiles (0.5 MiB) stay resident in small L2 caches (e.g. gfx1150 2 MiB).
+    constexpr int GROUP_M = 4;
+    const int num_n = gridDim.x;
+    const int num_m = gridDim.y;
+    const int linear = blockIdx.y * num_n + blockIdx.x;
+    const int group_size = GROUP_M * num_n;
+    const int group_id_l2 = linear / group_size;
+    const int first_m = group_id_l2 * GROUP_M;
+    const int cur_gm = min(GROUP_M, num_m - first_m);
+    const int in_group = linear - group_id_l2 * group_size;
+    const int tile_m = first_m + (in_group % cur_gm);
+    const int tile_n = in_group / cur_gm;
+    const int bn = tile_n * BN;
+    const int bm = tile_m * BM;
+#else
     const int bn = blockIdx.x * BN;
     const int bm = blockIdx.y * BM;
+#endif
     if (bn >= N || bm >= M) return;
 
     const int tid = threadIdx.x;       // 0..255
@@ -989,13 +1007,13 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
     static_assert(TILE_M == 32 || TILE_M == 64, "TILE_M must be 32 or 64");
     constexpr int MAX_C = TILE_M / 8;      // 4 or 8
     constexpr int LD_PASSES = TILE_M / 32; // 1 or 2
-    const int t_idx = blockIdx.x;
+    const int t_idx = blockIdx.y;
     if (t_idx >= *num_tasks) return;
     const MoEPrefillTask tk = tasks[t_idx];
     const int e = tk.expert_id;
     const int cnt = tk.count;      // 1..TILE_M
     const int off = tk.offset;
-    const int nb128 = blockIdx.y;  // 0..3
+    const int nb128 = blockIdx.x;  // 0..3
 
     const int tid = threadIdx.x;       // 0..255
     const int warp = tid >> 5;         // 0..7
@@ -1326,13 +1344,13 @@ void moe_prefill_grouped_down_store_t_kernel(
     static_assert(TILE_M == 32 || TILE_M == 64, "TILE_M must be 32 or 64");
     constexpr int MAX_C = TILE_M / 8;
     constexpr int LD_PASSES = TILE_M / 32;
-    const int t_idx = blockIdx.x;
+    const int t_idx = blockIdx.y;
     if (t_idx >= *num_tasks) return;
     const MoEPrefillTask tk = tasks[t_idx];
     const int e = tk.expert_id;
     const int cnt = tk.count;
     const int off = tk.offset;
-    const int nb128 = blockIdx.y; // 0..15
+    const int nb128 = blockIdx.x; // 0..15
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1625,13 +1643,13 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     const half* __restrict__ down_suh,         // [256, 512]
     half* __restrict__ h_down_rot              // [M*8, 512] pre-rotated for down_proj!
 ) {
-    const int t_idx = blockIdx.x;
+    const int t_idx = blockIdx.y;
     if (t_idx >= *num_tasks) return;
     const MoEPrefillTask tk = tasks[t_idx];
     const int e = tk.expert_id;
     const int cnt = tk.count;      // 1..32
     const int off = tk.offset;
-    const int nb128 = blockIdx.y;  // 0..3
+    const int nb128 = blockIdx.x;  // 0..3
 
     const int tid = threadIdx.x;       // 0..255
     const int warp = tid >> 5;         // 0..7
@@ -1879,13 +1897,13 @@ void moe_prefill_grouped_down_store_kernel(
     const half* __restrict__ down_svh,         // [256, 2048]
     half* __restrict__ pair_out_f16            // [M, 8, 2048] FP16 (halves DRAM traffic!)
 ) {
-    const int t_idx = blockIdx.x;
+    const int t_idx = blockIdx.y;
     if (t_idx >= *num_tasks) return;
     const MoEPrefillTask tk = tasks[t_idx];
     const int e = tk.expert_id;
     const int cnt = tk.count;
     const int off = tk.offset;
-    const int nb128 = blockIdx.y; // 0..15
+    const int nb128 = blockIdx.x; // 0..15
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -2330,10 +2348,10 @@ void launch_moe_prefill(
                 topk_ids, topk_weights, expert_offsets, expert_cursors, sorted_tok, sorted_pair, sorted_w, total_pairs_k, K_eff);
             moe_prefill_gather_rotate_kernel<<<dim3(max_tasks_k, 2), 256, 0, stream>>>(
                 x_r, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
-            moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(max_tasks_k, ModelConfig::MOE_INTERMEDIATE / 128), 256, 0, stream>>>(
+            moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks_k), 256, 0, stream>>>(
                 tasks, num_tasks, x_gate_rot, x_up_rot,
                 moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
-            moe_prefill_grouped_down_store_kernel<<<dim3(max_tasks_k, ModelConfig::HIDDEN_SIZE / 128), 256, 0, stream>>>(
+            moe_prefill_grouped_down_store_kernel<<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks_k), 256, 0, stream>>>(
                 tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
         }
 
@@ -2413,16 +2431,16 @@ void launch_moe_prefill(
             x, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
     }
     if (moe_tile_m == 64) {
-        moe_prefill_grouped_gate_up_swiglu_t_kernel<64><<<dim3(max_tasks, ModelConfig::MOE_INTERMEDIATE / 128), 256, 0, stream>>>(
+        moe_prefill_grouped_gate_up_swiglu_t_kernel<64><<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, x_gate_rot, x_up_rot,
             moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
-        moe_prefill_grouped_down_store_t_kernel<64><<<dim3(max_tasks, ModelConfig::HIDDEN_SIZE / 128), 256, 0, stream>>>(
+        moe_prefill_grouped_down_store_t_kernel<64><<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
     } else {
-        moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(max_tasks, ModelConfig::MOE_INTERMEDIATE / 128), 256, 0, stream>>>(
+        moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, x_gate_rot, x_up_rot,
             moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
-        moe_prefill_grouped_down_store_kernel<<<dim3(max_tasks, ModelConfig::HIDDEN_SIZE / 128), 256, 0, stream>>>(
+        moe_prefill_grouped_down_store_kernel<<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
     }
 
