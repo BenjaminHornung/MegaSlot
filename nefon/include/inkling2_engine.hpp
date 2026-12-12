@@ -161,6 +161,7 @@ private:
     int32_t* d_topk_idx_        = nullptr; // [T, top_k]
     float* d_topk_w_            = nullptr; // [T, top_k]
     __nv_bfloat16* d_moe_inter_ = nullptr; // [T, top_k, inter]
+    MoePrefillScratch moe_scratch_{};
 
     // Final logits (last token only)
     float* d_logits_            = nullptr; // [unpadded_vocab_size]

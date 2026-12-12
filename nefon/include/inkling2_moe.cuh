@@ -37,6 +37,14 @@ struct Bf16ExpertsView {
     const __nv_bfloat16* w2_weight;     // [E, H, inter] BF16
 };
 
+// Optional pre-allocated scratch for expert-grouped batched prefill (T > 1).
+struct MoePrefillScratch {
+    int32_t* expert_counts  = nullptr; // [num_experts]
+    int32_t* expert_offsets = nullptr; // [num_experts + 1]
+    int32_t* sorted_pairs   = nullptr; // [max_tokens * top_k] (packed: (token << 4) | k_slot)
+    float*   out_f32        = nullptr; // [max_tokens * hidden_size]
+};
+
 // Execute full Sparse MoE forward (w13 + softcapped SwiGLU -> inter_buf -> w2 weighted sum):
 //   x:           [T, H] BF16
 //   top_k_idx:   [T, top_k] int32
@@ -56,7 +64,9 @@ void launch_moe_nvfp4_bf16(
     int top_k,
     float gate_softcap,
     float up_softcap,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const MoePrefillScratch* prefill_scratch = nullptr,
+    int num_experts = 128);
 
 void launch_moe_mxfp8_bf16(
     const __nv_bfloat16* x,
@@ -86,7 +96,9 @@ void launch_moe_bf16(
     int top_k,
     float gate_softcap,
     float up_softcap,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const MoePrefillScratch* prefill_scratch = nullptr,
+    int num_experts = 128);
 
 } // namespace inkling2
 } // namespace hf

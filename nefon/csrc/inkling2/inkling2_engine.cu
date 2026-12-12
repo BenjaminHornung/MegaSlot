@@ -148,6 +148,10 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     d_topk_idx_      = arena_.alloc_typed<int32_t>((size_t)T * cfg.num_experts_per_tok, "topk_idx");
     d_topk_w_        = arena_.alloc_typed<float>((size_t)T * cfg.num_experts_per_tok, "topk_w");
     d_moe_inter_     = arena_.alloc_typed<__nv_bfloat16>((size_t)T * cfg.num_experts_per_tok * cfg.intermediate_size, "moe_inter");
+    moe_scratch_.expert_counts  = arena_.alloc_typed<int32_t>((size_t)cfg.n_routed_experts, "moe_exp_cnt");
+    moe_scratch_.expert_offsets = arena_.alloc_typed<int32_t>((size_t)cfg.n_routed_experts + 1, "moe_exp_off");
+    moe_scratch_.sorted_pairs   = arena_.alloc_typed<int32_t>((size_t)T * cfg.num_experts_per_tok, "moe_sorted");
+    moe_scratch_.out_f32        = arena_.alloc_typed<float>((size_t)T * H, "moe_out_f32");
 
     d_logits_ = arena_.alloc_typed<float>((size_t)cfg.unpadded_vocab_size, "logits");
 
@@ -426,7 +430,8 @@ void Inkling2Engine::run_layer(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.nvfp4_experts,
             d_moe_inter_, d_sconv_bf16_,
             num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
-            cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_);
+            cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
+            &moe_scratch_, cfg.n_routed_experts);
     } else if (lw.expert_format == ExpertFormat::MXFP8) {
         launch_moe_mxfp8_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.mxfp8_experts,
@@ -438,7 +443,8 @@ void Inkling2Engine::run_layer(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.bf16_experts,
             d_moe_inter_, d_sconv_bf16_,
             num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
-            cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_);
+            cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
+            &moe_scratch_, cfg.n_routed_experts);
     }
 
     launch_sconv_static_bf16(d_sconv_bf16_, lw.mlp_sconv_weight, st.mlp_conv_state, d_proj_bf16_, num_tokens, H, stream_);
