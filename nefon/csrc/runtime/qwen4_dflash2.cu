@@ -899,6 +899,10 @@ int Qwen4DFlash2::select_candidates(
                 probs[c] = std::exp((scores[c] - max_sc) * inv_t);
                 sum += probs[c];
             }
+            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / float(SEL_TOP_K));
+            for (int c = 0; c < SEL_TOP_K; ++c) {
+                h_q_probs_[e][c] = probs[c] * inv_sum;
+            }
             float r = next_u01() * sum;
             float cum = 0.0f;
             chosen = SEL_TOP_K - 1;
@@ -912,6 +916,11 @@ int Qwen4DFlash2::select_candidates(
         }
         prev_tok = int64_t(h_cids[e][chosen]);
         h_draft_out[e] = prev_tok;
+    }
+    if (temperature > 1e-5f) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_cand_vals_, h_q_probs_, size_t(draft_k) * SEL_TOP_K * sizeof(float),
+            cudaMemcpyHostToDevice, stream));
     }
     return draft_k;
 }

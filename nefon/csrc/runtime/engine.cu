@@ -4952,9 +4952,41 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
         params.temperature, params.seed ^ step_counter, draft_tokens, stream_compute_);
     if (td1) HF_CUDA_CHECK(cudaEventRecord(td1, stream_compute_));
 
-    // 4. Parallel target verify + exact Leviathan accept/reject + commit + tap ingest
-    SpeculativeAcceptResult res = decode_step_speculative_external(
-        pending_token, draft_tokens, nd, params, step_counter);
+    // 4. Parallel target verify + exact Leviathan accept/reject (using sparse top-16 q_rows when T>0) + commit + tap ingest
+    const int M = nd + 1;
+    int64_t verify_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
+    verify_tokens[0] = pending_token;
+    for (int i = 0; i < nd; ++i) verify_tokens[i + 1] = draft_tokens[i];
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_spec_draft_, draft_tokens, static_cast<size_t>(nd) * sizeof(int64_t),
+        cudaMemcpyHostToDevice, stream_compute_));
+
+    forward_verify_speculative(verify_tokens, M);
+
+    const bool use_q = (params.temperature > 1e-5f);
+    launch_speculative_verify_248k(
+        d_logits_, d_spec_draft_,
+        /*draft_probs_full=*/nullptr,
+        use_q ? dflash2_.draft_cand_probs() : nullptr,
+        use_q ? dflash2_.draft_cand_ids() : nullptr,
+        use_q ? Qwen4DFlash2::SEL_TOP_K : 0,
+        nd, params, step_counter, d_work_scratch_,
+        d_spec_acc_, d_spec_emitted_, stream_compute_,
+        /*per_slot_sub_ids=*/use_q);
+
+    SpeculativeAcceptResult res{};
+    HF_CUDA_CHECK(cudaMemcpyAsync(&res.num_accepted_drafts, d_spec_acc_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(res.emitted_tokens, d_spec_emitted_, static_cast<size_t>(M) * sizeof(int64_t),
+                                  cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    res.num_emitted = res.num_accepted_drafts + 1;
+
+    commit_speculative(verify_tokens, res.num_emitted, M);
+
+    if (lazy_active_) {
+        maybe_lazy_refresh_decode();
+    }
 
     if (tv1) {
         HF_CUDA_CHECK(cudaEventRecord(tv1, stream_compute_));

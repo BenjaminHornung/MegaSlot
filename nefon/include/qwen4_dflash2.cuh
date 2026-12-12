@@ -112,6 +112,12 @@ public:
         int64_t* h_draft_out,
         cudaStream_t stream);
 
+    // Device buffers populated by select_candidates() for exact stochastic Leviathan verification:
+    //   draft_cand_ids():   [draft_k, SEL_TOP_K] int32 candidate vocab IDs
+    //   draft_cand_probs(): [draft_k, SEL_TOP_K] float32 normalized q(c | prev) probabilities (when T > 0)
+    const int32_t* draft_cand_ids()   const { return d_cand_ids_; }
+    const float*   draft_cand_probs() const { return d_cand_vals_; }
+
 private:
     struct Q4Mat {
         uint8_t*       w     = nullptr; // [N, K/2]
@@ -146,6 +152,7 @@ private:
     int ctx_valid_start_ = 0;
     int64_t h_block_ids_[BLOCK_SIZE] = {};
     int32_t h_block_meta_[3] = {};
+    float   h_q_probs_[MAX_DRAFT][SEL_TOP_K] = {};
     int mask_token_id_ = MASK_TOKEN_ID;
     int tap_layers_[NUM_TAPS] = {19, 23, 27, 31, 35};
     float rope_theta_ = 10000000.0f;
