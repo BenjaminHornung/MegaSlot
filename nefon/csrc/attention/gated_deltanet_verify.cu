@@ -46,7 +46,8 @@ void gdn_causal_conv1d_silu_kernel(
     const half* __restrict__ state_in,   // [8192, 3]
     half* __restrict__ state_out,        // [8192, 3]
     float* __restrict__ qkv_out,         // [M, 8192] FP32 post-SiLU
-    int M
+    int M,
+    half* __restrict__ replay_raw = nullptr // optional [M, 8192] raw copy for spec rollback
 ) {
     constexpr int C = ModelConfig::GDN_QKV_DIM;        // 8192
     constexpr int S = ModelConfig::GDN_CONV_STATE_LEN; // 3
@@ -64,9 +65,12 @@ void gdn_causal_conv1d_silu_kernel(
     float h2 = __half2float(state_in[c * S + 2]);
 
     for (int t = 0; t < M; ++t) {
-        float x = __half2float(qkv_in[static_cast<size_t>(t) * C + c]);
+        const size_t off = static_cast<size_t>(t) * C + c;
+        const half xh = qkv_in[off];
+        if (replay_raw != nullptr) replay_raw[off] = xh;
+        float x = __half2float(xh);
         float y = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
-        qkv_out[static_cast<size_t>(t) * C + c] = y / (1.0f + __expf(-y)); // SiLU
+        qkv_out[off] = y / (1.0f + __expf(-y)); // SiLU
         h0 = h1;
         h1 = h2;
         h2 = x;
@@ -1652,13 +1656,16 @@ void launch_gdn_forward(
         }
     }
 
-    // Save raw qkv for exact conv rollback during speculative verify
+    // Save raw qkv for exact conv rollback during speculative verify (fused into conv1d kernel!)
+    half* rep_raw = nullptr;
     if (speculative_verify && M <= DualSlotRecurrentState::MAX_VERIFY_TOK) {
-        half* rep_raw = state.gdn_replay_qkv_raw +
+        rep_raw = state.gdn_replay_qkv_raw +
             static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_QKV_DIM;
-        HF_CUDA_CHECK(cudaMemcpyAsync(rep_raw, qkv_raw_f16,
-                                      static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM * sizeof(half),
-                                      cudaMemcpyDeviceToDevice, stream));
+        if (fuse_m1_conv) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(rep_raw, qkv_raw_f16,
+                                          static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM * sizeof(half),
+                                          cudaMemcpyDeviceToDevice, stream));
+        }
     }
 
     // 3. Causal Conv1d + SiLU (skipped when fused into qkv+z reduce epilogue!)
@@ -1672,7 +1679,7 @@ void launch_gdn_forward(
             }
         } else {
             gdn_causal_conv1d_silu_kernel<<<ModelConfig::GDN_QKV_DIM / 128, 128, 0, stream>>>(
-                qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M);
+                qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, rep_raw);
         }
     }
 
