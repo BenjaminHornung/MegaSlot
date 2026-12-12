@@ -816,6 +816,13 @@ void Inkling2Engine::run_layer(
             num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
             &moe_scratch_, cfg.n_routed_experts);
+    } else if (lw.expert_format == ExpertFormat::Q4) {
+        launch_moe_q4_bf16(
+            d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.q4_experts,
+            d_moe_inter_, d_sconv_bf16_,
+            num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
+            cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
+            &moe_scratch_, cfg.n_routed_experts);
     } else {
         launch_moe_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.bf16_experts,

@@ -45,6 +45,14 @@ struct Int8ExpertsView {
     const float*  w2_scale;             // [E, H] FP32
 };
 
+// Group-32 symmetric Q4_0 MoE layer descriptors (nibble - 8 in [-7..+7], BF16 scale per 32 elems).
+struct Q4ExpertsView {
+    const uint8_t*       w13_weight;    // [E, 2*inter, H/2] packed Q4
+    const __nv_bfloat16* w13_scale;     // [E, 2*inter, H/32] BF16
+    const uint8_t*       w2_weight;     // [E, H, inter/2] packed Q4
+    const __nv_bfloat16* w2_scale;      // [E, H, inter/32] BF16
+};
+
 // Optional pre-allocated scratch for expert-grouped batched prefill (T > 1).
 struct MoePrefillScratch {
     int32_t* expert_counts  = nullptr; // [num_experts]
@@ -114,6 +122,23 @@ void launch_moe_int8_bf16(
     const int32_t* top_k_idx,
     const float* top_k_w,
     const Int8ExpertsView& experts,
+    __nv_bfloat16* inter_buf,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    int inter_size,
+    int top_k,
+    float gate_softcap,
+    float up_softcap,
+    cudaStream_t stream,
+    const MoePrefillScratch* prefill_scratch = nullptr,
+    int num_experts = 128);
+
+void launch_moe_q4_bf16(
+    const __nv_bfloat16* x,
+    const int32_t* top_k_idx,
+    const float* top_k_w,
+    const Q4ExpertsView& experts,
     __nv_bfloat16* inter_buf,
     __nv_bfloat16* out,
     int num_tokens,

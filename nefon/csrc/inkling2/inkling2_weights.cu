@@ -336,23 +336,164 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
     std::printf("[Inkling2Weights] Loading GGUF (%d physical, %d logical) from %s...\n",
                 cfg.num_physical_layers, cfg.num_logical_layers(), gguf_path.c_str());
 
+    auto fp16_bits_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+        uint32_t exp  = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant != 0) {
+                float v = std::ldexp(float(mant), -24);
+                return sign ? -v : v;
+            }
+            bits = sign;
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float out;
+        std::memcpy(&out, &bits, 4);
+        return out;
+    };
+
+    auto ggml_row_nbytes = [](uint32_t type, size_t cols) -> size_t {
+        switch (type) {
+            case uint32_t(GgmlType::F32):  return cols * 4;
+            case uint32_t(GgmlType::F16):  return cols * 2;
+            case uint32_t(GgmlType::BF16): return cols * 2;
+            case uint32_t(GgmlType::Q4_0): return (cols / 32) * 18;
+            case uint32_t(GgmlType::Q8_0): return (cols / 32) * 34;
+            case uint32_t(GgmlType::Q4_K): return (cols / 256) * 144;
+            case uint32_t(GgmlType::Q6_K): return (cols / 256) * 210;
+            default: return 0;
+        }
+    };
+
+    auto dequant_ggml_row_to_f32 = [&](uint32_t type, const uint8_t* src, size_t cols, float* dst) {
+        if (type == uint32_t(GgmlType::F32)) {
+            std::memcpy(dst, src, cols * 4);
+        } else if (type == uint32_t(GgmlType::BF16)) {
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+            for (size_t i = 0; i < cols; ++i) dst[i] = bf16_bits_to_f32(p[i]);
+        } else if (type == uint32_t(GgmlType::F16)) {
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+            for (size_t i = 0; i < cols; ++i) dst[i] = fp16_bits_to_f32(p[i]);
+        } else if (type == uint32_t(GgmlType::Q8_0)) {
+            const size_t nb = cols / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * 34;
+                uint16_t dh; std::memcpy(&dh, blk, 2);
+                const float d = fp16_bits_to_f32(dh);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                for (int i = 0; i < 32; ++i) dst[b * 32 + i] = float(qs[i]) * d;
+            }
+        } else if (type == uint32_t(GgmlType::Q4_0)) {
+            const size_t nb = cols / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * 18;
+                uint16_t dh; std::memcpy(&dh, blk, 2);
+                const float d = fp16_bits_to_f32(dh);
+                const uint8_t* qs = blk + 2;
+                for (int i = 0; i < 16; ++i) {
+                    dst[b * 32 + i]      = float(int(qs[i] & 0x0Fu) - 8) * d;
+                    dst[b * 32 + i + 16] = float(int(qs[i] >> 4)    - 8) * d;
+                }
+            }
+        } else if (type == uint32_t(GgmlType::Q4_K)) {
+            const size_t nb = cols / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * 144;
+                uint16_t dh, dmh;
+                std::memcpy(&dh, blk, 2);
+                std::memcpy(&dmh, blk + 2, 2);
+                const float d = fp16_bits_to_f32(dh);
+                const float dmin = fp16_bits_to_f32(dmh);
+                const uint8_t* sc = blk + 4;
+                const uint8_t* q  = blk + 16;
+                auto get_sm = [&](int j, uint8_t& s_out, uint8_t& m_out) {
+                    if (j < 4) {
+                        s_out = sc[j] & 63;
+                        m_out = sc[j + 4] & 63;
+                    } else {
+                        s_out = (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4);
+                        m_out = (sc[j + 4] >> 4)   | ((sc[j]     >> 6) << 4);
+                    }
+                };
+                float* out = dst + b * 256;
+                for (int g = 0; g < 4; ++g) {
+                    uint8_t s0, m0, s1, m1;
+                    get_sm(2 * g + 0, s0, m0);
+                    get_sm(2 * g + 1, s1, m1);
+                    const float d1 = d * float(s0), mn1 = dmin * float(m0);
+                    const float d2 = d * float(s1), mn2 = dmin * float(m1);
+                    const uint8_t* qg = q + g * 32;
+                    for (int l = 0; l < 32; ++l) {
+                        out[g * 64 + l]      = d1 * float(qg[l] & 0x0Fu) - mn1;
+                        out[g * 64 + 32 + l] = d2 * float(qg[l] >> 4)    - mn2;
+                    }
+                }
+            }
+        } else if (type == uint32_t(GgmlType::Q6_K)) {
+            const size_t nb = cols / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * 210;
+                const uint8_t* ql = blk;
+                const uint8_t* qh = blk + 128;
+                const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
+                uint16_t dh; std::memcpy(&dh, blk + 208, 2);
+                const float d = fp16_bits_to_f32(dh);
+                float* out = dst + b * 256;
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* ql_n = ql + n * 64;
+                    const uint8_t* qh_n = qh + n * 32;
+                    const int8_t*  sc_n = sc + n * 8;
+                    float* y = out + n * 128;
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const int q1 = int((ql_n[l]      & 0x0Fu) | (((qh_n[l] >> 0) & 3u) << 4)) - 32;
+                        const int q2 = int((ql_n[l + 32] & 0x0Fu) | (((qh_n[l] >> 2) & 3u) << 4)) - 32;
+                        const int q3 = int((ql_n[l]      >> 4)    | (((qh_n[l] >> 4) & 3u) << 4)) - 32;
+                        const int q4 = int((ql_n[l + 32] >> 4)    | (((qh_n[l] >> 6) & 3u) << 4)) - 32;
+                        y[l +  0] = d * float(sc_n[is + 0]) * float(q1);
+                        y[l + 32] = d * float(sc_n[is + 2]) * float(q2);
+                        y[l + 64] = d * float(sc_n[is + 4]) * float(q3);
+                        y[l + 96] = d * float(sc_n[is + 6]) * float(q4);
+                    }
+                }
+            }
+        } else {
+            throw std::runtime_error("Inkling2Weights::load_gguf: unsupported GGML type " + std::to_string(type));
+        }
+    };
+
     auto gg_copy_bf16 = [&](const std::string& name, size_t max_elems = 0) -> __nv_bfloat16* {
         const auto& ti = gg.get_tensor(name);
         size_t ne = 1;
         for (int64_t d : ti.dims) ne *= size_t(d);
         if (max_elems > 0 && max_elems < ne) ne = max_elems;
         auto* d_ptr = arena.alloc_typed<__nv_bfloat16>(ne, name.c_str());
-        const void* src = gg.raw_ptr(name);
+        const uint8_t* src = static_cast<const uint8_t*>(gg.raw_ptr(name));
         if (ti.type == uint32_t(GgmlType::BF16)) {
             HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, src, ne * 2, cudaMemcpyHostToDevice, stream));
-        } else if (ti.type == uint32_t(GgmlType::F32)) {
-            const auto* fp = static_cast<const float*>(src);
+        } else {
+            const size_t cols = size_t(ti.dims[0]);
+            const size_t rows = (ne + cols - 1) / cols;
+            const size_t rb = ggml_row_nbytes(ti.type, cols);
+            if (rb == 0) {
+                throw std::runtime_error("Inkling2Weights::load_gguf: unsupported BF16 tensor type for " + name);
+            }
             std::vector<uint16_t> bf(ne);
-            for (size_t i = 0; i < ne; ++i) bf[i] = f32_to_bf16_bits(fp[i]);
+#pragma omp parallel for schedule(static)
+            for (size_t r = 0; r < rows; ++r) {
+                std::vector<float> tmp(cols);
+                dequant_ggml_row_to_f32(ti.type, src + r * rb, cols, tmp.data());
+                const size_t base = r * cols;
+                const size_t lim = std::min(cols, ne - base);
+                for (size_t c = 0; c < lim; ++c) bf[base + c] = f32_to_bf16_bits(tmp[c]);
+            }
             HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, bf.data(), ne * 2, cudaMemcpyHostToDevice, stream));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream));
-        } else {
-            throw std::runtime_error("Inkling2Weights::load_gguf: unsupported BF16 tensor type for " + name);
         }
         return d_ptr;
     };
@@ -398,24 +539,23 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
     embed_norm      = gg_copy_bf16("token_embd_norm.weight");
     final_res_query = gg_copy_f32("output_res_query.weight");
     final_norm      = gg_copy_bf16("output_norm.weight");
-    // Host OpenMP per-row BF16 -> INT8 quantizer (absmax / 127.0f per row).
+    // Host OpenMP per-row -> INT8 quantizer (absmax / 127.0f per row).
     auto gg_quantize_bf16_to_int8 = [&](const std::string& name, size_t rows, size_t cols) -> Int8Matrix {
         const auto& ti = gg.get_tensor(name);
-        if (ti.type != uint32_t(GgmlType::BF16)) {
-            throw std::runtime_error("Inkling2Weights::load_gguf: expected BF16 for INT8 quant of " + name);
+        const size_t rb = ggml_row_nbytes(ti.type, cols);
+        if (rb == 0) {
+            throw std::runtime_error("Inkling2Weights::load_gguf: unsupported type for INT8 quant of " + name);
         }
-        const uint16_t* src = static_cast<const uint16_t*>(gg.raw_ptr(name));
+        const uint8_t* src = static_cast<const uint8_t*>(gg.raw_ptr(name));
         std::vector<int8_t> h_q(rows * cols);
         std::vector<float>  h_s(rows);
 #pragma omp parallel for schedule(static)
         for (size_t r = 0; r < rows; ++r) {
-            const uint16_t* row = src + r * cols;
+            std::vector<float> row(cols);
+            dequant_ggml_row_to_f32(ti.type, src + r * rb, cols, row.data());
             float amax = 0.0f;
             for (size_t c = 0; c < cols; ++c) {
-                uint32_t u = uint32_t(row[c]) << 16;
-                float v;
-                std::memcpy(&v, &u, 4);
-                float av = std::fabs(v);
+                float av = std::fabs(row[c]);
                 if (av > amax) amax = av;
             }
             const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
@@ -423,10 +563,7 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
             h_s[r] = sc;
             int8_t* dst = h_q.data() + r * cols;
             for (size_t c = 0; c < cols; ++c) {
-                uint32_t u = uint32_t(row[c]) << 16;
-                float v;
-                std::memcpy(&v, &u, 4);
-                int q = int(std::lrintf(v * inv));
+                int q = int(std::lrintf(row[c] * inv));
                 dst[c] = int8_t(std::max(-127, std::min(127, q)));
             }
         }
@@ -439,28 +576,27 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
         return mat;
     };
 
-    // Host OpenMP group-32 symmetric BF16 -> Q4_0 quantizer (18 bytes per 32 elements = 0.5625 B/param).
+    // Host OpenMP group-32 symmetric -> Q4_0 quantizer (18 bytes per 32 elements = 0.5625 B/param).
     auto gg_quantize_bf16_to_q4 = [&](const std::string& name, size_t rows, size_t cols) -> Q4Matrix {
         const auto& ti = gg.get_tensor(name);
-        if (ti.type != uint32_t(GgmlType::BF16)) {
-            throw std::runtime_error("Inkling2Weights::load_gguf: expected BF16 for Q4 quant of " + name);
+        const size_t rb = ggml_row_nbytes(ti.type, cols);
+        if (rb == 0) {
+            throw std::runtime_error("Inkling2Weights::load_gguf: unsupported type for Q4 quant of " + name);
         }
-        const uint16_t* src = static_cast<const uint16_t*>(gg.raw_ptr(name));
+        const uint8_t* src = static_cast<const uint8_t*>(gg.raw_ptr(name));
         const size_t n_blk = cols / 32;
         std::vector<uint8_t>  h_w(rows * (cols / 2));
         std::vector<uint16_t> h_s(rows * n_blk);
 #pragma omp parallel for schedule(static)
         for (size_t r = 0; r < rows; ++r) {
-            const uint16_t* row = src + r * cols;
+            std::vector<float> row(cols);
+            dequant_ggml_row_to_f32(ti.type, src + r * rb, cols, row.data());
             uint8_t*  dst_w = h_w.data() + r * (cols / 2);
             uint16_t* dst_s = h_s.data() + r * n_blk;
             for (size_t b = 0; b < n_blk; ++b) {
-                const uint16_t* blk = row + b * 32;
-                float vals[32];
+                const float* vals = row.data() + b * 32;
                 float amax = 0.0f;
                 for (int i = 0; i < 32; ++i) {
-                    uint32_t u = uint32_t(blk[i]) << 16;
-                    std::memcpy(&vals[i], &u, 4);
                     float av = std::fabs(vals[i]);
                     if (av > amax) amax = av;
                 }
@@ -666,7 +802,17 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
             ex.w2_amax            = gg_copy_f32(b + "ffn_down_exps.scale");
             ex.w2_outer_denom     = 1.0f;
             ex.w2_amax_per_expert = true;
-        } else if (w13_ti.type == uint32_t(GgmlType::BF16)) {
+        } else if (w13_ti.type == uint32_t(GgmlType::Q4_0) ||
+                   w13_ti.type == uint32_t(GgmlType::Q4_K) ||
+                   (std::getenv("NEFON_INK2_Q4_EXPERTS") != nullptr && ggml_row_nbytes(w13_ti.type, size_t(H)) > 0)) {
+            lw.expert_format = ExpertFormat::Q4;
+            auto m13 = gg_quantize_bf16_to_q4(b + "ffn_gate_up_exps.weight", size_t(E) * 2 * inter, size_t(H));
+            auto m2  = gg_quantize_bf16_to_q4(b + "ffn_down_exps.weight", size_t(E) * H, size_t(inter));
+            lw.q4_experts.w13_weight = m13.w;
+            lw.q4_experts.w13_scale  = m13.scale;
+            lw.q4_experts.w2_weight  = m2.w;
+            lw.q4_experts.w2_scale   = m2.scale;
+        } else if (ggml_row_nbytes(w13_ti.type, size_t(H)) > 0) {
             if (use_int8_decode) {
                 lw.expert_format = ExpertFormat::INT8;
                 auto m13 = gg_quantize_bf16_to_int8(b + "ffn_gate_up_exps.weight", size_t(E) * 2 * inter, size_t(H));

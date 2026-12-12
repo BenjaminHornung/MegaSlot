@@ -32,6 +32,7 @@ enum class ExpertFormat : uint8_t {
     MXFP8 = 1,
     BF16  = 2,
     INT8  = 3,
+    Q4    = 4,
 };
 
 struct PhysicalLayerWeights {
@@ -93,11 +94,12 @@ struct PhysicalLayerWeights {
     __nv_bfloat16* router_weight_bf16 = nullptr; // [E, H] BF16 for prefill Tensor Core GEMM
     float* router_bias   = nullptr; // [E]
 
-    // Sparse MoE experts (NVFP4, MXFP8, BF16, or INT8)
+    // Sparse MoE experts (NVFP4, MXFP8, BF16, INT8, or Q4)
     Nvfp4ExpertsView nvfp4_experts{};
     Mxfp8ExpertsView mxfp8_experts{};
     Bf16ExpertsView  bf16_experts{};
     Int8ExpertsView  int8_experts{};
+    Q4ExpertsView    q4_experts{};
 };
 
 struct Inkling2Weights {

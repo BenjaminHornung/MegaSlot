@@ -12,7 +12,10 @@ namespace hf {
 enum class GgmlType : uint32_t {
     F32   = 0,
     F16   = 1,
+    Q4_0  = 2,  // block_q4_0: 18 bytes per 32 elements (fp16 scale + 16 split-half nibble bytes)
     Q8_0  = 8,  // block_q8_0: 34 bytes per 32 elements (fp16 scale + 32 int8)
+    Q4_K  = 12, // block_q4_K: 144 bytes per 256 elements (d, dmin, 12B scales, 128B nibbles)
+    Q6_K  = 14, // block_q6_K: 210 bytes per 256 elements (128B ql, 64B qh, 16B scales, fp16 d)
     BF16  = 30,
     NVFP4 = 40, // block_nvfp4: 36 bytes per 64 elements (4 UE4M3 scales + 32 split-half E2M1 bytes)
 };

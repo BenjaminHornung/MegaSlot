@@ -84,7 +84,10 @@ size_t ggml_nbytes(uint32_t type, size_t nelems) {
     switch (type) {
         case uint32_t(GgmlType::F32):   return nelems * 4;
         case uint32_t(GgmlType::F16):   return nelems * 2;
+        case uint32_t(GgmlType::Q4_0):  return (nelems / 32) * 18;
         case uint32_t(GgmlType::Q8_0):  return (nelems / 32) * 34;
+        case uint32_t(GgmlType::Q4_K):  return (nelems / 256) * 144;
+        case uint32_t(GgmlType::Q6_K):  return (nelems / 256) * 210;
         case uint32_t(GgmlType::BF16):  return nelems * 2;
         case uint32_t(GgmlType::NVFP4): return (nelems / 64) * 36;
         default: return 0; // computed from next offset if unknown
