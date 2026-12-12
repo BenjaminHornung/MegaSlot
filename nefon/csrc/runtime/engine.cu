@@ -1738,10 +1738,15 @@ const float* HyperFoldEngine::forward_tokens(
         float* cur_post = d_post_a_;
         float* alt_post = d_post_b_;
 
-        static const bool diag_prof = (std::getenv("HF_DIAG_PROFILE_PREFILL") != nullptr);
+        static const int diag_prof_limit = []() {
+            const char* s = std::getenv("HF_DIAG_PROFILE_PREFILL");
+            if (!s) return 0;
+            int v = std::atoi(s);
+            return (v > 1) ? v : 1;
+        }();
         static int diag_prof_cnt = 0;
-        const bool do_prof = diag_prof && chunk >= 1024 && (
-            (diag_prof_cnt == 0) || (diag_prof_cnt == 1 && past_len >= 48000));
+        const bool do_prof = (diag_prof_limit > 0) && chunk >= 1024 && (
+            (diag_prof_cnt < diag_prof_limit) || (diag_prof_cnt == 1 && past_len >= 48000));
         float t_ple_ms = 0, t_hc_ms = 0, t_gdn_ms = 0, t_qsa_ms = 0, t_moe_ms = 0;
         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
         if (do_prof) {
