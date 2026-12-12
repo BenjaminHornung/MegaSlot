@@ -45,7 +45,8 @@ public:
                        const ServerConfig& cfg,
                        DSparkDrafter* dspark = nullptr,
                        DFlash2Drafter* dflash2 = nullptr,
-                       bool is_igpu = false);
+                       bool is_igpu = false,
+                       std::string session_file = {});
 
     void run();
     void stop();
@@ -99,6 +100,7 @@ private:
     DSparkDrafter* dspark_ = nullptr;
     DFlash2Drafter* dflash2_ = nullptr;
     bool is_igpu_ = false;
+    std::string session_file_;
     std::mutex gen_mtx_;
     std::vector<int32_t> cached_tokens_;
     std::vector<int32_t> snap_tokens_[Inkling2Engine::NUM_PREFIX_SNAPS];

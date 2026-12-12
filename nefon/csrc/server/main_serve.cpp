@@ -140,7 +140,23 @@ int main(int argc, char** argv) {
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "inkling-2-mini";
             }
-            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu);
+            std::string session_file;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0] != '\0') {
+                        session_file = std::string(xdg) + "/nefon/inkling2_session.bin";
+                    } else if (home && home[0] != '\0') {
+                        session_file = std::string(home) + "/.cache/nefon/inkling2_session.bin";
+                    } else {
+                        session_file = "/tmp/nefon_inkling2_session.bin";
+                    }
+                }
+            }
+            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file));
             g_inkling2_server = &server;
             std::signal(SIGPIPE, SIG_IGN);
             std::signal(SIGINT, on_signal);

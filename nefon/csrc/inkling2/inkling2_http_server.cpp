@@ -544,8 +544,10 @@ Inkling2HttpServer::Inkling2HttpServer(
     const ServerConfig& cfg,
     DSparkDrafter* dspark,
     DFlash2Drafter* dflash2,
-    bool is_igpu)
-    : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark), dflash2_(dflash2), is_igpu_(is_igpu)
+    bool is_igpu,
+    std::string session_file)
+    : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark), dflash2_(dflash2),
+      is_igpu_(is_igpu), session_file_(std::move(session_file))
 {
     auto one_id = [&](std::string_view tag) -> int32_t {
         auto v = tok_.encode(tag, true);
@@ -557,6 +559,9 @@ Inkling2HttpServer::Inkling2HttpServer(
     tok_end_msg_ = one_id("<|end_message|>");
     tok_model_   = one_id("<|message_model|>");
     forced_close_think_ = tok_.encode("<|end_message|><|message_model|><|content_text|>", true);
+    if (!session_file_.empty()) {
+        (void)engine_.load_session(session_file_, cached_tokens_, snap_tokens_);
+    }
 }
 
 void Inkling2HttpServer::stop() {
@@ -1661,6 +1666,10 @@ void Inkling2HttpServer::run() {
                 cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
     svr_ptr_ = nullptr;
+    if (!session_file_.empty() && engine_.seq_len() > 0) {
+        std::lock_guard<std::mutex> lk(gen_mtx_);
+        (void)engine_.save_session(session_file_, cached_tokens_, snap_tokens_);
+    }
 }
 
 } // namespace inkling2

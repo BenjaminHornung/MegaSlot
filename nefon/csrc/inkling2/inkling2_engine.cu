@@ -5,6 +5,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 
 namespace hf {
@@ -291,6 +294,191 @@ void Inkling2Engine::restore_prefix_snapshot(int slot) {
             d_kv_logit_bias_ + cur_pos_, 0,
             (size_t)(opts_.max_seq_len - cur_pos_) * sizeof(float), stream_));
     }
+}
+
+namespace {
+struct Ink2SessionHeader {
+    char magic[8];
+    uint32_t version;
+    int32_t cur_pos;
+    uint32_t num_logical;
+    uint32_t int8_global_kv;
+    uint64_t cached_len;
+    int32_t snap_pos[Inkling2Engine::NUM_PREFIX_SNAPS];
+    uint64_t snap_tok_len[Inkling2Engine::NUM_PREFIX_SNAPS];
+    uint64_t snap_bytes[Inkling2Engine::NUM_PREFIX_SNAPS];
+};
+} // namespace
+
+bool Inkling2Engine::save_session(
+    const std::string& path,
+    const std::vector<int32_t>& cached_tokens,
+    const std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS])
+{
+    if (path.empty() || cur_pos_ <= 0) return false;
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+
+    const std::string tmp_path = path + ".tmp";
+    std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+
+    Ink2SessionHeader hdr{};
+    std::memcpy(hdr.magic, "INK2SESS", 8);
+    hdr.version = 1;
+    hdr.cur_pos = cur_pos_;
+    hdr.num_logical = uint32_t(logical_states_.size());
+    hdr.int8_global_kv = opts_.int8_global_kv ? 1u : 0u;
+    hdr.cached_len = cached_tokens.size();
+    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+        hdr.snap_pos[s] = prefix_snaps_[s].pos;
+        hdr.snap_tok_len[s] = snap_tokens[s].size();
+        hdr.snap_bytes[s] = (prefix_snaps_[s].pos >= 0 && prefix_snaps_[s].buf) ? prefix_snaps_[s].bytes : 0;
+    }
+    f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    if (!cached_tokens.empty()) {
+        f.write(reinterpret_cast<const char*>(cached_tokens.data()), std::streamsize(cached_tokens.size() * sizeof(int32_t)));
+    }
+    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+        if (!snap_tokens[s].empty()) {
+            f.write(reinterpret_cast<const char*>(snap_tokens[s].data()), std::streamsize(snap_tokens[s].size() * sizeof(int32_t)));
+        }
+    }
+
+    std::vector<uint8_t> hbuf;
+    auto write_dev = [&](const void* d_ptr, size_t bytes) -> bool {
+        if (bytes == 0) return true;
+        hbuf.resize(bytes);
+        HF_CUDA_CHECK(cudaMemcpy(hbuf.data(), d_ptr, bytes, cudaMemcpyDeviceToHost));
+        f.write(reinterpret_cast<const char*>(hbuf.data()), std::streamsize(bytes));
+        return bool(f);
+    };
+
+    if (!write_dev(d_kv_logit_bias_, size_t(cur_pos_) * sizeof(float))) return false;
+
+    const auto& cfg = weights_.cfg;
+    const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
+    const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
+
+    for (const auto& st : logical_states_) {
+        if (st.is_global) {
+            const size_t kv_elems = (size_t)cur_pos_ * cfg.num_key_value_heads * cfg.head_dim;
+            if (st.use_int8_kv) {
+                const size_t sc_bytes = (size_t)cur_pos_ * cfg.num_key_value_heads * 4 * sizeof(__nv_bfloat16);
+                if (!write_dev(st.k_cache_i8, kv_elems) || !write_dev(st.v_cache_i8, kv_elems) ||
+                    !write_dev(st.k_scale, sc_bytes)    || !write_dev(st.v_scale, sc_bytes)) return false;
+            } else {
+                const size_t bytes = kv_elems * sizeof(__nv_bfloat16);
+                if (!write_dev(st.k_cache, bytes) || !write_dev(st.v_cache, bytes)) return false;
+            }
+        } else {
+            const size_t ring_bytes = (size_t)st.cache_slots * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+            if (!write_dev(st.k_cache, ring_bytes) || !write_dev(st.v_cache, ring_bytes)) return false;
+        }
+        if (!write_dev(st.k_conv_state, kv_conv_bytes) || !write_dev(st.v_conv_state, kv_conv_bytes) ||
+            !write_dev(st.attn_conv_state, h_conv_bytes) || !write_dev(st.mlp_conv_state, h_conv_bytes)) return false;
+    }
+
+    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+        if (hdr.snap_bytes[s] > 0) {
+            if (!write_dev(prefix_snaps_[s].buf, hdr.snap_bytes[s])) return false;
+        }
+    }
+
+    f.flush();
+    const double mib = double(f.tellp()) / (1024.0 * 1024.0);
+    f.close();
+    if (!f) return false;
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) return false;
+    std::printf("[Inkling2Session] Saved %d tokens (%.1f MiB) to %s\n", cur_pos_, mib, path.c_str());
+    return true;
+}
+
+bool Inkling2Engine::load_session(
+    const std::string& path,
+    std::vector<int32_t>& cached_tokens,
+    std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS])
+{
+    if (path.empty()) return false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+
+    Ink2SessionHeader hdr{};
+    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!f || std::memcmp(hdr.magic, "INK2SESS", 8) != 0 || hdr.version != 1) return false;
+    if (hdr.cur_pos <= 0 || hdr.cur_pos > opts_.max_seq_len) return false;
+    if (hdr.num_logical != logical_states_.size()) return false;
+    if (hdr.int8_global_kv != (opts_.int8_global_kv ? 1u : 0u)) return false;
+
+    std::vector<int32_t> tmp_cached(hdr.cached_len);
+    if (hdr.cached_len > 0) {
+        f.read(reinterpret_cast<char*>(tmp_cached.data()), std::streamsize(hdr.cached_len * sizeof(int32_t)));
+    }
+    std::vector<int32_t> tmp_snaps[NUM_PREFIX_SNAPS];
+    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+        tmp_snaps[s].resize(hdr.snap_tok_len[s]);
+        if (hdr.snap_tok_len[s] > 0) {
+            f.read(reinterpret_cast<char*>(tmp_snaps[s].data()), std::streamsize(hdr.snap_tok_len[s] * sizeof(int32_t)));
+        }
+    }
+    if (!f) return false;
+
+    std::vector<uint8_t> hbuf;
+    auto read_dev = [&](void* d_ptr, size_t bytes) -> bool {
+        if (bytes == 0) return true;
+        hbuf.resize(bytes);
+        f.read(reinterpret_cast<char*>(hbuf.data()), std::streamsize(bytes));
+        if (!f) return false;
+        HF_CUDA_CHECK(cudaMemcpy(d_ptr, hbuf.data(), bytes, cudaMemcpyHostToDevice));
+        return true;
+    };
+
+    HF_CUDA_CHECK(cudaMemset(d_kv_logit_bias_, 0, (size_t)opts_.max_seq_len * sizeof(float)));
+    if (!read_dev(d_kv_logit_bias_, size_t(hdr.cur_pos) * sizeof(float))) return false;
+
+    const auto& cfg = weights_.cfg;
+    const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
+    const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
+
+    for (auto& st : logical_states_) {
+        if (st.is_global) {
+            const size_t kv_elems = (size_t)hdr.cur_pos * cfg.num_key_value_heads * cfg.head_dim;
+            if (st.use_int8_kv) {
+                const size_t sc_bytes = (size_t)hdr.cur_pos * cfg.num_key_value_heads * 4 * sizeof(__nv_bfloat16);
+                if (!read_dev(st.k_cache_i8, kv_elems) || !read_dev(st.v_cache_i8, kv_elems) ||
+                    !read_dev(st.k_scale, sc_bytes)    || !read_dev(st.v_scale, sc_bytes)) return false;
+            } else {
+                const size_t bytes = kv_elems * sizeof(__nv_bfloat16);
+                if (!read_dev(st.k_cache, bytes) || !read_dev(st.v_cache, bytes)) return false;
+            }
+        } else {
+            const size_t ring_bytes = (size_t)st.cache_slots * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+            if (!read_dev(st.k_cache, ring_bytes) || !read_dev(st.v_cache, ring_bytes)) return false;
+        }
+        if (!read_dev(st.k_conv_state, kv_conv_bytes) || !read_dev(st.v_conv_state, kv_conv_bytes) ||
+            !read_dev(st.attn_conv_state, h_conv_bytes) || !read_dev(st.mlp_conv_state, h_conv_bytes)) return false;
+    }
+
+    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+        if (hdr.snap_bytes[s] > 0 && hdr.snap_bytes[s] == prefix_snaps_[s].bytes && prefix_snaps_[s].buf) {
+            if (!read_dev(prefix_snaps_[s].buf, hdr.snap_bytes[s])) return false;
+            prefix_snaps_[s].pos = hdr.snap_pos[s];
+        } else {
+            prefix_snaps_[s].pos = -1;
+            tmp_snaps[s].clear();
+        }
+    }
+
+    cur_pos_ = hdr.cur_pos;
+    cached_tokens = std::move(tmp_cached);
+    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) snap_tokens[s] = std::move(tmp_snaps[s]);
+    std::printf("[Inkling2Session] Resumed %d tokens (snap0=%zu, snap1=%zu) from %s\n",
+                cur_pos_, snap_tokens[0].size(), snap_tokens[1].size(), path.c_str());
+    return true;
 }
 
 // Row-major C[M, N] = A[M, K] @ B[N, K]^T  <=>  Col-major C^T[N, M] = B^T[K, N]^T @ A^T[K, M]

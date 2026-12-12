@@ -64,6 +64,17 @@ public:
     void save_prefix_snapshot(int slot);
     void restore_prefix_snapshot(int slot);
 
+    // Disk-backed session persistence (--session-resume): saves/restores active KV cache,
+    // ShortConv states, kv_logit_bias, prefix snapshots, and token histories atomically.
+    bool save_session(
+        const std::string& path,
+        const std::vector<int32_t>& cached_tokens,
+        const std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS]);
+    bool load_session(
+        const std::string& path,
+        std::vector<int32_t>& cached_tokens,
+        std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS]);
+
     // Accessors for co-trained drafters (e.g. DSpark) sharing target embed/unembed/stream/cublas.
     cudaStream_t stream() const { return stream_; }
     cublasHandle_t cublas() const { return cublas_; }
