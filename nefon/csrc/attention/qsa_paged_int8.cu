@@ -2131,9 +2131,13 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
     int past_len, int M, int query_stride,
     int vram_cap,
     const int8_t* __restrict__ t2_k, const int8_t* __restrict__ t2_v,
-    const half* __restrict__ t2_ks, const half* __restrict__ t2_vs
+    const half* __restrict__ t2_ks, const half* __restrict__ t2_vs,
+    const uint8_t* __restrict__ exact_blk_mask = nullptr,
+    const int32_t* __restrict__ d_lazy_max_blk = nullptr,
+    float comp_logit_bias = 0.0f
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
+    const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
     constexpr int TILE_T = 16;                   // 4 blocks x 4 tokens
     constexpr int K_STRIDE = 264;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
@@ -2188,6 +2192,7 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
     __shared__ float   s_corr[8][8];        // 256 B
     __shared__ int32_t s_blk[4];
     __shared__ uint8_t s_msk[4];
+    __shared__ float   s_blk_bias[4];
 
     if (lane < 8) {
         s_max[warp][lane] = -1e30f;
@@ -2222,11 +2227,15 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
         if (tid < 4) {
             const int idx = bi + tid;
             if (idx < u_cnt) {
-                s_blk[tid] = u_blks[idx];
+                const int b_id = u_blks[idx];
+                s_blk[tid] = b_id;
                 s_msk[tid] = u_msks[idx];
+                s_blk_bias[tid] = (lazy_max_blk > 0 && b_id >= 0 && b_id < lazy_max_blk &&
+                                   __ldg(exact_blk_mask + b_id) == 0) ? comp_logit_bias : 0.0f;
             } else {
                 s_blk[tid] = -1;
                 s_msk[tid] = 0u;
+                s_blk_bias[tid] = 0.0f;
             }
         }
         __syncthreads();
@@ -2295,10 +2304,11 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
             const uint8_t b_msk_l = s_msk[ti_l >> 2];
             const int tok_l = b_id_l * 4 + (ti_l & 3);
             const bool tok_ok = (b_id_l >= 0) && (((b_msk_l >> warp) & 1u) != 0u) && (tok_l <= abs_pos_m);
+            const float b_bias_l = s_blk_bias[ti_l >> 2];
             #pragma unroll
             for (int qp = 0; qp < 4; ++qp) {
                 const int q = qp * 2 + sub_q;
-                const float val = tok_ok ? s_S[warp][ti_l][q] : -1e30f;
+                const float val = tok_ok ? (s_S[warp][ti_l][q] - b_bias_l) : -1e30f;
                 float tmax = val;
                 #pragma unroll
                 for (int off = 8; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, off, 16));
@@ -3439,8 +3449,7 @@ void launch_qsa_forward(
                 return s ? (std::atoi(s) != 0) : false;
 #endif
             }();
-            if (use_sp8q && use_sparse && d_past_len == nullptr && d_span_starts == nullptr &&
-                eff_comp_bias == 0.0f) {
+            if (use_sp8q && use_sparse && d_past_len == nullptr && d_span_starts == nullptr) {
                 const int n_groups = (M + 7) / 8;
                 auto* u_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(n_groups) * QSA_UNION8_STRIDE);
                 auto* u_msks = sb.alloc_typed<uint8_t>(static_cast<size_t>(n_groups) * QSA_UNION8_STRIDE);
@@ -3450,7 +3459,8 @@ void launch_qsa_forward(
                 qsa_gqa8_sparse_fa2_8q_kernel<<<dim3(n_groups, 2), 256, 0, stream>>>(
                     q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                     u_blks, u_msks, u_cnts, attn_f16, past_len, M, query_stride,
-                    kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l);
+                    kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
+                    kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias);
             } else {
                 qsa_gqa8_int8_attend_prefill_kernel<<<dim3(M, 2), 256, 0, stream>>>(
                     q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
