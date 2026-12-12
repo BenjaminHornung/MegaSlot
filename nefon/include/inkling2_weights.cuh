@@ -17,10 +17,16 @@ struct MessageGateWeights {
     float* gain_weight         = nullptr; // [H, gate_rank] FP32
 };
 
+struct Int8Matrix {
+    int8_t* w     = nullptr; // [N, K] INT8
+    float*  scale = nullptr; // [N] FP32 per-row scale
+};
+
 enum class ExpertFormat : uint8_t {
     NVFP4 = 0,
     MXFP8 = 1,
     BF16  = 2,
+    INT8  = 3,
 };
 
 struct PhysicalLayerWeights {
@@ -41,12 +47,17 @@ struct PhysicalLayerWeights {
     __nv_bfloat16* v_input_norm = nullptr; // global layers [H]
     __nv_bfloat16* mlp_norm     = nullptr; // [H]
 
-    // Attention projections (BF16)
+    // Attention projections (BF16 + optional per-row INT8 shadows for M=1..8 decode)
     __nv_bfloat16* wq             = nullptr; // [H_q * D, H]
     __nv_bfloat16* wk             = nullptr; // [H_kv * D, H]
     __nv_bfloat16* wv             = nullptr; // [H_kv * D, H]
     __nv_bfloat16* wo             = nullptr; // [H, H_q * D]
     __nv_bfloat16* gate_attn      = nullptr; // [H_q * D, H]
+    Int8Matrix wq_i8{};
+    Int8Matrix wk_i8{};
+    Int8Matrix wv_i8{};
+    Int8Matrix wo_i8{};
+    Int8Matrix gate_attn_i8{};
     __nv_bfloat16* sink_proj      = nullptr; // [H_q, H]
     __nv_bfloat16* wr_du          = nullptr; // [H_q * d_rel, H]
     __nv_bfloat16* rel_proj       = nullptr; // [d_rel, rel_extent]
@@ -71,10 +82,11 @@ struct PhysicalLayerWeights {
     float* router_weight = nullptr; // [E, H]
     float* router_bias   = nullptr; // [E]
 
-    // Sparse MoE experts (NVFP4, MXFP8, or BF16)
+    // Sparse MoE experts (NVFP4, MXFP8, BF16, or INT8)
     Nvfp4ExpertsView nvfp4_experts{};
     Mxfp8ExpertsView mxfp8_experts{};
     Bf16ExpertsView  bf16_experts{};
+    Int8ExpertsView  int8_experts{};
 };
 
 struct Inkling2Weights {
@@ -84,7 +96,8 @@ struct Inkling2Weights {
     __nv_bfloat16* embed_norm   = nullptr; // [H]
     float* final_res_query      = nullptr; // [H]
     __nv_bfloat16* final_norm   = nullptr; // [H]
-    __nv_bfloat16* unembed      = nullptr; // [unpadded_vocab_size, H]
+    __nv_bfloat16* unembed      = nullptr; // [unpadded_vocab_size, H] (nullable if unembed_i8 is used)
+    Int8Matrix     unembed_i8{};           // [unpadded_vocab_size, H] per-row INT8 (2x faster decode)
 
     // Cross-pass message queries for loop layers [loop_num_layers, 4, H] FP32
     // Ordered as (q, k, v, mlp) per loop layer idx in [0..12).

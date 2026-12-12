@@ -607,6 +607,43 @@ __global__ void __launch_bounds__(256) k_dspark_score_cand(
     }
 }
 
+__global__ void __launch_bounds__(256) k_dspark_score_cand_i8(
+    const int8_t* __restrict__ unembed_i8,
+    const float* __restrict__ unembed_scale,
+    const float* __restrict__ corr,
+    const int32_t* __restrict__ cand_ids,
+    const float* __restrict__ cand_base,
+    int K_cand,
+    float* __restrict__ cand_scores)
+{
+    __shared__ float s_corr[kH];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int d = tid; d < kH; d += 256) s_corr[d] = corr[d];
+    __syncthreads();
+
+    const int k = blockIdx.x * 8 + warp;
+    if (k >= K_cand) return;
+    const int32_t row = cand_ids[k];
+    const uint4* u16 = reinterpret_cast<const uint4*>(unembed_i8 + (size_t)row * kH);
+    float acc = 0.0f;
+    constexpr int H16 = kH / 16;
+    for (int i = lane; i < H16; i += 32) {
+        const uint4 uv = u16[i];
+        const int8_t* ub = reinterpret_cast<const int8_t*>(&uv);
+        const int base = i * 16;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            acc += s_corr[base + j] * float(ub[j]);
+        }
+    }
+    acc = warp_sum(acc) * unembed_scale[row];
+    if (lane == 0) {
+        cand_scores[k] = cand_base[k] + acc;
+    }
+}
+
 // Argmax over K_cand=256 scores -> writes winning token ID to draft_out[step] and prev_tok[0]
 __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
     const float* __restrict__ cand_scores,
@@ -911,7 +948,12 @@ int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_
     k_dspark_final_norm<<<B, 256, 0, stream>>>(d_cur_, d_output_norm_, d_h_, B);
 
     // 4. Base logits for slots 1..7: [7, H] @ target_unembed[V, H]^T -> [7, V] FP32
-    gemm_bf16_to_f32(d_h_ + H, engine_->unembed_weight(), d_base_logits_, B - 1, vocab_unpadded_, H);
+    const auto& u_i8 = engine_->unembed_i8();
+    if (u_i8.w != nullptr) {
+        launch_gemv_int8_to_f32(d_h_ + H, u_i8.w, u_i8.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
+    } else {
+        gemm_bf16_to_f32(d_h_ + H, engine_->unembed_weight(), d_base_logits_, B - 1, vocab_unpadded_, H);
+    }
 
     // 5. Exact Top-256 candidates per slot via 4-pass radix select
     k_dspark_top_cand<<<B - 1, 1024, 0, stream>>>(
@@ -938,8 +980,13 @@ int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_
 
         const int32_t* cids = d_cand_ids_ + size_t(s) * K_CAND;
         const float* cbase  = d_cand_base_ + size_t(s) * K_CAND;
-        k_dspark_score_cand<<<K_CAND / 8, 256, 0, stream>>>(
-            engine_->unembed_weight(), d_corr_, cids, cbase, K_CAND, d_cand_scores_);
+        if (u_i8.w != nullptr) {
+            k_dspark_score_cand_i8<<<K_CAND / 8, 256, 0, stream>>>(
+                u_i8.w, u_i8.scale, d_corr_, cids, cbase, K_CAND, d_cand_scores_);
+        } else {
+            k_dspark_score_cand<<<K_CAND / 8, 256, 0, stream>>>(
+                engine_->unembed_weight(), d_corr_, cids, cbase, K_CAND, d_cand_scores_);
+        }
 
         k_dspark_argmax_cand<<<1, 256, 0, stream>>>(
             d_cand_scores_, cids, K_CAND, s, d_draft_out_, d_anchor_id_);

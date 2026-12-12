@@ -171,6 +171,24 @@ void launch_gemm_small_m_bf16_to_f32(
     int M, int N, int K,
     cudaStream_t stream);
 
+// Fast per-row INT8 vectorized 128-bit Wave32 GEMV/small-M GEMM (1 <= M <= 8, K % 16 == 0):
+//   C[M, N] = A[M, K] @ (W_i8[N, K] * scale[N])^T
+void launch_gemv_int8_to_bf16(
+    const __nv_bfloat16* A,
+    const int8_t* W_i8,
+    const float* row_scale,
+    __nv_bfloat16* C,
+    int M, int N, int K,
+    cudaStream_t stream);
+
+void launch_gemv_int8_to_f32(
+    const __nv_bfloat16* A,
+    const int8_t* W_i8,
+    const float* row_scale,
+    float* C,
+    int M, int N, int K,
+    cudaStream_t stream);
+
 // Fused batched MessageGate second stage for small num_tokens <= 8 (R multiple of 4):
 void launch_message_gate_fused_batch(
     const float* z,                   // [T, R]

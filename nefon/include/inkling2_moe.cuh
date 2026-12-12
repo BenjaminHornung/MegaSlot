@@ -37,6 +37,14 @@ struct Bf16ExpertsView {
     const __nv_bfloat16* w2_weight;     // [E, H, inter] BF16
 };
 
+// Per-row INT8 MoE layer descriptors (quantized on load from BF16 -> 2x smaller & faster).
+struct Int8ExpertsView {
+    const int8_t* w13_weight;           // [E, 2*inter, H] INT8
+    const float*  w13_scale;            // [E, 2*inter] FP32
+    const int8_t* w2_weight;            // [E, H, inter] INT8
+    const float*  w2_scale;             // [E, H] FP32
+};
+
 // Optional pre-allocated scratch for expert-grouped batched prefill (T > 1).
 struct MoePrefillScratch {
     int32_t* expert_counts  = nullptr; // [num_experts]
@@ -88,6 +96,23 @@ void launch_moe_bf16(
     const int32_t* top_k_idx,
     const float* top_k_w,
     const Bf16ExpertsView& experts,
+    __nv_bfloat16* inter_buf,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    int inter_size,
+    int top_k,
+    float gate_softcap,
+    float up_softcap,
+    cudaStream_t stream,
+    const MoePrefillScratch* prefill_scratch = nullptr,
+    int num_experts = 128);
+
+void launch_moe_int8_bf16(
+    const __nv_bfloat16* x,
+    const int32_t* top_k_idx,
+    const float* top_k_w,
+    const Int8ExpertsView& experts,
     __nv_bfloat16* inter_buf,
     __nv_bfloat16* out,
     int num_tokens,

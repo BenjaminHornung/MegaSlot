@@ -397,7 +397,54 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
     embed_norm      = gg_copy_bf16("token_embd_norm.weight");
     final_res_query = gg_copy_f32("output_res_query.weight");
     final_norm      = gg_copy_bf16("output_norm.weight");
-    unembed         = gg_copy_bf16("output.weight", size_t(cfg.unpadded_vocab_size) * H);
+    // Host OpenMP per-row BF16 -> INT8 quantizer (absmax / 127.0f per row).
+    auto gg_quantize_bf16_to_int8 = [&](const std::string& name, size_t rows, size_t cols) -> Int8Matrix {
+        const auto& ti = gg.get_tensor(name);
+        if (ti.type != uint32_t(GgmlType::BF16)) {
+            throw std::runtime_error("Inkling2Weights::load_gguf: expected BF16 for INT8 quant of " + name);
+        }
+        const uint16_t* src = static_cast<const uint16_t*>(gg.raw_ptr(name));
+        std::vector<int8_t> h_q(rows * cols);
+        std::vector<float>  h_s(rows);
+#pragma omp parallel for schedule(static)
+        for (size_t r = 0; r < rows; ++r) {
+            const uint16_t* row = src + r * cols;
+            float amax = 0.0f;
+            for (size_t c = 0; c < cols; ++c) {
+                uint32_t u = uint32_t(row[c]) << 16;
+                float v;
+                std::memcpy(&v, &u, 4);
+                float av = std::fabs(v);
+                if (av > amax) amax = av;
+            }
+            const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            h_s[r] = sc;
+            int8_t* dst = h_q.data() + r * cols;
+            for (size_t c = 0; c < cols; ++c) {
+                uint32_t u = uint32_t(row[c]) << 16;
+                float v;
+                std::memcpy(&v, &u, 4);
+                int q = int(std::lrintf(v * inv));
+                dst[c] = int8_t(std::max(-127, std::min(127, q)));
+            }
+        }
+        Int8Matrix mat;
+        mat.w     = arena.alloc_typed<int8_t>(h_q.size(), (name + ".i8").c_str());
+        mat.scale = arena.alloc_typed<float>(h_s.size(), (name + ".i8s").c_str());
+        HF_CUDA_CHECK(cudaMemcpyAsync(mat.w, h_q.data(), h_q.size(), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(mat.scale, h_s.data(), h_s.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        return mat;
+    };
+
+    const bool use_int8_decode = (std::getenv("NEFON_NO_INT8_DECODE") == nullptr);
+    if (use_int8_decode) {
+        unembed_i8 = gg_quantize_bf16_to_int8("output.weight", size_t(cfg.unpadded_vocab_size), size_t(H));
+        unembed    = nullptr;
+    } else {
+        unembed    = gg_copy_bf16("output.weight", size_t(cfg.unpadded_vocab_size) * H);
+    }
 
     // Cross-pass message queries: loop_res_query [2*n_loop, H] + loop_kv_res_query [2*n_loop, H]
     const int n_loop = cfg.core_end - cfg.core_start;
@@ -445,6 +492,14 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
         lw.wv           = gg_copy_bf16(b + "attn_v.weight");
         lw.wo           = gg_copy_bf16(b + "attn_output.weight");
         lw.gate_attn    = gg_copy_bf16(b + "attn_gate.weight");
+        if (use_int8_decode) {
+            const int q_dim = cfg.num_attention_heads * D;
+            lw.wq_i8        = gg_quantize_bf16_to_int8(b + "attn_q.weight", size_t(q_dim), size_t(H));
+            lw.wk_i8        = gg_quantize_bf16_to_int8(b + "attn_k.weight", size_t(H_kv * D), size_t(H));
+            lw.wv_i8        = gg_quantize_bf16_to_int8(b + "attn_v.weight", size_t(H_kv * D), size_t(H));
+            lw.wo_i8        = gg_quantize_bf16_to_int8(b + "attn_output.weight", size_t(H), size_t(q_dim));
+            lw.gate_attn_i8 = gg_quantize_bf16_to_int8(b + "attn_gate.weight", size_t(q_dim), size_t(H));
+        }
         lw.sink_proj    = gg_copy_bf16(b + "attn_sink_proj.weight");
         lw.wr_du        = gg_copy_bf16(b + "attn_rel.weight");
         lw.q_l2_scale   = gg_copy_bf16(b + "attn_q_clip.weight");
@@ -554,9 +609,19 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
             ex.w2_outer_denom     = 1.0f;
             ex.w2_amax_per_expert = true;
         } else if (w13_ti.type == uint32_t(GgmlType::BF16)) {
-            lw.expert_format = ExpertFormat::BF16;
-            lw.bf16_experts.w13_weight = gg_copy_bf16(b + "ffn_gate_up_exps.weight");
-            lw.bf16_experts.w2_weight  = gg_copy_bf16(b + "ffn_down_exps.weight");
+            if (use_int8_decode) {
+                lw.expert_format = ExpertFormat::INT8;
+                auto m13 = gg_quantize_bf16_to_int8(b + "ffn_gate_up_exps.weight", size_t(E) * 2 * inter, size_t(H));
+                auto m2  = gg_quantize_bf16_to_int8(b + "ffn_down_exps.weight", size_t(E) * H, size_t(inter));
+                lw.int8_experts.w13_weight = m13.w;
+                lw.int8_experts.w13_scale  = m13.scale;
+                lw.int8_experts.w2_weight  = m2.w;
+                lw.int8_experts.w2_scale   = m2.scale;
+            } else {
+                lw.expert_format = ExpertFormat::BF16;
+                lw.bf16_experts.w13_weight = gg_copy_bf16(b + "ffn_gate_up_exps.weight");
+                lw.bf16_experts.w2_weight  = gg_copy_bf16(b + "ffn_down_exps.weight");
+            }
         } else {
             throw std::runtime_error("Inkling2Weights::load_gguf: unsupported expert GGML type " +
                                      std::to_string(w13_ti.type) + " at layer " + std::to_string(l));
