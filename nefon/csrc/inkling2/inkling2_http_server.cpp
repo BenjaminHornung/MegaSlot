@@ -874,7 +874,8 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     res.prefix_hit = prefill_with_prefix_cache(prompt_ids, prompt_text, logits.data());
     const auto t_prefill = std::chrono::steady_clock::now();
 
-    const int max_tokens = std::max(1, params.max_tokens);
+    const int remaining_ctx = std::max(0, engine_.max_seq_len() - engine_.seq_len() - 1);
+    const int max_tokens = std::min(std::max(1, params.max_tokens), remaining_ctx);
     res.gen_ids.reserve(size_t(max_tokens));
     std::vector<int32_t> history = prompt_ids;
     history.reserve(prompt_ids.size() + size_t(max_tokens));
@@ -1229,7 +1230,9 @@ void Inkling2HttpServer::run() {
             : body.value("max_tokens", cfg_.default_max_tokens);
         params.max_tokens = std::min(req_max, cfg_.cap_max_tokens);
         params.stop_sequences = parse_stop_sequences(body, "stop");
-        const int req_think_budget = body.value("think_budget", -1);
+        const int req_think_budget = body.contains("think_budget")
+            ? body.value("think_budget", -1)
+            : body.value("thinking_budget", -1);
         params.think_budget = resolve_think_budget(req_think_budget, effort, params.max_tokens, disable_thinking);
         const bool stream = body.value("stream", false);
 
@@ -1260,6 +1263,19 @@ void Inkling2HttpServer::run() {
             params.forced_after_think = tok_.encode(forced_tool_str, true);
         }
         const std::vector<int32_t> prompt_ids = tok_.encode(prompt, true);
+        if (int(prompt_ids.size()) >= engine_.max_seq_len()) {
+            res.status = 400;
+            res.set_content(nlohmann::json({
+                {"error", {
+                    {"message", "Prompt length (" + std::to_string(prompt_ids.size()) +
+                                " tokens) exceeds maximum context length (" +
+                                std::to_string(engine_.max_seq_len()) + " tokens)."},
+                    {"type", "invalid_request_error"},
+                    {"code", "context_length_exceeded"}
+                }}
+            }).dump(), "application/json");
+            return;
+        }
 
         const uint64_t rid = ++req_count_;
         const std::string req_id = "chatcmpl-inkling2-" + std::to_string(rid);
@@ -1459,6 +1475,20 @@ void Inkling2HttpServer::run() {
             params.forced_after_think = tok_.encode(forced_tool_str, true);
         }
         const std::vector<int32_t> prompt_ids = tok_.encode(prompt, true);
+        if (int(prompt_ids.size()) >= engine_.max_seq_len()) {
+            res.status = 400;
+            res.set_content(nlohmann::json({
+                {"type", "error"},
+                {"error", {
+                    {"type", "invalid_request_error"},
+                    {"code", "context_length_exceeded"},
+                    {"message", "Prompt length (" + std::to_string(prompt_ids.size()) +
+                                " tokens) exceeds maximum context length (" +
+                                std::to_string(engine_.max_seq_len()) + " tokens)."}
+                }}
+            }).dump(), "application/json");
+            return;
+        }
 
         const uint64_t rid = ++req_count_;
         const std::string msg_id = "msg_inkling2_" + std::to_string(rid);
