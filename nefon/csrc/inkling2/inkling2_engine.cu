@@ -160,6 +160,7 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     moe_scratch_.expert_offsets = arena_.alloc_typed<int32_t>((size_t)cfg.n_routed_experts + 1, "moe_exp_off");
     moe_scratch_.sorted_pairs   = arena_.alloc_typed<int32_t>((size_t)T * cfg.num_experts_per_tok, "moe_sorted");
     moe_scratch_.out_f32        = arena_.alloc_typed<float>((size_t)T * H, "moe_out_f32");
+    moe_scratch_.w2_partial     = arena_.alloc_typed<__nv_bfloat16>((size_t)T * cfg.num_experts_per_tok * H, "moe_w2_partial");
 
     d_logits_ = arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * cfg.unpadded_vocab_size, "logits");
     for (int ti = 0; ti < 4; ++ti) {
@@ -307,7 +308,7 @@ void Inkling2Engine::apply_message_gate(
         launch_message_gate_fused_m1(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_out, H, R, stream_);
         return;
     }
-    if (num_tokens <= 8 && (R & 3) == 0 && R <= 256) {
+    if ((R & 3) == 0 && R <= 64) {
         launch_message_gate_fused_batch(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_out, num_tokens, H, R, stream_);
         return;
     }
@@ -336,6 +337,14 @@ void Inkling2Engine::run_layer(
     const int D = cfg.head_dim;
     const size_t th = (size_t)num_tokens * H;
     const bool is_block_boundary = (lw.layer_idx % cfg.n_layers_per_attn_res_block) == 0;
+
+    const bool lprof = (num_tokens >= 256 && logical_idx == 20 && std::getenv("NEFON_INK2_LAYER_PROF") != nullptr);
+    auto lnow = [&]() -> double {
+        if (!lprof) return 0.0;
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    double lt0 = lnow();
 
     // Save block_residual = input hidden_states
     HF_CUDA_CHECK(cudaMemcpyAsync(d_block_res_, d_hidden, th * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
@@ -383,6 +392,7 @@ void Inkling2Engine::run_layer(
         launch_rmsnorm_f32_to_bf16(v_h, lw.v_input_norm, d_norm_v_, num_tokens, H, cfg.rms_norm_eps, stream_);
     }
 
+    double lt1 = lnow(); // after pre_norm + msg_gate
     // 2. Q / K / V projections + Short Convolutions + L2Clip / RMSNorm
     gemm_bf16_or_quant(q_in, lw.wq, lw.wq_i8, lw.wq_q4, d_q_, num_tokens, H_q * D, H);
     launch_l2_clip_bf16(
@@ -418,6 +428,7 @@ void Inkling2Engine::run_layer(
         d_k_conv_, d_v_conv_, st.k_cache, st.v_cache,
         num_tokens, start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, d_pos);
 
+    double lt2 = lnow(); // after Q/K/V + sconv + KV write
     // 4. Relative Position Bias + Attention Sinks
     gemm_bf16(q_in, lw.wr_du, d_rel_st_, num_tokens, H_q * cfg.d_rel, H);
     launch_l2_clip_bf16(
@@ -431,11 +442,13 @@ void Inkling2Engine::run_layer(
     }
     gemm_bf16(q_in, lw.sink_proj, d_sinks_, num_tokens, H_q, H);
 
+    double lt3 = lnow(); // after rel_logits + sinks
     // 5. Causal Attention (SWA or Full) + Gated Output Projection + Post-Attention ShortConv
     launch_inkling2_attention_bf16(
         d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
         num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
         lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos);
+    double lt4 = lnow(); // after attention
 
     gemm_bf16_or_quant(q_in, lw.gate_attn, lw.gate_attn_i8, lw.gate_attn_q4, d_gate_out_, num_tokens, H_q * D, H);
     launch_gated_sigmoid_mul_bf16(d_attn_out_, d_gate_out_, d_attn_out_, num_tokens * H_q * D, stream_);
@@ -462,10 +475,15 @@ void Inkling2Engine::run_layer(
         apply_message_gate(lw.ctrl_mlp, d_mlp_in_, d_messages + 3 * th, d_mlp_in_, num_tokens);
     }
     launch_rmsnorm_f32_to_bf16(d_mlp_in_, lw.mlp_norm, d_proj_bf16_, num_tokens, H, cfg.rms_norm_eps, stream_);
+    double lt5 = lnow(); // after gate+wo+sconv+mlp_res+mlp_mg+mlp_norm
 
-    // 8. Sparse MoE Router (FP32) + NVFP4 / MXFP8 Experts + Post-MLP ShortConv
-    launch_bf16_to_f32(d_proj_bf16_, d_router_x_, int(th), stream_);
-    gemm_f32(d_router_x_, lw.router_weight, d_router_logits_, num_tokens, cfg.n_routed_experts, H);
+    // 8. Sparse MoE Router (BF16 WMMA on prefill, FP32 on decode) + NVFP4 / MXFP8 Experts + Post-MLP ShortConv
+    if (num_tokens >= 16 && lw.router_weight_bf16 != nullptr) {
+        gemm_bf16_to_f32(d_proj_bf16_, lw.router_weight_bf16, d_router_logits_, num_tokens, cfg.n_routed_experts, H);
+    } else {
+        launch_bf16_to_f32(d_proj_bf16_, d_router_x_, int(th), stream_);
+        gemm_f32(d_router_x_, lw.router_weight, d_router_logits_, num_tokens, cfg.n_routed_experts, H);
+    }
     launch_router_topk_f32(
         d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
         num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
@@ -502,6 +520,11 @@ void Inkling2Engine::run_layer(
     launch_sconv_static_bf16(d_sconv_bf16_, lw.mlp_sconv_weight, st.mlp_conv_state, d_proj_bf16_, num_tokens, H, stream_,
                              record_conv_hist ? st.mlp_conv_hist : nullptr);
     launch_add_f32_bf16(d_residual_, d_proj_bf16_, d_hidden, int(th), stream_);
+    double lt6 = lnow();
+    if (lprof) {
+        std::printf("[INK2 LAYER20 T=%d pos=%d] pre_mg=%.2fms qkv_sconv=%.2fms rel_bias=%.2fms attn=%.2fms o_mlpmg=%.2fms router_moe=%.2fms TOTAL=%.2fms\n",
+                    num_tokens, start_pos, lt1-lt0, lt2-lt1, lt3-lt2, lt4-lt3, lt5-lt4, lt6-lt5, lt6-lt0);
+    }
 }
 
 void Inkling2Engine::run_decode_step_body() {

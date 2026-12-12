@@ -17,7 +17,7 @@ namespace inkling2 {
 struct Inkling2EngineOptions {
     int device_id = 0;
     int max_seq_len = 32768;
-    int max_chunk_tokens = 1024;
+    int max_chunk_tokens = 2048;
     size_t vram_budget_bytes = 24ULL << 30; // 24 GiB default (weights ~18.2 GiB + KV + scratch)
 };
 

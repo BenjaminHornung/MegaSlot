@@ -51,6 +51,7 @@ struct MoePrefillScratch {
     int32_t* expert_offsets = nullptr; // [num_experts + 1]
     int32_t* sorted_pairs   = nullptr; // [max_tokens * top_k] (packed: (token << 4) | k_slot)
     float*   out_f32        = nullptr; // [max_tokens * hidden_size]
+    __nv_bfloat16* w2_partial = nullptr; // optional [max_tokens * top_k * hidden_size] lock-free w2 output
 };
 
 // Execute full Sparse MoE forward (w13 + softcapped SwiGLU -> inter_buf -> w2 weighted sum):

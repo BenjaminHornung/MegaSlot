@@ -241,8 +241,9 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
         }
 
         // MoE Router
-        lw.router_weight = load_f32(st, lp + ".mlp.gate.weight", arena, stream);
-        lw.router_bias   = load_f32(st, lp + ".mlp.gate.bias", arena, stream);
+        lw.router_weight      = load_f32(st, lp + ".mlp.gate.weight", arena, stream);
+        lw.router_weight_bf16 = load_bf16(st, lp + ".mlp.gate.weight", arena, stream);
+        lw.router_bias        = load_f32(st, lp + ".mlp.gate.bias", arena, stream);
 
         // MoE Experts: detect NVFP4 (has w13_weight_amax) vs MXFP8
         const std::string ep = lp + ".mlp.experts";
@@ -619,8 +620,9 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
         }
 
         // MoE router
-        lw.router_weight = gg_copy_f32(b + "ffn_gate_inp.weight");
-        lw.router_bias   = gg_copy_f32(b + "exp_probs_b.bias");
+        lw.router_weight      = gg_copy_f32(b + "ffn_gate_inp.weight");
+        lw.router_weight_bf16 = gg_copy_bf16(b + "ffn_gate_inp.weight");
+        lw.router_bias        = gg_copy_f32(b + "exp_probs_b.bias");
 
         // MoE experts: GGML_TYPE_NVFP4 (40) or GGML_TYPE_BF16 (30)
         const auto& w13_ti = gg.get_tensor(b + "ffn_gate_up_exps.weight");

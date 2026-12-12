@@ -90,6 +90,7 @@ struct PhysicalLayerWeights {
 
     // Sparse MoE router (FP32)
     float* router_weight = nullptr; // [E, H]
+    __nv_bfloat16* router_weight_bf16 = nullptr; // [E, H] BF16 for prefill Tensor Core GEMM
     float* router_bias   = nullptr; // [E]
 
     // Sparse MoE experts (NVFP4, MXFP8, BF16, or INT8)

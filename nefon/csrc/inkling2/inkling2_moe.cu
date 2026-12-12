@@ -1,6 +1,8 @@
 #include "inkling2_moe.cuh"
 #include "nvfp4_mxfp8.cuh"
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace hf {
 namespace inkling2 {
@@ -32,10 +34,14 @@ __device__ __forceinline__ float softcapped_swiglu(
     return g_c * g_s * u_c;
 }
 
-__device__ __constant__ float kE2M1_LUT[16] = {
-     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
+// Branchless exact FP4 E2M1 -> float (4 VALU ops, zero __constant__ waterfall loads on RDNA 3.5)
+__device__ __forceinline__ float e2m1_fast_f32(uint32_t nib) {
+    const uint32_t s = (nib & 8u) << 28;
+    const uint32_t e = (nib >> 1) & 3u;
+    const uint32_t m = nib & 1u;
+    const uint32_t bits = (e == 0u) ? (m ? 0x3F000000u : 0u) : (((126u + e) << 23) | (m << 22));
+    return __uint_as_float(s | bits);
+}
 
 // Dot product of 8 packed NVFP4 nibbles with 8 BF16 activations loaded in `xv` (uint4).
 __device__ __forceinline__ float nvfp4_dot8_bf16(uint32_t packed, uint4 xv) {
@@ -43,8 +49,8 @@ __device__ __forceinline__ float nvfp4_dot8_bf16(uint32_t packed, uint4 xv) {
     float acc = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float w0 = kE2M1_LUT[(packed >> (i * 8 + 0)) & 0xFu];
-        const float w1 = kE2M1_LUT[(packed >> (i * 8 + 4)) & 0xFu];
+        const float w0 = e2m1_fast_f32((packed >> (i * 8 + 0)) & 0xFu);
+        const float w1 = e2m1_fast_f32((packed >> (i * 8 + 4)) & 0xFu);
         acc += w0 * bf16_to_f32(xp[i].x) + w1 * bf16_to_f32(xp[i].y);
     }
     return acc;
@@ -387,7 +393,8 @@ __global__ void moe_bf16_w2_reduce_kernel(
 // ---------------------------------------------------------------------------
 // Expert-grouped batched MoE prefill (T > 1): reads each expert weight ONCE per TILE_T=4 tokens!
 // ---------------------------------------------------------------------------
-__global__ void moe_bucket_tokens_kernel(
+// Parallel 256-thread GPU bucketing (replaces 1-thread serial loop over T*top_k pairs).
+__global__ void __launch_bounds__(256) moe_bucket_tokens_kernel(
     const int32_t* __restrict__ top_k_idx,
     int32_t* __restrict__ expert_counts,
     int32_t* __restrict__ expert_offsets,
@@ -396,30 +403,59 @@ __global__ void moe_bucket_tokens_kernel(
     int top_k,
     int num_experts)
 {
-    if (threadIdx.x == 0) {
-        for (int e = 0; e < num_experts; ++e) expert_counts[e] = 0;
-        const int total = num_tokens * top_k;
-        for (int i = 0; i < total; ++i) {
-            const int e = top_k_idx[i];
-            if (e >= 0 && e < num_experts) expert_counts[e]++;
-        }
+    __shared__ int32_t s_cnt[256];
+    const int tid = threadIdx.x;
+    if (tid < num_experts) s_cnt[tid] = 0;
+    __syncthreads();
+
+    const int total = num_tokens * top_k;
+    for (int i = tid; i < total; i += 256) {
+        const int e = top_k_idx[i];
+        if (e >= 0 && e < num_experts) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
         int sum = 0;
         for (int e = 0; e < num_experts; ++e) {
             expert_offsets[e] = sum;
-            sum += expert_counts[e];
-            expert_counts[e] = expert_offsets[e]; // reuse as write cursor
+            const int c = s_cnt[e];
+            s_cnt[e] = sum; // reuse as write cursor
+            sum += c;
         }
         expert_offsets[num_experts] = sum;
-        for (int t = 0; t < num_tokens; ++t) {
-            for (int k = 0; k < top_k; ++k) {
-                const int e = top_k_idx[t * top_k + k];
-                if (e >= 0 && e < num_experts) {
-                    const int pos = expert_counts[e]++;
-                    sorted_pairs[pos] = (t << 4) | k;
-                }
-            }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < total; i += 256) {
+        const int e = top_k_idx[i];
+        if (e >= 0 && e < num_experts) {
+            const int pos = atomicAdd(&s_cnt[e], 1);
+            const int t = i / top_k;
+            const int k = i - t * top_k;
+            sorted_pairs[pos] = (t << 4) | k;
         }
     }
+}
+
+// Lock-free top_k reduction: out[t, c] = sum_{k=0..top_k-1} w2_partial[(t*top_k + k)*H + c]
+__global__ void __launch_bounds__(256) moe_reduce_topk_bf16_kernel(
+    const __nv_bfloat16* __restrict__ w2_partial,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens,
+    int hidden_size,
+    int top_k)
+{
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (t >= num_tokens || c >= hidden_size) return;
+    float sum = 0.0f;
+    const size_t base = (size_t)t * top_k * hidden_size + c;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < top_k) sum += bf16_to_f32(w2_partial[base + (size_t)k * hidden_size]);
+    }
+    out[(size_t)t * hidden_size + c] = f32_to_bf16(sum);
 }
 
 __global__ void moe_f32_to_bf16_kernel(
@@ -435,7 +471,7 @@ __global__ void moe_f32_to_bf16_kernel(
 __device__ __forceinline__ void decode_nvfp4x8(uint32_t packed, float sc_f32, float out[8]) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        out[i] = kE2M1_LUT[(packed >> (i * 4)) & 0xFu] * sc_f32;
+        out[i] = e2m1_fast_f32((packed >> (i * 4)) & 0xFu) * sc_f32;
     }
 }
 
@@ -545,6 +581,7 @@ __global__ void moe_nvfp4_w2_batched_kernel(
     float w2_outer_denom,
     bool amax_per_expert,
     float* __restrict__ out_f32,
+    __nv_bfloat16* __restrict__ w2_partial,
     int hidden_size,
     int inter_size,
     int top_k)
@@ -684,6 +721,7 @@ __global__ void moe_bf16_w2_batched_kernel(
     const int32_t* __restrict__ sorted_pairs,
     const __nv_bfloat16* __restrict__ w2_weight,
     float* __restrict__ out_f32,
+    __nv_bfloat16* __restrict__ w2_partial,
     int hidden_size,
     int inter_size,
     int top_k)
@@ -763,8 +801,8 @@ __device__ __forceinline__ void decode_nvfp4x16_to_bf16_arr(uint2 packed16, floa
     uint16_t* p1 = reinterpret_cast<uint16_t*>(&out1);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        p0[i] = f32_to_bf16_u16(kE2M1_LUT[(packed16.x >> (i * 4)) & 0xFu] * sc_f32);
-        p1[i] = f32_to_bf16_u16(kE2M1_LUT[(packed16.y >> (i * 4)) & 0xFu] * sc_f32);
+        p0[i] = f32_to_bf16_u16(e2m1_fast_f32((packed16.x >> (i * 4)) & 0xFu) * sc_f32);
+        p1[i] = f32_to_bf16_u16(e2m1_fast_f32((packed16.y >> (i * 4)) & 0xFu) * sc_f32);
     }
     *reinterpret_cast<uint4*>(dst)     = out0;
     *reinterpret_cast<uint4*>(dst + 8) = out1;
@@ -772,9 +810,7 @@ __device__ __forceinline__ void decode_nvfp4x16_to_bf16_arr(uint2 packed16, floa
 
 __device__ __forceinline__ wmma_f32x8_t wmma_bf16_16x16x16(wmma_bf16x16_t a, wmma_bf16x16_t b, wmma_f32x8_t c) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    wmma_f32x8_t res = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-    asm volatile("" : "+v"(res));
-    return res;
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
     (void)a; (void)b; return c;
 #endif
@@ -802,8 +838,9 @@ __global__ void moe_nvfp4_w13_wmma_kernel(
     float inv_up_cap)
 {
     constexpr int K_STRIDE = 72;
-    __shared__ __nv_bfloat16 s_A[64][K_STRIDE];
-    __shared__ __nv_bfloat16 s_B[32][K_STRIDE];
+    __shared__ __nv_bfloat16 s_A[128][K_STRIDE];
+    __shared__ __nv_bfloat16 s_Bg[32][K_STRIDE];
+    __shared__ __nv_bfloat16 s_Bu[32][K_STRIDE];
 
     const int e = blockIdx.y;
     const int p_begin = expert_offsets[e];
@@ -815,8 +852,8 @@ __global__ void moe_nvfp4_w13_wmma_kernel(
     const int lane = tid & 31;
     const int l16  = lane & 15;
     const int hi   = lane >> 4;
-    const int wm   = warp >> 1; // 0..1 (32 tokens per warp)
-    const int wn   = warp & 1;  // 0..1 (16 output rows per warp)
+    const int wm   = warp >> 1; // 0..3 (32 tokens per warp -> 128 tokens/CTA)
+    const int wn   = warp & 1;  // 0..1 (16 output rows per warp -> 32 rows/CTA)
     const int cta_row_base = blockIdx.x * 32;
     const int row_base     = cta_row_base + wn * 16;
 
@@ -826,22 +863,25 @@ __global__ void moe_nvfp4_w13_wmma_kernel(
     const size_t expert_w_off = (size_t)e * (2 * inter_size) * k_bytes;
     const size_t expert_s_off = (size_t)e * (2 * inter_size) * k_scales;
 
-    const int a_r0 = tid >> 3;  // 0..15
+    const int a_r0 = tid >> 3;  // 0..31 (4 passes -> 128 rows)
     const int a_k8 = tid & 7;   // 0..7
-    const int b_kb = tid & 3;   // 0..3 (4 x 16 = 64 nibbles)
-    const int b_r  = tid >> 2;  // 0..31 (all 32 N-rows covered in 1 pass!)
+    // Warps 0..3 decode gate -> s_Bg; warps 4..7 decode up -> s_Bu (1 decode/thread/K-step)
+    const bool is_up = (tid >= 128);
+    const int tid128 = tid & 127;
+    const int b_kb   = tid128 & 3;   // 0..3 (4 x 16 = 64 nibbles)
+    const int b_r    = tid128 >> 2;  // 0..31
     const int b_r_glb = min(cta_row_base + b_r, inter_size - 1);
-    const uint2* wg_row = reinterpret_cast<const uint2*>(w13_weight + expert_w_off + (size_t)b_r_glb * k_bytes);
-    const uint8_t* sg_row = w13_scale + expert_s_off + (size_t)b_r_glb * k_scales;
-    const uint2* wu_row = reinterpret_cast<const uint2*>(w13_weight + expert_w_off + (size_t)(inter_size + b_r_glb) * k_bytes);
-    const uint8_t* su_row = w13_scale + expert_s_off + (size_t)(inter_size + b_r_glb) * k_scales;
+    const size_t b_row_idx = (is_up ? (size_t)inter_size : (size_t)0) + b_r_glb;
+    const uint2* w_row = reinterpret_cast<const uint2*>(w13_weight + expert_w_off + b_row_idx * k_bytes);
+    const uint8_t* s_row = w13_scale + expert_s_off + b_row_idx * k_scales;
+    __nv_bfloat16* s_B_dst = is_up ? &s_Bu[b_r][b_kb * 16] : &s_Bg[b_r][b_kb * 16];
 
-    for (int p = p_begin; p < p_end; p += 64) {
-        const int cnt = min(64, p_end - p);
+    for (int p = p_begin; p < p_end; p += 128) {
+        const int cnt = min(128, p_end - p);
         const uint4* x_rows[4];
 #pragma unroll
         for (int t4 = 0; t4 < 4; ++t4) {
-            const int r = t4 * 16 + a_r0;
+            const int r = t4 * 32 + a_r0;
             const int pair_a = (r < cnt) ? sorted_pairs[p + r] : sorted_pairs[p];
             x_rows[t4] = reinterpret_cast<const uint4*>(x + (size_t)(pair_a >> 4) * hidden_size);
         }
@@ -851,44 +891,34 @@ __global__ void moe_nvfp4_w13_wmma_kernel(
         wmma_f32x8_t u_acc0 = {0,0,0,0,0,0,0,0};
         wmma_f32x8_t u_acc1 = {0,0,0,0,0,0,0,0};
 
+        uint2 w_cur   = w_row[b_kb];
+        uint8_t s_cur = s_row[b_kb];
         for (int k0 = 0; k0 < hidden_size; k0 += 64) {
-            const int blk0 = k0 >> 4;
             const int k8_off = (k0 >> 3) + a_k8;
 #pragma unroll
             for (int t4 = 0; t4 < 4; ++t4) {
-                *reinterpret_cast<uint4*>(&s_A[t4 * 16 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
+                *reinterpret_cast<uint4*>(&s_A[t4 * 32 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
             }
 
-            // Load & decode GATE tile into s_B[32][64]
-            decode_nvfp4x16_to_bf16_arr(
-                wg_row[blk0 + b_kb], hf::fp8_e4m3fn_to_f32(sg_row[blk0 + b_kb]),
-                &s_B[b_r][b_kb * 16]);
+            decode_nvfp4x16_to_bf16_arr(w_cur, hf::fp8_e4m3fn_to_f32(s_cur), s_B_dst);
             __syncthreads();
 
-            if (row_base < inter_size) {
+            // Software-prefetch next K-step NVFP4 weights while WMMA runs
+            if (k0 + 64 < hidden_size) {
+                const int next_blk = (k0 + 64) >> 4;
+                w_cur = w_row[next_blk + b_kb];
+                s_cur = s_row[next_blk + b_kb];
+            }
+
+            if (row_base < inter_size && wm * 32 < cnt) {
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
-                    const wmma_bf16x16_t bg = ld_bf16x16_wmma(&s_B[wn * 16 + l16][ks * 16]);
                     const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
                     const wmma_bf16x16_t a1 = ld_bf16x16_wmma(&s_A[wm * 32 + 16 + l16][ks * 16]);
+                    const wmma_bf16x16_t bg = ld_bf16x16_wmma(&s_Bg[wn * 16 + l16][ks * 16]);
+                    const wmma_bf16x16_t bu = ld_bf16x16_wmma(&s_Bu[wn * 16 + l16][ks * 16]);
                     g_acc0 = wmma_bf16_16x16x16(a0, bg, g_acc0);
                     g_acc1 = wmma_bf16_16x16x16(a1, bg, g_acc1);
-                }
-            }
-            __syncthreads();
-
-            // Reuse s_B[32][64] for UP tile
-            decode_nvfp4x16_to_bf16_arr(
-                wu_row[blk0 + b_kb], hf::fp8_e4m3fn_to_f32(su_row[blk0 + b_kb]),
-                &s_B[b_r][b_kb * 16]);
-            __syncthreads();
-
-            if (row_base < inter_size) {
-#pragma unroll
-                for (int ks = 0; ks < 4; ++ks) {
-                    const wmma_bf16x16_t bu = ld_bf16x16_wmma(&s_B[wn * 16 + l16][ks * 16]);
-                    const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
-                    const wmma_bf16x16_t a1 = ld_bf16x16_wmma(&s_A[wm * 32 + 16 + l16][ks * 16]);
                     u_acc0 = wmma_bf16_16x16x16(a0, bu, u_acc0);
                     u_acc1 = wmma_bf16_16x16x16(a1, bu, u_acc1);
                 }
@@ -902,19 +932,17 @@ __global__ void moe_nvfp4_w13_wmma_kernel(
             for (int i = 0; i < 8; ++i) {
                 const int ti0 = wm * 32 + 2 * i + hi;
                 if (ti0 < cnt) {
-                    const int pair = sorted_pairs[p + ti0];
                     const float act = softcapped_swiglu(
                         g_acc0[i] * outer_sc, u_acc0[i] * outer_sc,
                         gate_cap, inv_gate_cap, up_cap, inv_up_cap);
-                    inter_buf[((size_t)(pair >> 4) * top_k + (pair & 15)) * inter_size + out_row] = f32_to_bf16(act);
+                    inter_buf[(size_t)(p + ti0) * inter_size + out_row] = f32_to_bf16(act);
                 }
                 const int ti1 = wm * 32 + 16 + 2 * i + hi;
                 if (ti1 < cnt) {
-                    const int pair = sorted_pairs[p + ti1];
                     const float act = softcapped_swiglu(
                         g_acc1[i] * outer_sc, u_acc1[i] * outer_sc,
                         gate_cap, inv_gate_cap, up_cap, inv_up_cap);
-                    inter_buf[((size_t)(pair >> 4) * top_k + (pair & 15)) * inter_size + out_row] = f32_to_bf16(act);
+                    inter_buf[(size_t)(p + ti1) * inter_size + out_row] = f32_to_bf16(act);
                 }
             }
         }
@@ -934,12 +962,13 @@ __global__ void moe_nvfp4_w2_wmma_kernel(
     float w2_outer_denom,
     bool amax_per_expert,
     float* __restrict__ out_f32,
+    __nv_bfloat16* __restrict__ w2_partial,
     int hidden_size,
     int inter_size,
     int top_k)
 {
     constexpr int K_STRIDE = 72;
-    __shared__ __nv_bfloat16 s_A[64][K_STRIDE];
+    __shared__ __nv_bfloat16 s_A[128][K_STRIDE];
     __shared__ __nv_bfloat16 s_B[64][K_STRIDE];
 
     const int e = blockIdx.y;
@@ -952,8 +981,8 @@ __global__ void moe_nvfp4_w2_wmma_kernel(
     const int lane = tid & 31;
     const int l16  = lane & 15;
     const int hi   = lane >> 4;
-    const int wm   = warp >> 1; // 0..1 (32 tokens)
-    const int wn   = warp & 1;  // 0..1 (32 output rows)
+    const int wm   = warp >> 1; // 0..3 (32 tokens -> 128 tokens/CTA)
+    const int wn   = warp & 1;  // 0..1 (32 output rows -> 64 rows/CTA)
     const int cta_row_base = blockIdx.x * 64;
     const int row_base     = cta_row_base + wn * 32;
 
@@ -961,26 +990,22 @@ __global__ void moe_nvfp4_w2_wmma_kernel(
     const int k_bytes  = inter_size >> 1;
     const int k_scales = inter_size >> 4;
 
-    const int a_r0 = tid >> 3;  // 0..15
+    const int a_r0 = tid >> 3;  // 0..31 (4 passes -> 128 rows)
     const int a_k8 = tid & 7;   // 0..7
     const int b_kb = tid & 3;   // 0..3
-    const int b_r0 = tid >> 2;  // 0..31 (2 passes -> 64 rows)
-    const int b_r_glb0 = min(cta_row_base + b_r0, hidden_size - 1);
-    const int b_r_glb1 = min(cta_row_base + 32 + b_r0, hidden_size - 1);
-    const uint2* w_row0 = reinterpret_cast<const uint2*>(w2_weight + ((size_t)e * hidden_size + b_r_glb0) * k_bytes);
-    const uint8_t* s_row0 = w2_scale + ((size_t)e * hidden_size + b_r_glb0) * k_scales;
-    const uint2* w_row1 = reinterpret_cast<const uint2*>(w2_weight + ((size_t)e * hidden_size + b_r_glb1) * k_bytes);
-    const uint8_t* s_row1 = w2_scale + ((size_t)e * hidden_size + b_r_glb1) * k_scales;
+    const int b_r  = tid >> 2;  // 0..63 (1 pass -> all 64 rows!)
+    const int b_r_glb = min(cta_row_base + b_r, hidden_size - 1);
+    const uint2* w_row = reinterpret_cast<const uint2*>(w2_weight + ((size_t)e * hidden_size + b_r_glb) * k_bytes);
+    const uint8_t* s_row = w2_scale + ((size_t)e * hidden_size + b_r_glb) * k_scales;
 
-    for (int p = p_begin; p < p_end; p += 64) {
-        const int cnt = min(64, p_end - p);
+    for (int p = p_begin; p < p_end; p += 128) {
+        const int cnt = min(128, p_end - p);
         const uint4* x_rows[4];
 #pragma unroll
         for (int t4 = 0; t4 < 4; ++t4) {
-            const int r = t4 * 16 + a_r0;
-            const int pair_a = (r < cnt) ? sorted_pairs[p + r] : sorted_pairs[p];
-            x_rows[t4] = reinterpret_cast<const uint4*>(
-                inter_buf + ((size_t)(pair_a >> 4) * top_k + (pair_a & 15)) * inter_size);
+            const int r = t4 * 32 + a_r0;
+            const int idx_a = (r < cnt) ? (p + r) : p;
+            x_rows[t4] = reinterpret_cast<const uint4*>(inter_buf + (size_t)idx_a * inter_size);
         }
 
         wmma_f32x8_t acc00 = {0,0,0,0,0,0,0,0};
@@ -988,18 +1013,25 @@ __global__ void moe_nvfp4_w2_wmma_kernel(
         wmma_f32x8_t acc10 = {0,0,0,0,0,0,0,0};
         wmma_f32x8_t acc11 = {0,0,0,0,0,0,0,0};
 
+        uint2 w_cur   = w_row[b_kb];
+        uint8_t s_cur = s_row[b_kb];
         for (int k0 = 0; k0 < inter_size; k0 += 64) {
-            const int blk0 = k0 >> 4;
             const int k8_off = (k0 >> 3) + a_k8;
 #pragma unroll
             for (int t4 = 0; t4 < 4; ++t4) {
-                *reinterpret_cast<uint4*>(&s_A[t4 * 16 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
+                *reinterpret_cast<uint4*>(&s_A[t4 * 32 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
             }
-            decode_nvfp4x16_to_bf16_arr(w_row0[blk0 + b_kb], hf::fp8_e4m3fn_to_f32(s_row0[blk0 + b_kb]), &s_B[b_r0][b_kb * 16]);
-            decode_nvfp4x16_to_bf16_arr(w_row1[blk0 + b_kb], hf::fp8_e4m3fn_to_f32(s_row1[blk0 + b_kb]), &s_B[32 + b_r0][b_kb * 16]);
+            decode_nvfp4x16_to_bf16_arr(w_cur, hf::fp8_e4m3fn_to_f32(s_cur), &s_B[b_r][b_kb * 16]);
             __syncthreads();
 
-            if (row_base < hidden_size) {
+            // Software-prefetch next K-step NVFP4 weights while WMMA runs
+            if (k0 + 64 < inter_size) {
+                const int next_blk = (k0 + 64) >> 4;
+                w_cur = w_row[next_blk + b_kb];
+                s_cur = s_row[next_blk + b_kb];
+            }
+
+            if (row_base < hidden_size && wm * 32 < cnt) {
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
@@ -1023,17 +1055,31 @@ __global__ void moe_nvfp4_w2_wmma_kernel(
             if (ti0 < cnt) {
                 const int pair = sorted_pairs[p + ti0];
                 const int tok  = pair >> 4;
-                const float rw = top_k_w[(size_t)tok * top_k + (pair & 15)] * outer_sc;
-                if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc00[i]);
-                if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc01[i]);
+                const int ksl  = pair & 15;
+                const float rw = top_k_w[(size_t)tok * top_k + ksl] * outer_sc;
+                if (w2_partial) {
+                    const size_t base = ((size_t)tok * top_k + ksl) * hidden_size;
+                    if (out_row0 < hidden_size) w2_partial[base + out_row0] = f32_to_bf16(rw * acc00[i]);
+                    if (out_row1 < hidden_size) w2_partial[base + out_row1] = f32_to_bf16(rw * acc01[i]);
+                } else {
+                    if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc00[i]);
+                    if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc01[i]);
+                }
             }
             const int ti1 = wm * 32 + 16 + 2 * i + hi;
             if (ti1 < cnt) {
                 const int pair = sorted_pairs[p + ti1];
                 const int tok  = pair >> 4;
-                const float rw = top_k_w[(size_t)tok * top_k + (pair & 15)] * outer_sc;
-                if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc10[i]);
-                if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc11[i]);
+                const int ksl  = pair & 15;
+                const float rw = top_k_w[(size_t)tok * top_k + ksl] * outer_sc;
+                if (w2_partial) {
+                    const size_t base = ((size_t)tok * top_k + ksl) * hidden_size;
+                    if (out_row0 < hidden_size) w2_partial[base + out_row0] = f32_to_bf16(rw * acc10[i]);
+                    if (out_row1 < hidden_size) w2_partial[base + out_row1] = f32_to_bf16(rw * acc11[i]);
+                } else {
+                    if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc10[i]);
+                    if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc11[i]);
+                }
             }
         }
     }
@@ -1055,8 +1101,9 @@ __global__ void moe_bf16_w13_wmma_kernel(
     float inv_up_cap)
 {
     constexpr int K_STRIDE = 72;
-    __shared__ __nv_bfloat16 s_A[64][K_STRIDE];
-    __shared__ __nv_bfloat16 s_B[32][K_STRIDE];
+    __shared__ __nv_bfloat16 s_A[128][K_STRIDE];
+    __shared__ __nv_bfloat16 s_Bg[32][K_STRIDE];
+    __shared__ __nv_bfloat16 s_Bu[32][K_STRIDE];
 
     const int e = blockIdx.y;
     const int p_begin = expert_offsets[e];
@@ -1074,23 +1121,18 @@ __global__ void moe_bf16_w13_wmma_kernel(
     const int row_base     = cta_row_base + wn * 16;
 
     const size_t expert_off = (size_t)e * (2 * inter_size) * hidden_size;
-    const int a_r0 = tid >> 3; // 0..15
+    const int a_r0 = tid >> 3; // 0..31 (4 passes -> 128 rows)
     const int a_k8 = tid & 7;  // 0..7
-    const int b_r0 = tid >> 3; // 0..15 (2 passes -> 32 rows)
-    const int b_k8 = tid & 7;  // 0..7
-    const int br_glb0 = min(cta_row_base + b_r0, inter_size - 1);
-    const int br_glb1 = min(cta_row_base + 16 + b_r0, inter_size - 1);
-    const uint4* wg0 = reinterpret_cast<const uint4*>(w13_weight + expert_off + (size_t)br_glb0 * hidden_size);
-    const uint4* wg1 = reinterpret_cast<const uint4*>(w13_weight + expert_off + (size_t)br_glb1 * hidden_size);
-    const uint4* wu0 = reinterpret_cast<const uint4*>(w13_weight + expert_off + (size_t)(inter_size + br_glb0) * hidden_size);
-    const uint4* wu1 = reinterpret_cast<const uint4*>(w13_weight + expert_off + (size_t)(inter_size + br_glb1) * hidden_size);
+    const int br_glb = min(cta_row_base + a_r0, inter_size - 1);
+    const uint4* wg_row = reinterpret_cast<const uint4*>(w13_weight + expert_off + (size_t)br_glb * hidden_size);
+    const uint4* wu_row = reinterpret_cast<const uint4*>(w13_weight + expert_off + (size_t)(inter_size + br_glb) * hidden_size);
 
-    for (int p = p_begin; p < p_end; p += 64) {
-        const int cnt = min(64, p_end - p);
+    for (int p = p_begin; p < p_end; p += 128) {
+        const int cnt = min(128, p_end - p);
         const uint4* x_rows[4];
 #pragma unroll
         for (int t4 = 0; t4 < 4; ++t4) {
-            const int r = t4 * 16 + a_r0;
+            const int r = t4 * 32 + a_r0;
             const int pair_a = (r < cnt) ? sorted_pairs[p + r] : sorted_pairs[p];
             x_rows[t4] = reinterpret_cast<const uint4*>(x + (size_t)(pair_a >> 4) * hidden_size);
         }
@@ -1104,35 +1146,21 @@ __global__ void moe_bf16_w13_wmma_kernel(
             const int k8_off = (k0 >> 3) + a_k8;
 #pragma unroll
             for (int t4 = 0; t4 < 4; ++t4) {
-                *reinterpret_cast<uint4*>(&s_A[t4 * 16 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
+                *reinterpret_cast<uint4*>(&s_A[t4 * 32 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
             }
-            const int bk8_off = (k0 >> 3) + b_k8;
-            *reinterpret_cast<uint4*>(&s_B[b_r0][b_k8 * 8])      = wg0[bk8_off];
-            *reinterpret_cast<uint4*>(&s_B[16 + b_r0][b_k8 * 8]) = wg1[bk8_off];
+            *reinterpret_cast<uint4*>(&s_Bg[a_r0][a_k8 * 8]) = wg_row[k8_off];
+            *reinterpret_cast<uint4*>(&s_Bu[a_r0][a_k8 * 8]) = wu_row[k8_off];
             __syncthreads();
 
-            if (row_base < inter_size) {
+            if (row_base < inter_size && wm * 32 < cnt) {
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
-                    const wmma_bf16x16_t bg = ld_bf16x16_wmma(&s_B[wn * 16 + l16][ks * 16]);
                     const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
                     const wmma_bf16x16_t a1 = ld_bf16x16_wmma(&s_A[wm * 32 + 16 + l16][ks * 16]);
+                    const wmma_bf16x16_t bg = ld_bf16x16_wmma(&s_Bg[wn * 16 + l16][ks * 16]);
+                    const wmma_bf16x16_t bu = ld_bf16x16_wmma(&s_Bu[wn * 16 + l16][ks * 16]);
                     g_acc0 = wmma_bf16_16x16x16(a0, bg, g_acc0);
                     g_acc1 = wmma_bf16_16x16x16(a1, bg, g_acc1);
-                }
-            }
-            __syncthreads();
-
-            *reinterpret_cast<uint4*>(&s_B[b_r0][b_k8 * 8])      = wu0[bk8_off];
-            *reinterpret_cast<uint4*>(&s_B[16 + b_r0][b_k8 * 8]) = wu1[bk8_off];
-            __syncthreads();
-
-            if (row_base < inter_size) {
-#pragma unroll
-                for (int ks = 0; ks < 4; ++ks) {
-                    const wmma_bf16x16_t bu = ld_bf16x16_wmma(&s_B[wn * 16 + l16][ks * 16]);
-                    const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
-                    const wmma_bf16x16_t a1 = ld_bf16x16_wmma(&s_A[wm * 32 + 16 + l16][ks * 16]);
                     u_acc0 = wmma_bf16_16x16x16(a0, bu, u_acc0);
                     u_acc1 = wmma_bf16_16x16x16(a1, bu, u_acc1);
                 }
@@ -1146,15 +1174,13 @@ __global__ void moe_bf16_w13_wmma_kernel(
             for (int i = 0; i < 8; ++i) {
                 const int ti0 = wm * 32 + 2 * i + hi;
                 if (ti0 < cnt) {
-                    const int pair = sorted_pairs[p + ti0];
                     const float act = softcapped_swiglu(g_acc0[i], u_acc0[i], gate_cap, inv_gate_cap, up_cap, inv_up_cap);
-                    inter_buf[((size_t)(pair >> 4) * top_k + (pair & 15)) * inter_size + out_row] = f32_to_bf16(act);
+                    inter_buf[(size_t)(p + ti0) * inter_size + out_row] = f32_to_bf16(act);
                 }
                 const int ti1 = wm * 32 + 16 + 2 * i + hi;
                 if (ti1 < cnt) {
-                    const int pair = sorted_pairs[p + ti1];
                     const float act = softcapped_swiglu(g_acc1[i], u_acc1[i], gate_cap, inv_gate_cap, up_cap, inv_up_cap);
-                    inter_buf[((size_t)(pair >> 4) * top_k + (pair & 15)) * inter_size + out_row] = f32_to_bf16(act);
+                    inter_buf[(size_t)(p + ti1) * inter_size + out_row] = f32_to_bf16(act);
                 }
             }
         }
@@ -1169,12 +1195,13 @@ __global__ void moe_bf16_w2_wmma_kernel(
     const int32_t* __restrict__ sorted_pairs,
     const __nv_bfloat16* __restrict__ w2_weight,
     float* __restrict__ out_f32,
+    __nv_bfloat16* __restrict__ w2_partial,
     int hidden_size,
     int inter_size,
     int top_k)
 {
     constexpr int K_STRIDE = 72;
-    __shared__ __nv_bfloat16 s_A[64][K_STRIDE];
+    __shared__ __nv_bfloat16 s_A[128][K_STRIDE];
     __shared__ __nv_bfloat16 s_B[64][K_STRIDE];
 
     const int e = blockIdx.y;
@@ -1192,24 +1219,21 @@ __global__ void moe_bf16_w2_wmma_kernel(
     const int cta_row_base = blockIdx.x * 64;
     const int row_base     = cta_row_base + wn * 32;
 
-    const int a_r0 = tid >> 3;
-    const int a_k8 = tid & 7;
-    const uint4* w_rows[4];
-#pragma unroll
-    for (int t4 = 0; t4 < 4; ++t4) {
-        const int r_glb = min(cta_row_base + t4 * 16 + a_r0, hidden_size - 1);
-        w_rows[t4] = reinterpret_cast<const uint4*>(w2_weight + ((size_t)e * hidden_size + r_glb) * inter_size);
-    }
+    const int a_r0 = tid >> 3; // 0..31
+    const int a_k8 = tid & 7;  // 0..7
+    const int br0 = min(cta_row_base + a_r0, hidden_size - 1);
+    const int br1 = min(cta_row_base + 32 + a_r0, hidden_size - 1);
+    const uint4* w_row0 = reinterpret_cast<const uint4*>(w2_weight + ((size_t)e * hidden_size + br0) * inter_size);
+    const uint4* w_row1 = reinterpret_cast<const uint4*>(w2_weight + ((size_t)e * hidden_size + br1) * inter_size);
 
-    for (int p = p_begin; p < p_end; p += 64) {
-        const int cnt = min(64, p_end - p);
+    for (int p = p_begin; p < p_end; p += 128) {
+        const int cnt = min(128, p_end - p);
         const uint4* x_rows[4];
 #pragma unroll
         for (int t4 = 0; t4 < 4; ++t4) {
-            const int r = t4 * 16 + a_r0;
-            const int pair_a = (r < cnt) ? sorted_pairs[p + r] : sorted_pairs[p];
-            x_rows[t4] = reinterpret_cast<const uint4*>(
-                inter_buf + ((size_t)(pair_a >> 4) * top_k + (pair_a & 15)) * inter_size);
+            const int r = t4 * 32 + a_r0;
+            const int idx_a = (r < cnt) ? (p + r) : p;
+            x_rows[t4] = reinterpret_cast<const uint4*>(inter_buf + (size_t)idx_a * inter_size);
         }
 
         wmma_f32x8_t acc00 = {0,0,0,0,0,0,0,0};
@@ -1221,12 +1245,13 @@ __global__ void moe_bf16_w2_wmma_kernel(
             const int k8_off = (k0 >> 3) + a_k8;
 #pragma unroll
             for (int t4 = 0; t4 < 4; ++t4) {
-                *reinterpret_cast<uint4*>(&s_A[t4 * 16 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
-                *reinterpret_cast<uint4*>(&s_B[t4 * 16 + a_r0][a_k8 * 8]) = w_rows[t4][k8_off];
+                *reinterpret_cast<uint4*>(&s_A[t4 * 32 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
             }
+            *reinterpret_cast<uint4*>(&s_B[a_r0][a_k8 * 8])      = w_row0[k8_off];
+            *reinterpret_cast<uint4*>(&s_B[32 + a_r0][a_k8 * 8]) = w_row1[k8_off];
             __syncthreads();
 
-            if (row_base < hidden_size) {
+            if (row_base < hidden_size && wm * 32 < cnt) {
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
@@ -1250,17 +1275,31 @@ __global__ void moe_bf16_w2_wmma_kernel(
             if (ti0 < cnt) {
                 const int pair = sorted_pairs[p + ti0];
                 const int tok  = pair >> 4;
-                const float rw = top_k_w[(size_t)tok * top_k + (pair & 15)];
-                if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc00[i]);
-                if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc01[i]);
+                const int ksl  = pair & 15;
+                const float rw = top_k_w[(size_t)tok * top_k + ksl];
+                if (w2_partial) {
+                    const size_t base = ((size_t)tok * top_k + ksl) * hidden_size;
+                    if (out_row0 < hidden_size) w2_partial[base + out_row0] = f32_to_bf16(rw * acc00[i]);
+                    if (out_row1 < hidden_size) w2_partial[base + out_row1] = f32_to_bf16(rw * acc01[i]);
+                } else {
+                    if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc00[i]);
+                    if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc01[i]);
+                }
             }
             const int ti1 = wm * 32 + 16 + 2 * i + hi;
             if (ti1 < cnt) {
                 const int pair = sorted_pairs[p + ti1];
                 const int tok  = pair >> 4;
-                const float rw = top_k_w[(size_t)tok * top_k + (pair & 15)];
-                if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc10[i]);
-                if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc11[i]);
+                const int ksl  = pair & 15;
+                const float rw = top_k_w[(size_t)tok * top_k + ksl];
+                if (w2_partial) {
+                    const size_t base = ((size_t)tok * top_k + ksl) * hidden_size;
+                    if (out_row0 < hidden_size) w2_partial[base + out_row0] = f32_to_bf16(rw * acc10[i]);
+                    if (out_row1 < hidden_size) w2_partial[base + out_row1] = f32_to_bf16(rw * acc11[i]);
+                } else {
+                    if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc10[i]);
+                    if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc11[i]);
+                }
             }
         }
     }
@@ -1288,29 +1327,67 @@ void launch_moe_nvfp4_bf16(
 {
     if (num_tokens <= 0) return;
     if (num_tokens > 1 && prefill_scratch != nullptr) {
-        moe_bucket_tokens_kernel<<<1, 1, 0, stream>>>(
+        moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
             top_k_idx, prefill_scratch->expert_counts, prefill_scratch->expert_offsets,
             prefill_scratch->sorted_pairs, num_tokens, top_k, num_experts);
 
         const int out_elems = num_tokens * hidden_size;
-        (void)cudaMemsetAsync(prefill_scratch->out_f32, 0, (size_t)out_elems * sizeof(float), stream);
+        const bool use_partial = (num_tokens >= 16 && prefill_scratch->w2_partial != nullptr);
+        if (!use_partial) {
+            (void)cudaMemsetAsync(prefill_scratch->out_f32, 0, (size_t)out_elems * sizeof(float), stream);
+        }
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (num_tokens >= 16) {
+            static const bool kMoeProf = (std::getenv("NEFON_INK2_MOE_PROF") != nullptr);
+            static int s_moe_prof_cnt = 0;
+            const bool do_prof = kMoeProf && num_tokens >= 256 && ((s_moe_prof_cnt++ % 48) == 10);
+            cudaEvent_t ev0, ev1, ev2, ev3;
+            if (do_prof) {
+                (void)cudaEventCreate(&ev0); (void)cudaEventCreate(&ev1);
+                (void)cudaEventCreate(&ev2); (void)cudaEventCreate(&ev3);
+                (void)cudaEventRecord(ev0, stream);
+            }
+
             dim3 g13((inter_size + 31) / 32, num_experts);
-            moe_nvfp4_w13_wmma_kernel<<<g13, 128, 0, stream>>>(
+            moe_nvfp4_w13_wmma_kernel<<<g13, 256, 0, stream>>>(
                 x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
                 experts.w13_weight, experts.w13_scale, experts.w13_amax,
                 experts.w13_outer_denom, experts.w13_amax_per_expert,
                 inter_buf, hidden_size, inter_size, top_k,
                 gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
+            if (do_prof) (void)cudaEventRecord(ev1, stream);
 
             dim3 g2((hidden_size + 63) / 64, num_experts);
-            moe_nvfp4_w2_wmma_kernel<<<g2, 128, 0, stream>>>(
+            moe_nvfp4_w2_wmma_kernel<<<g2, 256, 0, stream>>>(
                 inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
                 experts.w2_weight, experts.w2_scale, experts.w2_amax,
                 experts.w2_outer_denom, experts.w2_amax_per_expert,
-                prefill_scratch->out_f32, hidden_size, inter_size, top_k);
+                prefill_scratch->out_f32, prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
+            if (do_prof) (void)cudaEventRecord(ev2, stream);
+
+            if (use_partial) {
+                dim3 gr((hidden_size + 255) / 256, num_tokens);
+                moe_reduce_topk_bf16_kernel<<<gr, 256, 0, stream>>>(
+                    prefill_scratch->w2_partial, out, num_tokens, hidden_size, top_k);
+            } else {
+                moe_f32_to_bf16_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
+                    prefill_scratch->out_f32, out, out_elems);
+            }
+            if (do_prof) {
+                (void)cudaEventRecord(ev3, stream);
+                (void)cudaEventSynchronize(ev3);
+                float t13 = 0, t2 = 0, tred = 0;
+                (void)cudaEventElapsedTime(&t13, ev0, ev1);
+                (void)cudaEventElapsedTime(&t2, ev1, ev2);
+                (void)cudaEventElapsedTime(&tred, ev2, ev3);
+                std::printf("[INK2 MOE_PROF T=%d] w13=%.2fms w2=%.2fms reduce=%.2fms sum=%.2fms\n",
+                            num_tokens, t13, t2, tred, t13 + t2 + tred);
+                std::fflush(stdout);
+                (void)cudaEventDestroy(ev0); (void)cudaEventDestroy(ev1);
+                (void)cudaEventDestroy(ev2); (void)cudaEventDestroy(ev3);
+            }
+            return;
         } else {
             dim3 g13((inter_size + 3) / 4, num_experts);
             moe_nvfp4_w13_batched_kernel<<<g13, 128, 0, stream>>>(
@@ -1325,7 +1402,7 @@ void launch_moe_nvfp4_bf16(
                 inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
                 experts.w2_weight, experts.w2_scale, experts.w2_amax,
                 experts.w2_outer_denom, experts.w2_amax_per_expert,
-                prefill_scratch->out_f32, hidden_size, inter_size, top_k);
+                prefill_scratch->out_f32, nullptr, hidden_size, inter_size, top_k);
         }
 #else
         dim3 g13((inter_size + 3) / 4, num_experts);
@@ -1341,11 +1418,17 @@ void launch_moe_nvfp4_bf16(
             inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
             experts.w2_weight, experts.w2_scale, experts.w2_amax,
             experts.w2_outer_denom, experts.w2_amax_per_expert,
-            prefill_scratch->out_f32, hidden_size, inter_size, top_k);
+            prefill_scratch->out_f32, nullptr, hidden_size, inter_size, top_k);
 #endif
 
-        moe_f32_to_bf16_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
-            prefill_scratch->out_f32, out, out_elems);
+        if (use_partial) {
+            dim3 gr((hidden_size + 255) / 256, num_tokens);
+            moe_reduce_topk_bf16_kernel<<<gr, 256, 0, stream>>>(
+                prefill_scratch->w2_partial, out, num_tokens, hidden_size, top_k);
+        } else {
+            moe_f32_to_bf16_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
+                prefill_scratch->out_f32, out, out_elems);
+        }
         return;
     }
 
@@ -1412,25 +1495,28 @@ void launch_moe_bf16(
 {
     if (num_tokens <= 0) return;
     if (num_tokens > 1 && prefill_scratch != nullptr) {
-        moe_bucket_tokens_kernel<<<1, 1, 0, stream>>>(
+        moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
             top_k_idx, prefill_scratch->expert_counts, prefill_scratch->expert_offsets,
             prefill_scratch->sorted_pairs, num_tokens, top_k, num_experts);
 
         const int out_elems = num_tokens * hidden_size;
-        (void)cudaMemsetAsync(prefill_scratch->out_f32, 0, (size_t)out_elems * sizeof(float), stream);
+        const bool use_partial = (num_tokens >= 16 && prefill_scratch->w2_partial != nullptr);
+        if (!use_partial) {
+            (void)cudaMemsetAsync(prefill_scratch->out_f32, 0, (size_t)out_elems * sizeof(float), stream);
+        }
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (num_tokens >= 16) {
             dim3 g13((inter_size + 31) / 32, num_experts);
-            moe_bf16_w13_wmma_kernel<<<g13, 128, 0, stream>>>(
+            moe_bf16_w13_wmma_kernel<<<g13, 256, 0, stream>>>(
                 x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
                 experts.w13_weight, inter_buf, hidden_size, inter_size, top_k,
                 gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
 
             dim3 g2((hidden_size + 63) / 64, num_experts);
-            moe_bf16_w2_wmma_kernel<<<g2, 128, 0, stream>>>(
+            moe_bf16_w2_wmma_kernel<<<g2, 256, 0, stream>>>(
                 inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
-                experts.w2_weight, prefill_scratch->out_f32, hidden_size, inter_size, top_k);
+                experts.w2_weight, prefill_scratch->out_f32, prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
         } else {
             dim3 g13((inter_size + 3) / 4, num_experts);
             moe_bf16_w13_batched_kernel<<<g13, 128, 0, stream>>>(
@@ -1441,7 +1527,7 @@ void launch_moe_bf16(
             dim3 g2((hidden_size + 3) / 4, num_experts);
             moe_bf16_w2_batched_kernel<<<g2, 128, 0, stream>>>(
                 inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
-                experts.w2_weight, prefill_scratch->out_f32, hidden_size, inter_size, top_k);
+                experts.w2_weight, prefill_scratch->out_f32, nullptr, hidden_size, inter_size, top_k);
         }
 #else
         dim3 g13((inter_size + 3) / 4, num_experts);
@@ -1453,11 +1539,17 @@ void launch_moe_bf16(
         dim3 g2((hidden_size + 3) / 4, num_experts);
         moe_bf16_w2_batched_kernel<<<g2, 128, 0, stream>>>(
             inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
-            experts.w2_weight, prefill_scratch->out_f32, hidden_size, inter_size, top_k);
+            experts.w2_weight, prefill_scratch->out_f32, nullptr, hidden_size, inter_size, top_k);
 #endif
 
-        moe_f32_to_bf16_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
-            prefill_scratch->out_f32, out, out_elems);
+        if (use_partial) {
+            dim3 gr((hidden_size + 255) / 256, num_tokens);
+            moe_reduce_topk_bf16_kernel<<<gr, 256, 0, stream>>>(
+                prefill_scratch->w2_partial, out, num_tokens, hidden_size, top_k);
+        } else {
+            moe_f32_to_bf16_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
+                prefill_scratch->out_f32, out, out_elems);
+        }
         return;
     }
 
@@ -1603,8 +1695,9 @@ __global__ void moe_int8_w13_wmma_kernel(
     float inv_up_cap)
 {
     constexpr int K_STRIDE = 72;
-    __shared__ __nv_bfloat16 s_A[64][K_STRIDE];
-    __shared__ __nv_bfloat16 s_B[32][K_STRIDE];
+    __shared__ __nv_bfloat16 s_A[128][K_STRIDE];
+    __shared__ __nv_bfloat16 s_Bg[32][K_STRIDE];
+    __shared__ __nv_bfloat16 s_Bu[32][K_STRIDE];
 
     const int e = blockIdx.y;
     const int p_begin = expert_offsets[e];
@@ -1625,20 +1718,22 @@ __global__ void moe_int8_w13_wmma_kernel(
     const size_t exp_s_off = (size_t)e * (2 * inter_size);
     const int a_r0 = tid >> 3;
     const int a_k8 = tid & 7;
-    const int b_k16 = tid & 3;  // 0..3 (4 x 16 = 64 int8s)
-    const int b_r   = tid >> 2; // 0..31
+    const bool is_up = (tid >= 128);
+    const int tid128 = tid & 127;
+    const int b_k16  = tid128 & 3;  // 0..3 (4 x 16 = 64 int8s)
+    const int b_r    = tid128 >> 2; // 0..31
     const int br_glb = min(cta_row_base + b_r, inter_size - 1);
-    const uint4* wg_row = reinterpret_cast<const uint4*>(w13_weight + exp_w_off + (size_t)br_glb * hidden_size);
-    const uint4* wu_row = reinterpret_cast<const uint4*>(w13_weight + exp_w_off + (size_t)(inter_size + br_glb) * hidden_size);
-    const float sg = w13_scale[exp_s_off + br_glb];
-    const float su = w13_scale[exp_s_off + inter_size + br_glb];
+    const size_t b_row_idx = (is_up ? (size_t)inter_size : (size_t)0) + br_glb;
+    const uint4* w_row = reinterpret_cast<const uint4*>(w13_weight + exp_w_off + b_row_idx * hidden_size);
+    const float sc = w13_scale[exp_s_off + b_row_idx];
+    __nv_bfloat16* s_B_dst = is_up ? &s_Bu[b_r][b_k16 * 16] : &s_Bg[b_r][b_k16 * 16];
 
-    for (int p = p_begin; p < p_end; p += 64) {
-        const int cnt = min(64, p_end - p);
+    for (int p = p_begin; p < p_end; p += 128) {
+        const int cnt = min(128, p_end - p);
         const uint4* x_rows[4];
 #pragma unroll
         for (int t4 = 0; t4 < 4; ++t4) {
-            const int r = t4 * 16 + a_r0;
+            const int r = t4 * 32 + a_r0;
             const int pair_a = (r < cnt) ? sorted_pairs[p + r] : sorted_pairs[p];
             x_rows[t4] = reinterpret_cast<const uint4*>(x + (size_t)(pair_a >> 4) * hidden_size);
         }
@@ -1653,32 +1748,20 @@ __global__ void moe_int8_w13_wmma_kernel(
             const int k16_off = (k0 >> 4) + b_k16;
 #pragma unroll
             for (int t4 = 0; t4 < 4; ++t4) {
-                *reinterpret_cast<uint4*>(&s_A[t4 * 16 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
+                *reinterpret_cast<uint4*>(&s_A[t4 * 32 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
             }
-            decode_int8x16_to_bf16_arr(wg_row[k16_off], sg, &s_B[b_r][b_k16 * 16]);
+            decode_int8x16_to_bf16_arr(w_row[k16_off], sc, s_B_dst);
             __syncthreads();
 
-            if (row_base < inter_size) {
+            if (row_base < inter_size && wm * 32 < cnt) {
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
-                    const wmma_bf16x16_t bg = ld_bf16x16_wmma(&s_B[wn * 16 + l16][ks * 16]);
                     const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
                     const wmma_bf16x16_t a1 = ld_bf16x16_wmma(&s_A[wm * 32 + 16 + l16][ks * 16]);
+                    const wmma_bf16x16_t bg = ld_bf16x16_wmma(&s_Bg[wn * 16 + l16][ks * 16]);
+                    const wmma_bf16x16_t bu = ld_bf16x16_wmma(&s_Bu[wn * 16 + l16][ks * 16]);
                     g_acc0 = wmma_bf16_16x16x16(a0, bg, g_acc0);
                     g_acc1 = wmma_bf16_16x16x16(a1, bg, g_acc1);
-                }
-            }
-            __syncthreads();
-
-            decode_int8x16_to_bf16_arr(wu_row[k16_off], su, &s_B[b_r][b_k16 * 16]);
-            __syncthreads();
-
-            if (row_base < inter_size) {
-#pragma unroll
-                for (int ks = 0; ks < 4; ++ks) {
-                    const wmma_bf16x16_t bu = ld_bf16x16_wmma(&s_B[wn * 16 + l16][ks * 16]);
-                    const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
-                    const wmma_bf16x16_t a1 = ld_bf16x16_wmma(&s_A[wm * 32 + 16 + l16][ks * 16]);
                     u_acc0 = wmma_bf16_16x16x16(a0, bu, u_acc0);
                     u_acc1 = wmma_bf16_16x16x16(a1, bu, u_acc1);
                 }
@@ -1692,15 +1775,13 @@ __global__ void moe_int8_w13_wmma_kernel(
             for (int i = 0; i < 8; ++i) {
                 const int ti0 = wm * 32 + 2 * i + hi;
                 if (ti0 < cnt) {
-                    const int pair = sorted_pairs[p + ti0];
                     const float act = softcapped_swiglu(g_acc0[i], u_acc0[i], gate_cap, inv_gate_cap, up_cap, inv_up_cap);
-                    inter_buf[((size_t)(pair >> 4) * top_k + (pair & 15)) * inter_size + out_row] = f32_to_bf16(act);
+                    inter_buf[(size_t)(p + ti0) * inter_size + out_row] = f32_to_bf16(act);
                 }
                 const int ti1 = wm * 32 + 16 + 2 * i + hi;
                 if (ti1 < cnt) {
-                    const int pair = sorted_pairs[p + ti1];
                     const float act = softcapped_swiglu(g_acc1[i], u_acc1[i], gate_cap, inv_gate_cap, up_cap, inv_up_cap);
-                    inter_buf[((size_t)(pair >> 4) * top_k + (pair & 15)) * inter_size + out_row] = f32_to_bf16(act);
+                    inter_buf[(size_t)(p + ti1) * inter_size + out_row] = f32_to_bf16(act);
                 }
             }
         }
@@ -1715,12 +1796,13 @@ __global__ void moe_int8_w2_wmma_kernel(
     const int8_t* __restrict__ w2_weight,
     const float* __restrict__ w2_scale,
     float* __restrict__ out_f32,
+    __nv_bfloat16* __restrict__ w2_partial,
     int hidden_size,
     int inter_size,
     int top_k)
 {
     constexpr int K_STRIDE = 72;
-    __shared__ __nv_bfloat16 s_A[64][K_STRIDE];
+    __shared__ __nv_bfloat16 s_A[128][K_STRIDE];
     __shared__ __nv_bfloat16 s_B[64][K_STRIDE];
 
     const int e = blockIdx.y;
@@ -1741,23 +1823,19 @@ __global__ void moe_int8_w2_wmma_kernel(
     const int a_r0  = tid >> 3;
     const int a_k8  = tid & 7;
     const int b_k16 = tid & 3;
-    const int b_r0  = tid >> 2;
-    const int br_glb0 = min(cta_row_base + b_r0, hidden_size - 1);
-    const int br_glb1 = min(cta_row_base + 32 + b_r0, hidden_size - 1);
-    const uint4* w_row0 = reinterpret_cast<const uint4*>(w2_weight + ((size_t)e * hidden_size + br_glb0) * inter_size);
-    const uint4* w_row1 = reinterpret_cast<const uint4*>(w2_weight + ((size_t)e * hidden_size + br_glb1) * inter_size);
-    const float s0 = w2_scale[(size_t)e * hidden_size + br_glb0];
-    const float s1 = w2_scale[(size_t)e * hidden_size + br_glb1];
+    const int b_r   = tid >> 2; // 0..63
+    const int br_glb = min(cta_row_base + b_r, hidden_size - 1);
+    const uint4* w_row = reinterpret_cast<const uint4*>(w2_weight + ((size_t)e * hidden_size + br_glb) * inter_size);
+    const float sc = w2_scale[(size_t)e * hidden_size + br_glb];
 
-    for (int p = p_begin; p < p_end; p += 64) {
-        const int cnt = min(64, p_end - p);
+    for (int p = p_begin; p < p_end; p += 128) {
+        const int cnt = min(128, p_end - p);
         const uint4* x_rows[4];
 #pragma unroll
         for (int t4 = 0; t4 < 4; ++t4) {
-            const int r = t4 * 16 + a_r0;
-            const int pair_a = (r < cnt) ? sorted_pairs[p + r] : sorted_pairs[p];
-            x_rows[t4] = reinterpret_cast<const uint4*>(
-                inter_buf + ((size_t)(pair_a >> 4) * top_k + (pair_a & 15)) * inter_size);
+            const int r = t4 * 32 + a_r0;
+            const int idx_a = (r < cnt) ? (p + r) : p;
+            x_rows[t4] = reinterpret_cast<const uint4*>(inter_buf + (size_t)idx_a * inter_size);
         }
 
         wmma_f32x8_t acc00 = {0,0,0,0,0,0,0,0};
@@ -1770,13 +1848,12 @@ __global__ void moe_int8_w2_wmma_kernel(
             const int k16_off = (k0 >> 4) + b_k16;
 #pragma unroll
             for (int t4 = 0; t4 < 4; ++t4) {
-                *reinterpret_cast<uint4*>(&s_A[t4 * 16 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
+                *reinterpret_cast<uint4*>(&s_A[t4 * 32 + a_r0][a_k8 * 8]) = x_rows[t4][k8_off];
             }
-            decode_int8x16_to_bf16_arr(w_row0[k16_off], s0, &s_B[b_r0][b_k16 * 16]);
-            decode_int8x16_to_bf16_arr(w_row1[k16_off], s1, &s_B[32 + b_r0][b_k16 * 16]);
+            decode_int8x16_to_bf16_arr(w_row[k16_off], sc, &s_B[b_r][b_k16 * 16]);
             __syncthreads();
 
-            if (row_base < hidden_size) {
+            if (row_base < hidden_size && wm * 32 < cnt) {
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const wmma_bf16x16_t a0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
@@ -1800,17 +1877,31 @@ __global__ void moe_int8_w2_wmma_kernel(
             if (ti0 < cnt) {
                 const int pair = sorted_pairs[p + ti0];
                 const int tok  = pair >> 4;
-                const float rw = top_k_w[(size_t)tok * top_k + (pair & 15)];
-                if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc00[i]);
-                if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc01[i]);
+                const int ksl  = pair & 15;
+                const float rw = top_k_w[(size_t)tok * top_k + ksl];
+                if (w2_partial) {
+                    const size_t base = ((size_t)tok * top_k + ksl) * hidden_size;
+                    if (out_row0 < hidden_size) w2_partial[base + out_row0] = f32_to_bf16(rw * acc00[i]);
+                    if (out_row1 < hidden_size) w2_partial[base + out_row1] = f32_to_bf16(rw * acc01[i]);
+                } else {
+                    if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc00[i]);
+                    if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc01[i]);
+                }
             }
             const int ti1 = wm * 32 + 16 + 2 * i + hi;
             if (ti1 < cnt) {
                 const int pair = sorted_pairs[p + ti1];
                 const int tok  = pair >> 4;
-                const float rw = top_k_w[(size_t)tok * top_k + (pair & 15)];
-                if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc10[i]);
-                if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc11[i]);
+                const int ksl  = pair & 15;
+                const float rw = top_k_w[(size_t)tok * top_k + ksl];
+                if (w2_partial) {
+                    const size_t base = ((size_t)tok * top_k + ksl) * hidden_size;
+                    if (out_row0 < hidden_size) w2_partial[base + out_row0] = f32_to_bf16(rw * acc10[i]);
+                    if (out_row1 < hidden_size) w2_partial[base + out_row1] = f32_to_bf16(rw * acc11[i]);
+                } else {
+                    if (out_row0 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row0], rw * acc10[i]);
+                    if (out_row1 < hidden_size) atomicAdd(&out_f32[(size_t)tok * hidden_size + out_row1], rw * acc11[i]);
+                }
             }
         }
     }
@@ -1839,25 +1930,34 @@ void launch_moe_int8_bf16(
     if (num_tokens <= 0) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (num_tokens >= 16 && prefill_scratch != nullptr) {
-        moe_bucket_tokens_kernel<<<1, 1, 0, stream>>>(
+        moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
             top_k_idx, prefill_scratch->expert_counts, prefill_scratch->expert_offsets,
             prefill_scratch->sorted_pairs, num_tokens, top_k, num_experts);
         const int out_elems = num_tokens * hidden_size;
-        (void)cudaMemsetAsync(prefill_scratch->out_f32, 0, (size_t)out_elems * sizeof(float), stream);
+        const bool use_partial = (prefill_scratch->w2_partial != nullptr);
+        if (!use_partial) {
+            (void)cudaMemsetAsync(prefill_scratch->out_f32, 0, (size_t)out_elems * sizeof(float), stream);
+        }
 
         dim3 g13((inter_size + 31) / 32, num_experts);
-        moe_int8_w13_wmma_kernel<<<g13, 128, 0, stream>>>(
+        moe_int8_w13_wmma_kernel<<<g13, 256, 0, stream>>>(
             x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
             experts.w13_weight, experts.w13_scale, inter_buf, hidden_size, inter_size, top_k,
             gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
 
         dim3 g2((hidden_size + 63) / 64, num_experts);
-        moe_int8_w2_wmma_kernel<<<g2, 128, 0, stream>>>(
+        moe_int8_w2_wmma_kernel<<<g2, 256, 0, stream>>>(
             inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
-            experts.w2_weight, experts.w2_scale, prefill_scratch->out_f32, hidden_size, inter_size, top_k);
+            experts.w2_weight, experts.w2_scale, prefill_scratch->out_f32, prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
 
-        moe_f32_to_bf16_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
-            prefill_scratch->out_f32, out, out_elems);
+        if (use_partial) {
+            dim3 gr((hidden_size + 255) / 256, num_tokens);
+            moe_reduce_topk_bf16_kernel<<<gr, 256, 0, stream>>>(
+                prefill_scratch->w2_partial, out, num_tokens, hidden_size, top_k);
+        } else {
+            moe_f32_to_bf16_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
+                prefill_scratch->out_f32, out, out_elems);
+        }
         return;
     }
 #endif
