@@ -138,12 +138,23 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--tier2-kv` | *(off)* | Enable 20 GiB host-DRAM overflow KV cache beyond VRAM capacity |
 | `--no-prefix-ring` | *(enabled)* | Disable the host-DRAM prefix cache ring |
 | `--prefix-ring-gib <GiB>` | `24` | Size of the prefix cache ring. PHOTON prefills write their 2,048-token boundaries into it; a later turn restores them instead of re-prefilling. Each 16 GiB holds about 485 boundaries and 88 recurrent states |
+| `--prefix-kv-pct <50..92>` | `67` | Percentage of `PrefixRing` bytes dedicated to KV chunks (`85` gives ~618 KV chunks / 1.26M tok + 39 state slots per 16 GiB) |
+| `--prefix-spill-dir <dir>` | *(off)* | Optional L3 NVMe spillover directory for evicted protected KV chunks, recurrent states, and per-prefix GDN checkpoints (persists across graceful restarts; mutually exclusive with `--prefix-ring-file`) |
+| `--prefix-spill-gib <GiB>` | `64` | L3 NVMe spillover disk budget in GiB when `--prefix-spill-dir` is set |
+| `--prefix-ring-file <path>` | *(off)* | Optional sparse SSD-backed `mmap` file for `PrefixRing` (`0 GiB` locked RAM; mutually exclusive with `--prefix-spill-dir`) |
+| `--mmap-ngram` | *(off)* | Read-only `mmap` of the 128 EXL3-4bpw PLE n-gram shards directly from SSD (~9.84 GiB host RAM saved, >2× faster startup) |
 | `--session-resume` | *(off)* | In-place session resume and guest requests (see below; off by default) |
 | `--version` | | Print the version and exit |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
 | `--max-context <tok>` | `0` (auto) | Optional override for reported/enforced max context length |
 | `--default-max-tokens <tok>` | `4096` | Default `max_tokens` when omitted by the client |
 | `--think-budget <tok>` | `-1` (off) | Cap on `<think>` tokens per request. Once spent, thinking is closed so the rest of `max_tokens` goes to the answer / tool call. `0` = half of the request's `max_tokens`, negative = off. Off by default: forcing `</think>` changes what the model writes |
+
+A request can also ask for a thinking budget with `thinking_budget` (OpenAI route) or `thinking.budget_tokens` (Anthropic route, also read on the OpenAI route). It can only tighten the server's `--think-budget`; when that is off, the request's budget applies on its own. At least 256 tokens of `max_tokens` always stay for the answer.
+
+`--think-budget-from-effort` (off by default) makes a request that sends no explicit budget get one from its `reasoning_effort`, as a share of its `max_tokens`: `minimal` 1/8, `low` 1/4, `medium` 1/2, `high` 3/4. `xhigh`, `max`, `off` and missing efforts set no budget. The usual rules still apply: it can only tighten `--think-budget`, and 256 tokens stay for the answer.
+
+`GET /metrics` serves Prometheus text: request, token, prefill/decode time, speculative-step and cache-hit counters, `nefon_finish_total{reason=...}` (so a `length` stop is visible), `nefon_think_budget_forced_total`, and live gauges. Rates come from the change between two scrapes.
 
 ## Prefill Profiles (Levels 1–4) & Usage Guide
 

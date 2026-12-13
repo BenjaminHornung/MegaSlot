@@ -49,6 +49,14 @@ public:
     // Load all 128 ngram_embedding trellis shards contiguously into HugePage host slab.
     void load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes) const;
 
+    struct NgramShardLocation {
+        std::string path;
+        size_t file_offset = 0;
+        size_t nbytes = 0;
+    };
+    // Return file path + offset + byte size of all 128 ngram_embedding shards for direct mmap.
+    std::vector<NgramShardLocation> get_ngram_shard_locations() const;
+
 private:
     struct MappedFile {
         std::string path;

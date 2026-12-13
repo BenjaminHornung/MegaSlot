@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -38,12 +39,16 @@ struct ServerConfig {
     // >0 fixed budget, 0 = half of the request's max_tokens, <0 off (the default: forcing
     // </think> changes what the model writes, so an operator has to ask for it).
     int think_budget = -1;
+    // Derive a thinking budget from the request's reasoning_effort (see effort_think_budget) when the
+    // request sends no explicit budget. Off by default for the same reason as think_budget.
+    bool think_budget_from_effort = false;
     int photon_threshold = 8192;
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
 // Exposes:
 //   GET  /health
+//   GET  /metrics  (Prometheus text: cumulative request/token/time/spec counters and gauges)
 //   GET  /v1/models
 //   POST /v1/chat/completions  (streaming SSE & non-streaming, reasoning_content, tool_calls, timings)
 class OpenAiHttpServer {
@@ -96,6 +101,18 @@ private:
     std::atomic<uint64_t> err_count_{0};
     std::atomic<bool> busy_{false};
     float calibrated_m1_ms_[2] = {0.0f, 0.0f}; // [0]=dense (<2048), [1]=sparse (>=2048); guarded by gen_mtx_
+    // Cumulative totals for GET /metrics. Times are microseconds so they stay integral atomics.
+    struct Stats {
+        std::atomic<uint64_t> completed{0}, cancelled{0}, zero_output{0};
+        std::atomic<uint64_t> prompt_tokens{0}, prefix_hit_tokens{0}, output_tokens{0}, reasoning_tokens{0};
+        std::atomic<uint64_t> prefill_us{0}, decode_us{0}, decode_tokens{0};
+        std::atomic<uint64_t> spec_steps{0}, spec_accepted{0}, m1_steps{0}, think_forced{0};
+    } stats_;
+    std::mutex finish_mtx_;
+    std::map<std::string, uint64_t> finish_; // completed requests by finish/stop reason
+    void record_request(size_t in, int hit, int out, double prefill_ms, double decode_ms,
+                        int spec_steps, int spec_accepted, int m1_steps,
+                        const std::string& reason, bool think_forced, int reasoning);
     void* svr_ptr_ = nullptr;
 };
 

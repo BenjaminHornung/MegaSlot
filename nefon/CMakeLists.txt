@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.3.0 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.0 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.3.0 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.0 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -72,6 +72,7 @@ set(NEFON_GPU_SOURCES
 
 set(NEFON_HOST_SOURCES
     csrc/runtime/safetensors_loader.cpp
+    csrc/runtime/prefix_disk_spill.cpp
     csrc/tokenizer/qwen4_tokenizer.cpp
     csrc/tokenizer/qwen4_chat_encoder.cpp
       csrc/multimodal/video_ingest.cpp
@@ -138,6 +139,11 @@ include(CTest)
 set(NEFON_TEST_MODEL_DIR "" CACHE PATH
     "Qwen4-35B-A3B EXL3 model directory; when set, model-backed tests are registered in ctest")
 if(BUILD_TESTING)
+    if(NEFON_USE_HIP)
+        set_source_files_properties(
+            tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
+            PROPERTIES LANGUAGE HIP)
+    endif()
     # Streaming UTF-8 decoder (CPU).
     add_executable(test_utf8_stream tests/test_utf8_stream.cpp)
     target_link_libraries(test_utf8_stream PRIVATE nefon_core)
@@ -151,6 +157,10 @@ if(BUILD_TESTING)
     add_executable(test_tool_call_params tests/test_tool_call_params.cpp)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
+
+    add_executable(test_prefix_disk_spill tests/test_prefix_disk_spill.cpp)
+    target_link_libraries(test_prefix_disk_spill PRIVATE nefon_core)
+    add_test(NAME prefix_disk_spill COMMAND test_prefix_disk_spill)
 
     # Video/image ingestion: source policy, sniffing, base64, token planning, placeholders (CPU).
     add_executable(test_video_ingest tests/test_video_ingest.cpp)
@@ -191,6 +201,11 @@ if(BUILD_TESTING)
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
     target_include_directories(test_photon_prefix_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME photon_prefix_layout COMMAND test_photon_prefix_layout)
+
+    # CPU-only: how a client's thinking budget combines with the server default.
+    add_executable(test_think_budget tests/test_think_budget.cpp)
+    target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME think_budget COMMAND test_think_budget)
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

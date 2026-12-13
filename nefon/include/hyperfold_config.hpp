@@ -108,6 +108,11 @@ struct EngineRuntimeConfig {
     bool photon_mode_b = false;          // false = Mode A Skip-KV (high recall); true = Mode B RecGen (8x KV)
     bool alloc_prefix_ring = true;       // HugePage DRAM Prefix Imprint Ring
     size_t prefix_ring_gib = 24;         // Configurable PrefixRing size in GiB
+    std::string prefix_ring_file;        // Optional sparse SSD-backed mmap file for PrefixRing (0 GiB locked RAM)
+    bool mmap_ngram = false;             // Read-only mmap of 128 PLE ngram shards directly from SSD (~9.8 GiB RAM saved)
+    int prefix_kv_pct = 67;              // % of PrefixRing bytes allocated to KV chunks (67 = 2/3 default, 85 recommended for 200K+ multi-user)
+    std::string prefix_spill_dir;        // Optional L3 NVMe cold spillover directory (empty = disabled)
+    size_t prefix_spill_gib = 64;        // L3 NVMe disk budget in GiB when prefix_spill_dir is set
     bool alloc_tier2_cold_kv = false;    // 20 GiB HugePage Tier-2 Cold QSA KV spillover
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved
