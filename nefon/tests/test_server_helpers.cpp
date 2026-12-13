@@ -652,6 +652,13 @@ void test_adaptive_spec_controller() {
         for (int i = 0; i < 10; ++i) sc.observe_m1(6.0, false);
         check(sc.use_spec && sc.cur_k == 2,
               "controller re-enables spec at K=2 after M=1 cooldown expires");
+        // Phase transition (e.g. closing </think>) exits M=1 cooldown immediately
+        for (int i = 0; i < 8; ++i) sc.observe_spec(0, 1, 11.5, false);
+        check(!sc.use_spec && sc.m1_cooldown == 14 && sc.m1_backoff == 18,
+              "M=1 backoff caps smoothly at 18");
+        sc.notify_phase_transition();
+        check(sc.use_spec && sc.m1_cooldown == 0 && sc.cur_k == 3 && sc.m1_backoff == 10,
+              "notify_phase_transition re-enables spec immediately");
     }
 }
 

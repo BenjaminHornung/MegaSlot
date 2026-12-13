@@ -971,6 +971,7 @@ void OpenAiHttpServer::run() {
                     if (cont && think.due()) {
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
                                                  force_tool.consume_for_think_close());
+                        spec.notify_phase_transition();
                     }
                 }
                 if (spec.m1_seeded) calibrated_m1_ms_[spec_bucket] = spec.m1_ms_per_tok;
@@ -1249,6 +1250,7 @@ void OpenAiHttpServer::run() {
                         if (cont && think.due()) {
                             cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
                                                      force_tool.consume_for_think_close());
+                            spec.notify_phase_transition();
                             flush_sse();
                         }
                     }
@@ -1595,6 +1597,7 @@ void OpenAiHttpServer::run() {
                     if (cont && think.due()) {
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
                                                  force_tool.consume_for_think_close());
+                        spec.notify_phase_transition();
                     }
                 }
                 if (spec.m1_seeded) calibrated_m1_ms_[spec_bucket] = spec.m1_ms_per_tok;
@@ -1944,6 +1947,7 @@ void OpenAiHttpServer::run() {
                         if (cont && think.due()) {
                             cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
                                                      force_tool.consume_for_think_close());
+                            spec.notify_phase_transition();
                             flush_ev();
                         }
                     }
