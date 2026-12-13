@@ -615,6 +615,8 @@ void OpenAiHttpServer::run() {
             {"seq_len", engine_.seq_len()},
             {"dfly2_enabled", engine_.has_dfly2()},
             {"dfly2_vram_mib", engine_.vram_dfly2_mib()},
+            {"dflash2_enabled", engine_.has_dflash2()},
+            {"dflash2_vram_mib", engine_.vram_dflash2_mib()},
             {"mtp_enabled", engine_.has_mtp()},
             {"photon_enabled", engine_.has_photon()},
             {"photon_dsa_enabled", engine_.has_photon() && std::getenv("HF_PHOTON_DSA") != nullptr && std::atoi(std::getenv("HF_PHOTON_DSA")) != 0},
@@ -941,7 +943,7 @@ void OpenAiHttpServer::run() {
                         break;
                     }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const int spec_room = engine_.has_dfly2()
+                    const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
                     const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
@@ -1216,7 +1218,7 @@ void OpenAiHttpServer::run() {
                             break;
                         }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = engine_.has_dfly2()
+                        const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
                         const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
@@ -1567,7 +1569,7 @@ void OpenAiHttpServer::run() {
                 while (cont) {
                     if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const int spec_room = engine_.has_dfly2()
+                    const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
                     const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
@@ -1913,7 +1915,7 @@ void OpenAiHttpServer::run() {
                     while (cont && sink.is_writable()) {
                         if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = engine_.has_dfly2()
+                        const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
                         const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);

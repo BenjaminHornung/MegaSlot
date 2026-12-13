@@ -515,7 +515,7 @@ __global__ __launch_bounds__(256)
 void gr_up_mma_128cta_fused_kernel(
     const half* __restrict__ t_f16,      // [M, 256]
     const half* __restrict__ up_w,       // [4, 2048, 256]
-    const float* __restrict__ normed_f32,// [M, 4, 2048]
+    const half* __restrict__ normed_f16, // [M, 4, 2048] FP16 (saves 10.4 MiB/step FP32 DRAM!)
     half* __restrict__ mixed_f16         // [M, 2048]
 ) {
     constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
@@ -585,7 +585,7 @@ void gr_up_mma_128cta_fused_kernel(
         #pragma unroll
         for (int hh = 0; hh < 4; ++hh) {
             const float g = s_g[hh][0][m][dl] + s_g[hh][1][m][dl];
-            sum = fmaf(1.0f / (1.0f + __expf(-g)), __ldg(normed_f32 + (static_cast<size_t>(m) * 4 + hh) * D + dc), sum);
+            sum = fmaf(1.0f / (1.0f + __expf(-g)), __half2float(__ldg(normed_f16 + (static_cast<size_t>(m) * 4 + hh) * D + dc)), sum);
         }
         mixed_f16[static_cast<size_t>(m) * D + dc] = __float2half(sum * 0.25f);
     }
@@ -719,7 +719,7 @@ void launch_gated_residual_mix(
     cudaStream_t stream
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
-    float* normed_f32 = (M <= 8) ? sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM) : nullptr;
+    float* normed_f32 = (M == 1) ? sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM) : nullptr;
     auto*  normed_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
     auto*  t_f16      = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_RANK);
 
@@ -753,7 +753,7 @@ void launch_gated_residual_mix(
             gr_down_mma_epilogue_kernel<MF, K_SPLITS><<<MF, 260, 0, stream>>>(
                 partials, t_f16, out_post_f32, down_rows);
             gr_up_mma_128cta_fused_kernel<MF><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
-                t_f16, gr.up, normed_f32, out_mixed_f16);
+                t_f16, gr.up, normed_f16, out_mixed_f16);
         };
         switch (M) {
             case 2: dispatch_m.template operator()<2>(); break;
