@@ -118,7 +118,9 @@ public:
         float temperature,
         uint64_t rng_seed,
         int64_t* h_draft_out,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        float top_p = 1.0f,
+        int top_k = 0);
 
     // Device buffers populated by select_candidates() for exact stochastic Leviathan verification:
     //   draft_cand_ids():   [draft_k, SEL_TOP_K] int32 candidate vocab IDs

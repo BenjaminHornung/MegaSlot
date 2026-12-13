@@ -4953,7 +4953,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     int64_t draft_tokens[Qwen4DFlash2::BLOCK_SIZE] = {};
     const int nd = dflash2_.select_candidates(
         pending_token, d_logits_, ModelConfig::VOCAB_SIZE, draft_k,
-        params.temperature, params.seed ^ step_counter, draft_tokens, stream_compute_);
+        params.temperature, params.seed ^ step_counter, draft_tokens, stream_compute_,
+        params.top_p, params.top_k);
     if (td1) HF_CUDA_CHECK(cudaEventRecord(td1, stream_compute_));
 
     // 4. Parallel target verify + exact Leviathan accept/reject (using sparse top-16 q_rows when T>0) + commit + tap ingest

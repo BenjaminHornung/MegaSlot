@@ -1084,7 +1084,9 @@ int Qwen4DFlash2::select_candidates(
     float temperature,
     uint64_t rng_seed,
     int64_t* h_draft_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float top_p,
+    int top_k)
 {
     draft_k = std::max(1, std::min(draft_k, MAX_DRAFT));
 
@@ -1151,18 +1153,38 @@ int Qwen4DFlash2::select_candidates(
                 sum += probs[c];
             }
             const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / float(SEL_TOP_K));
-            for (int c = 0; c < SEL_TOP_K; ++c) {
-                h_q_probs_[e][c] = probs[c] * inv_sum;
-            }
-            float r = next_u01() * sum;
-            float cum = 0.0f;
-            chosen = SEL_TOP_K - 1;
-            for (int c = 0; c < SEL_TOP_K; ++c) {
-                cum += probs[c];
-                if (r <= cum) {
-                    chosen = c;
-                    break;
+            for (int c = 0; c < SEL_TOP_K; ++c) probs[c] *= inv_sum;
+
+            // Align draft q distribution with request top_k / top_p truncation for higher Leviathan acceptance
+            const int eff_k = (top_k > 0 && top_k < SEL_TOP_K) ? top_k : SEL_TOP_K;
+            const bool do_top_p = (top_p > 0.0f && top_p < 0.9999f);
+            if (eff_k < SEL_TOP_K || do_top_p) {
+                int order[SEL_TOP_K];
+                for (int c = 0; c < SEL_TOP_K; ++c) order[c] = c;
+                std::sort(order, order + SEL_TOP_K, [&](int a, int b) { return probs[a] > probs[b]; });
+                float kept_sum = 0.0f;
+                int keep_n = 0;
+                for (int i = 0; i < eff_k; ++i) {
+                    kept_sum += probs[order[i]];
+                    ++keep_n;
+                    if (do_top_p && kept_sum >= top_p) break;
                 }
+                for (int i = keep_n; i < SEL_TOP_K; ++i) probs[order[i]] = 0.0f;
+                const float inv_k = (kept_sum > 0.0f) ? (1.0f / kept_sum) : 1.0f;
+                for (int c = 0; c < SEL_TOP_K; ++c) probs[c] *= inv_k;
+            }
+
+            for (int c = 0; c < SEL_TOP_K; ++c) {
+                h_q_probs_[e][c] = probs[c];
+            }
+            float r = next_u01();
+            float cum = 0.0f;
+            chosen = best_c;
+            for (int c = 0; c < SEL_TOP_K; ++c) {
+                if (probs[c] <= 0.0f) continue;
+                cum += probs[c];
+                chosen = c;
+                if (r <= cum) break;
             }
         }
         prev_tok = int64_t(h_cids[e][chosen]);
