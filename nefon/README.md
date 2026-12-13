@@ -145,6 +145,12 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--default-max-tokens <tok>` | `4096` | Default `max_tokens` when omitted by the client |
 | `--think-budget <tok>` | `-1` (off) | Cap on `<think>` tokens per request. Once spent, thinking is closed so the rest of `max_tokens` goes to the answer / tool call. `0` = half of the request's `max_tokens`, negative = off. Off by default: forcing `</think>` changes what the model writes |
 
+A request can also ask for a thinking budget with `thinking_budget` (OpenAI route) or `thinking.budget_tokens` (Anthropic route, also read on the OpenAI route). It can only tighten the server's `--think-budget`; when that is off, the request's budget applies on its own. At least 256 tokens of `max_tokens` always stay for the answer.
+
+`--think-budget-from-effort` (off by default) makes a request that sends no explicit budget get one from its `reasoning_effort`, as a share of its `max_tokens`: `minimal` 1/8, `low` 1/4, `medium` 1/2, `high` 3/4. `xhigh`, `max`, `off` and missing efforts set no budget. The usual rules still apply: it can only tighten `--think-budget`, and 256 tokens stay for the answer.
+
+`GET /metrics` serves Prometheus text: request, token, prefill/decode time, speculative-step and cache-hit counters, `nefon_finish_total{reason=...}` (so a `length` stop is visible), `nefon_think_budget_forced_total`, and live gauges. Rates come from the change between two scrapes.
+
 ## Prefill Profiles (Levels 1–4) & Usage Guide
 
 `nefon-serve` exposes 4 ready-to-use levels via `--prefill-profile` (ordered from highest fidelity to highest cold prefill speed). Any individual flag (such as `--photon-dsa-min-tail`, `--photon-comp-bias`, `--no-photon-dsa`) can be appended to override the profile preset.

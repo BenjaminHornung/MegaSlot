@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "server_helpers.hpp"
+#include "think_budget.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
 #endif
@@ -95,6 +96,18 @@ struct CancelScope {
     CancelScope& operator=(const CancelScope&) = delete;
 };
 
+// A thinking budget the client asked for in this request: `thinking_budget` (Qwen/DashScope style) or
+// Anthropic's `thinking.budget_tokens`. 0 = none given.
+static int client_think_budget(const nlohmann::json& body) {
+    const nlohmann::json* v = nullptr;
+    if (body.contains("thinking_budget")) {
+        v = &body["thinking_budget"];
+    } else if (body.contains("thinking") && body["thinking"].is_object() && body["thinking"].contains("budget_tokens")) {
+        v = &body["thinking"]["budget_tokens"];
+    }
+    return (v && v->is_number_integer()) ? std::max(0, v->get<int>()) : 0;
+}
+
 // Server-side thinking budget: once a request has spent `limit` tokens inside <think> without closing it, a
 // closing phrase is forced so the rest of max_tokens goes to the answer / tool call. Without it a long
 // reasoning pass hits max_tokens mid-thought and the client sees finish_reason=length with no tool call.
@@ -104,15 +117,18 @@ struct ThinkBudget {
     int used = 0;
     int64_t close_id = 0;
     std::vector<int64_t> forced;
+    bool fired = false; // force_close ran: the budget cut a reasoning pass short
 
-    // cfg_budget: >0 fixed token budget, 0 = half of max_tokens, <0 disabled.
-    static ThinkBudget make(bool start_in_think, int cfg_budget, int max_tokens, const Qwen4Tokenizer& tok) {
+    // cfg_budget: server default, >0 fixed token budget, 0 = half of max_tokens, <0 disabled.
+    // client_budget: >0 asked for by the request; see think_limit.
+    static ThinkBudget make(bool start_in_think, int cfg_budget, int client_budget, int max_tokens, const Qwen4Tokenizer& tok) {
         ThinkBudget b;
-        const int limit = compute_think_budget_limit(start_in_think, cfg_budget, max_tokens);
-        if (limit <= 0) return b;
-        b.in_think = true;
-        b.limit = limit;
+        if (!start_in_think) return b;
+        b.in_think = true; // tracked even with no limit: `used` feeds the reasoning-token metric
         b.close_id = tok.think_close_id();
+        const int limit = think_limit(cfg_budget, client_budget, max_tokens);
+        if (limit <= 0) return b;
+        b.limit = limit;
         const char* close_phrase = (max_tokens <= 256)
             ? "\n</think>\n"
             : "\n\nI have reached my thinking budget, so I will stop reasoning here and act on what I have.\n</think>\n\n";
@@ -123,7 +139,7 @@ struct ThinkBudget {
         if (!in_think) return;
         if (t == close_id) in_think = false; else ++used;
     }
-    bool due() const { return in_think && used >= limit; }
+    bool due() const { return in_think && limit > 0 && used >= limit; }
 
     // `pending` is the last emitted, not yet fed token. Feeds it plus the closing phrase in one pass, emits the
     // phrase, then samples and emits the first token of the answer. Returns false when generation must stop.
@@ -131,6 +147,7 @@ struct ThinkBudget {
     bool force_close(HyperFoldEngine& eng, int64_t& pending, const SamplingParams& sp, uint64_t& step_ctr,
                      int max_ctx, Emit&& emit, const std::vector<int64_t>* extra_after = nullptr) {
         in_think = false;
+        fired = true;
         std::vector<int64_t> seq;
         seq.reserve(forced.size() + 1 + (extra_after ? extra_after->size() : 0));
         seq.push_back(pending);
@@ -501,6 +518,30 @@ int64_t OpenAiHttpServer::sample_token_from_logits(
     return static_cast<int64_t>(cand[keep - 1].second);
 }
 
+void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefill_ms, double decode_ms,
+                                      int spec_steps, int spec_accepted, int m1_steps,
+                                      const std::string& reason, bool think_forced, int reasoning) {
+    ++stats_.completed;
+    // out == 0: the client was gone when the first token was ready (the prefill still ran in full).
+    if (out == 0) ++stats_.zero_output;
+    stats_.prompt_tokens += in;
+    stats_.prefix_hit_tokens += hit;
+    stats_.output_tokens += out;
+    stats_.reasoning_tokens += reasoning;
+    stats_.prefill_us += static_cast<uint64_t>(prefill_ms * 1000.0);
+    // Same definition as the per-request dec tok/s: the first token belongs to the prefill.
+    if (out > 1) {
+        stats_.decode_us += static_cast<uint64_t>(decode_ms * 1000.0);
+        stats_.decode_tokens += out - 1;
+    }
+    stats_.spec_steps += spec_steps;
+    stats_.spec_accepted += spec_accepted;
+    stats_.m1_steps += m1_steps;
+    if (think_forced) ++stats_.think_forced;
+    std::lock_guard<std::mutex> lk(finish_mtx_);
+    ++finish_[reason];
+}
+
 void OpenAiHttpServer::stop() {
     if (svr_ptr_) {
         static_cast<httplib::Server*>(svr_ptr_)->stop();
@@ -595,6 +636,55 @@ void OpenAiHttpServer::run() {
         res.set_content(j.dump(), "application/json");
     });
 
+    // Prometheus text exposition. Counters are cumulative, so rates (decode tok/s, prefill tok/s,
+    // draft acceptance) come from deltas between scrapes.
+    svr.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
+        size_t free_b = 0, tot_b = 0;
+        (void)cudaMemGetInfo(&free_b, &tot_b);
+        std::string o;
+        char buf[512];
+        auto metric = [&](const char* type, const char* name, const char* help, double v) {
+            std::snprintf(buf, sizeof buf, "# HELP nefon_%s %s\n# TYPE nefon_%s %s\nnefon_%s %.17g\n",
+                          name, help, name, type, name, v);
+            o += buf;
+        };
+        const auto& s = stats_;
+        metric("counter", "requests_total", "Requests accepted for generation.", double(req_count_.load()));
+        metric("counter", "requests_completed_total", "Requests that ran to completion.", double(s.completed.load()));
+        metric("counter", "errors_total", "Rejected or failed requests.", double(err_count_.load()));
+        metric("counter", "requests_cancelled_total", "Requests cancelled by a client disconnect mid-run.", double(s.cancelled.load()));
+        metric("counter", "requests_zero_output_total", "Completed requests with no output token (client left during prefill).", double(s.zero_output.load()));
+        metric("counter", "prompt_tokens_total", "Prompt tokens received.", double(s.prompt_tokens.load()));
+        metric("counter", "prefix_hit_tokens_total", "Prompt tokens restored from a cache instead of prefilled.", double(s.prefix_hit_tokens.load()));
+        metric("counter", "output_tokens_total", "Tokens generated.", double(s.output_tokens.load()));
+        metric("counter", "reasoning_tokens_total", "Generated tokens inside the <think> block.", double(s.reasoning_tokens.load()));
+        metric("counter", "content_tokens_total", "Generated tokens outside <think> (answer text and tool calls).",
+               double(s.output_tokens.load() - s.reasoning_tokens.load()));
+        metric("counter", "prefill_seconds_total", "Time from request start to the first token.", s.prefill_us.load() / 1e6);
+        metric("counter", "decode_seconds_total", "Decode time after the first token.", s.decode_us.load() / 1e6);
+        metric("counter", "decode_tokens_total", "Tokens produced in decode_seconds_total.", double(s.decode_tokens.load()));
+        metric("counter", "spec_steps_total", "Speculative decode steps.", double(s.spec_steps.load()));
+        metric("counter", "spec_accepted_tokens_total", "Draft tokens accepted over all speculative steps.", double(s.spec_accepted.load()));
+        metric("counter", "m1_steps_total", "Plain single-token decode steps.", double(s.m1_steps.load()));
+        metric("counter", "think_budget_forced_total", "Requests whose reasoning was cut by the thinking budget.", double(s.think_forced.load()));
+        o += "# HELP nefon_finish_total Completed requests by finish reason (OpenAI finish_reason / Anthropic stop_reason).\n"
+             "# TYPE nefon_finish_total counter\n";
+        {
+            std::lock_guard<std::mutex> lk(finish_mtx_);
+            for (const auto& [reason, n] : finish_) {
+                std::snprintf(buf, sizeof buf, "nefon_finish_total{reason=\"%s\"} %llu\n", reason.c_str(),
+                              static_cast<unsigned long long>(n));
+                o += buf;
+            }
+        }
+        metric("gauge", "busy", "1 while a request is generating.", busy_.load() ? 1 : 0);
+        metric("gauge", "seq_len", "Tokens in the engine's live sequence.", double(engine_.seq_len()));
+        metric("gauge", "effective_max_context_tokens", "Context limit in effect.", double(effective_max_ctx()));
+        metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(tot_b - free_b));
+        metric("gauge", "device_memory_total_bytes", "Device memory total.", double(tot_b));
+        res.set_content(o, "text/plain; version=0.0.4");
+    });
+
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
         nlohmann::json j = make_models_response(
             cfg_.model_id,
@@ -633,6 +723,7 @@ void OpenAiHttpServer::run() {
             max_tokens = body["max_completion_tokens"].get<int>();
         }
         max_tokens = std::clamp(max_tokens, 1, cfg_.cap_max_tokens);
+        int client_think = client_think_budget(body);
         const bool has_explicit_seed = body.contains("seed") && body["seed"].is_number_integer();
         uint64_t seed = has_explicit_seed
             ? static_cast<uint64_t>(body["seed"].get<int64_t>())
@@ -659,6 +750,9 @@ void OpenAiHttpServer::run() {
             copts.reasoning_effort = body["reasoning_effort"].get<std::string>();
         } else if (ctk && ctk->contains("reasoning_effort") && (*ctk)["reasoning_effort"].is_string()) {
             copts.reasoning_effort = (*ctk)["reasoning_effort"].get<std::string>();
+        }
+        if (client_think == 0 && cfg_.think_budget_from_effort) {
+            client_think = effort_think_budget(copts.reasoning_effort, max_tokens);
         }
         if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
             copts.preserve_thinking = body["preserve_thinking"].get<bool>();
@@ -773,7 +867,7 @@ void OpenAiHttpServer::run() {
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
 
-                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -914,6 +1008,8 @@ void OpenAiHttpServer::run() {
                     }}
                 };
                 res.set_content(resp.dump(), "application/json");
+                record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                               spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used);
                 std::fprintf(stderr,
                     "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=0%s\n",
                     static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms,
@@ -922,6 +1018,7 @@ void OpenAiHttpServer::run() {
                     double(sp.temperature), visual_ms_tag(has_visuals, visual_ms).c_str());
             if (has_visuals) std::fprintf(stderr, "[Req #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
             } catch (const RequestCancelled&) {
+                ++stats_.cancelled;
                 std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
             } catch (const std::exception& e) {
                 ++err_count_;
@@ -954,7 +1051,7 @@ void OpenAiHttpServer::run() {
                     const auto& stop_list = *sp_stops;
 
                     ToolCallStreamParser tc_parser(tdefs, call_prefix, tdefs.is_array() && !tdefs.empty(), max_tools_cap);
-                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
                     Utf8StreamDecoder utf8;
@@ -1200,6 +1297,8 @@ void OpenAiHttpServer::run() {
                     }
                     sink.done();
                     completed = true;
+                    record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                                   spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used);
                     std::fprintf(stderr,
                         "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms,
@@ -1208,6 +1307,7 @@ void OpenAiHttpServer::run() {
                         double(sp.temperature));
                 if (has_visuals) std::fprintf(stderr, "[Req #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
                 } catch (const RequestCancelled&) {
+                    ++stats_.cancelled;
                     std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
                     sink.done();
                 } catch (const std::exception& e) {
@@ -1281,8 +1381,8 @@ void OpenAiHttpServer::run() {
             max_tokens = body["max_tokens"].get<int>();
         }
         max_tokens = std::clamp(max_tokens, 1, cfg_.cap_max_tokens);
+        const int client_think = client_think_budget(body);
         const std::string req_model = body.value("model", cfg_.model_id);
-        const int anthropic_think_budget = resolve_anthropic_think_budget(body, cfg_.think_budget);
         const bool has_explicit_seed = body.contains("seed") && body["seed"].is_number_integer();
         const uint64_t seed = parse_request_seed(
             body, static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
@@ -1398,7 +1498,7 @@ void OpenAiHttpServer::run() {
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
 
-                auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
+                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -1546,11 +1646,14 @@ void OpenAiHttpServer::run() {
                     }}
                 };
                 res.set_content(resp.dump(), "application/json");
+                record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                               spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used);
                 std::fprintf(stderr,
                     "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=0%s\n",
                     static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str(), visual_ms_tag(has_visuals, visual_ms).c_str());
             if (has_visuals) std::fprintf(stderr, "[Anthropic #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
             } catch (const RequestCancelled&) {
+                ++stats_.cancelled;
                 std::fprintf(stderr, "[Anthropic #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
             } catch (const std::exception& e) {
                 ++err_count_;
@@ -1584,7 +1687,7 @@ void OpenAiHttpServer::run() {
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
 
-                    auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
+                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
                     Utf8StreamDecoder utf8;
@@ -1864,11 +1967,14 @@ void OpenAiHttpServer::run() {
                     double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
                     double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
                     double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+                    record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                                   spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used);
                     std::fprintf(stderr,
                         "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str());
                 if (has_visuals) std::fprintf(stderr, "[Anthropic #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
                 } catch (const RequestCancelled&) {
+                    ++stats_.cancelled;
                     std::fprintf(stderr, "[Anthropic #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
                     sink.done();
                 } catch (const std::exception& e) {

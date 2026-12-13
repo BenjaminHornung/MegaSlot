@@ -836,6 +836,95 @@ void wht128_reduce_multi_svh_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+// Fused K_GRID=1 Multi-Output 6-bpw EXL3 WMMA + WHT-128 + svh (M in 2..8):
+// Eliminates partials DRAM round-trip and separate reduce kernel (40 launches/step across GDN+QSA!).
+__global__ __launch_bounds__(256)
+void exl3_multi_fused_k1_6bit_wmma_kernel(
+    const half* __restrict__ x_rot_all, // [count, M, K]
+    Exl3MultiKernelArgs args,
+    int M
+) {
+    constexpr int TILE_U32 = 48; // 6 bpw
+    const int g_blk = blockIdx.x;
+    int p = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < args.count && g_blk >= args.blk128_off[i]) p = i;
+    }
+    const int local_blk = g_blk - args.blk128_off[p];
+    const int warp_id   = threadIdx.x >> 5; // 0..7
+    const int lane_id   = threadIdx.x & 31;
+    const int n_tile    = local_blk * 8 + warp_id;
+    const int n_tiles_p = args.out_n[p] >> 4;
+    if (n_tile >= n_tiles_p) return;
+
+    const int K        = args.K;
+    const int total_kt = K >> 4;
+    const int wcol     = lane_id & 15;
+    const int whi      = lane_id >> 4;
+    const bool valid_w = (wcol < M);
+
+    const half* x_p = x_rot_all + static_cast<size_t>(p) * M * K;
+    const half* x_wptr = valid_w ? (x_p + static_cast<size_t>(wcol) * K) : nullptr;
+
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
+    const size_t kt_stride_u32  = static_cast<size_t>(n_tiles_p) * TILE_U32;
+    const uint32_t* tile_ptr    = trellis_u32 + static_cast<size_t>(n_tile) * TILE_U32;
+
+    Dq6LaneMeta m6(lane_id);
+    wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const wmma_hv_t zero_hv = {};
+    for (int kt = 0; kt < total_kt; ++kt) {
+        uint32_t a0, a1, a2, a3;
+        dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+        const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+        const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+        wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+        tile_ptr += kt_stride_u32;
+        x_wptr   += 16;
+    }
+
+    __shared__ float s_out[8][128];
+    if (valid_w) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s_out[wcol][warp_id * 16 + wmma_acc_row(j, whi)] = wacc[j];
+    }
+    __syncthreads();
+
+    if (warp_id < M) {
+        const int m = warp_id;
+        const int col4 = lane_id << 2;
+        const int out_col = local_blk * 128 + col4;
+        float4 f = *reinterpret_cast<const float4*>(&s_out[m][col4]);
+        float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+        wht128_warp_f32(v0, v1, v2, v3, lane_id);
+
+        const uint2 sv = *reinterpret_cast<const uint2*>(args.svh[p] + out_col);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        v0 *= __low2float(s0);
+        v1 *= __high2float(s0);
+        v2 *= __low2float(s1);
+        v3 *= __high2float(s1);
+
+        const int N = args.out_n[p];
+        if (args.y_f32[p] != nullptr) {
+            *reinterpret_cast<float4*>(args.y_f32[p] + static_cast<size_t>(m) * N + out_col) =
+                make_float4(v0, v1, v2, v3);
+        }
+        if (args.y_f16[p] != nullptr) {
+            uint2 o;
+            half2 h0 = __floats2half2_rn(v0, v1);
+            half2 h1 = __floats2half2_rn(v2, v3);
+            o.x = *reinterpret_cast<const uint32_t*>(&h0);
+            o.y = *reinterpret_cast<const uint32_t*>(&h1);
+            *reinterpret_cast<uint2*>(args.y_f16[p] + static_cast<size_t>(m) * N + out_col) = o;
+        }
+    }
+}
+#endif
+
 void launch_exl3_multi_linear_6bit(
     const half* x,
     void* scratch,
@@ -897,10 +986,18 @@ void launch_exl3_multi_linear_6bit(
         wht128_in_multi_f16_kernel<<<grid_in, 256, 0, stream>>>(x, args, x_rot_all, M);
     }
 
-    dim3 grid_mm(cum_cta, k_grid);
     if (M == 1) {
+        dim3 grid_mm(cum_cta, k_grid);
         exl3_multi_splitk_6bit_kernel<true><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, 1, k_grid);
     } else {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+        if (k_grid == 1 && args.gdn_conv_w == nullptr) {
+            exl3_multi_fused_k1_6bit_wmma_kernel<<<cum_blk128, 256, 0, stream>>>(x_rot_all, args, M);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            return;
+        }
+#endif
+        dim3 grid_mm(cum_cta, k_grid);
         exl3_multi_splitk_6bit_kernel<false><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
     }
 

@@ -1054,9 +1054,26 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                          prop.gcnArchName, prop.multiProcessorCount,
                          cfg_.max_prefill_chunk, guard.max_prefill_chunk);
             cfg_.max_prefill_chunk = guard.max_prefill_chunk;
+            char cbuf[16];
+            std::snprintf(cbuf, sizeof(cbuf), "%d", cfg_.max_prefill_chunk);
+            setenv("HF_PREFILL_CHUNK", cbuf, 1);
+        }
+        if (guard.prefer_fused_exl3_prefill && std::getenv("HF_EXL3_CUBLAS_EXPLICIT") == nullptr) {
+            const char* cm = std::getenv("HF_EXL3_CUBLAS");
+            if (cm != nullptr && std::atoi(cm) != 0) {
+                std::fprintf(stderr,
+                             "[Engine] HIP dispatch guard (%s, %d CUs): keeping HF_EXL3_CUBLAS=0 on integrated APU "
+                             "(was %s; override with --exl3-cublas)\n",
+                             prop.gcnArchName, prop.multiProcessorCount, cm);
+                setenv("HF_EXL3_CUBLAS", "0", 1);
+            }
         }
         lazy_max_triggers_    = guard.lazy_photon_max_triggers;
         lazy_max_tiles_burst_ = guard.lazy_photon_max_tiles_per_burst;
+        if (guard.default_photon_dsa_turn_budget > 0 && std::getenv("HF_PHOTON_DSA_TURN_BUDGET") == nullptr) {
+            std::string tb = std::to_string(guard.default_photon_dsa_turn_budget);
+            setenv("HF_PHOTON_DSA_TURN_BUDGET", tb.c_str(), 1);
+        }
         if (!cfg_.dfly2_draft_k_explicit && cfg_.dfly2_draft_k != guard.default_dfly2_draft_k) {
             std::fprintf(stderr,
                          "[Engine] HIP dispatch guard (%s, %d CUs): defaulting dfly2_draft_k %d -> %d (override with --draft-k)\n",
@@ -1087,7 +1104,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // 2. Host 2 MB HugePages DMA Subsystem (10.07 GiB Engram + 0.95 GiB Embed + optional Prefix Ring/Tier2)
     host_dma_.init(cfg_.device_id, cfg_.max_prefill_chunk, cfg_.strict_hugepages,
-                   cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv, cfg_.prefix_ring_gib);
+                   cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv, cfg_.prefix_ring_gib,
+                   cfg_.mmap_ngram, cfg_.prefix_ring_file);
     if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes());
     }
@@ -1196,6 +1214,35 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     reset_state();
     initialized_ = true;
+
+    // Pre-capture hot decode graphs (M=1 and active verify M) at startup so Request #1
+    // does not pay cold graph-capture latency (~1.5-1.8s on HIP) during its first decode!
+    for (int s = 0; s < 2; ++s) {
+        for (int sp = 0; sp < 2; ++sp) {
+            capture_m1_graph(s, sp);
+        }
+    }
+    if (dfly2_.loaded) {
+        const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 6));
+        const int dk = ver_m - 1;
+        for (int s = 0; s < 2; ++s) {
+            for (int sp = 0; sp < 2; ++sp) {
+                capture_verify_graph(s, ver_m, sp);
+                if (ver_m != 3) capture_verify_graph(s, 3, sp);
+            }
+        }
+        if (graph_dfly2_exec_[dk] == nullptr) {
+            cudaGraph_t g = nullptr;
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
+            launch_dfly2_draft_k_gpu(
+                dfly2_, d_last_mixed_, d_embed_mapped_, kv_, d_dfly_pkt_,
+                dk, d_spec_draft_, d_dfly_probs_sub_, d_work_scratch_, stream_compute_,
+                tier2_kv_.enabled ? &tier2_kv_ : nullptr);
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &g));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_dfly2_exec_[dk], g, nullptr, nullptr, 0));
+            HF_CUDA_CHECK(cudaGraphDestroy(g));
+        }
+    }
 }
 
 void HyperFoldEngine::destroy_m1_graphs() {
@@ -1725,10 +1772,15 @@ const float* HyperFoldEngine::forward_tokens(
         float* cur_post = d_post_a_;
         float* alt_post = d_post_b_;
 
-        static const bool diag_prof = (std::getenv("HF_DIAG_PROFILE_PREFILL") != nullptr);
+        static const int diag_prof_limit = []() {
+            const char* s = std::getenv("HF_DIAG_PROFILE_PREFILL");
+            if (!s) return 0;
+            int v = std::atoi(s);
+            return (v > 1) ? v : 1;
+        }();
         static int diag_prof_cnt = 0;
-        const bool do_prof = diag_prof && chunk >= 1024 && (
-            (diag_prof_cnt == 0) || (diag_prof_cnt == 1 && past_len >= 48000));
+        const bool do_prof = (diag_prof_limit > 0) && chunk >= 1024 && (
+            (diag_prof_cnt < diag_prof_limit) || (diag_prof_cnt == 1 && past_len >= 48000));
         float t_ple_ms = 0, t_hc_ms = 0, t_gdn_ms = 0, t_qsa_ms = 0, t_moe_ms = 0;
         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
         if (do_prof) {
@@ -2507,10 +2559,11 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     };
 
     int pos = restored;
-    // System/tools prefix: always exact 1x (PHOTON never blurs tool schemas) and checkpointed for later turns.
-    if (resumable && pinned_prefix > pos && pinned_prefix < M) {
+    // System/tools prefix: always exact 1x when PHOTON is loaded (never blur tool schemas,
+    // even without --session-resume or on guest requests!), and checkpoint when resumable.
+    if ((resumable || (use_prefix_cache && photon_.loaded)) && pinned_prefix > pos && pinned_prefix < M) {
         exact_range(pos, pinned_prefix, false);
-        save_checkpoint(ckpt_sys_, pinned_prefix);
+        if (resumable) save_checkpoint(ckpt_sys_, pinned_prefix);
         pos = pinned_prefix;
     }
 
@@ -4212,7 +4265,11 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     for (int i = 0; i < M; ++i) hist[2 + i] = tokens[i];
 
     // ULTRA-FAST STATIC CUDA GRAPH PATH FOR M=1..8 SPECULATIVE VERIFY (eliminates ~1,000 eager launches!)
-    if (use_m1_cuda_graph_ && host_dma_.has_disjoint_heads() && kv_.seq_len + M <= kv_.max_tokens) {
+    static const bool diag_prof_dec = (std::getenv("HF_DIAG_PROFILE_DECODE") != nullptr);
+    static int diag_prof_ver_cnt = 0;
+    const bool do_prof_ver = diag_prof_dec && (diag_prof_ver_cnt == 2 || (diag_prof_ver_cnt == 3 && past_len >= 4096));
+    if (diag_prof_dec && !do_prof_ver && diag_prof_ver_cnt < 2) ++diag_prof_ver_cnt;
+    if (!do_prof_ver && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads() && kv_.seq_len + M <= kv_.max_tokens) {
         for (int i = 0; i < M; ++i) {
             host_dma_.pack_m1_token_host(
                 hist + i,
@@ -4248,8 +4305,22 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     float* cur_post = d_post_a_;
     float* alt_post = d_post_b_;
 
+    float t_ple = 0, t_hc = 0, t_gdn = 0, t_qsa = 0, t_moe = 0, t_lm = 0;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    if (do_prof_ver) { cudaEventCreate(&ev0); cudaEventCreate(&ev1); }
+    auto pb = [&]() { if (do_prof_ver) cudaEventRecord(ev0, stream_compute_); };
+    auto pe = [&](float& acc) {
+        if (do_prof_ver) {
+            cudaEventRecord(ev1, stream_compute_);
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f; cudaEventElapsedTime(&ms, ev0, ev1);
+            acc += ms;
+        }
+    };
+
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         if (l == ModelConfig::PLE_LAYER_IDX) {
+            pb();
             if (pend_y != nullptr) {
                 launch_gated_residual_apply(d_streams_, pend_y, pend_post, M, stream_compute_);
                 pend_y = nullptr;
@@ -4262,44 +4333,56 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
                 d_work_scratch_, cublas_, M, stream_compute_);
             HF_CUDA_CHECK(cudaEventRecord(ev_ple_done_, stream_compute_));
             ple_dma_in_flight_ = true;
+            pe(t_ple);
         }
 
         const auto& lw = weights_.layers[l];
+        pb();
         launch_gated_residual_mix(
             d_streams_, lw.attn_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        pe(t_hc);
 
+        pb();
         if (lw.is_qsa) {
             launch_qsa_forward(
                 d_mixed_, lw.qsa, ModelConfig::qsa_layer_ordinal(l),
                 kv_, past_len, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
                 nullptr, false, cublas_, /*speculative_verify=*/true,
                 nullptr, tier2_kv_.enabled ? &tier2_kv_ : nullptr);
+            pe(t_qsa);
         } else {
             launch_gdn_forward(
                 d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
                 state_, /*speculative_verify=*/true,
                 d_sublayer_y_, d_work_scratch_, cublas_, M, stream_compute_,
                 stream_aux_, ev_fork_, ev_join_);
+            pe(t_gdn);
         }
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
 
+        pb();
         launch_gated_residual_mix(
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        pe(t_hc);
 
+        pb();
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
                            stream_aux_, ev_fork_, ev_join_);
+        pe(t_moe);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
     }
 
+    pb();
     launch_gated_residual_mix(
         d_streams_, weights_.final_mixer, pend_y, pend_post,
         d_mixed_, nullptr, d_work_scratch_, cublas_, M, stream_compute_);
+    pe(t_hc);
 
     // Preserve all M pre-collapse 4-stream stacks for the drafter's next step!
     HF_CUDA_CHECK(cudaMemcpyAsync(d_verify_streams_, d_streams_,
@@ -4307,7 +4390,15 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
                                   cudaMemcpyDeviceToDevice, stream_compute_));
 
     // Project ALL M verify positions through 6-bpw lm_head -> d_logits_ [M, 248320]!
+    pb();
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    pe(t_lm);
+    if (do_prof_ver) {
+        std::fprintf(stderr, "[PROF-VER M=%d past=%d] PLE=%.2fms HC=%.2fms GDN=%.2fms QSA=%.2fms MoE=%.2fms LM=%.2fms TOTAL=%.2fms\n",
+                     M, past_len, t_ple, t_hc, t_gdn, t_qsa, t_moe, t_lm, t_ple + t_hc + t_gdn + t_qsa + t_moe + t_lm);
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+        ++diag_prof_ver_cnt;
+    }
     return d_logits_;
 }
 
@@ -4458,8 +4549,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
     h_dfly_pkt_->top_p           = params.top_p;
     h_dfly_pkt_->top_k           = params.top_k;
 
+    static const bool diag_prof_dfly = (std::getenv("HF_DIAG_PROFILE_DECODE") != nullptr);
+    static int diag_prof_dfly_cnt = 0;
+    const bool log_dfly = diag_prof_dfly && (diag_prof_dfly_cnt < 5);
     cudaEvent_t td0 = nullptr, td1 = nullptr, tv1 = nullptr;
-    if (out_draft_ms || out_verify_ms) {
+    if (out_draft_ms || out_verify_ms || log_dfly) {
         HF_CUDA_CHECK(cudaEventCreate(&td0));
         HF_CUDA_CHECK(cudaEventCreate(&td1));
         HF_CUDA_CHECK(cudaEventCreate(&tv1));
@@ -4512,6 +4606,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
         HF_CUDA_CHECK(cudaEventElapsedTime(&vms, td1, tv1));
         if (out_draft_ms)  *out_draft_ms  = dms;
         if (out_verify_ms) *out_verify_ms = vms;
+        if (log_dfly) {
+            std::fprintf(stderr, "[PROF-DFLY2 k=%d past=%d] draft=%.2fms verify+commit=%.2fms acc=%d\n",
+                         draft_k, kv_.seq_len, dms, vms, res.num_accepted_drafts);
+            ++diag_prof_dfly_cnt;
+        }
         HF_CUDA_CHECK(cudaEventDestroy(td0));
         HF_CUDA_CHECK(cudaEventDestroy(td1));
         HF_CUDA_CHECK(cudaEventDestroy(tv1));

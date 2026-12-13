@@ -79,7 +79,10 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
 
     // 2. Apply explicit individual CLI overrides
     if (opt.prefill_chunk > 0)          set_i("HF_PREFILL_CHUNK", opt.prefill_chunk);
-    if (opt.exl3_cublas_mode >= 0)      set_i("HF_EXL3_CUBLAS", opt.exl3_cublas_mode);
+    if (opt.exl3_cublas_mode >= 0) {
+        set_i("HF_EXL3_CUBLAS", opt.exl3_cublas_mode);
+        setenv("HF_EXL3_CUBLAS_EXPLICIT", "1", 1);
+    }
     if (opt.moe_fused_gather >= 0)      set_i("HF_MOE_FUSED_GATHER", opt.moe_fused_gather);
     if (opt.moe_tile_m > 0)             set_i("HF_MOE_TILE_M", opt.moe_tile_m);
     if (opt.photon_dsa >= 0)            set_i("HF_PHOTON_DSA", opt.photon_dsa);
@@ -112,6 +115,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--device") opt.ecfg.device_id = std::stoi(next());
         else if (a == "--no-prefix-ring") opt.ecfg.alloc_prefix_ring = false;
         else if (a == "--prefix-ring-gib") opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--prefix-ring-file") { opt.ecfg.prefix_ring_file = next(); opt.ecfg.alloc_prefix_ring = true; }
+        else if (a == "--mmap-ngram") opt.ecfg.mmap_ngram = true;
         else if (a == "--tier2-kv") opt.ecfg.alloc_tier2_cold_kv = true;
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
@@ -205,6 +210,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.scfg.cap_max_tokens = cap;
         }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
+        else if (a == "--think-budget-from-effort") opt.scfg.think_budget_from_effort = true;
         else if (a == "--no-vision") opt.scfg.vision_enabled = false;
         else if (a == "--vision-max-attachments") {
             int n = std::stoi(next());
@@ -251,7 +257,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
 inline void print_serve_usage() {
     std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
-                "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] [--no-ngram-draft] "
+                "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--mmap-ngram] [--tier2-kv] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "
@@ -260,7 +266,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--think-budget <tok>] [--session-resume]\n"
+                "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"

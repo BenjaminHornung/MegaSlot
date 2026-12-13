@@ -728,15 +728,16 @@ struct AdaptiveSpecController {
     bool  spec_seeded[6] = {};
     int   steps_in_mode = 0;
     int   m1_cooldown = 0;
-    int   m1_backoff = 20;
+    int   m1_backoff = 10;
     int   total_spec_steps = 0;
     int   total_m1_steps = 0;
     int   total_accepted = 0;
 
     static float expected_spec_to_m1_ratio(int k) {
-        if (k <= 2) return 1.80f;
-        if (k == 3) return 2.00f;
-        return 2.30f;
+        if (k <= 1) return 1.45f;
+        if (k == 2) return 1.60f;
+        if (k == 3) return 1.75f;
+        return 2.10f;
     }
 
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0,
@@ -766,7 +767,7 @@ struct AdaptiveSpecController {
         ema_emitted = 1.0f + ema_acc;
         steps_in_mode = 0;
         m1_cooldown = 0;
-        m1_backoff = 20;
+        m1_backoff = 10;
         total_spec_steps = 0;
         total_m1_steps = 0;
         total_accepted = 0;
@@ -810,7 +811,7 @@ struct AdaptiveSpecController {
                 cur_k = max_k;
                 ema_step_ms = k_ms[cur_k];
                 steps_in_mode = 0;
-                m1_backoff = 20;
+                m1_backoff = 10;
             } else if (ema_acc < 0.90f) {
                 cur_k = 2;
                 ema_step_ms = k_ms[cur_k];
@@ -821,26 +822,26 @@ struct AdaptiveSpecController {
                 cur_k = 3;
                 ema_step_ms = k_ms[cur_k];
                 steps_in_mode = 0;
-                m1_backoff = 20;
+                m1_backoff = 10;
             } else if (deterministic) {
                 // Purely deterministic acceptance cutoff (no wall-clock noise -> bit-exact seeded runs)
                 if (ema_acc < 0.72f) {
                     use_spec = false;
                     m1_cooldown = m1_backoff;
-                    m1_backoff = std::min(48, m1_backoff + 14);
+                    m1_backoff = (m1_backoff < 20) ? 20 : std::min(48, m1_backoff + 14);
                     steps_in_mode = 0;
                 } else if (ema_acc >= 0.85f) {
-                    m1_backoff = 20;
+                    m1_backoff = 10;
                 }
             } else {
                 const float true_ms_per_tok = ema_step_ms / std::max(1.0f, ema_emitted);
                 if (true_ms_per_tok > m1_ms_per_tok * 1.03f) {
                     use_spec = false;
                     m1_cooldown = m1_backoff;
-                    m1_backoff = std::min(48, m1_backoff + 14);
+                    m1_backoff = (m1_backoff < 20) ? 20 : std::min(48, m1_backoff + 14);
                     steps_in_mode = 0;
                 } else if (true_ms_per_tok < m1_ms_per_tok * 0.96f) {
-                    m1_backoff = 20;
+                    m1_backoff = 10;
                 }
             }
         }

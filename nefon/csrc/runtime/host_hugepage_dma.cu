@@ -4,7 +4,10 @@
 #include "hip_uma_guard.hpp"
 #endif
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -65,12 +68,39 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
     return r;
 }
 
+HugePageRegion HostHugePageDma::alloc_mmap_file(const std::string& path, size_t bytes) {
+    HugePageRegion r{};
+    const size_t aligned = (bytes + HUGEPAGE_2M - 1) & ~(HUGEPAGE_2M - 1);
+    int fd = open(path.c_str(), O_RDWR | O_CREAT, 0600);
+    if (fd < 0) {
+        throw std::runtime_error("HostHugePageDma: failed to open prefix ring file: " + path);
+    }
+    if (ftruncate(fd, static_cast<off_t>(aligned)) != 0) {
+        close(fd);
+        throw std::runtime_error("HostHugePageDma: ftruncate failed for prefix ring file (" +
+                                 std::to_string(aligned >> 30) + " GiB): " + path);
+    }
+    void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        close(fd);
+        throw std::runtime_error("HostHugePageDma: mmap failed for prefix ring file: " + path);
+    }
+    r.ptr          = ptr;
+    r.bytes        = aligned;
+    r.is_mmap_file = true;
+    r.fd           = fd;
+    return r;
+}
+
 void HostHugePageDma::free_hugepage(HugePageRegion& r) {
     if (r.ptr != nullptr) {
         if (r.cuda_registered) {
             cudaHostUnregister(r.ptr);
         }
-        if (r.is_hugetlb) {
+        if (r.is_mmap_file) {
+            munmap(r.ptr, r.bytes);
+            if (r.fd >= 0) close(r.fd);
+        } else if (r.is_hugetlb) {
             munmap(r.ptr, r.bytes);
         } else {
             free(r.ptr);
@@ -84,10 +114,12 @@ HostHugePageDma::~HostHugePageDma() {
 }
 
 void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_hugepages,
-                           bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib) {
+                           bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib,
+                           bool mmap_ngram, const std::string& prefix_ring_file) {
     release();
     device_id_ = device_id;
     max_tokens_ = max_batch_tokens;
+    mmap_ngram_ = mmap_ngram;
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
 
     int low_prio = 0, high_prio = 0;
@@ -95,17 +127,23 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
     HF_CUDA_CHECK(cudaStreamCreateWithPriority(&stream_dma_, cudaStreamNonBlocking, high_prio));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&event_dma_ready_, cudaEventDisableTiming));
 
-    // 1. 10.07 GiB EXL3-4bpw ngram_embedding table (160,003,584 x 66 B = 10,560,236,544 B)
-    const size_t ngram_bytes = static_cast<size_t>(ModelConfig::PLE_TOTAL_ROWS) * ModelConfig::PLE_ROW_BYTES;
-    ngram_region_ = alloc_hugepage(ngram_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+    // 1. 9.84 GiB EXL3-4bpw ngram_embedding table (skipped when --mmap-ngram streams directly from SSD!)
+    if (!mmap_ngram_) {
+        const size_t ngram_bytes = static_cast<size_t>(ModelConfig::PLE_TOTAL_ROWS) * ModelConfig::PLE_ROW_BYTES;
+        ngram_region_ = alloc_hugepage(ngram_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+    }
 
     // 2. 0.95 GiB lossless BF16 embed_tokens (248,320 x 2,048 x 2 B)
     const size_t embed_bytes = static_cast<size_t>(ModelConfig::VOCAB_SIZE) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16);
     embed_region_ = alloc_hugepage(embed_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
 
-    // 3. Optional Prefix Imprint Ring Cache (default 24 GiB, configurable via --prefix-ring-gib)
+    // 3. Optional Prefix Imprint Ring Cache (default 24 GiB, or sparse SSD-backed mmap file!)
     if (alloc_prefix_ring && prefix_ring_gib > 0) {
-        prefix_ring_region_ = alloc_hugepage(prefix_ring_gib << 30, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+        if (!prefix_ring_file.empty()) {
+            prefix_ring_region_ = alloc_mmap_file(prefix_ring_file, prefix_ring_gib << 30);
+        } else {
+            prefix_ring_region_ = alloc_hugepage(prefix_ring_gib << 30, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+        }
     }
 
     // 4. Optional 20 GiB Tier-2 Overflow Cold QSA KV Pool
@@ -131,11 +169,87 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
 
     std::fprintf(stderr,
                  "[HostDMA] Pinned 2MB HugePages ready: ngram=%.2f GiB (%s), embed=%.2f GiB (%s), "
-                 "prefix_ring=%.1f GiB, tier2_kv=%.1f GiB\n",
-                 double(ngram_region_.bytes) / double(1ULL << 30), ngram_region_.is_hugetlb ? "hugetlb" : "thp",
+                 "prefix_ring=%.1f GiB (%s), tier2_kv=%.1f GiB\n",
+                 double(ngram_region_.bytes) / double(1ULL << 30),
+                 mmap_ngram_ ? "ssd-mmap" : (ngram_region_.is_hugetlb ? "hugetlb" : "thp"),
                  double(embed_region_.bytes) / double(1ULL << 30), embed_region_.is_hugetlb ? "hugetlb" : "thp",
                  double(prefix_ring_region_.bytes) / double(1ULL << 30),
+                 prefix_ring_region_.is_mmap_file ? "ssd-mmap" : (prefix_ring_region_.bytes ? "ram" : "off"),
                  double(tier2_kv_region_.bytes) / double(1ULL << 30));
+}
+
+void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDesc>& shards) {
+    for (auto& f : ngram_mmap_files_) {
+        if (f.addr && f.addr != MAP_FAILED) munmap(f.addr, f.size);
+        if (f.fd >= 0) close(f.fd);
+    }
+    ngram_mmap_files_.clear();
+    ngram_shards_.clear();
+
+    std::unordered_map<std::string, size_t> path_to_idx;
+    size_t row_cursor = 0;
+    size_t total_bytes = 0;
+    ngram_shards_.reserve(shards.size());
+
+    for (const auto& s : shards) {
+        if (s.nbytes % ModelConfig::PLE_ROW_BYTES != 0) {
+            throw std::runtime_error("HostHugePageDma: ngram shard size not divisible by PLE_ROW_BYTES");
+        }
+        auto it = path_to_idx.find(s.path);
+        size_t fidx = 0;
+        if (it == path_to_idx.end()) {
+            int fd = open(s.path.c_str(), O_RDONLY);
+            if (fd < 0) throw std::runtime_error("HostHugePageDma: open failed for " + s.path);
+            struct stat st{};
+            if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+                close(fd);
+                throw std::runtime_error("HostHugePageDma: fstat failed for " + s.path);
+            }
+            const size_t fsize = static_cast<size_t>(st.st_size);
+            void* addr = mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
+            if (addr == MAP_FAILED) {
+                close(fd);
+                throw std::runtime_error("HostHugePageDma: mmap failed for " + s.path);
+            }
+            madvise(addr, fsize, MADV_RANDOM);
+            fidx = ngram_mmap_files_.size();
+            ngram_mmap_files_.push_back({fd, addr, fsize});
+            path_to_idx.emplace(s.path, fidx);
+        } else {
+            fidx = it->second;
+        }
+        const auto& mf = ngram_mmap_files_[fidx];
+        if (s.file_offset + s.nbytes > mf.size) {
+            throw std::runtime_error("HostHugePageDma: ngram shard offset out of file bounds");
+        }
+        const size_t n_rows = s.nbytes / ModelConfig::PLE_ROW_BYTES;
+        NgramShardView view{};
+        view.ptr       = static_cast<const uint8_t*>(mf.addr) + s.file_offset;
+        view.row_start = row_cursor;
+        view.row_end   = row_cursor + n_rows;
+        ngram_shards_.push_back(view);
+        row_cursor  += n_rows;
+        total_bytes += s.nbytes;
+    }
+    std::fprintf(stderr,
+                 "[Loader] Mounted %zu EXL3-4bpw ngram shards (%.2f GiB) via SSD mmap (0 GiB pinned RAM)\n",
+                 ngram_shards_.size(), double(total_bytes) / double(1ULL << 30));
+}
+
+const int16_t* HostHugePageDma::ngram_row_ptr(int64_t row_id) const {
+    if (row_id < 0 || row_id >= ModelConfig::PLE_TOTAL_ROWS) row_id = 0;
+    if (!ngram_shards_.empty()) {
+        const size_t r = static_cast<size_t>(row_id);
+        size_t lo = 0, hi = ngram_shards_.size();
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (ngram_shards_[mid].row_end <= r) lo = mid + 1;
+            else hi = mid;
+        }
+        const auto& sh = ngram_shards_[lo < ngram_shards_.size() ? lo : 0];
+        return reinterpret_cast<const int16_t*>(sh.ptr + (r - sh.row_start) * ModelConfig::PLE_ROW_BYTES);
+    }
+    return ngram_table_ptr() + static_cast<size_t>(row_id) * ModelConfig::PLE_ROW_WORDS;
 }
 
 void HostHugePageDma::release() {
@@ -144,6 +258,14 @@ void HostHugePageDma::release() {
     if (h_ngram_inv_stage_) { cudaFreeHost(h_ngram_inv_stage_); h_ngram_inv_stage_ = nullptr; }
     if (h_ngram_heads_stage_) { cudaFreeHost(h_ngram_heads_stage_); h_ngram_heads_stage_ = nullptr; }
     h_uids_scratch_.clear();
+
+    for (auto& f : ngram_mmap_files_) {
+        if (f.addr && f.addr != MAP_FAILED) munmap(f.addr, f.size);
+        if (f.fd >= 0) close(f.fd);
+    }
+    ngram_mmap_files_.clear();
+    ngram_shards_.clear();
+    mmap_ngram_ = false;
 
     free_hugepage(tier2_kv_region_);
     free_hugepage(prefix_ring_region_);
@@ -330,12 +452,10 @@ int HostHugePageDma::prefetch_tokens_async(
         history_ids, ctx_len, seq_len,
         h_uids_scratch_.data(), h_ngram_inv_stage_, h_ngram_heads_stage_);
 
-    const int16_t* tbl = ngram_table_ptr();
     for (int u = 0; u < num_unique; ++u) {
         int64_t row_id = h_uids_scratch_[static_cast<size_t>(u)];
-        if (row_id < 0 || row_id >= ModelConfig::PLE_TOTAL_ROWS) row_id = 0;
         std::memcpy(h_ngram_stage_ + static_cast<size_t>(u) * ModelConfig::PLE_ROW_WORDS,
-                    tbl + static_cast<size_t>(row_id) * ModelConfig::PLE_ROW_WORDS,
+                    ngram_row_ptr(row_id),
                     ModelConfig::PLE_ROW_BYTES);
     }
 
@@ -459,12 +579,10 @@ int HostHugePageDma::prefetch_spans_async(
     }
     const int num_unique = u + 1;
 
-    const int16_t* tbl = ngram_table_ptr();
     for (int i = 0; i < num_unique; ++i) {
         int64_t row_id = h_uids_scratch_[static_cast<size_t>(i)];
-        if (row_id < 0 || row_id >= ModelConfig::PLE_TOTAL_ROWS) row_id = 0;
         std::memcpy(h_ngram_stage_ + static_cast<size_t>(i) * ModelConfig::PLE_ROW_WORDS,
-                    tbl + static_cast<size_t>(row_id) * ModelConfig::PLE_ROW_WORDS,
+                    ngram_row_ptr(row_id),
                     ModelConfig::PLE_ROW_BYTES);
     }
 
@@ -506,12 +624,10 @@ bool HostHugePageDma::pack_m1_token_host(
     int32_t heads[ModelConfig::PLE_NUM_HEADS];
     compute_ngram_hashes_cpu(hist3, /*ctx_len=*/2, /*seq_len=*/1, uids, inv, heads);
 
-    const int16_t* tbl = ngram_table_ptr();
     for (int h = 0; h < ModelConfig::PLE_NUM_HEADS; ++h) {
         int64_t row_id = uids[h];
-        if (row_id < 0 || row_id >= ModelConfig::PLE_TOTAL_ROWS) row_id = 0;
         std::memcpy(dst_ngram_rows + static_cast<size_t>(h) * ModelConfig::PLE_ROW_WORDS,
-                    tbl + static_cast<size_t>(row_id) * ModelConfig::PLE_ROW_WORDS,
+                    ngram_row_ptr(row_id),
                     ModelConfig::PLE_ROW_BYTES);
     }
     return true;

@@ -647,9 +647,9 @@ void test_adaptive_spec_controller() {
         for (int i = 0; i < 8; ++i) {
             sc.observe_spec(0, 1, 11.5, false); // 11.5 ms/tok >> 6.0 ms/tok
         }
-        check(!sc.use_spec && sc.m1_cooldown == 20,
+        check(!sc.use_spec && sc.m1_cooldown == 10,
               "low-acc spec cleanly falls back to M=1 cooldown");
-        for (int i = 0; i < 20; ++i) sc.observe_m1(6.0, false);
+        for (int i = 0; i < 10; ++i) sc.observe_m1(6.0, false);
         check(sc.use_spec && sc.cur_k == 2,
               "controller re-enables spec at K=2 after M=1 cooldown expires");
     }
@@ -742,6 +742,18 @@ void test_multimodal_cli_and_anthropic_blocks() {
     }
 }
 
+void test_mmap_memory_cli() {
+    const char* argv[] = {
+        "nefon-serve", "--model", "/tmp/m", "--mmap-ngram",
+        "--prefix-ring-gib", "4", "--prefix-ring-file", "/tmp/ring.bin"
+    };
+    auto opt = parse_serve_cli(8, argv);
+    check(opt.unknown_flags.empty() && opt.ecfg.mmap_ngram &&
+          opt.ecfg.alloc_prefix_ring && opt.ecfg.prefix_ring_gib == 4 &&
+          opt.ecfg.prefix_ring_file == "/tmp/ring.bin",
+          "CLI --mmap-ngram and --prefix-ring-file parsed cleanly");
+}
+
 } // namespace
 
 int main() {
@@ -753,6 +765,7 @@ int main() {
     test_p1_5_models_context_length();
     test_p2_1_default_max_tokens_cli();
     test_p2_3_anthropic_parity();
+    test_mmap_memory_cli();
     test_p2_4_sse_keep_alive();
     test_stream_parser_hardening();
     test_parallel_tool_cap_and_helpers();

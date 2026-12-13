@@ -138,6 +138,11 @@ include(CTest)
 set(NEFON_TEST_MODEL_DIR "" CACHE PATH
     "Qwen4-35B-A3B EXL3 model directory; when set, model-backed tests are registered in ctest")
 if(BUILD_TESTING)
+    if(NEFON_USE_HIP)
+        set_source_files_properties(
+            tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
+            PROPERTIES LANGUAGE HIP)
+    endif()
     # Streaming UTF-8 decoder (CPU).
     add_executable(test_utf8_stream tests/test_utf8_stream.cpp)
     target_link_libraries(test_utf8_stream PRIVATE nefon_core)
@@ -191,6 +196,11 @@ if(BUILD_TESTING)
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
     target_include_directories(test_photon_prefix_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME photon_prefix_layout COMMAND test_photon_prefix_layout)
+
+    # CPU-only: how a client's thinking budget combines with the server default.
+    add_executable(test_think_budget tests/test_think_budget.cpp)
+    target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME think_budget COMMAND test_think_budget)
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added
