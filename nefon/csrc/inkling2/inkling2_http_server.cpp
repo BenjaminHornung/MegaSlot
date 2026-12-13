@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <httplib.h>
 #include <json.hpp>
 #include <numeric>
@@ -652,6 +654,93 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                 snap_tokens_[1] = prompt_ids;
             }
             return best_len;
+        }
+
+        // 2b. Multi-slot NVMe disk session LRU (4 slots) when switching between workspaces:
+        if (!session_file_.empty()) {
+            constexpr int kDiskSlots = 4;
+            auto slot_bin = [&](int i) { return session_file_ + ".slot" + std::to_string(i); };
+            auto slot_tok = [&](int i) { return session_file_ + ".slot" + std::to_string(i) + ".tok"; };
+            auto read_tok_file = [&](const std::string& p, std::vector<int32_t>& out) -> bool {
+                std::ifstream f(p, std::ios::binary);
+                if (!f) return false;
+                uint32_t cnt = 0;
+                if (!f.read(reinterpret_cast<char*>(&cnt), sizeof(cnt)) || cnt == 0 || cnt > 1048576u) return false;
+                out.resize(cnt);
+                return bool(f.read(reinterpret_cast<char*>(out.data()), size_t(cnt) * sizeof(int32_t)));
+            };
+            auto write_tok_file = [&](const std::string& p, const std::vector<int32_t>& toks) {
+                std::ofstream f(p + ".tmp", std::ios::binary | std::ios::trunc);
+                if (!f) return;
+                uint32_t cnt = uint32_t(toks.size());
+                f.write(reinterpret_cast<const char*>(&cnt), sizeof(cnt));
+                if (cnt > 0) f.write(reinterpret_cast<const char*>(toks.data()), size_t(cnt) * sizeof(int32_t));
+                f.close();
+                std::error_code ec;
+                std::filesystem::rename(p + ".tmp", p, ec);
+            };
+
+            // Spill the outgoing live session (>= 1024 tok) before resetting VRAM
+            if (cached_tokens_.size() >= 1024 && cached_tokens_.size() == size_t(engine_.seq_len())) {
+                int target_slot = -1;
+                std::filesystem::file_time_type oldest_ts = std::filesystem::file_time_type::max();
+                for (int i = 0; i < kDiskSlots; ++i) {
+                    std::vector<int32_t> stoks;
+                    if (read_tok_file(slot_tok(i), stoks) &&
+                        stoks.size() <= cached_tokens_.size() &&
+                        std::equal(stoks.begin(), stoks.end(), cached_tokens_.begin())) {
+                        target_slot = i;
+                        break;
+                    }
+                    std::error_code ec;
+                    if (!std::filesystem::exists(slot_bin(i), ec)) {
+                        target_slot = i;
+                        break;
+                    }
+                    auto mt = std::filesystem::last_write_time(slot_bin(i), ec);
+                    if (!ec && mt < oldest_ts) {
+                        oldest_ts = mt;
+                        target_slot = i;
+                    }
+                }
+                if (target_slot < 0) target_slot = 0;
+                if (engine_.save_session(slot_bin(target_slot), cached_tokens_, snap_tokens_)) {
+                    write_tok_file(slot_tok(target_slot), cached_tokens_);
+                }
+            }
+
+            // Look up the best matching disk slot whose saved tokens strictly prefix prompt_ids
+            int hit_slot = -1;
+            size_t hit_len = 511; // require >= 512 matching prefix tokens
+            for (int i = 0; i < kDiskSlots; ++i) {
+                std::vector<int32_t> stoks;
+                if (read_tok_file(slot_tok(i), stoks) &&
+                    stoks.size() > hit_len && N > stoks.size() &&
+                    std::equal(stoks.begin(), stoks.end(), prompt_ids.begin())) {
+                    hit_slot = i;
+                    hit_len = stoks.size();
+                }
+            }
+            if (hit_slot >= 0) {
+                std::vector<int32_t> loaded_toks;
+                std::vector<int32_t> loaded_snaps[Inkling2Engine::NUM_PREFIX_SNAPS];
+                if (engine_.load_session(slot_bin(hit_slot), loaded_toks, loaded_snaps) &&
+                    loaded_toks.size() == size_t(engine_.seq_len()) &&
+                    N > loaded_toks.size() &&
+                    std::equal(loaded_toks.begin(), loaded_toks.end(), prompt_ids.begin()))
+                {
+                    if (dspark_) dspark_->reset();
+                    if (dflash2_) dflash2_->reset();
+                    cached_tokens_ = std::move(loaded_toks);
+                    for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
+                        snap_tokens_[s] = std::move(loaded_snaps[s]);
+                    }
+                    const size_t hit = cached_tokens_.size();
+                    std::printf("[Inkling2Session] Restored disk slot %d (%zu cached tokens)\n", hit_slot, hit);
+                    run_suffix(hit);
+                    return hit;
+                }
+            }
         }
     }
 
