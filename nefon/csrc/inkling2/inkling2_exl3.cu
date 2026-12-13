@@ -1092,9 +1092,10 @@ void moe_exl3_w13_split_wmma_kernel(
     const int hi   = lane >> 4;
 
     __shared__ union {
-        half  x[64][128];   // 16 KiB
+        half  x[64][136];   // 17 KiB (+8 half pad eliminates 16-way LDS bank conflicts on uint4 loads!)
         float out[32][128]; // 16 KiB
     } smem;
+    __shared__ uint32_t s_w[8][16][12]; // 6 KiB per-warp 16x16 transpose (0 ds_bpermute, 0 bank conflicts!)
 
     const int n_tiles = inter >> 4;
     const int k_tiles = H >> 4;
@@ -1141,7 +1142,24 @@ void moe_exl3_w13_split_wmma_kernel(
                 } else {
                     dq8_mul1_6bit_vara_mma_a(w_base + kt * kt_stride, m6, a0, a1, a2, a3);
                 }
-                const wmma_hv_t aw = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+                // Fast per-warp LDS transpose (4 ds_write_b32 + 2 ds_read_b128) instead of 16 ds_bpermutes!
+                const int wr = lane >> 2;
+                const int wc = lane & 3;
+                s_w[warp][wr][wc]         = a0;
+                s_w[warp][wr + 8][wc]     = a1;
+                s_w[warp][wr][wc + 4]     = a2;
+                s_w[warp][wr + 8][wc + 4] = a3;
+#if defined(NEFON_HIP_WMMA_GFX11)
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+                __syncthreads();
+#endif
+                const wmma_hv_t aw = ld_wmma_hv(&s_w[warp][l16][0], hi);
+#if defined(NEFON_HIP_WMMA_GFX11)
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+                __syncthreads();
+#endif
                 const int k_off = kloc << 4;
                 w0 = wmma_f16_f32_16x16x16(aw, v0 ? ld_wmma_hv(&smem.x[l16][k_off], hi) : zero_hv, w0);
                 if (m_cnt > 16) w1 = wmma_f16_f32_16x16x16(aw, v1 ? ld_wmma_hv(&smem.x[l16 + 16][k_off], hi) : zero_hv, w1);
@@ -1220,9 +1238,10 @@ void moe_exl3_w2_batched_wmma_kernel(
     const int hi   = lane >> 4;
 
     __shared__ union {
-        half  x[64][128];   // 16 KiB
+        half  x[64][136];   // 17 KiB (+8 half pad eliminates 16-way LDS bank conflicts on uint4 loads!)
         float out[32][128]; // 16 KiB
     } smem;
+    __shared__ uint32_t s_w[8][16][12]; // 6 KiB per-warp 16x16 transpose (0 ds_bpermute, 0 bank conflicts!)
     __shared__ int32_t s_pairs[64];
 
     const int n_tiles = H >> 4;
@@ -1272,7 +1291,23 @@ void moe_exl3_w2_batched_wmma_kernel(
                 } else {
                     dq8_mul1_6bit_vara_mma_a(d_base + kt * kt_stride, m6, a0, a1, a2, a3);
                 }
-                const wmma_hv_t ad = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+                const int wr = lane >> 2;
+                const int wc = lane & 3;
+                s_w[warp][wr][wc]         = a0;
+                s_w[warp][wr + 8][wc]     = a1;
+                s_w[warp][wr][wc + 4]     = a2;
+                s_w[warp][wr + 8][wc + 4] = a3;
+#if defined(NEFON_HIP_WMMA_GFX11)
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+                __syncthreads();
+#endif
+                const wmma_hv_t ad = ld_wmma_hv(&s_w[warp][l16][0], hi);
+#if defined(NEFON_HIP_WMMA_GFX11)
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+                __syncthreads();
+#endif
                 const int k_off = kloc << 4;
                 w0 = wmma_f16_f32_16x16x16(ad, v0 ? ld_wmma_hv(&smem.x[l16][k_off], hi) : zero_hv, w0);
                 if (m_cnt > 16) w1 = wmma_f16_f32_16x16x16(ad, v1 ? ld_wmma_hv(&smem.x[l16 + 16][k_off], hi) : zero_hv, w1);
