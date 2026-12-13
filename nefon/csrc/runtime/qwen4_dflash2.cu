@@ -1248,6 +1248,18 @@ void Qwen4DFlash2::forward_block8_hidden(
     HF_CUDA_CHECK(cudaGraphLaunch(graph_blk8_exec_, stream));
 }
 
+void Qwen4DFlash2::launch_topk16(
+    const float* d_logits_7xV,
+    int vocab_size,
+    int draft_k,
+    cudaStream_t stream)
+{
+    draft_k = std::max(1, std::min(draft_k, MAX_DRAFT));
+    dim3 g1(64, draft_k);
+    k_q4df2_topk16_stage1<<<g1, 256, 0, stream>>>(d_logits_7xV, d_topk_blk_id_, d_topk_blk_v_, vocab_size);
+    k_q4df2_topk16_stage2<<<draft_k, 32, 0, stream>>>(d_topk_blk_id_, d_topk_blk_v_, d_cand_ids_, d_cand_vals_, 64);
+}
+
 int Qwen4DFlash2::select_candidates(
     int64_t anchor_token,
     const float* d_logits_7xV,
@@ -1258,14 +1270,14 @@ int Qwen4DFlash2::select_candidates(
     int64_t* h_draft_out,
     cudaStream_t stream,
     float top_p,
-    int top_k)
+    int top_k,
+    bool skip_topk)
 {
     draft_k = std::max(1, std::min(draft_k, MAX_DRAFT));
 
-    // GPU top-16 extraction per active draft slot (draft_k x 248320 -> draft_k x 16)
-    dim3 g1(64, draft_k);
-    k_q4df2_topk16_stage1<<<g1, 256, 0, stream>>>(d_logits_7xV, d_topk_blk_id_, d_topk_blk_v_, vocab_size);
-    k_q4df2_topk16_stage2<<<draft_k, 32, 0, stream>>>(d_topk_blk_id_, d_topk_blk_v_, d_cand_ids_, d_cand_vals_, 64);
+    if (!skip_topk) {
+        launch_topk16(d_logits_7xV, vocab_size, draft_k, stream);
+    }
 
     int32_t h_cids[MAX_DRAFT][SEL_TOP_K];
     float   h_cvals[MAX_DRAFT][SEL_TOP_K];

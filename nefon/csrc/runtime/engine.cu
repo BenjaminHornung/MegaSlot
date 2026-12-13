@@ -1283,6 +1283,12 @@ void HyperFoldEngine::destroy_m1_graphs() {
             graph_dfly2_exec_[k] = nullptr;
         }
     }
+    for (int k = 0; k < 8; ++k) {
+        if (graph_df2_head_exec_[k]) {
+            cudaGraphExecDestroy(graph_df2_head_exec_[k]);
+            graph_df2_head_exec_[k] = nullptr;
+        }
+    }
     for (int s = 0; s < 2; ++s) {
         for (int m = 0; m < 9; ++m) {
             for (int sp = 0; sp < 2; ++sp) {
@@ -4961,15 +4967,31 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
 
     // 1. Parallel 5-layer Block-8 draft -> 7 hidden states [7, 2048] FP16 in d_mixed_
     dflash2_.forward_block8_hidden(pending_token, kv_.seq_len, d_embed_mapped_, d_mixed_, stream_compute_);
-    // 2. Shared target lm_head projection [draft_k, 248320] FP32 in d_logits_
-    launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr,
-                       draft_k, stream_compute_);
+    // 2. Graph-captured shared target lm_head + topk16 [draft_k, 248320 -> draft_k, 16]
+    bool ran_topk_in_graph = false;
+    if (use_m1_cuda_graph_) {
+        if (graph_df2_head_exec_[draft_k] == nullptr) {
+            cudaGraph_t g = nullptr;
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
+            launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr,
+                               draft_k, stream_compute_);
+            dflash2_.launch_topk16(d_logits_, ModelConfig::VOCAB_SIZE, draft_k, stream_compute_);
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &g));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_df2_head_exec_[draft_k], g, nullptr, nullptr, 0));
+            HF_CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        HF_CUDA_CHECK(cudaGraphLaunch(graph_df2_head_exec_[draft_k], stream_compute_));
+        ran_topk_in_graph = true;
+    } else {
+        launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr,
+                           draft_k, stream_compute_);
+    }
     // 3. Exact bilinear CandidateSelector lattice walk (top-16/slot, rank-256)
     int64_t draft_tokens[Qwen4DFlash2::BLOCK_SIZE] = {};
     const int nd = dflash2_.select_candidates(
         pending_token, d_logits_, ModelConfig::VOCAB_SIZE, draft_k,
         params.temperature, params.seed ^ step_counter, draft_tokens, stream_compute_,
-        params.top_p, params.top_k);
+        params.top_p, params.top_k, ran_topk_in_graph);
     if (td1) HF_CUDA_CHECK(cudaEventRecord(td1, stream_compute_));
 
     // 4. Parallel target verify (optionally 2-branch tree: [anchor, d0..d_{nd_a-1}, alt0] when slot-0 is uncertain)

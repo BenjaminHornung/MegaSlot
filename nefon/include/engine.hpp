@@ -346,6 +346,7 @@ private:
     DFly2RuntimePacket* h_dfly_pkt_ = nullptr; // pinned host packet
     DFly2RuntimePacket* d_dfly_pkt_ = nullptr; // GPU packet
     cudaGraphExec_t graph_dfly2_exec_[6] = {}; // cached static CUDA Graph per draft_k in [1..5]
+    cudaGraphExec_t graph_df2_head_exec_[8] = {}; // cached static CUDA Graph for DFlash-2 lm_head + topk16 per draft_k in [1..7]
     void*          d_work_scratch_  = nullptr; // remaining ~385 MiB scratch
     size_t         work_scratch_bytes_ = 0;
 

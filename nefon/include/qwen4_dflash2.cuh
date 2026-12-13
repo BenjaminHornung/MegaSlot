@@ -108,8 +108,16 @@ public:
         half* d_out_fp16,
         cudaStream_t stream);
 
-    // Extract top-16 candidates from target `lm_head` logits [7, VOCAB_SIZE] FP32 and run
-    // the exact bilinear CandidateSelector lattice walk to produce `draft_k` (<= 7) draft tokens.
+    // Launch GPU top-16 extraction from target `lm_head` logits [draft_k, vocab_size] FP32
+    // (safe to capture inside a CUDA/HIP graph together with `lm_head`).
+    void launch_topk16(
+        const float* d_logits_7xV,
+        int vocab_size,
+        int draft_k,
+        cudaStream_t stream);
+
+    // Extract top-16 candidates (unless `skip_topk` is true, when already run via graph)
+    // and run the exact bilinear CandidateSelector lattice walk to produce `draft_k` (<= 7) draft tokens.
     int select_candidates(
         int64_t anchor_token,
         const float* d_logits_7xV,
@@ -120,7 +128,8 @@ public:
         int64_t* h_draft_out,
         cudaStream_t stream,
         float top_p = 1.0f,
-        int top_k = 0);
+        int top_k = 0,
+        bool skip_topk = false);
 
     // Copy one captured tap token slot `src_slot` -> `dst_slot` (for 2-branch tree verify Branch B win).
     void copy_tap_slot(int src_slot, int dst_slot, cudaStream_t stream);
