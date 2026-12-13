@@ -1251,13 +1251,19 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
 
 void Inkling2Engine::forward(const int32_t* h_tokens, int num_tokens, float* h_logits_out) {
     if (num_tokens <= 0) return;
+    constexpr int kTapWindow = 512; // DFlash-2 SWA window; earlier prefill tokens are overwritten before decode
+    const bool saved_capture = capture_taps_;
     int offset = 0;
     while (offset < num_tokens) {
         const int chunk = std::min(opts_.max_chunk_tokens, num_tokens - offset);
         const bool is_last = (offset + chunk == num_tokens);
+        if (saved_capture) {
+            capture_taps_ = (offset + chunk > num_tokens - kTapWindow);
+        }
         forward_chunk(h_tokens + offset, chunk, is_last && (h_logits_out != nullptr));
         offset += chunk;
     }
+    capture_taps_ = saved_capture;
     if (h_logits_out != nullptr) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
             h_logits_out, d_logits_, (size_t)weights_.cfg.unpadded_vocab_size * sizeof(float),

@@ -883,7 +883,8 @@ void DFlash2Drafter::ingest_taps(float* const taps[4], int p0, int M) {
     if (!ready_ || M <= 0) return;
     cudaStream_t stream = engine_->stream();
 
-    int offset = 0;
+    // Only the last kWindow tokens can ever be attended to in the SWA ring.
+    int offset = (M > kWindow) ? (M - kWindow) : 0;
     while (offset < M) {
         const int chunk = std::min(max_chunk_, M - offset);
         const int cp0 = p0 + offset;
