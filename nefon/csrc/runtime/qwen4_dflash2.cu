@@ -452,14 +452,16 @@ __global__ void __launch_bounds__(256) k_q4df2_kv_write_ring(
     __nv_bfloat16* __restrict__ v_ring,
     int M,
     int start_pos,
-    int swa)
+    int swa,
+    const int32_t* __restrict__ d_meta = nullptr)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = 2 * 128;
     if (idx >= M * stride) return;
     const int t = idx / stride;
     const int rem = idx % stride;
-    const int slot = (start_pos + t) % swa;
+    const int sp = d_meta ? d_meta[0] : start_pos;
+    const int slot = (sp + t) % swa;
     k_ring[(size_t)slot * stride + rem] = k_in[idx];
     v_ring[(size_t)slot * stride + rem] = v_in[idx];
 }
@@ -643,33 +645,80 @@ __global__ void __launch_bounds__(256) k_q4df2_topk16_stage1(
     const float* row = logits + (size_t)slot * V;
     float best_v = -FLT_MAX;
     int32_t best_i = 0;
-    for (int i = beg + tid; i < end; i += 256) {
-        const float v = row[i];
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
+    // Vectorized float4 __ldg scan (4x memory throughput on V = 248,320)
+    const int beg4 = (beg + 3) >> 2;
+    const int end4 = end >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    for (int i4 = beg4 + tid; i4 < end4; i4 += 256) {
+        const float4 f = __ldg(row4 + i4);
+        const int base = i4 << 2;
+        if (f.x > best_v) { best_v = f.x; best_i = base + 0; }
+        if (f.y > best_v) { best_v = f.y; best_i = base + 1; }
+        if (f.z > best_v) { best_v = f.z; best_i = base + 2; }
+        if (f.w > best_v) { best_v = f.w; best_i = base + 3; }
+    }
+    if (tid == 0) {
+        for (int i = beg; i < (beg4 << 2) && i < end; ++i) {
+            const float v = __ldg(row + i);
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+        for (int i = end4 << 2; i < end; ++i) {
+            const float v = __ldg(row + i);
+            if (v > best_v) { best_v = v; best_i = i; }
         }
     }
     s_v[tid] = best_v;
     s_i[tid] = best_i;
     __syncthreads();
 
-    // Thread 0 extracts top-16 from 256 per-thread winners (fast: 16 * 256 = 4096 compares)
-    if (tid == 0) {
+    // Parallel 8-warp top-4 extraction (32 total) -> warp-0 top-16 merge (eliminates 4096-compare serial loop!)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float   s_wv[32];
+    __shared__ int32_t s_wi[32];
+    float wv = best_v;
+    int32_t wi = best_i;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float mv = wv;
+        int32_t mi = wi;
+        int ml = lane;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            int ol = __shfl_xor_sync(0xFFFFFFFFu, ml, off);
+            if (ov > mv || (ov == mv && ol < ml)) { mv = ov; mi = oi; ml = ol; }
+        }
+        if (lane == 0) {
+            s_wv[warp * 4 + k] = mv;
+            s_wi[warp * 4 + k] = mi;
+        }
+        if (lane == ml) wv = -FLT_MAX;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tv = s_wv[lane];
+        int32_t ti = s_wi[lane];
         int32_t* oi = blk_ids  + ((size_t)slot * num_blk + blk) * 16;
         float*   ov = blk_vals + ((size_t)slot * num_blk + blk) * 16;
+        #pragma unroll
         for (int k = 0; k < 16; ++k) {
-            float mv = -FLT_MAX;
-            int mi = 0;
-            for (int j = 0; j < 256; ++j) {
-                if (s_v[j] > mv) {
-                    mv = s_v[j];
-                    mi = j;
-                }
+            float mv = tv;
+            int32_t mi = ti;
+            int ml = lane;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov2 = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+                int32_t oi2 = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+                int ol2 = __shfl_xor_sync(0xFFFFFFFFu, ml, off);
+                if (ov2 > mv || (ov2 == mv && ol2 < ml)) { mv = ov2; mi = oi2; ml = ol2; }
             }
-            oi[k] = s_i[mi];
-            ov[k] = mv;
-            s_v[mi] = -FLT_MAX;
+            if (lane == 0) {
+                oi[k] = mi;
+                ov[k] = mv;
+            }
+            if (lane == ml) tv = -FLT_MAX;
         }
     }
 }
@@ -726,6 +775,12 @@ void Qwen4DFlash2::release() {
     if (graph_blk8_exec_) {
         (void)cudaGraphExecDestroy(graph_blk8_exec_);
         graph_blk8_exec_ = nullptr;
+    }
+    for (int m = 0; m < 6; ++m) {
+        if (graph_ingest_exec_[m]) {
+            (void)cudaGraphExecDestroy(graph_ingest_exec_[m]);
+            graph_ingest_exec_[m] = nullptr;
+        }
     }
     graph_embed_ = nullptr;
     graph_out_fp16_ = nullptr;
@@ -1037,6 +1092,34 @@ void Qwen4DFlash2::ingest_taps(
         }
     };
 
+    // Fast HIP/CUDA graph path for decode commit ingest (M in 1..5, tap_offset == 0): 22 kernels -> 1 launch!
+    if (tap_offset == 0 && M >= 1 && M <= 5) {
+        h_block_meta_[0] = start_pos;
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_block_meta_, h_block_meta_, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (graph_ingest_exec_[M] == nullptr) {
+            const int kv_dim = H_KV * HEAD_DIM;
+            dim3 g_rope(H_KV, M);
+            const int wr_blocks = (M * kv_dim + 255) / 256;
+            cudaGraph_t g = nullptr;
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            gemm_mat(d_taps_, fc_, d_ctx_h_, M, H, NUM_TAPS * H);
+            k_q4df2_rmsnorm<<<M, 256, 0, stream>>>(d_ctx_h_, hidden_norm_, d_ctx_h_, H, rms_eps_);
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                auto& lw = layers_[l];
+                gemm_mat(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
+                gemm_mat(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
+                k_q4df2_headnorm_rope<<<g_rope, 64, 0, stream>>>(d_ctx_k_, lw.k_norm, H_KV, 0, d_block_meta_, rope_theta_, rms_eps_);
+                k_q4df2_kv_write_ring<<<wr_blocks, 256, 0, stream>>>(d_ctx_k_, d_ctx_v_, lw.k_ring, lw.v_ring, M, 0, SWA, d_block_meta_);
+            }
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_ingest_exec_[M], g, nullptr, nullptr, 0));
+            HF_CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        HF_CUDA_CHECK(cudaGraphLaunch(graph_ingest_exec_[M], stream));
+        ctx_len_ = start_pos + M;
+        return;
+    }
+
     // Project [M, 5*H] -> [M, H] via fc_ + hidden_norm_
     const __nv_bfloat16* taps_ptr = d_taps_ + size_t(tap_offset) * NUM_TAPS * H;
     gemm_mat(taps_ptr, fc_, d_ctx_h_, M, H, NUM_TAPS * H);
@@ -1146,6 +1229,12 @@ void Qwen4DFlash2::forward_block8_hidden(
     if (graph_blk8_exec_) {
         (void)cudaGraphExecDestroy(graph_blk8_exec_);
         graph_blk8_exec_ = nullptr;
+    }
+    for (int m = 0; m < 6; ++m) {
+        if (graph_ingest_exec_[m]) {
+            (void)cudaGraphExecDestroy(graph_ingest_exec_[m]);
+            graph_ingest_exec_[m] = nullptr;
+        }
     }
     cudaGraph_t g = nullptr;
     HF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));

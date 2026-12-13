@@ -227,6 +227,9 @@ private:
     cudaGraphExec_t graph_blk8_exec_  = nullptr;
     const __nv_bfloat16* graph_embed_ = nullptr;
     half*           graph_out_fp16_   = nullptr;
+
+    // Cached HIP/CUDA graphs for ingest_taps(M=1..5, tap_offset=0): 22 kernels -> 1 launch
+    cudaGraphExec_t graph_ingest_exec_[6] = {};
 };
 
 } // namespace hf
