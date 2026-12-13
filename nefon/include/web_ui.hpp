@@ -183,8 +183,17 @@ inline std::string_view web_ui_html() {
   --bg:#0b0f17;--panel:#111827;--panel2:#161f30;--border:#243045;
   --text:#e5ecf6;--muted:#8a99b3;--accent:#38bdf8;--accent2:#818cf8;
   --ok:#34d399;--warn:#fbbf24;--err:#f87171;--code-bg:#0a0e16;
+  --btn-hover:#1b263b;--user-bg:#16243a;--user-border:#264166;
+  --spark-line:#38bdf8;--spark-grid:rgba(56,189,248,0.14);--spark-fill:rgba(56,189,248,0.28);
   --radius:10px;--font:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
   --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+}
+[data-theme="light"]{
+  --bg:#f3f6fb;--panel:#ffffff;--panel2:#eef2f8;--border:#d4dce8;
+  --text:#0f172a;--muted:#526077;--accent:#0284c7;--accent2:#4f46e5;
+  --ok:#059669;--warn:#d97706;--err:#dc2626;--code-bg:#f8fafc;
+  --btn-hover:#e2e8f0;--user-bg:#e0f2fe;--user-border:#7dd3fc;
+  --spark-line:#0284c7;--spark-grid:rgba(2,132,199,0.14);--spark-fill:rgba(2,132,199,0.22);
 }
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14px;overflow:hidden}
@@ -221,10 +230,10 @@ header{
   border-radius:7px;padding:6px 11px;font-size:12px;cursor:pointer;font-weight:500;
   transition:border-color .15s,background .15s;
 }
-.btn:hover{border-color:var(--accent);background:#1b263b}
+.btn:hover{border-color:var(--accent);background:var(--btn-hover)}
 .btn.active{background:rgba(56,189,248,.16);border-color:var(--accent);color:var(--accent)}
-.btn.primary{background:var(--accent);color:#06101c;border-color:var(--accent);font-weight:600}
-.btn.primary:hover{background:#67cffb}
+.btn.primary{background:var(--accent);color:#ffffff;border-color:var(--accent);font-weight:600}
+.btn.primary:hover{filter:brightness(1.1)}
 .btn.danger{background:rgba(248,113,113,.15);border-color:rgba(248,113,113,.45);color:var(--err)}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 
@@ -272,7 +281,7 @@ main.mode-stats .stats-pane{flex:1 1 100%;max-width:100%}
   padding:11px 14px;border-radius:var(--radius);line-height:1.58;word-break:break-word;
   background:var(--panel);border:1px solid var(--border);
 }
-.msg.user .bubble{background:#16243a;border-color:#264166}
+.msg.user .bubble{background:var(--user-bg);border-color:var(--user-border)}
 .msg-meta{font-size:11px;font-family:var(--mono);color:var(--muted)}
 .think-box{
   border:1px solid var(--border);border-radius:8px;background:rgba(129,140,248,.06);
@@ -361,6 +370,7 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
       <button class="btn" id="v-chat" onclick="setView('chat')">Chat</button>
       <button class="btn" id="v-stats" onclick="setView('stats')">Stats</button>
       <button class="btn" id="btn-settings" onclick="toggleSettings()">Settings</button>
+      <button class="btn" id="btn-theme" onclick="toggleTheme()" title="Toggle light/dark mode">Light</button>
       <button class="btn" onclick="clearChat()">Clear</button>
     </div>
   </header>
@@ -517,6 +527,31 @@ function toggleSettings(){
   document.getElementById('btn-settings').classList.toggle('active');
 }
 
+function applyTheme(theme){
+  document.documentElement.setAttribute('data-theme', theme);
+  const btn = document.getElementById('btn-theme');
+  if(btn) btn.textContent = (theme === 'light') ? 'Dark' : 'Light';
+  try{ localStorage.setItem('nefon_theme', theme); } catch{}
+  if(decSeries.length > 1) drawSpark(document.getElementById('spark-dec'), decSeries);
+}
+
+function toggleTheme(){
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  applyTheme(cur === 'light' ? 'dark' : 'light');
+}
+
+(function initTheme(){
+  let saved = null;
+  try{ saved = localStorage.getItem('nefon_theme'); } catch{}
+  if(saved === 'light' || saved === 'dark'){
+    applyTheme(saved);
+  } else if(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches){
+    applyTheme('light');
+  } else {
+    applyTheme('dark');
+  }
+})();
+
 function clearChat(){
   if(abortCtrl) stopGen();
   historyMsgs = [];
@@ -545,7 +580,11 @@ function drawSpark(canvas, pts){
   if(pts.length < 2) return;
   const maxV = Math.max(1, ...pts) * 1.15;
   document.getElementById('spark-max').textContent = 'peak ' + Math.max(...pts).toFixed(1) + ' tok/s';
-  ctx.strokeStyle = 'rgba(56,189,248,0.14)';
+  const cs = getComputedStyle(document.documentElement);
+  const gridCol = cs.getPropertyValue('--spark-grid').trim() || 'rgba(56,189,248,0.14)';
+  const lineCol = cs.getPropertyValue('--spark-line').trim() || '#38bdf8';
+  const fillCol = cs.getPropertyValue('--spark-fill').trim() || 'rgba(56,189,248,0.28)';
+  ctx.strokeStyle = gridCol;
   ctx.lineWidth = 1;
   for(let g = 1; g <= 3; g++){
     const y = h - (h * g / 4);
@@ -557,14 +596,14 @@ function drawSpark(canvas, pts){
     const y = h - (v / maxV) * (h - 8) - 4;
     if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
-  ctx.strokeStyle = '#38bdf8';
+  ctx.strokeStyle = lineCol;
   ctx.lineWidth = 2;
   ctx.stroke();
   ctx.lineTo(((pts.length - 1) / (MAX_POINTS - 1)) * w, h);
   ctx.lineTo(0, h);
   ctx.closePath();
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, 'rgba(56,189,248,0.28)');
+  grad.addColorStop(0, fillCol);
   grad.addColorStop(1, 'rgba(56,189,248,0.0)');
   ctx.fillStyle = grad;
   ctx.fill();
