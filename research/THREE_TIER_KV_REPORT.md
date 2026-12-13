@@ -7,6 +7,42 @@
 
 ---
 
+## 0. Rebase onto `main` v0.4.0 (`8d4c3f6`, 2026-12-13)
+
+The branch was rebased from `main@ee07cc3` (v0.2.0) onto v0.4.0, which merged its own L2/L3 prefix cache
+(PR #8: `PrefixDiskSpill`, 2Q-LRU, pinning, exact-mask write-back, `--prefix-spill-dir/--prefix-spill-gib`) and
+the SSD mmap work (PR #9). Resolution:
+
+- **Kept from this branch:** Tier-2 Cold KV (HugePages), VRAM-resident indexer (FP16 / INT8), CLOCK hot block
+  cache, 4K local-tail ring, CUDA-graph decode past `vram_cap`, `--min-vram`, and the Tier-2-aware PrefixRing
+  capture/restore (`capture_boundary` / `capture_kv_only_boundary` / `restore_prefix` / `update_kv_chunk_exact`
+  take a `Tier2ColdKvPool*`: chunks beyond the VRAM cap are packed host-side from DRAM, restored into Tier-2,
+  and the last chunks are mirrored into the local-tail ring).
+- **Dropped in favour of upstream:** the private SSD archive (worker threads, `index.bin`,
+  `--ssd-kv-dir/--ssd-kv-gib`). `--ssd-kv-dir` / `--ssd-kv-gib` are now aliases of `--prefix-spill-dir` /
+  `--prefix-spill-gib` (same mechanism, `PrefixDiskSpill`); `/health` reports it as `prefix_spill_*` / `prefix_l3_*`.
+- **Scratch sizing:** upstream scales the compute scratch with the prefill chunk (480 MiB for MC<=1024,
+  768 MiB for MC=2048; MoE/QSA prefill budgets 340/640 MiB). `--min-vram` follows with 432 MiB / 720 MiB so
+  those budgets stay inside the real buffer.
+
+The numbers in sections 1-3 below were measured **before** the rebase (v0.2.0 base, private SSD archive).
+Post-rebase smoke test on GPU 2 (RTX 3090, Qwen4-35B-A3B EXL3-4bpw + DFly2 + PHOTON,
+`--min-vram --prefix-ring-gib 8`, prefill chunk 1024): arena 19,218 MiB, Tier-2 5.50 GiB = 512,256 cold tokens,
+INT8 idx 158.8 MiB, CLOCK-1 12,288 blks/layer (558.6 MiB), VRAM KV 42.46 MiB (3,328 tok), nvidia-smi 19,665 MiB.
+
+| request (needle at ~60% depth, temp 0) | prompt tok | cached | prefill ms | decode tok/s | recall |
+|---|---:|---:|---:|---:|---|
+| cold prefill | 68,316 | 0 | 5,802 | 120.1 | OK |
+| same prompt (PrefixRing restore: 33 chunks = 1 VRAM + 32 Tier-2, 179 ms / 4.70 GB/s) | 68,316 | 67,584 | 1,564 | 126.4 | OK |
+| cold prefill (second document) | 75,131 | 0 | 6,654 | 104.4 | OK |
+| follow-up question on the first document (restore 67,584 tok + 744 new) | 68,328 | 67,584 | 1,484 | 156.5 | OK (needle quoted in the reasoning) |
+
+`ctest -LE gpu`: 11/11 (`test_min_vram_opt_in_cli` now also checks the `--ssd-kv-*` alias). **Not re-measured
+after the rebase:** the 34K-500K TTFT/decode matrix and the NVMe resume numbers - redo them before quoting
+them for v0.4.0.
+
+---
+
 ## 1. Architecture Summary (3 Tiers)
 
 1. **Tier 1 — GDDR6X VRAM Hot Tier (`936 GB/s`):**
