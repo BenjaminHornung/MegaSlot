@@ -316,6 +316,23 @@ main.mode-stats .stats-pane{flex:1 1 100%;max-width:100%}
 }
 .bubble code{font-family:var(--mono);font-size:12.5px}
 .bubble :not(pre)>code{background:var(--code-bg);padding:2px 5px;border-radius:4px;border:1px solid var(--border)}
+.bubble h2,.bubble h3,.bubble h4{margin:10px 0 6px;line-height:1.3}
+.bubble h2{font-size:16px}.bubble h3{font-size:15px}.bubble h4{font-size:14px}
+.bubble ul,.bubble ol{margin:6px 0;padding-left:22px}
+.bubble li{margin:2px 0}
+.bubble blockquote{margin:6px 0;padding:4px 10px;border-left:3px solid var(--accent);color:var(--muted);background:var(--panel2);border-radius:0 6px 6px 0}
+.bubble hr{border:none;border-top:1px solid var(--border);margin:10px 0}
+.bubble a{color:var(--accent);text-decoration:underline}
+.md-table-wrap{overflow-x:auto;margin:8px 0;border:1px solid var(--border);border-radius:8px}
+.bubble table.md-table{width:100%;border-collapse:collapse;font-family:var(--font);font-size:13px}
+.bubble table.md-table th,.bubble table.md-table td{
+  padding:7px 10px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);
+  text-align:left;white-space:normal;vertical-align:top;
+}
+.bubble table.md-table th:last-child,.bubble table.md-table td:last-child{border-right:none}
+.bubble table.md-table tr:last-child td{border-bottom:none}
+.bubble table.md-table thead th{background:var(--panel2);color:var(--text);font-weight:600;position:static}
+.bubble table.md-table tbody tr:nth-child(even){background:rgba(128,128,128,.04)}
 .copy-btn{
   position:absolute;top:6px;right:6px;font-size:11px;padding:2px 7px;
   background:var(--panel2);color:var(--muted);border:1px solid var(--border);border-radius:5px;cursor:pointer;
@@ -660,22 +677,174 @@ function escHtml(s){
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function renderInline(raw){
+  const codeSpans = [];
+  let s = String(raw).replace(/`([^`\n]+)`/g, (_, c) => {
+    const idx = codeSpans.length;
+    codeSpans.push('<code>' + escHtml(c) + '</code>');
+    return '\x00IC' + idx + '\x00';
+  });
+  s = escHtml(s)
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
+  return s.replace(/\x00IC(\d+)\x00/g, (_, i) => codeSpans[Number(i)]);
+}
+
+function splitMdRow(line){
+  let s = line.trim();
+  if(s.startsWith('|')) s = s.slice(1);
+  if(s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  for(let i = 0; i < s.length; i++){
+    if(s[i] === '\\' && i + 1 < s.length && s[i + 1] === '|'){
+      cur += '|';
+      i++;
+    } else if(s[i] === '|'){
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += s[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAligns(sepLine){
+  const trimmed = sepLine.trim();
+  if(!trimmed.includes('-')) return null;
+  if(!/^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed) &&
+     !/^\|\s*:?-{2,}:?\s*\|$/.test(trimmed)){
+    return null;
+  }
+  return splitMdRow(trimmed).map(c => {
+    const l = c.startsWith(':'), r = c.endsWith(':');
+    if(l && r) return 'center';
+    if(r) return 'right';
+    return 'left';
+  });
+}
+
 function renderMd(raw){
   if(!raw) return '';
   const blocks = [];
-  let text = String(raw).replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  let text = String(raw).replace(/```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = blocks.length;
     blocks.push('<pre><button class="copy-btn" onclick="copyCode(this)">Copy</button><code>' + escHtml(code) + '</code></pre>');
-    return '\x00BLOCK' + idx + '\x00';
+    return '\n\x00BLOCK' + idx + '\x00\n';
   });
-  text = escHtml(text)
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/^### (.+)$/gm, '<h4>$1</h4>')
-    .replace(/^## (.+)$/gm, '<h3>$1</h3>')
-    .replace(/^# (.+)$/gm, '<h2>$1</h2>')
-    .replace(/\n/g, '<br>');
-  return text.replace(/\x00BLOCK(\d+)\x00/g, (_, i) => blocks[Number(i)]);
+
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  let para = [];
+  const flushPara = () => {
+    if(!para.length) return;
+    out.push(para.map(l => renderInline(l)).join('<br>'));
+    para = [];
+  };
+
+  for(let i = 0; i < lines.length; i++){
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if(!trimmed){
+      flushPara();
+      continue;
+    }
+    const blkMatch = /^\x00BLOCK(\d+)\x00$/.exec(trimmed);
+    if(blkMatch){
+      flushPara();
+      out.push(blocks[Number(blkMatch[1])]);
+      continue;
+    }
+    // GFM Table: header row + separator row + 0+ body rows
+    if(line.includes('|') && i + 1 < lines.length){
+      const aligns = parseTableAligns(lines[i + 1]);
+      if(aligns && aligns.length > 0){
+        flushPara();
+        const headers = splitMdRow(line);
+        const colCount = Math.max(headers.length, aligns.length);
+        let thtml = '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
+        for(let c = 0; c < colCount; c++){
+          const al = aligns[c] || 'left';
+          thtml += '<th style="text-align:' + al + '">' + renderInline(headers[c] || '') + '</th>';
+        }
+        thtml += '</tr></thead><tbody>';
+        i += 2;
+        while(i < lines.length && lines[i].trim() && lines[i].includes('|')){
+          if(/^\x00BLOCK\d+\x00$/.test(lines[i].trim())) break;
+          const cells = splitMdRow(lines[i]);
+          thtml += '<tr>';
+          for(let c = 0; c < colCount; c++){
+            const al = aligns[c] || 'left';
+            thtml += '<td style="text-align:' + al + '">' + renderInline(cells[c] || '') + '</td>';
+          }
+          thtml += '</tr>';
+          i++;
+        }
+        i--;
+        thtml += '</tbody></table></div>';
+        out.push(thtml);
+        continue;
+      }
+    }
+    // Headings
+    const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if(hMatch){
+      flushPara();
+      const lvl = Math.min(4, hMatch[1].length + 1);
+      out.push('<h' + lvl + '>' + renderInline(hMatch[2]) + '</h' + lvl + '>');
+      continue;
+    }
+    // Horizontal rule
+    if(/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)){
+      flushPara();
+      out.push('<hr>');
+      continue;
+    }
+    // Blockquote
+    if(trimmed.startsWith('> ')){
+      flushPara();
+      const qLines = [];
+      while(i < lines.length && lines[i].trim().startsWith('> ')){
+        qLines.push(renderInline(lines[i].trim().slice(2)));
+        i++;
+      }
+      i--;
+      out.push('<blockquote>' + qLines.join('<br>') + '</blockquote>');
+      continue;
+    }
+    // Unordered list
+    if(/^[-*+]\s+/.test(trimmed)){
+      flushPara();
+      const items = [];
+      while(i < lines.length && /^[-*+]\s+/.test(lines[i].trim())){
+        items.push('<li>' + renderInline(lines[i].trim().replace(/^[-*+]\s+/, '')) + '</li>');
+        i++;
+      }
+      i--;
+      out.push('<ul>' + items.join('') + '</ul>');
+      continue;
+    }
+    // Ordered list
+    if(/^\d+\.\s+/.test(trimmed)){
+      flushPara();
+      const items = [];
+      while(i < lines.length && /^\d+\.\s+/.test(lines[i].trim())){
+        items.push('<li>' + renderInline(lines[i].trim().replace(/^\d+\.\s+/, '')) + '</li>');
+        i++;
+      }
+      i--;
+      out.push('<ol>' + items.join('') + '</ol>');
+      continue;
+    }
+    para.push(line);
+  }
+  flushPara();
+  return out.join('').replace(/\x00BLOCK(\d+)\x00/g, (_, i) => blocks[Number(i)]);
 }
 
 function copyCode(btn){
