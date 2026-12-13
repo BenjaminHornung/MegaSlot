@@ -1,6 +1,7 @@
 #include "kvarn_kv.cuh"
 #include "inkling2_kernels.cuh"
 #include "kernel_contract.cuh"
+#include "prefix_ring_cache.cuh"
 
 #include <cmath>
 #include <cstdio>
@@ -427,6 +428,78 @@ bool test_inkling2_kvarn_end_to_end(KVarNMode mode) {
     return (cos_c1 >= thr && cos_c2 >= thr && cos_dec >= thr);
 }
 
+bool test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode mode) {
+    using namespace hf;
+    const int v_bits = (mode == KVarNMode::K4V2) ? 2 : 4;
+    const KVarNTileLayout L = KVarNTileLayout::make(256, 4, v_bits);
+
+    // 2 chunks of 2048 tokens = 4096 tokens = 16 pages = 32 tiles across 10 QSA layers
+    QsaPagedKvCache kv{};
+    kv.kvarn_mode = mode;
+    kv.num_pages = 16;
+    kv.max_tokens = 4096;
+    kv.kvarn_num_tiles = 32;
+    kv.kvarn_tile_bytes = L.tile_bytes;
+
+    const size_t tiles_bytes = 10ULL * 32 * 2 * L.tile_bytes;
+    const size_t sink_bytes  = 10ULL * 128 * 2 * 256 * sizeof(half);
+    const size_t idx_bytes   = 10ULL * 16 * 64 * 128 * sizeof(half);
+
+    HF_CUDA_CHECK(cudaMalloc(&kv.kvarn_tiles, tiles_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&kv.k_kvarn_sink, sink_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&kv.v_kvarn_sink, sink_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&kv.idx_pool, idx_bytes));
+    uint8_t *d_stage0 = nullptr, *d_stage1 = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_stage0, PrefixRingCache::KV_CHUNK_BYTES));
+    HF_CUDA_CHECK(cudaMalloc(&d_stage1, PrefixRingCache::KV_CHUNK_BYTES));
+
+    std::vector<uint8_t> h_tiles(tiles_bytes), h_sink_k(sink_bytes), h_sink_v(sink_bytes), h_idx(idx_bytes);
+    for (size_t i = 0; i < tiles_bytes; ++i) h_tiles[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+    for (size_t i = 0; i < sink_bytes; ++i) {
+        h_sink_k[i] = static_cast<uint8_t>((i * 73 + 5) & 0xFF);
+        h_sink_v[i] = static_cast<uint8_t>((i * 97 + 11) & 0xFF);
+    }
+    for (size_t i = 0; i < idx_bytes; ++i) h_idx[i] = static_cast<uint8_t>((i * 53 + 3) & 0xFF);
+
+    HF_CUDA_CHECK(cudaMemcpy(kv.kvarn_tiles, h_tiles.data(), tiles_bytes, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(kv.k_kvarn_sink, h_sink_k.data(), sink_bytes, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(kv.v_kvarn_sink, h_sink_v.data(), sink_bytes, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(kv.idx_pool, h_idx.data(), idx_bytes, cudaMemcpyHostToDevice));
+
+    // Pack chunk 0 (tok_start=0, includes rotated sink) and chunk 1 (tok_start=2048)
+    kv_chunk_pack(kv, 0, d_stage0, 0);
+    kv_chunk_pack(kv, 2048, d_stage1, 0);
+
+    // Zero out GPU KV buffers, then unpack both chunks back
+    HF_CUDA_CHECK(cudaMemset(kv.kvarn_tiles, 0, tiles_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.k_kvarn_sink, 0, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.v_kvarn_sink, 0, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.idx_pool, 0, idx_bytes));
+
+    kv_chunk_unpack(kv, 0, d_stage0, 0);
+    kv_chunk_unpack(kv, 2048, d_stage1, 0);
+    HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<uint8_t> g_tiles(tiles_bytes), g_sink_k(sink_bytes), g_sink_v(sink_bytes), g_idx(idx_bytes);
+    HF_CUDA_CHECK(cudaMemcpy(g_tiles.data(), kv.kvarn_tiles, tiles_bytes, cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemcpy(g_sink_k.data(), kv.k_kvarn_sink, sink_bytes, cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemcpy(g_sink_v.data(), kv.v_kvarn_sink, sink_bytes, cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemcpy(g_idx.data(), kv.idx_pool, idx_bytes, cudaMemcpyDeviceToHost));
+
+    HF_CUDA_CHECK(cudaFree(kv.kvarn_tiles));
+    HF_CUDA_CHECK(cudaFree(kv.k_kvarn_sink));
+    HF_CUDA_CHECK(cudaFree(kv.v_kvarn_sink));
+    HF_CUDA_CHECK(cudaFree(kv.idx_pool));
+    HF_CUDA_CHECK(cudaFree(d_stage0));
+    HF_CUDA_CHECK(cudaFree(d_stage1));
+
+    const bool ok = (g_tiles == h_tiles) && (g_sink_k == h_sink_k) &&
+                    (g_sink_v == h_sink_v) && (g_idx == h_idx);
+    std::printf("[Qwen4 PrefixRing KVarN %s] bit-exact 2-chunk pack/unpack: %s\n",
+                kvarn_mode_name(mode), ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok &= test_fwht<128>();
@@ -437,6 +510,8 @@ int main() {
     ok &= test_kvarn_attention<256, 2>();
     ok &= test_inkling2_kvarn_end_to_end(KVarNMode::K4V4);
     ok &= test_inkling2_kvarn_end_to_end(KVarNMode::K4V2);
+    ok &= test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode::K4V4);
+    ok &= test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode::K4V2);
 
     KVarNMode m = KVarNMode::OFF;
     ok &= parse_kvarn_mode("kvarn-k4v2", m) && m == KVarNMode::K4V2;
