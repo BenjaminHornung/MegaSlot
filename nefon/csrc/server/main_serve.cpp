@@ -66,6 +66,11 @@ int main(int argc, char** argv) {
 
             const auto resolve_ink2_df2 = [&]() -> std::string {
                 std::error_code df_ec;
+                if (!opt.ecfg.dflash2_path.empty()) {
+                    std::string p = opt.ecfg.dflash2_path;
+                    if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
+                    return p;
+                }
                 if (const char* env_df2 = std::getenv("NEFON_INK2_DFLASH2"); env_df2 && env_df2[0] != '\0') {
                     std::string p(env_df2);
                     if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
