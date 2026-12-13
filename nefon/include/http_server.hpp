@@ -11,6 +11,7 @@
 #include "tokenizer.hpp"
 #include "chat_encoder.hpp"
 #include "vision_tower.hpp"
+#include "web_ui.hpp"
 
 namespace hf {
 
@@ -110,9 +111,11 @@ private:
     } stats_;
     std::mutex finish_mtx_;
     std::map<std::string, uint64_t> finish_; // completed requests by finish/stop reason
+    LiveTelemetry telemetry_;
     void record_request(size_t in, int hit, int out, double prefill_ms, double decode_ms,
                         int spec_steps, int spec_accepted, int m1_steps,
-                        const std::string& reason, bool think_forced, int reasoning);
+                        const std::string& reason, bool think_forced, int reasoning,
+                        uint64_t req_id = 0, const char* api = "openai", bool stream = false);
     void* svr_ptr_ = nullptr;
 };
 

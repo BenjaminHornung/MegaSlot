@@ -1,6 +1,7 @@
 // Unit tests for HTTP server helpers (tool-call gating, tool_choice, usage, Anthropic mapping, SSE keep-alive). CPU only.
 
 #include "server_helpers.hpp"
+#include "web_ui.hpp"
 #include "session_policy.hpp"
 #include "serve_cli.hpp"
 #include "video_ingest.hpp"
@@ -782,6 +783,48 @@ void test_mmap_memory_cli() {
     check(threw, "CLI rejects combining --prefix-ring-file and --prefix-spill-dir");
 }
 
+void test_web_ui_telemetry() {
+    const auto html = web_ui_html();
+    check(html.find("<!DOCTYPE html>") == 0 &&
+          html.find("/api/stats") != std::string_view::npos &&
+          html.find("/v1/chat/completions") != std::string_view::npos,
+          "embedded web UI HTML contains realtime stats and chat endpoints");
+
+    LiveTelemetry tel;
+    check(tel.active_json()["phase"] == "idle", "telemetry starts idle");
+    {
+        LiveTelemetry::ActiveGuard g(tel);
+        tel.begin_prefill(7, true, 12000);
+        auto a1 = tel.active_json();
+        check(a1["phase"] == "prefill" && a1["req_id"] == 7 &&
+              a1["api"] == "anthropic" && a1["prompt_tokens"] == 12000,
+              "telemetry tracks active prefill phase");
+        tel.mark_prefill_done(8000, 1);
+        tel.add_output_tokens(9);
+        auto a2 = tel.active_json();
+        check(a2["phase"] == "decode" && a2["prefix_hit"] == 8000 && a2["output_tokens"] == 10,
+              "telemetry tracks active decode phase and output tokens");
+    }
+    check(tel.active_json()["phase"] == "idle", "ActiveGuard resets telemetry to idle");
+
+    for (uint64_t i = 1; i <= 40; ++i) {
+        LiveTelemetry::RequestRecord r;
+        r.id = i;
+        r.api = (i % 2 == 0) ? "anthropic" : "openai";
+        r.in_tokens = 1000;
+        r.prefix_hit = 500;
+        r.out_tokens = 101;
+        r.prefill_ms = 500.0;
+        r.decode_ms = 5000.0;
+        r.finish_reason = "stop";
+        tel.record_history(std::move(r));
+    }
+    auto recent = tel.recent_json();
+    check(recent.size() == LiveTelemetry::kMaxHistory && recent[0]["id"] == 40 &&
+          recent[0]["decode_tps"] == 20.0 && recent[0]["prefill_tps"] == 1000.0,
+          "telemetry history ring buffer caps at kMaxHistory with newest-first rates");
+}
+
 } // namespace
 
 int main() {
@@ -801,6 +844,7 @@ int main() {
     test_adaptive_spec_controller();
     test_photon_dsa_and_prefill_cli();
     test_multimodal_cli_and_anthropic_blocks();
+    test_web_ui_telemetry();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }
