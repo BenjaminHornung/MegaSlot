@@ -260,7 +260,8 @@ public:
         bool start_in_text,
         Callbacks cb,
         bool start_in_tool = false,
-        std::string initial_tool_prefix = {})
+        std::string initial_tool_prefix = {},
+        std::string id_prefix = "call_inkling2_")
         : tok_(tok),
           tok_think_(tok_think),
           tok_text_(tok_text),
@@ -268,23 +269,28 @@ public:
           tok_end_msg_(tok_end_msg),
           tok_model_(tok_model),
           mode_(start_in_tool ? Mode::ToolCall : (start_in_text ? Mode::Text : Mode::None)),
+          seen_control_tag_(start_in_text || start_in_tool),
           cb_(std::move(cb)),
-          tool_buf_(std::move(initial_tool_prefix)) {}
+          tool_buf_(std::move(initial_tool_prefix)),
+          id_prefix_(std::move(id_prefix)) {}
 
     bool feed(int32_t tok_id) {
         if (tok_id == tok_think_) {
             if (!flush_utf8()) return false;
             mode_ = Mode::Thinking;
+            seen_control_tag_ = true;
             return true;
         }
         if (tok_id == tok_text_) {
             if (!flush_utf8()) return false;
             mode_ = Mode::Text;
+            seen_control_tag_ = true;
             return true;
         }
         if (tok_id == tok_tool_) {
             if (!flush_utf8()) return false;
             mode_ = Mode::ToolCall;
+            seen_control_tag_ = true;
             tool_buf_.clear();
             return true;
         }
@@ -294,9 +300,20 @@ public:
                 if (!emit_tool_call()) return false;
             }
             mode_ = Mode::None;
+            seen_control_tag_ = true;
             return true;
         }
-        if (tok_id == tok_model_) return true;
+        if (tok_id == tok_model_) {
+            seen_control_tag_ = true;
+            return true;
+        }
+
+        // After a control tag (e.g. <|message_model|> or <|end_message|>), tokens emitted
+        // before the next <|content_*|> tag are message headers (such as the tool name
+        // before <|content_invoke_tool_json|>) and must not leak into assistant text.
+        if (mode_ == Mode::None && seen_control_tag_) {
+            return true;
+        }
 
         std::string piece = tok_.decode_one(tok_id, true);
         if (piece.empty()) return true;
@@ -341,8 +358,23 @@ private:
         try {
             auto j = nlohmann::json::parse(body);
             std::string name = j.value("name", "");
-            std::string args_str = j.contains("args") ? j["args"].dump() : "{}";
-            std::string id = "call_inkling2_" + std::to_string(++tool_count_);
+            std::string args_str = "{}";
+            const nlohmann::json* arg_val = nullptr;
+            if (j.contains("args")) arg_val = &j["args"];
+            else if (j.contains("arguments")) arg_val = &j["arguments"];
+            if (arg_val) {
+                if (arg_val->is_string()) {
+                    try {
+                        auto parsed_args = nlohmann::json::parse(arg_val->get<std::string>());
+                        args_str = parsed_args.dump();
+                    } catch (...) {
+                        args_str = arg_val->get<std::string>();
+                    }
+                } else if (!arg_val->is_null()) {
+                    args_str = arg_val->dump();
+                }
+            }
+            std::string id = id_prefix_ + std::to_string(++tool_count_);
             if (cb_.on_tool_call) return cb_.on_tool_call(id, name, args_str);
         } catch (...) {
         }
@@ -356,9 +388,11 @@ private:
     int32_t tok_end_msg_ = -1;
     int32_t tok_model_ = -1;
     Mode mode_ = Mode::None;
+    bool seen_control_tag_ = false;
     Callbacks cb_;
     std::string utf8_buf_;
     std::string tool_buf_;
+    std::string id_prefix_;
     int tool_count_ = 0;
 };
 
@@ -1470,7 +1504,8 @@ void Inkling2HttpServer::run() {
 
                 Inkling2StreamParser parser(
                     tok_, tok_think_, tok_text_, tok_tool_, tok_end_msg_, tok_model_,
-                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix);
+                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix,
+                    "call_ink_" + std::to_string(rid) + "_");
 
                 auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng,
                     [&](int32_t tok_id) { return parser.feed(tok_id); });
@@ -1730,7 +1765,8 @@ void Inkling2HttpServer::run() {
 
                 Inkling2StreamParser parser(
                     tok_, tok_think_, tok_text_, tok_tool_, tok_end_msg_, tok_model_,
-                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix);
+                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix,
+                    "toolu_ink_" + std::to_string(rid) + "_");
 
                 auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng,
                     [&](int32_t tok_id) { return parser.feed(tok_id); });
