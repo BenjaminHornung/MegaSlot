@@ -602,6 +602,7 @@ Inkling2HttpServer::Inkling2HttpServer(
 }
 
 void Inkling2HttpServer::stop() {
+    stop_requested_.store(true, std::memory_order_relaxed);
     if (svr_ptr_) {
         static_cast<httplib::Server*>(svr_ptr_)->stop();
     }
@@ -1068,6 +1069,10 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                 }
             }
         }
+        if (stop_requested_.load(std::memory_order_relaxed)) {
+            res.aborted = true;
+            return false;
+        }
         if (on_token && !on_token(t)) {
             res.aborted = true;
             return false;
@@ -1292,6 +1297,9 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 void Inkling2HttpServer::run() {
     httplib::Server svr;
     svr_ptr_ = &svr;
+    svr.set_read_timeout(600, 0);
+    svr.set_write_timeout(600, 0);
+    svr.set_keep_alive_timeout(5);
 
     auto kv_mode_name = [this]() -> const char* {
         if (engine_.kvarn_mode() == kvarn::KVarNMode::K4V4) return "kvarn-k4v4";
