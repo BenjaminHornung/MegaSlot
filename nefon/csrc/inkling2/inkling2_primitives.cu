@@ -2776,10 +2776,38 @@ __global__ void message_gate_prep_m_bf16_kernel(
 {
     __shared__ float smem[BLOCK_THREADS / 32];
     const int t = blockIdx.x;
-    const float* h_row = h + (size_t)t * hidden_size;
     const __nv_bfloat16* m_row = m + (size_t)t * hidden_size;
     __nv_bfloat16* out_row = out_concat + (size_t)t * (2 * hidden_size);
 
+    if (h == nullptr) {
+        // Reuse already-normalized h in out_row[0..H-1]; only normalize m into out_row[H..2H-1].
+        float sq_m = 0.0f;
+        if ((hidden_size & 3) == 0) {
+            const int h4 = hidden_size >> 2;
+            for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+                const float4 vm = ld_bf16x4_as_f32(m_row + i * 4);
+                sq_m += vm.x * vm.x + vm.y * vm.y + vm.z * vm.z + vm.w * vm.w;
+            }
+            const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+            for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+                const float4 vm = ld_bf16x4_as_f32(m_row + i * 4);
+                st_f32x4_as_bf16(out_row + hidden_size + i * 4,
+                                 make_float4(vm.x * inv_m, vm.y * inv_m, vm.z * inv_m, vm.w * inv_m));
+            }
+        } else {
+            for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+                const float vm = bf16_to_f32(m_row[i]);
+                sq_m += vm * vm;
+            }
+            const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+            for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+                out_row[hidden_size + i] = f32_to_bf16(bf16_to_f32(m_row[i]) * inv_m);
+            }
+        }
+        return;
+    }
+
+    const float* h_row = h + (size_t)t * hidden_size;
     float sq_h = 0.0f, sq_m = 0.0f;
     if ((hidden_size & 3) == 0) {
         const int h4 = hidden_size >> 2;

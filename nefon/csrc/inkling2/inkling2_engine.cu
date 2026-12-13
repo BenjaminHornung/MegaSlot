@@ -642,12 +642,13 @@ void Inkling2Engine::apply_message_gate_norm(
     const __nv_bfloat16* d_m,
     const __nv_bfloat16* norm_w,
     __nv_bfloat16* d_out_bf16,
-    int num_tokens)
+    int num_tokens,
+    bool reuse_h_norm)
 {
     const auto& cfg = weights_.cfg;
     const int H = cfg.hidden_size;
     const int R = cfg.gate_rank;
-    launch_message_gate_prep_m_bf16(d_h, d_m, d_mg_concat_, num_tokens, H, cfg.rms_norm_eps, stream_);
+    launch_message_gate_prep_m_bf16(reuse_h_norm ? nullptr : d_h, d_m, d_mg_concat_, num_tokens, H, cfg.rms_norm_eps, stream_);
     gemm_bf16_to_f32(d_mg_concat_, gw.down_weight, d_mg_z_, num_tokens, R, 2 * H);
     if (num_tokens == 1 && (R & 3) == 0) {
         launch_message_gate_fused_m1_m_bf16(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_mlp_in_, H, R, stream_);
@@ -717,9 +718,9 @@ void Inkling2Engine::run_layer(
             k_in = d_norm_q_;
             v_in = d_norm_q_;
         } else {
-            apply_message_gate_norm(lw.ctrl_q, attn_h, d_messages + 0 * th, lw.attn_norm, d_norm_q_, num_tokens);
-            apply_message_gate_norm(lw.ctrl_k, attn_h, d_messages + 1 * th, lw.attn_norm, d_norm_k_, num_tokens);
-            apply_message_gate_norm(lw.ctrl_v, attn_h, d_messages + 2 * th, lw.attn_norm, d_norm_v_, num_tokens);
+            apply_message_gate_norm(lw.ctrl_q, attn_h, d_messages + 0 * th, lw.attn_norm, d_norm_q_, num_tokens, false);
+            apply_message_gate_norm(lw.ctrl_k, attn_h, d_messages + 1 * th, lw.attn_norm, d_norm_k_, num_tokens, true);
+            apply_message_gate_norm(lw.ctrl_v, attn_h, d_messages + 2 * th, lw.attn_norm, d_norm_v_, num_tokens, true);
         }
     } else {
         // Global attention layer: 3 separate attention_input queries (q, k, v)

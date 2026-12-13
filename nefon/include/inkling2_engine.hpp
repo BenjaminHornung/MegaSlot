@@ -143,7 +143,8 @@ private:
         const __nv_bfloat16* d_m,
         const __nv_bfloat16* norm_w,
         __nv_bfloat16* d_out_bf16,
-        int num_tokens);
+        int num_tokens,
+        bool reuse_h_norm = false);
 
     void gemm_bf16(
         const __nv_bfloat16* A, // [M, K] row-major
