@@ -739,7 +739,10 @@ struct AdaptiveSpecController {
         if (k <= 1) return 1.45f;
         if (k == 2) return 1.60f;
         if (k == 3) return 1.75f;
-        return 2.10f;
+        if (k == 4) return 2.00f;
+        if (k == 5) return 2.20f;
+        if (k == 6) return 2.35f;
+        return 2.50f;
     }
 
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0,

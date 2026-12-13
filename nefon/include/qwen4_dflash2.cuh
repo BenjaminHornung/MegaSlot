@@ -173,6 +173,7 @@ private:
     int ctx_valid_start_ = 0;
     int64_t h_block_ids_[BLOCK_SIZE] = {};
     int32_t h_block_meta_[3] = {};
+    int32_t h_ingest_pos_    = 0;
     float   h_q_probs_[MAX_DRAFT][SEL_TOP_K] = {};
     int64_t last_slot0_alt_tok_ = -1;
     float   last_slot0_p1_ = 1.0f;

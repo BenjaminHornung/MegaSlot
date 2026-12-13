@@ -331,9 +331,10 @@ void gdn_register_sweep_kernel(
     for (int t = 0; t < M; ++t) {
         if (branch_b > 0 && t == branch_b) {
             // Reload S_after_0 spilled to state_out after t = 0 (0 extra VRAM, 0 extra VGPRs!)
+            // Normal global load (not __ldg) since state_out is written earlier in this kernel.
             #pragma unroll
             for (int r = 0; r < K_PER; ++r) {
-                s_reg[r] = __ldg(s_out_vh + r * DV);
+                s_reg[r] = s_out_vh[r * DV];
             }
         }
         const float* row = qkv + static_cast<size_t>(t) * ModelConfig::GDN_QKV_DIM;

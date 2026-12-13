@@ -1253,16 +1253,16 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                 HF_CUDA_CHECK(cudaGraphDestroy(g));
             }
         }
-    }
-    if (dflash2_.loaded()) {
-        const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 8));
-        const int max_pre = std::min(ver_m, 5);
-        for (int s = 0; s < 2; ++s) {
-            for (int sp = 0; sp < 2; ++sp) {
-                for (int m = 2; m <= max_pre; ++m) {
-                    capture_verify_graph(s, m, sp);
+        if (dflash2_.loaded()) {
+            const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 8));
+            const int max_pre = std::min(ver_m, 5);
+            for (int s = 0; s < 2; ++s) {
+                for (int sp = 0; sp < 2; ++sp) {
+                    for (int m = 2; m <= max_pre; ++m) {
+                        capture_verify_graph(s, m, sp);
+                    }
+                    if (ver_m > max_pre) capture_verify_graph(s, ver_m, sp);
                 }
-                if (ver_m > max_pre) capture_verify_graph(s, ver_m, sp);
             }
         }
     }
@@ -4992,7 +4992,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     const int64_t alt0 = dflash2_.last_slot0_alt_tok();
     const float p1 = dflash2_.last_slot0_p1();
     const float p2 = dflash2_.last_slot0_p2();
-    const bool can_tree = tree_en && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()
+    const bool can_tree = tree_en && !diag_prof_df2 && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()
         && (kv_.seq_len + draft_k + 1 <= kv_.max_tokens)
         && draft_k >= 2 && alt0 >= 0 && alt0 != draft_tokens[0]
         && p1 < tree_max_p1 && p2 >= tree_min_p2;

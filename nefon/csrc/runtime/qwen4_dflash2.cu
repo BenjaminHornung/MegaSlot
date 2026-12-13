@@ -979,7 +979,7 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
     d_ctx_v_       = arena.alloc_typed<__nv_bfloat16>(size_t(max_tap_chunk_) * H_KV * HEAD_DIM, "df2_ctx_v");
 
     d_block_ids_   = arena.alloc_typed<int64_t>(BLOCK_SIZE, "df2_blk_ids");
-    d_block_meta_  = arena.alloc_typed<int32_t>(3, "df2_blk_meta");
+    d_block_meta_  = arena.alloc_typed<int32_t>(4, "df2_blk_meta"); // [0..2]=block8 meta, [3]=ingest_pos
     d_h_           = arena.alloc_typed<__nv_bfloat16>(BLOCK_SIZE * H, "df2_h");
     d_norm_        = arena.alloc_typed<__nv_bfloat16>(BLOCK_SIZE * H, "df2_norm");
     d_conv_coeff_  = arena.alloc_typed<__nv_bfloat16>(BLOCK_SIZE * CONV_PROJ_OUT, "df2_cc");
@@ -1094,8 +1094,9 @@ void Qwen4DFlash2::ingest_taps(
 
     // Fast HIP/CUDA graph path for decode commit ingest (M in 1..5, tap_offset == 0): 22 kernels -> 1 launch!
     if (tap_offset == 0 && M >= 1 && M <= 5) {
-        h_block_meta_[0] = start_pos;
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_block_meta_, h_block_meta_, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        h_ingest_pos_ = start_pos;
+        int32_t* d_ingest_pos = d_block_meta_ + 3;
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_ingest_pos, &h_ingest_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (graph_ingest_exec_[M] == nullptr) {
             const int kv_dim = H_KV * HEAD_DIM;
             dim3 g_rope(H_KV, M);
@@ -1108,8 +1109,8 @@ void Qwen4DFlash2::ingest_taps(
                 auto& lw = layers_[l];
                 gemm_mat(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
                 gemm_mat(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
-                k_q4df2_headnorm_rope<<<g_rope, 64, 0, stream>>>(d_ctx_k_, lw.k_norm, H_KV, 0, d_block_meta_, rope_theta_, rms_eps_);
-                k_q4df2_kv_write_ring<<<wr_blocks, 256, 0, stream>>>(d_ctx_k_, d_ctx_v_, lw.k_ring, lw.v_ring, M, 0, SWA, d_block_meta_);
+                k_q4df2_headnorm_rope<<<g_rope, 64, 0, stream>>>(d_ctx_k_, lw.k_norm, H_KV, 0, d_ingest_pos, rope_theta_, rms_eps_);
+                k_q4df2_kv_write_ring<<<wr_blocks, 256, 0, stream>>>(d_ctx_k_, d_ctx_v_, lw.k_ring, lw.v_ring, M, 0, SWA, d_ingest_pos);
             }
             HF_CUDA_CHECK(cudaStreamEndCapture(stream, &g));
             HF_CUDA_CHECK(cudaGraphInstantiate(&graph_ingest_exec_[M], g, nullptr, nullptr, 0));
