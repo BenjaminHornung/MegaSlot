@@ -324,11 +324,39 @@ void PrefixRingCache::spill_all_live_to_disk() {
     for (int i = 0; i < num_state_slots_; ++i) {
         if (state_slot_gen_[i] == 0) continue;
         const Hash128 owner = state_slot_owner_[i];
-        if (spill_.has_state(owner)) continue;
-        spill_state_slot_if_protected(i);
-        if (++queued >= 4) {
-            spill_.flush();
-            queued = 0;
+        auto it = entries_.find(owner);
+        if (it == entries_.end()) continue;
+        const ImprintEntry& se = it->second;
+        if (state_slot_hits_[i] == 0 && !state_slot_pinned_[i] && se.prefix_len < 4 * BLOCK_TOKENS) continue;
+        // Also persist live ancestor KV chunks of this state leaf (even if hits == 0),
+        // so a single-turn cold session survives graceful restart with an intact chain.
+        Hash128 cur = owner;
+        const int max_hops = std::max(1, se.prefix_len / BLOCK_TOKENS);
+        for (int hop = 0; hop < max_hops && !cur.is_zero(); ++hop) {
+            auto cit = entries_.find(cur);
+            if (cit == entries_.end()) break;
+            const ImprintEntry& ce = cit->second;
+            if (kv_slot_live(ce) && !spill_.has_kv(cur)) {
+                PrefixDiskSpill::KvDiskMeta km{};
+                km.parent_hash = ce.parent_hash;
+                km.prefix_tokens = ce.prefix_len;
+                km.has_exact_mask = (kv_slot_has_exact_mask_[ce.kv_slot] != 0);
+                std::memcpy(km.exact_mask, &kv_slot_exact_mask_[static_cast<size_t>(ce.kv_slot) * 8], sizeof(km.exact_mask));
+                const uint8_t* payload = kv_pool_base_ + static_cast<size_t>(ce.kv_slot) * KV_CHUNK_BYTES;
+                spill_.enqueue_kv(cur, km, payload, KV_CHUNK_BYTES);
+                if (++queued >= 4) {
+                    spill_.flush();
+                    queued = 0;
+                }
+            }
+            cur = ce.parent_hash;
+        }
+        if (!spill_.has_state(owner)) {
+            spill_state_slot_if_protected(i);
+            if (++queued >= 4) {
+                spill_.flush();
+                queued = 0;
+            }
         }
     }
     spill_.flush();
@@ -462,7 +490,7 @@ int PrefixRingCache::alloc_kv_slot_locked(const Hash128* skip_hashes, size_t ski
     uint64_t best_prob_ep = UINT64_MAX;
     int best_unpinned = -1;
     uint64_t best_unpinned_ep = UINT64_MAX;
-    int best_any = 0;
+    int best_any = -1;
     uint64_t best_any_ep = UINT64_MAX;
 
     for (int i = 0; i < num_kv_slots_; ++i) {
@@ -497,6 +525,7 @@ int PrefixRingCache::alloc_kv_slot_locked(const Hash128* skip_hashes, size_t ski
     } else {
         victim = best_any;
     }
+    if (victim < 0) return -1;
 
     spill_kv_slot_if_protected(victim);
     return victim;
@@ -666,6 +695,8 @@ int PrefixRingCache::restore_prefix(
         } else if (spill_.enabled() && spill_.has_state(target_hash)) {
             PrefixDiskSpill::StateDiskMeta sm{};
             const int st_slot = alloc_state_slot_locked(Hash128{}, /*supersede_parent=*/false);
+            if (st_slot < 0) return 0;
+            state_slot_gen_[st_slot] = 0; // invalidate victim before overwriting its buffer
             uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
             if (!spill_.read_state(target_hash, h_st, STATE_TOTAL_BYTES, &sm)) return 0;
             const uint64_t st_gen = ++gen_counter_;
@@ -726,6 +757,8 @@ int PrefixRingCache::restore_prefix(
         if (kv_slots[static_cast<size_t>(c)] >= 0) continue;
         const Hash128 ch = chain_hashes[static_cast<size_t>(c)];
         const int ks = alloc_kv_slot_locked(chain_hashes.data(), chain_hashes.size());
+        if (ks < 0) return 0;
+        kv_slot_gen_[ks] = 0; // invalidate victim before overwriting its buffer
         uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(ks) * KV_CHUNK_BYTES;
         PrefixDiskSpill::KvDiskMeta km{};
         if (!spill_.read_kv(ch, h_kv, KV_CHUNK_BYTES, &km)) return 0;
@@ -932,6 +965,8 @@ bool PrefixRingCache::copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cu
     if (spill_.enabled() && spill_.has_state(leaf_hash)) {
         PrefixDiskSpill::StateDiskMeta sm{};
         const int st_slot = alloc_state_slot_locked(Hash128{}, /*supersede_parent=*/false);
+        if (st_slot < 0) return false;
+        state_slot_gen_[st_slot] = 0; // invalidate victim before overwriting its buffer
         uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
         if (!spill_.read_state(leaf_hash, h_st, STATE_TOTAL_BYTES, &sm)) return false;
         const uint64_t st_gen = ++gen_counter_;

@@ -813,7 +813,7 @@ void test_multiuser_and_l3_spill(int device) {
               "pinning under saturation: pinned system block 1 survives 18-chunk cron flood");
 
         // 7c. L3 Cold Disk Spillover + bit-exact restore + restart persistence
-        const std::string spill_dir = "/home/hermes/.hermes/cache/scratch/test_nefon_l3_spill_" + std::to_string(getpid());
+        const std::string spill_dir = (std::filesystem::temp_directory_path() / ("test_nefon_l3_spill_" + std::to_string(getpid()))).string();
         PrefixRingCache ring_l3;
         ring_l3.init(mem.p, ring_bytes);
         check(ring_l3.init_disk_spill(spill_dir, 1ULL << 30), "L3 disk spill initialized");

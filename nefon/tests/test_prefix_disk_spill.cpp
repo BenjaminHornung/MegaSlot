@@ -52,7 +52,7 @@ std::vector<uint8_t> mk_payload(size_t bytes, uint8_t tag) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string base_dir = "/home/hermes/.hermes/cache/scratch";
+    std::string base_dir = fs::temp_directory_path().string();
     bool run_bench = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];

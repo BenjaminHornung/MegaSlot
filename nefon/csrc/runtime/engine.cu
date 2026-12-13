@@ -2587,7 +2587,6 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // Window at the end of the prompt that is measured for the question before the answer
     // starts (same size as the PHOTON prefill's probe).
     constexpr int kProbeWindow = 256;
-    const int safe_pinned_prefix = std::min(pinned_prefix, std::max(0, M - PrefixRingCache::BLOCK_TOKENS));
 
     // Exact 1x prefill of [from, to) in 2,048-token chunks, capturing ring boundaries along the way.
     auto exact_range = [&](int from, int to, bool logits, bool pin_boundaries = false) {
@@ -2723,8 +2722,8 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                 // A leaf written on top of a restored PHOTON leaf inherits its compressed
                 // middle, so it must carry the same range. Supersede parent's unpinned intermediate
                 // state slot so 200K+ growing conversations occupy ~2-7 state slots instead of 100.
-                const bool should_pin = pin_boundaries || (end_pos <= safe_pinned_prefix);
-                const bool supersede_parent = !should_pin && (end_pos > safe_pinned_prefix);
+                const bool should_pin = pin_boundaries || (end_pos <= pinned_prefix);
+                const bool supersede_parent = !should_pin && (end_pos > pinned_prefix);
                 prefix_ring_.capture_boundary(
                     parent_h, cur_hash, end_pos, state_, kv_, d_work_scratch_, stream_compute_,
                     leaf.comp_start, leaf.comp_end, should_pin, supersede_parent);

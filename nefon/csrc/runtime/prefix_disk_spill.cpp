@@ -249,19 +249,11 @@ void PrefixDiskSpill::scan_existing() {
         bytes += m.file_bytes;
     }
 
-    // Scan GDN checkpoints
+    // Prune stale pre-restart GDN checkpoints: engine bucket metadata starts empty on boot,
+    // so orphaned .f16 files would otherwise permanently eat into the L3 KV/state disk budget.
     for (const auto& ent : fs::directory_iterator(gdn_dir_, ec)) {
         if (!ent.is_regular_file()) continue;
-        const std::string p = ent.path().string();
-        if (p.size() >= 4 && p.compare(p.size() - 4, 4, ".tmp") == 0) {
-            ::unlink(p.c_str());
-            continue;
-        }
-        uint64_t sz = ent.file_size(ec);
-        if (!ec && sz > 0) {
-            gdn_files_[p] = sz;
-            bytes += sz;
-        }
+        ::unlink(ent.path().c_str());
     }
 
     total_bytes_.store(bytes);
@@ -548,6 +540,7 @@ bool PrefixDiskSpill::write_gdn_ckpt(Hash128 root_hash, int pos, const void* f16
     if (it == gdn_files_.end()) {
         gdn_files_[p] = bytes;
         total_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        enforce_disk_budget_locked();
     }
     return true;
 }
