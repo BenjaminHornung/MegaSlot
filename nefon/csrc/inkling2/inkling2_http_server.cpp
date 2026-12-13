@@ -1095,15 +1095,22 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                 max_d = std::min(max_d, std::max(0, params.think_budget - thinking_tokens));
             }
             if (has_dflash2 && max_d >= 2) {
-                int32_t d7[7];
-                float c7[7];
-                int nd = dflash2_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
-                int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_);
-                if (adapt >= 2) {
-                    n_draft = adapt;
-                    for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
-                } else if (cfg_.ngram_draft) {
-                    n_draft = draft_ngram_tokens(history, max_d, draft + 1);
+                // Fast zero-cost prompt/history n-gram check first: when >= 4 exact tokens match
+                // (e.g. code edits, JSON keys, needle recall), skip the neural draft pass entirely.
+                int ng = cfg_.ngram_draft ? draft_ngram_tokens(history, max_d, draft + 1) : 0;
+                if (ng >= 4) {
+                    n_draft = ng;
+                } else {
+                    int32_t d7[7];
+                    float c7[7];
+                    int nd = dflash2_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
+                    int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_);
+                    if (adapt >= 2) {
+                        n_draft = adapt;
+                        for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                    } else if (ng >= 2) {
+                        n_draft = ng;
+                    }
                 }
             } else if (has_dspark && max_d >= 2) {
                 int32_t d7[7];

@@ -913,10 +913,7 @@ void moe_exl3_w13_small_batch_kernel(
             float uv0 = smem.out.u[warp][loc + 0], uv1 = smem.out.u[warp][loc + 1], uv2 = smem.out.u[warp][loc + 2], uv3 = smem.out.u[warp][loc + 3];
             wht128_warp_f32(uv0, uv1, uv2, uv3, lane);
 
-            const int p   = s_pairs[warp];
-            const int tok = p >> 4;
-            const int ks  = p & 15;
-            __nv_bfloat16* dst = inter_buf + (static_cast<size_t>(tok) * top_k + ks) * inter + (nb << 7) + loc;
+            __nv_bfloat16* dst = inter_buf + static_cast<size_t>(base_p + warp) * inter + (nb << 7) + loc;
             dst[0] = exl3_swiglu_cap(gv0 * __half2float(g_svh[loc + 0]), uv0 * __half2float(u_svh[loc + 0]), gate_cap, inv_gate_cap, up_cap, inv_up_cap);
             dst[1] = exl3_swiglu_cap(gv1 * __half2float(g_svh[loc + 1]), uv1 * __half2float(u_svh[loc + 1]), gate_cap, inv_gate_cap, up_cap, inv_up_cap);
             dst[2] = exl3_swiglu_cap(gv2 * __half2float(g_svh[loc + 2]), uv2 * __half2float(u_svh[loc + 2]), gate_cap, inv_gate_cap, up_cap, inv_up_cap);
@@ -926,17 +923,16 @@ void moe_exl3_w13_small_batch_kernel(
     }
 }
 
-// Small-batch (T=2..15) expert-grouped W2 (Down) using v_dot2_f32_f16 (BM=4, 0 shuffles!).
+// Small-batch (T=2..15) expert-grouped W2 (Down) using v_dot2_f32_f16 (BM=4, 0 shuffles, pre-rotated input!).
 // Grid: (H / 128, num_experts), Block: 256 threads.
 template <int K_BITS>
 __global__ __launch_bounds__(256)
 void moe_exl3_w2_small_batch_kernel(
-    const __nv_bfloat16* __restrict__ inter_buf, // [T, top_k, inter]
+    const half* __restrict__ inter_rot_sorted,   // [total_pairs, inter] (pre-rotated!)
     const float* __restrict__ top_k_w,           // [T, top_k]
     const int32_t* __restrict__ expert_offsets,  // [E + 1]
     const int32_t* __restrict__ sorted_pairs,    // [T * top_k]
     const uint16_t* __restrict__ down_trellis,
-    const half* __restrict__ down_suh,
     const half* __restrict__ down_svh,
     __nv_bfloat16* __restrict__ w2_partial,      // [T, top_k, H]
     int H, int inter, int top_k)
@@ -966,7 +962,6 @@ void moe_exl3_w2_small_batch_kernel(
     const size_t exp_u32_stride = static_cast<size_t>(k_tiles) * n_tiles * TILE_U32;
     const size_t kt_stride = static_cast<size_t>(n_tiles) * TILE_U32;
     const uint32_t* d_base = reinterpret_cast<const uint32_t*>(down_trellis) + static_cast<size_t>(e) * exp_u32_stride + static_cast<size_t>(nt) * TILE_U32;
-    const half* d_suh = down_suh + static_cast<size_t>(e) * inter;
     const half* d_svh = down_svh + static_cast<size_t>(e) * H + (nb << 7);
     const Dq6LaneMeta m6(lane);
 
@@ -978,20 +973,13 @@ void moe_exl3_w2_small_batch_kernel(
         float da0[4] = {0.f, 0.f, 0.f, 0.f}, da1[4] = {0.f, 0.f, 0.f, 0.f};
 
         for (int kb = 0; kb < k_blks; ++kb) {
-            const int col = (kb << 7) + (lane << 2);
-            const int loc = lane << 2;
-            if (warp < m_cnt) {
-                const int p   = s_pairs[warp];
-                const int tok = p >> 4;
-                const int ks  = p & 15;
-                const __nv_bfloat16* ir = inter_buf + (static_cast<size_t>(tok) * top_k + ks) * inter + col;
-                float u0 = __bfloat162float(ir[0]) * __half2float(d_suh[col + 0]);
-                float u1 = __bfloat162float(ir[1]) * __half2float(d_suh[col + 1]);
-                float u2 = __bfloat162float(ir[2]) * __half2float(d_suh[col + 2]);
-                float u3 = __bfloat162float(ir[3]) * __half2float(d_suh[col + 3]);
-                wht128_warp_f32(u0, u1, u2, u3, lane);
-                smem.in[warp][loc + 0] = __float2half(u0); smem.in[warp][loc + 1] = __float2half(u1);
-                smem.in[warp][loc + 2] = __float2half(u2); smem.in[warp][loc + 3] = __float2half(u3);
+            // Coalesced uint4 copy of [m_cnt, 128] pre-rotated halfs (64 uint4s total -> 64 threads!)
+            if (tid < m_cnt * 16) {
+                const int m = tid >> 4;
+                const int c_u4 = tid & 15;
+                const uint4 v = *reinterpret_cast<const uint4*>(
+                    inter_rot_sorted + static_cast<size_t>(base_p + m) * inter + (kb << 7) + (c_u4 << 3));
+                *reinterpret_cast<uint4*>(&smem.in[m][c_u4 << 3]) = v;
             }
             __syncthreads();
 
@@ -1531,6 +1519,7 @@ void launch_moe_exl3_bf16(
         } else
 #endif
         {
+            const int i_warps = total_pairs * (inter_size >> 7);
             if (experts.bits == 6) {
                 moe_exl3_w13_small_batch_kernel<6><<<g13, 256, 0, stream>>>(
                     x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
@@ -1538,9 +1527,13 @@ void launch_moe_exl3_bf16(
                     experts.up_trellis, experts.up_suh, experts.up_svh,
                     inter_buf, hidden_size, inter_size, top_k,
                     gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
+                moe_exl3_prerotate_inter_sorted_kernel<<<(i_warps + 7) / 8, 256, 0, stream>>>(
+                    inter_buf, top_k_idx, prefill_scratch->sorted_pairs, experts.down_suh,
+                    total_pairs, inter_size, top_k);
                 moe_exl3_w2_small_batch_kernel<6><<<g2, 256, 0, stream>>>(
-                    inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
-                    experts.down_trellis, experts.down_suh, experts.down_svh,
+                    reinterpret_cast<const half*>(inter_buf), top_k_w,
+                    prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                    experts.down_trellis, experts.down_svh,
                     prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
             } else {
                 moe_exl3_w13_small_batch_kernel<4><<<g13, 256, 0, stream>>>(
@@ -1549,9 +1542,13 @@ void launch_moe_exl3_bf16(
                     experts.up_trellis, experts.up_suh, experts.up_svh,
                     inter_buf, hidden_size, inter_size, top_k,
                     gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
+                moe_exl3_prerotate_inter_sorted_kernel<<<(i_warps + 7) / 8, 256, 0, stream>>>(
+                    inter_buf, top_k_idx, prefill_scratch->sorted_pairs, experts.down_suh,
+                    total_pairs, inter_size, top_k);
                 moe_exl3_w2_small_batch_kernel<4><<<g2, 256, 0, stream>>>(
-                    inter_buf, top_k_w, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
-                    experts.down_trellis, experts.down_suh, experts.down_svh,
+                    reinterpret_cast<const half*>(inter_buf), top_k_w,
+                    prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                    experts.down_trellis, experts.down_svh,
                     prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
             }
         }

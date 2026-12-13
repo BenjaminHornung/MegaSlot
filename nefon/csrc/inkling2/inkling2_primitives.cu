@@ -2923,6 +2923,7 @@ __global__ void message_gate_fused_batch_bf16_sq_kernel(
     }
 
     const bool valid_row = (row < hidden_size);
+    const bool do_sq = (sq_out != nullptr);
 #pragma unroll
     for (int dt = 0; dt < T_PER_THR; ++dt) {
         const int t_loc = dt_base + dt;
@@ -2933,9 +2934,11 @@ __global__ void message_gate_fused_batch_bf16_sq_kernel(
                 v = (1.0f - tanhf(f_acc[dt])) * h[idx] + tanhf(g_acc[dt]) * bf16_to_f32(m[idx]);
                 out_bf16[idx] = f32_to_bf16(v);
             }
-            const float wsq = warp_sum(v * v);
-            if (lane == 0) {
-                atomicAdd(&sq_out[t0 + t_loc], wsq);
+            if (do_sq) {
+                const float wsq = warp_sum(v * v);
+                if (lane == 0) {
+                    atomicAdd(&sq_out[t0 + t_loc], wsq);
+                }
             }
         }
     }
@@ -3786,8 +3789,16 @@ void launch_message_gate_fused_batch_bf16_norm(
     cudaStream_t stream)
 {
     if (num_tokens <= 0 || hidden_size <= 0 || gate_rank <= 0 || gate_rank > 64) return;
-    (void)cudaMemsetAsync(sq_scratch, 0, (size_t)num_tokens * sizeof(float), stream);
     dim3 g_mg((hidden_size + 63) / 64, (num_tokens + 63) / 64);
+    if (num_tokens >= 32) {
+        // Avoid contended global FP32 atomicAdd across 72 warps/token during prefill;
+        // a single vectorized in-place RMSNorm pass over out_bf16 is faster and atomic-free.
+        message_gate_fused_batch_bf16_sq_kernel<<<g_mg, 256, 0, stream>>>(
+            z, forget_w, gain_w, h, m, out_bf16, nullptr, num_tokens, hidden_size, gate_rank);
+        launch_rmsnorm_bf16(out_bf16, norm_w, out_bf16, num_tokens, hidden_size, eps, stream);
+        return;
+    }
+    (void)cudaMemsetAsync(sq_scratch, 0, (size_t)num_tokens * sizeof(float), stream);
     message_gate_fused_batch_bf16_sq_kernel<<<g_mg, 256, 0, stream>>>(
         z, forget_w, gain_w, h, m, out_bf16, sq_scratch, num_tokens, hidden_size, gate_rank);
     const int n_units = ((hidden_size & 3) == 0) ? (hidden_size >> 2) : hidden_size;
