@@ -105,6 +105,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (opt.photon_v4_mask >= 0)        set_i("HF_PHOTON_V4_MASK", opt.photon_v4_mask);
     if (opt.photon_dsa_debug > 0)       setenv("HF_PHOTON_DSA_DEBUG", "1", 1);
     else if (opt.photon_dsa_debug == 0) unsetenv("HF_PHOTON_DSA_DEBUG");
+    if (!opt.ecfg.kv_cache_mode.empty() && opt.ecfg.kv_cache_mode != "int8") {
+        setenv("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str(), 1);
+    }
 }
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
@@ -264,6 +267,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
         else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--kv-cache") {
+            std::string v = next();
+            if (v != "int8" && v != "kvarn-k4v2" && v != "kvarn_k4v2_g128" && v != "k4v2" &&
+                v != "kvarn-k4v4" && v != "kvarn_k4v4_g128" && v != "k4v4") {
+                throw std::invalid_argument("--kv-cache must be int8, kvarn-k4v2, or kvarn-k4v4");
+            }
+            opt.ecfg.kv_cache_mode = v;
+        }
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
             return opt;
@@ -293,6 +304,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
+                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
