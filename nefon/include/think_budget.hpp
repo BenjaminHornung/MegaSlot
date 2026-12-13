@@ -11,14 +11,20 @@ namespace hf {
 //           and applies on its own when the default is off.
 // 256 tokens of max_tokens are always left for the answer.
 inline int think_limit(int cfg, int client, int max_tokens) {
+    if (max_tokens <= 32) return 0;
     int limit = cfg > 0 ? cfg : max_tokens / 2;
     bool off = cfg < 0;
     if (client > 0) {
         limit = off ? client : std::min(limit, client);
         off = false;
     }
-    limit = std::min(limit, max_tokens - 256);
-    return (off || limit <= 0) ? 0 : limit;
+    if (off) return 0;
+    const int answer_reserve = (max_tokens <= 256)
+        ? std::max(64, (max_tokens * 2) / 3)
+        : 256;
+    const int cap = std::max(0, max_tokens - answer_reserve);
+    limit = std::min(limit, cap);
+    return limit > 0 ? limit : 0;
 }
 
 // Share of max_tokens that an OpenAI-style reasoning_effort stands for as a thinking budget.

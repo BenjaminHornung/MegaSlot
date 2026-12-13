@@ -246,7 +246,10 @@ const int16_t* HostHugePageDma::ngram_row_ptr(int64_t row_id) const {
             if (ngram_shards_[mid].row_end <= r) lo = mid + 1;
             else hi = mid;
         }
-        const auto& sh = ngram_shards_[lo < ngram_shards_.size() ? lo : 0];
+        if (lo >= ngram_shards_.size()) {
+            return reinterpret_cast<const int16_t*>(ngram_shards_[0].ptr);
+        }
+        const auto& sh = ngram_shards_[lo];
         return reinterpret_cast<const int16_t*>(sh.ptr + (r - sh.row_start) * ModelConfig::PLE_ROW_BYTES);
     }
     return ngram_table_ptr() + static_cast<size_t>(row_id) * ModelConfig::PLE_ROW_WORDS;

@@ -752,6 +752,27 @@ void test_mmap_memory_cli() {
           opt.ecfg.alloc_prefix_ring && opt.ecfg.prefix_ring_gib == 4 &&
           opt.ecfg.prefix_ring_file == "/tmp/ring.bin",
           "CLI --mmap-ngram and --prefix-ring-file parsed cleanly");
+
+    const char* argv_l3[] = {
+        "nefon-serve", "--model", "/tmp/m", "--prefix-kv-pct", "85",
+        "--prefix-spill-dir", "/tmp/spill", "--prefix-spill-gib", "128"
+    };
+    auto opt_l3 = parse_serve_cli(9, argv_l3);
+    check(opt_l3.ecfg.prefix_kv_pct == 85 && opt_l3.ecfg.prefix_spill_dir == "/tmp/spill" &&
+          opt_l3.ecfg.prefix_spill_gib == 128,
+          "CLI --prefix-kv-pct and --prefix-spill-dir parsed cleanly");
+
+    bool threw = false;
+    try {
+        const char* argv_both[] = {
+            "nefon-serve", "--model", "/tmp/m",
+            "--prefix-ring-file", "/tmp/ring.bin", "--prefix-spill-dir", "/tmp/spill"
+        };
+        (void)parse_serve_cli(7, argv_both);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "CLI rejects combining --prefix-ring-file and --prefix-spill-dir");
 }
 
 } // namespace

@@ -669,10 +669,12 @@ void OpenAiHttpServer::run() {
         metric("counter", "requests_zero_output_total", "Completed requests with no output token (client left during prefill).", double(s.zero_output.load()));
         metric("counter", "prompt_tokens_total", "Prompt tokens received.", double(s.prompt_tokens.load()));
         metric("counter", "prefix_hit_tokens_total", "Prompt tokens restored from a cache instead of prefilled.", double(s.prefix_hit_tokens.load()));
-        metric("counter", "output_tokens_total", "Tokens generated.", double(s.output_tokens.load()));
-        metric("counter", "reasoning_tokens_total", "Generated tokens inside the <think> block.", double(s.reasoning_tokens.load()));
+        const uint64_t out_toks = s.output_tokens.load();
+        const uint64_t reas_toks = s.reasoning_tokens.load();
+        metric("counter", "output_tokens_total", "Tokens generated.", double(out_toks));
+        metric("counter", "reasoning_tokens_total", "Generated tokens inside the <think> block.", double(reas_toks));
         metric("counter", "content_tokens_total", "Generated tokens outside <think> (answer text and tool calls).",
-               double(s.output_tokens.load() - s.reasoning_tokens.load()));
+               double(out_toks >= reas_toks ? out_toks - reas_toks : 0));
         metric("counter", "prefill_seconds_total", "Time from request start to the first token.", s.prefill_us.load() / 1e6);
         metric("counter", "decode_seconds_total", "Decode time after the first token.", s.decode_us.load() / 1e6);
         metric("counter", "decode_tokens_total", "Tokens produced in decode_seconds_total.", double(s.decode_tokens.load()));

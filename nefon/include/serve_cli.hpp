@@ -262,6 +262,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
+    if (!opt.ecfg.prefix_ring_file.empty() && !opt.ecfg.prefix_spill_dir.empty())
+        throw std::invalid_argument("--prefix-ring-file and --prefix-spill-dir are mutually exclusive");
     return opt;
 }
 

@@ -2485,7 +2485,11 @@ void launch_moe_prefill(
     // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)
     launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);
     launch_exl3_linear(x, lin_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, stream);
-    const bool fused_sh_down = (M >= 32) && (std::getenv("HF_EXL3_CUBLAS") == nullptr || std::atoi(std::getenv("HF_EXL3_CUBLAS")) == 0);
+    static const bool exl3_cublas_off = []() {
+        const char* s = std::getenv("HF_EXL3_CUBLAS");
+        return s == nullptr || std::atoi(s) == 0;
+    }();
+    const bool fused_sh_down = (M >= 32) && exl3_cublas_off;
     if (fused_sh_down) {
         moe_prefill_shared_swiglu_wht128_kernel<<<(M + 1) / 2, 256, 0, stream>>>(
             sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_f16, M);

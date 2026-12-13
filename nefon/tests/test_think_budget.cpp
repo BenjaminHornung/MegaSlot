@@ -26,7 +26,9 @@ int main() {
     CHECK_EQ(think_limit(0, 9000, 8192), 4096);
     // the answer always keeps 256 tokens, even against a client budget
     CHECK_EQ(think_limit(-1, 100000, 8192), 8192 - 256);
-    CHECK_EQ(think_limit(-1, 500, 256), 0);
+    // short max_tokens (<= 256) still enforces a budget while reserving >= 2/3 for the answer
+    CHECK_EQ(think_limit(-1, 500, 256), 256 - (256 * 2) / 3);
+    CHECK_EQ(think_limit(-1, 500, 32), 0);
     // effort levels map to a share of max_tokens; the top levels and unknowns set no budget
     CHECK_EQ(effort_think_budget("minimal", 8192), 1024);
     CHECK_EQ(effort_think_budget("low", 8192), 2048);

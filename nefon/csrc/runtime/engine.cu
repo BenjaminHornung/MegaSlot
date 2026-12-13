@@ -1218,30 +1218,32 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // Pre-capture hot decode graphs (M=1 and active verify M) at startup so Request #1
     // does not pay cold graph-capture latency (~1.5-1.8s on HIP) during its first decode!
-    for (int s = 0; s < 2; ++s) {
-        for (int sp = 0; sp < 2; ++sp) {
-            capture_m1_graph(s, sp);
-        }
-    }
-    if (dfly2_.loaded) {
-        const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 6));
-        const int dk = ver_m - 1;
+    if (use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()) {
         for (int s = 0; s < 2; ++s) {
             for (int sp = 0; sp < 2; ++sp) {
-                capture_verify_graph(s, ver_m, sp);
-                if (ver_m != 3) capture_verify_graph(s, 3, sp);
+                capture_m1_graph(s, sp);
             }
         }
-        if (graph_dfly2_exec_[dk] == nullptr) {
-            cudaGraph_t g = nullptr;
-            HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
-            launch_dfly2_draft_k_gpu(
-                dfly2_, d_last_mixed_, d_embed_mapped_, kv_, d_dfly_pkt_,
-                dk, d_spec_draft_, d_dfly_probs_sub_, d_work_scratch_, stream_compute_,
-                tier2_kv_.enabled ? &tier2_kv_ : nullptr);
-            HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &g));
-            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_dfly2_exec_[dk], g, nullptr, nullptr, 0));
-            HF_CUDA_CHECK(cudaGraphDestroy(g));
+        if (dfly2_.loaded) {
+            const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 6));
+            const int dk = ver_m - 1;
+            for (int s = 0; s < 2; ++s) {
+                for (int sp = 0; sp < 2; ++sp) {
+                    capture_verify_graph(s, ver_m, sp);
+                    if (ver_m != 3) capture_verify_graph(s, 3, sp);
+                }
+            }
+            if (graph_dfly2_exec_[dk] == nullptr) {
+                cudaGraph_t g = nullptr;
+                HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
+                launch_dfly2_draft_k_gpu(
+                    dfly2_, d_last_mixed_, d_embed_mapped_, kv_, d_dfly_pkt_,
+                    dk, d_spec_draft_, d_dfly_probs_sub_, d_work_scratch_, stream_compute_,
+                    tier2_kv_.enabled ? &tier2_kv_ : nullptr);
+                HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &g));
+                HF_CUDA_CHECK(cudaGraphInstantiate(&graph_dfly2_exec_[dk], g, nullptr, nullptr, 0));
+                HF_CUDA_CHECK(cudaGraphDestroy(g));
+            }
         }
     }
 }
