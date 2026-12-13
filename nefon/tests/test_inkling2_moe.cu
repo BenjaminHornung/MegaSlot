@@ -390,9 +390,8 @@ int main() {
         std::printf("  EXL3 %d-bpw MoE max_err vs dequant BF16 ref = %.6f\n", bits, max_e);
         check(max_e < 2e-2f, bits == 4 ? "EXL3 4-bpw MoE matches dequant BF16 ref" : "EXL3 6-bpw MoE matches dequant BF16 ref");
 
-        // Also test batched WMMA EXL3 MoE path (T=70 -> exercises full BM=64 tile + 6-token tail)
-        {
-            const int T_b = 70;
+        // Test both small-batch v_dot2 (T=6) and batched WMMA (T=70 -> BM=64 tile + 6-token tail)
+        for (int T_b : {6, 70}) {
             std::vector<__nv_bfloat16> hxb(T_b * H_ex);
             std::vector<int32_t> hidxb(T_b * K_ex);
             std::vector<float> htwb(T_b * K_ex);
@@ -441,8 +440,8 @@ int main() {
             for (int i = 0; i < T_b * H_ex; ++i) {
                 max_eb = std::max(max_eb, std::fabs(from_bf16(hob[i]) - from_bf16(hobr[i])));
             }
-            std::printf("  EXL3 %d-bpw MoE batched WMMA (T=70) max_err = %.6f\n", bits, max_eb);
-            check(max_eb < 2e-2f, bits == 4 ? "EXL3 4-bpw MoE batched WMMA (T=70) matches ref" : "EXL3 6-bpw MoE batched WMMA (T=70) matches ref");
+            std::printf("  EXL3 %d-bpw MoE grouped (T=%d) max_err = %.6f\n", bits, T_b, max_eb);
+            check(max_eb < 2e-2f, bits == 4 ? "EXL3 4-bpw MoE grouped matches ref" : "EXL3 6-bpw MoE grouped matches ref");
 
             chk(cudaFree(dxb), "free"); chk(cudaFree(dinterb), "free");
             chk(cudaFree(dout_b), "free"); chk(cudaFree(dout_bref), "free");
