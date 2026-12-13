@@ -749,8 +749,15 @@ void Inkling2Engine::run_layer(
     }
 
     double lt2 = lnow(); // after Q/K/V + sconv + KV write
-    // 4. Relative Position Bias + Attention Sinks
-    gemm_bf16(q_in, lw.wr_du, d_rel_st_, num_tokens, H_q * cfg.d_rel, H);
+    // 4. Relative Position Bias + Attention Sinks (fused dual GEMM on small-M decode/verify)
+    if (num_tokens <= 8 && (H % 8) == 0) {
+        launch_gemm_dual_bf16_small_m(
+            q_in, lw.wr_du, lw.sink_proj, d_rel_st_, d_sinks_,
+            num_tokens, H_q * cfg.d_rel, H_q, H, stream_);
+    } else {
+        gemm_bf16(q_in, lw.wr_du, d_rel_st_, num_tokens, H_q * cfg.d_rel, H);
+        gemm_bf16(q_in, lw.sink_proj, d_sinks_, num_tokens, H_q, H);
+    }
     launch_l2_clip_bf16(
         d_rel_st_, lw.rel_l2_scale, d_rel_st_,
         num_tokens, H_q, cfg.d_rel, cfg.rel_l2_clip_threshold,
@@ -760,7 +767,6 @@ void Inkling2Engine::run_layer(
     } else {
         gemm_bf16_nt(d_rel_st_, lw.rel_proj, d_rel_log_, num_tokens * H_q, cfg.rel_extent, cfg.d_rel);
     }
-    gemm_bf16(q_in, lw.sink_proj, d_sinks_, num_tokens, H_q, H);
 
     double lt3 = lnow(); // after rel_logits + sinks
     // 5. Causal Attention (SWA or Full) + Gated Output Projection + Post-Attention ShortConv
@@ -782,8 +788,14 @@ void Inkling2Engine::run_layer(
     }
     double lt4 = lnow(); // after attention
 
-    gemm_bf16_or_quant(q_in, lw.gate_attn, lw.gate_attn_i8, lw.gate_attn_q4, d_gate_out_, num_tokens, H_q * D, H);
-    launch_gated_sigmoid_mul_bf16(d_attn_out_, d_gate_out_, d_attn_out_, num_tokens * H_q * D, stream_);
+    if (num_tokens <= 8 && lw.gate_attn_q4.w != nullptr && (H % 32) == 0) {
+        launch_gemm_q4_sigmoid_mul_bf16(
+            q_in, lw.gate_attn_q4.w, lw.gate_attn_q4.scale, d_attn_out_,
+            num_tokens, H_q * D, H, stream_);
+    } else {
+        gemm_bf16_or_quant(q_in, lw.gate_attn, lw.gate_attn_i8, lw.gate_attn_q4, d_gate_out_, num_tokens, H_q * D, H);
+        launch_gated_sigmoid_mul_bf16(d_attn_out_, d_gate_out_, d_attn_out_, num_tokens * H_q * D, stream_);
+    }
     gemm_bf16_or_quant(d_attn_out_, lw.wo, lw.wo_i8, lw.wo_q4, d_proj_bf16_, num_tokens, H, H_q * D);
     launch_sconv_static_bf16(d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_sconv_bf16_, num_tokens, H, stream_,
                              record_conv_hist ? st.attn_conv_hist : nullptr);
@@ -811,6 +823,9 @@ void Inkling2Engine::run_layer(
     // 8. Sparse MoE Router (BF16 WMMA on prefill, FP32 on decode) + NVFP4 / MXFP8 Experts + Post-MLP ShortConv
     if (num_tokens >= 16 && lw.router_weight_bf16 != nullptr) {
         gemm_bf16_to_f32(d_proj_bf16_, lw.router_weight_bf16, d_router_logits_, num_tokens, cfg.n_routed_experts, H);
+    } else if (num_tokens <= 8 && (H % 8) == 0) {
+        launch_gemm_bf16_wf32_to_f32_small_m(
+            d_proj_bf16_, lw.router_weight, d_router_logits_, num_tokens, cfg.n_routed_experts, H, stream_);
     } else {
         launch_bf16_to_f32(d_proj_bf16_, d_router_x_, int(th), stream_);
         gemm_f32(d_router_x_, lw.router_weight, d_router_logits_, num_tokens, cfg.n_routed_experts, H);

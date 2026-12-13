@@ -304,6 +304,35 @@ void launch_message_gate_fused_m1(
     int gate_rank,
     cudaStream_t stream);
 
+// Fused Q4 gate projection + in-place sigmoid multiply:
+//   attn_out[m, n] *= sigmoid(dot(A[m, :], W_q4[n, :]))  (for 1 <= M <= 8, K % 32 == 0)
+void launch_gemm_q4_sigmoid_mul_bf16(
+    const __nv_bfloat16* A,
+    const uint8_t* W_q4,
+    const __nv_bfloat16* blk_scale,
+    __nv_bfloat16* attn_out_inout,
+    int M, int N, int K,
+    cudaStream_t stream);
+
+// Fused dual BF16 GEMM sharing input A [M, K] (1 <= M <= 8, K % 8 == 0):
+//   C1[m, n1] = dot(A[m], W1[n1]),  C2[m, n2] = dot(A[m], W2[n2])
+void launch_gemm_dual_bf16_small_m(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* W1,
+    const __nv_bfloat16* W2,
+    __nv_bfloat16* C1,
+    __nv_bfloat16* C2,
+    int M, int N1, int N2, int K,
+    cudaStream_t stream);
+
+// Fused BF16 input x FP32 weights -> FP32 output (1 <= M <= 8, K % 8 == 0; eliminates bf16_to_f32 copy for router):
+void launch_gemm_bf16_wf32_to_f32_small_m(
+    const __nv_bfloat16* A_bf16,
+    const float* W_f32,
+    float* C_f32,
+    int M, int N, int K,
+    cudaStream_t stream);
+
 // Gated attention output: out = attn_out * sigmoid(gate)
 void launch_gated_sigmoid_mul_bf16(
     const __nv_bfloat16* attn_out,    // [T, D]

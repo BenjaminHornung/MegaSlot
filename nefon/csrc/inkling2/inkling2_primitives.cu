@@ -860,7 +860,7 @@ __device__ __forceinline__ float q4_dot32_bf16(
     return acc * sc;
 }
 
-template <typename OutT>
+template <typename OutT, bool SIGMOID_MUL_INPLACE = false>
 __global__ void __launch_bounds__(128) gemv_q4_m1_vec32_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint8_t* __restrict__ W_q4,
@@ -886,12 +886,18 @@ __global__ void __launch_bounds__(128) gemv_q4_m1_vec32_kernel(
     }
     const float v = warp_sum(acc);
     if (lane == 0) {
-        if constexpr (std::is_same_v<OutT, float>) C[row] = v;
-        else C[row] = f32_to_bf16(v);
+        if constexpr (SIGMOID_MUL_INPLACE) {
+            const float g = 1.0f / (1.0f + expf(-v));
+            C[row] = f32_to_bf16(bf16_to_f32(C[row]) * g);
+        } else if constexpr (std::is_same_v<OutT, float>) {
+            C[row] = v;
+        } else {
+            C[row] = f32_to_bf16(v);
+        }
     }
 }
 
-template <typename OutT>
+template <typename OutT, bool SIGMOID_MUL_INPLACE = false>
 __global__ void __launch_bounds__(128) gemm_small_m_q4_vec32_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint8_t* __restrict__ W_q4,
@@ -922,9 +928,89 @@ __global__ void __launch_bounds__(128) gemm_small_m_q4_vec32_kernel(
     for (int m = 0; m < M; ++m) {
         const float v = warp_sum(acc[m]);
         if (lane == 0) {
-            if constexpr (std::is_same_v<OutT, float>) C[(size_t)m * N + row] = v;
-            else C[(size_t)m * N + row] = f32_to_bf16(v);
+            if constexpr (SIGMOID_MUL_INPLACE) {
+                const float g = 1.0f / (1.0f + expf(-v));
+                C[(size_t)m * N + row] = f32_to_bf16(bf16_to_f32(C[(size_t)m * N + row]) * g);
+            } else if constexpr (std::is_same_v<OutT, float>) {
+                C[(size_t)m * N + row] = v;
+            } else {
+                C[(size_t)m * N + row] = f32_to_bf16(v);
+            }
         }
+    }
+}
+
+// Fused dual BF16 GEMM (1 <= M <= 8, K % 8 == 0): rows [0..N1-1] -> C1, [N1..N1+N2-1] -> C2
+__global__ void __launch_bounds__(128) gemm_dual_bf16_small_m_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W1,
+    const __nv_bfloat16* __restrict__ W2,
+    __nv_bfloat16* __restrict__ C1,
+    __nv_bfloat16* __restrict__ C2,
+    int M, int N1, int N2, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g_row = blockIdx.x * 4 + warp;
+    if (g_row >= N1 + N2) return;
+
+    const bool is_second = (g_row >= N1);
+    const int row = is_second ? (g_row - N1) : g_row;
+    const uint4* w8 = reinterpret_cast<const uint4*>((is_second ? W2 : W1) + (size_t)row * K);
+    const int K8 = K >> 3;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int blk = lane; blk < K8; blk += 32) {
+        const uint4 wv = w8[blk];
+        const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        for (int m = 0; m < M; ++m) {
+            const uint4 xv = reinterpret_cast<const uint4*>(A + (size_t)m * K)[blk];
+            const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+            float d = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d += bf16_to_f32(wb[i]) * bf16_to_f32(xb[i]);
+            acc[m] += d;
+        }
+    }
+    __nv_bfloat16* dst = is_second ? C2 : C1;
+    const int stride = is_second ? N2 : N1;
+    for (int m = 0; m < M; ++m) {
+        const float v = warp_sum(acc[m]);
+        if (lane == 0) dst[(size_t)m * stride + row] = f32_to_bf16(v);
+    }
+}
+
+// Fused BF16 input x FP32 weights -> FP32 output (1 <= M <= 8, K % 8 == 0)
+__global__ void __launch_bounds__(128) gemm_bf16_wf32_to_f32_small_m_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const float* __restrict__ W,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const float4* w4 = reinterpret_cast<const float4*>(W + (size_t)row * K);
+    const int K8 = K >> 3;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int blk = lane; blk < K8; blk += 32) {
+        const float4 wa = w4[blk * 2 + 0];
+        const float4 wb = w4[blk * 2 + 1];
+        for (int m = 0; m < M; ++m) {
+            const uint4 xv = reinterpret_cast<const uint4*>(A + (size_t)m * K)[blk];
+            const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+            acc[m] += wa.x * bf16_to_f32(xb[0]) + wa.y * bf16_to_f32(xb[1]) +
+                      wa.z * bf16_to_f32(xb[2]) + wa.w * bf16_to_f32(xb[3]) +
+                      wb.x * bf16_to_f32(xb[4]) + wb.y * bf16_to_f32(xb[5]) +
+                      wb.z * bf16_to_f32(xb[6]) + wb.w * bf16_to_f32(xb[7]);
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        const float v = warp_sum(acc[m]);
+        if (lane == 0) C[(size_t)m * N + row] = v;
     }
 }
 
@@ -3209,6 +3295,53 @@ void launch_message_gate_fused_m1(
     if (hidden_size <= 0 || gate_rank <= 0) return;
     message_gate_fused_m1_kernel<<<(hidden_size + 255) / 256, 256, (size_t)gate_rank * sizeof(float), stream>>>(
         z, forget_w, gain_w, h, m, out, hidden_size, gate_rank);
+}
+
+void launch_gemm_q4_sigmoid_mul_bf16(
+    const __nv_bfloat16* A,
+    const uint8_t* W_q4,
+    const __nv_bfloat16* blk_scale,
+    __nv_bfloat16* attn_out_inout,
+    int M, int N, int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    const int blocks = (N + 3) / 4;
+    if (M == 1) {
+        gemv_q4_m1_vec32_kernel<__nv_bfloat16, true><<<blocks, 128, 0, stream>>>(
+            A, W_q4, blk_scale, attn_out_inout, N, K);
+    } else {
+        gemm_small_m_q4_vec32_kernel<__nv_bfloat16, true><<<blocks, 128, 0, stream>>>(
+            A, W_q4, blk_scale, attn_out_inout, M, N, K);
+    }
+}
+
+void launch_gemm_dual_bf16_small_m(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* W1,
+    const __nv_bfloat16* W2,
+    __nv_bfloat16* C1,
+    __nv_bfloat16* C2,
+    int M, int N1, int N2, int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || (N1 + N2) <= 0 || K <= 0) return;
+    const int blocks = (N1 + N2 + 3) / 4;
+    gemm_dual_bf16_small_m_kernel<<<blocks, 128, 0, stream>>>(
+        A, W1, W2, C1, C2, M, N1, N2, K);
+}
+
+void launch_gemm_bf16_wf32_to_f32_small_m(
+    const __nv_bfloat16* A_bf16,
+    const float* W_f32,
+    float* C_f32,
+    int M, int N, int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    const int blocks = (N + 3) / 4;
+    gemm_bf16_wf32_to_f32_small_m_kernel<<<blocks, 128, 0, stream>>>(
+        A_bf16, W_f32, C_f32, M, N, K);
 }
 
 void launch_gated_sigmoid_mul_bf16(
