@@ -1256,11 +1256,13 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
     if (dflash2_.loaded()) {
         const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 8));
+        const int max_pre = std::min(ver_m, 5);
         for (int s = 0; s < 2; ++s) {
             for (int sp = 0; sp < 2; ++sp) {
-                capture_verify_graph(s, ver_m, sp);
-                if (ver_m != 5) capture_verify_graph(s, 5, sp);
-                if (ver_m != 3) capture_verify_graph(s, 3, sp);
+                for (int m = 2; m <= max_pre; ++m) {
+                    capture_verify_graph(s, m, sp);
+                }
+                if (ver_m > max_pre) capture_verify_graph(s, ver_m, sp);
             }
         }
     }

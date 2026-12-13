@@ -340,6 +340,72 @@ __global__ void __launch_bounds__(256) k_q4df2_grouped_conv(
     out[(size_t)b * H + c] = f32_to_bf16(acc);
 }
 
+// 5b. Fused output grouped-conv (side=1) + residual add + RMSNorm (+ optional slots 1..7 FP16 output):
+//     Replaces grouped_conv(side=1) + add_inplace + rmsnorm (+ bf16_to_fp16) in 1 kernel!
+//     Grid: (BLOCK_SIZE=8), Block: 256 threads (each thread handles 8 channels of H=2048).
+__global__ void __launch_bounds__(256) k_q4df2_conv_finish_add_rmsnorm(
+    const __nv_bfloat16* __restrict__ proj,     // [8, H]
+    const __nv_bfloat16* __restrict__ delta,    // [8, 2, 2, 128]
+    const __nv_bfloat16* __restrict__ base,     // [2, 2, H]
+    __nv_bfloat16* __restrict__ residual,       // [8, H] in/out
+    const __nv_bfloat16* __restrict__ norm_w,   // [H]
+    __nv_bfloat16* __restrict__ norm_out,       // [8, H] (or [7, H] for slots 1..7 when out_fp16 != nullptr)
+    half* __restrict__ out_fp16,                // nullable [7, H] for final norm slots 1..7
+    int H,
+    float eps)
+{
+    __shared__ float smem[8];
+    const int b = blockIdx.x; // 0..7
+    const int tid = threadIdx.x;
+    const int num_groups = H >> 4;
+    const __nv_bfloat16* d_b = delta + ((size_t)b * 2 + 1) * (2 * num_groups);
+    const __nv_bfloat16* b_s = base + (size_t)1 * (2 * H);
+
+    float h_vals[8];
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int c = k * 256 + tid;
+        if (c < H) {
+            const int g = c >> 4;
+            const float w0 = bf16_to_f32(b_s[0 * H + c]) + bf16_to_f32(d_b[0 * num_groups + g]);
+            float acc = w0 * bf16_to_f32(proj[(size_t)b * H + c]);
+            if (b >= 1) {
+                const float w1 = bf16_to_f32(b_s[1 * H + c]) + bf16_to_f32(d_b[1 * num_groups + g]);
+                acc += w1 * bf16_to_f32(proj[(size_t)(b - 1) * H + c]);
+            }
+            const float h_new = bf16_to_f32(residual[(size_t)b * H + c]) + acc;
+            residual[(size_t)b * H + c] = f32_to_bf16(h_new);
+            h_vals[k] = h_new;
+            sq += h_new * h_new;
+        }
+    }
+    sq = warp_sum(sq);
+    if ((tid & 31) == 0) smem[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32) {
+        float s = (tid < 8) ? smem[tid] : 0.0f;
+        s = warp_sum(s);
+        if (tid == 0) smem[0] = rsqrtf(s / float(H) + eps);
+    }
+    __syncthreads();
+    if (out_fp16 != nullptr && b == 0) return;
+
+    const float inv = smem[0];
+    const int out_row = (out_fp16 != nullptr) ? (b - 1) : b;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int c = k * 256 + tid;
+        if (c < H) {
+            const float y = h_vals[k] * inv * bf16_to_f32(norm_w[c]);
+            norm_out[(size_t)out_row * H + c] = f32_to_bf16(y);
+            if (out_fp16 != nullptr) {
+                out_fp16[(size_t)out_row * H + c] = __float2half(y);
+            }
+        }
+    }
+}
+
 // 6. Per-head Q/K RMSNorm (dim=128) + NeoX RoPE (half-split [d, d+64])
 __global__ void __launch_bounds__(64) k_q4df2_headnorm_rope(
     __nv_bfloat16* __restrict__ x,          // [M, num_heads, 128]
@@ -1021,10 +1087,11 @@ void Qwen4DFlash2::forward_block8_hidden(
         dim3 g_rk(H_KV, BLOCK_SIZE);
         dim3 g_attn(H_Q, BLOCK_SIZE);
 
+        k_q4df2_rmsnorm<<<BLOCK_SIZE, 256, 0, stream>>>(d_h_, layers_[0].input_ln, d_norm_, H, rms_eps_);
+
         for (int l = 0; l < NUM_LAYERS; ++l) {
             const auto& lw = layers_[l];
-            // Pre-attention norm + grouped conv prepare
-            k_q4df2_rmsnorm<<<BLOCK_SIZE, 256, 0, stream>>>(d_h_, lw.input_ln, d_norm_, H, rms_eps_);
+            // Pre-attention grouped conv prepare (d_norm_ already holds input_ln(d_h_))
             launch_gemm(d_norm_, lw.attn_conv_proj, d_conv_coeff_, BLOCK_SIZE, CONV_PROJ_OUT, H);
             k_q4df2_grouped_conv<<<g_conv, 256, 0, stream>>>(d_norm_, d_conv_coeff_, lw.attn_conv_base, d_conv_out_, 0, H);
 
@@ -1037,27 +1104,29 @@ void Qwen4DFlash2::forward_block8_hidden(
             k_q4df2_block_attn<<<g_attn, 128, 0, stream>>>(d_q_, lw.k_ring, lw.v_ring, d_k_blk_, d_v_blk_, d_attn_out_, d_block_meta_, SWA);
             launch_gemm(d_attn_out_, lw.o_proj, d_proj_, BLOCK_SIZE, H, H);
 
-            // Attention grouped conv finish + residual add
-            k_q4df2_grouped_conv<<<g_conv, 256, 0, stream>>>(d_proj_, d_conv_coeff_, lw.attn_conv_base, d_conv_out_, 1, H);
-            k_q4df2_add_inplace<<<(BLOCK_SIZE * H + 255) / 256, 256, 0, stream>>>(d_h_, d_conv_out_, BLOCK_SIZE * H);
+            // Fused attention grouped-conv finish + residual add + post_attn_ln
+            k_q4df2_conv_finish_add_rmsnorm<<<BLOCK_SIZE, 256, 0, stream>>>(
+                d_proj_, d_conv_coeff_, lw.attn_conv_base, d_h_, lw.post_attn_ln, d_norm_, nullptr, H, rms_eps_);
 
-            // Pre-MLP norm + grouped conv prepare
-            k_q4df2_rmsnorm<<<BLOCK_SIZE, 256, 0, stream>>>(d_h_, lw.post_attn_ln, d_norm_, H, rms_eps_);
+            // Pre-MLP grouped conv prepare
             launch_gemm(d_norm_, lw.mlp_conv_proj, d_conv_coeff_, BLOCK_SIZE, CONV_PROJ_OUT, H);
             k_q4df2_grouped_conv<<<g_conv, 256, 0, stream>>>(d_norm_, d_conv_coeff_, lw.mlp_conv_base, d_conv_out_, 0, H);
 
-            // SwiGLU MLP + grouped conv finish + residual add
+            // SwiGLU MLP + fused grouped-conv finish + residual add + next layer input_ln (or final_norm + FP16)
             launch_gemm(d_conv_out_, lw.gate_proj, d_gate_, BLOCK_SIZE, INTER, H);
             launch_gemm(d_conv_out_, lw.up_proj,   d_up_,   BLOCK_SIZE, INTER, H);
             k_q4df2_silu_mul<<<(BLOCK_SIZE * INTER + 255) / 256, 256, 0, stream>>>(d_gate_, d_up_, BLOCK_SIZE * INTER);
             launch_gemm(d_gate_, lw.down_proj, d_proj_, BLOCK_SIZE, H, INTER);
-            k_q4df2_grouped_conv<<<g_conv, 256, 0, stream>>>(d_proj_, d_conv_coeff_, lw.mlp_conv_base, d_conv_out_, 1, H);
-            k_q4df2_add_inplace<<<(BLOCK_SIZE * H + 255) / 256, 256, 0, stream>>>(d_h_, d_conv_out_, BLOCK_SIZE * H);
+            if (l + 1 < NUM_LAYERS) {
+                k_q4df2_conv_finish_add_rmsnorm<<<BLOCK_SIZE, 256, 0, stream>>>(
+                    d_proj_, d_conv_coeff_, lw.mlp_conv_base, d_h_, layers_[l + 1].input_ln, d_norm_, nullptr, H, rms_eps_);
+            } else {
+                k_q4df2_conv_finish_add_rmsnorm<<<BLOCK_SIZE, 256, 0, stream>>>(
+                    d_proj_, d_conv_coeff_, lw.mlp_conv_base, d_h_, final_norm_, d_norm_, d_out_fp16, H, rms_eps_);
+            }
         }
 
-        // Final norm on slots 1..7 -> d_out_fp16 [7, H] + selector hidden projection [7, 256]
-        k_q4df2_rmsnorm<<<MAX_DRAFT, 256, 0, stream>>>(d_h_ + H, final_norm_, d_norm_, H, rms_eps_);
-        k_q4df2_bf16_to_fp16<<<(MAX_DRAFT * H + 255) / 256, 256, 0, stream>>>(d_norm_, d_out_fp16, MAX_DRAFT * H);
+        // Selector hidden projection on slots 1..7 (d_norm_[0..6] & d_out_fp16[0..6] already written above)
         launch_gemm(d_norm_, sel_hidden_proj_, d_sel_h_, MAX_DRAFT, SEL_RANK, H);
     };
 
@@ -1111,7 +1180,14 @@ int Qwen4DFlash2::select_candidates(
         return float(rng & 0xFFFFFFu) / float(0x1000000u);
     };
 
+    static const float min_conf = []() {
+        const char* s = std::getenv("HF_DFLASH2_MIN_CONF");
+        return s ? float(std::atof(s)) : 0.25f;
+    }();
+
     int64_t prev_tok = anchor_token;
+    float cum_conf = 1.0f;
+    int actual_k = 0;
     for (int e = 0; e < draft_k; ++e) {
         float pred_mul[SEL_RANK];
         const bool valid_prev = (h_pred_codebook_ && prev_tok >= 0 && prev_tok < codebook_vocab_);
@@ -1144,6 +1220,7 @@ int Qwen4DFlash2::select_candidates(
         }
 
         int chosen = best_c;
+        float p_chosen = 1.0f;
         if (temperature > 1e-5f) {
             const float inv_t = 1.0f / temperature;
             float probs[SEL_TOP_K];
@@ -1186,16 +1263,28 @@ int Qwen4DFlash2::select_candidates(
                 chosen = c;
                 if (r <= cum) break;
             }
+            p_chosen = probs[chosen];
+        } else {
+            float ssum = 0.0f;
+            for (int c = 0; c < SEL_TOP_K; ++c) {
+                ssum += std::exp(scores[c] - max_sc);
+            }
+            p_chosen = (ssum > 0.0f) ? (1.0f / ssum) : 1.0f;
         }
         prev_tok = int64_t(h_cids[e][chosen]);
         h_draft_out[e] = prev_tok;
+        actual_k = e + 1;
+        cum_conf *= p_chosen;
+        if (min_conf > 0.0f && cum_conf < min_conf) {
+            break;
+        }
     }
     if (temperature > 1e-5f) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_cand_vals_, h_q_probs_, size_t(draft_k) * SEL_TOP_K * sizeof(float),
+            d_cand_vals_, h_q_probs_, size_t(actual_k) * SEL_TOP_K * sizeof(float),
             cudaMemcpyHostToDevice, stream));
     }
-    return draft_k;
+    return actual_k;
 }
 
 } // namespace hf
