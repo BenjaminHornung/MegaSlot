@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <cstring>
+#include <vector>
 #include <stdexcept>
 
 namespace hf {
@@ -1167,6 +1169,36 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         host_dma_.embed_table_ptr(), 0));
 
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
+    if (cfg_.experts_on_host_layers > 0) {
+        // Hot-expert residency: the hot set comes from a calibration dump (decode expert histogram).
+        expert_stager() = &expert_stager_;
+        if (cfg_.experts_hot_per_layer > 0) {
+            std::vector<std::vector<int32_t>> counts;
+            const char* hot_file = std::getenv("NEFON_EXPERT_HOT_FILE");
+            bool ok = false;
+            if (hot_file) {
+                std::ifstream f(hot_file);
+                std::string tag; int layer; int64_t total;
+                while (f >> tag >> layer >> total) {
+                    std::vector<int32_t> c(ModelConfig::NUM_EXPERTS);
+                    for (int e = 0; e < ModelConfig::NUM_EXPERTS; ++e) if (!(f >> c[e])) c[e] = 0;
+                    if (layer >= 0 && layer < ModelConfig::NUM_LAYERS) {
+                        if (static_cast<int>(counts.size()) <= layer) counts.resize(layer + 1);
+                        counts[layer] = c; ok = true;
+                    }
+                }
+            }
+            if (ok) {
+                expert_stager_.set_hot_set(counts, cfg_.experts_hot_per_layer);
+                std::fprintf(stderr, "[ExpertOffload] Hot set: %d layers from %s, %d hot experts per layer (%.2f MiB VRAM per layer)\n",
+                             static_cast<int>(counts.size()), hot_file, cfg_.experts_hot_per_layer,
+                             double(ExpertStager::hot_table_bytes(cfg_.experts_hot_per_layer)) / (1024.0 * 1024.0));
+            } else {
+                std::fprintf(stderr, "[ExpertOffload] WARNING: NEFON_EXPERT_HOT_FILE not set/unreadable -> no hot experts resident\n");
+                cfg_.experts_hot_per_layer = 0;
+            }
+        }
+    }
     weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_, cfg_.experts_on_host_layers);
     if (cfg_.experts_on_host_layers > 0) {
         // Small-VRAM mode: routed experts of the last N layers live in pinned host DRAM; every MoE call
@@ -1175,6 +1207,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         expert_stager_.init(arena_);
         expert_stager() = &expert_stager_;
         use_m1_cuda_graph_ = false;
+        if ((cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) && cfg_.experts_hot_per_layer > 0)
+            std::fprintf(stderr, "[ExpertOffload] WARNING: speculative verify (M>=2) stages up to 64 experts per layer per "
+                         "step through the shared table (no hot table); measured 33.7 vs 49.9 tok/s pure M=1 at R=50 -> "
+                         "run without --dfly2 in this mode until the verify path is hot-aware.\n");
         if (const char* sc = std::getenv("NEFON_EXPERT_SELFCHECK_LAYER")) {
             const int l = std::atoi(sc);
             if (l >= 0 && l < ModelConfig::NUM_LAYERS) expert_stager_.selfcheck(weights_.layers[l].moe, l, stream_compute_);
@@ -1528,6 +1564,7 @@ void HyperFoldEngine::release() {
     if (stream_aux_) { cudaStreamDestroy(stream_aux_); stream_aux_ = nullptr; }
     if (stream_compute_) { cudaStreamDestroy(stream_compute_); stream_compute_ = nullptr; }
     tier2_kv_.destroy();
+    if (const char* dump = std::getenv("NEFON_EXPERT_HOT_DUMP")) expert_stager_.write_counts(dump);
     expert_stager() = nullptr;
     expert_stager_.release();
     prefix_ring_.spill_all_live_to_disk();

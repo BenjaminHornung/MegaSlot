@@ -73,3 +73,76 @@ staging over a 1024-token chunk (~250 experts = 384 MiB per layer, ~20 ms) and P
 2. Copy only the needed experts' scale rows (saves up to 3.75 MiB per layer-call = ~25% of the streamed bytes).
 3. Keep the shared-expert GEMM on `stream_aux` during staging (overlap ~0.1 ms per layer).
 4. Combine with Tier-2 DRAM KV (config B) for long context; the expert streaming cost is independent of context length.
+
+---
+
+## Stage B: hot-expert residency (`--experts-hot-per-layer R`) — decode-focused, 2026-12-13
+
+### Design (no kernel changes)
+
+All 40 layers keep their 256 experts pinned in DRAM (`--experts-on-host 40`, 15.15 GiB). Each host layer also
+owns a small per-layer VRAM table `[R hot rows | 8 staging rows]` with the same 9-array layout (R=50 ->
+87.85 MiB per layer, 3.43 GiB for 40 layers). The M=1 decode hook reads the 8 routed ids on the host,
+remaps them to table rows (hot -> its row, misses -> the next staging row, copied on demand: 3 x 512 KiB
+trellis + 6 scale rows per miss) and uploads the slot ids; every downstream kernel still does
+`base + id * stride` on that single table. Prefill and the M>=2 verify keep the shared full table
+(stream everything, ~20 ms per layer per chunk for prefill - amortised).
+
+Hot set = top-R experts per layer by decode routing frequency, dumped at shutdown
+(`NEFON_EXPERT_HOT_DUMP=<file>`, format `L <layer> <total> c0 .. c255`) after a calibration run and
+loaded at boot (`NEFON_EXPERT_HOT_FILE=<file>`). The MTP block never uses host residency.
+
+### Routing skew (calibration: 10 prompts, 3,990 decode tokens, 31,920 expert draws per layer)
+
+| top-K experts / layer | 8 | 16 | 32 | 50 | 64 | 96 | 128 |
+|---|---|---|---|---|---|---|---|
+| coverage of token-expert draws (mean over 40 layers) | 15.6% | 26.0% | 42.2% | **56.0%** | 64.5% | 79.1% | 88.8% |
+| per-layer min / max at K=50 | | | | 42.2% / 62.7% | | | |
+
+Qwen's load-balanced router is only mildly skewed (layer 0: hottest expert 572 draws, median routed
+expert 113), so residency buys bytes roughly linearly in R: at the 8 GiB budget (~3.5 GiB for tables)
+R=50 removes 56% of the streamed expert bytes.
+
+### Decode speed (pure M=1, drafting off, `--vram-arena-mib 7500`, 10 prompts x 400 tokens, temp 0)
+
+| config | nvidia-smi | VRAM KV | misses / layer / token | decode (mean of 10) | vs all-VRAM |
+|---|---|---|---|---|---|
+| all-VRAM baseline (graph M=1 path) | 23.9 GiB | 455K tok | 0 | **168 tok/s** | 1.0x |
+| 8 GB, all 40 layers streamed (R=0) | 7,8xx MiB | 349K tok | 8.0 | 23.5 tok/s (A 23.5 / B 23.5) | 0.14x |
+| 8 GB, **R=50 hot** (seen set A / unseen set B) | **7,823 MiB** | 65K tok | 3.5 (hit rate 56.0%) | **49.9 tok/s** (A 49.6 / B 50.2; repeat 49.9) | **0.30x** |
+| 8 GB, R=50 hot + DFly2 speculative | 7,8xx MiB | 65K tok | - | 33.7 tok/s (spec=64-110 steps/req, acc 0.48-0.94) | 0.20x |
+
+Linear fit t = a + b * misses_per_layer: b = 5 ms per miss-per-layer-set (= 0.125 ms per miss per
+layer, 1.5 MiB at ~12.5 GB/s effective incl. 9 copy launches), a = 2.5 ms -> the fixed per-layer
+cost (host sync + kernel launches) is only ~6% of the token time; **decode is purely PCIe-byte-bound**.
+Extrapolation: R=128 (88.8% coverage, 8.2 GiB of tables - does not fit) would give ~140 tok/s.
+
+Speculative decoding hurts here: each verify step (M>=2) routes through the shared table and streams up
+to 64 experts per layer (3.8 GiB per step); the adaptive controller still spends 25-35% of steps there.
+The engine prints a warning at boot; run the 8 GB hot mode without `--dfly2` until the verify path is
+hot-aware (would need S~24-32 staging rows per layer or a two-base kernel variant).
+
+### Correctness
+
+- `NEFON_EXPERT_SELFCHECK_LAYER=39` with a hot table: shared table 9/9 arrays IDENTICAL, hot table
+  50 rows x 9 arrays 0 mismatches.
+- Greedy text R=0 (everything through the shared table) vs R=50 (hot rows + remap): **10/10 prompts
+  byte-identical** over the first 6000 chars of reasoning (same eager single-stream kernels).
+
+### Bugs hit while building it (both fixed, worth remembering)
+
+- `table_view()` stepped rows by the *whole-table* trellis size (128 MiB) instead of the per-row
+  512 KiB -> scale pointers 96 GiB past the table; `cudaMemcpy` then SEGV'd inside libcuda with no
+  CUDA error. Diagnosed by `cudaPointerGetAttributes` on each pointer (type 0 = unregistered) under gdb.
+- `host_rows()` indexed experts by 128 MiB instead of 512 KiB -> expert 3 read past the pinned block
+  (SEGV). Symptom: crash only when ALL layers were host (first host layer used to be layer 10 and the
+  self-check only compared the staged bytes of experts it had copied successfully).
+
+### Verdict Stage B: PARTIAL - hot residency doubles decode (23.5 -> 49.9 tok/s) for +3.4 GiB VRAM
+
+Given an 8 GiB card, when 50 of 256 experts per layer are kept hot in VRAM and the rest stream from
+DRAM, then decode doubles versus streaming everything, generalises to unseen domains (hit rate 56% on
+both sets), is bit-exact, and is still 3.4x slower than all-VRAM because the router is balanced. The
+next real lever is not more hot rows (R=128 does not fit) but fewer bytes per miss (prefetch the next
+layer's misses during the current layer's compute is impossible for M=1 - the router depends on the
+previous layer; a 2-token verify with hot-aware staging is the realistic path) or accepting ~50 tok/s.

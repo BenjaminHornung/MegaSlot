@@ -250,6 +250,10 @@ public:
     int experts_on_host_layers() const { return cfg_.experts_on_host_layers; }
     uint64_t expert_stage_calls() const { return expert_stager_.stage_calls(); }
     uint64_t expert_bytes_staged() const { return expert_stager_.bytes_staged(); }
+    int experts_hot_per_layer() const { return cfg_.experts_hot_per_layer; }
+    uint64_t expert_m1_calls() const { return expert_stager_.m1_calls(); }
+    uint64_t expert_m1_hot_hits() const { return expert_stager_.m1_hot_hits(); }
+    uint64_t expert_m1_misses() const { return expert_stager_.m1_misses(); }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
 
     // Greedy argmax on GPU from the last computed logits (zero 1MB D2H copy!)

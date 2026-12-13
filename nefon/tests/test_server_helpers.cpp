@@ -828,6 +828,17 @@ void test_min_vram_opt_in_cli() {
         catch (const std::invalid_argument&) { bad = true; }
         check(bad, "CLI --experts-on-host 41 (> NUM_LAYERS) throws invalid_argument");
     }
+    // 6. --experts-hot-per-layer <R>: hot experts stay in VRAM on top of --experts-on-host (0..256)
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--experts-on-host", "40", "--experts-hot-per-layer", "50"};
+        auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(opt.ecfg.experts_hot_per_layer == 50 && opt.ecfg.experts_on_host_layers == 40 && opt.unknown_flags.empty(),
+              "CLI --experts-hot-per-layer parsed (50 hot experts per layer)");
+        bool bad = false;
+        try { const char* argv2[] = {"nefon-serve", "--experts-hot-per-layer", "257"}; (void)parse_serve_cli(3, argv2); }
+        catch (const std::invalid_argument&) { bad = true; }
+        check(bad, "CLI --experts-hot-per-layer 257 (> NUM_EXPERTS) throws invalid_argument");
+    }
 }
 
 } // namespace

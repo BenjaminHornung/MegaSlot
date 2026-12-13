@@ -101,6 +101,21 @@ struct MoEWeights {
     static constexpr size_t HOST_TOTAL_BYTES   = 3 * HOST_TRELLIS_BYTES + HOST_SCALE_BYTES;                            // 387.75 MiB
     const uint8_t* host_experts = nullptr;
     bool experts_on_host() const { return host_experts != nullptr; }
+
+    // --- Hot-expert residency on top of host residency (see ExpertStager::stage_decode_m1) ---
+    // Per-layer VRAM table with the same 9-array layout but only `hot_slots + DECODE_STAGE_SLOTS`
+    // rows: rows [0, hot_slots) hold the layer's hottest experts (loaded at boot), the last
+    // DECODE_STAGE_SLOTS rows are staging slots filled on demand. The M=1 decode kernels get the
+    // remapped slot ids, so they index this table unchanged.
+    static constexpr int    DECODE_STAGE_SLOTS = 8;
+    static constexpr size_t SC_ROW_BYTES = 2 * (3 * ModelConfig::HIDDEN_SIZE + 3 * ModelConfig::MOE_INTERMEDIATE); // 15,360 B
+    static constexpr size_t hot_table_bytes(int hot_slots, int stage_slots) {
+        const size_t rows = static_cast<size_t>(hot_slots + stage_slots);
+        return 3 * rows * EXPERT_TR_BYTES + rows * SC_ROW_BYTES;
+    }
+    int         host_layer = -1;         // backbone layer index of a host-resident MoE block (-1 = VRAM)
+    uint8_t*    hot_table  = nullptr;    // per-layer VRAM table (hot + staging rows), or null
+    int         hot_slots  = 0;          // number of hot rows in `hot_table`
 };
 
 struct LayerWeights {

@@ -1,0 +1,24 @@
+{
+ "tag": "R50-hot",
+ "results": {
+  "A:prose_en": 50.67378133634871,
+  "A:python": 52.054631062894316,
+  "A:json": 46.328991779187234,
+  "A:viet_chat": 55.803647258245604,
+  "A:math": 43.0887593928208,
+  "B:poetry_viet": 41.86847942701758,
+  "B:sql": 52.08813039394473,
+  "B:shell": 49.89127151434605,
+  "B:history": 52.6962255243507,
+  "B:biology": 54.2076441637077
+ },
+ "stats": {
+  "experts_hot_per_layer": 50,
+  "expert_m1_calls": 159600,
+  "expert_m1_hot_hits": 715618,
+  "expert_m1_misses": 561182,
+  "expert_stage_calls": 801,
+  "errors": 0,
+  "hit_rate": 56.05
+ }
+}

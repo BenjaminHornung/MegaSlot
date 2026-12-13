@@ -141,6 +141,12 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--t2-idx-fp16") { opt.ecfg.t2_idx_int8 = false; opt.ecfg.t2_idx_explicit = true; }
         else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
         else if (a == "--min-vram") opt.ecfg.min_vram = true;
+        else if (a == "--experts-hot-per-layer") {
+            const int n = std::stoi(next());
+            if (n < 0 || n > ModelConfig::NUM_EXPERTS)
+                throw std::invalid_argument("--experts-hot-per-layer must be in [0, " + std::to_string(ModelConfig::NUM_EXPERTS) + "]");
+            opt.ecfg.experts_hot_per_layer = n;
+        }
         else if (a == "--experts-on-host") {
             const int n = std::stoi(next());
             if (n < 0 || n > ModelConfig::NUM_LAYERS)
@@ -300,7 +306,7 @@ inline void print_serve_usage() {
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
-                "[--experts-on-host <N layers>] "
+                "[--experts-on-host <N layers>] [--experts-hot-per-layer <R>] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "

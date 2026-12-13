@@ -3459,10 +3459,12 @@ void launch_moe_decode_verify(
         moe_softmax_top8_m1_warp_kernel<<<1, 32, 0, stream>>>(
             router_partials, topk_ids, topk_weights, shared_scale);
         // Host-resident experts: stream the 8 picked experts DRAM -> VRAM staging before any expert read.
+        // With a per-layer hot table the ids are remapped to table slots (hot hits stay in VRAM).
         MoEWeights staged_moe;
         const MoEWeights* mw = &moe;
         if (moe.experts_on_host()) {
-            staged_moe = expert_stager()->stage_from_ids(moe, topk_ids, 8, stream);
+            staged_moe = (moe.hot_slots > 0) ? expert_stager()->stage_decode_m1(moe, topk_ids, stream)
+                                             : expert_stager()->stage_from_ids(moe, topk_ids, 8, stream);
             mw = &staged_moe;
         }
         moe_rotate_all_m1_kernel<<<dim3(4, 18), 128, 0, stream>>>(

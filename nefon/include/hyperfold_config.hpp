@@ -120,6 +120,7 @@ struct EngineRuntimeConfig {
     bool t2_idx_explicit = false;        // True when --t2-idx-int8 or --t2-idx-fp16 was explicitly specified
     bool min_vram = false;               // Opt-in minimal-VRAM 500K mode (auto-sizes GPU static arena + Tier-2 DRAM + INT8 idx)
     int experts_on_host_layers = 0;      // Keep the routed experts of the LAST N layers in pinned host DRAM (streamed per call; 0 = off)
+    int experts_hot_per_layer = 0;       // With --experts-on-host: R hottest experts per layer stay resident in VRAM (hot set from NEFON_EXPERT_HOT_FILE)
     bool vram_arena_explicit = false;    // True when --vram-arena-mib was explicitly specified
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved

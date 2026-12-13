@@ -1,0 +1,24 @@
+{
+ "tag": "R0-stream-all",
+ "results": {
+  "A:prose_en": 23.55744111038206,
+  "A:python": 23.54810231879163,
+  "A:json": 23.559539193543,
+  "A:viet_chat": 23.541690288500973,
+  "A:math": 23.52773958932119,
+  "B:poetry_viet": 23.51746803492763,
+  "B:sql": 23.508741023298377,
+  "B:shell": 23.509057681485196,
+  "B:history": 23.508991651457485,
+  "B:biology": 23.495559362775992
+ },
+ "stats": {
+  "experts_hot_per_layer": 0,
+  "expert_m1_calls": 0,
+  "expert_m1_hot_hits": 0,
+  "expert_m1_misses": 0,
+  "expert_stage_calls": 160401,
+  "errors": 0,
+  "hit_rate": 0.0
+ }
+}

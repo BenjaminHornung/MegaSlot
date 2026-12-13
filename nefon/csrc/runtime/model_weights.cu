@@ -1,4 +1,5 @@
 #include "model_weights.cuh"
+#include "expert_offload.cuh"
 
 #include <chrono>
 #include <algorithm>
@@ -116,7 +117,7 @@ GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, Static
 
 void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                     const std::string& prefix, MoEWeights& moe, cudaStream_t stream, bool experts_on_host,
-                    bool also_vram_copy = false) {
+                    bool also_vram_copy = false, int layer_idx = -1) {
     moe.router_gate = load_f16(loader, arena, prefix + ".gate.weight", 0.0f, stream);
     moe.shared_expert_gate = load_f16(loader, arena, prefix + ".shared_expert_gate.weight", 0.0f, stream);
     moe.shared_gate = load_exl3_linear(loader, arena, prefix + ".shared_expert.gate_proj",
@@ -151,6 +152,9 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
         load_family("up_proj",   1 * T, E * (H + I) * 2, H, I);
         load_family("down_proj", 2 * T, E * (2 * H + 2 * I) * 2, I, H);
         moe.host_experts = hblk;
+        moe.host_layer = layer_idx;
+        if (expert_stager() != nullptr && expert_stager()->hot_slots() > 0)
+            expert_stager()->load_hot_table(moe, layer_idx, arena, stream);
         if (!also_vram_copy) return; // debug self-check falls through and loads the VRAM copy too
     }
 
@@ -292,7 +296,7 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
             load_gdn_block(loader, arena, lp + ".linear_attn", lw.gdn, stream);
         }
         const bool host_layer = (l >= first_host_layer);
-        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream, host_layer, /*also_vram_copy=*/(l == selfcheck_layer));
+        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream, host_layer, /*also_vram_copy=*/(l == selfcheck_layer), l);
         if (host_layer) host_expert_bytes += MoEWeights::HOST_TOTAL_BYTES;
     }
 
