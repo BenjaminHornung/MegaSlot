@@ -1,5 +1,7 @@
 #include "inkling2_weights.cuh"
+#include "inkling2_kernels.cuh"
 #include "gguf_loader.hpp"
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -26,6 +28,173 @@ uint16_t f32_to_bf16_bits(float f) {
     return uint16_t(u >> 16);
 }
 
+float f16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            float v = std::ldexp(float(mant), -24);
+            return sign ? -v : v;
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+uint16_t f32_to_f16_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint16_t sign = uint16_t((u >> 16) & 0x8000u);
+    const int exp = int((u >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mant = u & 0x007FFFFFu;
+    if (exp <= 0) return sign;
+    if (exp >= 31) return uint16_t(sign | 0x7C00u);
+    return uint16_t(sign | (uint16_t(exp) << 10) | uint16_t((mant + 0x1000u) >> 13));
+}
+
+half* load_f16_gpu(
+    const SafetensorsLoader& st,
+    const std::string& name,
+    StaticGpuArena& arena,
+    cudaStream_t stream)
+{
+    const auto& info = st.get_info(name);
+    size_t nelems = 1;
+    for (int64_t d : info.shape) nelems *= size_t(d);
+    auto* d_ptr = arena.alloc_typed<half>(nelems, name.c_str());
+    if (info.dtype == "F16") {
+        st.copy_to_gpu(name, d_ptr, nelems * 2, stream);
+    } else if (info.dtype == "BF16") {
+        std::vector<uint16_t> tmp(nelems);
+        st.copy_to_host(name, tmp.data(), nelems * 2);
+        for (size_t i = 0; i < nelems; ++i) tmp[i] = f32_to_f16_bits(bf16_bits_to_f32(tmp[i]));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, tmp.data(), nelems * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else if (info.dtype == "F32") {
+        std::vector<float> tmp(nelems);
+        st.copy_to_host(name, tmp.data(), nelems * 4);
+        std::vector<uint16_t> f16(nelems);
+        for (size_t i = 0; i < nelems; ++i) f16[i] = f32_to_f16_bits(tmp[i]);
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, f16.data(), nelems * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+        throw std::runtime_error("Inkling2Weights: unsupported dtype " + info.dtype + " for F16 tensor " + name);
+    }
+    return d_ptr;
+}
+
+void copy_f16_host(const SafetensorsLoader& st, const std::string& name, half* dst, size_t nelems) {
+    const auto& info = st.get_info(name);
+    if (info.dtype == "F16") {
+        st.copy_to_host(name, dst, nelems * 2);
+    } else if (info.dtype == "BF16") {
+        std::vector<uint16_t> tmp(nelems);
+        st.copy_to_host(name, tmp.data(), nelems * 2);
+        auto* out = reinterpret_cast<uint16_t*>(dst);
+        for (size_t i = 0; i < nelems; ++i) out[i] = f32_to_f16_bits(bf16_bits_to_f32(tmp[i]));
+    } else if (info.dtype == "F32") {
+        std::vector<float> tmp(nelems);
+        st.copy_to_host(name, tmp.data(), nelems * 4);
+        auto* out = reinterpret_cast<uint16_t*>(dst);
+        for (size_t i = 0; i < nelems; ++i) out[i] = f32_to_f16_bits(tmp[i]);
+    } else {
+        throw std::runtime_error("Inkling2Weights: unsupported dtype " + info.dtype + " for host F16 " + name);
+    }
+}
+
+// Load a linear layer from either standard BF16/F16/F32 `.weight` OR EXL3 `.trellis/.suh/.svh`.
+// Native 4/6-bpw mul1 tensors with K%128==0 && N%128==0 stay native in `out_exl3` (zero re-quant loss);
+// any other EXL3 bitrate is dequantized on GPU into `out_bf16` as a seamless fallback.
+void load_linear_bf16_or_exl3(
+    const SafetensorsLoader& st,
+    const std::string& prefix,
+    __nv_bfloat16*& out_bf16,
+    Exl3Linear* out_exl3,
+    StaticGpuArena& arena,
+    cudaStream_t stream,
+    bool force_bf16 = false)
+{
+    const std::string tkey = prefix + ".trellis";
+    if (!st.has_tensor(tkey)) {
+        // Standard unquantized safetensors weight
+        const auto& info = st.get_info(prefix + ".weight");
+        size_t nelems = 1;
+        for (int64_t d : info.shape) nelems *= size_t(d);
+        out_bf16 = arena.alloc_typed<__nv_bfloat16>(nelems, (prefix + ".weight").c_str());
+        if (info.dtype == "BF16") {
+            st.copy_to_gpu(prefix + ".weight", out_bf16, nelems * 2, stream);
+        } else if (info.dtype == "F16") {
+            std::vector<uint16_t> tmp(nelems);
+            st.copy_to_host(prefix + ".weight", tmp.data(), nelems * 2);
+            for (size_t i = 0; i < nelems; ++i) tmp[i] = f32_to_bf16_bits(f16_bits_to_f32(tmp[i]));
+            HF_CUDA_CHECK(cudaMemcpyAsync(out_bf16, tmp.data(), nelems * 2, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else {
+            std::vector<float> tmp(nelems);
+            st.copy_to_host(prefix + ".weight", tmp.data(), nelems * 4);
+            std::vector<uint16_t> bf(nelems);
+            for (size_t i = 0; i < nelems; ++i) bf[i] = f32_to_bf16_bits(tmp[i]);
+            HF_CUDA_CHECK(cudaMemcpyAsync(out_bf16, bf.data(), nelems * 2, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        return;
+    }
+
+    const auto& ti = st.get_info(tkey);
+    if (ti.shape.size() != 3) {
+        throw std::runtime_error("Inkling2Weights: unexpected EXL3 trellis shape for " + tkey);
+    }
+    const int K = static_cast<int>(ti.shape[0]) * 16;
+    const int N = static_cast<int>(ti.shape[1]) * 16;
+    const int bits = static_cast<int>(ti.shape[2]) / 16;
+    const bool is_mul1 = st.has_tensor(prefix + ".mul1") || !st.has_tensor(prefix + ".mcg");
+    const bool can_native = !force_bf16 && (out_exl3 != nullptr) && is_mul1
+        && (bits == 4 || bits == 6) && ((K & 127) == 0) && ((N & 127) == 0);
+
+    if (can_native) {
+        auto* d_tr = arena.alloc_typed<uint16_t>(ti.nbytes / 2, tkey.c_str());
+        st.copy_to_gpu(tkey, d_tr, ti.nbytes, stream);
+        out_exl3->trellis = d_tr;
+        out_exl3->suh     = load_f16_gpu(st, prefix + ".suh", arena, stream);
+        out_exl3->svh     = load_f16_gpu(st, prefix + ".svh", arena, stream);
+        out_exl3->in_features  = K;
+        out_exl3->out_features = N;
+        out_exl3->bits         = bits;
+        out_bf16          = nullptr;
+        return;
+    }
+
+    // Fallback: dequantize arbitrary EXL3 bitrate (1..8 bpw) into BF16 on GPU
+    uint16_t* d_tr = nullptr;
+    half* d_suh = nullptr;
+    half* d_svh = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_tr, ti.nbytes));
+    HF_CUDA_CHECK(cudaMalloc(&d_suh, size_t(K) * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_svh, size_t(N) * sizeof(half)));
+    st.copy_to_gpu(tkey, d_tr, ti.nbytes, stream);
+    {
+        std::vector<half> h_suh(K), h_svh(N);
+        copy_f16_host(st, prefix + ".suh", h_suh.data(), K);
+        copy_f16_host(st, prefix + ".svh", h_svh.data(), N);
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_suh, h_suh.data(), size_t(K) * sizeof(half), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_svh, h_svh.data(), size_t(N) * sizeof(half), cudaMemcpyHostToDevice, stream));
+    }
+    out_bf16 = arena.alloc_typed<__nv_bfloat16>(size_t(N) * K, (prefix + ".bf16_dq").c_str());
+    launch_exl3_dequant_to_bf16(d_tr, d_suh, d_svh, out_bf16, K, N, bits, stream);
+    HF_CUDA_CHECK(cudaFree(d_tr));
+    HF_CUDA_CHECK(cudaFree(d_suh));
+    HF_CUDA_CHECK(cudaFree(d_svh));
+}
+
 // Load a tensor as BF16 on GPU (supports BF16 direct copy or F32->BF16 downcast).
 __nv_bfloat16* load_bf16(
     const SafetensorsLoader& st,
@@ -40,6 +209,12 @@ __nv_bfloat16* load_bf16(
 
     if (info.dtype == "BF16") {
         st.copy_to_gpu(name, d_ptr, nelems * 2, stream);
+    } else if (info.dtype == "F16") {
+        std::vector<uint16_t> tmp(nelems);
+        st.copy_to_host(name, tmp.data(), nelems * 2);
+        for (size_t i = 0; i < nelems; ++i) tmp[i] = f32_to_bf16_bits(f16_bits_to_f32(tmp[i]));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, tmp.data(), nelems * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     } else if (info.dtype == "F32") {
         std::vector<float> tmp(nelems);
         st.copy_to_host(name, tmp.data(), nelems * 4);
@@ -67,6 +242,13 @@ float* load_f32(
 
     if (info.dtype == "F32") {
         st.copy_to_gpu(name, d_ptr, nelems * 4, stream);
+    } else if (info.dtype == "F16") {
+        std::vector<uint16_t> tmp(nelems);
+        st.copy_to_host(name, tmp.data(), nelems * 2);
+        std::vector<float> f32(nelems);
+        for (size_t i = 0; i < nelems; ++i) f32[i] = f16_bits_to_f32(tmp[i]);
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, f32.data(), nelems * 4, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     } else if (info.dtype == "BF16") {
         std::vector<uint16_t> tmp(nelems);
         st.copy_to_host(name, tmp.data(), nelems * 2);
@@ -113,6 +295,10 @@ void load_f32_host(const SafetensorsLoader& st, const std::string& name, std::ve
     out.resize(nelems);
     if (info.dtype == "F32") {
         st.copy_to_host(name, out.data(), nelems * 4);
+    } else if (info.dtype == "F16") {
+        std::vector<uint16_t> tmp(nelems);
+        st.copy_to_host(name, tmp.data(), nelems * 2);
+        for (size_t i = 0; i < nelems; ++i) out[i] = f16_bits_to_f32(tmp[i]);
     } else if (info.dtype == "BF16") {
         std::vector<uint16_t> tmp(nelems);
         st.copy_to_host(name, tmp.data(), nelems * 2);
@@ -149,12 +335,38 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
     std::printf("[Inkling2Weights] Loading %d physical layers (%d logical) from %s...\n",
                 cfg.num_physical_layers, cfg.num_logical_layers(), model_dir.c_str());
 
-    // Embeddings & output head
-    embed_weight    = load_bf16(st, "model.llm.embed.weight", arena, stream);
+    // Embeddings & output head (supports both standard BF16 and EXL3 quantized embed/unembed)
+    if (st.has_tensor("model.llm.embed.weight")) {
+        embed_weight = load_bf16(st, "model.llm.embed.weight", arena, stream);
+    } else if (st.has_tensor("model.llm.embed.trellis") && st.has_tensor("model.llm.embed.signs")) {
+        const auto& ti = st.get_info("model.llm.embed.trellis");
+        const auto& si = st.get_info("model.llm.embed.signs");
+        const int vocab_sz = static_cast<int>(ti.shape[0]);
+        const int row_words = static_cast<int>(ti.shape[1]);
+        const int groups = static_cast<int>(si.shape[0]);
+        const int K_bits = (row_words / groups - 1) / 16;
+        int16_t* d_etr = nullptr;
+        half* d_esg = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&d_etr, ti.nbytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_esg, size_t(groups) * 128 * sizeof(half)));
+        st.copy_to_gpu("model.llm.embed.trellis", d_etr, ti.nbytes, stream);
+        {
+            std::vector<half> h_sg(size_t(groups) * 128);
+            copy_f16_host(st, "model.llm.embed.signs", h_sg.data(), h_sg.size());
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_esg, h_sg.data(), h_sg.size() * sizeof(half), cudaMemcpyHostToDevice, stream));
+        }
+        embed_weight = arena.alloc_typed<__nv_bfloat16>(size_t(vocab_sz) * cfg.hidden_size, "embed.bf16_dq");
+        launch_exl3_embed_dequant_bf16(d_etr, d_esg, embed_weight, vocab_sz, cfg.hidden_size, groups, K_bits, stream);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        HF_CUDA_CHECK(cudaFree(d_etr));
+        HF_CUDA_CHECK(cudaFree(d_esg));
+    } else {
+        throw std::runtime_error("Inkling2Weights: missing model.llm.embed.weight or model.llm.embed.trellis");
+    }
     embed_norm      = load_bf16(st, "model.llm.embed_norm.weight", arena, stream);
     final_res_query = load_f32(st, "model.llm.attn_res.output_query", arena, stream);
     final_norm      = load_bf16(st, "model.llm.norm.weight", arena, stream);
-    unembed         = load_bf16(st, "model.llm.unembed.weight", arena, stream);
+    load_linear_bf16_or_exl3(st, "model.llm.unembed", unembed, &unembed_exl3, arena, stream);
 
     // Interleave cross-pass message queries into [loop_num_layers, 4, H] ordered (q, k, v, mlp)
     const int n_loop = cfg.core_end - cfg.core_start;
@@ -207,14 +419,14 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
         }
         lw.mlp_norm = load_bf16(st, lp + ".mlp_norm.weight", arena, stream);
 
-        // Attention projections
-        lw.wq           = load_bf16(st, lp + ".attn.wq_du.weight", arena, stream);
-        lw.wk           = load_bf16(st, lp + ".attn.wk_dv.weight", arena, stream);
-        lw.wv           = load_bf16(st, lp + ".attn.wv_dv.weight", arena, stream);
-        lw.wo           = load_bf16(st, lp + ".attn.wo_ud.weight", arena, stream);
-        lw.gate_attn    = load_bf16(st, lp + ".attn.gate_attn.weight", arena, stream);
+        // Attention projections (native EXL3 4/6-bpw mul1 when present; wr_du stays BF16 for fused dual GEMM)
+        load_linear_bf16_or_exl3(st, lp + ".attn.wq_du",     lw.wq,        &lw.wq_exl3,        arena, stream);
+        load_linear_bf16_or_exl3(st, lp + ".attn.wk_dv",     lw.wk,        &lw.wk_exl3,        arena, stream);
+        load_linear_bf16_or_exl3(st, lp + ".attn.wv_dv",     lw.wv,        &lw.wv_exl3,        arena, stream);
+        load_linear_bf16_or_exl3(st, lp + ".attn.wo_ud",     lw.wo,        &lw.wo_exl3,        arena, stream);
+        load_linear_bf16_or_exl3(st, lp + ".attn.gate_attn", lw.gate_attn, &lw.gate_attn_exl3, arena, stream);
         lw.sink_proj    = load_bf16(st, lp + ".attn.attn_sink_proj.weight", arena, stream);
-        lw.wr_du        = load_bf16(st, lp + ".attn.wr_du.weight", arena, stream);
+        load_linear_bf16_or_exl3(st, lp + ".attn.wr_du",     lw.wr_du,     nullptr,            arena, stream, /*force_bf16=*/true);
         lw.rel_proj     = load_bf16(st, lp + ".attn.rel_logits_proj.proj", arena, stream);
         lw.q_l2_scale   = load_bf16(st, lp + ".attn.q_l2_clip.scale", arena, stream);
         lw.rel_l2_scale = load_bf16(st, lp + ".attn.rel_l2_clip.scale", arena, stream);
@@ -245,8 +457,93 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
         lw.router_weight_bf16 = load_bf16(st, lp + ".mlp.gate.weight", arena, stream);
         lw.router_bias        = load_f32(st, lp + ".mlp.gate.bias", arena, stream);
 
-        // MoE Experts: detect NVFP4 (has w13_weight_amax) vs MXFP8
+        // MoE Experts: detect EXL3 per-expert trellis vs NVFP4 vs MXFP8
         const std::string ep = lp + ".mlp.experts";
+        if (st.has_tensor(ep + ".0.gate_proj.trellis")) {
+            const int E = cfg.n_routed_experts;
+            const int I = cfg.intermediate_size;
+            const auto& gti = st.get_info(ep + ".0.gate_proj.trellis");
+            const auto& uti = st.get_info(ep + ".0.up_proj.trellis");
+            const auto& dti = st.get_info(ep + ".0.down_proj.trellis");
+            const int g_bits = static_cast<int>(gti.shape[2]) / 16;
+            const int u_bits = static_cast<int>(uti.shape[2]) / 16;
+            const int d_bits = static_cast<int>(dti.shape[2]) / 16;
+            const bool is_mul1 = st.has_tensor(ep + ".0.gate_proj.mul1") || !st.has_tensor(ep + ".0.gate_proj.mcg");
+            const bool native_exl3 = is_mul1 && (g_bits == u_bits) && (g_bits == d_bits)
+                && (g_bits == 4 || g_bits == 6) && ((H & 127) == 0) && ((I & 127) == 0);
+
+            if (native_exl3) {
+                lw.expert_format = ExpertFormat::EXL3;
+                const size_t TS_u16 = static_cast<size_t>(H / 16) * (I / 16) * 16 * g_bits;
+                auto* g_tr = arena.alloc_typed<uint16_t>(size_t(E) * TS_u16, "ink2.exl3.gate.tr");
+                auto* g_su = arena.alloc_typed<half>(size_t(E) * H, "ink2.exl3.gate.suh");
+                auto* g_sv = arena.alloc_typed<half>(size_t(E) * I, "ink2.exl3.gate.svh");
+                auto* u_tr = arena.alloc_typed<uint16_t>(size_t(E) * TS_u16, "ink2.exl3.up.tr");
+                auto* u_su = arena.alloc_typed<half>(size_t(E) * H, "ink2.exl3.up.suh");
+                auto* u_sv = arena.alloc_typed<half>(size_t(E) * I, "ink2.exl3.up.svh");
+                auto* d_tr = arena.alloc_typed<uint16_t>(size_t(E) * TS_u16, "ink2.exl3.down.tr");
+                auto* d_su = arena.alloc_typed<half>(size_t(E) * I, "ink2.exl3.down.suh");
+                auto* d_sv = arena.alloc_typed<half>(size_t(E) * H, "ink2.exl3.down.svh");
+
+                std::vector<uint16_t> h_tr(size_t(E) * TS_u16);
+                std::vector<half> h_su_h(size_t(E) * H), h_sv_i(size_t(E) * I);
+
+                auto load_group = [&](const char* proj, uint16_t* dst_tr, half* dst_su, half* dst_sv, int su_dim, int sv_dim) {
+                    std::vector<half> h_su(size_t(E) * su_dim), h_sv(size_t(E) * sv_dim);
+                    for (int e = 0; e < E; ++e) {
+                        const std::string p = ep + "." + std::to_string(e) + "." + proj;
+                        st.copy_to_host(p + ".trellis", h_tr.data() + size_t(e) * TS_u16, TS_u16 * 2);
+                        copy_f16_host(st, p + ".suh", h_su.data() + size_t(e) * su_dim, su_dim);
+                        copy_f16_host(st, p + ".svh", h_sv.data() + size_t(e) * sv_dim, sv_dim);
+                    }
+                    HF_CUDA_CHECK(cudaMemcpyAsync(dst_tr, h_tr.data(), h_tr.size() * 2, cudaMemcpyHostToDevice, stream));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(dst_su, h_su.data(), h_su.size() * 2, cudaMemcpyHostToDevice, stream));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(dst_sv, h_sv.data(), h_sv.size() * 2, cudaMemcpyHostToDevice, stream));
+                    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                };
+                load_group("gate_proj", g_tr, g_su, g_sv, H, I);
+                load_group("up_proj",   u_tr, u_su, u_sv, H, I);
+                load_group("down_proj", d_tr, d_su, d_sv, I, H);
+
+                lw.exl3_experts.gate_trellis = g_tr; lw.exl3_experts.gate_suh = g_su; lw.exl3_experts.gate_svh = g_sv;
+                lw.exl3_experts.up_trellis   = u_tr; lw.exl3_experts.up_suh   = u_su; lw.exl3_experts.up_svh   = u_sv;
+                lw.exl3_experts.down_trellis = d_tr; lw.exl3_experts.down_suh = d_su; lw.exl3_experts.down_svh = d_sv;
+                lw.exl3_experts.bits         = g_bits;
+            } else {
+                // Fallback for non-4/6 bpw EXL3 experts (e.g. 2/3/5-bpw mixed layers): dequant on GPU -> BF16
+                lw.expert_format = ExpertFormat::BF16;
+                auto* d_w13 = arena.alloc_typed<__nv_bfloat16>(size_t(E) * 2 * I * H, "ink2.exl3_fb.w13");
+                auto* d_w2  = arena.alloc_typed<__nv_bfloat16>(size_t(E) * H * I,     "ink2.exl3_fb.w2");
+                auto dq_expert = [&](const std::string& p, __nv_bfloat16* dst, int K, int N) {
+                    const auto& ti = st.get_info(p + ".trellis");
+                    const int b = static_cast<int>(ti.shape[2]) / 16;
+                    uint16_t* tmp_tr = nullptr;
+                    half* tmp_su = nullptr;
+                    half* tmp_sv = nullptr;
+                    HF_CUDA_CHECK(cudaMalloc(&tmp_tr, ti.nbytes));
+                    HF_CUDA_CHECK(cudaMalloc(&tmp_su, size_t(K) * sizeof(half)));
+                    HF_CUDA_CHECK(cudaMalloc(&tmp_sv, size_t(N) * sizeof(half)));
+                    st.copy_to_gpu(p + ".trellis", tmp_tr, ti.nbytes, stream);
+                    std::vector<half> h_su(K), h_sv(N);
+                    copy_f16_host(st, p + ".suh", h_su.data(), K);
+                    copy_f16_host(st, p + ".svh", h_sv.data(), N);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(tmp_su, h_su.data(), size_t(K) * sizeof(half), cudaMemcpyHostToDevice, stream));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(tmp_sv, h_sv.data(), size_t(N) * sizeof(half), cudaMemcpyHostToDevice, stream));
+                    launch_exl3_dequant_to_bf16(tmp_tr, tmp_su, tmp_sv, dst, K, N, b, stream);
+                    HF_CUDA_CHECK(cudaFree(tmp_tr));
+                    HF_CUDA_CHECK(cudaFree(tmp_su));
+                    HF_CUDA_CHECK(cudaFree(tmp_sv));
+                };
+                for (int e = 0; e < E; ++e) {
+                    const std::string pe = ep + "." + std::to_string(e);
+                    dq_expert(pe + ".gate_proj", d_w13 + size_t(e) * 2 * I * H,         H, I);
+                    dq_expert(pe + ".up_proj",   d_w13 + (size_t(e) * 2 + 1) * I * H,   H, I);
+                    dq_expert(pe + ".down_proj", d_w2  + size_t(e) * H * I,             I, H);
+                }
+                lw.bf16_experts.w13_weight = d_w13;
+                lw.bf16_experts.w2_weight  = d_w2;
+            }
+        } else {
         const bool is_mxfp8 = !st.has_tensor(ep + ".w13_weight_amax");
         lw.expert_format = is_mxfp8 ? ExpertFormat::MXFP8 : ExpertFormat::NVFP4;
         if (!is_mxfp8) {
@@ -278,6 +575,7 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
             ex.w13_scale  = load_u8(st, ep + ".w13_weight_scale", arena, stream);
             ex.w2_weight  = load_u8(st, ep + ".w2_weight", arena, stream);
             ex.w2_scale   = load_u8(st, ep + ".w2_weight_scale", arena, stream);
+        }
         }
     }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -359,6 +360,42 @@ void launch_f32_to_bf16(
     const float* src,
     __nv_bfloat16* dst,
     int num_elements,
+    cudaStream_t stream);
+
+// BF16 <-> FP16 conversion helpers for bridging Inkling-2 BF16 activations with native EXL3 kernels.
+void launch_bf16_to_f16(
+    const __nv_bfloat16* src,
+    half* dst,
+    int num_elements,
+    cudaStream_t stream);
+
+void launch_f16_to_bf16(
+    const half* src,
+    __nv_bfloat16* dst,
+    int num_elements,
+    cudaStream_t stream);
+
+// Universal EXL3 trellis dequantizer (bits in 1..8, mul1 codebook) -> contiguous [N, K] BF16.
+// Used as load-time fallback for non-4/6 bpw EXL3 tensors (e.g. 2/3/5/8 bpw).
+void launch_exl3_dequant_to_bf16(
+    const uint16_t* trellis, // [K/16, N/16, 16*bits]
+    const half* suh,         // [K]
+    const half* svh,         // [N]
+    __nv_bfloat16* out_nk_bf16, // [N, K] row-major BF16
+    int K,
+    int N,
+    int bits,
+    cudaStream_t stream);
+
+// ExLlamaV3 tail-biting ring embedding table dequantizer (embed.trellis + embed.signs) -> [vocab, H] BF16.
+void launch_exl3_embed_dequant_bf16(
+    const int16_t* trellis_rows, // [vocab, groups * (1 + 16 * K_bits)]
+    const half* signs,           // [groups, 128]
+    __nv_bfloat16* out_bf16,     // [vocab, hidden_size]
+    int vocab_size,
+    int hidden_size,
+    int groups,
+    int K_bits,
     cudaStream_t stream);
 
 // Top-K Router (128 experts, top-8, sigmoid + e_score_correction_bias):

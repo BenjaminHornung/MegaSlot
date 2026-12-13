@@ -948,16 +948,8 @@ void DFlash2Drafter::run_draft_block8_body() {
     k_df2_rmsnorm<<<B, 256, 0, stream>>>(d_x_, d_norm_, nullptr, d_xn_bf16_, B);
     gemm_bf16_to_f32(d_xn_bf16_, d_sel_h_, d_gsel_, B, RANK, H);
 
-    // 4. Base logits for slots 1..7 via target unembed (Q4 / INT8 / BF16)
-    const auto& u_q4 = engine_->unembed_q4();
-    const auto& u_i8 = engine_->unembed_i8();
-    if (u_q4.w != nullptr) {
-        launch_gemv_q4_to_f32(d_xn_bf16_ + H, u_q4.w, u_q4.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
-    } else if (u_i8.w != nullptr) {
-        launch_gemv_int8_to_f32(d_xn_bf16_ + H, u_i8.w, u_i8.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
-    } else {
-        gemm_bf16_to_f32(d_xn_bf16_ + H, engine_->unembed_weight(), d_base_logits_, B - 1, vocab_unpadded_, H);
-    }
+    // 4. Base logits for slots 1..7 via target unembed (EXL3 / Q4 / INT8 / BF16)
+    engine_->project_unembed_f32(d_xn_bf16_ + H, d_base_logits_, B - 1);
 
     // 5. Exact Top-16 + softcapped tail
     k_df2_top16_and_tail<<<B - 1, 256, 0, stream>>>(

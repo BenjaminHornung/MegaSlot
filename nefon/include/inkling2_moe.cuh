@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -51,6 +52,20 @@ struct Q4ExpertsView {
     const __nv_bfloat16* w13_scale;     // [E, 2*inter, H/32] BF16
     const uint8_t*       w2_weight;     // [E, H, inter/2] packed Q4
     const __nv_bfloat16* w2_scale;      // [E, H, inter/32] BF16
+};
+
+// Native EXL3 (mul1 codebook, 4-bpw or 6-bpw) MoE layer descriptors (zero re-quantization loss).
+struct Exl3ExpertsView {
+    const uint16_t* gate_trellis = nullptr; // [E, H/16, inter/16, 16*bits]
+    const half*     gate_suh     = nullptr; // [E, H]
+    const half*     gate_svh     = nullptr; // [E, inter]
+    const uint16_t* up_trellis   = nullptr; // [E, H/16, inter/16, 16*bits]
+    const half*     up_suh       = nullptr; // [E, H]
+    const half*     up_svh       = nullptr; // [E, inter]
+    const uint16_t* down_trellis = nullptr; // [E, inter/16, H/16, 16*bits]
+    const half*     down_suh     = nullptr; // [E, inter]
+    const half*     down_svh     = nullptr; // [E, H]
+    int             bits         = 4;       // 4 or 6
 };
 
 // Optional pre-allocated scratch for expert-grouped batched prefill (T > 1).
@@ -139,6 +154,23 @@ void launch_moe_q4_bf16(
     const int32_t* top_k_idx,
     const float* top_k_w,
     const Q4ExpertsView& experts,
+    __nv_bfloat16* inter_buf,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int hidden_size,
+    int inter_size,
+    int top_k,
+    float gate_softcap,
+    float up_softcap,
+    cudaStream_t stream,
+    const MoePrefillScratch* prefill_scratch = nullptr,
+    int num_experts = 128);
+
+void launch_moe_exl3_bf16(
+    const __nv_bfloat16* x,
+    const int32_t* top_k_idx,
+    const float* top_k_w,
+    const Exl3ExpertsView& experts,
     __nv_bfloat16* inter_buf,
     __nv_bfloat16* out,
     int num_tokens,

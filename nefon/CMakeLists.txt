@@ -70,6 +70,7 @@ set(NEFON_GPU_SOURCES
     csrc/spec_decode/dfly2_graph_runner.cu
     csrc/inkling2/inkling2_primitives.cu
     csrc/inkling2/inkling2_moe.cu
+    csrc/inkling2/inkling2_exl3.cu
     csrc/inkling2/inkling2_weights.cu
     csrc/inkling2/inkling2_engine.cu
     csrc/inkling2/inkling2_dspark.cu

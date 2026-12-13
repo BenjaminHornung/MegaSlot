@@ -1,4 +1,6 @@
 #include "inkling2_moe.cuh"
+#include "inkling2_kernels.cuh"
+#include "kernel_contract.cuh"
 #include "nvfp4_mxfp8.cuh"
 #include <algorithm>
 #include <cmath>
@@ -271,6 +273,157 @@ int main() {
         chk(cudaFree(d_s13), "free");
         chk(cudaFree(d_w2), "free");
         chk(cudaFree(d_s2), "free");
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Native EXL3 (4-bpw & 6-bpw mul1): dequant vs launch_exl3_linear
+    //    AND launch_moe_exl3_bf16 vs reference launch_moe_bf16!
+    // ------------------------------------------------------------------
+    for (int bits : {4, 6}) {
+        const int E_ex = 4;
+        const int H_ex = 256;
+        const int I_ex = 128;
+        const int T_ex = 4;
+        const int K_ex = 2;
+        const size_t TS_u16 = size_t(H_ex / 16) * (I_ex / 16) * 16 * bits;
+
+        std::vector<uint16_t> h_gtr(E_ex * TS_u16), h_utr(E_ex * TS_u16), h_dtr(E_ex * TS_u16);
+        std::vector<half> h_gsu(E_ex * H_ex), h_gsv(E_ex * I_ex);
+        std::vector<half> h_usu(E_ex * H_ex), h_usv(E_ex * I_ex);
+        std::vector<half> h_dsu(E_ex * I_ex), h_dsv(E_ex * H_ex);
+        uint32_t rng = 0x12345678u + uint32_t(bits) * 97u;
+        auto nxt = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        for (auto& v : h_gtr) v = uint16_t(nxt() & 0xFFFFu);
+        for (auto& v : h_utr) v = uint16_t(nxt() & 0xFFFFu);
+        for (auto& v : h_dtr) v = uint16_t(nxt() & 0xFFFFu);
+        auto fill_signs = [&](std::vector<half>& s) {
+            for (auto& v : s) v = __float2half((nxt() & 1u) ? 0.15f : -0.15f);
+        };
+        fill_signs(h_gsu); fill_signs(h_gsv);
+        fill_signs(h_usu); fill_signs(h_usv);
+        fill_signs(h_dsu); fill_signs(h_dsv);
+
+        uint16_t *d_gtr, *d_utr, *d_dtr;
+        half *d_gsu, *d_gsv, *d_usu, *d_usv, *d_dsu, *d_dsv;
+        chk(cudaMalloc(&d_gtr, h_gtr.size() * 2), "alloc gtr");
+        chk(cudaMalloc(&d_utr, h_utr.size() * 2), "alloc utr");
+        chk(cudaMalloc(&d_dtr, h_dtr.size() * 2), "alloc dtr");
+        chk(cudaMalloc(&d_gsu, h_gsu.size() * 2), "alloc gsu");
+        chk(cudaMalloc(&d_gsv, h_gsv.size() * 2), "alloc gsv");
+        chk(cudaMalloc(&d_usu, h_usu.size() * 2), "alloc usu");
+        chk(cudaMalloc(&d_usv, h_usv.size() * 2), "alloc usv");
+        chk(cudaMalloc(&d_dsu, h_dsu.size() * 2), "alloc dsu");
+        chk(cudaMalloc(&d_dsv, h_dsv.size() * 2), "alloc dsv");
+        chk(cudaMemcpy(d_gtr, h_gtr.data(), h_gtr.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_utr, h_utr.data(), h_utr.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_dtr, h_dtr.data(), h_dtr.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_gsu, h_gsu.data(), h_gsu.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_gsv, h_gsv.data(), h_gsv.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_usu, h_usu.data(), h_usu.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_usv, h_usv.data(), h_usv.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_dsu, h_dsu.data(), h_dsu.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_dsv, h_dsv.data(), h_dsv.size() * 2, cudaMemcpyHostToDevice), "h2d");
+
+        // Dequantize all E_ex experts via launch_exl3_dequant_to_bf16 -> reference BF16 MoE
+        __nv_bfloat16 *d_w13_ref, *d_w2_ref;
+        chk(cudaMalloc(&d_w13_ref, size_t(E_ex) * 2 * I_ex * H_ex * 2), "alloc w13 ref");
+        chk(cudaMalloc(&d_w2_ref,  size_t(E_ex) * H_ex * I_ex * 2),     "alloc w2 ref");
+        for (int e = 0; e < E_ex; ++e) {
+            hf::inkling2::launch_exl3_dequant_to_bf16(
+                d_gtr + e * TS_u16, d_gsu + e * H_ex, d_gsv + e * I_ex,
+                d_w13_ref + size_t(e) * 2 * I_ex * H_ex, H_ex, I_ex, bits, nullptr);
+            hf::inkling2::launch_exl3_dequant_to_bf16(
+                d_utr + e * TS_u16, d_usu + e * H_ex, d_usv + e * I_ex,
+                d_w13_ref + (size_t(e) * 2 + 1) * I_ex * H_ex, H_ex, I_ex, bits, nullptr);
+            hf::inkling2::launch_exl3_dequant_to_bf16(
+                d_dtr + e * TS_u16, d_dsu + e * I_ex, d_dsv + e * H_ex,
+                d_w2_ref + size_t(e) * H_ex * I_ex, I_ex, H_ex, bits, nullptr);
+        }
+
+        // Inputs
+        std::vector<__nv_bfloat16> hx(T_ex * H_ex);
+        for (int i = 0; i < T_ex * H_ex; ++i) hx[i] = to_bf16(float(int(nxt() % 200) - 100) * 0.01f);
+        std::vector<int32_t> hidx = {0, 2, 1, 3, 2, 0, 3, 1};
+        std::vector<float>   htw  = {0.6f, 0.4f, 0.7f, 0.3f, 0.55f, 0.45f, 0.8f, 0.2f};
+
+        __nv_bfloat16 *dx, *dinter, *dout_exl3, *dout_ref, *dw2p;
+        int32_t* didx;
+        float* dtw;
+        chk(cudaMalloc(&dx,        hx.size() * 2), "alloc dx");
+        chk(cudaMalloc(&dinter,    size_t(T_ex) * K_ex * I_ex * 2), "alloc dinter");
+        chk(cudaMalloc(&dout_exl3, size_t(T_ex) * H_ex * 2), "alloc dout_exl3");
+        chk(cudaMalloc(&dout_ref,  size_t(T_ex) * H_ex * 2), "alloc dout_ref");
+        chk(cudaMalloc(&dw2p,      size_t(T_ex) * K_ex * H_ex * 2), "alloc dw2p");
+        chk(cudaMalloc(&didx,      hidx.size() * 4), "alloc didx");
+        chk(cudaMalloc(&dtw,       htw.size() * 4), "alloc dtw");
+        chk(cudaMemcpy(dx,   hx.data(),   hx.size() * 2, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(didx, hidx.data(), hidx.size() * 4, cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(dtw,  htw.data(),  htw.size() * 4, cudaMemcpyHostToDevice), "h2d");
+
+        hf::inkling2::Exl3ExpertsView ev{};
+        ev.gate_trellis = d_gtr; ev.gate_suh = d_gsu; ev.gate_svh = d_gsv;
+        ev.up_trellis   = d_utr; ev.up_suh   = d_usu; ev.up_svh   = d_usv;
+        ev.down_trellis = d_dtr; ev.down_suh = d_dsu; ev.down_svh = d_dsv;
+        ev.bits = bits;
+
+        hf::inkling2::MoePrefillScratch sc{};
+        sc.w2_partial = dw2p;
+
+        hf::inkling2::launch_moe_exl3_bf16(
+            dx, didx, dtw, ev, dinter, dout_exl3,
+            T_ex, H_ex, I_ex, K_ex, GATE_CAP, UP_CAP, nullptr, &sc, E_ex);
+
+        hf::inkling2::Bf16ExpertsView bv{d_w13_ref, d_w2_ref};
+        hf::inkling2::launch_moe_bf16(
+            dx, didx, dtw, bv, dinter, dout_ref,
+            T_ex, H_ex, I_ex, K_ex, GATE_CAP, UP_CAP, nullptr, nullptr, E_ex);
+        chk(cudaDeviceSynchronize(), "sync exl3 moe");
+
+        std::vector<__nv_bfloat16> ho_exl3(T_ex * H_ex), ho_ref(T_ex * H_ex);
+        chk(cudaMemcpy(ho_exl3.data(), dout_exl3, ho_exl3.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        chk(cudaMemcpy(ho_ref.data(),  dout_ref,  ho_ref.size() * 2,  cudaMemcpyDeviceToHost), "d2h");
+
+        float max_e = 0.0f;
+        for (int i = 0; i < T_ex * H_ex; ++i) {
+            max_e = std::max(max_e, std::fabs(from_bf16(ho_exl3[i]) - from_bf16(ho_ref[i])));
+        }
+        std::printf("  EXL3 %d-bpw MoE max_err vs dequant BF16 ref = %.6f\n", bits, max_e);
+        check(max_e < 2e-2f, bits == 4 ? "EXL3 4-bpw MoE matches dequant BF16 ref" : "EXL3 6-bpw MoE matches dequant BF16 ref");
+
+        // Also check launch_exl3_linear vs dequantized expert 0 gate_proj
+        void* d_lin_sc = nullptr;
+        half* dx_f16 = nullptr;
+        float* dy_exl3 = nullptr;
+        chk(cudaMalloc(&d_lin_sc, 8ULL << 20), "alloc lin_sc");
+        chk(cudaMalloc(&dx_f16, size_t(T_ex) * H_ex * 2), "alloc dx_f16");
+        chk(cudaMalloc(&dy_exl3, size_t(T_ex) * I_ex * 4), "alloc dy_exl3");
+        hf::inkling2::launch_bf16_to_f16(dx, dx_f16, T_ex * H_ex, nullptr);
+        hf::Exl3Linear lin{d_gtr, d_gsu, d_gsv, H_ex, I_ex, bits};
+        hf::launch_exl3_linear(dx_f16, d_lin_sc, lin, dy_exl3, nullptr, T_ex, nullptr);
+        chk(cudaDeviceSynchronize(), "sync exl3 linear");
+        std::vector<float> hy_exl3(T_ex * I_ex);
+        std::vector<__nv_bfloat16> hw0(I_ex * H_ex);
+        chk(cudaMemcpy(hy_exl3.data(), dy_exl3, hy_exl3.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+        chk(cudaMemcpy(hw0.data(), d_w13_ref, hw0.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        float lin_err = 0.0f;
+        for (int t = 0; t < T_ex; ++t) {
+            for (int n = 0; n < I_ex; ++n) {
+                float ref = 0.0f;
+                for (int k = 0; k < H_ex; ++k) ref += from_bf16(hx[t * H_ex + k]) * from_bf16(hw0[n * H_ex + k]);
+                lin_err = std::max(lin_err, std::fabs(hy_exl3[t * I_ex + n] - ref));
+            }
+        }
+        std::printf("  EXL3 %d-bpw linear max_err vs dequant BF16 ref = %.6f\n", bits, lin_err);
+        check(lin_err < 2e-2f, bits == 4 ? "EXL3 4-bpw linear matches dequant BF16 ref" : "EXL3 6-bpw linear matches dequant BF16 ref");
+
+        chk(cudaFree(d_lin_sc), "free"); chk(cudaFree(dx_f16), "free"); chk(cudaFree(dy_exl3), "free");
+        chk(cudaFree(dx), "free"); chk(cudaFree(dinter), "free"); chk(cudaFree(dout_exl3), "free");
+        chk(cudaFree(dout_ref), "free"); chk(cudaFree(dw2p), "free"); chk(cudaFree(didx), "free"); chk(cudaFree(dtw), "free");
+        chk(cudaFree(d_w13_ref), "free"); chk(cudaFree(d_w2_ref), "free");
+        chk(cudaFree(d_gtr), "free"); chk(cudaFree(d_utr), "free"); chk(cudaFree(d_dtr), "free");
+        chk(cudaFree(d_gsu), "free"); chk(cudaFree(d_gsv), "free");
+        chk(cudaFree(d_usu), "free"); chk(cudaFree(d_usv), "free");
+        chk(cudaFree(d_dsu), "free"); chk(cudaFree(d_dsv), "free");
     }
 
     chk(cudaFree(d_x), "free");

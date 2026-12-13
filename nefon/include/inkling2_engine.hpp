@@ -84,6 +84,8 @@ public:
     const __nv_bfloat16* unembed_weight() const { return weights_.unembed; }
     const Int8Matrix& unembed_i8() const { return weights_.unembed_i8; }
     const Q4Matrix& unembed_q4() const { return weights_.unembed_q4; }
+    const Exl3Linear& unembed_exl3() const { return weights_.unembed_exl3; }
+    void project_unembed_f32(const __nv_bfloat16* x_bf16, float* logits_f32, int M);
     float* const* tap_buffers() const { return d_taps_; }
 
     // Register a callback invoked after each chunk with (d_taps[4], start_pos, num_tokens).
@@ -155,7 +157,8 @@ private:
         const Int8Matrix& B_i8,
         const Q4Matrix& B_q4,
         __nv_bfloat16* C,
-        int M, int N, int K);
+        int M, int N, int K,
+        const Exl3Linear* B_exl3 = nullptr);
 
     void gemm_bf16_nt(
         const __nv_bfloat16* A, // [M, K] row-major
@@ -253,6 +256,11 @@ private:
 
     // Final logits (up to MAX_VERIFY_K tokens for speculative verify)
     float* d_logits_            = nullptr; // [MAX_VERIFY_K * unpadded_vocab_size]
+
+    // Optional native EXL3 scratch buffers (allocated only when weights_.has_exl3_linears() is true)
+    void*  d_exl3_scratch_      = nullptr; // 64 MiB workspace for launch_exl3_linear
+    half*  d_exl3_x_f16_        = nullptr; // [T * max(H, H_q * D)]
+    half*  d_exl3_y_f16_        = nullptr; // [T * max(H, H_q * D)]
 
     // 4-layer tap buffers [T, H] FP32 for DSpark (captured before logical 5, 23, 41 and after final_norm)
     float* d_taps_[4]           = {nullptr, nullptr, nullptr, nullptr};

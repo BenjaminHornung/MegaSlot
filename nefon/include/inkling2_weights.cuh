@@ -3,6 +3,7 @@
 #include "arena_allocator.cuh"
 #include "inkling2_config.hpp"
 #include "inkling2_moe.cuh"
+#include "model_weights.cuh"
 #include "safetensors_loader.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -33,6 +34,7 @@ enum class ExpertFormat : uint8_t {
     BF16  = 2,
     INT8  = 3,
     Q4    = 4,
+    EXL3  = 5,
 };
 
 struct PhysicalLayerWeights {
@@ -69,6 +71,11 @@ struct PhysicalLayerWeights {
     Q4Matrix   wv_q4{};
     Q4Matrix   wo_q4{};
     Q4Matrix   gate_attn_q4{};
+    Exl3Linear wq_exl3{};
+    Exl3Linear wk_exl3{};
+    Exl3Linear wv_exl3{};
+    Exl3Linear wo_exl3{};
+    Exl3Linear gate_attn_exl3{};
     __nv_bfloat16* sink_proj      = nullptr; // [H_q, H]
     __nv_bfloat16* wr_du          = nullptr; // [H_q * d_rel, H]
     __nv_bfloat16* rel_proj       = nullptr; // [d_rel, rel_extent]
@@ -94,12 +101,13 @@ struct PhysicalLayerWeights {
     __nv_bfloat16* router_weight_bf16 = nullptr; // [E, H] BF16 for prefill Tensor Core GEMM
     float* router_bias   = nullptr; // [E]
 
-    // Sparse MoE experts (NVFP4, MXFP8, BF16, INT8, or Q4)
+    // Sparse MoE experts (NVFP4, MXFP8, BF16, INT8, Q4, or EXL3)
     Nvfp4ExpertsView nvfp4_experts{};
     Mxfp8ExpertsView mxfp8_experts{};
     Bf16ExpertsView  bf16_experts{};
     Int8ExpertsView  int8_experts{};
     Q4ExpertsView    q4_experts{};
+    Exl3ExpertsView  exl3_experts{};
 };
 
 struct Inkling2Weights {
@@ -112,6 +120,16 @@ struct Inkling2Weights {
     __nv_bfloat16* unembed      = nullptr; // [unpadded_vocab_size, H] (nullable if quantized)
     Int8Matrix     unembed_i8{};           // [unpadded_vocab_size, H] per-row INT8
     Q4Matrix       unembed_q4{};           // [unpadded_vocab_size, H] group-32 Q4_0 (3.55x faster decode)
+    Exl3Linear     unembed_exl3{};         // [H -> unpadded_vocab_size] native EXL3 (mul1 4/6-bpw)
+
+    bool has_exl3_linears() const {
+        if (unembed_exl3.trellis != nullptr) return true;
+        for (const auto& l : layers) {
+            if (l.wq_exl3.trellis || l.wk_exl3.trellis || l.wv_exl3.trellis ||
+                l.wo_exl3.trellis || l.gate_attn_exl3.trellis) return true;
+        }
+        return false;
+    }
 
     // Cross-pass message queries for loop layers [loop_num_layers, 4, H] FP32
     // Ordered as (q, k, v, mlp) per loop layer idx in [0..12).
