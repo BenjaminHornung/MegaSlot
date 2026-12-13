@@ -850,6 +850,18 @@ void test_web_ui_telemetry() {
           readable.find("color:red") == std::string::npos,
           "web_tools strips script/style and decodes entities");
 
+    std::string main_page =
+        "<html><head><title>NVDA Quote</title></head><body>"
+        "<nav>Home News Finance Sports Fantasy Football Solitaire</nav>"
+        "<main><h1>NVIDIA Corporation (NVDA)</h1><p>Price: 128.29 (+0.59%) Previous Close 125.57 Open 125.33 Day Range 123.88 - 129.00 Volume 42M</p></main>"
+        "<footer>Copyright 2026</footer></body></html>";
+    std::string main_txt = web_tools::html_to_readable_text(main_page, 1000);
+    check(main_txt.find("Title: NVDA Quote") != std::string::npos &&
+          main_txt.find("Price: 128.29") != std::string::npos &&
+          main_txt.find("Solitaire") == std::string::npos &&
+          main_txt.find("Copyright 2026") == std::string::npos,
+          "web_tools extracts <main> landmark + title and strips nav/footer boilerplate");
+
     const std::string ddg_sample =
         "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fpage&amp;rut=1\">Example Page</a>"
         "<a class=\"result__snippet\">A &quot;clean&quot; summary snippet.</a>";

@@ -170,94 +170,181 @@ inline std::string decode_html_entities(std::string_view s) {
     return out;
 }
 
-// Convert HTML (or plain text) into compact readable text with script/style stripped.
-inline std::string html_to_readable_text(std::string_view html, size_t max_chars = 12000) {
-    std::string lower = to_lower_ascii(html);
-    std::string raw;
-    raw.reserve(std::min(html.size(), max_chars * 2 + 1024));
+// Extract inner HTML of the first non-empty <tag ...>...</tag> block (handles nesting).
+inline std::string_view extract_tag_inner(std::string_view html, const std::string& lower, std::string_view tag_name) {
+    const std::string open_pat = "<" + std::string(tag_name);
+    const std::string close_pat = "</" + std::string(tag_name);
+    size_t pos = 0;
+    while (pos < lower.size()) {
+        size_t start = lower.find(open_pat, pos);
+        if (start == std::string::npos) return {};
+        size_t after_name = start + open_pat.size();
+        if (after_name < lower.size() &&
+            !std::isspace(static_cast<unsigned char>(lower[after_name])) &&
+            lower[after_name] != '>' && lower[after_name] != '/') {
+            pos = after_name;
+            continue;
+        }
+        size_t gt = lower.find('>', after_name);
+        if (gt == std::string::npos) return {};
+        if (gt > start && lower[gt - 1] == '/') {
+            pos = gt + 1;
+            continue;
+        }
+        // Walk forward tracking nested occurrences of <tag_name> ... </tag_name>
+        int depth = 1;
+        size_t scan = gt + 1;
+        while (scan < lower.size() && depth > 0) {
+            size_t next_open = lower.find(open_pat, scan);
+            size_t next_close = lower.find(close_pat, scan);
+            if (next_close == std::string::npos) return html.substr(gt + 1);
+            if (next_open != std::string::npos && next_open < next_close) {
+                size_t an = next_open + open_pat.size();
+                if (an < lower.size() && (std::isspace(static_cast<unsigned char>(lower[an])) || lower[an] == '>')) {
+                    ++depth;
+                }
+                scan = an;
+            } else {
+                size_t cn = next_close + close_pat.size();
+                if (cn < lower.size() && (std::isspace(static_cast<unsigned char>(lower[cn])) || lower[cn] == '>')) {
+                    --depth;
+                    if (depth == 0) {
+                        return html.substr(gt + 1, next_close - (gt + 1));
+                    }
+                }
+                scan = cn;
+            }
+        }
+        return {};
+    }
+    return {};
+}
 
-    auto is_block_tag = [](std::string_view tag) -> bool {
-        return tag == "p" || tag == "/p" || tag == "div" || tag == "/div" ||
-               tag == "br" || tag == "br/" || tag == "li" || tag == "/li" ||
-               tag == "tr" || tag == "/tr" || tag == "section" || tag == "/section" ||
-               tag == "article" || tag == "/article" || tag == "pre" || tag == "/pre" ||
-               (tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6') ||
-               (tag.size() == 3 && tag[0] == '/' && tag[1] == 'h' && tag[2] >= '1' && tag[2] <= '6');
+// Convert HTML (or plain text) into compact readable text with script/style/nav boilerplate stripped.
+// When a substantial <main> or <article> region exists, extracts it (with <title> prepended) so
+// mega-menu navigation headers do not crowd out the actual page content.
+inline std::string html_to_readable_text(std::string_view html, size_t max_chars = 12000) {
+    auto render_fragment = [](std::string_view frag, size_t limit) -> std::string {
+        std::string lower = to_lower_ascii(frag);
+        std::string raw;
+        raw.reserve(std::min(frag.size(), limit * 2 + 1024));
+
+        auto is_block_tag = [](std::string_view tag) -> bool {
+            return tag == "p" || tag == "/p" || tag == "div" || tag == "/div" ||
+                   tag == "br" || tag == "br/" || tag == "li" || tag == "/li" ||
+                   tag == "tr" || tag == "/tr" || tag == "section" || tag == "/section" ||
+                   tag == "article" || tag == "/article" || tag == "pre" || tag == "/pre" ||
+                   (tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6') ||
+                   (tag.size() == 3 && tag[0] == '/' && tag[1] == 'h' && tag[2] >= '1' && tag[2] <= '6');
+        };
+        auto is_skip_tag = [](std::string_view tag) -> bool {
+            return tag == "script" || tag == "style" || tag == "noscript" ||
+                   tag == "svg" || tag == "template" || tag == "iframe" ||
+                   tag == "nav" || tag == "footer" || tag == "head";
+        };
+
+        size_t i = 0;
+        const size_t n = frag.size();
+        while (i < n) {
+            if (frag[i] == '<') {
+                if (lower.compare(i, 4, "<!--") == 0) {
+                    size_t end = lower.find("-->", i + 4);
+                    i = (end == std::string::npos) ? n : (end + 3);
+                    continue;
+                }
+                size_t gt = frag.find('>', i + 1);
+                if (gt == std::string_view::npos) break;
+                size_t ts = i + 1;
+                while (ts < gt && std::isspace(static_cast<unsigned char>(frag[ts]))) ++ts;
+                size_t te = ts;
+                while (te < gt && !std::isspace(static_cast<unsigned char>(frag[te])) && frag[te] != '/') ++te;
+                if (te < gt && frag[ts] == '/' && te == ts) {
+                    ++te;
+                    while (te < gt && !std::isspace(static_cast<unsigned char>(frag[te]))) ++te;
+                }
+                std::string tag = lower.substr(ts, te - ts);
+                if (is_skip_tag(tag)) {
+                    std::string close_tag = "</" + tag;
+                    size_t close_pos = lower.find(close_tag, gt + 1);
+                    if (close_pos == std::string::npos) {
+                        i = gt + 1;
+                        continue;
+                    }
+                    size_t close_gt = lower.find('>', close_pos + close_tag.size());
+                    i = (close_gt == std::string::npos) ? n : (close_gt + 1);
+                    continue;
+                }
+                if (is_block_tag(tag)) {
+                    raw.push_back('\n');
+                } else {
+                    raw.push_back(' ');
+                }
+                i = gt + 1;
+            } else {
+                raw.push_back(frag[i]);
+                ++i;
+            }
+        }
+
+        std::string decoded = decode_html_entities(raw);
+        std::string clean;
+        clean.reserve(std::min(decoded.size(), limit + 64));
+        bool last_space = true;
+        int newline_run = 0;
+        for (char c : decoded) {
+            if (c == '\r') continue;
+            if (c == '\n') {
+                if (newline_run < 2 && !clean.empty()) {
+                    clean.push_back('\n');
+                    ++newline_run;
+                }
+                last_space = true;
+            } else if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!last_space) {
+                    clean.push_back(' ');
+                    last_space = true;
+                }
+            } else {
+                clean.push_back(c);
+                last_space = false;
+                newline_run = 0;
+            }
+            if (clean.size() >= limit) break;
+        }
+        while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.back()))) {
+            clean.pop_back();
+        }
+        if (clean.size() >= limit) {
+            clean += "\n... [truncated]";
+        }
+        return clean;
     };
 
-    size_t i = 0;
-    const size_t n = html.size();
-    while (i < n) {
-        if (html[i] == '<') {
-            if (lower.compare(i, 4, "<!--") == 0) {
-                size_t end = lower.find("-->", i + 4);
-                i = (end == std::string::npos) ? n : (end + 3);
-                continue;
+    std::string lower_full = to_lower_ascii(html);
+    std::string title;
+    if (auto t_inner = extract_tag_inner(html, lower_full, "title"); !t_inner.empty()) {
+        title = render_fragment(t_inner, 256);
+    }
+
+    // Prefer <main> or <article> when it contains meaningful content
+    for (std::string_view landmark : {"main", "article"}) {
+        auto inner = extract_tag_inner(html, lower_full, landmark);
+        if (inner.size() >= 120) {
+            std::string body_txt = render_fragment(inner, max_chars);
+            if (body_txt.size() >= 80) {
+                if (!title.empty() && body_txt.find(title) == std::string::npos) {
+                    return "Title: " + title + "\n\n" + body_txt;
+                }
+                return body_txt;
             }
-            size_t gt = html.find('>', i + 1);
-            if (gt == std::string_view::npos) break;
-            // Extract tag name
-            size_t ts = i + 1;
-            while (ts < gt && std::isspace(static_cast<unsigned char>(html[ts]))) ++ts;
-            size_t te = ts;
-            while (te < gt && !std::isspace(static_cast<unsigned char>(html[te])) && html[te] != '/') ++te;
-            if (te < gt && html[ts] == '/' && te == ts) {
-                ++te;
-                while (te < gt && !std::isspace(static_cast<unsigned char>(html[te]))) ++te;
-            }
-            std::string tag = lower.substr(ts, te - ts);
-            if (tag == "script" || tag == "style" || tag == "noscript" || tag == "svg") {
-                std::string close_tag = "</" + tag;
-                size_t close_pos = lower.find(close_tag, gt + 1);
-                if (close_pos == std::string::npos) break;
-                size_t close_gt = lower.find('>', close_pos + close_tag.size());
-                i = (close_gt == std::string::npos) ? n : (close_gt + 1);
-                continue;
-            }
-            if (is_block_tag(tag)) {
-                raw.push_back('\n');
-            } else {
-                raw.push_back(' ');
-            }
-            i = gt + 1;
-        } else {
-            raw.push_back(html[i]);
-            ++i;
         }
     }
 
-    std::string decoded = decode_html_entities(raw);
-    std::string clean;
-    clean.reserve(std::min(decoded.size(), max_chars + 64));
-    bool last_space = true;
-    int newline_run = 0;
-    for (char c : decoded) {
-        if (c == '\r') continue;
-        if (c == '\n') {
-            if (newline_run < 2 && !clean.empty()) {
-                clean.push_back('\n');
-                ++newline_run;
-            }
-            last_space = true;
-        } else if (std::isspace(static_cast<unsigned char>(c))) {
-            if (!last_space) {
-                clean.push_back(' ');
-                last_space = true;
-            }
-        } else {
-            clean.push_back(c);
-            last_space = false;
-            newline_run = 0;
-        }
-        if (clean.size() >= max_chars) break;
+    std::string full_txt = render_fragment(html, max_chars);
+    if (!title.empty() && full_txt.find(title) == std::string::npos && full_txt.size() + title.size() + 10 <= max_chars + 64) {
+        return "Title: " + title + "\n\n" + full_txt;
     }
-    while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.back()))) {
-        clean.pop_back();
-    }
-    if (clean.size() >= max_chars) {
-        clean += "\n... [truncated]";
-    }
-    return clean;
+    return full_txt;
 }
 
 // Parse DuckDuckGo HTML lite search results into structured JSON array.
@@ -334,7 +421,7 @@ struct HttpFetchResult {
     std::string error;
 };
 
-inline HttpFetchResult http_get_url(const std::string& url, size_t max_bytes = (1u << 20)) {
+inline HttpFetchResult http_get_url(const std::string& url, size_t max_bytes = (2u << 20)) {
     HttpFetchResult out;
     std::string reason;
     if (!is_safe_public_http_url(url, &reason)) {
