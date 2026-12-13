@@ -107,7 +107,7 @@ struct MoEWeights {
     // rows: rows [0, hot_slots) hold the layer's hottest experts (loaded at boot), the last
     // DECODE_STAGE_SLOTS rows are staging slots filled on demand. The M=1 decode kernels get the
     // remapped slot ids, so they index this table unchanged.
-    static constexpr int    DECODE_STAGE_SLOTS = 8;
+    static constexpr int    DECODE_STAGE_SLOTS = 12;
     static constexpr size_t SC_ROW_BYTES = 2 * (3 * ModelConfig::HIDDEN_SIZE + 3 * ModelConfig::MOE_INTERMEDIATE); // 15,360 B
     static constexpr size_t hot_table_bytes(int hot_slots, int stage_slots) {
         const size_t rows = static_cast<size_t>(hot_slots + stage_slots);

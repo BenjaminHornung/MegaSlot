@@ -109,6 +109,7 @@ void ExpertStager::init(StaticGpuArena& arena) {
     d_down_suh_ = const_cast<half*>(v.down_suh);
     d_down_svh_ = const_cast<half*>(v.down_svh);
     HF_CUDA_CHECK(cudaHostAlloc(&h_ids_, 1024 * sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaMalloc(&d_lut_, E * sizeof(int32_t)));
     std::fprintf(stderr, "[ExpertOffload] Shared staging table: %.2f MiB VRAM (256 experts x 1.5 MiB trellis + scales); "
                  "hot experts per layer: %d\n",
                  double(STAGE_BYTES) / (1024.0 * 1024.0), hot_slots_);
@@ -116,7 +117,58 @@ void ExpertStager::init(StaticGpuArena& arena) {
 
 void ExpertStager::release() {
     if (h_ids_) { cudaFreeHost(h_ids_); h_ids_ = nullptr; }
+    if (d_lut_) { cudaFree(d_lut_); d_lut_ = nullptr; }
     d_stage_ = nullptr;
+}
+
+namespace {
+// worklist item: int32 expert_id first; stride passed by the caller (sizeof(MoEExpertWorkItem))
+__global__ void remap_worklist_expert_ids_kernel(uint8_t* items, size_t stride, const int32_t* num_items, const int32_t* lut) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= *num_items) return;
+    int32_t* e = reinterpret_cast<int32_t*>(items + static_cast<size_t>(i) * stride);
+    *e = lut[*e];
+}
+} // namespace
+
+bool ExpertStager::stage_decode_verify(const MoEWeights& moe, int32_t* d_topk_ids, int n, void* d_items, size_t item_stride,
+                                       const int32_t* d_num_items, cudaStream_t stream, MoEWeights* out) {
+    if (n > 1024) return false;
+    ++verify_calls_;
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_ids_, d_topk_ids, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    count_decode_ids(moe, h_ids_, n);
+    const MoEWeights tv = hot_view(moe);
+    int32_t* lut = h_ids_ + 512;             // pinned scratch: original id -> row
+    for (int e = 0; e < E; ++e) lut[e] = -1;
+    int miss_expert[S];
+    int n_miss = 0;
+    for (int i = 0; i < n; ++i) {
+        const int e = h_ids_[i];
+        int s = (e >= 0 && e < E) ? hot_slot_of(moe.host_layer, e) : -1;
+        if (s < 0) {
+            int j = 0;
+            while (j < n_miss && miss_expert[j] != e) ++j;
+            if (j == n_miss) {
+                if (n_miss >= S) { ++verify_fallbacks_; return false; }   // too many distinct misses for the hot table
+                miss_expert[n_miss++] = e;
+                copy_expert_to_slot_(moe, e, tv, moe.hot_slots + j, stream);
+            }
+            s = moe.hot_slots + j;
+        }
+        lut[e] = s;
+        h_ids_[i] = s;
+    }
+    ++verify_hot_calls_;
+    verify_misses_ += static_cast<uint64_t>(n_miss);
+    experts_staged_ += static_cast<uint64_t>(n_miss);
+    bytes_staged_ += static_cast<uint64_t>(n_miss) * (3 * TR + MoEWeights::SC_ROW_BYTES);
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_topk_ids, h_ids_, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_lut_, lut, E * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    remap_worklist_expert_ids_kernel<<<(n + 127) / 128, 128, 0, stream>>>(
+        static_cast<uint8_t*>(d_items), item_stride, d_num_items, d_lut_);
+    *out = tv;
+    return true;
 }
 
 MoEWeights ExpertStager::staged_view(const MoEWeights& moe) const {

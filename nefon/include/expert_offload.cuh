@@ -64,6 +64,13 @@ public:
     // into d_topk_ids.  Synchronises `stream`.
     MoEWeights stage_decode_m1(const MoEWeights& moe, int32_t* d_topk_ids, cudaStream_t stream);
 
+    // M>=2 speculative verify through the hot table: remaps d_topk_ids[0..n) AND the expert ids of the
+    // router worklist (d_items, item_stride bytes each, count in *d_num_items) to table rows, copying
+    // the misses into the S staging rows. Falls back (returns false, ids untouched) when more than S
+    // distinct experts are misses - the caller then uses the shared table path.
+    bool stage_decode_verify(const MoEWeights& moe, int32_t* d_topk_ids, int n, void* d_items, size_t item_stride,
+                             const int32_t* d_num_items, cudaStream_t stream, MoEWeights* out);
+
     // A copy of `moe` whose 9 routed-expert pointers address the shared staging table.
     MoEWeights staged_view(const MoEWeights& moe) const;
     // A copy of `moe` whose 9 routed-expert pointers address the layer's hot table.
@@ -81,6 +88,10 @@ public:
     uint64_t m1_calls() const { return m1_calls_; }
     uint64_t m1_hot_hits() const { return m1_hot_hits_; }   // expert draws served from the hot table
     uint64_t m1_misses() const { return m1_misses_; }       // expert draws copied on demand
+    uint64_t verify_calls() const { return verify_calls_; }
+    uint64_t verify_hot_calls() const { return verify_hot_calls_; }
+    uint64_t verify_fallbacks() const { return verify_fallbacks_; }
+    uint64_t verify_misses() const { return verify_misses_; } // distinct experts copied per hot verify call
 
     // Debug (NEFON_EXPERT_SELFCHECK_LAYER=<L>): the loader keeps layer L's experts in host DRAM AND in
     // VRAM; this stages all 256 experts once and byte-compares the staging table with the VRAM copy.
@@ -115,6 +126,8 @@ private:
     uint64_t  experts_staged_ = 0;
     uint64_t  bytes_staged_   = 0;
     uint64_t  m1_calls_ = 0, m1_hot_hits_ = 0, m1_misses_ = 0;
+    uint64_t  verify_calls_ = 0, verify_hot_calls_ = 0, verify_fallbacks_ = 0, verify_misses_ = 0;
+    int32_t*  d_lut_ = nullptr;    // device LUT original expert id -> table row (256 ints), verify path
 };
 
 // Process-wide stager (set by HyperFoldEngine::init when --experts-on-host is active; the MoE

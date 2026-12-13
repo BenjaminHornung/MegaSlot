@@ -146,3 +146,37 @@ both sets), is bit-exact, and is still 3.4x slower than all-VRAM because the rou
 next real lever is not more hot rows (R=128 does not fit) but fewer bytes per miss (prefetch the next
 layer's misses during the current layer's compute is impossible for M=1 - the router depends on the
 previous layer; a 2-token verify with hot-aware staging is the realistic path) or accepting ~50 tok/s.
+
+## Stage C: does speculative decoding (MTP / DFly2) help in the 8 GB streaming mode? — measured 2026-12-13
+
+No DFlash drafter exists in the engine; the available drafters are the checkpoint's own MTP head (`--mtp`)
+and DFly2. To give them a fair chance the M>=2 verify path was made hot-aware (`ExpertStager::stage_decode_verify`:
+remaps the top-k ids AND the router worklist `items[].expert_id` through a 256-entry LUT to the per-layer hot
+table, copies the misses into the staging rows, falls back to the shared table when the batch has more
+distinct misses than staging rows). Staging rows raised 8 -> 12 (`DECODE_STAGE_SLOTS`): fallback rate of
+M=2 verify batches dropped from 22% to 1.7%.
+
+| mode (10 prompts x 400 tok, temp 0, 7.5 GiB arena) | decode | draft acceptance | notes |
+|---|---|---|---|
+| all-VRAM pure M=1 | 168 tok/s | - | reference |
+| all-VRAM + MTP `--draft-k 1` | 138-158 tok/s | **0.04-0.14** | the MTP head of this fine-tune is useless (same acc in VRAM) |
+| all-VRAM + DFly2 `--draft-k 1` | 162-181 tok/s | 0.44-0.57 | break-even with pure M=1 |
+| all-VRAM + DFly2 k=5 + ngram draft (earlier) | 150.6 @2.9K, 120 @68K | 0.60 | below pure M=1 |
+| 8 GB R=44 pure M=1 | 47.1 tok/s | - | reference at this R |
+| 8 GB R=44 + MTP k=1 (hot-aware verify, S=8) | 38.5 (-18%) | 0.06-0.24 | 39% fallbacks |
+| 8 GB R=44 + DFly2 k=1 (hot-aware verify, S=8) | 42.0 (-11%) | 0.30-0.59 | 22% fallbacks |
+| 8 GB R=42 + DFly2 k=1 (hot-aware verify, **S=12**) | 44.7 (~break-even vs ~46) | 0.38-0.62 | 1.7% fallbacks; 6.2 distinct misses / layer / verify step |
+
+Why it cannot win here: verifying M drafted tokens needs ~8M expert draws, and for an MoE the weight bytes
+scale with tokens, not steps - in streaming mode bytes = PCIe time. Measured overlap between the two
+tokens of a verify batch is only ~20-25% (6.2 distinct misses vs 7.7 expected independent at 50% hit
+rate), so a verify token costs ~0.8x an M=1 token (18 vs 21.7 ms); with acceptance ~0.5 the step yields
+1.5 tokens and the drafter + fixed costs eat the rest. Even a perfect drafter caps at ~+10-15%.
+
+Also noted: the adaptive spec controller decides on per-step latency, not tokens/s, so it under-uses verify
+when a verify step is slower than an M=1 step even though its tokens are cheaper; and for this
+Qwen4-35B-A3B checkpoint speculative decoding does not pay even in full VRAM (M=1 graph path 168 tok/s vs
+150 with DFly2 k=5) - the 3B-active-param M=1 step is already too cheap for the verify weight traffic.
+
+**Verdict Stage C: NO - neither MTP nor DFly2 speeds up the 8 GB mode (nor the all-VRAM mode for this
+checkpoint).** Keep `--no-dfyl2`/no MTP in the small-VRAM mode; spend the VRAM on hot rows instead.

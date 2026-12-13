@@ -3537,10 +3537,15 @@ void launch_moe_decode_verify(
     }
 
     // Host-resident experts: stream the (deduplicated) experts of all M tokens before the rotate step.
+    // With a per-layer hot table and few enough distinct misses, the ids/worklist are remapped to the
+    // hot table instead (small verify batches); otherwise fall back to the shared full table.
     MoEWeights staged_moe;
     const MoEWeights* mw = &moe;
     if (moe.experts_on_host()) {
-        staged_moe = expert_stager()->stage_from_ids(moe, topk_ids, max_slots, stream);
+        if (!(moe.hot_slots > 0 && expert_stager()->stage_decode_verify(moe, topk_ids, max_slots, items,
+                                                                      sizeof(MoEExpertWorkItem), num_items, stream, &staged_moe))) {
+            staged_moe = expert_stager()->stage_from_ids(moe, topk_ids, max_slots, stream);
+        }
         mw = &staged_moe;
     }
 

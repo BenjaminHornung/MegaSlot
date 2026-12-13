@@ -254,6 +254,10 @@ public:
     uint64_t expert_m1_calls() const { return expert_stager_.m1_calls(); }
     uint64_t expert_m1_hot_hits() const { return expert_stager_.m1_hot_hits(); }
     uint64_t expert_m1_misses() const { return expert_stager_.m1_misses(); }
+    uint64_t expert_verify_calls() const { return expert_stager_.verify_calls(); }
+    uint64_t expert_verify_hot_calls() const { return expert_stager_.verify_hot_calls(); }
+    uint64_t expert_verify_fallbacks() const { return expert_stager_.verify_fallbacks(); }
+    uint64_t expert_verify_misses() const { return expert_stager_.verify_misses(); }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
 
     // Greedy argmax on GPU from the last computed logits (zero 1MB D2H copy!)
