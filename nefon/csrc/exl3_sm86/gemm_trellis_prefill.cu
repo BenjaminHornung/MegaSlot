@@ -1,6 +1,7 @@
 #include "kernel_contract.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
+#include "expert_offload.cuh"
 
 #include <cublas_v2.h>
 #include <algorithm>
@@ -2380,17 +2381,24 @@ void launch_moe_prefill(
             HF_CUDA_CHECK(cudaMemsetAsync(expert_counts, 0, ModelConfig::NUM_EXPERTS * sizeof(int32_t), stream));
             moe_prefill_topk_hist_k_kernel<<<M_r, 256, 0, stream>>>(
                 r_logits, topk_ids, topk_weights, expert_counts, M_r, K_eff, topp);
+            // Host-resident experts: stream every expert this chunk routes to before the gather step.
+            MoEWeights staged_moe_k;
+            const MoEWeights* mw_k = &moe;
+            if (moe.experts_on_host()) {
+                staged_moe_k = expert_stager()->stage_from_counts(moe, expert_counts, stream);
+                mw_k = &staged_moe_k;
+            }
             moe_prefill_build_tasks_kernel<<<1, 256, 0, stream>>>(
                 expert_counts, expert_offsets, expert_cursors, tasks, num_tasks);
             moe_prefill_scatter_pairs_k_kernel<<<(total_pairs_k + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, expert_offsets, expert_cursors, sorted_tok, sorted_pair, sorted_w, total_pairs_k, K_eff);
             moe_prefill_gather_rotate_kernel<<<dim3(max_tasks_k, 2), 256, 0, stream>>>(
-                x_r, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
+                x_r, tasks, num_tasks, sorted_tok, mw_k->gate_suh, mw_k->up_suh, x_gate_rot, x_up_rot);
             moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks_k), 256, 0, stream>>>(
                 tasks, num_tasks, x_gate_rot, x_up_rot,
-                moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
+                mw_k->gate_trellis, mw_k->up_trellis, mw_k->gate_svh, mw_k->up_svh, mw_k->down_suh, h_down_rot);
             moe_prefill_grouped_down_store_kernel<<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks_k), 256, 0, stream>>>(
-                tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
+                tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, mw_k->down_trellis, mw_k->down_svh, pair_out_f16);
         }
 
         void* lin_scratch = sb.alloc(32ULL << 20);
@@ -2460,26 +2468,34 @@ void launch_moe_prefill(
     moe_prefill_scatter_pairs_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, expert_offsets, expert_cursors, sorted_tok, sorted_pair, sorted_w, total_pairs);
 
+    // Host-resident experts: stream every expert this chunk routes to before the gather step.
+    MoEWeights staged_moe;
+    const MoEWeights* mw = &moe;
+    if (moe.experts_on_host()) {
+        staged_moe = expert_stager()->stage_from_counts(moe, expert_counts, stream);
+        mw = &staged_moe;
+    }
+
     // 3. Gather & WHT-128 rotate routed inputs -> Grouped 4-bpw Gate+Up+SiLU+DownRot -> Deterministic Down Store
     if (moe_fused_gather) {
         moe_prefill_gather_rotate_fused_kernel<<<max_tasks, 256, 0, stream>>>(
-            x, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
+            x, tasks, num_tasks, sorted_tok, mw->gate_suh, mw->up_suh, x_gate_rot, x_up_rot);
     } else {
         moe_prefill_gather_rotate_kernel<<<dim3(max_tasks, 2), 256, 0, stream>>>(
-            x, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
+            x, tasks, num_tasks, sorted_tok, mw->gate_suh, mw->up_suh, x_gate_rot, x_up_rot);
     }
     if (moe_tile_m == 64) {
         moe_prefill_grouped_gate_up_swiglu_t_kernel<64><<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, x_gate_rot, x_up_rot,
-            moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
+            mw->gate_trellis, mw->up_trellis, mw->gate_svh, mw->up_svh, mw->down_suh, h_down_rot);
         moe_prefill_grouped_down_store_t_kernel<64><<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
-            tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
+            tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, mw->down_trellis, mw->down_svh, pair_out_f16);
     } else {
         moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, x_gate_rot, x_up_rot,
-            moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
+            mw->gate_trellis, mw->up_trellis, mw->gate_svh, mw->up_svh, mw->down_suh, h_down_rot);
         moe_prefill_grouped_down_store_kernel<<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
-            tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
+            tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, mw->down_trellis, mw->down_svh, pair_out_f16);
     }
 
     // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)

@@ -629,6 +629,9 @@ void OpenAiHttpServer::run() {
                 return (dsa && std::atoi(dsa) != 0) ? 2.25 : 0.0;
             }()},
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
+            {"experts_on_host_layers", engine_.experts_on_host_layers()},
+            {"expert_stage_calls", engine_.expert_stage_calls()},
+            {"expert_gib_staged", std::round(engine_.expert_bytes_staged() / 10737418.24) / 100.0},
             {"total_context_capacity", engine_.total_context_capacity()},
             {"default_max_tokens", cfg_.default_max_tokens},
             {"prefix_ring_enabled", engine_.prefix_ring().enabled()},

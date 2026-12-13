@@ -87,6 +87,20 @@ struct MoEWeights {
     const half* down_svh = nullptr;           // [256, 2048]
 
     static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16
+
+    // --- Optional host-DRAM residency of the routed experts (small-VRAM mode, see ExpertStager) ---
+    // When `host_experts` is set, the 9 device pointers above are null and the experts live in ONE
+    // pinned host block laid out exactly like the device arrays, so a layer call streams just the
+    // experts it needs into a VRAM staging table that keeps the ORIGINAL expert ids:
+    //   [gate_trellis E*TR | up_trellis E*TR | down_trellis E*TR |
+    //    gate_suh E*H | gate_svh E*I | up_suh E*H | up_svh E*I | down_suh E*I | down_svh E*H]  (half)
+    static constexpr size_t EXPERT_TR_BYTES   = EXPERT_TRELLIS_U16_STRIDE * sizeof(uint16_t);            // 512 KiB
+    static constexpr size_t HOST_TRELLIS_BYTES = static_cast<size_t>(ModelConfig::NUM_EXPERTS) * EXPERT_TR_BYTES; // 128 MiB per matrix kind
+    static constexpr size_t HOST_SC_PER_EXPERT  = 2 * (3 * ModelConfig::HIDDEN_SIZE + 3 * ModelConfig::MOE_INTERMEDIATE); // 15,360 B
+    static constexpr size_t HOST_SCALE_BYTES   = static_cast<size_t>(ModelConfig::NUM_EXPERTS) * HOST_SC_PER_EXPERT;    // 3.75 MiB
+    static constexpr size_t HOST_TOTAL_BYTES   = 3 * HOST_TRELLIS_BYTES + HOST_SCALE_BYTES;                            // 387.75 MiB
+    const uint8_t* host_experts = nullptr;
+    bool experts_on_host() const { return host_experts != nullptr; }
 };
 
 struct LayerWeights {
@@ -118,11 +132,14 @@ struct Qwen4ModelWeights {
     size_t total_gpu_weight_bytes = 0;
 
     // Load entire text-only backbone into `arena` + Engram/Embed into `host_dma` (zero repacking).
+    // `experts_on_host_layers` > 0 keeps the routed experts of the LAST N backbone layers in pinned
+    // host DRAM (`MoEWeights::host_experts`) instead of the GPU arena (small-VRAM mode).
     void load(const std::string& model_dir,
               StaticGpuArena& arena,
               HostHugePageDma& host_dma,
               bool load_mtp = false,
-              cudaStream_t stream = nullptr);
+              cudaStream_t stream = nullptr,
+              int experts_on_host_layers = 0);
 };
 
 } // namespace hf

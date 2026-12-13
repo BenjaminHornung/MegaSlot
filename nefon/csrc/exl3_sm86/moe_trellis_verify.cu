@@ -1,6 +1,7 @@
 #include "kernel_contract.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
+#include "expert_offload.cuh"
 
 #include <algorithm>
 #include <stdexcept>
@@ -3393,7 +3394,9 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_fork,
     cudaEvent_t ev_join
 ) {
-    if (M == 1 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr && !prefer_single_stream_moe_hip()) {
+    // Host-resident experts need a host read-back of the top-k ids (not capturable / not dual-stream).
+    if (M == 1 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr && !prefer_single_stream_moe_hip() &&
+        !moe.experts_on_host()) {
         // DUAL-STREAM M=1 MoE: 6-bpw Shared Expert overlaps 100% on stream_aux while stream_compute runs PURE 4-bpw Routed!
         ScratchBumpAllocator sb(scratch, 64ULL << 20);
         auto* router_partials = sb.alloc_typed<float>(2 * 257);
@@ -3455,22 +3458,29 @@ void launch_moe_decode_verify(
             x, moe.router_gate, moe.shared_expert_gate, router_partials);
         moe_softmax_top8_m1_warp_kernel<<<1, 32, 0, stream>>>(
             router_partials, topk_ids, topk_weights, shared_scale);
+        // Host-resident experts: stream the 8 picked experts DRAM -> VRAM staging before any expert read.
+        MoEWeights staged_moe;
+        const MoEWeights* mw = &moe;
+        if (moe.experts_on_host()) {
+            staged_moe = expert_stager()->stage_from_ids(moe, topk_ids, 8, stream);
+            mw = &staged_moe;
+        }
         moe_rotate_all_m1_kernel<<<dim3(4, 18), 128, 0, stream>>>(
-            x, topk_ids, moe.gate_suh, moe.up_suh, moe.shared_gate.suh, moe.shared_up.suh, xrot_all);
+            x, topk_ids, mw->gate_suh, mw->up_suh, moe.shared_gate.suh, moe.shared_up.suh, xrot_all);
         moe_gate_up_m1_shared_first_kernel<<<dim3(8, 4, 18), 128, 0, stream>>>(
             topk_ids, xrot_all,
-            moe.gate_trellis, moe.up_trellis, moe.shared_gate.trellis, moe.shared_up.trellis,
+            mw->gate_trellis, mw->up_trellis, moe.shared_gate.trellis, moe.shared_up.trellis,
             partials_all);
         moe_reduce_swiglu_m1_36cta_kernel<<<dim3(4, 9), 32, 0, stream>>>(
             topk_ids, partials_all,
-            moe.gate_svh, moe.up_svh, moe.down_suh,
+            mw->gate_svh, mw->up_svh, mw->down_suh,
             moe.shared_gate.svh, moe.shared_up.svh, moe.shared_down.suh,
             interm_all);
         moe_down_m1_zero_smem_splitk_kernel<<<dim3(32, 2, 9), 128, 0, stream>>>(
-            interm_all, topk_ids, moe.down_trellis, moe.shared_down.trellis, down_partials);
+            interm_all, topk_ids, mw->down_trellis, moe.shared_down.trellis, down_partials);
         moe_down_m1_reduce_wht_sum_kernel<<<ModelConfig::HIDDEN_SIZE / 128, 288, 0, stream>>>(
             down_partials, topk_ids, topk_weights, shared_scale,
-            moe.down_svh, moe.shared_down.svh, out_f32);
+            mw->down_svh, moe.shared_down.svh, out_f32);
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
@@ -3524,35 +3534,43 @@ void launch_moe_decode_verify(
         default: dispatch_router_worklist.template operator()<8>(); break;
     }
 
+    // Host-resident experts: stream the (deduplicated) experts of all M tokens before the rotate step.
+    MoEWeights staged_moe;
+    const MoEWeights* mw = &moe;
+    if (moe.experts_on_host()) {
+        staged_moe = expert_stager()->stage_from_ids(moe, topk_ids, max_slots, stream);
+        mw = &staged_moe;
+    }
+
     moe_rotate_routed_verify_kernel<<<dim3(4, max_slots * 2), 128, 0, stream>>>(
-        x, topk_ids, moe.gate_suh, moe.up_suh, xrot_routed, max_slots);
+        x, topk_ids, mw->gate_suh, mw->up_suh, xrot_routed, max_slots);
 
     if (M >= 3) {
         // M>=3 has ~18..40 active experts -> K_GRID_GU=2 (100% SM saturation, 2x smaller partials) & K_GRID_DN=1!
         moe_gate_up_verify_routed_4bit_kernel<2><<<dim3(8, 2, max_slots * 2), 128, 0, stream>>>(
-            items, num_items, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed, max_slots);
+            items, num_items, xrot_routed, mw->gate_trellis, mw->up_trellis, partials_routed, max_slots);
         moe_reduce_swiglu_verify_routed_kernel<2><<<dim3(4, max_slots), 32, 0, stream>>>(
-            topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed, max_slots);
+            topk_ids, partials_routed, mw->gate_svh, mw->up_svh, mw->down_suh, interm_routed, max_slots);
         moe_down_verify_routed_4bit_splitk_kernel<1><<<dim3(32, 1, max_slots), 128, 0, stream>>>(
-            interm_routed, items, num_items, moe.down_trellis, down_partials);
+            interm_routed, items, num_items, mw->down_trellis, down_partials);
         if (has_aux) {
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
         }
         moe_down_verify_routed_plus_shared_sum_kernel<1><<<dim3(ModelConfig::HIDDEN_SIZE / 128, M), 256, 0, stream>>>(
-            down_partials, shared_out_f32, topk_ids, topk_weights, shared_scale, moe.down_svh, out_f32);
+            down_partials, shared_out_f32, topk_ids, topk_weights, shared_scale, mw->down_svh, out_f32);
     } else {
         // M==2 has ~12..16 active experts -> keep K_GRID_GU=4 & K_GRID_DN=2 for high SM occupancy!
         moe_gate_up_verify_routed_4bit_kernel<4><<<dim3(8, 4, max_slots * 2), 128, 0, stream>>>(
-            items, num_items, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed, max_slots);
+            items, num_items, xrot_routed, mw->gate_trellis, mw->up_trellis, partials_routed, max_slots);
         moe_reduce_swiglu_verify_routed_kernel<4><<<dim3(4, max_slots), 32, 0, stream>>>(
-            topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed, max_slots);
+            topk_ids, partials_routed, mw->gate_svh, mw->up_svh, mw->down_suh, interm_routed, max_slots);
         moe_down_verify_routed_4bit_splitk_kernel<2><<<dim3(32, 2, max_slots), 128, 0, stream>>>(
-            interm_routed, items, num_items, moe.down_trellis, down_partials);
+            interm_routed, items, num_items, mw->down_trellis, down_partials);
         if (has_aux) {
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
         }
         moe_down_verify_routed_plus_shared_sum_kernel<2><<<dim3(ModelConfig::HIDDEN_SIZE / 128, M), 256, 0, stream>>>(
-            down_partials, shared_out_f32, topk_ids, topk_weights, shared_scale, moe.down_svh, out_f32);
+            down_partials, shared_out_f32, topk_ids, topk_weights, shared_scale, mw->down_svh, out_f32);
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());

@@ -1167,7 +1167,19 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         host_dma_.embed_table_ptr(), 0));
 
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
-    weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_);
+    weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_, cfg_.experts_on_host_layers);
+    if (cfg_.experts_on_host_layers > 0) {
+        // Small-VRAM mode: routed experts of the last N layers live in pinned host DRAM; every MoE call
+        // streams the experts it needs into one shared VRAM staging table (data-dependent host sync =>
+        // static CUDA graphs for M=1 / speculative verify must stay off).
+        expert_stager_.init(arena_);
+        expert_stager() = &expert_stager_;
+        use_m1_cuda_graph_ = false;
+        if (const char* sc = std::getenv("NEFON_EXPERT_SELFCHECK_LAYER")) {
+            const int l = std::atoi(sc);
+            if (l >= 0 && l < ModelConfig::NUM_LAYERS) expert_stager_.selfcheck(weights_.layers[l].moe, l, stream_compute_);
+        }
+    }
 
     // 3b. Load Milestone 3 DFly2 Cross-QSA Drafter (~130.5 MiB <= 148 MiB, 0 B separate KV!)
     if (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) {
@@ -1516,6 +1528,8 @@ void HyperFoldEngine::release() {
     if (stream_aux_) { cudaStreamDestroy(stream_aux_); stream_aux_ = nullptr; }
     if (stream_compute_) { cudaStreamDestroy(stream_compute_); stream_compute_ = nullptr; }
     tier2_kv_.destroy();
+    expert_stager() = nullptr;
+    expert_stager_.release();
     prefix_ring_.spill_all_live_to_disk();
     prefix_ring_.flush_disk_spill();
     gdn_ckpt_buckets_.clear();

@@ -141,6 +141,12 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--t2-idx-fp16") { opt.ecfg.t2_idx_int8 = false; opt.ecfg.t2_idx_explicit = true; }
         else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
         else if (a == "--min-vram") opt.ecfg.min_vram = true;
+        else if (a == "--experts-on-host") {
+            const int n = std::stoi(next());
+            if (n < 0 || n > ModelConfig::NUM_LAYERS)
+                throw std::invalid_argument("--experts-on-host must be in [0, " + std::to_string(ModelConfig::NUM_LAYERS) + "]");
+            opt.ecfg.experts_on_host_layers = n;
+        }
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
@@ -294,6 +300,7 @@ inline void print_serve_usage() {
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
+                "[--experts-on-host <N layers>] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "

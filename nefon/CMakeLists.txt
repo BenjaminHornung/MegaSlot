@@ -55,6 +55,7 @@ set(NEFON_GPU_SOURCES
     csrc/runtime/arena_allocator.cu
     csrc/runtime/host_hugepage_dma.cu
     csrc/runtime/model_weights.cu
+    csrc/runtime/expert_offload.cu
     csrc/runtime/prefix_ring_cache.cu
     csrc/runtime/engine.cu
     csrc/exl3_sm86/moe_trellis_verify.cu

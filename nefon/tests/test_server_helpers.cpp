@@ -815,6 +815,19 @@ void test_min_vram_opt_in_cli() {
         check(opt.ecfg.prefix_spill_dir == "/tmp/ssd" && opt.ecfg.prefix_spill_gib == 32 && opt.unknown_flags.empty(),
               "CLI --ssd-kv-dir/--ssd-kv-gib alias --prefix-spill-dir/--prefix-spill-gib");
     }
+
+    // 5. --experts-on-host <N>: routed experts of the last N layers in host DRAM (strictly opt-in, 0..40)
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--vram-arena-mib", "7400", "--experts-on-host", "34"};
+        auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(opt.ecfg.experts_on_host_layers == 34 && opt.ecfg.vram_arena_mib == 7400 && !opt.ecfg.min_vram &&
+                  opt.unknown_flags.empty(),
+              "CLI --experts-on-host parsed (last 34 layers streamed from DRAM, min-vram untouched)");
+        bool bad = false;
+        try { const char* argv2[] = {"nefon-serve", "--experts-on-host", "41"}; (void)parse_serve_cli(3, argv2); }
+        catch (const std::invalid_argument&) { bad = true; }
+        check(bad, "CLI --experts-on-host 41 (> NUM_LAYERS) throws invalid_argument");
+    }
 }
 
 } // namespace

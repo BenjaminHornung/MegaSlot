@@ -1,8 +1,10 @@
 #include "model_weights.cuh"
 
 #include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <vector>
 
 namespace hf {
@@ -113,7 +115,8 @@ GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, Static
 }
 
 void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
-                    const std::string& prefix, MoEWeights& moe, cudaStream_t stream) {
+                    const std::string& prefix, MoEWeights& moe, cudaStream_t stream, bool experts_on_host,
+                    bool also_vram_copy = false) {
     moe.router_gate = load_f16(loader, arena, prefix + ".gate.weight", 0.0f, stream);
     moe.shared_expert_gate = load_f16(loader, arena, prefix + ".shared_expert_gate.weight", 0.0f, stream);
     moe.shared_gate = load_exl3_linear(loader, arena, prefix + ".shared_expert.gate_proj",
@@ -127,6 +130,29 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     constexpr size_t TS = MoEWeights::EXPERT_TRELLIS_U16_STRIDE; // 262,144 u16 = 512 KiB
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512
+
+    if (experts_on_host) {
+        // Small-VRAM mode: the 256 routed experts stay in ONE pinned host-DRAM block (ExpertStager
+        // streams the experts a layer call needs into VRAM). Layout == MoEWeights::host_experts.
+        uint8_t* hblk = nullptr;
+        HF_CUDA_CHECK(cudaHostAlloc(&hblk, MoEWeights::HOST_TOTAL_BYTES, cudaHostAllocDefault));
+        const size_t T = MoEWeights::HOST_TRELLIS_BYTES;
+        uint8_t* s = hblk + 3 * T; // scale arrays
+        auto load_family = [&](const char* proj, size_t tr_off, size_t sc_off, size_t s1_dim, size_t s2_dim) {
+            for (int e = 0; e < E; ++e) {
+                const std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
+                loader.copy_to_host(ep + ".trellis", hblk + tr_off + static_cast<size_t>(e) * TS * 2, TS * 2);
+                loader.copy_to_host(ep + ".suh", s + sc_off + static_cast<size_t>(e) * s1_dim * 2, s1_dim * 2);
+                loader.copy_to_host(ep + ".svh", s + sc_off + static_cast<size_t>(E) * s1_dim * 2 + static_cast<size_t>(e) * s2_dim * 2, s2_dim * 2);
+            }
+        };
+        // gate: suh[E*H] svh[E*I] | up: suh[E*H] svh[E*I] | down: suh[E*I] svh[E*H]
+        load_family("gate_proj", 0 * T, 0, H, I);
+        load_family("up_proj",   1 * T, E * (H + I) * 2, H, I);
+        load_family("down_proj", 2 * T, E * (2 * H + 2 * I) * 2, I, H);
+        moe.host_experts = hblk;
+        if (!also_vram_copy) return; // debug self-check falls through and loads the VRAM copy too
+    }
 
     uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.gate.trellis");
     half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
@@ -202,7 +228,13 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
                              StaticGpuArena& arena,
                              HostHugePageDma& host_dma,
                              bool load_mtp,
-                             cudaStream_t stream) {
+                             cudaStream_t stream,
+                             int experts_on_host_layers) {
+    experts_on_host_layers = std::max(0, std::min(experts_on_host_layers, ModelConfig::NUM_LAYERS));
+    const int first_host_layer = ModelConfig::NUM_LAYERS - experts_on_host_layers;
+    const char* sc_env = std::getenv("NEFON_EXPERT_SELFCHECK_LAYER");
+    const int selfcheck_layer = sc_env ? std::atoi(sc_env) : -1;
+    size_t host_expert_bytes = 0;
     auto t0 = std::chrono::steady_clock::now();
     SafetensorsLoader loader;
     loader.open_directory(model_dir);
@@ -259,7 +291,9 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         } else {
             load_gdn_block(loader, arena, lp + ".linear_attn", lw.gdn, stream);
         }
-        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream);
+        const bool host_layer = (l >= first_host_layer);
+        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream, host_layer, /*also_vram_copy=*/(l == selfcheck_layer));
+        if (host_layer) host_expert_bytes += MoEWeights::HOST_TOTAL_BYTES;
     }
 
     // 4. Final combine-less hyper_connection_mixer + 6-bpw lm_head
@@ -278,7 +312,7 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         mtp.layer0.attn_hc = load_gated_residual(loader, arena, "mtp.layers.0.attn_hyper_connection", true, stream);
         mtp.layer0.mlp_hc  = load_gated_residual(loader, arena, "mtp.layers.0.mlp_hyper_connection", true, stream);
         load_qsa_block(loader, arena, "mtp.layers.0.self_attn", mtp.layer0.qsa, stream);
-        load_moe_block(loader, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream);
+        load_moe_block(loader, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream, /*experts_on_host=*/false);
         mtp.final_mixer = load_gated_residual(loader, arena, "mtp.hyper_connection_mixer", false, stream);
         mtp.loaded = true;
     }
@@ -289,6 +323,13 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
                  "[Weights] Loaded Qwen4-35B-A3B (mtp=%s) into static GPU arena: %.2f MiB in %.2fs\n",
                  mtp.loaded ? "ON" : "OFF",
                  double(total_gpu_weight_bytes) / (1024.0 * 1024.0), secs);
+    if (host_expert_bytes > 0) {
+        std::fprintf(stderr, "[Weights] Routed experts of layers %d..%d kept in pinned host DRAM: %.2f GiB (%zu x %.2f MiB)\n",
+                     first_host_layer, ModelConfig::NUM_LAYERS - 1,
+                     double(host_expert_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     static_cast<size_t>(experts_on_host_layers),
+                     double(MoEWeights::HOST_TOTAL_BYTES) / (1024.0 * 1024.0));
+    }
 }
 
 } // namespace hf

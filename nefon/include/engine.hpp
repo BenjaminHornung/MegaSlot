@@ -14,6 +14,7 @@
 #include "model_weights.cuh"
 #include "kernel_contract.cuh"
 #include "prefix_ring_cache.cuh"
+#include "expert_offload.cuh"
 #include "sampler_248k.cuh"
 #include "dfly2_drafter.cuh"
 #include "photon_adapter.cuh"
@@ -246,6 +247,9 @@ public:
     size_t vram_photon_mib() const { return photon_.total_vram_bytes >> 20; }
     const PrefixRingCache& prefix_ring() const { return prefix_ring_; }
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
+    int experts_on_host_layers() const { return cfg_.experts_on_host_layers; }
+    uint64_t expert_stage_calls() const { return expert_stager_.stage_calls(); }
+    uint64_t expert_bytes_staged() const { return expert_stager_.bytes_staged(); }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
 
     // Greedy argmax on GPU from the last computed logits (zero 1MB D2H copy!)
@@ -290,6 +294,7 @@ private:
     DFly2Weights dfly2_;
     PhotonAdapterWeights photon_;
     Tier2ColdKvPool tier2_kv_;
+    ExpertStager expert_stager_;          // active only with --experts-on-host (routed experts in host DRAM)
     const __nv_bfloat16* d_embed_mapped_ = nullptr; // zero-copy GPU pointer to 2MB HugePage embed_tokens
 
     cudaStream_t stream_compute_ = nullptr;
