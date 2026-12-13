@@ -412,7 +412,7 @@ inline HttpFetchResult http_get_url(const std::string& url, size_t max_bytes = (
 }
 
 // Mount POST /api/tools/web_fetch and POST /api/tools/web_search on the given server.
-inline void register_web_tool_routes(httplib::Server& svr) {
+inline void register_web_tool_routes(httplib::Server& svr, bool web_search_enabled = true) {
     svr.Post("/api/tools/web_fetch", [](const httplib::Request& req, httplib::Response& res) {
         nlohmann::json body;
         try {
@@ -459,7 +459,15 @@ inline void register_web_tool_routes(httplib::Server& svr) {
         }).dump(), "application/json");
     });
 
-    svr.Post("/api/tools/web_search", [](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/tools/web_search", [web_search_enabled](const httplib::Request& req, httplib::Response& res) {
+        if (!web_search_enabled) {
+            res.status = 403;
+            res.set_content(nlohmann::json({
+                {"ok", false},
+                {"error", "web_search is disabled by server configuration (--no-web-search)"}
+            }).dump(), "application/json");
+            return;
+        }
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body);

@@ -498,6 +498,7 @@ let historyMsgs = [];
 let abortCtrl = null;
 let modelId = '';
 let toolsEnabled = true;
+let webSearchEnabled = true;
 const decSeries = [];
 const MAX_POINTS = 60;
 
@@ -786,6 +787,7 @@ async function pollStats(){
     if(!res.ok) throw new Error('HTTP ' + res.status);
     const d = await res.json();
     modelId = d.model_id || '';
+    if(typeof d.web_search_enabled === 'boolean') webSearchEnabled = d.web_search_enabled;
     document.getElementById('b-model').textContent = modelId || 'model';
     document.getElementById('b-engine').textContent = (d.engine || 'nefon') + ' · ' + (d.backend || 'gpu');
     document.getElementById('b-kv').textContent = 'KV: ' + (d.kv_cache || 'int8');
@@ -931,7 +933,11 @@ async function sendMessage(){
         top_p: parseFloat(document.getElementById('opt-topp').value) || 0.95,
         max_tokens: parseInt(document.getElementById('opt-max').value, 10) || 4096
       };
-      if(toolsEnabled) body.tools = BUILTIN_TOOLS;
+      if(toolsEnabled){
+        body.tools = webSearchEnabled
+          ? BUILTIN_TOOLS
+          : BUILTIN_TOOLS.filter(t => t.function.name !== 'web_search');
+      }
       const effort = document.getElementById('opt-effort').value;
       if(effort) body.reasoning_effort = effort;
       const tb = parseInt(document.getElementById('opt-think').value, 10);

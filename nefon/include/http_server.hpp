@@ -44,6 +44,7 @@ struct ServerConfig {
     // request sends no explicit budget. Off by default for the same reason as think_budget.
     bool think_budget_from_effort = false;
     int photon_threshold = 8192;
+    bool web_search_enabled = true;        // --web-search / --no-web-search: toggle Web UI /api/tools/web_search
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).

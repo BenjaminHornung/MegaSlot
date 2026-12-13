@@ -266,6 +266,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
         else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
+        else if (a == "--web-search") opt.scfg.web_search_enabled = true;
+        else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
         else if (a == "--kv-cache") {
             std::string v = next();
@@ -306,6 +308,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
+                "       Web UI tools: [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"

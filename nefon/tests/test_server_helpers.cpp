@@ -858,6 +858,21 @@ void test_web_ui_telemetry() {
           ddg[0]["url"] == "https://example.org/page" &&
           ddg[0]["snippet"] == "A \"clean\" summary snippet.",
           "web_tools parses DuckDuckGo result title, unwrapped URL, and snippet");
+
+    // CLI --web-search / --no-web-search flags
+    {
+        const char* argv_def[] = {"nefon-serve", "--model", "/tmp/m"};
+        check(parse_serve_cli(3, argv_def).scfg.web_search_enabled == true,
+              "CLI web_search_enabled defaults to true");
+        const char* argv_off[] = {"nefon-serve", "--model", "/tmp/m", "--no-web-search"};
+        auto opt_off = parse_serve_cli(4, argv_off);
+        check(opt_off.scfg.web_search_enabled == false && opt_off.unknown_flags.empty(),
+              "CLI --no-web-search disables web_search");
+        const char* argv_on[] = {"nefon-serve", "--model", "/tmp/m", "--no-web-search", "--web-search"};
+        auto opt_on = parse_serve_cli(5, argv_on);
+        check(opt_on.scfg.web_search_enabled == true && opt_on.unknown_flags.empty(),
+              "CLI --web-search re-enables web_search");
+    }
 }
 
 } // namespace

@@ -586,7 +586,7 @@ void OpenAiHttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(svr);
+    web_tools::register_web_tool_routes(svr, cfg_.web_search_enabled);
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         size_t free_b = 0, tot_b = 0;
@@ -608,6 +608,7 @@ void OpenAiHttpServer::run() {
             {"kv_cache", engine_.kv_cache_mode_name()},
             {"drafter", drafter},
             {"photon_enabled", engine_.has_photon()},
+            {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", busy_.load()},
             {"uptime_s", telemetry_.uptime_seconds()},
             {"vram", {
