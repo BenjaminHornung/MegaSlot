@@ -3,18 +3,18 @@
 #
 # Usage:
 #   tests/run_photon_tests.sh [URL] [MODEL_DIR]
-#     URL        running nefon-serve for the Python tests (default http://127.0.0.1:8082)
-#     MODEL_DIR  model dir for the model-backed C++ tests
-#                (default /home/hermes/models/nefon/qwen4-35b-a3b-exl3)
+#     URL        running nefon-serve for the Python tests (default http://127.0.0.1:8902)
+#     MODEL_DIR  optional model dir for the model-backed C++ tests
+#                (default $NEFON_TEST_MODEL_DIR, skipped if unset/missing)
 #
 # Outputs land in $NEFON_TEST_OUT (default /tmp/nefon_photon_tests).
 # Exit code: 0 = all passed, 1 = at least one failure.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUILD="$ROOT/build"
-URL="${1:-http://127.0.0.1:8082}"
-MODEL_DIR="${2:-/home/hermes/models/nefon/qwen4-35b-a3b-exl3}"
+BUILD="${NEFON_BUILD_DIR:-$ROOT/build}"
+URL="${1:-http://127.0.0.1:8902}"
+MODEL_DIR="${2:-${NEFON_TEST_MODEL_DIR:-}}"
 OUT="${NEFON_TEST_OUT:-/tmp/nefon_photon_tests}"
 mkdir -p "$OUT"
 fail=0
@@ -22,14 +22,14 @@ fail=0
 run_cpp() {
   local name="$1"; shift
   if [ -x "$BUILD/$name" ]; then
-    printf '%-28s ' "$name"
+    printf "%-28s " "$name"
     if "$BUILD/$name" "$@" >"$OUT/$name.log" 2>&1; then
       echo "PASS"
     else
       echo "FAIL (see $OUT/$name.log)"; fail=1
     fi
   else
-    printf '%-28s ' "$name"; echo "SKIP (not built)"
+    printf "%-28s " "$name"; echo "SKIP (not built)"
   fi
 }
 
@@ -42,13 +42,19 @@ fi
 
 echo "==== C++ unit tests ===="
 run_cpp test_photon_prefix_layout
+run_cpp test_prefix_disk_spill
+run_cpp test_think_budget
 
 if [ "$server_running" -eq 1 ]; then
   echo "note: server is active on $URL holding GPU VRAM; skipping standalone GPU CUDA tests."
   echo "      (to run test_prefix_ring_cache / test_photon_prefix_capture, stop the server first)"
 else
   run_cpp test_prefix_ring_cache
-  run_cpp test_photon_prefix_capture "$MODEL_DIR"
+  if [ -n "$MODEL_DIR" ] && [ -d "$MODEL_DIR" ]; then
+    run_cpp test_photon_prefix_capture "$MODEL_DIR"
+  else
+    printf "%-28s SKIP (MODEL_DIR not set)\n" "test_photon_prefix_capture"
+  fi
 fi
 
 echo
