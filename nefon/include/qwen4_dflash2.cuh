@@ -122,11 +122,19 @@ public:
         float top_p = 1.0f,
         int top_k = 0);
 
+    // Copy one captured tap token slot `src_slot` -> `dst_slot` (for 2-branch tree verify Branch B win).
+    void copy_tap_slot(int src_slot, int dst_slot, cudaStream_t stream);
+
     // Device buffers populated by select_candidates() for exact stochastic Leviathan verification:
     //   draft_cand_ids():   [draft_k, SEL_TOP_K] int32 candidate vocab IDs
     //   draft_cand_probs(): [draft_k, SEL_TOP_K] float32 normalized q(c | prev) probabilities (when T > 0)
     const int32_t* draft_cand_ids()   const { return d_cand_ids_; }
     const float*   draft_cand_probs() const { return d_cand_vals_; }
+
+    // Slot-0 candidate stats from last select_candidates() for 2-branch tree verification:
+    int64_t last_slot0_alt_tok() const { return last_slot0_alt_tok_; }
+    float   last_slot0_p1()      const { return last_slot0_p1_; }
+    float   last_slot0_p2()      const { return last_slot0_p2_; }
 
 private:
     enum class WeightPrec { Q4 = 0, Q8 = 1, BF16 = 2 };
@@ -166,6 +174,9 @@ private:
     int64_t h_block_ids_[BLOCK_SIZE] = {};
     int32_t h_block_meta_[3] = {};
     float   h_q_probs_[MAX_DRAFT][SEL_TOP_K] = {};
+    int64_t last_slot0_alt_tok_ = -1;
+    float   last_slot0_p1_ = 1.0f;
+    float   last_slot0_p2_ = 0.0f;
     int mask_token_id_ = MASK_TOKEN_ID;
     int tap_layers_[NUM_TAPS] = {19, 23, 27, 31, 35};
     float rope_theta_ = 10000000.0f;

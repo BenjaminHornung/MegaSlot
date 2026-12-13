@@ -970,6 +970,19 @@ void Qwen4DFlash2::capture_tap(
         d_streams, pend_y, pend_post, d_taps_, tap_slot, NUM_TAPS, H);
 }
 
+void Qwen4DFlash2::copy_tap_slot(int src_slot, int dst_slot, cudaStream_t stream) {
+    if (!loaded_ || src_slot == dst_slot || src_slot < 0 || dst_slot < 0 ||
+        src_slot >= max_tap_chunk_ || dst_slot >= max_tap_chunk_) {
+        return;
+    }
+    const size_t stride = size_t(NUM_TAPS) * H;
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_taps_ + size_t(dst_slot) * stride,
+        d_taps_ + size_t(src_slot) * stride,
+        stride * sizeof(__nv_bfloat16),
+        cudaMemcpyDeviceToDevice, stream));
+}
+
 void Qwen4DFlash2::ingest_taps(
     int start_pos,
     int M,
@@ -1188,6 +1201,9 @@ int Qwen4DFlash2::select_candidates(
     int64_t prev_tok = anchor_token;
     float cum_conf = 1.0f;
     int actual_k = 0;
+    last_slot0_alt_tok_ = -1;
+    last_slot0_p1_ = 1.0f;
+    last_slot0_p2_ = 0.0f;
     for (int e = 0; e < draft_k; ++e) {
         float pred_mul[SEL_RANK];
         const bool valid_prev = (h_pred_codebook_ && prev_tok >= 0 && prev_tok < codebook_vocab_);
@@ -1264,12 +1280,40 @@ int Qwen4DFlash2::select_candidates(
                 if (r <= cum) break;
             }
             p_chosen = probs[chosen];
+            if (e == 0) {
+                last_slot0_p1_ = probs[chosen];
+                float best_alt_p = -1.0f;
+                int alt_c = -1;
+                for (int c = 0; c < SEL_TOP_K; ++c) {
+                    if (c != chosen && probs[c] > best_alt_p) {
+                        best_alt_p = probs[c];
+                        alt_c = c;
+                    }
+                }
+                if (alt_c >= 0 && best_alt_p > 0.0f) {
+                    last_slot0_alt_tok_ = int64_t(h_cids[0][alt_c]);
+                    last_slot0_p2_ = best_alt_p;
+                }
+            }
         } else {
             float ssum = 0.0f;
+            int second_c = -1;
+            float second_sc = -FLT_MAX;
             for (int c = 0; c < SEL_TOP_K; ++c) {
                 ssum += std::exp(scores[c] - max_sc);
+                if (c != chosen && scores[c] > second_sc) {
+                    second_sc = scores[c];
+                    second_c = c;
+                }
             }
             p_chosen = (ssum > 0.0f) ? (1.0f / ssum) : 1.0f;
+            if (e == 0) {
+                last_slot0_p1_ = p_chosen;
+                if (second_c >= 0 && ssum > 0.0f) {
+                    last_slot0_alt_tok_ = int64_t(h_cids[0][second_c]);
+                    last_slot0_p2_ = std::exp(second_sc - max_sc) / ssum;
+                }
+            }
         }
         prev_tok = int64_t(h_cids[e][chosen]);
         h_draft_out[e] = prev_tok;

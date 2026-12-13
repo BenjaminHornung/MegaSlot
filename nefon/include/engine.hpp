@@ -165,7 +165,7 @@ public:
     //   - Captures QSA idx_raw backup + replay keys.
     //   - Does NOT advance kv_.seq_len or committed state until `commit_speculative(...)`.
     //   - Computes full 248,320-vocab FP32 logits for ALL M tokens -> returns `[M, 248320]`.
-    const float* forward_verify_speculative(const int64_t* tokens, int M);
+    const float* forward_verify_speculative(const int64_t* tokens, int M, int branch_b_idx = 0);
 
     // Commit `num_accepted` tokens (in [1..total_verify]) after `forward_verify_speculative`:
     //   - Full accept: 0 ns dual-slot pointer swap!
@@ -369,7 +369,8 @@ private:
         __nv_bfloat16 embed[8 * ModelConfig::HIDDEN_SIZE];
         int16_t       ngram_rows[8 * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
         int32_t       past_len;
-        int32_t       _pad[15];
+        int32_t       branch_b_idx; // 0 = linear chain; >0 (== M-1) = slot forks from anchor 0
+        int32_t       _pad[14];
     };
     VerifyInputPacket* h_ver_pkt_   = nullptr;
     VerifyInputPacket* d_ver_pkt_   = nullptr;
