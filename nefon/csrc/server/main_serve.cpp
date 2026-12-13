@@ -64,6 +64,17 @@ int main(int argc, char** argv) {
             inkling2::Inkling2Tokenizer tok;
             tok.load(tok_dir);
 
+            const auto resolve_ink2_df2 = [&]() -> std::string {
+                std::error_code df_ec;
+                if (const char* env_df2 = std::getenv("NEFON_INK2_DFLASH2"); env_df2 && env_df2[0] != '\0') {
+                    std::string p(env_df2);
+                    if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
+                    return p;
+                }
+                return tok_dir + "/dflash2.safetensors";
+            };
+            const std::string df2_path = resolve_ink2_df2();
+
             inkling2::Inkling2Engine engine;
             inkling2::Inkling2EngineOptions iopt;
             iopt.device_id = opt.ecfg.device_id;
@@ -84,6 +95,20 @@ int main(int argc, char** argv) {
                     if (!ec && fsz > 0) {
                         weights_est = std::max<size_t>(size_t(fsz * 82 / 100), 1ULL << 30);
                     }
+                } else {
+                    uintmax_t st_bytes = 0;
+                    for (const auto& entry : std::filesystem::directory_iterator(resolved_model, ec)) {
+                        if (!entry.is_regular_file(ec)) continue;
+                        const std::string fn = entry.path().filename().string();
+                        if (fn.size() >= 12 && fn.compare(fn.size() - 12, 12, ".safetensors") == 0 &&
+                            fn != "dflash2.safetensors") {
+                            st_bytes += entry.file_size(ec);
+                        }
+                    }
+                    if (st_bytes > 0) {
+                        // EXL3 checkpoints expand ~12% (8-bpw attn -> BF16 + Q4 decode shadows, ring embed -> BF16)
+                        weights_est = std::max<size_t>(size_t(st_bytes * 112 / 100), 1ULL << 30);
+                    }
                 }
                 const bool bf16_kv = (std::getenv("NEFON_INK2_BF16_KV") != nullptr &&
                                       std::getenv("NEFON_INK2_BF16_KV")[0] == '1');
@@ -91,7 +116,7 @@ int main(int argc, char** argv) {
                 const size_t scratch_est = 2100ULL << 20; // chunk scratch + SWA-512 rings + conv states + 2 snaps
                 size_t drafter_est = 0;
                 if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&
-                    std::filesystem::exists(tok_dir + "/dflash2.safetensors", ec)) {
+                    std::filesystem::exists(df2_path, ec)) {
                     drafter_est = 640ULL << 20;
                 } else if (std::getenv("NEFON_NO_DSPARK") == nullptr &&
                            std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec)) {
@@ -111,7 +136,6 @@ int main(int argc, char** argv) {
             (void)cudaGetDeviceProperties(&prop, iopt.device_id);
             const bool is_igpu = (prop.integrated != 0);
             {
-                const std::string df2_path = tok_dir + "/dflash2.safetensors";
                 const bool want_df2 = (std::getenv("NEFON_NO_DFLASH2") == nullptr) &&
                                       (std::getenv("NEFON_DSPARK") == nullptr);
                 if (want_df2 && std::filesystem::exists(df2_path)) {

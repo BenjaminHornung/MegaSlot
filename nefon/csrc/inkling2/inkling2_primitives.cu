@@ -1632,8 +1632,8 @@ __global__ void __launch_bounds__(256) message_gate_fused_batch_kernel(
     constexpr int TILE_N = 64;
     constexpr int T_PER_THR = 16;
     __shared__ float s_z[TILE_T][64];
-    __shared__ float s_fw[TILE_N][16];
-    __shared__ float s_gw[TILE_N][16];
+    __shared__ float s_fw[TILE_N][20]; // +4 pad avoids 4-way LDS bank conflicts on float4 loads
+    __shared__ float s_gw[TILE_N][20];
 
     const int tid = threadIdx.x;
     const int n0  = blockIdx.x * TILE_N;
@@ -1851,8 +1851,8 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
                             score += kv_logit_bias[pos_k];
                         }
                         const float m_new = fmaxf(m[tm], score);
-                        const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : expf(m[tm] - m_new);
-                        const float p = expf(score - m_new);
+                        const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : __expf(m[tm] - m_new);
+                        const float p = __expf(score - m_new);
                         l[tm]  = l[tm]  * alpha + p;
                         a0[tm] = a0[tm] * alpha + p * v0;
                         a1[tm] = a1[tm] * alpha + p * v1;
@@ -2193,8 +2193,8 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
                             score += kv_logit_bias[pos_k];
                         }
                         const float m_new = fmaxf(m[tm], score);
-                        const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : expf(m[tm] - m_new);
-                        const float p = expf(score - m_new);
+                        const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : __expf(m[tm] - m_new);
+                        const float p = __expf(score - m_new);
                         l[tm]  = l[tm]  * alpha + p;
                         a0[tm] = a0[tm] * alpha + p * v0;
                         a1[tm] = a1[tm] * alpha + p * v1;
@@ -2520,8 +2520,8 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_sparse_kernel(
                             }
                             if (kv_logit_bias) score += kv_logit_bias[pos_k];
                             const float m_new = fmaxf(m[tm], score);
-                            const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : expf(m[tm] - m_new);
-                            const float p = expf(score - m_new);
+                            const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : __expf(m[tm] - m_new);
+                            const float p = __expf(score - m_new);
                             l[tm]  = l[tm]  * alpha + p;
                             a0[tm] = a0[tm] * alpha + p * v0;
                             a1[tm] = a1[tm] * alpha + p * v1;
@@ -2867,8 +2867,8 @@ __global__ void message_gate_fused_batch_bf16_sq_kernel(
     constexpr int TILE_N = 64;
     constexpr int T_PER_THR = 16;
     __shared__ float s_z[TILE_T][64];
-    __shared__ float s_fw[TILE_N][16];
-    __shared__ float s_gw[TILE_N][16];
+    __shared__ float s_fw[TILE_N][20]; // +4 pad avoids 4-way LDS bank conflicts on float4 loads
+    __shared__ float s_gw[TILE_N][20];
 
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
@@ -3615,9 +3615,14 @@ void launch_inkling2_attention_int8kv(
                 inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<1><<<grid, block_threads, 0, stream>>>(
                     q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
                     sparse_blk_scratch, 1, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
-            } else {
-                dim3 grid(num_kv_heads, S, (num_tokens + 3) / 4);
+            } else if (num_tokens <= 4) {
+                dim3 grid(num_kv_heads, S, 1);
                 inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<4><<<grid, block_threads, 0, stream>>>(
+                    q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
+                    sparse_blk_scratch, num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
+            } else {
+                dim3 grid(num_kv_heads, S, 1);
+                inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<8><<<grid, block_threads, 0, stream>>>(
                     q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
                     sparse_blk_scratch, num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
             }
@@ -3631,9 +3636,14 @@ void launch_inkling2_attention_int8kv(
             inkling2_attention_d128_gqa_split_int8kv_kernel<1><<<grid, block_threads, 0, stream>>>(
                 q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
                 1, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S, kv_logit_bias);
-        } else {
-            dim3 grid(num_kv_heads, S, (num_tokens + 3) / 4);
+        } else if (num_tokens <= 4) {
+            dim3 grid(num_kv_heads, S, 1);
             inkling2_attention_d128_gqa_split_int8kv_kernel<4><<<grid, block_threads, 0, stream>>>(
+                q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
+                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S, kv_logit_bias);
+        } else {
+            dim3 grid(num_kv_heads, S, 1);
+            inkling2_attention_d128_gqa_split_int8kv_kernel<8><<<grid, block_threads, 0, stream>>>(
                 q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
                 num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S, kv_logit_bias);
         }
