@@ -1086,9 +1086,10 @@ async function sendMessage(){
   document.getElementById('btn-send').style.display = 'none';
   document.getElementById('btn-stop').style.display = 'inline-block';
 
-  const MAX_TOOL_ROUNDS = 6;
+  const MAX_TOOL_ROUNDS = 12;
   try{
-    for(let round = 0; round < MAX_TOOL_ROUNDS; round++){
+    for(let round = 0; round <= MAX_TOOL_ROUNDS; round++){
+      const allowToolsThisRound = toolsEnabled && (round < MAX_TOOL_ROUNDS);
       const msgsPayload = [];
       const sys = document.getElementById('sys-prompt').value.trim();
       if(sys) msgsPayload.push({role:'system', content:sys});
@@ -1102,7 +1103,7 @@ async function sendMessage(){
         top_p: parseFloat(document.getElementById('opt-topp').value) || 0.95,
         max_tokens: parseInt(document.getElementById('opt-max').value, 10) || 4096
       };
-      if(toolsEnabled){
+      if(allowToolsThisRound){
         body.tools = webSearchEnabled
           ? BUILTIN_TOOLS
           : BUILTIN_TOOLS.filter(t => t.function.name !== 'web_search');
@@ -1215,7 +1216,7 @@ async function sendMessage(){
       }
 
       const toolCalls = Array.from(toolCallsMap.entries()).sort((a,b) => a[0]-b[0]).map(x => x[1]);
-      if(toolCalls.length > 0 && toolsEnabled){
+      if(toolCalls.length > 0 && allowToolsThisRound){
         historyMsgs.push({
           role: 'assistant',
           content: textAcc || '',
