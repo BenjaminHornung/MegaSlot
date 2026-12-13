@@ -142,7 +142,7 @@ def _filler_line(tag, idx):
 def _bury_facts(facts, approx_tokens, tag):
     # ~18 tokens per unique log line; bury facts across 25%..65% depth so at long
     # contexts they sit strictly inside PHOTON's compressed region (not the exact tail).
-    n_lines = max(len(facts) + 8, approx_tokens // 18)
+    n_lines = max(len(facts) + 8, approx_tokens // 38)
     slots = {
         int(n_lines * (0.25 + 0.40 * (i / max(1, len(facts) - 1)))): facts[i]
         for i in range(len(facts))
