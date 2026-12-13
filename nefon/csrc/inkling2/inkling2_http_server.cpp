@@ -1,4 +1,5 @@
 #include "inkling2_http_server.hpp"
+#include "web_tools.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1304,6 +1305,7 @@ void Inkling2HttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
+    web_tools::register_web_tool_routes(svr);
 
     svr.Get("/api/stats", [this, kv_mode_name](const httplib::Request&, httplib::Response& res) {
         size_t free_b = 0, tot_b = 0;

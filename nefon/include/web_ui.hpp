@@ -295,6 +295,21 @@ main.mode-stats .stats-pane{flex:1 1 100%;max-width:100%}
   padding:8px 10px;border-top:1px solid var(--border);font-family:var(--mono);
   font-size:12px;color:var(--muted);white-space:pre-wrap;max-height:260px;overflow-y:auto;
 }
+.tool-card{
+  border:1px solid var(--border);border-radius:8px;background:var(--panel2);
+  margin:6px 0;overflow:hidden;font-family:var(--mono);font-size:12px;
+}
+.tool-card summary{
+  padding:6px 10px;cursor:pointer;user-select:none;display:flex;
+  align-items:center;justify-content:space-between;gap:8px;color:var(--accent);font-weight:600;
+}
+.tool-card .tool-status{font-size:11px;font-weight:500;color:var(--muted)}
+.tool-card .tool-status.ok{color:var(--ok)}
+.tool-card .tool-status.err{color:var(--err)}
+.tool-body{
+  padding:8px 10px;border-top:1px solid var(--border);color:var(--muted);
+  white-space:pre-wrap;max-height:220px;overflow-y:auto;background:var(--code-bg);
+}
 .bubble pre{
   background:var(--code-bg);border:1px solid var(--border);border-radius:8px;
   padding:10px;overflow-x:auto;position:relative;margin:8px 0;
@@ -369,6 +384,7 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
       <button class="btn active" id="v-split" onclick="setView('split')">Split</button>
       <button class="btn" id="v-chat" onclick="setView('chat')">Chat</button>
       <button class="btn" id="v-stats" onclick="setView('stats')">Stats</button>
+      <button class="btn active" id="btn-tools" onclick="toggleTools()" title="Enable/disable built-in chat tools (web_fetch, web_search, calculate, time, server stats)">Tools: ON</button>
       <button class="btn" id="btn-settings" onclick="toggleSettings()">Settings</button>
       <button class="btn" id="btn-theme" onclick="toggleTheme()" title="Toggle light/dark mode">Light</button>
       <button class="btn" onclick="clearChat()">Clear</button>
@@ -481,8 +497,163 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
 let historyMsgs = [];
 let abortCtrl = null;
 let modelId = '';
+let toolsEnabled = true;
 const decSeries = [];
 const MAX_POINTS = 60;
+
+const BUILTIN_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: 'Fetch a public http:// or https:// web page and return its readable text content.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'The http:// or https:// URL to fetch.' },
+          max_chars: { type: 'integer', description: 'Maximum characters to return (500..32000, default 12000).' }
+        },
+        required: ['url']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: 'Search the web using DuckDuckGo and return top result titles, URLs, and snippets.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query string.' },
+          max_results: { type: 'integer', description: 'Number of results to return (1..10, default 5).' }
+        },
+        required: ['query']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_current_time',
+      description: 'Return the current local date, time, weekday, and timezone.',
+      parameters: { type: 'object', properties: {} }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'calculate',
+      description: 'Evaluate a mathematical expression (supports +, -, *, /, %, ^, parentheses, and Math functions like sqrt, sin, cos, log, abs, pow, round, PI, E).',
+      parameters: {
+        type: 'object',
+        properties: {
+          expression: { type: 'string', description: 'Arithmetic or math expression to evaluate.' }
+        },
+        required: ['expression']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_server_stats',
+      description: 'Inspect live Nefon inference server statistics (model, KV cache, VRAM, context usage, decode/prefill throughput, prefix hit rate).',
+      parameters: { type: 'object', properties: {} }
+    }
+  }
+];
+
+function applyToolsState(on){
+  toolsEnabled = !!on;
+  const btn = document.getElementById('btn-tools');
+  if(btn){
+    btn.textContent = toolsEnabled ? 'Tools: ON' : 'Tools: OFF';
+    btn.classList.toggle('active', toolsEnabled);
+  }
+  try{ localStorage.setItem('nefon_tools', toolsEnabled ? '1' : '0'); } catch{}
+}
+
+function toggleTools(){
+  applyToolsState(!toolsEnabled);
+}
+
+(function initTools(){
+  let saved = null;
+  try{ saved = localStorage.getItem('nefon_tools'); } catch{}
+  applyToolsState(saved === null ? true : saved === '1');
+})();
+
+function safeCalc(expr){
+  const s = String(expr || '').trim();
+  if(!s || s.length > 256) throw new Error('Expression empty or too long');
+  if(!/^[0-9a-zA-Z_+\-*/%^().,\s]+$/.test(s)) throw new Error('Disallowed characters in expression');
+  const norm = s
+    .replace(/\^/g, '**')
+    .replace(/\b(sqrt|abs|sin|cos|tan|asin|acos|atan|log|log10|log2|exp|pow|min|max|floor|ceil|round|cbrt|hypot|PI|E)\b/g, 'Math.$1');
+  if(/[^0-9+\-*/%().,\s]/.test(norm.replace(/Math\.[a-zA-Z0-9]+/g, ''))) {
+    throw new Error('Unsupported identifier in expression');
+  }
+  const val = Function('"use strict"; return (' + norm + ');')();
+  if(typeof val !== 'number' || !Number.isFinite(val)) throw new Error('Result is not a finite number');
+  return val;
+}
+
+async function executeBuiltinTool(name, rawArgs, signal){
+  let args = {};
+  if(typeof rawArgs === 'string'){
+    try{ args = rawArgs.trim() ? JSON.parse(rawArgs) : {}; } catch{ args = {}; }
+  } else if(rawArgs && typeof rawArgs === 'object'){
+    args = rawArgs;
+  }
+
+  if(name === 'get_current_time'){
+    const now = new Date();
+    return JSON.stringify({
+      iso: now.toISOString(),
+      local: now.toString(),
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'local',
+      unix_ms: now.getTime()
+    });
+  }
+  if(name === 'calculate'){
+    try{
+      const result = safeCalc(args.expression);
+      return JSON.stringify({ expression: args.expression, result });
+    } catch(e){
+      return JSON.stringify({ error: e.message });
+    }
+  }
+  if(name === 'get_server_stats'){
+    const r = await fetch('/api/stats', { signal, cache:'no-store' });
+    const d = await r.json();
+    return JSON.stringify({
+      engine: d.engine, model_id: d.model_id, kv_cache: d.kv_cache, drafter: d.drafter,
+      vram: d.vram, context: d.context, totals: d.totals, uptime_s: Math.round(d.uptime_s || 0)
+    });
+  }
+  if(name === 'web_fetch'){
+    const r = await fetch('/api/tools/web_fetch', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ url: args.url || '', max_chars: args.max_chars || 12000 }),
+      signal
+    });
+    const d = await r.json();
+    return JSON.stringify(d);
+  }
+  if(name === 'web_search'){
+    const r = await fetch('/api/tools/web_search', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ query: args.query || '', max_results: args.max_results || 5 }),
+      signal
+    });
+    const d = await r.json();
+    return JSON.stringify(d);
+  }
+  return JSON.stringify({ error: 'Unknown tool: ' + name });
+}
 
 function escHtml(s){
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -740,108 +911,179 @@ async function sendMessage(){
   appendMsgEl('user', prompt);
   historyMsgs.push({role:'user', content:prompt});
 
-  const msgsPayload = [];
-  const sys = document.getElementById('sys-prompt').value.trim();
-  if(sys) msgsPayload.push({role:'system', content:sys});
-  for(const m of historyMsgs) msgsPayload.push(m);
-
-  const body = {
-    model: modelId || 'default',
-    messages: msgsPayload,
-    stream: true,
-    temperature: parseFloat(document.getElementById('opt-temp').value) || 0,
-    top_p: parseFloat(document.getElementById('opt-topp').value) || 0.95,
-    max_tokens: parseInt(document.getElementById('opt-max').value, 10) || 4096
-  };
-  const effort = document.getElementById('opt-effort').value;
-  if(effort) body.reasoning_effort = effort;
-  const tb = parseInt(document.getElementById('opt-think').value, 10);
-  if(!isNaN(tb) && tb >= 0) body.think_budget = tb;
-
-  const aEl = appendMsgEl('assistant', '');
-  const bubble = aEl.querySelector('.bubble');
-  const meta = aEl.querySelector('.msg-meta');
-  bubble.innerHTML = '<span style="color:var(--muted)">Waiting for first token...</span>';
-
   abortCtrl = new AbortController();
   document.getElementById('btn-send').style.display = 'none';
   document.getElementById('btn-stop').style.display = 'inline-block';
 
-  let thinkAcc = '', textAcc = '';
-  let tokCount = 0;
-  const t0 = performance.now();
-  let tFirst = 0;
-
-  const paint = () => {
-    let html = '';
-    if(thinkAcc){
-      html += '<details class="think-box"' + (textAcc ? '' : ' open') + '><summary><span>Thinking</span><span>' + thinkAcc.length + ' chars</span></summary><div class="think-body">' + escHtml(thinkAcc) + '</div></details>';
-    }
-    html += renderMd(textAcc || (thinkAcc ? '' : '...'));
-    bubble.innerHTML = html;
-    const box = document.getElementById('messages');
-    box.scrollTop = box.scrollHeight;
-  };
-
+  const MAX_TOOL_ROUNDS = 6;
   try{
-    const resp = await fetch('/v1/chat/completions', {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(body),
-      signal:abortCtrl.signal
-    });
-    if(!resp.ok){
-      const errTxt = await resp.text();
-      throw new Error('HTTP ' + resp.status + ': ' + errTxt);
-    }
-    const reader = resp.body.getReader();
-    const dec = new TextDecoder();
-    let buf = '';
-    while(true){
-      const {value, done} = await reader.read();
-      if(done) break;
-      buf += dec.decode(value, {stream:true});
-      let nl;
-      while((nl = buf.indexOf('\n')) !== -1){
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if(!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if(data === '[DONE]') continue;
-        let obj;
-        try{ obj = JSON.parse(data); } catch{ continue; }
-        const ch = obj.choices && obj.choices[0];
-        if(!ch) continue;
-        const dl = ch.delta || {};
-        if(dl.reasoning_content){
-          if(!tFirst) tFirst = performance.now();
-          thinkAcc += dl.reasoning_content;
-          tokCount++;
-          paint();
+    for(let round = 0; round < MAX_TOOL_ROUNDS; round++){
+      const msgsPayload = [];
+      const sys = document.getElementById('sys-prompt').value.trim();
+      if(sys) msgsPayload.push({role:'system', content:sys});
+      for(const m of historyMsgs) msgsPayload.push(m);
+
+      const body = {
+        model: modelId || 'default',
+        messages: msgsPayload,
+        stream: true,
+        temperature: parseFloat(document.getElementById('opt-temp').value) || 0,
+        top_p: parseFloat(document.getElementById('opt-topp').value) || 0.95,
+        max_tokens: parseInt(document.getElementById('opt-max').value, 10) || 4096
+      };
+      if(toolsEnabled) body.tools = BUILTIN_TOOLS;
+      const effort = document.getElementById('opt-effort').value;
+      if(effort) body.reasoning_effort = effort;
+      const tb = parseInt(document.getElementById('opt-think').value, 10);
+      if(!isNaN(tb) && tb >= 0) body.think_budget = tb;
+
+      const aEl = appendMsgEl('assistant', '');
+      const bubble = aEl.querySelector('.bubble');
+      const meta = aEl.querySelector('.msg-meta');
+      bubble.innerHTML = '<span style="color:var(--muted)">Waiting for first token...</span>';
+
+      let thinkAcc = '', textAcc = '';
+      let tokCount = 0;
+      let finishReason = '';
+      const toolCallsMap = new Map();
+      const toolResultsView = [];
+      const t0 = performance.now();
+      let tFirst = 0;
+
+      const paint = () => {
+        let html = '';
+        if(thinkAcc){
+          html += '<details class="think-box"' + ((textAcc || toolResultsView.length) ? '' : ' open') + '><summary><span>Thinking</span><span>' + thinkAcc.length + ' chars</span></summary><div class="think-body">' + escHtml(thinkAcc) + '</div></details>';
         }
-        if(dl.content){
-          if(!tFirst) tFirst = performance.now();
-          textAcc += dl.content;
-          tokCount++;
-          paint();
+        if(textAcc){
+          html += renderMd(textAcc);
         }
-        if(ch.finish_reason){
-          const tEnd = performance.now();
-          const ttft = tFirst ? (tFirst - t0) : (tEnd - t0);
-          const decS = tFirst ? Math.max(0.001, (tEnd - tFirst)/1000) : 0;
-          meta.textContent = 'TTFT ' + Math.round(ttft) + 'ms · ' + tokCount + ' chunks' +
-            (decS > 0 && tokCount > 1 ? (' · ' + ((tokCount - 1)/decS).toFixed(1) + ' ch/s') : '') +
-            ' · stop=' + ch.finish_reason;
+        for(const tv of toolResultsView){
+          const stCls = tv.status === 'ok' ? 'ok' : (tv.status === 'err' ? 'err' : '');
+          html += '<details class="tool-card"' + (tv.status === 'running' ? ' open' : '') + '>' +
+            '<summary><span>Tool: ' + escHtml(tv.name) + '</span><span class="tool-status ' + stCls + '">' + escHtml(tv.label) + '</span></summary>' +
+            '<div class="tool-body">Args: ' + escHtml(tv.args) + (tv.result !== null ? ('\n\nResult:\n' + escHtml(tv.result.slice(0, 2000)) + (tv.result.length > 2000 ? '\n... [preview truncated]' : '')) : '') + '</div></details>';
+        }
+        if(!html) html = '<span style="color:var(--muted)">...</span>';
+        bubble.innerHTML = html;
+        const box = document.getElementById('messages');
+        box.scrollTop = box.scrollHeight;
+      };
+
+      const resp = await fetch('/v1/chat/completions', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(body),
+        signal:abortCtrl.signal
+      });
+      if(!resp.ok){
+        const errTxt = await resp.text();
+        throw new Error('HTTP ' + resp.status + ': ' + errTxt);
+      }
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while(true){
+        const {value, done} = await reader.read();
+        if(done) break;
+        buf += dec.decode(value, {stream:true});
+        let nl;
+        while((nl = buf.indexOf('\n')) !== -1){
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if(!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if(data === '[DONE]') continue;
+          let obj;
+          try{ obj = JSON.parse(data); } catch{ continue; }
+          const ch = obj.choices && obj.choices[0];
+          if(!ch) continue;
+          const dl = ch.delta || {};
+          if(dl.reasoning_content){
+            if(!tFirst) tFirst = performance.now();
+            thinkAcc += dl.reasoning_content;
+            tokCount++;
+            paint();
+          }
+          if(dl.content){
+            if(!tFirst) tFirst = performance.now();
+            textAcc += dl.content;
+            tokCount++;
+            paint();
+          }
+          if(Array.isArray(dl.tool_calls)){
+            if(!tFirst) tFirst = performance.now();
+            for(const tc of dl.tool_calls){
+              const idx = (tc.index !== undefined) ? tc.index : toolCallsMap.size;
+              let entry = toolCallsMap.get(idx);
+              if(!entry){
+                entry = { id: tc.id || ('call_ui_' + round + '_' + idx), type: 'function', function: { name: '', arguments: '' } };
+                toolCallsMap.set(idx, entry);
+              }
+              if(tc.id) entry.id = tc.id;
+              if(tc.function){
+                if(tc.function.name) entry.function.name += tc.function.name;
+                if(tc.function.arguments) entry.function.arguments += tc.function.arguments;
+              }
+            }
+          }
+          if(ch.finish_reason){
+            finishReason = ch.finish_reason;
+            const tEnd = performance.now();
+            const ttft = tFirst ? (tFirst - t0) : (tEnd - t0);
+            const decS = tFirst ? Math.max(0.001, (tEnd - tFirst)/1000) : 0;
+            meta.textContent = 'TTFT ' + Math.round(ttft) + 'ms · ' + tokCount + ' chunks' +
+              (decS > 0 && tokCount > 1 ? (' · ' + ((tokCount - 1)/decS).toFixed(1) + ' ch/s') : '') +
+              ' · stop=' + finishReason;
+          }
         }
       }
+
+      const toolCalls = Array.from(toolCallsMap.entries()).sort((a,b) => a[0]-b[0]).map(x => x[1]);
+      if(toolCalls.length > 0 && toolsEnabled){
+        historyMsgs.push({
+          role: 'assistant',
+          content: textAcc || '',
+          tool_calls: toolCalls
+        });
+        for(const tc of toolCalls){
+          const tv = { name: tc.function.name, args: tc.function.arguments || '{}', result: null, status: 'running', label: 'running...' };
+          toolResultsView.push(tv);
+          paint();
+          let outStr = '';
+          try{
+            outStr = await executeBuiltinTool(tc.function.name, tc.function.arguments, abortCtrl.signal);
+            tv.status = 'ok';
+            tv.label = 'done (' + outStr.length + ' chars)';
+            tv.result = outStr;
+          } catch(err){
+            if(err.name === 'AbortError') throw err;
+            outStr = JSON.stringify({ error: err.message });
+            tv.status = 'err';
+            tv.label = 'error';
+            tv.result = outStr;
+          }
+          paint();
+          historyMsgs.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            name: tc.function.name,
+            content: outStr
+          });
+        }
+        continue; // run next assistant turn with tool results
+      }
+
+      if(textAcc) historyMsgs.push({role:'assistant', content:textAcc});
+      break;
     }
-    if(textAcc) historyMsgs.push({role:'assistant', content:textAcc});
   } catch(e){
     if(e.name === 'AbortError'){
-      meta.textContent = 'Stopped by user';
-      if(textAcc) historyMsgs.push({role:'assistant', content:textAcc});
+      const lastMeta = document.querySelector('#messages .msg:last-child .msg-meta');
+      if(lastMeta) lastMeta.textContent = 'Stopped by user';
     } else {
-      bubble.innerHTML = '<span style="color:var(--err)">Error: ' + escHtml(e.message) + '</span>';
+      const lastBubble = document.querySelector('#messages .msg:last-child .bubble');
+      if(lastBubble) lastBubble.innerHTML = '<span style="color:var(--err)">Error: ' + escHtml(e.message) + '</span>';
     }
   } finally {
     abortCtrl = null;

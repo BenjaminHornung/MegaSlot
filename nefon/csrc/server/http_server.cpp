@@ -7,6 +7,7 @@
 #define CPPHTTPLIB_TCP_NODELAY true
 #include "httplib.h"
 #include "json.hpp"
+#include "web_tools.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -585,6 +586,7 @@ void OpenAiHttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
+    web_tools::register_web_tool_routes(svr);
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         size_t free_b = 0, tot_b = 0;

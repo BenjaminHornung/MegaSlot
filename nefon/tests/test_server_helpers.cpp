@@ -2,6 +2,7 @@
 
 #include "server_helpers.hpp"
 #include "web_ui.hpp"
+#include "web_tools.hpp"
 #include "session_policy.hpp"
 #include "serve_cli.hpp"
 #include "video_ingest.hpp"
@@ -823,6 +824,40 @@ void test_web_ui_telemetry() {
     check(recent.size() == LiveTelemetry::kMaxHistory && recent[0]["id"] == 40 &&
           recent[0]["decode_tps"] == 20.0 && recent[0]["prefill_tps"] == 1000.0,
           "telemetry history ring buffer caps at kMaxHistory with newest-first rates");
+
+    // web_tools SSRF URL validation, HTML-to-text, and DuckDuckGo HTML parser
+    check(web_tools::is_safe_public_http_url("https://example.com/docs?a=1"),
+          "web_tools accepts public https URL");
+    check(!web_tools::is_safe_public_http_url("file:///etc/passwd"),
+          "web_tools rejects file:// scheme");
+    check(!web_tools::is_safe_public_http_url("http://127.0.0.1:8902/health"),
+          "web_tools blocks loopback IPv4");
+    check(!web_tools::is_safe_public_http_url("http://localhost:8080/"),
+          "web_tools blocks localhost");
+    check(!web_tools::is_safe_public_http_url("http://169.254.169.254/latest/meta-data/"),
+          "web_tools blocks cloud metadata link-local IP");
+    check(!web_tools::is_safe_public_http_url("http://192.168.1.1/admin"),
+          "web_tools blocks RFC1918 private IP");
+    check(!web_tools::is_safe_public_http_url("https://user:pass@example.com/"),
+          "web_tools blocks embedded credentials");
+
+    std::string readable = web_tools::html_to_readable_text(
+        "<html><head><style>body{color:red}</style><script>alert(1)</script></head>"
+        "<body><h1>Hello &amp; Welcome</h1><p>Line 1 &lt;ok&gt;.</p></body></html>", 1000);
+    check(readable.find("Hello & Welcome") != std::string::npos &&
+          readable.find("Line 1 <ok>.") != std::string::npos &&
+          readable.find("alert(1)") == std::string::npos &&
+          readable.find("color:red") == std::string::npos,
+          "web_tools strips script/style and decodes entities");
+
+    const std::string ddg_sample =
+        "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fpage&amp;rut=1\">Example Page</a>"
+        "<a class=\"result__snippet\">A &quot;clean&quot; summary snippet.</a>";
+    auto ddg = web_tools::parse_ddg_html_results(ddg_sample, 5);
+    check(ddg.size() == 1 && ddg[0]["title"] == "Example Page" &&
+          ddg[0]["url"] == "https://example.org/page" &&
+          ddg[0]["snippet"] == "A \"clean\" summary snippet.",
+          "web_tools parses DuckDuckGo result title, unwrapped URL, and snippet");
 }
 
 } // namespace
