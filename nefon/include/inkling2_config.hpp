@@ -33,7 +33,14 @@ inline std::string resolve_inkling2_model_path(const std::string& model_path) {
                 nlohmann::json j;
                 f >> j;
                 const std::string mt = j.value("model_type", "");
-                if (mt == "inkling2_loop" || mt == "inkling2_loop_text") return model_path;
+                if (!mt.empty()) {
+                    // Explicit model_type in config.json (whether Inkling2 or Qwen4/other):
+                    // never fall through to scanning auxiliary .gguf files in the directory.
+                    return model_path;
+                }
+                if (j.contains("architectures") && j["architectures"].is_array() && !j["architectures"].empty()) {
+                    return model_path;
+                }
             } catch (...) {}
         }
     }

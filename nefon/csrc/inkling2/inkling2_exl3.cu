@@ -19,6 +19,42 @@ __device__ __forceinline__ float exl3_silu(float x) {
     return x / (1.0f + __expf(-x));
 }
 
+__device__ __forceinline__ __nv_bfloat16 exl3_swiglu_cap(
+    float g, float u, float gate_cap, float inv_gate_cap, float up_cap, float inv_up_cap)
+{
+    return __float2bfloat16(exl3_silu(exl3_softcap(g, gate_cap, inv_gate_cap)) *
+                            exl3_softcap(u, up_cap, inv_up_cap));
+}
+
+__device__ __forceinline__ float exl3_ring_decode_elem(
+    const uint16_t* __restrict__ payload,
+    int payload_words,
+    int pmask,
+    int K_bits,
+    uint32_t sym_mask,
+    float scale,
+    int idx)
+{
+    uint32_t state = 0u;
+    int filled = 0;
+    int step = 0;
+    while (filled < 16) {
+        const int p = (idx - step) & pmask;
+        const int bit = p * K_bits;
+        const int widx = bit >> 4;
+        const int boff = bit & 15;
+        uint32_t w = static_cast<uint32_t>(payload[widx]);
+        if (boff + K_bits > 16) {
+            const int wnext = (widx + 1 < payload_words) ? (widx + 1) : 0;
+            w |= static_cast<uint32_t>(payload[wnext]) << 16;
+        }
+        state |= (((w >> boff) & sym_mask) << filled);
+        filled += K_bits;
+        ++step;
+    }
+    return __half2float(decode_mul1_1(state & 0xFFFFu)) * scale;
+}
+
 // ============================================================================
 // 1. BF16 <-> FP16 Conversion Helpers
 // ============================================================================
@@ -250,46 +286,21 @@ void exl3_embed_dequant_bf16_kernel(
     const int pmask = group_dim - 1;
     const uint32_t sym_mask = (1u << K_bits) - 1u;
 
-    auto sym_at = [&](int pos) -> uint32_t {
-        const int p = pos & pmask;
-        const int bit = p * K_bits;
-        const int widx = bit >> 4;
-        const int boff = bit & 15;
-        uint32_t w = static_cast<uint32_t>(payload[widx]);
-        if (boff + K_bits > 16) {
-            const int wnext = (widx + 1 < payload_words) ? (widx + 1) : 0;
-            w |= static_cast<uint32_t>(payload[wnext]) << 16;
-        }
-        return (w >> boff) & sym_mask;
-    };
-
-    auto decode_elem = [&](int idx) -> float {
-        uint32_t state = 0u;
-        int filled = 0;
-        int step = 0;
-        while (filled < 16) {
-            state |= (sym_at(idx - step) << filled);
-            filled += K_bits;
-            ++step;
-        }
-        return __half2float(decode_mul1_1(state & 0xFFFFu)) * scale;
-    };
-
     const int d0 = lane << 2;
-    float a0 = decode_elem(d0 + 0);
-    float a1 = decode_elem(d0 + 1);
-    float a2 = decode_elem(d0 + 2);
-    float a3 = decode_elem(d0 + 3);
+    float a0 = exl3_ring_decode_elem(payload, payload_words, pmask, K_bits, sym_mask, scale, d0 + 0);
+    float a1 = exl3_ring_decode_elem(payload, payload_words, pmask, K_bits, sym_mask, scale, d0 + 1);
+    float a2 = exl3_ring_decode_elem(payload, payload_words, pmask, K_bits, sym_mask, scale, d0 + 2);
+    float a3 = exl3_ring_decode_elem(payload, payload_words, pmask, K_bits, sym_mask, scale, d0 + 3);
     wht128_warp_f32(a0, a1, a2, a3, lane);
 
     const half* s_ptr = signs + static_cast<size_t>(g) * group_dim;
     __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(v) * hidden_size;
 
     if (group_dim == 256) {
-        float b0 = decode_elem(128 + d0 + 0);
-        float b1 = decode_elem(128 + d0 + 1);
-        float b2 = decode_elem(128 + d0 + 2);
-        float b3 = decode_elem(128 + d0 + 3);
+        float b0 = exl3_ring_decode_elem(payload, payload_words, pmask, K_bits, sym_mask, scale, 128 + d0 + 0);
+        float b1 = exl3_ring_decode_elem(payload, payload_words, pmask, K_bits, sym_mask, scale, 128 + d0 + 1);
+        float b2 = exl3_ring_decode_elem(payload, payload_words, pmask, K_bits, sym_mask, scale, 128 + d0 + 2);
+        float b3 = exl3_ring_decode_elem(payload, payload_words, pmask, K_bits, sym_mask, scale, 128 + d0 + 3);
         wht128_warp_f32(b0, b1, b2, b3, lane);
 
         constexpr float INV_SQRT2 = 0.7071067811865475f;
@@ -475,15 +486,10 @@ void moe_exl3_w13_swiglu_kernel(
         const half* u_svh = up_svh   + static_cast<size_t>(e) * inter + col;
         __nv_bfloat16* dst = inter_buf + (static_cast<size_t>(t) * top_k + ks) * inter + col;
 
-        auto swiglu_cap = [&](float g, float u) -> __nv_bfloat16 {
-            float gc = exl3_softcap(g, gate_cap, inv_gate_cap);
-            float uc = exl3_softcap(u, up_cap, inv_up_cap);
-            return __float2bfloat16(exl3_silu(gc) * uc);
-        };
-        dst[0] = swiglu_cap(gv0 * __half2float(g_svh[0]), uv0 * __half2float(u_svh[0]));
-        dst[1] = swiglu_cap(gv1 * __half2float(g_svh[1]), uv1 * __half2float(u_svh[1]));
-        dst[2] = swiglu_cap(gv2 * __half2float(g_svh[2]), uv2 * __half2float(u_svh[2]));
-        dst[3] = swiglu_cap(gv3 * __half2float(g_svh[3]), uv3 * __half2float(u_svh[3]));
+        dst[0] = exl3_swiglu_cap(gv0 * __half2float(g_svh[0]), uv0 * __half2float(u_svh[0]), gate_cap, inv_gate_cap, up_cap, inv_up_cap);
+        dst[1] = exl3_swiglu_cap(gv1 * __half2float(g_svh[1]), uv1 * __half2float(u_svh[1]), gate_cap, inv_gate_cap, up_cap, inv_up_cap);
+        dst[2] = exl3_swiglu_cap(gv2 * __half2float(g_svh[2]), uv2 * __half2float(u_svh[2]), gate_cap, inv_gate_cap, up_cap, inv_up_cap);
+        dst[3] = exl3_swiglu_cap(gv3 * __half2float(g_svh[3]), uv3 * __half2float(u_svh[3]), gate_cap, inv_gate_cap, up_cap, inv_up_cap);
     }
 }
 

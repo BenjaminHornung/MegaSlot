@@ -1,6 +1,7 @@
 #include "inkling2_kernels.cuh"
 #include <cmath>
 #include <cfloat>
+#include <type_traits>
 
 namespace hf {
 namespace inkling2 {
@@ -358,13 +359,12 @@ __global__ void sconv_commit_state_kernel(
     if (c >= channels) return;
     // Stream is [pre_state[0], pre_state[1], pre_state[2], hist[0], ..., hist[num_accepted - 1]]
     // Final 3 elements are at indices (num_accepted), (num_accepted + 1), (num_accepted + 2)
-    auto get_val = [&](int idx) -> float {
-        if (idx < 3) return pre_state[c * 3 + idx];
-        return hist[(size_t)(idx - 3) * channels + c];
-    };
-    state_out[c * 3 + 0] = get_val(num_accepted + 0);
-    state_out[c * 3 + 1] = get_val(num_accepted + 1);
-    state_out[c * 3 + 2] = get_val(num_accepted + 2);
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int idx = num_accepted + k;
+        state_out[c * 3 + k] = (idx < 3) ? pre_state[c * 3 + idx]
+                                         : hist[static_cast<size_t>(idx - 3) * channels + c];
+    }
 }
 
 // ---------------------------------------------------------------------------

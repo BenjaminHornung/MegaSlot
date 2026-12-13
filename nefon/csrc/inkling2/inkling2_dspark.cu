@@ -362,32 +362,40 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn_bf16(
     float mw = -1e30f, lw = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
-    auto attend = [&](const __nv_bfloat16* kp, const __nv_bfloat16* vp) {
-        const float k0 = __bfloat162float(kp[0]);
-        const float k1 = __bfloat162float(kp[1]);
-        const float k2 = __bfloat162float(kp[2]);
-        const float k3 = __bfloat162float(kp[3]);
-        float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
+    for (int kp = c0 + warp; kp < c_end; kp += 4) {
+        const int p_idx = is_swa ? (kp % ctx_cap) : kp;
+        const size_t base = ((size_t)p_idx * kHKV + kh) * kD + lane * 4;
+        const __nv_bfloat16* kv_k = ctx_k + base;
+        const __nv_bfloat16* kv_v = ctx_v + base;
+        float dot = q0 * __bfloat162float(kv_k[0]) + q1 * __bfloat162float(kv_k[1]) +
+                    q2 * __bfloat162float(kv_k[2]) + q3 * __bfloat162float(kv_k[3]);
         dot = warp_sum(dot) * scale;
         const float mn = fmaxf(mw, dot);
         const float al = __expf(mw - mn);
         const float p  = __expf(dot - mn);
         lw = lw * al + p;
-        a0 = a0 * al + p * __bfloat162float(vp[0]);
-        a1 = a1 * al + p * __bfloat162float(vp[1]);
-        a2 = a2 * al + p * __bfloat162float(vp[2]);
-        a3 = a3 * al + p * __bfloat162float(vp[3]);
+        a0 = a0 * al + p * __bfloat162float(kv_v[0]);
+        a1 = a1 * al + p * __bfloat162float(kv_v[1]);
+        a2 = a2 * al + p * __bfloat162float(kv_v[2]);
+        a3 = a3 * al + p * __bfloat162float(kv_v[3]);
         mw = mn;
-    };
-
-    for (int kp = c0 + warp; kp < c_end; kp += 4) {
-        const int p_idx = is_swa ? (kp % ctx_cap) : kp;
-        const size_t base = ((size_t)p_idx * kHKV + kh) * kD + lane * 4;
-        attend(ctx_k + base, ctx_v + base);
     }
     for (int j = warp; j < B; j += 4) {
         const size_t base = ((size_t)j * kHKV + kh) * kD + lane * 4;
-        attend(kd + base, vd + base);
+        const __nv_bfloat16* kv_k = kd + base;
+        const __nv_bfloat16* kv_v = vd + base;
+        float dot = q0 * __bfloat162float(kv_k[0]) + q1 * __bfloat162float(kv_k[1]) +
+                    q2 * __bfloat162float(kv_k[2]) + q3 * __bfloat162float(kv_k[3]);
+        dot = warp_sum(dot) * scale;
+        const float mn = fmaxf(mw, dot);
+        const float al = __expf(mw - mn);
+        const float p  = __expf(dot - mn);
+        lw = lw * al + p;
+        a0 = a0 * al + p * __bfloat162float(kv_v[0]);
+        a1 = a1 * al + p * __bfloat162float(kv_v[1]);
+        a2 = a2 * al + p * __bfloat162float(kv_v[2]);
+        a3 = a3 * al + p * __bfloat162float(kv_v[3]);
+        mw = mn;
     }
 
     __shared__ float sm_m[4], sm_l[4], sm_a[4][kD];
