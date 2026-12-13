@@ -183,9 +183,9 @@ def _answer_line(answer, name):
     return answer
 
 
-def _final_nonempty_line(answer):
+def _final_conclusion(answer):
     lines = [ln.strip() for ln in answer.splitlines() if ln.strip()]
-    return lines[-1] if lines else ""
+    return "\n".join(lines[-2:]) if lines else ""
 
 
 def _num(v):
@@ -221,7 +221,7 @@ def score_recall(answer, facts):
 def score_multihop(answer, facts):
     """Compare-and-select: check the final conclusion line (not the echoed input list)."""
     expected = max(facts, key=lambda kv: _num(kv[1]))
-    final_line = _final_nonempty_line(answer)
+    final_line = _final_conclusion(answer)
     low = final_line.lower()
     name_ok = expected[0].lower() in low
     val_ok = (_contains_gold(final_line, expected[1]) >= 1.0

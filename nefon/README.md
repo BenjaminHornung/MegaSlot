@@ -138,6 +138,11 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--tier2-kv` | *(off)* | Enable 20 GiB host-DRAM overflow KV cache beyond VRAM capacity |
 | `--no-prefix-ring` | *(enabled)* | Disable the host-DRAM prefix cache ring |
 | `--prefix-ring-gib <GiB>` | `24` | Size of the prefix cache ring. PHOTON prefills write their 2,048-token boundaries into it; a later turn restores them instead of re-prefilling. Each 16 GiB holds about 485 boundaries and 88 recurrent states |
+| `--prefix-kv-pct <50..92>` | `67` | Percentage of `PrefixRing` bytes dedicated to KV chunks (`85` gives ~618 KV chunks / 1.26M tok + 39 state slots per 16 GiB) |
+| `--prefix-spill-dir <dir>` | *(off)* | Optional L3 NVMe spillover directory for evicted protected KV chunks, recurrent states, and per-prefix GDN checkpoints (persists across graceful restarts; mutually exclusive with `--prefix-ring-file`) |
+| `--prefix-spill-gib <GiB>` | `64` | L3 NVMe spillover disk budget in GiB when `--prefix-spill-dir` is set |
+| `--prefix-ring-file <path>` | *(off)* | Optional sparse SSD-backed `mmap` file for `PrefixRing` (`0 GiB` locked RAM; mutually exclusive with `--prefix-spill-dir`) |
+| `--mmap-ngram` | *(off)* | Read-only `mmap` of the 128 EXL3-4bpw PLE n-gram shards directly from SSD (~9.84 GiB host RAM saved, >2× faster startup) |
 | `--session-resume` | *(off)* | In-place session resume and guest requests (see below; off by default) |
 | `--version` | | Print the version and exit |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
