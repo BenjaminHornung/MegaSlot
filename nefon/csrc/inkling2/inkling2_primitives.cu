@@ -4138,12 +4138,12 @@ __device__ __forceinline__ void kvarn_accum_tile_d128(
     int pos_q,
     int rel_extent,
     int lane,
+    float* __restrict__ s_scores,
     float& m_val,
     float& l_val,
     float (&o_rot)[4])
 {
     constexpr int D = 128;
-    constexpr int G = kvarn::KVARN_GROUP;
     constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
     constexpr float INV_SQRT128 = 0.08838834764831844f;
 
@@ -4167,7 +4167,6 @@ __device__ __forceinline__ void kvarn_accum_tile_d128(
     }
     const float q_zp_bias = warp_sum(zp_part);
 
-    float scores[G];
     float tile_max = -FLT_MAX;
     for (int g = 0; g < valid_cnt; ++g) {
         const int pos_k = tile_pos_base + g;
@@ -4176,9 +4175,10 @@ __device__ __forceinline__ void kvarn_accum_tile_d128(
         float s   = __half2float(k_s_row[g]) * (dot + q_zp_bias) * INV_SQRT128;
         if (dist < rel_extent) s += bf16_to_f32(rel_row[dist]);
         if (kv_logit_bias) s += kv_logit_bias[pos_k];
-        scores[g] = s;
+        if (lane == 0) s_scores[g] = s;
         tile_max  = fmaxf(tile_max, s);
     }
+    __syncwarp();
 
     const float m_new = fmaxf(m_val, tile_max);
     const float alpha = (m_val == -FLT_MAX) ? 0.0f : __expf(m_val - m_new);
@@ -4190,12 +4190,13 @@ __device__ __forceinline__ void kvarn_accum_tile_d128(
     float tile_zp_sum = 0.0f;
     float tile_l = 0.0f;
     for (int g = 0; g < valid_cnt; ++g) {
-        const float p = __expf(scores[g] - m_new);
+        const float p = __expf(s_scores[g] - m_new);
         tile_l += p;
         const float w_scaled = p * __half2float(v_s_row[g]);
         tile_zp_sum += p * __half2float(v_zp[g]);
         kvarn::kvarn_acc_v_lane<D, V_BITS>(v_pk + g * L.v_row_bytes, w_scaled, tile_v_acc, lane);
     }
+    __syncwarp();
 
     l_val += tile_l;
     m_val  = m_new;
@@ -4257,6 +4258,8 @@ __global__ void inkling2_attention_d128_kvarn_split_kernel(
     const __nv_bfloat16* rel_row = rel_logits + (static_cast<size_t>(t) * num_q_heads + qh) * rel_extent;
 
     // 1. KVarN quantized tiles assigned to this split (tiles 1 .. min(pos_q/128, num_full_tiles-1))
+    __shared__ float s_scores[16][kvarn::KVARN_GROUP];
+    float* warp_scores = s_scores[warp];
     float m_q = -FLT_MAX;
     float l_q = 0.0f;
     float o_q[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -4268,7 +4271,7 @@ __global__ void inkling2_attention_d128_kvarn_split_kernel(
             + (static_cast<size_t>(tile_id) * num_kv_heads + kvh) * L.tile_bytes;
         kvarn_accum_tile_d128<V_BITS>(
             q_rot, tile_ptr, rel_row, kv_logit_bias,
-            tile_base, valid_cnt, pos_q, rel_extent, lane, m_q, l_q, o_q);
+            tile_base, valid_cnt, pos_q, rel_extent, lane, warp_scores, m_q, l_q, o_q);
     }
 
     // 2. Split 0 also covers rotated BF16 sink tile 0 and active rotated BF16 tail ring (all in Hadamard space)
@@ -4352,6 +4355,7 @@ __global__ void inkling2_attention_d128_kvarn_prefill_kernel(
     float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     // 1. Quantized KVarN tiles 1 .. min(pos_q/128, num_full_tiles-1)
+    __shared__ float s_scores[kvarn::KVARN_GROUP];
     const int max_q_tile = min(pos_q >> 7, num_full_tiles - 1);
     for (int tile_id = 1; tile_id <= max_q_tile; ++tile_id) {
         const int tile_base = tile_id << 7;
@@ -4360,7 +4364,7 @@ __global__ void inkling2_attention_d128_kvarn_prefill_kernel(
             + (static_cast<size_t>(tile_id) * num_kv_heads + kvh) * L.tile_bytes;
         kvarn_accum_tile_d128<V_BITS>(
             q_rot, tile_ptr, rel_row, kv_logit_bias,
-            tile_base, valid_cnt, pos_q, rel_extent, lane, m_val, l_val, o_acc);
+            tile_base, valid_cnt, pos_q, rel_extent, lane, s_scores, m_val, l_val, o_acc);
     }
     // 2. Rotated BF16 sink tile 0 (all in Hadamard space)
     kvarn_accum_bf16_slice(
