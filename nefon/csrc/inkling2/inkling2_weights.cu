@@ -344,19 +344,20 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
         const int vocab_sz = static_cast<int>(ti.shape[0]);
         const int row_words = static_cast<int>(ti.shape[1]);
         const int groups = static_cast<int>(si.shape[0]);
-        const int K_bits = (row_words / groups - 1) / 16;
+        const int group_dim = (si.shape.size() >= 2) ? static_cast<int>(si.shape[1]) : 128;
+        const int K_bits = ((row_words / groups) - 1) * 16 / group_dim;
         int16_t* d_etr = nullptr;
         half* d_esg = nullptr;
         HF_CUDA_CHECK(cudaMalloc(&d_etr, ti.nbytes));
-        HF_CUDA_CHECK(cudaMalloc(&d_esg, size_t(groups) * 128 * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&d_esg, size_t(groups) * group_dim * sizeof(half)));
         st.copy_to_gpu("model.llm.embed.trellis", d_etr, ti.nbytes, stream);
         {
-            std::vector<half> h_sg(size_t(groups) * 128);
+            std::vector<half> h_sg(size_t(groups) * group_dim);
             copy_f16_host(st, "model.llm.embed.signs", h_sg.data(), h_sg.size());
             HF_CUDA_CHECK(cudaMemcpyAsync(d_esg, h_sg.data(), h_sg.size() * sizeof(half), cudaMemcpyHostToDevice, stream));
         }
         embed_weight = arena.alloc_typed<__nv_bfloat16>(size_t(vocab_sz) * cfg.hidden_size, "embed.bf16_dq");
-        launch_exl3_embed_dequant_bf16(d_etr, d_esg, embed_weight, vocab_sz, cfg.hidden_size, groups, K_bits, stream);
+        launch_exl3_embed_dequant_bf16(d_etr, d_esg, embed_weight, vocab_sz, cfg.hidden_size, groups, group_dim, K_bits, stream);
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         HF_CUDA_CHECK(cudaFree(d_etr));
         HF_CUDA_CHECK(cudaFree(d_esg));
@@ -394,6 +395,10 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
     }
 
     // Physical layers 0..num_physical_layers-1
+    // ExLlamaV3 exports attn_res.attn_queries as 0-based (0..22 for layers 1..23) while HF uses 1..23.
+    const bool attn_q_zero_based =
+        !st.has_tensor("model.llm.attn_res.attn_queries." + std::to_string(cfg.num_physical_layers - 1)) &&
+        st.has_tensor("model.llm.attn_res.attn_queries.0");
     layers.resize(cfg.num_physical_layers);
     for (int l = 0; l < cfg.num_physical_layers; ++l) {
         auto& lw = layers[l];
@@ -405,7 +410,8 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
 
         // Block attention residual queries
         if (l > 0) {
-            lw.attn_res_query = load_f32(st, "model.llm.attn_res.attn_queries." + std::to_string(l), arena, stream);
+            const int aq_idx = attn_q_zero_based ? (l - 1) : l;
+            lw.attn_res_query = load_f32(st, "model.llm.attn_res.attn_queries." + std::to_string(aq_idx), arena, stream);
         }
         lw.mlp_res_query = load_f32(st, "model.llm.attn_res.mlp_queries." + std::to_string(l), arena, stream);
 
@@ -425,6 +431,22 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
         load_linear_bf16_or_exl3(st, lp + ".attn.wv_dv",     lw.wv,        &lw.wv_exl3,        arena, stream);
         load_linear_bf16_or_exl3(st, lp + ".attn.wo_ud",     lw.wo,        &lw.wo_exl3,        arena, stream);
         load_linear_bf16_or_exl3(st, lp + ".attn.gate_attn", lw.gate_attn, &lw.gate_attn_exl3, arena, stream);
+        if (std::getenv("NEFON_NO_Q4_DECODE") == nullptr) {
+            auto make_q4_shadow = [&](const __nv_bfloat16* src_bf16, Q4Matrix& dst, int N, int K, const char* tag) {
+                if (src_bf16 == nullptr || (K & 31) != 0) return;
+                dst.w     = arena.alloc_typed<uint8_t>(size_t(N) * (K / 2), tag);
+                dst.scale = arena.alloc_typed<__nv_bfloat16>(size_t(N) * (K / 32), tag);
+                launch_quantize_bf16_to_q4(src_bf16, dst.w, dst.scale, N, K, stream);
+            };
+            const int D    = cfg.head_dim;
+            const int qdim = cfg.num_attention_heads * D;
+            const int kvdim = cfg.num_key_value_heads * D;
+            make_q4_shadow(lw.wq,        lw.wq_q4,        qdim,  H,    "attn_wq_q4");
+            make_q4_shadow(lw.wk,        lw.wk_q4,        kvdim, H,    "attn_wk_q4");
+            make_q4_shadow(lw.wv,        lw.wv_q4,        kvdim, H,    "attn_wv_q4");
+            make_q4_shadow(lw.wo,        lw.wo_q4,        H,     qdim, "attn_wo_q4");
+            make_q4_shadow(lw.gate_attn, lw.gate_attn_q4, qdim,  H,    "attn_gate_q4");
+        }
         lw.sink_proj    = load_bf16(st, lp + ".attn.attn_sink_proj.weight", arena, stream);
         load_linear_bf16_or_exl3(st, lp + ".attn.wr_du",     lw.wr_du,     nullptr,            arena, stream, /*force_bf16=*/true);
         lw.rel_proj     = load_bf16(st, lp + ".attn.rel_logits_proj.proj", arena, stream);

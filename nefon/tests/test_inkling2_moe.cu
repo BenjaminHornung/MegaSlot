@@ -390,6 +390,66 @@ int main() {
         std::printf("  EXL3 %d-bpw MoE max_err vs dequant BF16 ref = %.6f\n", bits, max_e);
         check(max_e < 2e-2f, bits == 4 ? "EXL3 4-bpw MoE matches dequant BF16 ref" : "EXL3 6-bpw MoE matches dequant BF16 ref");
 
+        // Also test batched WMMA EXL3 MoE path (T=70 -> exercises full BM=64 tile + 6-token tail)
+        {
+            const int T_b = 70;
+            std::vector<__nv_bfloat16> hxb(T_b * H_ex);
+            std::vector<int32_t> hidxb(T_b * K_ex);
+            std::vector<float> htwb(T_b * K_ex);
+            for (int i = 0; i < T_b * H_ex; ++i) hxb[i] = to_bf16(float(int(nxt() % 200) - 100) * 0.01f);
+            for (int t = 0; t < T_b; ++t) {
+                hidxb[t * K_ex + 0] = 0; // expert 0 receives all 70 tokens (> 64!)
+                hidxb[t * K_ex + 1] = 1 + (t % (E_ex - 1));
+                htwb[t * K_ex + 0]  = 0.65f;
+                htwb[t * K_ex + 1]  = 0.35f;
+            }
+            __nv_bfloat16 *dxb, *dinterb, *dout_b, *dout_bref, *dw2pb;
+            int32_t *didxb, *dcnt, *doff, *dsort;
+            float* dtwb;
+            chk(cudaMalloc(&dxb,       hxb.size() * 2), "alloc dxb");
+            chk(cudaMalloc(&dinterb,   size_t(T_b) * K_ex * I_ex * 2), "alloc dinterb");
+            chk(cudaMalloc(&dout_b,    size_t(T_b) * H_ex * 2), "alloc dout_b");
+            chk(cudaMalloc(&dout_bref, size_t(T_b) * H_ex * 2), "alloc dout_bref");
+            chk(cudaMalloc(&dw2pb,     size_t(T_b) * K_ex * H_ex * 2), "alloc dw2pb");
+            chk(cudaMalloc(&didxb,     hidxb.size() * 4), "alloc didxb");
+            chk(cudaMalloc(&dtwb,      htwb.size() * 4), "alloc dtwb");
+            chk(cudaMalloc(&dcnt,      size_t(E_ex) * 4), "alloc dcnt");
+            chk(cudaMalloc(&doff,      size_t(E_ex + 1) * 4), "alloc doff");
+            chk(cudaMalloc(&dsort,     size_t(T_b) * K_ex * 4), "alloc dsort");
+            chk(cudaMemcpy(dxb,   hxb.data(),   hxb.size() * 2,   cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(didxb, hidxb.data(), hidxb.size() * 4, cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(dtwb,  htwb.data(),  htwb.size() * 4,  cudaMemcpyHostToDevice), "h2d");
+
+            hf::inkling2::MoePrefillScratch scb{};
+            scb.expert_counts  = dcnt;
+            scb.expert_offsets = doff;
+            scb.sorted_pairs   = dsort;
+            scb.w2_partial     = dw2pb;
+
+            hf::inkling2::launch_moe_exl3_bf16(
+                dxb, didxb, dtwb, ev, dinterb, dout_b,
+                T_b, H_ex, I_ex, K_ex, GATE_CAP, UP_CAP, nullptr, &scb, E_ex);
+            hf::inkling2::launch_moe_bf16(
+                dxb, didxb, dtwb, bv, dinterb, dout_bref,
+                T_b, H_ex, I_ex, K_ex, GATE_CAP, UP_CAP, nullptr, nullptr, E_ex);
+            chk(cudaDeviceSynchronize(), "sync exl3 moe batched");
+
+            std::vector<__nv_bfloat16> hob(T_b * H_ex), hobr(T_b * H_ex);
+            chk(cudaMemcpy(hob.data(),  dout_b,    hob.size() * 2,  cudaMemcpyDeviceToHost), "d2h");
+            chk(cudaMemcpy(hobr.data(), dout_bref, hobr.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+            float max_eb = 0.0f;
+            for (int i = 0; i < T_b * H_ex; ++i) {
+                max_eb = std::max(max_eb, std::fabs(from_bf16(hob[i]) - from_bf16(hobr[i])));
+            }
+            std::printf("  EXL3 %d-bpw MoE batched WMMA (T=70) max_err = %.6f\n", bits, max_eb);
+            check(max_eb < 2e-2f, bits == 4 ? "EXL3 4-bpw MoE batched WMMA (T=70) matches ref" : "EXL3 6-bpw MoE batched WMMA (T=70) matches ref");
+
+            chk(cudaFree(dxb), "free"); chk(cudaFree(dinterb), "free");
+            chk(cudaFree(dout_b), "free"); chk(cudaFree(dout_bref), "free");
+            chk(cudaFree(dw2pb), "free"); chk(cudaFree(didxb), "free"); chk(cudaFree(dtwb), "free");
+            chk(cudaFree(dcnt), "free"); chk(cudaFree(doff), "free"); chk(cudaFree(dsort), "free");
+        }
+
         // Also check launch_exl3_linear vs dequantized expert 0 gate_proj
         void* d_lin_sc = nullptr;
         half* dx_f16 = nullptr;

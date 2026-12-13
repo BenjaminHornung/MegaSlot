@@ -201,7 +201,8 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     moe_scratch_.out_f32        = arena_.alloc_typed<float>((size_t)T * H, "moe_out_f32");
     moe_scratch_.w2_partial     = arena_.alloc_typed<__nv_bfloat16>((size_t)T * cfg.num_experts_per_tok * H, "moe_w2_partial");
 
-    d_logits_ = arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * cfg.unpadded_vocab_size, "logits");
+    const int logits_stride = std::max(cfg.unpadded_vocab_size, weights_.unembed_exl3.out_features);
+    d_logits_ = arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * logits_stride, "logits");
     if (weights_.has_exl3_linears()) {
         const size_t max_dim = static_cast<size_t>(std::max(H, H_q * D));
         d_exl3_scratch_ = arena_.alloc(64ULL << 20, "exl3_scratch");
@@ -555,6 +556,16 @@ void Inkling2Engine::project_unembed_f32(const __nv_bfloat16* x_bf16, float* log
     if (weights_.unembed_exl3.trellis != nullptr) {
         launch_bf16_to_f16(x_bf16, d_exl3_x_f16_, M * H, stream_);
         launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, weights_.unembed_exl3, logits_f32, nullptr, M, stream_);
+        if (M > 1 && weights_.unembed_exl3.out_features > cfg.unpadded_vocab_size) {
+            // Compact padded EXL3 row stride (e.g. 201088) -> unpadded_vocab_size (e.g. 200058)
+            for (int m = 1; m < M; ++m) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    logits_f32 + static_cast<size_t>(m) * cfg.unpadded_vocab_size,
+                    logits_f32 + static_cast<size_t>(m) * weights_.unembed_exl3.out_features,
+                    static_cast<size_t>(cfg.unpadded_vocab_size) * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream_));
+            }
+        }
     } else if (weights_.unembed_q4.w != nullptr) {
         launch_gemv_q4_to_f32(x_bf16, weights_.unembed_q4.w, weights_.unembed_q4.scale, logits_f32, M, cfg.unpadded_vocab_size, H, stream_);
     } else if (weights_.unembed_i8.w != nullptr) {
@@ -1226,13 +1237,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
             num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
         const float* last_h = d_mlp_in_ + (size_t)(num_tokens - 1) * H;
         launch_rmsnorm_f32_to_bf16(last_h, weights_.final_norm, d_proj_bf16_, 1, H, cfg.rms_norm_eps, stream_);
-        if (weights_.unembed_q4.w != nullptr) {
-            launch_gemv_q4_to_f32(d_proj_bf16_, weights_.unembed_q4.w, weights_.unembed_q4.scale, d_logits_, 1, cfg.unpadded_vocab_size, H, stream_);
-        } else if (weights_.unembed_i8.w != nullptr) {
-            launch_gemv_int8_to_f32(d_proj_bf16_, weights_.unembed_i8.w, weights_.unembed_i8.scale, d_logits_, 1, cfg.unpadded_vocab_size, H, stream_);
-        } else {
-            gemm_bf16_to_f32(d_proj_bf16_, weights_.unembed, d_logits_, 1, cfg.unpadded_vocab_size, H);
-        }
+        project_unembed_f32(d_proj_bf16_, d_logits_, 1);
         launch_softcap_f32(d_logits_, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream_);
     }
     double ts6 = now_ms(); t_unembed = ts6 - ts5;

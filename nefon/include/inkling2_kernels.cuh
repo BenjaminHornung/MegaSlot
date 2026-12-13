@@ -375,6 +375,15 @@ void launch_f16_to_bf16(
     int num_elements,
     cudaStream_t stream);
 
+// Quantize a BF16 [N, K] weight matrix into symmetric group-32 Q4_0 (w [N, K/2], scale [N, K/32] BF16) on GPU.
+void launch_quantize_bf16_to_q4(
+    const __nv_bfloat16* src_bf16,
+    uint8_t* dst_q4,
+    __nv_bfloat16* dst_scale,
+    int N,
+    int K,
+    cudaStream_t stream);
+
 // Universal EXL3 trellis dequantizer (bits in 1..8, mul1 codebook) -> contiguous [N, K] BF16.
 // Used as load-time fallback for non-4/6 bpw EXL3 tensors (e.g. 2/3/5/8 bpw).
 void launch_exl3_dequant_to_bf16(
@@ -389,12 +398,13 @@ void launch_exl3_dequant_to_bf16(
 
 // ExLlamaV3 tail-biting ring embedding table dequantizer (embed.trellis + embed.signs) -> [vocab, H] BF16.
 void launch_exl3_embed_dequant_bf16(
-    const int16_t* trellis_rows, // [vocab, groups * (1 + 16 * K_bits)]
-    const half* signs,           // [groups, 128]
+    const int16_t* trellis_rows, // [vocab, groups * (1 + group_dim * K_bits / 16)]
+    const half* signs,           // [groups, group_dim]
     __nv_bfloat16* out_bf16,     // [vocab, hidden_size]
     int vocab_size,
     int hidden_size,
     int groups,
+    int group_dim,
     int K_bits,
     cudaStream_t stream);
 
