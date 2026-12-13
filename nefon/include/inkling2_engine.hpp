@@ -103,6 +103,8 @@ private:
         int8_t* v_cache_i8     = nullptr;      // [cache_slots, H_kv, D] (INT8 global)
         __nv_bfloat16* k_scale = nullptr;      // [cache_slots, H_kv, 4] (INT8 global)
         __nv_bfloat16* v_scale = nullptr;      // [cache_slots, H_kv, 4] (INT8 global)
+        __nv_bfloat16* k_blk_min = nullptr;    // [cache_slots/64, H_kv, 128] Quest min box
+        __nv_bfloat16* k_blk_max = nullptr;    // [cache_slots/64, H_kv, 128] Quest max box
         float* k_conv_state    = nullptr;      // [H_kv * D, 3]
         float* v_conv_state    = nullptr;      // [H_kv * D, 3]
         float* attn_conv_state = nullptr;      // [H, 3]
@@ -227,6 +229,8 @@ private:
     __nv_bfloat16* d_sinks_     = nullptr; // [T, H_q]
     __nv_bfloat16* d_attn_out_  = nullptr; // [T, H_q * D]
     float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, 8, 130] Split-KV decode scratch
+    int32_t* d_sparse_blocks_   = nullptr; // [H_kv, 128] Quest sparse selected block indices
+    bool sparse_global_kv_      = true;    // Quest Min-Max sparse block attention for global INT8 layers
     float* d_kv_logit_bias_     = nullptr; // [max_seq_len] per-KV-slot bias (0.0 exact, log(4) C=4)
     __nv_bfloat16* d_gate_out_  = nullptr; // [T, H_q * D]
     __nv_bfloat16* d_proj_bf16_ = nullptr; // [T, H]

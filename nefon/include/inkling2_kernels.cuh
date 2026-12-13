@@ -453,6 +453,20 @@ void launch_kv_cache_write_int8(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr);
 
+// Update per-64-token Quest K min/max bounding boxes for INT8 global KV cache (head_dim == 128):
+//   k_blk_min, k_blk_max: [max_blocks, num_kv_heads, 128] BF16
+void launch_kv_update_k_minmax_int8(
+    const int8_t* k_cache_i8,
+    const __nv_bfloat16* k_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int num_tokens,
+    int start_pos,
+    int num_kv_heads,
+    int cache_slots,
+    cudaStream_t stream,
+    const int32_t* d_pos = nullptr);
+
 // Inkling-2 Causal Attention reading per-group-32 INT8 KV cache (head_dim == 128):
 void launch_inkling2_attention_int8kv(
     const __nv_bfloat16* q,
@@ -474,7 +488,10 @@ void launch_inkling2_attention_int8kv(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr,
     float* split_scratch = nullptr,
-    const float* kv_logit_bias = nullptr);
+    const float* kv_logit_bias = nullptr,
+    const __nv_bfloat16* k_blk_min = nullptr,
+    const __nv_bfloat16* k_blk_max = nullptr,
+    int32_t* sparse_blk_scratch = nullptr);
 
 // Relative position logits: out[t, h, e] = sum_{r=0..d_rel-1} rel_st[t, h, r] * rel_proj[r, e]
 // Replaces hipblasGemmEx for M=1 decode so the entire decode pass is 100% HIP-graph capturable.

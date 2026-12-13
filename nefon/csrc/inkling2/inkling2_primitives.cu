@@ -2156,6 +2156,317 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
     }
 }
 
+// ============================================================================
+// Quest Min-Max Sparse Block Attention for INT8 Global KV Layers (B=64, D=128)
+// ============================================================================
+static constexpr int INK2_SPARSE_BLK       = 64;
+static constexpr int INK2_SPARSE_SINK_BLKS = 2;    // first 128 tokens always exact
+static constexpr int INK2_SPARSE_REC_BLKS  = 16;   // last 1,024 tokens always exact
+static constexpr int INK2_SPARSE_TOPK_BLKS = 96;   // top 96 middle blocks = 6,144 tokens
+static constexpr int INK2_SPARSE_MAX_SEL   = INK2_SPARSE_SINK_BLKS + INK2_SPARSE_TOPK_BLKS + INK2_SPARSE_REC_BLKS; // 114
+static constexpr int INK2_SPARSE_STRIDE    = 128;  // ints per kv_head in sparse_blk_scratch
+
+// Recompute exact elementwise min/max over each touched 64-token block directly from INT8 K cache.
+// Grid: (num_kv_heads, num_touched_blocks), Block: 128 threads (1 thread per head_dim).
+__global__ void __launch_bounds__(128) inkling2_update_k_minmax_int8_kernel(
+    const int8_t* __restrict__ k_cache_i8,
+    const __nv_bfloat16* __restrict__ k_scale,
+    __nv_bfloat16* __restrict__ k_blk_min,
+    __nv_bfloat16* __restrict__ k_blk_max,
+    int num_tokens,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int num_kv_heads,
+    int cache_slots)
+{
+    const int kvh = blockIdx.x;
+    const int d   = threadIdx.x; // 0..127
+    const int grp = d >> 5;      // 0..3
+    const int base_pos = d_pos ? *d_pos : start_pos;
+    const int end_pos  = min(cache_slots, base_pos + num_tokens);
+    const int blk0     = base_pos / INK2_SPARSE_BLK;
+    const int blk      = blk0 + blockIdx.y;
+    const int t_beg    = blk * INK2_SPARSE_BLK;
+    if (t_beg >= end_pos) return;
+    const int t_end    = min(end_pos, t_beg + INK2_SPARSE_BLK);
+
+    float mn = FLT_MAX;
+    float mx = -FLT_MAX;
+    for (int t = t_beg; t < t_end; ++t) {
+        const size_t k_off  = ((size_t)t * num_kv_heads + kvh) * 128 + d;
+        const size_t sc_off = ((size_t)t * num_kv_heads + kvh) * 4 + grp;
+        const float v = float(k_cache_i8[k_off]) * bf16_to_f32(k_scale[sc_off]);
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    const size_t out_off = ((size_t)blk * num_kv_heads + kvh) * 128 + d;
+    k_blk_min[out_off] = f32_to_bf16(mn);
+    k_blk_max[out_off] = f32_to_bf16(mx);
+}
+
+// Select up to INK2_SPARSE_MAX_SEL (114) blocks per KV head via Quest Min-Max upper bound.
+// Grid: (num_kv_heads), Block: 256 threads (8 warps).
+__global__ void __launch_bounds__(256) inkling2_sparse_select_blocks_kernel(
+    const __nv_bfloat16* __restrict__ q,          // [T, H_q, 128]
+    const __nv_bfloat16* __restrict__ k_blk_min,  // [max_blks, H_kv, 128]
+    const __nv_bfloat16* __restrict__ k_blk_max,  // [max_blks, H_kv, 128]
+    const float* __restrict__ kv_logit_bias,      // nullable [max_seq]
+    int32_t* __restrict__ out_blocks,             // [H_kv, 128]: [0]=cnt, [1..cnt]=blk_ids
+    int num_tokens,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int num_q_heads,
+    int num_kv_heads)
+{
+    __shared__ float s_q[8][128];
+    __shared__ float s_scores[2048];
+
+    const int kvh  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gqa  = min(8, num_q_heads / num_kv_heads);
+
+    const int base_pos  = d_pos ? *d_pos : start_pos;
+    const int max_pos_q = base_pos + num_tokens - 1;
+    const int total_blks = (max_pos_q / INK2_SPARSE_BLK) + 1;
+    int32_t* dst = out_blocks + (size_t)kvh * INK2_SPARSE_STRIDE;
+
+    if (total_blks <= INK2_SPARSE_MAX_SEL) {
+        if (tid == 0) dst[0] = total_blks;
+        for (int b = tid; b < total_blks; b += 256) dst[1 + b] = b;
+        return;
+    }
+
+    // Load Q of anchor token (t=0) for all GQA heads in this KV group
+    for (int idx = tid; idx < gqa * 128; idx += 256) {
+        const int g = idx >> 7;
+        const int d = idx & 127;
+        const int qh = kvh * gqa + g;
+        s_q[g][d] = bf16_to_f32(q[(size_t)qh * 128 + d]);
+    }
+    __syncthreads();
+
+    const int rec_beg  = total_blks - INK2_SPARSE_REC_BLKS;
+    const int mid_cnt  = min(2048, rec_beg - INK2_SPARSE_SINK_BLKS);
+    const uint2* kmin_u2 = reinterpret_cast<const uint2*>(k_blk_min);
+    const uint2* kmax_u2 = reinterpret_cast<const uint2*>(k_blk_max);
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
+
+    for (int mi = warp; mi < mid_cnt; mi += 8) {
+        const int blk = INK2_SPARSE_SINK_BLKS + mi;
+        const size_t off = ((size_t)blk * num_kv_heads + kvh) * 32 + lane;
+        const uint2 mnv = kmin_u2[off];
+        const uint2 mxv = kmax_u2[off];
+        const __nv_bfloat162* mnp = reinterpret_cast<const __nv_bfloat162*>(&mnv);
+        const __nv_bfloat162* mxp = reinterpret_cast<const __nv_bfloat162*>(&mxv);
+        const float mn0 = bf16_to_f32(mnp[0].x), mn1 = bf16_to_f32(mnp[0].y);
+        const float mn2 = bf16_to_f32(mnp[1].x), mn3 = bf16_to_f32(mnp[1].y);
+        const float mx0 = bf16_to_f32(mxp[0].x), mx1 = bf16_to_f32(mxp[0].y);
+        const float mx2 = bf16_to_f32(mxp[1].x), mx3 = bf16_to_f32(mxp[1].y);
+
+        float best_g = -FLT_MAX;
+        const int d0 = lane * 4;
+        for (int g = 0; g < gqa; ++g) {
+            const float q0 = s_q[g][d0 + 0], q1 = s_q[g][d0 + 1];
+            const float q2 = s_q[g][d0 + 2], q3 = s_q[g][d0 + 3];
+            float dot = fmaxf(q0 * mn0, q0 * mx0) + fmaxf(q1 * mn1, q1 * mx1) +
+                        fmaxf(q2 * mn2, q2 * mx2) + fmaxf(q3 * mn3, q3 * mx3);
+            float sc = warp_sum(dot) * INV_SQRT128;
+            if (sc > best_g) best_g = sc;
+        }
+        if (lane == 0) {
+            if (kv_logit_bias) best_g += kv_logit_bias[blk * INK2_SPARSE_BLK];
+            s_scores[mi] = best_g;
+        }
+    }
+    __syncthreads();
+
+    // Thread 0 extracts exact top-96 middle blocks via min-heap in shared memory (0 scratch!)
+    __shared__ float   heap_v[INK2_SPARSE_TOPK_BLKS];
+    __shared__ int32_t heap_i[INK2_SPARSE_TOPK_BLKS];
+    if (tid == 0) {
+        for (int k = 0; k < INK2_SPARSE_TOPK_BLKS; ++k) {
+            heap_v[k] = -FLT_MAX;
+            heap_i[k] = INK2_SPARSE_SINK_BLKS + k;
+        }
+        for (int mi = 0; mi < mid_cnt; ++mi) {
+            const float v = s_scores[mi];
+            if (v <= heap_v[0]) continue;
+            heap_v[0] = v;
+            heap_i[0] = INK2_SPARSE_SINK_BLKS + mi;
+            int p = 0;
+            while (true) {
+                int l = 2 * p + 1;
+                if (l >= INK2_SPARSE_TOPK_BLKS) break;
+                int r = l + 1;
+                int sm = (r < INK2_SPARSE_TOPK_BLKS && heap_v[r] < heap_v[l]) ? r : l;
+                if (heap_v[p] <= heap_v[sm]) break;
+                float tv = heap_v[p]; heap_v[p] = heap_v[sm]; heap_v[sm] = tv;
+                int32_t ti = heap_i[p]; heap_i[p] = heap_i[sm]; heap_i[sm] = ti;
+                p = sm;
+            }
+        }
+        int out_n = 0;
+        for (int b = 0; b < INK2_SPARSE_SINK_BLKS; ++b) dst[1 + out_n++] = b;
+        for (int k = 0; k < INK2_SPARSE_TOPK_BLKS; ++k) dst[1 + out_n++] = heap_i[k];
+        for (int b = rec_beg; b < total_blks; ++b) dst[1 + out_n++] = b;
+        dst[0] = out_n;
+    }
+}
+
+// GQA-shared Split-KV Sparse Decode/Verify Attention over selected 64-token INT8 KV blocks
+template <int TILE_M>
+__global__ void inkling2_attention_d128_gqa_split_int8kv_sparse_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const int8_t* __restrict__ k_cache_i8,
+    const int8_t* __restrict__ v_cache_i8,
+    const __nv_bfloat16* __restrict__ k_scale,
+    const __nv_bfloat16* __restrict__ v_scale,
+    const __nv_bfloat16* __restrict__ rel_logits,
+    const __nv_bfloat16* __restrict__ sinks,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ split_scratch,
+    const int32_t* __restrict__ sparse_blocks,
+    int num_tokens,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int num_splits,
+    const float* __restrict__ kv_logit_bias)
+{
+    constexpr int BK = 8;
+    __shared__ uint32_t s_K[BK][32];
+    __shared__ uint32_t s_V[BK][32];
+    __shared__ float s_KS[BK][4];
+    __shared__ float s_VS[BK][4];
+
+    const int kvh  = blockIdx.x;
+    const int sp   = blockIdx.y;
+    const int t0   = blockIdx.z * TILE_M;
+    const int cnt  = min(TILE_M, num_tokens - t0);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp  = lane >> 3;
+    const int gqa  = num_q_heads / num_kv_heads;
+    const int qh   = kvh * gqa + warp;
+    const int kv_stride_u32 = num_kv_heads * 32;
+
+    float q0[TILE_M], q1[TILE_M], q2[TILE_M], q3[TILE_M];
+    float m[TILE_M], l[TILE_M];
+    float a0[TILE_M], a1[TILE_M], a2[TILE_M], a3[TILE_M];
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; ++tm) {
+        const int t_idx = (tm < cnt) ? (t0 + tm) : t0;
+        const uint2 qv = reinterpret_cast<const uint2*>(
+            q + ((size_t)t_idx * num_q_heads + qh) * 128)[lane];
+        const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        q0[tm] = bf16_to_f32(qp[0].x);
+        q1[tm] = bf16_to_f32(qp[0].y);
+        q2[tm] = bf16_to_f32(qp[1].x);
+        q3[tm] = bf16_to_f32(qp[1].y);
+        m[tm]  = -FLT_MAX;
+        l[tm]  = 0.0f;
+        a0[tm] = 0.0f; a1[tm] = 0.0f; a2[tm] = 0.0f; a3[tm] = 0.0f;
+    }
+
+    const int base_pos  = d_pos ? *d_pos : start_pos;
+    const int max_pos_q = base_pos + t0 + cnt - 1;
+    const int32_t* blk_list = sparse_blocks + (size_t)kvh * INK2_SPARSE_STRIDE;
+    const int num_sel   = blk_list[0];
+    const int blks_per_sp = (num_sel + num_splits - 1) / num_splits;
+    const int bi_beg    = sp * blks_per_sp;
+    const int bi_end    = min(num_sel, bi_beg + blks_per_sp);
+
+    const uint32_t* k_base = reinterpret_cast<const uint32_t*>(k_cache_i8);
+    const uint32_t* v_base = reinterpret_cast<const uint32_t*>(v_cache_i8);
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
+
+    for (int bi = bi_beg; bi < bi_end; ++bi) {
+        const int blk = blk_list[1 + bi];
+        const int b_start = blk * INK2_SPARSE_BLK;
+        const int b_end   = min(max_pos_q + 1, b_start + INK2_SPARSE_BLK);
+        for (int kb = b_start; kb < b_end; kb += BK) {
+            const int bk_cnt = min(BK, b_end - kb);
+            for (int idx = tid; idx < bk_cnt * 32; idx += blockDim.x) {
+                const int j = idx >> 5;
+                const int col = idx & 31;
+                const int pos_k = kb + j;
+                const size_t kv_off = (size_t)pos_k * kv_stride_u32 + (size_t)kvh * 32 + col;
+                s_K[j][col] = k_base[kv_off];
+                s_V[j][col] = v_base[kv_off];
+                if (col < 4) {
+                    const size_t sc_off = ((size_t)pos_k * num_kv_heads + kvh) * 4 + col;
+                    s_KS[j][col] = bf16_to_f32(k_scale[sc_off]);
+                    s_VS[j][col] = bf16_to_f32(v_scale[sc_off]);
+                }
+            }
+            __syncthreads();
+
+            for (int j = 0; j < bk_cnt; ++j) {
+                const int pos_k = kb + j;
+                const uint32_t kv = s_K[j][lane];
+                const uint32_t vv = s_V[j][lane];
+                const int8_t* kb_p = reinterpret_cast<const int8_t*>(&kv);
+                const int8_t* vb_p = reinterpret_cast<const int8_t*>(&vv);
+                const float ks = s_KS[j][grp];
+                const float vs = s_VS[j][grp];
+                const float k0 = float(kb_p[0]) * ks, k1 = float(kb_p[1]) * ks;
+                const float k2 = float(kb_p[2]) * ks, k3 = float(kb_p[3]) * ks;
+                const float v0 = float(vb_p[0]) * vs, v1 = float(vb_p[1]) * vs;
+                const float v2 = float(vb_p[2]) * vs, v3 = float(vb_p[3]) * vs;
+
+#pragma unroll
+                for (int tm = 0; tm < TILE_M; ++tm) {
+                    if (tm < cnt) {
+                        const int pos_q = base_pos + t0 + tm;
+                        const int dist  = pos_q - pos_k;
+                        if (dist >= 0) {
+                            float dot = q0[tm] * k0 + q1[tm] * k1 + q2[tm] * k2 + q3[tm] * k3;
+                            float score = warp_sum(dot) * INV_SQRT128;
+                            if (dist < rel_extent) {
+                                const __nv_bfloat16* rel_row =
+                                    rel_logits + ((size_t)(t0 + tm) * num_q_heads + qh) * rel_extent;
+                                score += bf16_to_f32(rel_row[dist]);
+                            }
+                            if (kv_logit_bias) score += kv_logit_bias[pos_k];
+                            const float m_new = fmaxf(m[tm], score);
+                            const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : expf(m[tm] - m_new);
+                            const float p = expf(score - m_new);
+                            l[tm]  = l[tm]  * alpha + p;
+                            a0[tm] = a0[tm] * alpha + p * v0;
+                            a1[tm] = a1[tm] * alpha + p * v1;
+                            a2[tm] = a2[tm] * alpha + p * v2;
+                            a3[tm] = a3[tm] * alpha + p * v3;
+                            m[tm]  = m_new;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; ++tm) {
+        if (tm < cnt) {
+            const size_t slot_idx = ((size_t)(t0 + tm) * num_q_heads + qh) * num_splits + sp;
+            float* dst = split_scratch + slot_idx * 130;
+            if (lane == 0) {
+                dst[0] = m[tm];
+                dst[1] = l[tm];
+            }
+            dst[2 + lane * 4 + 0] = a0[tm];
+            dst[2 + lane * 4 + 1] = a1[tm];
+            dst[2 + lane * 4 + 2] = a2[tm];
+            dst[2 + lane * 4 + 3] = a3[tm];
+        }
+    }
+}
+
 // Training-free PHOTON C=4 RMS-preserving pooling (4 consecutive tokens -> 1 coarse token)
 template <int BLOCK_THREADS, typename T>
 __global__ void photon_rms_pool4_kernel(
@@ -3096,6 +3407,33 @@ void launch_inkling2_attention_bf16(
         start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
 }
 
+void launch_kv_update_k_minmax_int8(
+    const int8_t* k_cache_i8,
+    const __nv_bfloat16* k_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int num_tokens,
+    int start_pos,
+    int num_kv_heads,
+    int cache_slots,
+    cudaStream_t stream,
+    const int32_t* d_pos)
+{
+    if (num_tokens <= 0 || k_blk_min == nullptr || k_blk_max == nullptr) return;
+    int num_blks;
+    if (d_pos != nullptr) {
+        num_blks = (num_tokens + INK2_SPARSE_BLK - 1) / INK2_SPARSE_BLK + 1;
+    } else {
+        const int blk0 = start_pos / INK2_SPARSE_BLK;
+        const int blk1 = (start_pos + num_tokens - 1) / INK2_SPARSE_BLK;
+        num_blks = blk1 - blk0 + 1;
+    }
+    dim3 grid(num_kv_heads, num_blks);
+    inkling2_update_k_minmax_int8_kernel<<<grid, 128, 0, stream>>>(
+        k_cache_i8, k_scale, k_blk_min, k_blk_max,
+        num_tokens, start_pos, d_pos, num_kv_heads, cache_slots);
+}
+
 void launch_inkling2_attention_int8kv(
     const __nv_bfloat16* q,
     const int8_t* k_cache_i8,
@@ -3116,7 +3454,10 @@ void launch_inkling2_attention_int8kv(
     cudaStream_t stream,
     const int32_t* d_pos,
     float* split_scratch,
-    const float* kv_logit_bias)
+    const float* kv_logit_bias,
+    const __nv_bfloat16* k_blk_min,
+    const __nv_bfloat16* k_blk_max,
+    int32_t* sparse_blk_scratch)
 {
     if (num_tokens <= 0 || head_dim != 128) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -3132,6 +3473,26 @@ void launch_inkling2_attention_int8kv(
     if (num_tokens <= 8 && gqa >= 2 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
         constexpr int S = 8;
         const int block_threads = gqa * 32;
+        if (sliding_window <= 0 && k_blk_min != nullptr && k_blk_max != nullptr && sparse_blk_scratch != nullptr) {
+            inkling2_sparse_select_blocks_kernel<<<num_kv_heads, 256, 0, stream>>>(
+                q, k_blk_min, k_blk_max, kv_logit_bias, sparse_blk_scratch,
+                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads);
+            if (num_tokens == 1) {
+                dim3 grid(num_kv_heads, S, 1);
+                inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<1><<<grid, block_threads, 0, stream>>>(
+                    q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
+                    sparse_blk_scratch, 1, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
+            } else {
+                dim3 grid(num_kv_heads, S, (num_tokens + 3) / 4);
+                inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<4><<<grid, block_threads, 0, stream>>>(
+                    q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
+                    sparse_blk_scratch, num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
+            }
+            dim3 rgrid(num_q_heads, num_tokens);
+            inkling2_attention_d128_gqa_reduce_kernel<<<rgrid, 32, 0, stream>>>(
+                split_scratch, sinks, out, num_q_heads, S);
+            return;
+        }
         if (num_tokens == 1) {
             dim3 grid(num_kv_heads, S, 1);
             inkling2_attention_d128_gqa_split_int8kv_kernel<1><<<grid, block_threads, 0, stream>>>(

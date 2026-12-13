@@ -105,6 +105,10 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     if (const char* env_bf16_kv = std::getenv("NEFON_INK2_BF16_KV"); env_bf16_kv && env_bf16_kv[0] == '1') {
         opts_.int8_global_kv = false;
     }
+    sparse_global_kv_ = true;
+    if (const char* env_sp = std::getenv("NEFON_INK2_SPARSE_KV"); env_sp && env_sp[0] == '0') {
+        sparse_global_kv_ = false;
+    }
     logical_states_.resize(schedule_.size());
     for (size_t idx = 0; idx < schedule_.size(); ++idx) {
         const auto& sl = schedule_[idx];
@@ -121,6 +125,11 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
             st.v_cache_i8 = arena_.alloc_typed<int8_t>(kv_elems, "kv_global_v_i8");
             st.k_scale    = arena_.alloc_typed<__nv_bfloat16>(sc_elems, "kv_global_k_sc");
             st.v_scale    = arena_.alloc_typed<__nv_bfloat16>(sc_elems, "kv_global_v_sc");
+            if (sparse_global_kv_) {
+                const size_t max_blks = size_t((st.cache_slots + 63) / 64);
+                st.k_blk_min = arena_.alloc_typed<__nv_bfloat16>(max_blks * H_kv * D, "kv_global_k_min");
+                st.k_blk_max = arena_.alloc_typed<__nv_bfloat16>(max_blks * H_kv * D, "kv_global_k_max");
+            }
         } else {
             st.k_cache = arena_.alloc_typed<__nv_bfloat16>(kv_elems, st.is_global ? "kv_global_k" : "kv_swa_k");
             st.v_cache = arena_.alloc_typed<__nv_bfloat16>(kv_elems, st.is_global ? "kv_global_v" : "kv_swa_v");
@@ -168,6 +177,7 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     d_sinks_     = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q, "sinks");
     d_attn_out_      = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * D, "attn_out");
     d_attn_split_    = arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * H_q * 8 * 130, "attn_split");
+    d_sparse_blocks_ = arena_.alloc_typed<int32_t>((size_t)H_kv * 128, "sparse_blocks");
     d_kv_logit_bias_ = arena_.alloc_typed<float>((size_t)opts_.max_seq_len, "kv_logit_bias");
     d_gate_out_  = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * D, "gate_out");
     d_proj_bf16_ = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H, "proj_bf16");
@@ -451,6 +461,11 @@ bool Inkling2Engine::load_session(
                 const size_t sc_bytes = (size_t)hdr.cur_pos * cfg.num_key_value_heads * 4 * sizeof(__nv_bfloat16);
                 if (!read_dev(st.k_cache_i8, kv_elems) || !read_dev(st.v_cache_i8, kv_elems) ||
                     !read_dev(st.k_scale, sc_bytes)    || !read_dev(st.v_scale, sc_bytes)) return false;
+                if (st.k_blk_min && st.k_blk_max && hdr.cur_pos > 0) {
+                    launch_kv_update_k_minmax_int8(
+                        st.k_cache_i8, st.k_scale, st.k_blk_min, st.k_blk_max,
+                        int(hdr.cur_pos), 0, cfg.num_key_value_heads, st.cache_slots, stream_);
+                }
             } else {
                 const size_t bytes = kv_elems * sizeof(__nv_bfloat16);
                 if (!read_dev(st.k_cache, bytes) || !read_dev(st.v_cache, bytes)) return false;
@@ -722,6 +737,11 @@ void Inkling2Engine::run_layer(
         launch_kv_cache_write_int8(
             d_k_conv_, d_v_conv_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
             num_tokens, start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, d_pos);
+        if (st.k_blk_min && st.k_blk_max) {
+            launch_kv_update_k_minmax_int8(
+                st.k_cache_i8, st.k_scale, st.k_blk_min, st.k_blk_max,
+                num_tokens, start_pos, H_kv, st.cache_slots, stream_, d_pos);
+        }
     } else {
         launch_kv_cache_write_bf16(
             d_k_conv_, d_v_conv_, st.k_cache, st.v_cache,
@@ -749,7 +769,10 @@ void Inkling2Engine::run_layer(
             d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
             lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
-            lw.is_global ? d_kv_logit_bias_ : nullptr);
+            lw.is_global ? d_kv_logit_bias_ : nullptr,
+            lw.is_global ? st.k_blk_min : nullptr,
+            lw.is_global ? st.k_blk_max : nullptr,
+            lw.is_global ? d_sparse_blocks_ : nullptr);
     } else {
         launch_inkling2_attention_bf16(
             d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
