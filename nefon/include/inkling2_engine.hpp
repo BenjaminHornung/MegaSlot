@@ -54,6 +54,7 @@ public:
     //   Caller MUST follow with commit_verify(num_accepted) where 1 <= num_accepted <= K.
     static constexpr int MAX_VERIFY_K = 8;
     void forward_verify(const int32_t* h_tokens, int K, float* h_logits_out);
+    void forward_verify_argmax(const int32_t* h_tokens, int K, int32_t* h_argmax_out);
     void commit_verify(int num_accepted);
 
     int seq_len() const { return cur_pos_; }
@@ -272,6 +273,7 @@ private:
 
     // Final logits (up to MAX_VERIFY_K tokens for speculative verify)
     float* d_logits_            = nullptr; // [MAX_VERIFY_K * unpadded_vocab_size]
+    int32_t* d_argmax_out_      = nullptr; // [MAX_VERIFY_K] GPU greedy argmax results
 
     // Optional native EXL3 scratch buffers (allocated only when weights_.has_exl3_linears() is true)
     void*  d_exl3_scratch_      = nullptr; // 64 MiB workspace for launch_exl3_linear

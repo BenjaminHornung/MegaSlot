@@ -1065,6 +1065,54 @@ void moe_exl3_scatter_pairs_kernel(
     sorted_pairs[pos] = (t << 4) | k;
 }
 
+// Single-CTA fused count + prefix-sum + scatter + active-expert compaction for small batches
+// (2 <= T <= 15, total_pairs <= 256, num_experts <= 256). Eliminates cudaMemsetAsync + 2 launches/layer
+// and shrinks W13/W2 grid.y from num_experts (128) to min(num_experts, total_pairs) (32..64)!
+__global__ __launch_bounds__(256)
+void moe_exl3_group_small_batch_kernel(
+    const int32_t* __restrict__ top_k_idx,
+    int32_t* __restrict__ expert_offsets,
+    int32_t* __restrict__ sorted_pairs,
+    int32_t* __restrict__ active_list, // [0] = num_active, [1..num_active] = active expert IDs
+    int num_tokens, int top_k, int num_experts)
+{
+    __shared__ int32_t s_cnt[256];
+    const int tid = threadIdx.x;
+    const int total_pairs = num_tokens * top_k;
+    if (tid < num_experts) s_cnt[tid] = 0;
+    __syncthreads();
+
+    for (int i = tid; i < total_pairs; i += 256) {
+        atomicAdd(&s_cnt[top_k_idx[i]], 1);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int sum = 0;
+        int n_act = 0;
+        for (int e = 0; e < num_experts; ++e) {
+            const int c = s_cnt[e];
+            expert_offsets[e] = sum;
+            s_cnt[e] = sum; // reuse as LDS write cursor
+            sum += c;
+            if (c > 0 && active_list != nullptr) {
+                active_list[1 + n_act++] = e;
+            }
+        }
+        expert_offsets[num_experts] = sum;
+        if (active_list != nullptr) active_list[0] = n_act;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < total_pairs; i += 256) {
+        const int e = top_k_idx[i];
+        const int pos = atomicAdd(&s_cnt[e], 1);
+        const int t = i / top_k;
+        const int k = i - t * top_k;
+        sorted_pairs[pos] = (t << 4) | k;
+    }
+}
+
 // ============================================================================
 // 5. Expert-Grouped Pre-Rotation & Small-Batch (T=2..15, v_dot2) + WMMA (T>=16, BM=64)
 //    - Pre-rotates X / inter_buf ONCE per (sorted_pos, kb) -> eliminates 9x/18x WHT-128s!
@@ -1163,6 +1211,7 @@ void moe_exl3_w13_small_batch_kernel(
     const __nv_bfloat16* __restrict__ x,        // [T, H]
     const int32_t* __restrict__ expert_offsets, // [E + 1]
     const int32_t* __restrict__ sorted_pairs,   // [T * top_k]
+    const int32_t* __restrict__ active_list,    // optional: [0]=num_active, [1..]=expert IDs
     const uint16_t* __restrict__ gate_trellis,
     const half* __restrict__ gate_suh,
     const half* __restrict__ gate_svh,
@@ -1177,7 +1226,11 @@ void moe_exl3_w13_small_batch_kernel(
 {
     constexpr int TILE_U32 = 8 * K_BITS;
     const int nb = blockIdx.x;
-    const int e  = blockIdx.y;
+    int e = blockIdx.y;
+    if (active_list != nullptr) {
+        if (e >= active_list[0]) return;
+        e = active_list[1 + e];
+    }
     const int beg = expert_offsets[e];
     const int end = expert_offsets[e + 1];
     if (beg >= end) return;
@@ -1397,6 +1450,7 @@ void moe_exl3_w2_small_batch_kernel(
     const float* __restrict__ top_k_w,           // [T, top_k]
     const int32_t* __restrict__ expert_offsets,  // [E + 1]
     const int32_t* __restrict__ sorted_pairs,    // [T * top_k]
+    const int32_t* __restrict__ active_list,     // optional: [0]=num_active, [1..]=expert IDs
     const uint16_t* __restrict__ down_trellis,
     const half* __restrict__ down_svh,
     __nv_bfloat16* __restrict__ w2_partial,      // [T, top_k, H]
@@ -1404,7 +1458,11 @@ void moe_exl3_w2_small_batch_kernel(
 {
     constexpr int TILE_U32 = 8 * K_BITS;
     const int nb = blockIdx.x;
-    const int e  = blockIdx.y;
+    int e = blockIdx.y;
+    if (active_list != nullptr) {
+        if (e >= active_list[0]) return;
+        e = active_list[1 + e];
+    }
     const int beg = expert_offsets[e];
     const int end = expert_offsets[e + 1];
     if (beg >= end) return;
@@ -2260,14 +2318,25 @@ void launch_moe_exl3_bf16(
         int32_t* tile_count = use_tile_wl ? reinterpret_cast<int32_t*>(prefill_scratch->out_f32) : nullptr;
         uint32_t* tile_list = use_tile_wl ? (reinterpret_cast<uint32_t*>(prefill_scratch->out_f32) + 1) : nullptr;
 
-        HF_CUDA_CHECK(cudaMemsetAsync(prefill_scratch->expert_counts, 0, size_t(num_experts) * sizeof(int32_t), stream));
-        moe_exl3_count_experts_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
-            top_k_idx, prefill_scratch->expert_counts, total_pairs);
-        moe_exl3_prefix_sum_kernel<<<1, 256, 0, stream>>>(
-            prefill_scratch->expert_counts, prefill_scratch->expert_offsets,
-            tile_list, tile_count, num_experts, tile_m);
-        moe_exl3_scatter_pairs_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
-            top_k_idx, prefill_scratch->expert_counts, prefill_scratch->sorted_pairs, num_tokens, top_k);
+        const bool use_fused_sb_group = (num_tokens < 16) && (num_experts <= 256) &&
+            (prefill_scratch->out_f32 != nullptr) &&
+            (prefill_scratch->out_f32_bytes >= static_cast<size_t>(num_experts + 1) * sizeof(int32_t));
+        int32_t* active_list = use_fused_sb_group ? reinterpret_cast<int32_t*>(prefill_scratch->out_f32) : nullptr;
+
+        if (use_fused_sb_group) {
+            moe_exl3_group_small_batch_kernel<<<1, 256, 0, stream>>>(
+                top_k_idx, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                active_list, num_tokens, top_k, num_experts);
+        } else {
+            HF_CUDA_CHECK(cudaMemsetAsync(prefill_scratch->expert_counts, 0, size_t(num_experts) * sizeof(int32_t), stream));
+            moe_exl3_count_experts_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
+                top_k_idx, prefill_scratch->expert_counts, total_pairs);
+            moe_exl3_prefix_sum_kernel<<<1, 256, 0, stream>>>(
+                prefill_scratch->expert_counts, prefill_scratch->expert_offsets,
+                tile_list, tile_count, num_experts, tile_m);
+            moe_exl3_scatter_pairs_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
+                top_k_idx, prefill_scratch->expert_counts, prefill_scratch->sorted_pairs, num_tokens, top_k);
+        }
 
         dim3 g13(inter_size >> 7, use_tile_wl ? max_tiles : num_experts);
         dim3 g2(hidden_size >> 7, use_tile_wl ? max_tiles : num_experts);
@@ -2325,30 +2394,31 @@ void launch_moe_exl3_bf16(
         } else
 #endif
         {
-            const dim3 g13_sb(inter_size >> 7, num_experts);
-            const dim3 g2_sb(hidden_size >> 7, num_experts);
+            const int sb_grid_y = active_list ? std::min(num_experts, total_pairs) : num_experts;
+            const dim3 g13_sb(inter_size >> 7, sb_grid_y);
+            const dim3 g2_sb(hidden_size >> 7, sb_grid_y);
             if (experts.bits == 6) {
                 moe_exl3_w13_small_batch_kernel<6><<<g13_sb, 256, 0, stream>>>(
-                    x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                    x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs, active_list,
                     experts.gate_trellis, experts.gate_suh, experts.gate_svh,
                     experts.up_trellis, experts.up_suh, experts.up_svh,
                     experts.down_suh, inter_buf, hidden_size, inter_size, top_k,
                     gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
                 moe_exl3_w2_small_batch_kernel<6><<<g2_sb, 256, 0, stream>>>(
                     reinterpret_cast<const half*>(inter_buf), top_k_w,
-                    prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                    prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs, active_list,
                     experts.down_trellis, experts.down_svh,
                     prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
             } else {
                 moe_exl3_w13_small_batch_kernel<4><<<g13_sb, 256, 0, stream>>>(
-                    x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                    x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs, active_list,
                     experts.gate_trellis, experts.gate_suh, experts.gate_svh,
                     experts.up_trellis, experts.up_suh, experts.up_svh,
                     experts.down_suh, inter_buf, hidden_size, inter_size, top_k,
                     gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
                 moe_exl3_w2_small_batch_kernel<4><<<g2_sb, 256, 0, stream>>>(
                     reinterpret_cast<const half*>(inter_buf), top_k_w,
-                    prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                    prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs, active_list,
                     experts.down_trellis, experts.down_svh,
                     prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
             }
