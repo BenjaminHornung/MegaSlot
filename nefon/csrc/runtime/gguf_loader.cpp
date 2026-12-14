@@ -7,9 +7,13 @@
 #include <filesystem>
 #include <regex>
 #include <stdexcept>
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace hf {
 
@@ -170,12 +174,23 @@ GgufLoader::~GgufLoader() {
 
 void GgufLoader::close() {
     for (auto& s : shards_) {
+#if defined(_WIN32)
+        if (s.addr) {
+            hf::win::FileMap fm;
+            fm.addr    = s.addr;
+            fm.size    = s.size;
+            fm.file    = static_cast<HANDLE>(s.win_file);
+            fm.mapping = static_cast<HANDLE>(s.win_mapping);
+            hf::win::unmap_file(fm);
+        }
+#else
         if (s.addr && s.addr != MAP_FAILED) {
             munmap(s.addr, s.size);
         }
         if (s.fd >= 0) {
             ::close(s.fd);
         }
+#endif
     }
     shards_.clear();
     kv_str_.clear();
@@ -189,6 +204,21 @@ void GgufLoader::close() {
 void GgufLoader::open_one_shard(const std::string& path, bool load_kv) {
     Shard sh;
     sh.path = path;
+#if defined(_WIN32)
+    hf::win::FileMap fm;
+    std::string err;
+    if (!hf::win::map_file_read(path, fm, err)) {
+        throw std::runtime_error("GgufLoader: " + err);
+    }
+    sh.size        = fm.size;
+    sh.addr        = fm.addr;
+    sh.win_file    = fm.file;
+    sh.win_mapping = fm.mapping;
+    if (sh.size < 24) {
+        hf::win::unmap_file(fm);
+        throw std::runtime_error("GgufLoader: invalid file " + path);
+    }
+#else
     sh.fd = ::open(path.c_str(), O_RDONLY);
     if (sh.fd < 0) {
         throw std::runtime_error("GgufLoader: failed to open " + path);
@@ -204,6 +234,7 @@ void GgufLoader::open_one_shard(const std::string& path, bool load_kv) {
         ::close(sh.fd);
         throw std::runtime_error("GgufLoader: mmap failed for " + path);
     }
+#endif
 
     const int shard_idx = static_cast<int>(shards_.size());
     shards_.push_back(sh);

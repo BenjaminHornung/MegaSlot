@@ -63,6 +63,10 @@ private:
         int fd = -1;
         void* addr = nullptr;
         size_t size = 0;
+#if defined(_WIN32)
+        void* win_file = nullptr;
+        void* win_mapping = nullptr;
+#endif
     };
 
     void add_file(const std::string& path);

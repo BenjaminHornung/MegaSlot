@@ -2,7 +2,12 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#include "win_compat.hpp"
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -11,6 +16,32 @@
 #include <filesystem>
 
 namespace fs = std::filesystem;
+
+#if defined(_WIN32)
+// The spill writer is written against POSIX fd calls; map them to the MSVC CRT.
+#define open  _open
+#define close _close
+#define read  _read
+#define write _write
+#define unlink _unlink
+#define fstat _fstat64
+#define stat  _stat64
+
+// All spill files hold raw KV/state bytes: never let the CRT translate them.
+struct SpillBinaryMode { SpillBinaryMode() { _set_fmode(_O_BINARY); } } g_spill_binary_mode;
+
+// _rename fails when the target exists; POSIX rename replaces it.
+static int win_rename(const char* from, const char* to) {
+    return ::MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+}
+#define rename win_rename
+
+static int win_pread(int fd, void* buf, size_t len, long long off) {
+    if (_lseeki64(fd, off, SEEK_SET) < 0) return -1;
+    return _read(fd, buf, static_cast<unsigned>(std::min<size_t>(len, 1u << 30)));
+}
+#define pread win_pread
+#endif
 
 namespace hf {
 
@@ -28,7 +59,7 @@ bool write_all_fd(int fd, const void* buf, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(buf);
     size_t done = 0;
     while (done < len) {
-        ssize_t n = ::write(fd, p + done, len - done);
+        auto n = ::write(fd, p + done, static_cast<unsigned>(len - done));
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -39,11 +70,11 @@ bool write_all_fd(int fd, const void* buf, size_t len) {
     return true;
 }
 
-bool pread_all_fd(int fd, void* buf, size_t len, off_t off) {
+bool pread_all_fd(int fd, void* buf, size_t len, int64_t off) {
     uint8_t* p = static_cast<uint8_t*>(buf);
     size_t done = 0;
     while (done < len) {
-        ssize_t n = ::pread(fd, p + done, len - done, off + static_cast<off_t>(done));
+        auto n = ::pread(fd, p + done, len - done, off + static_cast<int64_t>(done));
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -58,7 +89,11 @@ bool atomic_write_file(const std::string& final_path,
                        const void* hdr, size_t hdr_bytes,
                        const void* payload, size_t payload_bytes) {
     std::string tmp_path = final_path + ".tmp";
+#if defined(_WIN32)
+    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, _S_IREAD | _S_IWRITE);
+#else
     int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+#endif
     if (fd < 0) return false;
     bool ok = true;
     if (hdr && hdr_bytes > 0) ok = write_all_fd(fd, hdr, hdr_bytes);
@@ -267,7 +302,7 @@ void PrefixDiskSpill::scan_existing() {
     // so orphaned .f16 files would otherwise permanently eat into the L3 KV/state disk budget.
     for (const auto& ent : fs::directory_iterator(gdn_dir_, ec)) {
         if (!ent.is_regular_file()) continue;
-        ::unlink(ent.path().c_str());
+        ::unlink(ent.path().string().c_str());
     }
 
     total_bytes_.store(bytes);

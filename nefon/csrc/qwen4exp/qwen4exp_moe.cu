@@ -9,7 +9,11 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <sys/mman.h>
+#endif
 
 namespace hf {
 namespace qwen4exp {

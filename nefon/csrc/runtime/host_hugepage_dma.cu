@@ -4,10 +4,14 @@
 #include "hip_uma_guard.hpp"
 #endif
 
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +26,20 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
                                                bool strict_hugepages, bool register_cuda) {
     HugePageRegion r{};
     size_t aligned = (bytes + HUGEPAGE_2M - 1) & ~(HUGEPAGE_2M - 1);
-#if defined(NEFON_USE_HIP)
+#if defined(_WIN32)
+    // Windows has no MAP_HUGETLB: commit the region with VirtualAlloc and let
+    // the HIP runtime pin it for DMA. Large-page backing is a Linux-only
+    // optimisation here, so strict_hugepages is ignored.
+    (void)strict_hugepages;
+    void* ptr = hf::win::anon_map(aligned);
+    if (!ptr) {
+        throw std::runtime_error("VirtualAlloc failed for " + std::to_string(aligned >> 20) + " MiB");
+    }
+    std::memset(ptr, 0, aligned);
+    r.ptr = ptr;
+    r.bytes = aligned;
+    r.is_hugetlb = false;
+#elif defined(NEFON_USE_HIP)
     // On Linux AMD KFD (especially gfx1103 / gfx1150 UMA APUs), THP / hugepages on
     // hipHostRegister userptr buffers can trigger amdgpu MES queue-eviction resets.
     (void)strict_hugepages;
@@ -71,6 +88,19 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
 HugePageRegion HostHugePageDma::alloc_mmap_file(const std::string& path, size_t bytes) {
     HugePageRegion r{};
     const size_t aligned = (bytes + HUGEPAGE_2M - 1) & ~(HUGEPAGE_2M - 1);
+#if defined(_WIN32)
+    hf::win::FileMap fm;
+    std::string err;
+    if (!hf::win::map_file_rw(path, aligned, fm, err)) {
+        throw std::runtime_error("HostHugePageDma: " + err);
+    }
+    r.ptr         = fm.addr;
+    r.bytes       = aligned;
+    r.is_mmap_file = true;
+    r.win_file    = fm.file;
+    r.win_mapping = fm.mapping;
+    return r;
+#else
     int fd = open(path.c_str(), O_RDWR | O_CREAT, 0600);
     if (fd < 0) {
         throw std::runtime_error("HostHugePageDma: failed to open prefix ring file: " + path);
@@ -90,6 +120,7 @@ HugePageRegion HostHugePageDma::alloc_mmap_file(const std::string& path, size_t 
     r.is_mmap_file = true;
     r.fd           = fd;
     return r;
+#endif
 }
 
 void HostHugePageDma::free_hugepage(HugePageRegion& r) {
@@ -97,6 +128,18 @@ void HostHugePageDma::free_hugepage(HugePageRegion& r) {
         if (r.cuda_registered) {
             cudaHostUnregister(r.ptr);
         }
+#if defined(_WIN32)
+        if (r.is_mmap_file) {
+            hf::win::FileMap fm;
+            fm.addr    = r.ptr;
+            fm.size    = r.bytes;
+            fm.file    = static_cast<HANDLE>(r.win_file);
+            fm.mapping = static_cast<HANDLE>(r.win_mapping);
+            hf::win::unmap_file(fm);
+        } else {
+            hf::win::anon_unmap(r.ptr);
+        }
+#else
         if (r.is_mmap_file) {
             munmap(r.ptr, r.bytes);
             if (r.fd >= 0) close(r.fd);
@@ -105,6 +148,7 @@ void HostHugePageDma::free_hugepage(HugePageRegion& r) {
         } else {
             free(r.ptr);
         }
+#endif
     }
     r = HugePageRegion{};
 }
@@ -180,8 +224,17 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
 
 void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDesc>& shards) {
     for (auto& f : ngram_mmap_files_) {
+#if defined(_WIN32)
+        hf::win::FileMap fm;
+        fm.addr    = f.addr;
+        fm.size    = f.size;
+        fm.file    = static_cast<HANDLE>(f.win_file);
+        fm.mapping = static_cast<HANDLE>(f.win_mapping);
+        hf::win::unmap_file(fm);
+#else
         if (f.addr && f.addr != MAP_FAILED) munmap(f.addr, f.size);
         if (f.fd >= 0) close(f.fd);
+#endif
     }
     ngram_mmap_files_.clear();
     ngram_shards_.clear();
@@ -198,6 +251,21 @@ void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDe
         auto it = path_to_idx.find(s.path);
         size_t fidx = 0;
         if (it == path_to_idx.end()) {
+#if defined(_WIN32)
+            hf::win::FileMap fm;
+            std::string err;
+            if (!hf::win::map_file_read(s.path, fm, err)) {
+                throw std::runtime_error("HostHugePageDma: " + err);
+            }
+            NgramMmapFile entry;
+            entry.addr        = fm.addr;
+            entry.size        = fm.size;
+            entry.win_file    = fm.file;
+            entry.win_mapping = fm.mapping;
+            fidx = ngram_mmap_files_.size();
+            ngram_mmap_files_.push_back(entry);
+            path_to_idx.emplace(s.path, fidx);
+#else
             int fd = open(s.path.c_str(), O_RDONLY);
             if (fd < 0) throw std::runtime_error("HostHugePageDma: open failed for " + s.path);
             struct stat st{};
@@ -215,6 +283,7 @@ void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDe
             fidx = ngram_mmap_files_.size();
             ngram_mmap_files_.push_back({fd, addr, fsize});
             path_to_idx.emplace(s.path, fidx);
+#endif
         } else {
             fidx = it->second;
         }
@@ -263,8 +332,17 @@ void HostHugePageDma::release() {
     h_uids_scratch_.clear();
 
     for (auto& f : ngram_mmap_files_) {
+#if defined(_WIN32)
+        hf::win::FileMap fm;
+        fm.addr    = f.addr;
+        fm.size    = f.size;
+        fm.file    = static_cast<HANDLE>(f.win_file);
+        fm.mapping = static_cast<HANDLE>(f.win_mapping);
+        hf::win::unmap_file(fm);
+#else
         if (f.addr && f.addr != MAP_FAILED) munmap(f.addr, f.size);
         if (f.fd >= 0) close(f.fd);
+#endif
     }
     ngram_mmap_files_.clear();
     ngram_shards_.clear();
