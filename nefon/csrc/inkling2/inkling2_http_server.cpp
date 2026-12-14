@@ -582,9 +582,10 @@ Inkling2HttpServer::Inkling2HttpServer(
     DSparkDrafter* dspark,
     DFlash2Drafter* dflash2,
     bool is_igpu,
-    std::string session_file)
+    std::string session_file,
+    bool use_photon)
     : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark), dflash2_(dflash2),
-      is_igpu_(is_igpu), session_file_(std::move(session_file))
+      is_igpu_(is_igpu), use_photon_(use_photon), session_file_(std::move(session_file))
 {
     auto one_id = [&](std::string_view tag) -> int32_t {
         auto v = tok_.encode(tag, true);
@@ -614,7 +615,7 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
     float* logits_out)
 {
     const bool allow_cache = (std::getenv("NEFON_NO_PREFIX_CACHE") == nullptr);
-    const bool use_photon  = (std::getenv("NEFON_INK2_PHOTON") != nullptr);
+    const bool use_photon  = use_photon_ || (std::getenv("NEFON_INK2_PHOTON") != nullptr);
     size_t photon_thresh = 4096;
     if (const char* th_env = std::getenv("NEFON_INK2_PHOTON_THRESHOLD")) {
         int v = std::atoi(th_env);

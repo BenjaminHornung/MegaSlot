@@ -46,7 +46,8 @@ public:
                        DSparkDrafter* dspark = nullptr,
                        DFlash2Drafter* dflash2 = nullptr,
                        bool is_igpu = false,
-                       std::string session_file = {});
+                       std::string session_file = {},
+                       bool use_photon = false);
 
     void run();
     void stop();
@@ -102,6 +103,7 @@ private:
     DSparkDrafter* dspark_ = nullptr;
     DFlash2Drafter* dflash2_ = nullptr;
     bool is_igpu_ = false;
+    bool use_photon_ = false;
     std::string session_file_;
     std::mutex gen_mtx_;
     std::vector<int32_t> cached_tokens_;
