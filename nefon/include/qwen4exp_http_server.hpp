@@ -87,6 +87,8 @@ private:
     std::atomic<uint64_t> total_prefill_us_{0};
     std::atomic<uint64_t> total_decode_us_{0};
     std::atomic<uint64_t> total_decode_tokens_{0};
+    std::atomic<uint64_t> total_spec_steps_{0};
+    std::atomic<uint64_t> total_spec_accepted_{0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
     LiveTelemetry telemetry_;

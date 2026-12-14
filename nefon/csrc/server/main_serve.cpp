@@ -78,6 +78,7 @@ int main(int argc, char** argv) {
                 qopt.vram_arena_mib = opt.ecfg.vram_arena_mib;
             }
             qopt.moe_ram_gib = opt.ecfg.moe_ram_gib;
+            qopt.enable_spec_verify = opt.scfg.ngram_draft;
             engine.init(opt.model_dir, qopt);
 
             Qwen4Tokenizer tok;

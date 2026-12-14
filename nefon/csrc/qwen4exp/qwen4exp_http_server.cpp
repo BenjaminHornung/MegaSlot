@@ -199,7 +199,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     const int V = engine_.config().vocab_size;
     const bool greedy = (params.temperature <= 1e-6f);
     std::vector<float> h_logits;
-    if (!greedy) h_logits.resize(size_t(V));
+    if (!greedy) h_logits.resize(size_t(Qwen4ExpEngine::MAX_SPEC_M) * size_t(V));
 
     telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
 
@@ -236,20 +236,20 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     const int max_new = std::max(1, std::min(params.max_tokens, effective_max_ctx() - engine_.cur_pos() - 1));
 
     const auto td0 = std::chrono::steady_clock::now();
-    for (int step = 0; step < max_new; ++step) {
+    int emitted = 0;
+    auto emit_one = [&](int64_t tok_id) -> bool {
         if (stop_requested_.load(std::memory_order_relaxed)) {
             res.aborted = true;
             res.finish_reason = "stop";
-            break;
+            return false;
         }
-        if (tok_.is_stop_token(next_tok)) {
+        if (tok_.is_stop_token(tok_id)) {
             res.finish_reason = "stop";
-            break;
+            return false;
         }
-
-        // Emit next_tok
-        res.gen_ids.push_back(next_tok);
-        const std::string piece = tok_.decode_one(next_tok, /*skip_special=*/false);
+        res.gen_ids.push_back(tok_id);
+        ++emitted;
+        const std::string piece = tok_.decode_one(tok_id, /*skip_special=*/false);
         raw_text += piece;
         if (in_think) {
             ++think_tokens;
@@ -257,38 +257,43 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
         }
         telemetry_.add_output_tokens(1, in_think ? 1 : 0);
 
-        if (on_token && !on_token(next_tok)) {
+        if (on_token && !on_token(tok_id)) {
             res.aborted = true;
             res.finish_reason = "stop";
-            break;
+            return false;
         }
-
-        // Check user stop sequences
         if (!params.stop_sequences.empty()) {
             size_t cut_pos = std::string::npos;
             std::string matched;
             if (has_stop_match(raw_text, params.stop_sequences, cut_pos, matched)) {
                 res.finish_reason = "stop";
                 res.matched_stop_sequence = matched;
-                break;
+                return false;
             }
         }
-
-        if (step + 1 >= max_new) {
+        if (emitted >= max_new) {
             res.finish_reason = "length";
-            break;
+            return false;
         }
+        return true;
+    };
+
+    const bool use_spec = cfg_.ngram_draft && engine_.has_spec_verify();
+    uint64_t req_spec_steps = 0;
+    uint64_t req_spec_accepted = 0;
+    while (emitted < max_new) {
+        if (!emit_one(next_tok)) break;
 
         // Enforce thinking budget cleanly by injecting "\n</think>\n\n"
         if (in_think && think_cap > 0 && think_tokens >= think_cap && !forced_close_think_.empty()) {
             in_think = false;
             res.think_forced = true;
-            // Feed the current token first, then force close-think tokens
             (void)engine_.decode_step(next_tok, nullptr);
             int32_t last_am = 0;
             for (size_t fi = 0; fi < forced_close_think_.size(); ++fi) {
                 const int64_t ft = forced_close_think_[fi];
                 res.gen_ids.push_back(ft);
+                ++emitted;
                 raw_text += tok_.decode_one(ft, false);
                 if (on_token && !on_token(ft)) {
                     res.aborted = true;
@@ -305,7 +310,66 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
             continue;
         }
 
-        // Normal decode step
+        // Lossless zero-VRAM prompt-lookup N-gram speculative decode (up to 5 tokens/step!)
+        const int rem_toks = max_new - emitted;
+        const int think_headroom = (in_think && think_cap > 0) ? std::max(0, think_cap - think_tokens) : rem_toks;
+        const int max_dk = std::min({Qwen4ExpEngine::MAX_SPEC_K, rem_toks - 1, think_headroom - 1});
+        int64_t draft_ids[Qwen4ExpEngine::MAX_SPEC_K] = {};
+        const int dk = (use_spec && max_dk >= 2) ? engine_.lookup_ngram_draft(next_tok, max_dk, draft_ids) : 0;
+
+        if (dk >= 2) {
+            if (greedy) {
+                const auto vr = engine_.verify_draft_tokens(next_tok, draft_ids, dk);
+                ++req_spec_steps;
+                req_spec_accepted += static_cast<uint64_t>(vr.n_accepted);
+                total_spec_steps_.fetch_add(1, std::memory_order_relaxed);
+                total_spec_accepted_.fetch_add(static_cast<uint64_t>(vr.n_accepted), std::memory_order_relaxed);
+                bool done = false;
+                for (int i = 0; i < vr.count - 1; ++i) {
+                    if (!emit_one(vr.tokens[i])) {
+                        done = true;
+                        break;
+                    }
+                }
+                if (done) break;
+                next_tok = vr.tokens[vr.count - 1];
+                continue;
+            } else {
+                // Exact lossless stochastic verification: sample s_i ~ p_i, accept while s_i == draft_ids[i]
+                const int base_pos = engine_.cur_pos();
+                engine_.forward_verify_logits(next_tok, draft_ids, dk, h_logits.data(), nullptr);
+                int n_acc = 0;
+                int64_t out_toks[Qwen4ExpEngine::MAX_SPEC_M] = {};
+                while (n_acc < dk) {
+                    const int64_t s = sample_logits(h_logits.data() + size_t(n_acc) * size_t(V), V,
+                                                    params.temperature, params.top_p, params.top_k, rng_state);
+                    out_toks[n_acc] = s;
+                    if (s != draft_ids[n_acc]) break;
+                    ++n_acc;
+                }
+                if (n_acc == dk) {
+                    out_toks[dk] = sample_logits(h_logits.data() + size_t(dk) * size_t(V), V,
+                                                 params.temperature, params.top_p, params.top_k, rng_state);
+                }
+                engine_.commit_verify_accept(n_acc, dk, base_pos);
+                ++req_spec_steps;
+                req_spec_accepted += static_cast<uint64_t>(n_acc);
+                total_spec_steps_.fetch_add(1, std::memory_order_relaxed);
+                total_spec_accepted_.fetch_add(static_cast<uint64_t>(n_acc), std::memory_order_relaxed);
+                bool done = false;
+                for (int i = 0; i < n_acc; ++i) {
+                    if (!emit_one(out_toks[i])) {
+                        done = true;
+                        break;
+                    }
+                }
+                if (done) break;
+                next_tok = out_toks[n_acc];
+                continue;
+            }
+        }
+
+        // Standard single-token decode step (when no N-gram match)
         int32_t am = engine_.decode_step(next_tok, greedy ? nullptr : h_logits.data());
         next_tok = greedy ? int64_t(am)
                           : int64_t(sample_logits(h_logits.data(), V, params.temperature,
@@ -335,6 +399,8 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     rec.out_tokens = res.gen_ids.size();
     rec.prefill_ms = res.prefill_ms;
     rec.decode_ms = res.decode_ms;
+    rec.spec_steps = req_spec_steps;
+    rec.spec_accepted = req_spec_accepted;
     rec.finish_reason = res.finish_reason;
     rec.stream = is_stream;
     telemetry_.record_history(std::move(rec));
@@ -413,7 +479,7 @@ void Qwen4ExpHttpServer::run() {
             {"model_id", cfg_.model_id},
             {"kv_cache", "int8"},
             {"max_batch_slots", 1},
-            {"drafter", "none"},
+            {"drafter", (cfg_.ngram_draft && engine_.has_spec_verify()) ? "ngram" : "none"},
             {"photon_enabled", false},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
@@ -460,8 +526,8 @@ void Qwen4ExpHttpServer::run() {
                 {"prefill_s", total_prefill_us_.load() / 1e6},
                 {"decode_s", total_decode_us_.load() / 1e6},
                 {"decode_tokens", total_decode_tokens_.load()},
-                {"spec_steps", 0},
-                {"spec_accepted", 0}
+                {"spec_steps", total_spec_steps_.load()},
+                {"spec_accepted", total_spec_accepted_.load()}
             }},
             {"active", telemetry_.active_json()},
             {"recent", telemetry_.recent_json()}
