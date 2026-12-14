@@ -304,7 +304,13 @@ void gdn_register_sweep_kernel(
     float* __restrict__ replay_g,        // [M, 32] or nullptr
     float* __restrict__ replay_beta,     // [M, 32] or nullptr
     int M,
-    const int32_t* __restrict__ d_branch_b_idx = nullptr
+    const int32_t* __restrict__ d_branch_b_idx = nullptr,
+    // Optional fused in_proj_a/b + gate computation (non-null -> skips separate gdn_proj_ab_gates launch!)
+    const half* __restrict__ x_f16 = nullptr,
+    const half* __restrict__ w_a = nullptr,
+    const half* __restrict__ w_b = nullptr,
+    const float* __restrict__ a_log = nullptr,
+    const float* __restrict__ dt_bias = nullptr
 ) {
     constexpr int DK = ModelConfig::GDN_K_HEAD_DIM; // 128
     constexpr int DV = ModelConfig::GDN_V_HEAD_DIM; // 128
@@ -330,9 +336,17 @@ void gdn_register_sweep_kernel(
         s_reg[r] = __ldg(s_in_vh + r * DV);
     }
 
+    uint4 wa_v = {0u, 0u, 0u, 0u};
+    uint4 wb_v = {0u, 0u, 0u, 0u};
+    if (x_f16 != nullptr) {
+        const size_t w_off = static_cast<size_t>(vh) * ModelConfig::HIDDEN_SIZE + tid * 8;
+        wa_v = __ldg(reinterpret_cast<const uint4*>(w_a + w_off));
+        wb_v = __ldg(reinterpret_cast<const uint4*>(w_b + w_off));
+    }
+
     __shared__ float s_q[DK];
     __shared__ float s_k[DK];
-    __shared__ float s_qk_norm[2];
+    __shared__ float s_qk_norm[4]; // [0]=q_norm, [1]=k_norm, [2]=fused g_val, [3]=fused beta
     __shared__ float s_warp_red[8][V_SLICE]; // 1 KiB
     __shared__ float s_delta[V_SLICE];       // 128 B
 
@@ -364,18 +378,68 @@ void gdn_register_sweep_kernel(
                 s_warp_red[warp][1] = ksq;
             }
         }
+        if (x_f16 != nullptr) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
+                x_f16 + static_cast<size_t>(t) * ModelConfig::HIDDEN_SIZE + tid * 8));
+#if defined(__HIP_PLATFORM_AMD__)
+            float a_acc = dot2_f16_acc(wa_v.x, xv.x,
+                          dot2_f16_acc(wa_v.y, xv.y,
+                          dot2_f16_acc(wa_v.z, xv.z,
+                          dot2_f16_acc(wa_v.w, xv.w, 0.0f))));
+            float b_acc = dot2_f16_acc(wb_v.x, xv.x,
+                          dot2_f16_acc(wb_v.y, xv.y,
+                          dot2_f16_acc(wb_v.z, xv.z,
+                          dot2_f16_acc(wb_v.w, xv.w, 0.0f))));
+#else
+            const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
+            const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
+            const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&xv.z));
+            const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&xv.w));
+            const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.x));
+            const float2 a1 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.y));
+            const float2 a2 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.z));
+            const float2 a3 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.w));
+            const float2 b0 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.x));
+            const float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.y));
+            const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.z));
+            const float2 b3 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.w));
+            float a_acc = x0.x*a0.x + x0.y*a0.y + x1.x*a1.x + x1.y*a1.y
+                        + x2.x*a2.x + x2.y*a2.y + x3.x*a3.x + x3.y*a3.y;
+            float b_acc = x0.x*b0.x + x0.y*b0.y + x1.x*b1.x + x1.y*b1.y
+                        + x2.x*b2.x + x2.y*b2.y + x3.x*b3.x + x3.y*b3.y;
+#endif
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                a_acc += __shfl_down_sync(0xFFFFFFFFu, a_acc, off);
+                b_acc += __shfl_down_sync(0xFFFFFFFFu, b_acc, off);
+            }
+            if (lane == 0) {
+                s_warp_red[warp][2] = a_acc;
+                s_warp_red[warp][3] = b_acc;
+            }
+        }
         __syncthreads();
         if (tid == 0) {
             float qt = s_warp_red[0][0] + s_warp_red[1][0] + s_warp_red[2][0] + s_warp_red[3][0];
             float kt = s_warp_red[0][1] + s_warp_red[1][1] + s_warp_red[2][1] + s_warp_red[3][1];
             s_qk_norm[0] = rsqrtf(qt + 1e-6f) * q_scale;
             s_qk_norm[1] = rsqrtf(kt + 1e-6f);
+            if (x_f16 != nullptr) {
+                float ta = (s_warp_red[0][2] + s_warp_red[1][2]) + (s_warp_red[2][2] + s_warp_red[3][2])
+                         + (s_warp_red[4][2] + s_warp_red[5][2]) + (s_warp_red[6][2] + s_warp_red[7][2]);
+                float tb = (s_warp_red[0][3] + s_warp_red[1][3]) + (s_warp_red[2][3] + s_warp_red[3][3])
+                         + (s_warp_red[4][3] + s_warp_red[5][3]) + (s_warp_red[6][3] + s_warp_red[7][3]);
+                float av = ta + dt_bias[vh];
+                float sp = (av > 20.0f) ? av : log1pf(__expf(av));
+                s_qk_norm[2] = -__expf(a_log[vh]) * sp;
+                s_qk_norm[3] = 1.0f / (1.0f + __expf(-tb));
+            }
         }
         __syncthreads();
 
-        const float g_val = g_buf[t * 32 + vh];
+        const float g_val = (x_f16 != nullptr) ? s_qk_norm[2] : g_buf[t * 32 + vh];
         const float g_exp = __expf(g_val);
-        const float beta  = beta_buf[t * 32 + vh];
+        const float beta  = (x_f16 != nullptr) ? s_qk_norm[3] : beta_buf[t * 32 + vh];
 
         if (tid < DK) {
             q_k *= s_qk_norm[0];
@@ -1660,7 +1724,10 @@ void launch_gdn_forward(
     }
 
     // 2. FP16 projections: in_proj_a [32, 2048] and in_proj_b [32, 2048] + gates
-    if (!overlap_ab) {
+    //    When M <= 8 and !overlap_ab (single-stream HIP), fuse in_proj_a/b + gates directly into
+    //    gdn_register_sweep_kernel (-30 dependent kernel launches/step on both M=1 and M=2..8 verify!).
+    const bool fuse_ab_in_sweep = (M <= 8 && !overlap_ab);
+    if (!overlap_ab && !fuse_ab_in_sweep) {
         if (M <= 8) {
             gdn_proj_ab_gates_decode_kernel<<<64, 256, 0, stream>>>(
                 x_f16, gdn.in_proj_a, gdn.in_proj_b, gdn.a_log, gdn.dt_bias, g_f32, beta_f32, M);
@@ -1766,7 +1833,12 @@ void launch_gdn_forward(
     } else {
         dim3 grid_sweep(ModelConfig::GDN_NUM_V_HEADS, ModelConfig::GDN_V_HEAD_DIM / 32);
         gdn_register_sweep_kernel<<<grid_sweep, 256, 0, stream>>>(
-            qkv_conv_f32, g_f32, beta_f32, s_in, s_out, core_f32, rep_k, rep_v, rep_g, rep_b, M, d_branch_b_idx);
+            qkv_conv_f32, g_f32, beta_f32, s_in, s_out, core_f32, rep_k, rep_v, rep_g, rep_b, M, d_branch_b_idx,
+            fuse_ab_in_sweep ? x_f16 : nullptr,
+            fuse_ab_in_sweep ? gdn.in_proj_a : nullptr,
+            fuse_ab_in_sweep ? gdn.in_proj_b : nullptr,
+            fuse_ab_in_sweep ? gdn.a_log : nullptr,
+            fuse_ab_in_sweep ? gdn.dt_bias : nullptr);
     }
 
     // 5. Fused Sigmoid GatedRMSNorm + WHT128(out_proj.suh) -> out_proj (6-bpw, 4096 -> 2048, FP32 output)
