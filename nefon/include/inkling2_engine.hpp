@@ -15,6 +15,8 @@
 namespace hf {
 namespace inkling2 {
 
+struct SconvCommitEntry;
+
 struct Inkling2EngineOptions {
     int device_id = 0;
     int max_seq_len = 32768;
@@ -274,6 +276,8 @@ private:
     // Final logits (up to MAX_VERIFY_K tokens for speculative verify)
     float* d_logits_            = nullptr; // [MAX_VERIFY_K * unpadded_vocab_size]
     int32_t* d_argmax_out_      = nullptr; // [MAX_VERIFY_K] GPU greedy argmax results
+    SconvCommitEntry* d_sconv_commit_entries_ = nullptr; // [num_logical_layers * 4] batched commit table
+    int sconv_commit_count_     = 0;
 
     // Optional native EXL3 scratch buffers (allocated only when weights_.has_exl3_linears() is true)
     void*  d_exl3_scratch_      = nullptr; // 64 MiB workspace for launch_exl3_linear

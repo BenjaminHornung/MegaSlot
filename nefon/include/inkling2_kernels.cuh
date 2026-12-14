@@ -101,6 +101,20 @@ void launch_sconv_commit_state(
     int num_accepted,
     cudaStream_t stream);
 
+struct SconvCommitEntry {
+    const float* pre_state;
+    const float* hist;
+    float* state_out;
+    int channels;
+};
+
+void launch_sconv_commit_state_batched(
+    const SconvCommitEntry* d_entries,
+    int num_entries,
+    int max_channels,
+    int num_accepted,
+    cudaStream_t stream);
+
 // Block Attention Residual (Inkling2LoopBlockAttentionResidual & MessageAttentionResidual):
 //   block_states: [num_blocks, T, H] FP32 (num_blocks in 0..5)
 //   partial:      [T, H] FP32 (current partial block state)
@@ -710,6 +724,27 @@ void launch_gemm_q4_qkv_bf16(
     int M, int Nq, int Nkv, int K,
     cudaStream_t stream);
 
+// Fused M=1..16 SWA ShortConv + L2Clip(K) + RMSNorm(V) + KV Ring Write (5 launches -> 1 launch).
+void launch_sconv_kv_write_small_m_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state,
+    float* v_conv_state,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
 // Fused M=1 SWA ShortConv + L2Clip(K) + RMSNorm(V) + KV Ring Write (5 launches -> 1 launch).
 void launch_sconv_kv_write_m1_bf16(
     const __nv_bfloat16* k_in,
@@ -739,6 +774,24 @@ void launch_sconv_static_add_f32(
     int channels,
     cudaStream_t stream,
     float* hist_out = nullptr);
+
+// Fused M=1..16 L2Clip(d_rel<=32) + Relative Position Logits (2 launches -> 1 launch).
+void launch_rel_l2clip_logits_small_m_bf16(
+    const __nv_bfloat16* rel_st,
+    const __nv_bfloat16* rel_l2_scale,
+    const __nv_bfloat16* rel_proj,
+    __nv_bfloat16* rel_log_out,
+    int num_tokens,
+    int num_q_heads,
+    int rel_extent,
+    int d_rel,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    const int32_t* d_pos,
+    float log_alpha,
+    float log_n_floor,
+    cudaStream_t stream);
 
 // Fused M=1 L2Clip(d_rel=16) + Relative Position Logits (2 launches -> 1 launch).
 void launch_rel_l2clip_logits_m1_bf16(
@@ -933,6 +986,38 @@ void launch_sconv_dynamic_kv_write_int8_m1_bf16(
     __nv_bfloat16* v_scale,
     __nv_bfloat16* k_blk_min,
     __nv_bfloat16* k_blk_max,
+    int start_pos,
+    const int32_t* d_pos,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+// Fused small-M (2 <= M <= 16) Global Attention Dynamic ShortConv + L2Clip(K) + RMSNorm(V) +
+// INT8 KV Cache Write + MinMax Update (with optional speculative conv history recording).
+void launch_sconv_dynamic_kv_write_int8_small_m_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state,
+    float* v_conv_state,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int num_tokens,
     int start_pos,
     const int32_t* d_pos,
     int hidden_size,

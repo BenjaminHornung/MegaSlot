@@ -246,6 +246,22 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     const int logits_stride = std::max(cfg.unpadded_vocab_size, weights_.unembed_exl3.out_features);
     d_logits_     = arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * logits_stride, "logits");
     d_argmax_out_ = arena_.alloc_typed<int32_t>(MAX_VERIFY_K, "argmax_out");
+    {
+        const int kv_dim = H_kv * D;
+        std::vector<SconvCommitEntry> h_entries;
+        h_entries.reserve(logical_states_.size() * 4);
+        for (const auto& st : logical_states_) {
+            h_entries.push_back({st.k_conv_pre,    st.k_conv_hist,    st.k_conv_state,    kv_dim});
+            h_entries.push_back({st.v_conv_pre,    st.v_conv_hist,    st.v_conv_state,    kv_dim});
+            h_entries.push_back({st.attn_conv_pre, st.attn_conv_hist, st.attn_conv_state, H});
+            h_entries.push_back({st.mlp_conv_pre,  st.mlp_conv_hist,  st.mlp_conv_state,  H});
+        }
+        sconv_commit_count_ = static_cast<int>(h_entries.size());
+        d_sconv_commit_entries_ = arena_.alloc_typed<SconvCommitEntry>(h_entries.size(), "sconv_commit_tbl");
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_sconv_commit_entries_, h_entries.data(),
+            h_entries.size() * sizeof(SconvCommitEntry), cudaMemcpyHostToDevice, stream_));
+    }
     if (weights_.has_exl3_linears()) {
         const size_t max_dim = static_cast<size_t>(std::max(H, H_q * D));
         d_exl3_scratch_ = arena_.alloc(64ULL << 20, "exl3_scratch");
@@ -987,6 +1003,15 @@ void Inkling2Engine::run_layer(
             st.k_conv_state, st.v_conv_state, st.k_cache, st.v_cache,
             start_pos, d_pos, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+    } else if (!lw.is_global && num_tokens >= 2 && num_tokens <= 16 && !st.use_kvarn_kv && !st.use_int8_kv && D == 128) {
+        launch_sconv_kv_write_small_m_bf16(
+            d_k_, d_v_, lw.k_sconv_static, lw.v_sconv_static,
+            st.k_conv_state, st.v_conv_state,
+            record_conv_hist ? st.k_conv_hist : nullptr,
+            record_conv_hist ? st.v_conv_hist : nullptr,
+            st.k_cache, st.v_cache,
+            num_tokens, start_pos, d_pos, H_kv, st.cache_slots,
+            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
     } else if (lw.is_global && num_tokens == 1 && !record_conv_hist && !st.use_kvarn_kv && st.use_int8_kv && D == 128 && opts_.max_chunk_tokens >= 2) {
         launch_sconv_dynamic_kv_write_int8_m1_bf16(
             k_in, v_in, lw.k_sconv_proj, lw.v_sconv_proj,
@@ -995,6 +1020,18 @@ void Inkling2Engine::run_layer(
             st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
             st.k_blk_min, st.k_blk_max,
             start_pos, d_pos, H, H_kv, st.cache_slots,
+            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+    } else if (lw.is_global && num_tokens >= 2 && num_tokens <= 16 && !st.use_kvarn_kv && st.use_int8_kv && D == 128 && opts_.max_chunk_tokens >= 2 * num_tokens) {
+        launch_sconv_dynamic_kv_write_int8_small_m_bf16(
+            k_in, v_in, lw.k_sconv_proj, lw.v_sconv_proj,
+            d_k_, d_v_, lw.k_sconv_static, lw.v_sconv_static,
+            st.k_conv_state, st.v_conv_state,
+            record_conv_hist ? st.k_conv_hist : nullptr,
+            record_conv_hist ? st.v_conv_hist : nullptr,
+            d_dyn_w_,
+            st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
+            st.k_blk_min, st.k_blk_max,
+            num_tokens, start_pos, d_pos, H, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
     } else {
         if (!lw.is_global) {
@@ -1055,6 +1092,11 @@ void Inkling2Engine::run_layer(
             launch_rel_l2clip_logits_m1_bf16(
                 d_rel_st_, lw.rel_l2_scale, lw.rel_proj, d_rel_log_,
                 H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
+                lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
+        } else if (num_tokens >= 2 && num_tokens <= 16 && cfg.d_rel == 16 && ((num_tokens * H_q) & 15) == 0) {
+            launch_rel_l2clip_logits_small_m_bf16(
+                d_rel_st_, lw.rel_l2_scale, lw.rel_proj, d_rel_log_,
+                num_tokens, H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
                 lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
         } else {
             launch_l2_clip_bf16(
@@ -1956,11 +1998,16 @@ void Inkling2Engine::commit_verify(int num_accepted) {
     const auto& cfg = weights_.cfg;
     const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     const int H = cfg.hidden_size;
-    for (auto& st : logical_states_) {
-        launch_sconv_commit_state(st.k_conv_pre, st.k_conv_hist, st.k_conv_state, kv_dim, num_accepted, stream_);
-        launch_sconv_commit_state(st.v_conv_pre, st.v_conv_hist, st.v_conv_state, kv_dim, num_accepted, stream_);
-        launch_sconv_commit_state(st.attn_conv_pre, st.attn_conv_hist, st.attn_conv_state, H, num_accepted, stream_);
-        launch_sconv_commit_state(st.mlp_conv_pre, st.mlp_conv_hist, st.mlp_conv_state, H, num_accepted, stream_);
+    if (d_sconv_commit_entries_ != nullptr && sconv_commit_count_ > 0) {
+        launch_sconv_commit_state_batched(
+            d_sconv_commit_entries_, sconv_commit_count_, std::max(H, kv_dim), num_accepted, stream_);
+    } else {
+        for (auto& st : logical_states_) {
+            launch_sconv_commit_state(st.k_conv_pre, st.k_conv_hist, st.k_conv_state, kv_dim, num_accepted, stream_);
+            launch_sconv_commit_state(st.v_conv_pre, st.v_conv_hist, st.v_conv_state, kv_dim, num_accepted, stream_);
+            launch_sconv_commit_state(st.attn_conv_pre, st.attn_conv_hist, st.attn_conv_state, H, num_accepted, stream_);
+            launch_sconv_commit_state(st.mlp_conv_pre, st.mlp_conv_hist, st.mlp_conv_state, H, num_accepted, stream_);
+        }
     }
     verify_k_ = 0;
 }
