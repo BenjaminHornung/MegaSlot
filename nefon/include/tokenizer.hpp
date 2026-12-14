@@ -28,8 +28,11 @@ struct TransparentStringEq {
     bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
 };
 
+class GgufLoader;
+
 // 100% Pure C++20 Qwen4 BPE Tokenizer (zero Python at runtime).
-// Loads tiktoken.model (248,044 base BPE ranks) + tokenizer_config.json (276 special tokens)
+// Loads tiktoken.model (248,044 base BPE ranks) + tokenizer_config.json (276 special tokens),
+// or directly from GGUF tokenizer.ggml.tokens / tokenizer.ggml.token_type metadata,
 // and pre-tokenizes with PCRE2 UTF-8/UCP matching tokenization_qwen4.py bit-for-bit.
 class Qwen4Tokenizer {
 public:
@@ -40,6 +43,7 @@ public:
     Qwen4Tokenizer& operator=(const Qwen4Tokenizer&) = delete;
 
     void load(const std::string& model_dir);
+    void load_from_gguf(const GgufLoader& gguf);
 
     // Matches Qwen4Tokenizer.tokenize_segment(text, allow_special)
     std::vector<int64_t> tokenize_segment(std::string_view text, bool allow_special = false) const;

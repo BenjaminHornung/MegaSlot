@@ -2,6 +2,7 @@
 #include <pcre2.h>
 
 #include "tokenizer.hpp"
+#include "gguf_loader.hpp"
 #include "json.hpp"
 
 #include <algorithm>
@@ -158,6 +159,140 @@ void Qwen4Tokenizer::load(const std::string& model_dir) {
 
     std::fprintf(stderr, "[Tokenizer] Loaded %d base BPE tokens + %zu special tokens (pure C++20 PCRE2)\n",
                  base_count, specials_.size());
+}
+
+namespace {
+
+// Decode GPT-2 byte-level BPE unicode string (e.g. "Ġhello" -> " hello") back to raw bytes.
+static std::string decode_gpt2_byte_unicode(const std::string& s) {
+    // Build inverse table once: unicode codepoint -> original byte [0..255]
+    static const auto inv = []() {
+        std::unordered_map<uint32_t, uint8_t> m;
+        bool direct[256] = {};
+        auto add_range = [&](int lo, int hi) {
+            for (int b = lo; b <= hi; ++b) {
+                direct[b] = true;
+                m[uint32_t(b)] = uint8_t(b);
+            }
+        };
+        add_range(33, 126);   // '!'..'~'
+        add_range(161, 172);  // '¡'..'¬'
+        add_range(174, 255);  // '®'..'ÿ'
+        uint32_t n = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (!direct[b]) {
+                m[256u + n] = uint8_t(b);
+                ++n;
+            }
+        }
+        return m;
+    }();
+
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t c0 = static_cast<uint8_t>(s[i]);
+        uint32_t cp = 0;
+        size_t step = 1;
+        if (c0 < 0x80) {
+            cp = c0;
+            step = 1;
+        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((uint32_t(c0 & 0x1F)) << 6) | (uint32_t(uint8_t(s[i + 1]) & 0x3F));
+            step = 2;
+        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((uint32_t(c0 & 0x0F)) << 12) |
+                 ((uint32_t(uint8_t(s[i + 1]) & 0x3F)) << 6) |
+                 (uint32_t(uint8_t(s[i + 2]) & 0x3F));
+            step = 3;
+        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((uint32_t(c0 & 0x07)) << 18) |
+                 ((uint32_t(uint8_t(s[i + 1]) & 0x3F)) << 12) |
+                 ((uint32_t(uint8_t(s[i + 2]) & 0x3F)) << 6) |
+                 (uint32_t(uint8_t(s[i + 3]) & 0x3F));
+            step = 4;
+        } else {
+            out.push_back(static_cast<char>(c0));
+            ++i;
+            continue;
+        }
+        auto it = inv.find(cp);
+        if (it != inv.end()) {
+            out.push_back(static_cast<char>(it->second));
+        } else {
+            out.append(s, i, step);
+        }
+        i += step;
+    }
+    return out;
+}
+
+} // namespace
+
+void Qwen4Tokenizer::load_from_gguf(const GgufLoader& gguf) {
+    if (regex_) {
+        pcre2_code_free(regex_);
+        regex_ = nullptr;
+    }
+    encoder_.clear();
+    decoder_.clear();
+    is_special_.clear();
+    specials_.clear();
+
+    int errcode = 0;
+    PCRE2_SIZE erroff = 0;
+    regex_ = pcre2_compile(
+        reinterpret_cast<PCRE2_SPTR>(QWEN4_PAT_STR),
+        PCRE2_ZERO_TERMINATED,
+        PCRE2_UTF | PCRE2_UCP,
+        &errcode, &erroff, nullptr);
+    if (!regex_) {
+        throw std::runtime_error("Qwen4Tokenizer: PCRE2 compile failed at offset " + std::to_string(erroff));
+    }
+    regex_jit_ = (pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE) == 0);
+
+    auto tokens = gguf.read_string_array("tokenizer.ggml.tokens");
+    if (tokens.empty()) {
+        throw std::runtime_error("Qwen4Tokenizer: GGUF missing tokenizer.ggml.tokens");
+    }
+    auto ttypes = gguf.read_i32_array("tokenizer.ggml.token_type");
+
+    const int n_vocab = static_cast<int>(tokens.size());
+    vocab_size_ = n_vocab;
+    decoder_.resize(static_cast<size_t>(n_vocab));
+    is_special_.assign(static_cast<size_t>(n_vocab), false);
+    encoder_.reserve(static_cast<size_t>(n_vocab) * 2);
+
+    int base_count = 0;
+    for (int id = 0; id < n_vocab; ++id) {
+        const int tt = (id < static_cast<int>(ttypes.size())) ? ttypes[id] : 1;
+        const bool special = (tt == 3 || tt == 4); // CONTROL=3, USER_DEFINED=4
+        if (special) {
+            decoder_[id] = tokens[id];
+            is_special_[id] = true;
+            specials_.emplace_back(tokens[id], id);
+            if (tokens[id] == "<|endoftext|>") eot_id_ = id;
+            else if (tokens[id] == "<|im_start|>") im_start_id_ = id;
+            else if (tokens[id] == "<|im_end|>") { im_end_id_ = id; eos_id_ = id; }
+            else if (tokens[id] == "<think>") think_o_id_ = id;
+            else if (tokens[id] == "</think>") think_c_id_ = id;
+        } else {
+            std::string raw = decode_gpt2_byte_unicode(tokens[id]);
+            encoder_[raw] = id;
+            decoder_[id] = std::move(raw);
+            ++base_count;
+        }
+    }
+
+    const int64_t g_eos = gguf.get_int("tokenizer.ggml.eos_token_id", -1);
+    if (g_eos >= 0) eos_id_ = g_eos;
+
+    std::sort(specials_.begin(), specials_.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+
+    std::fprintf(stderr, "[Tokenizer] Loaded %d base BPE tokens + %zu special tokens from GGUF (eos=%lld)\n",
+                 base_count, specials_.size(), (long long)eos_id_);
 }
 
 void Qwen4Tokenizer::bpe_encode_piece(std::string_view piece, std::vector<int64_t>& out) const {
