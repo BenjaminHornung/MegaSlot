@@ -741,6 +741,47 @@ void launch_message_gate_single_m1_norm(
     float eps,
     cudaStream_t stream);
 
+// Fused M=1 Global Attention Dynamic ShortConv + L2Clip(K) + RMSNorm(V) + INT8 KV Cache Write + MinMax Update
+// (collapses 8 launches including 2 hipBLAS calls into 2 lightweight fused launches).
+void launch_sconv_dynamic_kv_write_int8_m1_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state,
+    float* v_conv_state,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int start_pos,
+    const int32_t* d_pos,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+// Fused M=1 Q4 output projection + Static ShortConv + Residual Add (FP32) (2 launches -> 1 launch).
+void launch_gemv_q4_sconv_add_m1_f32(
+    const __nv_bfloat16* A,
+    const uint8_t* W_q4,
+    const __nv_bfloat16* blk_scale,
+    const float* sconv_w,
+    float* conv_state,
+    const float* residual_f32,
+    float* out_f32,
+    int N, int K,
+    cudaStream_t stream);
+
 // Fused MessageGate apply + RMSNorm for prefill (T > 32) after hipBLAS/cuBLAS forget & gain GEMMs:
 // out = rmsnorm((1 - tanh(forget)) * h + tanh(gain) * m, norm_w) in 1 pass (zero DRAM temp round-trip).
 void launch_message_gate_apply_rmsnorm_bf16(

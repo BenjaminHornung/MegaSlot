@@ -925,6 +925,15 @@ void Inkling2Engine::run_layer(
             st.k_conv_state, st.v_conv_state, st.k_cache, st.v_cache,
             start_pos, d_pos, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+    } else if (lw.is_global && num_tokens == 1 && !record_conv_hist && !st.use_kvarn_kv && st.use_int8_kv && D == 128 && opts_.max_chunk_tokens >= 2) {
+        launch_sconv_dynamic_kv_write_int8_m1_bf16(
+            k_in, v_in, lw.k_sconv_proj, lw.v_sconv_proj,
+            d_k_, d_v_, lw.k_sconv_static, lw.v_sconv_static,
+            st.k_conv_state, st.v_conv_state, d_dyn_w_,
+            st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
+            st.k_blk_min, st.k_blk_max,
+            start_pos, d_pos, H, H_kv, st.cache_slots,
+            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
     } else {
         if (!lw.is_global) {
             launch_sconv_static_bf16(d_k_, lw.k_sconv_static, st.k_conv_state, d_k_conv_, num_tokens, H_kv * D, stream_,
@@ -1030,19 +1039,27 @@ void Inkling2Engine::run_layer(
         gemm_bf16_or_quant(q_in, lw.gate_attn, lw.gate_attn_i8, lw.gate_attn_q4, d_gate_out_, num_tokens, H_q * D, H, &lw.gate_attn_exl3);
         launch_gated_sigmoid_mul_bf16(d_attn_out_, d_gate_out_, d_attn_out_, num_tokens * H_q * D, stream_);
     }
-    gemm_bf16_or_quant(d_attn_out_, lw.wo, lw.wo_i8, lw.wo_q4, d_proj_bf16_, num_tokens, H, H_q * D, &lw.wo_exl3);
-
-    // 6. Post-attention ShortConv + Block boundary / attention residual (block_states stored in BF16)
-    if (is_block_boundary) {
-        launch_sconv_static_bf16(d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_sconv_bf16_, num_tokens, H, stream_,
-                                 record_conv_hist ? st.attn_conv_hist : nullptr);
-        launch_f32_to_bf16(d_hidden, d_block_states + (size_t)num_blocks * th, int(th), stream_);
-        num_blocks++;
-        launch_bf16_to_f32(d_sconv_bf16_, d_residual_, int(th), stream_);
+    if (!is_block_boundary && num_tokens == 1 && !record_conv_hist &&
+        lw.wo_exl3.trellis == nullptr && lw.wo_q4.w != nullptr && ((H_q * D) & 31) == 0) {
+        launch_gemv_q4_sconv_add_m1_f32(
+            d_attn_out_, lw.wo_q4.w, lw.wo_q4.scale,
+            lw.attn_sconv_weight, st.attn_conv_state, d_hidden, d_residual_,
+            H, H_q * D, stream_);
     } else {
-        launch_sconv_static_add_f32(
-            d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_hidden, d_residual_,
-            num_tokens, H, stream_, record_conv_hist ? st.attn_conv_hist : nullptr);
+        gemm_bf16_or_quant(d_attn_out_, lw.wo, lw.wo_i8, lw.wo_q4, d_proj_bf16_, num_tokens, H, H_q * D, &lw.wo_exl3);
+
+        // 6. Post-attention ShortConv + Block boundary / attention residual (block_states stored in BF16)
+        if (is_block_boundary) {
+            launch_sconv_static_bf16(d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_sconv_bf16_, num_tokens, H, stream_,
+                                     record_conv_hist ? st.attn_conv_hist : nullptr);
+            launch_f32_to_bf16(d_hidden, d_block_states + (size_t)num_blocks * th, int(th), stream_);
+            num_blocks++;
+            launch_bf16_to_f32(d_sconv_bf16_, d_residual_, int(th), stream_);
+        } else {
+            launch_sconv_static_add_f32(
+                d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_hidden, d_residual_,
+                num_tokens, H, stream_, record_conv_hist ? st.attn_conv_hist : nullptr);
+        }
     }
     mark(6); // after gate+wo+sconv+res
 

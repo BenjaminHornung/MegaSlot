@@ -953,6 +953,48 @@ __global__ void __launch_bounds__(128) gemv_q4_m1_vec32_kernel(
     }
 }
 
+__global__ void __launch_bounds__(128) gemv_q4_sconv_add_m1_f32_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W_q4,
+    const __nv_bfloat16* __restrict__ blk_scale,
+    const float* __restrict__ sconv_w,
+    float* __restrict__ conv_state,
+    const float* __restrict__ residual_f32,
+    float* __restrict__ out_f32,
+    int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const int K32 = K >> 5;
+    const uint4* w32 = reinterpret_cast<const uint4*>(W_q4 + (size_t)row * (K >> 1));
+    const __nv_bfloat16* sc_row = blk_scale + (size_t)row * K32;
+    const uint4* x8 = reinterpret_cast<const uint4*>(A);
+
+    float acc = 0.0f;
+    for (int blk = lane; blk < K32; blk += 32) {
+        acc += q4_dot32_bf16(
+            w32[blk], bf16_to_f32(sc_row[blk]),
+            x8[blk * 4 + 0], x8[blk * 4 + 1], x8[blk * 4 + 2], x8[blk * 4 + 3]);
+    }
+    const float v = warp_sum(acc);
+    if (lane == 0) {
+        constexpr float INV_SQRT5 = 0.44721359549995793928f;
+        const float cur = bf16_to_f32(f32_to_bf16(v));
+        const float s0 = conv_state[row * 3 + 0];
+        const float s1 = conv_state[row * 3 + 1];
+        const float s2 = conv_state[row * 3 + 2];
+        const float conv = sconv_w[row * 4 + 0] * s0 + sconv_w[row * 4 + 1] * s1 +
+                           sconv_w[row * 4 + 2] * s2 + sconv_w[row * 4 + 3] * cur;
+        conv_state[row * 3 + 0] = s1;
+        conv_state[row * 3 + 1] = s2;
+        conv_state[row * 3 + 2] = cur;
+        out_f32[row] = residual_f32[row] + bf16_to_f32(f32_to_bf16((conv + cur) * INV_SQRT5));
+    }
+}
+
 template <typename OutT, bool SIGMOID_MUL_INPLACE = false>
 __global__ void __launch_bounds__(128) gemm_small_m_q4_vec32_kernel(
     const __nv_bfloat16* __restrict__ A,
@@ -5729,6 +5771,157 @@ __global__ void __launch_bounds__(256) mg_apply_rmsnorm_bf16_kernel(
     }
 }
 
+// 7. Fused M=1 Global Attention Dynamic ShortConv projection for both K and V in 1 launch.
+// Grid: (num_kv_heads * 4, 2), Block: 128 threads.
+__global__ void __launch_bounds__(128) sconv_dyn_proj_kv_m1_kernel(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ k_proj,
+    const __nv_bfloat16* __restrict__ v_proj,
+    __nv_bfloat16* __restrict__ dyn_w_kv, // [2, num_kv_heads * 4]
+    int hidden_size,
+    int out_rows)
+{
+    __shared__ float s_w[4];
+    const int row  = blockIdx.x;
+    const int is_v = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const __nv_bfloat16* x = is_v ? v_in : k_in;
+    const __nv_bfloat16* w = (is_v ? v_proj : k_proj) + (size_t)row * hidden_size;
+
+    float acc = 0.0f;
+    if ((hidden_size & 7) == 0) {
+        const int h8 = hidden_size >> 3;
+        const uint4* x8 = reinterpret_cast<const uint4*>(x);
+        const uint4* w8 = reinterpret_cast<const uint4*>(w);
+        for (int i = tid; i < h8; i += 128) {
+            const uint4 xv = x8[i];
+            const uint4 wv = w8[i];
+            acc = fmaf(__uint_as_float(xv.x << 16),        __uint_as_float(wv.x << 16),        acc);
+            acc = fmaf(__uint_as_float(xv.x & 0xFFFF0000u),__uint_as_float(wv.x & 0xFFFF0000u),acc);
+            acc = fmaf(__uint_as_float(xv.y << 16),        __uint_as_float(wv.y << 16),        acc);
+            acc = fmaf(__uint_as_float(xv.y & 0xFFFF0000u),__uint_as_float(wv.y & 0xFFFF0000u),acc);
+            acc = fmaf(__uint_as_float(xv.z << 16),        __uint_as_float(wv.z << 16),        acc);
+            acc = fmaf(__uint_as_float(xv.z & 0xFFFF0000u),__uint_as_float(wv.z & 0xFFFF0000u),acc);
+            acc = fmaf(__uint_as_float(xv.w << 16),        __uint_as_float(wv.w << 16),        acc);
+            acc = fmaf(__uint_as_float(xv.w & 0xFFFF0000u),__uint_as_float(wv.w & 0xFFFF0000u),acc);
+        }
+    } else {
+        for (int i = tid; i < hidden_size; i += 128) {
+            acc = fmaf(bf16_to_f32(x[i]), bf16_to_f32(w[i]), acc);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) s_w[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        dyn_w_kv[is_v * out_rows + row] = f32_to_bf16(s_w[0] + s_w[1] + s_w[2] + s_w[3]);
+    }
+}
+
+// Fused M=1 Global Attention Dynamic ShortConv + L2Clip(K)/RMSNorm(V) + INT8 KV Cache Write + MinMax Update.
+// Grid: (num_kv_heads, 2), Block: 128 threads (1 thread per head_dim d in 0..127).
+__global__ void __launch_bounds__(128) sconv_dynamic_kv_write_int8_m1_kernel(
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const float* __restrict__ k_sconv_static,
+    const float* __restrict__ v_sconv_static,
+    const __nv_bfloat16* __restrict__ dyn_w_kv,
+    float* __restrict__ k_conv_state,
+    float* __restrict__ v_conv_state,
+    int8_t* __restrict__ k_cache_i8,
+    int8_t* __restrict__ v_cache_i8,
+    __nv_bfloat16* __restrict__ k_scale,
+    __nv_bfloat16* __restrict__ v_scale,
+    __nv_bfloat16* __restrict__ k_blk_min,
+    __nv_bfloat16* __restrict__ k_blk_max,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps)
+{
+    __shared__ float smem[4];
+    const int h    = blockIdx.x;
+    const int is_v = blockIdx.y;
+    const int d    = threadIdx.x; // 0..127
+    const int grp  = d >> 5;      // 0..3
+    const int lane = d & 31;      // 0..31
+    const int channels = num_kv_heads * 128;
+    const int c    = h * 128 + d;
+    const int pos  = d_pos ? *d_pos : start_pos;
+
+    const __nv_bfloat16* x_in = is_v ? v_raw : k_raw;
+    const float* sw = is_v ? v_sconv_static : k_sconv_static;
+    const __nv_bfloat16* dw = dyn_w_kv + (is_v * num_kv_heads + h) * 4;
+    float* state = is_v ? v_conv_state : k_conv_state;
+
+    const float cur = bf16_to_f32(x_in[c]);
+    const float s0 = state[c * 3 + 0];
+    const float s1 = state[c * 3 + 1];
+    const float s2 = state[c * 3 + 2];
+    const float d0 = bf16_to_f32(dw[0]);
+    const float d1 = bf16_to_f32(dw[1]);
+    const float d2 = bf16_to_f32(dw[2]);
+    const float d3 = bf16_to_f32(dw[3]);
+    const float conv = (sw[0 * channels + c] + d0) * cur +
+                       (sw[1 * channels + c] + d1) * s2  +
+                       (sw[2 * channels + c] + d2) * s1  +
+                       (sw[3 * channels + c] + d3) * s0;
+    state[c * 3 + 0] = s1;
+    state[c * 3 + 1] = s2;
+    state[c * 3 + 2] = cur;
+
+    constexpr float INV_3 = 1.0f / 3.0f;
+    const float val = bf16_to_f32(f32_to_bf16((conv + cur) * INV_3));
+    const float sum_sq = block_sum<128>(val * val, smem);
+
+    float out_f;
+    if (!is_v) {
+        float clip = qk_clip_threshold / (sqrtf(sum_sq) + 1e-6f);
+        if (clip > 1.0f) clip = 1.0f;
+        out_f = bf16_to_f32(f32_to_bf16(val * clip));
+    } else {
+        const float inv_rms = rsqrtf(sum_sq / 128.0f + rms_eps);
+        out_f = bf16_to_f32(f32_to_bf16(val * inv_rms));
+    }
+
+    const float amax = warp_max(fabsf(out_f));
+    const float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+    const float inv  = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    const int qv     = static_cast<int>(rintf(fminf(fmaxf(out_f * inv, -127.0f), 127.0f)));
+
+    const size_t dst_head = (size_t)pos * num_kv_heads + h;
+    int8_t* cache_i8 = is_v ? v_cache_i8 : k_cache_i8;
+    __nv_bfloat16* scale = is_v ? v_scale : k_scale;
+    cache_i8[dst_head * 128 + d] = static_cast<int8_t>(qv);
+    if (lane == 0) {
+        scale[dst_head * 4 + grp] = f32_to_bf16(sc);
+    }
+
+    if (!is_v && k_blk_min != nullptr && k_blk_max != nullptr && pos < cache_slots) {
+        const int blk   = pos / INK2_SPARSE_BLK;
+        const int t_beg = blk * INK2_SPARSE_BLK;
+        const float cur_dq = float(static_cast<int8_t>(qv)) * bf16_to_f32(f32_to_bf16(sc));
+        float mn = cur_dq;
+        float mx = cur_dq;
+        for (int t = t_beg; t < pos; ++t) {
+            const size_t k_off  = ((size_t)t * num_kv_heads + h) * 128 + d;
+            const size_t sc_off = ((size_t)t * num_kv_heads + h) * 4 + grp;
+            const float v = float(k_cache_i8[k_off]) * bf16_to_f32(k_scale[sc_off]);
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        const size_t out_off = ((size_t)blk * num_kv_heads + h) * 128 + d;
+        k_blk_min[out_off] = f32_to_bf16(mn);
+        k_blk_max[out_off] = f32_to_bf16(mx);
+    }
+}
+
 } // namespace
 
 void launch_block_attn_res_rmsnorm_bf16(
@@ -5906,6 +6099,60 @@ void launch_message_gate_single_m1_norm(
     mg_apply_multi_m1_kernel<<<dim3((hidden_size + 15) / 16, 1), 128, 0, stream>>>(
         pk, z_scratch, hidden_size, gate_rank);
     mg_rmsnorm_multi_m1_kernel<<<1, 256, 0, stream>>>(pk, hidden_size, eps);
+}
+
+void launch_sconv_dynamic_kv_write_int8_m1_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state,
+    float* v_conv_state,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int start_pos,
+    const int32_t* d_pos,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream)
+{
+    if (num_kv_heads <= 0 || hidden_size <= 0) return;
+    const int out_rows = num_kv_heads * 4;
+    sconv_dyn_proj_kv_m1_kernel<<<dim3(out_rows, 2), 128, 0, stream>>>(
+        k_in_norm, v_in_norm, k_proj_w, v_proj_w, dyn_w_scratch, hidden_size, out_rows);
+    sconv_dynamic_kv_write_int8_m1_kernel<<<dim3(num_kv_heads, 2), 128, 0, stream>>>(
+        k_raw, v_raw, k_sconv_static, v_sconv_static, dyn_w_scratch,
+        k_conv_state, v_conv_state, k_cache_i8, v_cache_i8, k_scale, v_scale,
+        k_blk_min, k_blk_max, start_pos, d_pos, num_kv_heads, cache_slots,
+        qk_clip_threshold, rms_eps);
+}
+
+void launch_gemv_q4_sconv_add_m1_f32(
+    const __nv_bfloat16* A,
+    const uint8_t* W_q4,
+    const __nv_bfloat16* blk_scale,
+    const float* sconv_w,
+    float* conv_state,
+    const float* residual_f32,
+    float* out_f32,
+    int N, int K,
+    cudaStream_t stream)
+{
+    if (N <= 0 || K <= 0) return;
+    gemv_q4_sconv_add_m1_f32_kernel<<<(N + 3) / 4, 128, 0, stream>>>(
+        A, W_q4, blk_scale, sconv_w, conv_state, residual_f32, out_f32, N, K);
 }
 
 void launch_message_gate_apply_rmsnorm_bf16(
