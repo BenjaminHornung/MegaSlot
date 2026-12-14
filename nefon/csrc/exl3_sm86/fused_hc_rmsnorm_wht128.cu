@@ -687,7 +687,7 @@ void gr_down_inject_mma_i8_kernel(
                 wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
             }
             if (vb) {
-                const int stream_idx = ks >> 3; // K_SPLITS=32 -> 8 splits per 2048-col stream
+                const int stream_idx = (ks * 4) / K_SPLITS;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int r_loc = wmma_acc_row(j, hi);
@@ -728,7 +728,7 @@ void gr_down_inject_mma_i8_kernel(
             uint32_t b1 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(x_ptr + kc + 8)) : 0u;
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
-        const int stream_idx = ks >> 3;
+        const int stream_idx = (ks * 4) / K_SPLITS;
         const float sc0 = down_scale[row0 * 4 + stream_idx];
         const float sc1 = down_scale[row1 * 4 + stream_idx];
         d0 *= sc0; d1 *= sc0; d2 *= sc1; d3 *= sc1;
@@ -1295,7 +1295,11 @@ void launch_gated_residual_mix(
         }
     } else if (M <= 8) {
         // Tensor Core MMA m16n8k16_f32_f16 decode/verify path (exact FP32 accum, 0 loop barriers!)
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int K_SPLITS = 16; // 17x16=272 CTAs (full CU saturation, 2x fewer partials, 2x more WMMA/warp)
+#else
         constexpr int K_SPLITS = 32;
+#endif
         const int down_tiles = gr.has_inject ? 17 : 16;
         const int down_rows  = gr.has_inject ? 260 : 256;
         auto* partials = sb.alloc_typed<float>(static_cast<size_t>(K_SPLITS) * M * 260);
