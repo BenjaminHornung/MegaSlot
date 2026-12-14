@@ -3936,6 +3936,349 @@ void qsa_gqa8_prefill_kvarn_attend_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+// LDS-shared RDNA3/4 WMMA prefill attention for Qwen4 QSA KVarN (D=256, GQA-8).
+// Cooperatively dequantizes each 4-token KVarN block ONCE across all 8 GQA query heads into LDS,
+// then computes S = K @ Q_rot^T and O_rot^T += V^T @ P on FP16 WMMA Tensor Cores (~8x less KV DRAM & compute!).
+template <int V_BITS>
+__global__ __launch_bounds__(256)
+void qsa_gqa8_prefill_kvarn_wmma_kernel(
+    const float* __restrict__ q_buf,
+    const half* __restrict__ gate_buf,
+    const half* __restrict__ k_sink,
+    const half* __restrict__ v_sink,
+    const half* __restrict__ k_tail,
+    const half* __restrict__ v_tail,
+    const uint8_t* __restrict__ kvarn_tiles,
+    const int32_t* __restrict__ sel_blks,
+    const int32_t* __restrict__ sel_cnts,
+    half* __restrict__ attn_out_f16,
+    int past_len, int M, bool sparse, int query_stride = 1)
+{
+    constexpr int D = 256;
+    constexpr int TILE_T = 32;
+    constexpr int K_STRIDE = 264;
+    constexpr int T_STRIDE = 40;
+    constexpr float sm_scale = 0.0625f;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+
+    const int m   = blockIdx.x;
+    const int kvh = blockIdx.y;
+    if (m >= M) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int d0   = lane * 8;
+
+    const int w_t = warp >> 2; // 0..1 (toks 0..15 or 16..31)
+    const int w_k = warp & 3;  // 0..3 (dims 0..63, 64..127, 128..191, 192..255)
+
+    union KvSmem {
+        half  K[TILE_T][K_STRIDE]; // 16,896 B
+        half  VT[D][T_STRIDE];     // 20,480 B
+        float O[8][D];             // 8,192 B
+    };
+    __shared__ KvSmem s_kv;
+    __shared__ float s_S_part[4][TILE_T][8]; // 4,096 B
+    __shared__ half  s_P_T[8][T_STRIDE];     // 640 B
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_corr[8];
+
+    // 0. Hadamard-rotate all 8 GQA query heads once into s_kv.K[0..7][0..255], then load q_wreg[4]
+    {
+        const int qh = kvh * 8 + warp;
+        const float* qp = q_buf + (static_cast<size_t>(m) * 16 + qh) * D + d0;
+        float qr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) qr[i] = qp[i] * sm_scale;
+        kvarn::fwht_warp<D>(qr, lane);
+        half2 qh2[4];
+        qh2[0] = __floats2half2_rn(qr[0], qr[1]);
+        qh2[1] = __floats2half2_rn(qr[2], qr[3]);
+        qh2[2] = __floats2half2_rn(qr[4], qr[5]);
+        qh2[3] = __floats2half2_rn(qr[6], qr[7]);
+        *reinterpret_cast<uint4*>(&s_kv.K[warp][d0]) = *reinterpret_cast<const uint4*>(qh2);
+    }
+    if (tid < 8) { s_max[tid] = -1e30f; s_sum[tid] = 0.0f; }
+    __syncthreads();
+
+    wmma_hv_t q_wreg[4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        q_wreg[ks] = (l16 < 8) ? ld_wmma_hv(&s_kv.K[l16][w_k * 64 + ks * 16], hi) : wmma_hv_t{};
+    }
+    __syncthreads();
+
+    wmma_fv8_t o_wacc[2];
+    o_wacc[0] = wmma_fv8_t{0,0,0,0,0,0,0,0};
+    o_wacc[1] = wmma_fv8_t{0,0,0,0,0,0,0,0};
+
+    const int abs_pos = past_len + (m + 1) * query_stride - 1;
+    const int num_full_tiles = (past_len + M * query_stride) >> 7;
+    const bool use_sp = sparse && (abs_pos >= ModelConfig::QSA_SPARSE_THRESHOLD);
+
+    auto process_tile = [&](int n_valid, int my_tok_base) {
+        const bool warp_has_tok = (warp * 4 < n_valid);
+        const int tile_id = my_tok_base >> 7;
+        const bool is_sink = (tile_id == 0);
+        const bool is_quant = (!is_sink && tile_id < num_full_tiles);
+        const uint8_t* tile_ptr = (warp_has_tok && is_quant)
+            ? (kvarn_tiles + (static_cast<size_t>(tile_id) * 2 + kvh) * L.tile_bytes)
+            : nullptr;
+
+        // 1. All 8 warps cooperatively load/dequantize 4 contiguous tokens of K into s_kv.K[32][264]
+        if (!warp_has_tok) {
+#pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                *reinterpret_cast<uint4*>(&s_kv.K[warp * 4 + pass][d0]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else if (is_quant) {
+            const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(tile_ptr + L.k_s_col_off) + lane);
+            const uint4 zp_u4 = __ldg(reinterpret_cast<const uint4*>(tile_ptr + L.k_zp_off) + lane);
+            const half* sc_h = reinterpret_cast<const half*>(&sc_u4);
+            const half* zp_h = reinterpret_cast<const half*>(&zp_u4);
+            const half* k_s_row = reinterpret_cast<const half*>(tile_ptr + L.k_s_row_off);
+            const uint8_t* k_pk = tile_ptr + L.k_packed_off;
+#pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const int ti = warp * 4 + pass;
+                if (ti < n_valid) {
+                    const int g = (my_tok_base + pass) & 127;
+                    const uint32_t kp = __ldg(reinterpret_cast<const uint32_t*>(k_pk + g * L.k_row_bytes) + lane);
+                    const float sr = __half2float(__ldg(k_s_row + g));
+                    half kh[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float qk = float((kp >> (j * 4)) & 0xFu);
+                        kh[j] = __float2half((qk * __half2float(sc_h[j]) + __half2float(zp_h[j])) * sr);
+                    }
+                    *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = *reinterpret_cast<const uint4*>(kh);
+                } else {
+                    *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        } else {
+            const half* kb = is_sink ? k_sink : k_tail;
+            const int mask = is_sink ? 127 : 255;
+#pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const int ti = warp * 4 + pass;
+                if (ti < n_valid) {
+                    const int slot = (my_tok_base + pass) & mask;
+                    const size_t off = (static_cast<size_t>(slot) * 2 + kvh) * D + d0;
+                    *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = __ldg(reinterpret_cast<const uint4*>(kb + off));
+                } else {
+                    *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2. WMMA S[32, 8] = K[32, 256] @ Q_rot[8, 256]^T
+        wmma_fv8_t s_wacc = wmma_fv8_t{0,0,0,0,0,0,0,0};
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const wmma_hv_t kf = ld_wmma_hv(&s_kv.K[w_t * 16 + l16][w_k * 64 + ks * 16], hi);
+            s_wacc = wmma_f16_f32_16x16x16(kf, q_wreg[ks], s_wacc);
+        }
+        if (l16 < 8) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s_S_part[w_k][w_t * 16 + wmma_acc_row(i, hi)][l16] = s_wacc[i];
+            }
+        }
+        __syncthreads();
+
+        // 3. 1-Pass 8-Warp Online Softmax
+        {
+            const float val = (lane < n_valid)
+                ? ((s_S_part[0][lane][warp] + s_S_part[1][lane][warp]) +
+                   (s_S_part[2][lane][warp] + s_S_part[3][lane][warp]))
+                : -1e30f;
+            float tmax = val;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, off));
+            const float old_m = s_max[warp];
+            const float new_m = fmaxf(old_m, tmax);
+            const float p = (lane < n_valid) ? __expf(val - new_m) : 0.0f;
+            s_P_T[warp][lane] = __float2half(p);
+            float psum = p;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) psum += __shfl_down_sync(0xFFFFFFFFu, psum, off);
+            if (lane == 0) {
+                const float corr = (old_m > -1e20f) ? __expf(old_m - new_m) : 0.0f;
+                s_corr[warp] = corr;
+                s_sum[warp]  = s_sum[warp] * corr + psum;
+                s_max[warp]  = new_m;
+            }
+        }
+        __syncthreads();
+
+        // 4. All 8 warps cooperatively load/dequantize 4 tokens of V and transpose into s_kv.VT[256][40]
+        if (!warp_has_tok) {
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int ti0 = warp * 4 + pass * 2;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + j][ti0]) = 0u;
+            }
+        } else if (is_quant) {
+            const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(tile_ptr + L.v_s_col_off) + lane);
+            const half* sc_h = reinterpret_cast<const half*>(&sc_u4);
+            const half* v_s_row = reinterpret_cast<const half*>(tile_ptr + L.v_s_row_off);
+            const half* v_zp    = reinterpret_cast<const half*>(tile_ptr + L.v_zp_off);
+            const uint8_t* v_pk = tile_ptr + L.v_packed_off;
+
+            auto deq_v8 = [&](int ti, int tok) -> uint4 {
+                if (ti >= n_valid) return make_uint4(0u, 0u, 0u, 0u);
+                const int g = tok & 127;
+                const float sr = __half2float(__ldg(v_s_row + g));
+                const float zp = __half2float(__ldg(v_zp + g));
+                half vh[8];
+                if constexpr (V_BITS == 2) {
+                    const uint16_t vp = __ldg(reinterpret_cast<const uint16_t*>(v_pk + g * L.v_row_bytes) + lane);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float qv = float((vp >> (j * 2)) & 0x3u);
+                        vh[j] = __float2half((qv * sr + zp) * __half2float(sc_h[j]));
+                    }
+                } else {
+                    const uint32_t vp = __ldg(reinterpret_cast<const uint32_t*>(v_pk + g * L.v_row_bytes) + lane);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float qv = float((vp >> (j * 4)) & 0xFu);
+                        vh[j] = __float2half((qv * sr + zp) * __half2float(sc_h[j]));
+                    }
+                }
+                return *reinterpret_cast<const uint4*>(vh);
+            };
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int ti0 = warp * 4 + pass * 2;
+                const uint4 vh0 = deq_v8(ti0, my_tok_base + pass * 2);
+                const uint4 vh1 = deq_v8(ti0 + 1, my_tok_base + pass * 2 + 1);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 0][ti0]) = __byte_perm(vh0.x, vh1.x, 0x5410u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 1][ti0]) = __byte_perm(vh0.x, vh1.x, 0x7632u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 2][ti0]) = __byte_perm(vh0.y, vh1.y, 0x5410u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 3][ti0]) = __byte_perm(vh0.y, vh1.y, 0x7632u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 4][ti0]) = __byte_perm(vh0.z, vh1.z, 0x5410u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 5][ti0]) = __byte_perm(vh0.z, vh1.z, 0x7632u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 6][ti0]) = __byte_perm(vh0.w, vh1.w, 0x5410u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 7][ti0]) = __byte_perm(vh0.w, vh1.w, 0x7632u);
+            }
+        } else {
+            const half* vb = is_sink ? v_sink : v_tail;
+            const int mask = is_sink ? 127 : 255;
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int ti0 = warp * 4 + pass * 2;
+                uint4 vh0 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 vh1 = make_uint4(0u, 0u, 0u, 0u);
+                if (ti0 < n_valid) {
+                    const int slot = (my_tok_base + pass * 2) & mask;
+                    vh0 = __ldg(reinterpret_cast<const uint4*>(vb + (static_cast<size_t>(slot) * 2 + kvh) * D + d0));
+                }
+                if (ti0 + 1 < n_valid) {
+                    const int slot = (my_tok_base + pass * 2 + 1) & mask;
+                    vh1 = __ldg(reinterpret_cast<const uint4*>(vb + (static_cast<size_t>(slot) * 2 + kvh) * D + d0));
+                }
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 0][ti0]) = __byte_perm(vh0.x, vh1.x, 0x5410u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 1][ti0]) = __byte_perm(vh0.x, vh1.x, 0x7632u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 2][ti0]) = __byte_perm(vh0.y, vh1.y, 0x5410u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 3][ti0]) = __byte_perm(vh0.y, vh1.y, 0x7632u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 4][ti0]) = __byte_perm(vh0.z, vh1.z, 0x5410u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 5][ti0]) = __byte_perm(vh0.z, vh1.z, 0x7632u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 6][ti0]) = __byte_perm(vh0.w, vh1.w, 0x5410u);
+                *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 7][ti0]) = __byte_perm(vh0.w, vh1.w, 0x7632u);
+            }
+        }
+        __syncthreads();
+
+        // 5. Rescale o_wacc and WMMA O_rot^T[256, 8] += V^T[256, 32] @ P[32, 8]
+        const float c_q = (l16 < 8) ? s_corr[l16] : 0.0f;
+#pragma unroll
+        for (int di = 0; di < 2; ++di) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o_wacc[di][i] *= c_q;
+        }
+#pragma unroll
+        for (int th = 0; th < 2; ++th) {
+            if (th == 1 && n_valid <= 16) break;
+            const wmma_hv_t pf = (l16 < 8) ? ld_wmma_hv(&s_P_T[l16][th * 16], hi) : wmma_hv_t{};
+#pragma unroll
+            for (int di = 0; di < 2; ++di) {
+                const wmma_hv_t vf = ld_wmma_hv(&s_kv.VT[warp * 32 + di * 16 + l16][th * 16], hi);
+                o_wacc[di] = wmma_f16_f32_16x16x16(vf, pf, o_wacc[di]);
+            }
+        }
+        __syncthreads();
+    };
+
+    if (!use_sp) {
+        const int total_toks = abs_pos + 1;
+        for (int base = 0; base < total_toks; base += TILE_T) {
+            const int n_valid = min(TILE_T, total_toks - base);
+            process_tile(n_valid, base + warp * 4);
+        }
+    } else {
+        const int n_sel = sel_cnts[m];
+        const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
+        for (int b_base = 0; b_base < n_sel; b_base += 8) {
+            const int b_cnt = min(8, n_sel - b_base);
+            const int n_tok = b_cnt * 4;
+            const int my_blk = (warp < b_cnt) ? __ldg(blks + b_base + warp) : 0;
+            process_tile(n_tok, my_blk * 4);
+        }
+        const int tail_start = ((abs_pos + 1) >> 2) * 4;
+        const int tail_cnt = abs_pos + 1 - tail_start;
+        if (tail_cnt > 0) {
+            process_tile(tail_cnt, tail_start + warp * 4);
+        }
+    }
+
+    // Epilogue: scatter o_wacc -> s_kv.O[8][256] -> inverse FWHT -> sigmoid(gate) -> uint4 store
+    if (l16 < 8) {
+#pragma unroll
+        for (int di = 0; di < 2; ++di) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s_kv.O[l16][warp * 32 + di * 16 + wmma_acc_row(i, hi)] = o_wacc[di][i];
+            }
+        }
+    }
+    __syncthreads();
+
+    const int qh = kvh * 8 + warp;
+    const float inv_s = 1.0f / fmaxf(s_sum[warp], 1e-12f);
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = s_kv.O[warp][d0 + i] * inv_s;
+    kvarn::fwht_warp<D>(acc, lane);
+
+    const size_t out_off = (static_cast<size_t>(m) * 16 + qh) * D + d0;
+    const uint4 gv = __ldg(reinterpret_cast<const uint4*>(gate_buf + out_off));
+    const float2 g0 = __half22float2(*reinterpret_cast<const half2*>(&gv.x));
+    const float2 g1 = __half22float2(*reinterpret_cast<const half2*>(&gv.y));
+    const float2 g2 = __half22float2(*reinterpret_cast<const half2*>(&gv.z));
+    const float2 g3 = __half22float2(*reinterpret_cast<const half2*>(&gv.w));
+    auto sg = [](float a, float gv_f) { return a * (1.0f / (1.0f + __expf(-gv_f))); };
+    uint4 ov;
+    half2 o0 = __floats2half2_rn(sg(acc[0], g0.x), sg(acc[1], g0.y));
+    half2 o1 = __floats2half2_rn(sg(acc[2], g1.x), sg(acc[3], g1.y));
+    half2 o2 = __floats2half2_rn(sg(acc[4], g2.x), sg(acc[5], g2.y));
+    half2 o3 = __floats2half2_rn(sg(acc[6], g3.x), sg(acc[7], g3.y));
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    ov.z = *reinterpret_cast<const uint32_t*>(&o2);
+    ov.w = *reinterpret_cast<const uint32_t*>(&o3);
+    *reinterpret_cast<uint4*>(attn_out_f16 + out_off) = ov;
+}
+#endif
+
 } // namespace
 
 void launch_qsa_forward(
@@ -4431,6 +4774,17 @@ void launch_qsa_forward(
                 p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
             launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
         } else {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            if (v_bits == 2) {
+                qsa_gqa8_prefill_kvarn_wmma_kernel<2><<<dim3(M, 2), 256, 0, stream>>>(
+                    q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
+                    sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+            } else {
+                qsa_gqa8_prefill_kvarn_wmma_kernel<4><<<dim3(M, 2), 256, 0, stream>>>(
+                    q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
+                    sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+            }
+#else
             if (v_bits == 2) {
                 qsa_gqa8_prefill_kvarn_attend_kernel<2><<<dim3(M, 2), 256, 0, stream>>>(
                     q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
@@ -4440,6 +4794,7 @@ void launch_qsa_forward(
                     q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
                     sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
             }
+#endif
             launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
         }
         HF_CUDA_CHECK(cudaPeekAtLastError());
