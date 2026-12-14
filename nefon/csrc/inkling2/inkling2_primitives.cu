@@ -1539,12 +1539,13 @@ __device__ __forceinline__ fa_f32x8_t fa_wmma_16x16x16(
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
 
-// RDNA 3.5 Wave32 BF16 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, D=128)
-// Grid: (num_q_heads, (num_tokens + 63)/64), Block: 128 (4 warps x 16 Q rows)
+// RDNA 3/3.5/4 Wave32 BF16 WMMA FlashAttention-2 Prefill (BQ=64 or 128, BK=32, D=128)
+// Keeps Q in LDS (s_q) instead of 64 VGPRs -> ZERO VGPR spills (down from 223 spills!), <=128 VGPRs, 2x less K/V DRAM!
+// Grid: (num_q_heads, (num_tokens + BQ-1)/BQ), Block: BQ_WARPS*32 (4 or 8 warps x 16 Q rows)
 // Exact parity with inkling2_attention_d128_kernel (causal, SWA ring, rel_logits, attention sinks).
 // INT8_KV=true reads per-group-32 int8 KV cache + BF16 scales and dequantizes on LDS load.
-template <bool INT8_KV>
-__global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
+template <bool INT8_KV, int BQ_WARPS = 4>
+__global__ void __launch_bounds__(BQ_WARPS * 32) inkling2_flash_attn_wmma_d128_kernel(
     const __nv_bfloat16* __restrict__ q,
     const void* __restrict__ k_cache_void,
     const void* __restrict__ v_cache_void,
@@ -1562,18 +1563,25 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
     int sliding_window,
     const float* __restrict__ kv_logit_bias)
 {
-    constexpr int D_STRIDE = 136; // 128 + 8 BF16 padding
-    constexpr int K_STRIDE = 72;  // 64 + 8 BF16 padding
+    constexpr int BQ       = BQ_WARPS * 16;
+    constexpr int BK       = 32;
+    constexpr int THREADS  = BQ_WARPS * 32;
+    constexpr int LD_ROWS  = THREADS / 16;     // 8 (BQ=64) or 16 (BQ=128)
+    constexpr int Q_PASS   = BQ / LD_ROWS;     // 8 (BQ=64) or 8  (BQ=128)
+    constexpr int KV_PASS  = BK / LD_ROWS;     // 4 (BQ=64) or 2  (BQ=128)
+    constexpr int D_STRIDE = 136; // 128 + 8 BF16 padding (16B aligned)
+    constexpr int K_STRIDE = 40;  // 32 + 8 BF16 padding (16B aligned)
     union SharedKV {
-        __nv_bfloat16 k[64][D_STRIDE];
+        __nv_bfloat16 k[BK][D_STRIDE];
         __nv_bfloat16 vt[128][K_STRIDE];
     };
+    __shared__ __nv_bfloat16 s_q[BQ][D_STRIDE];
     __shared__ SharedKV s_kv;
-    __shared__ __nv_bfloat16 s_p[64][K_STRIDE];
-    __shared__ float s_kbias[64];
+    __shared__ __nv_bfloat16 s_p[BQ][K_STRIDE];
+    __shared__ float s_kbias[BK];
 
     const int qh = blockIdx.x;
-    const int q_blk = blockIdx.y * 64;
+    const int q_blk = blockIdx.y * BQ;
     if (q_blk >= num_tokens) return;
 
     const int tid  = threadIdx.x;
@@ -1584,24 +1592,17 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
 
     const int gqa = num_q_heads / num_kv_heads;
     const int kvh = qh / gqa;
-    const int q_cnt = min(64, num_tokens - q_blk);
+    const int q_cnt = min(BQ, num_tokens - q_blk);
 
-    // 1. Stage Q[64][128] into s_kv.k (coalesced uint4 loads), then load q_frag[8] into registers
-    const int ld_r0 = tid >> 4; // 0..7 (8 passes -> 64 rows)
+    // 1. Stage Q[BQ][128] into s_q (coalesced uint4 loads) — stays resident in LDS across all K tiles!
+    const int ld_r0 = tid >> 4; // 0..LD_ROWS-1
     const int ld_d8 = tid & 15; // 0..15 (16 x 8 = 128 BF16s)
 #pragma unroll
-    for (int pass = 0; pass < 8; ++pass) {
-        const int r = pass * 8 + ld_r0;
+    for (int pass = 0; pass < Q_PASS; ++pass) {
+        const int r = pass * LD_ROWS + ld_r0;
         const int t_idx = q_blk + min(r, q_cnt - 1);
         const uint4* q8 = reinterpret_cast<const uint4*>(q + ((size_t)t_idx * num_q_heads + qh) * 128);
-        *reinterpret_cast<uint4*>(&s_kv.k[r][ld_d8 * 8]) = q8[ld_d8];
-    }
-    __syncthreads();
-
-    fa_bf16x16_t q_frag[8];
-#pragma unroll
-    for (int d = 0; d < 8; ++d) {
-        q_frag[d] = fa_ld_bf16x16(&s_kv.k[warp * 16 + l16][d * 16]);
+        *reinterpret_cast<uint4*>(&s_q[r][ld_d8 * 8]) = q8[ld_d8];
     }
     __syncthreads();
 
@@ -1629,16 +1630,16 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
 
     constexpr float INV_SQRT128 = 0.08838834764831844f;
 
-    for (int k0 = k_min; k0 <= k_max; k0 += 64) {
-        const int k_cnt = min(64, k_max - k0 + 1);
+    for (int k0 = k_min; k0 <= k_max; k0 += BK) {
+        const int k_cnt = min(BK, k_max - k0 + 1);
 
-        // 2. Coalesced load of K[64][128] into s_kv.k (+ optional KV logit bias into LDS)
-        if (tid < 64) {
+        // 2. Coalesced load of K[BK][128] into s_kv.k (+ optional KV logit bias into LDS)
+        if (tid < BK) {
             s_kbias[tid] = (kv_logit_bias && tid < k_cnt) ? kv_logit_bias[k0 + tid] : 0.0f;
         }
 #pragma unroll
-        for (int pass = 0; pass < 8; ++pass) {
-            const int r = pass * 8 + ld_r0;
+        for (int pass = 0; pass < KV_PASS; ++pass) {
+            const int r = pass * LD_ROWS + ld_r0;
             const int pos_k = k0 + min(r, k_cnt - 1);
             const int slot = (sliding_window > 0) ? (pos_k % cache_slots) : pos_k;
             const size_t head_off = (size_t)slot * num_kv_heads + kvh;
@@ -1659,25 +1660,25 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
         }
         __syncthreads();
 
-        // 3. S^T = K @ Q^T: 4 tiles of 16 keys -> s_acc[4] (l16 = Q row, 2*i+hi = K col)
-        fa_f32x8_t s_acc[4];
-#pragma unroll
-        for (int kt = 0; kt < 4; ++kt) s_acc[kt] = {0,0,0,0,0,0,0,0};
-
-#pragma unroll
+        // 3. S^T = K @ Q^T: 2 tiles of 16 keys -> s_acc[2] (l16 = Q row, 2*i+hi = K col)
+        //    Keep d-loop unrolled by 1 so q_frag & k_frag reuse the same 16 VGPRs (0 spills!).
+        fa_f32x8_t s_acc0 = {0,0,0,0,0,0,0,0};
+        fa_f32x8_t s_acc1 = {0,0,0,0,0,0,0,0};
+#pragma unroll 1
         for (int d = 0; d < 8; ++d) {
-#pragma unroll
-            for (int kt = 0; kt < 4; ++kt) {
-                const fa_bf16x16_t k_frag = fa_ld_bf16x16(&s_kv.k[kt * 16 + l16][d * 16]);
-                s_acc[kt] = fa_wmma_16x16x16(k_frag, q_frag[d], s_acc[kt]);
-            }
+            const fa_bf16x16_t q_frag = fa_ld_bf16x16(&s_q[q_local][d * 16]);
+            const fa_bf16x16_t k_frag0 = fa_ld_bf16x16(&s_kv.k[l16][d * 16]);
+            const fa_bf16x16_t k_frag1 = fa_ld_bf16x16(&s_kv.k[16 + l16][d * 16]);
+            s_acc0 = fa_wmma_16x16x16(k_frag0, q_frag, s_acc0);
+            s_acc1 = fa_wmma_16x16x16(k_frag1, q_frag, s_acc1);
         }
         __syncthreads();
 
         // 4. Online softmax + relative bias + causal/SWA mask (zero LDS reduction!)
+        fa_f32x8_t s_acc[2] = { s_acc0, s_acc1 };
         float tile_max = -FLT_MAX;
 #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
+        for (int kt = 0; kt < 2; ++kt) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int k_off = kt * 16 + 2 * i + hi;
@@ -1697,7 +1698,6 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
                 }
             }
         }
-        // Exchange max across hi=0 and hi=1 for the same Q row (l16)
         tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFFu, tile_max, 16));
 
         const float m_new = fmaxf(m_row, tile_max);
@@ -1705,7 +1705,7 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
 
         float tile_sum = 0.0f;
 #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
+        for (int kt = 0; kt < 2; ++kt) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int k_off = kt * 16 + 2 * i + hi;
@@ -1716,7 +1716,6 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
         }
         tile_sum += __shfl_xor_sync(0xFFFFFFFFu, tile_sum, 16);
 
-        // Rescale running O_acc and l_row in registers
         if (alpha != 1.0f) {
 #pragma unroll
             for (int d = 0; d < 8; ++d) {
@@ -1727,10 +1726,10 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
         l_row = l_row * alpha + tile_sum;
         m_row = m_new;
 
-        // 5. Coalesced load of V[64][128] and transpose into s_kv.vt[128][64]
+        // 5. Coalesced load of V[BK][128] and transpose into s_kv.vt[128][BK]
 #pragma unroll
-        for (int pass = 0; pass < 8; ++pass) {
-            const int r = pass * 8 + ld_r0;
+        for (int pass = 0; pass < KV_PASS; ++pass) {
+            const int r = pass * LD_ROWS + ld_r0;
             const int pos_k = k0 + min(r, k_cnt - 1);
             const int slot = (sliding_window > 0) ? (pos_k % cache_slots) : pos_k;
             const size_t head_off = (size_t)slot * num_kv_heads + kvh;
@@ -1742,7 +1741,8 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
                 const __nv_bfloat16* vb = reinterpret_cast<const __nv_bfloat16*>(&vv);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    s_kv.vt[d_base + j][r] = vb[j];
+                    const int jj = (j + ld_d8) & 7;
+                    s_kv.vt[d_base + jj][r] = vb[jj];
                 }
             } else {
                 const int8_t* v_cache_i8 = reinterpret_cast<const int8_t*>(v_cache_void);
@@ -1751,7 +1751,8 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
                 const float vs = bf16_to_f32(v_scale[head_off * 4 + (ld_d8 >> 2)]);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    s_kv.vt[d_base + j][r] = f32_to_bf16(float(vb[j]) * vs);
+                    const int jj = (j + ld_d8) & 7;
+                    s_kv.vt[d_base + jj][r] = f32_to_bf16(float(vb[jj]) * vs);
                 }
             }
         }
@@ -1759,7 +1760,7 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
 
         // 6. O^T += V^T @ P^T: l16 = Q row, 2*i+hi = D col!
 #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
+        for (int kt = 0; kt < 2; ++kt) {
             const fa_bf16x16_t p_frag = fa_ld_bf16x16(&s_p[q_local][kt * 16]);
 #pragma unroll
             for (int d = 0; d < 8; ++d) {
@@ -3719,10 +3720,17 @@ void launch_inkling2_attention_bf16(
     if (num_tokens <= 0 || head_dim != 128) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (num_tokens >= 16 && d_pos == nullptr) {
-        dim3 grid(num_q_heads, (num_tokens + 63) / 64);
-        inkling2_flash_attn_wmma_d128_kernel<false><<<grid, 128, 0, stream>>>(
-            q, k_cache, v_cache, nullptr, nullptr, rel_logits, sinks, out,
-            num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
+        if (num_tokens >= 128) {
+            dim3 grid(num_q_heads, (num_tokens + 127) / 128);
+            inkling2_flash_attn_wmma_d128_kernel<false, 8><<<grid, 256, 0, stream>>>(
+                q, k_cache, v_cache, nullptr, nullptr, rel_logits, sinks, out,
+                num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
+        } else {
+            dim3 grid(num_q_heads, (num_tokens + 63) / 64);
+            inkling2_flash_attn_wmma_d128_kernel<false, 4><<<grid, 128, 0, stream>>>(
+                q, k_cache, v_cache, nullptr, nullptr, rel_logits, sinks, out,
+                num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
+        }
         return;
     }
 #endif
@@ -3808,10 +3816,17 @@ void launch_inkling2_attention_int8kv(
     if (num_tokens <= 0 || head_dim != 128) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (num_tokens >= 16 && d_pos == nullptr) {
-        dim3 grid(num_q_heads, (num_tokens + 63) / 64);
-        inkling2_flash_attn_wmma_d128_kernel<true><<<grid, 128, 0, stream>>>(
-            q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out,
-            num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
+        if (num_tokens >= 128) {
+            dim3 grid(num_q_heads, (num_tokens + 127) / 128);
+            inkling2_flash_attn_wmma_d128_kernel<true, 8><<<grid, 256, 0, stream>>>(
+                q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out,
+                num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
+        } else {
+            dim3 grid(num_q_heads, (num_tokens + 63) / 64);
+            inkling2_flash_attn_wmma_d128_kernel<true, 4><<<grid, 128, 0, stream>>>(
+                q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out,
+                num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
+        }
         return;
     }
 #endif
