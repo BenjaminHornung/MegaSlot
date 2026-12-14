@@ -228,6 +228,7 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     moe_scratch_.expert_offsets = arena_.alloc_typed<int32_t>((size_t)cfg.n_routed_experts + 1, "moe_exp_off");
     moe_scratch_.sorted_pairs   = arena_.alloc_typed<int32_t>((size_t)T * cfg.num_experts_per_tok, "moe_sorted");
     moe_scratch_.out_f32        = arena_.alloc_typed<float>((size_t)T * H, "moe_out_f32");
+    moe_scratch_.out_f32_bytes  = (size_t)T * H * sizeof(float);
     moe_scratch_.w2_partial     = arena_.alloc_typed<__nv_bfloat16>((size_t)T * cfg.num_experts_per_tok * H, "moe_w2_partial");
 
     const int logits_stride = std::max(cfg.unpadded_vocab_size, weights_.unembed_exl3.out_features);

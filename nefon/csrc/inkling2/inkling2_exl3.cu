@@ -3,7 +3,9 @@
 #include "arena_allocator.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace hf {
@@ -593,6 +595,353 @@ void moe_exl3_w2_kernel(
     }
 }
 
+// ============================================================================
+// 4b. High-Occupancy Split-K T=1 Decode EXL3 MoE Pipeline (0 LDS in GEMV!)
+//     - Pre-rotates x ONCE per (proj, ks) instead of 9x redundantly
+//     - NW=4 warps/block (64 output cols) x k_grid -> 576 blocks on 96-CU RDNA3
+//     - Fused SwiGLU + WHT-128 + down_suh + WHT-128 in registers
+//     - Fused W2 split-K reduce + WHT-128 + svh * top_k_w -> out[H] BF16
+// ============================================================================
+__global__ __launch_bounds__(32)
+void moe_exl3_m1_prerot_x_kernel(
+    const __nv_bfloat16* __restrict__ x,        // [H]
+    const int32_t* __restrict__ top_k_idx,      // [top_k]
+    const half* __restrict__ gate_suh,          // [E, H]
+    const half* __restrict__ up_suh,            // [E, H]
+    half* __restrict__ x_rot,                   // [2 * top_k, H]
+    int H, int top_k)
+{
+    const int kb   = blockIdx.x;
+    const int py   = blockIdx.y; // 0..top_k-1 = gate, top_k..2*top_k-1 = up
+    const int lane = threadIdx.x;
+    const bool is_up = (py >= top_k);
+    const int ks = is_up ? (py - top_k) : py;
+    const int e  = top_k_idx[ks];
+    const int col = (kb << 7) + (lane << 2);
+
+    const uint2 xv = *reinterpret_cast<const uint2*>(x + col);
+    const half* suh = is_up ? up_suh : gate_suh;
+    const uint2 sv = *reinterpret_cast<const uint2*>(suh + static_cast<size_t>(e) * H + col);
+    const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+
+    float v0 = __bfloat162float(xb[0]) * __low2float(s0);
+    float v1 = __bfloat162float(xb[1]) * __high2float(s0);
+    float v2 = __bfloat162float(xb[2]) * __low2float(s1);
+    float v3 = __bfloat162float(xb[3]) * __high2float(s1);
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 ov;
+    half2 o0 = __floats2half2_rn(v0, v1);
+    half2 o1 = __floats2half2_rn(v2, v3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(x_rot + static_cast<size_t>(py) * H + col) = ov;
+}
+
+template <int K_BITS>
+__global__ __launch_bounds__(128)
+void moe_exl3_m1_w13_splitk_kernel(
+    const half* __restrict__ x_rot,            // [2 * top_k, H]
+    const int32_t* __restrict__ top_k_idx,     // [top_k]
+    const uint16_t* __restrict__ gate_trellis, // [E, H/16, inter/16, 16*bits]
+    const uint16_t* __restrict__ up_trellis,   // [E, H/16, inter/16, 16*bits]
+    float* __restrict__ partials,              // [k_grid, 2 * top_k, inter]
+    int H, int inter, int top_k, int k_grid)
+{
+    constexpr int TILE_U32 = 8 * K_BITS;
+    const int warp = threadIdx.x >> 5; // 0..3
+    const int lane = threadIdx.x & 31;
+    const int nt   = blockIdx.x * 4 + warp;
+    const int kp   = blockIdx.y;
+    const int py   = blockIdx.z; // 0..top_k-1 = gate, top_k..2*top_k-1 = up
+    const bool is_up = (py >= top_k);
+    const int ks = is_up ? (py - top_k) : py;
+    const int e  = top_k_idx[ks];
+
+    const int n_tiles = inter >> 4;
+    if (nt >= n_tiles) return;
+    const int total_kt = H >> 4;
+    const int kt_per = (total_kt + k_grid - 1) / k_grid;
+    const int k_start = kp * kt_per;
+    const int k_end   = min(total_kt, k_start + kt_per);
+
+    const size_t exp_u32_stride = static_cast<size_t>(total_kt) * n_tiles * TILE_U32;
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * TILE_U32;
+    const uint32_t* w_base = reinterpret_cast<const uint32_t*>(is_up ? up_trellis : gate_trellis)
+        + static_cast<size_t>(e) * exp_u32_stride
+        + (static_cast<size_t>(k_start) * n_tiles + nt) * TILE_U32;
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x_rot + static_cast<size_t>(py) * H)
+        + (k_start << 3) + (lane & 3);
+
+    const Dq6LaneMeta m6(lane);
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    if constexpr (K_BITS == 4) {
+        const uint32_t* wp = w_base + lane;
+        for (int kt = k_start; kt < k_end; ++kt) {
+            const uint32_t b = __ldg(wp);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(b, lane, a0, a1, a2, a3);
+            const uint32_t x0 = __ldg(x_u32);
+            const uint32_t x1 = __ldg(x_u32 + 4);
+#if defined(__HIP_PLATFORM_AMD__)
+            acc0 = dot2_f16_acc(a0, x0, dot2_f16_acc(a2, x1, acc0));
+            acc1 = dot2_f16_acc(a1, x0, dot2_f16_acc(a3, x1, acc1));
+#else
+            const float2 fx0 = __half22float2(*reinterpret_cast<const half2*>(&x0));
+            const float2 fx1 = __half22float2(*reinterpret_cast<const half2*>(&x1));
+            const float2 f00 = __half22float2(*reinterpret_cast<const half2*>(&a0));
+            const float2 f10 = __half22float2(*reinterpret_cast<const half2*>(&a1));
+            const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&a2));
+            const float2 f11 = __half22float2(*reinterpret_cast<const half2*>(&a3));
+            acc0 = fmaf(f00.x, fx0.x, fmaf(f00.y, fx0.y, fmaf(f01.x, fx1.x, fmaf(f01.y, fx1.y, acc0))));
+            acc1 = fmaf(f10.x, fx0.x, fmaf(f10.y, fx0.y, fmaf(f11.x, fx1.x, fmaf(f11.y, fx1.y, acc1))));
+#endif
+            wp    += kt_stride;
+            x_u32 += 8;
+        }
+    } else {
+        const uint32_t* wp = w_base;
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_6bit_vara_mma_a(wp, m6, a0, a1, a2, a3);
+            const uint32_t x0 = __ldg(x_u32);
+            const uint32_t x1 = __ldg(x_u32 + 4);
+#if defined(__HIP_PLATFORM_AMD__)
+            acc0 = dot2_f16_acc(a0, x0, dot2_f16_acc(a2, x1, acc0));
+            acc1 = dot2_f16_acc(a1, x0, dot2_f16_acc(a3, x1, acc1));
+#else
+            const float2 fx0 = __half22float2(*reinterpret_cast<const half2*>(&x0));
+            const float2 fx1 = __half22float2(*reinterpret_cast<const half2*>(&x1));
+            const float2 f00 = __half22float2(*reinterpret_cast<const half2*>(&a0));
+            const float2 f10 = __half22float2(*reinterpret_cast<const half2*>(&a1));
+            const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&a2));
+            const float2 f11 = __half22float2(*reinterpret_cast<const half2*>(&a3));
+            acc0 = fmaf(f00.x, fx0.x, fmaf(f00.y, fx0.y, fmaf(f01.x, fx1.x, fmaf(f01.y, fx1.y, acc0))));
+            acc1 = fmaf(f10.x, fx0.x, fmaf(f10.y, fx0.y, fmaf(f11.x, fx1.x, fmaf(f11.y, fx1.y, acc1))));
+#endif
+            wp    += kt_stride;
+            x_u32 += 8;
+        }
+    }
+
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2);
+    if ((lane & 3) == 0) {
+        const int r = lane >> 2;
+        float* dst = partials + (static_cast<size_t>(kp) * (2 * top_k) + py) * inter + (nt << 4);
+        dst[r]     = acc0;
+        dst[r + 8] = acc1;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void moe_exl3_m1_swiglu_rot_kernel(
+    const float* __restrict__ partials,        // [k_grid, 2 * top_k, inter]
+    const int32_t* __restrict__ top_k_idx,     // [top_k]
+    const half* __restrict__ gate_svh,         // [E, inter]
+    const half* __restrict__ up_svh,           // [E, inter]
+    const half* __restrict__ down_suh,         // [E, inter]
+    half* __restrict__ inter_rot,              // [top_k, inter]
+    int inter, int top_k, int k_grid,
+    float gate_cap, float inv_gate_cap,
+    float up_cap, float inv_up_cap)
+{
+    const int nb   = blockIdx.x;
+    const int ks   = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int e    = top_k_idx[ks];
+    const int col  = (nb << 7) + (lane << 2);
+    const size_t stride_kp = static_cast<size_t>(2 * top_k) * inter;
+
+    float gv0 = 0.f, gv1 = 0.f, gv2 = 0.f, gv3 = 0.f;
+    float uv0 = 0.f, uv1 = 0.f, uv2 = 0.f, uv3 = 0.f;
+    const float* gp = partials + static_cast<size_t>(ks) * inter + col;
+    const float* up = partials + static_cast<size_t>(top_k + ks) * inter + col;
+    for (int kp = 0; kp < k_grid; ++kp) {
+        const float4 gf = *reinterpret_cast<const float4*>(gp + kp * stride_kp);
+        const float4 uf = *reinterpret_cast<const float4*>(up + kp * stride_kp);
+        gv0 += gf.x; gv1 += gf.y; gv2 += gf.z; gv3 += gf.w;
+        uv0 += uf.x; uv1 += uf.y; uv2 += uf.z; uv3 += uf.w;
+    }
+    wht128_warp_f32(gv0, gv1, gv2, gv3, lane);
+    wht128_warp_f32(uv0, uv1, uv2, uv3, lane);
+
+    const uint2 gsv = *reinterpret_cast<const uint2*>(gate_svh + static_cast<size_t>(e) * inter + col);
+    const uint2 usv = *reinterpret_cast<const uint2*>(up_svh   + static_cast<size_t>(e) * inter + col);
+    const uint2 dsu = *reinterpret_cast<const uint2*>(down_suh + static_cast<size_t>(e) * inter + col);
+    const half2 gs0 = *reinterpret_cast<const half2*>(&gsv.x), gs1 = *reinterpret_cast<const half2*>(&gsv.y);
+    const half2 us0 = *reinterpret_cast<const half2*>(&usv.x), us1 = *reinterpret_cast<const half2*>(&usv.y);
+    const half2 ds0 = *reinterpret_cast<const half2*>(&dsu.x), ds1 = *reinterpret_cast<const half2*>(&dsu.y);
+
+    float d0 = __bfloat162float(exl3_swiglu_cap(gv0 * __low2float(gs0),  uv0 * __low2float(us0),  gate_cap, inv_gate_cap, up_cap, inv_up_cap)) * __low2float(ds0);
+    float d1 = __bfloat162float(exl3_swiglu_cap(gv1 * __high2float(gs0), uv1 * __high2float(us0), gate_cap, inv_gate_cap, up_cap, inv_up_cap)) * __high2float(ds0);
+    float d2 = __bfloat162float(exl3_swiglu_cap(gv2 * __low2float(gs1),  uv2 * __low2float(us1),  gate_cap, inv_gate_cap, up_cap, inv_up_cap)) * __low2float(ds1);
+    float d3 = __bfloat162float(exl3_swiglu_cap(gv3 * __high2float(gs1), uv3 * __high2float(us1), gate_cap, inv_gate_cap, up_cap, inv_up_cap)) * __high2float(ds1);
+    wht128_warp_f32(d0, d1, d2, d3, lane);
+
+    uint2 ov;
+    half2 o0 = __floats2half2_rn(d0, d1);
+    half2 o1 = __floats2half2_rn(d2, d3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(inter_rot + static_cast<size_t>(ks) * inter + col) = ov;
+}
+
+template <int K_BITS>
+__global__ __launch_bounds__(128)
+void moe_exl3_m1_w2_splitk_kernel(
+    const half* __restrict__ inter_rot,        // [top_k, inter]
+    const int32_t* __restrict__ top_k_idx,     // [top_k]
+    const uint16_t* __restrict__ down_trellis, // [E, inter/16, H/16, 16*bits]
+    float* __restrict__ partials,              // [k_grid, top_k, H]
+    int H, int inter, int top_k, int k_grid)
+{
+    constexpr int TILE_U32 = 8 * K_BITS;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nt   = blockIdx.x * 4 + warp;
+    const int kp   = blockIdx.y;
+    const int ks   = blockIdx.z;
+    const int e    = top_k_idx[ks];
+
+    const int n_tiles = H >> 4;
+    if (nt >= n_tiles) return;
+    const int total_kt = inter >> 4;
+    const int kt_per = (total_kt + k_grid - 1) / k_grid;
+    const int k_start = kp * kt_per;
+    const int k_end   = min(total_kt, k_start + kt_per);
+
+    const size_t exp_u32_stride = static_cast<size_t>(total_kt) * n_tiles * TILE_U32;
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * TILE_U32;
+    const uint32_t* d_base = reinterpret_cast<const uint32_t*>(down_trellis)
+        + static_cast<size_t>(e) * exp_u32_stride
+        + (static_cast<size_t>(k_start) * n_tiles + nt) * TILE_U32;
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(inter_rot + static_cast<size_t>(ks) * inter)
+        + (k_start << 3) + (lane & 3);
+
+    const Dq6LaneMeta m6(lane);
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    if constexpr (K_BITS == 4) {
+        const uint32_t* wp = d_base + lane;
+        for (int kt = k_start; kt < k_end; ++kt) {
+            const uint32_t b = __ldg(wp);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(b, lane, a0, a1, a2, a3);
+            const uint32_t x0 = __ldg(x_u32);
+            const uint32_t x1 = __ldg(x_u32 + 4);
+#if defined(__HIP_PLATFORM_AMD__)
+            acc0 = dot2_f16_acc(a0, x0, dot2_f16_acc(a2, x1, acc0));
+            acc1 = dot2_f16_acc(a1, x0, dot2_f16_acc(a3, x1, acc1));
+#else
+            const float2 fx0 = __half22float2(*reinterpret_cast<const half2*>(&x0));
+            const float2 fx1 = __half22float2(*reinterpret_cast<const half2*>(&x1));
+            const float2 f00 = __half22float2(*reinterpret_cast<const half2*>(&a0));
+            const float2 f10 = __half22float2(*reinterpret_cast<const half2*>(&a1));
+            const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&a2));
+            const float2 f11 = __half22float2(*reinterpret_cast<const half2*>(&a3));
+            acc0 = fmaf(f00.x, fx0.x, fmaf(f00.y, fx0.y, fmaf(f01.x, fx1.x, fmaf(f01.y, fx1.y, acc0))));
+            acc1 = fmaf(f10.x, fx0.x, fmaf(f10.y, fx0.y, fmaf(f11.x, fx1.x, fmaf(f11.y, fx1.y, acc1))));
+#endif
+            wp    += kt_stride;
+            x_u32 += 8;
+        }
+    } else {
+        const uint32_t* wp = d_base;
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_6bit_vara_mma_a(wp, m6, a0, a1, a2, a3);
+            const uint32_t x0 = __ldg(x_u32);
+            const uint32_t x1 = __ldg(x_u32 + 4);
+#if defined(__HIP_PLATFORM_AMD__)
+            acc0 = dot2_f16_acc(a0, x0, dot2_f16_acc(a2, x1, acc0));
+            acc1 = dot2_f16_acc(a1, x0, dot2_f16_acc(a3, x1, acc1));
+#else
+            const float2 fx0 = __half22float2(*reinterpret_cast<const half2*>(&x0));
+            const float2 fx1 = __half22float2(*reinterpret_cast<const half2*>(&x1));
+            const float2 f00 = __half22float2(*reinterpret_cast<const half2*>(&a0));
+            const float2 f10 = __half22float2(*reinterpret_cast<const half2*>(&a1));
+            const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&a2));
+            const float2 f11 = __half22float2(*reinterpret_cast<const half2*>(&a3));
+            acc0 = fmaf(f00.x, fx0.x, fmaf(f00.y, fx0.y, fmaf(f01.x, fx1.x, fmaf(f01.y, fx1.y, acc0))));
+            acc1 = fmaf(f10.x, fx0.x, fmaf(f10.y, fx0.y, fmaf(f11.x, fx1.x, fmaf(f11.y, fx1.y, acc1))));
+#endif
+            wp    += kt_stride;
+            x_u32 += 8;
+        }
+    }
+
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2);
+    if ((lane & 3) == 0) {
+        const int r = lane >> 2;
+        float* dst = partials + (static_cast<size_t>(kp) * top_k + ks) * H + (nt << 4);
+        dst[r]     = acc0;
+        dst[r + 8] = acc1;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void moe_exl3_m1_w2_reduce_kernel(
+    const float* __restrict__ partials,        // [k_grid, top_k, H]
+    const int32_t* __restrict__ top_k_idx,     // [top_k]
+    const float* __restrict__ top_k_w,         // [top_k]
+    const half* __restrict__ down_svh,         // [E, H]
+    __nv_bfloat16* __restrict__ out,           // [H]
+    int H, int top_k, int k_grid)
+{
+    __shared__ float s_acc[8][128];
+    const int nb   = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int loc  = lane << 2;
+    const int col  = (nb << 7) + loc;
+    const size_t stride_kp = static_cast<size_t>(top_k) * H;
+
+    float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f, sum3 = 0.f;
+    for (int ks = warp; ks < top_k; ks += 8) {
+        const int e = top_k_idx[ks];
+        const float wt = top_k_w[ks];
+        float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+        const float* pp = partials + static_cast<size_t>(ks) * H + col;
+        for (int kp = 0; kp < k_grid; ++kp) {
+            const float4 f = *reinterpret_cast<const float4*>(pp + kp * stride_kp);
+            v0 += f.x; v1 += f.y; v2 += f.z; v3 += f.w;
+        }
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+        const uint2 sv = *reinterpret_cast<const uint2*>(down_svh + static_cast<size_t>(e) * H + col);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        sum0 += v0 * __low2float(s0) * wt;
+        sum1 += v1 * __high2float(s0) * wt;
+        sum2 += v2 * __low2float(s1) * wt;
+        sum3 += v3 * __high2float(s1) * wt;
+    }
+    *reinterpret_cast<float4*>(&s_acc[warp][loc]) = make_float4(sum0, sum1, sum2, sum3);
+    __syncthreads();
+
+    if (warp == 0) {
+        const int active = min(8, top_k);
+        float t0 = 0.f, t1 = 0.f, t2 = 0.f, t3 = 0.f;
+        for (int w = 0; w < active; ++w) {
+            const float4 f = *reinterpret_cast<const float4*>(&s_acc[w][loc]);
+            t0 += f.x; t1 += f.y; t2 += f.z; t3 += f.w;
+        }
+        __nv_bfloat16 b[4] = {
+            __float2bfloat16(t0), __float2bfloat16(t1),
+            __float2bfloat16(t2), __float2bfloat16(t3)
+        };
+        *reinterpret_cast<uint2*>(out + col) = *reinterpret_cast<const uint2*>(b);
+    }
+}
+
 __global__ __launch_bounds__(256)
 void moe_exl3_reduce_partial_bf16_kernel(
     const __nv_bfloat16* __restrict__ w2_partial, // [T, top_k, H]
@@ -634,16 +983,28 @@ __global__ __launch_bounds__(256)
 void moe_exl3_prefix_sum_kernel(
     int32_t* __restrict__ expert_counts,
     int32_t* __restrict__ expert_offsets,
-    int num_experts)
+    uint32_t* __restrict__ tile_list,
+    int32_t* __restrict__ tile_count,
+    int num_experts,
+    int tile_m)
 {
     if (threadIdx.x != 0) return;
     int sum = 0;
+    int n_tiles = 0;
     for (int e = 0; e < num_experts; ++e) {
-        expert_offsets[e] = sum;
-        sum += expert_counts[e];
-        expert_counts[e] = expert_offsets[e]; // reuse as write cursor
+        const int beg = sum;
+        const int cnt = expert_counts[e];
+        expert_offsets[e] = beg;
+        sum += cnt;
+        expert_counts[e] = beg; // reuse as write cursor
+        if (tile_list != nullptr && cnt > 0) {
+            for (int off = 0; off < cnt; off += tile_m) {
+                tile_list[n_tiles++] = (static_cast<uint32_t>(e) << 20) | static_cast<uint32_t>(beg + off);
+            }
+        }
     }
     expert_offsets[num_experts] = sum;
+    if (tile_count != nullptr) tile_count[0] = n_tiles;
 }
 
 __global__ __launch_bounds__(256)
@@ -690,17 +1051,23 @@ void moe_exl3_prerotate_x_sorted_kernel(
     const int e   = top_k_idx[tok * top_k + ks];
     const int col = (kb << 7) + (lane << 2);
 
-    const __nv_bfloat16* xr = x + static_cast<size_t>(tok) * H + col;
-    const half* sr = suh + static_cast<size_t>(e) * H + col;
-    float v0 = __bfloat162float(xr[0]) * __half2float(sr[0]);
-    float v1 = __bfloat162float(xr[1]) * __half2float(sr[1]);
-    float v2 = __bfloat162float(xr[2]) * __half2float(sr[2]);
-    float v3 = __bfloat162float(xr[3]) * __half2float(sr[3]);
+    const uint2 xv = *reinterpret_cast<const uint2*>(x + static_cast<size_t>(tok) * H + col);
+    const uint2 sv = *reinterpret_cast<const uint2*>(suh + static_cast<size_t>(e) * H + col);
+    const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+    float v0 = __bfloat162float(xb[0]) * __low2float(s0);
+    float v1 = __bfloat162float(xb[1]) * __high2float(s0);
+    float v2 = __bfloat162float(xb[2]) * __low2float(s1);
+    float v3 = __bfloat162float(xb[3]) * __high2float(s1);
     wht128_warp_f32(v0, v1, v2, v3, lane);
 
-    half* dst = x_rot_sorted + static_cast<size_t>(pos) * H + col;
-    dst[0] = __float2half(v0); dst[1] = __float2half(v1);
-    dst[2] = __float2half(v2); dst[3] = __float2half(v3);
+    uint2 ov;
+    half2 o0 = __floats2half2_rn(v0, v1);
+    half2 o1 = __floats2half2_rn(v2, v3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(x_rot_sorted + static_cast<size_t>(pos) * H + col) = ov;
 }
 
 // In-place BF16 -> rotated FP16 on sorted inter_buf [total_pairs, inter] (same 2 bytes/elem!).
@@ -726,16 +1093,23 @@ void moe_exl3_prerotate_inter_sorted_kernel(
     const int col = (kb << 7) + (lane << 2);
 
     __nv_bfloat16* ir = inter_sorted + static_cast<size_t>(pos) * inter + col;
-    const half* sr = down_suh + static_cast<size_t>(e) * inter + col;
-    float v0 = __bfloat162float(ir[0]) * __half2float(sr[0]);
-    float v1 = __bfloat162float(ir[1]) * __half2float(sr[1]);
-    float v2 = __bfloat162float(ir[2]) * __half2float(sr[2]);
-    float v3 = __bfloat162float(ir[3]) * __half2float(sr[3]);
+    const uint2 iv = *reinterpret_cast<const uint2*>(ir);
+    const uint2 sv = *reinterpret_cast<const uint2*>(down_suh + static_cast<size_t>(e) * inter + col);
+    const __nv_bfloat16* ib = reinterpret_cast<const __nv_bfloat16*>(&iv);
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+    float v0 = __bfloat162float(ib[0]) * __low2float(s0);
+    float v1 = __bfloat162float(ib[1]) * __high2float(s0);
+    float v2 = __bfloat162float(ib[2]) * __low2float(s1);
+    float v3 = __bfloat162float(ib[3]) * __high2float(s1);
     wht128_warp_f32(v0, v1, v2, v3, lane);
 
-    half* dst = reinterpret_cast<half*>(ir);
-    dst[0] = __float2half(v0); dst[1] = __float2half(v1);
-    dst[2] = __float2half(v2); dst[3] = __float2half(v3);
+    uint2 ov;
+    half2 o0 = __floats2half2_rn(v0, v1);
+    half2 o1 = __floats2half2_rn(v2, v3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(reinterpret_cast<half*>(ir)) = ov;
 }
 
 // Small-batch (T=2..15) expert-grouped W13 (Gate + Up + SwiGLU) using v_dot2_f32_f16 (BM=4, 0 shuffles!).
@@ -1054,12 +1428,15 @@ void moe_exl3_w2_small_batch_kernel(
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
 // Split BM=64 WMMA EXL3 MoE Prefill (Gate pass -> silu(softcap(g)) in sorted inter_buf; Up pass -> * softcap(u)).
-// Reads pre-rotated contiguous x_rot_sorted via coalesced uint4 loads -> ~105 VGPRs, 0 spills, 16 KiB LDS!
+// Uses flat 64-token worklist (eliminates hot-expert load imbalance across 96 CUs), ping-pong s_w (removes 2nd
+// s_waitcnt lgkmcnt(0) stall), and b_next trellis prefetch!
 template <int K_BITS, bool IS_UP_MUL>
 __global__ __launch_bounds__(256)
 void moe_exl3_w13_split_wmma_kernel(
     const half* __restrict__ x_rot_sorted,      // [total_pairs, H]
     const int32_t* __restrict__ expert_offsets, // [E + 1]
+    const uint32_t* __restrict__ tile_list,     // [num_tiles] (e << 20 | base_p) or nullptr
+    const int32_t* __restrict__ tile_count,     // [1] or nullptr
     const uint16_t* __restrict__ trellis,
     const half* __restrict__ svh,
     __nv_bfloat16* __restrict__ inter_sorted,   // [total_pairs, inter]
@@ -1068,9 +1445,19 @@ void moe_exl3_w13_split_wmma_kernel(
 {
     constexpr int TILE_U32 = 8 * K_BITS;
     const int nb = blockIdx.x;
-    const int e  = blockIdx.y;
-    const int beg = expert_offsets[e];
-    const int end = expert_offsets[e + 1];
+    int e = 0, beg = 0, end = 0;
+    if (tile_list != nullptr) {
+        const int tidx = blockIdx.y;
+        if (tidx >= tile_count[0]) return;
+        const uint32_t info = tile_list[tidx];
+        e   = static_cast<int>(info >> 20);
+        beg = static_cast<int>(info & 0xFFFFFu);
+        end = min(beg + 64, expert_offsets[e + 1]);
+    } else {
+        e   = blockIdx.y;
+        beg = expert_offsets[e];
+        end = expert_offsets[e + 1];
+    }
     if (beg >= end) return;
 
     const int tid  = threadIdx.x;
@@ -1083,7 +1470,7 @@ void moe_exl3_w13_split_wmma_kernel(
         half  x[64][136];   // 17 KiB (+8 half pad eliminates 16-way LDS bank conflicts on uint4 loads!)
         float out[32][128]; // 16 KiB
     } smem;
-    __shared__ uint32_t s_w[8][16][12]; // 6 KiB per-warp 16x16 transpose (0 ds_bpermute, 0 bank conflicts!)
+    __shared__ uint32_t s_w[8][2][16][12]; // 12 KiB ping-pong per-warp 16x16 transpose (removes 2nd s_waitcnt!)
 
     const int n_tiles = inter >> 4;
     const int k_tiles = H >> 4;
@@ -1120,34 +1507,35 @@ void moe_exl3_w13_split_wmma_kernel(
             }
             __syncthreads();
 
+            uint32_t b_cur = 0u;
+            if constexpr (K_BITS == 4) {
+                b_cur = __ldg(w_base + static_cast<size_t>(kb << 3) * kt_stride + lane);
+            }
             #pragma unroll 1
             for (int kloc = 0; kloc < 8; ++kloc) {
                 const int kt = (kb << 3) + kloc;
+                const int sw = kloc & 1;
                 uint32_t a0, a1, a2, a3;
                 if constexpr (K_BITS == 4) {
-                    const uint32_t b = __ldg(w_base + kt * kt_stride + lane);
-                    dq8_mul1_4bit_reg_mma_a(b, lane, a0, a1, a2, a3);
+                    dq8_mul1_4bit_reg_mma_a(b_cur, lane, a0, a1, a2, a3);
+                    if (kloc < 7) {
+                        b_cur = __ldg(w_base + static_cast<size_t>(kt + 1) * kt_stride + lane);
+                    }
                 } else {
                     dq8_mul1_6bit_vara_mma_a(w_base + kt * kt_stride, m6, a0, a1, a2, a3);
                 }
-                // Fast per-warp LDS transpose (4 ds_write_b32 + 2 ds_read_b128) instead of 16 ds_bpermutes!
                 const int wr = lane >> 2;
                 const int wc = lane & 3;
-                s_w[warp][wr][wc]         = a0;
-                s_w[warp][wr + 8][wc]     = a1;
-                s_w[warp][wr][wc + 4]     = a2;
-                s_w[warp][wr + 8][wc + 4] = a3;
+                s_w[warp][sw][wr][wc]         = a0;
+                s_w[warp][sw][wr + 8][wc]     = a1;
+                s_w[warp][sw][wr][wc + 4]     = a2;
+                s_w[warp][sw][wr + 8][wc + 4] = a3;
 #if defined(NEFON_HIP_WMMA_GFX11)
                 asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #else
                 __syncthreads();
 #endif
-                const wmma_hv_t aw = ld_wmma_hv(&s_w[warp][l16][0], hi);
-#if defined(NEFON_HIP_WMMA_GFX11)
-                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#else
-                __syncthreads();
-#endif
+                const wmma_hv_t aw = ld_wmma_hv(&s_w[warp][sw][l16][0], hi);
                 const int k_off = kloc << 4;
                 w0 = wmma_f16_f32_16x16x16(aw, v0 ? ld_wmma_hv(&smem.x[l16][k_off], hi) : zero_hv, w0);
                 if (m_cnt > 16) w1 = wmma_f16_f32_16x16x16(aw, v1 ? ld_wmma_hv(&smem.x[l16 + 16][k_off], hi) : zero_hv, w1);
@@ -1158,8 +1546,11 @@ void moe_exl3_w13_split_wmma_kernel(
         }
 
         const int loc = lane << 2;
-        const float sv0 = __half2float(w_svh[loc + 0]), sv1 = __half2float(w_svh[loc + 1]);
-        const float sv2 = __half2float(w_svh[loc + 2]), sv3 = __half2float(w_svh[loc + 3]);
+        const uint2 sv = *reinterpret_cast<const uint2*>(w_svh + loc);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        const float sv0 = __low2float(s0), sv1 = __high2float(s0);
+        const float sv2 = __low2float(s1), sv3 = __high2float(s1);
 
         for (int pass = 0; pass < 2; ++pass) {
             const int sub_off = pass * 32;
@@ -1178,19 +1569,28 @@ void moe_exl3_w13_split_wmma_kernel(
             __syncthreads();
 
             for (int m = warp; m < sub_cnt; m += 8) {
-                float u0 = smem.out[m][loc + 0], u1 = smem.out[m][loc + 1], u2 = smem.out[m][loc + 2], u3 = smem.out[m][loc + 3];
+                const float4 uf = *reinterpret_cast<const float4*>(&smem.out[m][loc]);
+                float u0 = uf.x, u1 = uf.y, u2 = uf.z, u3 = uf.w;
                 wht128_warp_f32(u0, u1, u2, u3, lane);
                 __nv_bfloat16* dst = inter_sorted + static_cast<size_t>(base_p + sub_off + m) * inter + (nb << 7) + loc;
                 if constexpr (!IS_UP_MUL) {
-                    dst[0] = __float2bfloat16(exl3_silu(exl3_softcap(u0 * sv0, cap, inv_cap)));
-                    dst[1] = __float2bfloat16(exl3_silu(exl3_softcap(u1 * sv1, cap, inv_cap)));
-                    dst[2] = __float2bfloat16(exl3_silu(exl3_softcap(u2 * sv2, cap, inv_cap)));
-                    dst[3] = __float2bfloat16(exl3_silu(exl3_softcap(u3 * sv3, cap, inv_cap)));
+                    __nv_bfloat16 b[4] = {
+                        __float2bfloat16(exl3_silu(exl3_softcap(u0 * sv0, cap, inv_cap))),
+                        __float2bfloat16(exl3_silu(exl3_softcap(u1 * sv1, cap, inv_cap))),
+                        __float2bfloat16(exl3_silu(exl3_softcap(u2 * sv2, cap, inv_cap))),
+                        __float2bfloat16(exl3_silu(exl3_softcap(u3 * sv3, cap, inv_cap)))
+                    };
+                    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(b);
                 } else {
-                    dst[0] = __float2bfloat16(__bfloat162float(dst[0]) * exl3_softcap(u0 * sv0, cap, inv_cap));
-                    dst[1] = __float2bfloat16(__bfloat162float(dst[1]) * exl3_softcap(u1 * sv1, cap, inv_cap));
-                    dst[2] = __float2bfloat16(__bfloat162float(dst[2]) * exl3_softcap(u2 * sv2, cap, inv_cap));
-                    dst[3] = __float2bfloat16(__bfloat162float(dst[3]) * exl3_softcap(u3 * sv3, cap, inv_cap));
+                    const uint2 prev = *reinterpret_cast<const uint2*>(dst);
+                    const __nv_bfloat16* pb = reinterpret_cast<const __nv_bfloat16*>(&prev);
+                    __nv_bfloat16 b[4] = {
+                        __float2bfloat16(__bfloat162float(pb[0]) * exl3_softcap(u0 * sv0, cap, inv_cap)),
+                        __float2bfloat16(__bfloat162float(pb[1]) * exl3_softcap(u1 * sv1, cap, inv_cap)),
+                        __float2bfloat16(__bfloat162float(pb[2]) * exl3_softcap(u2 * sv2, cap, inv_cap)),
+                        __float2bfloat16(__bfloat162float(pb[3]) * exl3_softcap(u3 * sv3, cap, inv_cap))
+                    };
+                    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(b);
                 }
             }
             __syncthreads();
@@ -1199,13 +1599,15 @@ void moe_exl3_w13_split_wmma_kernel(
 }
 
 // Batched W2 (Down + weighted write to w2_partial) reading pre-rotated contiguous inter_rot_sorted via uint4.
-// Grid: (H / 128, num_experts), Block: 256 threads.
+// Uses flat 64-token worklist + ping-pong s_w + b_next prefetch.
 template <int K_BITS>
 __global__ __launch_bounds__(256)
 void moe_exl3_w2_batched_wmma_kernel(
     const half* __restrict__ inter_rot_sorted,   // [total_pairs, inter]
     const float* __restrict__ top_k_w,           // [T, top_k]
     const int32_t* __restrict__ expert_offsets,  // [E + 1]
+    const uint32_t* __restrict__ tile_list,      // [num_tiles] or nullptr
+    const int32_t* __restrict__ tile_count,      // [1] or nullptr
     const int32_t* __restrict__ sorted_pairs,    // [T * top_k]
     const uint16_t* __restrict__ down_trellis,
     const half* __restrict__ down_svh,
@@ -1214,9 +1616,19 @@ void moe_exl3_w2_batched_wmma_kernel(
 {
     constexpr int TILE_U32 = 8 * K_BITS;
     const int nb = blockIdx.x;
-    const int e  = blockIdx.y;
-    const int beg = expert_offsets[e];
-    const int end = expert_offsets[e + 1];
+    int e = 0, beg = 0, end = 0;
+    if (tile_list != nullptr) {
+        const int tidx = blockIdx.y;
+        if (tidx >= tile_count[0]) return;
+        const uint32_t info = tile_list[tidx];
+        e   = static_cast<int>(info >> 20);
+        beg = static_cast<int>(info & 0xFFFFFu);
+        end = min(beg + 64, expert_offsets[e + 1]);
+    } else {
+        e   = blockIdx.y;
+        beg = expert_offsets[e];
+        end = expert_offsets[e + 1];
+    }
     if (beg >= end) return;
 
     const int tid  = threadIdx.x;
@@ -1229,7 +1641,7 @@ void moe_exl3_w2_batched_wmma_kernel(
         half  x[64][136];   // 17 KiB (+8 half pad eliminates 16-way LDS bank conflicts on uint4 loads!)
         float out[32][128]; // 16 KiB
     } smem;
-    __shared__ uint32_t s_w[8][16][12]; // 6 KiB per-warp 16x16 transpose (0 ds_bpermute, 0 bank conflicts!)
+    __shared__ uint32_t s_w[8][2][16][12]; // 12 KiB ping-pong per-warp 16x16 transpose
     __shared__ int32_t s_pairs[64];
 
     const int n_tiles = H >> 4;
@@ -1269,33 +1681,35 @@ void moe_exl3_w2_batched_wmma_kernel(
             }
             __syncthreads();
 
+            uint32_t b_cur = 0u;
+            if constexpr (K_BITS == 4) {
+                b_cur = __ldg(d_base + static_cast<size_t>(kb << 3) * kt_stride + lane);
+            }
             #pragma unroll 1
             for (int kloc = 0; kloc < 8; ++kloc) {
                 const int kt = (kb << 3) + kloc;
+                const int sw = kloc & 1;
                 uint32_t a0, a1, a2, a3;
                 if constexpr (K_BITS == 4) {
-                    const uint32_t b = __ldg(d_base + kt * kt_stride + lane);
-                    dq8_mul1_4bit_reg_mma_a(b, lane, a0, a1, a2, a3);
+                    dq8_mul1_4bit_reg_mma_a(b_cur, lane, a0, a1, a2, a3);
+                    if (kloc < 7) {
+                        b_cur = __ldg(d_base + static_cast<size_t>(kt + 1) * kt_stride + lane);
+                    }
                 } else {
                     dq8_mul1_6bit_vara_mma_a(d_base + kt * kt_stride, m6, a0, a1, a2, a3);
                 }
                 const int wr = lane >> 2;
                 const int wc = lane & 3;
-                s_w[warp][wr][wc]         = a0;
-                s_w[warp][wr + 8][wc]     = a1;
-                s_w[warp][wr][wc + 4]     = a2;
-                s_w[warp][wr + 8][wc + 4] = a3;
+                s_w[warp][sw][wr][wc]         = a0;
+                s_w[warp][sw][wr + 8][wc]     = a1;
+                s_w[warp][sw][wr][wc + 4]     = a2;
+                s_w[warp][sw][wr + 8][wc + 4] = a3;
 #if defined(NEFON_HIP_WMMA_GFX11)
                 asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #else
                 __syncthreads();
 #endif
-                const wmma_hv_t ad = ld_wmma_hv(&s_w[warp][l16][0], hi);
-#if defined(NEFON_HIP_WMMA_GFX11)
-                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#else
-                __syncthreads();
-#endif
+                const wmma_hv_t ad = ld_wmma_hv(&s_w[warp][sw][l16][0], hi);
                 const int k_off = kloc << 4;
                 w0 = wmma_f16_f32_16x16x16(ad, v0 ? ld_wmma_hv(&smem.x[l16][k_off], hi) : zero_hv, w0);
                 if (m_cnt > 16) w1 = wmma_f16_f32_16x16x16(ad, v1 ? ld_wmma_hv(&smem.x[l16 + 16][k_off], hi) : zero_hv, w1);
@@ -1306,8 +1720,11 @@ void moe_exl3_w2_batched_wmma_kernel(
         }
 
         const int loc = lane << 2;
-        const float sv0 = __half2float(d_svh[loc + 0]), sv1 = __half2float(d_svh[loc + 1]);
-        const float sv2 = __half2float(d_svh[loc + 2]), sv3 = __half2float(d_svh[loc + 3]);
+        const uint2 sv = *reinterpret_cast<const uint2*>(d_svh + loc);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        const float sv0 = __low2float(s0), sv1 = __high2float(s0);
+        const float sv2 = __low2float(s1), sv3 = __high2float(s1);
 
         for (int pass = 0; pass < 2; ++pass) {
             const int sub_off = pass * 32;
@@ -1325,17 +1742,21 @@ void moe_exl3_w2_batched_wmma_kernel(
             }
             __syncthreads();
             for (int m = warp; m < sub_cnt; m += 8) {
-                float u0 = smem.out[m][loc + 0], u1 = smem.out[m][loc + 1], u2 = smem.out[m][loc + 2], u3 = smem.out[m][loc + 3];
+                const float4 uf = *reinterpret_cast<const float4*>(&smem.out[m][loc]);
+                float u0 = uf.x, u1 = uf.y, u2 = uf.z, u3 = uf.w;
                 wht128_warp_f32(u0, u1, u2, u3, lane);
                 const int p = s_pairs[sub_off + m];
                 const int tok = p >> 4;
                 const int ks  = p & 15;
                 const float wt = top_k_w[tok * top_k + ks];
                 __nv_bfloat16* dst = w2_partial + (static_cast<size_t>(tok) * top_k + ks) * H + (nb << 7) + loc;
-                dst[0] = __float2bfloat16(u0 * sv0 * wt);
-                dst[1] = __float2bfloat16(u1 * sv1 * wt);
-                dst[2] = __float2bfloat16(u2 * sv2 * wt);
-                dst[3] = __float2bfloat16(u3 * sv3 * wt);
+                __nv_bfloat16 b[4] = {
+                    __float2bfloat16(u0 * sv0 * wt),
+                    __float2bfloat16(u1 * sv1 * wt),
+                    __float2bfloat16(u2 * sv2 * wt),
+                    __float2bfloat16(u3 * sv3 * wt)
+                };
+                *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(b);
             }
             __syncthreads();
         }
@@ -1424,6 +1845,24 @@ void launch_exl3_embed_dequant_bf16(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+static inline int get_ink2_exl3_m1_kgrid() {
+    static int cached = []() {
+        if (const char* env = std::getenv("NEFON_INK2_MOE_SPLITK"); env && env[0]) {
+            int v = std::atoi(env);
+            if (v >= 1 && v <= 8) return v;
+        }
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            if (prop.integrated == 0 && prop.multiProcessorCount >= 32) {
+                return 2; // High-CU discrete GPUs (e.g. RX 7900 XTX 96 CUs / 48 WGPs, RTX 3090/4090/5090)
+            }
+        }
+        return 1; // UMA iGPUs (Strix Point / 780M) -> zero extra partial reduction
+    }();
+    return cached;
+}
+
 void launch_moe_exl3_bf16(
     const __nv_bfloat16* x,
     const int32_t* top_k_idx,
@@ -1446,22 +1885,82 @@ void launch_moe_exl3_bf16(
         throw std::runtime_error("launch_moe_exl3_bf16: H and inter must be multiples of 128");
     }
 
+    // Fast T=1 high-occupancy Split-K pipeline (pre-rotated x, 0-LDS 4-warp GEMV, fused SwiGLU+rot, fused W2 reduce)
+    if (num_tokens == 1 && prefill_scratch != nullptr && prefill_scratch->out_f32 != nullptr) {
+        const int k_grid13 = std::min(get_ink2_exl3_m1_kgrid(), std::max(1, hidden_size >> 4));
+        const int k_grid2  = std::min(get_ink2_exl3_m1_kgrid(), std::max(1, inter_size >> 4));
+        const size_t x_rot_bytes     = align_up(static_cast<size_t>(2 * top_k) * hidden_size * sizeof(half), 256);
+        const size_t inter_rot_bytes = align_up(static_cast<size_t>(top_k) * inter_size * sizeof(half), 256);
+        const size_t p13_bytes       = align_up(static_cast<size_t>(k_grid13) * (2 * top_k) * inter_size * sizeof(float), 256);
+        const size_t p2_bytes        = align_up(static_cast<size_t>(k_grid2) * top_k * hidden_size * sizeof(float), 256);
+        const size_t total_needed    = x_rot_bytes + inter_rot_bytes + std::max(p13_bytes, p2_bytes);
+        if (prefill_scratch->out_f32_bytes >= total_needed) {
+            uint8_t* base      = reinterpret_cast<uint8_t*>(prefill_scratch->out_f32);
+            half* x_rot        = reinterpret_cast<half*>(base);
+            half* inter_rot    = reinterpret_cast<half*>(base + x_rot_bytes);
+            float* partials    = reinterpret_cast<float*>(base + x_rot_bytes + inter_rot_bytes);
+
+            moe_exl3_m1_prerot_x_kernel<<<dim3(hidden_size >> 7, 2 * top_k), 32, 0, stream>>>(
+                x, top_k_idx, experts.gate_suh, experts.up_suh, x_rot, hidden_size, top_k);
+
+            dim3 g13(inter_size >> 6, k_grid13, 2 * top_k);
+            dim3 g2(hidden_size >> 6, k_grid2, top_k);
+            if (experts.bits == 6) {
+                moe_exl3_m1_w13_splitk_kernel<6><<<g13, 128, 0, stream>>>(
+                    x_rot, top_k_idx, experts.gate_trellis, experts.up_trellis,
+                    partials, hidden_size, inter_size, top_k, k_grid13);
+            } else {
+                moe_exl3_m1_w13_splitk_kernel<4><<<g13, 128, 0, stream>>>(
+                    x_rot, top_k_idx, experts.gate_trellis, experts.up_trellis,
+                    partials, hidden_size, inter_size, top_k, k_grid13);
+            }
+
+            moe_exl3_m1_swiglu_rot_kernel<<<dim3(inter_size >> 7, top_k), 32, 0, stream>>>(
+                partials, top_k_idx, experts.gate_svh, experts.up_svh, experts.down_suh,
+                inter_rot, inter_size, top_k, k_grid13,
+                gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
+
+            if (experts.bits == 6) {
+                moe_exl3_m1_w2_splitk_kernel<6><<<g2, 128, 0, stream>>>(
+                    inter_rot, top_k_idx, experts.down_trellis,
+                    partials, hidden_size, inter_size, top_k, k_grid2);
+            } else {
+                moe_exl3_m1_w2_splitk_kernel<4><<<g2, 128, 0, stream>>>(
+                    inter_rot, top_k_idx, experts.down_trellis,
+                    partials, hidden_size, inter_size, top_k, k_grid2);
+            }
+
+            moe_exl3_m1_w2_reduce_kernel<<<dim3(hidden_size >> 7, 1), 256, 0, stream>>>(
+                partials, top_k_idx, top_k_w, experts.down_svh, out, hidden_size, top_k, k_grid2);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            return;
+        }
+    }
+
     if (num_tokens >= 2 && prefill_scratch != nullptr &&
         prefill_scratch->expert_counts != nullptr &&
         prefill_scratch->expert_offsets != nullptr &&
         prefill_scratch->sorted_pairs != nullptr &&
         prefill_scratch->w2_partial != nullptr) {
         const int total_pairs = num_tokens * top_k;
+        const int max_tiles64 = (total_pairs + 63) / 64 + num_experts;
+        const bool use_tile_wl = (num_tokens >= 16) &&
+            (prefill_scratch->out_f32 != nullptr) &&
+            (prefill_scratch->out_f32_bytes >= static_cast<size_t>(max_tiles64 + 1) * sizeof(uint32_t));
+        int32_t* tile_count = use_tile_wl ? reinterpret_cast<int32_t*>(prefill_scratch->out_f32) : nullptr;
+        uint32_t* tile_list = use_tile_wl ? (reinterpret_cast<uint32_t*>(prefill_scratch->out_f32) + 1) : nullptr;
+
         HF_CUDA_CHECK(cudaMemsetAsync(prefill_scratch->expert_counts, 0, size_t(num_experts) * sizeof(int32_t), stream));
         moe_exl3_count_experts_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
             top_k_idx, prefill_scratch->expert_counts, total_pairs);
         moe_exl3_prefix_sum_kernel<<<1, 256, 0, stream>>>(
-            prefill_scratch->expert_counts, prefill_scratch->expert_offsets, num_experts);
+            prefill_scratch->expert_counts, prefill_scratch->expert_offsets,
+            tile_list, tile_count, num_experts, 64);
         moe_exl3_scatter_pairs_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
             top_k_idx, prefill_scratch->expert_counts, prefill_scratch->sorted_pairs, num_tokens, top_k);
 
-        dim3 g13(inter_size >> 7, num_experts);
-        dim3 g2(hidden_size >> 7, num_experts);
+        dim3 g13(inter_size >> 7, use_tile_wl ? max_tiles64 : num_experts);
+        dim3 g2(hidden_size >> 7, use_tile_wl ? max_tiles64 : num_experts);
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
         if (num_tokens >= 16) {
             // Pre-rotate X once into w2_partial (unused during w13!), split gate/up WMMA (~105 VGPRs!),
@@ -1475,12 +1974,12 @@ void launch_moe_exl3_bf16(
                 x_rot_sorted, total_pairs, hidden_size, top_k);
             if (experts.bits == 6) {
                 moe_exl3_w13_split_wmma_kernel<6, false><<<g13, 256, 0, stream>>>(
-                    x_rot_sorted, prefill_scratch->expert_offsets,
+                    x_rot_sorted, prefill_scratch->expert_offsets, tile_list, tile_count,
                     experts.gate_trellis, experts.gate_svh, inter_buf,
                     hidden_size, inter_size, gate_softcap, 1.0f / gate_softcap);
             } else {
                 moe_exl3_w13_split_wmma_kernel<4, false><<<g13, 256, 0, stream>>>(
-                    x_rot_sorted, prefill_scratch->expert_offsets,
+                    x_rot_sorted, prefill_scratch->expert_offsets, tile_list, tile_count,
                     experts.gate_trellis, experts.gate_svh, inter_buf,
                     hidden_size, inter_size, gate_softcap, 1.0f / gate_softcap);
             }
@@ -1490,12 +1989,12 @@ void launch_moe_exl3_bf16(
                 x_rot_sorted, total_pairs, hidden_size, top_k);
             if (experts.bits == 6) {
                 moe_exl3_w13_split_wmma_kernel<6, true><<<g13, 256, 0, stream>>>(
-                    x_rot_sorted, prefill_scratch->expert_offsets,
+                    x_rot_sorted, prefill_scratch->expert_offsets, tile_list, tile_count,
                     experts.up_trellis, experts.up_svh, inter_buf,
                     hidden_size, inter_size, up_softcap, 1.0f / up_softcap);
             } else {
                 moe_exl3_w13_split_wmma_kernel<4, true><<<g13, 256, 0, stream>>>(
-                    x_rot_sorted, prefill_scratch->expert_offsets,
+                    x_rot_sorted, prefill_scratch->expert_offsets, tile_list, tile_count,
                     experts.up_trellis, experts.up_svh, inter_buf,
                     hidden_size, inter_size, up_softcap, 1.0f / up_softcap);
             }
@@ -1506,22 +2005,24 @@ void launch_moe_exl3_bf16(
             if (experts.bits == 6) {
                 moe_exl3_w2_batched_wmma_kernel<6><<<g2, 256, 0, stream>>>(
                     reinterpret_cast<const half*>(inter_buf), top_k_w,
-                    prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                    prefill_scratch->expert_offsets, tile_list, tile_count, prefill_scratch->sorted_pairs,
                     experts.down_trellis, experts.down_svh,
                     prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
             } else {
                 moe_exl3_w2_batched_wmma_kernel<4><<<g2, 256, 0, stream>>>(
                     reinterpret_cast<const half*>(inter_buf), top_k_w,
-                    prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
+                    prefill_scratch->expert_offsets, tile_list, tile_count, prefill_scratch->sorted_pairs,
                     experts.down_trellis, experts.down_svh,
                     prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
             }
         } else
 #endif
         {
+            const dim3 g13_sb(inter_size >> 7, num_experts);
+            const dim3 g2_sb(hidden_size >> 7, num_experts);
             const int i_warps = total_pairs * (inter_size >> 7);
             if (experts.bits == 6) {
-                moe_exl3_w13_small_batch_kernel<6><<<g13, 256, 0, stream>>>(
+                moe_exl3_w13_small_batch_kernel<6><<<g13_sb, 256, 0, stream>>>(
                     x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
                     experts.gate_trellis, experts.gate_suh, experts.gate_svh,
                     experts.up_trellis, experts.up_suh, experts.up_svh,
@@ -1530,13 +2031,13 @@ void launch_moe_exl3_bf16(
                 moe_exl3_prerotate_inter_sorted_kernel<<<(i_warps + 7) / 8, 256, 0, stream>>>(
                     inter_buf, top_k_idx, prefill_scratch->sorted_pairs, experts.down_suh,
                     total_pairs, inter_size, top_k);
-                moe_exl3_w2_small_batch_kernel<6><<<g2, 256, 0, stream>>>(
+                moe_exl3_w2_small_batch_kernel<6><<<g2_sb, 256, 0, stream>>>(
                     reinterpret_cast<const half*>(inter_buf), top_k_w,
                     prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
                     experts.down_trellis, experts.down_svh,
                     prefill_scratch->w2_partial, hidden_size, inter_size, top_k);
             } else {
-                moe_exl3_w13_small_batch_kernel<4><<<g13, 256, 0, stream>>>(
+                moe_exl3_w13_small_batch_kernel<4><<<g13_sb, 256, 0, stream>>>(
                     x, prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
                     experts.gate_trellis, experts.gate_suh, experts.gate_svh,
                     experts.up_trellis, experts.up_suh, experts.up_svh,
@@ -1545,7 +2046,7 @@ void launch_moe_exl3_bf16(
                 moe_exl3_prerotate_inter_sorted_kernel<<<(i_warps + 7) / 8, 256, 0, stream>>>(
                     inter_buf, top_k_idx, prefill_scratch->sorted_pairs, experts.down_suh,
                     total_pairs, inter_size, top_k);
-                moe_exl3_w2_small_batch_kernel<4><<<g2, 256, 0, stream>>>(
+                moe_exl3_w2_small_batch_kernel<4><<<g2_sb, 256, 0, stream>>>(
                     reinterpret_cast<const half*>(inter_buf), top_k_w,
                     prefill_scratch->expert_offsets, prefill_scratch->sorted_pairs,
                     experts.down_trellis, experts.down_svh,
