@@ -110,24 +110,29 @@ private:
         // Tier 1 (Host OS page-cache tracking — zero-duplication Tier-1 RAM!)
         std::vector<uint8_t> expert_in_ram; // [num_experts] -> 1 once touched or prefetched into host RAM
 
-        // Tier 0 (VRAM LRU cache for this layer)
+        // Tier 0 (VRAM frequency-protected LRU cache for this layer)
         uint8_t* vram_base = nullptr;
         int num_vram_slots = 0;
         std::vector<int32_t> expert_to_slot; // [num_experts] -> slot or -1
         std::vector<int32_t> slot_to_expert; // [num_vram_slots] -> expert_id or -1
         std::vector<uint64_t> slot_last_use; // [num_vram_slots]
+        std::vector<uint32_t> slot_freq;     // [num_vram_slots] LFU-protected hit count
+        uint64_t evict_count = 0;
     };
 
-    // Promote expert `e` of layer `l` into a VRAM slot (evicting LRU slot not in `active_mask`),
-    // syncing `compute_stream` ONLY if the victim slot was used since `in_flight_since_clock`.
-    int promote_expert_async(LayerDesc& ld, int e, const bool* active_mask, int bounce_idx,
-                             uint64_t* in_flight_since_clock = nullptr,
-                             cudaStream_t compute_stream = nullptr);
+    // Promote a batch of `count` missed experts in parallel (OpenMP host copy into disjoint bounce slots
+    // + async PCIe H2D DMA on stream_dma_) with frequency-protected LRU eviction.
+    void promote_wave_async(
+        LayerDesc& ld, const int* miss_ids, const int* miss_cnts, int count,
+        const bool* active_mask, int bounce_base, int* out_slots,
+        uint64_t* in_flight_since_clock = nullptr,
+        cudaStream_t compute_stream = nullptr);
 
     Qwen4ExpConfig cfg_;
     std::vector<LayerDesc> layers_;
     MoeCacheStats stats_;
     uint64_t step_clock_ = 0;
+    uint64_t desc_batch_idx_ = 0;
 
     // Zero-duplication Tier-1 Host RAM background prefetcher (MADV_WILLNEED on mmap MoE tensors)
     size_t ram_budget_bytes_ = 0;
@@ -142,11 +147,12 @@ private:
     size_t max_packed_bytes_ = 0;
     uint8_t* h_bounce_ = nullptr; // BOUNCE_SLOTS * max_packed_bytes_ pinned host memory
     cudaStream_t stream_dma_     = nullptr;
-    cudaEvent_t ev_route_done_   = nullptr;
-    cudaEvent_t ev_dma_done_     = nullptr;
+    cudaEvent_t ev_route_done_     = nullptr;
+    cudaEvent_t ev_dma_done_       = nullptr;
     cudaEvent_t ev_bounce_done_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_desc_h2d_[2]    = {nullptr, nullptr};
 
-    // Small pinned host + device transfer buffers for routing, M=1 pointers, and batched M>1 tok lists
+    // Small pinned host + device transfer buffers for routing, M=1 pointers, and batched M>1 descriptors
     int32_t* h_topk_ids_    = nullptr;
     float*   h_topk_w_      = nullptr;
     void**   h_ptr_buf_     = nullptr; // 6 * K pointers (hit + miss halves)
@@ -158,6 +164,23 @@ private:
     float*   h_all_tok_w_   = nullptr; // [max_m_route * K] pinned
     int32_t* d_all_tok_idx_ = nullptr; // [max_m_route * K] device
     float*   d_all_tok_w_   = nullptr; // [max_m_route * K] device
+
+    // Ping-pong batched M>1 MoE descriptors (2 halves so CPU packing overlaps GPU compute!)
+    void**   h_pair_gate_[2]    = {nullptr, nullptr};
+    void**   h_pair_up_[2]      = {nullptr, nullptr};
+    int32_t* h_pair_tok_[2]     = {nullptr, nullptr};
+    void**   h_tok_down_[2]     = {nullptr, nullptr};
+    int32_t* h_tok_pair_idx_[2] = {nullptr, nullptr};
+    float*   h_tok_w_csr_[2]    = {nullptr, nullptr};
+    int32_t* h_tok_off_[2]      = {nullptr, nullptr};
+
+    void**   d_pair_gate_[2]    = {nullptr, nullptr};
+    void**   d_pair_up_[2]      = {nullptr, nullptr};
+    int32_t* d_pair_tok_[2]     = {nullptr, nullptr};
+    void**   d_tok_down_[2]     = {nullptr, nullptr};
+    int32_t* d_tok_pair_idx_[2] = {nullptr, nullptr};
+    float*   d_tok_w_csr_[2]    = {nullptr, nullptr};
+    int32_t* d_tok_off_[2]      = {nullptr, nullptr};
 };
 
 } // namespace qwen4exp

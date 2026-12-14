@@ -20,7 +20,7 @@ namespace qwen4exp {
 struct Qwen4ExpInitOptions {
     int device_id          = 0;
     int max_seq_len        = 65536;    // QSA INT8 KV cap (65536 = ~864 MiB VRAM; up to 262144)
-    int prefill_chunk      = 256;      // Prefill chunk size (256 keeps scratch compact & DMA smooth)
+    int prefill_chunk      = 512;      // Prefill chunk size (512 halves multi-chunk MoE DMA & boosts dense GEMMs)
     size_t vram_arena_mib  = 0;        // 0 = auto (free VRAM - 640 MiB headroom)
     size_t moe_ram_gib     = 0;        // 0 = auto (MemAvailable - 8 GiB)
 };

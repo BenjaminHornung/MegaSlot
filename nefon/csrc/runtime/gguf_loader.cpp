@@ -453,4 +453,17 @@ std::string GgufLoader::peek_architecture(const std::string& path) {
     }
 }
 
+void parallel_for_host(int n, int max_threads, void (*fn)(int, void*), void* ctx) {
+    if (n <= 0) return;
+    if (n == 1 || max_threads <= 1) {
+        for (int i = 0; i < n; ++i) fn(i, ctx);
+        return;
+    }
+    const int nt = (max_threads > 0 && max_threads < n) ? max_threads : n;
+    #pragma omp parallel for schedule(static) num_threads(nt)
+    for (int i = 0; i < n; ++i) {
+        fn(i, ctx);
+    }
+}
+
 } // namespace hf

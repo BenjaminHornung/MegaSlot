@@ -240,4 +240,7 @@ inline void repack_gguf_nvfp4_row(
     }
 }
 
+// Execute fn(i, ctx) for i in [0, n) using OpenMP threads (compiled with -fopenmp in C++ host TU).
+void parallel_for_host(int n, int max_threads, void (*fn)(int, void*), void* ctx);
+
 } // namespace hf

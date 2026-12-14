@@ -80,7 +80,7 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     max_seq_len_ = std::min(opt.max_seq_len > 0 ? opt.max_seq_len : 65536, cfg_.context_length);
     max_seq_len_ = (max_seq_len_ + 31) & ~31;
     max_blocks_  = (max_seq_len_ + cfg_.idx_compress - 1) / cfg_.idx_compress;
-    max_chunk_   = std::clamp(opt.prefill_chunk > 0 ? opt.prefill_chunk : 256, 32, 1024);
+    max_chunk_   = std::clamp(opt.prefill_chunk > 0 ? opt.prefill_chunk : 512, 32, 1024);
 
     // 2. Allocate Static GPU Arena (leave ~640 MiB driver/desktop headroom when auto-sized)
     size_t free_b = 0, total_b = 0;
@@ -349,29 +349,43 @@ void Qwen4ExpEngine::run_ple_layer(const int64_t* /*new_tokens*/, int past_len, 
     const int64_t EOS = cfg_.ple_eos_id;
 
     // 1. CPU prime-multiplier XOR hash + zero-RAM NVMe mmap IQ4_NL lookup -> h_ple_emb_[M, 2560]
-    for (int m = 0; m < M; ++m) {
-        const int p = past_len + m;
+    //    Parallelized across CPU threads via OpenMP for M >= 16 so multi-token prefill drives parallel reads!
+    struct PleCtx {
+        const Qwen4ExpConfig* cfg;
+        const int64_t* history;
+        const uint8_t* mmap_base;
+        uint32_t table_type;
+        size_t row_bytes;
+        float* dst_base;
+        int past_len, NGRAM, HPN, HD, H;
+        int64_t EOS;
+    } pctx{&cfg_, history_ids_.data(), ple_table_mmap_, ple_table_type_, ple_row_bytes_,
+           h_ple_emb_.data(), past_len, NGRAM, HPN, HD, H, EOS};
+    auto ple_one = [](int m, void* vp) {
+        const auto& c = *static_cast<const PleCtx*>(vp);
+        const int p = c.past_len + m;
         int prev_eos = -1;
-        const int scan_lo = std::max(0, p - (NGRAM - 1));
+        const int scan_lo = std::max(0, p - (c.NGRAM - 1));
         for (int q = p - 1; q >= scan_lo; --q) {
-            if (history_ids_[q] == EOS) { prev_eos = q; break; }
+            if (c.history[q] == c.EOS) { prev_eos = q; break; }
         }
         const int seg_start = prev_eos + 1;
-        uint64_t mixed = static_cast<uint64_t>(history_ids_[p]) * static_cast<uint64_t>(cfg_.ple_multipliers[0]);
-        float* dst_row = h_ple_emb_.data() + size_t(m) * size_t(H);
-        for (int s = 1; s < NGRAM; ++s) {
-            const int64_t src_tok = (p - s >= seg_start && p - s >= 0) ? history_ids_[p - s] : EOS;
-            mixed ^= static_cast<uint64_t>(src_tok) * static_cast<uint64_t>(cfg_.ple_multipliers[s]);
-            const int lo = (s - 1) * HPN;
-            for (int h = lo; h < lo + HPN; ++h) {
-                int64_t mod = static_cast<int64_t>(mixed) % cfg_.ple_head_vocab_sizes[h];
-                if (mod < 0) mod += cfg_.ple_head_vocab_sizes[h];
-                const int64_t row_id = mod + cfg_.ple_head_offsets[h];
-                const uint8_t* src_ptr = ple_table_mmap_ + size_t(row_id) * ple_row_bytes_;
-                ggml_q::dequant_row_cpu(ple_table_type_, src_ptr, dst_row + h * HD, HD);
+        uint64_t mixed = static_cast<uint64_t>(c.history[p]) * static_cast<uint64_t>(c.cfg->ple_multipliers[0]);
+        float* dst_row = c.dst_base + size_t(m) * size_t(c.H);
+        for (int s = 1; s < c.NGRAM; ++s) {
+            const int64_t src_tok = (p - s >= seg_start && p - s >= 0) ? c.history[p - s] : c.EOS;
+            mixed ^= static_cast<uint64_t>(src_tok) * static_cast<uint64_t>(c.cfg->ple_multipliers[s]);
+            const int lo = (s - 1) * c.HPN;
+            for (int h = lo; h < lo + c.HPN; ++h) {
+                int64_t mod = static_cast<int64_t>(mixed) % c.cfg->ple_head_vocab_sizes[h];
+                if (mod < 0) mod += c.cfg->ple_head_vocab_sizes[h];
+                const int64_t row_id = mod + c.cfg->ple_head_offsets[h];
+                const uint8_t* src_ptr = c.mmap_base + size_t(row_id) * c.row_bytes;
+                ggml_q::dequant_row_cpu(c.table_type, src_ptr, dst_row + h * c.HD, c.HD);
             }
         }
-    }
+    };
+    parallel_for_host(M, (M >= 16) ? 12 : 1, ple_one, &pctx);
 
     // 2. Upload emb [M, 2560] -> d_mixed_ (safe scratch before layer 1 hc_attn_norm!)
     HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, h_ple_emb_.data(), size_t(M) * size_t(H) * sizeof(float),
@@ -520,17 +534,24 @@ void Qwen4ExpEngine::forward_chunk(
                                        M, C, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
             ggml_q::launch_ggml_linear(lw.gdn_gate.type, lw.gdn_gate.ptr, d_mixed_, d_buf_b_,
                                        M, cfg_.gdn_v_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.gdn_alpha.type, lw.gdn_alpha.ptr, d_mixed_, d_gdn_alpha_,
-                                       M, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.gdn_beta.type, lw.gdn_beta.ptr, d_mixed_, d_gdn_beta_,
-                                       M, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
 
             float* conv_st = d_gdn_conv_state_ + size_t(go) * size_t(C) * size_t(cfg_.gdn_conv_state_len());
             float* ssm_st  = d_gdn_state_      + size_t(go) * size_t(VH) * size_t(GD) * size_t(GD);
 
             launch_gdn_conv1d_silu(d_buf_a_, lw.gdn_conv1d, conv_st, M, C, stream_);
-            launch_gdn_compute_gates(d_gdn_alpha_, d_gdn_beta_, lw.gdn_a, lw.gdn_dt_bias,
-                                     d_gdn_g_, d_gdn_beta_, M, VH, stream_);
+            if (M == 1 && lw.gdn_alpha.type == uint32_t(GgmlType::BF16) &&
+                lw.gdn_beta.type == uint32_t(GgmlType::BF16) && ((H & 7) == 0)) {
+                launch_gdn_alpha_beta_gates_bf16_m1(
+                    lw.gdn_alpha.ptr, lw.gdn_beta.ptr, d_mixed_, lw.gdn_a, lw.gdn_dt_bias,
+                    d_gdn_g_, d_gdn_beta_, VH, H, stream_);
+            } else {
+                ggml_q::launch_ggml_linear(lw.gdn_alpha.type, lw.gdn_alpha.ptr, d_mixed_, d_gdn_alpha_,
+                                           M, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.gdn_beta.type, lw.gdn_beta.ptr, d_mixed_, d_gdn_beta_,
+                                           M, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_gdn_compute_gates(d_gdn_alpha_, d_gdn_beta_, lw.gdn_a, lw.gdn_dt_bias,
+                                         d_gdn_g_, d_gdn_beta_, M, VH, stream_);
+            }
             launch_gdn_recurrence(d_buf_a_, d_gdn_g_, d_gdn_beta_, ssm_st, d_buf_c_, M, KH, VH, GD, stream_);
             launch_gdn_norm_and_gate(d_buf_c_, d_buf_b_, lw.gdn_norm, M, VH, GD, cfg_.rms_norm_eps, stream_);
             ggml_q::launch_ggml_linear(lw.gdn_out.type, lw.gdn_out.ptr, d_buf_c_, d_sublayer_y_,
@@ -562,14 +583,24 @@ void Qwen4ExpEngine::forward_chunk(
         // Always-active Shared Expert -> initializes d_sublayer_y_ (runs on GPU while DMA fetches routing!)
         ggml_q::launch_ggml_linear(lw.shexp_gate_inp.type, lw.shexp_gate_inp.ptr, d_mixed_, d_shexp_logit_,
                                    M, 1, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        ggml_q::launch_ggml_linear(lw.shexp_gate.type, lw.shexp_gate.ptr, d_mixed_, d_shexp_gate_,
-                                   M, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        ggml_q::launch_ggml_linear(lw.shexp_up.type, lw.shexp_up.ptr, d_mixed_, d_shexp_up_,
-                                   M, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        launch_silu_mul_f32(d_shexp_gate_, d_shexp_up_, d_shexp_gate_, size_t(M) * size_t(FF), stream_);
-        ggml_q::launch_ggml_linear(lw.shexp_down.type, lw.shexp_down.ptr, d_shexp_gate_, d_shexp_out_,
-                                   M, H, FF, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        launch_shexp_gated_add(d_shexp_out_, d_shexp_logit_, d_sublayer_y_, M, H, /*add_to_y=*/false, stream_);
+        if (M == 1) {
+            ggml_q::launch_ggml_gate_up_silu_single_m1(
+                lw.shexp_gate.type, lw.shexp_gate.ptr,
+                lw.shexp_up.type,   lw.shexp_up.ptr,
+                d_mixed_, d_shexp_gate_, H, FF, stream_);
+            ggml_q::launch_ggml_shexp_down_gated_m1(
+                lw.shexp_down.type, lw.shexp_down.ptr,
+                d_shexp_gate_, d_shexp_logit_, d_sublayer_y_, H, FF, /*add_to_y=*/false, stream_);
+        } else {
+            ggml_q::launch_ggml_linear(lw.shexp_gate.type, lw.shexp_gate.ptr, d_mixed_, d_shexp_gate_,
+                                       M, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            ggml_q::launch_ggml_linear(lw.shexp_up.type, lw.shexp_up.ptr, d_mixed_, d_shexp_up_,
+                                       M, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            launch_silu_mul_f32(d_shexp_gate_, d_shexp_up_, d_shexp_gate_, size_t(M) * size_t(FF), stream_);
+            ggml_q::launch_ggml_linear(lw.shexp_down.type, lw.shexp_down.ptr, d_shexp_gate_, d_shexp_out_,
+                                       M, H, FF, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            launch_shexp_gated_add(d_shexp_out_, d_shexp_logit_, d_sublayer_y_, M, H, /*add_to_y=*/false, stream_);
+        }
         t_router_sh += now_ms() - tp;
 
         // Routed Top-10 Experts (Tier-0 VRAM hits + Async DMA overlapped with Shared Expert!)
