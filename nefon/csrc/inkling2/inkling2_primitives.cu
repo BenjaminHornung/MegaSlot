@@ -3781,6 +3781,246 @@ void launch_router_topk_f32(
         logits, bias, out_indices, out_weights, num_experts, top_k, route_scale);
 }
 
+namespace {
+
+__device__ __forceinline__ float ld_coherent_f32(const float* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __hip_atomic_load(const_cast<float*>(p), __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+#else
+    return *reinterpret_cast<const volatile float*>(p);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 ld_coherent_bf16(const __nv_bfloat16* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint16_t raw = __hip_atomic_load(reinterpret_cast<uint16_t*>(const_cast<__nv_bfloat16*>(p)),
+                                           __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+#else
+    const uint16_t raw = *reinterpret_cast<const volatile uint16_t*>(p);
+#endif
+    return *reinterpret_cast<const __nv_bfloat16*>(&raw);
+}
+
+// Fused M=1 BF16 Router GEMV + Wave32 Top-K (128 blocks x 128 threads, last-block-wins Top-K).
+__global__ void __launch_bounds__(128) router_gemv_topk_m1_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const __nv_bfloat16* __restrict__ router_w_bf16,
+    const float* __restrict__ bias,
+    float* __restrict__ logits_scratch,
+    int32_t* __restrict__ done_cnt,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_weights,
+    int num_experts,
+    int hidden_size,
+    int top_k,
+    float route_scale)
+{
+    __shared__ float s_red[4];
+    __shared__ int   s_last;
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (row >= num_experts) return;
+
+    const uint4* x8 = reinterpret_cast<const uint4*>(x_bf16);
+    const uint4* w8 = reinterpret_cast<const uint4*>(router_w_bf16 + static_cast<size_t>(row) * hidden_size);
+    const int K8 = hidden_size >> 3;
+    float acc = 0.0f;
+    for (int blk = tid; blk < K8; blk += 128) {
+        const uint4 xv = x8[blk];
+        const uint4 wv = w8[blk];
+        const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+        const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc += bf16_to_f32(xb[i]) * bf16_to_f32(wb[i]);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+
+    if (tid == 0) {
+        logits_scratch[row] = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        __threadfence();
+        s_last = (atomicAdd(done_cnt, 1) == num_experts - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    if (tid == 0) *done_cnt = 0;
+    if (tid >= 32) return;
+
+    float sc[4], bi[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int e = lane + j * 32;
+        if (e < num_experts) {
+            const float logit = ld_coherent_f32(&logits_scratch[e]);
+            const float s = 1.0f / (1.0f + __expf(-logit));
+            sc[j] = s;
+            bi[j] = s + (bias ? bias[e] : 0.0f);
+        } else {
+            sc[j] = 0.0f;
+            bi[j] = -FLT_MAX;
+        }
+    }
+
+    int32_t sel_e[16];
+    float   sel_w[16];
+    float sum_w = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -FLT_MAX;
+        int   be = 0;
+        float bs = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int e = lane + j * 32;
+            if (bi[j] > bv || (bi[j] == bv && e < be)) {
+                bv = bi[j]; be = e; bs = sc[j];
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int   oe = __shfl_xor_sync(0xFFFFFFFFu, be, off);
+            const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+            if (ov > bv || (ov == bv && oe < be)) {
+                bv = ov; be = oe; bs = os;
+            }
+        }
+        if (lane == 0) {
+            sel_e[k] = be;
+            sel_w[k] = bs;
+            sum_w += bs;
+        }
+        if ((be & 31) == lane) {
+            const int j = be >> 5;
+            if (j == 0) bi[0] = -FLT_MAX;
+            else if (j == 1) bi[1] = -FLT_MAX;
+            else if (j == 2) bi[2] = -FLT_MAX;
+            else bi[3] = -FLT_MAX;
+        }
+    }
+    if (lane == 0) {
+        const float norm = route_scale / (sum_w + 1e-20f);
+        for (int k = 0; k < top_k; ++k) {
+            out_indices[k] = sel_e[k];
+            out_weights[k] = sel_w[k] * norm;
+        }
+    }
+}
+
+// Fused M=1 wr_du + sink_proj + L2Clip(d_rel=16) + rel_proj -> rel_logits & sinks in ONE launch.
+// Grid: num_q_heads * 4 + (num_q_heads + 3) / 4, Block: 128 (4 warps).
+__global__ void __launch_bounds__(128) rel_sinks_l2clip_logits_m1_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ wr_du,
+    const __nv_bfloat16* __restrict__ sink_proj,
+    const __nv_bfloat16* __restrict__ rel_l2_scale,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    __nv_bfloat16* __restrict__ rel_st_scratch,
+    __nv_bfloat16* __restrict__ sinks_out,
+    __nv_bfloat16* __restrict__ rel_log_out,
+    int32_t* __restrict__ done_cnts,
+    int hidden_size,
+    int num_q_heads,
+    int rel_extent,
+    int d_rel,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    float log_alpha,
+    float log_n_floor)
+{
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n1_blks = num_q_heads * 4;
+    const int K8 = hidden_size >> 3;
+    const uint4* x8 = reinterpret_cast<const uint4*>(q_in);
+
+    if (blockIdx.x >= n1_blks) {
+        const int s_row = (blockIdx.x - n1_blks) * 4 + warp;
+        if (s_row >= num_q_heads) return;
+        const uint4* w8 = reinterpret_cast<const uint4*>(sink_proj + static_cast<size_t>(s_row) * hidden_size);
+        float acc = 0.0f;
+        for (int blk = lane; blk < K8; blk += 32) {
+            const uint4 wv = w8[blk];
+            const uint4 xv = x8[blk];
+            const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+            const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc += bf16_to_f32(wb[i]) * bf16_to_f32(xb[i]);
+        }
+        const float v = warp_sum(acc);
+        if (lane == 0) sinks_out[s_row] = f32_to_bf16(v);
+        return;
+    }
+
+    const int qh  = blockIdx.x >> 2;
+    const int sub = blockIdx.x & 3;
+    const int r_loc = sub * 4 + warp;
+    const int row   = qh * d_rel + r_loc;
+    const uint4* w8 = reinterpret_cast<const uint4*>(wr_du + static_cast<size_t>(row) * hidden_size);
+    float acc = 0.0f;
+    for (int blk = lane; blk < K8; blk += 32) {
+        const uint4 wv = w8[blk];
+        const uint4 xv = x8[blk];
+        const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc += bf16_to_f32(wb[i]) * bf16_to_f32(xb[i]);
+    }
+    const float v = warp_sum(acc);
+    if (lane == 0) rel_st_scratch[row] = f32_to_bf16(v);
+    __syncthreads();
+
+    __shared__ int s_last;
+    if (tid == 0) {
+        __threadfence();
+        s_last = (atomicAdd(&done_cnts[qh], 1) == 3) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    __shared__ float s_st[32];
+    if (tid == 0) done_cnts[qh] = 0;
+    if (tid < 32) {
+        float sv = 0.0f;
+        if (tid < d_rel) {
+            sv = bf16_to_f32(ld_coherent_bf16(&rel_st_scratch[static_cast<size_t>(qh) * d_rel + tid]));
+            if (rel_l2_scale) sv *= bf16_to_f32(rel_l2_scale[static_cast<size_t>(qh) * d_rel + tid]);
+        }
+        const float sum_sq = warp_sum(sv * sv);
+        float clip = threshold / (sqrtf(sum_sq) + 1e-6f);
+        if (clip > 1.0f) clip = 1.0f;
+        float tau = 1.0f;
+        if (log_scaling) {
+            const int base_pos = d_pos ? *d_pos : start_pos;
+            const float ratio = float(base_pos + 1) / log_n_floor;
+            if (ratio > 1.0f) tau = 1.0f + log_alpha * logf(ratio);
+        }
+        if (tid < d_rel) {
+            const float clipped = bf16_to_f32(f32_to_bf16(sv * clip));
+            s_st[tid] = bf16_to_f32(f32_to_bf16(clipped * tau));
+        }
+    }
+    __syncthreads();
+
+    __nv_bfloat16* out_row = rel_log_out + static_cast<size_t>(qh) * rel_extent;
+    for (int e = tid; e < rel_extent; e += 128) {
+        float ra = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            ra += s_st[r] * bf16_to_f32(rel_proj[static_cast<size_t>(r) * rel_extent + e]);
+        }
+        out_row[e] = f32_to_bf16(ra);
+    }
+}
+
+} // namespace
+
 void launch_router_topk_bf16(
     const __nv_bfloat16* logits,
     const float* bias,
@@ -3796,6 +4036,57 @@ void launch_router_topk_bf16(
     const int threads = (num_experts <= 128 && top_k <= 16) ? 32 : 128;
     router_topk_kernel<__nv_bfloat16><<<num_tokens, threads, 0, stream>>>(
         logits, bias, out_indices, out_weights, num_experts, top_k, route_scale);
+}
+
+void launch_router_gemv_topk_m1_bf16(
+    const __nv_bfloat16* x_bf16,
+    const __nv_bfloat16* router_w_bf16,
+    const float* bias,
+    float* logits_scratch,
+    int32_t* done_cnt,
+    int32_t* out_indices,
+    float* out_weights,
+    int num_experts,
+    int hidden_size,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream)
+{
+    if (num_experts <= 0 || hidden_size <= 0) return;
+    router_gemv_topk_m1_bf16_kernel<<<num_experts, 128, 0, stream>>>(
+        x_bf16, router_w_bf16, bias, logits_scratch, done_cnt,
+        out_indices, out_weights, num_experts, hidden_size, top_k, route_scale);
+}
+
+void launch_rel_sinks_l2clip_logits_m1_bf16(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* wr_du,
+    const __nv_bfloat16* sink_proj,
+    const __nv_bfloat16* rel_l2_scale,
+    const __nv_bfloat16* rel_proj,
+    __nv_bfloat16* rel_st_scratch,
+    __nv_bfloat16* sinks_out,
+    __nv_bfloat16* rel_log_out,
+    int32_t* done_cnts,
+    int hidden_size,
+    int num_q_heads,
+    int rel_extent,
+    int d_rel,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    const int32_t* d_pos,
+    float log_alpha,
+    float log_n_floor,
+    cudaStream_t stream)
+{
+    if (num_q_heads <= 0 || rel_extent <= 0) return;
+    const int grid_blocks = num_q_heads * 4 + (num_q_heads + 3) / 4;
+    rel_sinks_l2clip_logits_m1_bf16_kernel<<<grid_blocks, 128, 0, stream>>>(
+        q_in, wr_du, sink_proj, rel_l2_scale, rel_proj,
+        rel_st_scratch, sinks_out, rel_log_out, done_cnts,
+        hidden_size, num_q_heads, rel_extent, d_rel,
+        threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor);
 }
 
 void launch_softcap_f32(

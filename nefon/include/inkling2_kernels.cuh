@@ -436,6 +436,44 @@ void launch_router_topk_bf16(
     float route_scale,
     cudaStream_t stream);
 
+// Fused M=1 BF16 Router GEMV + Wave32 Top-K (single launch, self-resetting done_cnt, 2x less DRAM than FP32 router).
+void launch_router_gemv_topk_m1_bf16(
+    const __nv_bfloat16* x_bf16,
+    const __nv_bfloat16* router_w_bf16,
+    const float* bias,
+    float* logits_scratch,
+    int32_t* done_cnt,
+    int32_t* out_indices,
+    float* out_weights,
+    int num_experts,
+    int hidden_size,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream);
+
+// Fused M=1 wr_du + sink_proj + L2Clip(d_rel<=32) + rel_proj -> rel_logits & sinks in ONE launch.
+void launch_rel_sinks_l2clip_logits_m1_bf16(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* wr_du,
+    const __nv_bfloat16* sink_proj,
+    const __nv_bfloat16* rel_l2_scale,
+    const __nv_bfloat16* rel_proj,
+    __nv_bfloat16* rel_st_scratch,
+    __nv_bfloat16* sinks_out,
+    __nv_bfloat16* rel_log_out,
+    int32_t* done_cnts,
+    int hidden_size,
+    int num_q_heads,
+    int rel_extent,
+    int d_rel,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    const int32_t* d_pos,
+    float log_alpha,
+    float log_n_floor,
+    cudaStream_t stream);
+
 // Softcap in-place: x = tanh(x / cap) * cap
 void launch_softcap_f32(
     float* x,

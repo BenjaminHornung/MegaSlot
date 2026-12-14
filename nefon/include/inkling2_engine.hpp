@@ -258,6 +258,7 @@ private:
     __nv_bfloat16* d_mg_concat_ = nullptr; // [T, 2 * H]
     float* d_mg_z_              = nullptr; // [T, gate_rank]
     float* d_mg_sq_             = nullptr; // [T]
+    int32_t* d_sync_cnt_        = nullptr; // [64] self-resetting block arrival counters for fused M=1 kernels
     float* d_mg_forget_         = nullptr; // [T, H]
     float* d_mg_gain_           = nullptr; // [T, H]
 

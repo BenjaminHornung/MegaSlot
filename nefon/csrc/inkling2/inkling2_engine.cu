@@ -225,6 +225,8 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     d_mg_concat_ = arena_.alloc_typed<__nv_bfloat16>((size_t)T * 2 * H, "mg_concat");
     d_mg_z_      = arena_.alloc_typed<float>((size_t)T * cfg.gate_rank, "mg_z");
     d_mg_sq_     = arena_.alloc_typed<float>((size_t)T, "mg_sq");
+    d_sync_cnt_  = arena_.alloc_typed<int32_t>(64, "sync_cnt");
+    HF_CUDA_CHECK(cudaMemsetAsync(d_sync_cnt_, 0, 64 * sizeof(int32_t), stream_));
     d_mg_forget_ = arena_.alloc_typed<float>((size_t)T * H, "mg_forget");
     d_mg_gain_   = arena_.alloc_typed<float>((size_t)T * H, "mg_gain");
 
@@ -978,30 +980,41 @@ void Inkling2Engine::run_layer(
     }
 
     mark(3); // after sconv + KV write
-    // 4. Relative Position Bias + Attention Sinks (fused dual GEMM on small-M decode/verify)
-    if (num_tokens <= 8 && (H % 8) == 0) {
+    // 4. Relative Position Bias + Attention Sinks (single fused launch on M=1, dual GEMM on M=2..8)
+    if (num_tokens == 1 && cfg.d_rel == 16 && (H & 7) == 0 && H_q <= 64) {
+        launch_rel_sinks_l2clip_logits_m1_bf16(
+            q_in, lw.wr_du, lw.sink_proj, lw.rel_l2_scale, lw.rel_proj,
+            d_rel_st_, d_sinks_, d_rel_log_, d_sync_cnt_,
+            H, H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
+            lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
+    } else if (num_tokens <= 8 && (H % 8) == 0) {
         launch_gemm_dual_bf16_small_m(
             q_in, lw.wr_du, lw.sink_proj, d_rel_st_, d_sinks_,
             num_tokens, H_q * cfg.d_rel, H_q, H, stream_);
+        if (num_tokens == 1 && cfg.d_rel <= 32) {
+            launch_rel_l2clip_logits_m1_bf16(
+                d_rel_st_, lw.rel_l2_scale, lw.rel_proj, d_rel_log_,
+                H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
+                lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
+        } else {
+            launch_l2_clip_bf16(
+                d_rel_st_, lw.rel_l2_scale, d_rel_st_,
+                num_tokens, H_q, cfg.d_rel, cfg.rel_l2_clip_threshold,
+                lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos);
+            if (num_tokens == 1) {
+                launch_rel_logits_bf16(d_rel_st_, lw.rel_proj, d_rel_log_, H_q, cfg.rel_extent, cfg.d_rel, stream_);
+            } else {
+                gemm_bf16_nt(d_rel_st_, lw.rel_proj, d_rel_log_, num_tokens * H_q, cfg.rel_extent, cfg.d_rel);
+            }
+        }
     } else {
         gemm_bf16(q_in, lw.wr_du, d_rel_st_, num_tokens, H_q * cfg.d_rel, H);
         gemm_bf16(q_in, lw.sink_proj, d_sinks_, num_tokens, H_q, H);
-    }
-    if (num_tokens == 1 && cfg.d_rel <= 32) {
-        launch_rel_l2clip_logits_m1_bf16(
-            d_rel_st_, lw.rel_l2_scale, lw.rel_proj, d_rel_log_,
-            H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
-            lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
-    } else {
         launch_l2_clip_bf16(
             d_rel_st_, lw.rel_l2_scale, d_rel_st_,
             num_tokens, H_q, cfg.d_rel, cfg.rel_l2_clip_threshold,
             lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos);
-        if (num_tokens == 1) {
-            launch_rel_logits_bf16(d_rel_st_, lw.rel_proj, d_rel_log_, H_q, cfg.rel_extent, cfg.d_rel, stream_);
-        } else {
-            gemm_bf16_nt(d_rel_st_, lw.rel_proj, d_rel_log_, num_tokens * H_q, cfg.rel_extent, cfg.d_rel);
-        }
+        gemm_bf16_nt(d_rel_st_, lw.rel_proj, d_rel_log_, num_tokens * H_q, cfg.rel_extent, cfg.d_rel);
     }
 
     mark(4); // after rel_logits + sinks
@@ -1090,8 +1103,14 @@ void Inkling2Engine::run_layer(
     }
     mark(7); // after mlp_res+mlp_mg+mlp_norm
 
-    // 8. Sparse MoE Router (BF16 WMMA on prefill, FP32 on decode) + NVFP4 / MXFP8 Experts + Post-MLP ShortConv
-    if (num_tokens >= 16 && lw.router_weight_bf16 != nullptr) {
+    // 8. Sparse MoE Router (BF16 WMMA on prefill, fused BF16 GEMV+TopK on M=1, FP32 on M=2..8)
+    if (num_tokens == 1 && lw.router_weight_bf16 != nullptr && (H & 7) == 0 &&
+        cfg.n_routed_experts <= 128 && cfg.num_experts_per_tok <= 16) {
+        launch_router_gemv_topk_m1_bf16(
+            d_proj_bf16_, lw.router_weight_bf16, lw.router_bias,
+            d_router_logits_, d_sync_cnt_, d_topk_idx_, d_topk_w_,
+            cfg.n_routed_experts, H, cfg.num_experts_per_tok, cfg.route_scale, stream_);
+    } else if (num_tokens >= 16 && lw.router_weight_bf16 != nullptr) {
 #if defined(__HIP_PLATFORM_AMD__)
         // Emit BF16 output with FP32 accumulation to avoid RDNA3 rocBLAS BF16->F32 fallback across all 48 layers.
         __nv_bfloat16* d_router_bf16 = reinterpret_cast<__nv_bfloat16*>(d_router_logits_);
