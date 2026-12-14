@@ -3143,8 +3143,8 @@ void moe_shared_swiglu_rot_batch_kernel(
     *reinterpret_cast<uint2*>(sh_interm_rot + off) = ov;
 }
 
-// Slot-indexed uniform Routed Input WHT-128 Rotation (ZERO items/num_items indirection, 6x smaller L2 footprint!)
-// Grid: x = 4 (512-col chunks), y = M * 8 * 2 (slot * 2 + is_up)
+// Slot-indexed uniform Routed (+ optional Shared) Input WHT-128 Rotation
+// Grid: x = 4 (512-col chunks), y = (max_slots + (sh_gate_suh ? M : 0)) * 2
 __global__ __launch_bounds__(128)
 void moe_rotate_routed_verify_kernel(
     const half* __restrict__ x,              // [M, 2048]
@@ -3152,21 +3152,27 @@ void moe_rotate_routed_verify_kernel(
     const half* __restrict__ gate_suh,       // [256, 2048]
     const half* __restrict__ up_suh,         // [256, 2048]
     half* __restrict__ xrot_routed,          // [2, M * 8, 2048] (393 KiB @ M=6!)
-    int max_slots
+    int max_slots,
+    const half* __restrict__ sh_gate_suh = nullptr,
+    const half* __restrict__ sh_up_suh   = nullptr,
+    half* __restrict__ xrot_shared       = nullptr
 ) {
     constexpr int K = ModelConfig::HIDDEN_SIZE;
     const int chunk = blockIdx.x; // 0..3 (512 cols)
-    const int job   = blockIdx.y; // 0 .. max_slots * 2 - 1
+    const int job   = blockIdx.y; // 0 .. (max_slots + M_sh) * 2 - 1
     const int slot  = job >> 1;
     const int is_up = job & 1;
-    const int tok   = slot >> 3;
-    const int eid   = topk_ids[slot];
 
     const int warp  = threadIdx.x >> 5;
     const int lane  = threadIdx.x & 31;
     const int col   = ((chunk * 4 + warp) << 7) + (lane << 2);
 
-    const half* su = (is_up ? up_suh : gate_suh) + static_cast<size_t>(eid) * K;
+    const bool is_shared = (slot >= max_slots);
+    const int tok = is_shared ? (slot - max_slots) : (slot >> 3);
+    const half* su = is_shared
+        ? (is_up ? sh_up_suh : sh_gate_suh)
+        : ((is_up ? up_suh : gate_suh) + static_cast<size_t>(topk_ids[slot]) * K);
+
     const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + static_cast<size_t>(tok) * K + col));
     const uint2 sv = __ldg(reinterpret_cast<const uint2*>(su + col));
     half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&sv.x));
@@ -3178,11 +3184,16 @@ void moe_rotate_routed_verify_kernel(
     half2 h0 = __floats2half2_rn(v0, v1), h1 = __floats2half2_rn(v2, v3);
     ov.x = *reinterpret_cast<const uint32_t*>(&h0);
     ov.y = *reinterpret_cast<const uint32_t*>(&h1);
-    *reinterpret_cast<uint2*>(xrot_routed + (static_cast<size_t>(is_up) * max_slots + slot) * K + col) = ov;
+    if (is_shared) {
+        const int M_sh = (gridDim.y >> 1) - max_slots;
+        *reinterpret_cast<uint2*>(xrot_shared + (static_cast<size_t>(is_up) * M_sh + tok) * K + col) = ov;
+    } else {
+        *reinterpret_cast<uint2*>(xrot_routed + (static_cast<size_t>(is_up) * max_slots + slot) * K + col) = ov;
+    }
 }
 
-// 100% PURE 4-BPW Slot-Indexed Routed Gate+Up for M=2..8 (393 KiB L2-resident partials @ M=6, K_GRID=2!)
-// Grid: x = 8 (n_blk), y = K_GRID, z = max_items * 2 (job)
+// 4-BPW Slot-Indexed Routed Gate+Up (+ optional 6-BPW Shared-First at blockIdx.z < 2) for M=2..8
+// Grid: x = 8 (n_blk), y = K_GRID, z = max_items * 2 (+ 2 when sh_gate_trellis != nullptr)
 template <int K_GRID>
 __global__ __launch_bounds__(128)
 void moe_gate_up_verify_routed_4bit_kernel(
@@ -3192,12 +3203,13 @@ void moe_gate_up_verify_routed_4bit_kernel(
     const uint16_t* __restrict__ gate_trellis,// [256, 128, 32, 64]
     const uint16_t* __restrict__ up_trellis,  // [256, 128, 32, 64]
     float* __restrict__ partials_routed,      // [2, max_slots, K_GRID, 512]
-    int max_slots
+    int max_slots,
+    const uint16_t* __restrict__ sh_gate_trellis = nullptr,
+    const uint16_t* __restrict__ sh_up_trellis   = nullptr,
+    const half* __restrict__ xrot_shared         = nullptr,
+    float* __restrict__ partials_shared          = nullptr,
+    int M_sh                                     = 0
 ) {
-    const int job = blockIdx.z;
-    const int idx = job >> 1;
-    if (idx >= *num_items) return;
-
     constexpr int K = ModelConfig::HIDDEN_SIZE;      // 2048
     constexpr int N = ModelConfig::MOE_INTERMEDIATE; // 512
     constexpr int TOTAL_KT = K >> 4;                 // 128
@@ -3206,7 +3218,6 @@ void moe_gate_up_verify_routed_4bit_kernel(
 
     const int n_blk = blockIdx.x; // 0..7
     const int ks    = blockIdx.y; // 0..K_GRID-1
-    const int is_up = job & 1;
     const int warp  = threadIdx.x >> 5;
     const int lane  = threadIdx.x & 31;
     const int n_tile = n_blk * 4 + warp;
@@ -3215,6 +3226,99 @@ void moe_gate_up_verify_routed_4bit_kernel(
     const int tid_in_g = lane & 3;
     const int k_off0 = tid_in_g * 2;
     const int k_start = ks * KT_PER;
+
+    const bool has_shared = (sh_gate_trellis != nullptr);
+    if (has_shared && blockIdx.z < 2) {
+        // 6-bpw Shared Expert Gate (z=0) / Up (z=1) launched FIRST for 100% GPU overlap with Routed!
+        const int is_up = blockIdx.z;
+        constexpr int TILE_U32 = 48;
+        const uint32_t* tr = reinterpret_cast<const uint32_t*>(is_up ? sh_up_trellis : sh_gate_trellis);
+        const size_t kt_stride = static_cast<size_t>(N_TILES) * TILE_U32;
+        const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES + n_tile) * TILE_U32;
+        Dq6LaneMeta m6(lane);
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+        {
+#if defined(NEFON_HIP_WMMA_GFX11)
+            __shared__ uint32_t s_w[4][2][16][12];
+#endif
+            const int wcol = lane & 15;
+            const int whi  = lane >> 4;
+            const bool valid_w = (wcol < M_sh);
+            const half* x_wptr = valid_w
+                ? (xrot_shared + (static_cast<size_t>(is_up) * M_sh + wcol) * K + (k_start << 4))
+                : nullptr;
+            wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const wmma_hv_t zero_hv = {};
+            uint32_t p_lo = __ldg(tile_ptr + lane);
+            uint32_t p_hi = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
+            for (int i = 0; i < KT_PER; ++i) {
+                const uint32_t* nxt_ptr = tile_ptr + kt_stride;
+                uint32_t n_lo = 0u, n_hi = 0u;
+                if (i + 1 < KT_PER) {
+                    n_lo = __ldg(nxt_ptr + lane);
+                    if (lane < 16) n_hi = __ldg(nxt_ptr + 32 + lane);
+                }
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_6bit_reg_mma_a(p_lo, p_hi, m6, a0, a1, a2, a3);
+#if defined(NEFON_HIP_WMMA_GFX11)
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, s_w[warp][i & 1]);
+#else
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+#endif
+                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                tile_ptr = nxt_ptr;
+                x_wptr  += 16;
+                p_lo = n_lo; p_hi = n_hi;
+            }
+            if (valid_w) {
+                float* dst = partials_shared + ((static_cast<size_t>(is_up) * M_sh + wcol) * K_GRID + ks) * N + n_tile * 16;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst[wmma_acc_row(j, whi)] = wacc[j];
+            }
+            return;
+        }
+#else
+        const bool valid_b = (group_id < M_sh);
+        const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(
+            xrot_shared + (static_cast<size_t>(is_up) * M_sh + (valid_b ? group_id : 0)) * K + (k_start << 4) + k_off0);
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        uint32_t p_lo = __ldg(tile_ptr + lane);
+        uint32_t p_hi = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
+        for (int i = 0; i < KT_PER; ++i) {
+            const uint32_t* nxt_ptr = tile_ptr + kt_stride;
+            uint32_t n_lo = 0u, n_hi = 0u;
+            if (i + 1 < KT_PER) {
+                n_lo = __ldg(nxt_ptr + lane);
+                if (lane < 16) n_hi = __ldg(nxt_ptr + 32 + lane);
+            }
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_6bit_reg_mma_a(p_lo, p_hi, m6, a0, a1, a2, a3);
+            uint32_t b0 = valid_b ? __ldg(x_ptr0) : 0u;
+            uint32_t b1 = valid_b ? __ldg(x_ptr0 + 4) : 0u;
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tile_ptr = nxt_ptr;
+            x_ptr0  += 8;
+            p_lo = n_lo; p_hi = n_hi;
+        }
+        const int m0 = tid_in_g * 2, m1 = m0 + 1;
+        const int n_lo = n_tile * 16 + group_id;
+        if (m0 < M_sh) {
+            float* dst = partials_shared + ((static_cast<size_t>(is_up) * M_sh + m0) * K_GRID + ks) * N;
+            dst[n_lo] = d0; dst[n_lo + 8] = d2;
+        }
+        if (m1 < M_sh) {
+            float* dst = partials_shared + ((static_cast<size_t>(is_up) * M_sh + m1) * K_GRID + ks) * N;
+            dst[n_lo] = d1; dst[n_lo + 8] = d3;
+        }
+        return;
+#endif
+    }
+
+    const int job = has_shared ? (blockIdx.z - 2) : blockIdx.z;
+    const int idx = job >> 1;
+    if (idx >= *num_items) return;
+    const int is_up = job & 1;
 
     const MoEExpertWorkItem& item = items[idx];
     const int C = item.count;
@@ -3362,8 +3466,8 @@ void moe_gate_up_verify_routed_4bit_kernel(
     }
 }
 
-// High-occupancy uniform 1-warp/CTA SwiGLU + WHT128(down_suh) for M=2..8 routed experts!
-// Grid: x = 4 (128-col WHT blocks), y = max_slots (M * 8) — ZERO worklist indirection!
+// High-occupancy uniform 1-warp/CTA SwiGLU + WHT128(down_suh) for M=2..8 routed (+ optional shared) experts!
+// Grid: x = 4 (128-col WHT blocks), y = max_slots (+ M_sh when partials_shared != nullptr)
 template <int K_GRID>
 __global__ __launch_bounds__(32)
 void moe_reduce_swiglu_verify_routed_kernel(
@@ -3373,16 +3477,31 @@ void moe_reduce_swiglu_verify_routed_kernel(
     const half* __restrict__ up_svh,
     const half* __restrict__ down_suh,
     half* __restrict__ interm_routed,          // [max_slots, 512]
-    int max_slots
+    int max_slots,
+    const float* __restrict__ partials_shared = nullptr, // [2, M_sh, K_GRID, 512]
+    const half* __restrict__ sh_gate_svh      = nullptr,
+    const half* __restrict__ sh_up_svh        = nullptr,
+    const half* __restrict__ sh_down_suh      = nullptr,
+    half* __restrict__ sh_interm_rot          = nullptr  // [M_sh, 512]
 ) {
     constexpr int N = ModelConfig::MOE_INTERMEDIATE;
     const int nb   = blockIdx.x; // 0..3
-    const int slot = blockIdx.y; // 0..max_slots-1
+    const int slot = blockIdx.y; // 0..max_slots+M_sh-1
     const int lane = threadIdx.x;
     const int col  = (nb << 7) + (lane << 2);
 
-    const float* pg = partials_routed + static_cast<size_t>(slot) * K_GRID * N + col;
-    const float* pu = partials_routed + static_cast<size_t>(max_slots + slot) * K_GRID * N + col;
+    const bool is_shared = (slot >= max_slots);
+    const float* pg;
+    const float* pu;
+    if (is_shared) {
+        const int m = slot - max_slots;
+        const int M_sh = gridDim.y - max_slots;
+        pg = partials_shared + static_cast<size_t>(m) * K_GRID * N + col;
+        pu = partials_shared + static_cast<size_t>(M_sh + m) * K_GRID * N + col;
+    } else {
+        pg = partials_routed + static_cast<size_t>(slot) * K_GRID * N + col;
+        pu = partials_routed + static_cast<size_t>(max_slots + slot) * K_GRID * N + col;
+    }
 
     float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
     float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
@@ -3396,10 +3515,12 @@ void moe_reduce_swiglu_verify_routed_kernel(
     wht128_warp_f32(g0, g1, g2, g3, lane);
     wht128_warp_f32(u0, u1, u2, u3, lane);
 
-    const int eid = topk_ids[slot];
-    const uint2 gsv = __ldg(reinterpret_cast<const uint2*>(gate_svh + static_cast<size_t>(eid) * N + col));
-    const uint2 usv = __ldg(reinterpret_cast<const uint2*>(up_svh   + static_cast<size_t>(eid) * N + col));
-    const uint2 dsu = __ldg(reinterpret_cast<const uint2*>(down_suh + static_cast<size_t>(eid) * N + col));
+    const uint2 gsv = __ldg(reinterpret_cast<const uint2*>(
+        is_shared ? (sh_gate_svh + col) : (gate_svh + static_cast<size_t>(topk_ids[slot]) * N + col)));
+    const uint2 usv = __ldg(reinterpret_cast<const uint2*>(
+        is_shared ? (sh_up_svh   + col) : (up_svh   + static_cast<size_t>(topk_ids[slot]) * N + col)));
+    const uint2 dsu = __ldg(reinterpret_cast<const uint2*>(
+        is_shared ? (sh_down_suh + col) : (down_suh + static_cast<size_t>(topk_ids[slot]) * N + col)));
     const half2 gs0 = *reinterpret_cast<const half2*>(&gsv.x), gs1 = *reinterpret_cast<const half2*>(&gsv.y);
     const half2 us0 = *reinterpret_cast<const half2*>(&usv.x), us1 = *reinterpret_cast<const half2*>(&usv.y);
     const half2 ds0 = *reinterpret_cast<const half2*>(&dsu.x), ds1 = *reinterpret_cast<const half2*>(&dsu.y);
@@ -3415,11 +3536,15 @@ void moe_reduce_swiglu_verify_routed_kernel(
     half2 h0 = __floats2half2_rn(v0, v1), h1 = __floats2half2_rn(v2, v3);
     ov.x = *reinterpret_cast<const uint32_t*>(&h0);
     ov.y = *reinterpret_cast<const uint32_t*>(&h1);
-    *reinterpret_cast<uint2*>(interm_routed + static_cast<size_t>(slot) * N + col) = ov;
+    if (is_shared) {
+        *reinterpret_cast<uint2*>(sh_interm_rot + static_cast<size_t>(slot - max_slots) * N + col) = ov;
+    } else {
+        *reinterpret_cast<uint2*>(interm_routed + static_cast<size_t>(slot) * N + col) = ov;
+    }
 }
 
-// 100% PURE 4-BPW Routed Down for M=2..8 (blockIdx.x=n_blk for DRAM locality, K_GRID=1 for M>=3 -> 2x smaller partials!)
-// Grid: x = 32 (n_blk), y = K_GRID, z = max_items
+// 4-BPW Routed Down (+ optional 6-BPW Shared-First at blockIdx.z == 0) for M=2..8
+// Grid: x = 32 (n_blk), y = K_GRID, z = max_items (+ 1 when sh_down_trellis != nullptr)
 template <int K_GRID>
 __global__ __launch_bounds__(128)
 void moe_down_verify_routed_4bit_splitk_kernel(
@@ -3427,11 +3552,12 @@ void moe_down_verify_routed_4bit_splitk_kernel(
     const MoEExpertWorkItem* __restrict__ items,
     const int32_t* __restrict__ num_items,
     const uint16_t* __restrict__ down_trellis,// [256, 32, 128, 64]
-    float* __restrict__ down_partials         // [M * 8, K_GRID, 2048]
+    float* __restrict__ down_partials,        // [M * 8, K_GRID, 2048]
+    const half* __restrict__ sh_interm_rot      = nullptr, // [M_sh, 512]
+    const uint16_t* __restrict__ sh_down_trellis = nullptr,
+    float* __restrict__ sh_down_partials        = nullptr, // [M_sh, K_GRID, 2048]
+    int M_sh                                    = 0
 ) {
-    const int idx = blockIdx.z;
-    if (idx >= *num_items) return;
-
     constexpr int K = ModelConfig::MOE_INTERMEDIATE; // 512
     constexpr int N = ModelConfig::HIDDEN_SIZE;      // 2048
     constexpr int TOTAL_KT = K >> 4;                 // 32
@@ -3448,6 +3574,95 @@ void moe_down_verify_routed_4bit_splitk_kernel(
     const int tid_in_g = lane & 3;
     const int k_off0 = tid_in_g * 2;
     const int k_start = ks * KT_PER;
+
+    const bool has_shared = (sh_down_trellis != nullptr);
+    if (has_shared && blockIdx.z == 0) {
+        constexpr int TILE_U32 = 48;
+        const uint32_t* tr = reinterpret_cast<const uint32_t*>(sh_down_trellis);
+        const size_t kt_stride = static_cast<size_t>(N_TILES_TOTAL) * TILE_U32;
+        const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES_TOTAL + n_tile) * TILE_U32;
+        Dq6LaneMeta m6(lane);
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+        {
+#if defined(NEFON_HIP_WMMA_GFX11)
+            __shared__ uint32_t s_w[4][2][16][12];
+#endif
+            const int wcol = lane & 15;
+            const int whi  = lane >> 4;
+            const bool valid_w = (wcol < M_sh);
+            const half* x_wptr = valid_w
+                ? (sh_interm_rot + static_cast<size_t>(wcol) * K + (k_start << 4))
+                : nullptr;
+            wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const wmma_hv_t zero_hv = {};
+            uint32_t p_lo = __ldg(tile_ptr + lane);
+            uint32_t p_hi = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
+            for (int i = 0; i < KT_PER; ++i) {
+                const uint32_t* nxt_ptr = tile_ptr + kt_stride;
+                uint32_t n_lo = 0u, n_hi = 0u;
+                if (i + 1 < KT_PER) {
+                    n_lo = __ldg(nxt_ptr + lane);
+                    if (lane < 16) n_hi = __ldg(nxt_ptr + 32 + lane);
+                }
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_6bit_reg_mma_a(p_lo, p_hi, m6, a0, a1, a2, a3);
+#if defined(NEFON_HIP_WMMA_GFX11)
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, s_w[warp][i & 1]);
+#else
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+#endif
+                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                tile_ptr = nxt_ptr;
+                x_wptr  += 16;
+                p_lo = n_lo; p_hi = n_hi;
+            }
+            if (valid_w) {
+                float* dst = sh_down_partials + (static_cast<size_t>(wcol) * K_GRID + ks) * N + n_tile * 16;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst[wmma_acc_row(j, whi)] = wacc[j];
+            }
+            return;
+        }
+#else
+        const bool valid_b = (group_id < M_sh);
+        const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(
+            sh_interm_rot + static_cast<size_t>(valid_b ? group_id : 0) * K + (k_start << 4) + k_off0);
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        uint32_t p_lo = __ldg(tile_ptr + lane);
+        uint32_t p_hi = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
+        for (int i = 0; i < KT_PER; ++i) {
+            const uint32_t* nxt_ptr = tile_ptr + kt_stride;
+            uint32_t n_lo = 0u, n_hi = 0u;
+            if (i + 1 < KT_PER) {
+                n_lo = __ldg(nxt_ptr + lane);
+                if (lane < 16) n_hi = __ldg(nxt_ptr + 32 + lane);
+            }
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_6bit_reg_mma_a(p_lo, p_hi, m6, a0, a1, a2, a3);
+            uint32_t b0 = valid_b ? __ldg(x_ptr0) : 0u;
+            uint32_t b1 = valid_b ? __ldg(x_ptr0 + 4) : 0u;
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tile_ptr = nxt_ptr;
+            x_ptr0  += 8;
+            p_lo = n_lo; p_hi = n_hi;
+        }
+        const int m0 = tid_in_g * 2, m1 = m0 + 1;
+        const int n_lo = n_tile * 16 + group_id;
+        if (m0 < M_sh) {
+            float* dst = sh_down_partials + (static_cast<size_t>(m0) * K_GRID + ks) * N;
+            dst[n_lo] = d0; dst[n_lo + 8] = d2;
+        }
+        if (m1 < M_sh) {
+            float* dst = sh_down_partials + (static_cast<size_t>(m1) * K_GRID + ks) * N;
+            dst[n_lo] = d1; dst[n_lo + 8] = d3;
+        }
+        return;
+#endif
+    }
+
+    const int idx = has_shared ? (blockIdx.z - 1) : blockIdx.z;
+    if (idx >= *num_items) return;
 
     const MoEExpertWorkItem& item = items[idx];
     const int C   = item.count;
@@ -3595,51 +3810,79 @@ void moe_down_verify_routed_4bit_splitk_kernel(
 
 // Deterministic Fused Reduce + WHT-128 + svh*w + Shared+Routed Sum (BIT-EXACT with M=1!)
 // Grid: x = 16 (128-col blocks of 2048), y = M
+// Block: 256 threads (8 warps routed + pre-reduced shared_out_f32) OR 288 threads (9 warps when sh_down_partials != nullptr)
 template <int K_GRID>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(288)
 void moe_down_verify_routed_plus_shared_sum_kernel(
     const float* __restrict__ down_partials, // [M * 8, K_GRID, 2048]
-    const float* __restrict__ shared_out_f32,// [M, 2048]
+    const float* __restrict__ shared_out_f32,// [M, 2048] or nullptr when sh_down_partials != nullptr
     const int32_t* __restrict__ topk_ids,    // [M, 8]
     const float* __restrict__ topk_weights,  // [M, 8]
     const float* __restrict__ shared_scale,  // [M]
     const half* __restrict__ down_svh,       // [256, 2048]
-    float* __restrict__ out_f32              // [M, 2048]
+    float* __restrict__ out_f32,             // [M, 2048]
+    const float* __restrict__ sh_down_partials = nullptr, // [M, K_GRID, 2048]
+    const half* __restrict__ sh_down_svh       = nullptr  // [2048]
 ) {
     constexpr int N = ModelConfig::HIDDEN_SIZE;
     const int n_block = blockIdx.x; // 0..15
     const int m       = blockIdx.y; // 0..M-1
-    const int e       = threadIdx.x >> 5; // 0..7
+    const int e       = threadIdx.x >> 5; // 0..7 (or 8 for unified shared)
     const int lane    = threadIdx.x & 31;
     const int col4    = lane << 2;
     const int out_col = n_block * 128 + col4;
-    const int slot    = m * 8 + e;
 
-    float4 f0 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 0) * N + out_col);
-    float v0 = f0.x, v1 = f0.y, v2 = f0.z, v3 = f0.w;
-    if constexpr (K_GRID == 2) {
-        float4 f1 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 1) * N + out_col);
-        v0 += f1.x; v1 += f1.y; v2 += f1.z; v3 += f1.w;
+    __shared__ float s_exp[9][128];
+
+    if (e < 8) {
+        const int slot = m * 8 + e;
+        float4 f0 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 0) * N + out_col);
+        float v0 = f0.x, v1 = f0.y, v2 = f0.z, v3 = f0.w;
+        if constexpr (K_GRID == 2) {
+            float4 f1 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 1) * N + out_col);
+            v0 += f1.x; v1 += f1.y; v2 += f1.z; v3 += f1.w;
+        }
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(
+            down_svh + static_cast<size_t>(topk_ids[slot]) * N + out_col));
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+        const float w = topk_weights[slot];
+        v0 *= __low2float(s0)  * w;
+        v1 *= __high2float(s0) * w;
+        v2 *= __low2float(s1)  * w;
+        v3 *= __high2float(s1) * w;
+        *reinterpret_cast<float4*>(&s_exp[e][col4]) = make_float4(v0, v1, v2, v3);
+    } else if (sh_down_partials != nullptr) {
+        float4 f0 = *reinterpret_cast<const float4*>(sh_down_partials + (static_cast<size_t>(m) * K_GRID + 0) * N + out_col);
+        float v0 = f0.x, v1 = f0.y, v2 = f0.z, v3 = f0.w;
+        if constexpr (K_GRID == 2) {
+            float4 f1 = *reinterpret_cast<const float4*>(sh_down_partials + (static_cast<size_t>(m) * K_GRID + 1) * N + out_col);
+            v0 += f1.x; v1 += f1.y; v2 += f1.z; v3 += f1.w;
+        }
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(sh_down_svh + out_col));
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+        const float sc = shared_scale[m];
+        v0 *= __low2float(s0)  * sc;
+        v1 *= __high2float(s0) * sc;
+        v2 *= __low2float(s1)  * sc;
+        v3 *= __high2float(s1) * sc;
+        *reinterpret_cast<float4*>(&s_exp[8][col4]) = make_float4(v0, v1, v2, v3);
     }
-    wht128_warp_f32(v0, v1, v2, v3, lane);
-
-    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(
-        down_svh + static_cast<size_t>(topk_ids[slot]) * N + out_col));
-    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
-    const float w = topk_weights[slot];
-    v0 *= __low2float(s0)  * w;
-    v1 *= __high2float(s0) * w;
-    v2 *= __low2float(s1)  * w;
-    v3 *= __high2float(s1) * w;
-
-    __shared__ float s_exp[8][128];
-    *reinterpret_cast<float4*>(&s_exp[e][col4]) = make_float4(v0, v1, v2, v3);
     __syncthreads();
 
     if (e == 0) {
-        const float sc = shared_scale[m];
-        float4 sh = *reinterpret_cast<const float4*>(shared_out_f32 + static_cast<size_t>(m) * N + out_col);
-        float t0 = sh.x * sc, t1 = sh.y * sc, t2 = sh.z * sc, t3 = sh.w * sc;
+        float t0, t1, t2, t3;
+        if (sh_down_partials != nullptr) {
+            float4 sh = *reinterpret_cast<const float4*>(&s_exp[8][col4]);
+            t0 = sh.x; t1 = sh.y; t2 = sh.z; t3 = sh.w;
+        } else {
+            const float sc = shared_scale[m];
+            float4 sh = *reinterpret_cast<const float4*>(shared_out_f32 + static_cast<size_t>(m) * N + out_col);
+            t0 = sh.x * sc; t1 = sh.y * sc; t2 = sh.z * sc; t3 = sh.w * sc;
+        }
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             float4 ef = *reinterpret_cast<const float4*>(&s_exp[i][col4]);
@@ -3823,19 +4066,23 @@ void launch_moe_decode_verify(
     auto* interm_routed   = sb.alloc_typed<half>(static_cast<size_t>(max_slots) * ModelConfig::MOE_INTERMEDIATE);
     auto* down_partials   = sb.alloc_typed<float>(static_cast<size_t>(max_slots) * 2ULL * ModelConfig::HIDDEN_SIZE);
 
-    // Non-overlapping slice for fast fused Split-K 6-bpw Shared Expert overlapped on stream_aux!
-    auto* sh_interm_rot   = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
-    auto* shared_out_f32  = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE);
-    void* sh_lin_scratch  = sb.alloc(32ULL << 20);
+    // Unified single-stream Shared+Routed MoE on AMD HIP (!has_aux):
+    // merges 5 sequential Shared Expert launches into the Routed verify grid (12 -> 7 launches/layer,
+    // -200 launches/step, 100% GPU overlap of 6-bpw Shared with 4-bpw Routed!).
+    const bool fuse_shared = (!has_aux);
+    auto* xrot_shared      = fuse_shared ? sb.alloc_typed<half>(2ULL * M * ModelConfig::HIDDEN_SIZE) : nullptr;
+    auto* partials_shared  = fuse_shared ? sb.alloc_typed<float>(2ULL * M * 4ULL * ModelConfig::MOE_INTERMEDIATE) : nullptr;
+    auto* sh_interm_rot    = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
+    auto* sh_down_partials = fuse_shared ? sb.alloc_typed<float>(static_cast<size_t>(M) * 2ULL * ModelConfig::HIDDEN_SIZE) : nullptr;
+    auto* shared_out_f32   = fuse_shared ? nullptr : sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE);
+    void* sh_lin_scratch   = fuse_shared ? nullptr : sb.alloc(32ULL << 20);
 
-    if (has_aux) {
+    if (!fuse_shared) {
         HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
         HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-    }
-    launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, M, sh_stream);
-    launch_exl3_linear_prerotated(
-        sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, M, sh_stream);
-    if (has_aux) {
+        launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, M, stream_aux);
+        launch_exl3_linear_prerotated(
+            sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, M, stream_aux);
         HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
     }
 
@@ -3853,6 +4100,41 @@ void launch_moe_decode_verify(
         case 6: dispatch_router_worklist.template operator()<6>(); break;
         case 7: dispatch_router_worklist.template operator()<7>(); break;
         default: dispatch_router_worklist.template operator()<8>(); break;
+    }
+
+    if (fuse_shared) {
+        moe_rotate_routed_verify_kernel<<<dim3(4, (max_slots + M) * 2), 128, 0, stream>>>(
+            x, topk_ids, moe.gate_suh, moe.up_suh, xrot_routed, max_slots,
+            moe.shared_gate.suh, moe.shared_up.suh, xrot_shared);
+        if (M >= 3) {
+            moe_gate_up_verify_routed_4bit_kernel<2><<<dim3(8, 2, max_slots * 2 + 2), 128, 0, stream>>>(
+                items, num_items, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed, max_slots,
+                moe.shared_gate.trellis, moe.shared_up.trellis, xrot_shared, partials_shared, M);
+            moe_reduce_swiglu_verify_routed_kernel<2><<<dim3(4, max_slots + M), 32, 0, stream>>>(
+                topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed, max_slots,
+                partials_shared, moe.shared_gate.svh, moe.shared_up.svh, moe.shared_down.suh, sh_interm_rot);
+            moe_down_verify_routed_4bit_splitk_kernel<1><<<dim3(32, 1, max_slots + 1), 128, 0, stream>>>(
+                interm_routed, items, num_items, moe.down_trellis, down_partials,
+                sh_interm_rot, moe.shared_down.trellis, sh_down_partials, M);
+            moe_down_verify_routed_plus_shared_sum_kernel<1><<<dim3(ModelConfig::HIDDEN_SIZE / 128, M), 288, 0, stream>>>(
+                down_partials, nullptr, topk_ids, topk_weights, shared_scale, moe.down_svh, out_f32,
+                sh_down_partials, moe.shared_down.svh);
+        } else {
+            moe_gate_up_verify_routed_4bit_kernel<4><<<dim3(8, 4, max_slots * 2 + 2), 128, 0, stream>>>(
+                items, num_items, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed, max_slots,
+                moe.shared_gate.trellis, moe.shared_up.trellis, xrot_shared, partials_shared, M);
+            moe_reduce_swiglu_verify_routed_kernel<4><<<dim3(4, max_slots + M), 32, 0, stream>>>(
+                topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed, max_slots,
+                partials_shared, moe.shared_gate.svh, moe.shared_up.svh, moe.shared_down.suh, sh_interm_rot);
+            moe_down_verify_routed_4bit_splitk_kernel<2><<<dim3(32, 2, max_slots + 1), 128, 0, stream>>>(
+                interm_routed, items, num_items, moe.down_trellis, down_partials,
+                sh_interm_rot, moe.shared_down.trellis, sh_down_partials, M);
+            moe_down_verify_routed_plus_shared_sum_kernel<2><<<dim3(ModelConfig::HIDDEN_SIZE / 128, M), 288, 0, stream>>>(
+                down_partials, nullptr, topk_ids, topk_weights, shared_scale, moe.down_svh, out_f32,
+                sh_down_partials, moe.shared_down.svh);
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
     }
 
     moe_rotate_routed_verify_kernel<<<dim3(4, max_slots * 2), 128, 0, stream>>>(
