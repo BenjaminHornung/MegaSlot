@@ -602,7 +602,7 @@ void moe_exl3_w2_kernel(
 //     - Fused SwiGLU + WHT-128 + down_suh + WHT-128 in registers
 //     - Fused W2 split-K reduce + WHT-128 + svh * top_k_w -> out[H] BF16
 // ============================================================================
-__global__ __launch_bounds__(32)
+__global__ __launch_bounds__(128)
 void moe_exl3_m1_prerot_x_kernel(
     const __nv_bfloat16* __restrict__ x,        // [H]
     const int32_t* __restrict__ top_k_idx,      // [top_k]
@@ -611,9 +611,11 @@ void moe_exl3_m1_prerot_x_kernel(
     half* __restrict__ x_rot,                   // [2 * top_k, H]
     int H, int top_k)
 {
-    const int kb   = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kb   = blockIdx.x * 4 + warp;
+    if (kb >= (H >> 7)) return;
     const int py   = blockIdx.y; // 0..top_k-1 = gate, top_k..2*top_k-1 = up
-    const int lane = threadIdx.x;
     const bool is_up = (py >= top_k);
     const int ks = is_up ? (py - top_k) : py;
     const int e  = top_k_idx[ks];
@@ -743,7 +745,7 @@ void moe_exl3_m1_w13_splitk_kernel(
     }
 }
 
-__global__ __launch_bounds__(32)
+__global__ __launch_bounds__(128)
 void moe_exl3_m1_swiglu_rot_kernel(
     const float* __restrict__ partials,        // [k_grid, 2 * top_k, inter]
     const int32_t* __restrict__ top_k_idx,     // [top_k]
@@ -755,9 +757,11 @@ void moe_exl3_m1_swiglu_rot_kernel(
     float gate_cap, float inv_gate_cap,
     float up_cap, float inv_up_cap)
 {
-    const int nb   = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb   = blockIdx.x * 4 + warp;
+    if (nb >= (inter >> 7)) return;
     const int ks   = blockIdx.y;
-    const int lane = threadIdx.x;
     const int e    = top_k_idx[ks];
     const int col  = (nb << 7) + (lane << 2);
     const size_t stride_kp = static_cast<size_t>(2 * top_k) * inter;
@@ -2137,20 +2141,25 @@ void launch_exl3_embed_dequant_bf16(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-static inline int get_ink2_exl3_m1_kgrid() {
-    static int cached = []() {
+static inline std::pair<int, int> get_ink2_exl3_m1_kgrid() {
+    static std::pair<int, int> cached = []() -> std::pair<int, int> {
         if (const char* env = std::getenv("NEFON_INK2_MOE_SPLITK"); env && env[0]) {
             int v = std::atoi(env);
-            if (v >= 1 && v <= 8) return v;
+            if (v >= 1 && v <= 8) return {v, v};
         }
         int dev = 0;
         cudaDeviceProp prop{};
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            if (prop.integrated == 0 && prop.multiProcessorCount >= 40) {
+                // High-CU discrete GPUs (RX 7900 XTX 48 WGPs/96 CUs, RTX 4090/5090):
+                // H/16=144 divides evenly by 6 (24 kt/split), inter/16=64 divides evenly by 4 (16 kt/split).
+                return {6, 4};
+            }
             if (prop.integrated == 0 && prop.multiProcessorCount >= 32) {
-                return 2; // High-CU discrete GPUs (e.g. RX 7900 XTX 96 CUs / 48 WGPs, RTX 3090/4090/5090)
+                return {2, 2};
             }
         }
-        return 1; // UMA iGPUs (Strix Point / 780M) -> zero extra partial reduction
+        return {1, 1}; // UMA iGPUs (Strix Point / 780M) -> zero extra partial reduction
     }();
     return cached;
 }
@@ -2183,8 +2192,9 @@ void launch_moe_exl3_bf16(
 
     // Fast T=1 high-occupancy Split-K pipeline (pre-rotated x, 0-LDS 4-warp GEMV, fused SwiGLU+rot, fused W2 reduce)
     if (num_tokens == 1 && prefill_scratch != nullptr && prefill_scratch->out_f32 != nullptr) {
-        const int k_grid13 = std::min(get_ink2_exl3_m1_kgrid(), std::max(1, hidden_size >> 4));
-        const int k_grid2  = std::min(get_ink2_exl3_m1_kgrid(), std::max(1, inter_size >> 4));
+        const auto [kg13_def, kg2_def] = get_ink2_exl3_m1_kgrid();
+        const int k_grid13 = std::min(kg13_def, std::max(1, hidden_size >> 4));
+        const int k_grid2  = std::min(kg2_def,  std::max(1, inter_size >> 4));
         const size_t x_rot_bytes     = align_up(static_cast<size_t>(2 * top_k) * hidden_size * sizeof(half), 256);
         const size_t inter_rot_bytes = align_up(static_cast<size_t>(top_k) * inter_size * sizeof(half), 256);
         const size_t p13_bytes       = align_up(static_cast<size_t>(k_grid13) * (2 * top_k) * inter_size * sizeof(float), 256);
@@ -2196,7 +2206,7 @@ void launch_moe_exl3_bf16(
             half* inter_rot    = reinterpret_cast<half*>(base + x_rot_bytes);
             float* partials    = reinterpret_cast<float*>(base + x_rot_bytes + inter_rot_bytes);
 
-            moe_exl3_m1_prerot_x_kernel<<<dim3(hidden_size >> 7, 2 * top_k), 32, 0, stream>>>(
+            moe_exl3_m1_prerot_x_kernel<<<dim3(((hidden_size >> 7) + 3) / 4, 2 * top_k), 128, 0, stream>>>(
                 x, top_k_idx, experts.gate_suh, experts.up_suh, x_rot, hidden_size, top_k);
 
             dim3 g13(inter_size >> 6, k_grid13, 2 * top_k);
@@ -2211,7 +2221,7 @@ void launch_moe_exl3_bf16(
                     partials, hidden_size, inter_size, top_k, k_grid13);
             }
 
-            moe_exl3_m1_swiglu_rot_kernel<<<dim3(inter_size >> 7, top_k), 32, 0, stream>>>(
+            moe_exl3_m1_swiglu_rot_kernel<<<dim3(((inter_size >> 7) + 3) / 4, top_k), 128, 0, stream>>>(
                 partials, top_k_idx, experts.gate_svh, experts.up_svh, experts.down_suh,
                 inter_rot, inter_size, top_k, k_grid13,
                 gate_softcap, 1.0f / gate_softcap, up_softcap, 1.0f / up_softcap);
