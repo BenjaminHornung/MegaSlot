@@ -144,43 +144,37 @@ private:
     // Async DMA infrastructure + ping-pong pinned host bounce ring (2 x 16 slots = 32)
     static constexpr int WAVE_SLOTS   = 16;
     static constexpr int BOUNCE_SLOTS = 32;
+    static constexpr int DESC_RING    = 4;
     size_t max_packed_bytes_ = 0;
     uint8_t* h_bounce_ = nullptr; // BOUNCE_SLOTS * max_packed_bytes_ pinned host memory
     cudaStream_t stream_dma_     = nullptr;
     cudaEvent_t ev_route_done_     = nullptr;
     cudaEvent_t ev_dma_done_       = nullptr;
+    cudaEvent_t ev_compute_busy_   = nullptr;
     cudaEvent_t ev_bounce_done_[2] = {nullptr, nullptr};
-    cudaEvent_t ev_desc_h2d_[2]    = {nullptr, nullptr};
+    cudaEvent_t ev_desc_h2d_[DESC_RING] = {nullptr, nullptr, nullptr, nullptr};
 
     // Small pinned host + device transfer buffers for routing, M=1 pointers, and batched M>1 descriptors
-    int32_t* h_topk_ids_    = nullptr;
-    float*   h_topk_w_      = nullptr;
-    void**   h_ptr_buf_     = nullptr; // 6 * K pointers (hit + miss halves)
-    float*   h_w_buf_       = nullptr; // 2 * K weights
-    void**   d_ptr_buf_     = nullptr;
-    float*   d_w_buf_       = nullptr;
-    float*   d_inter_m1_    = nullptr; // [K, FF]
+    struct MoeM1Desc {
+        void* gate[16];
+        void* up[16];
+        void* down[16];
+        float w[16];
+    };
+    int32_t*   h_topk_ids_    = nullptr;
+    float*     h_topk_w_      = nullptr;
+    MoeM1Desc* h_m1_desc_     = nullptr; // [2] hit + miss halves (1 H2D copy per half!)
+    MoeM1Desc* d_m1_desc_     = nullptr; // [2]
+    float*     d_inter_m1_    = nullptr; // [K, FF]
     int32_t* h_all_tok_idx_ = nullptr; // [max_m_route * K] pinned
     float*   h_all_tok_w_   = nullptr; // [max_m_route * K] pinned
     int32_t* d_all_tok_idx_ = nullptr; // [max_m_route * K] device
     float*   d_all_tok_w_   = nullptr; // [max_m_route * K] device
 
-    // Ping-pong batched M>1 MoE descriptors (2 halves so CPU packing overlaps GPU compute!)
-    void**   h_pair_gate_[2]    = {nullptr, nullptr};
-    void**   h_pair_up_[2]      = {nullptr, nullptr};
-    int32_t* h_pair_tok_[2]     = {nullptr, nullptr};
-    void**   h_tok_down_[2]     = {nullptr, nullptr};
-    int32_t* h_tok_pair_idx_[2] = {nullptr, nullptr};
-    float*   h_tok_w_csr_[2]    = {nullptr, nullptr};
-    int32_t* h_tok_off_[2]      = {nullptr, nullptr};
-
-    void**   d_pair_gate_[2]    = {nullptr, nullptr};
-    void**   d_pair_up_[2]      = {nullptr, nullptr};
-    int32_t* d_pair_tok_[2]     = {nullptr, nullptr};
-    void**   d_tok_down_[2]     = {nullptr, nullptr};
-    int32_t* d_tok_pair_idx_[2] = {nullptr, nullptr};
-    float*   d_tok_w_csr_[2]    = {nullptr, nullptr};
-    int32_t* d_tok_off_[2]      = {nullptr, nullptr};
+    // 4-slot single-copy contiguous descriptor slabs for M>1 grouped MoE (1 H2D copy/batch, zero stalls!)
+    size_t   desc_slab_bytes_ = 0;
+    uint8_t* h_desc_slab_[DESC_RING] = {nullptr, nullptr, nullptr, nullptr};
+    uint8_t* d_desc_slab_[DESC_RING] = {nullptr, nullptr, nullptr, nullptr};
 };
 
 } // namespace qwen4exp

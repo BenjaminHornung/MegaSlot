@@ -58,34 +58,24 @@ void Qwen4ExpMoePool::release() {
 
     if (ev_route_done_)     { (void)cudaEventDestroy(ev_route_done_); ev_route_done_ = nullptr; }
     if (ev_dma_done_)       { (void)cudaEventDestroy(ev_dma_done_); ev_dma_done_ = nullptr; }
+    if (ev_compute_busy_)   { (void)cudaEventDestroy(ev_compute_busy_); ev_compute_busy_ = nullptr; }
     for (int i = 0; i < 2; ++i) {
         if (ev_bounce_done_[i]) { (void)cudaEventDestroy(ev_bounce_done_[i]); ev_bounce_done_[i] = nullptr; }
-        if (ev_desc_h2d_[i])    { (void)cudaEventDestroy(ev_desc_h2d_[i]); ev_desc_h2d_[i] = nullptr; }
-        if (h_pair_gate_[i])    { (void)cudaFreeHost(h_pair_gate_[i]); h_pair_gate_[i] = nullptr; }
-        if (h_pair_up_[i])      { (void)cudaFreeHost(h_pair_up_[i]); h_pair_up_[i] = nullptr; }
-        if (h_pair_tok_[i])     { (void)cudaFreeHost(h_pair_tok_[i]); h_pair_tok_[i] = nullptr; }
-        if (h_tok_down_[i])     { (void)cudaFreeHost(h_tok_down_[i]); h_tok_down_[i] = nullptr; }
-        if (h_tok_pair_idx_[i]) { (void)cudaFreeHost(h_tok_pair_idx_[i]); h_tok_pair_idx_[i] = nullptr; }
-        if (h_tok_w_csr_[i])    { (void)cudaFreeHost(h_tok_w_csr_[i]); h_tok_w_csr_[i] = nullptr; }
-        if (h_tok_off_[i])      { (void)cudaFreeHost(h_tok_off_[i]); h_tok_off_[i] = nullptr; }
-        if (d_pair_gate_[i])    { (void)cudaFree(d_pair_gate_[i]); d_pair_gate_[i] = nullptr; }
-        if (d_pair_up_[i])      { (void)cudaFree(d_pair_up_[i]); d_pair_up_[i] = nullptr; }
-        if (d_pair_tok_[i])     { (void)cudaFree(d_pair_tok_[i]); d_pair_tok_[i] = nullptr; }
-        if (d_tok_down_[i])     { (void)cudaFree(d_tok_down_[i]); d_tok_down_[i] = nullptr; }
-        if (d_tok_pair_idx_[i]) { (void)cudaFree(d_tok_pair_idx_[i]); d_tok_pair_idx_[i] = nullptr; }
-        if (d_tok_w_csr_[i])    { (void)cudaFree(d_tok_w_csr_[i]); d_tok_w_csr_[i] = nullptr; }
-        if (d_tok_off_[i])      { (void)cudaFree(d_tok_off_[i]); d_tok_off_[i] = nullptr; }
     }
+    for (int i = 0; i < DESC_RING; ++i) {
+        if (ev_desc_h2d_[i]) { (void)cudaEventDestroy(ev_desc_h2d_[i]); ev_desc_h2d_[i] = nullptr; }
+        if (h_desc_slab_[i]) { (void)cudaFreeHost(h_desc_slab_[i]); h_desc_slab_[i] = nullptr; }
+        if (d_desc_slab_[i]) { (void)cudaFree(d_desc_slab_[i]); d_desc_slab_[i] = nullptr; }
+    }
+    desc_slab_bytes_ = 0;
     if (stream_dma_)        { (void)cudaStreamDestroy(stream_dma_); stream_dma_ = nullptr; }
     if (h_bounce_)          { (void)cudaFreeHost(h_bounce_); h_bounce_ = nullptr; }
     if (h_topk_ids_)        { (void)cudaFreeHost(h_topk_ids_); h_topk_ids_ = nullptr; }
     if (h_topk_w_)          { (void)cudaFreeHost(h_topk_w_); h_topk_w_ = nullptr; }
-    if (h_ptr_buf_)         { (void)cudaFreeHost(h_ptr_buf_); h_ptr_buf_ = nullptr; }
-    if (h_w_buf_)           { (void)cudaFreeHost(h_w_buf_); h_w_buf_ = nullptr; }
+    if (h_m1_desc_)         { (void)cudaFreeHost(h_m1_desc_); h_m1_desc_ = nullptr; }
     if (h_all_tok_idx_)     { (void)cudaFreeHost(h_all_tok_idx_); h_all_tok_idx_ = nullptr; }
     if (h_all_tok_w_)       { (void)cudaFreeHost(h_all_tok_w_); h_all_tok_w_ = nullptr; }
-    if (d_ptr_buf_)         { (void)cudaFree(d_ptr_buf_); d_ptr_buf_ = nullptr; }
-    if (d_w_buf_)           { (void)cudaFree(d_w_buf_); d_w_buf_ = nullptr; }
+    if (d_m1_desc_)         { (void)cudaFree(d_m1_desc_); d_m1_desc_ = nullptr; }
     if (d_inter_m1_)        { (void)cudaFree(d_inter_m1_); d_inter_m1_ = nullptr; }
     if (d_all_tok_idx_)     { (void)cudaFree(d_all_tok_idx_); d_all_tok_idx_ = nullptr; }
     if (d_all_tok_w_)       { (void)cudaFree(d_all_tok_w_); d_all_tok_w_ = nullptr; }
@@ -171,42 +161,29 @@ void Qwen4ExpMoePool::init(
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_dma_, cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_done_, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_dma_done_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_compute_busy_, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_bounce_done_[0], cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_bounce_done_[1], cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaHostAlloc(&h_bounce_, size_t(BOUNCE_SLOTS) * max_packed_bytes_, cudaHostAllocDefault));
 
-    const int max_m_route = 1024;
+    const int max_m_route = 2048;
     const size_t max_pairs = size_t(max_m_route) * size_t(cfg.top_k);
     HF_CUDA_CHECK(cudaHostAlloc(&h_topk_ids_,    max_pairs * sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_topk_w_,      max_pairs * sizeof(float),   cudaHostAllocDefault));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_ptr_buf_,     6 * size_t(cfg.top_k) * sizeof(void*), cudaHostAllocDefault));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_w_buf_,       2 * size_t(cfg.top_k) * sizeof(float), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_m1_desc_,     2 * sizeof(MoeM1Desc),       cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_all_tok_idx_, max_pairs * sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_all_tok_w_,   max_pairs * sizeof(float),   cudaHostAllocDefault));
 
-    HF_CUDA_CHECK(cudaMalloc(&d_ptr_buf_,     6 * size_t(cfg.top_k) * sizeof(void*)));
-    HF_CUDA_CHECK(cudaMalloc(&d_w_buf_,       2 * size_t(cfg.top_k) * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_m1_desc_,     2 * sizeof(MoeM1Desc)));
     HF_CUDA_CHECK(cudaMalloc(&d_inter_m1_,    size_t(cfg.top_k) * size_t(FF) * sizeof(float)));
     HF_CUDA_CHECK(cudaMalloc(&d_all_tok_idx_, max_pairs * sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_all_tok_w_,   max_pairs * sizeof(float)));
 
-    for (int i = 0; i < 2; ++i) {
+    desc_slab_bytes_ = align_up(max_pairs * (3 * sizeof(void*) + 3 * sizeof(int32_t) + sizeof(float)) + 256, 256);
+    for (int i = 0; i < DESC_RING; ++i) {
         HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_desc_h2d_[i], cudaEventDisableTiming));
-        HF_CUDA_CHECK(cudaHostAlloc(&h_pair_gate_[i],    max_pairs * sizeof(void*),   cudaHostAllocDefault));
-        HF_CUDA_CHECK(cudaHostAlloc(&h_pair_up_[i],      max_pairs * sizeof(void*),   cudaHostAllocDefault));
-        HF_CUDA_CHECK(cudaHostAlloc(&h_pair_tok_[i],     max_pairs * sizeof(int32_t), cudaHostAllocDefault));
-        HF_CUDA_CHECK(cudaHostAlloc(&h_tok_down_[i],     max_pairs * sizeof(void*),   cudaHostAllocDefault));
-        HF_CUDA_CHECK(cudaHostAlloc(&h_tok_pair_idx_[i], max_pairs * sizeof(int32_t), cudaHostAllocDefault));
-        HF_CUDA_CHECK(cudaHostAlloc(&h_tok_w_csr_[i],    max_pairs * sizeof(float),   cudaHostAllocDefault));
-        HF_CUDA_CHECK(cudaHostAlloc(&h_tok_off_[i],      size_t(max_m_route + 1) * sizeof(int32_t), cudaHostAllocDefault));
-
-        HF_CUDA_CHECK(cudaMalloc(&d_pair_gate_[i],    max_pairs * sizeof(void*)));
-        HF_CUDA_CHECK(cudaMalloc(&d_pair_up_[i],      max_pairs * sizeof(void*)));
-        HF_CUDA_CHECK(cudaMalloc(&d_pair_tok_[i],     max_pairs * sizeof(int32_t)));
-        HF_CUDA_CHECK(cudaMalloc(&d_tok_down_[i],     max_pairs * sizeof(void*)));
-        HF_CUDA_CHECK(cudaMalloc(&d_tok_pair_idx_[i], max_pairs * sizeof(int32_t)));
-        HF_CUDA_CHECK(cudaMalloc(&d_tok_w_csr_[i],    max_pairs * sizeof(float)));
-        HF_CUDA_CHECK(cudaMalloc(&d_tok_off_[i],      size_t(max_m_route + 1) * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaHostAlloc(&h_desc_slab_[i], desc_slab_bytes_, cudaHostAllocDefault));
+        HF_CUDA_CHECK(cudaMalloc(&d_desc_slab_[i], desc_slab_bytes_));
     }
 
     // 3. Zero-Duplication Tier-1 Host RAM via OS Page Cache + Optional Async Background MADV_WILLNEED
@@ -338,13 +315,7 @@ void Qwen4ExpMoePool::promote_wave_async(
     stats_.ram_bytes = std::max(ram_prefetched_bytes_.load(std::memory_order_relaxed),
                                 size_t(stats_.ram_experts) * max_packed_bytes_);
 
-    // Drain compute_stream ONCE if any chosen victim was used in-flight in this multi-M call
-    if (need_sync && in_flight_since_clock && compute_stream) {
-        HF_CUDA_CHECK(cudaStreamSynchronize(compute_stream));
-        *in_flight_since_clock = step_clock_ + 1;
-    }
-
-    // 2. Parallel OpenMP host staging into disjoint pinned bounce slots (2.4x RAM + parallel NVMe!)
+    // 2. Parallel OpenMP host staging into disjoint pinned bounce slots (overlaps 100% with compute_stream!)
     struct CopyCtx {
         const LayerDesc* ld;
         const int* ids;
@@ -360,9 +331,17 @@ void Qwen4ExpMoePool::promote_wave_async(
         std::memcpy(bounce + c.ld->off_up,   c.ld->mmap_up   + size_t(e) * c.ld->up_bytes,   c.ld->up_bytes);
         std::memcpy(bounce + c.ld->off_down, c.ld->mmap_down + size_t(e) * c.ld->down_bytes, c.ld->down_bytes);
     };
-    parallel_for_host(count, (count >= 2) ? std::min(count, 8) : 1, copy_one, &cctx);
+    parallel_for_host(count, (count >= 2) ? std::min(count, 12) : 1, copy_one, &cctx);
 
-    // 3. Enqueue async PCIe H2D transfers on stream_dma_
+    // 3. Non-blocking GPU-side wait if any victim slot was read in-flight by compute_stream
+    //    (stream_dma_ waits on GPU event instead of stalling the CPU with cudaStreamSynchronize!)
+    if (need_sync && in_flight_since_clock && compute_stream) {
+        HF_CUDA_CHECK(cudaEventRecord(ev_compute_busy_, compute_stream));
+        HF_CUDA_CHECK(cudaStreamWaitEvent(stream_dma_, ev_compute_busy_, 0));
+        *in_flight_since_clock = step_clock_ + 1;
+    }
+
+    // 4. Enqueue async PCIe H2D transfers on stream_dma_
     for (int j = 0; j < count; ++j) {
         uint8_t* bounce = h_bounce_ + size_t((bounce_base + j) % BOUNCE_SLOTS) * max_packed_bytes_;
         uint8_t* dst_vram = ld.vram_base + size_t(out_slots[j]) * ld.packed_bytes;
@@ -443,24 +422,23 @@ void Qwen4ExpMoePool::finish_layer(
         // 1. Launch VRAM-hit experts FIRST on compute_stream (queued right behind Shared Expert!)
         bool y_initialized = add_to_y;
         if (hit_k > 0) {
+            MoeM1Desc& hd = h_m1_desc_[0];
             for (int i = 0; i < hit_k; ++i) {
                 uint8_t* base = ld.vram_base + size_t(hit_slots[i]) * ld.packed_bytes;
-                h_ptr_buf_[0 * K + i] = base + ld.off_gate;
-                h_ptr_buf_[1 * K + i] = base + ld.off_up;
-                h_ptr_buf_[2 * K + i] = base + ld.off_down;
-                h_w_buf_[i] = hit_w[i];
+                hd.gate[i] = base + ld.off_gate;
+                hd.up[i]   = base + ld.off_up;
+                hd.down[i] = base + ld.off_down;
+                hd.w[i]    = hit_w[i];
             }
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr_buf_, h_ptr_buf_, 3 * size_t(K) * sizeof(void*),
-                                          cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_w_buf_, h_w_buf_, size_t(hit_k) * sizeof(float),
+            HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[0], &hd, sizeof(MoeM1Desc),
                                           cudaMemcpyHostToDevice, compute_stream));
             ggml_q::launch_ggml_moe_gate_up_silu_m1(
                 ld.gate_type, ld.up_type,
-                d_ptr_buf_ + 0 * K, d_ptr_buf_ + 1 * K,
+                d_m1_desc_[0].gate, d_m1_desc_[0].up,
                 d_x_f32, d_inter_m1_, hit_k, H, FF, compute_stream);
             ggml_q::launch_ggml_moe_down_accum_m1(
                 ld.down_type,
-                d_ptr_buf_ + 2 * K, d_w_buf_,
+                d_m1_desc_[0].down, d_m1_desc_[0].w,
                 d_inter_m1_, d_y_out_f32, hit_k, H, FF, y_initialized, compute_stream);
             y_initialized = true;
         }
@@ -481,28 +459,23 @@ void Qwen4ExpMoePool::finish_layer(
             HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, stream_dma_));
             HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
 
-            void** hm = h_ptr_buf_ + 3 * size_t(K);
-            void** dm = d_ptr_buf_ + 3 * size_t(K);
-            float* hwm = h_w_buf_ + size_t(K);
-            float* dwm = d_w_buf_ + size_t(K);
+            MoeM1Desc& hm = h_m1_desc_[1];
             for (int i = 0; i < miss_k; ++i) {
                 uint8_t* base = ld.vram_base + size_t(miss_slots[i]) * ld.packed_bytes;
-                hm[0 * K + i] = base + ld.off_gate;
-                hm[1 * K + i] = base + ld.off_up;
-                hm[2 * K + i] = base + ld.off_down;
-                hwm[i] = miss_w[i];
+                hm.gate[i] = base + ld.off_gate;
+                hm.up[i]   = base + ld.off_up;
+                hm.down[i] = base + ld.off_down;
+                hm.w[i]    = miss_w[i];
             }
-            HF_CUDA_CHECK(cudaMemcpyAsync(dm, hm, 3 * size_t(K) * sizeof(void*),
-                                          cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(dwm, hwm, size_t(miss_k) * sizeof(float),
+            HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[1], &hm, sizeof(MoeM1Desc),
                                           cudaMemcpyHostToDevice, compute_stream));
             ggml_q::launch_ggml_moe_gate_up_silu_m1(
                 ld.gate_type, ld.up_type,
-                dm + 0 * K, dm + 1 * K,
+                d_m1_desc_[1].gate, d_m1_desc_[1].up,
                 d_x_f32, d_inter_m1_, miss_k, H, FF, compute_stream);
             ggml_q::launch_ggml_moe_down_accum_m1(
                 ld.down_type,
-                dm + 2 * K, dwm,
+                d_m1_desc_[1].down, d_m1_desc_[1].w,
                 d_inter_m1_, d_y_out_f32, miss_k, H, FF, y_initialized, compute_stream);
         }
         return;
@@ -542,8 +515,8 @@ void Qwen4ExpMoePool::finish_layer(
         }
     }
 
-    // ONE single pinned async H2D copy for ALL active experts in this layer!
-    if (total_pairs > 0) {
+    // Upload all-token index/weight tables ONLY when M >= 48 (required only by cnt >= 48 GEMM fallback!)
+    if (total_pairs > 0 && M >= 48) {
         HF_CUDA_CHECK(cudaMemcpyAsync(d_all_tok_idx_, h_all_tok_idx_, size_t(total_pairs) * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, compute_stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_all_tok_w_,   h_all_tok_w_,   size_t(total_pairs) * sizeof(float),
@@ -559,88 +532,98 @@ void Qwen4ExpMoePool::finish_layer(
         else                           misses.push_back(e);
     }
 
-    // Batched M>1 execution: runs all cnt < 32 experts in 2 total GPU launches (zero 10 MB dequant,
-    // 30x fewer kernel launches!) and routes rare huge cnt >= 32 experts to BF16 Tensor Core GEMM.
+    // Expert-Grouped TILE_T=8 M>1 execution: packs all 7 descriptor arrays into ONE contiguous
+    // slab per ring slot (1 cudaMemcpyAsync instead of 7, 4-slot ring avoids pipeline stalls!).
     auto run_expert_batch = [&](const int* exp_ids, const int* exp_slots, int n_exps) {
         if (n_exps <= 0) return;
-        const int dh = int(desc_batch_idx_ & 1ULL);
-        if (desc_batch_idx_ >= 2) {
+        const int dh = int(desc_batch_idx_ & (DESC_RING - 1));
+        if (desc_batch_idx_ >= uint64_t(DESC_RING)) {
             HF_CUDA_CHECK(cudaEventSynchronize(ev_desc_h2d_[dh]));
         }
 
-        int tok_cnts[1024] = {};
+        // First count tiles & pairs to pack tightly into 1 contiguous slab!
+        int num_tiles = 0;
         int num_pairs = 0;
         std::vector<std::pair<int, int>> gemm_exps;
-
         for (int bi = 0; bi < n_exps; ++bi) {
             const int e = exp_ids[bi];
             const int cnt = counts[e];
             if (cnt <= 0) continue;
-            if (cnt >= 32) {
+            if (cnt >= 48) {
                 gemm_exps.emplace_back(e, exp_slots[bi]);
                 continue;
             }
-            const int off = offsets[e];
-            uint8_t* base = ld.vram_base + size_t(exp_slots[bi]) * ld.packed_bytes;
-            void* g_ptr = base + ld.off_gate;
-            void* u_ptr = base + ld.off_up;
-            for (int j = 0; j < cnt; ++j) {
-                const int m = h_all_tok_idx_[off + j];
-                h_pair_gate_[dh][num_pairs] = g_ptr;
-                h_pair_up_[dh][num_pairs]   = u_ptr;
-                h_pair_tok_[dh][num_pairs]  = m;
-                ++tok_cnts[m];
-                ++num_pairs;
-            }
+            num_tiles += (cnt + 7) / 8;
+            num_pairs += cnt;
         }
 
-        if (num_pairs > 0) {
-            int tok_cur[1024];
-            int csr_tot = 0;
-            for (int m = 0; m < M; ++m) {
-                h_tok_off_[dh][m] = csr_tot;
-                tok_cur[m] = csr_tot;
-                csr_tot += tok_cnts[m];
-            }
-            h_tok_off_[dh][M] = csr_tot;
+        if (num_tiles > 0) {
+            const size_t off_g   = 0;
+            const size_t off_u   = align_up(off_g   + size_t(num_tiles) * sizeof(void*),   16);
+            const size_t off_d   = align_up(off_u   + size_t(num_tiles) * sizeof(void*),   16);
+            const size_t off_po  = align_up(off_d   + size_t(num_tiles) * sizeof(void*),   16);
+            const size_t off_cnt = align_up(off_po  + size_t(num_tiles) * sizeof(int32_t), 16);
+            const size_t off_tok = align_up(off_cnt + size_t(num_tiles) * sizeof(int32_t), 16);
+            const size_t off_w   = align_up(off_tok + size_t(num_pairs) * sizeof(int32_t), 16);
+            const size_t tot_b   = align_up(off_w   + size_t(num_pairs) * sizeof(float),   16);
 
-            int pidx = 0;
+            uint8_t* hb = h_desc_slab_[dh];
+            void**   h_g   = reinterpret_cast<void**>(hb + off_g);
+            void**   h_u   = reinterpret_cast<void**>(hb + off_u);
+            void**   h_d   = reinterpret_cast<void**>(hb + off_d);
+            int32_t* h_po  = reinterpret_cast<int32_t*>(hb + off_po);
+            int32_t* h_cnt = reinterpret_cast<int32_t*>(hb + off_cnt);
+            int32_t* h_tok = reinterpret_cast<int32_t*>(hb + off_tok);
+            float*   h_w   = reinterpret_cast<float*>(hb + off_w);
+
+            int ti = 0, pi = 0;
             for (int bi = 0; bi < n_exps; ++bi) {
                 const int e = exp_ids[bi];
                 const int cnt = counts[e];
-                if (cnt <= 0 || cnt >= 32) continue;
+                if (cnt <= 0 || cnt >= 48) continue;
                 const int off = offsets[e];
                 uint8_t* base = ld.vram_base + size_t(exp_slots[bi]) * ld.packed_bytes;
+                void* g_ptr = base + ld.off_gate;
+                void* u_ptr = base + ld.off_up;
                 void* d_ptr = base + ld.off_down;
-                for (int j = 0; j < cnt; ++j) {
-                    const int m = h_all_tok_idx_[off + j];
-                    const int dst = tok_cur[m]++;
-                    h_tok_down_[dh][dst]     = d_ptr;
-                    h_tok_pair_idx_[dh][dst] = pidx;
-                    h_tok_w_csr_[dh][dst]    = h_all_tok_w_[off + j];
-                    ++pidx;
+                for (int t0 = 0; t0 < cnt; t0 += 8) {
+                    const int tc = std::min(8, cnt - t0);
+                    h_g[ti]   = g_ptr;
+                    h_u[ti]   = u_ptr;
+                    h_d[ti]   = d_ptr;
+                    h_po[ti]  = pi;
+                    h_cnt[ti] = tc;
+                    ++ti;
+                    for (int j = 0; j < tc; ++j) {
+                        h_tok[pi] = h_all_tok_idx_[off + t0 + j];
+                        h_w[pi]   = h_all_tok_w_[off + t0 + j];
+                        ++pi;
+                    }
                 }
             }
 
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_pair_gate_[dh],    h_pair_gate_[dh],    size_t(num_pairs) * sizeof(void*),   cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_pair_up_[dh],      h_pair_up_[dh],      size_t(num_pairs) * sizeof(void*),   cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_pair_tok_[dh],     h_pair_tok_[dh],     size_t(num_pairs) * sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_down_[dh],     h_tok_down_[dh],     size_t(num_pairs) * sizeof(void*),   cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_pair_idx_[dh], h_tok_pair_idx_[dh], size_t(num_pairs) * sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_w_csr_[dh],    h_tok_w_csr_[dh],    size_t(num_pairs) * sizeof(float),   cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_off_[dh],      h_tok_off_[dh],      size_t(M + 1) * sizeof(int32_t),     cudaMemcpyHostToDevice, compute_stream));
+            uint8_t* db = d_desc_slab_[dh];
+            HF_CUDA_CHECK(cudaMemcpyAsync(db, hb, tot_b, cudaMemcpyHostToDevice, compute_stream));
             HF_CUDA_CHECK(cudaEventRecord(ev_desc_h2d_[dh], compute_stream));
             ++desc_batch_idx_;
 
+            void* const*   d_g   = reinterpret_cast<void* const*>(db + off_g);
+            void* const*   d_u   = reinterpret_cast<void* const*>(db + off_u);
+            void* const*   d_d   = reinterpret_cast<void* const*>(db + off_d);
+            const int32_t* d_po  = reinterpret_cast<const int32_t*>(db + off_po);
+            const int32_t* d_cnt = reinterpret_cast<const int32_t*>(db + off_cnt);
+            const int32_t* d_tok = reinterpret_cast<const int32_t*>(db + off_tok);
+            const float*   d_w   = reinterpret_cast<const float*>(db + off_w);
+
             float* inter_batch = reinterpret_cast<float*>(d_scratch_bf16);
-            ggml_q::launch_ggml_moe_batched_gate_up_silu(
+            ggml_q::launch_ggml_moe_grouped_gate_up_silu(
                 ld.gate_type, ld.up_type,
-                d_pair_gate_[dh], d_pair_up_[dh], d_pair_tok_[dh],
-                d_x_f32, inter_batch, num_pairs, H, FF, compute_stream);
-            ggml_q::launch_ggml_moe_batched_down_accum(
+                d_g, d_u, d_po, d_cnt, d_tok,
+                d_x_f32, inter_batch, num_tiles, H, FF, compute_stream);
+            ggml_q::launch_ggml_moe_grouped_down_accum(
                 ld.down_type,
-                d_tok_down_[dh], d_tok_pair_idx_[dh], d_tok_w_csr_[dh], d_tok_off_[dh],
-                inter_batch, d_y_out_f32, M, H, FF, compute_stream);
+                d_d, d_po, d_cnt, d_tok, d_w,
+                inter_batch, d_y_out_f32, num_tiles, H, FF, compute_stream);
         }
 
         for (const auto& [e, slot] : gemm_exps) {
