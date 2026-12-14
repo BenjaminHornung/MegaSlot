@@ -3234,8 +3234,9 @@ void moe_gate_up_verify_routed_4bit_kernel(
     const size_t up_off_hip = static_cast<size_t>(is_up) * max_slots;
     if (C == 1) {
         float d0 = 0.0f, d2 = 0.0f;
+        uint32_t p_lo = __ldg(tp_lane);
         for (int i = 0; i < KT_PER; ++i) {
-            uint32_t p_lo = __ldg(tp_lane);
+            const uint32_t p_next = (i + 1 < KT_PER) ? __ldg(tp_lane + kt_stride) : 0u;
             uint32_t a0, a1, a2, a3;
             dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3);
             const uint32_t b0 = __ldg(x_ptr0);
@@ -3244,6 +3245,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
             d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
             tp_lane += kt_stride;
             x_ptr0  += 8;
+            p_lo     = p_next;
         }
         d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
         d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
@@ -3252,6 +3254,40 @@ void moe_gate_up_verify_routed_4bit_kernel(
             float* dst = partials_routed + ((up_off_hip + item.slot_idx[0]) * K_GRID + ks) * N;
             dst[n_lo]     = d0;
             dst[n_lo + 8] = d2;
+        }
+        return;
+    }
+    if (C == 2) {
+        const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(
+            xrot_routed + (up_off_hip + item.slot_idx[0]) * K + (k_start << 4) + k_off0);
+        const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(
+            xrot_routed + (up_off_hip + item.slot_idx[1]) * K + (k_start << 4) + k_off0);
+        float d0_0 = 0.0f, d2_0 = 0.0f, d0_1 = 0.0f, d2_1 = 0.0f;
+        uint32_t p_lo = __ldg(tp_lane);
+        for (int i = 0; i < KT_PER; ++i) {
+            const uint32_t p_next = (i + 1 < KT_PER) ? __ldg(tp_lane + kt_stride) : 0u;
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3);
+            const uint32_t b00 = __ldg(xp0), b01 = __ldg(xp0 + 4);
+            const uint32_t b10 = __ldg(xp1), b11 = __ldg(xp1 + 4);
+            d0_0 = dot2_f16_acc(a0, b00, dot2_f16_acc(a2, b01, d0_0));
+            d2_0 = dot2_f16_acc(a1, b00, dot2_f16_acc(a3, b01, d2_0));
+            d0_1 = dot2_f16_acc(a0, b10, dot2_f16_acc(a2, b11, d0_1));
+            d2_1 = dot2_f16_acc(a1, b10, dot2_f16_acc(a3, b11, d2_1));
+            tp_lane += kt_stride;
+            xp0 += 8; xp1 += 8;
+            p_lo = p_next;
+        }
+        d0_0 += __shfl_xor(d0_0, 1, 32); d0_0 += __shfl_xor(d0_0, 2, 32);
+        d2_0 += __shfl_xor(d2_0, 1, 32); d2_0 += __shfl_xor(d2_0, 2, 32);
+        d0_1 += __shfl_xor(d0_1, 1, 32); d0_1 += __shfl_xor(d0_1, 2, 32);
+        d2_1 += __shfl_xor(d2_1, 1, 32); d2_1 += __shfl_xor(d2_1, 2, 32);
+        if (tid_in_g == 0) {
+            const int n_lo = n_tile * 16 + group_id;
+            float* dst0 = partials_routed + ((up_off_hip + item.slot_idx[0]) * K_GRID + ks) * N;
+            float* dst1 = partials_routed + ((up_off_hip + item.slot_idx[1]) * K_GRID + ks) * N;
+            dst0[n_lo] = d0_0; dst0[n_lo + 8] = d2_0;
+            dst1[n_lo] = d0_1; dst1[n_lo + 8] = d2_1;
         }
         return;
     }
@@ -3430,8 +3466,9 @@ void moe_down_verify_routed_4bit_splitk_kernel(
 #if defined(__HIP_PLATFORM_AMD__)
     if (C == 1) {
         float d0 = 0.0f, d2 = 0.0f;
+        uint32_t cur_w = __ldg(tp_lane);
         for (int i = 0; i < KT_PER; ++i) {
-            uint32_t cur_w = __ldg(tp_lane);
+            const uint32_t next_w = (i + 1 < KT_PER) ? __ldg(tp_lane + kt_stride) : 0u;
             uint32_t a0, a1, a2, a3;
             dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3);
             const uint32_t b0 = __ldg(x_ptr0);
@@ -3440,6 +3477,7 @@ void moe_down_verify_routed_4bit_splitk_kernel(
             d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
             tp_lane += kt_stride;
             x_ptr0  += 8;
+            cur_w    = next_w;
         }
         d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
         d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
@@ -3448,6 +3486,40 @@ void moe_down_verify_routed_4bit_splitk_kernel(
             float* dst = down_partials + (static_cast<size_t>(item.slot_idx[0]) * K_GRID + ks) * N;
             dst[n_lo]     = d0;
             dst[n_lo + 8] = d2;
+        }
+        return;
+    }
+    if (C == 2) {
+        const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(
+            interm_routed + static_cast<size_t>(item.slot_idx[0]) * K + (k_start << 4) + k_off0);
+        const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(
+            interm_routed + static_cast<size_t>(item.slot_idx[1]) * K + (k_start << 4) + k_off0);
+        float d0_0 = 0.0f, d2_0 = 0.0f, d0_1 = 0.0f, d2_1 = 0.0f;
+        uint32_t cur_w = __ldg(tp_lane);
+        for (int i = 0; i < KT_PER; ++i) {
+            const uint32_t next_w = (i + 1 < KT_PER) ? __ldg(tp_lane + kt_stride) : 0u;
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3);
+            const uint32_t b00 = __ldg(xp0), b01 = __ldg(xp0 + 4);
+            const uint32_t b10 = __ldg(xp1), b11 = __ldg(xp1 + 4);
+            d0_0 = dot2_f16_acc(a0, b00, dot2_f16_acc(a2, b01, d0_0));
+            d2_0 = dot2_f16_acc(a1, b00, dot2_f16_acc(a3, b01, d2_0));
+            d0_1 = dot2_f16_acc(a0, b10, dot2_f16_acc(a2, b11, d0_1));
+            d2_1 = dot2_f16_acc(a1, b10, dot2_f16_acc(a3, b11, d2_1));
+            tp_lane += kt_stride;
+            xp0 += 8; xp1 += 8;
+            cur_w = next_w;
+        }
+        d0_0 += __shfl_xor(d0_0, 1, 32); d0_0 += __shfl_xor(d0_0, 2, 32);
+        d2_0 += __shfl_xor(d2_0, 1, 32); d2_0 += __shfl_xor(d2_0, 2, 32);
+        d0_1 += __shfl_xor(d0_1, 1, 32); d0_1 += __shfl_xor(d0_1, 2, 32);
+        d2_1 += __shfl_xor(d2_1, 1, 32); d2_1 += __shfl_xor(d2_1, 2, 32);
+        if (tid_in_g == 0) {
+            const int n_lo = n_tile * 16 + group_id;
+            float* dst0 = down_partials + (static_cast<size_t>(item.slot_idx[0]) * K_GRID + ks) * N;
+            float* dst1 = down_partials + (static_cast<size_t>(item.slot_idx[1]) * K_GRID + ks) * N;
+            dst0[n_lo] = d0_0; dst0[n_lo + 8] = d2_0;
+            dst1[n_lo] = d0_1; dst1[n_lo + 8] = d2_1;
         }
         return;
     }
