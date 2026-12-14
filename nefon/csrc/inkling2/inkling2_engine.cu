@@ -828,25 +828,34 @@ void Inkling2Engine::run_layer(
             k_in = d_norm_q_;
             v_in = d_norm_q_;
         } else {
-            const float* attn_h = d_hidden;
-            if (lw.attn_res_query != nullptr) {
-                launch_block_attn_res_bf16_to_f32(
-                    d_block_states, d_hidden, lw.attn_res_query, d_attn_in_,
-                    num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
-                attn_h = d_attn_in_;
-            }
             if (can_batched_mg_m1) {
-                launch_message_gate_qkv_m1_norm(
-                    attn_h, attn_h, attn_h,
+                launch_bar_message_gate_qkv_m1_norm(
+                    d_block_states, d_hidden, lw.attn_res_query, num_blocks, 1, d_attn_in_,
                     d_messages + 0 * th, d_messages + 1 * th, d_messages + 2 * th,
                     lw.ctrl_q.down_weight, lw.ctrl_k.down_weight, lw.ctrl_v.down_weight,
                     lw.ctrl_q.forget_weight, lw.ctrl_k.forget_weight, lw.ctrl_v.forget_weight,
                     lw.ctrl_q.gain_weight, lw.ctrl_k.gain_weight, lw.ctrl_v.gain_weight,
+                    lw.ctrl_q.down_i8.w, lw.ctrl_q.down_i8.scale,
+                    lw.ctrl_k.down_i8.w, lw.ctrl_k.down_i8.scale,
+                    lw.ctrl_v.down_i8.w, lw.ctrl_v.down_i8.scale,
+                    lw.ctrl_q.forget_i8.w, lw.ctrl_q.forget_i8.scale,
+                    lw.ctrl_k.forget_i8.w, lw.ctrl_k.forget_i8.scale,
+                    lw.ctrl_v.forget_i8.w, lw.ctrl_v.forget_i8.scale,
+                    lw.ctrl_q.gain_i8.w, lw.ctrl_q.gain_i8.scale,
+                    lw.ctrl_k.gain_i8.w, lw.ctrl_k.gain_i8.scale,
+                    lw.ctrl_v.gain_i8.w, lw.ctrl_v.gain_i8.scale,
                     lw.attn_norm, lw.attn_norm, lw.attn_norm,
                     d_mg_concat_, d_mg_z_, d_mg_sq_,
                     d_norm_q_, d_norm_k_, d_norm_v_,
                     H, cfg.gate_rank, cfg.rms_norm_eps, stream_);
             } else {
+                const float* attn_h = d_hidden;
+                if (lw.attn_res_query != nullptr) {
+                    launch_block_attn_res_bf16_to_f32(
+                        d_block_states, d_hidden, lw.attn_res_query, d_attn_in_,
+                        num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
+                    attn_h = d_attn_in_;
+                }
                 apply_message_gate_norm(lw.ctrl_q, attn_h, d_messages + 0 * th, lw.attn_norm, d_norm_q_, num_tokens, false);
                 apply_message_gate_norm(lw.ctrl_k, attn_h, d_messages + 1 * th, lw.attn_norm, d_norm_k_, num_tokens, true);
                 apply_message_gate_norm(lw.ctrl_v, attn_h, d_messages + 2 * th, lw.attn_norm, d_norm_v_, num_tokens, true);
@@ -860,6 +869,26 @@ void Inkling2Engine::run_layer(
                 lw.q_input_norm, lw.k_input_norm, lw.v_input_norm,
                 d_norm_q_, d_norm_k_, d_norm_v_,
                 num_blocks, num_tokens, H, 3, cfg.rms_norm_eps, stream_);
+        } else if (d_messages != nullptr && can_batched_mg_m1) {
+            launch_bar_message_gate_qkv_m1_norm(
+                d_block_states, d_hidden, lw.attn_res_query, num_blocks, 3, d_attn_in_,
+                d_messages + 0 * th, d_messages + 1 * th, d_messages + 2 * th,
+                lw.ctrl_q.down_weight, lw.ctrl_k.down_weight, lw.ctrl_v.down_weight,
+                lw.ctrl_q.forget_weight, lw.ctrl_k.forget_weight, lw.ctrl_v.forget_weight,
+                lw.ctrl_q.gain_weight, lw.ctrl_k.gain_weight, lw.ctrl_v.gain_weight,
+                lw.ctrl_q.down_i8.w, lw.ctrl_q.down_i8.scale,
+                lw.ctrl_k.down_i8.w, lw.ctrl_k.down_i8.scale,
+                lw.ctrl_v.down_i8.w, lw.ctrl_v.down_i8.scale,
+                lw.ctrl_q.forget_i8.w, lw.ctrl_q.forget_i8.scale,
+                lw.ctrl_k.forget_i8.w, lw.ctrl_k.forget_i8.scale,
+                lw.ctrl_v.forget_i8.w, lw.ctrl_v.forget_i8.scale,
+                lw.ctrl_q.gain_i8.w, lw.ctrl_q.gain_i8.scale,
+                lw.ctrl_k.gain_i8.w, lw.ctrl_k.gain_i8.scale,
+                lw.ctrl_v.gain_i8.w, lw.ctrl_v.gain_i8.scale,
+                lw.q_input_norm, lw.k_input_norm, lw.v_input_norm,
+                d_mg_concat_, d_mg_z_, d_mg_sq_,
+                d_norm_q_, d_norm_k_, d_norm_v_,
+                H, cfg.gate_rank, cfg.rms_norm_eps, stream_);
         } else {
             launch_block_attn_res_bf16_to_f32(
                 d_block_states, d_hidden, lw.attn_res_query, d_attn_in_,
@@ -868,22 +897,9 @@ void Inkling2Engine::run_layer(
             float* k_h = d_attn_in_ + 1 * th;
             float* v_h = d_attn_in_ + 2 * th;
             if (d_messages != nullptr) {
-                if (can_batched_mg_m1) {
-                    launch_message_gate_qkv_m1_norm(
-                        q_h, k_h, v_h,
-                        d_messages + 0 * th, d_messages + 1 * th, d_messages + 2 * th,
-                        lw.ctrl_q.down_weight, lw.ctrl_k.down_weight, lw.ctrl_v.down_weight,
-                        lw.ctrl_q.forget_weight, lw.ctrl_k.forget_weight, lw.ctrl_v.forget_weight,
-                        lw.ctrl_q.gain_weight, lw.ctrl_k.gain_weight, lw.ctrl_v.gain_weight,
-                        lw.q_input_norm, lw.k_input_norm, lw.v_input_norm,
-                        d_mg_concat_, d_mg_z_, d_mg_sq_,
-                        d_norm_q_, d_norm_k_, d_norm_v_,
-                        H, cfg.gate_rank, cfg.rms_norm_eps, stream_);
-                } else {
-                    apply_message_gate_norm(lw.ctrl_q, q_h, d_messages + 0 * th, lw.q_input_norm, d_norm_q_, num_tokens);
-                    apply_message_gate_norm(lw.ctrl_k, k_h, d_messages + 1 * th, lw.k_input_norm, d_norm_k_, num_tokens);
-                    apply_message_gate_norm(lw.ctrl_v, v_h, d_messages + 2 * th, lw.v_input_norm, d_norm_v_, num_tokens);
-                }
+                apply_message_gate_norm(lw.ctrl_q, q_h, d_messages + 0 * th, lw.q_input_norm, d_norm_q_, num_tokens);
+                apply_message_gate_norm(lw.ctrl_k, k_h, d_messages + 1 * th, lw.k_input_norm, d_norm_k_, num_tokens);
+                apply_message_gate_norm(lw.ctrl_v, v_h, d_messages + 2 * th, lw.v_input_norm, d_norm_v_, num_tokens);
             } else {
                 launch_rmsnorm_f32_to_bf16(q_h, lw.q_input_norm, d_norm_q_, num_tokens, H, cfg.rms_norm_eps, stream_);
                 launch_rmsnorm_f32_to_bf16(k_h, lw.k_input_norm, d_norm_k_, num_tokens, H, cfg.rms_norm_eps, stream_);
@@ -1083,20 +1099,22 @@ void Inkling2Engine::run_layer(
             d_block_states, d_residual_, lw.mlp_res_query,
             lw.mlp_norm, nullptr, nullptr, d_proj_bf16_, nullptr, nullptr,
             num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
+    } else if (d_messages != nullptr && can_batched_mg_m1) {
+        launch_bar_message_gate_single_m1_norm(
+            d_block_states, d_residual_, lw.mlp_res_query, num_blocks, d_mlp_in_,
+            d_messages + 3 * th,
+            lw.ctrl_mlp.down_weight, lw.ctrl_mlp.forget_weight, lw.ctrl_mlp.gain_weight,
+            lw.ctrl_mlp.down_i8.w, lw.ctrl_mlp.down_i8.scale,
+            lw.ctrl_mlp.forget_i8.w, lw.ctrl_mlp.forget_i8.scale,
+            lw.ctrl_mlp.gain_i8.w, lw.ctrl_mlp.gain_i8.scale,
+            lw.mlp_norm, d_mg_concat_, d_mg_z_, d_mg_sq_, d_proj_bf16_,
+            H, cfg.gate_rank, cfg.rms_norm_eps, stream_);
     } else {
         launch_block_attn_res_bf16_to_f32(
             d_block_states, d_residual_, lw.mlp_res_query, d_mlp_in_,
             num_blocks, num_tokens, H, 1, cfg.rms_norm_eps, stream_);
         if (d_messages != nullptr) {
-            if (can_batched_mg_m1) {
-                launch_message_gate_single_m1_norm(
-                    d_mlp_in_, d_messages + 3 * th,
-                    lw.ctrl_mlp.down_weight, lw.ctrl_mlp.forget_weight, lw.ctrl_mlp.gain_weight,
-                    lw.mlp_norm, d_mg_concat_, d_mg_z_, d_mg_sq_, d_proj_bf16_,
-                    H, cfg.gate_rank, cfg.rms_norm_eps, stream_);
-            } else {
-                apply_message_gate_norm(lw.ctrl_mlp, d_mlp_in_, d_messages + 3 * th, lw.mlp_norm, d_proj_bf16_, num_tokens);
-            }
+            apply_message_gate_norm(lw.ctrl_mlp, d_mlp_in_, d_messages + 3 * th, lw.mlp_norm, d_proj_bf16_, num_tokens);
         } else {
             launch_rmsnorm_f32_to_bf16(d_mlp_in_, lw.mlp_norm, d_proj_bf16_, num_tokens, H, cfg.rms_norm_eps, stream_);
         }

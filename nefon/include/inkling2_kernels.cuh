@@ -757,6 +757,72 @@ void launch_rel_l2clip_logits_m1_bf16(
     float log_n_floor,
     cudaStream_t stream);
 
+// Quantize a [rows, cols] BF16 matrix on GPU to per-row symmetric INT8 + FP32 scale.
+void launch_quantize_bf16_to_i8_rowwise(
+    const __nv_bfloat16* src,
+    int8_t* dst,
+    float* scales,
+    int rows,
+    int cols,
+    cudaStream_t stream);
+
+// Fused BlockAttnRes + Batched M=1 MessageGate + RMSNorm for 3 controllers (Q, K, V) in 4 launches
+// (bar_mg_prep + mg_down + mg_apply + mg_rmsnorm), with optional per-row INT8 weights (2x less DRAM).
+void launch_bar_message_gate_qkv_m1_norm(
+    const __nv_bfloat16* block_states, // [num_blocks, H] BF16
+    const float* partial,              // [H] FP32
+    const float* queries,              // [num_queries, H] FP32 (nullable -> skips BlockAttnRes, uses partial)
+    int num_blocks,
+    int num_queries,                   // 1 (sliding) or 3 (global)
+    float* h_out_buf,                  // [num_queries, H] FP32 scratch
+    const __nv_bfloat16* m0, const __nv_bfloat16* m1, const __nv_bfloat16* m2,
+    const __nv_bfloat16* dw0, const __nv_bfloat16* dw1, const __nv_bfloat16* dw2,
+    const __nv_bfloat16* fw0, const __nv_bfloat16* fw1, const __nv_bfloat16* fw2,
+    const __nv_bfloat16* gw0, const __nv_bfloat16* gw1, const __nv_bfloat16* gw2,
+    const int8_t* dw0_i8, const float* dw0_sc,
+    const int8_t* dw1_i8, const float* dw1_sc,
+    const int8_t* dw2_i8, const float* dw2_sc,
+    const int8_t* fw0_i8, const float* fw0_sc,
+    const int8_t* fw1_i8, const float* fw1_sc,
+    const int8_t* fw2_i8, const float* fw2_sc,
+    const int8_t* gw0_i8, const float* gw0_sc,
+    const int8_t* gw1_i8, const float* gw1_sc,
+    const int8_t* gw2_i8, const float* gw2_sc,
+    const __nv_bfloat16* nw0, const __nv_bfloat16* nw1, const __nv_bfloat16* nw2,
+    __nv_bfloat16* concat_scratch,
+    float* z_scratch,
+    float* sq_scratch,
+    __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// Fused BlockAttnRes + Single M=1 MessageGate + RMSNorm (for MLP controller) in 4 launches,
+// with optional per-row INT8 weights (2x less DRAM).
+void launch_bar_message_gate_single_m1_norm(
+    const __nv_bfloat16* block_states, // [num_blocks, H] BF16
+    const float* partial,              // [H] FP32
+    const float* query,                // [H] FP32
+    int num_blocks,
+    float* h_out_buf,                  // [H] FP32 scratch
+    const __nv_bfloat16* m,
+    const __nv_bfloat16* down_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* gain_w,
+    const int8_t* down_i8, const float* down_sc,
+    const int8_t* forget_i8, const float* forget_sc,
+    const int8_t* gain_i8, const float* gain_sc,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* concat_scratch,
+    float* z_scratch,
+    float* sq_scratch,
+    __nv_bfloat16* out_bf16,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
 // Batched M=1 MessageGate + RMSNorm for 3 controllers (Q, K, V) in 4 launches instead of 12 (BF16 weights)!
 void launch_message_gate_qkv_m1_norm(
     const float* h0, const float* h1, const float* h2,
