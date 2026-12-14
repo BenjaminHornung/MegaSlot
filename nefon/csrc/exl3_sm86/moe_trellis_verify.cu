@@ -102,7 +102,7 @@ void exl3_transposed_mma_fast_kernel(
 #if defined(NEFON_HIP_WMMA_GFX11)
         union WmmaSmem {
             uint32_t s_w[NW_CTA][2][16][12];
-            float s_out_w[8][128];
+            float s_out_w[16][128];
         };
         __shared__ WmmaSmem wsmem;
 #endif
@@ -158,17 +158,16 @@ void exl3_transposed_mma_fast_kernel(
             } else {
 #if defined(NEFON_HIP_WMMA_GFX11)
                 __syncthreads();
-                float (&s_out_w)[8][128] = wsmem.s_out_w;
+                float (&s_out_w)[16][128] = wsmem.s_out_w;
 #else
-                __shared__ float s_out_w[8][128];
+                __shared__ float s_out_w[16][128];
 #endif
                 if (valid_w) {
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) s_out_w[wcol][warp_id * 16 + wmma_acc_row(j, whi)] = wacc[j];
                 }
                 __syncthreads();
-                if (warp_id < M) {
-                    const int m = warp_id;
+                for (int m = warp_id; m < M; m += NW_CTA) {
                     const int col4 = lane_id << 2;
                     const int out_col = blockIdx.x * 128 + col4;
                     float4 f = *reinterpret_cast<const float4*>(&s_out_w[m][col4]);
@@ -560,6 +559,12 @@ void launch_exl3_linear_full_decode(
     launch_exl3_linear_decode(scratch_x_rot, w, y_f32, y_f16, M, stream);
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+static constexpr int EXL3_MAX_DECODE_M = 16;
+#else
+static constexpr int EXL3_MAX_DECODE_M = 8;
+#endif
+
 void launch_exl3_linear(
     const half* x,
     void* scratch,
@@ -575,14 +580,14 @@ void launch_exl3_linear(
     }
 
     ScratchBumpAllocator sb(scratch, 32ULL << 20);
-    auto* x_rot = sb.alloc_typed<half>(8ULL * w.in_features);
-    // Up to k_grid=16 partials for small/medium N (<= 8192 * 8 * 16 * 4 = 4 MiB, or <= 512 KiB for M=1 -> L2 hit!)
+    auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(EXL3_MAX_DECODE_M) * w.in_features);
+    // Up to k_grid=16 partials for small/medium N
     float* partials = (w.out_features <= 16384)
-        ? sb.alloc_typed<float>(16ULL * 8ULL * w.out_features)
+        ? sb.alloc_typed<float>(16ULL * static_cast<size_t>(EXL3_MAX_DECODE_M) * w.out_features)
         : nullptr;
 
-    for (int off = 0; off < M; off += 8) {
-        int mb = std::min(8, M - off);
+    for (int off = 0; off < M; off += EXL3_MAX_DECODE_M) {
+        int mb = std::min(EXL3_MAX_DECODE_M, M - off);
         const half* xm = x + static_cast<size_t>(off) * w.in_features;
         float* ym_f32 = y_f32 ? (y_f32 + static_cast<size_t>(off) * w.out_features) : nullptr;
         half*  ym_f16 = y_f16 ? (y_f16 + static_cast<size_t>(off) * w.out_features) : nullptr;
@@ -602,10 +607,10 @@ void launch_exl3_linear_prerotated(
 ) {
     ScratchBumpAllocator sb(scratch, 32ULL << 20);
     float* partials = (w.out_features <= 16384)
-        ? sb.alloc_typed<float>(16ULL * 8ULL * w.out_features)
+        ? sb.alloc_typed<float>(16ULL * static_cast<size_t>(EXL3_MAX_DECODE_M) * w.out_features)
         : nullptr;
-    for (int off = 0; off < M; off += 8) {
-        int mb = std::min(8, M - off);
+    for (int off = 0; off < M; off += EXL3_MAX_DECODE_M) {
+        int mb = std::min(EXL3_MAX_DECODE_M, M - off);
         const half* xm = x_rot + static_cast<size_t>(off) * w.in_features;
         float* ym_f32 = y_f32 ? (y_f32 + static_cast<size_t>(off) * w.out_features) : nullptr;
         half*  ym_f16 = y_f16 ? (y_f16 + static_cast<size_t>(off) * w.out_features) : nullptr;
@@ -1046,7 +1051,7 @@ void launch_exl3_multi_linear_6bit(
     int M,
     cudaStream_t stream
 ) {
-    if (M > 8) {
+    if (M > EXL3_MAX_DECODE_M) {
         for (int i = 0; i < spec.count; ++i) {
             launch_exl3_linear(x, scratch, *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream);
         }
@@ -1130,10 +1135,10 @@ void launch_exl3_multi_linear_6bit(
 
 struct MoEExpertWorkItem {
     int32_t expert_id;
-    int32_t count;       // 1..8 tokens routed to this expert
-    int32_t tok_idx[8];
-    int32_t slot_idx[8]; // 0 .. M*8 - 1
-    float   weight[8];
+    int32_t count;        // 1..16 tokens routed to this expert
+    int32_t tok_idx[16];
+    int32_t slot_idx[16]; // 0 .. M*8 - 1
+    float   weight[16];
 };
 
 // Step 3a-1: Parallel Router GEMV (256 experts + 1 shared gate = 257 CTAs across all 82 SMs -> ~2 us!)
@@ -2920,13 +2925,14 @@ void moe_verify_sum9_deterministic_kernel(
 //   - Pure 4-bpw zero-prefetch Gate+Up (48 warps/SM) -> 1-warp/CTA SwiGLU -> Pure 4-bpw Split-K=2 Down
 //   - Direct slot-indexed L2-resident down_partials -> deterministic fused sum9 (eliminates slot_out_f32!)
 // ============================================================================
-template <int M_FIXED>
+template <int M_CAP>
 __global__ __launch_bounds__(128)
 void moe_router_gemv_batch_splitk_kernel(
     const half* __restrict__ x,                  // [M, 2048]
     const half* __restrict__ router_gate,        // [256, 2048]
     const half* __restrict__ shared_expert_gate, // [1, 2048]
-    float* __restrict__ router_partials          // [2, M, 257]
+    float* __restrict__ router_partials,         // [2, M, 257]
+    int M_act = M_CAP
 ) {
     const int ks  = blockIdx.x; // 0..1
     const int row = blockIdx.y; // 0..256
@@ -2943,12 +2949,11 @@ void moe_router_gemv_batch_splitk_kernel(
     const float2 w2 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
     const float2 w3 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
 
-    __shared__ float s_red[4][M_FIXED];
+    __shared__ float s_red[4][M_CAP];
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    #pragma unroll
-    for (int m = 0; m < M_FIXED; ++m) {
+    for (int m = 0; m < M_act; ++m) {
         const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
             x + static_cast<size_t>(m) * ModelConfig::HIDDEN_SIZE + col));
         const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
@@ -2963,13 +2968,13 @@ void moe_router_gemv_batch_splitk_kernel(
     }
     __syncthreads();
 
-    if (tid < M_FIXED) {
-        router_partials[(ks * M_FIXED + tid) * 257 + row] =
+    if (tid < M_act) {
+        router_partials[(ks * M_act + tid) * 257 + row] =
             s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
     }
 }
 
-template <int M_FIXED>
+template <int M_CAP>
 __global__ __launch_bounds__(256)
 void moe_top8_build_worklist_fused_kernel(
     const float* __restrict__ router_partials, // [2, M, 257]
@@ -2977,25 +2982,27 @@ void moe_top8_build_worklist_fused_kernel(
     float* __restrict__ topk_weights,          // [M, 8]
     float* __restrict__ shared_scale,          // [M]
     MoEExpertWorkItem* __restrict__ items,     // [M * 8]
-    int32_t* __restrict__ num_items            // [1]
+    int32_t* __restrict__ num_items,           // [1]
+    int M_act = M_CAP
 ) {
     const int tid  = threadIdx.x; // 0..255
-    const int warp = tid >> 5;    // 0..7 (1 warp per token m = 0..M_FIXED-1!)
+    const int warp = tid >> 5;    // 0..7
     const int lane = tid & 31;    // 0..31
 
-    __shared__ int32_t  s_topk_id[64];
-    __shared__ float    s_topk_logits[64];
-    __shared__ float    s_topk_w[64];
-    __shared__ uint64_t s_mask[256];
+    __shared__ int32_t  s_topk_id[128];
+    __shared__ float    s_topk_logits[128];
+    __shared__ float    s_topk_w[128];
+    __shared__ uint64_t s_mask_lo[256];
+    __shared__ uint64_t s_mask_hi[256];
     __shared__ uint32_t s_warp_cnt[8];
 
-    s_mask[tid] = 0ULL;
+    s_mask_lo[tid] = 0ULL;
+    s_mask_hi[tid] = 0ULL;
 
-    // Phase 1: Parallel warp-per-token exact Top-8 in pure registers (ZERO local stack spill!)
-    if (warp < M_FIXED) {
-        const int m = warp;
+    // Phase 1: Parallel warp-per-token exact Top-8 in pure registers (handles M <= 16!)
+    for (int m = warp; m < M_act; m += 8) {
         const float* p0 = router_partials + static_cast<size_t>(m) * 257;
-        const float* p1 = router_partials + static_cast<size_t>(M_FIXED + m) * 257;
+        const float* p1 = router_partials + static_cast<size_t>(M_act + m) * 257;
 
         float v0 = __ldg(p0 + 0*32 + lane) + __ldg(p1 + 0*32 + lane);
         float v1 = __ldg(p0 + 1*32 + lane) + __ldg(p1 + 1*32 + lane);
@@ -3068,16 +3075,21 @@ void moe_top8_build_worklist_fused_kernel(
     }
     __syncthreads();
 
-    // Phase 2: 100% Parallel 256-thread Smem-Ballot Worklist (replaces serial 36 us loop -> ~0.3 us!)
-    constexpr int TOTAL_SLOTS = M_FIXED * 8;
-    if (tid < TOTAL_SLOTS) {
+    // Phase 2: 100% Parallel 256-thread Smem-Ballot Worklist (handles up to 128 slots = M=16!)
+    const int total_slots = M_act * 8;
+    if (tid < total_slots) {
         const int eid = s_topk_id[tid];
-        atomicOr(reinterpret_cast<unsigned long long*>(&s_mask[eid]), 1ULL << tid);
+        if (tid < 64) {
+            atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_lo[eid]), 1ULL << tid);
+        } else {
+            atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_hi[eid]), 1ULL << (tid - 64));
+        }
     }
     __syncthreads();
 
-    uint64_t mask = s_mask[tid];
-    const bool active = (mask != 0ULL);
+    uint64_t mask_lo = s_mask_lo[tid];
+    uint64_t mask_hi = s_mask_hi[tid];
+    const bool active = ((mask_lo | mask_hi) != 0ULL);
     const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, active);
     const uint32_t w_off  = __popc(ballot & ((1u << lane) - 1u));
     if (lane == 0) s_warp_cnt[warp] = __popc(ballot);
@@ -3092,9 +3104,17 @@ void moe_top8_build_worklist_fused_kernel(
         MoEExpertWorkItem& it = items[idx];
         it.expert_id = tid;
         int cnt = 0;
-        while (mask != 0ULL) {
-            const int s = __ffsll(static_cast<long long>(mask)) - 1;
-            mask &= (mask - 1ULL);
+        while (mask_lo != 0ULL) {
+            const int s = __ffsll(static_cast<long long>(mask_lo)) - 1;
+            mask_lo &= (mask_lo - 1ULL);
+            it.tok_idx[cnt]  = s >> 3;
+            it.slot_idx[cnt] = s;
+            it.weight[cnt]   = s_topk_w[s];
+            ++cnt;
+        }
+        while (mask_hi != 0ULL) {
+            const int s = 64 + (__ffsll(static_cast<long long>(mask_hi)) - 1);
+            mask_hi &= (mask_hi - 1ULL);
             it.tok_idx[cnt]  = s >> 3;
             it.slot_idx[cnt] = s;
             it.weight[cnt]   = s_topk_w[s];
@@ -4058,7 +4078,7 @@ void launch_moe_decode_verify(
     auto* topk_ids        = sb.alloc_typed<int32_t>(max_slots);
     auto* topk_weights    = sb.alloc_typed<float>(max_slots);
     auto* shared_scale    = sb.alloc_typed<float>(M);
-    auto* items           = sb.alloc_typed<MoEExpertWorkItem>(64);
+    auto* items           = sb.alloc_typed<MoEExpertWorkItem>(max_slots);
     auto* num_items       = sb.alloc_typed<int32_t>(1);
     // Compact slot-indexed L2-resident buffers (6x-12x smaller than M-padded buffers!)
     auto* xrot_routed     = sb.alloc_typed<half>(2ULL * max_slots * ModelConfig::HIDDEN_SIZE);
@@ -4086,11 +4106,11 @@ void launch_moe_decode_verify(
         HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
     }
 
-    auto dispatch_router_worklist = [&]<int MF>() {
-        moe_router_gemv_batch_splitk_kernel<MF><<<dim3(2, 257), 128, 0, stream>>>(
-            x, moe.router_gate, moe.shared_expert_gate, router_partials);
-        moe_top8_build_worklist_fused_kernel<MF><<<1, 256, 0, stream>>>(
-            router_partials, topk_ids, topk_weights, shared_scale, items, num_items);
+    auto dispatch_router_worklist = [&]<int MCAP>() {
+        moe_router_gemv_batch_splitk_kernel<MCAP><<<dim3(2, 257), 128, 0, stream>>>(
+            x, moe.router_gate, moe.shared_expert_gate, router_partials, M);
+        moe_top8_build_worklist_fused_kernel<MCAP><<<1, 256, 0, stream>>>(
+            router_partials, topk_ids, topk_weights, shared_scale, items, num_items, M);
     };
     switch (M) {
         case 2: dispatch_router_worklist.template operator()<2>(); break;
@@ -4099,7 +4119,11 @@ void launch_moe_decode_verify(
         case 5: dispatch_router_worklist.template operator()<5>(); break;
         case 6: dispatch_router_worklist.template operator()<6>(); break;
         case 7: dispatch_router_worklist.template operator()<7>(); break;
-        default: dispatch_router_worklist.template operator()<8>(); break;
+        case 8: dispatch_router_worklist.template operator()<8>(); break;
+        default:
+            if (M <= 12) dispatch_router_worklist.template operator()<12>();
+            else         dispatch_router_worklist.template operator()<16>();
+            break;
     }
 
     if (fuse_shared) {
@@ -4182,7 +4206,7 @@ void launch_moe_forward(
     cudaEvent_t ev_fork,
     cudaEvent_t ev_join
 ) {
-    if (M > 8) {
+    if (M > EXL3_MAX_DECODE_M) {
         launch_moe_prefill(x, moe, out_f32, scratch, M, stream);
         return;
     }

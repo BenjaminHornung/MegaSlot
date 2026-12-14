@@ -53,7 +53,9 @@ void gdn_causal_conv1d_silu_kernel(
 ) {
     constexpr int C = ModelConfig::GDN_QKV_DIM;        // 8192
     constexpr int S = ModelConfig::GDN_CONV_STATE_LEN; // 3
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -66,13 +68,14 @@ void gdn_causal_conv1d_silu_kernel(
     float h0 = __half2float(state_in[c * S + 0]);
     float h1 = __half2float(state_in[c * S + 1]);
     float h2 = __half2float(state_in[c * S + 2]);
+    float fk0 = h0, fk1 = h1, fk2 = h2;
 
     for (int t = 0; t < M; ++t) {
         if (branch_b > 0 && t == branch_b) {
-            // Reset causal conv1d history to exact state after anchor t = 0
-            h0 = __half2float(state_in[c * S + 1]);
-            h1 = __half2float(state_in[c * S + 2]);
-            h2 = __half2float(qkv_in[c]);
+            // Reset causal conv1d history to exact state right after fork_d on Branch A
+            h0 = fk0;
+            h1 = fk1;
+            h2 = fk2;
         }
         const size_t off = static_cast<size_t>(t) * C + c;
         const half xh = qkv_in[off];
@@ -83,6 +86,9 @@ void gdn_causal_conv1d_silu_kernel(
         h0 = h1;
         h1 = h2;
         h2 = x;
+        if (branch_b > 0 && t == fork_d) {
+            fk0 = h0; fk1 = h1; fk2 = h2;
+        }
     }
 
     state_out[c * S + 0] = __float2half(h0);
@@ -316,7 +322,9 @@ void gdn_register_sweep_kernel(
     constexpr int DV = ModelConfig::GDN_V_HEAD_DIM; // 128
     constexpr int V_SLICE = 32;                     // 4 CTAs cover DV=128
     constexpr int K_PER = 16;                       // 8 warps x 16 = 128
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
 
     const int vh = blockIdx.x;        // 0..31
     const int vs = blockIdx.y;        // 0..3
@@ -494,8 +502,8 @@ void gdn_register_sweep_kernel(
                         + (s_warp_red[4][tid] + s_warp_red[5][tid]) + (s_warp_red[6][tid] + s_warp_red[7][tid]);
             core_out[(static_cast<size_t>(t) * 32 + vh) * DV + v_base + tid] = out_v;
         }
-        if (branch_b > 0 && t == 0) {
-            // Spill S_after_0 to state_out (working slot, unused by full-accept swap when branch_b > 0)
+        if (branch_b > 0 && t == fork_d) {
+            // Spill S_after_fork_d to state_out (working slot, unused by full-accept swap when branch_b > 0)
             #pragma unroll
             for (int r = 0; r < K_PER; ++r) {
                 s_out_vh[r * DV] = s_reg[r];
@@ -1706,7 +1714,12 @@ void launch_gdn_forward(
 
     // 1. Fused EXL3 6-bpw projections: in_proj_qkv (2048->8192) + in_proj_z (2048->4096) in 3 launches
     //    When M==1 and !speculative_verify, fuses causal conv1d + SiLU into reduce epilogue (-30 launches!)
-    if (M <= 8) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    constexpr int GDN_MAX_DEC_M = DualSlotRecurrentState::MAX_VERIFY_TOK;
+#else
+    constexpr int GDN_MAX_DEC_M = 8;
+#endif
+    if (M <= GDN_MAX_DEC_M) {
         Exl3MultiProj6 spec{};
         spec.count = 2;
         spec.w[0] = &gdn.in_proj_qkv; spec.y_f16[0] = qkv_raw_f16;
@@ -1724,9 +1737,9 @@ void launch_gdn_forward(
     }
 
     // 2. FP16 projections: in_proj_a [32, 2048] and in_proj_b [32, 2048] + gates
-    //    When M <= 8 and !overlap_ab (single-stream HIP), fuse in_proj_a/b + gates directly into
-    //    gdn_register_sweep_kernel (-30 dependent kernel launches/step on both M=1 and M=2..8 verify!).
-    const bool fuse_ab_in_sweep = (M <= 8 && !overlap_ab);
+    //    When M <= GDN_MAX_DEC_M and !overlap_ab (single-stream HIP), fuse in_proj_a/b + gates directly into
+    //    gdn_register_sweep_kernel (-30 dependent kernel launches/step on both M=1 and M=2..16 verify!).
+    const bool fuse_ab_in_sweep = (M <= GDN_MAX_DEC_M && !overlap_ab);
     if (!overlap_ab && !fuse_ab_in_sweep) {
         if (M <= 8) {
             gdn_proj_ab_gates_decode_kernel<<<64, 256, 0, stream>>>(
@@ -1787,7 +1800,7 @@ void launch_gdn_forward(
 
     // 3. Causal Conv1d + SiLU (skipped when fused into qkv+z reduce epilogue!)
     if (!fuse_m1_conv) {
-        if (M > 8) {
+        if (M > GDN_MAX_DEC_M) {
             gdn_causal_conv1d_silu_prefill_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 256, M), 256, 0, stream>>>(
                 qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, reset_per_64, (photon_gate != nullptr), span_reset_mask);
             if (!reset_per_64) {
@@ -1843,7 +1856,7 @@ void launch_gdn_forward(
 
     // 5. Fused Sigmoid GatedRMSNorm + WHT128(out_proj.suh) -> out_proj (6-bpw, 4096 -> 2048, FP32 output)
     dim3 grid_norm(M, ModelConfig::GDN_NUM_V_HEADS);
-    if (M <= 8) {
+    if (M <= GDN_MAX_DEC_M) {
         gdn_sigmoid_gated_rmsnorm_wht_kernel<<<grid_norm, 128, 0, stream>>>(
             core_f32, z_f32, gdn.norm, gdn.out_proj.suh, normed_f16, M);
         launch_exl3_linear_prerotated(normed_f16, lin_scratch, gdn.out_proj, out_f32, nullptr, M, stream);
@@ -2011,55 +2024,64 @@ void launch_commit_recurrent_state(
 
 __global__ __launch_bounds__(256)
 void compact_recurrent_branch_b_kernel(
-    float* __restrict__ replay_k,       // [30][8][2048]
-    float* __restrict__ replay_v,       // [30][8][4096]
-    float* __restrict__ replay_g,       // [30][8][32]
-    float* __restrict__ replay_beta,    // [30][8][32]
-    half* __restrict__ replay_qkv_raw,  // [30][8][8192]
-    half* __restrict__ ple_replay_norm, // [8][8192]
-    int src_slot
+    float* __restrict__ replay_k,       // [30][MAX_VERIFY_TOK][2048]
+    float* __restrict__ replay_v,       // [30][MAX_VERIFY_TOK][4096]
+    float* __restrict__ replay_g,       // [30][MAX_VERIFY_TOK][32]
+    float* __restrict__ replay_beta,    // [30][MAX_VERIFY_TOK][32]
+    half* __restrict__ replay_qkv_raw,  // [30][MAX_VERIFY_TOK][8192]
+    half* __restrict__ ple_replay_norm, // [MAX_VERIFY_TOK][8192]
+    int src_base,
+    int dst_base,
+    int count
 ) {
     const int layer = blockIdx.y; // 0..29 = GDN, 30 = PLE
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (layer < ModelConfig::NUM_GDN_LAYERS) {
-        const size_t base_raw = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_QKV_DIM;
-        if (c < ModelConfig::GDN_QKV_DIM) {
-            replay_qkv_raw[base_raw + 1 * ModelConfig::GDN_QKV_DIM + c] =
-                replay_qkv_raw[base_raw + static_cast<size_t>(src_slot) * ModelConfig::GDN_QKV_DIM + c];
+    for (int k = 0; k < count; ++k) {
+        const size_t src = static_cast<size_t>(src_base + k);
+        const size_t dst = static_cast<size_t>(dst_base + k);
+        if (layer < ModelConfig::NUM_GDN_LAYERS) {
+            const size_t base_raw = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_QKV_DIM;
+            if (c < ModelConfig::GDN_QKV_DIM) {
+                replay_qkv_raw[base_raw + dst * ModelConfig::GDN_QKV_DIM + c] =
+                    replay_qkv_raw[base_raw + src * ModelConfig::GDN_QKV_DIM + c];
+            }
+            if (c < ModelConfig::GDN_V_DIM) {
+                const size_t base_v = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_V_DIM;
+                replay_v[base_v + dst * ModelConfig::GDN_V_DIM + c] =
+                    replay_v[base_v + src * ModelConfig::GDN_V_DIM + c];
+            }
+            if (c < ModelConfig::GDN_K_DIM) {
+                const size_t base_k = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_K_DIM;
+                replay_k[base_k + dst * ModelConfig::GDN_K_DIM + c] =
+                    replay_k[base_k + src * ModelConfig::GDN_K_DIM + c];
+            }
+            if (c < ModelConfig::GDN_NUM_V_HEADS) {
+                const size_t base_gb = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_NUM_V_HEADS;
+                replay_g[base_gb + dst * ModelConfig::GDN_NUM_V_HEADS + c] =
+                    replay_g[base_gb + src * ModelConfig::GDN_NUM_V_HEADS + c];
+                replay_beta[base_gb + dst * ModelConfig::GDN_NUM_V_HEADS + c] =
+                    replay_beta[base_gb + src * ModelConfig::GDN_NUM_V_HEADS + c];
+            }
+        } else if (c < ModelConfig::HC_FLAT_DIM) {
+            ple_replay_norm[dst * ModelConfig::HC_FLAT_DIM + c] =
+                ple_replay_norm[src * ModelConfig::HC_FLAT_DIM + c];
         }
-        if (c < ModelConfig::GDN_V_DIM) {
-            const size_t base_v = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_V_DIM;
-            replay_v[base_v + 1 * ModelConfig::GDN_V_DIM + c] =
-                replay_v[base_v + static_cast<size_t>(src_slot) * ModelConfig::GDN_V_DIM + c];
-        }
-        if (c < ModelConfig::GDN_K_DIM) {
-            const size_t base_k = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_K_DIM;
-            replay_k[base_k + 1 * ModelConfig::GDN_K_DIM + c] =
-                replay_k[base_k + static_cast<size_t>(src_slot) * ModelConfig::GDN_K_DIM + c];
-        }
-        if (c < ModelConfig::GDN_NUM_V_HEADS) {
-            const size_t base_gb = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_NUM_V_HEADS;
-            replay_g[base_gb + 1 * ModelConfig::GDN_NUM_V_HEADS + c] =
-                replay_g[base_gb + static_cast<size_t>(src_slot) * ModelConfig::GDN_NUM_V_HEADS + c];
-            replay_beta[base_gb + 1 * ModelConfig::GDN_NUM_V_HEADS + c] =
-                replay_beta[base_gb + static_cast<size_t>(src_slot) * ModelConfig::GDN_NUM_V_HEADS + c];
-        }
-    } else if (c < ModelConfig::HC_FLAT_DIM) {
-        ple_replay_norm[1 * ModelConfig::HC_FLAT_DIM + c] =
-            ple_replay_norm[static_cast<size_t>(src_slot) * ModelConfig::HC_FLAT_DIM + c];
     }
 }
 
 void launch_compact_recurrent_branch_b(
     DualSlotRecurrentState& state,
     int branch_b_idx,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int fork_depth,
+    int count
 ) {
-    if (branch_b_idx <= 1 || branch_b_idx >= DualSlotRecurrentState::MAX_VERIFY_TOK) return;
+    const int dst_base = fork_depth + 1;
+    if (count <= 0 || branch_b_idx <= dst_base || branch_b_idx + count > DualSlotRecurrentState::MAX_VERIFY_TOK) return;
     dim3 grid(ModelConfig::GDN_QKV_DIM / 256, ModelConfig::NUM_GDN_LAYERS + 1);
     compact_recurrent_branch_b_kernel<<<grid, 256, 0, stream>>>(
         state.gdn_replay_k, state.gdn_replay_v, state.gdn_replay_g, state.gdn_replay_beta,
-        state.gdn_replay_qkv_raw, state.ple_replay_normed, branch_b_idx);
+        state.gdn_replay_qkv_raw, state.ple_replay_normed, branch_b_idx, dst_base, count);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

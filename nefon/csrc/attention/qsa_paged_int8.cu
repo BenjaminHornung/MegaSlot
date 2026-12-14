@@ -105,7 +105,7 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
         idx_pool          = static_cast<half*>(slice(idx_elem * sizeof(half)));
         idx_raw           = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
         idx_raw_saved     = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
-        idx_raw_replay    = static_cast<half*>(slice(10ULL * 8 * IDX_DIM * sizeof(half)));
+        idx_raw_replay    = static_cast<half*>(slice(10ULL * DualSlotRecurrentState::MAX_VERIFY_TOK * IDX_DIM * sizeof(half)));
         d_exact_blk_mask   = static_cast<uint8_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint8_t)));
         d_unexact_blk_hits = static_cast<uint32_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint32_t)));
         d_lazy_max_blk     = static_cast<int32_t*>(slice(sizeof(int32_t)));
@@ -147,7 +147,7 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     idx_pool       = static_cast<half*>(slice(idx_elem * sizeof(half)));
     idx_raw        = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
     idx_raw_saved  = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
-    idx_raw_replay = static_cast<half*>(slice(10ULL * 8 * IDX_DIM * sizeof(half)));
+    idx_raw_replay = static_cast<half*>(slice(10ULL * DualSlotRecurrentState::MAX_VERIFY_TOK * IDX_DIM * sizeof(half)));
     d_exact_blk_mask   = static_cast<uint8_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint8_t)));
     d_unexact_blk_hits = static_cast<uint32_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint32_t)));
     d_lazy_max_blk     = static_cast<int32_t*>(slice(sizeof(int32_t)));
@@ -175,7 +175,9 @@ void qsa_q_norm_rope_kernel(
     const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
     constexpr int D = ModelConfig::QSA_HEAD_DIM;  // 256
     constexpr int R = ModelConfig::QSA_ROPE_DIM;  // 64
     constexpr int HALF_R = R / 2;                 // 32
@@ -217,7 +219,7 @@ void qsa_q_norm_rope_kernel(
         } else if (pos_scale != 1.0f || pos_bias != 0.0f) {
             pos = float(past_len) + pos_scale * float(m) + pos_bias; // PHOTON chunk-center RoPE
         } else {
-            const int pos_delta = (branch_b > 0 && m == branch_b) ? 1 : m;
+            const int pos_delta = (branch_b > 0 && m >= branch_b) ? (fork_d + 1 + (m - branch_b)) : m;
             pos = qsa_rope_pos(pair, past_len + pos_delta);
         }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
@@ -258,7 +260,9 @@ void qsa_kv_norm_rope_quant_store_kernel(
     const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
     constexpr int D = ModelConfig::QSA_HEAD_DIM;  // 256
     constexpr int R = ModelConfig::QSA_ROPE_DIM;  // 64
     constexpr int HALF_R = R / 2;                 // 32
@@ -296,7 +300,7 @@ void qsa_kv_norm_rope_quant_store_kernel(
     __syncthreads();
 
     const int pos_tok = d_span_starts ? (d_span_starts[m >> 6] + (m & 63)) : (past_len + m);
-    const int rope_tok = d_span_starts ? pos_tok : (past_len + ((branch_b > 0 && m == branch_b) ? 1 : m));
+    const int rope_tok = d_span_starts ? pos_tok : (past_len + ((branch_b > 0 && m >= branch_b) ? (fork_d + 1 + (m - branch_b)) : m));
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
         // MRoPE: the slot stays the KV index; the angle follows (t, h, w).
@@ -358,7 +362,9 @@ void qsa_indexer_q_norm_rope_kernel(
     const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
     constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
     constexpr int R = ModelConfig::QSA_ROPE_DIM;     // 64
     constexpr int HALF_R = R / 2;                    // 32
@@ -393,7 +399,7 @@ void qsa_indexer_q_norm_rope_kernel(
         } else if (pos_scale != 1.0f || pos_bias != 0.0f) {
             pos = float(past_len) + pos_scale * float(m) + pos_bias; // PHOTON chunk-center RoPE
         } else {
-            const int pos_delta = (branch_b > 0 && m == branch_b) ? 1 : m;
+            const int pos_delta = (branch_b > 0 && m >= branch_b) ? (fork_d + 1 + (m - branch_b)) : m;
             pos = qsa_rope_pos(pair, past_len + pos_delta);
         }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
@@ -436,7 +442,7 @@ void qsa_indexer_update_pool_kernel(
         const int pos = past_len + m;
         const int slot = pos & 3;
         const half rkh = __float2half(qk_in[static_cast<size_t>(m) * ModelConfig::QSA_IDX_OUT_DIM + 512 + d]);
-        if (idx_raw_replay != nullptr && m < 8) {
+        if (idx_raw_replay != nullptr && m < DualSlotRecurrentState::MAX_VERIFY_TOK) {
             idx_raw_replay[m * D + d] = rkh;
         }
         idx_raw_tail[slot * D + d] = rkh;
@@ -1046,13 +1052,15 @@ void qsa_select_top512_blocks_kernel(
     const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
     const int abs_pos = d_span_starts
         ? (d_span_starts[(m_global_off + m) >> 6] + ((m_global_off + m) & 63))
-        : ((branch_b > 0 && m == branch_b) ? past_len : (past_len + (m + 1) * query_stride - 1));
+        : ((branch_b > 0 && m >= branch_b) ? (past_len + fork_d) : (past_len + (m + 1) * query_stride - 1));
     const int nb_q = min((abs_pos + 1) >> 2, score_stride);
     const int KSEL = min(ksel_cap, nb_q);
     if (tid == 0) sel_counts[m] = KSEL;
@@ -1370,7 +1378,9 @@ void qsa_gqa_int8_attend_gate_kernel(
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
     const int m = blockIdx.x;
     const int qh = blockIdx.y; // 0..15
     if (m >= M) return;
@@ -1448,10 +1458,10 @@ void qsa_gqa_int8_attend_gate_kernel(
     };
 
     const int abs_pos = past_len + m;
-    const bool is_bb = (branch_b > 0 && m == branch_b);
+    const bool is_bb = (branch_b > 0 && m >= branch_b);
     if (!sparse || abs_pos < ModelConfig::QSA_SPARSE_THRESHOLD) {
         for (int tok = warp; tok <= abs_pos; tok += 8) {
-            if (!is_bb || tok <= past_len || tok == abs_pos) attend_token_warp(tok);
+            if (!is_bb || tok <= past_len + fork_d || tok >= past_len + branch_b) attend_token_warp(tok);
         }
     } else {
         const int n_sel = sel_cnts[m];
@@ -1559,7 +1569,9 @@ void qsa_gqa8_splitkv_attend_kernel(
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
     const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
     const int split = blockIdx.x;
     const int kvh   = blockIdx.y; // 0..1
@@ -1675,14 +1687,14 @@ void qsa_gqa8_splitkv_attend_kernel(
     };
 
     const int abs_pos = past_len + m;
-    const bool is_bb = (branch_b > 0 && m == branch_b);
+    const bool is_bb = (branch_b > 0 && m >= branch_b);
     if (!sparse || abs_pos < ModelConfig::QSA_SPARSE_THRESHOLD) {
         const int n_tiles = (abs_pos + 4) >> 2;
         for (int ti = split; ti < n_tiles; ti += S_SPLITS) {
             const int b = ti * 4;
             auto vt = [&](int tok) -> int {
                 if (tok > abs_pos) return -1;
-                if (is_bb && tok > past_len && tok < abs_pos) return -1;
+                if (is_bb && tok > past_len + fork_d && tok < past_len + branch_b) return -1;
                 return tok;
             };
             process_tile4(vt(b), vt(b + 1), vt(b + 2), vt(b + 3));
@@ -1697,12 +1709,18 @@ void qsa_gqa8_splitkv_attend_kernel(
         }
         if (split == 0) {
             if (is_bb) {
-                const int ts = ((past_len + 1) >> 2) * 4;
-                int rem[4] = {-1, -1, -1, -1};
+                const int fork_pos = past_len + fork_d;
+                const int ts = ((fork_pos + 1) >> 2) * 4;
+                int rem[20];
                 int rn = 0;
-                for (int t = ts; t <= past_len; ++t) rem[rn++] = t;
-                rem[rn++] = abs_pos;
-                process_tile4(rem[0], rem[1], rem[2], rem[3]);
+                for (int t = ts; t <= fork_pos; ++t) rem[rn++] = t;
+                for (int t = past_len + branch_b; t <= abs_pos; ++t) rem[rn++] = t;
+                for (int r = 0; r < rn; r += 4) {
+                    process_tile4(rem[r],
+                                  (r + 1 < rn) ? rem[r + 1] : -1,
+                                  (r + 2 < rn) ? rem[r + 2] : -1,
+                                  (r + 3 < rn) ? rem[r + 3] : -1);
+                }
             } else {
                 const int ts = ((abs_pos + 1) >> 2) * 4;
                 if (ts <= abs_pos) {
@@ -3064,7 +3082,7 @@ void qsa_commit_idx_raw_replay_kernel(
     const int d = threadIdx.x; // 0..127
     half* dst = idx_raw_all + static_cast<size_t>(l) * 4 * D;
     const half* sav = idx_saved_all + static_cast<size_t>(l) * 4 * D;
-    const half* rep = idx_replay_all + static_cast<size_t>(l) * 8 * D;
+    const half* rep = idx_replay_all + static_cast<size_t>(l) * DualSlotRecurrentState::MAX_VERIFY_TOK * D;
 
     #pragma unroll
     for (int s = 0; s < 4; ++s) dst[s * D + d] = sav[s * D + d];
@@ -3092,8 +3110,8 @@ struct QsaIdxNormPtrs {
     const float* p[ModelConfig::NUM_QSA_LAYERS];
 };
 
-// Compact winning Branch B slot `past_len_before + branch_b_idx` -> `past_len_before + 1`
-// across all 10 QSA layers (INT8 K/V + scales + idx_raw_replay + pooled block if completed at +1).
+// Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
+// `[fork_depth + 1 .. fork_depth + count]` across all 10 QSA layers (INT8 K/V + scales + idx_raw_replay + pooled blocks).
 __global__ __launch_bounds__(256)
 void qsa_compact_branch_b_kernel(
     int8_t* __restrict__ k_int8,
@@ -3102,10 +3120,12 @@ void qsa_compact_branch_b_kernel(
     half* __restrict__ v_scale,
     half* __restrict__ idx_pool,
     const half* __restrict__ idx_saved_all,  // [10, 4, 128]
-    half* __restrict__ idx_replay_all,       // [10, 8, 128]
+    half* __restrict__ idx_replay_all,       // [10, MAX_VERIFY_TOK, 128]
     QsaIdxNormPtrs idx_k_norms,
     int past_len_before,
     int branch_b_idx,
+    int fork_depth,
+    int count,
     int vram_cap,
     int vram_blocks,
     int8_t* __restrict__ t2_k,
@@ -3123,94 +3143,98 @@ void qsa_compact_branch_b_kernel(
 
     const int l = blockIdx.x; // 0..9
     const int d = threadIdx.x; // 0..255
-
-    const int src_pos = past_len_before + branch_b_idx;
-    const int dst_pos = past_len_before + 1;
     const size_t l_kv_stride = static_cast<size_t>(vram_cap) * 2 * D;
     const size_t l_sc_stride = static_cast<size_t>(vram_cap) * 2 * 8;
     const size_t t2_kv_stride = static_cast<size_t>(t2_cap) * 2 * D;
     const size_t t2_sc_stride = static_cast<size_t>(t2_cap) * 2 * 8;
+    half* rep = idx_replay_all + static_cast<size_t>(l) * DualSlotRecurrentState::MAX_VERIFY_TOK * ID;
+    const half* sav = idx_saved_all + static_cast<size_t>(l) * 4 * ID;
 
-    const bool src_t2 = (t2_k != nullptr && src_pos >= vram_cap);
-    const bool dst_t2 = (t2_k != nullptr && dst_pos >= vram_cap);
-    const int src_eff = src_t2 ? (src_pos - vram_cap) : src_pos;
-    const int dst_eff = dst_t2 ? (dst_pos - vram_cap) : dst_pos;
+    for (int k = 0; k < count; ++k) {
+        const int src_slot = branch_b_idx + k;
+        const int dst_slot = fork_depth + 1 + k;
+        const int src_pos = past_len_before + src_slot;
+        const int dst_pos = past_len_before + dst_slot;
 
-    int8_t* sk = src_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
-    int8_t* sv = src_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
-    int8_t* dk = dst_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
-    int8_t* dv = dst_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
-    half* sks  = src_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
-    half* svs  = src_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
-    half* dks  = dst_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
-    half* dvs  = dst_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
+        const bool src_t2 = (t2_k != nullptr && src_pos >= vram_cap);
+        const bool dst_t2 = (t2_k != nullptr && dst_pos >= vram_cap);
+        const int src_eff = src_t2 ? (src_pos - vram_cap) : src_pos;
+        const int dst_eff = dst_t2 ? (dst_pos - vram_cap) : dst_pos;
 
-    #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const size_t soff = (static_cast<size_t>(src_eff) * 2 + h) * D + d;
-        const size_t doff = (static_cast<size_t>(dst_eff) * 2 + h) * D + d;
-        dk[doff] = sk[soff];
-        dv[doff] = sv[soff];
-        if (d < 8) {
-            const size_t ssc = (static_cast<size_t>(src_eff) * 2 + h) * 8 + d;
-            const size_t dsc = (static_cast<size_t>(dst_eff) * 2 + h) * 8 + d;
-            dks[dsc] = sks[ssc];
-            dvs[dsc] = svs[ssc];
-        }
-    }
+        int8_t* sk = src_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
+        int8_t* sv = src_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
+        int8_t* dk = dst_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
+        int8_t* dv = dst_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
+        half* sks  = src_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
+        half* svs  = src_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
+        half* dks  = dst_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
+        half* dvs  = dst_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
 
-    // Copy idx_raw_replay[l][branch_b_idx] -> idx_raw_replay[l][1]
-    half* rep = idx_replay_all + static_cast<size_t>(l) * 8 * ID;
-    if (d < ID) {
-        rep[1 * ID + d] = rep[static_cast<size_t>(branch_b_idx) * ID + d];
-    }
-    __syncthreads();
-
-    // If position `past_len_before + 1` completes a 4-token indexer block (slot == 3),
-    // recompute that pooled block from idx_saved[0..1] + rep[0] + rep[1] (exact!)
-    if ((dst_pos & 3) == 3) {
-        __shared__ float s_red[4];
-        __shared__ float s_k[R];
-        float avg = 0.0f;
-        if (d < ID) {
-            const half* sav = idx_saved_all + static_cast<size_t>(l) * 4 * ID;
-            avg = 0.25f * (__half2float(sav[0 * ID + d])
-                         + __half2float(sav[1 * ID + d])
-                         + __half2float(rep[0 * ID + d])
-                         + __half2float(rep[1 * ID + d]));
-            float sq = avg * avg;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
-            if ((d & 31) == 0) s_red[d >> 5] = sq;
-        }
-        __syncthreads();
-        if (d == 0) {
-            s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(ID) + ModelConfig::RMS_NORM_EPS);
-        }
-        __syncthreads();
-
-        float kn = 0.0f;
-        if (d < ID) {
-            kn = avg * s_red[0] * idx_k_norms.p[l][d];
-            if (d < R) s_k[d] = kn;
-        }
-        __syncthreads();
-        if (d < ID) {
-            if (d < R) {
-                const int pair = (d < HALF_R) ? d : (d - HALF_R);
-                const float start_pos = qsa_rope_pos(pair, dst_pos - 3);
-                const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
-                float cs, sn;
-                sincosf(start_pos * inv_freq, &sn, &cs);
-                kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
-                                  : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const size_t soff = (static_cast<size_t>(src_eff) * 2 + h) * D + d;
+            const size_t doff = (static_cast<size_t>(dst_eff) * 2 + h) * D + d;
+            dk[doff] = sk[soff];
+            dv[doff] = sv[soff];
+            if (d < 8) {
+                const size_t ssc = (static_cast<size_t>(src_eff) * 2 + h) * 8 + d;
+                const size_t dsc = (static_cast<size_t>(dst_eff) * 2 + h) * 8 + d;
+                dks[dsc] = sks[ssc];
+                dvs[dsc] = svs[ssc];
             }
-            const int blk_id = dst_pos >> 2;
-            if (blk_id < vram_blocks) {
-                idx_pool[(static_cast<size_t>(l) * vram_blocks + blk_id) * ID + d] = __float2half(kn);
-            } else if (t2_idx != nullptr) {
-                t2_idx[(static_cast<size_t>(l) * t2_blocks + (blk_id - vram_blocks)) * ID + d] = __float2half(kn);
+        }
+
+        if (d < ID) {
+            rep[static_cast<size_t>(dst_slot) * ID + d] = rep[static_cast<size_t>(src_slot) * ID + d];
+        }
+        __syncthreads();
+
+        if ((dst_pos & 3) == 3) {
+            __shared__ float s_red[4];
+            __shared__ float s_k[R];
+            float avg = 0.0f;
+            if (d < ID) {
+                auto load_raw = [&](int p) -> float {
+                    if (p < past_len_before) return __half2float(sav[(p & 3) * ID + d]);
+                    return __half2float(rep[static_cast<size_t>(p - past_len_before) * ID + d]);
+                };
+                avg = 0.25f * (load_raw(dst_pos - 3) + load_raw(dst_pos - 2)
+                             + load_raw(dst_pos - 1) + load_raw(dst_pos));
+                float sq = avg * avg;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+                if ((d & 31) == 0) s_red[d >> 5] = sq;
             }
+            __syncthreads();
+            if (d == 0) {
+                s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(ID) + ModelConfig::RMS_NORM_EPS);
+            }
+            __syncthreads();
+
+            float kn = 0.0f;
+            if (d < ID) {
+                kn = avg * s_red[0] * idx_k_norms.p[l][d];
+                if (d < R) s_k[d] = kn;
+            }
+            __syncthreads();
+            if (d < ID) {
+                if (d < R) {
+                    const int pair = (d < HALF_R) ? d : (d - HALF_R);
+                    const float start_pos = qsa_rope_pos(pair, dst_pos - 3);
+                    const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
+                    float cs, sn;
+                    sincosf(start_pos * inv_freq, &sn, &cs);
+                    kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
+                                      : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
+                }
+                const int blk_id = dst_pos >> 2;
+                if (blk_id < vram_blocks) {
+                    idx_pool[(static_cast<size_t>(l) * vram_blocks + blk_id) * ID + d] = __float2half(kn);
+                } else if (t2_idx != nullptr) {
+                    t2_idx[(static_cast<size_t>(l) * t2_blocks + (blk_id - vram_blocks)) * ID + d] = __float2half(kn);
+                }
+            }
+            __syncthreads();
         }
     }
 }
@@ -3221,9 +3245,11 @@ void launch_compact_qsa_branch_b(
     int past_len_before,
     int branch_b_idx,
     cudaStream_t stream,
-    const Tier2ColdKvPool* tier2
+    const Tier2ColdKvPool* tier2,
+    int fork_depth,
+    int count
 ) {
-    if (branch_b_idx <= 1) return;
+    if (count <= 0 || branch_b_idx <= fork_depth + 1) return;
     QsaIdxNormPtrs ptrs{};
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         if (weights.layers[l].is_qsa) {
@@ -3235,7 +3261,7 @@ void launch_compact_qsa_branch_b(
     qsa_compact_branch_b_kernel<<<ModelConfig::NUM_QSA_LAYERS, 256, 0, stream>>>(
         kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
         kv.idx_raw_saved, kv.idx_raw_replay, ptrs,
-        past_len_before, branch_b_idx, kv.max_tokens, vram_blocks,
+        past_len_before, branch_b_idx, fork_depth, count, kv.max_tokens, vram_blocks,
         has_t2 ? tier2->d_k_int8 : nullptr,
         has_t2 ? tier2->d_v_int8 : nullptr,
         has_t2 ? tier2->d_k_scale : nullptr,
@@ -3262,7 +3288,9 @@ void qsa_kv_norm_rope_f16_kernel(
     const int32_t* __restrict__ d_branch_b_idx = nullptr)
 {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
     constexpr int D = ModelConfig::QSA_HEAD_DIM;  // 256
     constexpr int R = ModelConfig::QSA_ROPE_DIM;  // 64
     constexpr int HALF_R = R / 2;                 // 32
@@ -4327,7 +4355,12 @@ void launch_qsa_forward(
     void* lin_scratch = sb.alloc((M > 1024) ? (96ULL << 20) : (64ULL << 20));
 
     // 1. Fused EXL3 6-bpw projections: Q(+gate), K, V, and Indexer QK in 3 launches (not 12!)
-    if (M <= 8) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    constexpr int QSA_MAX_DEC_M = DualSlotRecurrentState::MAX_VERIFY_TOK;
+#else
+    constexpr int QSA_MAX_DEC_M = 8;
+#endif
+    if (M <= QSA_MAX_DEC_M) {
         Exl3MultiProj6 spec{};
         spec.count = 4;
         spec.w[0] = &qsa.q_proj;        spec.y_f32[0] = qg_f32;
@@ -4362,7 +4395,7 @@ void launch_qsa_forward(
     half*   idx_pool_l= kv.idx_pool + qsa_ord * l_idx_stride;
     half*   idx_raw_l = kv.idx_raw  + static_cast<size_t>(qsa_ord) * 4 * 128;
     half*   idx_sav_l = speculative_verify ? (kv.idx_raw_saved  + static_cast<size_t>(qsa_ord) * 4 * 128) : nullptr;
-    half*   idx_rep_l = speculative_verify ? (kv.idx_raw_replay + static_cast<size_t>(qsa_ord) * 8 * 128) : nullptr;
+    half*   idx_rep_l = speculative_verify ? (kv.idx_raw_replay + static_cast<size_t>(qsa_ord) * DualSlotRecurrentState::MAX_VERIFY_TOK * 128) : nullptr;
 
     int8_t* t2_k_l   = nullptr;
     int8_t* t2_v_l   = nullptr;
@@ -4499,7 +4532,7 @@ void launch_qsa_forward(
         sel_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(M) * 512);
         sel_cnts = sb.alloc_typed<int32_t>(M);
 
-        if ((M > 8 || coarse_8x) && cublas != nullptr && d_past_len == nullptr && score_stride > 0) {
+        if ((M > QSA_MAX_DEC_M || coarse_8x) && cublas != nullptr && d_past_len == nullptr && score_stride > 0) {
             // Bounded-memory tiled Tensor-Core scoring + Top-512 selection (works across VRAM + Tier-2 up to 2M+ ctx!)
             const int total_q = M * 4 * 128;
             auto* idx_q_f16 = sb.alloc_typed<half>(total_q);
@@ -4753,7 +4786,7 @@ void launch_qsa_forward(
         const uint8_t* tiles_l = kv.kvarn_tiles + qsa_ord * l_tile_stride;
         const int v_bits = (kv.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
 
-        if (M <= 8 && !coarse_8x) {
+        if (M <= QSA_MAX_DEC_M && !coarse_8x) {
             const int S_SPLITS = (M == 1) ? 32 : ((M <= 3) ? 16 : 8);
             const size_t n_slots = static_cast<size_t>(M) * 16 * S_SPLITS;
             auto* p_max = sb.alloc_typed<float>(n_slots);
@@ -4801,7 +4834,7 @@ void launch_qsa_forward(
         return;
     }
 
-    if (M <= 8 && !coarse_8x) {
+    if (M <= QSA_MAX_DEC_M && !coarse_8x) {
         if (use_sparse) {
             // 64..128 CTA GQA-8 Shared-KV Split-KV FlashDecoding (8x less KV DRAM + 4x higher SM occupancy!)
             const int S_SPLITS = (M == 1) ? 32 : ((M <= 3) ? 16 : 8);

@@ -27,10 +27,10 @@ struct DualSlotRecurrentState {
     // 1x PLE dilated conv1d state: [2 slots][8192 ch][9] fp16 = 0.28 MiB
     half*  ple_conv[2]  = {nullptr, nullptr};
 
-    // Transient verify replay ring for M <= 8 tokens (~432 KiB total):
+    // Transient verify replay ring for M <= 16 tokens (~864 KiB total):
     // Stores post-conv (q, k, v, g, beta) for the last speculative verify step so partial accept (a < K)
     // replays only tokens 0..a across all 30 layers simultaneously in ~18 us!
-    static constexpr int MAX_VERIFY_TOK = 8;
+    static constexpr int MAX_VERIFY_TOK = 16;
     float* gdn_replay_k    = nullptr; // [30][8][16][128] (post-L2norm)
     float* gdn_replay_v    = nullptr; // [30][8][32][128]
     float* gdn_replay_g    = nullptr; // [30][8][32]
@@ -306,11 +306,14 @@ void launch_gdn_forward(
     const int32_t* d_branch_b_idx = nullptr          // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
 );
 
-// Compact winning Branch B slot `branch_b_idx` -> slot 1 in GDN + PLE replay rings before partial commit
+// Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
+// `[fork_depth + 1 .. fork_depth + count]` in GDN + PLE replay rings before partial commit.
 void launch_compact_recurrent_branch_b(
     DualSlotRecurrentState& state,
     int branch_b_idx,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int fork_depth = 0,
+    int count = 1
 );
 
 // Commit accepted tokens `num_accepted` (in 1..K+1) after speculative verify:
@@ -368,14 +371,17 @@ void launch_qsa_forward(
     const int32_t* d_branch_b_idx = nullptr       // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
 );
 
-// Compact winning Branch B slot `past_len_before + branch_b_idx` -> `past_len_before + 1` in QSA KV + indexer
+// Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
+// `[fork_depth + 1 .. fork_depth + count]` in QSA KV + indexer before partial commit.
 void launch_compact_qsa_branch_b(
     QsaPagedKvCache& kv,
     const Qwen4ModelWeights& weights,
     int past_len_before,
     int branch_b_idx,
     cudaStream_t stream,
-    const Tier2ColdKvPool* tier2 = nullptr
+    const Tier2ColdKvPool* tier2 = nullptr,
+    int fork_depth = 0,
+    int count = 1
 );
 
 // Commit accepted tokens `num_accepted` (in 1..total_verify) for all 10 QSA layers' indexer tail buffer

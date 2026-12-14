@@ -264,7 +264,9 @@ void ple_dilated_conv_add_kernel(
     constexpr int C = ModelConfig::HC_FLAT_DIM;        // 8192
     constexpr int S = ModelConfig::PLE_CONV_STATE_LEN; // 9
     constexpr int DIL = ModelConfig::PLE_CONV_DILATION;// 3
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -281,19 +283,25 @@ void ple_dilated_conv_add_kernel(
     }
 
     auto read_at = [&](int pos_in_stream) -> float {
-        // pos_in_stream in [0 .. S + M - 1]
         if (pos_in_stream < S) return hist[pos_in_stream];
         return __half2float(normed_conv[static_cast<size_t>(pos_in_stream - S) * C + c]);
+    };
+    auto read_at_b = [&](int pos_in_stream) -> float {
+        if (pos_in_stream < S) return hist[pos_in_stream];
+        const int idx = pos_in_stream - S;
+        const int slot = (idx <= fork_d) ? idx : (branch_b + (idx - fork_d - 1));
+        return __half2float(normed_conv[static_cast<size_t>(slot) * C + c]);
     };
 
     for (int t = 0; t < M; ++t) {
         float y;
-        if (branch_b > 0 && t == branch_b) {
-            // Logical position is t_eff = 1 (parent = 0); dilated history taps (-8, -5, -2) come from hist[1, 4, 7]
-            y = w0 * hist[1] + w1 * hist[4] + w2 * hist[7]
-              + w3 * __half2float(normed_conv[static_cast<size_t>(t) * C + c]);
+        if (branch_b > 0 && t >= branch_b) {
+            const int cur_b = S + fork_d + 1 + (t - branch_b);
+            y = w0 * read_at_b(cur_b - 3 * DIL)
+              + w1 * read_at_b(cur_b - 2 * DIL)
+              + w2 * read_at_b(cur_b - 1 * DIL)
+              + w3 * read_at_b(cur_b);
         } else {
-            // Full padded stream index of current token t is S + t
             const int cur = S + t;
             y = w0 * read_at(cur - 3 * DIL)
               + w1 * read_at(cur - 2 * DIL)
@@ -478,21 +486,27 @@ void launch_ple_engram_forward(
     // 2. Project key [M, 8192] = emb @ key_proj^T and value [M, 2048] = emb @ value_proj^T
     // 3. Norm key/query -> per-stream dot -> signed_sqrt gate -> gated value -> conv norm
     dim3 grid_mh(M, ModelConfig::HC_MULT);
-    if (M <= 8) {
+    if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK) {
         const int total_rows = ModelConfig::HC_FLAT_DIM + ModelConfig::HIDDEN_SIZE; // 10,240
-        auto dispatch_ple = [&]<int MF>() {
-            ple_key_val_proj_decode_kernel<MF><<<total_rows / 8, 256, 0, stream>>>(
-                emb_f16, ple.key_proj, ple.value_proj, key_f32, val_f32);
-        };
-        switch (M) {
-            case 1: dispatch_ple.template operator()<1>(); break;
-            case 2: dispatch_ple.template operator()<2>(); break;
-            case 3: dispatch_ple.template operator()<3>(); break;
-            case 4: dispatch_ple.template operator()<4>(); break;
-            case 5: dispatch_ple.template operator()<5>(); break;
-            case 6: dispatch_ple.template operator()<6>(); break;
-            case 7: dispatch_ple.template operator()<7>(); break;
-            default: dispatch_ple.template operator()<8>(); break;
+        for (int off = 0; off < M; off += 8) {
+            const int mb = std::min(8, M - off);
+            auto dispatch_ple = [&]<int MF>() {
+                ple_key_val_proj_decode_kernel<MF><<<total_rows / 8, 256, 0, stream>>>(
+                    emb_f16 + static_cast<size_t>(off) * ModelConfig::PLE_EMBED_DIM,
+                    ple.key_proj, ple.value_proj,
+                    key_f32 + static_cast<size_t>(off) * ModelConfig::HC_FLAT_DIM,
+                    val_f32 + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE);
+            };
+            switch (mb) {
+                case 1: dispatch_ple.template operator()<1>(); break;
+                case 2: dispatch_ple.template operator()<2>(); break;
+                case 3: dispatch_ple.template operator()<3>(); break;
+                case 4: dispatch_ple.template operator()<4>(); break;
+                case 5: dispatch_ple.template operator()<5>(); break;
+                case 6: dispatch_ple.template operator()<6>(); break;
+                case 7: dispatch_ple.template operator()<7>(); break;
+                default: dispatch_ple.template operator()<8>(); break;
+            }
         }
         ple_norm_dot_gate_kernel<float><<<grid_mh, 256, 0, stream>>>(
             key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
@@ -560,7 +574,7 @@ void launch_ple_engram_forward(
     // 4. Dilated conv1d (k=4, dil=3, state_len=9) + SiLU + add into streams in-place
     const half* conv_in = state.ple_conv[state.committed];
     half* conv_out = speculative_verify ? state.ple_conv[state.working] : state.ple_conv[state.committed];
-    if (M > 8) {
+    if (M > DualSlotRecurrentState::MAX_VERIFY_TOK) {
         ple_dilated_conv_add_prefill_kernel<<<dim3(ModelConfig::HC_FLAT_DIM / 256, M), 256, 0, stream>>>(
             normed_conv, gated_f32, ple.conv1d, conv_in, streams_f32, M, reset_per_64, span_reset_mask);
         if (!reset_per_64) {
