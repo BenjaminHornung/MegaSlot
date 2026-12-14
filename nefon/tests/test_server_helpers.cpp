@@ -854,6 +854,8 @@ void test_web_ui_telemetry() {
           "web_tools blocks non-canonical IPv6 loopback");
     check(!web_tools::is_safe_public_http_url("http://[fe90::1]/"),
           "web_tools blocks fe80::/10 link-local IPv6");
+    check(!web_tools::is_safe_public_http_url("https://example.com./"),
+          "web_tools rejects trailing-dot FQDN to keep CURLOPT_RESOLVE exact");
 
     std::string readable = web_tools::html_to_readable_text(
         "<html><head><style>body{color:red}</style><script>alert(1)</script></head>"

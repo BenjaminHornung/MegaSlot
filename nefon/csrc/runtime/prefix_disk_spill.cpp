@@ -395,7 +395,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.comp_start = pw.st_meta.comp_start;
         hdr.comp_end = pw.st_meta.comp_end;
         hdr.n_tiles = std::clamp(pw.st_meta.n_tiles, 0, MAX_HDR_TILES);
-        hdr.flags = pw.st_meta.kv_has_exact_mask ? 1u : 0u;
+        hdr.flags = (pw.st_meta.kv_has_exact_mask ? 1u : 0u) | (kv_layout_tag_ << KV_LAYOUT_SHIFT);
         hdr.ple_last_ids[0] = pw.st_meta.ple_last_ids[0];
         hdr.ple_last_ids[1] = pw.st_meta.ple_last_ids[1];
         hdr.payload_bytes = pw.payload.size();

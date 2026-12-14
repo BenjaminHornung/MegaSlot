@@ -193,8 +193,7 @@ inline bool parse_http_url(std::string_view url, ParsedUrl& out, std::string* re
         }
     }
     if (out.host.empty()) return fail("Empty host");
-    // Strip trailing dot on FQDN if present
-    while (out.host.size() > 1 && out.host.back() == '.') out.host.pop_back();
+    if (out.host.back() == '.') return fail("Trailing dot in hostname is not allowed");
     if (!port_str.empty()) {
         int p = 0;
         for (char ch : port_str) {
