@@ -1055,6 +1055,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             char cbuf[16];
             std::snprintf(cbuf, sizeof(cbuf), "%d", cfg_.max_prefill_chunk);
             setenv("HF_PREFILL_CHUNK", cbuf, 1);
+        } else if (prop.integrated == 0 && prop.multiProcessorCount >= 36 &&
+                   guard.max_prefill_chunk >= 2048 && cfg_.max_prefill_chunk < 2048 &&
+                   std::getenv("HF_PREFILL_CHUNK") == nullptr) {
+            cfg_.max_prefill_chunk = 2048;
         }
         if (guard.prefer_fused_exl3_prefill && std::getenv("HF_EXL3_CUBLAS_EXPLICIT") == nullptr) {
             const char* cm = std::getenv("HF_EXL3_CUBLAS");
