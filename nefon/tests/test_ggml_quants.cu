@@ -275,6 +275,77 @@ int main() {
                 std::fprintf(stderr, "FAIL on MoE Batched M=4!\n");
                 return 1;
             }
+
+            // 5. Expert-Grouped TILE_T=8 M=6 parity check (multiple tokens sharing experts, cnt=1..6!)
+            {
+                const int MG = 6;
+                std::vector<float> xg(MG * H), yg_ref(MG * H, 0.0f), yg_gpu(MG * H, 0.0f);
+                for (auto& v : xg) v = x_dist(rng);
+                std::vector<std::vector<int>> exp_toks(E);
+                for (int m = 0; m < MG; ++m) {
+                    exp_toks[0].push_back(m);           // cnt=6 (multi-token tile)
+                    exp_toks[1 + (m % 2)].push_back(m); // cnt=3 (multi-token tile)
+                    exp_toks[3 + m].push_back(m);       // cnt=1 (fast single-token tile)
+                }
+                std::vector<void*> h_tg, h_tu, h_td2;
+                std::vector<int32_t> h_tpo, h_tcnt, h_ptok;
+                std::vector<float> h_pw;
+                int ntiles = 0, npairs = 0;
+                for (int e = 0; e < E; ++e) {
+                    if (exp_toks[e].empty()) continue;
+                    h_tg.push_back(dg_ptrs[e]);
+                    h_tu.push_back(du_ptrs[e]);
+                    h_td2.push_back(dd_ptrs[e]);
+                    h_tpo.push_back(npairs);
+                    h_tcnt.push_back(int(exp_toks[e].size()));
+                    ++ntiles;
+                    for (int m : exp_toks[e]) {
+                        h_ptok.push_back(m);
+                        h_pw.push_back(w_e[e]);
+                        moe_expert_accum_cpu(g_type, hg[e].data(), u_type, hu[e].data(), d_type, hd[e].data(),
+                                             xg.data() + size_t(m) * H, yg_ref.data() + size_t(m) * H, w_e[e], H, FF);
+                        ++npairs;
+                    }
+                }
+                void **dtg = nullptr, **dtu = nullptr, **dtd = nullptr;
+                int32_t *dtpo = nullptr, *dtcnt = nullptr, *dptok = nullptr;
+                float *dxg = nullptr, *dyg = nullptr, *dig = nullptr, *dpw = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&dtg, ntiles * sizeof(void*)));
+                HF_CUDA_CHECK(cudaMalloc(&dtu, ntiles * sizeof(void*)));
+                HF_CUDA_CHECK(cudaMalloc(&dtd, ntiles * sizeof(void*)));
+                HF_CUDA_CHECK(cudaMalloc(&dtpo, ntiles * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMalloc(&dtcnt, ntiles * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMalloc(&dptok, npairs * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMalloc(&dpw, npairs * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dxg, MG * H * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dyg, MG * H * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dig, npairs * FF * sizeof(float)));
+                HF_CUDA_CHECK(cudaMemset(dyg, 0, MG * H * sizeof(float)));
+                HF_CUDA_CHECK(cudaMemcpy(dtg, h_tg.data(), ntiles * sizeof(void*), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dtu, h_tu.data(), ntiles * sizeof(void*), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dtd, h_td2.data(), ntiles * sizeof(void*), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dtpo, h_tpo.data(), ntiles * sizeof(int32_t), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dtcnt, h_tcnt.data(), ntiles * sizeof(int32_t), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dptok, h_ptok.data(), npairs * sizeof(int32_t), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dpw, h_pw.data(), npairs * sizeof(float), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dxg, xg.data(), MG * H * sizeof(float), cudaMemcpyHostToDevice));
+
+                launch_ggml_moe_grouped_gate_up_silu(g_type, u_type, dtg, dtu, dtpo, dtcnt, dptok, dxg, dig, ntiles, H, FF, nullptr);
+                launch_ggml_moe_grouped_down_accum(d_type, dtd, dtpo, dtcnt, dptok, dpw, dig, dyg, ntiles, H, FF, nullptr);
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                HF_CUDA_CHECK(cudaMemcpy(yg_gpu.data(), dyg, MG * H * sizeof(float), cudaMemcpyDeviceToHost));
+
+                float gdiff = 0.0f;
+                for (int i = 0; i < MG * H; ++i) gdiff = std::max(gdiff, std::fabs(yg_ref[i] - yg_gpu[i]));
+                std::printf("  MoE Grouped TILE_T=8 M=6 (%d tiles, %d pairs): max_diff=%.2e\n", ntiles, npairs, gdiff);
+                if (gdiff > 1e-4f || std::isnan(gdiff)) {
+                    std::fprintf(stderr, "FAIL on MoE Grouped TILE_T=8!\n");
+                    return 1;
+                }
+                (void)cudaFree(dtg); (void)cudaFree(dtu); (void)cudaFree(dtd);
+                (void)cudaFree(dtpo); (void)cudaFree(dtcnt); (void)cudaFree(dptok);
+                (void)cudaFree(dpw); (void)cudaFree(dxg); (void)cudaFree(dyg); (void)cudaFree(dig);
+            }
             (void)cudaFree(d_pg); (void)cudaFree(d_pu); (void)cudaFree(d_td);
             (void)cudaFree(d_pt); (void)cudaFree(d_tp); (void)cudaFree(d_toff);
             (void)cudaFree(d_xb); (void)cudaFree(d_yb); (void)cudaFree(d_ib); (void)cudaFree(d_tw);

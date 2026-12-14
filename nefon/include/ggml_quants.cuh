@@ -150,6 +150,34 @@ void launch_ggml_moe_batched_down_accum(
     int M, int H, int FF,
     cudaStream_t stream);
 
+// Expert-grouped multi-token (TILE_T=8) direct-quant MoE:
+// Reads each expert's gate/up/down weights ONCE per tile of up to 8 tokens (up to 8x less GDDR6 traffic!).
+// Each tile t in [0..num_tiles-1] owns expert (tile_gate[t], tile_up[t], tile_down[t]) and
+// `tile_cnt[t]` (1..8) pairs starting at `tile_pair_off[t]` in `d_pair_tok` / `d_pair_w` / `inter_f32`.
+void launch_ggml_moe_grouped_gate_up_silu(
+    uint32_t gate_type, uint32_t up_type,
+    const void* const* d_tile_gate_ptrs, // [num_tiles]
+    const void* const* d_tile_up_ptrs,   // [num_tiles]
+    const int32_t* d_tile_pair_off,      // [num_tiles]
+    const int32_t* d_tile_cnt,           // [num_tiles] (1..8)
+    const int32_t* d_pair_tok,           // [total_pairs]
+    const float* x_f32,                  // [M, H]
+    float* inter_f32,                    // [total_pairs, FF]
+    int num_tiles, int H, int FF,
+    cudaStream_t stream);
+
+void launch_ggml_moe_grouped_down_accum(
+    uint32_t down_type,
+    const void* const* d_tile_down_ptrs, // [num_tiles]
+    const int32_t* d_tile_pair_off,      // [num_tiles]
+    const int32_t* d_tile_cnt,           // [num_tiles] (1..8)
+    const int32_t* d_pair_tok,           // [total_pairs]
+    const float* d_pair_w,               // [total_pairs]
+    const float* inter_f32,              // [total_pairs, FF]
+    float* y_out_f32,                    // [M, H] (accumulated via atomicAdd!)
+    int num_tiles, int H, int FF,
+    cudaStream_t stream);
+
 // Fused M=1 single-expert Gate+Up+SiLU (for dense Shared Expert: avoids 3 launches + intermediate buffer)
 void launch_ggml_gate_up_silu_single_m1(
     uint32_t gate_type, const void* gate_dev,
