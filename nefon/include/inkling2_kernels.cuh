@@ -55,7 +55,8 @@ void launch_l2_clip_bf16(
     float log_alpha,
     float log_n_floor,
     cudaStream_t stream,
-    const int32_t* d_pos = nullptr);
+    const int32_t* d_pos = nullptr,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Static causal depthwise short convolution (kernel_size = 4):
 //   weight: [C, 4] FP32 in PyTorch Conv1d order (weight[c*4 + 0] = lag 3, weight[c*4 + 3] = lag 0)
@@ -70,7 +71,8 @@ void launch_sconv_static_bf16(
     int num_tokens,
     int channels,
     cudaStream_t stream,
-    float* hist_out = nullptr);
+    float* hist_out = nullptr,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Dynamic causal depthwise short convolution (kernel_size = 4):
 //   static_w: [4, C] FP32 where static_w[lag * C + c] weights x[t - lag] (lag 0 = current)
@@ -87,7 +89,8 @@ void launch_sconv_dynamic_bf16(
     int num_heads,
     int head_dim,
     cudaStream_t stream,
-    float* hist_out = nullptr);
+    float* hist_out = nullptr,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Reconstruct exact conv_state[C, 3] after accepting `num_accepted` tokens (1..K) from a verify step:
 //   pre_state: [C, 3] saved before verify
@@ -113,6 +116,42 @@ void launch_sconv_commit_state_batched(
     int num_entries,
     int max_channels,
     int num_accepted,
+    cudaStream_t stream);
+
+// Batched conv-state snapshot across all logical layers before speculative verify (192 memcpys -> 1 launch).
+void launch_sconv_snapshot_state_batched(
+    const SconvCommitEntry* d_entries,
+    int num_entries,
+    int max_channels,
+    cudaStream_t stream);
+
+struct Ink2BranchBCompactEntry {
+    __nv_bfloat16* k_cache;
+    __nv_bfloat16* v_cache;
+    int8_t*        k_cache_i8;
+    int8_t*        v_cache_i8;
+    __nv_bfloat16* k_scale;
+    __nv_bfloat16* v_scale;
+    __nv_bfloat16* k_blk_min;
+    __nv_bfloat16* k_blk_max;
+    float*         k_conv_hist;
+    float*         v_conv_hist;
+    float*         attn_conv_hist;
+    float*         mlp_conv_hist;
+    int            cache_slots;
+    int            use_int8_kv;
+    int            is_global;
+};
+
+// Batched Branch-B slot compaction across all 48 logical layers (KV + scales + Quest MinMax + 4x conv_hist).
+void launch_inkling2_compact_verify_branch_b(
+    const Ink2BranchBCompactEntry* d_entries,
+    int num_layers,
+    int num_kv_heads,
+    int hidden_size,
+    int base_pos,
+    int branch_b_idx,
+    int fork_depth,
     cudaStream_t stream);
 
 // Block Attention Residual (Inkling2LoopBlockAttentionResidual & MessageAttentionResidual):
@@ -535,7 +574,8 @@ void launch_inkling2_attention_bf16(
     const int32_t* d_pos = nullptr,
     float* split_scratch = nullptr,
     const float* kv_logit_bias = nullptr,
-    int max_splits = 8);
+    int max_splits = 8,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Training-free PHOTON C=4 RMS-preserving pooling (4 consecutive tokens -> 1 coarse token):
 void launch_photon_rms_pool4_f32(
@@ -633,7 +673,8 @@ void launch_inkling2_attention_int8kv(
     const __nv_bfloat16* k_blk_min = nullptr,
     const __nv_bfloat16* k_blk_max = nullptr,
     int32_t* sparse_blk_scratch = nullptr,
-    int max_splits = 8);
+    int max_splits = 8,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Relative position logits: out[t, h, e] = sum_{r=0..d_rel-1} rel_st[t, h, r] * rel_proj[r, e]
 // Replaces hipblasGemmEx for M=1 decode so the entire decode pass is 100% HIP-graph capturable.
@@ -743,7 +784,8 @@ void launch_sconv_kv_write_small_m_bf16(
     int cache_slots,
     float qk_clip_threshold,
     float rms_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Fused M=1 SWA ShortConv + L2Clip(K) + RMSNorm(V) + KV Ring Write (5 launches -> 1 launch).
 void launch_sconv_kv_write_m1_bf16(
@@ -773,7 +815,8 @@ void launch_sconv_static_add_f32(
     int num_tokens,
     int channels,
     cudaStream_t stream,
-    float* hist_out = nullptr);
+    float* hist_out = nullptr,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Fused M=1..16 L2Clip(d_rel<=32) + Relative Position Logits (2 launches -> 1 launch).
 void launch_rel_l2clip_logits_small_m_bf16(
@@ -791,7 +834,8 @@ void launch_rel_l2clip_logits_small_m_bf16(
     const int32_t* d_pos,
     float log_alpha,
     float log_n_floor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Fused M=1 L2Clip(d_rel=16) + Relative Position Logits (2 launches -> 1 launch).
 void launch_rel_l2clip_logits_m1_bf16(
@@ -1025,7 +1069,8 @@ void launch_sconv_dynamic_kv_write_int8_small_m_bf16(
     int cache_slots,
     float qk_clip_threshold,
     float rms_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Fused M=1 Q4 output projection + Static ShortConv + Residual Add (FP32) (2 launches -> 1 launch).
 void launch_gemv_q4_sconv_add_m1_f32(

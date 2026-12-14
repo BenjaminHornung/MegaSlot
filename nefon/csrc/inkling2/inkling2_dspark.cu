@@ -821,7 +821,9 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
     int32_t* __restrict__ prev_tok,
     float* __restrict__ conf_out,
     float* __restrict__ cand_probs_out,
-    const int32_t* __restrict__ d_meta)
+    const int32_t* __restrict__ d_meta,
+    int32_t* __restrict__ alt_out = nullptr,
+    float* __restrict__ alt_conf_out = nullptr)
 {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -839,6 +841,8 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
     __shared__ float sm_v[8];
     __shared__ int32_t sm_id[8];
     __shared__ float sm_max;
+    __shared__ float sm_alt_v;
+    __shared__ int32_t sm_alt_id;
     __shared__ float sm_q[256];
     if (lane == 0) { sm_v[warp] = best_v; sm_id[warp] = best_id; }
     __syncthreads();
@@ -854,6 +858,33 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
         if (lane == 0) {
             sm_max = v;
             sm_id[0] = id;
+        }
+    }
+    __syncthreads();
+
+    // Runner-up candidate (second-best distinct token ID for zero-cost 2-branch tree verify)
+    const int32_t top1_id = sm_id[0];
+    const bool valid_alt = (tid < K_cand && cand_ids[tid] != top1_id);
+    float av = valid_alt ? my_score : -1e30f;
+    int32_t aid = valid_alt ? cand_ids[tid] : -1;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, av, offset);
+        int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, aid, offset);
+        if (ov > av) { av = ov; aid = oid; }
+    }
+    if (lane == 0) { sm_v[warp] = av; sm_id[warp] = aid; }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm_v[lane] : -1e30f;
+        int32_t id = (lane < 8) ? sm_id[lane] : -1;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, v, offset);
+            int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, id, offset);
+            if (ov > v) { v = ov; id = oid; }
+        }
+        if (lane == 0) {
+            sm_alt_v = v;
+            sm_alt_id = id;
         }
     }
     __syncthreads();
@@ -884,13 +915,16 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
 
     const float z = sm_z;
     const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+    const float sc_alt = (sm_alt_id >= 0) ? (kSoftcap * tanhf(sm_alt_v * (1.0f / kSoftcap))) : -1e30f;
+    const float alt_p = (sm_alt_id >= 0) ? (__expf((sc_alt - max_v) * scale) * inv_z) : 0.0f;
 
     if (inv_temp <= 0.0f) {
         if (tid == 0) {
-            const int32_t id = sm_id[0];
-            draft_out[step] = id;
-            *prev_tok = id;
+            draft_out[step] = top1_id;
+            *prev_tok = top1_id;
             if (conf_out) conf_out[step] = inv_z;
+            if (alt_out) alt_out[step] = sm_alt_id;
+            if (alt_conf_out) alt_conf_out[step] = alt_p;
         }
     } else {
         const float q = e_val * inv_z;
@@ -915,7 +949,9 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
             const int32_t id = cand_ids[chosen];
             draft_out[step] = id;
             *prev_tok = id;
-            if (conf_out) conf_out[step] = inv_z;
+            if (conf_out) conf_out[step] = sm_q[chosen];
+            if (alt_out) alt_out[step] = (id != top1_id) ? top1_id : sm_alt_id;
+            if (alt_conf_out) alt_conf_out[step] = (id != top1_id) ? inv_z : alt_p;
         }
     }
 }
@@ -1351,6 +1387,8 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
     d_cand_probs_  = arena.alloc_typed<float>(size_t(B - 1) * K_CAND);
     d_draft_out_   = arena.alloc_typed<int32_t>(B - 1);
     d_draft_conf_  = arena.alloc_typed<float>(B - 1);
+    d_alt_out_     = arena.alloc_typed<int32_t>(B - 1);
+    d_alt_conf_    = arena.alloc_typed<float>(B - 1);
     d_draft_meta_  = arena.alloc_typed<int32_t>(6);
 
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1539,7 +1577,7 @@ int DSparkDrafter::draft_block8(
 
             k_dspark_argmax_cand<<<1, 256, 0, stream>>>(
                 d_cand_scores_, cids, K_CAND, s, d_draft_out_, d_anchor_id_,
-                d_draft_conf_, d_cand_probs_, d_draft_meta_);
+                d_draft_conf_, d_cand_probs_, d_draft_meta_, d_alt_out_, d_alt_conf_);
         }
         mark(4);
     };
@@ -1561,6 +1599,8 @@ int DSparkDrafter::draft_block8(
     if (out_conf != nullptr) {
         HF_CUDA_CHECK(cudaMemcpyAsync(out_conf, d_draft_conf_, (B - 1) * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_alt_out_, d_alt_out_, (B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_alt_conf_, d_alt_conf_, (B - 1) * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (stoch_out != nullptr && inv_temp > 0.0f) {
         HF_CUDA_CHECK(cudaMemcpyAsync(stoch_out->cand_ids, d_cand_ids_,
                                       size_t(B - 1) * K_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));

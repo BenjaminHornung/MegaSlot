@@ -44,6 +44,8 @@ public:
                      uint32_t rng_seed = 0, StochasticOut* stoch_out = nullptr);
 
     bool is_ready() const { return ready_; }
+    int32_t last_alt_tok(int s) const { return (s >= 0 && s < B - 1) ? h_alt_out_[s] : -1; }
+    float   last_alt_conf(int s) const { return (s >= 0 && s < B - 1) ? h_alt_conf_[s] : 0.0f; }
 
 private:
     struct LayerWeights {
@@ -139,6 +141,10 @@ private:
     float* d_cand_probs_       = nullptr; // [7, K_CAND] exact Top-256 q_probs for stochastic Leviathan verify
     int32_t* d_draft_out_      = nullptr; // [7]
     float* d_draft_conf_       = nullptr; // [7]
+    int32_t* d_alt_out_        = nullptr; // [7] runner-up candidate ID per slot
+    float* d_alt_conf_         = nullptr; // [7] runner-up probability per slot
+    int32_t h_alt_out_[7]      = {-1, -1, -1, -1, -1, -1, -1};
+    float   h_alt_conf_[7]     = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     int32_t* d_draft_meta_     = nullptr; // [6]: {anchor_tok, anchor_pos, ctx_min_pos, fidx, inv_temp_bits, rng_seed}
 
     cudaGraph_t graph_draft_          = nullptr;

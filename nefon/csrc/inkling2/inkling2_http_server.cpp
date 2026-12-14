@@ -192,12 +192,12 @@ int draft_ngram_tokens(
 
 // Choose adaptive draft length n_draft in {0, 2..max_d} maximizing E[tokens] / verify_cost(1 + n_draft).
 // For MoE verify (Inkling-2 EXL3), verify has a fixed multi-expert step cost above M=1:
-//   RX 7900 XTX: M=1 ~11.1ms, K=4 ~20.4ms (1.83x), K=8 ~24.4ms (2.19x) -> cost(n) = 1.56 + 0.09*n.
+//   RX 7900 XTX: M=1 ~10.96ms, K=4 ~19.16+1.94ms (1.92x), K=8 ~21.46+1.94ms (2.13x) -> cost(n) = 1.75 + 0.055*n.
 int choose_adaptive_draft_len(const float conf[7], int max_d, bool is_igpu, bool dspark_moe_cost = false) {
     if (max_d < 2) return 0;
     const int limit = std::min(7, max_d);
-    const float base  = dspark_moe_cost ? (is_igpu ? 2.00f : 1.56f) : 1.0f;
-    const float slope = dspark_moe_cost ? (is_igpu ? 0.14f : 0.09f) : (is_igpu ? 0.28f : 0.08f);
+    const float base  = dspark_moe_cost ? (is_igpu ? 2.00f : 1.72f) : 1.0f;
+    const float slope = dspark_moe_cost ? (is_igpu ? 0.14f : 0.055f) : (is_igpu ? 0.28f : 0.08f);
     float best_rate = dspark_moe_cost ? 1.05f : 1.0f; // require >=5% expected gain over M=1 for D-Spark
     int best_n = 0;
     float cum_p = 1.0f;
@@ -1207,12 +1207,15 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 
         int32_t draft[Inkling2Engine::MAX_VERIFY_K];
         int n_draft = 0;
+        int branch_b_idx = 0;
+        int branch_b_fork = 0;
+        int32_t branch_b_tok = -1;
         bool dspark_used = false;
         bool dspark_used_stoch = false;
         const bool dec_prof = (std::getenv("NEFON_INK2_DEC_PROF") != nullptr && res.spec_steps < 5);
         const auto td0 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (use_spec) {
-            int max_d = std::min(Inkling2Engine::MAX_VERIFY_K - 1, max_tokens - int(res.gen_ids.size()));
+            int max_d = std::min(7, max_tokens - int(res.gen_ids.size()));
             if (params.think_budget > 0 && in_thinking && !think_closed_by_budget) {
                 max_d = std::min(max_d, std::max(0, params.think_budget - thinking_tokens));
             }
@@ -1266,6 +1269,47 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                         dspark_used = true;
                         dspark_used_stoch = use_stoch_q;
                         for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                        // Optimal-fork 1-token Branch B inside ONE 16x16x16 BF16 WMMA tile (K <= 9):
+                        static const bool ink2_tree_en = []() {
+                            const char* s = std::getenv("NEFON_INK2_TREE");
+                            if (s) return std::atoi(s) != 0;
+                            return (Inkling2Engine::MAX_VERIFY_K >= 9);
+                        }();
+                        if (ink2_tree_en && (1 + n_draft) < Inkling2Engine::MAX_VERIFY_K &&
+                            engine_.kvarn_mode() == kvarn::KVarNMode::OFF &&
+                            engine_.seq_len() + 2 + n_draft <= engine_.max_seq_len()) {
+                            float reach = 1.0f;
+                            float exp_a = 1.0f;
+                            for (int f = 0; f < n_draft; ++f) {
+                                reach *= std::max(0.0f, std::min(1.0f, c7[f]));
+                                exp_a += reach;
+                            }
+                            reach = 1.0f;
+                            float best_gain = 0.0f;
+                            int best_f = -1;
+                            int32_t best_alt = -1;
+                            const int f_lim = std::min(n_draft, 4);
+                            for (int f = 0; f < f_lim; ++f) {
+                                const int32_t alt = dspark_->last_alt_tok(f);
+                                const float p2 = dspark_->last_alt_conf(f);
+                                const float gain = reach * p2;
+                                if (alt >= 0 && alt != d7[f] && gain > best_gain) {
+                                    best_gain = gain;
+                                    best_f = f;
+                                    best_alt = alt;
+                                }
+                                reach *= std::max(0.0f, std::min(1.0f, c7[f]));
+                            }
+                            // Only attach Branch B when marginal expected tok/s strictly beats Branch A alone
+                            const float cost_a = (is_igpu_ ? 2.00f : 1.72f) + (is_igpu_ ? 0.14f : 0.055f) * float(n_draft);
+                            const float extra_b = (1 + n_draft == 8) ? 0.22f : 0.11f;
+                            if (best_f >= 0 && (exp_a + best_gain) / (cost_a + extra_b) > exp_a / cost_a) {
+                                branch_b_idx = 1 + n_draft;
+                                branch_b_fork = best_f;
+                                branch_b_tok = best_alt;
+                                draft[branch_b_idx] = best_alt;
+                            }
+                        }
                     } else {
                         ++dspark_low_streak;
                         dspark_cooldown = std::min(4, dspark_low_streak);
@@ -1280,15 +1324,17 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 
         if (n_draft >= 2) {
             draft[0] = pending_tok;
-            const int K = 1 + n_draft;
+            const int branch_a_k = 1 + n_draft;
+            const int K = (branch_b_idx > 0) ? (branch_b_idx + 1) : branch_a_k;
+            const int branch_b_spec = (branch_b_idx > 0) ? (branch_b_idx | (branch_b_fork << 8)) : 0;
             int accepted_drafts = 0;
             int32_t bonus_tok = 0;
             std::chrono::steady_clock::time_point td2{};
             if (is_greedy) {
                 int32_t argmax_ids[Inkling2Engine::MAX_VERIFY_K];
-                engine_.forward_verify_argmax(draft, K, argmax_ids);
+                engine_.forward_verify_argmax(draft, K, argmax_ids, branch_b_spec);
                 td2 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                for (int i = 0; i < K; ++i) {
+                for (int i = 0; i < branch_a_k; ++i) {
                     if (i < n_draft) {
                         if (argmax_ids[i] == draft[i + 1]) {
                             accepted_drafts++;
@@ -1300,10 +1346,16 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                         bonus_tok = argmax_ids[i];
                     }
                 }
+                if (branch_b_idx > 0 && accepted_drafts == branch_b_fork && bonus_tok == branch_b_tok) {
+                    engine_.compact_verify_branch_b(branch_b_idx, branch_b_fork);
+                    draft[1 + branch_b_fork] = branch_b_tok;
+                    accepted_drafts = branch_b_fork + 1;
+                    bonus_tok = argmax_ids[branch_b_idx];
+                }
             } else {
-                engine_.forward_verify(draft, K, verify_logits.data());
+                engine_.forward_verify(draft, K, verify_logits.data(), branch_b_spec);
                 td2 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                for (int i = 0; i < K; ++i) {
+                for (int i = 0; i < branch_a_k; ++i) {
                     const float* row = verify_logits.data() + (size_t)i * V;
                     if (i < n_draft) {
                         int32_t resampled = 0;
@@ -1319,6 +1371,13 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     } else {
                         bonus_tok = sample_logits(row, V, params.temperature, params.top_p, params.top_k, rng);
                     }
+                }
+                if (branch_b_idx > 0 && accepted_drafts == branch_b_fork && bonus_tok == branch_b_tok) {
+                    engine_.compact_verify_branch_b(branch_b_idx, branch_b_fork);
+                    draft[1 + branch_b_fork] = branch_b_tok;
+                    accepted_drafts = branch_b_fork + 1;
+                    const float* brow = verify_logits.data() + (size_t)branch_b_idx * V;
+                    bonus_tok = sample_logits(brow, V, params.temperature, params.top_p, params.top_k, rng);
                 }
             }
             engine_.commit_verify(1 + accepted_drafts);

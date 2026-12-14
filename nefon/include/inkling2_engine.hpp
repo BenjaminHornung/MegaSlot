@@ -16,6 +16,7 @@ namespace hf {
 namespace inkling2 {
 
 struct SconvCommitEntry;
+struct Ink2BranchBCompactEntry;
 
 struct Inkling2EngineOptions {
     int device_id = 0;
@@ -51,12 +52,19 @@ public:
     // Convenience: greedy argmax of last token logits.
     int32_t forward_greedy(const int32_t* h_tokens, int num_tokens);
 
-    // Speculative verification (1 <= K <= MAX_VERIFY_K = 8):
+    // Speculative verification (1 <= K <= MAX_VERIFY_K):
     //   Snapshots conv states, runs K tokens in parallel, returns all K logits [K, vocab_size].
+    //   Optional branch_b_spec = branch_b_idx | (fork_depth << 8) runs Branch B starting at slot
+    //   branch_b_idx forking from Branch A slot fork_depth inside the same verify pass.
     //   Caller MUST follow with commit_verify(num_accepted) where 1 <= num_accepted <= K.
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+    static constexpr int MAX_VERIFY_K = 10;
+#else
     static constexpr int MAX_VERIFY_K = 8;
-    void forward_verify(const int32_t* h_tokens, int K, float* h_logits_out);
-    void forward_verify_argmax(const int32_t* h_tokens, int K, int32_t* h_argmax_out);
+#endif
+    void forward_verify(const int32_t* h_tokens, int K, float* h_logits_out, int branch_b_spec = 0);
+    void forward_verify_argmax(const int32_t* h_tokens, int K, int32_t* h_argmax_out, int branch_b_spec = 0);
+    void compact_verify_branch_b(int branch_b_idx, int fork_depth);
     void commit_verify(int num_accepted);
 
     int seq_len() const { return cur_pos_; }
@@ -210,6 +218,7 @@ private:
     int cur_pos_ = 0;
     int verify_saved_pos_ = 0;
     int verify_k_ = 0;
+    int verify_branch_b_spec_ = 0;
 
     struct PrefixSnapshot {
         uint8_t* buf = nullptr;
@@ -221,6 +230,7 @@ private:
     // Pre-allocated scratch buffers (for up to max_chunk_tokens)
     int32_t* d_token_ids_       = nullptr; // [T]
     int32_t* d_cur_pos_         = nullptr; // [1] device scalar for HIP graph decode
+    int32_t* d_branch_b_spec_   = nullptr; // [1] device scalar: branch_b | (fork_d << 8) for tree verify
     float* d_hidden_                  = nullptr; // [T, H] FP32
     __nv_bfloat16* d_block_states_    = nullptr; // [MAX_BLOCKS, T, H] BF16
     float* d_pre_loop_hidden_         = nullptr; // [T, H] FP32
@@ -278,6 +288,7 @@ private:
     int32_t* d_argmax_out_      = nullptr; // [MAX_VERIFY_K] GPU greedy argmax results
     SconvCommitEntry* d_sconv_commit_entries_ = nullptr; // [num_logical_layers * 4] batched commit table
     int sconv_commit_count_     = 0;
+    Ink2BranchBCompactEntry* d_compact_entries_ = nullptr; // [num_logical_layers] batched Branch-B compaction table
 
     // Optional native EXL3 scratch buffers (allocated only when weights_.has_exl3_linears() is true)
     void*  d_exl3_scratch_      = nullptr; // 64 MiB workspace for launch_exl3_linear

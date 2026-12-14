@@ -181,6 +181,8 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     // Allocate scratch buffers for max_chunk_tokens
     d_token_ids_      = arena_.alloc_typed<int32_t>(T, "token_ids");
     d_cur_pos_        = arena_.alloc_typed<int32_t>(1, "cur_pos");
+    d_branch_b_spec_  = arena_.alloc_typed<int32_t>(1, "branch_b_spec");
+    HF_CUDA_CHECK(cudaMemsetAsync(d_branch_b_spec_, 0, sizeof(int32_t), stream_));
     d_hidden_         = arena_.alloc_typed<float>((size_t)T * H, "hidden");
     d_block_states_   = arena_.alloc_typed<__nv_bfloat16>((size_t)MAX_BLOCKS * T * H, "block_states");
     d_pre_loop_hidden_= arena_.alloc_typed<float>((size_t)T * H, "pre_loop_hidden");
@@ -261,6 +263,23 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_sconv_commit_entries_, h_entries.data(),
             h_entries.size() * sizeof(SconvCommitEntry), cudaMemcpyHostToDevice, stream_));
+
+        std::vector<Ink2BranchBCompactEntry> h_compact;
+        h_compact.reserve(logical_states_.size());
+        for (const auto& st : logical_states_) {
+            h_compact.push_back({
+                st.k_cache, st.v_cache,
+                st.k_cache_i8, st.v_cache_i8,
+                st.k_scale, st.v_scale,
+                st.k_blk_min, st.k_blk_max,
+                st.k_conv_hist, st.v_conv_hist, st.attn_conv_hist, st.mlp_conv_hist,
+                st.cache_slots, st.use_int8_kv ? 1 : 0, st.is_global ? 1 : 0
+            });
+        }
+        d_compact_entries_ = arena_.alloc_typed<Ink2BranchBCompactEntry>(h_compact.size(), "branch_b_compact_tbl");
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_compact_entries_, h_compact.data(),
+            h_compact.size() * sizeof(Ink2BranchBCompactEntry), cudaMemcpyHostToDevice, stream_));
     }
     if (weights_.has_exl3_linears()) {
         const size_t max_dim = static_cast<size_t>(std::max(H, H_q * D));
@@ -610,7 +629,7 @@ void Inkling2Engine::gemm_bf16(
         launch_gemv_bf16_to_bf16(A, B, C, N, K, stream_);
         return;
     }
-    if (M >= 2 && M <= 8 && (K & 7) == 0) {
+    if (M >= 2 && M <= MAX_VERIFY_K && (K & 7) == 0) {
         launch_gemm_small_m_bf16_to_bf16(A, B, C, M, N, K, stream_);
         return;
     }
@@ -636,11 +655,11 @@ void Inkling2Engine::gemm_bf16_or_quant(
         launch_f16_to_bf16(d_exl3_y_f16_, C, M * N, stream_);
         return;
     }
-    if (M >= 1 && M <= 8 && B_q4.w != nullptr && (K & 31) == 0) {
+    if (M >= 1 && M <= MAX_VERIFY_K && B_q4.w != nullptr && (K & 31) == 0) {
         launch_gemv_q4_to_bf16(A, B_q4.w, B_q4.scale, C, M, N, K, stream_);
         return;
     }
-    if (M >= 1 && M <= 8 && B_i8.w != nullptr && (K & 15) == 0) {
+    if (M >= 1 && M <= MAX_VERIFY_K && B_i8.w != nullptr && (K & 15) == 0) {
         launch_gemv_int8_to_bf16(A, B_i8.w, B_i8.scale, C, M, N, K, stream_);
         return;
     }
@@ -702,7 +721,7 @@ void Inkling2Engine::gemm_bf16_to_f32(
         launch_gemv_bf16_to_f32(A, B, C, N, K, stream_);
         return;
     }
-    if (M >= 2 && M <= 8 && (K & 7) == 0) {
+    if (M >= 2 && M <= MAX_VERIFY_K && (K & 7) == 0) {
         launch_gemm_small_m_bf16_to_f32(A, B, C, M, N, K, stream_);
         return;
     }
@@ -825,7 +844,7 @@ void Inkling2Engine::run_layer(
     const bool can_fused_bar_norm = ((H & 3) == 0 && H <= 3072);
     const bool can_batched_mg_m1  = (num_tokens == 1 &&
                                      (H & 3) == 0 && (cfg.gate_rank & 7) == 0 && cfg.gate_rank <= 64);
-    const bool can_batched_mg_sm  = (num_tokens >= 2 && num_tokens <= 8 &&
+    const bool can_batched_mg_sm  = (num_tokens >= 2 && num_tokens <= MAX_VERIFY_K &&
                                      (H & 3) == 0 && (cfg.gate_rank & 7) == 0 && cfg.gate_rank <= 64);
 
     if (!lw.is_global) {
@@ -969,8 +988,9 @@ void Inkling2Engine::run_layer(
     }
 
     mark(1); // after pre_norm + msg_gate
+    const int32_t* bb_spec = record_conv_hist ? d_branch_b_spec_ : nullptr;
     // 2. Q / K / V projections + Short Convolutions + L2Clip / RMSNorm
-    const bool can_fused_qkv_q4 = (num_tokens <= 8 && (H & 31) == 0 &&
+    const bool can_fused_qkv_q4 = (num_tokens <= MAX_VERIFY_K && (H & 31) == 0 &&
                                    lw.wq_exl3.trellis == nullptr && lw.wk_exl3.trellis == nullptr && lw.wv_exl3.trellis == nullptr &&
                                    lw.wq_q4.w != nullptr && lw.wk_q4.w != nullptr && lw.wv_q4.w != nullptr);
     if (can_fused_qkv_q4) {
@@ -984,13 +1004,13 @@ void Inkling2Engine::run_layer(
         launch_l2_clip_bf16(
             d_q_, lw.q_l2_scale, d_q_,
             num_tokens, H_q, D, cfg.qk_l2_clip_threshold,
-            lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos);
+            lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos, bb_spec);
     } else {
         gemm_bf16_or_quant(q_in, lw.wq, lw.wq_i8, lw.wq_q4, d_q_, num_tokens, H_q * D, H, &lw.wq_exl3);
         launch_l2_clip_bf16(
             d_q_, lw.q_l2_scale, d_q_,
             num_tokens, H_q, D, cfg.qk_l2_clip_threshold,
-            lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos);
+            lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos, bb_spec);
 
         gemm_bf16_or_quant(k_in, lw.wk, lw.wk_i8, lw.wk_q4, d_k_, num_tokens, H_kv * D, H, &lw.wk_exl3);
         gemm_bf16_or_quant(v_in, lw.wv, lw.wv_i8, lw.wv_q4, d_v_, num_tokens, H_kv * D, H, &lw.wv_exl3);
@@ -1011,7 +1031,7 @@ void Inkling2Engine::run_layer(
             record_conv_hist ? st.v_conv_hist : nullptr,
             st.k_cache, st.v_cache,
             num_tokens, start_pos, d_pos, H_kv, st.cache_slots,
-            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_, bb_spec);
     } else if (lw.is_global && num_tokens == 1 && !record_conv_hist && !st.use_kvarn_kv && st.use_int8_kv && D == 128 && opts_.max_chunk_tokens >= 2) {
         launch_sconv_dynamic_kv_write_int8_m1_bf16(
             k_in, v_in, lw.k_sconv_proj, lw.v_sconv_proj,
@@ -1032,20 +1052,20 @@ void Inkling2Engine::run_layer(
             st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
             st.k_blk_min, st.k_blk_max,
             num_tokens, start_pos, d_pos, H, H_kv, st.cache_slots,
-            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_, bb_spec);
     } else {
         if (!lw.is_global) {
             launch_sconv_static_bf16(d_k_, lw.k_sconv_static, st.k_conv_state, d_k_conv_, num_tokens, H_kv * D, stream_,
-                                     record_conv_hist ? st.k_conv_hist : nullptr);
+                                     record_conv_hist ? st.k_conv_hist : nullptr, bb_spec);
             launch_sconv_static_bf16(d_v_, lw.v_sconv_static, st.v_conv_state, d_v_conv_, num_tokens, H_kv * D, stream_,
-                                     record_conv_hist ? st.v_conv_hist : nullptr);
+                                     record_conv_hist ? st.v_conv_hist : nullptr, bb_spec);
         } else {
             gemm_bf16(k_in, lw.k_sconv_proj, d_dyn_w_, num_tokens, H_kv * 4, H);
             launch_sconv_dynamic_bf16(d_k_, lw.k_sconv_static, d_dyn_w_, st.k_conv_state, d_k_conv_, num_tokens, H_kv, D, stream_,
-                                      record_conv_hist ? st.k_conv_hist : nullptr);
+                                      record_conv_hist ? st.k_conv_hist : nullptr, bb_spec);
             gemm_bf16(v_in, lw.v_sconv_proj, d_dyn_w_, num_tokens, H_kv * 4, H);
             launch_sconv_dynamic_bf16(d_v_, lw.v_sconv_static, d_dyn_w_, st.v_conv_state, d_v_conv_, num_tokens, H_kv, D, stream_,
-                                      record_conv_hist ? st.v_conv_hist : nullptr);
+                                      record_conv_hist ? st.v_conv_hist : nullptr, bb_spec);
         }
 
         launch_l2_clip_bf16(
@@ -1084,7 +1104,7 @@ void Inkling2Engine::run_layer(
             d_rel_st_, d_sinks_, d_rel_log_, d_sync_cnt_,
             H, H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
             lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
-    } else if (num_tokens <= 8 && (H % 8) == 0) {
+    } else if (num_tokens <= MAX_VERIFY_K && (H % 8) == 0) {
         launch_gemm_dual_bf16_small_m(
             q_in, lw.wr_du, lw.sink_proj, d_rel_st_, d_sinks_,
             num_tokens, H_q * cfg.d_rel, H_q, H, stream_);
@@ -1093,16 +1113,16 @@ void Inkling2Engine::run_layer(
                 d_rel_st_, lw.rel_l2_scale, lw.rel_proj, d_rel_log_,
                 H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
                 lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
-        } else if (num_tokens >= 2 && num_tokens <= 16 && cfg.d_rel == 16 && ((num_tokens * H_q) & 15) == 0) {
+        } else if (num_tokens >= 2 && num_tokens <= 16 && cfg.d_rel == 16) {
             launch_rel_l2clip_logits_small_m_bf16(
                 d_rel_st_, lw.rel_l2_scale, lw.rel_proj, d_rel_log_,
                 num_tokens, H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
-                lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
+                lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, bb_spec);
         } else {
             launch_l2_clip_bf16(
                 d_rel_st_, lw.rel_l2_scale, d_rel_st_,
                 num_tokens, H_q, cfg.d_rel, cfg.rel_l2_clip_threshold,
-                lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos);
+                lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos, bb_spec);
             if (num_tokens == 1) {
                 launch_rel_logits_bf16(d_rel_st_, lw.rel_proj, d_rel_log_, H_q, cfg.rel_extent, cfg.d_rel, stream_);
             } else {
@@ -1137,17 +1157,17 @@ void Inkling2Engine::run_layer(
             lw.is_global ? d_kv_logit_bias_ : nullptr,
             lw.is_global ? st.k_blk_min : nullptr,
             lw.is_global ? st.k_blk_max : nullptr,
-            lw.is_global ? d_sparse_blocks_ : nullptr, attn_max_splits_);
+            lw.is_global ? d_sparse_blocks_ : nullptr, attn_max_splits_, bb_spec);
     } else {
         launch_inkling2_attention_bf16(
             d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
             lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
-            lw.is_global ? d_kv_logit_bias_ : nullptr, attn_max_splits_);
+            lw.is_global ? d_kv_logit_bias_ : nullptr, attn_max_splits_, bb_spec);
     }
     mark(5); // after attention
 
-    if (num_tokens <= 8 && lw.gate_attn_q4.w != nullptr && (H % 32) == 0) {
+    if (num_tokens <= MAX_VERIFY_K && lw.gate_attn_q4.w != nullptr && (H % 32) == 0) {
         launch_gemm_q4_sigmoid_mul_bf16(
             q_in, lw.gate_attn_q4.w, lw.gate_attn_q4.scale, d_attn_out_,
             num_tokens, H_q * D, H, stream_);
@@ -1167,14 +1187,14 @@ void Inkling2Engine::run_layer(
         // 6. Post-attention ShortConv + Block boundary / attention residual (block_states stored in BF16)
         if (is_block_boundary) {
             launch_sconv_static_bf16(d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_sconv_bf16_, num_tokens, H, stream_,
-                                     record_conv_hist ? st.attn_conv_hist : nullptr);
+                                     record_conv_hist ? st.attn_conv_hist : nullptr, bb_spec);
             launch_f32_to_bf16(d_hidden, d_block_states + (size_t)num_blocks * th, int(th), stream_);
             num_blocks++;
             launch_bf16_to_f32(d_sconv_bf16_, d_residual_, int(th), stream_);
         } else {
             launch_sconv_static_add_f32(
                 d_proj_bf16_, lw.attn_sconv_weight, st.attn_conv_state, d_hidden, d_residual_,
-                num_tokens, H, stream_, record_conv_hist ? st.attn_conv_hist : nullptr);
+                num_tokens, H, stream_, record_conv_hist ? st.attn_conv_hist : nullptr, bb_spec);
         }
     }
     mark(6); // after gate+wo+sconv+res
@@ -1238,7 +1258,7 @@ void Inkling2Engine::run_layer(
             d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
             num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
 #endif
-    } else if (num_tokens <= 8 && (H % 8) == 0) {
+    } else if (num_tokens <= MAX_VERIFY_K && (H % 8) == 0) {
         if (lw.router_weight_bf16 != nullptr) {
             launch_gemm_small_m_bf16_to_f32(
                 d_proj_bf16_, lw.router_weight_bf16, d_router_logits_, num_tokens, cfg.n_routed_experts, H, stream_);
@@ -1312,7 +1332,7 @@ void Inkling2Engine::run_layer(
     if (!fused_mlp_sconv) {
         launch_sconv_static_add_f32(
             d_sconv_bf16_, lw.mlp_sconv_weight, st.mlp_conv_state, d_residual_, d_hidden,
-            num_tokens, H, stream_, record_conv_hist ? st.mlp_conv_hist : nullptr);
+            num_tokens, H, stream_, record_conv_hist ? st.mlp_conv_hist : nullptr, bb_spec);
     }
     mark(10); // after post_sconv
     if (lprof) {
@@ -1428,12 +1448,18 @@ void Inkling2Engine::run_verify_step_body(int K) {
     const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
     const size_t h_conv_bytes  = (size_t)H * 3 * sizeof(float);
 
-    // 0. Snapshot all 48 logical layers' conv states inside the graph
-    for (auto& st : logical_states_) {
-        HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+    // 0. Snapshot all 48 logical layers' conv states inside the graph (192 memcpys -> 1 launch!)
+    if (d_sconv_commit_entries_ != nullptr && sconv_commit_count_ > 0) {
+        launch_sconv_snapshot_state_batched(
+            d_sconv_commit_entries_, sconv_commit_count_,
+            std::max(H, cfg.num_key_value_heads * cfg.head_dim), stream_);
+    } else {
+        for (auto& st : logical_states_) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        }
     }
 
     // 1. Embed + embed_norm -> d_hidden_ (FP32)
@@ -1892,7 +1918,7 @@ int32_t Inkling2Engine::forward_greedy(const int32_t* h_tokens, int num_tokens) 
     return best;
 }
 
-void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32_t* h_argmax_out) {
+void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32_t* h_argmax_out, int branch_b_spec) {
     if (K <= 0 || K > MAX_VERIFY_K) {
         throw std::runtime_error("Inkling2Engine::forward_verify_argmax: K must be in [1, MAX_VERIFY_K]");
     }
@@ -1902,6 +1928,8 @@ void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32
 
     verify_saved_pos_ = cur_pos_;
     verify_k_ = K;
+    verify_branch_b_spec_ = branch_b_spec;
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_branch_b_spec_, &branch_b_spec, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
     const bool use_graph = (K >= 2 && K <= MAX_VERIFY_K &&
                             std::getenv("NEFON_INK2_PROF") == nullptr &&
@@ -1921,11 +1949,17 @@ void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32
         HF_CUDA_CHECK(cudaGraphLaunch(verify_graph_execs_[K], stream_));
         cur_pos_ += K;
     } else {
-        for (auto& st : logical_states_) {
-            HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        if (d_sconv_commit_entries_ != nullptr && sconv_commit_count_ > 0) {
+            launch_sconv_snapshot_state_batched(
+                d_sconv_commit_entries_, sconv_commit_count_,
+                std::max(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim), stream_);
+        } else {
+            for (auto& st : logical_states_) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            }
         }
         forward_chunk(h_tokens, K, true, true);
     }
@@ -1935,7 +1969,7 @@ void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_logits_out) {
+void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_logits_out, int branch_b_spec) {
     if (K <= 0 || K > MAX_VERIFY_K) {
         throw std::runtime_error("Inkling2Engine::forward_verify: K must be in [1, MAX_VERIFY_K]");
     }
@@ -1945,6 +1979,8 @@ void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_log
 
     verify_saved_pos_ = cur_pos_;
     verify_k_ = K;
+    verify_branch_b_spec_ = branch_b_spec;
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_branch_b_spec_, &branch_b_spec, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
     const bool use_graph = (K >= 2 && K <= MAX_VERIFY_K &&
                             std::getenv("NEFON_INK2_PROF") == nullptr &&
@@ -1964,12 +2000,17 @@ void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_log
         HF_CUDA_CHECK(cudaGraphLaunch(verify_graph_execs_[K], stream_));
         cur_pos_ += K;
     } else {
-        // Snapshot all 48 logical layers' conv states before speculative verification
-        for (auto& st : logical_states_) {
-            HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        if (d_sconv_commit_entries_ != nullptr && sconv_commit_count_ > 0) {
+            launch_sconv_snapshot_state_batched(
+                d_sconv_commit_entries_, sconv_commit_count_,
+                std::max(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim), stream_);
+        } else {
+            for (auto& st : logical_states_) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre, st.v_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre, st.attn_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre, st.mlp_conv_state, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            }
         }
 
         forward_chunk(h_tokens, K, true, true);
@@ -1983,6 +2024,27 @@ void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_log
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
+void Inkling2Engine::compact_verify_branch_b(int branch_b_idx, int fork_depth) {
+    if (branch_b_idx <= fork_depth + 1 || branch_b_idx >= verify_k_) return;
+    const auto& cfg = weights_.cfg;
+    const int H = cfg.hidden_size;
+    launch_inkling2_compact_verify_branch_b(
+        d_compact_entries_, static_cast<int>(logical_states_.size()),
+        cfg.num_key_value_heads, H,
+        verify_saved_pos_, branch_b_idx, fork_depth, stream_);
+    if (capture_taps_) {
+        const size_t dst_off = static_cast<size_t>(fork_depth + 1) * H;
+        const size_t src_off = static_cast<size_t>(branch_b_idx) * H;
+        for (int ti = 0; ti < 4; ++ti) {
+            if (d_taps_[ti]) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_taps_[ti] + dst_off, d_taps_[ti] + src_off,
+                    static_cast<size_t>(H) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            }
+        }
+    }
+}
+
 void Inkling2Engine::commit_verify(int num_accepted) {
     if (num_accepted < 0 || num_accepted > verify_k_) {
         throw std::runtime_error("Inkling2Engine::commit_verify: invalid num_accepted");
@@ -1991,7 +2053,7 @@ void Inkling2Engine::commit_verify(int num_accepted) {
     if (capture_taps_ && tap_cb_ && num_accepted > 0) {
         tap_cb_(d_taps_, verify_saved_pos_, num_accepted);
     }
-    if (num_accepted == verify_k_) {
+    if (num_accepted == verify_k_ && verify_branch_b_spec_ == 0) {
         verify_k_ = 0;
         return; // All K tokens accepted -> conv states are already exact!
     }
@@ -2010,6 +2072,7 @@ void Inkling2Engine::commit_verify(int num_accepted) {
         }
     }
     verify_k_ = 0;
+    verify_branch_b_spec_ = 0;
 }
 
 } // namespace inkling2
