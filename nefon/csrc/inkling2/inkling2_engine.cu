@@ -622,16 +622,21 @@ void Inkling2Engine::project_unembed_f32(const __nv_bfloat16* x_bf16, float* log
     const int H = cfg.hidden_size;
     if (weights_.unembed_exl3.trellis != nullptr) {
         launch_bf16_to_f16(x_bf16, d_exl3_x_f16_, M * H, stream_);
-        launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, weights_.unembed_exl3, logits_f32, nullptr, M, stream_);
         if (M > 1 && weights_.unembed_exl3.out_features > cfg.unpadded_vocab_size) {
-            // Compact padded EXL3 row stride (e.g. 201088) -> unpadded_vocab_size (e.g. 200058)
-            for (int m = 1; m < M; ++m) {
+            // Stage padded EXL3 rows in the disjoint upper 32 MiB half of d_exl3_scratch_
+            // (launch_exl3_linear uses at most the lower 32 MiB) to avoid UB/races from
+            // overlapping D2D cudaMemcpyAsync / hipMemcpyAsync when compacting rows.
+            auto* padded = reinterpret_cast<float*>(static_cast<uint8_t*>(d_exl3_scratch_) + (32ULL << 20));
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, weights_.unembed_exl3, padded, nullptr, M, stream_);
+            for (int m = 0; m < M; ++m) {
                 HF_CUDA_CHECK(cudaMemcpyAsync(
                     logits_f32 + static_cast<size_t>(m) * cfg.unpadded_vocab_size,
-                    logits_f32 + static_cast<size_t>(m) * weights_.unembed_exl3.out_features,
+                    padded + static_cast<size_t>(m) * weights_.unembed_exl3.out_features,
                     static_cast<size_t>(cfg.unpadded_vocab_size) * sizeof(float),
                     cudaMemcpyDeviceToDevice, stream_));
             }
+        } else {
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, weights_.unembed_exl3, logits_f32, nullptr, M, stream_);
         }
     } else if (weights_.unembed_q4.w != nullptr) {
         launch_gemv_q4_to_f32(x_bf16, weights_.unembed_q4.w, weights_.unembed_q4.scale, logits_f32, M, cfg.unpadded_vocab_size, H, stream_);
