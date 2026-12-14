@@ -1,0 +1,130 @@
+#pragma once
+
+#include "gguf_loader.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+
+namespace hf {
+namespace ggml_q {
+
+// ============================================================================
+// CPU Reference Dequantization & GEMV (bit-exact GGML spec)
+// ============================================================================
+void dequant_row_cpu(uint32_t type, const void* src, float* dst, int K);
+float vec_dot_cpu(uint32_t type, const void* w_row, const float* x, int K);
+
+// Computes y[N] = W[N, K] @ x[K] on CPU (multi-threaded optional via callers)
+void gemv_cpu(uint32_t type, const void* W, const float* x, float* y, int N, int K);
+
+// Computes one MoE expert on CPU: y_accum[H] += weight * (down @ (silu(gate @ x) * (up @ x)))
+void moe_expert_accum_cpu(
+    uint32_t gate_type, const void* gate_w,
+    uint32_t up_type,   const void* up_w,
+    uint32_t down_type, const void* down_w,
+    const float* x, float* y_accum,
+    float weight, int H, int FF);
+
+// ============================================================================
+// GPU Kernels (AMD HIP / NVIDIA CUDA)
+// ============================================================================
+
+// Returns row byte stride for a quantized matrix with inner dimension K.
+inline size_t row_bytes(uint32_t type, int K) noexcept {
+    const int bs = ggml_type_block_size(type);
+    const int bb = ggml_type_block_bytes(type);
+    return (bs > 0 && bb > 0) ? (size_t(K / bs) * size_t(bb)) : 0;
+}
+
+// High-bandwidth M=1 GEMV: y_f32[N] = W_quant[N, K] @ x_f32[K]
+// If add_to_y is true, accumulates y_f32[n] += scale * dot(...)
+void launch_ggml_gemv_f32(
+    uint32_t type,
+    const void* W_dev,
+    const float* x_f32,
+    float* y_f32,
+    int N, int K,
+    cudaStream_t stream,
+    bool add_to_y = false,
+    float scale = 1.0f);
+
+// Dequantize quantized matrix W[N, K] -> BF16 [N, K] in VRAM for rocBLAS/cuBLAS Tensor Core GEMM (M > 1)
+void launch_ggml_dequant_bf16(
+    uint32_t type,
+    const void* W_dev,
+    __nv_bfloat16* dst_bf16,
+    int N, int K,
+    cudaStream_t stream);
+
+// General Linear Projection Y[M, N] (FP32) = X[M, K] (FP32) @ W[N, K]^T
+// - For M == 1: runs fused launch_ggml_gemv_f32 directly (zero dequant scratch).
+// - For M > 1: dequantizes W in N-tiles into scratch_bf16 and calls cublasGemmEx(BF16, BF16 -> BF16/F32, COMPUTE_32F).
+void launch_ggml_linear(
+    uint32_t type,
+    const void* W_dev,
+    const float* x_f32,
+    float* y_f32,
+    int M, int N, int K,
+    __nv_bfloat16* x_bf16_buf,      // [M, K] BF16 scratch
+    __nv_bfloat16* w_bf16_scratch,  // [tile_N, K] BF16 scratch
+    size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch,  // [M, tile_N] BF16 scratch
+    cublasHandle_t cublas,
+    cudaStream_t stream);
+
+// Embed lookup for M tokens from quantized token_embd.weight [vocab, H] -> out_f32 [M, H]
+void launch_ggml_embed_lookup(
+    uint32_t type,
+    const void* embd_dev,
+    const int32_t* d_token_ids,
+    float* out_f32,
+    int M, int H,
+    cudaStream_t stream);
+
+// Fused M=1 MoE Gate+Up+SiLU across `num_active` experts (all residing in VRAM at d_gate_ptrs/d_up_ptrs):
+//   inter_f32[e, j] = silu(dot(gate_ptrs[e][j], x)) * dot(up_ptrs[e][j], x)
+void launch_ggml_moe_gate_up_silu_m1(
+    uint32_t gate_type,
+    uint32_t up_type,
+    const void* const* d_gate_ptrs, // [num_active] device pointers
+    const void* const* d_up_ptrs,   // [num_active] device pointers
+    const float* x_f32,             // [H]
+    float* inter_f32,               // [num_active, FF]
+    int num_active, int H, int FF,
+    cudaStream_t stream);
+
+// Fused M=1 MoE Down+Weighted-Sum across `num_active` experts:
+//   y_out[row] = (add_to_y ? y_out[row] : 0) + sum_{e=0}^{num_active-1} weights[e] * dot(down_ptrs[e][row], inter[e])
+void launch_ggml_moe_down_accum_m1(
+    uint32_t down_type,
+    const void* const* d_down_ptrs, // [num_active] device pointers
+    const float* d_weights,         // [num_active]
+    const float* inter_f32,         // [num_active, FF]
+    float* y_out_f32,               // [H]
+    int num_active, int H, int FF,
+    bool add_to_y,
+    cudaStream_t stream);
+
+// Batched M>1 MoE expert GEMM for one active expert on `cnt` tokens (indexed by d_tok_idx[0..cnt-1]):
+// Uses w_bf16_scratch for dequant + cublasGemmEx, then accumulates weighted down output into y_out_f32[tok_idx[t], :]
+void launch_ggml_moe_expert_multi_m(
+    uint32_t gate_type, const void* gate_dev,
+    uint32_t up_type,   const void* up_dev,
+    uint32_t down_type, const void* down_dev,
+    const float* x_f32,             // [M, H]
+    float* y_out_f32,               // [M, H] (accumulated +=)
+    const int32_t* d_tok_idx,       // [cnt]
+    const float* d_tok_weight,      // [cnt]
+    int cnt, int H, int FF,
+    __nv_bfloat16* scratch_bf16,    // needs >= max(cnt*H + H*FF + cnt*FF*2) BF16
+    float* scratch_f32,             // needs >= cnt * FF + cnt * H floats
+    cublasHandle_t cublas,
+    cudaStream_t stream);
+
+} // namespace ggml_q
+} // namespace hf
