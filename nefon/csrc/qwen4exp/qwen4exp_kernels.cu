@@ -302,6 +302,238 @@ void hc_up_mix_bf16_m1_kernel(
 }
 
 // ============================================================================
+// 4c. Fused M=1 Q8_0 HC Down+Inject+Act & LDS-Cached HC Up+Mix (47% less BW!)
+// ============================================================================
+__device__ __forceinline__ float hc_dot_q8_g32(const uint8_t* blk, const float* x32) {
+    uint16_t dh;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&dh, blk, 2);
+#else
+    dh = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
+#endif
+    const float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+    const uint8_t* qs = blk + 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x32);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint32_t q4;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_memcpy(&q4, qs + 4 * k, 4);
+#else
+        q4 = uint32_t(qs[4*k]) | (uint32_t(qs[4*k+1]) << 8) | (uint32_t(qs[4*k+2]) << 16) | (uint32_t(qs[4*k+3]) << 24);
+#endif
+        const float q0 = float(int8_t(q4 & 0xFFu));
+        const float q1 = float(int8_t((q4 >> 8) & 0xFFu));
+        const float q2 = float(int8_t((q4 >> 16) & 0xFFu));
+        const float q3 = float(int8_t(q4 >> 24));
+        const float4 x = x4[k];
+        acc = fmaf(q0, x.x, fmaf(q1, x.y, fmaf(q2, x.z, fmaf(q3, x.w, acc))));
+    }
+    return d * acc;
+}
+
+__global__ __launch_bounds__(128)
+void hc_down_inject_q8_m1_kernel(
+    const uint8_t* __restrict__ W_down,
+    const uint8_t* __restrict__ W_inject,
+    const float* __restrict__ normed,
+    float* __restrict__ down_t_out,
+    float* __restrict__ post_out,
+    int R, int F, int mult)
+{
+    const int row = blockIdx.x;
+    const int total_rows = R + ((W_inject && post_out) ? mult : 0);
+    if (row >= total_rows) return;
+
+    const int tid = threadIdx.x;
+    const int ng = F >> 5;
+    const size_t rb = size_t(ng) * 34ULL;
+    const bool is_inj = (row >= R);
+    const uint8_t* w_row = is_inj ? (W_inject + size_t(row - R) * rb)
+                                  : (W_down   + size_t(row) * rb);
+
+    float acc = 0.0f;
+    for (int g = tid; g < ng; g += 128) {
+        acc += hc_dot_q8_g32(w_row + size_t(g) * 34ULL, normed + (g << 5));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    __shared__ float s_w[4];
+    if ((tid & 31) == 0) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+        const float x = tot / float(mult);
+        if (is_inj) post_out[row - R] = 2.0f / (1.0f + __expf(-x));
+        else        down_t_out[row]   = x / (1.0f + __expf(-x));
+    }
+}
+
+__global__ __launch_bounds__(128)
+void hc_up_mix_q8_m1_kernel(
+    const uint8_t* __restrict__ W_up,
+    const float* __restrict__ down_t,
+    const float* __restrict__ normed,
+    float* __restrict__ mixed_out,
+    int H, int R, int mult)
+{
+    const int sub_id   = threadIdx.x >> 3; // 0..15
+    const int sub_lane = threadIdx.x & 7;  // 0..7
+    const int d = blockIdx.x * 16 + sub_id;
+    if (d >= H) return;
+
+    const int ng = R >> 5; // 10 for R=320
+    const size_t rb = size_t(ng) * 34ULL;
+    float mixed_acc = 0.0f;
+    for (int h = 0; h < mult; ++h) {
+        const size_t row = size_t(h) * size_t(H) + size_t(d);
+        const uint8_t* w_row = W_up + row * rb;
+        float acc = 0.0f;
+        for (int g = sub_lane; g < ng; g += 8) {
+            acc += hc_dot_q8_g32(w_row + size_t(g) * 34ULL, down_t + (g << 5));
+        }
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, 4);
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, 2);
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, 1);
+        if (sub_lane == 0) {
+            const float g = 1.0f / (1.0f + __expf(-acc));
+            mixed_acc = fmaf(g, normed[row], mixed_acc);
+        }
+    }
+    if (sub_lane == 0) {
+        mixed_out[d] = mixed_acc / float(mult);
+    }
+}
+
+// ============================================================================
+// 4d. Fused Small-M (2 <= M <= 8) Q8_0 HC Down+Inject & Up+Mix
+// ============================================================================
+__device__ __forceinline__ void hc_dot_q8_g32_multi(
+    const uint8_t* blk, const float* x_base, size_t x_stride, int x_off, int M, float acc[8])
+{
+    uint16_t dh;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&dh, blk, 2);
+#else
+    dh = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
+#endif
+    const float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+    const uint8_t* qs = blk + 2;
+    float w[32];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint32_t q4;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_memcpy(&q4, qs + 4 * k, 4);
+#else
+        q4 = uint32_t(qs[4*k]) | (uint32_t(qs[4*k+1]) << 8) | (uint32_t(qs[4*k+2]) << 16) | (uint32_t(qs[4*k+3]) << 24);
+#endif
+        w[4*k+0] = d * float(int8_t(q4 & 0xFFu));
+        w[4*k+1] = d * float(int8_t((q4 >> 8) & 0xFFu));
+        w[4*k+2] = d * float(int8_t((q4 >> 16) & 0xFFu));
+        w[4*k+3] = d * float(int8_t(q4 >> 24));
+    }
+    for (int m = 0; m < M; ++m) {
+        const float4* x4 = reinterpret_cast<const float4*>(x_base + size_t(m) * x_stride + size_t(x_off));
+        float a = acc[m];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float4 x = x4[k];
+            a = fmaf(w[4*k+0], x.x, fmaf(w[4*k+1], x.y, fmaf(w[4*k+2], x.z, fmaf(w[4*k+3], x.w, a))));
+        }
+        acc[m] = a;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void hc_down_inject_q8_small_m_kernel(
+    const uint8_t* __restrict__ W_down,
+    const uint8_t* __restrict__ W_inject,
+    const float* __restrict__ normed,
+    float* __restrict__ down_t_out,
+    float* __restrict__ post_out,
+    int M, int R, int F, int mult)
+{
+    const int row = blockIdx.x;
+    const int total_rows = R + ((W_inject && post_out) ? mult : 0);
+    if (row >= total_rows) return;
+
+    const int tid = threadIdx.x;
+    const int ng = F >> 5;
+    const size_t rb = size_t(ng) * 34ULL;
+    const bool is_inj = (row >= R);
+    const uint8_t* w_row = is_inj ? (W_inject + size_t(row - R) * rb)
+                                  : (W_down   + size_t(row) * rb);
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int g = tid; g < ng; g += 128) {
+        hc_dot_q8_g32_multi(w_row + size_t(g) * 34ULL, normed, size_t(F), g << 5, M, acc);
+    }
+    __shared__ float s_w[4][8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int m = 0; m < M; ++m) {
+        float a = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        if (lane == 0) s_w[warp][m] = a;
+    }
+    __syncthreads();
+    if (tid < M) {
+        const float tot = s_w[0][tid] + s_w[1][tid] + s_w[2][tid] + s_w[3][tid];
+        const float x = tot / float(mult);
+        if (is_inj) post_out[size_t(tid) * size_t(mult) + size_t(row - R)] = 2.0f / (1.0f + __expf(-x));
+        else        down_t_out[size_t(tid) * size_t(R) + size_t(row)]      = x / (1.0f + __expf(-x));
+    }
+}
+
+__global__ __launch_bounds__(128)
+void hc_up_mix_q8_small_m_kernel(
+    const uint8_t* __restrict__ W_up,
+    const float* __restrict__ down_t,
+    const float* __restrict__ normed,
+    float* __restrict__ mixed_out,
+    int M, int H, int R, int mult)
+{
+    const int sub_id   = threadIdx.x >> 3; // 0..15
+    const int sub_lane = threadIdx.x & 7;  // 0..7
+    const int d = blockIdx.x * 16 + sub_id;
+    if (d >= H) return;
+
+    const int ng = R >> 5;
+    const size_t rb = size_t(ng) * 34ULL;
+    const size_t F = size_t(mult) * size_t(H);
+    float mixed_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int h = 0; h < mult; ++h) {
+        const size_t row = size_t(h) * size_t(H) + size_t(d);
+        const uint8_t* w_row = W_up + row * rb;
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int g = sub_lane; g < ng; g += 8) {
+            hc_dot_q8_g32_multi(w_row + size_t(g) * 34ULL, down_t, size_t(R), g << 5, M, acc);
+        }
+        for (int m = 0; m < M; ++m) {
+            float a = acc[m];
+            a += __shfl_down_sync(0xFFFFFFFFu, a, 4);
+            a += __shfl_down_sync(0xFFFFFFFFu, a, 2);
+            a += __shfl_down_sync(0xFFFFFFFFu, a, 1);
+            if (sub_lane == 0) {
+                const float g = 1.0f / (1.0f + __expf(-a));
+                mixed_acc[m] = fmaf(g, normed[size_t(m) * F + row], mixed_acc[m]);
+            }
+        }
+    }
+    if (sub_lane == 0) {
+        const float inv_m = 1.0f / float(mult);
+        for (int m = 0; m < M; ++m) {
+            mixed_out[size_t(m) * size_t(H) + size_t(d)] = mixed_acc[m] * inv_m;
+        }
+    }
+}
+
+// ============================================================================
 // 5. PLE (Per-Layer N-Gram Embedding) Kernels
 // ============================================================================
 __global__ __launch_bounds__(256)
@@ -417,7 +649,8 @@ void ple_dilated_conv_add_kernel(
     const __half* __restrict__ conv_w,
     float* __restrict__ conv_state,
     float* __restrict__ streams_f32,
-    int M, int C, int dil)
+    int M, int C, int dil,
+    float* __restrict__ state_hist, size_t hist_stride)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -445,6 +678,10 @@ void ple_dilated_conv_add_kernel(
         const float silu_y = y / (1.0f + __expf(-y));
         const size_t off = size_t(t) * size_t(C) + size_t(c);
         streams_f32[off] += gated_f32[off] + silu_y;
+        if (state_hist && t < M - 1) {
+            float* sh = state_hist + size_t(t) * hist_stride + size_t(c) * S;
+            for (int i = 0; i < S; ++i) sh[i] = read_at(t + 1 + i);
+        }
     }
 
     // Update conv_state with last S values
@@ -462,7 +699,8 @@ void gdn_conv1d_silu_kernel(
     float* __restrict__ qkv,
     const float* __restrict__ conv_w,
     float* __restrict__ conv_state,
-    int M, int C)
+    int M, int C,
+    float* __restrict__ state_hist, size_t hist_stride)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -484,6 +722,12 @@ void gdn_conv1d_silu_kernel(
         h0 = h1;
         h1 = h2;
         h2 = x;
+        if (state_hist && t < M - 1) {
+            float* sh = state_hist + size_t(t) * hist_stride + size_t(c) * 3;
+            sh[0] = h0;
+            sh[1] = h1;
+            sh[2] = h2;
+        }
     }
     conv_state[size_t(c) * 3 + 0] = h0;
     conv_state[size_t(c) * 3 + 1] = h1;
@@ -519,7 +763,8 @@ void gdn_recurrence_d128_kernel(
     const float* __restrict__ beta_buf,
     float* __restrict__ state,
     float* __restrict__ out,
-    int M, int K_HEADS, int V_HEADS)
+    int M, int K_HEADS, int V_HEADS,
+    float* __restrict__ state_hist, size_t hist_stride)
 {
     constexpr int D = 128;
     constexpr int V_SLICE = 32;
@@ -539,7 +784,8 @@ void gdn_recurrence_d128_kernel(
     const int v_dim = V_HEADS * D;
     const int qkv_dim = 2 * k_dim + v_dim;
 
-    float* s_ptr = state + (size_t(vh) * D + k_base) * D + v_base + lane;
+    const size_t s_off = (size_t(vh) * D + k_base) * D + v_base + lane;
+    float* s_ptr = state + s_off;
     float s_reg[K_PER];
     #pragma unroll
     for (int r = 0; r < K_PER; ++r) s_reg[r] = s_ptr[r * D];
@@ -618,6 +864,11 @@ void gdn_recurrence_d128_kernel(
             const float o_val = (s_warp_red[0][tid] + s_warp_red[1][tid]) + (s_warp_red[2][tid] + s_warp_red[3][tid])
                               + (s_warp_red[4][tid] + s_warp_red[5][tid]) + (s_warp_red[6][tid] + s_warp_red[7][tid]);
             out[(size_t(t) * V_HEADS + vh) * D + v_base + tid] = o_val;
+        }
+        if (state_hist && t < M - 1) {
+            float* sh = state_hist + size_t(t) * hist_stride + s_off;
+            #pragma unroll
+            for (int r = 0; r < K_PER; ++r) sh[r * D] = s_reg[r];
         }
         __syncthreads();
     }
@@ -826,7 +1077,8 @@ void qsa_idx_update_pool_d128_kernel(
     const float* __restrict__ idx_k_norm,
     __half* __restrict__ idx_raw_tail,
     __half* __restrict__ idx_pool,
-    int past_len, int M, int max_blocks, int rope_dim, float rope_theta, float eps)
+    int past_len, int M, int max_blocks, int rope_dim, float rope_theta, float eps,
+    __half* __restrict__ raw_hist, size_t hist_stride)
 {
     constexpr int D = 128;
     const int d = threadIdx.x;
@@ -837,6 +1089,14 @@ void qsa_idx_update_pool_d128_kernel(
         const int slot = pos & 3;
         idx_raw_tail[slot * D + d] = __float2half(idx_k_in[size_t(m) * D + d]);
         __syncthreads();
+
+        if (raw_hist && m < M - 1) {
+            __half* rh = raw_hist + size_t(m) * hist_stride;
+            rh[0 * D + d] = idx_raw_tail[0 * D + d];
+            rh[1 * D + d] = idx_raw_tail[1 * D + d];
+            rh[2 * D + d] = idx_raw_tail[2 * D + d];
+            rh[3 * D + d] = idx_raw_tail[3 * D + d];
+        }
 
         if (slot == 3) {
             float avg = 0.25f * (__half2float(idx_raw_tail[0 * D + d])
@@ -1308,6 +1568,82 @@ void argmax_f32_kernel(const float* __restrict__ logits, int32_t* __restrict__ o
     }
 }
 
+__global__ __launch_bounds__(256)
+void argmax_batch_f32_kernel(const float* __restrict__ logits, int32_t* __restrict__ out_idx, int M, int V) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const float* row = logits + size_t(m) * size_t(V);
+    const int tid = threadIdx.x;
+    float bv = -FLT_MAX;
+    int32_t bi = 0;
+    for (int i = tid; i < V; i += 256) {
+        const float v = row[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    if ((tid & 31) == 0) { s_v[tid >> 5] = bv; s_i[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float mv = s_v[0];
+        int32_t mi = s_i[0];
+        for (int i = 1; i < 8; ++i) {
+            if (s_v[i] > mv || (s_v[i] == mv && s_i[i] < mi)) { mv = s_v[i]; mi = s_i[i]; }
+        }
+        out_idx[m] = mi;
+    }
+}
+
+// Fused M=1 Router [E, H] + Shared Expert Gate [1, H] BF16 Split-K GEMV (saves 48 tiny launches/tok!)
+__global__ __launch_bounds__(128)
+void router_and_shexp_gate_bf16_m1_kernel(
+    const uint16_t* __restrict__ W_router,
+    const uint16_t* __restrict__ W_shexp,
+    const float* __restrict__ x,
+    float* __restrict__ router_logits,
+    float* __restrict__ shexp_logit,
+    int E, int H)
+{
+    const int row = blockIdx.x;
+    if (row > E) return;
+    const int tid = threadIdx.x;
+    const bool is_sh = (row == E);
+    const uint4* w_row = reinterpret_cast<const uint4*>(
+        is_sh ? W_shexp : (W_router + size_t(row) * size_t(H)));
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const int n8 = H >> 3;
+    float acc = 0.0f;
+    for (int i = tid; i < n8; i += 128) {
+        const uint4 wv = __ldg(w_row + i);
+        const float4 xa = x4[i * 2 + 0];
+        const float4 xb = x4[i * 2 + 1];
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        acc = fmaf(f0.x, xa.x, fmaf(f0.y, xa.y, fmaf(f1.x, xa.z, fmaf(f1.y, xa.w,
+              fmaf(f2.x, xb.x, fmaf(f2.y, xb.y, fmaf(f3.x, xb.z, fmaf(f3.y, xb.w, acc))))))));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    __shared__ float s_w[4];
+    if ((tid & 31) == 0) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+        if (is_sh) shexp_logit[0] = tot;
+        else       router_logits[row] = tot;
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -1366,15 +1702,20 @@ void launch_ple_gate_and_conv_norm(
 
 void launch_ple_dilated_conv_add(
     const float* normed_conv, const float* gated_f32, const __half* conv_w_f16,
-    float* conv_state, float* streams_f32, int M, int C, int dil, cudaStream_t stream)
+    float* conv_state, float* streams_f32, int M, int C, int dil, cudaStream_t stream,
+    float* state_hist, size_t hist_stride)
 {
     ple_dilated_conv_add_kernel<<<(C + 255) / 256, 256, 0, stream>>>(
-        normed_conv, gated_f32, conv_w_f16, conv_state, streams_f32, M, C, dil);
+        normed_conv, gated_f32, conv_w_f16, conv_state, streams_f32, M, C, dil, state_hist, hist_stride);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-void launch_gdn_conv1d_silu(float* qkv_f32, const float* conv_w_f32, float* conv_state_f32, int M, int C, cudaStream_t stream) {
-    gdn_conv1d_silu_kernel<<<(C + 255) / 256, 256, 0, stream>>>(qkv_f32, conv_w_f32, conv_state_f32, M, C);
+void launch_gdn_conv1d_silu(
+    float* qkv_f32, const float* conv_w_f32, float* conv_state_f32, int M, int C, cudaStream_t stream,
+    float* state_hist, size_t hist_stride)
+{
+    gdn_conv1d_silu_kernel<<<(C + 255) / 256, 256, 0, stream>>>(
+        qkv_f32, conv_w_f32, conv_state_f32, M, C, state_hist, hist_stride);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1390,12 +1731,13 @@ void launch_gdn_compute_gates(
 
 void launch_gdn_recurrence(
     const float* qkv_f32, const float* g_f32, const float* beta_f32,
-    float* state_f32, float* out_f32, int M, int K_HEADS, int V_HEADS, int D, cudaStream_t stream)
+    float* state_f32, float* out_f32, int M, int K_HEADS, int V_HEADS, int D, cudaStream_t stream,
+    float* state_hist, size_t hist_stride)
 {
     if (D != 128) throw std::runtime_error("qwen4exp GDN currently expects head_dim=128");
     dim3 grid(V_HEADS, 4);
     gdn_recurrence_d128_kernel<<<grid, 256, 0, stream>>>(
-        qkv_f32, g_f32, beta_f32, state_f32, out_f32, M, K_HEADS, V_HEADS);
+        qkv_f32, g_f32, beta_f32, state_f32, out_f32, M, K_HEADS, V_HEADS, state_hist, hist_stride);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1446,11 +1788,13 @@ void launch_qsa_idx_q_norm_rope(
 
 void launch_qsa_idx_update_pool(
     const float* idx_k_in, const float* idx_k_norm, __half* idx_raw_tail, __half* idx_pool,
-    int past_len, int M, int max_blocks, int IDX_D, int rope_dim, float rope_theta, float eps, cudaStream_t stream)
+    int past_len, int M, int max_blocks, int IDX_D, int rope_dim, float rope_theta, float eps, cudaStream_t stream,
+    __half* raw_hist, size_t hist_stride)
 {
     if (IDX_D != 128) throw std::runtime_error("qwen4exp QSA indexer expects head_dim=128");
     qsa_idx_update_pool_d128_kernel<<<1, 128, 0, stream>>>(
-        idx_k_in, idx_k_norm, idx_raw_tail, idx_pool, past_len, M, max_blocks, rope_dim, rope_theta, eps);
+        idx_k_in, idx_k_norm, idx_raw_tail, idx_pool, past_len, M, max_blocks, rope_dim, rope_theta, eps,
+        raw_hist, hist_stride);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1486,6 +1830,17 @@ void launch_qsa_attention_int8(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+void launch_router_and_shexp_gate_bf16_m1(
+    const void* w_router_bf16, const void* w_shexp_gate_bf16, const float* x_f32,
+    float* router_logits_out, float* shexp_logit_out, int num_experts, int H, cudaStream_t stream)
+{
+    router_and_shexp_gate_bf16_m1_kernel<<<num_experts + 1, 128, 0, stream>>>(
+        static_cast<const uint16_t*>(w_router_bf16),
+        static_cast<const uint16_t*>(w_shexp_gate_bf16),
+        x_f32, router_logits_out, shexp_logit_out, num_experts, H);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_moe_router_softmax_topk(
     const float* router_logits, int32_t* topk_ids, float* topk_weights,
     int M, int num_experts, int top_k, cudaStream_t stream)
@@ -1512,6 +1867,11 @@ void launch_shexp_gated_add(
 
 void launch_argmax_f32(const float* logits, int32_t* out_idx, int vocab_size, cudaStream_t stream) {
     argmax_f32_kernel<<<1, 256, 0, stream>>>(logits, out_idx, vocab_size);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_argmax_batch_f32(const float* logits, int32_t* out_idx, int M, int vocab_size, cudaStream_t stream) {
+    argmax_batch_f32_kernel<<<M, 256, 0, stream>>>(logits, out_idx, M, vocab_size);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1547,6 +1907,52 @@ void launch_hc_up_mix_bf16_m1(
     hc_up_mix_bf16_m1_kernel<<<blocks, 128, 0, stream>>>(
         static_cast<const uint16_t*>(w_up_bf16),
         down_t_f32, normed_f32, mixed_out, H, R, hc_mult);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_hc_down_inject_q8_m1(
+    const void* w_down_q8, const void* w_inject_q8, const float* normed_f32,
+    float* down_t_out, float* post_out, int R, int F, int hc_mult, cudaStream_t stream)
+{
+    const int total_rows = R + ((w_inject_q8 && post_out) ? hc_mult : 0);
+    hc_down_inject_q8_m1_kernel<<<total_rows, 128, 0, stream>>>(
+        static_cast<const uint8_t*>(w_down_q8),
+        static_cast<const uint8_t*>(w_inject_q8),
+        normed_f32, down_t_out, post_out, R, F, hc_mult);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_hc_up_mix_q8_m1(
+    const void* w_up_q8, const float* down_t_f32, const float* normed_f32,
+    float* mixed_out, int H, int R, int hc_mult, cudaStream_t stream)
+{
+    const int blocks = (H + 15) / 16;
+    hc_up_mix_q8_m1_kernel<<<blocks, 128, 0, stream>>>(
+        static_cast<const uint8_t*>(w_up_q8),
+        down_t_f32, normed_f32, mixed_out, H, R, hc_mult);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_hc_down_inject_q8_small_m(
+    const void* w_down_q8, const void* w_inject_q8, const float* normed_f32,
+    float* down_t_out, float* post_out, int M, int R, int F, int hc_mult, cudaStream_t stream)
+{
+    const int total_rows = R + ((w_inject_q8 && post_out) ? hc_mult : 0);
+    hc_down_inject_q8_small_m_kernel<<<total_rows, 128, 0, stream>>>(
+        static_cast<const uint8_t*>(w_down_q8),
+        static_cast<const uint8_t*>(w_inject_q8),
+        normed_f32, down_t_out, post_out, M, R, F, hc_mult);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_hc_up_mix_q8_small_m(
+    const void* w_up_q8, const float* down_t_f32, const float* normed_f32,
+    float* mixed_out, int M, int H, int R, int hc_mult, cudaStream_t stream)
+{
+    const int blocks = (H + 15) / 16;
+    hc_up_mix_q8_small_m_kernel<<<blocks, 128, 0, stream>>>(
+        static_cast<const uint8_t*>(w_up_q8),
+        down_t_f32, normed_f32, mixed_out, M, H, R, hc_mult);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

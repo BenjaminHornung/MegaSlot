@@ -53,6 +53,38 @@ void launch_hc_up_mix_bf16_m1(
     float* mixed_out,          // [H] F32
     int H, int R, int hc_mult, cudaStream_t stream);
 
+// 4c. Fused M=1 Q8_0 HC fast-paths (halves HC VRAM & bandwidth: 1.22 GiB -> 0.65 GiB!)
+void launch_hc_down_inject_q8_m1(
+    const void* w_down_q8,     // [R, F] GGML Q8_0
+    const void* w_inject_q8,   // [hc_mult, F] GGML Q8_0 or nullptr
+    const float* normed_f32,   // [F] F32
+    float* down_t_out,         // [R] F32
+    float* post_out,           // [hc_mult] F32 or nullptr
+    int R, int F, int hc_mult, cudaStream_t stream);
+
+void launch_hc_up_mix_q8_m1(
+    const void* w_up_q8,       // [hc_mult * H, R] GGML Q8_0
+    const float* down_t_f32,   // [R] F32
+    const float* normed_f32,   // [hc_mult * H] F32
+    float* mixed_out,          // [H] F32
+    int H, int R, int hc_mult, cudaStream_t stream);
+
+// 4d. Fused small-M (2 <= M <= 8) Q8_0 HC fast-paths (for speculative verify: reads weights ONCE!)
+void launch_hc_down_inject_q8_small_m(
+    const void* w_down_q8,     // [R, F] GGML Q8_0
+    const void* w_inject_q8,   // [hc_mult, F] GGML Q8_0 or nullptr
+    const float* normed_f32,   // [M, F] F32
+    float* down_t_out,         // [M, R] F32
+    float* post_out,           // [M, hc_mult] F32 or nullptr
+    int M, int R, int F, int hc_mult, cudaStream_t stream);
+
+void launch_hc_up_mix_q8_small_m(
+    const void* w_up_q8,       // [hc_mult * H, R] GGML Q8_0
+    const float* down_t_f32,   // [M, R] F32
+    const float* normed_f32,   // [M, hc_mult * H] F32
+    float* mixed_out,          // [M, H] F32
+    int M, int H, int R, int hc_mult, cudaStream_t stream);
+
 // 5. PLE (Per-Layer N-Gram Embedding) kernels
 void launch_ple_norm_dot_gate(
     const float* key_raw,      // [M, hc_mult, H]
@@ -76,14 +108,16 @@ void launch_ple_dilated_conv_add(
     const __half* conv_w_f16,  // [C, 4] F16 (GGUF dims (4, C))
     float* conv_state,         // [C, 9] F32 (updated in-place!)
     float* streams_f32,        // [M, C] F32 (updated += gated + silu(conv))
-    int M, int C, int dil, cudaStream_t stream);
+    int M, int C, int dil, cudaStream_t stream,
+    float* state_hist = nullptr, size_t hist_stride = 0);
 
 // 6. Gated DeltaNet (GDN) kernels (16 K heads, 48 V heads, D=128, C=10240)
 void launch_gdn_conv1d_silu(
     float* qkv_f32,            // [M, C] updated in-place with silu(conv1d(qkv))
     const float* conv_w_f32,   // [C, 4] F32 (GGUF dims (4, C))
     float* conv_state_f32,     // [C, 3] F32 updated in-place
-    int M, int C, cudaStream_t stream);
+    int M, int C, cudaStream_t stream,
+    float* state_hist = nullptr, size_t hist_stride = 0);
 
 void launch_gdn_compute_gates(
     const float* alpha_in,     // [M, V_HEADS]
@@ -111,7 +145,8 @@ void launch_gdn_recurrence(
     const float* beta_f32,     // [M, V_HEADS]
     float* state_f32,          // [V_HEADS, DK, DV] updated in-place
     float* out_f32,            // [M, V_HEADS * DV]
-    int M, int K_HEADS, int V_HEADS, int D, cudaStream_t stream);
+    int M, int K_HEADS, int V_HEADS, int D, cudaStream_t stream,
+    float* state_hist = nullptr, size_t hist_stride = 0);
 
 void launch_gdn_norm_and_gate(
     float* out_f32,            // [M, V_HEADS * D] updated in-place: rmsnorm(o, w) * silu(z)
@@ -152,7 +187,8 @@ void launch_qsa_idx_update_pool(
     __half* idx_raw_tail,      // [4, IDX_D] updated in-place
     __half* idx_pool,          // [max_blocks, IDX_D]
     int past_len, int M, int max_blocks, int IDX_D, int rope_dim, float rope_theta, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    __half* raw_hist = nullptr, size_t hist_stride = 0);
 
 // Score blocks + select top-K blocks for sparse queries (used when past_len + M > 2051)
 void launch_qsa_idx_score_and_select(
@@ -180,6 +216,14 @@ void launch_qsa_attention_int8(
     cudaStream_t stream);
 
 // 8. MoE Router Softmax + Top-K + Renormalize (512 experts -> top-10)
+void launch_router_and_shexp_gate_bf16_m1(
+    const void* w_router_bf16,     // [num_experts, H] BF16
+    const void* w_shexp_gate_bf16, // [1, H] BF16
+    const float* x_f32,            // [H] F32
+    float* router_logits_out,      // [num_experts] F32
+    float* shexp_logit_out,        // [1] F32
+    int num_experts, int H, cudaStream_t stream);
+
 void launch_moe_router_softmax_topk(
     const float* router_logits,// [M, num_experts]
     int32_t* topk_ids,         // [M, top_k]
@@ -198,9 +242,12 @@ void launch_shexp_gated_add(
     float* y_out,              // [M, H] (accumulated += or written)
     int M, int H, bool add_to_y, cudaStream_t stream);
 
-// 9. GPU Argmax over vocab logits
+// 9. GPU Argmax over vocab logits (single or batched M tokens)
 void launch_argmax_f32(
     const float* logits, int32_t* out_idx, int vocab_size, cudaStream_t stream);
+
+void launch_argmax_batch_f32(
+    const float* logits, int32_t* out_idx, int M, int vocab_size, cudaStream_t stream);
 
 } // namespace qwen4exp
 } // namespace hf

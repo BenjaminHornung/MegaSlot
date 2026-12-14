@@ -20,9 +20,18 @@ namespace qwen4exp {
 struct Qwen4ExpInitOptions {
     int device_id          = 0;
     int max_seq_len        = 65536;    // QSA INT8 KV cap (65536 = ~864 MiB VRAM; up to 262144)
-    int prefill_chunk      = 512;      // Prefill chunk size (512 halves multi-chunk MoE DMA & boosts dense GEMMs)
+    int prefill_chunk      = 1024;     // Prefill chunk size (1024 amortizes off-VRAM MoE PCIe transfers across 1K tokens!)
     size_t vram_arena_mib  = 0;        // 0 = auto (free VRAM - 640 MiB headroom)
     size_t moe_ram_gib     = 0;        // 0 = auto (MemAvailable - 8 GiB)
+    bool enable_spec_verify = true;    // Allocate per-step recurrent checkpoints for lossless M<=5 speculative verify
+};
+
+struct Qwen4ExpVerifyResult {
+    static constexpr int MAX_OUT = 7;
+    int32_t tokens[MAX_OUT] = {};
+    int count      = 0; // Total tokens emitted (n_accepted + 1, range 1..draft_k+1)
+    int n_drafts   = 0; // Draft tokens proposed
+    int n_accepted = 0; // Draft tokens matched exactly (0..n_drafts)
 };
 
 // Standalone inference engine for Qwen3.8-Flash-Next (general.architecture = "qwen4exp",
@@ -50,6 +59,27 @@ public:
     // If `h_logits_out != nullptr`, copies vocab_size FP32 logits to host.
     // Returns greedy argmax token ID.
     int32_t decode_step(int64_t token_id, float* h_logits_out = nullptr);
+
+    // Zero-VRAM prompt-lookup N-gram drafter (4-gram then 3-gram suffix match over history_ids_).
+    // Returns number of draft tokens written to `out_draft` (0..max_k).
+    int lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
+
+    // Lossless multi-token speculative verification (M = draft_k + 1 <= 5):
+    // Runs [pending_token, draft_ids[0..draft_k-1]] in ONE forward pass (reading dense weights ONCE
+    // via direct-quant small-M GEMM and MoE via TILE_T=8 grouped kernels!), verifies greedy argmax,
+    // and instantly rewinds recurrent states (0.12 ms D2D, 0 replay) if n_accepted < draft_k.
+    Qwen4ExpVerifyResult verify_draft_tokens(int64_t pending_token, const int64_t* draft_ids, int draft_k);
+
+    // Lower-level speculative verification for custom temperature/top-p sampling:
+    // Runs M = draft_k + 1 tokens saving per-step checkpoints and writes [M, vocab_size] logits to host.
+    // Caller MUST subsequently call commit_verify_accept(n_accepted, draft_k, base_pos).
+    void forward_verify_logits(int64_t pending_token, const int64_t* draft_ids, int draft_k,
+                               float* h_logits_all_out, int32_t* h_argmax_all_out = nullptr);
+    void commit_verify_accept(int n_accepted, int draft_k, int base_pos);
+
+    static constexpr int MAX_SPEC_K = 6;
+    static constexpr int MAX_SPEC_M = MAX_SPEC_K + 1;
+    bool has_spec_verify() const { return d_gdn_state_hist_ != nullptr; }
 
     const Qwen4ExpConfig& config() const { return cfg_; }
     const GgufLoader& gguf() const { return gguf_; }
@@ -116,12 +146,15 @@ private:
     };
 
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
+    QuantWeight upload_hc_tensor(const std::string& name, int rows, int cols, bool compress_q8);
     float* upload_f32_tensor(const std::string& name);
 
     void run_hc_mix(const HcWeights& hc, const float* y_prev, const float* post_prev,
                     float* mixed_out, float* post_out, int M);
-    void run_ple_layer(const int64_t* new_tokens, int past_len, int M);
-    void forward_chunk(const int64_t* h_tokens, int M, bool compute_logits, float* h_logits_out, int32_t* argmax_out);
+    void run_ple_layer(const int64_t* new_tokens, int past_len, int M, bool save_spec_hist);
+    void forward_chunk(const int64_t* h_tokens, int M, bool compute_logits,
+                       float* h_logits_out, int32_t* argmax_out,
+                       bool all_token_logits = false, bool save_spec_hist = false);
 
     GgufLoader gguf_;
     Qwen4ExpConfig cfg_;
@@ -150,10 +183,18 @@ private:
     size_t ple_row_bytes_ = 0;
     int64_t ple_total_rows_ = 0;
 
-    // Recurrent states (VRAM)
-    float* d_gdn_state_      = nullptr; // [num_gdn, 48, 128, 128]
-    float* d_gdn_conv_state_ = nullptr; // [num_gdn, 10240, 3]
-    float* d_ple_conv_state_ = nullptr; // [10240, 9]
+    // Recurrent states (VRAM) + per-step checkpoints for instant lossless speculative rollback
+    float* d_gdn_state_       = nullptr; // [num_gdn, 48, 128, 128]
+    float* d_gdn_conv_state_  = nullptr; // [num_gdn, 10240, 3]
+    float* d_ple_conv_state_  = nullptr; // [10240, 9]
+    float* d_gdn_state_hist_  = nullptr; // [MAX_SPEC_K, num_gdn, 48, 128, 128]
+    float* d_gdn_conv_hist_   = nullptr; // [MAX_SPEC_K, num_gdn, 10240, 3]
+    float* d_ple_conv_hist_   = nullptr; // [MAX_SPEC_K, 10240, 9]
+    __half* d_idx_raw_hist_   = nullptr; // [MAX_SPEC_K, num_qsa, 4, 128]
+    size_t gdn_state_elems_   = 0;
+    size_t gdn_conv_elems_    = 0;
+    size_t ple_conv_elems_    = 0;
+    size_t idx_raw_elems_     = 0;
 
     // QSA INT8 KV cache + indexer pool (VRAM)
     int max_seq_len_ = 0;
