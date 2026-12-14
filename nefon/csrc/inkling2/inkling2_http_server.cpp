@@ -191,11 +191,14 @@ int draft_ngram_tokens(
 }
 
 // Choose adaptive draft length n_draft in {0, 2..max_d} maximizing E[tokens] / verify_cost(1 + n_draft).
-int choose_adaptive_draft_len(const float conf[7], int max_d, bool is_igpu) {
+// For MoE verify (Inkling-2 EXL3), verify has a fixed multi-expert step cost above M=1:
+//   RX 7900 XTX: M=1 ~11.1ms, K=4 ~20.4ms (1.83x), K=8 ~24.4ms (2.19x) -> cost(n) = 1.56 + 0.09*n.
+int choose_adaptive_draft_len(const float conf[7], int max_d, bool is_igpu, bool dspark_moe_cost = false) {
     if (max_d < 2) return 0;
     const int limit = std::min(7, max_d);
-    const float slope = is_igpu ? 0.28f : 0.08f;
-    float best_rate = 1.0f; // T=1 baseline (1.0 token / 1.0 cost)
+    const float base  = dspark_moe_cost ? (is_igpu ? 2.00f : 1.56f) : 1.0f;
+    const float slope = dspark_moe_cost ? (is_igpu ? 0.14f : 0.09f) : (is_igpu ? 0.28f : 0.08f);
+    float best_rate = dspark_moe_cost ? 1.05f : 1.0f; // require >=5% expected gain over M=1 for D-Spark
     int best_n = 0;
     float cum_p = 1.0f;
     float exp_tok = 1.0f;
@@ -203,7 +206,7 @@ int choose_adaptive_draft_len(const float conf[7], int max_d, bool is_igpu) {
         cum_p *= std::max(0.0f, std::min(1.0f, conf[d]));
         exp_tok += cum_p;
         if (d + 1 >= 2) {
-            const float cost = 1.0f + slope * float(d + 1);
+            const float cost = base + slope * float(d + 1);
             const float rate = exp_tok / cost;
             if (rate > best_rate) {
                 best_rate = rate;
@@ -1027,6 +1030,9 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     const bool is_greedy = (params.temperature <= 1e-5f);
     std::vector<float> verify_logits;
     if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
+    int dspark_cooldown = 0;
+    int dspark_low_streak = 0;
+    float dspark_ema_acc = 3.2f;
 
     bool in_thinking = false;
     bool think_closed_by_budget = false;
@@ -1165,10 +1171,33 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     }
                 }
             } else if (has_dspark && max_d >= 2) {
-                int32_t d7[7];
-                int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7);
-                n_draft = std::min(nd, max_d);
-                for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                // Fast zero-cost n-gram check first (exact matches bypass neural drafter completely).
+                int ng = cfg_.ngram_draft ? draft_ngram_tokens(history, max_d, draft + 1) : 0;
+                if (ng >= 4) {
+                    n_draft = ng;
+                    dspark_cooldown = 0;
+                    dspark_low_streak = 0;
+                } else if (params.temperature > 0.25f) {
+                    // Stochastic rejection sampling without drafter PDF caps acceptance (~1.6 < MoE verify breakeven);
+                    // stick to zero-cost n-gram drafting at higher temperatures so M=1 never regresses.
+                    if (ng >= 3) n_draft = ng;
+                } else if (dspark_cooldown > 0) {
+                    --dspark_cooldown;
+                    if (ng >= 3) n_draft = ng;
+                } else {
+                    int32_t d7[7];
+                    float c7[7];
+                    int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
+                    int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_, true);
+                    if (adapt >= 2) {
+                        n_draft = adapt;
+                        for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                    } else {
+                        ++dspark_low_streak;
+                        dspark_cooldown = std::min(4, dspark_low_streak);
+                        if (ng >= 3) n_draft = ng;
+                    }
+                }
             } else if (cfg_.ngram_draft && max_d >= 2) {
                 n_draft = draft_ngram_tokens(history, max_d, draft + 1);
             }
@@ -1178,23 +1207,31 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         if (n_draft >= 2) {
             draft[0] = pending_tok;
             const int K = 1 + n_draft;
-            engine_.forward_verify(draft, K, verify_logits.data());
-            const auto td2 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-
             int accepted_drafts = 0;
             int32_t bonus_tok = 0;
-            for (int i = 0; i < K; ++i) {
-                const float* row = verify_logits.data() + (size_t)i * V;
-                if (i < n_draft) {
-                    if (is_greedy) {
-                        int32_t target_tok = sample_logits(row, V, 0.0f, params.top_p, params.top_k, rng);
-                        if (target_tok == draft[i + 1]) {
+            std::chrono::steady_clock::time_point td2{};
+            if (is_greedy) {
+                int32_t argmax_ids[Inkling2Engine::MAX_VERIFY_K];
+                engine_.forward_verify_argmax(draft, K, argmax_ids);
+                td2 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                for (int i = 0; i < K; ++i) {
+                    if (i < n_draft) {
+                        if (argmax_ids[i] == draft[i + 1]) {
                             accepted_drafts++;
                         } else {
-                            bonus_tok = target_tok;
+                            bonus_tok = argmax_ids[i];
                             break;
                         }
                     } else {
+                        bonus_tok = argmax_ids[i];
+                    }
+                }
+            } else {
+                engine_.forward_verify(draft, K, verify_logits.data());
+                td2 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                for (int i = 0; i < K; ++i) {
+                    const float* row = verify_logits.data() + (size_t)i * V;
+                    if (i < n_draft) {
                         int32_t resampled = 0;
                         if (verify_draft_token_stochastic(row, V, draft[i + 1], params.temperature, params.top_p, params.top_k, rng, resampled)) {
                             accepted_drafts++;
@@ -1202,9 +1239,9 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                             bonus_tok = resampled;
                             break;
                         }
+                    } else {
+                        bonus_tok = sample_logits(row, V, params.temperature, params.top_p, params.top_k, rng);
                     }
-                } else {
-                    bonus_tok = sample_logits(row, V, params.temperature, params.top_p, params.top_k, rng);
                 }
             }
             engine_.commit_verify(1 + accepted_drafts);
@@ -1219,6 +1256,22 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             }
             res.spec_steps++;
             res.spec_accepted_total += 1 + accepted_drafts;
+            if (has_dspark && params.temperature <= 0.25f) {
+                const float acc_f = float(1 + accepted_drafts);
+                dspark_ema_acc = 0.75f * dspark_ema_acc + 0.25f * acc_f;
+                if (1 + accepted_drafts >= 3) {
+                    dspark_low_streak = 0;
+                    dspark_cooldown = 0;
+                    if (dspark_ema_acc < 2.8f) dspark_ema_acc = 2.8f;
+                } else {
+                    ++dspark_low_streak;
+                    if (dspark_ema_acc < 2.45f) {
+                        dspark_cooldown = 4; // high-entropy span: probe 1 in 5 steps to preserve M=1 speed
+                    } else if (dspark_low_streak >= 2) {
+                        dspark_cooldown = std::min(3, dspark_low_streak - 1);
+                    }
+                }
+            }
 
             bool stop_now = false;
             bool need_forced_tool = false;
@@ -1250,8 +1303,12 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             pending_tok = bonus_tok;
             if (!force_close_thinking_if_needed(pending_tok)) break;
         } else {
-            engine_.forward(&pending_tok, 1, logits.data());
-            pending_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
+            if (is_greedy) {
+                pending_tok = engine_.forward_greedy(&pending_tok, 1);
+            } else {
+                engine_.forward(&pending_tok, 1, logits.data());
+                pending_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
+            }
             if (!force_close_thinking_if_needed(pending_tok)) break;
         }
     }

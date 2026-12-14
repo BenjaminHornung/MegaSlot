@@ -1,11 +1,14 @@
 #include "inkling2_dspark.cuh"
 #include "gguf_loader.hpp"
 #include "inkling2_kernels.cuh"
+#include "safetensors_loader.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cuda_fp16.h>
+#include <filesystem>
 #include <stdexcept>
 #include <vector>
 
@@ -51,6 +54,98 @@ static inline uint16_t f32_to_bf16_bits(float v) {
     std::memcpy(&u, &v, 4);
     uint32_t rounding_bias = 0x00007FFFu + ((u >> 16) & 1u);
     return uint16_t((u + rounding_bias) >> 16);
+}
+
+static inline float bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = uint32_t(b) << 16;
+    float out;
+    std::memcpy(&out, &u, 4);
+    return out;
+}
+
+// GPU group-32 symmetric Q4_0 quantizer for BF16 [rows, cols] -> (w[rows, cols/2], scale[rows, cols/32]).
+// Grid = (rows), Block = 128 threads (4 warps; each warp quantizes 32-element blocks in strides of 4).
+__global__ void __launch_bounds__(128) k_dspark_quantize_bf16_to_q4(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_w,
+    __nv_bfloat16* __restrict__ dst_scale,
+    int rows,
+    int cols)
+{
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_blk = cols >> 5;
+    const __nv_bfloat16* s_row = src + static_cast<size_t>(row) * cols;
+    uint8_t* w_row = dst_w + static_cast<size_t>(row) * (cols >> 1);
+    __nv_bfloat16* sc_row = dst_scale + static_cast<size_t>(row) * n_blk;
+
+    for (int blk = warp; blk < n_blk; blk += 4) {
+        const float v = __bfloat162float(s_row[blk * 32 + lane]);
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        const float sc  = (amax > 0.0f) ? (amax / 7.0f) : 0.0f;
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        if (lane == 0) sc_row[blk] = __float2bfloat16(sc);
+        int q = __float2int_rn(v * inv);
+        if (q > 7) q = 7;
+        else if (q < -7) q = -7;
+        const uint32_t uq = static_cast<uint32_t>(q + 8) & 0x0Fu;
+        const uint32_t uq_hi = __shfl_xor_sync(0xFFFFFFFFu, uq, 1);
+        if ((lane & 1) == 0) {
+            w_row[blk * 16 + (lane >> 1)] = static_cast<uint8_t>(uq | (uq_hi << 4));
+        }
+    }
+}
+
+// GPU per-row symmetric INT8 quantizer for BF16 [rows, cols] -> (int8[rows, cols], float scale[rows]).
+// Grid = (rows), Block = 256 threads. Halves D-Spark layer weight bandwidth & VRAM (~230 MiB saved).
+__global__ void __launch_bounds__(256) k_dspark_quantize_bf16_to_i8(
+    const __nv_bfloat16* __restrict__ src,
+    int8_t* __restrict__ dst_w,
+    float* __restrict__ dst_scale,
+    int rows,
+    int cols)
+{
+    __shared__ float s_max[8];
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const __nv_bfloat16* s_row = src + static_cast<size_t>(row) * cols;
+    int8_t* w_row = dst_w + static_cast<size_t>(row) * cols;
+
+    float amax = 0.0f;
+    for (int i = tid; i < cols; i += 256) {
+        amax = fmaxf(amax, fabsf(__bfloat162float(s_row[i])));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    if (lane == 0) s_max[warp] = amax;
+    __syncthreads();
+    if (tid == 0) {
+        float gmax = s_max[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) gmax = fmaxf(gmax, s_max[w]);
+        s_max[0] = gmax;
+        dst_scale[row] = (gmax > 0.0f) ? (gmax / 127.0f) : 0.0f;
+    }
+    __syncthreads();
+    const float gmax = s_max[0];
+    const float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+    for (int i = tid; i < cols; i += 256) {
+        int q = __float2int_rn(__bfloat162float(s_row[i]) * inv);
+        if (q > 127) q = 127;
+        else if (q < -127) q = -127;
+        w_row[i] = static_cast<int8_t>(q);
+    }
 }
 
 // Dequantize a Q8_0 GGUF tensor (34 bytes per 32 elements: fp16 scale + 32 int8) to BF16 on host.
@@ -334,6 +429,7 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn_bf16(
     const __nv_bfloat16* __restrict__ ctx_k,  // [ctx_cap, 8, 128]
     const __nv_bfloat16* __restrict__ ctx_v,  // [ctx_cap, 8, 128]
     int apos,
+    int ctx_min_pos,
     bool is_swa,
     int swa_win,
     int ctx_cap,
@@ -356,14 +452,15 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn_bf16(
     const float q2 = __bfloat162float(qp[2]);
     const float q3 = __bfloat162float(qp[3]);
 
-    const int c0 = is_swa ? max(0, apos - swa_win) : 0;
-    const int c_end = is_swa ? apos : min(apos, ctx_cap);
+    const int win = is_swa ? swa_win : ctx_cap;
+    const int c0  = max(ctx_min_pos, max(0, apos - win));
+    const int c_end = apos;
 
     float mw = -1e30f, lw = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     for (int kp = c0 + warp; kp < c_end; kp += 4) {
-        const int p_idx = is_swa ? (kp % ctx_cap) : kp;
+        const int p_idx = kp % ctx_cap;
         const size_t base = ((size_t)p_idx * kHKV + kh) * kD + lane * 4;
         const __nv_bfloat16* kv_k = ctx_k + base;
         const __nv_bfloat16* kv_v = ctx_v + base;
@@ -699,19 +796,22 @@ __global__ void __launch_bounds__(256) k_dspark_score_cand_q4(
     }
 }
 
-// Argmax over K_cand=256 scores -> writes winning token ID to draft_out[step] and prev_tok[0]
+// Argmax + exact Top-K_cand softmax confidence over K_cand=256 scores ->
+// writes winning token ID to draft_out[step], prev_tok[0], and confidence to conf_out[step].
 __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
     const float* __restrict__ cand_scores,
     const int32_t* __restrict__ cand_ids,
     int K_cand,
     int step,
     int32_t* __restrict__ draft_out,
-    int32_t* __restrict__ prev_tok)
+    int32_t* __restrict__ prev_tok,
+    float* __restrict__ conf_out)
 {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    float best_v = (tid < K_cand) ? cand_scores[tid] : -1e30f;
+    const float my_score = (tid < K_cand) ? cand_scores[tid] : -1e30f;
+    float best_v = my_score;
     int32_t best_id = (tid < K_cand) ? cand_ids[tid] : 0;
 
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -722,6 +822,7 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
 
     __shared__ float sm_v[8];
     __shared__ int32_t sm_id[8];
+    __shared__ float sm_max;
     if (lane == 0) { sm_v[warp] = best_v; sm_id[warp] = best_id; }
     __syncthreads();
 
@@ -736,6 +837,27 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
         if (lane == 0) {
             draft_out[step] = id;
             *prev_tok = id;
+            sm_max = v;
+        }
+    }
+    __syncthreads();
+
+    if (conf_out != nullptr) {
+        const float max_v = sm_max;
+        float e = (tid < K_cand) ? __expf(my_score - max_v) : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            e += __shfl_xor_sync(0xFFFFFFFFu, e, offset);
+        }
+        if (lane == 0) sm_v[warp] = e;
+        __syncthreads();
+        if (warp == 0) {
+            float z = (lane < 8) ? sm_v[lane] : 0.0f;
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                z += __shfl_xor_sync(0xFFFFFFFFu, z, offset);
+            }
+            if (lane == 0) {
+                conf_out[step] = (z > 0.0f) ? (1.0f / z) : 0.0f;
+            }
         }
     }
 }
@@ -799,82 +921,338 @@ void DSparkDrafter::gemm_bf16_to_f32(
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
 
-void DSparkDrafter::init(const std::string& gguf_path, Inkling2Engine& engine, int max_seq_len) {
+bool DSparkDrafter::has_embedded_safetensors(const std::string& model_dir) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(model_dir, ec)) return false;
+    try {
+        SafetensorsLoader st;
+        st.open_directory(model_dir);
+        return st.has_tensor("fuse_weight") &&
+               st.has_tensor("mask_embed") &&
+               st.has_tensor("layers.0.dflare_norm.weight") &&
+               st.has_tensor("markov_head.markov_w1.weight");
+    } catch (...) {
+        return false;
+    }
+}
+
+void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine, int max_seq_len) {
     engine_ = &engine;
     vocab_unpadded_ = engine.vocab_size();
     max_chunk_ = 256;
-
-    GgufLoader gguf;
-    gguf.open(gguf_path);
+    ctx_min_pos_ = -1;
 
     StaticGpuArena& arena = engine.arena();
     cudaStream_t stream = engine.stream();
-
-    auto load_f32 = [&](const std::string& name, size_t expected_elems) -> float* {
-        const auto& ti = gguf.get_tensor(name);
-        if (ti.type != uint32_t(GgmlType::F32)) {
-            throw std::runtime_error("DSpark: expected F32 for " + name);
-        }
-        float* dst = arena.alloc_typed<float>(expected_elems);
-        HF_CUDA_CHECK(cudaMemcpy(dst, gguf.raw_ptr(name), expected_elems * sizeof(float), cudaMemcpyHostToDevice));
-        return dst;
-    };
-
-    std::vector<uint16_t> tmp_bf16;
-    auto load_bf16 = [&](const std::string& name, size_t expected_elems) -> __nv_bfloat16* {
-        const auto& ti = gguf.get_tensor(name);
-        __nv_bfloat16* dst = arena.alloc_typed<__nv_bfloat16>(expected_elems);
-        if (ti.type == uint32_t(GgmlType::BF16)) {
-            HF_CUDA_CHECK(cudaMemcpy(dst, gguf.raw_ptr(name), expected_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-        } else if (ti.type == uint32_t(GgmlType::Q8_0)) {
-            tmp_bf16.resize(expected_elems);
-            dequant_q8_0_to_bf16(gguf.raw_ptr(name), expected_elems, tmp_bf16.data());
-            HF_CUDA_CHECK(cudaMemcpy(dst, tmp_bf16.data(), expected_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-        } else {
-            throw std::runtime_error("DSpark: unsupported type for " + name);
-        }
-        return dst;
-    };
-
     const int vocab_padded = engine.config().vocab_size;
 
-    d_fuse_w_      = load_f32("dspark_fuse.weight", 4 * 4);
-    d_mask_embd_   = load_f32("mask_embd.weight", H);
-    d_output_norm_ = load_f32("output_norm.weight", H);
-    d_dspark_norm_ = load_f32("dspark_norm.weight", H);
-    d_markov_w1_   = load_bf16("markov_w1.weight", size_t(vocab_padded) * MARKOV_RANK);
-    d_joint_w_     = load_bf16("joint_proj.weight", size_t(3 * MARKOV_RANK) * (2 * MARKOV_RANK + 2 * H));
-    d_joint_b_     = load_f32("joint_proj.bias", 3 * MARKOV_RANK);
-    d_hout_w_      = load_bf16("dspark_hidden_out.weight", size_t(H) * MARKOV_RANK);
-    d_hout_b_      = load_f32("dspark_hidden_out.bias", H);
-
+    std::error_code ec;
+    const bool is_st_dir = std::filesystem::is_directory(weights_path, ec);
     const bool swa_pat[NUM_LAYERS] = {true, false, true};
-    for (int il = 0; il < NUM_LAYERS; ++il) {
-        const std::string p = "blk." + std::to_string(il) + ".";
-        auto& lw = layers_[il];
-        lw.is_swa = swa_pat[il];
-        lw.cache_slots = lw.is_swa ? (swa_window_ + 1) : max_seq_len;
 
-        lw.dflare_norm = load_f32(p + "dflare_norm.weight", H);
-        lw.attn_norm   = load_f32(p + "attn_norm.weight", H);
-        lw.ffn_norm    = load_f32(p + "ffn_norm.weight", H);
-        lw.q_norm      = load_f32(p + "attn_q_norm.weight", D);
-        lw.k_norm      = load_f32(p + "attn_k_norm.weight", D);
-        lw.k_ctx_norm  = load_f32(p + "attn_k_ctx_norm.weight", D);
+    if (is_st_dir) {
+        SafetensorsLoader st;
+        st.open_directory(weights_path);
 
-        lw.wq     = load_bf16(p + "attn_q.weight", size_t(H_Q * D) * H);
-        lw.wk     = load_bf16(p + "attn_k.weight", size_t(H_KV * D) * H);
-        lw.wv     = load_bf16(p + "attn_v.weight", size_t(H_KV * D) * H);
-        lw.wo     = load_bf16(p + "attn_output.weight", size_t(H) * (H_Q * D));
-        lw.wk_ctx = load_bf16(p + "attn_k_ctx.weight", size_t(H_KV * D) * H);
-        lw.wv_ctx = load_bf16(p + "attn_v_ctx.weight", size_t(H_KV * D) * H);
-        lw.w_gate = load_bf16(p + "ffn_gate.weight", size_t(INTER) * H);
-        lw.w_up   = load_bf16(p + "ffn_up.weight", size_t(INTER) * H);
-        lw.w_down = load_bf16(p + "ffn_down.weight", size_t(H) * INTER);
+        auto st_load_f32 = [&](const std::string& name, size_t expected_elems) -> float* {
+            const auto& info = st.get_info(name);
+            size_t nelems = 1;
+            for (int64_t d : info.shape) nelems *= size_t(d);
+            if (nelems != expected_elems) {
+                throw std::runtime_error("DSpark ST: size mismatch for " + name);
+            }
+            float* dst = arena.alloc_typed<float>(expected_elems, ("dspark." + name).c_str());
+            if (info.dtype == "F32") {
+                st.copy_to_gpu(name, dst, expected_elems * sizeof(float), stream);
+            } else if (info.dtype == "BF16" || info.dtype == "F16") {
+                std::vector<uint16_t> raw(expected_elems);
+                std::vector<float> f32(expected_elems);
+                st.copy_to_host(name, raw.data(), expected_elems * 2);
+                const bool is_f16 = (info.dtype == "F16");
+                for (size_t i = 0; i < expected_elems; ++i) {
+                    f32[i] = is_f16 ? fp16_to_f32(raw[i]) : bf16_bits_to_f32(raw[i]);
+                }
+                HF_CUDA_CHECK(cudaMemcpyAsync(dst, f32.data(), expected_elems * sizeof(float), cudaMemcpyHostToDevice, stream));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            } else {
+                throw std::runtime_error("DSpark ST: unsupported F32 dtype " + info.dtype + " for " + name);
+            }
+            return dst;
+        };
 
-        const size_t kv_elems = size_t(lw.cache_slots) * H_KV * D;
-        lw.k_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems);
-        lw.v_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems);
+        auto st_load_bf16 = [&](const std::string& name, size_t expected_elems) -> __nv_bfloat16* {
+            const auto& info = st.get_info(name);
+            size_t nelems = 1;
+            for (int64_t d : info.shape) nelems *= size_t(d);
+            if (nelems != expected_elems) {
+                throw std::runtime_error("DSpark ST: size mismatch for " + name);
+            }
+            __nv_bfloat16* dst = arena.alloc_typed<__nv_bfloat16>(expected_elems, ("dspark." + name).c_str());
+            if (info.dtype == "BF16") {
+                st.copy_to_gpu(name, dst, expected_elems * 2, stream);
+            } else if (info.dtype == "F16") {
+                std::vector<uint16_t> raw(expected_elems);
+                st.copy_to_host(name, raw.data(), expected_elems * 2);
+                for (size_t i = 0; i < expected_elems; ++i) {
+                    raw[i] = f32_to_bf16_bits(fp16_to_f32(raw[i]));
+                }
+                HF_CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), expected_elems * 2, cudaMemcpyHostToDevice, stream));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            } else if (info.dtype == "F32") {
+                std::vector<float> f32(expected_elems);
+                std::vector<uint16_t> bf(expected_elems);
+                st.copy_to_host(name, f32.data(), expected_elems * 4);
+                for (size_t i = 0; i < expected_elems; ++i) bf[i] = f32_to_bf16_bits(f32[i]);
+                HF_CUDA_CHECK(cudaMemcpyAsync(dst, bf.data(), expected_elems * 2, cudaMemcpyHostToDevice, stream));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            } else {
+                throw std::runtime_error("DSpark ST: unsupported BF16 dtype " + info.dtype + " for " + name);
+            }
+            return dst;
+        };
+
+        auto st_load_f16_host = [&](const std::string& name, half* dst, size_t expected_elems) {
+            const auto& info = st.get_info(name);
+            if (info.dtype == "F16") {
+                st.copy_to_host(name, dst, expected_elems * sizeof(half));
+            } else if (info.dtype == "BF16") {
+                std::vector<uint16_t> raw(expected_elems);
+                st.copy_to_host(name, raw.data(), expected_elems * 2);
+                for (size_t i = 0; i < expected_elems; ++i) dst[i] = __float2half(bf16_bits_to_f32(raw[i]));
+            } else if (info.dtype == "F32") {
+                std::vector<float> f32(expected_elems);
+                st.copy_to_host(name, f32.data(), expected_elems * 4);
+                for (size_t i = 0; i < expected_elems; ++i) dst[i] = __float2half(f32[i]);
+            } else {
+                throw std::runtime_error("DSpark ST: unsupported F16 dtype " + info.dtype + " for " + name);
+            }
+        };
+
+        auto st_load_linear_bf16 = [&](const std::string& prefix, int N, int K) -> __nv_bfloat16* {
+            if (st.has_tensor(prefix + ".weight")) {
+                return st_load_bf16(prefix + ".weight", size_t(N) * K);
+            }
+            const auto& ti = st.get_info(prefix + ".trellis");
+            const int bits = static_cast<int>(ti.shape[2]) / 16;
+            uint16_t* d_tr = nullptr;
+            half* d_suh = nullptr;
+            half* d_svh = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&d_tr, ti.nbytes));
+            HF_CUDA_CHECK(cudaMalloc(&d_suh, size_t(K) * sizeof(half)));
+            HF_CUDA_CHECK(cudaMalloc(&d_svh, size_t(N) * sizeof(half)));
+            st.copy_to_gpu(prefix + ".trellis", d_tr, ti.nbytes, stream);
+            std::vector<half> h_su(K), h_sv(N);
+            st_load_f16_host(prefix + ".suh", h_su.data(), K);
+            st_load_f16_host(prefix + ".svh", h_sv.data(), N);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_suh, h_su.data(), size_t(K) * sizeof(half), cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_svh, h_sv.data(), size_t(N) * sizeof(half), cudaMemcpyHostToDevice, stream));
+            __nv_bfloat16* dst = arena.alloc_typed<__nv_bfloat16>(size_t(N) * K, ("dspark." + prefix).c_str());
+            launch_exl3_dequant_to_bf16(d_tr, d_suh, d_svh, dst, K, N, bits, stream);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            HF_CUDA_CHECK(cudaFree(d_tr));
+            HF_CUDA_CHECK(cudaFree(d_suh));
+            HF_CUDA_CHECK(cudaFree(d_svh));
+            return dst;
+        };
+
+        auto st_load_linear_i8 = [&](const std::string& prefix, int N, int K) -> Int8Matrix {
+            __nv_bfloat16* tmp_bf16 = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&tmp_bf16, size_t(N) * K * sizeof(__nv_bfloat16)));
+            if (st.has_tensor(prefix + ".weight")) {
+                const auto& info = st.get_info(prefix + ".weight");
+                if (info.dtype == "BF16") {
+                    st.copy_to_gpu(prefix + ".weight", tmp_bf16, size_t(N) * K * 2, stream);
+                } else {
+                    std::vector<uint16_t> raw(size_t(N) * K);
+                    if (info.dtype == "F16") {
+                        st.copy_to_host(prefix + ".weight", raw.data(), size_t(N) * K * 2);
+                        for (size_t i = 0; i < size_t(N) * K; ++i) raw[i] = f32_to_bf16_bits(fp16_to_f32(raw[i]));
+                    } else if (info.dtype == "F32") {
+                        std::vector<float> f32(size_t(N) * K);
+                        st.copy_to_host(prefix + ".weight", f32.data(), size_t(N) * K * 4);
+                        for (size_t i = 0; i < size_t(N) * K; ++i) raw[i] = f32_to_bf16_bits(f32[i]);
+                    } else {
+                        HF_CUDA_CHECK(cudaFree(tmp_bf16));
+                        throw std::runtime_error("DSpark ST: unsupported dtype " + info.dtype + " for " + prefix);
+                    }
+                    HF_CUDA_CHECK(cudaMemcpyAsync(tmp_bf16, raw.data(), size_t(N) * K * 2, cudaMemcpyHostToDevice, stream));
+                }
+            } else {
+                const auto& ti = st.get_info(prefix + ".trellis");
+                const int bits = static_cast<int>(ti.shape[2]) / 16;
+                uint16_t* d_tr = nullptr;
+                half* d_suh = nullptr;
+                half* d_svh = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&d_tr, ti.nbytes));
+                HF_CUDA_CHECK(cudaMalloc(&d_suh, size_t(K) * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&d_svh, size_t(N) * sizeof(half)));
+                st.copy_to_gpu(prefix + ".trellis", d_tr, ti.nbytes, stream);
+                std::vector<half> h_su(K), h_sv(N);
+                st_load_f16_host(prefix + ".suh", h_su.data(), K);
+                st_load_f16_host(prefix + ".svh", h_sv.data(), N);
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_suh, h_su.data(), size_t(K) * sizeof(half), cudaMemcpyHostToDevice, stream));
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_svh, h_sv.data(), size_t(N) * sizeof(half), cudaMemcpyHostToDevice, stream));
+                launch_exl3_dequant_to_bf16(d_tr, d_suh, d_svh, tmp_bf16, K, N, bits, stream);
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                HF_CUDA_CHECK(cudaFree(d_tr));
+                HF_CUDA_CHECK(cudaFree(d_suh));
+                HF_CUDA_CHECK(cudaFree(d_svh));
+            }
+            Int8Matrix m{};
+            m.w     = arena.alloc_typed<int8_t>(size_t(N) * K, ("dspark." + prefix + ".i8").c_str());
+            m.scale = arena.alloc_typed<float>(size_t(N), ("dspark." + prefix + ".sc").c_str());
+            k_dspark_quantize_bf16_to_i8<<<N, 256, 0, stream>>>(tmp_bf16, m.w, m.scale, N, K);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            HF_CUDA_CHECK(cudaFree(tmp_bf16));
+            return m;
+        };
+
+        d_fuse_w_      = st_load_f32("fuse_weight", 4 * 4);
+        d_mask_embd_   = st_load_f32("mask_embed", H);
+        d_output_norm_ = st_load_f32("norm.weight", H);
+        d_dspark_norm_ = st_load_f32("markov_head.dflare_norm.weight", H);
+        d_markov_w1_   = st_load_bf16("markov_head.markov_w1.weight", size_t(vocab_padded) * MARKOV_RANK);
+        d_joint_w_     = st_load_bf16("markov_head.rnn_proj.weight", size_t(3 * MARKOV_RANK) * (2 * MARKOV_RANK + 2 * H));
+        d_joint_b_     = st_load_f32("markov_head.rnn_proj.bias", 3 * MARKOV_RANK);
+        d_hout_w_      = st_load_bf16("markov_head.hidden_out.weight", size_t(H) * MARKOV_RANK);
+        d_hout_b_      = st_load_f32("markov_head.hidden_out.bias", H);
+
+        for (int il = 0; il < NUM_LAYERS; ++il) {
+            const std::string p = "layers." + std::to_string(il) + ".";
+            auto& lw = layers_[il];
+            lw.is_swa = swa_pat[il];
+            lw.cache_slots = lw.is_swa ? (swa_window_ + 1) : std::min(max_seq_len, full_window_);
+
+            lw.dflare_norm = st_load_f32(p + "dflare_norm.weight", H);
+            lw.attn_norm   = st_load_f32(p + "input_layernorm.weight", H);
+            lw.ffn_norm    = st_load_f32(p + "post_attention_layernorm.weight", H);
+            lw.q_norm      = st_load_f32(p + "self_attn.q_norm.weight", D);
+            lw.k_norm      = st_load_f32(p + "self_attn.k_norm.weight", D);
+            lw.k_ctx_norm  = st_load_f32(p + "self_attn.k_norm_ctx.weight", D);
+
+            lw.wq     = st_load_linear_i8(p + "self_attn.q_proj",     H_Q * D, H);
+            lw.wk     = st_load_linear_i8(p + "self_attn.k_proj",     H_KV * D, H);
+            lw.wv     = st_load_linear_i8(p + "self_attn.v_proj",     H_KV * D, H);
+            lw.wo     = st_load_linear_i8(p + "self_attn.o_proj",     H, H_Q * D);
+            lw.wk_ctx = st_load_linear_bf16(p + "self_attn.k_proj_ctx", H_KV * D, H);
+            lw.wv_ctx = st_load_linear_bf16(p + "self_attn.v_proj_ctx", H_KV * D, H);
+            lw.w_gate = st_load_linear_i8(p + "mlp.gate_proj",        INTER, H);
+            lw.w_up   = st_load_linear_i8(p + "mlp.up_proj",          INTER, H);
+            lw.w_down = st_load_linear_i8(p + "mlp.down_proj",        H, INTER);
+
+            const size_t kv_elems = size_t(lw.cache_slots) * H_KV * D;
+            lw.k_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems, "dspark.k_cache");
+            lw.v_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems, "dspark.v_cache");
+        }
+    } else {
+        GgufLoader gguf;
+        gguf.open(weights_path);
+
+        auto load_f32 = [&](const std::string& name, size_t expected_elems) -> float* {
+            const auto& ti = gguf.get_tensor(name);
+            if (ti.type != uint32_t(GgmlType::F32)) {
+                throw std::runtime_error("DSpark: expected F32 for " + name);
+            }
+            float* dst = arena.alloc_typed<float>(expected_elems);
+            HF_CUDA_CHECK(cudaMemcpy(dst, gguf.raw_ptr(name), expected_elems * sizeof(float), cudaMemcpyHostToDevice));
+            return dst;
+        };
+
+        std::vector<uint16_t> tmp_bf16;
+        auto load_bf16 = [&](const std::string& name, size_t expected_elems) -> __nv_bfloat16* {
+            const auto& ti = gguf.get_tensor(name);
+            __nv_bfloat16* dst = arena.alloc_typed<__nv_bfloat16>(expected_elems);
+            if (ti.type == uint32_t(GgmlType::BF16)) {
+                HF_CUDA_CHECK(cudaMemcpy(dst, gguf.raw_ptr(name), expected_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            } else if (ti.type == uint32_t(GgmlType::Q8_0)) {
+                tmp_bf16.resize(expected_elems);
+                dequant_q8_0_to_bf16(gguf.raw_ptr(name), expected_elems, tmp_bf16.data());
+                HF_CUDA_CHECK(cudaMemcpy(dst, tmp_bf16.data(), expected_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            } else {
+                throw std::runtime_error("DSpark: unsupported type for " + name);
+            }
+            return dst;
+        };
+
+        auto load_i8 = [&](const std::string& name, int N, int K) -> Int8Matrix {
+            const size_t expected_elems = size_t(N) * K;
+            const auto& ti = gguf.get_tensor(name);
+            __nv_bfloat16* d_tmp = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&d_tmp, expected_elems * sizeof(__nv_bfloat16)));
+            if (ti.type == uint32_t(GgmlType::BF16)) {
+                HF_CUDA_CHECK(cudaMemcpy(d_tmp, gguf.raw_ptr(name), expected_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            } else if (ti.type == uint32_t(GgmlType::Q8_0)) {
+                tmp_bf16.resize(expected_elems);
+                dequant_q8_0_to_bf16(gguf.raw_ptr(name), expected_elems, tmp_bf16.data());
+                HF_CUDA_CHECK(cudaMemcpy(d_tmp, tmp_bf16.data(), expected_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            } else {
+                HF_CUDA_CHECK(cudaFree(d_tmp));
+                throw std::runtime_error("DSpark: unsupported type for " + name);
+            }
+            Int8Matrix m{};
+            m.w     = arena.alloc_typed<int8_t>(expected_elems);
+            m.scale = arena.alloc_typed<float>(size_t(N));
+            k_dspark_quantize_bf16_to_i8<<<N, 256, 0, stream>>>(d_tmp, m.w, m.scale, N, K);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            HF_CUDA_CHECK(cudaFree(d_tmp));
+            return m;
+        };
+
+        d_fuse_w_      = load_f32("dspark_fuse.weight", 4 * 4);
+        d_mask_embd_   = load_f32("mask_embd.weight", H);
+        d_output_norm_ = load_f32("output_norm.weight", H);
+        d_dspark_norm_ = load_f32("dspark_norm.weight", H);
+        d_markov_w1_   = load_bf16("markov_w1.weight", size_t(vocab_padded) * MARKOV_RANK);
+        d_joint_w_     = load_bf16("joint_proj.weight", size_t(3 * MARKOV_RANK) * (2 * MARKOV_RANK + 2 * H));
+        d_joint_b_     = load_f32("joint_proj.bias", 3 * MARKOV_RANK);
+        d_hout_w_      = load_bf16("dspark_hidden_out.weight", size_t(H) * MARKOV_RANK);
+        d_hout_b_      = load_f32("dspark_hidden_out.bias", H);
+
+        for (int il = 0; il < NUM_LAYERS; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            auto& lw = layers_[il];
+            lw.is_swa = swa_pat[il];
+            lw.cache_slots = lw.is_swa ? (swa_window_ + 1) : std::min(max_seq_len, full_window_);
+
+            lw.dflare_norm = load_f32(p + "dflare_norm.weight", H);
+            lw.attn_norm   = load_f32(p + "attn_norm.weight", H);
+            lw.ffn_norm    = load_f32(p + "ffn_norm.weight", H);
+            lw.q_norm      = load_f32(p + "attn_q_norm.weight", D);
+            lw.k_norm      = load_f32(p + "attn_k_norm.weight", D);
+            lw.k_ctx_norm  = load_f32(p + "attn_k_ctx_norm.weight", D);
+
+            lw.wq     = load_i8(p + "attn_q.weight", H_Q * D, H);
+            lw.wk     = load_i8(p + "attn_k.weight", H_KV * D, H);
+            lw.wv     = load_i8(p + "attn_v.weight", H_KV * D, H);
+            lw.wo     = load_i8(p + "attn_output.weight", H, H_Q * D);
+            lw.wk_ctx = load_bf16(p + "attn_k_ctx.weight", size_t(H_KV * D) * H);
+            lw.wv_ctx = load_bf16(p + "attn_v_ctx.weight", size_t(H_KV * D) * H);
+            lw.w_gate = load_i8(p + "ffn_gate.weight", INTER, H);
+            lw.w_up   = load_i8(p + "ffn_up.weight", INTER, H);
+            lw.w_down = load_i8(p + "ffn_down.weight", H, INTER);
+
+            const size_t kv_elems = size_t(lw.cache_slots) * H_KV * D;
+            lw.k_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems);
+            lw.v_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems);
+        }
+    }
+
+    // If the target model stores unembed exclusively in EXL3 format, build a compact Q4_0 shadow (~259 MiB)
+    // on GPU for fast D-Spark base logits + 256-candidate Markov re-scoring.
+    if (engine.unembed_weight() == nullptr &&
+        engine.unembed_q4().w == nullptr &&
+        engine.unembed_i8().w == nullptr &&
+        engine.unembed_exl3().trellis != nullptr) {
+        const auto& ux = engine.unembed_exl3();
+        __nv_bfloat16* tmp_u_bf16 = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&tmp_u_bf16, size_t(ux.out_features) * ux.in_features * sizeof(__nv_bfloat16)));
+        launch_exl3_dequant_to_bf16(ux.trellis, ux.suh, ux.svh, tmp_u_bf16, ux.in_features, ux.out_features, ux.bits, stream);
+        d_u_q4_.w     = arena.alloc_typed<uint8_t>(size_t(vocab_unpadded_) * (H / 2), "dspark.unembed_q4.w");
+        d_u_q4_.scale = arena.alloc_typed<__nv_bfloat16>(size_t(vocab_unpadded_) * (H / 32), "dspark.unembed_q4.s");
+        k_dspark_quantize_bf16_to_q4<<<vocab_unpadded_, 128, 0, stream>>>(
+            tmp_u_bf16, d_u_q4_.w, d_u_q4_.scale, vocab_unpadded_, H);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        HF_CUDA_CHECK(cudaFree(tmp_u_bf16));
     }
 
     // Ring buffer & scratch allocations
@@ -905,24 +1283,27 @@ void DSparkDrafter::init(const std::string& gguf_path, Inkling2Engine& engine, i
     d_corr_        = arena.alloc_typed<float>(H);
     d_cand_scores_ = arena.alloc_typed<float>(K_CAND);
     d_draft_out_   = arena.alloc_typed<int32_t>(B - 1);
+    d_draft_conf_  = arena.alloc_typed<float>(B - 1);
 
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     ready_ = true;
 
     std::printf("[DSpark] Loaded 3-layer Block-8 neural drafter from %s (arena used=%.2f GiB / %.2f GiB)\n",
-                gguf_path.c_str(),
+                weights_path.c_str(),
                 double(arena.used()) / double(1ULL << 30),
                 double(arena.capacity()) / double(1ULL << 30));
 }
 
 void DSparkDrafter::reset() {
     if (!ready_) return;
+    ctx_min_pos_ = -1;
     // Context caches are overwritten sequentially from pos 0; zero f_rnn for cleanliness.
     HF_CUDA_CHECK(cudaMemsetAsync(d_f_rnn_, 0, size_t(FRNN_CAP) * H * sizeof(float), engine_->stream()));
 }
 
 void DSparkDrafter::ingest_taps(float* const taps[4], int p0, int M) {
     if (!ready_ || M <= 0) return;
+    if (ctx_min_pos_ < 0 || p0 < ctx_min_pos_) ctx_min_pos_ = p0;
     cudaStream_t stream = engine_->stream();
 
     int offset = 0;
@@ -945,11 +1326,11 @@ void DSparkDrafter::ingest_taps(float* const taps[4], int p0, int M) {
 
             dim3 k_grid(H_KV, chunk);
             k_dspark_rmsnorm_rope_bf16<<<k_grid, 128, 0, stream>>>(
-                d_kc_tmp_, lw.k_cache, lw.k_ctx_norm, cp0, rope_theta_, chunk, H_KV, lw.is_swa, lw.cache_slots);
+                d_kc_tmp_, lw.k_cache, lw.k_ctx_norm, cp0, rope_theta_, chunk, H_KV, true, lw.cache_slots);
 
             dim3 v_grid((H_KV * D + 255) / 256, chunk);
             k_dspark_scatter_v_bf16<<<v_grid, 256, 0, stream>>>(
-                d_vc_tmp_, lw.v_cache, cp0, chunk, lw.is_swa, lw.cache_slots);
+                d_vc_tmp_, lw.v_cache, cp0, chunk, true, lw.cache_slots);
         }
 
         // Row 3 of dspark_fuse -> f_rnn ring buffer
@@ -960,23 +1341,34 @@ void DSparkDrafter::ingest_taps(float* const taps[4], int p0, int M) {
     }
 }
 
-int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7]) {
+int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7], float out_conf[7]) {
     if (!ready_) return 0;
     cudaStream_t stream = engine_->stream();
+
+    static int prof_calls = 0;
+    const bool prof = (std::getenv("NEFON_DSPARK_PROF") != nullptr && prof_calls < 5);
+    cudaEvent_t ev[5]{};
+    auto mark = [&](int i) {
+        if (prof) {
+            HF_CUDA_CHECK(cudaEventCreate(&ev[i]));
+            HF_CUDA_CHECK(cudaEventRecord(ev[i], stream));
+        }
+    };
+    mark(0);
 
     // 1. Initialize cur[0] = RMSNorm(embed[anchor_tok], embed_norm), cur[1..7] = mask_embd
     k_dspark_init_cur<<<B, 256, 0, stream>>>(
         anchor_tok, engine_->embed_weight(), engine_->embed_norm(), d_mask_embd_, d_cur_, B);
 
-    // 2. 3 non-causal Block-8 transformer layers
+    // 2. 3 non-causal Block-8 transformer layers (per-row INT8 weights -> 2x less DRAM!)
     for (int il = 0; il < NUM_LAYERS; ++il) {
         auto& lw = layers_[il];
 
         // Attention sub-block
         k_dspark_rmsnorm_f32_to_bf16<<<B, 256, 0, stream>>>(d_cur_, lw.attn_norm, d_h_, B);
-        gemm_bf16(d_h_, lw.wq, d_q_, B, H_Q * D, H);
-        gemm_bf16(d_h_, lw.wk, d_k_, B, H_KV * D, H);
-        gemm_bf16(d_h_, lw.wv, d_v_, B, H_KV * D, H);
+        launch_gemv_int8_to_bf16(d_h_, lw.wq.w, lw.wq.scale, d_q_, B, H_Q * D, H, stream);
+        launch_gemv_int8_to_bf16(d_h_, lw.wk.w, lw.wk.scale, d_k_, B, H_KV * D, H, stream);
+        launch_gemv_int8_to_bf16(d_h_, lw.wv.w, lw.wv.scale, d_v_, B, H_KV * D, H, stream);
 
         k_dspark_rmsnorm_rope_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
             d_q_, d_q_, lw.q_norm, anchor_pos, rope_theta_, B, H_Q, false, 0);
@@ -985,25 +1377,27 @@ int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_
 
         k_dspark_block_attn_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
             d_q_, d_k_, d_v_, lw.k_cache, lw.v_cache,
-            anchor_pos, lw.is_swa, swa_window_, lw.cache_slots, B, d_attn_out_);
+            anchor_pos, (ctx_min_pos_ >= 0 ? ctx_min_pos_ : 0),
+            lw.is_swa, swa_window_, lw.cache_slots, B, d_attn_out_);
 
-        gemm_bf16(d_attn_out_, lw.wo, d_proj_, B, H, H_Q * D);
+        launch_gemv_int8_to_bf16(d_attn_out_, lw.wo.w, lw.wo.scale, d_proj_, B, H, H_Q * D, stream);
         launch_add_f32_bf16(d_cur_, d_proj_, d_cur_, B * H, stream);
 
         // SwiGLU FFN sub-block
         k_dspark_rmsnorm_f32_to_bf16<<<B, 256, 0, stream>>>(d_cur_, lw.ffn_norm, d_h_, B);
-        gemm_bf16(d_h_, lw.w_gate, d_gate_, B, INTER, H);
-        gemm_bf16(d_h_, lw.w_up, d_up_, B, INTER, H);
+        launch_gemv_int8_to_bf16(d_h_, lw.w_gate.w, lw.w_gate.scale, d_gate_, B, INTER, H, stream);
+        launch_gemv_int8_to_bf16(d_h_, lw.w_up.w, lw.w_up.scale, d_up_, B, INTER, H, stream);
         k_dspark_swiglu_bf16<<<(B * INTER + 255) / 256, 256, 0, stream>>>(d_gate_, d_up_, B * INTER);
-        gemm_bf16(d_gate_, lw.w_down, d_proj_, B, H, INTER);
+        launch_gemv_int8_to_bf16(d_gate_, lw.w_down.w, lw.w_down.scale, d_proj_, B, H, INTER, stream);
         launch_add_f32_bf16(d_cur_, d_proj_, d_cur_, B * H, stream);
     }
 
     // 3. Final output_norm -> d_cur_ (FP32) and d_h_ (BF16)
     k_dspark_final_norm<<<B, 256, 0, stream>>>(d_cur_, d_output_norm_, d_h_, B);
+    mark(1);
 
     // 4. Base logits for slots 1..7: [7, H] @ target_unembed[V, H]^T -> [7, V] FP32
-    const auto& u_q4 = engine_->unembed_q4();
+    const auto& u_q4 = (engine_->unembed_q4().w != nullptr) ? engine_->unembed_q4() : d_u_q4_;
     const auto& u_i8 = engine_->unembed_i8();
     if (u_q4.w != nullptr) {
         launch_gemv_q4_to_f32(d_h_ + H, u_q4.w, u_q4.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
@@ -1012,10 +1406,12 @@ int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_
     } else {
         gemm_bf16_to_f32(d_h_ + H, engine_->unembed_weight(), d_base_logits_, B - 1, vocab_unpadded_, H);
     }
+    mark(2);
 
     // 5. Exact Top-256 candidates per slot via 4-pass radix select
     k_dspark_top_cand<<<B - 1, 1024, 0, stream>>>(
         d_base_logits_, vocab_unpadded_, K_CAND, d_cand_ids_, d_cand_base_);
+    mark(3);
 
     // 6. 7-step recurrent Markov GRU head (100% on-GPU, zero host syncs between steps)
     HF_CUDA_CHECK(cudaMemsetAsync(d_rnn_state_, 0, MARKOV_RANK * sizeof(float), stream));
@@ -1050,11 +1446,23 @@ int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_
         }
 
         k_dspark_argmax_cand<<<1, 256, 0, stream>>>(
-            d_cand_scores_, cids, K_CAND, s, d_draft_out_, d_anchor_id_);
+            d_cand_scores_, cids, K_CAND, s, d_draft_out_, d_anchor_id_, out_conf ? d_draft_conf_ : nullptr);
     }
+    mark(4);
 
     HF_CUDA_CHECK(cudaMemcpyAsync(out_draft, d_draft_out_, (B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    if (out_conf != nullptr) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(out_conf, d_draft_conf_, (B - 1) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (prof) {
+        float ms[4]{};
+        for (int i = 0; i < 4; ++i) HF_CUDA_CHECK(cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]));
+        for (int i = 0; i < 5; ++i) HF_CUDA_CHECK(cudaEventDestroy(ev[i]));
+        std::printf("[DSPARK_PROF #%d pos=%d] layers=%.2fms base=%.2fms top=%.2fms markov=%.2fms TOT=%.2fms\n",
+                    prof_calls++, anchor_pos, ms[0], ms[1], ms[2], ms[3], ms[0] + ms[1] + ms[2] + ms[3]);
+        std::fflush(stdout);
+    }
     return B - 1;
 }
 

@@ -140,12 +140,15 @@ int main(int argc, char** argv) {
                     : (18ULL * 544);
                 const size_t kv_est = size_t(iopt.max_seq_len) * bytes_per_tok;
                 const size_t scratch_est = 2100ULL << 20; // chunk scratch + SWA-512 rings + conv states + 2 snaps
+                const bool has_embedded_dspark =
+                    (!is_gguf && inkling2::DSparkDrafter::has_embedded_safetensors(resolved_model));
                 size_t drafter_est = 0;
                 if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&
                     std::filesystem::exists(df2_path, ec)) {
                     drafter_est = 640ULL << 20;
                 } else if (std::getenv("NEFON_NO_DSPARK") == nullptr &&
-                           std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec)) {
+                           (std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec) ||
+                            has_embedded_dspark)) {
                     drafter_est = 1280ULL << 20;
                 }
                 const size_t headroom = 384ULL << 20;
@@ -175,8 +178,14 @@ int main(int argc, char** argv) {
                     const bool force_on  = (std::getenv("NEFON_DSPARK") != nullptr);
                     const bool force_off = (std::getenv("NEFON_NO_DSPARK") != nullptr);
                     const bool want_dspark = force_on || (!force_off && !is_igpu);
-                    const std::string dspark_path = tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf";
-                    if (want_dspark && std::filesystem::exists(dspark_path)) {
+                    const std::string dspark_gguf = tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf";
+                    const std::string dspark_path =
+                        std::filesystem::exists(dspark_gguf)
+                            ? dspark_gguf
+                            : ((!is_gguf && inkling2::DSparkDrafter::has_embedded_safetensors(resolved_model))
+                                   ? resolved_model
+                                   : std::string());
+                    if (want_dspark && !dspark_path.empty()) {
                         dspark.init(dspark_path, engine, iopt.max_seq_len);
                         engine.enable_tap_capture(true);
                         engine.set_tap_callback([&dspark](float* const taps[4], int p0, int M) {
