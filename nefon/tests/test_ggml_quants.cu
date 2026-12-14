@@ -213,6 +213,73 @@ int main() {
             std::fprintf(stderr, "FAIL on MoE M=1!\n");
             return 1;
         }
+
+        // 4. Batched M=4 direct-quant MoE parity check (same weights, 4 tokens x 3 experts = 12 pairs)
+        {
+            const int MB = 4, KB = 3, NP = MB * KB;
+            std::vector<float> xb(MB * H), yb_ref(MB * H, 0.0f), yb_gpu(MB * H, 0.0f);
+            for (auto& v : xb) v = x_dist(rng);
+            std::vector<void*> h_pg(NP), h_pu(NP), h_td(NP);
+            std::vector<int32_t> h_pt(NP), h_tp(NP), h_toff(MB + 1);
+            std::vector<float> h_tw(NP);
+            int idx = 0;
+            for (int m = 0; m < MB; ++m) {
+                h_toff[m] = idx;
+                for (int k = 0; k < KB; ++k) {
+                    const int e = (m * 3 + k) % E;
+                    h_pg[idx] = dg_ptrs[e];
+                    h_pu[idx] = du_ptrs[e];
+                    h_pt[idx] = m;
+                    h_td[idx] = dd_ptrs[e];
+                    h_tp[idx] = idx;
+                    h_tw[idx] = w_e[e];
+                    moe_expert_accum_cpu(g_type, hg[e].data(), u_type, hu[e].data(), d_type, hd[e].data(),
+                                         xb.data() + size_t(m) * H, yb_ref.data() + size_t(m) * H, w_e[e], H, FF);
+                    ++idx;
+                }
+            }
+            h_toff[MB] = idx;
+
+            void **d_pg = nullptr, **d_pu = nullptr, **d_td = nullptr;
+            int32_t *d_pt = nullptr, *d_tp = nullptr, *d_toff = nullptr;
+            float *d_xb = nullptr, *d_yb = nullptr, *d_ib = nullptr, *d_tw = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&d_pg, NP * sizeof(void*)));
+            HF_CUDA_CHECK(cudaMalloc(&d_pu, NP * sizeof(void*)));
+            HF_CUDA_CHECK(cudaMalloc(&d_td, NP * sizeof(void*)));
+            HF_CUDA_CHECK(cudaMalloc(&d_pt, NP * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&d_tp, NP * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&d_toff, (MB + 1) * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&d_xb, MB * H * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&d_yb, MB * H * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&d_ib, NP * FF * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&d_tw, NP * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemset(d_yb, 0, MB * H * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemcpy(d_pg, h_pg.data(), NP * sizeof(void*), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_pu, h_pu.data(), NP * sizeof(void*), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_td, h_td.data(), NP * sizeof(void*), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_pt, h_pt.data(), NP * sizeof(int32_t), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_tp, h_tp.data(), NP * sizeof(int32_t), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_toff, h_toff.data(), (MB + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_xb, xb.data(), MB * H * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_tw, h_tw.data(), NP * sizeof(float), cudaMemcpyHostToDevice));
+
+            launch_ggml_moe_batched_gate_up_silu(g_type, u_type, d_pg, d_pu, d_pt, d_xb, d_ib, NP, H, FF, nullptr);
+            launch_ggml_moe_batched_down_accum(d_type, d_td, d_tp, d_tw, d_toff, d_ib, d_yb, MB, H, FF, nullptr);
+            HF_CUDA_CHECK(cudaDeviceSynchronize());
+            HF_CUDA_CHECK(cudaMemcpy(yb_gpu.data(), d_yb, MB * H * sizeof(float), cudaMemcpyDeviceToHost));
+
+            float bdiff = 0.0f;
+            for (int i = 0; i < MB * H; ++i) bdiff = std::max(bdiff, std::fabs(yb_ref[i] - yb_gpu[i]));
+            std::printf("  MoE Batched M=4 (12 pairs IQ2_XS+Q2_0): max_diff=%.2e\n", bdiff);
+            if (bdiff > 1e-4f || std::isnan(bdiff)) {
+                std::fprintf(stderr, "FAIL on MoE Batched M=4!\n");
+                return 1;
+            }
+            (void)cudaFree(d_pg); (void)cudaFree(d_pu); (void)cudaFree(d_td);
+            (void)cudaFree(d_pt); (void)cudaFree(d_tp); (void)cudaFree(d_toff);
+            (void)cudaFree(d_xb); (void)cudaFree(d_yb); (void)cudaFree(d_ib); (void)cudaFree(d_tw);
+        }
+
         for (int e = 0; e < E; ++e) { (void)cudaFree(dg_ptrs[e]); (void)cudaFree(du_ptrs[e]); (void)cudaFree(dd_ptrs[e]); }
         (void)cudaFree(d_g_arr); (void)cudaFree(d_u_arr); (void)cudaFree(d_d_arr);
         (void)cudaFree(d_x_m); (void)cudaFree(d_inter); (void)cudaFree(d_y_m); (void)cudaFree(d_we);

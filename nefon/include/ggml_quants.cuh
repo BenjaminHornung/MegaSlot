@@ -126,5 +126,42 @@ void launch_ggml_moe_expert_multi_m(
     cublasHandle_t cublas,
     cudaStream_t stream);
 
+// Batched M>1 direct-quant MoE across many (expert, token) pairs in 2 total GPU launches!
+//   Kernel 1: computes inter_f32[p, FF] = silu(gate_p @ x[pair_tok[p]]) * (up_p @ x[pair_tok[p]])
+//   Kernel 2: for each token m in [0..M-1], sums tok_w[j] * (down_j @ inter_f32[tok_pair[j]]) into y_out_f32[m, :]
+void launch_ggml_moe_batched_gate_up_silu(
+    uint32_t gate_type, uint32_t up_type,
+    const void* const* d_pair_gate_ptrs, // [num_pairs]
+    const void* const* d_pair_up_ptrs,   // [num_pairs]
+    const int32_t* d_pair_tok,           // [num_pairs]
+    const float* x_f32,                  // [M, H]
+    float* inter_f32,                    // [num_pairs, FF]
+    int num_pairs, int H, int FF,
+    cudaStream_t stream);
+
+void launch_ggml_moe_batched_down_accum(
+    uint32_t down_type,
+    const void* const* d_tok_down_ptrs,  // [num_pairs] grouped by token m
+    const int32_t* d_tok_pair_idx,       // [num_pairs] index into inter_f32
+    const float* d_tok_weights,          // [num_pairs]
+    const int32_t* d_tok_offsets,        // [M + 1] CSR offsets per token
+    const float* inter_f32,              // [num_pairs, FF]
+    float* y_out_f32,                    // [M, H] (accumulated +=)
+    int M, int H, int FF,
+    cudaStream_t stream);
+
+// Fused M=1 single-expert Gate+Up+SiLU (for dense Shared Expert: avoids 3 launches + intermediate buffer)
+void launch_ggml_gate_up_silu_single_m1(
+    uint32_t gate_type, const void* gate_dev,
+    uint32_t up_type,   const void* up_dev,
+    const float* x_f32, float* inter_f32,
+    int H, int FF, cudaStream_t stream);
+
+// Fused M=1 Shared Expert Down + Sigmoid(logit) * out -> y_out (replaces gemv + shexp_gated_add!)
+void launch_ggml_shexp_down_gated_m1(
+    uint32_t down_type, const void* down_dev,
+    const float* inter_f32, const float* d_shexp_logit,
+    float* y_out_f32, int H, int FF, bool add_to_y, cudaStream_t stream);
+
 } // namespace ggml_q
 } // namespace hf
