@@ -206,7 +206,16 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     d_rel_log_   = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * cfg.rel_extent, "rel_log");
     d_sinks_     = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q, "sinks");
     d_attn_out_      = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * D, "attn_out");
-    d_attn_split_    = arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * H_q * 8 * 130, "attn_split");
+    {
+        cudaDeviceProp prop{};
+        (void)cudaGetDeviceProperties(&prop, opts_.device_id);
+        attn_max_splits_ = (prop.integrated == 0 && prop.multiProcessorCount >= 32) ? 32 : 8;
+        if (const char* env_sp = std::getenv("NEFON_INK2_ATTN_SPLITS"); env_sp && env_sp[0]) {
+            int v = std::atoi(env_sp);
+            if (v >= 1 && v <= 32) attn_max_splits_ = v;
+        }
+    }
+    d_attn_split_    = arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * H_q * attn_max_splits_ * 130, "attn_split");
     d_sparse_blocks_ = arena_.alloc_typed<int32_t>((size_t)H_kv * 128, "sparse_blocks");
     d_kv_logit_bias_ = arena_.alloc_typed<float>((size_t)opts_.max_seq_len, "kv_logit_bias");
     d_gate_out_  = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * D, "gate_out");
@@ -894,7 +903,7 @@ void Inkling2Engine::run_layer(
             d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, cfg.rel_extent, st.cache_slots,
             opts_.kvarn_mode, stream_, d_pos, d_attn_split_,
-            lw.is_global ? d_kv_logit_bias_ : nullptr);
+            lw.is_global ? d_kv_logit_bias_ : nullptr, attn_max_splits_);
     } else if (st.use_int8_kv) {
         launch_inkling2_attention_int8kv(
             d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
@@ -903,13 +912,13 @@ void Inkling2Engine::run_layer(
             lw.is_global ? d_kv_logit_bias_ : nullptr,
             lw.is_global ? st.k_blk_min : nullptr,
             lw.is_global ? st.k_blk_max : nullptr,
-            lw.is_global ? d_sparse_blocks_ : nullptr);
+            lw.is_global ? d_sparse_blocks_ : nullptr, attn_max_splits_);
     } else {
         launch_inkling2_attention_bf16(
             d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
             lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
-            lw.is_global ? d_kv_logit_bias_ : nullptr);
+            lw.is_global ? d_kv_logit_bias_ : nullptr, attn_max_splits_);
     }
     double lt4 = lnow(); // after attention
 

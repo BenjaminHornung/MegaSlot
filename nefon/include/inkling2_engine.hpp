@@ -243,7 +243,8 @@ private:
     __nv_bfloat16* d_rel_log_   = nullptr; // [T, H_q * rel_extent]
     __nv_bfloat16* d_sinks_     = nullptr; // [T, H_q]
     __nv_bfloat16* d_attn_out_  = nullptr; // [T, H_q * D]
-    float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, 8, 130] Split-KV decode scratch
+    float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, attn_max_splits_, 130] Split-KV decode scratch
+    int attn_max_splits_        = 8;
     int32_t* d_sparse_blocks_   = nullptr; // [H_kv, 128] Quest sparse selected block indices
     bool sparse_global_kv_      = true;    // Quest Min-Max sparse block attention for global INT8 layers
     float* d_kvarn_rot_scratch_ = nullptr; // [kvarn_max_batch_tiles_ * H_kv, 128, 128] FP32

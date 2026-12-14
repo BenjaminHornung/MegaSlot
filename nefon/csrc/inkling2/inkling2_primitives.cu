@@ -1349,12 +1349,13 @@ __global__ void inkling2_attention_d128_kernel(
 using fa_bf16x16_t = short __attribute__((ext_vector_type(16)));
 using fa_f32x8_t   = float __attribute__((ext_vector_type(8)));
 
+using fa_u32x8_t   = uint32_t __attribute__((ext_vector_type(8)));
+
 __device__ __forceinline__ fa_bf16x16_t fa_ld_bf16x16(const __nv_bfloat16* p) {
-    fa_bf16x16_t v;
-    const short* sp = reinterpret_cast<const short*>(p);
-#pragma unroll
-    for (int i = 0; i < 16; ++i) v[i] = sp[i];
-    return v;
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *(reinterpret_cast<const uint4*>(p) + 1);
+    fa_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(fa_bf16x16_t, v);
 }
 
 __device__ __forceinline__ fa_f32x8_t fa_wmma_16x16x16(
@@ -1525,7 +1526,7 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
         tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFFu, tile_max, 16));
 
         const float m_new = fmaxf(m_row, tile_max);
-        const float alpha = (m_row == -FLT_MAX) ? 0.0f : expf(m_row - m_new);
+        const float alpha = (m_row == -FLT_MAX) ? 0.0f : __expf(m_row - m_new);
 
         float tile_sum = 0.0f;
 #pragma unroll
@@ -1533,7 +1534,7 @@ __global__ void __launch_bounds__(128) inkling2_flash_attn_wmma_d128_kernel(
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int k_off = kt * 16 + 2 * i + hi;
-                float p = (s_acc[kt][i] > -1e30f) ? expf(s_acc[kt][i] - m_new) : 0.0f;
+                float p = (s_acc[kt][i] > -1e30f) ? __expf(s_acc[kt][i] - m_new) : 0.0f;
                 tile_sum += p;
                 s_p[q_local][k_off] = f32_to_bf16(p);
             }
@@ -1759,7 +1760,7 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
     int num_splits,
     const float* __restrict__ kv_logit_bias)
 {
-    constexpr int BK = 8;
+    constexpr int BK = 16;
     __shared__ uint2 s_K[BK][32];
     __shared__ uint2 s_V[BK][32];
 
@@ -1773,6 +1774,7 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
     const int gqa  = num_q_heads / num_kv_heads;
     const int qh   = kvh * gqa + warp;
     const int kv_stride_u2 = num_kv_heads * 32;
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
 
     float q0[TILE_M], q1[TILE_M], q2[TILE_M], q3[TILE_M];
     float m[TILE_M], l[TILE_M];
@@ -1783,10 +1785,10 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
         const uint2 qv = reinterpret_cast<const uint2*>(
             q + ((size_t)t_idx * num_q_heads + qh) * 128)[lane];
         const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
-        q0[tm] = bf16_to_f32(qp[0].x);
-        q1[tm] = bf16_to_f32(qp[0].y);
-        q2[tm] = bf16_to_f32(qp[1].x);
-        q3[tm] = bf16_to_f32(qp[1].y);
+        q0[tm] = bf16_to_f32(qp[0].x) * INV_SQRT128;
+        q1[tm] = bf16_to_f32(qp[0].y) * INV_SQRT128;
+        q2[tm] = bf16_to_f32(qp[1].x) * INV_SQRT128;
+        q3[tm] = bf16_to_f32(qp[1].y) * INV_SQRT128;
         m[tm]  = -FLT_MAX;
         l[tm]  = 0.0f;
         a0[tm] = 0.0f; a1[tm] = 0.0f; a2[tm] = 0.0f; a3[tm] = 0.0f;
@@ -1798,13 +1800,11 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
         ? (base_pos + t0 - sliding_window + 1)
         : 0;
     const int total_k = max_pos_q - min_k + 1;
-    const int k_per_split = (total_k + num_splits - 1) / num_splits;
-    const int sp_begin = min_k + sp * k_per_split;
-    const int sp_end   = min(max_pos_q + 1, sp_begin + k_per_split);
+    const int sp_begin = min_k + (sp * total_k) / num_splits;
+    const int sp_end   = min_k + ((sp + 1) * total_k) / num_splits;
 
     const uint2* k_base = reinterpret_cast<const uint2*>(k_cache);
     const uint2* v_base = reinterpret_cast<const uint2*>(v_cache);
-    constexpr float INV_SQRT128 = 0.08838834764831844f;
 
     for (int kb = sp_begin; kb < sp_end; kb += BK) {
         const int bk_cnt = min(BK, sp_end - kb);
@@ -1841,7 +1841,7 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
                     const int dist  = pos_q - pos_k;
                     if (dist >= 0 && (sliding_window <= 0 || dist < sliding_window)) {
                         float dot = q0[tm] * k0 + q1[tm] * k1 + q2[tm] * k2 + q3[tm] * k3;
-                        float score = warp_sum(dot) * INV_SQRT128;
+                        float score = warp_sum(dot);
                         if (dist < rel_extent) {
                             const __nv_bfloat16* rel_row =
                                 rel_logits + ((size_t)(t0 + tm) * num_q_heads + qh) * rel_extent;
@@ -2091,7 +2091,7 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
     int num_splits,
     const float* __restrict__ kv_logit_bias)
 {
-    constexpr int BK = 8;
+    constexpr int BK = 16;
     __shared__ uint32_t s_K[BK][32];
     __shared__ uint32_t s_V[BK][32];
     __shared__ float s_KS[BK][4];
@@ -2108,6 +2108,7 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
     const int gqa  = num_q_heads / num_kv_heads;
     const int qh   = kvh * gqa + warp;
     const int kv_stride_u32 = num_kv_heads * 32;
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
 
     float q0[TILE_M], q1[TILE_M], q2[TILE_M], q3[TILE_M];
     float m[TILE_M], l[TILE_M];
@@ -2118,10 +2119,10 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
         const uint2 qv = reinterpret_cast<const uint2*>(
             q + ((size_t)t_idx * num_q_heads + qh) * 128)[lane];
         const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
-        q0[tm] = bf16_to_f32(qp[0].x);
-        q1[tm] = bf16_to_f32(qp[0].y);
-        q2[tm] = bf16_to_f32(qp[1].x);
-        q3[tm] = bf16_to_f32(qp[1].y);
+        q0[tm] = bf16_to_f32(qp[0].x) * INV_SQRT128;
+        q1[tm] = bf16_to_f32(qp[0].y) * INV_SQRT128;
+        q2[tm] = bf16_to_f32(qp[1].x) * INV_SQRT128;
+        q3[tm] = bf16_to_f32(qp[1].y) * INV_SQRT128;
         m[tm]  = -FLT_MAX;
         l[tm]  = 0.0f;
         a0[tm] = 0.0f; a1[tm] = 0.0f; a2[tm] = 0.0f; a3[tm] = 0.0f;
@@ -2133,13 +2134,11 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
         ? (base_pos + t0 - sliding_window + 1)
         : 0;
     const int total_k = max_pos_q - min_k + 1;
-    const int k_per_split = (total_k + num_splits - 1) / num_splits;
-    const int sp_begin = min_k + sp * k_per_split;
-    const int sp_end   = min(max_pos_q + 1, sp_begin + k_per_split);
+    const int sp_begin = min_k + (sp * total_k) / num_splits;
+    const int sp_end   = min_k + ((sp + 1) * total_k) / num_splits;
 
     const uint32_t* k_base = reinterpret_cast<const uint32_t*>(k_cache_i8);
     const uint32_t* v_base = reinterpret_cast<const uint32_t*>(v_cache_i8);
-    constexpr float INV_SQRT128 = 0.08838834764831844f;
 
     for (int kb = sp_begin; kb < sp_end; kb += BK) {
         const int bk_cnt = min(BK, sp_end - kb);
@@ -2183,7 +2182,7 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
                     const int dist  = pos_q - pos_k;
                     if (dist >= 0 && (sliding_window <= 0 || dist < sliding_window)) {
                         float dot = q0[tm] * k0 + q1[tm] * k1 + q2[tm] * k2 + q3[tm] * k3;
-                        float score = warp_sum(dot) * INV_SQRT128;
+                        float score = warp_sum(dot);
                         if (dist < rel_extent) {
                             const __nv_bfloat16* rel_row =
                                 rel_logits + ((size_t)(t0 + tm) * num_q_heads + qh) * rel_extent;
@@ -2423,7 +2422,7 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_sparse_kernel(
     int num_splits,
     const float* __restrict__ kv_logit_bias)
 {
-    constexpr int BK = 8;
+    constexpr int BK = 16;
     __shared__ uint32_t s_K[BK][32];
     __shared__ uint32_t s_V[BK][32];
     __shared__ float s_KS[BK][4];
@@ -2440,6 +2439,7 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_sparse_kernel(
     const int gqa  = num_q_heads / num_kv_heads;
     const int qh   = kvh * gqa + warp;
     const int kv_stride_u32 = num_kv_heads * 32;
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
 
     float q0[TILE_M], q1[TILE_M], q2[TILE_M], q3[TILE_M];
     float m[TILE_M], l[TILE_M];
@@ -2450,10 +2450,10 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_sparse_kernel(
         const uint2 qv = reinterpret_cast<const uint2*>(
             q + ((size_t)t_idx * num_q_heads + qh) * 128)[lane];
         const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
-        q0[tm] = bf16_to_f32(qp[0].x);
-        q1[tm] = bf16_to_f32(qp[0].y);
-        q2[tm] = bf16_to_f32(qp[1].x);
-        q3[tm] = bf16_to_f32(qp[1].y);
+        q0[tm] = bf16_to_f32(qp[0].x) * INV_SQRT128;
+        q1[tm] = bf16_to_f32(qp[0].y) * INV_SQRT128;
+        q2[tm] = bf16_to_f32(qp[1].x) * INV_SQRT128;
+        q3[tm] = bf16_to_f32(qp[1].y) * INV_SQRT128;
         m[tm]  = -FLT_MAX;
         l[tm]  = 0.0f;
         a0[tm] = 0.0f; a1[tm] = 0.0f; a2[tm] = 0.0f; a3[tm] = 0.0f;
@@ -2463,13 +2463,11 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_sparse_kernel(
     const int max_pos_q = base_pos + t0 + cnt - 1;
     const int32_t* blk_list = sparse_blocks + (size_t)kvh * INK2_SPARSE_STRIDE;
     const int num_sel   = blk_list[0];
-    const int blks_per_sp = (num_sel + num_splits - 1) / num_splits;
-    const int bi_beg    = sp * blks_per_sp;
-    const int bi_end    = min(num_sel, bi_beg + blks_per_sp);
+    const int bi_beg    = (sp * num_sel) / num_splits;
+    const int bi_end    = ((sp + 1) * num_sel) / num_splits;
 
     const uint32_t* k_base = reinterpret_cast<const uint32_t*>(k_cache_i8);
     const uint32_t* v_base = reinterpret_cast<const uint32_t*>(v_cache_i8);
-    constexpr float INV_SQRT128 = 0.08838834764831844f;
 
     for (int bi = bi_beg; bi < bi_end; ++bi) {
         const int blk = blk_list[1 + bi];
@@ -2512,7 +2510,7 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_sparse_kernel(
                         const int dist  = pos_q - pos_k;
                         if (dist >= 0) {
                             float dot = q0[tm] * k0 + q1[tm] * k1 + q2[tm] * k2 + q3[tm] * k3;
-                            float score = warp_sum(dot) * INV_SQRT128;
+                            float score = warp_sum(dot);
                             if (dist < rel_extent) {
                                 const __nv_bfloat16* rel_row =
                                     rel_logits + ((size_t)(t0 + tm) * num_q_heads + qh) * rel_extent;
@@ -3533,7 +3531,8 @@ void launch_inkling2_attention_bf16(
     cudaStream_t stream,
     const int32_t* d_pos,
     float* split_scratch,
-    const float* kv_logit_bias)
+    const float* kv_logit_bias,
+    int max_splits)
 {
     if (num_tokens <= 0 || head_dim != 128) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -3547,7 +3546,7 @@ void launch_inkling2_attention_bf16(
 #endif
     const int gqa = (num_kv_heads > 0) ? (num_q_heads / num_kv_heads) : 1;
     if (num_tokens <= 8 && gqa >= 2 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
-        constexpr int S = 8;
+        const int S = (max_splits > 0) ? max_splits : 8;
         const int block_threads = gqa * 32;
         if (num_tokens == 1) {
             dim3 grid(num_kv_heads, S, 1);
@@ -3621,7 +3620,8 @@ void launch_inkling2_attention_int8kv(
     const float* kv_logit_bias,
     const __nv_bfloat16* k_blk_min,
     const __nv_bfloat16* k_blk_max,
-    int32_t* sparse_blk_scratch)
+    int32_t* sparse_blk_scratch,
+    int max_splits)
 {
     if (num_tokens <= 0 || head_dim != 128) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -3635,7 +3635,7 @@ void launch_inkling2_attention_int8kv(
 #endif
     const int gqa = (num_kv_heads > 0) ? (num_q_heads / num_kv_heads) : 1;
     if (num_tokens <= 8 && gqa >= 2 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
-        constexpr int S = 8;
+        const int S = (max_splits > 0) ? max_splits : 8;
         const int block_threads = gqa * 32;
         if (sliding_window <= 0 && k_blk_min != nullptr && k_blk_max != nullptr && sparse_blk_scratch != nullptr) {
             inkling2_sparse_select_blocks_kernel<<<num_kv_heads, 256, 0, stream>>>(
@@ -3646,14 +3646,9 @@ void launch_inkling2_attention_int8kv(
                 inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<1><<<grid, block_threads, 0, stream>>>(
                     q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
                     sparse_blk_scratch, 1, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
-            } else if (num_tokens <= 4) {
-                dim3 grid(num_kv_heads, S, 1);
-                inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<4><<<grid, block_threads, 0, stream>>>(
-                    q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
-                    sparse_blk_scratch, num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
             } else {
-                dim3 grid(num_kv_heads, S, 1);
-                inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<8><<<grid, block_threads, 0, stream>>>(
+                dim3 grid(num_kv_heads, S, (num_tokens + 3) / 4);
+                inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<4><<<grid, block_threads, 0, stream>>>(
                     q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
                     sparse_blk_scratch, num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
             }
@@ -3667,14 +3662,9 @@ void launch_inkling2_attention_int8kv(
             inkling2_attention_d128_gqa_split_int8kv_kernel<1><<<grid, block_threads, 0, stream>>>(
                 q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
                 1, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S, kv_logit_bias);
-        } else if (num_tokens <= 4) {
-            dim3 grid(num_kv_heads, S, 1);
-            inkling2_attention_d128_gqa_split_int8kv_kernel<4><<<grid, block_threads, 0, stream>>>(
-                q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
-                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S, kv_logit_bias);
         } else {
-            dim3 grid(num_kv_heads, S, 1);
-            inkling2_attention_d128_gqa_split_int8kv_kernel<8><<<grid, block_threads, 0, stream>>>(
+            dim3 grid(num_kv_heads, S, (num_tokens + 3) / 4);
+            inkling2_attention_d128_gqa_split_int8kv_kernel<4><<<grid, block_threads, 0, stream>>>(
                 q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
                 num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S, kv_logit_bias);
         }
@@ -4577,7 +4567,7 @@ void inkling2_flash_attn_wmma_kvarn_d128_kernel(
         tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFFu, tile_max, 16));
 
         const float m_new = fmaxf(m_row, tile_max);
-        const float alpha = (m_row == -FLT_MAX) ? 0.0f : expf(m_row - m_new);
+        const float alpha = (m_row == -FLT_MAX) ? 0.0f : __expf(m_row - m_new);
 
         float tile_sum = 0.0f;
 #pragma unroll
@@ -4585,7 +4575,7 @@ void inkling2_flash_attn_wmma_kvarn_d128_kernel(
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int k_off = kt * 16 + 2 * i + hi;
-                float p = (s_acc[kt][i] > -1e30f) ? expf(s_acc[kt][i] - m_new) : 0.0f;
+                float p = (s_acc[kt][i] > -1e30f) ? __expf(s_acc[kt][i] - m_new) : 0.0f;
                 tile_sum += p;
                 s_p[q_local][k_off] = f32_to_bf16(p);
             }
@@ -4840,7 +4830,8 @@ void launch_inkling2_attention_kvarn(
     cudaStream_t stream,
     const int32_t* d_pos,
     float* split_scratch,
-    const float* kv_logit_bias)
+    const float* kv_logit_bias,
+    int max_splits)
 {
     (void)cache_slots;
     if (num_tokens <= 0 || mode == kvarn::KVarNMode::OFF) return;
@@ -4864,7 +4855,7 @@ void launch_inkling2_attention_kvarn(
 #endif
 
     if (num_tokens <= 8 && gqa >= 1 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
-        constexpr int S = 8;
+        const int S = (max_splits > 0) ? max_splits : 8;
         dim3 grid(num_kv_heads, S, num_tokens);
         const int block_threads = gqa * 32;
         if (v_bits == 2) {

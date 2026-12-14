@@ -471,7 +471,8 @@ void launch_inkling2_attention_bf16(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr,
     float* split_scratch = nullptr,
-    const float* kv_logit_bias = nullptr);
+    const float* kv_logit_bias = nullptr,
+    int max_splits = 8);
 
 // Training-free PHOTON C=4 RMS-preserving pooling (4 consecutive tokens -> 1 coarse token):
 void launch_photon_rms_pool4_f32(
@@ -568,7 +569,8 @@ void launch_inkling2_attention_int8kv(
     const float* kv_logit_bias = nullptr,
     const __nv_bfloat16* k_blk_min = nullptr,
     const __nv_bfloat16* k_blk_max = nullptr,
-    int32_t* sparse_blk_scratch = nullptr);
+    int32_t* sparse_blk_scratch = nullptr,
+    int max_splits = 8);
 
 // Relative position logits: out[t, h, e] = sum_{r=0..d_rel-1} rel_st[t, h, r] * rel_proj[r, e]
 // Replaces hipblasGemmEx for M=1 decode so the entire decode pass is 100% HIP-graph capturable.
@@ -623,7 +625,8 @@ void launch_inkling2_attention_kvarn(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr,
     float* split_scratch = nullptr,
-    const float* kv_logit_bias = nullptr);
+    const float* kv_logit_bias = nullptr,
+    int max_splits = 8);
 
 } // namespace inkling2
 } // namespace hf
