@@ -637,7 +637,8 @@ void launch_inkling2_attention_kvarn(
     const int32_t* d_pos = nullptr,
     float* split_scratch = nullptr,
     const float* kv_logit_bias = nullptr,
-    int max_splits = 8);
+    int max_splits = 8,
+    int32_t* sparse_tile_scratch = nullptr);
 
 // Fused BlockAttnRes (BF16 block_states + FP32 partial) + RMSNorm -> BF16 (1 or 3 queries).
 void launch_block_attn_res_rmsnorm_bf16(

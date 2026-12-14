@@ -1012,7 +1012,8 @@ void Inkling2Engine::run_layer(
             d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, cfg.rel_extent, st.cache_slots,
             opts_.kvarn_mode, stream_, d_pos, d_attn_split_,
-            lw.is_global ? d_kv_logit_bias_ : nullptr, attn_max_splits_);
+            lw.is_global ? d_kv_logit_bias_ : nullptr, attn_max_splits_,
+            (lw.is_global && sparse_global_kv_) ? d_sparse_blocks_ : nullptr);
     } else if (st.use_int8_kv) {
         launch_inkling2_attention_int8kv(
             d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
