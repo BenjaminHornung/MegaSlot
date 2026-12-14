@@ -4,6 +4,7 @@
 #include "arena_allocator.cuh"
 
 #include <cmath>
+#include <type_traits>
 #include <utility>
 
 namespace hf {
@@ -228,10 +229,11 @@ void gdn_proj_ab_gates_decode_kernel(
     }
 }
 
+template <typename InT = float>
 __global__ __launch_bounds__(256)
 void gdn_compute_ab_gates_kernel(
-    const float* __restrict__ a_in,       // [M, 32]
-    const float* __restrict__ b_in,       // [M, 32]
+    const InT* __restrict__ a_in,         // [M, 32]
+    const InT* __restrict__ b_in,         // [M, 32]
     const float* __restrict__ a_log,      // [32]
     const float* __restrict__ dt_bias,    // [32]
     const float* __restrict__ decay_mult, // optional [32] PHOTON coarse jump-step multiplier
@@ -244,11 +246,19 @@ void gdn_compute_ab_gates_kernel(
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= M * 32) return;
     int h = idx & 31;
-    float av = a_in[idx] + dt_bias[h];
+    float a_val, b_val;
+    if constexpr (std::is_same_v<InT, half>) {
+        a_val = __half2float(a_in[idx]);
+        b_val = __half2float(b_in[idx]);
+    } else {
+        a_val = a_in[idx];
+        b_val = b_in[idx];
+    }
+    float av = a_val + dt_bias[h];
     float sp = (av > 20.0f) ? av : log1pf(expf(av));
     float g = -expf(a_log[h]) * sp;
     if (decay_mult) g *= decay_mult[h];
-    float bv = b_in[idx];
+    float bv = b_val;
     if (beta_bias) bv += beta_bias[h];
     g_out[idx] = g;
     float b1 = 1.0f / (1.0f + expf(-bv));
@@ -456,8 +466,8 @@ void gdn_wy_norm_prep_kernel(
     GemmInT* __restrict__ k_norm_out,    // [num_chunks, 32, 64, 128]
     GemmInT* __restrict__ v_scaled_out,  // [num_chunks, 32, 64, 128] (beta * v -> solved into U)
     GemmInT* __restrict__ k_scaled_out,  // [num_chunks, 32, 64, 128] (beta * exp(G) * k -> solved into W)
-    float* __restrict__ q_scaled_out,    // [num_chunks, 32, 64, 128] (exp(G) * q)
-    float* __restrict__ k_end_out,       // [num_chunks, 32, 64, 128] (exp(G_last - G) * k)
+    GemmInT* __restrict__ q_scaled_out,  // [num_chunks, 32, 64, 128] (exp(G) * q)
+    GemmInT* __restrict__ k_end_out,     // [num_chunks, 32, 64, 128] (exp(G_last - G) * k)
     float* __restrict__ g_cum_out,       // [num_chunks, 32, 64]
     float* __restrict__ beta_chunk_out,  // [num_chunks, 32, 64]
     float* __restrict__ decay_chunk_out, // [num_chunks, 32]
@@ -517,8 +527,8 @@ void gdn_wy_norm_prep_kernel(
             k_norm_out[off]   = to_gemm(0.0f);
             v_scaled_out[off] = to_gemm(0.0f);
             k_scaled_out[off] = to_gemm(0.0f);
-            q_scaled_out[off] = 0.0f;
-            k_end_out[off]    = 0.0f;
+            q_scaled_out[off] = to_gemm(0.0f);
+            k_end_out[off]    = to_gemm(0.0f);
             continue;
         }
         const float* row = qkv + static_cast<size_t>(t0 + t) * ModelConfig::GDN_QKV_DIM;
@@ -554,8 +564,8 @@ void gdn_wy_norm_prep_kernel(
         k_norm_out[off]   = to_gemm(kv);
         v_scaled_out[off] = to_gemm(bt * vv);
         k_scaled_out[off] = to_gemm(bt * exp_gt * kv);
-        q_scaled_out[off] = exp_gt * qv;
-        k_end_out[off]    = exp_end * kv;
+        q_scaled_out[off] = to_gemm(exp_gt * qv);
+        k_end_out[off]    = to_gemm(exp_end * kv);
     }
 }
 
@@ -564,10 +574,11 @@ void gdn_wy_norm_prep_kernel(
 //   - Computes exact unit lower-triangular inverse M = (I + A)^(-1) via 16x16 -> 32x32 -> 64x64 block doubling
 //   - Overwrites kk_to_ainv in-place with M so Tensor-Core cuBLAS computes U = M @ V_scaled, W = M @ K_scaled!
 // Grid: (num_chunks, 32 V-heads), 128 threads/CTA (4 warps/CTA -> 4 CTAs/SM!)
+template <bool IN_FP16 = false>
 __global__ __launch_bounds__(128)
 void gdn_wy_invert_tril_64x64_kernel(
-    float* __restrict__ kk_to_ainv,       // [num_chunks, 32, 64, 64] KK -> A_inv in-place!
-    float* __restrict__ qk_to_lintra,     // [num_chunks, 32, 64, 64] QK -> L_intra in-place!
+    float* __restrict__ kk_to_ainv,       // [num_chunks, 32, 64, 64] KK -> A_inv in-place (or nullptr when IN_FP16)
+    float* __restrict__ qk_to_lintra,     // [num_chunks, 32, 64, 64] QK -> L_intra in-place (or nullptr when IN_FP16)
     const float* __restrict__ g_cum,      // [num_chunks, 32, 64]
     const float* __restrict__ beta_chunk, // [num_chunks, 32, 64]
     half* __restrict__ ainv_f16 = nullptr,
@@ -597,10 +608,12 @@ void gdn_wy_invert_tril_64x64_kernel(
         const int j = idx & 63;
         if (i >= j) {
             const float decay = __expf(s_G[i] - s_G[j]);
-            const float lv = qk_to_lintra[sq_base + idx] * decay;
+            const float qk_val = IN_FP16 ? __half2float(lintra_f16[sq_base + idx]) : qk_to_lintra[sq_base + idx];
+            const float kk_val = IN_FP16 ? __half2float(ainv_f16[sq_base + idx])   : kk_to_ainv[sq_base + idx];
+            const float lv = qk_val * decay;
             if (lintra_f16 != nullptr) lintra_f16[sq_base + idx] = __float2half(lv);
             else                       qk_to_lintra[sq_base + idx] = lv;
-            s_M[i][j] = (i > j) ? (s_B[i] * decay * kk_to_ainv[sq_base + idx]) : 1.0f;
+            s_M[i][j] = (i > j) ? (s_B[i] * decay * kk_val) : 1.0f;
         } else {
             if (lintra_f16 != nullptr) lintra_f16[sq_base + idx] = __float2half(0.0f);
             else                       qk_to_lintra[sq_base + idx] = 0.0f;
@@ -993,11 +1006,11 @@ void gdn_wy_state_recurrence_tf32_kernel(
 // transposed FP16 tiles in ~33 KiB LDS (half the FP32 footprint -> 2x occupancy!).
 __global__ __launch_bounds__(256)
 void gdn_wy_state_recurrence_wmma_kernel(
-    const float* __restrict__ u_in,       // [num_chunks, 32, 64, 128]
+    const half* __restrict__ u_in,        // [num_chunks, 32, 64, 128] FP16 U (FP32-accum)
     half* __restrict__ delta_f16_out,     // [num_chunks, 32, 64, 128] FP16 Delta for intra GEMM!
-    const float* __restrict__ w_buf,      // [num_chunks, 32, 64, 128]
-    const float* __restrict__ q_scaled,   // [num_chunks, 32, 64, 128]
-    const float* __restrict__ k_end,      // [num_chunks, 32, 64, 128]
+    const half* __restrict__ w_buf,       // [num_chunks, 32, 64, 128] FP16 W (FP32-accum)
+    const half* __restrict__ q_scaled,    // [num_chunks, 32, 64, 128] FP16 Q_scaled
+    const half* __restrict__ k_end,       // [num_chunks, 32, 64, 128] FP16 K_end
     const float* __restrict__ decay_ch,   // [num_chunks, 32]
     const float* __restrict__ s_in,       // [32, 128, 128]
     float* __restrict__ s_out,            // [32, 128, 128]
@@ -1056,17 +1069,20 @@ void gdn_wy_state_recurrence_wmma_kernel(
 
     load_s_from_in();
 
+    const int ld_r  = tid >> 2;      // 0..63
+    const int ld_c8 = (tid & 3) * 8; // 0, 8, 16, 24
+
     for (int c = 0; c < num_chunks; ++c) {
         if (c > 0 && ((span_reset_mask >> c) & 1u) != 0u) {
             load_s_from_in();
         }
         const size_t ch_idx   = static_cast<size_t>(c) * 32 + vh;
         const size_t mat_base = ch_idx * C * D;
-        const float* u_ptr    = u_in          + mat_base;
+        const half*  u_ptr    = u_in          + mat_base;
         half*        d_ptr    = delta_f16_out + mat_base;
-        const float* w_ptr    = w_buf         + mat_base;
-        const float* q_ptr    = q_scaled      + mat_base;
-        const float* k_ptr    = k_end         + mat_base;
+        const half*  w_ptr    = w_buf         + mat_base;
+        const half*  q_ptr    = q_scaled      + mat_base;
+        const half*  k_ptr    = k_end         + mat_base;
         float*       o_ptr    = o_chunks      + mat_base;
 
         // 1. Delta_c[64, 64] = U_c[64, 64] - W_c[64, 128] @ S[128, 64]
@@ -1076,19 +1092,8 @@ void gdn_wy_state_recurrence_wmma_kernel(
         };
         #pragma unroll 1
         for (int kb = 0; kb < D; kb += 32) {
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const int id = p * 256 + tid;
-                const int r  = id >> 3;        // 0..63
-                const int c4 = (id & 7) * 4;   // 0..28
-                const float4 fv = __ldg(reinterpret_cast<const float4*>(
-                    w_ptr + static_cast<size_t>(r) * D + kb + c4));
-                half2 h0 = __floats2half2_rn(fv.x, fv.y);
-                half2 h1 = __floats2half2_rn(fv.z, fv.w);
-                *reinterpret_cast<uint2*>(&s_work.A[r][c4]) = make_uint2(
-                    *reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1));
-            }
+            *reinterpret_cast<uint4*>(&s_work.A[ld_r][ld_c8]) =
+                __ldg(reinterpret_cast<const uint4*>(w_ptr + static_cast<size_t>(ld_r) * D + kb + ld_c8));
             __syncthreads();
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
@@ -1111,7 +1116,7 @@ void gdn_wy_state_recurrence_wmma_kernel(
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int tr = t_w + wmma_acc_row(i, hi);
-                const float dv = __ldg(u_ptr + static_cast<size_t>(tr) * D + vg) - wacc[ni][i];
+                const float dv = __half2float(__ldg(u_ptr + static_cast<size_t>(tr) * D + vg)) - wacc[ni][i];
                 const half  dh = __float2half(dv);
                 s_DeltaT[vc][tr] = dh;
                 d_ptr[static_cast<size_t>(tr) * D + vg] = dh;
@@ -1123,19 +1128,8 @@ void gdn_wy_state_recurrence_wmma_kernel(
         wacc[1] = wmma_fv8_t{0,0,0,0,0,0,0,0};
         #pragma unroll 1
         for (int kb = 0; kb < D; kb += 32) {
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const int id = p * 256 + tid;
-                const int r  = id >> 3;
-                const int c4 = (id & 7) * 4;
-                const float4 fv = __ldg(reinterpret_cast<const float4*>(
-                    q_ptr + static_cast<size_t>(r) * D + kb + c4));
-                half2 h0 = __floats2half2_rn(fv.x, fv.y);
-                half2 h1 = __floats2half2_rn(fv.z, fv.w);
-                *reinterpret_cast<uint2*>(&s_work.A[r][c4]) = make_uint2(
-                    *reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1));
-            }
+            *reinterpret_cast<uint4*>(&s_work.A[ld_r][ld_c8]) =
+                __ldg(reinterpret_cast<const uint4*>(q_ptr + static_cast<size_t>(ld_r) * D + kb + ld_c8));
             __syncthreads();
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
@@ -1175,17 +1169,14 @@ void gdn_wy_state_recurrence_wmma_kernel(
 
         #pragma unroll 1
         for (int tb = 0; tb < C; tb += 16) {
+            const int t_loc = tid >> 4;       // 0..15
+            const int k8    = (tid & 15) * 8; // 0..120
+            const uint4 kv = __ldg(reinterpret_cast<const uint4*>(
+                k_ptr + static_cast<size_t>(tb + t_loc) * D + k8));
+            const half* kh = reinterpret_cast<const half*>(&kv);
             #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const int id    = p * 256 + tid;
-                const int t_loc = id >> 5;       // 0..15
-                const int k4    = (id & 31) * 4; // 0..124
-                const float4 kv = __ldg(reinterpret_cast<const float4*>(
-                    k_ptr + static_cast<size_t>(tb + t_loc) * D + k4));
-                s_work.KT[k4 + 0][t_loc] = __float2half(kv.x);
-                s_work.KT[k4 + 1][t_loc] = __float2half(kv.y);
-                s_work.KT[k4 + 2][t_loc] = __float2half(kv.z);
-                s_work.KT[k4 + 3][t_loc] = __float2half(kv.w);
+            for (int j = 0; j < 8; ++j) {
+                s_work.KT[k8 + j][t_loc] = kh[j];
             }
             __syncthreads();
             #pragma unroll
@@ -1252,9 +1243,10 @@ void gdn_f32_to_f16_vec_kernel(const float* __restrict__ src, half* __restrict__
 
 __global__ __launch_bounds__(256)
 void gdn_wy_scatter_out_kernel(
-    const float* __restrict__ o_chunks, // [num_chunks, 32, 64, 128]
+    const float* __restrict__ o_chunks, // [num_chunks, 32, 64, 128] (may be nullptr if o_intra_f16 only)
     float* __restrict__ core_out,       // [M, 32, 128]
-    int M
+    int M,
+    const half* __restrict__ o_intra_f16 = nullptr // optional FP16 intra term summed with o_chunks
 ) {
     constexpr int C = GDN_WY_CHUNK;
     constexpr int D = ModelConfig::GDN_V_HEAD_DIM; // 128
@@ -1267,7 +1259,10 @@ void gdn_wy_scatter_out_kernel(
     const int m  = tmp >> 5;
     const int c  = m / C;
     const int t  = m - c * C;
-    core_out[idx] = o_chunks[((static_cast<size_t>(c) * 32 + vh) * C + t) * D + d];
+    const size_t src = ((static_cast<size_t>(c) * 32 + vh) * C + t) * D + d;
+    float v = o_chunks ? o_chunks[src] : 0.0f;
+    if (o_intra_f16) v += __half2float(o_intra_f16[src]);
+    core_out[idx] = v;
 }
 
 __global__ __launch_bounds__(256)
@@ -1304,19 +1299,24 @@ static void launch_gdn_wy_prefill(
     auto* k_norm_f16   = sb.alloc_typed<half>(mat_elems);
     auto* v_scaled_f16 = sb.alloc_typed<half>(mat_elems);
     auto* k_scaled_f16 = sb.alloc_typed<half>(mat_elems);
-    auto* u_solved     = sb.alloc_typed<float>(mat_elems);
-    auto* w_solved     = sb.alloc_typed<float>(mat_elems);
+    auto* q_scaled_f16 = sb.alloc_typed<half>(mat_elems);
+    auto* k_end_f16    = sb.alloc_typed<half>(mat_elems);
+    auto* u_solved_f16 = sb.alloc_typed<half>(mat_elems);
+    auto* w_solved_f16 = sb.alloc_typed<half>(mat_elems);
+    auto* o_chunks     = sb.alloc_typed<float>(mat_elems);
+    auto* ainv_f16     = sb.alloc_typed<half>(sq_elems);
+    auto* lintra_f16   = sb.alloc_typed<half>(sq_elems);
 #else
     auto* q_norm     = sb.alloc_typed<float>(mat_elems); // reused as u_solved after step 2!
     auto* k_norm     = sb.alloc_typed<float>(mat_elems); // reused as w_solved after step 2!
     auto* v_scaled   = sb.alloc_typed<float>(mat_elems);
     auto* k_scaled   = sb.alloc_typed<float>(mat_elems);
-#endif
     auto* q_scaled   = sb.alloc_typed<float>(mat_elems);
     auto* k_end      = sb.alloc_typed<float>(mat_elems);
     auto* o_chunks   = sb.alloc_typed<float>(mat_elems);
     auto* kk_ainv    = sb.alloc_typed<float>(sq_elems);  // KK -> A_inv in-place!
     auto* qk_lintra  = sb.alloc_typed<float>(sq_elems);  // QK -> L_intra in-place!
+#endif
     auto* g_cum      = sb.alloc_typed<float>(static_cast<size_t>(total_ch) * C);
     auto* beta_chunk = sb.alloc_typed<float>(static_cast<size_t>(total_ch) * C);
     auto* decay_ch   = sb.alloc_typed<float>(total_ch);
@@ -1325,7 +1325,7 @@ static void launch_gdn_wy_prefill(
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
     gdn_wy_norm_prep_kernel<half><<<dim3(num_chunks, 32), 128, 0, stream>>>(
         qkv_conv_f32, g_f32, beta_f32,
-        q_norm_f16, k_norm_f16, v_scaled_f16, k_scaled_f16, q_scaled, k_end,
+        q_norm_f16, k_norm_f16, v_scaled_f16, k_scaled_f16, q_scaled_f16, k_end_f16,
         g_cum, beta_chunk, decay_ch, M);
 #else
     gdn_wy_norm_prep_kernel<float><<<dim3(num_chunks, 32), 128, 0, stream>>>(
@@ -1340,20 +1340,15 @@ static void launch_gdn_wy_prefill(
     const long long stride_mat = C * D;
     const long long stride_sq  = C * C;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-    // On AMD gfx11/12 (no TF32), q_norm/k_norm/v_scaled/k_scaled, ainv/lintra, and Delta
-    // are all emitted directly as FP16 so hipBLAS dispatches native WMMA with ZERO cast kernels!
-    auto* ainv_f16   = sb.alloc_typed<half>(sq_elems);
-    auto* lintra_f16 = sb.alloc_typed<half>(sq_elems);
-    auto cvt_f16 = [&](const float* src, half* dst, size_t n) {
-        gdn_f32_to_f16_vec_kernel<<<((n + 3) / 4 + 255) / 256, 256, 0, stream>>>(src, dst, n);
-    };
+    // On AMD gfx11/12 (no TF32), emit FP16 outputs with FP32 accumulation (CUBLAS_COMPUTE_32F)
+    // across all 5 batched GEMMs to avoid rocBLAS's 3.4x slower F16->F32 fallback!
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N,
         C, C, D, &one,
         k_norm_f16, CUDA_R_16F, D, stride_mat,
         k_norm_f16, CUDA_R_16F, D, stride_mat,
         &zero,
-        kk_ainv, CUDA_R_32F, C, stride_sq,
+        ainv_f16, CUDA_R_16F, C, stride_sq,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1361,12 +1356,12 @@ static void launch_gdn_wy_prefill(
         k_norm_f16, CUDA_R_16F, D, stride_mat,
         q_norm_f16, CUDA_R_16F, D, stride_mat,
         &zero,
-        qk_lintra, CUDA_R_32F, C, stride_sq,
+        lintra_f16, CUDA_R_16F, C, stride_sq,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
     // 3. FLA 4-Level Block Inverse M = (I + A)^(-1) [64x64] -> direct FP16 ainv_f16 & lintra_f16!
-    gdn_wy_invert_tril_64x64_kernel<<<dim3(num_chunks, 32), 128, 0, stream>>>(
-        kk_ainv, qk_lintra, g_cum, beta_chunk, ainv_f16, lintra_f16);
+    gdn_wy_invert_tril_64x64_kernel<true><<<dim3(num_chunks, 32), 128, 0, stream>>>(
+        nullptr, nullptr, g_cum, beta_chunk, ainv_f16, lintra_f16);
 
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -1374,19 +1369,22 @@ static void launch_gdn_wy_prefill(
         v_scaled_f16, CUDA_R_16F, D, stride_mat,
         ainv_f16,     CUDA_R_16F, C, stride_sq,
         &zero,
-        u_solved, CUDA_R_32F, D, stride_mat,
+        u_solved_f16, CUDA_R_16F, D, stride_mat,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
+    // Reuse dead k_norm_f16 as FP16 intra output buffer (summed with exact FP32 o_chunks in scatter!)
+    half* o_intra_f16 = k_norm_f16;
+    const float* o_inter_ptr = o_chunks;
     if (reset_per_64 && s_anchor_layer_f16 == nullptr) {
-        cvt_f16(u_solved, q_norm_f16, mat_elems);
         cublasGemmStridedBatchedEx(
             cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             D, C, C, &one,
-            q_norm_f16, CUDA_R_16F, D, stride_mat,
-            lintra_f16, CUDA_R_16F, C, stride_sq,
+            u_solved_f16, CUDA_R_16F, D, stride_mat,
+            lintra_f16,   CUDA_R_16F, C, stride_sq,
             &zero,
-            o_chunks,  CUDA_R_32F, D, stride_mat,
+            o_intra_f16,  CUDA_R_16F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        o_inter_ptr = nullptr;
     } else {
         const float* eff_s_in = s_in;
         float* eff_s_out      = s_out;
@@ -1408,23 +1406,29 @@ static void launch_gdn_wy_prefill(
             k_scaled_f16, CUDA_R_16F, D, stride_mat,
             ainv_f16,     CUDA_R_16F, C, stride_sq,
             &zero,
-            w_solved, CUDA_R_32F, D, stride_mat,
+            w_solved_f16, CUDA_R_16F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
         // 4. Native RDNA3/3.5/4 16x16x16 FP16->FP32 WMMA Chunk-State Recurrence (writes FP16 Delta directly!)
         gdn_wy_state_recurrence_wmma_kernel<<<dim3(32, 2), 256, 0, stream>>>(
-            u_solved, q_norm_f16, w_solved, q_scaled, k_end, decay_ch, eff_s_in, eff_s_out, o_chunks, num_chunks, eff_rmask);
+            u_solved_f16, q_norm_f16, w_solved_f16, q_scaled_f16, k_end_f16, decay_ch, eff_s_in, eff_s_out, o_chunks, num_chunks, eff_rmask);
 
-        // 4b. Single batched FP16->FP32 WMMA GEMM across ALL chunks & heads: O_chunks += L_intra @ Delta!
+        // 4b. Single batched FP16->FP16 (FP32-accum) WMMA GEMM: O_intra = L_intra @ Delta!
         cublasGemmStridedBatchedEx(
             cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             D, C, C, &one,
-            q_norm_f16, CUDA_R_16F, D, stride_mat,
-            lintra_f16, CUDA_R_16F, C, stride_sq,
-            &one,
-            o_chunks,  CUDA_R_32F, D, stride_mat,
+            q_norm_f16,  CUDA_R_16F, D, stride_mat,
+            lintra_f16,  CUDA_R_16F, C, stride_sq,
+            &zero,
+            o_intra_f16, CUDA_R_16F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
+    {
+        const int total_out = M * 32 * D;
+        gdn_wy_scatter_out_kernel<<<(total_out + 255) / 256, 256, 0, stream>>>(
+            o_inter_ptr, core_f32, M, o_intra_f16);
+    }
+    return;
 #else
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1663,6 +1667,27 @@ void launch_gdn_forward(
         } else {
             cublasSetStream(cublas, stream);
             float alpha = 1.0f, beta = 0.0f;
+            const float* d_mult = photon_gate ? photon_gate->decay_mult : nullptr;
+            const float* b_bias = photon_gate ? photon_gate->beta_bias  : nullptr;
+            const float* c_eff  = photon_gate ? photon_gate->c_eff      : nullptr;
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            half* a_f16 = reinterpret_cast<half*>(a_f32);
+            half* b_f16 = reinterpret_cast<half*>(b_f32);
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         32, M, ModelConfig::HIDDEN_SIZE,
+                         &alpha, gdn.in_proj_a, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                         x_f16, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                         &beta, a_f16, CUDA_R_16F, 32,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         32, M, ModelConfig::HIDDEN_SIZE,
+                         &alpha, gdn.in_proj_b, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                         x_f16, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                         &beta, b_f16, CUDA_R_16F, 32,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            gdn_compute_ab_gates_kernel<half><<<(M * 32 + 255) / 256, 256, 0, stream>>>(
+                a_f16, b_f16, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32, M);
+#else
             cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                          32, M, ModelConfig::HIDDEN_SIZE,
                          &alpha, gdn.in_proj_a, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
@@ -1675,12 +1700,9 @@ void launch_gdn_forward(
                          x_f16, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
                          &beta, b_f32, CUDA_R_32F, 32,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-
-            const float* d_mult = photon_gate ? photon_gate->decay_mult : nullptr;
-            const float* b_bias = photon_gate ? photon_gate->beta_bias  : nullptr;
-            const float* c_eff  = photon_gate ? photon_gate->c_eff      : nullptr;
-            gdn_compute_ab_gates_kernel<<<(M * 32 + 255) / 256, 256, 0, stream>>>(
+            gdn_compute_ab_gates_kernel<float><<<(M * 32 + 255) / 256, 256, 0, stream>>>(
                 a_f32, b_f32, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32, M);
+#endif
         }
     }
 
