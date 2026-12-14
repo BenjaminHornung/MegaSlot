@@ -403,6 +403,17 @@ void gr_up_m1_512cta_1sync_kernel(
 // ============================================================================
 __device__ __forceinline__ float dot8_i8_f16(uint2 w8, uint4 x8) {
     const int8_t* wb = reinterpret_cast<const int8_t*>(&w8);
+#if defined(__HIP_PLATFORM_AMD__)
+    using hc_f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+    const hc_f16x2_t w0 = {static_cast<_Float16>(wb[0]), static_cast<_Float16>(wb[1])};
+    const hc_f16x2_t w1 = {static_cast<_Float16>(wb[2]), static_cast<_Float16>(wb[3])};
+    const hc_f16x2_t w2 = {static_cast<_Float16>(wb[4]), static_cast<_Float16>(wb[5])};
+    const hc_f16x2_t w3 = {static_cast<_Float16>(wb[6]), static_cast<_Float16>(wb[7])};
+    float acc = __builtin_amdgcn_fdot2(w0, *reinterpret_cast<const hc_f16x2_t*>(&x8.x), 0.0f, false);
+    acc       = __builtin_amdgcn_fdot2(w1, *reinterpret_cast<const hc_f16x2_t*>(&x8.y), acc,  false);
+    acc       = __builtin_amdgcn_fdot2(w2, *reinterpret_cast<const hc_f16x2_t*>(&x8.z), acc,  false);
+    return      __builtin_amdgcn_fdot2(w3, *reinterpret_cast<const hc_f16x2_t*>(&x8.w), acc,  false);
+#else
     const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&x8.x));
     const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&x8.y));
     const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&x8.z));
@@ -411,6 +422,7 @@ __device__ __forceinline__ float dot8_i8_f16(uint2 w8, uint4 x8) {
            fmaf(float(wb[2]), x1.x, fmaf(float(wb[3]), x1.y,
            fmaf(float(wb[4]), x2.x, fmaf(float(wb[5]), x2.y,
            fmaf(float(wb[6]), x3.x, float(wb[7]) * x3.y)))))));
+#endif
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
@@ -513,6 +525,73 @@ void gr_down_inject_m1_i8_128t_kernel(
         }
     }
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// 256-CTA (8 channels/CTA) M=1 INT8 up-proj: each warp computes 2 channels x 2 streams = 4 rows
+// reusing the same uint4 t_f16 in VGPRs (2x fewer CTAs, 2x fewer t_f16 loads, 2x fewer barriers).
+__global__ __launch_bounds__(256)
+void gr_up_m1_i8_256cta_kernel(
+    const half* __restrict__ t_f16,      // [256]
+    const int8_t* __restrict__ up_i8,    // [4, 2048, 256]
+    const float* __restrict__ up_scale,  // [4, 2048]
+    const float* __restrict__ normed_f32,// [4, 2048]
+    half* __restrict__ mixed_f16         // [2048]
+) {
+    constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
+    constexpr int R = ModelConfig::HC_RANK;     // 256
+
+    const int d_base = blockIdx.x * 8;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int d_pair = (warp >> 1) * 2; // 0, 2, 4, 6
+    const int h_pair = warp & 1;        // 0 -> streams 0,1; 1 -> streams 2,3
+    const int d0     = d_base + d_pair;
+    const int d1     = d0 + 1;
+    const int r0     = lane * 8;
+
+    const uint4 tv = __ldg(reinterpret_cast<const uint4*>(t_f16 + r0));
+    const size_t row00 = static_cast<size_t>(h_pair * 2 + 0) * D + d0;
+    const size_t row01 = static_cast<size_t>(h_pair * 2 + 1) * D + d0;
+    const size_t row10 = static_cast<size_t>(h_pair * 2 + 0) * D + d1;
+    const size_t row11 = static_cast<size_t>(h_pair * 2 + 1) * D + d1;
+
+    float g00 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row00 * R + r0)), tv);
+    float g01 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row01 * R + r0)), tv);
+    float g10 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row10 * R + r0)), tv);
+    float g11 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row11 * R + r0)), tv);
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        g00 += __shfl_down_sync(0xFFFFFFFFu, g00, off);
+        g01 += __shfl_down_sync(0xFFFFFFFFu, g01, off);
+        g10 += __shfl_down_sync(0xFFFFFFFFu, g10, off);
+        g11 += __shfl_down_sync(0xFFFFFFFFu, g11, off);
+    }
+
+    __shared__ float s_gate[8][4];
+    if (lane == 0) {
+        g00 *= up_scale[row00];
+        g01 *= up_scale[row01];
+        g10 *= up_scale[row10];
+        g11 *= up_scale[row11];
+        s_gate[d_pair + 0][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g00));
+        s_gate[d_pair + 0][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g01));
+        s_gate[d_pair + 1][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g10));
+        s_gate[d_pair + 1][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g11));
+    }
+    __syncthreads();
+
+    if (tid < 8) {
+        const int dc = d_base + tid;
+        float mix = s_gate[tid][0] * __ldg(normed_f32 + 0 * D + dc)
+                  + s_gate[tid][1] * __ldg(normed_f32 + 1 * D + dc)
+                  + s_gate[tid][2] * __ldg(normed_f32 + 2 * D + dc)
+                  + s_gate[tid][3] * __ldg(normed_f32 + 3 * D + dc);
+        mixed_f16[dc] = __float2half(mix * 0.25f);
+    }
+}
+#endif
 
 __global__ __launch_bounds__(256)
 void gr_up_m1_i8_512cta_1sync_kernel(
@@ -1201,8 +1280,13 @@ void launch_gated_residual_mix(
         if (use_i8) {
             gr_down_inject_m1_i8_128t_kernel<<<down_rows, 128, 0, stream>>>(
                 normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
+#if defined(__HIP_PLATFORM_AMD__)
+            gr_up_m1_i8_256cta_kernel<<<ModelConfig::HIDDEN_SIZE / 8, 256, 0, stream>>>(
+                t_f16, gr.up_i8, gr.up_scale, normed_f32, out_mixed_f16);
+#else
             gr_up_m1_i8_512cta_1sync_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
                 t_f16, gr.up_i8, gr.up_scale, normed_f32, out_mixed_f16);
+#endif
         } else {
             gr_down_inject_m1_128t_kernel<<<down_rows, 128, 0, stream>>>(
                 normed_f16, gr.down, gr.inject, t_f16, out_post_f32);
