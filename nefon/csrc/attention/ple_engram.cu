@@ -3,6 +3,7 @@
 #include "arena_allocator.cuh"
 
 #include <cmath>
+#include <type_traits>
 
 namespace hf {
 
@@ -87,9 +88,10 @@ void ngram_gather_emb_kernel(
 // ============================================================================
 
 // Step 2a: Grouped RMSNorm on key [M, 4, 2048] & query (streams) [M, 4, 2048] + per-stream dot -> gate_alpha [M, 4]
+template <typename KeyT = float>
 __global__ __launch_bounds__(256)
 void ple_norm_dot_gate_kernel(
-    const float* __restrict__ key_raw,     // [M, 4, 2048] fp32
+    const KeyT* __restrict__ key_raw,      // [M, 4, 2048] fp32 or fp16
     const float* __restrict__ streams,     // [M, 4, 2048] fp32
     const float* __restrict__ norm_key_p1, // [4, 2048] fp32
     const float* __restrict__ norm_q_p1,   // [4, 2048] fp32
@@ -106,8 +108,19 @@ void ple_norm_dot_gate_kernel(
     const size_t base = (static_cast<size_t>(m) * 4 + h) * D + d0;
     const size_t wbase = static_cast<size_t>(h) * D + d0;
 
-    float4 k0 = *reinterpret_cast<const float4*>(key_raw + base);
-    float4 k1 = *reinterpret_cast<const float4*>(key_raw + base + 4);
+    float4 k0, k1;
+    if constexpr (std::is_same_v<KeyT, half>) {
+        uint4 kv = *reinterpret_cast<const uint4*>(key_raw + base);
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&kv.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&kv.y));
+        float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&kv.z));
+        float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&kv.w));
+        k0 = make_float4(f0.x, f0.y, f1.x, f1.y);
+        k1 = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else {
+        k0 = *reinterpret_cast<const float4*>(key_raw + base);
+        k1 = *reinterpret_cast<const float4*>(key_raw + base + 4);
+    }
     float4 q0 = *reinterpret_cast<const float4*>(streams + base);
     float4 q1 = *reinterpret_cast<const float4*>(streams + base + 4);
 
@@ -166,10 +179,11 @@ void ple_norm_dot_gate_kernel(
 }
 
 // Step 2b: Broadcast gated = alpha[m, h] * value[m, d] (fp32) + grouped RMSNorm -> normed_conv [M, 8192] (fp16)
+template <typename ValT = float>
 __global__ __launch_bounds__(256)
 void ple_gate_and_conv_norm_kernel(
     const float* __restrict__ gate_alpha,    // [M, 4]
-    const float* __restrict__ val_f32,       // [M, 2048]
+    const ValT* __restrict__ val_raw,        // [M, 2048] fp32 or fp16
     const float* __restrict__ norm_conv_p1,  // [4, 2048]
     float* __restrict__ gated_f32,           // [M, 4, 2048]
     half* __restrict__ normed_conv_f16,      // [M, 8192]
@@ -183,8 +197,19 @@ void ple_gate_and_conv_norm_kernel(
     const int tid = threadIdx.x;
     const int d0 = tid * 8;
     const float alpha = gate_alpha[m * 4 + h];
-    float4 v0 = *reinterpret_cast<const float4*>(val_f32 + m * D + d0);
-    float4 v1 = *reinterpret_cast<const float4*>(val_f32 + m * D + d0 + 4);
+    float4 v0, v1;
+    if constexpr (std::is_same_v<ValT, half>) {
+        uint4 vv = *reinterpret_cast<const uint4*>(val_raw + static_cast<size_t>(m) * D + d0);
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&vv.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&vv.y));
+        float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&vv.z));
+        float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&vv.w));
+        v0 = make_float4(f0.x, f0.y, f1.x, f1.y);
+        v1 = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else {
+        v0 = *reinterpret_cast<const float4*>(val_raw + static_cast<size_t>(m) * D + d0);
+        v1 = *reinterpret_cast<const float4*>(val_raw + static_cast<size_t>(m) * D + d0 + 4);
+    }
     v0.x *= alpha; v0.y *= alpha; v0.z *= alpha; v0.w *= alpha;
     v1.x *= alpha; v1.y *= alpha; v1.z *= alpha; v1.w *= alpha;
 
@@ -451,6 +476,8 @@ void launch_ple_engram_forward(
         unique_f16, d_ngram_inv, emb_f16, M);
 
     // 2. Project key [M, 8192] = emb @ key_proj^T and value [M, 2048] = emb @ value_proj^T
+    // 3. Norm key/query -> per-stream dot -> signed_sqrt gate -> gated value -> conv norm
+    dim3 grid_mh(M, ModelConfig::HC_MULT);
     if (M <= 8) {
         const int total_rows = ModelConfig::HC_FLAT_DIM + ModelConfig::HIDDEN_SIZE; // 10,240
         auto dispatch_ple = [&]<int MF>() {
@@ -467,9 +494,38 @@ void launch_ple_engram_forward(
             case 7: dispatch_ple.template operator()<7>(); break;
             default: dispatch_ple.template operator()<8>(); break;
         }
+        ple_norm_dot_gate_kernel<float><<<grid_mh, 256, 0, stream>>>(
+            key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
+        ple_gate_and_conv_norm_kernel<float><<<grid_mh, 256, 0, stream>>>(
+            gate_alpha, val_f32, ple.norm_conv_p1, gated_f32, normed_conv, M);
     } else {
         cublasSetStream(cublas, stream);
         float alpha = 1.0f, beta = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+        // On AMD HIP, FP16 output with FP32 accumulation avoids rocBLAS's 6.8x slower F16->F32 fallback!
+        half* key_f16 = reinterpret_cast<half*>(key_f32);
+        half* val_f16 = reinterpret_cast<half*>(val_f32);
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::HC_FLAT_DIM, M, ModelConfig::PLE_EMBED_DIM,
+                     &alpha,
+                     ple.key_proj, CUDA_R_16F, ModelConfig::PLE_EMBED_DIM,
+                     emb_f16, CUDA_R_16F, ModelConfig::PLE_EMBED_DIM,
+                     &beta,
+                     key_f16, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::HIDDEN_SIZE, M, ModelConfig::PLE_EMBED_DIM,
+                     &alpha,
+                     ple.value_proj, CUDA_R_16F, ModelConfig::PLE_EMBED_DIM,
+                     emb_f16, CUDA_R_16F, ModelConfig::PLE_EMBED_DIM,
+                     &beta,
+                     val_f16, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        ple_norm_dot_gate_kernel<half><<<grid_mh, 256, 0, stream>>>(
+            key_f16, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
+        ple_gate_and_conv_norm_kernel<half><<<grid_mh, 256, 0, stream>>>(
+            gate_alpha, val_f16, ple.norm_conv_p1, gated_f32, normed_conv, M);
+#else
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      ModelConfig::HC_FLAT_DIM, M, ModelConfig::PLE_EMBED_DIM,
                      &alpha,
@@ -486,14 +542,12 @@ void launch_ple_engram_forward(
                      &beta,
                      val_f32, CUDA_R_32F, ModelConfig::HIDDEN_SIZE,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        ple_norm_dot_gate_kernel<float><<<grid_mh, 256, 0, stream>>>(
+            key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
+        ple_gate_and_conv_norm_kernel<float><<<grid_mh, 256, 0, stream>>>(
+            gate_alpha, val_f32, ple.norm_conv_p1, gated_f32, normed_conv, M);
+#endif
     }
-
-    // 3. Norm key/query -> per-stream dot -> signed_sqrt gate -> gated value -> conv norm
-    dim3 grid_mh(M, ModelConfig::HC_MULT);
-    ple_norm_dot_gate_kernel<<<grid_mh, 256, 0, stream>>>(
-        key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
-    ple_gate_and_conv_norm_kernel<<<grid_mh, 256, 0, stream>>>(
-        gate_alpha, val_f32, ple.norm_conv_p1, gated_f32, normed_conv, M);
 
     // Save normed_conv into replay ring during speculative verify for exact partial-accept rollback
     if (speculative_verify && M <= DualSlotRecurrentState::MAX_VERIFY_TOK) {
