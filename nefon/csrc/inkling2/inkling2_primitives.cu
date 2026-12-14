@@ -916,6 +916,209 @@ __device__ __forceinline__ float q4_dot32_bf16(
     return (acc - 8.0f * xsum) * sc;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+using ink2_f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ float ink2_dot2_f16(uint32_t a, uint32_t b, float c) {
+    return __builtin_amdgcn_fdot2(
+        *reinterpret_cast<const ink2_f16x2_t*>(&a),
+        *reinterpret_cast<const ink2_f16x2_t*>(&b), c, false);
+}
+
+__device__ __forceinline__ void q4_load_a_f16_xsum_lds(
+    const __nv_bfloat16* __restrict__ A,
+    int K,
+    uint32_t* s_x_h2,
+    float* s_xsum)
+{
+    const int tid = threadIdx.x;
+    const int K4  = K >> 2;
+    const int K32 = K >> 5;
+    const uint2* a4 = reinterpret_cast<const uint2*>(A);
+    for (int i = tid; i < K4; i += 128) {
+        const uint2 u = a4[i];
+        const half2 h0 = __floats2half2_rn(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u));
+        const half2 h1 = __floats2half2_rn(__uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
+        s_x_h2[i * 2 + 0] = *reinterpret_cast<const uint32_t*>(&h0);
+        s_x_h2[i * 2 + 1] = *reinterpret_cast<const uint32_t*>(&h1);
+    }
+    __syncthreads();
+    if (tid < K32) {
+        const uint4* xblk = reinterpret_cast<const uint4*>(s_x_h2 + tid * 16);
+        float sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint4 xv = xblk[p];
+            sum = ink2_dot2_f16(0x3C003C00u, xv.x, sum);
+            sum = ink2_dot2_f16(0x3C003C00u, xv.y, sum);
+            sum = ink2_dot2_f16(0x3C003C00u, xv.z, sum);
+            sum = ink2_dot2_f16(0x3C003C00u, xv.w, sum);
+        }
+        s_xsum[tid] = sum;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ float q4_dot32_f16_lds(
+    uint4 wv, float sc, const uint32_t* x_h2_16, float xsum_blk)
+{
+    const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+    const uint4* x4 = reinterpret_cast<const uint4*>(x_h2_16);
+    float acc = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t w = words[p];
+        const uint4 xv = x4[p];
+        const uint32_t h0 = 0x64006400u | (w & 0x0000000Fu)          | ((w & 0x000000F0u) << 12);
+        const uint32_t h1 = 0x64006400u | ((w >> 8)  & 0x0000000Fu)  | ((w & 0x0000F000u) << 4);
+        const uint32_t h2 = 0x64006400u | ((w >> 16) & 0x0000000Fu)  | ((w & 0x00F00000u) >> 4);
+        const uint32_t h3 = 0x64006400u | ((w >> 24) & 0x0000000Fu)  | ((w & 0xF0000000u) >> 12);
+        acc = ink2_dot2_f16(h0, xv.x, acc);
+        acc = ink2_dot2_f16(h1, xv.y, acc);
+        acc = ink2_dot2_f16(h2, xv.z, acc);
+        acc = ink2_dot2_f16(h3, xv.w, acc);
+    }
+    return (acc - 1032.0f * xsum_blk) * sc;
+}
+
+template <typename OutT, bool SIGMOID_MUL_INPLACE = false>
+__global__ void __launch_bounds__(128) gemv_q4_m1_fdot2_8lane_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W_q4,
+    const __nv_bfloat16* __restrict__ blk_scale,
+    OutT* __restrict__ C,
+    int N, int K)
+{
+    __shared__ uint32_t s_x_h2[2048];
+    __shared__ float    s_xsum[128];
+    q4_load_a_f16_xsum_lds(A, K, s_x_h2, s_xsum);
+
+    const int grp    = threadIdx.x >> 3; // 0..15 (16 rows/CTA)
+    const int g_lane = threadIdx.x & 7;  // 0..7  (8 lanes/row -> 72/8=9, 64/8=8 exact!)
+    const int row    = blockIdx.x * 16 + grp;
+    if (row >= N) return;
+
+    const int K32 = K >> 5;
+    const uint4* w32 = reinterpret_cast<const uint4*>(W_q4 + (size_t)row * (K >> 1));
+    const __nv_bfloat16* sc_row = blk_scale + (size_t)row * K32;
+
+    float acc = 0.0f;
+    for (int blk = g_lane; blk < K32; blk += 8) {
+        acc += q4_dot32_f16_lds(w32[blk], bf16_to_f32(sc_row[blk]), s_x_h2 + blk * 16, s_xsum[blk]);
+    }
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    }
+    if (g_lane == 0) {
+        if constexpr (SIGMOID_MUL_INPLACE) {
+            const float g = 1.0f / (1.0f + expf(-acc));
+            C[row] = f32_to_bf16(bf16_to_f32(C[row]) * g);
+        } else if constexpr (std::is_same_v<OutT, float>) {
+            C[row] = acc;
+        } else {
+            C[row] = f32_to_bf16(acc);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) gemv_q4_sconv_add_m1_fdot2_8lane_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W_q4,
+    const __nv_bfloat16* __restrict__ blk_scale,
+    const float* __restrict__ sconv_w,
+    float* __restrict__ conv_state,
+    const float* __restrict__ residual_f32,
+    float* __restrict__ out_f32,
+    int N, int K)
+{
+    __shared__ uint32_t s_x_h2[2048];
+    __shared__ float    s_xsum[128];
+    q4_load_a_f16_xsum_lds(A, K, s_x_h2, s_xsum);
+
+    const int grp    = threadIdx.x >> 3;
+    const int g_lane = threadIdx.x & 7;
+    const int row    = blockIdx.x * 16 + grp;
+    if (row >= N) return;
+
+    const int K32 = K >> 5;
+    const uint4* w32 = reinterpret_cast<const uint4*>(W_q4 + (size_t)row * (K >> 1));
+    const __nv_bfloat16* sc_row = blk_scale + (size_t)row * K32;
+
+    float acc = 0.0f;
+    for (int blk = g_lane; blk < K32; blk += 8) {
+        acc += q4_dot32_f16_lds(w32[blk], bf16_to_f32(sc_row[blk]), s_x_h2 + blk * 16, s_xsum[blk]);
+    }
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    }
+    if (g_lane == 0) {
+        constexpr float INV_SQRT5 = 0.44721359549995793928f;
+        const float cur = bf16_to_f32(f32_to_bf16(acc));
+        const float s0 = conv_state[row * 3 + 0];
+        const float s1 = conv_state[row * 3 + 1];
+        const float s2 = conv_state[row * 3 + 2];
+        const float conv = sconv_w[row * 4 + 0] * s0 + sconv_w[row * 4 + 1] * s1 +
+                           sconv_w[row * 4 + 2] * s2 + sconv_w[row * 4 + 3] * cur;
+        conv_state[row * 3 + 0] = s1;
+        conv_state[row * 3 + 1] = s2;
+        conv_state[row * 3 + 2] = cur;
+        out_f32[row] = residual_f32[row] + bf16_to_f32(f32_to_bf16((conv + cur) * INV_SQRT5));
+    }
+}
+
+__global__ void __launch_bounds__(128) gemm_q4_qkv_m1_fdot2_8lane_kernel(
+    const __nv_bfloat16* __restrict__ Aq,
+    const __nv_bfloat16* __restrict__ Ak,
+    const __nv_bfloat16* __restrict__ Av,
+    const uint8_t* __restrict__ Wq, const __nv_bfloat16* __restrict__ Sq,
+    const uint8_t* __restrict__ Wk, const __nv_bfloat16* __restrict__ Sk,
+    const uint8_t* __restrict__ Wv, const __nv_bfloat16* __restrict__ Sv,
+    __nv_bfloat16* __restrict__ Cq,
+    __nv_bfloat16* __restrict__ Ck,
+    __nv_bfloat16* __restrict__ Cv,
+    int Nq, int Nkv, int K)
+{
+    __shared__ uint32_t s_x_h2[2048];
+    __shared__ float    s_xsum[128];
+
+    const int blk_row0 = blockIdx.x * 16;
+    const __nv_bfloat16* A;
+    const uint8_t* W;
+    const __nv_bfloat16* S;
+    __nv_bfloat16* C;
+    int base_row;
+    if (blk_row0 < Nq) {
+        A = Aq; W = Wq; S = Sq; C = Cq; base_row = blk_row0;
+    } else if (blk_row0 < Nq + Nkv) {
+        A = Ak; W = Wk; S = Sk; C = Ck; base_row = blk_row0 - Nq;
+    } else {
+        A = Av; W = Wv; S = Sv; C = Cv; base_row = blk_row0 - Nq - Nkv;
+    }
+    q4_load_a_f16_xsum_lds(A, K, s_x_h2, s_xsum);
+
+    const int grp    = threadIdx.x >> 3;
+    const int g_lane = threadIdx.x & 7;
+    const int row    = base_row + grp;
+    const int g_row  = blk_row0 + grp;
+    if (g_row >= Nq + 2 * Nkv) return;
+
+    const int K32 = K >> 5;
+    const uint4* w32 = reinterpret_cast<const uint4*>(W + (size_t)row * (K >> 1));
+    const __nv_bfloat16* sc_row = S + (size_t)row * K32;
+
+    float acc = 0.0f;
+    for (int blk = g_lane; blk < K32; blk += 8) {
+        acc += q4_dot32_f16_lds(w32[blk], bf16_to_f32(sc_row[blk]), s_x_h2 + blk * 16, s_xsum[blk]);
+    }
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    }
+    if (g_lane == 0) C[row] = f32_to_bf16(acc);
+}
+#endif
+
 template <typename OutT, bool SIGMOID_MUL_INPLACE = false>
 __global__ void __launch_bounds__(128) gemv_q4_m1_vec32_kernel(
     const __nv_bfloat16* __restrict__ A,
@@ -3609,6 +3812,12 @@ void launch_gemv_q4_to_bf16(
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if (M == 1) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (K <= 4096 && (K & 31) == 0) {
+            gemv_q4_m1_fdot2_8lane_kernel<__nv_bfloat16><<<(N + 15) / 16, 128, 0, stream>>>(A, W_q4, blk_scale, C, N, K);
+            return;
+        }
+#endif
         gemv_q4_m1_vec32_kernel<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W_q4, blk_scale, C, N, K);
     } else {
         gemm_small_m_q4_vec32_kernel<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W_q4, blk_scale, C, M, N, K);
@@ -3625,6 +3834,12 @@ void launch_gemv_q4_to_f32(
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if (M == 1) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (K <= 4096 && (K & 31) == 0) {
+            gemv_q4_m1_fdot2_8lane_kernel<float><<<(N + 15) / 16, 128, 0, stream>>>(A, W_q4, blk_scale, C, N, K);
+            return;
+        }
+#endif
         gemv_q4_m1_vec32_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W_q4, blk_scale, C, N, K);
     } else {
         gemm_small_m_q4_vec32_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W_q4, blk_scale, C, M, N, K);
@@ -3687,6 +3902,13 @@ void launch_gemm_q4_sigmoid_mul_bf16(
     if (M <= 0 || N <= 0 || K <= 0) return;
     const int blocks = (N + 3) / 4;
     if (M == 1) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (K <= 4096 && (K & 31) == 0) {
+            gemv_q4_m1_fdot2_8lane_kernel<__nv_bfloat16, true><<<(N + 15) / 16, 128, 0, stream>>>(
+                A, W_q4, blk_scale, attn_out_inout, N, K);
+            return;
+        }
+#endif
         gemv_q4_m1_vec32_kernel<__nv_bfloat16, true><<<blocks, 128, 0, stream>>>(
             A, W_q4, blk_scale, attn_out_inout, N, K);
     } else {
@@ -6873,6 +7095,13 @@ void launch_gemm_q4_qkv_bf16(
     if (M <= 0 || K <= 0) return;
     const int blocks = (Nq + 2 * Nkv + 3) / 4;
     if (M == 1) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (K <= 4096 && (K & 31) == 0 && (Nq & 15) == 0 && (Nkv & 15) == 0) {
+            gemm_q4_qkv_m1_fdot2_8lane_kernel<<<(Nq + 2 * Nkv + 15) / 16, 128, 0, stream>>>(
+                Aq, Ak, Av, Wq, Sq, Wk, Sk, Wv, Sv, Cq, Ck, Cv, Nq, Nkv, K);
+            return;
+        }
+#endif
         gemm_q4_qkv_m1_kernel<<<blocks, 128, 0, stream>>>(
             Aq, Ak, Av, Wq, Sq, Wk, Sk, Wv, Sv, Cq, Ck, Cv, Nq, Nkv, K);
     } else {
@@ -7218,6 +7447,13 @@ void launch_gemv_q4_sconv_add_m1_f32(
     cudaStream_t stream)
 {
     if (N <= 0 || K <= 0) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (K <= 4096 && (K & 31) == 0) {
+        gemv_q4_sconv_add_m1_fdot2_8lane_kernel<<<(N + 15) / 16, 128, 0, stream>>>(
+            A, W_q4, blk_scale, sconv_w, conv_state, residual_f32, out_f32, N, K);
+        return;
+    }
+#endif
     gemv_q4_sconv_add_m1_f32_kernel<<<(N + 3) / 4, 128, 0, stream>>>(
         A, W_q4, blk_scale, sconv_w, conv_state, residual_f32, out_f32, N, K);
 }
