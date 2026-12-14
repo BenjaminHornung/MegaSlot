@@ -235,6 +235,8 @@ private:
     __nv_bfloat16* d_gate_        = nullptr; // [8, INTER]
     __nv_bfloat16* d_up_          = nullptr; // [8, INTER]
     __nv_bfloat16* d_sel_h_       = nullptr; // [7, SEL_RANK] BF16
+    int8_t*        d_act_q8_      = nullptr; // [8, max(INTER, NUM_TAPS * H)] group-32 INT8 activations
+    float*         d_act_sc_      = nullptr; // [8, max(INTER, NUM_TAPS * H) / 32] FP32 scales
 
     // Top-16 selector scratch
     int32_t*       d_topk_blk_id_ = nullptr; // [7, 64, 16]
