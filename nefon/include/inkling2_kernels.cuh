@@ -628,5 +628,118 @@ void launch_inkling2_attention_kvarn(
     const float* kv_logit_bias = nullptr,
     int max_splits = 8);
 
+// Fused BlockAttnRes (BF16 block_states + FP32 partial) + RMSNorm -> BF16 (1 or 3 queries).
+void launch_block_attn_res_rmsnorm_bf16(
+    const __nv_bfloat16* block_states,
+    const float* partial,
+    const float* queries,
+    const __nv_bfloat16* norm_w0,
+    const __nv_bfloat16* norm_w1,
+    const __nv_bfloat16* norm_w2,
+    __nv_bfloat16* out0,
+    __nv_bfloat16* out1,
+    __nv_bfloat16* out2,
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps,
+    cudaStream_t stream);
+
+// Fused Q+K+V Q4 GEMM for small M (1 <= M <= 8, K % 32 == 0): 1 launch instead of 3.
+void launch_gemm_q4_qkv_bf16(
+    const __nv_bfloat16* Aq,
+    const __nv_bfloat16* Ak,
+    const __nv_bfloat16* Av,
+    const uint8_t* Wq, const __nv_bfloat16* Sq,
+    const uint8_t* Wk, const __nv_bfloat16* Sk,
+    const uint8_t* Wv, const __nv_bfloat16* Sv,
+    __nv_bfloat16* Cq,
+    __nv_bfloat16* Ck,
+    __nv_bfloat16* Cv,
+    int M, int Nq, int Nkv, int K,
+    cudaStream_t stream);
+
+// Fused M=1 SWA ShortConv + L2Clip(K) + RMSNorm(V) + KV Ring Write (5 launches -> 1 launch).
+void launch_sconv_kv_write_m1_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state,
+    float* v_conv_state,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+// Fused Static ShortConv + Residual Add (FP32): out_f32 = residual_f32 + sconv_bf16(x).
+void launch_sconv_static_add_f32(
+    const __nv_bfloat16* x,
+    const float* weight,
+    float* state,
+    const float* residual_f32,
+    float* out_f32,
+    int num_tokens,
+    int channels,
+    cudaStream_t stream,
+    float* hist_out = nullptr);
+
+// Fused M=1 L2Clip(d_rel=16) + Relative Position Logits (2 launches -> 1 launch).
+void launch_rel_l2clip_logits_m1_bf16(
+    const __nv_bfloat16* rel_st,
+    const __nv_bfloat16* rel_l2_scale,
+    const __nv_bfloat16* rel_proj,
+    __nv_bfloat16* rel_log_out,
+    int num_q_heads,
+    int rel_extent,
+    int d_rel,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    const int32_t* d_pos,
+    float log_alpha,
+    float log_n_floor,
+    cudaStream_t stream);
+
+// Batched M=1 MessageGate + RMSNorm for 3 controllers (Q, K, V) in 3 launches instead of 12!
+void launch_message_gate_qkv_m1_norm(
+    const float* h0, const float* h1, const float* h2,
+    const __nv_bfloat16* m0, const __nv_bfloat16* m1, const __nv_bfloat16* m2,
+    const __nv_bfloat16* dw0, const __nv_bfloat16* dw1, const __nv_bfloat16* dw2,
+    const float* fw0, const float* fw1, const float* fw2,
+    const float* gw0, const float* gw1, const float* gw2,
+    const __nv_bfloat16* nw0, const __nv_bfloat16* nw1, const __nv_bfloat16* nw2,
+    __nv_bfloat16* concat_scratch, // [3 * 2 * H] (uses d_mg_concat_, needs T >= 3!)
+    float* z_scratch,              // [3 * R]
+    float* sq_scratch,             // [3]
+    __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// High-occupancy M=1 single MessageGate + RMSNorm (for MLP controller).
+void launch_message_gate_single_m1_norm(
+    const float* h,
+    const __nv_bfloat16* m,
+    const __nv_bfloat16* down_w,
+    const float* forget_w,
+    const float* gain_w,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* concat_scratch,
+    float* z_scratch,
+    float* sq_scratch,
+    __nv_bfloat16* out_bf16,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
 } // namespace inkling2
 } // namespace hf
