@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <type_traits>
 
 namespace hf {
 
@@ -2983,9 +2984,10 @@ void qsa_f32_to_f16_kernel(const float* __restrict__ src, half* __restrict__ dst
     if (i < total) dst[i] = __float2half(src[i]);
 }
 
+template <typename DotT = float>
 __global__ __launch_bounds__(256)
 void qsa_indexer_relu_sum_mask_kernel(
-    const float* __restrict__ raw_dots, // [m_cnt, 4, total_blks]
+    const DotT* __restrict__ raw_dots,  // [m_cnt, 4, total_blks]
     float* __restrict__ scores,         // [M, score_stride] (starting at row m_off)
     int past_len, int m_off, int m_cnt, int total_blks, int score_stride,
     int query_stride = 1,
@@ -3008,10 +3010,18 @@ void qsa_indexer_relu_sum_mask_kernel(
         return;
     }
     const size_t base = static_cast<size_t>(lm) * 4 * total_blks + blk;
-    float s0 = raw_dots[base + 0 * total_blks];
-    float s1 = raw_dots[base + 1 * total_blks];
-    float s2 = raw_dots[base + 2 * total_blks];
-    float s3 = raw_dots[base + 3 * total_blks];
+    float s0, s1, s2, s3;
+    if constexpr (std::is_same_v<DotT, half>) {
+        s0 = __half2float(raw_dots[base + 0 * total_blks]);
+        s1 = __half2float(raw_dots[base + 1 * total_blks]);
+        s2 = __half2float(raw_dots[base + 2 * total_blks]);
+        s3 = __half2float(raw_dots[base + 3 * total_blks]);
+    } else {
+        s0 = raw_dots[base + 0 * total_blks];
+        s1 = raw_dots[base + 1 * total_blks];
+        s2 = raw_dots[base + 2 * total_blks];
+        s3 = raw_dots[base + 3 * total_blks];
+    }
     scores[static_cast<size_t>(m) * score_stride + blk] =
         (fmaxf(s0, 0.0f) + fmaxf(s1, 0.0f) + fmaxf(s2, 0.0f) + fmaxf(s3, 0.0f)) * (1.0f / sqrtf(128.0f));
 }
@@ -4152,10 +4162,19 @@ void launch_qsa_forward(
             auto* idx_q_f16 = sb.alloc_typed<half>(total_q);
             qsa_f32_to_f16_kernel<<<(total_q + 255) / 256, 256, 0, stream>>>(idx_q_f32, idx_q_f16, total_q);
 
-            // Budget: raw_dots (4*m_tile*stride) + scores (1*m_tile*stride) <= 64 MiB!
+            // Budget: raw_dots + scores <= 64 MiB!
+#if defined(__HIP_PLATFORM_AMD__)
+            // On AMD HIP, FP16 output with FP32 accumulation avoids rocBLAS's slower F16->F32 fallback
+            // and cuts raw_dots scratch in half (allowing larger m_tile at 64K-128K context!).
+            const size_t bytes_per_row = static_cast<size_t>(4) * score_stride * sizeof(half)
+                                       + static_cast<size_t>(score_stride) * sizeof(float);
+            const int max_m_tile = std::max(1, std::min(M, static_cast<int>((64ULL << 20) / std::max<size_t>(1, bytes_per_row))));
+            auto* raw_dots = sb.alloc_typed<half>(static_cast<size_t>(max_m_tile) * 4 * score_stride);
+#else
             const size_t bytes_per_row = static_cast<size_t>(5) * score_stride * sizeof(float);
             const int max_m_tile = std::max(1, std::min(M, static_cast<int>((64ULL << 20) / std::max<size_t>(1, bytes_per_row))));
             auto* raw_dots = sb.alloc_typed<float>(static_cast<size_t>(max_m_tile) * 4 * score_stride);
+#endif
             auto* scores   = sb.alloc_typed<float>(static_cast<size_t>(max_m_tile) * score_stride);
 
             cublasSetStream(cublas, stream);
@@ -4164,6 +4183,32 @@ void launch_qsa_forward(
             const int n_t2_b   = std::max(0, score_stride - vram_blocks);
             for (int m_off = 0; m_off < M; m_off += max_m_tile) {
                 const int m_cnt = std::min(max_m_tile, M - m_off);
+#if defined(__HIP_PLATFORM_AMD__)
+                cublasGemmEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    n_vram_b, m_cnt * 4, 128,
+                    &one,
+                    idx_pool_l, CUDA_R_16F, 128,
+                    idx_q_f16 + static_cast<size_t>(m_off) * 4 * 128, CUDA_R_16F, 128,
+                    &zero,
+                    raw_dots, CUDA_R_16F, score_stride,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (n_t2_b > 0 && t2_idx_l != nullptr) {
+                    cublasGemmEx(
+                        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        n_t2_b, m_cnt * 4, 128,
+                        &one,
+                        t2_idx_l, CUDA_R_16F, 128,
+                        idx_q_f16 + static_cast<size_t>(m_off) * 4 * 128, CUDA_R_16F, 128,
+                        &zero,
+                        raw_dots + n_vram_b, CUDA_R_16F, score_stride,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                }
+                dim3 g_red((score_stride + 255) / 256, m_cnt);
+                qsa_indexer_relu_sum_mask_kernel<half><<<g_red, 256, 0, stream>>>(
+                    raw_dots, scores, past_len + m_off * query_stride, /*m_off=*/0, m_cnt, score_stride, score_stride, query_stride,
+                    d_span_starts, m_off);
+#else
                 cublasGemmEx(
                     cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                     n_vram_b, m_cnt * 4, 128,
@@ -4185,9 +4230,10 @@ void launch_qsa_forward(
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                 }
                 dim3 g_red((score_stride + 255) / 256, m_cnt);
-                qsa_indexer_relu_sum_mask_kernel<<<g_red, 256, 0, stream>>>(
+                qsa_indexer_relu_sum_mask_kernel<float><<<g_red, 256, 0, stream>>>(
                     raw_dots, scores, past_len + m_off * query_stride, /*m_off=*/0, m_cnt, score_stride, score_stride, query_stride,
                     d_span_starts, m_off);
+#endif
                 if (photon && photon->probe_blk_excess != nullptr && (m_off + m_cnt) > photon->probe_m_start) {
                     const int pm0 = std::max(0, photon->probe_m_start - m_off);
                     if (m_cnt > pm0 && photon->probe_prefix_blocks > photon->probe_blk_start) {
