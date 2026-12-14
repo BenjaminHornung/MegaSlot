@@ -257,11 +257,11 @@ void launch_message_gate_prep_m_bf16(
     float eps,
     cudaStream_t stream);
 
-// Fused M=1 MessageGate reading BF16 messages m:
+// Fused M=1 MessageGate reading BF16 messages m and BF16 forget/gain weights:
 void launch_message_gate_fused_m1_m_bf16(
     const float* z,                    // [R]
-    const float* forget_w,             // [H, R]
-    const float* gain_w,               // [H, R]
+    const __nv_bfloat16* forget_w,     // [H, R] BF16
+    const __nv_bfloat16* gain_w,       // [H, R] BF16
     const float* h,                    // [H] FP32
     const __nv_bfloat16* m,            // [H] BF16
     float* out,                        // [H] FP32
@@ -272,8 +272,8 @@ void launch_message_gate_fused_m1_m_bf16(
 // Fused MessageGate -> BF16 output + per-token sum-of-squares, followed by in-place BF16 RMSNorm:
 void launch_message_gate_fused_batch_bf16_norm(
     const float* z,                    // [T, R]
-    const float* forget_w,             // [H, R]
-    const float* gain_w,               // [H, R]
+    const __nv_bfloat16* forget_w,     // [H, R] BF16
+    const __nv_bfloat16* gain_w,       // [H, R] BF16
     const float* h,                    // [T, H] FP32
     const __nv_bfloat16* m,            // [T, H] BF16
     const __nv_bfloat16* norm_w,       // [H] BF16
@@ -707,13 +707,13 @@ void launch_rel_l2clip_logits_m1_bf16(
     float log_n_floor,
     cudaStream_t stream);
 
-// Batched M=1 MessageGate + RMSNorm for 3 controllers (Q, K, V) in 3 launches instead of 12!
+// Batched M=1 MessageGate + RMSNorm for 3 controllers (Q, K, V) in 4 launches instead of 12 (BF16 weights)!
 void launch_message_gate_qkv_m1_norm(
     const float* h0, const float* h1, const float* h2,
     const __nv_bfloat16* m0, const __nv_bfloat16* m1, const __nv_bfloat16* m2,
     const __nv_bfloat16* dw0, const __nv_bfloat16* dw1, const __nv_bfloat16* dw2,
-    const float* fw0, const float* fw1, const float* fw2,
-    const float* gw0, const float* gw1, const float* gw2,
+    const __nv_bfloat16* fw0, const __nv_bfloat16* fw1, const __nv_bfloat16* fw2,
+    const __nv_bfloat16* gw0, const __nv_bfloat16* gw1, const __nv_bfloat16* gw2,
     const __nv_bfloat16* nw0, const __nv_bfloat16* nw1, const __nv_bfloat16* nw2,
     __nv_bfloat16* concat_scratch, // [3 * 2 * H] (uses d_mg_concat_, needs T >= 3!)
     float* z_scratch,              // [3 * R]
@@ -724,13 +724,13 @@ void launch_message_gate_qkv_m1_norm(
     float eps,
     cudaStream_t stream);
 
-// High-occupancy M=1 single MessageGate + RMSNorm (for MLP controller).
+// High-occupancy M=1 single MessageGate + RMSNorm (for MLP controller, BF16 weights).
 void launch_message_gate_single_m1_norm(
     const float* h,
     const __nv_bfloat16* m,
     const __nv_bfloat16* down_w,
-    const float* forget_w,
-    const float* gain_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* gain_w,
     const __nv_bfloat16* norm_w,
     __nv_bfloat16* concat_scratch,
     float* z_scratch,
@@ -738,6 +738,20 @@ void launch_message_gate_single_m1_norm(
     __nv_bfloat16* out_bf16,
     int hidden_size,
     int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// Fused MessageGate apply + RMSNorm for prefill (T > 32) after hipBLAS/cuBLAS forget & gain GEMMs:
+// out = rmsnorm((1 - tanh(forget)) * h + tanh(gain) * m, norm_w) in 1 pass (zero DRAM temp round-trip).
+void launch_message_gate_apply_rmsnorm_bf16(
+    const float* h,
+    const __nv_bfloat16* m,
+    const __nv_bfloat16* forget,
+    const __nv_bfloat16* gain,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out_bf16,
+    int num_tokens,
+    int hidden_size,
     float eps,
     cudaStream_t stream);
 

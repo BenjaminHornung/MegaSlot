@@ -731,21 +731,34 @@ void Inkling2Engine::apply_message_gate_norm(
     const int H = cfg.hidden_size;
     const int R = cfg.gate_rank;
     launch_message_gate_prep_m_bf16(reuse_h_norm ? nullptr : d_h, d_m, d_mg_concat_, num_tokens, H, cfg.rms_norm_eps, stream_);
-    gemm_bf16_to_f32(d_mg_concat_, gw.down_weight, d_mg_z_, num_tokens, R, 2 * H);
     if (num_tokens == 1 && (R & 3) == 0) {
+        gemm_bf16_to_f32(d_mg_concat_, gw.down_weight, d_mg_z_, num_tokens, R, 2 * H);
         launch_message_gate_fused_m1_m_bf16(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_mlp_in_, H, R, stream_);
         launch_rmsnorm_f32_to_bf16(d_mlp_in_, norm_w, d_out_bf16, 1, H, cfg.rms_norm_eps, stream_);
         return;
     }
-    if ((R & 3) == 0 && R <= 64) {
+    if (num_tokens <= 32 && (R & 3) == 0 && R <= 64) {
+        gemm_bf16_to_f32(d_mg_concat_, gw.down_weight, d_mg_z_, num_tokens, R, 2 * H);
         launch_message_gate_fused_batch_bf16_norm(
             d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, norm_w,
             d_mg_sq_, d_out_bf16, num_tokens, H, R, cfg.rms_norm_eps, stream_);
         return;
     }
+    // Prefill (T > 32): run all 3 MessageGate GEMMs on BF16->BF16 TensorCore/WMMA (avoids rocBLAS BF16->F32 fallback + 2x less DRAM!)
+    auto* d_mg_z_bf16 = reinterpret_cast<__nv_bfloat16*>(d_mg_z_);
+    gemm_bf16(d_mg_concat_, gw.down_weight, d_mg_z_bf16, num_tokens, R, 2 * H);
+    if ((H & 3) == 0 && H <= 4096) {
+        auto* d_mg_f_bf16 = reinterpret_cast<__nv_bfloat16*>(d_mg_forget_);
+        auto* d_mg_g_bf16 = reinterpret_cast<__nv_bfloat16*>(d_mg_gain_);
+        gemm_bf16(d_mg_z_bf16, gw.forget_weight, d_mg_f_bf16, num_tokens, H, R);
+        gemm_bf16(d_mg_z_bf16, gw.gain_weight, d_mg_g_bf16, num_tokens, H, R);
+        launch_message_gate_apply_rmsnorm_bf16(
+            d_h, d_m, d_mg_f_bf16, d_mg_g_bf16, norm_w, d_out_bf16, num_tokens, H, cfg.rms_norm_eps, stream_);
+        return;
+    }
+    gemm_bf16_to_f32(d_mg_z_bf16, gw.forget_weight, d_mg_forget_, num_tokens, H, R);
+    gemm_bf16_to_f32(d_mg_z_bf16, gw.gain_weight, d_mg_gain_, num_tokens, H, R);
     launch_bf16_to_f32(d_m, d_router_x_, num_tokens * H, stream_);
-    gemm_f32(d_mg_z_, gw.forget_weight, d_mg_forget_, num_tokens, H, R);
-    gemm_f32(d_mg_z_, gw.gain_weight, d_mg_gain_, num_tokens, H, R);
     launch_message_gate_apply(d_h, d_router_x_, d_mg_forget_, d_mg_gain_, d_mlp_in_, num_tokens, H, stream_);
     launch_rmsnorm_f32_to_bf16(d_mlp_in_, norm_w, d_out_bf16, num_tokens, H, cfg.rms_norm_eps, stream_);
 }
@@ -791,7 +804,7 @@ void Inkling2Engine::run_layer(
     __nv_bfloat16* v_in = d_norm_v_;
     const bool can_fused_bar_norm = ((H & 3) == 0 && H <= 3072);
     const bool can_batched_mg_m1  = (num_tokens == 1 && opts_.max_chunk_tokens >= 3 &&
-                                     (H & 3) == 0 && (cfg.gate_rank & 3) == 0 && cfg.gate_rank <= 64);
+                                     (H & 3) == 0 && (cfg.gate_rank & 7) == 0 && cfg.gate_rank <= 64);
 
     if (!lw.is_global) {
         if (d_messages == nullptr) {

@@ -3020,8 +3020,8 @@ __global__ void message_gate_prep_m_bf16_kernel(
 
 __global__ void message_gate_fused_m1_m_bf16_kernel(
     const float* __restrict__ z,
-    const float* __restrict__ forget_w,
-    const float* __restrict__ gain_w,
+    const __nv_bfloat16* __restrict__ forget_w,
+    const __nv_bfloat16* __restrict__ gain_w,
     const float* __restrict__ h,
     const __nv_bfloat16* __restrict__ m,
     float* __restrict__ out,
@@ -3033,16 +3033,16 @@ __global__ void message_gate_fused_m1_m_bf16_kernel(
     const int row  = blockIdx.x * 4 + warp;
     if (row >= hidden_size) return;
 
-    const float4* z4  = reinterpret_cast<const float4*>(z);
-    const float4* fw4 = reinterpret_cast<const float4*>(forget_w + (size_t)row * gate_rank);
-    const float4* gw4 = reinterpret_cast<const float4*>(gain_w   + (size_t)row * gate_rank);
+    const float4* z4 = reinterpret_cast<const float4*>(z);
+    const __nv_bfloat16* fw = forget_w + (size_t)row * gate_rank;
+    const __nv_bfloat16* gw = gain_w   + (size_t)row * gate_rank;
     const int r4 = gate_rank >> 2;
 
     float f_acc = 0.0f, g_acc = 0.0f;
     for (int i = lane; i < r4; i += 32) {
         const float4 zv = z4[i];
-        const float4 fv = fw4[i];
-        const float4 gv = gw4[i];
+        const float4 fv = ld_bf16x4_as_f32(fw + i * 4);
+        const float4 gv = ld_bf16x4_as_f32(gw + i * 4);
         f_acc += zv.x * fv.x + zv.y * fv.y + zv.z * fv.z + zv.w * fv.w;
         g_acc += zv.x * gv.x + zv.y * gv.y + zv.z * gv.z + zv.w * gv.w;
     }
@@ -3055,8 +3055,8 @@ __global__ void message_gate_fused_m1_m_bf16_kernel(
 
 __global__ void message_gate_fused_batch_bf16_sq_kernel(
     const float* __restrict__ z,
-    const float* __restrict__ forget_w,
-    const float* __restrict__ gain_w,
+    const __nv_bfloat16* __restrict__ forget_w,
+    const __nv_bfloat16* __restrict__ gain_w,
     const float* __restrict__ h,
     const __nv_bfloat16* __restrict__ m,
     __nv_bfloat16* __restrict__ out_bf16,
@@ -3101,9 +3101,9 @@ __global__ void message_gate_fused_batch_bf16_sq_kernel(
         const int k_off = k0 + w_k4 * 4;
         if (k_off < gate_rank) {
             *reinterpret_cast<float4*>(&s_fw[w_r][w_k4 * 4]) =
-                *reinterpret_cast<const float4*>(forget_w + (size_t)w_glb * gate_rank + k_off);
+                ld_bf16x4_as_f32(forget_w + (size_t)w_glb * gate_rank + k_off);
             *reinterpret_cast<float4*>(&s_gw[w_r][w_k4 * 4]) =
-                *reinterpret_cast<const float4*>(gain_w + (size_t)w_glb * gate_rank + k_off);
+                ld_bf16x4_as_f32(gain_w + (size_t)w_glb * gate_rank + k_off);
         }
         __syncthreads();
 
@@ -3974,8 +3974,8 @@ void launch_message_gate_prep_m_bf16(
 
 void launch_message_gate_fused_m1_m_bf16(
     const float* z,
-    const float* forget_w,
-    const float* gain_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* gain_w,
     const float* h,
     const __nv_bfloat16* m,
     float* out,
@@ -3990,8 +3990,8 @@ void launch_message_gate_fused_m1_m_bf16(
 
 void launch_message_gate_fused_batch_bf16_norm(
     const float* z,
-    const float* forget_w,
-    const float* gain_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* gain_w,
     const float* h,
     const __nv_bfloat16* m,
     const __nv_bfloat16* norm_w,
@@ -5498,13 +5498,13 @@ __global__ void __launch_bounds__(256) rel_l2clip_logits_m1_bf16_kernel(
     rel_log_out[(size_t)qh * rel_extent + e] = f32_to_bf16(acc);
 }
 
-// 6. Batched M=1 MessageGate + RMSNorm (supports 1 or 3 controllers in parallel!)
+// 6. Batched M=1 MessageGate + RMSNorm (supports 1 or 3 controllers in parallel, BF16 weights!)
 struct MgM1Pack3 {
     const float* h[3];
     const __nv_bfloat16* m[3];
     const __nv_bfloat16* dw[3];
-    const float* fw[3];
-    const float* gw[3];
+    const __nv_bfloat16* fw[3];
+    const __nv_bfloat16* gw[3];
     const __nv_bfloat16* nw[3];
     __nv_bfloat16* out[3];
 };
@@ -5585,7 +5585,7 @@ __global__ void __launch_bounds__(128) mg_down_multi_m1_kernel(
     }
 }
 
-// 16 lanes per row x 8 rows per 128-thread block -> 100% lane utilization for R=64, ZERO atomics!
+// 8 lanes per row x 16 rows per 128-thread block -> 128B-coalesced uint4 BF16 loads for R=64, 2x less DRAM!
 __global__ void __launch_bounds__(128) mg_apply_multi_m1_kernel(
     MgM1Pack3 pk,
     const float* __restrict__ z_all,
@@ -5598,25 +5598,41 @@ __global__ void __launch_bounds__(128) mg_apply_multi_m1_kernel(
     if (tid < gate_rank) s_z[tid] = z_all[(size_t)g * gate_rank + tid];
     __syncthreads();
 
-    const int hw     = tid >> 4; // 0..7 (8 half-warps = 8 rows per block)
-    const int h_lane = tid & 15; // 0..15 (16 lanes x 4 floats = 64 = R!)
-    const int row    = blockIdx.x * 8 + hw;
+    const int grp    = tid >> 3; // 0..15 (16 rows per 128-thread block)
+    const int g_lane = tid & 7;  // 0..7  (8 lanes x 8 BF16s = 64 = R!)
+    const int row    = blockIdx.x * 16 + grp;
     if (row < hidden_size) {
-        const int r4 = gate_rank >> 2;
+        const int r8 = gate_rank >> 3;
         float f_acc = 0.0f, g_acc = 0.0f;
-        if (h_lane < r4) {
-            const float4 zv = reinterpret_cast<const float4*>(s_z)[h_lane];
-            const float4 fv = reinterpret_cast<const float4*>(pk.fw[g] + (size_t)row * gate_rank)[h_lane];
-            const float4 gv = reinterpret_cast<const float4*>(pk.gw[g] + (size_t)row * gate_rank)[h_lane];
-            f_acc = zv.x * fv.x + zv.y * fv.y + zv.z * fv.z + zv.w * fv.w;
-            g_acc = zv.x * gv.x + zv.y * gv.y + zv.z * gv.z + zv.w * gv.w;
+        if (g_lane < r8) {
+            const float4 zv0 = reinterpret_cast<const float4*>(s_z)[g_lane * 2 + 0];
+            const float4 zv1 = reinterpret_cast<const float4*>(s_z)[g_lane * 2 + 1];
+            const uint4 fwv = reinterpret_cast<const uint4*>(pk.fw[g] + (size_t)row * gate_rank)[g_lane];
+            const uint4 gwv = reinterpret_cast<const uint4*>(pk.gw[g] + (size_t)row * gate_rank)[g_lane];
+            f_acc = fmaf(zv0.x, __uint_as_float(fwv.x << 16),        f_acc);
+            f_acc = fmaf(zv0.y, __uint_as_float(fwv.x & 0xFFFF0000u),f_acc);
+            f_acc = fmaf(zv0.z, __uint_as_float(fwv.y << 16),        f_acc);
+            f_acc = fmaf(zv0.w, __uint_as_float(fwv.y & 0xFFFF0000u),f_acc);
+            f_acc = fmaf(zv1.x, __uint_as_float(fwv.z << 16),        f_acc);
+            f_acc = fmaf(zv1.y, __uint_as_float(fwv.z & 0xFFFF0000u),f_acc);
+            f_acc = fmaf(zv1.z, __uint_as_float(fwv.w << 16),        f_acc);
+            f_acc = fmaf(zv1.w, __uint_as_float(fwv.w & 0xFFFF0000u),f_acc);
+
+            g_acc = fmaf(zv0.x, __uint_as_float(gwv.x << 16),        g_acc);
+            g_acc = fmaf(zv0.y, __uint_as_float(gwv.x & 0xFFFF0000u),g_acc);
+            g_acc = fmaf(zv0.z, __uint_as_float(gwv.y << 16),        g_acc);
+            g_acc = fmaf(zv0.w, __uint_as_float(gwv.y & 0xFFFF0000u),g_acc);
+            g_acc = fmaf(zv1.x, __uint_as_float(gwv.z << 16),        g_acc);
+            g_acc = fmaf(zv1.y, __uint_as_float(gwv.z & 0xFFFF0000u),g_acc);
+            g_acc = fmaf(zv1.z, __uint_as_float(gwv.w << 16),        g_acc);
+            g_acc = fmaf(zv1.w, __uint_as_float(gwv.w & 0xFFFF0000u),g_acc);
         }
 #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
+        for (int off = 4; off > 0; off >>= 1) {
             f_acc += __shfl_xor_sync(0xFFFFFFFFu, f_acc, off);
             g_acc += __shfl_xor_sync(0xFFFFFFFFu, g_acc, off);
         }
-        if (h_lane == 0) {
+        if (g_lane == 0) {
             const float v = (1.0f - fast_tanhf(f_acc)) * pk.h[g][row] +
                             fast_tanhf(g_acc) * bf16_to_f32(pk.m[g][row]);
             pk.out[g][row] = f32_to_bf16(v);
@@ -5648,6 +5664,68 @@ __global__ void __launch_bounds__(256) mg_rmsnorm_multi_m1_kernel(
         st_f32x4_as_bf16(row + i * 4,
                          make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y,
                                      v.z * inv_rms * w.z, v.w * inv_rms * w.w));
+    }
+}
+
+// 1-pass fused MessageGate apply + RMSNorm -> BF16 (caches mixed row in dynamic LDS so inputs
+// h, m, forget, gain are read only once from DRAM; replaces 3 separate global-memory passes).
+__global__ void __launch_bounds__(256) mg_apply_rmsnorm_bf16_kernel(
+    const float* __restrict__ h,
+    const __nv_bfloat16* __restrict__ m,
+    const __nv_bfloat16* __restrict__ forget,
+    const __nv_bfloat16* __restrict__ gain,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int hidden_size,
+    float eps)
+{
+    extern __shared__ float s_buf[];
+    __shared__ float smem[8];
+    const int t = blockIdx.x;
+    const size_t base = (size_t)t * hidden_size;
+    const float* h_row = h + base;
+    const __nv_bfloat16* m_row = m + base;
+    const __nv_bfloat16* f_row = forget + base;
+    const __nv_bfloat16* g_row = gain + base;
+    __nv_bfloat16* out_row = out_bf16 + base;
+
+    float sq = 0.0f;
+    if ((hidden_size & 3) == 0) {
+        const int h4 = hidden_size >> 2;
+        const float4* h4p = reinterpret_cast<const float4*>(h_row);
+        float4* s4p = reinterpret_cast<float4*>(s_buf);
+        for (int i = threadIdx.x; i < h4; i += 256) {
+            const float4 hv = h4p[i];
+            const float4 mv = ld_bf16x4_as_f32(m_row + i * 4);
+            const float4 fv = ld_bf16x4_as_f32(f_row + i * 4);
+            const float4 gv = ld_bf16x4_as_f32(g_row + i * 4);
+            float4 v;
+            v.x = (1.0f - fast_tanhf(fv.x)) * hv.x + fast_tanhf(gv.x) * mv.x;
+            v.y = (1.0f - fast_tanhf(fv.y)) * hv.y + fast_tanhf(gv.y) * mv.y;
+            v.z = (1.0f - fast_tanhf(fv.z)) * hv.z + fast_tanhf(gv.z) * mv.z;
+            v.w = (1.0f - fast_tanhf(fv.w)) * hv.w + fast_tanhf(gv.w) * mv.w;
+            s4p[i] = v;
+            sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float inv_rms = rsqrtf(block_sum<256>(sq, smem) / float(hidden_size) + eps);
+        for (int i = threadIdx.x; i < h4; i += 256) {
+            const float4 v = s4p[i];
+            const float4 w = ld_bf16x4_as_f32(norm_w + i * 4);
+            st_f32x4_as_bf16(out_row + i * 4,
+                             make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y,
+                                         v.z * inv_rms * w.z, v.w * inv_rms * w.w));
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden_size; i += 256) {
+            const float v = (1.0f - fast_tanhf(bf16_to_f32(f_row[i]))) * h_row[i] +
+                            fast_tanhf(bf16_to_f32(g_row[i])) * bf16_to_f32(m_row[i]);
+            s_buf[i] = v;
+            sq += v * v;
+        }
+        const float inv_rms = rsqrtf(block_sum<256>(sq, smem) / float(hidden_size) + eps);
+        for (int i = threadIdx.x; i < hidden_size; i += 256) {
+            out_row[i] = f32_to_bf16(s_buf[i] * inv_rms * bf16_to_f32(norm_w[i]));
+        }
     }
 }
 
@@ -5781,8 +5859,8 @@ void launch_message_gate_qkv_m1_norm(
     const float* h0, const float* h1, const float* h2,
     const __nv_bfloat16* m0, const __nv_bfloat16* m1, const __nv_bfloat16* m2,
     const __nv_bfloat16* dw0, const __nv_bfloat16* dw1, const __nv_bfloat16* dw2,
-    const float* fw0, const float* fw1, const float* fw2,
-    const float* gw0, const float* gw1, const float* gw2,
+    const __nv_bfloat16* fw0, const __nv_bfloat16* fw1, const __nv_bfloat16* fw2,
+    const __nv_bfloat16* gw0, const __nv_bfloat16* gw1, const __nv_bfloat16* gw2,
     const __nv_bfloat16* nw0, const __nv_bfloat16* nw1, const __nv_bfloat16* nw2,
     __nv_bfloat16* concat_scratch,
     float* z_scratch,
@@ -5798,7 +5876,7 @@ void launch_message_gate_qkv_m1_norm(
     mg_prep_multi_m1_kernel<<<3, 256, 0, stream>>>(pk, concat_scratch, hidden_size, eps);
     mg_down_multi_m1_kernel<<<dim3(gate_rank, 3), 128, 0, stream>>>(
         pk, concat_scratch, z_scratch, sq_scratch, hidden_size, gate_rank);
-    mg_apply_multi_m1_kernel<<<dim3((hidden_size + 7) / 8, 3), 128, 0, stream>>>(
+    mg_apply_multi_m1_kernel<<<dim3((hidden_size + 15) / 16, 3), 128, 0, stream>>>(
         pk, z_scratch, hidden_size, gate_rank);
     mg_rmsnorm_multi_m1_kernel<<<3, 256, 0, stream>>>(pk, hidden_size, eps);
 }
@@ -5807,8 +5885,8 @@ void launch_message_gate_single_m1_norm(
     const float* h,
     const __nv_bfloat16* m,
     const __nv_bfloat16* down_w,
-    const float* forget_w,
-    const float* gain_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* gain_w,
     const __nv_bfloat16* norm_w,
     __nv_bfloat16* concat_scratch,
     float* z_scratch,
@@ -5825,9 +5903,27 @@ void launch_message_gate_single_m1_norm(
     mg_prep_multi_m1_kernel<<<1, 256, 0, stream>>>(pk, concat_scratch, hidden_size, eps);
     mg_down_multi_m1_kernel<<<dim3(gate_rank, 1), 128, 0, stream>>>(
         pk, concat_scratch, z_scratch, sq_scratch, hidden_size, gate_rank);
-    mg_apply_multi_m1_kernel<<<dim3((hidden_size + 7) / 8, 1), 128, 0, stream>>>(
+    mg_apply_multi_m1_kernel<<<dim3((hidden_size + 15) / 16, 1), 128, 0, stream>>>(
         pk, z_scratch, hidden_size, gate_rank);
     mg_rmsnorm_multi_m1_kernel<<<1, 256, 0, stream>>>(pk, hidden_size, eps);
+}
+
+void launch_message_gate_apply_rmsnorm_bf16(
+    const float* h,
+    const __nv_bfloat16* m,
+    const __nv_bfloat16* forget,
+    const __nv_bfloat16* gain,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out_bf16,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || hidden_size <= 0) return;
+    const size_t smem_bytes = (size_t)hidden_size * sizeof(float);
+    mg_apply_rmsnorm_bf16_kernel<<<num_tokens, 256, smem_bytes, stream>>>(
+        h, m, forget, gain, norm_w, out_bf16, hidden_size, eps);
 }
 
 } // namespace inkling2

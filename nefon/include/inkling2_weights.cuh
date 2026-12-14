@@ -13,9 +13,9 @@ namespace hf {
 namespace inkling2 {
 
 struct MessageGateWeights {
-    __nv_bfloat16* down_weight = nullptr; // [gate_rank, 2 * H] BF16
-    float* forget_weight       = nullptr; // [H, gate_rank] FP32
-    float* gain_weight         = nullptr; // [H, gate_rank] FP32
+    __nv_bfloat16* down_weight   = nullptr; // [gate_rank, 2 * H] BF16
+    __nv_bfloat16* forget_weight = nullptr; // [H, gate_rank] BF16
+    __nv_bfloat16* gain_weight   = nullptr; // [H, gate_rank] BF16
 };
 
 struct Int8Matrix {

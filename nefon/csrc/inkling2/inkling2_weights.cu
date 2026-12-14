@@ -316,8 +316,8 @@ void load_message_gate(
     cudaStream_t stream)
 {
     dst.down_weight   = load_bf16(st, prefix + ".down_weight", arena, stream);
-    dst.forget_weight = load_f32(st, prefix + ".forget_weight", arena, stream);
-    dst.gain_weight   = load_f32(st, prefix + ".gain_weight", arena, stream);
+    dst.forget_weight = load_bf16(st, prefix + ".forget_weight", arena, stream);
+    dst.gain_weight   = load_bf16(st, prefix + ".gain_weight", arena, stream);
 }
 
 } // namespace
@@ -1066,8 +1066,8 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
         if (lw.is_loop_core) {
             auto load_ctrl = [&](const std::string& tag, MessageGateWeights& dst) {
                 dst.down_weight   = gg_copy_bf16(b + "loop_" + tag + "_down.weight");
-                dst.forget_weight = gg_copy_f32(b + "loop_" + tag + "_forget.weight");
-                dst.gain_weight   = gg_copy_f32(b + "loop_" + tag + "_gain.weight");
+                dst.forget_weight = gg_copy_bf16(b + "loop_" + tag + "_forget.weight");
+                dst.gain_weight   = gg_copy_bf16(b + "loop_" + tag + "_gain.weight");
             };
             load_ctrl("attn", lw.ctrl_q);
             load_ctrl("k",    lw.ctrl_k);
