@@ -230,6 +230,16 @@ void launch_expand_streams_bf16_to_f32(
     cudaStream_t stream
 );
 
+// GPU symmetric group-wise INT8 quantizer for GatedResidualWeights (1 CTA per group of group_size elements).
+void launch_quantize_hc_f16_to_i8(
+    const half* src_f16,
+    int8_t* dst_i8,
+    float* dst_scale,
+    int num_groups,
+    int group_size,
+    cudaStream_t stream
+);
+
 void launch_gated_residual_mix(
     float* streams_f32,              // [M, 4, 2048] FP32 (updated in-place if y_prev != nullptr)
     const GatedResidualWeights& gr,
