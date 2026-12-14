@@ -279,7 +279,8 @@ void launch_ple_engram_forward(
     cudaStream_t stream,
     bool reset_per_64 = false,
     uint32_t span_reset_mask = 0xFFFFFFFFu,
-    const int32_t* d_branch_b_idx = nullptr
+    const int32_t* d_branch_b_idx = nullptr,
+    half* const* batch_ple_conv_ptrs = nullptr
 );
 
 // ============================================================================
@@ -303,7 +304,9 @@ void launch_gdn_forward(
     bool reset_per_64 = false,                       // true => independent/merged 64-tok chunks!
     uint32_t span_reset_mask = 0xFFFFFFFFu,          // bit c = 1 => reset chunk c to s_anchor_f16 (or 0); 0 => continuous!
     const half* s_anchor_layer_f16 = nullptr,        // optional [32, 128, 128] FP16 stationary GDN seed for span refresh!
-    const int32_t* d_branch_b_idx = nullptr          // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
+    const int32_t* d_branch_b_idx = nullptr,         // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
+    float* const* batch_gdn_state_ptrs = nullptr,    // optional [M] per-request base ptrs to [30][32][128][128] FP32 states
+    half* const*  batch_gdn_conv_ptrs = nullptr      // optional [M] per-request base ptrs to [30][8192][3] FP16 conv states
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
@@ -352,6 +355,13 @@ void launch_qsa_kvarn_write_and_flush(
     cudaStream_t stream
 );
 
+struct QsaBatchDesc {
+    const int32_t* d_past_len = nullptr;     // [M] logical pos before this token
+    const int32_t* d_kv_base  = nullptr;     // [M] physical token base = slot * slot_kv_cap (multiple of 256)
+    half* const*   d_idx_raw_ptrs = nullptr; // [M] per-request base ptrs to [10][4][128] FP16
+    int            slot_kv_cap = 0;          // per-slot token capacity (multiple of 256)
+};
+
 void launch_qsa_forward(
     const half* x_f16,                   // [M, 2048]
     const QSAWeights& qsa,
@@ -368,7 +378,10 @@ void launch_qsa_forward(
     bool speculative_verify = false,     // when true, saves committed idx_raw & replay keys for exact rollback
     const QsaPhotonCoarseHooks* photon = nullptr, // optional M4 Post-L2 PHOTON coarse Mode A/B + trace hooks
     const Tier2ColdKvPool* tier2 = nullptr,       // optional M4 Tier-2 Host DRAM Cold KV overflow
-    const int32_t* d_branch_b_idx = nullptr       // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
+    const int32_t* d_branch_b_idx = nullptr,      // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
+    const QsaBatchDesc* batch_desc = nullptr,     // optional continuous-batching per-slot descriptor (M=1..8 independent reqs)
+    int kv_base_offset = 0,                       // optional page-aligned KV offset for single-slot prefill into slot s > 0
+    half* idx_raw_override = nullptr              // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->

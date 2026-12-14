@@ -277,6 +277,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--web-search") opt.scfg.web_search_enabled = true;
         else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--max-batch") {
+            int mb = std::stoi(next());
+            if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
+            opt.ecfg.max_batch_slots = mb;
+        }
         else if (a == "--kv-cache") {
             std::string v = next();
             if (v != "int8" && v != "kvarn-k4v2" && v != "kvarn_k4v2_g128" && v != "k4v2" &&
@@ -314,7 +319,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] "
+                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"

@@ -96,6 +96,46 @@ void gdn_causal_conv1d_silu_kernel(
     state_out[c * S + 2] = __float2half(h2);
 }
 
+// Continuous-batching 1-token-per-request causal depthwise conv1d (k=4, C=8192) + SiLU!
+// Grid: (8192 / 128, B), 128 threads/CTA. Each item m in [0..B-1] updates its own slot's gdn_conv in-place.
+__global__ __launch_bounds__(128)
+void gdn_causal_conv1d_silu_batch_kernel(
+    const half* __restrict__ qkv_in,           // [B, 8192]
+    const half* __restrict__ conv_w,           // [8192, 4]
+    half* const* __restrict__ conv_state_ptrs, // [B] each -> [30][8192][3]
+    int gdn_ord,
+    float* __restrict__ qkv_out,               // [B, 8192] FP32 post-SiLU
+    int B
+) {
+    constexpr int C = ModelConfig::GDN_QKV_DIM;        // 8192
+    constexpr int S = ModelConfig::GDN_CONV_STATE_LEN; // 3
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (c >= C || m >= B) return;
+
+    const float w0 = __half2float(conv_w[c * 4 + 0]);
+    const float w1 = __half2float(conv_w[c * 4 + 1]);
+    const float w2 = __half2float(conv_w[c * 4 + 2]);
+    const float w3 = __half2float(conv_w[c * 4 + 3]);
+
+    half* st = conv_state_ptrs[m]
+             + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS
+             + c * S;
+    const half h0h = st[0];
+    const half h1h = st[1];
+    const half h2h = st[2];
+    const size_t off = static_cast<size_t>(m) * C + c;
+    const half xh = qkv_in[off];
+
+    const float y = w0 * __half2float(h0h) + w1 * __half2float(h1h)
+                  + w2 * __half2float(h2h) + w3 * __half2float(xh);
+    qkv_out[off] = y / (1.0f + __expf(-y));
+
+    st[0] = h1h;
+    st[1] = h2h;
+    st[2] = xh;
+}
+
 // 100%-parallel causal depthwise conv1d (k=4, C=8192) + SiLU for Prefill (M > 8):
 // Eliminates the 512-step sequential loop per thread -> 20x faster!
 __global__ __launch_bounds__(256)
@@ -517,6 +557,187 @@ void gdn_register_sweep_kernel(
         for (int r = 0; r < K_PER; ++r) {
             s_out_vh[r * DV] = s_reg[r];
         }
+    }
+}
+
+// ============================================================================
+// 3a-Batch. Parallel Continuous-Batching GatedDeltaNet 1-Step Register Sweep
+//    Grid: (32 V-heads, 4 V-slices, B requests) -> 128 * B CTAs, 100% parallel across requests!
+//    Each CTA (vh, vs, m) reads & updates its own slot's S[gdn_ord][vh][k][v] in-place.
+// ============================================================================
+__global__ __launch_bounds__(256)
+void gdn_register_sweep_batch_kernel(
+    const float* __restrict__ qkv,              // [B, 8192] FP32 post-conv+SiLU
+    const float* __restrict__ g_buf,            // [B, 32] FP32 (unused if x_f16 != nullptr)
+    const float* __restrict__ beta_buf,         // [B, 32] FP32 (unused if x_f16 != nullptr)
+    float* const* __restrict__ state_ptrs,      // [B] each -> [30][32][128][128] FP32
+    int gdn_ord,
+    float* __restrict__ core_out,               // [B, 32, 128] FP32
+    int B,
+    const half* __restrict__ x_f16 = nullptr,
+    const half* __restrict__ w_a = nullptr,
+    const half* __restrict__ w_b = nullptr,
+    const float* __restrict__ a_log = nullptr,
+    const float* __restrict__ dt_bias = nullptr
+) {
+    constexpr int DK = ModelConfig::GDN_K_HEAD_DIM; // 128
+    constexpr int DV = ModelConfig::GDN_V_HEAD_DIM; // 128
+    constexpr int V_SLICE = 32;
+    constexpr int K_PER = 16;
+
+    const int vh = blockIdx.x; // 0..31
+    const int vs = blockIdx.y; // 0..3
+    const int m  = blockIdx.z; // 0..B-1
+    if (m >= B) return;
+    const int kh = vh >> 1;
+    const int v_base = vs * V_SLICE;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k_base = warp * K_PER;
+
+    float* s_vh = state_ptrs[m]
+                + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS
+                + (static_cast<size_t>(vh) * DK + k_base) * DV + v_base + lane;
+    float s_reg[K_PER];
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) {
+        s_reg[r] = __ldg(s_vh + r * DV);
+    }
+
+    __shared__ float s_q[DK];
+    __shared__ float s_k[DK];
+    __shared__ float s_qk_norm[4];
+    __shared__ float s_warp_red[8][V_SLICE];
+    __shared__ float s_delta[V_SLICE];
+
+    const float q_scale = 1.0f / sqrtf(float(DK));
+    const float* row = qkv + static_cast<size_t>(m) * ModelConfig::GDN_QKV_DIM;
+    float q_k = 0.0f, k_k = 0.0f;
+    if (tid < DK) {
+        q_k = row[kh * DK + tid];
+        k_k = row[ModelConfig::GDN_K_DIM + kh * DK + tid];
+        float qsq = q_k * q_k;
+        float ksq = k_k * k_k;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            qsq += __shfl_down_sync(0xFFFFFFFFu, qsq, off);
+            ksq += __shfl_down_sync(0xFFFFFFFFu, ksq, off);
+        }
+        if (lane == 0) {
+            s_warp_red[warp][0] = qsq;
+            s_warp_red[warp][1] = ksq;
+        }
+    }
+    if (x_f16 != nullptr) {
+        const size_t w_off = static_cast<size_t>(vh) * ModelConfig::HIDDEN_SIZE + tid * 8;
+        const uint4 wa_v = __ldg(reinterpret_cast<const uint4*>(w_a + w_off));
+        const uint4 wb_v = __ldg(reinterpret_cast<const uint4*>(w_b + w_off));
+        const uint4 xv   = __ldg(reinterpret_cast<const uint4*>(
+            x_f16 + static_cast<size_t>(m) * ModelConfig::HIDDEN_SIZE + tid * 8));
+#if defined(__HIP_PLATFORM_AMD__)
+        float a_acc = dot2_f16_acc(wa_v.x, xv.x,
+                      dot2_f16_acc(wa_v.y, xv.y,
+                      dot2_f16_acc(wa_v.z, xv.z,
+                      dot2_f16_acc(wa_v.w, xv.w, 0.0f))));
+        float b_acc = dot2_f16_acc(wb_v.x, xv.x,
+                      dot2_f16_acc(wb_v.y, xv.y,
+                      dot2_f16_acc(wb_v.z, xv.z,
+                      dot2_f16_acc(wb_v.w, xv.w, 0.0f))));
+#else
+        const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
+        const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
+        const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&xv.z));
+        const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&xv.w));
+        const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.x));
+        const float2 a1 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.y));
+        const float2 a2 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.z));
+        const float2 a3 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.w));
+        const float2 b0 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.x));
+        const float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.y));
+        const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.z));
+        const float2 b3 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.w));
+        float a_acc = x0.x*a0.x + x0.y*a0.y + x1.x*a1.x + x1.y*a1.y
+                    + x2.x*a2.x + x2.y*a2.y + x3.x*a3.x + x3.y*a3.y;
+        float b_acc = x0.x*b0.x + x0.y*b0.y + x1.x*b1.x + x1.y*b1.y
+                    + x2.x*b2.x + x2.y*b2.y + x3.x*b3.x + x3.y*b3.y;
+#endif
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a_acc += __shfl_down_sync(0xFFFFFFFFu, a_acc, off);
+            b_acc += __shfl_down_sync(0xFFFFFFFFu, b_acc, off);
+        }
+        if (lane == 0) {
+            s_warp_red[warp][2] = a_acc;
+            s_warp_red[warp][3] = b_acc;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float qt = s_warp_red[0][0] + s_warp_red[1][0] + s_warp_red[2][0] + s_warp_red[3][0];
+        float kt = s_warp_red[0][1] + s_warp_red[1][1] + s_warp_red[2][1] + s_warp_red[3][1];
+        s_qk_norm[0] = rsqrtf(qt + 1e-6f) * q_scale;
+        s_qk_norm[1] = rsqrtf(kt + 1e-6f);
+        if (x_f16 != nullptr) {
+            float ta = (s_warp_red[0][2] + s_warp_red[1][2]) + (s_warp_red[2][2] + s_warp_red[3][2])
+                     + (s_warp_red[4][2] + s_warp_red[5][2]) + (s_warp_red[6][2] + s_warp_red[7][2]);
+            float tb = (s_warp_red[0][3] + s_warp_red[1][3]) + (s_warp_red[2][3] + s_warp_red[3][3])
+                     + (s_warp_red[4][3] + s_warp_red[5][3]) + (s_warp_red[6][3] + s_warp_red[7][3]);
+            float av = ta + dt_bias[vh];
+            float sp = (av > 20.0f) ? av : log1pf(__expf(av));
+            s_qk_norm[2] = -__expf(a_log[vh]) * sp;
+            s_qk_norm[3] = 1.0f / (1.0f + __expf(-tb));
+        }
+    }
+    __syncthreads();
+
+    const float g_val = (x_f16 != nullptr) ? s_qk_norm[2] : g_buf[m * 32 + vh];
+    const float g_exp = __expf(g_val);
+    const float beta  = (x_f16 != nullptr) ? s_qk_norm[3] : beta_buf[m * 32 + vh];
+
+    if (tid < DK) {
+        s_q[tid] = q_k * s_qk_norm[0];
+        s_k[tid] = k_k * s_qk_norm[1];
+    }
+    __syncthreads();
+
+    float kv_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) {
+        s_reg[r] *= g_exp;
+        kv_part = fmaf(s_reg[r], s_k[k_base + r], kv_part);
+    }
+    s_warp_red[warp][lane] = kv_part;
+    __syncthreads();
+
+    if (tid < V_SLICE) {
+        float kv_mem = (s_warp_red[0][tid] + s_warp_red[1][tid]) + (s_warp_red[2][tid] + s_warp_red[3][tid])
+                     + (s_warp_red[4][tid] + s_warp_red[5][tid]) + (s_warp_red[6][tid] + s_warp_red[7][tid]);
+        float v_val  = row[2 * ModelConfig::GDN_K_DIM + vh * DV + v_base + tid];
+        s_delta[tid] = (v_val - kv_mem) * beta;
+    }
+    __syncthreads();
+
+    const float dv = s_delta[lane];
+    float out_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) {
+        s_reg[r] = fmaf(s_k[k_base + r], dv, s_reg[r]);
+        out_part = fmaf(s_reg[r], s_q[k_base + r], out_part);
+    }
+    s_warp_red[warp][lane] = out_part;
+    __syncthreads();
+
+    if (tid < V_SLICE) {
+        float out_v = (s_warp_red[0][tid] + s_warp_red[1][tid]) + (s_warp_red[2][tid] + s_warp_red[3][tid])
+                    + (s_warp_red[4][tid] + s_warp_red[5][tid]) + (s_warp_red[6][tid] + s_warp_red[7][tid]);
+        core_out[(static_cast<size_t>(m) * 32 + vh) * DV + v_base + tid] = out_v;
+    }
+
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) {
+        s_vh[r * DV] = s_reg[r];
     }
 }
 
@@ -1678,7 +1899,9 @@ void launch_gdn_forward(
     bool reset_per_64,
     uint32_t span_reset_mask,
     const half* s_anchor_layer_f16,
-    const int32_t* d_branch_b_idx
+    const int32_t* d_branch_b_idx,
+    float* const* batch_gdn_state_ptrs,
+    half* const*  batch_gdn_conv_ptrs
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
     auto* qkv_raw_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
@@ -1707,10 +1930,11 @@ void launch_gdn_forward(
         HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
     }
 
-    const half* conv_in  = state.gdn_conv[state.committed] + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS;
-    half*       conv_out = state.gdn_conv[speculative_verify ? state.working : state.committed]
-                         + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS;
-    const bool fuse_m1_conv = (M == 1 && !speculative_verify);
+    const bool is_batch_mode = (batch_gdn_state_ptrs != nullptr && batch_gdn_conv_ptrs != nullptr);
+    const half* conv_in  = is_batch_mode ? nullptr : (state.gdn_conv[state.committed] + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS);
+    half*       conv_out = is_batch_mode ? nullptr : (state.gdn_conv[speculative_verify ? state.working : state.committed]
+                         + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS);
+    const bool fuse_m1_conv = (M == 1 && !speculative_verify && !is_batch_mode);
 
     // 1. Fused EXL3 6-bpw projections: in_proj_qkv (2048->8192) + in_proj_z (2048->4096) in 3 launches
     //    When M==1 and !speculative_verify, fuses causal conv1d + SiLU into reduce epilogue (-30 launches!)
@@ -1800,7 +2024,10 @@ void launch_gdn_forward(
 
     // 3. Causal Conv1d + SiLU (skipped when fused into qkv+z reduce epilogue!)
     if (!fuse_m1_conv) {
-        if (M > GDN_MAX_DEC_M) {
+        if (is_batch_mode) {
+            gdn_causal_conv1d_silu_batch_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 128, M), 128, 0, stream>>>(
+                qkv_raw_f16, gdn.conv1d, batch_gdn_conv_ptrs, gdn_ord, qkv_conv_f32, M);
+        } else if (M > GDN_MAX_DEC_M) {
             gdn_causal_conv1d_silu_prefill_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 256, M), 256, 0, stream>>>(
                 qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, reset_per_64, (photon_gate != nullptr), span_reset_mask);
             if (!reset_per_64) {
@@ -1814,9 +2041,9 @@ void launch_gdn_forward(
     }
 
     // 4. Warp-resident register sweep over GDN FP32 state
-    const float* s_in  = state.gdn_state[state.committed] + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
-    float*       s_out = state.gdn_state[speculative_verify ? state.working : state.committed]
-                       + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
+    const float* s_in  = is_batch_mode ? nullptr : (state.gdn_state[state.committed] + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS);
+    float*       s_out = is_batch_mode ? nullptr : (state.gdn_state[speculative_verify ? state.working : state.committed]
+                       + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS);
 
     float* rep_k = nullptr;
     float* rep_v = nullptr;
@@ -1839,7 +2066,16 @@ void launch_gdn_forward(
             qkv_conv_f32, photon_gate->v_scale, M);
     }
 
-    if (M >= 32 && !speculative_verify) {
+    if (is_batch_mode) {
+        dim3 grid_sweep_b(ModelConfig::GDN_NUM_V_HEADS, ModelConfig::GDN_V_HEAD_DIM / 32, M);
+        gdn_register_sweep_batch_kernel<<<grid_sweep_b, 256, 0, stream>>>(
+            qkv_conv_f32, g_f32, beta_f32, batch_gdn_state_ptrs, gdn_ord, core_f32, M,
+            fuse_ab_in_sweep ? x_f16 : nullptr,
+            fuse_ab_in_sweep ? gdn.in_proj_a : nullptr,
+            fuse_ab_in_sweep ? gdn.in_proj_b : nullptr,
+            fuse_ab_in_sweep ? gdn.a_log : nullptr,
+            fuse_ab_in_sweep ? gdn.dt_bias : nullptr);
+    } else if (M >= 32 && !speculative_verify) {
         launch_gdn_wy_prefill(
             qkv_conv_f32, g_f32, beta_f32, s_in, s_out, core_f32,
             lin_scratch, cublas, M, stream, reset_per_64, span_reset_mask, s_anchor_layer_f16);

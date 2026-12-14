@@ -323,6 +323,47 @@ void ple_dilated_conv_add_kernel(
     }
 }
 
+// Continuous-batching 1-token-per-request PLE dilated conv1d (k=4, dil=3, state_len=9) + SiLU + add!
+// Grid: (8192 / 256, B), 256 threads/CTA. Each item m in [0..B-1] updates its own slot's ple_conv in-place.
+__global__ __launch_bounds__(256)
+void ple_dilated_conv_add_batch_kernel(
+    const half* __restrict__ normed_conv,        // [B, 8192]
+    const float* __restrict__ gated_f32,         // [B, 8192]
+    const half* __restrict__ conv_w,             // [8192, 4]
+    half* const* __restrict__ conv_state_ptrs,   // [B] each -> [8192, 9]
+    float* __restrict__ streams_f32,             // [B, 8192] updated in-place!
+    int B
+) {
+    constexpr int C = ModelConfig::HC_FLAT_DIM;        // 8192
+    constexpr int S = ModelConfig::PLE_CONV_STATE_LEN; // 9
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (c >= C || m >= B) return;
+
+    const float w0 = __half2float(conv_w[c * 4 + 0]);
+    const float w1 = __half2float(conv_w[c * 4 + 1]);
+    const float w2 = __half2float(conv_w[c * 4 + 2]);
+    const float w3 = __half2float(conv_w[c * 4 + 3]);
+
+    half* st = conv_state_ptrs[m] + c * S;
+    half h[S];
+    #pragma unroll
+    for (int i = 0; i < S; ++i) h[i] = st[i];
+
+    const size_t off = static_cast<size_t>(m) * C + c;
+    const half xh = normed_conv[off];
+    const float y = w0 * __half2float(h[0])
+                  + w1 * __half2float(h[3])
+                  + w2 * __half2float(h[6])
+                  + w3 * __half2float(xh);
+    const float silu_y = y / (1.0f + __expf(-y));
+    streams_f32[off] += gated_f32[off] + silu_y;
+
+    #pragma unroll
+    for (int i = 0; i < S - 1; ++i) st[i] = h[i + 1];
+    st[S - 1] = xh;
+}
+
 // 100%-Parallel 2D Dilated Conv1d + SiLU + Add for Prefill (M > 8 -> 28x faster than sequential loop!)
 // When reset_per_64 == true, isolates every 64-token span with zero state (for Batched PHOTON Stage 3b!).
 __global__ __launch_bounds__(256)
@@ -465,7 +506,8 @@ void launch_ple_engram_forward(
     cudaStream_t stream,
     bool reset_per_64,
     uint32_t span_reset_mask,
-    const int32_t* d_branch_b_idx
+    const int32_t* d_branch_b_idx,
+    half* const* batch_ple_conv_ptrs
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
     auto* unique_f16  = sb.alloc_typed<half>(static_cast<size_t>(num_unique) * ModelConfig::PLE_HEAD_DIM);
@@ -572,18 +614,23 @@ void launch_ple_engram_forward(
     }
 
     // 4. Dilated conv1d (k=4, dil=3, state_len=9) + SiLU + add into streams in-place
-    const half* conv_in = state.ple_conv[state.committed];
-    half* conv_out = speculative_verify ? state.ple_conv[state.working] : state.ple_conv[state.committed];
-    if (M > DualSlotRecurrentState::MAX_VERIFY_TOK) {
-        ple_dilated_conv_add_prefill_kernel<<<dim3(ModelConfig::HC_FLAT_DIM / 256, M), 256, 0, stream>>>(
-            normed_conv, gated_f32, ple.conv1d, conv_in, streams_f32, M, reset_per_64, span_reset_mask);
-        if (!reset_per_64) {
-            ple_conv_update_tail_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
-                normed_conv, conv_in, conv_out, M);
-        }
+    if (batch_ple_conv_ptrs != nullptr) {
+        ple_dilated_conv_add_batch_kernel<<<dim3(ModelConfig::HC_FLAT_DIM / 256, M), 256, 0, stream>>>(
+            normed_conv, gated_f32, ple.conv1d, batch_ple_conv_ptrs, streams_f32, M);
     } else {
-        ple_dilated_conv_add_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
-            normed_conv, gated_f32, ple.conv1d, conv_in, conv_out, streams_f32, M, d_branch_b_idx);
+        const half* conv_in = state.ple_conv[state.committed];
+        half* conv_out = speculative_verify ? state.ple_conv[state.working] : state.ple_conv[state.committed];
+        if (M > DualSlotRecurrentState::MAX_VERIFY_TOK) {
+            ple_dilated_conv_add_prefill_kernel<<<dim3(ModelConfig::HC_FLAT_DIM / 256, M), 256, 0, stream>>>(
+                normed_conv, gated_f32, ple.conv1d, conv_in, streams_f32, M, reset_per_64, span_reset_mask);
+            if (!reset_per_64) {
+                ple_conv_update_tail_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
+                    normed_conv, conv_in, conv_out, M);
+            }
+        } else {
+            ple_dilated_conv_add_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
+                normed_conv, gated_f32, ple.conv1d, conv_in, conv_out, streams_f32, M, d_branch_b_idx);
+        }
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());
