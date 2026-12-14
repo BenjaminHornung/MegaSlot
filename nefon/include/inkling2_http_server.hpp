@@ -34,6 +34,7 @@ struct Inkling2GenResult {
     double decode_ms = 0.0;
     int spec_steps = 0;
     int spec_accepted_total = 0;
+    int batch_steps = 0;
     bool aborted = false;
 };
 
@@ -48,6 +49,7 @@ public:
                        bool is_igpu = false,
                        std::string session_file = {},
                        bool use_photon = false);
+    ~Inkling2HttpServer();
 
     void run();
     void stop();
@@ -134,6 +136,9 @@ private:
     int32_t tok_end_msg_ = -1;
     int32_t tok_model_ = -1;
     std::vector<int32_t> forced_close_think_;
+    struct BatchScheduler;
+    std::unique_ptr<BatchScheduler> scheduler_;
+    std::atomic<int> exclusive_waiters_{0};
 };
 
 } // namespace inkling2
