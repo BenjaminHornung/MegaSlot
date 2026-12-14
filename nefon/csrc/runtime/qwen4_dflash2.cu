@@ -141,7 +141,8 @@ __device__ __forceinline__ float q8_dot32_bf16(
     return acc * sc;
 }
 
-// 3b. Vectorized Wave32 Q8_0 GEMM (1 <= M <= 8, K % 32 == 0)
+// 3b. Vectorized Wave32 Q8_0 GEMM (1 <= M <= 8, K % 32 == 0):
+//     Hoists int8->float weight dequantization ONCE per 32-weight block across all M tokens (8x fewer converts!)
 template <int TILE_M>
 __global__ void __launch_bounds__(128) k_q4df2_gemm_q8(
     const __nv_bfloat16* __restrict__ A,
@@ -169,12 +170,29 @@ __global__ void __launch_bounds__(128) k_q4df2_gemm_q8(
         const uint4 w0 = w16[blk * 2 + 0];
         const uint4 w1 = w16[blk * 2 + 1];
         const float sc = bf16_to_f32(sc_row[blk]);
+        const int8_t* wb0 = reinterpret_cast<const int8_t*>(&w0);
+        const int8_t* wb1 = reinterpret_cast<const int8_t*>(&w1);
+        float wf[32];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            wf[i]      = float(wb0[i]) * sc;
+            wf[i + 16] = float(wb1[i]) * sc;
+        }
 #pragma unroll
         for (int m = 0; m < TILE_M; ++m) {
             if (m < cnt) {
-                const uint4* x8 = reinterpret_cast<const uint4*>(A + (size_t)(m0 + m) * K);
-                acc[m] += q8_dot32_bf16(
-                    w0, w1, sc, x8[blk * 4 + 0], x8[blk * 4 + 1], x8[blk * 4 + 2], x8[blk * 4 + 3]);
+                const uint4* x8 = reinterpret_cast<const uint4*>(A + (size_t)(m0 + m) * K) + blk * 4;
+                float d = 0.0f;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint4 xv = x8[g];
+                    const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        d = fmaf(wf[g * 8 + i], bf16_to_f32(xb[i]), d);
+                    }
+                }
+                acc[m] += d;
             }
         }
     }
@@ -233,7 +251,7 @@ __global__ void __launch_bounds__(128) k_q4df2_gemm_bf16(
     }
 }
 
-// 3. Vectorized Wave32 Q4 GEMM (1 <= M <= 8, K % 32 == 0): reads each weight block ONCE for all M rows!
+// 3. Vectorized Wave32 Q4 GEMM (1 <= M <= 8, K % 32 == 0): hoists nibble unpack across all M rows!
 template <int TILE_M>
 __global__ void __launch_bounds__(128) k_q4df2_gemm_q4(
     const __nv_bfloat16* __restrict__ A,
@@ -260,12 +278,33 @@ __global__ void __launch_bounds__(128) k_q4df2_gemm_q4(
     for (int blk = lane; blk < K32; blk += 32) {
         const uint4 wv = w32[blk];
         const float sc = bf16_to_f32(sc_row[blk]);
+        const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+        float wf[32];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t w = words[p];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t byte = (w >> (j * 8)) & 0xFFu;
+                wf[p * 8 + j * 2 + 0] = float(int(byte & 0x0Fu) - 8) * sc;
+                wf[p * 8 + j * 2 + 1] = float(int(byte >> 4) - 8) * sc;
+            }
+        }
 #pragma unroll
         for (int m = 0; m < TILE_M; ++m) {
             if (m < cnt) {
-                const uint4* x8 = reinterpret_cast<const uint4*>(A + (size_t)(m0 + m) * K);
-                acc[m] += q4_dot32_bf16(
-                    wv, sc, x8[blk * 4 + 0], x8[blk * 4 + 1], x8[blk * 4 + 2], x8[blk * 4 + 3]);
+                const uint4* x8 = reinterpret_cast<const uint4*>(A + (size_t)(m0 + m) * K) + blk * 4;
+                float d = 0.0f;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint4 xv = x8[g];
+                    const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        d = fmaf(wf[g * 8 + i], bf16_to_f32(xb[i]), d);
+                    }
+                }
+                acc[m] += d;
             }
         }
     }
@@ -723,7 +762,7 @@ __global__ void __launch_bounds__(256) k_q4df2_topk16_stage1(
     }
 }
 
-// Stage 2: Grid (7), Block 1 -> merges 64 * 16 = 1024 candidates into final top-16 per slot
+// Stage 2: Grid (draft_k), Block 32 -> warp-parallel merge of 64 * 16 = 1024 candidates into final top-16
 __global__ void __launch_bounds__(32) k_q4df2_topk16_stage2(
     const int32_t* __restrict__ blk_ids,
     const float* __restrict__ blk_vals,
@@ -731,37 +770,52 @@ __global__ void __launch_bounds__(32) k_q4df2_topk16_stage2(
     float* __restrict__ out_vals,
     int num_blk)
 {
-    if (threadIdx.x != 0) return;
-    const int slot = blockIdx.x;
+    const int slot  = blockIdx.x;
+    const int lane  = threadIdx.x; // 0..31
     const int total = num_blk * 16;
     const int32_t* bi = blk_ids  + (size_t)slot * total;
     const float*   bv = blk_vals + (size_t)slot * total;
     int32_t* oi = out_ids  + (size_t)slot * 16;
     float*   ov = out_vals + (size_t)slot * 16;
 
-    // Maintain min-heap / sorted top-16 in registers
-    float top_v[16];
-    int32_t top_i[16];
+    // Each lane keeps its own sorted top-16 across its strided 32 candidates (total/32 = 32 iters/lane)
+    float   lv[16];
+    int32_t li[16];
 #pragma unroll
-    for (int k = 0; k < 16; ++k) { top_v[k] = -FLT_MAX; top_i[k] = 0; }
-
-    for (int j = 0; j < total; ++j) {
+    for (int k = 0; k < 16; ++k) { lv[k] = -FLT_MAX; li[k] = 0; }
+    for (int j = lane; j < total; j += 32) {
         const float v = bv[j];
-        if (v <= top_v[15]) continue;
-        int32_t id = bi[j];
+        if (v <= lv[15]) continue;
+        const int32_t id = bi[j];
         int pos = 15;
-        while (pos > 0 && v > top_v[pos - 1]) {
-            top_v[pos] = top_v[pos - 1];
-            top_i[pos] = top_i[pos - 1];
+        while (pos > 0 && v > lv[pos - 1]) {
+            lv[pos] = lv[pos - 1];
+            li[pos] = li[pos - 1];
             --pos;
         }
-        top_v[pos] = v;
-        top_i[pos] = id;
+        lv[pos] = v;
+        li[pos] = id;
     }
+
+    // Pop 16 global maxima across the 32 lanes via warp shuffle
+    int head = 0;
 #pragma unroll
     for (int k = 0; k < 16; ++k) {
-        oi[k] = top_i[k];
-        ov[k] = top_v[k];
+        float   mv = (head < 16) ? lv[head] : -FLT_MAX;
+        int32_t mi = (head < 16) ? li[head] : 0;
+        int     ml = lane;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov2 = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            const int32_t oi2 = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            const int     ol2 = __shfl_xor_sync(0xFFFFFFFFu, ml, off);
+            if (ov2 > mv || (ov2 == mv && ol2 < ml)) { mv = ov2; mi = oi2; ml = ol2; }
+        }
+        if (lane == 0) {
+            oi[k] = mi;
+            ov[k] = mv;
+        }
+        if (lane == ml) ++head;
     }
 }
 
@@ -776,7 +830,7 @@ void Qwen4DFlash2::release() {
         (void)cudaGraphExecDestroy(graph_blk8_exec_);
         graph_blk8_exec_ = nullptr;
     }
-    for (int m = 0; m < 6; ++m) {
+    for (int m = 0; m < 9; ++m) {
         if (graph_ingest_exec_[m]) {
             (void)cudaGraphExecDestroy(graph_ingest_exec_[m]);
             graph_ingest_exec_[m] = nullptr;
@@ -1099,8 +1153,8 @@ void Qwen4DFlash2::ingest_taps(
         }
     };
 
-    // Fast HIP/CUDA graph path for decode commit ingest (M in 1..5, tap_offset == 0): 22 kernels -> 1 launch!
-    if (tap_offset == 0 && M >= 1 && M <= 5) {
+    // Fast HIP/CUDA graph path for decode commit ingest (M in 1..8, tap_offset == 0): 22 kernels -> 1 launch!
+    if (tap_offset == 0 && M >= 1 && M <= 8) {
         h_stage_->ingest_pos = start_pos;
         int32_t* d_ingest_pos = d_block_meta_ + 3;
         HF_CUDA_CHECK(cudaMemcpyAsync(d_ingest_pos, &h_stage_->ingest_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1238,7 +1292,7 @@ void Qwen4DFlash2::forward_block8_hidden(
         (void)cudaGraphExecDestroy(graph_blk8_exec_);
         graph_blk8_exec_ = nullptr;
     }
-    for (int m = 0; m < 6; ++m) {
+    for (int m = 0; m < 9; ++m) {
         if (graph_ingest_exec_[m]) {
             (void)cudaGraphExecDestroy(graph_ingest_exec_[m]);
             graph_ingest_exec_[m] = nullptr;
@@ -1303,8 +1357,18 @@ int Qwen4DFlash2::select_candidates(
     };
 
     static const float min_conf = []() {
-        const char* s = std::getenv("HF_DFLASH2_MIN_CONF");
-        return s ? float(std::atof(s)) : 0.25f;
+        if (const char* s = std::getenv("HF_DFLASH2_MIN_CONF")) {
+            return float(std::atof(s));
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.integrated == 0 && prop.multiProcessorCount >= 32) {
+            return 0.08f; // Discrete RDNA3/4 verify cost is nearly flat for M=3..8 (~0.25 ms/extra tok)
+        }
+#endif
+        return 0.25f;
     }();
 
     int64_t prev_tok = anchor_token;
@@ -1313,6 +1377,7 @@ int Qwen4DFlash2::select_candidates(
     last_slot0_alt_tok_ = -1;
     last_slot0_p1_ = 1.0f;
     last_slot0_p2_ = 0.0f;
+    for (int e = 0; e < MAX_DRAFT; ++e) last_slot_confs_[e] = 0.0f;
     for (int e = 0; e < draft_k; ++e) {
         float pred_mul[SEL_RANK];
         const bool valid_prev = (h_pred_codebook_ && prev_tok >= 0 && prev_tok < codebook_vocab_);
@@ -1426,6 +1491,7 @@ int Qwen4DFlash2::select_candidates(
         }
         prev_tok = int64_t(h_cids[e][chosen]);
         h_draft_out[e] = prev_tok;
+        last_slot_confs_[e] = p_chosen;
         actual_k = e + 1;
         cum_conf *= p_chosen;
         if (min_conf > 0.0f && cum_conf < min_conf) {

@@ -140,10 +140,11 @@ public:
     const int32_t* draft_cand_ids()   const { return d_cand_ids_; }
     const float*   draft_cand_probs() const { return d_cand_vals_; }
 
-    // Slot-0 candidate stats from last select_candidates() for 2-branch tree verification:
-    int64_t last_slot0_alt_tok() const { return last_slot0_alt_tok_; }
-    float   last_slot0_p1()      const { return last_slot0_p1_; }
-    float   last_slot0_p2()      const { return last_slot0_p2_; }
+    // Slot-0 candidate stats and per-slot confidences from last select_candidates():
+    int64_t      last_slot0_alt_tok() const { return last_slot0_alt_tok_; }
+    float        last_slot0_p1()      const { return last_slot0_p1_; }
+    float        last_slot0_p2()      const { return last_slot0_p2_; }
+    const float* last_slot_confs()    const { return last_slot_confs_; }
 
 private:
     enum class WeightPrec { Q4 = 0, Q8 = 1, BF16 = 2 };
@@ -194,6 +195,7 @@ private:
     int64_t last_slot0_alt_tok_ = -1;
     float   last_slot0_p1_ = 1.0f;
     float   last_slot0_p2_ = 0.0f;
+    float   last_slot_confs_[MAX_DRAFT] = {};
     int mask_token_id_ = MASK_TOKEN_ID;
     int tap_layers_[NUM_TAPS] = {19, 23, 27, 31, 35};
     float rope_theta_ = 10000000.0f;
@@ -245,8 +247,8 @@ private:
     const __nv_bfloat16* graph_embed_ = nullptr;
     half*           graph_out_fp16_   = nullptr;
 
-    // Cached HIP/CUDA graphs for ingest_taps(M=1..5, tap_offset=0): 22 kernels -> 1 launch
-    cudaGraphExec_t graph_ingest_exec_[6] = {};
+    // Cached HIP/CUDA graphs for ingest_taps(M=1..8, tap_offset=0): 22 kernels -> 1 launch
+    cudaGraphExec_t graph_ingest_exec_[9] = {};
 };
 
 } // namespace hf

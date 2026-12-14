@@ -1281,13 +1281,11 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         }
         if (dflash2_.loaded()) {
             const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 8));
-            const int max_pre = std::min(ver_m, 5);
             for (int s = 0; s < 2; ++s) {
                 for (int sp = 0; sp < 2; ++sp) {
-                    for (int m = 2; m <= max_pre; ++m) {
+                    for (int m = 2; m <= ver_m; ++m) {
                         capture_verify_graph(s, m, sp);
                     }
-                    if (ver_m > max_pre) capture_verify_graph(s, ver_m, sp);
                 }
             }
         }
@@ -5049,6 +5047,55 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
         // Trade tail slot if nd == draft_k so total verify M never exceeds draft_k + 1!
         nd_a = std::min(nd, draft_k - 1);
         branch_b_idx = nd_a + 1;
+    }
+
+    // Confidence-gated fast-skip to M=1: if expected accepted yield is too low to beat M=1,
+    // skip multi-token verify and execute a 100%-lossless M=1 target step directly!
+    static const float min_verify_yield = []() {
+        if (const char* s = std::getenv("HF_DFLASH2_MIN_YIELD")) {
+            return float(std::atof(s));
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        return 1.32f;
+#else
+        return 0.0f;
+#endif
+    }();
+    if (min_verify_yield > 0.0f) {
+        const float* confs = dflash2_.last_slot_confs();
+        float cum_p = 1.0f;
+        float exp_tok = 1.0f;
+        for (int i = 0; i < nd_a; ++i) {
+            cum_p *= std::max(0.0f, std::min(1.0f, confs[i]));
+            exp_tok += cum_p;
+        }
+        if (branch_b_idx > 0) exp_tok += p2;
+        if (exp_tok < min_verify_yield) {
+            forward_tokens(&pending_token, 1, /*compute_logits=*/true);
+            int64_t tok = sample_token_gpu(params, step_counter);
+            SpeculativeAcceptResult res{};
+            res.num_accepted_drafts = 0;
+            res.num_emitted = 1;
+            res.emitted_tokens[0] = tok;
+            if (tv1) {
+                HF_CUDA_CHECK(cudaEventRecord(tv1, stream_compute_));
+                HF_CUDA_CHECK(cudaEventSynchronize(tv1));
+                float dms = 0.0f, vms = 0.0f;
+                HF_CUDA_CHECK(cudaEventElapsedTime(&dms, td0, td1));
+                HF_CUDA_CHECK(cudaEventElapsedTime(&vms, td1, tv1));
+                if (out_draft_ms)  *out_draft_ms  = dms;
+                if (out_verify_ms) *out_verify_ms = vms;
+                if (log_df2) {
+                    std::fprintf(stderr, "[PROF-DFLASH2 k=%d past=%d] draft=%.2fms skip->m1=%.2fms exp=%.2f\n",
+                                 nd, kv_.seq_len, dms, vms, exp_tok);
+                    ++diag_prof_df2_cnt;
+                }
+                HF_CUDA_CHECK(cudaEventDestroy(td0));
+                HF_CUDA_CHECK(cudaEventDestroy(td1));
+                HF_CUDA_CHECK(cudaEventDestroy(tv1));
+            }
+            return res;
+        }
     }
 
     const int M = (branch_b_idx > 0) ? (nd_a + 2) : (nd_a + 1);
