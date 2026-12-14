@@ -15,8 +15,13 @@ namespace inkling2 {
 // and drafts 7 tokens in parallel.
 class DSparkDrafter {
 public:
+    struct StochasticOut {
+        int32_t cand_ids[7][256];
+        float   cand_probs[7][256];
+    };
+
     DSparkDrafter() = default;
-    ~DSparkDrafter() = default;
+    ~DSparkDrafter();
 
     DSparkDrafter(const DSparkDrafter&) = delete;
     DSparkDrafter& operator=(const DSparkDrafter&) = delete;
@@ -32,8 +37,11 @@ public:
 
     // Draft 7 continuation tokens starting after `anchor_tok` at position `anchor_pos`.
     // Writes 7 token IDs to `out_draft[0..6]`, optional Top-256 softmax confidence to `out_conf[0..6]`,
-    // and returns 7.
-    int draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7], float out_conf[7] = nullptr);
+    // and when `temperature > 0` and `stoch_out != nullptr`, samples stochastically from Top-256
+    // softmax(logits / temperature) and returns exact `(cand_ids, cand_probs)` for lossless Leviathan verification.
+    int draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7],
+                     float out_conf[7] = nullptr, float temperature = 0.0f,
+                     uint32_t rng_seed = 0, StochasticOut* stoch_out = nullptr);
 
     bool is_ready() const { return ready_; }
 
@@ -83,7 +91,8 @@ private:
     int vocab_unpadded_ = 200058;
     int max_chunk_ = 256;
 
-    Q4Matrix d_u_q4_{}; // Optional GPU-quantized Q4_0 shadow of target unembed_exl3 for fast scoring
+    Q4Matrix d_u_q4_{};   // Optional GPU-quantized Q4_0 shadow of target unembed_exl3 (~259 MiB)
+    Int8Matrix d_u_i8_{}; // Optional GPU-quantized INT8 shadow of target unembed_exl3 (~440 MiB)
 
     float* d_fuse_w_           = nullptr; // [4, 4]
     float* d_mask_embd_        = nullptr; // [H]
@@ -127,8 +136,13 @@ private:
     __nv_bfloat16* d_rnn_lat_  = nullptr; // [256]
     float* d_corr_             = nullptr; // [H]
     float* d_cand_scores_      = nullptr; // [K_CAND]
+    float* d_cand_probs_       = nullptr; // [7, K_CAND] exact Top-256 q_probs for stochastic Leviathan verify
     int32_t* d_draft_out_      = nullptr; // [7]
     float* d_draft_conf_       = nullptr; // [7]
+    int32_t* d_draft_meta_     = nullptr; // [6]: {anchor_tok, anchor_pos, ctx_min_pos, fidx, inv_temp_bits, rng_seed}
+
+    cudaGraph_t graph_draft_          = nullptr;
+    cudaGraphExec_t graph_draft_exec_ = nullptr;
 };
 
 } // namespace inkling2

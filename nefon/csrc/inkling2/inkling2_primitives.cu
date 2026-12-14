@@ -1976,6 +1976,72 @@ __global__ void __launch_bounds__(128) gemm_q4_qkv_small_m_wmma_bf16_kernel(
     }
 }
 
+// Native RDNA3 BF16 WMMA 16x16x16 small-M per-row INT8 GEMM (3 <= M <= 16, K % 16 == 0).
+// Every int8 value [-127..+127] is exact in BF16, and row_scale is applied once at epilogue.
+template <typename OutT>
+__global__ void __launch_bounds__(128) gemm_small_m_int8_wmma_bf16_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const int8_t* __restrict__ W_i8,
+    const float* __restrict__ row_scale,
+    OutT* __restrict__ C,
+    int M, int N, int K)
+{
+    __shared__ float s_red[3][16][16];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int n0   = blockIdx.x * 16;
+    const int r_in = n0 + l16;
+    const bool r_valid = (r_in < N);
+    const bool m_valid = (l16 < M);
+
+    const uint4* w16 = r_valid ? reinterpret_cast<const uint4*>(W_i8 + (size_t)r_in * K) : nullptr;
+    const __nv_bfloat16* a_row = m_valid ? (A + (size_t)l16 * K) : nullptr;
+    const int K16 = K >> 4;
+
+    const fa_bf16x16_t zero_frag = {};
+    fa_f32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int blk = warp; blk < K16; blk += 4) {
+        fa_bf16x16_t wa = zero_frag;
+        if (r_valid) {
+            const uint4 wv = w16[blk];
+            const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                wa[j] = static_cast<int16_t>(__float_as_uint(float(wb[j])) >> 16);
+            }
+        }
+        const fa_bf16x16_t wb_frag = m_valid ? fa_ld_bf16x16(a_row + blk * 16) : zero_frag;
+        acc = fa_wmma_16x16x16(wa, wb_frag, acc);
+    }
+
+    if (warp > 0 && m_valid) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s_red[warp - 1][l16][2 * i + hi] = acc[i];
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && m_valid) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r_loc = 2 * i + hi;
+            const int row = n0 + r_loc;
+            if (row < N) {
+                const float v = (acc[i] + s_red[0][l16][r_loc] + s_red[1][l16][r_loc] + s_red[2][l16][r_loc]) * row_scale[row];
+                if constexpr (std::is_same_v<OutT, float>) {
+                    C[(size_t)l16 * N + row] = v;
+                } else {
+                    C[(size_t)l16 * N + row] = f32_to_bf16(v);
+                }
+            }
+        }
+    }
+}
+
 // Native RDNA3 BF16 WMMA 16x16x16 small-M BF16 GEMM (3 <= M <= 16, K % 16 == 0).
 template <typename OutT, int NW = 4>
 __global__ void __launch_bounds__(NW * 32) gemm_small_m_bf16_wmma_kernel(
@@ -4216,6 +4282,13 @@ void launch_gemv_int8_to_bf16(
     if (M == 1) {
         gemv_int8_m1_vec16_kernel<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W_i8, row_scale, C, N, K);
     } else {
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+        if (M >= 3 && M <= 16 && (K & 15) == 0) {
+            gemm_small_m_int8_wmma_bf16_kernel<__nv_bfloat16><<<(N + 15) / 16, 128, 0, stream>>>(
+                A, W_i8, row_scale, C, M, N, K);
+            return;
+        }
+#endif
         gemm_small_m_int8_vec16_kernel<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W_i8, row_scale, C, M, N, K);
     }
 }
@@ -4232,6 +4305,13 @@ void launch_gemv_int8_to_f32(
     if (M == 1) {
         gemv_int8_m1_vec16_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W_i8, row_scale, C, N, K);
     } else {
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+        if (M >= 3 && M <= 16 && (K & 15) == 0) {
+            gemm_small_m_int8_wmma_bf16_kernel<float><<<(N + 15) / 16, 128, 0, stream>>>(
+                A, W_i8, row_scale, C, M, N, K);
+            return;
+        }
+#endif
         gemm_small_m_int8_vec16_kernel<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W_i8, row_scale, C, M, N, K);
     }
 }

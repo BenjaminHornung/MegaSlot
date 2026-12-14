@@ -905,7 +905,10 @@ bool Inkling2HttpServer::verify_draft_token_stochastic(
     float top_p,
     int top_k,
     uint64_t& rng_state,
-    int32_t& resample_tok) const
+    int32_t& resample_tok,
+    const int32_t* q_ids,
+    const float* q_probs,
+    int q_count) const
 {
     const int K = (top_k > 0 && top_k < V) ? top_k : std::min(V, 64);
     std::vector<int32_t> idx(V);
@@ -943,6 +946,64 @@ bool Inkling2HttpServer::verify_draft_token_stochastic(
     }
     const float inv_cut = (total_cut > 0.0f) ? (1.0f / total_cut) : 0.0f;
     const float p_draft = (draft_pos >= 0) ? (probs[draft_pos] * inv_cut) : 0.0f;
+
+    if (q_ids != nullptr && q_probs != nullptr && q_count > 0) {
+        // Exact lossless Leviathan speculative rejection sampling with drafter PDF q:
+        // accept with probability min(1, p(d) / q(d)); on reject sample from norm(max(0, p - q)).
+        float q_draft = 0.0f;
+        for (int j = 0; j < q_count; ++j) {
+            if (q_ids[j] == draft_tok) {
+                q_draft = q_probs[j];
+                break;
+            }
+        }
+        const float acc_prob = (q_draft > 1e-12f) ? std::min(1.0f, p_draft / q_draft) : 0.0f;
+        const float u = float(xorshift64(rng_state) & 0xFFFFFFu) / float(0x1000000u);
+        if (u < acc_prob) {
+            return true;
+        }
+        std::vector<float> res(cut, 0.0f);
+        float res_sum = 0.0f;
+        for (int i = 0; i < cut; ++i) {
+            const float p_i = probs[i] * inv_cut;
+            float q_i = 0.0f;
+            const int32_t tok_i = idx[i];
+            for (int j = 0; j < q_count; ++j) {
+                if (q_ids[j] == tok_i) { q_i = q_probs[j]; break; }
+            }
+            const float diff = p_i - q_i;
+            if (diff > 0.0f) {
+                res[i] = diff;
+                res_sum += diff;
+            }
+        }
+        if (res_sum <= 1e-12f) {
+            // Numerical fallback: sample directly from p
+            float r = (float(xorshift64(rng_state) & 0xFFFFFFu) / float(0x1000000u)) * total_cut;
+            float cum = 0.0f;
+            for (int i = 0; i < cut; ++i) {
+                cum += probs[i];
+                if (r <= cum) { resample_tok = idx[i]; return false; }
+            }
+            resample_tok = idx[cut - 1];
+            return false;
+        }
+        float r = (float(xorshift64(rng_state) & 0xFFFFFFu) / float(0x1000000u)) * res_sum;
+        float cum = 0.0f;
+        for (int i = 0; i < cut; ++i) {
+            if (res[i] <= 0.0f) continue;
+            cum += res[i];
+            if (r <= cum) {
+                resample_tok = idx[i];
+                return false;
+            }
+        }
+        for (int i = cut - 1; i >= 0; --i) {
+            if (res[i] > 0.0f) { resample_tok = idx[i]; return false; }
+        }
+        resample_tok = idx[0];
+        return false;
+    }
 
     // Exact rejection sampling for deterministic drafter q(draft_tok) = 1:
     // accept with probability p_target(draft_tok); else resample from residual (p_target with draft_tok zeroed).
@@ -1030,6 +1091,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     const bool is_greedy = (params.temperature <= 1e-5f);
     std::vector<float> verify_logits;
     if (use_spec) verify_logits.resize(size_t(Inkling2Engine::MAX_VERIFY_K) * V);
+    DSparkDrafter::StochasticOut dspark_stoch{};
     int dspark_cooldown = 0;
     int dspark_low_streak = 0;
     float dspark_ema_acc = 3.2f;
@@ -1145,6 +1207,8 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 
         int32_t draft[Inkling2Engine::MAX_VERIFY_K];
         int n_draft = 0;
+        bool dspark_used = false;
+        bool dspark_used_stoch = false;
         const bool dec_prof = (std::getenv("NEFON_INK2_DEC_PROF") != nullptr && res.spec_steps < 5);
         const auto td0 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (use_spec) {
@@ -1177,9 +1241,9 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     n_draft = ng;
                     dspark_cooldown = 0;
                     dspark_low_streak = 0;
-                } else if (params.temperature > 0.25f) {
-                    // Stochastic rejection sampling without drafter PDF caps acceptance (~1.6 < MoE verify breakeven);
-                    // stick to zero-cost n-gram drafting at higher temperatures so M=1 never regresses.
+                } else if (params.temperature > 0.35f && std::getenv("NEFON_DSPARK_STOCH_ALL") == nullptr) {
+                    // High-temperature creative spans have < 2.0 expected acceptance on 3-layer D-Spark;
+                    // use zero-cost n-gram drafting so M=1 throughput never regresses.
                     if (ng >= 3) n_draft = ng;
                 } else if (dspark_cooldown > 0) {
                     --dspark_cooldown;
@@ -1187,10 +1251,20 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                 } else {
                     int32_t d7[7];
                     float c7[7];
-                    int nd = dspark_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
-                    int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_, true);
+                    const bool use_stoch_q = (!is_greedy);
+                    const uint32_t dseed = use_stoch_q ? static_cast<uint32_t>(xorshift64(rng)) : 0u;
+                    int nd = dspark_->draft_block8(
+                        pending_tok, engine_.seq_len(), d7, c7,
+                        use_stoch_q ? params.temperature : 0.0f,
+                        dseed,
+                        use_stoch_q ? &dspark_stoch : nullptr);
+                    int adapt = use_stoch_q
+                        ? std::min(std::min(nd, max_d), (params.temperature > 0.5f ? 5 : 7))
+                        : choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_, true);
                     if (adapt >= 2) {
                         n_draft = adapt;
+                        dspark_used = true;
+                        dspark_used_stoch = use_stoch_q;
                         for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
                     } else {
                         ++dspark_low_streak;
@@ -1233,7 +1307,10 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     const float* row = verify_logits.data() + (size_t)i * V;
                     if (i < n_draft) {
                         int32_t resampled = 0;
-                        if (verify_draft_token_stochastic(row, V, draft[i + 1], params.temperature, params.top_p, params.top_k, rng, resampled)) {
+                        const int32_t* qi = dspark_used_stoch ? dspark_stoch.cand_ids[i] : nullptr;
+                        const float*   qp = dspark_used_stoch ? dspark_stoch.cand_probs[i] : nullptr;
+                        const int      qc = dspark_used_stoch ? 256 : 0;
+                        if (verify_draft_token_stochastic(row, V, draft[i + 1], params.temperature, params.top_p, params.top_k, rng, resampled, qi, qp, qc)) {
                             accepted_drafts++;
                         } else {
                             bonus_tok = resampled;
@@ -1256,7 +1333,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             }
             res.spec_steps++;
             res.spec_accepted_total += 1 + accepted_drafts;
-            if (has_dspark && params.temperature <= 0.25f) {
+            if (dspark_used) {
                 const float acc_f = float(1 + accepted_drafts);
                 dspark_ema_acc = 0.75f * dspark_ema_acc + 0.25f * acc_f;
                 if (1 + accepted_drafts >= 3) {
@@ -1265,10 +1342,10 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     if (dspark_ema_acc < 2.8f) dspark_ema_acc = 2.8f;
                 } else {
                     ++dspark_low_streak;
-                    if (dspark_ema_acc < 2.45f) {
-                        dspark_cooldown = 4; // high-entropy span: probe 1 in 5 steps to preserve M=1 speed
+                    if (dspark_ema_acc < 2.25f) {
+                        dspark_cooldown = 12; // high-entropy span: probe sparingly to preserve M=1 speed
                     } else if (dspark_low_streak >= 2) {
-                        dspark_cooldown = std::min(3, dspark_low_streak - 1);
+                        dspark_cooldown = std::min(4, dspark_low_streak);
                     }
                 }
             }

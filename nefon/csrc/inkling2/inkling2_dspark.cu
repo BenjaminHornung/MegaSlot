@@ -286,7 +286,8 @@ __global__ void __launch_bounds__(128) k_dspark_rmsnorm_rope_bf16(
     int p0,
     float theta,
     int M, int num_heads,
-    bool is_swa, int cache_slots)
+    bool is_swa, int cache_slots,
+    const int32_t* __restrict__ d_meta = nullptr)
 {
     const int m = blockIdx.y;
     const int h = blockIdx.x;
@@ -303,7 +304,8 @@ __global__ void __launch_bounds__(128) k_dspark_rmsnorm_rope_bf16(
     __syncthreads();
 
     if (d < 64) {
-        const int pos = p0 + m;
+        const int base_p0 = d_meta ? d_meta[1] : p0;
+        const int pos = base_p0 + m;
         const float freq = 1.0f / powf(theta, float(2 * d) * (1.0f / float(kD)));
         const float ang = float(pos) * freq;
         float s_val, c_val;
@@ -340,15 +342,21 @@ __global__ void __launch_bounds__(256) k_dspark_init_cur(
     const __nv_bfloat16* __restrict__ target_embed_norm,
     const float* __restrict__ mask_embd,
     float* __restrict__ cur,
-    int B)
+    int B,
+    const int32_t* __restrict__ d_meta = nullptr,
+    float* __restrict__ rnn_state = nullptr,
+    int32_t* __restrict__ prev_tok = nullptr)
 {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
     if (b >= B) return;
+    const int32_t tok = d_meta ? d_meta[0] : anchor_tok;
     float* dst = cur + (size_t)b * kH;
     if (b == 0) {
+        if (rnn_state) rnn_state[tid] = 0.0f;
+        if (prev_tok && tid == 0) *prev_tok = tok;
         __shared__ float sh[8];
-        const __nv_bfloat16* row = target_embed + (size_t)anchor_tok * kH;
+        const __nv_bfloat16* row = target_embed + (size_t)tok * kH;
         float ss = 0.0f;
         for (int d = tid; d < kH; d += 256) {
             float v = __bfloat162float(row[d]);
@@ -434,7 +442,8 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn_bf16(
     int swa_win,
     int ctx_cap,
     int B,
-    __nv_bfloat16* __restrict__ out)          // [B, 24, 128]
+    __nv_bfloat16* __restrict__ out,          // [B, 24, 128]
+    const int32_t* __restrict__ d_meta = nullptr)
 {
     const int b = blockIdx.y;
     const int h = blockIdx.x;
@@ -452,9 +461,11 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn_bf16(
     const float q2 = __bfloat162float(qp[2]);
     const float q3 = __bfloat162float(qp[3]);
 
+    const int ap = d_meta ? d_meta[1] : apos;
+    const int cm = d_meta ? d_meta[2] : ctx_min_pos;
     const int win = is_swa ? swa_win : ctx_cap;
-    const int c0  = max(ctx_min_pos, max(0, apos - win));
-    const int c_end = apos;
+    const int c0  = max(cm, max(0, ap - win));
+    const int c_end = ap;
 
     float mw = -1e30f, lw = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -608,11 +619,13 @@ __global__ void __launch_bounds__(256) k_dspark_markov_prep(
     const float* __restrict__ f_rnn_base,
     int fidx,
     const __nv_bfloat16* __restrict__ markov_w1,
-    __nv_bfloat16* __restrict__ joint_out)
+    __nv_bfloat16* __restrict__ joint_out,
+    const int32_t* __restrict__ d_meta = nullptr)
 {
     const int tid = threadIdx.x;
     const int32_t pt = *prev_tok_ptr;
-    const float* ctx = f_rnn_base + (size_t)fidx * kH;
+    const int fi = d_meta ? d_meta[3] : fidx;
+    const float* ctx = f_rnn_base + (size_t)fi * kH;
 
     joint_out[tid] = __float2bfloat16(state[tid]);
     joint_out[kRank + tid] = markov_w1[(size_t)pt * kRank + tid];
@@ -796,8 +809,9 @@ __global__ void __launch_bounds__(256) k_dspark_score_cand_q4(
     }
 }
 
-// Argmax + exact Top-K_cand softmax confidence over K_cand=256 scores ->
-// writes winning token ID to draft_out[step], prev_tok[0], and confidence to conf_out[step].
+// Argmax (greedy) OR exact Top-K_cand softmax sampling (stochastic) over K_cand=256 scores ->
+// writes winning/sampled token ID to draft_out[step], prev_tok[0], confidence to conf_out[step],
+// and exact Top-256 q_probs to cand_probs_out[step * K_cand ..] when inv_temp > 0.
 __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
     const float* __restrict__ cand_scores,
     const int32_t* __restrict__ cand_ids,
@@ -805,7 +819,9 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
     int step,
     int32_t* __restrict__ draft_out,
     int32_t* __restrict__ prev_tok,
-    float* __restrict__ conf_out)
+    float* __restrict__ conf_out,
+    float* __restrict__ cand_probs_out,
+    const int32_t* __restrict__ d_meta)
 {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -823,6 +839,7 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
     __shared__ float sm_v[8];
     __shared__ int32_t sm_id[8];
     __shared__ float sm_max;
+    __shared__ float sm_q[256];
     if (lane == 0) { sm_v[warp] = best_v; sm_id[warp] = best_id; }
     __syncthreads();
 
@@ -835,29 +852,70 @@ __global__ void __launch_bounds__(256) k_dspark_argmax_cand(
             if (ov > v) { v = ov; id = oid; }
         }
         if (lane == 0) {
-            draft_out[step] = id;
-            *prev_tok = id;
             sm_max = v;
+            sm_id[0] = id;
         }
     }
     __syncthreads();
 
-    if (conf_out != nullptr) {
-        const float max_v = sm_max;
-        float e = (tid < K_cand) ? __expf(my_score - max_v) : 0.0f;
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            e += __shfl_xor_sync(0xFFFFFFFFu, e, offset);
+    const float inv_temp = d_meta ? __int_as_float(d_meta[4]) : 0.0f;
+    // Match Inkling-2 target logit softcap (30.0 * tanh(x / 30.0)) for calibrated probabilities
+    constexpr float kSoftcap = 30.0f;
+    const float sc_score = (tid < K_cand) ? (kSoftcap * tanhf(my_score * (1.0f / kSoftcap))) : -1e30f;
+    const float max_v = kSoftcap * tanhf(sm_max * (1.0f / kSoftcap));
+    const float scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+    const float e_val = (tid < K_cand) ? __expf((sc_score - max_v) * scale) : 0.0f;
+    float e = e_val;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        e += __shfl_xor_sync(0xFFFFFFFFu, e, offset);
+    }
+    if (lane == 0) sm_v[warp] = e;
+    __syncthreads();
+
+    __shared__ float sm_z;
+    if (warp == 0) {
+        float z = (lane < 8) ? sm_v[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            z += __shfl_xor_sync(0xFFFFFFFFu, z, offset);
         }
-        if (lane == 0) sm_v[warp] = e;
+        if (lane == 0) sm_z = z;
+    }
+    __syncthreads();
+
+    const float z = sm_z;
+    const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+
+    if (inv_temp <= 0.0f) {
+        if (tid == 0) {
+            const int32_t id = sm_id[0];
+            draft_out[step] = id;
+            *prev_tok = id;
+            if (conf_out) conf_out[step] = inv_z;
+        }
+    } else {
+        const float q = e_val * inv_z;
+        if (tid < K_cand) {
+            sm_q[tid] = q;
+            if (cand_probs_out) {
+                cand_probs_out[(size_t)step * K_cand + tid] = q;
+            }
+        }
         __syncthreads();
-        if (warp == 0) {
-            float z = (lane < 8) ? sm_v[lane] : 0.0f;
-            for (int offset = 4; offset > 0; offset >>= 1) {
-                z += __shfl_xor_sync(0xFFFFFFFFu, z, offset);
+        if (tid == 0) {
+            uint32_t st = uint32_t(d_meta[5]) ^ (uint32_t(step + 1) * 0x9E3779B9u);
+            if (st == 0u) st = 0x12345678u;
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            const float u = float(st & 0xFFFFFFu) * (1.0f / float(0x1000000u));
+            float cum = 0.0f;
+            int chosen = K_cand - 1;
+            for (int k = 0; k < K_cand; ++k) {
+                cum += sm_q[k];
+                if (u <= cum) { chosen = k; break; }
             }
-            if (lane == 0) {
-                conf_out[step] = (z > 0.0f) ? (1.0f / z) : 0.0f;
-            }
+            const int32_t id = cand_ids[chosen];
+            draft_out[step] = id;
+            *prev_tok = id;
+            if (conf_out) conf_out[step] = inv_z;
         }
     }
 }
@@ -1237,8 +1295,8 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
         }
     }
 
-    // If the target model stores unembed exclusively in EXL3 format, build a compact Q4_0 shadow (~259 MiB)
-    // on GPU for fast D-Spark base logits + 256-candidate Markov re-scoring.
+    // If the target model stores unembed exclusively in EXL3 format, build a compact Q4_0 (~259 MiB)
+    // or INT8 (~440 MiB, via NEFON_DSPARK_UNEMBED_I8=1) shadow on GPU for fast D-Spark scoring.
     if (engine.unembed_weight() == nullptr &&
         engine.unembed_q4().w == nullptr &&
         engine.unembed_i8().w == nullptr &&
@@ -1247,10 +1305,18 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
         __nv_bfloat16* tmp_u_bf16 = nullptr;
         HF_CUDA_CHECK(cudaMalloc(&tmp_u_bf16, size_t(ux.out_features) * ux.in_features * sizeof(__nv_bfloat16)));
         launch_exl3_dequant_to_bf16(ux.trellis, ux.suh, ux.svh, tmp_u_bf16, ux.in_features, ux.out_features, ux.bits, stream);
-        d_u_q4_.w     = arena.alloc_typed<uint8_t>(size_t(vocab_unpadded_) * (H / 2), "dspark.unembed_q4.w");
-        d_u_q4_.scale = arena.alloc_typed<__nv_bfloat16>(size_t(vocab_unpadded_) * (H / 32), "dspark.unembed_q4.s");
-        k_dspark_quantize_bf16_to_q4<<<vocab_unpadded_, 128, 0, stream>>>(
-            tmp_u_bf16, d_u_q4_.w, d_u_q4_.scale, vocab_unpadded_, H);
+        const bool use_i8_unembed = (std::getenv("NEFON_DSPARK_UNEMBED_I8") != nullptr);
+        if (use_i8_unembed) {
+            d_u_i8_.w     = arena.alloc_typed<int8_t>(size_t(vocab_unpadded_) * H, "dspark.unembed_i8.w");
+            d_u_i8_.scale = arena.alloc_typed<float>(size_t(vocab_unpadded_), "dspark.unembed_i8.s");
+            k_dspark_quantize_bf16_to_i8<<<vocab_unpadded_, 256, 0, stream>>>(
+                tmp_u_bf16, d_u_i8_.w, d_u_i8_.scale, vocab_unpadded_, H);
+        } else {
+            d_u_q4_.w     = arena.alloc_typed<uint8_t>(size_t(vocab_unpadded_) * (H / 2), "dspark.unembed_q4.w");
+            d_u_q4_.scale = arena.alloc_typed<__nv_bfloat16>(size_t(vocab_unpadded_) * (H / 32), "dspark.unembed_q4.s");
+            k_dspark_quantize_bf16_to_q4<<<vocab_unpadded_, 128, 0, stream>>>(
+                tmp_u_bf16, d_u_q4_.w, d_u_q4_.scale, vocab_unpadded_, H);
+        }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         HF_CUDA_CHECK(cudaFree(tmp_u_bf16));
     }
@@ -1282,8 +1348,10 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
     d_rnn_lat_     = arena.alloc_typed<__nv_bfloat16>(MARKOV_RANK);
     d_corr_        = arena.alloc_typed<float>(H);
     d_cand_scores_ = arena.alloc_typed<float>(K_CAND);
+    d_cand_probs_  = arena.alloc_typed<float>(size_t(B - 1) * K_CAND);
     d_draft_out_   = arena.alloc_typed<int32_t>(B - 1);
     d_draft_conf_  = arena.alloc_typed<float>(B - 1);
+    d_draft_meta_  = arena.alloc_typed<int32_t>(6);
 
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     ready_ = true;
@@ -1292,6 +1360,17 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
                 weights_path.c_str(),
                 double(arena.used()) / double(1ULL << 30),
                 double(arena.capacity()) / double(1ULL << 30));
+}
+
+DSparkDrafter::~DSparkDrafter() {
+    if (graph_draft_exec_) {
+        (void)cudaGraphExecDestroy(graph_draft_exec_);
+        graph_draft_exec_ = nullptr;
+    }
+    if (graph_draft_) {
+        (void)cudaGraphDestroy(graph_draft_);
+        graph_draft_ = nullptr;
+    }
 }
 
 void DSparkDrafter::reset() {
@@ -1341,118 +1420,152 @@ void DSparkDrafter::ingest_taps(float* const taps[4], int p0, int M) {
     }
 }
 
-int DSparkDrafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7], float out_conf[7]) {
+int DSparkDrafter::draft_block8(
+    int32_t anchor_tok, int anchor_pos, int32_t out_draft[7],
+    float out_conf[7], float temperature, uint32_t rng_seed, StochasticOut* stoch_out)
+{
     if (!ready_) return 0;
     cudaStream_t stream = engine_->stream();
 
     static int prof_calls = 0;
     const bool prof = (std::getenv("NEFON_DSPARK_PROF") != nullptr && prof_calls < 5);
-    cudaEvent_t ev[5]{};
-    auto mark = [&](int i) {
-        if (prof) {
-            HF_CUDA_CHECK(cudaEventCreate(&ev[i]));
-            HF_CUDA_CHECK(cudaEventRecord(ev[i], stream));
-        }
+    const bool use_graph = (!prof && std::getenv("NEFON_NO_GRAPH") == nullptr);
+    const float inv_temp = (temperature > 1e-5f) ? (1.0f / temperature) : 0.0f;
+    int32_t inv_temp_bits = 0;
+    std::memcpy(&inv_temp_bits, &inv_temp, sizeof(int32_t));
+    const int32_t h_meta[6] = {
+        anchor_tok,
+        anchor_pos,
+        (ctx_min_pos_ >= 0 ? ctx_min_pos_ : 0),
+        (anchor_pos > 0 ? (anchor_pos - 1) : 0) % FRNN_CAP,
+        inv_temp_bits,
+        static_cast<int32_t>(rng_seed)
     };
-    mark(0);
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_draft_meta_, h_meta, sizeof(h_meta), cudaMemcpyHostToDevice, stream));
 
-    // 1. Initialize cur[0] = RMSNorm(embed[anchor_tok], embed_norm), cur[1..7] = mask_embd
-    k_dspark_init_cur<<<B, 256, 0, stream>>>(
-        anchor_tok, engine_->embed_weight(), engine_->embed_norm(), d_mask_embd_, d_cur_, B);
-
-    // 2. 3 non-causal Block-8 transformer layers (per-row INT8 weights -> 2x less DRAM!)
-    for (int il = 0; il < NUM_LAYERS; ++il) {
-        auto& lw = layers_[il];
-
-        // Attention sub-block
-        k_dspark_rmsnorm_f32_to_bf16<<<B, 256, 0, stream>>>(d_cur_, lw.attn_norm, d_h_, B);
-        launch_gemv_int8_to_bf16(d_h_, lw.wq.w, lw.wq.scale, d_q_, B, H_Q * D, H, stream);
-        launch_gemv_int8_to_bf16(d_h_, lw.wk.w, lw.wk.scale, d_k_, B, H_KV * D, H, stream);
-        launch_gemv_int8_to_bf16(d_h_, lw.wv.w, lw.wv.scale, d_v_, B, H_KV * D, H, stream);
-
-        k_dspark_rmsnorm_rope_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
-            d_q_, d_q_, lw.q_norm, anchor_pos, rope_theta_, B, H_Q, false, 0);
-        k_dspark_rmsnorm_rope_bf16<<<dim3(H_KV, B), 128, 0, stream>>>(
-            d_k_, d_k_, lw.k_norm, anchor_pos, rope_theta_, B, H_KV, false, 0);
-
-        k_dspark_block_attn_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
-            d_q_, d_k_, d_v_, lw.k_cache, lw.v_cache,
-            anchor_pos, (ctx_min_pos_ >= 0 ? ctx_min_pos_ : 0),
-            lw.is_swa, swa_window_, lw.cache_slots, B, d_attn_out_);
-
-        launch_gemv_int8_to_bf16(d_attn_out_, lw.wo.w, lw.wo.scale, d_proj_, B, H, H_Q * D, stream);
-        launch_add_f32_bf16(d_cur_, d_proj_, d_cur_, B * H, stream);
-
-        // SwiGLU FFN sub-block
-        k_dspark_rmsnorm_f32_to_bf16<<<B, 256, 0, stream>>>(d_cur_, lw.ffn_norm, d_h_, B);
-        launch_gemv_int8_to_bf16(d_h_, lw.w_gate.w, lw.w_gate.scale, d_gate_, B, INTER, H, stream);
-        launch_gemv_int8_to_bf16(d_h_, lw.w_up.w, lw.w_up.scale, d_up_, B, INTER, H, stream);
-        k_dspark_swiglu_bf16<<<(B * INTER + 255) / 256, 256, 0, stream>>>(d_gate_, d_up_, B * INTER);
-        launch_gemv_int8_to_bf16(d_gate_, lw.w_down.w, lw.w_down.scale, d_proj_, B, H, INTER, stream);
-        launch_add_f32_bf16(d_cur_, d_proj_, d_cur_, B * H, stream);
-    }
-
-    // 3. Final output_norm -> d_cur_ (FP32) and d_h_ (BF16)
-    k_dspark_final_norm<<<B, 256, 0, stream>>>(d_cur_, d_output_norm_, d_h_, B);
-    mark(1);
-
-    // 4. Base logits for slots 1..7: [7, H] @ target_unembed[V, H]^T -> [7, V] FP32
     const auto& u_q4 = (engine_->unembed_q4().w != nullptr) ? engine_->unembed_q4() : d_u_q4_;
-    const auto& u_i8 = engine_->unembed_i8();
-    if (u_q4.w != nullptr) {
-        launch_gemv_q4_to_f32(d_h_ + H, u_q4.w, u_q4.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
-    } else if (u_i8.w != nullptr) {
-        launch_gemv_int8_to_f32(d_h_ + H, u_i8.w, u_i8.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
-    } else {
-        gemm_bf16_to_f32(d_h_ + H, engine_->unembed_weight(), d_base_logits_, B - 1, vocab_unpadded_, H);
-    }
-    mark(2);
+    const auto& u_i8 = (engine_->unembed_i8().w != nullptr) ? engine_->unembed_i8() : d_u_i8_;
 
-    // 5. Exact Top-256 candidates per slot via 4-pass radix select
-    k_dspark_top_cand<<<B - 1, 1024, 0, stream>>>(
-        d_base_logits_, vocab_unpadded_, K_CAND, d_cand_ids_, d_cand_base_);
-    mark(3);
+    auto launch_body = [&](bool with_prof_events, cudaEvent_t ev[5]) {
+        auto mark = [&](int i) {
+            if (with_prof_events) {
+                HF_CUDA_CHECK(cudaEventCreate(&ev[i]));
+                HF_CUDA_CHECK(cudaEventRecord(ev[i], stream));
+            }
+        };
+        mark(0);
 
-    // 6. 7-step recurrent Markov GRU head (100% on-GPU, zero host syncs between steps)
-    HF_CUDA_CHECK(cudaMemsetAsync(d_rnn_state_, 0, MARKOV_RANK * sizeof(float), stream));
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_id_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    const int fidx = (anchor_pos > 0 ? (anchor_pos - 1) : 0) % FRNN_CAP;
+        // 1. Initialize cur[0] = RMSNorm(embed[anchor_tok], embed_norm), cur[1..7] = mask_embd,
+        //    zero d_rnn_state_[0..255], and seed d_anchor_id_[0] = anchor_tok.
+        k_dspark_init_cur<<<B, 256, 0, stream>>>(
+            0, engine_->embed_weight(), engine_->embed_norm(), d_mask_embd_, d_cur_, B,
+            d_draft_meta_, d_rnn_state_, d_anchor_id_);
 
-    for (int s = 0; s < B - 1; ++s) {
-        const float* hs = d_cur_ + size_t(s + 1) * H;
-        k_dspark_markov_prep<<<1, 256, 0, stream>>>(
-            d_anchor_id_, d_rnn_state_, hs, d_f_rnn_, fidx, d_markov_w1_, d_rnn_joint_);
+        // 2. 3 non-causal Block-8 transformer layers (per-row INT8 weights -> WMMA on RDNA3!)
+        for (int il = 0; il < NUM_LAYERS; ++il) {
+            auto& lw = layers_[il];
 
-        k_dspark_gemv_bf16_bias<<<(3 * MARKOV_RANK + 7) / 8, 256, 0, stream>>>(
-            d_rnn_joint_, d_joint_w_, d_joint_b_, d_rnn_proj_, 3 * MARKOV_RANK, 2 * MARKOV_RANK + 2 * H);
+            k_dspark_rmsnorm_f32_to_bf16<<<B, 256, 0, stream>>>(d_cur_, lw.attn_norm, d_h_, B);
+            launch_gemv_int8_to_bf16(d_h_, lw.wq.w, lw.wq.scale, d_q_, B, H_Q * D, H, stream);
+            launch_gemv_int8_to_bf16(d_h_, lw.wk.w, lw.wk.scale, d_k_, B, H_KV * D, H, stream);
+            launch_gemv_int8_to_bf16(d_h_, lw.wv.w, lw.wv.scale, d_v_, B, H_KV * D, H, stream);
 
-        k_dspark_markov_gru_upd<<<1, 256, 0, stream>>>(
-            d_rnn_proj_, d_rnn_state_, d_rnn_lat_);
+            k_dspark_rmsnorm_rope_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
+                d_q_, d_q_, lw.q_norm, 0, rope_theta_, B, H_Q, false, 0, d_draft_meta_);
+            k_dspark_rmsnorm_rope_bf16<<<dim3(H_KV, B), 128, 0, stream>>>(
+                d_k_, d_k_, lw.k_norm, 0, rope_theta_, B, H_KV, false, 0, d_draft_meta_);
 
-        k_dspark_gemv_bf16_bias<<<(H + 7) / 8, 256, 0, stream>>>(
-            d_rnn_lat_, d_hout_w_, d_hout_b_, d_corr_, H, MARKOV_RANK);
+            k_dspark_block_attn_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
+                d_q_, d_k_, d_v_, lw.k_cache, lw.v_cache,
+                0, 0, lw.is_swa, swa_window_, lw.cache_slots, B, d_attn_out_, d_draft_meta_);
 
-        const int32_t* cids = d_cand_ids_ + size_t(s) * K_CAND;
-        const float* cbase  = d_cand_base_ + size_t(s) * K_CAND;
-        if (u_q4.w != nullptr) {
-            k_dspark_score_cand_q4<<<K_CAND / 8, 256, 0, stream>>>(
-                u_q4.w, u_q4.scale, d_corr_, cids, cbase, K_CAND, d_cand_scores_);
-        } else if (u_i8.w != nullptr) {
-            k_dspark_score_cand_i8<<<K_CAND / 8, 256, 0, stream>>>(
-                u_i8.w, u_i8.scale, d_corr_, cids, cbase, K_CAND, d_cand_scores_);
-        } else {
-            k_dspark_score_cand<<<K_CAND / 8, 256, 0, stream>>>(
-                engine_->unembed_weight(), d_corr_, cids, cbase, K_CAND, d_cand_scores_);
+            launch_gemv_int8_to_bf16(d_attn_out_, lw.wo.w, lw.wo.scale, d_proj_, B, H, H_Q * D, stream);
+            launch_add_f32_bf16(d_cur_, d_proj_, d_cur_, B * H, stream);
+
+            k_dspark_rmsnorm_f32_to_bf16<<<B, 256, 0, stream>>>(d_cur_, lw.ffn_norm, d_h_, B);
+            launch_gemv_int8_to_bf16(d_h_, lw.w_gate.w, lw.w_gate.scale, d_gate_, B, INTER, H, stream);
+            launch_gemv_int8_to_bf16(d_h_, lw.w_up.w, lw.w_up.scale, d_up_, B, INTER, H, stream);
+            k_dspark_swiglu_bf16<<<(B * INTER + 255) / 256, 256, 0, stream>>>(d_gate_, d_up_, B * INTER);
+            launch_gemv_int8_to_bf16(d_gate_, lw.w_down.w, lw.w_down.scale, d_proj_, B, H, INTER, stream);
+            launch_add_f32_bf16(d_cur_, d_proj_, d_cur_, B * H, stream);
         }
 
-        k_dspark_argmax_cand<<<1, 256, 0, stream>>>(
-            d_cand_scores_, cids, K_CAND, s, d_draft_out_, d_anchor_id_, out_conf ? d_draft_conf_ : nullptr);
+        // 3. Final output_norm -> d_cur_ (FP32) and d_h_ (BF16)
+        k_dspark_final_norm<<<B, 256, 0, stream>>>(d_cur_, d_output_norm_, d_h_, B);
+        mark(1);
+
+        // 4. Base logits for slots 1..7: [7, H] @ target_unembed[V, H]^T -> [7, V] FP32
+        if (u_q4.w != nullptr) {
+            launch_gemv_q4_to_f32(d_h_ + H, u_q4.w, u_q4.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
+        } else if (u_i8.w != nullptr) {
+            launch_gemv_int8_to_f32(d_h_ + H, u_i8.w, u_i8.scale, d_base_logits_, B - 1, vocab_unpadded_, H, stream);
+        } else {
+            gemm_bf16_to_f32(d_h_ + H, engine_->unembed_weight(), d_base_logits_, B - 1, vocab_unpadded_, H);
+        }
+        mark(2);
+
+        // 5. Exact Top-256 candidates per slot via 4-pass radix select
+        k_dspark_top_cand<<<B - 1, 1024, 0, stream>>>(
+            d_base_logits_, vocab_unpadded_, K_CAND, d_cand_ids_, d_cand_base_);
+        mark(3);
+
+        // 6. 7-step recurrent Markov GRU head (100% on-GPU, zero host syncs between steps)
+        for (int s = 0; s < B - 1; ++s) {
+            const float* hs = d_cur_ + size_t(s + 1) * H;
+            k_dspark_markov_prep<<<1, 256, 0, stream>>>(
+                d_anchor_id_, d_rnn_state_, hs, d_f_rnn_, 0, d_markov_w1_, d_rnn_joint_, d_draft_meta_);
+
+            k_dspark_gemv_bf16_bias<<<(3 * MARKOV_RANK + 7) / 8, 256, 0, stream>>>(
+                d_rnn_joint_, d_joint_w_, d_joint_b_, d_rnn_proj_, 3 * MARKOV_RANK, 2 * MARKOV_RANK + 2 * H);
+
+            k_dspark_markov_gru_upd<<<1, 256, 0, stream>>>(
+                d_rnn_proj_, d_rnn_state_, d_rnn_lat_);
+
+            k_dspark_gemv_bf16_bias<<<(H + 7) / 8, 256, 0, stream>>>(
+                d_rnn_lat_, d_hout_w_, d_hout_b_, d_corr_, H, MARKOV_RANK);
+
+            const int32_t* cids = d_cand_ids_ + size_t(s) * K_CAND;
+            const float* cbase  = d_cand_base_ + size_t(s) * K_CAND;
+            if (u_q4.w != nullptr) {
+                k_dspark_score_cand_q4<<<K_CAND / 8, 256, 0, stream>>>(
+                    u_q4.w, u_q4.scale, d_corr_, cids, cbase, K_CAND, d_cand_scores_);
+            } else if (u_i8.w != nullptr) {
+                k_dspark_score_cand_i8<<<K_CAND / 8, 256, 0, stream>>>(
+                    u_i8.w, u_i8.scale, d_corr_, cids, cbase, K_CAND, d_cand_scores_);
+            } else {
+                k_dspark_score_cand<<<K_CAND / 8, 256, 0, stream>>>(
+                    engine_->unembed_weight(), d_corr_, cids, cbase, K_CAND, d_cand_scores_);
+            }
+
+            k_dspark_argmax_cand<<<1, 256, 0, stream>>>(
+                d_cand_scores_, cids, K_CAND, s, d_draft_out_, d_anchor_id_,
+                d_draft_conf_, d_cand_probs_, d_draft_meta_);
+        }
+        mark(4);
+    };
+
+    cudaEvent_t ev[5]{};
+    if (use_graph) {
+        if (!graph_draft_exec_) {
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            launch_body(false, ev);
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream, &graph_draft_));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_draft_exec_, graph_draft_, nullptr, nullptr, 0));
+        }
+        HF_CUDA_CHECK(cudaGraphLaunch(graph_draft_exec_, stream));
+    } else {
+        launch_body(prof, ev);
     }
-    mark(4);
 
     HF_CUDA_CHECK(cudaMemcpyAsync(out_draft, d_draft_out_, (B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     if (out_conf != nullptr) {
         HF_CUDA_CHECK(cudaMemcpyAsync(out_conf, d_draft_conf_, (B - 1) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    if (stoch_out != nullptr && inv_temp > 0.0f) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(stoch_out->cand_ids, d_cand_ids_,
+                                      size_t(B - 1) * K_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(stoch_out->cand_probs, d_cand_probs_,
+                                      size_t(B - 1) * K_CAND * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     if (prof) {

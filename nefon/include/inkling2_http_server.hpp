@@ -63,7 +63,8 @@ private:
 
     // Exact rejection-sampling verification for a deterministic draft token at temperature > 0.
     // Returns true if `draft_tok` is accepted; otherwise sets `resample_tok` from the exact
-    // residual distribution (p_target with draft_tok zeroed out and renormalized).
+    // residual distribution (norm(max(0, p_target - q_draft)) when q_ids/q_probs are given,
+    // or p_target with draft_tok zeroed for deterministic drafters).
     bool verify_draft_token_stochastic(
         const float* logits,
         int vocab_size,
@@ -72,7 +73,10 @@ private:
         float top_p,
         int top_k,
         uint64_t& rng_state,
-        int32_t& resample_tok) const;
+        int32_t& resample_tok,
+        const int32_t* q_ids = nullptr,
+        const float* q_probs = nullptr,
+        int q_count = 0) const;
 
     // Lossless multi-turn prefix cache helper (must be called under gen_mtx_).
     // Returns number of prefix tokens reused without recomputation.
