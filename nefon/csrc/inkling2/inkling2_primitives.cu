@@ -1645,12 +1645,9 @@ __global__ void router_topk_kernel(
                 sel_w[k] = bs;
                 sum_w += bs;
             }
-            if ((be & 31) == lane) {
-                const int j = be >> 5;
-                if (j == 0) bi[0] = -FLT_MAX;
-                else if (j == 1) bi[1] = -FLT_MAX;
-                else if (j == 2) bi[2] = -FLT_MAX;
-                else bi[3] = -FLT_MAX;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (lane + j * 32 == be) bi[j] = -FLT_MAX;
             }
         }
         if (lane == 0) {
@@ -4881,12 +4878,9 @@ __global__ void __launch_bounds__(128) router_gemv_topk_m1_bf16_kernel(
             sel_w[k] = bs;
             sum_w += bs;
         }
-        if ((be & 31) == lane) {
-            const int j = be >> 5;
-            if (j == 0) bi[0] = -FLT_MAX;
-            else if (j == 1) bi[1] = -FLT_MAX;
-            else if (j == 2) bi[2] = -FLT_MAX;
-            else bi[3] = -FLT_MAX;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (lane + j * 32 == be) bi[j] = -FLT_MAX;
         }
     }
     if (lane == 0) {
