@@ -2491,12 +2491,32 @@ void launch_moe_prefill(
     }
 
     static const int moe_tile_m = []() {
-        const char* s = std::getenv("HF_MOE_TILE_M");
-        return (s && std::atoi(s) == 64) ? 64 : 32;
+        if (const char* s = std::getenv("HF_MOE_TILE_M")) {
+            return (std::atoi(s) == 64) ? 64 : 32;
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.integrated == 0 && prop.multiProcessorCount >= 32) {
+            return 64;
+        }
+#endif
+        return 32;
     }();
     static const bool moe_fused_gather = []() {
-        const char* s = std::getenv("HF_MOE_FUSED_GATHER");
-        return s ? (std::atoi(s) != 0) : false;
+        if (const char* s = std::getenv("HF_MOE_FUSED_GATHER")) {
+            return std::atoi(s) != 0;
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.integrated == 0 && prop.multiProcessorCount >= 32) {
+            return true;
+        }
+#endif
+        return false;
     }();
 
     const int total_pairs = M * ModelConfig::TOP_K; // M * 8

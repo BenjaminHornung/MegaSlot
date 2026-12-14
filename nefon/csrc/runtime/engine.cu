@@ -1060,8 +1060,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             const char* cm = std::getenv("HF_EXL3_CUBLAS");
             if (cm != nullptr && std::atoi(cm) != 0) {
                 std::fprintf(stderr,
-                             "[Engine] HIP dispatch guard (%s, %d CUs): keeping HF_EXL3_CUBLAS=0 on integrated APU "
-                             "(was %s; override with --exl3-cublas)\n",
+                             "[Engine] HIP dispatch guard (%s, %d CUs): keeping HF_EXL3_CUBLAS=0 (native fused EXL3 WMMA; "
+                             "was %s; override with --exl3-cublas)\n",
                              prop.gcnArchName, prop.multiProcessorCount, cm);
                 setenv("HF_EXL3_CUBLAS", "0", 1);
             }

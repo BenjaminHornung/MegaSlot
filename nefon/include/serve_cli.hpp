@@ -59,7 +59,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     } else if (opt.prefill_profile == "lossless") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         unsetenv("NEFON_INK2_PHOTON");
     } else if (opt.prefill_profile == "photon") {
@@ -67,14 +69,18 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     } else if (opt.prefill_profile == "photon-dsa") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         setenv("HF_PHOTON_DSA", "1", 1);
         setenv("NEFON_INK2_PHOTON", "1", 1);
     } else if (opt.prefill_profile == "photon-dsa-fast") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         setenv("HF_PHOTON_DSA", "1", 1);
         setenv("HF_PHOTON_DSA_MIN_TAIL", "12288", 1);
