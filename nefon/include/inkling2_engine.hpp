@@ -25,6 +25,7 @@ struct Inkling2EngineOptions {
     size_t vram_budget_bytes = 24ULL << 30; // 24 GiB default (weights ~18.2 GiB + KV + scratch)
     bool int8_global_kv = true;             // Per-group-32 INT8 KV cache for the 18 global layers
     kvarn::KVarNMode kvarn_mode = kvarn::KVarNMode::OFF; // Optional KVarN (K4V2/K4V4, G=128) global KV cache
+    int max_batch_slots = 0;                // 0 = auto (4 on discrete GPU w/ INT8 global KV & >=8K ctx, else 1); 1..8 explicit
 };
 
 // Complete 48-logical-layer looped inference engine for thinkingmachines/Inkling-2-Mini.
@@ -69,6 +70,18 @@ public:
 
     int seq_len() const { return cur_pos_; }
     int max_seq_len() const { return opts_.max_seq_len; }
+    static constexpr int MAX_BATCH_SLOTS = 8;
+    int max_batch_slots() const { return max_batch_slots_; }
+    int slot_kv_cap() const { return slot_kv_cap_; }
+    int slot_seq_len(int slot) const { return (slot == 0) ? cur_pos_ : ((slot > 0 && slot < max_batch_slots_) ? slot_pos_[slot] : 0); }
+    void reset_slot(int slot);
+    void prefill_slot(int slot, const int32_t* h_tokens, int num_tokens, float* h_logits_out = nullptr);
+    void forward_batch_decode(
+        const int32_t* slot_ids,
+        const int32_t* h_tokens,
+        int B,
+        float* h_logits_out,
+        int32_t* h_argmax_out = nullptr);
     bool int8_global_kv() const { return opts_.int8_global_kv; }
     kvarn::KVarNMode kvarn_mode() const { return opts_.kvarn_mode; }
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
@@ -154,10 +167,12 @@ private:
         __nv_bfloat16* d_block_states,    // [MAX_BLOCKS, T, H] BF16
         int& num_blocks,
         const __nv_bfloat16* d_messages,  // nullable [4, T, H] BF16 (q, k, v, mlp)
-        bool record_conv_hist = false);
+        bool record_conv_hist = false,
+        bool batch_decode = false);
 
     void run_decode_step_body();
     void run_verify_step_body(int K);
+    void run_batch_decode_step_body(int B);
 
     void apply_message_gate_norm(
         const MessageGateWeights& gw,
@@ -215,6 +230,14 @@ private:
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     cudaGraph_t verify_graphs_[MAX_VERIFY_K + 1] = {};
     cudaGraphExec_t verify_graph_execs_[MAX_VERIFY_K + 1] = {};
+    cudaGraph_t batch_graphs_[MAX_BATCH_SLOTS + 1] = {};
+    cudaGraphExec_t batch_graph_execs_[MAX_BATCH_SLOTS + 1] = {};
+    int max_batch_slots_ = 1;
+    int slot_kv_cap_ = 0;
+    int slot_pos_[MAX_BATCH_SLOTS] = {};
+    int active_prefill_slot_ = 0;
+    int32_t* d_batch_slot_ids_ = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_batch_pos_      = nullptr; // [MAX_BATCH_SLOTS]
     int cur_pos_ = 0;
     int verify_saved_pos_ = 0;
     int verify_k_ = 0;

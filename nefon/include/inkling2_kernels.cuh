@@ -56,7 +56,8 @@ void launch_l2_clip_bf16(
     float log_n_floor,
     cudaStream_t stream,
     const int32_t* d_pos = nullptr,
-    const int32_t* d_branch_b_spec = nullptr);
+    const int32_t* d_branch_b_spec = nullptr,
+    const int32_t* d_batch_pos = nullptr);
 
 // Static causal depthwise short convolution (kernel_size = 4):
 //   weight: [C, 4] FP32 in PyTorch Conv1d order (weight[c*4 + 0] = lag 3, weight[c*4 + 3] = lag 0)
@@ -575,7 +576,10 @@ void launch_inkling2_attention_bf16(
     float* split_scratch = nullptr,
     const float* kv_logit_bias = nullptr,
     int max_splits = 8,
-    const int32_t* d_branch_b_spec = nullptr);
+    const int32_t* d_branch_b_spec = nullptr,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_pos = nullptr,
+    int slot_kv_cap = 0);
 
 // Training-free PHOTON C=4 RMS-preserving pooling (4 consecutive tokens -> 1 coarse token):
 void launch_photon_rms_pool4_f32(
@@ -674,7 +678,10 @@ void launch_inkling2_attention_int8kv(
     const __nv_bfloat16* k_blk_max = nullptr,
     int32_t* sparse_blk_scratch = nullptr,
     int max_splits = 8,
-    const int32_t* d_branch_b_spec = nullptr);
+    const int32_t* d_branch_b_spec = nullptr,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_pos = nullptr,
+    int slot_kv_cap = 0);
 
 // Relative position logits: out[t, h, e] = sum_{r=0..d_rel-1} rel_st[t, h, r] * rel_proj[r, e]
 // Replaces hipblasGemmEx for M=1 decode so the entire decode pass is 100% HIP-graph capturable.
@@ -835,7 +842,8 @@ void launch_rel_l2clip_logits_small_m_bf16(
     float log_alpha,
     float log_n_floor,
     cudaStream_t stream,
-    const int32_t* d_branch_b_spec = nullptr);
+    const int32_t* d_branch_b_spec = nullptr,
+    const int32_t* d_batch_pos = nullptr);
 
 // Fused M=1 L2Clip(d_rel=16) + Relative Position Logits (2 launches -> 1 launch).
 void launch_rel_l2clip_logits_m1_bf16(
@@ -1096,6 +1104,75 @@ void launch_message_gate_apply_rmsnorm_bf16(
     int num_tokens,
     int hidden_size,
     float eps,
+    cudaStream_t stream);
+
+// Continuous-batching (B = 1..8 independent requests) ShortConv & KV write kernels:
+void launch_sconv_kv_write_batch_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* v_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    __nv_bfloat16* k_cache_slots,    // [max_slots, cache_slots, H_kv, 128]
+    __nv_bfloat16* v_cache_slots,    // [max_slots, cache_slots, H_kv, 128]
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    const int32_t* d_batch_pos,      // [B]
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_dynamic_kv_write_int8_batch_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* v_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    const int32_t* d_batch_pos,      // [B]
+    int slot_kv_cap,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_static_batch_bf16(
+    const __nv_bfloat16* x,          // [B, C]
+    const float* weight,             // [C, 4]
+    float* state_slots,              // [max_slots, C, 3]
+    __nv_bfloat16* out,              // [B, C]
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    int channels,
+    cudaStream_t stream);
+
+void launch_sconv_static_add_batch_f32(
+    const __nv_bfloat16* x,          // [B, C]
+    const float* weight,             // [C, 4]
+    float* state_slots,              // [max_slots, C, 3]
+    const float* residual_f32,       // [B, C]
+    float* out_f32,                  // [B, C]
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    int channels,
     cudaStream_t stream);
 
 } // namespace inkling2

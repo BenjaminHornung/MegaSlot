@@ -188,17 +188,18 @@ __global__ void l2_clip_bf16_kernel(
     const int32_t* __restrict__ d_pos,
     float log_alpha,
     float log_n_floor,
-    const int32_t* __restrict__ d_branch_b_spec = nullptr)
+    const int32_t* __restrict__ d_branch_b_spec = nullptr,
+    const int32_t* __restrict__ d_batch_pos = nullptr)
 {
     __shared__ float smem[BLOCK_THREADS / 32];
     const int row = blockIdx.x; // token * num_heads + head
     const int token = row / num_heads;
     const int head = row % num_heads;
-    const int base_pos = d_pos ? *d_pos : start_pos;
-    const int bspec    = d_branch_b_spec ? *d_branch_b_spec : 0;
+    const int base_pos = d_batch_pos ? d_batch_pos[token] : (d_pos ? *d_pos : start_pos);
+    const int bspec    = (d_batch_pos == nullptr && d_branch_b_spec) ? *d_branch_b_spec : 0;
     const int branch_b = bspec & 0xFF;
     const int fork_d   = (bspec >> 8) & 0xFF;
-    const int log_tok  = (branch_b > 0 && token >= branch_b) ? (fork_d + 1 + (token - branch_b)) : token;
+    const int log_tok  = d_batch_pos ? 0 : ((branch_b > 0 && token >= branch_b) ? (fork_d + 1 + (token - branch_b)) : token);
     const __nv_bfloat16* x_row = x + (size_t)row * head_dim;
     __nv_bfloat16* out_row = out + (size_t)row * head_dim;
     const __nv_bfloat16* s_row = scale ? (scale + (size_t)head * head_dim) : nullptr;
@@ -2293,7 +2294,8 @@ __global__ void __launch_bounds__(128) rel_l2clip_logits_small_m_wmma_bf16_kerne
     const int32_t* __restrict__ d_pos,
     float log_alpha,
     float log_n_floor,
-    const int32_t* __restrict__ d_branch_b_spec = nullptr)
+    const int32_t* __restrict__ d_branch_b_spec = nullptr,
+    const int32_t* __restrict__ d_batch_pos = nullptr)
 {
     __shared__ __nv_bfloat16 s_st[16][16];
     __shared__ __nv_bfloat16 s_out[4][16][17];
@@ -2331,12 +2333,15 @@ __global__ void __launch_bounds__(128) rel_l2clip_logits_small_m_wmma_bf16_kerne
             if (clip > 1.0f) clip = 1.0f;
             float tau = 1.0f;
             if (log_scaling) {
-                const int base_pos = d_pos ? *d_pos : start_pos;
-                const int bspec    = d_branch_b_spec ? *d_branch_b_spec : 0;
-                const int branch_b = bspec & 0xFF;
-                const int fork_d   = (bspec >> 8) & 0xFF;
-                const int log_t    = (branch_b > 0 && t >= branch_b) ? (fork_d + 1 + (t - branch_b)) : t;
-                const float ratio = float(base_pos + log_t + 1) / log_n_floor;
+                const int eff_pos = d_batch_pos ? d_batch_pos[t] : [&]() {
+                    const int base_pos = d_pos ? *d_pos : start_pos;
+                    const int bspec    = d_branch_b_spec ? *d_branch_b_spec : 0;
+                    const int branch_b = bspec & 0xFF;
+                    const int fork_d   = (bspec >> 8) & 0xFF;
+                    const int log_t    = (branch_b > 0 && t >= branch_b) ? (fork_d + 1 + (t - branch_b)) : t;
+                    return base_pos + log_t;
+                }();
+                const float ratio = float(eff_pos + 1) / log_n_floor;
                 if (ratio > 1.0f) tau = 1.0f + log_alpha * logf(ratio);
             }
 #pragma unroll
@@ -2903,7 +2908,10 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
     int sliding_window,
     int num_splits,
     const float* __restrict__ kv_logit_bias,
-    const int32_t* __restrict__ d_branch_b_spec = nullptr)
+    const int32_t* __restrict__ d_branch_b_spec = nullptr,
+    const int32_t* __restrict__ d_batch_slot_ids = nullptr,
+    const int32_t* __restrict__ d_batch_pos = nullptr,
+    int slot_kv_cap = 0)
 {
     constexpr int BK = 16;
     __shared__ uint2 s_K[BK][32];
@@ -2939,13 +2947,15 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
         a0[tm] = 0.0f; a1[tm] = 0.0f; a2[tm] = 0.0f; a3[tm] = 0.0f;
     }
 
-    const int base_pos = d_pos ? *d_pos : start_pos;
-    const int bspec    = d_branch_b_spec ? *d_branch_b_spec : 0;
+    const bool is_batch = (d_batch_slot_ids != nullptr && d_batch_pos != nullptr);
+    const int batch_slot = is_batch ? d_batch_slot_ids[t0] : 0;
+    const int base_pos = is_batch ? d_batch_pos[t0] : (d_pos ? *d_pos : start_pos);
+    const int bspec    = (!is_batch && d_branch_b_spec) ? *d_branch_b_spec : 0;
     const int branch_b = bspec & 0xFF;
     const int fork_d   = (bspec >> 8) & 0xFF;
-    const int max_pos_q = base_pos + t0 + cnt - 1;
-    const int eff_t0 = (branch_b > 0 && (t0 + cnt - 1) >= branch_b)
-        ? min(t0, fork_d + 1) : t0;
+    const int max_pos_q = is_batch ? base_pos : (base_pos + t0 + cnt - 1);
+    const int eff_t0 = is_batch ? 0 : ((branch_b > 0 && (t0 + cnt - 1) >= branch_b)
+        ? min(t0, fork_d + 1) : t0);
     const int min_k = (sliding_window > 0 && (base_pos + eff_t0) >= sliding_window)
         ? (base_pos + eff_t0 - sliding_window + 1)
         : 0;
@@ -2962,7 +2972,9 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
             const int j = idx >> 5;
             const int col = idx & 31;
             const int pos_k = kb + j;
-            const int slot = (sliding_window > 0) ? (pos_k % cache_slots) : pos_k;
+            const int slot = (sliding_window > 0)
+                ? (batch_slot * cache_slots + (pos_k % cache_slots))
+                : (batch_slot * slot_kv_cap + pos_k);
             const size_t kv_off = (size_t)slot * kv_stride_u2 + (size_t)kvh * 32 + col;
             s_K[j][col] = k_base[kv_off];
             s_V[j][col] = v_base[kv_off];
@@ -2988,7 +3000,7 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
             for (int tm = 0; tm < TILE_M; ++tm) {
                 if (tm < cnt) {
                     const int t_q   = t0 + tm;
-                    const int pos_q = base_pos + t_q;
+                    const int pos_q = is_batch ? base_pos : (base_pos + t_q);
                     int dist = pos_q - pos_k;
                     if (branch_b > 0 && t_q >= branch_b) {
                         if (pos_k > base_pos + fork_d && pos_k < base_pos + branch_b) {
@@ -3248,7 +3260,10 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
     int sliding_window,
     int num_splits,
     const float* __restrict__ kv_logit_bias,
-    const int32_t* __restrict__ d_branch_b_spec = nullptr)
+    const int32_t* __restrict__ d_branch_b_spec = nullptr,
+    const int32_t* __restrict__ d_batch_slot_ids = nullptr,
+    const int32_t* __restrict__ d_batch_pos = nullptr,
+    int slot_kv_cap = 0)
 {
     constexpr int BK = 16;
     __shared__ uint32_t s_K[BK][32];
@@ -3287,13 +3302,15 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
         a0[tm] = 0.0f; a1[tm] = 0.0f; a2[tm] = 0.0f; a3[tm] = 0.0f;
     }
 
-    const int base_pos = d_pos ? *d_pos : start_pos;
-    const int bspec    = d_branch_b_spec ? *d_branch_b_spec : 0;
+    const bool is_batch = (d_batch_slot_ids != nullptr && d_batch_pos != nullptr);
+    const int batch_slot = is_batch ? d_batch_slot_ids[t0] : 0;
+    const int base_pos = is_batch ? d_batch_pos[t0] : (d_pos ? *d_pos : start_pos);
+    const int bspec    = (!is_batch && d_branch_b_spec) ? *d_branch_b_spec : 0;
     const int branch_b = bspec & 0xFF;
     const int fork_d   = (bspec >> 8) & 0xFF;
-    const int max_pos_q = base_pos + t0 + cnt - 1;
-    const int eff_t0 = (branch_b > 0 && (t0 + cnt - 1) >= branch_b)
-        ? min(t0, fork_d + 1) : t0;
+    const int max_pos_q = is_batch ? base_pos : (base_pos + t0 + cnt - 1);
+    const int eff_t0 = is_batch ? 0 : ((branch_b > 0 && (t0 + cnt - 1) >= branch_b)
+        ? min(t0, fork_d + 1) : t0);
     const int min_k = (sliding_window > 0 && (base_pos + eff_t0) >= sliding_window)
         ? (base_pos + eff_t0 - sliding_window + 1)
         : 0;
@@ -3310,7 +3327,9 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
             const int j = idx >> 5;
             const int col = idx & 31;
             const int pos_k = kb + j;
-            const int slot = (sliding_window > 0) ? (pos_k % cache_slots) : pos_k;
+            const int slot = (sliding_window > 0)
+                ? (batch_slot * cache_slots + (pos_k % cache_slots))
+                : (batch_slot * slot_kv_cap + pos_k);
             const size_t kv_off = (size_t)slot * kv_stride_u32 + (size_t)kvh * 32 + col;
             s_K[j][col] = k_base[kv_off];
             s_V[j][col] = v_base[kv_off];
@@ -3343,7 +3362,7 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
             for (int tm = 0; tm < TILE_M; ++tm) {
                 if (tm < cnt) {
                     const int t_q   = t0 + tm;
-                    const int pos_q = base_pos + t_q;
+                    const int pos_q = is_batch ? base_pos : (base_pos + t_q);
                     int dist = pos_q - pos_k;
                     if (branch_b > 0 && t_q >= branch_b) {
                         if (pos_k > base_pos + fork_d && pos_k < base_pos + branch_b) {
@@ -3593,7 +3612,10 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_sparse_kernel(
     int rel_extent,
     int num_splits,
     const float* __restrict__ kv_logit_bias,
-    const int32_t* __restrict__ d_branch_b_spec = nullptr)
+    const int32_t* __restrict__ d_branch_b_spec = nullptr,
+    const int32_t* __restrict__ d_batch_slot_ids = nullptr,
+    const int32_t* __restrict__ d_batch_pos = nullptr,
+    int slot_kv_cap = 0)
 {
     constexpr int BK = 16;
     __shared__ uint32_t s_K[BK][32];
@@ -4241,16 +4263,17 @@ void launch_l2_clip_bf16(
     float log_n_floor,
     cudaStream_t stream,
     const int32_t* d_pos,
-    const int32_t* d_branch_b_spec)
+    const int32_t* d_branch_b_spec,
+    const int32_t* d_batch_pos)
 {
     const int rows = num_tokens * num_heads;
     if (rows <= 0) return;
     if (head_dim <= 32) {
         l2_clip_bf16_kernel<32><<<rows, 32, 0, stream>>>(
-            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor, d_branch_b_spec);
+            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor, d_branch_b_spec, d_batch_pos);
     } else {
         l2_clip_bf16_kernel<128><<<rows, 128, 0, stream>>>(
-            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor, d_branch_b_spec);
+            x, scale, out, num_heads, head_dim, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor, d_branch_b_spec, d_batch_pos);
     }
 }
 
@@ -5156,11 +5179,15 @@ void launch_inkling2_attention_bf16(
     float* split_scratch,
     const float* kv_logit_bias,
     int max_splits,
-    const int32_t* d_branch_b_spec)
+    const int32_t* d_branch_b_spec,
+    const int32_t* d_batch_slot_ids,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap)
 {
     if (num_tokens <= 0 || head_dim != 128) return;
+    const bool is_batch = (d_batch_slot_ids != nullptr && d_batch_pos != nullptr);
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
-    if (num_tokens >= 16 && d_pos == nullptr) {
+    if (!is_batch && num_tokens >= 16 && d_pos == nullptr) {
         static const int env_fa_bq = []() {
             const char* e = std::getenv("NEFON_INK2_FA_BQ");
             return e ? std::atoi(e) : 0;
@@ -5184,11 +5211,12 @@ void launch_inkling2_attention_bf16(
     if (num_tokens <= 16 && gqa >= 2 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
         const int S = (max_splits > 0) ? max_splits : 8;
         const int block_threads = gqa * 32;
-        if (num_tokens == 1) {
-            dim3 grid(num_kv_heads, S, 1);
+        if (is_batch || num_tokens == 1) {
+            dim3 grid(num_kv_heads, S, num_tokens);
             inkling2_attention_d128_gqa_split_kernel<1><<<grid, block_threads, 0, stream>>>(
                 q, k_cache, v_cache, rel_logits, sinks, out, split_scratch,
-                1, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S, kv_logit_bias, d_branch_b_spec);
+                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S,
+                is_batch ? nullptr : kv_logit_bias, d_branch_b_spec, d_batch_slot_ids, d_batch_pos, slot_kv_cap);
         } else {
             dim3 grid(num_kv_heads, S, (num_tokens + 3) / 4);
             inkling2_attention_d128_gqa_split_kernel<4><<<grid, block_threads, 0, stream>>>(
@@ -5258,11 +5286,15 @@ void launch_inkling2_attention_int8kv(
     const __nv_bfloat16* k_blk_max,
     int32_t* sparse_blk_scratch,
     int max_splits,
-    const int32_t* d_branch_b_spec)
+    const int32_t* d_branch_b_spec,
+    const int32_t* d_batch_slot_ids,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap)
 {
     if (num_tokens <= 0 || head_dim != 128) return;
+    const bool is_batch = (d_batch_slot_ids != nullptr && d_batch_pos != nullptr);
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
-    if (num_tokens >= 16 && d_pos == nullptr) {
+    if (!is_batch && num_tokens >= 16 && d_pos == nullptr) {
         static const int env_fa_bq = []() {
             const char* e = std::getenv("NEFON_INK2_FA_BQ");
             return e ? std::atoi(e) : 0;
@@ -5297,7 +5329,7 @@ void launch_inkling2_attention_int8kv(
     if (num_tokens <= 16 && gqa >= 2 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
         const int S = (max_splits > 0) ? max_splits : 8;
         const int block_threads = gqa * 32;
-        if (sliding_window <= 0 && k_blk_min != nullptr && k_blk_max != nullptr && sparse_blk_scratch != nullptr) {
+        if (!is_batch && sliding_window <= 0 && k_blk_min != nullptr && k_blk_max != nullptr && sparse_blk_scratch != nullptr) {
             inkling2_sparse_select_blocks_kernel<<<num_kv_heads, 256, 0, stream>>>(
                 q, k_blk_min, k_blk_max, kv_logit_bias, sparse_blk_scratch,
                 num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads);
@@ -5317,11 +5349,12 @@ void launch_inkling2_attention_int8kv(
                 split_scratch, sinks, out, num_q_heads, S);
             return;
         }
-        if (num_tokens == 1) {
-            dim3 grid(num_kv_heads, S, 1);
+        if (is_batch || num_tokens == 1) {
+            dim3 grid(num_kv_heads, S, num_tokens);
             inkling2_attention_d128_gqa_split_int8kv_kernel<1><<<grid, block_threads, 0, stream>>>(
                 q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out, split_scratch,
-                1, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S, kv_logit_bias, d_branch_b_spec);
+                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S,
+                is_batch ? nullptr : kv_logit_bias, d_branch_b_spec, d_batch_slot_ids, d_batch_pos, slot_kv_cap);
         } else {
             dim3 grid(num_kv_heads, S, (num_tokens + 3) / 4);
             inkling2_attention_d128_gqa_split_int8kv_kernel<4><<<grid, block_threads, 0, stream>>>(
@@ -7253,7 +7286,8 @@ __global__ void __launch_bounds__(256) rel_l2clip_logits_small_m_bf16_kernel(
     const int32_t* __restrict__ d_pos,
     float log_alpha,
     float log_n_floor,
-    const int32_t* __restrict__ d_branch_b_spec = nullptr)
+    const int32_t* __restrict__ d_branch_b_spec = nullptr,
+    const int32_t* __restrict__ d_batch_pos = nullptr)
 {
     __shared__ float s_st[32];
     const int row = blockIdx.y; // t * num_q_heads + qh
@@ -7271,12 +7305,15 @@ __global__ void __launch_bounds__(256) rel_l2clip_logits_small_m_bf16_kernel(
         if (clip > 1.0f) clip = 1.0f;
         float tau = 1.0f;
         if (log_scaling) {
-            const int base_pos = d_pos ? *d_pos : start_pos;
-            const int bspec    = d_branch_b_spec ? *d_branch_b_spec : 0;
-            const int branch_b = bspec & 0xFF;
-            const int fork_d   = (bspec >> 8) & 0xFF;
-            const int log_t    = (branch_b > 0 && t >= branch_b) ? (fork_d + 1 + (t - branch_b)) : t;
-            const float ratio = float(base_pos + log_t + 1) / log_n_floor;
+            const int eff_pos = d_batch_pos ? d_batch_pos[t] : [&]() {
+                const int base_pos = d_pos ? *d_pos : start_pos;
+                const int bspec    = d_branch_b_spec ? *d_branch_b_spec : 0;
+                const int branch_b = bspec & 0xFF;
+                const int fork_d   = (bspec >> 8) & 0xFF;
+                const int log_t    = (branch_b > 0 && t >= branch_b) ? (fork_d + 1 + (t - branch_b)) : t;
+                return base_pos + log_t;
+            }();
+            const float ratio = float(eff_pos + 1) / log_n_floor;
             if (ratio > 1.0f) tau = 1.0f + log_alpha * logf(ratio);
         }
         if (tid < d_rel) {
@@ -8741,7 +8778,8 @@ void launch_rel_l2clip_logits_small_m_bf16(
     float log_alpha,
     float log_n_floor,
     cudaStream_t stream,
-    const int32_t* d_branch_b_spec)
+    const int32_t* d_branch_b_spec,
+    const int32_t* d_batch_pos)
 {
     if (num_tokens <= 0 || num_q_heads <= 0 || rel_extent <= 0) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -8750,14 +8788,14 @@ void launch_rel_l2clip_logits_small_m_bf16(
         dim3 grid((total_rows + 15) / 16, (rel_extent + 63) / 64);
         rel_l2clip_logits_small_m_wmma_bf16_kernel<<<grid, 128, 0, stream>>>(
             rel_st, rel_l2_scale, rel_proj, rel_log_out,
-            total_rows, num_q_heads, rel_extent, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor, d_branch_b_spec);
+            total_rows, num_q_heads, rel_extent, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor, d_branch_b_spec, d_batch_pos);
         return;
     }
 #endif
     dim3 grid((rel_extent + 255) / 256, num_tokens * num_q_heads);
     rel_l2clip_logits_small_m_bf16_kernel<<<grid, 256, 0, stream>>>(
         rel_st, rel_l2_scale, rel_proj, rel_log_out,
-        num_q_heads, rel_extent, d_rel, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor, d_branch_b_spec);
+        num_q_heads, rel_extent, d_rel, threshold, log_scaling, start_pos, d_pos, log_alpha, log_n_floor, d_branch_b_spec, d_batch_pos);
 }
 
 void launch_quantize_bf16_to_i8_rowwise(
@@ -9254,6 +9292,331 @@ void launch_message_gate_apply_rmsnorm_bf16(
     const size_t smem_bytes = (size_t)hidden_size * sizeof(float);
     mg_apply_rmsnorm_bf16_kernel<<<num_tokens, 256, smem_bytes, stream>>>(
         h, m, forget, gain, norm_w, out_bf16, hidden_size, eps);
+}
+
+// ============================================================================
+// Continuous-Batching (B = 1..8 independent requests) ShortConv + KV Kernels
+// ============================================================================
+namespace {
+
+__global__ void __launch_bounds__(128) sconv_kv_write_batch_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const float* __restrict__ k_sconv_w,
+    const float* __restrict__ v_sconv_w,
+    float* __restrict__ k_conv_state_slots,
+    float* __restrict__ v_conv_state_slots,
+    __nv_bfloat16* __restrict__ k_cache_slots,
+    __nv_bfloat16* __restrict__ v_cache_slots,
+    int B,
+    const int32_t* __restrict__ d_batch_slot_ids,
+    const int32_t* __restrict__ d_batch_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps)
+{
+    __shared__ float smem[4];
+    const int h    = blockIdx.x;
+    const int is_v = blockIdx.y;
+    const int m    = blockIdx.z;
+    if (m >= B) return;
+    const int d    = threadIdx.x;
+    const int channels = num_kv_heads * 128;
+    const int c    = h * 128 + d;
+    const int slot_id = d_batch_slot_ids[m];
+    const int pos     = d_batch_pos[m];
+
+    const __nv_bfloat16* x_in = is_v ? v_in : k_in;
+    const float* w = is_v ? v_sconv_w : k_sconv_w;
+    float* state   = (is_v ? v_conv_state_slots : k_conv_state_slots) + (size_t)slot_id * channels * 3;
+    __nv_bfloat16* cache = is_v ? v_cache_slots : k_cache_slots;
+
+    const float w0 = w[c * 4 + 0];
+    const float w1 = w[c * 4 + 1];
+    const float w2 = w[c * 4 + 2];
+    const float w3 = w[c * 4 + 3];
+    const float s0 = state[c * 3 + 0];
+    const float s1 = state[c * 3 + 1];
+    const float s2 = state[c * 3 + 2];
+
+    const float cur = bf16_to_f32(x_in[(size_t)m * channels + c]);
+    const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+    state[c * 3 + 0] = s1;
+    state[c * 3 + 1] = s2;
+    state[c * 3 + 2] = cur;
+
+    constexpr float INV_SQRT5 = 0.44721359549995793928f;
+    const float val = bf16_to_f32(f32_to_bf16((conv + cur) * INV_SQRT5));
+    const float sum_sq = block_sum<128>(val * val, smem);
+    __nv_bfloat16 out_v;
+    if (!is_v) {
+        float clip = qk_clip_threshold / (sqrtf(sum_sq) + 1e-6f);
+        if (clip > 1.0f) clip = 1.0f;
+        out_v = f32_to_bf16(val * clip);
+    } else {
+        const float inv_rms = rsqrtf(sum_sq / 128.0f + rms_eps);
+        out_v = f32_to_bf16(val * inv_rms);
+    }
+    const int kv_slot = slot_id * cache_slots + (pos % cache_slots);
+    cache[((size_t)kv_slot * num_kv_heads + h) * 128 + d] = out_v;
+}
+
+__global__ void __launch_bounds__(128) sconv_dynamic_kv_write_int8_batch_kernel(
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const float* __restrict__ k_sconv_static,
+    const float* __restrict__ v_sconv_static,
+    const __nv_bfloat16* __restrict__ dyn_w_kv,
+    float* __restrict__ k_conv_state_slots,
+    float* __restrict__ v_conv_state_slots,
+    int8_t* __restrict__ k_cache_i8,
+    int8_t* __restrict__ v_cache_i8,
+    __nv_bfloat16* __restrict__ k_scale,
+    __nv_bfloat16* __restrict__ v_scale,
+    __nv_bfloat16* __restrict__ k_blk_min,
+    __nv_bfloat16* __restrict__ k_blk_max,
+    int B,
+    const int32_t* __restrict__ d_batch_slot_ids,
+    const int32_t* __restrict__ d_batch_pos,
+    int slot_kv_cap,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps)
+{
+    __shared__ float smem[4];
+    const int h    = blockIdx.x;
+    const int is_v = blockIdx.y;
+    const int m    = blockIdx.z;
+    if (m >= B) return;
+    const int d    = threadIdx.x;
+    const int grp  = d >> 5;
+    const int lane = d & 31;
+    const int channels = num_kv_heads * 128;
+    const int out_rows = num_kv_heads * 4;
+    const int c    = h * 128 + d;
+    const int slot_id = d_batch_slot_ids[m];
+    const int pos     = d_batch_pos[m];
+    const int phys_pos = slot_id * slot_kv_cap + pos;
+
+    const __nv_bfloat16* x_in = is_v ? v_raw : k_raw;
+    const float* sw = is_v ? v_sconv_static : k_sconv_static;
+    float* state = (is_v ? v_conv_state_slots : k_conv_state_slots) + (size_t)slot_id * channels * 3;
+    int8_t* cache_i8 = is_v ? v_cache_i8 : k_cache_i8;
+    __nv_bfloat16* scale = is_v ? v_scale : k_scale;
+
+    const float sw0 = sw[0 * channels + c];
+    const float sw1 = sw[1 * channels + c];
+    const float sw2 = sw[2 * channels + c];
+    const float sw3 = sw[3 * channels + c];
+    const float s0 = state[c * 3 + 0];
+    const float s1 = state[c * 3 + 1];
+    const float s2 = state[c * 3 + 2];
+
+    const __nv_bfloat16* dw = dyn_w_kv + (size_t)(is_v * B + m) * out_rows + h * 4;
+    const float cur = bf16_to_f32(x_in[(size_t)m * channels + c]);
+    const float conv = (sw0 + bf16_to_f32(dw[0])) * cur +
+                       (sw1 + bf16_to_f32(dw[1])) * s2  +
+                       (sw2 + bf16_to_f32(dw[2])) * s1  +
+                       (sw3 + bf16_to_f32(dw[3])) * s0;
+    state[c * 3 + 0] = s1;
+    state[c * 3 + 1] = s2;
+    state[c * 3 + 2] = cur;
+
+    constexpr float INV_3 = 1.0f / 3.0f;
+    const float val = bf16_to_f32(f32_to_bf16((conv + cur) * INV_3));
+    const float sum_sq = block_sum<128>(val * val, smem);
+
+    float out_f;
+    if (!is_v) {
+        float clip = qk_clip_threshold / (sqrtf(sum_sq) + 1e-6f);
+        if (clip > 1.0f) clip = 1.0f;
+        out_f = bf16_to_f32(f32_to_bf16(val * clip));
+    } else {
+        const float inv_rms = rsqrtf(sum_sq / 128.0f + rms_eps);
+        out_f = bf16_to_f32(f32_to_bf16(val * inv_rms));
+    }
+
+    const float amax = warp_max(fabsf(out_f));
+    const float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+    const float inv  = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    const int qv     = static_cast<int>(rintf(fminf(fmaxf(out_f * inv, -127.0f), 127.0f)));
+
+    if (phys_pos < cache_slots) {
+        const size_t dst_head = (size_t)phys_pos * num_kv_heads + h;
+        cache_i8[dst_head * 128 + d] = static_cast<int8_t>(qv);
+        if (lane == 0) scale[dst_head * 4 + grp] = f32_to_bf16(sc);
+
+        if (!is_v && k_blk_min != nullptr && k_blk_max != nullptr) {
+            const int blk = phys_pos / INK2_SPARSE_BLK;
+            const size_t out_off = ((size_t)blk * num_kv_heads + h) * 128 + d;
+            const float dq = float(qv) * bf16_to_f32(f32_to_bf16(sc));
+            if ((pos % INK2_SPARSE_BLK) == 0) {
+                k_blk_min[out_off] = f32_to_bf16(dq);
+                k_blk_max[out_off] = f32_to_bf16(dq);
+            } else {
+                const float cur_mn = bf16_to_f32(k_blk_min[out_off]);
+                const float cur_mx = bf16_to_f32(k_blk_max[out_off]);
+                if (dq < cur_mn) k_blk_min[out_off] = f32_to_bf16(dq);
+                if (dq > cur_mx) k_blk_max[out_off] = f32_to_bf16(dq);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) sconv_static_batch_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ state_slots,
+    __nv_bfloat16* __restrict__ out,
+    int B,
+    const int32_t* __restrict__ d_batch_slot_ids,
+    int channels)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (c >= channels || m >= B) return;
+    const int slot_id = d_batch_slot_ids[m];
+    float* st = state_slots + ((size_t)slot_id * channels + c) * 3;
+    const float w0 = weight[c * 4 + 0];
+    const float w1 = weight[c * 4 + 1];
+    const float w2 = weight[c * 4 + 2];
+    const float w3 = weight[c * 4 + 3];
+    const float s0 = st[0], s1 = st[1], s2 = st[2];
+    const float cur = bf16_to_f32(x[(size_t)m * channels + c]);
+    constexpr float INV_SQRT5 = 0.44721359549995793928f;
+    const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+    out[(size_t)m * channels + c] = f32_to_bf16((conv + cur) * INV_SQRT5);
+    st[0] = s1; st[1] = s2; st[2] = cur;
+}
+
+__global__ void __launch_bounds__(256) sconv_static_add_batch_f32_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ state_slots,
+    const float* __restrict__ residual_f32,
+    float* __restrict__ out_f32,
+    int B,
+    const int32_t* __restrict__ d_batch_slot_ids,
+    int channels)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (c >= channels || m >= B) return;
+    const int slot_id = d_batch_slot_ids[m];
+    float* st = state_slots + ((size_t)slot_id * channels + c) * 3;
+    const float w0 = weight[c * 4 + 0];
+    const float w1 = weight[c * 4 + 1];
+    const float w2 = weight[c * 4 + 2];
+    const float w3 = weight[c * 4 + 3];
+    const float s0 = st[0], s1 = st[1], s2 = st[2];
+    const size_t off = (size_t)m * channels + c;
+    const float cur = bf16_to_f32(x[off]);
+    constexpr float INV_SQRT5 = 0.44721359549995793928f;
+    const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+    const float y = bf16_to_f32(f32_to_bf16((conv + cur) * INV_SQRT5));
+    out_f32[off] = residual_f32[off] + y;
+    st[0] = s1; st[1] = s2; st[2] = cur;
+}
+
+} // namespace
+
+void launch_sconv_kv_write_batch_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    __nv_bfloat16* k_cache_slots,
+    __nv_bfloat16* v_cache_slots,
+    int B,
+    const int32_t* d_batch_slot_ids,
+    const int32_t* d_batch_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream)
+{
+    if (B <= 0 || num_kv_heads <= 0) return;
+    sconv_kv_write_batch_bf16_kernel<<<dim3(num_kv_heads, 2, B), 128, 0, stream>>>(
+        k_in, v_in, k_sconv_w, v_sconv_w, k_conv_state_slots, v_conv_state_slots,
+        k_cache_slots, v_cache_slots, B, d_batch_slot_ids, d_batch_pos,
+        num_kv_heads, cache_slots, qk_clip_threshold, rms_eps);
+}
+
+void launch_sconv_dynamic_kv_write_int8_batch_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int B,
+    const int32_t* d_batch_slot_ids,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream)
+{
+    if (B <= 0 || num_kv_heads <= 0 || hidden_size <= 0) return;
+    const int out_rows = num_kv_heads * 4;
+    sconv_dyn_proj_kv_small_m_kernel<<<dim3(out_rows, 2), 128, 0, stream>>>(
+        k_in_norm, v_in_norm, k_proj_w, v_proj_w, dyn_w_scratch, B, hidden_size, out_rows);
+    sconv_dynamic_kv_write_int8_batch_kernel<<<dim3(num_kv_heads, 2, B), 128, 0, stream>>>(
+        k_raw, v_raw, k_sconv_static, v_sconv_static, dyn_w_scratch,
+        k_conv_state_slots, v_conv_state_slots,
+        k_cache_i8, v_cache_i8, k_scale, v_scale, k_blk_min, k_blk_max,
+        B, d_batch_slot_ids, d_batch_pos, slot_kv_cap, num_kv_heads, cache_slots,
+        qk_clip_threshold, rms_eps);
+}
+
+void launch_sconv_static_batch_bf16(
+    const __nv_bfloat16* x,
+    const float* weight,
+    float* state_slots,
+    __nv_bfloat16* out,
+    int B,
+    const int32_t* d_batch_slot_ids,
+    int channels,
+    cudaStream_t stream)
+{
+    if (B <= 0 || channels <= 0) return;
+    sconv_static_batch_bf16_kernel<<<dim3((channels + 255) / 256, B), 256, 0, stream>>>(
+        x, weight, state_slots, out, B, d_batch_slot_ids, channels);
+}
+
+void launch_sconv_static_add_batch_f32(
+    const __nv_bfloat16* x,
+    const float* weight,
+    float* state_slots,
+    const float* residual_f32,
+    float* out_f32,
+    int B,
+    const int32_t* d_batch_slot_ids,
+    int channels,
+    cudaStream_t stream)
+{
+    if (B <= 0 || channels <= 0) return;
+    sconv_static_add_batch_f32_kernel<<<dim3((channels + 255) / 256, B), 256, 0, stream>>>(
+        x, weight, state_slots, residual_f32, out_f32, B, d_batch_slot_ids, channels);
 }
 
 } // namespace inkling2

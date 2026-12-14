@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
             if (opt.prefill_chunk > 0) {
                 iopt.max_chunk_tokens = opt.prefill_chunk;
             }
+            iopt.max_batch_slots = opt.ecfg.max_batch_slots;
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
                 iopt.vram_budget_bytes = opt.ecfg.vram_arena_mib << 20;
             } else {
@@ -139,7 +140,18 @@ int main(int argc, char** argv) {
                     : (iopt.kvarn_mode == kvarn::KVarNMode::K4V4) ? (18ULL * 288)
                     : (18ULL * 544);
                 const size_t kv_est = size_t(iopt.max_seq_len) * bytes_per_tok;
-                const size_t scratch_est = 2100ULL << 20; // chunk scratch + SWA-512 rings + conv states + 2 snaps
+                int est_batch = iopt.max_batch_slots;
+                if (est_batch == 0) {
+                    if (const char* env_mb = std::getenv("NEFON_MAX_BATCH"); env_mb && env_mb[0]) {
+                        est_batch = std::atoi(env_mb);
+                    } else {
+                        cudaDeviceProp p_est{};
+                        (void)cudaGetDeviceProperties(&p_est, iopt.device_id);
+                        est_batch = (p_est.integrated == 0 && !bf16_kv && iopt.kvarn_mode == kvarn::KVarNMode::OFF && iopt.max_seq_len >= 8192) ? 4 : 1;
+                    }
+                }
+                const size_t batch_extra_est = (est_batch > 1) ? (size_t(est_batch - 1) * (48ULL << 20)) : 0;
+                const size_t scratch_est = (2100ULL << 20) + batch_extra_est; // chunk scratch + SWA-512 rings + conv states + 2 snaps + batch slots
                 const bool has_embedded_dspark =
                     (!is_gguf && inkling2::DSparkDrafter::has_embedded_safetensors(resolved_model));
                 size_t drafter_est = 0;
