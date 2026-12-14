@@ -1591,7 +1591,7 @@ __device__ __forceinline__ fa_f32x8_t fa_wmma_16x16x16(
 // Grid: (num_q_heads, (num_tokens + BQ-1)/BQ), Block: BQ_WARPS*32 (4 or 8 warps x 16 Q rows)
 // Exact parity with inkling2_attention_d128_kernel (causal, SWA ring, rel_logits, attention sinks).
 // INT8_KV=true reads per-group-32 int8 KV cache + BF16 scales and dequantizes on LDS load.
-template <bool INT8_KV, int BQ_WARPS = 4>
+template <bool INT8_KV, int BQ_WARPS = 4, bool SPARSE_PREFILL = false>
 __global__ void __launch_bounds__(BQ_WARPS * 32) inkling2_flash_attn_wmma_d128_kernel(
     const __nv_bfloat16* __restrict__ q,
     const void* __restrict__ k_cache_void,
@@ -1608,7 +1608,9 @@ __global__ void __launch_bounds__(BQ_WARPS * 32) inkling2_flash_attn_wmma_d128_k
     int rel_extent,
     int cache_slots,
     int sliding_window,
-    const float* __restrict__ kv_logit_bias)
+    const float* __restrict__ kv_logit_bias,
+    const __nv_bfloat16* __restrict__ k_blk_min = nullptr,
+    const __nv_bfloat16* __restrict__ k_blk_max = nullptr)
 {
     constexpr int BQ       = BQ_WARPS * 16;
     constexpr int BK       = 32;
@@ -1616,16 +1618,20 @@ __global__ void __launch_bounds__(BQ_WARPS * 32) inkling2_flash_attn_wmma_d128_k
     constexpr int LD_ROWS  = THREADS / 16;     // 8 (BQ=64) or 16 (BQ=128)
     constexpr int Q_PASS   = BQ / LD_ROWS;     // 8 (BQ=64) or 8  (BQ=128)
     constexpr int KV_PASS  = BK / LD_ROWS;     // 4 (BQ=64) or 2  (BQ=128)
-    constexpr int D_STRIDE = 136; // 128 + 8 BF16 padding (16B aligned)
-    constexpr int K_STRIDE = 40;  // 32 + 8 BF16 padding (16B aligned)
+    constexpr int D_STRIDE = 136; // 128 + 8 BF16 padding for K (16B aligned)
+    constexpr int Q_STRIDE = (BQ_WARPS == 4) ? 128 : 136; // <32 KiB LDS for BQ=64 (2 CTAs/WGP on RDNA3!)
+    constexpr int K_STRIDE = 40;  // 32 + 8 BF16 padding for V^T (16B aligned)
+    constexpr int P_STRIDE = (BQ_WARPS == 4) ? 32 : 40;
     union SharedKV {
         __nv_bfloat16 k[BK][D_STRIDE];
         __nv_bfloat16 vt[128][K_STRIDE];
     };
-    __shared__ __nv_bfloat16 s_q[BQ][D_STRIDE];
+    __shared__ __nv_bfloat16 s_q[BQ][Q_STRIDE];
     __shared__ SharedKV s_kv;
-    __shared__ __nv_bfloat16 s_p[BQ][K_STRIDE];
+    __shared__ __nv_bfloat16 s_p[BQ][P_STRIDE];
     __shared__ float s_kbias[BK];
+    __shared__ int32_t s_sel_blks[SPARSE_PREFILL ? 192 : 1];
+    __shared__ int s_n_sel;
 
     const int qh = blockIdx.x;
     const int q_blk = blockIdx.y * BQ;
@@ -1649,7 +1655,10 @@ __global__ void __launch_bounds__(BQ_WARPS * 32) inkling2_flash_attn_wmma_d128_k
         const int r = pass * LD_ROWS + ld_r0;
         const int t_idx = q_blk + min(r, q_cnt - 1);
         const uint4* q8 = reinterpret_cast<const uint4*>(q + ((size_t)t_idx * num_q_heads + qh) * 128);
-        *reinterpret_cast<uint4*>(&s_q[r][ld_d8 * 8]) = q8[ld_d8];
+        const int q_col = (Q_STRIDE == 128)
+            ? (((ld_d8 >> 1) ^ (r & 3)) * 16 + (ld_d8 & 1) * 8)
+            : (ld_d8 * 8);
+        *reinterpret_cast<uint4*>(&s_q[r][q_col]) = q8[ld_d8];
     }
     __syncthreads();
 
@@ -1677,7 +1686,116 @@ __global__ void __launch_bounds__(BQ_WARPS * 32) inkling2_flash_attn_wmma_d128_k
 
     constexpr float INV_SQRT128 = 0.08838834764831844f;
 
-    for (int k0 = k_min; k0 <= k_max; k0 += BK) {
+    int num_k_tiles = ((k_max - k_min) / BK) + 1;
+    if constexpr (SPARSE_PREFILL) {
+        // Quest per-Q-head interval upper-bound selection over 64-token INT8 KV blocks.
+        // Reuses s_kv (10 KiB) & s_p (10 KiB) before the K-tile loop (0 extra DRAM scratch!).
+        constexpr int SP_SINK    = 2;    // tokens 0..127
+        constexpr int SP_REC     = 32;   // 2,048 recent tokens before pos_q_first
+        constexpr int SP_TOPK    = 128;  // 8,192 highest-scoring middle tokens
+        constexpr int SP_MAX_MID = 2560; // fits in s_p[128][40] (10,240 B = 2,560 floats -> 163,840+ tok)
+        const int last_blk = k_max >> 6;
+        const int rec_beg  = max(SP_SINK, (pos_q_first >> 6) - SP_REC);
+        const int raw_mid  = rec_beg - SP_SINK;
+        if (raw_mid <= SP_TOPK) {
+            if (tid == 0) {
+                const int nb = min(192, last_blk + 1);
+                for (int b = 0; b < nb; ++b) s_sel_blks[b] = b;
+                s_n_sel = nb;
+            }
+            __syncthreads();
+        } else {
+            float* s_qmin = reinterpret_cast<float*>(&s_kv);
+            float* s_qmax = s_qmin + 128;
+            float* heap_v = s_qmax + 128;
+            int32_t* heap_i = reinterpret_cast<int32_t*>(heap_v + SP_TOPK);
+            float* s_scores = reinterpret_cast<float*>(&s_p[0][0]);
+
+            if (tid < 128) {
+                float mn = FLT_MAX, mx = -FLT_MAX;
+                for (int r = 0; r < q_cnt; ++r) {
+                    const float v = bf16_to_f32(s_q[r][tid]);
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                }
+                s_qmin[tid] = mn;
+                s_qmax[tid] = mx;
+            }
+            __syncthreads();
+
+            const int mid_cnt  = min(SP_MAX_MID, raw_mid);
+            const int mid_base = rec_beg - mid_cnt;
+            const uint2* kmin_u2 = reinterpret_cast<const uint2*>(k_blk_min);
+            const uint2* kmax_u2 = reinterpret_cast<const uint2*>(k_blk_max);
+            const int d0 = lane * 4;
+            const float qmn0 = s_qmin[d0 + 0], qmn1 = s_qmin[d0 + 1], qmn2 = s_qmin[d0 + 2], qmn3 = s_qmin[d0 + 3];
+            const float qmx0 = s_qmax[d0 + 0], qmx1 = s_qmax[d0 + 1], qmx2 = s_qmax[d0 + 2], qmx3 = s_qmax[d0 + 3];
+
+            for (int mi = warp; mi < mid_cnt; mi += BQ_WARPS) {
+                const int blk = mid_base + mi;
+                const size_t off = (static_cast<size_t>(blk) * num_kv_heads + kvh) * 32 + lane;
+                const uint2 mnv = kmin_u2[off];
+                const uint2 mxv = kmax_u2[off];
+                const __nv_bfloat162* mnp = reinterpret_cast<const __nv_bfloat162*>(&mnv);
+                const __nv_bfloat162* mxp = reinterpret_cast<const __nv_bfloat162*>(&mxv);
+                const float kmn0 = bf16_to_f32(mnp[0].x), kmn1 = bf16_to_f32(mnp[0].y);
+                const float kmn2 = bf16_to_f32(mnp[1].x), kmn3 = bf16_to_f32(mnp[1].y);
+                const float kmx0 = bf16_to_f32(mxp[0].x), kmx1 = bf16_to_f32(mxp[0].y);
+                const float kmx2 = bf16_to_f32(mxp[1].x), kmx3 = bf16_to_f32(mxp[1].y);
+
+                auto hi_prod = [](float a0, float a1, float b0, float b1) -> float {
+                    return fmaxf(fmaxf(a0 * b0, a0 * b1), fmaxf(a1 * b0, a1 * b1));
+                };
+                float dot = hi_prod(qmn0, qmx0, kmn0, kmx0) + hi_prod(qmn1, qmx1, kmn1, kmx1) +
+                            hi_prod(qmn2, qmx2, kmn2, kmx2) + hi_prod(qmn3, qmx3, kmn3, kmx3);
+                float sc = warp_sum(dot) * INV_SQRT128;
+                if (lane == 0) {
+                    if (kv_logit_bias) sc += kv_logit_bias[blk << 6];
+                    s_scores[mi] = sc;
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                for (int k = 0; k < SP_TOPK; ++k) {
+                    heap_v[k] = -FLT_MAX;
+                    heap_i[k] = mid_base + k;
+                }
+                for (int mi = 0; mi < mid_cnt; ++mi) {
+                    const float v = s_scores[mi];
+                    if (v <= heap_v[0]) continue;
+                    heap_v[0] = v;
+                    heap_i[0] = mid_base + mi;
+                    int p = 0;
+                    while (true) {
+                        int l = 2 * p + 1;
+                        if (l >= SP_TOPK) break;
+                        int r = l + 1;
+                        int sm = (r < SP_TOPK && heap_v[r] < heap_v[l]) ? r : l;
+                        if (heap_v[p] <= heap_v[sm]) break;
+                        float tv = heap_v[p]; heap_v[p] = heap_v[sm]; heap_v[sm] = tv;
+                        int32_t ti = heap_i[p]; heap_i[p] = heap_i[sm]; heap_i[sm] = ti;
+                        p = sm;
+                    }
+                }
+                int out_n = 0;
+                for (int b = 0; b < SP_SINK; ++b) s_sel_blks[out_n++] = b;
+                for (int k = 0; k < SP_TOPK; ++k) s_sel_blks[out_n++] = heap_i[k];
+                for (int b = rec_beg; b <= last_blk && out_n < 192; ++b) s_sel_blks[out_n++] = b;
+                s_n_sel = out_n;
+            }
+            __syncthreads();
+        }
+        num_k_tiles = s_n_sel * 2;
+    }
+
+    for (int kt_idx = 0; kt_idx < num_k_tiles; ++kt_idx) {
+        const int k0 = SPARSE_PREFILL
+            ? ((s_sel_blks[kt_idx >> 1] << 6) + ((kt_idx & 1) << 5))
+            : (k_min + kt_idx * BK);
+        if constexpr (SPARSE_PREFILL) {
+            if (k0 > k_max) continue;
+        }
         const int k_cnt = min(BK, k_max - k0 + 1);
 
         // 2. Coalesced load of K[BK][128] into s_kv.k (+ optional KV logit bias into LDS)
@@ -1713,7 +1831,8 @@ __global__ void __launch_bounds__(BQ_WARPS * 32) inkling2_flash_attn_wmma_d128_k
         fa_f32x8_t s_acc1 = {0,0,0,0,0,0,0,0};
 #pragma unroll 1
         for (int d = 0; d < 8; ++d) {
-            const fa_bf16x16_t q_frag = fa_ld_bf16x16(&s_q[q_local][d * 16]);
+            const int q_col = (Q_STRIDE == 128) ? ((d ^ (q_local & 3)) * 16) : (d * 16);
+            const fa_bf16x16_t q_frag = fa_ld_bf16x16(&s_q[q_local][q_col]);
             const fa_bf16x16_t k_frag0 = fa_ld_bf16x16(&s_kv.k[l16][d * 16]);
             const fa_bf16x16_t k_frag1 = fa_ld_bf16x16(&s_kv.k[16 + l16][d * 16]);
             s_acc0 = fa_wmma_16x16x16(k_frag0, q_frag, s_acc0);
@@ -3785,7 +3904,12 @@ void launch_inkling2_attention_bf16(
     if (num_tokens <= 0 || head_dim != 128) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (num_tokens >= 16 && d_pos == nullptr) {
-        if (num_tokens >= 128) {
+        static const int env_fa_bq = []() {
+            const char* e = std::getenv("NEFON_INK2_FA_BQ");
+            return e ? std::atoi(e) : 0;
+        }();
+        const bool use_bq128 = (env_fa_bq == 64) ? false : (num_tokens >= 128);
+        if (use_bq128) {
             dim3 grid(num_q_heads, (num_tokens + 127) / 128);
             inkling2_flash_attn_wmma_d128_kernel<false, 8><<<grid, 256, 0, stream>>>(
                 q, k_cache, v_cache, nullptr, nullptr, rel_logits, sinks, out,
@@ -3881,11 +4005,27 @@ void launch_inkling2_attention_int8kv(
     if (num_tokens <= 0 || head_dim != 128) return;
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (num_tokens >= 16 && d_pos == nullptr) {
-        if (num_tokens >= 128) {
+        static const int env_fa_bq = []() {
+            const char* e = std::getenv("NEFON_INK2_FA_BQ");
+            return e ? std::atoi(e) : 0;
+        }();
+        static const bool env_sp_prefill = []() {
+            const char* e = std::getenv("NEFON_INK2_SPARSE_PREFILL");
+            return !(e && e[0] == '0');
+        }();
+        const bool use_bq128 = (env_fa_bq == 64) ? false : (num_tokens >= 128);
+        if (use_bq128) {
             dim3 grid(num_q_heads, (num_tokens + 127) / 128);
-            inkling2_flash_attn_wmma_d128_kernel<true, 8><<<grid, 256, 0, stream>>>(
-                q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out,
-                num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
+            if (env_sp_prefill && sliding_window <= 0 && k_blk_min != nullptr && k_blk_max != nullptr && start_pos >= 12288) {
+                inkling2_flash_attn_wmma_d128_kernel<true, 8, true><<<grid, 256, 0, stream>>>(
+                    q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out,
+                    num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window,
+                    kv_logit_bias, k_blk_min, k_blk_max);
+            } else {
+                inkling2_flash_attn_wmma_d128_kernel<true, 8, false><<<grid, 256, 0, stream>>>(
+                    q, k_cache_i8, v_cache_i8, k_scale, v_scale, rel_logits, sinks, out,
+                    num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, kv_logit_bias);
+            }
         } else {
             dim3 grid(num_q_heads, (num_tokens + 63) / 64);
             inkling2_flash_attn_wmma_d128_kernel<true, 4><<<grid, 128, 0, stream>>>(
