@@ -426,6 +426,15 @@ __device__ __forceinline__ float dot8_i8_f16(uint2 w8, uint4 x8) {
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+__device__ __forceinline__ wmma_hv_t ld_wmma_hv_smem(const half* p, int hi) {
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+    return *reinterpret_cast<const wmma_hv_t*>(p + hi * 8);
+#else
+    (void)hi;
+    return *reinterpret_cast<const wmma_hv_t*>(p);
+#endif
+}
+
 __device__ __forceinline__ wmma_hv_t ld_wmma_hv_i8(const int8_t* p, int hi) {
 #if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
     const uint2 w8 = __ldg(reinterpret_cast<const uint2*>(p + hi * 8));
@@ -763,14 +772,16 @@ void gr_down_inject_mma_i8_kernel(
     }
 }
 
-template <int M_FIXED>
+template <int M_FIXED, int K_SPLITS = 0>
 __global__ __launch_bounds__(256)
 void gr_up_mma_i8_128cta_fused_kernel(
-    const half* __restrict__ t_f16,      // [M, 256]
-    const int8_t* __restrict__ up_i8,    // [4, 2048, 256]
-    const float* __restrict__ up_scale,  // [4, 2048]
-    const half* __restrict__ normed_f16, // [M, 4, 2048]
-    half* __restrict__ mixed_f16         // [M, 2048]
+    const half* __restrict__ t_f16,       // [M, 256] (used when K_SPLITS == 0)
+    const int8_t* __restrict__ up_i8,     // [4, 2048, 256]
+    const float* __restrict__ up_scale,   // [4, 2048]
+    const half* __restrict__ normed_f16,  // [M, 4, 2048]
+    half* __restrict__ mixed_f16,         // [M, 2048]
+    const float* __restrict__ partials     = nullptr, // [K_SPLITS, M, 260] (used when K_SPLITS > 0)
+    float* __restrict__ post_out_f32       = nullptr  // [M, 4] or nullptr
 ) {
     constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
     constexpr int R = ModelConfig::HC_RANK;     // 256
@@ -784,20 +795,51 @@ void gr_up_mma_i8_128cta_fused_kernel(
     const int tid_g  = lane & 3;
     const int k_base = kh * 128;
 
+    __shared__ half  s_t[K_SPLITS > 0 ? M_FIXED : 1][K_SPLITS > 0 ? 256 : 1];
     __shared__ float s_g[4][2][M_FIXED][16];
+
+    if constexpr (K_SPLITS > 0) {
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < K_SPLITS; ++ks) {
+                tot += __ldg(partials + (ks * M_FIXED + m) * 260 + tid);
+            }
+            const float sc = tot * 0.25f;
+            s_t[m][tid] = __float2half(sc / (1.0f + __expf(-sc)));
+        }
+        if (blockIdx.x == 0 && post_out_f32 != nullptr && tid < M_FIXED * 4) {
+            const int m = tid >> 2;
+            const int r = tid & 3;
+            float tot = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < K_SPLITS; ++ks) {
+                tot += __ldg(partials + (ks * M_FIXED + m) * 260 + 256 + r);
+            }
+            const float sc = tot * 0.25f;
+            post_out_f32[m * 4 + r] = 2.0f / (1.0f + __expf(-sc));
+        }
+        __syncthreads();
+    }
+
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     {
         const int l16 = lane & 15;
         const int hi  = lane >> 4;
         const int8_t* w_ptr = up_i8 + (static_cast<size_t>(h) * D + d_base + l16) * R;
         const bool vb = (l16 < M_FIXED);
-        const half* t_wptr = vb ? (t_f16 + static_cast<size_t>(l16) * R) : t_f16;
+        const half* t_wptr = (K_SPLITS > 0)
+            ? (vb ? &s_t[l16][0] : &s_t[0][0])
+            : (vb ? (t_f16 + static_cast<size_t>(l16) * R) : t_f16);
         wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         const wmma_hv_t zero_hv = {};
         #pragma unroll
         for (int k = 0; k < 128; k += 16) {
             const wmma_hv_t a_hv = ld_wmma_hv_i8(w_ptr + k_base + k, hi);
-            const wmma_hv_t b_hv = vb ? ld_wmma_hv(t_wptr + k_base + k, hi) : zero_hv;
+            const wmma_hv_t b_hv = vb
+                ? ((K_SPLITS > 0) ? ld_wmma_hv_smem(t_wptr + k_base + k, hi) : ld_wmma_hv(t_wptr + k_base + k, hi))
+                : zero_hv;
             wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
         }
         if (vb) {
@@ -812,7 +854,9 @@ void gr_up_mma_i8_128cta_fused_kernel(
     const int8_t* w0_ptr = up_i8 + (static_cast<size_t>(h) * D + d_base + gid) * R;
     const int8_t* w1_ptr = up_i8 + (static_cast<size_t>(h) * D + d_base + gid + 8) * R;
     const bool valid_b = (gid < M_FIXED);
-    const half* t_ptr  = valid_b ? (t_f16 + static_cast<size_t>(gid) * R) : t_f16;
+    const half* t_ptr  = (K_SPLITS > 0)
+        ? (valid_b ? &s_t[gid][0] : &s_t[0][0])
+        : (valid_b ? (t_f16 + static_cast<size_t>(gid) * R) : t_f16);
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     #pragma unroll
@@ -822,8 +866,8 @@ void gr_up_mma_i8_128cta_fused_kernel(
         uint32_t a2 = ld_half2_from_i8(w0_ptr + kc + 8);
         uint32_t a1 = ld_half2_from_i8(w1_ptr + kc);
         uint32_t a3 = ld_half2_from_i8(w1_ptr + kc + 8);
-        uint32_t b0 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(t_ptr + kc))     : 0u;
-        uint32_t b1 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(t_ptr + kc + 8)) : 0u;
+        uint32_t b0 = valid_b ? ((K_SPLITS > 0) ? *reinterpret_cast<const uint32_t*>(t_ptr + kc) : __ldg(reinterpret_cast<const uint32_t*>(t_ptr + kc))) : 0u;
+        uint32_t b1 = valid_b ? ((K_SPLITS > 0) ? *reinterpret_cast<const uint32_t*>(t_ptr + kc + 8) : __ldg(reinterpret_cast<const uint32_t*>(t_ptr + kc + 8))) : 0u;
         mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
     }
     const float sc0 = up_scale[static_cast<size_t>(h) * D + d_base + gid];
@@ -1307,10 +1351,9 @@ void launch_gated_residual_mix(
             if (use_i8) {
                 gr_down_inject_mma_i8_kernel<MF, K_SPLITS><<<dim3(down_tiles, K_SPLITS), 128, 0, stream>>>(
                     normed_f16, gr.down_i8, gr.down_scale, gr.inject, partials);
-                gr_down_mma_epilogue_kernel<MF, K_SPLITS><<<MF, 260, 0, stream>>>(
-                    partials, t_f16, out_post_f32, down_rows);
-                gr_up_mma_i8_128cta_fused_kernel<MF><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
-                    t_f16, gr.up_i8, gr.up_scale, normed_f16, out_mixed_f16);
+                gr_up_mma_i8_128cta_fused_kernel<MF, K_SPLITS><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
+                    nullptr, gr.up_i8, gr.up_scale, normed_f16, out_mixed_f16,
+                    partials, gr.has_inject ? out_post_f32 : nullptr);
             } else {
                 gr_down_inject_mma_kernel<MF, K_SPLITS><<<dim3(down_tiles, K_SPLITS), 128, 0, stream>>>(
                     normed_f16, gr.down, gr.inject, partials);
