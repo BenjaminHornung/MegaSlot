@@ -368,19 +368,19 @@ private:
     int32_t*       d_m1_seq16_  = nullptr;      // static [0, 1, ..., 15] on GPU
     cudaGraphExec_t graph_m1_exec_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}}; // [committed_slot][is_sparse]
 
-    // Static CUDA Graph for M=2..8 Speculative Target Verify (eliminates ~1,000 eager kernel launches!)
+    // Static CUDA/HIP Graph for M=2..16 Speculative Target Verify (eliminates ~1,000 eager kernel launches!)
     struct alignas(256) VerifyInputPacket {
-        __nv_bfloat16 embed[8 * ModelConfig::HIDDEN_SIZE];
-        int16_t       ngram_rows[8 * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
+        __nv_bfloat16 embed[DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::HIDDEN_SIZE];
+        int16_t       ngram_rows[DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
         int32_t       past_len;
-        int32_t       branch_b_idx; // 0 = linear chain; >0 (== M-1) = slot forks from anchor 0
+        int32_t       branch_b_idx; // 0 = linear; >0 = branch_b_start | (fork_depth << 8)
         int32_t       _pad[14];
     };
     VerifyInputPacket* h_ver_pkt_   = nullptr;
     VerifyInputPacket* d_ver_pkt_   = nullptr;
-    int32_t*           d_ver_inv_   = nullptr; // static [0..127]
-    int32_t*           d_ver_heads_ = nullptr; // static [0..15 repeated 8x]
-    cudaGraphExec_t graph_ver_exec_[2][9][2] = {}; // [committed_slot][M in 1..8][is_sparse]
+    int32_t*           d_ver_inv_   = nullptr; // static [0..MAX_VERIFY_TOK*16-1]
+    int32_t*           d_ver_heads_ = nullptr; // static [0..15 repeated MAX_VERIFY_TOK x]
+    cudaGraphExec_t graph_ver_exec_[2][DualSlotRecurrentState::MAX_VERIFY_TOK + 1][2] = {}; // [committed_slot][M][is_sparse]
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;

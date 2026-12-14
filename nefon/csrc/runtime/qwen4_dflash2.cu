@@ -1287,6 +1287,7 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
     d_topk_blk_v_  = arena.alloc_typed<float>(MAX_DRAFT * 64 * SEL_TOP_K, "df2_tk1_v");
     d_cand_ids_    = arena.alloc_typed<int32_t>(MAX_DRAFT * SEL_TOP_K, "df2_cid");
     d_cand_vals_   = arena.alloc_typed<float>(MAX_DRAFT * SEL_TOP_K, "df2_cval");
+    d_branch_b_probs_ = arena.alloc_typed<float>(MAX_DRAFT * SEL_TOP_K, "df2_bbp");
 
     HF_CUDA_CHECK(cudaMallocHost(&h_stage_, sizeof(PinnedStage)));
     std::memset(h_stage_, 0, sizeof(PinnedStage));
@@ -1651,10 +1652,13 @@ int Qwen4DFlash2::select_candidates(
     int64_t prev_tok = anchor_token;
     float cum_conf = 1.0f;
     int actual_k = 0;
-    last_slot0_alt_tok_ = -1;
-    last_slot0_p1_ = 1.0f;
-    last_slot0_p2_ = 0.0f;
-    for (int e = 0; e < MAX_DRAFT; ++e) last_slot_confs_[e] = 0.0f;
+    last_draft_k_ = draft_k;
+    for (int e = 0; e < MAX_DRAFT; ++e) {
+        last_slot_alt_tok_[e] = -1;
+        last_slot_p1_[e] = 1.0f;
+        last_slot_p2_[e] = 0.0f;
+        last_slot_confs_[e] = 0.0f;
+    }
     for (int e = 0; e < draft_k; ++e) {
         float pred_mul[SEL_RANK];
         const bool valid_prev = (h_pred_codebook_ && prev_tok >= 0 && prev_tok < codebook_vocab_);
@@ -1731,8 +1735,8 @@ int Qwen4DFlash2::select_candidates(
                 if (r <= cum) break;
             }
             p_chosen = probs[chosen];
-            if (e == 0) {
-                last_slot0_p1_ = probs[chosen];
+            last_slot_p1_[e] = probs[chosen];
+            {
                 float best_alt_p = -1.0f;
                 int alt_c = -1;
                 for (int c = 0; c < SEL_TOP_K; ++c) {
@@ -1742,8 +1746,8 @@ int Qwen4DFlash2::select_candidates(
                     }
                 }
                 if (alt_c >= 0 && best_alt_p > 0.0f) {
-                    last_slot0_alt_tok_ = int64_t(h_cids[0][alt_c]);
-                    last_slot0_p2_ = best_alt_p;
+                    last_slot_alt_tok_[e] = int64_t(h_cids[e][alt_c]);
+                    last_slot_p2_[e] = best_alt_p;
                 }
             }
         } else {
@@ -1758,12 +1762,10 @@ int Qwen4DFlash2::select_candidates(
                 }
             }
             p_chosen = (ssum > 0.0f) ? (1.0f / ssum) : 1.0f;
-            if (e == 0) {
-                last_slot0_p1_ = p_chosen;
-                if (second_c >= 0 && ssum > 0.0f) {
-                    last_slot0_alt_tok_ = int64_t(h_cids[0][second_c]);
-                    last_slot0_p2_ = std::exp(second_sc - max_sc) / ssum;
-                }
+            last_slot_p1_[e] = p_chosen;
+            if (second_c >= 0 && ssum > 0.0f) {
+                last_slot_alt_tok_[e] = int64_t(h_cids[e][second_c]);
+                last_slot_p2_[e] = std::exp(second_sc - max_sc) / ssum;
             }
         }
         prev_tok = int64_t(h_cids[e][chosen]);
@@ -1781,6 +1783,128 @@ int Qwen4DFlash2::select_candidates(
             cudaMemcpyHostToDevice, stream));
     }
     return actual_k;
+}
+
+int Qwen4DFlash2::rollout_branch_b(
+    int fork_depth,
+    int64_t alt_tok,
+    int max_b_len,
+    float temperature,
+    uint64_t rng_seed,
+    int64_t* out_branch_b,
+    float* out_branch_confs,
+    float top_p,
+    int top_k)
+{
+    if (!loaded_ || !h_stage_ || fork_depth < 0 || fork_depth >= last_draft_k_ || max_b_len <= 0) {
+        return 0;
+    }
+    out_branch_b[0] = alt_tok;
+    if (out_branch_confs) out_branch_confs[0] = last_slot_p2_[fork_depth];
+    int b_len = 1;
+    const int max_e = std::min(last_draft_k_, fork_depth + max_b_len);
+    if (b_len >= max_b_len || fork_depth + 1 >= max_e) return b_len;
+
+    const auto& h_cids     = h_stage_->cids;
+    const auto& h_cvals    = h_stage_->cvals;
+    const auto& h_sel_bf16 = h_stage_->sel_bf16;
+
+    uint64_t rng = rng_seed ? (rng_seed ^ 0xA5A5A5A59E3779B9ULL) : 0x517CC1B727220A95ULL;
+    auto next_u01 = [&]() -> float {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return float(rng & 0xFFFFFFu) / float(0x1000000u);
+    };
+
+    int64_t prev_tok = alt_tok;
+    float cum_conf = 1.0f;
+    for (int e = fork_depth + 1; e < max_e; ++e) {
+        float pred_mul[SEL_RANK];
+        const bool valid_prev = (h_pred_codebook_ && prev_tok >= 0 && prev_tok < codebook_vocab_);
+        if (valid_prev) {
+            const uint16_t* prow = h_pred_codebook_ + size_t(prev_tok) * SEL_RANK;
+            for (int r = 0; r < SEL_RANK; ++r) {
+                pred_mul[r] = host_bf16_bits_to_f32(prow[r]) * host_bf16_bits_to_f32(h_sel_bf16[e][r]);
+            }
+        }
+        float scores[SEL_TOP_K];
+        float max_sc = -FLT_MAX;
+        int best_c = 0;
+        for (int c = 0; c < SEL_TOP_K; ++c) {
+            float sc = h_cvals[e][c];
+            const int32_t cid = h_cids[e][c];
+            if (valid_prev && h_succ_codebook_ && cid >= 0 && cid < codebook_vocab_) {
+                const uint16_t* srow = h_succ_codebook_ + size_t(cid) * SEL_RANK;
+                float dot = 0.0f;
+                for (int r = 0; r < SEL_RANK; ++r) {
+                    dot += pred_mul[r] * host_bf16_bits_to_f32(srow[r]);
+                }
+                sc += dot;
+            }
+            scores[c] = sc;
+            if (sc > max_sc) { max_sc = sc; best_c = c; }
+        }
+
+        int chosen = best_c;
+        float p_chosen = 1.0f;
+        if (temperature > 1e-5f) {
+            const float inv_t = 1.0f / temperature;
+            float probs[SEL_TOP_K];
+            float sum = 0.0f;
+            for (int c = 0; c < SEL_TOP_K; ++c) {
+                probs[c] = std::exp((scores[c] - max_sc) * inv_t);
+                sum += probs[c];
+            }
+            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / float(SEL_TOP_K));
+            for (int c = 0; c < SEL_TOP_K; ++c) probs[c] *= inv_sum;
+
+            const int eff_k = (top_k > 0 && top_k < SEL_TOP_K) ? top_k : SEL_TOP_K;
+            const bool do_top_p = (top_p > 0.0f && top_p < 0.9999f);
+            if (eff_k < SEL_TOP_K || do_top_p) {
+                int order[SEL_TOP_K];
+                for (int c = 0; c < SEL_TOP_K; ++c) order[c] = c;
+                std::sort(order, order + SEL_TOP_K, [&](int a, int b) { return probs[a] > probs[b]; });
+                float kept_sum = 0.0f;
+                int keep_n = 0;
+                for (int i = 0; i < eff_k; ++i) {
+                    kept_sum += probs[order[i]];
+                    ++keep_n;
+                    if (do_top_p && kept_sum >= top_p) break;
+                }
+                for (int i = keep_n; i < SEL_TOP_K; ++i) probs[order[i]] = 0.0f;
+                const float inv_k = (kept_sum > 0.0f) ? (1.0f / kept_sum) : 1.0f;
+                for (int c = 0; c < SEL_TOP_K; ++c) probs[c] *= inv_k;
+            }
+            for (int c = 0; c < SEL_TOP_K; ++c) h_branch_b_probs_[b_len - 1][c] = probs[c];
+            float r = next_u01();
+            float cum = 0.0f;
+            for (int c = 0; c < SEL_TOP_K; ++c) {
+                if (probs[c] <= 0.0f) continue;
+                cum += probs[c];
+                chosen = c;
+                if (r <= cum) break;
+            }
+            p_chosen = probs[chosen];
+        } else {
+            float ssum = 0.0f;
+            for (int c = 0; c < SEL_TOP_K; ++c) ssum += std::exp(scores[c] - max_sc);
+            p_chosen = (ssum > 0.0f) ? (1.0f / ssum) : 1.0f;
+        }
+        cum_conf *= p_chosen;
+        if (cum_conf < 0.12f) break;
+        prev_tok = int64_t(h_cids[e][chosen]);
+        out_branch_b[b_len] = prev_tok;
+        if (out_branch_confs) out_branch_confs[b_len] = p_chosen;
+        ++b_len;
+    }
+    return b_len;
+}
+
+void Qwen4DFlash2::upload_branch_b_probs(int /*fork_depth*/, int b_len, cudaStream_t stream) {
+    if (b_len <= 1 || !d_branch_b_probs_) return;
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_branch_b_probs_, h_branch_b_probs_,
+        static_cast<size_t>(b_len - 1) * SEL_TOP_K * sizeof(float),
+        cudaMemcpyHostToDevice, stream));
 }
 
 } // namespace hf
