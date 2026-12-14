@@ -1240,8 +1240,9 @@ __global__ void softcapped_swiglu_bf16_kernel(
 // ---------------------------------------------------------------------------
 // 9. Top-K Router (128 experts, top-8, sigmoid + bias, route_scale)
 // ---------------------------------------------------------------------------
-__global__ void router_topk_f32_kernel(
-    const float* __restrict__ logits,
+template <typename LogitT = float>
+__global__ void router_topk_kernel(
+    const LogitT* __restrict__ logits,
     const float* __restrict__ bias,
     int32_t* __restrict__ out_indices,
     float* __restrict__ out_weights,
@@ -1250,7 +1251,11 @@ __global__ void router_topk_f32_kernel(
     float route_scale)
 {
     const int t = blockIdx.x;
-    const float* row = logits + (size_t)t * num_experts;
+    const LogitT* row = logits + (size_t)t * num_experts;
+    auto rd_logit = [&](int e) -> float {
+        if constexpr (sizeof(LogitT) == 2) return bf16_to_f32(row[e]);
+        else return row[e];
+    };
 
     // Fast Wave32 register-only Top-K for num_experts <= 128 (4 experts/lane, 0 LDS, exact lower-index tie-break)
     if (num_experts <= 128 && top_k <= 16) {
@@ -1261,7 +1266,7 @@ __global__ void router_topk_f32_kernel(
         for (int j = 0; j < 4; ++j) {
             const int e = lane + j * 32;
             if (e < num_experts) {
-                const float s = 1.0f / (1.0f + __expf(-row[e]));
+                const float s = 1.0f / (1.0f + __expf(-rd_logit(e)));
                 sc[j] = s;
                 bi[j] = s + (bias ? bias[e] : 0.0f);
             } else {
@@ -1324,7 +1329,7 @@ __global__ void router_topk_f32_kernel(
     __shared__ float s_biased[256];
 
     for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
-        const float sc = 1.0f / (1.0f + expf(-row[e]));
+        const float sc = 1.0f / (1.0f + expf(-rd_logit(e)));
         s_scores[e] = sc;
         s_biased[e] = sc + (bias ? bias[e] : 0.0f);
     }
@@ -3652,7 +3657,25 @@ void launch_router_topk_f32(
     cudaStream_t stream)
 {
     if (num_tokens <= 0) return;
-    router_topk_f32_kernel<<<num_tokens, 128, 0, stream>>>(
+    const int threads = (num_experts <= 128 && top_k <= 16) ? 32 : 128;
+    router_topk_kernel<float><<<num_tokens, threads, 0, stream>>>(
+        logits, bias, out_indices, out_weights, num_experts, top_k, route_scale);
+}
+
+void launch_router_topk_bf16(
+    const __nv_bfloat16* logits,
+    const float* bias,
+    int32_t* out_indices,
+    float* out_weights,
+    int num_tokens,
+    int num_experts,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return;
+    const int threads = (num_experts <= 128 && top_k <= 16) ? 32 : 128;
+    router_topk_kernel<__nv_bfloat16><<<num_tokens, threads, 0, stream>>>(
         logits, bias, out_indices, out_weights, num_experts, top_k, route_scale);
 }
 

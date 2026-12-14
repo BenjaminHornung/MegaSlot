@@ -785,7 +785,7 @@ void Inkling2Engine::run_layer(
     const bool is_block_boundary = (lw.layer_idx % cfg.n_layers_per_attn_res_block) == 0;
 
     const char* lprof_env = std::getenv("NEFON_INK2_LAYER_PROF");
-    const bool lprof = (lprof_env != nullptr) &&
+    const bool lprof = (lprof_env != nullptr) && (d_pos == nullptr) &&
         ((num_tokens >= 256 && logical_idx == 20) ||
          (lprof_env[0] == 'a' && (logical_idx == 1 || logical_idx == 5 || logical_idx == 20 || logical_idx == 23)));
     cudaEvent_t ev[11]{};
@@ -1091,17 +1091,32 @@ void Inkling2Engine::run_layer(
 
     // 8. Sparse MoE Router (BF16 WMMA on prefill, FP32 on decode) + NVFP4 / MXFP8 Experts + Post-MLP ShortConv
     if (num_tokens >= 16 && lw.router_weight_bf16 != nullptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // Emit BF16 output with FP32 accumulation to avoid RDNA3 rocBLAS BF16->F32 fallback across all 48 layers.
+        __nv_bfloat16* d_router_bf16 = reinterpret_cast<__nv_bfloat16*>(d_router_logits_);
+        gemm_bf16(d_proj_bf16_, lw.router_weight_bf16, d_router_bf16, num_tokens, cfg.n_routed_experts, H);
+        launch_router_topk_bf16(
+            d_router_bf16, lw.router_bias, d_topk_idx_, d_topk_w_,
+            num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
+#else
         gemm_bf16_to_f32(d_proj_bf16_, lw.router_weight_bf16, d_router_logits_, num_tokens, cfg.n_routed_experts, H);
+        launch_router_topk_f32(
+            d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
+            num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
+#endif
     } else if (num_tokens <= 8 && (H % 8) == 0) {
         launch_gemm_bf16_wf32_to_f32_small_m(
             d_proj_bf16_, lw.router_weight, d_router_logits_, num_tokens, cfg.n_routed_experts, H, stream_);
+        launch_router_topk_f32(
+            d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
+            num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
     } else {
         launch_bf16_to_f32(d_proj_bf16_, d_router_x_, int(th), stream_);
         gemm_f32(d_router_x_, lw.router_weight, d_router_logits_, num_tokens, cfg.n_routed_experts, H);
+        launch_router_topk_f32(
+            d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
+            num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
     }
-    launch_router_topk_f32(
-        d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
-        num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
     mark(8); // after router+topk
 
     bool fused_mlp_sconv = false;

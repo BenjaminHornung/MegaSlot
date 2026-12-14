@@ -425,6 +425,17 @@ void launch_router_topk_f32(
     float route_scale,
     cudaStream_t stream);
 
+void launch_router_topk_bf16(
+    const __nv_bfloat16* logits,
+    const float* bias,
+    int32_t* out_indices,
+    float* out_weights,
+    int num_tokens,
+    int num_experts,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream);
+
 // Softcap in-place: x = tanh(x / cap) * cap
 void launch_softcap_f32(
     float* x,
