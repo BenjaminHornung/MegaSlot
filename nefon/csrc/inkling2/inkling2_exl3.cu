@@ -1183,11 +1183,12 @@ void moe_exl3_w13_small_batch_kernel(
     const int lane = tid & 31;
     const int k0   = (lane & 3) << 1;
 
+    constexpr int SB_BM = 8;
     __shared__ union {
-        struct { half g[4][128]; half u[4][128]; } in;     // 2 KiB
-        struct { float g[4][128]; float u[4][128]; } out;  // 4 KiB
+        struct { half g[SB_BM][128]; half u[SB_BM][128]; } in;     // 4 KiB
+        struct { float g[SB_BM][128]; float u[SB_BM][128]; } out;  // 8 KiB
     } smem;
-    __shared__ int32_t s_pairs[4];
+    __shared__ int32_t s_pairs[SB_BM];
 
     const int n_tiles = inter >> 4;
     const int k_tiles = H >> 4;
@@ -1204,13 +1205,15 @@ void moe_exl3_w13_small_batch_kernel(
     const half* d_suh = down_suh ? (down_suh + static_cast<size_t>(e) * inter + (nb << 7)) : nullptr;
     const Dq6LaneMeta m6(lane);
 
-    for (int base_p = beg; base_p < end; base_p += 4) {
-        const int m_cnt = min(4, end - base_p);
+    for (int base_p = beg; base_p < end; base_p += SB_BM) {
+        const int m_cnt = min(SB_BM, end - base_p);
         if (tid < m_cnt) s_pairs[tid] = sorted_pairs[base_p + tid];
         __syncthreads();
 
-        float ga0[4] = {0.f, 0.f, 0.f, 0.f}, ga1[4] = {0.f, 0.f, 0.f, 0.f};
-        float ua0[4] = {0.f, 0.f, 0.f, 0.f}, ua1[4] = {0.f, 0.f, 0.f, 0.f};
+        float ga0[SB_BM] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float ga1[SB_BM] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float ua0[SB_BM] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float ua1[SB_BM] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
         for (int kb = 0; kb < k_blks; ++kb) {
             const int col = (kb << 7) + (lane << 2);
@@ -1218,32 +1221,31 @@ void moe_exl3_w13_small_batch_kernel(
             if (warp < m_cnt) {
                 const int tok = s_pairs[warp] >> 4;
                 const uint2 xv = *reinterpret_cast<const uint2*>(x + static_cast<size_t>(tok) * H + col);
-                const uint2 sv = *reinterpret_cast<const uint2*>(g_suh + col);
                 const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
-                const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
-                const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
-                float g0 = __bfloat162float(xb[0]) * __low2float(s0), g1 = __bfloat162float(xb[1]) * __high2float(s0);
-                float g2 = __bfloat162float(xb[2]) * __low2float(s1), g3 = __bfloat162float(xb[3]) * __high2float(s1);
+                const float xf0 = __bfloat162float(xb[0]), xf1 = __bfloat162float(xb[1]);
+                const float xf2 = __bfloat162float(xb[2]), xf3 = __bfloat162float(xb[3]);
+
+                const uint2 gsv = *reinterpret_cast<const uint2*>(g_suh + col);
+                const half2 gs0 = *reinterpret_cast<const half2*>(&gsv.x);
+                const half2 gs1 = *reinterpret_cast<const half2*>(&gsv.y);
+                float g0 = xf0 * __low2float(gs0), g1 = xf1 * __high2float(gs0);
+                float g2 = xf2 * __low2float(gs1), g3 = xf3 * __high2float(gs1);
                 wht128_warp_f32(g0, g1, g2, g3, lane);
-                uint2 ov;
-                half2 h0 = __floats2half2_rn(g0, g1), h1 = __floats2half2_rn(g2, g3);
-                ov.x = *reinterpret_cast<const uint32_t*>(&h0); ov.y = *reinterpret_cast<const uint32_t*>(&h1);
-                *reinterpret_cast<uint2*>(&smem.in.g[warp][loc]) = ov;
-            } else if (warp >= 4 && (warp - 4) < m_cnt) {
-                const int m = warp - 4;
-                const int tok = s_pairs[m] >> 4;
-                const uint2 xv = *reinterpret_cast<const uint2*>(x + static_cast<size_t>(tok) * H + col);
-                const uint2 sv = *reinterpret_cast<const uint2*>(u_suh + col);
-                const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
-                const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
-                const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
-                float u0 = __bfloat162float(xb[0]) * __low2float(s0), u1 = __bfloat162float(xb[1]) * __high2float(s0);
-                float u2 = __bfloat162float(xb[2]) * __low2float(s1), u3 = __bfloat162float(xb[3]) * __high2float(s1);
+                uint2 gov;
+                half2 gh0 = __floats2half2_rn(g0, g1), gh1 = __floats2half2_rn(g2, g3);
+                gov.x = *reinterpret_cast<const uint32_t*>(&gh0); gov.y = *reinterpret_cast<const uint32_t*>(&gh1);
+                *reinterpret_cast<uint2*>(&smem.in.g[warp][loc]) = gov;
+
+                const uint2 usv = *reinterpret_cast<const uint2*>(u_suh + col);
+                const half2 us0 = *reinterpret_cast<const half2*>(&usv.x);
+                const half2 us1 = *reinterpret_cast<const half2*>(&usv.y);
+                float u0 = xf0 * __low2float(us0), u1 = xf1 * __high2float(us0);
+                float u2 = xf2 * __low2float(us1), u3 = xf3 * __high2float(us1);
                 wht128_warp_f32(u0, u1, u2, u3, lane);
-                uint2 ov;
-                half2 h0 = __floats2half2_rn(u0, u1), h1 = __floats2half2_rn(u2, u3);
-                ov.x = *reinterpret_cast<const uint32_t*>(&h0); ov.y = *reinterpret_cast<const uint32_t*>(&h1);
-                *reinterpret_cast<uint2*>(&smem.in.u[m][loc]) = ov;
+                uint2 uov;
+                half2 uh0 = __floats2half2_rn(u0, u1), uh1 = __floats2half2_rn(u2, u3);
+                uov.x = *reinterpret_cast<const uint32_t*>(&uh0); uov.y = *reinterpret_cast<const uint32_t*>(&uh1);
+                *reinterpret_cast<uint2*>(&smem.in.u[warp][loc]) = uov;
             }
             // Prefetch first gate+up trellis tile while threads finish WHT-128!
             const int kt0 = kb << 3;
@@ -1271,7 +1273,7 @@ void moe_exl3_w13_small_batch_kernel(
                     dq8_mul1_6bit_vara_mma_a(g_base + kt * kt_stride, m6, a0, a1, a2, a3);
                 }
                 #pragma unroll
-                for (int m = 0; m < 4; ++m) {
+                for (int m = 0; m < SB_BM; ++m) {
                     if (m < m_cnt) {
 #if defined(__HIP_PLATFORM_AMD__)
                         const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(&smem.in.g[m][k_off]);
@@ -1299,7 +1301,7 @@ void moe_exl3_w13_small_batch_kernel(
                     dq8_mul1_6bit_vara_mma_a(u_base + kt * kt_stride, m6, a0, a1, a2, a3);
                 }
                 #pragma unroll
-                for (int m = 0; m < 4; ++m) {
+                for (int m = 0; m < SB_BM; ++m) {
                     if (m < m_cnt) {
 #if defined(__HIP_PLATFORM_AMD__)
                         const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(&smem.in.u[m][k_off]);
@@ -1323,7 +1325,7 @@ void moe_exl3_w13_small_batch_kernel(
         }
 
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < SB_BM; ++m) {
             if (m < m_cnt) {
                 #pragma unroll
                 for (int off = 2; off > 0; off >>= 1) {
@@ -1408,11 +1410,12 @@ void moe_exl3_w2_small_batch_kernel(
     const int lane = tid & 31;
     const int k0   = (lane & 3) << 1;
 
+    constexpr int SB_BM = 8;
     __shared__ union {
-        half  in[4][128];  // 1 KiB
-        float out[4][128]; // 2 KiB
+        half  in[SB_BM][128];  // 2 KiB
+        float out[SB_BM][128]; // 4 KiB
     } smem;
-    __shared__ int32_t s_pairs[4];
+    __shared__ int32_t s_pairs[SB_BM];
 
     const int n_tiles = H >> 4;
     const int k_tiles = inter >> 4;
@@ -1424,12 +1427,13 @@ void moe_exl3_w2_small_batch_kernel(
     const half* d_svh = down_svh + static_cast<size_t>(e) * H + (nb << 7);
     const Dq6LaneMeta m6(lane);
 
-    for (int base_p = beg; base_p < end; base_p += 4) {
-        const int m_cnt = min(4, end - base_p);
+    for (int base_p = beg; base_p < end; base_p += SB_BM) {
+        const int m_cnt = min(SB_BM, end - base_p);
         if (tid < m_cnt) s_pairs[tid] = sorted_pairs[base_p + tid];
         __syncthreads();
 
-        float da0[4] = {0.f, 0.f, 0.f, 0.f}, da1[4] = {0.f, 0.f, 0.f, 0.f};
+        float da0[SB_BM] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float da1[SB_BM] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
         for (int kb = 0; kb < k_blks; ++kb) {
             // Coalesced uint4 copy of [m_cnt, 128] pre-rotated halfs (64 uint4s total -> 64 threads!)
@@ -1462,7 +1466,7 @@ void moe_exl3_w2_small_batch_kernel(
                     dq8_mul1_6bit_vara_mma_a(d_base + kt * kt_stride, m6, a0, a1, a2, a3);
                 }
                 #pragma unroll
-                for (int m = 0; m < 4; ++m) {
+                for (int m = 0; m < SB_BM; ++m) {
                     if (m < m_cnt) {
 #if defined(__HIP_PLATFORM_AMD__)
                         const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(&smem.in[m][k_off]);
@@ -1486,7 +1490,7 @@ void moe_exl3_w2_small_batch_kernel(
         }
 
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < SB_BM; ++m) {
             if (m < m_cnt) {
                 #pragma unroll
                 for (int off = 2; off > 0; off >>= 1) {
