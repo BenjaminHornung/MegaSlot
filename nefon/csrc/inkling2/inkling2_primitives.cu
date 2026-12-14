@@ -4783,12 +4783,15 @@ void launch_kv_cache_write_kvarn(
     }
 
     // 3. Batch-quantize all full 128-token tiles directly from unrotated k_new/v_new
+    const int max_tiles = cache_slots >> 7;
     while (rem >= 128) {
         const int avail_tiles = rem >> 7;
         const int batch_tiles = std::min(avail_tiles, std::max(1, max_batch_tiles));
         const int tile_id = pos >> 7;
-        if ((tile_id * 128) < cache_slots) {
-            dim3 grid(batch_tiles, num_kv_heads);
+        const int safe_tiles = (tile_id >= 0 && tile_id < max_tiles)
+            ? std::min(batch_tiles, max_tiles - tile_id) : 0;
+        if (safe_tiles > 0) {
+            dim3 grid(safe_tiles, num_kv_heads);
             if (v_bits == 2) {
                 kvarn::kvarn_quantize_tiles_kernel<128, 4, 2, __nv_bfloat16, false><<<grid, 256, 0, stream>>>(
                     k_new + static_cast<size_t>(src_off) * kv_stride,

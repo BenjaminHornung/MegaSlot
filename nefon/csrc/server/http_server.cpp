@@ -586,9 +586,10 @@ void OpenAiHttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(svr, cfg_.web_search_enabled);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
         const char* drafter = engine_.has_dflash2() ? "dflash2"
@@ -608,6 +609,7 @@ void OpenAiHttpServer::run() {
             {"kv_cache", engine_.kv_cache_mode_name()},
             {"drafter", drafter},
             {"photon_enabled", engine_.has_photon()},
+            {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", busy_.load()},
             {"uptime_s", telemetry_.uptime_seconds()},
@@ -654,8 +656,9 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
-        cudaMemGetInfo(&free_b, &tot_b);
+        (void)cudaMemGetInfo(&free_b, &tot_b);
         nlohmann::json j = {
             {"status", "ok"},
             {"engine", "hyperfold-3090"},
@@ -744,6 +747,7 @@ void OpenAiHttpServer::run() {
     // Prometheus text exposition. Counters are cumulative, so rates (decode tok/s, prefill tok/s,
     // draft acceptance) come from deltas between scrapes.
     svr.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
         std::string o;

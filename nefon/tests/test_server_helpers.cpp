@@ -840,6 +840,20 @@ void test_web_ui_telemetry() {
           "web_tools blocks RFC1918 private IP");
     check(!web_tools::is_safe_public_http_url("https://user:pass@example.com/"),
           "web_tools blocks embedded credentials");
+    check(!web_tools::is_safe_public_http_url("http://2130706433/"),
+          "web_tools blocks decimal integer loopback IP");
+    check(!web_tools::is_safe_public_http_url("http://0x7f000001/"),
+          "web_tools blocks hex loopback IP");
+    check(!web_tools::is_safe_public_http_url("http://127.1/"),
+          "web_tools blocks shortened loopback IP");
+    check(!web_tools::is_safe_public_http_url("http://[::ffff:127.0.0.1]/"),
+          "web_tools blocks IPv4-mapped loopback IPv6");
+    check(!web_tools::is_safe_public_http_url("http://[::ffff:169.254.169.254]/latest/"),
+          "web_tools blocks IPv4-mapped metadata IPv6");
+    check(!web_tools::is_safe_public_http_url("http://[0::1]/"),
+          "web_tools blocks non-canonical IPv6 loopback");
+    check(!web_tools::is_safe_public_http_url("http://[fe90::1]/"),
+          "web_tools blocks fe80::/10 link-local IPv6");
 
     std::string readable = web_tools::html_to_readable_text(
         "<html><head><style>body{color:red}</style><script>alert(1)</script></head>"
@@ -871,19 +885,25 @@ void test_web_ui_telemetry() {
           ddg[0]["snippet"] == "A \"clean\" summary snippet.",
           "web_tools parses DuckDuckGo result title, unwrapped URL, and snippet");
 
-    // CLI --web-search / --no-web-search flags
+    // CLI --web-tools / --no-web-tools / --web-search / --no-web-search / --device flags
     {
         const char* argv_def[] = {"nefon-serve", "--model", "/tmp/m"};
-        check(parse_serve_cli(3, argv_def).scfg.web_search_enabled == true,
-              "CLI web_search_enabled defaults to true");
-        const char* argv_off[] = {"nefon-serve", "--model", "/tmp/m", "--no-web-search"};
-        auto opt_off = parse_serve_cli(4, argv_off);
-        check(opt_off.scfg.web_search_enabled == false && opt_off.unknown_flags.empty(),
-              "CLI --no-web-search disables web_search");
-        const char* argv_on[] = {"nefon-serve", "--model", "/tmp/m", "--no-web-search", "--web-search"};
-        auto opt_on = parse_serve_cli(5, argv_on);
-        check(opt_on.scfg.web_search_enabled == true && opt_on.unknown_flags.empty(),
-              "CLI --web-search re-enables web_search");
+        auto opt_def = parse_serve_cli(3, argv_def);
+        check(!opt_def.scfg.web_fetch_enabled && !opt_def.scfg.web_search_enabled,
+              "CLI web_fetch and web_search default to opt-in (false)");
+        const char* argv_wt[] = {"nefon-serve", "--model", "/tmp/m", "--web-tools", "--device", "2"};
+        auto opt_wt = parse_serve_cli(6, argv_wt);
+        check(opt_wt.scfg.web_fetch_enabled && opt_wt.scfg.web_search_enabled &&
+              opt_wt.scfg.device_id == 2 && opt_wt.ecfg.device_id == 2 && opt_wt.unknown_flags.empty(),
+              "CLI --web-tools enables both fetch & search and --device propagates to scfg");
+        const char* argv_nos[] = {"nefon-serve", "--model", "/tmp/m", "--web-tools", "--no-web-search"};
+        auto opt_nos = parse_serve_cli(5, argv_nos);
+        check(opt_nos.scfg.web_fetch_enabled && !opt_nos.scfg.web_search_enabled && opt_nos.unknown_flags.empty(),
+              "CLI --web-tools --no-web-search keeps web_fetch on and disables web_search");
+        const char* argv_off[] = {"nefon-serve", "--model", "/tmp/m", "--web-tools", "--no-web-tools"};
+        auto opt_off = parse_serve_cli(5, argv_off);
+        check(!opt_off.scfg.web_fetch_enabled && !opt_off.scfg.web_search_enabled && opt_off.unknown_flags.empty(),
+              "CLI --no-web-tools disables both fetch and search");
     }
 }
 

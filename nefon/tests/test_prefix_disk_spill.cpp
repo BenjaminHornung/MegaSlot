@@ -133,6 +133,15 @@ int main(int argc, char** argv) {
         check(!sp.has_kv(h3) && !sp.has_state(h3), "unknown hash misses cleanly");
     }
 
+    // Cross-KV-mode isolation test: reopening INT8 spill dir with kvarn-k4v4 (tag=2) must NOT index INT8 chunks
+    {
+        PrefixDiskSpill sp_kvarn;
+        check(sp_kvarn.init(test_dir, 4ULL << 20, KV_SZ, ST_SZ, /*kv_layout_tag=*/2),
+              "kv-mode isolation: kvarn-k4v4 instance mounts existing int8 dir");
+        check(sp_kvarn.num_kv_entries() == 0 && !sp_kvarn.has_kv(mk_hash(1)),
+              "kv-mode isolation: int8 KV files are skipped under kvarn-k4v4 tag");
+    }
+
     // Restart persistence test: fresh PrefixDiskSpill mounts same directory
     {
         PrefixDiskSpill sp2;

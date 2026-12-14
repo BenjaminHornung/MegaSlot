@@ -9,7 +9,6 @@
 #include "inkling2_engine.hpp"
 #include "inkling2_http_server.hpp"
 
-#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -21,10 +20,10 @@ using namespace hf;
 
 static OpenAiHttpServer* g_server = nullptr;
 static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
-static std::atomic<int> g_signal_count{0};
+static volatile sig_atomic_t g_signal_count = 0;
 static void on_signal(int sig) {
-    const int n = g_signal_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n >= 2) {
+    g_signal_count = g_signal_count + 1;
+    if (g_signal_count >= 2) {
         _exit(128 + sig);
     }
     if (g_server) g_server->stop();

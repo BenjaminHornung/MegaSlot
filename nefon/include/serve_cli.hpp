@@ -126,7 +126,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--host") opt.scfg.host = next();
         else if (a == "--port") opt.scfg.port = std::stoi(next());
         else if (a == "--model-id") opt.scfg.model_id = next();
-        else if (a == "--device") opt.ecfg.device_id = std::stoi(next());
+        else if (a == "--device") { int d = std::stoi(next()); opt.ecfg.device_id = d; opt.scfg.device_id = d; }
         else if (a == "--no-prefix-ring") opt.ecfg.alloc_prefix_ring = false;
         else if (a == "--prefix-ring-gib") opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--prefix-ring-file") { opt.ecfg.prefix_ring_file = next(); opt.ecfg.alloc_prefix_ring = true; }
@@ -266,6 +266,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
         else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
+        else if (a == "--web-tools") { opt.scfg.web_fetch_enabled = true; opt.scfg.web_search_enabled = true; }
+        else if (a == "--no-web-tools") { opt.scfg.web_fetch_enabled = false; opt.scfg.web_search_enabled = false; }
         else if (a == "--web-search") opt.scfg.web_search_enabled = true;
         else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
@@ -308,7 +310,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
-                "       Web UI tools: [--web-search | --no-web-search]\n"
+                "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"

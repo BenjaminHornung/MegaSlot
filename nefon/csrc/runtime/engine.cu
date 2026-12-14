@@ -1126,7 +1126,12 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes(), cfg_.prefix_kv_pct);
         if (!cfg_.prefix_spill_dir.empty()) {
-            prefix_ring_.init_disk_spill(cfg_.prefix_spill_dir, cfg_.prefix_spill_gib << 30);
+            kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
+            (void)kvarn::parse_kvarn_mode(cfg_.kv_cache_mode, kv_mode);
+            const uint32_t kv_layout_tag =
+                (kv_mode == kvarn::KVarNMode::K4V2) ? 1u
+                : ((kv_mode == kvarn::KVarNMode::K4V4) ? 2u : 0u);
+            prefix_ring_.init_disk_spill(cfg_.prefix_spill_dir, cfg_.prefix_spill_gib << 30, kv_layout_tag);
         }
     }
     HF_CUDA_CHECK(cudaHostGetDevicePointer(

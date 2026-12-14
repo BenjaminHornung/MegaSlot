@@ -3,9 +3,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <httplib.h>
 #include <json.hpp>
@@ -70,9 +77,80 @@ inline std::string url_encode(std::string_view s) {
     return out;
 }
 
-// Basic SSRF guard: allow only public http:// and https:// URLs.
-// Rejects non-HTTP schemes, embedded credentials, loopback, link-local, and RFC1918 private hosts.
-inline bool is_safe_public_http_url(std::string_view url, std::string* reason = nullptr) {
+struct ParsedUrl {
+    std::string scheme; // "http" or "https"
+    std::string host;   // lowercase, without IPv6 brackets
+    bool is_ipv6_literal = false;
+    int port = 80;
+    std::string path_query; // starts with '/' or empty
+};
+
+inline bool is_public_ipv4(uint32_t ip_host_order) {
+    const uint32_t a = (ip_host_order >> 24) & 0xFFu;
+    const uint32_t b = (ip_host_order >> 16) & 0xFFu;
+    const uint32_t c = (ip_host_order >> 8) & 0xFFu;
+    if (a == 0) return false;                           // 0.0.0.0/8 (this network)
+    if (a == 10) return false;                          // 10.0.0.0/8 (RFC1918)
+    if (a == 100 && b >= 64 && b <= 127) return false;  // 100.64.0.0/10 (CGNAT)
+    if (a == 127) return false;                         // 127.0.0.0/8 (loopback)
+    if (a == 169 && b == 254) return false;             // 169.254.0.0/16 (link-local / cloud metadata)
+    if (a == 172 && b >= 16 && b <= 31) return false;   // 172.16.0.0/12 (RFC1918)
+    if (a == 192 && b == 0 && c == 0) return false;     // 192.0.0.0/24 (IETF protocol assignments)
+    if (a == 192 && b == 0 && c == 2) return false;     // 192.0.2.0/24 (TEST-NET-1)
+    if (a == 192 && b == 168) return false;             // 192.168.0.0/16 (RFC1918)
+    if (a == 198 && (b == 18 || b == 19)) return false; // 198.18.0.0/15 (benchmarking)
+    if (a >= 224) return false;                         // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    return true;
+}
+
+inline bool is_public_ipv6(const struct in6_addr& addr) {
+    const uint8_t* b = addr.s6_addr;
+    // Unspecified (::) and loopback (::1)
+    bool all_zero_15 = true;
+    for (int i = 0; i < 15; ++i) {
+        if (b[i] != 0) { all_zero_15 = false; break; }
+    }
+    if (all_zero_15 && (b[15] == 0 || b[15] == 1)) return false;
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    bool is_v4_mapped = true;
+    for (int i = 0; i < 10; ++i) {
+        if (b[i] != 0) { is_v4_mapped = false; break; }
+    }
+    if (is_v4_mapped && b[10] == 0xFF && b[11] == 0xFF) {
+        uint32_t v4 = (uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) |
+                      (uint32_t(b[14]) << 8)  | uint32_t(b[15]);
+        return is_public_ipv4(v4);
+    }
+
+    // Well-known NAT64 prefix (64:ff9b::/96)
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B) {
+        bool zero_mid = true;
+        for (int i = 4; i < 12; ++i) {
+            if (b[i] != 0) { zero_mid = false; break; }
+        }
+        if (zero_mid) {
+            uint32_t v4 = (uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) |
+                          (uint32_t(b[14]) << 8)  | uint32_t(b[15]);
+            return is_public_ipv4(v4);
+        }
+    }
+
+    // Link-local fe80::/10 (top 10 bits == 1111 1110 10 -> b[0]==0xFE, (b[1]&0xC0)==0x80)
+    if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return false;
+    // Site-local deprecated fec0::/10
+    if (b[0] == 0xFE && (b[1] & 0xC0) == 0xC0) return false;
+    // Unique local fc00::/7
+    if ((b[0] & 0xFE) == 0xFC) return false;
+    // Multicast ff00::/8
+    if (b[0] == 0xFF) return false;
+    // Documentation 2001:db8::/32
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) return false;
+
+    return true;
+}
+
+inline bool parse_http_url(std::string_view url, ParsedUrl& out, std::string* reason = nullptr) {
     auto fail = [&](const char* msg) {
         if (reason) *reason = msg;
         return false;
@@ -83,47 +161,170 @@ inline bool is_safe_public_http_url(std::string_view url, std::string* reason = 
     }
     size_t scheme_end = url.find("://");
     if (scheme_end == std::string_view::npos) return fail("Missing URL scheme (must start with http:// or https://)");
-    std::string scheme = to_lower_ascii(url.substr(0, scheme_end));
-    if (scheme != "http" && scheme != "https") return fail("Only http:// and https:// URLs are allowed");
+    out.scheme = to_lower_ascii(url.substr(0, scheme_end));
+    if (out.scheme != "http" && out.scheme != "https") return fail("Only http:// and https:// URLs are allowed");
 
     std::string_view rest = url.substr(scheme_end + 3);
     size_t auth_end = rest.find_first_of("/?#");
     std::string_view authority = (auth_end == std::string_view::npos) ? rest : rest.substr(0, auth_end);
+    out.path_query = (auth_end == std::string_view::npos) ? "/" : std::string(rest.substr(auth_end));
     if (authority.empty()) return fail("Missing host in URL");
     if (authority.find('@') != std::string_view::npos) return fail("Credentials in URL are not allowed");
 
-    std::string host;
+    out.port = (out.scheme == "https") ? 443 : 80;
+    out.is_ipv6_literal = false;
+    std::string_view port_str;
     if (authority.front() == '[') {
         size_t rb = authority.find(']');
         if (rb == std::string_view::npos) return fail("Malformed IPv6 host");
-        host = to_lower_ascii(authority.substr(1, rb - 1));
+        out.host = to_lower_ascii(authority.substr(1, rb - 1));
+        out.is_ipv6_literal = true;
+        if (rb + 1 < authority.size()) {
+            if (authority[rb + 1] != ':') return fail("Malformed authority after IPv6 host");
+            port_str = authority.substr(rb + 2);
+        }
     } else {
         size_t colon = authority.rfind(':');
-        host = to_lower_ascii(colon == std::string_view::npos ? authority : authority.substr(0, colon));
+        if (colon != std::string_view::npos) {
+            out.host = to_lower_ascii(authority.substr(0, colon));
+            port_str = authority.substr(colon + 1);
+        } else {
+            out.host = to_lower_ascii(authority);
+        }
     }
-    if (host.empty()) return fail("Empty host");
+    if (out.host.empty()) return fail("Empty host");
+    // Strip trailing dot on FQDN if present
+    while (out.host.size() > 1 && out.host.back() == '.') out.host.pop_back();
+    if (!port_str.empty()) {
+        int p = 0;
+        for (char ch : port_str) {
+            if (!std::isdigit(static_cast<unsigned char>(ch))) return fail("Invalid port in URL");
+            p = p * 10 + (ch - '0');
+            if (p > 65535) return fail("Port out of range");
+        }
+        if (p <= 0) return fail("Port must be > 0");
+        out.port = p;
+    }
+    return true;
+}
 
+// Offline syntactic + literal IP SSRF guard. Catches non-HTTP schemes, embedded credentials,
+// local domain names, canonical and alternate IPv4 encodings (decimal/hex/octal/shortened like
+// 2130706433, 0x7f000001, 127.1), and IPv6 literals (including ::ffff:127.0.0.1, 0::1, fe90::1).
+inline bool is_safe_public_http_url(std::string_view url, std::string* reason = nullptr) {
+    auto fail = [&](const char* msg) {
+        if (reason) *reason = msg;
+        return false;
+    };
+    ParsedUrl p;
+    if (!parse_http_url(url, p, reason)) return false;
+
+    const std::string& host = p.host;
     if (host == "localhost" || host == "localhost.localdomain" ||
         host.ends_with(".localhost") || host.ends_with(".local") ||
-        host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "::" ||
-        host.starts_with("fe80:") || host.starts_with("fc") || host.starts_with("fd")) {
+        host.ends_with(".internal")) {
         return fail("Access to loopback or local network hosts is blocked");
     }
 
-    // Check IPv4 dotted quad for private/loopback/link-local ranges
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    char extra = 0;
-    if (std::sscanf(host.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4 &&
-        a <= 255 && b <= 255 && c <= 255 && d <= 255) {
-        if (a == 0 || a == 10 || a == 127 ||
-            (a == 169 && b == 254) ||
-            (a == 172 && b >= 16 && b <= 31) ||
-            (a == 192 && b == 168) ||
-            (a == 100 && b >= 64 && b <= 127)) {
+    // Check IPv6 literal (handles non-canonical 0::1, ::ffff:127.0.0.1, fe90::1, etc.)
+    struct in6_addr addr6{};
+    if (inet_pton(AF_INET6, host.c_str(), &addr6) == 1) {
+        if (!is_public_ipv6(addr6)) {
+            return fail("Access to private, loopback, or link-local IPv6 addresses is blocked");
+        }
+        return true;
+    }
+    if (p.is_ipv6_literal) {
+        return fail("Invalid IPv6 literal host");
+    }
+
+    // Check canonical IPv4 and BSD alternate IPv4 encodings (2130706433, 0x7f000001, 127.1, 0177.0.0.1)
+    struct in_addr addr4{};
+    if (inet_aton(host.c_str(), &addr4) != 0) {
+        if (!is_public_ipv4(ntohl(addr4.s_addr))) {
             return fail("Access to private, loopback, or link-local IP addresses is blocked");
         }
+        return true;
     }
     return true;
+}
+
+// Resolve `host` via getaddrinfo(), verify EVERY returned IPv4/IPv6 address is public,
+// and output the first validated IP string for CURLOPT_RESOLVE pinning (anti-DNS-rebinding).
+inline bool resolve_and_validate_host(const ParsedUrl& p, std::string& out_pinned_ip, std::string* reason = nullptr) {
+    auto fail = [&](const char* msg) {
+        if (reason) *reason = msg;
+        return false;
+    };
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    const std::string port_s = std::to_string(p.port);
+    struct addrinfo* res = nullptr;
+    int gai = getaddrinfo(p.host.c_str(), port_s.c_str(), &hints, &res);
+    if (gai != 0 || !res) {
+        if (reason) *reason = std::string("DNS resolution failed: ") + gai_strerror(gai);
+        return false;
+    }
+
+    bool found_any = false;
+    std::string first_ip;
+    for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+        char ipbuf[INET6_ADDRSTRLEN] = {};
+        if (ai->ai_family == AF_INET) {
+            auto* sin = reinterpret_cast<struct sockaddr_in*>(ai->ai_addr);
+            if (!is_public_ipv4(ntohl(sin->sin_addr.s_addr))) {
+                freeaddrinfo(res);
+                return fail("Resolved IPv4 address is private, loopback, or link-local");
+            }
+            if (!found_any && inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf))) {
+                first_ip = ipbuf;
+                found_any = true;
+            }
+        } else if (ai->ai_family == AF_INET6) {
+            auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(ai->ai_addr);
+            if (!is_public_ipv6(sin6->sin6_addr)) {
+                freeaddrinfo(res);
+                return fail("Resolved IPv6 address is private, loopback, or link-local");
+            }
+            if (!found_any && inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf))) {
+                first_ip = ipbuf;
+                found_any = true;
+            }
+        }
+    }
+    freeaddrinfo(res);
+    if (!found_any) {
+        return fail("Host resolved to no usable IP addresses");
+    }
+    out_pinned_ip = first_ip;
+    return true;
+}
+
+// Resolve a redirect Location header (absolute, protocol-relative, or path-relative) against `base`.
+inline std::string resolve_redirect_url(const ParsedUrl& base, std::string_view location) {
+    while (!location.empty() && std::isspace(static_cast<unsigned char>(location.front()))) location.remove_prefix(1);
+    while (!location.empty() && std::isspace(static_cast<unsigned char>(location.back()))) location.remove_suffix(1);
+    if (location.empty()) return {};
+    if (location.find("://") != std::string_view::npos) {
+        return std::string(location);
+    }
+    if (location.starts_with("//")) {
+        return base.scheme + ":" + std::string(location);
+    }
+    std::string origin = base.scheme + "://" + (base.is_ipv6_literal ? ("[" + base.host + "]") : base.host);
+    const int def_port = (base.scheme == "https") ? 443 : 80;
+    if (base.port != def_port) origin += ":" + std::to_string(base.port);
+    if (location.front() == '/') {
+        return origin + std::string(location);
+    }
+    // Relative path against base directory
+    std::string_view bp = base.path_query;
+    size_t q = bp.find_first_of("?#");
+    if (q != std::string_view::npos) bp = bp.substr(0, q);
+    size_t slash = bp.rfind('/');
+    std::string dir = (slash == std::string_view::npos) ? "/" : std::string(bp.substr(0, slash + 1));
+    return origin + dir + std::string(location);
 }
 
 inline std::string decode_html_entities(std::string_view s) {
@@ -191,7 +392,6 @@ inline std::string_view extract_tag_inner(std::string_view html, const std::stri
             pos = gt + 1;
             continue;
         }
-        // Walk forward tracking nested occurrences of <tag_name> ... </tag_name>
         int depth = 1;
         size_t scan = gt + 1;
         while (scan < lower.size() && depth > 0) {
@@ -221,8 +421,6 @@ inline std::string_view extract_tag_inner(std::string_view html, const std::stri
 }
 
 // Convert HTML (or plain text) into compact readable text with script/style/nav boilerplate stripped.
-// When a substantial <main> or <article> region exists, extracts it (with <title> prepended) so
-// mega-menu navigation headers do not crowd out the actual page content.
 inline std::string html_to_readable_text(std::string_view html, size_t max_chars = 12000) {
     auto render_fragment = [](std::string_view frag, size_t limit) -> std::string {
         std::string lower = to_lower_ascii(frag);
@@ -326,7 +524,6 @@ inline std::string html_to_readable_text(std::string_view html, size_t max_chars
         title = render_fragment(t_inner, 256);
     }
 
-    // Prefer <main> or <article> when it contains meaningful content
     for (std::string_view landmark : {"main", "article"}) {
         auto inner = extract_tag_inner(html, lower_full, landmark);
         if (inner.size() >= 120) {
@@ -370,7 +567,6 @@ inline nlohmann::json parse_ddg_html_results(std::string_view html, int max_resu
                 href = decode_html_entities(a_tag.substr(hp + 6, he - (hp + 6)));
             }
         }
-        // Unwrap DuckDuckGo redirect URL (`//duckduckgo.com/l/?uddg=...`)
         size_t uddg = href.find("uddg=");
         if (uddg != std::string::npos) {
             size_t amp = href.find('&', uddg + 5);
@@ -384,7 +580,6 @@ inline nlohmann::json parse_ddg_html_results(std::string_view html, int max_resu
         if (a_close == std::string_view::npos) break;
         std::string title = html_to_readable_text(html.substr(tag_end + 1, a_close - (tag_end + 1)), 300);
 
-        // Look for matching snippet before next result__a
         size_t next_a = html.find("class=\"result__a\"", a_close + 4);
         size_t snip_cls = html.find("class=\"result__snippet\"", a_close + 4);
         std::string snippet;
@@ -421,14 +616,23 @@ struct HttpFetchResult {
     std::string error;
 };
 
+#if defined(NEFON_HAS_CURL)
+inline void ensure_curl_global_init() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    });
+}
+#endif
+
+// SSRF-hardened HTTP(S) GET: validates each redirect hop before connecting, resolves DNS
+// via getaddrinfo() and verifies every returned IP is public, and pins the validated IP
+// via CURLOPT_RESOLVE to prevent DNS rebinding.
 inline HttpFetchResult http_get_url(const std::string& url, size_t max_bytes = (2u << 20)) {
     HttpFetchResult out;
-    std::string reason;
-    if (!is_safe_public_http_url(url, &reason)) {
-        out.error = reason;
-        return out;
-    }
 #if defined(NEFON_HAS_CURL)
+    ensure_curl_global_init();
+
     struct CurlWriteCtx {
         std::string* dst;
         size_t limit;
@@ -436,62 +640,125 @@ inline HttpFetchResult http_get_url(const std::string& url, size_t max_bytes = (
     auto write_cb = [](char* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
         auto* ctx = static_cast<CurlWriteCtx*>(userdata);
         const size_t total = size * nmemb;
-        if (ctx->dst->size() >= ctx->limit) return 0; // abort cleanly when cap hit
+        if (ctx->dst->size() >= ctx->limit) return 0;
         const size_t take = std::min(total, ctx->limit - ctx->dst->size());
         ctx->dst->append(ptr, take);
         return total;
     };
+    auto header_cb = [](char* buffer, size_t size, size_t nitems, void* userdata) -> size_t {
+        const size_t total = size * nitems;
+        auto* loc = static_cast<std::string*>(userdata);
+        std::string_view line(buffer, total);
+        if (line.size() >= 9 && to_lower_ascii(line.substr(0, 9)) == "location:") {
+            std::string_view val = line.substr(9);
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+            while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) val.remove_suffix(1);
+            *loc = std::string(val);
+        }
+        return total;
+    };
 
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        out.error = "Failed to initialize libcurl";
-        return out;
-    }
-    CurlWriteCtx wctx{&out.body, max_bytes};
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Nefon-WebFetch/1.0 (+https://github.com/abbra/nefon)");
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-#if defined(CURLOPT_PROTOCOLS_STR)
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-#endif
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, +write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
+    constexpr int kMaxRedirects = 5;
+    std::string cur_url = url;
+    for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+        std::string reason;
+        if (!is_safe_public_http_url(cur_url, &reason)) {
+            out.error = (hop > 0 ? "Redirect blocked: " : "") + reason;
+            return out;
+        }
+        ParsedUrl parsed;
+        if (!parse_http_url(cur_url, parsed, &reason)) {
+            out.error = reason;
+            return out;
+        }
+        std::string pinned_ip;
+        if (!resolve_and_validate_host(parsed, pinned_ip, &reason)) {
+            out.error = (hop > 0 ? "Redirect blocked: " : "") + reason;
+            return out;
+        }
 
-    CURLcode rc = curl_easy_perform(curl);
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out.status_code);
-    char* ct = nullptr;
-    if (curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &ct) == CURLE_OK && ct) {
-        out.content_type = ct;
-    }
-    char* eff = nullptr;
-    if (curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff) == CURLE_OK && eff) {
-        out.final_url = eff;
-    } else {
-        out.final_url = url;
-    }
-    curl_easy_cleanup(curl);
+        CURL* curl = curl_easy_init();
+        if (!curl) {
+            out.error = "Failed to initialize libcurl";
+            return out;
+        }
 
-    if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && out.body.size() >= max_bytes)) {
-        out.error = curl_easy_strerror(rc);
-        return out;
-    }
-    if (!is_safe_public_http_url(out.final_url, &reason)) {
         out.body.clear();
-        out.error = "Redirect blocked: " + reason;
+        out.content_type.clear();
+        out.status_code = 0;
+        std::string location;
+        CurlWriteCtx wctx{&out.body, max_bytes};
+
+        struct curl_slist* resolve_list = nullptr;
+        if (!parsed.is_ipv6_literal) {
+            std::string ip_fmt = (pinned_ip.find(':') != std::string::npos) ? ("[" + pinned_ip + "]") : pinned_ip;
+            std::string resolve_entry = parsed.host + ":" + std::to_string(parsed.port) + ":" + ip_fmt;
+            resolve_list = curl_slist_append(resolve_list, resolve_entry.c_str());
+            if (resolve_list) {
+                curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve_list);
+            }
+        }
+
+        curl_easy_setopt(curl, CURLOPT_URL, cur_url.c_str());
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L); // manual hop-by-hop validation
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "Nefon-WebFetch/1.0 (+https://github.com/catonooka/nefon)");
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+#if defined(LIBCURL_VERSION_NUM) && (LIBCURL_VERSION_NUM >= 0x075500)
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, +write_cb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, +header_cb);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &location);
+
+        CURLcode rc = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out.status_code);
+        char* ct = nullptr;
+        if (curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &ct) == CURLE_OK && ct) {
+            out.content_type = ct;
+        }
+        curl_easy_cleanup(curl);
+        if (resolve_list) curl_slist_free_all(resolve_list);
+
+        if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && out.body.size() >= max_bytes)) {
+            out.error = curl_easy_strerror(rc);
+            return out;
+        }
+
+        const bool is_redirect = (out.status_code == 301 || out.status_code == 302 ||
+                                  out.status_code == 303 || out.status_code == 307 ||
+                                  out.status_code == 308);
+        if (is_redirect && !location.empty()) {
+            if (hop == kMaxRedirects) {
+                out.error = "Too many redirects";
+                return out;
+            }
+            cur_url = resolve_redirect_url(parsed, location);
+            continue;
+        }
+
+        out.final_url = cur_url;
+        out.ok = (out.status_code >= 200 && out.status_code < 400);
+        if (!out.ok && out.error.empty()) {
+            out.error = "HTTP status " + std::to_string(out.status_code);
+        }
         return out;
     }
-    out.ok = (out.status_code >= 200 && out.status_code < 400);
-    if (!out.ok && out.error.empty()) {
-        out.error = "HTTP status " + std::to_string(out.status_code);
-    }
+    out.error = "Too many redirects";
     return out;
 #else
+    std::string reason;
+    if (!is_safe_public_http_url(url, &reason)) {
+        out.error = reason;
+        return out;
+    }
     (void)max_bytes;
     out.error = "Server was built without libcurl support";
     return out;
@@ -499,8 +766,21 @@ inline HttpFetchResult http_get_url(const std::string& url, size_t max_bytes = (
 }
 
 // Mount POST /api/tools/web_fetch and POST /api/tools/web_search on the given server.
-inline void register_web_tool_routes(httplib::Server& svr, bool web_search_enabled = true) {
-    svr.Post("/api/tools/web_fetch", [](const httplib::Request& req, httplib::Response& res) {
+inline void register_web_tool_routes(httplib::Server& svr, bool web_fetch_enabled = false, bool web_search_enabled = false) {
+#if defined(NEFON_HAS_CURL)
+    if (web_fetch_enabled || web_search_enabled) {
+        ensure_curl_global_init();
+    }
+#endif
+    svr.Post("/api/tools/web_fetch", [web_fetch_enabled](const httplib::Request& req, httplib::Response& res) {
+        if (!web_fetch_enabled) {
+            res.status = 403;
+            res.set_content(nlohmann::json({
+                {"ok", false},
+                {"error", "web_fetch is disabled by server configuration (enable with --web-tools)"}
+            }).dump(), "application/json");
+            return;
+        }
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body);
@@ -551,7 +831,7 @@ inline void register_web_tool_routes(httplib::Server& svr, bool web_search_enabl
             res.status = 403;
             res.set_content(nlohmann::json({
                 {"ok", false},
-                {"error", "web_search is disabled by server configuration (--no-web-search)"}
+                {"error", "web_search is disabled by server configuration (enable with --web-tools or --web-search)"}
             }).dump(), "application/json");
             return;
         }

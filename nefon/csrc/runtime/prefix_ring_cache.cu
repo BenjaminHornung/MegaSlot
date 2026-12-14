@@ -427,9 +427,9 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct) 
                  num_kv_slots_, double(num_kv_slots_ * BLOCK_TOKENS) / 1e6, num_state_slots_);
 }
 
-bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_bytes) {
+bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag) {
     if (!enabled_ || spill_dir.empty()) return false;
-    return spill_.init(spill_dir, max_bytes, KV_CHUNK_BYTES, STATE_TOTAL_BYTES);
+    return spill_.init(spill_dir, max_bytes, KV_CHUNK_BYTES, STATE_TOTAL_BYTES, kv_layout_tag);
 }
 
 void PrefixRingCache::spill_all_live_to_disk() {

@@ -3602,17 +3602,20 @@ void launch_qsa_kvarn_write_and_flush(
         }
     }
 
+    const int max_tiles = max_tokens >> 7;
     while (rem >= 128) {
         const int batch_tiles = std::min(rem >> 7, 16);
         const int tile_id = pos >> 7;
-        if ((tile_id * 128) < max_tokens) {
+        const int safe_tiles = (tile_id >= 0 && tile_id < max_tiles)
+            ? std::min(batch_tiles, max_tiles - tile_id) : 0;
+        if (safe_tiles > 0) {
             if (v_bits == 2) {
-                kvarn::kvarn_quantize_tiles_kernel<256, 4, 2, half, false><<<dim3(batch_tiles, 2), 256, 0, stream>>>(
+                kvarn::kvarn_quantize_tiles_kernel<256, 4, 2, half, false><<<dim3(safe_tiles, 2), 256, 0, stream>>>(
                     k_new + static_cast<size_t>(src_off) * kv_stride,
                     v_new + static_cast<size_t>(src_off) * kv_stride,
                     kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
             } else {
-                kvarn::kvarn_quantize_tiles_kernel<256, 4, 4, half, false><<<dim3(batch_tiles, 2), 256, 0, stream>>>(
+                kvarn::kvarn_quantize_tiles_kernel<256, 4, 4, half, false><<<dim3(safe_tiles, 2), 256, 0, stream>>>(
                     k_new + static_cast<size_t>(src_off) * kv_stride,
                     v_new + static_cast<size_t>(src_off) * kv_stride,
                     kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);

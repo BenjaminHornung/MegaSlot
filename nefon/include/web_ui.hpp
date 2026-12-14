@@ -515,7 +515,8 @@ let historyMsgs = [];
 let abortCtrl = null;
 let modelId = '';
 let toolsEnabled = true;
-let webSearchEnabled = true;
+let webFetchEnabled = false;
+let webSearchEnabled = false;
 const decSeries = [];
 const MAX_POINTS = 60;
 
@@ -605,14 +606,91 @@ function toggleTools(){
 function safeCalc(expr){
   const s = String(expr || '').trim();
   if(!s || s.length > 256) throw new Error('Expression empty or too long');
-  if(!/^[0-9a-zA-Z_+\-*/%^().,\s]+$/.test(s)) throw new Error('Disallowed characters in expression');
-  const norm = s
-    .replace(/\^/g, '**')
-    .replace(/\b(sqrt|abs|sin|cos|tan|asin|acos|atan|log|log10|log2|exp|pow|min|max|floor|ceil|round|cbrt|hypot|PI|E)\b/g, 'Math.$1');
-  if(/[^0-9+\-*/%().,\s]/.test(norm.replace(/Math\.[a-zA-Z0-9]+/g, ''))) {
-    throw new Error('Unsupported identifier in expression');
-  }
-  const val = Function('"use strict"; return (' + norm + ');')();
+  const FUNCS = {
+    sqrt:Math.sqrt, abs:Math.abs, sin:Math.sin, cos:Math.cos, tan:Math.tan,
+    asin:Math.asin, acos:Math.acos, atan:Math.atan, log:Math.log, log10:Math.log10,
+    log2:Math.log2, exp:Math.exp, pow:Math.pow, min:Math.min, max:Math.max,
+    floor:Math.floor, ceil:Math.ceil, round:Math.round, cbrt:Math.cbrt, hypot:Math.hypot
+  };
+  const CONSTS = { PI:Math.PI, E:Math.E };
+  let i = 0;
+  const skipWs = () => { while(i < s.length && /\s/.test(s[i])) i++; };
+  const parseExpr = () => {
+    let v = parseTerm();
+    while(true){
+      skipWs();
+      if(s[i] === '+'){ i++; v += parseTerm(); }
+      else if(s[i] === '-'){ i++; v -= parseTerm(); }
+      else break;
+    }
+    return v;
+  };
+  const parseTerm = () => {
+    let v = parsePow();
+    while(true){
+      skipWs();
+      if(s[i] === '*' && s[i+1] !== '*'){ i++; v *= parsePow(); }
+      else if(s[i] === '/'){ i++; v /= parsePow(); }
+      else if(s[i] === '%'){ i++; v %= parsePow(); }
+      else break;
+    }
+    return v;
+  };
+  const parsePow = () => {
+    let v = parseUnary();
+    skipWs();
+    if(s[i] === '^'){ i++; v = Math.pow(v, parsePow()); }
+    else if(s[i] === '*' && s[i+1] === '*'){ i += 2; v = Math.pow(v, parsePow()); }
+    return v;
+  };
+  const parseUnary = () => {
+    skipWs();
+    if(s[i] === '+'){ i++; return parseUnary(); }
+    if(s[i] === '-'){ i++; return -parseUnary(); }
+    return parsePrimary();
+  };
+  const parsePrimary = () => {
+    skipWs();
+    if(s[i] === '('){
+      i++;
+      const v = parseExpr();
+      skipWs();
+      if(s[i] !== ')') throw new Error('Expected closing parenthesis');
+      i++;
+      return v;
+    }
+    const numM = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(s.slice(i));
+    if(numM){ i += numM[0].length; return Number(numM[0]); }
+    const idM = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(i));
+    if(idM){
+      const name = idM[0];
+      i += name.length;
+      if(Object.prototype.hasOwnProperty.call(CONSTS, name)) return CONSTS[name];
+      if(Object.prototype.hasOwnProperty.call(FUNCS, name)){
+        skipWs();
+        if(s[i] !== '(') throw new Error('Expected ( after ' + name);
+        i++;
+        const args = [];
+        skipWs();
+        if(s[i] !== ')'){
+          args.push(parseExpr());
+          while(true){
+            skipWs();
+            if(s[i] === ','){ i++; args.push(parseExpr()); }
+            else break;
+          }
+        }
+        if(s[i] !== ')') throw new Error('Expected ) after arguments to ' + name);
+        i++;
+        return FUNCS[name](...args);
+      }
+      throw new Error('Unsupported identifier: ' + name);
+    }
+    throw new Error('Unexpected token at position ' + i);
+  };
+  const val = parseExpr();
+  skipWs();
+  if(i !== s.length) throw new Error('Unexpected trailing input at position ' + i);
   if(typeof val !== 'number' || !Number.isFinite(val)) throw new Error('Result is not a finite number');
   return val;
 }
@@ -956,6 +1034,7 @@ async function pollStats(){
     if(!res.ok) throw new Error('HTTP ' + res.status);
     const d = await res.json();
     modelId = d.model_id || '';
+    if(typeof d.web_fetch_enabled === 'boolean') webFetchEnabled = d.web_fetch_enabled;
     if(typeof d.web_search_enabled === 'boolean') webSearchEnabled = d.web_search_enabled;
     document.getElementById('b-model').textContent = modelId || 'model';
     document.getElementById('b-engine').textContent = (d.engine || 'nefon') + ' · ' + (d.backend || 'gpu');
@@ -1104,9 +1183,12 @@ async function sendMessage(){
         max_tokens: parseInt(document.getElementById('opt-max').value, 10) || 4096
       };
       if(allowToolsThisRound){
-        body.tools = webSearchEnabled
-          ? BUILTIN_TOOLS
-          : BUILTIN_TOOLS.filter(t => t.function.name !== 'web_search');
+        body.tools = BUILTIN_TOOLS.filter(t => {
+          const n = t.function.name;
+          if(n === 'web_fetch' && !webFetchEnabled) return false;
+          if(n === 'web_search' && !webSearchEnabled) return false;
+          return true;
+        });
       }
       const effort = document.getElementById('opt-effort').value;
       if(effort) body.reasoning_effort = effort;

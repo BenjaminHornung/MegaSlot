@@ -1313,9 +1313,10 @@ void Inkling2HttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(svr, cfg_.web_search_enabled);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
 
     svr.Get("/api/stats", [this, kv_mode_name](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
         const char* drafter = (dflash2_ && dflash2_->is_ready()) ? "dflash2"
@@ -1335,6 +1336,7 @@ void Inkling2HttpServer::run() {
             {"kv_cache", kv_mode_name()},
             {"drafter", drafter},
             {"photon_enabled", photon_on},
+            {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", busy_.load(std::memory_order_relaxed)},
             {"uptime_s", telemetry_.uptime_seconds()},
