@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 
 namespace hf {
 
@@ -288,9 +289,10 @@ void photon_pool_tile48_signatures_kernel(
 //   novelty[t] = 1.0f - mean(top_8 { sim[t, u] : |u - t| >= 2 })
 // Repetitive boilerplate tiles have 8+ near-identical twins (sim ~ 0.998 -> novelty ~ 0.002);
 // unique / anomalous modules, diff hunks, and headers stand out 20-50x higher!
+template <typename SimT = float>
 __global__ __launch_bounds__(256)
 void photon_knn8_novelty_score_kernel(
-    const float* __restrict__ sim_mat, // [t_cnt, n_tiles] row-major
+    const SimT* __restrict__ sim_mat,  // [t_cnt, n_tiles] row-major
     float* __restrict__ novelty_out,   // [n_tiles]
     int t_off,
     int t_cnt,
@@ -300,13 +302,15 @@ void photon_knn8_novelty_score_kernel(
     if (r >= t_cnt) return;
     const int t = t_off + r;
     const int tid = threadIdx.x;
-    const float* row = sim_mat + static_cast<size_t>(r) * n_tiles;
+    const SimT* row = sim_mat + static_cast<size_t>(r) * n_tiles;
 
     // Each thread tracks its local top-8 similarities among non-adjacent tiles |u - t| >= 2
     float loc[8] = {-2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f};
     for (int u = tid; u < n_tiles; u += 256) {
         if (u >= t - 1 && u <= t + 1) continue;
-        float v = row[u];
+        float v;
+        if constexpr (std::is_same_v<SimT, half>) v = __half2float(row[u]);
+        else v = row[u];
         if (v > loc[7]) {
             loc[7] = v;
             #pragma unroll
@@ -4130,6 +4134,20 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             for (int t_off = 0; t_off < n_tiles; t_off += T_ROW) {
                 const int t_cnt = std::min(T_ROW, n_tiles - t_off);
                 // Row-major [t_cnt, n_tiles] == col-major [n_tiles, t_cnt] = sigs_all^T [n_tiles, 512] @ sigs_sub [512, t_cnt]!
+#if defined(__HIP_PLATFORM_AMD__)
+                half* d_sim_f16 = reinterpret_cast<half*>(d_sim_mat);
+                cublasGemmEx(
+                    cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                    n_tiles, t_cnt, 512,
+                    &one,
+                    d_tile_sigs, CUDA_R_16F, 512,
+                    d_tile_sigs + static_cast<size_t>(t_off) * 512, CUDA_R_16F, 512,
+                    &zero,
+                    d_sim_f16, CUDA_R_16F, n_tiles,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                photon_knn8_novelty_score_kernel<half><<<t_cnt, 256, 0, stream_compute_>>>(
+                    d_sim_f16, d_nov_out, t_off, t_cnt, n_tiles);
+#else
                 cublasGemmEx(
                     cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
                     n_tiles, t_cnt, 512,
@@ -4139,8 +4157,9 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                     &zero,
                     d_sim_mat, CUDA_R_32F, n_tiles,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                photon_knn8_novelty_score_kernel<<<t_cnt, 256, 0, stream_compute_>>>(
+                photon_knn8_novelty_score_kernel<float><<<t_cnt, 256, 0, stream_compute_>>>(
                     d_sim_mat, d_nov_out, t_off, t_cnt, n_tiles);
+#endif
             }
             std::vector<float> h_nov(static_cast<size_t>(n_tiles), 0.0f);
             HF_CUDA_CHECK(cudaMemcpyAsync(h_nov.data(), d_nov_out, static_cast<size_t>(n_tiles) * sizeof(float),
