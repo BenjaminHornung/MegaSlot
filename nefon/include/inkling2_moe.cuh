@@ -182,7 +182,11 @@ void launch_moe_exl3_bf16(
     float up_softcap,
     cudaStream_t stream,
     const MoePrefillScratch* prefill_scratch = nullptr,
-    int num_experts = 128);
+    int num_experts = 128,
+    const float* sconv_w = nullptr,
+    float* sconv_state = nullptr,
+    const float* residual_f32 = nullptr,
+    float* out_hidden_f32 = nullptr);
 
 } // namespace inkling2
 } // namespace hf

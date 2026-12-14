@@ -1104,6 +1104,7 @@ void Inkling2Engine::run_layer(
         num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
     mark(8); // after router+topk
 
+    bool fused_mlp_sconv = false;
     if (lw.expert_format == ExpertFormat::NVFP4) {
         launch_moe_nvfp4_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.nvfp4_experts,
@@ -1132,12 +1133,18 @@ void Inkling2Engine::run_layer(
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
             &moe_scratch_, cfg.n_routed_experts);
     } else if (lw.expert_format == ExpertFormat::EXL3) {
+        fused_mlp_sconv = (num_tokens == 1 && !record_conv_hist &&
+                           moe_scratch_.out_f32 != nullptr && moe_scratch_.out_f32_bytes >= (1ULL << 20));
         launch_moe_exl3_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.exl3_experts,
             d_moe_inter_, d_sconv_bf16_,
             num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
-            &moe_scratch_, cfg.n_routed_experts);
+            &moe_scratch_, cfg.n_routed_experts,
+            fused_mlp_sconv ? lw.mlp_sconv_weight : nullptr,
+            fused_mlp_sconv ? st.mlp_conv_state : nullptr,
+            fused_mlp_sconv ? d_residual_ : nullptr,
+            fused_mlp_sconv ? d_hidden : nullptr);
     } else {
         launch_moe_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.bf16_experts,
@@ -1148,9 +1155,11 @@ void Inkling2Engine::run_layer(
     }
 
     mark(9); // after moe
-    launch_sconv_static_add_f32(
-        d_sconv_bf16_, lw.mlp_sconv_weight, st.mlp_conv_state, d_residual_, d_hidden,
-        num_tokens, H, stream_, record_conv_hist ? st.mlp_conv_hist : nullptr);
+    if (!fused_mlp_sconv) {
+        launch_sconv_static_add_f32(
+            d_sconv_bf16_, lw.mlp_sconv_weight, st.mlp_conv_state, d_residual_, d_hidden,
+            num_tokens, H, stream_, record_conv_hist ? st.mlp_conv_hist : nullptr);
+    }
     mark(10); // after post_sconv
     if (lprof) {
         HF_CUDA_CHECK(cudaEventSynchronize(ev[10]));
