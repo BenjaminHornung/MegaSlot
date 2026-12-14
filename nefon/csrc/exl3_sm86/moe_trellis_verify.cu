@@ -3,6 +3,7 @@
 #include "arena_allocator.cuh"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace hf {
@@ -366,7 +367,13 @@ static inline int get_hip_splitk_target_ctas(int default_target, int per_cu_mult
         cudaDeviceProp prop{};
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
             prop.multiProcessorCount > 0) {
-            return prop.multiProcessorCount;
+            // RDNA3/4 (gfx11/gfx12) report WGPs (= CU_count / 2) in multiProcessorCount.
+            // On discrete GPUs (e.g. RX 7900 XTX: 48 WGPs = 96 CUs), use physical CU count so
+            // split-K saturates all CUs; keep UMA iGPUs (e.g. Strix Point) at existing conservative caps.
+            const bool is_rdna34 = (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
+                                    std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+            return (prop.integrated == 0 && is_rdna34) ? (prop.multiProcessorCount * 2)
+                                                       : prop.multiProcessorCount;
         }
         return 16;
     }();
