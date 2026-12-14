@@ -94,6 +94,17 @@ void launch_gdn_compute_gates(
     float* beta_out,           // [M, V_HEADS]
     int M, int V_HEADS, cudaStream_t stream);
 
+// Fused M=1 BF16 GDN alpha + beta GEMV + gate compute (replaces 3 launches/layer with 1!)
+void launch_gdn_alpha_beta_gates_bf16_m1(
+    const void* w_alpha_bf16,  // [V_HEADS, H] BF16
+    const void* w_beta_bf16,   // [V_HEADS, H] BF16
+    const float* x_f32,        // [H]
+    const float* ssm_a,        // [V_HEADS]
+    const float* dt_bias,      // [V_HEADS]
+    float* g_out,              // [V_HEADS]
+    float* beta_out,           // [V_HEADS]
+    int V_HEADS, int H, cudaStream_t stream);
+
 void launch_gdn_recurrence(
     const float* qkv_f32,      // [M, 2*K_DIM + V_DIM]
     const float* g_f32,        // [M, V_HEADS]
