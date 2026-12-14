@@ -2609,6 +2609,11 @@ void qsa_gqa8_int8_attend_prefill_kernel(
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
     const int l16 = lane & 15;
     const int hi  = lane >> 4;
+    wmma_hv_t q_wreg[4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        q_wreg[ks] = mma_b8_to_wmma_hv(q_reg[ks][0], q_reg[ks][1], lane);
+    }
     wmma_fv8_t o_wacc[2];
     o_wacc[0] = wmma_fv8_t{0,0,0,0,0,0,0,0};
     o_wacc[1] = wmma_fv8_t{0,0,0,0,0,0,0,0};
@@ -2659,8 +2664,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const wmma_hv_t kf = ld_wmma_hv(&s_kv.K[w_t * 16 + l16][w_k * 64 + ks * 16], hi);
-            const wmma_hv_t qf = mma_b8_to_wmma_hv(q_reg[ks][0], q_reg[ks][1], lane);
-            s_wacc = wmma_f16_f32_16x16x16(kf, qf, s_wacc);
+            s_wacc = wmma_f16_f32_16x16x16(kf, q_wreg[ks], s_wacc);
         }
         if (l16 < 8) {
             #pragma unroll
