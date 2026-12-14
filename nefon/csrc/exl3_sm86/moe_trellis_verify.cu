@@ -201,18 +201,49 @@ void exl3_transposed_mma_fast_kernel(
 #endif
 
     if constexpr (K_BITS == 6) {
-        // VarA: ZERO __shfl_sync + direct L1 __ldg + hoisted x_ptr0 -> 870 GB/s on lm_head!
+        // VarA: ZERO __shfl_sync + software-pipelined 6-bpw c0/c1/c2 prefetch + hoisted x_ptr0!
 #if defined(__HIP_PLATFORM_AMD__)
         if (M_EQ_1 || M == 1) {
-            for (int kt = k_start; kt < k_end; ++kt) {
-                uint32_t a0, a1, a2, a3;
-                dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
-                const uint32_t b0 = __ldg(x_ptr0);
-                const uint32_t b1 = __ldg(x_ptr0 + 4);
-                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
-                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
-                tile_ptr += kt_stride_u32;
-                x_ptr0   += 8;
+            if (k_start < k_end) {
+                uint32_t c0 = __ldg(tile_ptr + m6.idx0);
+                uint32_t c1 = __ldg(tile_ptr + m6.idx1);
+                uint32_t c2 = __ldg(tile_ptr + m6.idx2);
+                for (int kt = k_start; kt < k_end; ++kt) {
+                    uint32_t n0 = 0u, n1 = 0u, n2 = 0u;
+                    if (kt + 1 < k_end) {
+                        const uint32_t* tpn = tile_ptr + kt_stride_u32;
+                        n0 = __ldg(tpn + m6.idx0);
+                        n1 = __ldg(tpn + m6.idx1);
+                        n2 = __ldg(tpn + m6.idx2);
+                    }
+                    const uint32_t b0 = __ldg(x_ptr0);
+                    const uint32_t b1 = __ldg(x_ptr0 + 4);
+                    uint32_t lo  = __funnelshift_r(c2, c1, m6.sh);
+                    uint32_t mid = __funnelshift_r(c1, c0, m6.sh);
+                    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+                    HF_FSHF_IMM(m0, lo, mid, 18);
+                    w7 = lo & 0xFFFFu;
+                    HF_BFE16_IMM(w6, lo, 6);
+                    HF_BFE16_IMM(w5, lo, 12);
+                    w4 = m0 & 0xFFFFu;
+                    HF_BFE16_IMM(w3, m0, 6);
+                    HF_BFE16_IMM(w2, m0, 12);
+                    HF_BFE16_IMM(w1, mid, 4);
+                    HF_BFE16_IMM(w0, mid, 10);
+                    half2 f00 = decode_mul1_2(w0, w1);
+                    half2 f01 = decode_mul1_2(w2, w3);
+                    half2 f10 = decode_mul1_2(w4, w5);
+                    half2 f11 = decode_mul1_2(w6, w7);
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&f00);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&f10);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&f01);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&f11);
+                    d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+                    d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+                    c0 = n0; c1 = n1; c2 = n2;
+                    tile_ptr += kt_stride_u32;
+                    x_ptr0   += 8;
+                }
             }
             d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
             d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
@@ -722,15 +753,46 @@ void exl3_multi_splitk_6bit_kernel(
     // VarA: ZERO __shfl_sync + direct L1 __ldg + hoisted x_ptr0!
 #if defined(__HIP_PLATFORM_AMD__)
     if constexpr (M_EQ_1) {
-        for (int kt = k_start; kt < k_end; ++kt) {
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
-            const uint32_t b0 = __ldg(x_ptr0);
-            const uint32_t b1 = __ldg(x_ptr0 + 4);
-            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
-            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
-            tile_ptr += kt_stride_u32;
-            x_ptr0   += 8;
+        if (k_start < k_end) {
+            uint32_t c0 = __ldg(tile_ptr + m6.idx0);
+            uint32_t c1 = __ldg(tile_ptr + m6.idx1);
+            uint32_t c2 = __ldg(tile_ptr + m6.idx2);
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t n0 = 0u, n1 = 0u, n2 = 0u;
+                if (kt + 1 < k_end) {
+                    const uint32_t* tpn = tile_ptr + kt_stride_u32;
+                    n0 = __ldg(tpn + m6.idx0);
+                    n1 = __ldg(tpn + m6.idx1);
+                    n2 = __ldg(tpn + m6.idx2);
+                }
+                const uint32_t b0 = __ldg(x_ptr0);
+                const uint32_t b1 = __ldg(x_ptr0 + 4);
+                uint32_t lo  = __funnelshift_r(c2, c1, m6.sh);
+                uint32_t mid = __funnelshift_r(c1, c0, m6.sh);
+                uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+                HF_FSHF_IMM(m0, lo, mid, 18);
+                w7 = lo & 0xFFFFu;
+                HF_BFE16_IMM(w6, lo, 6);
+                HF_BFE16_IMM(w5, lo, 12);
+                w4 = m0 & 0xFFFFu;
+                HF_BFE16_IMM(w3, m0, 6);
+                HF_BFE16_IMM(w2, m0, 12);
+                HF_BFE16_IMM(w1, mid, 4);
+                HF_BFE16_IMM(w0, mid, 10);
+                half2 f00 = decode_mul1_2(w0, w1);
+                half2 f01 = decode_mul1_2(w2, w3);
+                half2 f10 = decode_mul1_2(w4, w5);
+                half2 f11 = decode_mul1_2(w6, w7);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&f00);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&f10);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&f01);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&f11);
+                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+                c0 = n0; c1 = n1; c2 = n2;
+                tile_ptr += kt_stride_u32;
+                x_ptr0   += 8;
+            }
         }
         d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
         d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
@@ -3438,15 +3500,13 @@ static void launch_moe_shared_gate_up_swiglu_6bit(
 
 static inline bool prefer_single_stream_moe_hip() {
 #if defined(__HIP_PLATFORM_AMD__)
-    static bool single_stream = []() {
-        int dev = 0;
-        cudaDeviceProp prop{};
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            return (prop.integrated != 0 || prop.multiProcessorCount <= 16);
-        }
-        return false;
-    }();
-    return single_stream;
+    // Single-stream MoE inside HIP graphs avoids ROCm's alternating 2-stream fork/join
+    // HW queue serialization (+10 ms on every odd hipGraphInstantiate!) AND eliminates
+    // 80 cross-stream MES event syncs per token across all AMD RDNA/CDNA GPUs.
+    if (const char* s = std::getenv("HF_HIP_DUAL_STREAM_MOE")) {
+        return std::atoi(s) == 0;
+    }
+    return true;
 #else
     return false;
 #endif
