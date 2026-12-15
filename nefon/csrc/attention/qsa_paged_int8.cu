@@ -3896,7 +3896,7 @@ void qsa_lora_o_b_add_batch_kernel(
     }
 }
 
-static void launch_qsa_lora_qkv_add(
+void launch_qsa_lora_qkv_add(
     const half* x_f16,
     const QsaLoraWeights& lora,
     float* qg_f32,
@@ -3958,7 +3958,7 @@ static void launch_qsa_lora_qkv_add(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-static void launch_qsa_lora_o_add(
+void launch_qsa_lora_o_add(
     const half* attn_f16,
     const QsaLoraWeights& lora,
     bool prerotated,

@@ -165,7 +165,7 @@ if(BUILD_TESTING)
     if(NEFON_USE_HIP)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
-            tests/test_hip_fused_parity.cu
+            tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -268,6 +268,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nvfp4_mxfp8 PRIVATE nefon_core)
     add_test(NAME nvfp4_mxfp8 COMMAND test_nvfp4_mxfp8)
     set_tests_properties(nvfp4_mxfp8 PROPERTIES LABELS "gpu")
+
+    add_executable(test_qsa_lora tests/test_qsa_lora.cu)
+    target_link_libraries(test_qsa_lora PRIVATE nefon_core)
+    add_test(NAME qsa_lora COMMAND test_qsa_lora)
+    set_tests_properties(qsa_lora PROPERTIES LABELS "gpu")
 
     add_executable(test_inkling2_primitives tests/test_inkling2_primitives.cu)
     target_link_libraries(test_inkling2_primitives PRIVATE nefon_core)

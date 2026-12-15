@@ -8,8 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <unordered_set>
 #include <fstream>
-
 namespace hf {
 
 namespace {
@@ -417,6 +417,9 @@ void Qwen4ModelWeights::load_peft_lora(const std::string& lora_dir,
     std::ifstream ifs(cfg_path);
     if (!ifs) throw std::runtime_error("LoRA: failed to open " + cfg_path);
     nlohmann::json cfg = nlohmann::json::parse(ifs);
+    if (cfg.value("use_dora", false)) {
+        throw std::runtime_error("LoRA: DoRA adapters (use_dora=true) are not supported; please provide a standard LoRA/rsLoRA adapter");
+    }
 
     const int rank = cfg.at("r").get<int>();
     const float alpha = cfg.at("lora_alpha").get<float>();
@@ -427,6 +430,7 @@ void Qwen4ModelWeights::load_peft_lora(const std::string& lora_dir,
     const float eff_scale = user_scale * (use_rslora ? (alpha / std::sqrt(static_cast<float>(rank)))
                                                      : (alpha / static_cast<float>(rank)));
 
+    std::unordered_set<std::string> consumed_lora_keys;
     SafetensorsLoader loader;
     loader.open_directory(lora_dir);
 
@@ -475,6 +479,7 @@ void Qwen4ModelWeights::load_peft_lora(const std::string& lora_dir,
         auto oA = read_tensor_f32(loader, k_oA, rank, ModelConfig::QSA_O_IN_DIM);
         auto oB = read_tensor_f32(loader, k_oB, ModelConfig::HIDDEN_SIZE, rank);
 
+        consumed_lora_keys.insert({k_qA, k_qB, k_kA, k_kB, k_vA, k_vB, k_oA, k_oB});
         // Pack fused [3*rank, 2048] QKV LoRA-A matrix
         std::vector<float> qkvA;
         qkvA.reserve(qA.size() + kA.size() + vA.size());
@@ -510,6 +515,19 @@ void Qwen4ModelWeights::load_peft_lora(const std::string& lora_dir,
         lw.o_A_prerot = upload_f32_as_f16(arena, oA_prerot, 1.0f, "lora.o_A_prerot", stream);
         lw.o_B        = upload_f32_as_f16(arena, oB, eff_scale, "lora.o_B", stream);
         ++loaded_layers;
+    }
+    int skipped_non_qsa = 0;
+    for (const auto& entry : loader.tensors()) {
+        const std::string& name = entry.first;
+        if (consumed_lora_keys.find(name) != consumed_lora_keys.end()) continue;
+        if (name.find("lora_A") != std::string::npos || name.find("lora_B") != std::string::npos) {
+            ++skipped_non_qsa;
+        }
+    }
+    if (skipped_non_qsa > 0) {
+        std::fprintf(stderr,
+                     "[LoRA] Warning: skipped %d non-QSA LoRA tensors (only QSA self_attn q/k/v/o_proj adapters are applied)\n",
+                     skipped_non_qsa);
     }
 
     if (loaded_layers == 0) {
