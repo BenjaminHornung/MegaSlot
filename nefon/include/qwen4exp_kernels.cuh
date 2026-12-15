@@ -157,7 +157,8 @@ void launch_gdn_compute_gates(
     const float* dt_bias,      // [V_HEADS]
     float* g_out,              // [M, V_HEADS]
     float* beta_out,           // [M, V_HEADS]
-    int M, int V_HEADS, cudaStream_t stream);
+    int M, int V_HEADS, cudaStream_t stream,
+    float coarse_c = 1.0f);
 
 // Fused M=1 BF16 GDN alpha + beta GEMV + gate compute (replaces 3 launches/layer with 1!)
 void launch_gdn_alpha_beta_gates_bf16_m1(
@@ -244,7 +245,8 @@ void launch_qsa_attention_int8(
     const int32_t* topk_counts,// [M] or nullptr (dense)
     float* out_f32,            // [M, H_Q * D]
     int past_len, int M, int H_Q, int H_KV, int D, int topk_cap, int compress,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* kv_logit_bias = nullptr);
 
 // 8. MoE Router Softmax + Top-K + Renormalize (512 experts -> top-10)
 void launch_router_and_shexp_gate_bf16_m1(
@@ -287,6 +289,24 @@ void launch_argmax_f32(
 
 void launch_argmax_batch_f32(
     const float* logits, int32_t* out_idx, int M, int vocab_size, cudaStream_t stream);
+
+// 10. Training-Free Post-L2 PHOTON helpers (C=4 RMS-preserving 4-stream pool + flush + logit bias fill)
+void launch_hc_apply_only(
+    float* streams_f32,        // [M, hc_mult * H] updated in-place += post * y_prev
+    const float* y_prev_f32,   // [M, H]
+    const float* post_prev_f32,// [M, hc_mult]
+    int M, int H, int hc_mult, cudaStream_t stream);
+
+void launch_photon_rms_pool_streams_f32_to_bf16(
+    const float* streams_in,   // [M_c * C, hc_mult * H] FP32
+    __nv_bfloat16* coarse_out, // [M_c, hc_mult * H] BF16
+    int M_c, int C, int H, int hc_mult, float eps, cudaStream_t stream);
+
+void launch_photon_bf16_to_f32(
+    const __nv_bfloat16* src, float* dst, size_t n, cudaStream_t stream);
+
+void launch_photon_fill_f32(
+    float* dst, float val, int n, cudaStream_t stream);
 
 } // namespace qwen4exp
 } // namespace hf

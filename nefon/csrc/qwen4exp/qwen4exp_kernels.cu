@@ -987,7 +987,7 @@ void gdn_compute_gates_kernel(
     const float* __restrict__ dt_bias,
     float* __restrict__ g_out,
     float* __restrict__ beta_out,
-    int M, int V_HEADS)
+    int M, int V_HEADS, float coarse_c)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= M * V_HEADS) return;
@@ -995,8 +995,15 @@ void gdn_compute_gates_kernel(
     const float av = alpha_in[idx] + dt_bias[vh];
     const float sp = (av > 20.0f) ? av : log1pf(__expf(av));
     // Note: ssm_a in GGUF is already -exp(A_log) (negative)!
-    g_out[idx]    = ssm_a[vh] * sp;
-    beta_out[idx] = 1.0f / (1.0f + __expf(-beta_in[idx]));
+    const float g_val = ssm_a[vh] * sp;
+    const float b_val = 1.0f / (1.0f + __expf(-beta_in[idx]));
+    if (coarse_c > 1.0f) {
+        g_out[idx]    = g_val * coarse_c;
+        beta_out[idx] = 1.0f - powf(fmaxf(1.0f - b_val, 1e-6f), coarse_c);
+    } else {
+        g_out[idx]    = g_val;
+        beta_out[idx] = b_val;
+    }
 }
 
 // Register-cached GDN recurrence for D=128:
@@ -1656,7 +1663,8 @@ void qsa_attention_int8_d256_kernel(
     const int32_t* __restrict__ topk_blocks,
     const int32_t* __restrict__ topk_counts,
     float* __restrict__ out_f32,
-    int past_len, int M, int H_Q, int H_KV, int topk_cap, int compress)
+    int past_len, int M, int H_Q, int H_KV, int topk_cap, int compress,
+    const float* __restrict__ kv_logit_bias)
 {
     constexpr int D = 256;
     const int m = blockIdx.x;
@@ -1705,7 +1713,7 @@ void qsa_attention_int8_d256_kernel(
             prod += __shfl_xor_sync(0xFFFFFFFFu, prod, off);
         }
 
-        const float score = prod;
+        const float score = prod + (kv_logit_bias ? kv_logit_bias[p] : 0.0f);
         const float m_new = fmaxf(m_w, score);
         const float alpha = __expf(m_w - m_new);
         const float p_w   = __expf(score - m_new);
@@ -1824,7 +1832,8 @@ void qsa_attention_int8_gqa12_wmma_d256_gfx11_kernel(
     const int32_t* __restrict__ topk_blocks,
     const int32_t* __restrict__ topk_counts,
     float* __restrict__ out_f32,
-    int past_len, int M, int H_Q, int H_KV, int topk_cap, int compress)
+    int past_len, int M, int H_Q, int H_KV, int topk_cap, int compress,
+    const float* __restrict__ kv_logit_bias)
 {
     constexpr int D = 256;
     constexpr int GQA = 12;
@@ -1851,6 +1860,7 @@ void qsa_attention_int8_gqa12_wmma_d256_gfx11_kernel(
     __shared__ float s_l[16];
     __shared__ float s_alpha[16];
     __shared__ int32_t s_pos[32];
+    __shared__ float s_bias[32];
 
     // 1. Load all 12 Q heads scaled by 1/sqrt(256) = 0.0625 into s_Q[0..11][0..255], zero rows 12..15
     constexpr float SCALE = 0.0625f;
@@ -1914,6 +1924,7 @@ void qsa_attention_int8_gqa12_wmma_d256_gfx11_kernel(
                 }
             }
             s_pos[tid] = p;
+            s_bias[tid] = (tid < tile_k && kv_logit_bias) ? kv_logit_bias[p] : 0.0f;
         }
         __syncthreads();
 
@@ -1968,7 +1979,7 @@ void qsa_attention_int8_gqa12_wmma_d256_gfx11_kernel(
         // 4. Online Softmax across all 12 Q heads (each warp handles 1-2 Q heads, 32 lanes = 32 keys!)
         for (int q = warp; q < GQA; q += 8) {
             const float sc = (lane < tile_k)
-                ? (s_S_part[0][q][lane] + s_S_part[1][q][lane] + s_S_part[2][q][lane] + s_S_part[3][q][lane])
+                ? (s_S_part[0][q][lane] + s_S_part[1][q][lane] + s_S_part[2][q][lane] + s_S_part[3][q][lane] + s_bias[lane])
                 : -FLT_MAX;
             float tmax = sc;
             #pragma unroll
@@ -2406,11 +2417,11 @@ void launch_gdn_conv1d_silu(
 
 void launch_gdn_compute_gates(
     const float* alpha_in, const float* beta_in, const float* ssm_a, const float* dt_bias,
-    float* g_out, float* beta_out, int M, int V_HEADS, cudaStream_t stream)
+    float* g_out, float* beta_out, int M, int V_HEADS, cudaStream_t stream, float coarse_c)
 {
     const int n = M * V_HEADS;
     gdn_compute_gates_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-        alpha_in, beta_in, ssm_a, dt_bias, g_out, beta_out, M, V_HEADS);
+        alpha_in, beta_in, ssm_a, dt_bias, g_out, beta_out, M, V_HEADS, coarse_c);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -2514,7 +2525,7 @@ void launch_qsa_attention_int8(
     const __half* k_scales, const __half* v_scales,
     const int32_t* topk_blocks, const int32_t* topk_counts,
     float* out_f32, int past_len, int M, int H_Q, int H_KV, int D, int topk_cap, int compress,
-    cudaStream_t stream)
+    cudaStream_t stream, const float* kv_logit_bias)
 {
     if (D != 256) throw std::runtime_error("qwen4exp QSA attention expects head_dim=256");
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -2522,7 +2533,7 @@ void launch_qsa_attention_int8(
         dim3 grid(M, H_KV);
         qsa_attention_int8_gqa12_wmma_d256_gfx11_kernel<<<grid, 256, 0, stream>>>(
             q_in, q_gate, k_cache, v_cache, k_scales, v_scales,
-            topk_blocks, topk_counts, out_f32, past_len, M, H_Q, H_KV, topk_cap, compress);
+            topk_blocks, topk_counts, out_f32, past_len, M, H_Q, H_KV, topk_cap, compress, kv_logit_bias);
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
@@ -2530,7 +2541,7 @@ void launch_qsa_attention_int8(
     dim3 grid(M, H_Q);
     qsa_attention_int8_d256_kernel<<<grid, 256, 0, stream>>>(
         q_in, q_gate, k_cache, v_cache, k_scales, v_scales,
-        topk_blocks, topk_counts, out_f32, past_len, M, H_Q, H_KV, topk_cap, compress);
+        topk_blocks, topk_counts, out_f32, past_len, M, H_Q, H_KV, topk_cap, compress, kv_logit_bias);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -2714,6 +2725,149 @@ void launch_hc_up_mix_q4_small_m(
     hc_up_mix_q4_small_m_kernel<<<blocks, 128, 0, stream>>>(
         static_cast<const uint8_t*>(w_up_q4),
         down_t_f32, normed_f32, mixed_out, M, H, R, hc_mult);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+namespace {
+
+__global__ __launch_bounds__(256)
+void hc_apply_only_kernel(
+    float* __restrict__ streams,
+    const float* __restrict__ y_prev,
+    const float* __restrict__ post_prev,
+    int M, int H, int mult)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const size_t F = size_t(mult) * size_t(H);
+    float* st = streams + size_t(m) * F;
+    const float* yp = y_prev + size_t(m) * size_t(H);
+    const float* pp = post_prev + size_t(m) * size_t(mult);
+    float p_reg[8];
+    for (int h = 0; h < mult; ++h) p_reg[h] = pp[h];
+    for (int d = tid; d < H; d += 256) {
+        const float yv = yp[d];
+        for (int h = 0; h < mult; ++h) {
+            st[size_t(h) * size_t(H) + size_t(d)] = fmaf(p_reg[h], yv, st[size_t(h) * size_t(H) + size_t(d)]);
+        }
+    }
+}
+
+// Per-stream RMS-preserving Post-L2 PHOTON pooling:
+// Pools `C` consecutive fine tokens (C <= 8) per HC stream into 1 coarse token in BF16,
+// rescaling the mean vector to match the average RMS norm of its constituent fine tokens!
+__global__ __launch_bounds__(256)
+void photon_rms_pool_streams_f32_to_bf16_kernel(
+    const float* __restrict__ in_streams,
+    __nv_bfloat16* __restrict__ out_coarse,
+    int M_c, int C, int H, int mult, float eps)
+{
+    const int mc = blockIdx.x;
+    const int s  = blockIdx.y;
+    if (mc >= M_c || s >= mult) return;
+    const int tid = threadIdx.x;
+    const size_t F = size_t(mult) * size_t(H);
+    const float inv_c = 1.0f / float(C);
+
+    float sq_fine[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float sq_mean = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        float avg = 0.0f;
+        for (int j = 0; j < C; ++j) {
+            const float v = in_streams[(size_t(mc * C + j) * F) + size_t(s) * size_t(H) + size_t(d)];
+            sq_fine[j] = fmaf(v, v, sq_fine[j]);
+            avg += v;
+        }
+        avg *= inv_c;
+        sq_mean = fmaf(avg, avg, sq_mean);
+    }
+
+    __shared__ float s_red[9][8]; // 8 fine sq + 1 mean sq across 8 warps
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int j = 0; j < C; ++j) {
+        float v = sq_fine[j];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) s_red[j][warp] = v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq_mean += __shfl_down_sync(0xFFFFFFFFu, sq_mean, off);
+    if (lane == 0) s_red[8][warp] = sq_mean;
+    __syncthreads();
+
+    __shared__ float s_scale;
+    if (tid == 0) {
+        float mean_rms = 0.0f;
+        const float inv_h = 1.0f / float(H);
+        for (int j = 0; j < C; ++j) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += s_red[j][w];
+            mean_rms += sqrtf(tot * inv_h + eps);
+        }
+        mean_rms *= inv_c;
+        float tot_m = 0.0f;
+        for (int w = 0; w < 8; ++w) tot_m += s_red[8][w];
+        const float cur_rms = sqrtf(tot_m * inv_h + eps);
+        s_scale = mean_rms / fmaxf(cur_rms, 1e-6f);
+    }
+    __syncthreads();
+
+    const float sc = s_scale * inv_c;
+    __nv_bfloat16* dst = out_coarse + size_t(mc) * F + size_t(s) * size_t(H);
+    for (int d = tid; d < H; d += 256) {
+        float sum = 0.0f;
+        for (int j = 0; j < C; ++j) {
+            sum += in_streams[(size_t(mc * C + j) * F) + size_t(s) * size_t(H) + size_t(d)];
+        }
+        dst[d] = __float2bfloat16(sum * sc);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void photon_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __bfloat162float(src[i]);
+}
+
+__global__ __launch_bounds__(256)
+void photon_fill_f32_kernel(float* __restrict__ dst, float val, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = val;
+}
+
+} // namespace
+
+void launch_hc_apply_only(
+    float* streams_f32, const float* y_prev_f32, const float* post_prev_f32,
+    int M, int H, int hc_mult, cudaStream_t stream)
+{
+    if (M <= 0) return;
+    hc_apply_only_kernel<<<M, 256, 0, stream>>>(streams_f32, y_prev_f32, post_prev_f32, M, H, hc_mult);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_photon_rms_pool_streams_f32_to_bf16(
+    const float* streams_in, __nv_bfloat16* coarse_out,
+    int M_c, int C, int H, int hc_mult, float eps, cudaStream_t stream)
+{
+    if (M_c <= 0) return;
+    dim3 grid(M_c, hc_mult);
+    photon_rms_pool_streams_f32_to_bf16_kernel<<<grid, 256, 0, stream>>>(
+        streams_in, coarse_out, M_c, C, H, hc_mult, eps);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_photon_bf16_to_f32(const __nv_bfloat16* src, float* dst, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    photon_bf16_to_f32_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_photon_fill_f32(float* dst, float val, int n, cudaStream_t stream) {
+    if (n <= 0) return;
+    photon_fill_f32_kernel<<<(n + 255) / 256, 256, 0, stream>>>(dst, val, n);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
