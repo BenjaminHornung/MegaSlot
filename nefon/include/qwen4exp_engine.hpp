@@ -20,12 +20,23 @@ namespace qwen4exp {
 struct Qwen4ExpInitOptions {
     int device_id          = 0;
     int max_seq_len        = 65536;    // QSA INT8 KV cap (65536 = ~864 MiB VRAM; up to 262144)
-    int prefill_chunk      = 4096;     // Super-chunk size (4096 amortizes off-VRAM MoE PCIe across 4K tokens; dense ops micro-batch at 512!)
+    int prefill_chunk      = 8192;     // Super-chunk size (8192 amortizes off-VRAM MoE PCIe across 8K tokens; dense ops micro-batch at 1024!)
     size_t vram_arena_mib  = 0;        // 0 = auto (free VRAM - 640 MiB headroom)
     size_t moe_ram_gib     = 0;        // 0 = auto (MemAvailable - 8 GiB)
     bool enable_spec_verify = true;    // Allocate per-step recurrent checkpoints for lossless M<=7 speculative verify
     float moe_tail_skip    = 0.0f;     // Opt-in VRAM-aware cold tail skip threshold (0.0 = 100% lossless!)
     std::string hc_quant   = "q8";     // Load-time HC weight format: "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
+    int prefix_cache_slots = 8;        // Zero-VRAM host-RAM prefix state ring cache slots (0 = disable; ~130 MiB per 4K prefix)
+    size_t prefix_ram_mib  = 2048;     // Max host RAM for prefix state ring cache (MiB)
+};
+
+struct Qwen4ExpPrefixCacheStats {
+    bool     enabled    = false;
+    int      live_slots = 0;
+    int      max_slots  = 0;
+    uint64_t hits       = 0;
+    uint64_t saves      = 0;
+    size_t   ram_bytes  = 0;
 };
 
 struct Qwen4ExpVerifyResult {
@@ -56,6 +67,16 @@ public:
     // If `h_logits_out != nullptr`, writes the final token's vocab_size FP32 logits to host.
     // Returns greedy argmax token ID of the final token.
     int32_t prefill(const int64_t* h_tokens, int num_tokens, float* h_logits_out = nullptr);
+
+    // Prefill `num_tokens` without running the final LM head (for snapshotting shared prefixes).
+    void prefill_no_logits(const int64_t* h_tokens, int num_tokens);
+
+    // Zero-VRAM Host-RAM Prefix State Ring Cache (GDN + PLE + QSA INT8 KV snapshots):
+    // Restores a 4K-token prefix in ~6 ms (~650K tok/s effective TTFT) with 0 B VRAM cost!
+    bool save_prefix_snapshot();
+    size_t restore_longest_prefix(const int64_t* prompt_ids, size_t prompt_len);
+    void clear_prefix_cache();
+    Qwen4ExpPrefixCacheStats prefix_cache_stats() const;
 
     // Single-token decode step at `cur_pos_`.
     // If `h_logits_out != nullptr`, copies vocab_size FP32 logits to host.
@@ -210,8 +231,8 @@ private:
     __half* d_idx_pool_  = nullptr; // [num_qsa, max_blocks, 128]
     __half* d_idx_raw_   = nullptr; // [num_qsa, 4, 128]
 
-    // Activation & GEMM scratch (VRAM): MoE super-chunk up to 4096, dense micro-batches at 512!
-    int max_chunk_   = 4096;
+    // Activation & GEMM scratch (VRAM): MoE super-chunk up to 8192, dense micro-batches at 1024!
+    int max_chunk_   = 8192;
     int dense_chunk_ = 512;
     int32_t* d_tok_ids_      = nullptr; // [max_chunk]
     float* d_streams_        = nullptr; // [max_chunk, 10240]
@@ -264,6 +285,30 @@ private:
     std::vector<cudaGraphExec_t> m1_graph_a_; // GDN: HC_attn..ResolveSlots; QSA: HC_ffn..ResolveSlots
     std::vector<cudaGraphExec_t> m1_graph_b_; // All layers: SharedExp + MoE VRAM-hit experts
     cudaGraphExec_t m1_head_graph_ = nullptr; // Final output_hc + LM head GEMV + argmax
+
+    // Zero-VRAM Host-RAM Prefix State Ring Cache (LRU)
+    struct PrefixSnapshot {
+        std::vector<int64_t> tokens;
+        std::vector<float>   gdn_state;
+        std::vector<float>   gdn_conv_state;
+        std::vector<float>   ple_conv_state;
+        std::vector<__half>  idx_raw;
+        std::vector<int8_t>  qsa_k;
+        std::vector<int8_t>  qsa_v;
+        std::vector<__half>  qsa_ks;
+        std::vector<__half>  qsa_vs;
+        std::vector<__half>  qsa_idx_pool;
+        int                  n_blocks = 0;
+        uint64_t             last_use = 0;
+        size_t               bytes    = 0;
+    };
+    int prefix_max_slots_ = 0;
+    size_t prefix_max_ram_bytes_ = 0;
+    size_t prefix_ram_used_ = 0;
+    uint64_t prefix_clock_ = 0;
+    uint64_t prefix_hits_ = 0;
+    uint64_t prefix_saves_ = 0;
+    std::vector<PrefixSnapshot> prefix_ring_;
 };
 
 } // namespace qwen4exp

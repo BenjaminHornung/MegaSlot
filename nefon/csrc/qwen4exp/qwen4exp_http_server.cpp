@@ -206,22 +206,54 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
 
     telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
 
-    // Exact multi-turn prefix reuse: if prompt_ids strictly extends engine_.history_ids(),
-    // keep GDN + QSA KV + PLE states intact and prefill only the new suffix!
+    // Exact multi-turn + Host-RAM Prefix State Ring Cache reuse:
+    // 1. Live in-VRAM continuation (0 ms): if prompt_ids strictly extends engine_.history_ids().
+    // 2. Host-RAM Prefix Ring restore (~6 ms for 4K prefix, 0 B VRAM): restores longest cached prefix!
     const auto& hist = engine_.history_ids();
     size_t prefix_hit = 0;
     if (!hist.empty() && prompt_ids.size() > hist.size() &&
         std::equal(hist.begin(), hist.end(), prompt_ids.begin())) {
         prefix_hit = hist.size();
     } else {
-        engine_.reset();
+        prefix_hit = engine_.restore_longest_prefix(prompt_ids.data(), prompt_ids.size());
+        if (prefix_hit == 0) {
+            engine_.reset();
+        }
     }
     res.prefix_hit = prefix_hit;
 
     const auto tp0 = std::chrono::steady_clock::now();
-    const int64_t* suf_ptr = prompt_ids.data() + prefix_hit;
-    const int suf_len = static_cast<int>(prompt_ids.size() - prefix_hit);
+    // Dual-point prefix snapshotting: if a shared system/turn boundary (<|im_end|>) sits inside the
+    // new suffix, prefill up to that boundary first and snapshot it so independent conversations
+    // sharing the same system prompt or tool definitions get an instant prefix hit on turn 1!
+    size_t prefill_start = prefix_hit;
+    if (engine_.prefix_cache_stats().enabled && prompt_ids.size() >= 192) {
+        // Find the second-to-last stop/turn-end token (<|im_end|>)
+        size_t split_pos = 0;
+        int end_seen = 0;
+        for (size_t i = prompt_ids.size(); i-- > prefix_hit; ) {
+            if (tok_.is_stop_token(prompt_ids[i])) {
+                ++end_seen;
+                if (end_seen == 2) {
+                    split_pos = i + 1;
+                    break;
+                }
+            }
+        }
+        if (split_pos > prefix_hit && split_pos >= 128 && split_pos + 4 < prompt_ids.size()) {
+            engine_.prefill_no_logits(prompt_ids.data() + prefix_hit,
+                                      static_cast<int>(split_pos - prefix_hit));
+            (void)engine_.save_prefix_snapshot();
+            prefill_start = split_pos;
+        }
+    }
+
+    const int64_t* suf_ptr = prompt_ids.data() + prefill_start;
+    const int suf_len = static_cast<int>(prompt_ids.size() - prefill_start);
     int32_t first_argmax = engine_.prefill(suf_ptr, suf_len, greedy ? nullptr : h_logits.data());
+    if (prompt_ids.size() >= 128) {
+        (void)engine_.save_prefix_snapshot();
+    }
     const auto tp1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
@@ -520,13 +552,17 @@ void Qwen4ExpHttpServer::run() {
                 {"seq_len", engine_.cur_pos()},
                 {"max_context", effective_max_ctx()}
             }},
-            {"prefix_ring", {
-                {"enabled", false},
-                {"kv_live", 0}, {"kv_slots", 0},
-                {"state_live", 0}, {"state_slots", 0},
-                {"spill_enabled", false},
-                {"l3_hits", 0}, {"l3_spills", 0}, {"spill_mib", 0.0}
-            }},
+            {"prefix_ring", [&]() {
+                const auto ps = engine_.prefix_cache_stats();
+                return nlohmann::json{
+                    {"enabled", ps.enabled},
+                    {"kv_live", ps.live_slots}, {"kv_slots", ps.max_slots},
+                    {"state_live", ps.live_slots}, {"state_slots", ps.max_slots},
+                    {"spill_enabled", ps.enabled},
+                    {"l3_hits", ps.hits}, {"l3_spills", ps.saves},
+                    {"spill_mib", std::round((double(ps.ram_bytes) / (1024.0 * 1024.0)) * 10.0) / 10.0}
+                };
+            }()},
             {"totals", {
                 {"requests", req_count_.load()},
                 {"completed", completed_.load()},
