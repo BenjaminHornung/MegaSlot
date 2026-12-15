@@ -2,6 +2,7 @@
 
 #include "chat_encoder.hpp"
 #include "http_server.hpp"
+#include "qwen4exp_draft.hpp"
 #include "qwen4exp_engine.hpp"
 #include "tokenizer.hpp"
 #include "web_ui.hpp"
@@ -43,7 +44,9 @@ class Qwen4ExpHttpServer {
 public:
     Qwen4ExpHttpServer(Qwen4ExpEngine& engine,
                        const Qwen4Tokenizer& tokenizer,
-                       const ServerConfig& cfg);
+                       const ServerConfig& cfg,
+                       Qwen4ExpDraftModel* draft_model = nullptr,
+                       int draft_k = 5);
     ~Qwen4ExpHttpServer();
 
     void run();
@@ -75,6 +78,8 @@ private:
     const Qwen4Tokenizer& tok_;
     Qwen4ChatEncoder chat_;
     ServerConfig cfg_;
+    Qwen4ExpDraftModel* draft_ = nullptr;
+    int draft_k_ = 5;
     std::mutex gen_mtx_;
 
     std::atomic<uint64_t> req_count_{0};

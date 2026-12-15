@@ -102,8 +102,11 @@ static std::vector<std::string> parse_stops(const nlohmann::json& body, const ch
 Qwen4ExpHttpServer::Qwen4ExpHttpServer(
     Qwen4ExpEngine& engine,
     const Qwen4Tokenizer& tokenizer,
-    const ServerConfig& cfg)
-    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg)
+    const ServerConfig& cfg,
+    Qwen4ExpDraftModel* draft_model,
+    int draft_k)
+    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg),
+      draft_(draft_model), draft_k_(std::clamp(draft_k, 1, Qwen4ExpEngine::MAX_SPEC_K))
 {
     forced_close_think_ = tok_.tokenize_segment("\n</think>\n\n", /*allow_special=*/true);
 }
@@ -278,7 +281,8 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
         return true;
     };
 
-    const bool use_spec = cfg_.ngram_draft && engine_.has_spec_verify();
+    const bool use_ngram = cfg_.ngram_draft && engine_.has_spec_verify();
+    const bool use_draft_model = (draft_ != nullptr && draft_->is_initialized() && engine_.has_spec_verify());
     uint64_t req_spec_steps = 0;
     uint64_t req_spec_accepted = 0;
     while (emitted < max_new) {
@@ -310,16 +314,22 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
             continue;
         }
 
-        // Lossless zero-VRAM prompt-lookup N-gram speculative decode (up to 5 tokens/step!)
+        // Lossless speculative decode: try zero-cost 4-gram/3-gram prompt lookup first,
+        // then fall back to optional compact GPU GGUF draft model (--draft-model)!
         const int rem_toks = max_new - emitted;
         const int think_headroom = (in_think && think_cap > 0) ? std::max(0, think_cap - think_tokens) : rem_toks;
         const int max_dk = std::min({Qwen4ExpEngine::MAX_SPEC_K, rem_toks - 1, think_headroom - 1});
         int64_t draft_ids[Qwen4ExpEngine::MAX_SPEC_K] = {};
-        const int dk = (use_spec && max_dk >= 2) ? engine_.lookup_ngram_draft(next_tok, max_dk, draft_ids) : 0;
+        int dk = (use_ngram && max_dk >= 2) ? engine_.lookup_ngram_draft(next_tok, max_dk, draft_ids) : 0;
+        if (dk < 2 && use_draft_model && max_dk >= 1) {
+            draft_->sync_history(engine_.history_ids());
+            dk = draft_->draft_k_tokens(next_tok, std::min(max_dk, draft_k_), draft_ids);
+        }
 
-        if (dk >= 2) {
+        if (dk >= 1 && (dk >= 2 || use_draft_model)) {
             if (greedy) {
                 const auto vr = engine_.verify_draft_tokens(next_tok, draft_ids, dk);
+                if (use_draft_model) draft_->rewind_to(engine_.cur_pos());
                 ++req_spec_steps;
                 req_spec_accepted += static_cast<uint64_t>(vr.n_accepted);
                 total_spec_steps_.fetch_add(1, std::memory_order_relaxed);
@@ -352,6 +362,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
                                                  params.temperature, params.top_p, params.top_k, rng_state);
                 }
                 engine_.commit_verify_accept(n_acc, dk, base_pos);
+                if (use_draft_model) draft_->rewind_to(engine_.cur_pos());
                 ++req_spec_steps;
                 req_spec_accepted += static_cast<uint64_t>(n_acc);
                 total_spec_steps_.fetch_add(1, std::memory_order_relaxed);
@@ -479,7 +490,9 @@ void Qwen4ExpHttpServer::run() {
             {"model_id", cfg_.model_id},
             {"kv_cache", "int8"},
             {"max_batch_slots", 1},
-            {"drafter", (cfg_.ngram_draft && engine_.has_spec_verify()) ? "ngram" : "none"},
+            {"drafter", (draft_ && draft_->is_initialized() && engine_.has_spec_verify())
+                            ? (cfg_.ngram_draft ? "draft-model+ngram" : "draft-model")
+                            : ((cfg_.ngram_draft && engine_.has_spec_verify()) ? "ngram" : "none")},
             {"photon_enabled", false},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},

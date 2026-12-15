@@ -81,6 +81,7 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_kernels.cu
     csrc/qwen4exp/qwen4exp_moe.cu
     csrc/qwen4exp/qwen4exp_engine.cu
+    csrc/qwen4exp/qwen4exp_draft.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -237,11 +238,16 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_inkling2_engine.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_kvarn_kv.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_ggml_quants.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)
     add_test(NAME ggml_quants COMMAND test_ggml_quants)
     set_tests_properties(ggml_quants PROPERTIES LABELS "gpu")
+    add_executable(test_qwen4exp_draft tests/test_qwen4exp_draft.cu)
+    target_link_libraries(test_qwen4exp_draft PRIVATE nefon_core)
+    add_test(NAME qwen4exp_draft COMMAND test_qwen4exp_draft)
+    set_tests_properties(qwen4exp_draft PROPERTIES LABELS "gpu")
     add_executable(test_kvarn_kv tests/test_kvarn_kv.cu)
     target_link_libraries(test_kvarn_kv PRIVATE nefon_core)
     add_test(NAME kvarn_kv COMMAND test_kvarn_kv)

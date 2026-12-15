@@ -8,6 +8,7 @@
 #include "inkling2_dspark.cuh"
 #include "inkling2_engine.hpp"
 #include "inkling2_http_server.hpp"
+#include "qwen4exp_draft.hpp"
 #include "qwen4exp_engine.hpp"
 #include "qwen4exp_http_server.hpp"
 
@@ -65,6 +66,14 @@ int main(int argc, char** argv) {
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
         if (arch == ModelArch::Qwen4Exp) {
+            qwen4exp::Qwen4ExpDraftModel draft_model;
+            qwen4exp::Qwen4ExpDraftModel* draft_ptr = nullptr;
+            if (!opt.draft_model_path.empty()) {
+                const int d_max_seq = (opt.scfg.max_context_override > 0) ? opt.scfg.max_context_override : 32768;
+                draft_model.init(opt.draft_model_path, d_max_seq, opt.ecfg.device_id);
+                draft_ptr = &draft_model;
+            }
+
             qwen4exp::Qwen4ExpEngine engine;
             qwen4exp::Qwen4ExpInitOptions qopt;
             qopt.device_id = opt.ecfg.device_id;
@@ -78,7 +87,9 @@ int main(int argc, char** argv) {
                 qopt.vram_arena_mib = opt.ecfg.vram_arena_mib;
             }
             qopt.moe_ram_gib = opt.ecfg.moe_ram_gib;
-            qopt.enable_spec_verify = opt.scfg.ngram_draft;
+            qopt.moe_tail_skip = opt.moe_tail_skip;
+            qopt.hc_quant = opt.hc_quant;
+            qopt.enable_spec_verify = opt.scfg.ngram_draft || (draft_ptr != nullptr);
             engine.init(opt.model_dir, qopt);
 
             Qwen4Tokenizer tok;
@@ -87,7 +98,8 @@ int main(int argc, char** argv) {
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "qwen3.8-flash-next";
             }
-            qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg);
+            const int dk = opt.ecfg.dfly2_draft_k_explicit ? opt.ecfg.dfly2_draft_k : 5;
+            qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk);
             g_qwen4exp_server = &server;
             std::signal(SIGPIPE, SIG_IGN);
             std::signal(SIGINT, on_signal);
