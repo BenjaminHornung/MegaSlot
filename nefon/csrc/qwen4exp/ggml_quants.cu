@@ -872,6 +872,39 @@ void vec_dot_cpu_impl(const void* w_row, const float* x, int K, float* out) {
     *out = sum;
 }
 
+template <uint32_t TYPE>
+void gemv_rows_cpu_impl(const void* W, const float* x, float* y, int r0, int r1, int K) {
+    const uint8_t* base = static_cast<const uint8_t*>(W);
+    const size_t rb = row_bytes(TYPE, K);
+    const int ng = K / 32;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* p = base + size_t(r) * rb;
+        float sum = 0.0f;
+        for (int g = 0; g < ng; ++g) sum += dot_group32<TYPE>(p, g, x + g * 32);
+        y[r] = sum;
+    }
+}
+
+template <uint32_t TYPE>
+void moe_down_accum_rows_cpu_impl(
+    const void* const* down_ptrs, const float* weights, const float* inter_all,
+    int num_experts, float* y_out, int d0, int d1, int FF)
+{
+    const size_t rb = row_bytes(TYPE, FF);
+    const int ng = FF / 32;
+    for (int d = d0; d < d1; ++d) {
+        float acc = 0.0f;
+        for (int e = 0; e < num_experts; ++e) {
+            const uint8_t* p = static_cast<const uint8_t*>(down_ptrs[e]) + size_t(d) * rb;
+            const float* inter = inter_all + size_t(e) * size_t(FF);
+            float sum = 0.0f;
+            for (int g = 0; g < ng; ++g) sum += dot_group32<TYPE>(p, g, inter + g * 32);
+            acc += weights[e] * sum;
+        }
+        y_out[d] = acc;
+    }
+}
+
 // ============================================================================
 // GPU Kernels
 // ============================================================================
@@ -2509,6 +2542,46 @@ void moe_expert_accum_cpu(
     for (int r = 0; r < H; ++r) {
         y_accum[r] += weight * vec_dot_cpu(down_type, d_base + size_t(r) * d_rb, inter.data(), FF);
     }
+}
+
+void moe_gate_up_silu_rows_cpu(
+    uint32_t gate_type, const void* gate_w,
+    uint32_t up_type,   const void* up_w,
+    const float* x, float* inter_out,
+    int j0, int j1, int H)
+{
+    if (j0 >= j1) return;
+    float up_tmp[640];
+    const int cnt = j1 - j0;
+    DISPATCH_GGML_TYPE(gate_type, gemv_rows_cpu_impl, gate_w, x, inter_out, j0, j1, H);
+    if (cnt <= 640) {
+        DISPATCH_GGML_TYPE(up_type, gemv_rows_cpu_impl, up_w, x, up_tmp - j0, j0, j1, H);
+        for (int j = j0; j < j1; ++j) {
+            const float g = inter_out[j];
+            inter_out[j] = (g / (1.0f + std::exp(-g))) * up_tmp[j - j0];
+        }
+    } else {
+        std::vector<float> uvec(static_cast<size_t>(cnt));
+        DISPATCH_GGML_TYPE(up_type, gemv_rows_cpu_impl, up_w, x, uvec.data() - j0, j0, j1, H);
+        for (int j = j0; j < j1; ++j) {
+            const float g = inter_out[j];
+            inter_out[j] = (g / (1.0f + std::exp(-g))) * uvec[size_t(j - j0)];
+        }
+    }
+}
+
+void moe_down_accum_rows_cpu(
+    uint32_t down_type,
+    const void* const* down_ptrs,
+    const float* weights,
+    const float* inter_all,
+    int num_experts,
+    float* y_out,
+    int d0, int d1, int FF)
+{
+    if (d0 >= d1 || num_experts <= 0) return;
+    DISPATCH_GGML_TYPE(down_type, moe_down_accum_rows_cpu_impl,
+                       down_ptrs, weights, inter_all, num_experts, y_out, d0, d1, FF);
 }
 
 void launch_ggml_gemv_f32(

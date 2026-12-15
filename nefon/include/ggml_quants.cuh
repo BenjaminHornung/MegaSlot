@@ -30,6 +30,22 @@ void moe_expert_accum_cpu(
     const float* x, float* y_accum,
     float weight, int H, int FF);
 
+// Row-range CPU MoE kernels (single GGML type dispatch per worker slice, zero per-row switch overhead)
+void moe_gate_up_silu_rows_cpu(
+    uint32_t gate_type, const void* gate_w,
+    uint32_t up_type,   const void* up_w,
+    const float* x, float* inter_out,
+    int j0, int j1, int H);
+
+void moe_down_accum_rows_cpu(
+    uint32_t down_type,
+    const void* const* down_ptrs,
+    const float* weights,
+    const float* inter_all,
+    int num_experts,
+    float* y_out,
+    int d0, int d1, int FF);
+
 // ============================================================================
 // GPU Kernels (AMD HIP / NVIDIA CUDA)
 // ============================================================================
