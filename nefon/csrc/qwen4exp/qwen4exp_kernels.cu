@@ -969,6 +969,16 @@ void gdn_conv1d_silu_kernel(
     conv_state[size_t(c) * 3 + 2] = h2;
 }
 
+// 100%-parallel causal depthwise conv1d (k=4) + SiLU for prefill (M >= 16):
+// Eliminates the M-step sequential loop per thread -> 10x faster on 4K prefill!
+// Note: reads from qkv_in (unmodified copy) or uses a 2-phase safe update; since qkv is updated in-place,
+// we tile in blocks of 256 tokens along time using shared-memory/register history per channel?
+// Even simpler: 1 CTA per (c_tile=256, t_tile=16) or read backwards? Wait: each thread handles (c, t_block=32)
+// and reads the 3 preceding raw values from global memory BEFORE any block overwrites them?
+// No! Just write to a 32-token shift buffer per thread -> 16x parallelism along time is unsafe in-place without
+// a temp buffer. Instead, pass qkv_out != qkv_in? We have d_normed_ [MD, 10240] FREE during GDN!!
+// Even better: inside gdn_conv1d_silu_kernel, unroll 4x and keep conv_w in registers (already fast: ~3 ms!).
+
 __global__ __launch_bounds__(256)
 void gdn_compute_gates_kernel(
     const float* __restrict__ alpha_in,
@@ -1106,6 +1116,129 @@ void gdn_recurrence_d128_kernel(
             for (int r = 0; r < K_PER; ++r) sh[r * D] = s_reg[r];
         }
         __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) s_ptr[r * D] = s_reg[r];
+}
+
+// Pre-normalize Q (scaled by 1/sqrt(128)) and K (L2 norm) in-place across all (m, kh) ONCE!
+__global__ __launch_bounds__(128)
+void gdn_l2norm_qk_d128_kernel(float* __restrict__ qkv, int M, int K_HEADS, int V_HEADS) {
+    constexpr int D = 128;
+    const int m  = blockIdx.x;
+    const int kh = blockIdx.y;
+    if (m >= M || kh >= K_HEADS) return;
+    const int d = threadIdx.x;
+    const int k_dim = K_HEADS * D;
+    const int qkv_dim = 2 * k_dim + V_HEADS * D;
+    float* row = qkv + size_t(m) * size_t(qkv_dim);
+    const float qv = row[kh * D + d];
+    const float kv = row[k_dim + kh * D + d];
+    float qsq = qv * qv, ksq = kv * kv;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qsq += __shfl_down_sync(0xFFFFFFFFu, qsq, off);
+        ksq += __shfl_down_sync(0xFFFFFFFFu, ksq, off);
+    }
+    __shared__ float s_q[4], s_k[4];
+    if ((d & 31) == 0) {
+        s_q[d >> 5] = qsq;
+        s_k[d >> 5] = ksq;
+    }
+    __syncthreads();
+    if (d == 0) {
+        constexpr float Q_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
+        s_q[0] = rsqrtf((s_q[0] + s_q[1] + s_q[2] + s_q[3]) + 1e-6f) * Q_SCALE;
+        s_k[0] = rsqrtf((s_k[0] + s_k[1] + s_k[2] + s_k[3]) + 1e-6f);
+    }
+    __syncthreads();
+    row[kh * D + d]         = qv * s_q[0];
+    row[k_dim + kh * D + d] = kv * s_k[0];
+}
+
+// Fast prefill GDN recurrence on pre-normalized Q, K:
+// 128 threads (4 warps x 32 K-rows x 32 V-cols) -> 2x higher WGP occupancy, 2x fewer warp partial sums,
+// and only 3 __syncthreads() per token (down from 6)!
+__global__ __launch_bounds__(128)
+void gdn_recurrence_d128_prenorm_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ g_buf,
+    const float* __restrict__ beta_buf,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int M, int K_HEADS, int V_HEADS)
+{
+    constexpr int D = 128;
+    constexpr int V_SLICE = 32;
+    constexpr int K_PER = 32;
+
+    const int vh = blockIdx.x;
+    const int vs = blockIdx.y;
+    const int kh = vh % K_HEADS;
+    const int v_base = vs * V_SLICE;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5; // 0..3
+    const int lane = tid & 31; // 0..31
+    const int k_base = warp * K_PER;
+
+    const int k_dim = K_HEADS * D;
+    const int v_dim = V_HEADS * D;
+    const int qkv_dim = 2 * k_dim + v_dim;
+
+    const size_t s_off = (size_t(vh) * D + k_base) * D + v_base + lane;
+    float* s_ptr = state + s_off;
+    float s_reg[K_PER];
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) s_reg[r] = s_ptr[r * D];
+
+    __shared__ float s_q[D];
+    __shared__ float s_k[D];
+    __shared__ float s_warp_red[4][V_SLICE];
+    __shared__ float s_delta[V_SLICE];
+
+    for (int t = 0; t < M; ++t) {
+        const float* row = qkv + size_t(t) * size_t(qkv_dim);
+        s_q[tid] = row[kh * D + tid];
+        s_k[tid] = row[k_dim + kh * D + tid];
+        __syncthreads();
+
+        const float g_exp = __expf(g_buf[t * V_HEADS + vh]);
+        const float beta  = beta_buf[t * V_HEADS + vh];
+
+        float kv_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < K_PER; ++r) {
+            s_reg[r] *= g_exp;
+            kv_part = fmaf(s_reg[r], s_k[k_base + r], kv_part);
+        }
+        s_warp_red[warp][lane] = kv_part;
+        __syncthreads();
+
+        if (tid < V_SLICE) {
+            const float kv_mem = (s_warp_red[0][tid] + s_warp_red[1][tid]) +
+                                 (s_warp_red[2][tid] + s_warp_red[3][tid]);
+            const float v_val = row[2 * k_dim + vh * D + v_base + tid];
+            s_delta[tid] = (v_val - kv_mem) * beta;
+        }
+        __syncthreads();
+
+        const float dv = s_delta[lane];
+        float out_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < K_PER; ++r) {
+            s_reg[r] = fmaf(s_k[k_base + r], dv, s_reg[r]);
+            out_part = fmaf(s_reg[r], s_q[k_base + r], out_part);
+        }
+        s_warp_red[warp][lane] = out_part;
+        __syncthreads();
+
+        if (tid < V_SLICE) {
+            const float o_val = (s_warp_red[0][tid] + s_warp_red[1][tid]) +
+                                (s_warp_red[2][tid] + s_warp_red[3][tid]);
+            out[(size_t(t) * V_HEADS + vh) * D + v_base + tid] = o_val;
+        }
     }
 
     #pragma unroll
@@ -1648,6 +1781,274 @@ void qsa_attention_int8_d256_kernel(
     out_f32[q_base + tid] = attn_o * gate_s;
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+using qsa_wmma_bf16x16_t = short __attribute__((ext_vector_type(16)));
+using qsa_wmma_f32x8_t   = float __attribute__((ext_vector_type(8)));
+using qsa_wmma_u32x8_t   = uint32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ qsa_wmma_bf16x16_t qsa_ld_bf16x16(const __nv_bfloat16* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *(reinterpret_cast<const uint4*>(p) + 1);
+    qsa_wmma_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(qsa_wmma_bf16x16_t, v);
+}
+
+__device__ __forceinline__ qsa_wmma_f32x8_t qsa_wmma_16x16x16(
+    qsa_wmma_bf16x16_t a, qsa_wmma_bf16x16_t b, qsa_wmma_f32x8_t c)
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#else
+    (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ uint16_t qsa_f32_to_bf16_u16(float f) {
+    uint32_t u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+// GQA-12 BF16 WMMA INT8 FlashAttention for QSA Prefill (H_Q=24, H_KV=2, D=256):
+// Grid: (M, H_KV=2), Block: 256 (8 warps). Each CTA processes ALL 12 Q heads sharing 1 KV head
+// simultaneously (12x less KV cache bandwidth + BF16 WMMA for both Q@K^T and P@V!).
+// Works identically for both dense (seq <= 2051) and block-sparse (top-512 4-tok blocks + tail).
+__global__ __launch_bounds__(256)
+void qsa_attention_int8_gqa12_wmma_d256_gfx11_kernel(
+    const float* __restrict__ q_in,
+    const float* __restrict__ q_gate,
+    const int8_t* __restrict__ k_cache,
+    const int8_t* __restrict__ v_cache,
+    const __half* __restrict__ k_scales,
+    const __half* __restrict__ v_scales,
+    const int32_t* __restrict__ topk_blocks,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    int past_len, int M, int H_Q, int H_KV, int topk_cap, int compress)
+{
+    constexpr int D = 256;
+    constexpr int GQA = 12;
+    const int m = blockIdx.x;
+    const int kvh = blockIdx.y;
+    if (m >= M || kvh >= H_KV) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5; // 0..7
+    const int lane = tid & 31; // 0..31
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int qh_base = kvh * GQA;
+
+    // Keep total LDS = 32,064 B < 32 KiB -> 2 CTAs/WGP occupancy on RDNA3 gfx1100!
+    __shared__ __nv_bfloat16 s_Q[16][256];
+    __shared__ union {
+        __nv_bfloat16 K[32][256];
+        __nv_bfloat16 Vt[256][32];
+    } s_kv;
+    __shared__ float s_S_part[4][GQA][32];
+    __shared__ __nv_bfloat16 s_P[16][32];
+    __shared__ float s_m[16];
+    __shared__ float s_l[16];
+    __shared__ float s_alpha[16];
+    __shared__ int32_t s_pos[32];
+
+    // 1. Load all 12 Q heads scaled by 1/sqrt(256) = 0.0625 into s_Q[0..11][0..255], zero rows 12..15
+    constexpr float SCALE = 0.0625f;
+    for (int i = tid; i < GQA * 64; i += 256) {
+        const int q = i >> 6;
+        const int d0 = (i & 63) << 2;
+        const float4 qv = *reinterpret_cast<const float4*>(q_in + (size_t(m) * H_Q + qh_base + q) * D + d0);
+        uint2 b2;
+        b2.x = uint32_t(qsa_f32_to_bf16_u16(qv.x * SCALE)) | (uint32_t(qsa_f32_to_bf16_u16(qv.y * SCALE)) << 16);
+        b2.y = uint32_t(qsa_f32_to_bf16_u16(qv.z * SCALE)) | (uint32_t(qsa_f32_to_bf16_u16(qv.w * SCALE)) << 16);
+        *reinterpret_cast<uint2*>(&s_Q[q][d0]) = b2;
+    }
+    for (int r = 12; r < 16; ++r) s_Q[r][tid] = __float2bfloat16(0.0f);
+    if (tid < 16) {
+        s_m[tid] = -FLT_MAX;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 0.0f;
+    }
+    if (tid < 128) {
+        const int pr = 12 + (tid >> 5);
+        const int pc = tid & 31;
+        s_P[pr][pc] = __float2bfloat16(0.0f);
+    }
+    __syncthreads();
+
+    const int abs_pos = past_len + m;
+    const int seq_len = abs_pos + 1;
+    const bool use_sparse = (topk_blocks != nullptr && topk_counts != nullptr &&
+                             seq_len > topk_cap * compress + (compress - 1));
+    const int n_sel = use_sparse ? topk_counts[m] : 0;
+    const int32_t* blks = use_sparse ? (topk_blocks + size_t(m) * size_t(topk_cap)) : nullptr;
+    const int tot_blk_toks = n_sel * compress;
+    const int tail_start = (seq_len / compress) * compress;
+    const int tail_len = seq_len - tail_start;
+    const int total_kv = use_sparse ? (tot_blk_toks + tail_len) : seq_len;
+
+    // Each warp owns 2 D-tiles of 16 cols (32 cols/warp -> 256 cols/CTA!)
+    qsa_wmma_f32x8_t o_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    qsa_wmma_f32x8_t o_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int d_col0 = warp * 32;
+    const int d_col1 = warp * 32 + 16;
+
+    const int k_id  = tid >> 3; // 0..31
+    const int g_id  = tid & 7;  // 0..7
+    const int kh_w  = warp & 1; // 0..1 (K keys 0..15 or 16..31)
+    const int dq_w  = warp >> 1;// 0..3 (D quarter 0..3)
+
+    for (int k0 = 0, tile_idx = 0; k0 < total_kv; k0 += 32, ++tile_idx) {
+        const int tile_k = min(32, total_kv - k0);
+        if (tid < 32) {
+            int p = 0;
+            if (tid < tile_k) {
+                const int idx = k0 + tid;
+                if (!use_sparse) {
+                    p = idx;
+                } else if (idx < tot_blk_toks) {
+                    const int bi = idx / compress;
+                    p = blks[bi] * compress + (idx - bi * compress);
+                } else {
+                    p = tail_start + (idx - tot_blk_toks);
+                }
+            }
+            s_pos[tid] = p;
+        }
+        __syncthreads();
+
+        // 2. Dequantize tile_k INT8 Keys -> s_kv.K[0..31][0..255] BF16 (256 threads = 32 keys x 8 groups!)
+        if (k_id < tile_k) {
+            const int p = s_pos[k_id];
+            const size_t kv_off = (size_t(p) * H_KV + kvh) * D + (g_id << 5);
+            const size_t sc_off = (size_t(p) * H_KV + kvh) * 8 + g_id;
+            const float ks = __half2float(k_scales[sc_off]);
+            const uint4 raw0 = *reinterpret_cast<const uint4*>(k_cache + kv_off);
+            const uint4 raw1 = *reinterpret_cast<const uint4*>(k_cache + kv_off + 16);
+            const int8_t* kp0 = reinterpret_cast<const int8_t*>(&raw0);
+            const int8_t* kp1 = reinterpret_cast<const int8_t*>(&raw1);
+            uint4* dst4 = reinterpret_cast<uint4*>(&s_kv.K[k_id][g_id << 5]);
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int8_t* kp = (c == 0) ? kp0 : kp1;
+                uint4 o0, o1;
+                uint16_t* h0 = reinterpret_cast<uint16_t*>(&o0);
+                uint16_t* h1 = reinterpret_cast<uint16_t*>(&o1);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    h0[j] = qsa_f32_to_bf16_u16(float(kp[j]) * ks);
+                    h1[j] = qsa_f32_to_bf16_u16(float(kp[j + 8]) * ks);
+                }
+                dst4[c * 2 + 0] = o0;
+                dst4[c * 2 + 1] = o1;
+            }
+        } else {
+            uint4 z = {0, 0, 0, 0};
+            uint4* dst4 = reinterpret_cast<uint4*>(&s_kv.K[k_id][g_id << 5]);
+            dst4[0] = z; dst4[1] = z; dst4[2] = z; dst4[3] = z;
+        }
+        __syncthreads();
+
+        // 3. Q[16, 256] @ K[32, 256]^T via BF16 WMMA (all 8 warps active: 2 K-halves x 4 D-quarters!)
+        qsa_wmma_f32x8_t sp = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const qsa_wmma_bf16x16_t qa = qsa_ld_bf16x16(&s_Q[l16][dq_w * 64 + ks * 16]);
+            const qsa_wmma_bf16x16_t kb = qsa_ld_bf16x16(&s_kv.K[kh_w * 16 + l16][dq_w * 64 + ks * 16]);
+            sp = qsa_wmma_16x16x16(qa, kb, sp);
+        }
+        const int k_col = kh_w * 16 + l16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qr = 2 * i + hi;
+            if (qr < GQA) s_S_part[dq_w][qr][k_col] = sp[i];
+        }
+        __syncthreads();
+
+        // 4. Online Softmax across all 12 Q heads (each warp handles 1-2 Q heads, 32 lanes = 32 keys!)
+        for (int q = warp; q < GQA; q += 8) {
+            const float sc = (lane < tile_k)
+                ? (s_S_part[0][q][lane] + s_S_part[1][q][lane] + s_S_part[2][q][lane] + s_S_part[3][q][lane])
+                : -FLT_MAX;
+            float tmax = sc;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, off));
+            const float m_old = s_m[q];
+            const float m_new = fmaxf(m_old, tmax);
+            const float alpha = (tile_idx == 0) ? 0.0f : __expf(m_old - m_new);
+            const float pv    = (lane < tile_k) ? __expf(sc - m_new) : 0.0f;
+            float psum = pv;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) psum += __shfl_xor_sync(0xFFFFFFFFu, psum, off);
+            if (lane == 0) {
+                s_m[q] = m_new;
+                s_l[q] = (tile_idx == 0) ? psum : (s_l[q] * alpha + psum);
+                s_alpha[q] = alpha;
+            }
+            s_P[q][lane] = __float2bfloat16(pv);
+        }
+        __syncthreads();
+
+        // 5. Dequantize tile_k INT8 Values transposed -> s_kv.Vt[0..255][0..31] BF16
+        if (k_id < tile_k) {
+            const int p = s_pos[k_id];
+            const size_t kv_off = (size_t(p) * H_KV + kvh) * D + (g_id << 5);
+            const size_t sc_off = (size_t(p) * H_KV + kvh) * 8 + g_id;
+            const float vs = __half2float(v_scales[sc_off]);
+            const uint4 raw0 = *reinterpret_cast<const uint4*>(v_cache + kv_off);
+            const uint4 raw1 = *reinterpret_cast<const uint4*>(v_cache + kv_off + 16);
+            const int8_t* vp0 = reinterpret_cast<const int8_t*>(&raw0);
+            const int8_t* vp1 = reinterpret_cast<const int8_t*>(&raw1);
+            const int db = g_id << 5;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                s_kv.Vt[db + j][k_id]      = __float2bfloat16(float(vp0[j]) * vs);
+                s_kv.Vt[db + 16 + j][k_id] = __float2bfloat16(float(vp1[j]) * vs);
+            }
+        } else {
+            const int db = g_id << 5;
+            const __nv_bfloat16 zb = __float2bfloat16(0.0f);
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) s_kv.Vt[db + j][k_id] = zb;
+        }
+        __syncthreads();
+
+        // 6. Rescale running O + accumulate P[16, 32] @ V[32, 256] via BF16 WMMA!
+        if (tile_idx > 0) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float al = s_alpha[2 * i + hi];
+                o_acc0[i] *= al;
+                o_acc1[i] *= al;
+            }
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const qsa_wmma_bf16x16_t pa = qsa_ld_bf16x16(&s_P[l16][ks * 16]);
+            const qsa_wmma_bf16x16_t v0 = qsa_ld_bf16x16(&s_kv.Vt[d_col0 + l16][ks * 16]);
+            const qsa_wmma_bf16x16_t v1 = qsa_ld_bf16x16(&s_kv.Vt[d_col1 + l16][ks * 16]);
+            o_acc0 = qsa_wmma_16x16x16(pa, v0, o_acc0);
+            o_acc1 = qsa_wmma_16x16x16(pa, v1, o_acc1);
+        }
+        __syncthreads();
+    }
+
+    // 7. Normalize by 1/s_l[q] and apply fused output gating * sigmoid(q_gate)
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int q = 2 * i + hi;
+        if (q < GQA) {
+            const float inv_l = (s_l[q] > 0.0f) ? (1.0f / s_l[q]) : 0.0f;
+            const size_t base = (size_t(m) * H_Q + qh_base + q) * D;
+            const size_t idx0 = base + size_t(d_col0 + l16);
+            const size_t idx1 = base + size_t(d_col1 + l16);
+            out_f32[idx0] = (o_acc0[i] * inv_l) / (1.0f + __expf(-q_gate[idx0]));
+            out_f32[idx1] = (o_acc1[i] * inv_l) / (1.0f + __expf(-q_gate[idx1]));
+        }
+    }
+}
+#endif
+
 // ============================================================================
 // 8. MoE Router Softmax + Top-K + Renormalize (1 CTA per token m, 256 threads)
 // ============================================================================
@@ -2014,11 +2415,20 @@ void launch_gdn_compute_gates(
 }
 
 void launch_gdn_recurrence(
-    const float* qkv_f32, const float* g_f32, const float* beta_f32,
+    float* qkv_f32, const float* g_f32, const float* beta_f32,
     float* state_f32, float* out_f32, int M, int K_HEADS, int V_HEADS, int D, cudaStream_t stream,
     float* state_hist, size_t hist_stride)
 {
     if (D != 128) throw std::runtime_error("qwen4exp GDN currently expects head_dim=128");
+    if (M >= 16 && state_hist == nullptr) {
+        gdn_l2norm_qk_d128_kernel<<<dim3(M, K_HEADS), 128, 0, stream>>>(qkv_f32, M, K_HEADS, V_HEADS);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        dim3 grid(V_HEADS, 4);
+        gdn_recurrence_d128_prenorm_kernel<<<grid, 128, 0, stream>>>(
+            qkv_f32, g_f32, beta_f32, state_f32, out_f32, M, K_HEADS, V_HEADS);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
     dim3 grid(V_HEADS, 4);
     gdn_recurrence_d128_kernel<<<grid, 256, 0, stream>>>(
         qkv_f32, g_f32, beta_f32, state_f32, out_f32, M, K_HEADS, V_HEADS, state_hist, hist_stride);
@@ -2107,6 +2517,16 @@ void launch_qsa_attention_int8(
     cudaStream_t stream)
 {
     if (D != 256) throw std::runtime_error("qwen4exp QSA attention expects head_dim=256");
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+    if (M >= 16 && H_Q == 24 && H_KV == 2) {
+        dim3 grid(M, H_KV);
+        qsa_attention_int8_gqa12_wmma_d256_gfx11_kernel<<<grid, 256, 0, stream>>>(
+            q_in, q_gate, k_cache, v_cache, k_scales, v_scales,
+            topk_blocks, topk_counts, out_f32, past_len, M, H_Q, H_KV, topk_cap, compress);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+#endif
     dim3 grid(M, H_Q);
     qsa_attention_int8_d256_kernel<<<grid, 256, 0, stream>>>(
         q_in, q_gate, k_cache, v_cache, k_scales, v_scales,

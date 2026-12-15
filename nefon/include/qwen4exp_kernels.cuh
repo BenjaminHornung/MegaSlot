@@ -171,7 +171,7 @@ void launch_gdn_alpha_beta_gates_bf16_m1(
     int V_HEADS, int H, cudaStream_t stream);
 
 void launch_gdn_recurrence(
-    const float* qkv_f32,      // [M, 2*K_DIM + V_DIM]
+    float* qkv_f32,            // [M, 2*K_DIM + V_DIM] (Q/K may be L2-normalized in-place for M>=16)
     const float* g_f32,        // [M, V_HEADS]
     const float* beta_f32,     // [M, V_HEADS]
     float* state_f32,          // [V_HEADS, DK, DV] updated in-place
