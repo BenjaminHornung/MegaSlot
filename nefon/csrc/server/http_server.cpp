@@ -781,7 +781,7 @@ struct OpenAiHttpServer::BatchScheduler {
                             as.step_ctr = 1;
                             as.emitted = 1;
                             as.was_batched = (s != 0 || !active.empty());
-                            as.spec_bucket = (as.job->prompt_ids.size() >= 2048) ? 1 : 0;
+                            as.spec_bucket = AdaptiveSpecController::context_bucket(as.job->prompt_ids.size());
                             as.spec.init(owner.engine_.has_spec_drafter(), owner.engine_.spec_max_draft_k(),
                                          as.job->sp.temperature, static_cast<int>(as.job->prompt_ids.size()),
                                          as.job->has_explicit_seed, owner.calibrated_m1_ms_[as.spec_bucket]);
@@ -1532,7 +1532,7 @@ void OpenAiHttpServer::run() {
                 // Self-tuning DFly2 adaptive controller: active across ALL temperatures (Prose, Vietnamese,
                 // <think> reasoning, Coding, JSON) with dynamic K ladder (5 <-> 3 <-> 2 <-> M=1 CUDA Graph)!
                 AdaptiveSpecController spec;
-                const int spec_bucket = (prompt_ids.size() >= 2048) ? 1 : 0;
+                const int spec_bucket = AdaptiveSpecController::context_bucket(prompt_ids.size());
                 spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                           static_cast<int>(prompt_ids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                 while (cont) {
@@ -2036,7 +2036,7 @@ void OpenAiHttpServer::run() {
                     }
 
                     AdaptiveSpecController spec;
-                    const int spec_bucket = (pids.size() >= 2048) ? 1 : 0;
+                    const int spec_bucket = AdaptiveSpecController::context_bucket(pids.size());
                     spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                               static_cast<int>(pids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                     while (cont && sink.is_writable()) {
@@ -2396,7 +2396,7 @@ void OpenAiHttpServer::run() {
                 }
 
                 AdaptiveSpecController spec;
-                const int spec_bucket = (prompt_ids.size() >= 2048) ? 1 : 0;
+                const int spec_bucket = AdaptiveSpecController::context_bucket(prompt_ids.size());
                 spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                           static_cast<int>(prompt_ids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                 while (cont) {
@@ -2748,7 +2748,7 @@ void OpenAiHttpServer::run() {
                     }
 
                     AdaptiveSpecController spec;
-                    const int spec_bucket = (pids.size() >= 2048) ? 1 : 0;
+                    const int spec_bucket = AdaptiveSpecController::context_bucket(pids.size());
                     spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                               static_cast<int>(pids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                     while (cont && sink.is_writable()) {
