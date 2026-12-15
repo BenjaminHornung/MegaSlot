@@ -63,6 +63,18 @@ static inline bool qsa_q_f16_direct_enabled() {
     return enabled;
 }
 
+// Batched-over-M uint4 LoRA decode kernels (M <= 8): default on for HIP, opt-in on CUDA.
+static inline bool qsa_lora_batch_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_QSA_LORA_BATCH");
+#if defined(__HIP_PLATFORM_AMD__)
+        return s ? (std::atoi(s) != 0) : true;
+#else
+        return s ? (std::atoi(s) != 0) : false;
+#endif
+    }();
+    return enabled;
+}
 // ---------------------------------------------------------------------------
 // Interleaved-MRoPE position override (multimodal prompts)
 //
@@ -3590,6 +3602,407 @@ void launch_commit_qsa_indexer_state(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+// ---------------------------------------------------------------------------
+// Fused PEFT QSA LoRA Kernels (HIP-Graph safe for M <= MAX_VERIFY_TOK, hipBLAS/cuBLAS for M > MAX_VERIFY_TOK)
+// ---------------------------------------------------------------------------
+__global__ __launch_bounds__(256)
+void qsa_lora_a_small_kernel(
+    const half* __restrict__ x,      // [M, K] (K divisible by 2)
+    const half* __restrict__ A,      // [R_total, K]
+    half* __restrict__ h_out,        // [M, R_total]
+    int M, int K, int R_total
+) {
+    const int r = blockIdx.x;
+    const int m = blockIdx.y;
+    if (r >= R_total || m >= M) return;
+    const int tid = threadIdx.x;
+    const half2* x2 = reinterpret_cast<const half2*>(x + static_cast<size_t>(m) * K);
+    const half2* a2 = reinterpret_cast<const half2*>(A + static_cast<size_t>(r) * K);
+    const int K2 = K >> 1;
+    float acc = 0.0f;
+    for (int i = tid; i < K2; i += 256) {
+        const half2 xv = x2[i];
+        const half2 av = a2[i];
+        acc += __half2float(xv.x) * __half2float(av.x) + __half2float(xv.y) * __half2float(av.y);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    __shared__ float s_w[8];
+    if ((tid & 31) == 0) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[w];
+        h_out[static_cast<size_t>(m) * R_total + r] = __float2half(tot);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void qsa_lora_qkv_b_add_small_kernel(
+    const half* __restrict__ h_qkv,  // [M, 3*R]
+    const half* __restrict__ q_B,    // [8192, R] (pre-scaled)
+    const half* __restrict__ k_B,    // [512,  R] (pre-scaled)
+    const half* __restrict__ v_B,    // [512,  R] (pre-scaled)
+    float* __restrict__ qg_f32,      // [M, 8192] (may be nullptr for KV-only ResLift)
+    float* __restrict__ k_f32,       // [M, 512]
+    float* __restrict__ v_f32,       // [M, 512]
+    int M, int R
+) {
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int g_idx = blockIdx.x * 256 + tid; // 0 .. 9215 (0..8191=Q, 8192..8703=K, 8704..9215=V)
+    constexpr int Q_DIM = ModelConfig::QSA_Q_OUT_DIM;   // 8192
+    constexpr int KV_DIM = ModelConfig::QSA_KV_OUT_DIM; // 512
+
+    __shared__ float s_h[384]; // supports up to rank 128 (3 * 128 = 384)
+    const int R3 = 3 * R;
+    const half* hm = h_qkv + static_cast<size_t>(m) * R3;
+    for (int i = tid; i < R3; i += 256) s_h[i] = __half2float(hm[i]);
+    __syncthreads();
+
+    if (g_idx < Q_DIM) {
+        if (qg_f32 == nullptr) return;
+        const half* row = q_B + static_cast<size_t>(g_idx) * R;
+        float acc = 0.0f;
+        for (int r = 0; r < R; ++r) acc += s_h[r] * __half2float(row[r]);
+        qg_f32[static_cast<size_t>(m) * Q_DIM + g_idx] += acc;
+    } else if (g_idx < Q_DIM + KV_DIM) {
+        const int col = g_idx - Q_DIM;
+        const half* row = k_B + static_cast<size_t>(col) * R;
+        float acc = 0.0f;
+        for (int r = 0; r < R; ++r) acc += s_h[R + r] * __half2float(row[r]);
+        k_f32[static_cast<size_t>(m) * KV_DIM + col] += acc;
+    } else if (g_idx < Q_DIM + 2 * KV_DIM) {
+        const int col = g_idx - Q_DIM - KV_DIM;
+        const half* row = v_B + static_cast<size_t>(col) * R;
+        float acc = 0.0f;
+        for (int r = 0; r < R; ++r) acc += s_h[2 * R + r] * __half2float(row[r]);
+        v_f32[static_cast<size_t>(m) * KV_DIM + col] += acc;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void qsa_lora_o_b_add_small_kernel(
+    const half* __restrict__ h_o,    // [M, R]
+    const half* __restrict__ o_B,    // [2048, R] (pre-scaled)
+    float* __restrict__ out_f32,     // [M, 2048]
+    int M, int R
+) {
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int col = blockIdx.x * 256 + tid;
+    constexpr int H_DIM = ModelConfig::HIDDEN_SIZE; // 2048
+    __shared__ float s_h[128];
+    const half* hm = h_o + static_cast<size_t>(m) * R;
+    if (tid < R) s_h[tid] = __half2float(hm[tid]);
+    __syncthreads();
+    if (col < H_DIM) {
+        const half* row = o_B + static_cast<size_t>(col) * R;
+        float acc = 0.0f;
+        for (int r = 0; r < R; ++r) acc += s_h[r] * __half2float(row[r]);
+        out_f32[static_cast<size_t>(m) * H_DIM + col] += acc;
+    }
+}
+
+// Batched-over-M LoRA kernels (M <= 8): A/B weight rows are read once instead of M times,
+// and B-add consumes rows via uint4 (8 halfs) vector loads. Grid no longer carries M.
+__global__ __launch_bounds__(256)
+void qsa_lora_a_batch_kernel(
+    const half* __restrict__ x,      // [M, K] (K divisible by 2)
+    const half* __restrict__ A,      // [R_total, K]
+    half* __restrict__ h_out,        // [M, R_total]
+    int M, int K, int R_total
+) {
+    const int r = blockIdx.x;
+    if (r >= R_total) return;
+    const int tid = threadIdx.x;
+    const int M_eff = (M < 8) ? M : 8;
+    const half2* a2 = reinterpret_cast<const half2*>(A + static_cast<size_t>(r) * K);
+    const int K2 = K >> 1;
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+    for (int i = tid; i < K2; i += 256) {
+        const half2 av = a2[i];
+        const float a0 = __half2float(av.x);
+        const float a1 = __half2float(av.y);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M_eff) {
+                const half2 xv = reinterpret_cast<const half2*>(x + static_cast<size_t>(m) * K)[i];
+                acc[m] += a0 * __half2float(xv.x) + a1 * __half2float(xv.y);
+            }
+        }
+    }
+    __shared__ float s_w[8][8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < M_eff) {
+            float v = acc[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if ((tid & 31) == 0) s_w[tid >> 5][m] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < M_eff) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[w][tid];
+        h_out[static_cast<size_t>(tid) * R_total + r] = __float2half(tot);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void qsa_lora_qkv_b_add_batch_kernel(
+    const half* __restrict__ h_qkv,  // [M, 3*R]
+    const half* __restrict__ q_B,    // [8192, R] (pre-scaled)
+    const half* __restrict__ k_B,    // [512,  R] (pre-scaled)
+    const half* __restrict__ v_B,    // [512,  R] (pre-scaled)
+    float* __restrict__ qg_f32,      // [M, 8192] (may be nullptr for KV-only ResLift)
+    float* __restrict__ k_f32,       // [M, 512]
+    float* __restrict__ v_f32,       // [M, 512]
+    int M, int R
+) {
+    constexpr int Q_DIM = ModelConfig::QSA_Q_OUT_DIM;   // 8192
+    constexpr int KV_DIM = ModelConfig::QSA_KV_OUT_DIM; // 512
+    const int tid = threadIdx.x;
+    const int g_idx = blockIdx.x * 256 + tid; // 0 .. 9215 (0..8191=Q, 8192..8703=K, 8704..9215=V)
+    const int R3 = 3 * R;
+    const int M_eff = (M < 8) ? M : 8;
+    __shared__ float s_h[8 * 384]; // supports up to rank 128 (3 * 128 = 384)
+    const int total_h = M_eff * R3;
+    for (int i = tid; i < total_h; i += 256) s_h[i] = __half2float(h_qkv[i]);
+    __syncthreads();
+    if (g_idx >= Q_DIM + 2 * KV_DIM) return;
+    const bool is_q = (g_idx < Q_DIM);
+    const bool is_k = (!is_q && g_idx < Q_DIM + KV_DIM);
+    if (is_q && qg_f32 == nullptr) return;
+    int col;
+    const half* row;
+    int h_off;
+    if (is_q) {
+        col = g_idx;
+        row = q_B + static_cast<size_t>(col) * R;
+        h_off = 0;
+    } else if (is_k) {
+        col = g_idx - Q_DIM;
+        row = k_B + static_cast<size_t>(col) * R;
+        h_off = R;
+    } else {
+        col = g_idx - Q_DIM - KV_DIM;
+        row = v_B + static_cast<size_t>(col) * R;
+        h_off = 2 * R;
+    }
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+    const bool vec8 = ((R & 7) == 0) && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+    if (vec8) {
+        const int chunks = R >> 3;
+        const uint4* row4 = reinterpret_cast<const uint4*>(row);
+        for (int c = 0; c < chunks; ++c) {
+            const uint4 w = row4[c];
+            const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
+            const int r0 = c * 8;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M_eff) {
+                    const float* hm = &s_h[m * R3 + h_off + r0];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 wf = __half22float2(*reinterpret_cast<const half2*>(&ws[j]));
+                        acc[m] += hm[j * 2] * wf.x + hm[j * 2 + 1] * wf.y;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int r = 0; r < R; ++r) {
+            const float wv = __half2float(row[r]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M_eff) acc[m] += s_h[m * R3 + h_off + r] * wv;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < M_eff) {
+            if (is_q) qg_f32[static_cast<size_t>(m) * Q_DIM + col] += acc[m];
+            else if (is_k) k_f32[static_cast<size_t>(m) * KV_DIM + col] += acc[m];
+            else v_f32[static_cast<size_t>(m) * KV_DIM + col] += acc[m];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void qsa_lora_o_b_add_batch_kernel(
+    const half* __restrict__ h_o,    // [M, R]
+    const half* __restrict__ o_B,    // [2048, R] (pre-scaled)
+    float* __restrict__ out_f32,     // [M, 2048]
+    int M, int R
+) {
+    constexpr int H_DIM = ModelConfig::HIDDEN_SIZE; // 2048
+    const int tid = threadIdx.x;
+    const int col = blockIdx.x * 256 + tid;
+    const int M_eff = (M < 8) ? M : 8;
+    __shared__ float s_h[8 * 128];
+    const int total_h = M_eff * R;
+    for (int i = tid; i < total_h; i += 256) s_h[i] = __half2float(h_o[i]);
+    __syncthreads();
+    if (col >= H_DIM) return;
+    const half* row = o_B + static_cast<size_t>(col) * R;
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+    const bool vec8 = ((R & 7) == 0) && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+    if (vec8) {
+        const int chunks = R >> 3;
+        const uint4* row4 = reinterpret_cast<const uint4*>(row);
+        for (int c = 0; c < chunks; ++c) {
+            const uint4 w = row4[c];
+            const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
+            const int r0 = c * 8;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M_eff) {
+                    const float* hm = &s_h[m * R + r0];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 wf = __half22float2(*reinterpret_cast<const half2*>(&ws[j]));
+                        acc[m] += hm[j * 2] * wf.x + hm[j * 2 + 1] * wf.y;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int r = 0; r < R; ++r) {
+            const float wv = __half2float(row[r]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M_eff) acc[m] += s_h[m * R + r] * wv;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < M_eff) out_f32[static_cast<size_t>(m) * H_DIM + col] += acc[m];
+    }
+}
+
+static void launch_qsa_lora_qkv_add(
+    const half* x_f16,
+    const QsaLoraWeights& lora,
+    float* qg_f32,
+    float* k_f32,
+    float* v_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+) {
+    if (!lora.active() || M <= 0) return;
+    const int R = lora.rank;
+    const int R3 = 3 * R;
+    auto* h_f16 = reinterpret_cast<half*>(scratch_buf);
+    // Decode/verify and captured HIP graphs (M <= MAX_VERIFY_TOK, including tree verify) use plain kernels;
+    // hipBLAS is reserved for eager prefill (M > MAX_VERIFY_TOK). Batched uint4 kernels cover M <= 8.
+    if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK || cublas == nullptr) {
+        if (qsa_lora_batch_enabled() && M <= 8 && R <= 128) {
+            qsa_lora_a_batch_kernel<<<dim3(R3), 256, 0, stream>>>(
+                x_f16, lora.qkv_A, h_f16, M, ModelConfig::HIDDEN_SIZE, R3);
+            qsa_lora_qkv_b_add_batch_kernel<<<dim3(36), 256, 0, stream>>>(
+                h_f16, lora.q_B, lora.k_B, lora.v_B, qg_f32, k_f32, v_f32, M, R);
+        } else {
+            qsa_lora_a_small_kernel<<<dim3(R3, M), 256, 0, stream>>>(
+                x_f16, lora.qkv_A, h_f16, M, ModelConfig::HIDDEN_SIZE, R3);
+            qsa_lora_qkv_b_add_small_kernel<<<dim3(36, M), 256, 0, stream>>>(
+                h_f16, lora.q_B, lora.k_B, lora.v_B, qg_f32, k_f32, v_f32, M, R);
+        }
+    } else {
+        cublasSetStream(cublas, stream);
+        const float one = 1.0f, zero = 0.0f;
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     R3, M, ModelConfig::HIDDEN_SIZE,
+                     &one, lora.qkv_A, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                     x_f16, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                     &zero, h_f16, CUDA_R_16F, R3,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (qg_f32 != nullptr) {
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         ModelConfig::QSA_Q_OUT_DIM, M, R,
+                         &one, lora.q_B, CUDA_R_16F, R,
+                         h_f16, CUDA_R_16F, R3,
+                         &one, qg_f32, CUDA_R_32F, ModelConfig::QSA_Q_OUT_DIM,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::QSA_KV_OUT_DIM, M, R,
+                     &one, lora.k_B, CUDA_R_16F, R,
+                     h_f16 + R, CUDA_R_16F, R3,
+                     &one, k_f32, CUDA_R_32F, ModelConfig::QSA_KV_OUT_DIM,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::QSA_KV_OUT_DIM, M, R,
+                     &one, lora.v_B, CUDA_R_16F, R,
+                     h_f16 + 2 * R, CUDA_R_16F, R3,
+                     &one, v_f32, CUDA_R_32F, ModelConfig::QSA_KV_OUT_DIM,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+static void launch_qsa_lora_o_add(
+    const half* attn_f16,
+    const QsaLoraWeights& lora,
+    bool prerotated,
+    float* out_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+) {
+    if (!lora.active() || M <= 0) return;
+    const int R = lora.rank;
+    const half* oA = prerotated ? lora.o_A_prerot : lora.o_A;
+    auto* h_f16 = reinterpret_cast<half*>(scratch_buf);
+    if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK || cublas == nullptr) {
+        if (qsa_lora_batch_enabled() && M <= 8 && R <= 128) {
+            qsa_lora_a_batch_kernel<<<dim3(R), 256, 0, stream>>>(
+                attn_f16, oA, h_f16, M, ModelConfig::QSA_O_IN_DIM, R);
+            qsa_lora_o_b_add_batch_kernel<<<dim3(8), 256, 0, stream>>>(
+                h_f16, lora.o_B, out_f32, M, R);
+        } else {
+            qsa_lora_a_small_kernel<<<dim3(R, M), 256, 0, stream>>>(
+                attn_f16, oA, h_f16, M, ModelConfig::QSA_O_IN_DIM, R);
+            qsa_lora_o_b_add_small_kernel<<<dim3(8, M), 256, 0, stream>>>(
+                h_f16, lora.o_B, out_f32, M, R);
+        }
+    } else {
+        cublasSetStream(cublas, stream);
+        const float one = 1.0f, zero = 0.0f;
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     R, M, ModelConfig::QSA_O_IN_DIM,
+                     &one, oA, CUDA_R_16F, ModelConfig::QSA_O_IN_DIM,
+                     attn_f16, CUDA_R_16F, ModelConfig::QSA_O_IN_DIM,
+                     &zero, h_f16, CUDA_R_16F, R,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::HIDDEN_SIZE, M, R,
+                     &one, lora.o_B, CUDA_R_16F, R,
+                     h_f16, CUDA_R_16F, R,
+                     &one, out_f32, CUDA_R_32F, ModelConfig::HIDDEN_SIZE,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 struct QsaIdxNormPtrs {
     const float* p[ModelConfig::NUM_QSA_LAYERS];
 };
@@ -4915,6 +5328,10 @@ void launch_qsa_forward(
         launch_exl3_linear(x_f16, lin_scratch, qsa.index_qk_proj, idx_qk_f32, nullptr, M, stream);
     }
 
+    if (qsa.lora.active()) {
+        launch_qsa_lora_qkv_add(x_f16, qsa.lora, qg_f32, k_f32, v_f32, lin_scratch, M, cublas, stream);
+    }
+
     // Optional offline 4-GPU PHOTON trace capture of raw pre-RoPE K, V, and Indexer K
     if (photon && photon->dump_k_raw_out && photon->dump_v_out && photon->dump_idx_k_raw_out) {
         qsa_dump_raw_kv_idx_f16_kernel<<<M, 256, 0, stream>>>(
@@ -4985,6 +5402,9 @@ void launch_qsa_forward(
                 batch_desc->d_past_len, batch_desc->d_kv_base);
         }
         launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
+        if (qsa.lora.active() && out_f32 != nullptr) {
+            launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/true, out_f32, lin_scratch, M, cublas, stream);
+        }
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
@@ -5438,6 +5858,9 @@ void launch_qsa_forward(
             qsa_gqa8_splitkv_merge_gate_wht_kernel<<<dim3(M, 16), 256, 0, stream>>>(
                 p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
             launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
+            if (qsa.lora.active() && out_f32 != nullptr) {
+                launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/true, out_f32, lin_scratch, M, cublas, stream);
+            }
         } else {
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
             if (qsa_q_f16_direct_enabled()) {
@@ -5478,6 +5901,9 @@ void launch_qsa_forward(
             }
 #endif
             launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
+            if (qsa.lora.active() && out_f32 != nullptr) {
+                launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/false, out_f32, lin_scratch, M, cublas, stream);
+            }
         }
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
@@ -5506,6 +5932,9 @@ void launch_qsa_forward(
                 kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_branch_b_idx);
         }
         launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
+        if (qsa.lora.active() && out_f32 != nullptr) {
+            launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/true, out_f32, lin_scratch, M, cublas, stream);
+        }
     } else {
         if (!use_sparse && d_span_starts == nullptr) {
             // 8-Query-Per-CTA Dense Tensor-Core FlashAttention-2 (8x less KV DRAM/L2 & dequant!)
@@ -5587,6 +6016,9 @@ void launch_qsa_forward(
             }
         }
         launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
+        if (qsa.lora.active() && out_f32 != nullptr) {
+            launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/false, out_f32, lin_scratch, M, cublas, stream);
+        }
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -5627,6 +6059,9 @@ void launch_qsa_write_kv_from_x(
     launch_exl3_linear(x_f16, lin_scratch, qsa.k_proj,        k_f32,      nullptr, M, stream);
     launch_exl3_linear(x_f16, lin_scratch, qsa.v_proj,        v_f32,      nullptr, M, stream);
     launch_exl3_linear(x_f16, lin_scratch, qsa.index_qk_proj, idx_qk_f32, nullptr, M, stream);
+    if (qsa.lora.active()) {
+        launch_qsa_lora_qkv_add(x_f16, qsa.lora, nullptr, k_f32, v_f32, lin_scratch, M, nullptr, stream);
+    }
 
     const size_t l_kv_stride  = static_cast<size_t>(kv.max_tokens) * 2 * 256;
     const size_t l_sc_stride  = static_cast<size_t>(kv.max_tokens) * 2 * 8;

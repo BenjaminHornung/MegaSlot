@@ -55,6 +55,21 @@ struct GDNWeights {
     const float* norm = nullptr;         // [128] fp32 (GatedRMSNorm weight, NO +1 bias!)
 };
 
+struct QsaLoraWeights {
+    int rank = 0;                     // 0 = disabled
+    // Fused QKV LoRA-A: [3 * rank, 2048] fp16 (rows [0..r)=Q, [r..2r)=K, [2r..3r)=V)
+    const half* qkv_A = nullptr;
+    // Pre-scaled by (lora_alpha / rank) * user_scale at load time:
+    const half* q_B = nullptr;        // [8192, rank] fp16
+    const half* k_B = nullptr;        // [512,  rank] fp16
+    const half* v_B = nullptr;        // [512,  rank] fp16
+    // o_proj LoRA-A in raw space AND pre-rotated by WHT128(o_A / o_proj.suh) for prerotated decode path
+    const half* o_A = nullptr;        // [rank, 4096] fp16
+    const half* o_A_prerot = nullptr; // [rank, 4096] fp16
+    const half* o_B = nullptr;        // [2048, rank] fp16 (pre-scaled)
+    bool active() const { return rank > 0 && qkv_A != nullptr; }
+};
+
 struct QSAWeights {
     Exl3Linear q_proj;                   // 2048 -> 8192 (6 bpw, interleaved Q + gate)
     Exl3Linear k_proj;                   // 2048 -> 512  (6 bpw)
@@ -65,6 +80,7 @@ struct QSAWeights {
     const float* k_norm_p1 = nullptr;    // [256] fp32 pre-added (+1.0)
     const float* idx_q_norm_p1 = nullptr;// [128] fp32 pre-added (+1.0)
     const float* idx_k_norm_p1 = nullptr;// [128] fp32 pre-added (+1.0)
+    QsaLoraWeights lora;
 };
 
 struct MoEWeights {
@@ -120,6 +136,8 @@ struct Qwen4ModelWeights {
     Exl3Linear lm_head; // 2048 -> 248320 (6 bpw)
     MTPWeights mtp;
     size_t total_gpu_weight_bytes = 0;
+    size_t total_lora_bytes = 0;
+    int lora_rank = 0;
 
     // Load entire text-only backbone into `arena` + Engram/Embed into `host_dma` (zero repacking).
     void load(const std::string& model_dir,
@@ -127,6 +145,12 @@ struct Qwen4ModelWeights {
               HostHugePageDma& host_dma,
               bool load_mtp = false,
               cudaStream_t stream = nullptr);
+
+    // Load optional PEFT QSA LoRA adapter (adapter_config.json + adapter_model.safetensors) into `arena`.
+    void load_peft_lora(const std::string& lora_dir,
+                        float user_scale,
+                        StaticGpuArena& arena,
+                        cudaStream_t stream = nullptr);
 };
 
 } // namespace hf

@@ -263,6 +263,9 @@ public:
     size_t vram_dflash2_mib() const { return dflash2_.vram_bytes() >> 20; }
     bool has_photon() const { return photon_.loaded; }
     size_t vram_photon_mib() const { return photon_.total_vram_bytes >> 20; }
+    bool has_lora() const { return weights_.lora_rank > 0; }
+    int  lora_rank() const { return weights_.lora_rank; }
+    double vram_lora_mib() const { return double(weights_.total_lora_bytes) / (1024.0 * 1024.0); }
     const PrefixRingCache& prefix_ring() const { return prefix_ring_; }
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }

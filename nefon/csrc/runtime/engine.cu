@@ -1148,6 +1148,11 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
     weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_);
 
+    // 3a. Optional PEFT QSA LoRA adapter (~14 MiB FP16, fused QKV + pre-rotated o_proj)
+    if (!cfg_.lora_dir.empty()) {
+        weights_.load_peft_lora(cfg_.lora_dir, cfg_.lora_scale, arena_, stream_compute_);
+    }
+
     // 3b. Load Milestone 3 DFly2 Cross-QSA Drafter (~130.5 MiB <= 148 MiB, 0 B separate KV!)
     if (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) {
         dfly2_.load(cfg_.dfly2_path, arena_, stream_compute_);
