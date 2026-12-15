@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <unordered_map>
@@ -38,11 +40,13 @@ void Qwen4ExpEngine::set_moe_tail_skip(float thresh) {
 }
 
 void Qwen4ExpEngine::release() {
+    join_ple_gather();
     clear_prefix_cache();
     destroy_m1_graphs();
     m1_graph_a_.clear();
     m1_graph_b_.clear();
     moe_pool_.release();
+    if (h_ple_emb_pinned_) { (void)cudaFreeHost(h_ple_emb_pinned_); h_ple_emb_pinned_ = nullptr; }
     if (cublas_) { (void)cublasDestroy(cublas_); cublas_ = nullptr; }
     if (stream_) { (void)cudaStreamDestroy(stream_); stream_ = nullptr; }
     arena_.release();
@@ -50,6 +54,8 @@ void Qwen4ExpEngine::release() {
     layers_.clear();
     history_ids_.clear();
     h_ple_emb_.clear();
+    ple_cache_keys_.clear();
+    ple_cache_vals_.clear();
     cur_pos_ = 0;
     d_gdn_state_hist_ = nullptr;
     d_gdn_conv_hist_  = nullptr;
@@ -350,15 +356,29 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     d_gdn_conv_state_ = arena_.alloc_typed<float>(gdn_conv_elems_, "gdn_conv_state");
     d_ple_conv_state_ = arena_.alloc_typed<float>(ple_conv_elems_, "ple_conv_state");
 
-    const size_t kv_elems = size_t(cfg_.num_qsa_layers) * max_seq_len_ * cfg_.qsa_num_kv_heads * cfg_.qsa_head_dim;
-    const size_t sc_elems = size_t(cfg_.num_qsa_layers) * max_seq_len_ * cfg_.qsa_num_kv_heads * (cfg_.qsa_head_dim / 32);
+    std::string kv_mode = opt.kv_cache_mode;
+    if (kv_mode.empty() || kv_mode == "int8") {
+        if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+            kv_mode = env_kv;
+        }
+    }
+    use_k4v4_ = (kv_mode == "k4v4" || kv_mode == "kvarn-k4v4" || kv_mode == "k4v2" || kv_mode == "kvarn-k4v2");
+    kv_bytes_per_head_ = use_k4v4_ ? size_t(cfg_.qsa_head_dim / 2) : size_t(cfg_.qsa_head_dim);
+    sc_halfs_per_head_ = use_k4v4_ ? size_t((cfg_.qsa_head_dim / 32) * 2) : size_t(cfg_.qsa_head_dim / 32);
+
+    const size_t kv_elems = size_t(cfg_.num_qsa_layers) * max_seq_len_ * cfg_.qsa_num_kv_heads * kv_bytes_per_head_;
+    const size_t sc_elems = size_t(cfg_.num_qsa_layers) * max_seq_len_ * cfg_.qsa_num_kv_heads * sc_halfs_per_head_;
     const size_t ip_elems = size_t(cfg_.num_qsa_layers) * max_blocks_ * cfg_.idx_head_dim;
-    d_k_cache_  = arena_.alloc_typed<int8_t>(kv_elems, "qsa_k_int8");
-    d_v_cache_  = arena_.alloc_typed<int8_t>(kv_elems, "qsa_v_int8");
+    d_k_cache_  = arena_.alloc_typed<int8_t>(kv_elems, use_k4v4_ ? "qsa_k_k4v4" : "qsa_k_int8");
+    d_v_cache_  = arena_.alloc_typed<int8_t>(kv_elems, use_k4v4_ ? "qsa_v_k4v4" : "qsa_v_int8");
     d_k_scales_ = arena_.alloc_typed<__half>(sc_elems, "qsa_k_scales");
     d_v_scales_ = arena_.alloc_typed<__half>(sc_elems, "qsa_v_scales");
     d_idx_pool_ = arena_.alloc_typed<__half>(ip_elems, "qsa_idx_pool");
     d_idx_raw_  = arena_.alloc_typed<__half>(idx_raw_elems_, "qsa_idx_raw");
+    if (use_k4v4_) {
+        std::printf("[Qwen4ExpEngine] QSA KV cache: KVarN K4V4 (%.1f MiB @ max_seq=%d, -41%% VRAM & BW vs INT8)\n",
+                    double(2 * kv_elems + 2 * sc_elems * sizeof(__half)) / (1024.0 * 1024.0), max_seq_len_);
+    }
 
     if (opt_.enable_spec_verify) {
         d_gdn_state_hist_ = arena_.alloc_typed<float>(size_t(MAX_SPEC_K) * gdn_state_elems_, "gdn_state_hist");
@@ -424,12 +444,13 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
         int v = std::atoi(et);
         if (v >= 512) photon_min_tokens_ = v;
     }
+    photon_coarse_cap_ = MS;
     if (enable_photon_) {
         d_kv_logit_bias_ = arena_.alloc_typed<float>(max_seq_len_, "photon_kv_bias");
-        d_photon_coarse_ = arena_.alloc_typed<__nv_bfloat16>(size_t(MS) * size_t(F), "photon_coarse_bf16");
-        std::printf("[Qwen4ExpEngine] Training-Free Post-L2 PHOTON enabled: C=%d Mode-B (head=%d tail=%d thresh=%d, eff_max_ctx=%d)\n",
+        d_photon_coarse_ = arena_.alloc_typed<__nv_bfloat16>(size_t(photon_coarse_cap_) * size_t(F), "photon_coarse_bf16");
+        std::printf("[Qwen4ExpEngine] Training-Free Post-L2 PHOTON enabled: C=%d Mode-B (head=%d tail=%d thresh=%d, coarse_cap=%d, eff_max_ctx=%d)\n",
                     photon_compress_, photon_head_tokens_, photon_tail_tokens_, photon_min_tokens_,
-                    std::min(cfg_.context_length, max_seq_len_ * photon_compress_));
+                    photon_coarse_cap_, std::min(cfg_.context_length, max_seq_len_ * photon_compress_));
     }
 
     // 6. Dedicate 100% of remaining Static GPU Arena to Tier-0 MoE Hot-Expert Cache!
@@ -459,7 +480,13 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     m1_graph_b_.assign(size_t(cfg_.num_layers), nullptr);
     m1_head_graph_ = nullptr;
 
-    h_ple_emb_.resize(size_t(MS) * size_t(H));
+    h_ple_emb_pinned_ = nullptr;
+    if (cudaHostAlloc(&h_ple_emb_pinned_, size_t(MS) * size_t(H) * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        h_ple_emb_pinned_ = nullptr;
+        h_ple_emb_.resize(size_t(MS) * size_t(H));
+    }
+    ple_cache_keys_.assign(size_t(PLE_CACHE_WORKERS) * size_t(PLE_CACHE_SLOTS), -1);
+    ple_cache_vals_.assign(size_t(PLE_CACHE_WORKERS) * size_t(PLE_CACHE_SLOTS) * size_t(cfg_.ple_head_dim), 0.0f);
     prefix_max_slots_ = opt.prefix_cache_slots;
     if (const char* env_ps = std::getenv("NEFON_QWEN4EXP_PREFIX_SLOTS")) {
         prefix_max_slots_ = std::max(0, std::atoi(env_ps));
@@ -618,7 +645,7 @@ void Qwen4ExpEngine::run_hc_mix(
     }
 }
 
-void Qwen4ExpEngine::run_ple_layer(const int64_t* /*new_tokens*/, int past_len, int M, bool save_spec_hist) {
+void Qwen4ExpEngine::gather_ple_cpu(int past_len, int M) {
     if (!ple_table_mmap_ || cfg_.ple_multipliers.size() < size_t(cfg_.ple_ngram_size) ||
         cfg_.ple_head_offsets.size() < size_t(cfg_.ple_num_heads()) ||
         cfg_.ple_head_vocab_sizes.size() < size_t(cfg_.ple_num_heads())) {
@@ -627,63 +654,127 @@ void Qwen4ExpEngine::run_ple_layer(const int64_t* /*new_tokens*/, int past_len, 
 
     const int NGRAM = cfg_.ple_ngram_size;       // 3
     const int HPN   = cfg_.ple_heads_per_ngram;  // 8
-    const int NH    = cfg_.ple_num_heads();      // 16
     const int HD    = cfg_.ple_head_dim;         // 160
     const int H     = cfg_.hidden_size;          // 2560
-    const int F     = cfg_.hc_flat_dim();        // 10240
     const int64_t EOS = cfg_.ple_eos_id;
+    float* dst_base = h_ple_emb_pinned_ ? h_ple_emb_pinned_ : h_ple_emb_.data();
+    const int n_workers = (M >= 2) ? std::min(M, PLE_CACHE_WORKERS) : 1;
 
-    // 1. CPU prime-multiplier XOR hash + zero-RAM NVMe mmap IQ4_NL lookup -> h_ple_emb_[M, 2560]
-    //    Parallelized across CPU threads via OpenMP for M >= 16 so multi-token prefill drives parallel reads!
-    struct PleCtx {
-        const Qwen4ExpConfig* cfg;
-        const int64_t* history;
-        const uint8_t* mmap_base;
-        uint32_t table_type;
-        size_t row_bytes;
-        float* dst_base;
-        int past_len, NGRAM, HPN, HD, H;
-        int64_t EOS;
-    } pctx{&cfg_, history_ids_.data(), ple_table_mmap_, ple_table_type_, ple_row_bytes_,
-           h_ple_emb_.data(), past_len, NGRAM, HPN, HD, H, EOS};
-    auto ple_one = [](int m, void* vp) {
-        const auto& c = *static_cast<const PleCtx*>(vp);
-        const int p = c.past_len + m;
-        int prev_eos = -1;
-        const int scan_lo = std::max(0, p - (c.NGRAM - 1));
-        for (int q = p - 1; q >= scan_lo; --q) {
-            if (c.history[q] == c.EOS) { prev_eos = q; break; }
-        }
-        const int seg_start = prev_eos + 1;
-        uint64_t mixed = static_cast<uint64_t>(c.history[p]) * static_cast<uint64_t>(c.cfg->ple_multipliers[0]);
-        float* dst_row = c.dst_base + size_t(m) * size_t(c.H);
-        for (int s = 1; s < c.NGRAM; ++s) {
-            const int64_t src_tok = (p - s >= seg_start && p - s >= 0) ? c.history[p - s] : c.EOS;
-            mixed ^= static_cast<uint64_t>(src_tok) * static_cast<uint64_t>(c.cfg->ple_multipliers[s]);
-            const int lo = (s - 1) * c.HPN;
-            for (int h = lo; h < lo + c.HPN; ++h) {
-                int64_t mod = static_cast<int64_t>(mixed) % c.cfg->ple_head_vocab_sizes[h];
-                if (mod < 0) mod += c.cfg->ple_head_vocab_sizes[h];
-                const int64_t row_id = mod + c.cfg->ple_head_offsets[h];
-                const uint8_t* src_ptr = c.mmap_base + size_t(row_id) * c.row_bytes;
-                ggml_q::dequant_row_cpu(c.table_type, src_ptr, dst_row + h * c.HD, c.HD);
+    auto worker_fn = [&](int w) {
+        const int m_begin = (w * M) / n_workers;
+        const int m_end   = ((w + 1) * M) / n_workers;
+        int64_t* c_keys = ple_cache_keys_.data() + size_t(w) * size_t(PLE_CACHE_SLOTS);
+        float*   c_vals = ple_cache_vals_.data() + size_t(w) * size_t(PLE_CACHE_SLOTS) * size_t(HD);
+        constexpr uint32_t MASK = uint32_t(PLE_CACHE_SLOTS - 1);
+        const int64_t* history = history_ids_.data();
+
+        for (int m = m_begin; m < m_end; ++m) {
+            const int p = past_len + m;
+            int prev_eos = -1;
+            const int scan_lo = std::max(0, p - (NGRAM - 1));
+            for (int q = p - 1; q >= scan_lo; --q) {
+                if (history[q] == EOS) { prev_eos = q; break; }
+            }
+            const int seg_start = prev_eos + 1;
+            uint64_t mixed = static_cast<uint64_t>(history[p]) * static_cast<uint64_t>(cfg_.ple_multipliers[0]);
+            float* dst_row = dst_base + size_t(m) * size_t(H);
+            for (int s = 1; s < NGRAM; ++s) {
+                const int64_t src_tok = (p - s >= seg_start && p - s >= 0) ? history[p - s] : EOS;
+                mixed ^= static_cast<uint64_t>(src_tok) * static_cast<uint64_t>(cfg_.ple_multipliers[s]);
+                const int lo = (s - 1) * HPN;
+                for (int h = lo; h < lo + HPN; ++h) {
+                    int64_t mod = static_cast<int64_t>(mixed) % cfg_.ple_head_vocab_sizes[h];
+                    if (mod < 0) mod += cfg_.ple_head_vocab_sizes[h];
+                    const int64_t row_id = mod + cfg_.ple_head_offsets[h];
+                    float* dst_h = dst_row + h * HD;
+                    const uint32_t slot = static_cast<uint32_t>((uint64_t(row_id) * 0x9e3779b97f4a7c15ULL) >> 53) & MASK;
+                    if (c_keys[slot] == row_id) {
+                        std::memcpy(dst_h, c_vals + size_t(slot) * size_t(HD), size_t(HD) * sizeof(float));
+                    } else {
+                        const uint8_t* src_ptr = ple_table_mmap_ + size_t(row_id) * ple_row_bytes_;
+                        ggml_q::dequant_row_cpu(ple_table_type_, src_ptr, dst_h, HD);
+                        c_keys[slot] = row_id;
+                        std::memcpy(c_vals + size_t(slot) * size_t(HD), dst_h, size_t(HD) * sizeof(float));
+                    }
+                }
             }
         }
     };
-    parallel_for_host(M, (M >= 2) ? std::min(M, 12) : 1, ple_one, &pctx);
 
-    // 2. Upload emb [M, 2560] -> d_mixed_ (safe scratch before layer 1 hc_attn_norm!)
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, h_ple_emb_.data(), size_t(M) * size_t(H) * sizeof(float),
+    if (n_workers <= 1) {
+        worker_fn(0);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(size_t(n_workers - 1));
+        for (int w = 1; w < n_workers; ++w) threads.emplace_back(worker_fn, w);
+        worker_fn(0);
+        for (auto& t : threads) t.join();
+    }
+}
+
+void Qwen4ExpEngine::begin_ple_gather_async(int past_len, int M) {
+    join_ple_gather();
+    if (M < 32 || !ple_table_mmap_ || cfg_.ple_layer_idx <= 0) return;
+    ple_gather_active_ = true;
+    ple_gather_thread_ = std::thread([this, past_len, M]() {
+        gather_ple_cpu(past_len, M);
+    });
+}
+
+void Qwen4ExpEngine::join_ple_gather() {
+    if (ple_gather_thread_.joinable()) {
+        ple_gather_thread_.join();
+    }
+    ple_gather_active_ = false;
+}
+
+void Qwen4ExpEngine::run_ple_layer(const int64_t* /*new_tokens*/, int past_len, int M, bool save_spec_hist) {
+    if (!ple_table_mmap_ || cfg_.ple_multipliers.size() < size_t(cfg_.ple_ngram_size) ||
+        cfg_.ple_head_offsets.size() < size_t(cfg_.ple_num_heads()) ||
+        cfg_.ple_head_vocab_sizes.size() < size_t(cfg_.ple_num_heads())) {
+        return;
+    }
+
+    const int H = cfg_.hidden_size;    // 2560
+    const int F = cfg_.hc_flat_dim();  // 10240
+
+    // 1. Finish overlapped Layer-0 CPU PLE gather (or run inline for small M < 32)
+    if (ple_gather_active_) {
+        join_ple_gather();
+    } else {
+        gather_ple_cpu(past_len, M);
+    }
+
+    // 2. Upload emb [M, 2560] -> d_mixed_ (pinned H2D @ ~25 GB/s!)
+    const float* src_emb = h_ple_emb_pinned_ ? h_ple_emb_pinned_ : h_ple_emb_.data();
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, src_emb, size_t(M) * size_t(H) * sizeof(float),
                                   cudaMemcpyHostToDevice, stream_));
 
-    // 3-4. Micro-batched PLE projection + dilated conv in dense_chunk_ (512) slices
+    // Single-dequant w_ple_key_ + w_ple_val_ ONCE per super-chunk (32.8M BF16 <= 54M d_w_bf16_)!
+    const size_t n_pk = size_t(F) * size_t(H);
+    const size_t n_pv = size_t(H) * size_t(H);
+    const bool pre_deq_ple = (M > dense_chunk_) && (n_pk + n_pv <= w_bf16_elems_);
+    const void *pk_p = w_ple_key_.ptr, *pv_p = w_ple_val_.ptr;
+    uint32_t pk_t = w_ple_key_.type, pv_t = w_ple_val_.type;
+    if (pre_deq_ple) {
+        if (pk_t != uint32_t(GgmlType::BF16)) {
+            ggml_q::launch_ggml_dequant_bf16(pk_t, pk_p, d_w_bf16_, F, H, stream_);
+            pk_p = d_w_bf16_; pk_t = uint32_t(GgmlType::BF16);
+        }
+        if (pv_t != uint32_t(GgmlType::BF16)) {
+            ggml_q::launch_ggml_dequant_bf16(pv_t, pv_p, d_w_bf16_ + n_pk, H, H, stream_);
+            pv_p = d_w_bf16_ + n_pk; pv_t = uint32_t(GgmlType::BF16);
+        }
+    }
+
+    // 3-4. Micro-batched PLE projection + dilated conv in dense_chunk_ slices
     for (int off = 0; off < M; off += dense_chunk_) {
         const int m = std::min(dense_chunk_, M - off);
         const float* x_s = d_mixed_ + size_t(off) * size_t(H);
         float* st_s = d_streams_ + size_t(off) * size_t(F);
-        ggml_q::launch_ggml_linear(w_ple_key_.type, w_ple_key_.ptr, x_s, d_buf_a_,
+        ggml_q::launch_ggml_linear(pk_t, pk_p, x_s, d_buf_a_,
                                    m, F, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        ggml_q::launch_ggml_linear(w_ple_val_.type, w_ple_val_.ptr, x_s, d_sublayer_y_,
+        ggml_q::launch_ggml_linear(pv_t, pv_p, x_s, d_sublayer_y_,
                                    m, H, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
         launch_ple_norm_dot_gate(d_buf_a_, st_s, w_ple_norm_k_, w_ple_norm_q_,
                                  d_post_b_, m, H, cfg_.hc_mult, cfg_.rms_norm_eps, stream_);
@@ -722,8 +813,8 @@ void Qwen4ExpEngine::run_layer_multi(
         const int H_Q  = cfg_.qsa_num_q_heads;
         const int H_KV = cfg_.qsa_num_kv_heads;
         const int D    = cfg_.qsa_head_dim;
-        const size_t kv_layer_stride = size_t(max_seq_len_) * H_KV * D;
-        const size_t sc_layer_stride = size_t(max_seq_len_) * H_KV * (D / 32);
+        const size_t kv_layer_stride = size_t(max_seq_len_) * H_KV * kv_bytes_per_head_;
+        const size_t sc_layer_stride = size_t(max_seq_len_) * H_KV * sc_halfs_per_head_;
         int8_t* k_lay  = d_k_cache_  + size_t(qo) * kv_layer_stride;
         int8_t* v_lay  = d_v_cache_  + size_t(qo) * kv_layer_stride;
         __half* ks_lay = d_k_scales_ + size_t(qo) * sc_layer_stride;
@@ -787,7 +878,7 @@ void Qwen4ExpEngine::run_layer_multi(
             launch_qsa_kv_norm_rope_quant_store(d_kv_tmp_k_, d_kv_tmp_v_, lw.qsa_k_norm,
                                                 k_lay, v_lay, ks_lay, vs_lay,
                                                 pl, m, max_seq_len_, H_KV, D,
-                                                cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+                                                cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_, use_k4v4_);
 
             __half* ir_hist = (save_spec_hist && d_idx_raw_hist_ && off == 0) ? (d_idx_raw_hist_ + ir_off) : nullptr;
             ggml_q::launch_ggml_linear(pik_t, pik_ptr, mx_s, d_idx_k_,
@@ -813,7 +904,7 @@ void Qwen4ExpEngine::run_layer_multi(
                                       need_sparse ? d_idx_topk_ : nullptr,
                                       need_sparse ? d_idx_counts_ : nullptr,
                                       d_buf_a_, pl, m, H_Q, H_KV, D,
-                                      cfg_.idx_topk_blocks(), cfg_.idx_compress, stream_, d_kv_logit_bias_);
+                                      cfg_.idx_topk_blocks(), cfg_.idx_compress, stream_, d_kv_logit_bias_, use_k4v4_);
 
             ggml_q::launch_ggml_linear(po_t, po_ptr, d_buf_a_, ys_s,
                                        m, H, o_dim,
@@ -1027,7 +1118,13 @@ void Qwen4ExpEngine::forward_chunk(
     };
     double tp = 0.0;
 
-    // 1. Token embeddings -> expand to 4 FP32 streams
+    // 1. Token embeddings -> expand to 4 FP32 streams + start async PLE CPU gather overlapped with Layer 0!
+    struct PleJoinGuard {
+        Qwen4ExpEngine* eng;
+        ~PleJoinGuard() { eng->join_ple_gather(); }
+    } ple_guard{this};
+    begin_ple_gather_async(hist_past_len, M);
+
     std::vector<int32_t> tok32(static_cast<size_t>(M));
     for (int m = 0; m < M; ++m) tok32[m] = static_cast<int32_t>(h_tokens[m]);
     HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, tok32.data(), size_t(M) * sizeof(int32_t),
@@ -1140,7 +1237,7 @@ void Qwen4ExpEngine::forward_chunk(
                     HF_CUDA_CHECK(cudaGraphDestroy(g));
                 }
                 HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[l], stream_));
-                moe_pool_.begin_route_m1_async(stream_);
+                moe_pool_.begin_route_m1_async(l, d_mixed_, stream_);
                 if (!m1_graph_b_[l]) {
                     cudaGraph_t g = nullptr;
                     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
@@ -1167,8 +1264,8 @@ void Qwen4ExpEngine::forward_chunk(
                 const int H_Q  = cfg_.qsa_num_q_heads;
                 const int H_KV = cfg_.qsa_num_kv_heads;
                 const int D    = cfg_.qsa_head_dim;
-                const size_t kv_layer_stride = size_t(max_seq_len_) * H_KV * D;
-                const size_t sc_layer_stride = size_t(max_seq_len_) * H_KV * (D / 32);
+                const size_t kv_layer_stride = size_t(max_seq_len_) * H_KV * kv_bytes_per_head_;
+                const size_t sc_layer_stride = size_t(max_seq_len_) * H_KV * sc_halfs_per_head_;
                 int8_t* k_lay  = d_k_cache_  + size_t(qo) * kv_layer_stride;
                 int8_t* v_lay  = d_v_cache_  + size_t(qo) * kv_layer_stride;
                 __half* ks_lay = d_k_scales_ + size_t(qo) * sc_layer_stride;
@@ -1187,7 +1284,7 @@ void Qwen4ExpEngine::forward_chunk(
                 launch_qsa_kv_norm_rope_quant_store(d_kv_tmp_k_, d_kv_tmp_v_, lw.qsa_k_norm,
                                                     k_lay, v_lay, ks_lay, vs_lay,
                                                     past_len, 1, max_seq_len_, H_KV, D,
-                                                    cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+                                                    cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_, use_k4v4_);
                 ggml_q::launch_ggml_linear(lw.idx_k_proj.type, lw.idx_k_proj.ptr, d_mixed_, d_idx_k_,
                                            1, cfg_.idx_head_dim, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
                 launch_qsa_idx_update_pool(d_idx_k_, lw.idx_k_norm, ir_lay, ip_lay,
@@ -1208,7 +1305,7 @@ void Qwen4ExpEngine::forward_chunk(
                                           need_sparse ? d_idx_topk_ : nullptr,
                                           need_sparse ? d_idx_counts_ : nullptr,
                                           d_buf_a_, past_len, 1, H_Q, H_KV, D,
-                                          cfg_.idx_topk_blocks(), cfg_.idx_compress, stream_, d_kv_logit_bias_);
+                                          cfg_.idx_topk_blocks(), cfg_.idx_compress, stream_, d_kv_logit_bias_, use_k4v4_);
                 ggml_q::launch_ggml_linear(lw.qsa_out.type, lw.qsa_out.ptr, d_buf_a_, d_sublayer_y_,
                                            1, H, cfg_.qsa_o_in_dim(),
                                            d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
@@ -1263,7 +1360,7 @@ void Qwen4ExpEngine::forward_chunk(
                     HF_CUDA_CHECK(cudaGraphDestroy(g));
                 }
                 HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[l], stream_));
-                moe_pool_.begin_route_m1_async(stream_);
+                moe_pool_.begin_route_m1_async(l, d_mixed_, stream_);
                 if (!m1_graph_b_[l]) {
                     cudaGraph_t g = nullptr;
                     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
@@ -1280,7 +1377,7 @@ void Qwen4ExpEngine::forward_chunk(
                 t_hc += now_ms() - tp;
                 tp = now_ms();
                 emit_router_and_resolve();
-                moe_pool_.begin_route_m1_async(stream_);
+                moe_pool_.begin_route_m1_async(l, d_mixed_, stream_);
                 ggml_q::launch_ggml_gate_up_silu_single_m1(
                     lw.shexp_gate.type, lw.shexp_gate.ptr,
                     lw.shexp_up.type,   lw.shexp_up.ptr,
@@ -1402,7 +1499,7 @@ void Qwen4ExpEngine::forward_photon_middle(const int64_t* h_tokens, int num_toke
     };
 
     const int sub_cap = std::max(C, (max_chunk_ / C) * C);
-    const int max_fine_win = max_chunk_ * C;
+    const int max_fine_win = photon_coarse_cap_ * C;
     const float log_c = std::log(static_cast<float>(C));
 
     int win_off = 0;
@@ -1426,6 +1523,12 @@ void Qwen4ExpEngine::forward_photon_middle(const int64_t* h_tokens, int num_toke
             const int64_t* sub_toks = h_tokens + win_off + sub_off;
             const int hist_past_len = static_cast<int>(history_ids_.size());
             for (int m = 0; m < sub_m; ++m) history_ids_.push_back(sub_toks[m]);
+
+            struct PleJoinGuard {
+                Qwen4ExpEngine* eng;
+                ~PleJoinGuard() { eng->join_ple_gather(); }
+            } ple_guard{this};
+            begin_ple_gather_async(hist_past_len, sub_m);
 
             std::vector<int32_t> tok32(static_cast<size_t>(sub_m));
             for (int m = 0; m < sub_m; ++m) tok32[m] = static_cast<int32_t>(sub_toks[m]);
@@ -1733,10 +1836,9 @@ bool Qwen4ExpEngine::save_prefix_snapshot() {
 
     const int nq  = cfg_.num_qsa_layers;
     const int H_KV = cfg_.qsa_num_kv_heads;
-    const int D   = cfg_.qsa_head_dim;
     const int n_blocks = std::min(max_blocks_, (cur_pos_ + cfg_.idx_compress - 1) / cfg_.idx_compress);
-    const size_t kv_per_lay = size_t(cur_pos_) * size_t(H_KV) * size_t(D);
-    const size_t sc_per_lay = size_t(cur_pos_) * size_t(H_KV) * size_t(D / 32);
+    const size_t kv_per_lay = size_t(cur_pos_) * size_t(H_KV) * kv_bytes_per_head_;
+    const size_t sc_per_lay = size_t(cur_pos_) * size_t(H_KV) * sc_halfs_per_head_;
     const size_t ip_per_lay = size_t(n_blocks) * size_t(cfg_.idx_head_dim);
     const size_t bias_elems = d_kv_logit_bias_ ? size_t(cur_pos_) : 0;
 
@@ -1792,8 +1894,8 @@ bool Qwen4ExpEngine::save_prefix_snapshot() {
                                       bias_elems * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     }
 
-    const size_t kv_stride = size_t(max_seq_len_) * size_t(H_KV) * size_t(D);
-    const size_t sc_stride = size_t(max_seq_len_) * size_t(H_KV) * size_t(D / 32);
+    const size_t kv_stride = size_t(max_seq_len_) * size_t(H_KV) * kv_bytes_per_head_;
+    const size_t sc_stride = size_t(max_seq_len_) * size_t(H_KV) * sc_halfs_per_head_;
     const size_t ip_stride = size_t(max_blocks_)  * size_t(cfg_.idx_head_dim);
     for (int qo = 0; qo < nq; ++qo) {
         HF_CUDA_CHECK(cudaMemcpyAsync(snap.qsa_k.data() + size_t(qo) * kv_per_lay,
@@ -1843,13 +1945,12 @@ size_t Qwen4ExpEngine::restore_longest_prefix(const int64_t* prompt_ids, size_t 
 
     const int nq  = cfg_.num_qsa_layers;
     const int H_KV = cfg_.qsa_num_kv_heads;
-    const int D   = cfg_.qsa_head_dim;
     const int kv_len = (snap.kv_pos > 0) ? snap.kv_pos : static_cast<int>(best_len);
-    const size_t kv_per_lay = size_t(kv_len) * size_t(H_KV) * size_t(D);
-    const size_t sc_per_lay = size_t(kv_len) * size_t(H_KV) * size_t(D / 32);
+    const size_t kv_per_lay = size_t(kv_len) * size_t(H_KV) * kv_bytes_per_head_;
+    const size_t sc_per_lay = size_t(kv_len) * size_t(H_KV) * sc_halfs_per_head_;
     const size_t ip_per_lay = size_t(snap.n_blocks) * size_t(cfg_.idx_head_dim);
-    const size_t kv_stride  = size_t(max_seq_len_) * size_t(H_KV) * size_t(D);
-    const size_t sc_stride  = size_t(max_seq_len_) * size_t(H_KV) * size_t(D / 32);
+    const size_t kv_stride  = size_t(max_seq_len_) * size_t(H_KV) * kv_bytes_per_head_;
+    const size_t sc_stride  = size_t(max_seq_len_) * size_t(H_KV) * sc_halfs_per_head_;
     const size_t ip_stride  = size_t(max_blocks_)  * size_t(cfg_.idx_head_dim);
 
     HF_CUDA_CHECK(cudaMemcpyAsync(d_gdn_state_, snap.gdn_state.data(),
@@ -1894,6 +1995,166 @@ size_t Qwen4ExpEngine::restore_longest_prefix(const int64_t* prompt_ids, size_t 
     cur_pos_ = kv_len;
     ++prefix_hits_;
     return best_len;
+}
+
+namespace {
+struct DiskPrefixHeader {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t num_layers;
+    uint32_t hidden_size;
+    uint32_t vocab_size;
+    uint32_t num_qsa;
+    uint32_t num_gdn;
+    uint32_t qsa_kv_heads;
+    uint32_t qsa_head_dim;
+    uint32_t use_k4v4;
+    uint32_t photon_enabled;
+    uint32_t photon_compress;
+    uint32_t num_snaps;
+};
+constexpr uint64_t kDiskPrefixMagic = 0x3153534553583451ULL; // "Q4XSESS1"
+} // namespace
+
+bool Qwen4ExpEngine::save_prefix_ring_disk(const std::string& path) const {
+    if (!initialized_ || path.empty() || prefix_ring_.empty()) return false;
+    try {
+        std::filesystem::path p(path);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+        const std::string tmp_path = path + ".tmp";
+        std::ofstream os(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!os) return false;
+
+        // Persist up to the 4 most-recently-used snapshots (<= 512 MiB total) so shutdown flush stays fast!
+        std::vector<size_t> order(prefix_ring_.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return prefix_ring_[a].last_use > prefix_ring_[b].last_use;
+        });
+        std::vector<size_t> keep;
+        size_t total_disk = 0;
+        for (size_t idx : order) {
+            if (keep.size() >= 4) break;
+            if (!keep.empty() && total_disk + prefix_ring_[idx].bytes > (512ULL << 20)) continue;
+            keep.push_back(idx);
+            total_disk += prefix_ring_[idx].bytes;
+        }
+        if (keep.empty()) return false;
+
+        DiskPrefixHeader hdr{};
+        hdr.magic           = kDiskPrefixMagic;
+        hdr.version         = 1;
+        hdr.num_layers      = uint32_t(cfg_.num_layers);
+        hdr.hidden_size     = uint32_t(cfg_.hidden_size);
+        hdr.vocab_size      = uint32_t(cfg_.vocab_size);
+        hdr.num_qsa         = uint32_t(cfg_.num_qsa_layers);
+        hdr.num_gdn         = uint32_t(cfg_.num_gdn_layers);
+        hdr.qsa_kv_heads    = uint32_t(cfg_.qsa_num_kv_heads);
+        hdr.qsa_head_dim    = uint32_t(cfg_.qsa_head_dim);
+        hdr.use_k4v4        = use_k4v4_ ? 1u : 0u;
+        hdr.photon_enabled  = enable_photon_ ? 1u : 0u;
+        hdr.photon_compress = uint32_t(photon_compress_);
+        hdr.num_snaps       = uint32_t(keep.size());
+        os.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+
+        auto write_vec = [&](const auto& v) {
+            uint64_t n = v.size();
+            os.write(reinterpret_cast<const char*>(&n), sizeof(n));
+            if (n > 0) os.write(reinterpret_cast<const char*>(v.data()), std::streamsize(n * sizeof(v[0])));
+        };
+        for (size_t idx : keep) {
+            const auto& s = prefix_ring_[idx];
+            uint64_t meta[4] = { uint64_t(s.kv_pos), uint64_t(s.n_blocks), s.last_use, uint64_t(s.bytes) };
+            os.write(reinterpret_cast<const char*>(meta), sizeof(meta));
+            write_vec(s.tokens);
+            write_vec(s.gdn_state);
+            write_vec(s.gdn_conv_state);
+            write_vec(s.ple_conv_state);
+            write_vec(s.idx_raw);
+            write_vec(s.qsa_k);
+            write_vec(s.qsa_v);
+            write_vec(s.qsa_ks);
+            write_vec(s.qsa_vs);
+            write_vec(s.qsa_idx_pool);
+            write_vec(s.kv_logit_bias);
+        }
+        os.flush();
+        if (!os.good()) return false;
+        os.close();
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, path, ec);
+        return !ec;
+    } catch (...) {
+        return false;
+    }
+}
+
+size_t Qwen4ExpEngine::load_prefix_ring_disk(const std::string& path) {
+    if (!initialized_ || path.empty() || prefix_max_slots_ <= 0) return 0;
+    try {
+        std::ifstream is(path, std::ios::binary);
+        if (!is) return 0;
+        DiskPrefixHeader hdr{};
+        is.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        if (!is || hdr.magic != kDiskPrefixMagic || hdr.version != 1 ||
+            hdr.num_layers != uint32_t(cfg_.num_layers) ||
+            hdr.hidden_size != uint32_t(cfg_.hidden_size) ||
+            hdr.vocab_size != uint32_t(cfg_.vocab_size) ||
+            hdr.num_qsa != uint32_t(cfg_.num_qsa_layers) ||
+            hdr.num_gdn != uint32_t(cfg_.num_gdn_layers) ||
+            hdr.qsa_kv_heads != uint32_t(cfg_.qsa_num_kv_heads) ||
+            hdr.qsa_head_dim != uint32_t(cfg_.qsa_head_dim) ||
+            hdr.use_k4v4 != (use_k4v4_ ? 1u : 0u) ||
+            hdr.photon_enabled != (enable_photon_ ? 1u : 0u)) {
+            return 0;
+        }
+
+        auto read_vec = [&](auto& v) -> bool {
+            uint64_t n = 0;
+            is.read(reinterpret_cast<char*>(&n), sizeof(n));
+            if (!is || n > (512ULL << 20)) return false;
+            v.resize(size_t(n));
+            if (n > 0) is.read(reinterpret_cast<char*>(v.data()), std::streamsize(n * sizeof(v[0])));
+            return bool(is);
+        };
+
+        size_t loaded = 0;
+        const uint32_t count = std::min<uint32_t>(hdr.num_snaps, uint32_t(prefix_max_slots_));
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t meta[4] = {};
+            is.read(reinterpret_cast<char*>(meta), sizeof(meta));
+            if (!is) break;
+            PrefixSnapshot s;
+            s.kv_pos   = int(meta[0]);
+            s.n_blocks = int(meta[1]);
+            s.last_use = ++prefix_clock_;
+            s.bytes    = size_t(meta[3]);
+            if (!read_vec(s.tokens) || !read_vec(s.gdn_state) || !read_vec(s.gdn_conv_state) ||
+                !read_vec(s.ple_conv_state) || !read_vec(s.idx_raw) || !read_vec(s.qsa_k) ||
+                !read_vec(s.qsa_v) || !read_vec(s.qsa_ks) || !read_vec(s.qsa_vs) ||
+                !read_vec(s.qsa_idx_pool) || !read_vec(s.kv_logit_bias)) {
+                break;
+            }
+            if (s.kv_pos <= 0 || s.kv_pos > max_seq_len_ ||
+                s.gdn_state.size() != gdn_state_elems_ ||
+                s.gdn_conv_state.size() != gdn_conv_elems_ ||
+                s.ple_conv_state.size() != ple_conv_elems_ ||
+                s.idx_raw.size() != idx_raw_elems_) {
+                continue;
+            }
+            if (prefix_ram_used_ + s.bytes > prefix_max_ram_bytes_) continue;
+            prefix_ram_used_ += s.bytes;
+            prefix_ring_.push_back(std::move(s));
+            ++loaded;
+        }
+        if (loaded > 0) {
+            std::printf("[Qwen4ExpEngine] Restored %zu prefix snapshot(s) (%.1f MiB) from %s\n",
+                        loaded, double(prefix_ram_used_) / (1024.0 * 1024.0), path.c_str());
+        }
+        return loaded;
+    } catch (...) {
+        return 0;
+    }
 }
 
 int32_t Qwen4ExpEngine::decode_step(int64_t token_id, float* h_logits_out) {

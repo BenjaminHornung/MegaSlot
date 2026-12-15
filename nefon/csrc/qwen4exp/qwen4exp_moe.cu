@@ -136,6 +136,15 @@ __global__ void moe_m1_resolve_slots_kernel(
     }
 }
 
+__global__ void moe_add_f32_m1_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int H)
+{
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d < H) dst[d] += src[d];
+}
+
 __global__ void moe_update_slot_map_kernel(
     int32_t* __restrict__ expert_to_slot,
     const SlotUpdateDev* __restrict__ updates,
@@ -157,13 +166,145 @@ Qwen4ExpMoePool::~Qwen4ExpMoePool() {
     release();
 }
 
+void Qwen4ExpMoePool::start_cpu_pool() {
+    if (!cpu_workers_.empty()) return;
+    cpu_stop_.store(false, std::memory_order_relaxed);
+    cpu_gen_.store(0, std::memory_order_relaxed);
+    const int nw = std::max(1, std::min(CPU_MOE_WORKERS, int(std::thread::hardware_concurrency())));
+    cpu_workers_.reserve(size_t(nw - 1));
+    for (int w = 1; w < nw; ++w) {
+        cpu_workers_.emplace_back([this, w, nw]() {
+            uint64_t seen = 0;
+            while (!cpu_stop_.load(std::memory_order_relaxed)) {
+                uint64_t g = cpu_gen_.load(std::memory_order_acquire);
+                if (g == seen) {
+                    // Brief spin (~150 us) during active decode for <2 us wakeup, then sleep with 0% idle CPU
+                    int spins = 0;
+                    while ((g = cpu_gen_.load(std::memory_order_acquire)) == seen &&
+                           !cpu_stop_.load(std::memory_order_relaxed) && spins < 2000) {
+                        ++spins;
+                    }
+                    if (g == seen) {
+                        std::unique_lock<std::mutex> lk(cpu_mtx_);
+                        cpu_cv_.wait(lk, [&]() {
+                            return cpu_gen_.load(std::memory_order_acquire) != seen ||
+                                   cpu_stop_.load(std::memory_order_relaxed);
+                        });
+                        g = cpu_gen_.load(std::memory_order_acquire);
+                    }
+                }
+                if (cpu_stop_.load(std::memory_order_relaxed)) break;
+                seen = g;
+                const auto& jb = cpu_job_;
+                if (jb.phase == 1) {
+                    const int tot = jb.num_experts * jb.FF;
+                    const int r0 = (w * tot) / nw;
+                    const int r1 = ((w + 1) * tot) / nw;
+                    for (int idx = r0; idx < r1; ) {
+                        const int e = idx / jb.FF;
+                        const int j0 = idx - e * jb.FF;
+                        const int j1 = std::min(jb.FF, j0 + (r1 - idx));
+                        ggml_q::moe_gate_up_silu_rows_cpu(
+                            jb.gate_type, jb.gate_ptrs[e], jb.up_type, jb.up_ptrs[e],
+                            h_x_m1_, h_inter_cpu_.data() + size_t(e) * size_t(jb.FF),
+                            j0, j1, jb.H);
+                        idx += (j1 - j0);
+                    }
+                } else if (jb.phase == 2) {
+                    const int d0 = (w * jb.H) / nw;
+                    const int d1 = ((w + 1) * jb.H) / nw;
+                    ggml_q::moe_down_accum_rows_cpu(
+                        jb.down_type, jb.down_ptrs, jb.weights, h_inter_cpu_.data(),
+                        jb.num_experts, h_y_cpu_m1_, d0, d1, jb.FF);
+                }
+                cpu_done_.fetch_add(1, std::memory_order_release);
+            }
+        });
+    }
+}
+
+void Qwen4ExpMoePool::stop_cpu_pool() {
+    if (cpu_workers_.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(cpu_mtx_);
+        cpu_stop_.store(true, std::memory_order_release);
+    }
+    cpu_cv_.notify_all();
+    for (auto& t : cpu_workers_) {
+        if (t.joinable()) t.join();
+    }
+    cpu_workers_.clear();
+}
+
+void Qwen4ExpMoePool::run_cpu_m1_misses(
+    const LayerDesc& ld, const int* miss_ids, const float* miss_w, int count)
+{
+    const int H = cfg_.hidden_size;
+    const int FF = cfg_.moe_intermediate;
+    const int nw = int(cpu_workers_.size()) + 1;
+
+    cpu_job_.gate_type = ld.gate_type;
+    cpu_job_.up_type   = ld.up_type;
+    cpu_job_.down_type = ld.down_type;
+    cpu_job_.num_experts = count;
+    cpu_job_.H = H;
+    cpu_job_.FF = FF;
+    for (int i = 0; i < count; ++i) {
+        const int e = miss_ids[i];
+        cpu_job_.gate_ptrs[i] = ld.mmap_gate + size_t(e) * ld.gate_bytes;
+        cpu_job_.up_ptrs[i]   = ld.mmap_up   + size_t(e) * ld.up_bytes;
+        cpu_job_.down_ptrs[i] = ld.mmap_down + size_t(e) * ld.down_bytes;
+        cpu_job_.weights[i]   = miss_w[i];
+    }
+
+    auto dispatch = [&](int phase) {
+        cpu_job_.phase = phase;
+        cpu_done_.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(cpu_mtx_);
+            cpu_gen_.fetch_add(1, std::memory_order_release);
+        }
+        cpu_cv_.notify_all();
+        // Worker 0 executes inline on calling thread
+        if (phase == 1) {
+            const int tot = count * FF;
+            const int r1 = tot / nw;
+            for (int idx = 0; idx < r1; ) {
+                const int e = idx / FF;
+                const int j0 = idx - e * FF;
+                const int j1 = std::min(FF, j0 + (r1 - idx));
+                ggml_q::moe_gate_up_silu_rows_cpu(
+                    ld.gate_type, cpu_job_.gate_ptrs[e], ld.up_type, cpu_job_.up_ptrs[e],
+                    h_x_m1_, h_inter_cpu_.data() + size_t(e) * size_t(FF),
+                    j0, j1, H);
+                idx += (j1 - j0);
+            }
+        } else {
+            const int d1 = H / nw;
+            ggml_q::moe_down_accum_rows_cpu(
+                ld.down_type, cpu_job_.down_ptrs, cpu_job_.weights, h_inter_cpu_.data(),
+                count, h_y_cpu_m1_, 0, d1, FF);
+        }
+        while (cpu_done_.load(std::memory_order_acquire) < nw - 1) {}
+    };
+
+    dispatch(1);
+    dispatch(2);
+}
+
 void Qwen4ExpMoePool::release() {
+    stop_cpu_pool();
     stop_prefetch_.store(true, std::memory_order_relaxed);
     if (prefetch_thread_.joinable()) prefetch_thread_.join();
     ram_prefetched_bytes_.store(0, std::memory_order_relaxed);
     ram_budget_bytes_ = 0;
     desc_batch_idx_ = 0;
     layers_.clear();
+    if (h_x_m1_)      { (void)cudaFreeHost(h_x_m1_); h_x_m1_ = nullptr; }
+    if (h_y_cpu_m1_)  { (void)cudaFreeHost(h_y_cpu_m1_); h_y_cpu_m1_ = nullptr; }
+    if (d_y_cpu_m1_)  { (void)cudaFree(d_y_cpu_m1_); d_y_cpu_m1_ = nullptr; }
+    h_inter_cpu_.clear();
+    cpu_miss_enabled_ = false;
 
     if (ev_route_done_)     { (void)cudaEventDestroy(ev_route_done_); ev_route_done_ = nullptr; }
     if (ev_dma_done_)       { (void)cudaEventDestroy(ev_dma_done_); ev_dma_done_ = nullptr; }
@@ -472,6 +613,23 @@ void Qwen4ExpMoePool::init(
     // 3. Zero-Duplication Tier-1 Host RAM via OS Page Cache + Read-Only hipHostRegister / Async MADV_WILLNEED
     for (int l = 0; l < L; ++l) {
         layers_[l].expert_in_ram.assign(size_t(E), 0);
+        layers_[l].ram_miss_hits.assign(size_t(E), 0);
+        layers_[l].is_pinned = false;
+    }
+
+    int cpu_dev = 0;
+    cudaDeviceProp cpu_prop{};
+    const bool is_discrete_gpu = (cudaGetDevice(&cpu_dev) == cudaSuccess &&
+                                  cudaGetDeviceProperties(&cpu_prop, cpu_dev) == cudaSuccess &&
+                                  cpu_prop.integrated == 0);
+    const char* cm_env = std::getenv("NEFON_QWEN4EXP_CPU_MISS");
+    cpu_miss_enabled_ = is_discrete_gpu && (cm_env != nullptr && std::strcmp(cm_env, "1") == 0);
+    if (cpu_miss_enabled_) {
+        HF_CUDA_CHECK(cudaHostAlloc(&h_x_m1_,     size_t(H) * sizeof(float), cudaHostAllocDefault));
+        HF_CUDA_CHECK(cudaHostAlloc(&h_y_cpu_m1_, size_t(H) * sizeof(float), cudaHostAllocDefault));
+        HF_CUDA_CHECK(cudaMalloc(&d_y_cpu_m1_,    size_t(H) * sizeof(float)));
+        h_inter_cpu_.resize(16 * size_t(FF));
+        start_cpu_pool();
     }
 
     stats_.vram_bytes    = vram_used;
@@ -523,6 +681,7 @@ void Qwen4ExpMoePool::init(
                     is_reg(ld.mmap_up,   ld.up_bytes   * size_t(E)) &&
                     is_reg(ld.mmap_down, ld.down_bytes * size_t(E))) {
                     layers_[l].expert_in_ram.assign(size_t(E), 1);
+                    layers_[l].is_pinned = true;
                     stats_.ram_experts += E;
                     stats_.ram_bytes += ld.packed_bytes * size_t(E);
                     ++pinned_layers;
@@ -882,11 +1041,15 @@ void Qwen4ExpMoePool::resolve_m1_slots_gpu(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-void Qwen4ExpMoePool::begin_route_m1_async(cudaStream_t compute_stream) {
+void Qwen4ExpMoePool::begin_route_m1_async(int layer_idx, const float* d_x_f32, cudaStream_t compute_stream) {
     HF_CUDA_CHECK(cudaEventRecord(ev_route_done_, compute_stream));
     HF_CUDA_CHECK(cudaStreamWaitEvent(stream_dma_, ev_route_done_, 0));
     HF_CUDA_CHECK(cudaMemcpyAsync(h_route_res_, d_route_res_, sizeof(MoeM1RouteRes),
                                   cudaMemcpyDeviceToHost, stream_dma_));
+    if (cpu_miss_enabled_ && h_x_m1_ && d_x_f32 && !layers_[layer_idx].is_pinned) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_x_m1_, d_x_f32, size_t(cfg_.hidden_size) * sizeof(float),
+                                      cudaMemcpyDeviceToHost, stream_dma_));
+    }
 }
 
 void Qwen4ExpMoePool::launch_m1_hits_gpu(
@@ -949,48 +1112,86 @@ void Qwen4ExpMoePool::finish_m1_layer(
     // Fast path (~70% of layers!): ZERO misses -> GPU already executed ALL hits with ZERO CPU stall!
     if (miss_k <= 0) return;
 
+    // Hybrid CPU execution for cold unpinned M=1 misses:
+    // Avoids slow ~4-6 GB/s unpinned bounce PCIe DMA (1.9 MiB/expert) and Tier-0 VRAM eviction!
+    // Once an expert misses >= 4 times, it graduates to GPU Tier-0 promotion so hot experts stay in VRAM.
+    int cpu_ids[16], cpu_k = 0;
+    float cpu_w[16];
+    int gpu_ids[16], gpu_k = 0;
+    float gpu_w[16];
+    const bool allow_cpu = cpu_miss_enabled_ && !ld.is_pinned && h_x_m1_ && h_y_cpu_m1_ && d_y_cpu_m1_ && (miss_k <= 4);
+
     for (int i = 0; i < miss_k; ++i) {
         const int e = h_route_res_->miss_ids[i];
+        const float w = h_route_res_->miss_w[i];
         if (e >= 0 && e < E) active_mask[e] = true;
-        if (e >= 0 && e < E && !ld.expert_in_ram[e]) {
-            advise_expert_willneed(ld.mmap_gate + size_t(e) * ld.gate_bytes, ld.gate_bytes,
-                                   ld.mmap_up   + size_t(e) * ld.up_bytes,   ld.up_bytes,
-                                   ld.mmap_down + size_t(e) * ld.down_bytes, ld.down_bytes);
+        if (allow_cpu && e >= 0 && e < E && ld.ram_miss_hits[e] < 3) {
+            cpu_ids[cpu_k] = e;
+            cpu_w[cpu_k]   = w;
+            ++cpu_k;
+            ++ld.ram_miss_hits[e];
+            if (ld.expert_in_ram[e]) ++stats_.ram_misses;
+            else {
+                ++stats_.nvme_misses;
+                ld.expert_in_ram[e] = 1;
+            }
+        } else {
+            gpu_ids[gpu_k] = e;
+            gpu_w[gpu_k]   = w;
+            ++gpu_k;
+            if (e >= 0 && e < E) {
+                ld.ram_miss_hits[e] = 0;
+                if (!ld.expert_in_ram[e]) {
+                    advise_expert_willneed(ld.mmap_gate + size_t(e) * ld.gate_bytes, ld.gate_bytes,
+                                           ld.mmap_up   + size_t(e) * ld.up_bytes,   ld.up_bytes,
+                                           ld.mmap_down + size_t(e) * ld.down_bytes, ld.down_bytes);
+                }
+            }
         }
     }
 
+    if (cpu_k > 0) {
+        run_cpu_m1_misses(ld, cpu_ids, cpu_w, cpu_k);
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_y_cpu_m1_, h_y_cpu_m1_, size_t(H) * sizeof(float),
+                                      cudaMemcpyHostToDevice, compute_stream));
+        moe_add_f32_m1_kernel<<<(H + 255) / 256, 256, 0, compute_stream>>>(d_y_out_f32, d_y_cpu_m1_, H);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
+
+    if (gpu_k <= 0) return;
+
     int miss_slots[16];
-    promote_wave_async(ld, h_route_res_->miss_ids, nullptr, miss_k, active_mask, 0,
+    promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask, 0,
                        miss_slots, nullptr, nullptr, h_slot_upd_);
     HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, stream_dma_));
     HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
 
-    // Sync GPU slot table for these miss_k promoted slots!
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(miss_k) * sizeof(SlotUpdate),
+    // Sync GPU slot table for these gpu_k promoted slots!
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(gpu_k) * sizeof(SlotUpdate),
                                   cudaMemcpyHostToDevice, compute_stream));
     moe_update_slot_map_kernel<<<1, 32, 0, compute_stream>>>(
         d_expert_to_slot_ + size_t(layer_idx) * size_t(E),
-        reinterpret_cast<const SlotUpdateDev*>(d_slot_upd_), miss_k, E);
+        reinterpret_cast<const SlotUpdateDev*>(d_slot_upd_), gpu_k, E);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     MoeM1Desc& hm = h_m1_desc_[1];
-    for (int i = 0; i < miss_k; ++i) {
+    for (int i = 0; i < gpu_k; ++i) {
         uint8_t* base = ld.vram_base + size_t(miss_slots[i]) * ld.packed_bytes;
         hm.gate[i] = base + ld.off_gate;
         hm.up[i]   = base + ld.off_up;
         hm.down[i] = base + ld.off_down;
-        hm.w[i]    = h_route_res_->miss_w[i];
+        hm.w[i]    = gpu_w[i];
     }
     HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[1], &hm, sizeof(MoeM1Desc),
                                   cudaMemcpyHostToDevice, compute_stream));
     ggml_q::launch_ggml_moe_gate_up_silu_m1(
         ld.gate_type, ld.up_type,
         d_m1_desc_[1].gate, d_m1_desc_[1].up,
-        d_x_f32, d_inter_m1_, miss_k, H, FF, compute_stream);
+        d_x_f32, d_inter_m1_, gpu_k, H, FF, compute_stream);
     ggml_q::launch_ggml_moe_down_accum_m1(
         ld.down_type,
         d_m1_desc_[1].down, d_m1_desc_[1].w,
-        d_inter_m1_, d_y_out_f32, miss_k, H, FF, /*add_to_y=*/true, compute_stream);
+        d_inter_m1_, d_y_out_f32, gpu_k, H, FF, /*add_to_y=*/true, compute_stream);
 }
 
 void Qwen4ExpMoePool::begin_route_async(

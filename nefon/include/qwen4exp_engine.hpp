@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace hf {
@@ -33,6 +34,7 @@ struct Qwen4ExpInitOptions {
     int photon_head_tokens = 256;      // Exact 1x head tokens preserved at prompt start
     int photon_tail_tokens = 512;      // Exact 1x tail tokens preserved at prompt end
     int photon_min_tokens  = 2048;     // Minimum prompt tokens before activating PHOTON
+    std::string kv_cache_mode = "int8";// QSA KV cache format: "int8" (default) or "k4v4" / "kvarn-k4v4" (-41% KV VRAM & BW!)
 };
 
 struct Qwen4ExpPrefixCacheStats {
@@ -82,12 +84,16 @@ public:
 
     bool photon_enabled() const { return enable_photon_; }
     int  photon_compress() const { return photon_compress_; }
+    bool kv_is_k4v4() const { return use_k4v4_; }
+    const char* kv_cache_mode() const { return use_k4v4_ ? "k4v4" : "int8"; }
 
-    // Zero-VRAM Host-RAM Prefix State Ring Cache (GDN + PLE + QSA INT8 KV snapshots):
+    // Zero-VRAM Host-RAM Prefix State Ring Cache (GDN + PLE + QSA INT8/K4V4 KV snapshots):
     // Restores a 4K-token prefix in ~6 ms (~650K tok/s effective TTFT) with 0 B VRAM cost!
     bool save_prefix_snapshot();
     size_t restore_longest_prefix(const int64_t* prompt_ids, size_t prompt_len);
     void clear_prefix_cache();
+    bool save_prefix_ring_disk(const std::string& path) const;
+    size_t load_prefix_ring_disk(const std::string& path);
     Qwen4ExpPrefixCacheStats prefix_cache_stats() const;
 
     // Single-token decode step at `cur_pos_`.
@@ -188,6 +194,9 @@ private:
 
     void run_hc_mix(const HcWeights& hc, const float* y_prev, const float* post_prev,
                     float* mixed_out, float* post_out, int M, int tok_offset = 0);
+    void gather_ple_cpu(int past_len, int M);
+    void begin_ple_gather_async(int past_len, int M);
+    void join_ple_gather();
     void run_ple_layer(const int64_t* new_tokens, int past_len, int M, bool save_spec_hist);
     void run_layer_multi(int l, int M, int past_len, float coarse_c,
                          const float*& pend_y, const float*& pend_post,
@@ -238,7 +247,10 @@ private:
     size_t ple_conv_elems_    = 0;
     size_t idx_raw_elems_     = 0;
 
-    // QSA INT8 KV cache + indexer pool (VRAM)
+    // QSA INT8 / KVarN K4V4 KV cache + indexer pool (VRAM)
+    bool use_k4v4_ = false;
+    size_t kv_bytes_per_head_ = 256; // 256 for INT8, 128 for K4V4
+    size_t sc_halfs_per_head_ = 8;   // 8 for INT8, 16 (scale+min) for K4V4
     int max_seq_len_ = 0;
     int max_blocks_  = 0;
     int8_t* d_k_cache_   = nullptr; // [num_qsa, max_seq, 2, 256]
@@ -292,6 +304,14 @@ private:
     // Host buffers for PLE & token history
     std::vector<int64_t> history_ids_;
     std::vector<float> h_ple_emb_;
+    float* h_ple_emb_pinned_ = nullptr;
+    // Lock-free per-worker L3-resident direct-mapped PLE row cache (12 workers x 2048 rows x 160 F32 = 15 MiB RAM, 0 B VRAM)
+    static constexpr int PLE_CACHE_WORKERS = 12;
+    static constexpr int PLE_CACHE_SLOTS   = 2048;
+    std::vector<int64_t> ple_cache_keys_;
+    std::vector<float>   ple_cache_vals_;
+    std::thread          ple_gather_thread_;
+    bool                 ple_gather_active_ = false;
     int cur_pos_ = 0;
     size_t dense_vram_bytes_ = 0;
     bool initialized_ = false;
@@ -335,8 +355,9 @@ private:
     int  photon_head_tokens_  = 256;
     int  photon_tail_tokens_  = 512;
     int  photon_min_tokens_   = 2048;
+    int  photon_coarse_cap_   = 4096;
     float* d_kv_logit_bias_   = nullptr; // [max_seq_len_] FP32 (+log(C) for Mode-B coarse slots, 0 for exact)
-    __nv_bfloat16* d_photon_coarse_ = nullptr; // [max_chunk_, hc_flat_dim] BF16 (Stage 1 -> Stage 2 coarse buffer)
+    __nv_bfloat16* d_photon_coarse_ = nullptr; // [photon_coarse_cap_, hc_flat_dim] BF16 (80 MiB compact staging)
 };
 
 } // namespace qwen4exp

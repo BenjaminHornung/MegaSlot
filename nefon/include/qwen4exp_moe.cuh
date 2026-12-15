@@ -4,6 +4,7 @@
 #include "qwen4exp_config.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -65,7 +66,7 @@ public:
         const float* d_topk_weights,
         cudaStream_t compute_stream);
 
-    void begin_route_m1_async(cudaStream_t compute_stream);
+    void begin_route_m1_async(int layer_idx, const float* d_x_f32, cudaStream_t compute_stream);
 
     void launch_m1_hits_gpu(
         int layer_idx,
@@ -140,6 +141,8 @@ private:
 
         // Tier 1 (Zero-duplication OS page-cache + optional read-only hipHostRegister tracking)
         std::vector<uint8_t> expert_in_ram;    // [num_experts] -> 1 once touched or prefetched into host RAM
+        std::vector<uint16_t> ram_miss_hits;   // [num_experts] -> M=1 unpinned CPU miss counter (promotes to VRAM when hot)
+        bool is_pinned = false;                // true once gate/up/down are hipHostRegister'd in GTT
 
         // Tier 0 (VRAM frequency-protected LRU cache for this layer)
         uint8_t* vram_base = nullptr;
@@ -249,6 +252,35 @@ private:
     size_t   desc_slab_bytes_ = 0;
     uint8_t* h_desc_slab_[DESC_RING] = {};
     uint8_t* d_desc_slab_[DESC_RING] = {};
+
+    // Hybrid CPU M=1 unpinned-miss execution (12-thread persistent spin/condvar pool, 10 KiB H2D vs 1.9 MiB PCIe!)
+    static constexpr int CPU_MOE_WORKERS = 12;
+    bool   cpu_miss_enabled_ = false;
+    float* h_x_m1_           = nullptr; // [H] pinned host copy of M=1 input
+    float* h_y_cpu_m1_       = nullptr; // [H] pinned host output from CPU misses
+    float* d_y_cpu_m1_       = nullptr; // [H] device buffer added into d_y_out_f32
+    std::vector<float> h_inter_cpu_;    // [16 * FF] intermediate activations for CPU misses
+
+    struct CpuMoeJob {
+        int phase = 0; // 1 = gate+up+silu, 2 = down+accum
+        uint32_t gate_type = 0, up_type = 0, down_type = 0;
+        const void* gate_ptrs[16] = {};
+        const void* up_ptrs[16]   = {};
+        const void* down_ptrs[16] = {};
+        float weights[16]         = {};
+        int num_experts = 0;
+        int H = 0, FF = 0;
+    };
+    CpuMoeJob cpu_job_;
+    std::vector<std::thread> cpu_workers_;
+    std::mutex cpu_mtx_;
+    std::condition_variable cpu_cv_;
+    std::atomic<uint64_t> cpu_gen_{0};
+    std::atomic<int>      cpu_done_{0};
+    std::atomic<bool>     cpu_stop_{false};
+    void start_cpu_pool();
+    void stop_cpu_pool();
+    void run_cpu_m1_misses(const LayerDesc& ld, const int* miss_ids, const float* miss_w, int count);
 };
 
 } // namespace qwen4exp
