@@ -165,6 +165,7 @@ if(BUILD_TESTING)
     if(NEFON_USE_HIP)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
+            tests/test_hip_fused_parity.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -219,6 +220,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
     set_tests_properties(prefix_ring_cache PROPERTIES LABELS "gpu")
+
+    # Fused-path parity for PR #20 (HC single-pass, multi-WHT, GDN prefill, MTP norm+WHT).
+    add_executable(test_hip_fused_parity tests/test_hip_fused_parity.cu)
+    target_link_libraries(test_hip_fused_parity PRIVATE nefon_core)
+    add_test(NAME hip_fused_parity COMMAND test_hip_fused_parity)
+    set_tests_properties(hip_fused_parity PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)

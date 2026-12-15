@@ -1598,4 +1598,27 @@ void launch_gated_residual_mix(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+// Test-only entry point for comparing the baseline and single-pass 4-stream RMSNorm kernels.
+void test_launch_gr_apply_rmsnorm_inject_4h(
+    bool singlepass,
+    float* streams,
+    const float* y_prev,
+    const float* post_prev,
+    const half* norm_w_p1,
+    const half* inject_w,
+    half* normed_f16,
+    float* out_post_f32,
+    int M,
+    cudaStream_t stream
+) {
+    if (singlepass) {
+        gr_apply_rmsnorm_inject_4h_singlepass_kernel<<<M, 256, 0, stream>>>(
+            streams, y_prev, post_prev, norm_w_p1, inject_w, normed_f16, out_post_f32, M);
+    } else {
+        gr_apply_rmsnorm_inject_4h_kernel<<<M, 256, 0, stream>>>(
+            streams, y_prev, post_prev, norm_w_p1, inject_w, normed_f16, out_post_f32, M);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 } // namespace hf

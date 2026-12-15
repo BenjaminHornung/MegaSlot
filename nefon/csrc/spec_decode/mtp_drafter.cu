@@ -184,96 +184,6 @@ void mtp_norm_embed_kernel(
     }
 }
 
-// Split-row flat RMSNorm + optional fused suh*WHT128: slot 0 comes from `slot0_streams`
-// and rows 1..M-1 from contiguous `verify_streams`.
-__global__ __launch_bounds__(256)
-void mtp_norm_hidden_flat_split_kernel(
-    const float* __restrict__ slot0_streams,   // [1, 8192] FP32
-    const float* __restrict__ verify_streams,  // [M-1, 8192] FP32
-    const float* __restrict__ norm_w_p1,       // [8192] FP32
-    half* __restrict__ out_f16,                // [M, 8192] FP16
-    const half* __restrict__ out_suh           // [2048] FP16 or nullptr (fused suh*WHT128)
-) {
-    constexpr int HD = ModelConfig::HC_FLAT_DIM; // 8192
-    constexpr int D  = ModelConfig::HIDDEN_SIZE; // 2048
-    const int m = blockIdx.x;
-    const int tid = threadIdx.x;
-    const float* row_in = (m == 0)
-        ? slot0_streams
-        : (verify_streams + static_cast<size_t>(m - 1) * HD);
-    half* row_out = out_f16 + static_cast<size_t>(m) * HD;
-
-    float sq = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int d0 = (k * 256 + tid) * 8;
-        float4 v0 = *reinterpret_cast<const float4*>(row_in + d0);
-        float4 v1 = *reinterpret_cast<const float4*>(row_in + d0 + 4);
-        sq += v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w
-            + v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
-    __shared__ float s_red[8];
-    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
-    __syncthreads();
-    if (tid == 0) {
-        float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3]
-                  + s_red[4] + s_red[5] + s_red[6] + s_red[7];
-        s_red[0] = rsqrtf(tot / float(HD) + ModelConfig::RMS_NORM_EPS);
-    }
-    __syncthreads();
-    const float inv = s_red[0];
-
-    if (out_suh == nullptr) {
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int d0 = (k * 256 + tid) * 8;
-            float4 v0 = *reinterpret_cast<const float4*>(row_in + d0);
-            float4 v1 = *reinterpret_cast<const float4*>(row_in + d0 + 4);
-            float4 w0 = *reinterpret_cast<const float4*>(norm_w_p1 + d0);
-            float4 w1 = *reinterpret_cast<const float4*>(norm_w_p1 + d0 + 4);
-            half2 h0 = __floats2half2_rn(v0.x * inv * w0.x, v0.y * inv * w0.y);
-            half2 h1 = __floats2half2_rn(v0.z * inv * w0.z, v0.w * inv * w0.w);
-            half2 h2 = __floats2half2_rn(v1.x * inv * w1.x, v1.y * inv * w1.y);
-            half2 h3 = __floats2half2_rn(v1.z * inv * w1.z, v1.w * inv * w1.w);
-            uint4 ov;
-            ov.x = *reinterpret_cast<const uint32_t*>(&h0);
-            ov.y = *reinterpret_cast<const uint32_t*>(&h1);
-            ov.z = *reinterpret_cast<const uint32_t*>(&h2);
-            ov.w = *reinterpret_cast<const uint32_t*>(&h3);
-            *reinterpret_cast<uint4*>(row_out + d0) = ov;
-        }
-        return;
-    }
-
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    #pragma unroll
-    for (int pass = 0; pass < 8; ++pass) {
-        const int b   = warp + pass * 8; // 0..63 = 4 rows x 16 blocks of 128
-        const int k   = b >> 4;          // 0..3
-        const int kb  = b & 15;          // 0..15
-        const int col = (kb << 7) + (lane << 2);
-        const int d0  = k * D + col;
-        float4 a = *reinterpret_cast<const float4*>(row_in + d0);
-        float4 w = *reinterpret_cast<const float4*>(norm_w_p1 + d0);
-        half2 y01 = __floats2half2_rn(a.x * inv * w.x, a.y * inv * w.y);
-        half2 y23 = __floats2half2_rn(a.z * inv * w.z, a.w * inv * w.w);
-        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(out_suh + col));
-        const half2 p01 = __hmul2(y01, *reinterpret_cast<const half2*>(&sv.x));
-        const half2 p23 = __hmul2(y23, *reinterpret_cast<const half2*>(&sv.y));
-        float v0 = __low2float(p01), v1 = __high2float(p01);
-        float v2 = __low2float(p23), v3 = __high2float(p23);
-        wht128_warp_f32(v0, v1, v2, v3, lane);
-        uint2 ov;
-        half2 o0 = __floats2half2_rn(v0, v1);
-        half2 o1 = __floats2half2_rn(v2, v3);
-        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
-        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
-        *reinterpret_cast<uint2*>(row_out + d0) = ov;
-    }
-}
 
 // Combine streams[m, s, d] = fc_hidden_out[m, s, d] + fc_embed_out[m, d] -> [M, 4, 2048] FP32
 __global__ __launch_bounds__(256)
@@ -441,16 +351,9 @@ void launch_mtp_prefill_chunk(
 
         const float* cur_in = d_in_streams + static_cast<size_t>(off) * ModelConfig::HC_FLAT_DIM;
         const bool fused_nw = mtp_fused_norm_wht_enabled();
-        if (sub > 1) {
-            mtp_norm_hidden_flat_split_kernel<<<sub, 256, 0, stream>>>(
-                cur_in, cur_in + ModelConfig::HC_FLAT_DIM,
-                weights.mtp.pre_fc_norm_hidden_p1, d_norm_h,
-                fused_nw ? weights.mtp.fc_hidden.suh : nullptr);
-        } else {
-            mtp_norm_hidden_flat_kernel<<<sub, 256, 0, stream>>>(
-                cur_in, weights.mtp.pre_fc_norm_hidden_p1, d_norm_h,
-                fused_nw ? weights.mtp.fc_hidden.suh : nullptr);
-        }
+        mtp_norm_hidden_flat_kernel<<<sub, 256, 0, stream>>>(
+            cur_in, weights.mtp.pre_fc_norm_hidden_p1, d_norm_h,
+            fused_nw ? weights.mtp.fc_hidden.suh : nullptr);
         mtp_norm_embed_kernel<<<sub, 256, 0, stream>>>(
             d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e,
             fused_nw ? weights.mtp.fc_embedding.suh : nullptr);
@@ -480,6 +383,31 @@ void launch_mtp_prefill_chunk(
         off += sub;
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// Test-only launch wrappers for the MTP input norm kernels (used by the GPU parity test).
+void test_launch_mtp_norm_hidden_flat(
+    const float* streams_f32,
+    const float* norm_w_p1,
+    const half* out_suh,
+    half* out_f16,
+    int M,
+    cudaStream_t stream
+) {
+    mtp_norm_hidden_flat_kernel<<<M, 256, 0, stream>>>(streams_f32, norm_w_p1, out_f16, out_suh);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void test_launch_mtp_norm_embed(
+    const __nv_bfloat16* emb_bf16,
+    const float* norm_w_p1,
+    const half* out_suh,
+    half* out_f16,
+    int M,
+    cudaStream_t stream
+) {
+    mtp_norm_embed_kernel<<<M, 256, 0, stream>>>(emb_bf16, norm_w_p1, out_f16, out_suh);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

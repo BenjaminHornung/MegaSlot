@@ -10,46 +10,35 @@
 
 namespace hf {
 
+struct GdnFusionFlags {
+    bool bypass_scatter = false;
+    bool fused_conv_norm = false;
+    bool prefill_fused_wht = false;
+    bool prefill_multi_wht = false;
+};
+
 static inline bool gdn_env_enabled(const char* name, bool default_on) {
     const char* v = std::getenv(name);
     if (v && *v) return std::atoi(v) != 0;
     return default_on;
 }
 
-static inline bool gdn_hip_bypass_scatter_enabled() {
+// Environment toggles are resolved once per process; the implicit test entry point
+// below constructs explicit flags instead of re-reading the environment.
+static inline const GdnFusionFlags& gdn_default_fusion_flags() {
+    static const GdnFusionFlags flags = []() {
 #if defined(__HIP_PLATFORM_AMD__)
-    static const bool enabled = gdn_env_enabled("NEFON_HIP_GDN_BYPASS_SCATTER", true);
-    return enabled;
+        return GdnFusionFlags{
+            gdn_env_enabled("NEFON_HIP_GDN_BYPASS_SCATTER", true),
+            gdn_env_enabled("NEFON_HIP_GDN_FUSED_CONV_NORM", true),
+            gdn_env_enabled("NEFON_HIP_GDN_PREFILL_FUSED_WHT", true),
+            gdn_env_enabled("NEFON_HIP_PREFILL_MULTI_WHT", true),
+        };
 #else
-    return false;
+        return GdnFusionFlags{};
 #endif
-}
-
-static inline bool gdn_hip_fused_conv_norm_enabled() {
-#if defined(__HIP_PLATFORM_AMD__)
-    static const bool enabled = gdn_env_enabled("NEFON_HIP_GDN_FUSED_CONV_NORM", true);
-    return enabled;
-#else
-    return false;
-#endif
-}
-
-static inline bool gdn_hip_prefill_fused_wht_enabled() {
-#if defined(__HIP_PLATFORM_AMD__)
-    static const bool enabled = gdn_env_enabled("NEFON_HIP_GDN_PREFILL_FUSED_WHT", true);
-    return enabled;
-#else
-    return false;
-#endif
-}
-
-static inline bool gdn_hip_prefill_multi_wht_enabled() {
-#if defined(__HIP_PLATFORM_AMD__)
-    static const bool enabled = gdn_env_enabled("NEFON_HIP_PREFILL_MULTI_WHT", true);
-    return enabled;
-#else
-    return false;
-#endif
+    }();
+    return flags;
 }
 
 
@@ -1782,7 +1771,8 @@ static void launch_gdn_wy_prefill(
     const half* qkv_raw_f16 = nullptr,
     const half* conv_w = nullptr,
     const half* conv_state_in = nullptr,
-    bool use_fused_conv_norm = false
+    bool use_fused_conv_norm = false,
+    bool bypass_scatter = false
 ) {
     if (out_o_chunks_ptr != nullptr) *out_o_chunks_ptr = nullptr;
     if (out_o_intra_f16_ptr != nullptr) *out_o_intra_f16_ptr = nullptr;
@@ -1937,7 +1927,7 @@ static void launch_gdn_wy_prefill(
             o_intra_f16, CUDA_R_16F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
-    if (out_o_chunks_ptr != nullptr && gdn_hip_bypass_scatter_enabled()) {
+    if (out_o_chunks_ptr != nullptr && bypass_scatter) {
         *out_o_chunks_ptr = o_inter_ptr;
         if (out_o_intra_f16_ptr != nullptr) *out_o_intra_f16_ptr = o_intra_f16;
     } else {
@@ -2039,7 +2029,7 @@ static void launch_gdn_wy_prefill(
 #endif
 
     // 5. Scatter [num_chunks, 32, 64, 128] -> core_f32 [M, 32, 128]
-    if (out_o_chunks_ptr != nullptr && gdn_hip_bypass_scatter_enabled()) {
+    if (out_o_chunks_ptr != nullptr && bypass_scatter) {
         *out_o_chunks_ptr = o_chunks;
     } else {
         const int total_out = M * 32 * D;
@@ -2120,7 +2110,7 @@ void gdn_sigmoid_gated_rmsnorm_wht_kernel(
     }
 }
 
-void launch_gdn_forward(
+static void launch_gdn_forward_impl(
     const half* x_f16,
     const GDNWeights& gdn,
     int gdn_ord,
@@ -2140,7 +2130,8 @@ void launch_gdn_forward(
     const half* s_anchor_layer_f16,
     const int32_t* d_branch_b_idx,
     float* const* batch_gdn_state_ptrs,
-    half* const*  batch_gdn_conv_ptrs
+    half* const*  batch_gdn_conv_ptrs,
+    const GdnFusionFlags& flags
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
     auto* qkv_raw_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
@@ -2175,7 +2166,7 @@ void launch_gdn_forward(
                          + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS);
     const bool fuse_m1_conv = (M == 1 && !speculative_verify && !is_batch_mode);
     const bool use_fused_conv_norm =
-        gdn_hip_fused_conv_norm_enabled() &&
+        flags.fused_conv_norm &&
         !is_batch_mode && M >= 32 && !speculative_verify &&
         !reset_per_64 && span_reset_mask == 0u && photon_gate == nullptr;
 
@@ -2199,7 +2190,7 @@ void launch_gdn_forward(
         }
         launch_exl3_multi_linear_6bit(x_f16, lin_scratch, spec, M, stream);
     } else {
-        if (gdn_hip_prefill_multi_wht_enabled()) {
+        if (flags.prefill_multi_wht) {
             const size_t x_elems = static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE;
             const size_t xrot_bytes = (2ULL * x_elems * sizeof(half) + 255ULL) & ~255ULL;
             half* xrot_pair = reinterpret_cast<half*>(lin_scratch);
@@ -2337,7 +2328,7 @@ void launch_gdn_forward(
         launch_gdn_wy_prefill(
             qkv_conv_f32, g_f32, beta_f32, s_in, s_out, core_f32,
             lin_scratch, cublas, M, stream, reset_per_64, span_reset_mask, s_anchor_layer_f16,
-            &wy_o_chunks, &wy_o_intra_f16, qkv_raw_f16, gdn.conv1d, conv_in, use_fused_conv_norm);
+            &wy_o_chunks, &wy_o_intra_f16, qkv_raw_f16, gdn.conv1d, conv_in, use_fused_conv_norm, flags.bypass_scatter);
         if (use_fused_conv_norm) {
             // Deferred until after fused norm-prep read conv_in (conv_out aliases conv_in in prefill).
             gdn_conv1d_update_tail_kernel<<<ModelConfig::GDN_QKV_DIM / 256, 256, 0, stream>>>(
@@ -2364,7 +2355,7 @@ void launch_gdn_forward(
             core_is_chunked, wy_o_intra_f16);
         launch_exl3_linear_prerotated(normed_f16, lin_scratch, gdn.out_proj, out_f32, nullptr, M, stream);
     } else {
-        const bool fused_wht = gdn_hip_prefill_fused_wht_enabled();
+        const bool fused_wht = flags.prefill_fused_wht;
         gdn_sigmoid_gated_rmsnorm_wht_kernel<<<grid_norm, 128, 0, stream>>>(
             core_for_norm, z_f32, gdn.norm, fused_wht ? gdn.out_proj.suh : nullptr, normed_f16, M,
             core_is_chunked, wy_o_intra_f16);
@@ -2376,6 +2367,59 @@ void launch_gdn_forward(
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_gdn_forward(
+    const half* x_f16,
+    const GDNWeights& gdn,
+    int gdn_ord,
+    DualSlotRecurrentState& state,
+    bool speculative_verify,
+    float* out_f32,
+    void* scratch,
+    cublasHandle_t cublas,
+    int M,
+    cudaStream_t stream,
+    cudaStream_t stream_aux,
+    cudaEvent_t ev_fork,
+    cudaEvent_t ev_join,
+    const PhotonGdnLayerGate* photon_gate,
+    bool reset_per_64,
+    uint32_t span_reset_mask,
+    const half* s_anchor_layer_f16,
+    const int32_t* d_branch_b_idx,
+    float* const* batch_gdn_state_ptrs,
+    half* const*  batch_gdn_conv_ptrs
+) {
+    launch_gdn_forward_impl(
+        x_f16, gdn, gdn_ord, state, speculative_verify, out_f32, scratch, cublas,
+        M, stream, stream_aux, ev_fork, ev_join, photon_gate, reset_per_64,
+        span_reset_mask, s_anchor_layer_f16, d_branch_b_idx,
+        batch_gdn_state_ptrs, batch_gdn_conv_ptrs, gdn_default_fusion_flags());
+}
+
+// Test-only entry point: runs one GDN layer with explicit fusion flags so parity
+// tests can compare baseline (all off) and fused (all on) paths in one process.
+void launch_gdn_forward_for_test(
+    const half* x_f16,
+    const GDNWeights& gdn,
+    int gdn_ord,
+    DualSlotRecurrentState& state,
+    float* out_f32,
+    void* scratch,
+    cublasHandle_t cublas,
+    int M,
+    cudaStream_t stream,
+    bool bypass_scatter,
+    bool fused_conv_norm,
+    bool prefill_fused_wht,
+    bool prefill_multi_wht
+) {
+    GdnFusionFlags flags{bypass_scatter, fused_conv_norm, prefill_fused_wht, prefill_multi_wht};
+    launch_gdn_forward_impl(
+        x_f16, gdn, gdn_ord, state, false, out_f32, scratch, cublas,
+        M, stream, nullptr, nullptr, nullptr, nullptr, false, 0u,
+        nullptr, nullptr, nullptr, nullptr, flags);
 }
 
 // ============================================================================
