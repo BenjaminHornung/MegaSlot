@@ -735,7 +735,29 @@ struct AdaptiveSpecController {
     int   total_m1_steps = 0;
     int   total_accepted = 0;
 
+    static constexpr int NUM_CTX_BUCKETS = 4;
+
+    // Context-length buckets for M=1 latency calibration:
+    //   0 = dense (<2K), 1 = short sparse (2K..32K), 2 = medium sparse (32K..128K), 3 = long sparse (>=128K).
+    // Prevents a 5K calibration from poisoning 128K..256K long-context speculative decisions.
+    static int context_bucket(size_t prompt_len) {
+        if (prompt_len < 2048) return 0;
+        if (prompt_len < 32768) return 1;
+        if (prompt_len < 128000) return 2;
+        return 3;
+    }
+
     static float expected_spec_to_m1_ratio(int k) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // Fused HIP-graphed verify + MTP shortlist on RDNA3 exhibits a lower spec/M1 ratio than CUDA.
+        if (k <= 1) return 1.18f;
+        if (k == 2) return 1.26f;
+        if (k == 3) return 1.34f;
+        if (k == 4) return 1.50f;
+        if (k == 5) return 1.65f;
+        if (k == 6) return 1.80f;
+        return 1.95f;
+#else
         if (k <= 1) return 1.45f;
         if (k == 2) return 1.60f;
         if (k == 3) return 1.75f;
@@ -743,6 +765,7 @@ struct AdaptiveSpecController {
         if (k == 5) return 1.95f;
         if (k == 6) return 2.00f;
         return 2.05f;
+#endif
     }
 
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0,

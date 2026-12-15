@@ -662,6 +662,19 @@ void test_adaptive_spec_controller() {
         check(sc.use_spec && sc.m1_cooldown == 0 && sc.cur_k == 3 && sc.m1_backoff == 10,
               "notify_phase_transition re-enables spec immediately");
     }
+
+    // 4. Context-length bucket boundaries keep short/5K M=1 calibrations isolated from 32K..256K runs
+    {
+        check(AdaptiveSpecController::context_bucket(0) == 0 &&
+              AdaptiveSpecController::context_bucket(2047) == 0 &&
+              AdaptiveSpecController::context_bucket(2048) == 1 &&
+              AdaptiveSpecController::context_bucket(32767) == 1 &&
+              AdaptiveSpecController::context_bucket(32768) == 2 &&
+              AdaptiveSpecController::context_bucket(127999) == 2 &&
+              AdaptiveSpecController::context_bucket(128000) == 3 &&
+              AdaptiveSpecController::context_bucket(262144) == 3,
+              "context_bucket partitions <2K, 2K..32K, 32K..128K, >=128K cleanly");
+    }
 }
 
 void test_photon_dsa_and_prefill_cli() {
