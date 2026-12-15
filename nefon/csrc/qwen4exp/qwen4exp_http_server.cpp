@@ -16,6 +16,7 @@
 #include <ctime>
 #include <numeric>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hf {
@@ -105,7 +106,8 @@ Qwen4ExpHttpServer::Qwen4ExpHttpServer(
     const ServerConfig& cfg,
     Qwen4ExpDraftModel* draft_model,
     int draft_k,
-    std::string session_file)
+    std::string session_file,
+    std::string mmproj_path)
     : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg),
       draft_(draft_model), draft_k_(std::clamp(draft_k, 1, Qwen4ExpEngine::MAX_SPEC_K)),
       session_file_(std::move(session_file))
@@ -114,14 +116,401 @@ Qwen4ExpHttpServer::Qwen4ExpHttpServer(
     if (!session_file_.empty()) {
         (void)engine_.load_prefix_ring_disk(session_file_);
     }
+    if (cfg_.vision_enabled && !mmproj_path.empty()) {
+        try {
+            vision_ = std::make_unique<VisionTower>();
+            vision_->load_from_gguf(mmproj_path);
+            if (vision_->config().out_hidden_size != engine_.config().hidden_size) {
+                throw std::runtime_error("mmproj projection_dim " +
+                                         std::to_string(vision_->config().out_hidden_size) +
+                                         " != model hidden_size " +
+                                         std::to_string(engine_.config().hidden_size));
+            }
+            std::printf("[Qwen4ExpServer] Vision tower loaded from %s (depth=%d, H=%d -> %d, 0 B VRAM)\n",
+                        mmproj_path.c_str(), vision_->config().depth,
+                        vision_->config().hidden_size, vision_->config().out_hidden_size);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Qwen4ExpServer] Vision tower load failed (%s): %s\n",
+                         mmproj_path.c_str(), e.what());
+            vision_.reset();
+        }
+    }
+    if (engine_.max_batch_slots() > 1) {
+        start_batch_scheduler();
+    }
+}
+
+bool Qwen4ExpHttpServer::extract_visual_embeddings(
+    const nlohmann::json& messages,
+    nlohmann::json& out_messages,
+    std::vector<float>& out_rows) const
+{
+    if (!messages.is_array() || !vision_ || !vision_->loaded()) return false;
+    VideoDecodeOptions dopts;
+    dopts.max_pixels = cfg_.vision_max_pixels;
+    dopts.min_pixels = cfg_.vision_min_pixels;
+    dopts.video_target_side = cfg_.vision_video_side;
+    dopts.sample_fps = cfg_.vision_video_fps;
+    dopts.sources.allow_http = cfg_.vision_allow_http;
+    dopts.sources.allow_local_file = cfg_.vision_allow_local_files;
+    const size_t n_visual = count_visual_blocks(messages);
+    if (static_cast<int>(n_visual) > cfg_.vision_max_attachments) {
+        throw VisualSourceError("too many images/videos in one request",
+                                "request carries " + std::to_string(n_visual) +
+                                " visual blocks; cap is " + std::to_string(cfg_.vision_max_attachments));
+    }
+    const VisualPreprocessConfig pcfg;
+    const size_t H = static_cast<size_t>(vision_->config().out_hidden_size);
+
+    bool any = false;
+    out_messages = messages;
+    for (auto& m : out_messages) {
+        if (!m.is_object() || !m.contains("content")) continue;
+        const bool user_turn = m.value("role", "user") == "user";
+        auto& content = m["content"];
+        if (!content.is_array()) continue;
+        for (auto& part : content) {
+            if (!part.is_object()) continue;
+            const std::string t = part.value("type", "");
+            if (t == "nefon_visual_placeholder") { part["type"] = "text"; continue; }
+            VisualKind kind;
+            if (t == "image" || t == "image_url") kind = VisualKind::Image;
+            else if (t == "video" || t == "video_url") kind = VisualKind::Video;
+            else continue;
+            if (!user_turn) {
+                throw VisualSourceError("images and videos are only allowed in user messages",
+                                        "visual block in non-user role");
+            }
+            const std::string source = resolve_visual_source(part, kind);
+            if (source.empty()) {
+                throw VisualSourceError("image/video block has no usable source",
+                                        "missing url or base64 data");
+            }
+            any = true;
+            VisualAttachment att;
+            att.kind = kind;
+            att.source = source;
+            VideoClip clip;
+            if (kind == VisualKind::Image) {
+                clip.kind = VisualKind::Image;
+                clip.source = source;
+                clip.frames.push_back(load_image(source, dopts, pcfg));
+            } else {
+                clip = decode_video(source, dopts, pcfg);
+            }
+            const auto pp = preprocess_clip(clip, pcfg);
+            const auto plan = plan_visual_tokens(clip, pcfg);
+            auto rows = vision_->embed(pp);
+            const int pads = (kind == VisualKind::Image) ? plan.n_image_pads : plan.n_video_pads;
+            if (static_cast<int>(rows.size()) != pads * static_cast<int>(H)) {
+                throw std::runtime_error("vision embedding row/pad count mismatch");
+            }
+            out_rows.insert(out_rows.end(), rows.begin(), rows.end());
+            part = {{"type", "nefon_visual_placeholder"}, {"text", build_visual_placeholder(att, plan)}};
+        }
+    }
+    return any;
 }
 
 Qwen4ExpHttpServer::~Qwen4ExpHttpServer() {
     stop();
+    stop_batch_scheduler();
     if (!session_file_.empty()) {
         std::lock_guard<std::mutex> lk(gen_mtx_);
         (void)engine_.save_prefix_ring_disk(session_file_);
     }
+}
+
+void Qwen4ExpHttpServer::start_batch_scheduler() {
+    if (batch_thread_.joinable()) return;
+    batch_stop_.store(false, std::memory_order_relaxed);
+    batch_thread_ = std::thread([this]() { batch_loop(); });
+}
+
+void Qwen4ExpHttpServer::stop_batch_scheduler() {
+    {
+        std::lock_guard<std::mutex> lk(batch_mtx_);
+        batch_stop_.store(true, std::memory_order_release);
+    }
+    batch_cv_.notify_all();
+    if (batch_thread_.joinable()) batch_thread_.join();
+}
+
+void Qwen4ExpHttpServer::batch_loop() {
+    (void)cudaSetDevice(cfg_.device_id);
+    const int max_b = engine_.max_batch_slots();
+    const int V = engine_.config().vocab_size;
+    std::vector<std::shared_ptr<BatchJob>> active(size_t(max_b), nullptr);
+    std::vector<float> h_logits_batch(size_t(max_b) * size_t(V));
+    std::vector<int32_t> h_argmax_batch(size_t(max_b), 0);
+
+    auto finish_job = [&](int s) {
+        auto job = active[s];
+        if (!job) return;
+        const auto td1 = std::chrono::steady_clock::now();
+        job->res.decode_ms = (job->emitted > 0)
+            ? std::chrono::duration<double, std::milli>(td1 - job->td0).count()
+            : 0.0;
+        total_prompt_tokens_.fetch_add(job->prompt_ids.size());
+        total_prefix_hit_tokens_.fetch_add(job->res.prefix_hit);
+        total_output_tokens_.fetch_add(job->res.gen_ids.size());
+        total_reasoning_tokens_.fetch_add(static_cast<uint64_t>(job->think_tokens));
+        total_m1_steps_.fetch_add(job->res.m1_steps);
+        if (job->res.think_forced) total_think_forced_.fetch_add(1);
+        if (job->res.gen_ids.empty()) zero_output_.fetch_add(1);
+        total_prefill_us_.fetch_add(static_cast<uint64_t>(job->res.prefill_ms * 1000.0));
+        total_decode_us_.fetch_add(static_cast<uint64_t>(job->res.decode_ms * 1000.0));
+        if (job->res.gen_ids.size() > 1) total_decode_tokens_.fetch_add(job->res.gen_ids.size() - 1);
+        if (job->res.aborted) cancelled_.fetch_add(1);
+        else                  completed_.fetch_add(1);
+
+        LiveTelemetry::RequestRecord rec;
+        rec.id = job->rid;
+        rec.ts_ms = LiveTelemetry::now_ms();
+        rec.api = job->is_anthropic ? "anthropic" : "openai";
+        rec.in_tokens = job->prompt_ids.size();
+        rec.prefix_hit = job->res.prefix_hit;
+        rec.out_tokens = job->res.gen_ids.size();
+        rec.prefill_ms = job->res.prefill_ms;
+        rec.decode_ms = job->res.decode_ms;
+        rec.spec_steps = job->res.spec_steps;
+        rec.spec_accepted = job->res.spec_accepted;
+        rec.finish_reason = job->res.finish_reason;
+        rec.stream = job->is_stream;
+        telemetry_.record_history(std::move(rec));
+
+        {
+            std::lock_guard<std::mutex> jlk(job->mtx);
+            job->done = true;
+        }
+        job->cv.notify_all();
+        active[s].reset();
+    };
+
+    auto push_token = [&](int s, int64_t tok_id) -> bool {
+        auto& job = active[s];
+        if (!job) return false;
+        if (stop_requested_.load(std::memory_order_relaxed) ||
+            job->cancel.load(std::memory_order_acquire) ||
+            (job->cancel_check && job->cancel_check())) {
+            job->res.aborted = true;
+            job->res.finish_reason = "stop";
+            return false;
+        }
+        if (tok_.is_stop_token(tok_id)) {
+            job->res.finish_reason = "stop";
+            return false;
+        }
+        job->res.gen_ids.push_back(tok_id);
+        ++job->emitted;
+        job->raw_text += tok_.decode_one(tok_id, false);
+        if (job->in_think) {
+            ++job->think_tokens;
+            if (job->raw_text.find("</think>") != std::string::npos) job->in_think = false;
+        }
+        {
+            std::lock_guard<std::mutex> jlk(job->mtx);
+            job->out_queue.push_back(tok_id);
+        }
+        job->cv.notify_one();
+
+        if (!job->params.stop_sequences.empty()) {
+            size_t cut_pos = std::string::npos;
+            std::string matched;
+            if (has_stop_match(job->raw_text, job->params.stop_sequences, cut_pos, matched)) {
+                job->res.finish_reason = "stop";
+                job->res.matched_stop_sequence = matched;
+                return false;
+            }
+        }
+        if (job->emitted >= job->max_new) {
+            job->res.finish_reason = "length";
+            return false;
+        }
+        return true;
+    };
+
+    while (true) {
+        int n_active = 0;
+        for (int s = 0; s < max_b; ++s) if (active[s]) ++n_active;
+
+        {
+            std::unique_lock<std::mutex> lk(batch_mtx_);
+            if (n_active == 0) {
+                busy_.store(false);
+                batch_cv_.wait(lk, [&]() {
+                    return batch_stop_.load(std::memory_order_acquire) || !batch_pending_.empty();
+                });
+                if (batch_stop_.load(std::memory_order_acquire) && batch_pending_.empty()) break;
+            }
+            // Admit pending jobs into any free slots
+            for (int s = 0; s < max_b && !batch_pending_.empty(); ++s) {
+                if (!active[s]) {
+                    active[s] = std::move(batch_pending_.front());
+                    batch_pending_.pop_front();
+                    active[s]->slot = s;
+                }
+            }
+        }
+        busy_.store(true);
+
+        std::lock_guard<std::mutex> glk(gen_mtx_);
+        // 1. Prefill any newly admitted jobs (next_tok < 0)
+        for (int s = 0; s < max_b; ++s) {
+            auto& job = active[s];
+            if (!job || job->next_tok >= 0) continue;
+            engine_.set_active_slot(s);
+            const auto& hist = engine_.history_ids();
+            size_t prefix_hit = 0;
+            if (!hist.empty() && job->prompt_ids.size() > hist.size() &&
+                std::equal(hist.begin(), hist.end(), job->prompt_ids.begin())) {
+                prefix_hit = hist.size();
+            } else {
+                prefix_hit = engine_.restore_longest_prefix(job->prompt_ids.data(), job->prompt_ids.size());
+                if (prefix_hit == 0) engine_.reset();
+            }
+            job->res.prefix_hit = prefix_hit;
+
+            const bool has_pen = (std::fabs(job->params.repetition_penalty - 1.0f) > 1e-5f ||
+                                  std::fabs(job->params.presence_penalty) > 1e-5f ||
+                                  std::fabs(job->params.frequency_penalty) > 1e-5f);
+            const bool greedy = (job->params.temperature <= 1e-6f) && !has_pen;
+            const auto tp0 = std::chrono::steady_clock::now();
+            try {
+                engine_.set_cancel_check([this, &job]() -> bool {
+                    return stop_requested_.load(std::memory_order_relaxed) ||
+                           job->cancel.load(std::memory_order_acquire) ||
+                           (job->cancel_check && job->cancel_check());
+                });
+                const int64_t* suf_ptr = job->prompt_ids.data() + prefix_hit;
+                const int suf_len = static_cast<int>(job->prompt_ids.size() - prefix_hit);
+                int32_t am = engine_.prefill(suf_ptr, suf_len, greedy ? nullptr : h_logits_batch.data());
+                if (job->prompt_ids.size() >= 128) (void)engine_.save_prefix_snapshot();
+                engine_.set_cancel_check(nullptr);
+                const auto tp1 = std::chrono::steady_clock::now();
+                job->res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+                job->next_tok = greedy ? int64_t(am)
+                                       : int64_t(sample_logits(h_logits_batch.data(), V, job->params, job->res.gen_ids, job->rng));
+                job->max_new = std::max(1, std::min(job->params.max_tokens, engine_.max_seq_len() - engine_.cur_pos() - 1));
+                job->think_cap = compute_think_budget_limit(job->params.start_in_think, job->params.think_budget, job->params.max_tokens);
+                job->in_think = job->params.start_in_think;
+                job->td0 = std::chrono::steady_clock::now();
+                if (!push_token(s, job->next_tok)) {
+                    finish_job(s);
+                }
+            } catch (const Qwen4ExpCancelled&) {
+                engine_.set_cancel_check(nullptr);
+                job->res.aborted = true;
+                job->res.finish_reason = "stop";
+                finish_job(s);
+            } catch (const std::exception&) {
+                engine_.set_cancel_check(nullptr);
+                job->res.aborted = true;
+                job->res.finish_reason = "error";
+                finish_job(s);
+            }
+        }
+
+        // 2. Collect all active slots ready for the next decode step
+        int step_slots[8] = {};
+        int64_t step_toks[8] = {};
+        bool any_stoch = false;
+        int B = 0;
+        for (int s = 0; s < max_b; ++s) {
+            auto& job = active[s];
+            if (!job || job->next_tok < 0) continue;
+            if (job->cancel.load(std::memory_order_acquire) ||
+                (job->cancel_check && job->cancel_check())) {
+                job->res.aborted = true;
+                job->res.finish_reason = "stop";
+                finish_job(s);
+                continue;
+            }
+            const bool has_pen = (std::fabs(job->params.repetition_penalty - 1.0f) > 1e-5f ||
+                                  std::fabs(job->params.presence_penalty) > 1e-5f ||
+                                  std::fabs(job->params.frequency_penalty) > 1e-5f);
+            if (job->params.temperature > 1e-6f || has_pen) any_stoch = true;
+            step_slots[B] = s;
+            step_toks[B] = job->next_tok;
+            ++B;
+        }
+        if (B == 0) continue;
+
+        // 3. Execute lockstep batched decode across all B active slots!
+        engine_.decode_batch(step_slots, step_toks, B,
+                             any_stoch ? h_logits_batch.data() : nullptr,
+                             h_argmax_batch.data());
+
+        for (int b = 0; b < B; ++b) {
+            const int s = step_slots[b];
+            auto& job = active[s];
+            if (!job) continue;
+            ++job->res.m1_steps;
+            const bool has_pen = (std::fabs(job->params.repetition_penalty - 1.0f) > 1e-5f ||
+                                  std::fabs(job->params.presence_penalty) > 1e-5f ||
+                                  std::fabs(job->params.frequency_penalty) > 1e-5f);
+            const bool greedy = (job->params.temperature <= 1e-6f) && !has_pen;
+            job->next_tok = greedy
+                ? int64_t(h_argmax_batch[b])
+                : int64_t(sample_logits(h_logits_batch.data() + size_t(b) * size_t(V), V,
+                                        job->params, job->res.gen_ids, job->rng));
+            if (!push_token(s, job->next_tok)) {
+                finish_job(s);
+            }
+        }
+    }
+}
+
+Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation_batched(
+    uint64_t rid,
+    const std::vector<int64_t>& prompt_ids,
+    const Qwen4ExpGenParams& params,
+    uint64_t& rng_state,
+    const std::function<bool(int64_t)>& on_token,
+    bool is_anthropic,
+    bool is_stream,
+    const std::function<bool()>& cancel_check)
+{
+    auto job = std::make_shared<BatchJob>();
+    job->rid = rid;
+    job->prompt_ids = prompt_ids;
+    job->params = params;
+    job->rng = rng_state;
+    job->is_anthropic = is_anthropic;
+    job->is_stream = is_stream;
+    job->cancel_check = cancel_check;
+
+    {
+        std::lock_guard<std::mutex> lk(batch_mtx_);
+        batch_pending_.push_back(job);
+    }
+    batch_cv_.notify_one();
+
+    std::exception_ptr cb_err;
+    std::unique_lock<std::mutex> jlk(job->mtx);
+    while (true) {
+        job->cv.wait(jlk, [&]() { return !job->out_queue.empty() || job->done; });
+        while (!job->out_queue.empty()) {
+            const int64_t tid = job->out_queue.front();
+            job->out_queue.pop_front();
+            jlk.unlock();
+            if (!cb_err && on_token) {
+                try {
+                    if (!on_token(tid)) {
+                        job->cancel.store(true, std::memory_order_release);
+                    }
+                } catch (...) {
+                    cb_err = std::current_exception();
+                    job->cancel.store(true, std::memory_order_release);
+                }
+            }
+            jlk.lock();
+        }
+        if (job->done) break;
+    }
+    if (cb_err) std::rethrow_exception(cb_err);
+    rng_state = job->rng;
+    return job->res;
 }
 
 void Qwen4ExpHttpServer::stop() {
@@ -142,22 +531,49 @@ int Qwen4ExpHttpServer::effective_max_ctx() const {
 
 int32_t Qwen4ExpHttpServer::sample_logits(
     const float* logits, int vocab_size,
-    float temperature, float top_p, int top_k, uint64_t& rng_state) const
+    const Qwen4ExpGenParams& params,
+    const std::vector<int64_t>& gen_ids,
+    uint64_t& rng_state) const
 {
-    if (temperature <= 1e-6f) {
+    const bool has_penalties = !gen_ids.empty() &&
+                               (std::fabs(params.repetition_penalty - 1.0f) > 1e-5f ||
+                                std::fabs(params.presence_penalty) > 1e-5f ||
+                                std::fabs(params.frequency_penalty) > 1e-5f);
+    std::vector<float> pen_buf;
+    const float* lptr = logits;
+    if (has_penalties) {
+        pen_buf.assign(logits, logits + vocab_size);
+        std::unordered_map<int32_t, int> counts;
+        counts.reserve(gen_ids.size());
+        for (int64_t id : gen_ids) {
+            if (id >= 0 && id < vocab_size) ++counts[static_cast<int32_t>(id)];
+        }
+        for (const auto& [tok, cnt] : counts) {
+            float v = pen_buf[tok];
+            if (std::fabs(params.repetition_penalty - 1.0f) > 1e-5f) {
+                v = (v > 0.0f) ? (v / params.repetition_penalty) : (v * params.repetition_penalty);
+            }
+            v -= params.presence_penalty;
+            v -= params.frequency_penalty * static_cast<float>(cnt);
+            pen_buf[tok] = v;
+        }
+        lptr = pen_buf.data();
+    }
+
+    if (params.temperature <= 1e-6f) {
         int32_t best = 0;
-        float best_v = logits[0];
+        float best_v = lptr[0];
         for (int i = 1; i < vocab_size; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
+            if (lptr[i] > best_v) { best_v = lptr[i]; best = i; }
         }
         return best;
     }
 
-    const int K = (top_k > 0 && top_k < vocab_size) ? top_k : std::min(vocab_size, 256);
+    const int K = (params.top_k > 0 && params.top_k < vocab_size) ? params.top_k : std::min(vocab_size, 256);
     std::vector<std::pair<float, int32_t>> top;
     top.reserve(size_t(vocab_size));
     for (int i = 0; i < vocab_size; ++i) {
-        top.emplace_back(logits[i], i);
+        top.emplace_back(lptr[i], i);
     }
     std::nth_element(top.begin(), top.begin() + K, top.end(),
                      [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -166,7 +582,7 @@ int32_t Qwen4ExpHttpServer::sample_logits(
               [](const auto& a, const auto& b) { return a.first > b.first; });
 
     const float max_l = top[0].first;
-    const float inv_t = 1.0f / temperature;
+    const float inv_t = 1.0f / params.temperature;
     std::vector<float> probs(static_cast<size_t>(K));
     double sum = 0.0;
     for (int i = 0; i < K; ++i) {
@@ -178,13 +594,20 @@ int32_t Qwen4ExpHttpServer::sample_logits(
     const double inv_sum = 1.0 / sum;
 
     int keep = K;
-    if (top_p > 0.0f && top_p < 1.0f) {
-        double cum = 0.0;
-        for (int i = 0; i < K; ++i) {
-            cum += probs[i] * inv_sum;
-            if (cum >= double(top_p)) { keep = i + 1; break; }
+    if (params.min_p > 0.0f && params.min_p < 1.0f) {
+        const float thresh = probs[0] * params.min_p;
+        for (int i = 1; i < keep; ++i) {
+            if (probs[i] < thresh) { keep = i; break; }
         }
     }
+    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+        double cum = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            cum += probs[i] * inv_sum;
+            if (cum >= double(params.top_p)) { keep = i + 1; break; }
+        }
+    }
+    keep = std::max(1, keep);
     double sub_sum = 0.0;
     for (int i = 0; i < keep; ++i) sub_sum += probs[i];
     const double r = uniform01(rng_state) * sub_sum;
@@ -203,28 +626,59 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     uint64_t& rng_state,
     const std::function<bool(int64_t)>& on_token,
     bool is_anthropic,
-    bool is_stream)
+    bool is_stream,
+    const std::function<bool()>& cancel_check,
+    const std::vector<float>* visual_rows)
 {
+    const bool has_visual = (visual_rows != nullptr && !visual_rows->empty());
+    if (engine_.max_batch_slots() > 1 && !has_visual) {
+        return run_generation_batched(rid, prompt_ids, params, rng_state, on_token,
+                                      is_anthropic, is_stream, cancel_check);
+    }
     std::lock_guard<std::mutex> lk(gen_mtx_);
     BusyGuard busy(busy_);
     LiveTelemetry::ActiveGuard active(telemetry_);
     (void)cudaSetDevice(cfg_.device_id);
+    if (engine_.max_batch_slots() > 1) engine_.set_active_slot(0);
+
+    struct CancelGuard {
+        Qwen4ExpEngine& e;
+        CancelGuard(Qwen4ExpEngine& eng, std::function<bool()> fn) : e(eng) { e.set_cancel_check(std::move(fn)); }
+        ~CancelGuard() { e.set_cancel_check(nullptr); }
+    } cancel_guard(engine_, [this, &cancel_check]() -> bool {
+        return stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check());
+    });
+
+    struct VisualGuard {
+        Qwen4ExpEngine& e;
+        bool active = false;
+        explicit VisualGuard(Qwen4ExpEngine& eng) : e(eng) {}
+        ~VisualGuard() { if (active) e.clear_visual_embedding_override(); }
+    } vis_guard(engine_);
 
     Qwen4ExpGenResult res;
     const int V = engine_.config().vocab_size;
-    const bool greedy = (params.temperature <= 1e-6f);
+    const bool has_penalties = (std::fabs(params.repetition_penalty - 1.0f) > 1e-5f ||
+                                std::fabs(params.presence_penalty) > 1e-5f ||
+                                std::fabs(params.frequency_penalty) > 1e-5f);
+    const bool greedy = (params.temperature <= 1e-6f) && !has_penalties;
     std::vector<float> h_logits;
     if (!greedy) h_logits.resize(size_t(Qwen4ExpEngine::MAX_SPEC_M) * size_t(V));
 
     telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
 
-    // Exact multi-turn + Host-RAM Prefix State Ring Cache reuse:
-    // 1. Live in-VRAM continuation (0 ms): if prompt_ids strictly extends engine_.history_ids().
-    // 2. Host-RAM Prefix Ring restore (~6 ms for 4K prefix, 0 B VRAM): restores longest cached prefix!
+    // Exact multi-turn + Host-RAM Prefix State Ring Cache reuse (bypassed for visual prompts so
+    // identical <|image_pad|> token IDs from different images never collide in the prefix cache!).
     const auto& hist = engine_.history_ids();
     size_t prefix_hit = 0;
-    if (!hist.empty() && prompt_ids.size() > hist.size() &&
-        std::equal(hist.begin(), hist.end(), prompt_ids.begin())) {
+    if (has_visual) {
+        engine_.reset();
+        const int64_t img_pad = tok_.special_token_id("<|image_pad|>");
+        const int64_t vid_pad = tok_.special_token_id("<|video_pad|>");
+        engine_.set_visual_embedding_override(img_pad, vid_pad, *visual_rows);
+        vis_guard.active = true;
+    } else if (!hist.empty() && prompt_ids.size() > hist.size() &&
+               std::equal(hist.begin(), hist.end(), prompt_ids.begin())) {
         prefix_hit = hist.size();
     } else {
         prefix_hit = engine_.restore_longest_prefix(prompt_ids.data(), prompt_ids.size());
@@ -235,43 +689,49 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     res.prefix_hit = prefix_hit;
 
     const auto tp0 = std::chrono::steady_clock::now();
-    // Dual-point prefix snapshotting: if a shared system/turn boundary (<|im_end|>) sits inside the
-    // new suffix, prefill up to that boundary first and snapshot it so independent conversations
-    // sharing the same system prompt or tool definitions get an instant prefix hit on turn 1!
-    size_t prefill_start = prefix_hit;
-    if (engine_.prefix_cache_stats().enabled && prompt_ids.size() >= 192) {
-        // Find the second-to-last stop/turn-end token (<|im_end|>)
-        size_t split_pos = 0;
-        int end_seen = 0;
-        for (size_t i = prompt_ids.size(); i-- > prefix_hit; ) {
-            if (tok_.is_stop_token(prompt_ids[i])) {
-                ++end_seen;
-                if (end_seen == 2) {
-                    split_pos = i + 1;
-                    break;
+    int32_t first_argmax = 0;
+    try {
+        size_t prefill_start = prefix_hit;
+        if (!has_visual && engine_.prefix_cache_stats().enabled && prompt_ids.size() >= 192) {
+            size_t split_pos = 0;
+            int end_seen = 0;
+            for (size_t i = prompt_ids.size(); i-- > prefix_hit; ) {
+                if (tok_.is_stop_token(prompt_ids[i])) {
+                    ++end_seen;
+                    if (end_seen == 2) {
+                        split_pos = i + 1;
+                        break;
+                    }
                 }
             }
+            if (split_pos > prefix_hit && split_pos >= 128 && split_pos + 4 < prompt_ids.size()) {
+                engine_.prefill_no_logits(prompt_ids.data() + prefix_hit,
+                                          static_cast<int>(split_pos - prefix_hit));
+                (void)engine_.save_prefix_snapshot();
+                prefill_start = split_pos;
+            }
         }
-        if (split_pos > prefix_hit && split_pos >= 128 && split_pos + 4 < prompt_ids.size()) {
-            engine_.prefill_no_logits(prompt_ids.data() + prefix_hit,
-                                      static_cast<int>(split_pos - prefix_hit));
-            (void)engine_.save_prefix_snapshot();
-            prefill_start = split_pos;
-        }
-    }
 
-    const int64_t* suf_ptr = prompt_ids.data() + prefill_start;
-    const int suf_len = static_cast<int>(prompt_ids.size() - prefill_start);
-    int32_t first_argmax = engine_.prefill(suf_ptr, suf_len, greedy ? nullptr : h_logits.data());
-    if (prompt_ids.size() >= 128) {
-        (void)engine_.save_prefix_snapshot();
+        const int64_t* suf_ptr = prompt_ids.data() + prefill_start;
+        const int suf_len = static_cast<int>(prompt_ids.size() - prefill_start);
+        first_argmax = engine_.prefill(suf_ptr, suf_len, greedy ? nullptr : h_logits.data());
+        if (!has_visual && prompt_ids.size() >= 128) {
+            (void)engine_.save_prefix_snapshot();
+        }
+    } catch (const Qwen4ExpCancelled&) {
+        const auto tp1 = std::chrono::steady_clock::now();
+        res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+        res.aborted = true;
+        res.finish_reason = "stop";
+        cancelled_.fetch_add(1);
+        zero_output_.fetch_add(1);
+        return res;
     }
     const auto tp1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
     int64_t next_tok = greedy ? int64_t(first_argmax)
-                              : int64_t(sample_logits(h_logits.data(), V, params.temperature,
-                                                      params.top_p, params.top_k, rng_state));
+                              : int64_t(sample_logits(h_logits.data(), V, params, res.gen_ids, rng_state));
 
     telemetry_.mark_prefill_done(prefix_hit, 1);
 
@@ -354,8 +814,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
             }
             if (res.aborted) break;
             next_tok = greedy ? int64_t(last_am)
-                              : int64_t(sample_logits(h_logits.data(), V, params.temperature,
-                                                      params.top_p, params.top_k, rng_state));
+                              : int64_t(sample_logits(h_logits.data(), V, params, res.gen_ids, rng_state));
             continue;
         }
 
@@ -397,14 +856,14 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
                 int64_t out_toks[Qwen4ExpEngine::MAX_SPEC_M] = {};
                 while (n_acc < dk) {
                     const int64_t s = sample_logits(h_logits.data() + size_t(n_acc) * size_t(V), V,
-                                                    params.temperature, params.top_p, params.top_k, rng_state);
+                                                    params, res.gen_ids, rng_state);
                     out_toks[n_acc] = s;
                     if (s != draft_ids[n_acc]) break;
                     ++n_acc;
                 }
                 if (n_acc == dk) {
                     out_toks[dk] = sample_logits(h_logits.data() + size_t(dk) * size_t(V), V,
-                                                 params.temperature, params.top_p, params.top_k, rng_state);
+                                                 params, res.gen_ids, rng_state);
                 }
                 engine_.commit_verify_accept(n_acc, dk, base_pos);
                 if (use_draft_model) draft_->rewind_to(engine_.cur_pos());
@@ -429,8 +888,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
         int32_t am = engine_.decode_step(next_tok, greedy ? nullptr : h_logits.data());
         ++req_m1_steps;
         next_tok = greedy ? int64_t(am)
-                          : int64_t(sample_logits(h_logits.data(), V, params.temperature,
-                                                  params.top_p, params.top_k, rng_state));
+                          : int64_t(sample_logits(h_logits.data(), V, params, res.gen_ids, rng_state));
     }
     const auto td1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -442,6 +900,10 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     total_prompt_tokens_.fetch_add(prompt_ids.size());
     total_prefix_hit_tokens_.fetch_add(prefix_hit);
     total_output_tokens_.fetch_add(res.gen_ids.size());
+    total_reasoning_tokens_.fetch_add(static_cast<uint64_t>(think_tokens));
+    total_m1_steps_.fetch_add(req_m1_steps);
+    if (res.think_forced) total_think_forced_.fetch_add(1);
+    if (res.gen_ids.empty()) zero_output_.fetch_add(1);
     total_prefill_us_.fetch_add(static_cast<uint64_t>(res.prefill_ms * 1000.0));
     total_decode_us_.fetch_add(static_cast<uint64_t>(res.decode_ms * 1000.0));
     if (res.gen_ids.size() > 1) {
@@ -496,6 +958,10 @@ void Qwen4ExpHttpServer::run() {
         (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
+        nlohmann::json feats = nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload"});
+        if (engine_.photon_enabled()) feats.push_back("photon");
+        if (vision_ && vision_->loaded()) feats.push_back("vision_tower");
+        if (engine_.max_batch_slots() > 1) feats.push_back("continuous_batching");
         nlohmann::json j = {
             {"status", "ok"},
             {"engine", "qwen4exp"},
@@ -505,14 +971,55 @@ void Qwen4ExpHttpServer::run() {
 #else
             {"backend", "cuda"},
 #endif
-            {"features", engine_.photon_enabled()
-                             ? nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload", "photon"})
-                             : nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload"})},
+            {"features", feats},
+            {"vision_enabled", vision_ && vision_->loaded()},
             {"model_id", cfg_.model_id},
             {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
             {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
         };
         res.set_content(j.dump(), "application/json");
+    });
+
+    svr.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
+        size_t free_b = 0, tot_b = 0;
+        (void)cudaMemGetInfo(&free_b, &tot_b);
+        const auto ms = engine_.moe_stats();
+        const uint64_t tot_lookups = ms.vram_hits + ms.ram_misses + ms.nvme_misses;
+        const double hit_rate = (tot_lookups > 0) ? (double(ms.vram_hits) / double(tot_lookups)) : 0.0;
+        std::string o;
+        char buf[512];
+        auto metric = [&](const char* type, const char* name, const char* help, double v) {
+            std::snprintf(buf, sizeof buf, "# HELP nefon_%s %s\n# TYPE nefon_%s %s\nnefon_%s %.17g\n",
+                          name, help, name, type, name, v);
+            o += buf;
+        };
+        const uint64_t out_toks = total_output_tokens_.load();
+        const uint64_t reas_toks = total_reasoning_tokens_.load();
+        metric("counter", "requests_total", "Requests accepted for generation.", double(req_count_.load()));
+        metric("counter", "requests_completed_total", "Requests that ran to completion.", double(completed_.load()));
+        metric("counter", "errors_total", "Rejected or failed requests.", double(err_count_.load()));
+        metric("counter", "requests_cancelled_total", "Requests cancelled by a client disconnect mid-run.", double(cancelled_.load()));
+        metric("counter", "requests_zero_output_total", "Completed requests with no output token.", double(zero_output_.load()));
+        metric("counter", "prompt_tokens_total", "Prompt tokens received.", double(total_prompt_tokens_.load()));
+        metric("counter", "prefix_hit_tokens_total", "Prompt tokens restored from a cache instead of prefilled.", double(total_prefix_hit_tokens_.load()));
+        metric("counter", "output_tokens_total", "Tokens generated.", double(out_toks));
+        metric("counter", "reasoning_tokens_total", "Generated tokens inside the <think> block.", double(reas_toks));
+        metric("counter", "content_tokens_total", "Generated tokens outside <think>.", double(out_toks >= reas_toks ? out_toks - reas_toks : 0));
+        metric("counter", "prefill_seconds_total", "Time from request start to the first token.", total_prefill_us_.load() / 1e6);
+        metric("counter", "decode_seconds_total", "Decode time after the first token.", total_decode_us_.load() / 1e6);
+        metric("counter", "decode_tokens_total", "Tokens produced in decode_seconds_total.", double(total_decode_tokens_.load()));
+        metric("counter", "spec_steps_total", "Speculative decode steps.", double(total_spec_steps_.load()));
+        metric("counter", "spec_accepted_tokens_total", "Draft tokens accepted over all speculative steps.", double(total_spec_accepted_.load()));
+        metric("counter", "m1_steps_total", "Plain single-token decode steps.", double(total_m1_steps_.load()));
+        metric("counter", "think_budget_forced_total", "Requests whose reasoning was cut by the thinking budget.", double(total_think_forced_.load()));
+        metric("gauge", "busy", "1 while a request is generating.", busy_.load() ? 1 : 0);
+        metric("gauge", "seq_len", "Compact KV slots in the engine's live sequence.", double(engine_.cur_pos()));
+        metric("gauge", "effective_max_context_tokens", "Context limit in effect.", double(effective_max_ctx()));
+        metric("gauge", "moe_vram_hit_rate", "Tier-0 VRAM MoE expert cache hit rate.", hit_rate);
+        metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(tot_b - free_b));
+        metric("gauge", "device_memory_total_bytes", "Device memory total.", double(tot_b));
+        res.set_content(o, "text/plain; version=0.0.4");
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
@@ -540,7 +1047,7 @@ void Qwen4ExpHttpServer::run() {
 #endif
             {"model_id", cfg_.model_id},
             {"kv_cache", engine_.kv_cache_mode()},
-            {"max_batch_slots", 1},
+            {"max_batch_slots", engine_.max_batch_slots()},
             {"drafter", (draft_ && draft_->is_initialized() && engine_.has_spec_verify())
                             ? (cfg_.ngram_draft ? "draft-model+ngram" : "draft-model")
                             : ((cfg_.ngram_draft && engine_.has_spec_verify()) ? "ngram" : "none")},
@@ -590,7 +1097,7 @@ void Qwen4ExpHttpServer::run() {
                 {"prompt_tokens", total_prompt_tokens_.load()},
                 {"prefix_hit_tokens", total_prefix_hit_tokens_.load()},
                 {"output_tokens", total_output_tokens_.load()},
-                {"reasoning_tokens", 0},
+                {"reasoning_tokens", total_reasoning_tokens_.load()},
                 {"prefill_s", total_prefill_us_.load() / 1e6},
                 {"decode_s", total_decode_us_.load() / 1e6},
                 {"decode_tokens", total_decode_tokens_.load()},
@@ -648,9 +1155,33 @@ void Qwen4ExpHttpServer::run() {
             copts.reasoning_effort = body["reasoning_effort"].get<std::string>();
         }
 
+        std::vector<float> visual_rows;
+        nlohmann::json eff_messages = messages;
+        try {
+            if (count_visual_blocks(messages) > 0) {
+                if (!vision_ || !vision_->loaded()) {
+                    err_count_.fetch_add(1);
+                    res.status = 400;
+                    res.set_content(nlohmann::json{{"error", {{"message", "Vision tower is not loaded (provide --mmproj or place mmproj-*.gguf near model)"}, {"type", "invalid_request_error"}, {"code", "vision_unavailable"}}}}.dump(), "application/json");
+                    return;
+                }
+                (void)extract_visual_embeddings(messages, eff_messages, visual_rows);
+            }
+        } catch (const VisualSourceError& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.client_message()}, {"type", "invalid_request_error"}, {"code", "invalid_image"}}}}.dump(), "application/json");
+            return;
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 500;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump(), "application/json");
+            return;
+        }
+
         std::vector<int64_t> prompt_ids;
         try {
-            prompt_ids = chat_.render_tokens(messages, eff_tools, copts);
+            prompt_ids = chat_.render_tokens(eff_messages, eff_tools, copts);
             if (tc_spec.forces_tool()) {
                 for (const auto& seg : tc_spec.forced_segments()) {
                     auto extra = tok_.tokenize_segment(seg.text, seg.allow_special);
@@ -677,7 +1208,11 @@ void Qwen4ExpHttpServer::run() {
         params.max_tokens = std::clamp(req_max, 1, cfg_.cap_max_tokens);
         params.temperature = json_float_or(body, "temperature", 0.0f);
         params.top_p = json_float_or(body, "top_p", 0.95f);
+        params.min_p = json_float_or(body, "min_p", 0.0f);
         params.top_k = json_int_or(body, "top_k", 40);
+        params.repetition_penalty = json_float_or(body, "repetition_penalty", 1.0f);
+        params.presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
+        params.frequency_penalty = json_float_or(body, "frequency_penalty", 0.0f);
         params.stop_sequences = parse_stops(body, "stop");
 
         const std::string norm_eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
@@ -698,7 +1233,8 @@ void Qwen4ExpHttpServer::run() {
         const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
 
         if (!stream) {
-            auto gres = run_generation(rid, prompt_ids, params, rng, nullptr, false, false);
+            auto gres = run_generation(rid, prompt_ids, params, rng, nullptr, false, false, nullptr,
+                                       visual_rows.empty() ? nullptr : &visual_rows);
             std::string full_raw = forced_prefix + tok_.decode(gres.gen_ids, /*skip_special=*/false);
             if (!gres.matched_stop_sequence.empty()) {
                 size_t p = full_raw.find(gres.matched_stop_sequence);
@@ -808,18 +1344,29 @@ void Qwen4ExpHttpServer::run() {
                     if (!cd.empty()) tc_parser.feed(cd, emit_content, emit_tool);
                 }
 
+                Utf8StreamDecoder utf8;
                 auto gres = run_generation(
                     rid, prompt_ids, params, rng,
                     [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) return false;
-                        const std::string piece = tok_.decode_one(tok_id, /*skip_special=*/false);
-                        auto [rd, cd] = ts.feed(piece);
-                        if (!rd.empty() && !send_chunk(nlohmann::json{{"reasoning_content", rd}}, nullptr)) return false;
-                        if (!cd.empty()) tc_parser.feed(cd, emit_content, emit_tool);
+                        const std::string piece = utf8.push(tok_.decode_one(tok_id, /*skip_special=*/false));
+                        if (!piece.empty()) {
+                            auto [rd, cd] = ts.feed(piece);
+                            if (!rd.empty() && !send_chunk(nlohmann::json{{"reasoning_content", rd}}, nullptr)) return false;
+                            if (!cd.empty()) tc_parser.feed(cd, emit_content, emit_tool);
+                        }
                         return sink.is_writable();
                     },
-                    false, true);
+                    false, true,
+                    [&]() -> bool { return !sink.is_writable(); },
+                    visual_rows.empty() ? nullptr : &visual_rows);
 
+                const std::string rem_u8 = utf8.flush();
+                if (!rem_u8.empty()) {
+                    auto [rd, cd] = ts.feed(rem_u8);
+                    if (!rd.empty()) (void)send_chunk(nlohmann::json{{"reasoning_content", rd}}, nullptr);
+                    if (!cd.empty()) tc_parser.feed(cd, emit_content, emit_tool);
+                }
                 auto [rf, cf] = ts.finish();
                 if (!rf.empty()) (void)send_chunk(nlohmann::json{{"reasoning_content", rf}}, nullptr);
                 if (!cf.empty()) tc_parser.feed(cf, emit_content, emit_tool);
@@ -848,8 +1395,25 @@ void Qwen4ExpHttpServer::run() {
     });
 
     // =========================================================================
-    // POST /v1/messages (Anthropic Messages API Streaming & Non-Streaming)
+    // POST /v1/messages/count_tokens & POST /v1/messages (Anthropic Messages API)
     // =========================================================================
+    svr.Post("/v1/messages/count_tokens", [&](const httplib::Request& req, httplib::Response& res) {
+        try {
+            nlohmann::json body = nlohmann::json::parse(req.body);
+            nlohmann::json o_msgs, o_tools;
+            convert_anthropic_to_openai(body, o_msgs, o_tools);
+            ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
+            const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
+            ChatEncodeOptions copts = parse_anthropic_think_opts(body);
+            auto pids = chat_.render_tokens(o_msgs, eff_tools, copts);
+            res.set_content(nlohmann::json{{"input_tokens", pids.size()}}.dump(), "application/json");
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+        }
+    });
+
     svr.Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
         const uint64_t rid = ++req_count_;
         nlohmann::json body;
@@ -877,10 +1441,34 @@ void Qwen4ExpHttpServer::run() {
         }
         const nlohmann::json eff_tools = (tc_spec.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
 
+        std::vector<float> visual_rows;
+        nlohmann::json eff_o_msgs = o_msgs;
+        try {
+            if (count_visual_blocks(o_msgs) > 0) {
+                if (!vision_ || !vision_->loaded()) {
+                    err_count_.fetch_add(1);
+                    res.status = 400;
+                    res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Vision tower is not loaded"}}}}.dump(), "application/json");
+                    return;
+                }
+                (void)extract_visual_embeddings(o_msgs, eff_o_msgs, visual_rows);
+            }
+        } catch (const VisualSourceError& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.client_message()}}}}.dump(), "application/json");
+            return;
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 500;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "api_error"}, {"message", e.what()}}}}.dump(), "application/json");
+            return;
+        }
+
         ChatEncodeOptions copts = parse_anthropic_think_opts(body);
         std::vector<int64_t> prompt_ids;
         try {
-            prompt_ids = chat_.render_tokens(o_msgs, eff_tools, copts);
+            prompt_ids = chat_.render_tokens(eff_o_msgs, eff_tools, copts);
             if (tc_spec.forces_tool()) {
                 for (const auto& seg : tc_spec.forced_segments()) {
                     auto extra = tok_.tokenize_segment(seg.text, seg.allow_special);
@@ -894,12 +1482,23 @@ void Qwen4ExpHttpServer::run() {
             return;
         }
 
+        if (int(prompt_ids.size()) >= effective_max_ctx() - 2) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Prompt exceeds max_context"}}}}.dump(), "application/json");
+            return;
+        }
+
         const bool stream = body.value("stream", false);
         Qwen4ExpGenParams params;
         params.max_tokens = std::clamp(json_int_or(body, "max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
         params.temperature = json_float_or(body, "temperature", 0.0f);
         params.top_p = json_float_or(body, "top_p", 0.95f);
+        params.min_p = json_float_or(body, "min_p", 0.0f);
         params.top_k = json_int_or(body, "top_k", 40);
+        params.repetition_penalty = json_float_or(body, "repetition_penalty", 1.0f);
+        params.presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
+        params.frequency_penalty = json_float_or(body, "frequency_penalty", 0.0f);
         params.stop_sequences = parse_stops(body, "stop_sequences");
 
         const std::string norm_eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
@@ -913,7 +1512,8 @@ void Qwen4ExpHttpServer::run() {
         const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
 
         if (!stream) {
-            auto gres = run_generation(rid, prompt_ids, params, rng, nullptr, true, false);
+            auto gres = run_generation(rid, prompt_ids, params, rng, nullptr, true, false, nullptr,
+                                       visual_rows.empty() ? nullptr : &visual_rows);
             std::string full_raw = forced_prefix + tok_.decode(gres.gen_ids, false);
             if (!gres.matched_stop_sequence.empty()) {
                 size_t p = full_raw.find(gres.matched_stop_sequence);
@@ -1057,18 +1657,29 @@ void Qwen4ExpHttpServer::run() {
                     if (!cd.empty()) tc_parser.feed(cd, emit_text, emit_tool);
                 }
 
+                Utf8StreamDecoder utf8;
                 auto gres = run_generation(
                     rid, prompt_ids, params, rng,
                     [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) return false;
-                        const std::string piece = tok_.decode_one(tok_id, false);
-                        auto [rd, cd] = ts.feed(piece);
-                        emit_thinking(rd);
-                        if (!cd.empty()) tc_parser.feed(cd, emit_text, emit_tool);
+                        const std::string piece = utf8.push(tok_.decode_one(tok_id, false));
+                        if (!piece.empty()) {
+                            auto [rd, cd] = ts.feed(piece);
+                            emit_thinking(rd);
+                            if (!cd.empty()) tc_parser.feed(cd, emit_text, emit_tool);
+                        }
                         return sink.is_writable();
                     },
-                    true, true);
+                    true, true,
+                    [&]() -> bool { return !sink.is_writable(); },
+                    visual_rows.empty() ? nullptr : &visual_rows);
 
+                const std::string rem_u8 = utf8.flush();
+                if (!rem_u8.empty()) {
+                    auto [rd, cd] = ts.feed(rem_u8);
+                    emit_thinking(rd);
+                    if (!cd.empty()) tc_parser.feed(cd, emit_text, emit_tool);
+                }
                 auto [rf, cf] = ts.finish();
                 emit_thinking(rf);
                 if (!cf.empty()) tc_parser.feed(cf, emit_text, emit_tool);

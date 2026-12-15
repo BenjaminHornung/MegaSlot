@@ -41,6 +41,7 @@ struct ServeCliOptions {
     float moe_tail_skip = 0.0f;         // 0.0 = 100% lossless; e.g. 0.06 skips cold VRAM misses with weight < 0.06
     std::string hc_quant = "q8";        // "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
+    std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
 };
 
@@ -257,6 +258,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.hc_quant = q;
         }
         else if (a == "--draft-model") opt.draft_model_path = next();
+        else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--default-max-tokens") {
             int dmt = std::stoi(next());

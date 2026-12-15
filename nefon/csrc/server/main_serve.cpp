@@ -90,6 +90,9 @@ int main(int argc, char** argv) {
             qopt.moe_tail_skip = opt.moe_tail_skip;
             qopt.hc_quant = opt.hc_quant;
             qopt.kv_cache_mode = opt.ecfg.kv_cache_mode;
+            if (opt.ecfg.max_batch_slots > 0) {
+                qopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
+            }
             qopt.enable_spec_verify = opt.scfg.ngram_draft || (draft_ptr != nullptr);
             qopt.enable_photon = (opt.prefill_profile == "photon" ||
                                   opt.prefill_profile == "photon-dsa" ||
@@ -127,11 +130,40 @@ int main(int argc, char** argv) {
             Qwen4Tokenizer tok;
             tok.load_from_gguf(engine.gguf());
 
+            std::string mmproj_path = opt.mmproj_path;
+            if (mmproj_path.empty() && opt.scfg.vision_enabled) {
+                std::error_code mec;
+                std::filesystem::path mpath(opt.model_dir);
+                std::filesystem::path mdir = std::filesystem::is_directory(mpath, mec) ? mpath : mpath.parent_path();
+                auto find_mmproj = [&](const std::filesystem::path& dir, bool prefer_swift) -> std::string {
+                    std::string fallback;
+                    if (!std::filesystem::is_directory(dir, mec)) return {};
+                    for (const auto& e : std::filesystem::directory_iterator(dir, mec)) {
+                        if (!e.is_regular_file(mec)) continue;
+                        const std::string fn = e.path().filename().string();
+                        if (fn.rfind("mmproj", 0) == 0 && fn.size() > 5 &&
+                            fn.compare(fn.size() - 5, 5, ".gguf") == 0) {
+                            const bool is_swift = (fn.find("Swift") != std::string::npos || fn.find("swift") != std::string::npos);
+                            if (is_swift == prefer_swift) return e.path().string();
+                            if (fallback.empty()) fallback = e.path().string();
+                        }
+                    }
+                    return fallback;
+                };
+                const bool prefer_swift = (opt.model_dir.find("swift") != std::string::npos ||
+                                           opt.model_dir.find("Swift") != std::string::npos);
+                mmproj_path = find_mmproj(mdir, prefer_swift);
+                if (mmproj_path.empty() && mdir.has_parent_path()) {
+                    mmproj_path = find_mmproj(mdir.parent_path(), prefer_swift);
+                }
+            }
+
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "qwen3.8-flash-next";
             }
             const int dk = opt.ecfg.dfly2_draft_k_explicit ? opt.ecfg.dfly2_draft_k : 5;
-            qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk, std::move(qwen38_session_file));
+            qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
+                                                std::move(qwen38_session_file), std::move(mmproj_path));
             g_qwen4exp_server = &server;
             std::signal(SIGPIPE, SIG_IGN);
             std::signal(SIGINT, on_signal);
