@@ -50,6 +50,19 @@ static inline bool qsa_union8_group_enabled() {
     return enabled;
 }
 
+static inline bool qsa_q_f16_direct_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_QSA_Q_F16_DIRECT");
+        if (s && *s) return std::atoi(s) != 0;
+#if defined(__HIP_PLATFORM_AMD__)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return enabled;
+}
+
 // ---------------------------------------------------------------------------
 // Interleaved-MRoPE position override (multimodal prompts)
 //
@@ -4525,6 +4538,7 @@ void qsa_gqa8_prefill_kvarn_wmma_kernel(
 
     // 0. Q operand: rotate 8 GQA heads into shared K (default), or stream pre-rotated FP16 Q directly.
     if (tid < 8) { s_max[tid] = -1e30f; s_sum[tid] = 0.0f; }
+    __syncthreads();
     if constexpr (!Q_F16_DIRECT) {
         {
             const int qh = kvh * 8 + warp;
@@ -5426,18 +5440,31 @@ void launch_qsa_forward(
             launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
         } else {
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-            // Pre-rotate Q into attn_f16 (disjoint lifetime) so prefill WMMA loads Q directly (Q_F16_DIRECT).
-            const int rot_ctas = (M * 16 + 7) / 8;
-            qsa_kvarn_wmma_rotate_vec_kernel<<<rot_ctas, 256, 0, stream>>>(
-                q_f32, attn_f16, M * 16);
-            if (v_bits == 2) {
-                qsa_gqa8_prefill_kvarn_wmma_kernel<2, true><<<dim3(M, 2), 256, 0, stream>>>(
-                    q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
-                    sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+            if (qsa_q_f16_direct_enabled()) {
+                // Pre-rotate Q into attn_f16 (disjoint lifetime) so prefill WMMA loads Q directly (Q_F16_DIRECT).
+                const int rot_ctas = (M * 16 + 7) / 8;
+                qsa_kvarn_wmma_rotate_vec_kernel<<<rot_ctas, 256, 0, stream>>>(
+                    q_f32, attn_f16, M * 16);
+                if (v_bits == 2) {
+                    qsa_gqa8_prefill_kvarn_wmma_kernel<2, true><<<dim3(M, 2), 256, 0, stream>>>(
+                        q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
+                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                } else {
+                    qsa_gqa8_prefill_kvarn_wmma_kernel<4, true><<<dim3(M, 2), 256, 0, stream>>>(
+                        q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
+                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                }
             } else {
-                qsa_gqa8_prefill_kvarn_wmma_kernel<4, true><<<dim3(M, 2), 256, 0, stream>>>(
-                    q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
-                    sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                // Baseline in-kernel Q WHT staging (Q_F16_DIRECT=false).
+                if (v_bits == 2) {
+                    qsa_gqa8_prefill_kvarn_wmma_kernel<2, false><<<dim3(M, 2), 256, 0, stream>>>(
+                        q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
+                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                } else {
+                    qsa_gqa8_prefill_kvarn_wmma_kernel<4, false><<<dim3(M, 2), 256, 0, stream>>>(
+                        q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
+                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                }
             }
 #else
             if (v_bits == 2) {
