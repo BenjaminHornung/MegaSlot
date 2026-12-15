@@ -58,13 +58,6 @@ struct KVarNTailLayout {
     size_t main_idx_bytes;
     size_t main_tail_off;
     size_t main_tail_k_bytes;    // one direction (10 layers)
-    size_t mtp_tiles_off;
-    size_t mtp_tiles_bytes;
-    size_t mtp_idx_off;
-    size_t mtp_idx_bytes;
-    size_t mtp_tail_off;
-    size_t mtp_tail_bytes;
-    size_t mtp_sink_off;
     size_t packed_end;
     int n_tiles;
     int n_idx_blks;
@@ -75,7 +68,7 @@ static inline size_t kvarn_align2m(size_t v) {
     return (v + (A - 1)) & ~(A - 1);
 }
 
-static KVarNTailLayout make_kvarn_tail_layout(int tile_bytes, int n_tiles, int n_idx_blks, bool has_mtp) {
+static KVarNTailLayout make_kvarn_tail_layout(int tile_bytes, int n_tiles, int n_idx_blks) {
     KVarNTailLayout l{};
     l.n_tiles = n_tiles;
     l.n_idx_blks = n_idx_blks;
@@ -89,26 +82,7 @@ static KVarNTailLayout make_kvarn_tail_layout(int tile_bytes, int n_tiles, int n
     l.main_idx_bytes = 10ULL * l.main_idx_layer_bytes;
     l.main_tail_off = kvarn_align256(l.main_idx_off + l.main_idx_bytes);
     l.main_tail_k_bytes = 10ULL * 256ULL * 2ULL * 256ULL * sizeof(half);
-    size_t cur = kvarn_align256(l.main_tail_off + 2ULL * l.main_tail_k_bytes);
-    if (has_mtp) {
-        l.mtp_tiles_off = cur;
-        l.mtp_tiles_bytes = 16ULL * 2ULL * static_cast<size_t>(tile_bytes);
-        l.mtp_idx_off = kvarn_align256(l.mtp_tiles_off + l.mtp_tiles_bytes);
-        l.mtp_idx_bytes = 512ULL * 128ULL * sizeof(half);
-        l.mtp_tail_off = kvarn_align256(l.mtp_idx_off + l.mtp_idx_bytes);
-        l.mtp_tail_bytes = 2ULL * 256ULL * 2ULL * 256ULL * sizeof(half);
-        l.mtp_sink_off = kvarn_align256(l.mtp_tail_off + l.mtp_tail_bytes);
-        cur = l.mtp_sink_off;
-    } else {
-        l.mtp_tiles_off = cur;
-        l.mtp_tiles_bytes = 0;
-        l.mtp_idx_off = cur;
-        l.mtp_idx_bytes = 0;
-        l.mtp_tail_off = cur;
-        l.mtp_tail_bytes = 0;
-        l.mtp_sink_off = cur;
-    }
-    l.packed_end = kvarn_align256(cur);
+    l.packed_end = kvarn_align256(l.main_tail_off + 2ULL * l.main_tail_k_bytes);
     return l;
 }
 // ============================================================================
@@ -606,14 +580,12 @@ PrefixRingCache::~PrefixRingCache() {
 void PrefixRingCache::invalidate_vram_tracking(int keep_tokens) {
     if (keep_tokens <= 0) {
         vram_chunk_hashes_.clear();
-        vram_has_mtp_ = false;
         vram_preserved_tokens_ = 0;
         return;
     }
     const int keep_chunks = keep_tokens / BLOCK_TOKENS;
     if (keep_chunks <= 0 || vram_chunk_hashes_.empty()) {
         vram_chunk_hashes_.clear();
-        vram_has_mtp_ = false;
         vram_preserved_tokens_ = 0;
         return;
     }
@@ -624,7 +596,7 @@ void PrefixRingCache::invalidate_vram_tracking(int keep_tokens) {
 }
 
 void PrefixRingCache::note_vram_capture_(const Hash128& parent_hash, const Hash128& boundary_hash,
-                                         int prefix_len, bool has_mtp) const {
+                                         int prefix_len) const {
     if (prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
     const int num_chunks = prefix_len / BLOCK_TOKENS;
     const int last = num_chunks - 1;
@@ -643,7 +615,6 @@ void PrefixRingCache::note_vram_capture_(const Hash128& parent_hash, const Hash1
         vram_chunk_hashes_[static_cast<size_t>(last - 1)] = parent_hash;
     }
     vram_chunk_hashes_[static_cast<size_t>(last)] = boundary_hash;
-    vram_has_mtp_ = has_mtp;
     vram_preserved_tokens_ = 0;
 }
 
@@ -678,7 +649,7 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, 
         const char* env_tail = std::getenv("NEFON_PREFIX_TAIL_CACHE");
         const bool tail_enabled = !(env_tail != nullptr && std::strcmp(env_tail, "0") == 0);
         if (tail_enabled) {
-            const KVarNTailLayout max_lay = make_kvarn_tail_layout(kvarn_tile_bytes, 15, 512, true);
+            const KVarNTailLayout max_lay = make_kvarn_tail_layout(kvarn_tile_bytes, 15, 512);
             tail_packed_off_ = kvarn_align256(STATE_TOTAL_BYTES);
             tail_slot_bytes_ = kvarn_align256(tail_packed_off_ + max_lay.packed_end);
             if (total_bytes >= (2ULL << 30)) {
@@ -834,7 +805,6 @@ void PrefixRingCache::clear(bool clear_disk) {
     std::fill(state_slot_pinned_.begin(), state_slot_pinned_.end(), 0);
 
     vram_chunk_hashes_.clear();
-    vram_has_mtp_ = false;
     vram_preserved_tokens_ = 0;
 
     last_restore_us_.store(0, std::memory_order_relaxed);
@@ -1297,12 +1267,6 @@ int PrefixRingCache::restore_prefix(
                vram_chunk_hashes_[static_cast<size_t>(skip_c)] == chain_hashes[static_cast<size_t>(skip_c)]) {
             ++skip_c;
         }
-        if (vram_has_mtp_) {
-            if (!skip_state_copy && skip_c > num_chunks - 1) {
-                // Always re-unpack the last chunk so sink/tail state matches this leaf.
-                skip_c = num_chunks - 1;
-            }
-        }
     }
 
     // 3. Promote any L3-only chunks that will actually be unpacked into L2 slots
@@ -1337,7 +1301,8 @@ int PrefixRingCache::restore_prefix(
 
     // 4. Blast 61.56 MiB recurrent state directly into GPU committed slot.
     //    Single-stream path (default) keeps the small state DMAs on stream_compute (no cross-stream events).
-    const bool use_async_dma = prefix_async_dma_enabled();
+    const bool use_async_dma = (async_dma_override_ >= 0) ? (async_dma_override_ != 0)
+                                                         : prefix_async_dma_enabled();
     cudaStream_t state_stream = use_async_dma ? stream_dma : stream_compute;
     if (!skip_state_copy) {
         const uint8_t* st_src = state_pool_base_ + static_cast<size_t>(leaf_state_slot) * STATE_TOTAL_BYTES;
@@ -1438,7 +1403,6 @@ int PrefixRingCache::restore_prefix(
 
     // All chunks [0 .. num_chunks) are now bit-exact in VRAM for this chain.
     vram_chunk_hashes_ = chain_hashes;
-    vram_has_mtp_ = false;
     vram_preserved_tokens_ = 0;
 
     const auto t_end = std::chrono::steady_clock::now();
@@ -1629,7 +1593,7 @@ void PrefixRingCache::capture_boundary(
         const auto& e = existing->second;
         if (kv_slot_live(e) && state_slot_live(e)) {
             if (pin) pin_boundary(boundary_hash);
-            note_vram_capture_(parent_hash, boundary_hash, prefix_len, false);
+            note_vram_capture_(parent_hash, boundary_hash, prefix_len);
             return;
         }
     }
@@ -1695,7 +1659,7 @@ void PrefixRingCache::capture_boundary(
     e.comp_end   = comp_end;
     entries_[boundary_hash] = e;
 
-    note_vram_capture_(parent_hash, boundary_hash, prefix_len, false);
+    note_vram_capture_(parent_hash, boundary_hash, prefix_len);
     if (pin) pin_boundary(boundary_hash);
 }
 
@@ -1717,7 +1681,7 @@ void PrefixRingCache::capture_kv_only_boundary(
         const auto& e = existing->second;
         if (kv_slot_live(e)) {
             if (pin) pin_boundary(boundary_hash);
-            note_vram_capture_(parent_hash, boundary_hash, prefix_len, false);
+            note_vram_capture_(parent_hash, boundary_hash, prefix_len);
             return; // KV chunk already live (preserve any existing state_slot too!)
         }
     }
@@ -1766,7 +1730,7 @@ void PrefixRingCache::capture_kv_only_boundary(
     e.kv_gen = kv_gen;
     entries_[boundary_hash] = e;
 
-    note_vram_capture_(parent_hash, boundary_hash, prefix_len, false);
+    note_vram_capture_(parent_hash, boundary_hash, prefix_len);
     if (pin) pin_boundary(boundary_hash);
 }
 
@@ -1795,17 +1759,14 @@ void PrefixRingCache::capture_tail(
     if (tile_start + n_tiles > kv.kvarn_num_tiles) return;
     if (idx_blk_start + n_idx > max_blocks) return;
 
-    // The upstream target ring stores main QSA KV chunks only; MTP tail packing stays disabled.
-    const bool has_mtp = false;
-    const KVarNTailLayout lay = make_kvarn_tail_layout(kv.kvarn_tile_bytes, n_tiles, n_idx, has_mtp);
+    const KVarNTailLayout lay = make_kvarn_tail_layout(kv.kvarn_tile_bytes, n_tiles, n_idx);
     if (tail_packed_off_ + lay.packed_end > tail_slot_bytes_) return;
 
     const Hash128 tail_hash = blake3_128_chain(base_hash, tail_tokens, tail_n);
     for (int i = 0; i < num_tail_slots_; ++i) {
         TailSlotMeta& m = tail_slots_[static_cast<size_t>(i)];
         if (m.full_len == full_len && m.aligned_len == aligned_len &&
-            m.base_hash == base_hash && m.tail_hash == tail_hash &&
-            (!has_mtp || m.has_mtp)) {
+            m.base_hash == base_hash && m.tail_hash == tail_hash) {
             m.epoch = ++tail_epoch_;
             return;
         }
@@ -1853,7 +1814,6 @@ void PrefixRingCache::capture_tail(
     meta.tail_hash = tail_hash;
     meta.aligned_len = aligned_len;
     meta.full_len = full_len;
-    meta.has_mtp = has_mtp;
     meta.ple_last_ids[0] = state.ple_last_ids[0];
     meta.ple_last_ids[1] = state.ple_last_ids[1];
     meta.epoch = ++tail_epoch_;
@@ -1879,8 +1839,9 @@ bool PrefixRingCache::restore_tail(
     if (meta.aligned_len < BLOCK_TOKENS || (meta.aligned_len % BLOCK_TOKENS) != 0) return false;
     if (meta.full_len <= meta.aligned_len || meta.full_len >= meta.aligned_len + BLOCK_TOKENS) return false;
     if (meta.full_len > kv.max_tokens) return false;
-    if (meta.has_mtp && !vram_has_mtp_) return false;
-    const bool use_mtp = false;
+    const auto base_it = entries_.find(meta.base_hash);
+    const bool base_kv_live = base_it != entries_.end() && kv_slot_live(base_it->second);
+    if (!base_kv_live && !(spill_.enabled() && spill_.has_kv(meta.base_hash))) return false;
     const int n_tiles = (meta.full_len >> 7) - (meta.aligned_len >> 7);
     const int n_idx = (meta.full_len >> 2) - (meta.aligned_len >> 2);
     if (n_tiles < 0 || n_tiles > 15 || n_idx < 0 || n_idx > 512) return false;
@@ -1889,7 +1850,7 @@ bool PrefixRingCache::restore_tail(
     const int idx_blk_start = meta.aligned_len >> 2;
     if (tile_start + n_tiles > kv.kvarn_num_tiles) return false;
     if (idx_blk_start + n_idx > max_blocks) return false;
-    const KVarNTailLayout lay = make_kvarn_tail_layout(kv.kvarn_tile_bytes, n_tiles, n_idx, use_mtp);
+    const KVarNTailLayout lay = make_kvarn_tail_layout(kv.kvarn_tile_bytes, n_tiles, n_idx);
     if (tail_packed_off_ + lay.packed_end > tail_slot_bytes_) return false;
 
     const uint8_t* h_slot = tail_pool_base_ + static_cast<size_t>(match.slot) * tail_slot_bytes_;
@@ -1922,7 +1883,6 @@ bool PrefixRingCache::restore_tail(
     if (static_cast<int>(vram_chunk_hashes_.size()) > keep_chunks) {
         vram_chunk_hashes_.resize(static_cast<size_t>(keep_chunks));
     }
-    vram_has_mtp_ = false;
     vram_preserved_tokens_ = 0;
 
     meta.epoch = ++tail_epoch_;

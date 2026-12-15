@@ -65,6 +65,10 @@ public:
     // logical seq_len reset/truncation; `0` drops all tracking.
     void invalidate_vram_tracking(int keep_tokens = 0);
 
+    // Test hook: force the restore DMA path (0 = batched single-stream, 1 = dual-stream async).
+    // Pass -1 to fall back to the NEFON_PREFIX_ASYNC_DMA environment default.
+    void set_async_dma_mode_for_test(int mode) { async_dma_override_ = mode; }
+
     // Switch telemetry (restore_prefix) and active slot stride.
     double last_restore_ms() const { return static_cast<double>(last_restore_us_.load(std::memory_order_relaxed)) / 1000.0; }
     int last_restore_copied_chunks() const { return last_restore_copied_chunks_.load(std::memory_order_relaxed); }
@@ -248,7 +252,6 @@ private:
         Hash128 tail_hash{};
         int aligned_len = 0;
         int full_len = 0;
-        bool has_mtp = false;
         int64_t ple_last_ids[2] = {ModelConfig::PLE_EOS_TOKEN_ID, ModelConfig::PLE_EOS_TOKEN_ID};
         uint64_t epoch = 0;
         uint32_t hits = 0;
@@ -263,7 +266,7 @@ private:
     static void pack_exact_mask_512(const uint8_t* bytes_512, uint64_t out_mask[8]);
     static void unpack_exact_mask_512(const uint64_t in_mask[8], uint8_t* out_bytes_512);
     void note_vram_capture_(const Hash128& parent_hash, const Hash128& boundary_hash,
-                            int prefix_len, bool has_mtp) const;
+                            int prefix_len) const;
 
     bool enabled_ = false;
     uint8_t* kv_pool_base_ = nullptr;
@@ -307,7 +310,6 @@ private:
     mutable std::vector<TailSlotMeta> tail_slots_;
 
     mutable std::vector<Hash128> vram_chunk_hashes_;
-    mutable bool vram_has_mtp_ = false;
     mutable int vram_preserved_tokens_ = 0;
 
     mutable cudaEvent_t ev_dma_done_[2] = {nullptr, nullptr};
@@ -322,6 +324,7 @@ private:
     mutable std::atomic<uint64_t> last_tail_restore_us_{0};
     mutable std::atomic<uint64_t> tail_captures_{0};
     mutable std::atomic<uint64_t> tail_hits_{0};
+    int async_dma_override_ = -1;
 };
 
 // Pack / unpack the 2,048-token QSA KV chunk starting at `tok_start` (multiple of BLOCK_TOKENS) to / from a
