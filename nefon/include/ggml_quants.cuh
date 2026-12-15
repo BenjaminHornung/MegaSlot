@@ -77,6 +77,23 @@ void launch_ggml_linear(
     cublasHandle_t cublas,
     cudaStream_t stream);
 
+// Same as launch_ggml_linear, but when M > tile_m and W fits in w_bf16_scratch, dequantizes W ONCE
+// and streams X/Y in tile_m slices (eliminates 8x redundant dense weight dequant on 4K super-chunks!).
+void launch_ggml_linear_tiled_m(
+    uint32_t type,
+    const void* W_dev,
+    const float* x_f32,
+    float* y_f32,
+    int M, int N, int K, int tile_m,
+    __nv_bfloat16* x_bf16_buf,
+    __nv_bfloat16* w_bf16_scratch,
+    size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream);
+
+void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t stream);
+
 // Embed lookup for M tokens from quantized token_embd.weight [vocab, H] -> out_f32 [M, H]
 void launch_ggml_embed_lookup(
     uint32_t type,
@@ -200,6 +217,26 @@ void launch_ggml_moe_batched_wmma(
     int H, int FF,
     __nv_bfloat16* scratch_bf16,    // 64 MiB (32M BF16) scratch
     cublasHandle_t cublas,
+    cudaStream_t stream);
+
+// Fused Dequant-in-LDS Grouped BF16 WMMA MoE (gfx1100 RDNA3):
+// Runs ALL `num_exps` experts in 2 total GPU launches (Gate+Up+SiLU -> inter_bf16, Down+atomicAdd -> y_out_f32)
+// with ZERO hipblasGemmEx calls, ZERO BF16 weight scratch, and 100% CU saturation across all experts!
+bool has_fused_moe_wmma();
+void launch_ggml_moe_fused_wmma(
+    uint32_t gate_type, uint32_t up_type, uint32_t down_type,
+    const void* const* d_gate_ptrs, // [num_exps]
+    const void* const* d_up_ptrs,   // [num_exps]
+    const void* const* d_down_ptrs, // [num_exps]
+    const int32_t* d_pair_off,      // [num_exps]
+    const int32_t* d_cnt,           // [num_exps]
+    int num_exps,
+    const int32_t* d_pair_tok,      // [total_pairs]
+    const float* d_pair_w,          // [total_pairs]
+    const __nv_bfloat16* x_bf16,    // [M, H] pre-converted ONCE per layer
+    __nv_bfloat16* inter_bf16,      // [total_pairs, FF] scratch
+    float* y_out_f32,               // [M, H] (accumulated via atomicAdd!)
+    int H, int FF,
     cudaStream_t stream);
 
 // Fused M=1 single-expert Gate+Up+SiLU (for dense Shared Expert: avoids 3 launches + intermediate buffer)

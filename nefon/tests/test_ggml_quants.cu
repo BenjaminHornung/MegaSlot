@@ -403,6 +403,66 @@ int main() {
                         std::fprintf(stderr, "FAIL on MoE Batched WMMA!\n");
                         return 1;
                     }
+
+                    // 7. Fused Dequant-in-LDS Grouped BF16 WMMA MoE (gfx1100, exercises multi-tile cnt=72 > 64!)
+                    if (has_fused_moe_wmma()) {
+                        const int MF = 72;
+                        std::vector<float> xf(MF * H), yf_ref(MF * H, 0.0f), yf_gpu(MF * H, 0.0f);
+                        for (auto& v : xf) v = x_dist(rng);
+                        std::vector<int32_t> h_fpo(BW), h_fcnt(BW), h_ftok;
+                        std::vector<float> h_fw;
+                        for (int b = 0; b < BW; ++b) {
+                            const int cnt = (b == 0) ? 72 : (b == 1 ? 19 : 8);
+                            h_fpo[b] = int32_t(h_ftok.size());
+                            h_fcnt[b] = cnt;
+                            for (int m = 0; m < cnt; ++m) {
+                                h_ftok.push_back(m);
+                                h_fw.push_back(w_e[b]);
+                                moe_expert_accum_cpu(g_type, hg[b].data(), u_type, hu[b].data(), d_type, hd[b].data(),
+                                                     xf.data() + size_t(m) * H, yf_ref.data() + size_t(m) * H, w_e[b], H, FF);
+                            }
+                        }
+                        const int ftot = int(h_ftok.size());
+                        int32_t *dfpo = nullptr, *dfcnt = nullptr, *dftok = nullptr;
+                        float *dxf = nullptr, *dyf = nullptr, *dfw = nullptr;
+                        __nv_bfloat16 *dxbf = nullptr, *dibf = nullptr;
+                        HF_CUDA_CHECK(cudaMalloc(&dfpo, BW * sizeof(int32_t)));
+                        HF_CUDA_CHECK(cudaMalloc(&dfcnt, BW * sizeof(int32_t)));
+                        HF_CUDA_CHECK(cudaMalloc(&dftok, ftot * sizeof(int32_t)));
+                        HF_CUDA_CHECK(cudaMalloc(&dfw, ftot * sizeof(float)));
+                        HF_CUDA_CHECK(cudaMalloc(&dxf, MF * H * sizeof(float)));
+                        HF_CUDA_CHECK(cudaMalloc(&dyf, MF * H * sizeof(float)));
+                        HF_CUDA_CHECK(cudaMalloc(&dxbf, MF * H * sizeof(__nv_bfloat16)));
+                        HF_CUDA_CHECK(cudaMalloc(&dibf, ftot * FF * sizeof(__nv_bfloat16)));
+                        HF_CUDA_CHECK(cudaMemset(dyf, 0, MF * H * sizeof(float)));
+                        HF_CUDA_CHECK(cudaMemcpy(dfpo, h_fpo.data(), BW * sizeof(int32_t), cudaMemcpyHostToDevice));
+                        HF_CUDA_CHECK(cudaMemcpy(dfcnt, h_fcnt.data(), BW * sizeof(int32_t), cudaMemcpyHostToDevice));
+                        HF_CUDA_CHECK(cudaMemcpy(dftok, h_ftok.data(), ftot * sizeof(int32_t), cudaMemcpyHostToDevice));
+                        HF_CUDA_CHECK(cudaMemcpy(dfw, h_fw.data(), ftot * sizeof(float), cudaMemcpyHostToDevice));
+                        HF_CUDA_CHECK(cudaMemcpy(dxf, xf.data(), MF * H * sizeof(float), cudaMemcpyHostToDevice));
+
+                        launch_f32_to_bf16(dxf, dxbf, size_t(MF) * size_t(H), nullptr);
+                        launch_ggml_moe_fused_wmma(
+                            g_type, u_type, d_type, dwg, dwu, dwd, dfpo, dfcnt, BW,
+                            dftok, dfw, dxbf, dibf, dyf, H, FF, nullptr);
+                        HF_CUDA_CHECK(cudaDeviceSynchronize());
+                        HF_CUDA_CHECK(cudaMemcpy(yf_gpu.data(), dyf, MF * H * sizeof(float), cudaMemcpyDeviceToHost));
+
+                        float fdiff = 0.0f, fref = 1.0f;
+                        for (int i = 0; i < MF * H; ++i) {
+                            fdiff = std::max(fdiff, std::fabs(yf_ref[i] - yf_gpu[i]));
+                            fref  = std::max(fref,  std::fabs(yf_ref[i]));
+                        }
+                        const float frel = fdiff / fref;
+                        std::printf("  MoE Fused-LDS WMMA B=3 cnt=[72,19,8] (%d pairs): rel_diff=%.2e\n", ftot, frel);
+                        if (frel > 2e-2f || std::isnan(fdiff)) {
+                            std::fprintf(stderr, "FAIL on MoE Fused-LDS WMMA!\n");
+                            return 1;
+                        }
+                        (void)cudaFree(dfpo); (void)cudaFree(dfcnt); (void)cudaFree(dftok);
+                        (void)cudaFree(dfw); (void)cudaFree(dxf); (void)cudaFree(dyf);
+                        (void)cudaFree(dxbf); (void)cudaFree(dibf);
+                    }
                     (void)cudaFree(dwg); (void)cudaFree(dwu); (void)cudaFree(dwd);
                     (void)cudaFree(dwtok); (void)cudaFree(dww); (void)cudaFree(dxw);
                     (void)cudaFree(dyw); (void)cudaFree(dscr);
