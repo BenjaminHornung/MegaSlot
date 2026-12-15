@@ -8,6 +8,9 @@
 #include "inkling2_dspark.cuh"
 #include "inkling2_engine.hpp"
 #include "inkling2_http_server.hpp"
+#include "qwen4exp_draft.hpp"
+#include "qwen4exp_engine.hpp"
+#include "qwen4exp_http_server.hpp"
 
 #include <csignal>
 #include <cstdio>
@@ -20,6 +23,7 @@ using namespace hf;
 
 static OpenAiHttpServer* g_server = nullptr;
 static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
+static qwen4exp::Qwen4ExpHttpServer* g_qwen4exp_server = nullptr;
 static volatile sig_atomic_t g_signal_count = 0;
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
@@ -28,6 +32,7 @@ static void on_signal(int sig) {
     }
     if (g_server) g_server->stop();
     if (g_inkling2_server) g_inkling2_server->stop();
+    if (g_qwen4exp_server) g_qwen4exp_server->stop();
 }
 
 int main(int argc, char** argv) {
@@ -59,7 +64,115 @@ int main(int argc, char** argv) {
     apply_serve_cli_env(opt);
 
     try {
-        if (detect_model_arch(opt.model_dir) == ModelArch::Inkling2_Loop) {
+        const ModelArch arch = detect_model_arch(opt.model_dir);
+        if (arch == ModelArch::Qwen4Exp) {
+            qwen4exp::Qwen4ExpDraftModel draft_model;
+            qwen4exp::Qwen4ExpDraftModel* draft_ptr = nullptr;
+            if (!opt.draft_model_path.empty()) {
+                const int d_max_seq = (opt.scfg.max_context_override > 0) ? opt.scfg.max_context_override : 32768;
+                draft_model.init(opt.draft_model_path, d_max_seq, opt.ecfg.device_id);
+                draft_ptr = &draft_model;
+            }
+
+            qwen4exp::Qwen4ExpEngine engine;
+            qwen4exp::Qwen4ExpInitOptions qopt;
+            qopt.device_id = opt.ecfg.device_id;
+            if (opt.scfg.max_context_override > 0) {
+                qopt.max_seq_len = opt.scfg.max_context_override;
+            }
+            if (opt.prefill_chunk > 0) {
+                qopt.prefill_chunk = opt.prefill_chunk;
+            }
+            if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
+                qopt.vram_arena_mib = opt.ecfg.vram_arena_mib;
+            }
+            qopt.moe_ram_gib = opt.ecfg.moe_ram_gib;
+            qopt.moe_tail_skip = opt.moe_tail_skip;
+            qopt.hc_quant = opt.hc_quant;
+            qopt.kv_cache_mode = opt.ecfg.kv_cache_mode;
+            if (opt.ecfg.max_batch_slots > 0) {
+                qopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
+            }
+            qopt.enable_spec_verify = opt.scfg.ngram_draft || (draft_ptr != nullptr);
+            qopt.enable_photon = (opt.prefill_profile == "photon" ||
+                                  opt.prefill_profile == "photon-dsa" ||
+                                  opt.prefill_profile == "photon-dsa-fast" ||
+                                  opt.ecfg.load_photon ||
+                                  opt.photon_compress > 0);
+            if (opt.photon_compress > 0) {
+                qopt.photon_compress = opt.photon_compress;
+            }
+            if (opt.photon_threshold_explicit && opt.ecfg.photon_threshold >= 512) {
+                qopt.photon_min_tokens = opt.ecfg.photon_threshold;
+            }
+            if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
+                qopt.photon_head_tokens = opt.ecfg.photon_front_exact;
+            }
+            engine.init(opt.model_dir, qopt);
+
+            std::string qwen38_session_file;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    qwen38_session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0] != '\0') {
+                        qwen38_session_file = std::string(xdg) + "/nefon/qwen38_session.bin";
+                    } else if (home && home[0] != '\0') {
+                        qwen38_session_file = std::string(home) + "/.cache/nefon/qwen38_session.bin";
+                    } else {
+                        qwen38_session_file = "/tmp/nefon_qwen38_session.bin";
+                    }
+                }
+            }
+
+            Qwen4Tokenizer tok;
+            tok.load_from_gguf(engine.gguf());
+
+            std::string mmproj_path = opt.mmproj_path;
+            if (mmproj_path.empty() && opt.scfg.vision_enabled) {
+                std::error_code mec;
+                std::filesystem::path mpath(opt.model_dir);
+                std::filesystem::path mdir = std::filesystem::is_directory(mpath, mec) ? mpath : mpath.parent_path();
+                auto find_mmproj = [&](const std::filesystem::path& dir, bool prefer_swift) -> std::string {
+                    std::string fallback;
+                    if (!std::filesystem::is_directory(dir, mec)) return {};
+                    for (const auto& e : std::filesystem::directory_iterator(dir, mec)) {
+                        if (!e.is_regular_file(mec)) continue;
+                        const std::string fn = e.path().filename().string();
+                        if (fn.rfind("mmproj", 0) == 0 && fn.size() > 5 &&
+                            fn.compare(fn.size() - 5, 5, ".gguf") == 0) {
+                            const bool is_swift = (fn.find("Swift") != std::string::npos || fn.find("swift") != std::string::npos);
+                            if (is_swift == prefer_swift) return e.path().string();
+                            if (fallback.empty()) fallback = e.path().string();
+                        }
+                    }
+                    return fallback;
+                };
+                const bool prefer_swift = (opt.model_dir.find("swift") != std::string::npos ||
+                                           opt.model_dir.find("Swift") != std::string::npos);
+                mmproj_path = find_mmproj(mdir, prefer_swift);
+                if (mmproj_path.empty() && mdir.has_parent_path()) {
+                    mmproj_path = find_mmproj(mdir.parent_path(), prefer_swift);
+                }
+            }
+
+            if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
+                opt.scfg.model_id = "qwen3.8-flash-next";
+            }
+            const int dk = opt.ecfg.dfly2_draft_k_explicit ? opt.ecfg.dfly2_draft_k : 5;
+            qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
+                                                std::move(qwen38_session_file), std::move(mmproj_path));
+            g_qwen4exp_server = &server;
+            std::signal(SIGPIPE, SIG_IGN);
+            std::signal(SIGINT, on_signal);
+            std::signal(SIGTERM, on_signal);
+            server.run();
+            return 0;
+        }
+
+        if (arch == ModelArch::Inkling2_Loop) {
             const std::string resolved_model = resolve_inkling2_model_path(opt.model_dir);
             std::string tok_dir = resolved_model;
             const bool is_gguf = (tok_dir.size() >= 5 && tok_dir.compare(tok_dir.size() - 5, 5, ".gguf") == 0);

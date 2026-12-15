@@ -17,6 +17,7 @@
 #include <omp.h>
 #endif
 
+#include "gguf_loader.hpp"
 #include "safetensors_loader.hpp"
 
 namespace hf {
@@ -416,6 +417,144 @@ void VisionTower::load_from_model_dir(const std::string& model_dir) {
                               cfg_.out_hidden_size);
 
     loader.close();
+    loaded_ = true;
+}
+
+void VisionTower::load_from_gguf(const std::string& gguf_path) {
+    GgufLoader gguf;
+    gguf.open(gguf_path);
+
+    cfg_.depth              = static_cast<int>(gguf.get_int("clip.vision.block_count", 27));
+    cfg_.hidden_size        = static_cast<int>(gguf.get_int("clip.vision.embedding_length", 1152));
+    cfg_.num_heads          = static_cast<int>(gguf.get_int("clip.vision.attention.head_count", 16));
+    cfg_.intermediate_size  = static_cast<int>(gguf.get_int("clip.vision.feed_forward_length", 4304));
+    cfg_.out_hidden_size    = static_cast<int>(gguf.get_int("clip.vision.projection_dim", 2560));
+    cfg_.patch_size         = static_cast<int>(gguf.get_int("clip.vision.patch_size", 16));
+    cfg_.spatial_merge_size = static_cast<int>(gguf.get_int("clip.vision.spatial_merge_size", 2));
+    cfg_.temporal_patch_size = gguf.has_tensor("v.patch_embd.weight.1") ? 2 : 1;
+    cfg_.in_channels        = 3;
+
+    auto tensor_elems = [](const GgufTensorInfo& ti) -> size_t {
+        size_t ne = 1;
+        for (auto d : ti.dims) ne *= static_cast<size_t>(d);
+        return ne;
+    };
+
+    if (gguf.has_tensor("v.position_embd.weight")) {
+        const auto& pi = gguf.get_tensor("v.position_embd.weight");
+        const size_t npe = tensor_elems(pi) / static_cast<size_t>(cfg_.hidden_size);
+        cfg_.pos_grid = static_cast<int>(std::lround(std::sqrt(static_cast<double>(npe))));
+    }
+    if (cfg_.hidden_size % cfg_.num_heads != 0 || (cfg_.hidden_size / cfg_.num_heads) % 4 != 0) {
+        throw std::runtime_error("vision tower (gguf): head dim must be a multiple of 4 for axial RoPE");
+    }
+
+    auto f16_to_f32_one = [](uint16_t h) -> float {
+        const uint32_t s = (uint32_t(h & 0x8000u)) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x03FFu;
+        uint32_t u = 0;
+        if (e == 0) {
+            if (m != 0) {
+                e = 127 - 14;
+                while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+                m &= 0x03FFu;
+                u = s | (e << 23) | (m << 13);
+            } else {
+                u = s;
+            }
+        } else if (e == 31) {
+            u = s | 0x7F800000u | (m << 13);
+        } else {
+            u = s | ((e + (127 - 15)) << 23) | (m << 13);
+        }
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+
+    auto load_f32 = [&](const std::string& name, size_t expect) -> std::vector<float> {
+        if (!gguf.has_tensor(name)) {
+            throw std::runtime_error("vision tower (gguf): missing tensor " + name);
+        }
+        const auto& ti = gguf.get_tensor(name);
+        const size_t ne = tensor_elems(ti);
+        if (ne != expect) {
+            throw std::runtime_error("vision tower (gguf): tensor '" + name + "' size mismatch (" +
+                                     std::to_string(ne) + " vs " + std::to_string(expect) + ")");
+        }
+        const void* raw = gguf.raw_ptr(name);
+        std::vector<float> out(expect);
+        if (ti.type == uint32_t(GgmlType::F32)) {
+            std::memcpy(out.data(), raw, expect * sizeof(float));
+        } else if (ti.type == uint32_t(GgmlType::BF16)) {
+            bf16_to_f32(static_cast<const uint16_t*>(raw), out.data(), expect);
+        } else if (ti.type == uint32_t(GgmlType::F16)) {
+            const uint16_t* p16 = static_cast<const uint16_t*>(raw);
+            for (size_t i = 0; i < expect; ++i) out[i] = f16_to_f32_one(p16[i]);
+        } else {
+            throw std::runtime_error("vision tower (gguf): unsupported dtype " +
+                                     std::string(ggml_type_name(ti.type)) + " for " + name);
+        }
+        return out;
+    };
+
+    const int H  = cfg_.hidden_size;
+    const int I  = cfg_.intermediate_size;
+    const int P  = cfg_.patch_size;
+    const int TP = cfg_.temporal_patch_size;
+    const int C  = cfg_.in_channels;
+
+    // Interleave GGUF temporal slices v.patch_embd.weight (tp=0) and v.patch_embd.weight.1 (tp=1)
+    // from [H, C, P, P] into VisionTower's Conv3d layout [H, C, TP, P, P].
+    const size_t slice_elems = size_t(H) * size_t(C) * size_t(P) * size_t(P);
+    const auto pe0 = load_f32("v.patch_embd.weight", slice_elems);
+    patch_embed_w_.resize(slice_elems * size_t(TP));
+    if (TP == 1) {
+        patch_embed_w_ = pe0;
+    } else {
+        const auto pe1 = load_f32("v.patch_embd.weight.1", slice_elems);
+        const size_t pp = size_t(P) * size_t(P);
+        for (int h = 0; h < H; ++h) {
+            for (int c = 0; c < C; ++c) {
+                const size_t src_off = (size_t(h) * size_t(C) + size_t(c)) * pp;
+                const size_t dst_off = (size_t(h) * size_t(C) + size_t(c)) * size_t(TP) * pp;
+                std::memcpy(patch_embed_w_.data() + dst_off,      pe0.data() + src_off, pp * sizeof(float));
+                std::memcpy(patch_embed_w_.data() + dst_off + pp, pe1.data() + src_off, pp * sizeof(float));
+            }
+        }
+    }
+    patch_embed_b_ = load_f32("v.patch_embd.bias", size_t(H));
+    pos_embed_     = load_f32("v.position_embd.weight", size_t(cfg_.pos_grid) * size_t(cfg_.pos_grid) * size_t(H));
+
+    blocks_.resize(size_t(cfg_.depth));
+    for (int l = 0; l < cfg_.depth; ++l) {
+        auto& b = blocks_[l];
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        b.qkv_w   = transpose_f32(load_f32(p + "attn_qkv.weight", 3 * size_t(H) * size_t(H)), 3 * H, H);
+        b.qkv_b   = load_f32(p + "attn_qkv.bias",   3 * size_t(H));
+        b.proj_w  = transpose_f32(load_f32(p + "attn_out.weight", size_t(H) * size_t(H)), H, H);
+        b.proj_b  = load_f32(p + "attn_out.bias",   size_t(H));
+        b.norm1_w = load_f32(p + "ln1.weight",      size_t(H));
+        b.norm1_b = load_f32(p + "ln1.bias",        size_t(H));
+        b.norm2_w = load_f32(p + "ln2.weight",      size_t(H));
+        b.norm2_b = load_f32(p + "ln2.bias",        size_t(H));
+        b.fc1_w   = transpose_f32(load_f32(p + "ffn_up.weight",   size_t(I) * size_t(H)), I, H);
+        b.fc1_b   = load_f32(p + "ffn_up.bias",     size_t(I));
+        b.fc2_w   = transpose_f32(load_f32(p + "ffn_down.weight", size_t(H) * size_t(I)), H, I);
+        b.fc2_b   = load_f32(p + "ffn_down.bias",   size_t(H));
+    }
+
+    const int M4 = cfg_.spatial_merge_size * cfg_.spatial_merge_size * H;
+    merger_norm_w_ = load_f32("v.post_ln.weight", size_t(H));
+    merger_norm_b_ = load_f32("v.post_ln.bias",   size_t(H));
+    merger_fc1_w_  = transpose_f32(load_f32("mm.0.weight", size_t(M4) * size_t(M4)), M4, M4);
+    merger_fc1_b_  = load_f32("mm.0.bias",   size_t(M4));
+    merger_fc2_w_  = transpose_f32(load_f32("mm.2.weight", size_t(cfg_.out_hidden_size) * size_t(M4)),
+                                   cfg_.out_hidden_size, M4);
+    merger_fc2_b_  = load_f32("mm.2.bias",   size_t(cfg_.out_hidden_size));
+
+    gguf.close();
     loaded_ = true;
 }
 

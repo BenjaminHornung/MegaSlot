@@ -45,6 +45,9 @@ public:
     // defaults are only a fallback.
     void load_from_model_dir(const std::string& model_dir);
 
+    // Load Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF (v.* + mm.* tensors, F32/BF16/F16).
+    void load_from_gguf(const std::string& gguf_path);
+
     bool loaded() const { return loaded_; }
     const Config& config() const { return cfg_; }
 
