@@ -251,8 +251,80 @@ void Qwen4ExpMoePool::init(
         max_packed_bytes_ = std::max(max_packed_bytes_, ld.packed_bytes);
     }
 
-    // 1. Carve shared 2 x WAVE_SLOTS ping-pong VRAM staging ring (~100 MiB) for zero-stall prefill streaming,
-    //    then partition 100% of remaining Tier-0 VRAM evenly across layers proportional to packed_bytes!
+    // 1. Determine host RAM budget and discrete-ROCm GTT-pinned layer split BEFORE partitioning Tier-0 VRAM,
+    //    so Tier-0 VRAM can bias slots toward unpinned layers (eliminating slower unpinned ~11 GB/s DMAs!).
+    if (ram_budget_bytes == 0) {
+        const size_t avail = detect_available_ram_bytes();
+        const size_t reserve = 8ULL << 30;
+        ram_budget_bytes = (avail > reserve) ? (avail - reserve) : (4ULL << 30);
+    }
+    if (std::getenv("NEFON_QWEN4EXP_NO_RAM_CACHE") != nullptr) {
+        ram_budget_bytes = 0;
+    }
+    ram_budget_bytes_ = std::min(ram_budget_bytes, total_moe_bytes);
+    ram_prefetched_bytes_.store(0, std::memory_order_relaxed);
+    stop_prefetch_.store(false, std::memory_order_relaxed);
+
+    int first_unpinned_layer = 0;
+    std::vector<std::pair<uintptr_t, uintptr_t>> pin_iv;
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool enable_prefetch = (ram_budget_bytes_ > 0 && std::getenv("NEFON_QWEN4EXP_NO_PREFETCH") == nullptr);
+    int dev = 0;
+    hipDeviceProp_t prop{};
+    const bool is_discrete = (hipGetDevice(&dev) == hipSuccess &&
+                              hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                              prop.integrated == 0);
+    const char* pin_env = std::getenv("NEFON_QWEN4EXP_PIN_MMAP");
+    const bool force_sync_pin = (pin_env != nullptr && std::strcmp(pin_env, "sync") == 0);
+    const bool want_pin_mmap = enable_prefetch && is_discrete &&
+        (std::getenv("NEFON_QWEN4EXP_NO_PIN_MMAP") == nullptr) &&
+        (pin_env == nullptr || (std::strcmp(pin_env, "0") != 0 && std::strcmp(pin_env, "off") != 0));
+    size_t gtt_cap = size_t(22ULL << 30);
+    if (want_pin_mmap) {
+        char gtt_path[128];
+        std::snprintf(gtt_path, sizeof(gtt_path),
+                      "/sys/bus/pci/devices/%04x:%02x:%02x.0/mem_info_gtt_total",
+                      prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+        std::ifstream gf(gtt_path);
+        size_t gtt_bytes = 0;
+        if ((gf >> gtt_bytes) && gtt_bytes > (2ULL << 30)) {
+            gtt_cap = size_t(double(gtt_bytes) * 0.80);
+        }
+    }
+    const size_t pin_budget = want_pin_mmap ? std::min(ram_budget_bytes_, gtt_cap) : 0;
+    // Build layer-aligned contiguous shard intervals strictly <= pin_budget so NO expert
+    // (nor any coalesced expert run) can EVER straddle a hipHostRegister region boundary!
+    if (pin_budget > 0) {
+        size_t acc_bytes = 0;
+        std::vector<std::pair<uintptr_t, uintptr_t>> raw_pin;
+        for (int l = 0; l < L; ++l) {
+            const auto& ld = layers_[l];
+            const size_t lbytes = (ld.gate_bytes + ld.up_bytes + ld.down_bytes) * size_t(E);
+            if (acc_bytes + lbytes > pin_budget) break;
+            auto add_p = [&](const uint8_t* p, size_t len) {
+                uintptr_t s = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(4095);
+                uintptr_t e = (reinterpret_cast<uintptr_t>(p) + len + 4095ULL) & ~uintptr_t(4095);
+                raw_pin.emplace_back(s, e);
+            };
+            add_p(ld.mmap_gate, ld.gate_bytes * size_t(E));
+            add_p(ld.mmap_up,   ld.up_bytes   * size_t(E));
+            add_p(ld.mmap_down, ld.down_bytes * size_t(E));
+            acc_bytes += lbytes;
+            first_unpinned_layer = l + 1;
+        }
+        std::sort(raw_pin.begin(), raw_pin.end());
+        for (const auto& iv : raw_pin) {
+            if (!pin_iv.empty() && iv.first <= pin_iv.back().second) {
+                pin_iv.back().second = std::max(pin_iv.back().second, iv.second);
+            } else {
+                pin_iv.push_back(iv);
+            }
+        }
+    }
+#endif
+
+    // 2. Carve shared 2 x WAVE_SLOTS ping-pong VRAM staging ring (~100 MiB) for zero-stall prefill streaming,
+    //    then partition remaining Tier-0 VRAM (biased toward unpinned layers when discrete-ROCm pinning is active!).
     const int min_slots = std::max(cfg.top_k + 2, 12);
     size_t min_vram_needed = 0;
     for (int l = 0; l < L; ++l) min_vram_needed += size_t(min_slots) * layers_[l].packed_bytes;
@@ -272,14 +344,78 @@ void Qwen4ExpMoePool::init(
                                  std::to_string(min_vram_needed >> 20) + " MiB)");
     }
 
+    std::vector<int> layer_slots(size_t(L), min_slots);
+    const double frac = std::min(1.0, double(tier0_budget) / double(total_moe_bytes));
+    const bool bias_unpinned = (first_unpinned_layer > 0 && first_unpinned_layer < L &&
+                                std::getenv("NEFON_QWEN4EXP_UNIFORM_VRAM") == nullptr);
+    if (bias_unpinned) {
+        // Reserve a healthy hot-decode floor on pinned layers (0..P-1, 21-28 GB/s H2D),
+        // then give remaining Tier-0 VRAM first to unpinned layers (P..L-1) up to 100% (E slots),
+        // and any leftover back evenly to pinned layers!
+        int pinned_floor = std::min(E, std::max(min_slots, int(double(E) * frac * 0.80)));
+        if (const char* pf_env = std::getenv("NEFON_QWEN4EXP_PINNED_SLOTS")) {
+            int v = std::atoi(pf_env);
+            if (v >= min_slots && v <= E) pinned_floor = v;
+        }
+        size_t used = 0;
+        for (int l = 0; l < L; ++l) {
+            layer_slots[l] = (l < first_unpinned_layer) ? pinned_floor : min_slots;
+            used += size_t(layer_slots[l]) * layers_[l].packed_bytes;
+        }
+        // If even pinned_floor exceeded budget (tiny VRAM), fall back to uniform
+        if (used > tier0_budget) {
+            used = 0;
+            for (int l = 0; l < L; ++l) {
+                layer_slots[l] = std::max(min_slots, std::min(E, int(double(E) * frac)));
+                used += size_t(layer_slots[l]) * layers_[l].packed_bytes;
+            }
+            for (int l = L - 1; l >= 0 && used > tier0_budget; --l) {
+                while (layer_slots[l] > min_slots && used > tier0_budget) {
+                    --layer_slots[l];
+                    used -= layers_[l].packed_bytes;
+                }
+            }
+        } else {
+            // Pass A: fill unpinned layers P..L-1 round-robin up to E (100% resident!)
+            bool progress = true;
+            while (progress) {
+                progress = false;
+                for (int l = first_unpinned_layer; l < L; ++l) {
+                    if (layer_slots[l] < E && used + layers_[l].packed_bytes <= tier0_budget) {
+                        ++layer_slots[l];
+                        used += layers_[l].packed_bytes;
+                        progress = true;
+                    }
+                }
+            }
+            // Pass B: distribute any remaining VRAM evenly to pinned layers 0..P-1
+            progress = true;
+            while (progress) {
+                progress = false;
+                for (int l = 0; l < first_unpinned_layer; ++l) {
+                    if (layer_slots[l] < E && used + layers_[l].packed_bytes <= tier0_budget) {
+                        ++layer_slots[l];
+                        used += layers_[l].packed_bytes;
+                        progress = true;
+                    }
+                }
+            }
+        }
+    } else {
+        size_t used = 0;
+        for (int l = 0; l < L; ++l) {
+            int s = std::max(min_slots, std::min(E, int(double(E) * frac)));
+            while (s > min_slots && used + size_t(s) * layers_[l].packed_bytes > tier0_budget) --s;
+            layer_slots[l] = s;
+            used += size_t(s) * layers_[l].packed_bytes;
+        }
+    }
+
     size_t vram_used = 0;
     int total_vram_slots = 0;
-    const double frac = std::min(1.0, double(tier0_budget) / double(total_moe_bytes));
-
     for (int l = 0; l < L; ++l) {
         auto& ld = layers_[l];
-        int slots = std::max(min_slots, std::min(E, int(double(E) * frac)));
-        while (slots > min_slots && vram_used + size_t(slots) * ld.packed_bytes > tier0_budget) --slots;
+        const int slots = layer_slots[l];
         ld.vram_base = vp + vram_used;
         ld.num_vram_slots = slots;
         ld.expert_to_slot.assign(size_t(E), -1);
@@ -311,7 +447,7 @@ void Qwen4ExpMoePool::init(
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_free_[1], cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaHostAlloc(&h_bounce_, size_t(BOUNCE_SLOTS) * max_packed_bytes_, cudaHostAllocDefault));
 
-    const int max_m_route = 4096;
+    const int max_m_route = 8192;
     const size_t max_pairs = size_t(max_m_route) * size_t(cfg.top_k);
     HF_CUDA_CHECK(cudaHostAlloc(&h_topk_ids_,    max_pairs * sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_topk_w_,      max_pairs * sizeof(float),   cudaHostAllocDefault));
@@ -324,7 +460,7 @@ void Qwen4ExpMoePool::init(
     HF_CUDA_CHECK(cudaMalloc(&d_all_tok_idx_, max_pairs * sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_all_tok_w_,   max_pairs * sizeof(float)));
 
-    // Descriptor slab fits up to 4096 tiles/experts + max_pairs (tok + weight) (~450 KiB each x 16 = 7 MiB!)
+    // Descriptor slab fits up to 4096 tiles/experts + max_pairs (tok + weight) (~780 KiB each x 16 = 12 MiB!)
     desc_slab_bytes_ = align_up(size_t(4096) * (3 * sizeof(void*) + 2 * sizeof(int32_t)) +
                                 max_pairs * (sizeof(int32_t) + sizeof(float)) + 256, 256);
     for (int i = 0; i < DESC_RING; ++i) {
@@ -333,21 +469,7 @@ void Qwen4ExpMoePool::init(
         HF_CUDA_CHECK(cudaMalloc(&d_desc_slab_[i], desc_slab_bytes_));
     }
 
-    // 3. Zero-Duplication Tier-1 Host RAM via OS Page Cache + Optional Async Background MADV_WILLNEED
-    //    Linux caches mmap'd MoE tensors directly in free host RAM without duplicating bytes or causing
-    //    anonymous page-fault stalls; background MADV_WILLNEED warms up to ram_budget_bytes asynchronously.
-    if (ram_budget_bytes == 0) {
-        const size_t avail = detect_available_ram_bytes();
-        const size_t reserve = 8ULL << 30;
-        ram_budget_bytes = (avail > reserve) ? (avail - reserve) : (4ULL << 30);
-    }
-    if (std::getenv("NEFON_QWEN4EXP_NO_RAM_CACHE") != nullptr) {
-        ram_budget_bytes = 0;
-    }
-    ram_budget_bytes_ = std::min(ram_budget_bytes, total_moe_bytes);
-    ram_prefetched_bytes_.store(0, std::memory_order_relaxed);
-    stop_prefetch_.store(false, std::memory_order_relaxed);
-
+    // 3. Zero-Duplication Tier-1 Host RAM via OS Page Cache + Read-Only hipHostRegister / Async MADV_WILLNEED
     for (int l = 0; l < L; ++l) {
         layers_[l].expert_in_ram.assign(size_t(E), 0);
     }
@@ -361,63 +483,9 @@ void Qwen4ExpMoePool::init(
 
     if (ram_budget_bytes_ > 0 && std::getenv("NEFON_QWEN4EXP_NO_PREFETCH") == nullptr) {
         const size_t budget = ram_budget_bytes_;
-        int first_unpinned_layer = 0;
         size_t pinned_total = 0;
         std::vector<std::pair<uintptr_t, uintptr_t>> async_pin_iv;
 #if defined(__HIP_PLATFORM_AMD__)
-        int dev = 0;
-        hipDeviceProp_t prop{};
-        const bool is_discrete = (hipGetDevice(&dev) == hipSuccess &&
-                                  hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-                                  prop.integrated == 0);
-        const char* pin_env = std::getenv("NEFON_QWEN4EXP_PIN_MMAP");
-        const bool force_sync_pin = (pin_env != nullptr && std::strcmp(pin_env, "sync") == 0);
-        const bool want_pin_mmap = is_discrete &&
-            (std::getenv("NEFON_QWEN4EXP_NO_PIN_MMAP") == nullptr) &&
-            (pin_env == nullptr || (std::strcmp(pin_env, "0") != 0 && std::strcmp(pin_env, "off") != 0));
-        size_t gtt_cap = size_t(22ULL << 30);
-        if (want_pin_mmap) {
-            char gtt_path[128];
-            std::snprintf(gtt_path, sizeof(gtt_path),
-                          "/sys/bus/pci/devices/%04x:%02x:%02x.0/mem_info_gtt_total",
-                          prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
-            std::ifstream gf(gtt_path);
-            size_t gtt_bytes = 0;
-            if ((gf >> gtt_bytes) && gtt_bytes > (2ULL << 30)) {
-                gtt_cap = size_t(double(gtt_bytes) * 0.80);
-            }
-        }
-        const size_t pin_budget = want_pin_mmap ? std::min(budget, gtt_cap) : 0;
-        // Build layer-aligned contiguous shard intervals strictly <= pin_budget so NO expert
-        // (nor any coalesced expert run) can EVER straddle a hipHostRegister region boundary!
-        std::vector<std::pair<uintptr_t, uintptr_t>> pin_iv;
-        if (pin_budget > 0) {
-            size_t acc_bytes = 0;
-            std::vector<std::pair<uintptr_t, uintptr_t>> raw_pin;
-            for (int l = 0; l < L; ++l) {
-                const auto& ld = layers_[l];
-                const size_t lbytes = (ld.gate_bytes + ld.up_bytes + ld.down_bytes) * size_t(E);
-                if (acc_bytes + lbytes > pin_budget) break;
-                auto add_p = [&](const uint8_t* p, size_t len) {
-                    uintptr_t s = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(4095);
-                    uintptr_t e = (reinterpret_cast<uintptr_t>(p) + len + 4095ULL) & ~uintptr_t(4095);
-                    raw_pin.emplace_back(s, e);
-                };
-                add_p(ld.mmap_gate, ld.gate_bytes * size_t(E));
-                add_p(ld.mmap_up,   ld.up_bytes   * size_t(E));
-                add_p(ld.mmap_down, ld.down_bytes * size_t(E));
-                acc_bytes += lbytes;
-                first_unpinned_layer = l + 1;
-            }
-            std::sort(raw_pin.begin(), raw_pin.end());
-            for (const auto& iv : raw_pin) {
-                if (!pin_iv.empty() && iv.first <= pin_iv.back().second) {
-                    pin_iv.back().second = std::max(pin_iv.back().second, iv.second);
-                } else {
-                    pin_iv.push_back(iv);
-                }
-            }
-        }
         auto check_warm_ratio = [](const std::vector<std::pair<uintptr_t, uintptr_t>>& ivs) -> double {
             // Fast O(10ms) page-residency check via mincore() so we pin synchronously ONLY when already warm
             // in Linux page cache (2s), and defer to background warm+pin when cold on disk (0s startup delay!).
@@ -561,10 +629,11 @@ void Qwen4ExpMoePool::init(
         }
     }
 
-    std::printf("[Qwen4ExpMoE] Ready (3-tier zero-copy): total=%.2f GiB | Tier0 VRAM=%.2f GiB (%d/%d slots, %.1f%%) | Tier1 RAM budget=%.2f GiB | Tier2 NVMe mmap\n",
+    std::printf("[Qwen4ExpMoE] Ready (3-tier zero-copy): total=%.2f GiB | Tier0 VRAM=%.2f GiB (%d/%d slots, %.1f%%, L0=%d L%d=%d) | Tier1 RAM budget=%.2f GiB | Tier2 NVMe mmap\n",
                 double(total_moe_bytes) / (1024.0 * 1024.0 * 1024.0),
                 double(vram_used) / (1024.0 * 1024.0 * 1024.0),
                 total_vram_slots, L * E, 100.0 * double(total_vram_slots) / double(L * E),
+                layers_[0].num_vram_slots, L - 1, layers_[L - 1].num_vram_slots,
                 double(ram_budget_bytes_) / (1024.0 * 1024.0 * 1024.0));
 }
 
@@ -1169,7 +1238,9 @@ void Qwen4ExpMoePool::finish_layer(
                                 ((H & 63) == 0) && ((FF & 63) == 0) && (M >= 8);
     __nv_bfloat16* d_x_bf16_layer = d_scratch_bf16;
     __nv_bfloat16* d_inter_bf16_layer = d_scratch_bf16 + size_t(M) * size_t(H);
-    const int max_fused_pairs = std::max(1024, int(((32ULL << 20) - size_t(M) * size_t(H)) / size_t(FF)));
+    const size_t x_bf_elems = size_t(M) * size_t(H);
+    const size_t scratch_cap = (x_bf_elems + (16ULL << 20) <= (32ULL << 20)) ? (32ULL << 20) : (54ULL << 20);
+    const int max_fused_pairs = std::max(1024, std::min(32000, int((scratch_cap - x_bf_elems) / size_t(FF))));
     if (use_fused_wmma) {
         ggml_q::launch_f32_to_bf16(d_x_f32, d_x_bf16_layer, size_t(M) * size_t(H), compute_stream);
     }
@@ -1463,13 +1534,15 @@ void Qwen4ExpMoePool::finish_layer(
     }
 
     std::vector<int> promote_misses, stage_misses;
-    if (d_stage_vram_ != nullptr && empty_slots == 0 && !is_spec_verify) {
+    if (d_stage_vram_ != nullptr && !is_spec_verify) {
         const int hot_cut = std::max(4, M / 64);
-        const int max_prom = std::min(32, ld.num_vram_slots / 6);
-        promote_misses.reserve(size_t(max_prom));
+        const int max_evict_prom = (empty_slots == 0) ? std::min(32, std::max(8, ld.num_vram_slots / 6)) : 0;
+        const int total_prom_cap = empty_slots + max_evict_prom;
+        promote_misses.reserve(size_t(std::min<int>(int(misses.size()), total_prom_cap)));
         stage_misses.reserve(misses.size());
         for (int e : misses) {
-            if (counts[e] >= hot_cut && int(promote_misses.size()) < max_prom) {
+            if (int(promote_misses.size()) < empty_slots ||
+                (counts[e] >= hot_cut && int(promote_misses.size()) < total_prom_cap)) {
                 promote_misses.push_back(e);
             } else {
                 stage_misses.push_back(e);
