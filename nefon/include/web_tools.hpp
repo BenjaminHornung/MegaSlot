@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -42,17 +43,23 @@
 #if defined(_WIN32)
 // inet_aton is POSIX-only. Winsock's inet_pton rejects the BSD alternate IPv4
 // forms (127.1, 0x7f000001, 2130706433) that the SSRF guard below must also
-// recognise, so parse them like the BSD original.
+// recognise, so parse them like the BSD original: digits only, no sign or
+// whitespace, and overflow is rejected instead of clamped.
 inline int inet_aton(const char* cp, struct in_addr* inp) {
+    if (!cp) return 0;
     unsigned long parts[4] = {0, 0, 0, 0};
     int n = 0;
     const char* p = cp;
     while (n < 4) {
+        if (*p < '0' || *p > '9') return 0;
+        errno = 0;
         char* end = nullptr;
         const unsigned long v = std::strtoul(p, &end, 0);
-        if (end == p) return 0;
+        if (end == p || errno == ERANGE) return 0;
         parts[n++] = v;
-        if (*end != '.') { p = end; break; }
+        if (*end == '\0') { p = end; break; }
+        if (*end != '.') return 0;
+        if (n == 4) return 0; // trailing dot after the 4th component
         p = end + 1;
     }
     if (*p != '\0' || n == 0) return 0;

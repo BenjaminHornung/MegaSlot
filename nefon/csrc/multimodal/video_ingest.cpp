@@ -344,7 +344,7 @@ std::string write_temp_file(const std::string& bytes, TempFileGuard& guard) {
     size_t left = bytes.size();
     while (left > 0) {
 #if defined(_WIN32)
-        const int w = _write(fd, p, static_cast<unsigned>(left));
+        const int w = _write(fd, p, static_cast<unsigned>(std::min<size_t>(left, 1u << 30)));
 #else
         const ssize_t w = ::write(fd, p, left);
 #endif

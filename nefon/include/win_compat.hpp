@@ -33,7 +33,8 @@
 
 // --- environment -----------------------------------------------------------
 // MSVC has no setenv/unsetenv; _putenv_s is the equivalent.
-inline int setenv(const char* name, const char* value, int /*overwrite*/) {
+inline int setenv(const char* name, const char* value, int overwrite) {
+    if (!overwrite && std::getenv(name) != nullptr) return 0;
     return _putenv_s(name, value);
 }
 inline int unsetenv(const char* name) { return _putenv_s(name, ""); }
@@ -159,7 +160,7 @@ inline bool map_file_rw(const std::string& path, size_t bytes, FileMap& out, std
 inline void unmap_file(FileMap& f) {
     if (f.addr) ::UnmapViewOfFile(f.addr);
     if (f.mapping) ::CloseHandle(f.mapping);
-    if (f.file != INVALID_HANDLE_VALUE) ::CloseHandle(f.file);
+    if (f.file && f.file != INVALID_HANDLE_VALUE) ::CloseHandle(f.file);
     f = FileMap{};
 }
 
