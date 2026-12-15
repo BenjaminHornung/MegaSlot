@@ -52,10 +52,32 @@ public:
 
     void release();
 
-    // Split API to overlap Shared Expert compute on compute_stream with router D2H + async DMA:
-    //   1. Call begin_route_async() immediately after launch_moe_router_softmax_topk().
-    //   2. Enqueue Shared Expert on compute_stream.
-    //   3. Call finish_layer() — waits only on stream_dma_ (router D2H) while Shared Expert runs!
+    // Zero-sync M=1 GPU-side slot resolution API (100% HIP-Graph capturable!):
+    //   1. resolve_m1_slots_gpu()    — GPU partitions top-K into VRAM hits vs misses into d_m1_desc_[0] & d_route_res_
+    //   2. begin_route_m1_async()    — 208-byte D2H of d_route_res_ -> h_route_res_ on stream_dma_
+    //   3. launch_m1_hits_gpu()      — GPU runs ALL VRAM-hit experts immediately (0 CPU wait!)
+    //   4. finish_m1_layer()         — CPU updates LRU & handles miss_k > 0 (0-overhead return when miss_k == 0!)
+    void resolve_m1_slots_gpu(
+        int layer_idx,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        cudaStream_t compute_stream);
+
+    void begin_route_m1_async(cudaStream_t compute_stream);
+
+    void launch_m1_hits_gpu(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        cudaStream_t compute_stream);
+
+    void finish_m1_layer(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        cudaStream_t compute_stream);
+
+    // Split API for M > 1 (prefill & M=2..7 speculative verification):
     void begin_route_async(
         const int32_t* d_topk_ids,
         const float* d_topk_weights,
@@ -71,7 +93,14 @@ public:
         __nv_bfloat16* d_scratch_bf16,
         float* d_scratch_f32,
         cublasHandle_t cublas,
-        cudaStream_t compute_stream);
+        cudaStream_t compute_stream,
+        bool is_spec_verify = false);
+
+    // Opt-in VRAM-aware sparse tail skipping (default 0.0f = 100% lossless):
+    // When > 0, cold VRAM-miss experts with normalized weight < thresh are skipped (keeping >= 4 hits)
+    // and the remaining active experts' weights are renormalized.
+    void set_tail_skip_thresh(float thresh) { tail_skip_thresh_ = thresh; }
+    float tail_skip_thresh() const { return tail_skip_thresh_; }
 
     // Convenience wrapper calling begin_route_async() + finish_layer().
     void forward_layer(
@@ -120,19 +149,44 @@ private:
         uint64_t evict_count = 0;
     };
 
+    struct SlotUpdate {
+        int32_t old_e;
+        int32_t new_e;
+        int32_t slot;
+    };
+
+    struct MoeM1RouteRes {
+        int32_t hit_k;
+        int32_t miss_k;
+        int32_t hit_slots[16];
+        int32_t hit_ids[16];
+        int32_t miss_ids[16];
+        float   miss_w[16];
+    };
+
     // Promote a batch of `count` missed experts in parallel (OpenMP host copy into disjoint bounce slots
     // + async PCIe H2D DMA on stream_dma_) with frequency-protected LRU eviction.
     void promote_wave_async(
         LayerDesc& ld, const int* miss_ids, const int* miss_cnts, int count,
         const bool* active_mask, int bounce_base, int* out_slots,
         uint64_t* in_flight_since_clock = nullptr,
-        cudaStream_t compute_stream = nullptr);
+        cudaStream_t compute_stream = nullptr,
+        SlotUpdate* out_updates = nullptr);
 
     Qwen4ExpConfig cfg_;
     std::vector<LayerDesc> layers_;
     MoeCacheStats stats_;
     uint64_t step_clock_ = 0;
     uint64_t desc_batch_idx_ = 0;
+    float tail_skip_thresh_ = 0.0f;
+
+    // GPU-side slot lookup table [L, E]
+    int32_t* d_expert_to_slot_ = nullptr; // [L * E] device
+    SlotUpdate* h_slot_upd_    = nullptr; // [WAVE_SLOTS] pinned
+    SlotUpdate* d_slot_upd_    = nullptr; // [WAVE_SLOTS] device
+    int32_t* h_slot_sync_      = nullptr; // [L * E] pinned for M>1 table sync
+    MoeM1RouteRes* h_route_res_ = nullptr; // [1] pinned
+    MoeM1RouteRes* d_route_res_ = nullptr; // [1] device
 
     // Zero-duplication Tier-1 Host RAM background prefetcher (MADV_WILLNEED on mmap MoE tensors)
     size_t ram_budget_bytes_ = 0;

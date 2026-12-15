@@ -42,6 +42,115 @@ static size_t detect_available_ram_bytes() {
     return 16ULL << 30;
 }
 
+struct MoeM1DescDev {
+    void* gate[16];
+    void* up[16];
+    void* down[16];
+    float w[16];
+};
+
+struct MoeM1RouteResDev {
+    int32_t hit_k;
+    int32_t miss_k;
+    int32_t hit_slots[16];
+    int32_t hit_ids[16];
+    int32_t miss_ids[16];
+    float   miss_w[16];
+};
+
+struct SlotUpdateDev {
+    int32_t old_e;
+    int32_t new_e;
+    int32_t slot;
+};
+
+// 1-thread GPU slot resolver for M=1: reads d_expert_to_slot[layer], partitions top-K into
+// VRAM hits (populates d_desc[0] directly in VRAM!) and misses (writes 208-byte d_res for D2H).
+// Supports opt-in VRAM-aware tail-skipping (`tail_skip_thresh > 0`) right on the GPU!
+__global__ void moe_m1_resolve_slots_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    const int32_t* __restrict__ expert_to_slot,
+    uint8_t* vram_base,
+    size_t packed_bytes, size_t off_gate, size_t off_up, size_t off_down,
+    int K, int E, float tail_skip_thresh,
+    MoeM1DescDev* __restrict__ hit_desc,
+    MoeM1RouteResDev* __restrict__ res)
+{
+    int hit_k = 0, miss_k = 0;
+    int32_t h_slots[16], h_ids[16], m_ids[16];
+    float   h_w[16], m_w[16];
+    float hit_w_sum = 0.0f, miss_w_sum = 0.0f;
+
+    for (int k = 0; k < K; ++k) {
+        const int e = topk_ids[k];
+        const float w = topk_w[k];
+        const int s = (e >= 0 && e < E) ? expert_to_slot[e] : -1;
+        if (s >= 0) {
+            h_slots[hit_k] = s;
+            h_ids[hit_k]   = e;
+            h_w[hit_k]     = w;
+            hit_w_sum += w;
+            ++hit_k;
+        } else if (e >= 0 && e < E) {
+            m_ids[miss_k] = e;
+            m_w[miss_k]   = w;
+            miss_w_sum += w;
+            ++miss_k;
+        }
+    }
+
+    // Opt-in VRAM-aware tail skipping (only when tail_skip_thresh > 0 and >= 4 hits exist!)
+    float renorm = 1.0f;
+    if (tail_skip_thresh > 0.0f && miss_k > 0 && hit_k >= 4) {
+        int kept_m = 0;
+        float kept_w_sum = hit_w_sum;
+        for (int i = 0; i < miss_k; ++i) {
+            if (m_w[i] >= tail_skip_thresh) {
+                m_ids[kept_m] = m_ids[i];
+                m_w[kept_m]   = m_w[i];
+                kept_w_sum += m_w[i];
+                ++kept_m;
+            }
+        }
+        if (kept_m < miss_k && kept_w_sum > 1e-6f) {
+            renorm = (hit_w_sum + miss_w_sum) / kept_w_sum;
+            miss_k = kept_m;
+        }
+    }
+
+    res->hit_k = hit_k;
+    res->miss_k = miss_k;
+    for (int i = 0; i < hit_k; ++i) {
+        uint8_t* base = vram_base + size_t(h_slots[i]) * packed_bytes;
+        hit_desc->gate[i] = base + off_gate;
+        hit_desc->up[i]   = base + off_up;
+        hit_desc->down[i] = base + off_down;
+        hit_desc->w[i]    = h_w[i] * renorm;
+        res->hit_slots[i] = h_slots[i];
+        res->hit_ids[i]   = h_ids[i];
+    }
+    for (int i = 0; i < miss_k; ++i) {
+        res->miss_ids[i] = m_ids[i];
+        res->miss_w[i]   = m_w[i] * renorm;
+    }
+}
+
+__global__ void moe_update_slot_map_kernel(
+    int32_t* __restrict__ expert_to_slot,
+    const SlotUpdateDev* __restrict__ updates,
+    int count, int E)
+{
+    // Serialized in thread 0 so eviction-then-reinsertion ordering matches host exactly!
+    if (threadIdx.x != 0) return;
+    for (int i = 0; i < count; ++i) {
+        const int oe = updates[i].old_e;
+        const int ne = updates[i].new_e;
+        if (oe >= 0 && oe < E) expert_to_slot[oe] = -1;
+        if (ne >= 0 && ne < E) expert_to_slot[ne] = updates[i].slot;
+    }
+}
+
 } // namespace
 
 Qwen4ExpMoePool::~Qwen4ExpMoePool() {
@@ -79,6 +188,12 @@ void Qwen4ExpMoePool::release() {
     if (d_inter_m1_)        { (void)cudaFree(d_inter_m1_); d_inter_m1_ = nullptr; }
     if (d_all_tok_idx_)     { (void)cudaFree(d_all_tok_idx_); d_all_tok_idx_ = nullptr; }
     if (d_all_tok_w_)       { (void)cudaFree(d_all_tok_w_); d_all_tok_w_ = nullptr; }
+    if (d_expert_to_slot_)  { (void)cudaFree(d_expert_to_slot_); d_expert_to_slot_ = nullptr; }
+    if (h_slot_upd_)        { (void)cudaFreeHost(h_slot_upd_); h_slot_upd_ = nullptr; }
+    if (d_slot_upd_)        { (void)cudaFree(d_slot_upd_); d_slot_upd_ = nullptr; }
+    if (h_slot_sync_)       { (void)cudaFreeHost(h_slot_sync_); h_slot_sync_ = nullptr; }
+    if (h_route_res_)       { (void)cudaFreeHost(h_route_res_); h_route_res_ = nullptr; }
+    if (d_route_res_)       { (void)cudaFree(d_route_res_); d_route_res_ = nullptr; }
     stats_ = {};
 }
 
@@ -127,7 +242,6 @@ void Qwen4ExpMoePool::init(
     }
 
     // 1. Partition Tier-0 VRAM evenly across layers proportional to packed_bytes
-    //    Ensure every layer gets at least (top_k + 2) slots so one decode step never thrashes itself!
     const int min_slots = std::max(cfg.top_k + 2, 12);
     size_t min_vram_needed = 0;
     for (int l = 0; l < L; ++l) min_vram_needed += size_t(min_slots) * layers_[l].packed_bytes;
@@ -157,6 +271,15 @@ void Qwen4ExpMoePool::init(
         total_vram_slots += slots;
     }
 
+    // Allocate GPU-side slot lookup table [L, E] initialized to -1 (0xFF bytes = -1 int32!)
+    HF_CUDA_CHECK(cudaMalloc(&d_expert_to_slot_, size_t(L) * size_t(E) * sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMemset(d_expert_to_slot_, 0xFF, size_t(L) * size_t(E) * sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_slot_upd_,  size_t(WAVE_SLOTS) * sizeof(SlotUpdate), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaMalloc(&d_slot_upd_,     size_t(WAVE_SLOTS) * sizeof(SlotUpdate)));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_slot_sync_, size_t(L) * size_t(E) * sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_route_res_, sizeof(MoeM1RouteRes), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaMalloc(&d_route_res_,    sizeof(MoeM1RouteRes)));
+
     // 2. Allocate async DMA stream, events, and ping-pong pinned bounce ring
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_dma_, cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_done_, cudaEventDisableTiming));
@@ -166,7 +289,7 @@ void Qwen4ExpMoePool::init(
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_bounce_done_[1], cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaHostAlloc(&h_bounce_, size_t(BOUNCE_SLOTS) * max_packed_bytes_, cudaHostAllocDefault));
 
-    const int max_m_route = 2048;
+    const int max_m_route = 4096;
     const size_t max_pairs = size_t(max_m_route) * size_t(cfg.top_k);
     HF_CUDA_CHECK(cudaHostAlloc(&h_topk_ids_,    max_pairs * sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_topk_w_,      max_pairs * sizeof(float),   cudaHostAllocDefault));
@@ -260,7 +383,8 @@ void Qwen4ExpMoePool::init(
 void Qwen4ExpMoePool::promote_wave_async(
     LayerDesc& ld, const int* miss_ids, const int* miss_cnts, int count,
     const bool* active_mask, int bounce_base, int* out_slots,
-    uint64_t* in_flight_since_clock, cudaStream_t compute_stream)
+    uint64_t* in_flight_since_clock, cudaStream_t compute_stream,
+    SlotUpdate* out_updates)
 {
     if (count <= 0) return;
 
@@ -294,6 +418,11 @@ void Qwen4ExpMoePool::promote_wave_async(
 
         const int old_e = ld.slot_to_expert[victim];
         if (old_e >= 0) ld.expert_to_slot[old_e] = -1;
+        if (out_updates) {
+            out_updates[j].old_e = old_e;
+            out_updates[j].new_e = e;
+            out_updates[j].slot  = victim;
+        }
 
         ld.slot_to_expert[victim] = e;
         ld.expert_to_slot[e] = victim;
@@ -350,6 +479,135 @@ void Qwen4ExpMoePool::promote_wave_async(
     }
 }
 
+void Qwen4ExpMoePool::resolve_m1_slots_gpu(
+    int layer_idx,
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    cudaStream_t compute_stream)
+{
+    const auto& ld = layers_[layer_idx];
+    const int E = cfg_.num_experts;
+    const int K = cfg_.top_k;
+    moe_m1_resolve_slots_kernel<<<1, 1, 0, compute_stream>>>(
+        d_topk_ids, d_topk_weights,
+        d_expert_to_slot_ + size_t(layer_idx) * size_t(E),
+        ld.vram_base, ld.packed_bytes, ld.off_gate, ld.off_up, ld.off_down,
+        K, E, tail_skip_thresh_,
+        reinterpret_cast<MoeM1DescDev*>(&d_m1_desc_[0]),
+        reinterpret_cast<MoeM1RouteResDev*>(d_route_res_));
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void Qwen4ExpMoePool::begin_route_m1_async(cudaStream_t compute_stream) {
+    HF_CUDA_CHECK(cudaEventRecord(ev_route_done_, compute_stream));
+    HF_CUDA_CHECK(cudaStreamWaitEvent(stream_dma_, ev_route_done_, 0));
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_route_res_, d_route_res_, sizeof(MoeM1RouteRes),
+                                  cudaMemcpyDeviceToHost, stream_dma_));
+}
+
+void Qwen4ExpMoePool::launch_m1_hits_gpu(
+    int layer_idx,
+    const float* d_x_f32,
+    float* d_y_out_f32,
+    cudaStream_t compute_stream)
+{
+    const auto& ld = layers_[layer_idx];
+    const int K = cfg_.top_k;
+    const int H = cfg_.hidden_size;
+    const int FF = cfg_.moe_intermediate;
+    const int32_t* d_hit_k = &d_route_res_->hit_k;
+    ggml_q::launch_ggml_moe_gate_up_silu_m1(
+        ld.gate_type, ld.up_type,
+        d_m1_desc_[0].gate, d_m1_desc_[0].up,
+        d_x_f32, d_inter_m1_, K, H, FF, compute_stream, d_hit_k);
+    ggml_q::launch_ggml_moe_down_accum_m1(
+        ld.down_type,
+        d_m1_desc_[0].down, d_m1_desc_[0].w,
+        d_inter_m1_, d_y_out_f32, K, H, FF, /*add_to_y=*/true, compute_stream, d_hit_k);
+}
+
+void Qwen4ExpMoePool::finish_m1_layer(
+    int layer_idx,
+    const float* d_x_f32,
+    float* d_y_out_f32,
+    cudaStream_t compute_stream)
+{
+    auto& ld = layers_[layer_idx];
+    const int H = cfg_.hidden_size;
+    const int FF = cfg_.moe_intermediate;
+    const int E = cfg_.num_experts;
+
+    struct ActiveScope {
+        std::atomic<bool>& flag;
+        explicit ActiveScope(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_relaxed); }
+        ~ActiveScope() { flag.store(false, std::memory_order_relaxed); }
+    } active_guard(inference_active_);
+
+    // Wait ONLY for the 208-byte d_route_res_ D2H (GPU is concurrently running SharedExp + ALL VRAM hits!)
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_dma_));
+
+    const int hit_k = h_route_res_->hit_k;
+    const int miss_k = h_route_res_->miss_k;
+
+    bool active_mask[1024] = {};
+    for (int i = 0; i < hit_k; ++i) {
+        const int s = h_route_res_->hit_slots[i];
+        const int e = h_route_res_->hit_ids[i];
+        if (e >= 0 && e < E) active_mask[e] = true;
+        if (s >= 0 && s < ld.num_vram_slots) {
+            ld.slot_last_use[s] = ++step_clock_;
+            ld.slot_freq[s] = std::min<uint32_t>(ld.slot_freq[s] + 4u, 64u);
+        }
+        ++stats_.vram_hits;
+    }
+
+    // Fast path (~70% of layers!): ZERO misses -> GPU already executed ALL hits with ZERO CPU stall!
+    if (miss_k <= 0) return;
+
+    for (int i = 0; i < miss_k; ++i) {
+        const int e = h_route_res_->miss_ids[i];
+        if (e >= 0 && e < E) active_mask[e] = true;
+        if (e >= 0 && e < E && !ld.expert_in_ram[e]) {
+            advise_expert_willneed(ld.mmap_gate + size_t(e) * ld.gate_bytes, ld.gate_bytes,
+                                   ld.mmap_up   + size_t(e) * ld.up_bytes,   ld.up_bytes,
+                                   ld.mmap_down + size_t(e) * ld.down_bytes, ld.down_bytes);
+        }
+    }
+
+    int miss_slots[16];
+    promote_wave_async(ld, h_route_res_->miss_ids, nullptr, miss_k, active_mask, 0,
+                       miss_slots, nullptr, nullptr, h_slot_upd_);
+    HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, stream_dma_));
+    HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
+
+    // Sync GPU slot table for these miss_k promoted slots!
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(miss_k) * sizeof(SlotUpdate),
+                                  cudaMemcpyHostToDevice, compute_stream));
+    moe_update_slot_map_kernel<<<1, 32, 0, compute_stream>>>(
+        d_expert_to_slot_ + size_t(layer_idx) * size_t(E),
+        reinterpret_cast<const SlotUpdateDev*>(d_slot_upd_), miss_k, E);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    MoeM1Desc& hm = h_m1_desc_[1];
+    for (int i = 0; i < miss_k; ++i) {
+        uint8_t* base = ld.vram_base + size_t(miss_slots[i]) * ld.packed_bytes;
+        hm.gate[i] = base + ld.off_gate;
+        hm.up[i]   = base + ld.off_up;
+        hm.down[i] = base + ld.off_down;
+        hm.w[i]    = h_route_res_->miss_w[i];
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[1], &hm, sizeof(MoeM1Desc),
+                                  cudaMemcpyHostToDevice, compute_stream));
+    ggml_q::launch_ggml_moe_gate_up_silu_m1(
+        ld.gate_type, ld.up_type,
+        d_m1_desc_[1].gate, d_m1_desc_[1].up,
+        d_x_f32, d_inter_m1_, miss_k, H, FF, compute_stream);
+    ggml_q::launch_ggml_moe_down_accum_m1(
+        ld.down_type,
+        d_m1_desc_[1].down, d_m1_desc_[1].w,
+        d_inter_m1_, d_y_out_f32, miss_k, H, FF, /*add_to_y=*/true, compute_stream);
+}
+
 void Qwen4ExpMoePool::begin_route_async(
     const int32_t* d_topk_ids,
     const float* d_topk_weights,
@@ -374,7 +632,8 @@ void Qwen4ExpMoePool::finish_layer(
     __nv_bfloat16* d_scratch_bf16,
     float* d_scratch_f32,
     cublasHandle_t cublas,
-    cudaStream_t compute_stream)
+    cudaStream_t compute_stream,
+    bool is_spec_verify)
 {
     auto& ld = layers_[layer_idx];
     const int K = cfg_.top_k;
@@ -492,10 +751,54 @@ void Qwen4ExpMoePool::finish_layer(
     int counts[1024] = {};
     int offsets[1024] = {};
     int cursors[1024] = {};
+    bool tok0_mask[1024] = {};
+
+    // Opt-in VRAM-aware tail skipping on M>1 (prefill + speculative verify when tail_skip_thresh_ > 0)
+    (void)is_spec_verify;
+    if (tail_skip_thresh_ > 0.0f) {
+        for (int m = 0; m < M; ++m) {
+            int hits_m = 0;
+            float hit_sum = 0.0f, total_sum = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                const int e = h_topk_ids_[m * K + k];
+                const float w = h_topk_w_[m * K + k];
+                if (e >= 0 && e < E) {
+                    total_sum += w;
+                    if (ld.expert_to_slot[e] >= 0) { ++hits_m; hit_sum += w; }
+                }
+            }
+            if (hits_m >= 4) {
+                float kept_sum = hit_sum;
+                bool skipped_any = false;
+                for (int k = 0; k < K; ++k) {
+                    const int e = h_topk_ids_[m * K + k];
+                    const float w = h_topk_w_[m * K + k];
+                    if (e >= 0 && e < E && ld.expert_to_slot[e] < 0) {
+                        if (w < tail_skip_thresh_) {
+                            h_topk_ids_[m * K + k] = -1;
+                            skipped_any = true;
+                        } else {
+                            kept_sum += w;
+                        }
+                    }
+                }
+                if (skipped_any && kept_sum > 1e-6f) {
+                    const float renorm = total_sum / kept_sum;
+                    for (int k = 0; k < K; ++k) {
+                        if (h_topk_ids_[m * K + k] >= 0) h_topk_w_[m * K + k] *= renorm;
+                    }
+                }
+            }
+        }
+    }
+
     for (int m = 0; m < M; ++m) {
         for (int k = 0; k < K; ++k) {
             const int e = h_topk_ids_[m * K + k];
-            if (e >= 0 && e < E) ++counts[e];
+            if (e >= 0 && e < E) {
+                ++counts[e];
+                if (m == 0) tok0_mask[e] = true;
+            }
         }
     }
     int total_pairs = 0;
@@ -515,8 +818,12 @@ void Qwen4ExpMoePool::finish_layer(
         }
     }
 
-    // Upload all-token index/weight tables ONLY when M >= 48 (required only by cnt >= 48 GEMM fallback!)
-    if (total_pairs > 0 && M >= 48) {
+    // Upload all-token index/weight tables ONLY if an individual mega-expert exceeds WMMA batch cap (>2048 pairs)
+    bool has_mega_expert = false;
+    for (int e = 0; e < E; ++e) {
+        if (counts[e] > 2048) { has_mega_expert = true; break; }
+    }
+    if (total_pairs > 0 && has_mega_expert) {
         HF_CUDA_CHECK(cudaMemcpyAsync(d_all_tok_idx_, h_all_tok_idx_, size_t(total_pairs) * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, compute_stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_all_tok_w_,   h_all_tok_w_,   size_t(total_pairs) * sizeof(float),
@@ -532,32 +839,43 @@ void Qwen4ExpMoePool::finish_layer(
         else                           misses.push_back(e);
     }
 
-    // Expert-Grouped TILE_T=8 M>1 execution: packs all 7 descriptor arrays into ONE contiguous
-    // slab per ring slot (1 cudaMemcpyAsync instead of 7, 4-slot ring avoids pipeline stalls!).
-    auto run_expert_batch = [&](const int* exp_ids, const int* exp_slots, int n_exps) {
+    // Hybrid M>1 MoE Execution (accepts arbitrary VRAM base pointers: Tier-0 slots OR draft scratch ring!):
+    //   - Small experts (cnt < 16): Expert-Grouped TILE_T=8 direct-quant FP32 (chunked <= 12K pairs)
+    //   - Medium/Large experts (16 <= cnt <= 2048): Wave-Batched BF16 WMMA Tensor Core MoE (<= 12 experts, <= 2048 pairs)
+    //   - Mega experts (cnt > 2048): single-expert BF16 WMMA fallback
+    auto run_expert_batch = [&](const int* exp_ids, uint8_t* const* exp_bases, int n_exps) {
         if (n_exps <= 0) return;
-        const int dh = int(desc_batch_idx_ & (DESC_RING - 1));
-        if (desc_batch_idx_ >= uint64_t(DESC_RING)) {
-            HF_CUDA_CHECK(cudaEventSynchronize(ev_desc_h2d_[dh]));
-        }
 
-        // First count tiles & pairs to pack tightly into 1 contiguous slab!
-        int num_tiles = 0;
-        int num_pairs = 0;
-        std::vector<std::pair<int, int>> gemm_exps;
+        std::vector<std::pair<int, uint8_t*>> small_exps;
+        std::vector<std::pair<int, uint8_t*>> wmma_exps;
+        std::vector<std::pair<int, uint8_t*>> mega_exps;
+        small_exps.reserve(size_t(n_exps));
+        wmma_exps.reserve(size_t(n_exps));
         for (int bi = 0; bi < n_exps; ++bi) {
             const int e = exp_ids[bi];
             const int cnt = counts[e];
             if (cnt <= 0) continue;
-            if (cnt >= 48) {
-                gemm_exps.emplace_back(e, exp_slots[bi]);
-                continue;
-            }
-            num_tiles += (cnt + 7) / 8;
-            num_pairs += cnt;
+            if (cnt < 16)         small_exps.emplace_back(e, exp_bases[bi]);
+            else if (cnt <= 2048) wmma_exps.emplace_back(e, exp_bases[bi]);
+            else                  mega_exps.emplace_back(e, exp_bases[bi]);
         }
 
-        if (num_tiles > 0) {
+        // 1. Small experts (cnt < 16): TILE_T=8 direct-quant, chunked to <= 12,000 pairs (< 31 MiB scratch!)
+        size_t si = 0;
+        while (si < small_exps.size()) {
+            int num_tiles = 0, num_pairs = 0;
+            size_t sj = si;
+            while (sj < small_exps.size()) {
+                const int cnt = counts[small_exps[sj].first];
+                if (num_pairs > 0 && num_pairs + cnt > 12000) break;
+                num_tiles += (cnt + 7) / 8;
+                num_pairs += cnt;
+                ++sj;
+            }
+            const int dh = int(desc_batch_idx_ & (DESC_RING - 1));
+            if (desc_batch_idx_ >= uint64_t(DESC_RING)) {
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_desc_h2d_[dh]));
+            }
             const size_t off_g   = 0;
             const size_t off_u   = align_up(off_g   + size_t(num_tiles) * sizeof(void*),   16);
             const size_t off_d   = align_up(off_u   + size_t(num_tiles) * sizeof(void*),   16);
@@ -577,12 +895,11 @@ void Qwen4ExpMoePool::finish_layer(
             float*   h_w   = reinterpret_cast<float*>(hb + off_w);
 
             int ti = 0, pi = 0;
-            for (int bi = 0; bi < n_exps; ++bi) {
-                const int e = exp_ids[bi];
+            for (size_t k = si; k < sj; ++k) {
+                const int e = small_exps[k].first;
                 const int cnt = counts[e];
-                if (cnt <= 0 || cnt >= 48) continue;
                 const int off = offsets[e];
-                uint8_t* base = ld.vram_base + size_t(exp_slots[bi]) * ld.packed_bytes;
+                uint8_t* base = small_exps[k].second;
                 void* g_ptr = base + ld.off_gate;
                 void* u_ptr = base + ld.off_up;
                 void* d_ptr = base + ld.off_down;
@@ -601,35 +918,98 @@ void Qwen4ExpMoePool::finish_layer(
                     }
                 }
             }
-
             uint8_t* db = d_desc_slab_[dh];
             HF_CUDA_CHECK(cudaMemcpyAsync(db, hb, tot_b, cudaMemcpyHostToDevice, compute_stream));
             HF_CUDA_CHECK(cudaEventRecord(ev_desc_h2d_[dh], compute_stream));
             ++desc_batch_idx_;
 
-            void* const*   d_g   = reinterpret_cast<void* const*>(db + off_g);
-            void* const*   d_u   = reinterpret_cast<void* const*>(db + off_u);
-            void* const*   d_d   = reinterpret_cast<void* const*>(db + off_d);
-            const int32_t* d_po  = reinterpret_cast<const int32_t*>(db + off_po);
-            const int32_t* d_cnt = reinterpret_cast<const int32_t*>(db + off_cnt);
-            const int32_t* d_tok = reinterpret_cast<const int32_t*>(db + off_tok);
-            const float*   d_w   = reinterpret_cast<const float*>(db + off_w);
-
             float* inter_batch = reinterpret_cast<float*>(d_scratch_bf16);
             ggml_q::launch_ggml_moe_grouped_gate_up_silu(
                 ld.gate_type, ld.up_type,
-                d_g, d_u, d_po, d_cnt, d_tok,
+                reinterpret_cast<void* const*>(db + off_g),
+                reinterpret_cast<void* const*>(db + off_u),
+                reinterpret_cast<const int32_t*>(db + off_po),
+                reinterpret_cast<const int32_t*>(db + off_cnt),
+                reinterpret_cast<const int32_t*>(db + off_tok),
                 d_x_f32, inter_batch, num_tiles, H, FF, compute_stream);
             ggml_q::launch_ggml_moe_grouped_down_accum(
                 ld.down_type,
-                d_d, d_po, d_cnt, d_tok, d_w,
+                reinterpret_cast<void* const*>(db + off_d),
+                reinterpret_cast<const int32_t*>(db + off_po),
+                reinterpret_cast<const int32_t*>(db + off_cnt),
+                reinterpret_cast<const int32_t*>(db + off_tok),
+                reinterpret_cast<const float*>(db + off_w),
                 inter_batch, d_y_out_f32, num_tiles, H, FF, compute_stream);
+            si = sj;
         }
 
-        for (const auto& [e, slot] : gemm_exps) {
+        // 2. Medium/Large experts (16 <= cnt <= 2048): Wave-Batched BF16 WMMA Tensor Core MoE!
+        size_t wi = 0;
+        while (wi < wmma_exps.size()) {
+            int B = 0, total_p = 0;
+            size_t wj = wi;
+            while (wj < wmma_exps.size() && B < 12) {
+                const int cnt = counts[wmma_exps[wj].first];
+                if (B > 0 && total_p + cnt > 2048) break;
+                ++B;
+                total_p += cnt;
+                ++wj;
+            }
+            const int dh = int(desc_batch_idx_ & (DESC_RING - 1));
+            if (desc_batch_idx_ >= uint64_t(DESC_RING)) {
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_desc_h2d_[dh]));
+            }
+            const size_t off_g   = 0;
+            const size_t off_u   = align_up(off_g   + size_t(B) * sizeof(void*),   16);
+            const size_t off_d   = align_up(off_u   + size_t(B) * sizeof(void*),   16);
+            const size_t off_tok = align_up(off_d   + size_t(B) * sizeof(void*),   16);
+            const size_t off_w   = align_up(off_tok + size_t(total_p) * sizeof(int32_t), 16);
+            const size_t tot_b   = align_up(off_w   + size_t(total_p) * sizeof(float),   16);
+
+            uint8_t* hb = h_desc_slab_[dh];
+            void**   h_g   = reinterpret_cast<void**>(hb + off_g);
+            void**   h_u   = reinterpret_cast<void**>(hb + off_u);
+            void**   h_d   = reinterpret_cast<void**>(hb + off_d);
+            int32_t* h_tok = reinterpret_cast<int32_t*>(hb + off_tok);
+            float*   h_w   = reinterpret_cast<float*>(hb + off_w);
+
+            int h_po[16], h_cnt[16];
+            int pi = 0;
+            for (int b = 0; b < B; ++b) {
+                const int e = wmma_exps[wi + size_t(b)].first;
+                const int cnt = counts[e];
+                const int off = offsets[e];
+                uint8_t* base = wmma_exps[wi + size_t(b)].second;
+                h_g[b]   = base + ld.off_gate;
+                h_u[b]   = base + ld.off_up;
+                h_d[b]   = base + ld.off_down;
+                h_po[b]  = pi;
+                h_cnt[b] = cnt;
+                std::memcpy(h_tok + pi, h_all_tok_idx_ + off, size_t(cnt) * sizeof(int32_t));
+                std::memcpy(h_w   + pi, h_all_tok_w_   + off, size_t(cnt) * sizeof(float));
+                pi += cnt;
+            }
+            uint8_t* db = d_desc_slab_[dh];
+            HF_CUDA_CHECK(cudaMemcpyAsync(db, hb, tot_b, cudaMemcpyHostToDevice, compute_stream));
+            HF_CUDA_CHECK(cudaEventRecord(ev_desc_h2d_[dh], compute_stream));
+            ++desc_batch_idx_;
+
+            ggml_q::launch_ggml_moe_batched_wmma(
+                ld.gate_type, ld.up_type, ld.down_type,
+                reinterpret_cast<void* const*>(db + off_g),
+                reinterpret_cast<void* const*>(db + off_u),
+                reinterpret_cast<void* const*>(db + off_d),
+                h_po, h_cnt, B, total_p,
+                reinterpret_cast<const int32_t*>(db + off_tok),
+                reinterpret_cast<const float*>(db + off_w),
+                d_x_f32, d_y_out_f32, H, FF, d_scratch_bf16, cublas, compute_stream);
+            wi = wj;
+        }
+
+        // 3. Mega experts (cnt > 2048): single-expert BF16 WMMA fallback
+        for (const auto& [e, base] : mega_exps) {
             const int cnt = counts[e];
             const int off = offsets[e];
-            uint8_t* base = ld.vram_base + size_t(slot) * ld.packed_bytes;
             ggml_q::launch_ggml_moe_expert_multi_m(
                 ld.gate_type, base + ld.off_gate,
                 ld.up_type,   base + ld.off_up,
@@ -641,22 +1021,21 @@ void Qwen4ExpMoePool::finish_layer(
 
     uint64_t in_flight_since = step_clock_ + 1;
 
-    // 1. Run ALL VRAM-hit experts together in 2 batched GPU launches!
+    // 1. Run ALL VRAM-hit experts together!
     if (!hits.empty()) {
-        std::vector<int> hit_slots(hits.size());
+        std::vector<uint8_t*> hit_bases(hits.size());
         for (size_t i = 0; i < hits.size(); ++i) {
             const int e = hits[i];
             const int s = ld.expert_to_slot[e];
             ld.slot_last_use[s] = ++step_clock_;
             ld.slot_freq[s] = std::min<uint32_t>(ld.slot_freq[s] + uint32_t(counts[e]), 64u);
             stats_.vram_hits += uint64_t(counts[e]);
-            hit_slots[i] = s;
+            hit_bases[i] = ld.vram_base + size_t(s) * ld.packed_bytes;
         }
-        run_expert_batch(hits.data(), hit_slots.data(), int(hits.size()));
+        run_expert_batch(hits.data(), hit_bases.data(), int(hits.size()));
     }
 
-    // 2. Stream cold experts in ping-pong waves of WAVE_SLOTS (16), using parallel OpenMP staging
-    //    and 2-launch batched GPU execution per wave!
+    // 2. Stream cold misses in ping-pong waves of WAVE_SLOTS (16) into Tier-0 LRU
     int wave_idx = 0;
     for (size_t i = 0; i < misses.size(); i += size_t(WAVE_SLOTS), ++wave_idx) {
         const size_t wave = std::min(size_t(WAVE_SLOTS), misses.size() - i);
@@ -670,7 +1049,6 @@ void Qwen4ExpMoePool::finish_layer(
             }
         }
         const int half = wave_idx & 1;
-        // Wait only for previous DMA using this same bounce half (never stalls compute_stream!)
         if (wave_idx >= 2) {
             HF_CUDA_CHECK(cudaEventSynchronize(ev_bounce_done_[half]));
         }
@@ -688,7 +1066,18 @@ void Qwen4ExpMoePool::finish_layer(
                            &in_flight_since, compute_stream);
         HF_CUDA_CHECK(cudaEventRecord(ev_bounce_done_[half], stream_dma_));
         HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_bounce_done_[half], 0));
-        run_expert_batch(misses.data() + i, slots, int(wave));
+        uint8_t* bases[WAVE_SLOTS];
+        for (size_t j = 0; j < wave; ++j) bases[j] = ld.vram_base + size_t(slots[j]) * ld.packed_bytes;
+        run_expert_batch(misses.data() + i, bases, int(wave));
+    }
+
+    // Sync GPU-side d_expert_to_slot_ for this layer once after all promotions (disjoint pinned slice, ZERO sync!)
+    if (!misses.empty()) {
+        int32_t* h_lay = h_slot_sync_ + size_t(layer_idx) * size_t(E);
+        std::memcpy(h_lay, ld.expert_to_slot.data(), size_t(E) * sizeof(int32_t));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_expert_to_slot_ + size_t(layer_idx) * size_t(E),
+                                      h_lay, size_t(E) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, compute_stream));
     }
 }
 

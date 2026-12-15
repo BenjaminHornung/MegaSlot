@@ -17,7 +17,28 @@ Qwen4ExpEngine::~Qwen4ExpEngine() {
     release();
 }
 
+void Qwen4ExpEngine::destroy_m1_graphs() {
+    for (auto& ge : m1_graph_a_) {
+        if (ge) { (void)cudaGraphExecDestroy(ge); ge = nullptr; }
+    }
+    for (auto& ge : m1_graph_b_) {
+        if (ge) { (void)cudaGraphExecDestroy(ge); ge = nullptr; }
+    }
+    if (m1_head_graph_) { (void)cudaGraphExecDestroy(m1_head_graph_); m1_head_graph_ = nullptr; }
+}
+
+void Qwen4ExpEngine::set_moe_tail_skip(float thresh) {
+    moe_pool_.set_tail_skip_thresh(thresh);
+    // Re-capture Graph A on next M=1 step so resolve_m1_slots_kernel picks up the new threshold!
+    for (auto& ge : m1_graph_a_) {
+        if (ge) { (void)cudaGraphExecDestroy(ge); ge = nullptr; }
+    }
+}
+
 void Qwen4ExpEngine::release() {
+    destroy_m1_graphs();
+    m1_graph_a_.clear();
+    m1_graph_b_.clear();
     moe_pool_.release();
     if (cublas_) { (void)cublasDestroy(cublas_); cublas_ = nullptr; }
     if (stream_) { (void)cudaStreamDestroy(stream_); stream_ = nullptr; }
@@ -53,28 +74,61 @@ Qwen4ExpEngine::QuantWeight Qwen4ExpEngine::upload_tensor(const std::string& nam
     return qw;
 }
 
-Qwen4ExpEngine::QuantWeight Qwen4ExpEngine::upload_hc_tensor(const std::string& name, int rows, int cols, bool compress_q8) {
+Qwen4ExpEngine::QuantWeight Qwen4ExpEngine::upload_hc_tensor(const std::string& name, int rows, int cols, uint32_t target_type) {
     const auto& ti = gguf_.get_tensor(name);
-    if (!compress_q8 || ti.type != uint32_t(GgmlType::BF16) || ((cols & 31) != 0)) {
+    if ((target_type != uint32_t(GgmlType::Q8_0) && target_type != uint32_t(GgmlType::Q4_0)) ||
+        ti.type != uint32_t(GgmlType::BF16) || ((cols & 31) != 0)) {
         return upload_tensor(name, rows, cols);
     }
     const uint16_t* src_bf16 = static_cast<const uint16_t*>(gguf_.raw_ptr(name));
     const int ng = cols >> 5;
-    const size_t rb_q8 = size_t(ng) * 34ULL;
-    const size_t nbytes = size_t(rows) * rb_q8;
-    std::vector<uint8_t> h_q8(nbytes);
+    const bool is_q4 = (target_type == uint32_t(GgmlType::Q4_0));
+    const size_t blk_bytes = is_q4 ? 18ULL : 34ULL;
+    const size_t rb_q = size_t(ng) * blk_bytes;
+    const size_t nbytes = size_t(rows) * rb_q;
+    std::vector<uint8_t> h_q(nbytes);
 
-    struct Q8Ctx {
+    struct QuantCtx {
         const uint16_t* src;
         uint8_t* dst;
         int cols, ng;
         size_t rb;
-    } qctx{src_bf16, h_q8.data(), cols, ng, rb_q8};
+        bool is_q4;
+    } qctx{src_bf16, h_q.data(), cols, ng, rb_q, is_q4};
 
     auto quant_row = [](int r, void* vp) {
-        const auto& c = *static_cast<const Q8Ctx*>(vp);
+        const auto& c = *static_cast<const QuantCtx*>(vp);
         const uint16_t* srow = c.src + size_t(r) * size_t(c.cols);
         uint8_t* drow = c.dst + size_t(r) * c.rb;
+        if (c.is_q4) {
+            for (int g = 0; g < c.ng; ++g) {
+                float vals[32];
+                float amax = 0.0f;
+                float max_s = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    uint32_t u = uint32_t(srow[g * 32 + j]) << 16;
+                    float f;
+                    std::memcpy(&f, &u, 4);
+                    vals[j] = f;
+                    float af = (f < 0.0f) ? -f : f;
+                    if (af > amax) { amax = af; max_s = f; }
+                }
+                const float d = max_s / -8.0f;
+                const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+                __half dh = __float2half(d);
+                uint8_t* blk = drow + size_t(g) * 18ULL;
+                std::memcpy(blk, &dh, 2);
+                uint8_t* qs = blk + 2;
+                for (int j = 0; j < 16; ++j) {
+                    int q0 = int(vals[j] * id + 8.5f);
+                    int q1 = int(vals[j + 16] * id + 8.5f);
+                    q0 = (q0 < 0) ? 0 : (q0 > 15 ? 15 : q0);
+                    q1 = (q1 < 0) ? 0 : (q1 > 15 ? 15 : q1);
+                    qs[j] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                }
+            }
+            return;
+        }
         for (int g = 0; g < c.ng; ++g) {
             float vals[32];
             float amax = 0.0f;
@@ -103,10 +157,10 @@ Qwen4ExpEngine::QuantWeight Qwen4ExpEngine::upload_hc_tensor(const std::string& 
     parallel_for_host(rows, (rows >= 32) ? 12 : 1, quant_row, &qctx);
 
     void* dst = arena_.alloc(nbytes, name.c_str(), 256);
-    HF_CUDA_CHECK(cudaMemcpy(dst, h_q8.data(), nbytes, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(dst, h_q.data(), nbytes, cudaMemcpyHostToDevice));
     QuantWeight qw;
     qw.ptr  = dst;
-    qw.type = uint32_t(GgmlType::Q8_0);
+    qw.type = target_type;
     qw.rows = rows;
     qw.cols = cols;
     return qw;
@@ -144,7 +198,8 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     max_seq_len_ = std::min(opt.max_seq_len > 0 ? opt.max_seq_len : 65536, cfg_.context_length);
     max_seq_len_ = (max_seq_len_ + 31) & ~31;
     max_blocks_  = (max_seq_len_ + cfg_.idx_compress - 1) / cfg_.idx_compress;
-    max_chunk_   = std::clamp(opt.prefill_chunk > 0 ? opt.prefill_chunk : 1024, 32, 2048);
+    max_chunk_   = std::clamp(opt.prefill_chunk > 0 ? opt.prefill_chunk : 4096, 32, 4096);
+    dense_chunk_ = std::min(max_chunk_, 512);
 
     // 2. Allocate Static GPU Arena (leave ~640 MiB driver/desktop headroom when auto-sized)
     size_t free_b = 0, total_b = 0;
@@ -169,13 +224,20 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     const int M_HC = cfg_.hc_mult;
     const int FF = cfg_.shared_intermediate;
 
-    const bool compress_hc_q8 = (std::getenv("NEFON_QWEN4EXP_NO_HC_Q8") == nullptr);
+    std::string hc_mode = opt.hc_quant;
+    if (std::getenv("NEFON_QWEN4EXP_NO_HC_Q8") != nullptr) hc_mode = "bf16";
+    if (std::getenv("NEFON_QWEN4EXP_HC_Q4") != nullptr)    hc_mode = "q4";
+    uint32_t hc_target_type = uint32_t(GgmlType::Q8_0);
+    if (hc_mode == "bf16" || hc_mode == "none") hc_target_type = uint32_t(GgmlType::BF16);
+    else if (hc_mode == "q4" || hc_mode == "q4_0") hc_target_type = uint32_t(GgmlType::Q4_0);
+    const uint32_t router_target_type =
+        (hc_target_type == uint32_t(GgmlType::BF16)) ? uint32_t(GgmlType::BF16) : uint32_t(GgmlType::Q8_0);
 
     w_embd_   = upload_tensor("token_embd.weight", cfg_.vocab_size, H);
     w_output_ = upload_tensor("output.weight", cfg_.vocab_size, H);
     w_output_hc_.norm   = upload_f32_tensor("output_hc_norm.weight");
-    w_output_hc_.down   = upload_hc_tensor("output_hc_down.weight", R, F, compress_hc_q8);
-    w_output_hc_.up     = upload_hc_tensor("output_hc_up.weight", F, R, compress_hc_q8);
+    w_output_hc_.down   = upload_hc_tensor("output_hc_down.weight", R, F, hc_target_type);
+    w_output_hc_.up     = upload_hc_tensor("output_hc_up.weight", F, R, hc_target_type);
     w_output_hc_.inject = {};
 
     // PLE dense weights + NVMe mmap pointer to 51B N-gram table
@@ -228,14 +290,14 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
         lw.ordinal = cfg_.layer_ordinal[l];
 
         lw.hc_attn.norm   = upload_f32_tensor(pfx + "hc_attn_norm.weight");
-        lw.hc_attn.down   = upload_hc_tensor(pfx + "hc_attn_down.weight", R, F, compress_hc_q8);
-        lw.hc_attn.up     = upload_hc_tensor(pfx + "hc_attn_up.weight", F, R, compress_hc_q8);
-        lw.hc_attn.inject = upload_hc_tensor(pfx + "hc_attn_inject.weight", M_HC, F, compress_hc_q8);
+        lw.hc_attn.down   = upload_hc_tensor(pfx + "hc_attn_down.weight", R, F, hc_target_type);
+        lw.hc_attn.up     = upload_hc_tensor(pfx + "hc_attn_up.weight", F, R, hc_target_type);
+        lw.hc_attn.inject = upload_hc_tensor(pfx + "hc_attn_inject.weight", M_HC, F, hc_target_type);
 
         lw.hc_ffn.norm    = upload_f32_tensor(pfx + "hc_ffn_norm.weight");
-        lw.hc_ffn.down    = upload_hc_tensor(pfx + "hc_ffn_down.weight", R, F, compress_hc_q8);
-        lw.hc_ffn.up      = upload_hc_tensor(pfx + "hc_ffn_up.weight", F, R, compress_hc_q8);
-        lw.hc_ffn.inject  = upload_hc_tensor(pfx + "hc_ffn_inject.weight", M_HC, F, compress_hc_q8);
+        lw.hc_ffn.down    = upload_hc_tensor(pfx + "hc_ffn_down.weight", R, F, hc_target_type);
+        lw.hc_ffn.up      = upload_hc_tensor(pfx + "hc_ffn_up.weight", F, R, hc_target_type);
+        lw.hc_ffn.inject  = upload_hc_tensor(pfx + "hc_ffn_inject.weight", M_HC, F, hc_target_type);
 
         if (lw.is_qsa) {
             lw.qsa_q      = upload_tensor(pfx + "attn_q.weight", cfg_.qsa_q_out_dim(), H);
@@ -260,15 +322,16 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
             lw.gdn_norm    = upload_f32_tensor(pfx + "ssm_norm.weight");
         }
 
-        lw.router         = upload_tensor(pfx + "ffn_gate_inp.weight", cfg_.num_experts, H);
+        lw.router         = upload_hc_tensor(pfx + "ffn_gate_inp.weight", cfg_.num_experts, H, router_target_type);
         lw.shexp_gate_inp = upload_tensor(pfx + "ffn_gate_inp_shexp.weight", 1, H);
         lw.shexp_gate     = upload_tensor(pfx + "ffn_gate_shexp.weight", FF, H);
         lw.shexp_up       = upload_tensor(pfx + "ffn_up_shexp.weight", FF, H);
         lw.shexp_down     = upload_tensor(pfx + "ffn_down_shexp.weight", H, FF);
     }
     dense_vram_bytes_ = arena_.used() - used_before_dense;
-    std::printf("[Qwen4ExpEngine] Uploaded all dense weights to VRAM: %.2f GiB\n",
-                double(dense_vram_bytes_) / (1024.0 * 1024.0 * 1024.0));
+    std::printf("[Qwen4ExpEngine] Uploaded all dense weights to VRAM: %.2f GiB (HC=%s, Router=%s)\n",
+                double(dense_vram_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                ggml_type_name(hc_target_type), ggml_type_name(router_target_type));
 
     // 4. Allocate Recurrent States + QSA INT8 KV Cache in VRAM
     gdn_state_elems_ = size_t(cfg_.num_gdn_layers) * cfg_.gdn_num_v_heads * cfg_.gdn_head_dim * cfg_.gdn_head_dim;
@@ -297,42 +360,44 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     }
 
     // 5. Allocate Activation & GEMM Scratch Buffers
-    const int MC = max_chunk_;
-    d_tok_ids_      = arena_.alloc_typed<int32_t>(MC, "tok_ids");
-    d_streams_      = arena_.alloc_typed<float>(size_t(MC) * F, "streams");
-    d_normed_       = arena_.alloc_typed<float>(size_t(MC) * F, "normed");
-    d_hc_t_         = arena_.alloc_typed<float>(size_t(MC) * R, "hc_t");
-    d_hc_up_        = arena_.alloc_typed<float>(size_t(MC) * F, "hc_up");
-    d_post_a_       = arena_.alloc_typed<float>(size_t(MC) * M_HC, "post_a");
-    d_post_b_       = arena_.alloc_typed<float>(size_t(MC) * M_HC, "post_b");
-    d_mixed_        = arena_.alloc_typed<float>(size_t(MC) * H, "mixed");
-    d_sublayer_y_   = arena_.alloc_typed<float>(size_t(MC) * H, "sublayer_y");
-    d_buf_a_        = arena_.alloc_typed<float>(size_t(MC) * std::max(cfg_.qsa_q_out_dim(), F), "buf_a");
-    d_buf_b_        = arena_.alloc_typed<float>(size_t(MC) * std::max(cfg_.qsa_o_in_dim(), cfg_.gdn_v_dim()), "buf_b");
-    d_buf_c_        = arena_.alloc_typed<float>(size_t(MC) * cfg_.qsa_o_in_dim(), "buf_c");
-    d_buf_d_        = arena_.alloc_typed<float>(size_t(MC) * F, "buf_d");
-    d_kv_tmp_k_     = arena_.alloc_typed<float>(size_t(MC) * cfg_.qsa_kv_out_dim(), "kv_tmp_k");
-    d_kv_tmp_v_     = arena_.alloc_typed<float>(size_t(MC) * cfg_.qsa_kv_out_dim(), "kv_tmp_v");
-    d_gdn_alpha_    = arena_.alloc_typed<float>(size_t(MC) * cfg_.gdn_num_v_heads, "gdn_alpha");
-    d_gdn_beta_     = arena_.alloc_typed<float>(size_t(MC) * cfg_.gdn_num_v_heads, "gdn_beta");
-    d_gdn_g_        = arena_.alloc_typed<float>(size_t(MC) * cfg_.gdn_num_v_heads, "gdn_g");
-    d_idx_q_        = arena_.alloc_typed<float>(size_t(MC) * cfg_.idx_q_heads * cfg_.idx_head_dim, "idx_q");
-    d_idx_k_        = arena_.alloc_typed<float>(size_t(MC) * cfg_.idx_head_dim, "idx_k");
-    d_idx_scores_   = arena_.alloc_typed<float>(size_t(MC) * max_blocks_, "idx_scores");
-    d_idx_topk_     = arena_.alloc_typed<int32_t>(size_t(MC) * cfg_.idx_topk_blocks(), "idx_topk");
-    d_idx_counts_   = arena_.alloc_typed<int32_t>(MC, "idx_counts");
-    d_router_logits_= arena_.alloc_typed<float>(size_t(MC) * cfg_.num_experts, "router_logits");
-    d_topk_ids_     = arena_.alloc_typed<int32_t>(size_t(MC) * cfg_.top_k, "topk_ids");
-    d_topk_weights_ = arena_.alloc_typed<float>(size_t(MC) * cfg_.top_k, "topk_weights");
-    d_shexp_logit_  = arena_.alloc_typed<float>(MC, "shexp_logit");
-    d_shexp_gate_   = arena_.alloc_typed<float>(size_t(MC) * FF, "shexp_gate");
-    d_shexp_up_     = arena_.alloc_typed<float>(size_t(MC) * FF, "shexp_up");
-    d_shexp_out_    = arena_.alloc_typed<float>(size_t(MC) * H, "shexp_out");
+    //    Super-chunk buffers (MS <= 4096) span full MoE batch; dense scratch (MD <= 512) is micro-batched!
+    const int MS = max_chunk_;
+    const int MD = dense_chunk_;
+    d_tok_ids_      = arena_.alloc_typed<int32_t>(MS, "tok_ids");
+    d_streams_      = arena_.alloc_typed<float>(size_t(MS) * F, "streams");
+    d_normed_       = arena_.alloc_typed<float>(size_t(MD) * F, "normed");
+    d_hc_t_         = arena_.alloc_typed<float>(size_t(MD) * R, "hc_t");
+    d_hc_up_        = arena_.alloc_typed<float>(size_t(MD) * F, "hc_up");
+    d_post_a_       = arena_.alloc_typed<float>(size_t(MS) * M_HC, "post_a");
+    d_post_b_       = arena_.alloc_typed<float>(size_t(MS) * M_HC, "post_b");
+    d_mixed_        = arena_.alloc_typed<float>(size_t(MS) * H, "mixed");
+    d_sublayer_y_   = arena_.alloc_typed<float>(size_t(MS) * H, "sublayer_y");
+    d_buf_a_        = arena_.alloc_typed<float>(size_t(MD) * std::max(cfg_.qsa_q_out_dim(), F), "buf_a");
+    d_buf_b_        = arena_.alloc_typed<float>(size_t(MD) * std::max(cfg_.qsa_o_in_dim(), cfg_.gdn_v_dim()), "buf_b");
+    d_buf_c_        = arena_.alloc_typed<float>(size_t(MD) * cfg_.qsa_o_in_dim(), "buf_c");
+    d_buf_d_        = arena_.alloc_typed<float>(size_t(MD) * F, "buf_d");
+    d_kv_tmp_k_     = arena_.alloc_typed<float>(size_t(MD) * cfg_.qsa_kv_out_dim(), "kv_tmp_k");
+    d_kv_tmp_v_     = arena_.alloc_typed<float>(size_t(MD) * cfg_.qsa_kv_out_dim(), "kv_tmp_v");
+    d_gdn_alpha_    = arena_.alloc_typed<float>(size_t(MD) * cfg_.gdn_num_v_heads, "gdn_alpha");
+    d_gdn_beta_     = arena_.alloc_typed<float>(size_t(MD) * cfg_.gdn_num_v_heads, "gdn_beta");
+    d_gdn_g_        = arena_.alloc_typed<float>(size_t(MD) * cfg_.gdn_num_v_heads, "gdn_g");
+    d_idx_q_        = arena_.alloc_typed<float>(size_t(MD) * cfg_.idx_q_heads * cfg_.idx_head_dim, "idx_q");
+    d_idx_k_        = arena_.alloc_typed<float>(size_t(MD) * cfg_.idx_head_dim, "idx_k");
+    d_idx_scores_   = arena_.alloc_typed<float>(size_t(MD) * max_blocks_, "idx_scores");
+    d_idx_topk_     = arena_.alloc_typed<int32_t>(size_t(MD) * cfg_.idx_topk_blocks(), "idx_topk");
+    d_idx_counts_   = arena_.alloc_typed<int32_t>(MD, "idx_counts");
+    d_router_logits_= arena_.alloc_typed<float>(size_t(MD) * cfg_.num_experts, "router_logits");
+    d_topk_ids_     = arena_.alloc_typed<int32_t>(size_t(MS) * cfg_.top_k, "topk_ids");
+    d_topk_weights_ = arena_.alloc_typed<float>(size_t(MS) * cfg_.top_k, "topk_weights");
+    d_shexp_logit_  = arena_.alloc_typed<float>(MD, "shexp_logit");
+    d_shexp_gate_   = arena_.alloc_typed<float>(size_t(MD) * FF, "shexp_gate");
+    d_shexp_up_     = arena_.alloc_typed<float>(size_t(MD) * FF, "shexp_up");
+    d_shexp_out_    = arena_.alloc_typed<float>(size_t(MD) * H, "shexp_out");
     d_logits_       = arena_.alloc_typed<float>(size_t(MAX_SPEC_M) * cfg_.vocab_size, "logits");
     d_argmax_       = arena_.alloc_typed<int32_t>(MAX_SPEC_M, "argmax");
 
-    const size_t x_bf_n = size_t(MC) * std::max(cfg_.qsa_q_out_dim(), F);
-    w_bf16_elems_       = 32ULL << 20; // 32M BF16 = 64 MiB (covers any full projection tile + MoE multi-M)
+    const size_t x_bf_n = size_t(MD) * std::max(cfg_.qsa_q_out_dim(), F);
+    w_bf16_elems_       = 32ULL << 20; // 32M BF16 = 64 MiB (covers any full projection tile + Wave-Batched WMMA MoE)
     d_x_bf16_           = arena_.alloc_typed<__nv_bfloat16>(x_bf_n, "x_bf16");
     d_w_bf16_           = arena_.alloc_typed<__nv_bfloat16>(w_bf16_elems_, "w_bf16");
     d_y_bf16_           = arena_.alloc_typed<__nv_bfloat16>(x_bf_n, "y_bf16");
@@ -344,7 +409,27 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     void* moe_vram_base = arena_.alloc(moe_vram_rem, "moe_tier0_vram_cache", 256);
     moe_pool_.init(gguf_, cfg_, moe_vram_base, moe_vram_rem, opt.moe_ram_gib << 30);
 
-    h_ple_emb_.resize(size_t(MC) * size_t(H));
+    float tail_skip = opt.moe_tail_skip;
+    if (const char* env_ts = std::getenv("NEFON_QWEN4EXP_TAIL_SKIP")) {
+        tail_skip = std::strtof(env_ts, nullptr);
+    }
+    if (tail_skip > 0.0f) {
+        moe_pool_.set_tail_skip_thresh(tail_skip);
+        std::printf("[Qwen4ExpEngine] VRAM-aware cold tail-skip enabled: thresh=%.4f\n", tail_skip);
+    }
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // On ROCm, 97 tiny hipGraphLaunch calls per token add ~0.67 ms vs eager GPU-side slot resolution;
+    // keep opt-in via NEFON_QWEN4EXP_HIP_GRAPH=1 while keeping default-on on NVIDIA CUDA!
+    use_m1_graphs_ = (std::getenv("NEFON_QWEN4EXP_HIP_GRAPH") != nullptr);
+#else
+    use_m1_graphs_ = (std::getenv("NEFON_QWEN4EXP_NO_HIP_GRAPH") == nullptr);
+#endif
+    m1_graph_a_.assign(size_t(cfg_.num_layers), nullptr);
+    m1_graph_b_.assign(size_t(cfg_.num_layers), nullptr);
+    m1_head_graph_ = nullptr;
+
+    h_ple_emb_.resize(size_t(MS) * size_t(H));
     reset();
     initialized_ = true;
 }
@@ -373,62 +458,91 @@ void Qwen4ExpEngine::reset() {
 
 void Qwen4ExpEngine::run_hc_mix(
     const HcWeights& hc, const float* y_prev, const float* post_prev,
-    float* mixed_out, float* post_out, int M)
+    float* mixed_out, float* post_out, int M, int tok_offset)
 {
     const int H = cfg_.hidden_size;
     const int F = cfg_.hc_flat_dim();
     const int R = cfg_.hc_rank;
     const int mult = cfg_.hc_mult;
 
-    launch_hc_apply_and_rmsnorm(d_streams_, y_prev, post_prev, hc.norm, d_normed_,
-                                M, H, mult, cfg_.rms_norm_eps, stream_);
-
     const bool is_q8_hc = (hc.down.type == uint32_t(GgmlType::Q8_0)) &&
                           (hc.up.type   == uint32_t(GgmlType::Q8_0)) &&
                           (!hc.inject.ptr || hc.inject.type == uint32_t(GgmlType::Q8_0)) &&
                           ((F & 31) == 0) && ((R & 31) == 0) && (R <= 1024);
-    if (is_q8_hc && M == 1) {
-        launch_hc_down_inject_q8_m1(
-            hc.down.ptr, (hc.inject.ptr && post_out) ? hc.inject.ptr : nullptr,
-            d_normed_, d_hc_t_, post_out, R, F, mult, stream_);
-        launch_hc_up_mix_q8_m1(
-            hc.up.ptr, d_hc_t_, d_normed_, mixed_out, H, R, mult, stream_);
-        return;
-    }
-    if (is_q8_hc && M >= 2 && M <= 8) {
-        launch_hc_down_inject_q8_small_m(
-            hc.down.ptr, (hc.inject.ptr && post_out) ? hc.inject.ptr : nullptr,
-            d_normed_, d_hc_t_, post_out, M, R, F, mult, stream_);
-        launch_hc_up_mix_q8_small_m(
-            hc.up.ptr, d_hc_t_, d_normed_, mixed_out, M, H, R, mult, stream_);
-        return;
-    }
+    const bool is_q4_hc = (hc.down.type == uint32_t(GgmlType::Q4_0)) &&
+                          (hc.up.type   == uint32_t(GgmlType::Q4_0)) &&
+                          (!hc.inject.ptr || hc.inject.type == uint32_t(GgmlType::Q4_0)) &&
+                          ((F & 31) == 0) && ((R & 31) == 0) && (R <= 1024);
+    const bool is_bf16_hc = (hc.down.type == uint32_t(GgmlType::BF16)) &&
+                            (hc.up.type   == uint32_t(GgmlType::BF16)) &&
+                            (!hc.inject.ptr || hc.inject.type == uint32_t(GgmlType::BF16)) &&
+                            ((F & 7) == 0) && ((R & 7) == 0) && (R <= 1024);
 
-    const bool can_fuse_m1 = (M == 1) &&
-                             (hc.down.type == uint32_t(GgmlType::BF16)) &&
-                             (hc.up.type   == uint32_t(GgmlType::BF16)) &&
-                             (!hc.inject.ptr || hc.inject.type == uint32_t(GgmlType::BF16)) &&
-                             ((F & 7) == 0) && ((R & 7) == 0) && (R <= 1024);
-    if (can_fuse_m1) {
-        launch_hc_down_inject_bf16_m1(
-            hc.down.ptr, (hc.inject.ptr && post_out) ? hc.inject.ptr : nullptr,
-            d_normed_, d_hc_t_, post_out, R, F, mult, stream_);
-        launch_hc_up_mix_bf16_m1(
-            hc.up.ptr, d_hc_t_, d_normed_, mixed_out, H, R, mult, stream_);
-        return;
-    }
+    for (int off = 0; off < M; off += dense_chunk_) {
+        const int m = std::min(dense_chunk_, M - off);
+        const int t = tok_offset + off;
+        float* st_s = d_streams_ + size_t(t) * size_t(F);
+        const float* yp_s = y_prev ? (y_prev + size_t(t) * size_t(H)) : nullptr;
+        const float* pp_s = post_prev ? (post_prev + size_t(t) * size_t(mult)) : nullptr;
+        float* mx_s = mixed_out + size_t(off) * size_t(H);
+        float* po_s = post_out ? (post_out + size_t(off) * size_t(mult)) : nullptr;
 
-    ggml_q::launch_ggml_linear(hc.down.type, hc.down.ptr, d_normed_, d_hc_t_,
-                               M, R, F, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-    if (hc.inject.ptr && post_out) {
-        ggml_q::launch_ggml_linear(hc.inject.type, hc.inject.ptr, d_normed_, post_out,
-                                   M, mult, F, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-    }
-    launch_hc_down_inject_act(d_hc_t_, (hc.inject.ptr ? post_out : nullptr), M, R, mult, stream_);
+        launch_hc_apply_and_rmsnorm(st_s, yp_s, pp_s, hc.norm, d_normed_,
+                                    m, H, mult, cfg_.rms_norm_eps, stream_);
 
-    ggml_q::launch_ggml_linear(hc.up.type, hc.up.ptr, d_hc_t_, d_hc_up_,
-                               M, F, R, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-    launch_hc_up_mix(d_hc_up_, d_normed_, mixed_out, M, H, mult, stream_);
+        if (is_q8_hc && m == 1) {
+            launch_hc_down_inject_q8_m1(
+                hc.down.ptr, (hc.inject.ptr && po_s) ? hc.inject.ptr : nullptr,
+                d_normed_, d_hc_t_, po_s, R, F, mult, stream_);
+            launch_hc_up_mix_q8_m1(
+                hc.up.ptr, d_hc_t_, d_normed_, mx_s, H, R, mult, stream_);
+            continue;
+        }
+        if (is_q8_hc && m >= 2 && m <= 8) {
+            launch_hc_down_inject_q8_small_m(
+                hc.down.ptr, (hc.inject.ptr && po_s) ? hc.inject.ptr : nullptr,
+                d_normed_, d_hc_t_, po_s, m, R, F, mult, stream_);
+            launch_hc_up_mix_q8_small_m(
+                hc.up.ptr, d_hc_t_, d_normed_, mx_s, m, H, R, mult, stream_);
+            continue;
+        }
+        if (is_q4_hc && m == 1) {
+            launch_hc_down_inject_q4_m1(
+                hc.down.ptr, (hc.inject.ptr && po_s) ? hc.inject.ptr : nullptr,
+                d_normed_, d_hc_t_, po_s, R, F, mult, stream_);
+            launch_hc_up_mix_q4_m1(
+                hc.up.ptr, d_hc_t_, d_normed_, mx_s, H, R, mult, stream_);
+            continue;
+        }
+        if (is_q4_hc && m >= 2 && m <= 8) {
+            launch_hc_down_inject_q4_small_m(
+                hc.down.ptr, (hc.inject.ptr && po_s) ? hc.inject.ptr : nullptr,
+                d_normed_, d_hc_t_, po_s, m, R, F, mult, stream_);
+            launch_hc_up_mix_q4_small_m(
+                hc.up.ptr, d_hc_t_, d_normed_, mx_s, m, H, R, mult, stream_);
+            continue;
+        }
+        if (is_bf16_hc && m == 1) {
+            launch_hc_down_inject_bf16_m1(
+                hc.down.ptr, (hc.inject.ptr && po_s) ? hc.inject.ptr : nullptr,
+                d_normed_, d_hc_t_, po_s, R, F, mult, stream_);
+            launch_hc_up_mix_bf16_m1(
+                hc.up.ptr, d_hc_t_, d_normed_, mx_s, H, R, mult, stream_);
+            continue;
+        }
+
+        ggml_q::launch_ggml_linear(hc.down.type, hc.down.ptr, d_normed_, d_hc_t_,
+                                   m, R, F, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        if (hc.inject.ptr && po_s) {
+            ggml_q::launch_ggml_linear(hc.inject.type, hc.inject.ptr, d_normed_, po_s,
+                                       m, mult, F, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        }
+        launch_hc_down_inject_act(d_hc_t_, (hc.inject.ptr ? po_s : nullptr), m, R, mult, stream_);
+
+        ggml_q::launch_ggml_linear(hc.up.type, hc.up.ptr, d_hc_t_, d_hc_up_,
+                                   m, F, R, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        launch_hc_up_mix(d_hc_up_, d_normed_, mx_s, m, H, mult, stream_);
+    }
 }
 
 void Qwen4ExpEngine::run_ple_layer(const int64_t* /*new_tokens*/, int past_len, int M, bool save_spec_hist) {
@@ -489,21 +603,24 @@ void Qwen4ExpEngine::run_ple_layer(const int64_t* /*new_tokens*/, int past_len, 
     HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, h_ple_emb_.data(), size_t(M) * size_t(H) * sizeof(float),
                                   cudaMemcpyHostToDevice, stream_));
 
-    // 3. Project key [M, 10240] -> d_buf_a_, value [M, 2560] -> d_sublayer_y_
-    ggml_q::launch_ggml_linear(w_ple_key_.type, w_ple_key_.ptr, d_mixed_, d_buf_a_,
-                               M, F, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-    ggml_q::launch_ggml_linear(w_ple_val_.type, w_ple_val_.ptr, d_mixed_, d_sublayer_y_,
-                               M, H, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-
-    // 4. Grouped RMSNorm + dot gate -> d_post_b_ [M, 4] (free since pend_y was already applied!)
-    launch_ple_norm_dot_gate(d_buf_a_, d_streams_, w_ple_norm_k_, w_ple_norm_q_,
-                             d_post_b_, M, H, cfg_.hc_mult, cfg_.rms_norm_eps, stream_);
-    launch_ple_gate_and_conv_norm(d_post_b_, d_sublayer_y_, w_ple_norm_c_,
-                                  d_buf_d_, d_normed_, M, H, cfg_.hc_mult, cfg_.rms_norm_eps, stream_);
-    launch_ple_dilated_conv_add(d_normed_, d_buf_d_, w_ple_conv1d_, d_ple_conv_state_,
-                                d_streams_, M, F, cfg_.ple_conv_dilation(), stream_,
-                                (save_spec_hist && d_ple_conv_hist_) ? d_ple_conv_hist_ : nullptr,
-                                ple_conv_elems_);
+    // 3-4. Micro-batched PLE projection + dilated conv in dense_chunk_ (512) slices
+    for (int off = 0; off < M; off += dense_chunk_) {
+        const int m = std::min(dense_chunk_, M - off);
+        const float* x_s = d_mixed_ + size_t(off) * size_t(H);
+        float* st_s = d_streams_ + size_t(off) * size_t(F);
+        ggml_q::launch_ggml_linear(w_ple_key_.type, w_ple_key_.ptr, x_s, d_buf_a_,
+                                   m, F, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        ggml_q::launch_ggml_linear(w_ple_val_.type, w_ple_val_.ptr, x_s, d_sublayer_y_,
+                                   m, H, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        launch_ple_norm_dot_gate(d_buf_a_, st_s, w_ple_norm_k_, w_ple_norm_q_,
+                                 d_post_b_, m, H, cfg_.hc_mult, cfg_.rms_norm_eps, stream_);
+        launch_ple_gate_and_conv_norm(d_post_b_, d_sublayer_y_, w_ple_norm_c_,
+                                      d_buf_d_, d_normed_, m, H, cfg_.hc_mult, cfg_.rms_norm_eps, stream_);
+        launch_ple_dilated_conv_add(d_normed_, d_buf_d_, w_ple_conv1d_, d_ple_conv_state_,
+                                    st_s, m, F, cfg_.ple_conv_dilation(), stream_,
+                                    (save_spec_hist && d_ple_conv_hist_ && off == 0) ? d_ple_conv_hist_ : nullptr,
+                                    ple_conv_elems_);
+    }
 }
 
 void Qwen4ExpEngine::forward_chunk(
@@ -522,6 +639,7 @@ void Qwen4ExpEngine::forward_chunk(
     const int FF = cfg_.shared_intermediate;
 
     const bool prof = (std::getenv("NEFON_PROFILE_QWEN4EXP") != nullptr) && (M <= MAX_SPEC_M);
+    const bool use_graphs = (M == 1) && use_m1_graphs_ && !prof;
     double t_hc = 0, t_gdn = 0, t_qsa = 0, t_router_sh = 0, t_moe = 0, t_head = 0;
     auto now_ms = [&]() -> double {
         if (!prof) return 0.0;
@@ -550,16 +668,269 @@ void Qwen4ExpEngine::forward_chunk(
         // PLE runs right before layer ple_layer_idx (after layer 0's FFN apply into streams!)
         if (l == cfg_.ple_layer_idx) {
             if (pend_y != nullptr) {
-                // Apply layer 0's pending FFN residual into streams first
-                launch_hc_apply_and_rmsnorm(d_streams_, pend_y, pend_post, lw.hc_attn.norm, d_normed_,
-                                            M, H, cfg_.hc_mult, cfg_.rms_norm_eps, stream_);
+                // Apply layer 0's pending FFN residual into streams first (micro-batched at dense_chunk_)
+                const int F = cfg_.hc_flat_dim();
+                for (int off = 0; off < M; off += dense_chunk_) {
+                    const int m = std::min(dense_chunk_, M - off);
+                    launch_hc_apply_and_rmsnorm(
+                        d_streams_ + size_t(off) * size_t(F),
+                        pend_y + size_t(off) * size_t(H),
+                        pend_post + size_t(off) * size_t(cfg_.hc_mult),
+                        lw.hc_attn.norm, d_normed_,
+                        m, H, cfg_.hc_mult, cfg_.rms_norm_eps, stream_);
+                }
                 pend_y = nullptr;
                 pend_post = nullptr;
             }
             run_ple_layer(h_tokens, past_len, M, save_spec_hist);
         }
 
-        // --- Attention / GDN Sublayer ---
+        // --- Attention / GDN Sublayer + MoE FFN Sublayer ---
+        // Fast M=1 path: GPU-side slot resolution + zero-CPU-wait VRAM-hit execution + static HIP Graphs!
+        if (M == 1) {
+            auto emit_router_and_resolve = [&]() {
+                if (lw.router.type == uint32_t(GgmlType::Q8_0) &&
+                    lw.shexp_gate_inp.type == uint32_t(GgmlType::BF16) && ((H & 31) == 0)) {
+                    launch_router_and_shexp_gate_q8_m1(
+                        lw.router.ptr, lw.shexp_gate_inp.ptr, d_mixed_,
+                        d_router_logits_, d_shexp_logit_, cfg_.num_experts, H, stream_);
+                } else if (lw.router.type == uint32_t(GgmlType::BF16) &&
+                           lw.shexp_gate_inp.type == uint32_t(GgmlType::BF16) && ((H & 7) == 0)) {
+                    launch_router_and_shexp_gate_bf16_m1(
+                        lw.router.ptr, lw.shexp_gate_inp.ptr, d_mixed_,
+                        d_router_logits_, d_shexp_logit_, cfg_.num_experts, H, stream_);
+                } else {
+                    ggml_q::launch_ggml_linear(lw.router.type, lw.router.ptr, d_mixed_, d_router_logits_,
+                                               1, cfg_.num_experts, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    ggml_q::launch_ggml_linear(lw.shexp_gate_inp.type, lw.shexp_gate_inp.ptr, d_mixed_, d_shexp_logit_,
+                                               1, 1, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                }
+                launch_moe_router_softmax_topk(d_router_logits_, d_topk_ids_, d_topk_weights_,
+                                               1, cfg_.num_experts, cfg_.top_k, stream_);
+                moe_pool_.resolve_m1_slots_gpu(l, d_topk_ids_, d_topk_weights_, stream_);
+            };
+
+            auto emit_gdn_full_a = [&]() {
+                const int go = lw.ordinal;
+                const int C = cfg_.gdn_qkv_dim();
+                const int VH = cfg_.gdn_num_v_heads;
+                const int KH = cfg_.gdn_num_k_heads;
+                const int GD = cfg_.gdn_head_dim;
+                float* conv_st = d_gdn_conv_state_ + size_t(go) * size_t(C) * size_t(cfg_.gdn_conv_state_len());
+                float* ssm_st  = d_gdn_state_      + size_t(go) * size_t(VH) * size_t(GD) * size_t(GD);
+
+                run_hc_mix(lw.hc_attn, pend_y, pend_post, d_mixed_, cur_post, 1);
+                ggml_q::launch_ggml_linear(lw.gdn_qkv.type, lw.gdn_qkv.ptr, d_mixed_, d_buf_a_,
+                                           1, C, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.gdn_gate.type, lw.gdn_gate.ptr, d_mixed_, d_buf_b_,
+                                           1, cfg_.gdn_v_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_gdn_conv1d_silu(d_buf_a_, lw.gdn_conv1d, conv_st, 1, C, stream_);
+                if (lw.gdn_alpha.type == uint32_t(GgmlType::BF16) &&
+                    lw.gdn_beta.type == uint32_t(GgmlType::BF16) && ((H & 7) == 0)) {
+                    launch_gdn_alpha_beta_gates_bf16_m1(
+                        lw.gdn_alpha.ptr, lw.gdn_beta.ptr, d_mixed_, lw.gdn_a, lw.gdn_dt_bias,
+                        d_gdn_g_, d_gdn_beta_, VH, H, stream_);
+                } else {
+                    ggml_q::launch_ggml_linear(lw.gdn_alpha.type, lw.gdn_alpha.ptr, d_mixed_, d_gdn_alpha_,
+                                               1, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    ggml_q::launch_ggml_linear(lw.gdn_beta.type, lw.gdn_beta.ptr, d_mixed_, d_gdn_beta_,
+                                               1, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    launch_gdn_compute_gates(d_gdn_alpha_, d_gdn_beta_, lw.gdn_a, lw.gdn_dt_bias,
+                                             d_gdn_g_, d_gdn_beta_, 1, VH, stream_);
+                }
+                launch_gdn_recurrence(d_buf_a_, d_gdn_g_, d_gdn_beta_, ssm_st, d_buf_c_, 1, KH, VH, GD, stream_);
+                launch_gdn_norm_and_gate(d_buf_c_, d_buf_b_, lw.gdn_norm, 1, VH, GD, cfg_.rms_norm_eps, stream_);
+                ggml_q::launch_ggml_linear(lw.gdn_out.type, lw.gdn_out.ptr, d_buf_c_, d_sublayer_y_,
+                                           1, H, cfg_.gdn_v_dim(),
+                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                run_hc_mix(lw.hc_ffn, d_sublayer_y_, cur_post, d_mixed_, alt_post, 1);
+                emit_router_and_resolve();
+            };
+
+            auto emit_graph_b = [&]() {
+                ggml_q::launch_ggml_gate_up_silu_single_m1(
+                    lw.shexp_gate.type, lw.shexp_gate.ptr,
+                    lw.shexp_up.type,   lw.shexp_up.ptr,
+                    d_mixed_, d_shexp_gate_, H, FF, stream_);
+                ggml_q::launch_ggml_shexp_down_gated_m1(
+                    lw.shexp_down.type, lw.shexp_down.ptr,
+                    d_shexp_gate_, d_shexp_logit_, d_sublayer_y_, H, FF, /*add_to_y=*/false, stream_);
+                moe_pool_.launch_m1_hits_gpu(l, d_mixed_, d_sublayer_y_, stream_);
+            };
+
+            if (!lw.is_qsa && use_graphs) {
+                // Capture Graph A (14 kernels -> 1 cudaGraphLaunch!) once per GDN layer
+                if (!m1_graph_a_[l]) {
+                    cudaGraph_t g = nullptr;
+                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                    emit_gdn_full_a();
+                    HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                    HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_a_[l], g, nullptr, nullptr, 0));
+                    HF_CUDA_CHECK(cudaGraphDestroy(g));
+                }
+                HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[l], stream_));
+                moe_pool_.begin_route_m1_async(stream_);
+                if (!m1_graph_b_[l]) {
+                    cudaGraph_t g = nullptr;
+                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                    emit_graph_b();
+                    HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                    HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[l], g, nullptr, nullptr, 0));
+                    HF_CUDA_CHECK(cudaGraphDestroy(g));
+                }
+                HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_b_[l], stream_));
+                moe_pool_.finish_m1_layer(l, d_mixed_, d_sublayer_y_, stream_);
+                pend_y = d_sublayer_y_;
+                pend_post = alt_post; // after 2 swaps, cur_post stays d_post_a_, alt_post stays d_post_b_!
+                continue;
+            }
+
+            // Eager M=1 (QSA layers, or when NEFON_PROFILE_QWEN4EXP / NO_HIP_GRAPH is set)
+            tp = now_ms();
+            run_hc_mix(lw.hc_attn, pend_y, pend_post, d_mixed_, cur_post, 1);
+            t_hc += now_ms() - tp;
+            tp = now_ms();
+
+            if (lw.is_qsa) {
+                const int qo = lw.ordinal;
+                const int H_Q  = cfg_.qsa_num_q_heads;
+                const int H_KV = cfg_.qsa_num_kv_heads;
+                const int D    = cfg_.qsa_head_dim;
+                const size_t kv_layer_stride = size_t(max_seq_len_) * H_KV * D;
+                const size_t sc_layer_stride = size_t(max_seq_len_) * H_KV * (D / 32);
+                int8_t* k_lay  = d_k_cache_  + size_t(qo) * kv_layer_stride;
+                int8_t* v_lay  = d_v_cache_  + size_t(qo) * kv_layer_stride;
+                __half* ks_lay = d_k_scales_ + size_t(qo) * sc_layer_stride;
+                __half* vs_lay = d_v_scales_ + size_t(qo) * sc_layer_stride;
+                __half* ip_lay = d_idx_pool_ + size_t(qo) * size_t(max_blocks_) * cfg_.idx_head_dim;
+                __half* ir_lay = d_idx_raw_  + size_t(qo) * 4 * cfg_.idx_head_dim;
+
+                ggml_q::launch_ggml_linear(lw.qsa_q.type, lw.qsa_q.ptr, d_mixed_, d_buf_a_,
+                                           1, cfg_.qsa_q_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.qsa_k.type, lw.qsa_k.ptr, d_mixed_, d_kv_tmp_k_,
+                                           1, cfg_.qsa_kv_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.qsa_v.type, lw.qsa_v.ptr, d_mixed_, d_kv_tmp_v_,
+                                           1, cfg_.qsa_kv_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_qsa_q_norm_rope(d_buf_a_, lw.qsa_q_norm, d_buf_b_, d_buf_c_,
+                                       past_len, 1, H_Q, D, cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+                launch_qsa_kv_norm_rope_quant_store(d_kv_tmp_k_, d_kv_tmp_v_, lw.qsa_k_norm,
+                                                    k_lay, v_lay, ks_lay, vs_lay,
+                                                    past_len, 1, max_seq_len_, H_KV, D,
+                                                    cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+                ggml_q::launch_ggml_linear(lw.idx_k_proj.type, lw.idx_k_proj.ptr, d_mixed_, d_idx_k_,
+                                           1, cfg_.idx_head_dim, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_qsa_idx_update_pool(d_idx_k_, lw.idx_k_norm, ir_lay, ip_lay,
+                                           past_len, 1, max_blocks_, cfg_.idx_head_dim,
+                                           cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+                const bool need_sparse = (past_len + 1 > cfg_.qsa_sparse_threshold());
+                if (need_sparse) {
+                    ggml_q::launch_ggml_linear(lw.idx_q_proj.type, lw.idx_q_proj.ptr, d_mixed_, d_idx_q_,
+                                               1, cfg_.idx_q_heads * cfg_.idx_head_dim, H,
+                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    launch_qsa_idx_q_norm_rope(d_idx_q_, lw.idx_q_norm, d_idx_q_,
+                                               past_len, 1, cfg_.idx_q_heads, cfg_.idx_head_dim,
+                                               cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+                    launch_qsa_idx_score_and_select(d_idx_q_, ip_lay, d_idx_scores_, d_idx_topk_, d_idx_counts_,
+                                                    past_len, 1, max_blocks_, cfg_.idx_topk_blocks(), stream_);
+                }
+                launch_qsa_attention_int8(d_buf_b_, d_buf_c_, k_lay, v_lay, ks_lay, vs_lay,
+                                          need_sparse ? d_idx_topk_ : nullptr,
+                                          need_sparse ? d_idx_counts_ : nullptr,
+                                          d_buf_a_, past_len, 1, H_Q, H_KV, D,
+                                          cfg_.idx_topk_blocks(), cfg_.idx_compress, stream_);
+                ggml_q::launch_ggml_linear(lw.qsa_out.type, lw.qsa_out.ptr, d_buf_a_, d_sublayer_y_,
+                                           1, H, cfg_.qsa_o_in_dim(),
+                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                t_qsa += now_ms() - tp;
+            } else {
+                const int go = lw.ordinal;
+                const int C = cfg_.gdn_qkv_dim();
+                const int VH = cfg_.gdn_num_v_heads;
+                const int KH = cfg_.gdn_num_k_heads;
+                const int GD = cfg_.gdn_head_dim;
+                float* conv_st = d_gdn_conv_state_ + size_t(go) * size_t(C) * size_t(cfg_.gdn_conv_state_len());
+                float* ssm_st  = d_gdn_state_      + size_t(go) * size_t(VH) * size_t(GD) * size_t(GD);
+                ggml_q::launch_ggml_linear(lw.gdn_qkv.type, lw.gdn_qkv.ptr, d_mixed_, d_buf_a_,
+                                           1, C, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.gdn_gate.type, lw.gdn_gate.ptr, d_mixed_, d_buf_b_,
+                                           1, cfg_.gdn_v_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_gdn_conv1d_silu(d_buf_a_, lw.gdn_conv1d, conv_st, 1, C, stream_);
+                if (lw.gdn_alpha.type == uint32_t(GgmlType::BF16) &&
+                    lw.gdn_beta.type == uint32_t(GgmlType::BF16) && ((H & 7) == 0)) {
+                    launch_gdn_alpha_beta_gates_bf16_m1(
+                        lw.gdn_alpha.ptr, lw.gdn_beta.ptr, d_mixed_, lw.gdn_a, lw.gdn_dt_bias,
+                        d_gdn_g_, d_gdn_beta_, VH, H, stream_);
+                } else {
+                    ggml_q::launch_ggml_linear(lw.gdn_alpha.type, lw.gdn_alpha.ptr, d_mixed_, d_gdn_alpha_,
+                                               1, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    ggml_q::launch_ggml_linear(lw.gdn_beta.type, lw.gdn_beta.ptr, d_mixed_, d_gdn_beta_,
+                                               1, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    launch_gdn_compute_gates(d_gdn_alpha_, d_gdn_beta_, lw.gdn_a, lw.gdn_dt_bias,
+                                             d_gdn_g_, d_gdn_beta_, 1, VH, stream_);
+                }
+                launch_gdn_recurrence(d_buf_a_, d_gdn_g_, d_gdn_beta_, ssm_st, d_buf_c_, 1, KH, VH, GD, stream_);
+                launch_gdn_norm_and_gate(d_buf_c_, d_buf_b_, lw.gdn_norm, 1, VH, GD, cfg_.rms_norm_eps, stream_);
+                ggml_q::launch_ggml_linear(lw.gdn_out.type, lw.gdn_out.ptr, d_buf_c_, d_sublayer_y_,
+                                           1, H, cfg_.gdn_v_dim(),
+                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                t_gdn += now_ms() - tp;
+            }
+
+            pend_y = d_sublayer_y_;
+            pend_post = cur_post;
+            std::swap(cur_post, alt_post);
+
+            if (use_graphs) {
+                // QSA layer: capture HC_ffn + Router + TopK + ResolveSlots in Graph A, SharedExp + MoE hits in Graph B!
+                if (!m1_graph_a_[l]) {
+                    cudaGraph_t g = nullptr;
+                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                    run_hc_mix(lw.hc_ffn, pend_y, pend_post, d_mixed_, cur_post, 1);
+                    emit_router_and_resolve();
+                    HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                    HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_a_[l], g, nullptr, nullptr, 0));
+                    HF_CUDA_CHECK(cudaGraphDestroy(g));
+                }
+                HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[l], stream_));
+                moe_pool_.begin_route_m1_async(stream_);
+                if (!m1_graph_b_[l]) {
+                    cudaGraph_t g = nullptr;
+                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                    emit_graph_b();
+                    HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                    HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[l], g, nullptr, nullptr, 0));
+                    HF_CUDA_CHECK(cudaGraphDestroy(g));
+                }
+                HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_b_[l], stream_));
+                moe_pool_.finish_m1_layer(l, d_mixed_, d_sublayer_y_, stream_);
+            } else {
+                tp = now_ms();
+                run_hc_mix(lw.hc_ffn, pend_y, pend_post, d_mixed_, cur_post, 1);
+                t_hc += now_ms() - tp;
+                tp = now_ms();
+                emit_router_and_resolve();
+                moe_pool_.begin_route_m1_async(stream_);
+                ggml_q::launch_ggml_gate_up_silu_single_m1(
+                    lw.shexp_gate.type, lw.shexp_gate.ptr,
+                    lw.shexp_up.type,   lw.shexp_up.ptr,
+                    d_mixed_, d_shexp_gate_, H, FF, stream_);
+                ggml_q::launch_ggml_shexp_down_gated_m1(
+                    lw.shexp_down.type, lw.shexp_down.ptr,
+                    d_shexp_gate_, d_shexp_logit_, d_sublayer_y_, H, FF, /*add_to_y=*/false, stream_);
+                t_router_sh += now_ms() - tp;
+                tp = now_ms();
+                moe_pool_.launch_m1_hits_gpu(l, d_mixed_, d_sublayer_y_, stream_);
+                moe_pool_.finish_m1_layer(l, d_mixed_, d_sublayer_y_, stream_);
+                t_moe += now_ms() - tp;
+            }
+
+            pend_y = d_sublayer_y_;
+            pend_post = cur_post;
+            std::swap(cur_post, alt_post);
+            continue;
+        }
+
+        // --- Multi-Token Path (M > 1: Prefill & M=2..7 Speculative Verify) ---
         tp = now_ms();
         run_hc_mix(lw.hc_attn, pend_y, pend_post, d_mixed_, cur_post, M);
         t_hc += now_ms() - tp;
@@ -570,103 +941,112 @@ void Qwen4ExpEngine::forward_chunk(
             const int H_Q  = cfg_.qsa_num_q_heads;
             const int H_KV = cfg_.qsa_num_kv_heads;
             const int D    = cfg_.qsa_head_dim;
-
-            ggml_q::launch_ggml_linear(lw.qsa_q.type, lw.qsa_q.ptr, d_mixed_, d_buf_a_,
-                                       M, cfg_.qsa_q_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.qsa_k.type, lw.qsa_k.ptr, d_mixed_, d_kv_tmp_k_,
-                                       M, cfg_.qsa_kv_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.qsa_v.type, lw.qsa_v.ptr, d_mixed_, d_kv_tmp_v_,
-                                       M, cfg_.qsa_kv_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-
-            launch_qsa_q_norm_rope(d_buf_a_, lw.qsa_q_norm, d_buf_b_, d_buf_c_,
-                                   past_len, M, H_Q, D, cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
-
             const size_t kv_layer_stride = size_t(max_seq_len_) * H_KV * D;
             const size_t sc_layer_stride = size_t(max_seq_len_) * H_KV * (D / 32);
             int8_t* k_lay  = d_k_cache_  + size_t(qo) * kv_layer_stride;
             int8_t* v_lay  = d_v_cache_  + size_t(qo) * kv_layer_stride;
             __half* ks_lay = d_k_scales_ + size_t(qo) * sc_layer_stride;
             __half* vs_lay = d_v_scales_ + size_t(qo) * sc_layer_stride;
-
-            launch_qsa_kv_norm_rope_quant_store(d_kv_tmp_k_, d_kv_tmp_v_, lw.qsa_k_norm,
-                                                k_lay, v_lay, ks_lay, vs_lay,
-                                                past_len, M, max_seq_len_, H_KV, D,
-                                                cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
-
-            // Indexer K pooling (always updated so sparse transition at >2051 is seamless!)
             __half* ip_lay  = d_idx_pool_ + size_t(qo) * size_t(max_blocks_) * cfg_.idx_head_dim;
             const size_t ir_off = size_t(qo) * 4 * cfg_.idx_head_dim;
             __half* ir_lay  = d_idx_raw_ + ir_off;
-            __half* ir_hist = (save_spec_hist && d_idx_raw_hist_) ? (d_idx_raw_hist_ + ir_off) : nullptr;
-            ggml_q::launch_ggml_linear(lw.idx_k_proj.type, lw.idx_k_proj.ptr, d_mixed_, d_idx_k_,
-                                       M, cfg_.idx_head_dim, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            launch_qsa_idx_update_pool(d_idx_k_, lw.idx_k_norm, ir_lay, ip_lay,
-                                       past_len, M, max_blocks_, cfg_.idx_head_dim,
-                                       cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_,
-                                       ir_hist, idx_raw_elems_);
 
-            const bool need_sparse = (past_len + M > cfg_.qsa_sparse_threshold());
-            if (need_sparse) {
-                ggml_q::launch_ggml_linear(lw.idx_q_proj.type, lw.idx_q_proj.ptr, d_mixed_, d_idx_q_,
-                                           M, cfg_.idx_q_heads * cfg_.idx_head_dim, H,
+            for (int off = 0; off < M; off += dense_chunk_) {
+                const int m = std::min(dense_chunk_, M - off);
+                const int pl = past_len + off;
+                const float* mx_s = d_mixed_ + size_t(off) * size_t(H);
+                float* ys_s = d_sublayer_y_ + size_t(off) * size_t(H);
+
+                ggml_q::launch_ggml_linear(lw.qsa_q.type, lw.qsa_q.ptr, mx_s, d_buf_a_,
+                                           m, cfg_.qsa_q_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.qsa_k.type, lw.qsa_k.ptr, mx_s, d_kv_tmp_k_,
+                                           m, cfg_.qsa_kv_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.qsa_v.type, lw.qsa_v.ptr, mx_s, d_kv_tmp_v_,
+                                           m, cfg_.qsa_kv_out_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+
+                launch_qsa_q_norm_rope(d_buf_a_, lw.qsa_q_norm, d_buf_b_, d_buf_c_,
+                                       pl, m, H_Q, D, cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+
+                launch_qsa_kv_norm_rope_quant_store(d_kv_tmp_k_, d_kv_tmp_v_, lw.qsa_k_norm,
+                                                    k_lay, v_lay, ks_lay, vs_lay,
+                                                    pl, m, max_seq_len_, H_KV, D,
+                                                    cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+
+                __half* ir_hist = (save_spec_hist && d_idx_raw_hist_ && off == 0) ? (d_idx_raw_hist_ + ir_off) : nullptr;
+                ggml_q::launch_ggml_linear(lw.idx_k_proj.type, lw.idx_k_proj.ptr, mx_s, d_idx_k_,
+                                           m, cfg_.idx_head_dim, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_qsa_idx_update_pool(d_idx_k_, lw.idx_k_norm, ir_lay, ip_lay,
+                                           pl, m, max_blocks_, cfg_.idx_head_dim,
+                                           cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_,
+                                           ir_hist, idx_raw_elems_);
+
+                const bool need_sparse = (pl + m > cfg_.qsa_sparse_threshold());
+                if (need_sparse) {
+                    ggml_q::launch_ggml_linear(lw.idx_q_proj.type, lw.idx_q_proj.ptr, mx_s, d_idx_q_,
+                                               m, cfg_.idx_q_heads * cfg_.idx_head_dim, H,
+                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    launch_qsa_idx_q_norm_rope(d_idx_q_, lw.idx_q_norm, d_idx_q_,
+                                               pl, m, cfg_.idx_q_heads, cfg_.idx_head_dim,
+                                               cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
+                    launch_qsa_idx_score_and_select(d_idx_q_, ip_lay, d_idx_scores_, d_idx_topk_, d_idx_counts_,
+                                                    pl, m, max_blocks_, cfg_.idx_topk_blocks(), stream_);
+                }
+
+                launch_qsa_attention_int8(d_buf_b_, d_buf_c_, k_lay, v_lay, ks_lay, vs_lay,
+                                          need_sparse ? d_idx_topk_ : nullptr,
+                                          need_sparse ? d_idx_counts_ : nullptr,
+                                          d_buf_a_, pl, m, H_Q, H_KV, D,
+                                          cfg_.idx_topk_blocks(), cfg_.idx_compress, stream_);
+
+                ggml_q::launch_ggml_linear(lw.qsa_out.type, lw.qsa_out.ptr, d_buf_a_, ys_s,
+                                           m, H, cfg_.qsa_o_in_dim(),
                                            d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-                launch_qsa_idx_q_norm_rope(d_idx_q_, lw.idx_q_norm, d_idx_q_,
-                                           past_len, M, cfg_.idx_q_heads, cfg_.idx_head_dim,
-                                           cfg_.qsa_rope_dim, cfg_.qsa_rope_theta, cfg_.rms_norm_eps, stream_);
-                launch_qsa_idx_score_and_select(d_idx_q_, ip_lay, d_idx_scores_, d_idx_topk_, d_idx_counts_,
-                                                past_len, M, max_blocks_, cfg_.idx_topk_blocks(), stream_);
             }
-
-            // Attention + fused output gate -> d_buf_a_ [M, 6144]
-            launch_qsa_attention_int8(d_buf_b_, d_buf_c_, k_lay, v_lay, ks_lay, vs_lay,
-                                      need_sparse ? d_idx_topk_ : nullptr,
-                                      need_sparse ? d_idx_counts_ : nullptr,
-                                      d_buf_a_, past_len, M, H_Q, H_KV, D,
-                                      cfg_.idx_topk_blocks(), cfg_.idx_compress, stream_);
-
-            ggml_q::launch_ggml_linear(lw.qsa_out.type, lw.qsa_out.ptr, d_buf_a_, d_sublayer_y_,
-                                       M, H, cfg_.qsa_o_in_dim(),
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
         } else {
             const int go = lw.ordinal;
             const int C = cfg_.gdn_qkv_dim();
             const int VH = cfg_.gdn_num_v_heads;
             const int KH = cfg_.gdn_num_k_heads;
             const int GD = cfg_.gdn_head_dim;
-
-            ggml_q::launch_ggml_linear(lw.gdn_qkv.type, lw.gdn_qkv.ptr, d_mixed_, d_buf_a_,
-                                       M, C, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.gdn_gate.type, lw.gdn_gate.ptr, d_mixed_, d_buf_b_,
-                                       M, cfg_.gdn_v_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-
             const size_t conv_off = size_t(go) * size_t(C) * size_t(cfg_.gdn_conv_state_len());
             const size_t ssm_off  = size_t(go) * size_t(VH) * size_t(GD) * size_t(GD);
             float* conv_st   = d_gdn_conv_state_ + conv_off;
             float* ssm_st    = d_gdn_state_      + ssm_off;
-            float* conv_hist = (save_spec_hist && d_gdn_conv_hist_)  ? (d_gdn_conv_hist_  + conv_off) : nullptr;
-            float* ssm_hist  = (save_spec_hist && d_gdn_state_hist_) ? (d_gdn_state_hist_ + ssm_off)  : nullptr;
 
-            launch_gdn_conv1d_silu(d_buf_a_, lw.gdn_conv1d, conv_st, M, C, stream_,
-                                   conv_hist, gdn_conv_elems_);
-            if (M == 1 && lw.gdn_alpha.type == uint32_t(GgmlType::BF16) &&
-                lw.gdn_beta.type == uint32_t(GgmlType::BF16) && ((H & 7) == 0)) {
-                launch_gdn_alpha_beta_gates_bf16_m1(
-                    lw.gdn_alpha.ptr, lw.gdn_beta.ptr, d_mixed_, lw.gdn_a, lw.gdn_dt_bias,
-                    d_gdn_g_, d_gdn_beta_, VH, H, stream_);
-            } else {
-                ggml_q::launch_ggml_linear(lw.gdn_alpha.type, lw.gdn_alpha.ptr, d_mixed_, d_gdn_alpha_,
-                                           M, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-                ggml_q::launch_ggml_linear(lw.gdn_beta.type, lw.gdn_beta.ptr, d_mixed_, d_gdn_beta_,
-                                           M, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-                launch_gdn_compute_gates(d_gdn_alpha_, d_gdn_beta_, lw.gdn_a, lw.gdn_dt_bias,
-                                         d_gdn_g_, d_gdn_beta_, M, VH, stream_);
+            for (int off = 0; off < M; off += dense_chunk_) {
+                const int m = std::min(dense_chunk_, M - off);
+                const float* mx_s = d_mixed_ + size_t(off) * size_t(H);
+                float* ys_s = d_sublayer_y_ + size_t(off) * size_t(H);
+                float* conv_hist = (save_spec_hist && d_gdn_conv_hist_ && off == 0)  ? (d_gdn_conv_hist_  + conv_off) : nullptr;
+                float* ssm_hist  = (save_spec_hist && d_gdn_state_hist_ && off == 0) ? (d_gdn_state_hist_ + ssm_off)  : nullptr;
+
+                ggml_q::launch_ggml_linear(lw.gdn_qkv.type, lw.gdn_qkv.ptr, mx_s, d_buf_a_,
+                                           m, C, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.gdn_gate.type, lw.gdn_gate.ptr, mx_s, d_buf_b_,
+                                           m, cfg_.gdn_v_dim(), H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+
+                launch_gdn_conv1d_silu(d_buf_a_, lw.gdn_conv1d, conv_st, m, C, stream_,
+                                       conv_hist, gdn_conv_elems_);
+                if (m == 1 && lw.gdn_alpha.type == uint32_t(GgmlType::BF16) &&
+                    lw.gdn_beta.type == uint32_t(GgmlType::BF16) && ((H & 7) == 0)) {
+                    launch_gdn_alpha_beta_gates_bf16_m1(
+                        lw.gdn_alpha.ptr, lw.gdn_beta.ptr, mx_s, lw.gdn_a, lw.gdn_dt_bias,
+                        d_gdn_g_, d_gdn_beta_, VH, H, stream_);
+                } else {
+                    ggml_q::launch_ggml_linear(lw.gdn_alpha.type, lw.gdn_alpha.ptr, mx_s, d_gdn_alpha_,
+                                               m, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    ggml_q::launch_ggml_linear(lw.gdn_beta.type, lw.gdn_beta.ptr, mx_s, d_gdn_beta_,
+                                               m, VH, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    launch_gdn_compute_gates(d_gdn_alpha_, d_gdn_beta_, lw.gdn_a, lw.gdn_dt_bias,
+                                             d_gdn_g_, d_gdn_beta_, m, VH, stream_);
+                }
+                launch_gdn_recurrence(d_buf_a_, d_gdn_g_, d_gdn_beta_, ssm_st, d_buf_c_, m, KH, VH, GD, stream_,
+                                      ssm_hist, gdn_state_elems_);
+                launch_gdn_norm_and_gate(d_buf_c_, d_buf_b_, lw.gdn_norm, m, VH, GD, cfg_.rms_norm_eps, stream_);
+                ggml_q::launch_ggml_linear(lw.gdn_out.type, lw.gdn_out.ptr, d_buf_c_, ys_s,
+                                           m, H, cfg_.gdn_v_dim(),
+                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
             }
-            launch_gdn_recurrence(d_buf_a_, d_gdn_g_, d_gdn_beta_, ssm_st, d_buf_c_, M, KH, VH, GD, stream_,
-                                  ssm_hist, gdn_state_elems_);
-            launch_gdn_norm_and_gate(d_buf_c_, d_buf_b_, lw.gdn_norm, M, VH, GD, cfg_.rms_norm_eps, stream_);
-            ggml_q::launch_ggml_linear(lw.gdn_out.type, lw.gdn_out.ptr, d_buf_c_, d_sublayer_y_,
-                                       M, H, cfg_.gdn_v_dim(),
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
         }
 
         if (lw.is_qsa) t_qsa += now_ms() - tp;
@@ -682,8 +1062,8 @@ void Qwen4ExpEngine::forward_chunk(
         t_hc += now_ms() - tp;
         tp = now_ms();
 
-        // Router logits + softmax + top-10, then IMMEDIATELY start async route D2H on stream_dma_
-        // so router transfer overlaps with the Shared Expert below!
+        // Router logits + softmax + top-10 across ALL M tokens, then IMMEDIATELY start async route D2H
+        // on stream_dma_ so router transfer overlaps with the Shared Expert below!
         const bool fused_router_sh = (M == 1) &&
             (lw.router.type == uint32_t(GgmlType::BF16)) &&
             (lw.shexp_gate_inp.type == uint32_t(GgmlType::BF16)) &&
@@ -692,20 +1072,28 @@ void Qwen4ExpEngine::forward_chunk(
             launch_router_and_shexp_gate_bf16_m1(
                 lw.router.ptr, lw.shexp_gate_inp.ptr, d_mixed_,
                 d_router_logits_, d_shexp_logit_, cfg_.num_experts, H, stream_);
+            launch_moe_router_softmax_topk(d_router_logits_, d_topk_ids_, d_topk_weights_,
+                                           1, cfg_.num_experts, cfg_.top_k, stream_);
         } else {
-            ggml_q::launch_ggml_linear(lw.router.type, lw.router.ptr, d_mixed_, d_router_logits_,
-                                       M, cfg_.num_experts, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            for (int off = 0; off < M; off += dense_chunk_) {
+                const int m = std::min(dense_chunk_, M - off);
+                ggml_q::launch_ggml_linear(lw.router.type, lw.router.ptr,
+                                           d_mixed_ + size_t(off) * size_t(H), d_router_logits_,
+                                           m, cfg_.num_experts, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_moe_router_softmax_topk(d_router_logits_,
+                                               d_topk_ids_ + size_t(off) * size_t(cfg_.top_k),
+                                               d_topk_weights_ + size_t(off) * size_t(cfg_.top_k),
+                                               m, cfg_.num_experts, cfg_.top_k, stream_);
+            }
         }
-        launch_moe_router_softmax_topk(d_router_logits_, d_topk_ids_, d_topk_weights_,
-                                       M, cfg_.num_experts, cfg_.top_k, stream_);
         moe_pool_.begin_route_async(d_topk_ids_, d_topk_weights_, M, stream_);
 
-        // Always-active Shared Expert -> initializes d_sublayer_y_ (runs on GPU while DMA fetches routing!)
-        if (!fused_router_sh) {
-            ggml_q::launch_ggml_linear(lw.shexp_gate_inp.type, lw.shexp_gate_inp.ptr, d_mixed_, d_shexp_logit_,
-                                       M, 1, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        }
+        // Always-active Shared Expert -> initializes d_sublayer_y_[0..M-1] (overlaps route D2H!)
         if (M == 1) {
+            if (!fused_router_sh) {
+                ggml_q::launch_ggml_linear(lw.shexp_gate_inp.type, lw.shexp_gate_inp.ptr, d_mixed_, d_shexp_logit_,
+                                           1, 1, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            }
             ggml_q::launch_ggml_gate_up_silu_single_m1(
                 lw.shexp_gate.type, lw.shexp_gate.ptr,
                 lw.shexp_up.type,   lw.shexp_up.ptr,
@@ -714,21 +1102,29 @@ void Qwen4ExpEngine::forward_chunk(
                 lw.shexp_down.type, lw.shexp_down.ptr,
                 d_shexp_gate_, d_shexp_logit_, d_sublayer_y_, H, FF, /*add_to_y=*/false, stream_);
         } else {
-            ggml_q::launch_ggml_linear(lw.shexp_gate.type, lw.shexp_gate.ptr, d_mixed_, d_shexp_gate_,
-                                       M, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.shexp_up.type, lw.shexp_up.ptr, d_mixed_, d_shexp_up_,
-                                       M, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            launch_silu_mul_f32(d_shexp_gate_, d_shexp_up_, d_shexp_gate_, size_t(M) * size_t(FF), stream_);
-            ggml_q::launch_ggml_linear(lw.shexp_down.type, lw.shexp_down.ptr, d_shexp_gate_, d_shexp_out_,
-                                       M, H, FF, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            launch_shexp_gated_add(d_shexp_out_, d_shexp_logit_, d_sublayer_y_, M, H, /*add_to_y=*/false, stream_);
+            for (int off = 0; off < M; off += dense_chunk_) {
+                const int m = std::min(dense_chunk_, M - off);
+                const float* mx_s = d_mixed_ + size_t(off) * size_t(H);
+                float* ys_s = d_sublayer_y_ + size_t(off) * size_t(H);
+                ggml_q::launch_ggml_linear(lw.shexp_gate_inp.type, lw.shexp_gate_inp.ptr, mx_s, d_shexp_logit_,
+                                           m, 1, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.shexp_gate.type, lw.shexp_gate.ptr, mx_s, d_shexp_gate_,
+                                           m, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear(lw.shexp_up.type, lw.shexp_up.ptr, mx_s, d_shexp_up_,
+                                           m, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_silu_mul_f32(d_shexp_gate_, d_shexp_up_, d_shexp_gate_, size_t(m) * size_t(FF), stream_);
+                ggml_q::launch_ggml_linear(lw.shexp_down.type, lw.shexp_down.ptr, d_shexp_gate_, d_shexp_out_,
+                                           m, H, FF, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                launch_shexp_gated_add(d_shexp_out_, d_shexp_logit_, ys_s, m, H, /*add_to_y=*/false, stream_);
+            }
         }
         t_router_sh += now_ms() - tp;
 
-        // Routed Top-10 Experts (Tier-0 VRAM hits + Async DMA overlapped with Shared Expert!)
+        // Routed Top-10 Experts across FULL super-chunk M (up to 4096 tokens in 1 MoE pass!)
         tp = now_ms();
         moe_pool_.finish_layer(l, d_mixed_, d_sublayer_y_,
-                               M, /*add_to_y=*/true, d_w_bf16_, nullptr, cublas_, stream_);
+                               M, /*add_to_y=*/true, d_w_bf16_, nullptr, cublas_, stream_,
+                               /*is_spec_verify=*/save_spec_hist);
         t_moe += now_ms() - tp;
 
         pend_y = d_sublayer_y_;
@@ -738,17 +1134,32 @@ void Qwen4ExpEngine::forward_chunk(
 
     cur_pos_ += M;
 
-    // 3. Final output_hc mix + LM head (last token only for prefill/decode, or all M tokens for speculative verify!)
+    // 3. Final output_hc mix + LM head (ONLY last token for prefill/decode, or all M tokens for spec verify!)
     if (compute_logits) {
         tp = now_ms();
-        run_hc_mix(w_output_hc_, pend_y, pend_post, d_mixed_, nullptr, M);
         const int n_out = (all_token_logits && M <= MAX_SPEC_M) ? M : 1;
         if (n_out == 1) {
-            const float* last_h = d_mixed_ + size_t(M - 1) * size_t(H);
-            ggml_q::launch_ggml_gemv_f32(w_output_.type, w_output_.ptr, last_h, d_logits_,
-                                         cfg_.vocab_size, H, stream_, false, 1.0f);
-            launch_argmax_f32(d_logits_, d_argmax_, cfg_.vocab_size, stream_);
+            if (use_graphs) {
+                if (!m1_head_graph_) {
+                    cudaGraph_t g = nullptr;
+                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                    run_hc_mix(w_output_hc_, pend_y, pend_post, d_mixed_, nullptr, 1, 0);
+                    ggml_q::launch_ggml_gemv_f32(w_output_.type, w_output_.ptr, d_mixed_, d_logits_,
+                                                 cfg_.vocab_size, H, stream_, false, 1.0f);
+                    launch_argmax_f32(d_logits_, d_argmax_, cfg_.vocab_size, stream_);
+                    HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                    HF_CUDA_CHECK(cudaGraphInstantiate(&m1_head_graph_, g, nullptr, nullptr, 0));
+                    HF_CUDA_CHECK(cudaGraphDestroy(g));
+                }
+                HF_CUDA_CHECK(cudaGraphLaunch(m1_head_graph_, stream_));
+            } else {
+                run_hc_mix(w_output_hc_, pend_y, pend_post, d_mixed_, nullptr, 1, M - 1);
+                ggml_q::launch_ggml_gemv_f32(w_output_.type, w_output_.ptr, d_mixed_, d_logits_,
+                                             cfg_.vocab_size, H, stream_, false, 1.0f);
+                launch_argmax_f32(d_logits_, d_argmax_, cfg_.vocab_size, stream_);
+            }
         } else {
+            run_hc_mix(w_output_hc_, pend_y, pend_post, d_mixed_, nullptr, n_out, 0);
             ggml_q::launch_ggml_linear(w_output_.type, w_output_.ptr, d_mixed_, d_logits_,
                                        n_out, cfg_.vocab_size, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_,
                                        cublas_, stream_);

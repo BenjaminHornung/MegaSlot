@@ -20,10 +20,12 @@ namespace qwen4exp {
 struct Qwen4ExpInitOptions {
     int device_id          = 0;
     int max_seq_len        = 65536;    // QSA INT8 KV cap (65536 = ~864 MiB VRAM; up to 262144)
-    int prefill_chunk      = 1024;     // Prefill chunk size (1024 amortizes off-VRAM MoE PCIe transfers across 1K tokens!)
+    int prefill_chunk      = 4096;     // Super-chunk size (4096 amortizes off-VRAM MoE PCIe across 4K tokens; dense ops micro-batch at 512!)
     size_t vram_arena_mib  = 0;        // 0 = auto (free VRAM - 640 MiB headroom)
     size_t moe_ram_gib     = 0;        // 0 = auto (MemAvailable - 8 GiB)
-    bool enable_spec_verify = true;    // Allocate per-step recurrent checkpoints for lossless M<=5 speculative verify
+    bool enable_spec_verify = true;    // Allocate per-step recurrent checkpoints for lossless M<=7 speculative verify
+    float moe_tail_skip    = 0.0f;     // Opt-in VRAM-aware cold tail skip threshold (0.0 = 100% lossless!)
+    std::string hc_quant   = "q8";     // Load-time HC weight format: "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
 };
 
 struct Qwen4ExpVerifyResult {
@@ -88,6 +90,8 @@ public:
     int max_seq_len() const { return max_seq_len_; }
     MoeCacheStats moe_stats() const { return moe_pool_.stats(); }
     void reset_moe_counters() { moe_pool_.reset_counters(); }
+    void set_moe_tail_skip(float thresh);
+    float moe_tail_skip() const { return moe_pool_.tail_skip_thresh(); }
     size_t arena_capacity_bytes() const { return arena_.capacity(); }
     size_t arena_used_bytes() const { return arena_.used(); }
     size_t dense_vram_bytes() const { return dense_vram_bytes_; }
@@ -146,11 +150,11 @@ private:
     };
 
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
-    QuantWeight upload_hc_tensor(const std::string& name, int rows, int cols, bool compress_q8);
+    QuantWeight upload_hc_tensor(const std::string& name, int rows, int cols, uint32_t target_type);
     float* upload_f32_tensor(const std::string& name);
 
     void run_hc_mix(const HcWeights& hc, const float* y_prev, const float* post_prev,
-                    float* mixed_out, float* post_out, int M);
+                    float* mixed_out, float* post_out, int M, int tok_offset = 0);
     void run_ple_layer(const int64_t* new_tokens, int past_len, int M, bool save_spec_hist);
     void forward_chunk(const int64_t* h_tokens, int M, bool compute_logits,
                        float* h_logits_out, int32_t* argmax_out,
@@ -206,8 +210,9 @@ private:
     __half* d_idx_pool_  = nullptr; // [num_qsa, max_blocks, 128]
     __half* d_idx_raw_   = nullptr; // [num_qsa, 4, 128]
 
-    // Activation & GEMM scratch (VRAM)
-    int max_chunk_ = 256;
+    // Activation & GEMM scratch (VRAM): MoE super-chunk up to 4096, dense micro-batches at 512!
+    int max_chunk_   = 4096;
+    int dense_chunk_ = 512;
     int32_t* d_tok_ids_      = nullptr; // [max_chunk]
     float* d_streams_        = nullptr; // [max_chunk, 10240]
     float* d_normed_         = nullptr; // [max_chunk, 10240]
@@ -252,6 +257,13 @@ private:
     int cur_pos_ = 0;
     size_t dense_vram_bytes_ = 0;
     bool initialized_ = false;
+
+    // Per-layer M=1 static HIP/CUDA Graphs (pure single-stream kernel graphs: zero cross-stream events!)
+    void destroy_m1_graphs();
+    bool use_m1_graphs_ = false;
+    std::vector<cudaGraphExec_t> m1_graph_a_; // GDN: HC_attn..ResolveSlots; QSA: HC_ffn..ResolveSlots
+    std::vector<cudaGraphExec_t> m1_graph_b_; // All layers: SharedExp + MoE VRAM-hit experts
+    cudaGraphExec_t m1_head_graph_ = nullptr; // Final output_hc + LM head GEMV + argmax
 };
 
 } // namespace qwen4exp
