@@ -131,7 +131,6 @@ private:
         uint64_t rng = 0;
         bool is_anthropic = false;
         bool is_stream = false;
-        std::function<bool()> cancel_check;
 
         std::mutex mtx;
         std::condition_variable cv;
@@ -166,7 +165,10 @@ private:
 
     std::mutex batch_mtx_;
     std::condition_variable batch_cv_;
+    std::condition_variable batch_idle_cv_;
     std::deque<std::shared_ptr<BatchJob>> batch_pending_;
+    std::atomic<int> exclusive_waiters_{0};
+    bool batch_active_ = false;
     std::atomic<bool> batch_stop_{false};
     std::thread batch_thread_;
 

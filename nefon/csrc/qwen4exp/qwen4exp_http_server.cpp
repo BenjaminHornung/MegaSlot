@@ -291,8 +291,7 @@ void Qwen4ExpHttpServer::batch_loop() {
         auto& job = active[s];
         if (!job) return false;
         if (stop_requested_.load(std::memory_order_relaxed) ||
-            job->cancel.load(std::memory_order_acquire) ||
-            (job->cancel_check && job->cancel_check())) {
+            job->cancel.load(std::memory_order_acquire)) {
             job->res.aborted = true;
             job->res.finish_reason = "stop";
             return false;
@@ -337,18 +336,25 @@ void Qwen4ExpHttpServer::batch_loop() {
         {
             std::unique_lock<std::mutex> lk(batch_mtx_);
             if (n_active == 0) {
+                batch_active_ = false;
+                batch_idle_cv_.notify_all();
                 busy_.store(false);
                 batch_cv_.wait(lk, [&]() {
-                    return batch_stop_.load(std::memory_order_acquire) || !batch_pending_.empty();
+                    return batch_stop_.load(std::memory_order_acquire) ||
+                           (!batch_pending_.empty() && exclusive_waiters_.load(std::memory_order_acquire) == 0);
                 });
                 if (batch_stop_.load(std::memory_order_acquire) && batch_pending_.empty()) break;
+                if (batch_pending_.empty() || exclusive_waiters_.load(std::memory_order_acquire) > 0) continue;
+                batch_active_ = true;
             }
-            // Admit pending jobs into any free slots
-            for (int s = 0; s < max_b && !batch_pending_.empty(); ++s) {
-                if (!active[s]) {
-                    active[s] = std::move(batch_pending_.front());
-                    batch_pending_.pop_front();
-                    active[s]->slot = s;
+            // Admit pending jobs into any free slots (pause admission while an exclusive waiter is queued)
+            if (exclusive_waiters_.load(std::memory_order_acquire) == 0) {
+                for (int s = 0; s < max_b && !batch_pending_.empty(); ++s) {
+                    if (!active[s]) {
+                        active[s] = std::move(batch_pending_.front());
+                        batch_pending_.pop_front();
+                        active[s]->slot = s;
+                    }
                 }
             }
         }
@@ -379,8 +385,7 @@ void Qwen4ExpHttpServer::batch_loop() {
             try {
                 engine_.set_cancel_check([this, &job]() -> bool {
                     return stop_requested_.load(std::memory_order_relaxed) ||
-                           job->cancel.load(std::memory_order_acquire) ||
-                           (job->cancel_check && job->cancel_check());
+                           job->cancel.load(std::memory_order_acquire);
                 });
                 const int64_t* suf_ptr = job->prompt_ids.data() + prefix_hit;
                 const int suf_len = static_cast<int>(job->prompt_ids.size() - prefix_hit);
@@ -419,8 +424,7 @@ void Qwen4ExpHttpServer::batch_loop() {
         for (int s = 0; s < max_b; ++s) {
             auto& job = active[s];
             if (!job || job->next_tok < 0) continue;
-            if (job->cancel.load(std::memory_order_acquire) ||
-                (job->cancel_check && job->cancel_check())) {
+            if (job->cancel.load(std::memory_order_acquire)) {
                 job->res.aborted = true;
                 job->res.finish_reason = "stop";
                 finish_job(s);
@@ -437,9 +441,22 @@ void Qwen4ExpHttpServer::batch_loop() {
         if (B == 0) continue;
 
         // 3. Execute lockstep batched decode across all B active slots!
-        engine_.decode_batch(step_slots, step_toks, B,
-                             any_stoch ? h_logits_batch.data() : nullptr,
-                             h_argmax_batch.data());
+        try {
+            engine_.decode_batch(step_slots, step_toks, B,
+                                 any_stoch ? h_logits_batch.data() : nullptr,
+                                 h_argmax_batch.data());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Qwen4ExpServer] decode_batch error: %s\n", e.what());
+            for (int b = 0; b < B; ++b) {
+                const int s = step_slots[b];
+                if (active[s]) {
+                    active[s]->res.aborted = true;
+                    active[s]->res.finish_reason = "error";
+                    finish_job(s);
+                }
+            }
+            continue;
+        }
 
         for (int b = 0; b < B; ++b) {
             const int s = step_slots[b];
@@ -478,7 +495,6 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation_batched(
     job->rng = rng_state;
     job->is_anthropic = is_anthropic;
     job->is_stream = is_stream;
-    job->cancel_check = cancel_check;
 
     {
         std::lock_guard<std::mutex> lk(batch_mtx_);
@@ -489,7 +505,22 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation_batched(
     std::exception_ptr cb_err;
     std::unique_lock<std::mutex> jlk(job->mtx);
     while (true) {
-        job->cv.wait(jlk, [&]() { return !job->out_queue.empty() || job->done; });
+        if (cancel_check) {
+            // Poll client disconnect strictly on the owning HTTP worker thread (never cross-thread on DataSink).
+            while (job->out_queue.empty() && !job->done) {
+                job->cv.wait_for(jlk, std::chrono::milliseconds(50),
+                                 [&]() { return !job->out_queue.empty() || job->done; });
+                if (job->out_queue.empty() && !job->done) {
+                    jlk.unlock();
+                    bool disconnected = false;
+                    try { disconnected = cancel_check(); } catch (...) { disconnected = true; }
+                    if (disconnected) job->cancel.store(true, std::memory_order_release);
+                    jlk.lock();
+                }
+            }
+        } else {
+            job->cv.wait(jlk, [&]() { return !job->out_queue.empty() || job->done; });
+        }
         while (!job->out_queue.empty()) {
             const int64_t tid = job->out_queue.front();
             job->out_queue.pop_front();
@@ -631,10 +662,31 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     const std::vector<float>* visual_rows)
 {
     const bool has_visual = (visual_rows != nullptr && !visual_rows->empty());
-    if (engine_.max_batch_slots() > 1 && !has_visual) {
+    const int think_cap_check = compute_think_budget_limit(params.start_in_think, params.think_budget, params.max_tokens);
+    if (engine_.max_batch_slots() > 1 && !has_visual && think_cap_check < 0) {
         return run_generation_batched(rid, prompt_ids, params, rng_state, on_token,
                                       is_anthropic, is_stream, cancel_check);
     }
+
+    // Drain any in-flight continuous-batch slots before taking exclusive ownership of Slot 0.
+    struct ExclusiveGuard {
+        Qwen4ExpHttpServer* srv = nullptr;
+        ~ExclusiveGuard() {
+            if (!srv) return;
+            {
+                std::lock_guard<std::mutex> lk(srv->batch_mtx_);
+                srv->exclusive_waiters_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            srv->batch_cv_.notify_one();
+        }
+    } excl_guard;
+    if (engine_.max_batch_slots() > 1) {
+        std::unique_lock<std::mutex> blk(batch_mtx_);
+        exclusive_waiters_.fetch_add(1, std::memory_order_acq_rel);
+        excl_guard.srv = this;
+        batch_idle_cv_.wait(blk, [&]() { return !batch_active_; });
+    }
+
     std::lock_guard<std::mutex> lk(gen_mtx_);
     BusyGuard busy(busy_);
     LiveTelemetry::ActiveGuard active(telemetry_);
@@ -1390,7 +1442,7 @@ void Qwen4ExpHttpServer::run() {
                 const std::string done = "data: [DONE]\n\n";
                 (void)sink.write(done.data(), done.size());
                 sink.done();
-                return false;
+                return true;
             });
     });
 
@@ -1695,7 +1747,7 @@ void Qwen4ExpHttpServer::run() {
                 });
                 (void)send_ev("message_stop", {{"type", "message_stop"}});
                 sink.done();
-                return false;
+                return true;
             });
     });
 

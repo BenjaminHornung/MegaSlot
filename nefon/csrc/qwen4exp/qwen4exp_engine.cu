@@ -2227,7 +2227,8 @@ size_t Qwen4ExpEngine::load_prefix_ring_disk(const std::string& path) {
             hdr.qsa_kv_heads != uint32_t(cfg_.qsa_num_kv_heads) ||
             hdr.qsa_head_dim != uint32_t(cfg_.qsa_head_dim) ||
             hdr.use_k4v4 != uint32_t(kv_mode_) ||
-            hdr.photon_enabled != (enable_photon_ ? 1u : 0u)) {
+            hdr.photon_enabled != (enable_photon_ ? 1u : 0u) ||
+            (enable_photon_ && hdr.photon_compress != uint32_t(photon_compress_))) {
             return 0;
         }
 
@@ -2258,10 +2259,26 @@ size_t Qwen4ExpEngine::load_prefix_ring_disk(const std::string& path) {
                 break;
             }
             if (s.kv_pos <= 0 || s.kv_pos > max_seq_len_ ||
+                s.n_blocks < 0 || s.n_blocks > max_blocks_ ||
+                s.tokens.empty() ||
                 s.gdn_state.size() != gdn_state_elems_ ||
                 s.gdn_conv_state.size() != gdn_conv_elems_ ||
                 s.ple_conv_state.size() != ple_conv_elems_ ||
                 s.idx_raw.size() != idx_raw_elems_) {
+                continue;
+            }
+            const size_t nq     = size_t(cfg_.num_qsa_layers);
+            const size_t h_kv   = size_t(cfg_.qsa_num_kv_heads);
+            const size_t exp_k  = nq * size_t(s.kv_pos) * h_kv * k_bytes_per_head_;
+            const size_t exp_v  = nq * size_t(s.kv_pos) * h_kv * v_bytes_per_head_;
+            const size_t exp_sc = nq * size_t(s.kv_pos) * h_kv * sc_halfs_per_head_;
+            const size_t exp_ip = nq * size_t(s.n_blocks) * size_t(cfg_.idx_head_dim);
+            if (s.qsa_k.size() != exp_k ||
+                s.qsa_v.size() != exp_v ||
+                s.qsa_ks.size() != exp_sc ||
+                s.qsa_vs.size() != exp_sc ||
+                s.qsa_idx_pool.size() != exp_ip ||
+                (!s.kv_logit_bias.empty() && s.kv_logit_bias.size() != size_t(s.kv_pos))) {
                 continue;
             }
             if (prefix_ram_used_ + s.bytes > prefix_max_ram_bytes_) continue;
