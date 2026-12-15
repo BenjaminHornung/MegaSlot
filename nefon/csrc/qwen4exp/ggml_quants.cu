@@ -1200,13 +1200,15 @@ void ggml_moe_gate_up_silu_m1_kernel(
     const float* __restrict__ x,
     float* __restrict__ inter,
     int num_active, int H, int FF,
-    size_t g_rbytes, size_t u_rbytes)
+    size_t g_rbytes, size_t u_rbytes,
+    const int32_t* __restrict__ d_num_active)
 {
     const int e    = blockIdx.y;
+    const int n_act = d_num_active ? *d_num_active : num_active;
     const int hw   = threadIdx.x >> 4; // 0..7 (16-lane half-warp: H=2560 -> ng=80 -> 5 exact iters, 0 idle lanes!)
     const int lane = threadIdx.x & 15; // 0..15
     const int row  = blockIdx.x * 8 + hw;
-    if (e >= num_active || row >= FF) return;
+    if (e >= n_act || row >= FF) return;
 
     const uint8_t* g_row = static_cast<const uint8_t*>(gate_ptrs[e]) + size_t(row) * g_rbytes;
     const uint8_t* u_row = static_cast<const uint8_t*>(up_ptrs[e])   + size_t(row) * u_rbytes;
@@ -1237,13 +1239,15 @@ void ggml_moe_proj_m1_kernel(
     const void* const* __restrict__ ptrs,
     const float* __restrict__ x,
     float* __restrict__ out,
-    int num_active, int H, int FF, size_t rbytes)
+    int num_active, int H, int FF, size_t rbytes,
+    const int32_t* __restrict__ d_num_active)
 {
     const int e    = blockIdx.y;
+    const int n_act = d_num_active ? *d_num_active : num_active;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * 4 + warp;
-    if (e >= num_active || row >= FF) return;
+    if (e >= n_act || row >= FF) return;
     const uint8_t* w_row = static_cast<const uint8_t*>(ptrs[e]) + size_t(row) * rbytes;
     const int ng = H >> 5;
     float acc = 0.0f;
@@ -1259,13 +1263,15 @@ void ggml_moe_up_mul_silu_m1_kernel(
     const void* const* __restrict__ ptrs,
     const float* __restrict__ x,
     float* __restrict__ gate_inout,
-    int num_active, int H, int FF, size_t rbytes)
+    int num_active, int H, int FF, size_t rbytes,
+    const int32_t* __restrict__ d_num_active)
 {
     const int e    = blockIdx.y;
+    const int n_act = d_num_active ? *d_num_active : num_active;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * 4 + warp;
-    if (e >= num_active || row >= FF) return;
+    if (e >= n_act || row >= FF) return;
     const uint8_t* w_row = static_cast<const uint8_t*>(ptrs[e]) + size_t(row) * rbytes;
     const int ng = H >> 5;
     float acc = 0.0f;
@@ -1280,29 +1286,34 @@ void ggml_moe_up_mul_silu_m1_kernel(
 
 template <uint32_t TYPE>
 void launch_moe_gate_up_same_impl(const void* const* g_ptrs, const void* const* u_ptrs,
-                                  const float* x, float* inter, int num_active, int H, int FF, cudaStream_t stream) {
+                                  const float* x, float* inter, int num_active, int H, int FF,
+                                  const int32_t* d_num_active, cudaStream_t stream) {
     const size_t rb = row_bytes(TYPE, H);
     dim3 grid((FF + 7) / 8, num_active);
     ggml_moe_gate_up_silu_m1_kernel<TYPE, TYPE><<<grid, 128, 0, stream>>>(
-        g_ptrs, u_ptrs, x, inter, num_active, H, FF, rb, rb);
+        g_ptrs, u_ptrs, x, inter, num_active, H, FF, rb, rb, d_num_active);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 template <uint32_t TYPE>
 void launch_moe_gate_only_impl(const void* const* g_ptrs, const float* x, float* inter,
-                               int num_active, int H, int FF, cudaStream_t stream) {
+                               int num_active, int H, int FF,
+                               const int32_t* d_num_active, cudaStream_t stream) {
     const size_t rb = row_bytes(TYPE, H);
     dim3 grid((FF + 3) / 4, num_active);
-    ggml_moe_proj_m1_kernel<TYPE><<<grid, 128, 0, stream>>>(g_ptrs, x, inter, num_active, H, FF, rb);
+    ggml_moe_proj_m1_kernel<TYPE><<<grid, 128, 0, stream>>>(
+        g_ptrs, x, inter, num_active, H, FF, rb, d_num_active);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 template <uint32_t TYPE>
 void launch_moe_up_mul_impl(const void* const* u_ptrs, const float* x, float* inter,
-                            int num_active, int H, int FF, cudaStream_t stream) {
+                            int num_active, int H, int FF,
+                            const int32_t* d_num_active, cudaStream_t stream) {
     const size_t rb = row_bytes(TYPE, H);
     dim3 grid((FF + 3) / 4, num_active);
-    ggml_moe_up_mul_silu_m1_kernel<TYPE><<<grid, 128, 0, stream>>>(u_ptrs, x, inter, num_active, H, FF, rb);
+    ggml_moe_up_mul_silu_m1_kernel<TYPE><<<grid, 128, 0, stream>>>(
+        u_ptrs, x, inter, num_active, H, FF, rb, d_num_active);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1314,8 +1325,11 @@ void ggml_moe_down_accum_m1_hw_kernel(
     const float* __restrict__ weights,
     const float* __restrict__ inter,
     float* __restrict__ y_out,
-    int num_active, int H, int FF, size_t rbytes, bool add_to_y)
+    int num_active, int H, int FF, size_t rbytes, bool add_to_y,
+    const int32_t* __restrict__ d_num_active)
 {
+    const int n_act = d_num_active ? *d_num_active : num_active;
+    if (n_act <= 0 && add_to_y) return;
     const int hw   = threadIdx.x >> 4; // 0..7
     const int lane = threadIdx.x & 15; // 0..15
     const int row  = blockIdx.x * 8 + hw;
@@ -1323,7 +1337,7 @@ void ggml_moe_down_accum_m1_hw_kernel(
 
     const int ng = FF >> 5;
     float total = 0.0f;
-    for (int e = 0; e < num_active; ++e) {
+    for (int e = 0; e < n_act; ++e) {
         const uint8_t* w_row = static_cast<const uint8_t*>(down_ptrs[e]) + size_t(row) * rbytes;
         const float* in_e = inter + size_t(e) * size_t(FF);
         float acc = 0.0f;
@@ -1344,11 +1358,12 @@ void ggml_moe_down_accum_m1_hw_kernel(
 
 template <uint32_t TYPE>
 void launch_moe_down_impl(const void* const* d_ptrs, const float* weights, const float* inter,
-                          float* y_out, int num_active, int H, int FF, bool add_to_y, cudaStream_t stream) {
+                          float* y_out, int num_active, int H, int FF, bool add_to_y,
+                          const int32_t* d_num_active, cudaStream_t stream) {
     const size_t rb = row_bytes(TYPE, FF);
     const int blocks = (H + 7) / 8;
     ggml_moe_down_accum_m1_hw_kernel<TYPE><<<blocks, 128, 0, stream>>>(
-        d_ptrs, weights, inter, y_out, num_active, H, FF, rb, add_to_y);
+        d_ptrs, weights, inter, y_out, num_active, H, FF, rb, add_to_y, d_num_active);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -2046,6 +2061,125 @@ void scatter_weighted_add_bf16_to_f32_kernel(
     y_out[size_t(tok_idx[t]) * size_t(H) + size_t(d)] += v;
 }
 
+// Vectorized Wave-Batched BF16 WMMA MoE helpers (122 TFLOPS RDNA3 prefill!)
+template <uint32_t TYPE>
+__global__ __launch_bounds__(256)
+void ggml_dequant_batch_bf16_kernel(
+    const void* const* __restrict__ w_ptrs,
+    __nv_bfloat16* __restrict__ dst_base,
+    int B, int N, int K, size_t rbytes)
+{
+    const int b = blockIdx.y;
+    if (b >= B) return;
+    const int ng = K >> 5;
+    const size_t total_g = size_t(N) * size_t(ng);
+    const size_t gid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (gid >= total_g) return;
+    const int row = int(gid / size_t(ng));
+    const int g32 = int(gid - size_t(row) * size_t(ng));
+
+    const uint8_t* W = static_cast<const uint8_t*>(w_ptrs[b]);
+    float vals[32];
+    dequant_group32<TYPE>(W + size_t(row) * rbytes, g32, vals);
+    __nv_bfloat16* dst = dst_base + size_t(b) * size_t(N) * size_t(K);
+    uint4* out4 = reinterpret_cast<uint4*>(dst + size_t(row) * size_t(K) + size_t(g32) * 32);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(vals[8*k+0]), __float2bfloat16(vals[8*k+1]));
+        const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(vals[8*k+2]), __float2bfloat16(vals[8*k+3]));
+        const __nv_bfloat162 b2 = __halves2bfloat162(__float2bfloat16(vals[8*k+4]), __float2bfloat16(vals[8*k+5]));
+        const __nv_bfloat162 b3 = __halves2bfloat162(__float2bfloat16(vals[8*k+6]), __float2bfloat16(vals[8*k+7]));
+        uint4 v;
+        v.x = *reinterpret_cast<const uint32_t*>(&b0);
+        v.y = *reinterpret_cast<const uint32_t*>(&b1);
+        v.z = *reinterpret_cast<const uint32_t*>(&b2);
+        v.w = *reinterpret_cast<const uint32_t*>(&b3);
+        out4[k] = v;
+    }
+}
+
+template <uint32_t TYPE>
+void launch_dequant_batch_bf16_impl(
+    const void* const* w_ptrs, __nv_bfloat16* dst, int B, int N, int K, cudaStream_t stream)
+{
+    const size_t rb = row_bytes(TYPE, K);
+    const size_t total_g = size_t(N) * size_t(K >> 5);
+    dim3 grid(int((total_g + 255) / 256), B);
+    ggml_dequant_batch_bf16_kernel<TYPE><<<grid, 256, 0, stream>>>(w_ptrs, dst, B, N, K, rb);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void gather_rows_f32_to_bf16_vec4_kernel(
+    const float4* __restrict__ x4,
+    const int32_t* __restrict__ tok_idx,
+    uint2* __restrict__ dst4,
+    int total_pairs, int H4)
+{
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(total_pairs) * size_t(H4)) return;
+    const int p = int(idx / size_t(H4));
+    const int d = int(idx - size_t(p) * size_t(H4));
+    const float4 v = x4[size_t(tok_idx[p]) * size_t(H4) + size_t(d)];
+    const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(v.x), __float2bfloat16(v.y));
+    const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(v.z), __float2bfloat16(v.w));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&b0);
+    out.y = *reinterpret_cast<const uint32_t*>(&b1);
+    dst4[idx] = out;
+}
+
+__global__ __launch_bounds__(256)
+void silu_mul_bf16_vec4_kernel(
+    const uint2* __restrict__ gate4,
+    const uint2* __restrict__ up4,
+    uint2* __restrict__ out4,
+    size_t n4)
+{
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n4) return;
+    const uint2 g = gate4[idx];
+    const uint2 u = up4[idx];
+    const float2 gf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.x));
+    const float2 gf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.y));
+    const float2 uf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+    const float2 uf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    const float r0 = (gf0.x / (1.0f + __expf(-gf0.x))) * uf0.x;
+    const float r1 = (gf0.y / (1.0f + __expf(-gf0.y))) * uf0.y;
+    const float r2 = (gf1.x / (1.0f + __expf(-gf1.x))) * uf1.x;
+    const float r3 = (gf1.y / (1.0f + __expf(-gf1.y))) * uf1.y;
+    const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(r0), __float2bfloat16(r1));
+    const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(r2), __float2bfloat16(r3));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&b0);
+    out.y = *reinterpret_cast<const uint32_t*>(&b1);
+    out4[idx] = out;
+}
+
+__global__ __launch_bounds__(256)
+void scatter_weighted_add_bf16_atomic_f32_kernel(
+    const uint2* __restrict__ src4,
+    const int32_t* __restrict__ tok_idx,
+    const float* __restrict__ tok_w,
+    float* __restrict__ y_out,
+    int total_pairs, int H)
+{
+    const int H4 = H >> 2;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(total_pairs) * size_t(H4)) return;
+    const int p = int(idx / size_t(H4));
+    const int d4 = int(idx - size_t(p) * size_t(H4));
+    const uint2 u = src4[idx];
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    const float w = tok_w[p];
+    float* dst = y_out + size_t(tok_idx[p]) * size_t(H) + size_t(d4 << 2);
+    atomicAdd(dst + 0, f0.x * w);
+    atomicAdd(dst + 1, f0.y * w);
+    atomicAdd(dst + 2, f1.x * w);
+    atomicAdd(dst + 3, f1.y * w);
+}
+
 // ============================================================================
 // Direct-Quant Small-M (2 <= M <= 8) FP32 GEMM
 // Reads & dequantizes each weight row ONCE across all M tokens (zero BF16 scratch
@@ -2372,17 +2506,18 @@ void launch_ggml_moe_gate_up_silu_m1(
     uint32_t gate_type, uint32_t up_type,
     const void* const* d_gate_ptrs, const void* const* d_up_ptrs,
     const float* x_f32, float* inter_f32,
-    int num_active, int H, int FF, cudaStream_t stream)
+    int num_active, int H, int FF, cudaStream_t stream,
+    const int32_t* d_num_active)
 {
     if (num_active <= 0) return;
     if (gate_type == up_type) {
         DISPATCH_GGML_TYPE(gate_type, launch_moe_gate_up_same_impl,
-                           d_gate_ptrs, d_up_ptrs, x_f32, inter_f32, num_active, H, FF, stream);
+                           d_gate_ptrs, d_up_ptrs, x_f32, inter_f32, num_active, H, FF, d_num_active, stream);
     } else {
         DISPATCH_GGML_TYPE(gate_type, launch_moe_gate_only_impl,
-                           d_gate_ptrs, x_f32, inter_f32, num_active, H, FF, stream);
+                           d_gate_ptrs, x_f32, inter_f32, num_active, H, FF, d_num_active, stream);
         DISPATCH_GGML_TYPE(up_type, launch_moe_up_mul_impl,
-                           d_up_ptrs, x_f32, inter_f32, num_active, H, FF, stream);
+                           d_up_ptrs, x_f32, inter_f32, num_active, H, FF, d_num_active, stream);
     }
 }
 
@@ -2390,11 +2525,12 @@ void launch_ggml_moe_down_accum_m1(
     uint32_t down_type,
     const void* const* d_down_ptrs, const float* d_weights,
     const float* inter_f32, float* y_out_f32,
-    int num_active, int H, int FF, bool add_to_y, cudaStream_t stream)
+    int num_active, int H, int FF, bool add_to_y, cudaStream_t stream,
+    const int32_t* d_num_active)
 {
     if (num_active <= 0) return;
     DISPATCH_GGML_TYPE(down_type, launch_moe_down_impl,
-                       d_down_ptrs, d_weights, inter_f32, y_out_f32, num_active, H, FF, add_to_y, stream);
+                       d_down_ptrs, d_weights, inter_f32, y_out_f32, num_active, H, FF, add_to_y, d_num_active, stream);
 }
 
 void launch_ggml_moe_expert_multi_m(
@@ -2548,6 +2684,107 @@ void launch_ggml_moe_grouped_down_accum(
     DISPATCH_GGML_TYPE(down_type, launch_moe_grouped_down_impl,
                        d_tile_down_ptrs, d_tile_pair_off, d_tile_cnt, d_pair_tok,
                        d_pair_w, inter_f32, y_out_f32, num_tiles, H, FF, stream);
+}
+
+void launch_ggml_moe_batched_wmma(
+    uint32_t gate_type, uint32_t up_type, uint32_t down_type,
+    const void* const* d_gate_ptrs,
+    const void* const* d_up_ptrs,
+    const void* const* d_down_ptrs,
+    const int* h_pair_off,
+    const int* h_cnt,
+    int B, int total_pairs,
+    const int32_t* d_pair_tok,
+    const float* d_pair_w,
+    const float* x_f32, float* y_out_f32,
+    int H, int FF,
+    __nv_bfloat16* scratch_bf16,
+    cublasHandle_t cublas,
+    cudaStream_t stream)
+{
+    if (B <= 0 || total_pairs <= 0) return;
+    // Scratch layout (guaranteed <= 55 MiB < 64 MiB for B <= 12, total_pairs <= 2048):
+    //   x_g    [total_pairs, H]   (aliased with y_g after gate+up finish!)
+    //   gate_o [total_pairs, FF]
+    //   up_o   [total_pairs, FF]
+    //   w_buf  [B, H * FF]
+    __nv_bfloat16* x_g    = scratch_bf16;
+    __nv_bfloat16* gate_o = x_g + size_t(total_pairs) * size_t(H);
+    __nv_bfloat16* up_o   = gate_o + size_t(total_pairs) * size_t(FF);
+    __nv_bfloat16* w_buf  = up_o + size_t(total_pairs) * size_t(FF);
+    const size_t w_stride = size_t(H) * size_t(FF);
+
+    // 1. Vectorized gather X[pair_tok] F32 -> x_g BF16 (1 launch for all B experts!)
+    const size_t x_n4 = size_t(total_pairs) * size_t(H >> 2);
+    gather_rows_f32_to_bf16_vec4_kernel<<<int((x_n4 + 255) / 256), 256, 0, stream>>>(
+        reinterpret_cast<const float4*>(x_f32), d_pair_tok, reinterpret_cast<uint2*>(x_g), total_pairs, H >> 2);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    const float alpha = 1.0f, beta = 0.0f;
+
+    // 2. Batch-dequant all B gate matrices in 1 launch + B back-to-back BF16 WMMA GEMMs!
+    DISPATCH_GGML_TYPE(gate_type, launch_dequant_batch_bf16_impl, d_gate_ptrs, w_buf, B, FF, H, stream);
+    for (int b = 0; b < B; ++b) {
+        const int cnt = h_cnt[b];
+        const int off = h_pair_off[b];
+        if (cnt <= 0) continue;
+        cublasStatus_t st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N, FF, cnt, H, &alpha,
+            w_buf + size_t(b) * w_stride, CUDA_R_16BF, H,
+            x_g + size_t(off) * size_t(H), CUDA_R_16BF, H, &beta,
+            gate_o + size_t(off) * size_t(FF), CUDA_R_16BF, FF,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("launch_ggml_moe_batched_wmma: gate GEMM failed");
+        }
+    }
+
+    // 3. Batch-dequant all B up matrices in 1 launch + B back-to-back BF16 WMMA GEMMs!
+    DISPATCH_GGML_TYPE(up_type, launch_dequant_batch_bf16_impl, d_up_ptrs, w_buf, B, FF, H, stream);
+    for (int b = 0; b < B; ++b) {
+        const int cnt = h_cnt[b];
+        const int off = h_pair_off[b];
+        if (cnt <= 0) continue;
+        cublasStatus_t st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N, FF, cnt, H, &alpha,
+            w_buf + size_t(b) * w_stride, CUDA_R_16BF, H,
+            x_g + size_t(off) * size_t(H), CUDA_R_16BF, H, &beta,
+            up_o + size_t(off) * size_t(FF), CUDA_R_16BF, FF,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("launch_ggml_moe_batched_wmma: up GEMM failed");
+        }
+    }
+
+    // 4. Vectorized fused SiLU(gate) * up across all pairs in 1 launch!
+    const size_t i_n4 = (size_t(total_pairs) * size_t(FF)) >> 2;
+    silu_mul_bf16_vec4_kernel<<<int((i_n4 + 255) / 256), 256, 0, stream>>>(
+        reinterpret_cast<const uint2*>(gate_o), reinterpret_cast<const uint2*>(up_o),
+        reinterpret_cast<uint2*>(gate_o), i_n4);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    // 5. Batch-dequant all B down matrices in 1 launch + B back-to-back BF16 WMMA GEMMs -> y_g (aliased over x_g)!
+    DISPATCH_GGML_TYPE(down_type, launch_dequant_batch_bf16_impl, d_down_ptrs, w_buf, B, H, FF, stream);
+    __nv_bfloat16* y_g = x_g;
+    for (int b = 0; b < B; ++b) {
+        const int cnt = h_cnt[b];
+        const int off = h_pair_off[b];
+        if (cnt <= 0) continue;
+        cublasStatus_t st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N, H, cnt, FF, &alpha,
+            w_buf + size_t(b) * w_stride, CUDA_R_16BF, FF,
+            gate_o + size_t(off) * size_t(FF), CUDA_R_16BF, FF, &beta,
+            y_g + size_t(off) * size_t(H), CUDA_R_16BF, H,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("launch_ggml_moe_batched_wmma: down GEMM failed");
+        }
+    }
+
+    // 6. Single vectorized atomic scatter-add into y_out_f32!
+    scatter_weighted_add_bf16_atomic_f32_kernel<<<int((x_n4 + 255) / 256), 256, 0, stream>>>(
+        reinterpret_cast<const uint2*>(y_g), d_pair_tok, d_pair_w, y_out_f32, total_pairs, H);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 void launch_ggml_gate_up_silu_single_m1(

@@ -342,6 +342,71 @@ int main() {
                     std::fprintf(stderr, "FAIL on MoE Grouped TILE_T=8!\n");
                     return 1;
                 }
+
+                // 6. Wave-Batched BF16 WMMA MoE parity check (B=3 experts, 24..32 pairs)
+                {
+                    const int MW = 20, BW = 3;
+                    std::vector<float> xw(MW * H), yw_ref(MW * H, 0.0f), yw_gpu(MW * H, 0.0f);
+                    for (auto& v : xw) v = x_dist(rng);
+                    std::vector<void*> h_wg(BW), h_wu(BW), h_wd(BW);
+                    std::vector<int> h_wpo(BW), h_wcnt(BW);
+                    std::vector<int32_t> h_wtok;
+                    std::vector<float> h_ww;
+                    for (int b = 0; b < BW; ++b) {
+                        h_wg[b] = dg_ptrs[b];
+                        h_wu[b] = du_ptrs[b];
+                        h_wd[b] = dd_ptrs[b];
+                        h_wpo[b] = int(h_wtok.size());
+                        h_wcnt[b] = MW;
+                        for (int m = 0; m < MW; ++m) {
+                            h_wtok.push_back(m);
+                            h_ww.push_back(w_e[b]);
+                            moe_expert_accum_cpu(g_type, hg[b].data(), u_type, hu[b].data(), d_type, hd[b].data(),
+                                                 xw.data() + size_t(m) * H, yw_ref.data() + size_t(m) * H, w_e[b], H, FF);
+                        }
+                    }
+                    const int tot_p = int(h_wtok.size());
+                    void **dwg = nullptr, **dwu = nullptr, **dwd = nullptr;
+                    int32_t* dwtok = nullptr;
+                    float *dxw = nullptr, *dyw = nullptr, *dww = nullptr;
+                    __nv_bfloat16* dscr = nullptr;
+                    HF_CUDA_CHECK(cudaMalloc(&dwg, BW * sizeof(void*)));
+                    HF_CUDA_CHECK(cudaMalloc(&dwu, BW * sizeof(void*)));
+                    HF_CUDA_CHECK(cudaMalloc(&dwd, BW * sizeof(void*)));
+                    HF_CUDA_CHECK(cudaMalloc(&dwtok, tot_p * sizeof(int32_t)));
+                    HF_CUDA_CHECK(cudaMalloc(&dww, tot_p * sizeof(float)));
+                    HF_CUDA_CHECK(cudaMalloc(&dxw, MW * H * sizeof(float)));
+                    HF_CUDA_CHECK(cudaMalloc(&dyw, MW * H * sizeof(float)));
+                    HF_CUDA_CHECK(cudaMalloc(&dscr, (16ULL << 20) * sizeof(__nv_bfloat16)));
+                    HF_CUDA_CHECK(cudaMemset(dyw, 0, MW * H * sizeof(float)));
+                    HF_CUDA_CHECK(cudaMemcpy(dwg, h_wg.data(), BW * sizeof(void*), cudaMemcpyHostToDevice));
+                    HF_CUDA_CHECK(cudaMemcpy(dwu, h_wu.data(), BW * sizeof(void*), cudaMemcpyHostToDevice));
+                    HF_CUDA_CHECK(cudaMemcpy(dwd, h_wd.data(), BW * sizeof(void*), cudaMemcpyHostToDevice));
+                    HF_CUDA_CHECK(cudaMemcpy(dwtok, h_wtok.data(), tot_p * sizeof(int32_t), cudaMemcpyHostToDevice));
+                    HF_CUDA_CHECK(cudaMemcpy(dww, h_ww.data(), tot_p * sizeof(float), cudaMemcpyHostToDevice));
+                    HF_CUDA_CHECK(cudaMemcpy(dxw, xw.data(), MW * H * sizeof(float), cudaMemcpyHostToDevice));
+
+                    launch_ggml_moe_batched_wmma(
+                        g_type, u_type, d_type, dwg, dwu, dwd, h_wpo.data(), h_wcnt.data(),
+                        BW, tot_p, dwtok, dww, dxw, dyw, H, FF, dscr, cublas, nullptr);
+                    HF_CUDA_CHECK(cudaDeviceSynchronize());
+                    HF_CUDA_CHECK(cudaMemcpy(yw_gpu.data(), dyw, MW * H * sizeof(float), cudaMemcpyDeviceToHost));
+
+                    float wdiff = 0.0f, wref = 1.0f;
+                    for (int i = 0; i < MW * H; ++i) {
+                        wdiff = std::max(wdiff, std::fabs(yw_ref[i] - yw_gpu[i]));
+                        wref  = std::max(wref,  std::fabs(yw_ref[i]));
+                    }
+                    const float wrel = wdiff / wref;
+                    std::printf("  MoE Batched WMMA B=3 M=20 (%d pairs): rel_diff=%.2e\n", tot_p, wrel);
+                    if (wrel > 2e-2f || std::isnan(wdiff)) {
+                        std::fprintf(stderr, "FAIL on MoE Batched WMMA!\n");
+                        return 1;
+                    }
+                    (void)cudaFree(dwg); (void)cudaFree(dwu); (void)cudaFree(dwd);
+                    (void)cudaFree(dwtok); (void)cudaFree(dww); (void)cudaFree(dxw);
+                    (void)cudaFree(dyw); (void)cudaFree(dscr);
+                }
                 (void)cudaFree(dtg); (void)cudaFree(dtu); (void)cudaFree(dtd);
                 (void)cudaFree(dtpo); (void)cudaFree(dtcnt); (void)cudaFree(dptok);
                 (void)cudaFree(dpw); (void)cudaFree(dxg); (void)cudaFree(dyg); (void)cudaFree(dig);

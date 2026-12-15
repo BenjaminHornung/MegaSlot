@@ -88,6 +88,7 @@ void launch_ggml_embed_lookup(
 
 // Fused M=1 MoE Gate+Up+SiLU across `num_active` experts (all residing in VRAM at d_gate_ptrs/d_up_ptrs):
 //   inter_f32[e, j] = silu(dot(gate_ptrs[e][j], x)) * dot(up_ptrs[e][j], x)
+// If `d_num_active != nullptr`, reads actual active count from device memory (with grid Y = num_active max).
 void launch_ggml_moe_gate_up_silu_m1(
     uint32_t gate_type,
     uint32_t up_type,
@@ -96,10 +97,12 @@ void launch_ggml_moe_gate_up_silu_m1(
     const float* x_f32,             // [H]
     float* inter_f32,               // [num_active, FF]
     int num_active, int H, int FF,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_num_active = nullptr);
 
 // Fused M=1 MoE Down+Weighted-Sum across `num_active` experts:
 //   y_out[row] = (add_to_y ? y_out[row] : 0) + sum_{e=0}^{num_active-1} weights[e] * dot(down_ptrs[e][row], inter[e])
+// If `d_num_active != nullptr`, reads actual active count from device memory.
 void launch_ggml_moe_down_accum_m1(
     uint32_t down_type,
     const void* const* d_down_ptrs, // [num_active] device pointers
@@ -108,7 +111,8 @@ void launch_ggml_moe_down_accum_m1(
     float* y_out_f32,               // [H]
     int num_active, int H, int FF,
     bool add_to_y,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_num_active = nullptr);
 
 // Batched M>1 MoE expert GEMM for one active expert on `cnt` tokens (indexed by d_tok_idx[0..cnt-1]):
 // Uses w_bf16_scratch for dequant + cublasGemmEx, then accumulates weighted down output into y_out_f32[tok_idx[t], :]
@@ -176,6 +180,26 @@ void launch_ggml_moe_grouped_down_accum(
     const float* inter_f32,              // [total_pairs, FF]
     float* y_out_f32,                    // [M, H] (accumulated via atomicAdd!)
     int num_tiles, int H, int FF,
+    cudaStream_t stream);
+
+// Wave-Batched BF16 Tensor Core (WMMA) MoE for B experts (B <= 12, total_pairs <= 2048):
+// Batch-dequantizes all B experts in 1 GPU launch per matrix (gate/up/down), executes back-to-back
+// BF16 WMMA cublasGemmEx across all B experts, fused silu_mul, and 1 atomic scatter_add!
+void launch_ggml_moe_batched_wmma(
+    uint32_t gate_type, uint32_t up_type, uint32_t down_type,
+    const void* const* d_gate_ptrs, // [B] device pointers
+    const void* const* d_up_ptrs,   // [B] device pointers
+    const void* const* d_down_ptrs, // [B] device pointers
+    const int* h_pair_off,          // [B] host pair offsets
+    const int* h_cnt,               // [B] host token counts per expert
+    int B, int total_pairs,
+    const int32_t* d_pair_tok,      // [total_pairs]
+    const float* d_pair_w,          // [total_pairs]
+    const float* x_f32,             // [M, H]
+    float* y_out_f32,               // [M, H] (accumulated via atomicAdd!)
+    int H, int FF,
+    __nv_bfloat16* scratch_bf16,    // 64 MiB (32M BF16) scratch
+    cublasHandle_t cublas,
     cudaStream_t stream);
 
 // Fused M=1 single-expert Gate+Up+SiLU (for dense Shared Expert: avoids 3 launches + intermediate buffer)
