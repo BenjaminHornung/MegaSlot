@@ -11,12 +11,18 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <exception>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace hf {
 namespace qwen4exp {
+
+struct Qwen4ExpCancelled : public std::exception {
+    const char* what() const noexcept override { return "qwen4exp generation cancelled"; }
+};
 
 struct Qwen4ExpInitOptions {
     int device_id          = 0;
@@ -34,7 +40,8 @@ struct Qwen4ExpInitOptions {
     int photon_head_tokens = 256;      // Exact 1x head tokens preserved at prompt start
     int photon_tail_tokens = 512;      // Exact 1x tail tokens preserved at prompt end
     int photon_min_tokens  = 2048;     // Minimum prompt tokens before activating PHOTON
-    std::string kv_cache_mode = "int8";// QSA KV cache format: "int8" (default) or "k4v4" / "kvarn-k4v4" (-41% KV VRAM & BW!)
+    std::string kv_cache_mode = "int8";// QSA KV cache format: "int8" (default), "k4v4", or "k4v2"
+    int max_batch_slots    = 1;        // Continuous batching slots (1 = default; 2..4 via --max-batch)
 };
 
 struct Qwen4ExpPrefixCacheStats {
@@ -70,6 +77,15 @@ public:
     // Reset KV cache, GDN/PLE recurrent states, and token history for a fresh sequence.
     void reset();
 
+    // Optional mid-prefill cancellation callback (polled between chunks & every 4 layers).
+    void set_cancel_check(std::function<bool()> fn) { cancel_check_ = std::move(fn); }
+
+    // Multimodal visual embedding override (replaces <|image_pad|>/<|video_pad|> token embeddings
+    // in order via a persistent cursor during prefill, forcing exact 1x resolution).
+    void set_visual_embedding_override(int64_t image_pad_id, int64_t video_pad_id, std::vector<float> rows);
+    void clear_visual_embedding_override();
+    bool has_visual_override() const { return !vis_rows_.empty(); }
+
     // Prefill `num_tokens` starting at current `cur_pos_` (internally chunked).
     // If `h_logits_out != nullptr`, writes the final token's vocab_size FP32 logits to host.
     // Returns greedy argmax token ID of the final token.
@@ -84,8 +100,9 @@ public:
 
     bool photon_enabled() const { return enable_photon_; }
     int  photon_compress() const { return photon_compress_; }
-    bool kv_is_k4v4() const { return use_k4v4_; }
-    const char* kv_cache_mode() const { return use_k4v4_ ? "k4v4" : "int8"; }
+    bool kv_is_k4v4() const { return kv_mode_ == 1; }
+    int  kv_mode() const { return kv_mode_; }
+    const char* kv_cache_mode() const { return (kv_mode_ == 2) ? "k4v2" : ((kv_mode_ == 1) ? "k4v4" : "int8"); }
 
     // Zero-VRAM Host-RAM Prefix State Ring Cache (GDN + PLE + QSA INT8/K4V4 KV snapshots):
     // Restores a 4K-token prefix in ~6 ms (~650K tok/s effective TTFT) with 0 B VRAM cost!
@@ -95,6 +112,19 @@ public:
     bool save_prefix_ring_disk(const std::string& path) const;
     size_t load_prefix_ring_disk(const std::string& path);
     Qwen4ExpPrefixCacheStats prefix_cache_stats() const;
+
+    // Multi-slot continuous batching API (max_batch_slots = 1..4):
+    int max_batch_slots() const { return max_batch_slots_; }
+    int active_slot() const { return active_slot_; }
+    void set_active_slot(int slot);
+    void reset_slot(int slot);
+    int slot_cur_pos(int slot) const;
+    const std::vector<int64_t>& slot_history_ids(int slot) const;
+
+    // Batched decode across B active slots (B = 1..max_batch_slots_):
+    // Reads ALL 3.22 GiB dense weights, Shared Expert, LM head, and shared hot MoE experts ONCE for all B tokens!
+    void decode_batch(const int* slot_ids, const int64_t* token_ids, int B,
+                      float* h_logits_batch, int32_t* h_argmax_batch);
 
     // Single-token decode step at `cur_pos_`.
     // If `h_logits_out != nullptr`, copies vocab_size FP32 logits to host.
@@ -235,8 +265,27 @@ private:
     int64_t ple_total_rows_ = 0;
 
     // Recurrent states (VRAM) + per-step checkpoints for instant lossless speculative rollback
-    float* d_gdn_state_       = nullptr; // [num_gdn, 48, 128, 128]
-    float* d_gdn_conv_state_  = nullptr; // [num_gdn, 10240, 3]
+    int max_batch_slots_      = 1;
+    int active_slot_          = 0;
+    float* d_gdn_state_base_      = nullptr;
+    float* d_gdn_conv_state_base_ = nullptr;
+    float* d_ple_conv_state_base_ = nullptr;
+    __half* d_idx_raw_base_       = nullptr;
+    int8_t* d_k_cache_base_       = nullptr;
+    int8_t* d_v_cache_base_       = nullptr;
+    __half* d_k_scales_base_      = nullptr;
+    __half* d_v_scales_base_      = nullptr;
+    __half* d_idx_pool_base_      = nullptr;
+    float* d_kv_logit_bias_base_  = nullptr;
+    size_t k_slot_elems_          = 0;
+    size_t v_slot_elems_          = 0;
+    size_t sc_slot_elems_         = 0;
+    size_t ip_slot_elems_         = 0;
+    std::vector<int> slot_cur_pos_;
+    std::vector<std::vector<int64_t>> slot_history_ids_;
+
+    float* d_gdn_state_       = nullptr; // active slot view [num_gdn, 48, 128, 128]
+    float* d_gdn_conv_state_  = nullptr; // active slot view [num_gdn, 10240, 3]
     float* d_ple_conv_state_  = nullptr; // [10240, 9]
     float* d_gdn_state_hist_  = nullptr; // [MAX_SPEC_K, num_gdn, 48, 128, 128]
     float* d_gdn_conv_hist_   = nullptr; // [MAX_SPEC_K, num_gdn, 10240, 3]
@@ -247,10 +296,11 @@ private:
     size_t ple_conv_elems_    = 0;
     size_t idx_raw_elems_     = 0;
 
-    // QSA INT8 / KVarN K4V4 KV cache + indexer pool (VRAM)
-    bool use_k4v4_ = false;
-    size_t kv_bytes_per_head_ = 256; // 256 for INT8, 128 for K4V4
-    size_t sc_halfs_per_head_ = 8;   // 8 for INT8, 16 (scale+min) for K4V4
+    // QSA INT8 / KVarN K4V4 / K4V2 KV cache + indexer pool (VRAM)
+    int kv_mode_ = 0;                 // 0 = int8, 1 = k4v4, 2 = k4v2
+    size_t k_bytes_per_head_ = 256;   // 256 (INT8), 128 (K4V4/K4V2)
+    size_t v_bytes_per_head_ = 256;   // 256 (INT8), 128 (K4V4), 64 (K4V2)
+    size_t sc_halfs_per_head_ = 8;    // 8 (INT8), 16 (K4V4/K4V2: scale+min)
     int max_seq_len_ = 0;
     int max_blocks_  = 0;
     int8_t* d_k_cache_   = nullptr; // [num_qsa, max_seq, 2, 256]
@@ -302,6 +352,12 @@ private:
     size_t w_bf16_elems_     = 0;
 
     // Host buffers for PLE & token history
+    std::function<bool()> cancel_check_;
+    void check_cancelled();
+    int64_t vis_image_pad_id_ = -1;
+    int64_t vis_video_pad_id_ = -1;
+    std::vector<float> vis_rows_;
+    size_t vis_cursor_ = 0;
     std::vector<int64_t> history_ids_;
     std::vector<float> h_ple_emb_;
     float* h_ple_emb_pinned_ = nullptr;
