@@ -1,4 +1,5 @@
 #include "ggml_quants.cuh"
+#include "qwen4exp_kernels.cuh"
 #include "arena_allocator.cuh"
 
 #include <cmath>
@@ -479,6 +480,141 @@ int main() {
         for (int e = 0; e < E; ++e) { (void)cudaFree(dg_ptrs[e]); (void)cudaFree(du_ptrs[e]); (void)cudaFree(dd_ptrs[e]); }
         (void)cudaFree(d_g_arr); (void)cudaFree(d_u_arr); (void)cudaFree(d_d_arr);
         (void)cudaFree(d_x_m); (void)cudaFree(d_inter); (void)cudaFree(d_y_m); (void)cudaFree(d_we);
+    }
+
+    // 6. Chunkwise Parallel BF16 WMMA GDN Recurrence parity test (M=100 non-multiple of 32, K_HEADS=2, V_HEADS=4, D=128)
+    {
+        constexpr int MG = 100, KH = 2, VH = 4, D = 128;
+        const int k_dim = KH * D, v_dim = VH * D, qkv_dim = 2 * k_dim + v_dim;
+        std::vector<float> h_qkv(size_t(MG) * qkv_dim);
+        std::vector<float> h_g(size_t(MG) * VH);
+        std::vector<float> h_beta(size_t(MG) * VH);
+        std::vector<float> h_state0(size_t(VH) * D * D);
+        std::uniform_real_distribution<float> g_dist(-0.4f, -0.01f);
+        std::uniform_real_distribution<float> b_dist(0.05f, 0.85f);
+        for (auto& v : h_qkv)    v = x_dist(rng);
+        for (auto& v : h_g)      v = g_dist(rng);
+        for (auto& v : h_beta)   v = b_dist(rng);
+        for (auto& v : h_state0) v = 0.25f * x_dist(rng);
+
+        // Exact FP32 sequential CPU reference
+        std::vector<float> ref_state = h_state0;
+        std::vector<float> ref_out(size_t(MG) * v_dim, 0.0f);
+        constexpr float Q_SCALE = 0.08838834764831845f;
+        for (int t = 0; t < MG; ++t) {
+            const float* row = h_qkv.data() + size_t(t) * qkv_dim;
+            for (int vh = 0; vh < VH; ++vh) {
+                const int kh = vh % KH;
+                const float* q = row + kh * D;
+                const float* k = row + k_dim + kh * D;
+                const float* v = row + 2 * k_dim + vh * D;
+                float qsq = 0.0f, ksq = 0.0f;
+                for (int d = 0; d < D; ++d) { qsq += q[d] * q[d]; ksq += k[d] * k[d]; }
+                const float iq = Q_SCALE / std::sqrt(qsq + 1e-6f);
+                const float ik = 1.0f    / std::sqrt(ksq + 1e-6f);
+                float qn[D], kn[D];
+                for (int d = 0; d < D; ++d) { qn[d] = q[d] * iq; kn[d] = k[d] * ik; }
+                const float ge = std::exp(h_g[t * VH + vh]);
+                const float be = h_beta[t * VH + vh];
+                float* S = ref_state.data() + size_t(vh) * D * D;
+                float kv_mem[D] = {};
+                for (int r = 0; r < D; ++r) {
+                    for (int c = 0; c < D; ++c) {
+                        S[r * D + c] *= ge;
+                        kv_mem[c] += S[r * D + c] * kn[r];
+                    }
+                }
+                float delta[D];
+                for (int c = 0; c < D; ++c) delta[c] = (v[c] - kv_mem[c]) * be;
+                float* o = ref_out.data() + (size_t(t) * VH + vh) * D;
+                for (int c = 0; c < D; ++c) o[c] = 0.0f;
+                for (int r = 0; r < D; ++r) {
+                    for (int c = 0; c < D; ++c) {
+                        S[r * D + c] += kn[r] * delta[c];
+                        o[c] += S[r * D + c] * qn[r];
+                    }
+                }
+            }
+        }
+
+        float *d_qkv = nullptr, *d_g = nullptr, *d_b = nullptr, *d_st = nullptr, *d_out = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&d_qkv, h_qkv.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_g,   h_g.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_b,   h_beta.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_st,  h_state0.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_out, ref_out.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_g,   h_g.data(),   h_g.size() * sizeof(float),   cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_b,   h_beta.data(),h_beta.size() * sizeof(float),cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_st,  h_state0.data(), h_state0.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        hf::qwen4exp::launch_gdn_recurrence(d_qkv, d_g, d_b, d_st, d_out, MG, KH, VH, D, nullptr);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> gpu_out(ref_out.size()), gpu_state(ref_state.size());
+        HF_CUDA_CHECK(cudaMemcpy(gpu_out.data(), d_out, ref_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(gpu_state.data(), d_st, ref_state.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        float odiff = 0.0f, oref = 1e-6f, sdiff = 0.0f, sref = 1e-6f;
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            odiff = std::max(odiff, std::fabs(ref_out[i] - gpu_out[i]));
+            oref  = std::max(oref,  std::fabs(ref_out[i]));
+        }
+        for (size_t i = 0; i < ref_state.size(); ++i) {
+            sdiff = std::max(sdiff, std::fabs(ref_state[i] - gpu_state[i]));
+            sref  = std::max(sref,  std::fabs(ref_state[i]));
+        }
+        const float orel = odiff / oref, srel = sdiff / sref;
+        std::printf("  GDN Pre-Norm Recurrence (M=%d): out_rel=%.2e state_rel=%.2e\n", MG, orel, srel);
+        if (orel > 1e-4f || srel > 1e-4f || std::isnan(odiff) || std::isnan(sdiff)) {
+            std::fprintf(stderr, "FAIL on GDN Pre-Norm Recurrence!\n");
+            return 1;
+        }
+        (void)cudaFree(d_qkv); (void)cudaFree(d_g); (void)cudaFree(d_b); (void)cudaFree(d_st); (void)cudaFree(d_out);
+    }
+
+    // 7. Super-block-coalesced 8-lane LDS GEMV & Fused Greedy LM-Head Argmax parity test (N=300, K=2560, Q5_K & IQ4_XS)
+    {
+        constexpr int NA = 300, KA = 2560;
+        std::vector<float> hx(KA), hy_ref(NA), hy_gpu(NA);
+        for (auto& v : hx) v = x_dist(rng);
+        for (uint32_t t : {uint32_t(GgmlType::Q5_K), uint32_t(GgmlType::IQ4_XS), uint32_t(GgmlType::Q6_K)}) {
+            const size_t rb = row_bytes(t, KA);
+            std::vector<uint8_t> hw(size_t(NA) * rb);
+            fill_valid_quant_bytes(t, hw, NA, KA, rng);
+            gemv_cpu(t, hw.data(), hx.data(), hy_ref.data(), NA, KA);
+            int32_t ref_arg = 0;
+            for (int r = 1; r < NA; ++r) if (hy_ref[r] > hy_ref[ref_arg]) ref_arg = r;
+
+            void* dw = nullptr;
+            float *dx = nullptr, *dy = nullptr;
+            int32_t* darg = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dw, hw.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dx, KA * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy, NA * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&darg, sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dx, hx.data(), KA * sizeof(float), cudaMemcpyHostToDevice));
+
+            launch_ggml_gemv_f32(t, dw, dx, dy, NA, KA, nullptr);
+            HF_CUDA_CHECK(cudaMemcpy(hy_gpu.data(), dy, NA * sizeof(float), cudaMemcpyDeviceToHost));
+            float mdiff = 0.0f, mref = 1.0f;
+            for (int r = 0; r < NA; ++r) {
+                mdiff = std::max(mdiff, std::fabs(hy_ref[r] - hy_gpu[r]));
+                mref  = std::max(mref,  std::fabs(hy_ref[r]));
+            }
+
+            launch_ggml_gemv_argmax_f32(t, dw, dx, dy, darg, NA, KA, nullptr);
+            int32_t gpu_arg = -1;
+            HF_CUDA_CHECK(cudaMemcpy(&gpu_arg, darg, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            std::printf("  SB8-LDS GEMV+Argmax (%-6s, N=%d K=%d): rel_diff=%.2e argmax=%d (ref=%d)\n",
+                        ggml_type_name(t), NA, KA, mdiff / mref, gpu_arg, ref_arg);
+            if (mdiff / mref > 1e-4f || gpu_arg != ref_arg) {
+                std::fprintf(stderr, "FAIL on SB8-LDS GEMV+Argmax!\n");
+                return 1;
+            }
+            (void)cudaFree(dw); (void)cudaFree(dx); (void)cudaFree(dy); (void)cudaFree(darg);
+        }
     }
 
     cublasDestroy(cublas);

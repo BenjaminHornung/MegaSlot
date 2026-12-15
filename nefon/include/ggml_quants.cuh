@@ -53,6 +53,18 @@ void launch_ggml_gemv_f32(
     bool add_to_y = false,
     float scale = 1.0f);
 
+// Fused M=1 GEMV + Greedy Argmax (for LM head when full logits are not needed):
+// Computes argmax_n (W_quant[n, K] @ x_f32[K]) into d_argmax_out[0] without writing/reading full logits.
+// d_scratch must have at least ((N + 15) / 16) * 2 floats (e.g. reuse d_logits_).
+void launch_ggml_gemv_argmax_f32(
+    uint32_t type,
+    const void* W_dev,
+    const float* x_f32,
+    float* d_scratch,
+    int32_t* d_argmax_out,
+    int N, int K,
+    cudaStream_t stream);
+
 // Dequantize quantized matrix W[N, K] -> BF16 [N, K] in VRAM for rocBLAS/cuBLAS Tensor Core GEMM (M > 1)
 void launch_ggml_dequant_bf16(
     uint32_t type,
