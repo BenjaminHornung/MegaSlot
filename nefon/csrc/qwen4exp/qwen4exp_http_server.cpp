@@ -123,9 +123,12 @@ void Qwen4ExpHttpServer::stop() {
 }
 
 int Qwen4ExpHttpServer::effective_max_ctx() const {
-    const int cap = engine_.max_seq_len();
-    if (cfg_.max_context_override > 0) return std::min(cap, cfg_.max_context_override);
-    return cap;
+    const int kv_cap = engine_.max_seq_len();
+    if (engine_.photon_enabled()) {
+        return std::min(engine_.config().context_length, kv_cap * engine_.photon_compress());
+    }
+    if (cfg_.max_context_override > 0) return std::min(kv_cap, cfg_.max_context_override);
+    return kv_cap;
 }
 
 int32_t Qwen4ExpHttpServer::sample_logits(
@@ -268,7 +271,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     int think_tokens = 0;
     std::string raw_text;
     std::string tail_check;
-    const int max_new = std::max(1, std::min(params.max_tokens, effective_max_ctx() - engine_.cur_pos() - 1));
+    const int max_new = std::max(1, std::min(params.max_tokens, engine_.max_seq_len() - engine_.cur_pos() - 1));
 
     const auto td0 = std::chrono::steady_clock::now();
     int emitted = 0;
@@ -317,6 +320,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     const bool use_draft_model = (draft_ != nullptr && draft_->is_initialized() && engine_.has_spec_verify());
     uint64_t req_spec_steps = 0;
     uint64_t req_spec_accepted = 0;
+    uint64_t req_m1_steps = 0;
     while (emitted < max_new) {
         if (!emit_one(next_tok)) break;
 
@@ -414,12 +418,16 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
 
         // Standard single-token decode step (when no N-gram match)
         int32_t am = engine_.decode_step(next_tok, greedy ? nullptr : h_logits.data());
+        ++req_m1_steps;
         next_tok = greedy ? int64_t(am)
                           : int64_t(sample_logits(h_logits.data(), V, params.temperature,
                                                   params.top_p, params.top_k, rng_state));
     }
     const auto td1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    res.spec_steps = req_spec_steps;
+    res.spec_accepted = req_spec_accepted;
+    res.m1_steps = req_m1_steps;
 
     // Record cumulative counters & telemetry
     total_prompt_tokens_.fetch_add(prompt_ids.size());
@@ -488,7 +496,9 @@ void Qwen4ExpHttpServer::run() {
 #else
             {"backend", "cuda"},
 #endif
-            {"features", nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload"})},
+            {"features", engine_.photon_enabled()
+                             ? nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload", "photon"})
+                             : nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload"})},
             {"model_id", cfg_.model_id},
             {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
             {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
@@ -497,8 +507,8 @@ void Qwen4ExpHttpServer::run() {
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
-        res.set_content(make_models_response(cfg_.model_id, engine_.max_seq_len(),
-                                             cfg_.max_context_override,
+        res.set_content(make_models_response(cfg_.model_id, effective_max_ctx(),
+                                             0,
                                              static_cast<int64_t>(std::time(nullptr))).dump(),
                         "application/json");
     });
@@ -525,7 +535,7 @@ void Qwen4ExpHttpServer::run() {
             {"drafter", (draft_ && draft_->is_initialized() && engine_.has_spec_verify())
                             ? (cfg_.ngram_draft ? "draft-model+ngram" : "draft-model")
                             : ((cfg_.ngram_draft && engine_.has_spec_verify()) ? "ngram" : "none")},
-            {"photon_enabled", false},
+            {"photon_enabled", engine_.photon_enabled()},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", busy_.load()},
@@ -708,9 +718,16 @@ void Qwen4ExpHttpServer::run() {
             if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
             if (parsed_calls.is_array() && !parsed_calls.empty()) msg["tool_calls"] = parsed_calls;
 
+            const size_t new_prompt = (prompt_ids.size() > gres.prefix_hit) ? (prompt_ids.size() - gres.prefix_hit) : 0;
+            const double prompt_tps = (gres.prefill_ms > 0.0 && new_prompt > 0)
+                                          ? (double(new_prompt) / (gres.prefill_ms * 1e-3))
+                                          : 0.0;
             const double tps = (gres.decode_ms > 0.0 && gres.gen_ids.size() > 1)
                                    ? (double(gres.gen_ids.size() - 1) / (gres.decode_ms * 1e-3))
                                    : 0.0;
+            const double avg_acc = (gres.spec_steps > 0)
+                                       ? (double(gres.spec_accepted) / double(gres.spec_steps))
+                                       : 0.0;
             nlohmann::json resp = {
                 {"id", req_id},
                 {"object", "chat.completion"},
@@ -724,8 +741,14 @@ void Qwen4ExpHttpServer::run() {
                 {"usage", make_openai_usage(prompt_ids.size(), int(gres.gen_ids.size()), int(gres.prefix_hit))},
                 {"timings", {
                     {"prompt_ms", gres.prefill_ms},
+                    {"prompt_per_second", prompt_tps},
                     {"decode_ms", gres.decode_ms},
-                    {"tokens_per_second", tps}
+                    {"predicted_ms", gres.decode_ms},
+                    {"tokens_per_second", tps},
+                    {"predicted_per_second", tps},
+                    {"spec_steps", gres.spec_steps},
+                    {"m1_steps", gres.m1_steps},
+                    {"avg_accepted", avg_acc}
                 }}
             };
             res.set_content(resp.dump(), "application/json");

@@ -90,6 +90,16 @@ int main(int argc, char** argv) {
             qopt.moe_tail_skip = opt.moe_tail_skip;
             qopt.hc_quant = opt.hc_quant;
             qopt.enable_spec_verify = opt.scfg.ngram_draft || (draft_ptr != nullptr);
+            qopt.enable_photon = (opt.prefill_profile == "photon" ||
+                                  opt.prefill_profile == "photon-dsa" ||
+                                  opt.prefill_profile == "photon-dsa-fast" ||
+                                  opt.ecfg.load_photon);
+            if (opt.photon_threshold_explicit && opt.ecfg.photon_threshold >= 512) {
+                qopt.photon_min_tokens = opt.ecfg.photon_threshold;
+            }
+            if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
+                qopt.photon_head_tokens = opt.ecfg.photon_front_exact;
+            }
             engine.init(opt.model_dir, qopt);
 
             Qwen4Tokenizer tok;

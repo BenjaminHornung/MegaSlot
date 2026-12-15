@@ -34,6 +34,9 @@ struct Qwen4ExpGenResult {
     size_t prefix_hit = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
+    uint64_t spec_steps = 0;
+    uint64_t spec_accepted = 0;
+    uint64_t m1_steps = 0;
     bool aborted = false;
     bool think_forced = false;
 };
