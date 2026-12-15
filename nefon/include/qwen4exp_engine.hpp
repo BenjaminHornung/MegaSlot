@@ -28,6 +28,11 @@ struct Qwen4ExpInitOptions {
     std::string hc_quant   = "q8";     // Load-time HC weight format: "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
     int prefix_cache_slots = 8;        // Zero-VRAM host-RAM prefix state ring cache slots (0 = disable; ~130 MiB per 4K prefix)
     size_t prefix_ram_mib  = 2048;     // Max host RAM for prefix state ring cache (MiB)
+    bool enable_photon     = false;    // Training-free Post-L2 PHOTON C=4 Mode-B prefill (4x KV capacity, 2-4x long-ctx prefill!)
+    int photon_compress    = 4;        // PHOTON compression factor C (2, 4, or 8; default 4)
+    int photon_head_tokens = 256;      // Exact 1x head tokens preserved at prompt start
+    int photon_tail_tokens = 512;      // Exact 1x tail tokens preserved at prompt end
+    int photon_min_tokens  = 2048;     // Minimum prompt tokens before activating PHOTON
 };
 
 struct Qwen4ExpPrefixCacheStats {
@@ -70,6 +75,13 @@ public:
 
     // Prefill `num_tokens` without running the final LM head (for snapshotting shared prefixes).
     void prefill_no_logits(const int64_t* h_tokens, int num_tokens);
+
+    // Training-Free Post-L2 PHOTON Mode-B middle sweep (C=4 default):
+    // Runs L0 -> L1.PLE -> L1 -> L2 at exact 1x, RMS-preserving pools 4->1, then sweeps L3..L47 at 1/C!
+    void forward_photon_middle(const int64_t* h_tokens, int num_tokens);
+
+    bool photon_enabled() const { return enable_photon_; }
+    int  photon_compress() const { return photon_compress_; }
 
     // Zero-VRAM Host-RAM Prefix State Ring Cache (GDN + PLE + QSA INT8 KV snapshots):
     // Restores a 4K-token prefix in ~6 ms (~650K tok/s effective TTFT) with 0 B VRAM cost!
@@ -177,6 +189,11 @@ private:
     void run_hc_mix(const HcWeights& hc, const float* y_prev, const float* post_prev,
                     float* mixed_out, float* post_out, int M, int tok_offset = 0);
     void run_ple_layer(const int64_t* new_tokens, int past_len, int M, bool save_spec_hist);
+    void run_layer_multi(int l, int M, int past_len, float coarse_c,
+                         const float*& pend_y, const float*& pend_post,
+                         float*& cur_post, float*& alt_post, bool save_spec_hist,
+                         double& t_hc, double& t_gdn, double& t_qsa, double& t_router_sh, double& t_moe,
+                         bool prof);
     void forward_chunk(const int64_t* h_tokens, int M, bool compute_logits,
                        float* h_logits_out, int32_t* argmax_out,
                        bool all_token_logits = false, bool save_spec_hist = false);
@@ -298,6 +315,8 @@ private:
         std::vector<__half>  qsa_ks;
         std::vector<__half>  qsa_vs;
         std::vector<__half>  qsa_idx_pool;
+        std::vector<float>   kv_logit_bias;
+        int                  kv_pos   = 0;
         int                  n_blocks = 0;
         uint64_t             last_use = 0;
         size_t               bytes    = 0;
@@ -309,6 +328,15 @@ private:
     uint64_t prefix_hits_ = 0;
     uint64_t prefix_saves_ = 0;
     std::vector<PrefixSnapshot> prefix_ring_;
+
+    // Training-Free Post-L2 PHOTON state (0 B VRAM when enable_photon_ == false!)
+    bool enable_photon_       = false;
+    int  photon_compress_     = 4;
+    int  photon_head_tokens_  = 256;
+    int  photon_tail_tokens_  = 512;
+    int  photon_min_tokens_   = 2048;
+    float* d_kv_logit_bias_   = nullptr; // [max_seq_len_] FP32 (+log(C) for Mode-B coarse slots, 0 for exact)
+    __nv_bfloat16* d_photon_coarse_ = nullptr; // [max_chunk_, hc_flat_dim] BF16 (Stage 1 -> Stage 2 coarse buffer)
 };
 
 } // namespace qwen4exp
