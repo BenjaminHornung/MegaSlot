@@ -199,12 +199,13 @@ void launch_qsa_kv_norm_rope_quant_store(
     const float* k_in,         // [M, H_KV * D]
     const float* v_in,         // [M, H_KV * D]
     const float* k_norm_w,     // [D] F32 (1-centered)
-    int8_t* k_cache,           // [max_seq, H_KV, D]
-    int8_t* v_cache,           // [max_seq, H_KV, D]
-    __half* k_scales,          // [max_seq, H_KV, D/32]
-    __half* v_scales,          // [max_seq, H_KV, D/32]
+    int8_t* k_cache,           // [max_seq, H_KV, D] (INT8) or [max_seq, H_KV, D/2] (K4V4)
+    int8_t* v_cache,           // [max_seq, H_KV, D] (INT8) or [max_seq, H_KV, D/2] (K4V4)
+    __half* k_scales,          // [max_seq, H_KV, D/32] (INT8) or [max_seq, H_KV, 2*(D/32)] (K4V4: scale, min)
+    __half* v_scales,          // [max_seq, H_KV, D/32] (INT8) or [max_seq, H_KV, 2*(D/32)] (K4V4: scale, min)
     int past_len, int M, int max_seq, int H_KV, int D, int rope_dim, float rope_theta, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool use_k4v4 = false);
 
 void launch_qsa_idx_q_norm_rope(
     const float* idx_q_in,     // [M, IDX_Q_HEADS * IDX_D]
@@ -237,16 +238,17 @@ void launch_qsa_idx_score_and_select(
 void launch_qsa_attention_int8(
     const float* q_in,         // [M, H_Q, D]
     const float* q_gate,       // [M, H_Q, D]
-    const int8_t* k_cache,     // [max_seq, H_KV, D]
-    const int8_t* v_cache,     // [max_seq, H_KV, D]
-    const __half* k_scales,    // [max_seq, H_KV, D/32]
-    const __half* v_scales,    // [max_seq, H_KV, D/32]
+    const int8_t* k_cache,     // [max_seq, H_KV, D] (INT8) or [max_seq, H_KV, D/2] (K4V4)
+    const int8_t* v_cache,     // [max_seq, H_KV, D] (INT8) or [max_seq, H_KV, D/2] (K4V4)
+    const __half* k_scales,    // [max_seq, H_KV, D/32] (INT8) or [max_seq, H_KV, 2*(D/32)] (K4V4)
+    const __half* v_scales,    // [max_seq, H_KV, D/32] (INT8) or [max_seq, H_KV, 2*(D/32)] (K4V4)
     const int32_t* topk_blocks,// [M, topk_cap] or nullptr (dense)
     const int32_t* topk_counts,// [M] or nullptr (dense)
     float* out_f32,            // [M, H_Q * D]
     int past_len, int M, int H_Q, int H_KV, int D, int topk_cap, int compress,
     cudaStream_t stream,
-    const float* kv_logit_bias = nullptr);
+    const float* kv_logit_bias = nullptr,
+    bool use_k4v4 = false);
 
 // 8. MoE Router Softmax + Top-K + Renormalize (512 experts -> top-10)
 void launch_router_and_shexp_gate_bf16_m1(
