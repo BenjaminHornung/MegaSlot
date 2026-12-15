@@ -30,6 +30,17 @@ struct DraftModelConfig {
     float rope_theta     = 1000000.0f;
     float rms_norm_eps   = 1e-6f;
     bool rope_neox       = true;
+
+    // Optional Qwen3.5 / Qwen3Next hybrid GDN fields (num_gdn_layers > 0 when present)
+    int num_gdn_layers   = 0;
+    int num_attn_layers  = 0;
+    int gdn_num_k_heads  = 0;
+    int gdn_num_v_heads  = 0;
+    int gdn_head_dim     = 128;
+    int gdn_conv_k       = 4;
+    int gdn_k_dim() const { return gdn_num_k_heads * gdn_head_dim; }
+    int gdn_v_dim() const { return gdn_num_v_heads * gdn_head_dim; }
+    int gdn_qkv_dim() const { return 2 * gdn_k_dim() + gdn_v_dim(); }
 };
 
 // Compact GPU-resident GGUF speculative draft model (supports standard Qwen2 / Qwen3 / Llama GQA
@@ -80,14 +91,28 @@ private:
     };
 
     struct LayerWeights {
+        bool is_gdn = false;
+        int ordinal = 0; // index into GDN state array or Attn KV array
+        bool q_has_gate = false; // Qwen3.5 full-attention interleaved [Q, gate]
+
         float* attn_norm = nullptr;
         float* ffn_norm  = nullptr;
+
+        // Standard / Qwen3.5 GQA Attention weights
         QuantWeight wq, wk, wv, wo;
         float* bq = nullptr;
         float* bk = nullptr;
         float* bv = nullptr;
         float* q_norm = nullptr;
         float* k_norm = nullptr;
+
+        // Qwen3.5 GDN weights (when is_gdn == true)
+        QuantWeight gdn_qkv, gdn_gate, gdn_alpha, gdn_beta, gdn_out;
+        float* gdn_conv1d  = nullptr;
+        float* gdn_a       = nullptr;
+        float* gdn_dt_bias = nullptr;
+        float* gdn_norm    = nullptr;
+
         QuantWeight w_gate, w_up, w_down;
     };
 
@@ -108,8 +133,26 @@ private:
 
     int max_seq_len_ = 0;
     int max_chunk_   = 512;
-    __half* d_k_cache_ = nullptr; // [L, max_seq, n_kv, head_dim]
-    __half* d_v_cache_ = nullptr; // [L, max_seq, n_kv, head_dim]
+    __half* d_k_cache_ = nullptr; // [num_attn, max_seq, n_kv, head_dim]
+    __half* d_v_cache_ = nullptr; // [num_attn, max_seq, n_kv, head_dim]
+
+    // Qwen3.5 GDN recurrent states + 8-slot checkpoint ring for O(1) speculative rewind!
+    static constexpr int GDN_REWIND_RING = 8;
+    float* d_gdn_state_      = nullptr;
+    float* d_gdn_conv_state_ = nullptr;
+    float* d_gdn_state_ring_ = nullptr; // [GDN_REWIND_RING, gdn_state_elems_]
+    float* d_gdn_conv_ring_  = nullptr; // [GDN_REWIND_RING, gdn_conv_elems_]
+    int    gdn_ring_pos_[GDN_REWIND_RING] = {};
+    size_t gdn_state_elems_  = 0;
+    size_t gdn_conv_elems_   = 0;
+    float* d_q_gate_         = nullptr; // [max_chunk, q_dim] (Qwen3.5 gated Q)
+    float* d_gdn_qkv_        = nullptr; // [max_chunk, gdn_qkv_dim]
+    float* d_gdn_z_          = nullptr; // [max_chunk, gdn_v_dim]
+    float* d_gdn_alpha_      = nullptr; // [max_chunk, gdn_v_heads]
+    float* d_gdn_beta_       = nullptr; // [max_chunk, gdn_v_heads]
+    float* d_gdn_g_          = nullptr; // [max_chunk, gdn_v_heads]
+    float* d_gdn_out_        = nullptr; // [max_chunk, gdn_v_dim]
+    void save_gdn_checkpoint(int pos);
 
     int32_t* d_tok_ids_ = nullptr;
     float* d_x_         = nullptr; // [max_chunk, H]

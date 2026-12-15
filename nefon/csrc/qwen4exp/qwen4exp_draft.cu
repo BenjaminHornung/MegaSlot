@@ -63,6 +63,31 @@ void draft_residual_add_kernel(float* __restrict__ x, const float* __restrict__ 
 }
 
 __global__ __launch_bounds__(256)
+void draft_split_qg_kernel(
+    const float* __restrict__ qg_in,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    int M, int n_heads, int D)
+{
+    const size_t idx = size_t(blockIdx.x) * 256 + threadIdx.x;
+    const size_t total = size_t(M) * size_t(n_heads) * size_t(D);
+    if (idx >= total) return;
+    const size_t hd_idx = idx / size_t(D);
+    const size_t d = idx - hd_idx * size_t(D);
+    const size_t src_base = hd_idx * size_t(2 * D);
+    q_out[idx]    = qg_in[src_base + d];
+    gate_out[idx] = qg_in[src_base + size_t(D) + d];
+}
+
+__global__ __launch_bounds__(256)
+void draft_apply_sigmoid_gate_kernel(float* __restrict__ out, const float* __restrict__ gate, size_t n) {
+    const size_t idx = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (idx < n) {
+        out[idx] *= 1.0f / (1.0f + __expf(-gate[idx]));
+    }
+}
+
+__global__ __launch_bounds__(256)
 void draft_q_norm_rope_kernel(
     float* __restrict__ q,
     const float* __restrict__ q_norm,
@@ -257,8 +282,22 @@ void Qwen4ExpDraftModel::release() {
     gguf_.close();
     layers_.clear();
     history_ids_.clear();
+    d_gdn_state_ = d_gdn_conv_state_ = d_gdn_state_ring_ = d_gdn_conv_ring_ = nullptr;
+    d_q_gate_ = d_gdn_qkv_ = d_gdn_z_ = d_gdn_alpha_ = d_gdn_beta_ = d_gdn_g_ = d_gdn_out_ = nullptr;
+    gdn_state_elems_ = gdn_conv_elems_ = 0;
+    for (int i = 0; i < GDN_REWIND_RING; ++i) gdn_ring_pos_[i] = -1;
     cur_pos_ = 0;
     initialized_ = false;
+}
+
+void Qwen4ExpDraftModel::save_gdn_checkpoint(int pos) {
+    if (gdn_state_elems_ == 0 || !d_gdn_state_ring_) return;
+    const int slot = pos & (GDN_REWIND_RING - 1);
+    gdn_ring_pos_[slot] = pos;
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_gdn_state_ring_ + size_t(slot) * gdn_state_elems_, d_gdn_state_,
+                                  gdn_state_elems_ * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_ring_ + size_t(slot) * gdn_conv_elems_, d_gdn_conv_state_,
+                                  gdn_conv_elems_ * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
 }
 
 Qwen4ExpDraftModel::QuantWeight Qwen4ExpDraftModel::upload_tensor(const std::string& name, int rows, int cols) {
@@ -318,6 +357,20 @@ void Qwen4ExpDraftModel::init(const std::string& gguf_path, int max_seq_len, int
     const auto& emb_ti = gguf_.get_tensor("token_embd.weight");
     cfg_.vocab_size = (emb_ti.dims.size() >= 2) ? int(emb_ti.dims[1]) : 0;
 
+    // Detect Qwen3.5 / Qwen3Next hybrid GDN + Attention layers
+    cfg_.num_gdn_layers = 0;
+    cfg_.num_attn_layers = 0;
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        if (gguf_.has_tensor("blk." + std::to_string(l) + ".ssm_a")) ++cfg_.num_gdn_layers;
+        else ++cfg_.num_attn_layers;
+    }
+    if (cfg_.num_gdn_layers > 0) {
+        cfg_.gdn_num_k_heads = int(gguf_.get_int(a + ".ssm.group_count", 16));
+        cfg_.gdn_num_v_heads = int(gguf_.get_int(a + ".ssm.time_step_rank", 16));
+        cfg_.gdn_head_dim    = int(gguf_.get_int(a + ".ssm.state_size", 128));
+        cfg_.gdn_conv_k      = int(gguf_.get_int(a + ".ssm.conv_kernel", 4));
+    }
+
     if (cfg_.num_layers <= 0 || cfg_.hidden_size <= 0 || cfg_.intermediate <= 0 ||
         cfg_.num_heads <= 0 || cfg_.num_kv_heads <= 0 || cfg_.head_dim <= 0 ||
         cfg_.head_dim > 256 || cfg_.vocab_size <= 0) {
@@ -328,24 +381,29 @@ void Qwen4ExpDraftModel::init(const std::string& gguf_path, int max_seq_len, int
     max_seq_len_ = (max_seq_len_ + 31) & ~31;
     max_chunk_   = std::min(512, max_seq_len_);
 
-    // Compute exact tight VRAM requirement so we leave maximum VRAM for Qwen4ExpEngine Tier-0 MoE!
     size_t weight_bytes = 0;
     for (const auto& kv : gguf_.tensors()) {
-        // Norms may expand from F16/BF16 -> F32
         weight_bytes += std::max<size_t>(kv.second.nbytes, 4096) + 512;
     }
-    const size_t kv_bytes = 2ULL * size_t(cfg_.num_layers) * size_t(max_seq_len_) *
+    const size_t kv_bytes = 2ULL * size_t(std::max(1, cfg_.num_attn_layers)) * size_t(max_seq_len_) *
                             size_t(cfg_.num_kv_heads) * size_t(cfg_.head_dim) * sizeof(__half);
+    gdn_state_elems_ = size_t(cfg_.num_gdn_layers) * size_t(cfg_.gdn_num_v_heads) * size_t(cfg_.gdn_head_dim) * size_t(cfg_.gdn_head_dim);
+    gdn_conv_elems_  = size_t(cfg_.num_gdn_layers) * size_t(cfg_.gdn_qkv_dim()) * size_t(std::max(1, cfg_.gdn_conv_k - 1));
+    const size_t gdn_state_bytes = size_t(1 + GDN_REWIND_RING) * (gdn_state_elems_ + gdn_conv_elems_) * sizeof(float);
+
     const int q_dim = cfg_.num_heads * cfg_.head_dim;
     const int kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
-    const int max_act = std::max({cfg_.hidden_size, q_dim, cfg_.intermediate});
-    w_bf16_elems_ = 8ULL << 20; // 16 MiB BF16 GEMM tile scratch
+    const int max_act = std::max({cfg_.hidden_size, 2 * q_dim, cfg_.intermediate, cfg_.gdn_qkv_dim(), cfg_.gdn_v_dim()});
+    w_bf16_elems_ = 8ULL << 20;
+    const size_t gdn_scratch = (cfg_.num_gdn_layers > 0)
+        ? size_t(max_chunk_) * size_t(cfg_.gdn_qkv_dim() + 2 * cfg_.gdn_v_dim() + 3 * cfg_.gdn_num_v_heads) * sizeof(float)
+        : 0;
     const size_t scratch_bytes =
-        size_t(max_chunk_) * size_t(3 * cfg_.hidden_size + 2 * q_dim + 2 * kv_dim + 2 * cfg_.intermediate) * sizeof(float) +
-        size_t(cfg_.vocab_size) * sizeof(float) +
+        size_t(max_chunk_) * size_t(3 * cfg_.hidden_size + 4 * q_dim + 2 * kv_dim + 2 * cfg_.intermediate) * sizeof(float) +
+        gdn_scratch + size_t(cfg_.vocab_size) * sizeof(float) +
         (2ULL * size_t(max_chunk_) * size_t(max_act) + w_bf16_elems_) * sizeof(__nv_bfloat16) +
         (16ULL << 20);
-    const size_t arena_bytes = ((weight_bytes + kv_bytes + scratch_bytes) + ((4ULL << 20) - 1)) & ~((4ULL << 20) - 1);
+    const size_t arena_bytes = ((weight_bytes + kv_bytes + gdn_state_bytes + scratch_bytes) + ((4ULL << 20) - 1)) & ~((4ULL << 20) - 1);
 
     arena_.init(device_id, arena_bytes);
 
@@ -353,7 +411,7 @@ void Qwen4ExpDraftModel::init(const std::string& gguf_path, int max_seq_len, int
     if (gguf_.has_tensor("output.weight")) {
         w_output_ = upload_tensor("output.weight", cfg_.vocab_size, cfg_.hidden_size);
     } else {
-        w_output_ = w_embd_; // tied embeddings
+        w_output_ = w_embd_;
     }
     w_out_norm_ = upload_f32_optional("output_norm.weight");
     if (!w_out_norm_) {
@@ -361,34 +419,74 @@ void Qwen4ExpDraftModel::init(const std::string& gguf_path, int max_seq_len, int
     }
 
     layers_.resize(size_t(cfg_.num_layers));
+    int gdn_ord = 0, attn_ord = 0;
+    bool any_q_gate = false;
     for (int l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];
         const std::string p = "blk." + std::to_string(l) + ".";
         lw.attn_norm = upload_f32_optional(p + "attn_norm.weight");
         lw.ffn_norm  = upload_f32_optional(p + "ffn_norm.weight");
-        lw.wq = upload_tensor(p + "attn_q.weight", q_dim, cfg_.hidden_size);
-        lw.wk = upload_tensor(p + "attn_k.weight", kv_dim, cfg_.hidden_size);
-        lw.wv = upload_tensor(p + "attn_v.weight", kv_dim, cfg_.hidden_size);
-        lw.wo = upload_tensor(p + "attn_output.weight", cfg_.hidden_size, q_dim);
-        lw.bq = upload_f32_optional(p + "attn_q.bias");
-        lw.bk = upload_f32_optional(p + "attn_k.bias");
-        lw.bv = upload_f32_optional(p + "attn_v.bias");
-        lw.q_norm = upload_f32_optional(p + "attn_q_norm.weight");
-        lw.k_norm = upload_f32_optional(p + "attn_k_norm.weight");
+        if (!lw.ffn_norm) lw.ffn_norm = upload_f32_optional(p + "post_attention_norm.weight");
+
+        if (gguf_.has_tensor(p + "ssm_a")) {
+            lw.is_gdn = true;
+            lw.ordinal = gdn_ord++;
+            lw.gdn_qkv     = upload_tensor(p + "attn_qkv.weight", cfg_.gdn_qkv_dim(), cfg_.hidden_size);
+            lw.gdn_gate    = upload_tensor(p + "attn_gate.weight", cfg_.gdn_v_dim(), cfg_.hidden_size);
+            lw.gdn_alpha   = upload_tensor(p + "ssm_alpha.weight", cfg_.gdn_num_v_heads, cfg_.hidden_size);
+            lw.gdn_beta    = upload_tensor(p + "ssm_beta.weight", cfg_.gdn_num_v_heads, cfg_.hidden_size);
+            lw.gdn_out     = upload_tensor(p + "ssm_out.weight", cfg_.hidden_size, cfg_.gdn_v_dim());
+            lw.gdn_conv1d  = upload_f32_optional(p + "ssm_conv1d.weight");
+            lw.gdn_a       = upload_f32_optional(p + "ssm_a");
+            lw.gdn_dt_bias = upload_f32_optional(p + "ssm_dt.bias");
+            lw.gdn_norm    = upload_f32_optional(p + "ssm_norm.weight");
+        } else {
+            lw.is_gdn = false;
+            lw.ordinal = attn_ord++;
+            const auto& qi = gguf_.get_tensor(p + "attn_q.weight");
+            const int q_rows = (qi.dims.size() >= 2) ? int(qi.dims[1]) : q_dim;
+            lw.q_has_gate = (q_rows == 2 * q_dim);
+            if (lw.q_has_gate) any_q_gate = true;
+            lw.wq = upload_tensor(p + "attn_q.weight", q_rows, cfg_.hidden_size);
+            lw.wk = upload_tensor(p + "attn_k.weight", kv_dim, cfg_.hidden_size);
+            lw.wv = upload_tensor(p + "attn_v.weight", kv_dim, cfg_.hidden_size);
+            lw.wo = upload_tensor(p + "attn_output.weight", cfg_.hidden_size, q_dim);
+            lw.bq = upload_f32_optional(p + "attn_q.bias");
+            lw.bk = upload_f32_optional(p + "attn_k.bias");
+            lw.bv = upload_f32_optional(p + "attn_v.bias");
+            lw.q_norm = upload_f32_optional(p + "attn_q_norm.weight");
+            lw.k_norm = upload_f32_optional(p + "attn_k_norm.weight");
+        }
         lw.w_gate = upload_tensor(p + "ffn_gate.weight", cfg_.intermediate, cfg_.hidden_size);
         lw.w_up   = upload_tensor(p + "ffn_up.weight", cfg_.intermediate, cfg_.hidden_size);
         lw.w_down = upload_tensor(p + "ffn_down.weight", cfg_.hidden_size, cfg_.intermediate);
     }
 
-    const size_t kv_elems = size_t(cfg_.num_layers) * size_t(max_seq_len_) *
+    const size_t kv_elems = size_t(std::max(1, cfg_.num_attn_layers)) * size_t(max_seq_len_) *
                             size_t(cfg_.num_kv_heads) * size_t(cfg_.head_dim);
     d_k_cache_ = arena_.alloc_typed<__half>(kv_elems, "draft_k_cache");
     d_v_cache_ = arena_.alloc_typed<__half>(kv_elems, "draft_v_cache");
 
+    if (cfg_.num_gdn_layers > 0) {
+        d_gdn_state_      = arena_.alloc_typed<float>(gdn_state_elems_, "draft_gdn_state");
+        d_gdn_conv_state_ = arena_.alloc_typed<float>(gdn_conv_elems_, "draft_gdn_conv");
+        d_gdn_state_ring_ = arena_.alloc_typed<float>(size_t(GDN_REWIND_RING) * gdn_state_elems_, "draft_gdn_ring");
+        d_gdn_conv_ring_  = arena_.alloc_typed<float>(size_t(GDN_REWIND_RING) * gdn_conv_elems_, "draft_gdn_conv_ring");
+        d_gdn_qkv_        = arena_.alloc_typed<float>(size_t(max_chunk_) * cfg_.gdn_qkv_dim(), "draft_gdn_qkv");
+        d_gdn_z_          = arena_.alloc_typed<float>(size_t(max_chunk_) * cfg_.gdn_v_dim(), "draft_gdn_z");
+        d_gdn_alpha_      = arena_.alloc_typed<float>(size_t(max_chunk_) * cfg_.gdn_num_v_heads, "draft_gdn_alpha");
+        d_gdn_beta_       = arena_.alloc_typed<float>(size_t(max_chunk_) * cfg_.gdn_num_v_heads, "draft_gdn_beta");
+        d_gdn_g_          = arena_.alloc_typed<float>(size_t(max_chunk_) * cfg_.gdn_num_v_heads, "draft_gdn_g");
+        d_gdn_out_        = arena_.alloc_typed<float>(size_t(max_chunk_) * cfg_.gdn_v_dim(), "draft_gdn_out");
+    }
+
     d_tok_ids_  = arena_.alloc_typed<int32_t>(max_chunk_, "draft_tok_ids");
     d_x_        = arena_.alloc_typed<float>(size_t(max_chunk_) * cfg_.hidden_size, "draft_x");
     d_norm_     = arena_.alloc_typed<float>(size_t(max_chunk_) * cfg_.hidden_size, "draft_norm");
-    d_q_        = arena_.alloc_typed<float>(size_t(max_chunk_) * q_dim, "draft_q");
+    d_q_        = arena_.alloc_typed<float>(size_t(max_chunk_) * (any_q_gate ? 2 * q_dim : q_dim), "draft_q");
+    if (any_q_gate) {
+        d_q_gate_ = arena_.alloc_typed<float>(size_t(max_chunk_) * q_dim, "draft_q_gate");
+    }
     d_k_        = arena_.alloc_typed<float>(size_t(max_chunk_) * kv_dim, "draft_k");
     d_v_        = arena_.alloc_typed<float>(size_t(max_chunk_) * kv_dim, "draft_v");
     d_attn_out_ = arena_.alloc_typed<float>(size_t(max_chunk_) * q_dim, "draft_attn_out");
@@ -402,9 +500,9 @@ void Qwen4ExpDraftModel::init(const std::string& gguf_path, int max_seq_len, int
     d_w_bf16_ = arena_.alloc_typed<__nv_bfloat16>(w_bf16_elems_, "draft_w_bf16");
     d_y_bf16_ = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * max_act, "draft_y_bf16");
 
-    std::printf("[Qwen4ExpDraft] Loaded %s (arch=%s, L=%d, H=%d, FF=%d, Q=%d/KV=%d, D=%d, V=%d, max_seq=%d, VRAM=%.1f MiB)\n",
-                cfg_.name.c_str(), cfg_.arch.c_str(), cfg_.num_layers, cfg_.hidden_size,
-                cfg_.intermediate, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim,
+    std::printf("[Qwen4ExpDraft] Loaded %s (arch=%s, L=%d [%d GDN + %d Attn], H=%d, FF=%d, Q=%d/KV=%d, D=%d, V=%d, max_seq=%d, VRAM=%.1f MiB)\n",
+                cfg_.name.c_str(), cfg_.arch.c_str(), cfg_.num_layers, cfg_.num_gdn_layers, cfg_.num_attn_layers,
+                cfg_.hidden_size, cfg_.intermediate, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim,
                 cfg_.vocab_size, max_seq_len_, double(arena_.used()) / (1024.0 * 1024.0));
 
     reset();
@@ -414,10 +512,34 @@ void Qwen4ExpDraftModel::init(const std::string& gguf_path, int max_seq_len, int
 void Qwen4ExpDraftModel::reset() {
     cur_pos_ = 0;
     history_ids_.clear();
+    for (int i = 0; i < GDN_REWIND_RING; ++i) gdn_ring_pos_[i] = -1;
+    if (d_gdn_state_) {
+        HF_CUDA_CHECK(cudaMemsetAsync(d_gdn_state_, 0, gdn_state_elems_ * sizeof(float), stream_));
+    }
+    if (d_gdn_conv_state_) {
+        HF_CUDA_CHECK(cudaMemsetAsync(d_gdn_conv_state_, 0, gdn_conv_elems_ * sizeof(float), stream_));
+    }
+    if (d_gdn_state_) save_gdn_checkpoint(0);
 }
 
 void Qwen4ExpDraftModel::rewind_to(int new_pos) {
     new_pos = std::clamp(new_pos, 0, cur_pos_);
+    if (new_pos == cur_pos_) return;
+    if (cfg_.num_gdn_layers > 0 && d_gdn_state_ring_) {
+        const int slot = new_pos & (GDN_REWIND_RING - 1);
+        if (gdn_ring_pos_[slot] == new_pos) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_gdn_state_, d_gdn_state_ring_ + size_t(slot) * gdn_state_elems_,
+                                          gdn_state_elems_ * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state_, d_gdn_conv_ring_ + size_t(slot) * gdn_conv_elems_,
+                                          gdn_conv_elems_ * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            cur_pos_ = new_pos;
+            if (history_ids_.size() > size_t(new_pos)) history_ids_.resize(size_t(new_pos));
+            return;
+        }
+        // Outside ring window: reset GDN cleanly so sync_history replays from 0
+        reset();
+        return;
+    }
     cur_pos_ = new_pos;
     if (history_ids_.size() > size_t(new_pos)) {
         history_ids_.resize(size_t(new_pos));
@@ -454,31 +576,67 @@ int32_t Qwen4ExpDraftModel::forward_chunk(const int64_t* h_tokens, int M, bool c
         const auto& lw = layers_[l];
         draft_rmsnorm_kernel<<<M, 256, 0, stream_>>>(d_x_, lw.attn_norm, d_norm_, M, H, cfg_.rms_norm_eps);
 
-        ggml_q::launch_ggml_linear(lw.wq.type, lw.wq.ptr, d_norm_, d_q_, M, q_dim, H,
-                                   d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        ggml_q::launch_ggml_linear(lw.wk.type, lw.wk.ptr, d_norm_, d_k_, M, kv_dim, H,
-                                   d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        ggml_q::launch_ggml_linear(lw.wv.type, lw.wv.ptr, d_norm_, d_v_, M, kv_dim, H,
-                                   d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        if (lw.is_gdn) {
+            const int go = lw.ordinal;
+            const int C  = cfg_.gdn_qkv_dim();
+            const int VH = cfg_.gdn_num_v_heads;
+            const int KH = cfg_.gdn_num_k_heads;
+            const int GD = cfg_.gdn_head_dim;
+            const int VD = cfg_.gdn_v_dim();
+            float* conv_st = d_gdn_conv_state_ + size_t(go) * size_t(C) * size_t(std::max(1, cfg_.gdn_conv_k - 1));
+            float* ssm_st  = d_gdn_state_      + size_t(go) * size_t(VH) * size_t(GD) * size_t(GD);
 
-        if (lw.bq) draft_add_bias_kernel<<<int((size_t(M) * q_dim + 255) / 256), 256, 0, stream_>>>(d_q_, lw.bq, M, q_dim);
-        if (lw.bk) draft_add_bias_kernel<<<int((size_t(M) * kv_dim + 255) / 256), 256, 0, stream_>>>(d_k_, lw.bk, M, kv_dim);
-        if (lw.bv) draft_add_bias_kernel<<<int((size_t(M) * kv_dim + 255) / 256), 256, 0, stream_>>>(d_v_, lw.bv, M, kv_dim);
+            ggml_q::launch_ggml_linear(lw.gdn_qkv.type, lw.gdn_qkv.ptr, d_norm_, d_gdn_qkv_, M, C, H,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            ggml_q::launch_ggml_linear(lw.gdn_gate.type, lw.gdn_gate.ptr, d_norm_, d_gdn_z_, M, VD, H,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            launch_gdn_conv1d_silu(d_gdn_qkv_, lw.gdn_conv1d, conv_st, M, C, stream_);
+            ggml_q::launch_ggml_linear(lw.gdn_alpha.type, lw.gdn_alpha.ptr, d_norm_, d_gdn_alpha_, M, VH, H,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            ggml_q::launch_ggml_linear(lw.gdn_beta.type, lw.gdn_beta.ptr, d_norm_, d_gdn_beta_, M, VH, H,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            launch_gdn_compute_gates(d_gdn_alpha_, d_gdn_beta_, lw.gdn_a, lw.gdn_dt_bias,
+                                     d_gdn_g_, d_gdn_beta_, M, VH, stream_);
+            launch_gdn_recurrence(d_gdn_qkv_, d_gdn_g_, d_gdn_beta_, ssm_st, d_gdn_out_, M, KH, VH, GD, stream_);
+            launch_gdn_norm_and_gate(d_gdn_out_, d_gdn_z_, lw.gdn_norm, M, VH, GD, cfg_.rms_norm_eps, stream_);
+            ggml_q::launch_ggml_linear(lw.gdn_out.type, lw.gdn_out.ptr, d_gdn_out_, d_proj_, M, H, VD,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        } else {
+            const int q_rows = lw.q_has_gate ? (2 * q_dim) : q_dim;
+            ggml_q::launch_ggml_linear(lw.wq.type, lw.wq.ptr, d_norm_, d_q_, M, q_rows, H,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            if (lw.q_has_gate) {
+                const size_t qn = size_t(M) * size_t(q_dim);
+                draft_split_qg_kernel<<<int((qn + 255) / 256), 256, 0, stream_>>>(d_q_, d_attn_out_, d_q_gate_, M, HQ, D);
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_q_, d_attn_out_, qn * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            }
+            ggml_q::launch_ggml_linear(lw.wk.type, lw.wk.ptr, d_norm_, d_k_, M, kv_dim, H,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            ggml_q::launch_ggml_linear(lw.wv.type, lw.wv.ptr, d_norm_, d_v_, M, kv_dim, H,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
 
-        const int t_d = std::max(32, ((D + 31) / 32) * 32);
-        __half* k_lay = d_k_cache_ + size_t(l) * kv_layer_stride;
-        __half* v_lay = d_v_cache_ + size_t(l) * kv_layer_stride;
+            if (lw.bq) draft_add_bias_kernel<<<int((size_t(M) * q_dim + 255) / 256), 256, 0, stream_>>>(d_q_, lw.bq, M, q_dim);
+            if (lw.bk) draft_add_bias_kernel<<<int((size_t(M) * kv_dim + 255) / 256), 256, 0, stream_>>>(d_k_, lw.bk, M, kv_dim);
+            if (lw.bv) draft_add_bias_kernel<<<int((size_t(M) * kv_dim + 255) / 256), 256, 0, stream_>>>(d_v_, lw.bv, M, kv_dim);
 
-        draft_q_norm_rope_kernel<<<dim3(M, HQ), t_d, 0, stream_>>>(
-            d_q_, lw.q_norm, past_len, M, HQ, D, cfg_.rope_dim, cfg_.rope_theta, cfg_.rms_norm_eps, cfg_.rope_neox);
-        draft_kv_norm_rope_store_kernel<<<dim3(M, HKV), t_d, 0, stream_>>>(
-            d_k_, d_v_, lw.k_norm, k_lay, v_lay, past_len, M, max_seq_len_, HKV, D,
-            cfg_.rope_dim, cfg_.rope_theta, cfg_.rms_norm_eps, cfg_.rope_neox);
-        draft_gqa_attention_fp16_kernel<<<dim3(M, HQ), t_d, 0, stream_>>>(
-            d_q_, k_lay, v_lay, d_attn_out_, past_len, M, HQ, HKV, D);
+            const int t_d = std::max(32, ((D + 31) / 32) * 32);
+            __half* k_lay = d_k_cache_ + size_t(lw.ordinal) * kv_layer_stride;
+            __half* v_lay = d_v_cache_ + size_t(lw.ordinal) * kv_layer_stride;
 
-        ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_proj_, M, H, q_dim,
-                                   d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            draft_q_norm_rope_kernel<<<dim3(M, HQ), t_d, 0, stream_>>>(
+                d_q_, lw.q_norm, past_len, M, HQ, D, cfg_.rope_dim, cfg_.rope_theta, cfg_.rms_norm_eps, cfg_.rope_neox);
+            draft_kv_norm_rope_store_kernel<<<dim3(M, HKV), t_d, 0, stream_>>>(
+                d_k_, d_v_, lw.k_norm, k_lay, v_lay, past_len, M, max_seq_len_, HKV, D,
+                cfg_.rope_dim, cfg_.rope_theta, cfg_.rms_norm_eps, cfg_.rope_neox);
+            draft_gqa_attention_fp16_kernel<<<dim3(M, HQ), t_d, 0, stream_>>>(
+                d_q_, k_lay, v_lay, d_attn_out_, past_len, M, HQ, HKV, D);
+            if (lw.q_has_gate) {
+                const size_t qn = size_t(M) * size_t(q_dim);
+                draft_apply_sigmoid_gate_kernel<<<int((qn + 255) / 256), 256, 0, stream_>>>(d_attn_out_, d_q_gate_, qn);
+            }
+            ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_proj_, M, H, q_dim,
+                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        }
         draft_residual_add_kernel<<<int((size_t(M) * H + 255) / 256), 256, 0, stream_>>>(d_x_, d_proj_, size_t(M) * H);
 
         // MLP
@@ -500,6 +658,7 @@ int32_t Qwen4ExpDraftModel::forward_chunk(const int64_t* h_tokens, int M, bool c
     }
 
     cur_pos_ += M;
+    save_gdn_checkpoint(cur_pos_);
     int32_t out_tok = 0;
     if (compute_logits) {
         const float* last_x = d_x_ + size_t(M - 1) * size_t(H);
