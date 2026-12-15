@@ -4,7 +4,7 @@
 
 #include <cmath>
 #include <stdexcept>
-
+#include <cstdlib>
 namespace hf {
 
 // ============================================================================
@@ -276,6 +276,146 @@ void gr_apply_rmsnorm_inject_4h_kernel(
             float sum = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) sum += s_inj[tid][w];
+            const float x = sum * 0.25f;
+            out_post_f32[m * 4 + tid] = 2.0f / (1.0f + __expf(-x));
+        }
+    }
+}
+
+static inline bool gr_hc_rms4_singlepass_enabled() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_HIP_HC_RMS4_SINGLEPASS");
+        if (s && *s) return std::atoi(s) != 0;
+        return true;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+// Single-pass variant of gr_apply_rmsnorm_inject_4h_kernel: all 4 streams share
+// one RMS-reduction pass (three barriers total instead of 13 on the inject path)
+// and use 144 B shared memory. Arithmetic and reduction order match the original.
+__global__ __launch_bounds__(256)
+void gr_apply_rmsnorm_inject_4h_singlepass_kernel(
+    float* __restrict__ streams,          // [M, 4, 2048] FP32
+    const float* __restrict__ y_prev,     // [M, 2048] or nullptr
+    const float* __restrict__ post_prev,  // [M, 4] or nullptr
+    const half* __restrict__ norm_w_p1,   // [4, 2048] FP16
+    const half* __restrict__ inject_w,    // [4, 8192] FP16 or nullptr
+    half* __restrict__ normed_f16,        // [M, 8192] FP16
+    float* __restrict__ out_post_f32,     // [M, 4] FP32 or nullptr
+    int M
+) {
+    constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x; // 0..255
+    const int d0  = tid * 8;
+
+    float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 y1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (y_prev != nullptr) {
+        y0 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0);
+        y1 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0 + 4);
+    }
+
+    __shared__ float s_red[4][8]; // per-head warp partials, reused for inject partials
+    __shared__ float s_inv[4];    // per-head rsqrt scale (total 144 B)
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool do_inj = (inject_w != nullptr && out_post_f32 != nullptr);
+    float4 v0h[4], v1h[4];
+
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float* s_ptr = streams + (static_cast<size_t>(m) * 4 + h) * D + d0;
+        float4 v0 = *reinterpret_cast<const float4*>(s_ptr);
+        float4 v1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+
+        if (y_prev != nullptr) {
+            const float p = post_prev[m * 4 + h];
+            v0.x += p * y0.x; v0.y += p * y0.y; v0.z += p * y0.z; v0.w += p * y0.w;
+            v1.x += p * y1.x; v1.y += p * y1.y; v1.z += p * y1.z; v1.w += p * y1.w;
+            *reinterpret_cast<float4*>(s_ptr)     = v0;
+            *reinterpret_cast<float4*>(s_ptr + 4) = v1;
+        }
+        v0h[h] = v0;
+        v1h[h] = v1;
+
+        float sq = v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w
+                 + v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if ((tid & 31) == 0) s_red[h][tid >> 5] = sq;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int h = tid >> 3;
+        const int w = tid & 7;
+        float val = s_red[h][w];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, off, 8);
+        if (w == 0) s_inv[h] = rsqrtf(val / float(D) + ModelConfig::RMS_NORM_EPS);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float inv = s_inv[h];
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w_p1 + h * D + d0));
+        const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
+        const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
+        const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
+        const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
+        const float4 v0 = v0h[h];
+        const float4 v1 = v1h[h];
+
+        half2 h0 = __floats2half2_rn(v0.x * inv * __low2float(w0), v0.y * inv * __high2float(w0));
+        half2 h1 = __floats2half2_rn(v0.z * inv * __low2float(w1), v0.w * inv * __high2float(w1));
+        half2 h2 = __floats2half2_rn(v1.x * inv * __low2float(w2), v1.y * inv * __high2float(w2));
+        half2 h3 = __floats2half2_rn(v1.z * inv * __low2float(w3), v1.w * inv * __high2float(w3));
+
+        uint4 hv;
+        hv.x = *reinterpret_cast<const uint32_t*>(&h0);
+        hv.y = *reinterpret_cast<const uint32_t*>(&h1);
+        hv.z = *reinterpret_cast<const uint32_t*>(&h2);
+        hv.w = *reinterpret_cast<const uint32_t*>(&h3);
+        *reinterpret_cast<uint4*>(normed_f16 + (static_cast<size_t>(m) * 4 + h) * D + d0) = hv;
+
+        if (do_inj) {
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            const float2 f2 = __half22float2(h2);
+            const float2 f3 = __half22float2(h3);
+            const int flat_off = h * D + d0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 iv = __ldg(reinterpret_cast<const uint4*>(inject_w + j * ModelConfig::HC_FLAT_DIM + flat_off));
+                const float2 i0 = __half22float2(*reinterpret_cast<const half2*>(&iv.x));
+                const float2 i1 = __half22float2(*reinterpret_cast<const half2*>(&iv.y));
+                const float2 i2 = __half22float2(*reinterpret_cast<const half2*>(&iv.z));
+                const float2 i3 = __half22float2(*reinterpret_cast<const half2*>(&iv.w));
+                inj_acc[j] = fmaf(f0.x, i0.x, fmaf(f0.y, i0.y, fmaf(f1.x, i1.x, fmaf(f1.y, i1.y,
+                             fmaf(f2.x, i2.x, fmaf(f2.y, i2.y, fmaf(f3.x, i3.x, fmaf(f3.y, i3.y, inj_acc[j]))))))));
+            }
+        }
+    }
+
+    if (do_inj) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = inj_acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if ((tid & 31) == 0) s_red[j][tid >> 5] = v;
+        }
+        __syncthreads();
+        if (tid < 4) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += s_red[tid][w];
             const float x = sum * 0.25f;
             out_post_f32[m * 4 + tid] = 2.0f / (1.0f + __expf(-x));
         }
@@ -1316,10 +1456,17 @@ void launch_gated_residual_mix(
 
     // Step 1: optional fused residual apply_ + per-stream FP32 RMSNorm (1 + w)
     if (M > max_mma_m) {
-        gr_apply_rmsnorm_inject_4h_kernel<<<M, 256, 0, stream>>>(
-            streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
-            gr.has_inject ? gr.inject : nullptr, normed_f16,
-            gr.has_inject ? out_post_f32 : nullptr, M);
+        if (gr_hc_rms4_singlepass_enabled()) {
+            gr_apply_rmsnorm_inject_4h_singlepass_kernel<<<M, 256, 0, stream>>>(
+                streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
+                gr.has_inject ? gr.inject : nullptr, normed_f16,
+                gr.has_inject ? out_post_f32 : nullptr, M);
+        } else {
+            gr_apply_rmsnorm_inject_4h_kernel<<<M, 256, 0, stream>>>(
+                streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
+                gr.has_inject ? gr.inject : nullptr, normed_f16,
+                gr.has_inject ? out_post_f32 : nullptr, M);
+        }
     } else {
         dim3 grid_norm(M, ModelConfig::HC_MULT);
         gr_apply_and_rmsnorm_kernel<<<grid_norm, 256, 0, stream>>>(
