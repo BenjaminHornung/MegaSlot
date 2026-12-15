@@ -85,6 +85,37 @@ void launch_hc_up_mix_q8_small_m(
     float* mixed_out,          // [M, H] F32
     int M, int H, int R, int hc_mult, cudaStream_t stream);
 
+// 4e. Opt-in Fused M=1 & Small-M (2 <= M <= 8) Q4_0 HC fast-paths (-300 MiB further VRAM!)
+void launch_hc_down_inject_q4_m1(
+    const void* w_down_q4,     // [R, F] GGML Q4_0
+    const void* w_inject_q4,   // [hc_mult, F] GGML Q4_0 or nullptr
+    const float* normed_f32,   // [F] F32
+    float* down_t_out,         // [R] F32
+    float* post_out,           // [hc_mult] F32 or nullptr
+    int R, int F, int hc_mult, cudaStream_t stream);
+
+void launch_hc_up_mix_q4_m1(
+    const void* w_up_q4,       // [hc_mult * H, R] GGML Q4_0
+    const float* down_t_f32,   // [R] F32
+    const float* normed_f32,   // [hc_mult * H] F32
+    float* mixed_out,          // [H] F32
+    int H, int R, int hc_mult, cudaStream_t stream);
+
+void launch_hc_down_inject_q4_small_m(
+    const void* w_down_q4,     // [R, F] GGML Q4_0
+    const void* w_inject_q4,   // [hc_mult, F] GGML Q4_0 or nullptr
+    const float* normed_f32,   // [M, F] F32
+    float* down_t_out,         // [M, R] F32
+    float* post_out,           // [M, hc_mult] F32 or nullptr
+    int M, int R, int F, int hc_mult, cudaStream_t stream);
+
+void launch_hc_up_mix_q4_small_m(
+    const void* w_up_q4,       // [hc_mult * H, R] GGML Q4_0
+    const float* down_t_f32,   // [M, R] F32
+    const float* normed_f32,   // [M, hc_mult * H] F32
+    float* mixed_out,          // [M, H] F32
+    int M, int H, int R, int hc_mult, cudaStream_t stream);
+
 // 5. PLE (Per-Layer N-Gram Embedding) kernels
 void launch_ple_norm_dot_gate(
     const float* key_raw,      // [M, hc_mult, H]
@@ -218,6 +249,14 @@ void launch_qsa_attention_int8(
 // 8. MoE Router Softmax + Top-K + Renormalize (512 experts -> top-10)
 void launch_router_and_shexp_gate_bf16_m1(
     const void* w_router_bf16,     // [num_experts, H] BF16
+    const void* w_shexp_gate_bf16, // [1, H] BF16
+    const float* x_f32,            // [H] F32
+    float* router_logits_out,      // [num_experts] F32
+    float* shexp_logit_out,        // [1] F32
+    int num_experts, int H, cudaStream_t stream);
+
+void launch_router_and_shexp_gate_q8_m1(
+    const void* w_router_q8,       // [num_experts, H] GGML Q8_0
     const void* w_shexp_gate_bf16, // [1, H] BF16
     const float* x_f32,            // [H] F32
     float* router_logits_out,      // [num_experts] F32
