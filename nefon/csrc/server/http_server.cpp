@@ -592,7 +592,6 @@ struct BatchJob {
     int batch_steps = 0;
 
     std::atomic<bool> cancel{false};
-    std::function<bool()> is_disconnected;
 
     bool pop_next(int64_t& out_tok) {
         std::unique_lock<std::mutex> lk(mtx);
@@ -712,18 +711,17 @@ struct OpenAiHttpServer::BatchScheduler {
             BusyGuard bg(owner.busy_);
 
             while (true) {
-                // 1. Evict cancelled/disconnected active jobs
+                // 1. Evict cancelled active jobs
                 for (size_t i = active.size(); i-- > 0;) {
                     auto& a = active[i];
-                    const bool disc = (a.job->is_disconnected && a.job->is_disconnected());
-                    if (a.job->cancel.load(std::memory_order_acquire) || disc) {
-                        evict_idx(i, disc && !a.job->cancel.load(std::memory_order_acquire));
+                    if (a.job->cancel.load(std::memory_order_acquire)) {
+                        evict_idx(i, false);
                     }
                 }
 
-                // 2. Admit pending jobs into free slots (yield if idle & exclusive waiter present)
+                // 2. Admit pending jobs into free slots (stop admitting once an exclusive waiter arrives)
                 while (static_cast<int>(active.size()) < max_slots) {
-                    if (active.empty() && owner.exclusive_waiters_.load(std::memory_order_acquire) > 0) break;
+                    if (owner.exclusive_waiters_.load(std::memory_order_acquire) > 0) break;
                     std::shared_ptr<BatchJob> next_job;
                     {
                         std::lock_guard<std::mutex> lk(mtx);
@@ -731,9 +729,8 @@ struct OpenAiHttpServer::BatchScheduler {
                         next_job = std::move(pending.front());
                         pending.pop_front();
                     }
-                    const bool disc = (next_job->is_disconnected && next_job->is_disconnected());
-                    if (next_job->cancel.load(std::memory_order_acquire) || disc) {
-                        finish_job(next_job, disc);
+                    if (next_job->cancel.load(std::memory_order_acquire)) {
+                        finish_job(next_job, false);
                         continue;
                     }
                     const int s = pick_free_slot();
@@ -747,8 +744,7 @@ struct OpenAiHttpServer::BatchScheduler {
                         auto tp0 = std::chrono::steady_clock::now();
                         int restored = 0;
                         CancelScope cancel(owner.engine_, [next_job]() {
-                            return next_job->cancel.load(std::memory_order_acquire) ||
-                                   (next_job->is_disconnected && next_job->is_disconnected());
+                            return next_job->cancel.load(std::memory_order_acquire);
                         });
                         if (s == 0 && active.empty()) {
                             restored = owner.engine_.prefill_with_prefix_cache(
@@ -880,12 +876,12 @@ struct OpenAiHttpServer::BatchScheduler {
                             const int64_t tid = nxt_toks[m];
                             a.pending_tok = tid;
                             ++a.emitted;
-                            ++a.job->batch_steps;
                             const bool finished = owner.tok_.is_stop_token(tid) ||
                                                   a.emitted >= a.job->max_tokens ||
                                                   owner.engine_.slot_seq_len(a.slot) + 1 >= slot_cap;
                             {
                                 std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                ++a.job->batch_steps;
                                 a.job->token_q.push_back(tid);
                                 a.job->cv.notify_all();
                             }
@@ -1348,7 +1344,6 @@ void OpenAiHttpServer::run() {
                     job->has_explicit_seed = has_explicit_seed;
                     job->is_anthropic = false;
                     job->rseq = rseq;
-                    job->is_disconnected = [&req]() { return req.is_connection_closed(); };
 
                     scheduler_->submit(job);
 
@@ -1685,7 +1680,6 @@ void OpenAiHttpServer::run() {
                         job->has_explicit_seed = has_explicit_seed;
                         job->is_anthropic = false;
                         job->rseq = rseq;
-                        job->is_disconnected = [&sink]() { return !sink.is_writable(); };
 
                         auto t_start = std::chrono::steady_clock::now();
                         scheduler_->submit(job);

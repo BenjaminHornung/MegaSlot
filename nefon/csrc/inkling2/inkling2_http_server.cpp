@@ -803,7 +803,7 @@ struct Inkling2HttpServer::BatchScheduler {
 
                 // 2. Admit pending jobs into free slots
                 while (static_cast<int>(active.size()) < max_slots) {
-                    if (active.empty() && owner.exclusive_waiters_.load(std::memory_order_acquire) > 0) break;
+                    if (owner.exclusive_waiters_.load(std::memory_order_acquire) > 0) break;
                     std::shared_ptr<Ink2BatchJob> next_job;
                     {
                         std::lock_guard<std::mutex> lk(mtx);
@@ -1503,12 +1503,16 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         return res;
     }
 
+    bool handed_off_to_batch = false;
     busy_.store(true, std::memory_order_relaxed);
     LiveTelemetry::ActiveGuard tguard(telemetry_);
     struct BusyReset {
         std::atomic<bool>& b;
-        ~BusyReset() { b.store(false, std::memory_order_relaxed); }
-    } busy_reset{busy_};
+        const bool& handed_off;
+        ~BusyReset() {
+            if (!handed_off) b.store(false, std::memory_order_relaxed);
+        }
+    } busy_reset{busy_, handed_off_to_batch};
     telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
     Inkling2GenResult res;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1616,7 +1620,6 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         return inject_sequence(forced_close_think_, next_tok);
     };
 
-    bool handed_off_to_batch = false;
     int32_t pending_tok = sample_logits(logits.data(), V, params.temperature, params.top_p, params.top_k, rng);
     while (int(res.gen_ids.size()) < max_tokens) {
         if (tok_.is_stop_token(pending_tok)) {

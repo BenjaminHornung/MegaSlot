@@ -1332,26 +1332,39 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
     }
 
     // If the target model stores unembed exclusively in EXL3 format, build a compact Q4_0 (~259 MiB)
-    // or INT8 (~440 MiB, via NEFON_DSPARK_UNEMBED_I8=1) shadow on GPU for fast D-Spark scoring.
+    // or INT8 (~440 MiB, via NEFON_DSPARK_UNEMBED_I8=1) shadow on GPU in 4096-row chunks (~18 MiB temp)
+    // so 24 GB CUDA GPUs never OOM outside the static arena.
     if (engine.unembed_weight() == nullptr &&
         engine.unembed_q4().w == nullptr &&
         engine.unembed_i8().w == nullptr &&
         engine.unembed_exl3().trellis != nullptr) {
         const auto& ux = engine.unembed_exl3();
-        __nv_bfloat16* tmp_u_bf16 = nullptr;
-        HF_CUDA_CHECK(cudaMalloc(&tmp_u_bf16, size_t(ux.out_features) * ux.in_features * sizeof(__nv_bfloat16)));
-        launch_exl3_dequant_to_bf16(ux.trellis, ux.suh, ux.svh, tmp_u_bf16, ux.in_features, ux.out_features, ux.bits, stream);
         const bool use_i8_unembed = (std::getenv("NEFON_DSPARK_UNEMBED_I8") != nullptr);
         if (use_i8_unembed) {
             d_u_i8_.w     = arena.alloc_typed<int8_t>(size_t(vocab_unpadded_) * H, "dspark.unembed_i8.w");
             d_u_i8_.scale = arena.alloc_typed<float>(size_t(vocab_unpadded_), "dspark.unembed_i8.s");
-            k_dspark_quantize_bf16_to_i8<<<vocab_unpadded_, 256, 0, stream>>>(
-                tmp_u_bf16, d_u_i8_.w, d_u_i8_.scale, vocab_unpadded_, H);
         } else {
             d_u_q4_.w     = arena.alloc_typed<uint8_t>(size_t(vocab_unpadded_) * (H / 2), "dspark.unembed_q4.w");
             d_u_q4_.scale = arena.alloc_typed<__nv_bfloat16>(size_t(vocab_unpadded_) * (H / 32), "dspark.unembed_q4.s");
-            k_dspark_quantize_bf16_to_q4<<<vocab_unpadded_, 128, 0, stream>>>(
-                tmp_u_bf16, d_u_q4_.w, d_u_q4_.scale, vocab_unpadded_, H);
+        }
+        constexpr int kChunkRows = 4096; // 128-aligned; ~18 MiB BF16 for H=2304
+        const int alloc_rows = std::min(ux.out_features, kChunkRows);
+        __nv_bfloat16* tmp_u_bf16 = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&tmp_u_bf16, size_t(alloc_rows) * ux.in_features * sizeof(__nv_bfloat16)));
+        for (int row0 = 0; row0 < vocab_unpadded_; row0 += alloc_rows) {
+            const int n_chunk = std::min(alloc_rows, ux.out_features - row0);
+            const int valid_rows = std::min(n_chunk, vocab_unpadded_ - row0);
+            launch_exl3_dequant_rows_to_bf16(
+                ux.trellis, ux.suh, ux.svh, tmp_u_bf16,
+                ux.in_features, ux.out_features, row0, n_chunk, ux.bits, stream);
+            if (use_i8_unembed) {
+                k_dspark_quantize_bf16_to_i8<<<valid_rows, 256, 0, stream>>>(
+                    tmp_u_bf16, d_u_i8_.w + size_t(row0) * H, d_u_i8_.scale + size_t(row0), valid_rows, H);
+            } else {
+                k_dspark_quantize_bf16_to_q4<<<valid_rows, 128, 0, stream>>>(
+                    tmp_u_bf16, d_u_q4_.w + size_t(row0) * (H / 2),
+                    d_u_q4_.scale + size_t(row0) * (H / 32), valid_rows, H);
+            }
         }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         HF_CUDA_CHECK(cudaFree(tmp_u_bf16));

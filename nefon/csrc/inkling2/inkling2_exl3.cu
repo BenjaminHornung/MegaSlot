@@ -130,26 +130,28 @@ __device__ __forceinline__ half dq1_mul1_anybits(
     return decode_mul1_1(w);
 }
 
-// Stage A: 1 warp (32 threads) per 16x16 trellis tile -> unpacks 256 weights to [N, K] FP32.
-// Grid: (N/16, K/16), Block: 32 threads.
+// Stage A: 1 warp (32 threads) per 16x16 trellis tile -> unpacks 256 weights to [n_chunk, K] FP32.
+// Grid: (n_chunk/16, K/16), Block: 32 threads.
 __global__ __launch_bounds__(32)
 void exl3_unpack_tiles_f32_kernel(
-    const uint16_t* __restrict__ trellis, // [K/16, N/16, 16*bits]
-    float* __restrict__ out_nk_f32,       // [N, K]
+    const uint16_t* __restrict__ trellis, // [K/16, N_total/16, 16*bits]
+    float* __restrict__ out_nk_f32,       // [n_chunk, K]
     int K,
-    int N,
+    int N_total,
+    int n_tile_off,
     int bits)
 {
-    const int nt = blockIdx.x;
+    const int nt_local = blockIdx.x;
+    const int nt = n_tile_off + nt_local;
     const int kt = blockIdx.y;
-    const int n_tiles = N >> 4;
+    const int n_tiles = N_total >> 4;
     const int lane = threadIdx.x; // 0..31
 
     const int tile_u32_cnt = bits * 8;
     const uint32_t* tile_u32 = reinterpret_cast<const uint32_t*>(trellis)
         + (static_cast<size_t>(kt) * n_tiles + nt) * tile_u32_cnt;
 
-    const int n0 = (nt << 4) + (lane >> 2);
+    const int n0 = (nt_local << 4) + (lane >> 2);
     const int k0 = (kt << 4) + ((lane & 3) << 1);
 
     if (bits == 4) {
@@ -2146,6 +2148,47 @@ void launch_quantize_bf16_to_q4(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+void launch_exl3_dequant_rows_to_bf16(
+    const uint16_t* trellis,
+    const half* suh,
+    const half* svh,
+    __nv_bfloat16* out_chunk_bf16,
+    int K,
+    int N_total,
+    int n_start,
+    int n_chunk,
+    int bits,
+    cudaStream_t stream)
+{
+    if (K <= 0 || N_total <= 0 || n_chunk <= 0 || n_start < 0 || n_start + n_chunk > N_total ||
+        (K & 127) != 0 || (N_total & 127) != 0 || (n_start & 127) != 0 || (n_chunk & 127) != 0 ||
+        bits < 1 || bits > 8) {
+        throw std::runtime_error("launch_exl3_dequant_rows_to_bf16: invalid K/N/chunk/bits");
+    }
+    constexpr int kMaxChunkRows = 4096; // 4096 * K * 4B (~36 MiB for K=2304), safe on 24 GB CUDA GPUs
+    const int alloc_rows = std::min(n_chunk, kMaxChunkRows);
+    float* tmp_f32 = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&tmp_f32, static_cast<size_t>(alloc_rows) * K * sizeof(float)));
+
+    for (int off = 0; off < n_chunk; off += alloc_rows) {
+        const int cur = std::min(alloc_rows, n_chunk - off);
+        const int cur_n_start = n_start + off;
+        exl3_unpack_tiles_f32_kernel<<<dim3(cur >> 4, K >> 4), 32, 0, stream>>>(
+            trellis, tmp_f32, K, N_total, cur_n_start >> 4, bits);
+
+        const int k_warps = cur * (K >> 7);
+        exl3_wht128_k_suh_kernel<<<(k_warps + 7) / 8, 256, 0, stream>>>(
+            tmp_f32, suh, K, cur);
+
+        const int n_warps = K * (cur >> 7);
+        exl3_wht128_n_svh_to_bf16_kernel<<<(n_warps + 7) / 8, 256, 0, stream>>>(
+            tmp_f32, svh + cur_n_start, out_chunk_bf16 + static_cast<size_t>(off) * K, K, cur);
+    }
+
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    HF_CUDA_CHECK(cudaFree(tmp_f32));
+}
+
 void launch_exl3_dequant_to_bf16(
     const uint16_t* trellis,
     const half* suh,
@@ -2156,26 +2199,7 @@ void launch_exl3_dequant_to_bf16(
     int bits,
     cudaStream_t stream)
 {
-    if (K <= 0 || N <= 0 || (K & 127) != 0 || (N & 127) != 0 || bits < 1 || bits > 8) {
-        throw std::runtime_error("launch_exl3_dequant_to_bf16: invalid K/N/bits");
-    }
-    float* tmp_f32 = nullptr;
-    const size_t nbytes = static_cast<size_t>(N) * K * sizeof(float);
-    HF_CUDA_CHECK(cudaMalloc(&tmp_f32, nbytes));
-
-    exl3_unpack_tiles_f32_kernel<<<dim3(N >> 4, K >> 4), 32, 0, stream>>>(
-        trellis, tmp_f32, K, N, bits);
-
-    const int k_warps = N * (K >> 7);
-    exl3_wht128_k_suh_kernel<<<(k_warps + 7) / 8, 256, 0, stream>>>(
-        tmp_f32, suh, K, N);
-
-    const int n_warps = K * (N >> 7);
-    exl3_wht128_n_svh_to_bf16_kernel<<<(n_warps + 7) / 8, 256, 0, stream>>>(
-        tmp_f32, svh, out_nk_bf16, K, N);
-
-    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
-    HF_CUDA_CHECK(cudaFree(tmp_f32));
+    launch_exl3_dequant_rows_to_bf16(trellis, suh, svh, out_nk_bf16, K, N, 0, N, bits, stream);
 }
 
 void launch_exl3_embed_dequant_bf16(

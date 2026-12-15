@@ -451,6 +451,20 @@ void launch_exl3_dequant_to_bf16(
     int bits,
     cudaStream_t stream);
 
+// Chunked variant: dequantizes 128-aligned row slice [n_start, n_start + n_chunk) of [N, K]
+// into contiguous [n_chunk, K] BF16 without allocating full [N, K] temporary FP32/BF16 buffers.
+void launch_exl3_dequant_rows_to_bf16(
+    const uint16_t* trellis, // [K/16, N/16, 16*bits]
+    const half* suh,         // [K]
+    const half* svh,         // [N]
+    __nv_bfloat16* out_chunk_bf16, // [n_chunk, K] row-major BF16
+    int K,
+    int N_total,
+    int n_start,
+    int n_chunk,
+    int bits,
+    cudaStream_t stream);
+
 // ExLlamaV3 tail-biting ring embedding table dequantizer (embed.trellis + embed.signs) -> [vocab, H] BF16.
 void launch_exl3_embed_dequant_bf16(
     const int16_t* trellis_rows, // [vocab, groups * (1 + group_dim * K_bits / 16)]

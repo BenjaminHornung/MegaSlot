@@ -1384,6 +1384,7 @@ void launch_gated_residual_mix(
                     break;
             }
         } else {
+            // `max_mma_m` is 8 whenever `!use_i8` (M > 8 takes the cuBLAS/rocBLAS path below).
             switch (M) {
                 case 2: dispatch_m_f16.template operator()<2>(); break;
                 case 3: dispatch_m_f16.template operator()<3>(); break;
@@ -1391,7 +1392,8 @@ void launch_gated_residual_mix(
                 case 5: dispatch_m_f16.template operator()<5>(); break;
                 case 6: dispatch_m_f16.template operator()<6>(); break;
                 case 7: dispatch_m_f16.template operator()<7>(); break;
-                default: dispatch_m_f16.template operator()<8>(); break;
+                case 8: dispatch_m_f16.template operator()<8>(); break;
+                default: break;
             }
         }
     } else {

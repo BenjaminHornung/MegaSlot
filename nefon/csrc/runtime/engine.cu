@@ -2409,6 +2409,13 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
                                  std::to_string(es.seq_len + M) + " > " + std::to_string(slot_kv_cap_) + ")");
     }
     last_fwd_computed_argmax_ = false;
+    // Extra batch slots use KV pages at `slot * slot_kv_cap_`, which can overwrite
+    // long single-slot session-resume KV state; invalidate resume checkpoints/stash.
+    session_prompt_.clear();
+    ckpt_sys_.len = ckpt_last_.len = 0;
+    stash_ = {};
+    guest_ = false;
+    consecutive_guests_ = 0;
     const int kv_base_offset = slot * slot_kv_cap_;
 
     DualSlotRecurrentState slot_state{};
@@ -2520,11 +2527,13 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
     HF_CUDA_CHECK(cudaEventSynchronize(ev_batch_dma_));
 
     int max_past = 0;
+    bool has_extra_slot = false;
     for (int m = 0; m < B; ++m) {
         const int s = slot_ids[m];
         if (s < 0 || s >= max_batch_slots_) {
             throw std::runtime_error("forward_batch_decode_logits: invalid slot " + std::to_string(s));
         }
+        if (s > 0) has_extra_slot = true;
         const int plen = slot_seq_len(s);
         if (plen + 1 > slot_kv_cap_) {
             throw std::runtime_error("forward_batch_decode_logits: slot " + std::to_string(s) +
@@ -2546,6 +2555,13 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
         h_batch_pkt_->gdn_conv_ptrs[m]  = (s == 0) ? state_.gdn_conv[state_.committed]  : extra_slots_[s - 1].gdn_conv;
         h_batch_pkt_->ple_conv_ptrs[m]  = (s == 0) ? state_.ple_conv[state_.committed]  : extra_slots_[s - 1].ple_conv;
         h_batch_pkt_->idx_raw_ptrs[m]   = (s == 0) ? kv_.idx_raw                        : extra_slots_[s - 1].qsa_idx_raw;
+    }
+    if (has_extra_slot) {
+        session_prompt_.clear();
+        ckpt_sys_.len = ckpt_last_.len = 0;
+        stash_ = {};
+        guest_ = false;
+        consecutive_guests_ = 0;
     }
 
     const int is_sparse = (max_past >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
@@ -5686,23 +5702,27 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
             res.emitted_tokens[fork_d + 1 + k] = b_emitted[k];
         }
 
-        // Compact winning Branch B slots `[branch_b_idx .. +b_commit_cnt-1]` -> `[fork_d + 1 .. +b_commit_cnt-1]`
+        // Compact winning Branch B slots `[branch_b_idx .. +b_commit_cnt-1]` -> `[fork_d + 1 .. +b_commit_cnt-1]`.
+        // Copy one slot per ascending iteration so dst (`fork_d + 1 + k`) < src (`branch_b_idx + k`)
+        // never overlaps within a single cudaMemcpyAsync call (bulk D2D copy with overlap is UB).
         launch_compact_recurrent_branch_b(state_, branch_b_idx, stream_compute_, fork_d, b_commit_cnt);
         launch_compact_qsa_branch_b(kv_, weights_, kv_.seq_len, branch_b_idx, stream_compute_,
                                     tier2_kv_.enabled ? &tier2_kv_ : nullptr, fork_d, b_commit_cnt);
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_verify_streams_ + static_cast<size_t>(fork_d + 1) * ModelConfig::HC_FLAT_DIM,
-            d_verify_streams_ + static_cast<size_t>(branch_b_idx) * ModelConfig::HC_FLAT_DIM,
-            static_cast<size_t>(b_commit_cnt) * ModelConfig::HC_FLAT_DIM * sizeof(float),
-            cudaMemcpyDeviceToDevice, stream_compute_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_mixed_ + static_cast<size_t>(fork_d + 1) * ModelConfig::HIDDEN_SIZE,
-            d_mixed_ + static_cast<size_t>(branch_b_idx) * ModelConfig::HIDDEN_SIZE,
-            static_cast<size_t>(b_commit_cnt) * ModelConfig::HIDDEN_SIZE * sizeof(half),
-            cudaMemcpyDeviceToDevice, stream_compute_));
         for (int k = 0; k < b_commit_cnt; ++k) {
-            dflash2_.copy_tap_slot(branch_b_idx + k, fork_d + 1 + k, stream_compute_);
-            verify_tokens[fork_d + 1 + k] = branch_b_toks[k];
+            const int dst_slot = fork_d + 1 + k;
+            const int src_slot = branch_b_idx + k;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_verify_streams_ + static_cast<size_t>(dst_slot) * ModelConfig::HC_FLAT_DIM,
+                d_verify_streams_ + static_cast<size_t>(src_slot) * ModelConfig::HC_FLAT_DIM,
+                static_cast<size_t>(ModelConfig::HC_FLAT_DIM) * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream_compute_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_mixed_ + static_cast<size_t>(dst_slot) * ModelConfig::HIDDEN_SIZE,
+                d_mixed_ + static_cast<size_t>(src_slot) * ModelConfig::HIDDEN_SIZE,
+                static_cast<size_t>(ModelConfig::HIDDEN_SIZE) * sizeof(half),
+                cudaMemcpyDeviceToDevice, stream_compute_));
+            dflash2_.copy_tap_slot(src_slot, dst_slot, stream_compute_);
+            verify_tokens[dst_slot] = branch_b_toks[k];
         }
     }
 
