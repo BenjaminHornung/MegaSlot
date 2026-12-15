@@ -199,7 +199,7 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     max_seq_len_ = (max_seq_len_ + 31) & ~31;
     max_blocks_  = (max_seq_len_ + cfg_.idx_compress - 1) / cfg_.idx_compress;
     max_chunk_   = std::clamp(opt.prefill_chunk > 0 ? opt.prefill_chunk : 4096, 32, 4096);
-    dense_chunk_ = std::min(max_chunk_, 512);
+    dense_chunk_ = std::min(max_chunk_, 1024);
 
     // 2. Allocate Static GPU Arena (leave ~640 MiB driver/desktop headroom when auto-sized)
     size_t free_b = 0, total_b = 0;
@@ -375,7 +375,7 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     d_buf_a_        = arena_.alloc_typed<float>(size_t(MD) * std::max(cfg_.qsa_q_out_dim(), F), "buf_a");
     d_buf_b_        = arena_.alloc_typed<float>(size_t(MD) * std::max(cfg_.qsa_o_in_dim(), cfg_.gdn_v_dim()), "buf_b");
     d_buf_c_        = arena_.alloc_typed<float>(size_t(MD) * cfg_.qsa_o_in_dim(), "buf_c");
-    d_buf_d_        = arena_.alloc_typed<float>(size_t(MD) * F, "buf_d");
+    d_buf_d_        = d_hc_up_; // aliased (PLE runs before HC_attn; saves 40 MiB VRAM!)
     d_kv_tmp_k_     = arena_.alloc_typed<float>(size_t(MD) * cfg_.qsa_kv_out_dim(), "kv_tmp_k");
     d_kv_tmp_v_     = arena_.alloc_typed<float>(size_t(MD) * cfg_.qsa_kv_out_dim(), "kv_tmp_v");
     d_gdn_alpha_    = arena_.alloc_typed<float>(size_t(MD) * cfg_.gdn_num_v_heads, "gdn_alpha");
@@ -478,6 +478,36 @@ void Qwen4ExpEngine::run_hc_mix(
                             (!hc.inject.ptr || hc.inject.type == uint32_t(GgmlType::BF16)) &&
                             ((F & 7) == 0) && ((R & 7) == 0) && (R <= 1024);
 
+    // When M > dense_chunk_ (e.g., 4K super-chunk prefill), pre-dequantize hc.down, hc.up, hc.inject
+    // ONCE into d_w_bf16_ (~13 MiB << 64 MiB!) instead of 8x redundantly inside the micro-batch loop!
+    const size_t n_down = size_t(R) * size_t(F);
+    const size_t n_up   = size_t(F) * size_t(R);
+    const size_t n_inj  = size_t(mult) * size_t(F);
+    const bool pre_deq_hc = (M > dense_chunk_) && (n_down + n_up + n_inj <= w_bf16_elems_);
+    const void* down_ptr = hc.down.ptr;
+    uint32_t down_type   = hc.down.type;
+    const void* up_ptr   = hc.up.ptr;
+    uint32_t up_type     = hc.up.type;
+    const void* inj_ptr  = hc.inject.ptr;
+    uint32_t inj_type    = hc.inject.type;
+    if (pre_deq_hc) {
+        __nv_bfloat16* w_d = d_w_bf16_;
+        __nv_bfloat16* w_u = w_d + n_down;
+        __nv_bfloat16* w_i = w_u + n_up;
+        if (down_type != uint32_t(GgmlType::BF16)) {
+            ggml_q::launch_ggml_dequant_bf16(down_type, down_ptr, w_d, R, F, stream_);
+            down_ptr = w_d; down_type = uint32_t(GgmlType::BF16);
+        }
+        if (up_type != uint32_t(GgmlType::BF16)) {
+            ggml_q::launch_ggml_dequant_bf16(up_type, up_ptr, w_u, F, R, stream_);
+            up_ptr = w_u; up_type = uint32_t(GgmlType::BF16);
+        }
+        if (inj_ptr && inj_type != uint32_t(GgmlType::BF16)) {
+            ggml_q::launch_ggml_dequant_bf16(inj_type, inj_ptr, w_i, mult, F, stream_);
+            inj_ptr = w_i; inj_type = uint32_t(GgmlType::BF16);
+        }
+    }
+
     for (int off = 0; off < M; off += dense_chunk_) {
         const int m = std::min(dense_chunk_, M - off);
         const int t = tok_offset + off;
@@ -531,15 +561,15 @@ void Qwen4ExpEngine::run_hc_mix(
             continue;
         }
 
-        ggml_q::launch_ggml_linear(hc.down.type, hc.down.ptr, d_normed_, d_hc_t_,
+        ggml_q::launch_ggml_linear(down_type, down_ptr, d_normed_, d_hc_t_,
                                    m, R, F, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-        if (hc.inject.ptr && po_s) {
-            ggml_q::launch_ggml_linear(hc.inject.type, hc.inject.ptr, d_normed_, po_s,
+        if (inj_ptr && po_s) {
+            ggml_q::launch_ggml_linear(inj_type, inj_ptr, d_normed_, po_s,
                                        m, mult, F, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
         }
-        launch_hc_down_inject_act(d_hc_t_, (hc.inject.ptr ? po_s : nullptr), m, R, mult, stream_);
+        launch_hc_down_inject_act(d_hc_t_, (inj_ptr ? po_s : nullptr), m, R, mult, stream_);
 
-        ggml_q::launch_ggml_linear(hc.up.type, hc.up.ptr, d_hc_t_, d_hc_up_,
+        ggml_q::launch_ggml_linear(up_type, up_ptr, d_hc_t_, d_hc_up_,
                                    m, F, R, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
         launch_hc_up_mix(d_hc_up_, d_normed_, mx_s, m, H, mult, stream_);
     }
@@ -638,9 +668,10 @@ void Qwen4ExpEngine::forward_chunk(
     const int H = cfg_.hidden_size;
     const int FF = cfg_.shared_intermediate;
 
-    const bool prof = (std::getenv("NEFON_PROFILE_QWEN4EXP") != nullptr) && (M <= MAX_SPEC_M);
+    const char* prof_env = std::getenv("NEFON_PROFILE_QWEN4EXP");
+    const bool prof = (prof_env != nullptr) && ((M <= MAX_SPEC_M) || (std::strcmp(prof_env, "all") == 0) || (std::strcmp(prof_env, "prefill") == 0 && M > MAX_SPEC_M));
     const bool use_graphs = (M == 1) && use_m1_graphs_ && !prof;
-    double t_hc = 0, t_gdn = 0, t_qsa = 0, t_router_sh = 0, t_moe = 0, t_head = 0;
+    double t_ple = 0, t_hc = 0, t_gdn = 0, t_qsa = 0, t_router_sh = 0, t_moe = 0, t_head = 0;
     auto now_ms = [&]() -> double {
         if (!prof) return 0.0;
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -682,7 +713,9 @@ void Qwen4ExpEngine::forward_chunk(
                 pend_y = nullptr;
                 pend_post = nullptr;
             }
+            tp = now_ms();
             run_ple_layer(h_tokens, past_len, M, save_spec_hist);
+            t_ple += now_ms() - tp;
         }
 
         // --- Attention / GDN Sublayer + MoE FFN Sublayer ---
@@ -1075,9 +1108,16 @@ void Qwen4ExpEngine::forward_chunk(
             launch_moe_router_softmax_topk(d_router_logits_, d_topk_ids_, d_topk_weights_,
                                            1, cfg_.num_experts, cfg_.top_k, stream_);
         } else {
+            const void* r_ptr = lw.router.ptr;
+            uint32_t r_type   = lw.router.type;
+            if (M > dense_chunk_ && r_type != uint32_t(GgmlType::BF16) &&
+                size_t(cfg_.num_experts) * size_t(H) <= w_bf16_elems_) {
+                ggml_q::launch_ggml_dequant_bf16(r_type, r_ptr, d_w_bf16_, cfg_.num_experts, H, stream_);
+                r_ptr = d_w_bf16_; r_type = uint32_t(GgmlType::BF16);
+            }
             for (int off = 0; off < M; off += dense_chunk_) {
                 const int m = std::min(dense_chunk_, M - off);
-                ggml_q::launch_ggml_linear(lw.router.type, lw.router.ptr,
+                ggml_q::launch_ggml_linear(r_type, r_ptr,
                                            d_mixed_ + size_t(off) * size_t(H), d_router_logits_,
                                            m, cfg_.num_experts, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
                 launch_moe_router_softmax_topk(d_router_logits_,
@@ -1102,18 +1142,37 @@ void Qwen4ExpEngine::forward_chunk(
                 lw.shexp_down.type, lw.shexp_down.ptr,
                 d_shexp_gate_, d_shexp_logit_, d_sublayer_y_, H, FF, /*add_to_y=*/false, stream_);
         } else {
+            // Pre-dequantize all 3 Shared Expert matrices ONCE into d_w_bf16_ (~9.8 MiB << 64 MiB) for M > dense_chunk_!
+            const size_t n_sh = size_t(FF) * size_t(H);
+            const bool pre_deq_sh = (M > dense_chunk_) && (3 * n_sh <= w_bf16_elems_);
+            const void *sg_p = lw.shexp_gate.ptr, *su_p = lw.shexp_up.ptr, *sd_p = lw.shexp_down.ptr;
+            uint32_t sg_t = lw.shexp_gate.type, su_t = lw.shexp_up.type, sd_t = lw.shexp_down.type;
+            if (pre_deq_sh) {
+                if (sg_t != uint32_t(GgmlType::BF16)) {
+                    ggml_q::launch_ggml_dequant_bf16(sg_t, sg_p, d_w_bf16_, FF, H, stream_);
+                    sg_p = d_w_bf16_; sg_t = uint32_t(GgmlType::BF16);
+                }
+                if (su_t != uint32_t(GgmlType::BF16)) {
+                    ggml_q::launch_ggml_dequant_bf16(su_t, su_p, d_w_bf16_ + n_sh, FF, H, stream_);
+                    su_p = d_w_bf16_ + n_sh; su_t = uint32_t(GgmlType::BF16);
+                }
+                if (sd_t != uint32_t(GgmlType::BF16)) {
+                    ggml_q::launch_ggml_dequant_bf16(sd_t, sd_p, d_w_bf16_ + 2 * n_sh, H, FF, stream_);
+                    sd_p = d_w_bf16_ + 2 * n_sh; sd_t = uint32_t(GgmlType::BF16);
+                }
+            }
             for (int off = 0; off < M; off += dense_chunk_) {
                 const int m = std::min(dense_chunk_, M - off);
                 const float* mx_s = d_mixed_ + size_t(off) * size_t(H);
                 float* ys_s = d_sublayer_y_ + size_t(off) * size_t(H);
                 ggml_q::launch_ggml_linear(lw.shexp_gate_inp.type, lw.shexp_gate_inp.ptr, mx_s, d_shexp_logit_,
                                            m, 1, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-                ggml_q::launch_ggml_linear(lw.shexp_gate.type, lw.shexp_gate.ptr, mx_s, d_shexp_gate_,
+                ggml_q::launch_ggml_linear(sg_t, sg_p, mx_s, d_shexp_gate_,
                                            m, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-                ggml_q::launch_ggml_linear(lw.shexp_up.type, lw.shexp_up.ptr, mx_s, d_shexp_up_,
+                ggml_q::launch_ggml_linear(su_t, su_p, mx_s, d_shexp_up_,
                                            m, FF, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
                 launch_silu_mul_f32(d_shexp_gate_, d_shexp_up_, d_shexp_gate_, size_t(m) * size_t(FF), stream_);
-                ggml_q::launch_ggml_linear(lw.shexp_down.type, lw.shexp_down.ptr, d_shexp_gate_, d_shexp_out_,
+                ggml_q::launch_ggml_linear(sd_t, sd_p, d_shexp_gate_, d_shexp_out_,
                                            m, H, FF, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
                 launch_shexp_gated_add(d_shexp_out_, d_shexp_logit_, ys_s, m, H, /*add_to_y=*/false, stream_);
             }
@@ -1167,9 +1226,9 @@ void Qwen4ExpEngine::forward_chunk(
         }
         t_head += now_ms() - tp;
         if (prof && (M > 1 || (cur_pos_ % 8 == 0))) {
-            std::printf("\n[PROF M=%d pos=%d] HC=%.2fms GDN=%.2fms QSA=%.2fms Router+Sh=%.2fms MoE=%.2fms Head=%.2fms Total=%.2fms\n",
-                        M, cur_pos_, t_hc, t_gdn, t_qsa, t_router_sh, t_moe, t_head,
-                        t_hc + t_gdn + t_qsa + t_router_sh + t_moe + t_head);
+            std::printf("\n[PROF M=%d pos=%d] PLE=%.2fms HC=%.2fms GDN=%.2fms QSA=%.2fms Router+Sh=%.2fms MoE=%.2fms Head=%.2fms Total=%.2fms\n",
+                        M, cur_pos_, t_ple, t_hc, t_gdn, t_qsa, t_router_sh, t_moe, t_head,
+                        t_ple + t_hc + t_gdn + t_qsa + t_router_sh + t_moe + t_head);
         }
         if (h_logits_out) {
             HF_CUDA_CHECK(cudaMemcpyAsync(h_logits_out, d_logits_,

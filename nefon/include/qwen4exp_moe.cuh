@@ -9,6 +9,8 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 
@@ -136,8 +138,8 @@ private:
         const uint8_t* mmap_up   = nullptr;
         const uint8_t* mmap_down = nullptr;
 
-        // Tier 1 (Host OS page-cache tracking — zero-duplication Tier-1 RAM!)
-        std::vector<uint8_t> expert_in_ram; // [num_experts] -> 1 once touched or prefetched into host RAM
+        // Tier 1 (Zero-duplication OS page-cache + optional read-only hipHostRegister tracking)
+        std::vector<uint8_t> expert_in_ram;    // [num_experts] -> 1 once touched or prefetched into host RAM
 
         // Tier 0 (VRAM frequency-protected LRU cache for this layer)
         uint8_t* vram_base = nullptr;
@@ -173,6 +175,22 @@ private:
         cudaStream_t compute_stream = nullptr,
         SlotUpdate* out_updates = nullptr);
 
+    struct ExpPtrs {
+        uint8_t* g = nullptr;
+        uint8_t* u = nullptr;
+        uint8_t* d = nullptr;
+    };
+
+    // Stage `count` missed experts into the shared ping-pong VRAM staging ring (ZERO Tier-0 eviction stalls!)
+    // Populates `out_ptrs[0..count-1]` and returns true if h_bounce_ was used.
+    bool stage_wave_async(
+        LayerDesc& ld, const int* miss_ids, int count,
+        int bounce_base, uint8_t* stage_vram_base, ExpPtrs* out_ptrs);
+
+    std::vector<std::pair<void*, size_t>> registered_mmap_;
+    std::mutex reg_mtx_;
+    std::shared_mutex reg_rw_mtx_;
+
     Qwen4ExpConfig cfg_;
     std::vector<LayerDesc> layers_;
     MoeCacheStats stats_;
@@ -195,18 +213,20 @@ private:
     std::atomic<size_t> ram_prefetched_bytes_{0};
     std::thread prefetch_thread_;
 
-    // Async DMA infrastructure + ping-pong pinned host bounce ring (2 x 16 slots = 32)
-    static constexpr int WAVE_SLOTS   = 16;
-    static constexpr int BOUNCE_SLOTS = 32;
-    static constexpr int DESC_RING    = 4;
+    // Async DMA infrastructure + ping-pong pinned host bounce ring (2 x 32 slots = 64)
+    static constexpr int WAVE_SLOTS   = 32;
+    static constexpr int BOUNCE_SLOTS = 64;
+    static constexpr int DESC_RING    = 16;
     size_t max_packed_bytes_ = 0;
-    uint8_t* h_bounce_ = nullptr; // BOUNCE_SLOTS * max_packed_bytes_ pinned host memory
+    uint8_t* h_bounce_ = nullptr;     // BOUNCE_SLOTS * max_packed_bytes_ pinned host memory
+    uint8_t* d_stage_vram_ = nullptr; // BOUNCE_SLOTS * max_packed_bytes_ shared VRAM ping-pong ring (from arena)
     cudaStream_t stream_dma_     = nullptr;
     cudaEvent_t ev_route_done_     = nullptr;
     cudaEvent_t ev_dma_done_       = nullptr;
     cudaEvent_t ev_compute_busy_   = nullptr;
     cudaEvent_t ev_bounce_done_[2] = {nullptr, nullptr};
-    cudaEvent_t ev_desc_h2d_[DESC_RING] = {nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t ev_stage_free_[2]  = {nullptr, nullptr};
+    cudaEvent_t ev_desc_h2d_[DESC_RING] = {};
 
     // Small pinned host + device transfer buffers for routing, M=1 pointers, and batched M>1 descriptors
     struct MoeM1Desc {
@@ -225,10 +245,10 @@ private:
     int32_t* d_all_tok_idx_ = nullptr; // [max_m_route * K] device
     float*   d_all_tok_w_   = nullptr; // [max_m_route * K] device
 
-    // 4-slot single-copy contiguous descriptor slabs for M>1 grouped MoE (1 H2D copy/batch, zero stalls!)
+    // 16-slot single-copy contiguous descriptor slabs for M>1 grouped MoE (1 H2D copy/batch, zero stalls!)
     size_t   desc_slab_bytes_ = 0;
-    uint8_t* h_desc_slab_[DESC_RING] = {nullptr, nullptr, nullptr, nullptr};
-    uint8_t* d_desc_slab_[DESC_RING] = {nullptr, nullptr, nullptr, nullptr};
+    uint8_t* h_desc_slab_[DESC_RING] = {};
+    uint8_t* d_desc_slab_[DESC_RING] = {};
 };
 
 } // namespace qwen4exp
