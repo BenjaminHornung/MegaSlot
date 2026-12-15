@@ -471,7 +471,7 @@ void Qwen4ModelWeights::load_peft_lora(const std::string& lora_dir,
         auto vA = read_tensor_f32(loader, k_vA, rank, ModelConfig::HIDDEN_SIZE);
         auto qB = read_tensor_f32(loader, k_qB, ModelConfig::QSA_Q_OUT_DIM, rank);
         auto kB = read_tensor_f32(loader, k_kB, ModelConfig::QSA_KV_OUT_DIM, rank);
-        auto vB = read_tensor_f32(loader, k_vB, rank, ModelConfig::QSA_KV_OUT_DIM);
+        auto vB = read_tensor_f32(loader, k_vB, ModelConfig::QSA_KV_OUT_DIM, rank);
         auto oA = read_tensor_f32(loader, k_oA, rank, ModelConfig::QSA_O_IN_DIM);
         auto oB = read_tensor_f32(loader, k_oB, ModelConfig::HIDDEN_SIZE, rank);
 
