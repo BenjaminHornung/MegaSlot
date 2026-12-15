@@ -89,11 +89,16 @@ int main(int argc, char** argv) {
             qopt.moe_ram_gib = opt.ecfg.moe_ram_gib;
             qopt.moe_tail_skip = opt.moe_tail_skip;
             qopt.hc_quant = opt.hc_quant;
+            qopt.kv_cache_mode = opt.ecfg.kv_cache_mode;
             qopt.enable_spec_verify = opt.scfg.ngram_draft || (draft_ptr != nullptr);
             qopt.enable_photon = (opt.prefill_profile == "photon" ||
                                   opt.prefill_profile == "photon-dsa" ||
                                   opt.prefill_profile == "photon-dsa-fast" ||
-                                  opt.ecfg.load_photon);
+                                  opt.ecfg.load_photon ||
+                                  opt.photon_compress > 0);
+            if (opt.photon_compress > 0) {
+                qopt.photon_compress = opt.photon_compress;
+            }
             if (opt.photon_threshold_explicit && opt.ecfg.photon_threshold >= 512) {
                 qopt.photon_min_tokens = opt.ecfg.photon_threshold;
             }
@@ -102,6 +107,23 @@ int main(int argc, char** argv) {
             }
             engine.init(opt.model_dir, qopt);
 
+            std::string qwen38_session_file;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    qwen38_session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0] != '\0') {
+                        qwen38_session_file = std::string(xdg) + "/nefon/qwen38_session.bin";
+                    } else if (home && home[0] != '\0') {
+                        qwen38_session_file = std::string(home) + "/.cache/nefon/qwen38_session.bin";
+                    } else {
+                        qwen38_session_file = "/tmp/nefon_qwen38_session.bin";
+                    }
+                }
+            }
+
             Qwen4Tokenizer tok;
             tok.load_from_gguf(engine.gguf());
 
@@ -109,7 +131,7 @@ int main(int argc, char** argv) {
                 opt.scfg.model_id = "qwen3.8-flash-next";
             }
             const int dk = opt.ecfg.dfly2_draft_k_explicit ? opt.ecfg.dfly2_draft_k : 5;
-            qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk);
+            qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk, std::move(qwen38_session_file));
             g_qwen4exp_server = &server;
             std::signal(SIGPIPE, SIG_IGN);
             std::signal(SIGINT, on_signal);

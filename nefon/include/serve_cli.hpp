@@ -41,6 +41,7 @@ struct ServeCliOptions {
     float moe_tail_skip = 0.0f;         // 0.0 = 100% lossless; e.g. 0.06 skips cold VRAM misses with weight < 0.06
     std::string hc_quant = "q8";        // "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
+    int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -178,6 +179,13 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.ecfg.photon_lazy_tiles = lt;
         }
         else if (a == "--photon-mode-b") opt.ecfg.photon_mode_b = true;
+        else if (a == "--photon-c") {
+            int pc = std::stoi(next());
+            if (pc != 2 && pc != 4 && pc != 8) {
+                throw std::invalid_argument("--photon-c must be 2, 4, or 8");
+            }
+            opt.photon_compress = pc;
+        }
         else if (a == "--prefill-profile") {
             std::string p = next();
             if (p != "default" && p != "lossless" && p != "photon" && p != "photon-dsa" && p != "photon-dsa-fast") {

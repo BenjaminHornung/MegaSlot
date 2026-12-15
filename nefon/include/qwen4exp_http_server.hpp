@@ -49,7 +49,8 @@ public:
                        const Qwen4Tokenizer& tokenizer,
                        const ServerConfig& cfg,
                        Qwen4ExpDraftModel* draft_model = nullptr,
-                       int draft_k = 5);
+                       int draft_k = 5,
+                       std::string session_file = {});
     ~Qwen4ExpHttpServer();
 
     void run();
@@ -83,6 +84,7 @@ private:
     ServerConfig cfg_;
     Qwen4ExpDraftModel* draft_ = nullptr;
     int draft_k_ = 5;
+    std::string session_file_;
     std::mutex gen_mtx_;
 
     std::atomic<uint64_t> req_count_{0};

@@ -104,15 +104,24 @@ Qwen4ExpHttpServer::Qwen4ExpHttpServer(
     const Qwen4Tokenizer& tokenizer,
     const ServerConfig& cfg,
     Qwen4ExpDraftModel* draft_model,
-    int draft_k)
+    int draft_k,
+    std::string session_file)
     : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg),
-      draft_(draft_model), draft_k_(std::clamp(draft_k, 1, Qwen4ExpEngine::MAX_SPEC_K))
+      draft_(draft_model), draft_k_(std::clamp(draft_k, 1, Qwen4ExpEngine::MAX_SPEC_K)),
+      session_file_(std::move(session_file))
 {
     forced_close_think_ = tok_.tokenize_segment("\n</think>\n\n", /*allow_special=*/true);
+    if (!session_file_.empty()) {
+        (void)engine_.load_prefix_ring_disk(session_file_);
+    }
 }
 
 Qwen4ExpHttpServer::~Qwen4ExpHttpServer() {
     stop();
+    if (!session_file_.empty()) {
+        std::lock_guard<std::mutex> lk(gen_mtx_);
+        (void)engine_.save_prefix_ring_disk(session_file_);
+    }
 }
 
 void Qwen4ExpHttpServer::stop() {
@@ -530,7 +539,7 @@ void Qwen4ExpHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"model_id", cfg_.model_id},
-            {"kv_cache", "int8"},
+            {"kv_cache", engine_.kv_cache_mode()},
             {"max_batch_slots", 1},
             {"drafter", (draft_ && draft_->is_initialized() && engine_.has_spec_verify())
                             ? (cfg_.ngram_draft ? "draft-model+ngram" : "draft-model")
