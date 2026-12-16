@@ -165,7 +165,7 @@ if(BUILD_TESTING)
     if(NEFON_USE_HIP)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
-            tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
+            tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu tests/test_exl3_multi_bpw.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -227,6 +227,12 @@ if(BUILD_TESTING)
     add_test(NAME hip_fused_parity COMMAND test_hip_fused_parity)
     set_tests_properties(hip_fused_parity PROPERTIES LABELS "gpu")
 
+
+    # EXL3 multi-BPW dequant + linear parity (K = 1,2,3,4,5,6,8).
+    add_executable(test_exl3_multi_bpw tests/test_exl3_multi_bpw.cu)
+    target_link_libraries(test_exl3_multi_bpw PRIVATE nefon_core)
+    add_test(NAME exl3_multi_bpw COMMAND test_exl3_multi_bpw)
+    set_tests_properties(exl3_multi_bpw PROPERTIES LABELS "gpu")
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
     target_include_directories(test_photon_prefix_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
