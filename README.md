@@ -1,181 +1,111 @@
 # Nefon
 
-*(Formerly `Dspine-senorita`)*
+**Standalone C++20 inference engine (`nefon-serve`) for NVIDIA CUDA and AMD ROCm/HIP — serving 35B to 176B MoE models on a single 24 GB GPU with zero Python at runtime.**
 
-By **catonooka**: [X / Twitter](https://x.com/catonooka) -
-[GitHub](https://github.com/catonooka) -
-[Hugging Face](https://huggingface.co/catonooka)
-
-This repository contains two separate single-GPU EXL3 serving tracks:
-
-1. **`nefon/`** — Standalone C++20 / CUDA serving engine (`nefon-serve`, zero Python at runtime) for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ GPU (RTX 3090 / 4090 / 5090), with native OpenAI (`/v1/chat/completions`) and Anthropic Messages (`/v1/messages`) APIs, optional **PHOTON v3** 8× prefill compression (`112 MiB`), and optional **DFly2** speculative decoding (`116 MiB`). See [nefon/README.md](nefon/README.md) to build and serve.
-2. **`engine/`, `serve/`, `benches/`** — The original Python / [exllamav3](https://github.com/turboderp/exllamav3) v1.6.6 DSpine speculative decoding campaign and server for **Qwen3.8-27B EXL3 4.0bpw-h8** on a single RTX 3090 (documented below).
-
-## Where to Get the Models
-
-### Track 1: Nefon (`nefon/` — Qwen4-35B-A3B EXL3 4.0bpw)
-
-| Component | Required? | Size | Hugging Face Link |
-| :--- | :---: | :---: | :--- |
-| **Base Model** (Qwen4-35B-A3B EXL3 4.0bpw) | **Required** | ~30 GB | [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw) |
-| **PHOTON v3 + DFly2 Adapters** (`photon_qwen4_adapter_v3.hfp` + `dfly2_qwen4_130m.hfd`) | Optional | ~230 MiB | [catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold) |
-
-```bash
-# 1. Download base Qwen4-35B-A3B EXL3 4.0bpw weights
-hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw \
-  --local-dir ./models/qwen4-35b-a3b-exl3
-
-# 2. (Optional) Download PHOTON v3 (8x prefill) + DFly2 (speculative decode) adapters
-hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
-  --local-dir ./models/nefon-adapters
-```
-
-### Track 2: Legacy DSpine (`engine/`, `serve/`, `benches/` — Qwen3.8-27B)
-
-- **EXL3 4.0bpw-h8 target quant**: [catonooka/Qwen3.8-27B-Heretic-Abliterated-EXL3-4.0bpw-h8](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated-EXL3-4.0bpw-h8)
-- **BF16 source**: [catonooka/Qwen3.8-27B-Heretic-Abliterated](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated)
+By **catonooka**: [X / Twitter](https://x.com/catonooka) · [GitHub](https://github.com/catonooka) · [Hugging Face](https://huggingface.co/catonooka) · [Latest Release](https://github.com/catonooka/nefon/releases) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
 ---
 
-Creative-prose and code decode speed for **Qwen3.8-27B EXL3 4.0bpw-h8 on a single
-RTX 3090**, drafted with **DSpine** (Tencent's parallel 5-layer drafter) - a full
-measured campaign: dynamic verification, n-gram hybrid drafting, drafter
-re-quantization (EXL3 5.0/6.0bpw, fp16 heads), sparse draft heads, and a
-verify-pass CUDA-graph attempt, on top of [exllamav3](https://github.com/turboderp/exllamav3) v1.6.6.
+## Headline Numbers (Single 24 GB GPU)
 
-Every number in this repo is measured on the same rig, greedy, single stream,
-GPU locked at 350 W / 1770 MHz. Run-to-run spread is stated wherever it matters.
+| Capability | Measured Result | Hardware / Engine Path |
+| :--- | :--- | :--- |
+| **Long-Context Prefill (PHOTON)** | **19,845 tok/s** (142.6K, 6/6 Needle) · **14,419 tok/s** (174K) | RX 7900 XTX (HIP) · RTX 3090 Ti (CUDA) |
+| **Lossless Cold Prefill** | **6,895.5 tok/s** at 255K (`36.4 s`, 100% Needle) | RX 7900 XTX (`kvarn-k4v2`, `v0.4.13`) |
+| **Single-Stream Speculative Decode** | **291.1 tok/s** (CUDA) · **265.8 tok/s** (HIP, incl. LoRA) | RTX 3090 Ti (DFly2) · RX 7900 XTX (MTP `k=3`) |
+| **Continuous Batching (`--max-batch 8`)** | **555.2 tok/s** GPU (**403.9 tok/s** SSE) | RX 7900 XTX (`Qwen4-35B-A3B`) |
+| **Multi-Agent Warm Context Switch** | **0.31 ms** 250K restore (`122/122` VRAM skip) · **146.6 tok/s** across 4×35K agents | `PrefixRingCache` + KVarN + tail snapshots |
+| **176B MoE on One 24 GB GPU** | **10,300 tok/s** prefill (245K) · **75–123 tok/s** decode | `qwen4exp` GGUF 3-tier VRAM/RAM/NVMe offload |
+| **Native PEFT LoRA (`--lora`)** | **15.62 MiB VRAM** (rank-32) · **265.8 tok/s** · **0 overhead** when off | Graph-safe batched `uint4` + pre-rotated `o_proj` |
+| **Agent & Tool-Calling APIs** | Native OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` + Web UI | Drop-in for Claude Code, Hermes, Cursor, Cline |
 
-## Results (400-token generations, DSpine drafter only)
+---
 
-| Lane | Config | Mean t/s (×3 reps) | Best single |
-|---|---|---:|---:|
-| Code | static15 or dyn c0.25 | 131-138 | 143.4 |
-| Creative prose (thinking on) | static15 + n-gram hybrid 8 | 55-57 | 64.7 |
-| Dense floor (no drafting) | - | 42.4 | - |
+## Supported Model Families (Single Binary)
 
-**Live server, 2026-11-13 (latest: verify graphs + K8V8 cache adopted).**
-Thinking on, `--window 8`, 8-bit K/V cache with a 163,840-token context pool,
-verify-pass CUDA graphs. All English prompts, greedy, 2-3 reps, warm server.
+`nefon-serve` auto-detects the model family from the checkpoint directory:
 
-| Workload | Peak t/s (bias-tuned prompt) | Typical t/s (hard prompt) |
-|---|---:|---:|
-| Prose | **96.4** | 60+ |
-| Code | **147.3** | 110 |
-| Structure (strict JSON) | **234.6** | 110 |
-| Math (step-by-step) | **224.7** | 125 |
+| Model Family | Format | Key Features | Weights on Hugging Face |
+| :--- | :---: | :--- | :--- |
+| **Qwen4-35B-A3B** *(primary)* | EXL3 4.0bpw (`~30 GB`) | Hybrid GDN + QSA + 256-expert MoE + PLE, PHOTON-DSA v2, KVarN KV (`k4v2`/`k4v4`), DFly2 / DFlash-2 / Native MTP, PEFT LoRA, Vision/Video, `--max-batch 1..8` | [Base EXL3 4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw) · [PHOTON + DFly2 Adapters (~230 MiB)](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4bpw-HyperFold) |
+| **Qwen3.8-Flash-Next 176B** | GGUF (`IQ3_XXS`–`Q8_0`) | 19 native GGML quant kernels, 3-tier VRAM/RAM/NVMe MoE offload (`--moe-ram-gib`), KVarN KV, PHOTON, Vision `--mmproj`, hybrid GGUF drafters (`--draft-model`), batching | Any standard Qwen3.8-Flash-Next 176B GGUF + `mmproj` |
+| **Inkling-2-Mini** | EXL3 4.0bpw / GGUF | 48-pass Looped MoE, Quest / KVarN KV, PHOTON `C=4`, D-Spark / DFlash-2 tree verify, continuous batching | [Inkling-2-Mini EXL3 4.0bpw](https://huggingface.co/catonooka/Inkling-2-Mini-Unbound-EXL3-4.0bpw-h8-Fuego-Logits) |
 
-Prefill: the server ingests prompts in 8192-token chunks (2048 before), which is
-+10% on the first 4k tokens (1091 -> 1205 t/s) and neutral at long context.
-Boot warmup walks every dynamic draft/verify shape with one synthetic
-generation, so the first real requests after a restart are warm: fresh-server
-English one-shot 60.7 -> 74.1 t/s (+22%) for +2.3s of startup.
+---
 
-Continuous multi-turn chat gains 5-13% over the same build without graphs, code
-+11%. K8V8 replaced the fp16 cache at equal VRAM: context grew 90k -> 164k tokens
-and every class got faster (+11-14%) because each verify pass reads half the KV
-bytes. Correctness is covered by the upstream lossless suite (5/5 with graphs on
-and off, including the 8-bit-cache decode consistency case).
+## 60-Second Quick Start
 
-Reference, same rig and harness (not the project default): DFlash2-EXL3-5.0bpw
-drafter reaches ~75 t/s on prose. DSpine keeps the code lane and is the project's
-default lane; both drafters ship as switchable lanes in the server.
-
-**Noise band:** ±15-20% run-to-run at identical config. Kernel nondeterminism flips
-near-tie argmaxes, which diverges the greedy trajectory, which changes speculative
-acceptance (committed/round swings 5.2-6.7 on code, 2.3-3.0 on prose). Any single-run
-number under ~150 t/s code / ~65 t/s prose is inside the band.
-
-**Honest ceiling (campaign close-out):** committed-tokens-per-round is the wall -
-6.2 (code) / 2.7 (prose) per 42-46 ms round. 200 t/s code needs 8.5 committed or
-sub-30 ms rounds; 120 t/s prose needs 5+ committed, which no drafter we tested
-reaches on high-entropy creative text. Details and the remaining levers are in
-[REPORT.md](REPORT.md).
-
-## Abliterated target build (2026-11-19)
-
-The target pack is now the **Heretic-abliterated** build (98/100 stock refusals -> 3/100,
-KL 1.70, benign quality verified; see the HF cards). Same quant recipe as the stock pack
-(bits 4.0, h8, mul1, hessians_reg 0.025, cal 250x2048, mtp_bits 4); conversion 42 min
-on 4x3090. Two measured consequences for the drafting lane:
-
-1. **DSpine drafter needs NO retraining.** Acceptance with the stock-pretrained drafter
-   did not drop; story_think rose 19.15 -> 26.01% @ndt7, code_think hit 73.0% @ndt7
-   (121.6 t/s single-card, 155.2 t/s @ndt15). The retrain gate never triggered.
-2. **Control thinking via the chat template only.** The abliterated build is
-   thinking-addicted: hard-banning `<think>` in a raw prompt makes it emit `<|im_end|>`
-   instantly. Template kwargs are clean at all four levels: xhigh 383 think-words,
-   medium 79, low 57, off 0 (zero leakage).
-
-Full matrix and campaign log in [REPORT.md](REPORT.md), Era 2.
-
-## Measured and rejected
-
-Half the value of a campaign is what didn't work:
-
-| Lever | Verdict | Why |
-|---|---|---|
-| Sparse draft head (32k vocab subset) | ✗ rejected | −10% on code (subset drops good draft tokens), neutral on prose |
-| fp16 draft head (5.0bpw-h16) | ✗ rejected | +0.9% code ≈ noise, worse prose acceptance; head precision isn't the bottleneck |
-| 6.0bpw drafter body | ✗ rejected | +0-3% code, inside noise band; not worth +0.2 GB |
-| Verify-pass CUDA graph (first attempt) | fixed later, now default | capture died with `AcceleratorError`; full root-cause chain in REPORT.md; re-landed and adopted in production |
-| Hybrid n-gram + dynamic verify stacked | ✗ rejected | n-gram drafts disagree with confidence truncation → wasted verify width |
-| Dynamic verify on code | = wash | matches static15 once repeated (earlier single-rep 163.8 was trajectory luck) |
-
-Accepted levers: dynamic verification (DSpine c0.25 = best confidence, U-shaped sweep),
-n-gram hybrid as **static + hyb8 on prose** (+5-8%), EXL3 5.0bpw-h8 drafter quant
-(equal acceptance to BF16 at 40% the size), **K8V8 KV cache** (+11-14% and 1.8x context at the same VRAM), **verify-pass CUDA graphs** (chat +5-13%, code +11%).
-
-## Repository layout
-
-```
-hyperfold/  Standalone C++20/CUDA server (hyperfold-serve) for Qwen4-35B-A3B EXL3 4.0bpw
-            (OpenAI + Anthropic Messages APIs; see hyperfold/README.md)
-engine/     exllamav3 v1.6.6 campaign diff (one patch) + dspine.py / tree_engine.py
-benches/    every harness that produced a reported number, + raw result JSONs
-serve/      serve_prose.py - OpenAI-compatible server (stdlib only, no deps)
-REPORT.md   the deep report: paper vs rig, camp-by-camp ladder, laws, verdicts
-RESEARCH.md sourced solutions to the four measured blockers (graphs, draft tail, SPS, trees)
-```
-
-## Quick start
+### 1. Download Weights (Qwen4-35B-A3B)
 
 ```bash
-# deps: exllamav3 (patched with engine/0001-*.patch), torch + CUDA, a GPU with 24 GB
-# production launch used on the bench rig (graphs + K8V8):
-#   systemd-run --user --unit=senorita --collect -p MemoryMax=infinity \
-#     -E CUDA_VISIBLE_DEVICES=0 \
-#     -E DSPINE_GRAPH=1 -E DSPINE_VERIFY_GRAPH=1 \
-#     -E EXL3_GRAPHS=0 -E EXL3_GRAPH_SAFE=1 -E EXL3_BC_ATTN=0 \
-#     -E DSPINE_DRAFT_GRAPH=1 -E DSPINE_DRAFT_SAMPLE_GRAPH=1 \
-#     bash -c 'python serve/serve_prose.py --port 8900 --window 8 \
-#       --kv8 --pool 163840 > server.log 2>&1'
-# drop the five -E env vars and the --kv8 --pool flags for the no-graphs fp16 build
-python serve/serve_prose.py --port 8900 --window 8 --kv8 --pool 163840
+hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw \
+  --local-dir ./models/qwen4-35b-a3b-exl3
 
-curl -s localhost:8900/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "messages":[{"role":"user","content":"Write a story about a lighthouse."}],
-  "max_tokens": 400
-}'
+# Optional (~230 MiB): PHOTON v3 (8x prefill) + DFly2 (speculative decode)
+hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4bpw-HyperFold \
+  --local-dir ./models/nefon-adapters
 ```
 
-Server features (all measured, live):
+### 2. Build (`nefon-serve`)
 
-- Lanes: `dspine` (default, window 15, dynamic verify c0.25), `dspine-bf16`, `dflash2`, `dflash2-bf16` - per-lane context pools sized for 24 GB
-- `--kv8` quantizes the target KV cache to 8-bit (faster and 1.8x the context at the same
-  VRAM); `--pool N` overrides the context pool; `/v1/models` reports the live pool size
-- Vision: `image_url` parts (base64 or http); the vision tower loads on first image and auto-unloads
-- Thinking: `reasoning_effort` (xhigh default / medium / low), `enable_thinking`, z.ai-style `thinking: {"type": "disabled"}` - invalid values return the chat template's own 400
-- Streaming SSE, per-request draft stats, clean 400/503 on oversize prompts and OOM
-- `--window N` sets the drafter window at launch (bw_reps: prose w8, code w15; runtime
-  per-request switching is NOT supported - the generator sizes buffers at init)
-- Corrupt/truncated images return `400 {"error": "invalid image data at messages[i]"}`
-  instead of killing the connection; every lane-internal error surfaces as JSON
-  (Bug 8 - this was the root cause of the ECONNRESET retry storms)
+Requires CMake `>= 3.24`, C++20 (`g++`/`clang++`), `libpcre2-dev`, `pkg-config`, and CUDA `>= 12.4` or ROCm/HIP.
 
-Reproduce the benches: each script under `benches/` is standalone (`python benches/spinecamp1.py`),
-reads its prompts from the pipeline directory, and writes its result JSON next to
-the copies in `benches/results/`.
+```bash
+cd nefon
+
+# NVIDIA CUDA (sm_86 = RTX 3090/3090 Ti, sm_89 = RTX 4090, sm_120 = RTX 5090)
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build -j$(nproc)
+
+# AMD ROCm / HIP (gfx1100 = RX 7900 XTX, gfx1150 = Radeon 890M APU, gfx1200 = RDNA4)
+cmake -B build-hip -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100
+cmake --build build-hip -j$(nproc)
+```
+
+### 3. Launch Server
+
+```bash
+# Recommended coding-agent launch (24 GB NVIDIA GPU, PHOTON-DSA v2 + DFly2 + PrefixRing)
+CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+  --model ./models/qwen4-35b-a3b-exl3 \
+  --vram-arena-mib 23200 \
+  --kv-cache kvarn-k4v2 \
+  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+  --prefill-profile photon-dsa \
+  --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
+  --prefix-ring-gib 16 \
+  --host 0.0.0.0 --port 8902
+```
+
+Open `http://127.0.0.1:8902/` for the built-in **Web UI**, or point **Claude Code** directly at `nefon-serve` (no proxy needed):
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8902",
+    "ANTHROPIC_AUTH_TOKEN": "local-nefon",
+    "ANTHROPIC_MODEL": "qwen4-35b-a3b-heretic-exl3-4bpw"
+  }
+}
+```
+
+See [nefon/README.md](nefon/README.md) for the full CLI flag reference, prefill profiles (Levels 1–4), `--lora`, `--max-batch`, `--mmap-ngram`, and Prometheus `/metrics`.
+
+---
+
+## Core Architecture Highlights
+
+| Component | What It Does |
+| :--- | :--- |
+| **Static GPU Arena + CUDA/HIP Graphs** | Pre-allocates the entire VRAM budget once and freezes before capturing 40-layer `M=1`, speculative verify, and `B=1..8` batch graphs (zero runtime `cudaMalloc` jitter). |
+| **KVarN KV Cache (`kvarn-k4v2` / `k4v4`)** | Hadamard-rotated 4-bit Key / 2-bit or 4-bit Value tiles (`128`-tok tiles) fitting `250K–1M` QSA context on a single card with lossless recall. |
+| **Compact `PrefixRingCache` + Tail Snapshots** | Stores KVarN chunks compactly (`+88%` more chunks in RAM, `2.38x` less DMA), skips shared prefixes already in VRAM (`0.31 ms` 250K restore), and caches up to 12 sub-block tail snapshots + L3 NVMe spill (`--prefix-spill-dir`). |
+| **PHOTON-DSA v2 + LazyPHOTON** | Hierarchical `8x` prefill compression with exact front/system anchoring, structural segment budgets, attention trust bias, and on-demand decode tile refresh (`98.8%` Exact fidelity at `~2x–3x` prefill speed). |
+| **Speculative Decoding Suite** | Supports **DFly2** (`.hfd`), **DFlash-2** / **D-Spark** multi-branch trees, **Native EXL3 MTP** (`--mtp`), and n-gram drafting with 4-bucket context-adaptive throttling (`AdaptiveSpecController`). |
+| **Native PEFT QSA LoRA (`--lora`)** | Loads standard HF PEFT LoRA / rsLoRA (`F32`/`F16`/`BF16`, rank `1..128`) into the static arena, pre-rotates `o_proj` via WHT-128 at load time, and runs graph-safe batched `uint4` kernels. |
+| **3-Tier MoE Offload (`qwen4exp`)** | Keeps hot experts in VRAM, warm experts in RAM (`--moe-ram-gib`), and streams cold experts via barrier-free AVX2/AVX-512 CPU workers to serve 176B GGUF models on 24 GB VRAM. |
+
+---
 
 ## Best Recorded Speeds by GPU
 
@@ -191,6 +121,12 @@ Verified single-GPU measurements reported across releases, PRs, and [`reports/`]
 | **NVIDIA RTX 3090** (24 GB, `sm_86`) | CUDA | PHOTON-DSA + DFly2 (`v0.2.5+`) | **11,750 tok/s** (205K) | **3,540 tok/s** (57.6K) | **256.3 tok/s** (mean 190.8) | **145.7 tok/s** (137K agent) | [PR #8](https://github.com/catonooka/nefon/pull/8), [PR #6](https://github.com/catonooka/nefon/pull/6), [PR #1](https://github.com/catonooka/nefon/pull/1) |
 | **AMD Radeon 890M** (Ryzen AI 9 HX 370, `gfx1150`, UMA) | ROCm / HIP | PHOTON-DSA-Fast + DFlash-2 + KVarN K4V4 (`v0.4.7`) | **1,553.6 tok/s** (up to 46.2K, 1M KV cap) | **486.3 tok/s** (4K) | **23.8 tok/s** (DFlash-2 greedy) | **30.1 tok/s** (DFlash-2 thinking; 19.7–23.3 long ctx) | [PR #9](https://github.com/catonooka/nefon/pull/9), [#10](https://github.com/catonooka/nefon/pull/10), [#12](https://github.com/catonooka/nefon/pull/12), [#15](https://github.com/catonooka/nefon/pull/15) |
 
+### Qwen3.8-Flash-Next 176B GGUF (`qwen4exp`, 3-Tier MoE Offload)
+
+| GPU | Backend | Config / Quant | Best Cold Prefill (PHOTON) | Best Lossless Prefill | Best Decode (M=1 / Spec / Batch) | Source |
+| :--- | :---: | :--- | :---: | :---: | :---: | :--- |
+| **AMD Radeon RX 7900 XTX** (24 GB VRAM + 62 GiB RAM, `gfx1100`) | ROCm / HIP | `IQ3_XXS` (75.8 GB), KVarN K4V4/K4V2 + PHOTON C=8/C=4 (`v0.4.9`) | **10,300 tok/s** (245K, 23.8s, 6/6 Needle) | **1,891 tok/s** (8K turbo) / **1,871 tok/s** (8K INT8) | **75 tok/s** M=1 / **123 tok/s** code-spec (turbo); **54.0–63.7 tok/s** at 245K; **76.3 tok/s** B=4 | [PR #16](https://github.com/catonooka/nefon/pull/16) |
+
 ### Inkling-2-Mini (`nefon-serve`, 48-pass Looped MoE)
 
 | GPU | Backend | Quant / Config | Best Cold Prefill (PHOTON C=4) | Best Lossless Prefill | Best Decode | Source |
@@ -199,11 +135,50 @@ Verified single-GPU measurements reported across releases, PRs, and [`reports/`]
 | **NVIDIA RTX 3090** (24 GB, `sm_86`) | CUDA | EXL3 4.0bpw, 225 W, n-gram spec (`v0.4.1`) | **640.8 tok/s** (18.9K) | **254.0 tok/s** (1.5K) | **86.2 tok/s** code / **72.2 tok/s** prose | Maintainer baseline (`v0.4.1`) |
 | **AMD Radeon 890M** (`gfx1150`, UMA) | ROCm / HIP | EXL3 / GGUF + PHOTON + KVarN K4V4 + DFlash-2 (`v0.4.7`) | **1,254.8 tok/s** (up to 50.1K, 3/3 Needle) | — | **31.48 tok/s** short / **20.8–22.9 tok/s** flat up to 50K | [PR #11](https://github.com/catonooka/nefon/pull/11), [#12](https://github.com/catonooka/nefon/pull/12), [#15](https://github.com/catonooka/nefon/pull/15) |
 
-### Qwen3.8-Flash-Next 176B GGUF (`qwen4exp`, 3-Tier MoE Offload)
+---
 
-| GPU | Backend | Config / Quant | Best Cold Prefill (PHOTON) | Best Lossless Prefill | Best Decode (M=1 / Spec / Batch) | Source |
-| :--- | :---: | :--- | :---: | :---: | :---: | :--- |
-| **AMD Radeon RX 7900 XTX** (24 GB VRAM + 62 GiB RAM, `gfx1100`) | ROCm / HIP | `IQ3_XXS` (75.8 GB), KVarN K4V4/K4V2 + PHOTON C=8/C=4 (`v0.4.9`) | **10,300 tok/s** (245K, 23.8s, 6/6 Needle) | **1,891 tok/s** (8K turbo) / **1,871 tok/s** (8K INT8) | **75 tok/s** M=1 / **123 tok/s** code-spec (turbo); **54.0–63.7 tok/s** at 245K; **76.3 tok/s** B=4 | [PR #16](https://github.com/catonooka/nefon/pull/16) |
+## Repository Map (For Contributors & Coding Agents)
+
+> Coding agents: read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before modifying kernels or opening PRs.
+
+```text
+nefon/                       Active C++20/CUDA/HIP engine (nefon-serve, zero Python runtime)
+  CMakeLists.txt             Build config (CUDA default, -DNEFON_USE_HIP=ON for AMD ROCm)
+  README.md                  Full CLI flags, prefill profiles, API examples & metrics
+  include/                   Headers, CLI parser (serve_cli.hpp), KVarN, hip_compat/
+  csrc/
+    runtime/                 HyperFoldEngine, StaticGpuArena, ModelWeights, PrefixRingCache, DMA
+    attention/               QSA sparse attention + LoRA, GatedDeltaNet, PLE Engram, Tier-2 KV
+    exl3_sm86/               EXL3 trellis prefill GEMM, MoE verify, fused HC RMSNorm + WHT-128
+    photon/                  Post-L2 PHOTON chunker and adapter loader
+    spec_decode/             Sampler (248K), Native MTP drafter, DFly2 graph runner
+    inkling2/                Native Inkling-2-Mini 48-pass Looped MoE engine + D-Spark/DFlash-2
+    qwen4exp/                Native Qwen3.8-Flash-Next 176B GGUF engine + 3-tier MoE offload
+    multimodal/              Vision tower & video ingestion
+    tokenizer/               Qwen4 tiktoken/PCRE2 tokenizer & chat/tool encoder
+    server/                  OpenAI + Anthropic HTTP/SSE server & embedded Web UI
+  tests/                     21 CTest suites (CPU + GPU parity, no model weights required)
+ROADMAP.md                   Tracked architecture & experiment roadmap (Issues #24-#38)
+CONTRIBUTING.md              PR rules & mandatory quality gates (CTest, KL, Copy-Context, Tool-Call)
+AGENTS.md                    Quick-reference invariants & commands for AI coding agents
+reports/                     Community single-GPU hardware benchmark reports
+docs/LEGACY_DSPINE.md        Legacy Track: original Qwen3.8-27B Python DSpine campaign (engine/, serve/, benches/)
+REPORT.md / RESEARCH.md      Deep campaign logs and sourced architecture analyses
+```
+
+Run the full weight-free test suite after any build:
+
+```bash
+ctest --test-dir nefon/build --output-on-failure -LE model
+```
+
+---
+
+## Legacy Track (`Qwen3.8-27B` Python DSpine)
+
+This repository originated as `Dspine-senorita`, a measured speculative decoding campaign for **Qwen3.8-27B EXL3 4.0bpw-h8** on a single RTX 3090 built on top of `exllamav3` (`engine/`, `serve/`, `benches/`). All original results, accepted/rejected levers, and quick-start instructions are preserved in [docs/LEGACY_DSPINE.md](docs/LEGACY_DSPINE.md) and [REPORT.md](REPORT.md).
+
+---
 
 ## Contributors
 
@@ -219,18 +194,12 @@ Thank you to everyone who has contributed code, kernels, tooling, and hardware r
 
 ## Credits
 
-- **[turboderp](https://github.com/turboderp) and the [exllamav3](https://github.com/turboderp/exllamav3) contributors** - the
-  EXL3 quantization format (`mul1` codebook, WHT-128 Hadamard transforms) and engine that the Qwen3.8-27B campaign runs on, and whose format specification and reference kernels `hyperfold/` implements natively in CUDA.
-- **Qwen Team (Alibaba Cloud)** - Qwen3.8-27B and Qwen4-35B-A3B model architectures.
-- **Tencent's DSpine & [AngelSlim](https://github.com/Tencent/AngelSlim) teams** - the DSpine drafter architecture ([paper (arXiv 2609.36173)](https://arxiv.org/abs/2609.36173), [GitHub](https://github.com/Tencent/DSpine), [HF drafter](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)) and AngelSpec / DFly speculative decoding lineage.
-- **[z-lab](https://github.com/z-lab/dflash)** - DFlash / DFlash2, used as the comparison lane and block-diffusion drafter inspiration.
-- **Fujitsu / PHOTON authors** (Ichikawa et al.), **Flash Linear Attention** ([fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)), **Leviathan et al.** ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)), **Xiao et al.** (StreamingLLM, [arXiv:2309.17453](https://arxiv.org/abs/2309.17453)), **Fu et al.** (LazyLLM, [arXiv:2407.14057](https://arxiv.org/abs/2407.14057)), and third-party libraries ([cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [PCRE2](https://github.com/PCRE2Project/pcre2)) — see [hyperfold/README.md#credits--acknowledgments](hyperfold/README.md#credits--acknowledgments) for full attribution.
-- Target EXL3 quants published at
-  [catonooka/Qwen3.8-27B-EXL3-4.0bpw-h8](https://huggingface.co/catonooka/Qwen3.8-27B-EXL3-4.0bpw-h8) and
-  [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw).
+- **[turboderp](https://github.com/turboderp) and the [exllamav3](https://github.com/turboderp/exllamav3) contributors** — EXL3 quantization format (`mul1` codebook, WHT-128 Hadamard transforms) and reference specifications implemented natively in `nefon/`.
+- **Qwen Team (Alibaba Cloud)** — Qwen4-35B-A3B, Qwen3.8-Flash-Next 176B, and Qwen3.8-27B architectures.
+- **Tencent's DSpine & [AngelSlim](https://github.com/Tencent/AngelSlim) teams** — DSpine ([arXiv:2609.36173](https://arxiv.org/abs/2609.36173)) and AngelSpec / DFly speculative decoding lineage.
+- **[z-lab](https://github.com/z-lab/dflash)** — DFlash / DFlash2 block-diffusion drafter architecture.
+- **Fujitsu / PHOTON authors** (Ichikawa et al.), **Flash Linear Attention** ([fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)), **Leviathan et al.** ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)), **Xiao et al.** (StreamingLLM, [arXiv:2309.17453](https://arxiv.org/abs/2309.17453)), **Fu et al.** (LazyLLM, [arXiv:2407.14057](https://arxiv.org/abs/2407.14057)), and third-party libraries ([cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [PCRE2](https://github.com/PCRE2Project/pcre2)) — see [nefon/README.md#credits--acknowledgments](nefon/README.md#credits--acknowledgments) for full attribution.
 
 ## License
 
-MIT - see [LICENSE](LICENSE). The engine patch in `engine/` modifies exllamav3
-(also MIT, © Turboderp); drafter architectures referenced are the property of
-their authors. No model weights are included in this repository.
+MIT — see [LICENSE](LICENSE). No model weights or adapter binaries are included in this repository.

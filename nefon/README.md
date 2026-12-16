@@ -50,8 +50,8 @@ This produces `./build/nefon-serve`. Run `./build/nefon-serve --version` to conf
 ### AMD (HIP)
 
 ```bash
-# Radeon 780M / Ryzen AI Max class APU (gfx1150); set the architecture of your GPU
-cmake -B build-hip -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1150
+# RX 7900 XTX (gfx1100), Radeon 890M APU (gfx1150), or RDNA4 (gfx1200)
+cmake -B build-hip -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100
 cmake --build build-hip -j$(nproc)
 ```
 
@@ -114,7 +114,17 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--device <id>` | `0` | CUDA device ordinal (within `CUDA_VISIBLE_DEVICES`) |
 | `--vram-arena-mib <MiB>` | `24256` | Static GPU memory arena size (`24256` for 24 GB, `30720` for 32 GB; `20480` still gives ~200k tokens of KV and frees ~3.8 GiB on shared-memory laptops) |
 | `--dfly2 <path.hfd>` | *(off)* | Optional speculative drafter checkpoint (`.hfd`) |
-| `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` is enabled |
+| `--dflash2 <dir>` | *(off)* | Optional DFlash-2 / D-Spark tree speculative drafter directory |
+| `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` / `--mtp` is enabled |
+| `--no-ngram-draft` | *(enabled)* | Disable n-gram speculative lookahead drafting |
+| `--lora <dir>` | *(off)* | Optional Hugging Face PEFT QSA LoRA / rsLoRA adapter directory (`F32`/`F16`/`BF16`, rank `1..128`) |
+| `--lora-scale <float>` | `1.0` | Scaling multiplier for `--lora` (range `[0.0, 8.0]`) |
+| `--kv-cache <mode>` | `int8` | QSA KV cache format: `int8`, `kvarn-k4v2` (4-bit K / 2-bit V), or `kvarn-k4v4` (4-bit K / 4-bit V) |
+| `--max-batch <1..8>` | `1` | Enable continuous batching with up to `8` concurrent decode slots |
+| `--moe-ram-gib <GiB>` | *(auto)* | Host RAM budget for 3-tier VRAM/RAM/NVMe MoE expert offload (`qwen4exp` 176B GGUF) |
+| `--draft-model <path.gguf>` | *(off)* | Optional GGUF speculative draft model for `qwen4exp` |
+| `--mmproj <path.gguf>` | *(off)* | Optional Vision multimodal projector GGUF (`qwen4exp`) |
+| `--web-tools` / `--web-search` | *(off)* | Enable built-in Web UI fetch/search tools (`--no-web-tools` / `--no-web-search` to disable) |
 | `--photon <path.hfp>` | *(off)* | Optional long-context prefill adapter (`.hfp`) |
 | `--photon-threshold <tok>` | `8192` | Minimum prompt length before PHOTON compression activates |
 | `--photon-front-exact <tok>` | `512` | Tokens at the start of a PHOTON prompt kept exact. Raise it (`2048`..`10240`) when cold turns must read a large `<tools>` block exactly; it costs cold prefill time on every new prompt. From `2048` on, conversations that share a front restore it |
@@ -216,7 +226,7 @@ Confirm active settings at runtime via `GET /health`: it reports `photon_dsa_ena
 
 | Machine | Build | Model that fits | Best Recorded Speeds |
 | :--- | :--- | :--- | :--- |
-| AMD 24 GB (RX 7900 XTX, `gfx1100`, 96 CUs) | HIP | Qwen4-35B-A3B or Inkling-2-Mini EXL3 + PHOTON + KVarN + DFlash-2/D-Spark + `--max-batch 1..8` | Qwen4: **19,845 tok/s** PHOTON prefill (142K), **131–220 tok/s** tree decode, **555 tok/s** B=8 GPU; Inkling-2: **12,390 tok/s** PHOTON, **116–191.5 tok/s** tree decode, **374 tok/s** B=8 GPU |
+| AMD 24 GB (RX 7900 XTX, `gfx1100`, 96 CUs) | HIP | Qwen4-35B-A3B, Inkling-2-Mini EXL3, or Qwen3.8-Flash-Next 176B GGUF (`qwen4exp`) + PHOTON + KVarN + DFlash-2/MTP/D-Spark + `--lora` + `--max-batch 1..8` | Qwen4: **19,845 tok/s** PHOTON (142K), **6,895.5 tok/s** lossless (255K), **265.8 tok/s** MTP/LoRA decode, **555 tok/s** B=8 GPU; 176B GGUF: **10,300 tok/s** PHOTON, **75–123 tok/s** decode; Inkling-2: **12,390 tok/s** PHOTON, **191.5 tok/s** tree decode |
 | NVIDIA 24 GB (RTX 3090 Ti, `sm_86`, 350 W) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON-DSA + DFly2, ~400K tokens of KV | prefill up to **14,419 tok/s** (174K PHOTON-DSA), decode **252–291 tok/s** code / **174–191 tok/s** prose ([report](../reports/rtx3090ti-tr-pro-5975wx/README.md)) |
 | NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill up to **11,750 tok/s** (205K PHOTON-DSA), decode up to **256.3 tok/s** (mean 190.8 tok/s with DFly2) |
 | NVIDIA 32 GB (RTX 5090, `sm_120`) | CUDA, `--vram-arena-mib 30720` | same, larger KV | community report welcome |
@@ -238,7 +248,10 @@ With session resume on, a small unrelated request (title generation, prediction;
 
 ## API Endpoints
 
-- `GET /health` — Server status, VRAM arena usage, active adapters, and context capacity
+- `GET /` — Built-in Web UI chat interface
+- `GET /health` — Server status, VRAM arena usage, active adapters (`lora_enabled`, `lora_rank`, `lora_vram_mib`), and context capacity
+- `GET /api/stats` — Live JSON telemetry (prefix ring hits/restores, tail snapshots, speculative stats, LoRA status)
+- `GET /metrics` — Prometheus text metrics
 - `GET /v1/models` — Available model metadata
 - `POST /v1/chat/completions` — OpenAI Chat Completions API (streaming SSE and non-streaming, `reasoning_effort` / `enable_thinking`, function `tools`)
 - `POST /v1/messages` — Native Anthropic Messages API (streaming SSE `thinking` / `text` / `tool_use` blocks and non-streaming JSON)
@@ -269,13 +282,13 @@ curl -s http://127.0.0.1:8902/v1/messages \
   }'
 ```
 
-To point Claude Code directly at `hyperfold-serve` without a proxy, add to `~/.claude/settings.json`:
+To point Claude Code directly at `nefon-serve` without a proxy, add to `~/.claude/settings.json`:
 
 ```json
 {
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8902",
-    "ANTHROPIC_AUTH_TOKEN": "local-hyperfold",
+    "ANTHROPIC_AUTH_TOKEN": "local-nefon",
     "ANTHROPIC_MODEL": "qwen4-35b-a3b-heretic-exl3-4bpw"
   }
 }
