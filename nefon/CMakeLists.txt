@@ -166,7 +166,7 @@ if(BUILD_TESTING)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
-            tests/test_ple_decode_parity.cu
+            tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -285,6 +285,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_qsa_lora PRIVATE nefon_core)
     add_test(NAME qsa_lora COMMAND test_qsa_lora)
     set_tests_properties(qsa_lora PROPERTIES LABELS "gpu")
+
+    # LuckySpec Module A (CoPrune+ Safe): verify worklist pruning vs CPU reference.
+    add_executable(test_coprune_verify tests/test_coprune_verify.cu)
+    target_link_libraries(test_coprune_verify PRIVATE nefon_core)
+    add_test(NAME coprune_verify COMMAND test_coprune_verify)
+    set_tests_properties(coprune_verify PROPERTIES LABELS "gpu")
 
     add_executable(test_inkling2_primitives tests/test_inkling2_primitives.cu)
     target_link_libraries(test_inkling2_primitives PRIVATE nefon_core)
