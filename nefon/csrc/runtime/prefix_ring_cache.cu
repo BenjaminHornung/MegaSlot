@@ -1222,7 +1222,9 @@ int PrefixRingCache::lookup_longest_prefix(
     const int64_t* tokens,
     int total_len,
     Hash128& out_hash,
-    TailMatch* out_tail
+    TailMatch* out_tail,
+    int pinned_prefix,
+    Hash128 tenant_salt
 ) const {
     if (out_tail) *out_tail = TailMatch{};
     if (!enabled_ || total_len <= BLOCK_TOKENS) return 0;
@@ -1241,8 +1243,14 @@ int PrefixRingCache::lookup_longest_prefix(
     kv_boundary_hashes.reserve(static_cast<size_t>(max_prefix / BLOCK_TOKENS));
 
     for (int off = 0; off < max_prefix; off += BLOCK_TOKENS) {
-        h = blake3_128_chain(h, tokens + off, BLOCK_TOKENS);
+        Hash128 eff_parent = h;
         const int cur_prefix = off + BLOCK_TOKENS;
+        // KVGov Boundary Salting: mix tenant_salt at the first block crossing pinned_prefix
+        if (!tenant_salt.is_zero() && off <= pinned_prefix && pinned_prefix < cur_prefix) {
+            eff_parent.hi ^= tenant_salt.hi;
+            eff_parent.lo ^= tenant_salt.lo;
+        }
+        h = blake3_128_chain(eff_parent, tokens + off, BLOCK_TOKENS);
 
         bool kv_ok = false;
         bool st_ok = false;
