@@ -131,6 +131,110 @@ void exl3_prefill_gemm_142t_kernel(
     const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_total) * TILE_U32;
     const uint32_t* tp_col = trellis_u32 + static_cast<size_t>(nt_base + nt_loc) * TILE_U32;
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    // Register-pipelined KB loop (gfx11/gfx12): prefetch next A tile + trellis words into
+    // registers while current BK=64 WMMA runs (same K order/inputs -> bit-exact).
+    const int l16 = lane_id & 15;
+    const int hi  = lane_id >> 4;
+    const int ar  = warp_m * 16 + l16;
+    uint4 pf_a0 = v0_a ? __ldg(reinterpret_cast<const uint4*>(a_ptr0)) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 pf_a1 = v1_a ? __ldg(reinterpret_cast<const uint4*>(a_ptr1)) : make_uint4(0u, 0u, 0u, 0u);
+    uint32_t pf_bw[4] = {0u, 0u, 0u, 0u};
+    (void)pf_bw;
+    if constexpr (K_BITS == 4) {
+        pf_bw[0] = __ldg(tp_col + 0 * kt_stride_u32 + lane_id);
+        pf_bw[1] = __ldg(tp_col + 1 * kt_stride_u32 + lane_id);
+        pf_bw[2] = __ldg(tp_col + 2 * kt_stride_u32 + lane_id);
+        pf_bw[3] = __ldg(tp_col + 3 * kt_stride_u32 + lane_id);
+    }
+
+    for (int kb = 0; kb < K; kb += BK) {
+        // 1. Stage prefetched A[64][64] and dequant current B[128][64].
+        *reinterpret_cast<uint4*>(&smem.gemm.A[r0_a][c_a]) = pf_a0;
+        *reinterpret_cast<uint4*>(&smem.gemm.A[r1_a][c_a]) = pf_a1;
+        const uint32_t* tp = tp_col + static_cast<size_t>(kb >> 4) * kt_stride_u32;
+        (void)tp;
+        if constexpr (K_BITS == 4) {
+            #pragma unroll
+            for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_4bit_reg_mma_a(pf_bw[kt_loc], lane_id, a0, a1, a2, a3);
+                const int bk0 = kt_loc * 16 + k_loc0;
+                const int bk1 = kt_loc * 16 + k_loc1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
+            }
+        } else {
+            uint32_t c0 = __ldg(tp + m6.idx0);
+            uint32_t c1 = __ldg(tp + m6.idx1);
+            uint32_t c2 = __ldg(tp + m6.idx2);
+            #pragma unroll
+            for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                uint32_t n0 = 0u, n1 = 0u, n2 = 0u;
+                if (kt_loc < 3) {
+                    const uint32_t* tpn = tp + static_cast<size_t>(kt_loc + 1) * kt_stride_u32;
+                    n0 = __ldg(tpn + m6.idx0);
+                    n1 = __ldg(tpn + m6.idx1);
+                    n2 = __ldg(tpn + m6.idx2);
+                }
+                uint32_t lo  = __funnelshift_r(c2, c1, m6.sh);
+                uint32_t mid = __funnelshift_r(c1, c0, m6.sh);
+                uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+                HF_FSHF_IMM(m0, lo, mid, 18);
+                w7 = lo & 0xFFFFu;
+                HF_BFE16_IMM(w6, lo, 6);
+                HF_BFE16_IMM(w5, lo, 12);
+                w4 = m0 & 0xFFFFu;
+                HF_BFE16_IMM(w3, m0, 6);
+                HF_BFE16_IMM(w2, m0, 12);
+                HF_BFE16_IMM(w1, mid, 4);
+                HF_BFE16_IMM(w0, mid, 10);
+                half2 f00 = decode_mul1_2(w0, w1);
+                half2 f01 = decode_mul1_2(w2, w3);
+                half2 f10 = decode_mul1_2(w4, w5);
+                half2 f11 = decode_mul1_2(w6, w7);
+                const int bk0 = kt_loc * 16 + k_loc0;
+                const int bk1 = kt_loc * 16 + k_loc1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = *reinterpret_cast<const uint32_t*>(&f00);
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = *reinterpret_cast<const uint32_t*>(&f10);
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = *reinterpret_cast<const uint32_t*>(&f01);
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = *reinterpret_cast<const uint32_t*>(&f11);
+                c0 = n0; c1 = n1; c2 = n2;
+            }
+        }
+        __syncthreads();
+
+        // 2. Prefetch next BK iteration into registers while WMMA executes.
+        const int kb_next = kb + BK;
+        if (kb_next < K) {
+            pf_a0 = v0_a ? __ldg(reinterpret_cast<const uint4*>(a_ptr0 + kb_next)) : make_uint4(0u, 0u, 0u, 0u);
+            pf_a1 = v1_a ? __ldg(reinterpret_cast<const uint4*>(a_ptr1 + kb_next)) : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (K_BITS == 4) {
+                const uint32_t* tpn = tp_col + static_cast<size_t>(kb_next >> 4) * kt_stride_u32;
+                pf_bw[0] = __ldg(tpn + 0 * kt_stride_u32 + lane_id);
+                pf_bw[1] = __ldg(tpn + 1 * kt_stride_u32 + lane_id);
+                pf_bw[2] = __ldg(tpn + 2 * kt_stride_u32 + lane_id);
+                pf_bw[3] = __ldg(tpn + 3 * kt_stride_u32 + lane_id);
+            }
+        }
+
+        // 3. Native RDNA3 / RDNA3.5 / RDNA4 Wave32 16x16x16 FP16->FP32 WMMA over BK=64!
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_base = ks * 16;
+            const wmma_hv_t fa = ld_wmma_hv(&smem.gemm.A[ar][k_base], hi);
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int br = warp_n * 64 + ni * 16 + l16;
+                const wmma_hv_t fb = ld_wmma_hv(&smem.gemm.B[br][k_base], hi);
+                wacc[ni] = wmma_f16_f32_16x16x16(fa, fb, wacc[ni]);
+            }
+        }
+        __syncthreads();
+    }
+#else
     for (int kb = 0; kb < K; kb += BK) {
         // 1. Kick off async DMA of A[64][64] so it overlaps 100% with 4-tile trellis dequant!
         cp_async_cg_16_z(&smem.gemm.A[r0_a][c_a], a_ptr0 + (v0_a ? kb : 0), v0_a);
@@ -249,6 +353,7 @@ void exl3_prefill_gemm_142t_kernel(
 #endif
         __syncthreads();
     }
+#endif
 
     // 4. Fused Epilogue: WHT-128 + svh reusing smem.ep[64][128]!
     const int col4 = lane_id << 2;
@@ -789,7 +894,8 @@ void launch_exl3_linear_prefill(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool input_prerotated
 ) {
     static const int cublas_mode = []() {
         const char* s = std::getenv("HF_EXL3_CUBLAS");
@@ -813,10 +919,13 @@ void launch_exl3_linear_prefill(
         w.out_features <= cublas_max_n &&
         (x_bytes + w_bytes + ytmp_bytes + 4096) <= scratch_lim) {
         ScratchBumpAllocator sb(scratch, scratch_lim);
-        auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
         auto* w_eff = sb.alloc_typed<half>(static_cast<size_t>(w.out_features) * w.in_features);
-
-        launch_wht128_in_f16(x, w.suh, x_rot, M, w.in_features, stream);
+        const half* x_rot = x;
+        if (!input_prerotated) {
+            auto* x_rot_buf = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
+            launch_wht128_in_f16(x, w.suh, x_rot_buf, M, w.in_features, stream);
+            x_rot = x_rot_buf;
+        }
         dim3 dq_grid(w.out_features >> 7, w.in_features >> 6);
 
         if (cublas_mode == 3) {
@@ -898,8 +1007,12 @@ void launch_exl3_linear_prefill(
     }
 
     ScratchBumpAllocator sb(scratch, 64ULL << 20);
-    auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
-    launch_wht128_in_f16(x, w.suh, x_rot, M, w.in_features, stream);
+    const half* x_rot = x;
+    if (!input_prerotated) {
+        auto* x_rot_buf = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
+        launch_wht128_in_f16(x, w.suh, x_rot_buf, M, w.in_features, stream);
+        x_rot = x_rot_buf;
+    }
 
     const int n_blocks = w.out_features >> 7; // N / 128
 
@@ -2838,6 +2951,16 @@ void launch_moe_prefill(
 #endif
         return false;
     }();
+    static const bool moe_multi_wht = []() {
+        if (const char* s = std::getenv("NEFON_HIP_PREFILL_MULTI_WHT")) {
+            return std::atoi(s) != 0;
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        return true;
+#else
+        return false;
+#endif
+    }();
 
     const int total_pairs = M * ModelConfig::TOP_K; // M * 8
     const int max_tasks   = ModelConfig::NUM_EXPERTS + (total_pairs + moe_tile_m - 1) / moe_tile_m;
@@ -2865,6 +2988,9 @@ void launch_moe_prefill(
     auto* sh_up_f32      = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     auto* sh_interm_f16  = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     auto* sh_out_f32     = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE);
+    half* sh_xrot = moe_multi_wht
+        ? sb.alloc_typed<half>(2ULL * static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE)
+        : nullptr;
     void* lin_scratch    = sb.alloc(32ULL << 20);
 
     HF_CUDA_CHECK(cudaMemsetAsync(expert_counts, 0, ModelConfig::NUM_EXPERTS * sizeof(int32_t), stream));
@@ -2905,8 +3031,16 @@ void launch_moe_prefill(
     }
 
     // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)
-    launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);
-    launch_exl3_linear(x, lin_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, stream);
+    if (moe_multi_wht) {
+        launch_wht128_in_multi_f16_pair(x, moe.shared_gate.suh, moe.shared_up.suh, sh_xrot,
+                                        M, ModelConfig::HIDDEN_SIZE, stream);
+        launch_exl3_linear_prerotated(sh_xrot, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);
+        launch_exl3_linear_prerotated(sh_xrot + static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE,
+                                      lin_scratch, moe.shared_up, sh_up_f32, nullptr, M, stream);
+    } else {
+        launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);
+        launch_exl3_linear(x, lin_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, stream);
+    }
     static const bool exl3_cublas_off = []() {
         const char* s = std::getenv("HF_EXL3_CUBLAS");
         return s == nullptr || std::atoi(s) == 0;

@@ -109,6 +109,16 @@ void launch_wht128_in_f16(
     int M, int K, cudaStream_t stream
 );
 
+// Multi-suh input rotation for 2 projections sharing the same x (bit-exact, count=2).
+// Writes x_rot_all layout [2, M, K] (projection 0 at offset 0, projection 1 at M*K).
+void launch_wht128_in_multi_f16_pair(
+    const half* x,
+    const half* suh0,
+    const half* suh1,
+    half* x_rot_all,
+    int M, int K, cudaStream_t stream
+);
+
 void launch_exl3_linear_decode(
     const half* x_rot,
     const Exl3Linear& w,
@@ -148,7 +158,8 @@ void launch_exl3_linear_prefill(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool input_prerotated = false
 );
 
 // Batched Grouped MoE Prefill (M > 8): reads each active 4-bpw expert once per <=16-token group!
@@ -161,7 +172,7 @@ void launch_moe_prefill(
     cudaStream_t stream
 );
 
-// Same as launch_exl3_linear for M <= 8, when caller ALREADY applied suh * x -> WHT-128!
+// Input is ALREADY suh * x -> WHT-128 rotated: decode path for M <= 8, prefill path for M > 8.
 void launch_exl3_linear_prerotated(
     const half* x_rot,
     void* scratch,
