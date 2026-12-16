@@ -3905,7 +3905,8 @@ void launch_qsa_lora_qkv_add(
     void* scratch_buf,
     int M,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int force_batch_mode
 ) {
     if (!lora.active() || M <= 0) return;
     const int R = lora.rank;
@@ -3914,7 +3915,8 @@ void launch_qsa_lora_qkv_add(
     // Decode/verify and captured HIP graphs (M <= MAX_VERIFY_TOK, including tree verify) use plain kernels;
     // hipBLAS is reserved for eager prefill (M > MAX_VERIFY_TOK). Batched uint4 kernels cover M <= 8.
     if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK || cublas == nullptr) {
-        if (qsa_lora_batch_enabled() && M <= 8 && R <= 128) {
+        const bool use_batch = (force_batch_mode >= 0) ? (force_batch_mode != 0) : qsa_lora_batch_enabled();
+        if (use_batch && M <= 8 && R <= 128) {
             qsa_lora_a_batch_kernel<<<dim3(R3), 256, 0, stream>>>(
                 x_f16, lora.qkv_A, h_f16, M, ModelConfig::HIDDEN_SIZE, R3);
             qsa_lora_qkv_b_add_batch_kernel<<<dim3(36), 256, 0, stream>>>(
@@ -3966,14 +3968,16 @@ void launch_qsa_lora_o_add(
     void* scratch_buf,
     int M,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int force_batch_mode
 ) {
     if (!lora.active() || M <= 0) return;
     const int R = lora.rank;
     const half* oA = prerotated ? lora.o_A_prerot : lora.o_A;
     auto* h_f16 = reinterpret_cast<half*>(scratch_buf);
     if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK || cublas == nullptr) {
-        if (qsa_lora_batch_enabled() && M <= 8 && R <= 128) {
+        const bool use_batch = (force_batch_mode >= 0) ? (force_batch_mode != 0) : qsa_lora_batch_enabled();
+        if (use_batch && M <= 8 && R <= 128) {
             qsa_lora_a_batch_kernel<<<dim3(R), 256, 0, stream>>>(
                 attn_f16, oA, h_f16, M, ModelConfig::QSA_O_IN_DIM, R);
             qsa_lora_o_b_add_batch_kernel<<<dim3(8), 256, 0, stream>>>(

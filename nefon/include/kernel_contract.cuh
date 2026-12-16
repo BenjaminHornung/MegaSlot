@@ -375,7 +375,8 @@ void launch_qsa_lora_qkv_add(
     void* scratch_buf,
     int M,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int force_batch_mode = -1
 );
 
 void launch_qsa_lora_o_add(
@@ -386,7 +387,8 @@ void launch_qsa_lora_o_add(
     void* scratch_buf,
     int M,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int force_batch_mode = -1
 );
 
 struct QsaBatchDesc {

@@ -36,30 +36,6 @@
 #include <vector>
 #include <unistd.h>
 
-namespace hf {
-__global__ void qsa_lora_a_small_kernel(
-    const half* __restrict__ x,
-    const half* __restrict__ A,
-    half* __restrict__ h_out,
-    int M, int K, int R_total);
-
-__global__ void qsa_lora_qkv_b_add_small_kernel(
-    const half* __restrict__ h_qkv,
-    const half* __restrict__ q_B,
-    const half* __restrict__ k_B,
-    const half* __restrict__ v_B,
-    float* __restrict__ qg_f32,
-    float* __restrict__ k_f32,
-    float* __restrict__ v_f32,
-    int M, int R);
-
-__global__ void qsa_lora_o_b_add_small_kernel(
-    const half* __restrict__ h_o,
-    const half* __restrict__ o_B,
-    float* __restrict__ out_f32,
-    int M, int R);
-} // namespace hf
-
 namespace {
 
 using namespace hf;
@@ -846,7 +822,6 @@ void test_gpu_lora_parity() {
         DevBuf d_x = upload_vector(x_h);
         DevBuf d_araw = upload_vector(a_raw_h);
         DevBuf d_arot = upload_vector(a_rot_h);
-        DevBuf d_h(static_cast<size_t>(Mmax) * 3 * R * sizeof(half));
         DevBuf d_qg(static_cast<size_t>(Mmax) * QD * sizeof(float));
         DevBuf d_k(static_cast<size_t>(Mmax) * KVD * sizeof(float));
         DevBuf d_v(static_cast<size_t>(Mmax) * KVD * sizeof(float));
@@ -888,17 +863,16 @@ void test_gpu_lora_parity() {
                     if (M <= 8) {
                         if (pi == 0) {
                             path_name = "small";
-                            qsa_lora_a_small_kernel<<<dim3(3 * R, M), 256, 0, 0>>>(
-                                d_x.ptr<half>(), lora.qkv_A, d_h.ptr<half>(), M, H, R3);
-                            qsa_lora_qkv_b_add_small_kernel<<<dim3(36, M), 256, 0, 0>>>(
-                                d_h.ptr<half>(), lora.q_B, lora.k_B, lora.v_B,
-                                qg_dev, d_k.ptr<float>(), d_v.ptr<float>(), M, R);
-                            HF_CUDA_CHECK(cudaPeekAtLastError());
+                            launch_qsa_lora_qkv_add(d_x.ptr<half>(), lora, qg_dev,
+                                                    d_k.ptr<float>(), d_v.ptr<float>(),
+                                                    d_scratch.p, M, handle, 0,
+                                                    /*force_batch_mode=*/0);
                         } else {
                             path_name = "batch";
                             launch_qsa_lora_qkv_add(d_x.ptr<half>(), lora, qg_dev,
                                                     d_k.ptr<float>(), d_v.ptr<float>(),
-                                                    d_scratch.p, M, handle, 0);
+                                                    d_scratch.p, M, handle, 0,
+                                                    /*force_batch_mode=*/1);
                         }
                     } else {
                         path_name = "cublas";
@@ -950,16 +924,14 @@ void test_gpu_lora_parity() {
                     if (M <= 8) {
                         if (pi == 0) {
                             path_name = "small";
-                            const half* oA_ptr = use_prerot ? lora.o_A_prerot : lora.o_A;
-                            qsa_lora_a_small_kernel<<<dim3(R, M), 256, 0, 0>>>(
-                                in_ptr, oA_ptr, d_h.ptr<half>(), M, OIN, R);
-                            qsa_lora_o_b_add_small_kernel<<<dim3(8, M), 256, 0, 0>>>(
-                                d_h.ptr<half>(), lora.o_B, d_out.ptr<float>(), M, R);
-                            HF_CUDA_CHECK(cudaPeekAtLastError());
+                            launch_qsa_lora_o_add(in_ptr, lora, use_prerot,
+                                                  d_out.ptr<float>(), d_scratch.p, M, handle, 0,
+                                                  /*force_batch_mode=*/0);
                         } else {
                             path_name = "batch";
                             launch_qsa_lora_o_add(in_ptr, lora, use_prerot,
-                                                  d_out.ptr<float>(), d_scratch.p, M, handle, 0);
+                                                  d_out.ptr<float>(), d_scratch.p, M, handle, 0,
+                                                  /*force_batch_mode=*/1);
                         }
                     } else {
                         path_name = "cublas";
@@ -1004,8 +976,6 @@ void test_gpu_lora_parity() {
 } // namespace
 
 int main() {
-    // Force the batched LoRA kernels on CUDA as well as HIP before the first launcher call.
-    ::setenv("NEFON_QSA_LORA_BATCH", "1", 1);
     std::printf("== qsa lora ==\n");
     try {
         test_cpu_wht_prerotation_identity();
