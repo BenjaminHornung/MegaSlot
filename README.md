@@ -207,7 +207,7 @@ Verified single-GPU measurements reported across releases, PRs, and [`reports/`]
 
 ## Contributors
 
-Thank you to everyone who has contributed code, kernels, tooling, and hardware reports to Nefon (see [CONTRIBUTING.md](CONTRIBUTING.md) for PR guidelines and quality gates):
+Thank you to everyone who has contributed code, kernels, tooling, and hardware reports to Nefon (see [ROADMAP.md](ROADMAP.md) for open architecture tasks and [CONTRIBUTING.md](CONTRIBUTING.md) for PR guidelines and quality gates):
 
 | Contributor | GitHub | Key Contributions |
 | :--- | :--- | :--- |
