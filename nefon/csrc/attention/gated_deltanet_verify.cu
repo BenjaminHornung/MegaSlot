@@ -2168,7 +2168,7 @@ static void launch_gdn_forward_impl(
     const bool use_fused_conv_norm =
         flags.fused_conv_norm &&
         !is_batch_mode && M >= 32 && !speculative_verify &&
-        !reset_per_64 && span_reset_mask == 0u && photon_gate == nullptr;
+        !reset_per_64 && photon_gate == nullptr;
 
     // 1. Fused EXL3 6-bpw projections: in_proj_qkv (2048->8192) + in_proj_z (2048->4096) in 3 launches
     //    When M==1 and !speculative_verify, fuses causal conv1d + SiLU into reduce epilogue (-30 launches!)
@@ -2418,7 +2418,7 @@ void launch_gdn_forward_for_test(
     GdnFusionFlags flags{bypass_scatter, fused_conv_norm, prefill_fused_wht, prefill_multi_wht};
     launch_gdn_forward_impl(
         x_f16, gdn, gdn_ord, state, false, out_f32, scratch, cublas,
-        M, stream, nullptr, nullptr, nullptr, nullptr, false, 0u,
+        M, stream, nullptr, nullptr, nullptr, nullptr, false, 0xFFFFFFFFu,
         nullptr, nullptr, nullptr, nullptr, flags);
 }
 
