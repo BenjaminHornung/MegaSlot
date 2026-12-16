@@ -997,7 +997,17 @@ void OpenAiHttpServer::run() {
                 {"spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
                 {"l3_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
                 {"l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
-                {"spill_mib", std::round(engine_.prefix_ring().disk_spill().total_bytes() / 104857.6) / 10.0}
+                {"spill_mib", std::round(engine_.prefix_ring().disk_spill().total_bytes() / 104857.6) / 10.0},
+                {"last_restore_ms", engine_.prefix_ring().last_restore_ms()},
+                {"last_restore_copied_chunks", engine_.prefix_ring().last_restore_copied_chunks()},
+                {"last_restore_skipped_chunks", engine_.prefix_ring().last_restore_skipped_chunks()},
+                {"total_restores", engine_.prefix_ring().total_restores()},
+                {"total_restore_ms", engine_.prefix_ring().total_restore_ms()},
+                {"kv_chunk_bytes", engine_.prefix_ring().kv_chunk_bytes()},
+                {"tail_slots", engine_.prefix_ring().tail_slots()},
+                {"tail_captures", engine_.prefix_ring().tail_captures()},
+                {"tail_hits", engine_.prefix_ring().tail_hits()},
+                {"last_tail_restore_ms", engine_.prefix_ring().last_tail_restore_ms()}
             }},
             {"totals", {
                 {"requests", req_count_.load()},

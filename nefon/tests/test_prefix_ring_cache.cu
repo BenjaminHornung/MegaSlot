@@ -22,11 +22,15 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <sys/mman.h>
@@ -35,7 +39,6 @@
 #include "arena_allocator.cuh"
 #include "kernel_contract.cuh"
 #include "prefix_ring_cache.cuh"
-
 using namespace hf;
 
 namespace {
@@ -139,6 +142,8 @@ struct GpuState {
     cudaStream_t dma = nullptr;     // engine's host_dma_.dma_stream()
 
     size_t kv_elems = 0, sc_elems = 0, idx_elems = 0;
+    bool kv_manual = false;
+    size_t kvarn_tiles_bytes = 0, kvarn_sink_bytes = 0, kvarn_idx_bytes = 0, kvarn_tail_bytes = 0;
 
     void init(int device, size_t arena_mib) {
         arena.init(device, arena_mib << 20);
@@ -151,10 +156,52 @@ struct GpuState {
         sc_elems = static_cast<size_t>(NL) * kv.num_pages * PAGE * HEADS * GRP;
         idx_elems = static_cast<size_t>(NL) * kv.num_pages * BLK_PG * IDXD;
     }
+
+    void init_kvarn(int device, int num_pages, kvarn::KVarNMode mode) {
+        arena.init(device, 160ULL << 20);
+        st.alloc(arena);
+        kv = QsaPagedKvCache{};
+        kv.kvarn_mode = mode;
+        kv.num_pages = num_pages;
+        kv.max_tokens = num_pages * PAGE;
+        kv.max_blocks = num_pages * BLK_PG;
+        kv.seq_len = 0;
+        const int v_bits = (mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+        const kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(HDIM, 4, v_bits);
+        kv.kvarn_tile_bytes = L.tile_bytes;
+        kv.kvarn_num_tiles = num_pages * 2;
+        kvarn_tiles_bytes = static_cast<size_t>(NL) * kv.kvarn_num_tiles * HEADS * kv.kvarn_tile_bytes;
+        kvarn_sink_bytes = static_cast<size_t>(NL) * 128ULL * HEADS * HDIM * sizeof(half);
+        kvarn_tail_bytes = static_cast<size_t>(NL) * 256ULL * HEADS * HDIM * sizeof(half);
+        kvarn_idx_bytes = static_cast<size_t>(NL) * num_pages * BLK_PG * IDXD * sizeof(half);
+        HF_CUDA_CHECK(cudaMalloc(&kv.kvarn_tiles, kvarn_tiles_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&kv.k_kvarn_sink, kvarn_sink_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&kv.v_kvarn_sink, kvarn_sink_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&kv.k_kvarn_tail, kvarn_tail_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&kv.v_kvarn_tail, kvarn_tail_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&kv.idx_pool, kvarn_idx_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&kv.idx_raw, static_cast<size_t>(IDR_N) * sizeof(half)));
+        kv_manual = true;
+        kv_elems = static_cast<size_t>(NL) * kv.num_pages * PAGE * HEADS * HDIM;
+        sc_elems = static_cast<size_t>(NL) * kv.num_pages * PAGE * HEADS * GRP;
+        idx_elems = static_cast<size_t>(NL) * kv.num_pages * BLK_PG * IDXD;
+        HF_CUDA_CHECK(cudaMalloc(&scratch, 64ULL << 20));
+        HF_CUDA_CHECK(cudaStreamCreate(&compute));
+        HF_CUDA_CHECK(cudaStreamCreate(&dma));
+    }
     void destroy() {
         if (compute) cudaStreamDestroy(compute);
         if (dma) cudaStreamDestroy(dma);
         if (scratch) cudaFree(scratch);
+        if (kv_manual) {
+            (void)cudaFree(kv.kvarn_tiles);
+            (void)cudaFree(kv.k_kvarn_sink);
+            (void)cudaFree(kv.v_kvarn_sink);
+            (void)cudaFree(kv.k_kvarn_tail);
+            (void)cudaFree(kv.v_kvarn_tail);
+            (void)cudaFree(kv.idx_pool);
+            (void)cudaFree(kv.idx_raw);
+        }
         arena.release();
     }
     void sync() {
@@ -896,6 +943,745 @@ void test_multiuser_and_l3_spill(int device) {
     g.destroy();
 }
 
+// ---------------------------------------------------------------------------
+// 8. Compact KVarN slot layout + pack/unpack bit-exactness
+// ---------------------------------------------------------------------------
+size_t align256_bytes(size_t v) { return (v + 255ULL) & ~size_t(255); }
+
+struct KvarnRingExpect {
+    int tile_bytes = 0;
+    size_t main_idx_off = 0;
+    size_t main_idx_bytes = 0;
+    size_t non_sink = 0;
+    size_t sink_off = 0;
+    size_t sink_bytes = 0;
+    size_t total = 0;
+};
+
+KvarnRingExpect kvarn_ring_expect(kvarn::KVarNMode mode) {
+    const int v_bits = (mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+    const kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(HDIM, 4, v_bits);
+    KvarnRingExpect x;
+    x.tile_bytes = L.tile_bytes;
+    const size_t main_tiles = static_cast<size_t>(NL) * (BLOCK / 128) * HEADS * x.tile_bytes;
+    x.main_idx_off = align256_bytes(main_tiles);
+    x.main_idx_bytes = static_cast<size_t>(NL) * PrefixRingCache::BLOCK_IDX_BLKS * IDXD * sizeof(half);
+    x.non_sink = align256_bytes(x.main_idx_off + x.main_idx_bytes);
+    x.sink_off = align256_bytes(x.non_sink);
+    x.sink_bytes = static_cast<size_t>(NL) * 2ULL * 128ULL * HEADS * HDIM * sizeof(half);
+    x.total = align256_bytes(x.sink_off + x.sink_bytes);
+    return x;
+}
+
+size_t expected_tail_slot_bytes(kvarn::KVarNMode mode) {
+    const int v_bits = (mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+    const kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(HDIM, 4, v_bits);
+    const size_t packed_off = align256_bytes(PrefixRingCache::STATE_TOTAL_BYTES);
+    const size_t main_tiles = static_cast<size_t>(NL) * 15ULL * 2ULL * static_cast<size_t>(L.tile_bytes);
+    const size_t main_idx_off = align256_bytes(main_tiles);
+    const size_t main_idx = static_cast<size_t>(NL) * 512ULL * 128ULL * sizeof(half);
+    const size_t main_tail_off = align256_bytes(main_idx_off + main_idx);
+    const size_t main_tail_k = static_cast<size_t>(NL) * 256ULL * 2ULL * 256ULL * sizeof(half);
+    const size_t packed_end = align256_bytes(main_tail_off + 2ULL * main_tail_k);
+    return align256_bytes(packed_off + packed_end);
+}
+
+struct SparseRing {
+    void* p = nullptr;
+    size_t bytes = 0;
+    explicit SparseRing(size_t b) : bytes(b) {
+        void* q = mmap(nullptr, b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (q != MAP_FAILED) p = q;
+    }
+    ~SparseRing() {
+        if (p) munmap(p, bytes);
+    }
+};
+
+struct KvarnExpected {
+    std::vector<uint8_t> tiles, sink_k, sink_v, idx, tail_k, tail_v;
+    void build(const GpuState& g) {
+        tiles.resize(g.kvarn_tiles_bytes);
+        sink_k.resize(g.kvarn_sink_bytes);
+        sink_v.resize(g.kvarn_sink_bytes);
+        idx.resize(g.kvarn_idx_bytes);
+        tail_k.resize(g.kvarn_tail_bytes);
+        tail_v.resize(g.kvarn_tail_bytes);
+        for (size_t i = 0; i < tiles.size(); ++i) tiles[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+        for (size_t i = 0; i < sink_k.size(); ++i) {
+            sink_k[i] = static_cast<uint8_t>((i * 73 + 5) & 0xFF);
+            sink_v[i] = static_cast<uint8_t>((i * 97 + 11) & 0xFF);
+        }
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<uint8_t>((i * 53 + 3) & 0xFF);
+        for (size_t i = 0; i < tail_k.size(); ++i) {
+            tail_k[i] = static_cast<uint8_t>((i * 31 + 7) & 0xFF);
+            tail_v[i] = static_cast<uint8_t>((i * 61 + 13) & 0xFF);
+        }
+    }
+};
+
+void upload_kvarn_pattern(const GpuState& g, const KvarnExpected& e) {
+    upload(g.kv.kvarn_tiles, e.tiles, g.compute);
+    upload(g.kv.k_kvarn_sink, e.sink_k, g.compute);
+    upload(g.kv.v_kvarn_sink, e.sink_v, g.compute);
+    upload(g.kv.idx_pool, e.idx, g.compute);
+    upload(g.kv.k_kvarn_tail, e.tail_k, g.compute);
+    upload(g.kv.v_kvarn_tail, e.tail_v, g.compute);
+    HF_CUDA_CHECK(cudaStreamSynchronize(g.compute));
+}
+
+void wipe_kvarn(GpuState& g) {
+    for (int s = 0; s < 2; ++s) {
+        HF_CUDA_CHECK(cudaMemset(g.st.gdn_state[s], POISON, GDN_N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemset(g.st.gdn_conv[s], POISON, GDN_C * sizeof(half)));
+        HF_CUDA_CHECK(cudaMemset(g.st.ple_conv[s], POISON, PLE_C * sizeof(half)));
+    }
+    HF_CUDA_CHECK(cudaMemset(g.kv.idx_raw, POISON, IDR_N * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(g.kv.kvarn_tiles, POISON, g.kvarn_tiles_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.k_kvarn_sink, POISON, g.kvarn_sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.v_kvarn_sink, POISON, g.kvarn_sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.k_kvarn_tail, POISON, g.kvarn_tail_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.v_kvarn_tail, POISON, g.kvarn_tail_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.idx_pool, POISON, g.kvarn_idx_bytes));
+    HF_CUDA_CHECK(cudaStreamSynchronize(g.compute));
+    g.st.committed = 0;
+    g.st.working = 1;
+    g.st.ple_last_ids[0] = 0;
+    g.st.ple_last_ids[1] = 0;
+    g.kv.seq_len = 0;
+}
+
+size_t verify_kvarn_tiles(const GpuState& g, const KvarnExpected& e, int used_begin, int used_end) {
+    const auto got = download(g.kv.kvarn_tiles, g.kvarn_tiles_bytes);
+    const size_t layer_stride = static_cast<size_t>(g.kv.kvarn_num_tiles) * HEADS * g.kv.kvarn_tile_bytes;
+    const size_t tile_block = static_cast<size_t>(HEADS) * g.kv.kvarn_tile_bytes;
+    size_t bad = 0;
+    for (int l = 0; l < NL; ++l) {
+        for (int t = 0; t < g.kv.kvarn_num_tiles; ++t) {
+            const bool used = (t >= used_begin && t < used_end);
+            const size_t off = static_cast<size_t>(l) * layer_stride + static_cast<size_t>(t) * tile_block;
+            for (size_t j = 0; j < tile_block; ++j) {
+                const uint8_t want = used ? e.tiles[off + j] : POISON;
+                if (got[off + j] != want) {
+                    if (bad == 0) std::printf("    first tile mismatch at layer %d tile %d byte %zu\n", l, t, j);
+                    ++bad;
+                }
+            }
+        }
+    }
+    return bad;
+}
+
+size_t verify_kvarn_idx(const GpuState& g, const KvarnExpected& e, int block_begin, int block_end) {
+    const auto got = download(g.kv.idx_pool, g.kvarn_idx_bytes);
+    const int blocks_per_layer = g.kv.num_pages * BLK_PG;
+    const size_t block_bytes = static_cast<size_t>(IDXD) * sizeof(half);
+    const size_t layer_stride = static_cast<size_t>(blocks_per_layer) * block_bytes;
+    size_t bad = 0;
+    for (int l = 0; l < NL; ++l) {
+        for (int b = 0; b < blocks_per_layer; ++b) {
+            const bool used = (b >= block_begin && b < block_end);
+            const size_t off = static_cast<size_t>(l) * layer_stride + static_cast<size_t>(b) * block_bytes;
+            for (size_t j = 0; j < block_bytes; ++j) {
+                const uint8_t want = used ? e.idx[off + j] : POISON;
+                if (got[off + j] != want) {
+                    if (bad == 0) std::printf("    first idx_pool mismatch at layer %d block %d byte %zu\n", l, b, j);
+                    ++bad;
+                }
+            }
+        }
+    }
+    return bad;
+}
+
+size_t verify_array_full(const void* dev, const std::vector<uint8_t>& exp, bool expect, const char* what) {
+    const auto got = download(dev, exp.size());
+    if (expect) {
+        return compare<uint8_t>(got, exp.size(), [&](size_t i) { return exp[i]; }, what);
+    }
+    const uint8_t p = POISON;
+    return compare<uint8_t>(got, exp.size(), [&](size_t) { return p; }, what);
+}
+
+size_t verify_kvarn_sink(const GpuState& g, const KvarnExpected& e, bool expect) {
+    return verify_array_full(g.kv.k_kvarn_sink, e.sink_k, expect, "k_kvarn_sink") +
+           verify_array_full(g.kv.v_kvarn_sink, e.sink_v, expect, "v_kvarn_sink");
+}
+
+size_t verify_kvarn_tail_ring(const GpuState& g, const KvarnExpected& e, bool expect) {
+    return verify_array_full(g.kv.k_kvarn_tail, e.tail_k, expect, "k_kvarn_tail") +
+           verify_array_full(g.kv.v_kvarn_tail, e.tail_v, expect, "v_kvarn_tail");
+}
+
+void test_kvarn_layout_and_pack(int device) {
+    std::printf("-- compact KVarN ring layout + pack/unpack bit-exactness\n");
+    {
+        const size_t ring_bytes = 4ULL << 30;
+        SparseRing mem(ring_bytes);
+        if (!mem.p) {
+            std::printf("  [skip] could not map 4 GiB of address space\n");
+            ++g_known;
+        } else {
+            PrefixRingCache off_ring;
+            off_ring.init(mem.p, ring_bytes, 67, kvarn::KVarNMode::OFF);
+            const int off_slots = off_ring.num_kv_slots();
+            check(off_ring.enabled() && off_slots > 0, "OFF baseline ring initialized for chunk capacity comparison");
+            for (kvarn::KVarNMode mode : {kvarn::KVarNMode::K4V2, kvarn::KVarNMode::K4V4}) {
+                PrefixRingCache ring;
+                ring.init(mem.p, ring_bytes, 67, mode);
+                const KvarnRingExpect le = kvarn_ring_expect(mode);
+                const bool v2 = (mode == kvarn::KVarNMode::K4V2);
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "%s kv_chunk_bytes matches exact compact slot (%zu B)",
+                              kvarn::kvarn_mode_name(mode), le.total);
+                check(ring.enabled() && ring.kv_chunk_bytes() == le.total, buf);
+                if (v2) {
+                    check(le.tile_bytes == 26880 && le.non_sink == 9912320ULL && le.total == 12533760ULL,
+                          "K4V2 compact layout constants (26,880 B tile, 9,912,320 B non-sink, 12,533,760 B slot)");
+                } else {
+                    check(le.tile_bytes == 35072 && le.non_sink == 12533760ULL && le.total == 15155200ULL,
+                          "K4V4 compact layout constants (35,072 B tile, 12,533,760 B non-sink, 15,155,200 B slot)");
+                }
+                std::snprintf(buf, sizeof(buf), "%s ring holds more KV chunks than OFF on the same 4 GiB budget (%d > %d)",
+                              kvarn::kvarn_mode_name(mode), ring.num_kv_slots(), off_slots);
+                check(ring.num_kv_slots() > off_slots, buf);
+                const size_t tail_expected = expected_tail_slot_bytes(mode);
+                if (v2) {
+                    check(tail_expected == 79164416ULL, "K4V2 tail slot layout excludes unused MTP space (79,164,416 B)");
+                } else {
+                    check(tail_expected == 81622016ULL, "K4V4 tail slot layout excludes unused MTP space (81,622,016 B)");
+                }
+                std::snprintf(buf, sizeof(buf), "%s reserves 12 main-only tail slots", kvarn::kvarn_mode_name(mode));
+                check(ring.tail_slots() == PrefixRingCache::MAX_TAIL_SLOTS && ring.tail_slot_bytes() == tail_expected, buf);
+            }
+        }
+    }
+
+    for (kvarn::KVarNMode mode : {kvarn::KVarNMode::K4V2, kvarn::KVarNMode::K4V4}) {
+        GpuState g;
+        g.init_kvarn(device, 16, mode);
+        KvarnExpected e;
+        e.build(g);
+        upload_kvarn_pattern(g, e);
+        const KvarnRingExpect le = kvarn_ring_expect(mode);
+        uint8_t* stage0 = static_cast<uint8_t*>(g.scratch);
+        uint8_t* stage1 = stage0 + (32ULL << 20);
+        const bool v2 = (mode == kvarn::KVarNMode::K4V2);
+
+        // Chunk 0: packed slot includes the main tiles, idx pool, and the rotated K/V sink tail.
+        HF_CUDA_CHECK(cudaMemset(stage0, 0xAA, le.total));
+        kv_chunk_pack(g.kv, 0, stage0, g.compute);
+        g.sync();
+        const auto packed0 = download(stage0, le.total);
+        size_t sink_bad = 0;
+        for (size_t i = 0; i < e.sink_k.size(); ++i) {
+            if (packed0[le.sink_off + i] != e.sink_k[i]) ++sink_bad;
+            if (packed0[le.sink_off + e.sink_k.size() + i] != e.sink_v[i]) ++sink_bad;
+        }
+        check(sink_bad == 0, v2 ? "K4V2 chunk 0 pack includes sink K/V at slot tail"
+                                : "K4V4 chunk 0 pack includes sink K/V at slot tail");
+
+        wipe_kvarn(g);
+        kv_chunk_unpack(g.kv, 0, stage0, g.compute);
+        g.sync();
+        check(verify_kvarn_tiles(g, e, 0, 16) == 0,
+              v2 ? "K4V2 chunk 0 pack/unpack round-trips tiles bit-exact"
+                 : "K4V4 chunk 0 pack/unpack round-trips tiles bit-exact");
+        check(verify_kvarn_idx(g, e, 0, 512) == 0,
+              v2 ? "K4V2 chunk 0 pack/unpack round-trips idx_pool bit-exact"
+                 : "K4V4 chunk 0 pack/unpack round-trips idx_pool bit-exact");
+        check(verify_kvarn_sink(g, e, true) == 0,
+              v2 ? "K4V2 chunk 0 pack/unpack round-trips sink bit-exact"
+                 : "K4V4 chunk 0 pack/unpack round-trips sink bit-exact");
+        check(verify_kvarn_tail_ring(g, e, false) == 0,
+              v2 ? "K4V2 chunk 0 pack/unpack leaves 256-slot tail ring untouched"
+                 : "K4V4 chunk 0 pack/unpack leaves 256-slot tail ring untouched");
+
+        // Chunk 1: only `non_sink` bytes are copied; bytes past that offset are poison.
+        upload_kvarn_pattern(g, e);
+        HF_CUDA_CHECK(cudaMemset(stage1, 0x55, le.total));
+        kv_chunk_pack(g.kv, 2048, stage1, g.compute);
+        g.sync();
+        HF_CUDA_CHECK(cudaMemset(stage0, 0xCC, le.total));
+        HF_CUDA_CHECK(cudaMemcpyAsync(stage0, stage1, le.non_sink, cudaMemcpyDeviceToDevice, g.compute));
+        wipe_kvarn(g);
+        kv_chunk_unpack(g.kv, 2048, stage0, g.compute);
+        g.sync();
+        check(verify_kvarn_tiles(g, e, 16, 32) == 0,
+              v2 ? "K4V2 chunk 1 non_sink round-trip restores tiles 16..31 bit-exact"
+                 : "K4V4 chunk 1 non_sink round-trip restores tiles 16..31 bit-exact");
+        check(verify_kvarn_idx(g, e, 512, 1024) == 0,
+              v2 ? "K4V2 chunk 1 non_sink round-trip restores idx blocks 512..1023 bit-exact"
+                 : "K4V4 chunk 1 non_sink round-trip restores idx blocks 512..1023 bit-exact");
+        check(verify_kvarn_sink(g, e, false) == 0,
+              v2 ? "K4V2 chunk 1 non_sink round-trip does not touch sink"
+                 : "K4V4 chunk 1 non_sink round-trip does not touch sink");
+        check(verify_kvarn_tail_ring(g, e, false) == 0,
+              v2 ? "K4V2 chunk 1 non_sink round-trip leaves tail ring untouched"
+                 : "K4V4 chunk 1 non_sink round-trip leaves tail ring untouched");
+        g.destroy();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. KVarN disk spill: layout-tag remap (32u|mode -> 3/4) and cold reload
+// ---------------------------------------------------------------------------
+bool check_spill_header_layout(const std::string& spill_dir, const char* subdir,
+                               size_t flags_off, uint32_t expected_layout, bool& saw_file) {
+    saw_file = false;
+    bool ok = true;
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::path(spill_dir) / subdir;
+    for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+        if (!ent.is_regular_file()) continue;
+        const std::string p = ent.path().string();
+        if (p.size() >= 4 && p.compare(p.size() - 4, 4, ".tmp") == 0) continue;
+        std::FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) { ok = false; continue; }
+        uint8_t hdr[64] = {};
+        const size_t n = std::fread(hdr, 1, flags_off + 4, f);
+        std::fclose(f);
+        if (n < flags_off + 4) { ok = false; continue; }
+        const uint32_t flags = static_cast<uint32_t>(hdr[flags_off]) |
+                               (static_cast<uint32_t>(hdr[flags_off + 1]) << 8) |
+                               (static_cast<uint32_t>(hdr[flags_off + 2]) << 16) |
+                               (static_cast<uint32_t>(hdr[flags_off + 3]) << 24);
+        if (((flags >> 1) & 0x7u) != expected_layout) ok = false;
+        saw_file = true;
+    }
+    return ok && saw_file;
+}
+
+void test_kvarn_disk_spill_roundtrip(int device) {
+    std::printf("-- compact KVarN disk spill tag remap + reload round-trip\n");
+    for (kvarn::KVarNMode mode : {kvarn::KVarNMode::K4V2, kvarn::KVarNMode::K4V4}) {
+        const bool v2 = (mode == kvarn::KVarNMode::K4V2);
+        GpuState g;
+        g.init_kvarn(device, 16, mode);
+        KvarnExpected e;
+        e.build(g);
+        upload_kvarn_pattern(g, e);
+        const size_t ring_bytes = 512ULL << 20;
+        PinnedRing mem(ring_bytes);
+        const std::string spill_dir =
+            (std::filesystem::temp_directory_path() /
+             ("test_nefon_kvarn_spill_" + std::to_string(getpid()) + "_" +
+              std::to_string(static_cast<int>(mode)))).string();
+        std::error_code ec;
+        std::filesystem::remove_all(spill_dir, ec);
+        const uint32_t engine_tag = (v2 ? 1u : 2u) | 32u;
+        const uint32_t expected_layout = v2 ? 3u : 4u;
+        const auto toks = make_tokens(3 * BLOCK, v2 ? 41 : 42);
+        {
+            PrefixRingCache ring;
+            ring.init(mem.p, ring_bytes, 67, mode);
+            check(ring.enabled() && ring.kv_chunk_bytes() == kvarn_ring_expect(mode).total,
+                  v2 ? "K4V2 spill ring initialized with compact chunk layout"
+                     : "K4V4 spill ring initialized with compact chunk layout");
+            check(ring.init_disk_spill(spill_dir, 256ULL << 20, engine_tag),
+                  v2 ? "K4V2 init_disk_spill accepts engine tag 32u|1u"
+                     : "K4V4 init_disk_spill accepts engine tag 32u|2u");
+            upload_state(g, BLOCK, 101, 102);
+            g.kv.seq_len = BLOCK;
+            ring.capture_boundary(Hash128{}, hash_after(toks, 1), BLOCK, g.st, g.kv, g.scratch, g.compute);
+            upload_state(g, 2 * BLOCK, 201, 202);
+            g.kv.seq_len = 2 * BLOCK;
+            ring.capture_boundary(hash_after(toks, 1), hash_after(toks, 2), 2 * BLOCK,
+                                  g.st, g.kv, g.scratch, g.compute);
+            g.sync();
+            Hash128 hhit{};
+            check(ring.lookup_longest_prefix(toks.data(), 3 * BLOCK, hhit) == 2 * BLOCK,
+                  v2 ? "K4V2 spill setup: 4,096-token chain captured" : "K4V4 spill setup: 4,096-token chain captured");
+            ring.spill_all_live_to_disk();
+            ring.flush_disk_spill();
+            check(ring.disk_spill().num_kv_entries() >= 2 && ring.disk_spill().num_state_entries() >= 1 &&
+                  ring.disk_spill().l3_spills() > 0,
+                  v2 ? "K4V2 spill: both compact KV chunks + leaf state written to temp dir"
+                     : "K4V4 spill: both compact KV chunks + leaf state written to temp dir");
+        }
+        bool saw_kv = false, saw_st = false;
+        const bool kv_tag_ok = check_spill_header_layout(spill_dir, "kv", 44, expected_layout, saw_kv);
+        const bool st_tag_ok = check_spill_header_layout(spill_dir, "st", 56, expected_layout, saw_st);
+        check(saw_kv && kv_tag_ok,
+              v2 ? "K4V2 spill KV header layout tag remapped 32u|1u -> 3u"
+                 : "K4V4 spill KV header layout tag remapped 32u|2u -> 4u");
+        check(saw_st && st_tag_ok,
+              v2 ? "K4V2 spill state header layout tag remapped 32u|1u -> 3u"
+                 : "K4V4 spill state header layout tag remapped 32u|2u -> 4u");
+
+        wipe_kvarn(g);
+        {
+            PrefixRingCache ring2;
+            ring2.init(mem.p, ring_bytes, 67, mode);
+            check(ring2.init_disk_spill(spill_dir, 256ULL << 20, engine_tag),
+                  v2 ? "K4V2 cold ring remounts temp spill dir" : "K4V4 cold ring remounts temp spill dir");
+            Hash128 hd{};
+            check(ring2.lookup_longest_prefix(toks.data(), 3 * BLOCK, hd) == 2 * BLOCK &&
+                  same_hash(hd, hash_after(toks, 2)),
+                  v2 ? "K4V2 cold ring resolves spilled chain from headers"
+                     : "K4V4 cold ring resolves spilled chain from headers");
+            PrefixRingCache::LeafInfo info{};
+            const int got = ring2.restore_prefix(hd, g.st, g.kv, g.scratch, g.dma, g.compute, &info);
+            g.sync();
+            check(got == 2 * BLOCK, v2 ? "K4V2 disk restore returns 4,096 tokens" : "K4V4 disk restore returns 4,096 tokens");
+            check(ring2.disk_spill().l3_kv_hits() > 0,
+                  v2 ? "K4V2 round-trip read compact KV chunks from disk" : "K4V4 round-trip read compact KV chunks from disk");
+            check(verify_kvarn_tiles(g, e, 0, 32) == 0,
+                  v2 ? "K4V2 disk reload restores all KVarN tiles bit-exact"
+                     : "K4V4 disk reload restores all KVarN tiles bit-exact");
+            check(verify_kvarn_idx(g, e, 0, 1024) == 0,
+                  v2 ? "K4V2 disk reload restores full idx_pool bit-exact"
+                     : "K4V4 disk reload restores full idx_pool bit-exact");
+            check(verify_kvarn_sink(g, e, true) == 0,
+                  v2 ? "K4V2 disk reload restores sink bit-exact" : "K4V4 disk reload restores sink bit-exact");
+            check(verify_kvarn_tail_ring(g, e, false) == 0,
+                  v2 ? "K4V2 disk reload leaves tail ring untouched" : "K4V4 disk reload leaves tail ring untouched");
+            check(verify_state(g, 2 * BLOCK, 201, 202) == 0,
+                  v2 ? "K4V2 disk reload restores recurrent state bit-exact"
+                     : "K4V4 disk reload restores recurrent state bit-exact");
+            ring2.clear(true);
+        }
+        std::filesystem::remove_all(spill_dir, ec);
+        g.destroy();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Zero-copy VRAM shared-prefix skip telemetry
+// ---------------------------------------------------------------------------
+void test_zero_copy_vram_skip(int device) {
+    std::printf("-- zero-copy VRAM shared-prefix skip\n");
+    GpuState g;
+    g.init(device, 256);
+    Expected e;
+    e.build(g);
+    upload_kv_pattern(g, e);
+    const size_t ring_bytes = 512ULL << 20;
+    PinnedRing mem(ring_bytes);
+    PrefixRingCache ring;
+    ring.init(mem.p, ring_bytes);
+    const auto toks = make_tokens(3 * BLOCK + 100, 301);
+    auto branch = toks;
+    for (int i = 2 * BLOCK; i < static_cast<int>(branch.size()); ++i) {
+        branch[static_cast<size_t>(i)] = (branch[static_cast<size_t>(i)] + 1) % 200000;
+    }
+    upload_state(g, BLOCK, 11, 12);
+    capture_full(ring, toks, 1, g);
+    upload_state(g, 2 * BLOCK, 21, 22);
+    capture_full(ring, toks, 2, g);
+    upload_state(g, 3 * BLOCK, 31, 32);
+    capture_full(ring, toks, 3, g);
+    upload_state(g, 3 * BLOCK, 41, 42);
+    capture_full(ring, branch, 3, g);
+    g.sync();
+    const Hash128 hC = hash_after(toks, 3);
+    const Hash128 hD = hash_after(branch, 3);
+
+    wipe(g);
+    const int got_c0 = ring.restore_prefix(hC, g.st, g.kv, g.scratch, g.dma, g.compute);
+    g.sync();
+    check(got_c0 == 3 * BLOCK && ring.last_restore_skipped_chunks() == 0 &&
+          ring.last_restore_copied_chunks() == 3,
+          "first restore of 3-chunk leaf copies all 3 chunks");
+
+    const int got_c1 = ring.restore_prefix(hC, g.st, g.kv, g.scratch, g.dma, g.compute);
+    g.sync();
+    check(got_c1 == 3 * BLOCK && ring.last_restore_skipped_chunks() == 3 &&
+          ring.last_restore_copied_chunks() == 0,
+          "repeated restore of same prefix skips all 3 VRAM chunks (0 copied)");
+
+    const int got_d = ring.restore_prefix(hD, g.st, g.kv, g.scratch, g.dma, g.compute);
+    g.sync();
+    check(got_d == 3 * BLOCK && ring.last_restore_skipped_chunks() == 2 &&
+          ring.last_restore_copied_chunks() == 1,
+          "partial shared prefix skips 2 shared chunks and copies only the divergent chunk");
+
+    ring.invalidate_vram_tracking(0);
+    const int got_d2 = ring.restore_prefix(hD, g.st, g.kv, g.scratch, g.dma, g.compute);
+    g.sync();
+    check(got_d2 == 3 * BLOCK && ring.last_restore_skipped_chunks() == 0 &&
+          ring.last_restore_copied_chunks() == 3,
+          "invalidate_vram_tracking(0) forces a full 3-chunk copy");
+    check(verify_kv(g, e, 3 * BLOCK) == 0 && verify_state(g, 3 * BLOCK, 41, 42) == 0,
+          "zero-copy/invalidate restore leaves bit-exact KV + state for the leaf");
+    g.destroy();
+}
+
+// ---------------------------------------------------------------------------
+// 11. Sub-block KVarN tail snapshots: bit-exact restore, LRU eviction, rejection
+// ---------------------------------------------------------------------------
+void test_tail_snapshots(int device) {
+    std::printf("-- sub-block KVarN tail snapshots\n");
+    const size_t ring_bytes = 2ULL << 30;
+    SparseRing mem(ring_bytes);
+    if (!mem.p) {
+        std::printf("  [skip] could not map 2 GiB of address space\n");
+        ++g_known;
+        return;
+    }
+    GpuState g;
+    g.init_kvarn(device, 16, kvarn::KVarNMode::K4V2);
+    KvarnExpected e;
+    e.build(g);
+    const int full_len = BLOCK + 300;
+
+    // 11a. Capture -> lookup -> restore bit-exactness across partial tiles, idx_pool,
+    //      256-slot tail ring, and recurrent state.
+    {
+        PrefixRingCache ring;
+        ring.init(mem.p, ring_bytes, 67, kvarn::KVarNMode::K4V2);
+        check(ring.enabled() && ring.tail_slots() == PrefixRingCache::MAX_TAIL_SLOTS &&
+              ring.tail_slot_bytes() == expected_tail_slot_bytes(kvarn::KVarNMode::K4V2),
+              "2 GiB K4V2 ring allocates 12 main-only tail slots");
+        auto toks = make_tokens(full_len + 16, 501);
+        const Hash128 h1 = hash_after(toks, 1);
+        upload_kvarn_pattern(g, e);
+        upload_state(g, BLOCK, 11, 22);
+        g.kv.seq_len = BLOCK;
+        ring.capture_boundary(Hash128{}, h1, BLOCK, g.st, g.kv, g.scratch, g.compute);
+        upload_state(g, full_len, 555, 666);
+        g.kv.seq_len = full_len;
+        ring.capture_tail(h1, BLOCK, full_len, toks.data() + BLOCK, g.st, g.kv, g.scratch, g.compute);
+        g.sync();
+        check(ring.tail_captures() == 1, "tail capture telemetry increments");
+        wipe_kvarn(g);
+        Hash128 hit{};
+        PrefixRingCache::TailMatch tm{};
+        const int found = ring.lookup_longest_prefix(toks.data(), full_len + 16, hit, &tm);
+        check(found == full_len, "lookup returns aligned + 300 token tail length");
+        check(tm.slot >= 0 && tm.aligned_len == BLOCK && tm.full_len == full_len &&
+              same_hash(tm.base_hash, h1) && same_hash(hit, h1),
+              "lookup returns TailMatch for the partial snapshot");
+        const int base_got = ring.restore_prefix(tm.base_hash, g.st, g.kv, g.scratch, g.dma, g.compute,
+                                                 nullptr, nullptr, /*skip_state_copy=*/true);
+        g.sync();
+        check(base_got == BLOCK, "base 2,048-token chunk restored before tail");
+        const uint64_t tail_hits_before = ring.tail_hits();
+        const bool tail_ok = ring.restore_tail(tm, g.st, g.kv, g.scratch, g.compute);
+        g.sync();
+        check(tail_ok && ring.tail_hits() == tail_hits_before + 1,
+              "restore_tail succeeds and increments tail_hits");
+        check(g.kv.seq_len == full_len, "restore_tail sets kv.seq_len to aligned + 300");
+        check(verify_kvarn_tiles(g, e, 0, 18) == 0,
+              "partial tiles [16..17] plus base tiles [0..15] restored bit-exact; later tiles untouched");
+        check(verify_kvarn_idx(g, e, 0, 587) == 0,
+              "idx_pool blocks [0..586] restored bit-exact; later blocks untouched");
+        check(verify_kvarn_sink(g, e, true) == 0, "base sink K/V restored bit-exact");
+        check(verify_kvarn_tail_ring(g, e, true) == 0, "256-slot k_kvarn_tail/v_kvarn_tail ring restored bit-exact");
+        check(verify_state(g, full_len, 555, 666) == 0,
+              "recurrent state + idx_raw + ple_last_ids restored bit-exact at full_len");
+    }
+
+    // 11b. LRU eviction: > MAX_TAIL_SLOTS distinct tails evicts the oldest cleanly.
+    {
+        PrefixRingCache ring;
+        ring.init(mem.p, ring_bytes, 67, kvarn::KVarNMode::K4V2);
+        auto base_toks = make_tokens(full_len + 16, 601);
+        const Hash128 h1 = hash_after(base_toks, 1);
+        upload_kvarn_pattern(g, e);
+        upload_state(g, BLOCK, 30, 40);
+        g.kv.seq_len = BLOCK;
+        ring.capture_boundary(Hash128{}, h1, BLOCK, g.st, g.kv, g.scratch, g.compute);
+        const int n_tail = PrefixRingCache::MAX_TAIL_SLOTS + 1;
+        std::vector<std::vector<int64_t>> tails;
+        tails.reserve(static_cast<size_t>(n_tail));
+        for (int i = 0; i < n_tail; ++i) {
+            std::vector<int64_t> t = base_toks;
+            for (int j = 0; j < 300; ++j) {
+                t[static_cast<size_t>(BLOCK + j)] =
+                    (t[static_cast<size_t>(BLOCK + j)] + 17 * (i + 1) + j + 1) % 200000;
+            }
+            tails.push_back(std::move(t));
+            g.kv.seq_len = full_len;
+            g.st.ple_last_ids[0] = 1000 + i;
+            g.st.ple_last_ids[1] = 2000 + i;
+            ring.capture_tail(h1, BLOCK, full_len, tails.back().data() + BLOCK,
+                              g.st, g.kv, g.scratch, g.compute);
+        }
+        g.sync();
+        check(ring.tail_slots() == PrefixRingCache::MAX_TAIL_SLOTS &&
+              ring.tail_captures() == static_cast<uint64_t>(n_tail),
+              "capturing 13 distinct tails fills 12 tail slots (oldest evicted)");
+        Hash128 hit0{};
+        PrefixRingCache::TailMatch tm0{};
+        const int found0 = ring.lookup_longest_prefix(tails[0].data(), full_len + 16, hit0, &tm0);
+        check(found0 == BLOCK && tm0.slot == -1,
+              "evicted oldest tail no longer matches (falls back to 2,048-token base)");
+        bool retained = true;
+        PrefixRingCache::TailMatch tml{};
+        for (int i = 1; i < n_tail && retained; ++i) {
+            Hash128 hi{};
+            PrefixRingCache::TailMatch tmi{};
+            const int fi = ring.lookup_longest_prefix(tails[static_cast<size_t>(i)].data(),
+                                                      full_len + 16, hi, &tmi);
+            retained = (fi == full_len && tmi.slot >= 0);
+            if (i == n_tail - 1) tml = tmi;
+        }
+        check(retained, "all 12 newer tails remain restorable after LRU eviction");
+        const bool tail12_ok = ring.restore_tail(tml, g.st, g.kv, g.scratch, g.compute);
+        g.sync();
+        check(tail12_ok && g.st.ple_last_ids[0] == 1000 + (n_tail - 1) &&
+              g.st.ple_last_ids[1] == 2000 + (n_tail - 1),
+              "latest tail overwrote oldest slot cleanly (metadata + state consistent)");
+    }
+
+    // 11c. Safe rejection when the base KV chunk is missing from the ring.
+    {
+        PrefixRingCache ring;
+        ring.init(mem.p, ring_bytes, 67, kvarn::KVarNMode::K4V2);
+        auto toks = make_tokens(full_len + 16, 701);
+        Hash128 missing_base{};
+        missing_base.hi = 0x1234000000000000ULL;
+        missing_base.lo = 0x5678000000000000ULL;
+        upload_kvarn_pattern(g, e);
+        upload_state(g, full_len, 77, 88);
+        g.kv.seq_len = full_len;
+        ring.capture_tail(missing_base, BLOCK, full_len, toks.data() + BLOCK,
+                          g.st, g.kv, g.scratch, g.compute);
+        g.sync();
+        Hash128 hit{};
+        PrefixRingCache::TailMatch tm{};
+        const int found = ring.lookup_longest_prefix(toks.data(), full_len + 16, hit, &tm);
+        check(found == 0 && tm.slot == -1,
+              "missing base KV chunk yields no tail hit in lookup");
+        PrefixRingCache::TailMatch forged{};
+        forged.slot = 0;
+        forged.aligned_len = BLOCK;
+        forged.full_len = full_len;
+        forged.base_hash = missing_base;
+        forged.tail_hash = blake3_128_chain(missing_base, toks.data() + BLOCK, full_len - BLOCK);
+        const uint64_t hits_before = ring.tail_hits();
+        check(!ring.restore_tail(forged, g.st, g.kv, g.scratch, g.compute) &&
+              ring.tail_hits() == hits_before,
+              "restore_tail rejects a tail whose base KV chunk is missing");
+    }
+
+    // 11d. Safe rejection after the base KV chunk is evicted from the ring.
+    {
+        PrefixRingCache ring;
+        ring.init(mem.p, ring_bytes, 67, kvarn::KVarNMode::K4V2);
+        auto toks = make_tokens(full_len + 16, 801);
+        const Hash128 h1 = hash_after(toks, 1);
+        upload_kvarn_pattern(g, e);
+        upload_state(g, BLOCK, 31, 41);
+        g.kv.seq_len = BLOCK;
+        ring.capture_boundary(Hash128{}, h1, BLOCK, g.st, g.kv, g.scratch, g.compute);
+        upload_state(g, full_len, 777, 888);
+        g.kv.seq_len = full_len;
+        ring.capture_tail(h1, BLOCK, full_len, toks.data() + BLOCK, g.st, g.kv, g.scratch, g.compute);
+        g.sync();
+        PrefixRingCache::TailMatch saved{};
+        saved.slot = 0;
+        saved.aligned_len = BLOCK;
+        saved.full_len = full_len;
+        saved.base_hash = h1;
+        saved.tail_hash = blake3_128_chain(h1, toks.data() + BLOCK, full_len - BLOCK);
+        const int kv_slots = ring.num_kv_slots();
+        for (int i = 0; i < kv_slots; ++i) {
+            Hash128 flood{};
+            flood.hi = 0xABCDEF0000000000ULL + static_cast<uint64_t>(i);
+            flood.lo = 0x1111ULL + static_cast<uint64_t>(i) * 7ULL;
+            ring.capture_kv_only_boundary(Hash128{}, flood, 2 * BLOCK, g.kv, g.scratch, g.compute);
+        }
+        g.sync();
+        Hash128 hit{};
+        PrefixRingCache::TailMatch tm{};
+        const int found = ring.lookup_longest_prefix(toks.data(), full_len + 16, hit, &tm);
+        check(ring.live_kv_slots() == kv_slots && found == 0 && tm.slot == -1,
+              "evicted base KV chunk yields no tail hit in lookup");
+        const uint64_t hits_before = ring.tail_hits();
+        check(!ring.restore_tail(saved, g.st, g.kv, g.scratch, g.compute) &&
+              ring.tail_hits() == hits_before,
+              "restore_tail rejects a tail whose base KV chunk was evicted");
+    }
+
+    g.destroy();
+}
+
+// ---------------------------------------------------------------------------
+// 12. DMA path parity: batched single-stream vs double-buffered async restore
+// ---------------------------------------------------------------------------
+struct RestoreSnapshot {
+    std::vector<uint8_t> k, v, ks, vs, idx, idx_raw, gdn, hc, hp;
+    int64_t ple0 = 0, ple1 = 0;
+    bool operator==(const RestoreSnapshot& o) const {
+        return k == o.k && v == o.v && ks == o.ks && vs == o.vs && idx == o.idx &&
+               idx_raw == o.idx_raw && gdn == o.gdn && hc == o.hc && hp == o.hp &&
+               ple0 == o.ple0 && ple1 == o.ple1;
+    }
+};
+
+RestoreSnapshot take_restore_snapshot(GpuState& g) {
+    RestoreSnapshot s;
+    s.k = download(g.kv.k_int8, g.kv_elems);
+    s.v = download(g.kv.v_int8, g.kv_elems);
+    s.ks = download(g.kv.k_scale, g.sc_elems * sizeof(half));
+    s.vs = download(g.kv.v_scale, g.sc_elems * sizeof(half));
+    s.idx = download(g.kv.idx_pool, g.idx_elems * sizeof(half));
+    s.idx_raw = download(g.kv.idx_raw, IDR_N * sizeof(half));
+    s.gdn = download(g.st.gdn_state[g.st.committed], GDN_N * sizeof(float));
+    s.hc = download(g.st.gdn_conv[g.st.committed], GDN_C * sizeof(half));
+    s.hp = download(g.st.ple_conv[g.st.committed], PLE_C * sizeof(half));
+    s.ple0 = g.st.ple_last_ids[0];
+    s.ple1 = g.st.ple_last_ids[1];
+    return s;
+}
+
+void test_dma_path_parity(int device) {
+    std::printf("-- single-stream batched vs double-buffered async restore parity\n");
+    GpuState g;
+    g.init(device, 224);
+    if (g.kv.max_tokens < 3 * BLOCK) {
+        std::printf("  [skip] GPU arena holds only %d tokens, need %d for 3-chunk DMA test\n",
+                    g.kv.max_tokens, 3 * BLOCK);
+        ++g_known;
+        g.destroy();
+        return;
+    }
+    Expected e;
+    e.build(g);
+    upload_kv_pattern(g, e);
+    const size_t ring_bytes = 512ULL << 20;
+    PinnedRing mem(ring_bytes);
+    PrefixRingCache ring;
+    ring.init(mem.p, ring_bytes);
+    const auto toks = make_tokens(3 * BLOCK + 50, 901);
+    upload_state(g, BLOCK, 111, 112);
+    capture_full(ring, toks, 1, g);
+    upload_state(g, 2 * BLOCK, 221, 222);
+    capture_full(ring, toks, 2, g);
+    upload_state(g, 3 * BLOCK, 555, 666);
+    capture_full(ring, toks, 3, g);
+    g.sync();
+    const Hash128 target = hash_after(toks, 3);
+
+    ring.set_async_dma_mode_for_test(0);
+    wipe(g);
+    const int got0 = ring.restore_prefix(target, g.st, g.kv, g.scratch, g.dma, g.compute);
+    g.sync();
+    check(got0 == 3 * BLOCK && ring.last_restore_copied_chunks() == 3 &&
+          ring.last_restore_skipped_chunks() == 0,
+          "NEFON_PREFIX_ASYNC_DMA=0 path copies all 3 chunks in batched single-stream mode");
+    check(verify_kv(g, e, 3 * BLOCK) == 0 && verify_state(g, 3 * BLOCK, 555, 666) == 0,
+          "batched single-stream restore is bit-exact");
+    const RestoreSnapshot snap0 = take_restore_snapshot(g);
+
+    ring.set_async_dma_mode_for_test(1);
+    wipe(g);
+    const int got1 = ring.restore_prefix(target, g.st, g.kv, g.scratch, g.dma, g.compute);
+    g.sync();
+    check(got1 == 3 * BLOCK && ring.last_restore_copied_chunks() == 3 &&
+          ring.last_restore_skipped_chunks() == 0,
+          "NEFON_PREFIX_ASYNC_DMA=1 path copies all 3 chunks in double-buffered async mode");
+    check(verify_kv(g, e, 3 * BLOCK) == 0 && verify_state(g, 3 * BLOCK, 555, 666) == 0,
+          "double-buffered async restore is bit-exact");
+    const RestoreSnapshot snap1 = take_restore_snapshot(g);
+    check(snap0 == snap1,
+          "single-stream batched and double-buffered async restore outputs match bit-for-bit");
+    ring.set_async_dma_mode_for_test(-1);
+    g.destroy();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -912,6 +1698,11 @@ int main(int argc, char** argv) {
     test_leaf_info(device);
     test_known_issue_recapture_drops_state(device);
     test_multiuser_and_l3_spill(device);
+    test_kvarn_layout_and_pack(device);
+    test_kvarn_disk_spill_roundtrip(device);
+    test_zero_copy_vram_skip(device);
+    test_tail_snapshots(device);
+    test_dma_path_parity(device);
 
     std::printf("== prefix ring cache: %d passed, %d failed, %d known issue(s) ==\n", g_pass, g_fail, g_known);
     return g_fail == 0 ? 0 : 1;

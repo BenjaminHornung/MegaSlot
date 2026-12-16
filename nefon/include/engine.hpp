@@ -44,7 +44,7 @@ public:
     void release();
 
     // Reset KV cache + recurrent GDN/PLE states for a fresh conversation
-    void reset_state();
+    void reset_state(bool skip_state_reset = false);
 
     // --- Multimodal (visual) support ----------------------------------------
     // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE], e.g.
@@ -513,7 +513,7 @@ private:
     int32_t* d_mrope_table_ = nullptr;
     size_t mrope_cap_ = 0;
     std::vector<int64_t> recent_tokens_;
-    void append_recent_tokens(const int64_t* toks, int n);
+    void append_recent_tokens(const int64_t* toks, int n, bool advance_cursor = true);
 
     // In-place session resume: host copy of the recurrent state (GDN + conv + PLE conv + QSA idx tail) at `len`.
     // QSA KV is append-only, so rolling back to `len` needs only `kv_.seq_len = len`.
@@ -541,6 +541,23 @@ private:
     };
     SessionStash stash_;
     bool guest_ = false;
+
+    // Sub-block active-session live cursor (KVarN tail snapshot).
+    struct PendingBoundary {
+        int prefix_len = 0;
+        Hash128 parent_hash{};
+        Hash128 hash{};
+    };
+    Hash128 live_chain_hash_{};
+    int live_chain_base_ = 0;
+    bool live_cursor_valid_ = false;
+    bool last_turn_had_visuals_ = false;
+    std::vector<int64_t> live_tail_toks_;
+    std::vector<PendingBoundary> live_pending_boundaries_;
+    void invalidate_live_cursor();
+    void seed_live_cursor(const Hash128& chain_hash, int chain_base, const int64_t* tail_toks, int tail_count);
+    void advance_live_cursor(const int64_t* toks, int n);
+    void capture_live_tail_if_eligible();
     int consecutive_guests_ = 0;
     bool last_step_had_overhead_ = false;
     std::function<bool()> cancel_;
