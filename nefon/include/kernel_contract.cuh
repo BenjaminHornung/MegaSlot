@@ -366,6 +366,31 @@ void launch_qsa_kvarn_write_and_flush(
     cudaStream_t stream
 );
 
+void launch_qsa_lora_qkv_add(
+    const half* x_f16,
+    const QsaLoraWeights& lora,
+    float* qg_f32,
+    float* k_f32,
+    float* v_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    int force_batch_mode = -1
+);
+
+void launch_qsa_lora_o_add(
+    const half* attn_f16,
+    const QsaLoraWeights& lora,
+    bool prerotated,
+    float* out_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    int force_batch_mode = -1
+);
+
 struct QsaBatchDesc {
     const int32_t* d_past_len = nullptr;     // [M] logical pos before this token
     const int32_t* d_kv_base  = nullptr;     // [M] physical token base = slot * slot_kv_cap (multiple of 256)

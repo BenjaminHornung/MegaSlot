@@ -135,6 +135,9 @@ struct EngineRuntimeConfig {
     int max_batch_slots = 0;
     // Host RAM budget (GiB) for Tier-1 MoE offloading / background page-cache warming (qwen4exp; 0 = auto)
     size_t moe_ram_gib = 0;
+    // Optional PEFT QSA LoRA adapter directory (adapter_config.json + adapter_model.safetensors)
+    std::string lora_dir;
+    float lora_scale = 1.0f;
 };
 
 } // namespace hf
