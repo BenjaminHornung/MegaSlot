@@ -448,15 +448,33 @@ std::string GgufLoader::peek_architecture(const std::string& path) {
     try {
         const auto shard_paths = discover_gguf_shards(path);
         const std::string& p = shard_paths.front();
+        void* addr = nullptr;
+        size_t map_len = 0;
+#if defined(_WIN32)
+        HANDLE h = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return "";
+        LARGE_INTEGER fsz{};
+        if (!::GetFileSizeEx(h, &fsz) || fsz.QuadPart < 24) { ::CloseHandle(h); return ""; }
+        // Map up to first 64 MiB (always covers GGUF KV header, even with 248K vocab)
+        map_len = std::min<size_t>(size_t(fsz.QuadPart), 64ULL << 20);
+        HANDLE m = ::CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        ::CloseHandle(h);
+        if (!m) return "";
+        addr = ::MapViewOfFile(m, FILE_MAP_READ, 0, 0, map_len);
+        ::CloseHandle(m);
+#else
         int fd = ::open(p.c_str(), O_RDONLY);
         if (fd < 0) return "";
         struct stat st{};
         if (fstat(fd, &st) != 0 || st.st_size < 24) { ::close(fd); return ""; }
         // Map up to first 64 MiB (always covers GGUF KV header, even with 248K vocab)
-        const size_t map_len = std::min<size_t>(size_t(st.st_size), 64ULL << 20);
-        void* addr = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        map_len = std::min<size_t>(size_t(st.st_size), 64ULL << 20);
+        addr = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         if (addr == MAP_FAILED) return "";
+#endif
+        if (!addr) return "";
         std::string arch;
         try {
             MemReader r(static_cast<const uint8_t*>(addr), map_len);
@@ -477,7 +495,11 @@ std::string GgufLoader::peek_architecture(const std::string& path) {
                 }
             }
         } catch (...) {}
+#if defined(_WIN32)
+        ::UnmapViewOfFile(addr);
+#else
         munmap(addr, map_len);
+#endif
         return arch;
     } catch (...) {
         return "";

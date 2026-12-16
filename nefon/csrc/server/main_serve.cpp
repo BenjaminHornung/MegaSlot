@@ -167,7 +167,9 @@ int main(int argc, char** argv) {
             qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
                                                 std::move(qwen38_session_file), std::move(mmproj_path));
             g_qwen4exp_server = &server;
+#if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
+#endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
