@@ -237,6 +237,11 @@ if(BUILD_TESTING)
     target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME think_budget COMMAND test_think_budget)
 
+    # CPU-only: exact overthinking-marker matching + think-scoped verify row masks.
+    add_executable(test_overthink_penalty tests/test_overthink_penalty.cpp)
+    target_include_directories(test_overthink_penalty PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME overthink_penalty COMMAND test_overthink_penalty)
+
     # Inkling-2 config schedule + NVFP4 / MXFP8 dequant primitives (GPU).
     if(NEFON_USE_HIP)
         set_source_files_properties(tests/test_nvfp4_mxfp8.cu PROPERTIES LANGUAGE HIP)
