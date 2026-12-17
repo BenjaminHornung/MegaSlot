@@ -166,7 +166,7 @@ if(BUILD_TESTING)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
-            tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu
+            tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu tests/test_df2_fused_kv.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -238,6 +238,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_ple_decode_parity PRIVATE nefon_core)
     add_test(NAME ple_decode_parity COMMAND test_ple_decode_parity)
     set_tests_properties(ple_decode_parity PROPERTIES LABELS "gpu")
+
+    # DFlash2 fused Q8 K/V projection decode parity for M = 1..8 against baseline.
+    add_executable(test_df2_fused_kv tests/test_df2_fused_kv.cu)
+    target_link_libraries(test_df2_fused_kv PRIVATE nefon_core)
+    add_test(NAME df2_fused_kv COMMAND test_df2_fused_kv)
+    set_tests_properties(df2_fused_kv PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
