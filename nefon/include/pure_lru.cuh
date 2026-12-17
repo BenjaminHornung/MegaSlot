@@ -46,7 +46,7 @@ struct LruView {
 #endif
 };
 
-[[nodiscard]] cudaError_t create_lru(PureLRU** out, int num_keys, int num_slots);
+[[nodiscard]] cudaError_t create_lru(PureLRU** out, int num_keys, int num_slots, bool force_single_cta = false);
 [[nodiscard]] cudaError_t destroy_lru(PureLRU* lru);
 LruView lru_view(const PureLRU* lru);
 
@@ -56,6 +56,7 @@ LruView lru_view(const PureLRU* lru);
 // -1 for holes and supply a permutation of all slots, empty first, then LRU to MRU.
 // Pass nullptr and count 0 to clear the pool. Creation and seeding are synchronous.
 [[nodiscard]] cudaError_t seed_lru(PureLRU* lru, const int* keys, int count, const int* order = nullptr);
+[[nodiscard]] cudaError_t reset_lru(PureLRU* lru, cudaStream_t stream = nullptr);
 
 // All arrays and count are on the GPU. The first *count keys must be distinct
 // and in [0, num_keys). *count must fit both capacity and the pool. Hits keep
