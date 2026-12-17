@@ -355,6 +355,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_lsa_memory_bank PRIVATE nefon_core)
     add_test(NAME lsa_memory_bank COMMAND test_lsa_memory_bank)
 
+    # Prefix-hit telemetry classifier + CacheScout async prefetch worker (CPU).
+    add_executable(test_prefix_scout tests/test_prefix_scout.cpp)
+    target_include_directories(test_prefix_scout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_prefix_scout PRIVATE Threads::Threads)
+    add_test(NAME prefix_scout COMMAND test_prefix_scout)
+
     # Inkling-2 config schedule + NVFP4 / MXFP8 dequant primitives (GPU).
     if(NEFON_USE_HIP)
         set_source_files_properties(tests/test_nvfp4_mxfp8.cu PROPERTIES LANGUAGE HIP)
