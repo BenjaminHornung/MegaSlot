@@ -445,7 +445,7 @@ static void launch_exl3_linear_decode_with_partials(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    bool nt
+    bool nt = false
 ) {
     const int n_tiles = w.out_features >> 4;
     const int n_blocks128 = w.out_features >> 7;
@@ -4492,7 +4492,7 @@ static void launch_moe_shared_gate_up_swiglu_6bit(
     void* sh_lin_scratch,
     int M,
     cudaStream_t stream,
-    bool nt
+    bool nt = false
 ) {
     Exl3MultiKernelArgs args{};
     args.count = 2;
@@ -5211,7 +5211,8 @@ static void launch_moe_shared_expert_with_lora(
     void* sh_scratch,
     int M,
     cudaStream_t stream,
-    cublasHandle_t cublas
+    cublasHandle_t cublas,
+    bool nt = false
 ) {
     constexpr int K = ModelConfig::HIDDEN_SIZE;         // 2048
     constexpr int I = ModelConfig::SHARED_INTERMEDIATE; // 512
@@ -5273,9 +5274,9 @@ static void launch_moe_shared_expert_with_lora(
         wht128_reduce_multi_svh_kernel<<<red_blks, thr_red, 0, stream>>>(gu_partials, args, M, k_grid);
     } else {
         launch_wht128_in_f16(x, moe.shared_gate.suh, x_rot_all, M, K, stream);
-        launch_exl3_linear_decode_with_partials(x_rot_all, moe.shared_gate, gu_partials, sh_gate_f32, nullptr, M, stream);
+        launch_exl3_linear_decode_with_partials(x_rot_all, moe.shared_gate, gu_partials, sh_gate_f32, nullptr, M, stream, nt);
         launch_wht128_in_f16(x, moe.shared_up.suh, x_rot_all, M, K, stream);
-        launch_exl3_linear_decode_with_partials(x_rot_all, moe.shared_up, gu_partials, sh_up_f32, nullptr, M, stream);
+        launch_exl3_linear_decode_with_partials(x_rot_all, moe.shared_up, gu_partials, sh_up_f32, nullptr, M, stream, nt);
     }
 
     // 2. Add Shared-Expert Gate+Up LoRA deltas
@@ -5287,7 +5288,7 @@ static void launch_moe_shared_expert_with_lora(
 
     // 4. Base shared_down(sh_interm_rot) -> shared_out_f32 [M, 2048]
     launch_exl3_linear_decode_with_partials(
-        sh_interm_rot, moe.shared_down, down_partials, shared_out_f32, nullptr, M, stream);
+        sh_interm_rot, moe.shared_down, down_partials, shared_out_f32, nullptr, M, stream, nt);
 
     // 5. Add Shared-Expert Down LoRA delta
     launch_shared_lora_down_add(sh_h_act_f16, moe.shared_lora, shared_out_f32, lora_h_f16, M, cublas, stream);
@@ -5335,7 +5336,7 @@ void launch_moe_decode_verify(
         HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
         HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
         if (has_shared_lora) {
-            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, 1, stream_aux, cublas);
+            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, 1, stream_aux, cublas, nt);
         } else {
             launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, 1, stream_aux, nt);
             launch_exl3_linear_prerotated(
@@ -5386,7 +5387,7 @@ void launch_moe_decode_verify(
             auto* shared_out_f32  = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
             void* sh_lin_scratch  = sb.alloc(4ULL << 20);
 
-            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, 1, stream, cublas);
+            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, 1, stream, cublas, nt);
 
             moe_router_gemv_m1_splitk_kernel<<<dim3(2, 257), 128, 0, stream>>>(
                 x, moe.router_gate, moe.shared_expert_gate, router_partials);
@@ -5508,7 +5509,7 @@ void launch_moe_decode_verify(
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
         }
         if (has_shared_lora) {
-            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, M, sh_stream, cublas);
+            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, M, sh_stream, cublas, nt);
         } else {
             launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, M, sh_stream, nt);
             launch_exl3_linear_prerotated(
