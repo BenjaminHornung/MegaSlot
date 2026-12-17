@@ -267,7 +267,8 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int coprune_layer_idx = -1,
-    int nt_override = -1
+    int nt_override = -1,
+    int fuse_override = -1
 );
 
 // General MoE forward (handles any M >= 1; chunks M > 8 into verified micro-batches until M2 Regime B)
@@ -282,7 +283,8 @@ void launch_moe_forward(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int coprune_layer_idx = -1,
-    int nt_override = -1
+    int nt_override = -1,
+    int fuse_override = -1
 );
 
 // Unit-test hook for the CoPrune+ Safe single-CTA worklist phase (tests/test_coprune_verify.cu).
@@ -303,6 +305,18 @@ void test_launch_coprune_worklist(
     float lambda,                  // survival discount (default 0.75f)
     int protect_head,              // leading protected layers (default 2)
     int protect_tail,              // trailing protected layers (default 2)
+    cudaStream_t stream
+);
+
+// Test-only: runs M=1 Router GEMV + Top-8 epilogue (fuse_override: -1=env, 0=baseline, 1=fused).
+void test_launch_moe_router_top8_m1(
+    const half* x,
+    const MoEWeights& moe,
+    int32_t* topk_ids,
+    float* topk_weights,
+    float* shared_scale,
+    void* scratch,
+    int fuse_override,
     cudaStream_t stream
 );
 
