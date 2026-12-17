@@ -842,7 +842,27 @@ static std::vector<int> photon_dsa_select_segments(
             total_q_w += w_b[i];
         }
     }
-    if (total_q_w <= 1e-6) return out;
+    if (total_q_w <= 1e-6) {
+        // Fallback for uniform/repeated-domain prompts where every query term appears across >90% of segments:
+        // retain smooth log-IDF weights without dropping high-DF domain terms so DSA still scores segments.
+        for (int i = 0; i < QU; ++i) {
+            if (df_u[i] > 0) {
+                const float v = std::log(1.0f + s1 / (static_cast<float>(df_u[i]) + 0.5f));
+                const float hdr_m = u_in_intent[i] ? intent_boost : 1.0f;
+                w_u[i] = v * v * hdr_m;
+                total_q_w += w_u[i];
+            }
+        }
+        for (int i = 0; i < QB; ++i) {
+            if (df_b[i] > 0) {
+                const float v = std::log(1.0f + s1 / (static_cast<float>(df_b[i]) + 0.5f));
+                const float hdr_m = b_in_intent[i] ? intent_boost : 1.0f;
+                w_b[i] = 2.5f * v * v * hdr_m;
+                total_q_w += w_b[i];
+            }
+        }
+        if (total_q_w <= 1e-6) return out;
+    }
 
     // 4. Phrase-Coherence score per segment (normalized bigram overlap -> identifies same-task/same-schema segments!)
     std::vector<float> coh(static_cast<size_t>(S), 0.0f);
@@ -4165,7 +4185,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         (std::getenv("HF_PHOTON_DSA") != nullptr && std::atoi(std::getenv("HF_PHOTON_DSA")) != 0);
     static const int v4_ckpt_stride = []() {
         const char* s = std::getenv("HF_PHOTON_GDN_CKPT_STRIDE");
-        return s ? std::max(2016, std::atoi(s)) : 16128; // 16K stride: ~11 ckpts on 200K instead of 90 (2.7 GiB!)
+        return s ? std::max(2016, std::atoi(s)) : 4032; // 4K stride: 4x fresher GDN checkpoints for Stage 3b islands
     }();
     active_gdn_ckpt_root_ = compute_gdn_ckpt_root(full_tokens, total_M);
     GdnCkptBucket* cur_ckpt_bucket = v4_ckpt_save ? &reset_gdn_ckpt_bucket(active_gdn_ckpt_root_) : nullptr;
@@ -4642,7 +4662,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     static const bool dsa_enabled = (std::getenv("HF_PHOTON_DSA") != nullptr && std::atoi(std::getenv("HF_PHOTON_DSA")) != 0);
     static const int dsa_budget_env = []() {
         const char* s = std::getenv("HF_PHOTON_DSA_BUDGET");
-        return s ? std::atoi(s) : 108;
+        return s ? std::atoi(s) : -1; // < 0 => context-adaptive scaling
     }();
     static const bool dsa_dbg = (std::getenv("HF_PHOTON_DSA_DEBUG") != nullptr);
     static const bool v4_enabled = (std::getenv("HF_PHOTON_V4") != nullptr && std::atoi(std::getenv("HF_PHOTON_V4")) != 0);
@@ -4679,7 +4699,12 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
         if ((dsa_enabled || v4_enabled) && halo_toks_early == 16 && !diag_no_stage3b) {
             const int n_tiles = N_pre / 48;
-            const int raw_budget = dsa_enabled ? dsa_budget_env : v4_budget_env;
+            const int dsa_adaptive_budget = std::clamp(
+                static_cast<int>(72.0 + 3.5 * std::sqrt(static_cast<double>(n_tiles))),
+                108, 224);
+            const int raw_budget = dsa_enabled
+                ? ((dsa_budget_env >= 0) ? dsa_budget_env : dsa_adaptive_budget)
+                : v4_budget_env;
             const int eff_budget = std::min(raw_budget, std::max(32, n_tiles / 2));
             std::vector<uint8_t> none_exact(static_cast<size_t>(n_tiles), 0u);
             v4_pre_tiles = dsa_enabled
