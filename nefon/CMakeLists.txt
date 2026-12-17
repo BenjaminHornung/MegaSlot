@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.16 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.23 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.16 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.23 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -94,6 +94,7 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
@@ -151,6 +152,9 @@ endif()
 
 add_executable(nefon-serve csrc/server/main_serve.cpp)
 target_link_libraries(nefon-serve PRIVATE nefon_core)
+
+add_executable(nefon-lsa-dump csrc/tools/lsa_dump.cpp)
+target_link_libraries(nefon-lsa-dump PRIVATE nefon_core)
 
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
@@ -307,6 +311,16 @@ if(BUILD_TESTING)
     target_link_libraries(test_prefix_scout PRIVATE Threads::Threads)
     add_test(NAME prefix_scout COMMAND test_prefix_scout)
 
+    # CPU-only: LSA pre-RoPE NEOX inverse rotation roundtrip.
+    add_executable(test_lsa_rope_utils tests/test_lsa_rope_utils.cpp)
+    target_include_directories(test_lsa_rope_utils PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME lsa_rope_utils COMMAND test_lsa_rope_utils)
+
+    # CPU-only: Phase-1 Multi-Tenant PHOTON-LSA Memory Bank + KVGov Boundary Salting + Auth/ACL.
+    add_executable(test_lsa_memory_bank tests/test_lsa_memory_bank.cpp)
+    target_link_libraries(test_lsa_memory_bank PRIVATE nefon_core)
+    add_test(NAME lsa_memory_bank COMMAND test_lsa_memory_bank)
+
     # Inkling-2 config schedule + NVFP4 / MXFP8 dequant primitives (GPU).
     if(NEFON_USE_HIP)
         set_source_files_properties(tests/test_nvfp4_mxfp8.cu PROPERTIES LANGUAGE HIP)
@@ -318,8 +332,6 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hip_qsa_parity.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_qsa_int8_indexer.cu PROPERTIES LANGUAGE HIP)
-        set_source_files_properties(tests/test_mtp_window_ring.cu PROPERTIES LANGUAGE HIP)
-        set_source_files_properties(tests/test_hip_splitk_fusion.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)

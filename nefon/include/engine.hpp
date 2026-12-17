@@ -102,7 +102,8 @@ public:
         bool compute_logits = true,
         bool save_imprints = true,
         bool use_prefix_cache = true,
-        int pinned_prefix = 0
+        int pinned_prefix = 0,
+        Hash128 tenant_salt = {}
     );
 
     // Guest mode: lets a small unrelated request (title generation, prediction, ...) run without evicting the
@@ -111,7 +112,7 @@ public:
     // and everything is put back by end_guest(). Returns false (nothing changed) when the request is not a guest:
     // no live session, the prompt shares the session's system/tools prefix (same agent: it becomes the session),
     // or it is too large (`footprint` = prompt + max new tokens). Prefer GuestScope below.
-    bool begin_guest(const int64_t* tokens, int M, int footprint);
+    bool begin_guest(const int64_t* tokens, int M, int footprint, Hash128 tenant_salt = {});
     void end_guest();
 
     // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
@@ -144,7 +145,9 @@ public:
         const int64_t* full_tokens,
         int total_M,
         int start_offset,
-        bool compute_logits = true
+        bool compute_logits = true,
+        int pinned_prefix = 0,
+        Hash128 tenant_salt = {}
     );
 
     // Mode B RecGen KV Compaction: collapses `num_exact_tokens` (multiple of 32) in VRAM 8->1!
@@ -162,6 +165,19 @@ public:
         uint16_t* h_out_coarse_qsa_f16,     // [10, N_pre/8, 1152] FP16
         uint16_t* h_out_exact_gdn_s_f16,    // [27, 32, 128, 128] FP16 (gdn_ord 3..29 at t=N_pre)
         uint16_t* h_out_coarse_gdn_s_f16    // [27, 32, 128, 128] FP16 (with default 8x decay)
+    );
+
+    // LSA Stage-0 extractor: runs prefill on `tokens[0..M-1]` (after reset_state()) and returns:
+    //   - `out_k_blks_f16`: [10, M/4, 128] FP16 pre-RoPE pooled normalized QSA indexer keys
+    //   - `out_q_f16`:      [10, M, 4, 128] FP16 pre-RoPE normalized QSA indexer queries
+    void extract_qsa_indexer_nope(
+        const int64_t* tokens,
+        int M,
+        bool extract_keys,
+        bool extract_queries,
+        bool use_photon,
+        std::vector<uint16_t>& out_k_blks_f16,
+        std::vector<uint16_t>& out_q_f16
     );
 
     // Speculative Verify pass for M in [1..8] candidate tokens:
@@ -495,7 +511,7 @@ private:
     );
     // GDN anchor (state right after the exact front) for a restored leaf's span refreshes.
     // Runs before the leaf restore; leaves the compute stream synchronized.
-    void resolve_photon_anchor(const int64_t* tokens, int comp_start);
+    void resolve_photon_anchor(const int64_t* tokens, int comp_start, int pinned_prefix = 0, Hash128 tenant_salt = {});
     static constexpr int kMaxFrontRebuild = 4096; // largest exact front re-run for an anchor
 
     // Per-prefix PHOTON-DSA FP16 GDN checkpoints (replaces global static vector; spills to L3 NVMe when enabled).
@@ -513,7 +529,7 @@ private:
     uint64_t gdn_ckpt_epoch_ = 0;
     std::vector<half> gdn_ckpt_io_buf_; // reusable 30 MiB staging buffer for L3 disk I/O
     Hash128 active_gdn_ckpt_root_{};
-    static Hash128 compute_gdn_ckpt_root(const int64_t* full_tokens, int n_tokens);
+    static Hash128 compute_gdn_ckpt_root(const int64_t* full_tokens, int n_tokens, Hash128 tenant_salt = {});
     GdnCkptBucket* find_gdn_ckpt_bucket(Hash128 root);
     GdnCkptBucket& reset_gdn_ckpt_bucket(Hash128 root);
 
@@ -525,6 +541,8 @@ private:
     bool                 lazy_active_          = false;
     int                  lazy_comp_start_      = 0; // 4-aligned start of PHOTON-compressed region
     int                  lazy_comp_end_        = 0; // 4-aligned end of PHOTON-compressed region
+    int                  lazy_pinned_prefix_   = 0; // KVGov pinned system prefix for dirty-chunk writeback
+    Hash128              lazy_tenant_salt_{};       // KVGov tenant salt for dirty-chunk writeback
     int                  lazy_decode_steps_    = 0; // decode steps since prefill
     int                  lazy_triggers_used_   = 0; // bounded on-demand refresh bursts used so far
     int                  lazy_max_triggers_    = 1; // max bounded lazy-refresh bursts per request
@@ -537,6 +555,8 @@ private:
     // survive the request (see remember_session_refinement / resume_session).
     int sess_comp_start_ = 0;
     int sess_comp_end_   = 0;
+    int sess_pinned_prefix_ = 0;
+    Hash128 sess_tenant_salt_{};
     std::vector<int>     sess_tiles_;
     std::vector<uint8_t> sess_anchor_f16_;
     static constexpr size_t kAnchorBytes =
@@ -556,7 +576,7 @@ private:
     void append_recent_tokens(const int64_t* toks, int n, bool advance_cursor = true);
 
     // In-place session resume: host copy of the recurrent state (GDN + conv + PLE conv + QSA idx tail) at `len`.
-    // QSA KV is append-only, so rolling back to `len` needs only `kv_.seq_len = len`.
+    // QSA KV is append-only, so rolling back to `len` needs only `kv_.seq_len = len` (+ Tier-2 ring refresh).
     struct RecurrentCheckpoint {
         std::vector<uint8_t> buf;
         int64_t ple_last_ids[2] = {0, 0};
@@ -565,17 +585,21 @@ private:
     RecurrentCheckpoint ckpt_sys_;            // end of the pinned system/tools prefix
     RecurrentCheckpoint ckpt_last_;           // end of the last prefilled prompt (= start of the assistant turn)
     std::vector<int64_t> session_prompt_;     // prompt whose KV occupies kv_[0, size); empty = nothing reusable
+    Hash128 session_tenant_salt_{};           // KVGov tenant salt owning the live VRAM session checkpoints
     void save_checkpoint(RecurrentCheckpoint& c, int len);
     void restore_checkpoint(const RecurrentCheckpoint& c);
-    int  resume_session(const int64_t* tokens, int M);
-    int  session_resume_len(const int64_t* tokens, int M) const;
+    int  resume_session(const int64_t* tokens, int M, Hash128 tenant_salt = {});
+    int  session_resume_len(const int64_t* tokens, int M, Hash128 tenant_salt = {}) const;
     struct SessionStash {
         RecurrentCheckpoint sys, last;
         std::vector<int64_t> prompt;
+        Hash128 tenant_salt{};
         std::vector<uint8_t> kv; // packed KV chunks [0, kv_chunks * BLOCK_TOKENS)
         int kv_chunks = 0;
         int sess_comp_start = 0;  // the session's LazyPHOTON memory, set aside with it
         int sess_comp_end   = 0;
+        int sess_pinned_prefix = 0;
+        Hash128 sess_tenant_salt{};
         std::vector<int>     sess_tiles;
         std::vector<uint8_t> sess_anchor;
     };
@@ -624,8 +648,8 @@ private:
 // Scope of a guest request; see HyperFoldEngine::begin_guest().
 class GuestScope {
 public:
-    GuestScope(HyperFoldEngine& e, const int64_t* tokens, int M, int footprint)
-        : e_(e), on_(e.begin_guest(tokens, M, footprint)) {}
+    GuestScope(HyperFoldEngine& e, const int64_t* tokens, int M, int footprint, Hash128 tenant_salt = {})
+        : e_(e), on_(e.begin_guest(tokens, M, footprint, tenant_salt)) {}
     ~GuestScope() { if (on_) e_.end_guest(); }
     GuestScope(const GuestScope&) = delete;
     GuestScope& operator=(const GuestScope&) = delete;

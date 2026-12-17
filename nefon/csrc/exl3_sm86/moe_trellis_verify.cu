@@ -2437,7 +2437,7 @@ void moe_router_top8_m1_hip_fused_kernel(
     __syncthreads();
     if (!s_is_last) return;
 
-    if (tid == 0) g_moe_router_m1_done = 0u;
+    if (tid == 0) __hip_atomic_store(&g_moe_router_m1_done, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     if (warp != 0) return;
 
     const float v0 = moe_router_ld_acq_f32(router_logits + 0 * 32 + lane);
@@ -4853,6 +4853,8 @@ void launch_moe_decode_verify(
                 moe.gate_trellis, moe.up_trellis, moe.shared_gate.trellis, moe.shared_up.trellis,
                 partials_all);
         } else
+#else
+        (void)fuse_override;
 #endif
         {
             auto* router_partials = sb.alloc_typed<float>(2 * 257);

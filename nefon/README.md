@@ -8,9 +8,13 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthrop
 
 1. **Base Model Weights (Required, ~30 GB)** — Qwen4-35B-A3B EXL3 4.0bpw (`mul1` codebook):
    - Hugging Face: [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw)
+   - **Swift Community Drop-In Alternative (`4.08 bpw`, `all_4_6`)**: [hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw](https://huggingface.co/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw) — EXL3 quantization of [Swift-Qwen4-35B-A3B-Uncensored-Heretic](https://huggingface.co/OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic) (4-bit experts, 6-bit trunk/shared/`lm_head`, 4-bit MTP, BF16 vision, bundled PLE n-gram table). Produces concise thinking traces (`-32%` to `-41%` thinking chars, `-19%` to `-31%` output tokens, `1.48x–1.76x` faster end-to-end wall-clock on RX 7900 XTX with `--mtp --draft-k 3` while keeping 100% accuracy on coding/reasoning/284K 3-needle recall).
    ```bash
    hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw \
      --local-dir ./models/qwen4-35b-a3b-exl3
+   # Or drop-in Swift-Heretic alternative:
+   hf download hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw \
+     --local-dir ./models/swift-qwen4-heretic-exl3
    ```
 
 2. **Optional Sidecar Adapters (~230 MiB total)** — Pre-distilled for Qwen4-35B-A3B:

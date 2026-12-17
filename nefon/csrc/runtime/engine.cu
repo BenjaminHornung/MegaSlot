@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "lsa_rope_utils.hpp"
 #include "photon_prefix_layout.hpp"
 #include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
@@ -371,6 +372,41 @@ void photon_knn8_novelty_score_kernel(
     if (tid == 0) {
         novelty_out[t] = fmaxf(0.0f, 1.0f - (top_sum / float(k_use)));
     }
+}
+
+// Dequantize INT8 QSA indexer keys + per-block FP16 scales -> FP16 for Tier-2 cold KV copy.
+// Used by extract_qsa_indexer_nope when tier2_kv_.has_vram_idx_i8 == true.
+__global__ __launch_bounds__(256)
+void qsa_i8_to_f16_kernel(
+    const int8_t* __restrict__ src_i8,  // [n_blks, 128]
+    const half*   __restrict__ src_sc,  // [n_blks]
+    half*         __restrict__ dst_f16, // [n_blks, 128]
+    int n_blks
+) {
+    const size_t total = static_cast<size_t>(n_blks) * ModelConfig::QSA_IDX_HEAD_DIM;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total) {
+        const float sc = __half2float(__ldg(src_sc + (i >> 7)));
+        dst_f16[i] = __float2half(static_cast<float>(src_i8[i]) * sc);
+    }
+}
+
+// KVGov Boundary Salting helper: mixes `tenant_salt` into parent hash on the first block
+// crossing `pinned_prefix` (keeping [0 .. pinned_prefix) PUBLIC/shared and isolating everything after).
+static inline Hash128 kvgov_chain_block(
+    Hash128 parent_h,
+    const int64_t* block_tokens,
+    int blk_start,
+    int blk_end,
+    int pinned_prefix,
+    Hash128 tenant_salt
+) {
+    Hash128 eff_parent = parent_h;
+    if (!tenant_salt.is_zero() && blk_start <= pinned_prefix && pinned_prefix < blk_end) {
+        eff_parent.hi ^= tenant_salt.hi;
+        eff_parent.lo ^= tenant_salt.lo;
+    }
+    return blake3_128_chain(eff_parent, block_tokens, blk_end - blk_start);
 }
 
 // Per-prefix PHOTON-DSA FP16 GDN checkpoints are owned by HyperFoldEngine::gdn_ckpt_buckets_
@@ -2171,14 +2207,16 @@ void HyperFoldEngine::writeback_dirty_photon_chunks(
         return;
     }
 
-    // Walk BLAKE3 chain up to max_chunk and write back only dirty chunks (~0.9 ms/chunk)
+    // Walk KVGov-salted BLAKE3 chain up to max_chunk and write back only dirty chunks (~0.9 ms/chunk)
     Hash128 h{};
     size_t di = 0;
     for (int c = 0; c <= max_chunk && di < dirty_chunks.size(); ++c) {
-        h = blake3_128_chain(h, full_tokens + static_cast<size_t>(c) * PrefixRingCache::BLOCK_TOKENS,
-                             PrefixRingCache::BLOCK_TOKENS);
+        const int blk_start = c * PrefixRingCache::BLOCK_TOKENS;
+        const int blk_end   = (c + 1) * PrefixRingCache::BLOCK_TOKENS;
+        h = kvgov_chain_block(h, full_tokens + blk_start, blk_start, blk_end,
+                              lazy_pinned_prefix_, lazy_tenant_salt_);
         if (c == dirty_chunks[di]) {
-            const int prefix_len = (c + 1) * PrefixRingCache::BLOCK_TOKENS;
+            const int prefix_len = blk_end;
             const uint8_t* mask_slice = lazy_exact_blk_mask_.data() +
                                         static_cast<size_t>(c) * PrefixRingCache::BLOCK_IDX_BLKS;
             prefix_ring_.update_kv_chunk_exact(h, prefix_len, kv_, mask_slice, d_work_scratch_, stream_compute_,
@@ -2188,10 +2226,10 @@ void HyperFoldEngine::writeback_dirty_photon_chunks(
     }
 }
 
-Hash128 HyperFoldEngine::compute_gdn_ckpt_root(const int64_t* full_tokens, int n_tokens) {
+Hash128 HyperFoldEngine::compute_gdn_ckpt_root(const int64_t* full_tokens, int n_tokens, Hash128 tenant_salt) {
     if (!full_tokens || n_tokens <= 0) return Hash128{};
     const int n = std::min(n_tokens, PrefixRingCache::BLOCK_TOKENS);
-    return blake3_128_chain(Hash128{}, full_tokens, n);
+    return blake3_128_chain(tenant_salt, full_tokens, n);
 }
 
 HyperFoldEngine::GdnCkptBucket* HyperFoldEngine::find_gdn_ckpt_bucket(Hash128 root) {
@@ -2241,7 +2279,8 @@ HyperFoldEngine::GdnCkptBucket& HyperFoldEngine::reset_gdn_ckpt_bucket(Hash128 r
 // Resolve the GDN anchor a span refresh seeds every 64-token chunk from: the recurrent
 // state right after the exact front, at token comp_start. Must run before the leaf is
 // restored, on the fresh state this request started with.
-void HyperFoldEngine::resolve_photon_anchor(const int64_t* tokens, int comp_start) {
+void HyperFoldEngine::resolve_photon_anchor(const int64_t* tokens, int comp_start,
+                                            int pinned_prefix, Hash128 tenant_salt) {
     has_photon_gdn_anchor_ = false;
     if (d_photon_gdn_anchor_f16_ == nullptr || comp_start <= 0) return;
     const size_t anchor_elems = static_cast<size_t>(ModelConfig::NUM_GDN_LAYERS) *
@@ -2253,10 +2292,15 @@ void HyperFoldEngine::resolve_photon_anchor(const int64_t* tokens, int comp_star
     bool resolved = false;
     // Stage 0 stored that state as the full imprint of boundary comp_start whenever the
     // front anchor is block-aligned: reuse it while the imprint is live.
+    Hash128 anchor_hash{};
+    if ((comp_start % PrefixRingCache::BLOCK_TOKENS) == 0) {
+        for (int b = PrefixRingCache::BLOCK_TOKENS; b <= comp_start; b += PrefixRingCache::BLOCK_TOKENS) {
+            const int blk_start = b - PrefixRingCache::BLOCK_TOKENS;
+            anchor_hash = kvgov_chain_block(anchor_hash, tokens + blk_start, blk_start, b, pinned_prefix, tenant_salt);
+        }
+    }
     if ((comp_start % PrefixRingCache::BLOCK_TOKENS) == 0 &&
-        prefix_ring_.copy_gdn_state(
-            PrefixRingCache::chain_hash(tokens, comp_start / PrefixRingCache::BLOCK_TOKENS),
-            state_.gdn_state[state_.working], stream_compute_)) {
+        prefix_ring_.copy_gdn_state(anchor_hash, state_.gdn_state[state_.working], stream_compute_)) {
         convert(state_.gdn_state[state_.working]);
         resolved = true;
     } else if (comp_start <= kMaxFrontRebuild) {
@@ -2282,6 +2326,7 @@ void HyperFoldEngine::reset_state(bool skip_state_reset) {
     has_photon_gdn_anchor_ = false;
     recent_tokens_.clear();
     session_prompt_.clear();
+    session_tenant_salt_ = Hash128{};
     ckpt_sys_.len = ckpt_last_.len = 0;
     invalidate_live_cursor();
     prefix_ring_.invalidate_vram_tracking(kv_.seq_len);
@@ -2342,7 +2387,8 @@ void HyperFoldEngine::advance_live_cursor(const int64_t* toks, int n) {
 
 void HyperFoldEngine::capture_live_tail_if_eligible() {
     if (!initialized_) return;
-    if (guest_ || last_turn_had_visuals_ || cfg_.photon_mode_b || tier2_kv_.enabled || lazy_active_) return;
+    if (guest_ || last_turn_had_visuals_ || cfg_.photon_mode_b || tier2_kv_.enabled || lazy_active_ ||
+        !session_tenant_salt_.is_zero()) return;
     if (kv_.kvarn_mode == kvarn::KVarNMode::OFF || !prefix_ring_.enabled() || prefix_ring_.tail_slots() <= 0) return;
     if (!live_cursor_valid_ || live_chain_base_ < PrefixRingCache::BLOCK_TOKENS) return;
     const int L = kv_.seq_len;
@@ -2635,6 +2681,13 @@ const float* HyperFoldEngine::forward_tokens(
                     chunk_probe.probe_m_start       = std::max(0, qsa_probe_hooks->probe_m_start - offset);
                     qh_ptr = &chunk_probe;
                 }
+                if (qsa_probe_hooks && qsa_probe_hooks->dump_idx_q_nope_out != nullptr) {
+                    const int qsa_ord = ModelConfig::qsa_layer_ordinal(l);
+                    chunk_probe.dump_idx_q_nope_out = qsa_probe_hooks->dump_idx_q_nope_out
+                        + static_cast<size_t>(qsa_ord) * qsa_probe_hooks->dump_idx_q_layer_stride
+                        + static_cast<size_t>(offset) * ModelConfig::QSA_IDX_Q_HEADS * ModelConfig::QSA_IDX_HEAD_DIM;
+                    qh_ptr = &chunk_probe;
+                }
                 prof_begin();
                 launch_qsa_forward(
                     d_mixed_, lw.qsa, ModelConfig::qsa_layer_ordinal(l),
@@ -2816,6 +2869,7 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
     // Extra batch slots use KV pages at `slot * slot_kv_cap_`, which can overwrite
     // long single-slot session-resume KV state; invalidate resume checkpoints/stash.
     session_prompt_.clear();
+    session_tenant_salt_ = Hash128{};
     ckpt_sys_.len = ckpt_last_.len = 0;
     stash_ = {};
     guest_ = false;
@@ -3128,7 +3182,8 @@ void HyperFoldEngine::restore_checkpoint(const RecurrentCheckpoint& c) {
 // Rolls the live KV back to the deepest checkpoint inside the prefix shared with the previous prompt.
 // Returns the resumed token count (0 = no usable checkpoint; caller must reset_state()).
 // Length resume_session() would resume to for this prompt, without touching anything.
-int HyperFoldEngine::session_resume_len(const int64_t* tokens, int M) const {
+int HyperFoldEngine::session_resume_len(const int64_t* tokens, int M, Hash128 tenant_salt) const {
+    if (session_tenant_salt_ != tenant_salt) return 0;
     const int n = std::min<int>(M - 1, static_cast<int>(session_prompt_.size()));
     if (n <= 0) return 0;
     const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
@@ -3138,7 +3193,8 @@ int HyperFoldEngine::session_resume_len(const int64_t* tokens, int M) const {
     return 0;
 }
 
-int HyperFoldEngine::resume_session(const int64_t* tokens, int M) {
+int HyperFoldEngine::resume_session(const int64_t* tokens, int M, Hash128 tenant_salt) {
+    if (session_tenant_salt_ != tenant_salt) return 0;
     invalidate_live_cursor();
     // Keep >= 1 token un-resumed so the final forward computes logits.
     const int n = std::min<int>(M - 1, static_cast<int>(session_prompt_.size()));
@@ -3158,7 +3214,8 @@ int HyperFoldEngine::resume_session(const int64_t* tokens, int M) {
     mtp_kv_.seq_len = std::min(mtp_kv_.seq_len, c->len);
     if (dflash2_.loaded()) dflash2_.set_ctx_len(std::min(dflash2_.ctx_len(), c->len));
     recent_tokens_.clear();
-    if (kv_.kvarn_mode != kvarn::KVarNMode::OFF && prefix_ring_.enabled() && prefix_ring_.tail_slots() > 0) {
+    if (tenant_salt.is_zero() && kv_.kvarn_mode != kvarn::KVarNMode::OFF &&
+        prefix_ring_.enabled() && prefix_ring_.tail_slots() > 0) {
         Hash128 h{};
         int base = 0;
         for (; base + PrefixRingCache::BLOCK_TOKENS <= c->len; base += PrefixRingCache::BLOCK_TOKENS) {
@@ -3185,6 +3242,8 @@ int HyperFoldEngine::resume_session(const int64_t* tokens, int M) {
     // reads the coarse middle and never exacts what the new question asks for.
     if (sess_comp_end_ > sess_comp_start_ && photon_.loaded && c->len >= sess_comp_end_) {
         arm_lazy_photon(tokens, M, sess_comp_start_, sess_comp_end_, sess_tiles_, /*replay_spans=*/false);
+        lazy_pinned_prefix_ = sess_pinned_prefix_;
+        lazy_tenant_salt_   = sess_tenant_salt_;
         if (!sess_anchor_f16_.empty() && d_photon_gdn_anchor_f16_ != nullptr) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_photon_gdn_anchor_f16_, sess_anchor_f16_.data(), sess_anchor_f16_.size(),
@@ -3326,9 +3385,11 @@ void HyperFoldEngine::probe_refresh_for_question(const int64_t* tokens, int pos,
 // the span refreshes seed from.
 void HyperFoldEngine::remember_session_refinement(bool resumed) {
     if (lazy_active_) {
-        sess_comp_start_ = lazy_comp_start_;
-        sess_comp_end_   = lazy_comp_end_;
-        sess_tiles_      = lazy_exact_tiles_;
+        sess_comp_start_    = lazy_comp_start_;
+        sess_comp_end_      = lazy_comp_end_;
+        sess_pinned_prefix_ = lazy_pinned_prefix_;
+        sess_tenant_salt_   = lazy_tenant_salt_;
+        sess_tiles_         = lazy_exact_tiles_;
         if (has_photon_gdn_anchor_ && d_photon_gdn_anchor_f16_ != nullptr) {
             // Ordered before the checkpoint save that follows: that one synchronizes the stream.
             sess_anchor_f16_.resize(kAnchorBytes);
@@ -3340,12 +3401,14 @@ void HyperFoldEngine::remember_session_refinement(bool resumed) {
         }
     } else if (!resumed) {
         sess_comp_start_ = sess_comp_end_ = 0;
+        sess_pinned_prefix_ = 0;
+        sess_tenant_salt_ = Hash128{};
         sess_tiles_.clear();
         sess_anchor_f16_.clear();
     }
 }
 
-bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
+bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint, Hash128 tenant_salt) {
     constexpr int B = PrefixRingCache::BLOCK_TOKENS;
     if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
         ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
@@ -3354,9 +3417,9 @@ bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
     const int n = std::min<int>(M, sess_len);
     const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
                                      session_prompt_.begin());
-    if (lcp >= ckpt_sys_.len) {
+    if (session_tenant_salt_ == tenant_salt && lcp >= ckpt_sys_.len) {
         consecutive_guests_ = 0;
-        return false; // same agent: this request continues the session
+        return false; // same agent/tenant: this request continues the session
     }
 
     if (!should_run_as_guest(sess_len, M, footprint, cfg_.photon_threshold, consecutive_guests_)) {
@@ -3380,8 +3443,11 @@ bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
     stash_.sys = std::exchange(ckpt_sys_, RecurrentCheckpoint{});
     stash_.last = std::exchange(ckpt_last_, RecurrentCheckpoint{});
     stash_.prompt = std::exchange(session_prompt_, std::vector<int64_t>{});
+    stash_.tenant_salt = std::exchange(session_tenant_salt_, Hash128{});
     stash_.sess_comp_start = std::exchange(sess_comp_start_, 0);
     stash_.sess_comp_end   = std::exchange(sess_comp_end_, 0);
+    stash_.sess_pinned_prefix = std::exchange(sess_pinned_prefix_, 0);
+    stash_.sess_tenant_salt   = std::exchange(sess_tenant_salt_, Hash128{});
     stash_.sess_tiles      = std::exchange(sess_tiles_, std::vector<int>{});
     stash_.sess_anchor     = std::exchange(sess_anchor_f16_, std::vector<uint8_t>{});
     guest_ = true;
@@ -3406,8 +3472,11 @@ void HyperFoldEngine::end_guest() {
         ckpt_sys_ = std::move(stash_.sys);
         ckpt_last_ = std::move(stash_.last);
         session_prompt_ = std::move(stash_.prompt);
+        session_tenant_salt_ = std::exchange(stash_.tenant_salt, Hash128{});
         sess_comp_start_ = std::exchange(stash_.sess_comp_start, 0);
         sess_comp_end_   = std::exchange(stash_.sess_comp_end, 0);
+        sess_pinned_prefix_ = std::exchange(stash_.sess_pinned_prefix, 0);
+        sess_tenant_salt_   = std::exchange(stash_.sess_tenant_salt, Hash128{});
         sess_tiles_      = std::move(stash_.sess_tiles);
         sess_anchor_f16_ = std::move(stash_.sess_anchor);
     } catch (const std::exception& e) {
@@ -3433,7 +3502,8 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     bool compute_logits,
     bool save_imprints,
     bool use_prefix_cache,
-    int pinned_prefix
+    int pinned_prefix,
+    Hash128 tenant_salt
 ) {
     if (!initialized_ || M <= 0) return 0;
     const bool has_visuals = host_dma_.has_visual_embedding_override();
@@ -3451,7 +3521,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // session (no DMA) and a ring leaf (host -> GPU). Take the one that reaches deeper.
     // Restoring 2,048 more tokens costs about a millisecond of DMA, prefilling them
     // again a good deal more, and both paths keep what PHOTON made exact.
-    const int resume_len = resumable ? session_resume_len(tokens, M) : 0;
+    const int resume_len = resumable ? session_resume_len(tokens, M, tenant_salt) : 0;
     if (!(resumable && resume_len > 0)) {
         capture_live_tail_if_eligible();
     }
@@ -3459,7 +3529,10 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     PrefixRingCache::TailMatch tail_match{};
     int ring_len = 0;
     if (use_prefix_cache && prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS && resume_len < M - 1) {
-        ring_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash, has_visuals ? nullptr : &tail_match);
+        ring_len = prefix_ring_.lookup_longest_prefix(
+            tokens, M, hit_hash,
+            (has_visuals || !tenant_salt.is_zero()) ? nullptr : &tail_match,
+            pinned_prefix, tenant_salt);
     }
     const bool use_ring = use_prefix_cache && (ring_len > resume_len);
     const bool use_tail = use_ring && tail_match.slot >= 0 && tail_match.full_len == ring_len;
@@ -3468,7 +3541,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     Hash128 cur_hash{};
     PrefixRingCache::LeafInfo leaf{};
     std::vector<uint8_t> restored_exact_mask;
-    active_gdn_ckpt_root_ = compute_gdn_ckpt_root(tokens, M);
+    active_gdn_ckpt_root_ = compute_gdn_ckpt_root(tokens, M, tenant_salt);
     struct CaptureGuard {
         PrefixRingCache& ring;
         bool active;
@@ -3498,8 +3571,10 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                         const size_t need = static_cast<size_t>((restored + 3) / 4);
                         if (restored_exact_mask.size() < need) restored_exact_mask.resize(need, 1u);
                     }
-                    seed_live_cursor(tail_match.base_hash, tail_match.aligned_len,
-                                     tokens + tail_match.aligned_len, restored - tail_match.aligned_len);
+                    if (tenant_salt.is_zero()) {
+                        seed_live_cursor(tail_match.base_hash, tail_match.aligned_len,
+                                         tokens + tail_match.aligned_len, restored - tail_match.aligned_len);
+                    }
                     append_recent_tokens(tokens, restored, /*advance_cursor=*/false);
                 } else {
                     reset_state();
@@ -3510,7 +3585,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                 // The leaf's compressed middle needs the front anchor for its span refreshes,
                 // and resolving it has to precede the restore (see resolve_photon_anchor).
                 if (need_photon_anchor) {
-                    resolve_photon_anchor(tokens, leaf.comp_start);
+                    resolve_photon_anchor(tokens, leaf.comp_start, pinned_prefix, tenant_salt);
                 }
                 restored = prefix_ring_.restore_prefix(
                     hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_,
@@ -3518,7 +3593,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                     tier2_kv_.enabled ? &tier2_kv_ : nullptr);
                 if (restored > 0) {
                     cur_hash = hit_hash;
-                    seed_live_cursor(hit_hash, restored, tokens + restored, 0);
+                    if (tenant_salt.is_zero()) {
+                        seed_live_cursor(hit_hash, restored, tokens + restored, 0);
+                    }
                     append_recent_tokens(tokens, restored, /*advance_cursor=*/false);
                 } else {
                     reset_state();
@@ -3539,12 +3616,12 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             }
         }
     } else if (resume_len > 0) {
-        restored = resume_session(tokens, M);
+        restored = resume_session(tokens, M, tenant_salt);
         if (restored <= 0) reset_state();
     } else {
         reset_state();
     }
-    if (restored == 0) {
+    if (restored == 0 && tenant_salt.is_zero()) {
         seed_live_cursor(Hash128{}, 0, nullptr, 0);
     }
     // Only the in-place route is a resume. A ring restore also reuses tokens, but it is a
@@ -3552,6 +3629,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     const bool resumed = restored > 0 && !use_ring;
     // KV is about to diverge from the previous prompt; both are re-armed once this prefill completes.
     session_prompt_.clear();
+    session_tenant_salt_ = Hash128{};
     ckpt_last_.len = 0;
 
     // The ring hash chain starts at block 0, so it cannot continue from an arbitrary in-place resume point.
@@ -3572,6 +3650,8 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         !resumed && (restored > 0) && photon_.loaded && !cfg_.photon_mode_b && leaf.comp_end > leaf.comp_start;
     if (leaf_has_compressed_middle) {
         arm_lazy_photon_from_leaf(tokens, M, leaf, &restored_exact_mask);
+        lazy_pinned_prefix_ = pinned_prefix;
+        lazy_tenant_salt_   = tenant_salt;
     }
 
     // Window at the end of the prompt that is measured for the question before the answer
@@ -3707,7 +3787,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                 bool split_tail = false;
                 if (computes_logits && end_pos == M && ring_capture && prompt_subtail_on &&
                     !guest_ && !has_visuals && !cfg_.photon_mode_b && !tier2_kv_.enabled &&
-                    !lazy_active_ && kv_.kvarn_mode != kvarn::KVarNMode::OFF &&
+                    !lazy_active_ && tenant_salt.is_zero() && kv_.kvarn_mode != kvarn::KVarNMode::OFF &&
                     prefix_ring_.enabled() && prefix_ring_.tail_slots() > 0 && save_imprints) {
                     const int aligned = (M / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
                     const int rem = M - aligned;
@@ -3729,7 +3809,13 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             }
             if (ring_capture && end_pos == next_boundary && end_pos < M) {
                 Hash128 parent_h = cur_hash;
-                cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
+                Hash128 eff_parent = parent_h;
+                const int blk_start = end_pos - PrefixRingCache::BLOCK_TOKENS;
+                if (!tenant_salt.is_zero() && blk_start <= pinned_prefix && pinned_prefix < end_pos) {
+                    eff_parent.hi ^= tenant_salt.hi;
+                    eff_parent.lo ^= tenant_salt.lo;
+                }
+                cur_hash = blake3_128_chain(eff_parent, tokens + blk_start,
                                             PrefixRingCache::BLOCK_TOKENS);
                 // A leaf written on top of a restored PHOTON leaf inherits its compressed
                 // middle, so it must carry the same range. Supersede parent's unpinned intermediate
@@ -3771,7 +3857,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             exact_range(pos, aligned, false);
             pos = aligned;
         }
-        prefill_photon_post_l2_range(tokens, M, pos, compute_logits);
+        prefill_photon_post_l2_range(tokens, M, pos, compute_logits, pinned_prefix, tenant_salt);
     } else {
         exact_range(pos, M, compute_logits);
     }
@@ -3779,6 +3865,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     if (resumable) {
         remember_session_refinement(resumed);
         session_prompt_.assign(tokens, tokens + M);
+        session_tenant_salt_ = tenant_salt;
         // Save end-of-prompt recurrent checkpoint for both exact and PHOTON sessions.
         // For PHOTON sessions, resume_session() re-arms LazyPHOTON over the live KV (preserving
         // every previously exacted span with 0 DMA and 0 span replay) and exact_range() runs
@@ -4079,7 +4166,9 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     const int64_t* full_tokens,
     int total_M,
     int start_offset,
-    bool compute_logits
+    bool compute_logits,
+    int pinned_prefix,
+    Hash128 tenant_salt
 ) {
     if (!initialized_ || full_tokens == nullptr || total_M <= start_offset) return nullptr;
     if (start_offset < 0 || kv_.seq_len != start_offset) {
@@ -4108,7 +4197,9 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             Hash128 h_front{};
             if (prefix_ring_.enabled()) {
                 for (int b = 0; b + PrefixRingCache::BLOCK_TOKENS <= eff_start; b += PrefixRingCache::BLOCK_TOKENS) {
-                    h_front = blake3_128_chain(h_front, full_tokens + b, PrefixRingCache::BLOCK_TOKENS);
+                    h_front = kvgov_chain_block(
+                        h_front, full_tokens + b, b, b + PrefixRingCache::BLOCK_TOKENS,
+                        pinned_prefix, tenant_salt);
                 }
             }
             while (eff_start < sink_target) {
@@ -4118,11 +4209,14 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 eff_start = step_end;
                 if (prefix_ring_.enabled() && eff_start == next_b && eff_start < total_M) {
                     Hash128 parent_h = h_front;
-                    h_front = blake3_128_chain(parent_h, full_tokens + (eff_start - PrefixRingCache::BLOCK_TOKENS),
-                                               PrefixRingCache::BLOCK_TOKENS);
+                    const int blk_start = eff_start - PrefixRingCache::BLOCK_TOKENS;
+                    h_front = kvgov_chain_block(
+                        parent_h, full_tokens + blk_start, blk_start, eff_start,
+                        pinned_prefix, tenant_salt);
+                    const bool pin_front = (tenant_salt.is_zero() || eff_start <= pinned_prefix);
                     prefix_ring_.capture_boundary(
                         parent_h, h_front, eff_start, state_, kv_, d_work_scratch_, stream_compute_,
-                        /*comp_start=*/0, /*comp_end=*/0, /*pin=*/true, /*supersede_parent_state=*/false,
+                        /*comp_start=*/0, /*comp_end=*/0, /*pin=*/pin_front, /*supersede_parent_state=*/false,
                         /*chunk_exact_blk_mask_512=*/nullptr, tier2_kv_.enabled ? &tier2_kv_ : nullptr);
                 }
             }
@@ -4920,13 +5014,13 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             Hash128 ch{};
             for (int b = PrefixRingCache::BLOCK_TOKENS; b <= last_b; b += PrefixRingCache::BLOCK_TOKENS) {
                 Hash128 ph = ch;
-                ch = blake3_128_chain(ph, full_tokens + (b - PrefixRingCache::BLOCK_TOKENS),
-                                      PrefixRingCache::BLOCK_TOKENS);
-                const size_t blk_off = static_cast<size_t>((b - PrefixRingCache::BLOCK_TOKENS) / 4);
+                const int blk_start = b - PrefixRingCache::BLOCK_TOKENS;
+                ch = kvgov_chain_block(ph, full_tokens + blk_start, blk_start, b, pinned_prefix, tenant_salt);
+                const size_t blk_off = static_cast<size_t>(blk_start / 4);
                 const uint8_t* mask_slice = (blk_off + PrefixRingCache::BLOCK_IDX_BLKS <= lazy_exact_blk_mask_.size())
                     ? (lazy_exact_blk_mask_.data() + blk_off)
                     : nullptr;
-                const bool is_front_pin = (b <= eff_start);
+                const bool is_front_pin = (b <= eff_start) && (tenant_salt.is_zero() || b <= pinned_prefix);
                 if (b < last_b) {
                     prefix_ring_.capture_kv_only_boundary(
                         ph, ch, b, kv_, d_work_scratch_, stream_compute_, is_front_pin, mask_slice,
@@ -4959,6 +5053,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             lazy_prompt_tokens_.assign(full_tokens, full_tokens + total_M);
             lazy_comp_start_    = eff_start;
             lazy_comp_end_      = eff_start + N_pre;
+            lazy_pinned_prefix_ = pinned_prefix;
+            lazy_tenant_salt_   = tenant_salt;
             lazy_decode_steps_  = 0;
             lazy_triggers_used_ = 0;
             lazy_active_        = true;
@@ -4986,8 +5082,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             Hash128 ch{};
             for (int b = PrefixRingCache::BLOCK_TOKENS; b <= last_b; b += PrefixRingCache::BLOCK_TOKENS) {
                 Hash128 ph = ch;
-                ch = blake3_128_chain(ph, full_tokens + (b - PrefixRingCache::BLOCK_TOKENS),
-                                      PrefixRingCache::BLOCK_TOKENS);
+                const int blk_start = b - PrefixRingCache::BLOCK_TOKENS;
+                ch = kvgov_chain_block(ph, full_tokens + blk_start, blk_start, b, pinned_prefix, tenant_salt);
                 if (b < last_b) {
                     prefix_ring_.capture_kv_only_boundary(ph, ch, b, kv_, d_work_scratch_, stream_compute_,
                                                           /*pin=*/false, nullptr, tier2_kv_.enabled ? &tier2_kv_ : nullptr);
@@ -5305,6 +5401,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         lazy_prompt_tokens_.assign(full_tokens, full_tokens + total_M);
         lazy_comp_start_    = eff_start;
         lazy_comp_end_      = eff_start + N_pre;
+        lazy_pinned_prefix_ = pinned_prefix;
+        lazy_tenant_salt_   = tenant_salt;
         lazy_decode_steps_  = 0;
         lazy_triggers_used_ = 0;
         lazy_active_        = true;
@@ -6465,6 +6563,120 @@ void HyperFoldEngine::copy_last_logits_to_host(std::vector<float>& out_logits) c
                                   ModelConfig::VOCAB_SIZE * sizeof(float),
                                   cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+}
+
+void HyperFoldEngine::extract_qsa_indexer_nope(
+    const int64_t* tokens,
+    int M,
+    bool extract_keys,
+    bool extract_queries,
+    bool use_photon,
+    std::vector<uint16_t>& out_k_blks_f16,
+    std::vector<uint16_t>& out_q_f16
+) {
+    if (!initialized_ || M <= 0) {
+        throw std::runtime_error("extract_qsa_indexer_nope: engine not initialized or M <= 0");
+    }
+    out_k_blks_f16.clear();
+    out_q_f16.clear();
+    reset_state();
+
+    constexpr int L  = ModelConfig::NUM_QSA_LAYERS;
+    constexpr int QH = ModelConfig::QSA_IDX_Q_HEADS;
+    constexpr int D  = ModelConfig::QSA_IDX_HEAD_DIM;
+    constexpr size_t q_tok_elems = static_cast<size_t>(QH) * D;
+
+    if (extract_queries) {
+        // Use a small chunked staging buffer carved from the tail of pre-allocated `d_work_scratch_`
+        // (zero runtime cudaMalloc after arena_.freeze(), disjoint from forward_tokens working scratch!).
+        const int q_chunk = std::max(1, std::min({M, 256, cfg_.max_prefill_chunk}));
+        const size_t q_chunk_layer_stride = static_cast<size_t>(q_chunk) * q_tok_elems;
+        const size_t q_chunk_bytes = align_up(static_cast<size_t>(L) * q_chunk_layer_stride * sizeof(half), 256);
+        if (d_work_scratch_ == nullptr || work_scratch_bytes_ <= q_chunk_bytes + (160ULL << 20)) {
+            throw std::runtime_error("extract_qsa_indexer_nope: insufficient work_scratch_bytes_ for query staging");
+        }
+        const size_t tail_off = (work_scratch_bytes_ - q_chunk_bytes) & ~size_t(255);
+        half* d_q_nope = reinterpret_cast<half*>(static_cast<uint8_t*>(d_work_scratch_) + tail_off);
+
+        const size_t q_layer_stride = static_cast<size_t>(M) * q_tok_elems;
+        out_q_f16.resize(static_cast<size_t>(L) * q_layer_stride);
+
+        for (int off = 0; off < M; off += q_chunk) {
+            const int cur_m = std::min(q_chunk, M - off);
+            const size_t cur_layer_stride = static_cast<size_t>(cur_m) * q_tok_elems;
+            QsaPhotonCoarseHooks qh{};
+            qh.dump_idx_q_nope_out     = d_q_nope;
+            qh.dump_idx_q_layer_stride = cur_layer_stride;
+            forward_tokens(tokens + off, cur_m, /*compute_logits=*/false, /*hooks=*/nullptr, &qh);
+
+            for (int l = 0; l < L; ++l) {
+                uint16_t* dst = out_q_f16.data()
+                    + static_cast<size_t>(l) * q_layer_stride
+                    + static_cast<size_t>(off) * q_tok_elems;
+                const half* src = d_q_nope + static_cast<size_t>(l) * cur_layer_stride;
+                HF_CUDA_CHECK(cudaMemcpyAsync(dst, src, cur_layer_stride * sizeof(half),
+                                              cudaMemcpyDeviceToHost, stream_compute_));
+            }
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        }
+    } else if (use_photon && has_photon() && M >= cfg_.photon_threshold) {
+        prefill_photon_post_l2(tokens, M, /*compute_logits=*/false);
+    } else {
+        forward_tokens(tokens, M, /*compute_logits=*/false);
+    }
+
+    if (extract_keys) {
+        const int n_blks = M / ModelConfig::QSA_IDX_COMPRESS;
+        if (n_blks > 0) {
+            const int vram_blocks = kv_.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+            const int n_vram = std::min(n_blks, vram_blocks);
+            const int n_t2   = std::max(0, n_blks - vram_blocks);
+            out_k_blks_f16.resize(static_cast<size_t>(L) * n_blks * D);
+            for (int l = 0; l < L; ++l) {
+                uint16_t* dst = out_k_blks_f16.data() + static_cast<size_t>(l) * n_blks * D;
+                // VRAM keys: always FP16 in idx_pool.
+                if (n_vram > 0) {
+                    const half* src_vram = kv_.idx_pool + static_cast<size_t>(l) * vram_blocks * D;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(dst, src_vram,
+                                                  static_cast<size_t>(n_vram) * D * sizeof(half),
+                                                  cudaMemcpyDeviceToHost, stream_compute_));
+                }
+                if (n_t2 > 0 && tier2_kv_.enabled) {
+                    const int t2_blocks = tier2_kv_.cold_max_tokens / ModelConfig::QSA_IDX_COMPRESS;
+                    // When INT8 Tier-2 indexer is active, keys live in (d_idx_i8, d_idx_sc) —
+                    // dequantize with per-block scale into pre-allocated d_work_scratch_ before D2H copy.
+                    if (tier2_kv_.has_vram_idx_i8 && tier2_kv_.d_idx_i8 != nullptr && tier2_kv_.d_idx_sc != nullptr) {
+                        const int8_t* src_t2_i8 = tier2_kv_.d_idx_i8 + static_cast<size_t>(l) * t2_blocks * D;
+                        const half*   src_t2_sc = tier2_kv_.d_idx_sc + static_cast<size_t>(l) * t2_blocks;
+                        half* deq_buf = static_cast<half*>(d_work_scratch_);
+                        const size_t max_buf_bytes = std::min<size_t>(work_scratch_bytes_, 32ULL << 20);
+                        const int max_deq_blks = std::max(1, std::min(n_t2, static_cast<int>(max_buf_bytes / (D * sizeof(half)))));
+                        for (int bo = 0; bo < n_t2; bo += max_deq_blks) {
+                            const int bc = std::min(max_deq_blks, n_t2 - bo);
+                            const size_t ne = static_cast<size_t>(bc) * D;
+                            qsa_i8_to_f16_kernel<<<static_cast<unsigned>((ne + 255) / 256), 256, 0, stream_compute_>>>(
+                                src_t2_i8 + static_cast<size_t>(bo) * D, src_t2_sc + bo, deq_buf, bc);
+                            HF_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>(n_vram + bo) * D, deq_buf,
+                                                          ne * sizeof(half),
+                                                          cudaMemcpyDeviceToHost, stream_compute_));
+                            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+                        }
+                    } else if (tier2_kv_.d_idx_pool != nullptr) {
+                        const half* src_t2 = tier2_kv_.d_idx_pool + static_cast<size_t>(l) * t2_blocks * D;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>(n_vram) * D, src_t2,
+                                                      static_cast<size_t>(n_t2) * D * sizeof(half),
+                                                      cudaMemcpyDeviceToHost, stream_compute_));
+                    }
+                }
+            }
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        }
+    }
+
+    if (extract_keys && !out_k_blks_f16.empty()) {
+        const int n_blks = M / ModelConfig::QSA_IDX_COMPRESS;
+        unrotate_qsa_idx_pool_f16(out_k_blks_f16.data(), L, n_blks, /*start_blk_id=*/0);
+    }
 }
 
 } // namespace hf
