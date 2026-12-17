@@ -774,6 +774,36 @@ int main() {
     test_logits_masking(tiny);
     test_benchmark(vocab);
 
+    // Regression: single remaining property key must not alias str_chars=0 with str_chars=len(key)
+    // in the mask cache (would emit "okok" instead of closing with '"').
+    {
+        SynthVocab okv = make_tiny_vocab({"{", "\"", ":", ",", "}", "name", "nefon", "version", "5", "ok", "true"});
+        const nlohmann::json ok_schema = {
+            {"type", "object"},
+            {"properties", {
+                {"name", {{"type", "string"}}},
+                {"version", {{"type", "integer"}}},
+                {"ok", {{"type", "boolean"}}}
+            }},
+            {"required", nlohmann::json::array({"name", "version", "ok"})},
+            {"additionalProperties", false}
+        };
+        auto g = hf::ConstrainedGrammar::json_schema(okv.index, ok_schema);
+        check(g->accept_text("{\"name\":\"nefon\",\"version\":5,\""), "ok_key: prefix accepted");
+        const int32_t ok_id = okv.index->token_lookup.at("ok");
+        const int32_t q_id  = okv.index->token_lookup.at("\"");
+        const uint32_t* m0 = g->mask();
+        check(((m0[ok_id >> 5] >> (ok_id & 31)) & 1u) == 1u, "ok_key: 'ok' allowed at str_chars=0");
+        check(((m0[q_id >> 5] >> (q_id & 31)) & 1u) == 0u, "ok_key: '\"' blocked at str_chars=0");
+        check(g->accept_token(ok_id), "ok_key: 'ok' accepted");
+        const uint32_t* m1 = g->mask();
+        check(((m1[ok_id >> 5] >> (ok_id & 31)) & 1u) == 0u, "ok_key: 'ok' blocked at str_chars=2 (no cache alias)");
+        check(((m1[q_id >> 5] >> (q_id & 31)) & 1u) == 1u, "ok_key: '\"' allowed at str_chars=2");
+        check(g->accept_token(q_id), "ok_key: closing quote accepted");
+        check(g->accept_text(":true}"), "ok_key: ':true}' accepted");
+        check(g->can_finish(), "ok_key: schema complete");
+    }
+
     std::printf("== poly constrained grammar: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

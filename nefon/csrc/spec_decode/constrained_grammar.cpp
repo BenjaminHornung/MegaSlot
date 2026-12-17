@@ -1227,12 +1227,19 @@ uint64_t state_signature(const Spec& spec, const State& s) {
         h *= 1099511628211ull;
     };
     const Node* node = (s.node >= 0 && s.node < static_cast<int32_t>(spec.nodes.size())) ? &spec.nodes[s.node] : nullptr;
-    int32_t cap = 0;
-    if (node) {
+    uint32_t str_norm = 0;
+    if ((s.phase == Phase::ObjKey && !s.key_extra) ||
+        (s.phase == Phase::StrBody && node && !node->enum_values.empty()) ||
+        (s.phase == Phase::XmlStrValue && node && !node->enum_values.empty())) {
+        // Exact property key and enum prefix matching depend on the exact byte cursor;
+        // clamping to 0 would alias `str_chars=0` with `str_chars=len(key)` in the mask cache.
+        str_norm = s.str_chars;
+    } else if (node) {
+        int32_t cap = 0;
         if (node->max_len >= 0) cap = node->max_len;
         else if (node->min_len >= 0) cap = node->min_len;
+        str_norm = std::min<uint32_t>(s.str_chars, static_cast<uint32_t>(cap));
     }
-    const uint32_t str_norm = std::min<uint32_t>(s.str_chars, static_cast<uint32_t>(cap));
     mix(static_cast<uint64_t>(s.phase));
     mix(s.depth);
     mix(s.resume);

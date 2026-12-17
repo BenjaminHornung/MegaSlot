@@ -3291,9 +3291,9 @@ void HyperFoldEngine::forward_batch_mtp_decode(
         if (emitted < 0) {
             throw std::runtime_error("forward_batch_mtp_decode: verify returned an impossible accept count");
         }
-        out->accepted_drafts[slot] = r.num_accepted_drafts;
-        out->emitted_count[slot]   = static_cast<int32_t>(emitted);
-        std::memcpy(out->emitted[slot], r.emitted_tokens,
+        out->accepted_drafts[i] = r.num_accepted_drafts;
+        out->emitted_count[i]   = static_cast<int32_t>(emitted);
+        std::memcpy(out->emitted[i], r.emitted_tokens,
                     static_cast<size_t>(emitted) * sizeof(int64_t));
     }
 
@@ -3320,14 +3320,15 @@ void HyperFoldEngine::forward_batch_mtp_decode(
         }
         forward_batch_decode(g_sids, g_toks, g_sps, g_ctr, n, g_out);
         for (int j = 0; j < n; ++j) {
+            const int i    = grouped[cursor + j];
             const int slot = g_sids[j];
             const int emitted = hf::batchspec::apply_step(spec_slots_[slot], 0);
             if (emitted != 1) {
                 throw std::runtime_error("forward_batch_mtp_decode: batched slot emitted != 1");
             }
-            out->accepted_drafts[slot] = 0;
-            out->emitted_count[slot]   = 1;
-            out->emitted[slot][0]      = g_out[j];
+            out->accepted_drafts[i] = 0;
+            out->emitted_count[i]   = 1;
+            out->emitted[i][0]      = g_out[j];
         }
         cursor += n;
     }

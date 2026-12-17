@@ -91,8 +91,8 @@ def is_ascii(bs: bytes) -> bool:
     return all(0x20 <= b <= 0x7E for b in bs)
 
 
-def is_whitespace_led(bs: bytes) -> bool:
-    return bool(bs) and bs[0] in (0x20, 0x09, 0x0A, 0x0D)
+def is_pure_whitespace(bs: bytes) -> bool:
+    return bool(bs) and all(b in (0x20, 0x09, 0x0A, 0x0D) for b in bs)
 
 
 def utf8_char_count(bs: bytes) -> int:
@@ -193,29 +193,28 @@ def categorize(tok: Tokenizer, control_floor: int, max_ascii_len: int,
         if len(bs) <= 1:
             buckets[1].append(idx)
             continue
-        # Word-start fragments outrank arbitrary ASCII n-grams: they carry the leading
-        # space/indent that BPE tokenizers key on, and code needs them far more than
-        # random long ASCII runs.
-        if is_whitespace_led(bs) and len(bs) <= max_ascii_len:
+        # Pure indentation/whitespace runs are tiny in count and critical for code formatting.
+        if is_pure_whitespace(bs) and len(bs) <= max_ascii_len:
             buckets[2].append(idx)
+            continue
+        if is_ascii(bs) and len(bs) <= max_ascii_len:
+            buckets[4].append(idx)
             continue
         if utf8_char_count(bs) <= max_utf8_chars:
             buckets[3].append(idx)
-            continue
-        if is_ascii(bs):
-            if len(bs) <= max_ascii_len:
-                buckets[4].append(idx)
             continue
         buckets[5].append(idx)
     return buckets
 
 
 def select(buckets: List[List[int]], tok: Tokenizer, size: int) -> Tuple[List[int], List[int]]:
-    """Take tiers 0..4 completely, then fill the remainder by merge rank / token id."""
+    """Keep tiers 0..2 (control, single-byte, pure whitespace) unconditionally, then fill
+    the remaining budget by BPE frequency (merge_rank, id) across ascii, utf8-short, and
+    frequency tiers so neither English/Code nor German/CJK gets starved."""
     chosen: List[int] = []
-    per_category: List[int] = []
+    per_category: List[int] = [0] * len(CATEGORY_NAMES)
     seen = set()
-    for tier in range(5):
+    for tier in range(3):
         taken = 0
         for idx in sorted(buckets[tier]):
             if idx in seen:
@@ -225,18 +224,23 @@ def select(buckets: List[List[int]], tok: Tokenizer, size: int) -> Tuple[List[in
             seen.add(idx)
             chosen.append(idx)
             taken += 1
-        per_category.append(taken)
+        per_category[tier] = taken
 
-    fill = 0
     if len(chosen) < size:
-        rest = [i for i in buckets[5] if i not in seen]
-        rest.sort(key=lambda i: (tok.merge_rank.get(i, 1 << 30), i))
-        for idx in rest:
+        ranked: List[Tuple[int, int, int]] = []
+        for tier in (3, 4, 5):
+            for idx in buckets[tier]:
+                if idx not in seen:
+                    ranked.append((tok.merge_rank.get(idx, 1 << 30), idx, tier))
+        ranked.sort()
+        for _, idx, tier in ranked:
             if len(chosen) >= size:
                 break
+            if idx in seen:
+                continue
+            seen.add(idx)
             chosen.append(idx)
-            fill += 1
-    per_category.append(fill)
+            per_category[tier] += 1
     chosen.sort()
     return chosen, per_category
 
