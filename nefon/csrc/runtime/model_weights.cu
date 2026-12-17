@@ -49,19 +49,10 @@ const float* load_norm_f32(const SafetensorsLoader& loader, StaticGpuArena& aren
     return d_ptr;
 }
 
-// Convert FP16 or BF16 safetensor to FP16 on GPU with optional +bias
-const half* load_f16(const SafetensorsLoader& loader, StaticGpuArena& arena,
-                     const std::string& key, float add_bias, cudaStream_t stream) {
+// Convert an FP16/BF16/F32 safetensor to host FP16 with optional +bias.
+std::vector<half> decode_f16_host(const SafetensorsLoader& loader, const std::string& key,
+                                  size_t numel, float add_bias) {
     const auto& info = loader.get_info(key);
-    size_t numel = 1;
-    for (auto d : info.shape) numel *= static_cast<size_t>(d);
-
-    half* d_ptr = arena.alloc_typed<half>(numel, key.c_str());
-    if (info.dtype == "F16" && add_bias == 0.0f) {
-        loader.copy_to_gpu(key, d_ptr, numel * sizeof(half), stream);
-        return d_ptr;
-    }
-
     std::vector<half> tmp(numel);
     const void* raw = loader.raw_ptr(key);
     if (info.dtype == "F16") {
@@ -76,7 +67,41 @@ const half* load_f16(const SafetensorsLoader& loader, StaticGpuArena& arena,
     } else {
         throw std::runtime_error("Unsupported f16 dtype '" + info.dtype + "' for " + key);
     }
+    return tmp;
+}
 
+// Convert FP16 or BF16 safetensor to FP16 on GPU with optional +bias
+const half* load_f16(const SafetensorsLoader& loader, StaticGpuArena& arena,
+                     const std::string& key, float add_bias, cudaStream_t stream) {
+    const auto& info = loader.get_info(key);
+    size_t numel = 1;
+    for (auto d : info.shape) numel *= static_cast<size_t>(d);
+
+    half* d_ptr = arena.alloc_typed<half>(numel, key.c_str());
+    if (info.dtype == "F16" && add_bias == 0.0f) {
+        loader.copy_to_gpu(key, d_ptr, numel * sizeof(half), stream);
+        return d_ptr;
+    }
+
+    std::vector<half> tmp = decode_f16_host(loader, key, numel, add_bias);
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, tmp.data(), numel * sizeof(half), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    return d_ptr;
+}
+
+// Load FP16/BF16/F32 safetensor into a temporary caller-freed device FP16 buffer
+// (used by INT8-only load paths so the permanent FP16 copy never enters the arena).
+half* load_f16_temp(const SafetensorsLoader& loader, const std::string& key, cudaStream_t stream) {
+    const auto& info = loader.get_info(key);
+    size_t numel = 1;
+    for (auto d : info.shape) numel *= static_cast<size_t>(d);
+    half* d_ptr = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_ptr, numel * sizeof(half)));
+    if (info.dtype == "F16") {
+        loader.copy_to_gpu(key, d_ptr, numel * sizeof(half), stream);
+        return d_ptr;
+    }
+    std::vector<half> tmp = decode_f16_host(loader, key, numel, 0.0f);
     HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, tmp.data(), numel * sizeof(half), cudaMemcpyHostToDevice, stream));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     return d_ptr;
@@ -285,8 +310,31 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
 
     // 2. GPU PLE weights (layers.1.ple)
     const std::string ple_pfx = "model.language_model.layers.1.ple";
-    ple.key_proj      = load_f16(loader, arena, ple_pfx + ".key_proj.weight", 0.0f, stream);
-    ple.value_proj    = load_f16(loader, arena, ple_pfx + ".value_proj.weight", 0.0f, stream);
+    const char* ple_i8_env = std::getenv("NEFON_PLE_PROJ_INT8");
+    const bool use_ple_int8 = (ple_i8_env != nullptr && std::atoi(ple_i8_env) != 0);
+    ple.key_proj = nullptr;
+    ple.value_proj = nullptr;
+    ple.key_proj_i8 = nullptr;
+    ple.key_proj_scale = nullptr;
+    ple.value_proj_i8 = nullptr;
+    ple.value_proj_scale = nullptr;
+    if (use_ple_int8) {
+        half* tmp_key = load_f16_temp(loader, ple_pfx + ".key_proj.weight", stream);
+        half* tmp_value = load_f16_temp(loader, ple_pfx + ".value_proj.weight", stream);
+        ple.key_proj = tmp_key;
+        ple.value_proj = tmp_value;
+        quantize_ple_proj_i8(ple, arena, stream);
+        (void)cudaFree(tmp_key);
+        (void)cudaFree(tmp_value);
+        ple.key_proj = nullptr;
+        ple.value_proj = nullptr;
+        std::fprintf(stderr,
+                     "[PLE] Per-row symmetric INT8 key_proj/value_proj enabled (NEFON_PLE_PROJ_INT8=1): "
+                     "kept 20 MiB INT8 + scales instead of 40 MiB FP16\n");
+    } else {
+        ple.key_proj   = load_f16(loader, arena, ple_pfx + ".key_proj.weight", 0.0f, stream);
+        ple.value_proj = load_f16(loader, arena, ple_pfx + ".value_proj.weight", 0.0f, stream);
+    }
     ple.norm_key_p1   = load_norm_f32(loader, arena, ple_pfx + ".norm_key.weight", 1.0f, stream);
     ple.norm_query_p1 = load_norm_f32(loader, arena, ple_pfx + ".norm_query.weight", 1.0f, stream);
     ple.norm_conv_p1  = load_norm_f32(loader, arena, ple_pfx + ".norm_conv.weight", 1.0f, stream);

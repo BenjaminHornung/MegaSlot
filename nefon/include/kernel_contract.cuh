@@ -294,6 +294,27 @@ void launch_ple_engram_forward(
     half* const* batch_ple_conv_ptrs = nullptr
 );
 
+// GPU per-row symmetric INT8 quantization of FP16 matrices: scale[r] = amax(row) / 127
+// (1.0 for an all-zero row) and dst_i8[r,c] = clamp(round_nearest_even(src[r,c] / scale[r]), -127, 127).
+// `cols` must be a multiple of 8.
+void quantize_rowwise_f16_to_i8(
+    const half* src_f16,
+    int rows,
+    int cols,
+    int8_t* dst_i8,
+    float* dst_scale,
+    cudaStream_t stream
+);
+
+// Allocate per-row symmetric INT8 key_proj [HC_FLAT_DIM, PLE_EMBED_DIM] and value_proj
+// [HIDDEN_SIZE, PLE_EMBED_DIM] plus FP32 row scales in `arena`, and quantize them from
+// ple.key_proj / ple.value_proj. Synchronizes `stream` so callers may free temporary FP16 staging.
+void quantize_ple_proj_i8(
+    PLEWeights& ple,
+    StaticGpuArena& arena,
+    cudaStream_t stream
+);
+
 // Test-only: runs the fused PLE key/value projection kernel for M tokens
 // (exercised by tests/test_ple_decode_parity.cu).
 void test_launch_ple_key_val_proj_decode(
