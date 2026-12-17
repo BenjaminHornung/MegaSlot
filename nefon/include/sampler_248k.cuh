@@ -65,4 +65,15 @@ void launch_argmax_i32_vocab(
     cudaStream_t stream
 );
 
+// Constrained-decoding bitmask: set every logit whose `d_bitmask` bit is clear to
+// -INFINITY in one coalesced pass (`ceil(vocab_size / 32)` uint32 words, i.e.
+// 31 KiB for the 248,320-token vocabulary). `d_bitmask == nullptr` returns
+// immediately, so an unconstrained step costs zero. Runs in ~2-5 us on gfx1100.
+void launch_apply_token_bitmask(
+    float* d_logits,
+    const uint32_t* d_bitmask,
+    int vocab_size,
+    cudaStream_t stream
+);
+
 } // namespace hf
