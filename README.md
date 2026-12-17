@@ -27,7 +27,7 @@ By **catonooka**: [X / Twitter](https://x.com/catonooka) · [GitHub](https://git
 
 | Model Family | Format | Key Features | Weights on Hugging Face |
 | :--- | :---: | :--- | :--- |
-| **Qwen4-35B-A3B** *(primary)* | EXL3 4.0bpw (`~30 GB`) | Hybrid GDN + QSA + 256-expert MoE + PLE, PHOTON-DSA v2, KVarN KV (`k4v2`/`k4v4`), DFly2 / DFlash-2 / Native MTP, PEFT LoRA, Vision/Video, `--max-batch 1..8` | [Base EXL3 4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw) · [PHOTON + DFly2 Adapters (~230 MiB)](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4bpw-HyperFold) |
+| **Qwen4-35B-A3B** *(primary)* | EXL3 4.0bpw (`~30 GB`) | Hybrid GDN + QSA + 256-expert MoE + PLE, PHOTON-DSA v2, KVarN KV (`k4v2`/`k4v4`), DFly2 / DFlash-2 / Native MTP, PEFT LoRA, Vision/Video, `--max-batch 1..8` | [Base EXL3 4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw) · [Swift-Heretic EXL3 4.08bpw](https://huggingface.co/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw) · [PHOTON + DFly2 Adapters (~230 MiB)](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4bpw-HyperFold) |
 | **Qwen3.8-Flash-Next 176B** | GGUF (`IQ3_XXS`–`Q8_0`) | 19 native GGML quant kernels, 3-tier VRAM/RAM/NVMe MoE offload (`--moe-ram-gib`), KVarN KV, PHOTON, Vision `--mmproj`, hybrid GGUF drafters (`--draft-model`), batching | Any standard Qwen3.8-Flash-Next 176B GGUF + `mmproj` |
 | **Inkling-2-Mini** | EXL3 4.0bpw / GGUF | 48-pass Looped MoE, Quest / KVarN KV, PHOTON `C=4`, D-Spark / DFlash-2 tree verify, continuous batching | [Inkling-2-Mini EXL3 4.0bpw](https://huggingface.co/catonooka/Inkling-2-Mini-Unbound-EXL3-4.0bpw-h8-Fuego-Logits) |
 
@@ -40,6 +40,11 @@ By **catonooka**: [X / Twitter](https://x.com/catonooka) · [GitHub](https://git
 ```bash
 hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw \
   --local-dir ./models/qwen4-35b-a3b-exl3
+
+# Alternative community drop-in (~30 GB): concise thinking traces (-32% to -41% thinking chars,
+# 1.48x–1.76x faster end-to-end wall-clock on RX 7900 XTX with --mtp --draft-k 3)
+hf download hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw \
+  --local-dir ./models/swift-qwen4-heretic-exl3
 
 # Optional (~230 MiB): PHOTON v3 (8x prefill) + DFly2 (speculative decode)
 hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4bpw-HyperFold \
