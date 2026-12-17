@@ -9,6 +9,9 @@
 
 #include "http_server.hpp"
 #include "hyperfold_config.hpp"
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#endif
 
 namespace hf {
 

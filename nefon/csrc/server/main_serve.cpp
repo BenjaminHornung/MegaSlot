@@ -17,7 +17,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 using namespace hf;
 
@@ -165,7 +167,9 @@ int main(int argc, char** argv) {
             qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
                                                 std::move(qwen38_session_file), std::move(mmproj_path));
             g_qwen4exp_server = &server;
+#if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
+#endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
@@ -345,7 +349,9 @@ int main(int argc, char** argv) {
                                       opt.prefill_profile == "photon-dsa-fast");
             inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file), ink2_photon);
             g_inkling2_server = &server;
+#if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
+#endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
@@ -361,7 +367,9 @@ int main(int argc, char** argv) {
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg);
         g_server = &server;
+#if !defined(_WIN32)
         std::signal(SIGPIPE, SIG_IGN);
+#endif
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
         server.run();

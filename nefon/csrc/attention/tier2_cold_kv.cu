@@ -1,6 +1,10 @@
 #include "photon_adapter.cuh"
 
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <sys/mman.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -73,6 +77,17 @@ void Tier2ColdKvPool::init(int vram_cap_tokens, size_t max_host_bytes, bool stri
     const size_t total_raw = kv_bytes * 2 + sc_bytes * 2 + idx_bytes;
     host_bytes = align_up(total_raw, 2ULL << 20); // 2 MiB HugePage alignment
 
+#if defined(_WIN32)
+    // Windows has no MAP_HUGETLB: commit the pool with VirtualAlloc and pin it
+    // with the HIP runtime below. Large pages are a Linux-only optimisation.
+    (void)strict_hugepages;
+    void* ptr = hf::win::anon_map(host_bytes);
+    if (!ptr) {
+        throw std::runtime_error("Tier2ColdKvPool failed VirtualAlloc (" +
+                                 std::to_string(host_bytes >> 20) + " MiB)");
+    }
+    used_hugetlb = false;
+#else
     void* ptr = mmap(nullptr, host_bytes, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
     if (ptr != MAP_FAILED) {
@@ -92,6 +107,7 @@ void Tier2ColdKvPool::init(int vram_cap_tokens, size_t max_host_bytes, bool stri
 #endif
         used_hugetlb = false;
     }
+#endif
 
     host_base = ptr;
     owns_mapping = true;
@@ -118,7 +134,11 @@ void Tier2ColdKvPool::init(int vram_cap_tokens, size_t max_host_bytes, bool stri
 void Tier2ColdKvPool::destroy() {
     if (host_base && owns_mapping) {
         cudaHostUnregister(host_base);
+#if defined(_WIN32)
+        hf::win::anon_unmap(host_base);
+#else
         munmap(host_base, host_bytes);
+#endif
     }
     host_base = nullptr;
     owns_mapping = false;

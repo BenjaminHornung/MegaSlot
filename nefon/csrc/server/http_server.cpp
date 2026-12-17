@@ -906,7 +906,9 @@ OpenAiHttpServer::~OpenAiHttpServer() {
 }
 
 void OpenAiHttpServer::run() {
+#if !defined(_WIN32)
     std::signal(SIGPIPE, SIG_IGN);
+#endif
     httplib::Server svr;
     svr_ptr_ = &svr;
     svr.set_read_timeout(600, 0);
