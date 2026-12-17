@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <memory>
@@ -190,6 +191,50 @@ struct ThinkBudget {
         return emit(pending);
     }
 };
+
+// Think-scoped GDN log-decay acceleration (arXiv:2611.40077):
+// while inside  thinking after `grace` tokens, scale the log-decay gate by kappa (shift=ln(kappa)).
+// Default kappa=1.0 (shift=0) = completely off / bit-exact. Prefill is never shifted.
+struct ThinkGdnDecayEnv {
+    float kappa = 1.0f;   // NEFON_THINK_GDN_KAPPA, clamped [1.0, 3.0]
+    float shift = 0.0f;   // ln(kappa), 0 when disabled
+    int grace = 256;      // NEFON_THINK_GDN_GRACE, clamped [0, 16384]
+};
+
+static const ThinkGdnDecayEnv& think_gdn_decay_env() {
+    static const ThinkGdnDecayEnv env = []() {
+        ThinkGdnDecayEnv e;
+        if (const char* s = std::getenv("NEFON_THINK_GDN_KAPPA")) {
+            char* end = nullptr;
+            const float v = std::strtof(s, &end);
+            if (end != s && std::isfinite(v)) e.kappa = std::clamp(v, 1.0f, 3.0f);
+        }
+        if (const char* s = std::getenv("NEFON_THINK_GDN_GRACE")) {
+            char* end = nullptr;
+            const long v = std::strtol(s, &end, 10);
+            if (end != s) e.grace = static_cast<int>(std::clamp(v, 0L, 16384L));
+        }
+        e.grace = std::clamp(e.grace, 0, 16384);
+        e.shift = (e.kappa > 1.0f) ? std::log(e.kappa) : 0.0f;
+        return e;
+    }();
+    return env;
+}
+
+struct ThinkGdnDecayGuard {
+    HyperFoldEngine& engine;
+    explicit ThinkGdnDecayGuard(HyperFoldEngine& e) : engine(e) { engine.set_gdn_log_decay_shift(0.0f); }
+    ~ThinkGdnDecayGuard() { engine.set_gdn_log_decay_shift(0.0f); }
+    ThinkGdnDecayGuard(const ThinkGdnDecayGuard&) = delete;
+    ThinkGdnDecayGuard& operator=(const ThinkGdnDecayGuard&) = delete;
+};
+
+// Recompute the engine shift from the current reasoning state before each decode step.
+static inline void sync_think_gdn_decay(HyperFoldEngine& engine, const ThinkBudget& think) {
+    const auto& env = think_gdn_decay_env();
+    const bool active = env.shift > 0.0f && think.in_think && think.used >= env.grace;
+    engine.set_gdn_log_decay_shift(active ? env.shift : 0.0f);
+}
 
 // Forces `<tool_call>\n<function=...>` right after `</think>` when tool_choice is required/named
 // and thinking is active. While waiting for `</think>`, speculative decoding is paused so `</think>`
@@ -1658,6 +1703,7 @@ void OpenAiHttpServer::run() {
             }
             ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
             BusyGuard bg(busy_);
+            ThinkGdnDecayGuard gdn_decay_guard(engine_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
                 LiveTelemetry::ActiveGuard tguard(telemetry_);
@@ -1698,7 +1744,9 @@ void OpenAiHttpServer::run() {
                     if (req.is_connection_closed()) { finish_reason = "stop"; return false; }
                     ++out_tokens;
                     telemetry_.add_output_tokens(1);
+                    const bool was_in_think = think.in_think;
                     think.observe(tok_id);
+                    if (was_in_think && !think.in_think) engine_.set_gdn_log_decay_shift(0.0f);
                     force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
@@ -1736,6 +1784,7 @@ void OpenAiHttpServer::run() {
                 const bool gaad_lite_on = gaad_lite_enabled();
                 GaaDLiteDrafter gaad_drafter = make_gaad_drafter(tok_, tools, tool_choice, gaad_lite_on);
                 while (cont) {
+                    sync_think_gdn_decay(engine_, think);
                     if (engine_.seq_len() + 1 > max_ctx) {
                         finish_reason = "length";
                         break;
@@ -1785,6 +1834,7 @@ void OpenAiHttpServer::run() {
                         cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
                     }
                     if (cont && think.due()) {
+                        engine_.set_gdn_log_decay_shift(0.0f);
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
                                                  force_tool.consume_for_think_close());
                         spec.notify_phase_transition();
@@ -2103,6 +2153,7 @@ void OpenAiHttpServer::run() {
                 }
                 ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
                 BusyGuard bg(busy_);
+                ThinkGdnDecayGuard gdn_decay_guard(engine_);
                 // A chunked provider that returns false makes httplib treat the response as
                 // cancelled and drop the keep-alive connection after the last byte. Only a
                 // cancelled or failed stream does that; a completed one returns true.
@@ -2216,7 +2267,9 @@ void OpenAiHttpServer::run() {
                         }
                         ++out_tokens;
                         telemetry_.add_output_tokens(1);
+                        const bool was_in_think = think.in_think;
                         think.observe(tok_id);
+                        if (was_in_think && !think.in_think) engine_.set_gdn_log_decay_shift(0.0f);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) {
                             finish_reason = "stop";
@@ -2267,6 +2320,7 @@ void OpenAiHttpServer::run() {
                     spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                               static_cast<int>(pids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                     while (cont && sink.is_writable()) {
+                        sync_think_gdn_decay(engine_, think);
                         if (engine_.seq_len() + 1 > max_ctx) {
                             finish_reason = "length";
                             break;
@@ -2320,6 +2374,7 @@ void OpenAiHttpServer::run() {
                             flush_sse();
                         }
                         if (cont && think.due()) {
+                            engine_.set_gdn_log_decay_shift(0.0f);
                             cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
                                                      force_tool.consume_for_think_close());
                             spec.notify_phase_transition();
@@ -2588,6 +2643,7 @@ void OpenAiHttpServer::run() {
         if (!stream) {
             ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
             BusyGuard bg(busy_);
+            ThinkGdnDecayGuard gdn_decay_guard(engine_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
                 LiveTelemetry::ActiveGuard tguard(telemetry_);
@@ -2629,7 +2685,9 @@ void OpenAiHttpServer::run() {
                     if (req.is_connection_closed()) { stop_reason = "end_turn"; return false; }
                     ++out_tokens;
                     telemetry_.add_output_tokens(1);
+                    const bool was_in_think = think.in_think;
                     think.observe(tok_id);
+                    if (was_in_think && !think.in_think) engine_.set_gdn_log_decay_shift(0.0f);
                     force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
                         stop_reason = "end_turn";
@@ -2664,6 +2722,7 @@ void OpenAiHttpServer::run() {
                 const bool gaad_lite_on = gaad_lite_enabled();
                 GaaDLiteDrafter gaad_drafter = make_gaad_drafter(tok_, tools, tool_choice, gaad_lite_on);
                 while (cont) {
+                    sync_think_gdn_decay(engine_, think);
                     if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                     auto ts0 = std::chrono::steady_clock::now();
                     const int spec_room = engine_.speculative_room(max_ctx, pending);
@@ -2706,6 +2765,7 @@ void OpenAiHttpServer::run() {
                         cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
                     }
                     if (cont && think.due()) {
+                        engine_.set_gdn_log_decay_shift(0.0f);
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
                                                  force_tool.consume_for_think_close());
                         spec.notify_phase_transition();
@@ -2812,6 +2872,7 @@ void OpenAiHttpServer::run() {
             [=, this](size_t, httplib::DataSink& sink) {
                 ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
                 BusyGuard bg(busy_);
+                ThinkGdnDecayGuard gdn_decay_guard(engine_);
                 // A chunked provider that returns false makes httplib treat the response as
                 // cancelled and drop the keep-alive connection after the last byte. Only a
                 // cancelled or failed stream does that; a completed one returns true.
@@ -2997,7 +3058,9 @@ void OpenAiHttpServer::run() {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
                         ++out_tokens;
                         telemetry_.add_output_tokens(1);
+                        const bool was_in_think = think.in_think;
                         think.observe(tok_id);
+                        if (was_in_think && !think.in_think) engine_.set_gdn_log_decay_shift(0.0f);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
@@ -3039,6 +3102,7 @@ void OpenAiHttpServer::run() {
                     spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                               static_cast<int>(pids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                     while (cont && sink.is_writable()) {
+                        sync_think_gdn_decay(engine_, think);
                         if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                         auto ts0 = std::chrono::steady_clock::now();
                         const int spec_room = engine_.speculative_room(max_ctx, pending);
@@ -3085,6 +3149,7 @@ void OpenAiHttpServer::run() {
                             flush_ev();
                         }
                         if (cont && think.due()) {
+                            engine_.set_gdn_log_decay_shift(0.0f);
                             cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
                                                      force_tool.consume_for_think_close());
                             spec.notify_phase_transition();

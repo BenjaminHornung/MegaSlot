@@ -171,7 +171,7 @@ if(BUILD_TESTING)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
-            tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu tests/test_df2_fused_kv.cu tests/test_pure_lru.cu tests/test_hip_nt_parity.cu tests/test_mtp_window_ring.cu tests/test_mtp_fast_draft.cu tests/test_ple_int8_parity.cu tests/test_hip_splitk_fusion.cu tests/test_s2_moe_redirect.cu
+            tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu tests/test_df2_fused_kv.cu tests/test_pure_lru.cu tests/test_hip_nt_parity.cu tests/test_mtp_window_ring.cu tests/test_mtp_fast_draft.cu tests/test_ple_int8_parity.cu tests/test_hip_splitk_fusion.cu tests/test_s2_moe_redirect.cu tests/test_think_gdn_decay.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -241,6 +241,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_hip_fused_parity PRIVATE nefon_core)
     add_test(NAME hip_fused_parity COMMAND test_hip_fused_parity)
     set_tests_properties(hip_fused_parity PROPERTIES LABELS "gpu")
+
+    # Think-scoped GDN log-decay control (nullptr/0 bit-exact, CPU FP32 reference, prefill ignore).
+    add_executable(test_think_gdn_decay tests/test_think_gdn_decay.cu)
+    target_link_libraries(test_think_gdn_decay PRIVATE nefon_core)
+    add_test(NAME think_gdn_decay COMMAND test_think_gdn_decay)
+    set_tests_properties(think_gdn_decay PROPERTIES LABELS "gpu")
 
     # Windowed-MTP sliding sink+ring parity / wrap / rollback (synthetic weights, GPU).
     add_executable(test_mtp_window_ring tests/test_mtp_window_ring.cu)
