@@ -35,6 +35,14 @@ void launch_qsa_write_kv_from_x(
     cudaStream_t stream
 );
 
+// Cached environment toggle (default on; =0 restores the exact baseline).
+bool mtp_idx_reuse_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_MTP_IDX_REUSE");
+        return s ? (std::atoi(s) != 0) : true;
+    }();
+    return enabled;
+}
 namespace {
 
 __global__ __launch_bounds__(256)
@@ -5941,7 +5949,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         HF_CUDA_CHECK(cudaMemcpyAsync(mtp_kv_.idx_raw_saved, mtp_kv_.idx_raw,
                                       4 * 128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
     }
-
+    const bool mtp_idx_reuse = mtp_idx_reuse_enabled();
     const bool fast_draft = mtp_fast_draft_enabled() && d_embed_mapped_ != nullptr &&
                             d_mtp_draft_toks_ != nullptr &&
                             (mtp_kv_.ring_enabled() || mtp_base_pos + draft_k <= mtp_kv_.max_tokens);
@@ -5952,10 +5960,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         HF_CUDA_CHECK(cudaMemcpyAsync(d_mtp_draft_toks_, &h_first, sizeof(int32_t),
                                       cudaMemcpyHostToDevice, stream_compute_));
         for (int k = 0; k < draft_k; ++k) {
+            const int idx_reuse_mode = mtp_idx_reuse ? (k == 0 ? 1 : 2) : 0;
             launch_mtp_greedy_draft_step(
                 cur_streams, d_embed_mapped_, d_mtp_draft_toks_, k, mtp_base_pos + k,
                 weights_, mtp_kv_, next_streams, d_mtp_logits_,
-                d_work_scratch_, cublas_, stream_compute_);
+                d_work_scratch_, cublas_, stream_compute_, idx_reuse_mode);
             cur_streams = next_streams;
             std::swap(next_streams, alt_streams);
         }
@@ -5968,10 +5977,12 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     } else {
         int64_t cur_tok = pending_token;
         for (int k = 0; k < draft_k; ++k) {
+            const int idx_reuse_mode = mtp_idx_reuse ? (k == 0 ? 1 : 2) : 0;
             launch_mtp_single_step(
                 cur_streams, cur_tok, mtp_base_pos + k,
                 weights_, host_dma_, mtp_kv_,
-                next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
+                next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
+                idx_reuse_mode);
             launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
                                       d_work_scratch_, d_argmax_out_, stream_compute_);
             int64_t d_tok = 0;

@@ -265,6 +265,12 @@ if(BUILD_TESTING)
     add_test(NAME hip_splitk_fusion COMMAND test_hip_splitk_fusion)
     set_tests_properties(hip_splitk_fusion PROPERTIES LABELS "gpu")
 
+    # MTP Step-0 QSA indexer reuse parity (synthetic weights, GPU).
+    add_executable(test_mtp_idx_reuse tests/test_mtp_idx_reuse.cu)
+    target_link_libraries(test_mtp_idx_reuse PRIVATE nefon_core)
+    add_test(NAME mtp_idx_reuse COMMAND test_mtp_idx_reuse)
+    set_tests_properties(mtp_idx_reuse PROPERTIES LABELS "gpu")
+
     # PLE fused key/value projection decode parity for M = 1, 2, 4, 6, 7, 8 (CPU FP32 reference).
     add_executable(test_ple_decode_parity tests/test_ple_decode_parity.cu)
     target_link_libraries(test_ple_decode_parity PRIVATE nefon_core)
@@ -344,6 +350,7 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hip_qsa_parity.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_qsa_int8_indexer.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_mtp_idx_reuse.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)

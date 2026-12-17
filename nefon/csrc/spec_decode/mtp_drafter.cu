@@ -249,6 +249,12 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     mtp_kv.idx_raw_saved  = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw_sav");
     mtp_kv.idx_raw_replay = arena.alloc_typed<half>(DualSlotRecurrentState::MAX_VERIFY_TOK * 128, "mtp_kv_raw_rep");
 
+    // MTP Step-0 QSA indexer selection reuse (NEFON_MTP_IDX_REUSE).
+    mtp_kv.idx_reuse_top_blks = arena.alloc_typed<int32_t>(ModelConfig::QSA_IDX_TOPK_BLOCKS, "mtp_kv_idx_reuse_top");
+    mtp_kv.idx_reuse_cnt      = arena.alloc_typed<int32_t>(1, "mtp_kv_idx_reuse_cnt");
+    HF_CUDA_CHECK(cudaMemset(mtp_kv.idx_reuse_cnt, 0, sizeof(int32_t)));
+    mtp_kv.idx_reuse_base_pos = -1;
+    mtp_kv.idx_reuse_num_blks = 0;
     // Windowed-MTP sliding sink+ring inside the same persistent allocation.
     // NEFON_MTP_RING=0 restores the strict linear baseline with no wrapping.
     bool ring_on = true;
@@ -307,7 +313,8 @@ static void launch_mtp_step_core(
     int32_t* d_out_tok_i32,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int idx_reuse_mode
 ) {
     if (!weights.mtp.loaded || mtp_pos < 0) return;
     if (!mtp_kv.ring_enabled() && mtp_pos >= mtp_kv.max_tokens) return;
@@ -357,7 +364,10 @@ static void launch_mtp_step_core(
     launch_gated_residual_mix(
         d_out_streams, l0.attn_hc, nullptr, nullptr, d_mixed, d_post_a, work, cublas, 1, stream);
     launch_qsa_forward(
-        d_mixed, l0.qsa, /*qsa_ord=*/0, mtp_kv, mtp_pos, d_sub_y, work, 1, stream);
+        d_mixed, l0.qsa, /*qsa_ord=*/0, mtp_kv, mtp_pos, d_sub_y, work, 1, stream,
+        /*d_past_len=*/nullptr, /*force_sparse_graph=*/false, /*cublas=*/nullptr, /*speculative_verify=*/false,
+        /*photon=*/nullptr, /*tier2=*/nullptr, /*d_branch_b_idx=*/nullptr, /*batch_desc=*/nullptr,
+        /*kv_base_offset=*/0, /*idx_raw_override=*/nullptr, /*hoist_wht_override=*/-1, idx_reuse_mode);
     launch_gated_residual_mix(
         d_out_streams, l0.mlp_hc, d_sub_y, d_post_a, d_mixed, d_post_b, work, cublas, 1, stream);
     launch_moe_forward(d_mixed, l0.moe, d_sub_y, work, 1, stream);
@@ -388,7 +398,8 @@ void launch_mtp_single_step(
     float* d_out_logits,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int idx_reuse_mode
 ) {
     if (!weights.mtp.loaded || mtp_pos < 0) return;
     if (!mtp_kv.ring_enabled() && mtp_pos >= mtp_kv.max_tokens) return;
@@ -397,7 +408,8 @@ void launch_mtp_single_step(
     const __nv_bfloat16* h_emb =
         emb_table ? (emb_table + static_cast<size_t>(tid_clamped) * ModelConfig::HIDDEN_SIZE) : nullptr;
     launch_mtp_step_core(d_in_streams, h_emb, nullptr, nullptr, mtp_pos, weights, mtp_kv,
-                         d_out_streams, d_out_logits, nullptr, scratch, cublas, stream);
+                         d_out_streams, d_out_logits, nullptr, scratch, cublas, stream,
+                         idx_reuse_mode);
 }
 
 // Zero-sync greedy MTP draft step (NEFON_MTP_FAST_DRAFT): reads token id from
@@ -415,14 +427,16 @@ void launch_mtp_greedy_draft_step(
     float* d_out_logits,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int idx_reuse_mode
 ) {
     if (!weights.mtp.loaded || mtp_pos < 0) return;
     if (!mtp_kv.ring_enabled() && mtp_pos >= mtp_kv.max_tokens) return;
     if (d_emb_table_dev == nullptr || d_token_ids == nullptr || step < 0) return;
     launch_mtp_step_core(d_in_streams, nullptr, d_emb_table_dev, d_token_ids + step, mtp_pos,
                          weights, mtp_kv, d_out_streams, d_out_logits,
-                         d_token_ids + step + 1, scratch, cublas, stream);
+                         d_token_ids + step + 1, scratch, cublas, stream,
+                         idx_reuse_mode);
 }
 
 // Prefill / refresh MTP QSA KV cache for M positions [mtp_pos .. mtp_pos + M - 1]
