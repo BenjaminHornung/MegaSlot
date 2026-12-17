@@ -700,19 +700,22 @@ void exl3_prefill_gemm_hip_db_kernel(
 template <int K_BITS, bool APPLY_WHT_SVH>
 __global__ __launch_bounds__(256)
 void exl3_dequant_wht_svh_f16_kernel(
-    const uint16_t* __restrict__ trellis, // [K/16, N/16, 16 * K_BITS]
-    const half* __restrict__ svh,         // [N]
-    half* __restrict__ w_eff,             // [N, K] row-major FP16
-    int K, int N
+    const uint16_t* __restrict__ trellis, // [K/16, total_N/16, 16 * K_BITS]
+    const half* __restrict__ svh,         // [total_N]
+    half* __restrict__ w_eff,             // [N, K] row-major FP16 (chunk starting at n_offset)
+    int K, int N,
+    int n_offset = 0, int total_N = 0
 ) {
     constexpr int BN = 128;
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8;
     constexpr int TILE_U32 = 8 * K_BITS;
 
-    const int bn = blockIdx.x * BN;
+    const int bn_loc = blockIdx.x * BN;
     const int bk = blockIdx.y * BK;
-    if (bn >= N || bk >= K) return;
+    if (bn_loc >= N || bk >= K) return;
+    const int bn = n_offset + bn_loc;
+    const int full_N = (total_N > 0) ? total_N : N;
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -723,7 +726,7 @@ void exl3_dequant_wht_svh_f16_kernel(
     __shared__ half s_B[BN][STRIDE_K];
 
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
-    const int n_tiles_total = N >> 4;
+    const int n_tiles_total = full_N >> 4;
     const int nt_base = bn >> 4;
     const Dq6LaneMeta m6(lane_id);
 
@@ -820,15 +823,44 @@ void exl3_dequant_wht_svh_f16_kernel(
     }
     __syncthreads();
 
-    // Coalesced uint4 store to w_eff[bn..bn+127, bk..bk+63]
+    // Coalesced uint4 store to w_eff[bn_loc..bn_loc+127, bk..bk+63]
     const int c_w = (tid & 7) << 3;
     const int r_base = tid >> 3;
     #pragma unroll
     for (int rr = 0; rr < 4; ++rr) {
         const int r = r_base + rr * 32;
-        *reinterpret_cast<uint4*>(w_eff + static_cast<size_t>(bn + r) * K + bk + c_w) =
+        *reinterpret_cast<uint4*>(w_eff + static_cast<size_t>(bn_loc + r) * K + bk + c_w) =
             *reinterpret_cast<const uint4*>(&s_B[r][c_w]);
     }
+}
+
+void launch_exl3_dequant_wht_svh_chunk_f16(
+    const Exl3Linear& w,
+    int n_offset,
+    int chunk_n,
+    half* d_w_eff,
+    cudaStream_t stream
+) {
+    if (chunk_n <= 0) return;
+    if (w.trellis == nullptr || w.svh == nullptr || d_w_eff == nullptr) {
+        throw std::runtime_error("launch_exl3_dequant_wht_svh_chunk_f16: null pointer");
+    }
+    if ((w.in_features & 127) != 0 || (w.out_features & 127) != 0 ||
+        (n_offset & 127) != 0 || (chunk_n & 127) != 0 ||
+        n_offset < 0 || n_offset + chunk_n > w.out_features) {
+        throw std::runtime_error("launch_exl3_dequant_wht_svh_chunk_f16: invalid chunk dimensions");
+    }
+    dim3 dq_grid(chunk_n >> 7, w.in_features >> 6);
+    if (w.bits == 4) {
+        exl3_dequant_wht_svh_f16_kernel<4, true><<<dq_grid, 256, 0, stream>>>(
+            w.trellis, w.svh, d_w_eff, w.in_features, chunk_n, n_offset, w.out_features);
+    } else if (w.bits == 6) {
+        exl3_dequant_wht_svh_f16_kernel<6, true><<<dq_grid, 256, 0, stream>>>(
+            w.trellis, w.svh, d_w_eff, w.in_features, chunk_n, n_offset, w.out_features);
+    } else {
+        throw std::runtime_error("launch_exl3_dequant_wht_svh_chunk_f16: unsupported EXL3 bit-width");
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 // Bit-exact FP32 WHT-128 + svh epilogue over cuBLAS FP32 output Y_rot[M, N].
