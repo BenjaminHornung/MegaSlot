@@ -61,6 +61,7 @@ set(NEFON_GPU_SOURCES
     csrc/runtime/qwen4_dflash2.cu
     csrc/exl3_sm86/moe_trellis_verify.cu
     csrc/exl3_sm86/gemm_trellis_prefill.cu
+    csrc/exl3_sm86/lm_head_screen.cu
     csrc/exl3_sm86/fused_hc_rmsnorm_wht128.cu
     csrc/attention/ple_engram.cu
     csrc/attention/gated_deltanet_verify.cu
@@ -166,7 +167,7 @@ if(BUILD_TESTING)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
-            tests/test_ple_decode_parity.cu
+            tests/test_ple_decode_parity.cu tests/test_lm_head_screen.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -238,6 +239,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_ple_decode_parity PRIVATE nefon_core)
     add_test(NAME ple_decode_parity COMMAND test_ple_decode_parity)
     set_tests_properties(ple_decode_parity PROPERTIES LABELS "gpu")
+
+    # Two-stage 2-bit Lloyd-Max LM-head screen parity (M=1 and M=4, top-1/top-16).
+    add_executable(test_lm_head_screen tests/test_lm_head_screen.cu)
+    target_link_libraries(test_lm_head_screen PRIVATE nefon_core)
+    add_test(NAME lm_head_screen COMMAND test_lm_head_screen)
+    set_tests_properties(lm_head_screen PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)

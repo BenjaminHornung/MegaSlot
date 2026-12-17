@@ -6,6 +6,7 @@
 #include <string>
 
 #include "hyperfold_config.hpp"
+#include "lm_head_screen.cuh"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "safetensors_loader.hpp"
@@ -134,6 +135,7 @@ struct Qwen4ModelWeights {
     LayerWeights layers[ModelConfig::NUM_LAYERS];
     GatedResidualWeights final_mixer;
     Exl3Linear lm_head; // 2048 -> 248320 (6 bpw)
+    LmHeadScreen lm_head_screen; // opt-in 2-bit Lloyd-Max head screen (NEFON_LM_HEAD_SCREEN=1)
     MTPWeights mtp;
     size_t total_gpu_weight_bytes = 0;
     size_t total_lora_bytes = 0;

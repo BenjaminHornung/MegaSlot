@@ -833,7 +833,8 @@ struct OpenAiHttpServer::BatchScheduler {
                             a.pending_tok = r.emitted_tokens[r.num_emitted - 1];
                             a.spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
-                            owner.engine_.forward_tokens(&a.pending_tok, 1, true);
+                            owner.engine_.forward_tokens(&a.pending_tok, 1, true, nullptr, nullptr,
+                                                         a.job->sp.temperature <= 1e-5f);
                             a.pending_tok = owner.engine_.sample_token_gpu(a.job->sp, a.step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = owner.engine_.consume_step_overhead();
@@ -1576,7 +1577,7 @@ void OpenAiHttpServer::run() {
                         pending = r.emitted_tokens[r.num_emitted - 1];
                         spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
-                        engine_.forward_tokens(&pending, 1, true);
+                        engine_.forward_tokens(&pending, 1, true, nullptr, nullptr, sp.temperature <= 1e-5f);
                         pending = engine_.sample_token_gpu(sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
@@ -2081,7 +2082,7 @@ void OpenAiHttpServer::run() {
                             pending = r.emitted_tokens[r.num_emitted - 1];
                             spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
-                            engine_.forward_tokens(&pending, 1, true);
+                            engine_.forward_tokens(&pending, 1, true, nullptr, nullptr, sp.temperature <= 1e-5f);
                             pending = engine_.sample_token_gpu(sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
@@ -2435,7 +2436,7 @@ void OpenAiHttpServer::run() {
                         pending = r.emitted_tokens[r.num_emitted - 1];
                         spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
-                        engine_.forward_tokens(&pending, 1, true);
+                        engine_.forward_tokens(&pending, 1, true, nullptr, nullptr, sp.temperature <= 1e-5f);
                         pending = engine_.sample_token_gpu(sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
@@ -2788,7 +2789,7 @@ void OpenAiHttpServer::run() {
                             pending = r.emitted_tokens[r.num_emitted - 1];
                             spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
-                            engine_.forward_tokens(&pending, 1, true);
+                            engine_.forward_tokens(&pending, 1, true, nullptr, nullptr, sp.temperature <= 1e-5f);
                             pending = engine_.sample_token_gpu(sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();

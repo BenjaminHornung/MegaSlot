@@ -703,14 +703,15 @@ void exl3_dequant_wht_svh_f16_kernel(
     const uint16_t* __restrict__ trellis, // [K/16, N/16, 16 * K_BITS]
     const half* __restrict__ svh,         // [N]
     half* __restrict__ w_eff,             // [N, K] row-major FP16
-    int K, int N
+    int K, int N, int n_offset
 ) {
     constexpr int BN = 128;
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8;
     constexpr int TILE_U32 = 8 * K_BITS;
 
-    const int bn = blockIdx.x * BN;
+    const int bn_local = blockIdx.x * BN;
+    const int bn = n_offset + bn_local;
     const int bk = blockIdx.y * BK;
     if (bn >= N || bk >= K) return;
 
@@ -826,9 +827,28 @@ void exl3_dequant_wht_svh_f16_kernel(
     #pragma unroll
     for (int rr = 0; rr < 4; ++rr) {
         const int r = r_base + rr * 32;
-        *reinterpret_cast<uint4*>(w_eff + static_cast<size_t>(bn + r) * K + bk + c_w) =
+        *reinterpret_cast<uint4*>(w_eff + static_cast<size_t>(bn_local + r) * K + bk + c_w) =
             *reinterpret_cast<const uint4*>(&s_B[r][c_w]);
     }
+}
+
+// Chunked variant used by the opt-in 2-bit LM-head screen builder: dequantizes
+// `n_chunks * 128` global output rows starting at `n_offset` into a compact local
+// [n_chunks * 128, K] FP16 buffer, reusing the exact WHT-128 + svh dequant helper.
+void launch_exl3_dequant_wht_svh_f16_chunk(
+    const Exl3Linear& w, half* dst_chunk, int n_offset, int n_chunks, cudaStream_t stream) {
+    if (n_chunks <= 0 || w.in_features <= 0) return;
+    dim3 grid(static_cast<unsigned>(n_chunks), static_cast<unsigned>(w.in_features >> 6));
+    if (w.bits == 4) {
+        exl3_dequant_wht_svh_f16_kernel<4, true><<<grid, 256, 0, stream>>>(
+            w.trellis, w.svh, dst_chunk, w.in_features, w.out_features, n_offset);
+    } else if (w.bits == 6) {
+        exl3_dequant_wht_svh_f16_kernel<6, true><<<grid, 256, 0, stream>>>(
+            w.trellis, w.svh, dst_chunk, w.in_features, w.out_features, n_offset);
+    } else {
+        throw std::runtime_error("launch_exl3_dequant_wht_svh_f16_chunk: unsupported EXL3 bits");
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 // Bit-exact FP32 WHT-128 + svh epilogue over cuBLAS FP32 output Y_rot[M, N].
@@ -934,10 +954,10 @@ void launch_exl3_linear_prefill(
                 : sb.alloc_typed<float>(static_cast<size_t>(M) * w.out_features);
             if (w.bits == 4) {
                 exl3_dequant_wht_svh_f16_kernel<4, false><<<dq_grid, 256, 0, stream>>>(
-                    w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+                    w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0);
             } else {
                 exl3_dequant_wht_svh_f16_kernel<6, false><<<dq_grid, 256, 0, stream>>>(
-                    w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+                    w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0);
             }
             cublasSetStream(g_exl3_prefill_cublas, stream);
             const float alpha = 1.0f, beta = 0.0f;
@@ -965,10 +985,10 @@ void launch_exl3_linear_prefill(
         half* y_tmp = (ytmp_bytes > 0) ? sb.alloc_typed<half>(static_cast<size_t>(M) * w.out_features) : nullptr;
         if (w.bits == 4) {
             exl3_dequant_wht_svh_f16_kernel<4, true><<<dq_grid, 256, 0, stream>>>(
-                w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+                w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0);
         } else {
             exl3_dequant_wht_svh_f16_kernel<6, true><<<dq_grid, 256, 0, stream>>>(
-                w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+                w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0);
         }
 
         cublasSetStream(g_exl3_prefill_cublas, stream);
