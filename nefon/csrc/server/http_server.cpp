@@ -808,9 +808,7 @@ struct OpenAiHttpServer::BatchScheduler {
                     }
                     try {
                         auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = (owner.engine_.has_dflash2() || owner.engine_.has_dfly2())
-                            ? (slot_cap - owner.engine_.seq_len() - 1)
-                            : std::min(slot_cap - owner.engine_.seq_len() - 1, owner.engine_.mtp_remaining_slots() - 1);
+                        const int spec_room = owner.engine_.speculative_room(slot_cap, a.pending_tok);
                         const bool can_spec = (a.spec.use_spec || owner.engine_.has_ngram_lookup_match(a.pending_tok)) && (spec_room >= 1);
                         bool finished = false;
                         if (can_spec) {
@@ -1561,9 +1559,7 @@ void OpenAiHttpServer::run() {
                         break;
                     }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
-                        ? (max_ctx - engine_.seq_len() - 1)
-                        : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                    const int spec_room = engine_.speculative_room(max_ctx, pending);
                     const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
@@ -2065,9 +2061,7 @@ void OpenAiHttpServer::run() {
                             break;
                         }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
-                            ? (max_ctx - engine_.seq_len() - 1)
-                            : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                        const int spec_room = engine_.speculative_room(max_ctx, pending);
                         const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
@@ -2422,9 +2416,7 @@ void OpenAiHttpServer::run() {
                 while (cont) {
                     if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
-                        ? (max_ctx - engine_.seq_len() - 1)
-                        : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                    const int spec_room = engine_.speculative_room(max_ctx, pending);
                     const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
@@ -2774,9 +2766,7 @@ void OpenAiHttpServer::run() {
                     while (cont && sink.is_writable()) {
                         if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
-                            ? (max_ctx - engine_.seq_len() - 1)
-                            : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                        const int spec_room = engine_.speculative_room(max_ctx, pending);
                         const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);

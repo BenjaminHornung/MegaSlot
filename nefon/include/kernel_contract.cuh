@@ -98,7 +98,17 @@ struct QsaPagedKvCache {
     float* kvarn_rot_scratch = nullptr; // [16 * 2][128][256] FP32 shared quantizer scratch
 
     void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF);
-    void reset() { seq_len = 0; }
+    void reset() { seq_len = 0; ring_wrapped_flag = 0; }
+
+    // Optional windowed sliding sink+ring mode (MTP drafter KV cache only; default off).
+    // Logical position -> physical slot mapping is identity while logical_pos < max_tokens,
+    // then wraps inside [ring_sink .. max_tokens). Non-MTP caches keep ring_sink = -1.
+    int ring_sink = -1;            // >= 0 => ring enabled; number of permanent sink tokens
+    int ring_len = 0;              // max_tokens - ring_sink (or max_tokens for no-sink fallback)
+    int ring_wrapped_flag = 0;     // sticky host flag: a write reached logical pos >= max_tokens
+    int32_t* slot_logical_pos = nullptr; // [max_tokens] logical pos per physical slot, -1 = empty
+    bool ring_enabled() const { return ring_sink >= 0 && ring_len > 0 && slot_logical_pos != nullptr; }
+    void reset_ring(cudaStream_t stream = nullptr);
 };
 
 // ============================================================================

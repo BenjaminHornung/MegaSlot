@@ -235,7 +235,18 @@ public:
         return 0;
     }
     int  mtp_remaining_slots() const {
-        return weights_.mtp.loaded ? std::max(0, mtp_kv_.max_tokens - mtp_kv_.seq_len) : 0;
+        if (!weights_.mtp.loaded) return 0;
+        if (mtp_kv_.ring_enabled()) {
+            // Windowed-MTP ring: logical positions wrap in place; only main context capacity bounds drafting.
+            return std::max(0, total_context_capacity() - kv_.seq_len);
+        }
+        return std::max(0, mtp_kv_.max_tokens - mtp_kv_.seq_len);
+    }
+    // Speculation room separating non-MTP drafters/n-gram from MTP slot gating.
+    int  speculative_room(int context_cap, int64_t pending_token) const {
+        const int ctx_room = context_cap - kv_.seq_len - 1;
+        const bool non_mtp = has_dflash2() || has_dfly2() || has_ngram_lookup_match(pending_token);
+        return non_mtp ? ctx_room : std::min(ctx_room, mtp_remaining_slots() - 1);
     }
     SpeculativeAcceptResult decode_step_speculative(
         int64_t pending_token,
@@ -250,7 +261,7 @@ public:
         const int max_lk = std::min({4, std::max(draft_k, 2),
                                      std::max(0, total_context_capacity() - kv_.seq_len - 1)});
         const int lk = (max_lk >= 2 && cfg_.ngram_draft) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
-        if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_remaining_slots() - 1)) {
+        if (lk >= 2) {
             return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter);
         }
         if (dfly2_.loaded) {
