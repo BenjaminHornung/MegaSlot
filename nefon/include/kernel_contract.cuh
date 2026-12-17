@@ -179,7 +179,31 @@ void launch_moe_prefill(
     float* out_f32,
     void* scratch,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cublasHandle_t cublas = nullptr
+);
+
+// PEFT Shared-Expert LoRA delta additions (portable CUDA/HIP kernels for M <= MAX_VERIFY_TOK or cublas==nullptr;
+// optional cuBLAS/hipBLAS GEMM for eager prefill M > MAX_VERIFY_TOK).
+void launch_shared_lora_gate_up_add(
+    const half* x_f16,
+    const SharedExpLoraWeights& lora,
+    float* gate_f32,
+    float* up_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas = nullptr,
+    cudaStream_t stream = nullptr
+);
+
+void launch_shared_lora_down_add(
+    const half* h_act_f16,
+    const SharedExpLoraWeights& lora,
+    float* out_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas = nullptr,
+    cudaStream_t stream = nullptr
 );
 
 // Input is ALREADY suh * x -> WHT-128 rotated: decode path for M <= 8, prefill path for M > 8.
@@ -226,7 +250,8 @@ void launch_moe_decode_verify(
     cudaStream_t stream_aux = nullptr,
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
-    int fuse_override = -1
+    int fuse_override = -1,
+    cublasHandle_t cublas = nullptr
 );
 
 // General MoE forward (handles any M >= 1; chunks M > 8 into verified micro-batches until M2 Regime B)
@@ -240,7 +265,8 @@ void launch_moe_forward(
     cudaStream_t stream_aux = nullptr,
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
-    int fuse_override = -1
+    int fuse_override = -1,
+    cublasHandle_t cublas = nullptr
 );
 
 // Test-only: runs M=1 Router GEMV + Top-8 epilogue (fuse_override: -1=env, 0=baseline, 1=fused).
