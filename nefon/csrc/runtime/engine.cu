@@ -1278,7 +1278,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
     weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_);
 
-    // 3a. Optional PEFT QSA LoRA adapter (~14 MiB FP16, fused QKV + pre-rotated o_proj)
+    // 3a. Optional PEFT LoRA adapter (QSA + Shared-Expert FP16)
     if (!cfg_.lora_dir.empty()) {
         weights_.load_peft_lora(cfg_.lora_dir, cfg_.lora_scale, arena_, stream_compute_);
     }
@@ -1764,7 +1764,7 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, B, stream_compute_);
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, B, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_);
+                           stream_aux_, ev_fork_, ev_join_, -1, -1, -1, -1, nullptr, cublas_);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -1843,7 +1843,7 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_, l);
+                           stream_aux_, ev_fork_, ev_join_, l, -1, -1, -1, nullptr, cublas_);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -1932,7 +1932,7 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
             d_mixed_, cur_post, d_work_scratch_, cublas_, 1, stream_compute_);
 
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, 1, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_);
+                           stream_aux_, ev_fork_, ev_join_, -1, -1, -1, -1, nullptr, cublas_);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -2737,7 +2737,8 @@ const float* HyperFoldEngine::forward_tokens(
             prof_end(t_hc_ms);
 
             prof_begin();
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_);
+            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
+                               nullptr, nullptr, nullptr, -1, -1, -1, -1, nullptr, cublas_);
             prof_end(t_moe_ms);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
@@ -2975,7 +2976,8 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
             launch_gated_residual_mix(
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_);
+            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
+                               nullptr, nullptr, nullptr, -1, -1, -1, -1, nullptr, cublas_);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
@@ -3153,7 +3155,8 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
         launch_gated_residual_mix(
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_);
+        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
+                           nullptr, nullptr, nullptr, -1, -1, -1, -1, nullptr, cublas_);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -4070,7 +4073,8 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
                 launch_gated_residual_mix(
                     d_streams_, lw.mlp_hc, pend_y, pend_post,
                     d_mixed_, cur_post, d_work_scratch_, cublas_, M_batch, stream_compute_);
-                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_batch, stream_compute_);
+                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_batch, stream_compute_,
+                                   nullptr, nullptr, nullptr, -1, -1, -1, -1, nullptr, cublas_);
                 pend_y = d_sublayer_y_;
                 pend_post = cur_post;
                 std::swap(cur_post, alt_post);
@@ -4568,7 +4572,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 launch_gated_residual_mix(
                     d_streams_, lw.mlp_hc, pend_y, pend_post,
                     d_mixed_, cur_post, scratch_l02, cublas_, sub, stream_compute_);
-                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l02, sub, stream_compute_);
+                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l02, sub, stream_compute_,
+                                   nullptr, nullptr, nullptr, -1, -1, -1, -1, nullptr, cublas_);
                 pend_y = d_sublayer_y_;
                 pend_post = cur_post;
                 std::swap(cur_post, alt_post);
@@ -4707,7 +4712,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             launch_gated_residual_mix(
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, scratch_l339, cublas_, M_c2, stream_compute_);
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l339, M_c2, stream_compute_);
+            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l339, M_c2, stream_compute_,
+                               nullptr, nullptr, nullptr, -1, -1, -1, -1, nullptr, cublas_);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
@@ -5557,7 +5563,8 @@ void HyperFoldEngine::run_photon_trace_pair(
             launch_gated_residual_mix(
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_);
+            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_,
+                               nullptr, nullptr, nullptr, -1, -1, -1, -1, nullptr, cublas_);
             pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
 
             if (l == 2) {
@@ -5634,7 +5641,8 @@ void HyperFoldEngine::run_photon_trace_pair(
         launch_gated_residual_mix(
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M_c, stream_compute_);
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_c, stream_compute_);
+        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_c, stream_compute_,
+                           nullptr, nullptr, nullptr, -1, -1, -1, -1, nullptr, cublas_);
         pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
     }
     if (h_out_coarse_gdn_s_f16) {
@@ -5816,7 +5824,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
         pb();
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_, l);
+                           stream_aux_, ev_fork_, ev_join_, l, -1, -1, -1, nullptr, cublas_);
         pe(t_moe);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
