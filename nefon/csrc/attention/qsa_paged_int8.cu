@@ -7218,6 +7218,171 @@ void launch_qsa_forward(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+template <typename DotT>
+__global__ __launch_bounds__(256)
+void qsa_probe_reduce_tiles_kernel(
+    const DotT* __restrict__ raw_dots, // [P, 4, blk_cnt] col-major from cublasGemmEx: dot[m, h, b] = raw_dots[(m*4 + h)*ld + b]
+    int ld,
+    int P,
+    int tile_off,
+    int tile_cnt,
+    float* __restrict__ out_tile_scores // [total_tiles]
+) {
+    const int lt = blockIdx.x;
+    if (lt >= tile_cnt) return;
+    const int tid = threadIdx.x;
+    const int b_base = lt * 12;
+    const float inv_s = 1.0f / sqrtf(128.0f);
+
+    float local_max = 0.0f;
+    float local_sum = 0.0f;
+    const int total_pairs = P * 12;
+    for (int idx = tid; idx < total_pairs; idx += 256) {
+        const int m = idx / 12;
+        const int lb = idx - m * 12;
+        const int b = b_base + lb;
+        float s = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const DotT v = raw_dots[(static_cast<size_t>(m) * 4 + h) * ld + b];
+            float fv;
+            if constexpr (std::is_same_v<DotT, half>) fv = __half2float(v);
+            else fv = v;
+            s += fmaxf(fv, 0.0f);
+        }
+        s *= inv_s;
+        if (s > local_max) local_max = s;
+        local_sum += s;
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFFu, local_max, off));
+        local_sum += __shfl_down_sync(0xFFFFFFFFu, local_sum, off);
+    }
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        s_max[warp] = local_max;
+        s_sum[warp] = local_sum;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float gm = 0.0f, gs = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            if (s_max[w] > gm) gm = s_max[w];
+            gs += s_sum[w];
+        }
+        const float mean_sc = gs / static_cast<float>(total_pairs);
+        out_tile_scores[tile_off + lt] = gm + 0.5f * mean_sc;
+    }
+}
+
+void launch_qsa_probe_idx_tile_scores(
+    const half* x_f16,
+    const QSAWeights& qsa,
+    int qsa_ord,
+    const QsaPagedKvCache& kv,
+    const Tier2ColdKvPool* tier2,
+    int P,
+    int q_past_len,
+    int comp_blk_start,
+    int n_tiles,
+    float* out_tile_scores,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+) {
+    if (P <= 0 || n_tiles <= 0 || out_tile_scores == nullptr) return;
+    HF_CUDA_CHECK(cudaMemsetAsync(out_tile_scores, 0, static_cast<size_t>(n_tiles) * sizeof(float), stream));
+    if (cublas == nullptr || kv.idx_pool == nullptr) return;
+
+    ScratchBumpAllocator sb(scratch, 256ULL << 20);
+    auto* idx_qk_f32  = sb.alloc_typed<float>(static_cast<size_t>(P) * ModelConfig::QSA_IDX_OUT_DIM);
+    auto* idx_q_f32   = sb.alloc_typed<float>(static_cast<size_t>(P) * 4 * ModelConfig::QSA_IDX_HEAD_DIM);
+    auto* idx_q_f16   = sb.alloc_typed<half>(static_cast<size_t>(P) * 4 * ModelConfig::QSA_IDX_HEAD_DIM);
+    void* lin_scratch = sb.alloc(32ULL << 20);
+
+    launch_exl3_linear(x_f16, lin_scratch, qsa.index_qk_proj, idx_qk_f32, nullptr, P, stream);
+    qsa_indexer_q_norm_rope_kernel<<<dim3(P, 4), 128, 0, stream>>>(
+        idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, q_past_len, nullptr, P, 1.0f, 0.0f);
+    qsa_f32_to_f16_kernel<<<(P * 512 + 255) / 256, 256, 0, stream>>>(idx_q_f32, idx_q_f16, P * 512);
+
+    const int vram_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    const size_t l_idx_stride = static_cast<size_t>(vram_blocks) * 128;
+    const half* idx_pool_l = kv.idx_pool + static_cast<size_t>(qsa_ord) * l_idx_stride;
+    const half* t2_idx_l = (tier2 && tier2->enabled && tier2->d_idx_pool != nullptr)
+        ? (tier2->d_idx_pool + static_cast<size_t>(qsa_ord) * (static_cast<size_t>(tier2->cold_max_tokens / 4) * 128))
+        : nullptr;
+
+    const int max_t_chunk = std::max(1, std::min(n_tiles, static_cast<int>((32ULL << 20) /
+        std::max<size_t>(1, static_cast<size_t>(P) * 4 * 12 * sizeof(float)))));
+    cublasSetStream(cublas, stream);
+    const float one = 1.0f, zero = 0.0f;
+
+#if defined(__HIP_PLATFORM_AMD__)
+    auto* raw_dots = sb.alloc_typed<half>(static_cast<size_t>(P) * 4 * max_t_chunk * 12);
+    using DotT = half;
+    const cudaDataType dot_dt = CUDA_R_16F;
+#else
+    auto* raw_dots = sb.alloc_typed<float>(static_cast<size_t>(P) * 4 * max_t_chunk * 12);
+    using DotT = float;
+    const cudaDataType dot_dt = CUDA_R_32F;
+#endif
+
+    for (int t_off = 0; t_off < n_tiles; t_off += max_t_chunk) {
+        const int t_cnt = std::min(max_t_chunk, n_tiles - t_off);
+        const int b_start = comp_blk_start + t_off * 12;
+        const int b_cnt = t_cnt * 12;
+        if (b_start + b_cnt <= vram_blocks) {
+            cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                b_cnt, P * 4, 128,
+                &one,
+                idx_pool_l + static_cast<size_t>(b_start) * 128, CUDA_R_16F, 128,
+                idx_q_f16, CUDA_R_16F, 128,
+                &zero,
+                raw_dots, dot_dt, b_cnt,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            qsa_probe_reduce_tiles_kernel<DotT><<<t_cnt, 256, 0, stream>>>(
+                raw_dots, b_cnt, P, t_off, t_cnt, out_tile_scores);
+        } else if (b_start >= vram_blocks && t2_idx_l != nullptr) {
+            const int t2_off = b_start - vram_blocks;
+            cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                b_cnt, P * 4, 128,
+                &one,
+                t2_idx_l + static_cast<size_t>(t2_off) * 128, CUDA_R_16F, 128,
+                idx_q_f16, CUDA_R_16F, 128,
+                &zero,
+                raw_dots, dot_dt, b_cnt,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            qsa_probe_reduce_tiles_kernel<DotT><<<t_cnt, 256, 0, stream>>>(
+                raw_dots, b_cnt, P, t_off, t_cnt, out_tile_scores);
+        } else {
+            const int v_cnt = std::max(0, std::min(b_cnt, vram_blocks - b_start));
+            const int v_tiles = v_cnt / 12;
+            if (v_tiles > 0) {
+                const int vb = v_tiles * 12;
+                cublasGemmEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    vb, P * 4, 128,
+                    &one,
+                    idx_pool_l + static_cast<size_t>(b_start) * 128, CUDA_R_16F, 128,
+                    idx_q_f16, CUDA_R_16F, 128,
+                    &zero,
+                    raw_dots, dot_dt, vb,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                qsa_probe_reduce_tiles_kernel<DotT><<<v_tiles, 256, 0, stream>>>(
+                    raw_dots, vb, P, t_off, v_tiles, out_tile_scores);
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_qsa_select_top512_blocks(
     const float* scores,
     int32_t* sel_blocks,

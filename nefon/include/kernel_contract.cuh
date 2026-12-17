@@ -496,6 +496,24 @@ void launch_qsa_forward(
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
 // `[fork_depth + 1 .. fork_depth + count]` in QSA KV + indexer before partial commit.
+// PHOTON-DSA v3: Score last P query tokens against compressed-region QSA Indexer keys [comp_blk_start .. comp_blk_start + n_tiles*12)
+// and reduce per 48-token tile into `out_tile_scores[n_tiles]`.
+void launch_qsa_probe_idx_tile_scores(
+    const half* x_f16,
+    const QSAWeights& qsa,
+    int qsa_ord,
+    const QsaPagedKvCache& kv,
+    const Tier2ColdKvPool* tier2,
+    int P,
+    int q_past_len,
+    int comp_blk_start,
+    int n_tiles,
+    float* out_tile_scores,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
+
 void launch_compact_qsa_branch_b(
     QsaPagedKvCache& kv,
     const Qwen4ModelWeights& weights,
