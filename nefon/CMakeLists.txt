@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.16 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.23 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.16 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.23 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -93,6 +93,7 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
@@ -151,6 +152,9 @@ endif()
 add_executable(nefon-serve csrc/server/main_serve.cpp)
 target_link_libraries(nefon-serve PRIVATE nefon_core)
 
+add_executable(nefon-lsa-dump csrc/tools/lsa_dump.cpp)
+target_link_libraries(nefon-lsa-dump PRIVATE nefon_core)
+
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
 #   NEFON_TEST_MODEL_DIR: when set, the model-backed tests are registered as well
@@ -166,7 +170,8 @@ if(BUILD_TESTING)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
-            tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu
+            tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
+            tests/test_hip_splitk_fusion.cu tests/test_coprune_verify.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -182,6 +187,10 @@ if(BUILD_TESTING)
     add_executable(test_tool_call_params tests/test_tool_call_params.cpp)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
+    # GaaD-lite XML <tool_call> jump-forward drafter (CPU).
+    add_executable(test_gaad_lite tests/test_gaad_lite.cpp)
+    target_link_libraries(test_gaad_lite PRIVATE nefon_core)
+    add_test(NAME gaad_lite COMMAND test_gaad_lite)
 
     add_executable(test_prefix_disk_spill tests/test_prefix_disk_spill.cpp)
     target_link_libraries(test_prefix_disk_spill PRIVATE nefon_core)
@@ -233,11 +242,29 @@ if(BUILD_TESTING)
     add_test(NAME hip_fused_parity COMMAND test_hip_fused_parity)
     set_tests_properties(hip_fused_parity PROPERTIES LABELS "gpu")
 
+    # Windowed-MTP sliding sink+ring parity / wrap / rollback (synthetic weights, GPU).
+    add_executable(test_mtp_window_ring tests/test_mtp_window_ring.cu)
+    target_link_libraries(test_mtp_window_ring PRIVATE nefon_core)
+    add_test(NAME mtp_window_ring COMMAND test_mtp_window_ring)
+    set_tests_properties(mtp_window_ring PROPERTIES LABELS "gpu")
+
+    # HIP M=1 Split-K / MoE router epilogue fusion parity (fuse=0 vs fuse=1).
+    add_executable(test_hip_splitk_fusion tests/test_hip_splitk_fusion.cu)
+    target_link_libraries(test_hip_splitk_fusion PRIVATE nefon_core)
+    add_test(NAME hip_splitk_fusion COMMAND test_hip_splitk_fusion)
+    set_tests_properties(hip_splitk_fusion PROPERTIES LABELS "gpu")
+
     # PLE fused key/value projection decode parity for M = 1, 2, 4, 6, 7, 8 (CPU FP32 reference).
     add_executable(test_ple_decode_parity tests/test_ple_decode_parity.cu)
     target_link_libraries(test_ple_decode_parity PRIVATE nefon_core)
     add_test(NAME ple_decode_parity COMMAND test_ple_decode_parity)
     set_tests_properties(ple_decode_parity PROPERTIES LABELS "gpu")
+
+    # DFlash2 fused Q8 K/V projection decode parity for M = 1..8 against baseline.
+    add_executable(test_df2_fused_kv tests/test_df2_fused_kv.cu)
+    target_link_libraries(test_df2_fused_kv PRIVATE nefon_core)
+    add_test(NAME df2_fused_kv COMMAND test_df2_fused_kv)
+    set_tests_properties(df2_fused_kv PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
@@ -248,6 +275,16 @@ if(BUILD_TESTING)
     add_executable(test_think_budget tests/test_think_budget.cpp)
     target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME think_budget COMMAND test_think_budget)
+
+    # CPU-only: LSA pre-RoPE NEOX inverse rotation roundtrip.
+    add_executable(test_lsa_rope_utils tests/test_lsa_rope_utils.cpp)
+    target_include_directories(test_lsa_rope_utils PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME lsa_rope_utils COMMAND test_lsa_rope_utils)
+
+    # CPU-only: Phase-1 Multi-Tenant PHOTON-LSA Memory Bank + KVGov Boundary Salting + Auth/ACL.
+    add_executable(test_lsa_memory_bank tests/test_lsa_memory_bank.cpp)
+    target_link_libraries(test_lsa_memory_bank PRIVATE nefon_core)
+    add_test(NAME lsa_memory_bank COMMAND test_lsa_memory_bank)
 
     # Inkling-2 config schedule + NVFP4 / MXFP8 dequant primitives (GPU).
     if(NEFON_USE_HIP)

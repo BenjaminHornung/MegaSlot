@@ -224,6 +224,35 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     mtp_kv.idx_raw        = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw");
     mtp_kv.idx_raw_saved  = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw_sav");
     mtp_kv.idx_raw_replay = arena.alloc_typed<half>(DualSlotRecurrentState::MAX_VERIFY_TOK * 128, "mtp_kv_raw_rep");
+
+    // Windowed-MTP sliding sink+ring inside the same persistent allocation.
+    // NEFON_MTP_RING=0 restores the strict linear baseline with no wrapping.
+    bool ring_on = true;
+    if (const char* s = std::getenv("NEFON_MTP_RING")) {
+        if (*s) ring_on = (std::atoi(s) != 0);
+    }
+    mtp_kv.ring_wrapped_flag = 0;
+    mtp_kv.slot_logical_pos = nullptr;
+    if (ring_on && mtp_kv.max_tokens > 0) {
+        int sink = 128;
+        if (const char* s = std::getenv("NEFON_MTP_SINK")) {
+            if (*s) sink = std::atoi(s);
+        }
+        const int max_sink = mtp_kv.max_tokens / 4;
+        sink = std::max(0, std::min(sink, max_sink));
+        sink = (sink / 4) * 4; // keep QSA 4-token block alignment: phys_slot % 4 == logical_pos % 4
+        if (sink >= mtp_kv.max_tokens) sink = 0; // fallback cleanly to no-sink modulo max_tokens
+        int ring_len = mtp_kv.max_tokens - sink;
+        if (ring_len <= 0) { sink = 0; ring_len = mtp_kv.max_tokens; }
+        mtp_kv.ring_sink = sink;
+        mtp_kv.ring_len = ring_len;
+        mtp_kv.slot_logical_pos = arena.alloc_typed<int32_t>(mtp_kv.max_tokens, "mtp_kv_slot_pos");
+        HF_CUDA_CHECK(cudaMemset(mtp_kv.slot_logical_pos, 0xFF,
+                                 static_cast<size_t>(mtp_kv.max_tokens) * sizeof(int32_t)));
+    } else {
+        mtp_kv.ring_sink = -1;
+        mtp_kv.ring_len = 0;
+    }
 }
 
 // Run 1 autoregressive MTP draft step:
@@ -242,9 +271,8 @@ void launch_mtp_single_step(
     cublasHandle_t cublas,
     cudaStream_t stream
 ) {
-    if (!weights.mtp.loaded) return;
-    if (mtp_pos >= mtp_kv.max_tokens) return;
-
+    if (!weights.mtp.loaded || mtp_pos < 0) return;
+    if (!mtp_kv.ring_enabled() && mtp_pos >= mtp_kv.max_tokens) return;
     ScratchBumpAllocator sb(scratch, 64ULL << 20);
     auto* d_emb_bf16  = sb.alloc_typed<__nv_bfloat16>(ModelConfig::HIDDEN_SIZE);
     auto* d_norm_h    = sb.alloc_typed<half>(ModelConfig::HC_FLAT_DIM);
@@ -259,10 +287,14 @@ void launch_mtp_single_step(
 
     // 1. Copy 4 KB BF16 token embedding from 2MB HugePages host DRAM -> GPU
     const int64_t tid_clamped = std::max<int64_t>(0, std::min<int64_t>(token_id, ModelConfig::VOCAB_SIZE - 1));
-    const __nv_bfloat16* h_emb = host_dma.embed_table_ptr() + static_cast<size_t>(tid_clamped) * ModelConfig::HIDDEN_SIZE;
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_emb_bf16, h_emb, ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16),
-                                  cudaMemcpyHostToDevice, stream));
-
+    const __nv_bfloat16* emb_table = host_dma.embed_table_ptr();
+    if (emb_table != nullptr) {
+        const __nv_bfloat16* h_emb = emb_table + static_cast<size_t>(tid_clamped) * ModelConfig::HIDDEN_SIZE;
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_emb_bf16, h_emb, ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16),
+                                      cudaMemcpyHostToDevice, stream));
+    } else {
+        HF_CUDA_CHECK(cudaMemsetAsync(d_emb_bf16, 0, ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16), stream));
+    }
     // 2. Qwen4ExpMTPInputLayer: fc_hidden(rmsnorm_flat(streams)) + fc_embedding(rmsnorm(embed))
     const bool fused_nw = mtp_fused_norm_wht_enabled();
     mtp_norm_hidden_flat_kernel<<<1, 256, 0, stream>>>(
@@ -316,9 +348,12 @@ void launch_mtp_prefill_chunk(
     cublasHandle_t cublas,
     cudaStream_t stream
 ) {
-    if (!weights.mtp.loaded || M <= 0) return;
-    if (mtp_pos >= mtp_kv.max_tokens) return;
-    M = std::min(M, mtp_kv.max_tokens - mtp_pos);
+    if (!weights.mtp.loaded || M <= 0 || mtp_pos < 0) return;
+    if (!mtp_kv.ring_enabled()) {
+        if (mtp_pos >= mtp_kv.max_tokens) return;
+        M = std::min(M, mtp_kv.max_tokens - mtp_pos);
+    }
+    if (M <= 0) return;
 
     constexpr int MAX_SUB = 128;
     std::vector<__nv_bfloat16> h_emb_buf(static_cast<size_t>(std::min(M, MAX_SUB)) * ModelConfig::HIDDEN_SIZE);
@@ -339,11 +374,16 @@ void launch_mtp_prefill_chunk(
         void* work       = sb.alloc(160ULL << 20);
 
         const __nv_bfloat16* emb_table = host_dma.embed_table_ptr();
-        for (int i = 0; i < sub; ++i) {
-            const int64_t tid = std::max<int64_t>(0, std::min<int64_t>(tokens_next[off + i], ModelConfig::VOCAB_SIZE - 1));
-            std::memcpy(h_emb_buf.data() + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
-                        emb_table + static_cast<size_t>(tid) * ModelConfig::HIDDEN_SIZE,
-                        ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16));
+        if (emb_table != nullptr) {
+            for (int i = 0; i < sub; ++i) {
+                const int64_t tid = std::max<int64_t>(0, std::min<int64_t>(tokens_next[off + i], ModelConfig::VOCAB_SIZE - 1));
+                std::memcpy(h_emb_buf.data() + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
+                            emb_table + static_cast<size_t>(tid) * ModelConfig::HIDDEN_SIZE,
+                            ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16));
+            }
+        } else {
+            std::memset(h_emb_buf.data(), 0,
+                        static_cast<size_t>(sub) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16));
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(d_emb_bf16, h_emb_buf.data(),
                                       static_cast<size_t>(sub) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16),

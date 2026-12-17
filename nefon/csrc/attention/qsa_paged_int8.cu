@@ -104,6 +104,66 @@ __device__ __forceinline__ float qsa_rope_pos(int pair, int slot) {
     return static_cast<float>(slot + ov.delta);
 }
 
+// ---------------------------------------------------------------------------
+// Windowed-MTP sliding sink+ring helpers (MTP KV cache only; ring_max_tokens==0 => off)
+// Logical RoPE position stays monotonic; physical KV/indexer slots wrap after max_tokens.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ int qsa_ring_phys_slot(int logical_pos, int max_tokens,
+                                                  int ring_sink, int ring_len) {
+    if (max_tokens <= 0) return 0;
+    if (ring_sink < 0 || ring_len <= 0 || ring_sink >= max_tokens) {
+        return logical_pos % max_tokens;
+    }
+    if (logical_pos < ring_sink) return logical_pos;
+    return ring_sink + (logical_pos - ring_sink) % ring_len;
+}
+
+__device__ __forceinline__ bool qsa_ring_slot_valid(const int32_t* slot_pos, int phys,
+                                                    int abs_pos, int ring_sink, int ring_len) {
+    const int t = __ldg(slot_pos + phys);
+    if (t < 0 || t > abs_pos) return false;
+    if (t < ring_sink) return phys == t;
+    const int win_lo = abs_pos + 1 - ring_len;
+    if (t < win_lo) return false;
+    return phys == ring_sink + (t - ring_sink) % ring_len;
+}
+
+__device__ __forceinline__ bool qsa_ring_block_valid(const int32_t* slot_pos, int pb,
+                                                     int abs_pos, int ring_sink, int ring_len) {
+    const int base = pb * 4;
+    const int t0 = __ldg(slot_pos + base);
+    if (t0 < 0 || (t0 & 3) != 0) return false;
+    if (__ldg(slot_pos + base + 1) != t0 + 1) return false;
+    if (__ldg(slot_pos + base + 2) != t0 + 2) return false;
+    if (__ldg(slot_pos + base + 3) != t0 + 3) return false;
+    if (t0 + 3 > abs_pos) return false;
+    if (t0 < ring_sink) return t0 == base;
+    const int win_lo = abs_pos + 1 - ring_len;
+    if (t0 < win_lo) return false;
+    return qsa_ring_phys_slot(t0, ring_len + ring_sink, ring_sink, ring_len) == base;
+}
+
+__global__ void qsa_ring_update_tags_kernel(int32_t* __restrict__ slot_pos, int past_len, int M,
+                                            int max_tokens, int ring_sink, int ring_len) {
+    const int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+    const int logical = past_len + m;
+    const int phys = qsa_ring_phys_slot(logical, max_tokens, ring_sink, ring_len);
+    if (phys >= 0 && phys < max_tokens) slot_pos[phys] = logical;
+}
+
+void QsaPagedKvCache::reset_ring(cudaStream_t stream) {
+    ring_wrapped_flag = 0;
+    if (slot_logical_pos != nullptr && max_tokens > 0) {
+        const size_t bytes = static_cast<size_t>(max_tokens) * sizeof(int32_t);
+        if (stream != nullptr) {
+            HF_CUDA_CHECK(cudaMemsetAsync(slot_logical_pos, 0xFF, bytes, stream));
+        } else {
+            HF_CUDA_CHECK(cudaMemset(slot_logical_pos, 0xFF, bytes));
+        }
+    }
+}
+
 void qsa_set_rope_override(const int32_t* d_table, int32_t count, int32_t delta) {
     QsaRopeOverride ov{d_table, count, delta};
 #if defined(NEFON_USE_HIP)
@@ -329,7 +389,10 @@ void qsa_kv_norm_rope_quant_store_kernel(
     int8_t* __restrict__ t2_ring_k = nullptr,
     int8_t* __restrict__ t2_ring_v = nullptr,
     half* __restrict__ t2_ring_ks = nullptr,
-    half* __restrict__ t2_ring_vs = nullptr
+    half* __restrict__ t2_ring_vs = nullptr,
+    int ring_max_tokens = 0,
+    int ring_sink = 0,
+    int ring_len = 0
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
@@ -375,9 +438,12 @@ void qsa_kv_norm_rope_quant_store_kernel(
         ? d_batch_past_len[m]
         : (d_span_starts ? (d_span_starts[m >> 6] + (m & 63))
                          : (past_len + ((branch_b > 0 && m >= branch_b) ? (fork_d + 1 + (m - branch_b)) : m)));
-    const int pos_tok = d_batch_past_len
+    int pos_tok = d_batch_past_len
         ? (d_batch_kv_base[m] + rope_tok)
         : (d_span_starts ? rope_tok : (past_len + m));
+    if (ring_max_tokens > 0 && d_batch_past_len == nullptr && d_span_starts == nullptr) {
+        pos_tok = qsa_ring_phys_slot(pos_tok, ring_max_tokens, ring_sink, ring_len);
+    }
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
         // MRoPE: the slot stays the KV index; the angle follows (t, h, w).
@@ -515,7 +581,10 @@ void qsa_indexer_update_pool_kernel(
     int vram_blocks,
     half* __restrict__ t2_idx_pool,
     int8_t* __restrict__ t2_idx_i8 = nullptr,
-    half* __restrict__ t2_idx_sc = nullptr
+    half* __restrict__ t2_idx_sc = nullptr,
+    int ring_max_tokens = 0,
+    int ring_sink = 0,
+    int ring_len = 0
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
@@ -569,7 +638,10 @@ void qsa_indexer_update_pool_kernel(
                 kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
                                   : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
             }
-            const int blk_id = pos >> 2;
+            int blk_id = pos >> 2;
+            if (ring_max_tokens > 0) {
+                blk_id = qsa_ring_phys_slot(pos - 3, ring_max_tokens, ring_sink, ring_len) >> 2;
+            }
             if (blk_id < vram_blocks) {
                 idx_pool[static_cast<size_t>(blk_id) * D + d] = __float2half(kn);
             } else if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
@@ -677,7 +749,10 @@ void qsa_indexer_update_pool_parallel_f32_kernel(
     int span_halo_blocks = 0,
     uint32_t span_reset_mask = 0xFFFFFFFFu,
     int8_t* __restrict__ t2_idx_i8 = nullptr,
-    half* __restrict__ t2_idx_sc = nullptr
+    half* __restrict__ t2_idx_sc = nullptr,
+    int ring_max_tokens = 0,
+    int ring_sink = 0,
+    int ring_len = 0
 ) {
     constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM;
     constexpr int R = ModelConfig::QSA_ROPE_DIM;
@@ -690,6 +765,9 @@ void qsa_indexer_update_pool_parallel_f32_kernel(
         : (first_blk + blockIdx.x);
     const int d = threadIdx.x;
     const int base_pos = blk_id * 4;
+    const int dst_blk = (ring_max_tokens > 0 && d_span_starts == nullptr)
+        ? (qsa_ring_phys_slot(base_pos, ring_max_tokens, ring_sink, ring_len) >> 2)
+        : blk_id;
 
     float sum = 0.0f;
     #pragma unroll
@@ -731,8 +809,8 @@ void qsa_indexer_update_pool_parallel_f32_kernel(
         kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
                           : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
     }
-    if (blk_id < vram_blocks) {
-        idx_pool[static_cast<size_t>(blk_id) * D + d] = __float2half(kn);
+    if (dst_blk < vram_blocks) {
+        idx_pool[static_cast<size_t>(dst_blk) * D + d] = __float2half(kn);
     } else if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
         float amax = fabsf(kn);
         #pragma unroll
@@ -745,12 +823,12 @@ void qsa_indexer_update_pool_parallel_f32_kernel(
         }
         __syncthreads();
         const float sc = s_red[0];
-        const int cb = blk_id - vram_blocks;
+        const int cb = dst_blk - vram_blocks;
         t2_idx_i8[static_cast<size_t>(cb) * D + d] =
             static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / sc, -127.0f), 127.0f)));
         if (d == 0) t2_idx_sc[cb] = __float2half(sc);
     } else if (t2_idx_pool != nullptr) {
-        t2_idx_pool[static_cast<size_t>(blk_id - vram_blocks) * D + d] = __float2half(kn);
+        t2_idx_pool[static_cast<size_t>(dst_blk - vram_blocks) * D + d] = __float2half(kn);
     }
 }
 
@@ -3845,6 +3923,36 @@ void qsa_dump_raw_kv_idx_f16_kernel(
     }
 }
 
+// LSA Stage-0 Indexer Query Extractor: RMSNorm(idx_q) * q_norm_p1 WITHOUT RoPE -> [M, 4, 128] FP16
+__global__ __launch_bounds__(128)
+void qsa_dump_idx_q_nope_f16_kernel(
+    const float* __restrict__ qk_in,     // [M, 640] (4*128 Q | 128 raw_K)
+    const float* __restrict__ q_norm_p1, // [128]
+    half* __restrict__ out_q_nope,       // [M, 4, 128] FP16
+    int M
+) {
+    constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
+    const int m = blockIdx.x;
+    const int h = blockIdx.y; // 0..3
+    if (m >= M) return;
+    const int d = threadIdx.x; // 0..127
+
+    const float v = qk_in[static_cast<size_t>(m) * ModelConfig::QSA_IDX_OUT_DIM + h * D + d];
+    float sq = v * v;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    __shared__ float s_red[4];
+    if ((d & 31) == 0) s_red[d >> 5] = sq;
+    __syncthreads();
+    if (d == 0) {
+        s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(D) + ModelConfig::RMS_NORM_EPS);
+    }
+    __syncthreads();
+
+    const float qn = v * s_red[0] * q_norm_p1[d];
+    out_q_nope[(static_cast<size_t>(m) * 4 + h) * D + d] = __float2half(qn);
+}
+
 // Replay exact QSA idx_raw_tail across all 10 layers on partial speculative accept!
 __global__ __launch_bounds__(128)
 void qsa_commit_idx_raw_replay_kernel(
@@ -5778,6 +5886,289 @@ void qsa_gqa8_prefill_kvarn_wmma_kernel(
 }
 #endif
 
+
+// ============================================================================
+// 7. Windowed-MTP Ring Kernels (MTP-only; selected only after wrap/latched ring)
+// ============================================================================
+template <int MF>
+__global__ __launch_bounds__(256)
+void qsa_ring_indexer_score_warp_kernel(
+    const float* __restrict__ idx_q,      // [MF, 4, 128]
+    const half* __restrict__ idx_pool,    // [vram_blocks, 128]
+    float* __restrict__ scores,           // [MF, score_stride]
+    int past_len, int score_stride, int vram_blocks,
+    const int32_t* __restrict__ slot_pos,
+    int ring_sink, int ring_len
+) {
+    constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane * 4;
+    constexpr float INV_SQRT128 = 0.08838834764831845f;
+
+    __shared__ float s_q[MF][4][D];
+    float* sq_flat = &s_q[0][0][0];
+    constexpr int TOT_Q = MF * 4 * D;
+    for (int i = tid; i < TOT_Q; i += 256) sq_flat[i] = __ldg(idx_q + i);
+    __syncthreads();
+
+    const int step = gridDim.x * 8;
+    for (int blk = blockIdx.x * 8 + warp; blk < vram_blocks; blk += step) {
+        const int base = blk * 4;
+        const int t0 = __ldg(slot_pos + base);
+        const int t1 = __ldg(slot_pos + base + 1);
+        const int t2 = __ldg(slot_pos + base + 2);
+        const int t3 = __ldg(slot_pos + base + 3);
+        const bool contiguous = (t0 >= 0 && (t0 & 3) == 0 &&
+                                 t1 == t0 + 1 && t2 == t0 + 2 && t3 == t0 + 3);
+
+        const half* pk = idx_pool + static_cast<size_t>(blk) * D;
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(pk + d0));
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+
+        #pragma unroll
+        for (int m = 0; m < MF; ++m) {
+            const int abs_pos = past_len + m;
+            bool valid = contiguous && (t3 <= abs_pos);
+            if (valid) {
+                if (t0 < ring_sink) {
+                    valid = (t0 == base);
+                } else {
+                    const int win_lo = abs_pos + 1 - ring_len;
+                    valid = (t0 >= win_lo) && (ring_sink + (t0 - ring_sink) % ring_len == base);
+                }
+            }
+            if (!valid) {
+                if (lane == 0) scores[static_cast<size_t>(m) * score_stride + blk] = -1e30f;
+                continue;
+            }
+            const float4 q0 = *reinterpret_cast<const float4*>(&s_q[m][0][d0]);
+            const float4 q1 = *reinterpret_cast<const float4*>(&s_q[m][1][d0]);
+            const float4 q2 = *reinterpret_cast<const float4*>(&s_q[m][2][d0]);
+            const float4 q3 = *reinterpret_cast<const float4*>(&s_q[m][3][d0]);
+            float s0 = q0.x * f0.x + q0.y * f0.y + q0.z * f1.x + q0.w * f1.y;
+            float s1 = q1.x * f0.x + q1.y * f0.y + q1.z * f1.x + q1.w * f1.y;
+            float s2 = q2.x * f0.x + q2.y * f0.y + q2.z * f1.x + q2.w * f1.y;
+            float s3 = q3.x * f0.x + q3.y * f0.y + q3.z * f1.x + q3.w * f1.y;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s0 += __shfl_down_sync(0xFFFFFFFFu, s0, off);
+                s1 += __shfl_down_sync(0xFFFFFFFFu, s1, off);
+                s2 += __shfl_down_sync(0xFFFFFFFFu, s2, off);
+                s3 += __shfl_down_sync(0xFFFFFFFFu, s3, off);
+            }
+            if (lane == 0) {
+                scores[static_cast<size_t>(m) * score_stride + blk] =
+                    (fmaxf(s0, 0.0f) + fmaxf(s1, 0.0f) + fmaxf(s2, 0.0f) + fmaxf(s3, 0.0f)) * INV_SQRT128;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void qsa_ring_indexer_score_blocks_kernel(
+    const float* __restrict__ idx_q,      // [M, 4, 128]
+    const half* __restrict__ idx_pool,    // [vram_blocks, 128]
+    float* __restrict__ scores,           // [M, score_stride]
+    int past_len, int M, int score_stride, int vram_blocks,
+    const int32_t* __restrict__ slot_pos,
+    int ring_sink, int ring_len
+) {
+    constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
+    constexpr float INV_SQRT128 = 0.08838834764831845f;
+    const int blk = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (blk >= vram_blocks || m >= M) return;
+    const int abs_pos = past_len + m;
+    if (!qsa_ring_block_valid(slot_pos, blk, abs_pos, ring_sink, ring_len)) {
+        scores[static_cast<size_t>(m) * score_stride + blk] = -1e30f;
+        return;
+    }
+    const float* q0 = idx_q + static_cast<size_t>(m) * 4 * D + 0 * D;
+    const float* q1 = q0 + D;
+    const float* q2 = q0 + 2 * D;
+    const float* q3 = q0 + 3 * D;
+    const half* pk = idx_pool + static_cast<size_t>(blk) * D;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int d = 0; d < D; ++d) {
+        const float kv = __half2float(pk[d]);
+        s0 += q0[d] * kv;
+        s1 += q1[d] * kv;
+        s2 += q2[d] * kv;
+        s3 += q3[d] * kv;
+    }
+    scores[static_cast<size_t>(m) * score_stride + blk] =
+        (fmaxf(s0, 0.0f) + fmaxf(s1, 0.0f) + fmaxf(s2, 0.0f) + fmaxf(s3, 0.0f)) * INV_SQRT128;
+}
+
+__global__ __launch_bounds__(256)
+void qsa_ring_attend_gate_kernel(
+    const float* __restrict__ q_buf,      // [M, 16, 256]
+    const half* __restrict__ gate_buf,    // [M, 16, 256]
+    const int8_t* __restrict__ k_cache,   // [max_tokens, 2, 256]
+    const int8_t* __restrict__ v_cache,   // [max_tokens, 2, 256]
+    const half* __restrict__ k_scales,    // [max_tokens, 2, 8]
+    const half* __restrict__ v_scales,    // [max_tokens, 2, 8]
+    const int32_t* __restrict__ sel_blks, // [M, 512] physical blocks (sparse mode)
+    const int32_t* __restrict__ sel_cnts, // [M]
+    const half* __restrict__ o_suh,       // [4096] optional fused WHT-128
+    half* __restrict__ attn_out_f16,      // [M, 4096]
+    int past_len, int M, bool sparse,
+    int max_tokens,
+    const int32_t* __restrict__ slot_pos,
+    int ring_sink, int ring_len
+) {
+    constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
+    const int m = blockIdx.x;
+    const int qh = blockIdx.y; // 0..15
+    if (m >= M) return;
+    const int kvh = qh >> 3;
+    const int abs_pos = past_len + m;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 8 warps split tokens
+    const int lane = tid & 31;
+    const int d0 = lane * 8;
+    const int grp = lane >> 2;
+
+    constexpr float sm_scale = 0.0625f;
+    const float* q_ptr = q_buf + (static_cast<size_t>(m) * 16 + qh) * D + d0;
+    const float4 qa = *reinterpret_cast<const float4*>(q_ptr);
+    const float4 qb = *reinterpret_cast<const float4*>(q_ptr + 4);
+    const float q0 = qa.x * sm_scale, q1 = qa.y * sm_scale, q2 = qa.z * sm_scale, q3 = qa.w * sm_scale;
+    const float q4 = qb.x * sm_scale, q5 = qb.y * sm_scale, q6 = qb.z * sm_scale, q7 = qb.w * sm_scale;
+
+    float max_l = -1e30f;
+    float sum_e = 0.0f;
+    float av0 = 0.0f, av1 = 0.0f, av2 = 0.0f, av3 = 0.0f;
+    float av4 = 0.0f, av5 = 0.0f, av6 = 0.0f, av7 = 0.0f;
+
+    auto attend_token_warp = [&](int phys_tok) {
+        const size_t kv_off = (static_cast<size_t>(phys_tok) * 2 + kvh) * D + d0;
+        const size_t sc_off = (static_cast<size_t>(phys_tok) * 2 + kvh) * 8 + grp;
+        const uint2 kw = __ldg(reinterpret_cast<const uint2*>(k_cache + kv_off));
+        const uint2 vw = __ldg(reinterpret_cast<const uint2*>(v_cache + kv_off));
+        const float ks = __half2float(__ldg(k_scales + sc_off));
+        const float vs = __half2float(__ldg(v_scales + sc_off));
+        const char4 k0 = *reinterpret_cast<const char4*>(&kw.x);
+        const char4 k1 = *reinterpret_cast<const char4*>(&kw.y);
+        float dot = (q0 * float(k0.x) + q1 * float(k0.y) + q2 * float(k0.z) + q3 * float(k0.w)
+                   + q4 * float(k1.x) + q5 * float(k1.y) + q6 * float(k1.z) + q7 * float(k1.w)) * ks;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        const char4 v0 = *reinterpret_cast<const char4*>(&vw.x);
+        const char4 v1 = *reinterpret_cast<const char4*>(&vw.y);
+        const float logit = dot;
+        if (logit > max_l) {
+            const float corr = expf(max_l - logit);
+            sum_e = sum_e * corr + 1.0f;
+            av0 = fmaf(av0, corr, float(v0.x) * vs);
+            av1 = fmaf(av1, corr, float(v0.y) * vs);
+            av2 = fmaf(av2, corr, float(v0.z) * vs);
+            av3 = fmaf(av3, corr, float(v0.w) * vs);
+            av4 = fmaf(av4, corr, float(v1.x) * vs);
+            av5 = fmaf(av5, corr, float(v1.y) * vs);
+            av6 = fmaf(av6, corr, float(v1.z) * vs);
+            av7 = fmaf(av7, corr, float(v1.w) * vs);
+            max_l = logit;
+        } else {
+            const float p = expf(logit - max_l);
+            const float pv = p * vs;
+            sum_e += p;
+            av0 = fmaf(float(v0.x), pv, av0);
+            av1 = fmaf(float(v0.y), pv, av1);
+            av2 = fmaf(float(v0.z), pv, av2);
+            av3 = fmaf(float(v0.w), pv, av3);
+            av4 = fmaf(float(v1.x), pv, av4);
+            av5 = fmaf(float(v1.y), pv, av5);
+            av6 = fmaf(float(v1.z), pv, av6);
+            av7 = fmaf(float(v1.w), pv, av7);
+        }
+    };
+
+    if (!sparse) {
+        for (int phys = warp; phys < max_tokens; phys += 8) {
+            if (qsa_ring_slot_valid(slot_pos, phys, abs_pos, ring_sink, ring_len)) {
+                attend_token_warp(phys);
+            }
+        }
+    } else {
+        const int n_sel = sel_cnts[m];
+        const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
+        for (int i = warp; i < n_sel; i += 8) {
+            const int pb = __ldg(blks + i);
+            if (pb < 0 || pb * 4 + 3 >= max_tokens) continue;
+            if (!qsa_ring_block_valid(slot_pos, pb, abs_pos, ring_sink, ring_len)) continue;
+            const int bstart = pb * 4;
+            #pragma unroll
+            for (int off = 0; off < 4; ++off) attend_token_warp(bstart + off);
+        }
+        const int tail_off = abs_pos & 3;
+        if (tail_off != 3) {
+            const int lstart = abs_pos & ~3;
+            const int pstart = qsa_ring_phys_slot(lstart, max_tokens, ring_sink, ring_len);
+            for (int off = warp; off <= tail_off; off += 8) {
+                const int phys = pstart + off;
+                if (phys >= 0 && phys < max_tokens && __ldg(slot_pos + phys) == lstart + off) {
+                    attend_token_warp(phys);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8][D];
+    if (lane == 0) {
+        s_max[warp] = max_l;
+        s_sum[warp] = sum_e;
+    }
+    *reinterpret_cast<float4*>(&s_acc[warp][d0])     = make_float4(av0, av1, av2, av3);
+    *reinterpret_cast<float4*>(&s_acc[warp][d0 + 4]) = make_float4(av4, av5, av6, av7);
+    __syncthreads();
+
+    float g_max = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_sum[w] > 0.0f) g_max = fmaxf(g_max, s_max[w]);
+    }
+    float g_sum = 0.0f;
+    float g_acc = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_sum[w] > 0.0f) {
+            const float sc = expf(s_max[w] - g_max);
+            g_sum += s_sum[w] * sc;
+            g_acc += s_acc[w][tid] * sc;
+        }
+    }
+    const float o_val = g_acc / fmaxf(g_sum, 1e-12f);
+    const float g_val = __half2float(gate_buf[(static_cast<size_t>(m) * 16 + qh) * D + tid]);
+    const float gated = o_val * (1.0f / (1.0f + expf(-g_val)));
+
+    if (o_suh == nullptr) {
+        attn_out_f16[(static_cast<size_t>(m) * 16 + qh) * D + tid] = __float2half(gated);
+        return;
+    }
+    __shared__ float s_gated[D];
+    const half gh = __float2half(gated);
+    s_gated[tid] = __half2float(__hmul(gh, o_suh[qh * D + tid]));
+    __syncthreads();
+    if (warp < 2) {
+        const int col4 = warp * 128 + (lane << 2);
+        float4 f = *reinterpret_cast<const float4*>(&s_gated[col4]);
+        float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+        uint2 ov;
+        half2 h0 = __floats2half2_rn(v0, v1);
+        half2 h1 = __floats2half2_rn(v2, v3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&h0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&h1);
+        *reinterpret_cast<uint2*>(attn_out_f16 + (static_cast<size_t>(m) * 16 + qh) * D + col4) = ov;
+    }
+}
 } // namespace
 
 void launch_qsa_forward(
@@ -5814,7 +6205,14 @@ void launch_qsa_forward(
     const int total_cap      = eff_vram_cap + ((kv_base_offset == 0 && tier2 && tier2->enabled) ? tier2->cold_max_tokens : 0);
     const int max_end_pos    = d_span_starts ? photon->max_span_end_pos : (past_len + M * query_stride);
 
-    if (!is_batch && d_past_len == nullptr && max_end_pos > total_cap) {
+    // Windowed-MTP ring: active only on the MTP int8 cache (ring_sink >= 0); non-MTP caches are untouched.
+    const bool ring_on = kv.ring_enabled() && !is_batch && d_past_len == nullptr &&
+                         !coarse_8x && d_span_starts == nullptr && !speculative_verify &&
+                         kv.kvarn_mode == kvarn::KVarNMode::OFF;
+    if (ring_on && max_end_pos > kv.max_tokens) kv.ring_wrapped_flag = 1;
+    const bool ring_mode = ring_on && (kv.ring_wrapped_flag != 0);
+
+    if (!ring_on && !is_batch && d_past_len == nullptr && max_end_pos > total_cap) {
         throw std::runtime_error("QSA KV cache capacity exceeded (" +
                                  std::to_string(max_end_pos) + " > " + std::to_string(total_cap) + ")");
     }
@@ -5860,6 +6258,12 @@ void launch_qsa_forward(
         qsa_dump_raw_kv_idx_f16_kernel<<<M, 256, 0, stream>>>(
             k_f32, v_f32, idx_qk_f32,
             photon->dump_k_raw_out, photon->dump_v_out, photon->dump_idx_k_raw_out, M);
+    }
+
+    // Optional LSA pre-RoPE normalized indexer query capture ([M, 4, 128] FP16)
+    if (photon && photon->dump_idx_q_nope_out != nullptr) {
+        qsa_dump_idx_q_nope_f16_kernel<<<dim3(M, 4), 128, 0, stream>>>(
+            idx_qk_f32, qsa.idx_q_norm_p1, photon->dump_idx_q_nope_out, M);
     }
 
     // Layer slice pointers inside QSA KV arena (+ optional Tier-2 HugePage spillover)
@@ -6057,7 +6461,7 @@ void launch_qsa_forward(
         // Offline Pass-2 trace alignment: chunk-center Q RoPE (8m + 3.5) attending to Pass-1's intact exact KV!
         qsa_q_norm_rope_kernel<<<dim3(M, 16), 256, 0, stream>>>(
             qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, nullptr, M, pos_scale, pos_bias);
-    } else if (M == 1 && !speculative_verify) {
+    } else if (M == 1 && !speculative_verify && !ring_mode) {
         qsa_fused_qkv_idx_prep_m1_kernel<<<19, 256, 0, stream>>>(
             qg_f32, k_f32, v_f32, idx_qk_f32,
             qsa.q_norm_p1, qsa.k_norm_p1, qsa.idx_k_norm_p1,
@@ -6074,7 +6478,8 @@ void launch_qsa_forward(
             k_f32, v_f32, qsa.k_norm_p1, k_cache_l, v_cache_l, k_sc_l, v_sc_l, past_len, d_past_len, M,
             eff_vram_cap, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_span_starts, span_halo_toks, span_rmask, d_branch_b_idx,
             nullptr, nullptr,
-            t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l);
+            t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l,
+            ring_mode ? kv.max_tokens : 0, ring_mode ? kv.ring_sink : 0, ring_mode ? kv.ring_len : 0);
         if (d_span_starts != nullptr) {
             const int num_blks = M >> 2;
             if (num_blks > 0) {
@@ -6095,7 +6500,8 @@ void launch_qsa_forward(
                 qsa_indexer_update_pool_parallel_f32_kernel<<<num_blks, 128, 0, stream>>>(
                     idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l,
                     past_len, first_blk, eff_vram_blocks, t2_idx_l, nullptr, 0, 0xFFFFFFFFu,
-                    t2_idx_i8_l, t2_idx_sc_l);
+                    t2_idx_i8_l, t2_idx_sc_l,
+                    ring_mode ? kv.max_tokens : 0, ring_mode ? kv.ring_sink : 0, ring_mode ? kv.ring_len : 0);
             }
             if (((past_len + M) & 3) != 0) {
                 qsa_indexer_update_tail_only_kernel<<<1, 128, 0, stream>>>(
@@ -6104,8 +6510,15 @@ void launch_qsa_forward(
         } else {
             qsa_indexer_update_pool_kernel<<<1, 128, 0, stream>>>(
                 idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l, idx_sav_l, idx_rep_l, past_len, d_past_len, M,
-                eff_vram_blocks, t2_idx_l, t2_idx_i8_l, t2_idx_sc_l);
+                eff_vram_blocks, t2_idx_l, t2_idx_i8_l, t2_idx_sc_l,
+                ring_mode ? kv.max_tokens : 0, ring_mode ? kv.ring_sink : 0, ring_mode ? kv.ring_len : 0);
         }
+    }
+
+    if (ring_on) {
+        const int tag_ctas = (M + 255) / 256;
+        qsa_ring_update_tags_kernel<<<tag_ctas, 256, 0, stream>>>(
+            kv.slot_logical_pos, past_len, M, kv.max_tokens, kv.ring_sink, kv.ring_len);
     }
 
     const int max_abs_pos = max_end_pos - 1;
@@ -6117,14 +6530,45 @@ void launch_qsa_forward(
 
     if (use_sparse) {
         const int total_graph_blocks = vram_blocks + ((tier2 && tier2->enabled && tier2->has_vram_idx) ? t2_cold_blks : 0);
-        const int score_stride = (d_past_len != nullptr) ? total_graph_blocks : (max_end_pos >> 2);
+        const int score_stride = ring_mode ? vram_blocks
+            : ((d_past_len != nullptr) ? total_graph_blocks : (max_end_pos >> 2));
         qsa_indexer_q_norm_rope_kernel<<<dim3(M, 4), 128, 0, stream>>>(
             idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias, d_span_starts, d_branch_b_idx);
 
         sel_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(M) * 512);
         sel_cnts = sb.alloc_typed<int32_t>(M);
 
-        if ((M > QSA_MAX_DEC_M || coarse_8x) && cublas != nullptr && d_past_len == nullptr && score_stride > 0) {
+        if (ring_mode) {
+            auto* scores = sb.alloc_typed<float>(static_cast<size_t>(M) * score_stride);
+            if (M <= 8) {
+                const int ctas = std::max(1, (vram_blocks + 7) / 8);
+                auto launch_ring_warp = [&]<int MF>() {
+                    qsa_ring_indexer_score_warp_kernel<MF><<<ctas, 256, 0, stream>>>(
+                        idx_q_f32, idx_pool_l, scores, past_len, score_stride, vram_blocks,
+                        kv.slot_logical_pos, kv.ring_sink, kv.ring_len);
+                };
+                switch (M) {
+                    case 1: launch_ring_warp.template operator()<1>(); break;
+                    case 2: launch_ring_warp.template operator()<2>(); break;
+                    case 3: launch_ring_warp.template operator()<3>(); break;
+                    case 4: launch_ring_warp.template operator()<4>(); break;
+                    case 5: launch_ring_warp.template operator()<5>(); break;
+                    case 6: launch_ring_warp.template operator()<6>(); break;
+                    case 7: launch_ring_warp.template operator()<7>(); break;
+                    default: launch_ring_warp.template operator()<8>(); break;
+                }
+            } else {
+                const int score_ctas = std::max(1, (vram_blocks + 255) / 256);
+                dim3 grid_sc(score_ctas, M);
+                qsa_ring_indexer_score_blocks_kernel<<<grid_sc, 256, 0, stream>>>(
+                    idx_q_f32, idx_pool_l, scores, past_len, M, score_stride, vram_blocks,
+                    kv.slot_logical_pos, kv.ring_sink, kv.ring_len);
+            }
+            qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
+                scores, sel_blks, sel_cnts, past_len, d_past_len, M, score_stride, 1,
+                nullptr, 0, 0, nullptr, 0, nullptr, nullptr, nullptr, false,
+                ModelConfig::QSA_IDX_TOPK_BLOCKS, d_branch_b_idx);
+        } else if ((M > QSA_MAX_DEC_M || coarse_8x) && cublas != nullptr && d_past_len == nullptr && score_stride > 0) {
             // Bounded-memory tiled Tensor-Core scoring + Top-512 selection (works across VRAM + Tier-2 up to 2M+ ctx!)
             const int total_q = M * 4 * 128;
             const int n_vram_b = std::min(score_stride, eff_vram_blocks);
@@ -6541,6 +6985,28 @@ void launch_qsa_forward(
                     sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
             }
 #endif
+            launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
+            if (qsa.lora.active() && out_f32 != nullptr) {
+                launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/false, out_f32, lin_scratch, M, cublas, stream);
+            }
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    if (ring_mode) {
+        const bool dec_style = (M <= QSA_MAX_DEC_M && !coarse_8x);
+        qsa_ring_attend_gate_kernel<<<dim3(M, 16), 256, 0, stream>>>(
+            q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
+            sel_blks, sel_cnts, dec_style ? qsa.o_proj.suh : nullptr, attn_f16,
+            past_len, M, use_sparse, kv.max_tokens,
+            kv.slot_logical_pos, kv.ring_sink, kv.ring_len);
+        if (dec_style) {
+            launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
+            if (qsa.lora.active() && out_f32 != nullptr) {
+                launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/true, out_f32, lin_scratch, M, cublas, stream);
+            }
+        } else {
             launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
             if (qsa.lora.active() && out_f32 != nullptr) {
                 launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/false, out_f32, lin_scratch, M, cublas, stream);
