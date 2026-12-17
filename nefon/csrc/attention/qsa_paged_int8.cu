@@ -75,6 +75,17 @@ static inline bool qsa_lora_batch_enabled() {
     }();
     return enabled;
 }
+
+// Cached env toggle for hoisting the split-KV KVarN inverse FWHT into the merge kernel
+// (default on; =0 restores the per-split baseline). Override >= 0 bypasses cached env.
+static inline bool qsa_kvarn_hoist_wht_enabled(int override_val = -1) {
+    if (override_val >= 0) return override_val != 0;
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_KVARN_HOIST_WHT");
+        return s ? (std::atoi(s) != 0) : true;
+    }();
+    return enabled;
+}
 // ---------------------------------------------------------------------------
 // Interleaved-MRoPE position override (multimodal prompts)
 //
@@ -2277,6 +2288,7 @@ void qsa_gqa8_splitkv_attend_kernel(
     *reinterpret_cast<float4*>(p_acc + slot * D + d0 + 4) = make_float4(av4, av5, av6, av7);
 }
 
+template <bool INV_KVARN_WHT = false>
 __global__ __launch_bounds__(256)
 void qsa_gqa8_splitkv_merge_gate_wht_kernel(
     const float* __restrict__ p_max,     // [M, 16, S_SPLITS]
@@ -2317,7 +2329,23 @@ void qsa_gqa8_splitkv_merge_gate_wht_kernel(
         }
     }
 
-    const float o_val = g_acc / fmaxf(g_sum, 1e-12f);
+    float o_val = g_acc / fmaxf(g_sum, 1e-12f);
+    __shared__ float s_gated[D];
+    if constexpr (INV_KVARN_WHT) {
+        s_gated[tid] = o_val;
+        __syncthreads();
+        if (warp == 0) {
+            constexpr int V = D / 32;
+            float o_vec[V];
+#pragma unroll
+            for (int i = 0; i < V; ++i) o_vec[i] = s_gated[lane * V + i];
+            kvarn::fwht_warp<D>(o_vec, lane);
+#pragma unroll
+            for (int i = 0; i < V; ++i) s_gated[lane * V + i] = o_vec[i];
+        }
+        __syncthreads();
+        o_val = s_gated[tid];
+    }
     const float g_val = __half2float(gate_buf[(static_cast<size_t>(m) * 16 + qh) * D + tid]);
     const float gated = o_val * (1.0f / (1.0f + __expf(-g_val)));
 
@@ -2326,7 +2354,6 @@ void qsa_gqa8_splitkv_merge_gate_wht_kernel(
         return;
     }
 
-    __shared__ float s_gated[D];
     const half gh = __float2half(gated);
     s_gated[tid] = __half2float(__hmul(gh, o_suh[qh * D + tid]));
     __syncthreads();
@@ -4909,7 +4936,8 @@ void qsa_kvarn_flush_tail_if_full_dpos_kernel(
     uint8_t* __restrict__ kvarn_tiles,
     const int32_t* __restrict__ d_past_len,
     int M,
-    int max_tokens)
+    int max_tokens,
+    bool use_pp_scale = true)
 {
     const int pos0 = *d_past_len;
     const int tile0 = pos0 >> 7;
@@ -4976,22 +5004,14 @@ void qsa_kvarn_flush_tail_if_full_dpos_kernel(
     __syncthreads();
 
     uint8_t* k_packed_base = tile_out + L.k_packed_off;
+    const half* k_s_col_h = reinterpret_cast<const half*>(tile_out + L.k_s_col_off);
+    const half* k_zp_h = reinterpret_cast<const half*>(tile_out + L.k_zp_off);
+    half* k_s_row_out = reinterpret_cast<half*>(tile_out + L.k_s_row_off);
     for (int r = warp; r < G; r += 8) {
-        const float inv_sr = 1.0f / sr_best[r];
-        const float* row_rot = rot + r * D;
-        uint8_t* dst_row = k_packed_base + r * L.k_row_bytes;
-        uint32_t qv[V];
-#pragma unroll
-        for (int i = 0; i < V; ++i) {
-            const int d = lane * V + i;
-            float bal = row_rot[d] * inv_sr / sc_best[d];
-            float qf = rintf((bal - rtn_zp_s[d]) / rtn_scale_s[d]);
-            qv[i] = static_cast<uint32_t>(fminf(fmaxf(qf, 0.0f), 15.0f));
-        }
-        uint32_t packed =
-            qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12) |
-            (qv[4] << 16) | (qv[5] << 20) | (qv[6] << 24) | (qv[7] << 28);
-        reinterpret_cast<uint32_t*>(dst_row)[lane] = packed;
+        kvarn::kvarn_pack_k_row<D, 4>(
+            rot + r * D, sc_best, sr_best[r], rtn_scale_s, rtn_zp_s,
+            k_packed_base + r * L.k_row_bytes,
+            k_s_col_h, k_zp_h, k_s_row_out, r, lane, use_pp_scale);
     }
     __syncthreads();
 
@@ -5071,8 +5091,10 @@ void launch_qsa_kvarn_write_and_flush(
     const int32_t* d_past_len,
     int max_tokens,
     kvarn::KVarNMode mode,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int pp_scale_override)
 {
+    const bool use_pp_scale = kvarn::kvarn_pp_scale_enabled(pp_scale_override);
     constexpr int D = 256;
     constexpr int kv_stride = 2 * D;
     const int v_bits = (mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
@@ -5084,10 +5106,10 @@ void launch_qsa_kvarn_write_and_flush(
             k_new, v_new, k_sink, v_sink, k_tail, v_tail, d_past_len, max_tokens);
         if (v_bits == 2) {
             qsa_kvarn_flush_tail_if_full_dpos_kernel<2><<<dim3(1, 2), 256, 0, stream>>>(
-                k_tail, v_tail, rot_scratch, kvarn_tiles, d_past_len, M, max_tokens);
+                k_tail, v_tail, rot_scratch, kvarn_tiles, d_past_len, M, max_tokens, use_pp_scale);
         } else {
             qsa_kvarn_flush_tail_if_full_dpos_kernel<4><<<dim3(1, 2), 256, 0, stream>>>(
-                k_tail, v_tail, rot_scratch, kvarn_tiles, d_past_len, M, max_tokens);
+                k_tail, v_tail, rot_scratch, kvarn_tiles, d_past_len, M, max_tokens, use_pp_scale);
         }
         return;
     }
@@ -5119,12 +5141,12 @@ void launch_qsa_kvarn_write_and_flush(
                 kvarn::kvarn_quantize_tiles_kernel<256, 4, 2, half, true><<<dim3(1, 2), 256, 0, stream>>>(
                     k_tail + static_cast<size_t>(half_off) * kv_stride,
                     v_tail + static_cast<size_t>(half_off) * kv_stride,
-                    kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+                    kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id, use_pp_scale);
             } else {
                 kvarn::kvarn_quantize_tiles_kernel<256, 4, 4, half, true><<<dim3(1, 2), 256, 0, stream>>>(
                     k_tail + static_cast<size_t>(half_off) * kv_stride,
                     v_tail + static_cast<size_t>(half_off) * kv_stride,
-                    kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+                    kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id, use_pp_scale);
             }
         }
     }
@@ -5140,12 +5162,12 @@ void launch_qsa_kvarn_write_and_flush(
                 kvarn::kvarn_quantize_tiles_kernel<256, 4, 2, half, false><<<dim3(safe_tiles, 2), 256, 0, stream>>>(
                     k_new + static_cast<size_t>(src_off) * kv_stride,
                     v_new + static_cast<size_t>(src_off) * kv_stride,
-                    kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+                    kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id, use_pp_scale);
             } else {
                 kvarn::kvarn_quantize_tiles_kernel<256, 4, 4, half, false><<<dim3(safe_tiles, 2), 256, 0, stream>>>(
                     k_new + static_cast<size_t>(src_off) * kv_stride,
                     v_new + static_cast<size_t>(src_off) * kv_stride,
-                    kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+                    kv_stride, D, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id, use_pp_scale);
             }
         }
         const int cnt = batch_tiles * 128;
@@ -5275,7 +5297,8 @@ void qsa_gqa8_splitkv_kvarn_attend_kernel(
     float* __restrict__ p_acc,
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int M, int S_SPLITS, bool sparse,
-    const int32_t* __restrict__ d_branch_b_idx = nullptr)
+    const int32_t* __restrict__ d_branch_b_idx = nullptr,
+    bool hoist_wht = false)
 {
     constexpr int D = 256;
     constexpr int V = 8;
@@ -5357,7 +5380,7 @@ void qsa_gqa8_splitkv_kvarn_attend_kernel(
         }
     }
 
-    if (sum_e > 0.0f) {
+    if (!hoist_wht && sum_e > 0.0f) {
         kvarn::fwht_warp<D>(acc, lane);
     }
 
@@ -6190,7 +6213,8 @@ void launch_qsa_forward(
     const int32_t* d_branch_b_idx,
     const QsaBatchDesc* batch_desc,
     int kv_base_offset,
-    half* idx_raw_override
+    half* idx_raw_override,
+    int hoist_wht_override
 ) {
     const bool is_batch      = (batch_desc != nullptr);
     const bool photon_mode_a = (!is_batch && photon != nullptr && photon->skip_layer != nullptr && !photon->mode_b_recgen);
@@ -6319,7 +6343,7 @@ void launch_qsa_forward(
                 0, nullptr, M, S_SPLITS, true,
                 kv.max_tokens, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, 0.0f, nullptr, batch_desc->d_past_len, batch_desc->d_kv_base);
-            qsa_gqa8_splitkv_merge_gate_wht_kernel<<<dim3(M, 16), 256, 0, stream>>>(
+            qsa_gqa8_splitkv_merge_gate_wht_kernel<false><<<dim3(M, 16), 256, 0, stream>>>(
                 p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
         } else {
             qsa_gqa_int8_attend_gate_kernel<<<dim3(M, 16), 256, 0, stream>>>(
@@ -6929,19 +6953,25 @@ void launch_qsa_forward(
             auto* p_max = sb.alloc_typed<float>(n_slots);
             auto* p_sum = sb.alloc_typed<float>(n_slots);
             auto* p_acc = sb.alloc_typed<float>(n_slots * ModelConfig::QSA_HEAD_DIM);
+            const bool hoist_wht = qsa_kvarn_hoist_wht_enabled(hoist_wht_override);
             if (v_bits == 2) {
                 qsa_gqa8_splitkv_kvarn_attend_kernel<2><<<dim3(S_SPLITS, 2, M), 256, 0, stream>>>(
                     q_f32, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
                     sel_blks, sel_cnts, p_max, p_sum, p_acc,
-                    past_len, d_past_len, M, S_SPLITS, use_sparse, d_branch_b_idx);
+                    past_len, d_past_len, M, S_SPLITS, use_sparse, d_branch_b_idx, hoist_wht);
             } else {
                 qsa_gqa8_splitkv_kvarn_attend_kernel<4><<<dim3(S_SPLITS, 2, M), 256, 0, stream>>>(
                     q_f32, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
                     sel_blks, sel_cnts, p_max, p_sum, p_acc,
-                    past_len, d_past_len, M, S_SPLITS, use_sparse, d_branch_b_idx);
+                    past_len, d_past_len, M, S_SPLITS, use_sparse, d_branch_b_idx, hoist_wht);
             }
-            qsa_gqa8_splitkv_merge_gate_wht_kernel<<<dim3(M, 16), 256, 0, stream>>>(
-                p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
+            if (hoist_wht) {
+                qsa_gqa8_splitkv_merge_gate_wht_kernel<true><<<dim3(M, 16), 256, 0, stream>>>(
+                    p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
+            } else {
+                qsa_gqa8_splitkv_merge_gate_wht_kernel<false><<<dim3(M, 16), 256, 0, stream>>>(
+                    p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
+            }
             launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
             if (qsa.lora.active() && out_f32 != nullptr) {
                 launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/true, out_f32, lin_scratch, M, cublas, stream);
@@ -7045,7 +7075,7 @@ void launch_qsa_forward(
                 nullptr, nullptr,
                 t2_b2s_l, t2_ck_l, t2_cv_l, t2_cks_l, t2_cvs_l,
                 t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l);
-            qsa_gqa8_splitkv_merge_gate_wht_kernel<<<dim3(M, 16), 256, 0, stream>>>(
+            qsa_gqa8_splitkv_merge_gate_wht_kernel<false><<<dim3(M, 16), 256, 0, stream>>>(
                 p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
         } else {
             qsa_gqa_int8_attend_gate_kernel<<<dim3(M, 16), 256, 0, stream>>>(

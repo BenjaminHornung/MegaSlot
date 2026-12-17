@@ -385,7 +385,8 @@ void launch_qsa_kvarn_write_and_flush(
     const int32_t* d_past_len,
     int max_tokens,
     kvarn::KVarNMode mode,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int pp_scale_override = -1
 );
 
 void launch_qsa_lora_qkv_add(
@@ -439,7 +440,8 @@ void launch_qsa_forward(
     const int32_t* d_branch_b_idx = nullptr,      // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
     const QsaBatchDesc* batch_desc = nullptr,     // optional continuous-batching per-slot descriptor (M=1..8 independent reqs)
     int kv_base_offset = 0,                       // optional page-aligned KV offset for single-slot prefill into slot s > 0
-    half* idx_raw_override = nullptr              // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
+    half* idx_raw_override = nullptr,             // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
+    int hoist_wht_override = -1                   // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
