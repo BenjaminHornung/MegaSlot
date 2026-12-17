@@ -5,12 +5,31 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <cstdint>
+#include <cstdlib>
 
+#include "nontemporal_load.cuh"
 #include "hyperfold_config.hpp"
 #include "kvarn_kv.cuh"
 #include "model_weights.cuh"
 
 namespace hf {
+
+// Cached opt-in for streaming weight loads (NEFON_HIP_NONTEMPORAL_W, default 0).
+// nt_override is a test hook: -1 = env + small-M rule, 0 = force cached, 1 = force NT.
+inline bool nefon_nontemporal_weight_loads(int M, int nt_override = -1) {
+    if (M > 8) return false;
+    if (nt_override >= 0) return nt_override != 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_HIP_NONTEMPORAL_W");
+        return s != nullptr && std::atoi(s) != 0;
+    }();
+    return enabled && M <= 8;
+#else
+    (void)M;
+    return false;
+#endif
+}
 
 struct PhotonGdnLayerGate;
 struct QsaPhotonCoarseHooks;
@@ -125,7 +144,8 @@ void launch_exl3_linear_decode(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 void launch_exl3_linear_full_decode(
@@ -147,7 +167,8 @@ void launch_exl3_linear(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 // Regime B (M >= 32) Smem-staged 142-TFLOPS EXL3 mul1 Prefill GEMM with fused WHT-128 + svh epilogue.
@@ -180,7 +201,8 @@ void launch_exl3_linear_prerotated(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 // Fused multi-projection 6-bpw EXL3 linear sharing the same input x (M <= 8, count in 2..4).
@@ -203,7 +225,8 @@ void launch_exl3_multi_linear_6bit(
     void* scratch,
     const Exl3MultiProj6& spec,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 void launch_moe_decode_verify(
@@ -215,7 +238,8 @@ void launch_moe_decode_verify(
     cudaStream_t stream,
     cudaStream_t stream_aux = nullptr,
     cudaEvent_t ev_fork = nullptr,
-    cudaEvent_t ev_join = nullptr
+    cudaEvent_t ev_join = nullptr,
+    int nt_override = -1
 );
 
 // General MoE forward (handles any M >= 1; chunks M > 8 into verified micro-batches until M2 Regime B)
@@ -228,7 +252,8 @@ void launch_moe_forward(
     cudaStream_t stream,
     cudaStream_t stream_aux = nullptr,
     cudaEvent_t ev_fork = nullptr,
-    cudaEvent_t ev_join = nullptr
+    cudaEvent_t ev_join = nullptr,
+    int nt_override = -1
 );
 
 // ============================================================================
@@ -261,7 +286,8 @@ void launch_gated_residual_mix(
     void* scratch,
     cublasHandle_t cublas,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 void launch_gated_residual_apply(
