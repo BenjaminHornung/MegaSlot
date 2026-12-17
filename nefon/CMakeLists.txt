@@ -96,6 +96,7 @@ set(NEFON_HOST_SOURCES
     csrc/server/http_server.cpp
     csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
+    csrc/dsv41/dsv41_tokenizer.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
 )
@@ -365,6 +366,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_inkling2_engine PRIVATE nefon_core)
     add_test(NAME inkling2_engine COMMAND test_inkling2_engine)
     set_tests_properties(inkling2_engine PROPERTIES LABELS "gpu")
+
+    add_executable(test_dsv41_tokenizer tests/test_dsv41_tokenizer.cpp)
+    target_link_libraries(test_dsv41_tokenizer PRIVATE nefon_core)
+    add_test(NAME dsv41_tokenizer COMMAND test_dsv41_tokenizer)
 
     add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)

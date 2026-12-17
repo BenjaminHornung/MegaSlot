@@ -18,6 +18,7 @@ enum class ModelArch : uint8_t {
     Qwen4_35B_A3B = 0,
     Inkling2_Loop = 1,
     Qwen4Exp      = 2,
+    DeepSeekV41   = 3,
 };
 
 // If `model_path` is a directory containing a GGUF checkpoint (ignoring dspark/mmproj auxiliary GGUFs),
@@ -84,10 +85,18 @@ inline ModelArch detect_model_arch(const std::string& model_path) {
         if (mt == "inkling2_loop" || mt == "inkling2_loop_text") {
             return ModelArch::Inkling2_Loop;
         }
+        if (mt == "deepseek_v41" || mt == "deepseek_v41_text") {
+            return ModelArch::DeepSeekV41;
+        }
         if (j.contains("architectures") && j["architectures"].is_array()) {
             for (const auto& a : j["architectures"]) {
-                if (a.is_string() && a.get<std::string>().find("Inkling2Loop") != std::string::npos) {
+                if (!a.is_string()) continue;
+                const std::string as = a.get<std::string>();
+                if (as.find("Inkling2Loop") != std::string::npos) {
                     return ModelArch::Inkling2_Loop;
+                }
+                if (as.find("DeepseekV41") != std::string::npos) {
+                    return ModelArch::DeepSeekV41;
                 }
             }
         }
