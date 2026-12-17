@@ -2,6 +2,7 @@
 #include "nemochonk_kernels.cuh"
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 
@@ -16,6 +18,7 @@
 #include "win_compat.hpp"
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace hf {
@@ -166,6 +169,87 @@ bool nemochonk_statetier_int8_enabled() {
     return s != nullptr && s[0] != '\0' && std::atoi(s) != 0;
 }
 
+bool resolve_bool_env(const char* env_name, bool default_val) {
+    const char* s = std::getenv(env_name);
+    if (!s || !s[0]) return default_val;
+    std::string low(s);
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (low == "0" || low == "off" || low == "false" || low == "no") return false;
+    if (low == "1" || low == "on" || low == "true" || low == "yes") return true;
+    return std::atoi(s) != 0;
+}
+
+NemoChonkKvMode resolve_kv_mode(const std::string& opt_mode, int max_seq_len) {
+    const char* env = std::getenv("NEFON_NEMOCHONK_KV_MODE");
+    std::string mode = (env && env[0]) ? std::string(env) : opt_mode;
+    for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (mode == "k4v2" || mode == "kvarn" || mode == "kvarn-k4v2" || mode == "kvarn_k4v2") {
+        return NemoChonkKvMode::K4V2;
+    }
+    if (mode == "fp8") {
+        return NemoChonkKvMode::FP8;
+    }
+    // Auto (or empty): FP8 for < 64K context, K4V2 for >= 64K context
+    return (max_seq_len >= 65536) ? NemoChonkKvMode::K4V2 : NemoChonkKvMode::FP8;
+}
+
+size_t detect_available_host_ram_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) {
+        return static_cast<size_t>(ms.ullAvailPhys);
+    }
+    return 0ULL;
+#else
+    std::ifstream is("/proc/meminfo");
+    if (is) {
+        std::string key;
+        uint64_t kb = 0;
+        std::string unit;
+        while (is >> key >> kb) {
+            std::getline(is, unit);
+            if (key == "MemAvailable:") {
+                return static_cast<size_t>(kb) * 1024ULL;
+            }
+        }
+    }
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long psize = ::sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0) {
+        return static_cast<size_t>(pages) * static_cast<size_t>(psize);
+    }
+    return 0ULL;
+#endif
+}
+
+size_t resolve_moe_ram_budget_bytes(float opt_moe_ram_gib) {
+    if (const char* s = std::getenv("NEFON_NEMOCHONK_MOE_RAM_GIB"); s != nullptr && s[0] != '\0') {
+        char* end = nullptr;
+        const double gib = std::strtod(s, &end);
+        if (end != s && std::isfinite(gib) && gib >= 0.0) {
+            return static_cast<size_t>(gib * 1024.0 * 1024.0 * 1024.0);
+        }
+    }
+    if (opt_moe_ram_gib > 0.0f) {
+        return static_cast<size_t>(double(opt_moe_ram_gib) * 1024.0 * 1024.0 * 1024.0);
+    }
+    const size_t avail = detect_available_host_ram_bytes();
+    constexpr size_t kMinAvail = 24ULL << 30;
+    constexpr size_t kCapBytes = 24ULL << 30;
+    if (avail >= kMinAvail) {
+        return std::min<size_t>(kCapBytes, static_cast<size_t>(double(avail) * 0.55));
+    }
+    return 0ULL;
+}
+
+int resolve_pin_super_experts_env() {
+    if (const char* s = std::getenv("NEFON_NEMOCHONK_PIN_SUPER_EXPERTS"); s != nullptr && s[0] != '\0') {
+        return std::max(0, std::atoi(s));
+    }
+    return 32;
+}
+
 } // namespace
 
 NemoChonkEngine::~NemoChonkEngine() {
@@ -253,6 +337,7 @@ void NemoChonkEngine::release() {
     gdp_decay_shift_ = 0.0f;
     d_gdp_state_q_ = nullptr;
     d_gdp_state_s_ = nullptr;
+    kv_mode_ = NemoChonkKvMode::FP8;
     initialized_ = false;
 }
 
@@ -375,10 +460,122 @@ MatrixWeight NemoChonkEngine::upload_packed_bf16_3(
     const std::string& n0, int r0,
     const std::string& n1, int r1,
     const std::string& n2, int r2,
-    int cols)
+    int cols,
+    bool quantize_fp8)
 {
     const int tot_rows = r0 + r1 + r2;
     const size_t tot_elems = size_t(tot_rows) * size_t(cols);
+
+    if (quantize_fp8 && (cols & 31) == 0) {
+        const int ng = cols >> 5;
+        const size_t tot_blocks = size_t(tot_rows) * size_t(ng);
+        uint8_t* d_fp8 = arena_.alloc_typed<uint8_t>(tot_elems, n0.c_str(), 256);
+        uint8_t* d_e8  = arena_.alloc_typed<uint8_t>(tot_blocks, (n0 + ".qscale").c_str(), 256);
+
+        auto copy_part_fp8 = [&](const std::string& name, int rows, size_t row_off) {
+            const auto& ti = st_.get_info(name);
+            const void* raw = st_.raw_ptr(name);
+            const size_t ne = size_t(rows) * size_t(cols);
+            const size_t nb = size_t(rows) * size_t(ng);
+            const std::string qname = derive_qscale_name(name);
+            const bool has_qscale = st_.has_tensor(qname);
+            uint8_t* dst_fp8 = d_fp8 + row_off * size_t(cols);
+            uint8_t* dst_e8  = d_e8  + row_off * size_t(ng);
+
+            if (ti.dtype == "F8_E4M3" || ti.dtype == "U8") {
+                if (ti.nbytes < ne) {
+                    throw std::runtime_error("NemoChonkEngine: packed FP8 size mismatch for " + name);
+                }
+                HF_CUDA_CHECK(cudaMemcpy(dst_fp8, raw, ne, cudaMemcpyHostToDevice));
+                if (has_qscale) {
+                    const auto& qi = st_.get_info(qname);
+                    const void* qraw = st_.raw_ptr(qname);
+                    if (qi.dtype == "U8" && qi.nbytes >= nb) {
+                        HF_CUDA_CHECK(cudaMemcpy(dst_e8, qraw, nb, cudaMemcpyHostToDevice));
+                    } else {
+                        std::vector<uint8_t> h_e8(nb, 127);
+                        const size_t qcount = std::min<size_t>(nb, qi.nbytes / 4);
+                        if (qi.dtype == "F32") {
+                            const auto* qf = static_cast<const float*>(qraw);
+                            for (size_t i = 0; i < qcount; ++i) {
+                                uint32_t bits = bitcast_f32_u32(qf[i]);
+                                uint32_t e = (bits >> 23) & 0xFFu;
+                                if (e < 1u) e = 1u;
+                                if (e > 254u) e = 254u;
+                                h_e8[i] = static_cast<uint8_t>(e);
+                            }
+                        }
+                        HF_CUDA_CHECK(cudaMemcpy(dst_e8, h_e8.data(), nb, cudaMemcpyHostToDevice));
+                    }
+                } else {
+                    HF_CUDA_CHECK(cudaMemset(dst_e8, 127, nb));
+                }
+                return;
+            }
+
+            std::vector<uint16_t> converted_bf16;
+            const uint16_t* w_bf16 = nullptr;
+            if (ti.dtype == "BF16") {
+                if (ti.nbytes < ne * sizeof(uint16_t)) {
+                    throw std::runtime_error("NemoChonkEngine: packed BF16 size mismatch for " + name);
+                }
+                w_bf16 = static_cast<const uint16_t*>(raw);
+            } else if (ti.dtype == "F32") {
+                converted_bf16.resize(ne);
+                const auto* s = static_cast<const float*>(raw);
+                for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(s[i]);
+                w_bf16 = converted_bf16.data();
+            } else if (ti.dtype == "F16") {
+                converted_bf16.resize(ne);
+                const auto* s = static_cast<const uint16_t*>(raw);
+                for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(fp16_bits_to_f32(s[i]));
+                w_bf16 = converted_bf16.data();
+            } else {
+                throw std::runtime_error("NemoChonkEngine: unsupported dtype for packed GDP " + name);
+            }
+
+            std::vector<uint8_t> h_fp8(ne);
+            std::vector<uint8_t> h_e8(nb);
+            if (has_qscale) {
+                const auto& qi = st_.get_info(qname);
+                const void* qraw = st_.raw_ptr(qname);
+                std::vector<float> qscale_f32;
+                const float* qs_ptr = nullptr;
+                if (qi.dtype == "F32" && qi.nbytes >= nb * sizeof(float)) {
+                    qs_ptr = static_cast<const float*>(qraw);
+                } else {
+                    qscale_f32.resize(nb, 1.0f);
+                    if (qi.dtype == "BF16") {
+                        const auto* qb = static_cast<const uint16_t*>(qraw);
+                        const size_t cnt = std::min(nb, qi.nbytes / sizeof(uint16_t));
+                        for (size_t i = 0; i < cnt; ++i) qscale_f32[i] = nemochonk_bf16_bits_to_f32(qb[i]);
+                    } else if (qi.dtype == "F16") {
+                        const auto* qh = static_cast<const uint16_t*>(qraw);
+                        const size_t cnt = std::min(nb, qi.nbytes / sizeof(uint16_t));
+                        for (size_t i = 0; i < cnt; ++i) qscale_f32[i] = fp16_bits_to_f32(qh[i]);
+                    } else if (qi.dtype == "U8") {
+                        const auto* qu = static_cast<const uint8_t*>(qraw);
+                        const size_t cnt = std::min(nb, qi.nbytes);
+                        for (size_t i = 0; i < cnt; ++i) qscale_f32[i] = nemochonk_ue8m0_to_f32(qu[i]);
+                    } else {
+                        throw std::runtime_error("NemoChonkEngine: unsupported qscale dtype '" + qi.dtype + "' for " + qname);
+                    }
+                    qs_ptr = qscale_f32.data();
+                }
+                quantize_bf16_with_qscale_to_mxfp8_cpu(w_bf16, qs_ptr, h_fp8.data(), h_e8.data(), rows, cols);
+            } else {
+                quantize_bf16_online_to_mxfp8_cpu(w_bf16, h_fp8.data(), h_e8.data(), rows, cols);
+            }
+            HF_CUDA_CHECK(cudaMemcpy(dst_fp8, h_fp8.data(), ne, cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dst_e8,  h_e8.data(),  nb, cudaMemcpyHostToDevice));
+        };
+
+        copy_part_fp8(n0, r0, 0);
+        copy_part_fp8(n1, r1, size_t(r0));
+        copy_part_fp8(n2, r2, size_t(r0 + r1));
+        return MatrixWeight{d_fp8, d_e8, tot_rows, cols, true};
+    }
+
     uint16_t* d_dst = arena_.alloc_typed<uint16_t>(tot_elems, n0.c_str(), 256);
 
     auto copy_part = [&](const std::string& name, int rows, size_t row_off) {
@@ -550,10 +747,16 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
          opt.backbone_quant == NemoChonkBackboneQuant::Auto);
     const bool q_ffn_and_shexp =
         (opt.backbone_quant != NemoChonkBackboneQuant::BF16);
+    const bool q_gdp =
+        resolve_bool_env("NEFON_NEMOCHONK_GDP_FP8", opt.quantize_gdp_fp8) &&
+        (opt.backbone_quant != NemoChonkBackboneQuant::BF16);
+    const bool q_lm_head =
+        resolve_bool_env("NEFON_NEMOCHONK_LM_HEAD_FP8", opt.quantize_lm_head_fp8) &&
+        (opt.backbone_quant != NemoChonkBackboneQuant::BF16);
 
     d_final_read_logit_ = upload_f32("wide_residual_readout.read_logit", size_t(cfg_.num_residuals));
     d_final_norm_w_     = upload_f32("norm.weight", size_t(cfg_.dim));
-    w_output_           = upload_matrix("output.weight", cfg_.vocab_size, cfg_.dim, /*quantize_fp8=*/false);
+    w_output_           = upload_matrix("output.weight", cfg_.vocab_size, cfg_.dim, q_lm_head);
 
     const int H = cfg_.dim;
     const int R_RES = cfg_.num_residuals;
@@ -579,9 +782,33 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         out.norm_w          = upload_f32(pfx + branch + "_norm.weight", size_t(H));
     };
 
+    auto read_f32_host = [&](const std::string& name, size_t expected_elems) -> std::vector<float> {
+        const auto& ti = st_.get_info(name);
+        const void* raw = st_.raw_ptr(name);
+        size_t ne = 1;
+        for (int64_t d : ti.shape) ne *= size_t(d);
+        if (expected_elems > 0 && ne != expected_elems) {
+            return {};
+        }
+        std::vector<float> out(ne);
+        if (ti.dtype == "F32") {
+            std::memcpy(out.data(), raw, ne * sizeof(float));
+        } else if (ti.dtype == "BF16") {
+            const auto* s = static_cast<const uint16_t*>(raw);
+            for (size_t i = 0; i < ne; ++i) out[i] = nemochonk_bf16_bits_to_f32(s[i]);
+        } else if (ti.dtype == "F16") {
+            const auto* s = static_cast<const uint16_t*>(raw);
+            for (size_t i = 0; i < ne; ++i) out[i] = fp16_bits_to_f32(s[i]);
+        } else {
+            return {};
+        }
+        return out;
+    };
+
     blocks_.resize(size_t(cfg_.num_blocks));
     blk_indexer_ordinal_.assign(size_t(cfg_.num_blocks), -1);
     num_indexer_layers_ = 0;
+    std::vector<std::vector<float>> moe_router_biases_host(size_t(cfg_.num_moe_layers) + 1);
 
     for (int b = 0; b < cfg_.num_blocks; ++b) {
         auto& bw = blocks_[b];
@@ -595,11 +822,11 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                 mp + "attention.wq.weight", gdp_q_dim,
                 mp + "attention.wk.weight", gdp_k_dim,
                 mp + "attention.wv.weight", gdp_v_dim,
-                H);
-            bw.gdp_wo_gate = upload_matrix(mp + "attention.wo_gate.weight", gdp_vo_dim, H, false);
+                H, q_gdp);
+            bw.gdp_wo_gate = upload_matrix(mp + "attention.wo_gate.weight", gdp_vo_dim, H, q_gdp);
             bw.gdp_w_decay = upload_matrix(mp + "attention.w_decay.weight", V_H, H, false);
             bw.gdp_w_beta  = upload_matrix(mp + "attention.w_beta.weight", V_H * R_HH, H, false);
-            bw.gdp_wo      = upload_matrix(mp + "attention.wo.weight", H, gdp_vo_dim, false);
+            bw.gdp_wo      = upload_matrix(mp + "attention.wo.weight", H, gdp_vo_dim, q_gdp);
             bw.gdp_conv_w  = upload_packed_f32_3(
                 mp + "attention.q_conv1d.weight", size_t(gdp_q_dim) * size_t(CK),
                 mp + "attention.k_conv1d.weight", size_t(gdp_k_dim) * size_t(CK),
@@ -642,6 +869,10 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             bw.gate                = upload_matrix(ep + "gate.weight", cfg_.moe_num_experts, H, false);
             if (st_.has_tensor(ep + "router_biases")) {
                 bw.router_biases   = upload_f32(ep + "router_biases", size_t(cfg_.moe_num_experts));
+                if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
+                    moe_router_biases_host[size_t(spec.moe_ordinal)] =
+                        read_f32_host(ep + "router_biases", size_t(cfg_.moe_num_experts));
+                }
             }
             bw.routed_down         = upload_matrix(ep + "routed_expert_down_proj.weight", cfg_.moe_latent_dim, H, false);
             bw.routed_norm         = upload_f32(ep + "routed_expert_norm.weight", size_t(cfg_.moe_latent_dim));
@@ -686,6 +917,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             mtp_.gate = upload_matrix(p + "gate.weight", cfg_.moe_num_experts, H, false);
             if (st_.has_tensor(p + "router_biases")) {
                 mtp_.router_biases = upload_f32(p + "router_biases", size_t(cfg_.moe_num_experts));
+                moe_router_biases_host[size_t(cfg_.num_moe_layers)] =
+                    read_f32_host(p + "router_biases", size_t(cfg_.moe_num_experts));
             }
             mtp_.routed_down = upload_matrix(p + "routed_expert_down_proj.weight", cfg_.moe_latent_dim, H, false);
             mtp_.routed_norm = upload_f32(p + "routed_expert_norm.weight", size_t(cfg_.moe_latent_dim));
@@ -719,7 +952,10 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         d_gdp_conv_hist_  = arena_.alloc_typed<float>(std::max<size_t>(1, size_t(MAX_SPEC_K) * gdp_conv_elems_), "gdp_conv_hist");
     }
 
-    dsa_kv_row_bytes_    = dsa_kv_row_bytes(cfg_.head_dim);
+    kv_mode_             = resolve_kv_mode(opt.kv_cache_mode, max_seq_len_);
+    dsa_kv_row_bytes_    = (kv_mode_ == NemoChonkKvMode::K4V2)
+        ? dsa_kv_row_bytes_k4v2(cfg_.head_dim)
+        : dsa_kv_row_bytes(cfg_.head_dim);
     dsa_idx_k_row_bytes_ = dsa_idx_k_row_bytes(cfg_.dsa_head_dim);
     dsa_kv_layer_bytes_  = size_t(max_seq_len_) * dsa_kv_row_bytes_;
     dsa_idx_k_layer_bytes_ = size_t(max_seq_len_) * dsa_idx_k_row_bytes_;
@@ -815,13 +1051,43 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             ? ((arena_.capacity() - arena_.used() - 4096) & ~255ULL)
             : 0;
         void* moe_vram_base = arena_.alloc(moe_vram_rem, "moe_tier0_vram_cache", 256);
-        const size_t moe_ram_bytes = (opt.moe_ram_gib > 0.0f)
-            ? static_cast<size_t>(double(opt.moe_ram_gib) * 1024.0 * 1024.0 * 1024.0)
-            : 0ULL;
+        const size_t moe_ram_bytes = resolve_moe_ram_budget_bytes(opt.moe_ram_gib);
         moe_pool_.init(st_, cfg_, moe_vram_base, moe_vram_rem, moe_ram_bytes,
                        opt.cpu_threads, mtp_has_moe_experts, MS);
         if (opt.moe_tail_skip && moe_pool_.tail_skip_thresh() <= 0.0f) {
             moe_pool_.set_tail_skip_thresh(0.02f);
+        }
+
+        // Pin top-K_pin highest-prior-bias experts per MoE layer via super-expert protection mask
+        const int num_pool_layers = moe_pool_.num_layers();
+        const int tier0_slots_per_layer =
+            (num_pool_layers > 0) ? (moe_pool_.stats().vram_slots / num_pool_layers) : 0;
+        const int raw_k_pin = resolve_pin_super_experts_env();
+        const int k_pin = std::min({raw_k_pin, tier0_slots_per_layer / 2, cfg_.moe_num_experts, 512});
+        if (k_pin > 0) {
+            std::vector<int> order(size_t(cfg_.moe_num_experts));
+            for (int l = 0; l < num_pool_layers; ++l) {
+                if (size_t(l) >= moe_router_biases_host.size()) break;
+                const auto& biases = moe_router_biases_host[size_t(l)];
+                if (int(biases.size()) != cfg_.moe_num_experts) continue;
+                std::iota(order.begin(), order.end(), 0);
+                std::partial_sort(
+                    order.begin(), order.begin() + k_pin, order.end(),
+                    [&biases](int a, int b) {
+                        if (biases[size_t(a)] != biases[size_t(b)]) {
+                            return biases[size_t(a)] > biases[size_t(b)];
+                        }
+                        return a < b;
+                    });
+                uint32_t mask[16] = {};
+                for (int i = 0; i < k_pin; ++i) {
+                    const int e = order[size_t(i)];
+                    if (e >= 0 && e < 512) {
+                        mask[e >> 5] |= (1u << (e & 31));
+                    }
+                }
+                moe_pool_.set_super_expert_mask(l, mask);
+            }
         }
     }
     arena_.freeze();
@@ -854,7 +1120,9 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
     if (!opt.prefix_disk_spill_dir.empty() && kv_block_payload_bytes_ > 0) {
         const size_t disk_budget = std::max<size_t>(4ULL << 30, prefix_kv_bytes_budget_ * 4ULL);
-        const uint32_t spill_tag = statetier_int8_ ? 0x38u : 0u;
+        const uint32_t spill_tag =
+            (statetier_int8_ ? 0x38u : 0u) |
+            ((kv_mode_ == NemoChonkKvMode::K4V2) ? 0x4200u : 0u);
         disk_spill_.init(opt.prefix_disk_spill_dir, disk_budget,
                          kv_block_payload_bytes_, state_payload_bytes_, spill_tag);
     }
@@ -1060,7 +1328,11 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
     launch_linear(bw.dsa_wq, d_mixed_, d_dsa_q_, M, false, d_scratch_bf16_, cublas_, stream_);
     launch_linear(bw.dsa_wk, d_mixed_, d_dsa_k_, M, false, d_scratch_bf16_, cublas_, stream_);
     launch_linear(bw.dsa_wv, d_mixed_, d_dsa_v_, M, false, d_scratch_bf16_, cublas_, stream_);
-    launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_);
+    if (kv_mode_ == NemoChonkKvMode::K4V2) {
+        launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_);
+    } else {
+        launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_);
+    }
 
     if (spec.has_indexer) {
         const int idx_o = blk_indexer_ordinal_[spec.block_idx];
@@ -1092,11 +1364,19 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
         }
     }
 
-    launch_dsa_sparse_mqa_fp8(
-        d_dsa_q_, kv_cache,
-        spec.use_sparse ? d_idx_topk_ : nullptr,
-        spec.use_sparse ? d_idx_counts_ : nullptr,
-        d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_);
+    if (kv_mode_ == NemoChonkKvMode::K4V2) {
+        launch_dsa_sparse_mqa_k4v2(
+            d_dsa_q_, kv_cache,
+            spec.use_sparse ? d_idx_topk_ : nullptr,
+            spec.use_sparse ? d_idx_counts_ : nullptr,
+            d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_);
+    } else {
+        launch_dsa_sparse_mqa_fp8(
+            d_dsa_q_, kv_cache,
+            spec.use_sparse ? d_idx_topk_ : nullptr,
+            spec.use_sparse ? d_idx_counts_ : nullptr,
+            d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_);
+    }
     launch_linear(bw.dsa_wo, d_dsa_attn_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
 }
 
@@ -1717,7 +1997,11 @@ int NemoChonkEngine::draft_mtp(
         launch_linear(mtp_.wq, d_mtp_normed_, d_dsa_q_, 1, false, d_scratch_bf16_, cublas_, stream_);
         launch_linear(mtp_.wk, d_mtp_normed_, d_dsa_k_, 1, false, d_scratch_bf16_, cublas_, stream_);
         launch_linear(mtp_.wv, d_mtp_normed_, d_dsa_v_, 1, false, d_scratch_bf16_, cublas_, stream_);
-        launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, 1, max_seq_len_, D, stream_);
+        if (kv_mode_ == NemoChonkKvMode::K4V2) {
+            launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, 1, max_seq_len_, D, stream_);
+        } else {
+            launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, 1, max_seq_len_, D, stream_);
+        }
 
         launch_layernorm_f32(d_mtp_normed_, mtp_.idx_q_in_norm_w, mtp_.idx_q_in_norm_b,
                              d_idx_q_in_, 1, H, cfg_.mtp_dsa_norm_eps, stream_);
@@ -1731,9 +2015,15 @@ int NemoChonkEngine::draft_mtp(
         launch_dsa_idx_score_topk(
             d_idx_q_, d_idx_w_scaled_, d_mtp_idx_k_cache_, d_idx_scores_, d_idx_topk_, d_idx_counts_,
             kv_pos, 1, idx_h, idx_d, topk, stream_);
-        launch_dsa_sparse_mqa_fp8(
-            d_dsa_q_, d_mtp_kv_cache_, d_idx_topk_, d_idx_counts_,
-            d_dsa_attn_out_, kv_pos, 1, n_heads, D, topk, dsa_scale, stream_);
+        if (kv_mode_ == NemoChonkKvMode::K4V2) {
+            launch_dsa_sparse_mqa_k4v2(
+                d_dsa_q_, d_mtp_kv_cache_, d_idx_topk_, d_idx_counts_,
+                d_dsa_attn_out_, kv_pos, 1, n_heads, D, topk, dsa_scale, stream_);
+        } else {
+            launch_dsa_sparse_mqa_fp8(
+                d_dsa_q_, d_mtp_kv_cache_, d_idx_topk_, d_idx_counts_,
+                d_dsa_attn_out_, kv_pos, 1, n_heads, D, topk, dsa_scale, stream_);
+        }
         launch_linear(mtp_.wo, d_dsa_attn_out_, d_sublayer_y_, 1, false, d_scratch_bf16_, cublas_, stream_);
         launch_vec_add_f32(d_mtp_res_, d_sublayer_y_, d_mtp_res_, size_t(H), stream_);
 
@@ -2174,9 +2464,12 @@ void NemoChonkEngine::save_session(const std::string& path) const {
         throw std::runtime_error("NemoChonkEngine::save_session: failed to open " + tmp_path);
     }
 
+    const bool save_i8_gdp = (statetier_int8_ && gdp_state_elems_ > 0 && d_gdp_state_q_ && d_gdp_state_s_);
+    const bool save_k4v2   = (kv_mode_ == NemoChonkKvMode::K4V2);
+
     SessionHeader hdr{};
     hdr.magic          = kSessionMagic;
-    hdr.version        = (statetier_int8_ && gdp_state_elems_ > 0 && d_gdp_state_q_ && d_gdp_state_s_) ? 2u : 1u;
+    hdr.version        = (save_k4v2 ? 3u : 1u) + (save_i8_gdp ? 1u : 0u);
     hdr.dim            = uint32_t(cfg_.dim);
     hdr.num_blocks     = uint32_t(cfg_.num_blocks);
     hdr.num_gdp_layers = uint32_t(cfg_.num_gdp_layers);
@@ -2203,7 +2496,7 @@ void NemoChonkEngine::save_session(const std::string& path) const {
         os.write(reinterpret_cast<const char*>(tmp.data()), std::streamsize(nbytes));
     };
 
-    if (hdr.version == 2u && gdp_state_elems_ > 0 && d_gdp_state_q_ && d_gdp_state_s_) {
+    if (save_i8_gdp) {
         launch_gdp_state_quant_vaxis_i8(
             d_gdp_state_, d_gdp_state_q_, d_gdp_state_s_,
             gdp_heads_total_, cfg_.gdp_qk_head_dim, cfg_.gdp_v_head_dim, stream_);
@@ -2255,7 +2548,10 @@ bool NemoChonkEngine::load_session(const std::string& path) {
 
     SessionHeader hdr{};
     is.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!is || hdr.magic != kSessionMagic || (hdr.version != 1u && hdr.version != 2u) ||
+    const bool file_k4v2 = (hdr.version == 3u || hdr.version == 4u);
+    const bool file_i8_gdp = (hdr.version == 2u || hdr.version == 4u);
+    if (!is || hdr.magic != kSessionMagic || hdr.version < 1u || hdr.version > 4u ||
+        file_k4v2 != (kv_mode_ == NemoChonkKvMode::K4V2) ||
         hdr.dim != uint32_t(cfg_.dim) ||
         hdr.num_blocks != uint32_t(cfg_.num_blocks) ||
         hdr.num_gdp_layers != uint32_t(cfg_.num_gdp_layers) ||
@@ -2287,7 +2583,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
         return true;
     };
 
-    if (hdr.version == 2u) {
+    if (file_i8_gdp) {
         if (gdp_state_elems_ > 0) {
             if (d_gdp_state_q_ && d_gdp_state_s_) {
                 if (!read_to_dev(d_gdp_state_q_, gdp_state_q_bytes_) ||

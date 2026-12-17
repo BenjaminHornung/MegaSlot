@@ -12,6 +12,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -42,8 +43,8 @@ struct MoeCacheStats {
 //   - Tier 1 (Host RAM): Zero-copy mmap + MADV_WILLNEED over SafetensorsLoader shards + optional
 //                        pinned host pool / ROCm read-only registration up to moe_ram_gib.
 //   - Tier 2 (NVMe mmap):Direct fallback into mmap'd SafetensorsLoader shards.
-//   - 12-thread (configurable cpu_threads) AVX-512 worker pool for concurrent M=1 Tier-1 RAM misses
-//     overlapped with GPU Mixer + SharedExpert + VRAM-hit execution.
+//   - Persistent AVX-512 worker pool (default clamp(hw/2, 4, 16) threads) with async
+//     background dispatch for M=1 Tier-1 RAM misses overlapped with GPU Mixer + SharedExpert + VRAM hits.
 class NemoChonkMoePool {
 public:
     NemoChonkMoePool() = default;
@@ -55,7 +56,7 @@ public:
     // Initialize 3-tier MXFP4 pool from opened SafetensorsLoader.
     // vram_base / vram_bytes: GPU memory slice dedicated to Tier-0 dynamic expert cache.
     // ram_budget_bytes: host RAM budget for Tier-1 prefetch/pinning (0 = auto-detect safe limit).
-    // cpu_threads: worker count for AVX-512 CPU miss pool (0 = default 12, capped at hw concurrency).
+    // cpu_threads: worker count for AVX-512 CPU miss pool (0 = default clamp(hw/2, 4, 16)).
     // include_mtp: if true and mtp_layers.0.experts.* exist, registers MTP as layer cfg.num_moe_layers.
     void init(
         const SafetensorsLoader& st,
@@ -151,6 +152,7 @@ public:
 
 private:
     struct LayerDesc {
+        int layer_idx = 0;
         size_t w1_q_bytes = 0;
         size_t w1_s_bytes = 0;
         size_t w2_q_bytes = 0;
@@ -223,11 +225,18 @@ private:
         int bounce_base, uint8_t* stage_vram_base, ExpPtrs* out_ptrs);
 
     void touch_pure_lru_hits(LayerDesc& ld, const int* hit_ids, int hit_k);
+    bool is_layer_pinned(int layer_idx) const noexcept;
+    void join_async_cpu_dispatch();
 
     NemoChonkConfig cfg_{};
     std::vector<LayerDesc> layers_;
+    std::unique_ptr<std::atomic<uint8_t>[]> layer_pinned_;
+    int layer_pinned_count_ = 0;
     MoeCacheStats stats_{};
+    int device_id_ = 0;
     uint64_t step_clock_ = 0;
+    uint64_t in_flight_since_clock_ = 1;
+    cudaStream_t last_compute_stream_ = nullptr;
     uint64_t desc_batch_idx_ = 0;
     float tail_skip_thresh_ = 0.0f;
     float s2_redirect_thresh_ = 0.0f;
@@ -251,6 +260,7 @@ private:
     int32_t* h_slot_sync_      = nullptr;
     MoeM1RouteRes* h_route_res_ = nullptr;
     MoeM1RouteRes* d_route_res_ = nullptr;
+    int32_t* h_gpu_miss_k_     = nullptr; // [2] pinned host scalars for async H2D
     int32_t* d_gpu_miss_k_     = nullptr;
 
     // Tier-1 background MADV_WILLNEED prefetcher & optional pinned host pool
@@ -259,7 +269,7 @@ private:
     std::mutex reg_mtx_;
     std::shared_mutex reg_rw_mtx_;
     std::atomic<bool> stop_prefetch_{false};
-    std::atomic<bool> inference_active_{false};
+    std::atomic<int>  inference_active_{0};
     std::atomic<size_t> ram_prefetched_bytes_{0};
     std::thread prefetch_thread_;
     std::vector<uint8_t*> pinned_host_slabs_;
@@ -273,11 +283,17 @@ private:
     uint8_t* d_stage_vram_ = nullptr;
     cudaStream_t copy_stream_      = nullptr;
     cudaEvent_t ev_route_done_     = nullptr;
+    cudaEvent_t ev_route_copy_     = nullptr;
+    cudaEvent_t ev_y_cpu_h2d_      = nullptr;
     cudaEvent_t ev_dma_done_       = nullptr;
     cudaEvent_t ev_compute_busy_   = nullptr;
     cudaEvent_t ev_bounce_done_[2] = {nullptr, nullptr};
     cudaEvent_t ev_stage_free_[2]  = {nullptr, nullptr};
     cudaEvent_t ev_desc_h2d_[DESC_RING] = {};
+    bool route_copy_recorded_      = false;
+    bool route_copied_x_           = false;
+    bool y_cpu_h2d_recorded_       = false;
+    cudaStream_t last_y_cpu_stream_ = nullptr;
 
     // Pinned host + device transfer buffers for M=1 and batched M>1 MoE
     int32_t* h_topk_ids_         = nullptr;
@@ -300,14 +316,16 @@ private:
     uint8_t* h_desc_slab_[DESC_RING] = {};
     uint8_t* d_desc_slab_[DESC_RING] = {};
 
-    // 12-thread (configurable) persistent AVX-512 worker pool for Tier-1 RAM misses
-    static constexpr int DEFAULT_CPU_MOE_WORKERS = 12;
-    int    cpu_threads_      = DEFAULT_CPU_MOE_WORKERS;
-    bool   cpu_miss_enabled_ = false;
-    float* h_x_m1_           = nullptr; // [L] pinned host copy of M=1 latent input
-    float* h_y_cpu_m1_       = nullptr; // [L] pinned host output from CPU misses
-    float* d_y_cpu_m1_       = nullptr; // [L] device buffer added into d_y_out_f32
-    std::vector<float> h_inter_cpu_;    // [16 * FF]
+    // Persistent AVX-512 worker pool (default clamp(hw/2, 4, 16)) + async background dispatcher
+    static constexpr int DEFAULT_CPU_MISS_CAP = 6;
+    int    cpu_threads_        = 0;
+    int    cpu_miss_cap_       = DEFAULT_CPU_MISS_CAP;
+    bool   cpu_miss_enabled_   = false;
+    bool   async_cpu_dispatch_ = true;
+    float* h_x_m1_             = nullptr; // [L] pinned host copy of M=1 latent input
+    float* h_y_cpu_m1_         = nullptr; // [L] pinned host output from CPU misses
+    float* d_y_cpu_m1_         = nullptr; // [L] device buffer added into d_y_out_f32
+    std::vector<float> h_inter_cpu_;      // [16 * FF]
 
     struct CpuMoeJob {
         int phase = 0; // 1 = W1 + ClampedReLU2, 2 = W2 + weighted accum
@@ -328,6 +346,24 @@ private:
     std::atomic<uint64_t> cpu_gen_{0};
     std::atomic<int>      cpu_done_{0};
     std::atomic<bool>     cpu_stop_{false};
+
+    // Async background CPU miss dispatcher (worker 0 overlaps ev_route_copy_ sync + CPU AVX-512 with GPU Graph B)
+    std::thread cpu_dispatch_thread_;
+    std::mutex dispatch_mtx_;
+    std::condition_variable dispatch_cv_;
+    bool dispatch_stop_        = false;
+    bool dispatch_pending_     = false;
+    bool dispatch_done_        = false;
+    bool async_cpu_dispatched_ = false;
+    int  dispatch_layer_idx_   = -1;
+    bool dispatch_need_y_sync_ = false;
+    cudaError_t dispatch_err_  = cudaSuccess;
+    int   dispatch_cpu_k_      = 0;
+    int   dispatch_cpu_ids_[16] = {};
+    float dispatch_cpu_w_[16]   = {};
+    int   dispatch_gpu_k_      = 0;
+    int   dispatch_gpu_ids_[16] = {};
+    float dispatch_gpu_w_[16]   = {};
 
     void start_cpu_pool();
     void stop_cpu_pool();

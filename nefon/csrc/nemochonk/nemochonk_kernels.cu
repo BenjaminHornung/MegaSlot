@@ -113,6 +113,14 @@ __device__ __forceinline__ float warp_allreduce_max(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_allreduce_min(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    }
+    return v;
+}
+
 // Converts FP32 to monotonically order-preserving uint32_t key (NaNs map to 0).
 __device__ __forceinline__ uint32_t f32_to_sortable_u32(float f) {
     uint32_t u = bitcast_f32_u32(f);
@@ -211,6 +219,18 @@ __host__ __device__ __forceinline__ int8_t nc_round_clamp_i8(float x) noexcept {
     if (r > 127.0f) r = 127.0f;
 #endif
     return static_cast<int8_t>(static_cast<int>(r));
+}
+
+__host__ __device__ __forceinline__ int nc_round_clamp_int(float x, float lo, float hi) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    float r = rintf(x);
+    r = fminf(fmaxf(r, lo), hi);
+#else
+    float r = std::nearbyintf(x);
+    if (r < lo) r = lo;
+    if (r > hi) r = hi;
+#endif
+    return static_cast<int>(r);
 }
 
 // ============================================================================
@@ -1966,6 +1986,431 @@ void dsa_sparse_mqa_fp8_general_kernel(
 }
 
 // ============================================================================
+// 4b. DSA Group-32 Packed K4V2 (4-bit sym K + 2-bit asym V, 240 B/tok for D=256)
+// ============================================================================
+
+__global__ __launch_bounds__(256)
+void dsa_kv_quant_store_k4v2_d256_kernel(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ kv_cache_bytes,
+    int past_len, int M, int max_seq)
+{
+    constexpr int D = 256;
+    constexpr size_t ROW_BYTES = 240;
+
+    const int m = blockIdx.x;
+    if (m >= M) {
+        return;
+    }
+    const int pos = past_len + m;
+    if (pos < 0 || pos >= max_seq) {
+        return;
+    }
+
+    const int tid = threadIdx.x; // 0..255
+    const int g = tid >> 5;      // 0..7 (group-32)
+    const int lane = tid & 31;   // 0..31
+
+    const float* k_src = k_in + static_cast<size_t>(m) * D;
+    const float* v_src = v_in + static_cast<size_t>(m) * D;
+    uint8_t* row_dst = kv_cache_bytes + static_cast<size_t>(pos) * ROW_BYTES;
+    uint8_t* k_dst = row_dst;            // [128]
+    uint8_t* v_dst = row_dst + 128;      // [64]
+    uint8_t* ks_dst = row_dst + 192;     // [16]
+    uint8_t* vs_dst = row_dst + 208;     // [16]
+    uint8_t* vz_dst = row_dst + 224;     // [16]
+
+    // 1. K: 4-bit symmetric [-7, +7] offset by +8 -> [1..15]
+    const float kv = k_src[tid];
+    const float amax = warp_allreduce_max(fabsf(kv));
+    const float raw_ks = fminf(fmaxf(amax * (1.0f / 7.0f), 1e-6f), 65504.0f);
+    const uint16_t ks_bits = nc_f32_to_fp16_bits(raw_ks);
+    const float ks = nc_fp16_bits_to_f32(ks_bits);
+    const float inv_ks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+    const uint32_t qk = static_cast<uint32_t>(nc_round_clamp_int(kv * inv_ks, -7.0f, 7.0f) + 8);
+    const uint32_t qk_hi = __shfl_down_sync(0xFFFFFFFFu, qk, 1);
+    if ((lane & 1) == 0) {
+        k_dst[tid >> 1] = static_cast<uint8_t>((qk & 0xFu) | ((qk_hi & 0xFu) << 4));
+    }
+    if (lane == 0) {
+        dev_memcpy(ks_dst + g * sizeof(uint16_t), &ks_bits, sizeof(uint16_t));
+    }
+
+    // 2. V: 2-bit asymmetric [0..3] with FP16 scale + FP16 zero-point
+    const float vv = v_src[tid];
+    const float vmin = warp_allreduce_min(vv);
+    const float vmax = warp_allreduce_max(vv);
+    const uint16_t vz_bits = nc_f32_to_fp16_bits(fminf(fmaxf(vmin, -65504.0f), 65504.0f));
+    const float vz = nc_fp16_bits_to_f32(vz_bits);
+    const float raw_vs = fminf(fmaxf((vmax - vz) * (1.0f / 3.0f), 1e-6f), 65504.0f);
+    const uint16_t vs_bits = nc_f32_to_fp16_bits(raw_vs);
+    const float vs = nc_fp16_bits_to_f32(vs_bits);
+    const float inv_vs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
+    const uint32_t qv0 = static_cast<uint32_t>(nc_round_clamp_int((vv - vz) * inv_vs, 0.0f, 3.0f));
+    const uint32_t qv1 = __shfl_down_sync(0xFFFFFFFFu, qv0, 1);
+    const uint32_t qv2 = __shfl_down_sync(0xFFFFFFFFu, qv0, 2);
+    const uint32_t qv3 = __shfl_down_sync(0xFFFFFFFFu, qv0, 3);
+    if ((lane & 3) == 0) {
+        v_dst[tid >> 2] = static_cast<uint8_t>(
+            (qv0 & 3u) | ((qv1 & 3u) << 2) | ((qv2 & 3u) << 4) | ((qv3 & 3u) << 6));
+    }
+    if (lane == 0) {
+        dev_memcpy(vs_dst + g * sizeof(uint16_t), &vs_bits, sizeof(uint16_t));
+        dev_memcpy(vz_dst + g * sizeof(uint16_t), &vz_bits, sizeof(uint16_t));
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dsa_kv_quant_store_k4v2_general_kernel(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ kv_cache_bytes,
+    int past_len, int M, int max_seq, int D)
+{
+    const int m = blockIdx.x;
+    if (m >= M) {
+        return;
+    }
+    const int pos = past_len + m;
+    if (pos < 0 || pos >= max_seq) {
+        return;
+    }
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_groups = (D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP;
+    const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
+    const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
+    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+
+    const float* k_src = k_in + static_cast<size_t>(m) * static_cast<size_t>(D);
+    const float* v_src = v_in + static_cast<size_t>(m) * static_cast<size_t>(D);
+    uint8_t* row_dst = kv_cache_bytes + static_cast<size_t>(pos) * row_bytes;
+    uint8_t* k_dst = row_dst;
+    uint8_t* v_dst = row_dst + k_packed_bytes;
+    uint8_t* ks_dst = v_dst + v_packed_bytes;
+    uint8_t* vs_dst = ks_dst + static_cast<size_t>(n_groups) * sizeof(uint16_t);
+    uint8_t* vz_dst = vs_dst + static_cast<size_t>(n_groups) * sizeof(uint16_t);
+
+    for (int g = warp; g < n_groups; g += 8) {
+        const int d = g * DSA_KV_K4V2_GROUP + lane;
+        const bool valid = (d < D);
+
+        const float kv = valid ? k_src[d] : 0.0f;
+        const float amax = warp_allreduce_max(fabsf(kv));
+        const float raw_ks = fminf(fmaxf(amax * (1.0f / 7.0f), 1e-6f), 65504.0f);
+        const uint16_t ks_bits = nc_f32_to_fp16_bits(raw_ks);
+        const float ks = nc_fp16_bits_to_f32(ks_bits);
+        const float inv_ks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+        const uint32_t qk = valid
+            ? static_cast<uint32_t>(nc_round_clamp_int(kv * inv_ks, -7.0f, 7.0f) + 8)
+            : 8u;
+        const uint32_t qk_hi = __shfl_down_sync(0xFFFFFFFFu, qk, 1);
+        if ((lane & 1) == 0 && valid) {
+            k_dst[d >> 1] = static_cast<uint8_t>((qk & 0xFu) | ((qk_hi & 0xFu) << 4));
+        }
+        if (lane == 0) {
+            dev_memcpy(ks_dst + static_cast<size_t>(g) * sizeof(uint16_t), &ks_bits, sizeof(uint16_t));
+        }
+
+        const float vv = valid ? v_src[d] : 0.0f;
+        const float vmin = warp_allreduce_min(valid ? vv : FLT_MAX);
+        const float vmax = warp_allreduce_max(valid ? vv : -FLT_MAX);
+        const float eff_vmin = (vmin <= vmax) ? vmin : 0.0f;
+        const float eff_vmax = (vmin <= vmax) ? vmax : 0.0f;
+        const uint16_t vz_bits = nc_f32_to_fp16_bits(fminf(fmaxf(eff_vmin, -65504.0f), 65504.0f));
+        const float vz = nc_fp16_bits_to_f32(vz_bits);
+        const float raw_vs = fminf(fmaxf((eff_vmax - vz) * (1.0f / 3.0f), 1e-6f), 65504.0f);
+        const uint16_t vs_bits = nc_f32_to_fp16_bits(raw_vs);
+        const float vs = nc_fp16_bits_to_f32(vs_bits);
+        const float inv_vs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
+        const uint32_t qv0 = valid
+            ? static_cast<uint32_t>(nc_round_clamp_int((vv - vz) * inv_vs, 0.0f, 3.0f))
+            : 0u;
+        const uint32_t qv1 = __shfl_down_sync(0xFFFFFFFFu, qv0, 1);
+        const uint32_t qv2 = __shfl_down_sync(0xFFFFFFFFu, qv0, 2);
+        const uint32_t qv3 = __shfl_down_sync(0xFFFFFFFFu, qv0, 3);
+        if ((lane & 3) == 0 && valid) {
+            v_dst[d >> 2] = static_cast<uint8_t>(
+                (qv0 & 3u) | ((qv1 & 3u) << 2) | ((qv2 & 3u) << 4) | ((qv3 & 3u) << 6));
+        }
+        if (lane == 0) {
+            dev_memcpy(vs_dst + static_cast<size_t>(g) * sizeof(uint16_t), &vs_bits, sizeof(uint16_t));
+            dev_memcpy(vz_dst + static_cast<size_t>(g) * sizeof(uint16_t), &vz_bits, sizeof(uint16_t));
+        }
+    }
+}
+
+// Fast DSA Sparse MQA K4V2 kernel for D=256 (8-warp split-KV, 8 dims/lane, 4 lanes = 1 group-32).
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_k4v2_d256_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    int past_len, int M, int n_heads, int topk_cap, float scale)
+{
+    constexpr int D = 256;
+    constexpr size_t ROW_BYTES = 240;
+
+    const int m = blockIdx.x;
+    const int qh = blockIdx.y;
+    if (m >= M || qh >= n_heads) {
+        return;
+    }
+
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+    const int d0 = lane << 3;    // 0, 8, ..., 248
+    const int grp = lane >> 2;   // 0..7 (exact group-32)
+
+    const size_t q_base = (static_cast<size_t>(m) * n_heads + qh) * D;
+    const float4 qa = *reinterpret_cast<const float4*>(q_in + q_base + d0);
+    const float4 qb = *reinterpret_cast<const float4*>(q_in + q_base + d0 + 4);
+    const float q0 = qa.x * scale, q1 = qa.y * scale, q2 = qa.z * scale, q3 = qa.w * scale;
+    const float q4 = qb.x * scale, q5 = qb.y * scale, q6 = qb.z * scale, q7 = qb.w * scale;
+
+    const int seq_len = past_len + m + 1;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    auto attend_pos = [&](int p) {
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
+        uint32_t k_raw;
+        uint16_t v_raw;
+        uint16_t ks_bits, vs_bits, vz_bits;
+        dev_memcpy(&k_raw, row + (lane << 2), sizeof(uint32_t));
+        dev_memcpy(&v_raw, row + 128 + (lane << 1), sizeof(uint16_t));
+        dev_memcpy(&ks_bits, row + 192 + grp * sizeof(uint16_t), sizeof(uint16_t));
+        dev_memcpy(&vs_bits, row + 208 + grp * sizeof(uint16_t), sizeof(uint16_t));
+        dev_memcpy(&vz_bits, row + 224 + grp * sizeof(uint16_t), sizeof(uint16_t));
+
+        const float ks = nc_fp16_bits_to_f32(ks_bits);
+        const float vs = nc_fp16_bits_to_f32(vs_bits);
+        const float vz = nc_fp16_bits_to_f32(vz_bits);
+
+        float prod = fmaf(q0, static_cast<float>(k_raw & 0xFu) - 8.0f,
+                     fmaf(q1, static_cast<float>((k_raw >> 4) & 0xFu) - 8.0f,
+                     fmaf(q2, static_cast<float>((k_raw >> 8) & 0xFu) - 8.0f,
+                     fmaf(q3, static_cast<float>((k_raw >> 12) & 0xFu) - 8.0f,
+                     fmaf(q4, static_cast<float>((k_raw >> 16) & 0xFu) - 8.0f,
+                     fmaf(q5, static_cast<float>((k_raw >> 20) & 0xFu) - 8.0f,
+                     fmaf(q6, static_cast<float>((k_raw >> 24) & 0xFu) - 8.0f,
+                          q7 * (static_cast<float>((k_raw >> 28) & 0xFu) - 8.0f)))))))) * ks;
+        prod = warp_allreduce_sum(prod);
+
+        const float m_new = fmaxf(m_w, prod);
+        const float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+        const float p_w = __expf(prod - m_new);
+        l_w = l_w * alpha + p_w;
+
+        const float wv = p_w * vs;
+        const float wz = p_w * vz;
+        a0 = fmaf(wv, static_cast<float>(v_raw & 3u),         fmaf(alpha, a0, wz));
+        a1 = fmaf(wv, static_cast<float>((v_raw >> 2) & 3u),  fmaf(alpha, a1, wz));
+        a2 = fmaf(wv, static_cast<float>((v_raw >> 4) & 3u),  fmaf(alpha, a2, wz));
+        a3 = fmaf(wv, static_cast<float>((v_raw >> 6) & 3u),  fmaf(alpha, a3, wz));
+        a4 = fmaf(wv, static_cast<float>((v_raw >> 8) & 3u),  fmaf(alpha, a4, wz));
+        a5 = fmaf(wv, static_cast<float>((v_raw >> 10) & 3u), fmaf(alpha, a5, wz));
+        a6 = fmaf(wv, static_cast<float>((v_raw >> 12) & 3u), fmaf(alpha, a6, wz));
+        a7 = fmaf(wv, static_cast<float>((v_raw >> 14) & 3u), fmaf(alpha, a7, wz));
+        m_w = m_new;
+    };
+
+    if (!use_sparse) {
+        for (int p = warp; p < seq_len; p += 8) {
+            attend_pos(p);
+        }
+    } else {
+        const int n_sel = topk_counts ? min(topk_counts[m], topk_cap) : topk_cap;
+        const int32_t* idx_row = topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap);
+        for (int k = warp; k < n_sel; k += 8) {
+            const int p = idx_row[k];
+            if (p >= 0 && p < seq_len) {
+                attend_pos(p);
+            }
+        }
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_acc[8][D];
+    if (lane == 0) {
+        s_m[warp] = m_w;
+        s_l[warp] = l_w;
+    }
+    s_acc[warp][d0 + 0] = a0; s_acc[warp][d0 + 1] = a1;
+    s_acc[warp][d0 + 2] = a2; s_acc[warp][d0 + 3] = a3;
+    s_acc[warp][d0 + 4] = a4; s_acc[warp][d0 + 5] = a5;
+    s_acc[warp][d0 + 6] = a6; s_acc[warp][d0 + 7] = a7;
+    __syncthreads();
+
+    float m_tot = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) {
+            m_tot = fmaxf(m_tot, s_m[w]);
+        }
+    }
+    float l_tot = 0.0f;
+    float o_d = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) {
+            const float sc = __expf(s_m[w] - m_tot);
+            l_tot += s_l[w] * sc;
+            o_d = fmaf(sc, s_acc[w][tid], o_d);
+        }
+    }
+    out_f32[q_base + tid] = (l_tot > 0.0f) ? (o_d / l_tot) : 0.0f;
+}
+
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_k4v2_general_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    int past_len, int M, int n_heads, int D, int topk_cap, float scale)
+{
+    const int m = blockIdx.x;
+    const int qh = blockIdx.y;
+    if (m >= M || qh >= n_heads) {
+        return;
+    }
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_groups = (D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP;
+    const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
+    const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
+    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+
+    const size_t q_base = (static_cast<size_t>(m) * n_heads + qh) * static_cast<size_t>(D);
+    const float* q_ptr = q_in + q_base;
+    float* o_ptr = out_f32 + q_base;
+
+    const int seq_len = past_len + m + 1;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+    const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
+    const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+
+    __shared__ float s_red[8];
+    __shared__ float s_max;
+    __shared__ float s_den;
+
+    float local_max = -FLT_MAX;
+    for (int k = 0; k < n_sel; ++k) {
+        const int p = use_sparse ? idx_row[k] : k;
+        if (p < 0 || p >= seq_len) {
+            continue;
+        }
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * row_bytes;
+        const uint8_t* ks_ptr = row + k_packed_bytes + v_packed_bytes;
+        float dot = 0.0f;
+        for (int d = tid; d < D; d += 256) {
+            const int g = d / DSA_KV_K4V2_GROUP;
+            uint16_t ks_bits;
+            dev_memcpy(&ks_bits, ks_ptr + static_cast<size_t>(g) * sizeof(uint16_t), sizeof(uint16_t));
+            const uint8_t kb = row[d >> 1];
+            const uint32_t nib = (d & 1) ? ((kb >> 4) & 0xFu) : (kb & 0xFu);
+            const float kv = (static_cast<float>(nib) - 8.0f) * nc_fp16_bits_to_f32(ks_bits);
+            dot = fmaf(q_ptr[d] * scale, kv, dot);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) {
+            s_red[warp] = dot;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float sc_val = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                sc_val += s_red[w];
+            }
+            local_max = fmaxf(local_max, sc_val);
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        s_max = local_max;
+        s_den = 0.0f;
+    }
+    __syncthreads();
+
+    const float m_max = s_max;
+    for (int d = tid; d < D; d += 256) {
+        o_ptr[d] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < n_sel; ++k) {
+        const int p = use_sparse ? idx_row[k] : k;
+        if (p < 0 || p >= seq_len) {
+            continue;
+        }
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * row_bytes;
+        const uint8_t* v_row = row + k_packed_bytes;
+        const uint8_t* ks_ptr = v_row + v_packed_bytes;
+        const uint8_t* vs_ptr = ks_ptr + static_cast<size_t>(n_groups) * sizeof(uint16_t);
+        const uint8_t* vz_ptr = vs_ptr + static_cast<size_t>(n_groups) * sizeof(uint16_t);
+
+        float dot = 0.0f;
+        for (int d = tid; d < D; d += 256) {
+            const int g = d / DSA_KV_K4V2_GROUP;
+            uint16_t ks_bits;
+            dev_memcpy(&ks_bits, ks_ptr + static_cast<size_t>(g) * sizeof(uint16_t), sizeof(uint16_t));
+            const uint8_t kb = row[d >> 1];
+            const uint32_t nib = (d & 1) ? ((kb >> 4) & 0xFu) : (kb & 0xFu);
+            const float kv = (static_cast<float>(nib) - 8.0f) * nc_fp16_bits_to_f32(ks_bits);
+            dot = fmaf(q_ptr[d] * scale, kv, dot);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) {
+            s_red[warp] = dot;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float sc_val = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                sc_val += s_red[w];
+            }
+            const float w_p = __expf(sc_val - m_max);
+            s_red[0] = w_p;
+            s_den += w_p;
+        }
+        __syncthreads();
+
+        const float w_p = s_red[0];
+        for (int d = tid; d < D; d += 256) {
+            const int g = d / DSA_KV_K4V2_GROUP;
+            uint16_t vs_bits, vz_bits;
+            dev_memcpy(&vs_bits, vs_ptr + static_cast<size_t>(g) * sizeof(uint16_t), sizeof(uint16_t));
+            dev_memcpy(&vz_bits, vz_ptr + static_cast<size_t>(g) * sizeof(uint16_t), sizeof(uint16_t));
+            const uint8_t vb = v_row[d >> 2];
+            const uint32_t code = (vb >> ((d & 3) * 2)) & 3u;
+            const float vv = fmaf(static_cast<float>(code), nc_fp16_bits_to_f32(vs_bits), nc_fp16_bits_to_f32(vz_bits));
+            o_ptr[d] = fmaf(w_p, vv, o_ptr[d]);
+        }
+        __syncthreads();
+    }
+
+    const float inv_den = (s_den > 0.0f) ? (1.0f / s_den) : 0.0f;
+    for (int d = tid; d < D; d += 256) {
+        o_ptr[d] *= inv_den;
+    }
+}
+
+// ============================================================================
 // 5. Latent-MoE Router Kernels (NORMALIZED_SIGMOID + router_biases)
 // ============================================================================
 
@@ -2637,6 +3082,49 @@ void launch_dsa_sparse_mqa_fp8(
             past_len, M, n_heads, topk_cap, scale);
     } else {
         dsa_sparse_mqa_fp8_general_kernel<<<grid, 256, 0, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            past_len, M, n_heads, D, topk_cap, scale);
+    }
+}
+
+void launch_dsa_kv_quant_store_k4v2(
+    const float* k_in,
+    const float* v_in,
+    uint8_t* kv_cache_bytes,
+    int past_len, int M, int max_seq, int D,
+    cudaStream_t stream)
+{
+    if (M <= 0 || D <= 0) {
+        return;
+    }
+    if (D == 256) {
+        dsa_kv_quant_store_k4v2_d256_kernel<<<M, 256, 0, stream>>>(
+            k_in, v_in, kv_cache_bytes, past_len, M, max_seq);
+    } else {
+        dsa_kv_quant_store_k4v2_general_kernel<<<M, 256, 0, stream>>>(
+            k_in, v_in, kv_cache_bytes, past_len, M, max_seq, D);
+    }
+}
+
+void launch_dsa_sparse_mqa_k4v2(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    int past_len, int M, int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream)
+{
+    if (M <= 0 || n_heads <= 0 || D <= 0) {
+        return;
+    }
+    const dim3 grid(M, n_heads);
+    if (D == 256) {
+        dsa_sparse_mqa_k4v2_d256_kernel<<<grid, 256, 0, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            past_len, M, n_heads, topk_cap, scale);
+    } else {
+        dsa_sparse_mqa_k4v2_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
             past_len, M, n_heads, D, topk_cap, scale);
     }
@@ -3388,6 +3876,193 @@ void dsa_sparse_mqa_cpu(
                 for (int d = 0; d < D; ++d) {
                     const int g = d / DSA_KV_QUANT_GROUP;
                     o_ptr[d] += p_w * (nemochonk_fp8_e4m3fn_to_f32(v_row[d]) * v_scales[static_cast<size_t>(g)]);
+                }
+            }
+        }
+    }
+}
+
+void dsa_kv_quant_store_k4v2_cpu(
+    const float* k_in,
+    const float* v_in,
+    uint8_t* kv_cache_bytes,
+    int past_len, int M, int max_seq, int D)
+{
+    if (M <= 0 || D <= 0) {
+        return;
+    }
+    const int n_groups = (D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP;
+    const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
+    const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
+    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+
+    for (int m = 0; m < M; ++m) {
+        const int pos = past_len + m;
+        if (pos < 0 || pos >= max_seq) {
+            continue;
+        }
+        const float* k_src = k_in + static_cast<size_t>(m) * static_cast<size_t>(D);
+        const float* v_src = v_in + static_cast<size_t>(m) * static_cast<size_t>(D);
+        uint8_t* row_dst = kv_cache_bytes + static_cast<size_t>(pos) * row_bytes;
+        uint8_t* k_dst = row_dst;
+        uint8_t* v_dst = row_dst + k_packed_bytes;
+        uint8_t* ks_dst = v_dst + v_packed_bytes;
+        uint8_t* vs_dst = ks_dst + static_cast<size_t>(n_groups) * sizeof(uint16_t);
+        uint8_t* vz_dst = vs_dst + static_cast<size_t>(n_groups) * sizeof(uint16_t);
+
+        std::memset(k_dst, 0, k_packed_bytes);
+        std::memset(v_dst, 0, v_packed_bytes);
+
+        for (int g = 0; g < n_groups; ++g) {
+            const int g_start = g * DSA_KV_K4V2_GROUP;
+            const int g_end = std::min(D, g_start + DSA_KV_K4V2_GROUP);
+
+            float amax = 0.0f;
+            float vmin = FLT_MAX;
+            float vmax = -FLT_MAX;
+            for (int d = g_start; d < g_end; ++d) {
+                amax = std::max(amax, std::fabs(k_src[d]));
+                vmin = std::min(vmin, v_src[d]);
+                vmax = std::max(vmax, v_src[d]);
+            }
+
+            const float raw_ks = std::min(std::max(amax * (1.0f / 7.0f), 1e-6f), 65504.0f);
+            const uint16_t ks_bits = nc_f32_to_fp16_bits(raw_ks);
+            const float ks = nc_fp16_bits_to_f32(ks_bits);
+            const float inv_ks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+            std::memcpy(ks_dst + static_cast<size_t>(g) * sizeof(uint16_t), &ks_bits, sizeof(uint16_t));
+
+            const float eff_vmin = (vmin <= vmax) ? vmin : 0.0f;
+            const float eff_vmax = (vmin <= vmax) ? vmax : 0.0f;
+            const uint16_t vz_bits = nc_f32_to_fp16_bits(std::min(std::max(eff_vmin, -65504.0f), 65504.0f));
+            const float vz = nc_fp16_bits_to_f32(vz_bits);
+            const float raw_vs = std::min(std::max((eff_vmax - vz) * (1.0f / 3.0f), 1e-6f), 65504.0f);
+            const uint16_t vs_bits = nc_f32_to_fp16_bits(raw_vs);
+            const float vs = nc_fp16_bits_to_f32(vs_bits);
+            const float inv_vs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
+            std::memcpy(vs_dst + static_cast<size_t>(g) * sizeof(uint16_t), &vs_bits, sizeof(uint16_t));
+            std::memcpy(vz_dst + static_cast<size_t>(g) * sizeof(uint16_t), &vz_bits, sizeof(uint16_t));
+
+            for (int d = g_start; d < g_end; d += 2) {
+                const uint32_t lo = static_cast<uint32_t>(nc_round_clamp_int(k_src[d] * inv_ks, -7.0f, 7.0f) + 8);
+                const uint32_t hi = (d + 1 < g_end)
+                    ? static_cast<uint32_t>(nc_round_clamp_int(k_src[d + 1] * inv_ks, -7.0f, 7.0f) + 8)
+                    : 8u;
+                k_dst[d >> 1] = static_cast<uint8_t>((lo & 0xFu) | ((hi & 0xFu) << 4));
+            }
+            for (int d = g_start; d < g_end; d += 4) {
+                const uint32_t q0 = static_cast<uint32_t>(nc_round_clamp_int((v_src[d] - vz) * inv_vs, 0.0f, 3.0f));
+                const uint32_t q1 = (d + 1 < g_end)
+                    ? static_cast<uint32_t>(nc_round_clamp_int((v_src[d + 1] - vz) * inv_vs, 0.0f, 3.0f))
+                    : 0u;
+                const uint32_t q2 = (d + 2 < g_end)
+                    ? static_cast<uint32_t>(nc_round_clamp_int((v_src[d + 2] - vz) * inv_vs, 0.0f, 3.0f))
+                    : 0u;
+                const uint32_t q3 = (d + 3 < g_end)
+                    ? static_cast<uint32_t>(nc_round_clamp_int((v_src[d + 3] - vz) * inv_vs, 0.0f, 3.0f))
+                    : 0u;
+                v_dst[d >> 2] = static_cast<uint8_t>(
+                    (q0 & 3u) | ((q1 & 3u) << 2) | ((q2 & 3u) << 4) | ((q3 & 3u) << 6));
+            }
+        }
+    }
+}
+
+void dsa_sparse_mqa_k4v2_cpu(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* topk_idx,
+    const int32_t* topk_counts,
+    float* out_f32,
+    int past_len, int M, int n_heads, int D, int topk_cap, float scale)
+{
+    if (M <= 0 || n_heads <= 0 || D <= 0) {
+        return;
+    }
+    const int n_groups = (D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP;
+    const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
+    const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
+    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+
+    std::vector<float> logits;
+    std::vector<int> pos_list;
+    std::vector<uint16_t> ks_bits(static_cast<size_t>(n_groups));
+    std::vector<uint16_t> vs_bits(static_cast<size_t>(n_groups));
+    std::vector<uint16_t> vz_bits(static_cast<size_t>(n_groups));
+
+    for (int m = 0; m < M; ++m) {
+        const int seq_len = past_len + m + 1;
+        const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+
+        pos_list.clear();
+        if (!use_sparse) {
+            pos_list.resize(static_cast<size_t>(seq_len));
+            std::iota(pos_list.begin(), pos_list.end(), 0);
+        } else {
+            const int n_sel = topk_counts ? std::min(topk_counts[m], topk_cap) : topk_cap;
+            const int32_t* idx_row = topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap);
+            for (int k = 0; k < n_sel; ++k) {
+                if (idx_row[k] >= 0 && idx_row[k] < seq_len) {
+                    pos_list.push_back(idx_row[k]);
+                }
+            }
+        }
+
+        const size_t n_att = pos_list.size();
+        logits.resize(n_att);
+
+        for (int qh = 0; qh < n_heads; ++qh) {
+            const size_t q_base = (static_cast<size_t>(m) * n_heads + qh) * static_cast<size_t>(D);
+            const float* q_ptr = q_in + q_base;
+            float* o_ptr = out_f32 + q_base;
+            std::fill(o_ptr, o_ptr + D, 0.0f);
+
+            if (n_att == 0) {
+                continue;
+            }
+
+            float max_l = -FLT_MAX;
+            for (size_t idx = 0; idx < n_att; ++idx) {
+                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(pos_list[idx]) * row_bytes;
+                const uint8_t* ks_ptr = row + k_packed_bytes + v_packed_bytes;
+                std::memcpy(ks_bits.data(), ks_ptr, static_cast<size_t>(n_groups) * sizeof(uint16_t));
+
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    const int g = d / DSA_KV_K4V2_GROUP;
+                    const uint8_t kb = row[d >> 1];
+                    const uint32_t nib = (d & 1) ? ((kb >> 4) & 0xFu) : (kb & 0xFu);
+                    const float kv = (static_cast<float>(nib) - 8.0f) * nc_fp16_bits_to_f32(ks_bits[static_cast<size_t>(g)]);
+                    dot += (q_ptr[d] * scale) * kv;
+                }
+                logits[idx] = dot;
+                max_l = std::max(max_l, dot);
+            }
+
+            double sum_exp = 0.0;
+            for (size_t idx = 0; idx < n_att; ++idx) {
+                const float w = std::exp(logits[idx] - max_l);
+                logits[idx] = w;
+                sum_exp += static_cast<double>(w);
+            }
+            const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
+
+            for (size_t idx = 0; idx < n_att; ++idx) {
+                const float p_w = logits[idx] * inv_sum;
+                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(pos_list[idx]) * row_bytes;
+                const uint8_t* v_row = row + k_packed_bytes;
+                const uint8_t* ks_ptr = v_row + v_packed_bytes;
+                const uint8_t* vs_ptr = ks_ptr + static_cast<size_t>(n_groups) * sizeof(uint16_t);
+                const uint8_t* vz_ptr = vs_ptr + static_cast<size_t>(n_groups) * sizeof(uint16_t);
+                std::memcpy(vs_bits.data(), vs_ptr, static_cast<size_t>(n_groups) * sizeof(uint16_t));
+                std::memcpy(vz_bits.data(), vz_ptr, static_cast<size_t>(n_groups) * sizeof(uint16_t));
+                for (int d = 0; d < D; ++d) {
+                    const int g = d / DSA_KV_K4V2_GROUP;
+                    const uint8_t vb = v_row[d >> 2];
+                    const uint32_t code = (vb >> ((d & 3) * 2)) & 3u;
+                    const float vv = static_cast<float>(code) * nc_fp16_bits_to_f32(vs_bits[static_cast<size_t>(g)]) +
+                                     nc_fp16_bits_to_f32(vz_bits[static_cast<size_t>(g)]);
+                    o_ptr[d] += p_w * vv;
                 }
             }
         }

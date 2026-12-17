@@ -1379,6 +1379,155 @@ void test_cpu_ref_primitives() {
 }
 
 // ============================================================================
+// 4b. DSA K4V2 CPU Tests (Row Stride, Quantize/Store, Dense & Sparse MQA)
+// ============================================================================
+void test_dsa_k4v2_cpu() {
+    using namespace hf::nemochonk;
+
+    check(dsa_kv_row_bytes_k4v2(256) == 240 && dsa_kv_row_bytes(256) == 528,
+          "DSA K4V2 row stride: dsa_kv_row_bytes_k4v2(256)==240 vs FP8==528");
+    check(dsa_kv_row_bytes_k4v2(64) == 64,
+          "DSA K4V2 row stride: dsa_kv_row_bytes_k4v2(64)==64");
+
+    auto run_case = [](int past_len, int M, int n_heads, int D, int topk, bool sparse, const char* label) {
+        const int max_seq = past_len + M;
+        const size_t kv_bytes = static_cast<size_t>(max_seq) * dsa_kv_row_bytes_k4v2(D);
+        std::vector<uint8_t> kv_cache(kv_bytes, 0);
+
+        std::vector<float> k_in(static_cast<size_t>(max_seq) * D);
+        std::vector<float> v_in(static_cast<size_t>(max_seq) * D);
+        std::vector<float> q_in(static_cast<size_t>(M) * n_heads * D);
+
+        for (int t = 0; t < max_seq; ++t) {
+            for (int d = 0; d < D; ++d) {
+                k_in[static_cast<size_t>(t) * D + d] =
+                    0.5f * std::sin(0.13f * t + 0.07f * d) + 0.2f * std::cos(0.05f * t - 0.11f * d);
+                // Smooth shared component + token variation so 2-bit V quantization preserves high cosine sim
+                v_in[static_cast<size_t>(t) * D + d] =
+                    0.8f * std::cos(0.07f * d) + 0.35f * std::sin(0.17f * t - 0.05f * d);
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            for (int qh = 0; qh < n_heads; ++qh) {
+                for (int d = 0; d < D; ++d) {
+                    q_in[(static_cast<size_t>(m) * n_heads + qh) * D + d] =
+                        0.45f * std::cos(0.11f * (m * n_heads + qh) + 0.07f * d);
+                }
+            }
+        }
+
+        // Split store across prefill (past_len) and decode/chunk (M) to verify past_len offset
+        cpu_ref::dsa_kv_quant_store_k4v2_cpu(k_in.data(), v_in.data(), kv_cache.data(), 0, past_len, max_seq, D);
+        cpu_ref::dsa_kv_quant_store_k4v2_cpu(
+            k_in.data() + static_cast<size_t>(past_len) * D,
+            v_in.data() + static_cast<size_t>(past_len) * D,
+            kv_cache.data(), past_len, M, max_seq, D);
+
+        std::vector<int32_t> topk_idx(static_cast<size_t>(M) * topk, -1);
+        std::vector<int32_t> topk_cnt(M, 0);
+        for (int m = 0; m < M; ++m) {
+            const int seq_len = past_len + m + 1;
+            if (!sparse) {
+                topk_cnt[m] = seq_len;
+            } else {
+                const int n_sel = std::min(topk, seq_len);
+                topk_cnt[m] = n_sel;
+                for (int k = 0; k < n_sel; ++k) {
+                    // Deterministic causal subset across [0, seq_len)
+                    topk_idx[static_cast<size_t>(m) * topk + k] = (k * seq_len) / n_sel;
+                }
+            }
+        }
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> out_k4v2(static_cast<size_t>(M) * n_heads * D, 0.0f);
+        cpu_ref::dsa_sparse_mqa_k4v2_cpu(
+            q_in.data(), kv_cache.data(),
+            sparse ? topk_idx.data() : nullptr,
+            sparse ? topk_cnt.data() : nullptr,
+            out_k4v2.data(), past_len, M, n_heads, D, topk, scale);
+
+        // Exact FP32 attention reference
+        std::vector<float> out_fp32(static_cast<size_t>(M) * n_heads * D, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            const int seq_len = past_len + m + 1;
+            std::vector<int> pos_list;
+            if (!sparse || seq_len <= topk) {
+                pos_list.resize(seq_len);
+                std::iota(pos_list.begin(), pos_list.end(), 0);
+            } else {
+                for (int k = 0; k < topk_cnt[m]; ++k) {
+                    const int p = topk_idx[static_cast<size_t>(m) * topk + k];
+                    if (p >= 0 && p < seq_len) pos_list.push_back(p);
+                }
+            }
+            for (int qh = 0; qh < n_heads; ++qh) {
+                const float* qp = q_in.data() + (static_cast<size_t>(m) * n_heads + qh) * D;
+                float* op = out_fp32.data() + (static_cast<size_t>(m) * n_heads + qh) * D;
+                std::vector<double> logits(pos_list.size(), 0.0);
+                double max_l = -1e300;
+                for (size_t i = 0; i < pos_list.size(); ++i) {
+                    const float* kp = k_in.data() + static_cast<size_t>(pos_list[i]) * D;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(qp[d] * scale) * static_cast<double>(kp[d]);
+                    }
+                    logits[i] = dot;
+                    max_l = std::max(max_l, dot);
+                }
+                double sum_e = 0.0;
+                for (size_t i = 0; i < logits.size(); ++i) {
+                    logits[i] = std::exp(logits[i] - max_l);
+                    sum_e += logits[i];
+                }
+                const double inv_s = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+                for (size_t i = 0; i < pos_list.size(); ++i) {
+                    const double pw = logits[i] * inv_s;
+                    const float* vp = v_in.data() + static_cast<size_t>(pos_list[i]) * D;
+                    for (int d = 0; d < D; ++d) {
+                        op[d] += static_cast<float>(pw * static_cast<double>(vp[d]));
+                    }
+                }
+            }
+        }
+
+        bool finite_ok = true;
+        double dot_ab = 0.0, norm_a = 0.0, norm_b = 0.0;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < out_k4v2.size(); ++i) {
+            if (!std::isfinite(out_k4v2[i])) finite_ok = false;
+            const double a = static_cast<double>(out_k4v2[i]);
+            const double b = static_cast<double>(out_fp32[i]);
+            dot_ab += a * b;
+            norm_a += a * a;
+            norm_b += b * b;
+            max_abs = std::max(max_abs, std::fabs(out_k4v2[i] - out_fp32[i]));
+        }
+        const double cos_sim = dot_ab / (std::sqrt(norm_a) * std::sqrt(norm_b) + 1e-12);
+        const double rel_l2 = std::sqrt([&]() {
+            double e = 0.0;
+            for (size_t i = 0; i < out_k4v2.size(); ++i) {
+                const double d = static_cast<double>(out_k4v2[i]) - static_cast<double>(out_fp32[i]);
+                e += d * d;
+            }
+            return e;
+        }() / std::max(norm_b, 1e-12));
+
+        if (!finite_ok || cos_sim <= 0.99 || max_abs >= 0.25f || rel_l2 >= 0.15) {
+            std::fprintf(stderr,
+                         "  [DETAIL] %s: cos_sim=%.6f max_abs=%.6f rel_l2=%.6f finite=%d\n",
+                         label, cos_sim, max_abs, rel_l2, finite_ok ? 1 : 0);
+        }
+        check(finite_ok && cos_sim > 0.99 && max_abs < 0.25f && rel_l2 < 0.15, label);
+    };
+
+    run_case(10, 2, 4, 256, 32, false, "DSA K4V2 CPU D=256 dense matches FP32 attention (cos>0.99)");
+    run_case(20, 2, 4, 256, 12, true,  "DSA K4V2 CPU D=256 sparse topk=12 matches FP32 attention (cos>0.99)");
+    run_case(10, 2, 4, 64,  32, false, "DSA K4V2 CPU D=64 dense matches FP32 attention (cos>0.99)");
+    run_case(20, 2, 4, 64,  12, true,  "DSA K4V2 CPU D=64 sparse topk=12 matches FP32 attention (cos>0.99)");
+}
+
+// ============================================================================
 // 5. TekkenTokenizer, Mistral5ChatEncoder, Mistral5StreamParser Tests
 // ============================================================================
 void test_tekken_and_chat(const std::string& model_dir) {
@@ -1571,6 +1720,7 @@ int main(int argc, char** argv) {
     test_mxfp4_cpu();
     test_mxfp8_quant_cpu();
     test_cpu_ref_primitives();
+    test_dsa_k4v2_cpu();
     test_tekken_and_chat(model_dir);
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);

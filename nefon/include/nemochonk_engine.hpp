@@ -32,6 +32,8 @@ struct NemoChonkCancelled : public std::exception {
 
 enum class NemoChonkBackboneQuant { Auto, FP8, Mixed, BF16 };
 
+enum class NemoChonkKvMode : uint8_t { Auto = 0, FP8 = 1, K4V2 = 2 };
+
 struct NemoChonkInitOptions {
     int device_id = 0;
     int max_seq_len = 32768;
@@ -39,8 +41,10 @@ struct NemoChonkInitOptions {
     int vram_arena_mib = 0;
     float moe_ram_gib = 0.0f;
     bool moe_tail_skip = false;
-    std::string kv_cache_mode = "fp8";
+    std::string kv_cache_mode = "auto";
     NemoChonkBackboneQuant backbone_quant = NemoChonkBackboneQuant::FP8;
+    bool quantize_gdp_fp8 = true;
+    bool quantize_lm_head_fp8 = true;
     int max_batch_slots = 1;
     bool enable_spec_verify = true;
     bool enable_mtp = true;
@@ -123,6 +127,7 @@ public:
     void set_gdp_decay_shift(float shift);
     float gdp_decay_shift() const { return gdp_decay_shift_; }
     bool statetier_int8() const { return statetier_int8_; }
+    NemoChonkKvMode kv_mode() const { return kv_mode_; }
 
     void save_session(const std::string& path) const;
     bool load_session(const std::string& path);
@@ -143,11 +148,11 @@ private:
         WideConnectionWeights attn_conn;
 
         // GDP mixer weights
-        MatrixWeight gdp_wqkv{};          // [C, dim] BF16 (packed wq + wk + wv)
-        MatrixWeight gdp_wo_gate{};       // [v_dim, dim] BF16
+        MatrixWeight gdp_wqkv{};          // [C, dim] MXFP8 or BF16 (packed wq + wk + wv)
+        MatrixWeight gdp_wo_gate{};       // [v_dim, dim] MXFP8 or BF16
         MatrixWeight gdp_w_decay{};       // [v_heads, dim] BF16
         MatrixWeight gdp_w_beta{};        // [v_heads * R, dim] BF16
-        MatrixWeight gdp_wo{};            // [dim, v_dim] BF16
+        MatrixWeight gdp_wo{};            // [dim, v_dim] MXFP8 or BF16
         float* gdp_conv_w = nullptr;      // [C, conv_k] F32 (packed q_conv1d + k_conv1d + v_conv1d)
         float* gdp_a_log = nullptr;       // [v_heads] F32
         float* gdp_dt_bias = nullptr;     // [v_heads] F32
@@ -236,7 +241,8 @@ private:
         const std::string& n0, int r0,
         const std::string& n1, int r1,
         const std::string& n2, int r2,
-        int cols);
+        int cols,
+        bool quantize_fp8 = false);
     float* upload_f32(const std::string& name, size_t expected_elems);
     float* upload_packed_f32_3(
         const std::string& n0, size_t e0,
@@ -309,6 +315,7 @@ private:
     int8_t* d_gdp_state_q_ = nullptr;
     uint16_t* d_gdp_state_s_ = nullptr;
 
+    NemoChonkKvMode kv_mode_ = NemoChonkKvMode::FP8;
     size_t dsa_kv_row_bytes_ = 0;
     size_t dsa_idx_k_row_bytes_ = 0;
     size_t dsa_kv_layer_bytes_ = 0;

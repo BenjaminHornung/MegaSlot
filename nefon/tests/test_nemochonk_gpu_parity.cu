@@ -1,3 +1,5 @@
+#include "json.hpp"
+#include "nemochonk_engine.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
 #include "nemochonk_quant.cuh"
@@ -8,8 +10,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1540,6 +1545,657 @@ void test_pure_lru_smoke() {
     chk(cudaFree(d_evicted), "free");
 }
 
+// 13. DSA K4V2 GPU Parity (D=256 fast path & D=64 general path, dense & sparse)
+void run_dsa_k4v2_case(int past_len, int M, int n_heads, int D, int idx_h, int idx_d, int topk, const char* label) {
+    using namespace hf::nemochonk;
+    const int max_seq = past_len + M;
+    const size_t kv_bytes = static_cast<size_t>(max_seq) * dsa_kv_row_bytes_k4v2(D);
+    const size_t idx_bytes = static_cast<size_t>(max_seq) * dsa_idx_k_row_bytes(idx_d);
+
+    std::vector<float> h_k(max_seq * D), h_v(max_seq * D), h_ik(max_seq * idx_d);
+    std::vector<float> h_kw(idx_d), h_kb(idx_d);
+    std::vector<float> h_q(M * n_heads * D), h_iq(M * idx_h * idx_d), h_iw(M * idx_h);
+
+    for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = std::sin(0.09f * i) + 0.15f * std::cos(0.03f * i);
+    for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = std::cos(0.11f * i) + 0.25f * std::sin(0.05f * i);
+    for (size_t i = 0; i < h_ik.size(); ++i) h_ik[i] = std::sin(0.13f * i) + ((i / idx_d) % 3 == 0 ? 1.5f : 0.0f);
+    for (int d = 0; d < idx_d; ++d) {
+        h_kw[d] = 0.85f + 0.002f * d;
+        h_kb[d] = 0.05f - 0.001f * d;
+    }
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = std::cos(0.07f * i);
+    for (size_t i = 0; i < h_iq.size(); ++i) h_iq[i] = std::sin(0.15f * i);
+    for (size_t i = 0; i < h_iw.size(); ++i) h_iw[i] = 0.8f + 0.1f * static_cast<float>(i % 5);
+
+    std::vector<uint8_t> ref_kv(kv_bytes, 0), ref_idx_k(idx_bytes, 0);
+    std::vector<float> ref_iq(M * idx_h * idx_d), ref_iws(M * idx_h);
+    std::vector<int32_t> ref_idx(M * topk, -1), ref_cnt(M, 0);
+    std::vector<float> ref_out(M * n_heads * D, 0.0f);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    cpu_ref::dsa_kv_quant_store_k4v2_cpu(h_k.data(), h_v.data(), ref_kv.data(), 0, max_seq, max_seq, D);
+    cpu_ref::dsa_idx_k_quant_store_fp8_cpu(
+        h_ik.data(), h_kw.data(), h_kb.data(), 1e-6f, ref_idx_k.data(), 0, max_seq, max_seq, idx_d);
+    cpu_ref::dsa_idx_q_prepare_cpu(h_iq.data(), h_iw.data(), ref_iq.data(), ref_iws.data(), M, idx_h, idx_d);
+    cpu_ref::dsa_idx_score_topk_cpu(
+        ref_iq.data(), ref_iws.data(), ref_idx_k.data(), nullptr,
+        ref_idx.data(), ref_cnt.data(), past_len, M, idx_h, idx_d, topk);
+    cpu_ref::dsa_sparse_mqa_k4v2_cpu(
+        h_q.data(), ref_kv.data(), ref_idx.data(), ref_cnt.data(),
+        ref_out.data(), past_len, M, n_heads, D, topk, scale);
+
+    float *d_k = nullptr, *d_v = nullptr, *d_ik = nullptr, *d_kw = nullptr, *d_kb = nullptr;
+    float *d_q = nullptr, *d_iq = nullptr, *d_iw = nullptr, *d_iq_out = nullptr, *d_iws = nullptr;
+    float *d_scores = nullptr, *d_out = nullptr;
+    uint8_t *d_kv_cache = nullptr, *d_idx_cache = nullptr;
+    int32_t *d_idx = nullptr, *d_cnt = nullptr;
+
+    chk(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "malloc k");
+    chk(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "malloc v");
+    chk(cudaMalloc(&d_ik, h_ik.size() * sizeof(float)), "malloc ik");
+    chk(cudaMalloc(&d_kw, h_kw.size() * sizeof(float)), "malloc kw");
+    chk(cudaMalloc(&d_kb, h_kb.size() * sizeof(float)), "malloc kb");
+    chk(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "malloc q");
+    chk(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)), "malloc iq");
+    chk(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)), "malloc iw");
+    chk(cudaMalloc(&d_iq_out, h_iq.size() * sizeof(float)), "malloc iq_out");
+    chk(cudaMalloc(&d_iws, h_iw.size() * sizeof(float)), "malloc iws");
+    chk(cudaMalloc(&d_scores, M * max_seq * sizeof(float)), "malloc scores");
+    chk(cudaMalloc(&d_out, ref_out.size() * sizeof(float)), "malloc out");
+    chk(cudaMalloc(&d_kv_cache, kv_bytes), "malloc kv_cache");
+    chk(cudaMalloc(&d_idx_cache, idx_bytes), "malloc idx_cache");
+    chk(cudaMalloc(&d_idx, M * topk * sizeof(int32_t)), "malloc idx");
+    chk(cudaMalloc(&d_cnt, M * sizeof(int32_t)), "malloc cnt");
+
+    chk(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+    chk(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+    chk(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+    chk(cudaMemcpy(d_kw, h_kw.data(), h_kw.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+    chk(cudaMemcpy(d_kb, h_kb.data(), h_kb.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+    chk(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+    chk(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+    chk(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+
+    launch_dsa_kv_quant_store_k4v2(d_k, d_v, d_kv_cache, 0, max_seq, max_seq, D, nullptr);
+    launch_dsa_idx_k_quant_store_fp8(d_ik, d_kw, d_kb, 1e-6f, d_idx_cache, 0, max_seq, max_seq, idx_d, nullptr);
+    launch_dsa_idx_q_prepare(d_iq, d_iw, d_iq_out, d_iws, M, idx_h, idx_d, nullptr);
+    launch_dsa_idx_score_topk(d_iq_out, d_iws, d_idx_cache, d_scores, d_idx, d_cnt, past_len, M, idx_h, idx_d, topk, nullptr);
+    launch_dsa_sparse_mqa_k4v2(d_q, d_kv_cache, d_idx, d_cnt, d_out, past_len, M, n_heads, D, topk, scale, nullptr);
+
+    std::vector<int32_t> got_cnt(M);
+    std::vector<float> got_out(ref_out.size());
+    chk(cudaMemcpy(got_cnt.data(), d_cnt, M * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h cnt");
+    chk(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h out");
+    check(got_cnt == ref_cnt && max_abs_diff(got_out, ref_out) < 5e-3f, label);
+
+    chk(cudaFree(d_k), "free");
+    chk(cudaFree(d_v), "free");
+    chk(cudaFree(d_ik), "free");
+    chk(cudaFree(d_kw), "free");
+    chk(cudaFree(d_kb), "free");
+    chk(cudaFree(d_q), "free");
+    chk(cudaFree(d_iq), "free");
+    chk(cudaFree(d_iw), "free");
+    chk(cudaFree(d_iq_out), "free");
+    chk(cudaFree(d_iws), "free");
+    chk(cudaFree(d_scores), "free");
+    chk(cudaFree(d_out), "free");
+    chk(cudaFree(d_kv_cache), "free");
+    chk(cudaFree(d_idx_cache), "free");
+    chk(cudaFree(d_idx), "free");
+    chk(cudaFree(d_cnt), "free");
+}
+
+void test_dsa_k4v2_gpu_parity() {
+    using namespace hf::nemochonk;
+    check(dsa_kv_row_bytes_k4v2(256) == 240 && dsa_kv_row_bytes(256) == 528,
+          "DSA K4V2 row stride: dsa_kv_row_bytes_k4v2(256)==240 vs 528");
+    run_dsa_k4v2_case(2,  2, 4, 256, 4, 128, 16, "GPU DSA K4V2 dense D=256 (fast path) matches cpu_ref");
+    run_dsa_k4v2_case(10, 2, 4, 256, 4, 128, 4,  "GPU DSA K4V2 sparse topk=4 D=256 (fast path) matches cpu_ref");
+    run_dsa_k4v2_case(2,  2, 4, 64,  2, 32,  16, "GPU DSA K4V2 dense D=64 (general path) matches cpu_ref");
+    run_dsa_k4v2_case(10, 2, 4, 64,  2, 32,  4,  "GPU DSA K4V2 sparse topk=4 D=64 (general path) matches cpu_ref");
+}
+
+// 14. MXFP4 256-entry LDS LUT (M=1) + EXPDEC LDS-Staged Grouped MoE (M=4 / M=8) Parity
+void test_mxfp4_lds_lut_and_expdec_verify() {
+    using namespace hf::nemochonk;
+
+    // 14a. M=1 LDS LUT w1/w2 parity (max_abs < 1e-3)
+    {
+        const int max_k = 4, num_active = 3, L = 128, FF = 128;
+        const float clamp_scale = 16.0f;
+        std::vector<float> h_x(L);
+        for (int i = 0; i < L; ++i) h_x[i] = std::sin(0.19f * i) * 0.65f;
+
+        Mxfp4MoeM1Desc h_desc{};
+        std::vector<std::vector<uint8_t>> hw1q(num_active), hw1s(num_active), hw2q(num_active), hw2s(num_active);
+        std::vector<uint8_t*> dw1q(num_active), dw1s(num_active), dw2q(num_active), dw2s(num_active);
+        for (int k = 0; k < num_active; ++k) {
+            fill_mxfp4_weights(hw1q[k], hw1s[k], FF, L, 710 + k);
+            fill_mxfp4_weights(hw2q[k], hw2s[k], L, FF, 810 + k);
+            chk(cudaMalloc(&dw1q[k], hw1q[k].size()), "malloc w1q");
+            chk(cudaMalloc(&dw1s[k], hw1s[k].size()), "malloc w1s");
+            chk(cudaMalloc(&dw2q[k], hw2q[k].size()), "malloc w2q");
+            chk(cudaMalloc(&dw2s[k], hw2s[k].size()), "malloc w2s");
+            chk(cudaMemcpy(dw1q[k], hw1q[k].data(), hw1q[k].size(), cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(dw1s[k], hw1s[k].data(), hw1s[k].size(), cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(dw2q[k], hw2q[k].data(), hw2q[k].size(), cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(dw2s[k], hw2s[k].data(), hw2s[k].size(), cudaMemcpyHostToDevice), "h2d");
+            h_desc.w1_q[k] = dw1q[k];
+            h_desc.w1_s[k] = dw1s[k];
+            h_desc.w2_q[k] = dw2q[k];
+            h_desc.w2_s[k] = dw2s[k];
+            h_desc.w[k] = 0.45f + 0.35f * k;
+        }
+
+        Mxfp4MoeM1Desc* d_desc = nullptr;
+        int32_t* d_num_active = nullptr;
+        int8_t *d_xq = nullptr, *d_iq = nullptr;
+        float *d_x = nullptr, *d_xs = nullptr, *d_inter = nullptr, *d_is = nullptr, *d_y = nullptr;
+        chk(cudaMalloc(&d_desc, sizeof(Mxfp4MoeM1Desc)), "malloc desc");
+        chk(cudaMalloc(&d_num_active, sizeof(int32_t)), "malloc num_active");
+        chk(cudaMalloc(&d_x, L * sizeof(float)), "malloc x");
+        chk(cudaMalloc(&d_xq, L), "malloc xq");
+        chk(cudaMalloc(&d_xs, (L / 32) * sizeof(float)), "malloc xs");
+        chk(cudaMalloc(&d_inter, max_k * FF * sizeof(float)), "malloc inter");
+        chk(cudaMalloc(&d_iq, max_k * FF), "malloc iq");
+        chk(cudaMalloc(&d_is, max_k * (FF / 32) * sizeof(float)), "malloc is");
+        chk(cudaMalloc(&d_y, L * sizeof(float)), "malloc y");
+
+        chk(cudaMemcpy(d_desc, &h_desc, sizeof(Mxfp4MoeM1Desc), cudaMemcpyHostToDevice), "h2d desc");
+        chk(cudaMemcpy(d_num_active, &num_active, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d nact");
+        chk(cudaMemcpy(d_x, h_x.data(), L * sizeof(float), cudaMemcpyHostToDevice), "h2d x");
+
+        launch_mxfp4_quant_act_int8(d_x, d_xq, d_xs, 1, L, nullptr);
+        std::vector<int8_t> got_xq(L);
+        std::vector<float> got_xs(L / 32);
+        chk(cudaMemcpy(got_xq.data(), d_xq, L, cudaMemcpyDeviceToHost), "d2h xq");
+        chk(cudaMemcpy(got_xs.data(), d_xs, (L / 32) * sizeof(float), cudaMemcpyDeviceToHost), "d2h xs");
+        const std::vector<float> x_deq = dequant_int8_act(got_xq, got_xs, 1, L);
+
+        launch_mxfp4_moe_w1_clamped_relu2_m1(
+            d_desc, d_num_active, d_xq, d_xs, d_inter, max_k, L, FF, clamp_scale, nullptr);
+        launch_mxfp4_quant_act_int8_active(d_inter, d_iq, d_is, d_num_active, max_k, FF, nullptr);
+        launch_mxfp4_moe_w2_accum_m1(
+            d_desc, d_num_active, d_iq, d_is, d_y, max_k, L, FF, nullptr, false);
+
+        std::vector<float> got_inter(num_active * FF), got_y(L);
+        std::vector<int8_t> got_iq(num_active * FF);
+        std::vector<float> got_is(num_active * (FF / 32));
+        chk(cudaMemcpy(got_inter.data(), d_inter, got_inter.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h inter");
+        chk(cudaMemcpy(got_iq.data(), d_iq, got_iq.size(), cudaMemcpyDeviceToHost), "d2h iq");
+        chk(cudaMemcpy(got_is.data(), d_is, got_is.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h is");
+        chk(cudaMemcpy(got_y.data(), d_y, L * sizeof(float), cudaMemcpyDeviceToHost), "d2h y");
+
+        std::vector<float> ref_inter(num_active * FF, 0.0f);
+        std::vector<const uint8_t*> w2q_ptrs(num_active), w2s_ptrs(num_active);
+        for (int k = 0; k < num_active; ++k) {
+            mxfp4_moe_w1_clamped_relu2_rows_cpu(
+                hw1q[k].data(), hw1s[k].data(), x_deq.data(),
+                ref_inter.data() + k * FF, 0, FF, L, clamp_scale);
+            w2q_ptrs[k] = hw2q[k].data();
+            w2s_ptrs[k] = hw2s[k].data();
+        }
+        const std::vector<float> inter_deq = dequant_int8_act(got_iq, got_is, num_active, FF);
+        std::vector<float> ref_y(L, 0.0f);
+        mxfp4_moe_w2_accum_rows_cpu(
+            w2q_ptrs.data(), w2s_ptrs.data(), h_desc.w, inter_deq.data(),
+            num_active, ref_y.data(), 0, L, L, FF);
+
+        check(max_abs_diff(got_inter, ref_inter) < 1e-3f && max_abs_diff(got_y, ref_y) < 1e-3f,
+              "GPU M=1 LDS LUT w1 & w2 match exact CPU ref (<1e-3)");
+
+        for (int k = 0; k < num_active; ++k) {
+            chk(cudaFree(dw1q[k]), "free");
+            chk(cudaFree(dw1s[k]), "free");
+            chk(cudaFree(dw2q[k]), "free");
+            chk(cudaFree(dw2s[k]), "free");
+        }
+        chk(cudaFree(d_desc), "free");
+        chk(cudaFree(d_num_active), "free");
+        chk(cudaFree(d_x), "free");
+        chk(cudaFree(d_xq), "free");
+        chk(cudaFree(d_xs), "free");
+        chk(cudaFree(d_inter), "free");
+        chk(cudaFree(d_iq), "free");
+        chk(cudaFree(d_is), "free");
+        chk(cudaFree(d_y), "free");
+    }
+
+    // 14b. M=4 and M=8 EXPDEC LDS-staged grouped w1 & w2 parity (W4A32 & W4A8, max_abs < 1e-3)
+    for (int M : {4, 8}) {
+        for (bool use_w4a8 : {false, true}) {
+            const int num_experts = 2, K_ACT = 2, L = 128, FF = 128;
+            const int total_slots = M * K_ACT; // 8 for M=4, 16 for M=8; M per expert (hits full TILE_T=8 for M=8)
+            const float clamp_scale = 16.0f;
+
+            std::vector<float> h_x(M * L);
+            for (int i = 0; i < M * L; ++i) h_x[i] = 0.55f * std::cos(0.13f * i + (use_w4a8 ? 0.2f : 0.0f));
+
+            std::vector<int32_t> h_slots(total_slots);
+            std::vector<float> h_weights(total_slots);
+            for (int t = 0; t < M; ++t) {
+                h_slots[t] = (t * 3 + 1) % M;
+                h_slots[M + t] = (M - 1) - t;
+                h_weights[t] = 0.8f + 0.1f * static_cast<float>(t % 4);
+                h_weights[M + t] = 0.6f + 0.15f * static_cast<float>((t + 1) % 4);
+            }
+
+            std::vector<Mxfp4MoeExpertDesc> h_exps(num_experts);
+            std::vector<std::vector<uint8_t>> hw1q(num_experts), hw1s(num_experts), hw2q(num_experts), hw2s(num_experts);
+            std::vector<uint8_t*> dw1q(num_experts), dw1s(num_experts), dw2q(num_experts), dw2s(num_experts);
+            for (int e = 0; e < num_experts; ++e) {
+                fill_mxfp4_weights(hw1q[e], hw1s[e], FF, L, 900 + M * 10 + e);
+                fill_mxfp4_weights(hw2q[e], hw2s[e], L, FF, 950 + M * 10 + e);
+                chk(cudaMalloc(&dw1q[e], hw1q[e].size()), "malloc");
+                chk(cudaMalloc(&dw1s[e], hw1s[e].size()), "malloc");
+                chk(cudaMalloc(&dw2q[e], hw2q[e].size()), "malloc");
+                chk(cudaMalloc(&dw2s[e], hw2s[e].size()), "malloc");
+                chk(cudaMemcpy(dw1q[e], hw1q[e].data(), hw1q[e].size(), cudaMemcpyHostToDevice), "h2d");
+                chk(cudaMemcpy(dw1s[e], hw1s[e].data(), hw1s[e].size(), cudaMemcpyHostToDevice), "h2d");
+                chk(cudaMemcpy(dw2q[e], hw2q[e].data(), hw2q[e].size(), cudaMemcpyHostToDevice), "h2d");
+                chk(cudaMemcpy(dw2s[e], hw2s[e].data(), hw2s[e].size(), cudaMemcpyHostToDevice), "h2d");
+                h_exps[e].w1_q = dw1q[e];
+                h_exps[e].w1_s = dw1s[e];
+                h_exps[e].w2_q = dw2q[e];
+                h_exps[e].w2_s = dw2s[e];
+                h_exps[e].tok_start = e * M;
+                h_exps[e].tok_count = M;
+            }
+
+            Mxfp4MoeExpertDesc* d_exps = nullptr;
+            int32_t* d_slots = nullptr;
+            int8_t *d_xq = nullptr, *d_iq = nullptr;
+            float *d_x = nullptr, *d_xs = nullptr, *d_inter = nullptr, *d_is = nullptr, *d_sw = nullptr, *d_y = nullptr;
+            chk(cudaMalloc(&d_exps, num_experts * sizeof(Mxfp4MoeExpertDesc)), "malloc");
+            chk(cudaMalloc(&d_slots, total_slots * sizeof(int32_t)), "malloc");
+            chk(cudaMalloc(&d_sw, total_slots * sizeof(float)), "malloc");
+            chk(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc");
+            chk(cudaMalloc(&d_inter, total_slots * FF * sizeof(float)), "malloc");
+            chk(cudaMalloc(&d_y, M * L * sizeof(float)), "malloc");
+            if (use_w4a8) {
+                chk(cudaMalloc(&d_xq, M * L), "malloc xq");
+                chk(cudaMalloc(&d_xs, M * (L / 32) * sizeof(float)), "malloc xs");
+                chk(cudaMalloc(&d_iq, total_slots * FF), "malloc iq");
+                chk(cudaMalloc(&d_is, total_slots * (FF / 32) * sizeof(float)), "malloc is");
+            }
+
+            chk(cudaMemcpy(d_exps, h_exps.data(), num_experts * sizeof(Mxfp4MoeExpertDesc), cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(d_slots, h_slots.data(), total_slots * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(d_sw, h_weights.data(), total_slots * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemset(d_y, 0, M * L * sizeof(float)), "memset");
+
+            std::vector<float> x_ref = h_x;
+            if (use_w4a8) {
+                launch_mxfp4_quant_act_int8(d_x, d_xq, d_xs, M, L, nullptr);
+                std::vector<int8_t> got_xq(M * L);
+                std::vector<float> got_xs(M * (L / 32));
+                chk(cudaMemcpy(got_xq.data(), d_xq, got_xq.size(), cudaMemcpyDeviceToHost), "d2h xq");
+                chk(cudaMemcpy(got_xs.data(), d_xs, got_xs.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h xs");
+                x_ref = dequant_int8_act(got_xq, got_xs, M, L);
+            }
+
+            launch_mxfp4_moe_grouped_w1_clamped_relu2(
+                d_exps, num_experts, d_slots, d_x, d_inter, L, FF, clamp_scale, nullptr,
+                d_xq, d_xs, nullptr, nullptr, nullptr);
+
+            std::vector<float> got_inter(total_slots * FF);
+            chk(cudaMemcpy(got_inter.data(), d_inter, got_inter.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h inter");
+
+            std::vector<float> ref_inter(total_slots * FF, 0.0f);
+            for (int e = 0; e < num_experts; ++e) {
+                for (int t = 0; t < h_exps[e].tok_count; ++t) {
+                    const int slot = h_exps[e].tok_start + t;
+                    const int tok = h_slots[slot];
+                    mxfp4_moe_w1_clamped_relu2_rows_cpu(
+                        hw1q[e].data(), hw1s[e].data(), x_ref.data() + tok * L,
+                        ref_inter.data() + slot * FF, 0, FF, L, clamp_scale);
+                }
+            }
+
+            std::vector<float> inter_ref_for_w2 = ref_inter;
+            if (use_w4a8) {
+                launch_mxfp4_quant_act_int8(d_inter, d_iq, d_is, total_slots, FF, nullptr);
+                std::vector<int8_t> got_iq(total_slots * FF);
+                std::vector<float> got_is(total_slots * (FF / 32));
+                chk(cudaMemcpy(got_iq.data(), d_iq, got_iq.size(), cudaMemcpyDeviceToHost), "d2h iq");
+                chk(cudaMemcpy(got_is.data(), d_is, got_is.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h is");
+                inter_ref_for_w2 = dequant_int8_act(got_iq, got_is, total_slots, FF);
+            }
+
+            launch_mxfp4_moe_grouped_w2_accum(
+                d_exps, num_experts, d_slots, d_sw, d_inter, d_y, L, FF, nullptr,
+                d_iq, d_is, nullptr, nullptr, nullptr, 0.0f);
+
+            std::vector<float> got_y(M * L);
+            chk(cudaMemcpy(got_y.data(), d_y, M * L * sizeof(float), cudaMemcpyDeviceToHost), "d2h y");
+
+            std::vector<float> ref_y(M * L, 0.0f);
+            for (int e = 0; e < num_experts; ++e) {
+                for (int t = 0; t < h_exps[e].tok_count; ++t) {
+                    const int slot = h_exps[e].tok_start + t;
+                    const int tok = h_slots[slot];
+                    const float w = h_weights[slot];
+                    std::vector<float> y_tok(L, 0.0f);
+                    const uint8_t* w2q_p = hw2q[e].data();
+                    const uint8_t* w2s_p = hw2s[e].data();
+                    mxfp4_moe_w2_accum_rows_cpu(
+                        &w2q_p, &w2s_p, &w, inter_ref_for_w2.data() + slot * FF,
+                        1, y_tok.data(), 0, L, L, FF);
+                    for (int d = 0; d < L; ++d) ref_y[tok * L + d] += y_tok[d];
+                }
+            }
+
+            char msg[128];
+            std::snprintf(msg, sizeof(msg),
+                          "GPU M=%d EXPDEC LDS-staged grouped (%s) w1 & w2 match CPU ref (<1e-3)",
+                          M, use_w4a8 ? "W4A8" : "W4A32");
+            check(max_abs_diff(got_inter, ref_inter) < 1e-3f && max_abs_diff(got_y, ref_y) < 1e-3f, msg);
+
+            for (int e = 0; e < num_experts; ++e) {
+                chk(cudaFree(dw1q[e]), "free");
+                chk(cudaFree(dw1s[e]), "free");
+                chk(cudaFree(dw2q[e]), "free");
+                chk(cudaFree(dw2s[e]), "free");
+            }
+            chk(cudaFree(d_exps), "free");
+            chk(cudaFree(d_slots), "free");
+            chk(cudaFree(d_sw), "free");
+            chk(cudaFree(d_x), "free");
+            chk(cudaFree(d_inter), "free");
+            chk(cudaFree(d_y), "free");
+            if (use_w4a8) {
+                chk(cudaFree(d_xq), "free");
+                chk(cudaFree(d_xs), "free");
+                chk(cudaFree(d_iq), "free");
+                chk(cudaFree(d_is), "free");
+            }
+        }
+    }
+}
+
+// 15. End-to-End Synthetic NemoChonkEngine: FP8 GDP + FP8 LM-Head + K4V2 vs BF16 + FP8 KV
+struct SyntheticSafetensorsWriter {
+    struct Entry {
+        std::string name;
+        std::string dtype;
+        std::vector<int64_t> shape;
+        size_t offset = 0;
+        size_t nbytes = 0;
+    };
+    std::vector<Entry> entries;
+    std::vector<uint8_t> payload;
+
+    void add_f32(const std::string& name, std::vector<int64_t> shape, const std::vector<float>& vals) {
+        Entry e{name, "F32", std::move(shape), payload.size(), vals.size() * sizeof(float)};
+        const size_t off = payload.size();
+        payload.resize(off + e.nbytes);
+        if (!vals.empty()) std::memcpy(payload.data() + off, vals.data(), e.nbytes);
+        entries.push_back(std::move(e));
+    }
+
+    void add_bf16(const std::string& name, std::vector<int64_t> shape, const std::vector<uint16_t>& vals) {
+        Entry e{name, "BF16", std::move(shape), payload.size(), vals.size() * sizeof(uint16_t)};
+        const size_t off = payload.size();
+        payload.resize(off + e.nbytes);
+        if (!vals.empty()) std::memcpy(payload.data() + off, vals.data(), e.nbytes);
+        entries.push_back(std::move(e));
+    }
+
+    void write(const std::filesystem::path& path) const {
+        nlohmann::json hdr = nlohmann::json::object();
+        for (const auto& e : entries) {
+            hdr[e.name] = {
+                {"dtype", e.dtype},
+                {"shape", e.shape},
+                {"data_offsets", nlohmann::json::array({e.offset, e.offset + e.nbytes})}
+            };
+        }
+        const std::string hdr_str = hdr.dump();
+        const uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
+        std::ofstream os(path, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(&hdr_len), sizeof(uint64_t));
+        os.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+        if (!payload.empty()) {
+            os.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        }
+    }
+};
+
+void test_engine_fp8_gdp_lmhead_k4v2_parity() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "nefon_test_nemochonk_fp8_gdp_lmhead_k4v2";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const int dim = 128;
+    const int head_dim = 256;
+    const int hidden_dim = 256;
+    const int n_heads = 2;
+    const int n_kv_heads = 1;
+    const int vocab_size = 256;
+    const int num_res = 3;
+    const int qk_h = 2, v_h = 2, dk = 32, dv = 32, ck = 4, r_hh = 3;
+    const int dsa_topk = 4, idx_h = 2, idx_d = 64;
+
+    nlohmann::json params = {
+        {"dim", dim},
+        {"n_layers", 3},
+        {"head_dim", head_dim},
+        {"hidden_dim", hidden_dim},
+        {"n_heads", n_heads},
+        {"n_kv_heads", n_kv_heads},
+        {"vocab_size", vocab_size},
+        {"max_position_embeddings", 256},
+        {"norm_eps", 1e-5},
+        {"squared_relu_tanh_clamp_scale", 16.0},
+        {"hybrid_layer_pattern", "M-*"},
+        {"gdp", {
+            {"n_qk_heads", qk_h},
+            {"n_v_heads", v_h},
+            {"qk_head_dim", dk},
+            {"v_head_dim", dv},
+            {"conv_kernel_size", ck},
+            {"num_householder", r_hh},
+            {"output_gate", "mamba2"},
+            {"decay", {{"activation", "softplus"}, {"lower_bound", -10.0}}}
+        }},
+        {"dsa", {
+            {"topk", dsa_topk},
+            {"n_heads", idx_h},
+            {"head_dim", idx_d},
+            {"norm_eps", 1e-6},
+            {"fp8_indexer", true},
+            {"fp8_kv_cache", true}
+        }},
+        {"moe", {
+            {"num_experts", 4},
+            {"top_k", 2},
+            {"expert_hidden_dim", 64},
+            {"num_shared_experts", 1},
+            {"expert_latent_dim", 32}
+        }},
+        {"residual", {
+            {"wide_residual", {
+                {"num_residuals", num_res},
+                {"wide_embedding", false},
+                {"write_init_scale", 0.01},
+                {"retention", {{"init", 0.999}, {"max_forget", 0.1}}}
+            }}
+        }},
+        {"mtp", nullptr}
+    };
+    {
+        std::ofstream pf(tmp_dir / "params.json");
+        pf << params.dump(2);
+    }
+
+    auto make_bf16 = [](int rows, int cols, float scale, int seed) {
+        std::vector<uint16_t> out(static_cast<size_t>(rows) * cols);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const float v = scale * (std::sin(0.071f * (r + seed) + 0.113f * c) +
+                                         0.4f * std::cos(0.037f * r - 0.089f * (c + seed)));
+                out[static_cast<size_t>(r) * cols + c] = nemochonk_f32_to_bf16_bits(v);
+            }
+        }
+        return out;
+    };
+    auto make_f32 = [](size_t n, float base, float amp, int seed) {
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = base + amp * std::sin(0.13f * static_cast<float>(i + seed));
+        }
+        return out;
+    };
+
+    SyntheticSafetensorsWriter sw;
+    sw.add_bf16("tok_embeddings.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.45f, 1));
+    sw.add_f32("wide_residual_readout.read_logit", {num_res}, {0.4f, -0.2f, 0.3f});
+    sw.add_f32("norm.weight", {dim}, make_f32(dim, 1.0f, 0.05f, 2));
+    sw.add_bf16("output.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.14f, 3));
+
+    auto add_wide_conn = [&](const std::string& pfx, const std::string& branch, int seed) {
+        sw.add_f32(pfx + branch + "_connection.reader.read_logit", {num_res},
+                   {0.3f + 0.05f * seed, -0.1f, 0.2f});
+        sw.add_f32(pfx + branch + "_connection.writer.write_logit", {num_res},
+                   {0.1f, 0.25f, -0.15f + 0.03f * seed});
+        sw.add_f32(pfx + branch + "_connection.writer.discount.retention_logit", {num_res},
+                   {2.0f, 1.5f, 1.2f});
+        sw.add_f32(pfx + branch + "_norm.weight", {dim}, make_f32(dim, 1.0f, 0.04f, seed * 10));
+    };
+
+    // Block 0: GDP (sublayer 0) + Dense FFN (sublayer 1)
+    const int gdp_q_dim = qk_h * dk;
+    const int gdp_k_dim = qk_h * r_hh * dk;
+    const int gdp_v_dim = v_h * r_hh * dv;
+    const int gdp_vo_dim = v_h * dv;
+    add_wide_conn("layers.0.", "attention", 1);
+    sw.add_bf16("layers.0.attention.wq.weight", {gdp_q_dim, dim}, make_bf16(gdp_q_dim, dim, 0.12f, 11));
+    sw.add_bf16("layers.0.attention.wk.weight", {gdp_k_dim, dim}, make_bf16(gdp_k_dim, dim, 0.12f, 12));
+    sw.add_bf16("layers.0.attention.wv.weight", {gdp_v_dim, dim}, make_bf16(gdp_v_dim, dim, 0.12f, 13));
+    sw.add_bf16("layers.0.attention.wo_gate.weight", {gdp_vo_dim, dim}, make_bf16(gdp_vo_dim, dim, 0.12f, 14));
+    sw.add_bf16("layers.0.attention.w_decay.weight", {v_h, dim}, make_bf16(v_h, dim, 0.10f, 15));
+    sw.add_bf16("layers.0.attention.w_beta.weight", {v_h * r_hh, dim}, make_bf16(v_h * r_hh, dim, 0.10f, 16));
+    sw.add_bf16("layers.0.attention.wo.weight", {dim, gdp_vo_dim}, make_bf16(dim, gdp_vo_dim, 0.12f, 17));
+    sw.add_f32("layers.0.attention.q_conv1d.weight", {gdp_q_dim, ck}, make_f32(size_t(gdp_q_dim) * ck, 0.1f, 0.15f, 18));
+    sw.add_f32("layers.0.attention.k_conv1d.weight", {gdp_k_dim, ck}, make_f32(size_t(gdp_k_dim) * ck, 0.1f, 0.15f, 19));
+    sw.add_f32("layers.0.attention.v_conv1d.weight", {gdp_v_dim, ck}, make_f32(size_t(gdp_v_dim) * ck, 0.1f, 0.15f, 20));
+    sw.add_f32("layers.0.attention.decay.A_log", {v_h}, {-0.5f, -0.3f});
+    sw.add_f32("layers.0.attention.decay.dt_bias", {v_h}, {0.1f, -0.1f});
+    sw.add_f32("layers.0.attention.o_norm.weight", {gdp_vo_dim}, make_f32(gdp_vo_dim, 1.0f, 0.05f, 21));
+
+    add_wide_conn("layers.1.", "ffn", 2);
+    sw.add_bf16("layers.1.ffn.ffn.w1.weight", {hidden_dim, dim}, make_bf16(hidden_dim, dim, 0.10f, 22));
+    sw.add_bf16("layers.1.ffn.ffn.w2.weight", {dim, hidden_dim}, make_bf16(dim, hidden_dim, 0.10f, 23));
+
+    // Block 1: DSA (sublayer 2) + None
+    const int dsa_q_dim = n_heads * head_dim;
+    const int dsa_kv_dim = n_kv_heads * head_dim;
+    add_wide_conn("layers.2.", "attention", 3);
+    sw.add_bf16("layers.2.attention.wq.weight", {dsa_q_dim, dim}, make_bf16(dsa_q_dim, dim, 0.10f, 31));
+    sw.add_bf16("layers.2.attention.wk.weight", {dsa_kv_dim, dim}, make_bf16(dsa_kv_dim, dim, 0.10f, 32));
+    sw.add_bf16("layers.2.attention.wv.weight", {dsa_kv_dim, dim}, make_bf16(dsa_kv_dim, dim, 0.10f, 33));
+    sw.add_bf16("layers.2.attention.wo.weight", {dim, dsa_q_dim}, make_bf16(dim, dsa_q_dim, 0.08f, 34));
+    sw.add_f32("layers.2.attention.indexer.q_input_norm.weight", {dim}, make_f32(dim, 1.0f, 0.03f, 35));
+    sw.add_f32("layers.2.attention.indexer.q_input_norm.bias", {dim}, make_f32(dim, 0.0f, 0.02f, 36));
+    sw.add_bf16("layers.2.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(idx_h * idx_d, dim, 0.12f, 37));
+    sw.add_bf16("layers.2.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(idx_d, dim, 0.12f, 38));
+    sw.add_bf16("layers.2.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(idx_h, dim, 0.12f, 39));
+    sw.add_f32("layers.2.attention.indexer.k_norm.weight", {idx_d}, make_f32(idx_d, 1.0f, 0.03f, 40));
+    sw.add_f32("layers.2.attention.indexer.k_norm.bias", {idx_d}, make_f32(idx_d, 0.0f, 0.02f, 41));
+
+    sw.write(tmp_dir / "model.safetensors");
+
+    const std::vector<int64_t> prompt = {1, 5, 17, 42, 99, 128};
+    std::vector<float> logits_fp8_k4v2(vocab_size, 0.0f);
+    std::vector<float> logits_bf16_fp8(vocab_size, 0.0f);
+    int32_t tok_fp8_k4v2 = -1, tok_bf16_fp8 = -1;
+    NemoChonkKvMode mode1 = NemoChonkKvMode::Auto, mode2 = NemoChonkKvMode::Auto;
+
+    {
+        NemoChonkInitOptions opt1;
+        opt1.vram_arena_mib = 32;
+        opt1.max_seq_len = 64;
+        opt1.prefill_chunk = 16;
+        opt1.backbone_quant = NemoChonkBackboneQuant::FP8;
+        opt1.quantize_gdp_fp8 = true;
+        opt1.quantize_lm_head_fp8 = true;
+        opt1.kv_cache_mode = "k4v2";
+        opt1.enable_mtp = false;
+        opt1.enable_spec_verify = false;
+        opt1.prefix_kv_budget_gb = 0.0f;
+        opt1.prefix_ring_ram_mib = 0;
+
+        NemoChonkEngine eng1;
+        eng1.init(tmp_dir.string(), opt1);
+        mode1 = eng1.kv_mode();
+        eng1.eval_prefill(prompt.data(), static_cast<int>(prompt.size()));
+        tok_fp8_k4v2 = eng1.eval_step(77, static_cast<int>(prompt.size()), true);
+        std::memcpy(logits_fp8_k4v2.data(), eng1.host_logits(), static_cast<size_t>(vocab_size) * sizeof(float));
+        eng1.release();
+    }
+
+    {
+        NemoChonkInitOptions opt2;
+        opt2.vram_arena_mib = 32;
+        opt2.max_seq_len = 64;
+        opt2.prefill_chunk = 16;
+        opt2.backbone_quant = NemoChonkBackboneQuant::BF16;
+        opt2.quantize_gdp_fp8 = false;
+        opt2.quantize_lm_head_fp8 = false;
+        opt2.kv_cache_mode = "fp8";
+        opt2.enable_mtp = false;
+        opt2.enable_spec_verify = false;
+        opt2.prefix_kv_budget_gb = 0.0f;
+        opt2.prefix_ring_ram_mib = 0;
+
+        NemoChonkEngine eng2;
+        eng2.init(tmp_dir.string(), opt2);
+        mode2 = eng2.kv_mode();
+        eng2.eval_prefill(prompt.data(), static_cast<int>(prompt.size()));
+        tok_bf16_fp8 = eng2.eval_step(77, static_cast<int>(prompt.size()), true);
+        std::memcpy(logits_bf16_fp8.data(), eng2.host_logits(), static_cast<size_t>(vocab_size) * sizeof(float));
+        eng2.release();
+    }
+
+    fs::remove_all(tmp_dir, ec);
+
+    bool finite_ok = true;
+    float min_l = logits_fp8_k4v2[0], max_l = logits_fp8_k4v2[0];
+    double dot = 0.0, n1 = 0.0, n2 = 0.0, diff_sq = 0.0;
+    for (int i = 0; i < vocab_size; ++i) {
+        const float a = logits_fp8_k4v2[i];
+        const float b = logits_bf16_fp8[i];
+        if (!std::isfinite(a) || !std::isfinite(b)) finite_ok = false;
+        min_l = std::min(min_l, a);
+        max_l = std::max(max_l, a);
+        dot += static_cast<double>(a) * static_cast<double>(b);
+        n1 += static_cast<double>(a) * static_cast<double>(a);
+        n2 += static_cast<double>(b) * static_cast<double>(b);
+        const double d = static_cast<double>(a) - static_cast<double>(b);
+        diff_sq += d * d;
+    }
+    const double cos_sim = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-12);
+    const double rel_l2 = std::sqrt(diff_sq / std::max(n2, 1e-12));
+    const bool modes_ok = (mode1 == NemoChonkKvMode::K4V2 && mode2 == NemoChonkKvMode::FP8);
+    const bool valid_tok = (tok_fp8_k4v2 >= 0 && tok_fp8_k4v2 < vocab_size &&
+                            tok_bf16_fp8 >= 0 && tok_bf16_fp8 < vocab_size);
+
+    if (!finite_ok || !modes_ok || !valid_tok || (max_l - min_l) <= 1e-3f || cos_sim <= 0.95 || rel_l2 >= 0.30) {
+        std::fprintf(stderr,
+                     "  [DETAIL] Engine FP8-GDP+FP8-LMHead+K4V2 vs BF16+FP8: finite=%d modes=%d/%d tok=%d/%d span=%.5f cos=%.6f rel_l2=%.6f\n",
+                     finite_ok ? 1 : 0, int(mode1), int(mode2), tok_fp8_k4v2, tok_bf16_fp8,
+                     max_l - min_l, cos_sim, rel_l2);
+    }
+    check(modes_ok && valid_tok && finite_ok && (max_l - min_l) > 1e-3f && cos_sim > 0.95 && rel_l2 < 0.30,
+          "Synthetic NemoChonkEngine FP8(GDP+LMHead)+K4V2 produces finite logits & agrees closely with BF16+FP8");
+}
+
 } // namespace
 
 int main() {
@@ -1555,6 +2211,9 @@ int main() {
     test_statetier_vaxis_i8_parity();
     test_gdp_decay_shift_parity();
     test_pure_lru_smoke();
+    test_dsa_k4v2_gpu_parity();
+    test_mxfp4_lds_lut_and_expdec_verify();
+    test_engine_fp8_gdp_lmhead_k4v2_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

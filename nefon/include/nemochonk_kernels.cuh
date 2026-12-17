@@ -14,14 +14,24 @@ namespace nemochonk {
 // Supports both NVIDIA CUDA and AMD HIP (NEFON_USE_HIP=1 via hip_compat).
 // ============================================================================
 
-// Byte stride helpers for DSA FP8 caches:
-//   KV row (D=256, group=128): 256 B K + 256 B V + 4 * float UE8M0 scales = 528 B
-//   Idx K row (idx_d=128):      128 B K + 1 * float UE8M0 scale          = 132 B
+// Byte stride helpers for DSA FP8 & KVarN K4V2 caches:
+//   FP8 KV row (D=256, group=128): 256 B K + 256 B V + 4 * float UE8M0 scales = 528 B
+//   K4V2 KV row (D=256, group=32): 128 B K4 + 64 B V2 + 8*2 B Ks + 8*2 B Vs + 8*2 B Vzp = 240 B
+//   Idx K row (idx_d=128):         128 B K + 1 * float UE8M0 scale          = 132 B
 constexpr int DSA_KV_QUANT_GROUP = 128;
+constexpr int DSA_KV_K4V2_GROUP  = 32;
 
 __host__ __device__ __forceinline__ size_t dsa_kv_row_bytes(int D) {
     const size_t n_groups = static_cast<size_t>((D + DSA_KV_QUANT_GROUP - 1) / DSA_KV_QUANT_GROUP);
     return static_cast<size_t>(2) * static_cast<size_t>(D) + static_cast<size_t>(2) * n_groups * sizeof(float);
+}
+
+__host__ __device__ __forceinline__ size_t dsa_kv_row_bytes_k4v2(int D) {
+    const size_t n_groups = static_cast<size_t>((D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP);
+    const size_t k_packed = static_cast<size_t>((D + 1) / 2);
+    const size_t v_packed = static_cast<size_t>((D + 3) / 4);
+    const size_t meta_bytes = static_cast<size_t>(3) * n_groups * sizeof(uint16_t); // Ks, Vs, Vzp (FP16)
+    return (k_packed + v_packed + meta_bytes + static_cast<size_t>(15)) & ~static_cast<size_t>(15);
 }
 
 __host__ __device__ __forceinline__ size_t dsa_idx_k_row_bytes(int idx_d) {
@@ -250,6 +260,24 @@ void launch_dsa_sparse_mqa_fp8(
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream);
 
+// Group-32 packed K4V2 (4-bit symmetric K + 2-bit asymmetric V, 240 B/tok for D=256) DSA KV store.
+void launch_dsa_kv_quant_store_k4v2(
+    const float* k_in,
+    const float* v_in,
+    uint8_t* kv_cache_bytes,
+    int past_len, int M, int max_seq, int D,
+    cudaStream_t stream);
+
+// Causal NoPE MQA (n_kv_heads=1) over group-32 packed K4V2 KV cache with online softmax in FP32.
+void launch_dsa_sparse_mqa_k4v2(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    int past_len, int M, int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream);
+
 // ============================================================================
 // 5. Latent-MoE Router (NORMALIZED_SIGMOID + router_biases, routed_scale=3.16f)
 // ============================================================================
@@ -420,6 +448,20 @@ void dsa_idx_score_topk_cpu(
     int past_len, int M, int idx_h, int idx_d, int topk);
 
 void dsa_sparse_mqa_cpu(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* topk_idx,
+    const int32_t* topk_counts,
+    float* out_f32,
+    int past_len, int M, int n_heads, int D, int topk_cap, float scale);
+
+void dsa_kv_quant_store_k4v2_cpu(
+    const float* k_in,
+    const float* v_in,
+    uint8_t* kv_cache_bytes,
+    int past_len, int M, int max_seq, int D);
+
+void dsa_sparse_mqa_k4v2_cpu(
     const float* q_in,
     const uint8_t* kv_cache_bytes,
     const int32_t* topk_idx,
