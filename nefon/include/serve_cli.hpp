@@ -46,6 +46,12 @@ struct ServeCliOptions {
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
+
+    // PolyStrata draft-head upgrades (MTP + DFlash-2); all opt-in, target verify untouched.
+    std::string draft_vocab_file;       // --draft-vocab-file: curated draft rows (raw int32 IDs)
+    int draft_head_q4 = -1;             // --draft-head-q4 / --no-draft-head-q4: -1 = unset
+    int draft_head_q4_rows = 0;         // --draft-head-q4-rows: 0 = unset (registry default)
+    bool dump_settings = false;         // --dump-settings: print the NEFON_* registry JSON and exit
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -124,6 +130,13 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (!opt.ecfg.kv_cache_mode.empty() && opt.ecfg.kv_cache_mode != "int8") {
         setenv("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str(), 1);
     }
+
+    // 3. PolyStrata draft-head upgrades (curated draft vocabulary + compact Q4_0 head).
+    if (!opt.draft_vocab_file.empty()) {
+        setenv("NEFON_DRAFT_VOCAB_FILE", opt.draft_vocab_file.c_str(), 1);
+    }
+    if (opt.draft_head_q4 >= 0)         set_i("NEFON_DRAFT_HEAD_Q4", opt.draft_head_q4);
+    if (opt.draft_head_q4_rows > 0)     set_i("NEFON_DRAFT_HEAD_Q4_ROWS", opt.draft_head_q4_rows);
 }
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
@@ -285,6 +298,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.hc_quant = q;
         }
         else if (a == "--draft-model") opt.draft_model_path = next();
+        else if (a == "--draft-vocab-file") opt.draft_vocab_file = next();
+        else if (a == "--draft-head-q4") opt.draft_head_q4 = 1;
+        else if (a == "--no-draft-head-q4") opt.draft_head_q4 = 0;
+        else if (a == "--draft-head-q4-rows") {
+            int n = std::stoi(next());
+            if (n < 1024) throw std::invalid_argument("--draft-head-q4-rows must be >= 1024");
+            opt.draft_head_q4_rows = n;
+        }
+        else if (a == "--dump-settings") opt.dump_settings = true;
         else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--default-max-tokens") {
@@ -392,6 +414,10 @@ inline void print_serve_usage() {
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
+                "       Draft LM-head (PolyStrata, opt-in; the exact target output.weight is never modified):\n"
+                "       [--draft-vocab-file <draft_vocab.bin> (= NEFON_DRAFT_VOCAB_FILE)] "
+                "[--draft-head-q4 (= NEFON_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"
+                "       [--dump-settings] prints the NEFON_* settings registry as JSON and exits\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

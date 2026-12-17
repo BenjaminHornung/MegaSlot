@@ -6,17 +6,32 @@
 #include <cstdint>
 #include <vector>
 
+#include "draft_vocab.hpp"
 #include "hyperfold_config.hpp"
+#include "q4_0_planar.hpp"
 
 namespace hf {
 
 struct Exl3Linear;
 
-// Cached environment toggles for NanoSpec Sub-Vocab MTP LM-Head (arXiv:2605.26444):
+// Cached environment toggles for the MTP draft LM-Head.
+//
+// NanoSpec sub-vocab INT8 FIFO head (arXiv:2605.26444):
 //   NEFON_MTP_NANOSPEC      (default 0; =1 enables; =0 keeps exact baseline path untouched)
 //   NEFON_MTP_NANOSPEC_CAP  (default 3072; rounded to multiple of 128, clamped [512, 8192])
 //   NEFON_MTP_NANOSPEC_CORE (optional static core size; default min(cap/2, 2048) clamped [256, cap/2])
+//
+// PolyStrata draft-head upgrades (both opt-in, both leave the exact target verify untouched):
+//   NEFON_DRAFT_VOCAB_FILE  curated draft rows (raw little-endian int32 IDs). Replaces the
+//                           naive 0..255/specials/256.. prefix seeding of the dormant rows
+//                           and shrinks the host INT8 shadow to the curated rows only.
+//   NEFON_DRAFT_HEAD_Q4=1   symmetric Q4_0 block-32 *planar* draft head over the curated rows
+//                           (or the first NEFON_DRAFT_HEAD_Q4_ROWS rows): all curated rows
+//                           stay resident, no FIFO eviction, ~0.5625 B/weight instead of 1 B.
 bool mtp_nanospec_env_enabled();
+bool mtp_draft_head_q4_enabled();
+int  mtp_draft_head_q4_rows(int vocab_size);       // resolved Q4 row count
+size_t mtp_draft_head_scratch_bytes(int rows, int K);
 int  mtp_nanospec_env_cap();
 int  mtp_nanospec_normalize_cap(int raw_cap);
 int  mtp_nanospec_default_core(int cap);
@@ -31,6 +46,9 @@ struct MtpNanoSpecHead {
     static constexpr int    MAX_CAP           = 8192;
     static constexpr int    DEFAULT_CORE_SIZE = 512;
     static constexpr size_t SCRATCH_BYTES_MIN = 32768; // 32 KiB scratch for launch_mtp_nanospec_argmax
+    static constexpr int    Q4_DEFAULT_ROWS   = 106496; // PolyStrata curated size (128-aligned)
+    static constexpr int    Q4_MIN_ROWS       = 1024;
+    static constexpr int    Q4_MAX_ROWS       = 262144;
 
     // Active GPU sub-vocab buffers (owned via cudaMalloc, freed by destroy()/release()):
     int8_t*  d_w_i8             = nullptr; // [cap, hidden_size] symmetric per-row INT8
@@ -43,6 +61,22 @@ struct MtpNanoSpecHead {
     int static_core_count = 0;
     int active_count      = 0;
     int fifo_cursor       = 0;
+
+    // ---- curated draft vocabulary (NEFON_DRAFT_VOCAB_FILE) ---------------------------
+    // When set, `h_w_i8`/`h_scales` hold one row per *draft* row (curated index) instead of
+    // one row per full-vocab token: 106,496 curated rows cost ~208 MiB host RAM instead of
+    // ~485 MiB, and the seeded core/ingest order follows the curated frequency rank.
+    // d_active_to_global still stores *full-vocab* IDs, so the argmax result needs no remap.
+    draft::DraftVocab draft_vocab;
+
+    // ---- compact Q4_0 planar draft head (NEFON_DRAFT_HEAD_Q4=1) ----------------------
+    // Alternative to the INT8 FIFO: every curated row (or the first q4_rows rows) is
+    // resident as planar Q4_0, so there is no eviction and no host shadow table at all.
+    bool      q4_mode     = false;
+    uint8_t*  d_q4_qs     = nullptr; // [q4_rows, K/2]      packed nibbles
+    uint16_t* d_q4_scales = nullptr; // [q4_rows, K/32]     fp16 scale per block
+    int32_t*  d_q4_to_full = nullptr; // [q4_rows]          draft row -> full-vocab ID (-1 pad)
+    int       q4_rows      = 0;
 
     // Full-vocab quantized shadow table stored strictly in Host RAM (ZERO permanent VRAM!):
     std::vector<int8_t> h_w_i8;   // [vocab_size, hidden_size] (~485 MiB for 248,320 x 2048)
@@ -69,12 +103,23 @@ struct MtpNanoSpecHead {
     MtpNanoSpecHead& operator=(const MtpNanoSpecHead&) = delete;
 
     bool valid() const {
+        if (vocab_size <= 0 || hidden_size <= 0) return false;
+        if (q4_mode) {
+            return d_q4_qs != nullptr && d_q4_scales != nullptr &&
+                   d_q4_to_full != nullptr && q4_rows > 0;
+        }
         return d_w_i8 != nullptr && d_scales != nullptr && d_active_to_global != nullptr &&
-               vocab_size > 0 && hidden_size > 0 && cap > 0 && active_count > 0;
+               cap > 0 && active_count > 0;
     }
 
     size_t gpu_vram_bytes() const {
-        if (d_w_i8 == nullptr || cap <= 0 || hidden_size <= 0) return 0;
+        if (hidden_size <= 0) return 0;
+        if (q4_mode) {
+            if (d_q4_qs == nullptr || d_q4_scales == nullptr || d_q4_to_full == nullptr) return 0;
+            return q4::plane_bytes(q4_rows, hidden_size)
+                 + static_cast<size_t>(q4_rows) * sizeof(int32_t);
+        }
+        if (d_w_i8 == nullptr || cap <= 0) return 0;
         return static_cast<size_t>(cap) * static_cast<size_t>(hidden_size) * sizeof(int8_t)
              + static_cast<size_t>(cap) * sizeof(float)
              + static_cast<size_t>(cap) * sizeof(int32_t);
@@ -84,6 +129,8 @@ struct MtpNanoSpecHead {
     void seed_static_core(cudaStream_t stream = nullptr, int target_core = DEFAULT_CORE_SIZE);
 
     // Scan `ids[0..n-1]`, deduplicate in O(1), insert/FIFO-evict in [static_core_count .. cap),
+    // (tokens outside the curated draft vocabulary are ignored when one is loaded; the Q4_0
+    //  planar head is fully resident and therefore a no-op here),
     // and asynchronously copy ONLY new/replaced slots to GPU (zero host stall when all tokens cached).
     // Returns the number of newly inserted/replaced slot writes.
     int ingest_tokens(const int64_t* ids, int n, cudaStream_t stream = nullptr);
@@ -109,11 +156,21 @@ bool build_mtp_nanospec_head(
     int core_override = -1
 );
 
-// Runtime NanoSpec sub-vocab argmax:
-//   x_f16 [K] -> lm_head.suh + WHT-128 -> symmetric INT8 activation quantize ->
-//   portable INT8 __dp4a GEMV over head.active_count rows -> 2-stage GPU Tile-Argmax
-//   mapping active slot -> head.d_active_to_global[slot] -> d_out_tok_i32[0].
-//   Optional d_out_logits_debug [head.active_count] stores per-slot FP32 logits when non-null.
+// Runtime draft-head argmax; writes a *full-vocabulary* token ID to d_out_tok_i32[0] in
+// both modes, so callers (embedding gather, target verify) never need to know which one ran.
+//
+//   INT8 FIFO mode (head.q4_mode == false):
+//     x_f16 [K] -> lm_head.suh + WHT-128 -> symmetric INT8 activation quantize ->
+//     portable INT8 __dp4a GEMV over head.active_count rows -> 2-stage GPU Tile-Argmax
+//     mapping active slot -> head.d_active_to_global[slot] -> d_out_tok_i32[0].
+//     Optional d_out_logits_debug [head.active_count] stores per-slot FP32 logits.
+//
+//   Q4_0 planar mode (head.q4_mode == true, NEFON_DRAFT_HEAD_Q4=1):
+//     x_f16 [K] -> lm_head.suh + WHT-128 (FP32) -> planar Q4_0 GEMV over all head.q4_rows
+//     resident rows -> Tile-Argmax mapping draft row -> head.d_q4_to_full[row].
+//     Optional d_out_logits_debug [head.q4_rows] stores per-row FP32 logits.
+//   d_scratch must hold at least mtp_draft_head_scratch_bytes(rows, K) bytes in Q4 mode and
+//   SCRATCH_BYTES_MIN in INT8 mode.
 void launch_mtp_nanospec_argmax(
     const half* x_f16,
     const Exl3Linear& lm_head,

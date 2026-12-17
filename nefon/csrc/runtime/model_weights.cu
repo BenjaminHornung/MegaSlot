@@ -451,9 +451,15 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         (void)cudaFree(d_hc_stage);
     }
 
-    // 5b. Optional NanoSpec sub-vocab INT8 MTP LM-head (NEFON_MTP_NANOSPEC=1; noop when 0)
+    // 5b. Optional MTP draft LM-head, noop unless opted in:
+    //     NEFON_MTP_NANOSPEC=1     NanoSpec sub-vocab INT8 FIFO head
+    //     NEFON_DRAFT_VOCAB_FILE   curated draft rows (seeding/pool restriction)
+    //     NEFON_DRAFT_HEAD_Q4=1    compact Q4_0 planar head over the curated rows
+    // `lm_head` (the exact 248K target `output.weight`) is only read, never modified.
     mtp_nanospec.destroy();
-    if (mtp.loaded && mtp_nanospec_env_enabled()) {
+    const bool want_draft_head = mtp_nanospec_env_enabled() || mtp_draft_head_q4_enabled() ||
+                                 !draft::draft_vocab_env_path().empty();
+    if (mtp.loaded && want_draft_head) {
         build_mtp_nanospec_head(lm_head, mtp_nanospec, stream);
     }
 

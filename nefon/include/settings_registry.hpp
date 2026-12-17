@@ -1,0 +1,833 @@
+#pragma once
+
+// Central registry for the fork's `NEFON_*` runtime environment flags.
+//
+// Waves 1-3 grew this fork to ~110 opt-in `NEFON_*` switches that are read with plain
+// `std::getenv()` at very different places. That made three classes of mistakes easy:
+//   1. a typo (`NEFON_MTP_NANOSPEC_CAPP`) silently keeping the feature off,
+//   2. an out-of-range value (`NEFON_MTP_NANOSPEC_CAP=99999`) silently clamped or ignored,
+//   3. two switches that fight each other (`NEFON_DRAFT_HEAD_Q4` + `NEFON_LM_HEAD_SCREEN`)
+//      silently paying for both code paths.
+// This header centralises the metadata (type, default, range, enum, mutually-exclusive
+// pairs) and provides validate / banner / JSON-export helpers. It is host-only C++ with no
+// GPU includes, so it is unit-testable on a CPU-only build and cheap to call at startup.
+//
+// Usage in main_serve.cpp:
+//     const auto rep = hf::settings::validate_env();
+//     std::fputs(hf::settings::banner(rep).c_str(), stderr);
+//     if (dump_json) std::fputs(hf::settings::to_json(rep).c_str(), stdout);
+//
+// The registry is documentation-grade metadata: `default_value` is what the registry
+// assumes when the variable is unset, mirroring the code default for every flag it
+// documents. `reserved = true` marks a name that is accepted but not wired to a code path
+// yet; setting it produces a warning instead of silence.
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+// POSIX/Windows process environment table. Declared in the global namespace with C
+// language linkage so it binds to the libc symbol, not to a namespace-local entity.
+#if defined(_WIN32)
+extern "C" char** _environ;
+#else
+extern "C" char** environ;
+#endif
+
+namespace hf {
+namespace settings {
+
+enum class Type { Bool, Int, Float, String };
+
+inline const char* type_name(Type t) {
+    switch (t) {
+        case Type::Bool:   return "bool";
+        case Type::Int:    return "int";
+        case Type::Float:  return "float";
+        case Type::String: return "string";
+    }
+    return "unknown";
+}
+
+struct Spec {
+    const char* name = "";
+    Type type = Type::Bool;
+    const char* default_value = "0";
+    bool has_range = false;
+    double min_value = 0.0;
+    double max_value = 0.0;
+    const char* enum_values = "";  // '|' separated, empty = unrestricted
+    const char* doc = "";
+    bool reserved = false;         // accepted, validated, but not wired to a code path
+};
+
+// Two switches that should not be enabled at the same time.
+struct Conflict {
+    const char* a = "";
+    const char* b = "";
+    const char* severity = "warning";  // "warning" | "error"
+    const char* message = "";
+};
+
+namespace detail {
+
+// Every string field is normalised to a real empty string: a nullptr would turn the
+// "has an enum restriction" check into a null dereference.
+inline const char* nn(const char* v) { return v != nullptr ? v : ""; }
+
+inline Spec mk_bool(const char* n, const char* def, const char* doc, bool reserved = false) {
+    Spec s;
+    s.name = nn(n);
+    s.type = Type::Bool;
+    s.default_value = nn(def);
+    s.doc = nn(doc);
+    s.reserved = reserved;
+    return s;
+}
+
+inline Spec mk_int(const char* n, const char* def, double lo, double hi,
+                   const char* doc, bool reserved = false) {
+    Spec s;
+    s.name = nn(n);
+    s.type = Type::Int;
+    s.default_value = nn(def);
+    s.has_range = true;
+    s.min_value = lo;
+    s.max_value = hi;
+    s.doc = nn(doc);
+    s.reserved = reserved;
+    return s;
+}
+
+inline Spec mk_float(const char* n, const char* def, double lo, double hi,
+                     const char* doc, bool reserved = false) {
+    Spec s;
+    s.name = nn(n);
+    s.type = Type::Float;
+    s.default_value = nn(def);
+    s.has_range = true;
+    s.min_value = lo;
+    s.max_value = hi;
+    s.doc = nn(doc);
+    s.reserved = reserved;
+    return s;
+}
+
+inline Spec mk_str(const char* n, const char* def, const char* enums,
+                   const char* doc, bool reserved = false) {
+    Spec s;
+    s.name = nn(n);
+    s.type = Type::String;
+    s.default_value = nn(def);
+    s.enum_values = nn(enums);  // nullptr = unrestricted
+    s.doc = nn(doc);
+    s.reserved = reserved;
+    return s;
+}
+
+}  // namespace detail
+
+// Every runtime `NEFON_*` switch this checkout knows about. Compile-time macros
+// (NEFON_USE_HIP, NEFON_VERSION, NEFON_HIP_WMMA_*, NEFON_HAS_*) are deliberately absent.
+inline const std::vector<Spec>& registry() {
+    static const std::vector<Spec> reg = {
+        // ---- speculative draft: curated vocabulary + compact draft head (this PR) ----
+        detail::mk_str("NEFON_DRAFT_VOCAB_FILE", "", nullptr,
+                       "Path to a curated draft vocabulary (raw little-endian int32 IDs); "
+                       "restricts the draft LM-head rows and remaps drafted IDs to full vocab"),
+        detail::mk_bool("NEFON_DRAFT_HEAD_Q4", "0",
+                        "Opt-in symmetric Q4_0 block-32 planar draft LM-head (~117 MiB for "
+                        "106K x 2048 instead of ~220 MiB INT8); target output.weight untouched"),
+        detail::mk_int("NEFON_DRAFT_HEAD_Q4_ROWS", "106496", 1024, 262144,
+                       "Row count for the Q4_0 draft head when no curated vocab file is given"),
+        detail::mk_bool("NEFON_LM_HEAD_SCREEN", "0",
+                        "Reserved: dense draft-row screen before the Q4_0 head", true),
+        // ---- NanoSpec sub-vocab INT8 MTP head ----
+        detail::mk_bool("NEFON_MTP_NANOSPEC", "0",
+                        "Wave-2 NanoSpec sub-vocab INT8 MTP LM-head (active FIFO over the "
+                        "curated/first rows)"),
+        detail::mk_int("NEFON_MTP_NANOSPEC_CAP", "3072", 512, 8192,
+                       "Active GPU sub-vocab capacity, rounded to 128 and clamped"),
+        detail::mk_int("NEFON_MTP_NANOSPEC_CORE", "0", 0, 8192,
+                       "Static core size (0 = min(cap/2, 2048) clamped [256, cap/2])"),
+        detail::mk_bool("NEFON_MTP_FAST_DRAFT", "0",
+                        "Zero-sync GPU token chain for the MTP draft step"),
+        detail::mk_bool("NEFON_MTP_EVICT", "0",
+                        "EVICT-lite MTP cost/utility eviction planner"),
+        detail::mk_float("NEFON_MTP_EVICT_ALPHA", "0.5", 0.0, 1.0,
+                         "EVICT-lite cost/utility mixing weight"),
+        detail::mk_int("NEFON_MTP_EVICT_PROBE", "0", 0, 64,
+                       "EVICT-lite probe width (0 = planner default)"),
+        detail::mk_bool("NEFON_MTP_RING", "1",
+                        "Windowed-MTP sliding sink+ring KV (0 = strict linear baseline)"),
+        detail::mk_int("NEFON_MTP_SINK", "128", 0, 65536,
+                       "Windowed-MTP sink tokens kept outside the ring"),
+        detail::mk_int("NEFON_MTP_IDX_REUSE", "0", 0, 3,
+                       "MTP step-0 QSA indexer selection reuse mode"),
+        // ---- DFlash-2 / DSpark drafters ----
+        detail::mk_bool("NEFON_DF2_FUSED_KV", "1",
+                        "Fused Q8 K/V projection in the DFlash-2 tap ingest"),
+        detail::mk_bool("NEFON_NO_DFLASH2", "0", "Disable the DFlash-2 drafter"),
+        detail::mk_bool("NEFON_DSPARK", "0", "Force the DSpark drafter on"),
+        detail::mk_bool("NEFON_NO_DSPARK", "0", "Disable the DSpark drafter"),
+        detail::mk_bool("NEFON_DSPARK_PROF", "0", "DSpark per-stage profiling"),
+        detail::mk_bool("NEFON_DSPARK_STOCH_ALL", "0",
+                        "DSpark stochastic sampling for all draft slots"),
+        detail::mk_bool("NEFON_DSPARK_UNEMBED_I8", "0", "DSpark INT8 unembed table"),
+        detail::mk_bool("NEFON_GAAD_LITE", "1",
+                        "GaaD-lite XML <tool_call> jump-forward drafter (0 = exact baseline)"),
+        // ---- KV cache / tiers ----
+        detail::mk_str("NEFON_KV_CACHE", "int8",
+                       "int8|kvarn-k4v2|kvarn_k4v2_g128|k4v2|kvarn-k4v4|kvarn_k4v4_g128|k4v4",
+                       "KV cache compression mode"),
+        detail::mk_str("NEFON_TIER2_EVICT", "clock-lfu", "clock-lfu|lru|LRU|1|0",
+                       "Tier-2 VRAM hot-block eviction policy"),
+        detail::mk_bool("NEFON_PURE_LRU", "0",
+                        "Reserved alias for NEFON_TIER2_EVICT=lru (PureLRU tier-2 policy)",
+                        true),
+        detail::mk_bool("NEFON_TIER2_VRAM_OPT", "1", "Tier-2 VRAM hot-block optimisation"),
+        detail::mk_int("NEFON_T2_VRAM_IDX", "0", -1, 1048576,
+                       "Tier-2 VRAM index slot override (0 = auto)"),
+        detail::mk_int("NEFON_T2_CACHE_BLKS", "-1", -1, 1048576,
+                       "Tier-2 hot-block cache size in blocks (-1 = auto)"),
+        detail::mk_bool("NEFON_T2_IDX_INT8", "1", "Tier-2 index pool in INT8"),
+        detail::mk_bool("NEFON_STATETIER_INT8", "0",
+                        "Value-axis INT8 recurrent-state tier (0 = FP32 baseline)"),
+        detail::mk_bool("NEFON_KVARN_PP_SCALE", "0", "KVarN per-page scaling"),
+        detail::mk_bool("NEFON_KVARN_HOIST_WHT", "0", "KVarN hoisted WHT-128 rotation"),
+        detail::mk_bool("NEFON_NO_PREFIX_CACHE", "0", "Disable the PHOTON prefix ring"),
+        detail::mk_bool("NEFON_PREFIX_TAIL_CACHE", "0", "Tail-only prefix ring caching"),
+        detail::mk_bool("NEFON_PREFIX_PROMPT_SUBTAIL", "0",
+                        "Prompt subtail prefix capture"),
+        detail::mk_bool("NEFON_PREFIX_ASYNC_DMA", "0", "Async prefix-ring DMA"),
+        detail::mk_bool("NEFON_PREFIX_DIFF_LOG", "0", "Verbose prefix diff logging"),
+        detail::mk_bool("NEFON_CACHE_SCOUT", "0", "CacheScout async prefetch worker"),
+        // ---- attention / kernels ----
+        detail::mk_bool("NEFON_QSA_IDX_INT8", "1",
+                        "Symmetric per-block INT8 QSA indexer keys"),
+        detail::mk_bool("NEFON_QSA_IDX_REG_F16", "0", "FP16 QSA indexer register pool"),
+        detail::mk_bool("NEFON_QSA_FUSED_INDEXER", "0", "Fused QSA indexer pass"),
+        detail::mk_bool("NEFON_QSA_FUSED_IDX_PF", "0", "Fused QSA indexer prefill"),
+        detail::mk_int("NEFON_QSA_LORA_BATCH", "0", 0, 4096,
+                       "QSA LoRA micro-batch override (0 = auto)"),
+        detail::mk_bool("NEFON_QSA_Q_F16_DIRECT", "0", "Direct FP16 Q capture"),
+        detail::mk_bool("NEFON_QSA_UNION8_GROUP", "0", "Union8 grouped QSA indexer"),
+        detail::mk_bool("NEFON_GDN_FUSE_CONV_SWEEP", "1",
+                        "GDN M=1 Conv1d+Sweep fusion (0 = unfused baseline)"),
+        detail::mk_bool("NEFON_HIP_GDN_FUSED_CONV_NORM", "0",
+                        "GDN fused conv + norm for M=1"),
+        detail::mk_bool("NEFON_HIP_GDN_BYPASS_SCATTER", "0", "GDN scatter bypass"),
+        detail::mk_bool("NEFON_HIP_GDN_PREFILL_FUSED_WHT", "0",
+                        "GDN prefill fused WHT-128"),
+        detail::mk_bool("NEFON_HC_INT4", "0",
+                        "WHT-128 rotated INT4-g32 HC-mixer down/up weights"),
+        detail::mk_int("NEFON_HC_INT4_PIN_EDGES", "0", 0, 1,
+                       "Pin HC INT4 4-bit edge groups (0 = INT4 only interior)"),
+        detail::mk_bool("NEFON_PLE_PROJ_INT8", "0",
+                        "Per-row symmetric INT8 PLE key/value projections"),
+        detail::mk_float("NEFON_THINK_GDN_KAPPA", "1", 1.0, 3.0,
+                         "Think-scoped GDN log-decay kappa"),
+        detail::mk_int("NEFON_THINK_GDN_GRACE", "0", 0, 4096,
+                       "Think-scoped GDN decay grace tokens"),
+        detail::mk_bool("NEFON_COPRUNE", "0", "CoPrune+ safe verify worklist pruning"),
+        detail::mk_int("NEFON_COPRUNE_KMIN", "3", 1, 128, "CoPrune+ minimum experts kept"),
+        detail::mk_float("NEFON_COPRUNE_WMIN", "0.18", 0.0, 1.0,
+                         "CoPrune+ router-weight floor"),
+        detail::mk_float("NEFON_COPRUNE_LAMBDA", "0.75", 0.0, 1.0,
+                         "CoPrune+ cost/utility mixing weight"),
+        detail::mk_int("NEFON_COPRUNE_PROTECT_HEAD", "2", 0, 64,
+                       "CoPrune+ protected leading experts"),
+        detail::mk_int("NEFON_COPRUNE_PROTECT_TAIL", "2", 0, 64,
+                       "CoPrune+ protected trailing experts"),
+        detail::mk_bool("NEFON_S2_MOE_REDIRECT", "0",
+                        "S2-MoE weak singleton tail expert redirect"),
+        detail::mk_float("NEFON_S2_MOE_THRESH", "0.0", 0.0, 1.0,
+                         "S2-MoE redirect weight threshold"),
+        detail::mk_bool("NEFON_HIP_NONTEMPORAL_W", "0",
+                        "Non-temporal (SLC=1) streaming weight loads"),
+        detail::mk_int("NEFON_HIP_NONTEMPORAL_MAX_M", "1", 1, 64,
+                       "Maximum M for non-temporal weight loads"),
+        detail::mk_bool("NEFON_HIP_FUSE_EPILOGUE", "0", "Fused GEMM epilogue"),
+        detail::mk_bool("NEFON_HIP_HC_RMS4_SINGLEPASS", "0",
+                        "Single-pass HC RMS+WHT"),
+        detail::mk_bool("NEFON_HIP_MOE_VERIFY_XPF", "0", "MoE verify expert prefetch"),
+        detail::mk_bool("NEFON_HIP_MTP_FUSED_NORM_WHT", "0",
+                        "Fused MTP input norm + suh*WHT-128"),
+        detail::mk_bool("NEFON_HIP_PREFILL_MULTI_WHT", "0",
+                        "Multi-row WHT for prefill"),
+        // ---- runtime / scheduling ----
+        detail::mk_bool("NEFON_NO_GRAPH", "0", "Disable CUDA/HIP graph capture"),
+        detail::mk_bool("NEFON_NO_Q4_DECODE", "0", "Disable Q4 decode shadows"),
+        detail::mk_bool("NEFON_NO_INT8_DECODE", "0", "Disable INT8 decode shadows"),
+        detail::mk_int("NEFON_MAX_BATCH", "1", 1, 8, "Decoder batch slots when auto-sizing"),
+        detail::mk_str("NEFON_MODEL_DIR", "", nullptr,
+                       "Model directory override used by the loader"),
+        detail::mk_bool("NEFON_PROFILE_QWEN4EXP", "0", "Qwen4Exp decode profiling"),
+        detail::mk_bool("NEFON_VISION_DEBUG", "0", "Vision tower debug dumps"),
+        // ---- Inkling-2 drafter / engine ----
+        detail::mk_bool("NEFON_INK2_PHOTON", "0", "Inkling-2 PHOTON prefill"),
+        detail::mk_int("NEFON_INK2_PHOTON_THRESHOLD", "0", 0, 1048576,
+                       "Inkling-2 PHOTON minimum prompt length"),
+        detail::mk_int("NEFON_INK2_PHOTON_REFRESH_SPANS", "0", 0, 4096,
+                       "Inkling-2 PHOTON span refreshes"),
+        detail::mk_bool("NEFON_INK2_PROF", "0", "Inkling-2 profiling"),
+        detail::mk_bool("NEFON_INK2_LAYER_PROF", "0", "Inkling-2 per-layer profiling"),
+        detail::mk_bool("NEFON_INK2_DEC_PROF", "0", "Inkling-2 decode profiling"),
+        detail::mk_bool("NEFON_INK2_MOE_PROF", "0", "Inkling-2 MoE profiling"),
+        detail::mk_bool("NEFON_INK2_BF16_KV", "0", "Inkling-2 BF16 KV cache"),
+        detail::mk_bool("NEFON_INK2_MG_BF16", "0", "Inkling-2 BF16 merge gate"),
+        detail::mk_bool("NEFON_INK2_MOE_SPLITK", "0", "Inkling-2 MoE split-K"),
+        detail::mk_bool("NEFON_INK2_Q4_EXPERTS", "0", "Inkling-2 Q4 experts"),
+        detail::mk_bool("NEFON_INK2_SPARSE_KV", "0", "Inkling-2 sparse KV"),
+        detail::mk_bool("NEFON_INK2_SPARSE_PREFILL", "0", "Inkling-2 sparse prefill"),
+        detail::mk_bool("NEFON_INK2_TREE", "0", "Inkling-2 tree decode"),
+        detail::mk_bool("NEFON_INK2_DFLASH2", "0", "Inkling-2 embedded DFlash-2 drafter"),
+        detail::mk_bool("NEFON_INK2_FA_BQ", "0", "Inkling-2 FA block-quant K/V"),
+        detail::mk_int("NEFON_INK2_ATTN_SPLITS", "0", 0, 64,
+                       "Inkling-2 attention split count (0 = auto)"),
+        // ---- Qwen4Exp engine ----
+        detail::mk_bool("NEFON_QWEN4EXP_PHOTON", "0", "Qwen4Exp PHOTON prefill"),
+        detail::mk_int("NEFON_QWEN4EXP_PHOTON_C", "0", 0, 8,
+                       "Qwen4Exp PHOTON compression factor (0 = auto)"),
+        detail::mk_int("NEFON_QWEN4EXP_PHOTON_THRESHOLD", "0", 0, 1048576,
+                       "Qwen4Exp PHOTON minimum prompt length"),
+        detail::mk_int("NEFON_QWEN4EXP_PHOTON_REFRESH_SPANS", "0", 0, 4096,
+                       "Qwen4Exp PHOTON span refreshes"),
+        detail::mk_int("NEFON_QWEN4EXP_PREFIX_SLOTS", "0", 0, 4096,
+                       "Qwen4Exp prefix slots"),
+        detail::mk_int("NEFON_QWEN4EXP_PINNED_SLOTS", "0", 0, 4096,
+                       "Qwen4Exp pinned host slots"),
+        detail::mk_bool("NEFON_QWEN4EXP_PIN_MMAP", "0", "Qwen4Exp pinned mmap windows"),
+        detail::mk_bool("NEFON_QWEN4EXP_NO_PIN_MMAP", "0",
+                        "Disable Qwen4Exp pinned mmap windows"),
+        detail::mk_bool("NEFON_QWEN4EXP_HIP_GRAPH", "0", "Qwen4Exp HIP graph capture"),
+        detail::mk_bool("NEFON_QWEN4EXP_NO_HIP_GRAPH", "0",
+                        "Disable Qwen4Exp HIP graph capture"),
+        detail::mk_bool("NEFON_QWEN4EXP_NO_PREFETCH", "0", "Disable Qwen4Exp prefetch"),
+        detail::mk_bool("NEFON_QWEN4EXP_NO_RAM_CACHE", "0",
+                        "Disable the Qwen4Exp RAM expert cache"),
+        detail::mk_bool("NEFON_QWEN4EXP_CPU_MISS", "0", "Qwen4Exp CPU-miss telemetry"),
+        detail::mk_bool("NEFON_QWEN4EXP_UNIFORM_VRAM", "0",
+                        "Uniform Qwen4Exp VRAM residency"),
+        detail::mk_bool("NEFON_QWEN4EXP_TAIL_SKIP", "0", "Qwen4Exp cold-tail skip"),
+        detail::mk_bool("NEFON_QWEN4EXP_HC_Q4", "0", "Qwen4Exp Q4 HC mixer"),
+        detail::mk_bool("NEFON_QWEN4EXP_NO_HC_Q8", "0", "Disable Qwen4Exp Q8 HC mixer"),
+    };
+    return reg;
+}
+
+// ---- lookup -------------------------------------------------------------------------
+
+inline const Spec* find_spec(const std::string& name) {
+    for (const auto& s : registry()) {
+        if (name == s.name) return &s;
+    }
+    return nullptr;
+}
+
+inline int edit_distance(const std::string& a, const std::string& b) {
+    const size_t n = a.size();
+    const size_t m = b.size();
+    if (n == 0) return static_cast<int>(m);
+    if (m == 0) return static_cast<int>(n);
+    std::vector<int> prev(m + 1), cur(m + 1);
+    for (size_t j = 0; j <= m; ++j) prev[j] = static_cast<int>(j);
+    for (size_t i = 1; i <= n; ++i) {
+        cur[0] = static_cast<int>(i);
+        for (size_t j = 1; j <= m; ++j) {
+            const int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+        }
+        prev.swap(cur);
+    }
+    return prev[m];
+}
+
+// Closest registered names for a typo, best first.
+inline std::vector<std::string> suggest(const std::string& name, int max_results = 3,
+                                        int max_distance = 4) {
+    std::vector<std::pair<int, std::string>> scored;
+    for (const auto& s : registry()) {
+        const int d = edit_distance(name, s.name);
+        if (d <= max_distance) scored.emplace_back(d, s.name);
+    }
+    std::sort(scored.begin(), scored.end());
+    std::vector<std::string> out;
+    for (const auto& s : scored) {
+        if (static_cast<int>(out.size()) >= max_results) break;
+        out.push_back(s.second);
+    }
+    return out;
+}
+
+// ---- value parsing ------------------------------------------------------------------
+
+inline std::string lower_copy(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+inline bool parse_int(const std::string& raw, long long* out) {
+    if (raw.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(raw.c_str(), &end, 10);
+    if (end == raw.c_str() || *end != '\0' || errno == ERANGE) return false;
+    if (out) *out = v;
+    return true;
+}
+
+inline bool parse_float(const std::string& raw, double* out) {
+    if (raw.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(raw.c_str(), &end);
+    if (end == raw.c_str() || *end != '\0' || errno == ERANGE) return false;
+    if (out) *out = v;
+    return true;
+}
+
+inline bool parse_bool(const std::string& raw, bool* out) {
+    const std::string v = lower_copy(raw);
+    if (v == "1" || v == "true" || v == "on" || v == "yes") {
+        if (out) *out = true;
+        return true;
+    }
+    if (v == "0" || v == "false" || v == "off" || v == "no" || v.empty()) {
+        if (out) *out = false;
+        return true;
+    }
+    // Most call sites read the flag with std::atoi(), so any other integer is legal and
+    // simply means "non-zero = on". Only genuinely unparsable text is an error.
+    long long n = 0;
+    if (parse_int(v, &n)) {
+        if (out) *out = (n != 0);
+        return true;
+    }
+    return false;
+}
+
+// ---- report -------------------------------------------------------------------------
+
+struct Entry {
+    const Spec* spec = nullptr;
+    std::string raw;        // environment value (empty when unset)
+    bool present = false;   // environment variable exists
+    bool valid = true;      // value parsed as the declared type
+    bool in_range = true;   // parsed value is inside range/enum (fake values are clamped)
+    bool active = false;    // bool: parses true; other types: present and non-empty
+    std::string error;      // fatal message when !valid
+    std::string warning;    // non-fatal message when !in_range
+};
+
+struct Report {
+    std::vector<Entry> entries;
+    std::vector<std::string> errors;    // invalid values, error-level conflicts
+    std::vector<std::string> warnings;  // warnings, reserved flags, redundant pairs
+    std::vector<std::string> unknown;   // NEFON_* names that are not in the registry
+    std::vector<std::string> active;    // "NAME=value" of everything active
+    int registered = 0;
+
+    bool ok() const { return errors.empty(); }
+
+    const Entry* find(const std::string& name) const {
+        for (const auto& e : entries) {
+            if (e.spec && name == e.spec->name) return &e;
+        }
+        return nullptr;
+    }
+
+    bool is_active(const std::string& name) const {
+        const Entry* e = find(name);
+        return e != nullptr && e->active;
+    }
+
+    std::string value_of(const std::string& name, const char* fallback = "") const {
+        const Entry* e = find(name);
+        if (e == nullptr) return std::string(fallback);
+        if (e->present && e->valid) return e->raw;
+        return std::string(fallback);
+    }
+};
+
+namespace detail {
+
+inline bool starts_with(const std::string& s, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    return s.size() >= n && std::memcmp(s.data(), prefix, n) == 0;
+}
+
+inline std::string trim(const std::string& s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+#if defined(_WIN32)
+inline char** environ_table() { return ::_environ; }
+#else
+inline char** environ_table() { return ::environ; }
+#endif
+
+}  // namespace detail
+
+// Snapshot of the current process environment as "NAME=VALUE" strings.
+inline std::vector<std::string> current_environment() {
+    std::vector<std::string> out;
+    char** env = detail::environ_table();
+    if (env == nullptr) return out;
+    for (char** it = env; *it != nullptr; ++it) out.emplace_back(*it);
+    return out;
+}
+
+// Conflicting / redundant switch pairs.
+inline const std::vector<Conflict>& conflicts() {
+    static const std::vector<Conflict> c = {
+        {"NEFON_DRAFT_HEAD_Q4", "NEFON_LM_HEAD_SCREEN", "warning",
+         "Q4_0 draft head and the dense draft-row screen both scan the draft rows; "
+         "enable only one of them"},
+        {"NEFON_DRAFT_HEAD_Q4", "NEFON_MTP_NANOSPEC", "warning",
+         "the Q4_0 planar draft head supersedes the INT8 NanoSpec FIFO sub-vocab; "
+         "NEFON_MTP_NANOSPEC_CAP/CORE are ignored in Q4 mode"},
+        {"NEFON_MTP_RING", "NEFON_MTP_SINK", "warning",
+         "NEFON_MTP_SINK needs the windowed-MTP ring (NEFON_MTP_RING=1)"},
+        {"NEFON_PURE_LRU", "NEFON_TIER2_EVICT", "warning",
+         "NEFON_PURE_LRU duplicates NEFON_TIER2_EVICT=lru"},
+        {"NEFON_COPRUNE", "NEFON_S2_MOE_REDIRECT", "warning",
+         "both CoPrune+ and S2-MoE rewrite the verify expert worklist; the savings do "
+         "not compose"},
+        {"NEFON_GDN_FUSE_CONV_SWEEP", "NEFON_HIP_GDN_FUSED_CONV_NORM", "warning",
+         "two different GDN M=1 conv fusions; pick one"},
+        {"NEFON_KV_CACHE", "NEFON_STATETIER_INT8", "warning",
+         "NEFON_STATETIER_INT8 quantizes the recurrent state on top of the KV mode"},
+    };
+    return c;
+}
+
+// Validate an environment snapshot. `entries` of the snapshot must be "NAME=VALUE".
+inline Report validate(const std::vector<std::string>& env) {
+    Report rep;
+    const auto& reg = registry();
+    rep.registered = static_cast<int>(reg.size());
+    rep.entries.reserve(reg.size());
+
+    for (const auto& spec : reg) {
+        Entry e;
+        e.spec = &spec;
+        for (const auto& kv : env) {
+            if (!detail::starts_with(kv, spec.name)) continue;
+            const size_t at = kv.find('=');
+            if (at == std::string::npos) continue;
+            if (at != std::strlen(spec.name)) continue;
+            e.present = true;
+            e.raw = detail::trim(kv.substr(at + 1));
+            break;
+        }
+
+        if (e.present) {
+            switch (spec.type) {
+                case Type::Bool: {
+                    bool b = false;
+                    if (!parse_bool(e.raw, &b)) {
+                        e.valid = false;
+                        e.error = std::string(spec.name) + "=\"" + e.raw +
+                                  "\" is not a boolean (use 0/1)";
+                    }
+                    e.active = e.valid && b;
+                    break;
+                }
+                case Type::Int: {
+                    long long v = 0;
+                    if (!parse_int(e.raw, &v)) {
+                        e.valid = false;
+                        e.error = std::string(spec.name) + "=\"" + e.raw +
+                                  "\" is not an integer";
+                    } else if (spec.has_range &&
+                               (static_cast<double>(v) < spec.min_value ||
+                                static_cast<double>(v) > spec.max_value)) {
+                        e.in_range = false;
+                        char buf[192];
+                        std::snprintf(buf, sizeof(buf),
+                                      "%s=%lld outside [%.0f, %.0f] (the code clamps it)",
+                                      spec.name, v, spec.min_value, spec.max_value);
+                        e.warning = buf;
+                    }
+                    e.active = e.valid;
+                    break;
+                }
+                case Type::Float: {
+                    double v = 0.0;
+                    if (!parse_float(e.raw, &v)) {
+                        e.valid = false;
+                        e.error = std::string(spec.name) + "=\"" + e.raw +
+                                  "\" is not a number";
+                    } else if (spec.has_range &&
+                               (v < spec.min_value || v > spec.max_value)) {
+                        e.in_range = false;
+                        char buf[192];
+                        std::snprintf(buf, sizeof(buf),
+                                      "%s=%.6g outside [%.6g, %.6g] (the code clamps it)",
+                                      spec.name, v, spec.min_value, spec.max_value);
+                        e.warning = buf;
+                    }
+                    e.active = e.valid;
+                    break;
+                }
+                case Type::String: {
+                    if (!e.raw.empty() && spec.enum_values != nullptr &&
+                        spec.enum_values[0] != '\0') {
+                        bool found = false;
+                        std::string list(spec.enum_values);
+                        size_t pos = 0;
+                        while (pos <= list.size()) {
+                            const size_t bar = list.find('|', pos);
+                            const std::string opt =
+                                list.substr(pos, bar == std::string::npos ? std::string::npos
+                                                                          : bar - pos);
+                            if (opt == e.raw) {
+                                found = true;
+                                break;
+                            }
+                            if (bar == std::string::npos) break;
+                            pos = bar + 1;
+                        }
+                        if (!found) {
+                            e.in_range = false;
+                            e.warning = std::string(spec.name) + "=\"" + e.raw +
+                                        "\" is not one of: " + list;
+                        }
+                    }
+                    e.active = e.valid && !e.raw.empty();
+                    break;
+                }
+            }
+            if (!e.valid) rep.errors.push_back(e.error);
+            if (!e.valid || !e.in_range) {
+                if (!e.warning.empty()) rep.warnings.push_back(e.warning);
+            }
+            if (e.active) rep.active.push_back(std::string(spec.name) + "=" + e.raw);
+            if (e.active && spec.reserved) {
+                rep.warnings.push_back(std::string(spec.name) +
+                                       " is reserved (no code path reads it yet)");
+            }
+        } else {
+            e.active = false;
+        }
+        rep.entries.push_back(std::move(e));
+    }
+
+    // Unknown NEFON_* names (almost always a typo) with a suggestion.
+    for (const auto& kv : env) {
+        const size_t at = kv.find('=');
+        if (at == std::string::npos) continue;
+        const std::string name = kv.substr(0, at);
+        if (!detail::starts_with(name, "NEFON_")) continue;
+        if (find_spec(name) != nullptr) continue;
+        // Skip compile-time macros that look like env vars.
+        if (name == "NEFON_USE_HIP" || name == "NEFON_VERSION") continue;
+        std::string msg = name;
+        const auto cands = suggest(name);
+        if (!cands.empty()) {
+            msg += " (did you mean ";
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (i) msg += " or ";
+                msg += cands[i];
+            }
+            msg += "?)";
+        } else {
+            msg += " is not a known NEFON_* flag";
+        }
+        rep.unknown.push_back(msg);
+    }
+
+    // Mutual-exclusion / redundancy checks.
+    for (const auto& c : conflicts()) {
+        const Entry* ea = rep.find(c.a);
+        const Entry* eb = rep.find(c.b);
+        if (ea == nullptr || eb == nullptr) continue;
+        if (!ea->active || !eb->active) continue;
+        std::string msg = c.message;
+        if (std::strcmp(c.severity, "error") == 0) {
+            rep.errors.push_back(msg);
+        } else {
+            rep.warnings.push_back(msg);
+        }
+    }
+
+    return rep;
+}
+
+inline Report validate_env() { return validate(current_environment()); }
+
+// ---- output -------------------------------------------------------------------------
+
+inline std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += c;
+                }
+        }
+    }
+    return out;
+}
+
+inline std::string to_json(const Report& rep, bool include_registry = false) {
+    std::string j = "{\n";
+    j += "  \"registered\": " + std::to_string(rep.registered) + ",\n";
+    j += "  \"errors_count\": " + std::to_string(rep.errors.size()) + ",\n";
+    j += "  \"warnings_count\": " + std::to_string(rep.warnings.size()) + ",\n";
+    j += "  \"unknown_count\": " + std::to_string(rep.unknown.size()) + ",\n";
+    j += "  \"active_count\": " + std::to_string(rep.active.size()) + ",\n";
+
+    auto emit_list = [&](const char* key, const std::vector<std::string>& list, bool last) {
+        j += "  \"";
+        j += key;
+        j += "\": [";
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i) j += ", ";
+            j += "\"" + json_escape(list[i]) + "\"";
+        }
+        j += std::string("]") + (last ? "\n" : ",\n");
+    };
+    emit_list("errors", rep.errors, false);
+    emit_list("warnings", rep.warnings, false);
+    emit_list("unknown", rep.unknown, false);
+
+    j += "  \"settings\": {\n";
+    bool first = true;
+    for (const auto& e : rep.entries) {
+        if (!e.present) continue;
+        if (!first) j += ",\n";
+        first = false;
+        j += "    \"";
+        j += e.spec->name;
+        j += "\": {\"type\": \"";
+        j += type_name(e.spec->type);
+        j += "\", \"value\": \"" + json_escape(e.raw) + "\", \"active\": ";
+        j += e.active ? "true" : "false";
+        j += ", \"valid\": ";
+        j += e.valid ? "true" : "false";
+        j += ", \"default\": \"" + json_escape(e.spec->default_value) + "\"";
+        if (e.spec->has_range) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), ", \"min\": %.6g, \"max\": %.6g",
+                          e.spec->min_value, e.spec->max_value);
+            j += buf;
+        }
+        if (e.spec->enum_values[0] != '\0') {
+            j += ", \"enum\": \"" + json_escape(e.spec->enum_values) + "\"";
+        }
+        if (e.spec->reserved) j += ", \"reserved\": true";
+        if (!e.valid) j += ", \"error\": \"" + json_escape(e.error) + "\"";
+        if (!e.in_range) j += ", \"in_range\": false, \"warning\": \"" +
+                              json_escape(e.warning) + "\"";
+        j += "}";
+    }
+    if (!first) j += "\n";
+    j += "  }";
+
+    if (include_registry) {
+        j += ",\n  \"registry\": [\n";
+        for (size_t i = 0; i < registry().size(); ++i) {
+            const auto& s = registry()[i];
+            j += "    {\"name\": \"";
+            j += s.name;
+            j += "\", \"type\": \"";
+            j += type_name(s.type);
+            j += "\", \"default\": \"" + json_escape(s.default_value) + "\"}";
+            j += (i + 1 == registry().size() ? "\n" : ",\n");
+        }
+        j += "  ]";
+    }
+    j += "\n}\n";
+    return j;
+}
+
+// Compact JSON object for `GET /health`: counts, the active switches and any problem.
+inline std::string health_json(const Report& rep) {
+    std::string j = "{";
+    char head[256];
+    std::snprintf(head, sizeof(head),
+                  "\"registered\": %d, \"active_count\": %zu, \"warnings_count\": %zu, "
+                  "\"errors_count\": %zu, \"unknown_count\": %zu",
+                  rep.registered, rep.active.size(), rep.warnings.size(), rep.errors.size(),
+                  rep.unknown.size());
+    j += head;
+
+    j += ", \"active\": {";
+    bool first = true;
+    for (const auto& a : rep.active) {
+        const size_t at = a.find('=');
+        if (at == std::string::npos) continue;
+        if (!first) j += ", ";
+        first = false;
+        j += "\"" + a.substr(0, at) + "\": \"" + json_escape(a.substr(at + 1)) + "\"";
+    }
+    j += "}";
+
+    auto emit_list = [&](const char* key, const std::vector<std::string>& list) {
+        j += ", \"";
+        j += key;
+        j += "\": [";
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i) j += ", ";
+            j += "\"" + json_escape(list[i]) + "\"";
+        }
+        j += "]";
+    };
+    emit_list("warnings", rep.warnings);
+    emit_list("unknown", rep.unknown);
+    j += "}";
+    return j;
+}
+
+// Compact startup banner: one header line plus the active switches; problems always shown.
+inline std::string banner(const Report& rep, size_t max_active_lines = 24) {
+    std::string out;
+    char head[192];
+    std::snprintf(head, sizeof(head),
+                  "[settings] %d NEFON_* flags registered, %zu active, %zu warning(s), "
+                  "%zu error(s)",
+                  rep.registered, rep.active.size(), rep.warnings.size(),
+                  rep.errors.size());
+    out += head;
+    out += "\n";
+    size_t shown = 0;
+    for (const auto& a : rep.active) {
+        if (shown >= max_active_lines) {
+            out += "[settings]   ... " + std::to_string(rep.active.size() - shown) +
+                   " more (--dump-settings)\n";
+            break;
+        }
+        out += "[settings]   " + a + "\n";
+        ++shown;
+    }
+    for (const auto& e : rep.errors) out += "[settings] error: " + e + "\n";
+    for (const auto& w : rep.warnings) out += "[settings] warning: " + w + "\n";
+    for (const auto& u : rep.unknown) out += "[settings] unknown: " + u + "\n";
+    return out;
+}
+
+}  // namespace settings
+}  // namespace hf
