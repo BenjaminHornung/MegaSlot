@@ -845,9 +845,7 @@ struct OpenAiHttpServer::BatchScheduler {
                     }
                     try {
                         auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = (owner.engine_.has_dflash2() || owner.engine_.has_dfly2())
-                            ? (slot_cap - owner.engine_.seq_len() - 1)
-                            : std::min(slot_cap - owner.engine_.seq_len() - 1, owner.engine_.mtp_remaining_slots() - 1);
+                        const int spec_room = owner.engine_.speculative_room(slot_cap, a.pending_tok);
                         const bool can_spec = (a.spec.use_spec || owner.engine_.has_ngram_lookup_match(a.pending_tok)) && (spec_room >= 1);
                         bool finished = false;
                         if (can_spec) {
@@ -1633,14 +1631,13 @@ void OpenAiHttpServer::run() {
                         break;
                     }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
-                        ? (max_ctx - engine_.seq_len() - 1)
-                        : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                    const int spec_room = engine_.speculative_room(max_ctx, pending);
+                    const int gaad_room = max_ctx - engine_.seq_len() - 1;
                     const int64_t gaad_pos = engine_.seq_len();
                     std::vector<int64_t> gaad_draft;
-                    if (gaad_lite_on && spec_room >= 1) {
+                    if (gaad_lite_on && gaad_room >= 1) {
                         gaad_draft = gaad_drafter.draft(acc_content,
-                            std::min(spec_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
+                            std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                     }
                     const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
                     const bool can_spec = (gaad_lite_on || !force_tool.active()) &&
@@ -2162,14 +2159,13 @@ void OpenAiHttpServer::run() {
                             break;
                         }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
-                            ? (max_ctx - engine_.seq_len() - 1)
-                            : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                        const int spec_room = engine_.speculative_room(max_ctx, pending);
+                        const int gaad_room = max_ctx - engine_.seq_len() - 1;
                         const int64_t gaad_pos = engine_.seq_len();
                         std::vector<int64_t> gaad_draft;
-                        if (gaad_lite_on && spec_room >= 1) {
+                        if (gaad_lite_on && gaad_room >= 1) {
                             gaad_draft = gaad_drafter.draft(gaad_content,
-                                std::min(spec_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
+                                std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                         }
                         const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
                         const bool can_spec = (gaad_lite_on || !force_tool.active()) &&
@@ -2556,14 +2552,13 @@ void OpenAiHttpServer::run() {
                 while (cont) {
                     if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
-                        ? (max_ctx - engine_.seq_len() - 1)
-                        : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                    const int spec_room = engine_.speculative_room(max_ctx, pending);
+                    const int gaad_room = max_ctx - engine_.seq_len() - 1;
                     const int64_t gaad_pos = engine_.seq_len();
                     std::vector<int64_t> gaad_draft;
-                    if (gaad_lite_on && spec_room >= 1) {
+                    if (gaad_lite_on && gaad_room >= 1) {
                         gaad_draft = gaad_drafter.draft(acc_content,
-                            std::min(spec_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
+                            std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                     }
                     const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
                     const bool can_spec = (gaad_lite_on || !force_tool.active()) &&
@@ -2930,14 +2925,13 @@ void OpenAiHttpServer::run() {
                     while (cont && sink.is_writable()) {
                         if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
-                            ? (max_ctx - engine_.seq_len() - 1)
-                            : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                        const int spec_room = engine_.speculative_room(max_ctx, pending);
+                        const int gaad_room = max_ctx - engine_.seq_len() - 1;
                         const int64_t gaad_pos = engine_.seq_len();
                         std::vector<int64_t> gaad_draft;
-                        if (gaad_lite_on && spec_room >= 1) {
+                        if (gaad_lite_on && gaad_room >= 1) {
                             gaad_draft = gaad_drafter.draft(gaad_content,
-                                std::min(spec_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
+                                std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                         }
                         const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
                         const bool can_spec = (gaad_lite_on || !force_tool.active()) &&

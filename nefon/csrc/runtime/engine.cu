@@ -2102,6 +2102,7 @@ void HyperFoldEngine::reset_state(bool skip_state_reset) {
     }
     kv_.reset();
     mtp_kv_.reset();
+    mtp_kv_.reset_ring(stream_compute_);
     dflash2_.reset();
     tier2_kv_.reset_cache(stream_compute_);
     if (!skip_state_reset || tier2_kv_.enabled) {
@@ -2302,7 +2303,7 @@ const float* HyperFoldEngine::forward_tokens(
         HF_CUDA_CHECK(cudaEventRecord(ev_m1_dma_[pkt_idx], stream_compute_));
         // Keep MTP QSA KV synchronized when M=1 graphed fallback runs
         if (weights_.mtp.loaded && kv_.seq_len > 0 && mtp_kv_.seq_len == kv_.seq_len - 1 &&
-            mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+            (mtp_kv_.ring_enabled() || mtp_kv_.seq_len < mtp_kv_.max_tokens)) {
             launch_mtp_prefill_chunk(
                 d_prev_streams_, tokens, 1, mtp_kv_.seq_len,
                 weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
@@ -2525,15 +2526,19 @@ const float* HyperFoldEngine::forward_tokens(
         // Prefill MTP QSA KV cache BEFORE overwriting d_prev_streams_ with R[past_len + chunk - 1]
         if (weights_.mtp.loaded) {
             // Feed (R[past_len-1], tokens[offset]) if continuing from a prior chunk/step
-            if (past_len > 0 && mtp_kv_.seq_len == past_len - 1 && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+            const bool mtp_ring = mtp_kv_.ring_enabled();
+            if (past_len > 0 && mtp_kv_.seq_len == past_len - 1 &&
+                (mtp_ring || mtp_kv_.seq_len < mtp_kv_.max_tokens)) {
                 launch_mtp_prefill_chunk(
                     d_prev_streams_, tokens + offset, 1, mtp_kv_.seq_len,
                     weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
                 mtp_kv_.seq_len += 1;
             }
             // Feed (d_streams_[0..chunk-2], tokens[offset+1..offset+chunk-1]) for this chunk
-            if (chunk > 1 && mtp_kv_.seq_len == past_len && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
-                const int feed_n = std::min(chunk - 1, mtp_kv_.max_tokens - mtp_kv_.seq_len);
+            if (chunk > 1 && mtp_kv_.seq_len == past_len &&
+                (mtp_ring || mtp_kv_.seq_len < mtp_kv_.max_tokens)) {
+                const int feed_n = mtp_ring ? (chunk - 1)
+                                            : std::min(chunk - 1, mtp_kv_.max_tokens - mtp_kv_.seq_len);
                 launch_mtp_prefill_chunk(
                     d_streams_, tokens + offset + 1, feed_n, mtp_kv_.seq_len,
                     weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
@@ -3251,6 +3256,7 @@ void HyperFoldEngine::end_guest() {
     disarm_lazy_photon();
     has_photon_gdn_anchor_ = false;
     mtp_kv_.reset();
+    mtp_kv_.reset_ring(stream_compute_);
     recent_tokens_.clear();
 }
 
@@ -5647,6 +5653,13 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
 
+    // Snapshot the 4-slot indexer raw tail so rejected draft steps cannot corrupt
+    // still-needed accepted block-start raw keys on rollback (replayed after verify).
+    const bool mtp_snapshot_tail = mtp_kv_.ring_enabled() && (draft_k > 1);
+    if (mtp_snapshot_tail) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(mtp_kv_.idx_raw_saved, mtp_kv_.idx_raw,
+                                      4 * 128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
+    }
     for (int k = 0; k < draft_k; ++k) {
         launch_mtp_single_step(
             cur_streams, cur_tok, mtp_base_pos + k,
@@ -5688,15 +5701,30 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
+    // Restore pre-draft raw-tail entries for the unfinished block's leading slots when the
+    // accepted prefix stays in the same 4-token block (rejected drafts may have cycled over them).
+    const int new_mtp_len = mtp_base_pos + res.num_emitted;
+    if (mtp_snapshot_tail && (mtp_base_pos & 3) > 0 &&
+        ((new_mtp_len & ~3) == (mtp_base_pos & ~3))) {
+        const int keep_slots = mtp_base_pos & 3;
+        for (int s = 0; s < keep_slots; ++s) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                mtp_kv_.idx_raw + static_cast<size_t>(s) * 128,
+                mtp_kv_.idx_raw_saved + static_cast<size_t>(s) * 128,
+                128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
+        }
+    }
     // Refresh MTP KV slots [mtp_base_pos + 1 .. mtp_base_pos + num_emitted - 1] with exact
-    // target backbone streams (slot mtp_base_pos already used exact d_prev_streams_ on k=0).
-    if (res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.max_tokens) {
-        const int refresh_n = std::min(res.num_emitted - 1, mtp_kv_.max_tokens - (mtp_base_pos + 1));
+    const bool mtp_ring = mtp_kv_.ring_enabled();
+    if (res.num_emitted >= 2 && (mtp_ring || mtp_base_pos + 1 < mtp_kv_.max_tokens)) {
+        const int refresh_n = mtp_ring ? (res.num_emitted - 1)
+                                       : std::min(res.num_emitted - 1, mtp_kv_.max_tokens - (mtp_base_pos + 1));
         launch_mtp_prefill_chunk(
             d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
     }
-    mtp_kv_.seq_len = std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
+    mtp_kv_.seq_len = mtp_ring ? (mtp_base_pos + res.num_emitted)
+                               : std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
     return res;
 }
 
@@ -6184,9 +6212,10 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     verify_tokens[0] = pending_token;
     for (int i = 0; i < draft_k; ++i) verify_tokens[i + 1] = draft_tokens[i];
 
+    const bool mtp_ring = mtp_kv_.ring_enabled();
     const int mtp_base_pos = weights_.mtp.loaded ? mtp_kv_.seq_len : 0;
     if (weights_.mtp.loaded && kv_.seq_len > 0 && mtp_kv_.seq_len == kv_.seq_len - 1 &&
-        mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+        (mtp_ring || mtp_kv_.seq_len < mtp_kv_.max_tokens)) {
         launch_mtp_prefill_chunk(
             d_prev_streams_, &pending_token, 1, mtp_kv_.seq_len,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
@@ -6216,12 +6245,14 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     gaad_lite_truncate_emitted(res, stop_token);
     commit_speculative(verify_tokens, res.num_emitted, M);
 
-    if (weights_.mtp.loaded && res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.max_tokens) {
-        const int refresh_n = std::min(res.num_emitted - 1, mtp_kv_.max_tokens - (mtp_base_pos + 1));
+    if (weights_.mtp.loaded && res.num_emitted >= 2 && (mtp_ring || mtp_base_pos + 1 < mtp_kv_.max_tokens)) {
+        const int refresh_n = mtp_ring ? (res.num_emitted - 1)
+                                       : std::min(res.num_emitted - 1, mtp_kv_.max_tokens - (mtp_base_pos + 1));
         launch_mtp_prefill_chunk(
             d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
-        mtp_kv_.seq_len = std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
+        mtp_kv_.seq_len = mtp_ring ? (mtp_base_pos + res.num_emitted)
+                                   : std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
     }
 
     if (lazy_active_) {
