@@ -11,7 +11,11 @@
 #include "qwen4exp_draft.hpp"
 #include "qwen4exp_engine.hpp"
 #include "qwen4exp_http_server.hpp"
+#include "nemochonk_engine.hpp"
+#include "nemochonk_http_server.hpp"
+#include "tekken_tokenizer.hpp"
 
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +30,7 @@ using namespace hf;
 static OpenAiHttpServer* g_server = nullptr;
 static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
 static qwen4exp::Qwen4ExpHttpServer* g_qwen4exp_server = nullptr;
+static nemochonk::NemoChonkHttpServer* g_nemochonk_server = nullptr;
 static volatile sig_atomic_t g_signal_count = 0;
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
@@ -35,6 +40,7 @@ static void on_signal(int sig) {
     if (g_server) g_server->stop();
     if (g_inkling2_server) g_inkling2_server->stop();
     if (g_qwen4exp_server) g_qwen4exp_server->stop();
+    if (g_nemochonk_server) g_nemochonk_server->stop();
 }
 
 int main(int argc, char** argv) {
@@ -67,6 +73,85 @@ int main(int argc, char** argv) {
 
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
+        if (arch == ModelArch::NemoChonk) {
+            nemochonk::NemoChonkEngine engine;
+            nemochonk::NemoChonkInitOptions nopt;
+            if constexpr (requires { nopt.device_id = opt.ecfg.device_id; }) {
+                nopt.device_id = opt.ecfg.device_id;
+            }
+            if constexpr (requires { nopt.max_seq_len = opt.scfg.max_context_override; }) {
+                if (opt.scfg.max_context_override > 0) {
+                    nopt.max_seq_len = opt.scfg.max_context_override;
+                }
+            }
+            if constexpr (requires { nopt.prefill_chunk = opt.prefill_chunk; }) {
+                if (opt.prefill_chunk > 0) {
+                    nopt.prefill_chunk = opt.prefill_chunk;
+                }
+            }
+            if constexpr (requires { nopt.vram_arena_mib = opt.ecfg.vram_arena_mib; }) {
+                if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
+                    nopt.vram_arena_mib = opt.ecfg.vram_arena_mib;
+                }
+            }
+            if constexpr (requires { nopt.moe_ram_gib = opt.ecfg.moe_ram_gib; }) {
+                nopt.moe_ram_gib = opt.ecfg.moe_ram_gib;
+            }
+            if constexpr (requires { nopt.moe_tail_skip = opt.moe_tail_skip; }) {
+                nopt.moe_tail_skip = opt.moe_tail_skip;
+            }
+            if constexpr (requires { nopt.kv_cache_mode = opt.ecfg.kv_cache_mode; }) {
+                nopt.kv_cache_mode = opt.ecfg.kv_cache_mode;
+            }
+            if constexpr (requires { nopt.max_batch_slots = opt.ecfg.max_batch_slots; }) {
+                if (opt.ecfg.max_batch_slots > 0) {
+                    nopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
+                }
+            }
+            if constexpr (requires { nopt.enable_spec_verify = true; }) {
+                nopt.enable_spec_verify = true;
+            }
+            if constexpr (requires { nopt.enable_mtp = true; }) {
+                if (opt.ecfg.load_mtp) {
+                    nopt.enable_mtp = true;
+                }
+            }
+            engine.init(opt.model_dir, nopt);
+
+            nemochonk::TekkenTokenizer tok;
+            tok.load(opt.model_dir);
+
+            std::string session_file;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0] != '\0') {
+                        session_file = std::string(xdg) + "/nefon/nemochonk_session.bin";
+                    } else if (home && home[0] != '\0') {
+                        session_file = std::string(home) + "/.cache/nefon/nemochonk_session.bin";
+                    } else {
+                        session_file = "/tmp/nefon_nemochonk_session.bin";
+                    }
+                }
+            }
+
+            if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
+                opt.scfg.model_id = "nemochonk-nano-95b-a7b-preview";
+            }
+            nemochonk::NemoChonkHttpServer server(engine, tok, opt.scfg, std::move(session_file));
+            g_nemochonk_server = &server;
+#if !defined(_WIN32)
+            std::signal(SIGPIPE, SIG_IGN);
+#endif
+            std::signal(SIGINT, on_signal);
+            std::signal(SIGTERM, on_signal);
+            server.run();
+            return 0;
+        }
+
         if (arch == ModelArch::Qwen4Exp) {
             qwen4exp::Qwen4ExpDraftModel draft_model;
             qwen4exp::Qwen4ExpDraftModel* draft_ptr = nullptr;

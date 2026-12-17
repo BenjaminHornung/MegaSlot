@@ -1,0 +1,431 @@
+#pragma once
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace hf {
+namespace nemochonk {
+
+// ============================================================================
+// Portable Bitcast & OCP MX / FP8 E4M3FN / FP4 E2M1 / BF16 / ClampedReLU2
+// ============================================================================
+
+__host__ __device__ __forceinline__ float bitcast_u32_f32(uint32_t u) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __uint_as_float(u);
+#else
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t bitcast_f32_u32(float f) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __float_as_uint(f);
+#else
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+#endif
+}
+
+// Exact OCP MX E8M0 -> float:
+//   e == 0   -> 2^(0 - 127) = 2^-127 (IEEE-754 float32 subnormal 0x00400000u)
+//   e == 255 -> NaN (0x7FC00000u)
+//   1..254   -> 2^(e - 127) (uint32_t(e) << 23)
+__host__ __device__ __forceinline__ float nemochonk_ue8m0_to_f32(uint8_t e) noexcept {
+    const uint32_t bits = (e == 0u)
+        ? 0x00400000u
+        : ((e == 255u) ? 0x7FC00000u : (static_cast<uint32_t>(e) << 23));
+    return bitcast_u32_f32(bits);
+}
+
+// Exact FP4 E2M1 -> float (nibble in 0..15; bit 3 = sign, bits 2:1 = exp, bit 0 = mant, bias = 1).
+__host__ __device__ __forceinline__ float nemochonk_fp4_e2m1_to_f32(uint32_t nib) noexcept {
+    constexpr float kLut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return kLut[nib & 15u];
+}
+
+// Exact FP8 E4M3FN -> float (1 sign, 4 exp bias=7, 3 mant; 0x7F/0xFF = NaN, no Inf).
+__host__ __device__ __forceinline__ float nemochonk_fp8_e4m3fn_to_f32(uint8_t b) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(b) >> 7) << 31;
+    const uint32_t exp  = (static_cast<uint32_t>(b) >> 3) & 0xFu;
+    const uint32_t mant = static_cast<uint32_t>(b) & 0x7u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return bitcast_u32_f32(sign);
+        }
+        const float mag = static_cast<float>(mant) * (1.0f / 512.0f);
+        return sign ? -mag : mag;
+    }
+    if (exp == 15u && mant == 7u) {
+        return bitcast_u32_f32(sign | 0x7FC00000u);
+    }
+    const uint32_t f32_bits = sign | ((exp + 120u) << 23) | (mant << 20);
+    return bitcast_u32_f32(f32_bits);
+}
+
+// Bit-exact float32 -> FP8 E4M3FN with Round-To-Nearest-Ties-to-Even (RTNE).
+// Saturates magnitudes >= 448.0f to 0x7E (448.0f); NaN maps to sign | 0x7F.
+__host__ __device__ __forceinline__ uint8_t nemochonk_f32_to_fp8_e4m3fn_rtne(float x) noexcept {
+    const uint32_t u = bitcast_f32_u32(x);
+    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+
+    // NaN -> E4M3FN NaN
+    if (abs_u > 0x7F800000u) {
+        return static_cast<uint8_t>(sign | 0x7Fu);
+    }
+    // Saturate at +/-448.0f (0x43E00000u -> payload 0x7E)
+    if (abs_u >= 0x43E00000u) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    // Halfway between 0 and smallest subnormal (2^-9) is 2^-10 (0x3A800000u); ties-to-even -> 0.
+    if (abs_u <= 0x3A800000u) {
+        return sign;
+    }
+
+    const uint32_t f32_exp = abs_u >> 23;
+    // Subnormal E4M3FN range: 2^-10 < |x| < 2^-6 (f32_exp in [117, 120])
+    if (f32_exp < 121u) {
+        const uint32_t m24 = 0x800000u | (abs_u & 0x7FFFFFu);
+        const uint32_t shift = 141u - f32_exp; // in [21, 24]
+        uint32_t q = m24 >> shift;
+        const uint32_t rem = m24 & ((1u << shift) - 1u);
+        const uint32_t half = 1u << (shift - 1u);
+        if (rem > half || (rem == half && (q & 1u))) {
+            ++q;
+        }
+        return static_cast<uint8_t>(sign | q);
+    }
+
+    // Normal E4M3FN range: f32_exp in [121, 135] -> fp8_exp in [1, 15]
+    uint32_t fp8_exp = f32_exp - 120u;
+    uint32_t mant = (abs_u & 0x7FFFFFu) >> 20;
+    const uint32_t rem = abs_u & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (mant & 1u))) {
+        ++mant;
+        if (mant == 8u) {
+            mant = 0u;
+            ++fp8_exp;
+        }
+    }
+    uint32_t payload = (fp8_exp << 3) | mant;
+    if (payload > 0x7Eu) {
+        payload = 0x7Eu;
+    }
+    return static_cast<uint8_t>(sign | payload);
+}
+
+// Exact BF16 raw bits <-> float32
+__host__ __device__ __forceinline__ float nemochonk_bf16_bits_to_f32(uint16_t b) noexcept {
+    return bitcast_u32_f32(static_cast<uint32_t>(b) << 16);
+}
+
+__host__ __device__ __forceinline__ uint16_t nemochonk_f32_to_bf16_bits(float f) noexcept {
+    uint32_t u = bitcast_f32_u32(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// Tanh-clamped squared ReLU: (clamp_scale * tanh(max(0, v) / clamp_scale))^2.
+// Falls back to standard ReLU^2 when clamp_scale <= 0.
+__host__ __device__ __forceinline__ float nemochonk_clamped_relu2(float v, float clamp_scale) noexcept {
+    if (v <= 0.0f) {
+        return 0.0f;
+    }
+    if (clamp_scale > 0.0f) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const float t = clamp_scale * tanhf(v / clamp_scale);
+#else
+        const float t = clamp_scale * std::tanh(v / clamp_scale);
+#endif
+        return t * t;
+    }
+    return v * v;
+}
+
+// ============================================================================
+// Load-time BF16 -> MXFP8 Quantization (CPU + optional GPU)
+// ============================================================================
+
+// Quantize BF16 weight matrix [N, K] (K % 32 == 0) using provided positive power-of-two
+// FP32 block-32 qscale [N, K/32] into E4M3FN weights [N, K] and UE8M0 scales [N, K/32].
+void quantize_bf16_with_qscale_to_mxfp8_cpu(
+    const uint16_t* w_bf16,
+    const float* qscale_f32,
+    uint8_t* out_fp8,
+    uint8_t* out_ue8m0,
+    int N,
+    int K);
+
+// Online BF16 -> MXFP8 quantization [N, K] (K % 32 == 0):
+// Per 32-element block, computes amax / 448.0f, rounds UP to power-of-2 UE8M0 (clamped [1, 254]).
+void quantize_bf16_online_to_mxfp8_cpu(
+    const uint16_t* w_bf16,
+    uint8_t* out_fp8,
+    uint8_t* out_ue8m0,
+    int N,
+    int K);
+
+void launch_quantize_bf16_with_qscale_to_mxfp8(
+    const uint16_t* w_bf16,
+    const float* qscale_f32,
+    uint8_t* out_fp8,
+    uint8_t* out_ue8m0,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+void launch_quantize_bf16_online_to_mxfp8(
+    const uint16_t* w_bf16,
+    uint8_t* out_fp8,
+    uint8_t* out_ue8m0,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+// ============================================================================
+// GPU Linear Kernels (MXFP8 + BF16) & Argmax
+// ============================================================================
+
+struct MatrixWeight {
+    const void* ptr = nullptr;
+    const uint8_t* ue8m0_scales = nullptr;
+    int rows = 0;
+    int cols = 0;
+    bool is_fp8 = false;
+};
+
+void launch_f32_to_bf16(
+    const float* src,
+    __nv_bfloat16* dst,
+    size_t num_elems,
+    cudaStream_t stream);
+
+// Dequantizes MXFP8 [N, K] (K % 32 == 0) into row-major BF16 [N, K].
+void launch_mxfp8_dequant_bf16(
+    const uint8_t* W_fp8,
+    const uint8_t* W_ue8m0,
+    __nv_bfloat16* dst_bf16,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+// Computes Y[M, N] = (add_to_y ? Y : 0) + X[M, K] @ W[N, K]^T for MXFP8 weights.
+// For M > 8: uses d_scratch_bf16 (needs >= M*K + min(N, tile_n)*K BF16 elements, up to M*K + 8M)
+// and cublasGemmEx(CUDA_R_16BF, CUDA_R_32F). Falls back to direct kernel if cublas/scratch is null.
+void launch_mxfp8_linear(
+    const uint8_t* W_fp8,
+    const uint8_t* W_ue8m0,
+    const float* x_f32,
+    float* y_f32,
+    int M,
+    int N,
+    int K,
+    bool add_to_y,
+    __nv_bfloat16* d_scratch_bf16,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    int nt_override = -1);
+
+// Computes Y[M, N] = (add_to_y ? Y : 0) + X[M, K] @ W_bf16[N, K]^T.
+// For M > 8: d_scratch_bf16 needs >= M*K BF16 elements for X conversion.
+void launch_bf16_linear(
+    const uint16_t* W_bf16,
+    const float* x_f32,
+    float* y_f32,
+    int M,
+    int N,
+    int K,
+    bool add_to_y,
+    __nv_bfloat16* d_scratch_bf16,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    int nt_override = -1);
+
+// Unified dispatcher over MatrixWeight (MXFP8 or BF16).
+void launch_linear(
+    const MatrixWeight& w,
+    const float* x_f32,
+    float* y_f32,
+    int M,
+    bool add_to_y,
+    __nv_bfloat16* d_scratch_bf16,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    int nt_override = -1);
+
+// M=1 Fused GEMV + Argmax for lm_head.
+// d_scratch needs at least ((N + 3) / 4) * 2 floats.
+void launch_mxfp8_gemv_argmax_f32(
+    const uint8_t* W_fp8,
+    const uint8_t* W_ue8m0,
+    const float* x_f32,
+    float* d_scratch,
+    int32_t* d_argmax_out,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+void launch_bf16_gemv_argmax_f32(
+    const uint16_t* W_bf16,
+    const float* x_f32,
+    float* d_scratch,
+    int32_t* d_argmax_out,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+// ============================================================================
+// GPU Native MXFP4 Kernels (Direct E2M1 + UE8M0, Zero Double Quantization)
+// ============================================================================
+
+// Per-32 symmetric INT8 activation quantization:
+//   scale = max(amax / 127.0f, 1e-12f), x_q = round_clamp(x / scale, -127, 127).
+void launch_mxfp4_quant_act_int8(
+    const float* x_f32,
+    int8_t* x_q,
+    float* x_s,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+// Device-predicated variant for HIP/CUDA-Graph MoE M=1 active experts [0 .. *d_num_active).
+void launch_mxfp4_quant_act_int8_active(
+    const float* x_f32,
+    int8_t* x_q,
+    float* x_s,
+    const int32_t* d_num_active,
+    int max_k,
+    int K,
+    cudaStream_t stream);
+
+// Portable __dp4a W4A8 GEMV/Small-M GEMM (1 <= M <= 8, loops if M > 8).
+// Computes y[m, n] = (add_to_y ? y[m, n] : 0) + scale * dot(W[n], x[m]).
+void launch_mxfp4_w4a8_gemv(
+    const int8_t* x_q,
+    const float* x_s,
+    const uint8_t* W_q,
+    const uint8_t* W_s,
+    float* y_f32,
+    int M,
+    int N,
+    int K,
+    bool add_to_y,
+    float scale,
+    cudaStream_t stream,
+    int nt_override = -1);
+
+// Dequantizes MXFP4 [N, K] (W_q: [N, K/2], W_s: [N, K/32]) -> BF16 [N, K].
+void launch_mxfp4_dequant_bf16(
+    const uint8_t* W_q,
+    const uint8_t* W_s,
+    __nv_bfloat16* dst_bf16,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+// ============================================================================
+// Fused MoE M=1 Kernels (HIP/CUDA-Graph Capturable via *d_num_active)
+// ============================================================================
+
+struct Mxfp4MoeM1Desc {
+    const uint8_t* w1_q[16];
+    const uint8_t* w1_s[16];
+    const uint8_t* w2_q[16];
+    const uint8_t* w2_s[16];
+    float w[16];
+};
+
+void launch_mxfp4_moe_w1_clamped_relu2_m1(
+    const Mxfp4MoeM1Desc* d_desc,
+    const int32_t* d_num_active,
+    const int8_t* x_q,
+    const float* x_s,
+    float* inter_out_f32,
+    int max_k,
+    int L,
+    int FF,
+    float clamp_scale,
+    cudaStream_t stream);
+
+void launch_mxfp4_moe_w2_accum_m1(
+    const Mxfp4MoeM1Desc* d_desc,
+    const int32_t* d_num_active,
+    const int8_t* inter_q,
+    const float* inter_s,
+    float* y_out_f32,
+    int max_k,
+    int L,
+    int FF,
+    cudaStream_t stream,
+    bool add_to_y = false);
+
+// ============================================================================
+// MoE M > 1 Grouped Kernels
+// ============================================================================
+
+struct Mxfp4MoeExpertDesc {
+    const uint8_t* w1_q = nullptr; // [FF, L / 2]
+    const uint8_t* w1_s = nullptr; // [FF, L / 32]
+    const uint8_t* w2_q = nullptr; // [L, FF / 2]
+    const uint8_t* w2_s = nullptr; // [L, FF / 32]
+    int tok_start = 0;
+    int tok_count = 0;
+};
+
+// Grouped W1 + ClampedReLU2 for arbitrary M >= 1.
+// Reads each expert's W1 weights once per TILE_T=8 token slice (direct W4A8 if x_q/x_s provided,
+// else direct W4A32 from x_f32). If h_experts, cublas, and d_scratch_bf16 are provided,
+// experts with tok_count >= 16 may use dequant+cuBLAS BF16 Tensor Cores.
+void launch_mxfp4_moe_grouped_w1_clamped_relu2(
+    const Mxfp4MoeExpertDesc* d_experts,
+    int num_experts,
+    const int32_t* d_sorted_slots,
+    const float* x_f32,
+    float* inter_out_f32,
+    int L,
+    int FF,
+    float clamp_scale,
+    cudaStream_t stream,
+    const int8_t* x_q = nullptr,
+    const float* x_s = nullptr,
+    const Mxfp4MoeExpertDesc* h_experts = nullptr,
+    __nv_bfloat16* d_scratch_bf16 = nullptr,
+    cublasHandle_t cublas = nullptr);
+
+// Grouped W2 + weighted scatter-add into y_out_f32[d_sorted_slots[s], :] (must be pre-zeroed/initialized).
+void launch_mxfp4_moe_grouped_w2_accum(
+    const Mxfp4MoeExpertDesc* d_experts,
+    int num_experts,
+    const int32_t* d_sorted_slots,
+    const float* d_sorted_weights,
+    const float* inter_f32,
+    float* y_out_f32,
+    int L,
+    int FF,
+    cudaStream_t stream,
+    const int8_t* inter_q = nullptr,
+    const float* inter_s = nullptr,
+    const Mxfp4MoeExpertDesc* h_experts = nullptr,
+    __nv_bfloat16* d_scratch_bf16 = nullptr,
+    cublasHandle_t cublas = nullptr);
+
+} // namespace nemochonk
+} // namespace hf

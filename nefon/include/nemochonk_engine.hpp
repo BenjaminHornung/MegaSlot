@@ -1,0 +1,400 @@
+#pragma once
+
+#include "arena_allocator.cuh"
+#include "cache_scout.hpp"
+#include "nemochonk_config.hpp"
+#include "nemochonk_moe_pool.cuh"
+#include "nemochonk_quant.cuh"
+#include "prefix_disk_spill.hpp"
+#include "prefix_hash.hpp"
+#include "safetensors_loader.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace hf {
+namespace nemochonk {
+
+struct NemoChonkCancelled : public std::exception {
+    const char* what() const noexcept override { return "cancelled"; }
+};
+
+enum class NemoChonkBackboneQuant { Auto, FP8, Mixed, BF16 };
+
+struct NemoChonkInitOptions {
+    int device_id = 0;
+    int max_seq_len = 32768;
+    int prefill_chunk = 512;
+    int vram_arena_mib = 0;
+    float moe_ram_gib = 0.0f;
+    bool moe_tail_skip = false;
+    std::string kv_cache_mode = "fp8";
+    NemoChonkBackboneQuant backbone_quant = NemoChonkBackboneQuant::FP8;
+    int max_batch_slots = 1;
+    bool enable_spec_verify = true;
+    bool enable_mtp = true;
+    int cpu_threads = 0;
+    std::string prefix_disk_spill_dir;
+    size_t prefix_ring_ram_mib = 512;
+    float prefix_kv_budget_gb = 4.0f;
+};
+
+struct NemoChonkPrefixCacheStats {
+    size_t hits = 0;
+    size_t misses = 0;
+    size_t cached_tokens = 0;
+    size_t saved_tokens = 0;
+    size_t evictions = 0;
+    size_t disk_hits = 0;
+};
+
+struct NemoChonkMoeStats {
+    uint64_t hits_vram = 0;
+    uint64_t hits_ram = 0;
+    uint64_t hits_nvme = 0;
+    uint64_t m1_graphs = 0;
+    uint64_t shortcut_overlaps = 0;
+};
+
+struct NemoChonkVerifyResult {
+    int accepted = 0;
+    int32_t next_token = 0;
+};
+
+class NemoChonkEngine {
+public:
+    static constexpr int MAX_SPEC_K = 6;
+
+    NemoChonkEngine() = default;
+    ~NemoChonkEngine();
+
+    NemoChonkEngine(const NemoChonkEngine&) = delete;
+    NemoChonkEngine& operator=(const NemoChonkEngine&) = delete;
+
+    void init(const std::string& model_dir, const NemoChonkInitOptions& opt = {});
+    void release();
+    bool is_initialized() const;
+    const NemoChonkConfig& config() const;
+    int max_seq_len() const;
+    int current_seq_len() const;
+    bool has_mtp() const;
+
+    size_t prefix_match_len(const int64_t* tokens, size_t n_tokens) const;
+    void reset_sequence();
+    void truncate_to(int new_len);
+
+    void eval_prefill(
+        const int64_t* tokens,
+        int n_tokens,
+        int start_pos = 0,
+        const std::function<bool()>& cancel_check = nullptr);
+
+    int32_t eval_step(int64_t token, int pos, bool return_logits = true);
+
+    NemoChonkVerifyResult verify_draft_tokens(
+        int64_t pending_token,
+        const int64_t* draft_ids,
+        int draft_k,
+        bool return_logits = true);
+
+    int draft_mtp(
+        int64_t last_token,
+        int pos,
+        int max_k,
+        std::vector<int64_t>& out_draft_ids);
+
+    const float* host_logits() const;
+    NemoChonkPrefixCacheStats prefix_cache_stats() const;
+    NemoChonkMoeStats moe_stats() const;
+
+    void save_session(const std::string& path) const;
+    bool load_session(const std::string& path);
+
+private:
+    static constexpr int PREFIX_BLOCK_TOKENS = 256;
+
+    struct WideConnectionWeights {
+        float* read_logit = nullptr;      // [num_residuals] F32
+        float* write_logit = nullptr;     // [num_residuals] F32
+        float* retention_logit = nullptr; // [num_residuals] F32
+        float* norm_w = nullptr;          // [dim] F32
+    };
+
+    struct BlockWeights {
+        NemoChonkBlockSpec spec{};
+
+        WideConnectionWeights attn_conn;
+
+        // GDP mixer weights
+        MatrixWeight gdp_wqkv{};          // [C, dim] BF16 (packed wq + wk + wv)
+        MatrixWeight gdp_wo_gate{};       // [v_dim, dim] BF16
+        MatrixWeight gdp_w_decay{};       // [v_heads, dim] BF16
+        MatrixWeight gdp_w_beta{};        // [v_heads * R, dim] BF16
+        MatrixWeight gdp_wo{};            // [dim, v_dim] BF16
+        float* gdp_conv_w = nullptr;      // [C, conv_k] F32 (packed q_conv1d + k_conv1d + v_conv1d)
+        float* gdp_a_log = nullptr;       // [v_heads] F32
+        float* gdp_dt_bias = nullptr;     // [v_heads] F32
+        float* gdp_o_norm = nullptr;      // [v_dim] F32
+
+        // DSA mixer weights
+        MatrixWeight dsa_wq{};            // [q_dim, dim]
+        MatrixWeight dsa_wk{};            // [kv_dim, dim]
+        MatrixWeight dsa_wv{};            // [kv_dim, dim]
+        MatrixWeight dsa_wo{};            // [dim, q_dim]
+        float* idx_q_in_norm_w = nullptr; // [dim] F32
+        float* idx_q_in_norm_b = nullptr; // [dim] F32
+        MatrixWeight idx_wq_b{};          // [idx_h * idx_d, dim]
+        MatrixWeight idx_wk{};            // [idx_d, dim] BF16
+        MatrixWeight idx_weights_proj{};  // [idx_h, dim] BF16
+        float* idx_k_norm_w = nullptr;    // [idx_d] F32
+        float* idx_k_norm_b = nullptr;    // [idx_d] F32
+
+        // FFN / Shortcut-MoE weights
+        WideConnectionWeights ffn_conn;
+        MatrixWeight dense_w1{};          // [hidden_dim, dim]
+        MatrixWeight dense_w2{};          // [dim, hidden_dim]
+
+        float* shortcut_read_logit = nullptr; // [num_residuals] F32
+        float* shortcut_norm_w = nullptr;     // [dim] F32
+        MatrixWeight gate{};                  // [num_experts, dim] BF16
+        float* router_biases = nullptr;       // [num_experts] F32 (optional)
+        MatrixWeight routed_down{};           // [latent_dim, dim] BF16
+        float* routed_norm = nullptr;         // [latent_dim] F32
+        MatrixWeight routed_up{};             // [dim, latent_dim] BF16
+        MatrixWeight shexp_w1{};              // [sh_ff, dim]
+        MatrixWeight shexp_w2{};              // [dim, sh_ff]
+    };
+
+    struct MtpWeights {
+        bool loaded = false;
+        bool is_moe = true;
+        bool has_shortcut = true;
+        float* norm_e = nullptr;          // [dim] F32
+        float* norm_h = nullptr;          // [dim] F32
+        MatrixWeight mtp_linear{};        // [dim, 2 * dim]
+        float* norm = nullptr;            // [dim] F32
+
+        float* attn_norm = nullptr;       // [dim] F32
+        MatrixWeight wq{};
+        MatrixWeight wk{};
+        MatrixWeight wv{};
+        MatrixWeight wo{};
+        float* idx_q_in_norm_w = nullptr;
+        float* idx_q_in_norm_b = nullptr;
+        MatrixWeight idx_wq_b{};
+        MatrixWeight idx_wk{};
+        MatrixWeight idx_weights_proj{};
+        float* idx_k_norm_w = nullptr;
+        float* idx_k_norm_b = nullptr;
+
+        float* ffn_norm = nullptr;        // [dim] F32
+        float* shortcut_norm = nullptr;   // [dim] F32
+        MatrixWeight gate{};
+        float* router_biases = nullptr;
+        MatrixWeight routed_down{};
+        float* routed_norm = nullptr;
+        MatrixWeight routed_up{};
+        MatrixWeight shexp_w1{};
+        MatrixWeight shexp_w2{};
+        MatrixWeight dense_w1{};
+        MatrixWeight dense_w2{};
+    };
+
+    struct PrefixKvChunk {
+        std::vector<uint8_t> data;
+        uint64_t last_use = 0;
+        bool dirty_spill = true;
+    };
+
+    struct PrefixStateEntry {
+        std::vector<int64_t> tokens;
+        std::vector<uint8_t> state_bytes;
+        int prefix_len = 0;
+        uint64_t last_use = 0;
+        bool dirty_spill = true;
+    };
+
+    MatrixWeight upload_matrix(const std::string& name, int rows, int cols, bool quantize_fp8);
+    MatrixWeight upload_packed_bf16_3(
+        const std::string& n0, int r0,
+        const std::string& n1, int r1,
+        const std::string& n2, int r2,
+        int cols);
+    float* upload_f32(const std::string& name, size_t expected_elems);
+    float* upload_packed_f32_3(
+        const std::string& n0, size_t e0,
+        const std::string& n1, size_t e1,
+        const std::string& n2, size_t e2);
+
+    void lookup_embeddings_to_device(const int64_t* tokens, int M, float* d_dst_dim);
+    void destroy_m1_graphs();
+    void check_cancelled(const std::function<bool()>& cancel_check);
+
+    void run_mixer(const BlockWeights& bw, int M, int past_len, bool save_spec_hist);
+    void run_block_multi(
+        int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
+        const float* next_r1, const float* next_nw1, float* next_out1,
+        const float* next_r2, const float* next_nw2, float* next_out2);
+    void forward_chunk(
+        const int64_t* tokens,
+        int M,
+        bool compute_logits,
+        bool return_logits,
+        bool all_token_logits,
+        bool save_spec_hist,
+        int32_t* h_argmax_out,
+        const std::function<bool()>& cancel_check);
+
+    void save_prefix_boundaries(int old_pos, int new_pos);
+    int restore_longest_prefix(const int64_t* tokens, int max_restore_tokens);
+    void evict_prefix_kv_if_needed(size_t incoming_bytes);
+    void evict_prefix_state_if_needed(size_t incoming_bytes);
+
+    SafetensorsLoader st_;
+    NemoChonkConfig cfg_{};
+    NemoChonkInitOptions opt_{};
+    StaticGpuArena arena_;
+    NemoChonkMoePool moe_pool_;
+
+    cudaStream_t stream_ = nullptr;
+    cublasHandle_t cublas_ = nullptr;
+    bool initialized_ = false;
+    int max_seq_len_ = 0;
+    int max_chunk_ = 512;
+    int cur_pos_ = 0;
+    int mtp_kv_pos_ = 0;
+
+    // Host-RAM token embeddings (mmap pointer into st_)
+    const void* tok_emb_ptr_ = nullptr;
+    std::string tok_emb_dtype_;
+    bool tok_emb_wide_ = false;
+    float* h_emb_buf_ = nullptr; // [max_chunk_, dim or residual_dim] pinned
+
+    // Top-level readout & trunk weights
+    float* d_final_read_logit_ = nullptr;
+    float* d_final_norm_w_ = nullptr;
+    MatrixWeight w_output_{};
+    std::vector<BlockWeights> blocks_;
+    MtpWeights mtp_{};
+
+    // Recurrent GDP states & DSA KV/Indexer caches
+    size_t gdp_state_elems_ = 0;
+    size_t gdp_conv_elems_ = 0;
+    float* d_gdp_state_ = nullptr;
+    float* d_gdp_conv_state_ = nullptr;
+    float* d_gdp_state_hist_ = nullptr;
+    float* d_gdp_conv_hist_ = nullptr;
+
+    size_t dsa_kv_row_bytes_ = 0;
+    size_t dsa_idx_k_row_bytes_ = 0;
+    size_t dsa_kv_layer_bytes_ = 0;
+    size_t dsa_idx_k_layer_bytes_ = 0;
+    std::vector<int> blk_indexer_ordinal_; // [num_blocks] -> 0..num_idx-1 or -1
+    int num_indexer_layers_ = 0;
+    uint8_t* d_dsa_kv_cache_ = nullptr;
+    uint8_t* d_dsa_idx_k_cache_ = nullptr;
+
+    // MTP KV & Indexer K cache + hidden state
+    uint8_t* d_mtp_kv_cache_ = nullptr;
+    uint8_t* d_mtp_idx_k_cache_ = nullptr;
+    float* d_last_trunk_hidden_ = nullptr; // [dim]
+    float* d_mtp_hidden_ = nullptr;        // [dim]
+    float* d_mtp_cat_ = nullptr;           // [2 * dim]
+    float* d_mtp_x_ = nullptr;             // [dim]
+    float* d_mtp_res_ = nullptr;           // [dim]
+    float* d_mtp_normed_ = nullptr;        // [dim]
+    float* d_mtp_sc_in_ = nullptr;         // [dim]
+    float* d_verify_hiddens_ = nullptr;    // [MAX_SPEC_K + 1, dim]
+
+    // Activation & GEMM scratch buffers
+    float* d_streams_ = nullptr;           // [max_chunk_, residual_dim]
+    float* d_mixed_ = nullptr;             // [max_chunk_, dim]
+    float* d_sc_in_ = nullptr;             // [max_chunk_, dim]
+    float* d_ffn_in_ = nullptr;            // [max_chunk_, dim]
+    float* d_sublayer_y_ = nullptr;        // [max_chunk_, dim]
+    float* d_ffn_inter_ = nullptr;         // [max_chunk_, hidden_dim]
+    float* d_shexp_inter_ = nullptr;       // [max_chunk_, sh_ff]
+    float* d_shexp_out_ = nullptr;         // [max_chunk_, dim]
+    float* d_moe_in_ = nullptr;            // [max_chunk_, moe_latent_dim]
+    float* d_moe_out_ = nullptr;           // [max_chunk_, moe_latent_dim]
+    float* d_routed_out_ = nullptr;        // [max_chunk_, dim]
+    float* d_router_logits_ = nullptr;     // [max_chunk_, moe_num_experts]
+    int32_t* d_topk_ids_ = nullptr;        // [max_chunk_, moe_top_k]
+    float* d_topk_weights_ = nullptr;      // [max_chunk_, moe_top_k]
+
+    float* d_buf_qkv_ = nullptr;           // [max_chunk_, gdp_qkv_dim]
+    float* d_buf_zgate_ = nullptr;         // [max_chunk_, gdp_v_dim]
+    float* d_buf_decay_ = nullptr;         // [max_chunk_, gdp_n_v_heads]
+    float* d_buf_beta_ = nullptr;          // [max_chunk_, gdp_n_v_heads * gdp_num_householder]
+    float* d_buf_g_ = nullptr;             // [max_chunk_, gdp_n_v_heads]
+    float* d_buf_beta_sig_ = nullptr;      // [max_chunk_, gdp_n_v_heads * gdp_num_householder]
+    float* d_buf_gdp_out_ = nullptr;       // [max_chunk_, gdp_v_dim]
+
+    float* d_dsa_q_ = nullptr;             // [max_chunk_, q_dim]
+    float* d_dsa_k_ = nullptr;             // [max_chunk_, kv_dim]
+    float* d_dsa_v_ = nullptr;             // [max_chunk_, kv_dim]
+    float* d_dsa_attn_out_ = nullptr;      // [max_chunk_, q_dim]
+    float* d_idx_q_in_ = nullptr;          // [max_chunk_, dim]
+    float* d_idx_q_ = nullptr;             // [max_chunk_, dsa_n_heads * dsa_head_dim]
+    float* d_idx_k_ = nullptr;             // [max_chunk_, dsa_head_dim]
+    float* d_idx_w_ = nullptr;             // [max_chunk_, dsa_n_heads]
+    float* d_idx_w_scaled_ = nullptr;      // [max_chunk_, dsa_n_heads]
+    float* d_idx_scores_ = nullptr;        // [max_chunk_, max_seq_len_]
+    int32_t* d_idx_topk_ = nullptr;        // [max_chunk_, dsa_topk]
+    int32_t* d_idx_counts_ = nullptr;      // [max_chunk_]
+
+    float* d_logits_ = nullptr;            // [MAX_SPEC_K + 1, vocab_size]
+    float* d_argmax_scratch_ = nullptr;    // [((vocab_size + 3) / 4) * 2]
+    int32_t* d_argmax_ = nullptr;          // [MAX_SPEC_K + 1]
+    __nv_bfloat16* d_scratch_bf16_ = nullptr;
+    size_t scratch_bf16_elems_ = 0;
+
+    // Host history, logits, and telemetry
+    std::vector<int64_t> history_ids_;
+    std::vector<float> h_logits_;
+    std::vector<float> h_verify_logits_;
+    uint64_t m1_graph_launches_ = 0;
+    uint64_t shortcut_overlaps_ = 0;
+
+    // M=1 HIP/CUDA Graphs
+    bool use_m1_graphs_ = false;
+    std::vector<cudaGraphExec_t> m1_graph_a_; // Shortcut-MoE pre-dispatch
+    std::vector<cudaGraphExec_t> m1_graph_b_; // GDP + FFN/SharedExp + LaunchM1Hits
+    std::vector<cudaGraphExec_t> m1_graph_c_; // Shortcut-MoE epilogue + fused next wide_res read
+    cudaGraphExec_t m1_head_logits_graph_ = nullptr;
+    cudaGraphExec_t m1_head_argmax_graph_ = nullptr;
+
+    // Host-RAM Prefix Cache + Disk Spill + CacheScout
+    mutable std::mutex prefix_mtx_;
+    std::unordered_map<Hash128, PrefixKvChunk, Hash128Hasher> prefix_kv_ring_;
+    std::unordered_map<Hash128, PrefixStateEntry, Hash128Hasher> prefix_state_ring_;
+    std::vector<uint8_t> h_kv_pack_stage_;
+    size_t prefix_kv_bytes_used_ = 0;
+    size_t prefix_kv_bytes_budget_ = 0;
+    size_t prefix_state_bytes_used_ = 0;
+    size_t prefix_state_bytes_budget_ = 0;
+    size_t kv_block_payload_bytes_ = 0;
+    size_t state_payload_bytes_ = 0;
+    mutable uint64_t prefix_clock_ = 0;
+    mutable size_t prefix_hits_ = 0;
+    mutable size_t prefix_misses_ = 0;
+    mutable size_t prefix_saved_tokens_ = 0;
+    mutable size_t prefix_evictions_ = 0;
+    mutable size_t prefix_disk_hits_ = 0;
+    mutable PrefixDiskSpill disk_spill_;
+    std::unique_ptr<CacheScout> cache_scout_;
+};
+
+} // namespace nemochonk
+} // namespace hf

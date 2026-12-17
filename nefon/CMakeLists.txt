@@ -84,6 +84,10 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_moe.cu
     csrc/qwen4exp/qwen4exp_engine.cu
     csrc/qwen4exp/qwen4exp_draft.cu
+    csrc/nemochonk/nemochonk_quant.cu
+    csrc/nemochonk/nemochonk_kernels.cu
+    csrc/nemochonk/nemochonk_moe_pool.cu
+    csrc/nemochonk/nemochonk_engine.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -92,6 +96,7 @@ set(NEFON_HOST_SOURCES
     csrc/runtime/gguf_loader.cpp
     csrc/tokenizer/qwen4_tokenizer.cpp
     csrc/tokenizer/qwen4_chat_encoder.cpp
+    csrc/tokenizer/tekken_tokenizer.cpp
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
@@ -99,6 +104,9 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
+    csrc/nemochonk/nemochonk_chat.cpp
+    csrc/nemochonk/nemochonk_mxfp4_cpu.cpp
+    csrc/nemochonk/nemochonk_http_server.cpp
 )
 
 set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
@@ -375,6 +383,7 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_mtp_nanospec.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_gdn_conv_sweep_fuse.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hc_int4_parity.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_nemochonk_gpu_parity.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)
@@ -446,6 +455,15 @@ if(BUILD_TESTING)
     add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)
     add_test(NAME inkling2_chat COMMAND test_inkling2_chat)
+
+    add_executable(test_nemochonk_cpu tests/test_nemochonk_cpu.cpp)
+    target_link_libraries(test_nemochonk_cpu PRIVATE nefon_core)
+    add_test(NAME nemochonk_cpu COMMAND test_nemochonk_cpu)
+
+    add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
+    target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)
+    add_test(NAME nemochonk_gpu_parity COMMAND test_nemochonk_gpu_parity)
+    set_tests_properties(nemochonk_gpu_parity PROPERTIES LABELS "gpu")
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

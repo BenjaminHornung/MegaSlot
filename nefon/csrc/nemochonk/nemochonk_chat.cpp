@@ -1,0 +1,661 @@
+#include "nemochonk_chat.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace hf {
+namespace nemochonk {
+
+namespace {
+
+constexpr std::string_view kTagBos             = "<s>";
+constexpr std::string_view kTagEos             = "</s>";
+constexpr std::string_view kTagSysOpen         = "[SYSTEM_PROMPT]";
+constexpr std::string_view kTagSysClose        = "[/SYSTEM_PROMPT]";
+constexpr std::string_view kTagToolsOpen       = "[AVAILABLE_TOOLS]";
+constexpr std::string_view kTagToolsClose      = "[/AVAILABLE_TOOLS]";
+constexpr std::string_view kTagSettingsOpen    = "[MODEL_SETTINGS]";
+constexpr std::string_view kTagSettingsClose   = "[/MODEL_SETTINGS]";
+constexpr std::string_view kTagInstOpen        = "[INST]";
+constexpr std::string_view kTagInstClose       = "[/INST]";
+constexpr std::string_view kTagThinkOpen       = "[THINK]";
+constexpr std::string_view kTagThinkClose      = "[/THINK]";
+constexpr std::string_view kTagToolCalls       = "[TOOL_CALLS]";
+constexpr std::string_view kTagArgs            = "[ARGS]";
+constexpr std::string_view kTagToolResOpen     = "[TOOL_RESULTS]";
+constexpr std::string_view kTagToolResClose    = "[/TOOL_RESULTS]";
+
+std::string strip_ws(std::string_view sv) {
+    size_t b = 0;
+    while (b < sv.size() && (sv[b] == ' ' || sv[b] == '\t' || sv[b] == '\n' || sv[b] == '\r')) {
+        ++b;
+    }
+    size_t e = sv.size();
+    while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\n' || sv[e - 1] == '\r')) {
+        --e;
+    }
+    return std::string(sv.substr(b, e - b));
+}
+
+std::string json_to_text(const nlohmann::json& v) {
+    if (v.is_null()) return "";
+    if (v.is_string()) return v.get<std::string>();
+    if (v.is_array()) {
+        std::string acc;
+        for (const auto& part : v) {
+            if (part.is_string()) {
+                acc += part.get<std::string>();
+            } else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                acc += part["text"].get<std::string>();
+            }
+        }
+        return acc;
+    }
+    return v.dump();
+}
+
+// Reorder each consecutive run of `tool` messages to match the preceding assistant's
+// `tool_calls` order by `tool_call_id == tool_calls[].id` when all IDs resolve.
+nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
+    nlohmann::json out = nlohmann::json::array();
+    if (!messages.is_array()) return out;
+
+    std::unordered_map<std::string, size_t> id_index;
+    auto extract_id = [](const nlohmann::json& obj, const char* primary, const char* fallback) -> std::string {
+        const nlohmann::json* v = nullptr;
+        if (obj.contains(primary) && !obj[primary].is_null()) v = &obj[primary];
+        else if (fallback && obj.contains(fallback) && !obj[fallback].is_null()) v = &obj[fallback];
+        if (!v) return "";
+        if (v->is_string()) return v->get<std::string>();
+        return v->dump();
+    };
+
+    const size_t n = messages.size();
+    size_t i = 0;
+    while (i < n) {
+        const auto& m = messages[i];
+        const std::string role = m.value("role", "");
+        if (role == "assistant") {
+            id_index.clear();
+            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                const auto& tcs = m["tool_calls"];
+                for (size_t pos = 0; pos < tcs.size(); ++pos) {
+                    if (!tcs[pos].is_object()) continue;
+                    std::string cid = extract_id(tcs[pos], "id", "call_id");
+                    if (!cid.empty() && !id_index.count(cid)) {
+                        id_index.emplace(std::move(cid), pos);
+                    }
+                }
+            }
+            out.push_back(m);
+            ++i;
+            continue;
+        }
+        if (role != "tool") {
+            out.push_back(m);
+            ++i;
+            continue;
+        }
+
+        struct RunItem {
+            size_t pos;
+            size_t orig;
+            const nlohmann::json* msg;
+        };
+        std::vector<RunItem> run;
+        bool unresolved = false;
+        size_t off = 0;
+        while (i < n && messages[i].value("role", "") == "tool") {
+            const auto& tm = messages[i];
+            std::string cid = extract_id(tm, "tool_call_id", "id");
+            auto it = cid.empty() ? id_index.end() : id_index.find(cid);
+            if (it == id_index.end()) {
+                unresolved = true;
+                run.push_back({0, off, &tm});
+            } else {
+                run.push_back({it->second, off, &tm});
+            }
+            ++off;
+            ++i;
+        }
+        if (!unresolved) {
+            std::stable_sort(run.begin(), run.end(), [](const RunItem& a, const RunItem& b) {
+                if (a.pos != b.pos) return a.pos < b.pos;
+                return a.orig < b.orig;
+            });
+        }
+        for (const auto& item : run) {
+            out.push_back(*item.msg);
+        }
+    }
+    return out;
+}
+
+std::string format_available_tools_json(const nlohmann::json& tools) {
+    nlohmann::ordered_json arr = nlohmann::ordered_json::array();
+    for (const auto& t : tools) {
+        if (!t.is_object()) continue;
+        const auto& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+        nlohmann::ordered_json fobj = nlohmann::ordered_json::object();
+        fobj["name"] = fn.value("name", "");
+        fobj["description"] = (fn.contains("description") && fn["description"].is_string())
+            ? fn["description"].get<std::string>()
+            : std::string("");
+        if (fn.contains("parameters")) {
+            fobj["parameters"] = nlohmann::ordered_json::parse(fn["parameters"].dump());
+        } else {
+            fobj["parameters"] = nlohmann::ordered_json::object();
+        }
+        nlohmann::ordered_json entry = nlohmann::ordered_json::object();
+        entry["type"] = t.value("type", "function");
+        entry["function"] = std::move(fobj);
+        arr.push_back(std::move(entry));
+    }
+    return arr.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
+}
+
+// Find the end offset (exclusive) of a balanced JSON object/array starting at `start`
+// (ignoring leading whitespace). Returns std::string::npos if incomplete or not starting with '{'/'['.
+size_t find_balanced_json_end(std::string_view s, size_t start, size_t& out_json_start) {
+    size_t i = start;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) {
+        ++i;
+    }
+    if (i >= s.size() || (s[i] != '{' && s[i] != '[')) {
+        return std::string::npos;
+    }
+    out_json_start = i;
+    const char open_ch = s[i];
+    const char close_ch = (open_ch == '{') ? '}' : ']';
+    int depth = 0;
+    bool in_str = false;
+    bool escape = false;
+    for (; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_str) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == open_ch) {
+            ++depth;
+        } else if (c == close_ch) {
+            --depth;
+            if (depth == 0) {
+                return i + 1;
+            }
+        }
+    }
+    return std::string::npos;
+}
+
+void strip_think_and_eos(std::string_view raw, std::string* out_reasoning, std::string& out_without_think) {
+    out_without_think.clear();
+    if (out_reasoning) out_reasoning->clear();
+
+    // Strip trailing </s> if present
+    while (raw.size() >= kTagEos.size() &&
+           raw.compare(raw.size() - kTagEos.size(), kTagEos.size(), kTagEos) == 0) {
+        raw.remove_suffix(kTagEos.size());
+    }
+
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t o = raw.find(kTagThinkOpen, pos);
+        if (o == std::string_view::npos) {
+            out_without_think.append(raw.substr(pos));
+            break;
+        }
+        out_without_think.append(raw.substr(pos, o - pos));
+        const size_t body_start = o + kTagThinkOpen.size();
+        size_t c = raw.find(kTagThinkClose, body_start);
+        if (c == std::string_view::npos) {
+            // Unclosed [THINK] (e.g. max_tokens cutoff)
+            if (out_reasoning) {
+                if (!out_reasoning->empty()) out_reasoning->push_back('\n');
+                out_reasoning->append(raw.substr(body_start));
+            }
+            break;
+        }
+        if (out_reasoning) {
+            if (!out_reasoning->empty()) out_reasoning->push_back('\n');
+            out_reasoning->append(raw.substr(body_start, c - body_start));
+        }
+        pos = c + kTagThinkClose.size();
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// Mistral5ChatEncoder
+// ============================================================================
+
+std::string Mistral5ChatEncoder::normalize_reasoning_effort(
+    std::optional<bool> enable_thinking,
+    const std::string& reasoning_effort,
+    const std::string& default_effort
+) {
+    std::string re = reasoning_effort;
+    if (re == "off")          re = "none";
+    else if (re == "minimal") re = "low";
+    else if (re == "medium")  re = "high";
+    else if (re == "xhigh")   re = "max";
+
+    if (!re.empty() && re != "none" && re != "low" && re != "high" && re != "max") {
+        throw std::runtime_error("Unsupported reasoning_effort: " + re);
+    }
+
+    if (enable_thinking.has_value() && !*enable_thinking) {
+        return "none";
+    }
+    if (!re.empty()) {
+        return re;
+    }
+    return default_effort.empty() ? std::string("high") : default_effort;
+}
+
+std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
+    const nlohmann::json& messages,
+    const nlohmann::json& tools,
+    const ChatEncodeOptions& opts
+) const {
+    const std::string eff = normalize_reasoning_effort(
+        opts.enable_thinking, opts.reasoning_effort, tok_.default_reasoning_effort());
+
+    nlohmann::json msgs = nlohmann::json::array();
+    if (messages.is_array()) {
+        for (const auto& m : messages) {
+            nlohmann::json mc = m;
+            if (!mc.contains("reasoning_content") && mc.contains("reasoning")) {
+                mc["reasoning_content"] = mc["reasoning"];
+            }
+            msgs.push_back(std::move(mc));
+        }
+    }
+    msgs = reorder_tool_results(msgs);
+
+    if (!opts.preserve_thinking) {
+        int last_user = -1;
+        for (int i = static_cast<int>(msgs.size()) - 1; i >= 0; --i) {
+            if (msgs[static_cast<size_t>(i)].value("role", "") == "user") {
+                last_user = i;
+                break;
+            }
+        }
+        for (int i = 0; i < last_user; ++i) {
+            auto& msg = msgs[static_cast<size_t>(i)];
+            if (msg.value("role", "") == "assistant") {
+                msg["reasoning_content"] = "";
+            }
+        }
+    }
+
+    std::vector<EncodeSegment> segs;
+    auto sp = [&](std::string_view t) {
+        segs.push_back({std::string(t), true});
+    };
+    auto dt = [&](std::string_view t) {
+        if (!t.empty()) {
+            segs.push_back({std::string(t), false});
+        }
+    };
+
+    // Mistral-5 v15 begins with <s>.
+    sp(kTagBos);
+
+    const bool has_tools = tools.is_array() && !tools.empty();
+    bool tools_and_settings_emitted = false;
+    auto emit_tools_and_settings = [&]() {
+        if (tools_and_settings_emitted) return;
+        tools_and_settings_emitted = true;
+        if (has_tools) {
+            sp(kTagToolsOpen);
+            dt(format_available_tools_json(tools));
+            sp(kTagToolsClose);
+        }
+        sp(kTagSettingsOpen);
+        dt("{\"reasoning_effort\": \"" + eff + "\"}");
+        sp(kTagSettingsClose);
+    };
+
+    for (const auto& m : msgs) {
+        const std::string role = m.value("role", "");
+        const std::string content = m.contains("content") ? json_to_text(m["content"]) : "";
+
+        if (role == "system" || role == "developer") {
+            sp(kTagSysOpen);
+            dt(content);
+            sp(kTagSysClose);
+        } else if (role == "user") {
+            emit_tools_and_settings();
+            sp(kTagInstOpen);
+            dt(content);
+            sp(kTagInstClose);
+        } else if (role == "assistant") {
+            emit_tools_and_settings();
+            const std::string reasoning = m.contains("reasoning_content")
+                ? json_to_text(m["reasoning_content"])
+                : "";
+            if (!reasoning.empty()) {
+                sp(kTagThinkOpen);
+                dt(reasoning);
+                sp(kTagThinkClose);
+            }
+            if (!content.empty()) {
+                dt(content);
+            }
+            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                for (const auto& tc : m["tool_calls"]) {
+                    if (!tc.is_object()) continue;
+                    std::string fn_name;
+                    nlohmann::json args_raw;
+                    if (tc.contains("function") && tc["function"].is_object()) {
+                        fn_name = tc["function"].value("name", "");
+                        if (tc["function"].contains("arguments")) args_raw = tc["function"]["arguments"];
+                    } else {
+                        fn_name = tc.value("name", "");
+                        if (tc.contains("arguments")) args_raw = tc["arguments"];
+                    }
+                    std::string args_str;
+                    if (args_raw.is_string()) {
+                        args_str = args_raw.get<std::string>();
+                        if (args_str.empty()) args_str = "{}";
+                    } else if (args_raw.is_null()) {
+                        args_str = "{}";
+                    } else {
+                        try {
+                            auto ord = nlohmann::ordered_json::parse(args_raw.dump());
+                            args_str = ord.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
+                        } catch (...) {
+                            args_str = args_raw.dump();
+                        }
+                    }
+                    sp(kTagToolCalls);
+                    dt(fn_name);
+                    sp(kTagArgs);
+                    dt(args_str);
+                }
+            }
+            sp(kTagEos);
+        } else if (role == "tool") {
+            emit_tools_and_settings();
+            sp(kTagToolResOpen);
+            dt(content);
+            sp(kTagToolResClose);
+        }
+    }
+
+    if (!tools_and_settings_emitted && opts.add_generation_prompt) {
+        emit_tools_and_settings();
+    }
+
+    return segs;
+}
+
+std::vector<int64_t> Mistral5ChatEncoder::render_tokens(
+    const nlohmann::json& messages,
+    const nlohmann::json& tools,
+    const ChatEncodeOptions& opts
+) const {
+    const auto segs = encode_segments(messages, tools, opts);
+    std::vector<int64_t> ids;
+    for (const auto& seg : segs) {
+        auto piece = tok_.tokenize_segment(seg.text, seg.allow_special);
+        ids.insert(ids.end(), piece.begin(), piece.end());
+    }
+    return ids;
+}
+
+size_t Mistral5ChatEncoder::system_prefix_len(const int64_t* ids, size_t n) const {
+    if (!ids || n == 0) return 0;
+    size_t pos = 0;
+    if (ids[pos] == tok_.bos_token_id()) {
+        ++pos;
+    }
+
+    const int64_t sys_o  = tok_.system_prompt_open_id();
+    const int64_t sys_c  = tok_.system_prompt_close_id();
+    const int64_t tool_o = tok_.available_tools_open_id();
+    const int64_t tool_c = tok_.available_tools_close_id();
+    const int64_t ms_o   = tok_.model_settings_open_id();
+    const int64_t ms_c   = tok_.model_settings_close_id();
+
+    while (pos < n) {
+        int64_t close_id = -1;
+        if (ids[pos] == sys_o) close_id = sys_c;
+        else if (ids[pos] == tool_o) close_id = tool_c;
+        else if (ids[pos] == ms_o) close_id = ms_c;
+        else break;
+
+        const int64_t* e = std::find(ids + pos + 1, ids + n, close_id);
+        if (e == ids + n) break;
+        pos = static_cast<size_t>(e - ids) + 1;
+    }
+    return pos;
+}
+
+size_t Mistral5ChatEncoder::system_prefix_len(
+    const nlohmann::json& messages,
+    const nlohmann::json& tools,
+    const ChatEncodeOptions& opts
+) const {
+    const auto ids = render_tokens(messages, tools, opts);
+    return system_prefix_len(ids.data(), ids.size());
+}
+
+// ============================================================================
+// Mistral5StreamParser
+// ============================================================================
+
+Mistral5StreamParser::Mistral5StreamParser(bool start_in_think)
+    : state_(start_in_think ? State::InThink : State::Init) {}
+
+void Mistral5StreamParser::reset(bool start_in_think) {
+    state_ = start_in_think ? State::InThink : State::Init;
+    buf_.clear();
+}
+
+size_t Mistral5StreamParser::safe_close_prefix_len(std::string_view s) {
+    for (size_t k = std::min(kTagThinkClose.size() - 1, s.size()); k >= 1; --k) {
+        if (s.compare(s.size() - k, k, kTagThinkClose, 0, k) == 0) {
+            return s.size() - k;
+        }
+    }
+    return s.size();
+}
+
+std::pair<std::string, std::string> Mistral5StreamParser::feed(std::string_view delta) {
+    std::string out_reasoning;
+    std::string out_content;
+    if (delta.empty()) return {out_reasoning, out_content};
+
+    buf_.append(delta.data(), delta.size());
+
+    while (!buf_.empty()) {
+        if (state_ == State::Init) {
+            if (buf_.size() >= kTagThinkOpen.size()) {
+                if (buf_.compare(0, kTagThinkOpen.size(), kTagThinkOpen) == 0) {
+                    buf_.erase(0, kTagThinkOpen.size());
+                    state_ = State::InThink;
+                    continue;
+                }
+                state_ = State::InContent;
+                continue;
+            }
+            // Buffer is shorter than "[THINK]"; hold only while it is a strict prefix.
+            if (kTagThinkOpen.compare(0, buf_.size(), buf_) == 0) {
+                break;
+            }
+            state_ = State::InContent;
+            continue;
+        }
+
+        if (state_ == State::InThink) {
+            size_t close_pos = buf_.find(kTagThinkClose);
+            if (close_pos != std::string::npos) {
+                out_reasoning.append(buf_, 0, close_pos);
+                buf_.erase(0, close_pos + kTagThinkClose.size());
+                state_ = State::InContent;
+                continue;
+            }
+            size_t safe = safe_close_prefix_len(buf_);
+            if (safe > 0) {
+                out_reasoning.append(buf_, 0, safe);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+
+        // State::InContent
+        out_content.append(buf_);
+        buf_.clear();
+        break;
+    }
+
+    return {out_reasoning, out_content};
+}
+
+std::pair<std::string, std::string> Mistral5StreamParser::feed_token(
+    int64_t token_id,
+    const TekkenTokenizer& tok
+) {
+    if (token_id == tok.eos_token_id()) {
+        return {};
+    }
+    if (token_id == tok.think_open_id()) {
+        return feed(kTagThinkOpen);
+    }
+    if (token_id == tok.think_close_id()) {
+        return feed(kTagThinkClose);
+    }
+    return feed(tok.decode_one(token_id, /*skip_special_tokens=*/false));
+}
+
+std::pair<std::string, std::string> Mistral5StreamParser::finish() {
+    std::string out_reasoning;
+    std::string out_content;
+    if (!buf_.empty()) {
+        if (state_ == State::InThink) {
+            out_reasoning = std::move(buf_);
+        } else {
+            out_content = std::move(buf_);
+        }
+        buf_.clear();
+    }
+    return {out_reasoning, out_content};
+}
+
+void Mistral5StreamParser::parse_tool_calls(
+    const std::string& content_raw,
+    std::string& out_clean_content,
+    nlohmann::json& out_tool_calls,
+    const nlohmann::json& /*tools*/,
+    const std::string& id_prefix
+) {
+    std::string dummy_reasoning;
+    parse_response(content_raw, dummy_reasoning, out_clean_content, out_tool_calls, id_prefix);
+}
+
+void Mistral5StreamParser::parse_response(
+    const std::string& raw_text,
+    std::string& out_reasoning,
+    std::string& out_clean_content,
+    nlohmann::json& out_tool_calls,
+    const std::string& id_prefix
+) {
+    out_tool_calls = nlohmann::json::array();
+    out_clean_content.clear();
+    out_reasoning.clear();
+
+    std::string body;
+    strip_think_and_eos(raw_text, &out_reasoning, body);
+    out_reasoning = strip_ws(out_reasoning);
+
+    size_t pos = 0;
+    int call_idx = 0;
+    while (pos < body.size()) {
+        size_t tc_pos = body.find(kTagToolCalls, pos);
+        if (tc_pos == std::string::npos) {
+            out_clean_content.append(body, pos, body.size() - pos);
+            break;
+        }
+        out_clean_content.append(body, pos, tc_pos - pos);
+
+        const size_t name_start = tc_pos + kTagToolCalls.size();
+        size_t args_tag = body.find(kTagArgs, name_start);
+        if (args_tag == std::string::npos) {
+            // Incomplete / malformed [TOOL_CALLS] without [ARGS]; preserve as content.
+            out_clean_content.append(body, tc_pos, body.size() - tc_pos);
+            break;
+        }
+
+        const std::string fn_name = strip_ws(
+            std::string_view(body).substr(name_start, args_tag - name_start));
+        const size_t args_start = args_tag + kTagArgs.size();
+
+        size_t json_start = 0;
+        size_t json_end = find_balanced_json_end(body, args_start, json_start);
+        if (json_end == std::string::npos) {
+            // Check if empty arguments before next [TOOL_CALLS] or end
+            size_t next_tc = body.find(kTagToolCalls, args_start);
+            std::string tail = strip_ws(
+                std::string_view(body).substr(args_start,
+                    next_tc == std::string::npos ? std::string_view::npos : next_tc - args_start));
+            if (tail.empty() && !fn_name.empty()) {
+                out_tool_calls.push_back({
+                    {"id", id_prefix + std::to_string(++call_idx)},
+                    {"type", "function"},
+                    {"function", {
+                        {"name", fn_name},
+                        {"arguments", "{}"}
+                    }}
+                });
+                pos = (next_tc == std::string::npos) ? body.size() : next_tc;
+                continue;
+            }
+            // Truncated JSON payload -> do not emit partial tool call
+            out_clean_content.append(body, tc_pos, body.size() - tc_pos);
+            break;
+        }
+
+        std::string json_slice = body.substr(json_start, json_end - json_start);
+        bool valid = false;
+        std::string normalized_args;
+        try {
+            auto parsed = nlohmann::ordered_json::parse(json_slice);
+            normalized_args = parsed.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
+            valid = true;
+        } catch (...) {
+            valid = false;
+        }
+
+        if (valid && !fn_name.empty()) {
+            out_tool_calls.push_back({
+                {"id", id_prefix + std::to_string(++call_idx)},
+                {"type", "function"},
+                {"function", {
+                    {"name", fn_name},
+                    {"arguments", normalized_args}
+                }}
+            });
+            pos = json_end;
+        } else {
+            out_clean_content.append(body, tc_pos, body.size() - tc_pos);
+            break;
+        }
+    }
+
+    out_clean_content = strip_ws(out_clean_content);
+}
+
+} // namespace nemochonk
+} // namespace hf

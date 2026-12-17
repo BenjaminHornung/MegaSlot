@@ -1,0 +1,312 @@
+#pragma once
+
+#include "nemochonk_config.hpp"
+#include "nemochonk_quant.cuh"
+#include "safetensors_loader.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <mutex>
+#include <shared_mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace hf {
+namespace nemochonk {
+
+struct MoeCacheStats {
+    uint64_t hits_vram     = 0;
+    uint64_t hits_ram      = 0;
+    uint64_t hits_nvme     = 0;
+    uint64_t dma_bytes     = 0;
+    size_t vram_bytes      = 0;
+    size_t ram_bytes       = 0;
+    size_t nvme_bytes      = 0;
+    int total_experts      = 0;
+    int vram_slots         = 0;
+    int ram_experts        = 0;
+};
+
+// Three-Tier Native MXFP4 MoE Expert Pool for NemoChonk (Mistral-5):
+//   - Native QAT MXFP4 (U8 E2M1 packed nibbles + U8 UE8M0 per-32 block scales, ZERO double quantization).
+//   - Tier 0 (VRAM):     Dynamic per-layer frequency-filtered LRU+LFU hot-expert cache in GPU VRAM.
+//   - Tier 1 (Host RAM): Zero-copy mmap + MADV_WILLNEED over SafetensorsLoader shards + optional
+//                        pinned host pool / ROCm read-only registration up to moe_ram_gib.
+//   - Tier 2 (NVMe mmap):Direct fallback into mmap'd SafetensorsLoader shards.
+//   - 12-thread (configurable cpu_threads) AVX-512 worker pool for concurrent M=1 Tier-1 RAM misses
+//     overlapped with GPU Mixer + SharedExpert + VRAM-hit execution.
+class NemoChonkMoePool {
+public:
+    NemoChonkMoePool() = default;
+    ~NemoChonkMoePool();
+
+    NemoChonkMoePool(const NemoChonkMoePool&) = delete;
+    NemoChonkMoePool& operator=(const NemoChonkMoePool&) = delete;
+
+    // Initialize 3-tier MXFP4 pool from opened SafetensorsLoader.
+    // vram_base / vram_bytes: GPU memory slice dedicated to Tier-0 dynamic expert cache.
+    // ram_budget_bytes: host RAM budget for Tier-1 prefetch/pinning (0 = auto-detect safe limit).
+    // cpu_threads: worker count for AVX-512 CPU miss pool (0 = default 12, capped at hw concurrency).
+    // include_mtp: if true and mtp_layers.0.experts.* exist, registers MTP as layer cfg.num_moe_layers.
+    void init(
+        const SafetensorsLoader& st,
+        const NemoChonkConfig& cfg,
+        void* vram_base,
+        size_t vram_bytes,
+        size_t ram_budget_bytes,
+        int cpu_threads = 0,
+        bool include_mtp = false,
+        int max_m_route = 4096);
+
+    void release();
+
+    // M=1 Graph-Capturable 4-Phase Split API:
+    //   1. resolve_m1_slots_gpu()  — GPU partitions top-K into VRAM hits vs misses into d_m1_desc_[0] & d_route_res_
+    //   2. begin_route_m1_async()  — async D2H of d_route_res_ (+ latent input if CPU miss active) on copy_stream_
+    //   3. launch_m1_hits_gpu()    — GPU runs ALL VRAM-hit experts immediately (0 CPU wait, graph-capturable)
+    //   4. finish_m1_layer()       — CPU updates LRU+LFU, runs Tier-1 misses on AVX-512 pool or promotes via DMA
+    void resolve_m1_slots_gpu(
+        int layer_idx,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        cudaStream_t compute_stream);
+
+    void begin_route_m1_async(
+        int layer_idx,
+        const float* d_x_f32,
+        cudaStream_t compute_stream);
+
+    void launch_m1_hits_gpu(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        cudaStream_t compute_stream);
+
+    void finish_m1_layer(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        cudaStream_t compute_stream);
+
+    // Split API + convenience wrapper for M > 1 (prefill & M=2..7 speculative verification):
+    void begin_route_async(
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        int M,
+        cudaStream_t compute_stream);
+
+    void finish_layer(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        int M,
+        bool add_to_y,
+        __nv_bfloat16* d_scratch_bf16,
+        float* d_scratch_f32,
+        cublasHandle_t cublas,
+        cudaStream_t compute_stream,
+        bool is_spec_verify = false);
+
+    void forward_layer(
+        int layer_idx,
+        const float* d_x_f32,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        float* d_y_out_f32,
+        int M,
+        bool add_to_y,
+        __nv_bfloat16* d_scratch_bf16,
+        float* d_scratch_f32,
+        cublasHandle_t cublas,
+        cudaStream_t compute_stream,
+        bool is_spec_verify = false);
+
+    // Opt-in VRAM-aware sparse tail skipping (default 0.0f = 100% lossless):
+    void set_tail_skip_thresh(float thresh) { tail_skip_thresh_ = thresh; }
+    float tail_skip_thresh() const { return tail_skip_thresh_; }
+
+    int num_layers() const { return static_cast<int>(layers_.size()); }
+    MoeCacheStats stats() const { return stats_; }
+    void reset_counters() {
+        stats_.hits_vram = 0;
+        stats_.hits_ram = 0;
+        stats_.hits_nvme = 0;
+        stats_.dma_bytes = 0;
+    }
+
+private:
+    struct LayerDesc {
+        size_t w1_q_bytes = 0;
+        size_t w1_s_bytes = 0;
+        size_t w2_q_bytes = 0;
+        size_t w2_s_bytes = 0;
+        size_t off_w1_q   = 0;
+        size_t off_w1_s   = 0;
+        size_t off_w2_q   = 0;
+        size_t off_w2_s   = 0;
+        size_t packed_bytes = 0;
+
+        // Per-expert Tier 2 / Tier 1 pointers into mmap'd SafetensorsLoader shards
+        std::vector<const uint8_t*> mmap_w1_q; // [E]
+        std::vector<const uint8_t*> mmap_w1_s; // [E]
+        std::vector<const uint8_t*> mmap_w2_q; // [E]
+        std::vector<const uint8_t*> mmap_w2_s; // [E]
+
+        // Optional Tier 1 pinned host copy (when host pool is enabled and fits budget)
+        std::vector<uint8_t*> host_packed;     // [E] or empty
+
+        // Tier 1 residency + promotion frequency tracking
+        std::vector<uint8_t> expert_in_ram;    // [E] -> 1 once touched/prefetched
+        std::vector<uint16_t> ram_miss_hits;   // [E] -> frequency filter before Tier-0 promotion
+        bool is_pinned = false;                // true if shard ranges are registered for fast DMA
+
+        // Tier 0 (VRAM frequency-protected LRU+LFU cache for this layer)
+        uint8_t* vram_base = nullptr;
+        int num_vram_slots = 0;
+        std::vector<int32_t> expert_to_slot;   // [E] -> slot or -1
+        std::vector<int32_t> slot_to_expert;   // [num_vram_slots] -> expert_id or -1
+        std::vector<uint64_t> slot_last_use;   // [num_vram_slots]
+        std::vector<uint32_t> slot_freq;       // [num_vram_slots] LFU-protected hit count
+        uint64_t evict_count = 0;
+    };
+
+    struct SlotUpdate {
+        int32_t old_e;
+        int32_t new_e;
+        int32_t slot;
+    };
+
+    struct MoeM1RouteRes {
+        int32_t hit_k;
+        int32_t miss_k;
+        int32_t hit_slots[16];
+        int32_t hit_ids[16];
+        int32_t miss_ids[16];
+        float   miss_w[16];
+    };
+
+    struct ExpPtrs {
+        const uint8_t* w1_q = nullptr;
+        const uint8_t* w1_s = nullptr;
+        const uint8_t* w2_q = nullptr;
+        const uint8_t* w2_s = nullptr;
+    };
+
+    void promote_wave_async(
+        LayerDesc& ld, const int* miss_ids, const int* miss_cnts, int count,
+        const uint8_t* active_mask, int bounce_base, int* out_slots,
+        uint64_t* in_flight_since_clock = nullptr,
+        cudaStream_t compute_stream = nullptr,
+        SlotUpdate* out_updates = nullptr);
+
+    bool stage_wave_async(
+        LayerDesc& ld, const int* miss_ids, int count,
+        int bounce_base, uint8_t* stage_vram_base, ExpPtrs* out_ptrs);
+
+    NemoChonkConfig cfg_{};
+    std::vector<LayerDesc> layers_;
+    MoeCacheStats stats_{};
+    uint64_t step_clock_ = 0;
+    uint64_t desc_batch_idx_ = 0;
+    float tail_skip_thresh_ = 0.0f;
+    int max_m_route_ = 4096;
+    int max_batch_pairs_ = 2048;
+
+    // GPU-side slot lookup table [num_layers, E]
+    int32_t* d_expert_to_slot_ = nullptr;
+    SlotUpdate* h_slot_upd_    = nullptr;
+    SlotUpdate* d_slot_upd_    = nullptr;
+    int32_t* h_slot_sync_      = nullptr;
+    MoeM1RouteRes* h_route_res_ = nullptr;
+    MoeM1RouteRes* d_route_res_ = nullptr;
+    int32_t* d_gpu_miss_k_     = nullptr;
+
+    // Tier-1 background MADV_WILLNEED prefetcher & optional pinned host pool
+    size_t ram_budget_bytes_ = 0;
+    std::vector<std::pair<void*, size_t>> registered_mmap_;
+    std::mutex reg_mtx_;
+    std::shared_mutex reg_rw_mtx_;
+    std::atomic<bool> stop_prefetch_{false};
+    std::atomic<bool> inference_active_{false};
+    std::atomic<size_t> ram_prefetched_bytes_{0};
+    std::thread prefetch_thread_;
+    std::vector<uint8_t*> pinned_host_slabs_;
+
+    // Async DMA infrastructure + ping-pong pinned host bounce ring (2 x 32 = 64)
+    static constexpr int WAVE_SLOTS   = 32;
+    static constexpr int BOUNCE_SLOTS = 64;
+    static constexpr int DESC_RING    = 16;
+    size_t max_packed_bytes_ = 0;
+    uint8_t* h_bounce_     = nullptr;
+    uint8_t* d_stage_vram_ = nullptr;
+    cudaStream_t copy_stream_      = nullptr;
+    cudaEvent_t ev_route_done_     = nullptr;
+    cudaEvent_t ev_dma_done_       = nullptr;
+    cudaEvent_t ev_compute_busy_   = nullptr;
+    cudaEvent_t ev_bounce_done_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_stage_free_[2]  = {nullptr, nullptr};
+    cudaEvent_t ev_desc_h2d_[DESC_RING] = {};
+
+    // Pinned host + device transfer buffers for M=1 and batched M>1 MoE
+    int32_t* h_topk_ids_         = nullptr;
+    float*   h_topk_w_           = nullptr;
+    Mxfp4MoeM1Desc* h_m1_desc_   = nullptr; // [2] hit + miss halves
+    Mxfp4MoeM1Desc* d_m1_desc_   = nullptr; // [2]
+    int8_t*  d_x_q_m1_           = nullptr; // [L]
+    float*   d_x_s_m1_           = nullptr; // [L / 32]
+    float*   d_inter_m1_         = nullptr; // [K, FF]
+    int8_t*  d_inter_q_m1_       = nullptr; // [K, FF]
+    float*   d_inter_s_m1_       = nullptr; // [K, FF / 32]
+
+    int8_t*  d_x_q_batch_        = nullptr; // [max_m_route_, L]
+    float*   d_x_s_batch_        = nullptr; // [max_m_route_, L / 32]
+    float*   d_inter_batch_      = nullptr; // [max_batch_pairs_, FF]
+    int8_t*  d_inter_q_batch_    = nullptr; // [max_batch_pairs_, FF]
+    float*   d_inter_s_batch_    = nullptr; // [max_batch_pairs_, FF / 32]
+
+    size_t   desc_slab_bytes_    = 0;
+    uint8_t* h_desc_slab_[DESC_RING] = {};
+    uint8_t* d_desc_slab_[DESC_RING] = {};
+
+    // 12-thread (configurable) persistent AVX-512 worker pool for Tier-1 RAM misses
+    static constexpr int DEFAULT_CPU_MOE_WORKERS = 12;
+    int    cpu_threads_      = DEFAULT_CPU_MOE_WORKERS;
+    bool   cpu_miss_enabled_ = false;
+    float* h_x_m1_           = nullptr; // [L] pinned host copy of M=1 latent input
+    float* h_y_cpu_m1_       = nullptr; // [L] pinned host output from CPU misses
+    float* d_y_cpu_m1_       = nullptr; // [L] device buffer added into d_y_out_f32
+    std::vector<float> h_inter_cpu_;    // [16 * FF]
+
+    struct CpuMoeJob {
+        int phase = 0; // 1 = W1 + ClampedReLU2, 2 = W2 + weighted accum
+        const uint8_t* w1_q_ptrs[16] = {};
+        const uint8_t* w1_s_ptrs[16] = {};
+        const uint8_t* w2_q_ptrs[16] = {};
+        const uint8_t* w2_s_ptrs[16] = {};
+        float weights[16]            = {};
+        int num_experts = 0;
+        int L = 0;
+        int FF = 0;
+        float clamp_scale = 16.0f;
+    };
+    CpuMoeJob cpu_job_;
+    std::vector<std::thread> cpu_workers_;
+    std::mutex cpu_mtx_;
+    std::condition_variable cpu_cv_;
+    std::atomic<uint64_t> cpu_gen_{0};
+    std::atomic<int>      cpu_done_{0};
+    std::atomic<bool>     cpu_stop_{false};
+
+    void start_cpu_pool();
+    void stop_cpu_pool();
+    void run_cpu_m1_misses(const LayerDesc& ld, const int* miss_ids, const float* miss_w, int count);
+};
+
+} // namespace nemochonk
+} // namespace hf

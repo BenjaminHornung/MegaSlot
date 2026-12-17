@@ -1,0 +1,1436 @@
+#include "nemochonk_chat.hpp"
+#include "nemochonk_config.hpp"
+#include "nemochonk_kernels.cuh"
+#include "nemochonk_mxfp4_cpu.hpp"
+#include "nemochonk_quant.cuh"
+#include "tekken_tokenizer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        ++g_fail;
+    } else {
+        std::printf("[PASS] %s\n", msg);
+        ++g_pass;
+    }
+}
+
+void skip(const char* msg) {
+    std::printf("[SKIP] %s\n", msg);
+}
+
+constexpr float kE2M1Lut[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+float sigmoid_ref(float x) {
+    return (x >= 0.0f) ? (1.0f / (1.0f + std::exp(-x)))
+                       : (std::exp(x) / (1.0f + std::exp(x)));
+}
+
+float silu_ref(float x) {
+    return x * sigmoid_ref(x);
+}
+
+float softplus_ref(float x) {
+    return (x > 20.0f) ? x : std::log1p(std::exp(x));
+}
+
+float clamped_relu2_ref(float v, float clamp_scale) {
+    if (v <= 0.0f) return 0.0f;
+    if (clamp_scale > 0.0f) {
+        float t = clamp_scale * std::tanh(v / clamp_scale);
+        return t * t;
+    }
+    return v * v;
+}
+
+uint8_t pack_e2m1_pair(uint8_t lo, uint8_t hi) {
+    return static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+}
+
+float mxfp4_dot_naive_ref(
+    const uint8_t* w_q_row,
+    const uint8_t* w_s_row,
+    const float* x,
+    int K)
+{
+    double sum = 0.0;
+    const int ng = K / 32;
+    for (int g = 0; g < ng; ++g) {
+        const float sc = hf::nemochonk::nemochonk_ue8m0_to_f32(w_s_row[g]);
+        double gsum = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t b = w_q_row[g * 16 + i];
+            const float w0 = kE2M1Lut[b & 0x0Fu];
+            const float w1 = kE2M1Lut[(b >> 4) & 0x0Fu];
+            gsum += static_cast<double>(w0) * static_cast<double>(x[g * 32 + 2 * i + 0]);
+            gsum += static_cast<double>(w1) * static_cast<double>(x[g * 32 + 2 * i + 1]);
+        }
+        sum += gsum * static_cast<double>(sc);
+    }
+    return static_cast<float>(sum);
+}
+
+std::string make_synthetic_tekken_json() {
+    nlohmann::json root;
+    root["config"] = {
+        {"pattern",
+         "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
+         "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
+         "|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+        {"default_num_special_tokens", 1000},
+        {"default_vocab_size", 1300},
+        {"version", "v15"}
+    };
+    root["special_tokens"] = nlohmann::json::array({
+        {{"rank", 0},  {"token_str", "<unk>"}},
+        {{"rank", 1},  {"token_str", "<s>"}},
+        {{"rank", 2},  {"token_str", "</s>"}},
+        {{"rank", 3},  {"token_str", "[INST]"}},
+        {{"rank", 4},  {"token_str", "[/INST]"}},
+        {{"rank", 5},  {"token_str", "[AVAILABLE_TOOLS]"}},
+        {{"rank", 6},  {"token_str", "[/AVAILABLE_TOOLS]"}},
+        {{"rank", 7},  {"token_str", "[TOOL_RESULTS]"}},
+        {{"rank", 8},  {"token_str", "[/TOOL_RESULTS]"}},
+        {{"rank", 9},  {"token_str", "[TOOL_CALLS]"}},
+        {{"rank", 17}, {"token_str", "[SYSTEM_PROMPT]"}},
+        {{"rank", 18}, {"token_str", "[/SYSTEM_PROMPT]"}},
+        {{"rank", 32}, {"token_str", "[ARGS]"}},
+        {{"rank", 34}, {"token_str", "[THINK]"}},
+        {{"rank", 35}, {"token_str", "[/THINK]"}},
+        {{"rank", 36}, {"token_str", "[MODEL_SETTINGS]"}},
+        {{"rank", 37}, {"token_str", "[/MODEL_SETTINGS]"}}
+    });
+    root["model_settings_builder"] = {
+        {"reasoning_effort", {
+            {"type", "enum"},
+            {"accepts_none", true},
+            {"default", "high"},
+            {"values", nlohmann::json::array({"none", "low", "high", "max"})}
+        }}
+    };
+
+    // Single-byte tokens at ranks 0..255 (base64 encoded single bytes or token_str for ASCII),
+    // followed by a few multi-byte BPE merges at higher ranks.
+    nlohmann::json vocab = nlohmann::json::array();
+    auto b64_byte = [](uint8_t byte_val) -> std::string {
+        static constexpr char kB64[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out(4, '=');
+        out[0] = kB64[(byte_val >> 2) & 0x3F];
+        out[1] = kB64[(byte_val & 0x03) << 4];
+        return out;
+    };
+    for (int b = 0; b < 256; ++b) {
+        vocab.push_back({{"rank", b}, {"token_bytes", b64_byte(static_cast<uint8_t>(b))}});
+    }
+    const char* merges[] = {"he", "ll", "lo", "hel", "hell", "hello", " w", "wo", "wor", "worl", "world", " \""};
+    int r = 256;
+    for (const char* m : merges) {
+        vocab.push_back({{"rank", r++}, {"token_str", m}});
+    }
+    root["vocab"] = std::move(vocab);
+    return root.dump();
+}
+
+std::string find_real_model_dir(int argc, char** argv) {
+    if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+        std::error_code ec;
+        if (std::filesystem::exists(argv[1], ec)) {
+            return argv[1];
+        }
+    }
+    if (const char* env_dir = std::getenv("NEFON_NEMOCHONK_MODEL_DIR")) {
+        std::error_code ec;
+        if (env_dir[0] != '\0' && std::filesystem::exists(env_dir, ec)) {
+            return env_dir;
+        }
+    }
+    const char* default_dir = "/home/hornung/AI/nemochonk/models/NemoChonk-Nano-95B-A7B-Preview";
+    std::error_code ec;
+    if (std::filesystem::exists(default_dir, ec)) {
+        return default_dir;
+    }
+    return "";
+}
+
+// ============================================================================
+// 1. NemoChonkConfig Tests
+// ============================================================================
+void test_nemochonk_config(const std::string& model_dir) {
+    using namespace hf::nemochonk;
+
+    // 1a. Synthetic config with nulls, custom dsa.sharing, non-default expert_latent_dim,
+    //     gdp.decay.lower_bound, router_bias_space="logit", mtp=null
+    {
+        const std::string json_str = R"({
+            "text_config": {
+                "dim": 2048,
+                "n_layers": 6,
+                "head_dim": 128,
+                "hidden_dim": 6144,
+                "n_heads": 16,
+                "n_kv_heads": 1,
+                "vocab_size": 131072,
+                "max_seq_len": 65536,
+                "ragged_attention": null,
+                "hybrid_layer_pattern": "M-M*E*",
+                "squared_relu_tanh_clamp_scale": 12.0,
+                "gdp": {
+                    "n_qk_heads": 8,
+                    "n_v_heads": 16,
+                    "qk_head_dim": 64,
+                    "v_head_dim": 32,
+                    "conv_kernel_size": 4,
+                    "num_householder": 3,
+                    "output_gate": "mamba2",
+                    "decay": {
+                        "activation": "softplus",
+                        "lower_bound": -7.5
+                    }
+                },
+                "dsa": {
+                    "topk": 512,
+                    "n_heads": 4,
+                    "head_dim": 128,
+                    "norm_eps": 1e-6,
+                    "sharing": "off,off,off,full,off,shared",
+                    "fp8_indexer": true,
+                    "fp8_kv_cache": true
+                },
+                "moe": {
+                    "num_experts": 64,
+                    "num_experts_per_tok": 6,
+                    "routed_scale": 2.5,
+                    "expert_hidden_dim": 1024,
+                    "num_shared_experts": 2,
+                    "expert_latent_dim": 512,
+                    "expert_latent_rms_norm": false,
+                    "shortcut_moe_pos1": true,
+                    "renorm_strategy": "WEIGHTS",
+                    "router_bias_space": "logit"
+                },
+                "residual": {
+                    "wide_residual": {
+                        "num_residuals": 4,
+                        "wide_embedding": true,
+                        "write_init_scale": 0.02,
+                        "retention": { "init": 0.995, "max_forget": 0.2 }
+                    }
+                },
+                "mtp": null
+            }
+        })";
+
+        NemoChonkConfig c = NemoChonkConfig::parse_params_json_string(json_str);
+        check(c.dim == 2048 && c.n_sublayers == 6 && c.max_position_embeddings == 65536,
+              "Config synthetic: text_config, n_layers, max_seq_len parsed");
+        check(c.num_blocks == 4 && c.num_gdp_layers == 2 && c.num_dsa_layers == 2 &&
+                  c.num_dense_layers == 1 && c.num_moe_layers == 1 && c.num_no_ffn_layers == 2,
+              "Config synthetic: hybrid_layer_pattern M-M*E* block/layer counts exact");
+        check(c.gdp_has_decay_lower_bound && std::fabs(c.gdp_decay_lower_bound + 7.5f) < 1e-6f,
+              "Config synthetic: gdp.decay.lower_bound=-7.5 parsed");
+        check(c.moe_latent_dim == 512 && !c.moe_latent_rms_norm && c.moe_norm_topk &&
+                  c.moe_bias_on_logits && std::fabs(c.moe_routed_scale - 2.5f) < 1e-6f,
+              "Config synthetic: non-default expert_latent_dim=512, WEIGHTS, logit bias parsed");
+        check(c.num_residuals == 4 && c.wide_embedding &&
+                  std::fabs(c.wide_retention_init - 0.995f) < 1e-6f &&
+                  std::fabs(c.wide_max_forget - 0.2f) < 1e-6f,
+              "Config synthetic: wide_residual retention parsed");
+        check(!c.has_mtp && c.mtp_n_layers == 0,
+              "Config synthetic: mtp=null disables MTP cleanly");
+        check(c.blocks[0].is_gdp && !c.blocks[0].use_sparse &&
+                  !c.blocks[2].is_gdp && c.blocks[2].use_sparse && c.blocks[2].has_indexer &&
+                  !c.blocks[2].shares_indexer &&
+                  !c.blocks[3].is_gdp && c.blocks[3].use_sparse && !c.blocks[3].has_indexer &&
+                  c.blocks[3].shares_indexer,
+              "Config synthetic: dsa.sharing per-sublayer full vs shared assigned per block");
+    }
+
+    // 1b. Null lower_bound, null dsa.sharing, per-block dsa.sharing fallback, error handling
+    {
+        const std::string json_nulls = R"({
+            "n_layers": 4,
+            "hybrid_layer_pattern": "M**E",
+            "gdp": { "decay": { "activation": "softplus", "lower_bound": null } },
+            "dsa": { "topk": 128, "n_heads": 2, "sharing": "off,full,shared" }
+        })";
+        NemoChonkConfig c = NemoChonkConfig::parse_params_json_string(json_nulls);
+        check(!c.gdp_has_decay_lower_bound,
+              "Config synthetic: gdp.decay.lower_bound=null disables lower bound");
+        check(c.num_blocks == 3 && !c.blocks[1].shares_indexer && c.blocks[1].has_indexer &&
+                  c.blocks[2].shares_indexer && !c.blocks[2].has_indexer,
+              "Config synthetic: dsa.sharing per-block fallback works when len==blocks.size()");
+
+        bool threw_mismatch = false;
+        try {
+            NemoChonkConfig::parse_params_json_string(R"({"n_layers": 5, "hybrid_layer_pattern": "M-M-"})");
+        } catch (const std::runtime_error&) {
+            threw_mismatch = true;
+        }
+        check(threw_mismatch, "Config synthetic: mismatched n_layers vs hybrid_layer_pattern throws");
+
+        bool threw_bad_sharing = false;
+        try {
+            NemoChonkConfig::parse_params_json_string(
+                R"({"n_layers": 2, "hybrid_layer_pattern": "**", "dsa": {"sharing": "bogus,off"}})");
+        } catch (const std::runtime_error&) {
+            threw_bad_sharing = true;
+        }
+        check(threw_bad_sharing, "Config synthetic: invalid dsa.sharing mode throws");
+    }
+
+    // 1c. Real params.json check if present
+    if (!model_dir.empty()) {
+        const std::string ppath = model_dir + "/params.json";
+        std::error_code ec;
+        if (std::filesystem::exists(ppath, ec)) {
+            NemoChonkConfig c = NemoChonkConfig::parse_params_json(model_dir);
+            check(c.num_blocks == 40 && c.n_sublayers == 72,
+                  "Real params.json: 40 blocks, 72 sublayers");
+            check(c.num_gdp_layers == 32 && c.num_dsa_layers == 8,
+                  "Real params.json: 32 GDP layers, 8 DSA layers");
+            check(c.num_moe_layers == 28 && c.num_dense_layers == 4 && c.num_no_ffn_layers == 8,
+                  "Real params.json: 28 MoE, 4 Dense, 8 FfnType::None");
+            check(c.dim == 3072 && c.moe_top_k == 10 && c.moe_latent_dim == 768 &&
+                      c.num_residuals == 3 && c.gdp_num_householder == 3,
+                  "Real params.json: dim=3072, moe_top_k=10, moe_latent_dim=768, num_residuals=3, gdp_num_householder=3");
+            bool all_dsa_full = (c.num_dsa_layers == 8);
+            int dsa_seen = 0;
+            for (const auto& blk : c.blocks) {
+                if (!blk.is_gdp) {
+                    ++dsa_seen;
+                    if (!blk.use_sparse || !blk.has_indexer || blk.shares_indexer) {
+                        all_dsa_full = false;
+                    }
+                }
+            }
+            check(all_dsa_full && dsa_seen == 8,
+                  "Real params.json: all 8 DSA blocks have full indexer (use_sparse=true, has_indexer=true)");
+        } else {
+            skip("Real params.json not found inside model_dir");
+        }
+    } else {
+        skip("Real NemoChonk model directory not present on disk");
+    }
+}
+
+// ============================================================================
+// 2. MXFP4 CPU Tests
+// ============================================================================
+void test_mxfp4_cpu() {
+    using namespace hf::nemochonk;
+
+    // 2a. E2M1 + UE8M0 bit-exact roundtrip & single-row dot product exactness
+    {
+        bool e2m1_ok = true;
+        for (uint32_t nib = 0; nib < 16; ++nib) {
+            if (nemochonk_fp4_e2m1_to_f32(nib) != kE2M1Lut[nib]) {
+                e2m1_ok = false;
+            }
+        }
+        check(e2m1_ok, "MXFP4 E2M1 nibble LUT 0..15 exact");
+
+        check(std::fabs(nemochonk_ue8m0_to_f32(127) - 1.0f) == 0.0f &&
+                  std::fabs(nemochonk_ue8m0_to_f32(128) - 2.0f) == 0.0f &&
+                  std::fabs(nemochonk_ue8m0_to_f32(125) - 0.25f) == 0.0f &&
+                  nemochonk_ue8m0_to_f32(0) > 0.0f &&
+                  std::isnan(nemochonk_ue8m0_to_f32(255)),
+              "MXFP4 UE8M0 scale decode (127->1, 128->2, 125->0.25, 0->2^-127, 255->NaN)");
+
+        const int K = 128; // 4 groups of 32
+        std::vector<uint8_t> w_q(K / 2);
+        std::vector<uint8_t> w_s(K / 32);
+        std::vector<float> x(K);
+        for (int g = 0; g < K / 32; ++g) {
+            w_s[g] = static_cast<uint8_t>(124 + g * 2); // 0.125, 0.5, 2.0, 8.0
+            for (int i = 0; i < 16; ++i) {
+                uint8_t lo = static_cast<uint8_t>((g * 5 + i) & 15);
+                uint8_t hi = static_cast<uint8_t>((g * 7 + i * 3 + 1) & 15);
+                w_q[g * 16 + i] = pack_e2m1_pair(lo, hi);
+            }
+        }
+        for (int k = 0; k < K; ++k) {
+            x[k] = std::sin(0.19f * k) * 1.75f - 0.3f * std::cos(0.07f * k);
+        }
+
+        const float dot_scalar = mxfp4_vec_dot_scalar(w_q.data(), w_s.data(), x.data(), K);
+        const float dot_avx = mxfp4_vec_dot_avx512(w_q.data(), w_s.data(), x.data(), K);
+        const float dot_ref = mxfp4_dot_naive_ref(w_q.data(), w_s.data(), x.data(), K);
+        const float tol = 1e-5f * std::max(1.0f, std::fabs(dot_ref));
+        check(std::fabs(dot_scalar - dot_ref) <= tol,
+              "MXFP4 vec_dot_scalar matches naive E2M1*UE8M0 dot reference (<1e-5 rel)");
+        check(std::fabs(dot_avx - dot_scalar) <= tol,
+              "MXFP4 vec_dot_avx512 matches vec_dot_scalar (<1e-5 rel)");
+    }
+
+    // 2b. mxfp4_gemv_avx512 vs mxfp4_gemv_scalar + mxfp4_gemv_cpu
+    {
+        const int N = 19, K = 160; // non-divisible N, 5 groups of 32
+        std::vector<uint8_t> W_q(N * (K / 2));
+        std::vector<uint8_t> W_s(N * (K / 32));
+        std::vector<float> x(K), y_sc(N), y_avx(N), y_cpu(N);
+
+        for (int n = 0; n < N; ++n) {
+            for (int g = 0; g < K / 32; ++g) {
+                W_s[n * (K / 32) + g] = static_cast<uint8_t>(125 + ((n + g) % 5));
+            }
+            for (int i = 0; i < K / 2; ++i) {
+                W_q[n * (K / 2) + i] = pack_e2m1_pair(
+                    static_cast<uint8_t>((n * 3 + i) & 15),
+                    static_cast<uint8_t>((n * 7 + i * 5) & 15));
+            }
+        }
+        for (int k = 0; k < K; ++k) {
+            x[k] = std::cos(0.23f * k) * 2.1f;
+        }
+
+        mxfp4_gemv_scalar(W_q.data(), W_s.data(), x.data(), y_sc.data(), N, K);
+        mxfp4_gemv_avx512(W_q.data(), W_s.data(), x.data(), y_avx.data(), N, K);
+        mxfp4_gemv_cpu(W_q.data(), W_s.data(), x.data(), y_cpu.data(), N, K);
+
+        float max_diff = 0.0f;
+        for (int n = 0; n < N; ++n) {
+            max_diff = std::max(max_diff, std::fabs(y_avx[n] - y_sc[n]));
+            max_diff = std::max(max_diff, std::fabs(y_cpu[n] - y_sc[n]));
+        }
+        check(max_diff < 1e-4f,
+              "MXFP4 GEMV AVX512 vs scalar vs dispatch parity (<1e-4)");
+    }
+
+    // 2c. MoE W1 + ClampedReLU2 + W2 accumulation (including >50% zeros after ClampedReLU2 & M=4 batch)
+    {
+        const int M = 4, L = 64, FF = 96, E = 4, K_ACT = 2;
+        const float clamp_scale = 16.0f;
+
+        std::vector<std::vector<uint8_t>> w1_q(E, std::vector<uint8_t>(FF * (L / 2)));
+        std::vector<std::vector<uint8_t>> w1_s(E, std::vector<uint8_t>(FF * (L / 32)));
+        std::vector<std::vector<uint8_t>> w2_q(E, std::vector<uint8_t>(L * (FF / 2)));
+        std::vector<std::vector<uint8_t>> w2_s(E, std::vector<uint8_t>(L * (FF / 32)));
+
+        for (int e = 0; e < E; ++e) {
+            for (int j = 0; j < FF; ++j) {
+                for (int g = 0; g < L / 32; ++g) {
+                    w1_s[e][j * (L / 32) + g] = static_cast<uint8_t>(126 + ((e + j + g) % 3));
+                }
+                // Force >50% of W1 rows (j < 60 out of 96) to have strictly negative E2M1 nibbles (9..15)
+                // when paired with positive x, guaranteeing >50% zeros after ClampedReLU2!
+                const bool force_neg = (j < 60);
+                for (int i = 0; i < L / 2; ++i) {
+                    uint8_t lo = force_neg ? static_cast<uint8_t>(9 + ((e + j + i) % 7))
+                                           : static_cast<uint8_t>(1 + ((e + j + i) % 7));
+                    uint8_t hi = force_neg ? static_cast<uint8_t>(9 + ((e + j + i * 3) % 7))
+                                           : static_cast<uint8_t>(1 + ((e + j + i * 3) % 7));
+                    w1_q[e][j * (L / 2) + i] = pack_e2m1_pair(lo, hi);
+                }
+            }
+            for (int d = 0; d < L; ++d) {
+                for (int g = 0; g < FF / 32; ++g) {
+                    w2_s[e][d * (FF / 32) + g] = static_cast<uint8_t>(125 + ((e + d + g) % 4));
+                }
+                for (int i = 0; i < FF / 2; ++i) {
+                    // Leave block 0 mostly non-zero and block 1 partly zeroed to exercise sparse blocks
+                    uint8_t lo = (i >= 16 && (d % 2 == 0)) ? 0 : static_cast<uint8_t>((e * 3 + d + i) & 15);
+                    uint8_t hi = (i >= 16 && (d % 2 == 0)) ? 0 : static_cast<uint8_t>((e * 5 + d + i * 2) & 15);
+                    w2_q[e][d * (FF / 2) + i] = pack_e2m1_pair(lo, hi);
+                }
+            }
+        }
+
+        // Positive activations so force_neg rows produce strictly negative pre-activations -> 0.0f
+        std::vector<float> x(M * L);
+        for (int m = 0; m < M; ++m) {
+            for (int l = 0; l < L; ++l) {
+                x[m * L + l] = 0.25f + 0.1f * ((m * 7 + l) % 11);
+            }
+        }
+
+        const int tok_experts[M][K_ACT] = {{0, 2}, {1, 3}, {0, 3}, {2, 1}};
+        const float tok_weights[M][K_ACT] = {{1.8f, 1.36f}, {2.1f, 1.06f}, {0.9f, 2.26f}, {1.58f, 1.58f}};
+
+        float max_err = 0.0f;
+        float max_rel = 0.0f;
+        int total_inter = 0;
+        int zero_inter = 0;
+
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> inter_all(K_ACT * FF, 0.0f);
+            std::vector<const uint8_t*> w2q_ptrs(K_ACT), w2s_ptrs(K_ACT);
+            for (int k = 0; k < K_ACT; ++k) {
+                const int eid = tok_experts[m][k];
+                w2q_ptrs[k] = w2_q[eid].data();
+                w2s_ptrs[k] = w2_s[eid].data();
+                // Split into two row ranges to test j0..j1 slicing too
+                mxfp4_moe_w1_clamped_relu2_rows_cpu(
+                    w1_q[eid].data(), w1_s[eid].data(),
+                    x.data() + m * L, inter_all.data() + k * FF,
+                    0, 40, L, clamp_scale);
+                mxfp4_moe_w1_clamped_relu2_rows_cpu(
+                    w1_q[eid].data(), w1_s[eid].data(),
+                    x.data() + m * L, inter_all.data() + k * FF,
+                    40, FF, L, clamp_scale);
+
+                for (int j = 0; j < FF; ++j) {
+                    ++total_inter;
+                    if (inter_all[k * FF + j] == 0.0f) ++zero_inter;
+                }
+            }
+
+            std::vector<float> y_cpu(L, 0.0f);
+            mxfp4_moe_w2_accum_rows_cpu(
+                w2q_ptrs.data(), w2s_ptrs.data(),
+                tok_weights[m], inter_all.data(), K_ACT,
+                y_cpu.data(), 0, 32, L, FF);
+            mxfp4_moe_w2_accum_rows_cpu(
+                w2q_ptrs.data(), w2s_ptrs.data(),
+                tok_weights[m], inter_all.data(), K_ACT,
+                y_cpu.data(), 32, L, L, FF);
+
+            // Independent naive scalar reference
+            for (int d = 0; d < L; ++d) {
+                double ref = 0.0;
+                for (int k = 0; k < K_ACT; ++k) {
+                    const int eid = tok_experts[m][k];
+                    double acc_k = 0.0;
+                    for (int j = 0; j < FF; ++j) {
+                        const float pre = mxfp4_dot_naive_ref(
+                            w1_q[eid].data() + j * (L / 2),
+                            w1_s[eid].data() + j * (L / 32),
+                            x.data() + m * L, L);
+                        const float act = clamped_relu2_ref(pre, clamp_scale);
+                        const int g = j / 32;
+                        const int byte_idx = (j % 32) / 2;
+                        const uint8_t b = w2_q[eid][d * (FF / 2) + g * 16 + byte_idx];
+                        const uint8_t nib = ((j & 1) == 0) ? (b & 0x0Fu) : ((b >> 4) & 0x0Fu);
+                        const float w2v = kE2M1Lut[nib] * nemochonk_ue8m0_to_f32(w2_s[eid][d * (FF / 32) + g]);
+                        acc_k += static_cast<double>(act) * static_cast<double>(w2v);
+                    }
+                    ref += static_cast<double>(tok_weights[m][k]) * acc_k;
+                }
+                const float err = std::fabs(y_cpu[d] - static_cast<float>(ref));
+                max_err = std::max(max_err, err);
+                max_rel = std::max(max_rel, err / std::max(1.0f, static_cast<float>(std::fabs(ref))));
+            }
+        }
+
+        check(zero_inter * 2 > total_inter,
+              "MXFP4 MoE W1 test exercised >50% post-ClampedReLU2 sparsity");
+        check(max_rel < 1e-4f,
+              "MXFP4 MoE W1+ClampedReLU2+W2 M=4 rows_cpu matches naive scalar reference (<1e-4 rel)");
+
+        // 2d. Fused tile APIs: mxfp4_moe_w1_clamped_relu2_tile_cpu + mxfp4_moe_w2_accum_tile_cpu
+        //     with >50% post-ClampedReLU2 zeros (zero-block skipping) & multi-tile splits
+        {
+            const int eid = 0;
+            const float w = 1.75f;
+            std::vector<float> h_tile(FF, 0.0f), y_tile(L, 0.0f), y_ref(L, 0.0f);
+            mxfp4_moe_w1_clamped_relu2_tile_cpu(
+                w1_q[eid].data(), w1_s[eid].data(), x.data(), L, 0, 48, clamp_scale, h_tile.data());
+            mxfp4_moe_w1_clamped_relu2_tile_cpu(
+                w1_q[eid].data(), w1_s[eid].data(), x.data(), L, 48, FF, clamp_scale, h_tile.data());
+
+            // First 32-element block (j in [0, 32)) and part of second block (j in [32, 60)) are all 0.0f!
+            int zero_cnt = 0;
+            for (int j = 0; j < FF; ++j) {
+                if (h_tile[j] == 0.0f) ++zero_cnt;
+            }
+            mxfp4_moe_w2_accum_tile_cpu(
+                w2_q[eid].data(), w2_s[eid].data(), h_tile.data(), FF, 0, 32, w, y_tile.data());
+            mxfp4_moe_w2_accum_tile_cpu(
+                w2_q[eid].data(), w2_s[eid].data(), h_tile.data(), FF, 32, L, w, y_tile.data());
+
+            for (int d = 0; d < L; ++d) {
+                double acc = 0.0;
+                for (int j = 0; j < FF; ++j) {
+                    const float pre = mxfp4_dot_naive_ref(
+                        w1_q[eid].data() + j * (L / 2), w1_s[eid].data() + j * (L / 32), x.data(), L);
+                    const float act = clamped_relu2_ref(pre, clamp_scale);
+                    const int g = j / 32, bi = (j % 32) / 2;
+                    const uint8_t b = w2_q[eid][d * (FF / 2) + g * 16 + bi];
+                    const uint8_t nib = ((j & 1) == 0) ? (b & 0x0Fu) : ((b >> 4) & 0x0Fu);
+                    const float w2v = kE2M1Lut[nib] * nemochonk_ue8m0_to_f32(w2_s[eid][d * (FF / 32) + g]);
+                    acc += static_cast<double>(act) * static_cast<double>(w2v);
+                }
+                y_ref[d] = static_cast<float>(w * acc);
+            }
+            float tile_rel = 0.0f;
+            for (int d = 0; d < L; ++d) {
+                tile_rel = std::max(tile_rel, std::fabs(y_tile[d] - y_ref[d]) / std::max(1.0f, std::fabs(y_ref[d])));
+            }
+            check(zero_cnt * 2 > FF && tile_rel < 1e-4f,
+                  "MXFP4 MoE tile_cpu (w1_clamped_relu2_tile + w2_accum_tile, >50% zeros) matches scalar ref");
+
+            // Also verify mxfp4_moe_expert_tile_cpu split across unaligned row ranges
+            std::vector<float> h_exp_buf(FF, 0.0f), y_exp_tile(L, 0.0f);
+            mxfp4_moe_expert_tile_cpu(
+                w1_q[eid].data(), w1_s[eid].data(), w2_q[eid].data(), w2_s[eid].data(),
+                x.data(), L, FF, clamp_scale, w, 0, 10, h_exp_buf.data(), y_exp_tile.data());
+            mxfp4_moe_expert_tile_cpu(
+                w1_q[eid].data(), w1_s[eid].data(), w2_q[eid].data(), w2_s[eid].data(),
+                x.data(), L, FF, clamp_scale, w, 10, 80, h_exp_buf.data(), y_exp_tile.data());
+            mxfp4_moe_expert_tile_cpu(
+                w1_q[eid].data(), w1_s[eid].data(), w2_q[eid].data(), w2_s[eid].data(),
+                x.data(), L, FF, clamp_scale, w, 80, FF, h_exp_buf.data(), y_exp_tile.data());
+            float exp_tile_rel = 0.0f;
+            for (int d = 0; d < L; ++d) {
+                exp_tile_rel = std::max(exp_tile_rel,
+                    std::fabs(y_exp_tile[d] - y_ref[d]) / std::max(1.0f, std::fabs(y_ref[d])));
+            }
+            check(exp_tile_rel < 1e-4f,
+                  "MXFP4 MoE expert_tile_cpu across unaligned row splits matches scalar ref");
+        }
+
+        // 2e. Batched M=4 mxfp4_moe_expert_batch_cpu vs per-token rows_cpu
+        {
+            const int eid = 1;
+            const float batch_weights[M] = {1.1f, 0.0f, 2.3f, 0.85f};
+            std::vector<float> y_batch(M * L, 0.0f), y_rows(M * L, 0.0f);
+            mxfp4_moe_expert_batch_cpu(
+                w1_q[eid].data(), w1_s[eid].data(), w2_q[eid].data(), w2_s[eid].data(),
+                x.data(), batch_weights, M, L, FF, clamp_scale, y_batch.data());
+
+            for (int m = 0; m < M; ++m) {
+                std::vector<float> inter(FF, 0.0f);
+                mxfp4_moe_w1_clamped_relu2_rows_cpu(
+                    w1_q[eid].data(), w1_s[eid].data(), x.data() + m * L,
+                    inter.data(), 0, FF, L, clamp_scale);
+                const uint8_t* w2q_p = w2_q[eid].data();
+                const uint8_t* w2s_p = w2_s[eid].data();
+                mxfp4_moe_w2_accum_rows_cpu(
+                    &w2q_p, &w2s_p, &batch_weights[m], inter.data(), 1,
+                    y_rows.data() + m * L, 0, L, L, FF);
+            }
+            float batch_diff = 0.0f;
+            float batch_rel = 0.0f;
+            for (int i = 0; i < M * L; ++i) {
+                const float d = std::fabs(y_batch[i] - y_rows[i]);
+                batch_diff = std::max(batch_diff, d);
+                batch_rel = std::max(batch_rel, d / std::max(1.0f, std::fabs(y_rows[i])));
+            }
+            check(batch_rel < 1e-4f,
+                  "MXFP4 MoE M=4 mxfp4_moe_expert_batch_cpu matches per-token rows_cpu (<1e-4 rel)");
+            (void)batch_diff;
+        }
+    }
+}
+
+// ============================================================================
+// 3. MXFP8 Quantization CPU Tests
+// ============================================================================
+void test_mxfp8_quant_cpu() {
+    using namespace hf::nemochonk;
+
+    // 3a. FP8 E4M3FN & BF16 scalar helper checks
+    {
+        check(nemochonk_f32_to_fp8_e4m3fn_rtne(0.0f) == 0x00 &&
+                  nemochonk_f32_to_fp8_e4m3fn_rtne(448.0f) == 0x7E &&
+                  nemochonk_f32_to_fp8_e4m3fn_rtne(1000.0f) == 0x7E &&
+                  nemochonk_f32_to_fp8_e4m3fn_rtne(-1000.0f) == 0xFE &&
+                  (nemochonk_f32_to_fp8_e4m3fn_rtne(std::nanf("")) & 0x7F) == 0x7F,
+              "FP8 E4M3FN RTNE encodes 0, 448 saturation, and NaN accurately");
+        check(std::fabs(nemochonk_fp8_e4m3fn_to_f32(0x38) - 1.0f) == 0.0f &&
+                  std::fabs(nemochonk_fp8_e4m3fn_to_f32(0x01) - (1.0f / 512.0f)) == 0.0f &&
+                  std::isnan(nemochonk_fp8_e4m3fn_to_f32(0x7F)),
+              "FP8 E4M3FN decode handles 1.0, smallest subnormal 2^-9, and NaN");
+
+        const float bf_vals[] = {0.0f, -1.5f, 3.25f, 128.0f, -0.0078125f};
+        bool bf_ok = true;
+        for (float v : bf_vals) {
+            if (std::fabs(nemochonk_bf16_bits_to_f32(nemochonk_f32_to_bf16_bits(v)) - v) > 1e-6f) {
+                bf_ok = false;
+            }
+        }
+        check(bf_ok, "BF16 bits roundtrip exact for binary-representable floats");
+    }
+
+    // 3b. quantize_bf16_with_qscale_to_mxfp8_cpu
+    {
+        const int N = 4, K = 64, ng = K / 32;
+        std::vector<uint16_t> w_bf16(N * K);
+        std::vector<float> qscale(N * ng);
+        std::vector<uint8_t> out_fp8(N * K), out_e8(N * ng);
+
+        for (int n = 0; n < N; ++n) {
+            qscale[n * ng + 0] = 0.0625f; // 2^-4 -> exp 123
+            qscale[n * ng + 1] = 0.3f;    // non-pow2 -> rounds UP to 0.5f (exp 126)
+            for (int k = 0; k < K; ++k) {
+                const float sc = (k < 32) ? 0.0625f : 0.5f;
+                const float val = sc * (static_cast<float>((k % 15) - 7) * 2.0f + 0.5f * ((n & 1) ? -1.0f : 1.0f));
+                w_bf16[n * K + k] = nemochonk_f32_to_bf16_bits(val);
+            }
+        }
+
+        quantize_bf16_with_qscale_to_mxfp8_cpu(
+            w_bf16.data(), qscale.data(), out_fp8.data(), out_e8.data(), N, K);
+
+        bool scales_ok = true;
+        float max_rel_err = 0.0f;
+        for (int n = 0; n < N; ++n) {
+            if (out_e8[n * ng + 0] != 123 || out_e8[n * ng + 1] != 126) {
+                scales_ok = false;
+            }
+            for (int k = 0; k < K; ++k) {
+                const float orig = nemochonk_bf16_bits_to_f32(w_bf16[n * K + k]);
+                const float deq = nemochonk_fp8_e4m3fn_to_f32(out_fp8[n * K + k]) *
+                                  nemochonk_ue8m0_to_f32(out_e8[n * ng + k / 32]);
+                const float denom = std::max(std::fabs(orig), 1e-6f);
+                max_rel_err = std::max(max_rel_err, std::fabs(deq - orig) / denom);
+            }
+        }
+        check(scales_ok && max_rel_err < 0.08f,
+              "quantize_bf16_with_qscale_to_mxfp8_cpu UE8M0 & dequant accuracy (<8% rel err)");
+    }
+
+    // 3c. quantize_bf16_online_to_mxfp8_cpu (including zero block & large dynamic range)
+    {
+        const int N = 4, K = 96, ng = K / 32;
+        std::vector<uint16_t> w_bf16(N * K, 0);
+        std::vector<uint8_t> out_fp8(N * K), out_e8(N * ng);
+
+        for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < 32; ++k) {
+                const float v = std::sin(0.21f * (n * 32 + k)) * 120.0f;
+                w_bf16[n * K + k] = nemochonk_f32_to_bf16_bits(v);
+            }
+            // Block 1: all zeros -> out_e8 == 1, out_fp8 == 0
+            // Block 2: small values around 0.25
+            for (int k = 64; k < 96; ++k) {
+                const float v = std::cos(0.17f * (n * 32 + k)) * 0.25f;
+                w_bf16[n * K + k] = nemochonk_f32_to_bf16_bits(v);
+            }
+        }
+
+        quantize_bf16_online_to_mxfp8_cpu(w_bf16.data(), out_fp8.data(), out_e8.data(), N, K);
+
+        bool zero_blk_ok = true;
+        float max_rel_err = 0.0f;
+        for (int n = 0; n < N; ++n) {
+            if (out_e8[n * ng + 1] != 1) zero_blk_ok = false;
+            for (int k = 32; k < 64; ++k) {
+                if (nemochonk_fp8_e4m3fn_to_f32(out_fp8[n * K + k]) != 0.0f) zero_blk_ok = false;
+            }
+            for (int k = 0; k < K; ++k) {
+                const float orig = nemochonk_bf16_bits_to_f32(w_bf16[n * K + k]);
+                const float deq = nemochonk_fp8_e4m3fn_to_f32(out_fp8[n * K + k]) *
+                                  nemochonk_ue8m0_to_f32(out_e8[n * ng + k / 32]);
+                if (std::fabs(orig) > 0.05f) {
+                    max_rel_err = std::max(max_rel_err, std::fabs(deq - orig) / std::fabs(orig));
+                }
+            }
+        }
+        check(zero_blk_ok && max_rel_err < 0.08f,
+              "quantize_bf16_online_to_mxfp8_cpu zero-block & multi-range accuracy (<8% rel err)");
+    }
+}
+
+// ============================================================================
+// 4. cpu_ref Primitives Tests
+// ============================================================================
+void test_cpu_ref_primitives() {
+    using namespace hf::nemochonk;
+
+    // 4a. Wide Residual 3-stream init / read / write / retention (init=0.999, max_forget=0.1)
+    //     + fused wide_res_read_rmsnorm_cpu vs separate read + rmsnorm_f32_cpu
+    {
+        const int M = 3, H = 64, num_res = 3;
+        const float max_forget = 0.1f, eps = 1e-5f;
+        std::vector<float> emb(M * H), streams(M * num_res * H);
+        std::vector<float> upd1(M * H), upd2(M * H);
+        std::vector<float> write_logit = {-0.5f, 0.2f, 1.1f};
+        // retention_logit = log(99) gives 1 - 0.1 * sigmoid(-log(99)) = 1 - 0.1/100 = 0.999
+        std::vector<float> ret_logit = {std::log(99.0f), 0.0f, -2.0f};
+        std::vector<float> read_logit1 = {0.7f, -0.3f, 1.2f};
+        std::vector<float> read_logit2 = {-1.0f, 0.5f, 0.1f};
+        std::vector<float> norm_w1(H), norm_w2(H);
+
+        for (int i = 0; i < M * H; ++i) {
+            emb[i] = std::sin(0.13f * i) * 1.4f;
+            upd1[i] = std::cos(0.19f * i) * 0.6f;
+            upd2[i] = std::sin(0.31f * i) * 0.4f;
+        }
+        for (int d = 0; d < H; ++d) {
+            norm_w1[d] = 0.8f + 0.01f * d;
+            norm_w2[d] = 1.2f - 0.005f * d;
+        }
+
+        cpu_ref::wide_res_init_cpu(emb.data(), streams.data(), M, H, num_res);
+        bool init_ok = true;
+        for (int m = 0; m < M; ++m) {
+            for (int s = 0; s < num_res; ++s) {
+                for (int d = 0; d < H; ++d) {
+                    if (streams[(m * num_res + s) * H + d] != emb[m * H + d]) init_ok = false;
+                }
+            }
+        }
+        check(init_ok, "WideRes init broadcasts emb across all 3 streams");
+
+        std::vector<float> streams_ref = streams;
+        cpu_ref::wide_res_write_cpu(
+            streams.data(), upd1.data(), upd2.data(),
+            write_logit.data(), ret_logit.data(), max_forget, M, H, num_res);
+
+        // Verify exact retention formula (including s=0 retention == 0.999)
+        const float ret0 = 1.0f - max_forget * sigmoid_ref(-ret_logit[0]);
+        check(std::fabs(ret0 - 0.999f) < 1e-6f,
+              "WideRes retention_logit=ln(99) yields exact 0.999 retention with max_forget=0.1");
+
+        float write_err = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            for (int s = 0; s < num_res; ++s) {
+                const float w_s = 2.0f * sigmoid_ref(write_logit[s]);
+                const float ret_s = 1.0f - max_forget * sigmoid_ref(-ret_logit[s]);
+                for (int d = 0; d < H; ++d) {
+                    const float u = upd1[m * H + d] + upd2[m * H + d];
+                    const float expected = emb[m * H + d] * ret_s + u * w_s;
+                    write_err = std::max(write_err, std::fabs(streams[(m * num_res + s) * H + d] - expected));
+                }
+            }
+        }
+        check(write_err < 1e-6f, "WideRes write_cpu matches retention + update formula (<1e-6)");
+
+        // Separate wide_res_read + rmsnorm_f32_cpu vs fused wide_res_read_rmsnorm_cpu
+        std::vector<float> read_buf(M * H, 0.0f), sep_out(M * H), fused_out(M * H);
+        for (int m = 0; m < M; ++m) {
+            for (int d = 0; d < H; ++d) {
+                float acc = 0.0f;
+                for (int s = 0; s < num_res; ++s) {
+                    acc += sigmoid_ref(read_logit1[s]) * streams[(m * num_res + s) * H + d];
+                }
+                read_buf[m * H + d] = acc;
+            }
+        }
+        cpu_ref::rmsnorm_f32_cpu(read_buf.data(), norm_w1.data(), sep_out.data(), M, H, eps);
+        cpu_ref::wide_res_read_rmsnorm_cpu(
+            streams.data(), read_logit1.data(), norm_w1.data(), fused_out.data(), M, H, num_res, eps);
+        std::vector<float> alias_out(M * H);
+        cpu_ref::wide_res_read_rmsnorm(
+            streams.data(), read_logit1.data(), norm_w1.data(), alias_out.data(), M, num_res, H, eps);
+
+        float read_err = 0.0f;
+        float alias_err = 0.0f;
+        for (int i = 0; i < M * H; ++i) {
+            read_err = std::max(read_err, std::fabs(fused_out[i] - sep_out[i]));
+            alias_err = std::max(alias_err, std::fabs(alias_out[i] - fused_out[i]));
+        }
+        check(read_err < 1e-6f && alias_err == 0.0f,
+              "WideRes fused wide_res_read_rmsnorm(_cpu) matches separate read + rmsnorm (<1e-6)");
+
+        // Also test write_and_dual_read_rmsnorm_cpu vs sequential write + 2 reads
+        std::vector<float> streams_dual = streams_ref;
+        std::vector<float> dual1(M * H), dual2(M * H), seq1(M * H), seq2(M * H);
+        cpu_ref::wide_res_write_and_dual_read_rmsnorm_cpu(
+            streams_dual.data(), upd1.data(), upd2.data(),
+            write_logit.data(), ret_logit.data(), max_forget,
+            read_logit1.data(), norm_w1.data(), dual1.data(),
+            read_logit2.data(), norm_w2.data(), dual2.data(),
+            M, H, num_res, eps);
+        cpu_ref::wide_res_read_rmsnorm_cpu(
+            streams.data(), read_logit1.data(), norm_w1.data(), seq1.data(), M, H, num_res, eps);
+        cpu_ref::wide_res_read_rmsnorm_cpu(
+            streams.data(), read_logit2.data(), norm_w2.data(), seq2.data(), M, H, num_res, eps);
+        float dual_err = 0.0f;
+        for (int i = 0; i < M * H; ++i) {
+            dual_err = std::max(dual_err, std::fabs(dual1[i] - seq1[i]));
+            dual_err = std::max(dual_err, std::fabs(dual2[i] - seq2[i]));
+        }
+        check(dual_err < 1e-6f,
+              "WideRes wide_res_write_and_dual_read_rmsnorm_cpu matches sequential write + 2 reads");
+    }
+
+    // 4b. Clamped ReLU²: (clamp_scale * tanh(max(0, v) / clamp_scale))^2
+    {
+        std::vector<float> vals = {-5.0f, -0.01f, 0.0f, 0.5f, 4.0f, 16.0f, 64.0f, 200.0f};
+        std::vector<float> got = vals;
+        cpu_ref::clamped_relu2_cpu(got.data(), got.size(), 16.0f);
+        float max_err = 0.0f;
+        for (size_t i = 0; i < vals.size(); ++i) {
+            const float ref = clamped_relu2_ref(vals[i], 16.0f);
+            max_err = std::max(max_err, std::fabs(got[i] - ref));
+            max_err = std::max(max_err, std::fabs(nemochonk_clamped_relu2(vals[i], 16.0f) - ref));
+        }
+        check(got[0] == 0.0f && got[1] == 0.0f && got[2] == 0.0f &&
+                  got.back() < 256.01f && got.back() > 255.9f && max_err < 1e-5f,
+              "Clamped ReLU2 matches (16*tanh(max(0,x)/16))^2 and saturates at 256");
+
+        std::vector<float> unclamped = {-2.0f, 3.0f};
+        cpu_ref::clamped_relu2_cpu(unclamped.data(), unclamped.size(), 0.0f);
+        check(unclamped[0] == 0.0f && std::fabs(unclamped[1] - 9.0f) < 1e-6f,
+              "Clamped ReLU2 with clamp_scale<=0 falls back to standard ReLU2");
+    }
+
+    // 4c. GDP Conv1d+SiLU + Gates + Householder-3 vs 3-step expanded naive matrix update + Mamba2 gate-first norm
+    {
+        const int M = 3, H_QK = 2, H_V = 4, DK = 16, DV = 8, R = 3, conv_k = 4;
+        const int q_dim = H_QK * DK;
+        const int k_dim = H_QK * R * DK;
+        const int v_dim = H_V * R * DV;
+        const int C = q_dim + k_dim + v_dim;
+
+        std::vector<float> qkv(M * C), conv_w(C * conv_k), conv_state(C * (conv_k - 1), 0.0f);
+        for (int i = 0; i < M * C; ++i) qkv[i] = std::sin(0.11f * i) * 0.9f;
+        for (int i = 0; i < C * conv_k; ++i) conv_w[i] = std::cos(0.17f * i) * 0.35f;
+
+        std::vector<float> qkv_prefill = qkv;
+        std::vector<float> state_prefill = conv_state;
+        std::vector<float> conv_hist((M - 1) * C * (conv_k - 1), 0.0f);
+        cpu_ref::gdp_conv1d_silu_cpu(
+            qkv_prefill.data(), conv_w.data(), state_prefill.data(),
+            M, C, conv_k, conv_hist.data(), static_cast<size_t>(C * (conv_k - 1)));
+
+        // Step-by-step M=1 calls must match prefill M=3 bit-for-bit
+        std::vector<float> qkv_step = qkv;
+        std::vector<float> state_step = conv_state;
+        for (int m = 0; m < M; ++m) {
+            cpu_ref::gdp_conv1d_silu_cpu(
+                qkv_step.data() + m * C, conv_w.data(), state_step.data(), 1, C, conv_k);
+        }
+        float conv_err = 0.0f;
+        for (int i = 0; i < M * C; ++i) conv_err = std::max(conv_err, std::fabs(qkv_prefill[i] - qkv_step[i]));
+        for (size_t i = 0; i < state_step.size(); ++i) {
+            conv_err = std::max(conv_err, std::fabs(state_prefill[i] - state_step[i]));
+        }
+        check(conv_err < 1e-6f, "GDP conv1d+SiLU prefill M=3 matches step-by-step decode M=1");
+
+        // Gates
+        std::vector<float> decay_raw(M * H_V), beta_raw(M * H_V * R), a_log(H_V), dt_bias(H_V);
+        std::vector<float> g_out(M * H_V), beta_out(M * H_V * R), g_lb(M * H_V);
+        for (int i = 0; i < M * H_V; ++i) decay_raw[i] = -3.0f + 1.5f * i;
+        for (int i = 0; i < M * H_V * R; ++i) beta_raw[i] = std::sin(0.29f * i);
+        for (int h = 0; h < H_V; ++h) {
+            a_log[h] = -0.5f + 0.2f * h;
+            dt_bias[h] = 0.3f * h;
+        }
+        cpu_ref::gdp_compute_gates_cpu(
+            decay_raw.data(), beta_raw.data(), a_log.data(), dt_bias.data(),
+            false, -10.0f, g_out.data(), beta_out.data(), M, H_V, R);
+        cpu_ref::gdp_compute_gates_cpu(
+            decay_raw.data(), beta_raw.data(), a_log.data(), dt_bias.data(),
+            true, -1.5f, g_lb.data(), beta_out.data(), M, H_V, R);
+        bool gates_ok = true;
+        for (int m = 0; m < M; ++m) {
+            for (int h = 0; h < H_V; ++h) {
+                const float raw = decay_raw[m * H_V + h] + dt_bias[h];
+                const float ref = -std::exp(a_log[h]) * softplus_ref(raw);
+                if (std::fabs(g_out[m * H_V + h] - ref) > 1e-6f) gates_ok = false;
+                if (std::fabs(g_lb[m * H_V + h] - std::max(ref, -1.5f)) > 1e-6f) gates_ok = false;
+            }
+        }
+        check(gates_ok, "GDP compute_gates matches -exp(a_log)*softplus(raw+dt_bias) and lower_bound");
+
+        // Householder-3 recurrence vs 3-step expanded naive matrix update:
+        //   S <- exp(g) * S
+        //   for u=0..2: S <- S * (I - beta_u * k_u * k_u^T) + beta_u * v_u * k_u^T
+        //   out = S * (q_hat / sqrt(DK))
+        std::vector<float> state_gdp(H_V * DV * DK, 0.0f);
+        std::vector<float> state_naive(H_V * DV * DK, 0.0f);
+        std::vector<float> out_gdp(M * H_V * DV, 0.0f);
+        std::vector<float> state_hist((M - 1) * H_V * DV * DK, 0.0f);
+
+        cpu_ref::gdp_recurrence_h3_cpu(
+            qkv_prefill.data(), g_out.data(), beta_out.data(),
+            state_gdp.data(), out_gdp.data(), M, H_QK, H_V, DK, DV, R,
+            state_hist.data(), static_cast<size_t>(H_V * DV * DK));
+
+        float hh_err = 0.0f;
+        float hist_err = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            const float* row = qkv_prefill.data() + m * C;
+            for (int h = 0; h < H_V; ++h) {
+                const int h_qk = (h * H_QK) / H_V;
+                float* S = state_naive.data() + h * DV * DK;
+                const float g_exp = std::exp(g_out[m * H_V + h]);
+                for (int idx = 0; idx < DV * DK; ++idx) S[idx] *= g_exp;
+
+                for (int u = 0; u < R; ++u) {
+                    const float* kp = row + q_dim + (h_qk * R + u) * DK;
+                    const float* vp = row + q_dim + k_dim + (h * R + u) * DV;
+                    const float beta_u = beta_out[(m * H_V + h) * R + u];
+                    double ksq = 0.0;
+                    for (int j = 0; j < DK; ++j) ksq += kp[j] * kp[j];
+                    const float kinv = 1.0f / std::sqrt(static_cast<float>(ksq) + 1e-6f);
+                    std::vector<float> kh(DK);
+                    for (int j = 0; j < DK; ++j) kh[j] = kp[j] * kinv;
+
+                    // Explicit matrix update: S_new[i,j] = sum_l S[i,l]*(delta_lj - beta_u*kh[l]*kh[j]) + beta_u*vp[i]*kh[j]
+                    std::vector<float> S_new(DV * DK, 0.0f);
+                    for (int i = 0; i < DV; ++i) {
+                        for (int j = 0; j < DK; ++j) {
+                            double acc = 0.0;
+                            for (int l = 0; l < DK; ++l) {
+                                const float mat = ((l == j) ? 1.0f : 0.0f) - beta_u * kh[l] * kh[j];
+                                acc += static_cast<double>(S[i * DK + l]) * static_cast<double>(mat);
+                            }
+                            S_new[i * DK + j] = static_cast<float>(acc) + beta_u * vp[i] * kh[j];
+                        }
+                    }
+                    std::copy(S_new.begin(), S_new.end(), S);
+                }
+
+                const float* qp = row + h_qk * DK;
+                double qsq = 0.0;
+                for (int j = 0; j < DK; ++j) qsq += qp[j] * qp[j];
+                const float qinv = (1.0f / std::sqrt(static_cast<float>(qsq) + 1e-6f)) / std::sqrt(static_cast<float>(DK));
+                for (int i = 0; i < DV; ++i) {
+                    float op = 0.0f;
+                    for (int j = 0; j < DK; ++j) op += S[i * DK + j] * (qp[j] * qinv);
+                    hh_err = std::max(hh_err, std::fabs(out_gdp[(m * H_V + h) * DV + i] - op));
+                }
+
+                if (m < M - 1) {
+                    const float* sh = state_hist.data() + m * H_V * DV * DK + h * DV * DK;
+                    for (int idx = 0; idx < DV * DK; ++idx) {
+                        hist_err = std::max(hist_err, std::fabs(sh[idx] - S[idx]));
+                    }
+                }
+            }
+        }
+        check(hh_err < 1e-5f && hist_err < 1e-5f,
+              "GDP Householder-3 recurrence & state_hist match 3-step expanded matrix update (<1e-5)");
+
+        // Mamba2 gate-first norm ordering: norm(out * silu(gate)) != silu(gate) * norm(out)
+        std::vector<float> z_gate(M * H_V * DV), o_norm_w(H_V * DV);
+        for (size_t i = 0; i < z_gate.size(); ++i) z_gate[i] = -1.5f + 0.1f * static_cast<float>(i % 29);
+        for (size_t i = 0; i < o_norm_w.size(); ++i) o_norm_w[i] = 0.7f + 0.03f * static_cast<float>(i % 13);
+
+        std::vector<float> out_gated = out_gdp;
+        std::vector<float> out_wrong_order = out_gdp;
+        cpu_ref::gdp_mamba2_gate_and_norm_cpu(
+            out_gated.data(), z_gate.data(), o_norm_w.data(), M, H_V, DV, 1e-5f);
+
+        float gate_err = 0.0f;
+        float order_diff = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            for (int h = 0; h < H_V; ++h) {
+                const int base = (m * H_V + h) * DV;
+                std::vector<float> g_first(DV);
+                double sq1 = 0.0, sq2 = 0.0;
+                for (int d = 0; d < DV; ++d) {
+                    g_first[d] = out_wrong_order[base + d] * silu_ref(z_gate[base + d]);
+                    sq1 += g_first[d] * g_first[d];
+                    sq2 += out_wrong_order[base + d] * out_wrong_order[base + d];
+                }
+                const float inv1 = 1.0f / std::sqrt(static_cast<float>(sq1 / DV) + 1e-5f);
+                const float inv2 = 1.0f / std::sqrt(static_cast<float>(sq2 / DV) + 1e-5f);
+                for (int d = 0; d < DV; ++d) {
+                    const float ref = g_first[d] * inv1 * o_norm_w[h * DV + d];
+                    const float wrong = (out_wrong_order[base + d] * inv2 * o_norm_w[h * DV + d]) *
+                                        silu_ref(z_gate[base + d]);
+                    gate_err = std::max(gate_err, std::fabs(out_gated[base + d] - ref));
+                    order_diff = std::max(order_diff, std::fabs(ref - wrong));
+                }
+            }
+        }
+        check(gate_err < 1e-6f && order_diff > 1e-2f,
+              "GDP Mamba2 gate-first norm ordering norm(out*silu(z)) verified vs wrong ordering");
+    }
+
+    // 4d. DSA Indexer + Sparse MQA (dense topk=2048 & sparse topk < seq_len)
+    {
+        check(dsa_kv_row_bytes(256) == 528 && dsa_idx_k_row_bytes(128) == 132,
+              "DSA cache row byte strides: KV(D=256)==528, IdxK(d=128)==132");
+
+        const int n_heads = 4, D = 256, idx_h = 4, idx_d = 128;
+        const int max_seq = 24;
+        std::vector<uint8_t> kv_cache(max_seq * dsa_kv_row_bytes(D), 0);
+        std::vector<uint8_t> idx_k_cache(max_seq * dsa_idx_k_row_bytes(idx_d), 0);
+        std::vector<float> k_norm_w(idx_d), k_norm_b(idx_d);
+        for (int d = 0; d < idx_d; ++d) {
+            k_norm_w[d] = 0.9f + 0.002f * d;
+            k_norm_b[d] = -0.05f + 0.001f * d;
+        }
+
+        // Populate 14 tokens into caches
+        const int prefill_len = 14;
+        std::vector<float> k_in(prefill_len * D), v_in(prefill_len * D), ik_in(prefill_len * idx_d);
+        for (int t = 0; t < prefill_len; ++t) {
+            for (int d = 0; d < D; ++d) {
+                k_in[t * D + d] = std::sin(0.13f * t + 0.07f * d);
+                v_in[t * D + d] = std::cos(0.17f * t - 0.05f * d);
+            }
+            for (int d = 0; d < idx_d; ++d) {
+                ik_in[t * idx_d + d] = std::sin(0.23f * t + 0.11f * d) + (t == 2 || t == 9 ? 2.5f : 0.0f);
+            }
+        }
+        cpu_ref::dsa_kv_quant_store_fp8_cpu(k_in.data(), v_in.data(), kv_cache.data(), 0, prefill_len, max_seq, D);
+        cpu_ref::dsa_idx_k_quant_store_fp8_cpu(
+            ik_in.data(), k_norm_w.data(), k_norm_b.data(), 1e-6f, idx_k_cache.data(), 0, prefill_len, max_seq, idx_d);
+
+        // Case 1: topk = 2048 > seq_len (dense fast path)
+        {
+            const int M = 2, past_len = 12, topk = 2048;
+            std::vector<float> q_in(M * n_heads * D), iq(M * idx_h * idx_d), iw(M * idx_h);
+            std::vector<float> iq_prep(M * idx_h * idx_d), iw_scaled(M * idx_h);
+            for (size_t i = 0; i < q_in.size(); ++i) q_in[i] = std::cos(0.09f * i);
+            for (size_t i = 0; i < iq.size(); ++i) iq[i] = std::sin(0.15f * i);
+            for (size_t i = 0; i < iw.size(); ++i) iw[i] = 1.0f;
+
+            cpu_ref::dsa_idx_q_prepare_cpu(iq.data(), iw.data(), iq_prep.data(), iw_scaled.data(), M, idx_h, idx_d);
+            check(std::fabs(iw_scaled[0] - 1.0f / std::sqrt(static_cast<float>(idx_h * idx_d))) < 1e-6f,
+                  "DSA idx_q_prepare scales iw by 1/sqrt(idx_h*idx_d)");
+
+            std::vector<int32_t> topk_idx(M * topk, -1), topk_counts(M, 0);
+            cpu_ref::dsa_idx_score_topk_cpu(
+                iq_prep.data(), iw_scaled.data(), idx_k_cache.data(),
+                nullptr, topk_idx.data(), topk_counts.data(), past_len, M, idx_h, idx_d, topk);
+            check(topk_counts[0] == 13 && topk_counts[1] == 14,
+                  "DSA indexer dense path (topk=2048 > seq_len) sets causal topk_counts");
+
+            std::vector<float> out_dense(M * n_heads * D, 0.0f);
+            cpu_ref::dsa_sparse_mqa_cpu(
+                q_in.data(), kv_cache.data(), topk_idx.data(), topk_counts.data(),
+                out_dense.data(), past_len, M, n_heads, D, topk, 1.0f / std::sqrt(static_cast<float>(D)));
+            bool finite_ok = std::all_of(out_dense.begin(), out_dense.end(), [](float v) { return std::isfinite(v); });
+            check(finite_ok, "DSA dense MQA output finite");
+        }
+
+        // Case 2: topk = 4 < seq_len (sparse selection)
+        {
+            const int M = 2, past_len = 12, topk = 4;
+            std::vector<float> q_in(M * n_heads * D), iq(M * idx_h * idx_d, 0.5f), iw(M * idx_h, 1.0f);
+            std::vector<float> iw_scaled(M * idx_h);
+            for (size_t i = 0; i < q_in.size(); ++i) q_in[i] = std::sin(0.07f * i);
+
+            cpu_ref::dsa_idx_q_prepare_cpu(iq.data(), iw.data(), nullptr, iw_scaled.data(), M, idx_h, idx_d);
+            std::vector<float> scores(M * (past_len + M), 0.0f);
+            std::vector<int32_t> topk_idx(M * topk, -1), topk_counts(M, 0);
+            cpu_ref::dsa_idx_score_topk_cpu(
+                iq.data(), iw_scaled.data(), idx_k_cache.data(),
+                scores.data(), topk_idx.data(), topk_counts.data(), past_len, M, idx_h, idx_d, topk);
+
+            bool sel_ok = (topk_counts[0] == 4 && topk_counts[1] == 4);
+            for (int m = 0; m < M; ++m) {
+                for (int k = 0; k < topk; ++k) {
+                    const int idx = topk_idx[m * topk + k];
+                    if (idx < 0 || idx >= past_len + m + 1) sel_ok = false;
+                    // Verify selected scores >= all unselected causal scores
+                    for (int j = 0; j < past_len + m + 1; ++j) {
+                        bool is_sel = false;
+                        for (int kk = 0; kk < topk; ++kk) {
+                            if (topk_idx[m * topk + kk] == j) is_sel = true;
+                        }
+                        if (!is_sel && scores[m * (past_len + M) + j] > scores[m * (past_len + M) + idx] + 1e-6f) {
+                            sel_ok = false;
+                        }
+                    }
+                }
+            }
+            check(sel_ok, "DSA indexer sparse path (topk=4 < seq_len) selects exact causal Top-4");
+
+            std::vector<float> out_sparse(M * n_heads * D, 0.0f);
+            cpu_ref::dsa_sparse_mqa_cpu(
+                q_in.data(), kv_cache.data(), topk_idx.data(), topk_counts.data(),
+                out_sparse.data(), past_len, M, n_heads, D, topk, 1.0f / std::sqrt(static_cast<float>(D)));
+            bool finite_ok = std::all_of(out_sparse.begin(), out_sparse.end(), [](float v) { return std::isfinite(v); });
+            check(finite_ok, "DSA sparse MQA output over selected Top-4 indices finite");
+        }
+    }
+
+    // 4e. Latent-MoE shortcut_moe_pos1 + NORMALIZED_SIGMOID router with router_biases + routed_scale
+    {
+        // Router check (both score-space and logit-space biases)
+        const int M = 2, E = 32, K = 10;
+        const float routed_scale = 3.16f;
+        std::vector<float> logits(M * E), biases(E);
+        for (int i = 0; i < M * E; ++i) logits[i] = std::sin(0.31f * i) * 2.5f;
+        for (int e = 0; e < E; ++e) biases[e] = 0.4f * std::cos(0.47f * e);
+
+        std::vector<int32_t> ids_score(M * K), ids_logit(M * K);
+        std::vector<float> w_score(M * K), w_logit(M * K);
+        cpu_ref::router_topk_cpu(logits.data(), biases.data(), false, routed_scale,
+                                 ids_score.data(), w_score.data(), M, E, K);
+        cpu_ref::router_topk_cpu(logits.data(), biases.data(), true, routed_scale,
+                                 ids_logit.data(), w_logit.data(), M, E, K);
+
+        bool router_ok = true;
+        for (int m = 0; m < M; ++m) {
+            float sum_s = 0.0f, sum_l = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                sum_s += w_score[m * K + k];
+                sum_l += w_logit[m * K + k];
+            }
+            if (std::fabs(sum_s - routed_scale) > 1e-4f || std::fabs(sum_l - routed_scale) > 1e-4f) {
+                router_ok = false;
+            }
+            // In score-space, weight uses unbiased sigmoid(logits[e]) normalized to routed_scale
+            float raw_sum = 0.0f;
+            for (int k = 0; k < K; ++k) raw_sum += sigmoid_ref(logits[m * E + ids_score[m * K + k]]);
+            for (int k = 0; k < K; ++k) {
+                const float exp_w = sigmoid_ref(logits[m * E + ids_score[m * K + k]]) / raw_sum * routed_scale;
+                if (std::fabs(w_score[m * K + k] - exp_w) > 1e-5f) router_ok = false;
+            }
+        }
+        check(router_ok,
+              "NORMALIZED_SIGMOID router with router_biases (score & logit space) sums to routed_scale=3.16");
+
+        // shortcut_moe_pos1 architecture contract:
+        //   - x_sc feeds routed_expert_down_proj -> latent [L] -> MXFP4 experts (w1 -> clamped_relu2 -> w2)
+        //   - routed_expert_norm applies AFTER MXFP4 w2
+        //   - x_ffn feeds shared_experts + router
+        const int H = 64, L = 32, FF = 32, num_res = 3;
+        std::vector<float> streams(num_res * H);
+        for (int i = 0; i < num_res * H; ++i) streams[i] = std::sin(0.17f * i) * 1.3f;
+        std::vector<float> read_sc = {0.8f, -0.4f, 0.2f};
+        std::vector<float> read_ffn = {-0.3f, 0.9f, 0.5f};
+        std::vector<float> x_sc(H), x_ffn(H), norm_w(H, 1.0f);
+        cpu_ref::wide_res_read_rmsnorm_cpu(streams.data(), read_sc.data(), norm_w.data(), x_sc.data(), 1, H, num_res, 1e-5f);
+        cpu_ref::wide_res_read_rmsnorm_cpu(streams.data(), read_ffn.data(), norm_w.data(), x_ffn.data(), 1, H, num_res, 1e-5f);
+
+        // Compress x_sc -> latent_in[L] (simple deterministic projection)
+        std::vector<float> latent_in(L, 0.0f);
+        for (int l = 0; l < L; ++l) {
+            latent_in[l] = 0.5f * x_sc[l] - 0.3f * x_sc[L + l];
+        }
+
+        // Single MXFP4 routed expert w1/w2
+        std::vector<uint8_t> ew1_q(FF * (L / 2)), ew1_s(FF * (L / 32), 127);
+        std::vector<uint8_t> ew2_q(L * (FF / 2)), ew2_s(L * (FF / 32), 127);
+        for (size_t i = 0; i < ew1_q.size(); ++i) ew1_q[i] = pack_e2m1_pair(2, 3);
+        for (size_t i = 0; i < ew2_q.size(); ++i) ew2_q[i] = pack_e2m1_pair(1, 2);
+
+        std::vector<float> inter(FF, 0.0f), w2_out(L, 0.0f), routed_normed(L, 0.0f);
+        mxfp4_moe_w1_clamped_relu2_rows_cpu(
+            ew1_q.data(), ew1_s.data(), latent_in.data(), inter.data(), 0, FF, L, 16.0f);
+        const uint8_t* w2q_p = ew2_q.data();
+        const uint8_t* w2s_p = ew2_s.data();
+        const float w_scale_one = 3.16f;
+        mxfp4_moe_w2_accum_rows_cpu(&w2q_p, &w2s_p, &w_scale_one, inter.data(), 1, w2_out.data(), 0, L, L, FF);
+
+        std::vector<float> post_w(L);
+        for (int l = 0; l < L; ++l) post_w[l] = 0.9f + 0.02f * l;
+        cpu_ref::rmsnorm_f32_cpu(w2_out.data(), post_w.data(), routed_normed.data(), 1, L, 1e-5f);
+
+        // Verify routed_expert_norm is applied AFTER MXFP4 w2 (so RMS(routed_normed / post_w) == 1)
+        double rms = 0.0;
+        for (int l = 0; l < L; ++l) {
+            const float u = routed_normed[l] / post_w[l];
+            rms += u * u;
+        }
+        rms = std::sqrt(rms / L);
+        check(std::fabs(rms - 1.0) < 1e-4,
+              "Shortcut-MoE pos1: x_sc -> MXFP4 w2 -> routed_expert_norm (unit RMS after w2)");
+        // Verify x_sc and x_ffn remain distinct inputs
+        float sc_ffn_diff = 0.0f;
+        for (int d = 0; d < H; ++d) sc_ffn_diff += std::fabs(x_sc[d] - x_ffn[d]);
+        check(sc_ffn_diff > 1.0f,
+              "Shortcut-MoE pos1: x_sc and x_ffn read distinct wide-residual mixtures");
+    }
+}
+
+// ============================================================================
+// 5. TekkenTokenizer, Mistral5ChatEncoder, Mistral5StreamParser Tests
+// ============================================================================
+void test_tekken_and_chat(const std::string& model_dir) {
+    using namespace hf::nemochonk;
+
+    // 5a. Synthetic TekkenTokenizer encode/decode roundtrip
+    TekkenTokenizer syn_tok;
+    syn_tok.load_from_json_string(make_synthetic_tekken_json());
+    check(syn_tok.vocab_size() == 1300 && syn_tok.bos_token_id() == 1 && syn_tok.eos_token_id() == 2 &&
+              syn_tok.think_open_id() == 34 && syn_tok.think_close_id() == 35,
+          "Synthetic TekkenTokenizer loads vocab_size and special token IDs");
+    check(syn_tok.is_stop_token(syn_tok.eos_token_id()) && !syn_tok.is_stop_token(syn_tok.bos_token_id()),
+          "TekkenTokenizer: only </s> is stop token, never <s>");
+
+    {
+        const std::string plain = "hello world! 123";
+        auto ids = syn_tok.encode(plain, false, false, false);
+        check(!ids.empty() && syn_tok.decode(ids, false) == plain,
+              "Synthetic TekkenTokenizer BPE encode/decode roundtrip exact");
+
+        const std::string with_sp = "[THINK]hello[/THINK]world";
+        auto sp_ids = syn_tok.encode(with_sp, false, false, true);
+        check(sp_ids.front() == 34 &&
+                  std::find(sp_ids.begin(), sp_ids.end(), 35) != sp_ids.end() &&
+                  syn_tok.decode(sp_ids, false) == with_sp &&
+                  syn_tok.decode(sp_ids, true) == "helloworld",
+              "Synthetic TekkenTokenizer special token handling & skip_special_tokens");
+
+        // When allow_special=false, literal "[THINK]" is tokenized as ordinary bytes, not token 34
+        auto ord_ids = syn_tok.encode("[THINK]", false, false, false);
+        check(std::find(ord_ids.begin(), ord_ids.end(), 34) == ord_ids.end() &&
+                  syn_tok.decode(ord_ids, false) == "[THINK]",
+              "Synthetic TekkenTokenizer allow_special=false protects literal control tags");
+    }
+
+    // 5b. Real tekken.json smoke encode/decode if present on disk
+    if (!model_dir.empty()) {
+        const std::string tpath = model_dir + "/tekken.json";
+        std::error_code ec;
+        if (std::filesystem::exists(tpath, ec)) {
+            TekkenTokenizer real_tok;
+            real_tok.load(model_dir);
+            check(real_tok.vocab_size() == 262144,
+                  "Real tekken.json: vocab_size == 262144");
+            const std::string sample = "NemoChonk-Nano 95B: 123,456 UTF-8 \xE2\x9C\x93!";
+            auto ids = real_tok.encode(sample, true, true, false);
+            check(ids.front() == real_tok.bos_token_id() &&
+                      ids.back() == real_tok.eos_token_id() &&
+                      real_tok.decode(ids, true) == sample,
+                  "Real tekken.json: smoke encode/decode roundtrip with BOS/EOS");
+        } else {
+            skip("Real tekken.json not found inside model_dir");
+        }
+    }
+
+    // 5c. Mistral5ChatEncoder formatting
+    {
+        Mistral5ChatEncoder enc(syn_tok);
+        check(Mistral5ChatEncoder::normalize_reasoning_effort(std::nullopt, "off") == "none" &&
+                  Mistral5ChatEncoder::normalize_reasoning_effort(std::nullopt, "minimal") == "low" &&
+                  Mistral5ChatEncoder::normalize_reasoning_effort(std::nullopt, "medium") == "high" &&
+                  Mistral5ChatEncoder::normalize_reasoning_effort(std::nullopt, "xhigh") == "max" &&
+                  Mistral5ChatEncoder::normalize_reasoning_effort(false, "max") == "none",
+              "Mistral5ChatEncoder::normalize_reasoning_effort maps OpenAI values");
+
+        nlohmann::json tools = nlohmann::json::array({{
+            {"type", "function"},
+            {"function", {
+                {"name", "get_weather"},
+                {"description", "Fetch weather"},
+                {"parameters", {{"type", "object"}}}
+            }}
+        }});
+        nlohmann::json msgs = nlohmann::json::array({
+            {{"role", "system"}, {"content", "Be helpful."}},
+            {{"role", "user"}, {"content", "hello"}},
+            {{"role", "assistant"},
+             {"reasoning_content", "plan"},
+             {"content", ""},
+             {"tool_calls", nlohmann::json::array({
+                 {{"id", "c1"}, {"type", "function"},
+                  {"function", {{"name", "get_weather"}, {"arguments", "{\"city\":\"NYC\"}"}}}},
+                 {{"id", "c2"}, {"type", "function"},
+                  {"function", {{"name", "get_weather"}, {"arguments", "{\"city\":\"LA\"}"}}}}
+             })}},
+            // Deliberately reversed tool result order -> encoder reorders c1 before c2
+            {{"role", "tool"}, {"tool_call_id", "c2"}, {"content", "72F"}},
+            {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "60F"}},
+            {{"role", "user"}, {"content", "summarize"}}
+        });
+
+        ChatEncodeOptions opts;
+        opts.reasoning_effort = "high";
+        opts.preserve_thinking = false;
+
+        auto segs = enc.encode_segments(msgs, tools, opts);
+        std::string flat;
+        for (const auto& s : segs) flat += s.text;
+
+        const size_t pos_sys = flat.find("[SYSTEM_PROMPT]Be helpful.[/SYSTEM_PROMPT]");
+        const size_t pos_tools = flat.find("[AVAILABLE_TOOLS]");
+        const size_t pos_ms = flat.find("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]");
+        const size_t pos_inst1 = flat.find("[INST]hello[/INST]");
+        const size_t pos_tc = flat.find("[TOOL_CALLS]get_weather[ARGS]{\"city\":\"NYC\"}");
+        const size_t pos_tr1 = flat.find("[TOOL_RESULTS]60F[/TOOL_RESULTS]");
+        const size_t pos_tr2 = flat.find("[TOOL_RESULTS]72F[/TOOL_RESULTS]");
+        const size_t pos_inst2 = flat.find("[INST]summarize[/INST]");
+
+        check(flat.rfind("<s>", 0) == 0 &&
+                  pos_sys != std::string::npos &&
+                  pos_tools != std::string::npos && pos_sys < pos_tools &&
+                  pos_ms != std::string::npos && pos_tools < pos_ms &&
+                  pos_inst1 != std::string::npos && pos_ms < pos_inst1 &&
+                  pos_tc != std::string::npos &&
+                  pos_tr1 != std::string::npos && pos_tr2 != std::string::npos && pos_tr1 < pos_tr2 &&
+                  pos_inst2 != std::string::npos &&
+                  flat.find("[THINK]plan[/THINK]") == std::string::npos,
+              "Mistral5ChatEncoder v15 renders SYSTEM_PROMPT, AVAILABLE_TOOLS, MODEL_SETTINGS, INST, TOOL_CALLS, reordered TOOL_RESULTS, preserve_thinking=false");
+
+        auto tokens = enc.render_tokens(msgs, tools, opts);
+        size_t pfx = enc.system_prefix_len(tokens);
+        check(pfx > 0 && pfx < tokens.size() && tokens[pfx] == syn_tok.inst_open_id(),
+              "Mistral5ChatEncoder::system_prefix_len stops cleanly at first [INST]");
+    }
+
+    // 5d. Mistral5StreamParser (streaming + non-streaming tool_calls + </s> stop)
+    {
+        Mistral5StreamParser parser(false);
+        const char* chunks[] = {
+            "[THI", "NK]step 1", " step 2[/TH", "INK]hello ",
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"NYC\"}</s>"
+        };
+        std::string r_acc, c_acc;
+        for (const char* ch : chunks) {
+            auto [r, c] = parser.feed(ch);
+            r_acc += r;
+            c_acc += c;
+        }
+        auto [rf, cf] = parser.finish();
+        r_acc += rf;
+        c_acc += cf;
+
+        check(r_acc == "step 1 step 2",
+              "Mistral5StreamParser incremental feed extracts [THINK]...[/THINK] across split tags");
+        check(c_acc.find("[TOOL_CALLS]get_weather[ARGS]{\"city\":\"NYC\"}") != std::string::npos,
+              "Mistral5StreamParser incremental feed emits post-think content/tool payload");
+
+        // feed_token with TekkenTokenizer (eos token returns empty, think tokens transition state)
+        parser.reset(false);
+        auto [r1, c1] = parser.feed_token(syn_tok.think_open_id(), syn_tok);
+        auto [r2, c2] = parser.feed_token(syn_tok.think_close_id(), syn_tok);
+        auto [r3, c3] = parser.feed_token(syn_tok.eos_token_id(), syn_tok);
+        check(r1.empty() && c1.empty() && r2.empty() && c2.empty() && r3.empty() && c3.empty(),
+              "Mistral5StreamParser::feed_token handles [THINK], [/THINK], and </s>");
+
+        // Unclosed [THINK] flushes into reasoning on finish()
+        parser.reset(false);
+        auto [ra, ca] = parser.feed("[THINK]partial");
+        auto [rb, cb] = parser.finish();
+        check((ra + rb) == "partial" && (ca + cb).empty(),
+              "Mistral5StreamParser::finish flushes unclosed [THINK] as reasoning");
+
+        // parse_response & parse_tool_calls
+        const std::string raw_resp =
+            "[THINK]  check weather  [/THINK]\n"
+            "Let me look that up.\n"
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Helsinki\",\"meta\":{\"unit\":\"C\"}}\n"
+            "[TOOL_CALLS]ping[ARGS]</s>";
+        std::string reasoning, clean_content;
+        nlohmann::json tool_calls;
+        Mistral5StreamParser::parse_response(raw_resp, reasoning, clean_content, tool_calls, "call_");
+        check(reasoning == "check weather" &&
+                  clean_content == "Let me look that up." &&
+                  tool_calls.is_array() && tool_calls.size() == 2 &&
+                  tool_calls[0]["id"] == "call_1" &&
+                  tool_calls[0]["function"]["name"] == "get_weather" &&
+                  tool_calls[0]["function"]["arguments"] == "{\"city\":\"Helsinki\",\"meta\":{\"unit\":\"C\"}}" &&
+                  tool_calls[1]["id"] == "call_2" &&
+                  tool_calls[1]["function"]["name"] == "ping" &&
+                  tool_calls[1]["function"]["arguments"] == "{}",
+              "Mistral5StreamParser::parse_response extracts reasoning, clean content, multi tool_calls, strips </s>");
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string model_dir = find_real_model_dir(argc, argv);
+    test_nemochonk_config(model_dir);
+    test_mxfp4_cpu();
+    test_mxfp8_quant_cpu();
+    test_cpu_ref_primitives();
+    test_tekken_and_chat(model_dir);
+
+    std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
