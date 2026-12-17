@@ -171,6 +171,7 @@ if(BUILD_TESTING)
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
+            tests/test_hip_splitk_fusion.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -246,6 +247,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_mtp_window_ring PRIVATE nefon_core)
     add_test(NAME mtp_window_ring COMMAND test_mtp_window_ring)
     set_tests_properties(mtp_window_ring PROPERTIES LABELS "gpu")
+
+    # HIP M=1 Split-K / MoE router epilogue fusion parity (fuse=0 vs fuse=1).
+    add_executable(test_hip_splitk_fusion tests/test_hip_splitk_fusion.cu)
+    target_link_libraries(test_hip_splitk_fusion PRIVATE nefon_core)
+    add_test(NAME hip_splitk_fusion COMMAND test_hip_splitk_fusion)
+    set_tests_properties(hip_splitk_fusion PROPERTIES LABELS "gpu")
 
     # PLE fused key/value projection decode parity for M = 1, 2, 4, 6, 7, 8 (CPU FP32 reference).
     add_executable(test_ple_decode_parity tests/test_ple_decode_parity.cu)
