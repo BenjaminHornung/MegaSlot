@@ -20,6 +20,50 @@ enum class Dsv41QuantMode : int {
     FP4_E8M0 = 3, // block=32, E8M0 scale (indexer Q/K)
 };
 
+// Fixed-capacity zero-heap GPU LRU cache for cold experts streamed over PCIe DMA.
+struct Dsv41GpuExpertLru {
+    static constexpr int kMaxLayers = 48;
+    static constexpr int kMaxExperts = 384;
+
+    uint8_t* pool = nullptr;
+    size_t slot_bytes = 0;
+    int capacity = 0;
+    int count = 0;
+    int head = -1; // MRU
+    int tail = -1; // LRU
+
+    std::vector<int> prev;
+    std::vector<int> next;
+    std::vector<uint32_t> slot_key; // (layer << 16) | exp, or 0xFFFFFFFFu if empty
+    std::vector<cudaEvent_t> ready_events;
+    std::vector<cudaEvent_t> done_events;
+    std::vector<int16_t> key_to_slot; // [kMaxLayers * kMaxExperts], -1 = miss
+
+    void init(int dev, size_t total_bytes, size_t per_slot_bytes);
+    void release(int dev);
+    void clear();
+
+    inline uint8_t* slot_ptr(int s) const { return pool + static_cast<size_t>(s) * slot_bytes; }
+
+    // Returns resident GPU pointer and marks MRU, or nullptr on miss.
+    inline const uint8_t* touch(int layer_id, int expert_id) {
+        if (capacity <= 0 || layer_id < 0 || layer_id >= kMaxLayers || expert_id < 0 || expert_id >= kMaxExperts) {
+            return nullptr;
+        }
+        const int idx = layer_id * kMaxExperts + expert_id;
+        const int s = key_to_slot[idx];
+        if (s < 0) return nullptr;
+        move_to_front(s);
+        return slot_ptr(s);
+    }
+
+    // Allocates an unused or LRU-evicted slot for (layer_id, expert_id) and marks it MRU.
+    int acquire_slot(int layer_id, int expert_id);
+
+private:
+    void move_to_front(int s);
+};
+
 // Persistent per-device scratch & cuBLAS handles (zero runtime allocation inside layer loop).
 struct Dsv41DeviceWorkspace {
     int device_id = 0;
@@ -30,15 +74,18 @@ struct Dsv41DeviceWorkspace {
     void* exl3_scratch = nullptr;     // 128 MiB for launch_exl3_linear
     size_t exl3_scratch_bytes = 128ULL << 20;
 
-    // Cold-expert double/ring DMA staging slots on this GPU (up to kMaxStageSlots)
+    // Cold-expert staging ring (used when LRU pool is not initialized)
     static constexpr int kMaxStageSlots = 16;
     uint8_t* cold_stage_slots[kMaxStageSlots] = {};
     cudaEvent_t cold_stage_events[kMaxStageSlots] = {};
     cudaEvent_t cold_done_events[kMaxStageSlots] = {};
     size_t cold_stage_slot_bytes = 0;
 
+    Dsv41GpuExpertLru lru;
+
     // Pre-allocated MoE workspace (zero runtime cudaMalloc)
     int moe_cap_t = 0;
+    int moe_slice_t = 0;
     float* moe_gate = nullptr;
     float* moe_up = nullptr;
     half*  moe_inter_h = nullptr;
@@ -51,7 +98,22 @@ struct Dsv41DeviceWorkspace {
     int32_t* h_moe_rows_flat = nullptr;
     float*   h_moe_wts_flat = nullptr;
 
+    // Pre-allocated CPU scratch for bucket sorting (zero heap churn)
+    int cpu_counts[Dsv41GpuExpertLru::kMaxExperts] = {};
+    int cpu_offs[Dsv41GpuExpertLru::kMaxExperts + 1] = {};
+    int cpu_cur[Dsv41GpuExpertLru::kMaxExperts] = {};
+    int cpu_vram_list[Dsv41GpuExpertLru::kMaxExperts] = {};
+    int cpu_lru_hit_list[Dsv41GpuExpertLru::kMaxExperts] = {};
+    const uint8_t* cpu_lru_hit_ptrs[Dsv41GpuExpertLru::kMaxExperts] = {};
+    int cpu_cold_list[Dsv41GpuExpertLru::kMaxExperts] = {};
+    int cpu_cold_slots[Dsv41GpuExpertLru::kMaxExperts] = {};
+    uint64_t stat_vram_hits = 0;
+    uint64_t stat_lru_hits = 0;
+    uint64_t stat_cold_misses = 0;
+
     void init(int dev, size_t expert_slot_bytes = 18ULL << 20, int max_moe_tokens = 4096);
+    void init_engine(int dev, int max_moe_tokens, int slice_moe_tokens);
+    void init_lru(size_t lru_bytes, size_t per_slot_bytes);
     void release();
 };
 
@@ -193,6 +255,72 @@ void launch_dsv41_sparse_attn(
 // Helper: F32 -> half conversion & F16/F32 residual add
 void launch_dsv41_f32_to_f16(const float* src, half* dst, size_t n, cudaStream_t stream);
 void launch_dsv41_f16_to_f32(const half* src, float* dst, size_t n, cudaStream_t stream);
+
+void launch_dsv41_sparse_attn_ex(
+    const float* d_q_f32,
+    const float* d_kv_win_f32,
+    const float* d_ckv_f32,
+    const float* d_attn_sink,
+    const int32_t* d_topk_idx,
+    int topk_cnt,
+    int T, int H, int D,
+    int pos0, int win_base, int sliding_window,
+    float scale, float* d_out_f32,
+    bool ring_mode, int bidir_end,
+    cudaStream_t stream
+);
+
+// Helper kernels for Dsv41Engine (taps, ring writes, odd/even ratio=2 compressor boundary, DSpark Markov+Conf)
+void launch_dsv41_hc_mean(
+    const float* d_h_f32,   // [T, hc, H]
+    float* d_out_f32,       // [T, out_stride]
+    int out_stride, int T, int H, int hc,
+    cudaStream_t stream
+);
+
+void launch_dsv41_write_ring(
+    const float* d_kv_f32,  // [T, D]
+    float* d_ring_f32,      // [win_cap, D]
+    int pos0, int T, int D, int win_cap,
+    cudaStream_t stream
+);
+
+void launch_dsv41_gather_ring(
+    const float* d_ring_f32, // [win_cap, D]
+    float* d_out_f32,        // [n_rows, D]
+    int start_pos, int n_rows, int D, int win_cap,
+    cudaStream_t stream
+);
+
+void launch_dsv41_compress_step_ratio2(
+    cublasHandle_t cublas,
+    const Dsv41CompressorWeights& cw,
+    const half* d_x_f16,          // [T, H]
+    float* d_half_kvc,            // [D] saved first-half kvc (rw)
+    float* d_half_sc,             // [D] saved first-half sc  (rw)
+    bool& has_half,               // updated cleanly on host
+    int pos0, int T, int H, int D, float eps,
+    float* d_latent_out_f32,      // [new_pairs, D]
+    float* d_scratch_f32,         // [(T + 2) * 2 * D]
+    int& out_new_pairs,
+    cudaStream_t stream
+);
+
+void launch_dsv41_dspark_markov_conf(
+    cublasHandle_t cublas,
+    const __nv_bfloat16* d_markov_w1, // [vocab, rank=256] BF16
+    const half* d_markov_w2,          // [vocab, rank=256] F16
+    const half* d_conf_proj,          // [1, hidden + rank] F16
+    const float* d_xh_row_f32,        // [hidden] F32 (single row)
+    const float* d_logits_f32,        // [vocab] F32 base logits (modified/read scratch)
+    float* d_logits_scratch,          // [vocab] F32
+    half* d_m1_f16,                   // [rank] F16
+    float* d_conf_out,                // [1] F32
+    int32_t* d_tok_out,               // [1] int32
+    int32_t prev_tok,
+    int vocab_size, int hidden_size, int rank,
+    cudaStream_t stream
+);
 
 // 8. MoE Router (sqrt(softplus(x @ gate_w.T)) + bias top-k, normalized * routed_scale)
 void launch_dsv41_moe_route(

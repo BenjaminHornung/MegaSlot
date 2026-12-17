@@ -1,4 +1,5 @@
 #include "dsv41_weights.cuh"
+#include "dsv41_cpu_exl3.hpp"
 #include "dsv41_tokenizer.hpp"
 #include "kernel_contract.cuh"
 
@@ -171,6 +172,90 @@ int main(int argc, char** argv) {
         check(b2->misses.empty(), "Engram second lookup achieves 100% clock cache hit");
         w.engram_reader().wait_batch(b2);
         check(codes1 == codes2 && scales1 == scales2, "Engram cached rows match disk pread bit-exact");
+    }
+
+
+    // Quick CPU AVX2 vs GPU EXL3 expert parity & speed check (2.5bpw + 3bpw)
+    if (!full_load) {
+        SafetensorsLoader st;
+        std::vector<std::string> shards;
+        for (const auto& e : std::filesystem::directory_iterator(model_dir)) {
+            if (!e.is_symlink() && e.is_regular_file() && e.path().filename().string().ends_with(".safetensors"))
+                shards.push_back(e.path().string());
+        }
+        std::sort(shards.begin(), shards.end());
+        st.open_files(shards);
+        Dsv41CpuExl3Pool cpu_pool;
+        cpu_pool.init(0);
+        for (int lid : {18, 0}) {
+            const int ep = 0;
+            const std::string pfx = "layers." + std::to_string(lid) + ".ffn.experts.0";
+            const int bw1 = dsv41_bits_from_last_dim(st.get_info(pfx + ".w1.trellis").shape[2]);
+            auto lay = Dsv41ExpertBlobLayout::make(5120, 2304, bw1, bw1, bw1);
+            std::vector<uint8_t> h_blob(lay.total_bytes);
+            auto cp = [&](const std::string& suf, size_t off, size_t bytes) {
+                std::memcpy(h_blob.data() + off, st.raw_ptr(pfx + suf), bytes);
+            };
+            cp(".w1.trellis", lay.off_w1_tr, lay.w1_tr_bytes);
+            cp(".w3.trellis", lay.off_w3_tr, lay.w3_tr_bytes);
+            cp(".w2.trellis", lay.off_w2_tr, lay.w2_tr_bytes);
+            cp(".w1.suh", lay.off_w1_suh, lay.suh_in_bytes); cp(".w1.svh", lay.off_w1_svh, lay.svh_inter_bytes);
+            cp(".w3.suh", lay.off_w3_suh, lay.suh_in_bytes); cp(".w3.svh", lay.off_w3_svh, lay.svh_inter_bytes);
+            cp(".w2.suh", lay.off_w2_suh, lay.suh_inter_bytes); cp(".w2.svh", lay.off_w2_svh, lay.svh_out_bytes);
+
+            Dsv41DenseLayerWeights fake_lw;
+            fake_lw.num_experts = 1;
+            fake_lw.expert_layout = lay;
+            fake_lw.expert_host_ptrs = {h_blob.data()};
+            std::vector<float> hx(4 * 5120);
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = 0.05f * std::sin(static_cast<float>(i) * 0.13f);
+            std::vector<int> cold = {0};
+            std::vector<std::vector<int32_t>> rows = {{0, 1, 2, 3}};
+            std::vector<std::vector<float>> wts = {{1.0f, 1.0f, 1.0f, 1.0f}};
+            std::vector<float> y_cpu(4 * 5120, 0.0f);
+            // Warm + bench M=4
+            cpu_pool.run_cold_experts(fake_lw, hx.data(), 4, 5120, 2304, 10.0f, cold, rows, wts, y_cpu.data());
+            std::fill(y_cpu.begin(), y_cpu.end(), 0.0f);
+            const auto t0 = std::chrono::steady_clock::now();
+            cpu_pool.run_cold_experts(fake_lw, hx.data(), 4, 5120, 2304, 10.0f, cold, rows, wts, y_cpu.data());
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+            // Compare vs GPU launch_exl3_linear
+            HF_CUDA_CHECK(cudaSetDevice(0));
+            uint8_t* d_blob = nullptr; half* d_x = nullptr; half* d_ih = nullptr;
+            float *d_g = nullptr, *d_u = nullptr, *d_y = nullptr; void* d_scr = nullptr;
+            cudaMalloc(&d_blob, lay.total_bytes); cudaMalloc(&d_x, 4 * 5120 * 2);
+            cudaMalloc(&d_ih, 4 * 2304 * 2); cudaMalloc(&d_g, 4 * 2304 * 4);
+            cudaMalloc(&d_u, 4 * 2304 * 4); cudaMalloc(&d_y, 4 * 5120 * 4); cudaMalloc(&d_scr, 64ULL<<20);
+            cudaMemcpy(d_blob, h_blob.data(), lay.total_bytes, cudaMemcpyHostToDevice);
+            std::vector<half> hx16(4 * 5120);
+            for (size_t i = 0; i < hx16.size(); ++i) hx16[i] = __float2half(hx[i]);
+            cudaMemcpy(d_x, hx16.data(), hx16.size() * 2, cudaMemcpyHostToDevice);
+            Exl3Linear w1, w3, w2; lay.build_views(d_blob, w1, w3, w2);
+            launch_exl3_linear(d_x, d_scr, w1, d_g, nullptr, 4, nullptr);
+            launch_exl3_linear(d_x, d_scr, w3, d_u, nullptr, 4, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> hg(4*2304), hu(4*2304);
+            cudaMemcpy(hg.data(), d_g, hg.size()*4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hu.data(), d_u, hu.size()*4, cudaMemcpyDeviceToHost);
+            std::vector<half> hih(4*2304);
+            for (size_t i = 0; i < hih.size(); ++i) {
+                float gv = std::min(hg[i], 10.0f), uv = std::max(-10.0f, std::min(10.0f, hu[i]));
+                hih[i] = __float2half((gv / (1.0f + std::exp(-gv))) * uv);
+            }
+            cudaMemcpy(d_ih, hih.data(), hih.size()*2, cudaMemcpyHostToDevice);
+            launch_exl3_linear(d_ih, d_scr, w2, d_y, nullptr, 4, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> y_gpu(4 * 5120);
+            cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * 4, cudaMemcpyDeviceToHost);
+            cudaFree(d_blob); cudaFree(d_x); cudaFree(d_ih); cudaFree(d_g); cudaFree(d_u); cudaFree(d_y); cudaFree(d_scr);
+            double c = cosine_sim(y_cpu.data(), y_gpu.data(), y_cpu.size());
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "CPU AVX2 L%d (%dbpw, M=4) cos=%.6f in %.3f ms (%d threads)",
+                          lid, bw1, c, ms, cpu_pool.num_threads());
+            check(c > 0.999, msg);
+            (void)ep;
+        }
     }
 
     if (full_load) {

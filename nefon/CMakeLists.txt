@@ -77,6 +77,7 @@ set(NEFON_GPU_SOURCES
     csrc/inkling2/inkling2_weights.cu
     csrc/dsv41/dsv41_weights.cu
     csrc/dsv41/dsv41_kernels.cu
+    csrc/dsv41/dsv41_engine.cu
     csrc/inkling2/inkling2_engine.cu
     csrc/inkling2/inkling2_dspark.cu
     csrc/inkling2/inkling2_dflash2.cu
@@ -99,6 +100,8 @@ set(NEFON_HOST_SOURCES
     csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
     csrc/dsv41/dsv41_tokenizer.cpp
+    csrc/dsv41/dsv41_http_server.cpp
+    csrc/dsv41/dsv41_cpu_exl3.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
 )
@@ -382,6 +385,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_dsv41_kernels PRIVATE nefon_core)
     add_test(NAME dsv41_kernels COMMAND test_dsv41_kernels)
     set_tests_properties(dsv41_kernels PROPERTIES LABELS "gpu;model")
+
+    add_executable(test_dsv41_engine tests/test_dsv41_engine.cu)
+    target_link_libraries(test_dsv41_engine PRIVATE nefon_core)
+    add_test(NAME dsv41_engine COMMAND test_dsv41_engine)
+    set_tests_properties(dsv41_engine PROPERTIES LABELS "gpu;model")
 
     add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)

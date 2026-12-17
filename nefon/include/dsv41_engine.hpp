@@ -1,0 +1,268 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "dsv41_config.hpp"
+#include "dsv41_kernels.cuh"
+#include "dsv41_tokenizer.hpp"
+#include "dsv41_weights.cuh"
+
+namespace hf {
+namespace dsv41 {
+
+struct Dsv41EngineOptions {
+    std::vector<int> gpus = {0, 1, 2, 3};
+    int max_seq_len = 131072;
+    int prefill_chunk = 4096;
+    int attn_tile_t = 512;
+    int moe_slice_t = 1024;
+    size_t vram_reserve_bytes = 2560ULL << 20;
+    size_t lru_safety_margin_bytes = 128ULL << 20;
+    bool enable_dspark = true;
+    float dspark_conf_threshold = 0.45f;
+    bool enable_photon = true;
+    int photon_compress = 8;
+    int photon_min_tokens = 4096;
+    int photon_tail_tokens = 512;
+    bool verbose = true;
+};
+
+struct Dsv41GenParams {
+    int max_tokens = 2048;
+    float temperature = 0.0f;
+    float top_p = 0.95f;
+    int top_k = 40;
+    bool use_dspark = true;
+    std::vector<int32_t> stop_token_ids;
+    std::function<bool(int32_t token_id)> on_token;
+};
+
+struct Dsv41GenResult {
+    std::vector<int32_t> gen_ids;
+    std::string finish_reason = "length";
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int prompt_tokens = 0;
+    int spec_steps = 0;
+    int spec_drafted = 0;
+    int spec_accepted = 0;
+    int decode_steps = 0;
+    bool used_photon = false;
+    bool aborted = false;
+};
+
+struct Dsv41KvState {
+    int max_seq_len = 0;
+    int pos = 0;
+    int dspark_pos = 0;
+
+    std::vector<float*> layer_ring_kv;
+    std::vector<int> layer_gpu_idx;
+
+    static constexpr int kNumKvSrc = 4;
+    static constexpr int kKvSrcLayers[kNumKvSrc] = {2, 8, 14, 20};
+    struct CompKvBuf {
+        int ratio = 1;
+        int owner_gpu = 0;
+        int clen = 0;
+        int cap = 0;
+        float* ckv = nullptr;
+        float* ik  = nullptr;
+        int mirror_gpu = -1;
+        int mirror_clen = 0;
+        float* mirror_ckv = nullptr;
+        float* mirror_ik  = nullptr;
+        bool has_half = false;
+        float* half_kvc = nullptr;
+        float* half_sc  = nullptr;
+        float* spec_kvc = nullptr;
+        float* spec_sc  = nullptr;
+    };
+    CompKvBuf comp[kNumKvSrc];
+
+    int dspark_gpu = 0;
+    float* dspark_ring_kv[3] = {};
+
+    static constexpr int kMaxSpecBackup = 8;
+    int bak_pos = 0;
+    int bak_clen[kNumKvSrc] = {};
+    bool bak_has_half[kNumKvSrc] = {};
+    float* bak_half_kvc[kNumKvSrc] = {};
+    float* bak_half_sc[kNumKvSrc] = {};
+    std::vector<float*> bak_layer_rings;
+    std::vector<int> bak_ring_slots;
+
+    void init(const Dsv41Weights& w, int max_seq);
+    void reset(const std::vector<cudaStream_t>& streams);
+    void release(const Dsv41Weights& w);
+    void save_spec_checkpoint(int n_tokens, const std::vector<cudaStream_t>& streams, const std::vector<int>& gpus);
+    void rollback_spec_checkpoint(int keep_pos, const std::vector<cudaStream_t>& streams, const std::vector<int>& gpus);
+};
+
+class Dsv41Engine {
+public:
+    Dsv41Engine() = default;
+    ~Dsv41Engine();
+
+    Dsv41Engine(const Dsv41Engine&) = delete;
+    Dsv41Engine& operator=(const Dsv41Engine&) = delete;
+
+    void init(const std::string& model_dir, const Dsv41EngineOptions& opts = {});
+    void release();
+    void reset();
+
+    void forward_trunk(
+        const int32_t* tokens,
+        int T,
+        bool need_all_logits,
+        std::vector<float>* host_logits = nullptr,
+        int max_layer_excl = -1,
+        bool capture_dspark_taps = true
+    );
+
+    bool prefill_prompt(
+        const int32_t* tokens,
+        int N,
+        std::vector<float>& last_logits,
+        bool allow_photon = true
+    );
+
+    Dsv41GenResult generate(
+        const std::vector<int32_t>& prompt_tokens,
+        const Dsv41GenParams& params
+    );
+
+    static int32_t sample_logits(
+        const float* logits,
+        int vocab_size,
+        float temperature,
+        float top_p,
+        int top_k,
+        uint64_t& rng_state
+    );
+
+    void dspark_seed(int p0, int n_rows, int tap_row_offset = 0);
+    void dspark_draft(
+        int32_t prev_tok,
+        int p0,
+        std::vector<int32_t>& out_tokens,
+        std::vector<float>& out_confs
+    );
+
+    const Dsv41Weights& weights() const { return weights_; }
+    const Dsv41Tokenizer& tokenizer() const { return tokenizer_; }
+    const Dsv41Config& config() const { return weights_.config(); }
+    const Dsv41EngineOptions& options() const { return opts_; }
+    const Dsv41KvState& kv_state() const { return kv_; }
+    void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
+        vram_hits = lru_hits = cold_misses = 0;
+        for (const auto& w : ws_) { vram_hits += w.stat_vram_hits; lru_hits += w.stat_lru_hits; cold_misses += w.stat_cold_misses; }
+    }
+
+private:
+    struct GpuActBuffers {
+        int device_id = 0;
+        float* h = nullptr;
+        float* pre = nullptr;
+        float* a_pre = nullptr;
+        float* a_post = nullptr;
+        float* a_comb = nullptr;
+        float* f_pre = nullptr;
+        float* f_post = nullptr;
+        float* f_comb = nullptr;
+        float* x_f32 = nullptr;
+        half*  x_f16 = nullptr;
+        float* y_f32 = nullptr;
+        float* qr = nullptr;
+        half*  qr_f16 = nullptr;
+        float* kv = nullptr;
+        half*  wo_cat = nullptr;
+        half*  wo_parts = nullptr;
+
+        float* q = nullptr;
+        float* o_attn = nullptr;
+        half*  o_f16 = nullptr;
+        float* kv_win_stage = nullptr;
+
+        float*   idx_work = nullptr;
+        size_t   idx_work_elems = 0;
+        uint8_t* cand_mask = nullptr;
+        int      cand_stride = 0;
+        int32_t* topk_idx = nullptr;
+        int32_t* moe_idx = nullptr;
+        float*   moe_w = nullptr;
+        half*    moe_sc = nullptr;
+
+        float2* rope_win = nullptr;
+        float2* rope_comp = nullptr;
+
+        uint8_t* eg_codes = nullptr;
+        uint8_t* eg_scales = nullptr;
+        half*    eg_e16 = nullptr;
+        float*   eg_kv = nullptr;
+
+        float* comp_scr = nullptr;
+        half*  comp_scr16 = nullptr;
+    };
+
+    void run_layer_range(
+        int l_begin,
+        int l_end_excl,
+        const int32_t* h_tokens,
+        int T,
+        int pos0,
+        bool capture_dspark_taps,
+        std::vector<int>& out_src_clen
+    );
+
+    void handoff_gpu(int src_gi, int dst_gi, int T, const std::vector<int>& src_clen, int cur_topk_cnt, bool copy_cand);
+    void compute_head_logits(int T, bool need_all_logits, std::vector<float>& host_logits);
+
+    Dsv41EngineOptions opts_;
+    Dsv41Tokenizer tokenizer_;
+    Dsv41Weights weights_;
+    Dsv41KvState kv_;
+    std::vector<Dsv41DeviceWorkspace> ws_;
+    std::vector<GpuActBuffers> gb_;
+    bool initialized_ = false;
+
+    __nv_bfloat16* d_embed_noise_last_ = nullptr;
+    __nv_bfloat16* d_embed_row_last_ = nullptr;
+    float* d_taps_last_ = nullptr;
+    int tap_cap_ = 0;
+    float* d_dspark_main_x_ = nullptr;
+    float* d_dspark_kv_tmp_ = nullptr;
+    float* d_dspark_h_ = nullptr;
+    float* d_dspark_pre_ = nullptr;
+    float* d_dspark_allkv_ = nullptr;
+    float* d_dspark_logits_ = nullptr;
+    float* d_dspark_m_logits_ = nullptr;
+    half*  d_dspark_m1_f16_ = nullptr;
+    float* d_dspark_conf_ = nullptr;
+    int32_t* d_dspark_tok_ = nullptr;
+    int32_t* h_dspark_tok_pin_ = nullptr;
+    float*   h_dspark_conf_pin_ = nullptr;
+
+    int32_t* d_tok_gpu0_ = nullptr;
+    float*   d_head_logits_last_ = nullptr;
+    int head_logits_cap_ = 0;
+
+    void*  h_bounce_ = nullptr;
+    size_t h_bounce_bytes_ = 0;
+    std::vector<uint8_t> eg_codes_host_[2];
+    std::vector<uint8_t> eg_scales_host_[2];
+    std::vector<int64_t> eg_row_ids_host_;
+    std::vector<int64_t> eg_flat_ids_[2];
+    std::vector<int32_t> token_history_;
+    std::vector<int> last_topk_cnt_per_gpu_;
+    bool last_have_cand_ = false;
+};
+
+} // namespace dsv41
+} // namespace hf
