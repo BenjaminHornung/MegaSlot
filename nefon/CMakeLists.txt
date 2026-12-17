@@ -95,6 +95,7 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/spec_decode/constrained_grammar.cpp
     csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
@@ -218,6 +219,12 @@ if(BUILD_TESTING)
     add_executable(test_server_helpers tests/test_server_helpers.cpp)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
     add_test(NAME server_helpers COMMAND test_server_helpers)
+
+    # Native C++20 constrained decoding: JSON object / JSON Schema / Qwen4 XML
+    # tool-call grammar, token bitmask cache, forced-token fast path (CPU).
+    add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)
+    target_link_libraries(test_poly_constrained_grammar PRIVATE nefon_core)
+    add_test(NAME poly_constrained_grammar COMMAND test_poly_constrained_grammar)
 
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
