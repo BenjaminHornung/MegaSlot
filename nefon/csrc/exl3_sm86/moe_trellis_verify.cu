@@ -4711,6 +4711,51 @@ static inline bool hip_fuse_epilogue_enabled(int fuse_override = -1) {
 }
 
 // ============================================================================
+// S2-MoE Safe Verify Expert Redirect (opt-in, speculative verify 2 <= M <= 8):
+//   Weak singleton tail slots (rank >= 2, batch freq == 1, w < thresh * top0) are
+//   redirected to an already batch-shared expert (freq >= 2) maximizing the token's
+//   router logit. Top-1/Top-2 slots and known super-experts are never redirected.
+//   M = 1 decode and M > 8 prefill paths stay 100% untouched.
+// ============================================================================
+struct S2MoeRedirectCfg {
+    int   en                = 0;      // 0 = disabled (bit-identical baseline)
+    float thresh            = 0.08f;  // relative to token top-0 weight, clamped [0, 0.25]
+    const uint8_t* super_expert_mask = nullptr; // optional [256], 1 = protected layer mask
+};
+
+static inline int s2_env_redirect() {
+    static const int v = []() {
+        const char* s = std::getenv("NEFON_S2_MOE_REDIRECT");
+        return (s != nullptr && std::atoi(s) != 0) ? 1 : 0; // cached, default OFF
+    }();
+    return v;
+}
+
+static inline float s2_env_thresh() {
+    static const float v = []() {
+        const char* s = std::getenv("NEFON_S2_MOE_THRESH");
+        const float raw = (s != nullptr) ? static_cast<float>(std::atof(s)) : 0.08f;
+        return std::max(0.0f, std::min(0.25f, raw));
+    }();
+    return v;
+}
+
+// s2_override: -1 = cached env, 0 = off, 1 = on.
+// thresh_override < 0 uses cached NEFON_S2_MOE_THRESH; explicit values clamp to [0, 0.25].
+static S2MoeRedirectCfg s2_make_cfg(
+    int M, int s2_override, float thresh_override, const uint8_t* super_expert_mask
+) {
+    S2MoeRedirectCfg cfg;
+    if (M < 2 || M > 8) return cfg; // leave M=1 and M>8 100% untouched
+    bool enable = false;
+    if (s2_override == 0) enable = false;
+    else if (s2_override > 0) enable = true;
+    else enable = (s2_env_redirect() != 0);
+    if (!enable) return cfg;
+    const float raw = (thresh_override >= 0.0f) ? thresh_override : s2_env_thresh();
+    const float safe = (raw == raw) ? raw : 0.08f;
+    cfg.en = 1;
+    cfg.thresh = std::max(0.0f, std::min(0.25f, safe));
     cfg.super_expert_mask = super_expert_mask;
     return cfg;
 }
