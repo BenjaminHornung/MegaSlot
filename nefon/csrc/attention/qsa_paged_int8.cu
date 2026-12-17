@@ -6931,10 +6931,14 @@ void launch_qsa_forward(
     }();
     static const int photon_comp_bias_l3 = []() {
         const char* s = std::getenv("HF_PHOTON_COMP_BIAS_L3");
-        return s ? std::atoi(s) : 0;
+        if (s) return std::atoi(s);
+        const char* dsa = std::getenv("HF_PHOTON_DSA");
+        return (dsa && std::atoi(dsa) != 0) ? 1 : 0;
     }();
     const float eff_comp_bias = (photon_comp_bias > 0.0f && !coarse_8x && kv.d_exact_blk_mask != nullptr && kv.d_lazy_max_blk != nullptr)
-        ? (photon_comp_bias_l3 ? (qsa_ord >= 3 ? photon_comp_bias : photon_comp_bias * 0.25f) : photon_comp_bias)
+        ? (photon_comp_bias_l3
+            ? (qsa_ord >= 3 ? photon_comp_bias : (qsa_ord == 2 ? photon_comp_bias * 0.55f : photon_comp_bias * 0.25f))
+            : photon_comp_bias)
         : 0.0f;
     if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
         const size_t l_tile_stride = static_cast<size_t>(kv.kvarn_num_tiles) * 2ULL * kv.kvarn_tile_bytes;
