@@ -552,6 +552,7 @@ void Dsv41Weights::load(const std::string& model_dir, const Dsv41LoadOptions& op
 
     // Partition 40 layers across GPUs cleanly:
     // On 4 GPUs: [0..7], [8..15], [16..29] (includes all 8 2bpw layers), [30..39 + head + mtp]
+    if (opts.max_layers > 0 && opts.max_layers < cfg_.num_hidden_layers) cfg_.num_hidden_layers = opts.max_layers;
     layer_gpu_idx_.resize(cfg_.num_hidden_layers);
     if (ng == 4 && cfg_.num_hidden_layers == 40) {
         for (int l = 0; l < 40; ++l) {

@@ -293,6 +293,7 @@ struct Dsv41LoadOptions {
     bool load_engram = true;
     int engram_io_threads = 8;
     size_t engram_cache_rows = 2097152;   // ~554 MB clock row cache
+    int max_layers = -1;                  // -1 = all layers
     bool verbose = true;
 };
 
