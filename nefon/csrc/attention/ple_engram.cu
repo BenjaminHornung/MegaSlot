@@ -432,6 +432,230 @@ void ple_conv_update_tail_kernel(
     for (int i = 0; i < S; ++i) conv_state_out[c * S + i] = h[i];
 }
 
+// ============================================================================
+// PLE Per-Row Symmetric INT8 Quantization + INT8 Key/Value Projection (NEFON_PLE_PROJ_INT8)
+// ============================================================================
+// Portable FP16/INT8 8-element inner product matching fused_hc_rmsnorm_wht128.cu:
+// HIP gfx1100 uses hardware v_dot2_f32_f16 (__builtin_amdgcn_fdot2 on _Float16x2),
+// CUDA converts to FP32 FMA. No __CUDA_ARCH__ guards or ambiguous half overloads.
+__device__ __forceinline__ float ple_dot8_i8_f16(uint2 w8, uint4 x8) {
+    const int8_t* wb = reinterpret_cast<const int8_t*>(&w8);
+#if defined(__HIP_PLATFORM_AMD__)
+    using ple_f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+    const ple_f16x2_t w0 = {static_cast<_Float16>(wb[0]), static_cast<_Float16>(wb[1])};
+    const ple_f16x2_t w1 = {static_cast<_Float16>(wb[2]), static_cast<_Float16>(wb[3])};
+    const ple_f16x2_t w2 = {static_cast<_Float16>(wb[4]), static_cast<_Float16>(wb[5])};
+    const ple_f16x2_t w3 = {static_cast<_Float16>(wb[6]), static_cast<_Float16>(wb[7])};
+    float acc = __builtin_amdgcn_fdot2(w0, *reinterpret_cast<const ple_f16x2_t*>(&x8.x), 0.0f, false);
+    acc       = __builtin_amdgcn_fdot2(w1, *reinterpret_cast<const ple_f16x2_t*>(&x8.y), acc,  false);
+    acc       = __builtin_amdgcn_fdot2(w2, *reinterpret_cast<const ple_f16x2_t*>(&x8.z), acc,  false);
+    return      __builtin_amdgcn_fdot2(w3, *reinterpret_cast<const ple_f16x2_t*>(&x8.w), acc,  false);
+#else
+    const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&x8.x));
+    const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&x8.y));
+    const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&x8.z));
+    const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&x8.w));
+    return fmaf(static_cast<float>(wb[0]), x0.x, fmaf(static_cast<float>(wb[1]), x0.y,
+           fmaf(static_cast<float>(wb[2]), x1.x, fmaf(static_cast<float>(wb[3]), x1.y,
+           fmaf(static_cast<float>(wb[4]), x2.x, fmaf(static_cast<float>(wb[5]), x2.y,
+           fmaf(static_cast<float>(wb[6]), x3.x, static_cast<float>(wb[7]) * x3.y)))))));
+#endif
+}
+
+__device__ __forceinline__ int ple_quant_i8(float x, float scale) {
+    const int q = static_cast<int>(rintf(x / scale));
+    return (q > 127) ? 127 : ((q < -127) ? -127 : q);
+}
+
+// One 256-thread CTA per row: reduce row amax -> scale[r] -> symmetric INT8 clamp.
+__global__ __launch_bounds__(256)
+void quantize_rowwise_f16_to_i8_kernel(
+    const half* __restrict__ src_f16,
+    int8_t* __restrict__ dst_i8,
+    float* __restrict__ dst_scale,
+    int rows,
+    int cols
+) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const half* srow = src_f16 + static_cast<size_t>(row) * cols;
+
+    float amax = 0.0f;
+    for (int base = tid * 8; base < cols; base += 256 * 8) {
+        const uint4 v = *reinterpret_cast<const uint4*>(srow + base);
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
+        const float m0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+        const float m1 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)));
+        amax = fmaxf(amax, fmaxf(m0, m1));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
+    }
+    __shared__ float s_amax[8];
+    if (lane == 0) s_amax[warp] = amax;
+    __syncthreads();
+    if (tid == 0) {
+        float m = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, s_amax[i]);
+        s_amax[0] = (m > 0.0f) ? (m / 127.0f) : 1.0f;
+        dst_scale[row] = s_amax[0];
+    }
+    __syncthreads();
+
+    const float sc = s_amax[0];
+    int8_t* drow = dst_i8 + static_cast<size_t>(row) * cols;
+    for (int base = tid * 8; base < cols; base += 256 * 8) {
+        const uint4 v = *reinterpret_cast<const uint4*>(srow + base);
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
+        drow[base + 0] = static_cast<int8_t>(ple_quant_i8(f0.x, sc));
+        drow[base + 1] = static_cast<int8_t>(ple_quant_i8(f0.y, sc));
+        drow[base + 2] = static_cast<int8_t>(ple_quant_i8(f1.x, sc));
+        drow[base + 3] = static_cast<int8_t>(ple_quant_i8(f1.y, sc));
+        drow[base + 4] = static_cast<int8_t>(ple_quant_i8(f2.x, sc));
+        drow[base + 5] = static_cast<int8_t>(ple_quant_i8(f2.y, sc));
+        drow[base + 6] = static_cast<int8_t>(ple_quant_i8(f3.x, sc));
+        drow[base + 7] = static_cast<int8_t>(ple_quant_i8(f3.y, sc));
+    }
+}
+
+void quantize_rowwise_f16_to_i8(
+    const half* src_f16,
+    int rows,
+    int cols,
+    int8_t* dst_i8,
+    float* dst_scale,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 7) != 0) {
+        throw std::runtime_error("quantize_rowwise_f16_to_i8: cols must be a multiple of 8");
+    }
+    quantize_rowwise_f16_to_i8_kernel<<<rows, 256, 0, stream>>>(
+        src_f16, dst_i8, dst_scale, rows, cols);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void quantize_ple_proj_i8(PLEWeights& ple, StaticGpuArena& arena, cudaStream_t stream) {
+    if (ple.key_proj == nullptr || ple.value_proj == nullptr) {
+        throw std::runtime_error("quantize_ple_proj_i8: FP16 key_proj/value_proj must be loaded first");
+    }
+    constexpr int K  = ModelConfig::PLE_EMBED_DIM; // 2048
+    constexpr int NK = ModelConfig::HC_FLAT_DIM;   // 8192
+    constexpr int NV = ModelConfig::HIDDEN_SIZE;   // 2048
+    int8_t* key_i8 = arena.alloc_typed<int8_t>(static_cast<size_t>(NK) * K, "ple.key_proj.i8");
+    float*  key_sc = arena.alloc_typed<float>(NK, "ple.key_proj.i8_scale");
+    int8_t* val_i8 = arena.alloc_typed<int8_t>(static_cast<size_t>(NV) * K, "ple.value_proj.i8");
+    float*  val_sc = arena.alloc_typed<float>(NV, "ple.value_proj.i8_scale");
+    quantize_rowwise_f16_to_i8(ple.key_proj, NK, K, key_i8, key_sc, stream);
+    quantize_rowwise_f16_to_i8(ple.value_proj, NV, K, val_i8, val_sc, stream);
+    ple.key_proj_i8 = key_i8;
+    ple.key_proj_scale = key_sc;
+    ple.value_proj_i8 = val_i8;
+    ple.value_proj_scale = val_sc;
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+// Fused graph-safe INT8 GEMV/GEMM for PLE key_proj [8192, 2048] + value_proj [2048, 2048].
+// Same warp-per-row layout as the FP16 decode kernel, with per-row scale applied once after reduction.
+template <int M_FIXED>
+__global__ __launch_bounds__(256)
+void ple_key_val_proj_decode_i8_kernel(
+    const half* __restrict__ emb_f16,            // [M, 2048]
+    const int8_t* __restrict__ key_proj_i8,      // [8192, 2048]
+    const float* __restrict__ key_proj_scale,    // [8192]
+    const int8_t* __restrict__ value_proj_i8,    // [2048, 2048]
+    const float* __restrict__ value_proj_scale,  // [2048]
+    float* __restrict__ key_out,                 // [M, 8192]
+    float* __restrict__ val_out                  // [M, 2048]
+) {
+    constexpr int K  = ModelConfig::PLE_EMBED_DIM; // 2048
+    constexpr int NK = ModelConfig::HC_FLAT_DIM;   // 8192
+    const int warp = threadIdx.x >> 5;             // 0..7
+    const int lane = threadIdx.x & 31;             // 0..31
+    const int row  = blockIdx.x * 8 + warp;        // 0..10239
+    if (row >= NK + ModelConfig::HIDDEN_SIZE) return;
+
+    const bool is_val = (row >= NK);
+    const int local_row = is_val ? (row - NK) : row;
+    const int8_t* w_row = (is_val ? value_proj_i8 : key_proj_i8) + static_cast<size_t>(local_row) * K;
+    const float w_scale = (is_val ? value_proj_scale : key_proj_scale)[local_row];
+
+    float acc[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    #pragma unroll 2
+    for (int base = 0; base < K; base += 256) {
+        const int col = base + lane * 8;
+        const uint2 wv = __ldg(reinterpret_cast<const uint2*>(w_row + col));
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
+                emb_f16 + static_cast<size_t>(m) * K + col));
+            acc[m] += ple_dot8_i8_f16(wv, xv);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) {
+            const float scaled = v * w_scale;
+            if (is_val) val_out[static_cast<size_t>(m) * ModelConfig::HIDDEN_SIZE + local_row] = scaled;
+            else        key_out[static_cast<size_t>(m) * NK + local_row] = scaled;
+        }
+    }
+}
+
+static void launch_ple_key_val_proj_decode_i8(
+    const half* emb_f16,            // [M, PLE_EMBED_DIM]
+    const int8_t* key_proj_i8,      // [HC_FLAT_DIM, PLE_EMBED_DIM]
+    const float* key_proj_scale,    // [HC_FLAT_DIM]
+    const int8_t* value_proj_i8,    // [HIDDEN_SIZE, PLE_EMBED_DIM]
+    const float* value_proj_scale,  // [HIDDEN_SIZE]
+    float* key_out,                 // [M, HC_FLAT_DIM]
+    float* val_out,                 // [M, HIDDEN_SIZE]
+    int M,
+    cudaStream_t stream
+) {
+    const int total_rows = ModelConfig::HC_FLAT_DIM + ModelConfig::HIDDEN_SIZE; // 10,240
+    // Chunk in <=8-token blocks: covers M=1 decode, M<=8 verify, and M>8 prefill with
+    // 2x lower weight traffic (20 MiB INT8 vs 40 MiB FP16 per token block).
+    for (int off = 0; off < M; off += 8) {
+        const int mb = std::min(8, M - off);
+        auto dispatch_ple_i8 = [&]<int MF>() {
+            ple_key_val_proj_decode_i8_kernel<MF><<<total_rows / 8, 256, 0, stream>>>(
+                emb_f16 + static_cast<size_t>(off) * ModelConfig::PLE_EMBED_DIM,
+                key_proj_i8, key_proj_scale,
+                value_proj_i8, value_proj_scale,
+                key_out + static_cast<size_t>(off) * ModelConfig::HC_FLAT_DIM,
+                val_out + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE);
+        };
+        switch (mb) {
+            case 1: dispatch_ple_i8.template operator()<1>(); break;
+            case 2: dispatch_ple_i8.template operator()<2>(); break;
+            case 3: dispatch_ple_i8.template operator()<3>(); break;
+            case 4: dispatch_ple_i8.template operator()<4>(); break;
+            case 5: dispatch_ple_i8.template operator()<5>(); break;
+            case 6: dispatch_ple_i8.template operator()<6>(); break;
+            case 7: dispatch_ple_i8.template operator()<7>(); break;
+            default: dispatch_ple_i8.template operator()<8>(); break;
+        }
+    }
+}
+
 // Fused graph-safe FP16 GEMV for PLE key_proj [8192, 2048] + value_proj [2048, 2048] (M <= 8)
 // Replaces 2 cuBLAS calls so the M=1 CUDA Graph has ZERO cuBLAS dependencies!
 // Grid: 10240/4 = 2560? Better: 10240/8 = 1280 CTAs (4 warps/CTA = 1 warp/row, 256 threads/CTA -> 8 rows/CTA = 1280 CTAs!)
@@ -566,8 +790,16 @@ void launch_ple_engram_forward(
     // 2. Project key [M, 8192] = emb @ key_proj^T and value [M, 2048] = emb @ value_proj^T
     // 3. Norm key/query -> per-stream dot -> signed_sqrt gate -> gated value -> conv norm
     dim3 grid_mh(M, ModelConfig::HC_MULT);
-    if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK) {
-        launch_ple_key_val_proj_decode(emb_f16, ple.key_proj, ple.value_proj, key_f32, val_f32, M, stream);
+    const bool use_ple_i8 = (ple.key_proj_i8 != nullptr && ple.key_proj_scale != nullptr &&
+                             ple.value_proj_i8 != nullptr && ple.value_proj_scale != nullptr);
+    if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK || use_ple_i8) {
+        if (use_ple_i8) {
+            launch_ple_key_val_proj_decode_i8(
+                emb_f16, ple.key_proj_i8, ple.key_proj_scale,
+                ple.value_proj_i8, ple.value_proj_scale, key_f32, val_f32, M, stream);
+        } else {
+            launch_ple_key_val_proj_decode(emb_f16, ple.key_proj, ple.value_proj, key_f32, val_f32, M, stream);
+        }
         ple_norm_dot_gate_kernel<float><<<grid_mh, 256, 0, stream>>>(
             key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
         ple_gate_and_conv_norm_kernel<float><<<grid_mh, 256, 0, stream>>>(

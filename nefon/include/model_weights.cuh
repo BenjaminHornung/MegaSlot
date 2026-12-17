@@ -36,6 +36,10 @@ struct GatedResidualWeights {
 struct PLEWeights {
     const half* key_proj = nullptr;       // [8192, 2048] fp16
     const half* value_proj = nullptr;     // [2048, 2048] fp16
+    const int8_t* key_proj_i8 = nullptr;       // [8192, 2048] per-row symmetric INT8 (nullable)
+    const float*  key_proj_scale = nullptr;    // [8192] fp32 per-row scale (amax / 127)
+    const int8_t* value_proj_i8 = nullptr;     // [2048, 2048] per-row symmetric INT8 (nullable)
+    const float*  value_proj_scale = nullptr;  // [2048] fp32 per-row scale (amax / 127)
     const float* norm_key_p1 = nullptr;   // [8192] fp32 pre-added (raw + 1.0)
     const float* norm_query_p1 = nullptr; // [8192] fp32 pre-added (raw + 1.0)
     const float* norm_conv_p1 = nullptr;  // [8192] fp32 pre-added (raw + 1.0)

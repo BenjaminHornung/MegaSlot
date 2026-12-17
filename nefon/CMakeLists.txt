@@ -167,7 +167,7 @@ if(BUILD_TESTING)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
-            tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu tests/test_df2_fused_kv.cu tests/test_pure_lru.cu tests/test_hip_nt_parity.cu tests/test_mtp_window_ring.cu tests/test_mtp_fast_draft.cu
+            tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu tests/test_df2_fused_kv.cu tests/test_pure_lru.cu tests/test_hip_nt_parity.cu tests/test_mtp_window_ring.cu tests/test_mtp_fast_draft.cu tests/test_ple_int8_parity.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -273,6 +273,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_mtp_fast_draft PRIVATE nefon_core)
     add_test(NAME mtp_fast_draft COMMAND test_mtp_fast_draft)
     set_tests_properties(mtp_fast_draft PROPERTIES LABELS "gpu")
+
+    # PLE per-row symmetric INT8 projection parity (quantizer + full M=1/4/32 forward + FP16 fallback).
+    add_executable(test_ple_int8_parity tests/test_ple_int8_parity.cu)
+    target_link_libraries(test_ple_int8_parity PRIVATE nefon_core)
+    add_test(NAME ple_int8_parity COMMAND test_ple_int8_parity)
+    set_tests_properties(ple_int8_parity PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
