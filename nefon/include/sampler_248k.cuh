@@ -66,4 +66,17 @@ void launch_apply_token_bitmask(
     cudaStream_t stream
 );
 
+// Greedy argmax over `M` rows of `[M, V]` FP32 logits -> lowest-index winning
+// vocab IDs `[M]` (int32). When `d_scratch` (>= M * 128 * 8 bytes) is supplied,
+// dispatches a 2-stage multi-CTA reduction (128 CTAs/row, matching engine.cu's
+// launch_fast_argmax_vocab); otherwise falls back to the 1-CTA/row kernel.
+void launch_argmax_i32_vocab(
+    const float* d_logits,
+    int32_t* d_out_ids,
+    int M,
+    int V,
+    cudaStream_t stream,
+    void* d_scratch = nullptr
+);
+
 } // namespace hf

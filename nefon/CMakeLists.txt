@@ -203,7 +203,7 @@ if(BUILD_TESTING)
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
             tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu
-            tests/test_fixed_frame_kv.cu
+            tests/test_fixed_frame_kv.cu tests/test_mtp_fast_draft.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -334,6 +334,12 @@ if(BUILD_TESTING)
     add_executable(test_bounded_log_mass_bias tests/test_bounded_log_mass_bias.cpp)
     target_include_directories(test_bounded_log_mass_bias PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME bounded_log_mass_bias COMMAND test_bounded_log_mass_bias)
+
+    # Fast MTP draft: zero-sync GPU token chain and BF16 embed gather.
+    add_executable(test_mtp_fast_draft tests/test_mtp_fast_draft.cu)
+    target_link_libraries(test_mtp_fast_draft PRIVATE nefon_core)
+    add_test(NAME mtp_fast_draft COMMAND test_mtp_fast_draft)
+    set_tests_properties(mtp_fast_draft PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
