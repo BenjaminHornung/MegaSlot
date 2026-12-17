@@ -2,6 +2,7 @@
 
 #include "gguf_loader.hpp"
 #include "qwen4exp_config.hpp"
+#include "moe_warm_pin.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -23,12 +24,15 @@ struct MoeCacheStats {
     uint64_t ram_misses  = 0;
     uint64_t nvme_misses = 0;
     uint64_t dma_bytes   = 0;
+    uint64_t warm_pin_hits = 0; // promotions served straight from the pinned mirror
     size_t vram_bytes    = 0;
     size_t ram_bytes     = 0;
     size_t nvme_bytes    = 0;
+    size_t warm_pin_bytes = 0;  // reserved pinned mirror budget
     int total_experts    = 0;
     int vram_slots       = 0;
     int ram_experts      = 0;
+    int warm_pin_entries = 0;
 };
 
 // Three-Tier MoE Expert Pool for Qwen3.8-Flash-Next (48 layers x 512 experts):
@@ -125,7 +129,13 @@ public:
         stats_.ram_misses = 0;
         stats_.nvme_misses = 0;
         stats_.dma_bytes = 0;
+        stats_.warm_pin_hits = 0;
     }
+
+    // Warm-Pin planner (NEFON_MOE_WARM_PIN_MIB): exposed for telemetry and tests.
+    const hf::moepin::WarmPinPlanner& warm_pin() const { return warm_pin_; }
+    // EXPDEC LDS activation staging (NEFON_EXPDEC) resolved at init().
+    bool expdec_enabled() const { return expdec_stage_; }
 
 private:
     struct LayerDesc {
@@ -133,6 +143,7 @@ private:
         size_t gate_bytes = 0, up_bytes = 0, down_bytes = 0;
         size_t off_gate = 0, off_up = 0, off_down = 0;
         size_t packed_bytes = 0; // align256(gate) + align256(up) + align256(down)
+        int layer_idx = -1;      // Warm-Pin key component
 
         // Tier 2 (NVMe mmap raw pointers into GgufLoader shards)
         const uint8_t* mmap_gate = nullptr;
@@ -215,6 +226,19 @@ private:
     std::atomic<bool> inference_active_{false};
     std::atomic<size_t> ram_prefetched_bytes_{0};
     std::thread prefetch_thread_;
+
+    // Warm-Pin mirror (NEFON_MOE_WARM_PIN_MIB=0 -> disabled, no buffer, no thread
+    // work). h_warm_pin_ is `capacity * max_packed_bytes_` of pinned host RAM
+    // holding pre-packed copies of the hottest experts that are outside VRAM.
+    hf::moepin::WarmPinPlanner warm_pin_;
+    uint8_t* h_warm_pin_ = nullptr;
+    void warm_pin_init(size_t max_packed_bytes);
+    // Fills up to `max_experts` mirror slots from the hottest cold experts of
+    // each layer. Runs on the idle prefetch worker only.
+    int warm_pin_fill_step(int max_experts);
+    void warm_pin_release();
+    // EXPDEC opt-in resolved once at init() (NEFON_EXPDEC=1).
+    bool expdec_stage_ = false;
 
     // Async DMA infrastructure + ping-pong pinned host bounce ring (2 x 32 slots = 64)
     static constexpr int WAVE_SLOTS   = 32;

@@ -139,6 +139,9 @@ struct EngineRuntimeConfig {
     std::string kv_cache_mode = "int8";
     // Continuous batching concurrent request slots (0 = auto: 4 on discrete GPU >= 20 GiB INT8 KV, else 1; 1 = off; 2..8 = explicit)
     int max_batch_slots = 0;
+    // Opt-in multi-slot batch-MTP speculative lane (--batch-mtp / NEFON_BATCH_MTP=1).
+    // Off by default: the B=1..8 batch graph and the solo --mtp path stay untouched.
+    bool batch_mtp = false;
     // Host RAM budget (GiB) for Tier-1 MoE offloading / background page-cache warming (qwen4exp; 0 = auto)
     size_t moe_ram_gib = 0;
     // Optional PEFT QSA LoRA adapter directory (adapter_config.json + adapter_model.safetensors)

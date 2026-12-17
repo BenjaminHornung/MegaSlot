@@ -12,6 +12,8 @@
 
 #include "hyperfold_config.hpp"
 #include "evict_planner.hpp"
+#include "batch_spec_planner.hpp"
+#include "ple_ahead.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "model_weights.cuh"
@@ -356,6 +358,38 @@ public:
         int64_t* out_tokens
     );
 
+    // --- Multi-slot batch-MTP speculative decode (NEFON_BATCH_MTP=1 / --batch-mtp) ---
+    // Opt-in lane on top of the B=1..8 continuous-batching graph. Per step the
+    // adaptive draft-width ladder decides how many draft tokens each slot gets,
+    // fixed graph buckets {1,2,4,6,8} group the batched slots, and every slot
+    // keeps its own accepted-token count, GDN/QSA rollback/commit offset and KV
+    // position. With the flag off `forward_batch_mtp_decode` is a straight
+    // forward to forward_batch_decode and nothing else changes.
+    bool batch_mtp_enabled() const { return batch_spec_cfg_.enabled; }
+
+    struct BatchMtpStep {
+        int32_t emitted_count[MAX_BATCH_SLOTS]   = {};  // tokens emitted per slot this step
+        int32_t accepted_drafts[MAX_BATCH_SLOTS] = {};  // verified draft positions per slot
+        int64_t emitted[MAX_BATCH_SLOTS][DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
+        int32_t bucket   = 1;   // graph bucket this step mapped onto
+        int32_t groups   = 0;   // number of batch groups launched
+        int32_t drafting = 0;   // slots that ran a speculative verify window
+    };
+
+    void forward_batch_mtp_decode(
+        const int32_t* slot_ids,
+        const int64_t* tokens,
+        const SamplingParams* params,
+        const uint64_t* step_counters,
+        int B,
+        BatchMtpStep* out
+    );
+
+    // Telemetry: last batch-MTP plan (ladder widths / bucket) for /metrics style output.
+    const hf::batchspec::Plan& last_batch_spec_plan() const { return last_batch_plan_; }
+    const hf::pleahead::PleAheadWorker& ple_ahead() const { return ple_ahead_; }
+    bool ple_ahead_enabled() const { return ple_ahead_cfg_; }
+
     int seq_len() const { return kv_.seq_len; }
     int max_context_tokens() const { return kv_.max_tokens; }
     size_t vram_total_mib() const { return arena_.capacity() >> 20; }
@@ -650,6 +684,23 @@ private:
     EvictPlanner evict_planner_;
     void init_evict_planner();
     void profile_evict_costs();
+
+    // Multi-slot batch-MTP lane (see forward_batch_mtp_decode()).
+    static_assert(hf::batchspec::MAX_SLOTS == MAX_BATCH_SLOTS,
+                  "batch_spec_planner MAX_SLOTS must match HyperFoldEngine::MAX_BATCH_SLOTS");
+    hf::batchspec::Config      batch_spec_cfg_{};
+    hf::batchspec::SlotState   spec_slots_[MAX_BATCH_SLOTS] = {};
+    hf::batchspec::Plan        last_batch_plan_{};
+    void init_batch_spec();
+
+    // PLE-AHEAD worker (NEFON_PLE_AHEAD=1): packs the next token's PLE rows
+    // while the current step is still finishing on the GPU.
+    hf::pleahead::PleAheadWorker ple_ahead_;
+    bool ple_ahead_cfg_ = false;
+    void init_ple_ahead();
+    // Queue the next M=1 packet's PLE rows / consume a matching prefetched packet.
+    void ple_ahead_request(const int64_t hist3[3]);
+    bool ple_ahead_take(const int64_t hist3[3], void* embed_dst, int16_t* ngram_dst);
 
     // CacheScout worker + install gate (gate serializes only brief host-RAM ring installs).
     void prefetch_one_block_(const Hash128& hash, const std::atomic<bool>& stop);

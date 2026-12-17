@@ -1,5 +1,6 @@
 #include "host_hugepage_dma.cuh"
 #include "arena_allocator.cuh"
+#include "host_thp_guard.hpp"
 #if defined(NEFON_USE_HIP)
 #include "hip_uma_guard.hpp"
 #endif
@@ -42,12 +43,13 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
 #elif defined(NEFON_USE_HIP)
     // On Linux AMD KFD (especially gfx1103 / gfx1150 UMA APUs), THP / hugepages on
     // hipHostRegister userptr buffers can trigger amdgpu MES queue-eviction resets.
+    // NEFON_ALLOW_THP=1 opts back into kernel THP behaviour (see host_thp_guard.hpp).
     (void)strict_hugepages;
     void* ptr = nullptr;
     if (posix_memalign(&ptr, HUGEPAGE_2M, aligned) != 0) {
         throw std::runtime_error("posix_memalign failed for " + std::to_string(aligned >> 20) + " MiB");
     }
-    hf::hip_uma::advise_no_thp_linux(ptr, aligned);
+    hf::hostmem::advise_no_thp(ptr, aligned);
     std::memset(ptr, 0, aligned);
     r.ptr = ptr;
     r.bytes = aligned;
@@ -68,7 +70,14 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
         if (posix_memalign(&ptr, HUGEPAGE_2M, aligned) != 0) {
             throw std::runtime_error("posix_memalign failed for " + std::to_string(aligned >> 20) + " MiB");
         }
-        madvise(ptr, aligned, MADV_HUGEPAGE);
+        // Long-running pools: keep khugepaged off these pages so the DMA path is
+        // never blocked behind a THP compaction stall. NEFON_ALLOW_THP=1 restores
+        // the upstream MADV_HUGEPAGE hint.
+        if (hf::hostmem::allow_thp()) {
+            madvise(ptr, aligned, MADV_HUGEPAGE);
+        } else {
+            hf::hostmem::advise_no_thp(ptr, aligned);
+        }
         std::memset(ptr, 0, aligned);
         r.ptr = ptr;
         r.bytes = aligned;
@@ -115,6 +124,7 @@ HugePageRegion HostHugePageDma::alloc_mmap_file(const std::string& path, size_t 
         close(fd);
         throw std::runtime_error("HostHugePageDma: mmap failed for prefix ring file: " + path);
     }
+    hf::hostmem::advise_no_thp(ptr, aligned); // file-backed ring: no khugepaged churn
     r.ptr          = ptr;
     r.bytes        = aligned;
     r.is_mmap_file = true;
@@ -211,15 +221,24 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
                                 cudaHostAllocDefault));
     h_uids_scratch_.resize(max_rows);
 
+    // Keep the DMA staging pages on 4 KB pages: these are written and read every
+    // token, so a khugepaged merge in the middle of a decode step is a visible stall.
+    hf::hostmem::advise_no_thp(h_embed_stage_,
+                              static_cast<size_t>(max_tokens_) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16));
+    hf::hostmem::advise_no_thp(h_ngram_stage_, max_rows * ModelConfig::PLE_ROW_BYTES);
+    hf::hostmem::advise_no_thp(h_ngram_inv_stage_, max_rows * sizeof(int32_t));
+    hf::hostmem::advise_no_thp(h_ngram_heads_stage_, max_rows * sizeof(int32_t));
+
     std::fprintf(stderr,
                  "[HostDMA] Pinned 2MB HugePages ready: ngram=%.2f GiB (%s), embed=%.2f GiB (%s), "
-                 "prefix_ring=%.1f GiB (%s), tier2_kv=%.1f GiB\n",
+                 "prefix_ring=%.1f GiB (%s), tier2_kv=%.1f GiB, thp_guard=%s\n",
                  double(ngram_region_.bytes) / double(1ULL << 30),
                  mmap_ngram_ ? "ssd-mmap" : (ngram_region_.is_hugetlb ? "hugetlb" : "thp"),
                  double(embed_region_.bytes) / double(1ULL << 30), embed_region_.is_hugetlb ? "hugetlb" : "thp",
                  double(prefix_ring_region_.bytes) / double(1ULL << 30),
                  prefix_ring_region_.is_mmap_file ? "ssd-mmap" : (prefix_ring_region_.bytes ? "ram" : "off"),
-                 double(tier2_kv_region_.bytes) / double(1ULL << 30));
+                 double(tier2_kv_region_.bytes) / double(1ULL << 30),
+                 hf::hostmem::allow_thp() ? "off(NEFON_ALLOW_THP=1)" : "on");
 }
 
 void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDesc>& shards) {
@@ -280,6 +299,9 @@ void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDe
                 throw std::runtime_error("HostHugePageDma: mmap failed for " + s.path);
             }
             madvise(addr, fsize, MADV_RANDOM);
+            // SSD-mmap n-gram table: THP on a read-only multi-GiB mapping only adds
+            // khugepaged work and page-fault latency spikes during long runs.
+            hf::hostmem::advise_no_thp(addr, fsize);
             fidx = ngram_mmap_files_.size();
             ngram_mmap_files_.push_back({fd, addr, fsize});
             path_to_idx.emplace(s.path, fidx);

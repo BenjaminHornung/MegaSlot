@@ -1,6 +1,7 @@
 #include "qwen4exp_moe.cuh"
 #include "ggml_quants.cuh"
 #include "arena_allocator.cuh"
+#include "host_thp_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -44,6 +45,12 @@ static size_t detect_available_ram_bytes() {
         if (key == "MemAvailable:") return kb * 1024ULL;
     }
     return 16ULL << 30;
+}
+
+// NEFON_EXPDEC=1 opts the grouped verify kernels into LDS activation staging.
+static bool expdec_from_env() {
+    const char* s = std::getenv("NEFON_EXPDEC");
+    return s != nullptr && std::strcmp(s, "1") == 0;
 }
 
 struct MoeM1DescDev {
@@ -296,10 +303,83 @@ void Qwen4ExpMoePool::run_cpu_m1_misses(
     dispatch(2);
 }
 
+// --- Warm-Pin mirror (NEFON_MOE_WARM_PIN_MIB) --------------------------------
+// A bounded pinned host-RAM pool holding pre-packed [gate|up|down] copies of the
+// hottest experts that are currently outside VRAM. Filled only while inference is
+// idle, consumed by the promotion path so a Tier-0 fill is a single pinned H2D
+// instead of three disk-faulting mmap copies.
+void Qwen4ExpMoePool::warm_pin_release() {
+    if (h_warm_pin_ != nullptr) {
+        (void)cudaFreeHost(h_warm_pin_);
+        h_warm_pin_ = nullptr;
+    }
+    warm_pin_.clear();
+    warm_pin_.configure(hf::moepin::Config{}); // capacity 0 -> disabled fast path
+    stats_.warm_pin_bytes   = 0;
+    stats_.warm_pin_entries = 0;
+}
+
+void Qwen4ExpMoePool::warm_pin_init(size_t max_packed_bytes) {
+    warm_pin_release();
+    hf::moepin::Config wp = hf::moepin::from_env(max_packed_bytes);
+    const int cap = warm_pin_.configure(wp);
+    if (cap <= 0) return;
+
+    const size_t bytes = size_t(cap) * max_packed_bytes;
+    if (cudaHostAlloc(&h_warm_pin_, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        (void)cudaGetLastError();
+        warm_pin_.configure(hf::moepin::Config{});
+        h_warm_pin_ = nullptr;
+        std::printf("[Qwen4ExpMoE] Warm-Pin: cudaHostAlloc(%.1f MiB) failed, mirror disabled\n",
+                    double(bytes) / (1024.0 * 1024.0));
+        return;
+    }
+    // Same THP contract as the rest of the host pools: never let khugepaged sit
+    // between a decode step and its DMA source.
+    hf::hostmem::advise_no_thp(h_warm_pin_, bytes);
+    stats_.warm_pin_bytes = bytes;
+    std::printf("[Qwen4ExpMoE] Warm-Pin mirror: %.1f MiB pinned (%d expert slots x %.0f KiB)\n",
+                double(bytes) / (1024.0 * 1024.0), cap, double(max_packed_bytes) / 1024.0);
+}
+
+int Qwen4ExpMoePool::warm_pin_fill_step(int max_experts) {
+    if (h_warm_pin_ == nullptr || !warm_pin_.enabled() || max_experts <= 0) return 0;
+    int filled = 0;
+    for (int l = 0; l < static_cast<int>(layers_.size()) && filled < max_experts; ++l) {
+        auto& ld = layers_[l];
+        while (filled < max_experts) {
+            // Hottest expert of this layer that is not in VRAM and not mirrored yet.
+            int best = -1, best_hits = 0;
+            for (int e = 0; e < static_cast<int>(ld.expert_to_slot.size()); ++e) {
+                if (ld.expert_to_slot[e] >= 0) continue;
+                if (warm_pin_.lookup(l, e)) continue;
+                const int hits = static_cast<int>(ld.ram_miss_hits[e]);
+                if (hits > best_hits) { best_hits = hits; best = e; }
+            }
+            if (best < 0) break;
+            // Smaller rank = hotter: protect frequently missed experts from eviction.
+            const int rank = 255 - std::min(255, best_hits);
+            int ev_layer = -1, ev_expert = -1;
+            const int slot = warm_pin_.admit(l, best, rank, &ev_layer, &ev_expert);
+            (void)ev_layer;
+            (void)ev_expert;
+            if (slot < 0) break;
+            uint8_t* dst = h_warm_pin_ + warm_pin_.slot_offset(slot);
+            std::memcpy(dst + ld.off_gate, ld.mmap_gate + size_t(best) * ld.gate_bytes, ld.gate_bytes);
+            std::memcpy(dst + ld.off_up,   ld.mmap_up   + size_t(best) * ld.up_bytes,   ld.up_bytes);
+            std::memcpy(dst + ld.off_down, ld.mmap_down + size_t(best) * ld.down_bytes, ld.down_bytes);
+            ++filled;
+        }
+    }
+    stats_.warm_pin_entries = warm_pin_.entry_count();
+    return filled;
+}
+
 void Qwen4ExpMoePool::release() {
     stop_cpu_pool();
     stop_prefetch_.store(true, std::memory_order_relaxed);
     if (prefetch_thread_.joinable()) prefetch_thread_.join();
+    warm_pin_release();
     ram_prefetched_bytes_.store(0, std::memory_order_relaxed);
     ram_budget_bytes_ = 0;
     desc_batch_idx_ = 0;
@@ -369,9 +449,11 @@ void Qwen4ExpMoePool::init(
     layers_.resize(size_t(L));
     size_t total_moe_bytes = 0;
     max_packed_bytes_ = 0;
+    expdec_stage_ = expdec_from_env();
 
     for (int l = 0; l < L; ++l) {
         auto& ld = layers_[l];
+        ld.layer_idx = l;
         const std::string pfx = "blk." + std::to_string(l) + ".";
         const auto& tg = gguf.get_tensor(pfx + "ffn_gate_exps.weight");
         const auto& tu = gguf.get_tensor(pfx + "ffn_up_exps.weight");
@@ -591,6 +673,7 @@ void Qwen4ExpMoePool::init(
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_free_[0], cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_free_[1], cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaHostAlloc(&h_bounce_, size_t(BOUNCE_SLOTS) * max_packed_bytes_, cudaHostAllocDefault));
+    hf::hostmem::advise_no_thp(h_bounce_, size_t(BOUNCE_SLOTS) * max_packed_bytes_);
 
     const int max_m_route = 8192;
     const size_t max_pairs = size_t(max_m_route) * size_t(cfg.top_k);
@@ -611,6 +694,7 @@ void Qwen4ExpMoePool::init(
     for (int i = 0; i < DESC_RING; ++i) {
         HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_desc_h2d_[i], cudaEventDisableTiming));
         HF_CUDA_CHECK(cudaHostAlloc(&h_desc_slab_[i], desc_slab_bytes_, cudaHostAllocDefault));
+        hf::hostmem::advise_no_thp(h_desc_slab_[i], desc_slab_bytes_);
         HF_CUDA_CHECK(cudaMalloc(&d_desc_slab_[i], desc_slab_bytes_));
     }
 
@@ -619,7 +703,16 @@ void Qwen4ExpMoePool::init(
         layers_[l].expert_in_ram.assign(size_t(E), 0);
         layers_[l].ram_miss_hits.assign(size_t(E), 0);
         layers_[l].is_pinned = false;
+        // The warm RAM expert pool is the largest host mapping in the process.
+        // Pin it to 4 KB pages so a THP collapse never stalls a promotion DMA.
+        auto& ld = layers_[l];
+        hf::hostmem::advise_no_thp(const_cast<uint8_t*>(ld.mmap_gate), ld.gate_bytes * size_t(E));
+        hf::hostmem::advise_no_thp(const_cast<uint8_t*>(ld.mmap_up),   ld.up_bytes   * size_t(E));
+        hf::hostmem::advise_no_thp(const_cast<uint8_t*>(ld.mmap_down), ld.down_bytes * size_t(E));
     }
+
+    // 3b. Warm-Pin mirror of the hottest cold experts (NEFON_MOE_WARM_PIN_MIB).
+    warm_pin_init(max_packed_bytes_);
 
     int cpu_dev = 0;
     cudaDeviceProp cpu_prop{};
@@ -730,7 +823,8 @@ void Qwen4ExpMoePool::init(
             }
         }
 #endif
-        if (!async_pin_iv.empty() || (first_unpinned_layer < L && pinned_total < budget)) {
+        if (!async_pin_iv.empty() || (first_unpinned_layer < L && pinned_total < budget) ||
+            warm_pin_.enabled()) {
             // Idle-only background MADV_WILLNEED (+ warm hipHostRegister for deferred cold intervals) up to ram_budget_bytes_.
             // Automatically pauses whenever inference_active_ is true so NVMe IOPS stay 100% dedicated to foreground requests!
             prefetch_thread_ = std::thread([this, budget, L, E, first_unpinned_layer, pinned_total,
@@ -795,16 +889,37 @@ void Qwen4ExpMoePool::init(
                     if (!advise_chunked(ld.mmap_up,   ld.up_bytes   * size_t(E))) break;
                     if (!advise_chunked(ld.mmap_down, ld.down_bytes * size_t(E))) break;
                 }
+
+                // 3. Warm-Pin fill: mirror the hottest cold experts into pinned host
+                //    RAM while the engine is idle, so later promotions skip the disk.
+                while (!stop_prefetch_.load(std::memory_order_relaxed) && warm_pin_.enabled()) {
+                    while (inference_active_.load(std::memory_order_relaxed) &&
+                           !stop_prefetch_.load(std::memory_order_relaxed)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                    if (stop_prefetch_.load(std::memory_order_relaxed)) break;
+                    const int filled = warm_pin_fill_step(8);
+                    const bool full = warm_pin_.entry_count() >= warm_pin_.capacity();
+                    if (filled == 0 && full) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    } else if (filled == 0) {
+                        break; // no candidate left to mirror
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    }
+                }
             });
         }
     }
 
-    std::printf("[Qwen4ExpMoE] Ready (3-tier zero-copy): total=%.2f GiB | Tier0 VRAM=%.2f GiB (%d/%d slots, %.1f%%, L0=%d L%d=%d) | Tier1 RAM budget=%.2f GiB | Tier2 NVMe mmap\n",
+    std::printf("[Qwen4ExpMoE] Ready (3-tier zero-copy): total=%.2f GiB | Tier0 VRAM=%.2f GiB (%d/%d slots, %.1f%%, L0=%d L%d=%d) | Tier1 RAM budget=%.2f GiB | Tier2 NVMe mmap | warm_pin=%.1f MiB (%d slots) | expdec=%s\n",
                 double(total_moe_bytes) / (1024.0 * 1024.0 * 1024.0),
                 double(vram_used) / (1024.0 * 1024.0 * 1024.0),
                 total_vram_slots, L * E, 100.0 * double(total_vram_slots) / double(L * E),
                 layers_[0].num_vram_slots, L - 1, layers_[L - 1].num_vram_slots,
-                double(ram_budget_bytes_) / (1024.0 * 1024.0 * 1024.0));
+                double(ram_budget_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                double(stats_.warm_pin_bytes) / (1024.0 * 1024.0), warm_pin_.capacity(),
+                expdec_stage_ ? "lds" : "off");
 }
 
 void Qwen4ExpMoePool::promote_wave_async(
@@ -902,10 +1017,20 @@ void Qwen4ExpMoePool::promote_wave_async(
     }
 
 #if defined(__HIP_PLATFORM_AMD__)
-    // Zero-bounce direct H2D DMA straight from mmap (eliminates 9.17 GB/s CPU bounce memcpy!)
+    // Zero-bounce direct H2D DMA straight from mmap (eliminates 9.17 GB/s CPU bounce memcpy!).
+    // Warm-Pin hits short-circuit straight out of pinned host RAM: one DMA, no disk fault.
     for (int j = 0; j < count; ++j) {
         const int e = miss_ids[j];
         uint8_t* dst = ld.vram_base + size_t(out_slots[j]) * ld.packed_bytes;
+        int wp_slot = -1;
+        if (h_warm_pin_ != nullptr && warm_pin_.acquire(ld.layer_idx, e, &wp_slot)) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst, h_warm_pin_ + warm_pin_.slot_offset(wp_slot),
+                                          ld.packed_bytes, cudaMemcpyHostToDevice, stream_dma_));
+            warm_pin_.note_promotion();
+            ++stats_.warm_pin_hits;
+            stats_.dma_bytes += ld.packed_bytes;
+            continue;
+        }
         HF_CUDA_CHECK(cudaMemcpyAsync(dst + ld.off_gate, ld.mmap_gate + size_t(e) * ld.gate_bytes,
                                       ld.gate_bytes, cudaMemcpyHostToDevice, stream_dma_));
         HF_CUDA_CHECK(cudaMemcpyAsync(dst + ld.off_up,   ld.mmap_up   + size_t(e) * ld.up_bytes,
@@ -934,7 +1059,15 @@ void Qwen4ExpMoePool::promote_wave_async(
     for (int j = 0; j < count; ++j) {
         uint8_t* bounce = h_bounce_ + size_t((bounce_base + j) % BOUNCE_SLOTS) * max_packed_bytes_;
         uint8_t* dst_vram = ld.vram_base + size_t(out_slots[j]) * ld.packed_bytes;
-        HF_CUDA_CHECK(cudaMemcpyAsync(dst_vram, bounce, ld.packed_bytes, cudaMemcpyHostToDevice, stream_dma_));
+        int wp_slot = -1;
+        if (h_warm_pin_ != nullptr && warm_pin_.acquire(ld.layer_idx, miss_ids[j], &wp_slot)) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst_vram, h_warm_pin_ + warm_pin_.slot_offset(wp_slot),
+                                          ld.packed_bytes, cudaMemcpyHostToDevice, stream_dma_));
+            warm_pin_.note_promotion();
+            ++stats_.warm_pin_hits;
+        } else {
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst_vram, bounce, ld.packed_bytes, cudaMemcpyHostToDevice, stream_dma_));
+        }
         stats_.dma_bytes += ld.packed_bytes;
     }
 #endif
@@ -1548,7 +1681,7 @@ void Qwen4ExpMoePool::finish_layer(
                 reinterpret_cast<const int32_t*>(db + off_po),
                 reinterpret_cast<const int32_t*>(db + off_cnt),
                 reinterpret_cast<const int32_t*>(db + off_tok),
-                d_x_f32, inter_batch, num_tiles, H, FF, compute_stream);
+                d_x_f32, inter_batch, num_tiles, H, FF, compute_stream, expdec_stage_);
             ggml_q::launch_ggml_moe_grouped_down_accum(
                 ld.down_type,
                 reinterpret_cast<void* const*>(db + off_d),
@@ -1556,7 +1689,7 @@ void Qwen4ExpMoePool::finish_layer(
                 reinterpret_cast<const int32_t*>(db + off_cnt),
                 reinterpret_cast<const int32_t*>(db + off_tok),
                 reinterpret_cast<const float*>(db + off_w),
-                inter_batch, d_y_out_f32, num_tiles, H, FF, compute_stream);
+                inter_batch, d_y_out_f32, num_tiles, H, FF, compute_stream, expdec_stage_);
             si = sj;
         }
 

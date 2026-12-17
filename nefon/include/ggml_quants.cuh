@@ -203,6 +203,8 @@ void launch_ggml_moe_batched_down_accum(
 // Reads each expert's gate/up/down weights ONCE per tile of up to 8 tokens (up to 8x less GDDR6 traffic!).
 // Each tile t in [0..num_tiles-1] owns expert (tile_gate[t], tile_up[t], tile_down[t]) and
 // `tile_cnt[t]` (1..8) pairs starting at `tile_pair_off[t]` in `d_pair_tok` / `d_pair_w` / `inter_f32`.
+// `use_lds_stage` (NEFON_EXPDEC=1) stages each tile's activation rows in LDS so the 8
+// output-row groups stop re-reading them from global memory. Bit-exact by construction.
 void launch_ggml_moe_grouped_gate_up_silu(
     uint32_t gate_type, uint32_t up_type,
     const void* const* d_tile_gate_ptrs, // [num_tiles]
@@ -213,7 +215,8 @@ void launch_ggml_moe_grouped_gate_up_silu(
     const float* x_f32,                  // [M, H]
     float* inter_f32,                    // [total_pairs, FF]
     int num_tiles, int H, int FF,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool use_lds_stage = false);
 
 void launch_ggml_moe_grouped_down_accum(
     uint32_t down_type,
@@ -225,7 +228,8 @@ void launch_ggml_moe_grouped_down_accum(
     const float* inter_f32,              // [total_pairs, FF]
     float* y_out_f32,                    // [M, H] (accumulated via atomicAdd!)
     int num_tiles, int H, int FF,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool use_lds_stage = false);
 
 // Wave-Batched BF16 Tensor Core (WMMA) MoE for B experts (B <= 12, total_pairs <= 2048):
 // Batch-dequantizes all B experts in 1 GPU launch per matrix (gate/up/down), executes back-to-back

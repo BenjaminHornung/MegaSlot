@@ -1021,6 +1021,37 @@ struct OpenAiHttpServer::BatchScheduler {
                         ctrs[m]     = active[m].step_ctr++;
                     }
                     try {
+                        if (owner.engine_.batch_mtp_enabled()) {
+                            // Multi-slot batch-MTP lane (--batch-mtp): a slot may emit
+                            // more than one verified token per step (owner slot) while
+                            // the rest emit exactly one, as before.
+                            HyperFoldEngine::BatchMtpStep step;
+                            owner.engine_.forward_batch_mtp_decode(sids, cur_toks, sps, ctrs, B, &step);
+                            std::vector<size_t> to_evict;
+                            for (int m = 0; m < B; ++m) {
+                                auto& a = active[m];
+                                bool finished = false;
+                                const int n_emit = std::max(1, static_cast<int>(step.emitted_count[m]));
+                                for (int e = 0; e < n_emit && !finished; ++e) {
+                                    const int64_t tid = step.emitted[m][e];
+                                    a.pending_tok = tid;
+                                    ++a.emitted;
+                                    finished = owner.tok_.is_stop_token(tid) ||
+                                               a.emitted >= a.job->max_tokens ||
+                                               owner.engine_.slot_seq_len(a.slot) >= slot_cap;
+                                    {
+                                        std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                        ++a.job->batch_steps;
+                                        a.job->token_q.push_back(tid);
+                                        a.job->cv.notify_all();
+                                    }
+                                }
+                                if (finished) to_evict.push_back(static_cast<size_t>(m));
+                            }
+                            for (size_t k = to_evict.size(); k-- > 0;) {
+                                evict_idx(to_evict[k]);
+                            }
+                        } else {
                         owner.engine_.forward_batch_decode(sids, cur_toks, sps, ctrs, B, nxt_toks);
                         std::vector<size_t> to_evict;
                         for (int m = 0; m < B; ++m) {
@@ -1041,6 +1072,7 @@ struct OpenAiHttpServer::BatchScheduler {
                         }
                         for (size_t k = to_evict.size(); k-- > 0;) {
                             evict_idx(to_evict[k]);
+                        }
                         }
                     } catch (const std::exception& e) {
                         for (size_t i = active.size(); i-- > 0;) {
