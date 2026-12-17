@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "server_helpers.hpp"
+#include "serving_prefix_policy.hpp"
 #include "think_budget.hpp"
 #include "gaad_lite_drafter.hpp"
 #ifndef NEFON_VERSION
@@ -99,6 +100,33 @@ static std::string prefix_hit_log_tag(size_t prompt_tokens, int hit) {
                   prefix_hit_ratio(prompt_tokens, hit_tokens) * 100.0,
                   prefix_hit_class_name(classify_prefix_hit(prompt_tokens, hit_tokens)));
     return std::string(buf);
+}
+
+// Number of prior assistant turns whose stripped `reasoning_content` this request had to
+// re-attach; clients and dashboards read it as X-Nefon-Reasoning-Restored.
+static void set_reasoning_restore_header(httplib::Response& res, size_t restored) {
+    res.set_header("X-Nefon-Reasoning-Restored", std::to_string(restored));
+}
+
+// Anthropic cache_control breakpoints resolved for this request, as a CSV of token
+// offsets: X-Nefon-Cache-Breakpoints: 2048,6144.
+static void set_cache_breakpoint_header(httplib::Response& res, const std::vector<int>& offsets) {
+    if (offsets.empty()) return;
+    std::string v;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        if (i != 0) v += ',';
+        v += std::to_string(offsets[i]);
+    }
+    res.set_header("X-Nefon-Cache-Breakpoints", v);
+}
+
+// Index of the final user turn in a rendered message array (-1 when there is none).
+static int last_user_message_index(const nlohmann::json& messages) {
+    if (!messages.is_array()) return -1;
+    for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
+        if (messages[i].is_object() && messages[i].value("role", "") == "user") return i;
+    }
+    return -1;
 }
 
 static inline bool prefix_diff_log_enabled() {
@@ -434,6 +462,12 @@ OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
             vision_.reset();
         }
     }
+
+    std::fprintf(stderr,
+                 "[nefon-serve] reasoning restore: %s (max %zu entries, NEFON_RESTORE_REASONING/NEFON_RESTORE_REASONING_ENTRIES), "
+                 "message-boundary checkpoints: %s (NEFON_CACHE_MESSAGE_BOUNDARY)\n",
+                 reasoning_cache_.enabled() ? "on" : "off", reasoning_cache_.capacity(),
+                 message_boundary_checkpoints_enabled() ? "on" : "off");
 
     if (!cfg_.memory_acl.empty()) {
         lsa_auth_.load_from_file(cfg_.memory_acl);
@@ -1114,6 +1148,21 @@ void OpenAiHttpServer::run() {
         return std::max(1, cap);
     };
 
+    // Exact-prefix reasoning restoration telemetry, shared by /health and /api/stats.
+    const auto reason_json = [this]() {
+        const auto c = reasoning_cache_.counters();
+        return nlohmann::json{
+            {"enabled", reasoning_cache_.enabled()},
+            {"entries", reasoning_cache_.size()},
+            {"capacity", reasoning_cache_.capacity()},
+            {"restored", c.restored},
+            {"missed", c.missed},
+            {"recorded", c.recorded},
+            {"evicted", c.evicted},
+            {"opt_out", c.disabled}
+        };
+    };
+
     auto serve_web_ui = [](const httplib::Request&, httplib::Response& res) {
         const auto html = web_ui_html();
         res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
@@ -1235,6 +1284,14 @@ void OpenAiHttpServer::run() {
                 nlohmann::json f = nlohmann::json::array({"prefix_ring_capture", "cancel",
                                                           cfg_.ngram_draft ? "ngram_draft" : "no_ngram_draft",
                                                           "pin_system_prefix", "think_budget"});
+                if (reasoning_cache_.enabled()) {
+                    f.push_back("reasoning_restore");
+                }
+                if (message_boundary_checkpoints_enabled()) {
+                    f.push_back("message_boundary_checkpoint");
+                }
+                f.push_back("non_evicting_warmup");
+                f.push_back("anthropic_cache_control");
                 if (engine_.session_resume_enabled()) {
                     f.push_back("session_resume");
                     f.push_back("guest");
@@ -1319,7 +1376,14 @@ void OpenAiHttpServer::run() {
             {"prefix_l3_kv_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
             {"prefix_l3_state_hits", engine_.prefix_ring().disk_spill().l3_state_hits()},
             {"prefix_l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
-            {"prefix_ring_dram_hits", engine_.prefix_ring().dram_chunk_hits()}
+            {"prefix_ring_dram_hits", engine_.prefix_ring().dram_chunk_hits()},
+            {"reasoning_restore", reason_json()},
+            {"message_boundary_checkpoints", {
+                {"enabled", message_boundary_checkpoints_enabled()},
+                {"kv_slots", engine_.prefix_ring().message_boundary_kv_slots()},
+                {"state_slots", engine_.prefix_ring().message_boundary_state_slots()},
+                {"captures", engine_.prefix_ring().message_boundary_captures()}
+            }}
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -1351,6 +1415,19 @@ void OpenAiHttpServer::run() {
         metric("counter", "prefix_mismatch_early_total", "Requests with an early prefix mismatch (<25% hit).", double(s.prefix_mismatch_early.load()));
         metric("counter", "prefix_mismatch_late_total", "Requests with a late prefix mismatch (25%..<95% hit).", double(s.prefix_mismatch_late.load()));
         metric("gauge", "prefix_hit_ratio", "Aggregate restored prompt-token ratio across completed requests.", s.ratio());
+        {
+            const auto rrc = reasoning_cache_.counters();
+            metric("counter", "reasoning_restored_total", "Prior assistant turns whose stripped reasoning_content was re-attached from the cache.", double(rrc.restored));
+            metric("counter", "reasoning_restore_misses_total", "Prior assistant turns with stripped reasoning and no cached entry.", double(rrc.missed));
+            metric("counter", "reasoning_recorded_total", "Assistant turns whose reasoning was stored for the next request.", double(rrc.recorded));
+            metric("counter", "reasoning_evicted_total", "Reasoning entries evicted by the bounded LRU.", double(rrc.evicted));
+            metric("counter", "reasoning_opt_out_total", "Requests that opted out of reasoning restoration (preserve_thinking=false).", double(rrc.disabled));
+            metric("gauge", "reasoning_cache_entries", "Reasoning entries currently cached.", double(reasoning_cache_.size()));
+            metric("gauge", "reasoning_cache_capacity", "Reasoning cache capacity (NEFON_RESTORE_REASONING_ENTRIES).", double(reasoning_cache_.capacity()));
+            metric("gauge", "reasoning_cache_enabled", "1 when exact-prefix reasoning restoration is enabled.", reasoning_cache_.enabled() ? 1 : 0);
+            metric("gauge", "message_boundary_kv_slots", "Live message-boundary KV checkpoints.", double(engine_.prefix_ring().message_boundary_kv_slots()));
+            metric("counter", "message_boundary_captures_total", "Message-boundary checkpoints captured.", double(engine_.prefix_ring().message_boundary_captures()));
+        }
         const uint64_t out_toks = s.output_tokens.load();
         const uint64_t reas_toks = s.reasoning_tokens.load();
         metric("counter", "output_tokens_total", "Tokens generated.", double(out_toks));
@@ -1494,6 +1571,8 @@ void OpenAiHttpServer::run() {
         } else if (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer()) {
             max_tokens = body["max_completion_tokens"].get<int>();
         }
+        // max_tokens: 0 is the warm-up spelling: prefill the prefix into the ring, generate nothing.
+        const bool zero_max_tokens = (max_tokens == 0);
         max_tokens = std::clamp(max_tokens, 1, cfg_.cap_max_tokens);
         int client_think = client_think_budget(body);
         const bool has_explicit_seed = body.contains("seed") && body["seed"].is_number_integer();
@@ -1537,6 +1616,11 @@ void OpenAiHttpServer::run() {
 
         std::vector<int64_t> prompt_ids;
         bool start_in_think = true;
+        // Hoisted out of the render try-block so the completion path can record the
+        // reasoning of the assistant turn against exactly what the model was fed.
+        nlohmann::json render_msgs = body["messages"];
+        std::vector<int> msg_end_tokens;   // per-message token offsets (boundary checkpoints)
+        size_t reasoning_restored = 0;
         std::vector<float> visual_rows;
         std::vector<VisualGrid> visual_grids;
         bool has_visuals = false;
@@ -1550,14 +1634,23 @@ void OpenAiHttpServer::run() {
             apply_tool_choice_to_tools(tool_choice, tools);
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
-            nlohmann::json render_msgs = body["messages"];
             if (count_visual_blocks(body["messages"]) > 0) {
                 if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
                 const auto tv0 = std::chrono::steady_clock::now();
                 has_visuals = prepare_visuals(body["messages"], render_msgs, visual_rows, visual_grids);
                 visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             }
-            prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
+            // Coding agents strip `reasoning_content` from every prior assistant turn, which
+            // changes the rendered prompt and destroys the KV/GDN prefix the ring holds.
+            // Re-attach the cached reasoning before encoding (opt out: preserve_thinking=false).
+            if (copts.preserve_thinking && reasoning_cache_.enabled()) {
+                reasoning_restored = reasoning_cache_.restore_messages(render_msgs);
+            } else if (reasoning_cache_.enabled()) {
+                reasoning_cache_.note_opt_out();
+            }
+            EncodedChatPrompt enc = chat_.render_tokens_with_boundaries(render_msgs, tools, copts);
+            prompt_ids = std::move(enc.ids);
+            msg_end_tokens = std::move(enc.message_end);
             if (tool_choice.forces_tool()) {
                 forced_tool_text = tool_choice.forced_prefix();
                 for (const auto& seg : tool_choice.forced_segments()) {
@@ -1613,6 +1706,80 @@ void OpenAiHttpServer::run() {
         // Gracefully cap max_tokens to remaining context headroom so decode never throws at max_ctx
         const int rem_ctx = max_ctx - static_cast<int>(prompt_ids.size());
         max_tokens = std::min(max_tokens, std::max(1, rem_ctx));
+
+        // Message-boundary checkpoint: the token boundary in front of the final user turn, so
+        // editing/retrying that turn restores the history instead of re-prefilling it.
+        if (message_boundary_checkpoints_enabled() && !msg_end_tokens.empty() && !has_visuals) {
+            const MessageBoundaryPlan mb_plan = plan_message_boundary_checkpoint(
+                static_cast<int>(prompt_ids.size()), msg_end_tokens, last_user_message_index(render_msgs));
+            if (mb_plan.record) {
+                engine_.prefix_ring().note_message_boundary_hint(mb_plan.aligned_offset);
+            }
+        }
+
+        // Non-evicting ephemeral warm-up: prefill the prefix into the ring without generating,
+        // and only when that cannot evict a protected long session (>= 8,192 tokens).
+        if (wants_non_evicting_warmup(req.get_header_value("X-Nefon-Warmup"), body) || zero_max_tokens) {
+            ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
+            BusyGuard bg(busy_);
+            const WarmupAdmission adm =
+                engine_.prefix_ring().would_evict_protected(static_cast<int>(prompt_ids.size()));
+            set_reasoning_restore_header(res, reasoning_restored);
+            if (!adm.admit) {
+                res.status = 409;
+                res.set_content(nlohmann::json{
+                    {"status", "would_evict"},
+                    {"evicted", false},
+                    {"reason", adm.reason},
+                    {"cache_warmup", "non_evicting"},
+                    {"prompt_tokens", prompt_ids.size()},
+                    {"need_kv_slots", adm.need_kv},
+                    {"evictable_kv_slots", adm.evictable_kv},
+                    {"protected_kv_slots", adm.protected_kv},
+                    {"protected_state_slots", adm.protected_state}
+                }.dump(), "application/json");
+                std::fprintf(stderr,
+                    "[Warmup] refused: would evict a protected session (in=%zu need_kv=%d evictable_kv=%d protected_kv=%d)\n",
+                    prompt_ids.size(), adm.need_kv, adm.evictable_kv, adm.protected_kv);
+                return;
+            }
+            try {
+                auto tw0 = std::chrono::steady_clock::now();
+                CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
+                const int restored = engine_.prefill_with_prefix_cache(
+                    prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                    /*compute_logits=*/false, /*save_imprints=*/!has_visuals,
+                    /*use_prefix_cache=*/!has_visuals,
+                    static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())),
+                    req_tenant_salt);
+                const double warm_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tw0).count();
+                res.status = 200;
+                res.set_content(nlohmann::json{
+                    {"status", "warmed"},
+                    {"evicted", false},
+                    {"cache_warmup", "non_evicting"},
+                    {"prompt_tokens", prompt_ids.size()},
+                    {"prefix_cached_tokens", restored},
+                    {"prefill_ms", warm_ms}
+                }.dump(), "application/json");
+                std::fprintf(stderr, "[Warmup] non-evicting prefill in=%zu cached=%d %.0fms\n",
+                             prompt_ids.size(), restored, warm_ms);
+            } catch (const RequestCancelled&) {
+                ++stats_.cancelled;
+                res.status = 200;
+                res.set_content(nlohmann::json{
+                    {"status", "cancelled"}, {"evicted", false}, {"cache_warmup", "non_evicting"}
+                }.dump(), "application/json");
+            } catch (const std::exception& e) {
+                ++err_count_;
+                res.status = 500;
+                res.set_content(nlohmann::json{
+                    {"error", {{"message", e.what()}, {"type", "server_error"}}}
+                }.dump(), "application/json");
+            }
+            return;
+        }
 
         const uint64_t rseq = ++req_count_;
         const std::string req_id = make_req_id(rseq);
@@ -1738,8 +1905,10 @@ void OpenAiHttpServer::run() {
                         }}
                     };
                     set_prefix_hit_headers(res, job->prompt_ids.size(), restored);
+                    set_reasoning_restore_header(res, reasoning_restored);
                     res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(prefix_first_diff));
                     res.set_content(resp.dump(), "application/json");
+                    reasoning_cache_.record_turn(render_msgs, clean_content, tool_calls, acc_reasoning);
                     record_request(job->prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
                                    rseq, "openai", false);
@@ -1952,8 +2121,10 @@ void OpenAiHttpServer::run() {
                     }}
                 };
                 set_prefix_hit_headers(res, prompt_ids.size(), restored);
+                set_reasoning_restore_header(res, reasoning_restored);
                 res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
                 res.set_content(resp.dump(), "application/json");
+                reasoning_cache_.record_turn(render_msgs, clean_content, tool_calls, acc_reasoning);
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
                                rseq, "openai", false);
@@ -1985,6 +2156,7 @@ void OpenAiHttpServer::run() {
         auto sp_visual_rows = std::make_shared<std::vector<float>>(std::move(visual_rows));
         auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
         const bool has_visuals_stream = has_visuals;
+        set_reasoning_restore_header(res, reasoning_restored);
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 const bool can_batch = (scheduler_ != nullptr) &&
@@ -2047,7 +2219,10 @@ void OpenAiHttpServer::run() {
                                 keep_alive.mark_emitted(now_ms);
                             }
                         };
+                        std::string stream_content, stream_reasoning;
+                        nlohmann::json stream_tools = nlohmann::json::array();
                         auto emit_content_delta = [&](const std::string& txt) {
+                            stream_content += txt;
                             if (txt.empty()) return;
                             queue_sse({
                                 {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -2056,6 +2231,7 @@ void OpenAiHttpServer::run() {
                             });
                         };
                         auto emit_tool_delta = [&](const nlohmann::json& tc) {
+                            stream_tools.push_back(tc);
                             queue_sse({
                                 {"id", req_id}, {"object", "chat.completion.chunk"},
                                 {"created", created}, {"model", cfg_.model_id},
@@ -2097,6 +2273,7 @@ void OpenAiHttpServer::run() {
                             bool keep_going = (out_tokens < max_tokens);
                             if (!piece.empty()) {
                                 auto [dr, dc] = splitter.feed(piece);
+                                stream_reasoning += dr;
                                 if (!dr.empty()) {
                                     queue_sse({
                                         {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -2123,6 +2300,7 @@ void OpenAiHttpServer::run() {
                         std::string rem = utf8.flush();
                         if (!rem.empty()) {
                             auto [dr, dc] = splitter.feed(rem);
+                            stream_reasoning += dr;
                             if (!dr.empty()) {
                                 queue_sse({
                                     {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -2133,6 +2311,7 @@ void OpenAiHttpServer::run() {
                             if (!dc.empty()) tc_parser.feed(dc, emit_content_delta, emit_tool_delta);
                         }
                         auto [fr, fc] = splitter.finish();
+                        stream_reasoning += fr;
                         if (!fr.empty()) {
                             queue_sse({
                                 {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -2188,6 +2367,7 @@ void OpenAiHttpServer::run() {
                         }
                         sink.done();
                         completed = true;
+                        reasoning_cache_.record_turn(render_msgs, stream_content, stream_tools, stream_reasoning);
                         record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                        spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
                                        rseq, "openai", true);
@@ -2293,7 +2473,10 @@ void OpenAiHttpServer::run() {
                         {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}
                     });
 
+                    std::string stream_content, stream_reasoning;
+                    nlohmann::json stream_tools = nlohmann::json::array();
                     auto emit_content_delta = [&](const std::string& txt) {
+                        stream_content += txt;
                         if (txt.empty()) return;
                         queue_sse({
                             {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -2302,6 +2485,7 @@ void OpenAiHttpServer::run() {
                         });
                     };
                     auto emit_tool_delta = [&](const nlohmann::json& tc) {
+                        stream_tools.push_back(tc);
                         queue_sse({
                             {"id", req_id}, {"object", "chat.completion.chunk"},
                             {"created", created}, {"model", cfg_.model_id},
@@ -2340,6 +2524,7 @@ void OpenAiHttpServer::run() {
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
+                            stream_reasoning += dr;
                             gaad_content += dc;
                             if (!dr.empty()) {
                                 queue_sse({
@@ -2448,6 +2633,7 @@ void OpenAiHttpServer::run() {
                     std::string rem = utf8.flush();
                     if (!rem.empty()) {
                         auto [dr, dc] = splitter.feed(rem);
+                        stream_reasoning += dr;
                         if (!dr.empty()) {
                             queue_sse({
                                 {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -2458,6 +2644,7 @@ void OpenAiHttpServer::run() {
                         if (!dc.empty()) tc_parser.feed(dc, emit_content_delta, emit_tool_delta);
                     }
                     auto [fr, fc] = splitter.finish();
+                    stream_reasoning += fr;
                     if (!fr.empty()) {
                         queue_sse({
                             {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -2505,6 +2692,7 @@ void OpenAiHttpServer::run() {
                     }
                     sink.done();
                     completed = true;
+                    reasoning_cache_.record_turn(render_msgs, stream_content, stream_tools, stream_reasoning);
                     record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
                                    rseq, "openai", true);
@@ -2624,6 +2812,11 @@ void OpenAiHttpServer::run() {
         const int max_tools_cap = allow_parallel ? 0 : 1;
         std::vector<int64_t> prompt_ids;
         bool start_in_think = false;
+        std::vector<int> msg_end_tokens;          // per-message token offsets (cache_control)
+        std::vector<int> cache_break_messages;    // converted-message indices with cache_control
+        std::vector<int> cache_break_offsets;     // their token offsets in the rendered prompt
+        std::vector<int> cache_break_pin_offsets; // the same, snapped to the 2,048-token grid
+        size_t reasoning_restored = 0;
         ToolChoiceSpec tool_choice;
         std::vector<int64_t> forced_tool_ids;
         std::string forced_tool_text;
@@ -2634,7 +2827,7 @@ void OpenAiHttpServer::run() {
         bool has_visuals = false;
         double visual_ms = 0.0; // decode + vision-tower time of this request
         try {
-            convert_anthropic_to_openai(body, o_msgs, tools);
+            convert_anthropic_to_openai(body, o_msgs, tools, &cache_break_messages);
             preserve_anthropic_tool_input_order(req.body, o_msgs);
             render_msgs = o_msgs;
             if (count_visual_blocks(o_msgs) > 0) {
@@ -2647,7 +2840,16 @@ void OpenAiHttpServer::run() {
             apply_tool_choice_to_tools(tool_choice, tools);
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
-            prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
+            // Anthropic clients replay `thinking` blocks only when the agent keeps them; when
+            // they were stripped, restore the cached reasoning so the prefix still matches.
+            // (That path's encoder default is preserve_thinking=false, which is not a request
+            //  opt-out, so it is not counted as one.)
+            if (copts.preserve_thinking && reasoning_cache_.enabled()) {
+                reasoning_restored = reasoning_cache_.restore_messages(render_msgs);
+            }
+            EncodedChatPrompt enc = chat_.render_tokens_with_boundaries(render_msgs, tools, copts);
+            prompt_ids = std::move(enc.ids);
+            msg_end_tokens = std::move(enc.message_end);
             if (tool_choice.forces_tool()) {
                 forced_tool_text = tool_choice.forced_prefix();
                 for (const auto& seg : tool_choice.forced_segments()) {
@@ -2698,6 +2900,22 @@ void OpenAiHttpServer::run() {
         const int rem_ctx = max_ctx - static_cast<int>(prompt_ids.size());
         max_tokens = std::min(max_tokens, std::max(1, rem_ctx));
 
+        // Message-boundary checkpoint in front of the final user turn (same policy as OpenAI).
+        if (message_boundary_checkpoints_enabled() && !msg_end_tokens.empty() && !has_visuals) {
+            const MessageBoundaryPlan mb_plan = plan_message_boundary_checkpoint(
+                static_cast<int>(prompt_ids.size()), msg_end_tokens, last_user_message_index(render_msgs));
+            if (mb_plan.record) {
+                engine_.prefix_ring().note_message_boundary_hint(mb_plan.aligned_offset);
+            }
+        }
+        // Anthropic `cache_control: {"type": "ephemeral"}` breakpoints resolved to token
+        // offsets, then snapped to the ring's 2,048-token chunk grid as explicit pin hints.
+        cache_break_offsets = cache_breakpoint_offsets(msg_end_tokens, cache_break_messages,
+                                                      static_cast<int>(prompt_ids.size()));
+        // Pre-computed so the streaming provider can capture it by value (it outlives this frame).
+        cache_break_pin_offsets = align_cache_breakpoints(msg_end_tokens, cache_break_messages,
+                                                          static_cast<int>(prompt_ids.size()));
+
         const uint64_t rseq = ++req_count_;
         const std::string msg_id = make_anthropic_msg_id(rseq);
         const std::string call_prefix = "toolu_hf_" + std::to_string(rseq) + "_";
@@ -2727,6 +2945,11 @@ void OpenAiHttpServer::run() {
                     req_tenant_salt);
                 vguard.clear();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
+                for (int off : cache_break_pin_offsets) {
+                    if (off < PrefixRingCache::BLOCK_TOKENS) continue;
+                    engine_.prefix_ring().pin_boundary(
+                        PrefixRingCache::chain_hash(prompt_ids.data(), off / PrefixRingCache::BLOCK_TOKENS));
+                }
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
@@ -2882,8 +3105,11 @@ void OpenAiHttpServer::run() {
                 double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
                 double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
 
+                // Anthropic semantics: input_tokens = evaluated this turn, cache_read = served
+                // from the prefix ring, cache_creation = written into it this turn.
                 const size_t uncached_in = (prompt_ids.size() > static_cast<size_t>(restored))
                     ? (prompt_ids.size() - static_cast<size_t>(restored)) : 0;
+                const size_t cache_creation = engine_.prefix_ring().enabled() ? uncached_in : 0;
                 nlohmann::json resp = {
                     {"id", msg_id},
                     {"type", "message"},
@@ -2894,14 +3120,17 @@ void OpenAiHttpServer::run() {
                     {"stop_sequence", nullptr},
                     {"usage", {
                         {"input_tokens", uncached_in},
-                        {"cache_creation_input_tokens", 0},
+                        {"cache_creation_input_tokens", cache_creation},
                         {"cache_read_input_tokens", restored},
                         {"output_tokens", out_tokens}
                     }}
                 };
                 set_prefix_hit_headers(res, prompt_ids.size(), restored);
+                set_reasoning_restore_header(res, reasoning_restored);
+                set_cache_breakpoint_header(res, cache_break_offsets);
                 res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
                 res.set_content(resp.dump(), "application/json");
+                reasoning_cache_.record_turn(render_msgs, clean_content, tool_calls, acc_reasoning);
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
                                rseq, "anthropic", false);
@@ -2932,6 +3161,8 @@ void OpenAiHttpServer::run() {
         auto sp_visual_rows = std::make_shared<std::vector<float>>(std::move(visual_rows));
         auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
         const bool has_visuals_stream = has_visuals;
+        set_reasoning_restore_header(res, reasoning_restored);
+        set_cache_breakpoint_header(res, cache_break_offsets);
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
@@ -3003,10 +3234,16 @@ void OpenAiHttpServer::run() {
                         req_tenant_salt);
                     vguard.clear();
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
+                    for (int off : cache_break_pin_offsets) {
+                        if (off < PrefixRingCache::BLOCK_TOKENS) continue;
+                        engine_.prefix_ring().pin_boundary(
+                            PrefixRingCache::chain_hash(pids.data(), off / PrefixRingCache::BLOCK_TOKENS));
+                    }
                     auto t_prefill = std::chrono::steady_clock::now();
 
                     const size_t uncached_in = (pids.size() > static_cast<size_t>(restored))
                         ? (pids.size() - static_cast<size_t>(restored)) : 0;
+                    const size_t cache_creation = engine_.prefix_ring().enabled() ? uncached_in : 0;
                     queue_ev("message_start", {
                         {"type", "message_start"},
                         {"message", {
@@ -3019,7 +3256,7 @@ void OpenAiHttpServer::run() {
                             {"stop_sequence", nullptr},
                             {"usage", {
                                 {"input_tokens", uncached_in},
-                                {"cache_creation_input_tokens", 0},
+                                {"cache_creation_input_tokens", cache_creation},
                                 {"cache_read_input_tokens", restored},
                                 {"output_tokens", 0}
                             }}
@@ -3044,7 +3281,10 @@ void OpenAiHttpServer::run() {
                         }
                         cur_blk = BlkType::None;
                     };
+                    std::string stream_content, stream_reasoning;
+                    nlohmann::json stream_tools = nlohmann::json::array();
                     auto emit_think_delta = [&](const std::string& dr) {
+                        stream_reasoning += dr;
                         if (dr.empty()) return;
                         if (cur_blk != BlkType::Thinking) {
                             close_open_blk();
@@ -3063,6 +3303,7 @@ void OpenAiHttpServer::run() {
                         });
                     };
                     auto emit_text_delta = [&](const std::string& txt) {
+                        stream_content += txt;
                         if (txt.empty()) return;
                         if (cur_blk != BlkType::Text) {
                             close_open_blk();
@@ -3081,6 +3322,7 @@ void OpenAiHttpServer::run() {
                         });
                     };
                     auto emit_tool_block = [&](const nlohmann::json& tc) {
+                        stream_tools.push_back(tc);
                         close_open_blk();
                         const int tidx = next_blk_idx++;
                         const auto& fn = tc["function"];
@@ -3258,6 +3500,7 @@ void OpenAiHttpServer::run() {
                     double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
                     double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
                     double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+                    reasoning_cache_.record_turn(render_msgs, stream_content, stream_tools, stream_reasoning);
                     record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
                                    rseq, "anthropic", true);

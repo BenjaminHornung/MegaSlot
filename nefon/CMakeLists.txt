@@ -219,6 +219,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
     add_test(NAME server_helpers COMMAND test_server_helpers)
 
+    # Strata/PolyStrata agent serving: exact-prefix reasoning restoration, message-boundary
+    # checkpoints, Anthropic cache_control breakpoints, non-evicting warm-up guard (CPU).
+    add_executable(test_poly_serving_prefix tests/test_poly_serving_prefix.cpp)
+    target_link_libraries(test_poly_serving_prefix PRIVATE nefon_core)
+    add_test(NAME poly_serving_prefix COMMAND test_poly_serving_prefix)
+
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)

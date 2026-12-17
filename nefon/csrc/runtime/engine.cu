@@ -3691,6 +3691,10 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // starts (same size as the PHOTON prefill's probe).
     constexpr int kProbeWindow = 256;
 
+    // A ring restore is fast, but the suffix prefill that follows is not: give a client that
+    // left during the restore an immediate escape before any exact forward runs.
+    check_cancel();
+
     // Exact 1x prefill of [from, to) in 2,048-token chunks, capturing ring boundaries along the way.
     auto exact_range = [&](int from, int to, bool logits, bool pin_boundaries = false) {
         int pos = from;

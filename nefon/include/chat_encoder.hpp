@@ -22,6 +22,15 @@ struct ChatEncodeOptions {
     bool preserve_thinking = true;
 };
 
+// Rendered prompt plus the token offset at the end of every source message, which the
+// serving layer turns into cache_control breakpoints and message-boundary checkpoints.
+struct EncodedChatPrompt {
+    std::vector<int64_t> ids;
+    // Index-aligned to the `messages` argument of the encoder: token offset in `ids` right
+    // after that message. 0 for a message that rendered no tokens.
+    std::vector<int> message_end;
+};
+
 // Pure C++20 port of encoding_qwen4.py (Qwen4ChatEncoder + ThinkSplit + tool_call parser).
 class Qwen4ChatEncoder {
 public:
@@ -36,7 +45,22 @@ public:
         const nlohmann::json& tools,
         const ChatEncodeOptions& opts) const;
 
+    // Same, and additionally reports the source message index of every emitted segment
+    // (index into `messages`; -1 for the synthetic reasoning-effort system block and the
+    // generation prompt).
+    std::vector<EncodeSegment> encode_segments(
+        const nlohmann::json& messages,
+        const nlohmann::json& tools,
+        const ChatEncodeOptions& opts,
+        std::vector<int>* out_segment_message) const;
+
     std::vector<int64_t> render_tokens(
+        const nlohmann::json& messages,
+        const nlohmann::json& tools,
+        const ChatEncodeOptions& opts) const;
+
+    // render_tokens() plus the exact token offset at the end of every source message.
+    EncodedChatPrompt render_tokens_with_boundaries(
         const nlohmann::json& messages,
         const nlohmann::json& tools,
         const ChatEncodeOptions& opts) const;

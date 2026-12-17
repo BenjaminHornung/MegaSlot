@@ -121,13 +121,21 @@ std::string Qwen4ChatEncoder::normalize_thinking_controls(
     return re.empty() ? "high" : re;
 }
 
-static nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
-    // Faithful port of encoding_qwen4.py::_reorder_tool_results:
-    // Reorder each run of consecutive `tool` messages to match the preceding
-    // assistant's `tool_calls` order by `tool_call_id == tool_calls[].id`.
-    // Runs with missing/unknown ids are left untouched; side-effect free and idempotent.
+// Faithful port of encoding_qwen4.py::_reorder_tool_results:
+// Reorder each run of consecutive `tool` messages to match the preceding
+// assistant's `tool_calls` order by `tool_call_id == tool_calls[].id`.
+// Runs with missing/unknown ids are left untouched; side-effect free and idempotent.
+// `io_src` (optional) is the parallel vector of source message indices; it is permuted
+// with the very same ordering so callers can map rendered tokens back to a message.
+static nlohmann::json reorder_tool_results(const nlohmann::json& messages, std::vector<int>* io_src) {
     nlohmann::json out = nlohmann::json::array();
     std::unordered_map<std::string, size_t> id_index;
+    std::vector<int> src_out;
+    if (io_src) src_out.reserve(io_src->size());
+    auto src_at = [&](size_t i) -> int {
+        if (!io_src || i >= io_src->size()) return static_cast<int>(i);
+        return (*io_src)[i];
+    };
 
     auto extract_id = [](const nlohmann::json& obj, const char* primary, const char* fallback) -> std::string {
         const nlohmann::json* v = nullptr;
@@ -156,11 +164,13 @@ static nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
                 }
             }
             out.push_back(m);
+            if (io_src) src_out.push_back(src_at(i));
             ++i;
             continue;
         }
         if (role != "tool") {
             out.push_back(m);
+            if (io_src) src_out.push_back(src_at(i));
             ++i;
             continue;
         }
@@ -173,6 +183,7 @@ static nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
         std::vector<RunItem> run;
         bool unresolved = false;
         size_t off = 0;
+        const size_t run_start = i;
         while (i < n && messages[i].value("role", "") == "tool") {
             const auto& tm = messages[i];
             std::string cid = extract_id(tm, "tool_call_id", "id");
@@ -194,8 +205,10 @@ static nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
         }
         for (const auto& item : run) {
             out.push_back(*item.msg);
+            if (io_src) src_out.push_back(src_at(run_start + item.orig));
         }
     }
+    if (io_src) *io_src = std::move(src_out);
     return out;
 }
 
@@ -204,12 +217,24 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
     const nlohmann::json& tools,
     const ChatEncodeOptions& opts
 ) const {
+    return encode_segments(messages, tools, opts, nullptr);
+}
+
+std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
+    const nlohmann::json& messages,
+    const nlohmann::json& tools,
+    const ChatEncodeOptions& opts,
+    std::vector<int>* out_segment_message
+) const {
     const std::string eff = normalize_thinking_controls(opts.enable_thinking, opts.reasoning_effort);
 
     nlohmann::json msgs = nlohmann::json::array();
+    std::vector<int> src; // parallel to `msgs`: source index in `messages` (-1 = synthetic)
     // Prepend Qwen4 reasoning effort system instruction (matches encoding_qwen4.py exactly!)
     msgs.push_back({{"role", "system"}, {"content", "Reasoning effort is set to " + eff + "."}});
+    src.push_back(-1);
 
+    int src_idx = 0;
     for (const auto& m : messages) {
         nlohmann::json mc = m;
         if (mc.value("role", "") == "developer") mc["role"] = "system";
@@ -217,9 +242,10 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
             mc["reasoning_content"] = mc["reasoning"];
         }
         msgs.push_back(std::move(mc));
+        src.push_back(src_idx++);
     }
 
-    msgs = reorder_tool_results(msgs);
+    msgs = reorder_tool_results(msgs, &src);
 
     if (!opts.preserve_thinking) {
         int last_user = -1;
@@ -237,11 +263,24 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
     int tools_target = has_tools ? 0 : -1;
 
     std::vector<EncodeSegment> segs;
-    auto sp = [&](const std::string& t) { segs.push_back({t, true}); };
-    auto dt = [&](const std::string& t) { if (!t.empty()) segs.push_back({t, false}); };
+    if (out_segment_message) {
+        out_segment_message->clear();
+        out_segment_message->reserve(msgs.size() * 3);
+    }
+    int cur_msg = -1; // source message index of the segments emitted right now
+    auto sp = [&](const std::string& t) {
+        segs.push_back({t, true});
+        if (out_segment_message) out_segment_message->push_back(cur_msg);
+    };
+    auto dt = [&](const std::string& t) {
+        if (t.empty()) return;
+        segs.push_back({t, false});
+        if (out_segment_message) out_segment_message->push_back(cur_msg);
+    };
 
     for (size_t i = 0; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
+        cur_msg = (i < src.size()) ? src[i] : -1;
         const std::string role = m.value("role", "");
         const std::string content = m.contains("content") ? json_to_text(m["content"]) : "";
 
@@ -369,6 +408,7 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
     }
 
     if (opts.add_generation_prompt) {
+        cur_msg = -1; // the generation prompt belongs to no source message
         sp("<|im_start|>assistant\n<think>");
         if (eff == "off") {
             sp("</think>");
@@ -376,6 +416,26 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
     }
 
     return segs;
+}
+
+EncodedChatPrompt Qwen4ChatEncoder::render_tokens_with_boundaries(
+    const nlohmann::json& messages,
+    const nlohmann::json& tools,
+    const ChatEncodeOptions& opts
+) const {
+    std::vector<int> seg_msg;
+    const auto segs = encode_segments(messages, tools, opts, &seg_msg);
+    EncodedChatPrompt out;
+    if (messages.is_array()) out.message_end.assign(messages.size(), 0);
+    for (size_t i = 0; i < segs.size(); ++i) {
+        auto piece = tok_.tokenize_segment(segs[i].text, segs[i].allow_special);
+        out.ids.insert(out.ids.end(), piece.begin(), piece.end());
+        const int mi = (i < seg_msg.size()) ? seg_msg[i] : -1;
+        if (mi >= 0 && mi < static_cast<int>(out.message_end.size())) {
+            out.message_end[static_cast<size_t>(mi)] = static_cast<int>(out.ids.size());
+        }
+    }
+    return out;
 }
 
 std::vector<int64_t> Qwen4ChatEncoder::render_tokens(

@@ -12,9 +12,15 @@
 #include "kernel_contract.cuh"
 #include "prefix_hash.hpp"
 #include "prefix_disk_spill.hpp"
+#include "serving_prefix_policy.hpp"
 #include "photon_adapter.cuh" // Tier2ColdKvPool (Tier-2 aware capture/restore)
 
 namespace hf {
+
+// Why a boundary was captured. A MessageBoundary checkpoint exists only to absorb an
+// edited/retried final user turn, so it is a cheap, reconstructible entry: it is reclaimed
+// first when the pool is full, ahead of the periodic 2,048-token grid.
+enum class BoundaryKind : uint8_t { Periodic = 0, MessageBoundary = 1 };
 
 // Pure C++20 BLAKE3-128 rolling prefix hash over 2,048-token blocks
 Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count);
@@ -125,6 +131,24 @@ public:
     // Pin a boundary (both its KV chunk and state slot, if live) so routine eviction
     // does not drop system/tools prefixes or PHOTON front anchors (capped at <=20% KV / <=25% state).
     void pin_boundary(const Hash128& boundary_hash);
+
+    // ---- Message-boundary checkpoints (NEFON_CACHE_MESSAGE_BOUNDARY) -------------------
+    // The server announces the token boundary in front of the final user message before a
+    // prefill. Whichever capture ends exactly on that boundary is tagged MessageBoundary so
+    // it is reclaimed before periodic checkpoints. Consumed by the matching capture; a hint
+    // that no capture matches (PHOTON-compressed middle, truncated prompt) simply expires.
+    void note_message_boundary_hint(int token_offset);
+    void clear_message_boundary_hint() { message_boundary_hint_.store(0, std::memory_order_relaxed); }
+    int  message_boundary_hint() const { return message_boundary_hint_.load(std::memory_order_relaxed); }
+    int  message_boundary_kv_slots() const;
+    int  message_boundary_state_slots() const;
+    uint64_t message_boundary_captures() const { return message_boundary_captures_.load(std::memory_order_relaxed); }
+
+    // ---- Non-evicting ephemeral warm-up -----------------------------------------------
+    // Would storing a `incoming_tokens` warm-up need to evict an entry covering
+    // >= `protect_tokens` tokens (a protected long session)? Pure capacity arithmetic over
+    // the live ring; touches nothing.
+    WarmupAdmission would_evict_protected(int incoming_tokens, int protect_tokens = 8192) const;
 
     // Guard an in-progress multi-chunk capture (e.g. a 200K-300K cold prefill) so the
     // request never self-evicts its own earlier chunks before finishing; older protected
@@ -297,6 +321,8 @@ private:
 
     int alloc_kv_slot_locked(const Hash128* skip_hashes = nullptr, size_t skip_count = 0) const;
     int alloc_state_slot_locked(const Hash128& preferred_parent, bool supersede_parent) const;
+    // Tag the capture that ends exactly on the announced message boundary, if any.
+    BoundaryKind consume_boundary_hint_(int prefix_len) const;
     void spill_kv_slot_if_protected(int slot) const;
     void spill_state_slot_if_protected(int slot) const;
     bool kv_slot_live(const ImprintEntry& e) const;
@@ -321,6 +347,7 @@ private:
     mutable std::vector<uint64_t> kv_slot_epoch_;
     mutable std::vector<uint32_t> kv_slot_hits_;
     mutable std::vector<uint8_t>  kv_slot_pinned_;
+    mutable std::vector<uint8_t>  kv_slot_kind_;   // BoundaryKind
     mutable std::vector<uint8_t>  kv_slot_has_exact_mask_;
     mutable std::vector<uint64_t> kv_slot_exact_mask_; // [num_kv_slots_ * 8]
 
@@ -329,6 +356,12 @@ private:
     mutable std::vector<uint64_t> state_slot_epoch_;
     mutable std::vector<uint32_t> state_slot_hits_;
     mutable std::vector<uint8_t>  state_slot_pinned_;
+    mutable std::vector<uint8_t>  state_slot_kind_; // BoundaryKind
+
+    mutable std::atomic<int> message_boundary_hint_{0};
+    mutable std::atomic<uint64_t> message_boundary_captures_{0};
+    // Oldest message-boundary victim of each pool, or -1 (preferred over periodic entries).
+    int find_message_boundary_victim_locked(bool kv_pool) const;
 
     mutable std::unordered_map<Hash128, ImprintEntry, Hash128Hasher> entries_;
     mutable PrefixDiskSpill spill_;
