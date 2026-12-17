@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace hf {
 
@@ -367,6 +370,184 @@ void nanospec_argmax_stage2_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------------
+// PolyStrata compact Q4_0 planar draft LM-head (NEFON_DRAFT_HEAD_Q4)
+//
+// Two planes per row instead of interleaved 18-byte ggml blocks, so a warp loads
+// 16-byte `uint4` nibble vectors and 2-byte scales instead of unaligned blocks:
+//   d_qs  [rows, K/2]   packed nibbles
+//   d_sc  [rows, K/32]  fp16 scale per 32 weights
+// The numerical path is q4::quantize_block / q4::dot_block from q4_0_planar.hpp, i.e. the
+// exact functions the CPU parity test covers.
+// ---------------------------------------------------------------------------------
+
+static constexpr int Q4_GATHER_CHUNK_ROWS = 20 * 128; // 2560 rows -> 10 MiB FP16 temp
+static constexpr int Q4_GATHER_MAX_GAP    = 256;      // skip <= 256 non-curated rows per span
+
+// Gather-quantize `rows` FP16 rows (already dequantized with svh) into the planar Q4_0
+// planes at the destination draft rows given by `d_row_map` (-1 = not curated -> skip).
+// Grid: rows CTAs, Block: 256 threads -> one 32-weight block per thread iteration.
+__global__ __launch_bounds__(256)
+void q4_quantize_gather_rows_kernel(
+    const half* __restrict__ src_f16,      // [rows, K]
+    const int32_t* __restrict__ d_row_map, // [rows] destination draft row or -1
+    uint8_t* __restrict__ dst_qs,          // [q4_rows, K/2]
+    uint16_t* __restrict__ dst_scales,     // [q4_rows, K/32]
+    int K
+) {
+    const int src_row = blockIdx.x;
+    const int32_t dst_row = __ldg(d_row_map + src_row);
+    if (dst_row < 0) return;
+
+    const int nb = q4::blocks_per_row(K);
+    const half* __restrict__ row = src_f16 + static_cast<size_t>(src_row) * K;
+    uint8_t* __restrict__ qs_row = dst_qs + static_cast<size_t>(dst_row) * q4::qs_row_bytes(K);
+    uint16_t* __restrict__ d_row = dst_scales + static_cast<size_t>(dst_row) * nb;
+
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const half* src = row + static_cast<size_t>(b) * q4::Q4_QK;
+        float x[q4::Q4_QK];
+        #pragma unroll
+        for (int i = 0; i < q4::Q4_QK; ++i) x[i] = __half2float(__ldg(src + i));
+
+        uint8_t qs[q4::Q4_QS_BYTES];
+        uint16_t d = 0;
+        q4::quantize_block(x, qs, &d);
+
+        uint8_t* dst = qs_row + static_cast<size_t>(b) * q4::Q4_QS_BYTES;
+        #pragma unroll
+        for (int i = 0; i < q4::Q4_QS_BYTES; i += 4) {
+            const uint32_t v = static_cast<uint32_t>(qs[i + 0]) |
+                               (static_cast<uint32_t>(qs[i + 1]) << 8) |
+                               (static_cast<uint32_t>(qs[i + 2]) << 16) |
+                               (static_cast<uint32_t>(qs[i + 3]) << 24);
+            *reinterpret_cast<uint32_t*>(dst + i) = v;
+        }
+        d_row[b] = d;
+    }
+}
+
+// Stage 0 of the Q4_0 path: fused suh * x -> WHT-128 -> FP32 rotated activation.
+// Same rotation as nanospec_rotate_quant_x_kernel, without the INT8 quantizer.
+// Grid: 1 CTA, Block: 256 threads (8 Wave32 warps).
+__global__ __launch_bounds__(256)
+void nanospec_rotate_x_f32_kernel(
+    const half* __restrict__ x_f16, // [K]
+    const half* __restrict__ suh,   // [K]
+    float* __restrict__ d_x_rot,    // [K]
+    int K
+) {
+    const int tid      = threadIdx.x;
+    const int warp     = tid >> 5;
+    const int lane     = tid & 31;
+    const int k_blocks = K >> 7;
+
+    for (int kb = warp; kb < k_blocks; kb += 8) {
+        const int col = (kb << 7) + (lane << 2);
+        const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x_f16 + col));
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh + col));
+        const half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&xv.x),
+                                 *reinterpret_cast<const half2*>(&sv.x));
+        const half2 p1 = __hmul2(*reinterpret_cast<const half2*>(&xv.y),
+                                 *reinterpret_cast<const half2*>(&sv.y));
+        float v0 = __low2float(p0), v1 = __high2float(p0);
+        float v2 = __low2float(p1), v3 = __high2float(p1);
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+        d_x_rot[col + 0] = v0;
+        d_x_rot[col + 1] = v1;
+        d_x_rot[col + 2] = v2;
+        d_x_rot[col + 3] = v3;
+    }
+}
+
+// Stage 1 of the Q4_0 path: planar Q4_0 GEMV over the resident draft rows + tile argmax.
+// Grid: (rows + 15) / 16 CTAs, Block: 256 threads = 8 Wave32 warps (gfx1100) / 8 warps.
+// Each warp scores one draft row per pass (2 passes -> 16 rows per CTA); lane l covers
+// blocks l, l+32, ... and the warp reduces with a shuffle ladder.
+__global__ __launch_bounds__(256)
+void q4_draft_gemv_tile_argmax_kernel(
+    const float* __restrict__ d_x_rot,     // [K]
+    const uint8_t* __restrict__ d_qs,      // [rows, K/2]
+    const uint16_t* __restrict__ d_scales, // [rows, K/32]
+    const int32_t* __restrict__ d_row_to_full,
+    float* __restrict__ d_blk_vals,
+    int32_t* __restrict__ d_blk_gids,
+    float* __restrict__ d_out_logits_debug, // [rows] or nullptr
+    int rows,
+    int K
+) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb   = q4::blocks_per_row(K);
+    const bool x_in_smem = (K <= NANOSPEC_MAX_SMEM_K);
+
+    __shared__ float   s_x[NANOSPEC_MAX_SMEM_K]; // 16 KiB
+    __shared__ float   s_tile_val[8];
+    __shared__ int32_t s_tile_gid[8];
+
+    if (x_in_smem) {
+        for (int i = tid; i < K; i += 256) s_x[i] = __ldg(d_x_rot + i);
+        __syncthreads();
+    }
+    const float* x = x_in_smem ? s_x : d_x_rot;
+
+    float   best_val = NANOSPEC_NEG_INF;
+    int32_t best_gid = 0x7FFFFFFF;
+
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = blockIdx.x * 16 + r * 8 + warp;
+        if (row < rows) {
+            const uint8_t* __restrict__ qs_row =
+                d_qs + static_cast<size_t>(row) * q4::qs_row_bytes(K);
+            const uint16_t* __restrict__ d_row = d_scales + static_cast<size_t>(row) * nb;
+            float acc = 0.0f;
+            for (int b = lane; b < nb; b += 32) {
+                acc += q4::dot_block(qs_row + static_cast<size_t>(b) * q4::Q4_QS_BYTES,
+                                     d_row[b],
+                                     x + static_cast<size_t>(b) * q4::Q4_QK);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+            if (lane == 0) {
+                if (d_out_logits_debug != nullptr) {
+                    d_out_logits_debug[row] = acc;
+                }
+                const int32_t gid = __ldg(d_row_to_full + row);
+                if (gid >= 0 && (acc > best_val || (acc == best_val && gid < best_gid))) {
+                    best_val = acc;
+                    best_gid = gid;
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        s_tile_val[warp] = best_val;
+        s_tile_gid[warp] = best_gid;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float   gv = s_tile_val[0];
+        int32_t gi = s_tile_gid[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float   v = s_tile_val[w];
+            const int32_t g = s_tile_gid[w];
+            if (v > gv || (v == gv && g < gi)) {
+                gv = v;
+                gi = g;
+            }
+        }
+        d_blk_vals[blockIdx.x] = gv;
+        d_blk_gids[blockIdx.x] = gi;
+    }
+}
+
 struct ScopedGpuPtr {
     void* ptr = nullptr;
     ~ScopedGpuPtr() {
@@ -376,6 +557,107 @@ struct ScopedGpuPtr {
         }
     }
 };
+// Load the curated draft vocabulary (NEFON_DRAFT_VOCAB_FILE) into `head`, if configured.
+void load_draft_vocab_into(MtpNanoSpecHead& head, int vocab_size) {
+    const std::string& path = draft::draft_vocab_env_path();
+    if (path.empty()) return;
+
+    draft::DraftVocabOptions opt;
+    opt.align_to = 128;
+    draft::VocabFileStatus st = draft::VocabFileStatus::IoError;
+    std::string detail;
+    auto loaded = draft::DraftVocab::load_file(path, vocab_size, opt, &st, &detail);
+    if (st != draft::VocabFileStatus::Ok) {
+        throw std::runtime_error("[DraftVocab] " + path + ": " +
+                                 draft::vocab_file_status_name(st) +
+                                 (detail.empty() ? std::string() : (" (" + detail + ")")));
+    }
+    head.draft_vocab = std::move(loaded);
+    std::fprintf(stderr, "[DraftVocab] %s from %s\n", head.draft_vocab.describe().c_str(),
+                 path.c_str());
+}
+
+// Load-time builder: Q4_0 planar draft head over the curated rows (or the first N rows).
+// Every selected row stays resident, so there is no FIFO and no host shadow table.
+void build_q4_draft_head(const Exl3Linear& lm_head, MtpNanoSpecHead& head, cudaStream_t stream) {
+    const int K = lm_head.in_features;
+    const int V = lm_head.out_features;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<int32_t> rows;
+    if (!head.draft_vocab.empty()) {
+        rows = head.draft_vocab.ids();
+        rows.erase(std::remove_if(rows.begin(), rows.end(),
+                                  [V](int32_t id) { return id < 0 || id >= V; }),
+                   rows.end());
+    } else {
+        const int n = mtp_draft_head_q4_rows(V);
+        rows.resize(static_cast<size_t>(n));
+        std::iota(rows.begin(), rows.end(), int32_t(0));
+    }
+    if (rows.empty()) {
+        throw std::runtime_error("build_q4_draft_head: no draft rows selected");
+    }
+
+    head.vocab_size  = V;
+    head.hidden_size = K;
+    head.q4_mode     = true;
+    head.q4_rows     = static_cast<int>(rows.size());
+
+    HF_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&head.d_q4_qs),
+                             q4::qs_plane_bytes(head.q4_rows, K)));
+    HF_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&head.d_q4_scales),
+                             q4::scale_plane_bytes(head.q4_rows, K)));
+    HF_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&head.d_q4_to_full),
+                             static_cast<size_t>(head.q4_rows) * sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMemcpy(head.d_q4_to_full, rows.data(),
+                             static_cast<size_t>(head.q4_rows) * sizeof(int32_t),
+                             cudaMemcpyHostToDevice));
+
+    // Destination draft row per full-vocab row (-1 = not curated, quantize kernel skips it).
+    std::vector<int32_t> dest_of_vocab(static_cast<size_t>(V), -1);
+    for (int i = 0; i < head.q4_rows; ++i) {
+        dest_of_vocab[static_cast<size_t>(rows[static_cast<size_t>(i)])] = i;
+    }
+
+    const int chunk_rows = std::min(Q4_GATHER_CHUNK_ROWS, V);
+    ScopedGpuPtr tmp_f16, tmp_map;
+    HF_CUDA_CHECK(cudaMalloc(&tmp_f16.ptr, static_cast<size_t>(chunk_rows) * K * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&tmp_map.ptr, static_cast<size_t>(chunk_rows) * sizeof(int32_t)));
+    auto* d_tmp_f16 = static_cast<half*>(tmp_f16.ptr);
+    auto* d_row_map = static_cast<int32_t*>(tmp_map.ptr);
+
+    std::vector<int32_t> h_row_map;
+    // align = 128: launch_exl3_dequant_wht_svh_chunk_f16 requires n_offset % 128 == 0 and
+    // chunk_n % 128 == 0, so spans are snapped to 128-row blocks (chunk_rows is a multiple).
+    const auto spans = draft::plan_gather_spans(rows, Q4_GATHER_MAX_GAP, chunk_rows, 128);
+    for (const auto& sp : spans) {
+        const int span_rows = sp.rows();
+        launch_exl3_dequant_wht_svh_chunk_f16(lm_head, sp.first, span_rows, d_tmp_f16, stream);
+        h_row_map.resize(static_cast<size_t>(span_rows));
+        for (int r = 0; r < span_rows; ++r) {
+            h_row_map[static_cast<size_t>(r)] =
+                dest_of_vocab[static_cast<size_t>(sp.first + r)];
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_row_map, h_row_map.data(),
+                                      static_cast<size_t>(span_rows) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, stream));
+        q4_quantize_gather_rows_kernel<<<span_rows, 256, 0, stream>>>(
+            d_tmp_f16, d_row_map, head.d_q4_qs, head.d_q4_scales, K);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double vram_mib = static_cast<double>(head.gpu_vram_bytes()) / (1024.0 * 1024.0);
+    const double int8_mib = static_cast<double>(head.q4_rows) * K / (1024.0 * 1024.0);
+    std::fprintf(stderr,
+                 "[DraftQ4] Built Q4_0 planar draft LM-head (rows=%d%s, K=%d): "
+                 "%.2f MiB VRAM vs %.2f MiB INT8, %zu gather spans in %.2fs\n",
+                 head.q4_rows, head.draft_vocab.empty() ? " prefix-fallback" : " curated",
+                 K, vram_mib, int8_mib, spans.size(), secs);
+}
+
 
 } // namespace
 
@@ -423,6 +705,27 @@ int mtp_nanospec_env_cap() {
     return cap;
 }
 
+bool mtp_draft_head_q4_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_DRAFT_HEAD_Q4");
+        return (s != nullptr && *s != '\0' && std::atoi(s) != 0);
+    }();
+    return enabled;
+}
+
+int mtp_draft_head_q4_rows(int vocab_size) {
+    static const int raw_rows = []() {
+        const char* s = std::getenv("NEFON_DRAFT_HEAD_Q4_ROWS");
+        return (s != nullptr && *s != '\0') ? std::atoi(s) : MtpNanoSpecHead::Q4_DEFAULT_ROWS;
+    }();
+    return q4::default_head_rows(vocab_size, raw_rows, MtpNanoSpecHead::Q4_MIN_ROWS,
+                                 MtpNanoSpecHead::Q4_MAX_ROWS);
+}
+
+size_t mtp_draft_head_scratch_bytes(int rows, int K) {
+    return static_cast<size_t>(q4::required_scratch_bytes(rows, K));
+}
+
 void MtpNanoSpecHead::destroy() {
     if (ev_stage_done != nullptr) {
         if (stage_in_flight) {
@@ -450,6 +753,9 @@ void MtpNanoSpecHead::destroy() {
     if (d_w_i8 != nullptr)             { (void)cudaFree(d_w_i8);             d_w_i8             = nullptr; }
     if (d_scales != nullptr)           { (void)cudaFree(d_scales);           d_scales           = nullptr; }
     if (d_active_to_global != nullptr) { (void)cudaFree(d_active_to_global); d_active_to_global = nullptr; }
+    if (d_q4_qs != nullptr)            { (void)cudaFree(d_q4_qs);            d_q4_qs            = nullptr; }
+    if (d_q4_scales != nullptr)        { (void)cudaFree(d_q4_scales);        d_q4_scales        = nullptr; }
+    if (d_q4_to_full != nullptr)       { (void)cudaFree(d_q4_to_full);       d_q4_to_full       = nullptr; }
 
     std::vector<int8_t>().swap(h_w_i8);
     std::vector<float>().swap(h_scales);
@@ -462,6 +768,9 @@ void MtpNanoSpecHead::destroy() {
     static_core_count = 0;
     active_count      = 0;
     fifo_cursor       = 0;
+    q4_mode           = false;
+    q4_rows           = 0;
+    draft_vocab.clear();
 }
 
 void MtpNanoSpecHead::upload_slot_range(int slot_begin, int count, cudaStream_t stream) {
@@ -552,12 +861,21 @@ void MtpNanoSpecHead::seed_static_core(cudaStream_t stream, int target_core) {
         slot_to_global[static_cast<size_t>(slot)] = gid;
     };
 
-    // 1. 0..255 byte/ASCII tokens (covers single-byte UTF-8, digits, ASCII punctuation, whitespace).
+    // 1. Curated draft vocabulary in frequency-rank order (PolyStrata). This is the whole
+    //    point of --draft-vocab-file: it replaces the naive prefix seeding below, which
+    //    collapses acceptance because the hot EN+DE+CJK/code rows are not in 0..N.
+    if (!draft_vocab.empty()) {
+        for (size_t i = 0; i < draft_vocab.size() && static_core_count < max_core; ++i) {
+            add_core_tok(draft_vocab.full_id(i));
+        }
+    }
+
+    // 2. 0..255 byte/ASCII tokens (covers single-byte UTF-8, digits, ASCII punctuation, whitespace).
     for (int32_t t = 0; t < 256 && static_core_count < max_core; ++t) {
         add_core_tok(t);
     }
 
-    // 2. Qwen4 structural/special tokens (EOS/im_start/im_end/think/tool tags) when inside vocab.
+    // 3. Qwen4 structural/special tokens (EOS/im_start/im_end/think/tool tags) when inside vocab.
     if (vocab_size > 248044) {
         const int32_t special_end = std::min<int32_t>(vocab_size, 248076);
         for (int32_t t = 248044; t < special_end && static_core_count < max_core; ++t) {
@@ -565,7 +883,7 @@ void MtpNanoSpecHead::seed_static_core(cudaStream_t stream, int target_core) {
         }
     }
 
-    // 3. Top BPE merges (256..): highest-frequency whitespace, punctuation, and function words.
+    // 4. Top BPE merges (256..): highest-frequency whitespace, punctuation, and function words.
     for (int32_t t = 256; t < vocab_size && static_core_count < max_core; ++t) {
         add_core_tok(t);
     }
@@ -580,6 +898,7 @@ void MtpNanoSpecHead::seed_static_core(cudaStream_t stream, int target_core) {
 
 int MtpNanoSpecHead::ingest_tokens(const int64_t* ids, int n, cudaStream_t stream) {
     if (!valid() || ids == nullptr || n <= 0) return 0;
+    if (q4_mode) return 0; // the Q4_0 planar head is fully resident: nothing to ingest
     const int dyn_cap = cap - static_core_count;
     if (dyn_cap <= 0) return 0;
 
@@ -591,6 +910,7 @@ int MtpNanoSpecHead::ingest_tokens(const int64_t* ids, int n, cudaStream_t strea
         const int64_t raw = ids[i];
         if (raw < 0 || raw >= static_cast<int64_t>(vocab_size)) continue;
         const int32_t gid = static_cast<int32_t>(raw);
+        if (!draft_vocab.empty() && !draft_vocab.contains(gid)) continue; // outside curated rows
         if (global_to_slot[static_cast<size_t>(gid)] >= 0) continue; // O(1) dedup hit
 
         int slot = 0;
@@ -651,7 +971,9 @@ bool build_mtp_nanospec_head(
     bool force_enable,
     int core_override
 ) {
-    if (!force_enable && !mtp_nanospec_env_enabled()) {
+    const bool q4_head = mtp_draft_head_q4_enabled();
+    const bool want_vocab = !draft::draft_vocab_env_path().empty();
+    if (!force_enable && !q4_head && !want_vocab && !mtp_nanospec_env_enabled()) {
         head.destroy();
         return false;
     }
@@ -662,10 +984,23 @@ bool build_mtp_nanospec_head(
         throw std::runtime_error("build_mtp_nanospec_head: invalid lm_head Exl3Linear descriptor");
     }
 
+    if (q4_head) {
+        head.destroy();
+        try {
+            load_draft_vocab_into(head, lm_head.out_features);
+            build_q4_draft_head(lm_head, head, stream);
+        } catch (...) {
+            head.destroy();
+            throw;
+        }
+        return true;
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     head.destroy();
 
     try {
+        load_draft_vocab_into(head, lm_head.out_features);
         int resolved_cap = (cap_override > 0)
             ? mtp_nanospec_normalize_cap(cap_override)
             : mtp_nanospec_env_cap();
@@ -799,6 +1134,33 @@ void launch_mtp_nanospec_argmax(
     const int K = lm_head.in_features;
     if (K != head.hidden_size || (K & 127) != 0) {
         throw std::runtime_error("launch_mtp_nanospec_argmax: hidden_size mismatch");
+    }
+
+    if (head.q4_mode) {
+        const int rows       = head.q4_rows;
+        const int num_blocks = (rows + 15) / 16;
+
+        const uintptr_t base = reinterpret_cast<uintptr_t>(d_scratch);
+        const uintptr_t p_x  = (base + 15u) & ~uintptr_t(15u);
+        auto* d_x_rot        = reinterpret_cast<float*>(p_x);
+        const uintptr_t p_bv =
+            (p_x + static_cast<size_t>(K) * sizeof(float) + 15u) & ~uintptr_t(15u);
+        auto* d_blk_vals     = reinterpret_cast<float*>(p_bv);
+        const uintptr_t p_bi =
+            (p_bv + static_cast<size_t>(num_blocks) * sizeof(float) + 15u) & ~uintptr_t(15u);
+        auto* d_blk_gids     = reinterpret_cast<int32_t*>(p_bi);
+
+        // Stage 0: suh * x -> WHT-128 -> FP32 rotated activation.
+        nanospec_rotate_x_f32_kernel<<<1, 256, 0, stream>>>(x_f16, lm_head.suh, d_x_rot, K);
+        // Stage 1: planar Q4_0 GEMV + Tile-Argmax mapping draft row -> full-vocab token ID.
+        q4_draft_gemv_tile_argmax_kernel<<<num_blocks, 256, 0, stream>>>(
+            d_x_rot, head.d_q4_qs, head.d_q4_scales, head.d_q4_to_full,
+            d_blk_vals, d_blk_gids, d_out_logits_debug, rows, K);
+        // Stage 2: Final GPU Argmax over tile winners -> d_out_tok_i32[0].
+        nanospec_argmax_stage2_kernel<<<1, 256, 0, stream>>>(
+            d_blk_vals, d_blk_gids, d_out_tok_i32, num_blocks);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
     }
 
     const int active_count = head.active_count;

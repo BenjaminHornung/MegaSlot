@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arena_allocator.cuh"
+#include "draft_vocab.hpp"
 #include "hyperfold_config.hpp"
 #include "safetensors_loader.hpp"
 #include <cublas_v2.h>
@@ -110,11 +111,20 @@ public:
 
     // Launch GPU top-16 extraction from target `lm_head` logits [draft_k, vocab_size] FP32
     // (safe to capture inside a CUDA/HIP graph together with `lm_head`).
+    // With a curated draft vocabulary (NEFON_DRAFT_VOCAB_FILE) the scan is restricted to the
+    // curated logit columns and the candidate IDs are remapped to full-vocab IDs, so the
+    // downstream lattice walk and the exact target verify need no change.
     void launch_topk16(
         const float* d_logits_7xV,
         int vocab_size,
         int draft_k,
         cudaStream_t stream);
+
+    // Draft rows actually scanned by launch_topk16 (0 = full vocabulary).
+    int draft_rows() const {
+        return draft_vocab_.empty() ? 0 : static_cast<int>(draft_vocab_.size());
+    }
+    const draft::DraftVocab& draft_vocab() const { return draft_vocab_; }
 
     // Extract top-16 candidates (unless `skip_topk` is true, when already run via graph)
     // and run the exact bilinear CandidateSelector lattice walk to produce `draft_k` (<= 7) draft tokens.
@@ -266,6 +276,10 @@ private:
     __nv_bfloat16* d_sel_h_       = nullptr; // [7, SEL_RANK] BF16
     int8_t*        d_act_q8_      = nullptr; // [8, max(INTER, NUM_TAPS * H)] group-32 INT8 activations
     float*         d_act_sc_      = nullptr; // [8, max(INTER, NUM_TAPS * H) / 32] FP32 scales
+
+    // Curated draft vocabulary (NEFON_DRAFT_VOCAB_FILE); empty = full-vocabulary scan.
+    draft::DraftVocab draft_vocab_;
+    int32_t*       d_draft_to_full_ = nullptr; // [draft_rows] draft row -> full-vocab ID
 
     // Top-16 selector scratch
     int32_t*       d_topk_blk_id_ = nullptr; // [7, 64, 16]

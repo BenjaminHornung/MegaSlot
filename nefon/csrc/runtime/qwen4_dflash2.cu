@@ -957,11 +957,17 @@ __global__ void __launch_bounds__(256) k_q4df2_bf16_to_fp16(
 
 // 10. Two-stage Top-16 extraction from target lm_head logits [7, V] FP32
 // Stage 1: Grid (64, 7), Block 256 -> each block finds top-16 in its slice of V
+// `n_scan` is the number of logit columns to score (the curated draft vocabulary size, or
+// V for the baseline). `id_map` remaps a scanned column to its full-vocab ID (nullptr =
+// identity); this keeps the drafted tokens in the full vocabulary while only ~43% of the
+// columns are read.
 __global__ void __launch_bounds__(256) k_q4df2_topk16_stage1(
     const float* __restrict__ logits,
+    const int32_t* __restrict__ id_map,
     int32_t* __restrict__ blk_ids,
     float* __restrict__ blk_vals,
-    int V)
+    int V,
+    int n_scan)
 {
     __shared__ float s_v[256];
     __shared__ int32_t s_i[256];
@@ -970,9 +976,9 @@ __global__ void __launch_bounds__(256) k_q4df2_topk16_stage1(
     const int blk  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int num_blk = gridDim.x;
-    const int per_blk = (V + num_blk - 1) / num_blk;
+    const int per_blk = (n_scan + num_blk - 1) / num_blk;
     const int beg = blk * per_blk;
-    const int end = min(V, beg + per_blk);
+    const int end = min(n_scan, beg + per_blk);
 
     const float* row = logits + (size_t)slot * V;
     float best_v = -FLT_MAX;
@@ -1047,7 +1053,7 @@ __global__ void __launch_bounds__(256) k_q4df2_topk16_stage1(
                 if (ov2 > mv || (ov2 == mv && ol2 < ml)) { mv = ov2; mi = oi2; ml = ol2; }
             }
             if (lane == 0) {
-                oi[k] = mi;
+                oi[k] = (id_map != nullptr) ? __ldg(id_map + mi) : mi;
                 ov[k] = mv;
             }
             if (lane == ml) tv = -FLT_MAX;
@@ -1141,6 +1147,11 @@ void Qwen4DFlash2::release() {
     }
     graph_embed_ = nullptr;
     graph_out_fp16_ = nullptr;
+    if (d_draft_to_full_ != nullptr) {
+        (void)cudaFree(d_draft_to_full_);
+        d_draft_to_full_ = nullptr;
+    }
+    draft_vocab_.clear();
     if (h_stage_) {
         (void)cudaFreeHost(h_stage_);
         h_stage_ = nullptr;
@@ -1362,6 +1373,46 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
     d_cand_ids_    = arena.alloc_typed<int32_t>(MAX_DRAFT * SEL_TOP_K, "df2_cid");
     d_cand_vals_   = arena.alloc_typed<float>(MAX_DRAFT * SEL_TOP_K, "df2_cval");
     d_branch_b_probs_ = arena.alloc_typed<float>(MAX_DRAFT * SEL_TOP_K, "df2_bbp");
+
+    // Curated draft vocabulary (NEFON_DRAFT_VOCAB_FILE): restricts the draft top-16 scan to
+    // the curated logit columns. The exact target lm_head and the target verify path are
+    // untouched, so verification stays 100% lossless.
+    draft_vocab_.clear();
+    if (d_draft_to_full_ != nullptr) {
+        (void)cudaFree(d_draft_to_full_);
+        d_draft_to_full_ = nullptr;
+    }
+    if (!draft::draft_vocab_env_path().empty()) {
+        if (codebook_vocab_ <= 0) {
+            std::fprintf(stderr,
+                         "[DFlash2] %s set but the candidate-selector codebooks did not "
+                         "report a vocabulary size; keeping the full-vocabulary scan\n",
+                         draft::draft_vocab_env_path().c_str());
+        } else {
+            draft::DraftVocabOptions opt;
+            opt.align_to = 128;
+            draft::VocabFileStatus st = draft::VocabFileStatus::IoError;
+            std::string detail;
+            draft_vocab_ = draft::DraftVocab::load_file(draft::draft_vocab_env_path(),
+                                                        codebook_vocab_, opt, &st, &detail);
+            if (st != draft::VocabFileStatus::Ok) {
+                draft_vocab_.clear();
+                const std::string why = detail.empty() ? std::string() : (" (" + detail + ")");
+                std::fprintf(stderr, "[DFlash2] draft vocab '%s': %s%s; full scan kept\n",
+                             draft::draft_vocab_env_path().c_str(),
+                             draft::vocab_file_status_name(st), why.c_str());
+            } else {
+                HF_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_draft_to_full_),
+                                         draft_vocab_.size() * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMemcpy(d_draft_to_full_, draft_vocab_.ids().data(),
+                                         draft_vocab_.size() * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice));
+                std::fprintf(stderr, "[DFlash2] %s (draft top-k scans %zu of %d columns)\n",
+                             draft_vocab_.describe().c_str(), draft_vocab_.size(),
+                             codebook_vocab_);
+            }
+        }
+    }
 
     HF_CUDA_CHECK(cudaMallocHost(&h_stage_, sizeof(PinnedStage)));
     std::memset(h_stage_, 0, sizeof(PinnedStage));
@@ -1735,8 +1786,12 @@ void Qwen4DFlash2::launch_topk16(
     cudaStream_t stream)
 {
     draft_k = std::max(1, std::min(draft_k, MAX_DRAFT));
+    const int rows = draft_rows();
+    const int n_scan = (rows > 0) ? std::min(rows, vocab_size) : vocab_size;
+    const int32_t* id_map = (rows > 0) ? d_draft_to_full_ : nullptr;
     dim3 g1(64, draft_k);
-    k_q4df2_topk16_stage1<<<g1, 256, 0, stream>>>(d_logits_7xV, d_topk_blk_id_, d_topk_blk_v_, vocab_size);
+    k_q4df2_topk16_stage1<<<g1, 256, 0, stream>>>(
+        d_logits_7xV, id_map, d_topk_blk_id_, d_topk_blk_v_, vocab_size, n_scan);
     k_q4df2_topk16_stage2<<<draft_k, 32, 0, stream>>>(d_topk_blk_id_, d_topk_blk_v_, d_cand_ids_, d_cand_vals_, 64);
 }
 

@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "server_helpers.hpp"
 #include "serving_prefix_policy.hpp"
+#include "settings_registry.hpp"
 #include "think_budget.hpp"
 #include "gaad_lite_drafter.hpp"
 #ifndef NEFON_VERSION
@@ -1268,6 +1269,13 @@ void OpenAiHttpServer::run() {
 
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
+        // NEFON_* settings registry snapshot: the environment is fixed after startup, so the
+        // validation report is built once and reused for every health probe.
+        static const std::string nefon_settings_json = []() {
+            return settings::health_json(settings::validate_env());
+        }();
+        static const nlohmann::json nefon_settings =
+            nlohmann::json::parse(nefon_settings_json, nullptr, false);
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
         nlohmann::json j = {
@@ -1344,6 +1352,7 @@ void OpenAiHttpServer::run() {
             {"dflash2_enabled", engine_.has_dflash2()},
             {"dflash2_vram_mib", engine_.vram_dflash2_mib()},
             {"mtp_enabled", engine_.has_mtp()},
+            {"nefon_settings", nefon_settings},
             {"photon_enabled", engine_.has_photon()},
             {"lora_enabled", engine_.has_lora()},
             {"lora_rank", engine_.lora_rank()},

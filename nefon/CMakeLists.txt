@@ -234,6 +234,22 @@ if(BUILD_TESTING)
                          ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CMAKE_CURRENT_SOURCE_DIR}/include)
     endif()
 
+    # CPU-only: PolyStrata curated draft vocabulary (loader/remap), the Q4_0 block-32
+    # planar draft-head math the GEMV kernels call, and the NEFON_* settings registry.
+    # Header-only on purpose: no GPU, no nefon_core, runs in seconds.
+    add_executable(test_poly_draft_vocab_registry tests/test_poly_draft_vocab_registry.cpp)
+    target_include_directories(test_poly_draft_vocab_registry PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME poly_draft_vocab_registry COMMAND test_poly_draft_vocab_registry)
+
+    # CPU-only: the offline draft-vocabulary generator on a synthetic tokenizer.json.
+    if(Python3_FOUND)
+        add_test(NAME poly_draft_vocab_generator
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build_draft_vocab.py)
+    endif()
+
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
