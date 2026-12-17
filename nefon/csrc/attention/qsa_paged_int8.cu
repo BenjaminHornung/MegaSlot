@@ -2876,6 +2876,17 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
     }
 }
 
+// hipcc outlines this large by-reference lambda when it has several call sites;
+// every capture then lives in per-thread private scratch (576 B/thread, 0 VGPR
+// spills but 5 extra traffic-heavy private stores per thread on gfx1100).
+// Force it inline on HIP so the captures stay in VGPRs (0 B private). nvcc
+// inlines it on its own, so the CUDA build keeps the plain lambda syntax.
+#if defined(__HIP_PLATFORM_AMD__)
+#define QSA_PREFILL_LAMBDA_INLINE __attribute__((always_inline))
+#else
+#define QSA_PREFILL_LAMBDA_INLINE
+#endif
+
 __global__ __launch_bounds__(256)
 void qsa_gqa8_int8_attend_prefill_kernel(
     const float* __restrict__ q_buf,     // [M, 16, 256]
@@ -2989,7 +3000,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     const int q0_idx = tg * 2;
     const int q1_idx = q0_idx + 1;
 
-    auto process_tile = [&](int n_valid, int my_tok_base) {
+    auto process_tile = [&](int n_valid, int my_tok_base) QSA_PREFILL_LAMBDA_INLINE {
         if (lane == 0) {
             float bp = 0.0f;
             if (lazy_max_blk > 0 && warp * 4 < n_valid) {
@@ -3271,6 +3282,8 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     ov.w = *reinterpret_cast<const uint32_t*>(&o3);
     *reinterpret_cast<uint4*>(attn_out_f16 + out_off) = ov;
 }
+
+#undef QSA_PREFILL_LAMBDA_INLINE
 
 __global__ __launch_bounds__(256)
 void qsa_v4_track_unexact_hits_kernel(

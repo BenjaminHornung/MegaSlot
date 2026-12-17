@@ -294,6 +294,18 @@ void launch_ple_engram_forward(
     half* const* batch_ple_conv_ptrs = nullptr
 );
 
+// Test-only: runs the fused PLE key/value projection kernel for M tokens
+// (exercised by tests/test_ple_decode_parity.cu).
+void test_launch_ple_key_val_proj_decode(
+    const half* emb_f16,      // [M, PLE_EMBED_DIM]
+    const half* key_proj,     // [HC_FLAT_DIM, PLE_EMBED_DIM]
+    const half* value_proj,   // [HIDDEN_SIZE, PLE_EMBED_DIM]
+    float* key_out,          // [M, HC_FLAT_DIM]
+    float* val_out,          // [M, HIDDEN_SIZE]
+    int M,
+    cudaStream_t stream
+);
+
 // ============================================================================
 // GatedDeltaNet (30 layers) + 18 us Dual-Slot Speculative Rollback
 // ============================================================================
