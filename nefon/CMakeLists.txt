@@ -183,6 +183,10 @@ if(BUILD_TESTING)
     add_executable(test_tool_call_params tests/test_tool_call_params.cpp)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
+    # GaaD-lite XML <tool_call> jump-forward drafter (CPU).
+    add_executable(test_gaad_lite tests/test_gaad_lite.cpp)
+    target_link_libraries(test_gaad_lite PRIVATE nefon_core)
+    add_test(NAME gaad_lite COMMAND test_gaad_lite)
 
     add_executable(test_prefix_disk_spill tests/test_prefix_disk_spill.cpp)
     target_link_libraries(test_prefix_disk_spill PRIVATE nefon_core)
