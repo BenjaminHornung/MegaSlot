@@ -719,7 +719,16 @@ cudaError_t seed_lru(PureLRU* lru, const int* keys, int count, const int* order)
     return rc == cudaSuccess ? cudaStreamSynchronize(nullptr) : rc;
 }
 
-cudaError_t create_lru(PureLRU** out, int num_keys, int num_slots) {
+cudaError_t reset_lru(PureLRU* lru, cudaStream_t stream) {
+    if (!lru) return kErrorInvalidValue;
+    const Pool& p = lru->pool;
+    auto rc = cudaMemsetAsync(p.directory, 0xff, static_cast<size_t>(lru->num_keys) * sizeof(int2), stream);
+    if (rc != cudaSuccess) return rc;
+    seed_pool<<<p.num_descriptors, kBlockSize, 0, stream>>>(p, lru->num_slots, 0, false);
+    return cudaGetLastError();
+}
+
+cudaError_t create_lru(PureLRU** out, int num_keys, int num_slots, bool force_single_cta) {
     if (!out) return kErrorInvalidValue;
     // The directory stores a signed 32-bit position in the descriptor array.
     const int64_t blocks = (int64_t(num_slots) + kBlockSize - 1) / kBlockSize;
@@ -732,23 +741,25 @@ cudaError_t create_lru(PureLRU** out, int num_keys, int num_slots) {
     rc = get_warp_size(&warp_size, dev);
     if (rc != cudaSuccess) return rc;
     if (warp_size != 32) return kErrorNotSupported;
-    rc = get_coop_launch(&coop, dev);
-    if (rc != cudaSuccess) return rc;
 
     int max_ctas = 1;
     bool coop_launch = false;
-    if (coop) {
-        rc = get_sm_count(&cus, dev);
+    if (!force_single_cta) {
+        rc = get_coop_launch(&coop, dev);
         if (rc != cudaSuccess) return rc;
+        if (coop) {
+            rc = get_sm_count(&cus, dev);
+            if (rc != cudaSuccess) return rc;
 #if defined(__HIP_PLATFORM_AMD__)
-        rc = hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, counted_access_kernel<true>, kThreads, 0);
+            rc = hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, counted_access_kernel<true>, kThreads, 0);
 #else
-        rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, counted_access_kernel<true>, kThreads, 0);
+            rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, counted_access_kernel<true>, kThreads, 0);
 #endif
-        if (rc != cudaSuccess) return rc;
-        if (cus <= 0 || occupancy <= 0) return kErrorNotSupported;
-        max_ctas = std::min(kMaxCtas, cus * occupancy);
-        coop_launch = (max_ctas > 1);
+            if (rc != cudaSuccess) return rc;
+            if (cus <= 0 || occupancy <= 0) return kErrorNotSupported;
+            max_ctas = std::min(kMaxCtas, cus * occupancy);
+            coop_launch = (max_ctas > 1);
+        }
     }
 
     std::unique_ptr<PureLRU> lru(new (std::nothrow) PureLRU);
