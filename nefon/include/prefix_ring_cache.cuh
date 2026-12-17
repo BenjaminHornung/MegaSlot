@@ -48,14 +48,25 @@ public:
     static constexpr size_t STATE_IDX_RAW_BYTES = ModelConfig::NUM_QSA_LAYERS * 4 * ModelConfig::QSA_IDX_HEAD_DIM * sizeof(half);
     static constexpr size_t STATE_TOTAL_BYTES   = STATE_GDN_BYTES + STATE_GDN_CONV_BYTES + STATE_PLE_CONV_BYTES + STATE_IDX_RAW_BYTES;
 
+    // STATETIER Value-Axis INT8 resting GDN imprint (arXiv:2612.07603):
+    // 960 heads x [DK=128, DV=128], quantized along K with one FP32 scale per V column.
+    static constexpr int STATE_GDN_I8_HEADS = ModelConfig::NUM_GDN_LAYERS * ModelConfig::GDN_NUM_V_HEADS; // 960
+    static constexpr size_t STATE_GDN_I8_DATA_BYTES =
+        static_cast<size_t>(STATE_GDN_I8_HEADS) * ModelConfig::GDN_K_HEAD_DIM * ModelConfig::GDN_V_HEAD_DIM;
+    static constexpr size_t STATE_GDN_I8_SCALE_BYTES =
+        static_cast<size_t>(STATE_GDN_I8_HEADS) * ModelConfig::GDN_V_HEAD_DIM * sizeof(float);
+    static constexpr size_t STATE_GDN_I8_BYTES = STATE_GDN_I8_DATA_BYTES + STATE_GDN_I8_SCALE_BYTES;
+
     PrefixRingCache() = default;
     ~PrefixRingCache();
 
     // Initialize ring pools inside the pre-allocated HugePage region (`host_dma.prefix_ring_ptr()`).
     // `kv_pct` defaults to 67 (2/3 KV / 1/3 state); raise to 85 for 200K+ multi-user workloads.
     // `kv_mode` selects the compact KVarN slot layout; OFF keeps the historical 22.5 MiB INT8 chunk.
+    // `gdn_state_int8_override`: -1 = NEFON_STATETIER_INT8 env, 0 = FP32 baseline, 1 = Value-Axis INT8.
     void init(void* hugepage_base, size_t total_bytes, int kv_pct = 67,
-              kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF);
+              kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF,
+              int gdn_state_int8_override = -1);
     bool init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag = 0);
     void spill_all_live_to_disk();
     void flush_disk_spill();
@@ -77,6 +88,9 @@ public:
     uint64_t total_restores() const { return total_restores_.load(std::memory_order_relaxed); }
     double total_restore_ms() const { return static_cast<double>(total_restore_us_.load(std::memory_order_relaxed)) / 1000.0; }
     size_t kv_chunk_bytes() const { return kv_chunk_bytes_; }
+    bool gdn_state_int8() const { return gdn_state_int8_; }
+    size_t state_gdn_bytes() const { return state_gdn_bytes_; }
+    size_t state_slot_bytes() const { return state_slot_bytes_; }
 
     // Sub-block active-session tail snapshot telemetry (KVarN only).
     int tail_slots() const { return num_tail_slots_; }
@@ -327,7 +341,9 @@ private:
     size_t kv_main_copy_bytes_ = KV_CHUNK_BYTES;
     size_t kv_main_sink_off_ = 0;
     size_t kv_main_sink_bytes_ = 0;
-
+    bool gdn_state_int8_ = false;
+    size_t state_gdn_bytes_ = STATE_GDN_BYTES;
+    size_t state_slot_bytes_ = STATE_TOTAL_BYTES;
     uint8_t* tail_pool_base_ = nullptr;
     int num_tail_slots_ = 0;
     size_t tail_slot_bytes_ = 0;
@@ -352,6 +368,18 @@ private:
     mutable std::atomic<uint64_t> tail_hits_{0};
     int async_dma_override_ = -1;
 };
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+// Value-Axis INT8 resting GDN state kernels (Grid 960 heads, Block 128 V-columns, stride-1 V).
+__global__ __launch_bounds__(128)
+void gdn_state_fp32_to_i8_kernel(const float* __restrict__ src,
+                                 int8_t* __restrict__ dst_i8,
+                                 float* __restrict__ dst_scale);
+__global__ __launch_bounds__(128)
+void gdn_state_i8_to_fp32_kernel(const int8_t* __restrict__ src_i8,
+                                 const float* __restrict__ src_scale,
+                                 float* __restrict__ dst);
+#endif
 
 // Pack / unpack the 2,048-token QSA KV chunk starting at `tok_start` (multiple of BLOCK_TOKENS) to / from a
 // contiguous GPU staging buffer of PrefixRingCache::KV_CHUNK_BYTES (all 10 layers, K/V int8 + scales + idx pool).

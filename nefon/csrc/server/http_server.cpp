@@ -101,6 +101,56 @@ static std::string prefix_hit_log_tag(size_t prompt_tokens, int hit) {
     return std::string(buf);
 }
 
+static inline bool prefix_diff_log_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_PREFIX_DIFF_LOG");
+        return s != nullptr && s[0] != '\0' && std::atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+static std::string escape_log_piece(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c >= 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
+        else {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned>(c));
+            out += buf;
+        }
+    }
+    return out;
+}
+
+// Caller holds gen_mtx_.
+static int update_prefix_first_diff(std::vector<int64_t>& last_prompt_tokens,
+                                    std::atomic<int>& last_prefix_first_diff,
+                                    const Qwen4Tokenizer& tok,
+                                    const std::vector<int64_t>& prompt_ids) {
+    const int first_diff = compute_first_diff_token_idx(last_prompt_tokens, prompt_ids);
+    last_prefix_first_diff.store(first_diff, std::memory_order_relaxed);
+    last_prompt_tokens = prompt_ids;
+    if (first_diff >= 0 && first_diff < static_cast<int>(prompt_ids.size()) - 8 && prefix_diff_log_enabled()) {
+        const int n = static_cast<int>(prompt_ids.size());
+        const int lo = std::max(0, first_diff - 8);
+        const int hi = std::min(n, first_diff + 8);
+        std::string win;
+        for (int i = lo; i < hi; ++i) {
+            if (i > lo) win += ' ';
+            const std::string piece = tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
+            const bool cut = piece.size() > 64;
+            win += escape_log_piece(cut ? piece.substr(0, 64) : piece);
+            if (cut) win += "...";
+        }
+        std::fprintf(stderr, "[PrefixDiff] first_diff=%d prompt_len=%d window=[%d..%d): %s\n",
+                     first_diff, n, lo, hi, win.c_str());
+    }
+    return first_diff;
+}
+
 // (ToolCallStreamParser is defined in server_helpers.hpp, included above.)
 
 
@@ -670,6 +720,7 @@ void OpenAiHttpServer::stop() {
 struct BatchJob {
     std::vector<int64_t> prompt_ids;
     int system_prefix_len = 0;
+    int prefix_first_diff = -1;
     Hash128 tenant_salt{};
     SamplingParams sp{};
     int max_tokens = 256;
@@ -846,6 +897,8 @@ struct OpenAiHttpServer::BatchScheduler {
                         CancelScope cancel(owner.engine_, [next_job]() {
                             return next_job->cancel.load(std::memory_order_acquire);
                         });
+                        next_job->prefix_first_diff = update_prefix_first_diff(
+                            owner.last_prompt_tokens_, owner.last_prefix_first_diff_, owner.tok_, next_job->prompt_ids);
                         if (s == 0 && active.empty()) {
                             restored = owner.engine_.prefill_with_prefix_cache(
                                 next_job->prompt_ids.data(),
@@ -1097,6 +1150,7 @@ void OpenAiHttpServer::run() {
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", busy_.load()},
+            {"last_prefix_first_diff", last_prefix_first_diff_.load(std::memory_order_relaxed)},
             {"uptime_s", telemetry_.uptime_seconds()},
             {"vram", {
                 {"used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
@@ -1110,6 +1164,9 @@ void OpenAiHttpServer::run() {
             }},
             {"prefix_ring", {
                 {"enabled", engine_.prefix_ring().enabled()},
+                {"gdn_state_int8", engine_.prefix_ring().gdn_state_int8()},
+                {"state_gdn_bytes", engine_.prefix_ring().state_gdn_bytes()},
+                {"state_slot_bytes", engine_.prefix_ring().state_slot_bytes()},
                 {"kv_live", engine_.prefix_ring().live_kv_slots()},
                 {"kv_slots", engine_.prefix_ring().num_kv_slots()},
                 {"state_live", engine_.prefix_ring().live_state_slots()},
@@ -1642,7 +1699,7 @@ void OpenAiHttpServer::run() {
                     acc_content += fc;
 
                     auto t_end = std::chrono::steady_clock::now();
-                    int restored = 0, spec_steps = 0, spec_accepted = 0, m1_steps = 0, batch_steps = 0;
+                    int restored = 0, spec_steps = 0, spec_accepted = 0, m1_steps = 0, batch_steps = 0, prefix_first_diff = -1;
                     double prefill_ms = 0.0;
                     {
                         std::lock_guard<std::mutex> jlk(job->mtx);
@@ -1652,6 +1709,7 @@ void OpenAiHttpServer::run() {
                         spec_accepted = job->spec_accepted;
                         m1_steps = job->m1_steps;
                         batch_steps = job->batch_steps;
+                        prefix_first_diff = job->prefix_first_diff;
                     }
                     double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
                     double dec_tps = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
@@ -1680,6 +1738,7 @@ void OpenAiHttpServer::run() {
                         }}
                     };
                     set_prefix_hit_headers(res, job->prompt_ids.size(), restored);
+                    res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(prefix_first_diff));
                     res.set_content(resp.dump(), "application/json");
                     record_request(job->prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
@@ -1716,6 +1775,7 @@ void OpenAiHttpServer::run() {
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16, req_tenant_salt);
+                update_prefix_first_diff(last_prompt_tokens_, last_prefix_first_diff_, tok_, prompt_ids);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
@@ -1892,6 +1952,7 @@ void OpenAiHttpServer::run() {
                     }}
                 };
                 set_prefix_hit_headers(res, prompt_ids.size(), restored);
+                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
                 res.set_content(resp.dump(), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
@@ -2213,6 +2274,7 @@ void OpenAiHttpServer::run() {
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
                                      static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
+                    update_prefix_first_diff(last_prompt_tokens_, last_prefix_first_diff_, tok_, pids);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
@@ -2656,6 +2718,7 @@ void OpenAiHttpServer::run() {
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16, req_tenant_salt);
+                update_prefix_first_diff(last_prompt_tokens_, last_prefix_first_diff_, tok_, prompt_ids);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
@@ -2837,6 +2900,7 @@ void OpenAiHttpServer::run() {
                     }}
                 };
                 set_prefix_hit_headers(res, prompt_ids.size(), restored);
+                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
                 res.set_content(resp.dump(), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
@@ -2930,6 +2994,7 @@ void OpenAiHttpServer::run() {
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
                                      static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
+                    update_prefix_first_diff(last_prompt_tokens_, last_prefix_first_diff_, tok_, pids);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
