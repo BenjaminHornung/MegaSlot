@@ -5501,11 +5501,35 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
     }
 }
 
+namespace {
+
+// GaaD-lite / ToolChoiceForce safety invariant:
+// While ToolChoiceForce waits for `</think>`, speculation may run to accelerate
+// long  thinking...</think> reasoning. Every emitted token is scanned in order
+// against the stop boundary *before* commit_speculative(), so the accepted
+// prefix is truncated right after the closing token. KV / GDN / QSA indexer
+// state therefore never advances past the stop token; the following
+// force_tool.inject() sees the closing token as its uncommitted `pending`
+// token and injects the forced <tool_call> prefix in the exact schema position.
+static inline void gaad_lite_truncate_emitted(SpeculativeAcceptResult& res, int64_t stop_token) {
+    if (stop_token < 0) return;
+    for (int i = 0; i < res.num_emitted; ++i) {
+        if (res.emitted_tokens[i] == stop_token) {
+            res.num_emitted = i + 1;
+            res.num_accepted_drafts = i;
+            return;
+        }
+    }
+}
+
+} // namespace
+
 SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     int64_t pending_token,
     int draft_k,
     const SamplingParams& params,
-    uint64_t step_counter
+    uint64_t step_counter,
+    int64_t stop_token
 ) {
     if (!weights_.mtp.loaded) {
         throw std::runtime_error("decode_step_speculative_mtp requires cfg.load_mtp = true");
@@ -5562,6 +5586,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
 
     res.num_emitted = res.num_accepted_drafts + 1;
+    gaad_lite_truncate_emitted(res, stop_token);
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
@@ -5583,7 +5608,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
     const SamplingParams& params,
     uint64_t step_counter,
     double* out_draft_ms,
-    double* out_verify_ms
+    double* out_verify_ms,
+    int64_t stop_token
 ) {
     if (!dfly2_.loaded) {
         throw std::runtime_error("decode_step_speculative_dfly2 requires cfg.load_dfly2 = true");
@@ -5658,6 +5684,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
                                   cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     res.num_emitted = res.num_accepted_drafts + 1;
+    gaad_lite_truncate_emitted(res, stop_token);
 
     // 4. Dual-slot commit (0 ns pointer swap on full accept, ~370 us exact parallel replay on partial!)
     commit_speculative(verify_tokens, res.num_emitted, M);
@@ -5693,7 +5720,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     const SamplingParams& params,
     uint64_t step_counter,
     double* out_draft_ms,
-    double* out_verify_ms
+    double* out_verify_ms,
+    int64_t stop_token
 ) {
     if (!dflash2_.loaded()) {
         throw std::runtime_error("decode_step_speculative_dflash2: DFlash-2 drafter not loaded");
@@ -5893,6 +5921,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
             res.num_accepted_drafts = 0;
             res.num_emitted = 1;
             res.emitted_tokens[0] = tok;
+            gaad_lite_truncate_emitted(res, stop_token);
             if (tv1) {
                 HF_CUDA_CHECK(cudaEventRecord(tv1, stream_compute_));
                 HF_CUDA_CHECK(cudaEventSynchronize(tv1));
@@ -6011,6 +6040,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
         }
     }
 
+    gaad_lite_truncate_emitted(res, stop_token);
     commit_speculative(verify_tokens, res.num_emitted, M);
 
     if (lazy_active_) {
@@ -6042,7 +6072,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     const int64_t* draft_tokens,
     int draft_k,
     const SamplingParams& params,
-    uint64_t step_counter
+    uint64_t step_counter,
+    int64_t stop_token
 ) {
     const int avail_toks = total_context_capacity() - kv_.seq_len;
     if (avail_toks <= 1) {
@@ -6084,6 +6115,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     res.num_emitted = res.num_accepted_drafts + 1;
 
+    gaad_lite_truncate_emitted(res, stop_token);
     commit_speculative(verify_tokens, res.num_emitted, M);
 
     if (weights_.mtp.loaded && res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.max_tokens) {
