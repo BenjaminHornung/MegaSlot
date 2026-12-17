@@ -518,7 +518,8 @@ void launch_gdn_forward(
     const int32_t* d_branch_b_idx = nullptr,         // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
     float* const* batch_gdn_state_ptrs = nullptr,    // optional [M] per-request base ptrs to [30][32][128][128] FP32 states
     half* const*  batch_gdn_conv_ptrs = nullptr,     // optional [M] per-request base ptrs to [30][8192][3] FP16 conv states
-    const float* d_gdn_log_decay_shift = nullptr     // optional [1] device scalar ln(kappa)>=0 for M<=8 decode/verify (0/nullptr = bit-exact)
+    const float* d_gdn_log_decay_shift = nullptr,    // optional [1] device scalar ln(kappa)>=0 for M<=8 decode/verify (0/nullptr = bit-exact)
+    int fuse_override = -1                           // -1=env(NEFON_GDN_FUSE_CONV_SWEEP), 0=unfused baseline, 1=fused M=1 conv+sweep
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
