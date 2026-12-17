@@ -297,6 +297,17 @@ OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
             vision_.reset();
         }
     }
+
+    if (!cfg_.memory_acl.empty()) {
+        lsa_auth_.load_from_file(cfg_.memory_acl);
+        std::fprintf(stderr, "[nefon-serve] LSA auth ACL loaded (%zu principals) from %s\n",
+                     lsa_auth_.num_principals(), cfg_.memory_acl.c_str());
+    }
+    if (!cfg_.memory_dir.empty()) {
+        lsa_memory_ = std::make_unique<LsaMemoryBank>(cfg_.memory_dir);
+        std::fprintf(stderr, "[nefon-serve] PHOTON-LSA Memory Bank mounted at %s\n",
+                     cfg_.memory_dir.c_str());
+    }
 }
 
 // Time spent decoding and embedding the images/video of a request, for the request
@@ -571,6 +582,7 @@ void OpenAiHttpServer::stop() {
 struct BatchJob {
     std::vector<int64_t> prompt_ids;
     int system_prefix_len = 0;
+    Hash128 tenant_salt{};
     SamplingParams sp{};
     int max_tokens = 256;
     bool has_explicit_seed = false;
@@ -751,7 +763,8 @@ struct OpenAiHttpServer::BatchScheduler {
                                 next_job->prompt_ids.data(),
                                 static_cast<int>(next_job->prompt_ids.size()),
                                 /*compute_logits=*/true, /*save_imprints=*/true,
-                                /*use_prefix_cache=*/true, next_job->system_prefix_len);
+                                /*use_prefix_cache=*/true, next_job->system_prefix_len,
+                                next_job->tenant_salt);
                         } else {
                             owner.engine_.reset_slot(s);
                             owner.engine_.prefill_slot(
@@ -908,6 +921,11 @@ OpenAiHttpServer::~OpenAiHttpServer() {
 void OpenAiHttpServer::run() {
 #if !defined(_WIN32)
     std::signal(SIGPIPE, SIG_IGN);
+#if defined(SIGHUP)
+    std::signal(SIGHUP, [](int) {
+        g_lsa_acl_reload_requested.store(true, std::memory_order_release);
+    });
+#endif
 #endif
     httplib::Server svr;
     svr_ptr_ = &svr;
@@ -1000,7 +1018,6 @@ void OpenAiHttpServer::run() {
                 {"state_live", engine_.prefix_ring().live_state_slots()},
                 {"state_slots", engine_.prefix_ring().num_state_slots()},
                 {"spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
-                {"dram_hits", engine_.prefix_ring().dram_chunk_hits()},
                 {"l3_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
                 {"l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
                 {"spill_mib", std::round(engine_.prefix_ring().disk_spill().total_bytes() / 104857.6) / 10.0},
@@ -1065,8 +1082,19 @@ void OpenAiHttpServer::run() {
                 if (vision_ && vision_->loaded()) {
                     f.push_back("vision_tower");
                 }
+                if (lsa_memory_) {
+                    f.push_back("lsa_memory_v1");
+                }
+                if (lsa_auth_.enabled()) {
+                    f.push_back("kvgov_boundary_salting");
+                    f.push_back("lsa_acl_hot_reload");
+                }
                 return f;
             }()},
+            {"lsa_memory_enabled", static_cast<bool>(lsa_memory_)},
+            {"lsa_auth_enabled", lsa_auth_.enabled()},
+            {"lsa_auth_principals", lsa_auth_.num_principals()},
+            {"lsa_auth_generation", lsa_auth_.generation()},
             {"vision_enabled", vision_ && vision_->loaded()},
             {"vision_max_attachments", cfg_.vision_max_attachments},
             {"vision_max_pixels", cfg_.vision_max_pixels},
@@ -1121,10 +1149,10 @@ void OpenAiHttpServer::run() {
             {"prefix_spill_kv_entries", engine_.prefix_ring().disk_spill().num_kv_entries()},
             {"prefix_spill_state_entries", engine_.prefix_ring().disk_spill().num_state_entries()},
             {"prefix_spill_bytes", engine_.prefix_ring().disk_spill().total_bytes()},
-            {"prefix_dram_kv_hits", engine_.prefix_ring().dram_chunk_hits()},
             {"prefix_l3_kv_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
             {"prefix_l3_state_hits", engine_.prefix_ring().disk_spill().l3_state_hits()},
-            {"prefix_l3_spills", engine_.prefix_ring().disk_spill().l3_spills()}
+            {"prefix_l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
+            {"prefix_ring_dram_hits", engine_.prefix_ring().dram_chunk_hits()}
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -1191,6 +1219,22 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        Hash128 req_tenant_salt{};
+        if (lsa_auth_.enabled()) {
+            const auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+            if (pol) {
+                req_tenant_salt = pol->tenant_salt;
+            } else if (cfg_.memory_acl_strict_chat) {
+                ++err_count_;
+                res.status = 401;
+                res.set_content(nlohmann::json{{"error", {{"message", "Unauthorized: valid Bearer token required"}}}}.dump(), "application/json");
+                return;
+            } else {
+                // Localhost non-strict chat fallback: isolate unauthenticated callers into
+                // their own KVGov salt so they can never collide with any authenticated tenant!
+                req_tenant_salt = lsa_auth_.unauth_salt();
+            }
+        }
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body);
@@ -1356,6 +1400,7 @@ void OpenAiHttpServer::run() {
                     auto job = std::make_shared<BatchJob>();
                     job->prompt_ids = std::move(prompt_ids);
                     job->system_prefix_len = static_cast<int>(chat_.system_prefix_len(job->prompt_ids.data(), job->prompt_ids.size()));
+                    job->tenant_salt = req_tenant_salt;
                     job->sp.temperature = temperature;
                     job->sp.top_p = top_p;
                     job->sp.top_k = top_k;
@@ -1492,12 +1537,13 @@ void OpenAiHttpServer::run() {
                 }
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                                 static_cast<int>(prompt_ids.size()) + max_tokens + 16);
+                                 static_cast<int>(prompt_ids.size()) + max_tokens + 16, req_tenant_salt);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
                     /*use_prefix_cache=*/!has_visuals,
-                    static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
+                    static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())),
+                    req_tenant_salt);
                 vguard.clear();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
 
@@ -1692,6 +1738,7 @@ void OpenAiHttpServer::run() {
                         auto job = std::make_shared<BatchJob>();
                         job->prompt_ids = pids;
                         job->system_prefix_len = static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size()));
+                        job->tenant_salt = req_tenant_salt;
                         job->sp.temperature = temperature;
                         job->sp.top_p = top_p;
                         job->sp.top_k = top_k;
@@ -1959,12 +2006,13 @@ void OpenAiHttpServer::run() {
                     }
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
-                                     static_cast<int>(pids.size()) + max_tokens + 16);
+                                     static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
                         /*use_prefix_cache=*/!has_visuals_stream,
-                        static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
+                        static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())),
+                        req_tenant_salt);
                     vguard.clear();
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
                     t_prefill = std::chrono::steady_clock::now();
@@ -2215,6 +2263,20 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
+        Hash128 req_tenant_salt{};
+        if (lsa_auth_.enabled()) {
+            const auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+            if (pol) {
+                req_tenant_salt = pol->tenant_salt;
+            } else if (cfg_.memory_acl_strict_chat) {
+                ++err_count_;
+                res.status = 401;
+                res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "authentication_error"}, {"message", "Unauthorized"}}}}.dump(), "application/json");
+                return;
+            } else {
+                req_tenant_salt = lsa_auth_.unauth_salt();
+            }
+        }
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body);
@@ -2358,12 +2420,13 @@ void OpenAiHttpServer::run() {
                 }
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                                 static_cast<int>(prompt_ids.size()) + max_tokens + 16);
+                                 static_cast<int>(prompt_ids.size()) + max_tokens + 16, req_tenant_salt);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
                     /*use_prefix_cache=*/!has_visuals,
-                    static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
+                    static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())),
+                    req_tenant_salt);
                 vguard.clear();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
 
@@ -2606,12 +2669,13 @@ void OpenAiHttpServer::run() {
                     }
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
-                                     static_cast<int>(pids.size()) + max_tokens + 16);
+                                     static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
                         /*use_prefix_cache=*/!has_visuals_stream,
-                        static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
+                        static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())),
+                        req_tenant_salt);
                     vguard.clear();
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
                     auto t_prefill = std::chrono::steady_clock::now();
@@ -2869,6 +2933,373 @@ void OpenAiHttpServer::run() {
                 }
                 return completed;
             });
+    });
+
+    // =========================================================================
+    // Phase-1 Multi-Tenant PHOTON-LSA 3-Tier Memory API (/v1/memory/*)
+    // =========================================================================
+    auto auth_memory_req = [&](const httplib::Request& req, httplib::Response& res) -> std::shared_ptr<const PrincipalPolicy> {
+        if (!lsa_memory_) {
+            res.status = 503;
+            res.set_content(nlohmann::json{{"error", {{"message", "LSA memory disabled (start with --memory-dir)"}}}}.dump(), "application/json");
+            return nullptr;
+        }
+        if (lsa_auth_.enabled()) {
+            auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+            if (!pol) {
+                ++err_count_;
+                res.status = 401;
+                res.set_content(nlohmann::json{{"error", {{"message", "Unauthorized: valid Bearer token required"}}}}.dump(), "application/json");
+                return nullptr;
+            }
+            return pol;
+        }
+        auto fallback_out = std::make_shared<PrincipalPolicy>();
+        fallback_out->principal_id = "default";
+        fallback_out->write_scope  = "private:default";
+        fallback_out->read_scopes  = {"private:default"};
+        fallback_out->read_scope_set = {"private:default"};
+        return fallback_out;
+    };
+
+    svr.Post("/v1/memory/ingest", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto pol = auth_memory_req(req, res);
+        if (!pol) return;
+
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+            return;
+        }
+
+        const std::string text = body.value("text", std::string());
+        if (text.empty()) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "'text' is required"}}}}.dump(), "application/json");
+            return;
+        }
+        const std::string target_scope = body.value("scope", pol->write_scope);
+        if (lsa_auth_.enabled() && !LsaAuthRegistry::can_write(*pol, target_scope)) {
+            ++err_count_;
+            res.status = 403;
+            res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: principal cannot write to scope " + target_scope}}}}.dump(), "application/json");
+            return;
+        }
+
+        const std::string timestamp = body.value("timestamp", std::string());
+        const std::string episode_id = body.value("episode_id",
+            "ep_" + std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count()));
+        const bool use_photon = body.value("use_photon", true);
+        const nlohmann::json metadata = body.value("metadata", nlohmann::json::object());
+
+        auto t0 = std::chrono::steady_clock::now();
+        try {
+            std::string full_text = text;
+            // Scope-invariant episode header: keep the canonical "[Episode <ts> | user: default]"
+            // structure for consistent GDN warmup, without embedding raw target_scope (long/hex
+            // scopes like session:<user>:<id> pollute early states; scopes are isolated structurally).
+            if (!timestamp.empty() && text.rfind("[Episode ", 0) != 0) {
+                full_text = "[Episode " + timestamp + " | user: default]\n" + text;
+            }
+            std::vector<int64_t> ids = tok_.tokenize_segment(full_text, /*allow_special=*/true);
+            const int max_ep_toks = std::min(effective_max_ctx() - 64, 32768);
+            if (static_cast<int>(ids.size()) > max_ep_toks) ids.resize(static_cast<size_t>(max_ep_toks));
+            const int orig_tokens = static_cast<int>(ids.size());
+            while ((ids.size() & 3u) != 0u) ids.push_back(tok_.eot_token_id());
+            const int n_blks = static_cast<int>(ids.size()) / 4;
+
+            std::vector<uint16_t> full_k_f16, q_dummy;
+            double gpu_ms = 0.0;
+            {
+                (void)cudaSetDevice(cfg_.device_id);  // Ensure correct GPU for multi-GPU setups
+                ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
+                BusyGuard bg(busy_);
+                auto tg0 = std::chrono::steady_clock::now();
+                engine_.extract_qsa_indexer_nope(
+                    ids.data(), static_cast<int>(ids.size()),
+                    /*extract_keys=*/true, /*extract_queries=*/false,
+                    /*use_photon=*/use_photon, full_k_f16, q_dummy);
+                gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+            }
+
+            auto keys_nope64 = pack_qsa_keys_nope64_l05(full_k_f16.data(), n_blks);
+            std::vector<std::string> blk_texts;
+            blk_texts.reserve(static_cast<size_t>(n_blks));
+            for (int b = 0; b < n_blks; ++b) {
+                std::vector<int64_t> slice(ids.begin() + b * 4, ids.begin() + (b + 1) * 4);
+                blk_texts.push_back(tok_.decode(slice, /*skip_special_tokens=*/true));
+            }
+
+            auto ir = lsa_memory_->ingest(
+                target_scope, episode_id, timestamp, text,
+                orig_tokens, n_blks, keys_nope64.data(), blk_texts, metadata);
+
+            const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            res.set_content(nlohmann::json({
+                {"episode_id", ir.episode_id},
+                {"scope", ir.scope},
+                {"n_tokens", ir.n_tokens},
+                {"n_blks", ir.n_blks},
+                {"total_scope_episodes", ir.total_scope_episodes},
+                {"total_scope_buckets", ir.total_scope_buckets},
+                {"gpu_ms", std::round(gpu_ms * 100.0) / 100.0},
+                {"index_ms", std::round(ir.index_ms * 100.0) / 100.0},
+                {"total_ms", std::round(total_ms * 100.0) / 100.0}
+            }).dump(), "application/json");
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 500;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+        }
+    });
+
+    svr.Post("/v1/memory/recall", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto pol = auth_memory_req(req, res);
+        if (!pol) return;
+
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+            return;
+        }
+
+        const std::string query = body.value("query", std::string());
+        if (query.empty()) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "'query' is required"}}}}.dump(), "application/json");
+            return;
+        }
+        const int top_k = std::clamp(body.value("top_k", 5), 1, 50);
+        const int top_buckets = std::clamp(body.value("top_buckets", 96), 8, 512);
+        const bool include_text = body.value("include_text", false);
+        const std::string mode = body.value("mode", std::string("hybrid"));
+
+        std::vector<std::string> req_scopes;
+        if (body.contains("scopes") && body["scopes"].is_array()) {
+            req_scopes = body["scopes"].get<std::vector<std::string>>();
+        }
+        std::vector<std::string> allowed_scopes;
+        if (lsa_auth_.enabled()) {
+            if (!LsaAuthRegistry::resolve_read_scopes(*pol, req_scopes, allowed_scopes)) {
+                ++err_count_;
+                res.status = 403;
+                res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: requested scope not in principal read_scopes"}}}}.dump(), "application/json");
+                return;
+            }
+        } else {
+            allowed_scopes = req_scopes.empty() ? pol->read_scopes : req_scopes;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        try {
+            std::vector<float> q_nope64;
+            int n_q_vecs = 0;
+            double gpu_q_ms = 0.0;
+            if (mode != "bm25") {
+                // Scope-invariant query prompt WITHOUT raw principal_id or trailing '\nassistant:':
+                // keeps canonical GDN warmup header while staying invariant to long/hex principal IDs,
+                // so the last 2 tokens remain clean semantic summary tokens (content word + '?').
+                const std::string q_prompt = "[Query | user: default]\nuser: " + query;
+                std::vector<int64_t> q_ids = tok_.tokenize_segment(q_prompt, /*allow_special=*/true);
+                if (q_ids.size() > 512) q_ids.resize(512);
+                std::vector<uint16_t> k_dummy, q_full_f16;
+                {
+                    (void)cudaSetDevice(cfg_.device_id);  // Ensure correct GPU for multi-GPU setups
+                    ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
+                    BusyGuard bg(busy_);
+                    auto tg0 = std::chrono::steady_clock::now();
+                    engine_.extract_qsa_indexer_nope(
+                        q_ids.data(), static_cast<int>(q_ids.size()),
+                        /*extract_keys=*/false, /*extract_queries=*/true,
+                        /*use_photon=*/false, k_dummy, q_full_f16);
+                    gpu_q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+                }
+                q_nope64 = pack_qsa_queries_nope64_l05(q_full_f16.data(), static_cast<int>(q_ids.size()),
+                                                       /*trim_end_tokens=*/0, /*num_tail_tokens=*/2);
+                n_q_vecs = static_cast<int>(q_nope64.size() / (LsaMemoryBank::NUM_RET_LAYERS * LsaMemoryBank::NOPE_DIM));
+            }
+
+            auto hits = lsa_memory_->recall(
+                allowed_scopes, query,
+                q_nope64.empty() ? nullptr : q_nope64.data(), n_q_vecs,
+                top_k, top_buckets, include_text, mode);
+
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& h : hits) {
+                nlohmann::json item = {
+                    {"episode_id", h.episode_id},
+                    {"scope", h.scope},
+                    {"timestamp", h.timestamp},
+                    {"score", h.score},
+                    {"lsa_score", h.lsa_score},
+                    {"bm25_score", h.bm25_score},
+                    {"snippet", h.snippet},
+                    {"metadata", h.metadata}
+                };
+                if (include_text) item["text"] = h.text;
+                arr.push_back(std::move(item));
+            }
+            const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            res.set_content(nlohmann::json({
+                {"results", arr},
+                {"scopes_searched", allowed_scopes},
+                {"mode", mode},
+                {"gpu_q_ms", std::round(gpu_q_ms * 100.0) / 100.0},
+                {"recall_ms", std::round(total_ms * 100.0) / 100.0}
+            }).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 500;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+        }
+    });
+
+    svr.Get(R"(/v1/memory/episode/(.+))", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto pol = auth_memory_req(req, res);
+        if (!pol) return;
+        const std::string ep_id = req.matches[1].str();
+        std::vector<std::string> search_scopes = pol->read_scopes;
+        if (req.has_param("scope")) {
+            const std::string q_scope = req.get_param_value("scope");
+            if (lsa_auth_.enabled() && !LsaAuthRegistry::can_read(*pol, q_scope)) {
+                ++err_count_;
+                res.status = 403;
+                res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: cannot read scope " + q_scope}}}}.dump(), "application/json");
+                return;
+            }
+            search_scopes = {q_scope};
+        }
+        LsaEpisodeRecord rec;
+        if (!lsa_memory_->get_episode(search_scopes, ep_id, rec)) {
+            res.status = 404;
+            res.set_content(nlohmann::json{{"error", {{"message", "Episode not found"}}}}.dump(), "application/json");
+            return;
+        }
+        res.set_content(nlohmann::json({
+            {"episode_id", rec.episode_id},
+            {"scope", rec.scope},
+            {"timestamp", rec.timestamp},
+            {"n_tokens", rec.n_tokens},
+            {"n_blks", rec.n_blks},
+            {"text", rec.text},
+            {"metadata", rec.metadata}
+        }).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
+    });
+
+    svr.Post("/v1/memory/drop_scope", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto pol = auth_memory_req(req, res);
+        if (!pol) return;
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+            return;
+        }
+        const std::string target_scope = body.value("scope", std::string());
+        if (target_scope.empty()) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "'scope' is required"}}}}.dump(), "application/json");
+            return;
+        }
+        if (!LsaAuthRegistry::can_drop_scope(*pol, target_scope)) {
+            ++err_count_;
+            res.status = 403;
+            res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: only owned session:<principal>:<id> or ephemeral scopes can be dropped"}}}}.dump(), "application/json");
+            return;
+        }
+        const bool dropped = lsa_memory_->drop_scope(target_scope);
+        res.set_content(nlohmann::json({{"dropped", dropped}, {"scope", target_scope}}).dump(), "application/json");
+    });
+
+    svr.Post(R"(/v1/memory/forget/(.+))", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto pol = auth_memory_req(req, res);
+        if (!pol) return;
+        const std::string ep_id = req.matches[1].str();
+        if (!lsa_memory_->forget_episode(pol->write_scope, ep_id)) {
+            res.status = 404;
+            res.set_content(nlohmann::json{{"error", {{"message", "Episode not found in writable scope"}}}}.dump(), "application/json");
+            return;
+        }
+        res.set_content(nlohmann::json({{"forgotten", true}, {"episode_id", ep_id}, {"scope", pol->write_scope}}).dump(), "application/json");
+    });
+
+    svr.Post("/v1/memory/compact", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto pol = auth_memory_req(req, res);
+        if (!pol) return;
+        auto t0 = std::chrono::steady_clock::now();
+        const bool ok = lsa_memory_->compact_scope(pol->write_scope);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        res.set_content(nlohmann::json({
+            {"compacted", ok},
+            {"scope", pol->write_scope},
+            {"compact_ms", std::round(ms * 100.0) / 100.0}
+        }).dump(), "application/json");
+    });
+
+    svr.Get("/v1/memory/stats", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto pol = auth_memory_req(req, res);
+        if (!pol) return;
+        auto st_list = lsa_memory_->stats(pol->read_scopes);
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& s : st_list) {
+            arr.push_back({
+                {"scope", s.scope},
+                {"episodes_live", s.episodes_live},
+                {"episodes_tombstoned", s.episodes_tombstoned},
+                {"total_blocks", s.total_blocks},
+                {"total_tokens", s.total_tokens},
+                {"buckets_per_layer", s.buckets_per_layer},
+                {"tree_nodes_per_layer", s.tree_nodes_per_layer},
+                {"index_kib_fp32", std::round(s.index_kib_fp32 * 100.0) / 100.0}
+            });
+        }
+        res.set_content(nlohmann::json({{"principal", pol->principal_id}, {"scopes", arr}}).dump(), "application/json");
+    });
+
+    svr.Post("/v1/memory/reload_acl", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!lsa_auth_.enabled() || !lsa_auth_.has_acl_file()) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "LSA auth ACL file is not configured (start with --memory-acl)"}}}}.dump(), "application/json");
+            return;
+        }
+        const auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+        if (!pol) {
+            ++err_count_;
+            res.status = 401;
+            res.set_content(nlohmann::json{{"error", {{"message", "Unauthorized: valid Bearer token required"}}}}.dump(), "application/json");
+            return;
+        }
+        // Admin-only endpoint: require explicit admin: true flag on principal
+        if (!pol->admin) {
+            ++err_count_;
+            res.status = 403;
+            res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: admin principal required for ACL reload"}}}}.dump(), "application/json");
+            return;
+        }
+        try {
+            const size_t count = lsa_auth_.reload_from_file();
+            res.set_content(nlohmann::json({
+                {"reloaded", true},
+                {"principals", count},
+                {"generation", lsa_auth_.generation()}
+            }).dump(), "application/json");
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+        }
     });
 
     std::fprintf(stderr, "[Server] HyperFold-3090 (100%% C++20/CUDA) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, Web UI: http://%s:%d/, model=%s)\n",

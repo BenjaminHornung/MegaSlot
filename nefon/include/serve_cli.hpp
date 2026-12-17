@@ -333,6 +333,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--web-search") opt.scfg.web_search_enabled = true;
         else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--memory-dir") opt.scfg.memory_dir = next();
+        else if (a == "--memory-acl") opt.scfg.memory_acl = next();
+        else if (a == "--memory-acl-strict-chat") opt.scfg.memory_acl_strict_chat = true;
         else if (a == "--max-batch") {
             int mb = std::stoi(next());
             if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
