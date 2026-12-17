@@ -279,6 +279,11 @@ if(BUILD_TESTING)
     add_test(NAME df2_fused_kv COMMAND test_df2_fused_kv)
     set_tests_properties(df2_fused_kv PROPERTIES LABELS "gpu")
 
+    # CPU-only: PHOTON-DSA v3 Tri-Signal + Hybrid Structural/Needle selector regression tests.
+    add_executable(test_photon_dsa_v3 tests/test_photon_dsa_v3.cpp)
+    target_include_directories(test_photon_dsa_v3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME photon_dsa_v3 COMMAND test_photon_dsa_v3)
+
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
     target_include_directories(test_photon_prefix_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
