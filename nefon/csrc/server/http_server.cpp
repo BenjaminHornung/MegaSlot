@@ -1000,6 +1000,7 @@ void OpenAiHttpServer::run() {
                 {"state_live", engine_.prefix_ring().live_state_slots()},
                 {"state_slots", engine_.prefix_ring().num_state_slots()},
                 {"spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
+                {"dram_hits", engine_.prefix_ring().dram_chunk_hits()},
                 {"l3_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
                 {"l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
                 {"spill_mib", std::round(engine_.prefix_ring().disk_spill().total_bytes() / 104857.6) / 10.0},
@@ -1120,6 +1121,7 @@ void OpenAiHttpServer::run() {
             {"prefix_spill_kv_entries", engine_.prefix_ring().disk_spill().num_kv_entries()},
             {"prefix_spill_state_entries", engine_.prefix_ring().disk_spill().num_state_entries()},
             {"prefix_spill_bytes", engine_.prefix_ring().disk_spill().total_bytes()},
+            {"prefix_dram_kv_hits", engine_.prefix_ring().dram_chunk_hits()},
             {"prefix_l3_kv_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
             {"prefix_l3_state_hits", engine_.prefix_ring().disk_spill().l3_state_hits()},
             {"prefix_l3_spills", engine_.prefix_ring().disk_spill().l3_spills()}
