@@ -15,7 +15,8 @@
 namespace hf {
 
 // Cached opt-in for streaming weight loads (NEFON_HIP_NONTEMPORAL_W, default 0).
-// nt_override is a test hook: -1 = env + small-M rule, 0 = force cached, 1 = force NT.
+// Optional NEFON_HIP_NONTEMPORAL_MAX_M (default 8, clamped [1, 8]) caps M on the env path.
+// nt_override is a test hook: -1 = env + max-M rule, 0 = force cached, 1 = force NT.
 inline bool nefon_nontemporal_weight_loads(int M, int nt_override = -1) {
     if (M > 8) return false;
     if (nt_override >= 0) return nt_override != 0;
@@ -24,7 +25,13 @@ inline bool nefon_nontemporal_weight_loads(int M, int nt_override = -1) {
         const char* s = std::getenv("NEFON_HIP_NONTEMPORAL_W");
         return s != nullptr && std::atoi(s) != 0;
     }();
-    return enabled && M <= 8;
+    static const int max_m = []() {
+        const char* s = std::getenv("NEFON_HIP_NONTEMPORAL_MAX_M");
+        if (!s || !*s) return 8;
+        int v = std::atoi(s);
+        return v < 1 ? 1 : (v > 8 ? 8 : v);
+    }();
+    return enabled && M <= max_m;
 #else
     (void)M;
     return false;
@@ -268,7 +275,9 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_join = nullptr,
     int coprune_layer_idx = -1,
     int nt_override = -1,
-    int fuse_override = -1
+    int fuse_override = -1,
+    int s2_override = -1,
+    const uint8_t* super_expert_mask = nullptr
 );
 
 // General MoE forward (handles any M >= 1; chunks M > 8 into verified micro-batches until M2 Regime B)
@@ -284,7 +293,9 @@ void launch_moe_forward(
     cudaEvent_t ev_join = nullptr,
     int coprune_layer_idx = -1,
     int nt_override = -1,
-    int fuse_override = -1
+    int fuse_override = -1,
+    int s2_override = -1,
+    const uint8_t* super_expert_mask = nullptr
 );
 
 // Unit-test hook for the CoPrune+ Safe single-CTA worklist phase (tests/test_coprune_verify.cu).
@@ -317,6 +328,31 @@ void test_launch_moe_router_top8_m1(
     float* shared_scale,
     void* scratch,
     int fuse_override,
+    cudaStream_t stream
+);
+
+// Unit-test hook for S2-MoE Safe Verify Expert Redirect + optional CoPrune+ composition
+// (tests/test_s2_moe_redirect.cu). s2_override: -1 = cached env, 0 = off, 1 = on.
+// s2_thresh < 0 uses cached NEFON_S2_MOE_THRESH; otherwise explicit (clamped [0, 0.25]).
+void test_launch_s2_moe_redirect_worklist(
+    const float* d_router_partials, // [2, M, 257] FP32
+    int32_t* d_topk_ids,            // [M * 8]
+    float* d_topk_weights,          // [M * 8]
+    float* d_shared_scale,          // [M]
+    int32_t* d_item_expert_ids,     // [M * 8]
+    int32_t* d_item_counts,         // [M * 8]
+    int32_t* d_num_items,           // [1]
+    int M,                          // 2..8
+    int coprune_layer_idx,          // -1 = disabled, 0..39 = layer index
+    int force_enable,               // CoPrune+ force enable (bypasses env for unit tests)
+    int k_min,                      // draft slot 1 core floor
+    float w_min,                    // utility threshold at T_ref=4
+    float lambda,                   // survival discount
+    int protect_head,               // leading protected layers
+    int protect_tail,               // trailing protected layers
+    int s2_override,                // -1 = cached env, 0 = off, 1 = on
+    float s2_thresh,                // <0 = cached env, else explicit relative threshold
+    const uint8_t* d_super_expert_mask, // optional [256], 1 = protected super-expert
     cudaStream_t stream
 );
 

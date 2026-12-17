@@ -3303,7 +3303,10 @@ void moe_top8_build_worklist_fused_kernel(
     int cp_ktail = 2,         // draft slots t >= 2 core floor
     int cp_qsa_boost = 0,     // +1 core floor on draft slots for QSA-adjacent layers
     float cp_wmin_eff = 0.18f,// window-normalized utility threshold
-    float cp_lambda = 0.75f   // survival discount lambda^t
+    float cp_lambda = 0.75f,  // survival discount lambda^t
+    int s2_en = 0,            // S2-MoE Safe Verify Expert Redirect: 0 = disabled
+    float s2_thresh = 0.08f,  // relative to token top-0 weight (clamped [0, 0.25])
+    const uint8_t* super_expert_mask = nullptr // optional [256], 1 = protected super-expert
 ) {
     const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;    // 0..7
@@ -3322,6 +3325,10 @@ void moe_top8_build_worklist_fused_kernel(
     __shared__ uint8_t s_core[256];
     __shared__ float   s_util[256];
     __shared__ float   s_lam[16];
+    // S2-MoE Safe Verify Expert Redirect state (only touched when s2_en != 0):
+    //   s_freq[e] = active-slot batch frequency, s_is_super[e] = protected super-expert flag.
+    __shared__ int     s_freq[256];
+    __shared__ uint8_t s_is_super[256];
 
     s_mask_lo[tid] = 0ULL;
     s_mask_hi[tid] = 0ULL;
@@ -3454,6 +3461,125 @@ void moe_top8_build_worklist_fused_kernel(
                 topk_weights[slot] = rw;
                 s_topk_w[slot]     = rw;
             }
+        }
+        __syncthreads();
+    }
+
+    // Phase 1.75: S2-MoE Safe Verify Expert Redirect (opt-in, speculative verify 2 <= M <= 8).
+    //   Weak singleton tail slots (rank >= 2, batch freq == 1, w < thresh * w0) are redirected
+    //   to an already batch-shared expert (freq >= 2) maximizing this token's router logit.
+    //   Top-1/Top-2 slots and known super-experts are never redirected. Active weights are
+    //   renormalized to the pre-redirect row sum and candidates are marked present per token
+    //   so no duplicate expert ids are emitted. Skipped when s2_en == 0 (bit-identical baseline).
+    if (s2_en != 0 && M_act >= 2 && M_act <= 8) {
+        s_freq[tid] = 0;
+        s_is_super[tid] = (super_expert_mask != nullptr) ? super_expert_mask[tid] : 0;
+        __syncthreads();
+
+        if (tid < total_slots) {
+            const int eid = s_topk_id[tid];
+            if (eid >= 0) atomicAdd(&s_freq[eid], 1);
+        }
+        __syncthreads();
+
+        for (int m = warp; m < M_act; m += 8) {
+            const int base = m * 8;
+            const float* p0 = router_partials + static_cast<size_t>(m) * 257;
+            const float* p1 = router_partials + static_cast<size_t>(M_act + m) * 257;
+            const float top0 = s_topk_logits[base + 0];
+            const float w0 = s_topk_w[base + 0];
+
+            // Top-8 softmax denominator from Phase 1 (lane 0 uses it for candidate router prob).
+            float denom_top8 = 1.0f;
+            if (lane < 8) {
+                float ex = __expf(s_topk_logits[base + lane] - top0);
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    ex += __shfl_xor_sync(0xFFu, ex, off, 8);
+                }
+                denom_top8 = ex;
+            }
+
+            float sum_before = 0.0f;
+            if (lane == 0) {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) sum_before += s_topk_w[base + k];
+            }
+
+            bool did_redirect = false;
+            for (int r = 2; r < 8; ++r) { // rank < 2 (Top-1/Top-2) is hard-protected
+                const int slot = base + r;
+                const int eid = s_topk_id[slot];
+                const float wr = s_topk_w[slot];
+                const bool eligible = (eid >= 0) && (s_is_super[eid] == 0) &&
+                                      (s_freq[eid] == 1) && (w0 > 0.0f) &&
+                                      (wr < s2_thresh * w0);
+                if (!eligible) continue;
+
+                int cur_id[8];
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) cur_id[k] = s_topk_id[base + k];
+
+                float best_logit = -3.402823466e+38f;
+                int best_id = 256;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int c = lane + (j << 5);
+                    if (s_freq[c] < 2) continue; // must already be batch-shared (loaded)
+                    bool present = false;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        if (cur_id[k] == c) { present = true; break; }
+                    }
+                    if (present) continue;
+                    const float logit = p0[c] + p1[c];
+                    if (!(logit == logit) || logit > 3.402823466e+38f || logit < -3.402823466e+38f) continue;
+                    if (!(__expf(logit - top0) > 0.0f)) continue;
+                    if (logit > best_logit || (logit == best_logit && c < best_id)) {
+                        best_logit = logit;
+                        best_id = c;
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ol = __shfl_xor_sync(0xFFFFFFFFu, best_logit, off);
+                    const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);
+                    if (ol > best_logit || (ol == best_logit && oi < best_id)) {
+                        best_logit = ol;
+                        best_id = oi;
+                    }
+                }
+                int did = 0;
+                if (lane == 0 && best_id < 256) {
+                    const float p_new = (denom_top8 > 0.0f)
+                        ? (__expf(best_logit - top0) / denom_top8) : 0.0f;
+                    if (p_new > 0.0f) {
+                        s_topk_id[slot] = best_id;
+                        s_topk_w[slot] = p_new;
+                        did = 1;
+                    }
+                }
+                did = __shfl_sync(0xFFFFFFFFu, did, 0);
+                did_redirect = did_redirect || (did != 0);
+                __syncwarp();
+            }
+
+            if (did_redirect && lane == 0) {
+                float sum_after = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) sum_after += s_topk_w[base + k];
+                const float scale = (sum_after > 0.0f) ? (sum_before / sum_after) : 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int slot = base + k;
+                    const int id = s_topk_id[slot];
+                    const float w = (id >= 0) ? (s_topk_w[slot] * scale) : 0.0f;
+                    topk_ids[slot] = id;
+                    topk_weights[slot] = w;
+                    s_topk_w[slot] = w;
+                }
+            }
+            __syncwarp();
         }
         __syncthreads();
     }
@@ -4584,6 +4710,56 @@ static inline bool hip_fuse_epilogue_enabled(int fuse_override = -1) {
 #endif
 }
 
+// ============================================================================
+// S2-MoE Safe Verify Expert Redirect (opt-in, speculative verify 2 <= M <= 8):
+//   Weak singleton tail slots (rank >= 2, batch freq == 1, w < thresh * top0) are
+//   redirected to an already batch-shared expert (freq >= 2) maximizing the token's
+//   router logit. Top-1/Top-2 slots and known super-experts are never redirected.
+//   M = 1 decode and M > 8 prefill paths stay 100% untouched.
+// ============================================================================
+struct S2MoeRedirectCfg {
+    int   en                = 0;      // 0 = disabled (bit-identical baseline)
+    float thresh            = 0.08f;  // relative to token top-0 weight, clamped [0, 0.25]
+    const uint8_t* super_expert_mask = nullptr; // optional [256], 1 = protected layer mask
+};
+
+static inline int s2_env_redirect() {
+    static const int v = []() {
+        const char* s = std::getenv("NEFON_S2_MOE_REDIRECT");
+        return (s != nullptr && std::atoi(s) != 0) ? 1 : 0; // cached, default OFF
+    }();
+    return v;
+}
+
+static inline float s2_env_thresh() {
+    static const float v = []() {
+        const char* s = std::getenv("NEFON_S2_MOE_THRESH");
+        const float raw = (s != nullptr) ? static_cast<float>(std::atof(s)) : 0.08f;
+        return std::max(0.0f, std::min(0.25f, raw));
+    }();
+    return v;
+}
+
+// s2_override: -1 = cached env, 0 = off, 1 = on.
+// thresh_override < 0 uses cached NEFON_S2_MOE_THRESH; explicit values clamp to [0, 0.25].
+static S2MoeRedirectCfg s2_make_cfg(
+    int M, int s2_override, float thresh_override, const uint8_t* super_expert_mask
+) {
+    S2MoeRedirectCfg cfg;
+    if (M < 2 || M > 8) return cfg; // leave M=1 and M>8 100% untouched
+    bool enable = false;
+    if (s2_override == 0) enable = false;
+    else if (s2_override > 0) enable = true;
+    else enable = (s2_env_redirect() != 0);
+    if (!enable) return cfg;
+    const float raw = (thresh_override >= 0.0f) ? thresh_override : s2_env_thresh();
+    const float safe = (raw == raw) ? raw : 0.08f;
+    cfg.en = 1;
+    cfg.thresh = std::max(0.0f, std::min(0.25f, safe));
+    cfg.super_expert_mask = super_expert_mask;
+    return cfg;
+}
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,
@@ -4596,7 +4772,9 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_join,
     int coprune_layer_idx,
     int nt_override,
-    int fuse_override
+    int fuse_override,
+    int s2_override,
+    const uint8_t* super_expert_mask
 ) {
     const bool nt = nefon_nontemporal_weight_loads(M, nt_override);
     if (M == 1 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr && !prefer_single_stream_moe_hip()) {
@@ -4711,6 +4889,7 @@ void launch_moe_decode_verify(
 
     // CoPrune+ Safe: sparse verify-slot pruning, default OFF (100% bit-identical baseline).
     const CopruneCfg coprune = coprune_resolve_env(M, coprune_layer_idx);
+    const S2MoeRedirectCfg s2 = s2_make_cfg(M, s2_override, -1.0f, super_expert_mask);
     const int max_slots = M * 8;
     const bool has_aux  = (stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr) && !prefer_single_stream_moe_hip();
     cudaStream_t sh_stream = has_aux ? stream_aux : stream;
@@ -4754,7 +4933,8 @@ void launch_moe_decode_verify(
             x, moe.router_gate, moe.shared_expert_gate, router_partials, M);
         moe_top8_build_worklist_fused_kernel<MCAP><<<1, 256, 0, stream>>>(
             router_partials, topk_ids, topk_weights, shared_scale, items, num_items, M,
-            coprune.en, coprune.kmin, coprune.ktail, coprune.qsa_boost, coprune.wmin_eff, coprune.lambda);
+            coprune.en, coprune.kmin, coprune.ktail, coprune.qsa_boost, coprune.wmin_eff, coprune.lambda,
+            s2.en, s2.thresh, s2.super_expert_mask);
     };
     switch (M) {
         case 2: dispatch_router_worklist.template operator()<2>(); break;
@@ -4855,7 +5035,9 @@ void launch_moe_forward(
     cudaEvent_t ev_join,
     int coprune_layer_idx,
     int nt_override,
-    int fuse_override
+    int fuse_override,
+    int s2_override,
+    const uint8_t* super_expert_mask
 ) {
     if (M > EXL3_MAX_DECODE_M) {
         launch_moe_prefill(x, moe, out_f32, scratch, M, stream);
@@ -4863,7 +5045,7 @@ void launch_moe_forward(
     }
     launch_moe_decode_verify(
         x, moe, out_f32, scratch, M, stream, stream_aux, ev_fork, ev_join,
-        coprune_layer_idx, nt_override, fuse_override);
+        coprune_layer_idx, nt_override, fuse_override, s2_override, super_expert_mask);
 }
 
 // ----------------------------------------------------------------------------
@@ -4908,7 +5090,45 @@ void test_launch_coprune_worklist(
     HF_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_items), sizeof(MoEExpertWorkItem) * 8 * 8));
     moe_top8_build_worklist_fused_kernel<8><<<1, 256, 0, stream>>>(
         d_router_partials, d_topk_ids, d_topk_weights, d_shared_scale, d_items, d_num_items, M,
-        cfg.en, cfg.kmin, cfg.ktail, cfg.qsa_boost, cfg.wmin_eff, cfg.lambda);
+        cfg.en, cfg.kmin, cfg.ktail, cfg.qsa_boost, cfg.wmin_eff, cfg.lambda,
+        0, 0.08f, nullptr);
+    coprune_test_dump_items_kernel<<<1, 128, 0, stream>>>(
+        d_items, d_num_items, d_item_expert_ids, d_item_counts);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    HF_CUDA_CHECK(cudaFree(d_items)); // implicit sync: this hook is not on a hot path
+}
+
+void test_launch_s2_moe_redirect_worklist(
+    const float* d_router_partials,
+    int32_t* d_topk_ids,
+    float* d_topk_weights,
+    float* d_shared_scale,
+    int32_t* d_item_expert_ids,
+    int32_t* d_item_counts,
+    int32_t* d_num_items,
+    int M,
+    int coprune_layer_idx,
+    int force_enable,
+    int k_min,
+    float w_min,
+    float lambda,
+    int protect_head,
+    int protect_tail,
+    int s2_override,
+    float s2_thresh,
+    const uint8_t* d_super_expert_mask,
+    cudaStream_t stream
+) {
+    const CopruneCfg cfg = coprune_make_cfg(
+        M, coprune_layer_idx, force_enable != 0, k_min, w_min, lambda, protect_head, protect_tail);
+    const S2MoeRedirectCfg s2 = s2_make_cfg(M, s2_override, s2_thresh, d_super_expert_mask);
+
+    MoEExpertWorkItem* d_items = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_items), sizeof(MoEExpertWorkItem) * 8 * 8));
+    moe_top8_build_worklist_fused_kernel<8><<<1, 256, 0, stream>>>(
+        d_router_partials, d_topk_ids, d_topk_weights, d_shared_scale, d_items, d_num_items, M,
+        cfg.en, cfg.kmin, cfg.ktail, cfg.qsa_boost, cfg.wmin_eff, cfg.lambda,
+        s2.en, s2.thresh, s2.super_expert_mask);
     coprune_test_dump_items_kernel<<<1, 128, 0, stream>>>(
         d_items, d_num_items, d_item_expert_ids, d_item_counts);
     HF_CUDA_CHECK(cudaPeekAtLastError());
