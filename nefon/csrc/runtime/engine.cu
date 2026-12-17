@@ -1521,6 +1521,69 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         }
     }
     init_evict_planner();
+    init_batch_spec();
+    init_ple_ahead();
+}
+
+// Multi-slot batch-MTP lane configuration. Opt-in only: with NEFON_BATCH_MTP
+// unset and --batch-mtp absent this leaves batch_spec_cfg_.enabled == false and
+// every entry point falls straight through to the upstream batch/solo paths.
+void HyperFoldEngine::init_batch_spec() {
+    batch_spec_cfg_ = hf::batchspec::from_env();
+    if (cfg_.batch_mtp) batch_spec_cfg_.enabled = true;
+    batch_spec_cfg_.max_slots = std::min(MAX_BATCH_SLOTS, std::max(1, max_batch_slots_));
+    if (batch_spec_cfg_.max_draft_k <= 0 && spec_max_draft_k() > 0) {
+        batch_spec_cfg_.max_draft_k = spec_max_draft_k();
+    }
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+        spec_slots_[s].reset(s, s * slot_kv_cap_);
+    }
+    last_batch_plan_ = hf::batchspec::Plan{};
+    if (batch_spec_cfg_.enabled && !weights_.mtp.loaded) {
+        // The lane needs the built-in MTP head; without it there is nothing to draft.
+        batch_spec_cfg_.enabled = false;
+        std::fprintf(stderr, "[Engine] --batch-mtp ignored: no MTP head loaded (use --mtp)\n");
+    }
+    if (!batch_spec_cfg_.enabled) {
+        std::fprintf(stderr, "[Engine] Batch-MTP: off (upstream B=1..%d batching + solo MTP path)\n",
+                     max_batch_slots_);
+        return;
+    }
+    char ladder[64] = {};
+    hf::batchspec::format_ladder(batch_spec_cfg_, ladder, sizeof(ladder));
+    std::fprintf(stderr,
+                 "[Engine] Batch-MTP: ladder=[%s] buckets=%s max_k=%d slots=%d\n",
+                 ladder, batch_spec_cfg_.fixed_buckets ? "{1,2,4,6,8}" : "adaptive",
+                 batch_spec_cfg_.max_draft_k, batch_spec_cfg_.max_slots);
+}
+
+// PLE-AHEAD worker: packs the next M=1 packet's PLE rows off the critical path.
+void HyperFoldEngine::init_ple_ahead() {
+    ple_ahead_cfg_ = hf::pleahead::enabled_from_env();
+    const size_t embed_bytes = sizeof(__nv_bfloat16) * ModelConfig::HIDDEN_SIZE;
+    const size_t ngram_bytes = sizeof(int16_t) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS;
+    ple_ahead_.configure(ple_ahead_cfg_, embed_bytes, ngram_bytes, /*slots=*/2);
+    if (!ple_ahead_cfg_) return;
+    ple_ahead_.set_packer([this](const int64_t hist3[3], void* embed_dst, void* ngram_dst) {
+        host_dma_.pack_m1_token_host(hist3,
+                                     reinterpret_cast<__nv_bfloat16*>(embed_dst),
+                                     reinterpret_cast<int16_t*>(ngram_dst));
+    });
+    ple_ahead_.start();
+    std::fprintf(stderr, "[Engine] PLE-AHEAD: on (async next-token PLE packing)\n");
+}
+
+void HyperFoldEngine::ple_ahead_request(const int64_t hist3[3]) {
+    if (!ple_ahead_cfg_) return;
+    (void)ple_ahead_.request(hist3);
+}
+
+bool HyperFoldEngine::ple_ahead_take(const int64_t hist3[3], void* embed_dst, int16_t* ngram_dst) {
+    if (!ple_ahead_cfg_) return false;
+    return ple_ahead_.take(hist3, embed_dst,
+                           sizeof(__nv_bfloat16) * ModelConfig::HIDDEN_SIZE,
+                           ngram_dst,
+                           sizeof(int16_t) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS);
 }
 
 void HyperFoldEngine::init_evict_planner() {
@@ -1962,6 +2025,10 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
 
 void HyperFoldEngine::release() {
     stop_prefetch_async();
+    // Join the PLE-AHEAD worker before any host pool it reads is torn down.
+    ple_ahead_.stop();
+    ple_ahead_cfg_ = false;
+    batch_spec_cfg_.enabled = false;
     destroy_m1_graphs();
     for (int i = 0; i < M1_PKT_RING; ++i) {
         if (ev_m1_dma_[i]) { cudaEventDestroy(ev_m1_dma_[i]); ev_m1_dma_[i] = nullptr; }
@@ -2550,7 +2617,11 @@ const float* HyperFoldEngine::forward_tokens(
         M1InputPacket* h_pkt = &h_m1_packet_[pkt_idx];
 
         int64_t hist3[3] = { state_.ple_last_ids[0], state_.ple_last_ids[1], tokens[0] };
-        host_dma_.pack_m1_token_host(hist3, h_pkt->embed, h_pkt->ngram_rows);
+        // PLE-AHEAD: consume a worker-thread packet when the 3-token key matches
+        // exactly, otherwise pack synchronously as before (never a correctness risk).
+        if (!ple_ahead_take(hist3, h_pkt->embed, h_pkt->ngram_rows)) {
+            host_dma_.pack_m1_token_host(hist3, h_pkt->embed, h_pkt->ngram_rows);
+        }
         h_pkt->past_len = kv_.seq_len;
         h_pkt->gdn_log_decay_shift = gdn_log_decay_shift_;
 
@@ -3098,6 +3169,168 @@ void HyperFoldEngine::forward_batch_decode(
         out_tokens, d_spec_emitted_, static_cast<size_t>(B) * sizeof(int64_t),
         cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+}
+
+// Multi-slot batch-MTP step (NEFON_BATCH_MTP=1 / --batch-mtp).
+//
+// Execution model, all lossless by construction:
+//   1. The poly.16 ladder decides each slot's draft width for this step's
+//      concurrency. Only the owner slot (0) owns the dual-slot verify/commit
+//      state, so it is the only slot declared `verify_capable`; every other slot
+//      is pinned to draft_k = 0 and rides the batched decode graph, which emits
+//      exactly one verified token - the same tokens the upstream path emits.
+//   2. The batched slots are split into fixed {1,2,4,6,8} graph buckets (or one
+//      group of their exact size without NEFON_BATCH_FIXED_BUCKETS), so every
+//      launch hits an already captured graph shape.
+//   3. Each slot's KV position / GDN-QSA commit offset / accepted counter is
+//      tracked independently and `isolated()` is asserted before any work runs:
+//      a slot whose window would overlap another aborts the step instead of
+//      silently contaminating it.
+void HyperFoldEngine::forward_batch_mtp_decode(
+    const int32_t* slot_ids,
+    const int64_t* tokens,
+    const SamplingParams* params,
+    const uint64_t* step_counters,
+    int B,
+    BatchMtpStep* out
+) {
+    if (out == nullptr) throw std::runtime_error("forward_batch_mtp_decode: out == nullptr");
+    *out = BatchMtpStep{};
+    if (B <= 0) return;
+
+    const bool lane = batch_spec_cfg_.enabled && weights_.mtp.loaded && B > 0 && cfg_.load_mtp;
+    if (!lane) {
+        // Disabled (default): exactly the upstream behaviour.
+        std::vector<int64_t> next(static_cast<size_t>(B));
+        forward_batch_decode(slot_ids, tokens, params, step_counters, B, next.data());
+        for (int m = 0; m < B; ++m) {
+            out->emitted_count[m] = 1;
+            out->emitted[m][0] = next[static_cast<size_t>(m)];
+        }
+        out->bucket = B;
+        out->groups = 1;
+        return;
+    }
+
+    if (B == 1 && slot_ids[0] == 0) {
+        // Single slot: same contract as the solo --mtp path, driven by the ladder's
+        // c=1 width. Lossless greedy parity holds either way.
+        const int k = std::max(1, hf::batchspec::draft_width(batch_spec_cfg_, 1));
+        const SpeculativeAcceptResult r = decode_step_speculative_mtp(
+            tokens[0], k, params[0], step_counters[0]);
+        auto& st = spec_slots_[0];
+        st.kv_base = 0;
+        st.kv_pos  = std::max(0, slot_seq_len(0) - r.num_emitted);
+        (void)hf::batchspec::begin_step(st, r.num_accepted_drafts);
+        if (hf::batchspec::apply_step(st, r.num_accepted_drafts) < 0) {
+            throw std::runtime_error("forward_batch_mtp_decode: impossible accept count");
+        }
+        out->emitted_count[0]   = r.num_emitted;
+        out->accepted_drafts[0] = r.num_accepted_drafts;
+        std::memcpy(out->emitted[0], r.emitted_tokens,
+                    static_cast<size_t>(r.num_emitted) * sizeof(int64_t));
+        out->bucket   = 1;
+        out->groups   = 1;
+        out->drafting = 1;
+        return;
+    }
+
+    const int c = std::min({B, max_batch_slots_, MAX_BATCH_SLOTS});
+    int32_t sids[MAX_BATCH_SLOTS];
+    int kv_pos[MAX_BATCH_SLOTS];
+    int kv_base[MAX_BATCH_SLOTS];
+    bool capable[MAX_BATCH_SLOTS];
+    for (int i = 0; i < c; ++i) {
+        const int s = slot_ids[i];
+        if (s < 0 || s >= max_batch_slots_) {
+            throw std::runtime_error("forward_batch_mtp_decode: invalid slot " + std::to_string(s));
+        }
+        sids[i]     = s;
+        kv_pos[i]   = slot_seq_len(s);
+        kv_base[i]  = s * slot_kv_cap_;
+        capable[i]  = (s == 0); // dual-slot verify/commit state exists for slot 0 only
+        auto& st = spec_slots_[s];
+        if (st.slot != s) st.reset(s, kv_base[i]);
+        st.kv_base = kv_base[i];
+        st.kv_pos  = kv_pos[i];
+    }
+
+    last_batch_plan_ = hf::batchspec::make_plan(batch_spec_cfg_, sids, kv_pos, kv_base, capable, c);
+    for (int i = 0; i < c; ++i) {
+        const int s = sids[i];
+        if (!hf::batchspec::begin_step(spec_slots_[s], last_batch_plan_.slots[i].draft_k)) {
+            throw std::runtime_error("forward_batch_mtp_decode: draft width out of range");
+        }
+    }
+    // Isolation contract: snapshot the *active* slots (ids may be sparse) and
+    // assert distinct ids with pairwise disjoint absolute KV windows. A violation
+    // aborts the step rather than letting one slot's rollback touch another's KV.
+    hf::batchspec::SlotState active_states[MAX_BATCH_SLOTS];
+    for (int i = 0; i < c; ++i) active_states[i] = spec_slots_[sids[i]];
+    if (!hf::batchspec::isolated(active_states, c)) {
+        throw std::runtime_error("forward_batch_mtp_decode: per-slot state isolation violated");
+    }
+
+    out->bucket   = last_batch_plan_.bucket;
+    out->drafting = last_batch_plan_.drafting_slots;
+
+    int grouped[MAX_BATCH_SLOTS];
+    int n_grouped = 0;
+    for (int i = 0; i < c; ++i) {
+        const auto& sp = last_batch_plan_.slots[i];
+        if (!sp.drafting) {
+            grouped[n_grouped++] = i;
+            continue;
+        }
+        // Speculative window on the owner slot: same verify/commit machinery as
+        // the solo --mtp path, just driven by the ladder's width.
+        const SpeculativeAcceptResult r = decode_step_speculative_mtp(
+            tokens[i], sp.draft_k, params[i], step_counters[i]);
+        const int slot = sids[i];
+        const int emitted = hf::batchspec::apply_step(spec_slots_[slot], r.num_accepted_drafts);
+        if (emitted < 0) {
+            throw std::runtime_error("forward_batch_mtp_decode: verify returned an impossible accept count");
+        }
+        out->accepted_drafts[slot] = r.num_accepted_drafts;
+        out->emitted_count[slot]   = static_cast<int32_t>(emitted);
+        std::memcpy(out->emitted[slot], r.emitted_tokens,
+                    static_cast<size_t>(emitted) * sizeof(int64_t));
+    }
+
+    // Batched slots: fixed-bucket groups so every launch reuses a captured graph.
+    int group_sizes[MAX_BATCH_SLOTS] = {};
+    const int groups = hf::batchspec::split_groups(n_grouped, batch_spec_cfg_.fixed_buckets,
+                                                   group_sizes, MAX_BATCH_SLOTS);
+    out->groups = groups;
+    int cursor = 0;
+    for (int g = 0; g < groups; ++g) {
+        const int n = std::min(group_sizes[g], n_grouped - cursor);
+        if (n <= 0) break;
+        int32_t g_sids[MAX_BATCH_SLOTS];
+        int64_t g_toks[MAX_BATCH_SLOTS];
+        SamplingParams g_sps[MAX_BATCH_SLOTS];
+        uint64_t g_ctr[MAX_BATCH_SLOTS];
+        int64_t g_out[MAX_BATCH_SLOTS];
+        for (int j = 0; j < n; ++j) {
+            const int i = grouped[cursor + j];
+            g_sids[j] = sids[i];
+            g_toks[j] = tokens[i];
+            g_sps[j]  = params[i];
+            g_ctr[j]  = step_counters[i];
+        }
+        forward_batch_decode(g_sids, g_toks, g_sps, g_ctr, n, g_out);
+        for (int j = 0; j < n; ++j) {
+            const int slot = g_sids[j];
+            const int emitted = hf::batchspec::apply_step(spec_slots_[slot], 0);
+            if (emitted != 1) {
+                throw std::runtime_error("forward_batch_mtp_decode: batched slot emitted != 1");
+            }
+            out->accepted_drafts[slot] = 0;
+            out->emitted_count[slot]   = 1;
+            out->emitted[slot][0]      = g_out[j];
+        }
+        cursor += n;
+    }
 }
 
 void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
@@ -6060,6 +6293,13 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
+    // PLE-AHEAD: the next M=1 step's packet key is fully known now, so let the
+    // worker pack it while the commit/KV refresh below still runs on the GPU.
+    if (ple_ahead_cfg_ && res.num_emitted >= 1) {
+        const int64_t hist3[3] = { state_.ple_last_ids[0], state_.ple_last_ids[1],
+                                   res.emitted_tokens[res.num_emitted - 1] };
+        ple_ahead_request(hist3);
+    }
     if (use_nanospec) {
         weights_.mtp_nanospec.ingest_tokens(res.emitted_tokens, res.num_emitted, stream_compute_);
     }

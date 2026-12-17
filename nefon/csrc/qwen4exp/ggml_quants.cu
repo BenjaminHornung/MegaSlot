@@ -1,6 +1,7 @@
 #include "ggml_quants.cuh"
 #include "ggml_iq_tables.cuh"
 #include "arena_allocator.cuh"
+#include "expdec_stage.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1988,6 +1989,113 @@ void ggml_moe_grouped_gate_up_silu_same_kernel(
     }
 }
 
+// EXPDEC (NEFON_EXPDEC=1): same tile math as
+// ggml_moe_grouped_gate_up_silu_same_kernel, but each 16-group chunk of the
+// tile's activations is staged in LDS once per CTA instead of being re-read from
+// global memory by all 8 output-row groups. The per-lane group order is
+// unchanged (one group per lane per chunk, chunk-major == g, g+16, g+32, ...), so
+// every fma sees the same operands in the same order: bit-exact by construction.
+// Kept as a separate kernel so the default kernel's static LDS footprint (and
+// therefore its occupancy) is untouched when the flag is off.
+template <uint32_t TYPE>
+__global__ __launch_bounds__(128)
+void ggml_moe_grouped_gate_up_silu_same_lds_kernel(
+    const void* const* __restrict__ tile_gate_ptrs,
+    const void* const* __restrict__ tile_up_ptrs,
+    const int32_t* __restrict__ tile_pair_off,
+    const int32_t* __restrict__ tile_cnt,
+    const int32_t* __restrict__ pair_tok,
+    const float* __restrict__ x_f32,
+    float* __restrict__ inter_f32,
+    int num_tiles, int H, int FF, size_t rbytes)
+{
+    const int tile = blockIdx.y;
+    const int hw   = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int row  = blockIdx.x * 8 + hw;
+    if (tile >= num_tiles) return;
+
+    const int p0  = tile_pair_off[tile];
+    const int cnt = tile_cnt[tile];
+    __shared__ const float* s_x[8];
+    __align__(16) __shared__ float s_stage[expdec::MAX_LDS_FLOATS];
+    if (threadIdx.x < cnt && threadIdx.x < 8) {
+        s_x[threadIdx.x] = x_f32 + size_t(pair_tok[p0 + threadIdx.x]) * size_t(H);
+    }
+    __syncthreads();
+
+    // cnt == 1 (or an out-of-contract tile): keep the plain single-row loop. Both
+    // branches below are block-uniform on `cnt`, so the early returns are safe.
+    if (cnt <= 0) return;
+    if (cnt == 1 || cnt > expdec::TILE_ROWS) {
+        if (row >= FF) return;
+        const uint8_t* g_row = static_cast<const uint8_t*>(tile_gate_ptrs[tile]) + size_t(row) * rbytes;
+        const uint8_t* u_row = static_cast<const uint8_t*>(tile_up_ptrs[tile])   + size_t(row) * rbytes;
+        const int ng = H >> 5;
+        const float* x0 = s_x[0];
+        float ga = 0.0f, ua = 0.0f;
+        for (int g = lane; g < ng; g += 16) {
+            const float* x32 = x0 + (g << 5);
+            ga += dot_group32<TYPE>(g_row, g, x32);
+            ua += dot_group32<TYPE>(u_row, g, x32);
+        }
+        ga += __shfl_down_sync(0xFFFFFFFFu, ga, 8); ua += __shfl_down_sync(0xFFFFFFFFu, ua, 8);
+        ga += __shfl_down_sync(0xFFFFFFFFu, ga, 4); ua += __shfl_down_sync(0xFFFFFFFFu, ua, 4);
+        ga += __shfl_down_sync(0xFFFFFFFFu, ga, 2); ua += __shfl_down_sync(0xFFFFFFFFu, ua, 2);
+        ga += __shfl_down_sync(0xFFFFFFFFu, ga, 1); ua += __shfl_down_sync(0xFFFFFFFFu, ua, 1);
+        if (lane == 0 && row < FF) {
+            inter_f32[size_t(p0) * size_t(FF) + size_t(row)] = (ga / (1.0f + __expf(-ga))) * ua;
+        }
+        return;
+    }
+
+    const uint8_t* g_row = nullptr;
+    const uint8_t* u_row = nullptr;
+    if (row < FF) {
+        g_row = static_cast<const uint8_t*>(tile_gate_ptrs[tile]) + size_t(row) * rbytes;
+        u_row = static_cast<const uint8_t*>(tile_up_ptrs[tile])   + size_t(row) * rbytes;
+    }
+    const int ng = H >> 5;
+    float g_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float u_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float w[32];
+    const int nchunks = (ng + expdec::CHUNK_GROUPS - 1) / expdec::CHUNK_GROUPS;
+    for (int c = 0; c < nchunks; ++c) {
+        const int gbase  = c * expdec::CHUNK_GROUPS;
+        const int gcount = (ng - gbase < expdec::CHUNK_GROUPS) ? (ng - gbase) : expdec::CHUNK_GROUPS;
+        const int elems  = gcount * expdec::GROUP_K;
+        for (int idx = threadIdx.x; idx < cnt * elems; idx += blockDim.x) {
+            const int t = idx / elems;
+            const int j = idx - t * elems;
+            s_stage[expdec::lds_index(t, j)] = s_x[t][(gbase << 5) + j];
+        }
+        __syncthreads();
+        if (row < FF && lane < gcount) {
+            const int g = gbase + lane;
+            const int soff = expdec::lds_index(0, lane * expdec::GROUP_K);
+            dequant_group32<TYPE>(g_row, g, w);
+            for (int t = 0; t < cnt; ++t) {
+                g_acc[t] += dot32_w_x_f4(w, s_stage + soff + t * expdec::STRIDE);
+            }
+            dequant_group32<TYPE>(u_row, g, w);
+            for (int t = 0; t < cnt; ++t) {
+                u_acc[t] += dot32_w_x_f4(w, s_stage + soff + t * expdec::STRIDE);
+            }
+        }
+        __syncthreads();
+    }
+    for (int t = 0; t < cnt; ++t) {
+        float ga = g_acc[t], ua = u_acc[t];
+        ga += __shfl_down_sync(0xFFFFFFFFu, ga, 8); ua += __shfl_down_sync(0xFFFFFFFFu, ua, 8);
+        ga += __shfl_down_sync(0xFFFFFFFFu, ga, 4); ua += __shfl_down_sync(0xFFFFFFFFu, ua, 4);
+        ga += __shfl_down_sync(0xFFFFFFFFu, ga, 2); ua += __shfl_down_sync(0xFFFFFFFFu, ua, 2);
+        ga += __shfl_down_sync(0xFFFFFFFFu, ga, 1); ua += __shfl_down_sync(0xFFFFFFFFu, ua, 1);
+        if (lane == 0 && row < FF) {
+            inter_f32[size_t(p0 + t) * size_t(FF) + size_t(row)] = (ga / (1.0f + __expf(-ga))) * ua;
+        }
+    }
+}
+
 template <uint32_t TYPE>
 __global__ __launch_bounds__(128)
 void ggml_moe_grouped_proj_kernel(
@@ -2112,16 +2220,113 @@ void ggml_moe_grouped_down_accum_kernel(
     }
 }
 
+// EXPDEC (NEFON_EXPDEC=1): the down-projection twin of the staged gate/up kernel.
+// Same trick on the tile's `inter_f32` rows, same per-lane group order, same
+// atomic accumulation - bit-exact with ggml_moe_grouped_down_accum_kernel.
+template <uint32_t TYPE>
+__global__ __launch_bounds__(128)
+void ggml_moe_grouped_down_accum_lds_kernel(
+    const void* const* __restrict__ tile_down_ptrs,
+    const int32_t* __restrict__ tile_pair_off,
+    const int32_t* __restrict__ tile_cnt,
+    const int32_t* __restrict__ pair_tok,
+    const float* __restrict__ pair_w,
+    const float* __restrict__ inter_f32,
+    float* __restrict__ y_out_f32,
+    int num_tiles, int H, int FF, size_t rbytes)
+{
+    const int tile = blockIdx.y;
+    const int hw   = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int row  = blockIdx.x * 8 + hw;
+    if (tile >= num_tiles) return;
+
+    const int p0  = tile_pair_off[tile];
+    const int cnt = tile_cnt[tile];
+    __shared__ int s_tok[8];
+    __shared__ float s_w[8];
+    __align__(16) __shared__ float s_stage[expdec::MAX_LDS_FLOATS];
+    if (threadIdx.x < cnt && threadIdx.x < 8) {
+        s_tok[threadIdx.x] = pair_tok[p0 + threadIdx.x];
+        s_w[threadIdx.x]   = pair_w[p0 + threadIdx.x];
+    }
+    __syncthreads();
+
+    if (cnt <= 0) return;
+    if (cnt == 1 || cnt > expdec::TILE_ROWS) {
+        if (row >= H) return;
+        const uint8_t* w_row = static_cast<const uint8_t*>(tile_down_ptrs[tile]) + size_t(row) * rbytes;
+        const int ng = FF >> 5;
+        const float* in0 = inter_f32 + size_t(p0) * size_t(FF);
+        float a = 0.0f;
+        for (int g = lane; g < ng; g += 16) a += dot_group32<TYPE>(w_row, g, in0 + (g << 5));
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 8);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 4);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 2);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 1);
+        if (lane == 0) {
+            atomicAdd(&y_out_f32[size_t(s_tok[0]) * size_t(H) + size_t(row)], s_w[0] * a);
+        }
+        return;
+    }
+
+    const uint8_t* w_row = nullptr;
+    if (row < H) {
+        w_row = static_cast<const uint8_t*>(tile_down_ptrs[tile]) + size_t(row) * rbytes;
+    }
+    const int ng = FF >> 5;
+    const float* in_row0 = inter_f32 + size_t(p0) * size_t(FF);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float w[32];
+    const int nchunks = (ng + expdec::CHUNK_GROUPS - 1) / expdec::CHUNK_GROUPS;
+    for (int c = 0; c < nchunks; ++c) {
+        const int gbase  = c * expdec::CHUNK_GROUPS;
+        const int gcount = (ng - gbase < expdec::CHUNK_GROUPS) ? (ng - gbase) : expdec::CHUNK_GROUPS;
+        const int elems  = gcount * expdec::GROUP_K;
+        for (int idx = threadIdx.x; idx < cnt * elems; idx += blockDim.x) {
+            const int t = idx / elems;
+            const int j = idx - t * elems;
+            s_stage[expdec::lds_index(t, j)] = in_row0[size_t(t) * size_t(FF) + (gbase << 5) + j];
+        }
+        __syncthreads();
+        if (row < H && lane < gcount) {
+            const int g = gbase + lane;
+            const int soff = expdec::lds_index(0, lane * expdec::GROUP_K);
+            dequant_group32<TYPE>(w_row, g, w);
+            for (int t = 0; t < cnt; ++t) {
+                acc[t] += dot32_w_x_f4(w, s_stage + soff + t * expdec::STRIDE);
+            }
+        }
+        __syncthreads();
+    }
+    for (int t = 0; t < cnt; ++t) {
+        float a = acc[t];
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 8);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 4);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 2);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 1);
+        if (lane == 0 && row < H) {
+            atomicAdd(&y_out_f32[size_t(s_tok[t]) * size_t(H) + size_t(row)], s_w[t] * a);
+        }
+    }
+}
+
 template <uint32_t TYPE>
 void launch_moe_grouped_gate_up_same_impl(
     const void* const* g_ptrs, const void* const* u_ptrs,
     const int32_t* tile_off, const int32_t* tile_cnt, const int32_t* pair_tok,
-    const float* x, float* inter, int num_tiles, int H, int FF, cudaStream_t stream)
+    const float* x, float* inter, int num_tiles, int H, int FF, cudaStream_t stream,
+    bool use_lds_stage = false)
 {
     const size_t rb = row_bytes(TYPE, H);
     dim3 grid((FF + 7) / 8, num_tiles);
-    ggml_moe_grouped_gate_up_silu_same_kernel<TYPE><<<grid, 128, 0, stream>>>(
-        g_ptrs, u_ptrs, tile_off, tile_cnt, pair_tok, x, inter, num_tiles, H, FF, rb);
+    if (use_lds_stage) {
+        ggml_moe_grouped_gate_up_silu_same_lds_kernel<TYPE><<<grid, 128, 0, stream>>>(
+            g_ptrs, u_ptrs, tile_off, tile_cnt, pair_tok, x, inter, num_tiles, H, FF, rb);
+    } else {
+        ggml_moe_grouped_gate_up_silu_same_kernel<TYPE><<<grid, 128, 0, stream>>>(
+            g_ptrs, u_ptrs, tile_off, tile_cnt, pair_tok, x, inter, num_tiles, H, FF, rb);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -2142,12 +2347,17 @@ template <uint32_t TYPE>
 void launch_moe_grouped_down_impl(
     const void* const* d_ptrs, const int32_t* tile_off, const int32_t* tile_cnt,
     const int32_t* pair_tok, const float* pair_w, const float* inter, float* y_out,
-    int num_tiles, int H, int FF, cudaStream_t stream)
+    int num_tiles, int H, int FF, cudaStream_t stream, bool use_lds_stage = false)
 {
     const size_t rb = row_bytes(TYPE, FF);
     dim3 grid((H + 7) / 8, num_tiles);
-    ggml_moe_grouped_down_accum_kernel<TYPE><<<grid, 128, 0, stream>>>(
-        d_ptrs, tile_off, tile_cnt, pair_tok, pair_w, inter, y_out, num_tiles, H, FF, rb);
+    if (use_lds_stage) {
+        ggml_moe_grouped_down_accum_lds_kernel<TYPE><<<grid, 128, 0, stream>>>(
+            d_ptrs, tile_off, tile_cnt, pair_tok, pair_w, inter, y_out, num_tiles, H, FF, rb);
+    } else {
+        ggml_moe_grouped_down_accum_kernel<TYPE><<<grid, 128, 0, stream>>>(
+            d_ptrs, tile_off, tile_cnt, pair_tok, pair_w, inter, y_out, num_tiles, H, FF, rb);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -2917,14 +3127,17 @@ void launch_ggml_moe_grouped_gate_up_silu(
     const int32_t* d_tile_cnt,
     const int32_t* d_pair_tok,
     const float* x_f32, float* inter_f32,
-    int num_tiles, int H, int FF, cudaStream_t stream)
+    int num_tiles, int H, int FF, cudaStream_t stream,
+    bool use_lds_stage)
 {
     if (num_tiles <= 0) return;
     if (gate_type == up_type) {
         DISPATCH_GGML_TYPE(gate_type, launch_moe_grouped_gate_up_same_impl,
                            d_tile_gate_ptrs, d_tile_up_ptrs, d_tile_pair_off, d_tile_cnt,
-                           d_pair_tok, x_f32, inter_f32, num_tiles, H, FF, stream);
+                           d_pair_tok, x_f32, inter_f32, num_tiles, H, FF, stream, use_lds_stage);
     } else {
+        // Mixed gate/up types keep the tiled projection kernel (EXPDEC applies to the
+        // fused same-type path that the Qwen3.8-Flash-Next verify window uses).
         DISPATCH_GGML_TYPE(gate_type, launch_moe_grouped_proj_impl,
                            d_tile_gate_ptrs, d_tile_pair_off, d_tile_cnt, d_pair_tok,
                            x_f32, inter_f32, num_tiles, H, FF, false, stream);
@@ -2942,12 +3155,13 @@ void launch_ggml_moe_grouped_down_accum(
     const int32_t* d_pair_tok,
     const float* d_pair_w,
     const float* inter_f32, float* y_out_f32,
-    int num_tiles, int H, int FF, cudaStream_t stream)
+    int num_tiles, int H, int FF, cudaStream_t stream,
+    bool use_lds_stage)
 {
     if (num_tiles <= 0) return;
     DISPATCH_GGML_TYPE(down_type, launch_moe_grouped_down_impl,
                        d_tile_down_ptrs, d_tile_pair_off, d_tile_cnt, d_pair_tok,
-                       d_pair_w, inter_f32, y_out_f32, num_tiles, H, FF, stream);
+                       d_pair_w, inter_f32, y_out_f32, num_tiles, H, FF, stream, use_lds_stage);
 }
 
 void launch_ggml_moe_batched_wmma(

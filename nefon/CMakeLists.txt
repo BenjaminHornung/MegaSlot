@@ -382,6 +382,14 @@ if(BUILD_TESTING)
     target_include_directories(test_lsa_rope_utils PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME lsa_rope_utils COMMAND test_lsa_rope_utils)
 
+    # CPU-only: PolyStrata batch-speculation lane (ladder / fixed buckets /
+    # per-slot isolation), MADV_NOHUGEPAGE host-pool guard, Warm-Pin mirror
+    # accounting, EXPDEC LDS staging parity, PLE-AHEAD lookaside.
+    add_executable(test_poly_batch_spec_moe tests/test_poly_batch_spec_moe.cpp)
+    target_include_directories(test_poly_batch_spec_moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_poly_batch_spec_moe PRIVATE Threads::Threads)
+    add_test(NAME poly_batch_spec_moe COMMAND test_poly_batch_spec_moe)
+
     # CPU-only: Phase-1 Multi-Tenant PHOTON-LSA Memory Bank + KVGov Boundary Salting + Auth/ACL.
     add_executable(test_lsa_memory_bank tests/test_lsa_memory_bank.cpp)
     target_link_libraries(test_lsa_memory_bank PRIVATE nefon_core)

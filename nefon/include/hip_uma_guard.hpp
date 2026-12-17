@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "host_thp_guard.hpp"
+
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -55,19 +57,11 @@ inline bool is_known_amd_igpu_arch(const char* gcn_arch) noexcept {
 
 // Disable Transparent Huge Pages on Linux KFD userptr / hipHostRegister buffers
 // to prevent amdgpu MES queue-eviction resets on gfx1103 / gfx1150.
+// Delegates to the shared, OS-agnostic guard in host_thp_guard.hpp so every host
+// pool (this header, the hugepage DMA pools, the Qwen4-Express expert pool) obeys
+// the same NEFON_ALLOW_THP=1 opt-out.
 inline void advise_no_thp_linux(void* ptr, size_t bytes) noexcept {
-#if !defined(_WIN32) && defined(MADV_NOHUGEPAGE)
-    if (!ptr || bytes == 0) return;
-    const long pg = sysconf(_SC_PAGESIZE);
-    if (pg <= 0) return;
-    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t aligned = p & ~static_cast<uintptr_t>(pg - 1);
-    const size_t len = bytes + static_cast<size_t>(p - aligned);
-    (void)madvise(reinterpret_cast<void*>(aligned), len, MADV_NOHUGEPAGE);
-#else
-    (void)ptr;
-    (void)bytes;
-#endif
+    (void)hf::hostmem::advise_no_thp(ptr, bytes);
 }
 
 struct DispatchGuard {
