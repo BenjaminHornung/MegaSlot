@@ -156,7 +156,8 @@ public:
     static Hash128 chain_hash(const int64_t* tokens, int n_blocks);
 
     int lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash,
-                              TailMatch* out_tail = nullptr) const;
+                              TailMatch* out_tail = nullptr,
+                              int pinned_prefix = 0, Hash128 tenant_salt = {}) const;
 
     // Restore matched prefix (`out_hash`) from Host HugePages (or L3 NVMe spillover) -> GPU VRAM
     // (+ Tier-2 Cold KV DRAM when `tier2` is given and the prefix is longer than the VRAM pool).
