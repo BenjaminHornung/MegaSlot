@@ -122,6 +122,117 @@ void sampler_argmax_s2_kernel(
     }
 }
 
+__global__ __launch_bounds__(256)
+void sampler_argmax_i32_kernel(
+    const float* __restrict__ logits, // [M, V]
+    int32_t* __restrict__ out_ids,    // [M]
+    int V
+) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(m) * V;
+    float bv = -1e30f;
+    int   bi = 0;
+    for (int i = tid; i < V; i += 256) {
+        const float v = __ldg(row + i);
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int   oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int   si[8];
+    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv = sv[0];
+        int   gi = si[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sv[w] > gv || (sv[w] == gv && si[w] < gi)) { gv = sv[w]; gi = si[w]; }
+        }
+        out_ids[m] = gi;
+    }
+}
+
+// 2-stage multi-CTA greedy argmax over [M, V] FP32 logits (matches engine.cu's launch_fast_argmax_vocab).
+__global__ __launch_bounds__(256)
+void sampler_argmax_i32_stage1_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ blk_vals,
+    int32_t* __restrict__ blk_ids,
+    int V,
+    int num_blks
+) {
+    const int m = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int stride = num_blks * 256;
+    const float* row = logits + static_cast<size_t>(m) * V;
+    float bv = -1e30f;
+    int   bi = 0;
+    for (int i = blockIdx.x * 256 + tid; i < V; i += stride) {
+        const float v = __ldg(row + i);
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int   oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int   si[8];
+    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv = sv[0];
+        int   gi = si[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sv[w] > gv || (sv[w] == gv && si[w] < gi)) { gv = sv[w]; gi = si[w]; }
+        }
+        const int idx = m * num_blks + blockIdx.x;
+        blk_vals[idx] = gv;
+        blk_ids[idx]  = gi;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void sampler_argmax_i32_stage2_kernel(
+    const float* __restrict__ blk_vals,
+    const int32_t* __restrict__ blk_ids,
+    int32_t* __restrict__ out_ids,
+    int num_blks
+) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int base = m * num_blks;
+    float bv = (tid < num_blks) ? blk_vals[base + tid] : -1e30f;
+    int   bi = (tid < num_blks) ? blk_ids[base + tid]  : 0;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int   oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[4];
+    __shared__ int   si[4];
+    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv = sv[0];
+        int   gi = si[0];
+        #pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (sv[w] > gv || (sv[w] == gv && si[w] < gi)) { gv = sv[w]; gi = si[w]; }
+        }
+        out_ids[m] = gi;
+    }
+}
+
 __global__ __launch_bounds__(32)
 void sampler_greedy_accept_kernel(
     const int64_t* __restrict__ target_argmax, // [K + 1]
@@ -1045,6 +1156,27 @@ void launch_sample_single_248k(
     sampler_single_sparse_or_fallback_kernel<<<1, 256, 0, stream>>>(
         d_logits, row_max, row_inv_z, cand_ids, cand_exp, cand_cnt, sparse_ok, fb_probs,
         inv_temp, params.top_p, params.top_k, V, params.seed, step_counter, d_out_token);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_argmax_i32_vocab(
+    const float* d_logits,
+    int32_t* d_out_ids,
+    int M,
+    int V,
+    cudaStream_t stream,
+    void* d_scratch
+) {
+    if (M <= 0 || V <= 0 || d_logits == nullptr || d_out_ids == nullptr) return;
+    if (d_scratch != nullptr) {
+        constexpr int NB = 128;
+        float*   bvals = static_cast<float*>(d_scratch);
+        int32_t* bids  = reinterpret_cast<int32_t*>(bvals + static_cast<size_t>(M) * NB);
+        sampler_argmax_i32_stage1_kernel<<<dim3(NB, M), 256, 0, stream>>>(d_logits, bvals, bids, V, NB);
+        sampler_argmax_i32_stage2_kernel<<<M, 128, 0, stream>>>(bvals, bids, d_out_ids, NB);
+    } else {
+        sampler_argmax_i32_kernel<<<M, 256, 0, stream>>>(d_logits, d_out_ids, V);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
