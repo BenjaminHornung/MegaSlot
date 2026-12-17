@@ -4,6 +4,7 @@
 
 #include <cublas_v2.h>
 #include <algorithm>
+#include <type_traits>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -50,7 +51,7 @@ void exl3_prefill_gemm_142t_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B (16B-aligned + ZERO Smem bank conflicts!)
     constexpr int WN_TILES = 8;      // 2 warps along N -> WN = 64 (8 x n8 tiles)
-    constexpr int TILE_U32 = 8 * K_BITS; // 32 (4-bit) or 48 (6-bit)
+    constexpr int TILE_U32 = exl3_tile_u32<K_BITS>();
 
 #if defined(__HIP_PLATFORM_AMD__)
     // 2D L2 cache swizzle: group 4 M-tiles across N-tiles so both x_rot (1 MiB)
@@ -260,7 +261,7 @@ void exl3_prefill_gemm_142t_kernel(
                 *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
                 *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
             }
-        } else {
+        } else if constexpr (K_BITS == 6) {
             uint32_t c0 = __ldg(tp + m6.idx0);
             uint32_t c1 = __ldg(tp + m6.idx1);
             uint32_t c2 = __ldg(tp + m6.idx2);
@@ -296,6 +297,18 @@ void exl3_prefill_gemm_142t_kernel(
                 *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = *reinterpret_cast<const uint32_t*>(&f01);
                 *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = *reinterpret_cast<const uint32_t*>(&f11);
                 c0 = n0; c1 = n1; c2 = n2;
+            }
+        } else {
+            #pragma unroll
+            for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_kbit_ldg_mma_a<K_BITS>(tp + static_cast<size_t>(kt_loc) * kt_stride_u32, lane_id, a0, a1, a2, a3);
+                const int bk0 = kt_loc * 16 + k_loc0;
+                const int bk1 = kt_loc * 16 + k_loc1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
             }
         }
         cp_async_wait<0>();
@@ -436,7 +449,7 @@ void exl3_prefill_gemm_hip_db_kernel(
     constexpr int BK = 32;
     constexpr int STRIDE_K = BK + 8; // 40 halfs = 80 B (16B aligned, bank-conflict-free)
     constexpr int BM_TILES = BM / 64; // 1 or 2
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32<K_BITS>();
 
     constexpr int GROUP_M = 4;
     const int num_n = gridDim.x;
@@ -709,7 +722,7 @@ void exl3_dequant_wht_svh_f16_kernel(
     constexpr int BN = 128;
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8;
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32<K_BITS>();
 
     const int bn_loc = blockIdx.x * BN;
     const int bk = blockIdx.y * BK;
@@ -759,7 +772,7 @@ void exl3_dequant_wht_svh_f16_kernel(
             *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
             *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
         }
-    } else {
+    } else if constexpr (K_BITS == 6) {
         uint32_t c0 = __ldg(tp + m6.idx0);
         uint32_t c1 = __ldg(tp + m6.idx1);
         uint32_t c2 = __ldg(tp + m6.idx2);
@@ -795,6 +808,18 @@ void exl3_dequant_wht_svh_f16_kernel(
             *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = *reinterpret_cast<const uint32_t*>(&f01);
             *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = *reinterpret_cast<const uint32_t*>(&f11);
             c0 = n0; c1 = n1; c2 = n2;
+        }
+    } else {
+        #pragma unroll
+        for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_kbit_ldg_mma_a<K_BITS>(tp + static_cast<size_t>(kt_loc) * kt_stride_u32, lane_id, a0, a1, a2, a3);
+            const int bk0 = kt_loc * 16 + k_loc0;
+            const int bk1 = kt_loc * 16 + k_loc1;
+            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
+            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
+            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
+            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
         }
     }
     if constexpr (APPLY_WHT_SVH) {
@@ -964,12 +989,20 @@ void launch_exl3_linear_prefill(
             // Mode 3 (Bit-Exact Lossless): raw FP16 W_raw -> FP32-accum cuBLAS -> FP32 WHT128 + svh!
             float* y_rot_f32 = out_fp32 ? y_f32
                 : sb.alloc_typed<float>(static_cast<size_t>(M) * w.out_features);
-            if (w.bits == 4) {
-                exl3_dequant_wht_svh_f16_kernel<4, false><<<dq_grid, 256, 0, stream>>>(
+            auto dispatch_dq_no = [&](auto tag_bits) {
+                constexpr int KB = decltype(tag_bits)::value;
+                exl3_dequant_wht_svh_f16_kernel<KB, false><<<dq_grid, 256, 0, stream>>>(
                     w.trellis, w.svh, w_eff, w.in_features, w.out_features);
-            } else {
-                exl3_dequant_wht_svh_f16_kernel<6, false><<<dq_grid, 256, 0, stream>>>(
-                    w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+            };
+            switch (w.bits) {
+                case 2: dispatch_dq_no(std::integral_constant<int, 2>{}); break;
+                case 15: dispatch_dq_no(std::integral_constant<int, 15>{}); break;
+                case 25: dispatch_dq_no(std::integral_constant<int, 25>{}); break;
+                case 35: dispatch_dq_no(std::integral_constant<int, 35>{}); break;
+                case 3: dispatch_dq_no(std::integral_constant<int, 3>{}); break;
+                case 4: dispatch_dq_no(std::integral_constant<int, 4>{}); break;
+                case 5: dispatch_dq_no(std::integral_constant<int, 5>{}); break;
+                default: dispatch_dq_no(std::integral_constant<int, 6>{}); break;
             }
             cublasSetStream(g_exl3_prefill_cublas, stream);
             const float alpha = 1.0f, beta = 0.0f;
@@ -995,12 +1028,20 @@ void launch_exl3_linear_prefill(
         }
 
         half* y_tmp = (ytmp_bytes > 0) ? sb.alloc_typed<half>(static_cast<size_t>(M) * w.out_features) : nullptr;
-        if (w.bits == 4) {
-            exl3_dequant_wht_svh_f16_kernel<4, true><<<dq_grid, 256, 0, stream>>>(
+        auto dispatch_dq_wht = [&](auto tag_bits) {
+            constexpr int KB = decltype(tag_bits)::value;
+            exl3_dequant_wht_svh_f16_kernel<KB, true><<<dq_grid, 256, 0, stream>>>(
                 w.trellis, w.svh, w_eff, w.in_features, w.out_features);
-        } else {
-            exl3_dequant_wht_svh_f16_kernel<6, true><<<dq_grid, 256, 0, stream>>>(
-                w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+        };
+        switch (w.bits) {
+            case 2: dispatch_dq_wht(std::integral_constant<int, 2>{}); break;
+            case 15: dispatch_dq_wht(std::integral_constant<int, 15>{}); break;
+            case 25: dispatch_dq_wht(std::integral_constant<int, 25>{}); break;
+            case 35: dispatch_dq_wht(std::integral_constant<int, 35>{}); break;
+            case 3: dispatch_dq_wht(std::integral_constant<int, 3>{}); break;
+            case 4: dispatch_dq_wht(std::integral_constant<int, 4>{}); break;
+            case 5: dispatch_dq_wht(std::integral_constant<int, 5>{}); break;
+            default: dispatch_dq_wht(std::integral_constant<int, 6>{}); break;
         }
 
         cublasSetStream(g_exl3_prefill_cublas, stream);
@@ -1089,16 +1130,22 @@ void launch_exl3_linear_prefill(
 
     // BM=64 uses 96 regs (2 CTAs/SM -> 2x occupancy over BM=128's 166 regs!) with 1-phase epilogue!
     dim3 grid(n_blocks, (M + 63) / 64);
-    if (w.bits == 4) {
-        if (out_fp32) exl3_prefill_gemm_142t_kernel<4, 64, true><<<grid, 256, 0, stream>>>(
+    auto dispatch_142 = [&](auto tag_bits) {
+        constexpr int KB = decltype(tag_bits)::value;
+        if (out_fp32) exl3_prefill_gemm_142t_kernel<KB, 64, true><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
-        else          exl3_prefill_gemm_142t_kernel<4, 64, false><<<grid, 256, 0, stream>>>(
+        else          exl3_prefill_gemm_142t_kernel<KB, 64, false><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
-    } else {
-        if (out_fp32) exl3_prefill_gemm_142t_kernel<6, 64, true><<<grid, 256, 0, stream>>>(
-            x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
-        else          exl3_prefill_gemm_142t_kernel<6, 64, false><<<grid, 256, 0, stream>>>(
-            x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
+    };
+    switch (w.bits) {
+        case 2: dispatch_142(std::integral_constant<int, 2>{}); break;
+        case 15: dispatch_142(std::integral_constant<int, 15>{}); break;
+        case 25: dispatch_142(std::integral_constant<int, 25>{}); break;
+        case 35: dispatch_142(std::integral_constant<int, 35>{}); break;
+        case 3: dispatch_142(std::integral_constant<int, 3>{}); break;
+        case 4: dispatch_142(std::integral_constant<int, 4>{}); break;
+        case 5: dispatch_142(std::integral_constant<int, 5>{}); break;
+        default: dispatch_142(std::integral_constant<int, 6>{}); break;
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

@@ -75,6 +75,7 @@ set(NEFON_GPU_SOURCES
     csrc/inkling2/inkling2_moe.cu
     csrc/inkling2/inkling2_exl3.cu
     csrc/inkling2/inkling2_weights.cu
+    csrc/dsv41/dsv41_weights.cu
     csrc/inkling2/inkling2_engine.cu
     csrc/inkling2/inkling2_dspark.cu
     csrc/inkling2/inkling2_dflash2.cu
@@ -370,6 +371,11 @@ if(BUILD_TESTING)
     add_executable(test_dsv41_tokenizer tests/test_dsv41_tokenizer.cpp)
     target_link_libraries(test_dsv41_tokenizer PRIVATE nefon_core)
     add_test(NAME dsv41_tokenizer COMMAND test_dsv41_tokenizer)
+
+    add_executable(test_dsv41_weights tests/test_dsv41_weights.cu)
+    target_link_libraries(test_dsv41_weights PRIVATE nefon_core)
+    add_test(NAME dsv41_weights COMMAND test_dsv41_weights)
+    set_tests_properties(dsv41_weights PROPERTIES LABELS "gpu")
 
     add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)

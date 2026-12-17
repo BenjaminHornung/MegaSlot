@@ -123,6 +123,19 @@ void SafetensorsLoader::add_file(const std::string& path) {
     }
 }
 
+void SafetensorsLoader::open_files(const std::vector<std::string>& shard_paths) {
+    close();
+    if (shard_paths.empty()) {
+        throw std::runtime_error("SafetensorsLoader: no shard paths provided");
+    }
+    for (const auto& p : shard_paths) {
+        add_file(p);
+    }
+    HF_CUDA_CHECK(cudaHostAlloc(&h_stage_, STAGE_BYTES, cudaHostAllocDefault));
+    std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors)\n",
+                 files_.size(), tensors_.size());
+}
+
 void SafetensorsLoader::open_directory(const std::string& model_dir) {
     close();
     std::vector<std::string> shard_paths;

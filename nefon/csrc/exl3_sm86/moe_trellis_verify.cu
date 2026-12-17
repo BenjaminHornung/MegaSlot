@@ -3,6 +3,7 @@
 #include "arena_allocator.cuh"
 
 #include <algorithm>
+#include <type_traits>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -70,7 +71,7 @@ void exl3_transposed_mma_fast_kernel(
     half* __restrict__ y_f16,             // [M, N] if !SPLIT_K_PARTIAL && !OUT_FP32
     int M, int K, int N, int k_grid
 ) {
-    constexpr int TILE_U32 = 8 * K_BITS; // 32 (K=4) or 48 (K=6)
+    constexpr int TILE_U32 = exl3_tile_u32<K_BITS>(); // 32 (K=4) or 48 (K=6)
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
 
     const int warp_id = threadIdx.x >> 5;
@@ -129,7 +130,7 @@ void exl3_transposed_mma_fast_kernel(
                     tile_ptr += kt_stride_u32;
                     x_wptr   += 16;
                 }
-            } else {
+            } else if constexpr (K_BITS == 4) {
                 const uint32_t* tp_lane = tile_ptr + lane_id;
                 uint32_t p_lo = (k_start < k_end) ? __ldg(tp_lane) : 0u;
                 for (int kt = k_start; kt < k_end; ++kt) {
@@ -146,6 +147,20 @@ void exl3_transposed_mma_fast_kernel(
                     tp_lane += kt_stride_u32;
                     x_wptr  += 16;
                     p_lo     = p_next;
+                }
+            } else {
+                for (int kt = k_start; kt < k_end; ++kt) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
+#if defined(NEFON_HIP_WMMA_GFX11)
+                    const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, wsmem.s_w[warp_id][kt & 1]);
+#else
+                    const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+#endif
+                    const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                    wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                    tile_ptr += kt_stride_u32;
+                    x_wptr   += 16;
                 }
             }
 
@@ -262,7 +277,7 @@ void exl3_transposed_mma_fast_kernel(
             tile_ptr += kt_stride_u32;
             x_ptr0   += 8;
         }
-    } else {
+    } else if constexpr (K_BITS == 4) {
         // 4-bit: hoisted tile_ptr + lane_id and x_ptr0!
         const uint32_t* tp_lane = tile_ptr + lane_id;
 #if defined(__HIP_PLATFORM_AMD__)
@@ -295,6 +310,35 @@ void exl3_transposed_mma_fast_kernel(
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             tp_lane += kt_stride_u32;
             x_ptr0  += 8;
+        }
+    } else {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (M_EQ_1 || M == 1) {
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
+                const uint32_t b0 = __ldg(x_ptr0);
+                const uint32_t b1 = __ldg(x_ptr0 + 4);
+                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+                tile_ptr += kt_stride_u32;
+                x_ptr0   += 8;
+            }
+            d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+            d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+        } else
+#endif
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) {
+                b0 = __ldg(x_ptr0);
+                b1 = __ldg(x_ptr0 + 4);
+            }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tile_ptr += kt_stride_u32;
+            x_ptr0   += 8;
         }
     }
 
@@ -450,31 +494,30 @@ static void launch_exl3_linear_decode_with_partials(
     const int n_blocks128 = w.out_features >> 7;
     const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
 
-    auto launch_fused_k1 = [&]() {
+    auto dispatch_fast = [&](auto tag_bits) {
+        constexpr int KB = decltype(tag_bits)::value;
         if (M == 1) {
-            if (w.bits == 4) {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<4, 8, false, false, true><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
-            } else {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<6, 8, false, false, true><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
-            }
+            if (out_fp32) exl3_transposed_mma_fast_kernel<KB, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+            else          exl3_transposed_mma_fast_kernel<KB, 8, false, false, true><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
         } else {
-            if (w.bits == 4) {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<4, 8, false, false, false><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-            } else {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<6, 8, false, false, false><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-            }
+            if (out_fp32) exl3_transposed_mma_fast_kernel<KB, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+            else          exl3_transposed_mma_fast_kernel<KB, 8, false, false, false><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+        }
+    };
+    auto launch_fused_k1 = [&]() {
+        switch (w.bits) {
+            case 2: dispatch_fast(std::integral_constant<int, 2>{}); break;
+            case 15: dispatch_fast(std::integral_constant<int, 15>{}); break;
+            case 25: dispatch_fast(std::integral_constant<int, 25>{}); break;
+            case 35: dispatch_fast(std::integral_constant<int, 35>{}); break;
+            case 3: dispatch_fast(std::integral_constant<int, 3>{}); break;
+            case 4: dispatch_fast(std::integral_constant<int, 4>{}); break;
+            case 5: dispatch_fast(std::integral_constant<int, 5>{}); break;
+            default: dispatch_fast(std::integral_constant<int, 6>{}); break;
         }
     };
 
@@ -504,20 +547,24 @@ static void launch_exl3_linear_decode_with_partials(
                 x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
         } else {
             dim3 grid(n_ctas, k_grid);
-            if (w.bits == 4) {
+            auto dispatch_splitk = [&](auto tag_bits) {
+                constexpr int KB = decltype(tag_bits)::value;
                 if (M == 1)
-                    exl3_transposed_mma_fast_kernel<4, 4, true, true, true><<<grid, 128, 0, stream>>>(
+                    exl3_transposed_mma_fast_kernel<KB, 4, true, true, true><<<grid, 128, 0, stream>>>(
                         x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
                 else
-                    exl3_transposed_mma_fast_kernel<4, 4, true, true, false><<<grid, 128, 0, stream>>>(
+                    exl3_transposed_mma_fast_kernel<KB, 4, true, true, false><<<grid, 128, 0, stream>>>(
                         x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
-            } else {
-                if (M == 1)
-                    exl3_transposed_mma_fast_kernel<6, 4, true, true, true><<<grid, 128, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
-                else
-                    exl3_transposed_mma_fast_kernel<6, 4, true, true, false><<<grid, 128, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
+            };
+            switch (w.bits) {
+                case 2: dispatch_splitk(std::integral_constant<int, 2>{}); break;
+                case 15: dispatch_splitk(std::integral_constant<int, 15>{}); break;
+                case 25: dispatch_splitk(std::integral_constant<int, 25>{}); break;
+                case 35: dispatch_splitk(std::integral_constant<int, 35>{}); break;
+                case 3: dispatch_splitk(std::integral_constant<int, 3>{}); break;
+                case 4: dispatch_splitk(std::integral_constant<int, 4>{}); break;
+                case 5: dispatch_splitk(std::integral_constant<int, 5>{}); break;
+                default: dispatch_splitk(std::integral_constant<int, 6>{}); break;
             }
         }
         // Spread small reductions across SMs (1 warp/CTA when <= 128 blocks -> 16 SMs instead of 2!)
@@ -5141,6 +5188,9 @@ void launch_moe_decode_verify(
     };
     switch (M) {
         case 2: dispatch_router_worklist.template operator()<2>(); break;
+        case 15: dispatch_router_worklist.template operator()<2>(); break;
+        case 25: dispatch_router_worklist.template operator()<2>(); break;
+        case 35: dispatch_router_worklist.template operator()<2>(); break;
         case 3: dispatch_router_worklist.template operator()<3>(); break;
         case 4: dispatch_router_worklist.template operator()<4>(); break;
         case 5: dispatch_router_worklist.template operator()<5>(); break;
