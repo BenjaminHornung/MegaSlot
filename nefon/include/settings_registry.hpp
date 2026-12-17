@@ -317,6 +317,37 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_QWEN4EXP_TAIL_SKIP", "0", "Qwen4Exp cold-tail skip"),
         detail::mk_bool("NEFON_QWEN4EXP_HC_Q4", "0", "Qwen4Exp Q4 HC mixer"),
         detail::mk_bool("NEFON_QWEN4EXP_NO_HC_Q8", "0", "Disable Qwen4Exp Q8 HC mixer"),
+        // ---- Strata/PolyStrata agent serving & prefix cache ----
+        detail::mk_bool("NEFON_RESTORE_REASONING", "1",
+                        "Exact-prefix multi-turn reasoning restoration (0 = disabled)"),
+        detail::mk_int("NEFON_RESTORE_REASONING_ENTRIES", "4096", 0, 1048576,
+                       "Max LRU entries in reasoning restoration cache"),
+        detail::mk_bool("NEFON_CACHE_MESSAGE_BOUNDARY", "1",
+                        "Save extra PrefixRing checkpoint before final user turn (>=8K)"),
+        // ---- Constrained decoding (JSON Schema / Qwen4 XML tool grammar) ----
+        detail::mk_bool("NEFON_CONSTRAINED_GRAMMAR", "1",
+                        "Native C++20 constrained grammar for response_format json_object/json_schema"),
+        detail::mk_bool("NEFON_TOOL_GRAMMAR", "0",
+                        "Automatic Qwen4 XML tool-call grammar on forced/required tool calls"),
+        // ---- Batch-MTP & MoE offload / host memory hardening ----
+        detail::mk_bool("NEFON_BATCH_MTP", "0",
+                        "Multi-slot batched MTP speculative decode lane"),
+        detail::mk_bool("NEFON_BATCH_FIXED_BUCKETS", "0",
+                        "Round batch-MTP decode groups into fixed {1,2,4,6,8} buckets"),
+        detail::mk_int("NEFON_BATCH_MTP_MAX_K", "3", 0, 7,
+                       "Hard cap on per-slot draft_k in batch-MTP ladder"),
+        detail::mk_str("NEFON_BATCH_SPEC_LADDER", "3,3,2,2,1,1,0,0", nullptr,
+                       "CSV draft-width ladder for c=1..8 active batch-MTP slots"),
+        detail::mk_bool("NEFON_ALLOW_THP", "0",
+                        "Opt out of Linux MADV_NOHUGEPAGE guard on host RAM/mmap pools"),
+        detail::mk_bool("NEFON_EXPDEC", "0",
+                        "EXPDEC LDS activation staging for grouped MoE verify kernels"),
+        detail::mk_int("NEFON_MOE_WARM_PIN_MIB", "0", 0, 131072,
+                       "Pinned host-RAM budget (MiB) for pre-packed top cold MoE experts"),
+        detail::mk_int("NEFON_MOE_WARM_PIN_MAX", "4096", 1, 1048576,
+                       "Max entries in MoE warm-pin host mirror"),
+        detail::mk_bool("NEFON_PLE_AHEAD", "0",
+                        "Async worker prefetching next-step PLE rows off the critical path"),
     };
     return reg;
 }
