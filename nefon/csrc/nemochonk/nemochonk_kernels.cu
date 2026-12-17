@@ -125,6 +125,94 @@ __device__ __forceinline__ uint32_t f32_to_sortable_u32(float f) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+__host__ __device__ __forceinline__ uint16_t nc_f32_to_fp16_bits(float f) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __half_as_ushort(__float2half_rn(f));
+#else
+    const uint32_t u = bitcast_f32_u32(f);
+    const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u > 0x7F800000u) {
+        return static_cast<uint16_t>(sign | 0x7E00u | ((abs_u >> 13) & 0x03FFu) | 1u);
+    }
+    if (abs_u >= 0x47800000u) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    if (abs_u < 0x38800000u) {
+        // Subnormal or zero in FP16 (exp < 113 -> 2^-14)
+        if (abs_u <= 0x33000000u) {
+            return sign; // <= 2^-25 rounds to 0 (ties-to-even at 2^-25)
+        }
+        const uint32_t exp = abs_u >> 23;
+        const uint32_t m24 = 0x800000u | (abs_u & 0x7FFFFFu);
+        const uint32_t shift = 126u - exp; // in [14, 24]
+        uint32_t mant = m24 >> shift;
+        const uint32_t rem = m24 & ((1u << shift) - 1u);
+        const uint32_t half = 1u << (shift - 1u);
+        if (rem > half || (rem == half && (mant & 1u))) {
+            ++mant;
+        }
+        return static_cast<uint16_t>(sign | mant);
+    }
+    uint32_t h_exp = (abs_u >> 23) - 112u;
+    uint32_t h_mant = (abs_u & 0x7FFFFFu) >> 13;
+    const uint32_t rem = abs_u & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u))) {
+        ++h_mant;
+        if (h_mant == 0x400u) {
+            h_mant = 0u;
+            ++h_exp;
+        }
+    }
+    if (h_exp >= 31u) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | (h_exp << 10) | h_mant);
+#endif
+}
+
+__host__ __device__ __forceinline__ float nc_fp16_bits_to_f32(uint16_t h) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __half2float(__ushort_as_half(h));
+#else
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    const uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
+    uint32_t f_bits = 0;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            f_bits = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 113u;
+            while ((m & 0x400u) == 0u) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x3FFu;
+            f_bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        f_bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f_bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return bitcast_u32_f32(f_bits);
+#endif
+}
+
+__host__ __device__ __forceinline__ int8_t nc_round_clamp_i8(float x) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    float r = rintf(x);
+    r = fminf(fmaxf(r, -127.0f), 127.0f);
+#else
+    float r = std::nearbyintf(x);
+    if (r < -127.0f) r = -127.0f;
+    if (r > 127.0f) r = 127.0f;
+#endif
+    return static_cast<int8_t>(static_cast<int>(r));
+}
+
 // ============================================================================
 // 1. Wide Residual Kernels
 // ============================================================================
@@ -668,6 +756,7 @@ void gdp_compute_gates_kernel(
     const float* __restrict__ dt_bias,
     bool has_lower_bound,
     float lower_bound,
+    float decay_shift,
     float* __restrict__ g_out,
     float* __restrict__ beta_out,
     int M, int V_HEADS, int num_householder)
@@ -690,6 +779,9 @@ void gdp_compute_gates_kernel(
 #endif
         if (has_lower_bound) {
             g = fmaxf(g, lower_bound);
+        }
+        if (decay_shift != 0.0f) {
+            g = fminf(g + decay_shift, 0.0f);
         }
         g_out[idx] = g;
     }
@@ -1080,6 +1172,67 @@ void gdp_mamba2_gate_and_norm_general_kernel(
     const float inv = s_red[0];
     for (int d = tid; d < DV; d += 256) {
         out[base + d] *= inv * (o_norm_w ? ld_weight<true>(o_norm_w + w_base + d) : 1.0f);
+    }
+}
+
+__global__ __launch_bounds__(128)
+void gdp_state_quant_vaxis_i8_kernel(
+    const float* __restrict__ state_f32,
+    int8_t* __restrict__ out_q,
+    uint16_t* __restrict__ out_scale_f16,
+    int num_heads_total,
+    int DK,
+    int DV)
+{
+    const int h = static_cast<int>(blockIdx.x);
+    const int dk = static_cast<int>(blockIdx.y) * blockDim.x + static_cast<int>(threadIdx.x);
+    if (h >= num_heads_total || dk >= DK) {
+        return;
+    }
+    const size_t head_off = static_cast<size_t>(h) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
+    const float* src_head = state_f32 + head_off;
+    int8_t* dst_head = out_q + head_off;
+
+    float amax = 0.0f;
+    for (int dv = 0; dv < DV; ++dv) {
+        const float v = src_head[static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk)];
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const float raw_scale = fmaxf(amax / 127.0f, 1e-8f);
+    const uint16_t sc_bits = nc_f32_to_fp16_bits(raw_scale);
+    const float sc_f32 = nc_fp16_bits_to_f32(sc_bits);
+    out_scale_f16[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)] = sc_bits;
+
+    for (int dv = 0; dv < DV; ++dv) {
+        const size_t off = static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk);
+        const float q_f = (sc_f32 > 0.0f) ? (src_head[off] / sc_f32) : 0.0f;
+        dst_head[off] = nc_round_clamp_i8(q_f);
+    }
+}
+
+__global__ __launch_bounds__(128)
+void gdp_state_dequant_vaxis_i8_kernel(
+    const int8_t* __restrict__ q_in,
+    const uint16_t* __restrict__ scale_f16,
+    float* __restrict__ out_state_f32,
+    int num_heads_total,
+    int DK,
+    int DV)
+{
+    const int h = static_cast<int>(blockIdx.x);
+    const int dk = static_cast<int>(blockIdx.y) * blockDim.x + static_cast<int>(threadIdx.x);
+    if (h >= num_heads_total || dk >= DK) {
+        return;
+    }
+    const size_t head_off = static_cast<size_t>(h) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
+    const int8_t* src_head = q_in + head_off;
+    float* dst_head = out_state_f32 + head_off;
+    const float sc_f32 = nc_fp16_bits_to_f32(
+        scale_f16[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)]);
+
+    for (int dv = 0; dv < DV; ++dv) {
+        const size_t off = static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk);
+        dst_head[off] = static_cast<float>(src_head[off]) * sc_f32;
     }
 }
 
@@ -2284,7 +2437,8 @@ void launch_gdp_compute_gates(
     float* g_out,
     float* beta_out,
     int M, int V_HEADS, int num_householder,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float decay_shift)
 {
     if (M <= 0 || V_HEADS <= 0 || num_householder <= 0) {
         return;
@@ -2292,7 +2446,7 @@ void launch_gdp_compute_gates(
     const size_t total = static_cast<size_t>(M) * static_cast<size_t>(V_HEADS) * static_cast<size_t>(num_householder);
     const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
     gdp_compute_gates_kernel<<<blocks, 256, 0, stream>>>(
-        decay_raw, beta_raw, a_log, dt_bias, has_lower_bound, lower_bound,
+        decay_raw, beta_raw, a_log, dt_bias, has_lower_bound, lower_bound, decay_shift,
         g_out, beta_out, M, V_HEADS, num_householder);
 }
 
@@ -2339,6 +2493,42 @@ void launch_gdp_mamba2_gate_and_norm(
         gdp_mamba2_gate_and_norm_general_kernel<<<grid, 256, 0, stream>>>(
             out_f32, z_gate_f32, o_norm_w, M, V_HEADS, DV, eps);
     }
+}
+
+void launch_gdp_state_quant_vaxis_i8(
+    const float* state_f32,
+    int8_t* out_q,
+    uint16_t* out_scale_f16,
+    int num_heads_total,
+    int DK,
+    int DV,
+    cudaStream_t stream)
+{
+    if (!state_f32 || !out_q || !out_scale_f16 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
+        return;
+    }
+    const dim3 grid(static_cast<unsigned int>(num_heads_total),
+                    static_cast<unsigned int>((DK + 127) / 128));
+    gdp_state_quant_vaxis_i8_kernel<<<grid, 128, 0, stream>>>(
+        state_f32, out_q, out_scale_f16, num_heads_total, DK, DV);
+}
+
+void launch_gdp_state_dequant_vaxis_i8(
+    const int8_t* q_in,
+    const uint16_t* scale_f16,
+    float* out_state_f32,
+    int num_heads_total,
+    int DK,
+    int DV,
+    cudaStream_t stream)
+{
+    if (!q_in || !scale_f16 || !out_state_f32 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
+        return;
+    }
+    const dim3 grid(static_cast<unsigned int>(num_heads_total),
+                    static_cast<unsigned int>((DK + 127) / 128));
+    gdp_state_dequant_vaxis_i8_kernel<<<grid, 128, 0, stream>>>(
+        q_in, scale_f16, out_state_f32, num_heads_total, DK, DV);
 }
 
 void launch_dsa_kv_quant_store_fp8(
@@ -2701,7 +2891,8 @@ void gdp_compute_gates_cpu(
     float lower_bound,
     float* g_out,
     float* beta_out,
-    int M, int V_HEADS, int num_householder)
+    int M, int V_HEADS, int num_householder,
+    float decay_shift)
 {
     if (M <= 0 || V_HEADS <= 0 || num_householder <= 0) {
         return;
@@ -2713,6 +2904,9 @@ void gdp_compute_gates_cpu(
             float g = -std::exp(a_log[h]) * softplus_safe(raw);
             if (has_lower_bound) {
                 g = std::max(g, lower_bound);
+            }
+            if (decay_shift != 0.0f) {
+                g = std::min(g + decay_shift, 0.0f);
             }
             g_out[gh_idx] = g;
             for (int u = 0; u < num_householder; ++u) {
@@ -2849,6 +3043,67 @@ void gdp_mamba2_gate_and_norm_cpu(
             const float inv = 1.0f / std::sqrt(static_cast<float>(sq / static_cast<double>(DV)) + eps);
             for (int d = 0; d < DV; ++d) {
                 o_ptr[d] *= inv * (w_ptr ? w_ptr[d] : 1.0f);
+            }
+        }
+    }
+}
+
+void gdp_state_quant_vaxis_i8_cpu(
+    const float* state_f32,
+    int8_t* out_q,
+    uint16_t* out_scale_f16,
+    int num_heads_total,
+    int DK,
+    int DV)
+{
+    if (!state_f32 || !out_q || !out_scale_f16 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
+        return;
+    }
+    for (int h = 0; h < num_heads_total; ++h) {
+        const size_t head_off = static_cast<size_t>(h) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
+        const float* src_head = state_f32 + head_off;
+        int8_t* dst_head = out_q + head_off;
+        for (int dk = 0; dk < DK; ++dk) {
+            float amax = 0.0f;
+            for (int dv = 0; dv < DV; ++dv) {
+                const float v = src_head[static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk)];
+                amax = std::max(amax, std::fabs(v));
+            }
+            const float raw_scale = std::max(amax / 127.0f, 1e-8f);
+            const uint16_t sc_bits = nc_f32_to_fp16_bits(raw_scale);
+            const float sc_f32 = nc_fp16_bits_to_f32(sc_bits);
+            out_scale_f16[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)] = sc_bits;
+
+            for (int dv = 0; dv < DV; ++dv) {
+                const size_t off = static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk);
+                const float q_f = (sc_f32 > 0.0f) ? (src_head[off] / sc_f32) : 0.0f;
+                dst_head[off] = nc_round_clamp_i8(q_f);
+            }
+        }
+    }
+}
+
+void gdp_state_dequant_vaxis_i8_cpu(
+    const int8_t* q_in,
+    const uint16_t* scale_f16,
+    float* out_state_f32,
+    int num_heads_total,
+    int DK,
+    int DV)
+{
+    if (!q_in || !scale_f16 || !out_state_f32 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
+        return;
+    }
+    for (int h = 0; h < num_heads_total; ++h) {
+        const size_t head_off = static_cast<size_t>(h) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
+        const int8_t* src_head = q_in + head_off;
+        float* dst_head = out_state_f32 + head_off;
+        for (int dk = 0; dk < DK; ++dk) {
+            const float sc_f32 = nc_fp16_bits_to_f32(
+                scale_f16[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)]);
+            for (int dv = 0; dv < DV; ++dv) {
+                const size_t off = static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk);
+                dst_head[off] = static_cast<float>(src_head[off]) * sc_f32;
             }
         }
     }

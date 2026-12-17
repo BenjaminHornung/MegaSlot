@@ -65,6 +65,8 @@ struct NemoChonkMoeStats {
     uint64_t hits_nvme = 0;
     uint64_t m1_graphs = 0;
     uint64_t shortcut_overlaps = 0;
+    uint64_t s2_redirects = 0;
+    uint64_t tail_skips = 0;
 };
 
 struct NemoChonkVerifyResult {
@@ -117,6 +119,10 @@ public:
     const float* host_logits() const;
     NemoChonkPrefixCacheStats prefix_cache_stats() const;
     NemoChonkMoeStats moe_stats() const;
+
+    void set_gdp_decay_shift(float shift);
+    float gdp_decay_shift() const { return gdp_decay_shift_; }
+    bool statetier_int8() const { return statetier_int8_; }
 
     void save_session(const std::string& path) const;
     bool load_session(const std::string& path);
@@ -291,10 +297,17 @@ private:
     // Recurrent GDP states & DSA KV/Indexer caches
     size_t gdp_state_elems_ = 0;
     size_t gdp_conv_elems_ = 0;
+    int gdp_heads_total_ = 0;
+    size_t gdp_state_q_bytes_ = 0;
+    size_t gdp_state_s_bytes_ = 0;
+    bool statetier_int8_ = false;
+    float gdp_decay_shift_ = 0.0f;
     float* d_gdp_state_ = nullptr;
     float* d_gdp_conv_state_ = nullptr;
     float* d_gdp_state_hist_ = nullptr;
     float* d_gdp_conv_hist_ = nullptr;
+    int8_t* d_gdp_state_q_ = nullptr;
+    uint16_t* d_gdp_state_s_ = nullptr;
 
     size_t dsa_kv_row_bytes_ = 0;
     size_t dsa_idx_k_row_bytes_ = 0;
@@ -355,10 +368,14 @@ private:
     int32_t* d_idx_counts_ = nullptr;      // [max_chunk_]
 
     float* d_logits_ = nullptr;            // [MAX_SPEC_K + 1, vocab_size]
-    float* d_argmax_scratch_ = nullptr;    // [((vocab_size + 3) / 4) * 2]
+    float* d_argmax_scratch_ = nullptr;    // max(standard argmax, lm_screen, nanospec)
     int32_t* d_argmax_ = nullptr;          // [MAX_SPEC_K + 1]
     __nv_bfloat16* d_scratch_bf16_ = nullptr;
     size_t scratch_bf16_elems_ = 0;
+
+    // Optional LM-Head Screen (MXFP4 2-stage) & MTP NanoSpec Sub-Vocab Head
+    NemoChonkLmHeadScreen lm_head_screen_;
+    NemoChonkMtpNanoSpec mtp_nanospec_;
 
     // Host history, logits, and telemetry
     std::vector<int64_t> history_ids_;

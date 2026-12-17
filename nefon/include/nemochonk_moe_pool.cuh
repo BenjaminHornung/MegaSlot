@@ -2,6 +2,7 @@
 
 #include "nemochonk_config.hpp"
 #include "nemochonk_quant.cuh"
+#include "pure_lru.cuh"
 #include "safetensors_loader.hpp"
 
 #include <atomic>
@@ -25,6 +26,8 @@ struct MoeCacheStats {
     uint64_t hits_ram      = 0;
     uint64_t hits_nvme     = 0;
     uint64_t dma_bytes     = 0;
+    uint64_t s2_redirects  = 0;
+    uint64_t tail_skips    = 0;
     size_t vram_bytes      = 0;
     size_t ram_bytes       = 0;
     size_t nvme_bytes      = 0;
@@ -127,9 +130,13 @@ public:
         cudaStream_t compute_stream,
         bool is_spec_verify = false);
 
-    // Opt-in VRAM-aware sparse tail skipping (default 0.0f = 100% lossless):
-    void set_tail_skip_thresh(float thresh) { tail_skip_thresh_ = thresh; }
+    // Opt-in VRAM-aware sparse tail skipping & S2-MoE VRAM redirect (default 0.0f = 100% lossless):
+    void set_tail_skip_thresh(float thresh) { tail_skip_thresh_ = (thresh > 0.0f) ? thresh : 0.0f; }
     float tail_skip_thresh() const { return tail_skip_thresh_; }
+    void set_s2_redirect_thresh(float thresh) { s2_redirect_thresh_ = (thresh > 0.0f) ? thresh : 0.0f; }
+    float s2_redirect_thresh() const { return s2_redirect_thresh_; }
+    void set_super_expert_mask(int layer_idx, const uint32_t* host_mask_16_u32);
+    bool pure_lru_enabled() const { return use_pure_lru_; }
 
     int num_layers() const { return static_cast<int>(layers_.size()); }
     MoeCacheStats stats() const { return stats_; }
@@ -138,6 +145,8 @@ public:
         stats_.hits_ram = 0;
         stats_.hits_nvme = 0;
         stats_.dma_bytes = 0;
+        stats_.s2_redirects = 0;
+        stats_.tail_skips = 0;
     }
 
 private:
@@ -174,6 +183,8 @@ private:
         std::vector<uint64_t> slot_last_use;   // [num_vram_slots]
         std::vector<uint32_t> slot_freq;       // [num_vram_slots] LFU-protected hit count
         uint64_t evict_count = 0;
+        uint32_t super_mask[16] = {};          // 512-bit super-expert protection mask
+        nefon::pure_lru::PureLRU* pure_lru = nullptr;
     };
 
     struct SlotUpdate {
@@ -189,6 +200,8 @@ private:
         int32_t hit_ids[16];
         int32_t miss_ids[16];
         float   miss_w[16];
+        int32_t s2_redirects;
+        int32_t tail_skips;
     };
 
     struct ExpPtrs {
@@ -209,17 +222,30 @@ private:
         LayerDesc& ld, const int* miss_ids, int count,
         int bounce_base, uint8_t* stage_vram_base, ExpPtrs* out_ptrs);
 
+    void touch_pure_lru_hits(LayerDesc& ld, const int* hit_ids, int hit_k);
+
     NemoChonkConfig cfg_{};
     std::vector<LayerDesc> layers_;
     MoeCacheStats stats_{};
     uint64_t step_clock_ = 0;
     uint64_t desc_batch_idx_ = 0;
     float tail_skip_thresh_ = 0.0f;
+    float s2_redirect_thresh_ = 0.0f;
+    bool use_pure_lru_ = false;
     int max_m_route_ = 4096;
     int max_batch_pairs_ = 2048;
 
-    // GPU-side slot lookup table [num_layers, E]
+    // GPU-side slot lookup table [num_layers, E] and optional super-expert mask [num_layers, 16]
     int32_t* d_expert_to_slot_ = nullptr;
+    uint32_t* d_super_expert_mask_ = nullptr;
+    int* h_lru_keys_ = nullptr;
+    int* h_lru_slots_ = nullptr;
+    int* d_lru_keys_ = nullptr;
+    int* d_lru_cnt_ = nullptr;
+    int* d_lru_slots_ = nullptr;
+    bool* d_lru_misses_ = nullptr;
+    int* d_lru_evicted_ = nullptr;
+    int lru_scratch_cap_ = 0;
     SlotUpdate* h_slot_upd_    = nullptr;
     SlotUpdate* d_slot_upd_    = nullptr;
     int32_t* h_slot_sync_      = nullptr;

@@ -4,8 +4,11 @@
 #include "arena_allocator.cuh"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
-#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -63,18 +66,20 @@ __device__ __forceinline__ int32_t unpack_e2m1x2_hi4(uint32_t p) {
     return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
 }
 
+__device__ __forceinline__ int mxfp4_octo_dp4a(uint32_t w_word, int32_t q_lo, int32_t q_hi, int acc) {
+    acc = __dp4a(unpack_e2m1x2_lo4(w_word), q_lo, acc);
+    acc = __dp4a(unpack_e2m1x2_hi4(w_word), q_hi, acc);
+    return acc;
+}
+
 __device__ __forceinline__ int mxfp4_group32_dp4a(const uint4& w_packed, const int8_t* x_q32) {
     const int4 ax0 = *reinterpret_cast<const int4*>(x_q32);
     const int4 ax1 = *reinterpret_cast<const int4*>(x_q32 + 16);
     int isum = 0;
-    isum = __dp4a(unpack_e2m1x2_lo4(w_packed.x), ax0.x, isum);
-    isum = __dp4a(unpack_e2m1x2_hi4(w_packed.x), ax0.y, isum);
-    isum = __dp4a(unpack_e2m1x2_lo4(w_packed.y), ax0.z, isum);
-    isum = __dp4a(unpack_e2m1x2_hi4(w_packed.y), ax0.w, isum);
-    isum = __dp4a(unpack_e2m1x2_lo4(w_packed.z), ax1.x, isum);
-    isum = __dp4a(unpack_e2m1x2_hi4(w_packed.z), ax1.y, isum);
-    isum = __dp4a(unpack_e2m1x2_lo4(w_packed.w), ax1.z, isum);
-    isum = __dp4a(unpack_e2m1x2_hi4(w_packed.w), ax1.w, isum);
+    isum = mxfp4_octo_dp4a(w_packed.x, ax0.x, ax0.y, isum);
+    isum = mxfp4_octo_dp4a(w_packed.y, ax0.z, ax0.w, isum);
+    isum = mxfp4_octo_dp4a(w_packed.z, ax1.x, ax1.y, isum);
+    isum = mxfp4_octo_dp4a(w_packed.w, ax1.z, ax1.w, isum);
     return isum;
 }
 
@@ -840,6 +845,48 @@ void mxfp4_quant_act_int8_active_kernel(
     x_q[row_off] = static_cast<int8_t>(qi);
 }
 
+template <bool NT>
+__device__ __forceinline__ void mxfp4_group32_w4a8_accum_skip(
+    const uint4* w_q_group,
+    const uint8_t* w_s_group,
+    const int8_t* iq_g,
+    float act_scale,
+    float act_zero_thresh,
+    float& acc)
+{
+    if (act_scale <= act_zero_thresh) {
+        return;
+    }
+    const int4 ax0 = *reinterpret_cast<const int4*>(iq_g);
+    const int4 ax1 = *reinterpret_cast<const int4*>(iq_g + 16);
+    const uint32_t nz0 = static_cast<uint32_t>(ax0.x | ax0.y);
+    const uint32_t nz1 = static_cast<uint32_t>(ax0.z | ax0.w);
+    const uint32_t nz2 = static_cast<uint32_t>(ax1.x | ax1.y);
+    const uint32_t nz3 = static_cast<uint32_t>(ax1.z | ax1.w);
+    if ((nz0 | nz1 | nz2 | nz3) == 0u) {
+        return;
+    }
+
+    const uint8_t s_byte = ld_weight<NT>(w_s_group);
+    const float w_scale = nemochonk_ue8m0_to_f32(s_byte) * 0.5f;
+
+    int isum = 0;
+    if (nz0 && nz1 && nz2 && nz3) {
+        const uint4 w_packed = ld_weight<NT>(w_q_group);
+        isum = mxfp4_octo_dp4a(w_packed.x, ax0.x, ax0.y, isum);
+        isum = mxfp4_octo_dp4a(w_packed.y, ax0.z, ax0.w, isum);
+        isum = mxfp4_octo_dp4a(w_packed.z, ax1.x, ax1.y, isum);
+        isum = mxfp4_octo_dp4a(w_packed.w, ax1.z, ax1.w, isum);
+    } else {
+        const uint32_t* w_words = reinterpret_cast<const uint32_t*>(w_q_group);
+        if (nz0) isum = mxfp4_octo_dp4a(ld_weight<NT>(w_words + 0), ax0.x, ax0.y, isum);
+        if (nz1) isum = mxfp4_octo_dp4a(ld_weight<NT>(w_words + 1), ax0.z, ax0.w, isum);
+        if (nz2) isum = mxfp4_octo_dp4a(ld_weight<NT>(w_words + 2), ax1.x, ax1.y, isum);
+        if (nz3) isum = mxfp4_octo_dp4a(ld_weight<NT>(w_words + 3), ax1.z, ax1.w, isum);
+    }
+    acc = fmaf(static_cast<float>(isum), w_scale * act_scale, acc);
+}
+
 template <bool NT, int M_BATCH>
 __global__ __launch_bounds__(128)
 void mxfp4_w4a8_gemv_kernel(
@@ -867,14 +914,14 @@ void mxfp4_w4a8_gemv_kernel(
     for (int m = 0; m < M_BATCH; ++m) acc[m] = 0.0f;
 
     for (int g = lane; g < ng; g += 32) {
-        const uint4 w_packed = ld_weight<NT>(w_q_row + g);
-        const uint8_t s_byte = ld_weight<NT>(w_s_row + g);
-        const float w_scale = nemochonk_ue8m0_to_f32(s_byte) * 0.5f;
-
         if constexpr (M_BATCH == 1) {
-            const int isum = mxfp4_group32_dp4a(w_packed, x_q + (g << 5));
-            acc[0] = fmaf(static_cast<float>(isum), w_scale * x_s[g], acc[0]);
+            mxfp4_group32_w4a8_accum_skip<NT>(
+                w_q_row + g, w_s_row + g, x_q + (g << 5), x_s[g], 0.0f, acc[0]);
         } else {
+            const uint4 w_packed = ld_weight<NT>(w_q_row + g);
+            const uint8_t s_byte = ld_weight<NT>(w_s_row + g);
+            const float w_scale = nemochonk_ue8m0_to_f32(s_byte) * 0.5f;
+
             const int32_t w4_0 = unpack_e2m1x2_lo4(w_packed.x);
             const int32_t w4_1 = unpack_e2m1x2_hi4(w_packed.x);
             const int32_t w4_2 = unpack_e2m1x2_lo4(w_packed.y);
@@ -886,9 +933,14 @@ void mxfp4_w4a8_gemv_kernel(
 
 #pragma unroll
             for (int m = 0; m < M_BATCH; ++m) {
+                const float xs = x_s[size_t(m) * size_t(ng) + size_t(g)];
+                if (xs <= 0.0f) continue;
                 const int8_t* xqm = x_q + size_t(m) * size_t(K) + size_t(g << 5);
                 const int4 ax0 = *reinterpret_cast<const int4*>(xqm);
                 const int4 ax1 = *reinterpret_cast<const int4*>(xqm + 16);
+                if ((ax0.x | ax0.y | ax0.z | ax0.w | ax1.x | ax1.y | ax1.z | ax1.w) == 0) {
+                    continue;
+                }
                 int isum = 0;
                 isum = __dp4a(w4_0, ax0.x, isum);
                 isum = __dp4a(w4_1, ax0.y, isum);
@@ -898,7 +950,6 @@ void mxfp4_w4a8_gemv_kernel(
                 isum = __dp4a(w4_5, ax1.y, isum);
                 isum = __dp4a(w4_6, ax1.z, isum);
                 isum = __dp4a(w4_7, ax1.w, isum);
-                const float xs = x_s[size_t(m) * size_t(ng) + size_t(g)];
                 acc[m] = fmaf(static_cast<float>(isum), w_scale * xs, acc[m]);
             }
         }
@@ -973,7 +1024,8 @@ void mxfp4_moe_w2_accum_m1_kernel(
     int max_k,
     int L,
     int FF,
-    bool add_to_y)
+    bool add_to_y,
+    float act_zero_thresh)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -994,11 +1046,8 @@ void mxfp4_moe_w2_accum_m1_kernel(
 
         float k_acc = 0.0f;
         for (int g = lane; g < ng; g += 32) {
-            const uint4 w_packed = ld_weight<NT>(w2_q_row + g);
-            const uint8_t s_byte = ld_weight<NT>(w2_s_row + g);
-            const int isum = mxfp4_group32_dp4a(w_packed, iq_k + (g << 5));
-            const float w_scale = nemochonk_ue8m0_to_f32(s_byte) * 0.5f;
-            k_acc = fmaf(static_cast<float>(isum), w_scale * is_k[g], k_acc);
+            mxfp4_group32_w4a8_accum_skip<NT>(
+                w2_q_row + g, w2_s_row + g, iq_k + (g << 5), is_k[g], act_zero_thresh, k_acc);
         }
         k_acc = warp_sum(k_acc);
         total_acc = fmaf(expert_w, k_acc, total_acc);
@@ -1120,7 +1169,8 @@ void mxfp4_moe_grouped_w2_accum_kernel(
     float* __restrict__ y_out_f32,
     int L,
     int FF,
-    int max_tok_for_direct)
+    int max_tok_for_direct,
+    float act_zero_thresh)
 {
     const int e = blockIdx.y;
     if (e >= num_experts) return;
@@ -1158,41 +1208,130 @@ void mxfp4_moe_grouped_w2_accum_kernel(
         }
 
         for (int g = lane; g < ng; g += 32) {
-            const uint4 w_packed = w2_q_row[g];
-            const float w_scale = nemochonk_ue8m0_to_f32(w2_s_row[g]) * 0.5f;
-
             if constexpr (USE_W4A8) {
-                const int32_t w4_0 = unpack_e2m1x2_lo4(w_packed.x);
-                const int32_t w4_1 = unpack_e2m1x2_hi4(w_packed.x);
-                const int32_t w4_2 = unpack_e2m1x2_lo4(w_packed.y);
-                const int32_t w4_3 = unpack_e2m1x2_hi4(w_packed.y);
-                const int32_t w4_4 = unpack_e2m1x2_lo4(w_packed.z);
-                const int32_t w4_5 = unpack_e2m1x2_hi4(w_packed.z);
-                const int32_t w4_6 = unpack_e2m1x2_lo4(w_packed.w);
-                const int32_t w4_7 = unpack_e2m1x2_hi4(w_packed.w);
-
+                uint32_t tok_mask_s[4] = {0u, 0u, 0u, 0u};
+                uint32_t active_tok_mask = 0u;
                 for (int t = 0; t < cnt; ++t) {
                     const size_t slot = size_t(desc.tok_start + t0 + t);
+                    const float is_t = inter_s[slot * size_t(ng) + size_t(g)];
+                    if (is_t <= act_zero_thresh) {
+                        continue;
+                    }
                     const int8_t* iqm = inter_q + slot * size_t(FF) + size_t(g << 5);
                     const int4 ax0 = *reinterpret_cast<const int4*>(iqm);
                     const int4 ax1 = *reinterpret_cast<const int4*>(iqm + 16);
+                    const uint32_t tbit = 1u << t;
+                    if (ax0.x | ax0.y) tok_mask_s[0] |= tbit;
+                    if (ax0.z | ax0.w) tok_mask_s[1] |= tbit;
+                    if (ax1.x | ax1.y) tok_mask_s[2] |= tbit;
+                    if (ax1.z | ax1.w) tok_mask_s[3] |= tbit;
+                    if ((ax0.x | ax0.y | ax0.z | ax0.w | ax1.x | ax1.y | ax1.z | ax1.w) != 0) {
+                        active_tok_mask |= tbit;
+                    }
+                }
+                if (active_tok_mask == 0u) {
+                    continue;
+                }
+
+                const float w_scale = nemochonk_ue8m0_to_f32(w2_s_row[g]) * 0.5f;
+                int32_t w4_0 = 0, w4_1 = 0, w4_2 = 0, w4_3 = 0, w4_4 = 0, w4_5 = 0, w4_6 = 0, w4_7 = 0;
+                if (tok_mask_s[0] && tok_mask_s[1] && tok_mask_s[2] && tok_mask_s[3]) {
+                    const uint4 w_packed = w2_q_row[g];
+                    w4_0 = unpack_e2m1x2_lo4(w_packed.x); w4_1 = unpack_e2m1x2_hi4(w_packed.x);
+                    w4_2 = unpack_e2m1x2_lo4(w_packed.y); w4_3 = unpack_e2m1x2_hi4(w_packed.y);
+                    w4_4 = unpack_e2m1x2_lo4(w_packed.z); w4_5 = unpack_e2m1x2_hi4(w_packed.z);
+                    w4_6 = unpack_e2m1x2_lo4(w_packed.w); w4_7 = unpack_e2m1x2_hi4(w_packed.w);
+                } else {
+                    const uint32_t* w_words = reinterpret_cast<const uint32_t*>(w2_q_row + g);
+                    if (tok_mask_s[0]) { const uint32_t w0 = w_words[0]; w4_0 = unpack_e2m1x2_lo4(w0); w4_1 = unpack_e2m1x2_hi4(w0); }
+                    if (tok_mask_s[1]) { const uint32_t w1 = w_words[1]; w4_2 = unpack_e2m1x2_lo4(w1); w4_3 = unpack_e2m1x2_hi4(w1); }
+                    if (tok_mask_s[2]) { const uint32_t w2 = w_words[2]; w4_4 = unpack_e2m1x2_lo4(w2); w4_5 = unpack_e2m1x2_hi4(w2); }
+                    if (tok_mask_s[3]) { const uint32_t w3 = w_words[3]; w4_6 = unpack_e2m1x2_lo4(w3); w4_7 = unpack_e2m1x2_hi4(w3); }
+                }
+
+                for (int t = 0; t < cnt; ++t) {
+                    const uint32_t tbit = 1u << t;
+                    if ((active_tok_mask & tbit) == 0u) {
+                        continue;
+                    }
+                    const size_t slot = size_t(desc.tok_start + t0 + t);
+                    const int8_t* iqm = inter_q + slot * size_t(FF) + size_t(g << 5);
                     int isum = 0;
-                    isum = __dp4a(w4_0, ax0.x, isum);
-                    isum = __dp4a(w4_1, ax0.y, isum);
-                    isum = __dp4a(w4_2, ax0.z, isum);
-                    isum = __dp4a(w4_3, ax0.w, isum);
-                    isum = __dp4a(w4_4, ax1.x, isum);
-                    isum = __dp4a(w4_5, ax1.y, isum);
-                    isum = __dp4a(w4_6, ax1.z, isum);
-                    isum = __dp4a(w4_7, ax1.w, isum);
+                    if (tok_mask_s[0] & tbit) {
+                        const int2 q01 = *reinterpret_cast<const int2*>(iqm + 0);
+                        isum = __dp4a(w4_0, q01.x, isum);
+                        isum = __dp4a(w4_1, q01.y, isum);
+                    }
+                    if (tok_mask_s[1] & tbit) {
+                        const int2 q23 = *reinterpret_cast<const int2*>(iqm + 8);
+                        isum = __dp4a(w4_2, q23.x, isum);
+                        isum = __dp4a(w4_3, q23.y, isum);
+                    }
+                    if (tok_mask_s[2] & tbit) {
+                        const int2 q45 = *reinterpret_cast<const int2*>(iqm + 16);
+                        isum = __dp4a(w4_4, q45.x, isum);
+                        isum = __dp4a(w4_5, q45.y, isum);
+                    }
+                    if (tok_mask_s[3] & tbit) {
+                        const int2 q67 = *reinterpret_cast<const int2*>(iqm + 24);
+                        isum = __dp4a(w4_6, q67.x, isum);
+                        isum = __dp4a(w4_7, q67.y, isum);
+                    }
                     const float is = inter_s[slot * size_t(ng) + size_t(g)];
                     acc[t] = fmaf(static_cast<float>(isum), w_scale * is, acc[t]);
                 }
             } else {
+                uint32_t tok_mask_s[4] = {0u, 0u, 0u, 0u};
+                uint32_t active_tok_mask = 0u;
                 for (int t = 0; t < cnt; ++t) {
                     const size_t slot = size_t(desc.tok_start + t0 + t);
-                    const float* im = inter_f32 + slot * size_t(FF) + size_t(g << 5);
-                    acc[t] = fmaf(mxfp4_group32_f32(w_packed, im), w_scale, acc[t]);
+                    const float4* x4 = reinterpret_cast<const float4*>(
+                        inter_f32 + slot * size_t(FF) + size_t(g << 5));
+                    const uint32_t tbit = 1u << t;
+                    auto slice_nz = [&](int s) -> bool {
+                        const float4 a = x4[2 * s + 0];
+                        const float4 b = x4[2 * s + 1];
+                        return (fabsf(a.x) > act_zero_thresh || fabsf(a.y) > act_zero_thresh ||
+                                fabsf(a.z) > act_zero_thresh || fabsf(a.w) > act_zero_thresh ||
+                                fabsf(b.x) > act_zero_thresh || fabsf(b.y) > act_zero_thresh ||
+                                fabsf(b.z) > act_zero_thresh || fabsf(b.w) > act_zero_thresh);
+                    };
+                    if (slice_nz(0)) { tok_mask_s[0] |= tbit; active_tok_mask |= tbit; }
+                    if (slice_nz(1)) { tok_mask_s[1] |= tbit; active_tok_mask |= tbit; }
+                    if (slice_nz(2)) { tok_mask_s[2] |= tbit; active_tok_mask |= tbit; }
+                    if (slice_nz(3)) { tok_mask_s[3] |= tbit; active_tok_mask |= tbit; }
+                }
+                if (active_tok_mask == 0u) {
+                    continue;
+                }
+
+                const float w_scale = nemochonk_ue8m0_to_f32(w2_s_row[g]) * 0.5f;
+                uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                if (tok_mask_s[0] && tok_mask_s[1] && tok_mask_s[2] && tok_mask_s[3]) {
+                    const uint4 w_packed = w2_q_row[g];
+                    w0 = w_packed.x; w1 = w_packed.y; w2 = w_packed.z; w3 = w_packed.w;
+                } else {
+                    const uint32_t* w_words = reinterpret_cast<const uint32_t*>(w2_q_row + g);
+                    if (tok_mask_s[0]) w0 = w_words[0];
+                    if (tok_mask_s[1]) w1 = w_words[1];
+                    if (tok_mask_s[2]) w2 = w_words[2];
+                    if (tok_mask_s[3]) w3 = w_words[3];
+                }
+
+                for (int t = 0; t < cnt; ++t) {
+                    const uint32_t tbit = 1u << t;
+                    if ((active_tok_mask & tbit) == 0u) {
+                        continue;
+                    }
+                    const size_t slot = size_t(desc.tok_start + t0 + t);
+                    const float4* x4 = reinterpret_cast<const float4*>(
+                        inter_f32 + slot * size_t(FF) + size_t(g << 5));
+                    float gsum = 0.0f;
+                    if (tok_mask_s[0] & tbit) gsum += mxfp4_word_dot_f32(w0, x4[0], x4[1]);
+                    if (tok_mask_s[1] & tbit) gsum += mxfp4_word_dot_f32(w1, x4[2], x4[3]);
+                    if (tok_mask_s[2] & tbit) gsum += mxfp4_word_dot_f32(w2, x4[4], x4[5]);
+                    if (tok_mask_s[3] & tbit) gsum += mxfp4_word_dot_f32(w3, x4[6], x4[7]);
+                    acc[t] = fmaf(gsum, w_scale, acc[t]);
                 }
             }
         }
@@ -1870,6 +2009,22 @@ void launch_mxfp4_moe_w1_clamped_relu2_m1(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+float nemochonk_w2_act_thresh_env() {
+    static const float thresh = []() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_W2_ACT_THRESH");
+        if (!s || !*s) {
+            return 0.0f;
+        }
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || !std::isfinite(v) || v < 0.0f) {
+            return 0.0f;
+        }
+        return v;
+    }();
+    return thresh;
+}
+
 void launch_mxfp4_moe_w2_accum_m1(
     const Mxfp4MoeM1Desc* d_desc,
     const int32_t* d_num_active,
@@ -1880,20 +2035,22 @@ void launch_mxfp4_moe_w2_accum_m1(
     int L,
     int FF,
     cudaStream_t stream,
-    bool add_to_y)
+    bool add_to_y,
+    float act_zero_thresh)
 {
     if (max_k <= 0 || L <= 0 || FF <= 0) return;
     if ((FF & 31) != 0) {
         throw std::invalid_argument("launch_mxfp4_moe_w2_accum_m1: FF must be a multiple of 32");
     }
+    const float eff_thresh = (act_zero_thresh > 0.0f) ? act_zero_thresh : nemochonk_w2_act_thresh_env();
     const bool use_nt = nefon_nontemporal_weight_loads(1);
     const int blocks = (L + 3) / 4;
     if (use_nt) {
         mxfp4_moe_w2_accum_m1_kernel<true><<<blocks, 128, 0, stream>>>(
-            d_desc, d_num_active, inter_q, inter_s, y_out_f32, max_k, L, FF, add_to_y);
+            d_desc, d_num_active, inter_q, inter_s, y_out_f32, max_k, L, FF, add_to_y, eff_thresh);
     } else {
         mxfp4_moe_w2_accum_m1_kernel<false><<<blocks, 128, 0, stream>>>(
-            d_desc, d_num_active, inter_q, inter_s, y_out_f32, max_k, L, FF, add_to_y);
+            d_desc, d_num_active, inter_q, inter_s, y_out_f32, max_k, L, FF, add_to_y, eff_thresh);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -1997,13 +2154,15 @@ void launch_mxfp4_moe_grouped_w2_accum(
     const float* inter_s,
     const Mxfp4MoeExpertDesc* h_experts,
     __nv_bfloat16* d_scratch_bf16,
-    cublasHandle_t cublas)
+    cublasHandle_t cublas,
+    float act_zero_thresh)
 {
     if (num_experts <= 0 || L <= 0 || FF <= 0) return;
     if ((FF & 31) != 0) {
         throw std::invalid_argument("launch_mxfp4_moe_grouped_w2_accum: FF must be a multiple of 32");
     }
 
+    const float eff_thresh = (act_zero_thresh > 0.0f) ? act_zero_thresh : nemochonk_w2_act_thresh_env();
     const bool use_cublas = (h_experts != nullptr && cublas != nullptr && d_scratch_bf16 != nullptr);
     const int direct_cap = use_cublas ? 16 : 0;
 
@@ -2022,11 +2181,11 @@ void launch_mxfp4_moe_grouped_w2_accum(
         if (inter_q != nullptr && inter_s != nullptr) {
             mxfp4_moe_grouped_w2_accum_kernel<true><<<grid, 128, 0, stream>>>(
                 d_experts, num_experts, d_sorted_slots, d_sorted_weights,
-                inter_f32, inter_q, inter_s, y_out_f32, L, FF, direct_cap);
+                inter_f32, inter_q, inter_s, y_out_f32, L, FF, direct_cap, eff_thresh);
         } else {
             mxfp4_moe_grouped_w2_accum_kernel<false><<<grid, 128, 0, stream>>>(
                 d_experts, num_experts, d_sorted_slots, d_sorted_weights,
-                inter_f32, nullptr, nullptr, y_out_f32, L, FF, direct_cap);
+                inter_f32, nullptr, nullptr, y_out_f32, L, FF, direct_cap, eff_thresh);
         }
         HF_CUDA_CHECK(cudaPeekAtLastError());
     }
@@ -2073,6 +2232,1149 @@ void launch_mxfp4_moe_grouped_w2_accum(
             HF_CUDA_CHECK(cudaPeekAtLastError());
         }
     }
+}
+
+// ============================================================================
+// OPT-GEMM-04: MXFP4-Screened LM-Head (2-Stage Exact Top-1 Argmax)
+// ============================================================================
+
+namespace {
+
+inline uint8_t quantize_f32_to_e2m1_nib(float v) noexcept {
+    const float a = std::fabs(v);
+    uint8_t mag = 0u;
+    if      (a >= 5.0f)  mag = 7u;
+    else if (a >= 3.5f)  mag = 6u;
+    else if (a >= 2.5f)  mag = 5u;
+    else if (a >= 1.75f) mag = 4u;
+    else if (a >= 1.25f) mag = 3u;
+    else if (a >= 0.75f) mag = 2u;
+    else if (a >= 0.25f) mag = 1u;
+    else                 mag = 0u;
+    const uint8_t sign = (v < 0.0f && mag != 0u) ? 8u : 0u;
+    return static_cast<uint8_t>(sign | mag);
+}
+
+inline uint8_t amax_to_ue8m0_mxfp4_clamped(float amax, float& s_eff_out) noexcept {
+    const float raw_scale = amax * (1.0f / 6.0f);
+    if (!(raw_scale > 0.0f)) {
+        s_eff_out = nemochonk_ue8m0_to_f32(1u);
+        return 1u;
+    }
+    const uint32_t sbits = bitcast_f32_u32(raw_scale);
+    const uint32_t pow2_bits = (sbits + 0x007FFFFFu) & 0x7F800000u;
+    uint32_t e = (pow2_bits >> 23) & 0xFFu;
+    if (e < 1u) e = 1u;
+    if (e > 254u) e = 254u;
+    const uint8_t e8 = static_cast<uint8_t>(e);
+    s_eff_out = nemochonk_ue8m0_to_f32(e8);
+    return e8;
+}
+
+template <bool NT>
+__global__ __launch_bounds__(128)
+void lm_screen_w4a8_score_kernel(
+    const int8_t* __restrict__ x_q,
+    const float* __restrict__ x_s,
+    const uint8_t* __restrict__ W_q,
+    const uint8_t* __restrict__ W_s,
+    float* __restrict__ scores,
+    int V,
+    int H)
+{
+    constexpr int SMEM_MAX_H = 8192;
+    __shared__ int32_t s_xq[SMEM_MAX_H >> 2];
+    __shared__ float   s_xs[SMEM_MAX_H >> 5];
+
+    const int tid = threadIdx.x;
+    const int ng = H >> 5;
+    const bool use_smem = (H <= SMEM_MAX_H);
+    if (use_smem) {
+        const int h4 = H >> 2;
+        const int32_t* xq32 = reinterpret_cast<const int32_t*>(x_q);
+        for (int i = tid; i < h4; i += 128) {
+            s_xq[i] = xq32[i];
+        }
+        for (int i = tid; i < ng; i += 128) {
+            s_xs[i] = x_s[i];
+        }
+        __syncthreads();
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= V) return;
+
+    const uint4* w_q_row = reinterpret_cast<const uint4*>(W_q + size_t(row) * size_t(H >> 1));
+    const uint8_t* w_s_row = W_s + size_t(row) * size_t(ng);
+    const int8_t* xq_ptr = use_smem ? reinterpret_cast<const int8_t*>(s_xq) : x_q;
+    const float* xs_ptr = use_smem ? s_xs : x_s;
+
+    float acc = 0.0f;
+    for (int g = lane; g < ng; g += 32) {
+        const uint4 w_packed = ld_weight<NT>(w_q_row + g);
+        const uint8_t s_byte = ld_weight<NT>(w_s_row + g);
+        const int isum = mxfp4_group32_dp4a(w_packed, xq_ptr + (g << 5));
+        const float w_scale = nemochonk_ue8m0_to_f32(s_byte) * 0.5f;
+        acc = fmaf(static_cast<float>(isum), w_scale * xs_ptr[g], acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        scores[row] = acc;
+    }
+}
+
+__device__ __forceinline__ uint32_t lm_screen_order_key(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__global__ __launch_bounds__(256)
+void lm_screen_topk_kernel(
+    const float* __restrict__ scores,
+    int V,
+    int K,
+    int32_t* __restrict__ out_ids)
+{
+    const int tid = threadIdx.x;
+    if (K >= V) {
+        for (int i = tid; i < V; i += 256) {
+            out_ids[i] = i;
+        }
+        return;
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_warp_cnt[8];
+    __shared__ uint32_t s_cum, s_prefix, s_eq, s_out_cnt;
+
+    uint32_t prefix = 0;
+    uint32_t rank = static_cast<uint32_t>(K);
+    uint32_t eq_count = 0;
+
+    for (int pass = 0; pass < 4; ++pass) {
+        s_hist[tid] = 0;
+        __syncthreads();
+        const int shift = 24 - 8 * pass;
+        const uint32_t high_shift = static_cast<uint32_t>(shift + 8);
+        for (int i = tid; i < V; i += 256) {
+            const uint32_t key = lm_screen_order_key(scores[i]);
+            const bool ok = (pass == 0) || ((key >> high_shift) == prefix);
+            if (ok) {
+                const uint32_t b = (key >> shift) & 0xFFu;
+                atomicAdd(&s_hist[b], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t cum = 0;
+            uint32_t chosen = 0;
+            uint32_t eq = 0;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t c = s_hist[b];
+                if (cum + c >= rank) {
+                    chosen = static_cast<uint32_t>(b);
+                    eq = c;
+                    break;
+                }
+                cum += c;
+            }
+            s_cum = cum;
+            s_eq = eq;
+            s_prefix = (prefix << 8) | chosen;
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        rank -= s_cum;
+        eq_count = s_eq;
+        __syncthreads();
+    }
+
+    if (tid == 0) s_out_cnt = 0;
+    __syncthreads();
+
+    if (eq_count <= rank) {
+        for (int i = tid; i < V; i += 256) {
+            if (lm_screen_order_key(scores[i]) >= prefix) {
+                const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                if (pos < static_cast<uint32_t>(K)) out_ids[pos] = i;
+            }
+        }
+        __syncthreads();
+    } else {
+        for (int i = tid; i < V; i += 256) {
+            if (lm_screen_order_key(scores[i]) > prefix) {
+                const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                if (pos < static_cast<uint32_t>(K)) out_ids[pos] = i;
+            }
+        }
+        __syncthreads();
+        const uint32_t gt_count = s_out_cnt;
+        uint32_t tie_taken = 0;
+        for (int base = 0; base < V; base += 256) {
+            const int i = base + tid;
+            const bool is_tie = (i < V) && (lm_screen_order_key(scores[i]) == prefix);
+            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, is_tie);
+            const uint32_t in_warp = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+            if (lane == 0) s_warp_cnt[warp] = static_cast<uint32_t>(__popc(mask));
+            __syncthreads();
+            uint32_t warp_off = 0;
+            uint32_t tile_total = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < warp) warp_off += s_warp_cnt[w];
+                tile_total += s_warp_cnt[w];
+            }
+            const uint32_t ord = warp_off + in_warp;
+            if (is_tie && (tie_taken + ord) < rank) {
+                const uint32_t pos = gt_count + tie_taken + ord;
+                if (pos < static_cast<uint32_t>(K)) out_ids[pos] = i;
+            }
+            __syncthreads();
+            tie_taken += tile_total;
+            if (tie_taken >= rank) break;
+        }
+    }
+}
+
+template <bool IS_FP8>
+__global__ __launch_bounds__(128)
+void lm_screen_rescore_exact_kernel(
+    const void* __restrict__ w_ptr,
+    const uint8_t* __restrict__ w_ue8m0,
+    const float* __restrict__ x_f32,
+    const int32_t* __restrict__ cand_ids,
+    float* __restrict__ cand_vals,
+    int top_k,
+    int V,
+    int H)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c = blockIdx.x * 4 + warp;
+    if (c >= top_k) return;
+
+    const int32_t tok = cand_ids[c];
+    float acc = -3.402823466e+38f;
+    if (tok >= 0 && tok < V) {
+        acc = 0.0f;
+        if constexpr (IS_FP8) {
+            const uint8_t* W_fp8 = static_cast<const uint8_t*>(w_ptr);
+            const int n16 = H >> 4;
+            const int ng = H >> 5;
+            const uint4* w_row16 = reinterpret_cast<const uint4*>(W_fp8 + size_t(tok) * size_t(H));
+            const uint8_t* s_row = w_ue8m0 + size_t(tok) * size_t(ng);
+            for (int g16 = lane; g16 < n16; g16 += 32) {
+                const uint4 w_vec = w_row16[g16];
+                const float sc = nemochonk_ue8m0_to_f32(s_row[g16 >> 1]);
+                acc = fmaf(mxfp8_16_dot_f32(w_vec, x_f32 + (g16 << 4)), sc, acc);
+            }
+        } else {
+            const uint16_t* W_bf16 = static_cast<const uint16_t*>(w_ptr);
+            const int n8 = H >> 3;
+            const uint4* w_row8 = reinterpret_cast<const uint4*>(W_bf16 + size_t(tok) * size_t(H));
+            for (int g8 = lane; g8 < n8; g8 += 32) {
+                acc += bf16_8_dot_f32(w_row8[g8], x_f32 + (g8 << 3));
+            }
+        }
+        acc = warp_sum(acc);
+    }
+    if (lane == 0) {
+        cand_vals[c] = acc;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void lm_screen_reduce_cand_argmax_kernel(
+    const float* __restrict__ cand_vals,
+    const int32_t* __restrict__ cand_ids,
+    int32_t* __restrict__ d_out_tok_i32,
+    int top_k)
+{
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float bv = -3.402823466e+38f;
+    int32_t bi = 0x7FFFFFFF;
+    for (int i = tid; i < top_k; i += 256) {
+        const float v = cand_vals[i];
+        const int32_t g = cand_ids[i];
+        if (v > bv || (v == bv && g < bi)) {
+            bv = v;
+            bi = g;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sv[0];
+        int32_t fi = si[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sv[w] > fv || (sv[w] == fv && si[w] < fi)) {
+                fv = sv[w];
+                fi = si[w];
+            }
+        }
+        d_out_tok_i32[0] = (fi == 0x7FFFFFFF) ? 0 : fi;
+    }
+}
+
+// ============================================================================
+// NanoSpec Sub-Vocab INT8 MTP-3 LM-Head Kernels (Unrotated)
+// ============================================================================
+
+constexpr float NEMOCHONK_NANOSPEC_NEG_INF = -3.402823466e+38f;
+constexpr int   NEMOCHONK_NANOSPEC_MAX_SMEM_K = 4096;
+
+__device__ __forceinline__ int nemochonk_clamp_i8(int q) {
+    return (q < -127) ? -127 : ((q > 127) ? 127 : q);
+}
+
+__device__ __forceinline__ uint32_t nemochonk_pack4_i8(int q0, int q1, int q2, int q3) {
+    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)));
+    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1)));
+    const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2)));
+    const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3)));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__global__ __launch_bounds__(256)
+void nemochonk_nanospec_quant_x_kernel(
+    const float* __restrict__ x_f32,
+    int8_t* __restrict__ d_x_i8,
+    float* __restrict__ d_x_scale,
+    int H)
+{
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int H4 = H >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x_f32);
+
+    float amax = 0.0f;
+    for (int i4 = tid; i4 < H4; i4 += 256) {
+        const float4 v = __ldg(x4 + i4);
+        const float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = fmaxf(amax, m);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
+    }
+    __shared__ float s_red[8];
+    if (lane == 0) s_red[warp] = amax;
+    __syncthreads();
+    if (tid == 0) {
+        float gmax = s_red[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            gmax = fmaxf(gmax, s_red[w]);
+        }
+        s_red[0] = gmax;
+    }
+    __syncthreads();
+
+    const float gmax = s_red[0];
+    const float x_scale = (gmax > 1e-12f) ? (gmax / 127.0f) : 0.0f;
+    const float x_inv = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
+    if (tid == 0) {
+        *d_x_scale = x_scale;
+    }
+
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(d_x_i8);
+    for (int i4 = tid; i4 < H4; i4 += 256) {
+        const float4 v = __ldg(x4 + i4);
+        const int q0 = nemochonk_clamp_i8(__float2int_rn(v.x * x_inv));
+        const int q1 = nemochonk_clamp_i8(__float2int_rn(v.y * x_inv));
+        const int q2 = nemochonk_clamp_i8(__float2int_rn(v.z * x_inv));
+        const int q3 = nemochonk_clamp_i8(__float2int_rn(v.w * x_inv));
+        dst_u32[i4] = nemochonk_pack4_i8(q0, q1, q2, q3);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void nemochonk_nanospec_gemv_tile_argmax_kernel(
+    const int8_t* __restrict__ d_x_i8,
+    const float* __restrict__ d_x_scale,
+    const int8_t* __restrict__ d_w_i8,
+    const float* __restrict__ d_scales,
+    const int32_t* __restrict__ d_active_to_global,
+    float* __restrict__ d_blk_vals,
+    int32_t* __restrict__ d_blk_gids,
+    int active_count,
+    int H)
+{
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int num_vec16 = H >> 4;
+    const bool x_in_smem = (num_vec16 <= (NEMOCHONK_NANOSPEC_MAX_SMEM_K >> 4));
+
+    __shared__ int4    s_x_i4[NEMOCHONK_NANOSPEC_MAX_SMEM_K >> 4];
+    __shared__ float   s_tile_val[8];
+    __shared__ int32_t s_tile_gid[8];
+
+    const int4* d_x_i4 = reinterpret_cast<const int4*>(d_x_i8);
+    if (x_in_smem) {
+        if (tid < num_vec16) {
+            s_x_i4[tid] = __ldg(d_x_i4 + tid);
+        }
+        __syncthreads();
+    }
+
+    const float x_scale = __ldg(d_x_scale);
+    float best_val = NEMOCHONK_NANOSPEC_NEG_INF;
+    int32_t best_gid = 0x7FFFFFFF;
+
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = blockIdx.x * 16 + r * 8 + warp;
+        if (row < active_count) {
+            const int4* w_row_i4 = reinterpret_cast<const int4*>(
+                d_w_i8 + static_cast<size_t>(row) * static_cast<size_t>(H));
+            int acc = 0;
+            if (x_in_smem) {
+                for (int v = lane; v < num_vec16; v += 32) {
+                    const int4 wv = __ldg(w_row_i4 + v);
+                    const int4 xv = s_x_i4[v];
+                    acc = __dp4a(wv.x, xv.x, acc);
+                    acc = __dp4a(wv.y, xv.y, acc);
+                    acc = __dp4a(wv.z, xv.z, acc);
+                    acc = __dp4a(wv.w, xv.w, acc);
+                }
+            } else {
+                for (int v = lane; v < num_vec16; v += 32) {
+                    const int4 wv = __ldg(w_row_i4 + v);
+                    const int4 xv = __ldg(d_x_i4 + v);
+                    acc = __dp4a(wv.x, xv.x, acc);
+                    acc = __dp4a(wv.y, xv.y, acc);
+                    acc = __dp4a(wv.z, xv.z, acc);
+                    acc = __dp4a(wv.w, xv.w, acc);
+                }
+            }
+
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+
+            if (lane == 0) {
+                const float logit = static_cast<float>(acc) * __ldg(d_scales + row) * x_scale;
+                const int32_t gid = __ldg(d_active_to_global + row);
+                if (logit > best_val || (logit == best_val && gid < best_gid)) {
+                    best_val = logit;
+                    best_gid = gid;
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        s_tile_val[warp] = best_val;
+        s_tile_gid[warp] = best_gid;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float gv = s_tile_val[0];
+        int32_t gi = s_tile_gid[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float v = s_tile_val[w];
+            const int32_t g = s_tile_gid[w];
+            if (v > gv || (v == gv && g < gi)) {
+                gv = v;
+                gi = g;
+            }
+        }
+        d_blk_vals[blockIdx.x] = gv;
+        d_blk_gids[blockIdx.x] = gi;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void nemochonk_nanospec_argmax_stage2_kernel(
+    const float* __restrict__ d_blk_vals,
+    const int32_t* __restrict__ d_blk_gids,
+    int32_t* __restrict__ d_out_tok_i32,
+    int num_blocks)
+{
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float bv = NEMOCHONK_NANOSPEC_NEG_INF;
+    int32_t bi = 0x7FFFFFFF;
+    for (int i = tid; i < num_blocks; i += 256) {
+        const float v = __ldg(d_blk_vals + i);
+        const int32_t g = __ldg(d_blk_gids + i);
+        if (v > bv || (v == bv && g < bi)) {
+            bv = v;
+            bi = g;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float s_val[8];
+    __shared__ int32_t s_gid[8];
+    if (lane == 0) {
+        s_val[warp] = bv;
+        s_gid[warp] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float gv = s_val[0];
+        int32_t gi = s_gid[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float v = s_val[w];
+            const int32_t g = s_gid[w];
+            if (v > gv || (v == gv && g < gi)) {
+                gv = v;
+                gi = g;
+            }
+        }
+        d_out_tok_i32[0] = (gi == 0x7FFFFFFF) ? 0 : gi;
+    }
+}
+
+int nemochonk_mtp_nanospec_default_core(int cap) {
+    const int half_cap = std::max(1, cap / 2);
+    return std::min(half_cap, std::max(1, std::min(NemoChonkMtpNanoSpec::DEFAULT_CORE_SIZE, half_cap)));
+}
+
+int nemochonk_mtp_nanospec_env_core(int cap) {
+    static const int raw_override = []() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_MTP_NANOSPEC_CORE");
+        if (!s || !*s) s = std::getenv("NEFON_MTP_NANOSPEC_CORE");
+        return (s != nullptr && *s != '\0') ? std::atoi(s) : -1;
+    }();
+    const int half_cap = std::max(1, cap / 2);
+    const int min_core = std::min(256, half_cap);
+    if (raw_override > 0) {
+        return std::clamp(raw_override, min_core, half_cap);
+    }
+    return nemochonk_mtp_nanospec_default_core(cap);
+}
+
+} // namespace
+
+void NemoChonkLmHeadScreen::release() {
+    if (d_w_q != nullptr) {
+        (void)cudaFree(d_w_q);
+        d_w_q = nullptr;
+    }
+    if (d_w_s != nullptr) {
+        (void)cudaFree(d_w_s);
+        d_w_s = nullptr;
+    }
+    V = 0;
+    H = 0;
+}
+
+bool nemochonk_lm_screen_env_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_LM_SCREEN");
+        return (s != nullptr && *s != '\0' && std::atoi(s) != 0);
+    }();
+    return enabled;
+}
+
+bool build_nemochonk_lm_head_screen(
+    const uint16_t* w_bf16_host,
+    int V,
+    int H,
+    NemoChonkLmHeadScreen& out,
+    cudaStream_t stream)
+{
+    out.release();
+    if (w_bf16_host == nullptr || V <= 0 || H <= 0 || (H & 31) != 0) {
+        return false;
+    }
+
+    const size_t q_stride = static_cast<size_t>(H >> 1);
+    const size_t s_stride = static_cast<size_t>(H >> 5);
+    const size_t total_q_bytes = static_cast<size_t>(V) * q_stride;
+    const size_t total_s_bytes = static_cast<size_t>(V) * s_stride;
+
+    uint8_t* d_q = nullptr;
+    uint8_t* d_s = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&d_q), total_q_bytes) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void**>(&d_s), total_s_bytes) != cudaSuccess) {
+        if (d_q != nullptr) (void)cudaFree(d_q);
+        if (d_s != nullptr) (void)cudaFree(d_s);
+        (void)cudaGetLastError();
+        std::fprintf(stderr,
+                     "[NemoChonkLmScreen] cudaMalloc %.2f MiB failed; screen disabled\n",
+                     static_cast<double>(total_q_bytes + total_s_bytes) / (1024.0 * 1024.0));
+        return false;
+    }
+
+    const int chunk_rows = std::min(4096, V);
+    std::vector<uint8_t> h_q_chunk(static_cast<size_t>(chunk_rows) * q_stride);
+    std::vector<uint8_t> h_s_chunk(static_cast<size_t>(chunk_rows) * s_stride);
+    const int ng = H >> 5;
+
+    for (int r0 = 0; r0 < V; r0 += chunk_rows) {
+        const int cur = std::min(chunk_rows, V - r0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (cur >= 64)
+#endif
+        for (int r = 0; r < cur; ++r) {
+            const uint16_t* w_row = w_bf16_host + static_cast<size_t>(r0 + r) * static_cast<size_t>(H);
+            uint8_t* q_out = h_q_chunk.data() + static_cast<size_t>(r) * q_stride;
+            uint8_t* s_out = h_s_chunk.data() + static_cast<size_t>(r) * s_stride;
+
+            for (int g = 0; g < ng; ++g) {
+                const int base = g << 5;
+                float vals[32];
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const float w = nemochonk_bf16_bits_to_f32(w_row[base + i]);
+                    vals[i] = w;
+                    const float aw = std::fabs(w);
+                    if (aw > amax) amax = aw;
+                }
+                float s_eff = 1.0f;
+                s_out[g] = amax_to_ue8m0_mxfp4_clamped(amax, s_eff);
+                const float inv_s = 1.0f / s_eff;
+                uint8_t* qg = q_out + static_cast<size_t>(g) * 16;
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t lo = quantize_f32_to_e2m1_nib(vals[2 * i + 0] * inv_s);
+                    const uint8_t hi = quantize_f32_to_e2m1_nib(vals[2 * i + 1] * inv_s);
+                    qg[i] = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+                }
+            }
+        }
+
+        if (cudaMemcpyAsync(
+                d_q + static_cast<size_t>(r0) * q_stride,
+                h_q_chunk.data(),
+                static_cast<size_t>(cur) * q_stride,
+                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(
+                d_s + static_cast<size_t>(r0) * s_stride,
+                h_s_chunk.data(),
+                static_cast<size_t>(cur) * s_stride,
+                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void)cudaFree(d_q);
+            (void)cudaFree(d_s);
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+
+    out.d_w_q = d_q;
+    out.d_w_s = d_s;
+    out.V = V;
+    out.H = H;
+    return true;
+}
+
+size_t nemochonk_lm_head_screen_scratch_bytes(int V, int H) {
+    const size_t v_floats = static_cast<size_t>((std::max(1, V) + 3) & ~3);
+    const size_t h_eff = static_cast<size_t>((H > 0) ? ((H + 31) & ~31) : 16384);
+    const size_t xs_floats = ((h_eff >> 5) + 3ULL) & ~3ULL;
+    const size_t xq_floats = ((h_eff >> 2) + 3ULL) & ~3ULL;
+    const size_t cand_floats = 256ULL * 2ULL; // cand_ids[256] + cand_vals[256]
+    return (v_floats + cand_floats + xs_floats + xq_floats) * sizeof(float);
+}
+
+void launch_nemochonk_lm_head_screen_argmax(
+    const NemoChonkLmHeadScreen& screen,
+    const MatrixWeight& exact_lm_head,
+    const float* x_f32,
+    float* d_scratch_f32,
+    int32_t* d_out_tok_i32,
+    cudaStream_t stream,
+    int top_k_candidates)
+{
+    if (!screen.valid() || exact_lm_head.ptr == nullptr ||
+        x_f32 == nullptr || d_scratch_f32 == nullptr || d_out_tok_i32 == nullptr) {
+        throw std::runtime_error("launch_nemochonk_lm_head_screen_argmax: invalid argument or screen");
+    }
+    if (exact_lm_head.rows != screen.V || exact_lm_head.cols != screen.H) {
+        throw std::runtime_error("launch_nemochonk_lm_head_screen_argmax: exact_lm_head geometry mismatch");
+    }
+    if (exact_lm_head.is_fp8 && exact_lm_head.ue8m0_scales == nullptr) {
+        throw std::runtime_error("launch_nemochonk_lm_head_screen_argmax: missing FP8 ue8m0_scales");
+    }
+
+    const int V = screen.V;
+    const int H = screen.H;
+    const int top_k = std::clamp(top_k_candidates, 1, std::min(256, V));
+
+    const size_t v_floats = static_cast<size_t>((V + 3) & ~3);
+    const size_t xs_floats = (static_cast<size_t>(H >> 5) + 3ULL) & ~3ULL;
+
+    float* d_scores = d_scratch_f32;
+    int32_t* d_cand_ids = reinterpret_cast<int32_t*>(d_scores + v_floats);
+    float* d_cand_vals = reinterpret_cast<float*>(d_cand_ids + 256);
+    float* d_x_s = d_cand_vals + 256;
+    int8_t* d_x_q = reinterpret_cast<int8_t*>(d_x_s + xs_floats);
+
+    // Phase 1a: Per-32 symmetric INT8 quantize x_f32.
+    launch_mxfp4_quant_act_int8(x_f32, d_x_q, d_x_s, 1, H, stream);
+
+    // Phase 1b: W4A8 MXFP4 score over all V rows.
+    const bool use_nt = nefon_nontemporal_weight_loads(1);
+    const int score_blocks = (V + 3) / 4;
+    if (use_nt) {
+        lm_screen_w4a8_score_kernel<true><<<score_blocks, 128, 0, stream>>>(
+            d_x_q, d_x_s, screen.d_w_q, screen.d_w_s, d_scores, V, H);
+    } else {
+        lm_screen_w4a8_score_kernel<false><<<score_blocks, 128, 0, stream>>>(
+            d_x_q, d_x_s, screen.d_w_q, screen.d_w_s, d_scores, V, H);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    // Phase 1c: Radix top-K candidate selection (<= 256).
+    lm_screen_topk_kernel<<<1, 256, 0, stream>>>(d_scores, V, top_k, d_cand_ids);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    // Phase 2a: Exact BF16 or MXFP8 rescore of ONLY the K candidates.
+    const int rescore_blocks = (top_k + 3) / 4;
+    if (exact_lm_head.is_fp8) {
+        lm_screen_rescore_exact_kernel<true><<<rescore_blocks, 128, 0, stream>>>(
+            exact_lm_head.ptr, exact_lm_head.ue8m0_scales, x_f32, d_cand_ids, d_cand_vals, top_k, V, H);
+    } else {
+        lm_screen_rescore_exact_kernel<false><<<rescore_blocks, 128, 0, stream>>>(
+            exact_lm_head.ptr, nullptr, x_f32, d_cand_ids, d_cand_vals, top_k, V, H);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    // Phase 2b: Final candidate argmax -> d_out_tok_i32[0].
+    lm_screen_reduce_cand_argmax_kernel<<<1, 256, 0, stream>>>(
+        d_cand_vals, d_cand_ids, d_out_tok_i32, top_k);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// ============================================================================
+// NanoSpec Sub-Vocab INT8 MTP-3 LM-Head Implementation
+// ============================================================================
+
+int nemochonk_mtp_nanospec_normalize_cap(int raw_cap) {
+    if (raw_cap <= 0) raw_cap = NemoChonkMtpNanoSpec::DEFAULT_CAP;
+    int rounded = ((raw_cap + 64) / 128) * 128;
+    if (rounded < NemoChonkMtpNanoSpec::MIN_CAP) rounded = NemoChonkMtpNanoSpec::MIN_CAP;
+    if (rounded > NemoChonkMtpNanoSpec::MAX_CAP) rounded = NemoChonkMtpNanoSpec::MAX_CAP;
+    return rounded;
+}
+
+bool nemochonk_mtp_nanospec_env_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_MTP_NANOSPEC");
+        if (!s || !*s) s = std::getenv("NEFON_MTP_NANOSPEC");
+        return (s != nullptr && *s != '\0' && std::atoi(s) != 0);
+    }();
+    return enabled;
+}
+
+int nemochonk_mtp_nanospec_env_cap() {
+    static const int cap = []() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_MTP_NANOSPEC_CAP");
+        if (!s || !*s) s = std::getenv("NEFON_MTP_NANOSPEC_CAP");
+        if (s != nullptr && *s != '\0') {
+            return nemochonk_mtp_nanospec_normalize_cap(std::atoi(s));
+        }
+        return NemoChonkMtpNanoSpec::DEFAULT_CAP;
+    }();
+    return cap;
+}
+
+void NemoChonkMtpNanoSpec::release() {
+    if (ev_stage_done != nullptr) {
+        if (stage_in_flight) {
+            (void)cudaEventSynchronize(ev_stage_done);
+        }
+        (void)cudaEventDestroy(ev_stage_done);
+        ev_stage_done = nullptr;
+    }
+    stage_in_flight = false;
+    last_stage_stream = nullptr;
+
+    if (stage_pinned) {
+        if (h_stage_w_i8 != nullptr)   { (void)cudaFreeHost(h_stage_w_i8);   h_stage_w_i8   = nullptr; }
+        if (h_stage_scales != nullptr) { (void)cudaFreeHost(h_stage_scales); h_stage_scales = nullptr; }
+        if (h_stage_gids != nullptr)   { (void)cudaFreeHost(h_stage_gids);   h_stage_gids   = nullptr; }
+    } else {
+        delete[] h_stage_w_i8;   h_stage_w_i8   = nullptr;
+        delete[] h_stage_scales; h_stage_scales = nullptr;
+        delete[] h_stage_gids;   h_stage_gids   = nullptr;
+    }
+    stage_cap = 0;
+    stage_cursor = 0;
+    stage_pinned = false;
+
+    if (d_w_i8 != nullptr)             { (void)cudaFree(d_w_i8);             d_w_i8             = nullptr; }
+    if (d_scales != nullptr)           { (void)cudaFree(d_scales);           d_scales           = nullptr; }
+    if (d_active_to_global != nullptr) { (void)cudaFree(d_active_to_global); d_active_to_global = nullptr; }
+
+    std::vector<int8_t>().swap(h_w_i8);
+    std::vector<float>().swap(h_scales);
+    std::vector<int32_t>().swap(global_to_slot);
+    std::vector<int32_t>().swap(slot_to_global);
+
+    vocab_size = 0;
+    hidden_size = 0;
+    cap = 0;
+    static_core_count = 0;
+    active_count = 0;
+    fifo_cursor = 0;
+}
+
+void NemoChonkMtpNanoSpec::upload_slot_range(int slot_begin, int count, cudaStream_t stream) {
+    if (count <= 0 || d_w_i8 == nullptr || d_scales == nullptr || d_active_to_global == nullptr) return;
+    if (slot_begin < 0 || slot_begin + count > cap) {
+        throw std::runtime_error("NemoChonkMtpNanoSpec::upload_slot_range: slot range out of bounds");
+    }
+
+    const size_t row_bytes = static_cast<size_t>(hidden_size) * sizeof(int8_t);
+    int done = 0;
+    while (done < count) {
+        const int batch = std::min(count - done, stage_cap);
+        if (stage_cursor + batch > stage_cap) {
+            if (stage_in_flight && ev_stage_done != nullptr) {
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_stage_done));
+                stage_in_flight = false;
+                last_stage_stream = nullptr;
+            }
+            stage_cursor = 0;
+        } else if (stage_in_flight && ev_stage_done != nullptr && stream != last_stage_stream) {
+            HF_CUDA_CHECK(cudaEventSynchronize(ev_stage_done));
+            stage_in_flight = false;
+            last_stage_stream = nullptr;
+        }
+
+        const int st_base = stage_cursor;
+        int8_t*  st_w = h_stage_w_i8 + static_cast<size_t>(st_base) * static_cast<size_t>(hidden_size);
+        float*   st_s = h_stage_scales + st_base;
+        int32_t* st_g = h_stage_gids + st_base;
+
+        for (int i = 0; i < batch; ++i) {
+            const int slot = slot_begin + done + i;
+            const int32_t gid = slot_to_global[static_cast<size_t>(slot)];
+            std::memcpy(st_w + static_cast<size_t>(i) * static_cast<size_t>(hidden_size),
+                        h_w_i8.data() + static_cast<size_t>(gid) * static_cast<size_t>(hidden_size),
+                        row_bytes);
+            st_s[i] = h_scales[static_cast<size_t>(gid)];
+            st_g[i] = gid;
+        }
+
+        const int dst_slot = slot_begin + done;
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_w_i8 + static_cast<size_t>(dst_slot) * static_cast<size_t>(hidden_size),
+            st_w,
+            static_cast<size_t>(batch) * row_bytes,
+            cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_scales + dst_slot,
+            st_s,
+            static_cast<size_t>(batch) * sizeof(float),
+            cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_active_to_global + dst_slot,
+            st_g,
+            static_cast<size_t>(batch) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream));
+
+        stage_cursor += batch;
+        if (stage_pinned && ev_stage_done != nullptr) {
+            HF_CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
+            last_stage_stream = stream;
+            stage_in_flight = true;
+        } else {
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            stage_cursor = 0;
+        }
+        done += batch;
+    }
+}
+
+void NemoChonkMtpNanoSpec::seed_static_core(cudaStream_t stream, int target_core) {
+    if (d_w_i8 == nullptr || vocab_size <= 0 || cap <= 0) return;
+
+    const int half_cap = std::max(1, cap / 2);
+    const int max_core = std::max(1, std::min({target_core, half_cap, vocab_size}));
+    std::fill(global_to_slot.begin(), global_to_slot.end(), -1);
+    std::fill(slot_to_global.begin(), slot_to_global.end(), -1);
+    static_core_count = 0;
+    active_count = 0;
+    fifo_cursor = 0;
+
+    auto add_core_tok = [&](int32_t gid) {
+        if (static_core_count >= max_core) return;
+        if (gid < 0 || gid >= vocab_size) return;
+        if (global_to_slot[static_cast<size_t>(gid)] >= 0) return;
+        const int slot = static_core_count++;
+        global_to_slot[static_cast<size_t>(gid)] = slot;
+        slot_to_global[static_cast<size_t>(slot)] = gid;
+    };
+
+    // 1. Special/byte/ASCII tokens (0..255)
+    for (int32_t t = 0; t < 256 && static_core_count < max_core; ++t) {
+        add_core_tok(t);
+    }
+    // 2. Top BPE merges (256..)
+    for (int32_t t = 256; t < vocab_size && static_core_count < max_core; ++t) {
+        add_core_tok(t);
+    }
+
+    active_count = static_core_count;
+    fifo_cursor = (static_core_count < cap) ? static_core_count : 0;
+
+    if (static_core_count > 0) {
+        upload_slot_range(0, static_core_count, stream);
+    }
+}
+
+int NemoChonkMtpNanoSpec::ingest_tokens(const int64_t* ids, int n, cudaStream_t stream) {
+    if (!valid() || ids == nullptr || n <= 0) return 0;
+    const int dyn_cap = cap - static_core_count;
+    if (dyn_cap <= 0) return 0;
+
+    const int start_active = active_count;
+    const int start_cursor = fifo_cursor;
+    int num_writes = 0;
+
+    for (int i = 0; i < n; ++i) {
+        const int64_t raw = ids[i];
+        if (raw < 0 || raw >= static_cast<int64_t>(vocab_size)) continue;
+        const int32_t gid = static_cast<int32_t>(raw);
+        if (global_to_slot[static_cast<size_t>(gid)] >= 0) continue;
+
+        int slot = 0;
+        if (active_count < cap) {
+            slot = active_count++;
+            slot_to_global[static_cast<size_t>(slot)] = gid;
+            global_to_slot[static_cast<size_t>(gid)] = slot;
+        } else {
+            slot = fifo_cursor;
+            const int32_t evicted = slot_to_global[static_cast<size_t>(slot)];
+            if (evicted >= 0 && evicted < vocab_size) {
+                global_to_slot[static_cast<size_t>(evicted)] = -1;
+            }
+            slot_to_global[static_cast<size_t>(slot)] = gid;
+            global_to_slot[static_cast<size_t>(gid)] = slot;
+            fifo_cursor = (fifo_cursor + 1 >= cap) ? static_core_count : (fifo_cursor + 1);
+        }
+        ++num_writes;
+    }
+
+    if (num_writes == 0) {
+        return 0;
+    }
+
+    if (active_count < cap) {
+        upload_slot_range(start_active, active_count - start_active, stream);
+    } else if (num_writes >= dyn_cap) {
+        upload_slot_range(static_core_count, dyn_cap, stream);
+    } else if (start_active < cap) {
+        const int fill_n = cap - start_active;
+        const int ring_n = num_writes - fill_n;
+        upload_slot_range(start_active, fill_n, stream);
+        if (ring_n > 0) {
+            upload_slot_range(static_core_count, ring_n, stream);
+        }
+    } else {
+        if (start_cursor + num_writes <= cap) {
+            upload_slot_range(start_cursor, num_writes, stream);
+        } else {
+            const int tail_n = cap - start_cursor;
+            const int head_n = num_writes - tail_n;
+            upload_slot_range(start_cursor, tail_n, stream);
+            if (head_n > 0) {
+                upload_slot_range(static_core_count, head_n, stream);
+            }
+        }
+    }
+
+    return num_writes;
+}
+
+bool build_nemochonk_mtp_nanospec(
+    const uint16_t* w_bf16_host,
+    int V,
+    int H,
+    NemoChonkMtpNanoSpec& head,
+    cudaStream_t stream,
+    int cap_override,
+    bool force_enable)
+{
+    if (!force_enable && !nemochonk_mtp_nanospec_env_enabled()) {
+        head.release();
+        return false;
+    }
+    if (w_bf16_host == nullptr || V <= 0 || H <= 0 || (H & 15) != 0) {
+        throw std::runtime_error("build_nemochonk_mtp_nanospec: invalid arguments (H must be a multiple of 16)");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    head.release();
+
+    try {
+        int resolved_cap = (cap_override > 0)
+            ? nemochonk_mtp_nanospec_normalize_cap(cap_override)
+            : nemochonk_mtp_nanospec_env_cap();
+        if (resolved_cap > V) {
+            resolved_cap = V;
+        }
+
+        head.vocab_size = V;
+        head.hidden_size = H;
+        head.cap = resolved_cap;
+
+        // 1. Build Host RAM symmetric per-row INT8 shadow table (zero permanent full-vocab VRAM).
+        head.h_w_i8.resize(static_cast<size_t>(V) * static_cast<size_t>(H));
+        head.h_scales.resize(static_cast<size_t>(V));
+        head.global_to_slot.assign(static_cast<size_t>(V), -1);
+        head.slot_to_global.assign(static_cast<size_t>(resolved_cap), -1);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (V >= 256)
+#endif
+        for (int v = 0; v < V; ++v) {
+            const uint16_t* src = w_bf16_host + static_cast<size_t>(v) * static_cast<size_t>(H);
+            int8_t* dst = head.h_w_i8.data() + static_cast<size_t>(v) * static_cast<size_t>(H);
+
+            float amax = 0.0f;
+            for (int k = 0; k < H; ++k) {
+                const float av = std::fabs(nemochonk_bf16_bits_to_f32(src[k]));
+                if (av > amax) amax = av;
+            }
+            const float sc = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+            const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+            head.h_scales[static_cast<size_t>(v)] = sc;
+
+            for (int k = 0; k < H; ++k) {
+                const float fv = nemochonk_bf16_bits_to_f32(src[k]) * inv;
+                const long qi = std::lrint(fv);
+                dst[k] = static_cast<int8_t>(std::max<long>(-127, std::min<long>(127, qi)));
+            }
+        }
+
+        // 2. Allocate compact active GPU sub-vocab buffers.
+        HF_CUDA_CHECK(cudaMalloc(&head.d_w_i8,
+                                 static_cast<size_t>(resolved_cap) * static_cast<size_t>(H) * sizeof(int8_t)));
+        HF_CUDA_CHECK(cudaMalloc(&head.d_scales,
+                                 static_cast<size_t>(resolved_cap) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&head.d_active_to_global,
+                                 static_cast<size_t>(resolved_cap) * sizeof(int32_t)));
+
+        // 3. Allocate pinned host staging ring (pageable fallback).
+        head.stage_cap = resolved_cap;
+        head.stage_cursor = 0;
+        const size_t st_w_bytes = static_cast<size_t>(head.stage_cap) * static_cast<size_t>(H) * sizeof(int8_t);
+        const size_t st_s_bytes = static_cast<size_t>(head.stage_cap) * sizeof(float);
+        const size_t st_g_bytes = static_cast<size_t>(head.stage_cap) * sizeof(int32_t);
+
+        cudaError_t e0 = cudaHostAlloc(&head.h_stage_w_i8, st_w_bytes, cudaHostAllocDefault);
+        cudaError_t e1 = (e0 == cudaSuccess)
+            ? cudaHostAlloc(&head.h_stage_scales, st_s_bytes, cudaHostAllocDefault)
+            : e0;
+        cudaError_t e2 = (e1 == cudaSuccess)
+            ? cudaHostAlloc(&head.h_stage_gids, st_g_bytes, cudaHostAllocDefault)
+            : e1;
+        if (e0 == cudaSuccess && e1 == cudaSuccess && e2 == cudaSuccess) {
+            head.stage_pinned = true;
+            HF_CUDA_CHECK(cudaEventCreateWithFlags(&head.ev_stage_done, cudaEventDisableTiming));
+        } else {
+            if (head.h_stage_w_i8 != nullptr)   { (void)cudaFreeHost(head.h_stage_w_i8);   head.h_stage_w_i8   = nullptr; }
+            if (head.h_stage_scales != nullptr) { (void)cudaFreeHost(head.h_stage_scales); head.h_stage_scales = nullptr; }
+            if (head.h_stage_gids != nullptr)   { (void)cudaFreeHost(head.h_stage_gids);   head.h_stage_gids   = nullptr; }
+            (void)cudaGetLastError();
+            head.stage_pinned = false;
+            head.h_stage_w_i8 = new int8_t[static_cast<size_t>(head.stage_cap) * static_cast<size_t>(H)];
+            head.h_stage_scales = new float[static_cast<size_t>(head.stage_cap)];
+            head.h_stage_gids = new int32_t[static_cast<size_t>(head.stage_cap)];
+        }
+
+        // 4. Seed static core and upload to GPU.
+        const int resolved_core = nemochonk_mtp_nanospec_env_core(head.cap);
+        head.seed_static_core(stream, resolved_core);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    } catch (...) {
+        head.release();
+        throw;
+    }
+
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double vram_mib = static_cast<double>(head.gpu_vram_bytes()) / (1024.0 * 1024.0);
+    const double host_mib = static_cast<double>(head.h_w_i8.size() + head.h_scales.size() * sizeof(float))
+                          / (1024.0 * 1024.0);
+    std::fprintf(stderr,
+                 "[NemoChonkNanoSpec] Built MTP sub-vocab INT8 head (vocab=%d, cap=%d, core=%d, H=%d): "
+                 "%.2f MiB VRAM, %.1f MiB Host shadow in %.2fs\n",
+                 head.vocab_size, head.cap, head.static_core_count, head.hidden_size,
+                 vram_mib, host_mib, secs);
+    return true;
+}
+
+void launch_nemochonk_mtp_nanospec_argmax(
+    const float* x_f32,
+    const NemoChonkMtpNanoSpec& head,
+    float* d_scratch_f32,
+    int32_t* d_out_tok_i32,
+    cudaStream_t stream)
+{
+    if (!head.valid() || x_f32 == nullptr || d_scratch_f32 == nullptr || d_out_tok_i32 == nullptr) {
+        throw std::runtime_error("launch_nemochonk_mtp_nanospec_argmax: invalid argument or uninitialized head");
+    }
+    const int H = head.hidden_size;
+    if ((H & 15) != 0) {
+        throw std::runtime_error("launch_nemochonk_mtp_nanospec_argmax: hidden_size must be a multiple of 16");
+    }
+
+    const int active = head.active_count;
+    const int num_blocks = std::max(1, (active + 15) / 16);
+
+    const size_t x_i8_floats = ((static_cast<size_t>(H) + 15ULL) & ~15ULL) >> 2;
+    const size_t blk_floats = static_cast<size_t>((num_blocks + 3) & ~3);
+
+    float*   d_x_scale  = d_scratch_f32;
+    int8_t*  d_x_i8     = reinterpret_cast<int8_t*>(d_x_scale + 4);
+    float*   d_blk_vals = reinterpret_cast<float*>(d_x_scale + 4 + x_i8_floats);
+    int32_t* d_blk_gids = reinterpret_cast<int32_t*>(d_blk_vals + blk_floats);
+
+    nemochonk_nanospec_quant_x_kernel<<<1, 256, 0, stream>>>(x_f32, d_x_i8, d_x_scale, H);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    nemochonk_nanospec_gemv_tile_argmax_kernel<<<num_blocks, 256, 0, stream>>>(
+        d_x_i8, d_x_scale, head.d_w_i8, head.d_scales, head.d_active_to_global,
+        d_blk_vals, d_blk_gids, active, H);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    nemochonk_nanospec_argmax_stage2_kernel<<<1, 256, 0, stream>>>(
+        d_blk_vals, d_blk_gids, d_out_tok_i32, num_blocks);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 } // namespace nemochonk

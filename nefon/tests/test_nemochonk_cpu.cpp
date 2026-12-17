@@ -632,6 +632,70 @@ void test_mxfp4_cpu() {
             (void)batch_diff;
         }
     }
+
+    // 2f. mxfp4_moe_w2_* with 85% zero intermediate rows (sub-block zero-skip vs scalar ref)
+    {
+        const int L_sp = 128, FF_sp = 512, E_sp = 2;
+        std::vector<std::vector<uint8_t>> w2q(E_sp, std::vector<uint8_t>(L_sp * (FF_sp / 2)));
+        std::vector<std::vector<uint8_t>> w2s(E_sp, std::vector<uint8_t>(L_sp * (FF_sp / 32)));
+        for (int e = 0; e < E_sp; ++e) {
+            for (int d = 0; d < L_sp; ++d) {
+                for (int g = 0; g < FF_sp / 32; ++g) {
+                    w2s[e][d * (FF_sp / 32) + g] = static_cast<uint8_t>(125 + ((e + d + g) % 4));
+                }
+                for (int i = 0; i < FF_sp / 2; ++i) {
+                    w2q[e][d * (FF_sp / 2) + i] = pack_e2m1_pair(
+                        static_cast<uint8_t>((e * 5 + d + i) & 15),
+                        static_cast<uint8_t>((e * 7 + d + i * 3) & 15));
+                }
+            }
+        }
+
+        // Set 436/512 (~85.2%) intermediate entries to exact 0.0f across whole 32-blocks & partial blocks
+        std::vector<float> inter(E_sp * FF_sp, 0.0f);
+        int zero_cnt = 0;
+        for (int e = 0; e < E_sp; ++e) {
+            for (int j = 0; j < FF_sp; ++j) {
+                if (j < 64 || (j >= 256 && j < 268)) {
+                    inter[e * FF_sp + j] = 0.4f + 0.9f * std::fabs(std::sin(0.13f * (e * FF_sp + j)));
+                } else {
+                    ++zero_cnt;
+                }
+            }
+        }
+
+        const uint8_t* w2q_ptrs[E_sp] = {w2q[0].data(), w2q[1].data()};
+        const uint8_t* w2s_ptrs[E_sp] = {w2s[0].data(), w2s[1].data()};
+        const float w_sp[E_sp] = {1.4f, 0.85f};
+        std::vector<float> y_rows(L_sp, 0.0f), y_tile(L_sp, 0.0f), y_ref(L_sp, 0.0f);
+
+        mxfp4_moe_w2_accum_rows_cpu(
+            w2q_ptrs, w2s_ptrs, w_sp, inter.data(), E_sp, y_rows.data(), 0, L_sp, L_sp, FF_sp);
+        for (int e = 0; e < E_sp; ++e) {
+            mxfp4_moe_w2_accum_tile_cpu(
+                w2q[e].data(), w2s[e].data(), inter.data() + e * FF_sp,
+                FF_sp, 0, L_sp, w_sp[e], y_tile.data());
+        }
+
+        float rows_rel = 0.0f, tile_rel = 0.0f;
+        for (int d = 0; d < L_sp; ++d) {
+            double ref = 0.0;
+            for (int e = 0; e < E_sp; ++e) {
+                const float dot = mxfp4_dot_naive_ref(
+                    w2q[e].data() + d * (FF_sp / 2),
+                    w2s[e].data() + d * (FF_sp / 32),
+                    inter.data() + e * FF_sp,
+                    FF_sp);
+                ref += static_cast<double>(w_sp[e]) * static_cast<double>(dot);
+            }
+            y_ref[d] = static_cast<float>(ref);
+            const float denom = std::max(1.0f, std::fabs(y_ref[d]));
+            rows_rel = std::max(rows_rel, std::fabs(y_rows[d] - y_ref[d]) / denom);
+            tile_rel = std::max(tile_rel, std::fabs(y_tile[d] - y_ref[d]) / denom);
+        }
+        check(zero_cnt * 100 >= E_sp * FF_sp * 85 && rows_rel < 1e-4f && tile_rel < 1e-4f,
+              "MXFP4 MoE w2_accum_rows_cpu & w2_accum_tile_cpu (85% zero-skip) match scalar ref (<1e-4 rel)");
+    }
 }
 
 // ============================================================================
@@ -1233,6 +1297,84 @@ void test_cpu_ref_primitives() {
         for (int d = 0; d < H; ++d) sc_ffn_diff += std::fabs(x_sc[d] - x_ffn[d]);
         check(sc_ffn_diff > 1.0f,
               "Shortcut-MoE pos1: x_sc and x_ffn read distinct wide-residual mixtures");
+    }
+
+    // 4f. STATETIER Value-Axis INT8 GDP State Quant/Dequant CPU Reference
+    {
+        const int num_heads = 48, DK = 128, DV = 64;
+        const size_t n_elems = static_cast<size_t>(num_heads) * DV * DK;
+        const size_t n_scales = static_cast<size_t>(num_heads) * DK;
+        std::vector<float> state(n_elems), deq(n_elems);
+        std::vector<int8_t> q(n_elems);
+        std::vector<uint16_t> scales(n_scales);
+
+        for (int h = 0; h < num_heads; ++h) {
+            for (int v = 0; v < DV; ++v) {
+                const float amp = (v & 1) ? 5.0f : 0.75f;
+                for (int k = 0; k < DK; ++k) {
+                    const size_t idx = (static_cast<size_t>(h) * DV + v) * DK + k;
+                    state[idx] = (h == 0 && k == 0)
+                        ? 0.0f
+                        : amp * std::sin(0.09f * h + 0.17f * v + 0.23f * k);
+                }
+            }
+        }
+
+        cpu_ref::gdp_state_quant_vaxis_i8_cpu(state.data(), q.data(), scales.data(), num_heads, DK, DV);
+        cpu_ref::gdp_state_dequant_vaxis_i8_cpu(q.data(), scales.data(), deq.data(), num_heads, DK, DV);
+
+        double l2_diff = 0.0, l2_norm = 0.0;
+        float max_err = 0.0f, max_val = 0.0f;
+        bool zero_col_ok = true;
+        for (int v = 0; v < DV; ++v) {
+            if (deq[static_cast<size_t>(v) * DK] != 0.0f) zero_col_ok = false;
+        }
+        for (size_t i = 0; i < n_elems; ++i) {
+            const double d = static_cast<double>(deq[i]) - static_cast<double>(state[i]);
+            l2_diff += d * d;
+            l2_norm += static_cast<double>(state[i]) * static_cast<double>(state[i]);
+            max_err = std::max(max_err, std::fabs(deq[i] - state[i]));
+            max_val = std::max(max_val, std::fabs(state[i]));
+        }
+        const float l2_rel = static_cast<float>(std::sqrt(l2_diff / std::max(l2_norm, 1e-12)));
+        const float peak_rel = max_err / std::max(max_val, 1e-6f);
+        check(zero_col_ok && l2_rel < 2e-2f && peak_rel < 2e-2f,
+              "STATETIER cpu_ref::gdp_state_quant/dequant_vaxis_i8_cpu reconstruction error < 2e-2f");
+    }
+
+    // 4g. GDP compute_gates_cpu with decay_shift = -0.5f vs 0.0f
+    {
+        const int M = 3, H_V = 12, R = 3;
+        const size_t n_g = static_cast<size_t>(M) * H_V;
+        const size_t n_beta = n_g * R;
+        std::vector<float> dec(n_g), braw(n_beta), alog(H_V), dt(H_V);
+        for (size_t i = 0; i < n_g; ++i) dec[i] = -1.5f + 0.4f * static_cast<float>(i % 8);
+        for (size_t i = 0; i < n_beta; ++i) braw[i] = std::cos(0.19f * i);
+        for (int h = 0; h < H_V; ++h) {
+            alog[h] = -0.4f + 0.1f * h;
+            dt[h] = 0.2f * (h % 5);
+        }
+
+        std::vector<float> g_def(n_g), g_zero(n_g), g_shift(n_g);
+        std::vector<float> b_def(n_beta), b_zero(n_beta), b_shift(n_beta);
+        cpu_ref::gdp_compute_gates_cpu(
+            dec.data(), braw.data(), alog.data(), dt.data(), true, -4.0f,
+            g_def.data(), b_def.data(), M, H_V, R);
+        cpu_ref::gdp_compute_gates_cpu(
+            dec.data(), braw.data(), alog.data(), dt.data(), true, -4.0f,
+            g_zero.data(), b_zero.data(), M, H_V, R, 0.0f);
+        cpu_ref::gdp_compute_gates_cpu(
+            dec.data(), braw.data(), alog.data(), dt.data(), true, -4.0f,
+            g_shift.data(), b_shift.data(), M, H_V, R, -0.5f);
+
+        float max_g_diff = 0.0f;
+        bool lb_ok = true;
+        for (size_t i = 0; i < n_g; ++i) {
+            max_g_diff = std::max(max_g_diff, std::fabs(g_shift[i] - g_zero[i]));
+            if (!std::isfinite(g_shift[i]) || g_shift[i] < -4.0001f) lb_ok = false;
+        }
+        check(g_def == g_zero && b_def == b_zero && b_shift == b_zero && lb_ok && max_g_diff > 1e-2f,
+              "GDP cpu_ref::gdp_compute_gates_cpu decay_shift=0.0f exact & decay_shift=-0.5f shifts gates");
     }
 }
 

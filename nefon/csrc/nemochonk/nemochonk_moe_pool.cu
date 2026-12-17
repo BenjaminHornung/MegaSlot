@@ -95,6 +95,8 @@ struct MoeM1RouteResDev {
     int32_t hit_ids[16];
     int32_t miss_ids[16];
     float   miss_w[16];
+    int32_t s2_redirects;
+    int32_t tail_skips;
 };
 
 struct SlotUpdateDev {
@@ -107,21 +109,40 @@ __global__ void nemochonk_moe_m1_resolve_slots_kernel(
     const int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_w,
     const int32_t* __restrict__ expert_to_slot,
+    const uint32_t* __restrict__ super_expert_mask,
     const uint8_t* vram_base,
     size_t packed_bytes,
     size_t off_w1_q, size_t off_w1_s, size_t off_w2_q, size_t off_w2_s,
-    int K, int E, float tail_skip_thresh,
+    int K, int E, float tail_skip_thresh, float s2_redirect_thresh,
     Mxfp4MoeM1Desc* __restrict__ hit_desc,
     MoeM1RouteResDev* __restrict__ res)
 {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
 
+    const int eff_k = (K < 16) ? K : 16;
+    float max_w = 0.0f;
+    int top1_k = -1, top2_k = -1;
+    float top1_w = -1.0f, top2_w = -1.0f;
+    for (int k = 0; k < eff_k; ++k) {
+        const int e = topk_ids[k];
+        if (e < 0 || e >= E) continue;
+        const float w = topk_w[k];
+        if (w > max_w) max_w = w;
+        if (w > top1_w) {
+            top2_w = top1_w; top2_k = top1_k;
+            top1_w = w;      top1_k = k;
+        } else if (w > top2_w) {
+            top2_w = w;      top2_k = k;
+        }
+    }
+
     int hit_k = 0, miss_k = 0;
     int32_t h_slots[16], h_ids[16], m_ids[16];
     float h_w[16], m_w[16];
+    bool m_prot[16];
     float hit_w_sum = 0.0f, miss_w_sum = 0.0f;
+    int best_hit_idx = 0;
 
-    const int eff_k = (K < 16) ? K : 16;
     for (int k = 0; k < eff_k; ++k) {
         const int e = topk_ids[k];
         const float w = topk_w[k];
@@ -130,29 +151,61 @@ __global__ void nemochonk_moe_m1_resolve_slots_kernel(
             h_slots[hit_k] = s;
             h_ids[hit_k] = e;
             h_w[hit_k] = w;
+            if (hit_k == 0 || w > h_w[best_hit_idx]) {
+                best_hit_idx = hit_k;
+            }
             hit_w_sum += w;
             ++hit_k;
         } else if (e >= 0 && e < E) {
+            const bool is_top2 = (k == top1_k || k == top2_k);
+            const bool is_super = (super_expert_mask != nullptr && e < 512)
+                ? (((super_expert_mask[e >> 5] >> (e & 31)) & 1u) != 0u)
+                : false;
             m_ids[miss_k] = e;
             m_w[miss_k] = w;
+            m_prot[miss_k] = (is_top2 || is_super);
             miss_w_sum += w;
             ++miss_k;
         }
     }
 
+    int32_t redirected_cnt = 0;
+    if (s2_redirect_thresh > 0.0f && hit_k >= 4 && miss_k > 0) {
+        const float s2_cut = s2_redirect_thresh * max_w;
+        int kept_m = 0;
+        for (int i = 0; i < miss_k; ++i) {
+            if (!m_prot[i] && m_w[i] < s2_cut) {
+                h_w[best_hit_idx] += m_w[i];
+                hit_w_sum += m_w[i];
+                miss_w_sum -= m_w[i];
+                ++redirected_cnt;
+            } else {
+                m_ids[kept_m] = m_ids[i];
+                m_w[kept_m] = m_w[i];
+                m_prot[kept_m] = m_prot[i];
+                ++kept_m;
+            }
+        }
+        miss_k = kept_m;
+    }
+
+    int32_t skipped_cnt = 0;
     float renorm = 1.0f;
     if (tail_skip_thresh > 0.0f && miss_k > 0 && hit_k >= 4) {
         int kept_m = 0;
         float kept_w_sum = hit_w_sum;
         for (int i = 0; i < miss_k; ++i) {
-            if (m_w[i] >= tail_skip_thresh) {
+            if (!m_prot[i] && m_w[i] < tail_skip_thresh) {
+                ++skipped_cnt;
+            } else {
                 m_ids[kept_m] = m_ids[i];
                 m_w[kept_m] = m_w[i];
+                m_prot[kept_m] = m_prot[i];
                 kept_w_sum += m_w[i];
                 ++kept_m;
             }
         }
-        if (kept_m < miss_k && kept_w_sum > 1e-6f) {
+        if (skipped_cnt > 0 && kept_w_sum > 1e-6f) {
             renorm = (hit_w_sum + miss_w_sum) / kept_w_sum;
             miss_k = kept_m;
         }
@@ -160,6 +213,8 @@ __global__ void nemochonk_moe_m1_resolve_slots_kernel(
 
     res->hit_k = hit_k;
     res->miss_k = miss_k;
+    res->s2_redirects = redirected_cnt;
+    res->tail_skips = skipped_cnt;
     for (int i = 0; i < hit_k; ++i) {
         const uint8_t* base = vram_base + size_t(h_slots[i]) * packed_bytes;
         hit_desc->w1_q[i] = base + off_w1_q;
@@ -352,7 +407,29 @@ void NemoChonkMoePool::release() {
     ram_budget_bytes_ = 0;
     desc_batch_idx_ = 0;
     step_clock_ = 0;
+    if (copy_stream_) {
+        (void)cudaStreamSynchronize(copy_stream_);
+    }
+    for (auto& ld : layers_) {
+        if (ld.pure_lru) {
+            (void)nefon::pure_lru::destroy_lru(ld.pure_lru);
+            ld.pure_lru = nullptr;
+        }
+    }
     layers_.clear();
+    tail_skip_thresh_ = 0.0f;
+    s2_redirect_thresh_ = 0.0f;
+    use_pure_lru_ = false;
+    lru_scratch_cap_ = 0;
+
+    if (h_lru_keys_)         { (void)cudaFreeHost(h_lru_keys_); h_lru_keys_ = nullptr; }
+    if (h_lru_slots_)        { (void)cudaFreeHost(h_lru_slots_); h_lru_slots_ = nullptr; }
+    if (d_lru_keys_)         { (void)cudaFree(d_lru_keys_); d_lru_keys_ = nullptr; }
+    if (d_lru_cnt_)          { (void)cudaFree(d_lru_cnt_); d_lru_cnt_ = nullptr; }
+    if (d_lru_slots_)        { (void)cudaFree(d_lru_slots_); d_lru_slots_ = nullptr; }
+    if (d_lru_misses_)       { (void)cudaFree(d_lru_misses_); d_lru_misses_ = nullptr; }
+    if (d_lru_evicted_)      { (void)cudaFree(d_lru_evicted_); d_lru_evicted_ = nullptr; }
+    if (d_super_expert_mask_) { (void)cudaFree(d_super_expert_mask_); d_super_expert_mask_ = nullptr; }
 
     for (uint8_t* slab : pinned_host_slabs_) {
         if (slab) (void)cudaFreeHost(slab);
@@ -415,6 +492,25 @@ void NemoChonkMoePool::release() {
     stats_ = {};
 }
 
+void NemoChonkMoePool::set_super_expert_mask(int layer_idx, const uint32_t* host_mask_16_u32) {
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) {
+        return;
+    }
+    auto& ld = layers_[layer_idx];
+    if (host_mask_16_u32 != nullptr) {
+        std::memcpy(ld.super_mask, host_mask_16_u32, 16 * sizeof(uint32_t));
+    } else {
+        std::memset(ld.super_mask, 0, 16 * sizeof(uint32_t));
+    }
+    if (d_super_expert_mask_ != nullptr) {
+        HF_CUDA_CHECK(cudaMemcpy(
+            d_super_expert_mask_ + size_t(layer_idx) * 16,
+            ld.super_mask,
+            16 * sizeof(uint32_t),
+            cudaMemcpyHostToDevice));
+    }
+}
+
 void NemoChonkMoePool::init(
     const SafetensorsLoader& st,
     const NemoChonkConfig& cfg,
@@ -430,6 +526,20 @@ void NemoChonkMoePool::init(
     cpu_threads_ = (cpu_threads > 0) ? cpu_threads : DEFAULT_CPU_MOE_WORKERS;
     max_m_route_ = std::max(64, max_m_route);
     max_batch_pairs_ = std::max(2048, max_m_route_);
+
+    auto parse_nonneg_env = [](const char* name) -> float {
+        const char* s = std::getenv(name);
+        if (!s || !s[0]) return 0.0f;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || !(v > 0.0f) || v != v) return 0.0f;
+        return std::min(v, 1.0f);
+    };
+    s2_redirect_thresh_ = parse_nonneg_env("NEFON_NEMOCHONK_S2_REDIRECT");
+    tail_skip_thresh_   = parse_nonneg_env("NEFON_NEMOCHONK_TAIL_SKIP");
+    if (const char* ev = std::getenv("NEFON_NEMOCHONK_MOE_EVICT")) {
+        use_pure_lru_ = (std::strcmp(ev, "pure_lru") == 0);
+    }
 
     const int E = cfg.moe_num_experts;
     const int L = cfg.moe_latent_dim;
@@ -694,9 +804,47 @@ void NemoChonkMoePool::init(
         if (layer_slots[l] < E) { full_vram = false; break; }
     }
 
-    // 3. Allocate GPU-side slot lookup table, async DMA stream, events, and bounce buffers.
+    // 3. Allocate GPU-side slot lookup table, super-expert mask, optional PureLRU, async DMA stream, events, and bounce buffers.
     HF_CUDA_CHECK(cudaMalloc(&d_expert_to_slot_, size_t(num_layers) * size_t(E) * sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMemset(d_expert_to_slot_, 0xFF, size_t(num_layers) * size_t(E) * sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_super_expert_mask_, size_t(num_layers) * 16 * sizeof(uint32_t)));
+    HF_CUDA_CHECK(cudaMemset(d_super_expert_mask_, 0, size_t(num_layers) * 16 * sizeof(uint32_t)));
+
+    if (use_pure_lru_) {
+        bool lru_ok = true;
+        for (int l = 0; l < num_layers; ++l) {
+            cudaError_t rc = nefon::pure_lru::create_lru(
+                &layers_[l].pure_lru, E, layers_[l].num_vram_slots, /*force_single_cta=*/true);
+            if (rc == cudaSuccess && layers_[l].pure_lru != nullptr) {
+                rc = nefon::pure_lru::seed_lru(layers_[l].pure_lru, nullptr, 0);
+            }
+            if (rc != cudaSuccess || layers_[l].pure_lru == nullptr) {
+                std::fprintf(stderr,
+                             "[NemoChonkMoE] PureLRU init failed on layer %d (%s); falling back to lfu_lru\n",
+                             l, cudaGetErrorString(rc));
+                lru_ok = false;
+                break;
+            }
+        }
+        if (lru_ok) {
+            lru_scratch_cap_ = std::max(E, WAVE_SLOTS);
+            HF_CUDA_CHECK(cudaHostAlloc(&h_lru_keys_,  size_t(lru_scratch_cap_) * sizeof(int), cudaHostAllocDefault));
+            HF_CUDA_CHECK(cudaHostAlloc(&h_lru_slots_, size_t(lru_scratch_cap_) * sizeof(int), cudaHostAllocDefault));
+            HF_CUDA_CHECK(cudaMalloc(&d_lru_keys_,     size_t(lru_scratch_cap_) * sizeof(int)));
+            HF_CUDA_CHECK(cudaMalloc(&d_lru_cnt_,      sizeof(int)));
+            HF_CUDA_CHECK(cudaMalloc(&d_lru_slots_,    size_t(lru_scratch_cap_) * sizeof(int)));
+            HF_CUDA_CHECK(cudaMalloc(&d_lru_misses_,   size_t(lru_scratch_cap_) * sizeof(bool)));
+            HF_CUDA_CHECK(cudaMalloc(&d_lru_evicted_,  size_t(lru_scratch_cap_) * sizeof(int)));
+        } else {
+            for (int l = 0; l < num_layers; ++l) {
+                if (layers_[l].pure_lru) {
+                    (void)nefon::pure_lru::destroy_lru(layers_[l].pure_lru);
+                    layers_[l].pure_lru = nullptr;
+                }
+            }
+            use_pure_lru_ = false;
+        }
+    }
     HF_CUDA_CHECK(cudaHostAlloc(&h_slot_upd_,  size_t(WAVE_SLOTS) * sizeof(SlotUpdate), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaMalloc(&d_slot_upd_,     size_t(WAVE_SLOTS) * sizeof(SlotUpdate)));
     HF_CUDA_CHECK(cudaHostAlloc(&h_slot_sync_, size_t(num_layers) * size_t(E) * sizeof(int32_t), cudaHostAllocDefault));
@@ -956,7 +1104,8 @@ void NemoChonkMoePool::init(
         }
     }
 
-    std::printf("[NemoChonkMoE] Ready (native MXFP4 3-tier): total=%.2f GiB | Tier0 VRAM=%.2f GiB (%d/%d slots, %.1f%%) | Tier1 RAM=%.2f GiB | CPU=%s(%d)\n",
+    std::printf("[NemoChonkMoE] Ready (native MXFP4 3-tier, evict=%s): total=%.2f GiB | Tier0 VRAM=%.2f GiB (%d/%d slots, %.1f%%) | Tier1 RAM=%.2f GiB | CPU=%s(%d)\n",
+                use_pure_lru_ ? "pure_lru" : "lfu_lru",
                 double(total_moe_bytes) / (1024.0 * 1024.0 * 1024.0),
                 double(vram_used) / (1024.0 * 1024.0 * 1024.0),
                 total_vram_slots, num_layers * E,
@@ -964,6 +1113,32 @@ void NemoChonkMoePool::init(
                 double(ram_budget_bytes_) / (1024.0 * 1024.0 * 1024.0),
                 cpu_miss_enabled_ ? "on" : "off",
                 cpu_miss_enabled_ ? int(cpu_workers_.size() + 1) : 0);
+}
+
+void NemoChonkMoePool::touch_pure_lru_hits(LayerDesc& ld, const int* hit_ids, int hit_k) {
+    if (!ld.pure_lru || !hit_ids || hit_k <= 0 || !h_lru_keys_ || !d_lru_keys_) {
+        return;
+    }
+    const int E = cfg_.moe_num_experts;
+    const int cap = std::min(ld.num_vram_slots, lru_scratch_cap_);
+    int n = 0;
+    for (int i = 0; i < hit_k && n < cap; ++i) {
+        const int e = hit_ids[i];
+        if (e < 0 || e >= E) continue;
+        bool dup = false;
+        for (int j = 0; j < n; ++j) {
+            if (h_lru_keys_[j] == e) { dup = true; break; }
+        }
+        if (!dup) h_lru_keys_[n++] = e;
+    }
+    if (n <= 0) return;
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_lru_keys_, h_lru_keys_, size_t(n) * sizeof(int),
+                                  cudaMemcpyHostToDevice, copy_stream_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_lru_cnt_, &n, sizeof(int),
+                                  cudaMemcpyHostToDevice, copy_stream_));
+    HF_CUDA_CHECK(nefon::pure_lru::access_lru(
+        ld.pure_lru, d_lru_keys_, d_lru_cnt_, ld.num_vram_slots,
+        d_lru_slots_, d_lru_misses_, d_lru_evicted_, copy_stream_));
 }
 
 void NemoChonkMoePool::promote_wave_async(
@@ -978,55 +1153,116 @@ void NemoChonkMoePool::promote_wave_async(
     int cold_ids[WAVE_SLOTS];
     int n_cold = 0;
 
-    for (int j = 0; j < count; ++j) {
-        const int e = miss_ids[j];
-        const bool transient = (miss_cnts != nullptr && miss_cnts[j] <= 1);
-        const uint32_t prot_thr = transient ? 4u : 12u;
-
-        int victim = -1;
-        int best_tier = 2;
-        uint64_t best_age = UINT64_MAX;
-        for (int s = 0; s < ld.num_vram_slots; ++s) {
-            const int cur_e = ld.slot_to_expert[s];
-            if (cur_e >= 0 && active_mask && active_mask[cur_e]) continue;
-            const int tier = (cur_e < 0) ? -1 : ((ld.slot_freq[s] >= prot_thr) ? 1 : 0);
-            const uint64_t age = ld.slot_last_use[s];
-            if (tier < best_tier || (tier == best_tier && age < best_age)) {
-                best_tier = tier;
-                best_age = age;
-                victim = s;
+    if (ld.pure_lru != nullptr && h_lru_keys_ && d_lru_keys_) {
+        int c0 = 0;
+        while (c0 < count) {
+            const int chunk = std::min(count - c0, ld.num_vram_slots);
+            int n_keep = 0;
+            const int max_keep = std::min(ld.num_vram_slots - chunk, lru_scratch_cap_ - chunk);
+            if (active_mask && max_keep > 0) {
+                for (int s = 0; s < ld.num_vram_slots && n_keep < max_keep; ++s) {
+                    const int cur_e = ld.slot_to_expert[s];
+                    if (cur_e >= 0 && active_mask[cur_e]) {
+                        h_lru_keys_[n_keep++] = cur_e;
+                    }
+                }
             }
-        }
-        if (victim < 0) victim = 0;
+            for (int j = 0; j < chunk; ++j) {
+                h_lru_keys_[n_keep + j] = miss_ids[c0 + j];
+            }
+            const int total_keys = n_keep + chunk;
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_lru_keys_, h_lru_keys_, size_t(total_keys) * sizeof(int),
+                                          cudaMemcpyHostToDevice, copy_stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_lru_cnt_, &total_keys, sizeof(int),
+                                          cudaMemcpyHostToDevice, copy_stream_));
+            HF_CUDA_CHECK(nefon::pure_lru::access_lru(
+                ld.pure_lru, d_lru_keys_, d_lru_cnt_, ld.num_vram_slots,
+                d_lru_slots_, d_lru_misses_, d_lru_evicted_, copy_stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_lru_slots_, d_lru_slots_ + n_keep, size_t(chunk) * sizeof(int),
+                                          cudaMemcpyDeviceToHost, copy_stream_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
 
-        if (in_flight_since_clock && compute_stream && ld.slot_last_use[victim] >= *in_flight_since_clock) {
-            need_sync = true;
-        }
+            for (int j = 0; j < chunk; ++j) {
+                const int idx = c0 + j;
+                const int e = miss_ids[idx];
+                const int victim = h_lru_slots_[j];
+                if (in_flight_since_clock && compute_stream && ld.slot_last_use[victim] >= *in_flight_since_clock) {
+                    need_sync = true;
+                }
+                const int old_e = ld.slot_to_expert[victim];
+                if (old_e >= 0) ld.expert_to_slot[old_e] = -1;
+                if (out_updates) {
+                    out_updates[idx].old_e = old_e;
+                    out_updates[idx].new_e = e;
+                    out_updates[idx].slot = victim;
+                }
+                ld.slot_to_expert[victim] = e;
+                ld.expert_to_slot[e] = victim;
+                ld.slot_last_use[victim] = ++step_clock_;
+                out_slots[idx] = victim;
 
-        const int old_e = ld.slot_to_expert[victim];
-        if (old_e >= 0) ld.expert_to_slot[old_e] = -1;
-        if (out_updates) {
-            out_updates[j].old_e = old_e;
-            out_updates[j].new_e = e;
-            out_updates[j].slot = victim;
+                if (ld.expert_in_ram[e]) {
+                    ++stats_.hits_ram;
+                } else {
+                    ld.expert_in_ram[e] = 1;
+                    cold_ids[n_cold++] = e;
+                    ++stats_.hits_nvme;
+                    ++stats_.ram_experts;
+                }
+            }
+            c0 += chunk;
         }
+    } else {
+        for (int j = 0; j < count; ++j) {
+            const int e = miss_ids[j];
+            const bool transient = (miss_cnts != nullptr && miss_cnts[j] <= 1);
+            const uint32_t prot_thr = transient ? 4u : 12u;
 
-        ld.slot_to_expert[victim] = e;
-        ld.expert_to_slot[e] = victim;
-        ld.slot_last_use[victim] = ++step_clock_;
-        ld.slot_freq[victim] = transient ? 1u : (miss_cnts ? std::min<uint32_t>(uint32_t(miss_cnts[j]), 16u) : 4u);
-        out_slots[j] = victim;
+            int victim = -1;
+            int best_tier = 2;
+            uint64_t best_age = UINT64_MAX;
+            for (int s = 0; s < ld.num_vram_slots; ++s) {
+                const int cur_e = ld.slot_to_expert[s];
+                if (cur_e >= 0 && active_mask && active_mask[cur_e]) continue;
+                const int tier = (cur_e < 0) ? -1 : ((ld.slot_freq[s] >= prot_thr) ? 1 : 0);
+                const uint64_t age = ld.slot_last_use[s];
+                if (tier < best_tier || (tier == best_tier && age < best_age)) {
+                    best_tier = tier;
+                    best_age = age;
+                    victim = s;
+                }
+            }
+            if (victim < 0) victim = 0;
 
-        if (++ld.evict_count % 256 == 0) {
-            for (int s = 0; s < ld.num_vram_slots; ++s) ld.slot_freq[s] >>= 1;
-        }
-        if (ld.expert_in_ram[e]) {
-            ++stats_.hits_ram;
-        } else {
-            ld.expert_in_ram[e] = 1;
-            cold_ids[n_cold++] = e;
-            ++stats_.hits_nvme;
-            ++stats_.ram_experts;
+            if (in_flight_since_clock && compute_stream && ld.slot_last_use[victim] >= *in_flight_since_clock) {
+                need_sync = true;
+            }
+
+            const int old_e = ld.slot_to_expert[victim];
+            if (old_e >= 0) ld.expert_to_slot[old_e] = -1;
+            if (out_updates) {
+                out_updates[j].old_e = old_e;
+                out_updates[j].new_e = e;
+                out_updates[j].slot = victim;
+            }
+
+            ld.slot_to_expert[victim] = e;
+            ld.expert_to_slot[e] = victim;
+            ld.slot_last_use[victim] = ++step_clock_;
+            ld.slot_freq[victim] = transient ? 1u : (miss_cnts ? std::min<uint32_t>(uint32_t(miss_cnts[j]), 16u) : 4u);
+            out_slots[j] = victim;
+
+            if (++ld.evict_count % 256 == 0) {
+                for (int s = 0; s < ld.num_vram_slots; ++s) ld.slot_freq[s] >>= 1;
+            }
+            if (ld.expert_in_ram[e]) {
+                ++stats_.hits_ram;
+            } else {
+                ld.expert_in_ram[e] = 1;
+                cold_ids[n_cold++] = e;
+                ++stats_.hits_nvme;
+                ++stats_.ram_experts;
+            }
         }
     }
     stats_.ram_bytes = std::max(ram_prefetched_bytes_.load(std::memory_order_relaxed),
@@ -1200,12 +1436,14 @@ void NemoChonkMoePool::resolve_m1_slots_gpu(
     const auto& ld = layers_[layer_idx];
     const int E = cfg_.moe_num_experts;
     const int K = cfg_.moe_top_k;
+    const uint32_t* d_sup = d_super_expert_mask_ ? (d_super_expert_mask_ + size_t(layer_idx) * 16) : nullptr;
     nemochonk_moe_m1_resolve_slots_kernel<<<1, 1, 0, compute_stream>>>(
         d_topk_ids, d_topk_weights,
         d_expert_to_slot_ + size_t(layer_idx) * size_t(E),
+        d_sup,
         ld.vram_base, ld.packed_bytes,
         ld.off_w1_q, ld.off_w1_s, ld.off_w2_q, ld.off_w2_s,
-        K, E, tail_skip_thresh_,
+        K, E, tail_skip_thresh_, s2_redirect_thresh_,
         &d_m1_desc_[0],
         reinterpret_cast<MoeM1RouteResDev*>(d_route_res_));
     HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -1272,6 +1510,8 @@ void NemoChonkMoePool::finish_m1_layer(
 
     const int hit_k = h_route_res_->hit_k;
     const int miss_k = h_route_res_->miss_k;
+    stats_.s2_redirects += uint64_t(h_route_res_->s2_redirects);
+    stats_.tail_skips   += uint64_t(h_route_res_->tail_skips);
 
     std::vector<uint8_t> active_mask(size_t(E), 0);
     for (int i = 0; i < hit_k; ++i) {
@@ -1285,7 +1525,12 @@ void NemoChonkMoePool::finish_m1_layer(
         ++stats_.hits_vram;
     }
 
-    if (miss_k <= 0) return;
+    if (miss_k <= 0) {
+        if (ld.pure_lru && hit_k > 0) {
+            touch_pure_lru_hits(ld, h_route_res_->hit_ids, hit_k);
+        }
+        return;
+    }
 
     int cpu_ids[16], cpu_k = 0;
     float cpu_w[16];
@@ -1335,7 +1580,12 @@ void NemoChonkMoePool::finish_m1_layer(
         HF_CUDA_CHECK(cudaPeekAtLastError());
     }
 
-    if (gpu_k <= 0) return;
+    if (gpu_k <= 0) {
+        if (ld.pure_lru && hit_k > 0) {
+            touch_pure_lru_hits(ld, h_route_res_->hit_ids, hit_k);
+        }
+        return;
+    }
 
     int miss_slots[16];
     promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask.data(), 0,
@@ -1422,27 +1672,105 @@ void NemoChonkMoePool::finish_layer(
 
     if (M == 1) {
         std::vector<uint8_t> active_mask(size_t(E), 0);
-        int hit_slots[16], hit_k = 0;
+        const int eff_k = std::min(K, 16);
+        float max_w = 0.0f;
+        int top1_k = -1, top2_k = -1;
+        float top1_w = -1.0f, top2_w = -1.0f;
+        for (int k = 0; k < eff_k; ++k) {
+            const int e = h_topk_ids_[k];
+            if (e < 0 || e >= E) continue;
+            const float w = h_topk_w_[k];
+            if (w > max_w) max_w = w;
+            if (w > top1_w) {
+                top2_w = top1_w; top2_k = top1_k;
+                top1_w = w;      top1_k = k;
+            } else if (w > top2_w) {
+                top2_w = w;      top2_k = k;
+            }
+        }
+
+        int hit_slots[16], hit_ids[16], hit_k = 0;
         float hit_w[16];
         int miss_ids[16], miss_k = 0;
         float miss_w[16];
+        bool miss_prot[16];
+        float hit_w_sum = 0.0f, miss_w_sum = 0.0f;
+        int best_hit_idx = 0;
 
-        for (int k = 0; k < K; ++k) {
+        for (int k = 0; k < eff_k; ++k) {
             const int e = h_topk_ids_[k];
-            if (e >= 0 && e < E) active_mask[e] = 1;
+            const float w = h_topk_w_[k];
             const int s = (e >= 0 && e < E) ? ld.expert_to_slot[e] : -1;
             if (s >= 0) {
+                active_mask[e] = 1;
                 ld.slot_last_use[s] = ++step_clock_;
                 ld.slot_freq[s] = std::min<uint32_t>(ld.slot_freq[s] + 4u, 64u);
                 hit_slots[hit_k] = s;
-                hit_w[hit_k] = h_topk_w_[k];
+                hit_ids[hit_k] = e;
+                hit_w[hit_k] = w;
+                if (hit_k == 0 || w > hit_w[best_hit_idx]) best_hit_idx = hit_k;
+                hit_w_sum += w;
                 ++hit_k;
                 ++stats_.hits_vram;
             } else if (e >= 0 && e < E) {
+                const bool is_top2 = (k == top1_k || k == top2_k);
+                const bool is_super = (e < 512) && (((ld.super_mask[e >> 5] >> (e & 31)) & 1u) != 0u);
                 miss_ids[miss_k] = e;
-                miss_w[miss_k] = h_topk_w_[k];
+                miss_w[miss_k] = w;
+                miss_prot[miss_k] = (is_top2 || is_super);
+                miss_w_sum += w;
                 ++miss_k;
             }
+        }
+
+        if (s2_redirect_thresh_ > 0.0f && hit_k >= 4 && miss_k > 0) {
+            const float s2_cut = s2_redirect_thresh_ * max_w;
+            int kept_m = 0;
+            for (int i = 0; i < miss_k; ++i) {
+                if (!miss_prot[i] && miss_w[i] < s2_cut) {
+                    hit_w[best_hit_idx] += miss_w[i];
+                    hit_w_sum += miss_w[i];
+                    miss_w_sum -= miss_w[i];
+                    ++stats_.s2_redirects;
+                } else {
+                    miss_ids[kept_m] = miss_ids[i];
+                    miss_w[kept_m] = miss_w[i];
+                    miss_prot[kept_m] = miss_prot[i];
+                    ++kept_m;
+                }
+            }
+            miss_k = kept_m;
+        }
+
+        float renorm = 1.0f;
+        if (tail_skip_thresh_ > 0.0f && miss_k > 0 && hit_k >= 4) {
+            int kept_m = 0;
+            float kept_w_sum = hit_w_sum;
+            for (int i = 0; i < miss_k; ++i) {
+                if (!miss_prot[i] && miss_w[i] < tail_skip_thresh_) {
+                    ++stats_.tail_skips;
+                } else {
+                    miss_ids[kept_m] = miss_ids[i];
+                    miss_w[kept_m] = miss_w[i];
+                    miss_prot[kept_m] = miss_prot[i];
+                    kept_w_sum += miss_w[i];
+                    ++kept_m;
+                }
+            }
+            if (kept_m < miss_k && kept_w_sum > 1e-6f) {
+                renorm = (hit_w_sum + miss_w_sum) / kept_w_sum;
+                miss_k = kept_m;
+            }
+        }
+
+        for (int i = 0; i < hit_k; ++i) hit_w[i] *= renorm;
+        for (int i = 0; i < miss_k; ++i) {
+            miss_w[i] *= renorm;
+            active_mask[miss_ids[i]] = 1;
+        }
+
+        if (ld.pure_lru && miss_k == 0 && hit_k > 0) {
+            touch_pure_lru_hits(ld, hit_ids, hit_k);
         }
 
         launch_mxfp4_quant_act_int8(d_x_f32, d_x_q_m1_, d_x_s_m1_, 1, L, compute_stream);
@@ -1533,37 +1861,80 @@ void NemoChonkMoePool::finish_layer(
         HF_CUDA_CHECK(cudaMemsetAsync(d_y_out_f32, 0, size_t(M) * size_t(L) * sizeof(float), compute_stream));
     }
 
-    if (tail_skip_thresh_ > 0.0f) {
+    if (s2_redirect_thresh_ > 0.0f || tail_skip_thresh_ > 0.0f) {
         for (int m = 0; m < M; ++m) {
-            int hits_m = 0;
+            int hits_m = 0, miss_m = 0;
+            int best_hit_k = -1;
+            float best_hit_w = -1.0f;
+            float max_w = 0.0f;
+            int top1_k = -1, top2_k = -1;
+            float top1_w = -1.0f, top2_w = -1.0f;
             float hit_sum = 0.0f, total_sum = 0.0f;
             for (int k = 0; k < K; ++k) {
                 const int e = h_topk_ids_[m * K + k];
                 const float w = h_topk_w_[m * K + k];
                 if (e >= 0 && e < E) {
                     total_sum += w;
-                    if (ld.expert_to_slot[e] >= 0) { ++hits_m; hit_sum += w; }
+                    if (w > max_w) max_w = w;
+                    if (w > top1_w) {
+                        top2_w = top1_w; top2_k = top1_k;
+                        top1_w = w;      top1_k = k;
+                    } else if (w > top2_w) {
+                        top2_w = w;      top2_k = k;
+                    }
+                    if (ld.expert_to_slot[e] >= 0) {
+                        ++hits_m;
+                        hit_sum += w;
+                        if (best_hit_k < 0 || w > best_hit_w) {
+                            best_hit_w = w;
+                            best_hit_k = k;
+                        }
+                    } else {
+                        ++miss_m;
+                    }
                 }
             }
-            if (hits_m >= 4) {
-                float kept_sum = hit_sum;
-                bool skipped_any = false;
-                for (int k = 0; k < K; ++k) {
-                    const int e = h_topk_ids_[m * K + k];
-                    const float w = h_topk_w_[m * K + k];
-                    if (e >= 0 && e < E && ld.expert_to_slot[e] < 0) {
-                        if (w < tail_skip_thresh_) {
-                            h_topk_ids_[m * K + k] = -1;
-                            skipped_any = true;
-                        } else {
-                            kept_sum += w;
+            if (hits_m >= 4 && miss_m > 0) {
+                if (s2_redirect_thresh_ > 0.0f && best_hit_k >= 0) {
+                    const float s2_cut = s2_redirect_thresh_ * max_w;
+                    for (int k = 0; k < K; ++k) {
+                        const int e = h_topk_ids_[m * K + k];
+                        const float w = h_topk_w_[m * K + k];
+                        if (e >= 0 && e < E && ld.expert_to_slot[e] < 0) {
+                            const bool is_top2 = (k == top1_k || k == top2_k);
+                            const bool is_super = (e < 512) && (((ld.super_mask[e >> 5] >> (e & 31)) & 1u) != 0u);
+                            if (!is_top2 && !is_super && w < s2_cut) {
+                                h_topk_w_[m * K + best_hit_k] += w;
+                                hit_sum += w;
+                                h_topk_ids_[m * K + k] = -1;
+                                ++stats_.s2_redirects;
+                            }
                         }
                     }
                 }
-                if (skipped_any && kept_sum > 1e-6f) {
-                    const float renorm = total_sum / kept_sum;
+                if (tail_skip_thresh_ > 0.0f) {
+                    float kept_sum = hit_sum;
+                    bool skipped_any = false;
                     for (int k = 0; k < K; ++k) {
-                        if (h_topk_ids_[m * K + k] >= 0) h_topk_w_[m * K + k] *= renorm;
+                        const int e = h_topk_ids_[m * K + k];
+                        const float w = h_topk_w_[m * K + k];
+                        if (e >= 0 && e < E && ld.expert_to_slot[e] < 0) {
+                            const bool is_top2 = (k == top1_k || k == top2_k);
+                            const bool is_super = (e < 512) && (((ld.super_mask[e >> 5] >> (e & 31)) & 1u) != 0u);
+                            if (!is_top2 && !is_super && w < tail_skip_thresh_) {
+                                h_topk_ids_[m * K + k] = -1;
+                                skipped_any = true;
+                                ++stats_.tail_skips;
+                            } else {
+                                kept_sum += w;
+                            }
+                        }
+                    }
+                    if (skipped_any && kept_sum > 1e-6f) {
+                        const float renorm = total_sum / kept_sum;
+                        for (int k = 0; k < K; ++k) {
+                            if (h_topk_ids_[m * K + k] >= 0) h_topk_w_[m * K + k] *= renorm;
+                        }
                     }
                 }
             }
@@ -1749,6 +2120,13 @@ void NemoChonkMoePool::finish_layer(
         }
     } else {
         promote_misses = misses;
+    }
+
+    if (ld.pure_lru && !hits.empty()) {
+        const size_t first_wave = std::min(size_t(WAVE_SLOTS), promote_misses.size());
+        if (promote_misses.empty() || int(hits.size()) + int(first_wave) > ld.num_vram_slots) {
+            touch_pure_lru_hits(ld, hits.data(), int(hits.size()));
+        }
     }
 
     bool promoted_any = false;

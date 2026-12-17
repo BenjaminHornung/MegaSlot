@@ -145,7 +145,8 @@ void launch_gdp_compute_gates(
     float* g_out,
     float* beta_out,
     int M, int V_HEADS, int num_householder,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float decay_shift = 0.0f);
 
 // GDP Householder-R recurrence with state [H_V, DV, DK] FP32.
 // qkv_convolved [M, H_QK*DK + H_QK*R*DK + H_V*R*DV]: head-major, Householder-inner for k [h,u,dk] and v [h,u,dv].
@@ -170,6 +171,27 @@ void launch_gdp_mamba2_gate_and_norm(
     const float* o_norm_w,
     int M, int V_HEADS, int DV, float eps,
     cudaStream_t stream);
+
+// STATETIER Value-Axis INT8 GDP state compression/decompression:
+// state_f32 is [num_heads_total, DV, DK]. Each (head_idx, dk) row of DV floats
+// stores an IEEE-754 FP16 scale = max(amax / 127.0f, 1e-8f) and INT8 elements.
+void launch_gdp_state_quant_vaxis_i8(
+    const float* state_f32,
+    int8_t* out_q,
+    uint16_t* out_scale_f16,
+    int num_heads_total,
+    int DK,
+    int DV,
+    cudaStream_t stream = nullptr);
+
+void launch_gdp_state_dequant_vaxis_i8(
+    const int8_t* q_in,
+    const uint16_t* scale_f16,
+    float* out_state_f32,
+    int num_heads_total,
+    int DK,
+    int DV,
+    cudaStream_t stream = nullptr);
 
 // ============================================================================
 // 4. DSA Sparse MQA + FP8 KV/Indexer (n_heads=16, n_kv_heads=1, D=256)
@@ -332,7 +354,8 @@ void gdp_compute_gates_cpu(
     float lower_bound,
     float* g_out,
     float* beta_out,
-    int M, int V_HEADS, int num_householder);
+    int M, int V_HEADS, int num_householder,
+    float decay_shift = 0.0f);
 
 void gdp_recurrence_h3_cpu(
     const float* qkv_convolved,
@@ -349,6 +372,22 @@ void gdp_mamba2_gate_and_norm_cpu(
     const float* z_gate_f32,
     const float* o_norm_w,
     int M, int V_HEADS, int DV, float eps);
+
+void gdp_state_quant_vaxis_i8_cpu(
+    const float* state_f32,
+    int8_t* out_q,
+    uint16_t* out_scale_f16,
+    int num_heads_total,
+    int DK,
+    int DV);
+
+void gdp_state_dequant_vaxis_i8_cpu(
+    const int8_t* q_in,
+    const uint16_t* scale_f16,
+    float* out_state_f32,
+    int num_heads_total,
+    int DK,
+    int DV);
 
 void dsa_kv_quant_store_fp8_cpu(
     const float* k_in,

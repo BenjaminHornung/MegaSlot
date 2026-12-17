@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace hf {
 namespace nemochonk {
@@ -365,6 +366,10 @@ void launch_mxfp4_moe_w1_clamped_relu2_m1(
     float clamp_scale,
     cudaStream_t stream);
 
+// Cached env threshold for W2 Squared-ReLU group/slice zero-skipping
+// (NEFON_NEMOCHONK_W2_ACT_THRESH, default 0.0f).
+float nemochonk_w2_act_thresh_env();
+
 void launch_mxfp4_moe_w2_accum_m1(
     const Mxfp4MoeM1Desc* d_desc,
     const int32_t* d_num_active,
@@ -375,7 +380,8 @@ void launch_mxfp4_moe_w2_accum_m1(
     int L,
     int FF,
     cudaStream_t stream,
-    bool add_to_y = false);
+    bool add_to_y = false,
+    float act_zero_thresh = 0.0f);
 
 // ============================================================================
 // MoE M > 1 Grouped Kernels
@@ -425,7 +431,148 @@ void launch_mxfp4_moe_grouped_w2_accum(
     const float* inter_s = nullptr,
     const Mxfp4MoeExpertDesc* h_experts = nullptr,
     __nv_bfloat16* d_scratch_bf16 = nullptr,
-    cublasHandle_t cublas = nullptr);
+    cublasHandle_t cublas = nullptr,
+    float act_zero_thresh = 0.0f);
+
+// ============================================================================
+// OPT-GEMM-04: MXFP4-Screened LM-Head (2-Stage Exact Top-1 Argmax)
+// ============================================================================
+
+struct NemoChonkLmHeadScreen {
+    uint8_t* d_w_q = nullptr; // [V, H / 2] packed MXFP4 E2M1
+    uint8_t* d_w_s = nullptr; // [V, H / 32] UE8M0 scales
+    int V = 0;
+    int H = 0;
+
+    NemoChonkLmHeadScreen() = default;
+    ~NemoChonkLmHeadScreen() { release(); }
+    NemoChonkLmHeadScreen(const NemoChonkLmHeadScreen&) = delete;
+    NemoChonkLmHeadScreen& operator=(const NemoChonkLmHeadScreen&) = delete;
+
+    bool valid() const {
+        return d_w_q != nullptr && d_w_s != nullptr && V > 0 && H > 0 && (H & 31) == 0;
+    }
+
+    size_t gpu_vram_bytes() const {
+        if (d_w_q == nullptr || d_w_s == nullptr || V <= 0 || H <= 0) return 0;
+        return static_cast<size_t>(V) * static_cast<size_t>(H >> 1)
+             + static_cast<size_t>(V) * static_cast<size_t>(H >> 5);
+    }
+
+    void release();
+};
+
+// Cached env toggle for MXFP4 LM-head screening (NEFON_NEMOCHONK_LM_SCREEN, default false).
+bool nemochonk_lm_screen_env_enabled();
+
+// Quantizes host BF16 [V, H] (H % 32 == 0) to compact native MXFP4 [V, H/2] + [V, H/32]
+// (~408 MiB for 262144x3072) and uploads to VRAM. Returns false cleanly on invalid args or OOM.
+bool build_nemochonk_lm_head_screen(
+    const uint16_t* w_bf16_host,
+    int V,
+    int H,
+    NemoChonkLmHeadScreen& out,
+    cudaStream_t stream = nullptr);
+
+size_t nemochonk_lm_head_screen_scratch_bytes(int V, int H = 0);
+
+// Phase 1: Quantize x_f32 -> INT8 per-32 + W4A8 MXFP4 score over all V rows -> top-K (<= 256) IDs.
+// Phase 2: Exact BF16 or MXFP8 dot-product rescore of ONLY those K candidate rows -> d_out_tok_i32[0].
+void launch_nemochonk_lm_head_screen_argmax(
+    const NemoChonkLmHeadScreen& screen,
+    const MatrixWeight& exact_lm_head,
+    const float* x_f32,
+    float* d_scratch_f32,
+    int32_t* d_out_tok_i32,
+    cudaStream_t stream = nullptr,
+    int top_k_candidates = 256);
+
+// ============================================================================
+// NanoSpec Sub-Vocab INT8 MTP-3 LM-Head (Unrotated Embeddings/Head)
+// ============================================================================
+
+bool nemochonk_mtp_nanospec_env_enabled();
+int  nemochonk_mtp_nanospec_env_cap();
+int  nemochonk_mtp_nanospec_normalize_cap(int raw_cap);
+
+struct NemoChonkMtpNanoSpec {
+    static constexpr int    DEFAULT_CAP       = 3072;
+    static constexpr int    MIN_CAP           = 512;
+    static constexpr int    MAX_CAP           = 8192;
+    static constexpr int    DEFAULT_CORE_SIZE = 512;
+    static constexpr size_t SCRATCH_BYTES_MIN = 32768;
+
+    // Active GPU sub-vocab buffers:
+    int8_t*  d_w_i8             = nullptr; // [cap, hidden_size] symmetric per-row INT8
+    float*   d_scales           = nullptr; // [cap] FP32 per-row scale (amax / 127.0f)
+    int32_t* d_active_to_global = nullptr; // [cap] global vocab token ID per active slot
+
+    int vocab_size        = 0;
+    int hidden_size       = 0;
+    int cap               = 0;
+    int static_core_count = 0;
+    int active_count      = 0;
+    int fifo_cursor       = 0;
+
+    // Full-vocab quantized shadow table stored strictly in Host RAM:
+    std::vector<int8_t> h_w_i8;   // [vocab_size, hidden_size]
+    std::vector<float>  h_scales; // [vocab_size]
+
+    // O(1) host lookup tables for deduplication and FIFO replacement in [static_core_count .. cap):
+    std::vector<int32_t> global_to_slot; // [vocab_size], -1 if not currently in active GPU sub-vocab
+    std::vector<int32_t> slot_to_global; // [cap], -1 if slot empty
+
+    // Pinned host staging ring for asynchronous H2D row uploads (pageable fallback if needed):
+    int8_t*      h_stage_w_i8      = nullptr;
+    float*       h_stage_scales    = nullptr;
+    int32_t*     h_stage_gids      = nullptr;
+    int          stage_cap         = 0;
+    int          stage_cursor      = 0;
+    bool         stage_pinned      = false;
+    cudaEvent_t  ev_stage_done     = nullptr;
+    cudaStream_t last_stage_stream = nullptr;
+    bool         stage_in_flight   = false;
+
+    NemoChonkMtpNanoSpec() = default;
+    ~NemoChonkMtpNanoSpec() { release(); }
+    NemoChonkMtpNanoSpec(const NemoChonkMtpNanoSpec&) = delete;
+    NemoChonkMtpNanoSpec& operator=(const NemoChonkMtpNanoSpec&) = delete;
+
+    bool valid() const {
+        return d_w_i8 != nullptr && d_scales != nullptr && d_active_to_global != nullptr &&
+               vocab_size > 0 && hidden_size > 0 && cap > 0 && active_count > 0;
+    }
+
+    size_t gpu_vram_bytes() const {
+        if (d_w_i8 == nullptr || cap <= 0 || hidden_size <= 0) return 0;
+        return static_cast<size_t>(cap) * static_cast<size_t>(hidden_size) * sizeof(int8_t)
+             + static_cast<size_t>(cap) * sizeof(float)
+             + static_cast<size_t>(cap) * sizeof(int32_t);
+    }
+
+    void seed_static_core(cudaStream_t stream = nullptr, int target_core = DEFAULT_CORE_SIZE);
+    int  ingest_tokens(const int64_t* ids, int n, cudaStream_t stream = nullptr);
+    void release();
+
+private:
+    void upload_slot_range(int slot_begin, int count, cudaStream_t stream);
+};
+
+bool build_nemochonk_mtp_nanospec(
+    const uint16_t* w_bf16_host,
+    int V,
+    int H,
+    NemoChonkMtpNanoSpec& head,
+    cudaStream_t stream = nullptr,
+    int cap_override = 0,
+    bool force_enable = false);
+
+void launch_nemochonk_mtp_nanospec_argmax(
+    const float* x_f32,
+    const NemoChonkMtpNanoSpec& head,
+    float* d_scratch_f32,
+    int32_t* d_out_tok_i32,
+    cudaStream_t stream = nullptr);
 
 } // namespace nemochonk
 } // namespace hf

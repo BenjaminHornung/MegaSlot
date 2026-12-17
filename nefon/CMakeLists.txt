@@ -384,6 +384,7 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_gdn_conv_sweep_fuse.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hc_int4_parity.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_nemochonk_gpu_parity.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_nemochonk_gpu_bench.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)
@@ -464,6 +465,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)
     add_test(NAME nemochonk_gpu_parity COMMAND test_nemochonk_gpu_parity)
     set_tests_properties(nemochonk_gpu_parity PROPERTIES LABELS "gpu")
+
+    add_executable(test_nemochonk_gpu_bench tests/test_nemochonk_gpu_bench.cu)
+    target_link_libraries(test_nemochonk_gpu_bench PRIVATE nefon_core)
+    add_test(NAME nemochonk_gpu_bench COMMAND test_nemochonk_gpu_bench)
+    set_tests_properties(nemochonk_gpu_bench PROPERTIES LABELS "gpu")
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

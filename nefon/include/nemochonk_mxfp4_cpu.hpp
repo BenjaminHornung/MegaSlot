@@ -8,6 +8,10 @@ namespace nemochonk {
 // Runtime + compile-time check for AVX-512F + AVX-512BW + AVX-512VL support.
 bool has_avx512_mxfp4() noexcept;
 
+// Cached activation threshold for W2 Squared-ReLU group/half-block zero-skipping
+// (NEFON_NEMOCHONK_W2_ACT_THRESH, default 0.0f).
+float nemochonk_cpu_w2_act_thresh_env() noexcept;
+
 // Single-row MXFP4 dot product: w_q_row [K/2] (E2M1), w_s_row [K/32] (UE8M0), x [K] (FP32).
 float mxfp4_vec_dot_scalar(
     const uint8_t* w_q_row,
@@ -61,6 +65,7 @@ void mxfp4_moe_w1_clamped_relu2_rows_cpu(
 
 // Row-range MoE W2 weighted accumulation on CPU:
 //   y_out[d] = sum_{e=0}^{num_experts-1} weights[e] * dot(w2_ptrs[e][d], inter_all[e]) for d in [d0, d1).
+//   act_zero_thresh < 0 resolves via cached nemochonk_cpu_w2_act_thresh_env().
 void mxfp4_moe_w2_accum_rows_cpu(
     const uint8_t* const* w2_q_ptrs,
     const uint8_t* const* w2_s_ptrs,
@@ -71,7 +76,8 @@ void mxfp4_moe_w2_accum_rows_cpu(
     int d0,
     int d1,
     int L,
-    int FF) noexcept;
+    int FF,
+    float act_zero_thresh = -1.0f) noexcept;
 
 // Row-tile MoE W1 + ClampedReLU2 on CPU:
 //   h_tile_out[j] = clamped_relu2(dot(w1[j], x_latent), clamp_scale) for j in [row_begin, row_end).
@@ -86,8 +92,9 @@ void mxfp4_moe_w1_clamped_relu2_tile_cpu(
     float clamp_scale,
     float* h_tile_out) noexcept;
 
-// Row-tile MoE W2 weighted accumulation on CPU with zero-block skipping on h_full:
+// Row-tile MoE W2 weighted accumulation on CPU with 32-group + 16-half-block zero-skip on h_full:
 //   out_accum_tile[d] += weight * dot(w2[d], h_full) for d in [out_row_begin, out_row_end).
+//   act_zero_thresh < 0 resolves via cached nemochonk_cpu_w2_act_thresh_env().
 void mxfp4_moe_w2_accum_tile_cpu(
     const uint8_t* w2_q,
     const uint8_t* w2_s,
@@ -96,7 +103,8 @@ void mxfp4_moe_w2_accum_tile_cpu(
     int out_row_begin,
     int out_row_end,
     float weight,
-    float* out_accum_tile) noexcept;
+    float* out_accum_tile,
+    float act_zero_thresh = -1.0f) noexcept;
 
 // Single-expert MoE W1 + ClampedReLU2 + W2 accumulation on CPU for hidden rows [row_begin, row_end):
 //   Computes h_buf[j] = clamped_relu2(dot(w1[j], x_latent), clamp_scale) for j in [row_begin, row_end),
@@ -115,11 +123,12 @@ void mxfp4_moe_expert_tile_cpu(
     int row_begin,
     int row_end,
     float* h_buf,
-    float* out_accum) noexcept;
+    float* out_accum,
+    float act_zero_thresh = -1.0f) noexcept;
 
 // Multi-token (M <= 4 strip-batched) single-expert MoE W1 + ClampedReLU2 + W2 accumulation on CPU:
 //   Reuses each loaded MXFP4 w1/w2 weight block across up to 4 tokens simultaneously with L1-hot
-//   hidden tiling and joint zero-block skipping. Accumulates into out_batch[m * latent_dim + d] += ...
+//   hidden tiling and joint 32-group + 16-half-block zero-skip. Accumulates into out_batch[m * latent_dim + d] += ...
 //   (caller zero-initializes out_batch; weights may be nullptr for unit weight).
 void mxfp4_moe_expert_batch_cpu(
     const uint8_t* w1_q,
@@ -132,7 +141,8 @@ void mxfp4_moe_expert_batch_cpu(
     int latent_dim,
     int hidden_dim,
     float clamp_scale,
-    float* out_batch) noexcept;
+    float* out_batch,
+    float act_zero_thresh = -1.0f) noexcept;
 
 } // namespace nemochonk
 } // namespace hf
