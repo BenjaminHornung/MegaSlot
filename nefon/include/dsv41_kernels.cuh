@@ -374,6 +374,20 @@ void launch_dsv41_indexer_score_fp4_raw(
     cudaStream_t stream
 );
 
+// Multi-CTA exact radix-histogram Top-K selector (and optional 1-bit-per-block candidate mask).
+// scratch_u32 must have at least tb * 512 uint32 elements (2 KiB/row); bmax_f32 needs tb * nb if compute_cand.
+void launch_dsv41_cand_and_topk_radix(
+    const float* d_scores,       // [tb, clen] (read-only; masked entries <= -1e29f)
+    int t_base, int tb, int clen, int pos0, int ratio,
+    int index_topk,
+    bool compute_cand, int cand_topk_blocks, int cand_block_size,
+    uint8_t* d_cand_mask, int cand_stride,
+    int32_t* d_topk_idx,         // [tb, index_topk]
+    float* d_bmax_f32,           // nullable unless compute_cand && nb > cand_topk_blocks
+    uint32_t* d_radix_scratch,   // [tb * 512]
+    cudaStream_t stream
+);
+
 // Helper kernels for Dsv41Engine (taps, ring writes, odd/even ratio=2 compressor boundary, DSpark Markov+Conf)
 void launch_dsv41_hc_mean(
     const float* d_h_f32,   // [T, hc, H]

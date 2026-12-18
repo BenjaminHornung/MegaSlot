@@ -1361,6 +1361,318 @@ __global__ void k_dsv41_cand_and_topk(
     }
 }
 
+
+// ============================================================================
+// 6b. Multi-CTA Exact Radix-Histogram Top-K (O(N) 4-pass MSB, deterministic tie-break)
+// ============================================================================
+static constexpr int kRadixGrid = 64;
+static constexpr int kRadixScratchStride = 512; // 256 hist + 8 state + 64 eq_blk + 64 eq_off
+
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__global__ void k_dsv41_radix_init(
+    uint32_t* __restrict__ scratch, int32_t* __restrict__ out_idx,
+    int tb, int K
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= tb) return;
+    uint32_t* sc = scratch + static_cast<size_t>(r) * kRadixScratchStride;
+    for (int i = tid; i < kRadixScratchStride; i += 256) sc[i] = 0u;
+    if (tid == 0) sc[256 + 1] = static_cast<uint32_t>(K); // rem_k
+    if (out_idx != nullptr) {
+        int32_t* o = out_idx + static_cast<size_t>(r) * K;
+        for (int i = tid; i < K; i += 256) o[i] = -1;
+    }
+}
+
+__global__ void k_dsv41_radix_hist(
+    const float* __restrict__ scores, int n_elems,
+    uint32_t* __restrict__ scratch, int tb, int shift, uint32_t mask
+) {
+    const int g = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (r >= tb) return;
+    __shared__ uint32_t sh[256];
+    sh[tid] = 0u;
+    __syncthreads();
+
+    uint32_t* sc = scratch + static_cast<size_t>(r) * kRadixScratchStride;
+    const uint32_t pref = sc[256 + 0];
+    const int chunk = (n_elems + kRadixGrid - 1) / kRadixGrid;
+    const int c0 = g * chunk;
+    const int c1 = min(n_elems, c0 + chunk);
+    const float* row = scores + static_cast<size_t>(r) * n_elems;
+    for (int i = c0 + tid; i < c1; i += 256) {
+        const uint32_t u = float_to_ordered_u32(row[i]);
+        if ((u & mask) == pref) {
+            atomicAdd(&sh[(u >> shift) & 255u], 1u);
+        }
+    }
+    __syncthreads();
+    if (sh[tid] != 0u) atomicAdd(&sc[tid], sh[tid]);
+}
+
+__global__ void k_dsv41_radix_pick(uint32_t* __restrict__ scratch, int tb, int shift) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= tb) return;
+    __shared__ uint32_t sh[256];
+    uint32_t* sc = scratch + static_cast<size_t>(r) * kRadixScratchStride;
+    sh[tid] = sc[tid];
+    sc[tid] = 0u;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t rem = sc[256 + 1];
+        for (int b = 255; b >= 0; --b) {
+            const uint32_t c = sh[b];
+            if (rem <= c) {
+                sc[256 + 0] |= (static_cast<uint32_t>(b) << shift);
+                sc[256 + 1] = rem;
+                break;
+            }
+            rem -= c;
+        }
+    }
+}
+
+template <bool kWriteMask>
+__global__ void k_dsv41_radix_gather_gt(
+    const float* __restrict__ scores, int n_elems,
+    uint32_t* __restrict__ scratch, int tb, int K,
+    uint32_t min_valid_u,
+    int32_t* __restrict__ out_idx,
+    uint8_t* __restrict__ cand_out, int cand_stride
+) {
+    const int g = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (r >= tb) return;
+    __shared__ uint32_t s_eq;
+    if (tid == 0) s_eq = 0u;
+    __syncthreads();
+
+    uint32_t* sc = scratch + static_cast<size_t>(r) * kRadixScratchStride;
+    const uint32_t thresh = sc[256 + 0];
+    const int chunk = (n_elems + kRadixGrid - 1) / kRadixGrid;
+    const int c0 = g * chunk;
+    const int c1 = min(n_elems, c0 + chunk);
+    const float* row = scores + static_cast<size_t>(r) * n_elems;
+    uint32_t* crow = kWriteMask ? reinterpret_cast<uint32_t*>(cand_out + static_cast<size_t>(r) * cand_stride) : nullptr;
+    int32_t* oidx = kWriteMask ? nullptr : (out_idx + static_cast<size_t>(r) * K);
+
+    for (int i = c0 + tid; i < c1; i += 256) {
+        const uint32_t u = float_to_ordered_u32(row[i]);
+        if (u > min_valid_u) {
+            if (u > thresh) {
+                const uint32_t pos = atomicAdd(&sc[256 + 2], 1u);
+                if (kWriteMask) {
+                    atomicOr(&crow[i >> 5], 1u << (i & 31));
+                } else if (pos < static_cast<uint32_t>(K)) {
+                    oidx[pos] = i;
+                }
+            } else if (u == thresh) {
+                atomicAdd(&s_eq, 1u);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) sc[264 + g] = s_eq;
+}
+
+__global__ void k_dsv41_radix_scan_eq(uint32_t* __restrict__ scratch, int tb, int K, uint32_t min_valid_u) {
+    const int r = blockIdx.x;
+    if (r >= tb || threadIdx.x != 0) return;
+    uint32_t* sc = scratch + static_cast<size_t>(r) * kRadixScratchStride;
+    const uint32_t thresh = sc[256 + 0];
+    const uint32_t gt_cnt = sc[256 + 2];
+    const uint32_t need = (thresh > min_valid_u && gt_cnt < static_cast<uint32_t>(K))
+                          ? (static_cast<uint32_t>(K) - gt_cnt) : 0u;
+    sc[256 + 3] = need;
+    uint32_t acc = 0u;
+    for (int g = 0; g < kRadixGrid; ++g) {
+        sc[328 + g] = acc;
+        acc += sc[264 + g];
+    }
+}
+
+template <bool kWriteMask>
+__global__ void k_dsv41_radix_gather_eq(
+    const float* __restrict__ scores, int n_elems,
+    uint32_t* __restrict__ scratch, int tb, int K,
+    int32_t* __restrict__ out_idx,
+    uint8_t* __restrict__ cand_out, int cand_stride
+) {
+    const int g = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (r >= tb) return;
+    uint32_t* sc = scratch + static_cast<size_t>(r) * kRadixScratchStride;
+    const uint32_t eq_need = sc[256 + 3];
+    const uint32_t base_taken = sc[328 + g];
+    const uint32_t blk_cnt = sc[264 + g];
+    if (base_taken >= eq_need || blk_cnt == 0u) return;
+
+    const uint32_t want_here = min(blk_cnt, eq_need - base_taken);
+    const uint32_t thresh = sc[256 + 0];
+    const uint32_t gt_cnt = sc[256 + 2];
+    const int chunk = (n_elems + kRadixGrid - 1) / kRadixGrid;
+    const int c0 = g * chunk;
+    const int c1 = min(n_elems, c0 + chunk);
+    const float* row = scores + static_cast<size_t>(r) * n_elems;
+    uint32_t* crow = kWriteMask ? reinterpret_cast<uint32_t*>(cand_out + static_cast<size_t>(r) * cand_stride) : nullptr;
+    int32_t* oidx = kWriteMask ? nullptr : (out_idx + static_cast<size_t>(r) * K);
+
+    __shared__ uint32_t s_wcnt[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    uint32_t emitted = 0u;
+    for (int base = c0; base < c1 && emitted < want_here; base += 256) {
+        const int i = base + tid;
+        const bool hit = (i < c1) && (float_to_ordered_u32(row[i]) == thresh);
+        const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (lane == 0) s_wcnt[warp] = __popc(bmask);
+        __syncthreads();
+        uint32_t woff = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) if (w < warp) woff += s_wcnt[w];
+        if (hit) {
+            const uint32_t rank = emitted + woff + static_cast<uint32_t>(__popc(bmask & ((1u << lane) - 1u)));
+            if (rank < want_here) {
+                if (kWriteMask) atomicOr(&crow[i >> 5], 1u << (i & 31));
+                else oidx[gt_cnt + base_taken + rank] = i;
+            }
+        }
+        uint32_t tot_tile = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot_tile += s_wcnt[w];
+        emitted += tot_tile;
+        __syncthreads();
+    }
+}
+
+__global__ void k_dsv41_compute_bmax(
+    const float* __restrict__ scores, float* __restrict__ bmax,
+    int t_base, int tb, int clen, int nb, int pos0, int ratio, int cand_block_size
+) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (r >= tb || b >= nb) return;
+    const int q_pos = pos0 + t_base + r;
+    const int q_len = (q_pos + 1) / ratio;
+    const int last_blk = (q_len > 0) ? ((q_len - 1) / cand_block_size) : -1;
+    if (b == last_blk) {
+        bmax[static_cast<size_t>(r) * nb + b] = 1e30f;
+        return;
+    }
+    const float* row = scores + static_cast<size_t>(r) * clen;
+    const int k0 = b * cand_block_size;
+    const int k1 = min(clen, k0 + cand_block_size);
+    float mx = -1e30f;
+    for (int k = k0; k < k1; ++k) mx = fmaxf(mx, row[k]);
+    bmax[static_cast<size_t>(r) * nb + b] = mx;
+}
+
+__global__ void k_dsv41_fill_all_cand(
+    uint8_t* __restrict__ cand_out, int cand_stride,
+    int t_base, int tb, int nb, int pos0, int ratio, int cand_block_size
+) {
+    const int w = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    const int n_words = (nb + 31) >> 5;
+    if (r >= tb || w >= n_words) return;
+    const int q_pos = pos0 + t_base + r;
+    const int q_len = (q_pos + 1) / ratio;
+    const int n_valid_b = (q_len + cand_block_size - 1) / cand_block_size;
+    const int full_words = n_valid_b >> 5;
+    uint32_t* crow = reinterpret_cast<uint32_t*>(cand_out + static_cast<size_t>(r) * cand_stride);
+    if (w < full_words) crow[w] = 0xFFFFFFFFu;
+    else if (w == full_words && (n_valid_b & 31) != 0) crow[w] = (1u << (n_valid_b & 31)) - 1u;
+    else crow[w] = 0u;
+}
+
+__global__ void k_dsv41_zero_cand(uint8_t* __restrict__ cand_out, int cand_stride, int tb, int nb) {
+    const int w = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    const int n_words = (nb + 31) >> 5;
+    if (r >= tb || w >= n_words) return;
+    reinterpret_cast<uint32_t*>(cand_out + static_cast<size_t>(r) * cand_stride)[w] = 0u;
+}
+
+__global__ void k_dsv41_fill_all_topk(
+    int32_t* __restrict__ out_idx, int t_base, int tb, int clen, int pos0, int ratio, int index_topk
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (r >= tb || i >= index_topk) return;
+    const int q_pos = pos0 + t_base + r;
+    const int q_len = min(clen, (q_pos + 1) / ratio);
+    out_idx[static_cast<size_t>(r) * index_topk + i] = (i < q_len) ? i : -1;
+}
+
+template <bool kWriteMask>
+static void run_radix_select(
+    const float* d_vals, int n_elems, int tb, int K,
+    uint32_t* d_scratch, int32_t* d_out_idx, uint8_t* d_cand_out, int cand_stride,
+    cudaStream_t stream
+) {
+    const float mv_f = -1e29f;
+    uint32_t mv_u = 0;
+    std::memcpy(&mv_u, &mv_f, sizeof(mv_u));
+    const uint32_t min_valid_u = (mv_u & 0x80000000u) ? ~mv_u : (mv_u | 0x80000000u);
+
+    k_dsv41_radix_init<<<tb, 256, 0, stream>>>(d_scratch, kWriteMask ? nullptr : d_out_idx, tb, K);
+    dim3 hgrid(kRadixGrid, tb);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        const uint32_t mask = (shift == 24) ? 0u : ~((1u << (shift + 8)) - 1u);
+        k_dsv41_radix_hist<<<hgrid, 256, 0, stream>>>(d_vals, n_elems, d_scratch, tb, shift, mask);
+        k_dsv41_radix_pick<<<tb, 256, 0, stream>>>(d_scratch, tb, shift);
+    }
+    k_dsv41_radix_gather_gt<kWriteMask><<<hgrid, 256, 0, stream>>>(
+        d_vals, n_elems, d_scratch, tb, K, min_valid_u, d_out_idx, d_cand_out, cand_stride);
+    k_dsv41_radix_scan_eq<<<tb, 1, 0, stream>>>(d_scratch, tb, K, min_valid_u);
+    k_dsv41_radix_gather_eq<kWriteMask><<<hgrid, 256, 0, stream>>>(
+        d_vals, n_elems, d_scratch, tb, K, d_out_idx, d_cand_out, cand_stride);
+}
+
+void launch_dsv41_cand_and_topk_radix(
+    const float* d_scores, int t_base, int tb, int clen, int pos0, int ratio,
+    int index_topk, bool compute_cand, int cand_topk_blocks, int cand_block_size,
+    uint8_t* d_cand_mask, int cand_stride, int32_t* d_topk_idx,
+    float* d_bmax_f32, uint32_t* d_radix_scratch, cudaStream_t stream
+) {
+    if (tb <= 0) return;
+    if (compute_cand && d_cand_mask != nullptr) {
+        const int nb = (clen + cand_block_size - 1) / cand_block_size;
+        const int n_words = (nb + 31) >> 5;
+        if (nb <= cand_topk_blocks) {
+            k_dsv41_fill_all_cand<<<dim3((n_words + 255) / 256, tb), 256, 0, stream>>>(
+                d_cand_mask, cand_stride, t_base, tb, nb, pos0, ratio, cand_block_size);
+        } else {
+            k_dsv41_zero_cand<<<dim3((n_words + 255) / 256, tb), 256, 0, stream>>>(
+                d_cand_mask, cand_stride, tb, nb);
+            k_dsv41_compute_bmax<<<dim3((nb + 255) / 256, tb), 256, 0, stream>>>(
+                d_scores, d_bmax_f32, t_base, tb, clen, nb, pos0, ratio, cand_block_size);
+            run_radix_select<true>(d_bmax_f32, nb, tb, cand_topk_blocks,
+                                   d_radix_scratch, nullptr, d_cand_mask, cand_stride, stream);
+        }
+    }
+    if (d_topk_idx != nullptr) {
+        if (clen <= index_topk) {
+            k_dsv41_fill_all_topk<<<dim3((index_topk + 255) / 256, tb), 256, 0, stream>>>(
+                d_topk_idx, t_base, tb, clen, pos0, ratio, index_topk);
+        } else {
+            run_radix_select<false>(d_scores, clen, tb, index_topk,
+                                    d_radix_scratch, d_topk_idx, nullptr, 0, stream);
+        }
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_dsv41_indexer_topk_pos(
     cublasHandle_t cublas, const Dsv41IndexerWeights& iw, void* exl3_scratch,
     const half* d_x_f16, const float* d_qr_f32, const float* d_ik_all_f32,
@@ -1420,7 +1732,12 @@ void launch_dsv41_indexer_topk_pos(
     const float w_scale = 1.0f / (std::sqrt(static_cast<float>(hd)) * std::sqrt(static_cast<float>(nh)));
     const size_t avail_score = work_f32_elems - used_elems;
     const int nb = (total_clen + cand_block_size - 1) / cand_block_size;
-    const size_t row_elems = static_cast<size_t>(total_clen) + ((compute_cand && nb > cand_topk_blocks) ? static_cast<size_t>(nb) : 0);
+    const bool need_bmax = (compute_cand && nb > cand_topk_blocks);
+    const size_t base_row = static_cast<size_t>(total_clen) + (need_bmax ? static_cast<size_t>(nb) : 0);
+    const bool allow_radix = (std::getenv("NEFON_DSV41_NO_RADIX_TOPK") == nullptr);
+    const bool use_radix = allow_radix && (total_clen > 2048 || (need_bmax && nb > 2048))
+                        && (avail_score >= base_row + kRadixScratchStride);
+    const size_t row_elems = base_row + (use_radix ? static_cast<size_t>(kRadixScratchStride) : 0);
     if (avail_score < row_elems) {
         throw std::runtime_error("launch_dsv41_indexer_topk: insufficient score+bmax scratch");
     }
@@ -1453,11 +1770,23 @@ void launch_dsv41_indexer_topk_pos(
                 d_scores, static_cast<size_t>(tb) * total_clen * sizeof(float),
                 cudaMemcpyDeviceToDevice, stream));
         }
-        k_dsv41_cand_and_topk<<<tb, 256, 0, stream>>>(
-            d_scores, t0, tb, total_clen, causal_pos0, ratio, index_topk,
-            compute_cand, cand_topk_blocks, cand_block_size,
-            d_cand_mask ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
-            cand_stride, d_topk_idx + static_cast<size_t>(t0) * index_topk);
+        if (use_radix) {
+            float* d_bmax = need_bmax ? (d_scores + static_cast<size_t>(tb) * total_clen) : nullptr;
+            uint32_t* d_rscr = reinterpret_cast<uint32_t*>(
+                d_scores + static_cast<size_t>(tb) * (static_cast<size_t>(total_clen) + (need_bmax ? static_cast<size_t>(nb) : 0)));
+            launch_dsv41_cand_and_topk_radix(
+                d_scores, t0, tb, total_clen, causal_pos0, ratio, index_topk,
+                compute_cand, cand_topk_blocks, cand_block_size,
+                d_cand_mask ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
+                cand_stride, d_topk_idx + static_cast<size_t>(t0) * index_topk,
+                d_bmax, d_rscr, stream);
+        } else {
+            k_dsv41_cand_and_topk<<<tb, 256, 0, stream>>>(
+                d_scores, t0, tb, total_clen, causal_pos0, ratio, index_topk,
+                compute_cand, cand_topk_blocks, cand_block_size,
+                d_cand_mask ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
+                cand_stride, d_topk_idx + static_cast<size_t>(t0) * index_topk);
+        }
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

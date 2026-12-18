@@ -386,6 +386,11 @@ if(BUILD_TESTING)
     add_test(NAME dsv41_fp4_kv_parity COMMAND test_dsv41_fp4_kv_parity)
     set_tests_properties(dsv41_fp4_kv_parity PROPERTIES LABELS "gpu")
 
+    add_executable(test_dsv41_radix_topk_500k tests/test_dsv41_radix_topk_500k.cu)
+    target_link_libraries(test_dsv41_radix_topk_500k PRIVATE nefon_core)
+    add_test(NAME dsv41_radix_topk_500k COMMAND test_dsv41_radix_topk_500k)
+    set_tests_properties(dsv41_radix_topk_500k PROPERTIES LABELS "gpu")
+
     add_executable(test_dsv41_kernels tests/test_dsv41_kernels.cu)
     target_link_libraries(test_dsv41_kernels PRIVATE nefon_core)
     add_test(NAME dsv41_kernels COMMAND test_dsv41_kernels)
