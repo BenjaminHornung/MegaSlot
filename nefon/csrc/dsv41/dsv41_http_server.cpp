@@ -276,6 +276,61 @@ Dsv41HttpServer::Dsv41HttpServer(
     if (cfg_.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
         cfg_.model_id = "deepseek-v4.1-flash-1214";
     }
+    if (cfg_.vision_enabled && !cfg_.model_dir.empty() && Dsv41VisionEncoder::has_vision_weights(cfg_.model_dir)) {
+        vision_available_ = true;
+    }
+}
+
+Dsv41HttpServer::PreparedVisuals Dsv41HttpServer::prepare_visuals(const Dsv41EncodedPrompt& ep) {
+    PreparedVisuals pv;
+    if (ep.image_sources.empty()) {
+        pv.expanded_ids = ep.token_ids;
+        return pv;
+    }
+    if (!vision_available_) {
+        throw std::invalid_argument("Vision encoder is disabled or vision weights are missing");
+    }
+    if (static_cast<int>(ep.image_sources.size()) > cfg_.vision_max_attachments) {
+        throw std::invalid_argument("Too many image attachments");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!vision_) {
+        vision_ = std::make_unique<Dsv41VisionEncoder>();
+        vision_->load(cfg_.model_dir);
+    }
+    VisualSourcePolicy pol;
+    pol.allow_data_uri = true;
+    pol.allow_http = cfg_.vision_allow_http;
+    pol.allow_local_file = cfg_.vision_allow_local_files;
+
+    std::vector<Dsv41EncodedImage> imgs;
+    imgs.reserve(ep.image_sources.size());
+    for (const auto& src : ep.image_sources) {
+        imgs.push_back(vision_->encode_image(src, pol, engine_.weights().gpus()));
+    }
+
+    const int32_t img_tid = tok_.image_token_id();
+    const int H = engine_.config().hidden_size;
+    size_t img_idx = 0;
+    pv.expanded_ids.reserve(ep.token_ids.size() + imgs.size() * 1024);
+    for (int32_t tid : ep.token_ids) {
+        if (tid != img_tid) {
+            pv.expanded_ids.push_back(tid);
+            continue;
+        }
+        if (img_idx >= imgs.size()) throw std::invalid_argument("Image placeholder count mismatch");
+        const auto& ei = imgs[img_idx++];
+        const int ntok = ei.plan.num_tokens();
+        const int start = static_cast<int>(pv.expanded_ids.size());
+        for (int k = 0; k < ntok; ++k) {
+            pv.expanded_ids.push_back(img_tid);
+            pv.override_pos.push_back(start + k);
+        }
+        pv.override_rows.insert(pv.override_rows.end(), ei.embeds.begin(), ei.embeds.end());
+    }
+    (void)H;
+    pv.visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return pv;
 }
 
 Dsv41HttpServer::~Dsv41HttpServer() {
@@ -300,6 +355,7 @@ void Dsv41HttpServer::run() {
         });
         if (engine_.weights().is_tp()) feats.push_back("tp4");
         if (engine_.options().enable_dspark && engine_.weights().num_mtp_layers() == 3) feats.push_back("dspark_mtp");
+        if (vision_available_) feats.push_back("vision_tower");
         json j = {
             {"status", "ok"},
             {"engine", "nefon-dsv41"},
@@ -310,7 +366,7 @@ void Dsv41HttpServer::run() {
             {"tp_ranks", engine_.weights().is_tp() ? 4 : 1},
             {"features", feats},
             {"busy", busy_.load()},
-            {"vision_enabled", false},
+            {"vision_enabled", vision_available_},
             {"prefix_cache_entries", engine_.prefix_cache_entries()},
             {"prefix_cache_mib", std::round(engine_.prefix_cache_bytes() / (1024.0 * 1024.0) * 10.0) / 10.0},
             {"vram_used_gib", tot_b ? (std::round((tot_b - free_b) / 10737418.24) / 100.0) : 0.0},
@@ -373,9 +429,17 @@ void Dsv41HttpServer::run() {
             res.set_content(safe_dump({{"error", {{"message", e.what()}}}}), "application/json");
             return;
         }
-        if (!ep.image_sources.empty()) {
+        PreparedVisuals pv;
+        try {
+            if (!ep.image_sources.empty()) {
+                std::lock_guard<std::mutex> lk(gen_mtx_);
+                pv = prepare_visuals(ep);
+            } else {
+                pv.expanded_ids = std::move(ep.token_ids);
+            }
+        } catch (const std::exception& e) {
             res.status = 400;
-            res.set_content("{\"error\":{\"message\":\"Vision encoder is not enabled in this server build\"}}", "application/json");
+            res.set_content(safe_dump({{"error", {{"message", e.what()}}}}), "application/json");
             return;
         }
 
@@ -404,7 +468,9 @@ void Dsv41HttpServer::run() {
         const uint64_t rseq = total_requests_.fetch_add(1) + 1;
         const std::string req_id = "chatcmpl-" + std::to_string(rseq);
         const std::string call_prefix = "call_" + std::to_string(rseq) + "_";
-        const std::vector<int32_t> prompt_ids = std::move(ep.token_ids);
+        const std::vector<int32_t> prompt_ids = std::move(pv.expanded_ids);
+        auto sp_ov_pos = std::make_shared<std::vector<int>>(std::move(pv.override_pos));
+        auto sp_ov_rows = std::make_shared<std::vector<__nv_bfloat16>>(std::move(pv.override_rows));
 
         if (!stream) {
             Dsv41GenResult r;
@@ -423,8 +489,11 @@ void Dsv41HttpServer::run() {
                     }
                     return true;
                 };
-                try { r = engine_.generate(prompt_ids, params); }
-                catch (...) { busy_.store(false); throw; }
+                try {
+                    if (!sp_ov_pos->empty()) engine_.set_embed_overrides(std::move(*sp_ov_pos), std::move(*sp_ov_rows));
+                    r = engine_.generate(prompt_ids, params);
+                    engine_.clear_embed_overrides();
+                } catch (...) { engine_.clear_embed_overrides(); busy_.store(false); throw; }
                 busy_.store(false);
             }
             total_prompt_tokens_.fetch_add(prompt_ids.size());
@@ -476,7 +545,7 @@ void Dsv41HttpServer::run() {
 
         // Streaming SSE (OpenAI)
         res.set_chunked_content_provider("text/event-stream",
-            [this, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage](size_t, httplib::DataSink& sink) mutable {
+            [this, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage, sp_ov_pos, sp_ov_rows](size_t, httplib::DataSink& sink) mutable {
                 struct StreamState {
                     std::mutex mtx;
                     std::condition_variable cv;
@@ -485,7 +554,7 @@ void Dsv41HttpServer::run() {
                     std::atomic<bool> aborted{false};
                 };
                 auto st = std::make_shared<StreamState>();
-                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage]() mutable {
+                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage, sp_ov_pos, sp_ov_rows]() mutable {
                     std::lock_guard<std::mutex> lk(gen_mtx_);
                     busy_.store(true);
                     DsmlStreamParser parser(in_thinking, call_prefix);
@@ -540,7 +609,12 @@ void Dsv41HttpServer::run() {
                         if (!piece.empty()) emit_events(parser.feed(piece));
                         return true;
                     };
-                    auto r = engine_.generate(prompt_ids, params);
+                    Dsv41GenResult r;
+                    try {
+                        if (!sp_ov_pos->empty()) engine_.set_embed_overrides(std::move(*sp_ov_pos), std::move(*sp_ov_rows));
+                        r = engine_.generate(prompt_ids, params);
+                    } catch (...) {}
+                    engine_.clear_embed_overrides();
                     busy_.store(false);
                     emit_events(parser.finish());
                     total_prompt_tokens_.fetch_add(prompt_ids.size());
@@ -625,9 +699,17 @@ void Dsv41HttpServer::run() {
             res.set_content(safe_dump({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
             return;
         }
-        if (!ep.image_sources.empty()) {
+        PreparedVisuals pv;
+        try {
+            if (!ep.image_sources.empty()) {
+                std::lock_guard<std::mutex> lk(gen_mtx_);
+                pv = prepare_visuals(ep);
+            } else {
+                pv.expanded_ids = std::move(ep.token_ids);
+            }
+        } catch (const std::exception& e) {
             res.status = 400;
-            res.set_content(safe_dump({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Vision encoder is not enabled in this server build"}}}}), "application/json");
+            res.set_content(safe_dump({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
             return;
         }
 
@@ -646,7 +728,9 @@ void Dsv41HttpServer::run() {
         const uint64_t rseq = total_requests_.fetch_add(1) + 1;
         const std::string msg_id = "msg_" + std::to_string(rseq);
         const std::string call_prefix = "toolu_" + std::to_string(rseq) + "_";
-        const std::vector<int32_t> prompt_ids = std::move(ep.token_ids);
+        const std::vector<int32_t> prompt_ids = std::move(pv.expanded_ids);
+        auto sp_ov_pos = std::make_shared<std::vector<int>>(std::move(pv.override_pos));
+        auto sp_ov_rows = std::make_shared<std::vector<__nv_bfloat16>>(std::move(pv.override_rows));
 
         if (!stream) {
             Dsv41GenResult r;
@@ -667,8 +751,11 @@ void Dsv41HttpServer::run() {
                     }
                     return true;
                 };
-                try { r = engine_.generate(prompt_ids, params); }
-                catch (...) { busy_.store(false); throw; }
+                try {
+                    if (!sp_ov_pos->empty()) engine_.set_embed_overrides(std::move(*sp_ov_pos), std::move(*sp_ov_rows));
+                    r = engine_.generate(prompt_ids, params);
+                    engine_.clear_embed_overrides();
+                } catch (...) { engine_.clear_embed_overrides(); busy_.store(false); throw; }
                 busy_.store(false);
             }
             total_prompt_tokens_.fetch_add(prompt_ids.size());
@@ -709,7 +796,7 @@ void Dsv41HttpServer::run() {
 
         // Streaming SSE (Anthropic)
         res.set_chunked_content_provider("text/event-stream",
-            [this, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking](size_t, httplib::DataSink& sink) mutable {
+            [this, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking, sp_ov_pos, sp_ov_rows](size_t, httplib::DataSink& sink) mutable {
                 struct StreamState {
                     std::mutex mtx;
                     std::condition_variable cv;
@@ -718,7 +805,7 @@ void Dsv41HttpServer::run() {
                     std::atomic<bool> aborted{false};
                 };
                 auto st = std::make_shared<StreamState>();
-                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking]() mutable {
+                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking, sp_ov_pos, sp_ov_rows]() mutable {
                     std::lock_guard<std::mutex> lk(gen_mtx_);
                     busy_.store(true);
                     auto qev = [&](const std::string& ev_name, const json& data) {
@@ -780,7 +867,12 @@ void Dsv41HttpServer::run() {
                         if (!piece.empty()) emit_ev(parser.feed(piece));
                         return true;
                     };
-                    auto r = engine_.generate(prompt_ids, params);
+                    Dsv41GenResult r;
+                    try {
+                        if (!sp_ov_pos->empty()) engine_.set_embed_overrides(std::move(*sp_ov_pos), std::move(*sp_ov_rows));
+                        r = engine_.generate(prompt_ids, params);
+                    } catch (...) {}
+                    engine_.clear_embed_overrides();
                     busy_.store(false);
                     emit_ev(parser.finish());
                     close_blk();

@@ -95,6 +95,7 @@ int main(int argc, char** argv) {
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "deepseek-v4.1-flash-1214";
             }
+            if (opt.scfg.model_dir.empty()) opt.scfg.model_dir = opt.model_dir;
             dsv41::Dsv41HttpServer server(engine, engine.tokenizer(), opt.scfg);
             g_dsv41_server = &server;
 #if !defined(_WIN32)

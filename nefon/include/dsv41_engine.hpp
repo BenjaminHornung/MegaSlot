@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "dsv41_config.hpp"
@@ -196,6 +197,8 @@ public:
     void clear_prefix_cache();
     size_t prefix_cache_bytes() const { return prefix_cache_bytes_; }
     size_t prefix_cache_entries() const { return prefix_cache_.size(); }
+    void set_embed_overrides(std::vector<int> positions, std::vector<__nv_bfloat16> rows_bf16);
+    void clear_embed_overrides();
     void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
         vram_hits = lru_hits = cold_misses = 0;
         if (weights_.is_tp() && !ws_.empty()) {
@@ -445,6 +448,8 @@ private:
     int live_last_logits_pos_ = -1;
     uint64_t prefix_clock_ = 0;
     size_t prefix_cache_bytes_ = 0;
+    std::vector<__nv_bfloat16> embed_override_buf_;
+    std::unordered_map<int, const __nv_bfloat16*> embed_override_map_;
 };
 
 } // namespace dsv41

@@ -363,6 +363,25 @@ void Dsv41Engine::init_tp4() {
     start_tp4_pool();
 }
 
+void Dsv41Engine::set_embed_overrides(std::vector<int> positions, std::vector<__nv_bfloat16> rows_bf16) {
+    const int H = weights_.config().hidden_size;
+    embed_override_map_.clear();
+    embed_override_buf_ = std::move(rows_bf16);
+    if (embed_override_buf_.size() != positions.size() * static_cast<size_t>(H)) {
+        embed_override_buf_.clear();
+        throw std::invalid_argument("set_embed_overrides: rows_bf16 size mismatch");
+    }
+    embed_override_map_.reserve(positions.size());
+    for (size_t i = 0; i < positions.size(); ++i) {
+        embed_override_map_[positions[i]] = embed_override_buf_.data() + i * static_cast<size_t>(H);
+    }
+}
+
+void Dsv41Engine::clear_embed_overrides() {
+    embed_override_map_.clear();
+    embed_override_buf_.clear();
+}
+
 void Dsv41Engine::clear_prefix_cache() {
     prefix_cache_.clear();
     active_mid_ckpts_.clear();
@@ -625,6 +644,7 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
 
 void Dsv41Engine::release_tp4() {
     clear_prefix_cache();
+    clear_embed_overrides();
     flush_engram_prefetch();
     invalidate_tp4_graphs();
     for (int r = 0; r < 4; ++r) tp_graphs_[r].reset();
@@ -1595,9 +1615,12 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
         const int tb = chunks[ci].second;
         const bool is_last_chunk = (ci + 1 == chunks.size());
         for (int i = 0; i < tb; ++i) {
-            std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H,
-                        he + static_cast<size_t>(tokens[c0 + i]) * H,
-                        static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+            const __nv_bfloat16* src = he + static_cast<size_t>(tokens[c0 + i]) * H;
+            if (!embed_override_map_.empty()) {
+                auto it = embed_override_map_.find(pos_start + c0 + i);
+                if (it != embed_override_map_.end()) src = it->second;
+            }
+            std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H, src, static_cast<size_t>(H) * sizeof(__nv_bfloat16));
         }
         const size_t eb = static_cast<size_t>(tb) * H * sizeof(__nv_bfloat16);
         run_tp4_parallel([&](int r) {
@@ -1683,7 +1706,12 @@ void Dsv41Engine::forward_trunk_tp4(
     // Gather BF16 embeddings from pinned host table into h_embed_stage_ and broadcast H2D to all 4 GPUs
     const __nv_bfloat16* he = weights_.host_embed_weight();
     for (int i = 0; i < T; ++i) {
-        std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H, he + static_cast<size_t>(tokens[i]) * H, static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+        const __nv_bfloat16* src = he + static_cast<size_t>(tokens[i]) * H;
+        if (!embed_override_map_.empty()) {
+            auto it = embed_override_map_.find(kv_.pos + i);
+            if (it != embed_override_map_.end()) src = it->second;
+        }
+        std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H, src, static_cast<size_t>(H) * sizeof(__nv_bfloat16));
     }
     const size_t eb = static_cast<size_t>(T) * H * sizeof(__nv_bfloat16);
     run_tp4_parallel([&](int r) {

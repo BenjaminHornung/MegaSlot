@@ -1796,7 +1796,7 @@ Dsv41GenResult Dsv41Engine::generate(
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     const bool use_pcache = weights_.is_tp() &&
         !(std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') &&
-        prompt_tokens.size() >= 64;
+        prompt_tokens.size() >= 64 && embed_override_map_.empty();
 
     const auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
