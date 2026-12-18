@@ -32,7 +32,7 @@ struct Dsv41EngineOptions {
     size_t vram_reserve_bytes = 2432ULL << 20;
     size_t lru_safety_margin_bytes = 384ULL << 20;
     bool enable_dspark = true;
-    float dspark_conf_threshold = 0.45f;
+    float dspark_conf_threshold = 0.35f;
     bool enable_photon = true;
     int photon_compress = 8;
     int photon_min_tokens = 4096;
@@ -408,7 +408,7 @@ private:
         uint8_t state = 0; // 0 = cold (run eager), 1 = warmed (capture), 2 = ready, 3 = disabled (fallback)
     };
     static constexpr int kGraphMaxL = 48;
-    static constexpr int kGraphMaxT = 6;
+    static constexpr int kGraphMaxT = 8;
     struct Tp4RankGraphs {
         Tp4GraphSlot attn_pre[kGraphMaxL][kGraphMaxT][2];
         Tp4GraphSlot attn_post[kGraphMaxL][kGraphMaxT];

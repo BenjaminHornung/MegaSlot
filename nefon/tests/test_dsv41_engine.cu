@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
     opt.attn_tile_t = 512;
     opt.moe_slice_t = 1024;
     opt.enable_dspark = true;
-    opt.dspark_conf_threshold = 0.40f;
+    opt.dspark_conf_threshold = 0.35f;
     opt.verbose = true;
 
     engine.init(model_dir, opt);
@@ -401,6 +401,25 @@ int main(int argc, char** argv) {
             std::string ans = engine.tokenizer().decode(r.gen_ids, true);
             std::printf("[CONE N=%5d] prefill=%.1f ms (%.0f tok/s) | ans='%s'\n",
                         N, r.prefill_ms, N * 1000.0 / r.prefill_ms, ans.c_str());
+        }
+        {
+            auto ids8 = make_p(8192);
+            std::vector<float> lg_fp32, lg_bf16;
+            setenv("NEFON_DSV41_AR_LARGE_BF16", "0", 1);
+            engine.reset();
+            auto ta0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(ids8.data(), (int)ids8.size(), lg_fp32, true);
+            double ms_fp = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+            setenv("NEFON_DSV41_AR_LARGE_BF16", "1", 1);
+            engine.reset();
+            auto tb0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(ids8.data(), (int)ids8.size(), lg_bf16, true);
+            double ms_bf = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+            unsetenv("NEFON_DSV41_AR_LARGE_BF16");
+            double kl_b = 0, tv_b = 0; int32_t a1 = 0, a2 = 0;
+            compute_kl_metrics(lg_fp32.data(), lg_bf16.data(), engine.config().vocab_size, kl_b, tv_b, a1, a2);
+            std::printf("[AR_LARGE_BF16 N=8192] KL=%.6f p1=%.6f arg=%d/%d | FP32=%.0fms (%.0f tok/s) vs BF16=%.0fms (%.0f tok/s)\n",
+                        kl_b, tv_b, a1, a2, ms_fp, 8192.0*1000.0/ms_fp, ms_bf, 8192.0*1000.0/ms_bf);
         }
         std::printf("[PASS] Causal-Cone exactness verified!\n");
         if (!bench_prose) return 0;

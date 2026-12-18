@@ -1995,7 +1995,7 @@ Dsv41GenResult Dsv41Engine::generate(
                 }
             }
             if (best_p < 0 || best_len < eff_min) return 0;
-            const int take_k = std::min(want_k, (best_len >= 6) ? max_k : std::min(max_k, 5));
+            const int take_k = std::min(want_k, (best_len >= 7 || last_hit >= 4) ? max_k : ((best_len >= 5) ? std::min(max_k, 5) : std::min(max_k, 4)));
             const float base_conf = (best_len >= 8) ? 0.96f : ((best_len >= 5) ? 0.90f : 0.84f);
             for (int j = 1; j <= take_k && (best_p + j) < n; ++j) {
                 const int32_t tk = hist[best_p + j];
