@@ -631,6 +631,7 @@ size_t Dsv41Engine::promote_hot_experts(int max_swaps_per_layer) {
         HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[gi]));
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[gi].compute_stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[gi].copy_stream));
+        if (ws_[gi].prefetch_stream) HF_CUDA_CHECK(cudaStreamSynchronize(ws_[gi].prefetch_stream));
     }
     if (weights_.is_tp()) pull_dev_moe_hits_tp4();
     const size_t n_sw = weights_.promote_hot_experts(max_swaps_per_layer, [&](int gi, int li, int e_hot, int e_cold) {

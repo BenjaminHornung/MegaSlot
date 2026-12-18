@@ -1983,6 +1983,165 @@ void launch_exl3_multi_linear_6bit(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+// Additive 4/5-bit multi-projection split-K MMA kernel for DSV41 dense 5-bit MLA & 4-bit MTP (Qwen4 6-bit untouched).
+template <int K_BITS, bool M_EQ_1>
+__global__ __launch_bounds__(128)
+void exl3_multi_splitk_kbit_kernel(
+    const half* __restrict__ x_rot_all,
+    Exl3MultiKernelArgs args,
+    float* __restrict__ partials,
+    int M, int k_grid
+) {
+    constexpr int TILE_U32 = exl3_tile_u32<K_BITS>();
+    const int g_cta = blockIdx.x;
+    int p = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < args.count && g_cta >= args.cta_off[i]) p = i;
+    }
+    const int local_cta = g_cta - args.cta_off[p];
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int n_tile = local_cta * 4 + warp_id;
+    const int n_tiles_p = args.out_n[p] >> 4;
+    if (n_tile >= n_tiles_p) return;
+
+    const int K = args.K;
+    const int total_kt = K >> 4;
+    const int ks = blockIdx.y;
+    const int kt_per = (total_kt + k_grid - 1) / k_grid;
+    const int k_start = ks * kt_per;
+    const int k_end   = min(total_kt, k_start + kt_per);
+
+    const int group_id = lane_id >> 2;
+    const int tid_in_g = lane_id & 3;
+    const int k_off0 = tid_in_g * 2;
+    const bool valid_b = M_EQ_1 ? (group_id == 0) : (group_id < M);
+    const half* x_p = x_rot_all + static_cast<size_t>(p) * (M_EQ_1 ? 1 : M) * K;
+    const half* x_tok = M_EQ_1 ? x_p : (valid_b ? (x_p + static_cast<size_t>(group_id) * K) : x_p);
+    const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_tok + (k_start << 4) + k_off0);
+
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
+    const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_p) * TILE_U32;
+    const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_p + n_tile) * TILE_U32;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    if constexpr (K_BITS == 4) {
+        const uint32_t* tp_lane = tile_ptr + lane_id;
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(__ldg(tp_lane), lane_id, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    } else {
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tile_ptr += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    }
+
+    const int n_lo = args.n_off[p] + n_tile * 16 + group_id;
+    const int n_hi = n_lo + 8;
+    if constexpr (M_EQ_1) {
+        if (tid_in_g == 0) {
+            float* dst_ks = partials + static_cast<size_t>(ks) * args.total_N;
+            dst_ks[n_lo] = d0;
+            dst_ks[n_hi] = d2;
+        }
+    } else {
+        const int m0 = tid_in_g * 2;
+        const int m1 = m0 + 1;
+        float* dst_ks = partials + static_cast<size_t>(ks) * M * args.total_N;
+        if (m0 < M) { dst_ks[static_cast<size_t>(m0) * args.total_N + n_lo] = d0; dst_ks[static_cast<size_t>(m0) * args.total_N + n_hi] = d2; }
+        if (m1 < M) { dst_ks[static_cast<size_t>(m1) * args.total_N + n_lo] = d1; dst_ks[static_cast<size_t>(m1) * args.total_N + n_hi] = d3; }
+    }
+}
+
+void launch_exl3_multi_linear_kbit(
+    const half* x,
+    void* scratch,
+    const Exl3MultiProj6& spec,
+    int M,
+    int bits,
+    cudaStream_t stream
+) {
+    if (bits == 6) {
+        launch_exl3_multi_linear_6bit(x, scratch, spec, M, stream);
+        return;
+    }
+    if (M > EXL3_MAX_DECODE_M || (bits != 4 && bits != 5) || spec.count <= 0) {
+        for (int i = 0; i < spec.count; ++i) {
+            launch_exl3_linear(x, scratch, *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream);
+        }
+        return;
+    }
+    Exl3MultiKernelArgs args{};
+    args.count = spec.count;
+    args.K = spec.w[0]->in_features;
+    int cum_n = 0, cum_cta = 0, cum_blk128 = 0;
+    for (int i = 0; i < spec.count; ++i) {
+        if ((spec.w[i]->out_features & 127) != 0) {
+            for (int j = 0; j < spec.count; ++j) launch_exl3_linear(x, scratch, *spec.w[j], spec.y_f32[j], spec.y_f16[j], M, stream);
+            return;
+        }
+        args.trellis[i]    = spec.w[i]->trellis;
+        args.suh[i]        = spec.w[i]->suh;
+        args.svh[i]        = spec.w[i]->svh;
+        args.y_f32[i]      = spec.y_f32[i];
+        args.y_f16[i]      = spec.y_f16[i];
+        args.out_n[i]      = spec.w[i]->out_features;
+        args.n_off[i]      = cum_n;
+        args.cta_off[i]    = cum_cta;
+        args.blk128_off[i] = cum_blk128;
+        cum_n      += args.out_n[i];
+        cum_cta    += (args.out_n[i] >> 6);
+        cum_blk128 += (args.out_n[i] >> 7);
+    }
+    args.cta_off[spec.count]    = cum_cta;
+    args.blk128_off[spec.count] = cum_blk128;
+    args.total_N = cum_n;
+
+    const int total_kt = args.K >> 4;
+    const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
+    int k_grid = 1;
+    while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16) k_grid *= 2;
+
+    ScratchBumpAllocator sb(scratch, 32ULL << 20);
+    auto* x_rot_all = sb.alloc_typed<half>(static_cast<size_t>(spec.count) * M * args.K);
+    auto* partials  = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * args.total_N);
+
+    const int in_warps = M * (args.K >> 7);
+    if (in_warps * spec.count <= 96) {
+        wht128_in_multi_f16_kernel<<<dim3(in_warps, spec.count), 32, 0, stream>>>(x, args, x_rot_all, M);
+    } else {
+        wht128_in_multi_f16_kernel<<<dim3((in_warps + 7) / 8, spec.count), 256, 0, stream>>>(x, args, x_rot_all, M);
+    }
+
+    dim3 grid_mm(cum_cta, k_grid);
+    if (bits == 5) {
+        if (M == 1) exl3_multi_splitk_kbit_kernel<5, true><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, 1, k_grid);
+        else        exl3_multi_splitk_kbit_kernel<5, false><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
+    } else {
+        if (M == 1) exl3_multi_splitk_kbit_kernel<4, true><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, 1, k_grid);
+        else        exl3_multi_splitk_kbit_kernel<4, false><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
+    }
+
+    const int tot_red = M * cum_blk128;
+    const int thr_red = (tot_red <= 128) ? 32 : 256;
+    const int w_cta   = thr_red >> 5;
+    wht128_reduce_multi_svh_kernel<<<(tot_red + w_cta - 1) / w_cta, thr_red, 0, stream>>>(partials, args, M, k_grid);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 // ============================================================================
 // 3. High-Bandwidth Fused MoE Decode/Verify (M in [1, 8], 256 experts, top-8, K=4)
 //    Target: ~25 us/layer (~650-800 GB/s across all 82 SMs of RTX 3090!)

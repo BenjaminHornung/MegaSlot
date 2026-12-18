@@ -250,6 +250,16 @@ void launch_exl3_multi_linear_6bit(
     cudaStream_t stream
 );
 
+// Additive k-bit (4, 5, 6) multi-projection launcher (delegates 6-bit directly to launch_exl3_multi_linear_6bit).
+void launch_exl3_multi_linear_kbit(
+    const half* x,
+    void* scratch,
+    const Exl3MultiProj6& spec,
+    int M,
+    int bits,
+    cudaStream_t stream
+);
+
 struct Exl3GroupOp {
     static constexpr int kMaxBatch = 24;
     int count = 0;

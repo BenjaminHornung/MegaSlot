@@ -1074,11 +1074,11 @@ void Dsv41Engine::run_layer_range_tp4(
     const char* pg_env = std::getenv("NEFON_DSV41_PREGATE");
     const bool use_pregate = (pg_env && pg_env[0] == '1') && (T <= 8) && (weights_.host_expert_count() > 0) &&
                              !(std::getenv("NEFON_DSV41_DEV_MOE") && std::getenv("NEFON_DSV41_DEV_MOE")[0] == '0');
-    int max_pg = 4;
+    int max_pg = 2;
     if (const char* pm = std::getenv("NEFON_DSV41_PREGATE_MAX"); pm && pm[0] >= '0' && pm[0] <= '9') {
         max_pg = std::atoi(pm);
     }
-    float pg_min_w = 0.08f;
+    float pg_min_w = 0.22f;
     if (const char* pw = std::getenv("NEFON_DSV41_PREGATE_MIN_W"); pw && pw[0] != '\0') {
         pg_min_w = std::clamp(static_cast<float>(std::atof(pw)), 0.0f, 1.0f);
     }
@@ -1165,12 +1165,12 @@ void Dsv41Engine::run_layer_range_tp4(
                                            T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, b.moe_sc, s);
                 }
                 if (g_ok) {
-                    if (lw.wq_a.bits == 6 && lw.wkv.bits == 6) {
+                    if (lw.wq_a.bits == lw.wkv.bits && (lw.wq_a.bits == 4 || lw.wq_a.bits == 5 || lw.wq_a.bits == 6)) {
                         Exl3MultiProj6 mp;
                         mp.count = 2;
                         mp.w[0] = &lw.wq_a; mp.y_f32[0] = b.qr;
                         mp.w[1] = &lw.wkv;  mp.y_f32[1] = b.kv;
-                        launch_exl3_multi_linear_6bit(b.x_f16, ws_[r].exl3_scratch, mp, T, s);
+                        launch_exl3_multi_linear_kbit(b.x_f16, ws_[r].exl3_scratch, mp, T, lw.wq_a.bits, s);
                     } else {
                         launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, lw.wq_a, b.qr, nullptr, T, s);
                         launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, lw.wkv, b.kv, nullptr, T, s);
@@ -1188,15 +1188,16 @@ void Dsv41Engine::run_layer_range_tp4(
             }
             const int pg_n = std::min(T, ep_val) * cfg.num_experts_per_tok;
             if (do_pg && pg_n > 0) {
+                cudaStream_t pfs = ws_[r].prefetch_stream ? ws_[r].prefetch_stream : ws_[r].copy_stream;
                 HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_pg_ready, s));
-                HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_pg_ready, 0));
+                HF_CUDA_CHECK(cudaStreamWaitEvent(pfs, ws_[r].ev_pg_ready, 0));
                 HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_pg_idx, ws_[r].d_pg_idx,
                                               static_cast<size_t>(pg_n) * sizeof(int32_t),
-                                              cudaMemcpyDeviceToHost, ws_[r].copy_stream));
+                                              cudaMemcpyDeviceToHost, pfs));
                 if (ws_[r].h_pg_w) {
                     HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_pg_w, ws_[r].d_pg_w,
                                                   static_cast<size_t>(pg_n) * sizeof(float),
-                                                  cudaMemcpyDeviceToHost, ws_[r].copy_stream));
+                                                  cudaMemcpyDeviceToHost, pfs));
                 }
             }
 
@@ -1264,12 +1265,12 @@ void Dsv41Engine::run_layer_range_tp4(
             }
 
             if (!g_ok) {
-                if (T <= 8 && lw.wq_a.bits == 6 && lw.wkv.bits == 6) {
+                if (T <= 8 && lw.wq_a.bits == lw.wkv.bits && (lw.wq_a.bits == 4 || lw.wq_a.bits == 5 || lw.wq_a.bits == 6)) {
                     Exl3MultiProj6 mp;
                     mp.count = 2;
                     mp.w[0] = &lw.wq_a; mp.y_f32[0] = b.qr;
                     mp.w[1] = &lw.wkv;  mp.y_f32[1] = b.kv;
-                    launch_exl3_multi_linear_6bit(b.x_f16, ws_[r].exl3_scratch, mp, T, s);
+                    launch_exl3_multi_linear_kbit(b.x_f16, ws_[r].exl3_scratch, mp, T, lw.wq_a.bits, s);
                     launch_dsv41_finish(b.qr, lw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
                                         Dsv41QuantMode::NONE, b.qr_f16, s);
                 } else {
@@ -1790,6 +1791,7 @@ void Dsv41Engine::ensure_ephemeral_tp4(bool enable) {
         HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].compute_stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+        if (ws_[r].prefetch_stream) HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].prefetch_stream));
         ws_[r].pf_pending = false;
         ws_[r].ptr_patches.count = 0;
         ws_[r].lru.set_ephemeral_enabled(enable);
@@ -2000,14 +2002,21 @@ void Dsv41Engine::dspark_draft_tp4(
                                       reinterpret_cast<float*>(ws_[r].exl3_scratch));
             launch_dsv41_hc_pre_rmsnorm(b.d_ds_h, b.d_ds_pre, mw.attn_norm, cfg.rms_norm_eps, T, H, hc, b.x_f32, b.x_f16, s);
 
-            launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, mw.wq_a, b.qr, nullptr, T, s);
+            if (T <= 8 && mw.wq_a.bits == mw.wkv.bits && (mw.wq_a.bits == 4 || mw.wq_a.bits == 5 || mw.wq_a.bits == 6)) {
+                Exl3MultiProj6 mp;
+                mp.count = 2;
+                mp.w[0] = &mw.wq_a; mp.y_f32[0] = b.qr;
+                mp.w[1] = &mw.wkv;  mp.y_f32[1] = b.kv;
+                launch_exl3_multi_linear_kbit(b.x_f16, ws_[r].exl3_scratch, mp, T, mw.wq_a.bits, s);
+            } else {
+                launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, mw.wq_a, b.qr, nullptr, T, s);
+                launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, mw.wkv, b.kv, nullptr, T, s);
+            }
             launch_dsv41_finish(b.qr, mw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
                                 Dsv41QuantMode::NONE, b.qr_f16, s);
             launch_exl3_linear(b.qr_f16, ws_[r].exl3_scratch, mw.wq_b, b.q, nullptr, T, s);
             launch_dsv41_finish(b.q, nullptr, 0.0f, T * nh_r, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, nh_r, 1, false,
                                 Dsv41QuantMode::NONE, nullptr, s);
-
-            launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, mw.wkv, b.kv, nullptr, T, s);
             launch_dsv41_finish(b.kv, mw.kv_norm, cfg.rms_norm_eps, T, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, 1, 1, false,
                                 Dsv41QuantMode::FP8_E4M3, nullptr, s);
 

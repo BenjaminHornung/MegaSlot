@@ -34,6 +34,8 @@ public:
     bool initialized() const { return init_; }
     void set_ar_bf16(bool v) { ar_bf16_ = v; }
     bool ar_bf16() const { return ar_bf16_; }
+    void set_ar_int16(bool v) { ar_int16_ = v; }
+    bool ar_int16() const { return ar_int16_; }
     void set_ar_large_bf16(bool v) { ar_large_bf16_ = v; }
     bool ar_large_bf16() const { return ar_large_bf16_; }
 
@@ -80,6 +82,7 @@ private:
     bool init_ = false;
     bool hugetlb_ = false;
     bool ar_bf16_ = false;
+    bool ar_int16_ = false;
     bool ar_large_bf16_ = false;
     int gpus_[kRanks] = {};
     size_t host_bytes_ = 0;

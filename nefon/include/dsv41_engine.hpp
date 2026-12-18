@@ -196,6 +196,7 @@ public:
     uint64_t get_ghost_skipped() const { return ws_.empty() ? 0 : ws_[0].stat_ghost_skipped; }
     void set_dspark_conf_threshold(float v) { opts_.dspark_conf_threshold = v; }
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
+    void set_tp4_ar_int16(bool v) { if (tp4_comm_.ar_int16() != v) { tp4_comm_.set_ar_int16(v); invalidate_tp4_graphs(); } }
     void clear_prefix_cache();
     size_t prefix_cache_bytes() const { return prefix_cache_bytes_; }
     size_t prefix_cache_entries() const { return prefix_cache_.size(); }

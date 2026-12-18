@@ -88,7 +88,8 @@ __device__ __forceinline__ void tp4_cta_barrier(
 // Fast-path vectorized AllReduce: gridDim.x = 20, blockDim.x = 256 (5120 dims), T <= 16.
 // Uses coalesced uint4 (BF16x8 = 16 B) or float4 (16 B) 128-byte PCIe cacheline bursts,
 // and skips reading self rank from host memory (keeps own partial in registers).
-template <bool kFuseHcPost, bool kUseBf16>
+// kArMode: 0 = canonical FP32, 1 = BF16, 2 = block-32 symmetric INT16 + FP32 scale (15-bit mantissa, 46.9% less traffic)
+template <bool kFuseHcPost, int kArMode>
 __global__ void k_dsv41_tp4_allreduce(
     int rank,
     const float* __restrict__ d_in,
@@ -110,7 +111,95 @@ __global__ void k_dsv41_tp4_allreduce(
     const int d0 = b * 256;
     const int n_vec4 = T * 64; // 64 float4s = 256 floats per token
 
-    if constexpr (kUseBf16) {
+    if constexpr (kArMode == 2) {
+        const size_t q_stride_u2 = static_cast<size_t>(stride_elems) >> 1;
+        const size_t sc_off_f = static_cast<size_t>(stride_elems) - static_cast<size_t>(Dsv41Tp4Comm::kMaxTokensFast) * (H >> 5);
+        float* my_base = ring_data + (static_cast<size_t>(slot) * 4 + rank) * stride_elems;
+        uint2* my_q = reinterpret_cast<uint2*>(my_base);
+        float* my_s = my_base + sc_off_f;
+        uint2 own_q[4];
+        float own_s[4];
+        int ci = 0;
+        for (int vi = tid; vi < n_vec4; vi += 256) {
+            const int t = vi >> 6;
+            const int d = d0 + ((vi & 63) << 2);
+            const float4 v = *reinterpret_cast<const float4*>(d_in + static_cast<size_t>(t) * H + d);
+            float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            // 8 consecutive threads = 32 consecutive floats = 1 block (n_vec4 is always a multiple of 64 -> warp-convergent)
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 4));
+            const float sc = (am > 1e-30f) ? (am * (1.0f / 32767.0f)) : 0.0f;
+            const float inv_sc = (am > 1e-30f) ? (32767.0f / am) : 0.0f;
+            auto q16 = [&](float x) -> uint16_t {
+                int qi = __float2int_rn(fmaxf(-32767.0f, fminf(32767.0f, x * inv_sc)));
+                return static_cast<uint16_t>(static_cast<int16_t>(qi));
+            };
+            const uint2 pk = make_uint2(
+                static_cast<uint32_t>(q16(v.x)) | (static_cast<uint32_t>(q16(v.y)) << 16),
+                static_cast<uint32_t>(q16(v.z)) | (static_cast<uint32_t>(q16(v.w)) << 16));
+            if (ci < 4) { own_q[ci] = pk; own_s[ci] = sc; ++ci; }
+            __stwt(&my_q[t * (H >> 2) + (d >> 2)], pk);
+            if ((tid & 7) == 0) st_wt_f32(&my_s[t * (H >> 5) + (d >> 5)], sc);
+        }
+        tp4_cta_barrier<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(flags, rank, b, seq, slot);
+        const float* rb0 = ring_data + (static_cast<size_t>(slot) * 4 + 0) * stride_elems;
+        const float* rb1 = ring_data + (static_cast<size_t>(slot) * 4 + 1) * stride_elems;
+        const float* rb2 = ring_data + (static_cast<size_t>(slot) * 4 + 2) * stride_elems;
+        const float* rb3 = ring_data + (static_cast<size_t>(slot) * 4 + 3) * stride_elems;
+        const uint2* rq0 = reinterpret_cast<const uint2*>(rb0); const float* rs0 = rb0 + sc_off_f;
+        const uint2* rq1 = reinterpret_cast<const uint2*>(rb1); const float* rs1 = rb1 + sc_off_f;
+        const uint2* rq2 = reinterpret_cast<const uint2*>(rb2); const float* rs2 = rb2 + sc_off_f;
+        const uint2* rq3 = reinterpret_cast<const uint2*>(rb3); const float* rs3 = rb3 + sc_off_f;
+        auto dq4 = [](uint2 u, float s) -> float4 {
+            return make_float4(
+                static_cast<float>(static_cast<int16_t>(u.x & 0xFFFFu)) * s,
+                static_cast<float>(static_cast<int16_t>(u.x >> 16)) * s,
+                static_cast<float>(static_cast<int16_t>(u.y & 0xFFFFu)) * s,
+                static_cast<float>(static_cast<int16_t>(u.y >> 16)) * s);
+        };
+        (void)q_stride_u2;
+        ci = 0;
+        for (int vi = tid; vi < n_vec4; vi += 256) {
+            const int t = vi >> 6;
+            const int d = d0 + ((vi & 63) << 2);
+            const int widx = t * (H >> 2) + (d >> 2);
+            const int sidx = t * (H >> 5) + (d >> 5);
+            uint2 oq; float os;
+            if (ci < 4) { oq = own_q[ci]; os = own_s[ci]; ++ci; }
+            else { oq = __ldcv(&my_q[widx]); os = ld_cv_f32(&my_s[sidx]); }
+            const float4 own = dq4(oq, os);
+            const float4 v0 = (rank == 0) ? own : dq4(__ldcv(&rq0[widx]), ld_cv_f32(&rs0[sidx]));
+            const float4 v1 = (rank == 1) ? own : dq4(__ldcv(&rq1[widx]), ld_cv_f32(&rs1[sidx]));
+            const float4 v2 = (rank == 2) ? own : dq4(__ldcv(&rq2[widx]), ld_cv_f32(&rs2[sidx]));
+            const float4 v3 = (rank == 3) ? own : dq4(__ldcv(&rq3[widx]), ld_cv_f32(&rs3[sidx]));
+            const float4 acc = make_float4(((v0.x + v1.x) + v2.x) + v3.x,
+                                           ((v0.y + v1.y) + v2.y) + v3.y,
+                                           ((v0.z + v1.z) + v2.z) + v3.z,
+                                           ((v0.w + v1.w) + v2.w) + v3.w);
+            if constexpr (kFuseHcPost) {
+                float vals[4] = {acc.x, acc.y, acc.z, acc.w};
+                const float* pt = d_post + static_cast<size_t>(t) * hc;
+                const float* ct = d_comb + static_cast<size_t>(t) * hc * hc;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float* ht = d_h + static_cast<size_t>(t) * hc * H + d + j;
+                    float hv[4];
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) hv[s] = ht[s * H];
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        float r = pt[s] * vals[j];
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) r += ct[k * 4 + s] * hv[k];
+                        ht[s * H] = r;
+                    }
+                }
+            } else {
+                *reinterpret_cast<float4*>(d_out + static_cast<size_t>(t) * H + d) = acc;
+            }
+        }
+    } else if constexpr (kArMode == 1) {
         // Pack 4 floats -> uint2 (4 x __nv_bfloat16 = 8 bytes) in 1 coalesced 64-bit write/read
         const int p_stride = stride_elems / 2; // uint32 count
         uint2* my_slot = reinterpret_cast<uint2*>(reinterpret_cast<uint32_t*>(ring_data) + (static_cast<size_t>(slot) * 4 + rank) * p_stride);
@@ -459,6 +548,8 @@ void Dsv41Tp4Comm::init(const int gpu_ids[kRanks], int /*max_chunk_tokens*/) {
     ar_bf16_ = (bf_env != nullptr && bf_env[0] == '1');
     const char* lbf_env = std::getenv("NEFON_DSV41_AR_LARGE_BF16");
     ar_large_bf16_ = (lbf_env != nullptr && lbf_env[0] == '1');
+    const char* i16 = std::getenv("NEFON_DSV41_AR_INT16");
+    ar_int16_ = (i16 && i16[0] == '1');
     init_ = true;
 }
 
@@ -493,8 +584,9 @@ void Dsv41Tp4Comm::allreduce_f32(int rank, const float* d_in, float* d_out, int 
     auto* flags = reinterpret_cast<Tp4FlagSlot*>(base + off_flags_);
     auto* data  = reinterpret_cast<float*>(base + off_data_);
     const int stride = kMaxTokensFast * 4 * kHidden;
-    if (ar_bf16_) k_dsv41_tp4_allreduce<false, true><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
-    else k_dsv41_tp4_allreduce<false, false><<<kMaxCtas, 256, 0, stream>>>(
+    if (ar_bf16_) k_dsv41_tp4_allreduce<false, 1><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
+    else if (ar_int16_) k_dsv41_tp4_allreduce<false, 2><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
+    else k_dsv41_tp4_allreduce<false, 0><<<kMaxCtas, 256, 0, stream>>>(
         rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
 }
 
@@ -510,8 +602,9 @@ void Dsv41Tp4Comm::allreduce_hc_post_f32(
     const int stride = kMaxTokensFast * 4 * kHidden;
     for (int t0 = 0; t0 < T; t0 += kMaxTokensFast) {
         const int tb = std::min(kMaxTokensFast, T - t0);
-        if (ar_bf16_) k_dsv41_tp4_allreduce<true, true><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride);
-        else k_dsv41_tp4_allreduce<true, false><<<kMaxCtas, 256, 0, stream>>>(
+        if (ar_bf16_) k_dsv41_tp4_allreduce<true, 1><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride);
+        else if (ar_int16_) k_dsv41_tp4_allreduce<true, 2><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride);
+        else k_dsv41_tp4_allreduce<true, 0><<<kMaxCtas, 256, 0, stream>>>(
             rank,
             d_in + static_cast<size_t>(t0) * kHidden,
             nullptr,
@@ -529,7 +622,7 @@ void Dsv41Tp4Comm::allreduce_large_f32(int rank, const float* d_in, float* d_out
     const int stride = large_tile_t_ * kHidden;
     for (int t0 = 0; t0 < T; t0 += large_tile_t_) {
         const int tb = std::min(large_tile_t_, T - t0);
-        k_dsv41_tp4_allreduce<false, false><<<kMaxCtas, 256, 0, stream>>>(
+        k_dsv41_tp4_allreduce<false, 0><<<kMaxCtas, 256, 0, stream>>>(
             rank,
             d_in + static_cast<size_t>(t0) * kHidden,
             d_out + static_cast<size_t>(t0) * kHidden,

@@ -212,7 +212,8 @@ struct Dsv41DeviceWorkspace {
     int device_id = 0;
     cublasHandle_t cublas = nullptr;
     cudaStream_t compute_stream = nullptr;
-    cudaStream_t copy_stream = nullptr;
+    cudaStream_t copy_stream = nullptr;     // high-priority demand cold-miss DMA stream
+    cudaStream_t prefetch_stream = nullptr; // low-priority speculative prefetch DMA stream
 
     void* exl3_scratch = nullptr;     // 128 MiB for launch_exl3_linear
     size_t exl3_scratch_bytes = 128ULL << 20;

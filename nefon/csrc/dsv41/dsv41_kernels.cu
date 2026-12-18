@@ -416,8 +416,16 @@ void Dsv41DeviceWorkspace::init(int dev, size_t expert_slot_bytes, int max_moe_t
     device_id = dev;
     HF_CUDA_CHECK(cudaSetDevice(dev));
     HF_CUBLAS_CHECK(cublasCreate(&cublas));
+    int lo_prio = 0, hi_prio = 0;
+    cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
-    HF_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+    if (hi_prio != lo_prio) {
+        HF_CUDA_CHECK(cudaStreamCreateWithPriority(&copy_stream, cudaStreamNonBlocking, hi_prio));
+        HF_CUDA_CHECK(cudaStreamCreateWithPriority(&prefetch_stream, cudaStreamNonBlocking, lo_prio));
+    } else {
+        HF_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+        HF_CUDA_CHECK(cudaStreamCreateWithFlags(&prefetch_stream, cudaStreamNonBlocking));
+    }
     HF_CUBLAS_CHECK(cublasSetStream(cublas, compute_stream));
     HF_CUDA_CHECK(cudaMalloc(&exl3_scratch, exl3_scratch_bytes));
     cold_stage_slot_bytes = expert_slot_bytes;
@@ -449,8 +457,16 @@ void Dsv41DeviceWorkspace::init_engine(int dev, int max_moe_tokens, int slice_mo
     device_id = dev;
     HF_CUDA_CHECK(cudaSetDevice(dev));
     HF_CUBLAS_CHECK(cublasCreate(&cublas));
+    int lo_prio = 0, hi_prio = 0;
+    cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
-    HF_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+    if (hi_prio != lo_prio) {
+        HF_CUDA_CHECK(cudaStreamCreateWithPriority(&copy_stream, cudaStreamNonBlocking, hi_prio));
+        HF_CUDA_CHECK(cudaStreamCreateWithPriority(&prefetch_stream, cudaStreamNonBlocking, lo_prio));
+    } else {
+        HF_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+        HF_CUDA_CHECK(cudaStreamCreateWithFlags(&prefetch_stream, cudaStreamNonBlocking));
+    }
     HF_CUBLAS_CHECK(cublasSetStream(cublas, compute_stream));
     HF_CUDA_CHECK(cudaMalloc(&exl3_scratch, exl3_scratch_bytes));
     cold_stage_slot_bytes = 0;
@@ -618,6 +634,7 @@ void Dsv41DeviceWorkspace::release() {
     }
     cold_stage_slot_bytes = 0;
     if (exl3_scratch)   { cudaFree(exl3_scratch);               exl3_scratch = nullptr; }
+    if (prefetch_stream){ cudaStreamDestroy(prefetch_stream);   prefetch_stream = nullptr; }
     if (copy_stream)    { cudaStreamDestroy(copy_stream);       copy_stream = nullptr; }
     if (compute_stream) { cudaStreamDestroy(compute_stream);    compute_stream = nullptr; }
     if (cublas)         { cublasDestroy(cublas);                cublas = nullptr; }
@@ -4403,7 +4420,8 @@ void launch_dsv41_moe_pregate_issue(
     float min_weight
 ) {
     if (!ws.dev_moe_ready || ws.lru.capacity < 64 || n_routes <= 0 || max_prefetch <= 0) return;
-    HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+    cudaStream_t pfs = ws.prefetch_stream ? ws.prefetch_stream : ws.copy_stream;
+    HF_CUDA_CHECK(cudaStreamSynchronize(pfs));
     int issued = 0;
     const int E = lw.num_experts;
     const int li = lw.layer_id;
@@ -4424,18 +4442,18 @@ void launch_dsv41_moe_pregate_issue(
         if (ev_l >= 0) ws.queue_ptr_patch(ev_l, ev_e, nullptr, compute_stream);
         ws.queue_ptr_patch(li, e, ws.lru.slot_ptr(slot), compute_stream);
         if (!waited_moe && ws.moe_done_recorded) {
-            HF_CUDA_CHECK(cudaStreamWaitEvent(ws.copy_stream, ws.ev_moe_done, 0));
+            HF_CUDA_CHECK(cudaStreamWaitEvent(pfs, ws.ev_moe_done, 0));
             waited_moe = true;
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(
             ws.lru.slot_ptr(slot), lw.expert_host_ptrs[e],
-            lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
-        HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
+            lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, pfs));
+        HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], pfs));
         if (ws.pg_issued_cnt < 16) ws.pg_issued_exp[ws.pg_issued_cnt++] = e;
         ++issued;
     }
     if (issued > 0) {
-        HF_CUDA_CHECK(cudaEventRecord(ws.ev_pf_ready, ws.copy_stream));
+        HF_CUDA_CHECK(cudaEventRecord(ws.ev_pf_ready, pfs));
         ws.pf_pending = true;
         ws.stat_pg_issued += static_cast<uint64_t>(issued);
     }

@@ -174,6 +174,101 @@ int main() {
     std::printf("[PASS] CUDA-Graph 80x TP4 AllReduce T=1 (FP32, 20KB): %.3f ms / 40-layer step (%.2f us / call)\n",
                 total_ms / kReps, (total_ms * 1000.0) / (kReps * 80.0));
 
+    // Verify block-32 INT16+FP32 AllReduce exactness & rank-0..3 identity + 80x T=6 latency
+    {
+        const int T = 6, N = T * 5120;
+        std::vector<float> ref_sum(N, 0.0f);
+        for (int r = 0; r < 4; ++r) {
+            std::vector<float> h(N);
+            for (int i = 0; i < N; ++i) {
+                h[i] = std::sin(0.0013f * (i + 1) + 0.7f * r) * ((i & 31) == 0 ? 3.5f : 0.4f);
+                ref_sum[i] += h[i];
+            }
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaMemcpy(d_in[r], h.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        comm.set_ar_int16(true);
+        for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); comm.allreduce_f32(r, d_in[r], d_out[r], T, streams[r]); }
+        std::vector<float> out0(N);
+        float max_err = 0.0f, max_rdiff = 0.0f;
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r)); HF_CUDA_CHECK(cudaStreamSynchronize(streams[r]));
+            std::vector<float> o(N);
+            HF_CUDA_CHECK(cudaMemcpy(o.data(), d_out[r], N * sizeof(float), cudaMemcpyDeviceToHost));
+            if (r == 0) out0 = o;
+            for (int i = 0; i < N; ++i) {
+                max_err = std::max(max_err, std::fabs(o[i] - ref_sum[i]));
+                max_rdiff = std::max(max_rdiff, std::fabs(o[i] - out0[i]));
+            }
+        }
+        if (max_err > 1e-3f || max_rdiff > 0.0f) {
+            std::fprintf(stderr, "[FAIL] INT16 AR T=6: max_err=%.3e max_rdiff=%.3e\n", max_err, max_rdiff);
+            return 1;
+        }
+        for (int r = 0; r < 4; ++r) { cudaGraphExecDestroy(execs[r]); cudaGraphDestroy(graphs[r]); }
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaStreamBeginCapture(streams[r], cudaStreamCaptureModeThreadLocal));
+            for (int sc = 0; sc < 80; ++sc) comm.allreduce_f32(r, d_in[r], d_out[r], 6, streams[r]);
+            HF_CUDA_CHECK(cudaStreamEndCapture(streams[r], &graphs[r]));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&execs[r], graphs[r], nullptr, nullptr, 0));
+        }
+        for (int it = 0; it < 5; ++it) for (int r = 0; r < 4; ++r) { cudaSetDevice(r); cudaGraphLaunch(execs[r], streams[r]); }
+        for (int r = 0; r < 4; ++r) { cudaSetDevice(r); cudaStreamSynchronize(streams[r]); }
+        auto ti0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kReps; ++it) for (int r = 0; r < 4; ++r) { cudaSetDevice(r); cudaGraphLaunch(execs[r], streams[r]); }
+        for (int r = 0; r < 4; ++r) { cudaSetDevice(r); cudaStreamSynchronize(streams[r]); }
+        double ims = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+        std::printf("[PASS] TP4 AllReduce INT16_BLK32 T=6: max_err=%.2e rank_diff=%.2e | 80x=%.3f ms (%.2f us/call)\n",
+                    max_err, max_rdiff, ims / kReps, (ims * 1000.0) / (kReps * 80.0));
+        comm.set_ar_int16(false);
+
+        // Also benchmark BF16 T=6 for comparison
+        comm.set_ar_bf16(true);
+        for (int r = 0; r < 4; ++r) { cudaGraphExecDestroy(execs[r]); cudaGraphDestroy(graphs[r]); }
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaStreamBeginCapture(streams[r], cudaStreamCaptureModeThreadLocal));
+            for (int sc = 0; sc < 80; ++sc) comm.allreduce_f32(r, d_in[r], d_out[r], 6, streams[r]);
+            HF_CUDA_CHECK(cudaStreamEndCapture(streams[r], &graphs[r]));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&execs[r], graphs[r], nullptr, nullptr, 0));
+        }
+        for (int it = 0; it < 5; ++it) for (int r = 0; r < 4; ++r) { cudaSetDevice(r); cudaGraphLaunch(execs[r], streams[r]); }
+        for (int r = 0; r < 4; ++r) { cudaSetDevice(r); cudaStreamSynchronize(streams[r]); }
+        auto tb0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kReps; ++it) for (int r = 0; r < 4; ++r) { cudaSetDevice(r); cudaGraphLaunch(execs[r], streams[r]); }
+        for (int r = 0; r < 4; ++r) { cudaSetDevice(r); cudaStreamSynchronize(streams[r]); }
+        double bms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+        std::printf("[PASS] TP4 AllReduce BF16        T=6: 80x=%.3f ms (%.2f us/call)\n",
+                    bms / kReps, (bms * 1000.0) / (kReps * 80.0));
+        comm.set_ar_bf16(false);
+
+        // Verify allgather_fast_f32 bit-exactness (6 * 512 * 2 = 6144 floats/rank)
+        const int nf = 6 * 512 * 2;
+        for (int r = 0; r < 4; ++r) {
+            std::vector<float> h(nf);
+            for (int i = 0; i < nf; ++i) h[i] = float(r * 100000 + i) * 0.25f;
+            cudaSetDevice(r);
+            cudaMemcpy(d_in[r], h.data(), nf * sizeof(float), cudaMemcpyHostToDevice);
+        }
+        for (int r = 0; r < 4; ++r) { cudaSetDevice(r); comm.allgather_fast_f32(r, d_in[r], d_out[r], nf, streams[r]); }
+        for (int r = 0; r < 4; ++r) {
+            cudaSetDevice(r); cudaStreamSynchronize(streams[r]);
+            std::vector<float> o(4 * nf);
+            cudaMemcpy(o.data(), d_out[r], 4 * nf * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int sr = 0; sr < 4; ++sr) {
+                for (int i = 0; i < nf; ++i) {
+                    float expv = float(sr * 100000 + i) * 0.25f;
+                    if (o[sr * nf + i] != expv) {
+                        std::fprintf(stderr, "[FAIL] allgather_fast_f32 r=%d sr=%d i=%d got=%f exp=%f\n", r, sr, i, o[sr * nf + i], expv);
+                        return 1;
+                    }
+                }
+            }
+        }
+        std::printf("[PASS] TP4 allgather_fast_f32 (4 x %d floats) bit-exact\n", nf);
+    }
+
     for (int r = 0; r < 4; ++r) {
         HF_CUDA_CHECK(cudaSetDevice(r));
         cudaGraphExecDestroy(execs[r]); cudaGraphDestroy(graphs[r]);
