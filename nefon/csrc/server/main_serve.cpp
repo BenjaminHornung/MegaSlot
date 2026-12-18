@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
                 qopt.max_seq_len = opt.scfg.max_context_override;
             }
             if (opt.prefill_chunk > 0) {
-                qopt.prefill_chunk = opt.prefill_chunk;
+                qopt.prefill_chunk = std::min(opt.prefill_chunk, 4096);
             }
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
                 qopt.vram_arena_mib = opt.ecfg.vram_arena_mib;
@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
                 iopt.max_seq_len = opt.scfg.max_context_override;
             }
             if (opt.prefill_chunk > 0) {
-                iopt.max_chunk_tokens = opt.prefill_chunk;
+                iopt.max_chunk_tokens = std::min(opt.prefill_chunk, 4096);
             }
             iopt.max_batch_slots = opt.ecfg.max_batch_slots;
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
