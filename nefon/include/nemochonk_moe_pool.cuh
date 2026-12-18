@@ -242,7 +242,8 @@ private:
         const uint8_t* active_mask, int bounce_base, int* out_slots,
         uint64_t* in_flight_since_clock = nullptr,
         cudaStream_t compute_stream = nullptr,
-        SlotUpdate* out_updates = nullptr);
+        SlotUpdate* out_updates = nullptr,
+        bool strict_no_compute_sync = false);
 
     bool stage_wave_async(
         LayerDesc& ld, const int* miss_ids, int count,

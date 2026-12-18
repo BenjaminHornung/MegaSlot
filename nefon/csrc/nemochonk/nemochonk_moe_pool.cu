@@ -783,7 +783,8 @@ void NemoChonkMoePool::start_cpu_pool() {
                                         promote_wave_async(
                                             ld, dispatch_gpu_ids_, nullptr, gpu_k,
                                             active_mask.data(), 0, dispatch_gpu_slots_,
-                                            &in_flight_since_clock_, /*compute_stream=*/nullptr, h_slot_upd_);
+                                            &in_flight_since_clock_, /*compute_stream=*/nullptr, h_slot_upd_,
+                                            /*strict_no_compute_sync=*/true);
                                         err = cudaEventRecord(ev_dma_done_, copy_stream_);
                                         if (err == cudaSuccess) {
                                             dma_promoted = true;
@@ -2070,7 +2071,7 @@ void NemoChonkMoePool::promote_wave_async(
     LayerDesc& ld, const int* miss_ids, const int* miss_cnts, int count,
     const uint8_t* active_mask, int bounce_base, int* out_slots,
     uint64_t* in_flight_since_clock, cudaStream_t compute_stream,
-    SlotUpdate* out_updates)
+    SlotUpdate* out_updates, bool strict_no_compute_sync)
 {
     if (count <= 0) return;
 
@@ -2143,7 +2144,7 @@ void NemoChonkMoePool::promote_wave_async(
             c0 += chunk;
         }
     } else {
-        const bool strict_safe = (in_flight_since_clock != nullptr && compute_stream == nullptr);
+        const bool strict_safe = (strict_no_compute_sync && in_flight_since_clock != nullptr);
         const uint64_t inflight_clk = in_flight_since_clock ? *in_flight_since_clock : 0;
         for (int j = 0; j < count; ++j) {
             const int e = miss_ids[j];
