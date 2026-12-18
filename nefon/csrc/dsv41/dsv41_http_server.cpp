@@ -6,6 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <deque>
 #include <httplib.h>
@@ -20,6 +21,40 @@ namespace {
 
 using json = nlohmann::json;
 using ojson = nlohmann::ordered_json;
+
+bool const_time_eq(const std::string& a, const std::string& b) {
+    const size_t n = std::max(a.size(), b.size());
+    unsigned char diff = static_cast<unsigned char>(a.size() ^ b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+        diff |= static_cast<unsigned char>(ca ^ cb);
+    }
+    return diff == 0u;
+}
+
+std::string trim_ws(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+    return s;
+}
+
+std::string extract_api_key(const httplib::Request& req) {
+    if (req.has_header("Authorization")) {
+        std::string auth = trim_ws(req.get_header_value("Authorization"));
+        if (auth.size() > 7 &&
+            (auth[0] == 'B' || auth[0] == 'b') && (auth[1] == 'E' || auth[1] == 'e') &&
+            (auth[2] == 'A' || auth[2] == 'a') && (auth[3] == 'R' || auth[3] == 'r') &&
+            (auth[4] == 'E' || auth[4] == 'e') && (auth[5] == 'R' || auth[5] == 'r') &&
+            auth[6] == ' ') {
+            return trim_ws(auth.substr(7));
+        }
+    }
+    if (req.has_header("x-api-key")) {
+        return trim_ws(req.get_header_value("x-api-key"));
+    }
+    return {};
+}
 
 int64_t now_epoch_s() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -343,6 +378,41 @@ void Dsv41HttpServer::stop() {
 }
 
 void Dsv41HttpServer::run() {
+    svr_->set_read_timeout(600, 0);
+    svr_->set_write_timeout(600, 0);
+    svr_->set_keep_alive_timeout(30);
+    svr_->set_payload_max_length(64ULL * 1024ULL * 1024ULL);
+
+    std::string required_api_key;
+    if (const char* ak = std::getenv("NEFON_API_KEY"); ak && ak[0] != 0) {
+        required_api_key = trim_ws(ak);
+    }
+
+    svr_->set_pre_routing_handler([required_api_key](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
+            ? req.get_header_value("Access-Control-Request-Headers")
+            : "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta";
+        res.set_header("Access-Control-Allow-Headers", req_hdrs);
+        if (req.method == "OPTIONS") {
+            res.status = 204;
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (!required_api_key.empty() && req.path != "/health") {
+            const std::string got = extract_api_key(req);
+            if (!const_time_eq(got, required_api_key)) {
+                res.status = 401;
+                res.set_header("WWW-Authenticate", "Bearer");
+                res.set_content(
+                    "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
+                    "application/json");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
+
     svr_->Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         size_t free_b = 0, tot_b = 0;
         if (!engine_.weights().gpus().empty()) {
@@ -544,6 +614,8 @@ void Dsv41HttpServer::run() {
         }
 
         // Streaming SSE (OpenAI)
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
         res.set_chunked_content_provider("text/event-stream",
             [this, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage, sp_ov_pos, sp_ov_rows](size_t, httplib::DataSink& sink) mutable {
                 struct StreamState {
@@ -643,7 +715,12 @@ void Dsv41HttpServer::run() {
                     }
                 });
 
-                while (true) {
+                auto last_write = std::chrono::steady_clock::now();
+                constexpr auto kKeepalive = std::chrono::seconds(15);
+                if (!sink.write(": ok\n\n", 6)) {
+                    st->aborted.store(true, std::memory_order_release);
+                }
+                while (!st->aborted.load(std::memory_order_acquire)) {
                     std::string out;
                     {
                         std::unique_lock<std::mutex> qlk(st->mtx);
@@ -656,13 +733,18 @@ void Dsv41HttpServer::run() {
                         } else if (!sink.is_writable()) {
                             st->aborted.store(true, std::memory_order_release);
                             break;
+                        } else if (std::chrono::steady_clock::now() - last_write >= kKeepalive) {
+                            out = ": keepalive\n\n";
                         } else {
                             continue;
                         }
                     }
-                    if (!out.empty() && !sink.write(out.data(), out.size())) {
-                        st->aborted.store(true, std::memory_order_release);
-                        break;
+                    if (!out.empty()) {
+                        if (!sink.write(out.data(), out.size())) {
+                            st->aborted.store(true, std::memory_order_release);
+                            break;
+                        }
+                        last_write = std::chrono::steady_clock::now();
                     }
                 }
                 if (worker.joinable()) worker.join();
@@ -795,6 +877,8 @@ void Dsv41HttpServer::run() {
         }
 
         // Streaming SSE (Anthropic)
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
         res.set_chunked_content_provider("text/event-stream",
             [this, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking, sp_ov_pos, sp_ov_rows](size_t, httplib::DataSink& sink) mutable {
                 struct StreamState {
@@ -894,7 +978,12 @@ void Dsv41HttpServer::run() {
                     }
                 });
 
-                while (true) {
+                auto last_write = std::chrono::steady_clock::now();
+                constexpr auto kKeepalive = std::chrono::seconds(15);
+                if (!sink.write(": ok\n\n", 6)) {
+                    st->aborted.store(true, std::memory_order_release);
+                }
+                while (!st->aborted.load(std::memory_order_acquire)) {
                     std::string out;
                     {
                         std::unique_lock<std::mutex> qlk(st->mtx);
@@ -902,13 +991,23 @@ void Dsv41HttpServer::run() {
                         if (!st->chunks.empty()) {
                             out = std::move(st->chunks.front());
                             st->chunks.pop_front();
-                        } else if (st->done) break;
-                        else if (!sink.is_writable()) { st->aborted.store(true, std::memory_order_release); break; }
-                        else continue;
+                        } else if (st->done) {
+                            break;
+                        } else if (!sink.is_writable()) {
+                            st->aborted.store(true, std::memory_order_release);
+                            break;
+                        } else if (std::chrono::steady_clock::now() - last_write >= kKeepalive) {
+                            out = ": keepalive\n\n";
+                        } else {
+                            continue;
+                        }
                     }
-                    if (!out.empty() && !sink.write(out.data(), out.size())) {
-                        st->aborted.store(true, std::memory_order_release);
-                        break;
+                    if (!out.empty()) {
+                        if (!sink.write(out.data(), out.size())) {
+                            st->aborted.store(true, std::memory_order_release);
+                            break;
+                        }
+                        last_write = std::chrono::steady_clock::now();
                     }
                 }
                 if (worker.joinable()) worker.join();
@@ -917,8 +1016,8 @@ void Dsv41HttpServer::run() {
             });
     });
 
-    std::printf("[nefon-serve] DeepSeek-V4.1 HTTP server listening on http://%s:%d\n",
-                cfg_.host.c_str(), cfg_.port);
+    std::printf("[nefon-serve] DeepSeek-V4.1 HTTP server listening on http://%s:%d (auth=%s, sse_keepalive=15s)\n",
+                cfg_.host.c_str(), cfg_.port, required_api_key.empty() ? "disabled" : "NEFON_API_KEY");
     std::fflush(stdout);
     svr_->listen(cfg_.host, cfg_.port);
 }
