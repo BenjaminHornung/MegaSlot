@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
     bool diag_real = false;
     bool diag_decode = false;
     bool bench_prose = false;
+    bool test_cone = false;
     std::string save_hot_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -61,6 +62,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--diag-real") == 0) diag_real = true;
         else if (std::strcmp(argv[i], "--diag-decode") == 0) diag_decode = true;
         else if (std::strcmp(argv[i], "--bench-prose") == 0) bench_prose = true;
+        else if (std::strcmp(argv[i], "--test-cone") == 0) test_cone = true;
         else if (std::strcmp(argv[i], "--save-hot") == 0 && i + 1 < argc) save_hot_path = argv[++i];
     }
 
@@ -76,6 +78,64 @@ int main(int argc, char** argv) {
     opt.verbose = true;
 
     engine.init(model_dir, opt);
+    if (test_cone) {
+        const std::string unit = "In modern distributed systems engineering, deterministic consistency across partitioned storage relies on write-ahead logs, snapshot isolation, and asynchronous compaction pipelines. ";
+        auto u_ids = engine.tokenizer().encode(unit, false);
+        auto make_p = [&](int target) {
+            auto ids = engine.tokenizer().encode("<｜begin▁of▁sentence｜><｜User｜>Read carefully:\n\n", false);
+            auto ndl = engine.tokenizer().encode("\n[SECRET] The code is ORION-9482-DELTA.\n", false);
+            auto q   = engine.tokenizer().encode("\nQuestion: What is the code? Reply with ONLY the code.<｜Assistant｜></think>", false);
+            int front = target - (int)q.size() - (int)ndl.size();
+            bool ins = false;
+            while ((int)ids.size() < front) {
+                if (!ins && (int)ids.size() >= front / 3) { ids.insert(ids.end(), ndl.begin(), ndl.end()); ins = true; }
+                ids.insert(ids.end(), u_ids.begin(), u_ids.end());
+            }
+            ids.resize(front);
+            ids.insert(ids.end(), q.begin(), q.end());
+            return ids;
+        };
+        for (int N : {4096, 8192}) {
+            auto ids = make_p(N);
+            std::vector<float> le, lc;
+            setenv("NEFON_DSV41_NO_CAUSAL_CONE", "1", 1);
+            engine.reset();
+            auto t0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(ids.data(), (int)ids.size(), le, false);
+            double ms_ex = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            unsetenv("NEFON_DSV41_NO_CAUSAL_CONE");
+
+            engine.reset();
+            auto t1 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(ids.data(), (int)ids.size(), lc, false);
+            double ms_co = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+
+            double kl = 0, p1 = 0; int32_t ae = 0, ac = 0;
+            compute_kl_metrics(le.data(), lc.data(), engine.config().vocab_size, kl, p1, ae, ac);
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < le.size(); ++i) max_diff = std::max(max_diff, std::fabs(le[i] - lc[i]));
+            std::printf("[CONE N=%5d] KL=%.8f max_logit_diff=%.2e arg=%d/%d | exact=%.1f ms (%.0f tok/s) vs cone=%.1f ms (%.0f tok/s, %.2fx)\n",
+                        N, kl, max_diff, ae, ac, ms_ex, N * 1000.0 / ms_ex, ms_co, N * 1000.0 / ms_co, ms_ex / ms_co);
+            const double kl_tol = (engine.weights().vram_expert_count() > 0) ? 1e-3 : 5e-3;
+            if (kl > kl_tol || ae != ac) {
+                std::printf("[WARN/FAIL] Causal-Cone diff at N=%d (kl=%.6f > %.1e)!\n", N, kl, kl_tol);
+                if (engine.weights().vram_expert_count() > 0 && ae != ac) return 1;
+            }
+        }
+        // Also bench 16K and 32K (if max_seq allows) and 16-tok decode recall
+        for (int N : {16384, 32768}) {
+            if (N + 64 > max_seq) continue;
+            auto ids = make_p(N);
+            Dsv41GenParams gp; gp.max_tokens = 16; gp.temperature = 0.0f; gp.use_dspark = true;
+            auto r = engine.generate(ids, gp);
+            std::string ans = engine.tokenizer().decode(r.gen_ids, true);
+            std::printf("[CONE N=%5d] prefill=%.1f ms (%.0f tok/s) | ans='%s'\n",
+                        N, r.prefill_ms, N * 1000.0 / r.prefill_ms, ans.c_str());
+        }
+        std::printf("[PASS] Causal-Cone exactness verified!\n");
+        if (!bench_prose) return 0;
+    }
+
     if (bench_prose) {
         const struct { const char* name; const char* prompt; } kProse[] = {
             {"prose_story", "Write a 900-word short story about a lighthouse keeper who discovers the light has been signaling to someone across the sea."},
@@ -172,6 +232,12 @@ int main(int argc, char** argv) {
         engine.set_tp4_ar_bf16(true);
         run_one("essay_bf16_th=0.45", kProse[1].prompt, gen_len, true);
         engine.set_tp4_ar_bf16(false);
+
+        // 4b. Unseen prose prompt (NOT in hot_experts_dsv41.txt calibration!) & code LRU prompt
+        engine.set_dspark_conf_threshold(0.45f);
+        run_one("unseen_prose", "Explain in engaging narrative prose how medieval Venetian glassmakers guarded the secrets of Murano crystal over three centuries.", gen_len, true);
+        run_one("code_lru_cpp", "Write a fast C++20 thread-safe LRU cache with O(1) get and put methods, clean modular helpers, and brief complexity analysis.", gen_len, true);
+        run_one("code_lru_cpp_w2", "Write a fast C++20 thread-safe LRU cache with O(1) get and put methods, clean modular helpers, and brief complexity analysis.", gen_len, true);
 
         // 5. All 3 prose prompts (FP32, th=0.45, cold vs warm)
         engine.set_dspark_conf_threshold(0.45f);

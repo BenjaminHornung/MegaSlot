@@ -3,6 +3,7 @@
 // on GeForce RTX 3090 and is 100% CUDA-Graph capturable via per-CTA monotonic device sequence counters).
 
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 
 namespace hf {
@@ -54,6 +55,11 @@ public:
     // uses the same zero-sync mapped ring across 4 GPUs (or tiled chunks of 256 tokens).
     void allreduce_large_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream);
 
+    // High-bandwidth DMA-backed canonical FP32 AllReduce/Broadcast for large prefill chunks (T > 16).
+    // MUST be called concurrently by all 4 rank threads (e.g. inside run_tp4_parallel).
+    void allreduce_large_host_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream);
+    void broadcast_large_host_f32(int rank, int src_rank, const float* d_src, float* d_dst, int n_floats, cudaStream_t stream);
+
     // Sharded vocab greedy argmax across 4 GPUs (each rank passes local logits [T, local_vocab]).
     // Writes winning (float val, int32_t global_id) into out_gid_host[T] via mapped buffer (syncs once on caller if needed).
     void argmax_sharded_f32(
@@ -77,6 +83,9 @@ private:
     size_t off_large_flags_ = 0;
     size_t off_large_data_ = 0;
     size_t off_argmax_ = 0;
+    std::atomic<int> bar_cnt_{0};
+    std::atomic<uint64_t> bar_gen_{0};
+    void host_barrier();
 };
 
 } // namespace dsv41

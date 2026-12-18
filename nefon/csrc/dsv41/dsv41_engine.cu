@@ -408,7 +408,7 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
     const bool want_tp = opts.enable_tp && (opts.gpus.size() == 4) && !(tp_env && tp_env[0] == '0');
     lopt.enable_tp = want_tp;
     if (want_tp) {
-        const size_t min_res = (opts.max_seq_len <= 131072) ? (2304ULL << 20) : (2816ULL << 20);
+        const size_t min_res = (opts.max_seq_len <= 131072) ? (2304ULL << 20) : (3072ULL << 20);
         if (opts.max_seq_len <= 131072 && lopt.vram_reserve_bytes > min_res) {
             lopt.vram_reserve_bytes = min_res;
         } else if (opts.max_seq_len > 131072 && lopt.vram_reserve_bytes < min_res) {
@@ -1703,6 +1703,11 @@ bool Dsv41Engine::prefill_prompt(
     const int32_t* tokens, int N, std::vector<float>& last_logits, bool allow_photon
 ) {
     if (N <= 0) throw std::runtime_error("Dsv41Engine::prefill_prompt: empty prompt");
+    if (weights_.is_tp() && N > 2560 &&
+        !(std::getenv("NEFON_DSV41_NO_CAUSAL_CONE") && std::getenv("NEFON_DSV41_NO_CAUSAL_CONE")[0] == '1')) {
+        prefill_causal_cone_tp4(tokens, N, last_logits);
+        return false; // 100% bit-exact KV populated (not lossy PHOTON)
+    }
     if (!weights_.is_tp() && allow_photon && opts_.enable_photon && N >= opts_.photon_min_tokens) {
         if (prefill_photon_dsa(tokens, N, last_logits)) return true;
     }
@@ -1813,16 +1818,34 @@ Dsv41GenResult Dsv41Engine::generate(
     uint64_t prev_vh = 0, prev_lh = 0, prev_cm = 0;
     get_moe_stats(prev_vh, prev_lh, prev_cm);
     while (static_cast<int>(res.gen_ids.size()) < params.max_tokens && kv_.pos < opts_.max_seq_len - 8) {
-        const int prom_every = weights_.is_tp() ? 32 : 16;
+        const int prom_every = weights_.is_tp() ? 64 : 16;
         if (res.decode_steps > 0 && (res.decode_steps % prom_every == 0) &&
             std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
             uint64_t vh = 0, lh = 0, cm = 0;
             get_moe_stats(vh, lh, cm);
-            const uint64_t min_cm = weights_.is_tp() ? 192ULL : 24ULL;
+            const uint64_t min_cm = weights_.is_tp() ? 512ULL : 24ULL;
             if (cm > prev_cm + min_cm) {
-                promote_hot_experts(weights_.is_tp() ? 4 : 8);
+                promote_hot_experts(weights_.is_tp() ? 2 : 8);
             }
             prev_cm = cm;
+        }
+        // 100% lossless adaptive VRAM-aware DSpark confidence threshold (opt-out NEFON_DSV41_ADAPT_CONF=0):
+        // when cold-miss rate is high, raise threshold to skip speculative tails that thrash DDR4.
+        if (use_spec && weights_.is_tp() && res.spec_steps > 0 && (res.spec_steps % 8 == 0)) {
+            const char* ac = std::getenv("NEFON_DSV41_ADAPT_CONF");
+            if (ac && ac[0] == '1') {
+                uint64_t vh = 0, lh = 0, cm = 0;
+                get_moe_stats(vh, lh, cm);
+                const uint64_t dt = (vh - prev_vh) + (lh - prev_lh) + (cm - prev_cm);
+                const uint64_t dc = (cm >= prev_cm) ? (cm - prev_cm) : 0;
+                if (dt >= 400) {
+                    const double cr = static_cast<double>(dc) / static_cast<double>(dt);
+                    if (cr > 0.14) opts_.dspark_conf_threshold = 0.58f;
+                    else if (cr > 0.08) opts_.dspark_conf_threshold = 0.48f;
+                    else opts_.dspark_conf_threshold = 0.35f;
+                }
+                prev_vh = vh; prev_lh = lh;
+            }
         }
         if (!use_spec) {
             int32_t nxt = 0;

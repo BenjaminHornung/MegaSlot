@@ -331,6 +331,7 @@ private:
     void run_layer_range_tp4(int l_begin, int l_end_excl, int T, int pos0, bool capture_dspark_taps);
     void forward_trunk_tp4(const int32_t* tokens, int T, bool need_all_logits,
                            std::vector<float>* host_logits, int max_layer_excl, bool capture_dspark_taps);
+    void prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vector<float>& last_logits);
     void compute_head_logits_tp4(int T_rows, bool need_all_logits, std::vector<float>& host_logits);
     void compute_head_argmax_tp4(int T_rows, bool need_all, std::vector<int32_t>& out_gids);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);

@@ -475,6 +475,87 @@ void Dsv41Tp4Comm::allreduce_large_f32(int rank, const float* d_in, float* d_out
     }
 }
 
+void Dsv41Tp4Comm::host_barrier() {
+    const uint64_t g = bar_gen_.load(std::memory_order_relaxed);
+    if (bar_cnt_.fetch_add(1, std::memory_order_acq_rel) == kRanks - 1) {
+        bar_cnt_.store(0, std::memory_order_relaxed);
+        bar_gen_.store(g + 1, std::memory_order_release);
+    } else {
+        while (bar_gen_.load(std::memory_order_acquire) == g) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
+}
+
+void Dsv41Tp4Comm::allreduce_large_host_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream) {
+    if (T <= 0) return;
+    if (std::getenv("NEFON_DSV41_AR_LARGE_ZC") && std::getenv("NEFON_DSV41_AR_LARGE_ZC")[0] == '1') {
+        allreduce_large_f32(rank, d_in, d_out, T, stream);
+        return;
+    }
+    // Reuse off_large_data_ (kSlots * kRanks * large_tile_t_ * kHidden floats = 167.8 MB HugePage pinned RAM)
+    const size_t total_floats = static_cast<size_t>(kSlots) * kRanks * large_tile_t_ * kHidden;
+    const size_t per_rank_floats = total_floats / kRanks; // 41.9M floats / rank = 2048 tokens!
+    const int tile_t = std::max(1, static_cast<int>(per_rank_floats / kHidden));
+    float* base_f = reinterpret_cast<float*>(static_cast<uint8_t*>(h_base_) + off_large_data_);
+    float* h_r[kRanks];
+    for (int r = 0; r < kRanks; ++r) h_r[r] = base_f + static_cast<size_t>(r) * per_rank_floats;
+
+    for (int t0 = 0; t0 < T; t0 += tile_t) {
+        const int tb = std::min(tile_t, T - t0);
+        const size_t nf = static_cast<size_t>(tb) * kHidden;
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_r[rank], d_in + static_cast<size_t>(t0) * kHidden,
+                                      nf * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        host_barrier();
+
+        // Each of the 4 rank threads sums its 1/4 slice in canonical ((v0+v1)+v2)+v3 FP32 order
+        const size_t s0 = (nf * static_cast<size_t>(rank)) / kRanks;
+        const size_t s1 = (nf * static_cast<size_t>(rank + 1)) / kRanks;
+        float* __restrict__ p0 = h_r[0];
+        const float* __restrict__ p1 = h_r[1];
+        const float* __restrict__ p2 = h_r[2];
+        const float* __restrict__ p3 = h_r[3];
+        for (size_t i = s0; i < s1; ++i) {
+            p0[i] = ((p0[i] + p1[i]) + p2[i]) + p3[i];
+        }
+        host_barrier();
+
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_out + static_cast<size_t>(t0) * kHidden, h_r[0],
+                                      nf * sizeof(float), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        host_barrier();
+    }
+}
+
+void Dsv41Tp4Comm::broadcast_large_host_f32(int rank, int src_rank, const float* d_src, float* d_dst, int n_floats, cudaStream_t stream) {
+    if (n_floats <= 0) return;
+    if (std::getenv("NEFON_DSV41_AR_LARGE_ZC") && std::getenv("NEFON_DSV41_AR_LARGE_ZC")[0] == '1') {
+        broadcast_f32(rank, src_rank, d_src, d_dst, n_floats, stream);
+        return;
+    }
+    const size_t cap_floats = static_cast<size_t>(kSlots) * kRanks * large_tile_t_ * kHidden; // 41.9M * 4 = 167.8M floats (671 MB? No, 41.9M floats = 167.8 MB)
+    float* h_buf = reinterpret_cast<float*>(static_cast<uint8_t*>(h_base_) + off_large_data_);
+    for (int off = 0; off < n_floats; ) {
+        const int nf = static_cast<int>(std::min<size_t>(cap_floats, static_cast<size_t>(n_floats - off)));
+        if (rank == src_rank) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_buf, d_src + off, static_cast<size_t>(nf) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        host_barrier();
+        if (rank != src_rank) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_dst + off, h_buf, static_cast<size_t>(nf) * sizeof(float), cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else if (d_dst != d_src) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_dst + off, d_src + off, static_cast<size_t>(nf) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
+        host_barrier();
+        off += nf;
+    }
+}
+
 void Dsv41Tp4Comm::broadcast_f32(
     int rank, int src_rank, const float* d_src, float* d_dst, int n_floats, cudaStream_t stream
 ) {
