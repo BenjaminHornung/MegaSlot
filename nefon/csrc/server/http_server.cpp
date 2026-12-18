@@ -1962,7 +1962,7 @@ void OpenAiHttpServer::run() {
                     set_prefix_hit_headers(res, job->prompt_ids.size(), restored);
                     set_reasoning_restore_header(res, reasoning_restored);
                     res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(prefix_first_diff));
-                    res.set_content(resp.dump(), "application/json");
+                    res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                     reasoning_cache_.record_turn(render_msgs, clean_content, tool_calls, acc_reasoning);
                     record_request(job->prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
@@ -2181,7 +2181,7 @@ void OpenAiHttpServer::run() {
                 set_prefix_hit_headers(res, prompt_ids.size(), restored);
                 set_reasoning_restore_header(res, reasoning_restored);
                 res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
-                res.set_content(resp.dump(), "application/json");
+                res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                 reasoning_cache_.record_turn(render_msgs, clean_content, tool_calls, acc_reasoning);
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
@@ -2262,7 +2262,7 @@ void OpenAiHttpServer::run() {
                         sse_buf.reserve(4096);
                         auto queue_sse = [&](const nlohmann::json& chunk) {
                             sse_buf += "data: ";
-                            sse_buf += chunk.dump();
+                            sse_buf += chunk.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                             sse_buf += "\n\n";
                         };
                         auto flush_sse = [&]() {
@@ -2481,7 +2481,7 @@ void OpenAiHttpServer::run() {
                     sse_buf.reserve(4096);
                     auto queue_sse = [&](const nlohmann::json& chunk) {
                         sse_buf += "data: ";
-                        sse_buf += chunk.dump();
+                        sse_buf += chunk.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                         sse_buf += "\n\n";
                     };
                     auto flush_sse = [&]() {
@@ -3196,7 +3196,7 @@ void OpenAiHttpServer::run() {
                 set_reasoning_restore_header(res, reasoning_restored);
                 set_cache_breakpoint_header(res, cache_break_offsets);
                 res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
-                res.set_content(resp.dump(), "application/json");
+                res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                 reasoning_cache_.record_turn(render_msgs, clean_content, tool_calls, acc_reasoning);
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
@@ -3264,7 +3264,7 @@ void OpenAiHttpServer::run() {
                         sse_buf += "event: ";
                         sse_buf += ev_name;
                         sse_buf += "\ndata: ";
-                        sse_buf += payload.dump();
+                        sse_buf += payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                         sse_buf += "\n\n";
                     };
                     auto flush_ev = [&]() {
