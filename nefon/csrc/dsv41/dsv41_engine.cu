@@ -1718,9 +1718,18 @@ bool Dsv41Engine::prefill_prompt(
     const int32_t* tokens, int N, std::vector<float>& last_logits, bool allow_photon
 ) {
     if (N <= 0) throw std::runtime_error("Dsv41Engine::prefill_prompt: empty prompt");
+    const bool want_pf_hist = weights_.is_tp() && N >= 16 && !ws_.empty() && ws_[0].dev_moe_ready && ws_[0].d_pf_hist;
+    pf_hist_valid_ = false;
+    if (want_pf_hist) {
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[0]));
+        HF_CUDA_CHECK(cudaMemsetAsync(ws_[0].d_pf_hist, 0,
+            static_cast<size_t>(Dsv41GpuExpertLru::kMaxLayers) * Dsv41GpuExpertLru::kMaxExperts * sizeof(uint32_t),
+            ws_[0].compute_stream));
+    }
     if (weights_.is_tp() && N > 2560 &&
         !(std::getenv("NEFON_DSV41_NO_CAUSAL_CONE") && std::getenv("NEFON_DSV41_NO_CAUSAL_CONE")[0] == '1')) {
         prefill_causal_cone_tp4(tokens, N, last_logits);
+        pf_hist_valid_ = want_pf_hist;
         return false; // 100% bit-exact KV populated (not lossy PHOTON)
     }
     if (!weights_.is_tp() && allow_photon && opts_.enable_photon && N >= opts_.photon_min_tokens) {
@@ -1731,7 +1740,12 @@ bool Dsv41Engine::prefill_prompt(
         const int tb = std::min(chunk, N - p);
         const bool is_last = (p + tb == N);
         const int pos0 = kv_.pos;
-        forward_trunk(tokens + p, tb, false, is_last ? &last_logits : nullptr, -1, is_last);
+        record_pf_hist_ = want_pf_hist && is_last && (tb >= 16);
+        try {
+            forward_trunk(tokens + p, tb, false, is_last ? &last_logits : nullptr, -1, is_last);
+        } catch (...) { record_pf_hist_ = false; throw; }
+        record_pf_hist_ = false;
+        if (want_pf_hist && is_last && (tb >= 16)) pf_hist_valid_ = true;
         if (is_last && opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
             const int n_seed = std::min(tb, tap_cap_);
             const int seed_pos0 = pos0 + (tb - n_seed);
@@ -1826,6 +1840,9 @@ Dsv41GenResult Dsv41Engine::generate(
             promote_hot_experts(8);
         }
     }
+    if (weights_.is_tp() && pf_hist_valid_) {
+        warm_cache_from_prefill_tp4(/*fresh_prompt=*/(p_hit == 0));
+    }
     const auto t_pre1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
@@ -1884,13 +1901,15 @@ Dsv41GenResult Dsv41Engine::generate(
     double gc_ema_cold = 0.0;
     while (static_cast<int>(res.gen_ids.size()) < params.max_tokens && kv_.pos < opts_.max_seq_len - 8) {
         const int prom_every = weights_.is_tp() ? 64 : 16;
-        if (res.decode_steps > 0 && (res.decode_steps % prom_every == 0) &&
+        const int dst = res.decode_steps;
+        const bool early_prom = weights_.is_tp() && (dst == 8 || dst == 20 || dst == 40) && (gc_ema_cold >= 0.14);
+        if ((early_prom || (dst > 0 && dst % prom_every == 0)) &&
             std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
             uint64_t vh = 0, lh = 0, cm = 0;
             get_moe_stats(vh, lh, cm);
-            const uint64_t min_cm = weights_.is_tp() ? 512ULL : 24ULL;
+            const uint64_t min_cm = weights_.is_tp() ? (early_prom ? 128ULL : 512ULL) : 24ULL;
             if (cm > prev_cm + min_cm) {
-                promote_hot_experts(weights_.is_tp() ? 2 : 8);
+                promote_hot_experts(weights_.is_tp() ? (early_prom ? 4 : 2) : 8);
             }
             prev_cm = cm;
         }

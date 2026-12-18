@@ -720,6 +720,14 @@ void Dsv41Weights::free_host_slabs() {
 
 void Dsv41Weights::release() {
     engram_reader_.close();
+    for (int r = 0; r < kTpRanks; ++r) {
+        if (r < static_cast<int>(gpus_.size()) && (swap_stream_[r] || swap_ev_[r][0] || swap_ev_[r][1])) {
+            cudaSetDevice(gpus_[r]);
+        }
+        if (swap_ev_[r][0]) { cudaEventDestroy(swap_ev_[r][0]); swap_ev_[r][0] = nullptr; }
+        if (swap_ev_[r][1]) { cudaEventDestroy(swap_ev_[r][1]); swap_ev_[r][1] = nullptr; }
+        if (swap_stream_[r]) { cudaStreamDestroy(swap_stream_[r]); swap_stream_[r] = nullptr; }
+    }
     for (uint8_t* p : swap_bounce_pin_) {
         if (p) cudaFreeHost(p);
     }
@@ -773,7 +781,7 @@ size_t Dsv41Weights::promote_hot_experts(
             // Gentle EMA decay when counters grow large so the cache stays adaptable across topics
             uint32_t mx_h = 0;
             for (uint32_t v : lw0.expert_hits) if (v > mx_h) mx_h = v;
-            if (mx_h > 16384u) {
+            if (mx_h > 4096u) {
                 for (uint32_t& v : lw0.expert_hits) v = (v + 1u) >> 1;
             }
         }
@@ -790,11 +798,11 @@ size_t Dsv41Weights::promote_hot_experts(
         for (int r = 0; r < kTpRanks; ++r) {
             ths.emplace_back([&, r]() {
                 HF_CUDA_CHECK(cudaSetDevice(gpus_[r]));
-                cudaStream_t stream = nullptr;
-                HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-                cudaEvent_t ev[2] = {};
-                HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming));
-                HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming));
+                if (!swap_stream_[r]) HF_CUDA_CHECK(cudaStreamCreateWithFlags(&swap_stream_[r], cudaStreamNonBlocking));
+                if (!swap_ev_[r][0])  HF_CUDA_CHECK(cudaEventCreateWithFlags(&swap_ev_[r][0], cudaEventDisableTiming));
+                if (!swap_ev_[r][1])  HF_CUDA_CHECK(cudaEventCreateWithFlags(&swap_ev_[r][1], cudaEventDisableTiming));
+                cudaStream_t stream = swap_stream_[r];
+                cudaEvent_t ev[2] = {swap_ev_[r][0], swap_ev_[r][1]};
                 uint8_t* bounce[2] = { swap_bounce_pin_[r], swap_bounce_pin_[r] + (8ULL << 20) };
                 struct Pending { uint8_t* hptr = nullptr; size_t eb = 0; int li = -1; int eh = -1; int ec = -1; uint8_t* vptr = nullptr; };
                 Pending pend[2];
@@ -825,9 +833,6 @@ size_t Dsv41Weights::promote_hot_experts(
                 }
                 finish_slot(0);
                 finish_slot(1);
-                cudaEventDestroy(ev[0]);
-                cudaEventDestroy(ev[1]);
-                HF_CUDA_CHECK(cudaStreamDestroy(stream));
             });
         }
         for (auto& th : ths) th.join();
@@ -1179,7 +1184,7 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
                     used_hot_profile = (picked > 0);
                     if (used_hot_profile) {
                         has_hot_profile_ = true;
-                        uint32_t prior_max = 1024;
+                        uint32_t prior_max = 256;
                         if (const char* pm = std::getenv("NEFON_DSV41_HOT_PRIOR_MAX"); pm && pm[0] >= '0' && pm[0] <= '9') {
                             prior_max = static_cast<uint32_t>(std::strtoul(pm, nullptr, 10));
                         }

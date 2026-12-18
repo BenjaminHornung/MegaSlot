@@ -104,6 +104,18 @@ struct Dsv41GpuExpertLru {
         return (s >= 0) ? slot_ptr(s) : nullptr;
     }
 
+    inline void age_freqs() {
+        for (uint16_t& f : freq_table) f >>= 1;
+        freq_bumps = 0;
+    }
+
+    inline void boost_freq(int layer_id, int expert_id, uint16_t delta) {
+        if (freq_table.empty() || layer_id < 0 || layer_id >= kMaxLayers || expert_id < 0 || expert_id >= kMaxExperts) return;
+        const int idx = layer_id * kMaxExperts + expert_id;
+        const uint32_t nv = static_cast<uint32_t>(freq_table[idx]) + delta;
+        freq_table[idx] = static_cast<uint16_t>(nv > 65535u ? 65535u : nv);
+    }
+
     // Allocates an unused or LRU-evicted slot for (layer_id, expert_id) and marks it MRU.
     int acquire_slot(int layer_id, int expert_id);
     // Same as acquire_slot, preferring to avoid evicting slots owned by skip_layer, and reporting evicted (layer, exp).
@@ -254,6 +266,8 @@ struct Dsv41DeviceWorkspace {
     float*           h_pg_w = nullptr;            // pinned [64]
     int32_t*         d_exact_prefix = nullptr;    // [1] constant addr for CUDA-Graph-safe ghost-cold gating
     int32_t*         h_exact_prefix = nullptr;    // pinned [1]
+    uint32_t*        d_pf_hist = nullptr;         // [kMaxLayers * kMaxExperts] recency-weighted prefill oracle (rank 0)
+    uint32_t*        h_pf_hist = nullptr;         // pinned [kMaxLayers * kMaxExperts]
     cudaEvent_t      ev_resolve = nullptr;
     cudaEvent_t      ev_moe_done = nullptr;
     cudaEvent_t      ev_pf_ready = nullptr;
@@ -648,6 +662,11 @@ void launch_dsv41_moe_dev_drain_cold(
     Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw,
     const half* d_x_f16, int H, int inter, float swiglu_limit,
     float* d_out_f32, cudaStream_t stream);
+
+void launch_dsv41_accum_pf_hist(
+    const int32_t* d_topk_idx, int T, int top_k, int E,
+    uint32_t* d_layer_hist, cudaStream_t stream
+);
 
 void launch_dsv41_moe_pregate_issue(
     Dsv41DeviceWorkspace& ws,

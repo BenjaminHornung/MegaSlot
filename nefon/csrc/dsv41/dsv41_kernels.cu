@@ -430,6 +430,33 @@ void Dsv41DeviceWorkspace::init_lru(size_t lru_bytes, size_t per_slot_bytes) {
     }
 }
 
+__global__ void k_dsv41_accum_pf_hist(
+    const int32_t* __restrict__ topk_idx, int t0, int T, int top_k, int E,
+    uint32_t* __restrict__ layer_hist
+) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n_tok = T - t0;
+    if (tid >= n_tok * top_k) return;
+    const int dt = tid / top_k;
+    const int k  = tid - dt * top_k;
+    const int t  = t0 + dt;
+    const int e  = topk_idx[static_cast<size_t>(t) * top_k + k];
+    if (e >= 0 && e < E) {
+        const uint32_t wt = (t >= T - 128) ? 4u : 1u;
+        atomicAdd(&layer_hist[e], wt);
+    }
+}
+
+void launch_dsv41_accum_pf_hist(
+    const int32_t* d_topk_idx, int T, int top_k, int E,
+    uint32_t* d_layer_hist, cudaStream_t stream
+) {
+    if (!d_topk_idx || !d_layer_hist || T <= 0 || top_k <= 0) return;
+    const int t0 = (T > 512) ? (T - 512) : 0;
+    const int total = (T - t0) * top_k;
+    k_dsv41_accum_pf_hist<<<(total + 127) / 128, 128, 0, stream>>>(d_topk_idx, t0, T, top_k, E, d_layer_hist);
+}
+
 __global__ void k_dsv41_patch_ptrs(const uint8_t** d_ptrs, Dsv41PtrPatchBatch batch) {
     const int i = threadIdx.x;
     if (i < batch.count) d_ptrs[batch.items[i].idx] = batch.items[i].ptr;
@@ -459,6 +486,9 @@ void Dsv41DeviceWorkspace::init_dev_moe() {
     *h_exact_prefix = 999;
     last_exact_prefix = 999;
     HF_CUDA_CHECK(cudaMemcpy(d_exact_prefix, h_exact_prefix, sizeof(int32_t), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMalloc(&d_pf_hist, kTot * sizeof(uint32_t)));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_pf_hist, kTot * sizeof(uint32_t), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaMemset(d_pf_hist, 0, kTot * sizeof(uint32_t)));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_resolve,  cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_done, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_ready, cudaEventDisableTiming));
@@ -490,6 +520,8 @@ void Dsv41DeviceWorkspace::release() {
         if (ev_pf_ready)       { cudaEventDestroy(ev_pf_ready); ev_pf_ready = nullptr; }
         if (ev_moe_done)       { cudaEventDestroy(ev_moe_done); ev_moe_done = nullptr; }
         if (ev_resolve)        { cudaEventDestroy(ev_resolve);  ev_resolve = nullptr; }
+        if (h_pf_hist)         { cudaFreeHost(h_pf_hist);       h_pf_hist = nullptr; }
+        if (d_pf_hist)         { cudaFree(d_pf_hist);           d_pf_hist = nullptr; }
         if (h_exact_prefix)    { cudaFreeHost(h_exact_prefix);  h_exact_prefix = nullptr; }
         if (d_exact_prefix)    { cudaFree(d_exact_prefix);      d_exact_prefix = nullptr; }
         if (h_pg_w)            { cudaFreeHost(h_pg_w);          h_pg_w = nullptr; }

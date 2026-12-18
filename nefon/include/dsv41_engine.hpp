@@ -308,6 +308,8 @@ private:
     bool initialized_ = false;
     int verify_exact_prefix_ = 0;  // 0 = all tokens exact; [1..T-1] = ghost-cold suffix gating
     bool last_flat_moe_ = true;
+    bool record_pf_hist_ = false;
+    bool pf_hist_valid_ = false;
 
     __nv_bfloat16* d_embed_noise_last_ = nullptr;
     __nv_bfloat16* d_embed_row_last_ = nullptr;
@@ -351,6 +353,7 @@ private:
     void forward_trunk_tp4(const int32_t* tokens, int T, bool need_all_logits,
                            std::vector<float>* host_logits, int max_layer_excl, bool capture_dspark_taps);
     void prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vector<float>& last_logits);
+    void warm_cache_from_prefill_tp4(bool fresh_prompt);
     void compute_head_logits_tp4(int T_rows, bool need_all_logits, std::vector<float>& host_logits);
     void compute_head_argmax_tp4(int T_rows, bool need_all, std::vector<int32_t>& out_gids);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);

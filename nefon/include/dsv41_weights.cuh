@@ -406,6 +406,8 @@ private:
 
     std::vector<HostSlab> host_slabs_;
     std::vector<uint8_t*> swap_bounce_pin_;
+    cudaStream_t swap_stream_[kTpRanks] = {};
+    cudaEvent_t  swap_ev_[kTpRanks][2] = {};
     size_t total_host_pinned_bytes_ = 0;
     size_t huge_cap_bytes_ = 0;
     size_t vram_expert_count_ = 0;
