@@ -111,6 +111,7 @@ private:
 struct Dsv41DevMoePlan {
     static constexpr int kMaxRoutes = 48; // T <= 8, top_k <= 6
     static constexpr int kNumBuckets = 4; // M = 1, 2, 4, 8
+    Exl3FlatMoeOp  flat_op;               // flat-CSR variable-M fused descriptor (0 dummy padding)
     Exl3DevGroupOp op_13[kNumBuckets];
     Exl3DevGroupOp op_2[kNumBuckets];
     int32_t n_exp[kNumBuckets];

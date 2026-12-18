@@ -3590,6 +3590,9 @@ __global__ void k_dsv41_resolve_moe_dev(
     __shared__ float   s_u_wts[Dsv41DevMoePlan::kMaxRoutes][8];
     __shared__ int32_t s_b_u[4][Dsv41DevMoePlan::kMaxRoutes];
     __shared__ int32_t s_b_cnt[4];
+    __shared__ int32_t s_f_u[Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_f_off[Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_f_cnt;
 
     const int tid = threadIdx.x;
     for (int e = tid; e < E; e += blockDim.x) s_e2u[e] = -1;
@@ -3614,6 +3617,8 @@ __global__ void k_dsv41_resolve_moe_dev(
             }
         }
         s_b_cnt[0] = s_b_cnt[1] = s_b_cnt[2] = s_b_cnt[3] = 0;
+        int f_cnt = 0;
+        int f_pos = 0;
         int m_cnt = 0;
         int m_pos = 0;
         uint32_t vh = 0, lh = 0;
@@ -3626,6 +3631,15 @@ __global__ void k_dsv41_resolve_moe_dev(
                 if (!is_static || is_static[e]) ++vh; else ++lh;
                 const int bi = (mc == 1) ? 0 : 1;
                 s_b_u[bi][s_b_cnt[bi]++] = u;
+                s_f_u[f_cnt] = u;
+                s_f_off[f_cnt] = f_pos;
+                for (int j = 0; j < mc; ++j) {
+                    plan->flat_op.tok_row[f_pos] = s_u_rows[u][j];
+                    plan->flat_op.exp_of_row[f_pos] = f_cnt;
+                    plan->flat_op.row_wt[f_pos] = s_u_wts[u][j];
+                    ++f_pos;
+                }
+                ++f_cnt;
             } else if (miss != nullptr) {
                 miss->miss_exp[m_cnt] = e;
                 miss->miss_off[m_cnt] = m_pos;
@@ -3637,6 +3651,9 @@ __global__ void k_dsv41_resolve_moe_dev(
                 ++m_cnt;
             }
         }
+        s_f_cnt = f_cnt;
+        plan->flat_op.num_exp = f_cnt;
+        plan->flat_op.total_rows = f_pos;
         for (int bi = 0; bi < 4; ++bi) {
             const int c = s_b_cnt[bi];
             plan->n_exp[bi] = c;
@@ -3652,7 +3669,24 @@ __global__ void k_dsv41_resolve_moe_dev(
     }
     __syncthreads();
 
-    // Populate Exl3DevGroupOp descriptors for 2 buckets (bi=0: M=1, bi=1: M=T) in parallel
+    // Populate Exl3FlatMoeOp expert pointers & CSR ranges in parallel (zero dummy rows)
+    if (tid < s_f_cnt) {
+        const int u = s_f_u[tid];
+        const uint8_t* ptr = expert_ptrs[s_u_exp[u]];
+        plan->flat_op.w1_tr[tid]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w1_tr);
+        plan->flat_op.w1_suh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w1_suh);
+        plan->flat_op.w1_svh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w1_svh);
+        plan->flat_op.w3_tr[tid]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w3_tr);
+        plan->flat_op.w3_suh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w3_suh);
+        plan->flat_op.w3_svh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w3_svh);
+        plan->flat_op.w2_tr[tid]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w2_tr);
+        plan->flat_op.w2_suh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w2_suh);
+        plan->flat_op.w2_svh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w2_svh);
+        plan->flat_op.row_off[tid] = s_f_off[tid];
+        plan->flat_op.m_cnt[tid]   = s_u_cnt[u];
+    }
+
+    // Populate legacy Exl3DevGroupOp descriptors for 2 buckets (opt-out NEFON_DSV41_FLAT_MOE=0)
     const int kBM[2] = {1, T};
     for (int bi = 0; bi < 2; ++bi) {
         const int cnt = s_b_cnt[bi];
@@ -3883,6 +3917,15 @@ void launch_dsv41_moe_dev_buckets(
     const int n_rt = T * top_k;
     const int b1 = lw.expert_layout.bits_w1;
     const int b2 = lw.expert_layout.bits_w2;
+    const char* fm_env = std::getenv("NEFON_DSV41_FLAT_MOE");
+    const bool use_flat = !(fm_env && fm_env[0] == '0');
+    if (use_flat) {
+        const int max_e = std::min(Exl3FlatMoeOp::kMaxExp, n_rt);
+        const int max_r = std::min(Exl3FlatMoeOp::kMaxRows, n_rt);
+        launch_exl3_flat_moe_dev(&ws.d_moe_plan->flat_op, d_x_f16, d_out_f32, ws.exl3_scratch,
+                                 max_e, max_r, T, H, inter, b1, b2, swiglu_limit, stream);
+        return;
+    }
     {
         const int max_e = std::min(48, n_rt);
         launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[0], ws.exl3_scratch, 2 * max_e, H, inter, b1, 1, stream);
@@ -4074,30 +4117,8 @@ void launch_dsv41_moe_forward_dev(
     }
 
     // 3. Immediately launch ALL resident buckets (M=1, 2, 4, 8) without waiting for host!
-    const int n_rt = T * top_k;
     const int b1 = lw.expert_layout.bits_w1;
-    const int b2 = lw.expert_layout.bits_w2;
-    {
-        const int max_e = std::min(48, n_rt);
-        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[0], ws.exl3_scratch, 2 * max_e, H, inter, b1, 1, stream);
-        k_dsv41_swiglu_clamp_dev<<<(max_e * inter + 255) / 256, 256, 0, stream>>>(
-            ws.d_moe_plan, 0, 1, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
-        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[0], ws.exl3_scratch, max_e, inter, H, b2, 1, stream);
-        k_dsv41_batch_add_m1_dev<<<(H + 255) / 256, 256, 0, stream>>>(ws.d_moe_plan, H, ws.moe_y_exp, d_out_f32);
-    }
-    if (T >= 2) {
-        const int M = T;
-        const int max_e = std::max(1, std::min(24, n_rt / 2));
-        const int max_rows = max_e * M;
-        k_dsv41_gather_rows_dev<<<dim3((H / 2 + 255) / 256, max_rows), 256, 0, stream>>>(
-            ws.d_moe_plan, 1, M, H, d_x_f16, ws.moe_x_exp);
-        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[1], ws.exl3_scratch, 2 * max_e, H, inter, b1, M, stream);
-        k_dsv41_swiglu_clamp_dev<<<(max_rows * inter + 255) / 256, 256, 0, stream>>>(
-            ws.d_moe_plan, 1, M, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
-        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[1], ws.exl3_scratch, max_e, inter, H, b2, M, stream);
-        k_dsv41_scatter_add_mk_dev<<<(H + 255) / 256, 256, 0, stream>>>(
-            ws.d_moe_plan, 1, M, H, ws.moe_y_exp, d_out_f32);
-    }
+    launch_dsv41_moe_dev_buckets(ws, lw, is_mtp, d_x_f16, T, H, inter, top_k, swiglu_limit, d_out_f32, stream);
 
     if (is_mtp) {
         HF_CUDA_CHECK(cudaPeekAtLastError());

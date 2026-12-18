@@ -295,6 +295,45 @@ void launch_exl3_group_linear_dev(
     cudaStream_t stream
 );
 
+// Additive flat-CSR variable-M fused MoE descriptor & launcher (DSV41; Qwen4 untouched).
+// Eliminates M=T bucket padding and fuses gate/up WHT+SwiGLU+down_suh and down WHT+scatter.
+struct Exl3FlatMoeOp {
+    static constexpr int kMaxExp = 48;   // T <= 8, top_k <= 6
+    static constexpr int kMaxRows = 48;  // sum(m_cnt) <= T * top_k <= 48
+    int32_t num_exp;                     // unique resident experts U <= 48
+    int32_t total_rows;                  // total resident (token, expert) pairs R <= 48
+    const uint16_t* w1_tr[kMaxExp];
+    const half*     w1_suh[kMaxExp];
+    const half*     w1_svh[kMaxExp];
+    const uint16_t* w3_tr[kMaxExp];
+    const half*     w3_suh[kMaxExp];
+    const half*     w3_svh[kMaxExp];
+    const uint16_t* w2_tr[kMaxExp];
+    const half*     w2_suh[kMaxExp];
+    const half*     w2_svh[kMaxExp];
+    int32_t row_off[kMaxExp];
+    int32_t m_cnt[kMaxExp];
+    int32_t tok_row[kMaxRows];
+    int32_t exp_of_row[kMaxRows];
+    float   row_wt[kMaxRows];
+};
+
+void launch_exl3_flat_moe_dev(
+    const Exl3FlatMoeOp* d_op,
+    const half* d_x_f16,       // [T, H]
+    float* d_out_f32,          // [T, H] (accumulated into in-place, deterministic per token)
+    void* scratch,             // >= 32 MiB
+    int max_exp,
+    int max_rows,
+    int T,
+    int H,
+    int inter,
+    int bits_gu,
+    int bits_dn,
+    float swiglu_limit,
+    cudaStream_t stream
+);
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,
