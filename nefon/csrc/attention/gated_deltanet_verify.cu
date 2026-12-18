@@ -2466,7 +2466,7 @@ static void launch_gdn_forward_impl(
         (batch_gdn_state_ptrs == nullptr) && (batch_gdn_conv_ptrs == nullptr) &&
         (d_branch_b_idx == nullptr) && (photon_gate == nullptr) &&
         gdn_fuse_conv_sweep_enabled(fuse_override);
-    const bool fuse_m1_conv = (!fuse_conv_sweep && M == 1 && !speculative_verify && !is_batch_mode);
+    const bool fuse_m1_conv = (!fuse_conv_sweep && M == 1 && !speculative_verify && !is_batch_mode && gdn.in_proj_qkv.bits == gdn.in_proj_z.bits);
     const bool use_fused_conv_norm =
         flags.fused_conv_norm &&
         !is_batch_mode && M >= 32 && !speculative_verify &&
