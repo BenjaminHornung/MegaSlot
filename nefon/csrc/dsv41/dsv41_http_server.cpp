@@ -1,12 +1,16 @@
 #include "dsv41_http_server.hpp"
+#include "dsv41_dsml.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cuda_runtime.h>
 #include <deque>
 #include <httplib.h>
 #include <json.hpp>
+#include <stdexcept>
 #include <thread>
 
 namespace hf {
@@ -15,39 +19,15 @@ namespace dsv41 {
 namespace {
 
 using json = nlohmann::json;
+using ojson = nlohmann::ordered_json;
 
 int64_t now_epoch_s() {
     return std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-std::string extract_text_content(const json& msg) {
-    if (!msg.contains("content") || msg["content"].is_null()) return {};
-    if (msg["content"].is_string()) return msg["content"].get<std::string>();
-    if (msg["content"].is_array()) {
-        std::string out;
-        for (const auto& part : msg["content"]) {
-            if (part.is_object() && part.value("type", "") == "text") {
-                out += part.value("text", "");
-            }
-        }
-        return out;
-    }
-    return {};
-}
-
-void split_think_content(const std::string& raw, std::string& reasoning, std::string& content) {
-    reasoning.clear();
-    content = raw;
-    const std::string open_tag = "<think>";
-    const std::string close_tag = "</think>";
-    const size_t cpos = raw.find(close_tag);
-    if (cpos != std::string::npos) {
-        size_t opos = raw.find(open_tag);
-        size_t rstart = (opos != std::string::npos && opos < cpos) ? (opos + open_tag.size()) : 0;
-        reasoning = raw.substr(rstart, cpos - rstart);
-        content = raw.substr(cpos + close_tag.size());
-    }
+std::string safe_dump(const json& j) {
+    return j.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 bool match_stop_sequence(const std::string& text, const std::vector<std::string>& stops, size_t& cut_pos) {
@@ -60,6 +40,229 @@ bool match_stop_sequence(const std::string& text, const std::vector<std::string>
         }
     }
     return cut_pos != std::string::npos;
+}
+
+int budget_tokens_to_effort(int budget) {
+    if (budget <= 0) return 75;
+    if (budget <= 2048) return 25;
+    if (budget <= 4096) return 50;
+    if (budget <= 8192) return 60;
+    if (budget <= 16384) return 75;
+    if (budget <= 32768) return 90;
+    return 100;
+}
+
+Dsv41EncodedPrompt encode_openai_request(
+    const Dsv41Tokenizer& tok,
+    const ojson& body,
+    bool& out_thinking_mode,
+    int& out_effort
+) {
+    if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
+        throw std::invalid_argument("messages array is required");
+    }
+
+    bool enable_thinking = true;
+    int effort = 75;
+    bool drop_thinking = true;
+
+    if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
+        enable_thinking = body["enable_thinking"].get<bool>();
+    }
+    if (body.contains("drop_thinking") && body["drop_thinking"].is_boolean()) {
+        drop_thinking = body["drop_thinking"].get<bool>();
+    }
+    if (body.contains("thinking") && body["thinking"].is_object()) {
+        const auto& th = body["thinking"];
+        const std::string tt = th.value("type", "");
+        if (tt == "disabled") enable_thinking = false;
+        else if (tt == "enabled" || tt == "adaptive") {
+            enable_thinking = true;
+            if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer()) {
+                effort = budget_tokens_to_effort(th["budget_tokens"].get<int>());
+            }
+        }
+    }
+    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+        const auto& kw = body["chat_template_kwargs"];
+        if (kw.contains("thinking") && kw["thinking"].is_boolean()) enable_thinking = kw["thinking"].get<bool>();
+        if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) enable_thinking = kw["enable_thinking"].get<bool>();
+        if (kw.contains("drop_thinking") && kw["drop_thinking"].is_boolean()) drop_thinking = kw["drop_thinking"].get<bool>();
+        if (kw.contains("reasoning_effort") && !kw["reasoning_effort"].is_null()) {
+            if (kw["reasoning_effort"].is_number_integer()) effort = std::clamp(kw["reasoning_effort"].get<int>(), 1, 100);
+            else if (kw["reasoning_effort"].is_string()) {
+                bool dis = false;
+                int e = Dsv41Tokenizer::parse_reasoning_effort(kw["reasoning_effort"].get<std::string>(), &dis);
+                if (dis) enable_thinking = false; else effort = e;
+            }
+        }
+    }
+    if (body.contains("reasoning_effort") && !body["reasoning_effort"].is_null()) {
+        if (body["reasoning_effort"].is_number_integer()) {
+            effort = std::clamp(body["reasoning_effort"].get<int>(), 1, 100);
+        } else if (body["reasoning_effort"].is_string()) {
+            bool dis = false;
+            int e = Dsv41Tokenizer::parse_reasoning_effort(body["reasoning_effort"].get<std::string>(), &dis);
+            if (dis) enable_thinking = false; else effort = e;
+        }
+    }
+
+    ojson case_obj = ojson::object();
+    case_obj["thinking_mode"] = enable_thinking ? "thinking" : "chat";
+    case_obj["reasoning_effort"] = effort;
+    case_obj["drop_thinking"] = drop_thinking;
+
+    ojson msgs = body["messages"];
+    bool suppress_tools = false;
+    if (body.contains("tool_choice") && body["tool_choice"].is_string() && body["tool_choice"].get<std::string>() == "none") {
+        suppress_tools = true;
+    }
+    const bool has_tools = !suppress_tools && body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
+    const bool has_rf = body.contains("response_format") && body["response_format"].is_object();
+    if ((has_tools || has_rf) && msgs[0].value("role", "") != "system") {
+        ojson sm = ojson::object();
+        sm["role"] = "system";
+        sm["content"] = "";
+        msgs.insert(msgs.begin(), std::move(sm));
+    }
+    if (has_tools) msgs[0]["tools"] = body["tools"];
+    if (has_rf) msgs[0]["response_format"] = body["response_format"];
+    case_obj["messages"] = std::move(msgs);
+
+    out_thinking_mode = enable_thinking;
+    out_effort = effort;
+    return tok.encode_chat_json(case_obj.dump(), enable_thinking ? "thinking" : "chat", true);
+}
+
+ojson anthropic_to_openai_body(const ojson& ab) {
+    ojson ob = ojson::object();
+    ob["model"] = ab.value("model", "");
+    ob["max_tokens"] = ab.value("max_tokens", 1024);
+    if (ab.contains("temperature")) ob["temperature"] = ab["temperature"];
+    if (ab.contains("top_p")) ob["top_p"] = ab["top_p"];
+    if (ab.contains("top_k")) ob["top_k"] = ab["top_k"];
+    if (ab.contains("stop_sequences")) ob["stop"] = ab["stop_sequences"];
+    if (ab.contains("stream")) ob["stream"] = ab["stream"];
+    if (ab.contains("thinking")) {
+        ob["thinking"] = ab["thinking"];
+    } else {
+        // Anthropic API defaults to thinking disabled unless explicitly requested
+        ob["enable_thinking"] = false;
+    }
+    if (ab.contains("tools") && ab["tools"].is_array() && !ab["tools"].empty()) {
+        ojson otools = ojson::array();
+        for (const auto& t : ab["tools"]) {
+            if (!t.is_object()) continue;
+            ojson fn = ojson::object();
+            fn["name"] = t.value("name", "");
+            if (t.contains("description")) fn["description"] = t["description"];
+            if (t.contains("input_schema")) fn["parameters"] = t["input_schema"];
+            ojson wrap = ojson::object();
+            wrap["type"] = "function";
+            wrap["function"] = std::move(fn);
+            otools.push_back(std::move(wrap));
+        }
+        ob["tools"] = std::move(otools);
+    }
+
+    ojson omsgs = ojson::array();
+    if (ab.contains("system")) {
+        std::string sys_txt;
+        if (ab["system"].is_string()) sys_txt = ab["system"].get<std::string>();
+        else if (ab["system"].is_array()) {
+            for (const auto& b : ab["system"]) {
+                if (b.is_object() && b.value("type", "") == "text") {
+                    if (!sys_txt.empty()) sys_txt += "\n\n";
+                    sys_txt += b.value("text", "");
+                }
+            }
+        }
+        ojson sm = ojson::object(); sm["role"] = "system"; sm["content"] = sys_txt;
+        omsgs.push_back(std::move(sm));
+    }
+
+    if (ab.contains("messages") && ab["messages"].is_array()) {
+        for (const auto& m : ab["messages"]) {
+            const std::string role = m.value("role", "user");
+            if (!m.contains("content") || m["content"].is_string()) {
+                ojson om = ojson::object();
+                om["role"] = role;
+                om["content"] = m.contains("content") ? m["content"].get<std::string>() : "";
+                omsgs.push_back(std::move(om));
+                continue;
+            }
+            if (role == "assistant") {
+                std::string text, thinking;
+                ojson tcs = ojson::array();
+                for (const auto& b : m["content"]) {
+                    if (!b.is_object()) continue;
+                    const std::string bt = b.value("type", "");
+                    if (bt == "text") text += b.value("text", "");
+                    else if (bt == "thinking") thinking += b.value("thinking", "");
+                    else if (bt == "tool_use") {
+                        ojson tc = ojson::object();
+                        tc["id"] = b.value("id", "");
+                        tc["type"] = "function";
+                        ojson fn = ojson::object();
+                        fn["name"] = b.value("name", "");
+                        fn["arguments"] = b.contains("input") ? b["input"].dump() : "{}";
+                        tc["function"] = std::move(fn);
+                        tcs.push_back(std::move(tc));
+                    }
+                }
+                ojson om = ojson::object();
+                om["role"] = "assistant";
+                om["content"] = text;
+                if (!thinking.empty()) om["reasoning_content"] = thinking;
+                if (!tcs.empty()) om["tool_calls"] = std::move(tcs);
+                omsgs.push_back(std::move(om));
+            } else {
+                ojson ublocks = ojson::array();
+                for (const auto& b : m["content"]) {
+                    if (!b.is_object()) continue;
+                    const std::string bt = b.value("type", "");
+                    if (bt == "tool_result") {
+                        ojson tb = ojson::object();
+                        tb["type"] = "tool_result";
+                        tb["tool_use_id"] = b.value("tool_use_id", "");
+                        if (b.contains("content")) tb["content"] = b["content"];
+                        else tb["content"] = "";
+                        ublocks.push_back(std::move(tb));
+                    } else {
+                        ublocks.push_back(b);
+                    }
+                }
+                ojson om = ojson::object();
+                om["role"] = role;
+                om["content_blocks"] = std::move(ublocks);
+                omsgs.push_back(std::move(om));
+            }
+        }
+    }
+    ob["messages"] = std::move(omsgs);
+    return ob;
+}
+
+json make_timings(const Dsv41GenResult& r) {
+    const double dec_tps = (r.gen_ids.size() > 1 && r.decode_ms > 0.0)
+        ? ((r.gen_ids.size() - 1) * 1000.0 / r.decode_ms) : 0.0;
+    const double pre_tps = (r.prefill_ms > 0.0)
+        ? (std::max(0, r.prompt_tokens - r.cached_prompt_tokens) * 1000.0 / r.prefill_ms) : 0.0;
+    return {
+        {"prompt_ms", r.prefill_ms},
+        {"prefill_ms", r.prefill_ms},
+        {"prompt_per_second", pre_tps},
+        {"predicted_ms", r.decode_ms},
+        {"decode_ms", r.decode_ms},
+        {"predicted_per_second", dec_tps},
+        {"prefix_cached_tokens", r.cached_prompt_tokens},
+        {"cached_tokens", r.cached_prompt_tokens},
+        {"used_photon", r.used_photon},
+        {"spec_steps", r.spec_steps},
+        {"spec_drafted", r.spec_drafted},
+        {"spec_accepted", r.spec_accepted},
+        {"avg_accepted", r.spec_steps > 0 ? static_cast<double>(r.spec_accepted) / r.spec_steps : 0.0}
+    };
 }
 
 } // namespace
@@ -86,15 +289,37 @@ void Dsv41HttpServer::stop() {
 
 void Dsv41HttpServer::run() {
     svr_->Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+        size_t free_b = 0, tot_b = 0;
+        if (!engine_.weights().gpus().empty()) {
+            (void)cudaSetDevice(engine_.weights().gpus()[0]);
+            (void)cudaMemGetInfo(&free_b, &tot_b);
+        }
+        json feats = json::array({
+            "prefix_ring_capture", "prefix_cache", "session_resume", "guest", "cancel",
+            "dsml_tools", "thinking", "anthropic_messages", "causal_cone", "quest_dsa"
+        });
+        if (engine_.weights().is_tp()) feats.push_back("tp4");
+        if (engine_.options().enable_dspark && engine_.weights().num_mtp_layers() == 3) feats.push_back("dspark_mtp");
         json j = {
             {"status", "ok"},
+            {"engine", "nefon-dsv41"},
             {"model", cfg_.model_id},
+            {"model_id", cfg_.model_id},
             {"arch", "deepseek_v41"},
+            {"max_model_len", engine_.options().max_seq_len},
+            {"tp_ranks", engine_.weights().is_tp() ? 4 : 1},
+            {"features", feats},
+            {"busy", busy_.load()},
+            {"vision_enabled", false},
+            {"prefix_cache_entries", engine_.prefix_cache_entries()},
+            {"prefix_cache_mib", std::round(engine_.prefix_cache_bytes() / (1024.0 * 1024.0) * 10.0) / 10.0},
+            {"vram_used_gib", tot_b ? (std::round((tot_b - free_b) / 10737418.24) / 100.0) : 0.0},
             {"requests", total_requests_.load()},
             {"prompt_tokens", total_prompt_tokens_.load()},
-            {"output_tokens", total_output_tokens_.load()},
+            {"cached_prompt_tokens", total_cached_tokens_.load()},
+            {"output_tokens", total_output_tokens_.load()}
         };
-        res.set_content(j.dump(), "application/json");
+        res.set_content(safe_dump(j), "application/json");
     });
 
     svr_->Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
@@ -103,7 +328,11 @@ void Dsv41HttpServer::run() {
         std::string txt;
         txt += "nefon_dsv41_requests_total " + std::to_string(total_requests_.load()) + "\n";
         txt += "nefon_dsv41_prompt_tokens_total " + std::to_string(total_prompt_tokens_.load()) + "\n";
+        txt += "nefon_dsv41_cached_prompt_tokens_total " + std::to_string(total_cached_tokens_.load()) + "\n";
         txt += "nefon_dsv41_output_tokens_total " + std::to_string(total_output_tokens_.load()) + "\n";
+        txt += "nefon_dsv41_spec_steps_total " + std::to_string(total_spec_steps_.load()) + "\n";
+        txt += "nefon_dsv41_spec_accepted_total " + std::to_string(total_spec_accepted_.load()) + "\n";
+        txt += "nefon_dsv41_prefix_cache_bytes " + std::to_string(engine_.prefix_cache_bytes()) + "\n";
         txt += "nefon_dsv41_moe_static_hits_total " + std::to_string(vh) + "\n";
         txt += "nefon_dsv41_moe_lru_hits_total " + std::to_string(lh) + "\n";
         txt += "nefon_dsv41_moe_cold_misses_total " + std::to_string(cm) + "\n";
@@ -121,43 +350,40 @@ void Dsv41HttpServer::run() {
                 {"max_model_len", engine_.options().max_seq_len}
             }})}
         };
-        res.set_content(j.dump(), "application/json");
+        res.set_content(safe_dump(j), "application/json");
     });
 
     svr_->Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
-        json body;
+        ojson body;
         try {
-            body = json::parse(req.body);
+            body = ojson::parse(req.body);
         } catch (...) {
             res.status = 400;
             res.set_content("{\"error\":{\"message\":\"Invalid JSON body\"}}", "application/json");
             return;
         }
 
-        std::vector<Dsv41ChatMessage> msgs;
-        if (body.contains("messages") && body["messages"].is_array()) {
-            for (const auto& m : body["messages"]) {
-                Dsv41ChatMessage cm;
-                cm.role = m.value("role", "user");
-                cm.content = extract_text_content(m);
-                msgs.push_back(std::move(cm));
-            }
-        }
-        if (msgs.empty()) {
+        bool in_thinking = true;
+        int effort = 75;
+        Dsv41EncodedPrompt ep;
+        try {
+            ep = encode_openai_request(tok_, body, in_thinking, effort);
+        } catch (const std::exception& e) {
             res.status = 400;
-            res.set_content("{\"error\":{\"message\":\"messages array is required\"}}", "application/json");
+            res.set_content(safe_dump({{"error", {{"message", e.what()}}}}), "application/json");
+            return;
+        }
+        if (!ep.image_sources.empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"Vision encoder is not enabled in this server build\"}}", "application/json");
             return;
         }
 
-        bool enable_thinking = body.value("enable_thinking", true);
-        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
-            enable_thinking = body["chat_template_kwargs"].value("thinking", enable_thinking);
-        }
-        const std::string prompt_str = tok_.format_chat(msgs, true, enable_thinking);
-        const std::vector<int32_t> prompt_ids = tok_.encode(prompt_str, false);
-
         Dsv41GenParams params;
-        params.max_tokens = std::clamp(body.value("max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
+        const int req_max = body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer()
+            ? body["max_completion_tokens"].get<int>()
+            : body.value("max_tokens", cfg_.default_max_tokens);
+        params.max_tokens = std::clamp(req_max, 1, cfg_.cap_max_tokens);
         params.temperature = body.value("temperature", 0.0f);
         params.top_p = body.value("top_p", 0.95f);
         params.top_k = body.value("top_k", 40);
@@ -172,16 +398,23 @@ void Dsv41HttpServer::run() {
         }
 
         const bool stream = body.value("stream", false);
+        const bool include_usage = body.contains("stream_options") && body["stream_options"].is_object() &&
+                                   body["stream_options"].value("include_usage", false);
         const std::string model_name = body.value("model", cfg_.model_id);
-        const std::string req_id = "chatcmpl-" + std::to_string(total_requests_.fetch_add(1) + 1);
+        const uint64_t rseq = total_requests_.fetch_add(1) + 1;
+        const std::string req_id = "chatcmpl-" + std::to_string(rseq);
+        const std::string call_prefix = "call_" + std::to_string(rseq) + "_";
+        const std::vector<int32_t> prompt_ids = std::move(ep.token_ids);
 
         if (!stream) {
             Dsv41GenResult r;
             std::string raw_out;
             {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
+                busy_.store(true);
                 params.on_token = [&](int32_t tid) -> bool {
                     if (stop_requested_.load(std::memory_order_acquire)) return false;
+                    if (tid == tok_.eos_token_id()) return true;
                     raw_out += tok_.decode_token(tid);
                     size_t cut = std::string::npos;
                     if (!stops.empty() && match_stop_sequence(raw_out, stops, cut)) {
@@ -190,16 +423,35 @@ void Dsv41HttpServer::run() {
                     }
                     return true;
                 };
-                r = engine_.generate(prompt_ids, params);
+                try { r = engine_.generate(prompt_ids, params); }
+                catch (...) { busy_.store(false); throw; }
+                busy_.store(false);
             }
             total_prompt_tokens_.fetch_add(prompt_ids.size());
+            total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
             total_output_tokens_.fetch_add(r.gen_ids.size());
+            total_spec_steps_.fetch_add(r.spec_steps);
+            total_spec_accepted_.fetch_add(r.spec_accepted);
 
-            std::string reasoning, content;
-            split_think_content(raw_out, reasoning, content);
-            json msg_obj = {{"role", "assistant"}, {"content", content}};
-            if (!reasoning.empty()) msg_obj["reasoning_content"] = reasoning;
+            auto parsed = parse_dsv41_completion(raw_out, in_thinking, call_prefix);
+            json msg_obj = {{"role", "assistant"}};
+            if (!parsed.tool_calls.empty()) {
+                msg_obj["content"] = parsed.content.empty() ? json(nullptr) : json(parsed.content);
+                json tcs = json::array();
+                for (const auto& c : parsed.tool_calls) {
+                    tcs.push_back({
+                        {"id", c.id},
+                        {"type", "function"},
+                        {"function", {{"name", c.name}, {"arguments", c.arguments_json}}}
+                    });
+                }
+                msg_obj["tool_calls"] = std::move(tcs);
+            } else {
+                msg_obj["content"] = parsed.content;
+            }
+            if (!parsed.reasoning.empty()) msg_obj["reasoning_content"] = parsed.reasoning;
 
+            const std::string fin = !parsed.tool_calls.empty() ? "tool_calls" : (r.finish_reason == "abort" ? "stop" : r.finish_reason);
             json resp = {
                 {"id", req_id},
                 {"object", "chat.completion"},
@@ -207,83 +459,110 @@ void Dsv41HttpServer::run() {
                 {"model", model_name},
                 {"choices", json::array({{
                     {"index", 0},
-                    {"message", msg_obj},
-                    {"finish_reason", r.finish_reason}
+                    {"message", std::move(msg_obj)},
+                    {"finish_reason", fin}
                 }})},
                 {"usage", {
                     {"prompt_tokens", prompt_ids.size()},
                     {"completion_tokens", r.gen_ids.size()},
-                    {"total_tokens", prompt_ids.size() + r.gen_ids.size()}
+                    {"total_tokens", prompt_ids.size() + r.gen_ids.size()},
+                    {"prompt_tokens_details", {{"cached_tokens", r.cached_prompt_tokens}}}
                 }},
-                {"timings", {
-                    {"prefill_ms", r.prefill_ms},
-                    {"decode_ms", r.decode_ms},
-                    {"used_photon", r.used_photon},
-                    {"spec_steps", r.spec_steps},
-                    {"spec_accepted", r.spec_accepted}
-                }}
+                {"timings", make_timings(r)}
             };
-            res.set_content(resp.dump(), "application/json");
+            res.set_content(safe_dump(resp), "application/json");
             return;
         }
 
-        // Streaming SSE
+        // Streaming SSE (OpenAI)
         res.set_chunked_content_provider("text/event-stream",
-            [this, prompt_ids, params, stops, model_name, req_id](size_t, httplib::DataSink& sink) mutable {
+            [this, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage](size_t, httplib::DataSink& sink) mutable {
                 struct StreamState {
                     std::mutex mtx;
                     std::condition_variable cv;
                     std::deque<std::string> chunks;
                     bool done = false;
-                    bool aborted = false;
+                    std::atomic<bool> aborted{false};
                 };
                 auto st = std::make_shared<StreamState>();
-                std::thread worker([this, st, prompt_ids, params, stops, model_name, req_id]() mutable {
+                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage]() mutable {
                     std::lock_guard<std::mutex> lk(gen_mtx_);
+                    busy_.store(true);
+                    DsmlStreamParser parser(in_thinking, call_prefix);
                     std::string raw_acc;
+                    int next_tc_idx = 0;
+                    auto push_delta = [&](const json& delta, const json& finish_reason, const json* usage = nullptr, const json* timings = nullptr) {
+                        json ev = {
+                            {"id", req_id},
+                            {"object", "chat.completion.chunk"},
+                            {"created", now_epoch_s()},
+                            {"model", model_name},
+                            {"choices", delta.is_null() ? json::array() : json::array({{
+                                {"index", 0},
+                                {"delta", delta},
+                                {"finish_reason", finish_reason}
+                            }})}
+                        };
+                        if (usage) ev["usage"] = *usage;
+                        if (timings) ev["timings"] = *timings;
+                        std::lock_guard<std::mutex> qlk(st->mtx);
+                        st->chunks.push_back("data: " + safe_dump(ev) + "\n\n");
+                        st->cv.notify_one();
+                    };
+                    auto emit_events = [&](const DsmlStreamEvents& ev) {
+                        if (!ev.reasoning_delta.empty()) push_delta({{"reasoning_content", ev.reasoning_delta}}, nullptr);
+                        if (!ev.content_delta.empty()) push_delta({{"content", ev.content_delta}}, nullptr);
+                        for (const auto& c : ev.tool_calls) {
+                            json tc = {{
+                                {"index", next_tc_idx++},
+                                {"id", c.id},
+                                {"type", "function"},
+                                {"function", {{"name", c.name}, {"arguments", c.arguments_json}}}
+                            }};
+                            push_delta({{"tool_calls", std::move(tc)}}, nullptr);
+                        }
+                    };
+                    push_delta({{"role", "assistant"}}, nullptr);
                     params.on_token = [&](int32_t tid) -> bool {
-                        if (stop_requested_.load(std::memory_order_acquire) || st->aborted) return false;
+                        if (stop_requested_.load(std::memory_order_acquire) || st->aborted.load(std::memory_order_acquire) || !sink.is_writable()) {
+                            st->aborted.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        if (tid == tok_.eos_token_id()) return true;
                         const std::string piece = tok_.decode_token(tid);
                         raw_acc += piece;
                         size_t cut = std::string::npos;
                         if (!stops.empty() && match_stop_sequence(raw_acc, stops, cut)) {
+                            const size_t prev_len = raw_acc.size() - piece.size();
+                            if (cut > prev_len) emit_events(parser.feed(piece.substr(0, cut - prev_len)));
                             return false;
                         }
-                        if (!piece.empty()) {
-                            json ev = {
-                                {"id", req_id},
-                                {"object", "chat.completion.chunk"},
-                                {"created", now_epoch_s()},
-                                {"model", model_name},
-                                {"choices", json::array({{
-                                    {"index", 0},
-                                    {"delta", {{"content", piece}}},
-                                    {"finish_reason", nullptr}
-                                }})}
-                            };
-                            std::lock_guard<std::mutex> qlk(st->mtx);
-                            st->chunks.push_back("data: " + ev.dump() + "\n\n");
-                            st->cv.notify_one();
-                        }
+                        if (!piece.empty()) emit_events(parser.feed(piece));
                         return true;
                     };
                     auto r = engine_.generate(prompt_ids, params);
+                    busy_.store(false);
+                    emit_events(parser.finish());
                     total_prompt_tokens_.fetch_add(prompt_ids.size());
+                    total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
                     total_output_tokens_.fetch_add(r.gen_ids.size());
-                    json end_ev = {
-                        {"id", req_id},
-                        {"object", "chat.completion.chunk"},
-                        {"created", now_epoch_s()},
-                        {"model", model_name},
-                        {"choices", json::array({{
-                            {"index", 0},
-                            {"delta", json::object()},
-                            {"finish_reason", r.finish_reason}
-                        }})}
-                    };
+                    total_spec_steps_.fetch_add(r.spec_steps);
+                    total_spec_accepted_.fetch_add(r.spec_accepted);
+
+                    const std::string fin = (next_tc_idx > 0) ? "tool_calls" : (r.finish_reason == "abort" ? "stop" : r.finish_reason);
+                    push_delta(json::object(), fin);
+                    if (include_usage) {
+                        json usage = {
+                            {"prompt_tokens", prompt_ids.size()},
+                            {"completion_tokens", r.gen_ids.size()},
+                            {"total_tokens", prompt_ids.size() + r.gen_ids.size()},
+                            {"prompt_tokens_details", {{"cached_tokens", r.cached_prompt_tokens}}}
+                        };
+                        json tim = make_timings(r);
+                        push_delta(nullptr, nullptr, &usage, &tim);
+                    }
                     {
                         std::lock_guard<std::mutex> qlk(st->mtx);
-                        st->chunks.push_back("data: " + end_ev.dump() + "\n\n");
                         st->chunks.push_back("data: [DONE]\n\n");
                         st->done = true;
                         st->cv.notify_all();
@@ -294,16 +573,249 @@ void Dsv41HttpServer::run() {
                     std::string out;
                     {
                         std::unique_lock<std::mutex> qlk(st->mtx);
-                        st->cv.wait(qlk, [&] { return !st->chunks.empty() || st->done; });
+                        st->cv.wait_for(qlk, std::chrono::milliseconds(50), [&] { return !st->chunks.empty() || st->done; });
                         if (!st->chunks.empty()) {
                             out = std::move(st->chunks.front());
                             st->chunks.pop_front();
                         } else if (st->done) {
                             break;
+                        } else if (!sink.is_writable()) {
+                            st->aborted.store(true, std::memory_order_release);
+                            break;
+                        } else {
+                            continue;
                         }
                     }
                     if (!out.empty() && !sink.write(out.data(), out.size())) {
-                        st->aborted = true;
+                        st->aborted.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+                if (worker.joinable()) worker.join();
+                sink.done();
+                return true;
+            });
+    });
+
+    // Anthropic-compatible POST /v1/messages/count_tokens
+    svr_->Post("/v1/messages/count_tokens", [&](const httplib::Request& req, httplib::Response& res) {
+        try {
+            ojson ab = ojson::parse(req.body);
+            ojson ob = anthropic_to_openai_body(ab);
+            bool in_th = false; int eff = 75;
+            auto ep = encode_openai_request(tok_, ob, in_th, eff);
+            res.set_content(safe_dump({{"input_tokens", ep.token_ids.size()}}), "application/json");
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(safe_dump({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
+        }
+    });
+
+    // Anthropic-compatible POST /v1/messages
+    svr_->Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
+        ojson ab, ob;
+        bool in_thinking = false; int effort = 75;
+        Dsv41EncodedPrompt ep;
+        try {
+            ab = ojson::parse(req.body);
+            ob = anthropic_to_openai_body(ab);
+            ep = encode_openai_request(tok_, ob, in_thinking, effort);
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(safe_dump({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
+            return;
+        }
+        if (!ep.image_sources.empty()) {
+            res.status = 400;
+            res.set_content(safe_dump({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Vision encoder is not enabled in this server build"}}}}), "application/json");
+            return;
+        }
+
+        Dsv41GenParams params;
+        params.max_tokens = std::clamp(ab.value("max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
+        params.temperature = ab.value("temperature", 0.0f);
+        params.top_p = ab.value("top_p", 0.95f);
+        params.top_k = ab.value("top_k", 40);
+        params.use_dspark = engine_.options().enable_dspark;
+        std::vector<std::string> stops;
+        if (ab.contains("stop_sequences") && ab["stop_sequences"].is_array()) {
+            for (const auto& s : ab["stop_sequences"]) if (s.is_string()) stops.push_back(s.get<std::string>());
+        }
+        const bool stream = ab.value("stream", false);
+        const std::string model_name = ab.value("model", cfg_.model_id);
+        const uint64_t rseq = total_requests_.fetch_add(1) + 1;
+        const std::string msg_id = "msg_" + std::to_string(rseq);
+        const std::string call_prefix = "toolu_" + std::to_string(rseq) + "_";
+        const std::vector<int32_t> prompt_ids = std::move(ep.token_ids);
+
+        if (!stream) {
+            Dsv41GenResult r;
+            std::string raw_out;
+            bool hit_stop_seq = false;
+            {
+                std::lock_guard<std::mutex> lk(gen_mtx_);
+                busy_.store(true);
+                params.on_token = [&](int32_t tid) -> bool {
+                    if (stop_requested_.load(std::memory_order_acquire)) return false;
+                    if (tid == tok_.eos_token_id()) return true;
+                    raw_out += tok_.decode_token(tid);
+                    size_t cut = std::string::npos;
+                    if (!stops.empty() && match_stop_sequence(raw_out, stops, cut)) {
+                        raw_out.resize(cut);
+                        hit_stop_seq = true;
+                        return false;
+                    }
+                    return true;
+                };
+                try { r = engine_.generate(prompt_ids, params); }
+                catch (...) { busy_.store(false); throw; }
+                busy_.store(false);
+            }
+            total_prompt_tokens_.fetch_add(prompt_ids.size());
+            total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
+            total_output_tokens_.fetch_add(r.gen_ids.size());
+
+            auto parsed = parse_dsv41_completion(raw_out, in_thinking, call_prefix);
+            json content = json::array();
+            if (!parsed.reasoning.empty()) content.push_back({{"type", "thinking"}, {"thinking", parsed.reasoning}});
+            if (!parsed.content.empty()) content.push_back({{"type", "text"}, {"text", parsed.content}});
+            for (const auto& c : parsed.tool_calls) {
+                json inp = json::object();
+                try { inp = json::parse(c.arguments_json); } catch (...) {}
+                content.push_back({{"type", "tool_use"}, {"id", c.id}, {"name", c.name}, {"input", std::move(inp)}});
+            }
+            const std::string stop_reason = !parsed.tool_calls.empty() ? "tool_use"
+                : (hit_stop_seq ? "stop_sequence" : (r.finish_reason == "length" ? "max_tokens" : "end_turn"));
+            const size_t uncached = (prompt_ids.size() > static_cast<size_t>(r.cached_prompt_tokens))
+                ? (prompt_ids.size() - static_cast<size_t>(r.cached_prompt_tokens)) : 0;
+            json resp = {
+                {"id", msg_id},
+                {"type", "message"},
+                {"role", "assistant"},
+                {"model", model_name},
+                {"content", std::move(content)},
+                {"stop_reason", stop_reason},
+                {"stop_sequence", nullptr},
+                {"usage", {
+                    {"input_tokens", uncached},
+                    {"cache_creation_input_tokens", 0},
+                    {"cache_read_input_tokens", r.cached_prompt_tokens},
+                    {"output_tokens", r.gen_ids.size()}
+                }}
+            };
+            res.set_content(safe_dump(resp), "application/json");
+            return;
+        }
+
+        // Streaming SSE (Anthropic)
+        res.set_chunked_content_provider("text/event-stream",
+            [this, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking](size_t, httplib::DataSink& sink) mutable {
+                struct StreamState {
+                    std::mutex mtx;
+                    std::condition_variable cv;
+                    std::deque<std::string> chunks;
+                    bool done = false;
+                    std::atomic<bool> aborted{false};
+                };
+                auto st = std::make_shared<StreamState>();
+                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking]() mutable {
+                    std::lock_guard<std::mutex> lk(gen_mtx_);
+                    busy_.store(true);
+                    auto qev = [&](const std::string& ev_name, const json& data) {
+                        std::lock_guard<std::mutex> qlk(st->mtx);
+                        st->chunks.push_back("event: " + ev_name + "\ndata: " + safe_dump(data) + "\n\n");
+                        st->cv.notify_one();
+                    };
+                    qev("message_start", {
+                        {"type", "message_start"},
+                        {"message", {
+                            {"id", msg_id}, {"type", "message"}, {"role", "assistant"}, {"model", model_name},
+                            {"content", json::array()}, {"stop_reason", nullptr}, {"stop_sequence", nullptr},
+                            {"usage", {{"input_tokens", prompt_ids.size()}, {"cache_creation_input_tokens", 0}, {"cache_read_input_tokens", 0}, {"output_tokens", 0}}}
+                        }}
+                    });
+                    int cur_kind = 0; // 0=none, 1=thinking, 2=text
+                    int cur_idx = -1, next_idx = 0, tc_cnt = 0;
+                    auto close_blk = [&]() {
+                        if (cur_kind != 0) {
+                            qev("content_block_stop", {{"type", "content_block_stop"}, {"index", cur_idx}});
+                            cur_kind = 0;
+                        }
+                    };
+                    auto emit_ev = [&](const DsmlStreamEvents& ev) {
+                        if (!ev.reasoning_delta.empty()) {
+                            if (cur_kind != 1) { close_blk(); cur_idx = next_idx++; cur_kind = 1; qev("content_block_start", {{"type", "content_block_start"}, {"index", cur_idx}, {"content_block", {{"type", "thinking"}, {"thinking", ""}}}}); }
+                            qev("content_block_delta", {{"type", "content_block_delta"}, {"index", cur_idx}, {"delta", {{"type", "thinking_delta"}, {"thinking", ev.reasoning_delta}}}});
+                        }
+                        if (!ev.content_delta.empty()) {
+                            if (cur_kind != 2) { close_blk(); cur_idx = next_idx++; cur_kind = 2; qev("content_block_start", {{"type", "content_block_start"}, {"index", cur_idx}, {"content_block", {{"type", "text"}, {"text", ""}}}}); }
+                            qev("content_block_delta", {{"type", "content_block_delta"}, {"index", cur_idx}, {"delta", {{"type", "text_delta"}, {"text", ev.content_delta}}}});
+                        }
+                        for (const auto& c : ev.tool_calls) {
+                            close_blk();
+                            const int bi = next_idx++; ++tc_cnt;
+                            qev("content_block_start", {{"type", "content_block_start"}, {"index", bi}, {"content_block", {{"type", "tool_use"}, {"id", c.id}, {"name", c.name}, {"input", json::object()}}}});
+                            qev("content_block_delta", {{"type", "content_block_delta"}, {"index", bi}, {"delta", {{"type", "input_json_delta"}, {"partial_json", c.arguments_json}}}});
+                            qev("content_block_stop", {{"type", "content_block_stop"}, {"index", bi}});
+                        }
+                    };
+                    DsmlStreamParser parser(in_thinking, call_prefix);
+                    std::string raw_acc;
+                    bool hit_stop_seq = false;
+                    params.on_token = [&](int32_t tid) -> bool {
+                        if (stop_requested_.load(std::memory_order_acquire) || st->aborted.load(std::memory_order_acquire) || !sink.is_writable()) {
+                            st->aborted.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        if (tid == tok_.eos_token_id()) return true;
+                        const std::string piece = tok_.decode_token(tid);
+                        raw_acc += piece;
+                        size_t cut = std::string::npos;
+                        if (!stops.empty() && match_stop_sequence(raw_acc, stops, cut)) {
+                            const size_t prev_len = raw_acc.size() - piece.size();
+                            if (cut > prev_len) emit_ev(parser.feed(piece.substr(0, cut - prev_len)));
+                            hit_stop_seq = true;
+                            return false;
+                        }
+                        if (!piece.empty()) emit_ev(parser.feed(piece));
+                        return true;
+                    };
+                    auto r = engine_.generate(prompt_ids, params);
+                    busy_.store(false);
+                    emit_ev(parser.finish());
+                    close_blk();
+                    total_prompt_tokens_.fetch_add(prompt_ids.size());
+                    total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
+                    total_output_tokens_.fetch_add(r.gen_ids.size());
+
+                    const std::string sr = (tc_cnt > 0) ? "tool_use" : (hit_stop_seq ? "stop_sequence" : (r.finish_reason == "length" ? "max_tokens" : "end_turn"));
+                    qev("message_delta", {
+                        {"type", "message_delta"},
+                        {"delta", {{"stop_reason", sr}, {"stop_sequence", nullptr}}},
+                        {"usage", {{"output_tokens", r.gen_ids.size()}, {"cache_read_input_tokens", r.cached_prompt_tokens}}}
+                    });
+                    qev("message_stop", {{"type", "message_stop"}});
+                    {
+                        std::lock_guard<std::mutex> qlk(st->mtx);
+                        st->done = true;
+                        st->cv.notify_all();
+                    }
+                });
+
+                while (true) {
+                    std::string out;
+                    {
+                        std::unique_lock<std::mutex> qlk(st->mtx);
+                        st->cv.wait_for(qlk, std::chrono::milliseconds(50), [&] { return !st->chunks.empty() || st->done; });
+                        if (!st->chunks.empty()) {
+                            out = std::move(st->chunks.front());
+                            st->chunks.pop_front();
+                        } else if (st->done) break;
+                        else if (!sink.is_writable()) { st->aborted.store(true, std::memory_order_release); break; }
+                        else continue;
+                    }
+                    if (!out.empty() && !sink.write(out.data(), out.size())) {
+                        st->aborted.store(true, std::memory_order_release);
                         break;
                     }
                 }

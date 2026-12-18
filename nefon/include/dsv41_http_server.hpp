@@ -37,9 +37,13 @@ private:
     std::unique_ptr<httplib::Server> svr_;
     std::mutex gen_mtx_;
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> busy_{false};
     std::atomic<uint64_t> total_requests_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
+    std::atomic<uint64_t> total_cached_tokens_{0};
     std::atomic<uint64_t> total_output_tokens_{0};
+    std::atomic<uint64_t> total_spec_steps_{0};
+    std::atomic<uint64_t> total_spec_accepted_{0};
 };
 
 } // namespace dsv41

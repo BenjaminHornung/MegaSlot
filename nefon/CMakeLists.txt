@@ -378,6 +378,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_dsv41_tokenizer PRIVATE nefon_core)
     add_test(NAME dsv41_tokenizer COMMAND test_dsv41_tokenizer)
 
+    add_executable(test_dsv41_dsml tests/test_dsv41_dsml.cpp)
+    target_link_libraries(test_dsv41_dsml PRIVATE nefon_core)
+    add_test(NAME dsv41_dsml COMMAND test_dsv41_dsml)
+
     add_executable(test_dsv41_weights tests/test_dsv41_weights.cu)
     target_link_libraries(test_dsv41_weights PRIVATE nefon_core)
     add_test(NAME dsv41_weights COMMAND test_dsv41_weights)
