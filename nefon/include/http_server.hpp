@@ -17,6 +17,16 @@
 
 namespace hf {
 
+// First token index where two rendered prompts diverge; -1 when either is empty or identical.
+inline int compute_first_diff_token_idx(const std::vector<int64_t>& prev, const std::vector<int64_t>& curr) {
+    if (prev.empty() || curr.empty() || prev == curr) return -1;
+    const size_t n = prev.size() < curr.size() ? prev.size() : curr.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (prev[i] != curr[i]) return static_cast<int>(i);
+    }
+    return static_cast<int>(n);
+}
+
 struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8902;
@@ -110,6 +120,9 @@ private:
     std::unique_ptr<LsaMemoryBank> lsa_memory_;
     LsaAuthRegistry lsa_auth_;
     std::mutex gen_mtx_;
+    std::vector<int64_t> last_prompt_tokens_;        // guarded by gen_mtx_
+    Hash128 last_prompt_tenant_salt_{};              // guarded by gen_mtx_ (isolates multi-tenant diff)
+    std::atomic<int> last_prefix_first_diff_{-1};    // updated with last_prompt_tokens_
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};
     std::atomic<bool> busy_{false};

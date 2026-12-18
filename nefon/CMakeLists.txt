@@ -173,7 +173,7 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
-            tests/test_mtp_nanospec.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -232,6 +232,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
     set_tests_properties(prefix_ring_cache PROPERTIES LABELS "gpu")
+
+    add_executable(test_statetier_imprint tests/test_statetier_imprint.cu)
+    target_link_libraries(test_statetier_imprint PRIVATE nefon_core)
+    add_test(NAME statetier_imprint COMMAND test_statetier_imprint)
+    set_tests_properties(statetier_imprint PROPERTIES LABELS "gpu")
 
     add_executable(test_tier2_hot_tier tests/test_tier2_hot_tier.cu)
     target_link_libraries(test_tier2_hot_tier PRIVATE nefon_core)
