@@ -408,6 +408,18 @@ __device__ __forceinline__ void dq8_mul1_6bit_mma_a(
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
 }
 
+template <bool NT = false>
+__device__ __forceinline__ void dq8_mul1_5bit_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    const Dq5LaneMeta& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3);
+
+template <bool NT = false>
+__device__ __forceinline__ void dq8_exl3_8bit_vara_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    int lane_id,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3);
+
 // Also unpack directly to FragB layout (f00, f01, f10, f11) for Smem-staged prefill
 template <int K_BITS>
 __device__ __forceinline__ void dq8_mul1_fragb(
@@ -858,7 +870,7 @@ __device__ __forceinline__ uint32_t dq5_fshift(uint32_t b, uint32_t a, uint32_t 
     return static_cast<uint32_t>(((static_cast<uint64_t>(a) << 32) | b) >> shift);
 }
 
-template <bool NT = false>
+template <bool NT>
 __device__ __forceinline__ void dq8_mul1_5bit_mma_a(
     const uint32_t* __restrict__ tile_ptr,
     const Dq5LaneMeta& m,
@@ -884,7 +896,7 @@ __device__ __forceinline__ void dq8_mul1_5bit_mma_a(
 }
 
 // Vectorized K=8 decode: 1x coalesced 64-bit uint2 load + 1x warp shuffle
-template <bool NT = false>
+template <bool NT>
 __device__ __forceinline__ void dq8_exl3_8bit_vara_mma_a(
     const uint32_t* __restrict__ tile_ptr,
     int lane_id,
