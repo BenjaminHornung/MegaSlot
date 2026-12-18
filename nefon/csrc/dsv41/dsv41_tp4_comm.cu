@@ -169,10 +169,16 @@ __global__ void k_dsv41_tp4_allreduce(
             if (ci < 4) { oq = own_q[ci]; os = own_s[ci]; ++ci; }
             else { oq = __ldcv(&my_q[widx]); os = ld_cv_f32(&my_s[sidx]); }
             const float4 own = dq4(oq, os);
-            const float4 v0 = (rank == 0) ? own : dq4(__ldcv(&rq0[widx]), ld_cv_f32(&rs0[sidx]));
-            const float4 v1 = (rank == 1) ? own : dq4(__ldcv(&rq1[widx]), ld_cv_f32(&rs1[sidx]));
-            const float4 v2 = (rank == 2) ? own : dq4(__ldcv(&rq2[widx]), ld_cv_f32(&rs2[sidx]));
-            const float4 v3 = (rank == 3) ? own : dq4(__ldcv(&rq3[widx]), ld_cv_f32(&rs3[sidx]));
+            const int lead = tid & ~7;
+            const bool is_lead = (tid & 7) == 0;
+            const float s0 = __shfl_sync(0xFFFFFFFFu, (is_lead && rank != 0) ? ld_cv_f32(&rs0[sidx]) : 0.0f, lead);
+            const float s1 = __shfl_sync(0xFFFFFFFFu, (is_lead && rank != 1) ? ld_cv_f32(&rs1[sidx]) : 0.0f, lead);
+            const float s2 = __shfl_sync(0xFFFFFFFFu, (is_lead && rank != 2) ? ld_cv_f32(&rs2[sidx]) : 0.0f, lead);
+            const float s3 = __shfl_sync(0xFFFFFFFFu, (is_lead && rank != 3) ? ld_cv_f32(&rs3[sidx]) : 0.0f, lead);
+            const float4 v0 = (rank == 0) ? own : dq4(__ldcv(&rq0[widx]), s0);
+            const float4 v1 = (rank == 1) ? own : dq4(__ldcv(&rq1[widx]), s1);
+            const float4 v2 = (rank == 2) ? own : dq4(__ldcv(&rq2[widx]), s2);
+            const float4 v3 = (rank == 3) ? own : dq4(__ldcv(&rq3[widx]), s3);
             const float4 acc = make_float4(((v0.x + v1.x) + v2.x) + v3.x,
                                            ((v0.y + v1.y) + v2.y) + v3.y,
                                            ((v0.z + v1.z) + v2.z) + v3.z,

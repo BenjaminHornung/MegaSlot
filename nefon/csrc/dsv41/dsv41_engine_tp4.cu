@@ -46,15 +46,21 @@ __global__ void k_tp4_hc_collapse(const float* __restrict__ h, const float* __re
     out[static_cast<size_t>(t) * H + d] = acc;
 }
 
-__global__ void k_tp4_gather_bf16_row_to_f16(const __nv_bfloat16* __restrict__ w1, int32_t tok, half* __restrict__ out, int rank) {
+__global__ void k_tp4_gather_bf16_row_to_f16(
+    const __nv_bfloat16* __restrict__ w1, const int32_t* __restrict__ d_tok, int32_t imm_tok,
+    half* __restrict__ out, int rank
+) {
+    const int32_t tok = d_tok ? *d_tok : imm_tok;
     const int i = threadIdx.x;
     if (i < rank) out[i] = __float2half(__bfloat162float(w1[static_cast<size_t>(tok) * rank + i]));
 }
 
 __global__ void k_tp4_dspark_conf_dot(
     const float* __restrict__ xh, const __nv_bfloat16* __restrict__ w1,
-    const half* __restrict__ proj, int32_t tok, int H, int rank, float* __restrict__ out_conf
+    const half* __restrict__ proj, const int32_t* __restrict__ d_tok, int32_t imm_tok,
+    int H, int rank, float* __restrict__ out_conf
 ) {
+    const int32_t tok = d_tok ? *d_tok : imm_tok;
     float acc = 0.0f;
     for (int i = threadIdx.x; i < H; i += blockDim.x) acc += xh[i] * __half2float(proj[i]);
     for (int i = threadIdx.x; i < rank; i += blockDim.x) {
@@ -297,7 +303,7 @@ void Dsv41Engine::init_tp4() {
             HF_CUDA_CHECK(cudaMalloc(&b.d_ds_logits,   static_cast<size_t>(dsb) * lv * sizeof(float)));
             HF_CUDA_CHECK(cudaMalloc(&b.d_ds_m_logits, static_cast<size_t>(lv) * sizeof(float)));
             HF_CUDA_CHECK(cudaMalloc(&b.d_ds_m1_f16,   static_cast<size_t>(cfg.dspark_markov_rank) * sizeof(half)));
-            HF_CUDA_CHECK(cudaMalloc(&b.d_ds_conf,     sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&b.d_ds_conf,     static_cast<size_t>(dsb) * sizeof(float)));
             HF_CUDA_CHECK(cudaMalloc(&b.d_ds_noise,    static_cast<size_t>(H) * sizeof(__nv_bfloat16)));
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 b.d_ds_noise,
@@ -309,8 +315,8 @@ void Dsv41Engine::init_tp4() {
 
     HF_CUDA_CHECK(cudaHostAlloc(&h_embed_stage_, static_cast<size_t>(T_act) * H * sizeof(__nv_bfloat16), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_argmax_pin_,  static_cast<size_t>(head_logits_cap_) * sizeof(int32_t), cudaHostAllocPortable));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_tok_pin_,  sizeof(int32_t), cudaHostAllocPortable));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_conf_pin_, sizeof(float),   cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_tok_pin_,  16 * sizeof(int32_t), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_conf_pin_, 16 * sizeof(float),   cudaHostAllocPortable));
     for (int ei = 0; ei < 2; ++ei) {
         HF_CUDA_CHECK(cudaHostAlloc(&h_eg_codes_pin_[ei],  static_cast<size_t>(kMaxEgPrefetch) * 24 * 256, cudaHostAllocPortable));
         HF_CUDA_CHECK(cudaHostAlloc(&h_eg_scales_pin_[ei], static_cast<size_t>(kMaxEgPrefetch) * 24 * 8,   cudaHostAllocPortable));
@@ -2089,23 +2095,24 @@ void Dsv41Engine::dspark_draft_tp4(
         }
     });
 
-    // Sequential Markov head steps (i = 0..T-1) across sharded vocab
-    int32_t cur_prev = prev_tok;
+    // GPU-resident single-pass Markov head chain (i = 0..T-1) across sharded vocab: 1 host sync instead of T!
     const int mr = cfg.dspark_markov_rank;
-    for (int i = 0; i < T; ++i) {
-        run_tp4_parallel([&](int r) {
-            auto& b = gb_[r];
-            auto s = ws_[r].compute_stream;
-            const auto& m2 = weights_.tp_mtp_layer(r, 2);
-            const int lv = Dsv41Weights::tp_vocab_size(r);
-            const int vo = Dsv41Weights::tp_vocab_offset(r);
-            k_tp4_gather_bf16_row_to_f16<<<1, mr, 0, s>>>(m2.markov_w1, cur_prev, b.d_ds_m1_f16, mr);
+    run_tp4_parallel([&](int r) {
+        auto& b = gb_[r];
+        auto s = ws_[r].compute_stream;
+        const auto& m2 = weights_.tp_mtp_layer(r, 2);
+        const int lv = Dsv41Weights::tp_vocab_size(r);
+        const int vo = Dsv41Weights::tp_vocab_offset(r);
+        const float alpha = 1.0f, beta = 0.0f;
+        HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
+        for (int i = 0; i < T; ++i) {
+            const int32_t* d_prev = (i > 0) ? (b.d_argmax_gid + i - 1) : nullptr;
+            k_tp4_gather_bf16_row_to_f16<<<1, mr, 0, s>>>(m2.markov_w1, d_prev, prev_tok, b.d_ds_m1_f16, mr);
             if (r == 0) {
                 k_tp4_dspark_conf_dot<<<1, 256, 0, s>>>(
-                    b.y_f32 + static_cast<size_t>(i) * H, m2.markov_w1, m2.confidence_proj, cur_prev, H, mr, b.d_ds_conf);
+                    b.y_f32 + static_cast<size_t>(i) * H, m2.markov_w1, m2.confidence_proj,
+                    d_prev, prev_tok, H, mr, b.d_ds_conf + i);
             }
-            const float alpha = 1.0f, beta = 0.0f;
-            HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
             HF_CUBLAS_CHECK(cublasGemmEx(
                 ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                 lv, 1, mr, &alpha,
@@ -2115,20 +2122,21 @@ void Dsv41Engine::dspark_draft_tp4(
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             k_tp4_add_f32<<<(lv + 255) / 256, 256, 0, s>>>(
                 b.d_ds_logits + static_cast<size_t>(i) * lv, b.d_ds_m_logits, lv);
-            tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid, nullptr, s);
-            if (r == 0) {
-                HF_CUDA_CHECK(cudaMemcpyAsync(h_dspark_tok_pin_, b.d_argmax_gid, sizeof(int32_t), cudaMemcpyDeviceToHost, s));
-                HF_CUDA_CHECK(cudaMemcpyAsync(h_dspark_conf_pin_, b.d_ds_conf, sizeof(float), cudaMemcpyDeviceToHost, s));
-                HF_CUDA_CHECK(cudaStreamSynchronize(s));
-            }
-        });
-        const float cf = *h_dspark_conf_pin_;
-        const int32_t tk = *h_dspark_tok_pin_;
+            tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + i, nullptr, s);
+        }
+        if (r == 0) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_dspark_tok_pin_, b.d_argmax_gid, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_dspark_conf_pin_, b.d_ds_conf, static_cast<size_t>(T) * sizeof(float), cudaMemcpyDeviceToHost, s));
+            HF_CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+    });
+    for (int i = 0; i < T; ++i) {
+        const float cf = h_dspark_conf_pin_[i];
+        const int32_t tk = h_dspark_tok_pin_[i];
         if (cf < opts_.dspark_conf_threshold && i > 0) break;
         out_tokens.push_back(tk);
         out_confs.push_back(cf);
         prefetch_engram_append(tk);
-        cur_prev = tk;
         if (tk == tokenizer_.eos_token_id()) break;
     }
 }

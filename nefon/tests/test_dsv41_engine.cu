@@ -53,9 +53,11 @@ int main(int argc, char** argv) {
     bool bench_prose = false;
     bool test_cone = false;
     bool test_500k = false;
+    bool bench_200k = false;
     int max_500k_len = 500000;
     int min_500k_len = 0;
     std::string save_hot_path;
+    std::string calib_univ_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (std::strcmp(argv[i], "--gen") == 0 && i + 1 < argc) gen_len = std::atoi(argv[++i]);
@@ -69,6 +71,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-500k") == 0) test_500k = true;
         else if (std::strcmp(argv[i], "--max-500k-len") == 0 && i + 1 < argc) max_500k_len = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--min-500k-len") == 0 && i + 1 < argc) min_500k_len = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--bench-200k") == 0) bench_200k = true;
+        else if (std::strcmp(argv[i], "--calib-universal") == 0 && i + 1 < argc) calib_univ_path = argv[++i];
         else if (std::strcmp(argv[i], "--save-hot") == 0 && i + 1 < argc) save_hot_path = argv[++i];
     }
 
@@ -84,6 +88,104 @@ int main(int argc, char** argv) {
     opt.verbose = true;
 
     engine.init(model_dir, opt);
+    if (!calib_univ_path.empty()) {
+        std::printf("[CALIB-UNIVERSAL] Collecting 11-domain balanced expert histogram -> %s\n", calib_univ_path.c_str());
+        const char* kCalibPrompts[] = {
+            "Write a detailed essay on why mixture-of-experts architectures transformed local LLM inference economics and memory hierarchies.",
+            "Write an atmospheric short story about a lighthouse keeper on a storm-swept island discovering a mysterious repeating signal.",
+            "Viết một bài phân tích chi tiết bằng tiếng Việt về lịch sử phát triển của cà phê phin Sài Gòn và văn hóa thưởng thức cà phê đường phố.",
+            "Viết một câu chuyện ngắn tiếng Việt giàu cảm xúc kể về buổi chợ quê sáng sớm ngày 30 Tết bên dòng sông.",
+            "Write a complete, production-quality Python 3.12 implementation of a thread-safe LRU cache with TTL expiry, full type hints, and pytest unit tests.",
+            "Write a Python 3.12 async sliding-window rate limiter with per-key quotas, token bucket fallback, FastAPI dependency integration, and docstrings.",
+            "Write a fast C++20 thread-safe LRU cache with O(1) get and put methods, shared_mutex locking, RAII helpers, and complexity analysis.",
+            "Implement in Rust a generic binary search tree with insert, delete, in-order iterator, and height balance check, plus unit tests.",
+            "Write a TypeScript Express REST API for an inventory service with CRUD routes, zod validation schemas, typed error middleware, and tests.",
+            "You have tool create_deployment_plan(cluster, namespace, environment, services, rollback_policy). Output a realistic JSON tool call payload deploying 4 Kubernetes microservices (api-gateway, auth, orders, billing) with images, env vars, probes, and resources.",
+            "You have tool create_ticket(title, priority, component, owner_team, labels, description, acceptance_criteria). Output 4 parallel JSON tool call objects for infrastructure reliability tasks.",
+            "Return ONLY a valid raw JSON catalog object describing 6 distributed SQL/NoSQL databases with engine, version, regions, 3 pricing tiers (sku, vcpu, ram_gb, iops, price_usd_hr), and backup policy.",
+            "Solve step by step: Prove that there are infinitely many primes congruent to 3 modulo 4, then design a lock-free MPSC ring buffer with acquire-release memory ordering.",
+            "Explain distributed consensus in Raft including leader election, log replication, safety invariants, split-brain prevention, and log compaction with snapshots."
+        };
+        engine.set_dspark_conf_threshold(0.45f);
+        for (size_t ci = 0; ci < sizeof(kCalibPrompts) / sizeof(kCalibPrompts[0]); ++ci) {
+            const bool think = (ci == 12);
+            auto chat = engine.tokenizer().format_chat({{"user", kCalibPrompts[ci]}}, true, think);
+            auto ids = engine.tokenizer().encode(chat, false);
+            engine.clear_prefix_cache();
+            Dsv41GenParams gp;
+            gp.max_tokens = 256;
+            gp.temperature = 0.0f;
+            gp.use_dspark = true;
+            auto r = engine.generate(ids, gp);
+            std::printf("  [calib %2zu/14] think=%d pt=%d gen=%zu | %.1f tok/s\n",
+                        ci + 1, think ? 1 : 0, r.prompt_tokens, r.gen_ids.size(),
+                        (r.gen_ids.size() > 1 && r.decode_ms > 0) ? (r.gen_ids.size() - 1) * 1000.0 / r.decode_ms : 0.0);
+        }
+        engine.save_hot_profile(calib_univ_path);
+        return 0;
+    }
+
+    if (bench_200k) {
+        const std::string unit = "In modern distributed systems engineering, deterministic consistency across partitioned storage relies on write-ahead logs, snapshot isolation, and asynchronous compaction pipelines. ";
+        std::vector<int32_t> doc = engine.tokenizer().encode("<｜begin▁of▁sentence｜><｜User｜>Read this 200K technical archive carefully:\n\n", false);
+        auto u_ids = engine.tokenizer().encode(unit, false);
+        const char* kKeys[6] = {"ALPHA","BRAVO","CHARLIE","DELTA","ECHO","FOXTROT"};
+        const char* kVals[6] = {"KESTREL-1042","FALCON-2817","OSPREY-3954","HARRIER-5189","MERLIN-6723","CONDOR-9415"};
+        const int target_n = 200000 - 256;
+        int next_n = 0;
+        while (static_cast<int>(doc.size()) < target_n) {
+            if (next_n < 6 && static_cast<int>(doc.size()) >= (target_n * (next_n + 1)) / 7) {
+                auto nd = engine.tokenizer().encode(std::string("\n[ARCHIVE VAULT-") + kKeys[next_n] + "]: " + kVals[next_n] + "\n", false);
+                doc.insert(doc.end(), nd.begin(), nd.end());
+                ++next_n;
+            }
+            doc.insert(doc.end(), u_ids.begin(), u_ids.end());
+        }
+        if (static_cast<int>(doc.size()) > target_n) doc.resize(target_n);
+        engine.clear_prefix_cache();
+        auto q1 = engine.tokenizer().encode("\nList all 6 vault passcodes (ALPHA..FOXTROT) verbatim, then write a concise essay on why MoE architectures matter for local LLM inference.<｜Assistant｜></think>", false);
+        auto p1 = doc; p1.insert(p1.end(), q1.begin(), q1.end());
+        Dsv41GenParams gp; gp.max_tokens = 256; gp.temperature = 0.0f; gp.use_dspark = true;
+        auto r1 = engine.generate(p1, gp);
+        auto txt1 = engine.tokenizer().decode(r1.gen_ids, true);
+        int hits = 0;
+        for (int k = 0; k < 6; ++k) if (txt1.find(kVals[k]) != std::string::npos) ++hits;
+        std::printf("[BENCH-200K T1] N=%d pre=%.1f ms (%.0f tok/s) dec=%.1f ms (%.2f tok/s) st=%d acc=%d/%d | needles=%d/6\n",
+                    r1.prompt_tokens, r1.prefill_ms, r1.prompt_tokens * 1000.0 / r1.prefill_ms,
+                    r1.decode_ms, (r1.gen_ids.size() > 1 ? (r1.gen_ids.size() - 1) * 1000.0 / r1.decode_ms : 0.0),
+                    r1.spec_steps, r1.spec_accepted, r1.spec_drafted, hits);
+
+        // EPROF on 64 tokens at 200K context (warm prefix cache hit!) + compare SHARD_IDX_DEC=1 vs 0 and Quest vs Exact
+        auto p2 = p1; p2.insert(p2.end(), r1.gen_ids.begin(), r1.gen_ids.end());
+        auto q2 = engine.tokenizer().encode("<｜end▁of▁sentence｜><｜User｜>Write a short Python 3.12 function implementing binary search with type hints and explain its complexity.<｜Assistant｜></think>", false);
+        p2.insert(p2.end(), q2.begin(), q2.end());
+        setenv("NEFON_DSV41_EVENT_PROF", "1", 1);
+        Dsv41GenParams gp2; gp2.max_tokens = 64; gp2.temperature = 0.0f; gp2.use_dspark = true;
+        auto r2 = engine.generate(p2, gp2);
+        unsetenv("NEFON_DSV41_EVENT_PROF");
+        std::printf("[BENCH-200K T2 SHARD+QUEST] N=%d cached=%d pre=%.1f ms dec=%.1f ms (%.2f tok/s) st=%d acc=%d/%d\n",
+                    r2.prompt_tokens, r2.cached_prompt_tokens, r2.prefill_ms, r2.decode_ms,
+                    (r2.gen_ids.size() > 1 ? (r2.gen_ids.size() - 1) * 1000.0 / r2.decode_ms : 0.0),
+                    r2.spec_steps, r2.spec_accepted, r2.spec_drafted);
+
+        // Same T2 with NO_SHARD_IDX_DEC=1 & NO_ADAPT_DSA=1 (baseline 200K)
+        setenv("NEFON_DSV41_NO_SHARD_IDX_DEC", "1", 1);
+        setenv("NEFON_DSV41_NO_ADAPT_DSA", "1", 1);
+        auto r2b = engine.generate(p2, gp2);
+        unsetenv("NEFON_DSV41_NO_SHARD_IDX_DEC");
+        unsetenv("NEFON_DSV41_NO_ADAPT_DSA");
+        std::printf("[BENCH-200K T2 EXACT-NOSHD] N=%d cached=%d pre=%.1f ms dec=%.1f ms (%.2f tok/s) st=%d acc=%d/%d\n",
+                    r2b.prompt_tokens, r2b.cached_prompt_tokens, r2b.prefill_ms, r2b.decode_ms,
+                    (r2b.gen_ids.size() > 1 ? (r2b.gen_ids.size() - 1) * 1000.0 / r2b.decode_ms : 0.0),
+                    r2b.spec_steps, r2b.spec_accepted, r2b.spec_drafted);
+        int fd = -1;
+        size_t nm = std::min(r2.gen_ids.size(), r2b.gen_ids.size());
+        for (size_t i = 0; i < nm; ++i) if (r2.gen_ids[i] != r2b.gen_ids[i]) { fd = static_cast<int>(i); break; }
+        std::printf("[BENCH-200K T2 PARITY] shard+quest vs exact_noshard: %s (first_diff=%d / %zu)\n",
+                    fd < 0 ? "EXACT" : "DIFF", fd, nm);
+        return 0;
+    }
+
     if (test_500k) {
         const bool full_model = (engine.weights().vram_expert_count() > 0);
         const int V = engine.config().vocab_size;
@@ -371,6 +473,13 @@ int main(int argc, char** argv) {
             compute_kl_metrics(lg_leg.data(), lg_leg_bf16.data(), engine.config().vocab_size, kl_lbf, tv_lbf, ab1, ab2);
             std::printf("[FLAT_MOE KL vs LEG T=6] KL=%.6f p1=%.6f arg_leg=%d arg_flat=%d\n", kl_fm, tv_fm, af1, af2);
             std::printf("[AR_BF16 KL vs FP32 LEG] KL=%.6f p1=%.6f arg_fp32=%d arg_bf16=%d\n", kl_lbf, tv_lbf, ab1, ab2);
+            std::vector<float> lg_i16;
+            engine.set_tp4_ar_int16(true);
+            engine.reset(); engine.prefill_prompt(pids.data(), (int)pids.size(), lg_i16, false);
+            engine.set_tp4_ar_int16(false);
+            double kl_i16=0, tv_i16=0; int32_t ai1=0, ai2=0;
+            compute_kl_metrics(lg_fp32.data(), lg_i16.data(), engine.config().vocab_size, kl_i16, tv_i16, ai1, ai2);
+            std::printf("[AR_INT16 KL vs FP32 T=6] KL=%.6f p1=%.6f arg_fp32=%d arg_i16=%d\n", kl_i16, tv_i16, ai1, ai2);
         }
 
         // 2. Cold 1st-pass + warm 2nd-pass on essay (128 tok) + exact greedy parity check (spec vs nospec)
@@ -428,6 +537,9 @@ int main(int argc, char** argv) {
         setenv("NEFON_DSV41_PREGATE", "1", 1);
         run_one("essay_pregate_hc", kProse[1].prompt, gen_len, true);
         unsetenv("NEFON_DSV41_PREGATE");
+        engine.set_tp4_ar_int16(true);
+        run_one("essay_int16_th=0.45", kProse[1].prompt, gen_len, true);
+        engine.set_tp4_ar_int16(false);
         engine.set_tp4_ar_bf16(true);
         run_one("essay_bf16_th=0.45", kProse[1].prompt, gen_len, true);
         engine.set_tp4_ar_bf16(false);
