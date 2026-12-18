@@ -100,6 +100,7 @@ public:
 
     // Split API + convenience wrapper for M > 1 (prefill & M=2..8 speculative verification):
     void begin_route_async(
+        int layer_idx,
         const int32_t* d_topk_ids,
         const float* d_topk_weights,
         int M,
@@ -141,6 +142,26 @@ public:
     void set_super_expert_mask(int layer_idx, const uint32_t* host_mask_16_u32);
     bool pure_lru_enabled() const { return use_pure_lru_; }
     bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }
+
+    // Pure-CPU eviction helpers (also used by CPU unit tests; zero GPU calls):
+    static bool is_super_expert(const uint32_t* super_mask, int expert_id) noexcept;
+    static int count_safe_evictable_slots(
+        int num_vram_slots,
+        const int32_t* slot_to_expert,
+        const uint64_t* slot_last_use,
+        const uint32_t* super_mask,
+        const uint8_t* active_mask,
+        uint64_t in_flight_since_clock) noexcept;
+    static int select_lfu_lru_victim(
+        int num_vram_slots,
+        const int32_t* slot_to_expert,
+        const uint64_t* slot_last_use,
+        const uint32_t* slot_freq,
+        const uint32_t* super_mask,
+        const uint8_t* active_mask,
+        uint32_t prot_thr,
+        uint64_t in_flight_since_clock,
+        bool strict_in_flight_safe) noexcept;
 
     int num_layers() const { return static_cast<int>(layers_.size()); }
     MoeCacheStats stats() const { return stats_; }
@@ -332,6 +353,8 @@ private:
     bool   cpu_miss_enabled_        = false;
     bool   cpu_verify_miss_enabled_ = false;
     bool   async_cpu_dispatch_      = true;
+    bool   async_dma_promote_       = true;
+    bool   async_verify_dispatch_   = true;
     float* h_x_m1_                  = nullptr; // [L] pinned host copy of M=1 latent input
     float* h_y_cpu_m1_              = nullptr; // [L] pinned host output from CPU misses
     float* d_y_cpu_m1_              = nullptr; // [L] device buffer added into d_y_out_f32
@@ -381,7 +404,12 @@ private:
     std::atomic<int>      cpu_done_{0};
     std::atomic<bool>     cpu_stop_{false};
 
-    // Async background CPU miss dispatcher (worker 0 overlaps ev_route_copy_ sync + CPU AVX-512 with GPU Graph B)
+    // Async background CPU miss dispatcher (worker 0 overlaps ev_route_copy_ sync + DMA + CPU AVX-512)
+    enum class DispatchMode : uint8_t {
+        NONE = 0,
+        M1 = 1,
+        VERIFY_M = 2,
+    };
     std::thread cpu_dispatch_thread_;
     std::mutex dispatch_mtx_;
     std::condition_variable dispatch_cv_;
@@ -389,8 +417,11 @@ private:
     bool dispatch_pending_     = false;
     bool dispatch_done_        = false;
     bool async_cpu_dispatched_ = false;
+    DispatchMode dispatch_mode_ = DispatchMode::NONE;
     int  dispatch_layer_idx_   = -1;
     bool dispatch_need_y_sync_ = false;
+    bool dispatch_allow_cpu_   = false;
+    bool dispatch_dma_promoted_ = false;
     cudaError_t dispatch_err_  = cudaSuccess;
     int   dispatch_cpu_k_      = 0;
     int   dispatch_cpu_ids_[16] = {};
@@ -398,6 +429,22 @@ private:
     int   dispatch_gpu_k_      = 0;
     int   dispatch_gpu_ids_[16] = {};
     float dispatch_gpu_w_[16]   = {};
+    int   dispatch_gpu_slots_[16] = {};
+
+    bool     dispatch_need_verify_y_sync_  = false;
+    bool     dispatch_verify_ready_        = false;
+    int      dispatch_verify_M_            = 0;
+    int      dispatch_verify_total_pairs_  = 0;
+    uint64_t dispatch_verify_s2_redirects_ = 0;
+    uint64_t dispatch_verify_tail_skips_   = 0;
+    std::vector<int>     dispatch_verify_counts_;
+    std::vector<int>     dispatch_verify_offsets_;
+    std::vector<int32_t> dispatch_verify_tok_idx_;
+    std::vector<float>   dispatch_verify_tok_w_;
+    std::vector<int>     dispatch_verify_hits_;
+    std::vector<int>     dispatch_verify_misses_;
+    std::vector<int>     dispatch_verify_promote_misses_;
+    std::vector<int>     dispatch_verify_cpu_misses_;
 
     void start_cpu_pool();
     void stop_cpu_pool();

@@ -2400,8 +2400,8 @@ void test_moe_pool_m4_verify_cpu_miss_parity() {
         chk(cudaDeviceSynchronize(), "sync warmup");
         pool.reset_counters();
 
-        // Layer 0: exercise 4-arg begin_route_async + finish_layer fallback D2H copy path
-        pool.begin_route_async(d_ver_ids, d_ver_w, M, nullptr);
+        // Layer 0: exercise begin_route_async + finish_layer fallback D2H copy path
+        pool.begin_route_async(0, d_ver_ids, d_ver_w, M, nullptr);
         pool.finish_layer(0, d_x, d_y0, M, false, nullptr, nullptr, nullptr, nullptr, /*is_spec_verify=*/true);
         // Layer 1: exercise overlapped begin_route_async(d_x, true) via forward_layer back-to-back
         pool.forward_layer(1, d_x, d_ver_ids, d_ver_w, d_y1, M, false, nullptr, nullptr, nullptr, nullptr, /*is_spec_verify=*/true);

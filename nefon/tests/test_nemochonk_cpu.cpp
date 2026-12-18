@@ -3,6 +3,7 @@
 #include "nemochonk_http_server.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_lora.hpp"
+#include "nemochonk_moe_pool.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
 #include "nemochonk_quant.cuh"
 #include "tekken_tokenizer.hpp"
@@ -2471,6 +2472,81 @@ void test_safe_json_dump_cpu() {
           "safe_json_dump() produces valid JSON with U+FFFD replacement while preserving valid UTF-8");
 }
 
+// ============================================================================
+// 9. NemoChonkMoePool Safe In-Flight Eviction Filtering Tests (CPU-only)
+// ============================================================================
+void test_moe_safe_eviction_cpu() {
+    using namespace hf::nemochonk;
+
+    uint32_t super_mask[16] = {};
+    super_mask[0] = (1u << 2);        // expert 2
+    super_mask[15] = (1u << 31);      // expert 511
+    check(!NemoChonkMoePool::is_super_expert(nullptr, 2) &&
+              !NemoChonkMoePool::is_super_expert(super_mask, -1) &&
+              !NemoChonkMoePool::is_super_expert(super_mask, 512) &&
+              NemoChonkMoePool::is_super_expert(super_mask, 2) &&
+              !NemoChonkMoePool::is_super_expert(super_mask, 3) &&
+              NemoChonkMoePool::is_super_expert(super_mask, 511),
+          "NemoChonkMoePool::is_super_expert handles bounds and 512-bit mask accurately");
+
+    constexpr int num_slots = 6;
+    constexpr int E = 32;
+    constexpr uint64_t in_flight_clk = 100;
+    constexpr uint32_t prot_thr = 4;
+
+    int32_t slot_to_expert[num_slots] = {1, 2, 3, 4, 5, 6};
+    uint64_t slot_last_use[num_slots] = {50, 10, 100, 120, 40, 60};
+    uint32_t slot_freq[num_slots]     = {0,  0,  0,   0,   20, 1};
+    uint8_t active_mask[E]            = {};
+    active_mask[1] = 1; // slot 0 is active
+
+    // Safe slots: only slot 4 (last_use=40 < 100, freq=20) and slot 5 (last_use=60 < 100, freq=1)
+    const int safe_cnt_1 = NemoChonkMoePool::count_safe_evictable_slots(
+        num_slots, slot_to_expert, slot_last_use, super_mask, active_mask, in_flight_clk);
+    const int vic_strict_1 = NemoChonkMoePool::select_lfu_lru_victim(
+        num_slots, slot_to_expert, slot_last_use, slot_freq, super_mask, active_mask,
+        prot_thr, in_flight_clk, /*strict_in_flight_safe=*/true);
+    check(safe_cnt_1 == 2 && vic_strict_1 == 5,
+          "Safe eviction picks unprotected safe slot 5 and excludes active/super/in-flight slots");
+
+    // Make slot 5 in-flight (>= in_flight_clk); only LFU-protected safe slot 4 remains safe
+    slot_last_use[5] = 105;
+    const int safe_cnt_2 = NemoChonkMoePool::count_safe_evictable_slots(
+        num_slots, slot_to_expert, slot_last_use, super_mask, active_mask, in_flight_clk);
+    const int vic_strict_2 = NemoChonkMoePool::select_lfu_lru_victim(
+        num_slots, slot_to_expert, slot_last_use, slot_freq, super_mask, active_mask,
+        prot_thr, in_flight_clk, /*strict_in_flight_safe=*/true);
+    const int vic_nonstrict_2 = NemoChonkMoePool::select_lfu_lru_victim(
+        num_slots, slot_to_expert, slot_last_use, slot_freq, super_mask, active_mask,
+        prot_thr, in_flight_clk, /*strict_in_flight_safe=*/false);
+    check(safe_cnt_2 == 1 && vic_strict_2 == 4 && vic_nonstrict_2 == 2,
+          "Strict safe eviction skips in-flight tier-0 slots and picks safe tier-1 slot 4");
+
+    // Make slot 4 in-flight too -> zero strictly safe slots exist -> clean -1 fallback
+    slot_last_use[4] = 100;
+    const int safe_cnt_0 = NemoChonkMoePool::count_safe_evictable_slots(
+        num_slots, slot_to_expert, slot_last_use, super_mask, active_mask, in_flight_clk);
+    const int vic_strict_0 = NemoChonkMoePool::select_lfu_lru_victim(
+        num_slots, slot_to_expert, slot_last_use, slot_freq, super_mask, active_mask,
+        prot_thr, in_flight_clk, /*strict_in_flight_safe=*/true);
+    const int vic_nonstrict_0 = NemoChonkMoePool::select_lfu_lru_victim(
+        num_slots, slot_to_expert, slot_last_use, slot_freq, super_mask, active_mask,
+        prot_thr, in_flight_clk, /*strict_in_flight_safe=*/false);
+    check(safe_cnt_0 == 0 && vic_strict_0 == -1 && vic_nonstrict_0 == 2,
+          "Safe eviction returns -1 cleanly when no safe slot exists; non-strict fallback still protects active & super");
+
+    // Empty slot (-1) is always safe regardless of slot_last_use and wins priority (tier -1)
+    slot_to_expert[3] = -1;
+    slot_last_use[3] = 999;
+    const int safe_cnt_empty = NemoChonkMoePool::count_safe_evictable_slots(
+        num_slots, slot_to_expert, slot_last_use, super_mask, active_mask, in_flight_clk);
+    const int vic_strict_empty = NemoChonkMoePool::select_lfu_lru_victim(
+        num_slots, slot_to_expert, slot_last_use, slot_freq, super_mask, active_mask,
+        prot_thr, in_flight_clk, /*strict_in_flight_safe=*/true);
+    check(safe_cnt_empty == 1 && vic_strict_empty == 3,
+          "Empty VRAM slot (-1) is always strictly safe and selected with highest priority");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2484,6 +2560,7 @@ int main(int argc, char** argv) {
     test_nemochonk_prometheus_metrics();
     test_swift_lora_cpu();
     test_safe_json_dump_cpu();
+    test_moe_safe_eviction_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

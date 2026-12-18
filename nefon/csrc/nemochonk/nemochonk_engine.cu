@@ -1556,7 +1556,7 @@ void NemoChonkEngine::run_block_multi(
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, M, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
-        moe_pool_.begin_route_async(d_topk_ids_, d_topk_weights_, M, stream_, d_moe_in_, save_spec_hist);
+        moe_pool_.begin_route_async(spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M, stream_, d_moe_in_, save_spec_hist);
         ++shortcut_overlaps_;
     }
 

@@ -49,6 +49,228 @@ void parallel_host_for(int n, int max_threads, Fn&& fn) {
     for (auto& w : workers) w.join();
 }
 
+inline bool parse_bool_env(const char* name, bool default_val) noexcept {
+    const char* s = std::getenv(name);
+    if (!s || !s[0]) return default_val;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0 ||
+        std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0) {
+        return false;
+    }
+    if (std::strcmp(s, "1") == 0 || std::strcmp(s, "on") == 0 ||
+        std::strcmp(s, "true") == 0 || std::strcmp(s, "TRUE") == 0) {
+        return true;
+    }
+    return default_val;
+}
+
+inline bool portable_host_register_readonly(void* ptr, size_t len) noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (hipHostRegister(ptr, len, hipHostRegisterReadOnly) == hipSuccess) return true;
+    (void)hipGetLastError();
+    return false;
+#else
+    if (cudaHostRegister(ptr, len, cudaHostRegisterReadOnly) == cudaSuccess) return true;
+    (void)cudaGetLastError();
+    return false;
+#endif
+}
+
+inline void portable_host_unregister(void* ptr) noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void)hipHostUnregister(ptr);
+#else
+    (void)cudaHostUnregister(ptr);
+#endif
+}
+
+void apply_s2_redirect_and_tail_skip_batch(
+    const int32_t* expert_to_slot,
+    const uint32_t* super_mask,
+    int M, int K, int E,
+    float s2_redirect_thresh,
+    float tail_skip_thresh,
+    int32_t* topk_ids,
+    float* topk_w,
+    uint64_t& out_s2_redirects,
+    uint64_t& out_tail_skips) noexcept
+{
+    if (s2_redirect_thresh <= 0.0f && tail_skip_thresh <= 0.0f) return;
+    for (int m = 0; m < M; ++m) {
+        int hits_m = 0, miss_m = 0;
+        int best_hit_k = -1;
+        float best_hit_w = -1.0f;
+        float max_w = 0.0f;
+        int top1_k = -1, top2_k = -1;
+        float top1_w = -1.0f, top2_w = -1.0f;
+        float hit_sum = 0.0f, total_sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const int e = topk_ids[m * K + k];
+            const float w = topk_w[m * K + k];
+            if (e >= 0 && e < E) {
+                total_sum += w;
+                if (w > max_w) max_w = w;
+                if (w > top1_w) {
+                    top2_w = top1_w; top2_k = top1_k;
+                    top1_w = w;      top1_k = k;
+                } else if (w > top2_w) {
+                    top2_w = w;      top2_k = k;
+                }
+                if (expert_to_slot[e] >= 0) {
+                    ++hits_m;
+                    hit_sum += w;
+                    if (best_hit_k < 0 || w > best_hit_w) {
+                        best_hit_w = w;
+                        best_hit_k = k;
+                    }
+                } else {
+                    ++miss_m;
+                }
+            }
+        }
+        if (hits_m >= 4 && miss_m > 0) {
+            if (s2_redirect_thresh > 0.0f && best_hit_k >= 0) {
+                const float s2_cut = s2_redirect_thresh * max_w;
+                for (int k = 0; k < K; ++k) {
+                    const int e = topk_ids[m * K + k];
+                    const float w = topk_w[m * K + k];
+                    if (e >= 0 && e < E && expert_to_slot[e] < 0) {
+                        const bool is_top2 = (k == top1_k || k == top2_k);
+                        const bool is_super = (e < 512) && (((super_mask[e >> 5] >> (e & 31)) & 1u) != 0u);
+                        if (!is_top2 && !is_super && w < s2_cut) {
+                            topk_w[m * K + best_hit_k] += w;
+                            hit_sum += w;
+                            topk_ids[m * K + k] = -1;
+                            ++out_s2_redirects;
+                        }
+                    }
+                }
+            }
+            if (tail_skip_thresh > 0.0f) {
+                float kept_sum = hit_sum;
+                bool skipped_any = false;
+                for (int k = 0; k < K; ++k) {
+                    const int e = topk_ids[m * K + k];
+                    const float w = topk_w[m * K + k];
+                    if (e >= 0 && e < E && expert_to_slot[e] < 0) {
+                        const bool is_top2 = (k == top1_k || k == top2_k);
+                        const bool is_super = (e < 512) && (((super_mask[e >> 5] >> (e & 31)) & 1u) != 0u);
+                        if (!is_top2 && !is_super && w < tail_skip_thresh) {
+                            topk_ids[m * K + k] = -1;
+                            skipped_any = true;
+                            ++out_tail_skips;
+                        } else {
+                            kept_sum += w;
+                        }
+                    }
+                }
+                if (skipped_any && kept_sum > 1e-6f) {
+                    const float renorm = total_sum / kept_sum;
+                    for (int k = 0; k < K; ++k) {
+                        if (topk_ids[m * K + k] >= 0) topk_w[m * K + k] *= renorm;
+                    }
+                }
+            }
+        }
+    }
+}
+
+int build_batch_miss_map(
+    const int32_t* expert_to_slot,
+    int M, int K, int E,
+    const int32_t* topk_ids,
+    const float* topk_w,
+    std::vector<int>& counts,
+    std::vector<int>& offsets,
+    std::vector<int32_t>& all_tok_idx,
+    std::vector<float>& all_tok_w,
+    std::vector<int>& hits,
+    std::vector<int>& misses)
+{
+    counts.assign(size_t(E), 0);
+    offsets.assign(size_t(E), 0);
+    std::vector<int> cursors(size_t(E), 0);
+
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            const int e = topk_ids[m * K + k];
+            if (e >= 0 && e < E) ++counts[e];
+        }
+    }
+    int total_pairs = 0;
+    for (int e = 0; e < E; ++e) {
+        offsets[e] = total_pairs;
+        cursors[e] = total_pairs;
+        total_pairs += counts[e];
+    }
+    if (total_pairs == 0) {
+        all_tok_idx.clear();
+        all_tok_w.clear();
+        hits.clear();
+        misses.clear();
+        return 0;
+    }
+
+    all_tok_idx.resize(static_cast<size_t>(total_pairs));
+    all_tok_w.resize(static_cast<size_t>(total_pairs));
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            const int e = topk_ids[m * K + k];
+            if (e >= 0 && e < E) {
+                const int pos = cursors[e]++;
+                all_tok_idx[pos] = m;
+                all_tok_w[pos] = topk_w[m * K + k];
+            }
+        }
+    }
+
+    hits.clear();
+    misses.clear();
+    hits.reserve(size_t(std::min(E, total_pairs)));
+    misses.reserve(size_t(std::min(E, total_pairs)));
+    for (int e = 0; e < E; ++e) {
+        if (counts[e] == 0) continue;
+        if (expert_to_slot[e] >= 0) hits.push_back(e);
+        else misses.push_back(e);
+    }
+    return total_pairs;
+}
+
+void partition_verify_misses_readonly(
+    int num_vram_slots,
+    const int32_t* slot_to_expert,
+    const uint16_t* ram_miss_hits,
+    int num_hits,
+    const std::vector<int>& misses,
+    std::vector<int>& promote_misses,
+    std::vector<int>& cpu_misses)
+{
+    int empty_slots = 0;
+    for (int s = 0; s < num_vram_slots; ++s) {
+        if (slot_to_expert[s] < 0) ++empty_slots;
+    }
+
+    constexpr int MAX_VERIFY_PROMOTE = 4;
+    const int max_safe_prom = std::max(0, std::min(MAX_VERIFY_PROMOTE, num_vram_slots - num_hits));
+    const int empty_prom_cap = std::min(empty_slots, max_safe_prom);
+    const int hot_prom_cap = (empty_slots == 0) ? max_safe_prom : empty_prom_cap;
+
+    cpu_misses.clear();
+    promote_misses.clear();
+    cpu_misses.reserve(misses.size());
+    promote_misses.reserve(size_t(hot_prom_cap));
+
+    for (int e : misses) {
+        const uint16_t mh = static_cast<uint16_t>(ram_miss_hits[e] + 1u);
+        const bool can_prom_empty = (int(promote_misses.size()) < empty_prom_cap);
+        const bool can_prom_hot = (empty_slots == 0 && mh >= 4 && int(promote_misses.size()) < hot_prom_cap);
+        if (can_prom_empty || can_prom_hot) {
+            promote_misses.push_back(e);
+        } else {
+            cpu_misses.push_back(e);
+        }
+    }
+}
+
 inline bool allow_thp_env() noexcept {
     const char* s = std::getenv("NEFON_ALLOW_THP");
     return (s != nullptr && std::strcmp(s, "1") == 0);
@@ -293,6 +515,76 @@ NemoChonkMoePool::~NemoChonkMoePool() {
     release();
 }
 
+bool NemoChonkMoePool::is_super_expert(const uint32_t* super_mask, int expert_id) noexcept {
+    return (super_mask != nullptr && expert_id >= 0 && expert_id < 512) &&
+           (((super_mask[expert_id >> 5] >> (expert_id & 31)) & 1u) != 0u);
+}
+
+int NemoChonkMoePool::count_safe_evictable_slots(
+    int num_vram_slots,
+    const int32_t* slot_to_expert,
+    const uint64_t* slot_last_use,
+    const uint32_t* super_mask,
+    const uint8_t* active_mask,
+    uint64_t in_flight_since_clock) noexcept
+{
+    if (num_vram_slots <= 0 || !slot_to_expert || !slot_last_use) return 0;
+    int safe = 0;
+    for (int s = 0; s < num_vram_slots; ++s) {
+        const int cur_e = slot_to_expert[s];
+        if (cur_e < 0) {
+            ++safe;
+            continue;
+        }
+        if (active_mask && active_mask[cur_e]) continue;
+        if (is_super_expert(super_mask, cur_e)) continue;
+        if (slot_last_use[s] >= in_flight_since_clock) continue;
+        ++safe;
+    }
+    return safe;
+}
+
+int NemoChonkMoePool::select_lfu_lru_victim(
+    int num_vram_slots,
+    const int32_t* slot_to_expert,
+    const uint64_t* slot_last_use,
+    const uint32_t* slot_freq,
+    const uint32_t* super_mask,
+    const uint8_t* active_mask,
+    uint32_t prot_thr,
+    uint64_t in_flight_since_clock,
+    bool strict_in_flight_safe) noexcept
+{
+    if (num_vram_slots <= 0 || !slot_to_expert || !slot_last_use || !slot_freq) {
+        return strict_in_flight_safe ? -1 : 0;
+    }
+    int victim = -1;
+    int best_tier = 3;
+    uint64_t best_age = UINT64_MAX;
+    for (int s = 0; s < num_vram_slots; ++s) {
+        const int cur_e = slot_to_expert[s];
+        int tier = -1;
+        if (cur_e >= 0) {
+            if (active_mask && active_mask[cur_e]) continue;
+            const bool is_sup = is_super_expert(super_mask, cur_e);
+            if (strict_in_flight_safe && (is_sup || slot_last_use[s] >= in_flight_since_clock)) {
+                continue;
+            }
+            tier = is_sup ? 2 : ((slot_freq[s] >= prot_thr) ? 1 : 0);
+        }
+        const uint64_t age = slot_last_use[s];
+        if (tier < best_tier || (tier == best_tier && age < best_age)) {
+            best_tier = tier;
+            best_age = age;
+            victim = s;
+        }
+    }
+    if (victim < 0 && !strict_in_flight_safe) {
+        victim = 0;
+    }
+    return victim;
+}
+
 bool NemoChonkMoePool::is_layer_pinned(int layer_idx) const noexcept {
     if (!layer_pinned_ || layer_idx < 0 || layer_idx >= layer_pinned_count_) {
         return false;
@@ -381,8 +673,17 @@ void NemoChonkMoePool::start_cpu_pool() {
             dispatch_stop_ = false;
             dispatch_pending_ = false;
             dispatch_done_ = false;
+            dispatch_mode_ = DispatchMode::NONE;
             dispatch_layer_idx_ = -1;
             dispatch_need_y_sync_ = false;
+            dispatch_allow_cpu_ = false;
+            dispatch_dma_promoted_ = false;
+            dispatch_need_verify_y_sync_ = false;
+            dispatch_verify_ready_ = false;
+            dispatch_verify_M_ = 0;
+            dispatch_verify_total_pairs_ = 0;
+            dispatch_verify_s2_redirects_ = 0;
+            dispatch_verify_tail_skips_ = 0;
             dispatch_err_ = cudaSuccess;
             dispatch_cpu_k_ = 0;
             dispatch_gpu_k_ = 0;
@@ -392,59 +693,161 @@ void NemoChonkMoePool::start_cpu_pool() {
         cpu_dispatch_thread_ = std::thread([this]() {
             (void)cudaSetDevice(device_id_);
             for (;;) {
+                DispatchMode mode = DispatchMode::NONE;
                 int layer_idx = -1;
                 bool need_y_sync = false;
+                bool allow_cpu = false;
+                int verify_m = 0;
+                bool need_vy_sync = false;
                 {
                     std::unique_lock<std::mutex> lk(dispatch_mtx_);
                     dispatch_cv_.wait(lk, [this]() {
                         return dispatch_stop_ || dispatch_pending_;
                     });
                     if (dispatch_stop_) break;
+                    mode = dispatch_mode_;
                     layer_idx = dispatch_layer_idx_;
                     need_y_sync = dispatch_need_y_sync_;
+                    allow_cpu = dispatch_allow_cpu_;
+                    verify_m = dispatch_verify_M_;
+                    need_vy_sync = dispatch_need_verify_y_sync_;
                 }
 
                 cudaError_t err = cudaSuccess;
                 int cpu_k = 0;
                 int gpu_k = 0;
+                bool dma_promoted = false;
+                bool verify_ready = false;
+                int verify_total_pairs = 0;
+                uint64_t verify_s2_red = 0;
+                uint64_t verify_tail_skip = 0;
                 {
                     ActiveScope active_guard(inference_active_);
                     std::shared_lock<std::shared_mutex> reg_rlock(reg_rw_mtx_);
 
                     err = cudaEventSynchronize(ev_route_copy_);
-                    if (err == cudaSuccess && need_y_sync && ev_y_cpu_h2d_) {
-                        err = cudaEventSynchronize(ev_y_cpu_h2d_);
-                    }
-                    if (err == cudaSuccess && layer_idx >= 0 && layer_idx < static_cast<int>(layers_.size())) {
-                        const auto& ld = layers_[layer_idx];
-                        const int E = cfg_.moe_num_experts;
-                        const int miss_k = std::clamp(int(h_route_res_->miss_k), 0, 16);
-                        for (int i = 0; i < miss_k; ++i) {
-                            const int e = h_route_res_->miss_ids[i];
-                            const float w = h_route_res_->miss_w[i];
-                            if (cpu_k < cpu_miss_cap_ && e >= 0 && e < E && ld.ram_miss_hits[e] < 3) {
-                                dispatch_cpu_ids_[cpu_k] = e;
-                                dispatch_cpu_w_[cpu_k] = w;
-                                ++cpu_k;
+                    if (mode == DispatchMode::M1) {
+                        if (err == cudaSuccess && need_y_sync && ev_y_cpu_h2d_) {
+                            err = cudaEventSynchronize(ev_y_cpu_h2d_);
+                        }
+                        if (err == cudaSuccess && layer_idx >= 0 && layer_idx < static_cast<int>(layers_.size())) {
+                            auto& ld = layers_[layer_idx];
+                            const int E = cfg_.moe_num_experts;
+                            const int hit_k = std::clamp(int(h_route_res_->hit_k), 0, 16);
+                            const int miss_k = std::clamp(int(h_route_res_->miss_k), 0, 16);
+                            for (int i = 0; i < miss_k; ++i) {
+                                const int e = h_route_res_->miss_ids[i];
+                                const float w = h_route_res_->miss_w[i];
+                                if (allow_cpu && cpu_k < cpu_miss_cap_ && e >= 0 && e < E && ld.ram_miss_hits[e] < 3) {
+                                    dispatch_cpu_ids_[cpu_k] = e;
+                                    dispatch_cpu_w_[cpu_k] = w;
+                                    ++cpu_k;
+                                } else {
+                                    dispatch_gpu_ids_[gpu_k] = e;
+                                    dispatch_gpu_w_[gpu_k] = w;
+                                    ++gpu_k;
+                                }
+                            }
+                            // Overlap NVMe readahead for cold GPU-DMA misses with DMA + CPU compute
+                            for (int i = 0; i < gpu_k; ++i) {
+                                const int e = dispatch_gpu_ids_[i];
+                                if (e >= 0 && e < E && !ld.expert_in_ram[e]) {
+                                    advise_expert_willneed(
+                                        ld.mmap_w1_q[e], ld.w1_q_bytes,
+                                        ld.mmap_w1_s[e], ld.w1_s_bytes,
+                                        ld.mmap_w2_q[e], ld.w2_q_bytes,
+                                        ld.mmap_w2_s[e], ld.w2_s_bytes);
+                                }
+                            }
+                            // 3-way overlap: launch PCIe DMA on copy_stream_ during Graph B whenever
+                            // strictly safe evictable slots exist (no compute_stream API calls needed!).
+                            if (gpu_k > 0 && async_dma_promote_ && ld.pure_lru == nullptr) {
+                                std::vector<uint8_t> active_mask(size_t(E), 0);
+                                for (int i = 0; i < hit_k; ++i) {
+                                    const int he = h_route_res_->hit_ids[i];
+                                    if (he >= 0 && he < E) active_mask[he] = 1;
+                                }
+                                for (int i = 0; i < miss_k; ++i) {
+                                    const int me = h_route_res_->miss_ids[i];
+                                    if (me >= 0 && me < E) active_mask[me] = 1;
+                                }
+                                const int safe_slots = count_safe_evictable_slots(
+                                    ld.num_vram_slots,
+                                    ld.slot_to_expert.data(),
+                                    ld.slot_last_use.data(),
+                                    ld.super_mask,
+                                    active_mask.data(),
+                                    in_flight_since_clock_);
+                                if (safe_slots >= gpu_k) {
+                                    try {
+                                        promote_wave_async(
+                                            ld, dispatch_gpu_ids_, nullptr, gpu_k,
+                                            active_mask.data(), 0, dispatch_gpu_slots_,
+                                            &in_flight_since_clock_, /*compute_stream=*/nullptr, h_slot_upd_);
+                                        err = cudaEventRecord(ev_dma_done_, copy_stream_);
+                                        if (err == cudaSuccess) {
+                                            dma_promoted = true;
+                                        }
+                                    } catch (...) {
+                                        err = cudaErrorUnknown;
+                                        dma_promoted = false;
+                                    }
+                                }
+                            }
+                            // Concurrently while PCIe DMA flies on copy_stream_, run AVX-512 CPU misses
+                            if (err == cudaSuccess && cpu_k > 0) {
+                                run_cpu_m1_misses(ld, dispatch_cpu_ids_, dispatch_cpu_w_, cpu_k);
+                            }
+                        }
+                    } else if (mode == DispatchMode::VERIFY_M) {
+                        if (err == cudaSuccess && need_vy_sync && ev_verify_y_h2d_) {
+                            err = cudaEventSynchronize(ev_verify_y_h2d_);
+                        }
+                        if (err == cudaSuccess && layer_idx >= 0 && layer_idx < static_cast<int>(layers_.size()) &&
+                            verify_m >= 2 && verify_m <= MAX_VERIFY_M) {
+                            const auto& ld = layers_[layer_idx];
+                            const int K = cfg_.moe_top_k;
+                            const int E = cfg_.moe_num_experts;
+                            apply_s2_redirect_and_tail_skip_batch(
+                                ld.expert_to_slot.data(), ld.super_mask,
+                                verify_m, K, E, s2_redirect_thresh_, tail_skip_thresh_,
+                                h_topk_ids_, h_topk_w_, verify_s2_red, verify_tail_skip);
+                            verify_total_pairs = build_batch_miss_map(
+                                ld.expert_to_slot.data(), verify_m, K, E,
+                                h_topk_ids_, h_topk_w_,
+                                dispatch_verify_counts_, dispatch_verify_offsets_,
+                                dispatch_verify_tok_idx_, dispatch_verify_tok_w_,
+                                dispatch_verify_hits_, dispatch_verify_misses_);
+                            if (verify_total_pairs > 0 && !dispatch_verify_misses_.empty()) {
+                                for (int e : dispatch_verify_misses_) {
+                                    if (!ld.expert_in_ram[e]) {
+                                        advise_expert_willneed(
+                                            ld.mmap_w1_q[e], ld.w1_q_bytes,
+                                            ld.mmap_w1_s[e], ld.w1_s_bytes,
+                                            ld.mmap_w2_q[e], ld.w2_q_bytes,
+                                            ld.mmap_w2_s[e], ld.w2_s_bytes);
+                                    }
+                                }
+                                partition_verify_misses_readonly(
+                                    ld.num_vram_slots,
+                                    ld.slot_to_expert.data(),
+                                    ld.ram_miss_hits.data(),
+                                    int(dispatch_verify_hits_.size()),
+                                    dispatch_verify_misses_,
+                                    dispatch_verify_promote_misses_,
+                                    dispatch_verify_cpu_misses_);
+                                if (!dispatch_verify_cpu_misses_.empty()) {
+                                    run_cpu_verify_misses(
+                                        ld, dispatch_verify_cpu_misses_,
+                                        dispatch_verify_counts_, dispatch_verify_offsets_,
+                                        dispatch_verify_tok_idx_, dispatch_verify_tok_w_,
+                                        verify_m);
+                                }
                             } else {
-                                dispatch_gpu_ids_[gpu_k] = e;
-                                dispatch_gpu_w_[gpu_k] = w;
-                                ++gpu_k;
+                                dispatch_verify_promote_misses_.clear();
+                                dispatch_verify_cpu_misses_.clear();
                             }
-                        }
-                        // Overlap NVMe readahead for cold GPU-DMA overflow misses with CPU compute
-                        for (int i = 0; i < gpu_k; ++i) {
-                            const int e = dispatch_gpu_ids_[i];
-                            if (e >= 0 && e < E && !ld.expert_in_ram[e]) {
-                                advise_expert_willneed(
-                                    ld.mmap_w1_q[e], ld.w1_q_bytes,
-                                    ld.mmap_w1_s[e], ld.w1_s_bytes,
-                                    ld.mmap_w2_q[e], ld.w2_q_bytes,
-                                    ld.mmap_w2_s[e], ld.w2_s_bytes);
-                            }
-                        }
-                        if (cpu_k > 0) {
-                            run_cpu_m1_misses(ld, dispatch_cpu_ids_, dispatch_cpu_w_, cpu_k);
+                            verify_ready = true;
                         }
                     }
                 }
@@ -454,6 +857,11 @@ void NemoChonkMoePool::start_cpu_pool() {
                     dispatch_err_ = err;
                     dispatch_cpu_k_ = cpu_k;
                     dispatch_gpu_k_ = gpu_k;
+                    dispatch_dma_promoted_ = dma_promoted;
+                    dispatch_verify_ready_ = verify_ready;
+                    dispatch_verify_total_pairs_ = verify_total_pairs;
+                    dispatch_verify_s2_redirects_ = verify_s2_red;
+                    dispatch_verify_tail_skips_ = verify_tail_skip;
                     dispatch_pending_ = false;
                     dispatch_done_ = true;
                 }
@@ -464,7 +872,7 @@ void NemoChonkMoePool::start_cpu_pool() {
 }
 
 void NemoChonkMoePool::stop_cpu_pool() {
-    // Stop async dispatcher FIRST so it finishes any active run_cpu_m1_misses() while cpu_workers_ are alive.
+    // Stop async dispatcher FIRST so it finishes any active worker job while cpu_workers_ are alive.
     if (cpu_dispatch_thread_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(dispatch_mtx_);
@@ -478,8 +886,17 @@ void NemoChonkMoePool::stop_cpu_pool() {
         dispatch_stop_ = false;
         dispatch_pending_ = false;
         dispatch_done_ = false;
+        dispatch_mode_ = DispatchMode::NONE;
         dispatch_layer_idx_ = -1;
         dispatch_need_y_sync_ = false;
+        dispatch_allow_cpu_ = false;
+        dispatch_dma_promoted_ = false;
+        dispatch_need_verify_y_sync_ = false;
+        dispatch_verify_ready_ = false;
+        dispatch_verify_M_ = 0;
+        dispatch_verify_total_pairs_ = 0;
+        dispatch_verify_s2_redirects_ = 0;
+        dispatch_verify_tail_skips_ = 0;
         dispatch_err_ = cudaSuccess;
         dispatch_cpu_k_ = 0;
         dispatch_gpu_k_ = 0;
@@ -746,6 +1163,16 @@ void NemoChonkMoePool::release() {
     device_id_ = 0;
     cpu_miss_cap_ = DEFAULT_CPU_MISS_CAP;
     async_cpu_dispatch_ = true;
+    async_dma_promote_ = true;
+    async_verify_dispatch_ = true;
+    dispatch_verify_counts_.clear();
+    dispatch_verify_offsets_.clear();
+    dispatch_verify_tok_idx_.clear();
+    dispatch_verify_tok_w_.clear();
+    dispatch_verify_hits_.clear();
+    dispatch_verify_misses_.clear();
+    dispatch_verify_promote_misses_.clear();
+    dispatch_verify_cpu_misses_.clear();
     if (copy_stream_) {
         (void)cudaStreamSynchronize(copy_stream_);
     }
@@ -841,7 +1268,7 @@ void NemoChonkMoePool::release() {
         std::lock_guard<std::mutex> lk(reg_mtx_);
         for (const auto& [ptr, len] : registered_mmap_) {
             (void)len;
-            if (ptr) (void)cudaHostUnregister(ptr);
+            if (ptr) portable_host_unregister(ptr);
         }
         registered_mmap_.clear();
     }
@@ -889,13 +1316,9 @@ void NemoChonkMoePool::init(
     max_m_route_ = std::max(64, max_m_route);
     max_batch_pairs_ = std::max(2048, max_m_route_);
 
-    async_cpu_dispatch_ = true;
-    if (const char* ad_env = std::getenv("NEFON_NEMOCHONK_ASYNC_CPU_DISPATCH")) {
-        if (std::strcmp(ad_env, "0") == 0 || std::strcmp(ad_env, "off") == 0 ||
-            std::strcmp(ad_env, "false") == 0) {
-            async_cpu_dispatch_ = false;
-        }
-    }
+    async_cpu_dispatch_    = parse_bool_env("NEFON_NEMOCHONK_ASYNC_CPU_DISPATCH", true);
+    async_dma_promote_     = parse_bool_env("NEFON_NEMOCHONK_ASYNC_DMA_PROMOTE", true);
+    async_verify_dispatch_ = parse_bool_env("NEFON_NEMOCHONK_ASYNC_VERIFY_DISPATCH", true);
     cpu_miss_cap_ = DEFAULT_CPU_MISS_CAP;
     if (const char* cap_env = std::getenv("NEFON_NEMOCHONK_CPU_MISS_CAP")) {
         if (cap_env[0] != '\0') {
@@ -1008,7 +1431,7 @@ void NemoChonkMoePool::init(
 
 #if defined(__linux__) && defined(MADV_NOHUGEPAGE)
     // Strata/PolyStrata: disable Linux Transparent Huge Pages across all mmap'd expert shard ranges
-    // BEFORE page faults, MADV_WILLNEED, or hipHostRegister to prevent khugepaged compaction stalls.
+    // BEFORE page faults, MADV_WILLNEED, or cudaHostRegister/hipHostRegister to prevent khugepaged compaction stalls.
     if (!allow_thp_env()) {
         std::vector<std::pair<uintptr_t, uintptr_t>> raw_mmap_iv;
         raw_mmap_iv.reserve(size_t(num_layers) * size_t(E) * 4ULL);
@@ -1042,7 +1465,7 @@ void NemoChonkMoePool::init(
     }
 #endif
 
-    // 1. Determine Tier-1 host RAM budget and ROCm read-only shard intervals.
+    // 1. Determine Tier-1 host RAM budget and CUDA/HIP read-only shard intervals.
     if (ram_budget_bytes == 0) {
         const size_t avail = detect_available_ram_bytes();
         const size_t reserve = 8ULL << 30;
@@ -1057,18 +1480,18 @@ void NemoChonkMoePool::init(
 
     int first_unpinned_layer = 0;
     std::vector<std::pair<uintptr_t, uintptr_t>> pin_iv;
-#if defined(__HIP_PLATFORM_AMD__)
     const bool enable_prefetch = (ram_budget_bytes_ > 0 && std::getenv("NEFON_NEMOCHONK_NO_PREFETCH") == nullptr);
     int dev = 0;
-    hipDeviceProp_t prop{};
-    const bool is_discrete = (hipGetDevice(&dev) == hipSuccess &&
-                              hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+    cudaDeviceProp prop{};
+    const bool is_discrete = (cudaGetDevice(&dev) == cudaSuccess &&
+                              cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                               prop.integrated == 0);
     const char* pin_env = std::getenv("NEFON_NEMOCHONK_PIN_MMAP");
     const bool force_sync_pin = (pin_env != nullptr && std::strcmp(pin_env, "sync") == 0);
     const bool want_pin_mmap = enable_prefetch && is_discrete &&
         (std::getenv("NEFON_NEMOCHONK_NO_PIN_MMAP") == nullptr) &&
         (pin_env == nullptr || (std::strcmp(pin_env, "0") != 0 && std::strcmp(pin_env, "off") != 0));
+#if defined(__HIP_PLATFORM_AMD__)
     size_t gtt_cap = size_t(22ULL << 30);
     if (want_pin_mmap) {
         char gtt_path[128];
@@ -1082,6 +1505,9 @@ void NemoChonkMoePool::init(
         }
     }
     const size_t pin_budget = want_pin_mmap ? std::min(ram_budget_bytes_, gtt_cap) : 0;
+#else
+    const size_t pin_budget = want_pin_mmap ? ram_budget_bytes_ : 0;
+#endif
     if (pin_budget > 0) {
         size_t acc_bytes = 0;
         std::vector<std::pair<uintptr_t, uintptr_t>> raw_pin;
@@ -1113,7 +1539,6 @@ void NemoChonkMoePool::init(
             }
         }
     }
-#endif
 
     // 2. Partition Tier-0 VRAM (+ shared ping-pong staging ring for zero-stall M>1 waves).
     const int min_slots = std::min(E, std::max(K + 2, 12));
@@ -1413,7 +1838,6 @@ void NemoChonkMoePool::init(
         const size_t budget = ram_budget_bytes_;
         size_t pinned_total = 0;
         std::vector<std::pair<uintptr_t, uintptr_t>> async_pin_iv;
-#if defined(__HIP_PLATFORM_AMD__)
         auto check_warm_ratio = [](const std::vector<std::pair<uintptr_t, uintptr_t>>& ivs) -> double {
 #if defined(_WIN32)
             (void)ivs;
@@ -1477,12 +1901,11 @@ void NemoChonkMoePool::init(
                 for (const auto& [s, e] : pin_iv) {
                     const size_t len = size_t(e - s);
                     void* ptr = reinterpret_cast<void*>(s);
-                    if (hipHostRegister(ptr, len, hipHostRegisterReadOnly) == hipSuccess) {
+                    if (portable_host_register_readonly(ptr, len)) {
                         std::lock_guard<std::mutex> lk(reg_mtx_);
                         registered_mmap_.emplace_back(ptr, len);
                         pinned_total += len;
                     } else {
-                        (void)hipGetLastError();
                         first_unpinned_layer = 0;
                     }
                 }
@@ -1498,7 +1921,6 @@ void NemoChonkMoePool::init(
                 first_unpinned_layer = 0;
             }
         }
-#endif
         if (!async_pin_iv.empty() || (first_unpinned_layer < num_layers && pinned_total < budget)) {
             prefetch_thread_ = std::thread([this, budget, num_layers, E, first_unpinned_layer, pinned_total,
                                             async_pin_iv = std::move(async_pin_iv)]() {
@@ -1523,12 +1945,13 @@ void NemoChonkMoePool::init(
                     }
                     return true;
                 };
-#if defined(__HIP_PLATFORM_AMD__)
-                const bool allow_async_hip_reg = (std::getenv("NEFON_NEMOCHONK_ASYNC_HIP_REG") != nullptr);
+                const bool allow_async_pin_reg =
+                    parse_bool_env("NEFON_NEMOCHONK_ASYNC_PIN_REG", false) ||
+                    parse_bool_env("NEFON_NEMOCHONK_ASYNC_HIP_REG", false);
                 for (const auto& [s, e] : async_pin_iv) {
                     const size_t len = size_t(e - s);
                     if (!advise_chunked(reinterpret_cast<const uint8_t*>(s), len)) break;
-                    if (!allow_async_hip_reg) continue;
+                    if (!allow_async_pin_reg) continue;
                     int idle_ticks = 0;
                     while (idle_ticks < 15 && !stop_prefetch_.load(std::memory_order_relaxed)) {
                         if (inference_active_.load(std::memory_order_relaxed) > 0) idle_ticks = 0;
@@ -1538,9 +1961,9 @@ void NemoChonkMoePool::init(
                     if (stop_prefetch_.load(std::memory_order_relaxed)) break;
                     std::unique_lock<std::shared_mutex> ulock(reg_rw_mtx_);
                     if (stop_prefetch_.load(std::memory_order_relaxed)) break;
-                    if (copy_stream_ && hipStreamQuery(copy_stream_) != hipSuccess) continue;
+                    if (copy_stream_ && cudaStreamQuery(copy_stream_) != cudaSuccess) continue;
                     void* ptr = reinterpret_cast<void*>(s);
-                    if (hipHostRegister(ptr, len, hipHostRegisterReadOnly) == hipSuccess) {
+                    if (portable_host_register_readonly(ptr, len)) {
                         {
                             std::lock_guard<std::mutex> lk(reg_mtx_);
                             registered_mmap_.emplace_back(ptr, len);
@@ -1584,11 +2007,8 @@ void NemoChonkMoePool::init(
                                     ram_prefetched_bytes_.load(std::memory_order_relaxed));
                             }
                         }
-                    } else {
-                        (void)hipGetLastError();
                     }
                 }
-#endif
                 for (int l = first_unpinned_layer; l < num_layers &&
                      !stop_prefetch_.load(std::memory_order_relaxed) && prefetched < budget; ++l) {
                     const auto& ld = layers_[l];
@@ -1723,26 +2143,26 @@ void NemoChonkMoePool::promote_wave_async(
             c0 += chunk;
         }
     } else {
+        const bool strict_safe = (in_flight_since_clock != nullptr && compute_stream == nullptr);
+        const uint64_t inflight_clk = in_flight_since_clock ? *in_flight_since_clock : 0;
         for (int j = 0; j < count; ++j) {
             const int e = miss_ids[j];
             const bool transient = (miss_cnts != nullptr && miss_cnts[j] <= 1);
             const uint32_t prot_thr = transient ? 4u : 12u;
 
-            int victim = -1;
-            int best_tier = 2;
-            uint64_t best_age = UINT64_MAX;
-            for (int s = 0; s < ld.num_vram_slots; ++s) {
-                const int cur_e = ld.slot_to_expert[s];
-                if (cur_e >= 0 && active_mask && active_mask[cur_e]) continue;
-                const int tier = (cur_e < 0) ? -1 : ((ld.slot_freq[s] >= prot_thr) ? 1 : 0);
-                const uint64_t age = ld.slot_last_use[s];
-                if (tier < best_tier || (tier == best_tier && age < best_age)) {
-                    best_tier = tier;
-                    best_age = age;
-                    victim = s;
-                }
+            const int victim = select_lfu_lru_victim(
+                ld.num_vram_slots,
+                ld.slot_to_expert.data(),
+                ld.slot_last_use.data(),
+                ld.slot_freq.data(),
+                ld.super_mask,
+                active_mask,
+                prot_thr,
+                inflight_clk,
+                strict_safe);
+            if (victim < 0) {
+                throw std::runtime_error("NemoChonkMoePool: no strictly safe evictable slot for async DMA promotion");
             }
-            if (victim < 0) victim = 0;
 
             if (in_flight_since_clock && ld.slot_last_use[victim] >= *in_flight_since_clock) {
                 need_sync = true;
@@ -1778,7 +2198,6 @@ void NemoChonkMoePool::promote_wave_async(
     stats_.ram_bytes = std::max(ram_prefetched_bytes_.load(std::memory_order_relaxed),
                                 size_t(stats_.ram_experts) * max_packed_bytes_);
 
-#if defined(__HIP_PLATFORM_AMD__)
     if (n_cold > 1) {
         parallel_host_for(n_cold, std::min(n_cold, 12), [&](int idx) {
             const int e = cold_ids[idx];
@@ -1794,7 +2213,6 @@ void NemoChonkMoePool::promote_wave_async(
             (void)sink;
         });
     }
-#endif
 
     if (need_sync && in_flight_since_clock) {
         HF_CUDA_CHECK(cudaEventRecord(ev_compute_busy_, compute_stream));
@@ -1805,7 +2223,6 @@ void NemoChonkMoePool::promote_wave_async(
     }
 
     const bool use_host_packed = !ld.host_packed.empty();
-#if defined(__HIP_PLATFORM_AMD__)
     const bool layer_pinned = is_layer_pinned(ld.layer_idx) || ld.is_pinned;
     if (layer_pinned) {
         for (int j = 0; j < count; ++j) {
@@ -1824,7 +2241,6 @@ void NemoChonkMoePool::promote_wave_async(
         }
         return;
     }
-#endif
     int bounce_indices[WAVE_SLOTS];
     int n_bounce = 0;
     if (use_host_packed) {
@@ -1884,7 +2300,6 @@ bool NemoChonkMoePool::stage_wave_async(
     stats_.ram_bytes = std::max(ram_prefetched_bytes_.load(std::memory_order_relaxed),
                                 size_t(stats_.ram_experts) * max_packed_bytes_);
 
-#if defined(__HIP_PLATFORM_AMD__)
     const bool layer_pinned = is_layer_pinned(ld.layer_idx) || ld.is_pinned;
     if (n_cold > 1) {
         parallel_host_for(n_cold, std::min(n_cold, 12), [&](int idx) {
@@ -1920,7 +2335,6 @@ bool NemoChonkMoePool::stage_wave_async(
         }
         return false;
     }
-#endif
     if (!ld.host_packed.empty()) {
         bool all_hp = true;
         for (int j = 0; j < count; ++j) {
@@ -2013,12 +2427,16 @@ void NemoChonkMoePool::begin_route_m1_async(
     route_copy_recorded_ = true;
     route_copied_x_ = copy_x_for_cpu;
 
-    if (async_cpu_dispatch_ && copy_x_for_cpu && cpu_dispatch_thread_.joinable()) {
-        const bool need_y_sync = (y_cpu_h2d_recorded_ && last_y_cpu_stream_ != compute_stream);
+    if (async_cpu_dispatch_ && cpu_dispatch_thread_.joinable() && (copy_x_for_cpu || async_dma_promote_)) {
+        const bool need_y_sync = copy_x_for_cpu && (y_cpu_h2d_recorded_ && last_y_cpu_stream_ != compute_stream);
         {
             std::lock_guard<std::mutex> lk(dispatch_mtx_);
+            dispatch_mode_ = DispatchMode::M1;
             dispatch_layer_idx_ = layer_idx;
             dispatch_need_y_sync_ = need_y_sync;
+            dispatch_allow_cpu_ = copy_x_for_cpu;
+            dispatch_dma_promoted_ = false;
+            dispatch_verify_ready_ = false;
             dispatch_done_ = false;
             dispatch_pending_ = true;
         }
@@ -2070,16 +2488,19 @@ void NemoChonkMoePool::finish_m1_layer(
     // Join background CPU miss dispatcher BEFORE acquiring reg_rw_mtx_ to avoid
     // any 3-thread writer-preferring shared_mutex deadlock with prefetch_thread_.
     bool used_async = false;
+    bool dma_promoted = false;
     int cpu_ids[16], cpu_k = 0;
     float cpu_w[16];
     int gpu_ids[16], gpu_k = 0;
     float gpu_w[16];
+    int miss_slots[16];
     if (async_cpu_dispatched_) {
         const bool same_layer = (dispatch_layer_idx_ == layer_idx);
         join_async_cpu_dispatch();
         HF_CUDA_CHECK(dispatch_err_);
-        if (same_layer) {
+        if (same_layer && dispatch_mode_ == DispatchMode::M1) {
             used_async = true;
+            dma_promoted = dispatch_dma_promoted_;
             cpu_k = dispatch_cpu_k_;
             gpu_k = dispatch_gpu_k_;
             for (int i = 0; i < cpu_k; ++i) {
@@ -2089,6 +2510,9 @@ void NemoChonkMoePool::finish_m1_layer(
             for (int i = 0; i < gpu_k; ++i) {
                 gpu_ids[i] = dispatch_gpu_ids_[i];
                 gpu_w[i] = dispatch_gpu_w_[i];
+                if (dma_promoted) {
+                    miss_slots[i] = dispatch_gpu_slots_[i];
+                }
             }
         }
     }
@@ -2216,11 +2640,14 @@ void NemoChonkMoePool::finish_m1_layer(
         return;
     }
 
-    int miss_slots[16];
-    promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask.data(), 0,
-                       miss_slots, &in_flight_since_clock_, compute_stream, h_slot_upd_);
-    HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
-    HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
+    if (used_async && dma_promoted) {
+        HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
+    } else {
+        promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask.data(), 0,
+                           miss_slots, &in_flight_since_clock_, compute_stream, h_slot_upd_);
+        HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
+        HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
+    }
 
     HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(gpu_k) * sizeof(SlotUpdate),
                                   cudaMemcpyHostToDevice, compute_stream));
@@ -2255,6 +2682,7 @@ void NemoChonkMoePool::finish_m1_layer(
 }
 
 void NemoChonkMoePool::begin_route_async(
+    int layer_idx,
     const int32_t* d_topk_ids,
     const float* d_topk_weights,
     int M,
@@ -2263,6 +2691,9 @@ void NemoChonkMoePool::begin_route_async(
     bool is_spec_verify)
 {
     join_async_cpu_dispatch();
+    dispatch_verify_ready_ = false;
+    dispatch_dma_promoted_ = false;
+
     const int K = cfg_.moe_top_k;
     HF_CUDA_CHECK(cudaEventRecord(ev_route_done_, compute_stream));
     HF_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_route_done_, 0));
@@ -2287,6 +2718,27 @@ void NemoChonkMoePool::begin_route_async(
     route_copied_x_ = false;
     route_copied_x_verify_ = copy_x_verify;
     route_copied_x_verify_m_ = copy_x_verify ? M : 0;
+
+    if (is_spec_verify && copy_x_verify && async_verify_dispatch_ &&
+        cpu_dispatch_thread_.joinable() &&
+        layer_idx >= 0 && layer_idx < static_cast<int>(layers_.size())) {
+        const bool need_vy_sync = (verify_y_h2d_recorded_ && ev_verify_y_h2d_ != nullptr);
+        verify_y_h2d_recorded_ = false;
+        {
+            std::lock_guard<std::mutex> lk(dispatch_mtx_);
+            dispatch_mode_ = DispatchMode::VERIFY_M;
+            dispatch_layer_idx_ = layer_idx;
+            dispatch_verify_M_ = M;
+            dispatch_need_verify_y_sync_ = need_vy_sync;
+            dispatch_verify_ready_ = false;
+            dispatch_done_ = false;
+            dispatch_pending_ = true;
+        }
+        async_cpu_dispatched_ = true;
+        dispatch_cv_.notify_one();
+    } else {
+        async_cpu_dispatched_ = false;
+    }
 }
 
 void NemoChonkMoePool::finish_layer(
@@ -2311,15 +2763,25 @@ void NemoChonkMoePool::finish_layer(
 
     if (M <= 0) return;
 
+    const bool was_dispatched = async_cpu_dispatched_;
     join_async_cpu_dispatch();
+    if (was_dispatched) {
+        HF_CUDA_CHECK(dispatch_err_);
+    }
+    const bool used_async_verify =
+        was_dispatched && (dispatch_mode_ == DispatchMode::VERIFY_M) &&
+        dispatch_verify_ready_ && is_spec_verify &&
+        (dispatch_layer_idx_ == layer_idx) && (dispatch_verify_M_ == M);
     std::shared_lock<std::shared_mutex> reg_rlock(reg_rw_mtx_);
     ActiveScope active_guard(inference_active_);
 
-    if (route_copy_recorded_) {
-        HF_CUDA_CHECK(cudaEventSynchronize(ev_route_copy_));
-        route_copy_recorded_ = false;
-    } else {
-        HF_CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+    if (!used_async_verify) {
+        if (route_copy_recorded_) {
+            HF_CUDA_CHECK(cudaEventSynchronize(ev_route_copy_));
+            route_copy_recorded_ = false;
+        } else {
+            HF_CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+        }
     }
 
     if (M == 1) {
@@ -2513,125 +2975,41 @@ void NemoChonkMoePool::finish_layer(
         HF_CUDA_CHECK(cudaMemsetAsync(d_y_out_f32, 0, size_t(M) * size_t(L) * sizeof(float), compute_stream));
     }
 
-    if (s2_redirect_thresh_ > 0.0f || tail_skip_thresh_ > 0.0f) {
-        for (int m = 0; m < M; ++m) {
-            int hits_m = 0, miss_m = 0;
-            int best_hit_k = -1;
-            float best_hit_w = -1.0f;
-            float max_w = 0.0f;
-            int top1_k = -1, top2_k = -1;
-            float top1_w = -1.0f, top2_w = -1.0f;
-            float hit_sum = 0.0f, total_sum = 0.0f;
-            for (int k = 0; k < K; ++k) {
-                const int e = h_topk_ids_[m * K + k];
-                const float w = h_topk_w_[m * K + k];
-                if (e >= 0 && e < E) {
-                    total_sum += w;
-                    if (w > max_w) max_w = w;
-                    if (w > top1_w) {
-                        top2_w = top1_w; top2_k = top1_k;
-                        top1_w = w;      top1_k = k;
-                    } else if (w > top2_w) {
-                        top2_w = w;      top2_k = k;
-                    }
-                    if (ld.expert_to_slot[e] >= 0) {
-                        ++hits_m;
-                        hit_sum += w;
-                        if (best_hit_k < 0 || w > best_hit_w) {
-                            best_hit_w = w;
-                            best_hit_k = k;
-                        }
-                    } else {
-                        ++miss_m;
-                    }
-                }
-            }
-            if (hits_m >= 4 && miss_m > 0) {
-                if (s2_redirect_thresh_ > 0.0f && best_hit_k >= 0) {
-                    const float s2_cut = s2_redirect_thresh_ * max_w;
-                    for (int k = 0; k < K; ++k) {
-                        const int e = h_topk_ids_[m * K + k];
-                        const float w = h_topk_w_[m * K + k];
-                        if (e >= 0 && e < E && ld.expert_to_slot[e] < 0) {
-                            const bool is_top2 = (k == top1_k || k == top2_k);
-                            const bool is_super = (e < 512) && (((ld.super_mask[e >> 5] >> (e & 31)) & 1u) != 0u);
-                            if (!is_top2 && !is_super && w < s2_cut) {
-                                h_topk_w_[m * K + best_hit_k] += w;
-                                hit_sum += w;
-                                h_topk_ids_[m * K + k] = -1;
-                                ++stats_.s2_redirects;
-                            }
-                        }
-                    }
-                }
-                if (tail_skip_thresh_ > 0.0f) {
-                    float kept_sum = hit_sum;
-                    bool skipped_any = false;
-                    for (int k = 0; k < K; ++k) {
-                        const int e = h_topk_ids_[m * K + k];
-                        const float w = h_topk_w_[m * K + k];
-                        if (e >= 0 && e < E && ld.expert_to_slot[e] < 0) {
-                            const bool is_top2 = (k == top1_k || k == top2_k);
-                            const bool is_super = (e < 512) && (((ld.super_mask[e >> 5] >> (e & 31)) & 1u) != 0u);
-                            if (!is_top2 && !is_super && w < tail_skip_thresh_) {
-                                h_topk_ids_[m * K + k] = -1;
-                                skipped_any = true;
-                                ++stats_.tail_skips;
-                            } else {
-                                kept_sum += w;
-                            }
-                        }
-                    }
-                    if (skipped_any && kept_sum > 1e-6f) {
-                        const float renorm = total_sum / kept_sum;
-                        for (int k = 0; k < K; ++k) {
-                            if (h_topk_ids_[m * K + k] >= 0) h_topk_w_[m * K + k] *= renorm;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    std::vector<int> counts(size_t(E), 0);
-    std::vector<int> offsets(size_t(E), 0);
-    std::vector<int> cursors(size_t(E), 0);
-
-    for (int m = 0; m < M; ++m) {
-        for (int k = 0; k < K; ++k) {
-            const int e = h_topk_ids_[m * K + k];
-            if (e >= 0 && e < E) ++counts[e];
-        }
-    }
+    std::vector<int> sync_counts, sync_offsets, sync_hits, sync_misses;
+    std::vector<int32_t> sync_tok_idx;
+    std::vector<float> sync_tok_w;
     int total_pairs = 0;
-    for (int e = 0; e < E; ++e) {
-        offsets[e] = total_pairs;
-        cursors[e] = total_pairs;
-        total_pairs += counts[e];
-    }
-    if (total_pairs == 0) return;
 
-    std::vector<int32_t> all_tok_idx(static_cast<size_t>(total_pairs));
-    std::vector<float> all_tok_w(static_cast<size_t>(total_pairs));
-    for (int m = 0; m < M; ++m) {
-        for (int k = 0; k < K; ++k) {
-            const int e = h_topk_ids_[m * K + k];
-            if (e >= 0 && e < E) {
-                const int pos = cursors[e]++;
-                all_tok_idx[pos] = m;
-                all_tok_w[pos] = h_topk_w_[m * K + k];
-            }
-        }
+    if (used_async_verify) {
+        stats_.s2_redirects += dispatch_verify_s2_redirects_;
+        stats_.tail_skips   += dispatch_verify_tail_skips_;
+        total_pairs = dispatch_verify_total_pairs_;
+    } else {
+        uint64_t s2_red = 0, tail_sk = 0;
+        apply_s2_redirect_and_tail_skip_batch(
+            ld.expert_to_slot.data(), ld.super_mask,
+            M, K, E, s2_redirect_thresh_, tail_skip_thresh_,
+            h_topk_ids_, h_topk_w_, s2_red, tail_sk);
+        stats_.s2_redirects += s2_red;
+        stats_.tail_skips   += tail_sk;
+        total_pairs = build_batch_miss_map(
+            ld.expert_to_slot.data(), M, K, E,
+            h_topk_ids_, h_topk_w_,
+            sync_counts, sync_offsets, sync_tok_idx, sync_tok_w,
+            sync_hits, sync_misses);
+    }
+    if (total_pairs == 0) {
+        route_copied_x_verify_ = false;
+        route_copied_x_verify_m_ = 0;
+        return;
     }
 
-    std::vector<int> hits, misses;
-    hits.reserve(size_t(std::min(E, total_pairs)));
-    misses.reserve(size_t(std::min(E, total_pairs)));
-    for (int e = 0; e < E; ++e) {
-        if (counts[e] == 0) continue;
-        if (ld.expert_to_slot[e] >= 0) hits.push_back(e);
-        else misses.push_back(e);
-    }
+    const std::vector<int>& counts      = used_async_verify ? dispatch_verify_counts_  : sync_counts;
+    const std::vector<int>& offsets     = used_async_verify ? dispatch_verify_offsets_ : sync_offsets;
+    const std::vector<int32_t>& all_tok_idx = used_async_verify ? dispatch_verify_tok_idx_ : sync_tok_idx;
+    const std::vector<float>&   all_tok_w   = used_async_verify ? dispatch_verify_tok_w_   : sync_tok_w;
+    const std::vector<int>& hits        = used_async_verify ? dispatch_verify_hits_    : sync_hits;
+    const std::vector<int>& misses      = used_async_verify ? dispatch_verify_misses_  : sync_misses;
 
     // Quantize input activations [M, L] once for W4A8 small-count experts.
     // If AVX-512 CPU verify-miss is active and d_x_f32 wasn't already copied in begin_route_async,
@@ -2642,7 +3020,7 @@ void NemoChonkMoePool::finish_layer(
         h_x_verify_ != nullptr && h_y_verify_ != nullptr && d_y_verify_ != nullptr;
 
     bool need_verify_x_sync = false;
-    if (cpu_verify_active) {
+    if (!used_async_verify && cpu_verify_active) {
         const bool x_already_copied = route_copied_x_verify_ && (route_copied_x_verify_m_ == M);
         if (!x_already_copied) {
             HF_CUDA_CHECK(cudaEventRecord(ev_route_done_, compute_stream));
@@ -2745,14 +3123,16 @@ void NemoChonkMoePool::finish_layer(
         }
     };
 
-    // Issue parallel NVMe readahead for cold misses while VRAM hits run
-    for (int e : misses) {
-        if (!ld.expert_in_ram[e]) {
-            advise_expert_willneed(
-                ld.mmap_w1_q[e], ld.w1_q_bytes,
-                ld.mmap_w1_s[e], ld.w1_s_bytes,
-                ld.mmap_w2_q[e], ld.w2_q_bytes,
-                ld.mmap_w2_s[e], ld.w2_s_bytes);
+    // Issue parallel NVMe readahead for cold misses while VRAM hits run (already done on async verify)
+    if (!used_async_verify) {
+        for (int e : misses) {
+            if (!ld.expert_in_ram[e]) {
+                advise_expert_willneed(
+                    ld.mmap_w1_q[e], ld.w1_q_bytes,
+                    ld.mmap_w1_s[e], ld.w1_s_bytes,
+                    ld.mmap_w2_q[e], ld.w2_q_bytes,
+                    ld.mmap_w2_s[e], ld.w2_s_bytes);
+            }
         }
     }
 
@@ -2776,40 +3156,32 @@ void NemoChonkMoePool::finish_layer(
     // 2. M=2..8 Speculative Verify AVX-512 CPU-Miss & Anti-Thrash Path
     //    Overlaps: GPU Tier-0 hits || <=4 async hot/empty-slot DMA promotions || 16-core AVX-512 CPU misses!
     if (cpu_verify_active) {
-        if (need_verify_x_sync) {
-            HF_CUDA_CHECK(cudaEventSynchronize(ev_verify_x_copy_));
-        }
-
-        int empty_slots = 0;
-        for (int s = 0; s < ld.num_vram_slots; ++s) {
-            if (ld.slot_to_expert[s] < 0) ++empty_slots;
-        }
-
         constexpr int MAX_VERIFY_PROMOTE = 4;
-        const int max_safe_prom = std::max(0, std::min(MAX_VERIFY_PROMOTE, ld.num_vram_slots - int(hits.size())));
-        const int empty_prom_cap = std::min(empty_slots, max_safe_prom);
-        const int hot_prom_cap = (empty_slots == 0) ? max_safe_prom : empty_prom_cap;
+        std::vector<int> sync_cpu_misses, sync_promote_misses;
+        if (!used_async_verify) {
+            if (need_verify_x_sync) {
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_verify_x_copy_));
+            }
+            partition_verify_misses_readonly(
+                ld.num_vram_slots, ld.slot_to_expert.data(), ld.ram_miss_hits.data(),
+                int(hits.size()), misses, sync_promote_misses, sync_cpu_misses);
+        }
+        const std::vector<int>& promote_misses =
+            used_async_verify ? dispatch_verify_promote_misses_ : sync_promote_misses;
+        const std::vector<int>& cpu_misses =
+            used_async_verify ? dispatch_verify_cpu_misses_ : sync_cpu_misses;
 
-        std::vector<int> cpu_misses, promote_misses;
-        cpu_misses.reserve(misses.size());
-        promote_misses.reserve(size_t(hot_prom_cap));
-
-        for (int e : misses) {
-            const uint16_t mh = ++ld.ram_miss_hits[e];
-            const bool can_prom_empty = (int(promote_misses.size()) < empty_prom_cap);
-            const bool can_prom_hot = (empty_slots == 0 && mh >= 4 && int(promote_misses.size()) < hot_prom_cap);
-            if (can_prom_empty || can_prom_hot) {
-                ld.ram_miss_hits[e] = 0;
-                promote_misses.push_back(e);
+        for (int e : promote_misses) {
+            ld.ram_miss_hits[e] = 0;
+        }
+        for (int e : cpu_misses) {
+            ++ld.ram_miss_hits[e];
+            if (ld.expert_in_ram[e]) {
+                stats_.hits_ram += uint64_t(counts[e]);
             } else {
-                cpu_misses.push_back(e);
-                if (ld.expert_in_ram[e]) {
-                    stats_.hits_ram += uint64_t(counts[e]);
-                } else {
-                    stats_.hits_nvme += uint64_t(counts[e]);
-                    ld.expert_in_ram[e] = 1;
-                    ++stats_.ram_experts;
-                }
+                stats_.hits_nvme += uint64_t(counts[e]);
+                ld.expert_in_ram[e] = 1;
+                ++stats_.ram_experts;
             }
         }
         if (!cpu_misses.empty()) {
@@ -2837,7 +3209,9 @@ void NemoChonkMoePool::finish_layer(
         }
 
         if (!cpu_misses.empty()) {
-            run_cpu_verify_misses(ld, cpu_misses, counts, offsets, all_tok_idx, all_tok_w, M);
+            if (!used_async_verify) {
+                run_cpu_verify_misses(ld, cpu_misses, counts, offsets, all_tok_idx, all_tok_w, M);
+            }
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_y_verify_, h_y_verify_, size_t(M) * size_t(L) * sizeof(float),
                 cudaMemcpyHostToDevice, compute_stream));
@@ -2960,11 +3334,7 @@ void NemoChonkMoePool::finish_layer(
         promoted_any = true;
         HF_CUDA_CHECK(cudaEventRecord(ev_bounce_done_[half], copy_stream_));
         HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_bounce_done_[half], 0));
-#if defined(__HIP_PLATFORM_AMD__)
         bounce_busy[half] = !(is_layer_pinned(ld.layer_idx) || ld.is_pinned);
-#else
-        bounce_busy[half] = ld.host_packed.empty();
-#endif
 
         ExpPtrs prom_ptrs[WAVE_SLOTS];
         for (size_t j = 0; j < wave; ++j) {
@@ -2998,7 +3368,7 @@ void NemoChonkMoePool::forward_layer(
     cudaStream_t compute_stream,
     bool is_spec_verify)
 {
-    begin_route_async(d_topk_ids, d_topk_weights, M, compute_stream, d_x_f32, is_spec_verify);
+    begin_route_async(layer_idx, d_topk_ids, d_topk_weights, M, compute_stream, d_x_f32, is_spec_verify);
     finish_layer(layer_idx, d_x_f32, d_y_out_f32, M, add_to_y,
                  d_scratch_bf16, d_scratch_f32, cublas, compute_stream, is_spec_verify);
 }
