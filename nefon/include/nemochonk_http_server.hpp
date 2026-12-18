@@ -51,6 +51,41 @@ struct NemoChonkGenResult {
     bool think_forced = false;
 };
 
+struct NemoChonkMetricsSnapshot {
+    uint64_t requests_total = 0;
+    uint64_t requests_completed_total = 0;
+    uint64_t errors_total = 0;
+    uint64_t requests_cancelled_total = 0;
+    uint64_t requests_zero_output_total = 0;
+    uint64_t prompt_tokens_total = 0;
+    uint64_t prefix_hit_tokens_total = 0;
+    uint64_t prefix_full_hits_total = 0;
+    uint64_t prefix_cold_total = 0;
+    uint64_t prefix_mismatch_early_total = 0;
+    uint64_t prefix_mismatch_late_total = 0;
+    uint64_t output_tokens_total = 0;
+    uint64_t reasoning_tokens_total = 0;
+    double prefill_seconds_total = 0.0;
+    double decode_seconds_total = 0.0;
+    uint64_t decode_tokens_total = 0;
+    uint64_t spec_steps_total = 0;
+    uint64_t spec_accepted_tokens_total = 0;
+    uint64_t m1_steps_total = 0;
+    uint64_t think_budget_forced_total = 0;
+    bool busy = false;
+    int seq_len = 0;
+    int effective_max_context_tokens = 0;
+    size_t device_memory_used_bytes = 0;
+    size_t device_memory_total_bytes = 0;
+    NemoChonkKvMode kv_mode = NemoChonkKvMode::Auto;
+    bool statetier_int8 = false;
+    NemoChonkMoeStats moe{};
+    NemoChonkPrefixCacheStats prefix_cache{};
+};
+
+/// Format NemoChonk Prometheus text exposition (`/metrics`).
+std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& snap);
+
 // Standalone OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/1.1 + SSE server
 // backed by NemoChonkEngine (Mistral-5 hybrid GDP + DSA + Shortcut-MoE + MTP).
 class NemoChonkHttpServer {

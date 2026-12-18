@@ -1,5 +1,6 @@
 #include "nemochonk_chat.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_http_server.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
 #include "nemochonk_quant.cuh"
@@ -1712,6 +1713,64 @@ void test_tekken_and_chat(const std::string& model_dir) {
     }
 }
 
+// ============================================================================
+// 6. NemoChonk Prometheus /metrics Formatter (CPU-only)
+// ============================================================================
+void test_nemochonk_prometheus_metrics() {
+    using namespace hf::nemochonk;
+
+    NemoChonkMetricsSnapshot snap;
+    snap.requests_total = 12;
+    snap.requests_completed_total = 11;
+    snap.output_tokens_total = 400;
+    snap.reasoning_tokens_total = 100;
+    snap.effective_max_context_tokens = 32768;
+    snap.seq_len = 2048;
+    snap.device_memory_used_bytes = 22ULL << 30;
+    snap.device_memory_total_bytes = 24ULL << 30;
+    snap.kv_mode = NemoChonkKvMode::K4V2;
+    snap.statetier_int8 = true;
+    snap.moe.hits_vram = 900;
+    snap.moe.hits_ram = 80;
+    snap.moe.hits_nvme = 20;
+    snap.moe.s2_redirects = 17;
+    snap.moe.tail_skips = 42;
+    snap.moe.dma_bytes = 123456789ULL;
+    snap.moe.m1_graphs = 300;
+    snap.moe.shortcut_overlaps = 150;
+    snap.moe.vram_slots = 1024;
+    snap.moe.total_experts = 6144;
+    snap.moe.ram_experts = 5120;
+    snap.moe.vram_bytes = 16ULL << 30;
+    snap.moe.ram_bytes = 20ULL << 30;
+    snap.moe.nvme_bytes = 50ULL << 30;
+    snap.prefix_cache.hits = 5;
+    snap.prefix_cache.misses = 2;
+    snap.prefix_cache.cached_tokens = 4096;
+    snap.prefix_cache.saved_tokens = 8192;
+    snap.prefix_cache.evictions = 1;
+    snap.prefix_cache.disk_hits = 3;
+
+    const std::string text = format_nemochonk_prometheus_metrics(snap);
+    check(text.find("nefon_moe_vram_hit_rate 0.9") != std::string::npos &&
+              text.find("nefon_moe_vram_hits_total 900") != std::string::npos &&
+              text.find("nefon_moe_ram_hits_total 80") != std::string::npos &&
+              text.find("nefon_moe_nvme_hits_total 20") != std::string::npos &&
+              text.find("nefon_moe_s2_redirects_total 17") != std::string::npos &&
+              text.find("nefon_moe_tail_skips_total 42") != std::string::npos &&
+              text.find("nefon_moe_vram_slots 1024") != std::string::npos &&
+              text.find("nefon_moe_total_experts 6144") != std::string::npos &&
+              text.find("nefon_moe_dma_bytes_total 123456789") != std::string::npos &&
+              text.find("nefon_moe_m1_graphs_total 300") != std::string::npos &&
+              text.find("nefon_moe_shortcut_overlaps_total 150") != std::string::npos &&
+              text.find("nefon_kv_mode_k4v2 1") != std::string::npos &&
+              text.find("nefon_statetier_int8 1") != std::string::npos &&
+              text.find("nefon_prefix_cache_hits_total 5") != std::string::npos &&
+              text.find("nefon_prefix_cache_saved_tokens_total 8192") != std::string::npos &&
+              text.find("nefon_content_tokens_total 300") != std::string::npos,
+          "Prometheus /metrics formatter exports all MoE, KV, and prefix-cache metrics cleanly");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1722,6 +1781,7 @@ int main(int argc, char** argv) {
     test_cpu_ref_primitives();
     test_dsa_k4v2_cpu();
     test_tekken_and_chat(model_dir);
+    test_nemochonk_prometheus_metrics();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

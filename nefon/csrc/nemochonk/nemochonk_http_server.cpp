@@ -319,11 +319,16 @@ struct ExtractedMoeStats {
     uint64_t ram_misses = 0;
     uint64_t nvme_misses = 0;
     uint64_t dma_bytes = 0;
+    uint64_t s2_redirects = 0;
+    uint64_t tail_skips = 0;
+    uint64_t m1_graphs = 0;
+    uint64_t shortcut_overlaps = 0;
     size_t vram_bytes = 0;
     size_t ram_bytes = 0;
     size_t nvme_bytes = 0;
     int total_experts = 0;
     int vram_slots = 0;
+    int ram_experts = 0;
 };
 
 template <typename Eng>
@@ -338,11 +343,16 @@ ExtractedMoeStats get_moe_stats(const Eng& eng) {
     if constexpr (requires { ms.hits_nvme; }) s.nvme_misses = ms.hits_nvme;
     else if constexpr (requires { ms.nvme_misses; }) s.nvme_misses = ms.nvme_misses;
     if constexpr (requires { ms.dma_bytes; }) s.dma_bytes = ms.dma_bytes;
+    if constexpr (requires { ms.s2_redirects; }) s.s2_redirects = ms.s2_redirects;
+    if constexpr (requires { ms.tail_skips; }) s.tail_skips = ms.tail_skips;
+    if constexpr (requires { ms.m1_graphs; }) s.m1_graphs = ms.m1_graphs;
+    if constexpr (requires { ms.shortcut_overlaps; }) s.shortcut_overlaps = ms.shortcut_overlaps;
     if constexpr (requires { ms.vram_bytes; }) s.vram_bytes = ms.vram_bytes;
     if constexpr (requires { ms.ram_bytes; }) s.ram_bytes = ms.ram_bytes;
     if constexpr (requires { ms.nvme_bytes; }) s.nvme_bytes = ms.nvme_bytes;
     if constexpr (requires { ms.total_experts; }) s.total_experts = ms.total_experts;
     if constexpr (requires { ms.vram_slots; }) s.vram_slots = ms.vram_slots;
+    if constexpr (requires { ms.ram_experts; }) s.ram_experts = ms.ram_experts;
     return s;
 }
 
@@ -351,7 +361,12 @@ struct ExtractedPrefixStats {
     int live_slots = 0;
     int max_slots = 0;
     uint64_t hits = 0;
+    uint64_t misses = 0;
     uint64_t saves = 0;
+    size_t cached_tokens = 0;
+    size_t saved_tokens = 0;
+    size_t evictions = 0;
+    size_t disk_hits = 0;
     size_t ram_bytes = 0;
 };
 
@@ -363,7 +378,12 @@ ExtractedPrefixStats get_prefix_stats(const Eng& eng) {
     if constexpr (requires { ps.live_slots; }) s.live_slots = ps.live_slots;
     if constexpr (requires { ps.max_slots; }) s.max_slots = ps.max_slots;
     if constexpr (requires { ps.hits; }) s.hits = ps.hits;
+    if constexpr (requires { ps.misses; }) s.misses = ps.misses;
     if constexpr (requires { ps.saves; }) s.saves = ps.saves;
+    if constexpr (requires { ps.cached_tokens; }) s.cached_tokens = ps.cached_tokens;
+    if constexpr (requires { ps.saved_tokens; }) s.saved_tokens = ps.saved_tokens;
+    if constexpr (requires { ps.evictions; }) s.evictions = ps.evictions;
+    if constexpr (requires { ps.disk_hits; }) s.disk_hits = ps.disk_hits;
     if constexpr (requires { ps.ram_bytes; }) s.ram_bytes = ps.ram_bytes;
     return s;
 }
@@ -774,6 +794,82 @@ static void parse_mistral5_non_stream(
 }
 
 } // namespace
+
+std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& snap) {
+    const uint64_t tot_lookups = snap.moe.hits_vram + snap.moe.hits_ram + snap.moe.hits_nvme;
+    const double hit_rate = (tot_lookups > 0) ? (double(snap.moe.hits_vram) / double(tot_lookups)) : 0.0;
+    const uint64_t out_toks = snap.output_tokens_total;
+    const uint64_t reas_toks = snap.reasoning_tokens_total;
+
+    std::string o;
+    o.reserve(4096);
+    char buf[512];
+    auto metric = [&](const char* type, const char* name, const char* help, double v) {
+        const int n = std::snprintf(
+            buf, sizeof buf,
+            "# HELP nefon_%s %s\n# TYPE nefon_%s %s\nnefon_%s %.17g\n",
+            name, help, name, type, name, v);
+        if (n > 0) {
+            o.append(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+        }
+    };
+
+    metric("counter", "requests_total", "Requests accepted for generation.", double(snap.requests_total));
+    metric("counter", "requests_completed_total", "Requests that ran to completion.", double(snap.requests_completed_total));
+    metric("counter", "errors_total", "Rejected or failed requests.", double(snap.errors_total));
+    metric("counter", "requests_cancelled_total", "Requests cancelled by a client disconnect mid-run.", double(snap.requests_cancelled_total));
+    metric("counter", "requests_zero_output_total", "Completed requests with no output token.", double(snap.requests_zero_output_total));
+    metric("counter", "prompt_tokens_total", "Prompt tokens received.", double(snap.prompt_tokens_total));
+    metric("counter", "prefix_hit_tokens_total", "Prompt tokens restored from cache instead of prefilled.", double(snap.prefix_hit_tokens_total));
+    metric("counter", "prefix_full_hits_total", "Requests classified as full prefix hits.", double(snap.prefix_full_hits_total));
+    metric("counter", "prefix_cold_total", "Requests classified as cold prefix misses.", double(snap.prefix_cold_total));
+    metric("counter", "prefix_mismatch_early_total", "Requests classified as early prefix mismatch.", double(snap.prefix_mismatch_early_total));
+    metric("counter", "prefix_mismatch_late_total", "Requests classified as late prefix mismatch.", double(snap.prefix_mismatch_late_total));
+    metric("counter", "output_tokens_total", "Tokens generated.", double(out_toks));
+    metric("counter", "reasoning_tokens_total", "Generated tokens inside [THINK] blocks.", double(reas_toks));
+    metric("counter", "content_tokens_total", "Generated tokens outside [THINK] blocks.", double(out_toks >= reas_toks ? out_toks - reas_toks : 0));
+    metric("counter", "prefill_seconds_total", "Time from request start to the first token.", snap.prefill_seconds_total);
+    metric("counter", "decode_seconds_total", "Decode time after the first token.", snap.decode_seconds_total);
+    metric("counter", "decode_tokens_total", "Tokens produced in decode_seconds_total.", double(snap.decode_tokens_total));
+    metric("counter", "spec_steps_total", "Speculative decode steps.", double(snap.spec_steps_total));
+    metric("counter", "spec_accepted_tokens_total", "Draft tokens accepted over all speculative steps.", double(snap.spec_accepted_tokens_total));
+    metric("counter", "m1_steps_total", "Plain single-token decode steps.", double(snap.m1_steps_total));
+    metric("counter", "think_budget_forced_total", "Requests whose reasoning was cut by the thinking budget.", double(snap.think_budget_forced_total));
+
+    metric("gauge", "busy", "1 while a request is generating.", snap.busy ? 1.0 : 0.0);
+    metric("gauge", "seq_len", "Live sequence length in engine.", double(snap.seq_len));
+    metric("gauge", "effective_max_context_tokens", "Context limit in effect.", double(snap.effective_max_context_tokens));
+    metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(snap.device_memory_used_bytes));
+    metric("gauge", "device_memory_total_bytes", "Device memory total.", double(snap.device_memory_total_bytes));
+
+    // MoE 3-tier pool telemetry (VRAM / Host RAM / NVMe mmap + S2-MoE & tail-skip)
+    metric("gauge", "moe_vram_hit_rate", "Tier-0 VRAM MoE expert cache hit rate.", hit_rate);
+    metric("counter", "moe_vram_hits_total", "Tier-0 VRAM MoE expert cache hits.", double(snap.moe.hits_vram));
+    metric("counter", "moe_ram_hits_total", "Tier-1 host RAM MoE expert cache hits.", double(snap.moe.hits_ram));
+    metric("counter", "moe_nvme_hits_total", "Tier-2 NVMe mmap MoE expert cache hits.", double(snap.moe.hits_nvme));
+    metric("counter", "moe_s2_redirects_total", "S2-MoE verify-time tail expert redirects to VRAM.", double(snap.moe.s2_redirects));
+    metric("counter", "moe_tail_skips_total", "Low-weight MoE tail expert skips.", double(snap.moe.tail_skips));
+    metric("counter", "moe_dma_bytes_total", "Host-to-device MoE expert DMA bytes transferred.", double(snap.moe.dma_bytes));
+    metric("counter", "moe_m1_graphs_total", "M=1 HIP/CUDA graph decode step launches.", double(snap.moe.m1_graphs));
+    metric("counter", "moe_shortcut_overlaps_total", "Shortcut-MoE overlap launches.", double(snap.moe.shortcut_overlaps));
+    metric("gauge", "moe_vram_slots", "Total Tier-0 VRAM MoE expert slots across all layers.", double(snap.moe.vram_slots));
+    metric("gauge", "moe_total_experts", "Total MoE experts managed across all layers.", double(snap.moe.total_experts));
+    metric("gauge", "moe_ram_experts", "MoE experts resident in Tier-1 host RAM pool.", double(snap.moe.ram_experts));
+    metric("gauge", "moe_vram_bytes", "Tier-0 VRAM MoE expert cache capacity in bytes.", double(snap.moe.vram_bytes));
+    metric("gauge", "moe_ram_bytes", "Tier-1 host RAM MoE expert cache size in bytes.", double(snap.moe.ram_bytes));
+    metric("gauge", "moe_nvme_bytes", "Total MoE expert weight footprint in NVMe mmap in bytes.", double(snap.moe.nvme_bytes));
+
+    // KV & recurrent state quantization + host prefix cache telemetry
+    metric("gauge", "kv_mode_k4v2", "1 when NemoChonk DSA KV cache uses K4V2 quantization (0 for FP8).", snap.kv_mode == NemoChonkKvMode::K4V2 ? 1.0 : 0.0);
+    metric("gauge", "statetier_int8", "1 when GDP StateTier INT8 compression is enabled.", snap.statetier_int8 ? 1.0 : 0.0);
+    metric("counter", "prefix_cache_hits_total", "NemoChonk host prefix cache block hits.", double(snap.prefix_cache.hits));
+    metric("counter", "prefix_cache_misses_total", "NemoChonk host prefix cache block misses.", double(snap.prefix_cache.misses));
+    metric("gauge", "prefix_cache_cached_tokens", "Tokens currently cached in NemoChonk prefix KV ring.", double(snap.prefix_cache.cached_tokens));
+    metric("counter", "prefix_cache_saved_tokens_total", "Cumulative prompt tokens saved by NemoChonk prefix cache.", double(snap.prefix_cache.saved_tokens));
+    metric("counter", "prefix_cache_evictions_total", "NemoChonk prefix cache evictions.", double(snap.prefix_cache.evictions));
+    metric("counter", "prefix_cache_disk_hits_total", "NemoChonk prefix disk spill hits.", double(snap.prefix_cache.disk_hits));
+    return o;
+}
 
 NemoChonkHttpServer::NemoChonkHttpServer(
     NemoChonkEngine& engine,
@@ -1286,47 +1382,39 @@ void NemoChonkHttpServer::run() {
         (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
-        const auto ms = get_moe_stats(engine_);
-        const uint64_t tot_lookups = ms.vram_hits + ms.ram_misses + ms.nvme_misses;
-        const double hit_rate = (tot_lookups > 0) ? (double(ms.vram_hits) / double(tot_lookups)) : 0.0;
 
-        std::string o;
-        char buf[512];
-        auto metric = [&](const char* type, const char* name, const char* help, double v) {
-            std::snprintf(buf, sizeof buf, "# HELP nefon_%s %s\n# TYPE nefon_%s %s\nnefon_%s %.17g\n",
-                          name, help, name, type, name, v);
-            o += buf;
-        };
-        const uint64_t out_toks = total_output_tokens_.load();
-        const uint64_t reas_toks = total_reasoning_tokens_.load();
-        metric("counter", "requests_total", "Requests accepted for generation.", double(req_count_.load()));
-        metric("counter", "requests_completed_total", "Requests that ran to completion.", double(completed_.load()));
-        metric("counter", "errors_total", "Rejected or failed requests.", double(err_count_.load()));
-        metric("counter", "requests_cancelled_total", "Requests cancelled by a client disconnect mid-run.", double(cancelled_.load()));
-        metric("counter", "requests_zero_output_total", "Completed requests with no output token.", double(zero_output_.load()));
-        metric("counter", "prompt_tokens_total", "Prompt tokens received.", double(total_prompt_tokens_.load()));
-        metric("counter", "prefix_hit_tokens_total", "Prompt tokens restored from cache instead of prefilled.", double(total_prefix_hit_tokens_.load()));
-        metric("counter", "prefix_full_hits_total", "Requests classified as full prefix hits.", double(prefix_telemetry_.prefix_full_hits.load()));
-        metric("counter", "prefix_cold_total", "Requests classified as cold prefix misses.", double(prefix_telemetry_.prefix_cold.load()));
-        metric("counter", "prefix_mismatch_early_total", "Requests classified as early prefix mismatch.", double(prefix_telemetry_.prefix_mismatch_early.load()));
-        metric("counter", "prefix_mismatch_late_total", "Requests classified as late prefix mismatch.", double(prefix_telemetry_.prefix_mismatch_late.load()));
-        metric("counter", "output_tokens_total", "Tokens generated.", double(out_toks));
-        metric("counter", "reasoning_tokens_total", "Generated tokens inside [THINK] blocks.", double(reas_toks));
-        metric("counter", "content_tokens_total", "Generated tokens outside [THINK] blocks.", double(out_toks >= reas_toks ? out_toks - reas_toks : 0));
-        metric("counter", "prefill_seconds_total", "Time from request start to the first token.", total_prefill_us_.load() / 1e6);
-        metric("counter", "decode_seconds_total", "Decode time after the first token.", total_decode_us_.load() / 1e6);
-        metric("counter", "decode_tokens_total", "Tokens produced in decode_seconds_total.", double(total_decode_tokens_.load()));
-        metric("counter", "spec_steps_total", "Speculative decode steps.", double(total_spec_steps_.load()));
-        metric("counter", "spec_accepted_tokens_total", "Draft tokens accepted over all speculative steps.", double(total_spec_accepted_.load()));
-        metric("counter", "m1_steps_total", "Plain single-token decode steps.", double(total_m1_steps_.load()));
-        metric("counter", "think_budget_forced_total", "Requests whose reasoning was cut by the thinking budget.", double(total_think_forced_.load()));
-        metric("gauge", "busy", "1 while a request is generating.", busy_.load() ? 1 : 0);
-        metric("gauge", "seq_len", "Live sequence length in engine.", double(engine_.current_seq_len()));
-        metric("gauge", "effective_max_context_tokens", "Context limit in effect.", double(effective_max_ctx()));
-        metric("gauge", "moe_vram_hit_rate", "Tier-0 VRAM MoE expert cache hit rate.", hit_rate);
-        metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(tot_b - free_b));
-        metric("gauge", "device_memory_total_bytes", "Device memory total.", double(tot_b));
-        res.set_content(o, "text/plain; version=0.0.4");
+        NemoChonkMetricsSnapshot snap;
+        snap.requests_total = req_count_.load();
+        snap.requests_completed_total = completed_.load();
+        snap.errors_total = err_count_.load();
+        snap.requests_cancelled_total = cancelled_.load();
+        snap.requests_zero_output_total = zero_output_.load();
+        snap.prompt_tokens_total = total_prompt_tokens_.load();
+        snap.prefix_hit_tokens_total = total_prefix_hit_tokens_.load();
+        snap.prefix_full_hits_total = prefix_telemetry_.prefix_full_hits.load();
+        snap.prefix_cold_total = prefix_telemetry_.prefix_cold.load();
+        snap.prefix_mismatch_early_total = prefix_telemetry_.prefix_mismatch_early.load();
+        snap.prefix_mismatch_late_total = prefix_telemetry_.prefix_mismatch_late.load();
+        snap.output_tokens_total = total_output_tokens_.load();
+        snap.reasoning_tokens_total = total_reasoning_tokens_.load();
+        snap.prefill_seconds_total = total_prefill_us_.load() / 1e6;
+        snap.decode_seconds_total = total_decode_us_.load() / 1e6;
+        snap.decode_tokens_total = total_decode_tokens_.load();
+        snap.spec_steps_total = total_spec_steps_.load();
+        snap.spec_accepted_tokens_total = total_spec_accepted_.load();
+        snap.m1_steps_total = total_m1_steps_.load();
+        snap.think_budget_forced_total = total_think_forced_.load();
+        snap.busy = busy_.load();
+        snap.seq_len = engine_.current_seq_len();
+        snap.effective_max_context_tokens = effective_max_ctx();
+        snap.device_memory_used_bytes = (tot_b >= free_b) ? (tot_b - free_b) : 0;
+        snap.device_memory_total_bytes = tot_b;
+        snap.kv_mode = engine_.kv_mode();
+        snap.statetier_int8 = engine_.statetier_int8();
+        snap.moe = engine_.moe_stats();
+        snap.prefix_cache = engine_.prefix_cache_stats();
+
+        res.set_content(format_nemochonk_prometheus_metrics(snap), "text/plain; version=0.0.4");
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
@@ -1348,6 +1436,9 @@ void NemoChonkHttpServer::run() {
         const char* drafter_str = engine_.has_mtp()
             ? (cfg_.ngram_draft ? "mtp+ngram" : "mtp")
             : (cfg_.ngram_draft ? "ngram" : "none");
+        const char* kv_mode_str = (engine_.kv_mode() == NemoChonkKvMode::K4V2)
+            ? "k4v2"
+            : ((engine_.kv_mode() == NemoChonkKvMode::FP8) ? "fp8" : "auto");
 
         nlohmann::json j = {
             {"engine", "nemochonk"},
@@ -1358,6 +1449,8 @@ void NemoChonkHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"model_id", cfg_.model_id},
+            {"kv_cache", kv_mode_str},
+            {"statetier_int8", engine_.statetier_int8()},
             {"drafter", drafter_str},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
@@ -1372,10 +1465,15 @@ void NemoChonkHttpServer::run() {
                 {"ram_mib", std::round((ms.ram_bytes / 1048576.0) * 10.0) / 10.0},
                 {"nvme_mib", std::round((ms.nvme_bytes / 1048576.0) * 10.0) / 10.0},
                 {"vram_slots", ms.vram_slots},
+                {"ram_experts", ms.ram_experts},
                 {"total_experts", ms.total_experts},
                 {"vram_hits", ms.vram_hits},
                 {"ram_misses", ms.ram_misses},
                 {"nvme_misses", ms.nvme_misses},
+                {"s2_redirects", ms.s2_redirects},
+                {"tail_skips", ms.tail_skips},
+                {"m1_graphs", ms.m1_graphs},
+                {"shortcut_overlaps", ms.shortcut_overlaps},
                 {"vram_hit_rate", std::round(hit_rate * 1000.0) / 1000.0},
                 {"dma_gib", std::round((double(ms.dma_bytes) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0}
             }},

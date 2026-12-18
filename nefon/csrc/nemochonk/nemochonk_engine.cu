@@ -1063,8 +1063,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         const size_t moe_ram_bytes = resolve_moe_ram_budget_bytes(opt.moe_ram_gib);
         moe_pool_.init(st_, cfg_, moe_vram_base, moe_vram_rem, moe_ram_bytes,
                        opt.cpu_threads, mtp_has_moe_experts, MS);
-        if (opt.moe_tail_skip && moe_pool_.tail_skip_thresh() <= 0.0f) {
-            moe_pool_.set_tail_skip_thresh(0.02f);
+        if (opt.moe_tail_skip > 0.0f && moe_pool_.tail_skip_thresh() <= 0.0f) {
+            moe_pool_.set_tail_skip_thresh(opt.moe_tail_skip);
         }
 
         // Pin top-K_pin highest-prior-bias experts per MoE layer via super-expert protection mask
@@ -1194,6 +1194,13 @@ NemoChonkMoeStats NemoChonkEngine::moe_stats() const {
     s.shortcut_overlaps = shortcut_overlaps_;
     s.s2_redirects      = ms.s2_redirects;
     s.tail_skips        = ms.tail_skips;
+    s.dma_bytes         = ms.dma_bytes;
+    s.vram_bytes        = ms.vram_bytes;
+    s.ram_bytes         = ms.ram_bytes;
+    s.nvme_bytes        = ms.nvme_bytes;
+    s.total_experts     = ms.total_experts;
+    s.vram_slots        = ms.vram_slots;
+    s.ram_experts       = ms.ram_experts;
     return s;
 }
 

@@ -40,7 +40,7 @@ struct NemoChonkInitOptions {
     int prefill_chunk = 512;
     int vram_arena_mib = 0;
     float moe_ram_gib = 0.0f;
-    bool moe_tail_skip = false;
+    float moe_tail_skip = 0.0f;
     std::string kv_cache_mode = "auto";
     NemoChonkBackboneQuant backbone_quant = NemoChonkBackboneQuant::FP8;
     bool quantize_gdp_fp8 = true;
@@ -71,6 +71,13 @@ struct NemoChonkMoeStats {
     uint64_t shortcut_overlaps = 0;
     uint64_t s2_redirects = 0;
     uint64_t tail_skips = 0;
+    uint64_t dma_bytes = 0;
+    size_t vram_bytes = 0;
+    size_t ram_bytes = 0;
+    size_t nvme_bytes = 0;
+    int total_experts = 0;
+    int vram_slots = 0;
+    int ram_experts = 0;
 };
 
 struct NemoChonkVerifyResult {
