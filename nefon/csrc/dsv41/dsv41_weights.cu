@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <queue>
 #include <numeric>
 #include <stdexcept>
 
@@ -1121,6 +1122,65 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
         for (int li = 0; li < nl; ++li) {
             vcnt[li] = std::clamp(static_cast<int>(std::floor(lo * lw_wt[li])), 0, cfg_.n_routed_experts);
         }
+        std::vector<uint8_t> in_vram(static_cast<size_t>(nl) * cfg_.n_routed_experts, 0);
+        bool used_hot_profile = false;
+        std::string hp_path;
+        if (const char* env_hp = std::getenv("NEFON_DSV41_HOT_PROFILE"); env_hp && env_hp[0] != '\0') {
+            hp_path = env_hp;
+        } else {
+            std::string def_hp = model_dir + "/hot_experts_tp4.txt";
+            std::ifstream chk(def_hp);
+            if (chk.good()) hp_path = def_hp;
+        }
+        if (!hp_path.empty()) {
+            std::ifstream hf_in(hp_path);
+            if (hf_in.good()) {
+                std::vector<uint64_t> hcnt(static_cast<size_t>(nl) * cfg_.n_routed_experts, 0);
+                bool ok_read = true;
+                for (int li = 0; li < nl && ok_read; ++li) {
+                    for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                        if (!(hf_in >> hcnt[static_cast<size_t>(li) * cfg_.n_routed_experts + e])) { ok_read = false; break; }
+                    }
+                }
+                if (ok_read) {
+                    struct Item { double gain; int li; int e; bool operator<(const Item& o) const { return gain < o.gain; } };
+                    std::priority_queue<Item> pq;
+                    for (int li = 0; li < nl; ++li) {
+                        size_t max_b = 0;
+                        for (int r = 0; r < ng; ++r) max_b = std::max(max_b, tp_layers_[r][li].expert_layout.total_bytes);
+                        double inv_b = 1.0 / static_cast<double>(std::max<size_t>(1, max_b));
+                        for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                            double g = static_cast<double>(hcnt[static_cast<size_t>(li) * cfg_.n_routed_experts + e] + 1ULL) * inv_b;
+                            pq.push({g, li, e});
+                        }
+                    }
+                    std::vector<size_t> rem(avail, avail + ng);
+                    size_t picked = 0;
+                    while (!pq.empty()) {
+                        Item it = pq.top(); pq.pop();
+                        bool fits = true;
+                        for (int r = 0; r < ng; ++r) {
+                            if (rem[r] < tp_layers_[r][it.li].expert_layout.total_bytes) { fits = false; break; }
+                        }
+                        if (fits) {
+                            for (int r = 0; r < ng; ++r) rem[r] -= tp_layers_[r][it.li].expert_layout.total_bytes;
+                            in_vram[static_cast<size_t>(it.li) * cfg_.n_routed_experts + it.e] = 1;
+                            ++picked;
+                        }
+                    }
+                    used_hot_profile = (picked > 0);
+                    if (opts.verbose && used_hot_profile) {
+                        std::printf("[Dsv41Weights TP=4] Loaded greedy Zipf hot-expert profile from %s (%zu experts pinned to VRAM)\n",
+                                    hp_path.c_str(), picked);
+                    }
+                }
+            }
+        }
+        if (!used_hot_profile) {
+            for (int li = 0; li < nl; ++li) {
+                for (int e = 0; e < vcnt[li]; ++e) in_vram[static_cast<size_t>(li) * cfg_.n_routed_experts + e] = 1;
+            }
+        }
 
         struct VramJob { int id; int e; uint8_t* dst; };
         struct HostJob { int li; int r; int e; size_t sidx; size_t soff; };
@@ -1144,7 +1204,7 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
         size_t cur_sb = 0;
         for (int li = 0; li < nl; ++li) {
             for (int e = 0; e < cfg_.n_routed_experts; ++e) {
-                bool can_vram = (e < vcnt[li]);
+                bool can_vram = (in_vram[static_cast<size_t>(li) * cfg_.n_routed_experts + e] != 0);
                 for (int r = 0; r < ng && can_vram; ++r) {
                     if (arenas_[r]->remaining() < tp_layers_[r][li].expert_layout.total_bytes) can_vram = false;
                 }

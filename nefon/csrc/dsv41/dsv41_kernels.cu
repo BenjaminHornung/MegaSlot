@@ -632,6 +632,149 @@ __global__ void k_dsv41_hc_mix_dots(
     }
 }
 
+// Fast split-K T-tiled HC mix dots for T <= 8: reads fn[m, :] ONCE across all T tokens
+// and saturates all 82 SMs with 25 * K_SPLIT (100 or 200) CTAs!
+template <int MAX_T, int K_SPLIT>
+__global__ __launch_bounds__(256)
+void k_dsv41_hc_mix_dots_fast(
+    const float* __restrict__ h,   // [T, hcdim]
+    const float* __restrict__ fn,  // [24, hcdim]
+    int T, int hcdim,
+    float* __restrict__ partials   // [K_SPLIT, MAX_T, 25]
+) {
+    const int m = blockIdx.x;  // 0..24 (24 = rms norm sq sum)
+    const int ks = blockIdx.y; // 0..K_SPLIT-1
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int vec_n = hcdim >> 2; // hcdim / 4
+    const int per_k = (vec_n + K_SPLIT - 1) / K_SPLIT;
+    const int v0 = ks * per_k;
+    const int v1 = min(vec_n, v0 + per_k);
+
+    const float4* h4 = reinterpret_cast<const float4*>(h);
+    float acc[MAX_T];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+
+    if (m == 24) {
+        for (int i = v0 + tid; i < v1; i += 256) {
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < T) {
+                    const float4 hv = __ldg(h4 + static_cast<size_t>(t) * vec_n + i);
+                    acc[t] += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                }
+            }
+        }
+    } else {
+        const float4* f4 = reinterpret_cast<const float4*>(fn + static_cast<size_t>(m) * hcdim);
+        for (int i = v0 + tid; i < v1; i += 256) {
+            const float4 fv = __ldg(f4 + i);
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < T) {
+                    const float4 hv = __ldg(h4 + static_cast<size_t>(t) * vec_n + i);
+                    acc[t] += hv.x * fv.x + hv.y * fv.y + hv.z * fv.z + hv.w * fv.w;
+                }
+            }
+        }
+    }
+
+    __shared__ float s_w[MAX_T][8];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t < T) {
+            float ws = warp_sum_f32(acc[t]);
+            if (lane == 0) s_w[t][warp] = ws;
+        }
+    }
+    __syncthreads();
+    if (tid < T) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[tid][w];
+        partials[(ks * MAX_T + tid) * 25 + m] = tot;
+    }
+}
+
+// Warp-parallel 16-lane Sinkhorn (1 warp per token t, hc == 4): eliminates 640 serial FP32 divisions!
+template <int MAX_T, int K_SPLIT>
+__global__ __launch_bounds__(32)
+void k_dsv41_hc_mix_sinkhorn_fast(
+    const float* __restrict__ partials, // [K_SPLIT, MAX_T, 25]
+    const float* __restrict__ scale,
+    const float* __restrict__ base,
+    float rms_eps, float hc_eps, int sinkhorn_iters,
+    int T, int hcdim,
+    float* __restrict__ pre_out,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out
+) {
+    const int t = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (t >= T) return;
+
+    __shared__ float s_mix[25];
+    if (lane < 25) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < K_SPLIT; ++ks) tot += partials[(ks * MAX_T + t) * 25 + lane];
+        s_mix[lane] = tot;
+    }
+    __syncwarp();
+
+    const float inv_rms = rsqrtf(s_mix[24] / static_cast<float>(hcdim) + rms_eps);
+    const float sc0 = scale[0], sc1 = scale[1], sc2 = scale[2];
+
+    if (lane < 4) {
+        const float vp = (s_mix[lane] * inv_rms) * sc0 + base[lane];
+        pre_out[static_cast<size_t>(t) * 4 + lane] = __frcp_rn(1.0f + expf(-vp)) + hc_eps;
+    } else if (lane < 8) {
+        const int s = lane - 4;
+        const float vo = (s_mix[4 + s] * inv_rms) * sc1 + base[4 + s];
+        post_out[static_cast<size_t>(t) * 4 + s] = 2.0f * __frcp_rn(1.0f + expf(-vo));
+    }
+
+    // Lanes 0..15 hold c[r][k] where r = lane >> 2, k = lane & 3
+    const int r = lane >> 2;
+    const int k = lane & 3;
+    float v = 0.0f;
+    if (lane < 16) {
+        v = (s_mix[8 + lane] * inv_rms) * sc2 + base[8 + lane];
+    }
+    // Row softmax across lanes with same r (xor 1, xor 2)
+    float rmx = v;
+    rmx = fmaxf(rmx, __shfl_xor_sync(0xFFFFFFFFu, rmx, 1));
+    rmx = fmaxf(rmx, __shfl_xor_sync(0xFFFFFFFFu, rmx, 2));
+    v = (lane < 16) ? expf(v - rmx) : 0.0f;
+    float rsum = v;
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+    if (lane < 16) v = v * __frcp_rn(rsum) + hc_eps;
+
+    // Initial column norm (xor 4, xor 8)
+    float csum = (lane < 16) ? v : 0.0f;
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
+    if (lane < 16) v *= __frcp_rn(csum + hc_eps);
+
+    for (int it = 0; it < sinkhorn_iters - 1; ++it) {
+        float rs = (lane < 16) ? v : 0.0f;
+        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
+        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
+        if (lane < 16) v *= __frcp_rn(rs + hc_eps);
+
+        float cs = (lane < 16) ? v : 0.0f;
+        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
+        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
+        if (lane < 16) v *= __frcp_rn(cs + hc_eps);
+    }
+    (void)r; (void)k;
+    if (lane < 16) comb_out[static_cast<size_t>(t) * 16 + lane] = v;
+}
+
 __global__ void k_dsv41_hc_mix_sinkhorn(
     const float* __restrict__ mix_buf,
     const float* __restrict__ scale,
@@ -643,59 +786,44 @@ __global__ void k_dsv41_hc_mix_sinkhorn(
     float* __restrict__ comb_out
 ) {
     const int t = blockIdx.x;
+    const int lane = threadIdx.x;
     if (t >= T) return;
-    if (threadIdx.x != 0) return;
     const float* mb = mix_buf + static_cast<size_t>(t) * 25;
     const float inv_rms = mb[24];
-    float s_mix[24];
-    for (int i = 0; i < 24; ++i) s_mix[i] = mb[i] * inv_rms;
-
     const float sc0 = scale[0], sc1 = scale[1], sc2 = scale[2];
-    float* pr = pre_out + static_cast<size_t>(t) * hc;
-    float* po = post_out + static_cast<size_t>(t) * hc;
-    float* cb = comb_out + static_cast<size_t>(t) * hc * hc;
-
-    for (int s = 0; s < hc; ++s) {
-        float vp = s_mix[s] * sc0 + base[s];
-        pr[s] = 1.0f / (1.0f + expf(-vp)) + hc_eps;
-        float vo = s_mix[hc + s] * sc1 + base[hc + s];
-        po[s] = 2.0f / (1.0f + expf(-vo));
+    if (lane < 4) {
+        const float vp = (mb[lane] * inv_rms) * sc0 + base[lane];
+        pre_out[static_cast<size_t>(t) * 4 + lane] = __frcp_rn(1.0f + expf(-vp)) + hc_eps;
+    } else if (lane < 8) {
+        const int s = lane - 4;
+        const float vo = (mb[4 + s] * inv_rms) * sc1 + base[4 + s];
+        post_out[static_cast<size_t>(t) * 4 + s] = 2.0f * __frcp_rn(1.0f + expf(-vo));
     }
-    float c[4][4];
-    for (int r = 0; r < hc; ++r) {
-        float mx = -1e30f;
-        for (int k = 0; k < hc; ++k) {
-            float v = s_mix[2 * hc + r * hc + k] * sc2 + base[2 * hc + r * hc + k];
-            c[r][k] = v;
-            mx = fmaxf(mx, v);
-        }
-        float sum = 0.0f;
-        for (int k = 0; k < hc; ++k) {
-            c[r][k] = expf(c[r][k] - mx);
-            sum += c[r][k];
-        }
-        for (int k = 0; k < hc; ++k) c[r][k] = c[r][k] / sum + hc_eps;
-    }
-    for (int k = 0; k < hc; ++k) {
-        float csum = hc_eps;
-        for (int r = 0; r < hc; ++r) csum += c[r][k];
-        for (int r = 0; r < hc; ++r) c[r][k] /= csum;
-    }
+    float v = (lane < 16) ? ((mb[8 + lane] * inv_rms) * sc2 + base[8 + lane]) : 0.0f;
+    float rmx = v;
+    rmx = fmaxf(rmx, __shfl_xor_sync(0xFFFFFFFFu, rmx, 1));
+    rmx = fmaxf(rmx, __shfl_xor_sync(0xFFFFFFFFu, rmx, 2));
+    v = (lane < 16) ? expf(v - rmx) : 0.0f;
+    float rsum = v;
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+    if (lane < 16) v = v * __frcp_rn(rsum) + hc_eps;
+    float csum = (lane < 16) ? v : 0.0f;
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
+    if (lane < 16) v *= __frcp_rn(csum + hc_eps);
     for (int it = 0; it < sinkhorn_iters - 1; ++it) {
-        for (int r = 0; r < hc; ++r) {
-            float rsum = hc_eps;
-            for (int k = 0; k < hc; ++k) rsum += c[r][k];
-            for (int k = 0; k < hc; ++k) c[r][k] /= rsum;
-        }
-        for (int k = 0; k < hc; ++k) {
-            float csum = hc_eps;
-            for (int r = 0; r < hc; ++r) csum += c[r][k];
-            for (int r = 0; r < hc; ++r) c[r][k] /= csum;
-        }
+        float rs = (lane < 16) ? v : 0.0f;
+        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
+        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
+        if (lane < 16) v *= __frcp_rn(rs + hc_eps);
+        float cs = (lane < 16) ? v : 0.0f;
+        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
+        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
+        if (lane < 16) v *= __frcp_rn(cs + hc_eps);
     }
-    for (int r = 0; r < hc; ++r) {
-        for (int k = 0; k < hc; ++k) cb[r * hc + k] = c[r][k];
-    }
+    (void)hc;
+    if (lane < 16) comb_out[static_cast<size_t>(t) * 16 + lane] = v;
 }
 
 void launch_dsv41_hc_mix_split(
@@ -706,6 +834,21 @@ void launch_dsv41_hc_mix_split(
     float* d_mix_scratch
 ) {
     if (T <= 0) return;
+    if (T <= 8 && hc == 4 && d_mix_scratch != nullptr && ((H * hc) & 3) == 0) {
+        const int hcdim = H * hc;
+        if (T == 1) {
+            k_dsv41_hc_mix_dots_fast<1, 8><<<dim3(25, 8), 256, 0, stream>>>(d_h_f32, d_fn_f32, 1, hcdim, d_mix_scratch);
+            k_dsv41_hc_mix_sinkhorn_fast<1, 8><<<1, 32, 0, stream>>>(d_mix_scratch, d_scale, d_base, rms_eps, hc_eps, sinkhorn_iters, 1, hcdim, d_pre, d_post, d_comb);
+        } else if (T <= 4) {
+            k_dsv41_hc_mix_dots_fast<4, 4><<<dim3(25, 4), 256, 0, stream>>>(d_h_f32, d_fn_f32, T, hcdim, d_mix_scratch);
+            k_dsv41_hc_mix_sinkhorn_fast<4, 4><<<T, 32, 0, stream>>>(d_mix_scratch, d_scale, d_base, rms_eps, hc_eps, sinkhorn_iters, T, hcdim, d_pre, d_post, d_comb);
+        } else {
+            k_dsv41_hc_mix_dots_fast<8, 4><<<dim3(25, 4), 256, 0, stream>>>(d_h_f32, d_fn_f32, T, hcdim, d_mix_scratch);
+            k_dsv41_hc_mix_sinkhorn_fast<8, 4><<<T, 32, 0, stream>>>(d_mix_scratch, d_scale, d_base, rms_eps, hc_eps, sinkhorn_iters, T, hcdim, d_pre, d_post, d_comb);
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
     if (T <= 512 && hc == 4 && d_mix_scratch != nullptr) {
         k_dsv41_hc_mix_dots<<<dim3(25, T), 256, 0, stream>>>(
             d_h_f32, d_fn_f32, rms_eps, T, H * hc, d_mix_scratch);
@@ -2720,6 +2863,54 @@ __global__ void k_dsv41_moe_route(
     }
 }
 
+// Fast T-tiled 1-warp-per-expert FP16 GEMV for MoE routing (reads gate_w [E, H] ONCE across T <= 8).
+template <int MAX_T>
+__global__ __launch_bounds__(128)
+void k_dsv41_moe_route_gemv(
+    const half* __restrict__ x,      // [T, H]
+    const half* __restrict__ gate_w, // [E, H]
+    int T, int H, int E,
+    half* __restrict__ scores        // [T, E]
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int e = blockIdx.x * 4 + warp;
+    if (e >= E) return;
+
+    const int vec_n = H >> 3; // H / 8 (uint4 = 8 halfs)
+    const uint4* w8 = reinterpret_cast<const uint4*>(gate_w + static_cast<size_t>(e) * H);
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+
+    float acc[MAX_T];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+
+    for (int i = lane; i < vec_n; i += 32) {
+        const uint4 wv = __ldg(w8 + i);
+        const half2* wh = reinterpret_cast<const half2*>(&wv);
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < T) {
+                const uint4 xv = __ldg(x8 + static_cast<size_t>(t) * vec_n + i);
+                const half2* xh = reinterpret_cast<const half2*>(&xv);
+                float2 w0 = __half22float2(wh[0]), x0 = __half22float2(xh[0]);
+                float2 w1 = __half22float2(wh[1]), x1 = __half22float2(xh[1]);
+                float2 w2 = __half22float2(wh[2]), x2 = __half22float2(xh[2]);
+                float2 w3 = __half22float2(wh[3]), x3 = __half22float2(xh[3]);
+                acc[t] += w0.x * x0.x + w0.y * x0.y + w1.x * x1.x + w1.y * x1.y
+                        + w2.x * x2.x + w2.y * x2.y + w3.x * x3.x + w3.y * x3.y;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t < T) {
+            float ws = warp_sum_f32(acc[t]);
+            if (lane == 0) scores[static_cast<size_t>(t) * E + e] = __float2half(ws);
+        }
+    }
+}
+
 void launch_dsv41_moe_route(
     cublasHandle_t cublas, const half* d_x_f16, const half* d_gate_w_f16,
     const float* d_gate_bias, float routed_scale,
@@ -2727,16 +2918,19 @@ void launch_dsv41_moe_route(
     int32_t* d_topk_idx, float* d_topk_w, half* d_scores_f16_scratch, cudaStream_t stream
 ) {
     if (T <= 0) return;
-    const half alpha = __float2half(1.0f), beta = __float2half(0.0f);
-    HF_CUBLAS_CHECK(cublasSetStream(cublas, stream));
-    const float alpha_f = 1.0f, beta_f = 0.0f;
-    (void)alpha; (void)beta;
-    HF_CUBLAS_CHECK(cublasGemmEx(
-        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-        E, T, H, &alpha_f,
-        d_gate_w_f16, CUDA_R_16F, H, d_x_f16, CUDA_R_16F, H,
-        &beta_f, d_scores_f16_scratch, CUDA_R_16F, E,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (T == 1 && (H & 7) == 0) {
+        const int grid = (E + 3) / 4;
+        k_dsv41_moe_route_gemv<1><<<grid, 128, 0, stream>>>(d_x_f16, d_gate_w_f16, 1, H, E, d_scores_f16_scratch);
+    } else {
+        HF_CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        const float alpha_f = 1.0f, beta_f = 0.0f;
+        HF_CUBLAS_CHECK(cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            E, T, H, &alpha_f,
+            d_gate_w_f16, CUDA_R_16F, H, d_x_f16, CUDA_R_16F, H,
+            &beta_f, d_scores_f16_scratch, CUDA_R_16F, E,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
     k_dsv41_moe_route<<<T, 256, 0, stream>>>(
         d_scores_f16_scratch, d_gate_bias, routed_scale, T, E, top_k, d_topk_idx, d_topk_w);
     HF_CUDA_CHECK(cudaPeekAtLastError());

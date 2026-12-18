@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -455,6 +456,32 @@ static inline void tp4_run_graph_slot(
     }
     state = 2;
     HF_CUDA_CHECK(cudaGraphLaunch(exec, s));
+}
+
+void Dsv41Engine::save_hot_profile(const std::string& path) {
+    if (!initialized_ || !weights_.is_tp()) return;
+    for (int r = 0; r < 4; ++r) {
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].compute_stream));
+    }
+    pull_dev_moe_hits_tp4();
+    std::ofstream out(path);
+    if (!out.good()) {
+        std::fprintf(stderr, "[Dsv41Engine] Failed to write hot profile to %s\n", path.c_str());
+        return;
+    }
+    const int nl = weights_.config().num_hidden_layers;
+    const int E = weights_.config().n_routed_experts;
+    for (int li = 0; li < nl; ++li) {
+        const auto& lw0 = weights_.tp_layer(0, li);
+        for (int e = 0; e < E; ++e) {
+            uint32_t v = (e < static_cast<int>(lw0.expert_hits.size())) ? lw0.expert_hits[e] : 0;
+            if (e) out << ' ';
+            out << v;
+        }
+        out << '\n';
+    }
+    std::printf("[Dsv41Engine] Saved hot-expert profile (%dx%d) to %s\n", nl, E, path.c_str());
 }
 
 void Dsv41Engine::print_tp4_graph_stats() const {

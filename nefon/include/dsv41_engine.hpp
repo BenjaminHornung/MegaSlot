@@ -180,6 +180,7 @@ public:
     const Dsv41EngineOptions& options() const { return opts_; }
     const Dsv41KvState& kv_state() const { return kv_; }
     void print_tp4_graph_stats() const;
+    void save_hot_profile(const std::string& path);
     uint64_t get_pg_issued() const { return ws_.empty() ? 0 : ws_[0].stat_pg_issued; }
     void set_dspark_conf_threshold(float v) { opts_.dspark_conf_threshold = v; }
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }

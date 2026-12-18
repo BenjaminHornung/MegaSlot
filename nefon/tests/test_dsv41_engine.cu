@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
     bool diag_real = false;
     bool diag_decode = false;
     bool bench_prose = false;
+    std::string save_hot_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (std::strcmp(argv[i], "--gen") == 0 && i + 1 < argc) gen_len = std::atoi(argv[++i]);
@@ -60,6 +61,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--diag-real") == 0) diag_real = true;
         else if (std::strcmp(argv[i], "--diag-decode") == 0) diag_decode = true;
         else if (std::strcmp(argv[i], "--bench-prose") == 0) bench_prose = true;
+        else if (std::strcmp(argv[i], "--save-hot") == 0 && i + 1 < argc) save_hot_path = argv[++i];
     }
 
     Dsv41Engine engine;
@@ -185,6 +187,7 @@ int main(int argc, char** argv) {
         run_one("essay_eprof_t1_16", kProse[1].prompt, 16, false);
         unsetenv("NEFON_DSV41_EVENT_PROF");
         engine.print_tp4_graph_stats();
+        if (!save_hot_path.empty()) engine.save_hot_profile(save_hot_path);
         return 0;
     }
 
