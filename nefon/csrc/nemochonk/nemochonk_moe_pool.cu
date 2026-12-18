@@ -717,6 +717,23 @@ const int32_t* NemoChonkMoePool::device_expert_to_slot(int layer_idx) const noex
     return d_expert_to_slot_ + size_t(layer_idx) * size_t(cfg_.moe_num_experts);
 }
 
+bool NemoChonkMoePool::layer_populated_for_topk(int layer_idx, int top_k) const noexcept {
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || top_k <= 0) {
+        return false;
+    }
+    const auto& ld = layers_[size_t(layer_idx)];
+    if (ld.num_vram_slots < top_k) {
+        return false;
+    }
+    int filled = 0;
+    for (int s = 0; s < ld.num_vram_slots; ++s) {
+        if (ld.slot_to_expert[size_t(s)] >= 0) {
+            if (++filled >= top_k) return true;
+        }
+    }
+    return false;
+}
+
 MoeCacheStats NemoChonkMoePool::stats() const {
     MoeCacheStats s = stats_;
     if (d_psr_reranks_ != nullptr) {
@@ -968,8 +985,8 @@ void NemoChonkMoePool::start_cpu_pool() {
                             }
                             // 3-way overlap: launch PCIe DMA on copy_stream_ during Graph B whenever
                             // strictly safe evictable slots exist (no compute_stream API calls needed!).
-                            if (gpu_k > 0 && async_dma_promote_ && ld.pure_lru == nullptr) {
-                                std::vector<uint8_t> active_mask(size_t(E), 0);
+                            if (gpu_k > 0 && async_dma_promote_ && ld.pure_lru == nullptr && E <= 512) {
+                                uint8_t active_mask[512] = {};
                                 for (int i = 0; i < hit_k; ++i) {
                                     const int he = h_route_res_->hit_ids[i];
                                     if (he >= 0 && he < E) active_mask[he] = 1;
@@ -983,13 +1000,13 @@ void NemoChonkMoePool::start_cpu_pool() {
                                     ld.slot_to_expert.data(),
                                     ld.slot_last_use.data(),
                                     ld.super_mask,
-                                    active_mask.data(),
+                                    active_mask,
                                     in_flight_since_clock_);
                                 if (safe_slots >= gpu_k) {
                                     try {
                                         promote_wave_async(
                                             ld, dispatch_gpu_ids_, nullptr, gpu_k,
-                                            active_mask.data(), 0, dispatch_gpu_slots_,
+                                            active_mask, 0, dispatch_gpu_slots_,
                                             &in_flight_since_clock_, /*compute_stream=*/nullptr, h_slot_upd_,
                                             /*strict_no_compute_sync=*/true);
                                         err = cudaEventRecord(ev_dma_done_, copy_stream_);
@@ -2746,9 +2763,6 @@ void NemoChonkMoePool::finish_m1_layer(
         }
     }
 
-    std::shared_lock<std::shared_mutex> reg_rlock(reg_rw_mtx_);
-    ActiveScope active_guard(inference_active_);
-
     if (!used_async) {
         if (route_copy_recorded_) {
             HF_CUDA_CHECK(cudaEventSynchronize(ev_route_copy_));
@@ -2767,11 +2781,8 @@ void NemoChonkMoePool::finish_m1_layer(
     stats_.total_routed_slots += uint64_t(hit_k + miss_k);
     stats_.total_token_layers += 1ULL;
 
-    std::vector<uint8_t> active_mask(size_t(E), 0);
     for (int i = 0; i < hit_k; ++i) {
         const int s = h_route_res_->hit_slots[i];
-        const int e = h_route_res_->hit_ids[i];
-        if (e >= 0 && e < E) active_mask[e] = 1;
         if (s >= 0 && s < ld.num_vram_slots) {
             ld.slot_last_use[s] = ++step_clock_;
             ld.slot_freq[s] = std::min<uint32_t>(ld.slot_freq[s] + 4u, 64u);
@@ -2784,6 +2795,21 @@ void NemoChonkMoePool::finish_m1_layer(
             touch_pure_lru_hits(ld, h_route_res_->hit_ids, hit_k);
         }
         return;
+    }
+
+    std::shared_lock<std::shared_mutex> reg_rlock(reg_rw_mtx_);
+    ActiveScope active_guard(inference_active_);
+
+    uint8_t stack_mask[512] = {};
+    std::vector<uint8_t> heap_mask;
+    uint8_t* active_mask = stack_mask;
+    if (E > 512) {
+        heap_mask.assign(size_t(E), 0);
+        active_mask = heap_mask.data();
+    }
+    for (int i = 0; i < hit_k; ++i) {
+        const int e = h_route_res_->hit_ids[i];
+        if (e >= 0 && e < E) active_mask[e] = 1;
     }
 
     if (used_async) {
@@ -2876,7 +2902,7 @@ void NemoChonkMoePool::finish_m1_layer(
     if (used_async && dma_promoted) {
         HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
     } else {
-        promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask.data(), 0,
+        promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask, 0,
                            miss_slots, &in_flight_since_clock_, compute_stream, h_slot_upd_);
         HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
         HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));

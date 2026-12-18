@@ -151,6 +151,7 @@ public:
     bool belady_evict_enabled() const { return belady_evict_enabled_; }
     bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }
     bool moe_stats_enabled() const { return moe_stats_enabled_; }
+    bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
     // Device-side Tier-0 VRAM residency table [num_experts] (>= 0 resident, < 0 cold) for PSR reranking.
     const int32_t* device_expert_to_slot(int layer_idx) const noexcept;
