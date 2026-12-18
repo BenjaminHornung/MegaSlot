@@ -259,6 +259,7 @@ void Dsv41DeviceWorkspace::init_dev_moe() {
     HF_CUDA_CHECK(cudaMalloc(&d_pg_idx, 64 * sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_pg_w,   64 * sizeof(float)));
     HF_CUDA_CHECK(cudaHostAlloc(&h_pg_idx, 64 * sizeof(int32_t), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_pg_w,   64 * sizeof(float),   cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaMalloc(&d_exact_prefix, sizeof(int32_t)));
     HF_CUDA_CHECK(cudaHostAlloc(&h_exact_prefix, sizeof(int32_t), cudaHostAllocPortable));
     *h_exact_prefix = 999;
@@ -297,6 +298,7 @@ void Dsv41DeviceWorkspace::release() {
         if (ev_resolve)        { cudaEventDestroy(ev_resolve);  ev_resolve = nullptr; }
         if (h_exact_prefix)    { cudaFreeHost(h_exact_prefix);  h_exact_prefix = nullptr; }
         if (d_exact_prefix)    { cudaFree(d_exact_prefix);      d_exact_prefix = nullptr; }
+        if (h_pg_w)            { cudaFreeHost(h_pg_w);          h_pg_w = nullptr; }
         if (h_pg_idx)          { cudaFreeHost(h_pg_idx);        h_pg_idx = nullptr; }
         if (d_pg_w)            { cudaFree(d_pg_w);              d_pg_w = nullptr; }
         if (d_pg_idx)          { cudaFree(d_pg_idx);            d_pg_idx = nullptr; }
@@ -928,6 +930,68 @@ void launch_dsv41_hc_pre_rmsnorm(
 ) {
     if (T <= 0) return;
     k_dsv41_hc_pre_rmsnorm<<<T, 256, 0, stream>>>(d_h_f32, d_pre, d_norm_w, eps, T, H, hc, d_x_f32, d_x_f16);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_hc_pre_comb_rmsnorm(
+    const float* __restrict__ h,
+    const float* __restrict__ pre,
+    const float* __restrict__ comb,
+    const float* __restrict__ norm_w,
+    float eps, int T, int H, int hc,
+    half* __restrict__ x_f16
+) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_warps = blockDim.x >> 5;
+
+    const float* pt = pre  + static_cast<size_t>(t) * hc;
+    const float* cb = comb + static_cast<size_t>(t) * hc * hc;
+    float p[4] = {};
+    for (int j = 0; j < hc && j < 4; ++j) {
+        float acc = 0.0f;
+        for (int s = 0; s < hc && s < 4; ++s) acc += pt[s] * cb[j * hc + s];
+        p[j] = acc;
+    }
+    const float* h0 = h + static_cast<size_t>(t) * hc * H;
+    const float* h1 = h0 + H;
+    const float* h2 = h1 + H;
+    const float* h3 = h2 + H;
+
+    __shared__ float s_x[5120];
+    float sq = 0.0f;
+    for (int i = tid; i < H; i += blockDim.x) {
+        float val = p[0] * h0[i] + ((hc > 1) ? p[1] * h1[i] : 0.0f)
+                  + ((hc > 2) ? p[2] * h2[i] : 0.0f) + ((hc > 3) ? p[3] * h3[i] : 0.0f);
+        s_x[i] = val;
+        sq += val * val;
+    }
+    sq = warp_sum_f32(sq);
+    __shared__ float s_w[8];
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < n_warps; ++w) tot += s_w[w];
+        s_w[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_w[0];
+    for (int i = tid; i < H; i += blockDim.x) {
+        const float y = s_x[i] * inv_rms * (norm_w ? norm_w[i] : 1.0f);
+        x_f16[static_cast<size_t>(t) * H + i] = __float2half(y);
+    }
+}
+
+void launch_dsv41_hc_pre_comb_rmsnorm(
+    const float* d_h_f32, const float* d_pre, const float* d_comb, const float* d_norm_w, float eps,
+    int T, int H, int hc, half* d_x_f16, cudaStream_t stream
+) {
+    if (T <= 0 || !d_x_f16) return;
+    k_dsv41_hc_pre_comb_rmsnorm<<<T, 256, 0, stream>>>(d_h_f32, d_pre, d_comb, d_norm_w, eps, T, H, hc, d_x_f16);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -3639,7 +3703,12 @@ __global__ void k_dsv41_resolve_moe_dev(
             const uint8_t* ptr = expert_ptrs[e];
             if (ptr != nullptr) {
                 if (expert_hits != nullptr) expert_hits[e] += static_cast<uint32_t>(mc);
-                if (!is_static || is_static[e]) ++vh; else ++lh;
+                if (!is_static || is_static[e]) {
+                    ++vh;
+                } else {
+                    if (miss != nullptr && lh < Dsv41DevMoeMiss::kMaxRoutes) miss->lru_hit_exp[lh] = e;
+                    ++lh;
+                }
                 const int bi = (mc == 1) ? 0 : 1;
                 s_b_u[bi][s_b_cnt[bi]++] = u;
                 s_f_u[f_cnt] = u;
@@ -3834,17 +3903,22 @@ void launch_dsv41_moe_pregate_issue(
     Dsv41DeviceWorkspace& ws,
     const Dsv41DenseLayerWeights& lw,
     int n_routes, int max_prefetch,
-    cudaStream_t compute_stream
+    cudaStream_t compute_stream,
+    float min_weight
 ) {
     if (!ws.dev_moe_ready || ws.lru.capacity < 64 || n_routes <= 0 || max_prefetch <= 0) return;
     HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
     int issued = 0;
     const int E = lw.num_experts;
     const int li = lw.layer_id;
+    ws.pg_issued_layer = li;
+    ws.pg_issued_cnt = 0;
     bool waited_moe = false;
-    for (int i = 0; i < n_routes && issued < max_prefetch; ++i) {
+    const int lim_n = std::min(n_routes, 64);
+    for (int i = 0; i < lim_n && issued < max_prefetch; ++i) {
         const int e = ws.h_pg_idx[i];
         if (e < 0 || e >= E) continue;
+        if (min_weight > 0.0f && ws.h_pg_w && ws.h_pg_w[i] < min_weight) continue;
         if (lw.expert_vram_ptrs[e] != nullptr) continue;
         if (lw.expert_host_ptrs[e] == nullptr) continue;
         if (ws.lru.peek_slot(li, e) >= 0) continue;
@@ -3861,6 +3935,7 @@ void launch_dsv41_moe_pregate_issue(
             ws.lru.slot_ptr(slot), lw.expert_host_ptrs[e],
             lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
         HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
+        if (ws.pg_issued_cnt < 16) ws.pg_issued_exp[ws.pg_issued_cnt++] = e;
         ++issued;
     }
     if (issued > 0) {
@@ -3991,6 +4066,17 @@ void launch_dsv41_moe_dev_drain_cold(
     ws.stat_lru_hits  += ws.h_moe_miss->n_lru_hit;
     ws.stat_ghost_skipped += static_cast<uint64_t>(ws.h_moe_miss->ghost_skipped);
     ws.step_dirty_mask    |= ws.h_moe_miss->dirty_mask;
+    const int n_lh = std::min<int>(static_cast<int>(ws.h_moe_miss->n_lru_hit), Dsv41DevMoeMiss::kMaxRoutes);
+    for (int i = 0; i < n_lh; ++i) {
+        const int he = ws.h_moe_miss->lru_hit_exp[i];
+        ws.lru.touch_slot(lw.layer_id, he);
+        if (ws.pg_issued_layer == lw.layer_id) {
+            for (int j = 0; j < ws.pg_issued_cnt; ++j) {
+                if (ws.pg_issued_exp[j] == he) { ++ws.stat_pg_hits; ws.pg_issued_exp[j] = -1; break; }
+            }
+        }
+    }
+    ws.pg_issued_layer = -1;
     const int n_miss = ws.h_moe_miss->miss_cnt;
     ws.stat_cold_misses += static_cast<uint64_t>(n_miss);
     if (n_miss > 0) {
@@ -4161,6 +4247,17 @@ void launch_dsv41_moe_forward_dev(
     ws.stat_lru_hits      += ws.h_moe_miss->n_lru_hit;
     ws.stat_ghost_skipped += static_cast<uint64_t>(ws.h_moe_miss->ghost_skipped);
     ws.step_dirty_mask    |= ws.h_moe_miss->dirty_mask;
+    const int n_lh = std::min<int>(static_cast<int>(ws.h_moe_miss->n_lru_hit), Dsv41DevMoeMiss::kMaxRoutes);
+    for (int i = 0; i < n_lh; ++i) {
+        const int he = ws.h_moe_miss->lru_hit_exp[i];
+        ws.lru.touch_slot(lw.layer_id, he);
+        if (ws.pg_issued_layer == lw.layer_id) {
+            for (int j = 0; j < ws.pg_issued_cnt; ++j) {
+                if (ws.pg_issued_exp[j] == he) { ++ws.stat_pg_hits; ws.pg_issued_exp[j] = -1; break; }
+            }
+        }
+    }
+    ws.pg_issued_layer = -1;
     const int n_miss = ws.h_moe_miss->miss_cnt;
     ws.stat_cold_misses += static_cast<uint64_t>(n_miss);
 

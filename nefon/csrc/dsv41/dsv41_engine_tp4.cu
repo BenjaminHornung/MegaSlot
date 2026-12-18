@@ -1062,6 +1062,10 @@ void Dsv41Engine::run_layer_range_tp4(
     if (const char* pm = std::getenv("NEFON_DSV41_PREGATE_MAX"); pm && pm[0] >= '0' && pm[0] <= '9') {
         max_pg = std::atoi(pm);
     }
+    float pg_min_w = 0.08f;
+    if (const char* pw = std::getenv("NEFON_DSV41_PREGATE_MIN_W"); pw && pw[0] != '\0') {
+        pg_min_w = std::clamp(static_cast<float>(std::atof(pw)), 0.0f, 1.0f);
+    }
 
     run_tp4_parallel([&](int r) {
         auto& b = gb_[r];
@@ -1139,7 +1143,8 @@ void Dsv41Engine::run_layer_range_tp4(
                                           reinterpret_cast<float*>(ws_[r].exl3_scratch));
                 launch_dsv41_hc_pre_rmsnorm(b.h, b.pre, lw.attn_norm, cfg.rms_norm_eps, T, H, hc, b.x_f32, b.x_f16, s);
                 if (do_pg) {
-                    launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, ws_[r].moe_x_exp, s);
+                    // Apply a_pre * a_comb^T so pre-gate predicts in the exact Sinkhorn-mixed FFN basis (before attn_out).
+                    launch_dsv41_hc_pre_comb_rmsnorm(b.h, b.a_pre, b.a_comb, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, ws_[r].moe_x_exp, s);
                     launch_dsv41_moe_route(ws_[r].cublas, ws_[r].moe_x_exp, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
                                            T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, b.moe_sc, s);
                 }
@@ -1165,12 +1170,18 @@ void Dsv41Engine::run_layer_range_tp4(
             } else {
                 emit_attn_pre();
             }
-            if (do_pg) {
+            const int pg_n = std::min(T, ep_val) * cfg.num_experts_per_tok;
+            if (do_pg && pg_n > 0) {
                 HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_pg_ready, s));
                 HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_pg_ready, 0));
                 HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_pg_idx, ws_[r].d_pg_idx,
-                                              static_cast<size_t>(T) * cfg.num_experts_per_tok * sizeof(int32_t),
+                                              static_cast<size_t>(pg_n) * sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, ws_[r].copy_stream));
+                if (ws_[r].h_pg_w) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_pg_w, ws_[r].d_pg_w,
+                                                  static_cast<size_t>(pg_n) * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, ws_[r].copy_stream));
+                }
             }
 
             prec(li, 2);
@@ -1341,8 +1352,8 @@ void Dsv41Engine::run_layer_range_tp4(
                     split_scr, nullptr, pos0 + t0, s, b.kv, pos0,
                     d_ckv_c, d_ckv_s);
 
-                if (do_pg && t0 == 0) {
-                    launch_dsv41_moe_pregate_issue(ws_[r], lw, T * cfg.num_experts_per_tok, max_pg, s);
+                if (do_pg && t0 == 0 && pg_n > 0) {
+                    launch_dsv41_moe_pregate_issue(ws_[r], lw, pg_n, max_pg, s, pg_min_w);
                 }
                 launch_dsv41_finish_pos(b.o_attn, nullptr, 0.0f, tb * nh_r, cfg.head_dim,
                                         cfg.qk_rope_head_dim, fc, nullptr, sub_pos0, nh_r, 1, true,

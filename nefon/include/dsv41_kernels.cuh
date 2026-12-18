@@ -133,6 +133,7 @@ struct Dsv41DevMoeMiss {
     int32_t  miss_off[kMaxRoutes + 1];
     int32_t  miss_rows[kMaxRoutes];
     float    miss_wts[kMaxRoutes];
+    int32_t  lru_hit_exp[kMaxRoutes]; // GPU dynamic-cache hit IDs for host touch & GoodPred telemetry
 };
 
 struct Dsv41PtrPatch {
@@ -193,6 +194,10 @@ struct Dsv41DeviceWorkspace {
     uint64_t stat_lru_hits = 0;
     uint64_t stat_cold_misses = 0;
     uint64_t stat_pg_issued = 0;
+    uint64_t stat_pg_hits = 0;
+    int      pg_issued_layer = -1;
+    int      pg_issued_cnt = 0;
+    int      pg_issued_exp[16] = {};
     uint64_t stat_ghost_skipped = 0;
     uint32_t step_dirty_mask = 0;
     int32_t  last_exact_prefix = 999;
@@ -208,6 +213,7 @@ struct Dsv41DeviceWorkspace {
     int32_t*         d_pg_idx = nullptr;          // [64]
     float*           d_pg_w = nullptr;            // [64]
     int32_t*         h_pg_idx = nullptr;          // pinned [64]
+    float*           h_pg_w = nullptr;            // pinned [64]
     int32_t*         d_exact_prefix = nullptr;    // [1] constant addr for CUDA-Graph-safe ghost-cold gating
     int32_t*         h_exact_prefix = nullptr;    // pinned [1]
     cudaEvent_t      ev_resolve = nullptr;
@@ -261,6 +267,19 @@ void launch_dsv41_hc_pre_rmsnorm(
     int T, int H, int hc,
     float* d_x_f32,          // nullable
     half* d_x_f16,           // nullable
+    cudaStream_t stream
+);
+
+// Analytical HC-comb lookahead pre-RMSNorm: applies w_eff[j] = sum_s pre[s] * comb[j * hc + s]
+// before attention completes so pre-gate routing runs in the exact Sinkhorn-mixed FFN basis.
+void launch_dsv41_hc_pre_comb_rmsnorm(
+    const float* d_h_f32,    // [T, hc, H]
+    const float* d_pre,      // [T, hc] (a_pre)
+    const float* d_comb,     // [T, hc*hc] (a_comb, indexed comb[j * hc + s])
+    const float* d_norm_w,   // [H] (ffn_norm)
+    float eps,
+    int T, int H, int hc,
+    half* d_x_f16,           // [T, H]
     cudaStream_t stream
 );
 
@@ -596,7 +615,8 @@ void launch_dsv41_moe_pregate_issue(
     Dsv41DeviceWorkspace& ws,
     const Dsv41DenseLayerWeights& lw,
     int n_routes, int max_prefetch,
-    cudaStream_t compute_stream
+    cudaStream_t compute_stream,
+    float min_weight = 0.0f
 );
 
 } // namespace dsv41
