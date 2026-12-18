@@ -435,11 +435,19 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
             if (opts.max_seq_len <= 131072) {
                 min_res += extra_k * (160ULL << 20);
             } else {
-                // 262K+ already reserves 3072 MiB; add a tighter delta to preserve static VRAM experts while keeping >= 180 base LRU slots.
-                min_res += extra_k * (96ULL << 20);
+                // 262K+ already reserves 3072 MiB; first 4K (4K->8K) fits mostly inside headroom, beyond 8K reserve 165 MiB/1K.
+                const size_t first4 = std::min<size_t>(extra_k, 4ULL);
+                const size_t rest = extra_k - first4;
+                min_res += first4 * (96ULL << 20) + rest * (168ULL << 20);
             }
         }
-        if (opts.max_seq_len <= 131072 && opts.prefill_chunk <= 4096 && lopt.vram_reserve_bytes > min_res) {
+        const int req_slots = std::clamp(opts.max_batch_slots, 1, 4);
+        if (req_slots > 1) {
+            const size_t per_slot_mib = (opts.max_seq_len <= 65536) ? 80ULL
+                                      : ((opts.max_seq_len <= 131072) ? 140ULL : 260ULL);
+            min_res += static_cast<size_t>(req_slots - 1) * (per_slot_mib << 20);
+        }
+        if (opts.max_seq_len <= 131072 && opts.prefill_chunk <= 4096 && req_slots == 1 && lopt.vram_reserve_bytes > min_res) {
             lopt.vram_reserve_bytes = min_res;
         } else if (lopt.vram_reserve_bytes < min_res) {
             lopt.vram_reserve_bytes = min_res;
@@ -2042,6 +2050,10 @@ Dsv41GenResult Dsv41Engine::generate(
     uint64_t gc_prev_gh = get_ghost_skipped();
     double gc_ema_cold = 0.0;
     while (static_cast<int>(res.gen_ids.size()) < params.max_tokens && kv_.pos < opts_.max_seq_len - 8) {
+        if (params.should_yield && params.should_yield->load(std::memory_order_acquire)) {
+            res.finish_reason = "yield";
+            break;
+        }
         const int prom_every = weights_.is_tp() ? 64 : 16;
         const int dst = res.decode_steps;
         const bool early_prom = weights_.is_tp() && (dst == 8 || dst == 20 || dst == 40) && (gc_ema_cold >= 0.14);
@@ -2268,10 +2280,63 @@ Dsv41GenResult Dsv41Engine::generate(
 
     const auto t_dec1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
-    if (use_pcache && no_imgs && !res.aborted && kv_.pos >= 64 && kv_.pos > N_prompt) {
+    if (use_pcache && no_imgs && !res.aborted && res.finish_reason != "yield" && kv_.pos >= 64 && kv_.pos > N_prompt) {
         save_prefix_snapshot_tp4(/*include_mid_ckpts=*/false, nullptr, /*pinned=*/false);
     }
     return res;
+}
+
+void Dsv41Engine::prefill_for_batch_slot(
+    int slot, const std::vector<int32_t>& prompt_tokens, int harness_prefix_tokens,
+    std::vector<float>& out_logits, int& out_cached, bool& out_photon
+) {
+    set_active_slot(slot);
+    out_cached = 0;
+    out_photon = false;
+    if (prompt_tokens.empty()) { reset(); return; }
+    const int N_prompt = static_cast<int>(prompt_tokens.size());
+    const bool use_pcache = weights_.is_tp() &&
+        !(std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') &&
+        prefix_cache_limit_bytes() > 0 && N_prompt >= 64;
+    int p_hit = 0;
+    if (use_pcache) {
+        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, &out_logits, -1);
+    }
+    out_cached = p_hit;
+    int cur_done = p_hit;
+    if (p_hit == 0) reset();
+    if (use_pcache && harness_prefix_tokens >= 256 && harness_prefix_tokens < N_prompt && cur_done < harness_prefix_tokens) {
+        prefill_prompt(prompt_tokens.data() + cur_done, harness_prefix_tokens - cur_done, out_logits, opts_.enable_photon);
+        const bool newly_pinned = save_prefix_snapshot_tp4(true, nullptr, true);
+        if (newly_pinned && !opts_.session_file.empty()) {
+            (void)save_prefix_ring_disk(opts_.session_file + ".harness", true, 1024ULL << 20);
+        }
+        cur_done = harness_prefix_tokens;
+    }
+    if (cur_done < N_prompt) {
+        out_photon = prefill_prompt(prompt_tokens.data() + cur_done, N_prompt - cur_done, out_logits, opts_.enable_photon);
+    }
+    if (weights_.is_tp() && !out_logits.empty()) {
+        live_last_logits_ = out_logits;
+        live_last_logits_pos_ = N_prompt;
+    }
+    if (use_pcache && N_prompt >= 64 && p_hit < N_prompt) {
+        save_prefix_snapshot_tp4(true, &out_logits, false);
+    }
+    if (weights_.is_tp() && pf_hist_valid_) {
+        warm_cache_from_prefill_tp4(p_hit == 0);
+    }
+}
+
+void Dsv41Engine::save_slot_prefix_cache(int slot) {
+    if (!weights_.is_tp()) return;
+    set_active_slot(slot);
+    const bool use_pcache =
+        !(std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') &&
+        prefix_cache_limit_bytes() > 0;
+    if (use_pcache && live_first_img_pos_ < 0 && kv_.pos >= 64) {
+        save_prefix_snapshot_tp4(false, nullptr, false);
+    }
 }
 
 } // namespace dsv41

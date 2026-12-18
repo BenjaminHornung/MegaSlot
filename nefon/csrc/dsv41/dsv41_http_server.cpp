@@ -385,6 +385,8 @@ Dsv41HttpServer::PreparedVisuals Dsv41HttpServer::prepare_visuals(const Dsv41Enc
         pol.allow_http = cfg_.vision_allow_http;
         pol.allow_local_file = cfg_.vision_allow_local_files;
 
+        acquire_exclusive();
+        struct ExclRel { Dsv41HttpServer* s; ~ExclRel() { s->release_exclusive(); } } excl_rel{this};
         std::lock_guard<std::mutex> glk(gen_mtx_);
         if (!vision_) {
             vision_ = std::make_unique<Dsv41VisionEncoder>();
@@ -482,11 +484,338 @@ Dsv41HttpServer::PreparedVisuals Dsv41HttpServer::prepare_visuals(const Dsv41Enc
 
 Dsv41HttpServer::~Dsv41HttpServer() {
     stop();
+    stop_batch_loop();
 }
 
 void Dsv41HttpServer::stop() {
     stop_requested_.store(true, std::memory_order_release);
+    yield_flag_.store(true, std::memory_order_release);
+    batch_cv_.notify_all();
     if (svr_) svr_->stop();
+}
+
+struct Dsv41HttpServer::BatchJob {
+    std::vector<int32_t> prompt_ids;
+    Dsv41GenParams params;
+    std::chrono::steady_clock::time_point enqueued_at;
+    std::chrono::steady_clock::time_point decode_start;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;
+    Dsv41GenResult res;
+    std::string error;
+    int slot = -1;
+    int32_t cur_tok = -1;
+    uint64_t rng = 0;
+    bool is_stop(int32_t tok, int32_t eos_id) const {
+        if (tok == eos_id) return true;
+        for (int32_t st : params.stop_token_ids) if (tok == st) return true;
+        return false;
+    }
+    void finish(const std::string& reason, const std::string& err = "") {
+        if (!res.gen_ids.empty() && decode_start.time_since_epoch().count() > 0 && res.decode_ms <= 0.0) {
+            res.decode_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - decode_start).count();
+        }
+        res.finish_reason = reason;
+        if (!err.empty()) error = err;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            done = true;
+        }
+        cv.notify_all();
+    }
+};
+
+void Dsv41HttpServer::acquire_exclusive() {
+    if (engine_.max_batch_slots() <= 1) return;
+    std::unique_lock<std::mutex> lk(batch_mtx_);
+    if (!batch_running_) return;
+    ++exclusive_waiters_;
+    yield_flag_.store(true, std::memory_order_release);
+    batch_cv_.notify_all();
+    excl_cv_.wait(lk, [&] { return batch_parked_ || !batch_running_; });
+}
+
+void Dsv41HttpServer::release_exclusive() {
+    if (engine_.max_batch_slots() <= 1) return;
+    std::lock_guard<std::mutex> lk(batch_mtx_);
+    if (exclusive_waiters_ > 0) --exclusive_waiters_;
+    batch_cv_.notify_all();
+}
+
+void Dsv41HttpServer::start_batch_loop() {
+    if (engine_.max_batch_slots() <= 1) return;
+    std::lock_guard<std::mutex> lk(batch_mtx_);
+    if (batch_running_) return;
+    batch_stop_ = false;
+    batch_parked_ = false;
+    batch_running_ = true;
+    batch_thread_ = std::thread([this]() { batch_loop(); });
+}
+
+void Dsv41HttpServer::stop_batch_loop() {
+    {
+        std::lock_guard<std::mutex> lk(batch_mtx_);
+        if (!batch_running_) return;
+        batch_stop_ = true;
+        yield_flag_.store(true, std::memory_order_release);
+    }
+    batch_cv_.notify_all();
+    if (batch_thread_.joinable()) batch_thread_.join();
+    std::lock_guard<std::mutex> lk(batch_mtx_);
+    batch_running_ = false;
+    batch_parked_ = true;
+    excl_cv_.notify_all();
+}
+
+void Dsv41HttpServer::batch_loop() {
+    const int max_b = engine_.max_batch_slots();
+    const int32_t eos_id = tok_.eos_token_id();
+    const int vocab = engine_.config().vocab_size;
+    const int max_seq = engine_.options().max_seq_len;
+    std::vector<std::shared_ptr<BatchJob>> active(static_cast<size_t>(max_b));
+    int active_cnt = 0;
+
+    auto finish_slot = [&](int s, const std::string& reason, const std::string& err = "", bool save_pc = true) {
+        auto job = active[s];
+        if (!job) return;
+        if (save_pc && err.empty() && !job->res.aborted) {
+            try { engine_.save_slot_prefix_cache(s); } catch (...) {}
+        }
+        job->finish(reason, err);
+        active[s].reset();
+        --active_cnt;
+        active_batch_.store(active_cnt, std::memory_order_relaxed);
+    };
+
+    while (true) {
+        std::shared_ptr<BatchJob> solo_job;
+        {
+            std::unique_lock<std::mutex> lk(batch_mtx_);
+            while (active_cnt == 0 && (pending_.empty() || exclusive_waiters_ > 0) && !batch_stop_) {
+                batch_parked_ = true;
+                busy_.store(false, std::memory_order_relaxed);
+                excl_cv_.notify_all();
+                batch_cv_.wait(lk, [&] {
+                    return batch_stop_ || (!pending_.empty() && exclusive_waiters_ == 0);
+                });
+                batch_parked_ = false;
+            }
+            if (batch_stop_ && active_cnt == 0) {
+                while (!pending_.empty()) {
+                    auto j = pending_.front(); pending_.pop_front();
+                    j->res.aborted = true;
+                    j->finish("abort", "Server shutting down");
+                }
+                batch_parked_ = true;
+                excl_cv_.notify_all();
+                break;
+            }
+
+            // Fast solo path: 0 active, exactly 1 pending, no exclusive waiter -> run full native generate() (DSpark + Suffix-Draft!)
+            if (active_cnt == 0 && pending_.size() == 1 && exclusive_waiters_ == 0 && !batch_stop_) {
+                solo_job = std::move(pending_.front());
+                pending_.pop_front();
+                yield_flag_.store(false, std::memory_order_release);
+                busy_.store(true, std::memory_order_relaxed);
+                active_batch_.store(1, std::memory_order_relaxed);
+            }
+        }
+
+        if (solo_job) {
+            try {
+                engine_.set_active_slot(0);
+                Dsv41GenParams sp = solo_job->params;
+                sp.should_yield = &yield_flag_;
+                solo_job->res = engine_.generate(solo_job->prompt_ids, sp);
+                if (solo_job->res.finish_reason == "yield" && !solo_job->res.gen_ids.empty() && !batch_stop_) {
+                    solo_job->slot = 0;
+                    solo_job->cur_tok = solo_job->res.gen_ids.back();
+                    solo_job->decode_start = std::chrono::steady_clock::now();
+                    solo_job->rng = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(
+                        std::chrono::steady_clock::now().time_since_epoch().count());
+                    active[0] = solo_job;
+                    active_cnt = 1;
+                } else {
+                    solo_job->finish(solo_job->res.finish_reason);
+                    active_batch_.store(0, std::memory_order_relaxed);
+                }
+            } catch (const std::exception& ex) {
+                solo_job->finish("error", ex.what());
+                active_batch_.store(0, std::memory_order_relaxed);
+            } catch (...) {
+                solo_job->finish("error", "Unknown generation error");
+                active_batch_.store(0, std::memory_order_relaxed);
+            }
+            continue;
+        }
+
+        // Admit pending jobs into free slots using prefix-locality + anti-starvation scheduling
+        while (!batch_stop_) {
+            int free_s = -1;
+            for (int s = 0; s < max_b; ++s) { if (!active[s]) { free_s = s; break; } }
+            if (free_s < 0) break;
+            std::shared_ptr<BatchJob> next_job;
+            {
+                std::lock_guard<std::mutex> lk(batch_mtx_);
+                if (exclusive_waiters_ > 0 || pending_.empty()) break;
+                const auto now = std::chrono::steady_clock::now();
+                size_t best_i = 0;
+                double best_score = -1.0;
+                for (size_t i = 0; i < pending_.size(); ++i) {
+                    const double age_ms = std::chrono::duration<double, std::milli>(now - pending_[i]->enqueued_at).count();
+                    const double pfx = static_cast<double>(engine_.prefix_match_len(pending_[i]->prompt_ids));
+                    const double sc = pfx + age_ms * 0.5;
+                    if (sc > best_score) { best_score = sc; best_i = i; }
+                }
+                next_job = std::move(pending_[best_i]);
+                pending_.erase(pending_.begin() + static_cast<ptrdiff_t>(best_i));
+                busy_.store(true, std::memory_order_relaxed);
+            }
+            try {
+                const auto tp0 = std::chrono::steady_clock::now();
+                std::vector<float> logits;
+                int cached = 0; bool used_photon = false;
+                engine_.prefill_for_batch_slot(free_s, next_job->prompt_ids, next_job->params.harness_prefix_tokens,
+                                               logits, cached, used_photon);
+                next_job->res.prefill_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tp0).count();
+                next_job->res.prompt_tokens = static_cast<int>(next_job->prompt_ids.size());
+                next_job->res.cached_prompt_tokens = cached;
+                next_job->res.used_photon = used_photon;
+                next_job->rng = 0x9E3779B97F4A7C15ULL;
+                if (next_job->params.temperature > 1e-6f) {
+                    next_job->rng ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())
+                                   * 0xBF58476D1CE4E5B9ULL + static_cast<uint64_t>(next_job->prompt_ids.size());
+                }
+                const int32_t tok0 = Dsv41Engine::sample_logits(
+                    logits.data(), vocab, next_job->params.temperature,
+                    next_job->params.top_p, next_job->params.top_k, next_job->rng);
+                next_job->res.gen_ids.push_back(tok0);
+                if (next_job->params.on_token && !next_job->params.on_token(tok0)) {
+                    next_job->res.aborted = true;
+                    next_job->finish("abort");
+                    continue;
+                }
+                if (next_job->is_stop(tok0, eos_id)) { next_job->finish("stop"); continue; }
+                if (static_cast<int>(next_job->res.gen_ids.size()) >= next_job->params.max_tokens) {
+                    next_job->finish("length"); continue;
+                }
+                next_job->slot = free_s;
+                next_job->cur_tok = tok0;
+                next_job->decode_start = std::chrono::steady_clock::now();
+                active[free_s] = std::move(next_job);
+                ++active_cnt;
+                active_batch_.store(active_cnt, std::memory_order_relaxed);
+            } catch (const std::exception& ex) {
+                next_job->finish("error", ex.what());
+            } catch (...) {
+                next_job->finish("error", "Unknown prefill error");
+            }
+        }
+
+        if (active_cnt == 0) continue;
+
+        int step_slots[4] = {};
+        int32_t step_toks[4] = {};
+        int B = 0;
+        bool all_greedy = true;
+        for (int s = 0; s < max_b; ++s) {
+            if (!active[s]) continue;
+            if (batch_stop_) { active[s]->res.aborted = true; finish_slot(s, "abort", "", false); continue; }
+            step_slots[B] = s;
+            step_toks[B] = active[s]->cur_tok;
+            if (active[s]->params.temperature > 1e-6f) all_greedy = false;
+            ++B;
+        }
+        if (B == 0) continue;
+
+        int32_t out_arg[4] = {};
+        std::vector<float> out_logits;
+        const auto td0 = std::chrono::steady_clock::now();
+        try {
+            engine_.decode_batch_tp4(step_slots, step_toks, B, all_greedy, out_arg, all_greedy ? nullptr : &out_logits);
+        } catch (const std::exception& ex) {
+            for (int b = 0; b < B; ++b) finish_slot(step_slots[b], "error", ex.what(), false);
+            continue;
+        } catch (...) {
+            for (int b = 0; b < B; ++b) finish_slot(step_slots[b], "error", "Unknown decode error", false);
+            continue;
+        }
+        const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+        for (int b = 0; b < B; ++b) {
+            const int s = step_slots[b];
+            auto& job = active[s];
+            job->res.decode_ms += step_ms;
+            ++job->res.decode_steps;
+            const int32_t nxt = all_greedy
+                ? out_arg[b]
+                : Dsv41Engine::sample_logits(out_logits.data() + static_cast<size_t>(b) * vocab, vocab,
+                                             job->params.temperature, job->params.top_p, job->params.top_k, job->rng);
+            job->res.gen_ids.push_back(nxt);
+            if (job->params.on_token && !job->params.on_token(nxt)) {
+                job->res.aborted = true;
+                finish_slot(s, "abort", "", false);
+                continue;
+            }
+            if (job->is_stop(nxt, eos_id)) { finish_slot(s, "stop"); continue; }
+            if (static_cast<int>(job->res.gen_ids.size()) >= job->params.max_tokens ||
+                engine_.slot_pos(s) >= max_seq - 8) {
+                finish_slot(s, "length");
+                continue;
+            }
+            job->cur_tok = nxt;
+        }
+    }
+}
+
+Dsv41GenResult Dsv41HttpServer::execute_generation(
+    const std::vector<int32_t>& prompt_ids,
+    Dsv41GenParams params,
+    std::vector<int> ov_pos,
+    std::vector<__nv_bfloat16> ov_rows
+) {
+    if (engine_.max_batch_slots() > 1 && ov_pos.empty()) {
+        auto job = std::make_shared<BatchJob>();
+        job->prompt_ids = prompt_ids;
+        job->params = std::move(params);
+        job->enqueued_at = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(batch_mtx_);
+            if (batch_running_ && !batch_stop_) {
+                pending_.push_back(job);
+                yield_flag_.store(true, std::memory_order_release);
+                batch_cv_.notify_all();
+            } else {
+                job->finish("error", "Batch scheduler not running");
+                throw std::runtime_error(job->error);
+            }
+        }
+        std::unique_lock<std::mutex> jlk(job->mtx);
+        job->cv.wait(jlk, [&] { return job->done; });
+        if (!job->error.empty()) throw std::runtime_error(job->error);
+        return std::move(job->res);
+    }
+
+    acquire_exclusive();
+    struct ExclRel { Dsv41HttpServer* s; ~ExclRel() { s->release_exclusive(); } } excl_rel{this};
+    std::lock_guard<std::mutex> lk(gen_mtx_);
+    busy_.store(true);
+    engine_.set_active_slot(0);
+    Dsv41GenResult r;
+    try {
+        if (!ov_pos.empty()) engine_.set_embed_overrides(std::move(ov_pos), std::move(ov_rows));
+        r = engine_.generate(prompt_ids, params);
+        engine_.clear_embed_overrides();
+    } catch (...) {
+        engine_.clear_embed_overrides();
+        busy_.store(false);
+        throw;
+    }
+    busy_.store(false);
+    return r;
 }
 
 void Dsv41HttpServer::run() {
@@ -538,6 +867,7 @@ void Dsv41HttpServer::run() {
         if (engine_.weights().is_tp()) feats.push_back("tp4");
         if (engine_.options().enable_dspark && engine_.weights().num_mtp_layers() == 3) feats.push_back("dspark_mtp");
         if (vision_available_) feats.push_back("vision_tower");
+        if (engine_.max_batch_slots() > 1) feats.push_back("continuous_batching");
         json j = {
             {"status", "ok"},
             {"engine", "nefon-dsv41"},
@@ -548,6 +878,9 @@ void Dsv41HttpServer::run() {
             {"tp_ranks", engine_.weights().is_tp() ? 4 : 1},
             {"features", feats},
             {"busy", busy_.load()},
+            {"max_batch_slots", engine_.max_batch_slots()},
+            {"active_batch", active_batch_.load()},
+            {"prefill_chunk", engine_.options().prefill_chunk},
             {"vision_enabled", vision_available_},
             {"vision_max_attachments", cfg_.vision_max_attachments},
             {"vision_cache_hits", vision_cache_hits_.load()},
@@ -671,27 +1004,18 @@ void Dsv41HttpServer::run() {
         if (!stream) {
             Dsv41GenResult r;
             std::string raw_out;
-            {
-                std::lock_guard<std::mutex> lk(gen_mtx_);
-                busy_.store(true);
-                params.on_token = [&](int32_t tid) -> bool {
-                    if (stop_requested_.load(std::memory_order_acquire)) return false;
-                    if (tid == tok_.eos_token_id()) return true;
-                    raw_out += tok_.decode_token(tid);
-                    size_t cut = std::string::npos;
-                    if (!stops.empty() && match_stop_sequence(raw_out, stops, cut)) {
-                        raw_out.resize(cut);
-                        return false;
-                    }
-                    return true;
-                };
-                try {
-                    if (!sp_ov_pos->empty()) engine_.set_embed_overrides(std::move(*sp_ov_pos), std::move(*sp_ov_rows));
-                    r = engine_.generate(prompt_ids, params);
-                    engine_.clear_embed_overrides();
-                } catch (...) { engine_.clear_embed_overrides(); busy_.store(false); throw; }
-                busy_.store(false);
-            }
+            params.on_token = [&](int32_t tid) -> bool {
+                if (stop_requested_.load(std::memory_order_acquire)) return false;
+                if (tid == tok_.eos_token_id()) return true;
+                raw_out += tok_.decode_token(tid);
+                size_t cut = std::string::npos;
+                if (!stops.empty() && match_stop_sequence(raw_out, stops, cut)) {
+                    raw_out.resize(cut);
+                    return false;
+                }
+                return true;
+            };
+            r = execute_generation(prompt_ids, params, std::move(*sp_ov_pos), std::move(*sp_ov_rows));
             total_prompt_tokens_.fetch_add(prompt_ids.size());
             total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
             total_output_tokens_.fetch_add(r.gen_ids.size());
@@ -753,8 +1077,6 @@ void Dsv41HttpServer::run() {
                 };
                 auto st = std::make_shared<StreamState>();
                 std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage, sp_ov_pos, sp_ov_rows]() mutable {
-                    std::lock_guard<std::mutex> lk(gen_mtx_);
-                    busy_.store(true);
                     DsmlStreamParser parser(in_thinking, call_prefix);
                     std::string raw_acc;
                     int next_tc_idx = 0;
@@ -809,11 +1131,8 @@ void Dsv41HttpServer::run() {
                     };
                     Dsv41GenResult r;
                     try {
-                        if (!sp_ov_pos->empty()) engine_.set_embed_overrides(std::move(*sp_ov_pos), std::move(*sp_ov_rows));
-                        r = engine_.generate(prompt_ids, params);
+                        r = execute_generation(prompt_ids, params, std::move(*sp_ov_pos), std::move(*sp_ov_rows));
                     } catch (...) {}
-                    engine_.clear_embed_overrides();
-                    busy_.store(false);
                     emit_events(parser.finish());
                     total_prompt_tokens_.fetch_add(prompt_ids.size());
                     total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
@@ -949,28 +1268,19 @@ void Dsv41HttpServer::run() {
             Dsv41GenResult r;
             std::string raw_out;
             bool hit_stop_seq = false;
-            {
-                std::lock_guard<std::mutex> lk(gen_mtx_);
-                busy_.store(true);
-                params.on_token = [&](int32_t tid) -> bool {
-                    if (stop_requested_.load(std::memory_order_acquire)) return false;
-                    if (tid == tok_.eos_token_id()) return true;
-                    raw_out += tok_.decode_token(tid);
-                    size_t cut = std::string::npos;
-                    if (!stops.empty() && match_stop_sequence(raw_out, stops, cut)) {
-                        raw_out.resize(cut);
-                        hit_stop_seq = true;
-                        return false;
-                    }
-                    return true;
-                };
-                try {
-                    if (!sp_ov_pos->empty()) engine_.set_embed_overrides(std::move(*sp_ov_pos), std::move(*sp_ov_rows));
-                    r = engine_.generate(prompt_ids, params);
-                    engine_.clear_embed_overrides();
-                } catch (...) { engine_.clear_embed_overrides(); busy_.store(false); throw; }
-                busy_.store(false);
-            }
+            params.on_token = [&](int32_t tid) -> bool {
+                if (stop_requested_.load(std::memory_order_acquire)) return false;
+                if (tid == tok_.eos_token_id()) return true;
+                raw_out += tok_.decode_token(tid);
+                size_t cut = std::string::npos;
+                if (!stops.empty() && match_stop_sequence(raw_out, stops, cut)) {
+                    raw_out.resize(cut);
+                    hit_stop_seq = true;
+                    return false;
+                }
+                return true;
+            };
+            r = execute_generation(prompt_ids, params, std::move(*sp_ov_pos), std::move(*sp_ov_rows));
             total_prompt_tokens_.fetch_add(prompt_ids.size());
             total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
             total_output_tokens_.fetch_add(r.gen_ids.size());
@@ -1021,8 +1331,6 @@ void Dsv41HttpServer::run() {
                 };
                 auto st = std::make_shared<StreamState>();
                 std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking, sp_ov_pos, sp_ov_rows]() mutable {
-                    std::lock_guard<std::mutex> lk(gen_mtx_);
-                    busy_.store(true);
                     auto qev = [&](const std::string& ev_name, const json& data) {
                         std::lock_guard<std::mutex> qlk(st->mtx);
                         st->chunks.push_back("event: " + ev_name + "\ndata: " + safe_dump(data) + "\n\n");
@@ -1084,11 +1392,8 @@ void Dsv41HttpServer::run() {
                     };
                     Dsv41GenResult r;
                     try {
-                        if (!sp_ov_pos->empty()) engine_.set_embed_overrides(std::move(*sp_ov_pos), std::move(*sp_ov_rows));
-                        r = engine_.generate(prompt_ids, params);
+                        r = execute_generation(prompt_ids, params, std::move(*sp_ov_pos), std::move(*sp_ov_rows));
                     } catch (...) {}
-                    engine_.clear_embed_overrides();
-                    busy_.store(false);
                     emit_ev(parser.finish());
                     close_blk();
                     total_prompt_tokens_.fetch_add(prompt_ids.size());
@@ -1161,12 +1466,15 @@ void Dsv41HttpServer::run() {
         (void)engine_.load_prefix_ring_disk(sf + ".harness");
     }
 
-    std::printf("[nefon-serve] DeepSeek-V4.1 HTTP server listening on http://%s:%d (auth=%s, sse_keepalive=15s, prefix_cache=%.1f GiB, session_resume=%s)\n",
+    start_batch_loop();
+    std::printf("[nefon-serve] DeepSeek-V4.1 HTTP server listening on http://%s:%d (auth=%s, sse_keepalive=15s, max_batch=%d, prefill_chunk=%d, vision_max=%d, prefix_cache=%.1f GiB, session_resume=%s)\n",
                 cfg_.host.c_str(), cfg_.port, required_api_key.empty() ? "disabled" : "NEFON_API_KEY",
+                engine_.max_batch_slots(), engine_.options().prefill_chunk, cfg_.vision_max_attachments,
                 engine_.prefix_cache_limit_bytes() / (1024.0 * 1024.0 * 1024.0),
                 sf.empty() ? "off" : sf.c_str());
     std::fflush(stdout);
     svr_->listen(cfg_.host, cfg_.port);
+    stop_batch_loop();
 
     if (!sf.empty()) {
         std::lock_guard<std::mutex> lk(gen_mtx_);

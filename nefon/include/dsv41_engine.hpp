@@ -41,6 +41,7 @@ struct Dsv41EngineOptions {
     bool verbose = true;
     size_t prefix_cache_bytes = 16384ULL << 20; // 0 = disabled (--no-prefix-ring); env NEFON_DSV41_PREFIX_CACHE_MIB overrides
     std::string session_file;      // optional disk persistence file (--session-resume / --prefix-ring-file)
+    int max_batch_slots = 1;       // 1..4 concurrent KV slots for lockstep batched decode (--max-batch)
 };
 
 struct Dsv41GenParams {
@@ -52,6 +53,7 @@ struct Dsv41GenParams {
     int harness_prefix_tokens = 0; // if >= 256 and < N, pin an exact full-ring snapshot at this boundary
     std::vector<int32_t> stop_token_ids;
     std::function<bool(int32_t token_id)> on_token;
+    const std::atomic<bool>* should_yield = nullptr; // optional: return finish_reason="yield" after current step (keeps KV intact)
 };
 
 struct Dsv41GenResult {
@@ -194,6 +196,17 @@ public:
     const Dsv41Config& config() const { return weights_.config(); }
     const Dsv41EngineOptions& options() const { return opts_; }
     const Dsv41KvState& kv_state() const { return kv_; }
+    int max_batch_slots() const { return max_batch_slots_; }
+    int active_slot() const { return active_slot_; }
+    void set_active_slot(int slot);
+    size_t prefix_match_len(const std::vector<int32_t>& prompt_tokens) const;
+    void prefill_for_batch_slot(int slot, const std::vector<int32_t>& prompt_tokens, int harness_prefix_tokens,
+                                std::vector<float>& out_logits, int& out_cached, bool& out_photon);
+    void save_slot_prefix_cache(int slot);
+    void decode_batch_tp4(const int* slots, const int32_t* tokens, int B, bool all_greedy,
+                          int32_t* out_argmax, std::vector<float>* out_logits);
+    int slot_pos(int slot) const;
+    void invalidate_slot_live_logits();
     void print_tp4_graph_stats() const;
     void save_hot_profile(const std::string& path);
     uint64_t get_pg_issued() const { return ws_.empty() ? 0 : ws_[0].stat_pg_issued; }
@@ -391,6 +404,20 @@ private:
 
     Dsv41Tp4Comm tp4_comm_;
     Dsv41KvState tp_kv_[4];
+    struct BatchSlotState {
+        Dsv41KvState tp_kv[4];
+        float** d_ring_ptrs[4] = {};
+        float** d_bak_ptrs[4] = {};
+        int pos = 0;
+        int dspark_pos = 0;
+        std::vector<int32_t> token_history;
+        std::vector<float> live_last_logits;
+        int live_last_logits_pos = -1;
+        int live_first_img_pos = -1;
+    };
+    int max_batch_slots_ = 1;
+    int active_slot_ = 0;
+    std::vector<BatchSlotState> batch_slots_;
     __nv_bfloat16* h_embed_stage_ = nullptr;
     int32_t* h_argmax_pin_ = nullptr;
     float** d_ring_ptrs_[4] = {};

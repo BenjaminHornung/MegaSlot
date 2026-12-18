@@ -6,10 +6,13 @@
 #include "http_server.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -84,6 +87,30 @@ private:
     };
     // Safe to call without holding gen_mtx_; acquires gen_mtx_ only when an image cache miss requires GPU encoding.
     PreparedVisuals prepare_visuals(const Dsv41EncodedPrompt& ep);
+
+    // Continuous batching + prefix-locality scheduler (active when engine_.max_batch_slots() > 1).
+    struct BatchJob;
+    std::mutex batch_mtx_;
+    std::condition_variable batch_cv_;
+    std::condition_variable excl_cv_;
+    std::deque<std::shared_ptr<BatchJob>> pending_;
+    std::thread batch_thread_;
+    bool batch_running_ = false;
+    bool batch_stop_ = false;
+    bool batch_parked_ = true;
+    int exclusive_waiters_ = 0;
+    std::atomic<bool> yield_flag_{false};
+    std::atomic<int> active_batch_{0};
+    void start_batch_loop();
+    void stop_batch_loop();
+    void batch_loop();
+    void acquire_exclusive();
+    void release_exclusive();
+    Dsv41GenResult execute_generation(
+        const std::vector<int32_t>& prompt_ids,
+        Dsv41GenParams params,
+        std::vector<int> ov_pos,
+        std::vector<__nv_bfloat16> ov_rows);
 };
 
 } // namespace dsv41

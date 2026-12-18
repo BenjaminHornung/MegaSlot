@@ -80,6 +80,9 @@ int main(int argc, char** argv) {
             if (opt.prefill_chunk > 0) {
                 dopt.prefill_chunk = opt.prefill_chunk;
             }
+            if (opt.ecfg.max_batch_slots > 0) {
+                dopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
+            }
             dopt.enable_dspark = (std::getenv("NEFON_NO_DSPARK") == nullptr);
             dopt.enable_photon = (opt.prefill_profile != "default" &&
                                   opt.prefill_profile != "exact");
