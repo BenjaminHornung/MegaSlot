@@ -77,6 +77,7 @@ set(NEFON_GPU_SOURCES
     csrc/inkling2/inkling2_weights.cu
     csrc/dsv41/dsv41_weights.cu
     csrc/dsv41/dsv41_kernels.cu
+    csrc/dsv41/dsv41_tp4_comm.cu
     csrc/dsv41/dsv41_engine.cu
     csrc/inkling2/inkling2_engine.cu
     csrc/inkling2/inkling2_dspark.cu
@@ -390,6 +391,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_dsv41_radix_topk_500k PRIVATE nefon_core)
     add_test(NAME dsv41_radix_topk_500k COMMAND test_dsv41_radix_topk_500k)
     set_tests_properties(dsv41_radix_topk_500k PROPERTIES LABELS "gpu")
+
+    add_executable(test_dsv41_tp4_allreduce tests/test_dsv41_tp4_allreduce.cu)
+    target_link_libraries(test_dsv41_tp4_allreduce PRIVATE nefon_core)
+    add_test(NAME dsv41_tp4_allreduce COMMAND test_dsv41_tp4_allreduce)
+    set_tests_properties(dsv41_tp4_allreduce PROPERTIES LABELS "gpu")
 
     add_executable(test_dsv41_kernels tests/test_dsv41_kernels.cu)
     target_link_libraries(test_dsv41_kernels PRIVATE nefon_core)

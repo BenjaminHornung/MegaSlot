@@ -1,0 +1,80 @@
+#pragma once
+// Zero-copy host-mapped GPU-driven TP=4 AllReduce / Broadcast / Argmax (works with canAccessPeer == 0
+// on GeForce RTX 3090 and is 100% CUDA-Graph capturable via per-CTA monotonic device sequence counters).
+
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace hf {
+namespace dsv41 {
+
+struct alignas(64) Tp4FlagSlot {
+    uint32_t seq;
+    uint32_t pad[15];
+};
+
+class Dsv41Tp4Comm {
+public:
+    static constexpr int kRanks = 4;
+    static constexpr int kSlots = 16;          // power of 2; >= 4 guarantees zero overwrite race
+    static constexpr int kMaxCtas = 20;        // 20 * 256 = 5120 (H)
+    static constexpr int kMaxTokensFast = 16;  // zero-sync mapped fast path for decode/verify
+    static constexpr int kHidden = 5120;
+    static constexpr int kMaxArgmaxTokens = 16;
+
+    Dsv41Tp4Comm() = default;
+    ~Dsv41Tp4Comm() { release(); }
+
+    Dsv41Tp4Comm(const Dsv41Tp4Comm&) = delete;
+    Dsv41Tp4Comm& operator=(const Dsv41Tp4Comm&) = delete;
+
+    void init(const int gpu_ids[kRanks], int max_chunk_tokens = 4096);
+    void release();
+    bool initialized() const { return init_; }
+
+    // Fast path (T <= 16, H == 5120): sums in_f32[T, H] across 4 ranks -> out_f32[T, H] (may alias in_f32).
+    // Must be called for all 4 ranks without intervening host synchronizations between ranks.
+    void allreduce_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream);
+
+    // Fused AllReduce + HyperConnection post-residual update:
+    //   y[t, d] = sum_r d_in_r[t, d]
+    //   h[t, s, d] = post[t, s] * y[t, d] + sum_k comb[t, s, k] * h[t, k, d]
+    void allreduce_hc_post_f32(
+        int rank, const float* d_in, float* d_h,
+        const float* d_post, const float* d_comb,
+        int T, int hc, cudaStream_t stream
+    );
+
+    // Fast broadcast of arbitrary float buffer (n_floats <= kMaxTokensFast * 4 * kHidden) from src_rank to all ranks.
+    void broadcast_f32(int rank, int src_rank, const float* d_src, float* d_dst, int n_floats, cudaStream_t stream);
+
+    // Large-T chunked AllReduce (T > 16, e.g. prefill chunks up to max_chunk_tokens):
+    // uses the same zero-sync mapped ring across 4 GPUs (or tiled chunks of 256 tokens).
+    void allreduce_large_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream);
+
+    // Sharded vocab greedy argmax across 4 GPUs (each rank passes local logits [T, local_vocab]).
+    // Writes winning (float val, int32_t global_id) into out_gid_host[T] via mapped buffer (syncs once on caller if needed).
+    void argmax_sharded_f32(
+        int rank, const float* d_logits, int T, int local_vocab, int vocab_offset,
+        int32_t* d_out_gid, float* d_out_val, cudaStream_t stream
+    );
+
+private:
+    bool init_ = false;
+    bool hugetlb_ = false;
+    int gpus_[kRanks] = {};
+    size_t host_bytes_ = 0;
+    void* h_base_ = nullptr;
+    void* d_base_[kRanks] = {};
+    uint32_t* d_cta_seq_[kRanks] = {}; // [kMaxCtas] in each GPU VRAM (CUDA-Graph safe)
+    int large_tile_t_ = 128;
+
+    size_t off_flags_ = 0;
+    size_t off_data_ = 0;
+    size_t off_large_flags_ = 0;
+    size_t off_large_data_ = 0;
+    size_t off_argmax_ = 0;
+};
+
+} // namespace dsv41
+} // namespace hf
