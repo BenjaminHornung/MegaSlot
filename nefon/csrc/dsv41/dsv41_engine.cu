@@ -2059,7 +2059,7 @@ Dsv41GenResult Dsv41Engine::generate(
         // when cold-miss rate is high, raise threshold to skip speculative tails that thrash DDR4.
         if (use_spec && weights_.is_tp() && res.spec_steps > 0 && (res.spec_steps % 8 == 0)) {
             const char* ac = std::getenv("NEFON_DSV41_ADAPT_CONF");
-            if (ac && ac[0] == '1') {
+            if (!(ac && ac[0] == '0')) {
                 uint64_t vh = 0, lh = 0, cm = 0;
                 get_moe_stats(vh, lh, cm);
                 const uint64_t dt = (vh - ac_prev_vh) + (lh - ac_prev_lh) + (cm - ac_prev_cm);

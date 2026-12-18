@@ -1500,7 +1500,7 @@ void Dsv41Engine::run_layer_range_tp4(
             if (T >= 2048 && !lw.expert_host_ptrs.empty() && weights_.host_expert_count() > 0 && ws_[r].lru.capacity >= 64) {
                 static const int env_preissue = []() {
                     const char* p = std::getenv("NEFON_DSV41_PREFILL_PREISSUE");
-                    return (p && p[0] != '\0') ? std::max(0, std::atoi(p)) : 128;
+                    return (p && p[0] != '\0') ? std::max(0, std::atoi(p)) : 0;
                 }();
                 const int max_pre = std::min(env_preissue, ws_[r].lru.capacity - 48);
                 int issued_pre = 0;
