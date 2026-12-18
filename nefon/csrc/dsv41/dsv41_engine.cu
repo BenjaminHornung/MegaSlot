@@ -1856,6 +1856,9 @@ Dsv41GenResult Dsv41Engine::generate(
 
     uint64_t prev_vh = 0, prev_lh = 0, prev_cm = 0;
     get_moe_stats(prev_vh, prev_lh, prev_cm);
+    uint64_t ac_prev_vh = prev_vh, ac_prev_lh = prev_lh, ac_prev_cm = prev_cm;
+    const float saved_conf_th = opts_.dspark_conf_threshold;
+    struct ConfThGuard { float& dst; float val; ~ConfThGuard() { dst = val; } } conf_guard{opts_.dspark_conf_threshold, saved_conf_th};
     while (static_cast<int>(res.gen_ids.size()) < params.max_tokens && kv_.pos < opts_.max_seq_len - 8) {
         const int prom_every = weights_.is_tp() ? 64 : 16;
         if (res.decode_steps > 0 && (res.decode_steps % prom_every == 0) &&
@@ -1868,22 +1871,22 @@ Dsv41GenResult Dsv41Engine::generate(
             }
             prev_cm = cm;
         }
-        // 100% lossless adaptive VRAM-aware DSpark confidence threshold (opt-out NEFON_DSV41_ADAPT_CONF=0):
+        // 100% lossless adaptive VRAM-aware DSpark confidence threshold (opt-in NEFON_DSV41_ADAPT_CONF=1):
         // when cold-miss rate is high, raise threshold to skip speculative tails that thrash DDR4.
         if (use_spec && weights_.is_tp() && res.spec_steps > 0 && (res.spec_steps % 8 == 0)) {
             const char* ac = std::getenv("NEFON_DSV41_ADAPT_CONF");
             if (ac && ac[0] == '1') {
                 uint64_t vh = 0, lh = 0, cm = 0;
                 get_moe_stats(vh, lh, cm);
-                const uint64_t dt = (vh - prev_vh) + (lh - prev_lh) + (cm - prev_cm);
-                const uint64_t dc = (cm >= prev_cm) ? (cm - prev_cm) : 0;
+                const uint64_t dt = (vh - ac_prev_vh) + (lh - ac_prev_lh) + (cm - ac_prev_cm);
+                const uint64_t dc = (cm >= ac_prev_cm) ? (cm - ac_prev_cm) : 0;
                 if (dt >= 400) {
                     const double cr = static_cast<double>(dc) / static_cast<double>(dt);
                     if (cr > 0.14) opts_.dspark_conf_threshold = 0.58f;
                     else if (cr > 0.08) opts_.dspark_conf_threshold = 0.48f;
                     else opts_.dspark_conf_threshold = 0.35f;
                 }
-                prev_vh = vh; prev_lh = lh;
+                ac_prev_vh = vh; ac_prev_lh = lh; ac_prev_cm = cm;
             }
         }
         if (!use_spec) {

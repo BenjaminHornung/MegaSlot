@@ -172,9 +172,9 @@ int main(int argc, char** argv) {
                         kl, p1, af, ab, ms_f, doc.size()*1000.0/ms_f, ms_b, doc.size()*1000.0/ms_b);
         }
 
-        // 3) Quest Adaptive DSA vs exact (NO_ADAPT_DSA=1) KL at 65536 (if max_seq allows)
-        if (max_seq >= 66000 && max_500k_len >= 65536) {
-            auto doc = build_doc(65000, "QUEST64K");
+        // 3) Quest Adaptive DSA vs exact (NO_ADAPT_DSA=1) KL at 136000 (threshold is 131072; >=135168 activates Quest2 too)
+        if (max_seq >= 138000 && max_500k_len >= 131072) {
+            auto doc = build_doc(136000, "QUEST136K");
             auto q = engine.tokenizer().encode("\nQuestion: What is VAULT-BRAVO? Reply only with passcode.<｜Assistant｜></think>", false);
             doc.insert(doc.end(), q.begin(), q.end());
             std::vector<float> le, lq;
@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
             double ms_q = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             double kl=0, p1=0; int32_t ae=0, aq=0;
             compute_kl_metrics(le.data(), lq.data(), V, kl, p1, ae, aq);
-            std::printf("[QUEST 64K vs EXACT] KL=%.8f p1=%.4f arg=%d/%d | exact=%.1f ms (%.0f tok/s) vs quest=%.1f ms (%.0f tok/s)\n",
+            std::printf("[QUEST 136K vs EXACT] KL=%.8f p1=%.4f arg=%d/%d | exact=%.1f ms (%.0f tok/s) vs quest=%.1f ms (%.0f tok/s)\n",
                         kl, p1, ae, aq, ms_e, doc.size()*1000.0/ms_e, ms_q, doc.size()*1000.0/ms_q);
         }
 
@@ -225,6 +225,20 @@ int main(int argc, char** argv) {
             if (full_model && hits < 6) {
                 std::printf("[WARN] Recall %d/6 at L=%d\n", hits, L);
             }
+        }
+        if (full_model && engine.weights().has_hot_profile()) {
+            engine.clear_prefix_cache();
+            auto chat = engine.tokenizer().format_chat({{"user", "Write a detailed essay (about 800 words) on why mixture-of-experts architectures changed local LLM inference economics."}}, true, false);
+            auto ids = engine.tokenizer().encode(chat, false);
+            uint64_t v0=0, l0=0, c0=0, v1=0, l1=0, c1=0;
+            engine.get_moe_stats(v0, l0, c0);
+            Dsv41GenParams gp; gp.max_tokens = 128; gp.temperature = 0.0f; gp.use_dspark = true;
+            auto r = engine.generate(ids, gp);
+            engine.get_moe_stats(v1, l1, c1);
+            uint64_t dv=v1-v0, dl=l1-l0, dc=c1-c0, dt=std::max<uint64_t>(1, dv+dl+dc);
+            double tps = (r.gen_ids.size()>1 && r.decode_ms>0) ? (r.gen_ids.size()-1)*1000.0/r.decode_ms : 0.0;
+            std::printf("[POST-500K ZIPF] essay_128 %.2f tok/s | MoE v=%.1f%% lru=%.1f%% cold=%.1f%% (%llu)\n",
+                        tps, 100.0*dv/dt, 100.0*dl/dt, 100.0*dc/dt, (unsigned long long)dc);
         }
         if (!test_cone && !bench_prose) return 0;
     }
@@ -287,6 +301,9 @@ int main(int argc, char** argv) {
     }
 
     if (bench_prose) {
+        std::printf("[BENCH-PROSE] has_hot_profile=%d vram_experts=%zu gen_len=%d max_seq=%d\n",
+                    engine.weights().has_hot_profile() ? 1 : 0,
+                    engine.weights().vram_expert_count(), gen_len, max_seq);
         const struct { const char* name; const char* prompt; } kProse[] = {
             {"prose_story", "Write a 900-word short story about a lighthouse keeper who discovers the light has been signaling to someone across the sea."},
             {"prose_essay", "Write a detailed essay (about 800 words) on why mixture-of-experts architectures changed local LLM inference economics."},
@@ -386,6 +403,10 @@ int main(int argc, char** argv) {
         // 4b. Unseen prose prompt (NOT in hot_experts_dsv41.txt calibration!) & code LRU prompt
         engine.set_dspark_conf_threshold(0.45f);
         run_one("unseen_prose", "Explain in engaging narrative prose how medieval Venetian glassmakers guarded the secrets of Murano crystal over three centuries.", gen_len, true);
+        setenv("NEFON_DSV41_ADAPT_CONF", "1", 1);
+        run_one("unseen_prose_aconf", "Explain in engaging narrative prose how medieval Venetian glassmakers guarded the secrets of Murano crystal over three centuries.", gen_len, true);
+        run_one("prose_story_aconf", kProse[0].prompt, gen_len, true);
+        unsetenv("NEFON_DSV41_ADAPT_CONF");
         run_one("code_lru_cpp", "Write a fast C++20 thread-safe LRU cache with O(1) get and put methods, clean modular helpers, and brief complexity analysis.", gen_len, true);
         run_one("code_lru_cpp_w2", "Write a fast C++20 thread-safe LRU cache with O(1) get and put methods, clean modular helpers, and brief complexity analysis.", gen_len, true);
 
