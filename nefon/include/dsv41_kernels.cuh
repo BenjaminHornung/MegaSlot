@@ -37,6 +37,10 @@ struct Dsv41GpuExpertLru {
     uint8_t* pool = nullptr;
     size_t slot_bytes = 0;
     int capacity = 0;
+    int base_capacity = 0;
+    int total_capacity = 0;
+    bool ephemeral_enabled = false;
+    std::vector<uint8_t*> slot_ptrs; // [total_capacity]: [0..base) in pool, [base..total) aliased decode-only scratch
     int count = 0;
     int head = -1; // MRU
     int tail = -1; // LRU
@@ -67,10 +71,16 @@ struct Dsv41GpuExpertLru {
 
     void init(int dev, size_t total_bytes, size_t per_slot_bytes);
     void init_meta_only(int cap, bool enable_s3fifo);
+    // Append aliased decode-only VRAM region (caller retains ownership; must disable before prefill T > 8).
+    int add_ephemeral_region(int dev, void* ptr, size_t bytes);
+    // Toggle ephemeral slots; returns true if capacity changed and resident pointers were cleared (keeps freq_table/ghost).
+    bool set_ephemeral_enabled(bool enable);
     void release(int dev);
     void clear();
 
-    inline uint8_t* slot_ptr(int s) const { return pool + static_cast<size_t>(s) * slot_bytes; }
+    inline uint8_t* slot_ptr(int s) const {
+        return slot_ptrs.empty() ? (pool + static_cast<size_t>(s) * slot_bytes) : slot_ptrs[s];
+    }
 
     inline void bump_freq(int layer_id, int expert_id) {
         if (freq_table.empty() || layer_id < 0 || layer_id >= kMaxLayers || expert_id < 0 || expert_id >= kMaxExperts) return;

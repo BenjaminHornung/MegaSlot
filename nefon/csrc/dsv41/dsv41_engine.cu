@@ -527,8 +527,8 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
         HF_CUDA_CHECK(cudaMalloc(&b.moe_w,    static_cast<size_t>(T_act) * cfg.num_experts_per_tok * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.moe_sc,   static_cast<size_t>(T_act) * cfg.n_routed_experts * sizeof(half)));
 
-        HF_CUDA_CHECK(cudaMalloc(&b.rope_win,  static_cast<size_t>(max_seq) * (cfg.qk_rope_head_dim / 2) * sizeof(float2)));
-        HF_CUDA_CHECK(cudaMalloc(&b.rope_comp, static_cast<size_t>(max_seq) * (cfg.qk_rope_head_dim / 2) * sizeof(float2)));
+        HF_CUDA_CHECK(cudaMalloc(&b.rope_win,  static_cast<size_t>(cfg.qk_rope_head_dim / 2) * sizeof(float2)));
+        HF_CUDA_CHECK(cudaMalloc(&b.rope_comp, static_cast<size_t>(cfg.qk_rope_head_dim / 2) * sizeof(float2)));
         launch_dsv41_init_rope_table(b.rope_win,  max_seq, cfg.qk_rope_head_dim, 0, cfg.rope_theta,
                                      cfg.rope_factor, cfg.rope_beta_fast, cfg.rope_beta_slow, s);
         launch_dsv41_init_rope_table(b.rope_comp, max_seq, cfg.qk_rope_head_dim, cfg.original_max_position_embeddings,

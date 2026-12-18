@@ -33,7 +33,12 @@ void Dsv41GpuExpertLru::init(int dev, size_t total_bytes, size_t per_slot_bytes)
     HF_CUDA_CHECK(cudaSetDevice(dev));
     slot_bytes = per_slot_bytes;
     capacity = static_cast<int>(total_bytes / per_slot_bytes);
+    base_capacity = capacity;
+    total_capacity = capacity;
+    ephemeral_enabled = false;
     HF_CUDA_CHECK(cudaMalloc(&pool, static_cast<size_t>(capacity) * slot_bytes));
+    slot_ptrs.resize(capacity);
+    for (int s = 0; s < capacity; ++s) slot_ptrs[s] = pool + static_cast<size_t>(s) * slot_bytes;
     prev.assign(capacity, -1);
     next.assign(capacity, -1);
     slot_key.assign(capacity, 0xFFFFFFFFu);
@@ -46,6 +51,54 @@ void Dsv41GpuExpertLru::init(int dev, size_t total_bytes, size_t per_slot_bytes)
     const char* s3_env = std::getenv("NEFON_DSV41_S3FIFO");
     const bool en_s3 = !(s3_env && s3_env[0] == '0');
     init_meta_only(capacity, en_s3);
+}
+
+int Dsv41GpuExpertLru::add_ephemeral_region(int dev, void* ptr, size_t bytes) {
+    if (!ptr || slot_bytes == 0 || bytes < slot_bytes || base_capacity <= 0) return 0;
+    uintptr_t a = (reinterpret_cast<uintptr_t>(ptr) + 255ULL) & ~255ULL;
+    const size_t pad = static_cast<size_t>(a - reinterpret_cast<uintptr_t>(ptr));
+    if (pad >= bytes) return 0;
+    const size_t avail = bytes - pad;
+    const int n_add = static_cast<int>(avail / slot_bytes);
+    if (n_add <= 0) return 0;
+    HF_CUDA_CHECK(cudaSetDevice(dev));
+    const int old_tot = total_capacity;
+    total_capacity += n_add;
+    slot_ptrs.resize(total_capacity);
+    ready_events.resize(total_capacity, nullptr);
+    done_events.resize(total_capacity, nullptr);
+    for (int i = 0; i < n_add; ++i) {
+        slot_ptrs[old_tot + i] = reinterpret_cast<uint8_t*>(a + static_cast<size_t>(i) * slot_bytes);
+        HF_CUDA_CHECK(cudaEventCreateWithFlags(&ready_events[old_tot + i], cudaEventDisableTiming));
+        HF_CUDA_CHECK(cudaEventCreateWithFlags(&done_events[old_tot + i], cudaEventDisableTiming));
+    }
+    prev.assign(total_capacity, -1);
+    next.assign(total_capacity, -1);
+    slot_key.assign(total_capacity, 0xFFFFFFFFu);
+    q_s.assign(total_capacity, -1);
+    q_m.assign(total_capacity, -1);
+    slot_freq.assign(total_capacity, 0);
+    return n_add;
+}
+
+bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
+    if (total_capacity <= base_capacity) return false;
+    if (enable == ephemeral_enabled) return false;
+    ephemeral_enabled = enable;
+    const int new_cap = enable ? total_capacity : base_capacity;
+    capacity = new_cap;
+    std::fill(prev.begin(), prev.end(), -1);
+    std::fill(next.begin(), next.end(), -1);
+    std::fill(slot_key.begin(), slot_key.end(), 0xFFFFFFFFu);
+    std::fill(key_to_slot.begin(), key_to_slot.end(), int16_t(-1));
+    std::fill(slot_freq.begin(), slot_freq.end(), uint8_t(0));
+    count = 0;
+    head = tail = -1;
+    s_head = s_tail = s_cnt = 0;
+    m_head = m_tail = m_cnt = 0;
+    s_cap = use_s3fifo ? std::min(capacity - 4, std::max(capacity >= 64 ? 16 : 8, capacity / 6)) : 0;
+    m_cap = use_s3fifo ? (capacity - s_cap) : 0;
+    return true;
 }
 
 void Dsv41GpuExpertLru::init_meta_only(int cap, bool enable_s3fifo) {
@@ -89,7 +142,9 @@ void Dsv41GpuExpertLru::release(int dev) {
     s_cap = m_cap = s_head = s_tail = s_cnt = m_head = m_tail = m_cnt = 0;
     ghost_head = ghost_cnt = 0; freq_bumps = 0;
     slot_bytes = 0;
-    capacity = count = 0;
+    slot_ptrs.clear();
+    base_capacity = total_capacity = capacity = count = 0;
+    ephemeral_enabled = false;
     head = tail = -1;
 }
 
@@ -1400,16 +1455,16 @@ __global__ void k_init_rope_table(
         const double smooth = 1.0 - ramp;
         freq = (freq / static_cast<double>(factor)) * (1.0 - smooth) + freq * smooth;
     }
-    const double ang = static_cast<double>(pos) * freq;
-    cos_sin[static_cast<size_t>(pos) * half_d + i] = make_float2(static_cast<float>(cos(ang)), static_cast<float>(sin(ang)));
+    reinterpret_cast<double*>(cos_sin)[i] = freq;
 }
 
 void launch_dsv41_init_rope_table(
-    float2* d_cos_sin, int max_seq, int rd, int original_seq_len,
+    float2* d_cos_sin, int /*max_seq*/, int rd, int original_seq_len,
     float base_theta, float factor, float beta_fast, float beta_slow, cudaStream_t stream
 ) {
-    k_init_rope_table<<<max_seq, rd / 2, 0, stream>>>(
-        d_cos_sin, max_seq, rd / 2, original_seq_len, base_theta, factor, beta_fast, beta_slow);
+    // Store only rd/2 FP64 YaRN inverse frequencies (256 B for rd=64); k_dsv41_finish computes bit-exact sincos on-the-fly.
+    k_init_rope_table<<<1, rd / 2, 0, stream>>>(
+        d_cos_sin, 1, rd / 2, original_seq_len, base_theta, factor, beta_fast, beta_slow);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1461,20 +1516,23 @@ __global__ void k_dsv41_finish(
         __syncthreads();
     }
 
-    // Optional RoPE on last rd dimensions
+    // Optional RoPE on last rd dimensions (on-the-fly bit-exact FP64 YaRN sincos from rd/2 stored frequencies)
     if (rd > 0 && cos_sin != nullptr) {
         const int half_d = rd >> 1;
         const int idx_t = (v / vpp) * pos_step;
         const int pos = (d_pos_ids != nullptr) ? d_pos_ids[idx_t] : (pos0 + idx_t);
-        const float2* cs_row = cos_sin + static_cast<size_t>(pos) * half_d;
+        const double* freqs = reinterpret_cast<const double*>(cos_sin);
+        const double pos_d = static_cast<double>(pos);
         const int rope_off = len - rd;
         for (int i = tid; i < half_d; i += blockDim.x) {
             const float r = xv[rope_off + 2 * i];
             const float im = xv[rope_off + 2 * i + 1];
-            const float2 cs = cs_row[i];
-            const float sin_v = inv_rope ? -cs.y : cs.y;
-            xv[rope_off + 2 * i]     = r * cs.x - im * sin_v;
-            xv[rope_off + 2 * i + 1] = r * sin_v + im * cs.x;
+            double sn_d = 0.0, cs_d = 1.0;
+            sincos(pos_d * freqs[i], &sn_d, &cs_d);
+            const float cos_v = static_cast<float>(cs_d);
+            const float sin_v = inv_rope ? -static_cast<float>(sn_d) : static_cast<float>(sn_d);
+            xv[rope_off + 2 * i]     = r * cos_v - im * sin_v;
+            xv[rope_off + 2 * i + 1] = r * sin_v + im * cos_v;
         }
         __syncthreads();
     }

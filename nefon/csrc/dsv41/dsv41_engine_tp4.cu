@@ -259,8 +259,8 @@ void Dsv41Engine::init_tp4() {
         HF_CUDA_CHECK(cudaMalloc(&b.moe_w,     static_cast<size_t>(T_act) * cfg.num_experts_per_tok * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.moe_sc,    static_cast<size_t>(T_act) * cfg.n_routed_experts * sizeof(half)));
 
-        HF_CUDA_CHECK(cudaMalloc(&b.rope_win,  static_cast<size_t>(max_seq) * (cfg.qk_rope_head_dim / 2) * sizeof(float2)));
-        HF_CUDA_CHECK(cudaMalloc(&b.rope_comp, static_cast<size_t>(max_seq) * (cfg.qk_rope_head_dim / 2) * sizeof(float2)));
+        HF_CUDA_CHECK(cudaMalloc(&b.rope_win,  static_cast<size_t>(cfg.qk_rope_head_dim / 2) * sizeof(float2)));
+        HF_CUDA_CHECK(cudaMalloc(&b.rope_comp, static_cast<size_t>(cfg.qk_rope_head_dim / 2) * sizeof(float2)));
         launch_dsv41_init_rope_table(b.rope_win,  max_seq, cfg.qk_rope_head_dim, 0, cfg.rope_theta,
                                      cfg.rope_factor, cfg.rope_beta_fast, cfg.rope_beta_slow, s);
         launch_dsv41_init_rope_table(b.rope_comp, max_seq, cfg.qk_rope_head_dim, cfg.original_max_position_embeddings,
@@ -334,15 +334,30 @@ void Dsv41Engine::init_tp4() {
         int cap = (max_slot_b > 0) ? static_cast<int>(budget / max_slot_b) : 0;
         min_cap = std::min(min_cap, cap);
     }
+    const bool allow_ephem = !(std::getenv("NEFON_DSV41_NO_EPHEM_CACHE") && std::getenv("NEFON_DSV41_NO_EPHEM_CACHE")[0] == '1');
     for (int r = 0; r < ng; ++r) {
         HF_CUDA_CHECK(cudaSetDevice(gpus[r]));
         ws_[r].init_lru(static_cast<size_t>(min_cap) * max_slot_b, max_slot_b);
+        int ephem_added = 0;
+        if (allow_ephem && min_cap >= 16) {
+            auto& b = gb_[r];
+            auto add_tail = [&](void* base_p, size_t total_b, size_t keep_b) {
+                if (base_p && total_b > keep_b + max_slot_b) {
+                    ephem_added += ws_[r].lru.add_ephemeral_region(gpus[r], static_cast<uint8_t*>(base_p) + keep_b, total_b - keep_b);
+                }
+            };
+            add_tail(b.h,                 static_cast<size_t>(T_act) * hc * H * sizeof(float), 4ULL << 20);
+            add_tail(ws_[r].exl3_scratch, ws_[r].exl3_scratch_bytes,                           36ULL << 20);
+            add_tail(b.x_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20);
+            add_tail(b.y_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20);
+            add_tail(b.x_f16,             static_cast<size_t>(T_act) * H * sizeof(half),       4ULL << 20);
+        }
         ws_[r].init_dev_moe();
         tp_graphs_[r] = std::make_unique<Tp4RankGraphs>();
         if (opts_.verbose) {
-            std::printf("[Dsv41Engine TP=4] GPU %d: free_after_init=%.1f MiB -> Dynamic LRU=%d slots (%.1f MiB, %.2f MiB/slot)\n",
-                        gpus[r], free_arr[r] / (1024.0 * 1024.0), ws_[r].lru.capacity,
-                        (ws_[r].lru.capacity * max_slot_b) / (1024.0 * 1024.0), max_slot_b / (1024.0 * 1024.0));
+            std::printf("[Dsv41Engine TP=4] GPU %d: free_after_init=%.1f MiB -> Dynamic LRU=%d base + %d ephemeral = %d slots (%.1f MiB, %.2f MiB/slot)\n",
+                        gpus[r], free_arr[r] / (1024.0 * 1024.0), ws_[r].lru.base_capacity, ephem_added, ws_[r].lru.total_capacity,
+                        (ws_[r].lru.total_capacity * max_slot_b) / (1024.0 * 1024.0), max_slot_b / (1024.0 * 1024.0));
         }
     }
     if (opts_.verbose) {
@@ -985,6 +1000,7 @@ void Dsv41Engine::rollback_spec_checkpoint_tp4(int keep_pos) {
 void Dsv41Engine::run_layer_range_tp4(
     int l_begin, int l_end_excl, int T, int pos0, bool capture_dspark_taps, bool need_cand_out
 ) {
+    if (T > 8) ensure_ephemeral_tp4(false);
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
@@ -1643,6 +1659,7 @@ void Dsv41Engine::compute_head_argmax_tp4(int T_rows, bool need_all, std::vector
 
 void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vector<float>& last_logits) {
     if (N <= 0) return;
+    if (N > 8) ensure_ephemeral_tp4(false);
     if (kv_.pos + N > opts_.max_seq_len) {
         throw std::runtime_error("Dsv41Engine::prefill_causal_cone_tp4: sequence exceeds max_seq_len");
     }
@@ -1765,7 +1782,23 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
     }
 }
 
+void Dsv41Engine::ensure_ephemeral_tp4(bool enable) {
+    if (!weights_.is_tp() || ws_.empty() || !ws_[0].dev_moe_ready) return;
+    if (ws_[0].lru.total_capacity <= ws_[0].lru.base_capacity) return;
+    if (ws_[0].lru.ephemeral_enabled == enable) return;
+    for (int r = 0; r < 4; ++r) {
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].compute_stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+        ws_[r].pf_pending = false;
+        ws_[r].ptr_patches.count = 0;
+        ws_[r].lru.set_ephemeral_enabled(enable);
+    }
+    sync_dev_moe_tables_tp4();
+}
+
 void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
+    ensure_ephemeral_tp4(true);
     if (!pf_hist_valid_ || !weights_.is_tp() || ws_.empty() || !ws_[0].dev_moe_ready || !ws_[0].d_pf_hist || !ws_[0].h_pf_hist) {
         pf_hist_valid_ = false;
         return;
@@ -1773,7 +1806,7 @@ void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
     pf_hist_valid_ = false;
     const int cap = ws_[0].lru.capacity;
     if (cap <= 4 || weights_.host_expert_count() == 0) return;
-    int max_warm = std::min((cap * 3) / 4, 256);
+    int max_warm = std::min((cap * 2) / 3, 200);
     if (const char* pw = std::getenv("NEFON_DSV41_PREFILL_WARM"); pw && pw[0] != 0) {
         max_warm = std::max(0, std::atoi(pw));
     }
@@ -1855,6 +1888,7 @@ void Dsv41Engine::forward_trunk_tp4(
     std::vector<float>* host_logits, int max_layer_excl, bool capture_dspark_taps
 ) {
     if (T <= 0) return;
+    ensure_ephemeral_tp4(T <= 8);
     if (kv_.pos + T > opts_.max_seq_len) throw std::runtime_error("Dsv41Engine::forward_trunk_tp4: sequence exceeds max_seq_len");
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
@@ -1892,6 +1926,7 @@ void Dsv41Engine::forward_trunk_tp4(
 }
 
 void Dsv41Engine::dspark_seed_tp4(int p0, int n_rows, int tap_row_offset) {
+    if (n_rows > 8) ensure_ephemeral_tp4(false);
     if (!opts_.enable_dspark || weights_.num_mtp_layers() < 3 || n_rows <= 0) return;
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
