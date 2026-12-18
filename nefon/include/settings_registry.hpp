@@ -257,6 +257,8 @@ inline const std::vector<Spec>& registry() {
         detail::mk_int("NEFON_HIP_NONTEMPORAL_MAX_M", "1", 1, 64,
                        "Maximum M for non-temporal weight loads"),
         detail::mk_bool("NEFON_HIP_FUSE_EPILOGUE", "0", "Fused GEMM epilogue"),
+        detail::mk_bool("NEFON_M1_MIXED_BPW_FAST", "1",
+                        "Fused M=1 MoE fast path for mixed-BPW EXL3 layers"),
         detail::mk_bool("NEFON_HIP_HC_RMS4_SINGLEPASS", "0",
                         "Single-pass HC RMS+WHT"),
         detail::mk_bool("NEFON_HIP_MOE_VERIFY_XPF", "0", "MoE verify expert prefetch"),

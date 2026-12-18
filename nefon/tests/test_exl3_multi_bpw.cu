@@ -8,12 +8,15 @@
 //   3. scatters both results into the m16n8k16 Operand-A fragment layout and compares
 //      a 16-wide linear projection (fragment mapping parity).
 #include "exl3_sm86/mcg_codebook.cuh"
+#include "arena_allocator.cuh"
+#include "kernel_contract.cuh"
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -169,6 +172,277 @@ bool run_bits(int bits, const std::vector<uint32_t>& host_tiles, int n_tiles) {
     return ok;
 }
 
+uint32_t mix_u32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float pattern_f(size_t i, uint32_t salt, float scale) {
+    uint32_t x = static_cast<uint32_t>(i) * 2654435761u + salt * 2246822519u + 0x9e3779b9u;
+    x = mix_u32(x);
+    return (static_cast<float>(x & 0xFFFFu) * (2.0f / 65535.0f) - 1.0f) * scale;
+}
+
+std::vector<half> make_f16(size_t n, uint32_t salt, float scale) {
+    std::vector<half> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = __float2half_rn(pattern_f(i, salt, scale));
+    return v;
+}
+
+std::vector<uint16_t> make_trellis(size_t words, uint32_t salt) {
+    std::vector<uint16_t> v(words);
+    for (size_t i = 0; i < words; ++i) {
+        const uint32_t x = mix_u32(static_cast<uint32_t>(i) * 2654435761u + salt * 97u);
+        v[i] = static_cast<uint16_t>(x >> 16);
+    }
+    return v;
+}
+
+template <typename T>
+struct DeviceBuffer {
+    T* ptr = nullptr;
+    size_t count = 0;
+
+    explicit DeviceBuffer(size_t n) : count(n) {
+        if (cudaMalloc(reinterpret_cast<void**>(&ptr), (n == 0 ? 1 : n) * sizeof(T)) != cudaSuccess) {
+            std::abort();
+        }
+    }
+    ~DeviceBuffer() {
+        if (ptr != nullptr) (void)cudaFree(ptr);
+    }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    void upload(const std::vector<T>& src) const {
+        if (!src.empty() &&
+            cudaMemcpy(ptr, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::abort();
+        }
+    }
+    void download(std::vector<T>& dst) const {
+        if (!dst.empty() &&
+            cudaMemcpy(dst.data(), ptr, dst.size() * sizeof(T), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::abort();
+        }
+    }
+};
+
+struct AuxStreamGuard {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev_fork = nullptr;
+    cudaEvent_t ev_join = nullptr;
+
+    ~AuxStreamGuard() {
+        if (ev_join != nullptr) (void)cudaEventDestroy(ev_join);
+        if (ev_fork != nullptr) (void)cudaEventDestroy(ev_fork);
+        if (stream != nullptr) (void)cudaStreamDestroy(stream);
+    }
+};
+
+void check_moe_parity(const char* tag, const float* ref, const float* cand, int n) {
+    bool finite = true;
+    float max_abs_diff = 0.0f;
+    double dot = 0.0, norm_ref = 0.0, norm_cand = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(ref[i]) || !std::isfinite(cand[i])) finite = false;
+        const float diff = std::fabs(ref[i] - cand[i]);
+        if (diff > max_abs_diff) max_abs_diff = diff;
+        dot += static_cast<double>(ref[i]) * static_cast<double>(cand[i]);
+        norm_ref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        norm_cand += static_cast<double>(cand[i]) * static_cast<double>(cand[i]);
+    }
+    const float cosine = (norm_ref > 0.0 && norm_cand > 0.0)
+        ? static_cast<float>(dot / std::sqrt(norm_ref * norm_cand))
+        : 0.0f;
+    const bool nonzero = (norm_ref > 0.0 && norm_cand > 0.0);
+    char msg[256];
+    std::snprintf(msg, sizeof(msg), "%s: finite, nonzero, zero NaN/Inf", tag);
+    check(finite && nonzero, msg);
+    std::snprintf(msg, sizeof(msg), "%s: max_abs_diff < 2e-3 (%.6g)", tag, max_abs_diff);
+    check(max_abs_diff < 2e-3f, msg);
+    std::snprintf(msg, sizeof(msg), "%s: cosine > 0.99995 (%.8f)", tag, cosine);
+    check(cosine > 0.99995f, msg);
+}
+
+struct MoEBpwCase {
+    const char* name;
+    int gate_bits;
+    int up_bits;
+    int down_bits;
+    int shared_gate_bits;
+    int shared_up_bits;
+    int shared_down_bits;
+};
+
+void run_moe_m1_mixed_bpw(const MoEBpwCase& tc, uint32_t salt) {
+    constexpr int H = hf::ModelConfig::HIDDEN_SIZE;
+    constexpr int EI = hf::ModelConfig::MOE_INTERMEDIATE;
+    constexpr int SH = hf::ModelConfig::SHARED_INTERMEDIATE;
+    constexpr int NE = hf::ModelConfig::NUM_EXPERTS;
+    constexpr int kRouted = 8;
+    constexpr size_t kWordsPerBit = 65536ULL;
+
+    std::vector<half> h_x(H);
+    for (int i = 0; i < H; ++i) {
+        float v = pattern_f(static_cast<size_t>(i), salt, 0.25f);
+        if (std::fabs(v) < 0.03f) v = (v >= 0.0f ? 0.05f : -0.05f);
+        h_x[i] = __float2half_rn(v);
+    }
+    std::vector<half> h_x2(static_cast<size_t>(2) * H);
+    for (int i = 0; i < H; ++i) {
+        h_x2[i] = h_x[i];
+        h_x2[H + i] = h_x[i];
+    }
+    std::vector<half> h_router(static_cast<size_t>(NE) * H, __float2half_rn(0.0f));
+    for (int e = 0; e < kRouted; ++e) {
+        const float scale = 0.001f * static_cast<float>(kRouted - e);
+        half* row = &h_router[static_cast<size_t>(e) * H];
+        for (int j = 0; j < H; ++j) {
+            const float xv = __half2float(h_x[j]);
+            row[j] = __float2half_rn((xv >= 0.0f ? 1.0f : -1.0f) * scale);
+        }
+    }
+
+    const size_t gate_words = static_cast<size_t>(kRouted) * kWordsPerBit * static_cast<size_t>(tc.gate_bits);
+    const size_t up_words = static_cast<size_t>(kRouted) * kWordsPerBit * static_cast<size_t>(tc.up_bits);
+    const size_t down_words = static_cast<size_t>(kRouted) * kWordsPerBit * static_cast<size_t>(tc.down_bits);
+    const size_t sh_gate_words = kWordsPerBit * static_cast<size_t>(tc.shared_gate_bits);
+    const size_t sh_up_words = kWordsPerBit * static_cast<size_t>(tc.shared_up_bits);
+    const size_t sh_down_words = kWordsPerBit * static_cast<size_t>(tc.shared_down_bits);
+
+    DeviceBuffer<uint16_t> d_gate_tr(gate_words), d_up_tr(up_words), d_down_tr(down_words);
+    DeviceBuffer<uint16_t> d_sh_gate_tr(sh_gate_words), d_sh_up_tr(sh_up_words), d_sh_down_tr(sh_down_words);
+    d_gate_tr.upload(make_trellis(gate_words, salt + 11u));
+    d_up_tr.upload(make_trellis(up_words, salt + 12u));
+    d_down_tr.upload(make_trellis(down_words, salt + 13u));
+    d_sh_gate_tr.upload(make_trellis(sh_gate_words, salt + 14u));
+    d_sh_up_tr.upload(make_trellis(sh_up_words, salt + 15u));
+    d_sh_down_tr.upload(make_trellis(sh_down_words, salt + 16u));
+
+    DeviceBuffer<half> d_router_gate(static_cast<size_t>(NE) * H);
+    DeviceBuffer<half> d_shared_gate_row(H);
+    DeviceBuffer<half> d_gate_suh(static_cast<size_t>(kRouted) * H);
+    DeviceBuffer<half> d_up_suh(static_cast<size_t>(kRouted) * H);
+    DeviceBuffer<half> d_gate_svh(static_cast<size_t>(kRouted) * EI);
+    DeviceBuffer<half> d_up_svh(static_cast<size_t>(kRouted) * EI);
+    DeviceBuffer<half> d_down_suh(static_cast<size_t>(kRouted) * EI);
+    DeviceBuffer<half> d_down_svh(static_cast<size_t>(kRouted) * H);
+    DeviceBuffer<half> d_sh_gate_suh(H);
+    DeviceBuffer<half> d_sh_up_suh(H);
+    DeviceBuffer<half> d_sh_gate_svh(SH);
+    DeviceBuffer<half> d_sh_up_svh(SH);
+    DeviceBuffer<half> d_sh_down_suh(EI);
+    DeviceBuffer<half> d_sh_down_svh(H);
+    d_router_gate.upload(h_router);
+    d_shared_gate_row.upload(make_f16(H, salt + 21u, 0.01f));
+    d_gate_suh.upload(make_f16(static_cast<size_t>(kRouted) * H, salt + 22u, 0.25f));
+    d_up_suh.upload(make_f16(static_cast<size_t>(kRouted) * H, salt + 23u, 0.25f));
+    d_gate_svh.upload(make_f16(static_cast<size_t>(kRouted) * EI, salt + 24u, 0.25f));
+    d_up_svh.upload(make_f16(static_cast<size_t>(kRouted) * EI, salt + 25u, 0.25f));
+    d_down_suh.upload(make_f16(static_cast<size_t>(kRouted) * EI, salt + 26u, 0.25f));
+    d_down_svh.upload(make_f16(static_cast<size_t>(kRouted) * H, salt + 27u, 0.25f));
+    d_sh_gate_suh.upload(make_f16(H, salt + 28u, 0.25f));
+    d_sh_up_suh.upload(make_f16(H, salt + 29u, 0.25f));
+    d_sh_gate_svh.upload(make_f16(SH, salt + 30u, 0.25f));
+    d_sh_up_svh.upload(make_f16(SH, salt + 31u, 0.25f));
+    d_sh_down_suh.upload(make_f16(EI, salt + 32u, 0.25f));
+    d_sh_down_svh.upload(make_f16(H, salt + 33u, 0.25f));
+
+    DeviceBuffer<half> d_x1(H), d_x2(static_cast<size_t>(2) * H);
+    d_x1.upload(h_x);
+    d_x2.upload(h_x2);
+    DeviceBuffer<float> d_out_ref(static_cast<size_t>(2) * H), d_out_fused(H);
+    DeviceBuffer<float> d_out_portable(H), d_out_dual(H);
+    DeviceBuffer<uint8_t> d_scratch(64ULL << 20);
+
+    hf::MoEWeights moe{};
+    moe.router_gate = d_router_gate.ptr;
+    moe.shared_expert_gate = d_shared_gate_row.ptr;
+    moe.gate_trellis = d_gate_tr.ptr;
+    moe.gate_suh = d_gate_suh.ptr;
+    moe.gate_svh = d_gate_svh.ptr;
+    moe.up_trellis = d_up_tr.ptr;
+    moe.up_suh = d_up_suh.ptr;
+    moe.up_svh = d_up_svh.ptr;
+    moe.down_trellis = d_down_tr.ptr;
+    moe.down_suh = d_down_suh.ptr;
+    moe.down_svh = d_down_svh.ptr;
+    moe.gate_bits = tc.gate_bits;
+    moe.up_bits = tc.up_bits;
+    moe.down_bits = tc.down_bits;
+    moe.gate_trellis_stride = kWordsPerBit * static_cast<size_t>(tc.gate_bits);
+    moe.up_trellis_stride = kWordsPerBit * static_cast<size_t>(tc.up_bits);
+    moe.down_trellis_stride = kWordsPerBit * static_cast<size_t>(tc.down_bits);
+    moe.shared_gate.trellis = d_sh_gate_tr.ptr;
+    moe.shared_gate.suh = d_sh_gate_suh.ptr;
+    moe.shared_gate.svh = d_sh_gate_svh.ptr;
+    moe.shared_gate.in_features = H;
+    moe.shared_gate.out_features = SH;
+    moe.shared_gate.bits = tc.shared_gate_bits;
+    moe.shared_up.trellis = d_sh_up_tr.ptr;
+    moe.shared_up.suh = d_sh_up_suh.ptr;
+    moe.shared_up.svh = d_sh_up_svh.ptr;
+    moe.shared_up.in_features = H;
+    moe.shared_up.out_features = SH;
+    moe.shared_up.bits = tc.shared_up_bits;
+    moe.shared_down.trellis = d_sh_down_tr.ptr;
+    moe.shared_down.suh = d_sh_down_suh.ptr;
+    moe.shared_down.svh = d_sh_down_svh.ptr;
+    moe.shared_down.in_features = EI;
+    moe.shared_down.out_features = H;
+    moe.shared_down.bits = tc.shared_down_bits;
+
+    cudaStream_t stream = nullptr;
+    AuxStreamGuard aux;
+    const bool have_aux =
+        cudaStreamCreate(&aux.stream) == cudaSuccess &&
+        cudaEventCreateWithFlags(&aux.ev_fork, cudaEventDisableTiming) == cudaSuccess &&
+        cudaEventCreateWithFlags(&aux.ev_join, cudaEventDisableTiming) == cudaSuccess;
+    if (!have_aux) {
+        check(false, "aux stream/events created for dual-stream M=1 parity");
+        return;
+    }
+
+    try {
+        hf::launch_moe_forward(d_x2.ptr, moe, d_out_ref.ptr, d_scratch.ptr, 2, stream,
+                               nullptr, nullptr, nullptr, -1, 0, 0, 0, nullptr, nullptr);
+        hf::launch_moe_forward(d_x1.ptr, moe, d_out_fused.ptr, d_scratch.ptr, 1, stream,
+                               nullptr, nullptr, nullptr, -1, 0, 1, 0, nullptr, nullptr);
+        hf::launch_moe_forward(d_x1.ptr, moe, d_out_portable.ptr, d_scratch.ptr, 1, stream,
+                               nullptr, nullptr, nullptr, -1, 0, 0, 0, nullptr, nullptr);
+        hf::launch_moe_forward(d_x1.ptr, moe, d_out_dual.ptr, d_scratch.ptr, 1, stream,
+                               aux.stream, aux.ev_fork, aux.ev_join, -1, 0, 1, 0, nullptr, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            check(false, "cudaDeviceSynchronize after launch_moe_forward");
+            return;
+        }
+    } catch (const std::exception& e) {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "%s: launch_moe_forward exception: %s", tc.name, e.what());
+        check(false, msg);
+        return;
+    }
+
+    std::vector<float> h_ref(static_cast<size_t>(2) * H), h_fused(H), h_portable(H), h_dual(H);
+    d_out_ref.download(h_ref);
+    d_out_fused.download(h_fused);
+    d_out_portable.download(h_portable);
+    d_out_dual.download(h_dual);
+
+    char tag[256];
+    std::snprintf(tag, sizeof(tag), "%s M=1 fused", tc.name);
+    check_moe_parity(tag, h_ref.data(), h_fused.data(), H);
+    std::snprintf(tag, sizeof(tag), "%s M=1 portable", tc.name);
+    check_moe_parity(tag, h_ref.data(), h_portable.data(), H);
+    std::snprintf(tag, sizeof(tag), "%s M=1 dual-stream", tc.name);
+    check_moe_parity(tag, h_ref.data(), h_dual.data(), H);
+}
+
 } // namespace
 
 int main() {
@@ -190,6 +464,22 @@ int main() {
                       "K=%d (%d u32 / %d B per tile): GPU dequant bit-exact + fragment linear parity",
                       bits, 8 * bits, 32 * bits);
         check(run_bits(bits, host_tiles, n_tiles), msg);
+    }
+
+    std::printf("== EXL3 multi-BPW MoE M=1 fused parity ==\n");
+    const MoEBpwCase moe_cases[] = {
+        {"Super4 edge gate=4 up=4 down=5 shared=(6,6,6)", 4, 4, 5, 6, 6, 6},
+        {"Super4 mid gate=3 up=3 down=4 shared=(6,6,6)", 3, 3, 4, 6, 6, 6},
+        {"Mid3 gate=3 up=3 down=3 shared=(5,5,5)", 3, 3, 3, 5, 5, 5},
+        {"Low1/2bpw gate=1 up=1 down=2 shared=(4,4,4)", 1, 1, 2, 4, 4, 4},
+        {"Low2bpw gate=2 up=2 down=3 shared=(4,4,4)", 2, 2, 3, 4, 4, 4},
+        {"High8bpw gate=8 up=8 down=5 shared=(6,6,6)", 8, 8, 5, 6, 6, 6},
+    };
+    uint32_t moe_salt = 0x2000u;
+    for (const auto& tc : moe_cases) {
+        std::printf("-- %s --\n", tc.name);
+        run_moe_m1_mixed_bpw(tc, moe_salt);
+        moe_salt += 37u;
     }
 
     if (g_fail == 0) std::printf("ALL PASS\n");

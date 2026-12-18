@@ -482,8 +482,8 @@ static inline int get_hip_splitk_target_ctas(int default_target, int per_cu_mult
 #endif
 }
 
-static template <typename F>
-inline void exl3_dispatch_bits_verify(int bits, F&& fn) {
+template <typename F>
+static inline void exl3_dispatch_bits_verify(int bits, F&& fn) {
     switch (bits) {
         case 1: fn.template operator()<1>(); break;
         case 2: fn.template operator()<2>(); break;
@@ -3109,6 +3109,469 @@ void moe_down_m1_zero_smem_splitk_kernel(
     }
 }
 
+template <int K_BITS, bool NT, bool X_SMEM>
+__device__ __forceinline__ void mbpw_m1_mma_loop(
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride,
+    const uint32_t* __restrict__ x_ptr0,
+    int kt_count,
+    int lane,
+    bool valid_b,
+    const Dq5LaneMeta& m5,
+    const Dq6LaneMeta& m6,
+    float& d0,
+    float& d1,
+    float& d2,
+    float& d3
+) {
+    const uint32_t* tp = tile_ptr;
+    const uint32_t* xp = x_ptr0;
+    if constexpr (K_BITS == 4) {
+        const uint32_t* tp_lane = tp + lane;
+        uint32_t p_lo = ld_weight<NT>(tp_lane);
+        for (int i = 0; i < kt_count; ++i) {
+            const uint32_t p_next = (i + 1 < kt_count) ? ld_weight<NT>(tp_lane + kt_stride) : 0u;
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3);
+            uint32_t b0, b1;
+#if defined(__HIP_PLATFORM_AMD__)
+            if constexpr (X_SMEM) {
+                b0 = xp[0];
+                b1 = xp[4];
+            } else {
+                b0 = __ldg(xp);
+                b1 = __ldg(xp + 4);
+            }
+            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+#else
+            (void)X_SMEM;
+            b0 = 0u;
+            b1 = 0u;
+            if (valid_b) {
+                b0 = xp[0];
+                b1 = xp[4];
+            }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#endif
+            p_lo = p_next;
+            tp_lane += kt_stride;
+            xp += 8;
+        }
+    } else {
+        for (int i = 0; i < kt_count; ++i) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_bits_mma_a<K_BITS, NT>(tp, lane, m5, m6, a0, a1, a2, a3);
+            uint32_t b0, b1;
+#if defined(__HIP_PLATFORM_AMD__)
+            if constexpr (X_SMEM) {
+                b0 = xp[0];
+                b1 = xp[4];
+            } else {
+                b0 = __ldg(xp);
+                b1 = __ldg(xp + 4);
+            }
+            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+#else
+            (void)X_SMEM;
+            b0 = 0u;
+            b1 = 0u;
+            if (valid_b) {
+                b0 = xp[0];
+                b1 = xp[4];
+            }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#endif
+            tp += kt_stride;
+            xp += 8;
+        }
+    }
+#if defined(__HIP_PLATFORM_AMD__)
+    (void)valid_b;
+    (void)d1;
+    (void)d3;
+    d0 += __shfl_xor(d0, 1, 32);
+    d0 += __shfl_xor(d0, 2, 32);
+    d2 += __shfl_xor(d2, 1, 32);
+    d2 += __shfl_xor(d2, 2, 32);
+#endif
+}
+
+template <bool NT, bool X_SMEM>
+__device__ __forceinline__ void mbpw_m1_mma_dispatch(
+    int bits,
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride,
+    const uint32_t* __restrict__ x_ptr0,
+    int kt_count,
+    int lane,
+    bool valid_b,
+    float& d0,
+    float& d1,
+    float& d2,
+    float& d3
+) {
+    const Dq5LaneMeta m5(lane);
+    const Dq6LaneMeta m6(lane);
+    switch (bits) {
+        case 1: mbpw_m1_mma_loop<1, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 2: mbpw_m1_mma_loop<2, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 3: mbpw_m1_mma_loop<3, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 4: mbpw_m1_mma_loop<4, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 5: mbpw_m1_mma_loop<5, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 6: mbpw_m1_mma_loop<6, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 8: mbpw_m1_mma_loop<8, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        default: mbpw_m1_mma_loop<6, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+    }
+}
+
+template <bool NT>
+__global__ __launch_bounds__(128)
+void moe_gate_up_m1_shared_first_mbpw_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const half* __restrict__ xrot_all,
+    const uint16_t* __restrict__ gate_trellis,
+    const uint16_t* __restrict__ up_trellis,
+    const uint16_t* __restrict__ sh_gate_tr,
+    const uint16_t* __restrict__ sh_up_tr,
+    float* __restrict__ partials_all,
+    int gate_bits,
+    int up_bits,
+    int sh_gate_bits,
+    int sh_up_bits,
+    size_t gate_trellis_stride,
+    size_t up_trellis_stride
+) {
+    constexpr int K = ModelConfig::HIDDEN_SIZE;
+    constexpr int N = ModelConfig::MOE_INTERMEDIATE;
+    constexpr int TOTAL_KT = K >> 4;
+    constexpr int N_TILES = N >> 4;
+    constexpr int K_GRID = 4;
+    constexpr int KT_PER = TOTAL_KT / K_GRID;
+
+    const int n_blk = blockIdx.x;
+    const int ks    = blockIdx.y;
+    const int job   = blockIdx.z;
+    const int warp  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int n_tile = n_blk * 4 + warp;
+
+    const int group_id = lane >> 2;
+    const int tid_in_g = lane & 3;
+    const int k_off0 = tid_in_g * 2;
+    const int k_start = ks * KT_PER;
+    const bool valid_b = (group_id == 0);
+
+    int bits;
+    const uint16_t* tr_u16;
+    if (job < 2) {
+        bits = (job == 0) ? sh_gate_bits : sh_up_bits;
+        tr_u16 = (job == 0) ? sh_gate_tr : sh_up_tr;
+    } else {
+        const int e = (job - 2) >> 1;
+        const int is_up = job & 1;
+        const int eid = topk_ids[e];
+        bits = is_up ? up_bits : gate_bits;
+        const size_t stride = is_up ? up_trellis_stride : gate_trellis_stride;
+        tr_u16 = (is_up ? up_trellis : gate_trellis) + static_cast<size_t>(eid) * stride;
+    }
+
+    const size_t tile_u32 = static_cast<size_t>(bits) * 8u;
+    const size_t kt_stride = static_cast<size_t>(N_TILES) * tile_u32;
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(tr_u16);
+    const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES + n_tile) * tile_u32;
+
+    const half* x_tok = xrot_all + static_cast<size_t>(job) * K;
+    const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_tok + (k_start << 4) + k_off0);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mbpw_m1_mma_dispatch<NT, false>(
+        bits, tile_ptr, kt_stride, x_ptr0, KT_PER, lane, valid_b, d0, d1, d2, d3);
+
+    if (tid_in_g == 0) {
+        const int n_lo = n_tile * 16 + group_id;
+        float* dst = partials_all + (static_cast<size_t>(job) * K_GRID + ks) * N;
+        dst[n_lo]     = d0;
+        dst[n_lo + 8] = d2;
+    }
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+template <bool NT>
+__global__ __launch_bounds__(128)
+void moe_gate_up_m1_hip_fused_rot_mbpw_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const half* __restrict__ x,
+    const half* __restrict__ gate_suh,
+    const half* __restrict__ up_suh,
+    const half* __restrict__ sh_gate_suh,
+    const half* __restrict__ sh_up_suh,
+    const uint16_t* __restrict__ gate_trellis,
+    const uint16_t* __restrict__ up_trellis,
+    const uint16_t* __restrict__ sh_gate_tr,
+    const uint16_t* __restrict__ sh_up_tr,
+    float* __restrict__ partials_all,
+    int gate_bits,
+    int up_bits,
+    int sh_gate_bits,
+    int sh_up_bits,
+    size_t gate_trellis_stride,
+    size_t up_trellis_stride
+) {
+    constexpr int K = ModelConfig::HIDDEN_SIZE;
+    constexpr int N = ModelConfig::MOE_INTERMEDIATE;
+    constexpr int TOTAL_KT = K >> 4;
+    constexpr int N_TILES = N >> 4;
+    constexpr int K_GRID = 4;
+    constexpr int KT_PER = TOTAL_KT / K_GRID;
+
+    const int n_blk = blockIdx.x;
+    const int ks    = blockIdx.y;
+    const int job   = blockIdx.z;
+    const int warp  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int n_tile = n_blk * 4 + warp;
+
+    const int group_id = lane >> 2;
+    const int tid_in_g = lane & 3;
+    const int k_start = ks * KT_PER;
+    const bool valid_b = (group_id == 0);
+
+    const half* su = nullptr;
+    int bits = 6;
+    const uint16_t* tr_u16 = nullptr;
+    if (job == 0) {
+        su = sh_gate_suh;
+        bits = sh_gate_bits;
+        tr_u16 = sh_gate_tr;
+    } else if (job == 1) {
+        su = sh_up_suh;
+        bits = sh_up_bits;
+        tr_u16 = sh_up_tr;
+    } else {
+        const int e = (job - 2) >> 1;
+        const int is_up = job & 1;
+        const int eid = topk_ids[e];
+        bits = is_up ? up_bits : gate_bits;
+        su = (is_up ? up_suh : gate_suh) + static_cast<size_t>(eid) * K;
+        const size_t stride = is_up ? up_trellis_stride : gate_trellis_stride;
+        tr_u16 = (is_up ? up_trellis : gate_trellis) + static_cast<size_t>(eid) * stride;
+    }
+
+    __shared__ uint32_t s_x_u32[256];
+    {
+        const int chunk = ks * 4 + warp;
+        const int col = (chunk << 7) + (lane << 2);
+        const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + col));
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(su + col));
+        half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&sv.x));
+        half2 p1 = __hmul2(*reinterpret_cast<const half2*>(&xv.y), *reinterpret_cast<const half2*>(&sv.y));
+        float v0 = __low2float(p0), v1 = __high2float(p0), v2 = __low2float(p1), v3 = __high2float(p1);
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+        half2 h0 = __floats2half2_rn(v0, v1);
+        half2 h1 = __floats2half2_rn(v2, v3);
+        const int dst = (warp << 6) + (lane << 1);
+        s_x_u32[dst]     = *reinterpret_cast<const uint32_t*>(&h0);
+        s_x_u32[dst + 1] = *reinterpret_cast<const uint32_t*>(&h1);
+    }
+    __syncthreads();
+
+    const size_t tile_u32 = static_cast<size_t>(bits) * 8u;
+    const size_t kt_stride = static_cast<size_t>(N_TILES) * tile_u32;
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(tr_u16);
+    const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES + n_tile) * tile_u32;
+    const uint32_t* x_ptr0 = s_x_u32 + tid_in_g;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mbpw_m1_mma_dispatch<NT, true>(
+        bits, tile_ptr, kt_stride, x_ptr0, KT_PER, lane, valid_b, d0, d1, d2, d3);
+
+    if (tid_in_g == 0) {
+        const int n_lo = n_tile * 16 + group_id;
+        float* dst = partials_all + (static_cast<size_t>(job) * K_GRID + ks) * N;
+        dst[n_lo]     = d0;
+        dst[n_lo + 8] = d2;
+    }
+}
+#endif
+
+template <bool NT>
+__global__ __launch_bounds__(128)
+void moe_down_m1_zero_smem_splitk_mbpw_kernel(
+    const half* __restrict__ interm_all,
+    const int32_t* __restrict__ topk_ids,
+    const uint16_t* __restrict__ down_trellis,
+    const uint16_t* __restrict__ sh_down_tr,
+    float* __restrict__ down_partials,
+    int down_bits,
+    int sh_down_bits,
+    size_t down_trellis_stride
+) {
+    constexpr int K = ModelConfig::MOE_INTERMEDIATE;
+    constexpr int N = ModelConfig::HIDDEN_SIZE;
+    constexpr int TOTAL_KT = K >> 4;
+    constexpr int N_TILES_TOTAL = N >> 4;
+    constexpr int K_GRID = 2;
+    constexpr int KT_PER = TOTAL_KT / K_GRID;
+
+    const int n_blk  = blockIdx.x;
+    const int ks     = blockIdx.y;
+    const int e_slot = blockIdx.z;
+    const int warp   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int n_tile = n_blk * 4 + warp;
+
+    const int group_id = lane >> 2;
+    const int tid_in_g = lane & 3;
+    const int k_off0 = tid_in_g * 2;
+    const int k_start = ks * KT_PER;
+    const bool valid_b = (group_id == 0);
+
+    int bits;
+    const uint16_t* tr_u16;
+    if (e_slot == 0) {
+        bits = sh_down_bits;
+        tr_u16 = sh_down_tr;
+    } else {
+        const int eid = topk_ids[e_slot - 1];
+        bits = down_bits;
+        tr_u16 = down_trellis + static_cast<size_t>(eid) * down_trellis_stride;
+    }
+
+    const size_t tile_u32 = static_cast<size_t>(bits) * 8u;
+    const size_t kt_stride = static_cast<size_t>(N_TILES_TOTAL) * tile_u32;
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(tr_u16);
+    const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES_TOTAL + n_tile) * tile_u32;
+
+    const half* x_ptr = interm_all + static_cast<size_t>(e_slot) * K;
+    const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_ptr + (k_start << 4) + k_off0);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mbpw_m1_mma_dispatch<NT, false>(
+        bits, tile_ptr, kt_stride, x_ptr0, KT_PER, lane, valid_b, d0, d1, d2, d3);
+
+    if (tid_in_g == 0) {
+        const int n_lo = n_tile * 16 + group_id;
+        float* dst = down_partials + (static_cast<size_t>(e_slot) * K_GRID + ks) * N;
+        dst[n_lo]     = d0;
+        dst[n_lo + 8] = d2;
+    }
+}
+
+template <bool NT>
+__global__ __launch_bounds__(128)
+void moe_gate_up_m1_routed_mbpw_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const half* __restrict__ xrot_routed,
+    const uint16_t* __restrict__ gate_trellis,
+    const uint16_t* __restrict__ up_trellis,
+    float* __restrict__ partials_routed,
+    int gate_bits,
+    int up_bits,
+    size_t gate_trellis_stride,
+    size_t up_trellis_stride
+) {
+    constexpr int K = ModelConfig::HIDDEN_SIZE;
+    constexpr int N = ModelConfig::MOE_INTERMEDIATE;
+    constexpr int TOTAL_KT = K >> 4;
+    constexpr int N_TILES = N >> 4;
+    constexpr int K_GRID = 4;
+    constexpr int KT_PER = TOTAL_KT / K_GRID;
+
+    const int n_blk = blockIdx.x;
+    const int ks    = blockIdx.y;
+    const int job   = blockIdx.z;
+    const int warp  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int n_tile = n_blk * 4 + warp;
+
+    const int group_id = lane >> 2;
+    const int tid_in_g = lane & 3;
+    const int k_off0 = tid_in_g * 2;
+    const int k_start = ks * KT_PER;
+    const bool valid_b = (group_id == 0);
+
+    const int e = job >> 1;
+    const int is_up = job & 1;
+    const int eid = topk_ids[e];
+    const int bits = is_up ? up_bits : gate_bits;
+    const size_t stride = is_up ? up_trellis_stride : gate_trellis_stride;
+    const uint16_t* tr_u16 = (is_up ? up_trellis : gate_trellis) + static_cast<size_t>(eid) * stride;
+
+    const size_t tile_u32 = static_cast<size_t>(bits) * 8u;
+    const size_t kt_stride = static_cast<size_t>(N_TILES) * tile_u32;
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(tr_u16);
+    const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES + n_tile) * tile_u32;
+
+    const half* x_tok = xrot_routed + static_cast<size_t>(job) * K;
+    const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_tok + (k_start << 4) + k_off0);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mbpw_m1_mma_dispatch<NT, false>(
+        bits, tile_ptr, kt_stride, x_ptr0, KT_PER, lane, valid_b, d0, d1, d2, d3);
+
+    if (tid_in_g == 0) {
+        const int n_lo = n_tile * 16 + group_id;
+        float* dst = partials_routed + (static_cast<size_t>(job) * K_GRID + ks) * N;
+        dst[n_lo]     = d0;
+        dst[n_lo + 8] = d2;
+    }
+}
+
+template <bool NT>
+__global__ __launch_bounds__(128)
+void moe_down_m1_routed_mbpw_kernel(
+    const half* __restrict__ interm_routed,
+    const int32_t* __restrict__ topk_ids,
+    const uint16_t* __restrict__ down_trellis,
+    float* __restrict__ down_partials,
+    int down_bits,
+    size_t down_trellis_stride
+) {
+    constexpr int K = ModelConfig::MOE_INTERMEDIATE;
+    constexpr int N = ModelConfig::HIDDEN_SIZE;
+    constexpr int TOTAL_KT = K >> 4;
+    constexpr int N_TILES_TOTAL = N >> 4;
+    constexpr int K_GRID = 2;
+    constexpr int KT_PER = TOTAL_KT / K_GRID;
+
+    const int n_blk = blockIdx.x;
+    const int ks    = blockIdx.y;
+    const int e     = blockIdx.z;
+    const int warp  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int n_tile = n_blk * 4 + warp;
+
+    const int group_id = lane >> 2;
+    const int tid_in_g = lane & 3;
+    const int k_off0 = tid_in_g * 2;
+    const int k_start = ks * KT_PER;
+    const bool valid_b = (group_id == 0);
+
+    const int eid = topk_ids[e];
+    const uint16_t* tr_u16 = down_trellis + static_cast<size_t>(eid) * down_trellis_stride;
+    const int bits = down_bits;
+    const size_t tile_u32 = static_cast<size_t>(bits) * 8u;
+    const size_t kt_stride = static_cast<size_t>(N_TILES_TOTAL) * tile_u32;
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(tr_u16);
+    const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES_TOTAL + n_tile) * tile_u32;
+
+    const half* x_ptr = interm_routed + static_cast<size_t>(e) * K;
+    const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_ptr + (k_start << 4) + k_off0);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mbpw_m1_mma_dispatch<NT, false>(
+        bits, tile_ptr, kt_stride, x_ptr0, KT_PER, lane, valid_b, d0, d1, d2, d3);
+
+    if (tid_in_g == 0) {
+        const int n_lo = n_tile * 16 + group_id;
+        float* dst = down_partials + (static_cast<size_t>(e) * K_GRID + ks) * N;
+        dst[n_lo]     = d0;
+        dst[n_lo + 8] = d2;
+    }
+}
+
 // Step 3f-M1: 16-CTA Fused K_GRID=2 Reduce + WHT-128 + svh * weight + 9-Expert Sum (0=shared, 1..8=routed!)
 __global__ __launch_bounds__(288)
 void moe_down_m1_reduce_wht_sum_kernel(
@@ -4809,6 +5272,30 @@ static void launch_moe_shared_gate_up_swiglu_6bit(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+static void launch_moe_shared_gate_up_swiglu_mbpw(
+    const half* x,
+    const MoEWeights& moe,
+    half* sh_interm_rot,
+    void* sh_lin_scratch,
+    int M,
+    cudaStream_t stream,
+    bool nt = false
+) {
+    if (moe.shared_gate.bits == 6 && moe.shared_up.bits == 6) {
+        launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, M, stream, nt);
+        return;
+    }
+    ScratchBumpAllocator sb(sh_lin_scratch, 32ULL << 20);
+    auto* sh_gate_f32 = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
+    auto* sh_up_f32   = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
+    void* rest_scratch = sb.alloc(31ULL << 20);
+    launch_exl3_linear(x, rest_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream, nt ? 1 : 0);
+    launch_exl3_linear(x, rest_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, stream, nt ? 1 : 0);
+    moe_shared_swiglu_rot_batch_kernel<<<dim3(4, M), 32, 0, stream>>>(
+        sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_rot);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 static inline bool moe_verify_xpf_enabled() {
     if (const char* s = std::getenv("NEFON_HIP_MOE_VERIFY_XPF")) {
         return std::atoi(s) != 0;
@@ -5003,6 +5490,15 @@ static inline bool hip_fuse_epilogue_enabled(int fuse_override = -1) {
 #else
     return false;
 #endif
+}
+
+static inline bool moe_m1_mixed_bpw_fast_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_M1_MIXED_BPW_FAST");
+        if (s == nullptr || *s == '\0') return true;
+        return std::atoi(s) != 0;
+    }();
+    return enabled;
 }
 
 // ============================================================================
@@ -5768,6 +6264,133 @@ void launch_moe_decode_verify(
             interm_all, topk_ids, moe.down_trellis, moe.shared_down.trellis, down_partials);
         else    moe_down_m1_zero_smem_splitk_kernel<false><<<dim3(32, 2, 9), 128, 0, stream>>>(
             interm_all, topk_ids, moe.down_trellis, moe.shared_down.trellis, down_partials);
+        moe_down_m1_reduce_wht_sum_kernel<<<ModelConfig::HIDDEN_SIZE / 128, 288, 0, stream>>>(
+            down_partials, topk_ids, topk_weights, shared_scale,
+            moe.down_svh, moe.shared_down.svh, out_f32);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    if (M == 1 && moe_m1_mixed_bpw_fast_enabled()) {
+        const bool mixed_dual_stream =
+            (stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr && !prefer_single_stream_moe_hip());
+        if (mixed_dual_stream || has_shared_lora) {
+            ScratchBumpAllocator sb(scratch, 64ULL << 20);
+            auto* router_partials = sb.alloc_typed<float>(2 * 257);
+            auto* topk_ids        = sb.alloc_typed<int32_t>(8);
+            auto* topk_weights    = sb.alloc_typed<float>(8);
+            auto* shared_scale    = sb.alloc_typed<float>(1);
+            auto* xrot_routed     = sb.alloc_typed<half>(16ULL * ModelConfig::HIDDEN_SIZE);
+            auto* partials_routed = sb.alloc_typed<float>(16ULL * 4ULL * ModelConfig::MOE_INTERMEDIATE);
+            auto* interm_routed   = sb.alloc_typed<half>(8ULL * ModelConfig::MOE_INTERMEDIATE);
+            auto* down_partials   = sb.alloc_typed<float>(8ULL * 2ULL * ModelConfig::HIDDEN_SIZE);
+            auto* sh_interm_rot   = sb.alloc_typed<half>(ModelConfig::SHARED_INTERMEDIATE);
+            auto* shared_out_f32  = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
+            void* sh_lin_scratch  = sb.alloc(has_shared_lora ? (4ULL << 20) : (32ULL << 20));
+
+            if (mixed_dual_stream) {
+                HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+                HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+                if (has_shared_lora) {
+                    launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, 1, stream_aux, cublas, nt);
+                } else {
+                    launch_moe_shared_gate_up_swiglu_mbpw(x, moe, sh_interm_rot, sh_lin_scratch, 1, stream_aux, nt);
+                    launch_exl3_linear_prerotated(
+                        sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, 1, stream_aux,
+                        nt ? 1 : 0);
+                }
+                HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+            } else {
+                launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, 1, stream, cublas, nt);
+            }
+
+            moe_router_gemv_m1_splitk_kernel<<<dim3(2, 257), 128, 0, stream>>>(
+                x, moe.router_gate, moe.shared_expert_gate, router_partials);
+            moe_top8_and_rotate_routed_m1_kernel<<<dim3(4, 16), 128, 0, stream>>>(
+                router_partials, x, moe.gate_suh, moe.up_suh,
+                topk_ids, topk_weights, shared_scale, xrot_routed);
+            if (nt) moe_gate_up_m1_routed_mbpw_kernel<true><<<dim3(8, 4, 16), 128, 0, stream>>>(
+                topk_ids, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed,
+                moe.gate_bits, moe.up_bits, moe.gate_trellis_stride, moe.up_trellis_stride);
+            else    moe_gate_up_m1_routed_mbpw_kernel<false><<<dim3(8, 4, 16), 128, 0, stream>>>(
+                topk_ids, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed,
+                moe.gate_bits, moe.up_bits, moe.gate_trellis_stride, moe.up_trellis_stride);
+            moe_reduce_swiglu_routed_m1_kernel<<<dim3(4, 8), 32, 0, stream>>>(
+                topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed);
+            if (nt) moe_down_m1_routed_mbpw_kernel<true><<<dim3(32, 2, 8), 128, 0, stream>>>(
+                interm_routed, topk_ids, moe.down_trellis, down_partials,
+                moe.down_bits, moe.down_trellis_stride);
+            else    moe_down_m1_routed_mbpw_kernel<false><<<dim3(32, 2, 8), 128, 0, stream>>>(
+                interm_routed, topk_ids, moe.down_trellis, down_partials,
+                moe.down_bits, moe.down_trellis_stride);
+
+            if (mixed_dual_stream) {
+                HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+            }
+            moe_down_m1_routed_plus_shared_sum_kernel<<<ModelConfig::HIDDEN_SIZE / 128, 256, 0, stream>>>(
+                down_partials, shared_out_f32, topk_ids, topk_weights, shared_scale, moe.down_svh, out_f32);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            return;
+        }
+
+        ScratchBumpAllocator sb(scratch, 32ULL << 20);
+        auto* topk_ids        = sb.alloc_typed<int32_t>(8);
+        auto* topk_weights    = sb.alloc_typed<float>(8);
+        auto* shared_scale    = sb.alloc_typed<float>(1);
+        auto* partials_all    = sb.alloc_typed<float>(18ULL * 4ULL * ModelConfig::MOE_INTERMEDIATE);
+        auto* interm_all      = sb.alloc_typed<half>(9ULL * ModelConfig::MOE_INTERMEDIATE);
+        auto* down_partials   = sb.alloc_typed<float>(9ULL * 2ULL * ModelConfig::HIDDEN_SIZE);
+
+#if defined(__HIP_PLATFORM_AMD__)
+        if (hip_fuse_epilogue_enabled(fuse_override)) {
+            auto* router_logits = sb.alloc_typed<float>(257);
+            moe_router_top8_m1_hip_fused_kernel<<<257, 256, 0, stream>>>(
+                x, moe.router_gate, moe.shared_expert_gate, router_logits,
+                topk_ids, topk_weights, shared_scale);
+            if (nt) moe_gate_up_m1_hip_fused_rot_mbpw_kernel<true><<<dim3(8, 4, 18), 128, 0, stream>>>(
+                topk_ids, x, moe.gate_suh, moe.up_suh, moe.shared_gate.suh, moe.shared_up.suh,
+                moe.gate_trellis, moe.up_trellis, moe.shared_gate.trellis, moe.shared_up.trellis,
+                partials_all, moe.gate_bits, moe.up_bits, moe.shared_gate.bits, moe.shared_up.bits,
+                moe.gate_trellis_stride, moe.up_trellis_stride);
+            else    moe_gate_up_m1_hip_fused_rot_mbpw_kernel<false><<<dim3(8, 4, 18), 128, 0, stream>>>(
+                topk_ids, x, moe.gate_suh, moe.up_suh, moe.shared_gate.suh, moe.shared_up.suh,
+                moe.gate_trellis, moe.up_trellis, moe.shared_gate.trellis, moe.shared_up.trellis,
+                partials_all, moe.gate_bits, moe.up_bits, moe.shared_gate.bits, moe.shared_up.bits,
+                moe.gate_trellis_stride, moe.up_trellis_stride);
+        } else
+#else
+        (void)fuse_override;
+#endif
+        {
+            auto* router_partials = sb.alloc_typed<float>(2 * 257);
+            auto* xrot_all        = sb.alloc_typed<half>(18ULL * ModelConfig::HIDDEN_SIZE);
+            moe_router_gemv_m1_splitk_kernel<<<dim3(2, 257), 128, 0, stream>>>(
+                x, moe.router_gate, moe.shared_expert_gate, router_partials);
+            moe_top8_and_rotate_all_m1_kernel<<<dim3(4, 18), 128, 0, stream>>>(
+                router_partials, x, moe.gate_suh, moe.up_suh, moe.shared_gate.suh, moe.shared_up.suh,
+                topk_ids, topk_weights, shared_scale, xrot_all);
+            if (nt) moe_gate_up_m1_shared_first_mbpw_kernel<true><<<dim3(8, 4, 18), 128, 0, stream>>>(
+                topk_ids, xrot_all, moe.gate_trellis, moe.up_trellis,
+                moe.shared_gate.trellis, moe.shared_up.trellis, partials_all,
+                moe.gate_bits, moe.up_bits, moe.shared_gate.bits, moe.shared_up.bits,
+                moe.gate_trellis_stride, moe.up_trellis_stride);
+            else    moe_gate_up_m1_shared_first_mbpw_kernel<false><<<dim3(8, 4, 18), 128, 0, stream>>>(
+                topk_ids, xrot_all, moe.gate_trellis, moe.up_trellis,
+                moe.shared_gate.trellis, moe.shared_up.trellis, partials_all,
+                moe.gate_bits, moe.up_bits, moe.shared_gate.bits, moe.shared_up.bits,
+                moe.gate_trellis_stride, moe.up_trellis_stride);
+        }
+        moe_reduce_swiglu_m1_36cta_kernel<<<dim3(4, 9), 32, 0, stream>>>(
+            topk_ids, partials_all,
+            moe.gate_svh, moe.up_svh, moe.down_suh,
+            moe.shared_gate.svh, moe.shared_up.svh, moe.shared_down.suh,
+            interm_all);
+        if (nt) moe_down_m1_zero_smem_splitk_mbpw_kernel<true><<<dim3(32, 2, 9), 128, 0, stream>>>(
+            interm_all, topk_ids, moe.down_trellis, moe.shared_down.trellis, down_partials,
+            moe.down_bits, moe.shared_down.bits, moe.down_trellis_stride);
+        else    moe_down_m1_zero_smem_splitk_mbpw_kernel<false><<<dim3(32, 2, 9), 128, 0, stream>>>(
+            interm_all, topk_ids, moe.down_trellis, moe.shared_down.trellis, down_partials,
+            moe.down_bits, moe.shared_down.bits, moe.down_trellis_stride);
         moe_down_m1_reduce_wht_sum_kernel<<<ModelConfig::HIDDEN_SIZE / 128, 288, 0, stream>>>(
             down_partials, topk_ids, topk_weights, shared_scale,
             moe.down_svh, moe.shared_down.svh, out_f32);
