@@ -232,21 +232,27 @@ void PrefixDiskSpill::scan_existing() {
         if (fd < 0) continue;
         DiskKvHeader hdr{};
         struct stat st{};
-        bool ok = (::fstat(fd, &st) == 0) &&
-                  pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
-                  hdr.magic == KV_MAGIC &&
-                  hdr.version == FORMAT_VER &&
-                  hdr.payload_bytes == kv_payload_bytes_ &&
-                  static_cast<uint64_t>(st.st_size) == sizeof(hdr) + kv_payload_bytes_;
-        ::close(fd);
-        if (!ok) {
+        const bool hdr_ok = (::fstat(fd, &st) == 0) &&
+                            pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                            hdr.magic == KV_MAGIC &&
+                            hdr.version == FORMAT_VER;
+        if (!hdr_ok) {
+            ::close(fd);
             ::unlink(p.c_str());
             continue;
         }
         const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
         if (file_layout != kv_layout_tag_) {
-            // Written under a different --kv-cache mode; skip without indexing so we never
-            // unpack mismatched KV bytes (and keep the file intact if the user switches back).
+            // Written under a different --kv-cache/state-format mode; skip without touching
+            // or indexing so a later mode switch still finds its files intact.
+            ::close(fd);
+            continue;
+        }
+        const bool ok = hdr.payload_bytes == kv_payload_bytes_ &&
+                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + kv_payload_bytes_;
+        ::close(fd);
+        if (!ok) {
+            ::unlink(p.c_str());
             continue;
         }
         Hash128 h{hdr.hash_hi, hdr.hash_lo};
@@ -273,21 +279,27 @@ void PrefixDiskSpill::scan_existing() {
         if (fd < 0) continue;
         DiskStateHeader hdr{};
         struct stat st{};
-        bool ok = (::fstat(fd, &st) == 0) &&
-                  pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
-                  hdr.magic == STATE_MAGIC &&
-                  hdr.version == FORMAT_VER &&
-                  hdr.payload_bytes == state_payload_bytes_ &&
-                  static_cast<uint64_t>(st.st_size) == sizeof(hdr) + state_payload_bytes_;
-        ::close(fd);
-        if (!ok) {
+        const bool hdr_ok = (::fstat(fd, &st) == 0) &&
+                            pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                            hdr.magic == STATE_MAGIC &&
+                            hdr.version == FORMAT_VER;
+        if (!hdr_ok) {
+            ::close(fd);
             ::unlink(p.c_str());
             continue;
         }
         const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
         if (file_layout != kv_layout_tag_) {
-            // Written under a different --kv-cache mode; skip without indexing so we never
-            // unpack mismatched KV bytes (and keep the file intact if the user switches back).
+            // Written under a different --kv-cache/state-format mode; skip without touching
+            // or indexing so a later mode switch still finds its files intact.
+            ::close(fd);
+            continue;
+        }
+        const bool ok = hdr.payload_bytes == state_payload_bytes_ &&
+                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + state_payload_bytes_;
+        ::close(fd);
+        if (!ok) {
+            ::unlink(p.c_str());
             continue;
         }
         Hash128 h{hdr.hash_hi, hdr.hash_lo};

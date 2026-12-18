@@ -8,6 +8,7 @@
 #include "hyperfold_config.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
+#include "mtp_nanospec.cuh"
 #include "safetensors_loader.hpp"
 
 namespace hf {
@@ -87,12 +88,29 @@ struct QSAWeights {
     QsaLoraWeights lora;
 };
 
+struct SharedExpLoraWeights {
+    int rank = 0;                     // 0 = disabled
+    // Fused Gate+Up LoRA-A: [2 * rank, 2048] fp16 (rows [0..r)=gate_A, [r..2r)=up_A)
+    const half* gu_A = nullptr;
+    // Pre-scaled by (lora_alpha / rank) * user_scale (or rsLoRA) at load time:
+    const half* gate_B = nullptr;     // [512, rank] fp16
+    const half* up_B = nullptr;       // [512, rank] fp16
+    // down_proj LoRA-A (unscaled) and pre-scaled LoRA-B:
+    const half* down_A = nullptr;     // [rank, 512] fp16
+    const half* down_B = nullptr;     // [2048, rank] fp16
+    bool active() const {
+        return rank > 0 && gu_A != nullptr && gate_B != nullptr &&
+               up_B != nullptr && down_A != nullptr && down_B != nullptr;
+    }
+};
+
 struct MoEWeights {
     const half* router_gate = nullptr;        // [256, 2048] fp16
     const half* shared_expert_gate = nullptr; // [1, 2048] fp16
     Exl3Linear shared_gate;                   // 2048 -> 512 (6 bpw)
     Exl3Linear shared_up;                     // 2048 -> 512 (6 bpw)
     Exl3Linear shared_down;                   // 512 -> 2048 (6 bpw)
+    SharedExpLoraWeights shared_lora;
 
     // Routed experts packed contiguously [256, ...] with zero bit-stream repacking!
     // Stride per expert (in elements):
@@ -139,6 +157,7 @@ struct Qwen4ModelWeights {
     GatedResidualWeights final_mixer;
     Exl3Linear lm_head; // 2048 -> 248320 (6 bpw)
     MTPWeights mtp;
+    MtpNanoSpecHead mtp_nanospec; // Optional NanoSpec sub-vocab INT8 MTP LM-head (NEFON_MTP_NANOSPEC=1)
     size_t total_gpu_weight_bytes = 0;
     size_t total_lora_bytes = 0;
     int lora_rank = 0;
@@ -150,7 +169,7 @@ struct Qwen4ModelWeights {
               bool load_mtp = false,
               cudaStream_t stream = nullptr);
 
-    // Load optional PEFT QSA LoRA adapter (adapter_config.json + adapter_model.safetensors) into `arena`.
+    // Load optional PEFT LoRA adapter (QSA + Shared-Expert; adapter_config.json + adapter_model.safetensors) into `arena`.
     void load_peft_lora(const std::string& lora_dir,
                         float user_scale,
                         StaticGpuArena& arena,
