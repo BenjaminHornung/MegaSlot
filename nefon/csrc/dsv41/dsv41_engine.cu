@@ -61,6 +61,10 @@ __global__ void k_hc_collapse(
 constexpr int Dsv41KvState::kKvSrcLayers[Dsv41KvState::kNumKvSrc];
 
 void Dsv41KvState::init(const Dsv41Weights& w, int max_seq) {
+    init_for_rank(w, max_seq, -1);
+}
+
+void Dsv41KvState::init_for_rank(const Dsv41Weights& w, int max_seq, int rank) {
     release(w);
     const auto& cfg = w.config();
     max_seq_len = max_seq;
@@ -74,7 +78,7 @@ void Dsv41KvState::init(const Dsv41Weights& w, int max_seq) {
 
     const size_t ring_bytes = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim * sizeof(float);
     for (int li = 0; li < nl; ++li) {
-        const int gi = w.layer_to_gpu_idx(li);
+        const int gi = (rank >= 0) ? rank : w.layer_to_gpu_idx(li);
         layer_gpu_idx[li] = gi;
         HF_CUDA_CHECK(cudaSetDevice(w.gpus()[gi]));
         HF_CUDA_CHECK(cudaMalloc(&layer_ring_kv[li], ring_bytes));
@@ -87,7 +91,7 @@ void Dsv41KvState::init(const Dsv41Weights& w, int max_seq) {
         const int lid = kKvSrcLayers[s];
         auto& cb = comp[s];
         cb.ratio = cfg.ratio_for_layer(lid);
-        cb.owner_gpu = (lid < nl) ? w.layer_to_gpu_idx(lid) : 0;
+        cb.owner_gpu = (rank >= 0) ? rank : ((lid < nl) ? w.layer_to_gpu_idx(lid) : 0);
         cb.clen = 0;
         cb.mirror_clen = 0;
         cb.causal_offset = 0;
@@ -114,10 +118,12 @@ void Dsv41KvState::init(const Dsv41Weights& w, int max_seq) {
         }
         int next_lid = (s + 1 < kNumKvSrc) ? kKvSrcLayers[s + 1] : nl;
         int mg = -1;
-        for (int l = lid + 1; l < next_lid && l < nl; ++l) {
-            if (w.layer_to_gpu_idx(l) != cb.owner_gpu) {
-                mg = w.layer_to_gpu_idx(l);
-                break;
+        if (rank < 0) {
+            for (int l = lid + 1; l < next_lid && l < nl; ++l) {
+                if (w.layer_to_gpu_idx(l) != cb.owner_gpu) {
+                    mg = w.layer_to_gpu_idx(l);
+                    break;
+                }
             }
         }
         cb.mirror_gpu = mg;
@@ -135,7 +141,7 @@ void Dsv41KvState::init(const Dsv41Weights& w, int max_seq) {
         }
     }
 
-    dspark_gpu = w.num_gpus() - 1;
+    dspark_gpu = (rank >= 0) ? rank : (w.num_gpus() - 1);
     HF_CUDA_CHECK(cudaSetDevice(w.gpus()[dspark_gpu]));
     for (int b = 0; b < 3; ++b) {
         HF_CUDA_CHECK(cudaMalloc(&dspark_ring_kv[b], ring_bytes));
@@ -271,7 +277,7 @@ void Dsv41KvState::rollback_spec_checkpoint(
 
     for (int s = 0; s < kNumKvSrc; ++s) {
         auto& cb = comp[s];
-        cb.clen = keep_pos / cb.ratio;
+        cb.clen = std::max(0, (keep_pos - cb.causal_offset)) / cb.ratio;
         cb.mirror_clen = std::min(cb.mirror_clen, cb.clen);
         if (cb.ratio == 2) {
             cb.has_half = ((keep_pos & 1) != 0);
@@ -306,6 +312,7 @@ Dsv41Engine::~Dsv41Engine() {
 
 void Dsv41Engine::release() {
     if (!initialized_) return;
+    if (weights_.is_tp()) release_tp4();
     const auto& gpus = weights_.gpus();
     const int ng = weights_.num_gpus();
     if (ng > 0) {
@@ -397,11 +404,34 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
     if (const char* er = std::getenv("NEFON_DSV41_NO_ROUTED"); er && er[0] == '1') lopt.load_routed_experts = false; else lopt.load_routed_experts = true;
     lopt.load_mtp = opts.enable_dspark;
     lopt.load_engram = true;
+    const char* tp_env = std::getenv("NEFON_DSV41_TP");
+    const bool want_tp = opts.enable_tp && (opts.gpus.size() == 4) && !(tp_env && tp_env[0] == '0');
+    lopt.enable_tp = want_tp;
+    if (want_tp) {
+        const size_t min_res = (opts.max_seq_len <= 131072) ? (2048ULL << 20) : (2560ULL << 20);
+        if (opts.max_seq_len <= 131072 && lopt.vram_reserve_bytes > min_res) {
+            lopt.vram_reserve_bytes = min_res;
+        } else if (opts.max_seq_len > 131072 && lopt.vram_reserve_bytes < min_res) {
+            lopt.vram_reserve_bytes = min_res;
+        }
+        if (const char* rv = std::getenv("NEFON_DSV41_VRAM_RESERVE_MIB"); rv && rv[0] >= '1' && rv[0] <= '9') {
+            lopt.vram_reserve_bytes = static_cast<size_t>(std::strtoull(rv, nullptr, 10)) << 20;
+        }
+    }
     lopt.verbose = opts.verbose;
 
     weights_.load(model_dir, lopt);
     const auto& cfg = weights_.config();
     tokenizer_.load(model_dir, cfg);
+
+    if (weights_.is_tp()) {
+        init_tp4();
+        token_history_.reserve(opts.max_seq_len);
+        last_topk_cnt_per_gpu_.assign(4, 0);
+        last_have_cand_ = false;
+        initialized_ = true;
+        return;
+    }
 
     const auto& gpus = weights_.gpus();
     const int ng = weights_.num_gpus();
@@ -601,6 +631,9 @@ void Dsv41Engine::reset() {
     std::vector<cudaStream_t> streams(ws_.size());
     for (size_t i = 0; i < ws_.size(); ++i) streams[i] = ws_[i].compute_stream;
     kv_.reset(streams);
+    if (weights_.is_tp()) {
+        for (int r = 0; r < 4; ++r) tp_kv_[r].reset(streams);
+    }
     token_history_.clear();
     std::fill(last_topk_cnt_per_gpu_.begin(), last_topk_cnt_per_gpu_.end(), 0);
     last_have_cand_ = false;
@@ -1124,6 +1157,10 @@ void Dsv41Engine::forward_trunk(
 ) {
     if (!initialized_) throw std::runtime_error("Dsv41Engine: not initialized");
     if (T <= 0) return;
+    if (weights_.is_tp()) {
+        forward_trunk_tp4(tokens, T, need_all_logits, host_logits, max_layer_excl, capture_dspark_taps);
+        return;
+    }
     if (kv_.pos + T > opts_.max_seq_len) {
         throw std::runtime_error("Dsv41Engine::forward_trunk: sequence exceeds max_seq_len");
     }
@@ -1159,6 +1196,7 @@ void Dsv41Engine::forward_trunk(
 
 void Dsv41Engine::dspark_seed(int p0, int n_rows, int tap_row_offset) {
     if (!opts_.enable_dspark || weights_.num_mtp_layers() < 3 || n_rows <= 0) return;
+    if (weights_.is_tp()) { dspark_seed_tp4(p0, n_rows, tap_row_offset); return; }
     const auto& cfg = weights_.config();
     const int ng = weights_.num_gpus();
     const int gi = ng - 1;
@@ -1193,6 +1231,7 @@ void Dsv41Engine::dspark_draft(
     out_tokens.clear();
     out_confs.clear();
     if (!opts_.enable_dspark || weights_.num_mtp_layers() < 3) return;
+    if (weights_.is_tp()) { dspark_draft_tp4(prev_tok, p0, out_tokens, out_confs); return; }
 
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
@@ -1660,7 +1699,7 @@ bool Dsv41Engine::prefill_prompt(
     const int32_t* tokens, int N, std::vector<float>& last_logits, bool allow_photon
 ) {
     if (N <= 0) throw std::runtime_error("Dsv41Engine::prefill_prompt: empty prompt");
-    if (allow_photon && opts_.enable_photon && N >= opts_.photon_min_tokens) {
+    if (!weights_.is_tp() && allow_photon && opts_.enable_photon && N >= opts_.photon_min_tokens) {
         if (prefill_photon_dsa(tokens, N, last_logits)) return true;
     }
     const int chunk = opts_.prefill_chunk;
@@ -1776,9 +1815,17 @@ Dsv41GenResult Dsv41Engine::generate(
             prev_cm = cm;
         }
         if (!use_spec) {
-            forward_trunk(&cur_tok, 1, false, &logits, -1, false);
+            int32_t nxt = 0;
+            if (weights_.is_tp() && params.temperature <= 0.0f) {
+                forward_trunk(&cur_tok, 1, false, nullptr, -1, false);
+                std::vector<int32_t> ag;
+                compute_head_argmax_tp4(1, false, ag);
+                nxt = ag[0];
+            } else {
+                forward_trunk(&cur_tok, 1, false, &logits, -1, false);
+                nxt = sample_logits(logits.data(), vocab, params.temperature, params.top_p, params.top_k, rng);
+            }
             ++res.decode_steps;
-            int32_t nxt = sample_logits(logits.data(), vocab, params.temperature, params.top_p, params.top_k, rng);
             res.gen_ids.push_back(nxt);
             if (params.on_token && !params.on_token(nxt)) { res.aborted = true; res.finish_reason = "abort"; break; }
             if (is_stop(nxt)) { res.finish_reason = "stop"; break; }
@@ -1806,16 +1853,29 @@ Dsv41GenResult Dsv41Engine::generate(
         for (int i = 0; i < K; ++i) verify_in[1 + i] = drafts[i];
 
         const int p0 = kv_.pos;
-        kv_.save_spec_checkpoint(1 + K, streams, weights_.gpus());
-        forward_trunk(verify_in.data(), 1 + K, /*need_all_logits=*/true, &logits, -1, /*capture_dspark_taps=*/true);
+        if (weights_.is_tp()) {
+            for (int r = 0; r < 4; ++r) tp_kv_[r].save_spec_checkpoint(1 + K, streams, weights_.gpus());
+        } else {
+            kv_.save_spec_checkpoint(1 + K, streams, weights_.gpus());
+        }
+        const bool fast_greedy = weights_.is_tp() && (params.temperature <= 0.0f);
+        std::vector<int32_t> argmax_gids;
+        if (fast_greedy) {
+            forward_trunk(verify_in.data(), 1 + K, /*need_all_logits=*/false, nullptr, -1, /*capture_dspark_taps=*/true);
+            compute_head_argmax_tp4(1 + K, true, argmax_gids);
+        } else {
+            forward_trunk(verify_in.data(), 1 + K, /*need_all_logits=*/true, &logits, -1, /*capture_dspark_taps=*/true);
+        }
         ++res.spec_steps;
         res.spec_drafted += K;
 
         int accepted = 0;
         int32_t next_tok = -1;
         for (int i = 0; i < K; ++i) {
-            const int32_t tgt = sample_logits(logits.data() + static_cast<size_t>(i) * vocab, vocab,
-                                              params.temperature, params.top_p, params.top_k, rng);
+            const int32_t tgt = fast_greedy
+                ? argmax_gids[i]
+                : sample_logits(logits.data() + static_cast<size_t>(i) * vocab, vocab,
+                                params.temperature, params.top_p, params.top_k, rng);
             if (tgt == drafts[i]) {
                 ++accepted;
             } else {
@@ -1824,10 +1884,17 @@ Dsv41GenResult Dsv41Engine::generate(
             }
         }
         if (accepted == K) {
-            next_tok = sample_logits(logits.data() + static_cast<size_t>(K) * vocab, vocab,
-                                     params.temperature, params.top_p, params.top_k, rng);
+            next_tok = fast_greedy
+                ? argmax_gids[K]
+                : sample_logits(logits.data() + static_cast<size_t>(K) * vocab, vocab,
+                                params.temperature, params.top_p, params.top_k, rng);
         } else {
-            kv_.rollback_spec_checkpoint(p0 + 1 + accepted, streams, weights_.gpus());
+            if (weights_.is_tp()) {
+                for (int r = 0; r < 4; ++r) tp_kv_[r].rollback_spec_checkpoint(p0 + 1 + accepted, streams, weights_.gpus());
+                kv_.pos = p0 + 1 + accepted;
+            } else {
+                kv_.rollback_spec_checkpoint(p0 + 1 + accepted, streams, weights_.gpus());
+            }
             token_history_.resize(p0 + 1 + accepted);
         }
 

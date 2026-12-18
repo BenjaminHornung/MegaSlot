@@ -79,6 +79,7 @@ set(NEFON_GPU_SOURCES
     csrc/dsv41/dsv41_kernels.cu
     csrc/dsv41/dsv41_tp4_comm.cu
     csrc/dsv41/dsv41_engine.cu
+    csrc/dsv41/dsv41_engine_tp4.cu
     csrc/inkling2/inkling2_engine.cu
     csrc/inkling2/inkling2_dspark.cu
     csrc/inkling2/inkling2_dflash2.cu

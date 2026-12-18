@@ -11,7 +11,13 @@
 #include "dsv41_config.hpp"
 #include "dsv41_kernels.cuh"
 #include "dsv41_tokenizer.hpp"
+#include "dsv41_tp4_comm.cuh"
 #include "dsv41_weights.cuh"
+#include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
 
 namespace hf {
 namespace dsv41 {
@@ -30,6 +36,7 @@ struct Dsv41EngineOptions {
     int photon_compress = 8;
     int photon_min_tokens = 4096;
     int photon_tail_tokens = 256;
+    bool enable_tp = true;
     bool verbose = true;
 };
 
@@ -99,7 +106,7 @@ struct Dsv41KvState {
     int dspark_gpu = 0;
     float* dspark_ring_kv[3] = {};
 
-    static constexpr int kMaxSpecBackup = 8;
+    static constexpr int kMaxSpecBackup = 16;
     int bak_pos = 0;
     int bak_clen[kNumKvSrc] = {};
     bool bak_has_half[kNumKvSrc] = {};
@@ -109,6 +116,7 @@ struct Dsv41KvState {
     std::vector<int> bak_ring_slots;
 
     void init(const Dsv41Weights& w, int max_seq);
+    void init_for_rank(const Dsv41Weights& w, int max_seq, int rank);
     void reset(const std::vector<cudaStream_t>& streams);
     void release(const Dsv41Weights& w);
     void save_spec_checkpoint(int n_tokens, const std::vector<cudaStream_t>& streams, const std::vector<int>& gpus);
@@ -173,6 +181,12 @@ public:
     const Dsv41KvState& kv_state() const { return kv_; }
     void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
         vram_hits = lru_hits = cold_misses = 0;
+        if (weights_.is_tp() && !ws_.empty()) {
+            vram_hits = ws_[0].stat_vram_hits;
+            lru_hits = ws_[0].stat_lru_hits;
+            cold_misses = ws_[0].stat_cold_misses;
+            return;
+        }
         for (const auto& w : ws_) { vram_hits += w.stat_vram_hits; lru_hits += w.stat_lru_hits; cold_misses += w.stat_cold_misses; }
     }
 
@@ -223,6 +237,23 @@ private:
         half*  comp_scr16 = nullptr;
         float* ckv_tmp = nullptr;
         float* ik_tmp = nullptr;
+
+        // TP=4 per-rank buffers
+        __nv_bfloat16* d_embed_in = nullptr;
+        int32_t* d_iota_tok = nullptr;
+        float* d_logits_local = nullptr;
+        int32_t* d_argmax_gid = nullptr;
+        float* d_taps = nullptr;
+        float* d_ds_main_x = nullptr;
+        float* d_ds_kv_tmp = nullptr;
+        float* d_ds_h = nullptr;
+        float* d_ds_pre = nullptr;
+        float* d_ds_allkv = nullptr;
+        float* d_ds_logits = nullptr;
+        float* d_ds_m_logits = nullptr;
+        half*  d_ds_m1_f16 = nullptr;
+        float* d_ds_conf = nullptr;
+        __nv_bfloat16* d_ds_noise = nullptr;
     };
 
     void run_layer_range(
@@ -285,6 +316,35 @@ private:
     half*  h_l1_f16_ = nullptr;
     float* h_l1_pre_ = nullptr;
     size_t h_l1_cap_ = 0;
+
+    // TP=4 helpers (implemented in dsv41_engine_tp4.cu)
+    void init_tp4();
+    void release_tp4();
+    void start_tp4_pool();
+    void stop_tp4_pool();
+    void run_tp4_parallel(const std::function<void(int rank)>& fn);
+    void run_layer_range_tp4(int l_begin, int l_end_excl, int T, int pos0, bool capture_dspark_taps);
+    void forward_trunk_tp4(const int32_t* tokens, int T, bool need_all_logits,
+                           std::vector<float>* host_logits, int max_layer_excl, bool capture_dspark_taps);
+    void compute_head_logits_tp4(int T_rows, bool need_all_logits, std::vector<float>& host_logits);
+    void compute_head_argmax_tp4(int T_rows, bool need_all, std::vector<int32_t>& out_gids);
+    void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
+    void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
+
+    Dsv41Tp4Comm tp4_comm_;
+    Dsv41KvState tp_kv_[4];
+    __nv_bfloat16* h_embed_stage_ = nullptr;
+    int32_t* h_argmax_pin_ = nullptr;
+    std::thread tp_threads_[4];
+    std::mutex tp_mu_;
+    std::condition_variable tp_cv_;
+    std::condition_variable tp_done_cv_;
+    std::atomic<uint64_t> tp_epoch_{0};
+    std::atomic<int> tp_rem_{0};
+    bool tp_stop_ = false;
+    const std::function<void(int)>* tp_fn_ = nullptr;
+    std::mutex tp_err_mu_;
+    std::exception_ptr tp_err_;
 
     std::vector<int> last_topk_cnt_per_gpu_;
     bool last_have_cand_ = false;
