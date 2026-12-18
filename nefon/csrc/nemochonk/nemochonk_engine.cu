@@ -933,6 +933,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     psr_cap_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_CAP", 0));
     psr_protect_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_PROTECT", 2));
     psr_strict_zero_ = resolve_bool_env("NEFON_NEMOCHONK_PSR_STRICT_ZERO", false);
+    psr_mtp_enabled_ = resolve_bool_env("NEFON_NEMOCHONK_PSR_MTP", false);
     if (const char* psr_s = std::getenv("NEFON_NEMOCHONK_PSR_CAP")) {
         if (std::strcmp(psr_s, "strict0") == 0 || std::strcmp(psr_s, "zero") == 0) {
             psr_cap_ = 0;
@@ -2533,7 +2534,7 @@ int NemoChonkEngine::draft_mtp(
                 d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                 d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
             if (mtp_has_moe_pool) {
-                if (psr_cap_ > 0 || psr_strict_zero_) {
+                if (psr_mtp_enabled_ && (psr_cap_ > 0 || psr_strict_zero_)) {
                     launch_nemochonk_psr_rerank(
                         d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                         moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
@@ -2590,7 +2591,7 @@ int NemoChonkEngine::draft_mtp(
                     d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                     d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
                 if (mtp_has_moe_pool) {
-                    if (psr_cap_ > 0 || psr_strict_zero_) {
+                    if (psr_mtp_enabled_ && (psr_cap_ > 0 || psr_strict_zero_)) {
                         launch_nemochonk_psr_rerank(
                             d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                             moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
