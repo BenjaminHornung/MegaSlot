@@ -157,9 +157,15 @@ static std::string escape_log_piece(const std::string& s) {
 
 // Caller holds gen_mtx_.
 static int update_prefix_first_diff(std::vector<int64_t>& last_prompt_tokens,
+                                    Hash128& last_prompt_tenant_salt,
                                     std::atomic<int>& last_prefix_first_diff,
                                     const Qwen4Tokenizer& tok,
-                                    const std::vector<int64_t>& prompt_ids) {
+                                    const std::vector<int64_t>& prompt_ids,
+                                    const Hash128& tenant_salt) {
+    if (!(last_prompt_tenant_salt == tenant_salt)) {
+        last_prompt_tokens.clear();
+        last_prompt_tenant_salt = tenant_salt;
+    }
     const int first_diff = compute_first_diff_token_idx(last_prompt_tokens, prompt_ids);
     last_prefix_first_diff.store(first_diff, std::memory_order_relaxed);
     last_prompt_tokens = prompt_ids;
@@ -934,7 +940,8 @@ struct OpenAiHttpServer::BatchScheduler {
                             return next_job->cancel.load(std::memory_order_acquire);
                         });
                         next_job->prefix_first_diff = update_prefix_first_diff(
-                            owner.last_prompt_tokens_, owner.last_prefix_first_diff_, owner.tok_, next_job->prompt_ids);
+                            owner.last_prompt_tokens_, owner.last_prompt_tenant_salt_, owner.last_prefix_first_diff_,
+                            owner.tok_, next_job->prompt_ids, next_job->tenant_salt);
                         if (s == 0 && active.empty()) {
                             restored = owner.engine_.prefill_with_prefix_cache(
                                 next_job->prompt_ids.data(),
@@ -1989,7 +1996,8 @@ void OpenAiHttpServer::run() {
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16, req_tenant_salt);
-                update_prefix_first_diff(last_prompt_tokens_, last_prefix_first_diff_, tok_, prompt_ids);
+                update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
+                                         tok_, prompt_ids, req_tenant_salt);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
@@ -2501,7 +2509,8 @@ void OpenAiHttpServer::run() {
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
                                      static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
-                    update_prefix_first_diff(last_prompt_tokens_, last_prefix_first_diff_, tok_, pids);
+                    update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
+                                             tok_, pids, req_tenant_salt);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
@@ -2986,7 +2995,8 @@ void OpenAiHttpServer::run() {
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16, req_tenant_salt);
-                update_prefix_first_diff(last_prompt_tokens_, last_prefix_first_diff_, tok_, prompt_ids);
+                update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
+                                         tok_, prompt_ids, req_tenant_salt);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
@@ -3276,7 +3286,8 @@ void OpenAiHttpServer::run() {
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
                                      static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
-                    update_prefix_first_diff(last_prompt_tokens_, last_prefix_first_diff_, tok_, pids);
+                    update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
+                                             tok_, pids, req_tenant_salt);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,

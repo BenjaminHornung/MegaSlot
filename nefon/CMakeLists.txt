@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.23 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.28 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.23 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.28 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -174,7 +174,7 @@ if(BUILD_TESTING)
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu tests/test_df2_fused_kv.cu tests/test_pure_lru.cu tests/test_hip_nt_parity.cu tests/test_mtp_window_ring.cu tests/test_mtp_fast_draft.cu tests/test_ple_int8_parity.cu tests/test_hip_splitk_fusion.cu tests/test_s2_moe_redirect.cu tests/test_think_gdn_decay.cu tests/test_statetier_imprint.cu
-            tests/test_shared_expert_lora.cu tests/test_mtp_nanospec.cu tests/test_gdn_conv_sweep_fuse.cu tests/test_hc_int4_parity.cu tests/test_exl3_multi_bpw.cu
+            tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu tests/test_mtp_nanospec.cu tests/test_gdn_conv_sweep_fuse.cu tests/test_hc_int4_parity.cu tests/test_exl3_multi_bpw.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -408,7 +408,6 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_inkling2_moe.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_inkling2_engine.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_kvarn_kv.cu PROPERTIES LANGUAGE HIP)
-        set_source_files_properties(tests/test_kvarn_pp_scale.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_ggml_quants.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hip_qsa_parity.cu PROPERTIES LANGUAGE HIP)

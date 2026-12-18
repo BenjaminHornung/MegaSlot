@@ -127,6 +127,7 @@ private:
     LsaAuthRegistry lsa_auth_;
     std::mutex gen_mtx_;
     std::vector<int64_t> last_prompt_tokens_;        // guarded by gen_mtx_
+    Hash128 last_prompt_tenant_salt_{};              // guarded by gen_mtx_ (isolates multi-tenant diff)
     std::atomic<int> last_prefix_first_diff_{-1};    // updated with last_prompt_tokens_
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};
