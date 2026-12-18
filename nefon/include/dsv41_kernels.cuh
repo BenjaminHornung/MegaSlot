@@ -431,7 +431,20 @@ void launch_dsv41_indexer_topk_pos(
     float* d_probe_scores_out, // optional [T * total_clen] F32 copy for Stage 3 Tri-Signal
     cudaStream_t stream,
     const uint8_t* d_ik_codes = nullptr,
-    const uint8_t* d_ik_scales = nullptr
+    const uint8_t* d_ik_scales = nullptr,
+    const half* d_ik_bmin = nullptr,
+    const half* d_ik_bmax = nullptr,
+    const half* d_ik_b256_min = nullptr,
+    const half* d_ik_b256_max = nullptr
+);
+
+// Update Quest block-64 (and optional superblock-256) exact FP16 interval bounds for FP4_E8M0 indexer keys.
+void launch_dsv41_update_quest_minmax(
+    const uint8_t* d_ik_codes, const uint8_t* d_ik_scales,
+    int old_clen, int new_total_clen,
+    half* d_bmin, half* d_bmax,
+    half* d_b256_min, half* d_b256_max,
+    cudaStream_t stream
 );
 
 // Direct packed FP4_E8M0 indexer scorer (dp4a exact 2*q . 2*k) for parity testing & reuse.

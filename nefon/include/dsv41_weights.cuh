@@ -340,6 +340,7 @@ public:
     }
 
     bool is_tp() const { return tp_mode_; }
+    bool has_hot_profile() const { return has_hot_profile_; }
     const __nv_bfloat16* embed_weight() const { return d_embed_bf16_; }
     const __nv_bfloat16* host_embed_weight() const { return h_embed_bf16_; }
     const float* final_norm() const { return d_final_norm_f32_; }
@@ -394,6 +395,7 @@ private:
     Exl3Linear head_;
 
     bool tp_mode_ = false;
+    bool has_hot_profile_ = false;
     std::vector<Dsv41DenseLayerWeights> layers_;
     std::vector<Dsv41DenseLayerWeights> mtp_layers_;
     std::vector<Dsv41DenseLayerWeights> tp_layers_[kTpRanks];

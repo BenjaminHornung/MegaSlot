@@ -34,6 +34,8 @@ public:
     bool initialized() const { return init_; }
     void set_ar_bf16(bool v) { ar_bf16_ = v; }
     bool ar_bf16() const { return ar_bf16_; }
+    void set_ar_large_bf16(bool v) { ar_large_bf16_ = v; }
+    bool ar_large_bf16() const { return ar_large_bf16_; }
 
     // Fast path (T <= 16, H == 5120): sums in_f32[T, H] across 4 ranks -> out_f32[T, H] (may alias in_f32).
     // Must be called for all 4 ranks without intervening host synchronizations between ranks.
@@ -57,8 +59,12 @@ public:
 
     // High-bandwidth DMA-backed canonical FP32 AllReduce/Broadcast for large prefill chunks (T > 16).
     // MUST be called concurrently by all 4 rank threads (e.g. inside run_tp4_parallel).
-    void allreduce_large_host_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream);
+    void allreduce_large_host_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream,
+                                  void* d_bf16_scratch = nullptr);
     void broadcast_large_host_f32(int rank, int src_rank, const float* d_src, float* d_dst, int n_floats, cudaStream_t stream);
+    void allgather_large_host_bytes(int rank, const void* d_src, void* d_dst,
+                                    const size_t rank_offs[kRanks], const size_t rank_bytes[kRanks],
+                                    cudaStream_t stream);
 
     // Sharded vocab greedy argmax across 4 GPUs (each rank passes local logits [T, local_vocab]).
     // Writes winning (float val, int32_t global_id) into out_gid_host[T] via mapped buffer (syncs once on caller if needed).
@@ -71,6 +77,7 @@ private:
     bool init_ = false;
     bool hugetlb_ = false;
     bool ar_bf16_ = false;
+    bool ar_large_bf16_ = false;
     int gpus_[kRanks] = {};
     size_t host_bytes_ = 0;
     void* h_base_ = nullptr;

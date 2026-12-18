@@ -87,6 +87,14 @@ struct Dsv41KvState {
         uint8_t* ckv_scales = nullptr;
         uint8_t* ik_codes = nullptr;
         uint8_t* ik_scales = nullptr;
+        static constexpr int kQuestBlock = 64;
+        static constexpr int kQuestSuper = 256;
+        int quest_cap = 0;
+        int quest256_cap = 0;
+        half* ik_bmin = nullptr;      // [quest_cap, 128] FP16 round-down exact lower bound
+        half* ik_bmax = nullptr;      // [quest_cap, 128] FP16 round-up exact upper bound
+        half* ik_b256_min = nullptr;  // [quest256_cap, 128]
+        half* ik_b256_max = nullptr;  // [quest256_cap, 128]
         int mirror_gpu = -1;
         int mirror_clen = 0;
         float* mirror_ckv = nullptr;
@@ -328,7 +336,7 @@ private:
     void start_tp4_pool();
     void stop_tp4_pool();
     void run_tp4_parallel(const std::function<void(int rank)>& fn);
-    void run_layer_range_tp4(int l_begin, int l_end_excl, int T, int pos0, bool capture_dspark_taps);
+    void run_layer_range_tp4(int l_begin, int l_end_excl, int T, int pos0, bool capture_dspark_taps, bool need_cand_out = true);
     void forward_trunk_tp4(const int32_t* tokens, int T, bool need_all_logits,
                            std::vector<float>* host_logits, int max_layer_excl, bool capture_dspark_taps);
     void prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vector<float>& last_logits);

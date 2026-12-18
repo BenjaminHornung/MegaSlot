@@ -103,6 +103,14 @@ void Dsv41KvState::init_for_rank(const Dsv41Weights& w, int max_seq, int rank) {
             HF_CUDA_CHECK(cudaMalloc(&cb.ckv_scales, static_cast<size_t>(cb.cap) * kDsv41CkvScaleBytes));
             HF_CUDA_CHECK(cudaMalloc(&cb.ik_codes,   static_cast<size_t>(cb.cap) * kDsv41IkCodeBytes));
             HF_CUDA_CHECK(cudaMalloc(&cb.ik_scales,  static_cast<size_t>(cb.cap) * kDsv41IkScaleBytes));
+            if (max_seq >= 65536) {
+                cb.quest_cap = (cb.cap + CompKvBuf::kQuestBlock - 1) / CompKvBuf::kQuestBlock;
+                cb.quest256_cap = (cb.cap + CompKvBuf::kQuestSuper - 1) / CompKvBuf::kQuestSuper;
+                HF_CUDA_CHECK(cudaMalloc(&cb.ik_bmin,     static_cast<size_t>(cb.quest_cap) * cfg.index_head_dim * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&cb.ik_bmax,     static_cast<size_t>(cb.quest_cap) * cfg.index_head_dim * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&cb.ik_b256_min, static_cast<size_t>(cb.quest256_cap) * cfg.index_head_dim * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&cb.ik_b256_max, static_cast<size_t>(cb.quest256_cap) * cfg.index_head_dim * sizeof(half)));
+            }
         } else {
             HF_CUDA_CHECK(cudaMalloc(&cb.ckv, static_cast<size_t>(cb.cap) * cfg.head_dim * sizeof(float)));
             HF_CUDA_CHECK(cudaMalloc(&cb.ik,  static_cast<size_t>(cb.cap) * cfg.index_head_dim * sizeof(float)));
@@ -184,8 +192,12 @@ void Dsv41KvState::release(const Dsv41Weights& w) {
             if (cb.ik)  cudaFree(cb.ik);
             if (cb.ckv_codes)  cudaFree(cb.ckv_codes);
             if (cb.ckv_scales) cudaFree(cb.ckv_scales);
-            if (cb.ik_codes)   cudaFree(cb.ik_codes);
-            if (cb.ik_scales)  cudaFree(cb.ik_scales);
+            if (cb.ik_codes)    cudaFree(cb.ik_codes);
+            if (cb.ik_scales)   cudaFree(cb.ik_scales);
+            if (cb.ik_bmin)     cudaFree(cb.ik_bmin);
+            if (cb.ik_bmax)     cudaFree(cb.ik_bmax);
+            if (cb.ik_b256_min) cudaFree(cb.ik_b256_min);
+            if (cb.ik_b256_max) cudaFree(cb.ik_b256_max);
             if (cb.half_kvc) cudaFree(cb.half_kvc);
             if (cb.half_sc)  cudaFree(cb.half_sc);
             if (cb.spec_kvc) cudaFree(cb.spec_kvc);
@@ -1785,7 +1797,11 @@ Dsv41GenResult Dsv41Engine::generate(
     std::vector<float> logits;
     res.used_photon = prefill_prompt(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()), logits, opts_.enable_photon);
     if (std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
-        promote_hot_experts(48);
+        if (prompt_tokens.size() <= 2048) {
+            promote_hot_experts(weights_.has_hot_profile() ? 4 : 48);
+        } else if (!weights_.has_hot_profile() && std::getenv("NEFON_DSV41_PREFILL_HITS") != nullptr) {
+            promote_hot_experts(8);
+        }
     }
     const auto t_pre1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();

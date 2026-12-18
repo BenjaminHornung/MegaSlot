@@ -702,7 +702,7 @@ void Dsv41Engine::rollback_spec_checkpoint_tp4(int keep_pos) {
 }
 
 void Dsv41Engine::run_layer_range_tp4(
-    int l_begin, int l_end_excl, int T, int pos0, bool capture_dspark_taps
+    int l_begin, int l_end_excl, int T, int pos0, bool capture_dspark_taps, bool need_cand_out
 ) {
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
@@ -923,6 +923,11 @@ void Dsv41Engine::run_layer_range_tp4(
                                                     fc, nullptr, rope_pos0, 1, ratio, false, Dsv41QuantMode::FP4_E8M0, nullptr, s,
                                                     cb.ik_codes + static_cast<size_t>(old_clen) * kDsv41IkCodeBytes,
                                                     cb.ik_scales + static_cast<size_t>(old_clen) * kDsv41IkScaleBytes);
+                            if (cb.ik_bmin && cb.ik_bmax) {
+                                launch_dsv41_update_quest_minmax(
+                                    cb.ik_codes, cb.ik_scales, old_clen, old_clen + new_clen,
+                                    cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s);
+                            }
                         }
                         launch_dsv41_finish_pos(b.ckv_tmp, nullptr, 0.0f, new_clen, cfg.head_dim,
                                                 cfg.qk_rope_head_dim, fc, nullptr, rope_pos0, 1, ratio, false,
@@ -959,6 +964,51 @@ void Dsv41Engine::run_layer_range_tp4(
             if (lw.indexer.present && ratio > 0) cur_topk_cnt = std::min(cfg.index_topk, cur_clen);
             else if (active_kv_src >= 0 && ratio > 0 && cur_topk_cnt == 0) cur_topk_cnt = std::min(cfg.index_topk, cur_clen);
             const int causal_off = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].causal_offset : 0;
+            const half* d_qbmin  = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_bmin : nullptr;
+            const half* d_qbmax  = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_bmax : nullptr;
+            const half* d_qb2min = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_b256_min : nullptr;
+            const half* d_qb2max = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_b256_max : nullptr;
+            const bool comp_cand_layer = (li == cfg.candidate_source_layer_id) && need_cand_out;
+            const bool use_cand_layer  = (li > cfg.candidate_source_layer_id);
+            const bool shard_indexer = lw.indexer.present && ratio > 0 && (T >= 64) && (cur_clen > 512) &&
+                !(std::getenv("NEFON_DSV41_NO_SHARD_IDX") && std::getenv("NEFON_DSV41_NO_SHARD_IDX")[0] == '1');
+            if (shard_indexer) {
+                const int my_t0 = (T * r) / 4;
+                const int my_t1 = (T * (r + 1)) / 4;
+                for (int q0 = my_t0; q0 < my_t1; q0 += T_attn) {
+                    const int qb = std::min(T_attn, my_t1 - q0);
+                    launch_dsv41_indexer_topk_pos(
+                        ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                        b.x_f16 + static_cast<size_t>(q0) * H,
+                        b.qr    + static_cast<size_t>(q0) * cfg.q_lora_rank,
+                        nullptr, b.rope_comp, nullptr, q0,
+                        pos0 + q0, pos0 + q0 - causal_off, ratio, qb, cur_clen, 0, cur_topk_cnt,
+                        comp_cand_layer, use_cand_layer,
+                        cfg.candidate_topk_blocks, cfg.candidate_block_size,
+                        b.cand_mask + static_cast<size_t>(q0) * b.cand_stride,
+                        b.cand_stride, b.topk_idx + static_cast<size_t>(q0) * cfg.index_topk,
+                        b.idx_work, b.idx_work_elems, nullptr, s,
+                        d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max);
+                }
+                size_t toffs[4], tbytes[4];
+                for (int rr = 0; rr < 4; ++rr) {
+                    const int rt0 = (T * rr) / 4, rt1 = (T * (rr + 1)) / 4;
+                    toffs[rr]  = static_cast<size_t>(rt0) * cfg.index_topk * sizeof(int32_t);
+                    tbytes[rr] = static_cast<size_t>(rt1 - rt0) * cfg.index_topk * sizeof(int32_t);
+                }
+                tp4_comm_.allgather_large_host_bytes(
+                    r, b.topk_idx + static_cast<size_t>(my_t0) * cfg.index_topk, b.topk_idx, toffs, tbytes, s);
+                if (comp_cand_layer) {
+                    size_t coffs[4], cbytes[4];
+                    for (int rr = 0; rr < 4; ++rr) {
+                        const int rt0 = (T * rr) / 4, rt1 = (T * (rr + 1)) / 4;
+                        coffs[rr]  = static_cast<size_t>(rt0) * b.cand_stride;
+                        cbytes[rr] = static_cast<size_t>(rt1 - rt0) * b.cand_stride;
+                    }
+                    tp4_comm_.allgather_large_host_bytes(
+                        r, b.cand_mask + static_cast<size_t>(my_t0) * b.cand_stride, b.cand_mask, coffs, cbytes, s);
+                }
+            }
 
             for (int t0 = 0; t0 < T; t0 += T_attn) {
                 const int tb = std::min(T_attn, T - t0);
@@ -973,17 +1023,16 @@ void Dsv41Engine::run_layer_range_tp4(
                                         Dsv41QuantMode::NONE, nullptr, s);
 
                 int32_t* topk_sub = b.topk_idx + static_cast<size_t>(t0) * cfg.index_topk;
-                if (lw.indexer.present && ratio > 0) {
-                    const bool comp_cand = (li == cfg.candidate_source_layer_id);
-                    const bool use_cand  = (li > cfg.candidate_source_layer_id);
+                if (lw.indexer.present && ratio > 0 && !shard_indexer) {
                     launch_dsv41_indexer_topk_pos(
                         ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
                         x16_sub, qr_sub, nullptr, b.rope_comp,
-                        nullptr, t0, sub_pos0, sub_pos0 - causal_off, ratio, tb, cur_clen, 0, cur_topk_cnt, comp_cand, use_cand,
+                        nullptr, t0, sub_pos0, sub_pos0 - causal_off, ratio, tb, cur_clen, 0, cur_topk_cnt,
+                        comp_cand_layer, use_cand_layer,
                         cfg.candidate_topk_blocks, cfg.candidate_block_size,
                         b.cand_mask + static_cast<size_t>(t0) * b.cand_stride,
                         b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, nullptr, s,
-                        d_ik_c, d_ik_s);
+                        d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max);
                 }
 
                 float* split_scr = (tb <= 16) ? reinterpret_cast<float*>(ws_[r].exl3_scratch) : nullptr;
@@ -1082,7 +1131,7 @@ void Dsv41Engine::run_layer_range_tp4(
             } else if (T <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.a_post, b.a_comb, T, hc, s);
             } else {
-                tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s);
+                tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s, b.x_f32);
                 launch_dsv41_hc_post(b.y_f32, b.h, b.a_post, b.a_comb, T, H, hc, b.h, s);
             }
             if (do_prof && r == 0) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_attn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tat0).count(); }
@@ -1140,7 +1189,7 @@ void Dsv41Engine::run_layer_range_tp4(
             if (T <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.f_post, b.f_comb, T, hc, s);
             } else {
-                tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s);
+                tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s, b.x_f32);
                 launch_dsv41_hc_post(b.y_f32, b.h, b.f_post, b.f_comb, T, H, hc, b.h, s);
             }
             HF_CUDA_CHECK(cudaMemcpyAsync(b.pre, b.f_pre, static_cast<size_t>(T) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s));
@@ -1280,7 +1329,10 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
     const __nv_bfloat16* he = weights_.host_embed_weight();
     // Stage 1: Exact L0..L20 across ALL N tokens (100% populated ckv/ik at L2, L8, L14, L20 for multi-turn!)
     int tb_last = 0;
-    for (const auto& [c0, tb] : chunks) {
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        const int c0 = chunks[ci].first;
+        const int tb = chunks[ci].second;
+        const bool is_last_chunk = (ci + 1 == chunks.size());
         for (int i = 0; i < tb; ++i) {
             std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H,
                         he + static_cast<size_t>(tokens[c0 + i]) * H,
@@ -1293,7 +1345,7 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
             HF_CUDA_CHECK(cudaMemcpyAsync(b.d_embed_in, h_embed_stage_, eb, cudaMemcpyHostToDevice, s));
             launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.h, b.pre, tb, H, hc, s);
         });
-        run_layer_range_tp4(0, 21, tb, pos_start + c0, false);
+        run_layer_range_tp4(0, 21, tb, pos_start + c0, false, /*need_cand_out=*/is_last_chunk);
         tb_last = tb;
     }
 

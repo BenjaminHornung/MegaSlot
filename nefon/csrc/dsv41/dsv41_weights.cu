@@ -727,6 +727,7 @@ void Dsv41Weights::release() {
     arenas_.clear();
     free_host_slabs();
     tp_mode_ = false;
+    has_hot_profile_ = false;
     layers_.clear();
     mtp_layers_.clear();
     for (int r = 0; r < kTpRanks; ++r) {
@@ -764,9 +765,16 @@ size_t Dsv41Weights::promote_hot_experts(
             std::sort(cold_cands.begin(), cold_cands.end(), [&](int a, int b) { return lw0.expert_hits[a] > lw0.expert_hits[b]; });
             std::sort(vram_cands.begin(), vram_cands.end(), [&](int a, int b) { return lw0.expert_hits[a] < lw0.expert_hits[b]; });
             const int lim = std::min(max_swaps_per_layer, static_cast<int>(std::min(cold_cands.size(), vram_cands.size())));
+            const uint32_t margin = has_hot_profile_ ? 4u : 1u;
             for (int k = 0; k < lim; ++k) {
-                if (lw0.expert_hits[cold_cands[k]] <= lw0.expert_hits[vram_cands[k]] + 1) break;
+                if (lw0.expert_hits[cold_cands[k]] <= lw0.expert_hits[vram_cands[k]] + margin) break;
                 plan.push_back({li, cold_cands[k], vram_cands[k]});
+            }
+            // Gentle EMA decay when counters grow large so the cache stays adaptable across topics
+            uint32_t mx_h = 0;
+            for (uint32_t v : lw0.expert_hits) if (v > mx_h) mx_h = v;
+            if (mx_h > 16384u) {
+                for (uint32_t& v : lw0.expert_hits) v = (v + 1u) >> 1;
             }
         }
         if (plan.empty()) return 0;
@@ -1169,9 +1177,30 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
                         }
                     }
                     used_hot_profile = (picked > 0);
-                    if (opts.verbose && used_hot_profile) {
-                        std::printf("[Dsv41Weights TP=4] Loaded greedy Zipf hot-expert profile from %s (%zu experts pinned to VRAM)\n",
-                                    hp_path.c_str(), picked);
+                    if (used_hot_profile) {
+                        has_hot_profile_ = true;
+                        uint32_t prior_max = 1024;
+                        if (const char* pm = std::getenv("NEFON_DSV41_HOT_PRIOR_MAX"); pm && pm[0] >= '0' && pm[0] <= '9') {
+                            prior_max = static_cast<uint32_t>(std::strtoul(pm, nullptr, 10));
+                        }
+                        if (prior_max > 0) {
+                            for (int li = 0; li < nl; ++li) {
+                                uint64_t mx = 0;
+                                for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                                    mx = std::max(mx, hcnt[static_cast<size_t>(li) * cfg_.n_routed_experts + e]);
+                                }
+                                if (mx > 0 && tp_layers_[0][li].expert_hits.size() == static_cast<size_t>(cfg_.n_routed_experts)) {
+                                    for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                                        uint64_t v = hcnt[static_cast<size_t>(li) * cfg_.n_routed_experts + e];
+                                        tp_layers_[0][li].expert_hits[e] = static_cast<uint32_t>((v * prior_max + mx / 2) / mx);
+                                    }
+                                }
+                            }
+                        }
+                        if (opts.verbose) {
+                            std::printf("[Dsv41Weights TP=4] Loaded greedy Zipf hot-expert profile from %s (%zu experts pinned to VRAM, prior_max=%u)\n",
+                                        hp_path.c_str(), picked, prior_max);
+                        }
                     }
                 }
             }

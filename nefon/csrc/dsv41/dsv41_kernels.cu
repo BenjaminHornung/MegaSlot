@@ -2057,6 +2057,142 @@ void launch_dsv41_cand_and_topk_radix(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+// ============================================================================
+// Quest block-64 / superblock-256 exact interval-arithmetic upper-bound filter
+// (Regime 3: 64K-256K block-64; Regime 4: 256K-512K+ 2-level block-256 -> block-64)
+// ============================================================================
+template <int BLK>
+__global__ void k_dsv41_update_quest_minmax_fp4(
+    const uint8_t* __restrict__ ik_codes,  // [new_total_clen, 64]
+    const uint8_t* __restrict__ ik_scales, // [new_total_clen, 4]
+    int b0, int new_total_clen,
+    half* __restrict__ bmin,               // [nb, 128]
+    half* __restrict__ bmax                // [nb, 128]
+) {
+    const int b = b0 + blockIdx.x;
+    const int d = threadIdx.x; // 0..127
+    const int k0 = b * BLK;
+    const int k1 = min(new_total_clen, k0 + BLK);
+    if (k0 >= k1 || d >= 128) return;
+    const int byte_idx = d >> 1;
+    const int shift = (d & 1) << 2;
+    const int sc_blk = d >> 5;
+    float mn = 1e30f;
+    float mx = -1e30f;
+    for (int k = k0; k < k1; ++k) {
+        const uint8_t nib = (ik_codes[static_cast<size_t>(k) * 64 + byte_idx] >> shift) & 0x0Fu;
+        const float s = e8m0_to_f32(ik_scales[static_cast<size_t>(k) * 4 + sc_blk]);
+        const float v = fp4_e2m1_decode(nib) * s;
+        mn = fminf(mn, v);
+        mx = fmaxf(mx, v);
+    }
+    bmin[static_cast<size_t>(b) * 128 + d] = __float2half_rd(mn);
+    bmax[static_cast<size_t>(b) * 128 + d] = __float2half_ru(mx);
+}
+
+void launch_dsv41_update_quest_minmax(
+    const uint8_t* d_ik_codes, const uint8_t* d_ik_scales,
+    int old_clen, int new_total_clen,
+    half* d_bmin, half* d_bmax,
+    half* d_b256_min, half* d_b256_max,
+    cudaStream_t stream
+) {
+    if (!d_ik_codes || !d_ik_scales || !d_bmin || !d_bmax || new_total_clen <= old_clen) return;
+    const int b0 = old_clen / 64;
+    const int b1 = (new_total_clen - 1) / 64;
+    k_dsv41_update_quest_minmax_fp4<64><<<b1 - b0 + 1, 128, 0, stream>>>(
+        d_ik_codes, d_ik_scales, b0, new_total_clen, d_bmin, d_bmax);
+    if (d_b256_min && d_b256_max) {
+        const int s0 = old_clen / 256;
+        const int s1 = (new_total_clen - 1) / 256;
+        k_dsv41_update_quest_minmax_fp4<256><<<s1 - s0 + 1, 128, 0, stream>>>(
+            d_ik_codes, d_ik_scales, s0, new_total_clen, d_b256_min, d_b256_max);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_quest_upper_bound(
+    const float* __restrict__ q,          // [tb, 32, 128] FP4-dequantized RoPE'd query
+    const float* __restrict__ w,          // [tb, 32]
+    const half* __restrict__ bmin,        // [nb, 128]
+    const half* __restrict__ bmax,        // [nb, 128]
+    const uint8_t* __restrict__ parent_m, // nullable 1-bit mask over superblocks (b >> 2)
+    int parent_stride,
+    int t_base, int tb, int nb, int blk_size, int pos0, int ratio,
+    float w_scale,
+    float* __restrict__ ub_out            // [tb, nb]
+) {
+    const int ti = blockIdx.y;
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tid = threadIdx.x;
+    if (ti >= tb) return;
+
+    __shared__ float s_q[32][128]; // 16 KiB
+    __shared__ float s_w[32];      // 128 B
+    const float* qt = q + static_cast<size_t>(ti) * 32 * 128;
+    for (int i = tid; i < 32 * 128; i += blockDim.x) {
+        s_q[i >> 7][i & 127] = qt[i];
+    }
+    if (tid < 32) {
+        s_w[tid] = w[static_cast<size_t>(ti) * 32 + tid] * w_scale;
+    }
+    __syncthreads();
+
+    if (b >= nb) return;
+    const int q_pos = pos0 + t_base + ti;
+    const int q_len = (q_pos + 1) / ratio;
+    if (b * blk_size >= q_len) {
+        ub_out[static_cast<size_t>(ti) * nb + b] = -1e30f;
+        return;
+    }
+    if (parent_m != nullptr) {
+        const int sb = b >> 2;
+        const uint32_t* pw = reinterpret_cast<const uint32_t*>(parent_m + static_cast<size_t>(ti) * parent_stride);
+        if ((pw[sb >> 5] & (1u << (sb & 31))) == 0u) {
+            ub_out[static_cast<size_t>(ti) * nb + b] = -1e30f;
+            return;
+        }
+    }
+    const half* mn_p = bmin + static_cast<size_t>(b) * 128;
+    const half* mx_p = bmax + static_cast<size_t>(b) * 128;
+    float sum = 0.0f;
+    for (int h = 0; h < 32; ++h) {
+        const float wh = s_w[h];
+        if (wh <= 0.0f) continue; // relu(dot) >= 0 so negative weight contributes <= 0
+        float udot = 0.0f;
+        #pragma unroll 4
+        for (int d = 0; d < 128; ++d) {
+            const float qv = s_q[h][d];
+            const float kv = __half2float(qv >= 0.0f ? mx_p[d] : mn_p[d]);
+            udot += qv * kv;
+        }
+        if (udot > 0.0f) sum += udot * wh;
+    }
+    ub_out[static_cast<size_t>(ti) * nb + b] = sum;
+}
+
+__global__ void k_dsv41_quest_pin_anchors(
+    uint8_t* __restrict__ mask, int mask_stride,
+    int t_base, int tb, int nb, int blk_size, int pos0, int ratio,
+    int n_sink, int n_recent
+) {
+    const int ti = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (ti >= tb) return;
+    const int q_pos = pos0 + t_base + ti;
+    const int q_len = (q_pos + 1) / ratio;
+    const int last_b = (q_len > 0) ? min(nb - 1, (q_len - 1) / blk_size) : -1;
+    if (last_b < 0) return;
+    uint32_t* mw = reinterpret_cast<uint32_t*>(mask + static_cast<size_t>(ti) * mask_stride);
+    if (tid < n_sink && tid <= last_b) {
+        atomicOr(&mw[tid >> 5], 1u << (tid & 31));
+    }
+    if (tid >= 32 && tid < 32 + n_recent) {
+        const int b = last_b - (tid - 32);
+        if (b >= 0) atomicOr(&mw[b >> 5], 1u << (b & 31));
+    }
+}
+
 void launch_dsv41_indexer_topk_pos(
     cublasHandle_t cublas, const Dsv41IndexerWeights& iw, void* exl3_scratch,
     const half* d_x_f16, const float* d_qr_f32, const float* d_ik_all_f32,
@@ -2067,7 +2203,9 @@ void launch_dsv41_indexer_topk_pos(
     uint8_t* d_cand_mask, int cand_stride,
     int32_t* d_topk_idx, float* d_work_f32, size_t work_f32_elems,
     float* d_probe_scores_out, cudaStream_t stream,
-    const uint8_t* d_ik_codes, const uint8_t* d_ik_scales
+    const uint8_t* d_ik_codes, const uint8_t* d_ik_scales,
+    const half* d_ik_bmin, const half* d_ik_bmax,
+    const half* d_ik_b256_min, const half* d_ik_b256_max
 ) {
     if (T <= 0 || !iw.present) return;
     if (total_clen == 0) {
@@ -2121,7 +2259,23 @@ void launch_dsv41_indexer_topk_pos(
     const bool allow_radix = (std::getenv("NEFON_DSV41_NO_RADIX_TOPK") == nullptr);
     const bool use_radix = allow_radix && (total_clen > 2048 || (need_bmax && nb > 2048))
                         && (avail_score >= base_row + kRadixScratchStride);
-    const size_t row_elems = base_row + (use_radix ? static_cast<size_t>(kRadixScratchStride) : 0);
+    const bool allow_quest = use_fp4 && use_radix && !use_cand && (d_ik_bmin != nullptr) && (d_ik_bmax != nullptr) &&
+                             (d_probe_scores_out == nullptr) && (total_clen >= 32768) &&
+                             !(std::getenv("NEFON_DSV41_NO_ADAPT_DSA") && std::getenv("NEFON_DSV41_NO_ADAPT_DSA")[0] == '1');
+    const int nb64 = (total_clen + 63) / 64;
+    int quest_m64 = (total_clen >= 131072) ? (compute_cand ? 1536 : 768) : (compute_cand ? 1024 : 512);
+    if (const char* qm = std::getenv("NEFON_DSV41_QUEST_MBLK"); qm && qm[0] >= '1' && qm[0] <= '9') {
+        quest_m64 = std::atoi(qm);
+    }
+    const bool use_quest = allow_quest && (nb64 > quest_m64 + 32);
+    const int nb256 = (total_clen + 255) / 256;
+    const int quest_m256 = compute_cand ? 768 : 512;
+    const bool use_quest2 = use_quest && (d_ik_b256_min != nullptr) && (d_ik_b256_max != nullptr) && (total_clen >= 131072) && (nb256 > quest_m256 + 16);
+    const int qm64_stride = (((nb64 + 31) >> 5) * 4 + 15) & ~15;
+    const int qm256_stride = (((nb256 + 31) >> 5) * 4 + 15) & ~15;
+    const size_t quest_mask_elems = use_quest ? static_cast<size_t>((qm64_stride + (use_quest2 ? qm256_stride : 0)) / 4) : 0;
+
+    const size_t row_elems = base_row + (use_radix ? static_cast<size_t>(kRadixScratchStride) : 0) + quest_mask_elems;
     if (avail_score < row_elems) {
         throw std::runtime_error("launch_dsv41_indexer_topk: insufficient score+bmax scratch");
     }
@@ -2131,13 +2285,42 @@ void launch_dsv41_indexer_topk_pos(
         const int tb = std::min(max_t_chunk, T - t0);
         dim3 sgrid((total_clen + 255) / 256, tb);
         if (use_fp4) {
+            const uint8_t* active_mask = use_cand ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr;
+            int active_stride = cand_stride;
+            int active_bsize = cand_block_size;
+            if (use_quest) {
+                uint32_t* d_rscr = reinterpret_cast<uint32_t*>(
+                    d_scores + static_cast<size_t>(tb) * (static_cast<size_t>(total_clen) + (need_bmax ? static_cast<size_t>(nb) : 0)));
+                uint8_t* d_qm64 = reinterpret_cast<uint8_t*>(d_rscr + static_cast<size_t>(tb) * kRadixScratchStride);
+                uint8_t* d_qm256 = use_quest2 ? (d_qm64 + static_cast<size_t>(tb) * qm64_stride) : nullptr;
+                if (use_quest2) {
+                    const int nw2 = (nb256 + 31) >> 5;
+                    k_dsv41_zero_cand<<<dim3((nw2 + 255) / 256, tb), 256, 0, stream>>>(d_qm256, qm256_stride, tb, nb256);
+                    k_dsv41_quest_upper_bound<<<dim3((nb256 + 255) / 256, tb), 256, 0, stream>>>(
+                        d_q + static_cast<size_t>(t0) * nh * hd, d_w + static_cast<size_t>(t0) * nh,
+                        d_ik_b256_min, d_ik_b256_max, nullptr, 0,
+                        t0, tb, nb256, 256, causal_pos0, ratio, w_scale, d_scores);
+                    run_radix_select<true>(d_scores, nb256, tb, quest_m256, d_rscr, nullptr, d_qm256, qm256_stride, stream);
+                    k_dsv41_quest_pin_anchors<<<tb, 64, 0, stream>>>(d_qm256, qm256_stride, t0, tb, nb256, 256, causal_pos0, ratio, 2, 4);
+                }
+                const int nw64 = (nb64 + 31) >> 5;
+                k_dsv41_zero_cand<<<dim3((nw64 + 255) / 256, tb), 256, 0, stream>>>(d_qm64, qm64_stride, tb, nb64);
+                k_dsv41_quest_upper_bound<<<dim3((nb64 + 255) / 256, tb), 256, 0, stream>>>(
+                    d_q + static_cast<size_t>(t0) * nh * hd, d_w + static_cast<size_t>(t0) * nh,
+                    d_ik_bmin, d_ik_bmax, d_qm256, qm256_stride,
+                    t0, tb, nb64, 64, causal_pos0, ratio, w_scale, d_scores);
+                run_radix_select<true>(d_scores, nb64, tb, quest_m64, d_rscr, nullptr, d_qm64, qm64_stride, stream);
+                k_dsv41_quest_pin_anchors<<<tb, 64, 0, stream>>>(d_qm64, qm64_stride, t0, tb, nb64, 64, causal_pos0, ratio, 4, 16);
+                active_mask = d_qm64;
+                active_stride = qm64_stride;
+                active_bsize = 64;
+            }
             launch_dsv41_indexer_score_fp4_raw(
                 d_q_codes + static_cast<size_t>(t0) * nh * (hd >> 1),
                 d_q_scales + static_cast<size_t>(t0) * nh * (hd >> 5),
                 d_w + static_cast<size_t>(t0) * nh,
                 d_ik_codes, d_ik_scales,
-                use_cand ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
-                cand_stride, cand_block_size,
+                active_mask, active_stride, active_bsize,
                 t0, tb, total_clen, causal_pos0, ratio, nh, hd, w_scale, d_scores, stream);
         } else {
             k_dsv41_indexer_score<<<sgrid, 256, 0, stream>>>(
@@ -3078,7 +3261,8 @@ void launch_dsv41_moe_forward(
         const int e = ws.h_moe_idx[i];
         if (e >= 0 && e < E) ++ws.cpu_counts[e];
     }
-    if (lw.expert_hits.size() == static_cast<size_t>(E)) {
+    if (lw.expert_hits.size() == static_cast<size_t>(E) &&
+        (T <= 64 || std::getenv("NEFON_DSV41_PREFILL_HITS") != nullptr)) {
         for (int e = 0; e < E; ++e) {
             if (ws.cpu_counts[e] > 0) lw.expert_hits[e] += static_cast<uint32_t>(ws.cpu_counts[e]);
         }
