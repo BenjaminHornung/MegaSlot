@@ -2533,14 +2533,14 @@ int NemoChonkEngine::draft_mtp(
                 d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                 d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
             if (mtp_has_moe_pool) {
-                if (psr_cap_ > 0) {
+                if (psr_cap_ > 0 || psr_strict_zero_) {
                     launch_nemochonk_psr_rerank(
                         d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                         moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
                         cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
                         1, cfg_.moe_num_experts, cfg_.moe_top_k,
                         psr_cap_, psr_protect_,
-                        moe_pool_.device_psr_reranks_counter(), stream_);
+                        moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
                 }
                 moe_pool_.resolve_m1_slots_gpu(cfg_.num_moe_layers, d_topk_ids_, d_topk_weights_, stream_);
                 moe_pool_.begin_route_m1_async(cfg_.num_moe_layers, d_moe_in_, stream_);
@@ -2590,14 +2590,14 @@ int NemoChonkEngine::draft_mtp(
                     d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                     d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
                 if (mtp_has_moe_pool) {
-                    if (psr_cap_ > 0) {
+                    if (psr_cap_ > 0 || psr_strict_zero_) {
                         launch_nemochonk_psr_rerank(
                             d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                             moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
                             cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
                             1, cfg_.moe_num_experts, cfg_.moe_top_k,
                             psr_cap_, psr_protect_,
-                            moe_pool_.device_psr_reranks_counter(), stream_);
+                            moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
                     }
                     moe_pool_.resolve_m1_slots_gpu(cfg_.num_moe_layers, d_topk_ids_, d_topk_weights_, stream_);
                     moe_pool_.begin_route_m1_async(cfg_.num_moe_layers, d_moe_in_, stream_);

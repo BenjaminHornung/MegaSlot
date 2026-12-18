@@ -3658,6 +3658,13 @@ void NemoChonkMoePool::finish_layer(
         run_expert_batch(promote_misses.data() + i, prom_ptrs, int(wave));
     }
 
+    for (int half = 0; half < 2; ++half) {
+        if (bounce_busy[half]) {
+            HF_CUDA_CHECK(cudaEventSynchronize(ev_bounce_done_[half]));
+            bounce_busy[half] = false;
+        }
+    }
+
     if (promoted_any) {
         int32_t* h_lay = h_slot_sync_ + size_t(layer_idx) * size_t(E);
         std::memcpy(h_lay, ld.expert_to_slot.data(), size_t(E) * sizeof(int32_t));
