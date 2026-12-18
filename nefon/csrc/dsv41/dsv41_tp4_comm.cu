@@ -283,6 +283,41 @@ __global__ void k_dsv41_tp4_broadcast(
     }
 }
 
+__global__ void k_dsv41_tp4_allgather_fast(
+    int rank,
+    const float* __restrict__ d_src,
+    float* __restrict__ d_dst,
+    float* __restrict__ ring_data,
+    Tp4FlagSlot* __restrict__ flags,
+    uint32_t* __restrict__ cta_seq,
+    int n_per_rank, int stride_elems
+) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int total_threads = gridDim.x * blockDim.x;
+    const int gid = b * blockDim.x + tid;
+
+    const uint32_t seq = tp4_cta_begin<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(cta_seq, b);
+    const uint32_t slot = seq & (Dsv41Tp4Comm::kSlots - 1);
+    float* my_buf = ring_data + (static_cast<size_t>(slot) * 4 + rank) * stride_elems;
+    for (int i = gid; i < n_per_rank; i += total_threads) {
+        st_wt_f32(&my_buf[i], d_src[i]);
+    }
+    tp4_cta_barrier<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(flags, rank, b, seq, slot);
+    #pragma unroll
+    for (int sr = 0; sr < 4; ++sr) {
+        float* dst_r = d_dst + static_cast<size_t>(sr) * n_per_rank;
+        if (sr == rank) {
+            if (dst_r != d_src) {
+                for (int i = gid; i < n_per_rank; i += total_threads) dst_r[i] = d_src[i];
+            }
+        } else {
+            const float* s_buf = ring_data + (static_cast<size_t>(slot) * 4 + sr) * stride_elems;
+            for (int i = gid; i < n_per_rank; i += total_threads) dst_r[i] = ld_cv_f32(&s_buf[i]);
+        }
+    }
+}
+
 struct Tp4ArgmaxPair {
     float val;
     int32_t gid;
@@ -689,6 +724,30 @@ void Dsv41Tp4Comm::broadcast_f32(
         const int nf = std::min(stride, n_floats - off);
         k_dsv41_tp4_broadcast<<<kMaxCtas, 256, 0, stream>>>(
             rank, src_rank, d_src + off, d_dst + off, data, flags, d_cta_seq_[rank], nf, stride);
+    }
+}
+
+void Dsv41Tp4Comm::allgather_fast_f32(
+    int rank, const float* d_src, float* d_dst, int n_floats_per_rank, cudaStream_t stream
+) {
+    if (n_floats_per_rank <= 0) return;
+    uint8_t* base = static_cast<uint8_t*>(d_base_[rank]);
+    auto* flags = reinterpret_cast<Tp4FlagSlot*>(base + off_flags_);
+    auto* data  = reinterpret_cast<float*>(base + off_data_);
+    const int stride = kMaxTokensFast * 4 * kHidden;
+    for (int off = 0; off < n_floats_per_rank; off += stride) {
+        const int nf = std::min(stride, n_floats_per_rank - off);
+        // Note: allgather_fast_f32 callers pass n_floats_per_rank <= stride (327,680 floats).
+        if (off == 0) {
+            k_dsv41_tp4_allgather_fast<<<kMaxCtas, 256, 0, stream>>>(
+                rank, d_src, d_dst, data, flags, d_cta_seq_[rank], nf, stride);
+        } else {
+            for (int sr = 0; sr < kRanks; ++sr) {
+                k_dsv41_tp4_broadcast<<<kMaxCtas, 256, 0, stream>>>(
+                    rank, sr, d_src + off, d_dst + static_cast<size_t>(sr) * n_floats_per_rank + off,
+                    data, flags, d_cta_seq_[rank], nf, stride);
+            }
+        }
     }
 }
 

@@ -53,6 +53,9 @@ public:
     // Fast broadcast of arbitrary float buffer (n_floats <= kMaxTokensFast * 4 * kHidden) from src_rank to all ranks.
     void broadcast_f32(int rank, int src_rank, const float* d_src, float* d_dst, int n_floats, cudaStream_t stream);
 
+    // Zero-sync GPU-driven AllGather of n_floats_per_rank floats from every rank -> d_dst[4, n_floats_per_rank].
+    void allgather_fast_f32(int rank, const float* d_src, float* d_dst, int n_floats_per_rank, cudaStream_t stream);
+
     // Large-T chunked AllReduce (T > 16, e.g. prefill chunks up to max_chunk_tokens):
     // uses the same zero-sync mapped ring across 4 GPUs (or tiled chunks of 256 tokens).
     void allreduce_large_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream);

@@ -1329,15 +1329,56 @@ void Dsv41Engine::run_layer_range_tp4(
 
                 int32_t* topk_sub = b.topk_idx + static_cast<size_t>(t0) * cfg.index_topk;
                 if (lw.indexer.present && ratio > 0 && !shard_indexer) {
-                    launch_dsv41_indexer_topk_pos(
-                        ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
-                        x16_sub, qr_sub, nullptr, b.rope_comp,
-                        nullptr, t0, sub_pos0, sub_pos0 - causal_off, ratio, tb, cur_clen, 0, cur_topk_cnt,
-                        comp_cand_layer, use_cand_layer,
-                        cfg.candidate_topk_blocks, cfg.candidate_block_size,
-                        b.cand_mask + static_cast<size_t>(t0) * b.cand_stride,
-                        b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, nullptr, s,
-                        d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max);
+                    const bool shard_idx_dec = (T <= 16 && tb == T && cur_clen >= 24576 && d_ik_c != nullptr && d_ik_s != nullptr) &&
+                        !(std::getenv("NEFON_DSV41_NO_SHARD_IDX_DEC") && std::getenv("NEFON_DSV41_NO_SHARD_IDX_DEC")[0] == '1');
+                    if (shard_idx_dec) {
+                        const int k0 = ((cur_clen * r) / 4) & ~255;
+                        const int k1 = (r == 3) ? cur_clen : (((cur_clen * (r + 1)) / 4) & ~255);
+                        const int local_clen = k1 - k0;
+                        // Pack local top-K pairs into exl3_scratch tail (safe: iw.wq_b uses exl3_scratch earlier, <= 2 MiB for T<=16)
+                        uint8_t* sc_base = reinterpret_cast<uint8_t*>(ws_[r].exl3_scratch) + (16ULL << 20);
+                        float* d_loc_tk = reinterpret_cast<float*>(sc_base);
+                        float* d_gath_tk = reinterpret_cast<float*>(sc_base + (1ULL << 20));
+                        float* d_loc_cd = comp_cand_layer ? reinterpret_cast<float*>(sc_base + (5ULL << 20)) : nullptr;
+                        float* d_gath_cd = comp_cand_layer ? reinterpret_cast<float*>(sc_base + (6ULL << 20)) : nullptr;
+                        int32_t* d_tmp_ci = comp_cand_layer ? reinterpret_cast<int32_t*>(sc_base + (10ULL << 20)) : nullptr;
+                        uint8_t* cand_sub = b.cand_mask + static_cast<size_t>(t0) * b.cand_stride + (use_cand_layer ? (k0 / 64) : 0);
+                        const half* sh_bmin  = d_qbmin  ? (d_qbmin  + static_cast<size_t>(k0 / 64)  * cfg.index_head_dim) : nullptr;
+                        const half* sh_bmax  = d_qbmax  ? (d_qbmax  + static_cast<size_t>(k0 / 64)  * cfg.index_head_dim) : nullptr;
+                        const half* sh_b2min = d_qb2min ? (d_qb2min + static_cast<size_t>(k0 / 256) * cfg.index_head_dim) : nullptr;
+                        const half* sh_b2max = d_qb2max ? (d_qb2max + static_cast<size_t>(k0 / 256) * cfg.index_head_dim) : nullptr;
+                        launch_dsv41_indexer_topk_pos(
+                            ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                            x16_sub, qr_sub, nullptr, b.rope_comp,
+                            nullptr, t0, sub_pos0, (sub_pos0 - causal_off) - k0 * ratio, ratio, tb, local_clen, 0, cur_topk_cnt,
+                            comp_cand_layer, use_cand_layer,
+                            cfg.candidate_topk_blocks, cfg.candidate_block_size,
+                            use_cand_layer ? cand_sub : nullptr,
+                            b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, nullptr, s,
+                            d_ik_c + static_cast<size_t>(k0) * kDsv41IkCodeBytes,
+                            d_ik_s + static_cast<size_t>(k0) * kDsv41IkScaleBytes,
+                            sh_bmin, sh_bmax, sh_b2min, sh_b2max,
+                            d_loc_tk, d_loc_cd, k0, d_tmp_ci);
+                        tp4_comm_.allgather_fast_f32(r, d_loc_tk, d_gath_tk, tb * cur_topk_cnt * 2, s);
+                        launch_dsv41_merge_tp4_topk(d_gath_tk, tb, cur_topk_cnt, topk_sub, nullptr, 0, 0, s);
+                        if (comp_cand_layer) {
+                            const int nb_tot = (cur_clen + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                            tp4_comm_.allgather_fast_f32(r, d_loc_cd, d_gath_cd, tb * cfg.candidate_topk_blocks * 2, s);
+                            launch_dsv41_merge_tp4_topk(d_gath_cd, tb, cfg.candidate_topk_blocks, nullptr,
+                                                        b.cand_mask + static_cast<size_t>(t0) * b.cand_stride,
+                                                        b.cand_stride, nb_tot, s);
+                        }
+                    } else {
+                        launch_dsv41_indexer_topk_pos(
+                            ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                            x16_sub, qr_sub, nullptr, b.rope_comp,
+                            nullptr, t0, sub_pos0, sub_pos0 - causal_off, ratio, tb, cur_clen, 0, cur_topk_cnt,
+                            comp_cand_layer, use_cand_layer,
+                            cfg.candidate_topk_blocks, cfg.candidate_block_size,
+                            b.cand_mask + static_cast<size_t>(t0) * b.cand_stride,
+                            b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, nullptr, s,
+                            d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max);
+                    }
                 }
 
                 float* split_scr = (tb <= 16) ? reinterpret_cast<float*>(ws_[r].exl3_scratch) : nullptr;

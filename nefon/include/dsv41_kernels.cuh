@@ -514,7 +514,19 @@ void launch_dsv41_indexer_topk_pos(
     const half* d_ik_bmin = nullptr,
     const half* d_ik_bmax = nullptr,
     const half* d_ik_b256_min = nullptr,
-    const half* d_ik_b256_max = nullptr
+    const half* d_ik_b256_max = nullptr,
+    float* d_out_topk_pairs = nullptr, // optional [T, 2 * index_topk] packed (score, global_idx) for TP4 merge
+    float* d_out_cand_pairs = nullptr, // optional [T, 2 * cand_topk_blocks] packed (bmax, global_blk) for TP4 merge
+    int k_global_offset = 0,
+    int32_t* d_tmp_cand_idx = nullptr  // optional [T * cand_topk_blocks] scratch when d_out_cand_pairs != nullptr
+);
+
+// Merge 4 TP-sharded local top-K (score, global_idx) streams [4, T, 2*K] into exact global top-K.
+// Writes either d_out_idx [T, K] (when non-null) or d_out_cand_mask [T, cand_stride] (when non-null).
+void launch_dsv41_merge_tp4_topk(
+    const float* d_gathered_pairs, int T, int K,
+    int32_t* d_out_idx, uint8_t* d_out_cand_mask, int cand_stride, int nb_total,
+    cudaStream_t stream
 );
 
 // Update Quest block-64 (and optional superblock-256) exact FP16 interval bounds for FP4_E8M0 indexer keys.

@@ -2490,6 +2490,160 @@ __global__ void k_dsv41_quest_pin_anchors(
     }
 }
 
+__global__ void k_dsv41_pack_topk_pairs(
+    const float* __restrict__ vals, int n_cols,
+    const int32_t* __restrict__ local_idx, // nullable: if null, pack [0..n_cols) directly
+    int K, int global_offset,
+    float* __restrict__ out_pairs // [tb, 2 * K] interleaved (val, __int_as_float(global_idx))
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* vrow = vals + static_cast<size_t>(r) * n_cols;
+    float* dst = out_pairs + static_cast<size_t>(r) * (2 * K);
+    for (int j = tid; j < K; j += blockDim.x) {
+        int li = (local_idx != nullptr) ? local_idx[static_cast<size_t>(r) * K + j] : (j < n_cols ? j : -1);
+        float sc = -1e30f;
+        int32_t gi = -1;
+        if (li >= 0 && li < n_cols) {
+            const float v = vrow[li];
+            if (v > -1e29f) {
+                sc = v;
+                gi = li + global_offset;
+            }
+        }
+        dst[2 * j + 0] = sc;
+        dst[2 * j + 1] = __int_as_float(gi);
+    }
+}
+
+template <bool kWriteMask>
+__global__ void k_dsv41_merge_tp4_topk(
+    const float* __restrict__ gathered, // [4, T, 2 * K]
+    int T, int K,
+    int32_t* __restrict__ out_idx,
+    uint8_t* __restrict__ out_mask, int cand_stride, int nb_total
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int total = 4 * K;
+
+    if constexpr (kWriteMask) {
+        const int n_words = (nb_total + 31) >> 5;
+        uint32_t* mw = reinterpret_cast<uint32_t*>(out_mask + static_cast<size_t>(t) * cand_stride);
+        for (int w = tid; w < n_words; w += blockDim.x) mw[w] = 0u;
+    } else {
+        int32_t* oi = out_idx + static_cast<size_t>(t) * K;
+        for (int j = tid; j < K; j += blockDim.x) oi[j] = -1;
+    }
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ int32_t  s_rem;
+    __shared__ uint32_t s_out_cnt;
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_rem = K;
+        s_out_cnt = 0u;
+    }
+    __syncthreads();
+
+    auto load_pair = [&](int i, uint32_t& uval, int32_t& gi) {
+        const int sr = i / K;
+        const int j  = i - sr * K;
+        const float* p = gathered + (static_cast<size_t>(sr) * T + t) * (2 * K) + 2 * j;
+        const float v = p[0];
+        gi = __float_as_int(p[1]);
+        uval = (gi >= 0 && v > -1e29f) ? float_to_ordered_u32(v) : 0u;
+    };
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        s_hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t mask = (shift == 24) ? 0u : ~((1u << (shift + 8)) - 1u);
+        const uint32_t pref = s_prefix;
+        for (int i = tid; i < total; i += blockDim.x) {
+            uint32_t u; int32_t gi;
+            load_pair(i, u, gi);
+            if ((u & mask) == pref) {
+                atomicAdd(&s_hist[(u >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int32_t rem = s_rem;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t c = s_hist[b];
+                if (rem <= static_cast<int32_t>(c)) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= static_cast<int32_t>(c);
+            }
+            s_prefix = pref | (chosen << shift);
+            s_rem = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    // Pass 1: strictly greater than thresh (valid only, u > 0)
+    for (int i = tid; i < total; i += blockDim.x) {
+        uint32_t u; int32_t gi;
+        load_pair(i, u, gi);
+        if (u > thresh && gi >= 0) {
+            const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+            if (static_cast<int>(pos) < K) {
+                if constexpr (kWriteMask) {
+                    if (gi < nb_total) {
+                        uint32_t* mw = reinterpret_cast<uint32_t*>(out_mask + static_cast<size_t>(t) * cand_stride);
+                        atomicOr(&mw[gi >> 5], 1u << (gi & 31));
+                    }
+                } else {
+                    out_idx[static_cast<size_t>(t) * K + pos] = gi;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // Pass 2: equal to thresh up to K (valid only, u > 0)
+    if (thresh > 0u) {
+        for (int i = tid; i < total; i += blockDim.x) {
+            uint32_t u; int32_t gi;
+            load_pair(i, u, gi);
+            if (u == thresh && gi >= 0) {
+                const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                if (static_cast<int>(pos) < K) {
+                    if constexpr (kWriteMask) {
+                        if (gi < nb_total) {
+                            uint32_t* mw = reinterpret_cast<uint32_t*>(out_mask + static_cast<size_t>(t) * cand_stride);
+                            atomicOr(&mw[gi >> 5], 1u << (gi & 31));
+                        }
+                    } else {
+                        out_idx[static_cast<size_t>(t) * K + pos] = gi;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void launch_dsv41_merge_tp4_topk(
+    const float* d_gathered_pairs, int T, int K,
+    int32_t* d_out_idx, uint8_t* d_out_cand_mask, int cand_stride, int nb_total,
+    cudaStream_t stream
+) {
+    if (T <= 0 || K <= 0 || !d_gathered_pairs) return;
+    if (d_out_cand_mask != nullptr) {
+        k_dsv41_merge_tp4_topk<true><<<T, 256, 0, stream>>>(
+            d_gathered_pairs, T, K, nullptr, d_out_cand_mask, cand_stride, nb_total);
+    } else if (d_out_idx != nullptr) {
+        k_dsv41_merge_tp4_topk<false><<<T, 256, 0, stream>>>(
+            d_gathered_pairs, T, K, d_out_idx, nullptr, 0, 0);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_dsv41_indexer_topk_pos(
     cublasHandle_t cublas, const Dsv41IndexerWeights& iw, void* exl3_scratch,
     const half* d_x_f16, const float* d_qr_f32, const float* d_ik_all_f32,
@@ -2502,7 +2656,9 @@ void launch_dsv41_indexer_topk_pos(
     float* d_probe_scores_out, cudaStream_t stream,
     const uint8_t* d_ik_codes, const uint8_t* d_ik_scales,
     const half* d_ik_bmin, const half* d_ik_bmax,
-    const half* d_ik_b256_min, const half* d_ik_b256_max
+    const half* d_ik_b256_min, const half* d_ik_b256_max,
+    float* d_out_topk_pairs, float* d_out_cand_pairs,
+    int k_global_offset, int32_t* d_tmp_cand_idx
 ) {
     if (T <= 0 || !iw.present) return;
     if (total_clen == 0) {
@@ -2551,13 +2707,17 @@ void launch_dsv41_indexer_topk_pos(
     const float w_scale = 1.0f / (std::sqrt(static_cast<float>(hd)) * std::sqrt(static_cast<float>(nh)));
     const size_t avail_score = work_f32_elems - used_elems;
     const int nb = (total_clen + cand_block_size - 1) / cand_block_size;
-    const bool need_bmax = (compute_cand && nb > cand_topk_blocks);
+    const bool need_bmax = (compute_cand && (nb > cand_topk_blocks || d_out_cand_pairs != nullptr));
     const size_t base_row = static_cast<size_t>(total_clen) + (need_bmax ? static_cast<size_t>(nb) : 0);
     const bool allow_radix = (std::getenv("NEFON_DSV41_NO_RADIX_TOPK") == nullptr);
     const bool use_radix = allow_radix && (total_clen > 2048 || (need_bmax && nb > 2048))
                         && (avail_score >= base_row + kRadixScratchStride);
+    int quest_min_clen = (T <= 16) ? 49152 : 131072;
+    if (const char* qmc = std::getenv("NEFON_DSV41_QUEST_MIN_CLEN"); qmc && qmc[0] >= '1' && qmc[0] <= '9') {
+        quest_min_clen = std::atoi(qmc);
+    }
     const bool allow_quest = use_fp4 && use_radix && !use_cand && (d_ik_bmin != nullptr) && (d_ik_bmax != nullptr) &&
-                             (d_probe_scores_out == nullptr) && (total_clen >= 131072) &&
+                             (d_probe_scores_out == nullptr) && (total_clen >= quest_min_clen) &&
                              !(std::getenv("NEFON_DSV41_NO_ADAPT_DSA") && std::getenv("NEFON_DSV41_NO_ADAPT_DSA")[0] == '1');
     const int nb64 = (total_clen + 63) / 64;
     int quest_m64 = (total_clen >= 131072) ? (compute_cand ? 1536 : 768) : (compute_cand ? 1024 : 512);
@@ -2638,18 +2798,51 @@ void launch_dsv41_indexer_topk_pos(
             float* d_bmax = need_bmax ? (d_scores + static_cast<size_t>(tb) * total_clen) : nullptr;
             uint32_t* d_rscr = reinterpret_cast<uint32_t*>(
                 d_scores + static_cast<size_t>(tb) * (static_cast<size_t>(total_clen) + (need_bmax ? static_cast<size_t>(nb) : 0)));
-            launch_dsv41_cand_and_topk_radix(
-                d_scores, t0, tb, total_clen, causal_pos0, ratio, index_topk,
-                compute_cand, cand_topk_blocks, cand_block_size,
-                d_cand_mask ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
-                cand_stride, d_topk_idx + static_cast<size_t>(t0) * index_topk,
-                d_bmax, d_rscr, stream);
+            if (compute_cand && d_out_cand_pairs != nullptr && d_bmax != nullptr) {
+                k_dsv41_compute_bmax<<<dim3((nb + 255) / 256, tb), 256, 0, stream>>>(
+                    d_scores, d_bmax, t0, tb, total_clen, nb, causal_pos0, ratio, cand_block_size);
+                const int blk_off = k_global_offset / cand_block_size;
+                if (nb <= cand_topk_blocks) {
+                    k_dsv41_pack_topk_pairs<<<tb, 256, 0, stream>>>(
+                        d_bmax, nb, nullptr, cand_topk_blocks, blk_off,
+                        d_out_cand_pairs + static_cast<size_t>(t0) * (2 * cand_topk_blocks));
+                } else {
+                    run_radix_select<false>(d_bmax, nb, tb, cand_topk_blocks, d_rscr, d_tmp_cand_idx, nullptr, 0, stream);
+                    k_dsv41_pack_topk_pairs<<<tb, 256, 0, stream>>>(
+                        d_bmax, nb, d_tmp_cand_idx, cand_topk_blocks, blk_off,
+                        d_out_cand_pairs + static_cast<size_t>(t0) * (2 * cand_topk_blocks));
+                }
+                launch_dsv41_cand_and_topk_radix(
+                    d_scores, t0, tb, total_clen, causal_pos0, ratio, index_topk,
+                    /*compute_cand=*/false, cand_topk_blocks, cand_block_size,
+                    nullptr, 0, d_topk_idx + static_cast<size_t>(t0) * index_topk,
+                    nullptr, d_rscr, stream);
+            } else {
+                launch_dsv41_cand_and_topk_radix(
+                    d_scores, t0, tb, total_clen, causal_pos0, ratio, index_topk,
+                    compute_cand, cand_topk_blocks, cand_block_size,
+                    d_cand_mask ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
+                    cand_stride, d_topk_idx + static_cast<size_t>(t0) * index_topk,
+                    d_bmax, d_rscr, stream);
+            }
+            if (d_out_topk_pairs != nullptr && d_topk_idx != nullptr) {
+                k_dsv41_pack_topk_pairs<<<tb, 256, 0, stream>>>(
+                    d_scores, total_clen, d_topk_idx + static_cast<size_t>(t0) * index_topk,
+                    index_topk, k_global_offset,
+                    d_out_topk_pairs + static_cast<size_t>(t0) * (2 * index_topk));
+            }
         } else {
             k_dsv41_cand_and_topk<<<tb, 256, 0, stream>>>(
                 d_scores, t0, tb, total_clen, causal_pos0, ratio, index_topk,
                 compute_cand, cand_topk_blocks, cand_block_size,
                 d_cand_mask ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
                 cand_stride, d_topk_idx + static_cast<size_t>(t0) * index_topk);
+            if (d_out_topk_pairs != nullptr && d_topk_idx != nullptr) {
+                k_dsv41_pack_topk_pairs<<<tb, 256, 0, stream>>>(
+                    d_scores, total_clen, d_topk_idx + static_cast<size_t>(t0) * index_topk,
+                    index_topk, k_global_offset,
+                    d_out_topk_pairs + static_cast<size_t>(t0) * (2 * index_topk));
+            }
         }
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
