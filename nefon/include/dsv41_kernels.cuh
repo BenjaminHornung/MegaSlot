@@ -673,6 +673,13 @@ void launch_dsv41_moe_forward_dev(
 
 // Consume h_pg_idx (after waiting on copy_stream) and asynchronously DMA up to max_prefetch cold experts for lw into LRU.
 bool dsv41_moe_dev_eligible(const Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw, bool is_mtp, int T, int top_k);
+void launch_dsv41_moe_dev_shared(
+    Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw,
+    const half* d_x_f16, int T, int inter, float swiglu_limit, float* d_out_f32, cudaStream_t stream);
+void launch_dsv41_moe_dev_resolve(
+    Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw, bool is_mtp, int mtp_idx,
+    const half* d_x_f16, const int32_t* d_topk_idx, const float* d_topk_w,
+    int T, int H, int inter, int top_k, cudaStream_t stream);
 void launch_dsv41_moe_dev_shared_and_resolve(
     Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw, bool is_mtp, int mtp_idx,
     const half* d_x_f16, const int32_t* d_topk_idx, const float* d_topk_w,

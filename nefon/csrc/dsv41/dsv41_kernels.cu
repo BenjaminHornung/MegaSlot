@@ -4469,22 +4469,23 @@ bool dsv41_moe_dev_eligible(const Dsv41DeviceWorkspace& ws, const Dsv41DenseLaye
     return true;
 }
 
-void launch_dsv41_moe_dev_shared_and_resolve(
+void launch_dsv41_moe_dev_shared(
     Dsv41DeviceWorkspace& ws,
     const Dsv41DenseLayerWeights& lw,
-    bool is_mtp, int mtp_idx,
     const half* d_x_f16,
-    const int32_t* d_topk_idx,
-    const float* d_topk_w,
-    int T, int H, int inter, int top_k, float swiglu_limit,
+    int T, int inter, float swiglu_limit,
     float* d_out_f32,
     cudaStream_t stream
 ) {
-    const int E = lw.num_experts;
-    const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
-        (is_mtp ? (lw.expert_vram_ptrs[0] != nullptr)
-                : (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr)));
-    if (lw.shared_w1.bits == lw.shared_w3.bits) {
+    if (lw.shared_w1.bits == lw.shared_w3.bits &&
+        (lw.shared_w1.bits == 4 || lw.shared_w1.bits == 5 || lw.shared_w1.bits == 6) &&
+        (lw.shared_w1.out_features & 127) == 0 && (lw.shared_w3.out_features & 127) == 0) {
+        Exl3MultiProj6 mp{};
+        mp.count = 2;
+        mp.w[0] = &lw.shared_w1; mp.y_f32[0] = ws.moe_gate;
+        mp.w[1] = &lw.shared_w3; mp.y_f32[1] = ws.moe_up;
+        launch_exl3_multi_linear_kbit(d_x_f16, ws.exl3_scratch, mp, T, lw.shared_w1.bits, stream);
+    } else if (lw.shared_w1.bits == lw.shared_w3.bits) {
         Exl3GroupOp sop;
         sop.count = 2; sop.K = lw.shared_w1.in_features; sop.N = lw.shared_w1.out_features; sop.bits = lw.shared_w1.bits;
         sop.trellis[0] = lw.shared_w1.trellis; sop.suh[0] = lw.shared_w1.suh; sop.svh[0] = lw.shared_w1.svh;
@@ -4499,6 +4500,22 @@ void launch_dsv41_moe_dev_shared_and_resolve(
     k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(T) * inter + 255) / 256), 256, 0, stream>>>(
         ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(T) * inter);
     launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, lw.shared_w2, d_out_f32, nullptr, T, stream);
+}
+
+void launch_dsv41_moe_dev_resolve(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    bool is_mtp, int mtp_idx,
+    const half* d_x_f16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    int T, int H, int inter, int top_k,
+    cudaStream_t stream
+) {
+    const int E = lw.num_experts;
+    const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
+        (is_mtp ? (lw.expert_vram_ptrs[0] != nullptr)
+                : (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr)));
     if (!has_any_routed) return;
     const Dsv41DevLayoutOffs lay = {
         lw.expert_layout.off_w1_tr, lw.expert_layout.off_w1_suh, lw.expert_layout.off_w1_svh,
@@ -4517,6 +4534,21 @@ void launch_dsv41_moe_dev_shared_and_resolve(
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
         lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix,
         (T >= 2) && !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0'));
+}
+
+void launch_dsv41_moe_dev_shared_and_resolve(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    bool is_mtp, int mtp_idx,
+    const half* d_x_f16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    int T, int H, int inter, int top_k, float swiglu_limit,
+    float* d_out_f32,
+    cudaStream_t stream
+) {
+    launch_dsv41_moe_dev_shared(ws, lw, d_x_f16, T, inter, swiglu_limit, d_out_f32, stream);
+    launch_dsv41_moe_dev_resolve(ws, lw, is_mtp, mtp_idx, d_x_f16, d_topk_idx, d_topk_w, T, H, inter, top_k, stream);
 }
 
 void launch_dsv41_moe_dev_buckets(

@@ -1516,6 +1516,8 @@ void Dsv41Engine::run_layer_range_tp4(
                 ws_[r].flush_ptr_patches(s);
             }
             if (g_ok && dsv41_moe_dev_eligible(ws_[r], lw, false, T, cfg.num_experts_per_tok)) {
+                const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
+                    (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr));
                 auto& sl_pre = tp_graphs_[r]->moe_pre[li][T - 1];
                 tp4_run_graph_slot(sl_pre.exec, sl_pre.state, true, s, [&]() {
                     launch_dsv41_hc_mix_split(b.h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
@@ -1525,12 +1527,16 @@ void Dsv41Engine::run_layer_range_tp4(
                     launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, b.x_f16, s);
                     launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
                                            T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
-                    launch_dsv41_moe_dev_shared_and_resolve(
-                        ws_[r], lw, false, 0, b.x_f16, b.moe_idx, b.moe_w,
-                        T, H, inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
+                    if (has_any_routed) {
+                        // Resolve before shared expert so ev_resolve + cold-expert PCIe DMA overlap
+                        // with BOTH shared expert (~45 us/layer) and moe_buckets!
+                        launch_dsv41_moe_dev_resolve(
+                            ws_[r], lw, false, 0, b.x_f16, b.moe_idx, b.moe_w,
+                            T, H, inter_r, cfg.num_experts_per_tok, s);
+                    } else {
+                        launch_dsv41_moe_dev_shared(ws_[r], lw, b.x_f16, T, inter_r, cfg.swiglu_limit, b.y_f32, s);
+                    }
                 });
-                const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
-                    (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr));
                 if (!has_any_routed) { prec(li, 5); prec(li, 6); } else {
                     HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_resolve, s));
                     HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_resolve, 0));
@@ -1538,6 +1544,7 @@ void Dsv41Engine::run_layer_range_tp4(
                     prec(li, 5);
                     auto& sl_bk = tp_graphs_[r]->moe_buckets[li][T - 1];
                     tp4_run_graph_slot(sl_bk.exec, sl_bk.state, true, s, [&]() {
+                        launch_dsv41_moe_dev_shared(ws_[r], lw, b.x_f16, T, inter_r, cfg.swiglu_limit, b.y_f32, s);
                         launch_dsv41_moe_dev_buckets(
                             ws_[r], lw, false, b.x_f16, T, H, inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
                     });
@@ -1848,7 +1855,8 @@ void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
     // On already-warm prompts (few recurring cold experts), only warm experts hit >= 2x in the
     // recent tail (c >= 8); on cold domains (strong_cnt >= 16), also include c >= 4 candidates.
     const uint32_t min_c = (strong_cnt >= 16) ? 4u : 8u;
-    int max_warm = (env_max_warm >= 0) ? env_max_warm : std::min(cap / 2, (strong_cnt >= 16) ? 128 : 48);
+    const int default_cap = (strong_cnt >= 48) ? 224 : ((strong_cnt >= 16) ? 128 : 48);
+    int max_warm = (env_max_warm >= 0) ? env_max_warm : std::min(cap / 2, default_cap);
     max_warm = std::min(max_warm, cap - 4);
     if (max_warm <= 0) return;
 
