@@ -22,7 +22,11 @@
 #include <filesystem>
 #include <string>
 #if !defined(_WIN32)
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+#include <hip/hip_runtime.h>
 #endif
 
 using namespace hf;
@@ -42,6 +46,29 @@ static void on_signal(int sig) {
     if (g_qwen4exp_server) g_qwen4exp_server->stop();
     if (g_nemochonk_server) g_nemochonk_server->stop();
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+static void rocm_wsl_gpu_wakeup(int device_id) noexcept {
+    if (std::getenv("NEFON_NO_HIP_WAKEUP") != nullptr) return;
+    if (access("/dev/dxg", F_OK) != 0) return;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        if (hipSetDevice(device_id) == hipSuccess) {
+            void* p = nullptr;
+            constexpr size_t kBytes = 32ULL << 20;
+            if (hipMalloc(&p, kBytes) == hipSuccess && p != nullptr) {
+                (void)hipMemset(p, 0, kBytes);
+                (void)hipDeviceSynchronize();
+                (void)hipFree(p);
+            }
+        }
+        _exit(0);
+    } else if (pid > 0) {
+        int status = 0;
+        (void)waitpid(pid, &status, 0);
+    }
+}
+#endif
 
 int main(int argc, char** argv) {
     ServeCliOptions opt;
@@ -74,6 +101,9 @@ int main(int argc, char** argv) {
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
         if (arch == ModelArch::NemoChonk) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+            rocm_wsl_gpu_wakeup(opt.ecfg.device_id);
+#endif
             nemochonk::NemoChonkEngine engine;
             nemochonk::NemoChonkInitOptions nopt;
             if constexpr (requires { nopt.device_id = opt.ecfg.device_id; }) {

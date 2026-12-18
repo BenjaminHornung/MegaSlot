@@ -1,5 +1,5 @@
 # Production Serving Configuration: NemoChonk-Nano-95B-A7B on AMD RX 7900 XTX (24 GB, gfx1100)
-# Profile: q4_p1_strict0_m1_k4v2 (verified Weg-1 Champion: 71-84 tok/s decode, +0.0 pp on 60-item gate, 3K/6K needles PASS)
+# Profile: q4_p1_strict0_m1_k4v2 (verified Weg-1 Champion: 77.8 mean / 78.6 warm / 82.2 max tok/s, +0.0 pp on 60-item gate, 3K/6K needles PASS)
 #
 # NOTE: `nefon-serve` configures options via CLI flags (`include/serve_cli.hpp`) and
 # environment variables (there is no `--config <yaml>` loader in `nefon-serve`).

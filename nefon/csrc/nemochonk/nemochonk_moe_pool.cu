@@ -63,13 +63,17 @@ inline bool parse_bool_env(const char* name, bool default_val) noexcept {
     return default_val;
 }
 
-inline bool portable_host_register_readonly(void* ptr, size_t len) noexcept {
+inline bool portable_host_register_readonly(void* ptr, size_t len, const char** err_out = nullptr) noexcept {
 #if defined(__HIP_PLATFORM_AMD__)
-    if (hipHostRegister(ptr, len, hipHostRegisterReadOnly) == hipSuccess) return true;
+    const hipError_t rc = hipHostRegister(ptr, len, hipHostRegisterReadOnly);
+    if (rc == hipSuccess) return true;
+    if (err_out) *err_out = hipGetErrorString(rc);
     (void)hipGetLastError();
     return false;
 #else
-    if (cudaHostRegister(ptr, len, cudaHostRegisterReadOnly) == cudaSuccess) return true;
+    const cudaError_t rc = cudaHostRegister(ptr, len, cudaHostRegisterReadOnly);
+    if (rc == cudaSuccess) return true;
+    if (err_out) *err_out = cudaGetErrorString(rc);
     (void)cudaGetLastError();
     return false;
 #endif
@@ -2133,25 +2137,65 @@ void NemoChonkMoePool::init(
             return pinned_layers;
         };
         if (!pin_iv.empty()) {
-            const double warm_ratio = force_sync_pin ? 1.0 : check_warm_ratio(pin_iv);
+            const double warm_ratio = check_warm_ratio(pin_iv);
+            if (force_sync_pin && warm_ratio < 0.90) {
+                // Pre-fault cold mmap pages in parallel BEFORE host-registering so ROCm/WSL2
+                // dxgkrnl does not fail hipHostRegister on unfaulted multi-GiB file mappings.
+                for (const auto& [s, e] : pin_iv) {
+                    const size_t len = size_t(e - s);
+                    const uint8_t* base = reinterpret_cast<const uint8_t*>(s);
+                    advise_region_willneed(base, len);
+                    constexpr size_t STRIPE = 64ULL << 20;
+                    const int n_stripes = int((len + STRIPE - 1) / STRIPE);
+                    parallel_host_for(n_stripes, std::min(n_stripes, 8), [&](int si) {
+                        const size_t off = size_t(si) * STRIPE;
+                        const size_t end = std::min(len, off + STRIPE);
+                        volatile uint8_t sink = 0;
+                        for (size_t o = off; o < end; o += 4096) sink ^= base[o];
+                        (void)sink;
+                    });
+                }
+            }
             if (force_sync_pin || warm_ratio >= 0.90) {
+                bool unsupported_file_pin = false;
                 for (const auto& [s, e] : pin_iv) {
                     const size_t len = size_t(e - s);
                     void* ptr = reinterpret_cast<void*>(s);
-                    if (portable_host_register_readonly(ptr, len)) {
+                    const char* reg_err = nullptr;
+                    if (portable_host_register_readonly(ptr, len, &reg_err)) {
                         std::lock_guard<std::mutex> lk(reg_mtx_);
                         registered_mmap_.emplace_back(ptr, len);
                         pinned_total += len;
                     } else {
-                        first_unpinned_layer = 0;
+                        if (reg_err != nullptr && std::strstr(reg_err, "invalid argument") != nullptr) {
+                            // WSL2 /dev/dxg rejects hipHostRegister on file-backed mmap; skip cleanly.
+                            unsupported_file_pin = true;
+                            first_unpinned_layer = 0;
+                            break;
+                        }
+                        // Fallback: register in 2 GiB page-aligned sub-chunks
+                        constexpr size_t SUB_CHUNK = 2ULL << 30;
+                        for (size_t off = 0; off < len; off += SUB_CHUNK) {
+                            const size_t sub = std::min(SUB_CHUNK, len - off);
+                            void* sub_ptr = reinterpret_cast<void*>(s + off);
+                            if (portable_host_register_readonly(sub_ptr, sub)) {
+                                std::lock_guard<std::mutex> lk(reg_mtx_);
+                                registered_mmap_.emplace_back(sub_ptr, sub);
+                                pinned_total += sub;
+                            } else {
+                                first_unpinned_layer = 0;
+                                break;
+                            }
+                        }
                     }
                 }
+                (void)unsupported_file_pin;
                 ram_prefetched_bytes_.store(pinned_total, std::memory_order_relaxed);
                 if (pinned_total > 0) {
                     const int pinned_layers = mark_pinned_layers();
-                    std::fprintf(stderr, "[NemoChonkMoE] Pinned %.2f GiB read-only mmap MoE (%d/%d layers)\n",
+                    std::fprintf(stderr, "[NemoChonkMoE] Pinned %.2f GiB read-only mmap MoE (%d/%d layers, warm_before=%.0f%%)\n",
                                  double(pinned_total) / (1024.0 * 1024.0 * 1024.0),
-                                 pinned_layers, num_layers);
+                                 pinned_layers, num_layers, warm_ratio * 100.0);
                     std::fflush(stderr);
                 }
             } else {

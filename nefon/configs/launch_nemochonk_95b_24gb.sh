@@ -45,7 +45,7 @@ DEVICE_ID="${DEVICE_ID:-0}"
 MAX_CONTEXT="${MAX_CONTEXT:-32768}"
 MOE_TAIL_SKIP="${MOE_TAIL_SKIP:-}"
 
-# Verified Weg-1 Champion RX 7900 XTX 24 GB environment (71-84 tok/s, +0.0 pp vs MXFP8 exact on 60-item gate)
+# Verified Weg-1 Champion RX 7900 XTX 24 GB environment (77.8 mean / 78.6 warm / 82.2 max tok/s, +0.0 pp vs MXFP8 exact on 60-item gate, 3K/6K needles PASS)
 # Override any variable in the caller env (e.g. NEFON_NEMOCHONK_Q4_TRUNK=0 NEFON_NEMOCHONK_PSR_CAP=0 for 100% MXFP8 exact).
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-1}"
 export NEFON_NEMOCHONK_ENABLE_MTP="${NEFON_NEMOCHONK_ENABLE_MTP:-0}"
