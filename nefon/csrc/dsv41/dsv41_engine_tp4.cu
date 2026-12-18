@@ -367,8 +367,9 @@ void Dsv41Engine::init_tp4() {
         }
     }
     if (opts_.verbose) {
-        std::printf("[Dsv41Engine TP=4] Initialized across 4 GPUs: static_experts=%zu, host_cold=%zu, dynamic_lru=%d/rank\n",
-                    weights_.vram_expert_count(), weights_.host_expert_count(), min_cap);
+        const int tot_cap = (!ws_.empty() && ws_[0].lru.total_capacity > 0) ? ws_[0].lru.total_capacity : min_cap;
+        std::printf("[Dsv41Engine TP=4] Initialized across 4 GPUs: static_experts=%zu, host_cold=%zu, dynamic_lru=%d/rank (base=%d)\n",
+                    weights_.vram_expert_count(), weights_.host_expert_count(), tot_cap, min_cap);
     }
 
     for (int r = 0; r < ng; ++r) {
@@ -1814,12 +1815,11 @@ void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
     pf_hist_valid_ = false;
     const int cap = ws_[0].lru.capacity;
     if (cap <= 4 || weights_.host_expert_count() == 0) return;
-    int max_warm = std::min((cap * 2) / 3, 200);
+    int env_max_warm = -1;
     if (const char* pw = std::getenv("NEFON_DSV41_PREFILL_WARM"); pw && pw[0] != 0) {
-        max_warm = std::max(0, std::atoi(pw));
+        env_max_warm = std::max(0, std::atoi(pw));
+        if (env_max_warm <= 0) return;
     }
-    if (max_warm <= 0) return;
-    max_warm = std::min(max_warm, cap - 4);
 
     constexpr int kML = Dsv41GpuExpertLru::kMaxLayers;
     constexpr int kME = Dsv41GpuExpertLru::kMaxExperts;
@@ -1838,12 +1838,27 @@ void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
     int strong_cnt = 0;
     for (int li = 0; li < nl; ++li) {
         const auto& lw0 = weights_.tp_layer(0, li);
+        const uint32_t* row = ws_[0].h_pf_hist + static_cast<size_t>(li) * kME;
+        for (int e = 0; e < E; ++e) {
+            if (row[e] >= 8u && lw0.expert_vram_ptrs[e] == nullptr && lw0.expert_host_ptrs[e] != nullptr) {
+                ++strong_cnt;
+            }
+        }
+    }
+    // On already-warm prompts (few recurring cold experts), only warm experts hit >= 2x in the
+    // recent tail (c >= 8); on cold domains (strong_cnt >= 16), also include c >= 4 candidates.
+    const uint32_t min_c = (strong_cnt >= 16) ? 4u : 8u;
+    int max_warm = (env_max_warm >= 0) ? env_max_warm : std::min(cap / 2, (strong_cnt >= 16) ? 128 : 48);
+    max_warm = std::min(max_warm, cap - 4);
+    if (max_warm <= 0) return;
+
+    for (int li = 0; li < nl; ++li) {
+        const auto& lw0 = weights_.tp_layer(0, li);
         const double inv_b = 1.0 / static_cast<double>(std::max<size_t>(1, lw0.expert_layout.total_bytes));
         const uint32_t* row = ws_[0].h_pf_hist + static_cast<size_t>(li) * kME;
         for (int e = 0; e < E; ++e) {
             const uint32_t c = row[e];
-            if (c >= 4u && lw0.expert_vram_ptrs[e] == nullptr && lw0.expert_host_ptrs[e] != nullptr) {
-                if (c >= 8u) ++strong_cnt;
+            if (c >= min_c && lw0.expert_vram_ptrs[e] == nullptr && lw0.expert_host_ptrs[e] != nullptr) {
                 cands.push_back({static_cast<double>(c) * inv_b, li, e, c});
             }
         }
@@ -1885,8 +1900,10 @@ void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
         }
         if (issued > 0) {
             ws.flush_ptr_patches(s);
-            HF_CUDA_CHECK(cudaEventRecord(ws.ev_pf_ready, ws.copy_stream));
-            ws.pf_pending = true;
+            // Finish prefill-warm DMAs before returning so decode step 1 does not stall waiting
+            // across ranks on DDR4-bound H2D traffic (and prefill_ms reflects warm cost).
+            HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+            ws.pf_pending = false;
         }
     });
 }
