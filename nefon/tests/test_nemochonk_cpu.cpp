@@ -2,6 +2,7 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_http_server.hpp"
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_lora.hpp"
 #include "nemochonk_mxfp4_cpu.hpp"
 #include "nemochonk_quant.cuh"
 #include "tekken_tokenizer.hpp"
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -1771,6 +1773,363 @@ void test_nemochonk_prometheus_metrics() {
           "Prometheus /metrics formatter exports all MoE, KV, and prefix-cache metrics cleanly");
 }
 
+// ============================================================================
+// 7. Swift-LoRA Load-Time Folding Tests (CPU-only)
+// ============================================================================
+struct SynthTensorSpec {
+    std::string name;
+    std::string dtype; // "F32" or "BF16"
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> raw_bytes;
+};
+
+void write_synthetic_safetensors(const std::filesystem::path& path,
+                                 const std::vector<SynthTensorSpec>& specs) {
+    nlohmann::json hdr = nlohmann::json::object();
+    size_t offset = 0;
+    for (const auto& s : specs) {
+        const size_t next = offset + s.raw_bytes.size();
+        hdr[s.name] = {
+            {"dtype", s.dtype},
+            {"shape", s.shape},
+            {"data_offsets", nlohmann::json::array({offset, next})}
+        };
+        offset = next;
+    }
+    const std::string hdr_str = hdr.dump();
+    const uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
+
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs.is_open()) {
+        throw std::runtime_error("Failed to open synthetic safetensors for write: " + path.string());
+    }
+    ofs.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+    ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    for (const auto& s : specs) {
+        if (!s.raw_bytes.empty()) {
+            ofs.write(reinterpret_cast<const char*>(s.raw_bytes.data()),
+                      static_cast<std::streamsize>(s.raw_bytes.size()));
+        }
+    }
+}
+
+SynthTensorSpec make_f32_tensor(const std::string& name, int rows, int cols,
+                                const std::vector<float>& vals) {
+    SynthTensorSpec s;
+    s.name = name;
+    s.dtype = "F32";
+    s.shape = {rows, cols};
+    s.raw_bytes.resize(vals.size() * sizeof(float));
+    std::memcpy(s.raw_bytes.data(), vals.data(), s.raw_bytes.size());
+    return s;
+}
+
+SynthTensorSpec make_bf16_tensor(const std::string& name, int rows, int cols,
+                                 const std::vector<uint16_t>& vals) {
+    SynthTensorSpec s;
+    s.name = name;
+    s.dtype = "BF16";
+    s.shape = {rows, cols};
+    s.raw_bytes.resize(vals.size() * sizeof(uint16_t));
+    std::memcpy(s.raw_bytes.data(), vals.data(), s.raw_bytes.size());
+    return s;
+}
+
+void test_swift_lora_cpu() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    // Real 72-layer hybrid_layer_pattern from default NemoChonkConfig:
+    // "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+    NemoChonkConfig cfg{};
+    cfg.parse_hybrid_pattern();
+
+    // 7a. Exact key mapping across all 4 Swift-LoRA target families on 72-layer pattern
+    {
+        // Block 0 = M- (mixer_sub=0 GDP, ffn_sub=1 Dense)
+        // Block 3 = *E (mixer_sub=5 DSA, ffn_sub=6 MoE)
+        // Block 4 = ME (mixer_sub=7 GDP, ffn_sub=8 MoE)
+        // Block 38 = M- (mixer_sub=68 GDP, ffn_sub=69 Dense)
+        // Block 39 = M- (mixer_sub=70 GDP, ffn_sub=71 Dense)
+        bool map_ok = true;
+        auto check_map = [&](const std::string& in_key, const std::string& expected) {
+            try {
+                const std::string got = SwiftLoRAAdapter::canonicalize_target_key(in_key, cfg);
+                if (got != expected) {
+                    std::fprintf(stderr, "  [KEY_MAP] '%s' -> '%s' (expected '%s')\n",
+                                 in_key.c_str(), got.c_str(), expected.c_str());
+                    map_ok = false;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  [KEY_MAP_ERR] '%s' threw: %s\n", in_key.c_str(), e.what());
+                map_ok = false;
+            }
+        };
+
+        // 1) DSA attention (wq/wk/wv/wo + o_proj alias, both PyTorch block 3 and Mistral sublayer 5)
+        check_map("model.layers.3.mixer.wq",                  "layers.5.attention.wq.weight");
+        check_map("model.layers.3.self_attn.wk",              "layers.5.attention.wk.weight");
+        check_map("model.layers.3.mixer.wv",                  "layers.5.attention.wv.weight");
+        check_map("model.layers.3.self_attn.o_proj",          "layers.5.attention.wo.weight");
+        check_map("layers.5.attention.wo.weight",             "layers.5.attention.wo.weight");
+
+        // 2) MoE shared_experts (PyTorch block 3 & 4, and Mistral sublayer + feed_forward alias)
+        check_map("model.layers.3.mlp.shared_experts.w1",     "layers.5.shared_experts.w1.weight");
+        check_map("model.layers.4.mlp.shared_experts.w2",     "layers.7.shared_experts.w2.weight");
+        check_map("layers.7.feed_forward.shared_experts.w1.weight", "layers.7.shared_experts.w1.weight");
+
+        // 3) MoE latent bridges (routed_expert_down_proj / up_proj)
+        check_map("model.layers.3.mlp.routed_expert_down_proj", "layers.5.routed_expert_down_proj.weight");
+        check_map("model.layers.4.mlp.routed_expert_up_proj",   "layers.7.routed_expert_up_proj.weight");
+        check_map("layers.5.feed_forward.routed_expert_down_proj.weight", "layers.5.routed_expert_down_proj.weight");
+
+        // 4) Dense FFN (w1/w2 across PyTorch blocks 0, 38, 39 -> sublayers 1, 69, 71)
+        check_map("model.layers.0.mlp.w1",                    "layers.1.ffn.ffn.w1.weight");
+        check_map("model.layers.38.mlp.w2",                   "layers.69.ffn.ffn.w2.weight");
+        check_map("model.layers.39.ffn.w1",                   "layers.71.ffn.ffn.w1.weight");
+        check_map("layers.1.feed_forward.w1.weight",          "layers.1.ffn.ffn.w1.weight");
+        check_map("layers.71.ffn.ffn.w2.weight",              "layers.71.ffn.ffn.w2.weight");
+
+        check(map_ok,
+              "SwiftLoRAAdapter maps all 4 target families on real 72-layer hybrid_layer_pattern");
+
+        // Safety guard: reject GDP, MXFP4 .experts., vision, and MTP keys
+        const char* forbidden_keys[] = {
+            "model.layers.0.mixer.wq",
+            "layers.0.attention.wq.weight",
+            "layers.0.attention.wo_gate.weight",
+            "layers.5.experts.0.w1.weight",
+            "model.layers.3.mlp.experts.12.w2",
+            "vision_encoder.blocks.0.attn.wq.weight",
+            "mtp_layers.0.attention.wq.weight",
+            "layers.5.gate.weight",
+        };
+        bool all_rejected = true;
+        for (const char* fk : forbidden_keys) {
+            bool threw = false;
+            try {
+                (void)SwiftLoRAAdapter::canonicalize_target_key(fk, cfg);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            if (!threw) {
+                std::fprintf(stderr, "  [GUARD_MISS] forbidden key was NOT rejected: %s\n", fk);
+                all_rejected = false;
+            }
+        }
+        check(all_rejected,
+              "SwiftLoRAAdapter safety guard rejects GDP (M), MXFP4 (.experts.), vision, MTP, and gate keys");
+    }
+
+    struct TempDirGuard {
+        fs::path dir;
+        ~TempDirGuard() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    };
+
+    // 7b. Synthetic swift_lora_config.json + adapter_model.safetensors:
+    //     both use_rslora=true (BF16/F32 A & B) and use_rslora=false, plus FP64 numerical verification <= 1 ULP
+    auto run_fold_case = [&](bool use_rslora, float user_scale, const char* tag) {
+        const fs::path tmp_dir =
+            fs::temp_directory_path() / (std::string("nefon_swift_lora_test_") + tag);
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir);
+        TempDirGuard cleanup{tmp_dir};
+
+        const int r = 4;
+        const float alpha = 6.0f;
+        const double expected_scale =
+            (use_rslora ? (static_cast<double>(alpha) / std::sqrt(static_cast<double>(r)))
+                        : (static_cast<double>(alpha) / static_cast<double>(r))) *
+            static_cast<double>(user_scale);
+
+        {
+            nlohmann::json jcfg = {
+                {"r", r},
+                {"alpha", alpha},
+                {"use_rslora", use_rslora},
+                {"target_dsa_attn", true},
+                {"target_shared_experts", true},
+                {"target_latent_bridges", true},
+                {"target_dense_ffn", true}
+            };
+            std::ofstream ofs(tmp_dir / "swift_lora_config.json");
+            ofs << jcfg.dump(2);
+        }
+
+        // Dimensions for 4 synthetic targets (1 per family)
+        struct TargetSpec {
+            std::string adapter_base;
+            std::string mistral_name;
+            int out_dim;
+            int in_dim;
+            bool bf16_ab;
+            std::vector<double> a_f64;
+            std::vector<double> b_f64;
+        };
+
+        std::vector<TargetSpec> tspecs = {
+            {"layers.5.attention.wq.weight",             "layers.5.attention.wq.weight",             24, 32, false, {}, {}},
+            {"model.layers.3.mlp.shared_experts.w1",     "layers.5.shared_experts.w1.weight",        16, 32, true,  {}, {}},
+            {"layers.5.routed_expert_down_proj.weight",  "layers.5.routed_expert_down_proj.weight", 12, 32, false, {}, {}},
+            {"model.layers.0.mlp.w1",                    "layers.1.ffn.ffn.w1.weight",               20, 32, true,  {}, {}},
+        };
+
+        std::vector<SynthTensorSpec> st_specs;
+        for (size_t ti = 0; ti < tspecs.size(); ++ti) {
+            auto& ts = tspecs[ti];
+            ts.a_f64.resize(static_cast<size_t>(r) * static_cast<size_t>(ts.in_dim));
+            ts.b_f64.resize(static_cast<size_t>(ts.out_dim) * static_cast<size_t>(r));
+
+            if (ts.bf16_ab) {
+                std::vector<uint16_t> a_bf(ts.a_f64.size()), b_bf(ts.b_f64.size());
+                for (size_t i = 0; i < a_bf.size(); ++i) {
+                    const float v = 0.25f * std::sin(0.19f * static_cast<float>(i + ti * 13));
+                    a_bf[i] = nemochonk_f32_to_bf16_bits(v);
+                    ts.a_f64[i] = static_cast<double>(nemochonk_bf16_bits_to_f32(a_bf[i]));
+                }
+                for (size_t i = 0; i < b_bf.size(); ++i) {
+                    const float v = 0.35f * std::cos(0.23f * static_cast<float>(i + ti * 7));
+                    b_bf[i] = nemochonk_f32_to_bf16_bits(v);
+                    ts.b_f64[i] = static_cast<double>(nemochonk_bf16_bits_to_f32(b_bf[i]));
+                }
+                st_specs.push_back(make_bf16_tensor(ts.adapter_base + ".lora_A", r, ts.in_dim, a_bf));
+                st_specs.push_back(make_bf16_tensor(ts.adapter_base + ".lora_B", ts.out_dim, r, b_bf));
+            } else {
+                std::vector<float> a_f32(ts.a_f64.size()), b_f32(ts.b_f64.size());
+                for (size_t i = 0; i < a_f32.size(); ++i) {
+                    a_f32[i] = 0.3f * std::cos(0.17f * static_cast<float>(i + ti * 11));
+                    ts.a_f64[i] = static_cast<double>(a_f32[i]);
+                }
+                for (size_t i = 0; i < b_f32.size(); ++i) {
+                    b_f32[i] = 0.4f * std::sin(0.29f * static_cast<float>(i + ti * 5));
+                    ts.b_f64[i] = static_cast<double>(b_f32[i]);
+                }
+                st_specs.push_back(make_f32_tensor(ts.adapter_base + ".lora_A", r, ts.in_dim, a_f32));
+                st_specs.push_back(make_f32_tensor(ts.adapter_base + ".lora_B", ts.out_dim, r, b_f32));
+            }
+        }
+        write_synthetic_safetensors(tmp_dir / "adapter_model.safetensors", st_specs);
+
+        SwiftLoRAAdapter adapter;
+        adapter.load(tmp_dir.string(), cfg, user_scale);
+
+        check(adapter.num_targets() == tspecs.size() &&
+                  std::fabs(static_cast<double>(adapter.effective_scale) - expected_scale) < 1e-6,
+              use_rslora
+                  ? "SwiftLoRAAdapter loads rsLoRA (alpha/sqrt(r)*user_scale) and 4 target pairs"
+                  : "SwiftLoRAAdapter loads standard LoRA (alpha/r*user_scale) and 4 target pairs");
+
+        // Non-matching weight returns false without touching buffer
+        std::vector<uint16_t> untouched(64, nemochonk_f32_to_bf16_bits(1.25f));
+        const std::vector<uint16_t> untouched_ref = untouched;
+        const bool non_match = adapter.fold_into_bf16("layers.5.attention.wk.weight", untouched.data(), 8, 8);
+        check(!non_match && untouched == untouched_ref,
+              "SwiftLoRAAdapter::fold_into_bf16 returns false for non-targeted weight");
+
+        // Before folding all targets, verify_all_applied must throw
+        bool threw_unconsumed = false;
+        try {
+            adapter.verify_all_applied();
+        } catch (const std::runtime_error&) {
+            threw_unconsumed = true;
+        }
+        check(threw_unconsumed && adapter.unconsumed_targets().size() == tspecs.size(),
+              "SwiftLoRAAdapter::verify_all_applied rejects unconsumed adapter keys");
+
+        // Fold each target and compare against independent FP64 reference within <= 1 BF16 ULP
+        bool within_1_ulp = true;
+        for (size_t ti = 0; ti < tspecs.size(); ++ti) {
+            const auto& ts = tspecs[ti];
+            const size_t ne = static_cast<size_t>(ts.out_dim) * static_cast<size_t>(ts.in_dim);
+            std::vector<uint16_t> w_bf16(ne);
+            std::vector<double> w_base_f64(ne);
+            for (size_t idx = 0; idx < ne; ++idx) {
+                const float v = 0.75f * std::sin(0.07f * static_cast<float>(idx + ti * 31)) +
+                                0.25f * static_cast<float>((idx % 7) - 3);
+                w_bf16[idx] = nemochonk_f32_to_bf16_bits(v);
+                w_base_f64[idx] = static_cast<double>(nemochonk_bf16_bits_to_f32(w_bf16[idx]));
+            }
+
+            const bool folded = adapter.fold_into_bf16(
+                ts.mistral_name, w_bf16.data(), ts.out_dim, ts.in_dim);
+            if (!folded) within_1_ulp = false;
+
+            for (int o = 0; o < ts.out_dim; ++o) {
+                for (int i = 0; i < ts.in_dim; ++i) {
+                    double dot = 0.0;
+                    for (int k = 0; k < r; ++k) {
+                        dot += ts.b_f64[static_cast<size_t>(o) * r + k] *
+                               ts.a_f64[static_cast<size_t>(k) * ts.in_dim + i];
+                    }
+                    const double ref_f64 = w_base_f64[static_cast<size_t>(o) * ts.in_dim + i] +
+                                           expected_scale * dot;
+                    const uint16_t ref_bf16 = nemochonk_f32_to_bf16_bits(static_cast<float>(ref_f64));
+                    const uint16_t got_bf16 = w_bf16[static_cast<size_t>(o) * ts.in_dim + i];
+                    // Compare ULP distance in BF16 sign-magnitude representation
+                    auto to_ordered = [](uint16_t b) -> int32_t {
+                        return (b & 0x8000u) ? (0x8000 - static_cast<int32_t>(b)) : static_cast<int32_t>(b);
+                    };
+                    const int32_t ulp_diff = std::abs(to_ordered(got_bf16) - to_ordered(ref_bf16));
+                    if (ulp_diff > 1) {
+                        within_1_ulp = false;
+                    }
+                }
+            }
+        }
+        check(within_1_ulp,
+              use_rslora
+                  ? "SwiftLoRAAdapter rsLoRA fold_into_bf16 matches FP64 reference (<= 1 BF16 ULP)"
+                  : "SwiftLoRAAdapter standard LoRA fold_into_bf16 matches FP64 reference (<= 1 BF16 ULP)");
+
+        bool verified_ok = false;
+        try {
+            adapter.verify_all_applied();
+            verified_ok = (adapter.applied_count() == tspecs.size() && adapter.unconsumed_targets().empty());
+        } catch (...) {
+            verified_ok = false;
+        }
+        check(verified_ok, "SwiftLoRAAdapter::verify_all_applied succeeds after folding 100% of targets");
+    };
+
+    run_fold_case(true,  1.25f, "rslora_true");
+    run_fold_case(false, 0.75f, "rslora_false");
+
+    // 7c. Reject loading adapter_model.safetensors containing GDP or .experts. key
+    {
+        const fs::path bad_dir = fs::temp_directory_path() / "nefon_swift_lora_test_forbidden";
+        std::error_code ec;
+        fs::remove_all(bad_dir, ec);
+        fs::create_directories(bad_dir);
+        TempDirGuard cleanup{bad_dir};
+
+        {
+            nlohmann::json jcfg = {{"r", 2}, {"alpha", 4.0}, {"use_rslora", true}};
+            std::ofstream ofs(bad_dir / "swift_lora_config.json");
+            ofs << jcfg.dump();
+        }
+        std::vector<float> a_v(2 * 8, 0.1f), b_v(8 * 2, 0.2f);
+        write_synthetic_safetensors(
+            bad_dir / "adapter_model.safetensors",
+            {
+                make_f32_tensor("layers.5.experts.0.w1.weight.lora_A", 2, 8, a_v),
+                make_f32_tensor("layers.5.experts.0.w1.weight.lora_B", 8, 2, b_v),
+            });
+
+        SwiftLoRAAdapter bad_adapter;
+        bool threw = false;
+        try {
+            bad_adapter.load(bad_dir.string(), cfg, 1.0f);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "SwiftLoRAAdapter::load rejects adapter_model.safetensors with MXFP4 .experts. key");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1782,6 +2141,7 @@ int main(int argc, char** argv) {
     test_dsa_k4v2_cpu();
     test_tekken_and_chat(model_dir);
     test_nemochonk_prometheus_metrics();
+    test_swift_lora_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

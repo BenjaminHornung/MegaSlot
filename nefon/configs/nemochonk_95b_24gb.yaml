@@ -23,6 +23,15 @@ engine:
   evict: pure_lru       # Env: NEFON_NEMOCHONK_EVICT=pure_lru
   enable_mtp: true      # Default on; Env: NEFON_NEMOCHONK_ENABLE_MTP=1
   moe_tail_skip: 0.0    # Lossless default. Set to 0.15 (--moe-tail-skip 0.15) for max-speed mode.
+  # Optional load-time Swift-LoRA folding (zero extra disk, zero runtime decode overhead):
+  # lora: "<path/to/swift_lora_adapter>"
+  # lora_scale: 1.0
+  # Optional runtime conditional decensoring (nemochonk_decensor_v1 / prose_pc32_gs_v1):
+  # decensor: "<path/to/nemochonk_decensor_map_dir>"
+  # decensor_strength: 1.0
+  # decensor_think_strength: 1.0
+  # decensor_answer_strength: 1.2
+  # decensor_threshold_scale: 1.0
 
 env:
   HIP_VISIBLE_DEVICES: "1"
@@ -47,3 +56,13 @@ cli_flags:
   # Max-speed mode (optional):
   # - "--moe-tail-skip"
   # - "0.15"
+  # Optional load-time Swift-LoRA folding:
+  # - "--lora"
+  # - "<path/to/swift_lora_adapter>"
+  # - "--lora-scale"
+  # - "1.0"
+  # Optional runtime conditional decensoring:
+  # - "--decensor"
+  # - "<path/to/nemochonk_decensor_map_dir>"
+  # - "--decensor-strength"
+  # - "1.0"

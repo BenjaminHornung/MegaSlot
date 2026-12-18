@@ -116,6 +116,19 @@ int main(int argc, char** argv) {
                     nopt.enable_mtp = true;
                 }
             }
+            if constexpr (requires { nopt.lora_dir = opt.ecfg.lora_dir; }) {
+                nopt.lora_dir = opt.ecfg.lora_dir;
+            }
+            if constexpr (requires { nopt.lora_scale = opt.ecfg.lora_scale; }) {
+                nopt.lora_scale = opt.ecfg.lora_scale;
+            }
+            if constexpr (requires { nopt.decensor.map_path = opt.decensor_map_path; }) {
+                nopt.decensor.map_path = opt.decensor_map_path;
+                nopt.decensor.strength_scale = opt.decensor_strength;
+                nopt.decensor.think_strength = opt.decensor_think_strength;
+                nopt.decensor.answer_strength = opt.decensor_answer_strength;
+                nopt.decensor.threshold_scale = opt.decensor_threshold_scale;
+            }
             engine.init(opt.model_dir, nopt);
 
             nemochonk::TekkenTokenizer tok;

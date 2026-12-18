@@ -46,6 +46,13 @@ struct ServeCliOptions {
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
+
+    // NemoChonk runtime conditional decensoring (nemochonk_decensor_v1 / prose_pc32_gs_v1)
+    std::string decensor_map_path;
+    float decensor_strength = 1.0f;
+    float decensor_think_strength = -1.0f;
+    float decensor_answer_strength = -1.0f;
+    float decensor_threshold_scale = 1.0f;
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -349,6 +356,27 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             }
             opt.ecfg.kv_cache_mode = v;
         }
+        else if (a == "--decensor") opt.decensor_map_path = next();
+        else if (a == "--decensor-strength") {
+            float f = std::stof(next());
+            if (!(f >= 0.0f) || f > 10.0f) throw std::invalid_argument("--decensor-strength must be in [0.0, 10.0]");
+            opt.decensor_strength = f;
+        }
+        else if (a == "--decensor-think-strength") {
+            float f = std::stof(next());
+            if (!(f >= 0.0f) || f > 10.0f) throw std::invalid_argument("--decensor-think-strength must be in [0.0, 10.0]");
+            opt.decensor_think_strength = f;
+        }
+        else if (a == "--decensor-answer-strength") {
+            float f = std::stof(next());
+            if (!(f >= 0.0f) || f > 10.0f) throw std::invalid_argument("--decensor-answer-strength must be in [0.0, 10.0]");
+            opt.decensor_answer_strength = f;
+        }
+        else if (a == "--decensor-threshold-scale") {
+            float f = std::stof(next());
+            if (!(f >= 0.0f) || f > 10.0f) throw std::invalid_argument("--decensor-threshold-scale must be in [0.0, 10.0]");
+            opt.decensor_threshold_scale = f;
+        }
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
             return opt;
@@ -392,6 +420,8 @@ inline void print_serve_usage() {
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
+                "       Runtime conditional decensoring (NemoChonk): [--decensor <map_dir_or_safetensors>] "
+                "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

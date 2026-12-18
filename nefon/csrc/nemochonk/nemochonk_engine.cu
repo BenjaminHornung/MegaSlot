@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -306,6 +307,9 @@ void NemoChonkEngine::release() {
     moe_pool_.release();
     lm_head_screen_.release();
     mtp_nanospec_.release();
+    decensor_gpu_.free();
+    decensor_cfg_ = {};
+    decensor_in_think_ = false;
 
     if (h_emb_buf_) { (void)cudaFreeHost(h_emb_buf_); h_emb_buf_ = nullptr; }
     if (cublas_)    { (void)cublasDestroy(cublas_); cublas_ = nullptr; }
@@ -313,6 +317,8 @@ void NemoChonkEngine::release() {
 
     arena_.release();
     st_.close();
+    active_lora_.reset();
+    has_lora_ = false;
 
     blocks_.clear();
     mtp_ = {};
@@ -349,9 +355,15 @@ MatrixWeight NemoChonkEngine::upload_matrix(
     const size_t ne = size_t(rows) * size_t(cols);
     const std::string qname = derive_qscale_name(name);
     const bool has_qscale = st_.has_tensor(qname);
+    const bool has_lora_target = (active_lora_ && active_lora_->has_target(name));
 
     // Pre-quantized FP8 tensor in checkpoint
     if (ti.dtype == "F8_E4M3" || ti.dtype == "U8") {
+        if (has_lora_target) {
+            throw std::runtime_error(
+                "NemoChonkEngine: cannot fold Swift-LoRA into pre-quantized FP8 tensor '" +
+                name + "' (expected BF16/F16/F32 base weight)");
+        }
         if (ti.nbytes < ne) {
             throw std::runtime_error("NemoChonkEngine: FP8 size mismatch for " + name);
         }
@@ -385,23 +397,50 @@ MatrixWeight NemoChonkEngine::upload_matrix(
         return MatrixWeight{d_fp8, d_ue8m0, rows, cols, true};
     }
 
-    // Convert source to BF16 host buffer if F16/F32
+    // Convert source to BF16 host buffer if F16/F32 (or when folding Swift-LoRA into BF16)
     std::vector<uint16_t> converted_bf16;
     const uint16_t* w_bf16 = nullptr;
     if (ti.dtype == "BF16") {
         if (ti.nbytes < ne * sizeof(uint16_t)) {
             throw std::runtime_error("NemoChonkEngine: BF16 size mismatch for " + name);
         }
-        w_bf16 = static_cast<const uint16_t*>(raw);
+        if (has_lora_target) {
+            converted_bf16.resize(ne);
+            std::memcpy(converted_bf16.data(), raw, ne * sizeof(uint16_t));
+            active_lora_->fold_into_bf16(name, converted_bf16.data(), rows, cols, opt_.cpu_threads);
+            w_bf16 = converted_bf16.data();
+        } else {
+            w_bf16 = static_cast<const uint16_t*>(raw);
+        }
     } else if (ti.dtype == "F32") {
+        if (ti.nbytes < ne * sizeof(float)) {
+            throw std::runtime_error("NemoChonkEngine: F32 size mismatch for " + name);
+        }
         converted_bf16.resize(ne);
-        const auto* src = static_cast<const float*>(raw);
-        for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(src[i]);
+        if (has_lora_target) {
+            std::vector<float> tmp_f32(ne);
+            std::memcpy(tmp_f32.data(), raw, ne * sizeof(float));
+            active_lora_->fold_into_f32(name, tmp_f32.data(), rows, cols, opt_.cpu_threads);
+            for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(tmp_f32[i]);
+        } else {
+            const auto* src = static_cast<const float*>(raw);
+            for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(src[i]);
+        }
         w_bf16 = converted_bf16.data();
     } else if (ti.dtype == "F16") {
+        if (ti.nbytes < ne * sizeof(uint16_t)) {
+            throw std::runtime_error("NemoChonkEngine: F16 size mismatch for " + name);
+        }
         converted_bf16.resize(ne);
-        const auto* src = static_cast<const uint16_t*>(raw);
-        for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(fp16_bits_to_f32(src[i]));
+        if (has_lora_target) {
+            std::vector<uint16_t> tmp_f16(ne);
+            std::memcpy(tmp_f16.data(), raw, ne * sizeof(uint16_t));
+            active_lora_->fold_into_f16(name, tmp_f16.data(), rows, cols, opt_.cpu_threads);
+            for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(fp16_bits_to_f32(tmp_f16[i]));
+        } else {
+            const auto* src = static_cast<const uint16_t*>(raw);
+            for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(fp16_bits_to_f32(src[i]));
+        }
         w_bf16 = converted_bf16.data();
     } else {
         throw std::runtime_error("NemoChonkEngine: unsupported dtype '" + ti.dtype + "' for " + name);
@@ -413,7 +452,7 @@ MatrixWeight NemoChonkEngine::upload_matrix(
         std::vector<uint8_t> h_fp8(ne);
         std::vector<uint8_t> h_e8(n_blocks);
 
-        if (has_qscale) {
+        if (has_qscale && !has_lora_target) {
             const auto& qi = st_.get_info(qname);
             const void* qraw = st_.raw_ptr(qname);
             std::vector<float> qscale_f32;
@@ -678,6 +717,13 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     cfg_ = NemoChonkConfig::parse_params_json(model_dir);
     st_.open_directory(model_dir);
 
+    std::chrono::steady_clock::time_point lora_t0{};
+    if (!opt.lora_dir.empty()) {
+        lora_t0 = std::chrono::steady_clock::now();
+        active_lora_ = std::make_unique<SwiftLoRAAdapter>();
+        active_lora_->load(opt.lora_dir, cfg_, opt.lora_scale);
+    }
+
     // Optional LM-Head Screen & MTP NanoSpec (built before cudaMemGetInfo so arena sizing accounts for them)
     const bool want_lm_screen = nemochonk_lm_screen_env_enabled();
     const bool want_mtp_nanospec =
@@ -889,6 +935,23 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             bw.shexp_w1            = upload_matrix(ep + "shared_experts.w1.weight", sh_ff, H, q_ffn_and_shexp);
             bw.shexp_w2            = upload_matrix(ep + "shared_experts.w2.weight", H, sh_ff, q_ffn_and_shexp);
         }
+    }
+
+    if (active_lora_) {
+        active_lora_->verify_all_applied();
+        const double lora_sec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - lora_t0).count();
+        std::fprintf(stderr,
+            "[nemochonk] Swift-LoRA folded: %zu/%zu targets (r=%d, alpha=%.4g, rslora=%s, scale=%.4g) in %.2f s\n",
+            active_lora_->applied_count(),
+            active_lora_->num_targets(),
+            active_lora_->r,
+            static_cast<double>(active_lora_->alpha),
+            active_lora_->use_rslora ? "true" : "false",
+            static_cast<double>(active_lora_->effective_scale),
+            lora_sec);
+        has_lora_ = (active_lora_->applied_count() > 0);
+        active_lora_.reset();
     }
 
     // 3. Load optional MTP-3 weights
@@ -1161,8 +1224,54 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         });
     }
 
+    // 8b. Optional Runtime Conditional Decensoring (nemochonk_decensor_v1)
+    decensor_cfg_ = opt.decensor;
+    decensor_in_think_ = false;
+    if (decensor_cfg_.is_enabled()) {
+        DecensorMap dmap;
+        std::string derr;
+        if (!dmap.load_from_path(decensor_cfg_.map_path, &derr)) {
+            throw std::runtime_error("NemoChonkEngine: failed to load decensor map: " + derr);
+        }
+        if (dmap.dim != cfg_.dim) {
+            throw std::runtime_error(
+                "NemoChonkEngine: decensor map dim mismatch (" +
+                std::to_string(dmap.dim) + " != " + std::to_string(cfg_.dim) + ")");
+        }
+        if (dmap.num_blocks > cfg_.num_blocks) {
+            throw std::runtime_error(
+                "NemoChonkEngine: decensor map num_blocks (" + std::to_string(dmap.num_blocks) +
+                ") exceeds model blocks (" + std::to_string(cfg_.num_blocks) + ")");
+        }
+        if (!decensor_gpu_.upload(dmap, stream_)) {
+            throw std::runtime_error("NemoChonkEngine: failed to upload decensor map to GPU");
+        }
+        decensor_gpu_.set_think_mode(false, decensor_cfg_, stream_);
+        const float eff_think = decensor_cfg_.strength_scale *
+            (decensor_cfg_.think_strength >= 0.0f ? decensor_cfg_.think_strength : dmap.default_think_strength);
+        const float eff_ans = decensor_cfg_.strength_scale *
+            (decensor_cfg_.answer_strength >= 0.0f ? decensor_cfg_.answer_strength : dmap.default_answer_strength);
+        const float eff_tau = (decensor_cfg_.threshold_scale >= 0.0f)
+            ? decensor_cfg_.threshold_scale
+            : dmap.default_threshold_scale;
+        std::fprintf(stderr,
+            "[nemochonk] Runtime Decensor loaded: %d/%d hotspot blocks, rank=%d, "
+            "think_strength=%.3f, answer_strength=%.3f, threshold_scale=%.3f (%.1f KiB VRAM)\n",
+            dmap.num_hotspots, cfg_.num_blocks, dmap.rank,
+            eff_think, eff_ans, eff_tau,
+            double(dmap.directions.size() * sizeof(float)) / 1024.0);
+        std::fflush(stderr);
+    }
+
     reset_sequence();
     initialized_ = true;
+}
+
+void NemoChonkEngine::set_decensor_think_mode(bool in_think_mode) {
+    decensor_in_think_ = in_think_mode;
+    if (has_decensor()) {
+        decensor_gpu_.set_think_mode(in_think_mode, decensor_cfg_, stream_);
+    }
 }
 
 bool NemoChonkEngine::is_initialized() const { return initialized_; }
@@ -1227,6 +1336,7 @@ void NemoChonkEngine::reset_sequence() {
     cur_pos_ = 0;
     mtp_kv_pos_ = 0;
     history_ids_.clear();
+    set_decensor_think_mode(false);
     if (d_gdp_state_ && gdp_state_elems_ > 0) {
         HF_CUDA_CHECK(cudaMemsetAsync(d_gdp_state_, 0, gdp_state_elems_ * sizeof(float), stream_));
     }
@@ -1502,6 +1612,15 @@ void NemoChonkEngine::forward_chunk(
     }
 
     for (int m = 0; m < M; ++m) history_ids_.push_back(tokens[m]);
+    if (has_decensor()) {
+        // Track Tekken v15 [THINK] (34) / [/THINK] (35) boundaries automatically.
+        bool next_think = decensor_in_think_;
+        for (int m = 0; m < M; ++m) {
+            if (tokens[m] == 34) next_think = true;
+            else if (tokens[m] == 35) next_think = false;
+        }
+        set_decensor_think_mode(next_think);
+    }
     lookup_embeddings_to_device(tokens, M, d_mixed_);
 
     static const bool dbg_blocks = (std::getenv("NEFON_NEMOCHONK_DEBUG_BLOCKS") && std::string(std::getenv("NEFON_NEMOCHONK_DEBUG_BLOCKS")) == "1");
@@ -1567,6 +1686,27 @@ void NemoChonkEngine::forward_chunk(
 
         const auto& bw = blocks_[b];
         const auto& spec = bw.spec;
+        const bool decensor_hot = has_decensor() && decensor_gpu_.is_hotspot(b);
+        const float* wr_r1 = decensor_hot ? nullptr : next_r1;
+        const float* wr_nw1 = decensor_hot ? nullptr : next_nw1;
+        float* wr_out1 = decensor_hot ? nullptr : next_out1;
+        const float* wr_r2 = decensor_hot ? nullptr : next_r2;
+        const float* wr_nw2 = decensor_hot ? nullptr : next_nw2;
+        float* wr_out2 = decensor_hot ? nullptr : next_out2;
+
+        auto emit_post_block_decensor_and_next_reads = [&](int m_tok) {
+            decensor_gpu_.launch_apply_wide_res_f32(d_streams_, m_tok, R_RES, b, decensor_cfg_, stream_);
+            if (next_r1 && next_nw1 && next_out1) {
+                launch_wide_res_read_rmsnorm(
+                    d_streams_, next_r1, next_nw1, next_out1,
+                    m_tok, H, R_RES, cfg_.norm_eps, stream_);
+            }
+            if (next_r2 && next_nw2 && next_out2) {
+                launch_wide_res_read_rmsnorm(
+                    d_streams_, next_r2, next_nw2, next_out2,
+                    m_tok, H, R_RES, cfg_.norm_eps, stream_);
+            }
+        };
 
         if (M == 1 && use_graphs) {
             if (spec.ffn_type == FfnType::Moe) {
@@ -1650,9 +1790,12 @@ void NemoChonkEngine::forward_chunk(
                     launch_wide_res_write_and_dual_read_rmsnorm(
                         d_streams_, d_shexp_out_, d_routed_out_,
                         bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
-                        next_r1, next_nw1, next_out1,
-                        next_r2, next_nw2, next_out2,
+                        wr_r1, wr_nw1, wr_out1,
+                        wr_r2, wr_nw2, wr_out2,
                         1, H, R_RES, cfg_.norm_eps, stream_);
+                    if (decensor_hot) {
+                        emit_post_block_decensor_and_next_reads(1);
+                    }
                     HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                     HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_c_[b], g, nullptr, nullptr, 0));
                     HF_CUDA_CHECK(cudaGraphDestroy(g));
@@ -1668,8 +1811,11 @@ void NemoChonkEngine::forward_chunk(
                     cudaGraph_t g = nullptr;
                     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
                     run_block_multi(b, 1, past_len, false, true,
-                                    next_r1, next_nw1, next_out1,
-                                    next_r2, next_nw2, next_out2);
+                                    wr_r1, wr_nw1, wr_out1,
+                                    wr_r2, wr_nw2, wr_out2);
+                    if (decensor_hot) {
+                        emit_post_block_decensor_and_next_reads(1);
+                    }
                     HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                     HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[b], g, nullptr, nullptr, 0));
                     HF_CUDA_CHECK(cudaGraphDestroy(g));
@@ -1682,8 +1828,11 @@ void NemoChonkEngine::forward_chunk(
 
         // Eager execution (M > 1, or M == 1 without graph capture, or DSA+Dense/None)
         run_block_multi(b, M, past_len, save_spec_hist, /*read_already_done=*/true,
-                        next_r1, next_nw1, next_out1,
-                        next_r2, next_nw2, next_out2);
+                        wr_r1, wr_nw1, wr_out1,
+                        wr_r2, wr_nw2, wr_out2);
+        if (decensor_hot) {
+            emit_post_block_decensor_and_next_reads(M);
+        }
         if (do_dbg) {
             char buf[48];
             std::snprintf(buf, sizeof(buf), "blk%02d(%s,%s)", b, spec.is_gdp ? "GDP" : "DSA",

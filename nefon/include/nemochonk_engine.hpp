@@ -3,6 +3,8 @@
 #include "arena_allocator.cuh"
 #include "cache_scout.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_decensor.hpp"
+#include "nemochonk_lora.hpp"
 #include "nemochonk_moe_pool.cuh"
 #include "nemochonk_quant.cuh"
 #include "prefix_disk_spill.hpp"
@@ -52,6 +54,9 @@ struct NemoChonkInitOptions {
     std::string prefix_disk_spill_dir;
     size_t prefix_ring_ram_mib = 512;
     float prefix_kv_budget_gb = 4.0f;
+    std::string lora_dir;
+    float lora_scale = 1.0f;
+    DecensorConfig decensor;
 };
 
 struct NemoChonkPrefixCacheStats {
@@ -102,6 +107,9 @@ public:
     int max_seq_len() const;
     int current_seq_len() const;
     bool has_mtp() const;
+    bool has_lora() const { return has_lora_; }
+    bool has_decensor() const { return decensor_cfg_.is_enabled() && decensor_gpu_.is_uploaded(); }
+    void set_decensor_think_mode(bool in_think_mode);
 
     size_t prefix_match_len(const int64_t* tokens, size_t n_tokens) const;
     void reset_sequence();
@@ -283,6 +291,8 @@ private:
     SafetensorsLoader st_;
     NemoChonkConfig cfg_{};
     NemoChonkInitOptions opt_{};
+    std::unique_ptr<SwiftLoRAAdapter> active_lora_;
+    bool has_lora_ = false;
     StaticGpuArena arena_;
     NemoChonkMoePool moe_pool_;
 
@@ -390,6 +400,11 @@ private:
     // Optional LM-Head Screen (MXFP4 2-stage) & MTP NanoSpec Sub-Vocab Head
     NemoChonkLmHeadScreen lm_head_screen_;
     NemoChonkMtpNanoSpec mtp_nanospec_;
+
+    // Optional Runtime Conditional Decensoring (nemochonk_decensor_v1 / prose_pc32_gs_v1)
+    DecensorConfig decensor_cfg_;
+    DecensorGpuState decensor_gpu_;
+    bool decensor_in_think_ = false;
 
     // Host history, logits, and telemetry
     std::vector<int64_t> history_ids_;

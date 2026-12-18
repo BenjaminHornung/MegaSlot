@@ -86,6 +86,7 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_draft.cu
     csrc/nemochonk/nemochonk_quant.cu
     csrc/nemochonk/nemochonk_kernels.cu
+    csrc/nemochonk/nemochonk_decensor.cu
     csrc/nemochonk/nemochonk_moe_pool.cu
     csrc/nemochonk/nemochonk_engine.cu
 )
@@ -105,6 +106,7 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
     csrc/nemochonk/nemochonk_chat.cpp
+    csrc/nemochonk/nemochonk_lora.cpp
     csrc/nemochonk/nemochonk_mxfp4_cpu.cpp
     csrc/nemochonk/nemochonk_http_server.cpp
 )
@@ -460,6 +462,10 @@ if(BUILD_TESTING)
     add_executable(test_nemochonk_cpu tests/test_nemochonk_cpu.cpp)
     target_link_libraries(test_nemochonk_cpu PRIVATE nefon_core)
     add_test(NAME nemochonk_cpu COMMAND test_nemochonk_cpu)
+
+    add_executable(test_nemochonk_decensor_cpu tests/test_nemochonk_decensor_cpu.cpp)
+    target_link_libraries(test_nemochonk_decensor_cpu PRIVATE nefon_core)
+    add_test(NAME nemochonk_decensor_cpu COMMAND test_nemochonk_decensor_cpu)
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)
