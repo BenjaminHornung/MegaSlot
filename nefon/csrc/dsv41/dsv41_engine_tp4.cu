@@ -79,6 +79,34 @@ __global__ void k_tp4_fill_iota(int32_t* dst, int n) {
     if (i < n) dst[i] = i;
 }
 
+__global__ void k_tp4_ring_backup(
+    float* const* __restrict__ rings,
+    float* const* __restrict__ baks,
+    int pos, int n_tokens
+) {
+    const int i = blockIdx.x;
+    const int li = blockIdx.y;
+    const int d4 = threadIdx.x;
+    if (i >= n_tokens) return;
+    const int slot = (pos + i) & 127;
+    reinterpret_cast<float4*>(baks[li] + static_cast<size_t>(i) * 512)[d4] =
+        reinterpret_cast<const float4*>(rings[li] + static_cast<size_t>(slot) * 512)[d4];
+}
+
+__global__ void k_tp4_ring_restore(
+    float* const* __restrict__ rings,
+    float* const* __restrict__ baks,
+    int bak_pos, int n_keep, int n_tot
+) {
+    const int i = n_keep + blockIdx.x;
+    const int li = blockIdx.y;
+    const int d4 = threadIdx.x;
+    if (i >= n_tot) return;
+    const int slot = (bak_pos + i) & 127;
+    reinterpret_cast<float4*>(rings[li] + static_cast<size_t>(slot) * 512)[d4] =
+        reinterpret_cast<const float4*>(baks[li] + static_cast<size_t>(i) * 512)[d4];
+}
+
 } // namespace
 
 void Dsv41Engine::start_tp4_pool() {
@@ -310,6 +338,15 @@ void Dsv41Engine::init_tp4() {
                     weights_.vram_expert_count(), weights_.host_expert_count(), min_cap);
     }
 
+    for (int r = 0; r < ng; ++r) {
+        HF_CUDA_CHECK(cudaSetDevice(gpus[r]));
+        const int nl = static_cast<int>(tp_kv_[r].layer_ring_kv.size());
+        HF_CUDA_CHECK(cudaMalloc(&d_ring_ptrs_[r], static_cast<size_t>(nl) * sizeof(float*)));
+        HF_CUDA_CHECK(cudaMalloc(&d_bak_ptrs_[r],  static_cast<size_t>(nl) * sizeof(float*)));
+        HF_CUDA_CHECK(cudaMemcpy(d_ring_ptrs_[r], tp_kv_[r].layer_ring_kv.data(), static_cast<size_t>(nl) * sizeof(float*), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_bak_ptrs_[r],  tp_kv_[r].bak_layer_rings.data(), static_cast<size_t>(nl) * sizeof(float*), cudaMemcpyHostToDevice));
+    }
+
     start_tp4_pool();
 }
 
@@ -334,11 +371,74 @@ void Dsv41Engine::release_tp4() {
         if (b.d_ds_m1_f16)    { cudaFree(b.d_ds_m1_f16); b.d_ds_m1_f16 = nullptr; }
         if (b.d_ds_conf)      { cudaFree(b.d_ds_conf); b.d_ds_conf = nullptr; }
         if (b.d_ds_noise)     { cudaFree(b.d_ds_noise); b.d_ds_noise = nullptr; }
+        if (d_ring_ptrs_[r]) { cudaFree(d_ring_ptrs_[r]); d_ring_ptrs_[r] = nullptr; }
+        if (d_bak_ptrs_[r])  { cudaFree(d_bak_ptrs_[r]);  d_bak_ptrs_[r] = nullptr; }
         if (r < static_cast<int>(gpus.size())) tp_kv_[r].release(weights_);
     }
     if (h_embed_stage_) { cudaFreeHost(h_embed_stage_); h_embed_stage_ = nullptr; }
     if (h_argmax_pin_)  { cudaFreeHost(h_argmax_pin_);  h_argmax_pin_ = nullptr; }
     tp4_comm_.release();
+}
+
+void Dsv41Engine::save_spec_checkpoint_tp4(int n_tokens) {
+    if (n_tokens <= 0 || n_tokens > Dsv41KvState::kMaxSpecBackup) {
+        throw std::runtime_error("Dsv41Engine::save_spec_checkpoint_tp4: invalid n_tokens");
+    }
+    const int nl = static_cast<int>(tp_kv_[0].layer_ring_kv.size());
+    run_tp4_parallel([&](int r) {
+        auto& kv = tp_kv_[r];
+        auto s = ws_[r].compute_stream;
+        kv.bak_pos = kv.pos;
+        kv.bak_ring_slots.resize(n_tokens);
+        for (int i = 0; i < n_tokens; ++i) kv.bak_ring_slots[i] = (kv.pos + i) & 127;
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            kv.bak_clen[ks] = kv.comp[ks].clen;
+            kv.bak_has_half[ks] = kv.comp[ks].has_half;
+            if (kv.comp[ks].ratio > 1 && kv.comp[ks].has_half) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(kv.bak_half_kvc[ks], kv.comp[ks].half_kvc, 512 * sizeof(float), cudaMemcpyDeviceToDevice, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(kv.bak_half_sc[ks],  kv.comp[ks].half_sc,  512 * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            }
+        }
+        k_tp4_ring_backup<<<dim3(n_tokens, nl), 128, 0, s>>>(d_ring_ptrs_[r], d_bak_ptrs_[r], kv.pos, n_tokens);
+    });
+}
+
+void Dsv41Engine::rollback_spec_checkpoint_tp4(int keep_pos) {
+    const int n_tot = static_cast<int>(tp_kv_[0].bak_ring_slots.size());
+    const int n_keep = keep_pos - tp_kv_[0].bak_pos;
+    if (n_keep < 0 || n_keep > n_tot) {
+        throw std::runtime_error("Dsv41Engine::rollback_spec_checkpoint_tp4: invalid keep_pos");
+    }
+    if (n_keep == n_tot) {
+        kv_.pos = keep_pos;
+        return;
+    }
+    const int nl = static_cast<int>(tp_kv_[0].layer_ring_kv.size());
+    run_tp4_parallel([&](int r) {
+        auto& kv = tp_kv_[r];
+        auto s = ws_[r].compute_stream;
+        k_tp4_ring_restore<<<dim3(n_tot - n_keep, nl), 128, 0, s>>>(d_ring_ptrs_[r], d_bak_ptrs_[r], kv.bak_pos, n_keep, n_tot);
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            auto& cb = kv.comp[ks];
+            cb.clen = std::max(0, (keep_pos - cb.causal_offset)) / cb.ratio;
+            cb.mirror_clen = std::min(cb.mirror_clen, cb.clen);
+            if (cb.ratio == 2) {
+                cb.has_half = ((keep_pos & 1) != 0);
+                if (cb.has_half) {
+                    if (keep_pos == kv.bak_pos) {
+                        HF_CUDA_CHECK(cudaMemcpyAsync(cb.half_kvc, kv.bak_half_kvc[ks], 512 * sizeof(float), cudaMemcpyDeviceToDevice, s));
+                        HF_CUDA_CHECK(cudaMemcpyAsync(cb.half_sc,  kv.bak_half_sc[ks],  512 * sizeof(float), cudaMemcpyDeviceToDevice, s));
+                    } else {
+                        const int idx_even = (keep_pos - 1) - kv.bak_pos;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(cb.half_kvc, cb.spec_kvc + static_cast<size_t>(idx_even) * 512, 512 * sizeof(float), cudaMemcpyDeviceToDevice, s));
+                        HF_CUDA_CHECK(cudaMemcpyAsync(cb.half_sc,  cb.spec_sc  + static_cast<size_t>(idx_even) * 512, 512 * sizeof(float), cudaMemcpyDeviceToDevice, s));
+                    }
+                }
+            }
+        }
+        kv.pos = keep_pos;
+    });
+    kv_.pos = keep_pos;
 }
 
 void Dsv41Engine::run_layer_range_tp4(
@@ -416,8 +516,8 @@ void Dsv41Engine::run_layer_range_tp4(
                     }
                 }
                 tp4_comm_.broadcast_f32(r, owner, b.h, b.h, T * hc * H, s);
+                if (do_prof && r == 0) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_eg += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - teg0).count(); }
             }
-            if (do_prof && r == 0) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_eg += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - teg0).count(); }
 
             auto tat0 = std::chrono::steady_clock::now();
             launch_dsv41_hc_mix_split(b.h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,

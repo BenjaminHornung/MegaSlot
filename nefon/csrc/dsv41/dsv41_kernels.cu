@@ -1225,6 +1225,114 @@ __global__ void k_dsv41_indexer_score_fp4(
     score_out[static_cast<size_t>(tb) * clen + k] = sum;
 }
 
+// T-tiled bit-exact packed FP4_E8M0 indexer scorer: unpacks each key (68 B) ONCE and
+// reuses it across up to T_TILE queries (T_TILE=4 uses 18.5 KiB smem, T_TILE=8 uses 37 KiB).
+template <int T_TILE>
+__global__ void k_dsv41_indexer_score_fp4_tiled(
+    const uint8_t* __restrict__ q_codes,   // [t_blk, 32, 64]
+    const uint8_t* __restrict__ q_scales,  // [t_blk, 32, 4]
+    const float* __restrict__ w,           // [t_blk, 32]
+    const uint8_t* __restrict__ ik_codes,  // [clen, 64]
+    const uint8_t* __restrict__ ik_scales, // [clen, 4]
+    const uint8_t* __restrict__ cand,      // nullable 1-bit-per-block [t_blk, cand_stride]
+    int cand_stride, int cand_block_size,
+    int t_base, int t_blk, int clen, int pos0, int ratio,
+    float w_scale,
+    float* __restrict__ score_out          // [t_blk, clen]
+) {
+    const int t0 = blockIdx.y * T_TILE;
+    const int nt = min(T_TILE, t_blk - t0);
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tid = threadIdx.x;
+    if (nt <= 0) return;
+
+    __shared__ int32_t s_q[T_TILE][32][32];
+    __shared__ float   s_qs[T_TILE][32][4];
+    __shared__ float   s_w[T_TILE][32];
+
+    const int total_q = nt * 1024;
+    for (int idx = tid; idx < total_q; idx += 256) {
+        const int ti = idx >> 10;
+        const int rem = idx & 1023;
+        const int h = rem >> 5;
+        const int j = rem & 31;
+        const uint8_t* qc_t = q_codes + static_cast<size_t>(t0 + ti) * 32 * 64;
+        const uint32_t b0 = qc_t[h * 64 + j * 2 + 0];
+        const uint32_t b1 = qc_t[h * 64 + j * 2 + 1];
+        s_q[ti][h][j] = fp4_2b_to_i8x4(b0, b1);
+    }
+    const int total_qs = nt * 128;
+    for (int idx = tid; idx < total_qs; idx += 256) {
+        const int ti = idx >> 7;
+        const int rem = idx & 127;
+        s_qs[ti][rem >> 2][rem & 3] = e8m0_to_f32(q_scales[static_cast<size_t>(t0 + ti) * 128 + rem]);
+    }
+    const int total_w = nt * 32;
+    for (int idx = tid; idx < total_w; idx += 256) {
+        const int ti = idx >> 5;
+        const int h = idx & 31;
+        s_w[ti][h] = w[static_cast<size_t>(t0 + ti) * 32 + h] * w_scale * 0.25f;
+    }
+    __syncthreads();
+
+    if (k >= clen) return;
+
+    uint32_t active_mask = 0u;
+    const int blk_id = (cand_block_size == 8) ? (k >> 3) : (k / cand_block_size);
+    const int blk_word = blk_id >> 5;
+    const uint32_t blk_bit = 1u << (blk_id & 31);
+    #pragma unroll
+    for (int ti = 0; ti < T_TILE; ++ti) {
+        if (ti >= nt) break;
+        const int q_pos = pos0 + t_base + t0 + ti;
+        const int q_len = (q_pos + 1) / ratio;
+        bool ok = (k < q_len);
+        if (ok && cand != nullptr) {
+            const uint32_t* cwords = reinterpret_cast<const uint32_t*>(cand + static_cast<size_t>(t0 + ti) * cand_stride);
+            ok = ((cwords[blk_word] & blk_bit) != 0u);
+        }
+        if (ok) active_mask |= (1u << ti);
+        else score_out[static_cast<size_t>(t0 + ti) * clen + k] = -1e30f;
+    }
+    if (active_mask == 0u) return;
+
+    const uint32_t* kc_u32 = reinterpret_cast<const uint32_t*>(ik_codes + static_cast<size_t>(k) * 64);
+    const uint32_t ks_u32 = *reinterpret_cast<const uint32_t*>(ik_scales + static_cast<size_t>(k) * 4);
+    float k_sc[4];
+    int32_t kv[4][8];
+    #pragma unroll
+    for (int blk = 0; blk < 4; ++blk) {
+        k_sc[blk] = e8m0_to_f32(static_cast<uint8_t>((ks_u32 >> (blk * 8)) & 0xFFu));
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t wd = kc_u32[blk * 4 + u];
+            kv[blk][u * 2 + 0] = fp4_2b_to_i8x4(wd & 0xFFu, (wd >> 8) & 0xFFu);
+            kv[blk][u * 2 + 1] = fp4_2b_to_i8x4((wd >> 16) & 0xFFu, (wd >> 24) & 0xFFu);
+        }
+    }
+
+    #pragma unroll
+    for (int ti = 0; ti < T_TILE; ++ti) {
+        if (ti >= nt) break;
+        if ((active_mask & (1u << ti)) == 0u) continue;
+        float sum = 0.0f;
+        for (int h = 0; h < 32; ++h) {
+            float dot = 0.0f;
+            #pragma unroll
+            for (int blk = 0; blk < 4; ++blk) {
+                int32_t acc = 0;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc = dsv41_dp4a(s_q[ti][h][blk * 8 + j], kv[blk][j], acc);
+                }
+                dot += static_cast<float>(acc) * (s_qs[ti][h][blk] * k_sc[blk]);
+            }
+            sum += fmaxf(dot, 0.0f) * s_w[ti][h];
+        }
+        score_out[static_cast<size_t>(t0 + ti) * clen + k] = sum;
+    }
+}
+
 void launch_dsv41_indexer_score_fp4_raw(
     const uint8_t* d_q_codes, const uint8_t* d_q_scales, const float* d_w,
     const uint8_t* d_ik_codes, const uint8_t* d_ik_scales,
@@ -1234,11 +1342,33 @@ void launch_dsv41_indexer_score_fp4_raw(
     float* d_scores_out, cudaStream_t stream
 ) {
     if (tb <= 0 || clen <= 0) return;
-    dim3 sgrid((clen + 255) / 256, tb);
-    k_dsv41_indexer_score_fp4<<<sgrid, 256, 0, stream>>>(
-        d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
-        d_cand_mask, cand_stride, cand_block_size,
-        t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+    const char* nt_env = std::getenv("NEFON_DSV41_INDEXER_NO_TILE");
+    const bool allow_tile = !(nt_env && nt_env[0] == '1');
+    const int gx = (clen + 255) / 256;
+    if (allow_tile && tb >= 5) {
+        const char* t4_env = std::getenv("NEFON_DSV41_INDEXER_TILE4");
+        if (t4_env && t4_env[0] == '1') {
+            k_dsv41_indexer_score_fp4_tiled<4><<<dim3(gx, (tb + 3) / 4), 256, 0, stream>>>(
+                d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
+                d_cand_mask, cand_stride, cand_block_size,
+                t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+        } else {
+            k_dsv41_indexer_score_fp4_tiled<8><<<dim3(gx, (tb + 7) / 8), 256, 0, stream>>>(
+                d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
+                d_cand_mask, cand_stride, cand_block_size,
+                t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+        }
+    } else if (allow_tile && tb >= 2) {
+        k_dsv41_indexer_score_fp4_tiled<4><<<dim3(gx, (tb + 3) / 4), 256, 0, stream>>>(
+            d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
+            d_cand_mask, cand_stride, cand_block_size,
+            t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+    } else {
+        k_dsv41_indexer_score_fp4<<<dim3(gx, tb), 256, 0, stream>>>(
+            d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
+            d_cand_mask, cand_stride, cand_block_size,
+            t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1747,14 +1877,14 @@ void launch_dsv41_indexer_topk_pos(
         const int tb = std::min(max_t_chunk, T - t0);
         dim3 sgrid((total_clen + 255) / 256, tb);
         if (use_fp4) {
-            k_dsv41_indexer_score_fp4<<<sgrid, 256, 0, stream>>>(
+            launch_dsv41_indexer_score_fp4_raw(
                 d_q_codes + static_cast<size_t>(t0) * nh * (hd >> 1),
                 d_q_scales + static_cast<size_t>(t0) * nh * (hd >> 5),
                 d_w + static_cast<size_t>(t0) * nh,
                 d_ik_codes, d_ik_scales,
                 use_cand ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
                 cand_stride, cand_block_size,
-                t0, tb, total_clen, causal_pos0, ratio, w_scale, d_scores);
+                t0, tb, total_clen, causal_pos0, ratio, nh, hd, w_scale, d_scores, stream);
         } else {
             k_dsv41_indexer_score<<<sgrid, 256, 0, stream>>>(
                 d_q + static_cast<size_t>(t0) * nh * hd,
@@ -2674,24 +2804,32 @@ void launch_dsv41_moe_forward(
     }
 
     int n_vram = 0, n_lru_hit = 0, n_cold = 0;
+    int lru_hit_slots[Dsv41GpuExpertLru::kMaxExperts];
     for (int e = 0; e < E; ++e) {
         if (ws.cpu_counts[e] == 0) continue;
         if (lw.expert_vram_ptrs[e] != nullptr) {
             ws.cpu_vram_list[n_vram++] = e;
-        } else if (const uint8_t* lru_p = ws.lru.touch(lw.layer_id, e)) {
-            ws.cpu_lru_hit_list[n_lru_hit] = e;
-            ws.cpu_lru_hit_ptrs[n_lru_hit] = lru_p;
-            ++n_lru_hit;
-        } else if (lw.expert_host_ptrs[e] != nullptr) {
-            ws.cpu_cold_list[n_cold++] = e;
+        } else {
+            const int ls = ws.lru.touch_slot(lw.layer_id, e);
+            if (ls >= 0) {
+                ws.cpu_lru_hit_list[n_lru_hit] = e;
+                ws.cpu_lru_hit_ptrs[n_lru_hit] = ws.lru.slot_ptr(ls);
+                lru_hit_slots[n_lru_hit] = ls;
+                ++n_lru_hit;
+                HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ws.lru.ready_events[ls], 0));
+            } else if (lw.expert_host_ptrs[e] != nullptr) {
+                ws.cpu_cold_list[n_cold++] = e;
+            }
         }
     }
 
     const bool use_lru_dma = (ws.lru.capacity > 0);
+    const int safe_lru_avail = std::max(0, ws.lru.capacity - n_lru_hit);
+    const int lru_n_init = (use_lru_dma && safe_lru_avail > 0) ? std::min(n_cold, std::min(safe_lru_avail, 32)) : 0;
     if (n_cold > 0) {
-        if (use_lru_dma) {
-            // Issue initial lookahead wave directly into LRU slots
-            const int n_init = std::min(n_cold, std::min(ws.lru.capacity, 32));
+        if (use_lru_dma && lru_n_init > 0) {
+            // Issue initial lookahead wave directly into non-colliding LRU slots
+            const int n_init = lru_n_init;
             for (int ci = 0; ci < n_init; ++ci) {
                 const int e = ws.cpu_cold_list[ci];
                 const int slot = ws.lru.acquire_slot(lw.layer_id, e);
@@ -2702,7 +2840,7 @@ void launch_dsv41_moe_forward(
                     lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
                 HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
             }
-        } else {
+        } else if (!use_lru_dma) {
             const int n_stage = std::min(n_cold, Dsv41DeviceWorkspace::kMaxStageSlots);
             for (int ci = 0; ci < n_stage; ++ci) {
                 const int e = ws.cpu_cold_list[ci];
@@ -2753,21 +2891,20 @@ void launch_dsv41_moe_forward(
 
     struct ResM1 { int e; const uint8_t* ptr; int row0; float wt0; };
     struct ResMK { int e; const uint8_t* ptr; int M; int off0; };
-    std::vector<ResM1> res_m1;
-    std::vector<ResMK> res_mk;
+    ResM1 res_m1[Dsv41GpuExpertLru::kMaxExperts];
+    ResMK res_mk[Dsv41GpuExpertLru::kMaxExperts];
+    int n_res_m1 = 0, n_res_mk = 0;
     if (T <= 128 && s_cap >= 64 &&
         lw.expert_layout.bits_w1 == lw.expert_layout.bits_w3 &&
         (lw.expert_layout.in_features & 127) == 0 && (lw.expert_layout.inter_features & 127) == 0) {
-        res_m1.reserve(n_vram + n_lru_hit);
-        res_mk.reserve(n_vram + n_lru_hit);
         for (int i = 0; i < n_vram; ++i) {
             const int e = ws.cpu_vram_list[i];
             const int mc = ws.cpu_counts[e];
             if (mc == 1) {
                 const int off0 = ws.cpu_offs[e];
-                res_m1.push_back({e, lw.expert_vram_ptrs[e], ws.h_moe_rows_flat[off0], ws.h_moe_wts_flat[off0]});
+                res_m1[n_res_m1++] = {e, lw.expert_vram_ptrs[e], ws.h_moe_rows_flat[off0], ws.h_moe_wts_flat[off0]};
             } else if (mc <= 8) {
-                res_mk.push_back({e, lw.expert_vram_ptrs[e], mc, ws.cpu_offs[e]});
+                res_mk[n_res_mk++] = {e, lw.expert_vram_ptrs[e], mc, ws.cpu_offs[e]};
             } else {
                 run_expert_on_base(e, lw.expert_vram_ptrs[e]);
             }
@@ -2777,22 +2914,23 @@ void launch_dsv41_moe_forward(
             const int mc = ws.cpu_counts[e];
             if (mc == 1) {
                 const int off0 = ws.cpu_offs[e];
-                res_m1.push_back({e, ws.cpu_lru_hit_ptrs[i], ws.h_moe_rows_flat[off0], ws.h_moe_wts_flat[off0]});
+                res_m1[n_res_m1++] = {e, ws.cpu_lru_hit_ptrs[i], ws.h_moe_rows_flat[off0], ws.h_moe_wts_flat[off0]};
             } else if (mc <= 8) {
-                res_mk.push_back({e, ws.cpu_lru_hit_ptrs[i], mc, ws.cpu_offs[e]});
+                res_mk[n_res_mk++] = {e, ws.cpu_lru_hit_ptrs[i], mc, ws.cpu_offs[e]};
             } else {
                 run_expert_on_base(e, ws.cpu_lru_hit_ptrs[i]);
             }
         }
         // Batched execution for M >= 2 experts grouped by M_tot (T=2..8 DSpark / small-batch)
         const int mv_cap = std::min(T, 8);
+        ResMK grp[Dsv41GpuExpertLru::kMaxExperts];
         for (int mv = 2; mv <= mv_cap; ++mv) {
-            std::vector<ResMK> grp;
-            for (const auto& r : res_mk) if (r.M == mv) grp.push_back(r);
-            if (grp.empty()) continue;
+            int n_grp = 0;
+            for (int ri = 0; ri < n_res_mk; ++ri) if (res_mk[ri].M == mv) grp[n_grp++] = res_mk[ri];
+            if (n_grp == 0) continue;
             const int max_e = std::min(12, s_cap / mv);
-            for (size_t g0 = 0; g0 < grp.size(); g0 += max_e) {
-                const int ecnt = static_cast<int>(std::min<size_t>(max_e, grp.size() - g0));
+            for (int g0 = 0; g0 < n_grp; g0 += max_e) {
+                const int ecnt = std::min(max_e, n_grp - g0);
                 if (ecnt == 1) { run_expert_on_base(grp[g0].e, grp[g0].ptr); continue; }
                 Exl3GroupOp g13, g2;
                 g13.count = 2 * ecnt; g13.K = H; g13.N = inter; g13.bits = lw.expert_layout.bits_w1;
@@ -2828,8 +2966,8 @@ void launch_dsv41_moe_forward(
                 }
             }
         }
-        for (size_t b0 = 0; b0 < res_m1.size(); b0 += 12) {
-            const int cnt = static_cast<int>(std::min<size_t>(12, res_m1.size() - b0));
+        for (int b0 = 0; b0 < n_res_m1; b0 += 12) {
+            const int cnt = std::min(12, n_res_m1 - b0);
             Exl3GroupOp g13, g2;
             g13.count = 2 * cnt;
             g13.K = H;
@@ -2872,8 +3010,24 @@ void launch_dsv41_moe_forward(
         }
     }
 
-    if (use_lru_dma) {
-        const int n_init = std::min(n_cold, std::min(ws.lru.capacity, 32));
+    for (int i = 0; i < n_lru_hit; ++i) {
+        HF_CUDA_CHECK(cudaEventRecord(ws.lru.done_events[lru_hit_slots[i]], stream));
+    }
+
+    if (use_lru_dma && n_cold > 0) {
+        const int n_init = (lru_n_init > 0) ? lru_n_init : std::min(n_cold, std::min(ws.lru.capacity, 32));
+        if (lru_n_init == 0) {
+            for (int ci = 0; ci < n_init; ++ci) {
+                const int e = ws.cpu_cold_list[ci];
+                const int slot = ws.lru.acquire_slot(lw.layer_id, e);
+                ws.cpu_cold_slots[ci] = slot;
+                HF_CUDA_CHECK(cudaStreamWaitEvent(ws.copy_stream, ws.lru.done_events[slot], 0));
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    ws.lru.slot_ptr(slot), lw.expert_host_ptrs[e],
+                    lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
+                HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
+            }
+        }
         for (int ci = 0; ci < n_cold; ++ci) {
             const int slot = ws.cpu_cold_slots[ci];
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ws.lru.ready_events[slot], 0));

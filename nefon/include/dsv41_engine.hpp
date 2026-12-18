@@ -330,11 +330,15 @@ private:
     void compute_head_argmax_tp4(int T_rows, bool need_all, std::vector<int32_t>& out_gids);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
+    void save_spec_checkpoint_tp4(int n_tokens);
+    void rollback_spec_checkpoint_tp4(int keep_pos);
 
     Dsv41Tp4Comm tp4_comm_;
     Dsv41KvState tp_kv_[4];
     __nv_bfloat16* h_embed_stage_ = nullptr;
     int32_t* h_argmax_pin_ = nullptr;
+    float** d_ring_ptrs_[4] = {};
+    float** d_bak_ptrs_[4] = {};
     std::thread tp_threads_[4];
     std::mutex tp_mu_;
     std::condition_variable tp_cv_;

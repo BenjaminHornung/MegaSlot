@@ -1805,12 +1805,14 @@ Dsv41GenResult Dsv41Engine::generate(
     uint64_t prev_vh = 0, prev_lh = 0, prev_cm = 0;
     get_moe_stats(prev_vh, prev_lh, prev_cm);
     while (static_cast<int>(res.gen_ids.size()) < params.max_tokens && kv_.pos < opts_.max_seq_len - 8) {
-        if (res.decode_steps > 0 && (res.decode_steps % 16 == 0) &&
+        const int prom_every = weights_.is_tp() ? 32 : 16;
+        if (res.decode_steps > 0 && (res.decode_steps % prom_every == 0) &&
             std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
             uint64_t vh = 0, lh = 0, cm = 0;
             get_moe_stats(vh, lh, cm);
-            if (cm > prev_cm + 24) {
-                promote_hot_experts(8);
+            const uint64_t min_cm = weights_.is_tp() ? (256ULL * weights_.num_gpus()) : 24ULL;
+            if (cm > prev_cm + min_cm) {
+                promote_hot_experts(weights_.is_tp() ? 4 : 8);
             }
             prev_cm = cm;
         }
@@ -1854,7 +1856,7 @@ Dsv41GenResult Dsv41Engine::generate(
 
         const int p0 = kv_.pos;
         if (weights_.is_tp()) {
-            for (int r = 0; r < 4; ++r) tp_kv_[r].save_spec_checkpoint(1 + K, streams, weights_.gpus());
+            save_spec_checkpoint_tp4(1 + K);
         } else {
             kv_.save_spec_checkpoint(1 + K, streams, weights_.gpus());
         }
@@ -1890,8 +1892,7 @@ Dsv41GenResult Dsv41Engine::generate(
                                 params.temperature, params.top_p, params.top_k, rng);
         } else {
             if (weights_.is_tp()) {
-                for (int r = 0; r < 4; ++r) tp_kv_[r].rollback_spec_checkpoint(p0 + 1 + accepted, streams, weights_.gpus());
-                kv_.pos = p0 + 1 + accepted;
+                rollback_spec_checkpoint_tp4(p0 + 1 + accepted);
             } else {
                 kv_.rollback_spec_checkpoint(p0 + 1 + accepted, streams, weights_.gpus());
             }

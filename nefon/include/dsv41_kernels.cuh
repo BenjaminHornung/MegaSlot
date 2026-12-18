@@ -54,15 +54,20 @@ struct Dsv41GpuExpertLru {
     inline uint8_t* slot_ptr(int s) const { return pool + static_cast<size_t>(s) * slot_bytes; }
 
     // Returns resident GPU pointer and marks MRU, or nullptr on miss.
-    inline const uint8_t* touch(int layer_id, int expert_id) {
+    inline int touch_slot(int layer_id, int expert_id) {
         if (capacity <= 0 || layer_id < 0 || layer_id >= kMaxLayers || expert_id < 0 || expert_id >= kMaxExperts) {
-            return nullptr;
+            return -1;
         }
         const int idx = layer_id * kMaxExperts + expert_id;
         const int s = key_to_slot[idx];
-        if (s < 0) return nullptr;
+        if (s < 0) return -1;
         move_to_front(s);
-        return slot_ptr(s);
+        return s;
+    }
+
+    inline const uint8_t* touch(int layer_id, int expert_id) {
+        const int s = touch_slot(layer_id, expert_id);
+        return (s >= 0) ? slot_ptr(s) : nullptr;
     }
 
     // Allocates an unused or LRU-evicted slot for (layer_id, expert_id) and marks it MRU.

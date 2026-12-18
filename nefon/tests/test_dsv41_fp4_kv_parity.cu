@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -219,21 +220,77 @@ int main() {
 
     // 4. Quick 500K packed FP4 indexer latency bench (T=1 and T=6)
     {
+        // 3b. Bit-exact parity between T-tiled (T_TILE=4/8) and untiled scorer (with and without cand_mask)
+        {
+            const int clen_p = 4096, nh_p = 32, Tmax_p = 12, cs_p = 64;
+            uint8_t *dqc, *dqs, *dkc, *dks, *dcm;
+            float *dw, *dsc_ref, *dsc_t8, *dsc_t4;
+            HF_CUDA_CHECK(cudaMalloc(&dqc, Tmax_p * nh_p * 64));
+            HF_CUDA_CHECK(cudaMalloc(&dqs, Tmax_p * nh_p * 4));
+            HF_CUDA_CHECK(cudaMalloc(&dkc, clen_p * 64));
+            HF_CUDA_CHECK(cudaMalloc(&dks, clen_p * 4));
+            HF_CUDA_CHECK(cudaMalloc(&dcm, Tmax_p * cs_p));
+            HF_CUDA_CHECK(cudaMalloc(&dw, Tmax_p * nh_p * 4));
+            HF_CUDA_CHECK(cudaMalloc(&dsc_ref, Tmax_p * clen_p * 4));
+            HF_CUDA_CHECK(cudaMalloc(&dsc_t8, Tmax_p * clen_p * 4));
+            HF_CUDA_CHECK(cudaMalloc(&dsc_t4, Tmax_p * clen_p * 4));
+            std::mt19937 rng_p(42);
+            std::vector<uint8_t> hqc(Tmax_p * nh_p * 64), hqs(Tmax_p * nh_p * 4), hkc(clen_p * 64), hks(clen_p * 4), hcm(Tmax_p * cs_p);
+            std::vector<float> hw(Tmax_p * nh_p);
+            for (auto& v : hqc) v = static_cast<uint8_t>(rng_p() & 0xFFu);
+            for (auto& v : hqs) v = static_cast<uint8_t>(120 + (rng_p() % 15));
+            for (auto& v : hkc) v = static_cast<uint8_t>(rng_p() & 0xFFu);
+            for (auto& v : hks) v = static_cast<uint8_t>(120 + (rng_p() % 15));
+            for (auto& v : hcm) v = static_cast<uint8_t>(rng_p() & 0xFFu);
+            for (auto& v : hw)  v = (static_cast<int>(rng_p() % 200) - 100) * 0.01f;
+            HF_CUDA_CHECK(cudaMemcpy(dqc, hqc.data(), hqc.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dqs, hqs.data(), hqs.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dkc, hkc.data(), hkc.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dks, hks.data(), hks.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dcm, hcm.data(), hcm.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+            for (int use_c : {0, 1}) {
+                for (int T : {1, 3, 4, 6, 8, 12}) {
+                    const uint8_t* cm = use_c ? dcm : nullptr;
+                    setenv("NEFON_DSV41_INDEXER_NO_TILE", "1", 1);
+                    unsetenv("NEFON_DSV41_INDEXER_TILE4");
+                    launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, cm, cs_p, 8, 0, T, clen_p, clen_p - 6, 1, nh_p, 128, 0.015f, dsc_ref, s);
+                    unsetenv("NEFON_DSV41_INDEXER_NO_TILE");
+                    launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, cm, cs_p, 8, 0, T, clen_p, clen_p - 6, 1, nh_p, 128, 0.015f, dsc_t8, s);
+                    setenv("NEFON_DSV41_INDEXER_TILE4", "1", 1);
+                    launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, cm, cs_p, 8, 0, T, clen_p, clen_p - 6, 1, nh_p, 128, 0.015f, dsc_t4, s);
+                    unsetenv("NEFON_DSV41_INDEXER_TILE4");
+                    HF_CUDA_CHECK(cudaStreamSynchronize(s));
+                    std::vector<float> hr(T * clen_p), h8(T * clen_p), h4(T * clen_p);
+                    HF_CUDA_CHECK(cudaMemcpy(hr.data(), dsc_ref, hr.size() * 4, cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(h8.data(), dsc_t8, h8.size() * 4, cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(h4.data(), dsc_t4, h4.size() * 4, cudaMemcpyDeviceToHost));
+                    float md = 0.0f;
+                    for (size_t i = 0; i < hr.size(); ++i) md = std::max(md, std::max(std::fabs(hr[i] - h8[i]), std::fabs(hr[i] - h4[i])));
+                    char msg[128];
+                    std::snprintf(msg, sizeof(msg), "FP4 indexer tiled T=%d cand=%d bit-exact (max_diff=%.2e)", T, use_c, md);
+                    check(md == 0.0f, msg);
+                }
+            }
+            cudaFree(dqc); cudaFree(dqs); cudaFree(dkc); cudaFree(dks); cudaFree(dcm);
+            cudaFree(dw); cudaFree(dsc_ref); cudaFree(dsc_t8); cudaFree(dsc_t4);
+        }
+
         const int clen = 500000, nh = 32;
         uint8_t *dqc, *dqs, *dkc, *dks;
         float *dw, *dsc;
-        HF_CUDA_CHECK(cudaMalloc(&dqc, 6 * nh * 64));
-        HF_CUDA_CHECK(cudaMalloc(&dqs, 6 * nh * 4));
+        HF_CUDA_CHECK(cudaMalloc(&dqc, 8 * nh * 64));
+        HF_CUDA_CHECK(cudaMalloc(&dqs, 8 * nh * 4));
         HF_CUDA_CHECK(cudaMalloc(&dkc, clen * 64));
         HF_CUDA_CHECK(cudaMalloc(&dks, clen * 4));
-        HF_CUDA_CHECK(cudaMalloc(&dw, 6 * nh * 4));
-        HF_CUDA_CHECK(cudaMalloc(&dsc, 6 * clen * 4));
-        cudaMemset(dqc, 0x25, 6 * nh * 64);
-        cudaMemset(dqs, 127, 6 * nh * 4);
+        HF_CUDA_CHECK(cudaMalloc(&dw, 8 * nh * 4));
+        HF_CUDA_CHECK(cudaMalloc(&dsc, 8 * clen * 4));
+        cudaMemset(dqc, 0x25, 8 * nh * 64);
+        cudaMemset(dqs, 127, 8 * nh * 4);
         cudaMemset(dkc, 0x31, clen * 64);
         cudaMemset(dks, 127, clen * 4);
-        cudaMemset(dw, 0x3c, 6 * nh * 4);
-        for (int T : {1, 6}) {
+        cudaMemset(dw, 0x3c, 8 * nh * 4);
+        for (int T : {1, 4, 6, 8}) {
             launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, nullptr, 0, 8,
                                                0, T, clen, clen - 1, 1, nh, 128, 0.015f, dsc, s);
             HF_CUDA_CHECK(cudaStreamSynchronize(s));
