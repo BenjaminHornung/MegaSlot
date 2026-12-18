@@ -100,7 +100,8 @@ public:
     NemoChonkHttpServer(NemoChonkEngine& engine,
                         const TekkenTokenizer& tok,
                         const ServerConfig& cfg,
-                        std::string session_file = {});
+                        std::string session_file = {},
+                        int mtp_draft_k = 0);
     ~NemoChonkHttpServer();
 
     NemoChonkHttpServer(const NemoChonkHttpServer&) = delete;
@@ -136,6 +137,7 @@ private:
     Mistral5ChatEncoder chat_;
     ServerConfig cfg_;
     std::string session_file_;
+    int mtp_draft_k_ = 3;
     std::mutex gen_mtx_;
 
     std::atomic<uint64_t> req_count_{0};

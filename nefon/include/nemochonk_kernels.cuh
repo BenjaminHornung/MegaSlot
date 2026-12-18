@@ -292,6 +292,39 @@ void launch_nemochonk_router_topk(
     int M, int num_experts, int top_k,
     cudaStream_t stream);
 
+// PSR Training-Free Cache-Prior Reranking (arXiv:2610.34721) over Tier-0 VRAM residency:
+//   - Always keeps top `psr_protect` (default 2) experts unchanged.
+//   - Counts cold (`expert_to_slot[e] < 0`) experts among ranks `psr_protect..top_k-1`.
+//   - If cold count > `psr_cap` (> 0), keeps the highest-scoring `psr_cap` cold experts and
+//     deterministically replaces the lowest-scoring excess cold experts with the highest-scoring
+//     VRAM-resident experts (`expert_to_slot[e] >= 0`) not already in `topk_ids`.
+//   - Renormalizes `topk_weights` using NORMALIZED_SIGMOID (`w / sum(w) * routed_scale`).
+//   - `psr_cap <= 0` is a strict no-op (bit-exact baseline).
+void launch_nemochonk_psr_rerank(
+    const float* router_logits,
+    const float* router_biases,
+    bool bias_on_logits,
+    const int32_t* expert_to_slot,
+    float routed_scale,
+    int32_t* topk_ids,
+    float* topk_weights,
+    int M, int num_experts, int top_k,
+    int psr_cap, int psr_protect,
+    uint64_t* d_rerank_count,
+    cudaStream_t stream);
+
+// Pure-CPU reference implementation of PSR cache-prior reranking (returns total experts replaced).
+uint64_t nemochonk_psr_rerank_cpu(
+    const float* router_logits,
+    const float* router_biases,
+    bool bias_on_logits,
+    const int32_t* expert_to_slot,
+    float routed_scale,
+    int32_t* topk_ids,
+    float* topk_weights,
+    int M, int num_experts, int top_k,
+    int psr_cap, int psr_protect);
+
 // ============================================================================
 // 6. Deterministic CPU FP32 Reference Implementations
 // ============================================================================
@@ -477,6 +510,8 @@ void router_topk_cpu(
     int32_t* topk_ids,
     float* topk_weights,
     int M, int num_experts, int top_k);
+
+using ::hf::nemochonk::nemochonk_psr_rerank_cpu;
 
 } // namespace cpu_ref
 } // namespace nemochonk

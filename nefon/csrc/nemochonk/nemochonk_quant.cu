@@ -1,4 +1,5 @@
 #include "nemochonk_quant.cuh"
+#include "nemochonk_q4_trunk.cuh"
 #include "nontemporal_load.cuh"
 #include "kernel_contract.cuh"
 #include "arena_allocator.cuh"
@@ -2051,6 +2052,60 @@ void launch_linear(
     cudaStream_t stream,
     int nt_override)
 {
+    if (w.is_q4) {
+        if (M <= 0 || w.rows <= 0 || w.cols <= 0) return;
+        Q4TrunkWeight qw{
+            const_cast<uint8_t*>(static_cast<const uint8_t*>(w.ptr)),
+            const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(w.ue8m0_scales)),
+            w.rows,
+            w.cols
+        };
+        if (M <= 8 || cublas == nullptr || d_scratch_bf16 == nullptr) {
+            launch_q4_trunk_linear(qw, x_f32, y_f32, M, stream, add_to_y);
+            return;
+        }
+
+        const int N = w.rows;
+        const int K = w.cols;
+        __nv_bfloat16* x_bf16 = d_scratch_bf16;
+        __nv_bfloat16* w_bf16 = d_scratch_bf16 + size_t(M) * size_t(K);
+        launch_f32_to_bf16(x_f32, x_bf16, size_t(M) * size_t(K), stream);
+
+        // Bounded N-tile matching d_scratch_bf16 sizing (<= 8M BF16 elements = 16 MiB).
+        constexpr size_t MAX_W_TILE_ELEMS = 8ULL * 1024ULL * 1024ULL;
+        int tile_n = N;
+        if (size_t(N) * size_t(K) > MAX_W_TILE_ELEMS) {
+            tile_n = std::max(1, int(MAX_W_TILE_ELEMS / size_t(K)));
+        }
+
+        NEMO_CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        const float alpha = 1.0f;
+        const float beta = add_to_y ? 1.0f : 0.0f;
+        const size_t q4_row_stride = size_t(K >> 1);
+        const size_t sc_row_stride = size_t(K >> 5);
+
+        for (int n0 = 0; n0 < N; n0 += tile_n) {
+            const int tn = std::min(tile_n, N - n0);
+            Q4TrunkWeight tile_w{
+                qw.d_q4 + size_t(n0) * q4_row_stride,
+                qw.d_scales + size_t(n0) * sc_row_stride,
+                tn,
+                K
+            };
+            launch_q4_trunk_dequant_bf16(tile_w, reinterpret_cast<uint16_t*>(w_bf16), stream);
+            NEMO_CUBLAS_CHECK(cublasGemmEx(
+                cublas,
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                tn, M, K,
+                &alpha,
+                w_bf16, CUDA_R_16BF, K,
+                x_bf16, CUDA_R_16BF, K,
+                &beta,
+                y_f32 + n0, CUDA_R_32F, N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        return;
+    }
     if (w.is_fp8) {
         launch_mxfp8_linear(
             static_cast<const uint8_t*>(w.ptr),

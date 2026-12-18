@@ -251,7 +251,58 @@ int resolve_pin_super_experts_env() {
     return 32;
 }
 
+int resolve_int_env(const char* env_name, int default_val) noexcept {
+    const char* s = std::getenv(env_name);
+    if (!s || !s[0]) return default_val;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s) return default_val;
+    return static_cast<int>(v);
+}
+
+bool is_q4_trunk_eligible(
+    const std::string& name, int rows, int cols, bool quantize_fp8, bool allow_lm_head)
+{
+    if (!quantize_fp8 || rows <= 0 || cols <= 0 || (cols & 31) != 0) {
+        return false;
+    }
+    if (name == "output.weight") {
+        return allow_lm_head;
+    }
+    // Keep sensitive routing, indexer, latent-projection, decay/beta, wide-res, conv1d, and norm matrices at BF16/MXFP8.
+    if (name.find("indexer.") != std::string::npos ||
+        name == "gate.weight" ||
+        name.find(".gate.weight") != std::string::npos ||
+        name.find("router") != std::string::npos ||
+        name.find("routed_expert_") != std::string::npos ||
+        name.find("wide_res") != std::string::npos ||
+        name.find("w_decay") != std::string::npos ||
+        name.find("w_beta") != std::string::npos ||
+        name.find("conv1d") != std::string::npos ||
+        name.find("A_log") != std::string::npos ||
+        name.find("dt_bias") != std::string::npos ||
+        name.find("norm") != std::string::npos) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
+
+int NemoChonkEngine::resolve_mtp_draft_k(int opt_draft_k, int cfg_mtp_depth, const char* env_val) noexcept {
+    const int depth_cap = std::clamp((cfg_mtp_depth > 0) ? cfg_mtp_depth : 3, 1, MAX_SPEC_K);
+    if (opt_draft_k > 0) {
+        return std::clamp(opt_draft_k, 1, depth_cap);
+    }
+    if (env_val != nullptr && env_val[0] != '\0') {
+        char* end = nullptr;
+        const long v = std::strtol(env_val, &end, 10);
+        if (end != env_val && v > 0) {
+            return std::clamp(static_cast<int>(v), 1, depth_cap);
+        }
+    }
+    return std::min(3, depth_cap);
+}
 
 NemoChonkEngine::~NemoChonkEngine() {
     release();
@@ -333,6 +384,9 @@ void NemoChonkEngine::release() {
     tok_emb_wide_ = false;
     cur_pos_ = 0;
     mtp_kv_pos_ = 0;
+    mtp_draft_k_ = 3;
+    psr_cap_ = 0;
+    psr_protect_ = 2;
     max_seq_len_ = 0;
     m1_graph_launches_ = 0;
     shortcut_overlaps_ = 0;
@@ -343,6 +397,13 @@ void NemoChonkEngine::release() {
     gdp_decay_shift_ = 0.0f;
     d_gdp_state_q_ = nullptr;
     d_gdp_state_s_ = nullptr;
+    d_q4_argmax_vals_ = nullptr;
+    d_q4_argmax_idx_ = nullptr;
+    use_q4_trunk_ = false;
+    use_q4_lm_head_ = false;
+    q4_trunk_matrices_ = 0;
+    q4_trunk_vram_bytes_ = 0;
+    q4_trunk_mxfp8_equiv_bytes_ = 0;
     kv_mode_ = NemoChonkKvMode::FP8;
     initialized_ = false;
 }
@@ -395,6 +456,72 @@ MatrixWeight NemoChonkEngine::upload_matrix(
             HF_CUDA_CHECK(cudaMemset(d_ue8m0, 127, size_t(rows) * size_t(ng)));
         }
         return MatrixWeight{d_fp8, d_ue8m0, rows, cols, true};
+    }
+
+    // Optional Q4Sym32 Dense Trunk (NEFON_NEMOCHONK_Q4_TRUNK=1): quantize eligible
+    // BF16 / F32 / F16 (including Swift-LoRA-folded!) trunk matrices into 4.5 bpw Q4Sym32.
+    const bool want_q4 =
+        use_q4_trunk_ && is_q4_trunk_eligible(name, rows, cols, quantize_fp8, use_q4_lm_head_);
+    if (want_q4) {
+        const size_t q4_bytes = q4_trunk_q4_bytes(rows, cols);
+        const size_t sc_elems = size_t(rows) * size_t(cols >> 5);
+        std::vector<uint8_t> h_q4(q4_bytes);
+        std::vector<uint16_t> h_sc(sc_elems);
+
+        if (ti.dtype == "BF16") {
+            if (ti.nbytes < ne * sizeof(uint16_t)) {
+                throw std::runtime_error("NemoChonkEngine: BF16 size mismatch for " + name);
+            }
+            if (has_lora_target) {
+                std::vector<uint16_t> folded_bf16(ne);
+                std::memcpy(folded_bf16.data(), raw, ne * sizeof(uint16_t));
+                active_lora_stack_->fold_into_bf16(name, folded_bf16.data(), rows, cols, opt_.cpu_threads);
+                quantize_bf16_to_q4_trunk_cpu(folded_bf16.data(), h_q4.data(), h_sc.data(), rows, cols);
+            } else {
+                quantize_bf16_to_q4_trunk_cpu(
+                    static_cast<const uint16_t*>(raw), h_q4.data(), h_sc.data(), rows, cols);
+            }
+        } else if (ti.dtype == "F32") {
+            if (ti.nbytes < ne * sizeof(float)) {
+                throw std::runtime_error("NemoChonkEngine: F32 size mismatch for " + name);
+            }
+            if (has_lora_target) {
+                std::vector<float> tmp_f32(ne);
+                std::memcpy(tmp_f32.data(), raw, ne * sizeof(float));
+                active_lora_stack_->fold_into_f32(name, tmp_f32.data(), rows, cols, opt_.cpu_threads);
+                quantize_f32_to_q4_trunk_cpu(tmp_f32.data(), h_q4.data(), h_sc.data(), rows, cols);
+            } else {
+                quantize_f32_to_q4_trunk_cpu(
+                    static_cast<const float*>(raw), h_q4.data(), h_sc.data(), rows, cols);
+            }
+        } else if (ti.dtype == "F16") {
+            if (ti.nbytes < ne * sizeof(uint16_t)) {
+                throw std::runtime_error("NemoChonkEngine: F16 size mismatch for " + name);
+            }
+            std::vector<float> tmp_f32(ne);
+            if (has_lora_target) {
+                std::vector<uint16_t> tmp_f16(ne);
+                std::memcpy(tmp_f16.data(), raw, ne * sizeof(uint16_t));
+                active_lora_stack_->fold_into_f16(name, tmp_f16.data(), rows, cols, opt_.cpu_threads);
+                for (size_t i = 0; i < ne; ++i) tmp_f32[i] = fp16_bits_to_f32(tmp_f16[i]);
+            } else {
+                const auto* src = static_cast<const uint16_t*>(raw);
+                for (size_t i = 0; i < ne; ++i) tmp_f32[i] = fp16_bits_to_f32(src[i]);
+            }
+            quantize_f32_to_q4_trunk_cpu(tmp_f32.data(), h_q4.data(), h_sc.data(), rows, cols);
+        } else {
+            throw std::runtime_error("NemoChonkEngine: unsupported dtype '" + ti.dtype + "' for " + name);
+        }
+
+        uint8_t* d_q4  = arena_.alloc_typed<uint8_t>(q4_bytes, name.c_str(), 256);
+        uint16_t* d_sc = arena_.alloc_typed<uint16_t>(sc_elems, (name + ".q4_scale").c_str(), 256);
+        HF_CUDA_CHECK(cudaMemcpy(d_q4, h_q4.data(), q4_bytes, cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_sc, h_sc.data(), sc_elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+        ++q4_trunk_matrices_;
+        q4_trunk_vram_bytes_ += q4_trunk_total_bytes(rows, cols);
+        q4_trunk_mxfp8_equiv_bytes_ += ne + sc_elems;
+        return MatrixWeight{d_q4, reinterpret_cast<const uint8_t*>(d_sc), rows, cols, false, true};
     }
 
     // Convert source to BF16 host buffer if F16/F32 (or when folding Swift-LoRA into BF16)
@@ -504,6 +631,90 @@ MatrixWeight NemoChonkEngine::upload_packed_bf16_3(
 {
     const int tot_rows = r0 + r1 + r2;
     const size_t tot_elems = size_t(tot_rows) * size_t(cols);
+
+    const bool want_q4 =
+        use_q4_trunk_ && is_q4_trunk_eligible(n0, tot_rows, cols, quantize_fp8, use_q4_lm_head_);
+    auto is_prequant_fp8 = [&](const std::string& name) {
+        const auto& ti = st_.get_info(name);
+        return ti.dtype == "F8_E4M3" || ti.dtype == "U8";
+    };
+    if (want_q4 && !is_prequant_fp8(n0) && !is_prequant_fp8(n1) && !is_prequant_fp8(n2)) {
+        const int ng = cols >> 5;
+        const size_t tot_q4_bytes = q4_trunk_q4_bytes(tot_rows, cols);
+        const size_t tot_sc_elems = size_t(tot_rows) * size_t(ng);
+        uint8_t* d_q4  = arena_.alloc_typed<uint8_t>(tot_q4_bytes, n0.c_str(), 256);
+        uint16_t* d_sc = arena_.alloc_typed<uint16_t>(tot_sc_elems, (n0 + ".q4_scale").c_str(), 256);
+
+        auto copy_part_q4 = [&](const std::string& name, int rows, size_t row_off) {
+            const auto& ti = st_.get_info(name);
+            const void* raw = st_.raw_ptr(name);
+            const size_t ne = size_t(rows) * size_t(cols);
+            const size_t q4_b = q4_trunk_q4_bytes(rows, cols);
+            const size_t sc_e = size_t(rows) * size_t(ng);
+            const bool has_lora_target = (active_lora_stack_ && active_lora_stack_->has_target(name));
+
+            std::vector<uint8_t> h_q4(q4_b);
+            std::vector<uint16_t> h_sc(sc_e);
+            if (ti.dtype == "BF16") {
+                if (ti.nbytes < ne * sizeof(uint16_t)) {
+                    throw std::runtime_error("NemoChonkEngine: packed BF16 size mismatch for " + name);
+                }
+                if (has_lora_target) {
+                    std::vector<uint16_t> folded(ne);
+                    std::memcpy(folded.data(), raw, ne * sizeof(uint16_t));
+                    active_lora_stack_->fold_into_bf16(name, folded.data(), rows, cols, opt_.cpu_threads);
+                    quantize_bf16_to_q4_trunk_cpu(folded.data(), h_q4.data(), h_sc.data(), rows, cols);
+                } else {
+                    quantize_bf16_to_q4_trunk_cpu(
+                        static_cast<const uint16_t*>(raw), h_q4.data(), h_sc.data(), rows, cols);
+                }
+            } else if (ti.dtype == "F32") {
+                if (ti.nbytes < ne * sizeof(float)) {
+                    throw std::runtime_error("NemoChonkEngine: packed F32 size mismatch for " + name);
+                }
+                if (has_lora_target) {
+                    std::vector<float> tmp_f32(ne);
+                    std::memcpy(tmp_f32.data(), raw, ne * sizeof(float));
+                    active_lora_stack_->fold_into_f32(name, tmp_f32.data(), rows, cols, opt_.cpu_threads);
+                    quantize_f32_to_q4_trunk_cpu(tmp_f32.data(), h_q4.data(), h_sc.data(), rows, cols);
+                } else {
+                    quantize_f32_to_q4_trunk_cpu(
+                        static_cast<const float*>(raw), h_q4.data(), h_sc.data(), rows, cols);
+                }
+            } else if (ti.dtype == "F16") {
+                if (ti.nbytes < ne * sizeof(uint16_t)) {
+                    throw std::runtime_error("NemoChonkEngine: packed F16 size mismatch for " + name);
+                }
+                std::vector<float> tmp_f32(ne);
+                if (has_lora_target) {
+                    std::vector<uint16_t> tmp_f16(ne);
+                    std::memcpy(tmp_f16.data(), raw, ne * sizeof(uint16_t));
+                    active_lora_stack_->fold_into_f16(name, tmp_f16.data(), rows, cols, opt_.cpu_threads);
+                    for (size_t i = 0; i < ne; ++i) tmp_f32[i] = fp16_bits_to_f32(tmp_f16[i]);
+                } else {
+                    const auto* s = static_cast<const uint16_t*>(raw);
+                    for (size_t i = 0; i < ne; ++i) tmp_f32[i] = fp16_bits_to_f32(s[i]);
+                }
+                quantize_f32_to_q4_trunk_cpu(tmp_f32.data(), h_q4.data(), h_sc.data(), rows, cols);
+            } else {
+                throw std::runtime_error("NemoChonkEngine: unsupported dtype for packed GDP " + name);
+            }
+
+            uint8_t* dst_q4  = d_q4 + row_off * size_t(cols >> 1);
+            uint16_t* dst_sc = d_sc + row_off * size_t(ng);
+            HF_CUDA_CHECK(cudaMemcpy(dst_q4, h_q4.data(), q4_b, cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dst_sc, h_sc.data(), sc_e * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        };
+
+        copy_part_q4(n0, r0, 0);
+        copy_part_q4(n1, r1, size_t(r0));
+        copy_part_q4(n2, r2, size_t(r0 + r1));
+
+        ++q4_trunk_matrices_;
+        q4_trunk_vram_bytes_ += q4_trunk_total_bytes(tot_rows, cols);
+        q4_trunk_mxfp8_equiv_bytes_ += tot_elems + tot_sc_elems;
+        return MatrixWeight{d_q4, reinterpret_cast<const uint8_t*>(d_sc), tot_rows, cols, false, true};
+    }
 
     if (quantize_fp8 && (cols & 31) == 0) {
         const int ng = cols >> 5;
@@ -717,6 +928,17 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     cfg_ = NemoChonkConfig::parse_params_json(model_dir);
     st_.open_directory(model_dir);
 
+    mtp_draft_k_ = resolve_mtp_draft_k(
+        opt.mtp_draft_k, cfg_.mtp_depth, std::getenv("NEFON_NEMOCHONK_DRAFT_K"));
+    psr_cap_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_CAP", 0));
+    psr_protect_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_PROTECT", 2));
+    if (psr_cap_ > 0) {
+        std::fprintf(stderr,
+            "[nemochonk] PSR Cache-Prior Reranking enabled: cap=%d protect=%d\n",
+            psr_cap_, psr_protect_);
+        std::fflush(stderr);
+    }
+
     std::chrono::steady_clock::time_point lora_t0{};
     if (!opt.lora_dir.empty()) {
         lora_t0 = std::chrono::steady_clock::now();
@@ -731,8 +953,17 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         }
     }
 
+    // Optional Q4Sym32 Dense Trunk (NEFON_NEMOCHONK_Q4_TRUNK=1, default off -> bit-exact MXFP8/BF16)
+    use_q4_trunk_ = resolve_bool_env("NEFON_NEMOCHONK_Q4_TRUNK", opt.q4_trunk);
+    const bool q_lm_head_cfg =
+        resolve_bool_env("NEFON_NEMOCHONK_LM_HEAD_FP8", opt.quantize_lm_head_fp8) &&
+        (opt.backbone_quant != NemoChonkBackboneQuant::BF16);
+    use_q4_lm_head_ = use_q4_trunk_ && q_lm_head_cfg &&
+        resolve_bool_env("NEFON_NEMOCHONK_Q4_LM_HEAD", true);
+
     // Optional LM-Head Screen & MTP NanoSpec (built before cudaMemGetInfo so arena sizing accounts for them)
-    const bool want_lm_screen = nemochonk_lm_screen_env_enabled();
+    // Skip MXFP4 LM-head screen when output.weight itself is quantized to Q4Sym32 (already 4.5 bpw).
+    const bool want_lm_screen = nemochonk_lm_screen_env_enabled() && !use_q4_lm_head_;
     const bool want_mtp_nanospec =
         nemochonk_mtp_nanospec_env_enabled() &&
         cfg_.has_mtp && eff_enable_mtp &&
@@ -1026,6 +1257,16 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         }
     }
 
+    if (use_q4_trunk_) {
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        const double q4_gib = static_cast<double>(q4_trunk_vram_bytes_) / kGiB;
+        const double mxfp8_gib = static_cast<double>(q4_trunk_mxfp8_equiv_bytes_) / kGiB;
+        std::fprintf(stderr,
+            "[NemoChonkQ4Trunk] Enabled: quantized %zu matrices (%.2f GiB vs %.2f GiB MXFP8)\n",
+            q4_trunk_matrices_, q4_gib, mxfp8_gib);
+        std::fflush(stderr);
+    }
+
     // 4. Allocate GDP States & DSA FP8 KV/Indexer Caches
     statetier_int8_ = nemochonk_statetier_int8_enabled();
     gdp_heads_total_ = cfg_.num_gdp_layers * V_H;
@@ -1127,6 +1368,11 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     d_logits_         = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1) * size_t(cfg_.vocab_size), "logits");
     d_argmax_scratch_ = arena_.alloc_typed<float>(argmax_sc_floats, "argmax_scratch");
     d_argmax_         = arena_.alloc_typed<int32_t>(MAX_SPEC_K + 1, "argmax");
+    if (w_output_.is_q4) {
+        const size_t q4_sc = static_cast<size_t>(std::max(1, q4_trunk_argmax_scratch_elems(w_output_.rows)));
+        d_q4_argmax_vals_ = arena_.alloc_typed<float>(q4_sc, "q4_argmax_vals");
+        d_q4_argmax_idx_  = arena_.alloc_typed<int32_t>(q4_sc, "q4_argmax_idx");
+    }
 
     const int max_k_lin = std::max({H, cfg_.hidden_dim, gdp_vo_dim, dsa_q_dim, 2 * H});
     const int max_n_lin = std::max({cfg_.vocab_size, cfg_.hidden_dim, gdp_c_dim, dsa_q_dim, cfg_.moe_num_experts});
@@ -1322,9 +1568,13 @@ NemoChonkMoeStats NemoChonkEngine::moe_stats() const {
     s.hits_nvme         = ms.hits_nvme;
     s.m1_graphs         = m1_graph_launches_;
     s.shortcut_overlaps = shortcut_overlaps_;
-    s.s2_redirects      = ms.s2_redirects;
-    s.tail_skips        = ms.tail_skips;
-    s.dma_bytes         = ms.dma_bytes;
+    s.s2_redirects       = ms.s2_redirects;
+    s.tail_skips         = ms.tail_skips;
+    s.total_routed_slots = ms.total_routed_slots;
+    s.total_vram_hits    = ms.total_vram_hits;
+    s.total_ram_misses   = ms.total_ram_misses;
+    s.total_psr_reranks  = ms.total_psr_reranks;
+    s.dma_bytes          = ms.dma_bytes;
     s.vram_bytes        = ms.vram_bytes;
     s.ram_bytes         = ms.ram_bytes;
     s.nvme_bytes        = ms.nvme_bytes;
@@ -1556,6 +1806,15 @@ void NemoChonkEngine::run_block_multi(
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, M, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
+        if (psr_cap_ > 0 && (M == 1 || (save_spec_hist && M <= 8))) {
+            launch_nemochonk_psr_rerank(
+                d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits,
+                moe_pool_.device_expert_to_slot(spec.moe_ordinal),
+                cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
+                M, cfg_.moe_num_experts, cfg_.moe_top_k,
+                psr_cap_, psr_protect_,
+                moe_pool_.device_psr_reranks_counter(), stream_);
+        }
         moe_pool_.begin_route_async(spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M, stream_, d_moe_in_, save_spec_hist);
         ++shortcut_overlaps_;
     }
@@ -1678,6 +1937,15 @@ void NemoChonkEngine::forward_chunk(
         launch_nemochonk_router_topk(
             d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
+        if (psr_cap_ > 0) {
+            launch_nemochonk_psr_rerank(
+                d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits,
+                moe_pool_.device_expert_to_slot(tbw.spec.moe_ordinal),
+                cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
+                1, cfg_.moe_num_experts, cfg_.moe_top_k,
+                psr_cap_, psr_protect_,
+                moe_pool_.device_psr_reranks_counter(), stream_);
+        }
         moe_pool_.resolve_m1_slots_gpu(tbw.spec.moe_ordinal, d_topk_ids_, d_topk_weights_, stream_);
     };
 
@@ -1897,6 +2165,9 @@ void NemoChonkEngine::forward_chunk(
     }
 
     cur_pos_ += M;
+    if (cfg_.num_moe_layers > 0) {
+        moe_pool_.record_tokens_processed(static_cast<uint64_t>(M));
+    }
 
     // Save trunk hidden state(s) for MTP-3 before LM head
     if (mtp_.loaded) {
@@ -1932,7 +2203,15 @@ void NemoChonkEngine::forward_chunk(
                 if (!m1_head_argmax_graph_) {
                     cudaGraph_t g = nullptr;
                     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
-                    if (lm_head_screen_.valid()) {
+                    if (w_output_.is_q4) {
+                        Q4TrunkWeight q4_out{
+                            const_cast<uint8_t*>(static_cast<const uint8_t*>(w_output_.ptr)),
+                            const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(w_output_.ue8m0_scales)),
+                            w_output_.rows, w_output_.cols};
+                        launch_q4_trunk_gemv_argmax_f32(
+                            q4_out, d_mixed_, d_argmax_, nullptr,
+                            d_q4_argmax_vals_, d_q4_argmax_idx_, stream_);
+                    } else if (lm_head_screen_.valid()) {
                         launch_nemochonk_lm_head_screen_argmax(
                             lm_head_screen_, w_output_, d_mixed_,
                             d_argmax_scratch_, d_argmax_, stream_);
@@ -1952,7 +2231,15 @@ void NemoChonkEngine::forward_chunk(
                 HF_CUDA_CHECK(cudaGraphLaunch(m1_head_argmax_graph_, stream_));
                 ++m1_graph_launches_;
             } else {
-                if (lm_head_screen_.valid()) {
+                if (w_output_.is_q4) {
+                    Q4TrunkWeight q4_out{
+                        const_cast<uint8_t*>(static_cast<const uint8_t*>(w_output_.ptr)),
+                        const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(w_output_.ue8m0_scales)),
+                        w_output_.rows, w_output_.cols};
+                    launch_q4_trunk_gemv_argmax_f32(
+                        q4_out, x_head, d_argmax_, nullptr,
+                        d_q4_argmax_vals_, d_q4_argmax_idx_, stream_);
+                } else if (lm_head_screen_.valid()) {
                     launch_nemochonk_lm_head_screen_argmax(
                         lm_head_screen_, w_output_, x_head,
                         d_argmax_scratch_, d_argmax_, stream_);
@@ -2174,7 +2461,8 @@ int NemoChonkEngine::draft_mtp(
         return 0;
     }
 
-    const int k_steps = std::min({max_k, cfg_.mtp_depth, MAX_SPEC_K, max_seq_len_ - mtp_kv_pos_});
+    const int k_cap = (mtp_draft_k_ > 0) ? mtp_draft_k_ : std::min(3, std::max(1, cfg_.mtp_depth));
+    const int k_steps = std::min({max_k, k_cap, cfg_.mtp_depth, MAX_SPEC_K, max_seq_len_ - mtp_kv_pos_});
     if (k_steps <= 0) return 0;
 
     if (mtp_nanospec_.valid()) {
@@ -2238,6 +2526,15 @@ int NemoChonkEngine::draft_mtp(
                 d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                 d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
             if (mtp_has_moe_pool) {
+                if (psr_cap_ > 0) {
+                    launch_nemochonk_psr_rerank(
+                        d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
+                        moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
+                        cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
+                        1, cfg_.moe_num_experts, cfg_.moe_top_k,
+                        psr_cap_, psr_protect_,
+                        moe_pool_.device_psr_reranks_counter(), stream_);
+                }
                 moe_pool_.resolve_m1_slots_gpu(cfg_.num_moe_layers, d_topk_ids_, d_topk_weights_, stream_);
                 moe_pool_.begin_route_m1_async(cfg_.num_moe_layers, d_moe_in_, stream_);
             }
@@ -2286,6 +2583,15 @@ int NemoChonkEngine::draft_mtp(
                     d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                     d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
                 if (mtp_has_moe_pool) {
+                    if (psr_cap_ > 0) {
+                        launch_nemochonk_psr_rerank(
+                            d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
+                            moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
+                            cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
+                            1, cfg_.moe_num_experts, cfg_.moe_top_k,
+                            psr_cap_, psr_protect_,
+                            moe_pool_.device_psr_reranks_counter(), stream_);
+                    }
                     moe_pool_.resolve_m1_slots_gpu(cfg_.num_moe_layers, d_topk_ids_, d_topk_weights_, stream_);
                     moe_pool_.begin_route_m1_async(cfg_.num_moe_layers, d_moe_in_, stream_);
                 }
@@ -2315,6 +2621,14 @@ int NemoChonkEngine::draft_mtp(
         if (mtp_nanospec_.valid()) {
             launch_nemochonk_mtp_nanospec_argmax(
                 d_mtp_hidden_, mtp_nanospec_, d_argmax_scratch_, d_argmax_, stream_);
+        } else if (w_output_.is_q4) {
+            Q4TrunkWeight q4_out{
+                const_cast<uint8_t*>(static_cast<const uint8_t*>(w_output_.ptr)),
+                const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(w_output_.ue8m0_scales)),
+                w_output_.rows, w_output_.cols};
+            launch_q4_trunk_gemv_argmax_f32(
+                q4_out, d_mtp_hidden_, d_argmax_, nullptr,
+                d_q4_argmax_vals_, d_q4_argmax_idx_, stream_);
         } else if (w_output_.is_fp8) {
             launch_mxfp8_gemv_argmax_f32(
                 static_cast<const uint8_t*>(w_output_.ptr), w_output_.ue8m0_scales,

@@ -7,6 +7,7 @@
 #include "nemochonk_lora.hpp"
 #include "nemochonk_moe_pool.cuh"
 #include "nemochonk_quant.cuh"
+#include "nemochonk_q4_trunk.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
 #include "safetensors_loader.hpp"
@@ -47,9 +48,11 @@ struct NemoChonkInitOptions {
     NemoChonkBackboneQuant backbone_quant = NemoChonkBackboneQuant::FP8;
     bool quantize_gdp_fp8 = true;
     bool quantize_lm_head_fp8 = true;
+    bool q4_trunk = false;
     int max_batch_slots = 1;
     bool enable_spec_verify = true;
     bool enable_mtp = true;
+    int mtp_draft_k = 0; // 0 = auto (NEFON_NEMOCHONK_DRAFT_K or default 3); 1..3 caps MTP draft depth
     int cpu_threads = 0;
     std::string prefix_disk_spill_dir;
     size_t prefix_ring_ram_mib = 512;
@@ -76,6 +79,10 @@ struct NemoChonkMoeStats {
     uint64_t shortcut_overlaps = 0;
     uint64_t s2_redirects = 0;
     uint64_t tail_skips = 0;
+    uint64_t total_routed_slots = 0;
+    uint64_t total_vram_hits = 0;
+    uint64_t total_ram_misses = 0;
+    uint64_t total_psr_reranks = 0;
     uint64_t dma_bytes = 0;
     size_t vram_bytes = 0;
     size_t ram_bytes = 0;
@@ -107,6 +114,8 @@ public:
     int max_seq_len() const;
     int current_seq_len() const;
     bool has_mtp() const;
+    int mtp_draft_k() const { return mtp_draft_k_; }
+    static int resolve_mtp_draft_k(int opt_draft_k, int cfg_mtp_depth, const char* env_val = nullptr) noexcept;
     bool has_lora() const { return has_lora_; }
     bool has_decensor() const { return decensor_cfg_.is_enabled() && decensor_gpu_.is_uploaded(); }
     void set_decensor_think_mode(bool in_think_mode);
@@ -142,6 +151,7 @@ public:
     void set_gdp_decay_shift(float shift);
     float gdp_decay_shift() const { return gdp_decay_shift_; }
     bool statetier_int8() const { return statetier_int8_; }
+    bool q4_trunk() const { return use_q4_trunk_; }
     NemoChonkKvMode kv_mode() const { return kv_mode_; }
 
     void save_session(const std::string& path) const;
@@ -303,6 +313,9 @@ private:
     int max_chunk_ = 512;
     int cur_pos_ = 0;
     int mtp_kv_pos_ = 0;
+    int mtp_draft_k_ = 3;
+    int psr_cap_ = 0;
+    int psr_protect_ = 2;
 
     // Host-RAM token embeddings (mmap pointer into st_)
     const void* tok_emb_ptr_ = nullptr;
@@ -394,8 +407,17 @@ private:
     float* d_logits_ = nullptr;            // [MAX_SPEC_K + 1, vocab_size]
     float* d_argmax_scratch_ = nullptr;    // max(standard argmax, lm_screen, nanospec)
     int32_t* d_argmax_ = nullptr;          // [MAX_SPEC_K + 1]
+    float* d_q4_argmax_vals_ = nullptr;    // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
+    int32_t* d_q4_argmax_idx_ = nullptr;   // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
     __nv_bfloat16* d_scratch_bf16_ = nullptr;
     size_t scratch_bf16_elems_ = 0;
+
+    // Optional Q4Sym32 Dense Trunk (NEFON_NEMOCHONK_Q4_TRUNK=1)
+    bool use_q4_trunk_ = false;
+    bool use_q4_lm_head_ = false;
+    size_t q4_trunk_matrices_ = 0;
+    size_t q4_trunk_vram_bytes_ = 0;
+    size_t q4_trunk_mxfp8_equiv_bytes_ = 0;
 
     // Optional LM-Head Screen (MXFP4 2-stage) & MTP NanoSpec Sub-Vocab Head
     NemoChonkLmHeadScreen lm_head_screen_;

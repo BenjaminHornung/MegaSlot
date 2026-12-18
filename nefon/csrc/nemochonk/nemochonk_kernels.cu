@@ -2717,6 +2717,202 @@ void nemochonk_router_topk_general_kernel(
     }
 }
 
+// PSR Training-Free Cache-Prior Reranking (arXiv:2610.34721) over Tier-0 VRAM residency.
+// Portable CUDA + ROCm/HIP (1 CTA per token, 256 threads = 8x32 warps).
+__global__ __launch_bounds__(256)
+void nemochonk_psr_rerank_kernel(
+    const float* __restrict__ router_logits,
+    const float* __restrict__ router_biases,
+    bool bias_on_logits,
+    const int32_t* __restrict__ expert_to_slot,
+    float routed_scale,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int M, int num_experts, int top_k,
+    int psr_cap, int psr_protect,
+    uint64_t* __restrict__ d_rerank_count)
+{
+    const int m = blockIdx.x;
+    if (m >= M) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* row = router_logits + static_cast<size_t>(m) * static_cast<size_t>(num_experts);
+    int32_t* ids_dst = topk_ids + static_cast<size_t>(m) * static_cast<size_t>(top_k);
+    float* w_dst = topk_weights + static_cast<size_t>(m) * static_cast<size_t>(top_k);
+
+    const int eff_k = min(top_k, min(num_experts, 32));
+    const int prot = max(0, min(psr_protect, eff_k));
+
+    __shared__ int32_t s_ids[32];
+    __shared__ int32_t s_excess_pos[32];
+    __shared__ int32_t s_cands[32];
+    __shared__ float s_best_val[8];
+    __shared__ int32_t s_best_id[8];
+    __shared__ int s_n_excess;
+    __shared__ int s_n_found;
+    __shared__ int s_done;
+
+    if (tid == 0) {
+        int32_t cold_pos[32];
+        float cold_sel[32];
+        int32_t cold_eid[32];
+        int cold_cnt = 0;
+
+        for (int k = 0; k < eff_k; ++k) {
+            const int32_t e = ids_dst[k];
+            s_ids[k] = e;
+            if (k >= prot && e >= 0 && e < num_experts && expert_to_slot[e] < 0) {
+                const float b = router_biases ? router_biases[e] : 0.0f;
+                const float sel = bias_on_logits ? sigmoid_safe(row[e] + b) : (sigmoid_safe(row[e]) + b);
+                cold_pos[cold_cnt] = k;
+                cold_sel[cold_cnt] = sel;
+                cold_eid[cold_cnt] = e;
+                ++cold_cnt;
+            }
+        }
+
+        if (cold_cnt <= psr_cap) {
+            s_n_excess = 0;
+        } else {
+            // Insertion sort cold entries by (sel desc, eid asc, pos asc) so [0..psr_cap-1]
+            // are the highest-scoring cold experts kept and [psr_cap..cold_cnt-1] are excess.
+            for (int i = 1; i < cold_cnt; ++i) {
+                const int32_t kp = cold_pos[i];
+                const float ks = cold_sel[i];
+                const int32_t ke = cold_eid[i];
+                int j = i - 1;
+                while (j >= 0) {
+                    const bool better = (ks > cold_sel[j]) ||
+                                        (ks == cold_sel[j] && (ke < cold_eid[j] ||
+                                                               (ke == cold_eid[j] && kp < cold_pos[j])));
+                    if (!better) break;
+                    cold_pos[j + 1] = cold_pos[j];
+                    cold_sel[j + 1] = cold_sel[j];
+                    cold_eid[j + 1] = cold_eid[j];
+                    --j;
+                }
+                cold_pos[j + 1] = kp;
+                cold_sel[j + 1] = ks;
+                cold_eid[j + 1] = ke;
+            }
+            const int n_ex = cold_cnt - psr_cap;
+            for (int j = 0; j < n_ex; ++j) {
+                s_excess_pos[j] = cold_pos[psr_cap + j];
+            }
+            s_n_excess = n_ex;
+        }
+        s_n_found = 0;
+        s_done = 0;
+    }
+    __syncthreads();
+
+    const int n_excess = s_n_excess;
+    if (n_excess <= 0) {
+        return;
+    }
+
+    for (int r = 0; r < n_excess; ++r) {
+        float bv = -FLT_MAX;
+        int32_t bi = num_experts;
+        for (int e = tid; e < num_experts; e += 256) {
+            if (expert_to_slot[e] < 0) {
+                continue;
+            }
+            bool already = false;
+            for (int k = 0; k < eff_k; ++k) {
+                if (s_ids[k] == e) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                for (int prev = 0; prev < r; ++prev) {
+                    if (s_cands[prev] == e) {
+                        already = true;
+                        break;
+                    }
+                }
+            }
+            if (already) {
+                continue;
+            }
+            const float b = router_biases ? router_biases[e] : 0.0f;
+            const float sel = bias_on_logits ? sigmoid_safe(row[e] + b) : (sigmoid_safe(row[e]) + b);
+            if (sel > bv || (sel == bv && e < bi)) {
+                bv = sel;
+                bi = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_best_val[warp] = bv;
+            s_best_id[warp] = bi;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float mv = s_best_val[0];
+            int32_t mi = s_best_id[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_best_val[w] > mv || (s_best_val[w] == mv && s_best_id[w] < mi)) {
+                    mv = s_best_val[w];
+                    mi = s_best_id[w];
+                }
+            }
+            if (mi < num_experts) {
+                s_cands[s_n_found++] = mi;
+            } else {
+                s_done = 1;
+            }
+        }
+        __syncthreads();
+        if (s_done) {
+            break;
+        }
+    }
+
+    if (tid == 0 && s_n_found > 0) {
+        const int n_found = s_n_found;
+        const int start = n_excess - n_found;
+        for (int i = 0; i < n_found; ++i) {
+            s_ids[s_excess_pos[start + i]] = s_cands[i];
+        }
+        float new_scores[32];
+        float sum_w = 0.0f;
+        for (int k = 0; k < eff_k; ++k) {
+            const int32_t e = s_ids[k];
+            float sc = 0.0f;
+            if (e >= 0 && e < num_experts) {
+                const float b = router_biases ? router_biases[e] : 0.0f;
+                sc = bias_on_logits ? sigmoid_safe(row[e] + b) : sigmoid_safe(row[e]);
+            }
+            new_scores[k] = sc;
+            sum_w += sc;
+        }
+        const float norm = routed_scale / fmaxf(sum_w, 1e-20f);
+        for (int k = 0; k < eff_k; ++k) {
+            ids_dst[k] = s_ids[k];
+            w_dst[k] = new_scores[k] * norm;
+        }
+        if (d_rerank_count != nullptr) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(d_rerank_count),
+                      static_cast<unsigned long long>(n_found));
+        }
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -3156,6 +3352,152 @@ void launch_nemochonk_router_topk(
             router_logits, router_biases, bias_on_logits, routed_scale,
             topk_ids, topk_weights, M, num_experts, top_k);
     }
+}
+
+void launch_nemochonk_psr_rerank(
+    const float* router_logits,
+    const float* router_biases,
+    bool bias_on_logits,
+    const int32_t* expert_to_slot,
+    float routed_scale,
+    int32_t* topk_ids,
+    float* topk_weights,
+    int M, int num_experts, int top_k,
+    int psr_cap, int psr_protect,
+    uint64_t* d_rerank_count,
+    cudaStream_t stream)
+{
+    if (M <= 0 || num_experts <= 0 || top_k <= 0 || psr_cap <= 0 ||
+        router_logits == nullptr || expert_to_slot == nullptr ||
+        topk_ids == nullptr || topk_weights == nullptr) {
+        return;
+    }
+    nemochonk_psr_rerank_kernel<<<M, 256, 0, stream>>>(
+        router_logits, router_biases, bias_on_logits, expert_to_slot,
+        routed_scale, topk_ids, topk_weights,
+        M, num_experts, top_k, psr_cap, psr_protect, d_rerank_count);
+}
+
+uint64_t nemochonk_psr_rerank_cpu(
+    const float* router_logits,
+    const float* router_biases,
+    bool bias_on_logits,
+    const int32_t* expert_to_slot,
+    float routed_scale,
+    int32_t* topk_ids,
+    float* topk_weights,
+    int M, int num_experts, int top_k,
+    int psr_cap, int psr_protect)
+{
+    if (M <= 0 || num_experts <= 0 || top_k <= 0 || psr_cap <= 0 ||
+        router_logits == nullptr || expert_to_slot == nullptr ||
+        topk_ids == nullptr || topk_weights == nullptr) {
+        return 0;
+    }
+
+    const int eff_k = std::min(top_k, num_experts);
+    const int prot = std::clamp(psr_protect, 0, eff_k);
+    uint64_t total_replaced = 0;
+
+    std::vector<float> scores(static_cast<size_t>(num_experts));
+    std::vector<float> sel(static_cast<size_t>(num_experts));
+    std::vector<uint8_t> in_topk(static_cast<size_t>(num_experts), 0);
+    std::vector<int32_t> cold_pos;
+    cold_pos.reserve(static_cast<size_t>(eff_k));
+    std::vector<int32_t> cands;
+    cands.reserve(static_cast<size_t>(eff_k));
+
+    for (int m = 0; m < M; ++m) {
+        const float* row = router_logits + static_cast<size_t>(m) * static_cast<size_t>(num_experts);
+        int32_t* ids_dst = topk_ids + static_cast<size_t>(m) * static_cast<size_t>(top_k);
+        float* w_dst = topk_weights + static_cast<size_t>(m) * static_cast<size_t>(top_k);
+
+        for (int e = 0; e < num_experts; ++e) {
+            const float b = router_biases ? router_biases[e] : 0.0f;
+            if (bias_on_logits) {
+                const float s = sigmoid_safe(row[e] + b);
+                scores[static_cast<size_t>(e)] = s;
+                sel[static_cast<size_t>(e)] = s;
+            } else {
+                const float s = sigmoid_safe(row[e]);
+                scores[static_cast<size_t>(e)] = s;
+                sel[static_cast<size_t>(e)] = s + b;
+            }
+        }
+
+        cold_pos.clear();
+        std::fill(in_topk.begin(), in_topk.end(), static_cast<uint8_t>(0));
+        for (int k = 0; k < eff_k; ++k) {
+            const int32_t e = ids_dst[k];
+            if (e >= 0 && e < num_experts) {
+                in_topk[static_cast<size_t>(e)] = 1;
+                if (k >= prot && expert_to_slot[e] < 0) {
+                    cold_pos.push_back(k);
+                }
+            }
+        }
+
+        if (static_cast<int>(cold_pos.size()) <= psr_cap) {
+            continue;
+        }
+
+        // Sort cold positions by (sel desc, expert_id asc, pos asc)
+        std::sort(cold_pos.begin(), cold_pos.end(), [&](int32_t pa, int32_t pb) {
+            const int32_t ea = ids_dst[pa];
+            const int32_t eb = ids_dst[pb];
+            const float sa = sel[static_cast<size_t>(ea)];
+            const float sb = sel[static_cast<size_t>(eb)];
+            if (sa != sb) return sa > sb;
+            if (ea != eb) return ea < eb;
+            return pa < pb;
+        });
+
+        const int n_excess = static_cast<int>(cold_pos.size()) - psr_cap;
+        cands.clear();
+        for (int r = 0; r < n_excess; ++r) {
+            float bv = -FLT_MAX;
+            int32_t bi = num_experts;
+            for (int e = 0; e < num_experts; ++e) {
+                if (expert_to_slot[e] < 0 || in_topk[static_cast<size_t>(e)]) {
+                    continue;
+                }
+                const float v = sel[static_cast<size_t>(e)];
+                if (v > bv || (v == bv && e < bi)) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+            if (bi >= num_experts) {
+                break;
+            }
+            in_topk[static_cast<size_t>(bi)] = 1;
+            cands.push_back(bi);
+        }
+
+        const int n_found = static_cast<int>(cands.size());
+        if (n_found <= 0) {
+            continue;
+        }
+        const int start = n_excess - n_found;
+        for (int i = 0; i < n_found; ++i) {
+            ids_dst[cold_pos[static_cast<size_t>(psr_cap + start + i)]] = cands[static_cast<size_t>(i)];
+        }
+
+        float sum_w = 0.0f;
+        for (int k = 0; k < eff_k; ++k) {
+            const int32_t e = ids_dst[k];
+            const float sc = (e >= 0 && e < num_experts) ? scores[static_cast<size_t>(e)] : 0.0f;
+            w_dst[k] = sc;
+            sum_w += sc;
+        }
+        const float norm = routed_scale / std::max(sum_w, 1e-20f);
+        for (int k = 0; k < eff_k; ++k) {
+            w_dst[k] *= norm;
+        }
+        total_replaced += static_cast<uint64_t>(n_found);
+    }
+
+    return total_replaced;
 }
 
 // ============================================================================

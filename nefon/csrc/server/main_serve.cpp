@@ -116,6 +116,14 @@ int main(int argc, char** argv) {
                     nopt.enable_mtp = true;
                 }
             }
+            const int nc_draft_k = (opt.ecfg.dfly2_draft_k_explicit && opt.ecfg.dfly2_draft_k > 0)
+                ? std::clamp(opt.ecfg.dfly2_draft_k, 1, 3)
+                : 0;
+            if constexpr (requires { nopt.mtp_draft_k = nc_draft_k; }) {
+                if (nc_draft_k > 0) {
+                    nopt.mtp_draft_k = nc_draft_k;
+                }
+            }
             if constexpr (requires { nopt.lora_dir = opt.ecfg.lora_dir; }) {
                 nopt.lora_dir = opt.ecfg.lora_dir;
             }
@@ -154,7 +162,7 @@ int main(int argc, char** argv) {
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "nemochonk-nano-95b-a7b-preview";
             }
-            nemochonk::NemoChonkHttpServer server(engine, tok, opt.scfg, std::move(session_file));
+            nemochonk::NemoChonkHttpServer server(engine, tok, opt.scfg, std::move(session_file), nc_draft_k);
             g_nemochonk_server = &server;
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);

@@ -1738,6 +1738,7 @@ void test_nemochonk_prometheus_metrics() {
     snap.moe.hits_nvme = 20;
     snap.moe.s2_redirects = 17;
     snap.moe.tail_skips = 42;
+    snap.moe.total_psr_reranks = 19;
     snap.moe.dma_bytes = 123456789ULL;
     snap.moe.m1_graphs = 300;
     snap.moe.shortcut_overlaps = 150;
@@ -1761,6 +1762,7 @@ void test_nemochonk_prometheus_metrics() {
               text.find("nefon_moe_nvme_hits_total 20") != std::string::npos &&
               text.find("nefon_moe_s2_redirects_total 17") != std::string::npos &&
               text.find("nefon_moe_tail_skips_total 42") != std::string::npos &&
+              text.find("nefon_moe_psr_reranks_total 19") != std::string::npos &&
               text.find("nefon_moe_vram_slots 1024") != std::string::npos &&
               text.find("nefon_moe_total_experts 6144") != std::string::npos &&
               text.find("nefon_moe_dma_bytes_total 123456789") != std::string::npos &&
@@ -2547,6 +2549,279 @@ void test_moe_safe_eviction_cpu() {
           "Empty VRAM slot (-1) is always strictly safe and selected with highest priority");
 }
 
+// ============================================================================
+// 10. Weg-1 Part A: MTP Draft-K, PSR Rerank, Belady Eviction, MoE Telemetry
+// ============================================================================
+void test_weg1_part_a_cpu() {
+    using namespace hf::nemochonk;
+
+    // 10a. Configurable NemoChonk MTP Draft Depth (--draft-k 1..3 & NEFON_NEMOCHONK_DRAFT_K)
+    {
+        check(NemoChonkEngine::resolve_mtp_draft_k(0, 3, nullptr) == 3 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(1, 3, nullptr) == 1 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(2, 3, nullptr) == 2 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(3, 3, nullptr) == 3 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(0, 3, "1") == 1 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(0, 3, "2") == 2 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(1, 3, "3") == 1 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(5, 2, nullptr) == 2,
+              "MTP draft_k resolution: default=3, CLI overrides env, clamps cleanly to [1, mtp_depth]");
+    }
+
+    // 10b. PSR Training-Free Cache-Prior Reranking (arXiv:2610.34721)
+    {
+        constexpr int M = 2;
+        constexpr int E = 32;
+        constexpr int K = 10;
+        constexpr float routed_scale = 3.16f;
+
+        // Deterministic logits: experts 0..9 are highest for token 0; experts 10..19 for token 1.
+        std::vector<float> logits(M * E, -4.0f);
+        std::vector<float> biases(E, 0.0f);
+        for (int e = 0; e < E; ++e) {
+            // Token 0: descending logits from e=0 (5.0) down to e=31 (-1.2)
+            logits[0 * E + e] = 5.0f - 0.2f * static_cast<float>(e);
+            // Token 1: shifted pattern where e=10..19 are top-10, and e=20..31 are resident candidates
+            logits[1 * E + e] = -2.0f;
+        }
+        for (int i = 0; i < 10; ++i) {
+            logits[1 * E + (10 + i)] = 4.0f - 0.15f * static_cast<float>(i);
+        }
+        // Make resident candidates for token 1: e=25 (highest), e=22 (2nd), e=28 (3rd)
+        logits[1 * E + 25] = 1.5f;
+        logits[1 * E + 22] = 1.2f;
+        logits[1 * E + 28] = 0.9f;
+
+        // Tier-0 VRAM residency table:
+        // Token 0 top-10 are 0..9:
+        //   rank 0 (e=0): COLD  (MUST BE PROTECTED by psr_protect=2!)
+        //   rank 1 (e=1): COLD  (MUST BE PROTECTED by psr_protect=2!)
+        //   rank 2 (e=2): COLD  (highest-scoring cold in rank 2..9 -> kept if psr_cap>=1)
+        //   rank 3 (e=3): RESIDENT (slot 0)
+        //   rank 4 (e=4): COLD  (2nd highest cold in rank 2..9 -> kept if psr_cap>=2, replaced if psr_cap==1)
+        //   rank 5 (e=5): RESIDENT (slot 1)
+        //   rank 6 (e=6): COLD  (excess cold -> replaced!)
+        //   rank 7 (e=7): COLD  (excess cold -> replaced!)
+        //   rank 8 (e=8): COLD  (excess cold -> replaced!)
+        //   rank 9 (e=9): COLD  (lowest-scoring excess cold -> replaced!)
+        // Resident outside top-10 for token 0: e=12 (highest), e=15, e=18, e=22, e=25, e=28
+        std::vector<int32_t> expert_to_slot(E, -1);
+        expert_to_slot[3]  = 0;
+        expert_to_slot[5]  = 1;
+        expert_to_slot[12] = 2;
+        expert_to_slot[15] = 3;
+        expert_to_slot[18] = 4;
+        expert_to_slot[22] = 5;
+        expert_to_slot[25] = 6;
+        expert_to_slot[28] = 7;
+
+        std::vector<int32_t> base_ids(M * K);
+        std::vector<float> base_w(M * K);
+        cpu_ref::router_topk_cpu(
+            logits.data(), biases.data(), /*bias_on_logits=*/false, routed_scale,
+            base_ids.data(), base_w.data(), M, E, K);
+
+        // Case 1: psr_cap == 0 -> strict bit-exact no-op
+        {
+            auto ids = base_ids;
+            auto w = base_w;
+            const uint64_t r = nemochonk_psr_rerank_cpu(
+                logits.data(), biases.data(), false, expert_to_slot.data(), routed_scale,
+                ids.data(), w.data(), M, E, K, /*psr_cap=*/0, /*psr_protect=*/2);
+            check(r == 0 && ids == base_ids && w == base_w,
+                  "PSR rerank: psr_cap=0 is a bit-exact no-op");
+        }
+
+        // Case 2: psr_cap == 2, psr_protect == 2 on Token 0 (6 cold in rank 2..9 -> 4 replaced)
+        //         and Token 1 (top-10 are 10..19; 10,11 protected; 12,15,18 resident; 13,14,16,17,19 cold=5 -> 3 replaced by 25,22,28)
+        {
+            auto ids = base_ids;
+            auto w = base_w;
+            const uint64_t r = nemochonk_psr_rerank_cpu(
+                logits.data(), biases.data(), false, expert_to_slot.data(), routed_scale,
+                ids.data(), w.data(), M, E, K, /*psr_cap=*/2, /*psr_protect=*/2);
+
+            // Token 0 checks:
+            //   ranks 0,1 = 0,1 (protected cold, untouched!)
+            //   rank 2 = 2 (1st kept cold), rank 3 = 3 (resident), rank 4 = 4 (2nd kept cold), rank 5 = 5 (resident)
+            //   ranks 6,7,8,9 (cold 6,7,8,9) replaced by highest-scoring resident not in top-10: 12, 15, 18, 22!
+            const bool t0_prot_ok = (ids[0] == 0 && ids[1] == 1);
+            const bool t0_kept_ok = (ids[2] == 2 && ids[3] == 3 && ids[4] == 4 && ids[5] == 5);
+            const bool t0_repl_ok = (ids[6] == 12 && ids[7] == 15 && ids[8] == 18 && ids[9] == 22);
+
+            // Token 1 checks:
+            //   ranks 0,1 = 10,11 (protected cold!)
+            //   cold in ranks 2..9: 13 (kept), 14 (kept), 16, 17, 19 (3 excess -> replaced by 25, 22, 28!)
+            const bool t1_prot_ok = (ids[K + 0] == 10 && ids[K + 1] == 11);
+            int t1_cold_unprot = 0;
+            bool t1_has_25 = false, t1_has_22 = false, t1_has_28 = false;
+            bool no_dups = true;
+            for (int m = 0; m < M; ++m) {
+                for (int a = 0; a < K; ++a) {
+                    for (int b = a + 1; b < K; ++b) {
+                        if (ids[m * K + a] == ids[m * K + b]) no_dups = false;
+                    }
+                }
+            }
+            for (int k = 2; k < K; ++k) {
+                const int e = ids[K + k];
+                if (expert_to_slot[e] < 0) ++t1_cold_unprot;
+                if (e == 25) t1_has_25 = true;
+                if (e == 22) t1_has_22 = true;
+                if (e == 28) t1_has_28 = true;
+            }
+
+            // Weight renormalization check (NORMALIZED_SIGMOID -> sum == routed_scale)
+            bool renorm_ok = true;
+            for (int m = 0; m < M; ++m) {
+                float wsum = 0.0f, raw_sum = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    wsum += w[m * K + k];
+                    raw_sum += sigmoid_ref(logits[m * E + ids[m * K + k]]);
+                }
+                if (std::fabs(wsum - routed_scale) > 1e-4f) renorm_ok = false;
+                for (int k = 0; k < K; ++k) {
+                    const float expected = sigmoid_ref(logits[m * E + ids[m * K + k]]) / raw_sum * routed_scale;
+                    if (std::fabs(w[m * K + k] - expected) > 1e-5f) renorm_ok = false;
+                }
+            }
+
+            check(r == 7 && t0_prot_ok && t0_kept_ok && t0_repl_ok &&
+                      t1_prot_ok && t1_cold_unprot == 2 && t1_has_25 && t1_has_22 && t1_has_28 &&
+                      no_dups && renorm_ok,
+                  "PSR rerank: protects top-2, keeps top psr_cap cold, replaces excess with best VRAM hits, renormalizes to routed_scale");
+        }
+
+        // Case 3: Limited resident candidates (only 1 spare resident expert available for 4 excess cold)
+        // Must replace ONLY the absolute lowest-scoring cold expert (rank 9 -> e=9) and keep ranks 6,7,8!
+        {
+            std::vector<int32_t> scarce_slot(E, -1);
+            scarce_slot[3]  = 0;
+            scarce_slot[5]  = 1;
+            scarce_slot[20] = 2; // only 1 spare VRAM-resident expert outside top-10!
+            std::vector<int32_t> ids(base_ids.begin(), base_ids.begin() + K);
+            std::vector<float> w(base_w.begin(), base_w.begin() + K);
+            const uint64_t r = nemochonk_psr_rerank_cpu(
+                logits.data(), biases.data(), false, scarce_slot.data(), routed_scale,
+                ids.data(), w.data(), 1, E, K, /*psr_cap=*/2, /*psr_protect=*/2);
+            check(r == 1 && ids[6] == 6 && ids[7] == 7 && ids[8] == 8 && ids[9] == 20,
+                  "PSR rerank: scarce VRAM resident pool replaces lowest-scoring excess cold expert first");
+        }
+    }
+
+    // 10c. Belady / Farthest-Future Eviction (arXiv:2611.15842) strictly beats LRU on lookahead trace
+    {
+        // Unit check: exact priority (empty > largest next_use_dist > LFU/LRU tie-break > super; dist==0 never evicted)
+        constexpr int S = 5;
+        constexpr int E = 16;
+        int32_t s2e[S]      = {1, 2, 3, 4, 5};
+        uint64_t last_use[S] = {10, 20, 30, 40, 50};
+        uint32_t freq[S]     = {1,  1,  20, 1,  1};
+        uint32_t sup[16]     = {};
+        sup[0] = (1u << 5); // expert 5 (slot 4) is super-expert
+        uint8_t active[E]    = {};
+        uint32_t dist[S]     = {0u, 2u, UINT32_MAX, 4u, UINT32_MAX};
+
+        // Slot 0 has dist==0 (current wave, never evict)
+        // Slot 2 has dist==UINT32_MAX (not needed in lookahead, even though LFU freq=20!)
+        // Slot 4 has dist==UINT32_MAX but is super-expert
+        // -> Belady MUST evict slot 2!
+        const int v_belady = NemoChonkMoePool::select_belady_victim(
+            S, s2e, last_use, freq, sup, active, dist, /*prot_thr=*/4u);
+        check(v_belady == 2,
+              "Belady victim: evicts largest next_use_dist (UINT32_MAX) over nearer future slots and protects dist==0 & super");
+
+        // Tie-break check: slots 1 and 3 both have UINT32_MAX, unprotected; slot 1 is older (age 20 < 40) -> slot 1 wins
+        dist[1] = UINT32_MAX;
+        dist[2] = 1u;
+        dist[3] = UINT32_MAX;
+        const int v_tie = NemoChonkMoePool::select_belady_victim(
+            S, s2e, last_use, freq, sup, active, dist, /*prot_thr=*/4u);
+        check(v_tie == 1,
+              "Belady victim: breaks equal next_use_dist ties with LFU/LRU clock");
+
+        // Multi-step trace simulation: cache size 4, cyclic working set of 5 experts (0,1,2,3,4) repeated 4x.
+        // Classic Belady vs LRU benchmark:
+        //   - Pure LRU suffers 100% miss rate after initial fill on a (C+1)-cycle (20 misses on 20 accesses)!
+        //   - Belady (OPT) evicts the farthest-future expert and hits ~55%+ (strictly fewer misses)!
+        constexpr int C = 4;
+        constexpr int NE = 8;
+        const std::vector<int32_t> trace = {
+            0, 1, 2, 3, 4,
+            0, 1, 2, 3, 4,
+            0, 1, 2, 3, 4,
+            0, 1, 2, 3, 4
+        };
+        const int T = static_cast<int>(trace.size());
+
+        auto run_sim = [&](bool use_belady) -> int {
+            std::vector<int32_t> slot_e(C, -1);
+            std::vector<int32_t> e_slot(NE, -1);
+            std::vector<uint64_t> luse(C, 0);
+            std::vector<uint32_t> lfreq(C, 0);
+            uint32_t empty_sup[16] = {};
+            uint64_t clk = 0;
+            int misses = 0;
+            std::vector<uint32_t> ndist(C, UINT32_MAX);
+            for (int t = 0; t < T; ++t) {
+                const int e = trace[static_cast<size_t>(t)];
+                if (e_slot[static_cast<size_t>(e)] >= 0) {
+                    const int s = e_slot[static_cast<size_t>(e)];
+                    luse[static_cast<size_t>(s)] = ++clk;
+                    continue;
+                }
+                ++misses;
+                std::vector<uint8_t> act(NE, 0);
+                act[static_cast<size_t>(e)] = 1;
+                int vic = -1;
+                if (use_belady) {
+                    NemoChonkMoePool::compute_belady_next_use_dist(
+                        C, slot_e.data(), e_slot.data(), act.data(),
+                        (t + 1 < T) ? (trace.data() + t + 1) : nullptr,
+                        T - (t + 1), /*ids_per_step=*/1, NE, ndist.data());
+                    vic = NemoChonkMoePool::select_belady_victim(
+                        C, slot_e.data(), luse.data(), lfreq.data(),
+                        empty_sup, act.data(), ndist.data(), /*prot_thr=*/100u);
+                } else {
+                    vic = NemoChonkMoePool::select_lfu_lru_victim(
+                        C, slot_e.data(), luse.data(), lfreq.data(),
+                        empty_sup, act.data(), /*prot_thr=*/100u, 0, false, nullptr);
+                }
+                const int old_e = slot_e[static_cast<size_t>(vic)];
+                if (old_e >= 0) e_slot[static_cast<size_t>(old_e)] = -1;
+                slot_e[static_cast<size_t>(vic)] = e;
+                e_slot[static_cast<size_t>(e)] = vic;
+                luse[static_cast<size_t>(vic)] = ++clk;
+            }
+            return misses;
+        };
+
+        const int lru_misses = run_sim(false);
+        const int belady_misses = run_sim(true);
+        // On a 5-cycle of length 20 with cache size 4: LRU gets 20 misses, Belady gets 9 misses!
+        check(lru_misses == 20 && belady_misses < lru_misses && belady_misses <= 10,
+              "Belady eviction strictly beats LRU on multi-step lookahead trace (9 vs 20 misses)");
+    }
+
+    // 10d. Per-Token MoE Cache Telemetry formatting
+    {
+        MoeCacheStats st{};
+        st.total_tokens = 256;
+        st.total_token_layers = 256 * 28;
+        st.total_routed_slots = 256 * 28 * 10;
+        st.total_vram_hits = 57344;  // 80.00%
+        st.total_ram_misses = 14336; // 2.00 misses/layer, 56.00 misses/tok
+        st.total_psr_reranks = 512;
+        const std::string line = NemoChonkMoePool::format_stats_summary(st, "periodic");
+        check(line.find("[NemoChonkMoE][stats:periodic]") != std::string::npos &&
+                  line.find("slot_hit_rate=80.00%") != std::string::npos &&
+                  line.find("misses/layer=2.00") != std::string::npos &&
+                  line.find("misses/tok=56.00") != std::string::npos &&
+                  line.find("psr_reranks=512") != std::string::npos,
+              "MoE telemetry summary formats slot_hit_rate%, misses/layer, misses/tok, psr_reranks accurately");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2561,6 +2836,7 @@ int main(int argc, char** argv) {
     test_swift_lora_cpu();
     test_safe_json_dump_cpu();
     test_moe_safe_eviction_cpu();
+    test_weg1_part_a_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

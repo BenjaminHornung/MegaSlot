@@ -85,6 +85,7 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_engine.cu
     csrc/qwen4exp/qwen4exp_draft.cu
     csrc/nemochonk/nemochonk_quant.cu
+    csrc/nemochonk/nemochonk_q4_trunk.cu
     csrc/nemochonk/nemochonk_kernels.cu
     csrc/nemochonk/nemochonk_decensor.cu
     csrc/nemochonk/nemochonk_moe_pool.cu
@@ -466,6 +467,11 @@ if(BUILD_TESTING)
     add_executable(test_nemochonk_decensor_cpu tests/test_nemochonk_decensor_cpu.cpp)
     target_link_libraries(test_nemochonk_decensor_cpu PRIVATE nefon_core)
     add_test(NAME nemochonk_decensor_cpu COMMAND test_nemochonk_decensor_cpu)
+
+    add_executable(test_nemochonk_q4_trunk_cpu tests/test_nemochonk_q4_trunk_cpu.cpp)
+    target_include_directories(test_nemochonk_q4_trunk_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_nemochonk_q4_trunk_cpu PRIVATE OpenMP::OpenMP_CXX)
+    add_test(NAME nemochonk_q4_trunk_cpu COMMAND test_nemochonk_q4_trunk_cpu)
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

@@ -321,6 +321,7 @@ struct ExtractedMoeStats {
     uint64_t dma_bytes = 0;
     uint64_t s2_redirects = 0;
     uint64_t tail_skips = 0;
+    uint64_t psr_reranks = 0;
     uint64_t m1_graphs = 0;
     uint64_t shortcut_overlaps = 0;
     size_t vram_bytes = 0;
@@ -345,6 +346,7 @@ ExtractedMoeStats get_moe_stats(const Eng& eng) {
     if constexpr (requires { ms.dma_bytes; }) s.dma_bytes = ms.dma_bytes;
     if constexpr (requires { ms.s2_redirects; }) s.s2_redirects = ms.s2_redirects;
     if constexpr (requires { ms.tail_skips; }) s.tail_skips = ms.tail_skips;
+    if constexpr (requires { ms.total_psr_reranks; }) s.psr_reranks = ms.total_psr_reranks;
     if constexpr (requires { ms.m1_graphs; }) s.m1_graphs = ms.m1_graphs;
     if constexpr (requires { ms.shortcut_overlaps; }) s.shortcut_overlaps = ms.shortcut_overlaps;
     if constexpr (requires { ms.vram_bytes; }) s.vram_bytes = ms.vram_bytes;
@@ -849,6 +851,7 @@ std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& 
     metric("counter", "moe_nvme_hits_total", "Tier-2 NVMe mmap MoE expert cache hits.", double(snap.moe.hits_nvme));
     metric("counter", "moe_s2_redirects_total", "S2-MoE verify-time tail expert redirects to VRAM.", double(snap.moe.s2_redirects));
     metric("counter", "moe_tail_skips_total", "Low-weight MoE tail expert skips.", double(snap.moe.tail_skips));
+    metric("counter", "moe_psr_reranks_total", "PSR cache-prior reranked cold expert slots.", double(snap.moe.total_psr_reranks));
     metric("counter", "moe_dma_bytes_total", "Host-to-device MoE expert DMA bytes transferred.", double(snap.moe.dma_bytes));
     metric("counter", "moe_m1_graphs_total", "M=1 HIP/CUDA graph decode step launches.", double(snap.moe.m1_graphs));
     metric("counter", "moe_shortcut_overlaps_total", "Shortcut-MoE overlap launches.", double(snap.moe.shortcut_overlaps));
@@ -875,9 +878,16 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     NemoChonkEngine& engine,
     const TekkenTokenizer& tok,
     const ServerConfig& cfg,
-    std::string session_file)
+    std::string session_file,
+    int mtp_draft_k)
     : engine_(engine), tok_(tok), chat_(tok), cfg_(cfg), session_file_(std::move(session_file))
 {
+    const int cfg_depth = engine_.is_initialized() ? engine_.config().mtp_depth : 3;
+    const int eng_dk = (mtp_draft_k > 0)
+        ? mtp_draft_k
+        : (engine_.is_initialized() ? engine_.mtp_draft_k() : 0);
+    mtp_draft_k_ = NemoChonkEngine::resolve_mtp_draft_k(
+        eng_dk, cfg_depth, std::getenv("NEFON_NEMOCHONK_DRAFT_K"));
     if (!session_file_.empty()) {
         engine_try_load_session(engine_, session_file_);
     }
@@ -1209,7 +1219,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             bool used_gaad = false;
 
             if (can_mtp) {
-                dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, 3), draft_buf);
+                dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, mtp_draft_k_), draft_buf);
             }
             if (dk == 0 && can_ngram && max_dk >= 2) {
                 dk = draft_ngram_tokens(history, max_dk, draft_buf);
@@ -1371,6 +1381,7 @@ void NemoChonkHttpServer::run() {
 #endif
             {"features", feats},
             {"has_mtp", engine_.has_mtp()},
+            {"mtp_draft_k", mtp_draft_k_},
             {"model_id", cfg_.model_id},
             {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
             {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
@@ -1452,6 +1463,7 @@ void NemoChonkHttpServer::run() {
             {"kv_cache", kv_mode_str},
             {"statetier_int8", engine_.statetier_int8()},
             {"drafter", drafter_str},
+            {"mtp_draft_k", mtp_draft_k_},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", busy_.load()},
@@ -1472,6 +1484,7 @@ void NemoChonkHttpServer::run() {
                 {"nvme_misses", ms.nvme_misses},
                 {"s2_redirects", ms.s2_redirects},
                 {"tail_skips", ms.tail_skips},
+                {"psr_reranks", ms.psr_reranks},
                 {"m1_graphs", ms.m1_graphs},
                 {"shortcut_overlaps", ms.shortcut_overlaps},
                 {"vram_hit_rate", std::round(hit_rate * 1000.0) / 1000.0},

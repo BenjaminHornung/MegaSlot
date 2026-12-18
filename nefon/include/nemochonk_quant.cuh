@@ -211,6 +211,7 @@ struct MatrixWeight {
     int rows = 0;
     int cols = 0;
     bool is_fp8 = false;
+    bool is_q4 = false;
 };
 
 void launch_f32_to_bf16(
@@ -260,7 +261,7 @@ void launch_bf16_linear(
     cudaStream_t stream,
     int nt_override = -1);
 
-// Unified dispatcher over MatrixWeight (MXFP8 or BF16).
+// Unified dispatcher over MatrixWeight (Q4Sym32, MXFP8, or BF16).
 void launch_linear(
     const MatrixWeight& w,
     const float* x_f32,

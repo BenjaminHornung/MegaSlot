@@ -553,12 +553,60 @@ int NemoChonkMoePool::select_lfu_lru_victim(
     const uint8_t* active_mask,
     uint32_t prot_thr,
     uint64_t in_flight_since_clock,
-    bool strict_in_flight_safe) noexcept
+    bool strict_in_flight_safe,
+    const uint32_t* next_use_dist) noexcept
 {
     if (num_vram_slots <= 0 || !slot_to_expert || !slot_last_use || !slot_freq) {
         return strict_in_flight_safe ? -1 : 0;
     }
     int victim = -1;
+    if (next_use_dist != nullptr) {
+        // Belady / Farthest-Future Eviction (arXiv:2611.15842):
+        // Priority: empty slot (-1) > non-super slot with LARGEST next_use_dist >
+        //           existing LFU tier (unprotected < protected) > oldest LRU clock > super-expert.
+        // Any slot with next_use_dist[s] == 0 is needed in the current wave and NEVER evicted.
+        int best_sup_tier = 2;       // -1 = empty, 0 = normal, 1 = super
+        uint32_t best_dist = 0;      // larger is better (evict farthest future)
+        int best_lfu_tier = 2;       // 0 = unprotected, 1 = LFU-protected
+        uint64_t best_age = UINT64_MAX;
+        for (int s = 0; s < num_vram_slots; ++s) {
+            const int cur_e = slot_to_expert[s];
+            int sup_tier = -1;
+            uint32_t dist = UINT32_MAX;
+            int lfu_tier = 0;
+            if (cur_e >= 0) {
+                if (active_mask && active_mask[cur_e]) continue;
+                dist = next_use_dist[s];
+                if (dist == 0u) continue;
+                const bool is_sup = is_super_expert(super_mask, cur_e);
+                if (strict_in_flight_safe && (is_sup || slot_last_use[s] >= in_flight_since_clock)) {
+                    continue;
+                }
+                sup_tier = is_sup ? 1 : 0;
+                lfu_tier = (slot_freq[s] >= prot_thr) ? 1 : 0;
+            }
+            const uint64_t age = slot_last_use[s];
+            const bool better =
+                (sup_tier < best_sup_tier) ||
+                (sup_tier == best_sup_tier && (
+                    (dist > best_dist) ||
+                    (dist == best_dist && (
+                        (lfu_tier < best_lfu_tier) ||
+                        (lfu_tier == best_lfu_tier && age < best_age)))));
+            if (better) {
+                best_sup_tier = sup_tier;
+                best_dist = dist;
+                best_lfu_tier = lfu_tier;
+                best_age = age;
+                victim = s;
+            }
+        }
+        if (victim < 0 && !strict_in_flight_safe) {
+            victim = 0;
+        }
+        return victim;
+    }
+
     int best_tier = 3;
     uint64_t best_age = UINT64_MAX;
     for (int s = 0; s < num_vram_slots; ++s) {
@@ -583,6 +631,165 @@ int NemoChonkMoePool::select_lfu_lru_victim(
         victim = 0;
     }
     return victim;
+}
+
+int NemoChonkMoePool::select_belady_victim(
+    int num_vram_slots,
+    const int32_t* slot_to_expert,
+    const uint64_t* slot_last_use,
+    const uint32_t* slot_freq,
+    const uint32_t* super_mask,
+    const uint8_t* active_mask,
+    const uint32_t* next_use_dist,
+    uint32_t prot_thr,
+    uint64_t in_flight_since_clock,
+    bool strict_in_flight_safe) noexcept
+{
+    return select_lfu_lru_victim(
+        num_vram_slots, slot_to_expert, slot_last_use, slot_freq,
+        super_mask, active_mask, prot_thr, in_flight_since_clock,
+        strict_in_flight_safe, next_use_dist);
+}
+
+void NemoChonkMoePool::compute_belady_next_use_dist(
+    int num_vram_slots,
+    const int32_t* slot_to_expert,
+    const int32_t* expert_to_slot,
+    const uint8_t* active_mask,
+    const int32_t* lookahead_ids,
+    int num_steps,
+    int ids_per_step,
+    int num_experts,
+    uint32_t* out_next_use_dist) noexcept
+{
+    if (num_vram_slots <= 0 || !slot_to_expert || !out_next_use_dist) return;
+    for (int s = 0; s < num_vram_slots; ++s) {
+        const int cur_e = slot_to_expert[s];
+        if (cur_e >= 0 && active_mask && active_mask[cur_e]) {
+            out_next_use_dist[s] = 0u;
+        } else {
+            out_next_use_dist[s] = UINT32_MAX;
+        }
+    }
+    if (!lookahead_ids || num_steps <= 0 || ids_per_step <= 0 || num_experts <= 0) {
+        return;
+    }
+    if (expert_to_slot != nullptr) {
+        for (int t = 0; t < num_steps; ++t) {
+            const uint32_t dist = static_cast<uint32_t>(t + 1);
+            const int32_t* row = lookahead_ids + size_t(t) * size_t(ids_per_step);
+            for (int k = 0; k < ids_per_step; ++k) {
+                const int e = row[k];
+                if (e >= 0 && e < num_experts) {
+                    const int s = expert_to_slot[e];
+                    if (s >= 0 && s < num_vram_slots && out_next_use_dist[s] > dist) {
+                        out_next_use_dist[s] = dist;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int s = 0; s < num_vram_slots; ++s) {
+            const int cur_e = slot_to_expert[s];
+            if (cur_e < 0 || out_next_use_dist[s] == 0u) continue;
+            for (int t = 0; t < num_steps; ++t) {
+                const int32_t* row = lookahead_ids + size_t(t) * size_t(ids_per_step);
+                bool found = false;
+                for (int k = 0; k < ids_per_step; ++k) {
+                    if (row[k] == cur_e) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    out_next_use_dist[s] = static_cast<uint32_t>(t + 1);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+const int32_t* NemoChonkMoePool::device_expert_to_slot(int layer_idx) const noexcept {
+    if (!d_expert_to_slot_ || layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) {
+        return nullptr;
+    }
+    return d_expert_to_slot_ + size_t(layer_idx) * size_t(cfg_.moe_num_experts);
+}
+
+MoeCacheStats NemoChonkMoePool::stats() const {
+    MoeCacheStats s = stats_;
+    if (d_psr_reranks_ != nullptr) {
+        uint64_t dev_reranks = 0;
+        if (cudaMemcpy(&dev_reranks, d_psr_reranks_, sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            s.total_psr_reranks = dev_reranks;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    return s;
+}
+
+void NemoChonkMoePool::reset_counters() {
+    stats_.hits_vram = 0;
+    stats_.hits_ram = 0;
+    stats_.hits_nvme = 0;
+    stats_.dma_bytes = 0;
+    stats_.s2_redirects = 0;
+    stats_.tail_skips = 0;
+    stats_.total_routed_slots = 0;
+    stats_.total_vram_hits = 0;
+    stats_.total_ram_misses = 0;
+    stats_.total_psr_reranks = 0;
+    stats_.total_tokens = 0;
+    stats_.total_token_layers = 0;
+    next_stats_print_tokens_ = 256;
+    if (d_psr_reranks_ != nullptr) {
+        (void)cudaMemset(d_psr_reranks_, 0, sizeof(uint64_t));
+    }
+}
+
+std::string NemoChonkMoePool::format_stats_summary(const MoeCacheStats& s, const char* tag) {
+    const double slot_hit_pct = (s.total_routed_slots > 0)
+        ? (100.0 * double(s.total_vram_hits) / double(s.total_routed_slots))
+        : 0.0;
+    const double misses_per_layer = (s.total_token_layers > 0)
+        ? (double(s.total_ram_misses) / double(s.total_token_layers))
+        : 0.0;
+    const double misses_per_tok = (s.total_tokens > 0)
+        ? (double(s.total_ram_misses) / double(s.total_tokens))
+        : 0.0;
+    char buf[384];
+    std::snprintf(
+        buf, sizeof(buf),
+        "[NemoChonkMoE][stats:%s] tokens=%llu routed=%llu vram_hits=%llu ram_misses=%llu "
+        "slot_hit_rate=%.2f%% misses/layer=%.2f misses/tok=%.2f psr_reranks=%llu",
+        (tag && tag[0]) ? tag : "periodic",
+        static_cast<unsigned long long>(s.total_tokens),
+        static_cast<unsigned long long>(s.total_routed_slots),
+        static_cast<unsigned long long>(s.total_vram_hits),
+        static_cast<unsigned long long>(s.total_ram_misses),
+        slot_hit_pct,
+        misses_per_layer,
+        misses_per_tok,
+        static_cast<unsigned long long>(s.total_psr_reranks));
+    return std::string(buf);
+}
+
+void NemoChonkMoePool::print_stats_summary(const char* tag) const {
+    const MoeCacheStats s = stats();
+    const std::string line = format_stats_summary(s, tag);
+    std::fprintf(stderr, "%s\n", line.c_str());
+    std::fflush(stderr);
+}
+
+void NemoChonkMoePool::record_tokens_processed(uint64_t n_tokens) {
+    if (n_tokens == 0) return;
+    stats_.total_tokens += n_tokens;
+    if (moe_stats_enabled_ && stats_.total_tokens >= next_stats_print_tokens_) {
+        print_stats_summary("periodic");
+        next_stats_print_tokens_ = ((stats_.total_tokens / 256ULL) + 1ULL) * 256ULL;
+    }
 }
 
 bool NemoChonkMoePool::is_layer_pinned(int layer_idx) const noexcept {
@@ -1141,6 +1348,9 @@ void NemoChonkMoePool::run_cpu_verify_misses(
 }
 
 void NemoChonkMoePool::release() {
+    if (moe_stats_enabled_ && stats_.total_routed_slots > 0) {
+        print_stats_summary("shutdown");
+    }
     stop_prefetch_.store(true, std::memory_order_release);
     stop_cpu_pool();
     if (prefetch_thread_.joinable()) prefetch_thread_.join();
@@ -1189,6 +1399,9 @@ void NemoChonkMoePool::release() {
     tail_skip_thresh_ = 0.0f;
     s2_redirect_thresh_ = 0.0f;
     use_pure_lru_ = false;
+    belady_evict_enabled_ = true;
+    moe_stats_enabled_ = false;
+    next_stats_print_tokens_ = 256;
     lru_scratch_cap_ = 0;
 
     if (h_lru_keys_)         { (void)cudaFreeHost(h_lru_keys_); h_lru_keys_ = nullptr; }
@@ -1199,6 +1412,7 @@ void NemoChonkMoePool::release() {
     if (d_lru_misses_)       { (void)cudaFree(d_lru_misses_); d_lru_misses_ = nullptr; }
     if (d_lru_evicted_)      { (void)cudaFree(d_lru_evicted_); d_lru_evicted_ = nullptr; }
     if (d_super_expert_mask_) { (void)cudaFree(d_super_expert_mask_); d_super_expert_mask_ = nullptr; }
+    if (d_psr_reranks_)      { (void)cudaFree(d_psr_reranks_); d_psr_reranks_ = nullptr; }
 
     for (uint8_t* slab : pinned_host_slabs_) {
         if (slab) (void)cudaFreeHost(slab);
@@ -1346,6 +1560,9 @@ void NemoChonkMoePool::init(
     if (ev && ev[0]) {
         use_pure_lru_ = (std::strcmp(ev, "pure_lru") == 0);
     }
+    belady_evict_enabled_ = parse_bool_env("NEFON_NEMOCHONK_BELADY_EVICT", true);
+    moe_stats_enabled_    = parse_bool_env("NEFON_NEMOCHONK_MOE_STATS", false);
+    next_stats_print_tokens_ = 256;
 
     const int E = cfg.moe_num_experts;
     const int L = cfg.moe_latent_dim;
@@ -1659,6 +1876,8 @@ void NemoChonkMoePool::init(
     HF_CUDA_CHECK(cudaMemset(d_expert_to_slot_, 0xFF, size_t(num_layers) * size_t(E) * sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_super_expert_mask_, size_t(num_layers) * 16 * sizeof(uint32_t)));
     HF_CUDA_CHECK(cudaMemset(d_super_expert_mask_, 0, size_t(num_layers) * 16 * sizeof(uint32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_psr_reranks_, sizeof(uint64_t)));
+    HF_CUDA_CHECK(cudaMemset(d_psr_reranks_, 0, sizeof(uint64_t)));
 
     if (use_pure_lru_) {
         bool lru_ok = true;
@@ -2025,7 +2244,7 @@ void NemoChonkMoePool::init(
     }
 
     std::printf("[NemoChonkMoE] Ready (native MXFP4 3-tier, evict=%s): total=%.2f GiB | Tier0 VRAM=%.2f GiB (%d/%d slots, %.1f%%) | Tier1 RAM=%.2f GiB | CPU=%s(%d, async=%s, verify=%s, cap=%d)\n",
-                use_pure_lru_ ? "pure_lru" : "lfu_lru",
+                use_pure_lru_ ? "pure_lru" : (belady_evict_enabled_ ? "belady_lfu_lru" : "lfu_lru"),
                 double(total_moe_bytes) / (1024.0 * 1024.0 * 1024.0),
                 double(vram_used) / (1024.0 * 1024.0 * 1024.0),
                 total_vram_slots, num_layers * E,
@@ -2071,7 +2290,8 @@ void NemoChonkMoePool::promote_wave_async(
     LayerDesc& ld, const int* miss_ids, const int* miss_cnts, int count,
     const uint8_t* active_mask, int bounce_base, int* out_slots,
     uint64_t* in_flight_since_clock, cudaStream_t compute_stream,
-    SlotUpdate* out_updates, bool strict_no_compute_sync)
+    SlotUpdate* out_updates, bool strict_no_compute_sync,
+    const uint32_t* next_use_dist)
 {
     if (count <= 0) return;
 
@@ -2146,6 +2366,10 @@ void NemoChonkMoePool::promote_wave_async(
     } else {
         const bool strict_safe = (strict_no_compute_sync && in_flight_since_clock != nullptr);
         const uint64_t inflight_clk = in_flight_since_clock ? *in_flight_since_clock : 0;
+        std::vector<uint32_t> local_dist;
+        if (next_use_dist != nullptr && ld.num_vram_slots > 0) {
+            local_dist.assign(next_use_dist, next_use_dist + ld.num_vram_slots);
+        }
         for (int j = 0; j < count; ++j) {
             const int e = miss_ids[j];
             const bool transient = (miss_cnts != nullptr && miss_cnts[j] <= 1);
@@ -2160,7 +2384,8 @@ void NemoChonkMoePool::promote_wave_async(
                 active_mask,
                 prot_thr,
                 inflight_clk,
-                strict_safe);
+                strict_safe,
+                local_dist.empty() ? nullptr : local_dist.data());
             if (victim < 0) {
                 throw std::runtime_error("NemoChonkMoePool: no strictly safe evictable slot for async DMA promotion");
             }
@@ -2181,6 +2406,9 @@ void NemoChonkMoePool::promote_wave_async(
             ld.expert_to_slot[e] = victim;
             ld.slot_last_use[victim] = ++step_clock_;
             ld.slot_freq[victim] = transient ? 1u : (miss_cnts ? std::min<uint32_t>(uint32_t(miss_cnts[j]), 16u) : 4u);
+            if (!local_dist.empty()) {
+                local_dist[victim] = 0u;
+            }
             out_slots[j] = victim;
 
             if (++ld.evict_count % 256 == 0) {
@@ -2534,6 +2762,10 @@ void NemoChonkMoePool::finish_m1_layer(
     const int miss_k = std::clamp(int(h_route_res_->miss_k), 0, 16);
     stats_.s2_redirects += uint64_t(h_route_res_->s2_redirects);
     stats_.tail_skips   += uint64_t(h_route_res_->tail_skips);
+    stats_.total_vram_hits    += uint64_t(hit_k);
+    stats_.total_ram_misses   += uint64_t(miss_k);
+    stats_.total_routed_slots += uint64_t(hit_k + miss_k);
+    stats_.total_token_layers += 1ULL;
 
     std::vector<uint8_t> active_mask(size_t(E), 0);
     for (int i = 0; i < hit_k; ++i) {
@@ -2883,6 +3115,10 @@ void NemoChonkMoePool::finish_layer(
             miss_w[i] *= renorm;
             active_mask[miss_ids[i]] = 1;
         }
+        stats_.total_vram_hits    += uint64_t(hit_k);
+        stats_.total_ram_misses   += uint64_t(miss_k);
+        stats_.total_routed_slots += uint64_t(hit_k + miss_k);
+        stats_.total_token_layers += 1ULL;
 
         if (ld.pure_lru && miss_k == 0 && hit_k > 0) {
             touch_pure_lru_hits(ld, hit_ids, hit_k);
@@ -3011,6 +3247,17 @@ void NemoChonkMoePool::finish_layer(
     const std::vector<float>&   all_tok_w   = used_async_verify ? dispatch_verify_tok_w_   : sync_tok_w;
     const std::vector<int>& hits        = used_async_verify ? dispatch_verify_hits_    : sync_hits;
     const std::vector<int>& misses      = used_async_verify ? dispatch_verify_misses_  : sync_misses;
+
+    {
+        uint64_t vram_hit_slots = 0;
+        for (int e : hits) vram_hit_slots += uint64_t(counts[e]);
+        uint64_t ram_miss_slots = 0;
+        for (int e : misses) ram_miss_slots += uint64_t(counts[e]);
+        stats_.total_vram_hits    += vram_hit_slots;
+        stats_.total_ram_misses   += ram_miss_slots;
+        stats_.total_routed_slots += (vram_hit_slots + ram_miss_slots);
+        stats_.total_token_layers += uint64_t(M);
+    }
 
     // Quantize input activations [M, L] once for W4A8 small-count experts.
     // If AVX-512 CPU verify-miss is active and d_x_f32 wasn't already copied in begin_route_async,
@@ -3200,10 +3447,24 @@ void NemoChonkMoePool::finish_layer(
                 wave_mask[promote_misses[j]] = 1;
                 wave_cnts[j] = counts[promote_misses[j]];
             }
+            std::vector<uint32_t> belady_dist;
+            if (belady_evict_enabled_ && ld.pure_lru == nullptr && ld.num_vram_slots > 0) {
+                belady_dist.resize(size_t(ld.num_vram_slots));
+                compute_belady_next_use_dist(
+                    ld.num_vram_slots,
+                    ld.slot_to_expert.data(),
+                    ld.expert_to_slot.data(),
+                    wave_mask.data(),
+                    h_topk_ids_,
+                    M, K, E,
+                    belady_dist.data());
+            }
             promote_wave_async(
                 ld, promote_misses.data(), wave_cnts, n_prom,
                 wave_mask.data(), 0, prom_slots,
-                &in_flight_since_clock_, compute_stream);
+                &in_flight_since_clock_, compute_stream,
+                nullptr, false,
+                belady_dist.empty() ? nullptr : belady_dist.data());
             HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
         } else if (ld.pure_lru && !hits.empty()) {
             touch_pure_lru_hits(ld, hits.data(), int(hits.size()));
@@ -3328,10 +3589,52 @@ void NemoChonkMoePool::finish_layer(
             wave_mask[promote_misses[i + j]] = 1;
             wave_cnts[j] = counts[promote_misses[i + j]];
         }
+        std::vector<uint32_t> belady_dist;
+        if (belady_evict_enabled_ && ld.pure_lru == nullptr && ld.num_vram_slots > 0) {
+            belady_dist.resize(size_t(ld.num_vram_slots));
+            compute_belady_next_use_dist(
+                ld.num_vram_slots,
+                ld.slot_to_expert.data(),
+                ld.expert_to_slot.data(),
+                wave_mask.data(),
+                nullptr, 0, 0, E,
+                belady_dist.data());
+            // Mark any resident slots needed in remaining future promotion waves (1..rem_waves)
+            uint32_t rem_waves = 0;
+            for (size_t fi = i + wave; fi < promote_misses.size(); fi += max_prom_wave) {
+                ++rem_waves;
+                const size_t fwave = std::min(max_prom_wave, promote_misses.size() - fi);
+                for (size_t fj = 0; fj < fwave; ++fj) {
+                    const int fe = promote_misses[fi + fj];
+                    if (fe >= 0 && fe < E) {
+                        const int fs = ld.expert_to_slot[fe];
+                        if (fs >= 0 && fs < ld.num_vram_slots && belady_dist[fs] > rem_waves) {
+                            belady_dist[fs] = rem_waves;
+                        }
+                    }
+                }
+            }
+            // Mark resident slots referenced by tokens in this batch (avoids evicting hot/in-flight hits before unused UINT32_MAX slots)
+            for (int m = 0; m < M; ++m) {
+                const uint32_t tdist = rem_waves + 1u + uint32_t(m);
+                const int32_t* row = h_topk_ids_ + size_t(m) * size_t(K);
+                for (int k = 0; k < K; ++k) {
+                    const int be = row[k];
+                    if (be >= 0 && be < E) {
+                        const int bs = ld.expert_to_slot[be];
+                        if (bs >= 0 && bs < ld.num_vram_slots && belady_dist[bs] > tdist) {
+                            belady_dist[bs] = tdist;
+                        }
+                    }
+                }
+            }
+        }
         int slots[WAVE_SLOTS];
         promote_wave_async(ld, promote_misses.data() + i, wave_cnts, int(wave),
                            wave_mask.data(), half * WAVE_SLOTS, slots,
-                           &in_flight_since_clock_, compute_stream);
+                           &in_flight_since_clock_, compute_stream,
+                           nullptr, false,
+                           belady_dist.empty() ? nullptr : belady_dist.data());
         promoted_any = true;
         HF_CUDA_CHECK(cudaEventRecord(ev_bounce_done_[half], copy_stream_));
         HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_bounce_done_[half], 0));

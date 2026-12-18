@@ -2,6 +2,7 @@
 #include "nemochonk_engine.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
+#include "nemochonk_q4_trunk.cuh"
 #include "nemochonk_quant.cuh"
 #include "pure_lru.cuh"
 
@@ -2481,6 +2482,206 @@ void test_moe_pool_m4_verify_cpu_miss_parity() {
     fs::remove_all(tmp_dir, ec);
 }
 
+// 17. Q4Sym32 Dense Trunk GPU Parity (M=1 standard + split-K, M=4 add_to_y, M=12 cuBLAS/hipBLAS,
+//     dequant BF16 bit-exact, fused GEMV + Argmax)
+void test_q4_trunk_gpu_parity() {
+    using namespace hf::nemochonk;
+
+    // 17a. Split-K M=1 (rows <= 256, cols >= 1024) + M=4 (add_to_y=false/true) + M=12 cuBLAS/hipBLAS + dequant BF16
+    {
+        const int M_max = 12;
+        const int rows = 128;
+        const int cols = 1024;
+        const size_t n_w = size_t(rows) * size_t(cols);
+        const size_t q4_bytes = q4_trunk_q4_bytes(rows, cols);
+        const size_t sc_bytes = q4_trunk_scale_bytes(rows, cols);
+
+        std::vector<float> h_w(n_w);
+        for (size_t i = 0; i < n_w; ++i) {
+            h_w[i] = std::sin(0.031f * float(i)) * 0.45f + std::cos(0.017f * float(i)) * 0.15f;
+        }
+        std::vector<uint8_t> h_q4(q4_bytes);
+        std::vector<uint16_t> h_sc(sc_bytes / sizeof(uint16_t));
+        quantize_f32_to_q4_trunk_cpu(h_w.data(), h_q4.data(), h_sc.data(), rows, cols);
+
+        std::vector<uint16_t> ref_bf16(n_w);
+        dequantize_q4_trunk_to_bf16_cpu(h_q4.data(), h_sc.data(), ref_bf16.data(), rows, cols);
+
+        std::vector<float> h_x(size_t(M_max) * size_t(cols));
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = std::cos(0.073f * float(i)) * 1.1f - std::sin(0.019f * float(i)) * 0.4f;
+        }
+
+        std::vector<float> ref_y1(static_cast<size_t>(rows)), ref_y4(size_t(4) * size_t(rows));
+        q4_trunk_gemv_cpu_ref(h_q4.data(), h_sc.data(), h_x.data(), ref_y1.data(), rows, cols, 1, false);
+        q4_trunk_gemv_cpu_ref(h_q4.data(), h_sc.data(), h_x.data(), ref_y4.data(), rows, cols, 4, false);
+
+        // BF16-rounded CPU reference for M=12 prefill (matches dequant_bf16 + f32_to_bf16(x) + cublasGemmEx)
+        std::vector<float> ref_y12_bf16(size_t(M_max) * size_t(rows), 0.0f);
+        for (int m = 0; m < M_max; ++m) {
+            for (int r = 0; r < rows; ++r) {
+                double acc = 0.0;
+                for (int c = 0; c < cols; ++c) {
+                    const float xf = q4_bf16_bits_to_f32(q4_f32_to_bf16_bits(h_x[size_t(m) * size_t(cols) + size_t(c)]));
+                    const float wf = q4_bf16_bits_to_f32(ref_bf16[size_t(r) * size_t(cols) + size_t(c)]);
+                    acc += double(xf) * double(wf);
+                }
+                ref_y12_bf16[size_t(m) * size_t(rows) + size_t(r)] = static_cast<float>(acc);
+            }
+        }
+
+        uint8_t* d_q4 = nullptr;
+        uint16_t* d_sc = nullptr;
+        uint16_t* d_deq_bf16 = nullptr;
+        float* d_x = nullptr;
+        float* d_y = nullptr;
+        __nv_bfloat16* d_scratch_bf16 = nullptr;
+        cublasHandle_t cublas = nullptr;
+        chk_cublas(cublasCreate(&cublas), "q4 cublasCreate");
+        chk_cublas(cublasSetStream(cublas, nullptr), "q4 cublasSetStream");
+
+        const size_t scratch_elems = size_t(M_max) * size_t(cols) + size_t(rows) * size_t(cols);
+        chk(cudaMalloc(&d_q4, q4_bytes), "q4 malloc d_q4");
+        chk(cudaMalloc(&d_sc, sc_bytes), "q4 malloc d_sc");
+        chk(cudaMalloc(&d_deq_bf16, n_w * sizeof(uint16_t)), "q4 malloc d_deq_bf16");
+        chk(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "q4 malloc d_x");
+        chk(cudaMalloc(&d_y, size_t(M_max) * size_t(rows) * sizeof(float)), "q4 malloc d_y");
+        chk(cudaMalloc(&d_scratch_bf16, scratch_elems * sizeof(uint16_t)), "q4 malloc scratch_bf16");
+
+        chk(cudaMemcpy(d_q4, h_q4.data(), q4_bytes, cudaMemcpyHostToDevice), "q4 h2d q4");
+        chk(cudaMemcpy(d_sc, h_sc.data(), sc_bytes, cudaMemcpyHostToDevice), "q4 h2d sc");
+        chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "q4 h2d x");
+
+        Q4TrunkWeight qw{d_q4, d_sc, rows, cols};
+
+        // Dequant to BF16 bit-exact check
+        launch_q4_trunk_dequant_bf16(qw, d_deq_bf16, nullptr);
+        std::vector<uint16_t> got_bf16(n_w);
+        chk(cudaMemcpy(got_bf16.data(), d_deq_bf16, n_w * sizeof(uint16_t), cudaMemcpyDeviceToHost), "q4 d2h deq_bf16");
+        check(got_bf16 == ref_bf16, "GPU launch_q4_trunk_dequant_bf16 bit-exact vs CPU reference");
+
+        // M=1 split-K GEMV
+        launch_q4_trunk_linear(qw, d_x, d_y, 1, nullptr, false);
+        std::vector<float> got_y1(static_cast<size_t>(rows));
+        chk(cudaMemcpy(got_y1.data(), d_y, got_y1.size() * sizeof(float), cudaMemcpyDeviceToHost), "q4 d2h y1");
+        check(max_abs_diff(got_y1, ref_y1) < 1e-3f,
+              "GPU launch_q4_trunk_linear M=1 (split-K 128x1024) matches CPU ref (<1e-3)");
+
+        // M=4 small-M GEMM (add_to_y=false)
+        launch_q4_trunk_linear(qw, d_x, d_y, 4, nullptr, false);
+        std::vector<float> got_y4(size_t(4) * size_t(rows));
+        chk(cudaMemcpy(got_y4.data(), d_y, got_y4.size() * sizeof(float), cudaMemcpyDeviceToHost), "q4 d2h y4");
+        check(max_abs_diff(got_y4, ref_y4) < 1e-3f,
+              "GPU launch_q4_trunk_linear M=4 (add_to_y=false) matches CPU ref (<1e-3)");
+
+        // M=4 small-M GEMM (add_to_y=true)
+        std::vector<float> init_y4(size_t(4) * size_t(rows));
+        for (size_t i = 0; i < init_y4.size(); ++i) init_y4[i] = 0.75f - 0.01f * float(i % 29);
+        chk(cudaMemcpy(d_y, init_y4.data(), init_y4.size() * sizeof(float), cudaMemcpyHostToDevice), "q4 h2d init_y4");
+        launch_q4_trunk_linear(qw, d_x, d_y, 4, nullptr, true);
+        chk(cudaMemcpy(got_y4.data(), d_y, got_y4.size() * sizeof(float), cudaMemcpyDeviceToHost), "q4 d2h y4_add");
+        std::vector<float> ref_y4_add(init_y4.size());
+        for (size_t i = 0; i < init_y4.size(); ++i) ref_y4_add[i] = init_y4[i] + ref_y4[i];
+        check(max_abs_diff(got_y4, ref_y4_add) < 1e-3f,
+              "GPU launch_q4_trunk_linear M=4 (add_to_y=true) matches CPU ref (<1e-3)");
+
+        // M=12 prefill via unified launch_linear (dequant_bf16 + cuBLAS/hipBLAS GEMM)
+        MatrixWeight mw{d_q4, reinterpret_cast<const uint8_t*>(d_sc), rows, cols, false, true};
+        launch_linear(mw, d_x, d_y, M_max, false, d_scratch_bf16, cublas, nullptr);
+        std::vector<float> got_y12(size_t(M_max) * size_t(rows));
+        chk(cudaMemcpy(got_y12.data(), d_y, got_y12.size() * sizeof(float), cudaMemcpyDeviceToHost), "q4 d2h y12");
+        check(max_abs_diff(got_y12, ref_y12_bf16) < 2e-2f,
+              "GPU launch_linear(Q4) M=12 (dequant BF16 + cuBLAS/hipBLAS) matches CPU BF16 ref");
+
+        chk_cublas(cublasDestroy(cublas), "q4 cublasDestroy");
+        chk(cudaFree(d_q4), "free");
+        chk(cudaFree(d_sc), "free");
+        chk(cudaFree(d_deq_bf16), "free");
+        chk(cudaFree(d_x), "free");
+        chk(cudaFree(d_y), "free");
+        chk(cudaFree(d_scratch_bf16), "free");
+    }
+
+    // 17b. Standard M=1 (rows > 256) + Fused GEMV Argmax (V=4096, cols=256)
+    {
+        const int rows = 4096;
+        const int cols = 256;
+        const size_t n_w = size_t(rows) * size_t(cols);
+        const size_t q4_bytes = q4_trunk_q4_bytes(rows, cols);
+        const size_t sc_bytes = q4_trunk_scale_bytes(rows, cols);
+        const int scratch_n = q4_trunk_argmax_scratch_elems(rows);
+
+        std::vector<float> h_w(n_w);
+        for (size_t i = 0; i < n_w; ++i) {
+            h_w[i] = std::sin(0.013f * float(i)) * 0.25f;
+        }
+        std::vector<float> h_x(static_cast<size_t>(cols));
+        for (int c = 0; c < cols; ++c) {
+            h_x[size_t(c)] = std::cos(0.11f * float(c)) * 0.8f + 0.1f;
+        }
+        // Inject a clear unique winner at row 2731 so argmax is unambiguous
+        const int win_row = 2731;
+        for (int c = 0; c < cols; ++c) {
+            h_w[size_t(win_row) * size_t(cols) + size_t(c)] = (h_x[size_t(c)] >= 0.0f) ? 0.9f : -0.9f;
+        }
+
+        std::vector<uint8_t> h_q4(q4_bytes);
+        std::vector<uint16_t> h_sc(sc_bytes / sizeof(uint16_t));
+        quantize_f32_to_q4_trunk_cpu(h_w.data(), h_q4.data(), h_sc.data(), rows, cols);
+
+        std::vector<float> ref_y(static_cast<size_t>(rows));
+        q4_trunk_gemv_cpu_ref(h_q4.data(), h_sc.data(), h_x.data(), ref_y.data(), rows, cols, 1, false);
+        const auto best_it = std::max_element(ref_y.begin(), ref_y.end());
+        const int32_t ref_idx = static_cast<int32_t>(best_it - ref_y.begin());
+        const float ref_val = *best_it;
+
+        uint8_t* d_q4 = nullptr;
+        uint16_t* d_sc = nullptr;
+        float *d_x = nullptr, *d_y = nullptr, *d_out_val = nullptr, *d_sc_vals = nullptr;
+        int32_t *d_out_idx = nullptr, *d_sc_idx = nullptr;
+
+        chk(cudaMalloc(&d_q4, q4_bytes), "q4 argmax malloc q4");
+        chk(cudaMalloc(&d_sc, sc_bytes), "q4 argmax malloc sc");
+        chk(cudaMalloc(&d_x, size_t(cols) * sizeof(float)), "q4 argmax malloc x");
+        chk(cudaMalloc(&d_y, size_t(rows) * sizeof(float)), "q4 argmax malloc y");
+        chk(cudaMalloc(&d_out_idx, sizeof(int32_t)), "q4 argmax malloc out_idx");
+        chk(cudaMalloc(&d_out_val, sizeof(float)), "q4 argmax malloc out_val");
+        chk(cudaMalloc(&d_sc_vals, size_t(scratch_n) * sizeof(float)), "q4 argmax malloc sc_vals");
+        chk(cudaMalloc(&d_sc_idx, size_t(scratch_n) * sizeof(int32_t)), "q4 argmax malloc sc_idx");
+
+        chk(cudaMemcpy(d_q4, h_q4.data(), q4_bytes, cudaMemcpyHostToDevice), "q4 argmax h2d q4");
+        chk(cudaMemcpy(d_sc, h_sc.data(), sc_bytes, cudaMemcpyHostToDevice), "q4 argmax h2d sc");
+        chk(cudaMemcpy(d_x, h_x.data(), size_t(cols) * sizeof(float), cudaMemcpyHostToDevice), "q4 argmax h2d x");
+
+        Q4TrunkWeight qw{d_q4, d_sc, rows, cols};
+
+        // Standard M=1 GEMV (4 warps/CTA path)
+        launch_q4_trunk_linear(qw, d_x, d_y, 1, nullptr, false);
+        std::vector<float> got_y(static_cast<size_t>(rows));
+        chk(cudaMemcpy(got_y.data(), d_y, size_t(rows) * sizeof(float), cudaMemcpyDeviceToHost), "q4 argmax d2h y");
+        check(max_abs_diff(got_y, ref_y) < 1e-3f,
+              "GPU launch_q4_trunk_linear M=1 (standard 4096x256) matches CPU ref (<1e-3)");
+
+        // Fused GEMV + Argmax
+        int32_t got_idx = -1;
+        float got_val = 0.0f;
+        launch_q4_trunk_gemv_argmax_f32(qw, d_x, d_out_idx, d_out_val, d_sc_vals, d_sc_idx, nullptr);
+        chk(cudaMemcpy(&got_idx, d_out_idx, sizeof(int32_t), cudaMemcpyDeviceToHost), "q4 argmax d2h idx");
+        chk(cudaMemcpy(&got_val, d_out_val, sizeof(float), cudaMemcpyDeviceToHost), "q4 argmax d2h val");
+        check(got_idx == ref_idx && std::fabs(got_val - ref_val) < 1e-3f,
+              "GPU launch_q4_trunk_gemv_argmax_f32 (4096x256) matches CPU argmax & logit");
+
+        chk(cudaFree(d_q4), "free");
+        chk(cudaFree(d_sc), "free");
+        chk(cudaFree(d_x), "free");
+        chk(cudaFree(d_y), "free");
+        chk(cudaFree(d_out_idx), "free");
+        chk(cudaFree(d_out_val), "free");
+        chk(cudaFree(d_sc_vals), "free");
+        chk(cudaFree(d_sc_idx), "free");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2500,6 +2701,7 @@ int main() {
     test_mxfp4_lds_lut_and_expdec_verify();
     test_engine_fp8_gdp_lmhead_k4v2_parity();
     test_moe_pool_m4_verify_cpu_miss_parity();
+    test_q4_trunk_gpu_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -23,12 +24,18 @@ namespace hf {
 namespace nemochonk {
 
 struct MoeCacheStats {
-    uint64_t hits_vram     = 0;
-    uint64_t hits_ram      = 0;
-    uint64_t hits_nvme     = 0;
-    uint64_t dma_bytes     = 0;
-    uint64_t s2_redirects  = 0;
-    uint64_t tail_skips    = 0;
+    uint64_t hits_vram          = 0;
+    uint64_t hits_ram           = 0;
+    uint64_t hits_nvme          = 0;
+    uint64_t dma_bytes          = 0;
+    uint64_t s2_redirects       = 0;
+    uint64_t tail_skips         = 0;
+    uint64_t total_routed_slots = 0;
+    uint64_t total_vram_hits    = 0;
+    uint64_t total_ram_misses   = 0;
+    uint64_t total_psr_reranks  = 0;
+    uint64_t total_tokens       = 0;
+    uint64_t total_token_layers = 0;
     size_t vram_bytes      = 0;
     size_t ram_bytes       = 0;
     size_t nvme_bytes      = 0;
@@ -141,7 +148,17 @@ public:
     float s2_redirect_thresh() const { return s2_redirect_thresh_; }
     void set_super_expert_mask(int layer_idx, const uint32_t* host_mask_16_u32);
     bool pure_lru_enabled() const { return use_pure_lru_; }
+    bool belady_evict_enabled() const { return belady_evict_enabled_; }
     bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }
+    bool moe_stats_enabled() const { return moe_stats_enabled_; }
+
+    // Device-side Tier-0 VRAM residency table [num_experts] (>= 0 resident, < 0 cold) for PSR reranking.
+    const int32_t* device_expert_to_slot(int layer_idx) const noexcept;
+    uint64_t* device_psr_reranks_counter() noexcept { return d_psr_reranks_; }
+
+    // Per-token cache telemetry (prints 1-line summary every 256 tokens when NEFON_NEMOCHONK_MOE_STATS=1).
+    void record_tokens_processed(uint64_t n_tokens);
+    static std::string format_stats_summary(const MoeCacheStats& s, const char* tag = "periodic");
 
     // Pure-CPU eviction helpers (also used by CPU unit tests; zero GPU calls):
     static bool is_super_expert(const uint32_t* super_mask, int expert_id) noexcept;
@@ -161,18 +178,33 @@ public:
         const uint8_t* active_mask,
         uint32_t prot_thr,
         uint64_t in_flight_since_clock,
-        bool strict_in_flight_safe) noexcept;
+        bool strict_in_flight_safe,
+        const uint32_t* next_use_dist = nullptr) noexcept;
+    static int select_belady_victim(
+        int num_vram_slots,
+        const int32_t* slot_to_expert,
+        const uint64_t* slot_last_use,
+        const uint32_t* slot_freq,
+        const uint32_t* super_mask,
+        const uint8_t* active_mask,
+        const uint32_t* next_use_dist,
+        uint32_t prot_thr = 4u,
+        uint64_t in_flight_since_clock = 0,
+        bool strict_in_flight_safe = false) noexcept;
+    static void compute_belady_next_use_dist(
+        int num_vram_slots,
+        const int32_t* slot_to_expert,
+        const int32_t* expert_to_slot,
+        const uint8_t* active_mask,
+        const int32_t* lookahead_ids,
+        int num_steps,
+        int ids_per_step,
+        int num_experts,
+        uint32_t* out_next_use_dist) noexcept;
 
     int num_layers() const { return static_cast<int>(layers_.size()); }
-    MoeCacheStats stats() const { return stats_; }
-    void reset_counters() {
-        stats_.hits_vram = 0;
-        stats_.hits_ram = 0;
-        stats_.hits_nvme = 0;
-        stats_.dma_bytes = 0;
-        stats_.s2_redirects = 0;
-        stats_.tail_skips = 0;
-    }
+    MoeCacheStats stats() const;
+    void reset_counters();
 
 private:
     struct LayerDesc {
@@ -243,7 +275,10 @@ private:
         uint64_t* in_flight_since_clock = nullptr,
         cudaStream_t compute_stream = nullptr,
         SlotUpdate* out_updates = nullptr,
-        bool strict_no_compute_sync = false);
+        bool strict_no_compute_sync = false,
+        const uint32_t* next_use_dist = nullptr);
+
+    void print_stats_summary(const char* tag) const;
 
     bool stage_wave_async(
         LayerDesc& ld, const int* miss_ids, int count,
@@ -266,12 +301,16 @@ private:
     float tail_skip_thresh_ = 0.0f;
     float s2_redirect_thresh_ = 0.0f;
     bool use_pure_lru_ = false;
+    bool belady_evict_enabled_ = true;
+    bool moe_stats_enabled_ = false;
+    uint64_t next_stats_print_tokens_ = 256;
     int max_m_route_ = 4096;
     int max_batch_pairs_ = 2048;
 
     // GPU-side slot lookup table [num_layers, E] and optional super-expert mask [num_layers, 16]
     int32_t* d_expert_to_slot_ = nullptr;
     uint32_t* d_super_expert_mask_ = nullptr;
+    uint64_t* d_psr_reranks_ = nullptr;
     int* h_lru_keys_ = nullptr;
     int* h_lru_slots_ = nullptr;
     int* d_lru_keys_ = nullptr;
