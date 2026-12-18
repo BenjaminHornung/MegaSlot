@@ -932,10 +932,17 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         opt.mtp_draft_k, cfg_.mtp_depth, std::getenv("NEFON_NEMOCHONK_DRAFT_K"));
     psr_cap_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_CAP", 0));
     psr_protect_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_PROTECT", 2));
-    if (psr_cap_ > 0) {
+    psr_strict_zero_ = resolve_bool_env("NEFON_NEMOCHONK_PSR_STRICT_ZERO", false);
+    if (const char* psr_s = std::getenv("NEFON_NEMOCHONK_PSR_CAP")) {
+        if (std::strcmp(psr_s, "strict0") == 0 || std::strcmp(psr_s, "zero") == 0) {
+            psr_cap_ = 0;
+            psr_strict_zero_ = true;
+        }
+    }
+    if (psr_cap_ > 0 || psr_strict_zero_) {
         std::fprintf(stderr,
-            "[nemochonk] PSR Cache-Prior Reranking enabled: cap=%d protect=%d\n",
-            psr_cap_, psr_protect_);
+            "[nemochonk] PSR Cache-Prior Reranking enabled: cap=%d protect=%d%s\n",
+            psr_cap_, psr_protect_, psr_strict_zero_ ? " (strict0)" : "");
         std::fflush(stderr);
     }
 
@@ -1806,14 +1813,14 @@ void NemoChonkEngine::run_block_multi(
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, M, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
-        if (psr_cap_ > 0 && (M == 1 || (save_spec_hist && M <= 8))) {
+        if ((psr_cap_ > 0 || psr_strict_zero_) && (M == 1 || (save_spec_hist && M <= 8))) {
             launch_nemochonk_psr_rerank(
                 d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits,
                 moe_pool_.device_expert_to_slot(spec.moe_ordinal),
                 cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
                 M, cfg_.moe_num_experts, cfg_.moe_top_k,
                 psr_cap_, psr_protect_,
-                moe_pool_.device_psr_reranks_counter(), stream_);
+                moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
         }
         moe_pool_.begin_route_async(spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M, stream_, d_moe_in_, save_spec_hist);
         ++shortcut_overlaps_;
@@ -1937,14 +1944,14 @@ void NemoChonkEngine::forward_chunk(
         launch_nemochonk_router_topk(
             d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
-        if (psr_cap_ > 0) {
+        if (psr_cap_ > 0 || psr_strict_zero_) {
             launch_nemochonk_psr_rerank(
                 d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits,
                 moe_pool_.device_expert_to_slot(tbw.spec.moe_ordinal),
                 cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
                 1, cfg_.moe_num_experts, cfg_.moe_top_k,
                 psr_cap_, psr_protect_,
-                moe_pool_.device_psr_reranks_counter(), stream_);
+                moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
         }
         moe_pool_.resolve_m1_slots_gpu(tbw.spec.moe_ordinal, d_topk_ids_, d_topk_weights_, stream_);
     };

@@ -539,15 +539,17 @@ struct ToolChoiceForce {
     }
 };
 
-// Prompt-lookup N-gram drafter over integer token history (4-gram then 3-gram).
+// Prompt-lookup N-gram drafter over integer token history (4-gram down to min_ng).
 static int draft_ngram_tokens(
     const std::vector<int64_t>& history,
     int max_draft,
-    int32_t* out_draft)
+    int32_t* out_draft,
+    int min_ng = 3)
 {
     const int n_hist = static_cast<int>(history.size());
-    if (n_hist < 4 || max_draft <= 0) return 0;
-    for (int ng = 4; ng >= 3; --ng) {
+    const int lo_ng = std::clamp(min_ng, 2, 4);
+    if (n_hist < lo_ng + 1 || max_draft <= 0) return 0;
+    for (int ng = 4; ng >= lo_ng; --ng) {
         if (n_hist < ng + 1) continue;
         const int start_i = std::max(0, n_hist - 4096);
         for (int i = n_hist - ng - 1; i >= start_i; --i) {
@@ -1181,6 +1183,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
     const bool can_mtp = engine_.has_mtp();
     const bool can_ngram = cfg_.ngram_draft;
+    const bool ngram_before_mtp = can_ngram && can_mtp && []() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_NGRAM_FIRST");
+        if (!s || !s[0]) return true;
+        return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
+    }();
     const bool can_gaad = gaad.enabled();
 
     const auto td0 = std::chrono::steady_clock::now();
@@ -1218,11 +1225,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             int dk = 0;
             bool used_gaad = false;
 
-            if (can_mtp) {
+            if (ngram_before_mtp && max_dk >= 2) {
+                // High-confidence 4-gram prompt/history match skips 3 recursive MTP MoE passes at zero cost!
+                dk = draft_ngram_tokens(history, std::min(max_dk, 6), draft_buf, /*min_ng=*/4);
+            }
+            if (dk == 0 && can_mtp) {
                 dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, mtp_draft_k_), draft_buf);
             }
             if (dk == 0 && can_ngram && max_dk >= 2) {
-                dk = draft_ngram_tokens(history, max_dk, draft_buf);
+                dk = draft_ngram_tokens(history, max_dk, draft_buf, /*min_ng=*/3);
             }
             if (dk == 0 && can_gaad && !think_budget.in_think) {
                 auto gd = gaad.draft(content_tail, max_dk, pos);

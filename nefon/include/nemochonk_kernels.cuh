@@ -311,7 +311,8 @@ void launch_nemochonk_psr_rerank(
     int M, int num_experts, int top_k,
     int psr_cap, int psr_protect,
     uint64_t* d_rerank_count,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool allow_zero_cap = false);
 
 // Pure-CPU reference implementation of PSR cache-prior reranking (returns total experts replaced).
 uint64_t nemochonk_psr_rerank_cpu(
@@ -323,7 +324,8 @@ uint64_t nemochonk_psr_rerank_cpu(
     int32_t* topk_ids,
     float* topk_weights,
     int M, int num_experts, int top_k,
-    int psr_cap, int psr_protect);
+    int psr_cap, int psr_protect,
+    bool allow_zero_cap = false);
 
 // ============================================================================
 // 6. Deterministic CPU FP32 Reference Implementations

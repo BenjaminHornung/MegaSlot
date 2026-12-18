@@ -2707,6 +2707,26 @@ void test_weg1_part_a_cpu() {
             check(r == 1 && ids[6] == 6 && ids[7] == 7 && ids[8] == 8 && ids[9] == 20,
                   "PSR rerank: scarce VRAM resident pool replaces lowest-scoring excess cold expert first");
         }
+
+        // Case 4: Strict zero cold cap in unprotected ranks (psr_cap=0, allow_zero_cap=true, psr_protect=2)
+        // Token 0 has 6 cold experts in ranks 2..9 (2,4,6,7,8,9) and 6 resident candidates outside top-10 (12,15,18,22,25,28)
+        // -> ALL 6 unprotected cold experts must be replaced; ranks 0..1 stay protected!
+        {
+            std::vector<int32_t> ids(base_ids.begin(), base_ids.begin() + K);
+            std::vector<float> w(base_w.begin(), base_w.begin() + K);
+            const uint64_t r = nemochonk_psr_rerank_cpu(
+                logits.data(), biases.data(), false, expert_to_slot.data(), routed_scale,
+                ids.data(), w.data(), 1, E, K, /*psr_cap=*/0, /*psr_protect=*/2, /*allow_zero_cap=*/true);
+            int unprot_cold = 0;
+            for (int k = 2; k < K; ++k) {
+                if (expert_to_slot[ids[k]] < 0) ++unprot_cold;
+            }
+            float wsum = 0.0f;
+            for (int k = 0; k < K; ++k) wsum += w[k];
+            check(r == 6 && ids[0] == 0 && ids[1] == 1 && unprot_cold == 0 &&
+                      std::fabs(wsum - routed_scale) < 1e-4f,
+                  "PSR rerank: strict0 (allow_zero_cap=true) replaces all unprotected cold experts while protecting top-2");
+        }
     }
 
     // 10c. Belady / Farthest-Future Eviction (arXiv:2611.15842) strictly beats LRU on lookahead trace

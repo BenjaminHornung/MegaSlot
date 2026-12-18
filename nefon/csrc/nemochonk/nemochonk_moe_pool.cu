@@ -3384,10 +3384,10 @@ void NemoChonkMoePool::finish_layer(
         }
     }
 
-    // 1. Execute ALL VRAM hits immediately
+    // 1. Prepare VRAM hit pointers & masks (and overlap VERIFY_M hot DMA promotion BEFORE GPU hits!)
     std::vector<uint8_t> hits_mask(size_t(E), 0);
+    std::vector<ExpPtrs> hit_ptrs(hits.size());
     if (!hits.empty()) {
-        std::vector<ExpPtrs> hit_ptrs(hits.size());
         for (size_t i = 0; i < hits.size(); ++i) {
             const int e = hits[i];
             hits_mask[e] = 1;
@@ -3398,11 +3398,10 @@ void NemoChonkMoePool::finish_layer(
             const uint8_t* b = ld.vram_base + size_t(s) * ld.packed_bytes;
             hit_ptrs[i] = {b + ld.off_w1_q, b + ld.off_w1_s, b + ld.off_w2_q, b + ld.off_w2_s};
         }
-        run_expert_batch(hits.data(), hit_ptrs.data(), int(hits.size()));
     }
 
     // 2. M=2..8 Speculative Verify AVX-512 CPU-Miss & Anti-Thrash Path
-    //    Overlaps: GPU Tier-0 hits || <=4 async hot/empty-slot DMA promotions || 16-core AVX-512 CPU misses!
+    //    Overlaps: <=4 async hot/empty-slot DMA promotions (copy_stream_) || GPU Tier-0 hits (compute_stream) || AVX-512 CPU misses!
     if (cpu_verify_active) {
         constexpr int MAX_VERIFY_PROMOTE = 4;
         std::vector<int> sync_cpu_misses, sync_promote_misses;
@@ -3459,6 +3458,8 @@ void NemoChonkMoePool::finish_layer(
                     M, K, E,
                     belady_dist.data());
             }
+            // Kick off PCIe DMA promotion BEFORE run_expert_batch(hits) so copy_stream_
+            // overlaps directly with GPU execution of all Tier-0 VRAM hit experts!
             promote_wave_async(
                 ld, promote_misses.data(), wave_cnts, n_prom,
                 wave_mask.data(), 0, prom_slots,
@@ -3468,6 +3469,11 @@ void NemoChonkMoePool::finish_layer(
             HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
         } else if (ld.pure_lru && !hits.empty()) {
             touch_pure_lru_hits(ld, hits.data(), int(hits.size()));
+        }
+
+        // Execute all Tier-0 VRAM hits on compute_stream concurrently with copy_stream_ DMA
+        if (!hits.empty()) {
+            run_expert_batch(hits.data(), hit_ptrs.data(), int(hits.size()));
         }
 
         if (!cpu_misses.empty()) {
@@ -3502,6 +3508,10 @@ void NemoChonkMoePool::finish_layer(
                 cudaMemcpyHostToDevice, compute_stream));
         }
         return;
+    }
+
+    if (!hits.empty()) {
+        run_expert_batch(hits.data(), hit_ptrs.data(), int(hits.size()));
     }
 
     // 2. Partition misses into Tier-0 promotion (empty slots + hot misses) vs ping-pong staged waves

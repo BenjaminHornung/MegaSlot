@@ -3365,9 +3365,11 @@ void launch_nemochonk_psr_rerank(
     int M, int num_experts, int top_k,
     int psr_cap, int psr_protect,
     uint64_t* d_rerank_count,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool allow_zero_cap)
 {
-    if (M <= 0 || num_experts <= 0 || top_k <= 0 || psr_cap <= 0 ||
+    const bool active = (psr_cap > 0) || (allow_zero_cap && psr_cap == 0);
+    if (M <= 0 || num_experts <= 0 || top_k <= 0 || !active ||
         router_logits == nullptr || expert_to_slot == nullptr ||
         topk_ids == nullptr || topk_weights == nullptr) {
         return;
@@ -3387,9 +3389,11 @@ uint64_t nemochonk_psr_rerank_cpu(
     int32_t* topk_ids,
     float* topk_weights,
     int M, int num_experts, int top_k,
-    int psr_cap, int psr_protect)
+    int psr_cap, int psr_protect,
+    bool allow_zero_cap)
 {
-    if (M <= 0 || num_experts <= 0 || top_k <= 0 || psr_cap <= 0 ||
+    const bool active = (psr_cap > 0) || (allow_zero_cap && psr_cap == 0);
+    if (M <= 0 || num_experts <= 0 || top_k <= 0 || !active ||
         router_logits == nullptr || expert_to_slot == nullptr ||
         topk_ids == nullptr || topk_weights == nullptr) {
         return 0;
