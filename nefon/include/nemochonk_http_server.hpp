@@ -1,6 +1,7 @@
 #pragma once
 
 #include "http_server.hpp"
+#include "json.hpp"
 #include "nemochonk_chat.hpp"
 #include "nemochonk_engine.hpp"
 #include "prefix_telemetry.hpp"
@@ -85,6 +86,12 @@ struct NemoChonkMetricsSnapshot {
 
 /// Format NemoChonk Prometheus text exposition (`/metrics`).
 std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& snap);
+
+/// Serialize JSON safely, replacing truncated or invalid UTF-8 sequences with U+FFFD
+/// instead of throwing nlohmann::json::type_error.
+inline std::string safe_json_dump(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
 
 // Standalone OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/1.1 + SSE server
 // backed by NemoChonkEngine (Mistral-5 hybrid GDP + DSA + Shortcut-MoE + MTP).

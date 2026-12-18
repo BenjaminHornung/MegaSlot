@@ -1375,7 +1375,7 @@ void NemoChonkHttpServer::run() {
             {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
             {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
         };
-        res.set_content(j.dump(), "application/json");
+        res.set_content(safe_json_dump(j), "application/json");
     });
 
     svr.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
@@ -1418,9 +1418,9 @@ void NemoChonkHttpServer::run() {
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
-        res.set_content(make_models_response(cfg_.model_id, effective_max_ctx(),
-                                             0,
-                                             static_cast<int64_t>(std::time(nullptr))).dump(),
+        res.set_content(safe_json_dump(make_models_response(cfg_.model_id, effective_max_ctx(),
+                                                            0,
+                                                            static_cast<int64_t>(std::time(nullptr)))),
                         "application/json");
     });
 
@@ -1508,7 +1508,7 @@ void NemoChonkHttpServer::run() {
             {"active", telemetry_.active_json()},
             {"recent", telemetry_.recent_json()}
         };
-        res.set_content(j.dump(), "application/json");
+        res.set_content(safe_json_dump(j), "application/json");
     });
 
     // =========================================================================
@@ -1522,7 +1522,7 @@ void NemoChonkHttpServer::run() {
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"error", {{"message", std::string("Invalid JSON: ") + e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", std::string("Invalid JSON: ") + e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
             return;
         }
 
@@ -1538,7 +1538,7 @@ void NemoChonkHttpServer::run() {
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
             return;
         }
         const nlohmann::json eff_tools = (tc_spec.mode == ToolChoiceMode::None) ? nlohmann::json::array() : tools;
@@ -1581,14 +1581,14 @@ void NemoChonkHttpServer::run() {
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
             return;
         }
 
         if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"error", {{"message", "Prompt exceeds max_context"}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", "Prompt exceeds max_context"}, {"type", "invalid_request_error"}}}}), "application/json");
             return;
         }
 
@@ -1650,7 +1650,7 @@ void NemoChonkHttpServer::run() {
                              static_cast<unsigned long long>(rid), e.what());
                 std::fflush(stderr);
                 res.status = 500;
-                res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump(),
+                res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}),
                                 "application/json");
                 return;
             }
@@ -1715,7 +1715,7 @@ void NemoChonkHttpServer::run() {
                 }}
             };
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
-            res.set_content(resp.dump(), "application/json");
+            res.set_content(safe_json_dump(resp), "application/json");
             return;
         }
 
@@ -1737,7 +1737,7 @@ void NemoChonkHttpServer::run() {
                         }}}
                     };
                     if (usage) j["usage"] = *usage;
-                    std::string line = "data: " + j.dump() + "\n\n";
+                    std::string line = "data: " + safe_json_dump(j) + "\n\n";
                     return sink.write(line.data(), line.size());
                 };
 
@@ -1831,7 +1831,7 @@ void NemoChonkHttpServer::run() {
                         {"choices", nlohmann::json::array()},
                         {"usage", usage}
                     };
-                    std::string uline = "data: " + uj.dump() + "\n\n";
+                    std::string uline = "data: " + safe_json_dump(uj) + "\n\n";
                     (void)sink.write(uline.data(), uline.size());
                 }
                 const std::string done = "data: [DONE]\n\n";
@@ -1853,11 +1853,11 @@ void NemoChonkHttpServer::run() {
             const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
             ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
             auto pids = chat_.render_tokens(o_msgs, eff_tools, copts);
-            res.set_content(nlohmann::json{{"input_tokens", pids.size()}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"input_tokens", pids.size()}}), "application/json");
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
         }
     });
 
@@ -1869,7 +1869,7 @@ void NemoChonkHttpServer::run() {
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
             return;
         }
 
@@ -1883,7 +1883,7 @@ void NemoChonkHttpServer::run() {
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
             return;
         }
         const nlohmann::json eff_tools = (tc_spec.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
@@ -1908,14 +1908,14 @@ void NemoChonkHttpServer::run() {
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
             return;
         }
 
         if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
             err_count_.fetch_add(1);
             res.status = 400;
-            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Prompt exceeds max_context"}}}}.dump(), "application/json");
+            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Prompt exceeds max_context"}}}}), "application/json");
             return;
         }
 
@@ -2010,7 +2010,7 @@ void NemoChonkHttpServer::run() {
                 }}
             };
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
-            res.set_content(resp.dump(), "application/json");
+            res.set_content(safe_json_dump(resp), "application/json");
             return;
         }
 
@@ -2019,7 +2019,7 @@ void NemoChonkHttpServer::run() {
             "text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) mutable -> bool {
                 auto send_ev = [&](const char* ev, const nlohmann::json& data) -> bool {
-                    std::string s = std::string("event: ") + ev + "\ndata: " + data.dump() + "\n\n";
+                    std::string s = std::string("event: ") + ev + "\ndata: " + safe_json_dump(data) + "\n\n";
                     return sink.write(s.data(), s.size());
                 };
 

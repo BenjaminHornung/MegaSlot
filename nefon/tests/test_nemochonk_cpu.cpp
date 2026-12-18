@@ -2424,6 +2424,53 @@ void test_swift_lora_cpu() {
     }
 }
 
+// ============================================================================
+// 8. HTTP Server safe_json_dump UTF-8 Replacement Tests (CPU-only)
+// ============================================================================
+void test_safe_json_dump_cpu() {
+    using namespace hf::nemochonk;
+
+    // Truncated 2-byte UTF-8 umlaut ("Gr\xC3" from "Grüße") and truncated 4-byte emoji ("\xF0\x9F\x98")
+    const nlohmann::json bad = {
+        {"content", std::string("Gr\xC3")},
+        {"reasoning_content", std::string("\xF0\x9F\x98")},
+        {"valid_utf8", std::string("Gr\xC3\xBC\xC3\x9F" "e \xF0\x9F\x9A\x80")}
+    };
+
+    bool bare_threw = false;
+    try {
+        (void)bad.dump();
+    } catch (const nlohmann::json::type_error&) {
+        bare_threw = true;
+    }
+    check(bare_threw, "bare nlohmann::json::dump() throws type_error on truncated UTF-8");
+
+    bool safe_threw = false;
+    std::string dumped;
+    try {
+        dumped = safe_json_dump(bad);
+    } catch (...) {
+        safe_threw = true;
+    }
+    check(!safe_threw && !dumped.empty(),
+          "safe_json_dump() serializes truncated UTF-8 without throwing");
+
+    nlohmann::json reparsed;
+    bool parse_ok = false;
+    try {
+        reparsed = nlohmann::json::parse(dumped);
+        parse_ok = true;
+    } catch (...) {
+        parse_ok = false;
+    }
+    const std::string fffd = "\xEF\xBF\xBD";
+    check(parse_ok &&
+              reparsed.value("content", "") == ("Gr" + fffd) &&
+              reparsed.value("reasoning_content", "").find(fffd) != std::string::npos &&
+              reparsed.value("valid_utf8", "") == std::string("Gr\xC3\xBC\xC3\x9F" "e \xF0\x9F\x9A\x80"),
+          "safe_json_dump() produces valid JSON with U+FFFD replacement while preserving valid UTF-8");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2436,6 +2483,7 @@ int main(int argc, char** argv) {
     test_tekken_and_chat(model_dir);
     test_nemochonk_prometheus_metrics();
     test_swift_lora_cpu();
+    test_safe_json_dump_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
