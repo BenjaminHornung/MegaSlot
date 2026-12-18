@@ -651,6 +651,9 @@ void Dsv41Engine::reset() {
         for (int r = 0; r < 4; ++r) tp_kv_[r].reset(streams);
     }
     token_history_.clear();
+    active_mid_ckpts_.clear();
+    live_last_logits_.clear();
+    live_last_logits_pos_ = -1;
     std::fill(last_topk_cnt_per_gpu_.begin(), last_topk_cnt_per_gpu_.end(), 0);
     last_have_cand_ = false;
 }
@@ -1786,16 +1789,36 @@ Dsv41GenResult Dsv41Engine::generate(
     const std::vector<int32_t>& prompt_tokens, const Dsv41GenParams& params
 ) {
     Dsv41GenResult res;
-    reset();
-    if (prompt_tokens.empty()) return res;
+    if (prompt_tokens.empty()) { reset(); return res; }
 
     const auto& cfg = weights_.config();
     const int vocab = cfg.vocab_size;
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    const bool use_pcache = weights_.is_tp() &&
+        !(std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') &&
+        prompt_tokens.size() >= 64;
 
     const auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
-    res.used_photon = prefill_prompt(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()), logits, opts_.enable_photon);
+    int p_hit = 0;
+    if (use_pcache) {
+        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()), &logits);
+    }
+    res.cached_prompt_tokens = p_hit;
+    if (p_hit == 0) {
+        reset();
+        res.used_photon = prefill_prompt(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()), logits, opts_.enable_photon);
+    } else if (p_hit < static_cast<int>(prompt_tokens.size())) {
+        res.used_photon = prefill_prompt(prompt_tokens.data() + p_hit,
+                                         static_cast<int>(prompt_tokens.size()) - p_hit, logits, opts_.enable_photon);
+    }
+    if (weights_.is_tp() && !logits.empty()) {
+        live_last_logits_ = logits;
+        live_last_logits_pos_ = static_cast<int>(prompt_tokens.size());
+    }
+    if (use_pcache && prompt_tokens.size() >= 256 && p_hit < static_cast<int>(prompt_tokens.size())) {
+        save_prefix_snapshot_tp4(/*include_mid_ckpts=*/true, &logits);
+    }
     if (std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
         if (prompt_tokens.size() <= 2048) {
             promote_hot_experts(weights_.has_hot_profile() ? 4 : 48);
@@ -1975,6 +1998,9 @@ Dsv41GenResult Dsv41Engine::generate(
 
     const auto t_dec1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+    if (use_pcache && !res.aborted && kv_.pos >= 256 && kv_.pos > static_cast<int>(prompt_tokens.size())) {
+        save_prefix_snapshot_tp4(/*include_mid_ckpts=*/false, nullptr);
+    }
     return res;
 }
 

@@ -2260,7 +2260,7 @@ void launch_dsv41_indexer_topk_pos(
     const bool use_radix = allow_radix && (total_clen > 2048 || (need_bmax && nb > 2048))
                         && (avail_score >= base_row + kRadixScratchStride);
     const bool allow_quest = use_fp4 && use_radix && !use_cand && (d_ik_bmin != nullptr) && (d_ik_bmax != nullptr) &&
-                             (d_probe_scores_out == nullptr) && (total_clen >= 32768) &&
+                             (d_probe_scores_out == nullptr) && (total_clen >= 131072) &&
                              !(std::getenv("NEFON_DSV41_NO_ADAPT_DSA") && std::getenv("NEFON_DSV41_NO_ADAPT_DSA")[0] == '1');
     const int nb64 = (total_clen + 63) / 64;
     int quest_m64 = (total_clen >= 131072) ? (compute_cand ? 1536 : 768) : (compute_cand ? 1024 : 512);

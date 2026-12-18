@@ -363,7 +363,268 @@ void Dsv41Engine::init_tp4() {
     start_tp4_pool();
 }
 
+void Dsv41Engine::clear_prefix_cache() {
+    prefix_cache_.clear();
+    active_mid_ckpts_.clear();
+    live_last_logits_.clear();
+    live_last_logits_pos_ = -1;
+    prefix_cache_bytes_ = 0;
+}
+
+static size_t prefix_cache_limit_bytes() {
+    size_t mib = 8192;
+    if (const char* e = std::getenv("NEFON_DSV41_PREFIX_CACHE_MIB"); e && e[0] >= '0' && e[0] <= '9') {
+        mib = static_cast<size_t>(std::strtoull(e, nullptr, 10));
+    }
+    return mib << 20;
+}
+
+void Dsv41Engine::capture_mid_ckpt_tp4(int pos) {
+    if (!weights_.is_tp() || pos <= 0 || (pos & 1) != 0) return;
+    if (std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') return;
+    if (prefix_cache_limit_bytes() == 0) return;
+    const auto& cfg = weights_.config();
+    const int n_layers = std::min(21, cfg.num_hidden_layers);
+    const size_t ring_elems = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim;
+    PrefixRingCkpt ck;
+    ck.pos = pos;
+    ck.rings21.resize(static_cast<size_t>(n_layers) * ring_elems);
+    HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[0]));
+    auto s = ws_[0].compute_stream;
+    for (int li = 0; li < n_layers; ++li) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            ck.rings21.data() + static_cast<size_t>(li) * ring_elems,
+            tp_kv_[0].layer_ring_kv[li], ring_elems * sizeof(float), cudaMemcpyDeviceToHost, s));
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(s));
+    active_mid_ckpts_.push_back(std::move(ck));
+}
+
+void Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits) {
+    if (!weights_.is_tp() || kv_.pos <= 0 || !tp_kv_[0].comp[0].use_fp4) return;
+    const size_t limit = prefix_cache_limit_bytes();
+    if (limit == 0) return;
+    if (static_cast<int>(token_history_.size()) < kv_.pos) return;
+
+    for (auto& existing : prefix_cache_) {
+        if (existing.pos == kv_.pos &&
+            std::memcmp(existing.tokens.data(), token_history_.data(), static_cast<size_t>(kv_.pos) * sizeof(int32_t)) == 0) {
+            existing.last_use = ++prefix_clock_;
+            if (exact_logits && !exact_logits->empty() && existing.last_logits.empty()) {
+                existing.last_logits = *exact_logits;
+                prefix_cache_bytes_ += existing.last_logits.size() * sizeof(float);
+            }
+            return;
+        }
+    }
+
+    const auto& cfg = weights_.config();
+    const int nl = cfg.num_hidden_layers;
+    const size_t ring_elems = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim;
+
+    HostPrefixSnapshot snap;
+    snap.pos = kv_.pos;
+    snap.dspark_pos = tp_kv_[0].dspark_pos;
+    snap.has_full_rings = true;
+    snap.tokens.assign(token_history_.begin(), token_history_.begin() + kv_.pos);
+
+    HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[0]));
+    auto s = ws_[0].compute_stream;
+    for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+        const auto& cb = tp_kv_[0].comp[ks];
+        snap.clen[ks] = cb.clen;
+        snap.causal_offset[ks] = cb.causal_offset;
+        snap.has_half[ks] = cb.has_half;
+        if (cb.clen > 0) {
+            snap.ckv_codes[ks].resize(static_cast<size_t>(cb.clen) * kDsv41CkvCodeBytes);
+            snap.ckv_scales[ks].resize(static_cast<size_t>(cb.clen) * kDsv41CkvScaleBytes);
+            snap.ik_codes[ks].resize(static_cast<size_t>(cb.clen) * kDsv41IkCodeBytes);
+            snap.ik_scales[ks].resize(static_cast<size_t>(cb.clen) * kDsv41IkScaleBytes);
+            HF_CUDA_CHECK(cudaMemcpyAsync(snap.ckv_codes[ks].data(),  cb.ckv_codes,  snap.ckv_codes[ks].size(),  cudaMemcpyDeviceToHost, s));
+            HF_CUDA_CHECK(cudaMemcpyAsync(snap.ckv_scales[ks].data(), cb.ckv_scales, snap.ckv_scales[ks].size(), cudaMemcpyDeviceToHost, s));
+            HF_CUDA_CHECK(cudaMemcpyAsync(snap.ik_codes[ks].data(),   cb.ik_codes,   snap.ik_codes[ks].size(),   cudaMemcpyDeviceToHost, s));
+            HF_CUDA_CHECK(cudaMemcpyAsync(snap.ik_scales[ks].data(),  cb.ik_scales,  snap.ik_scales[ks].size(),  cudaMemcpyDeviceToHost, s));
+        }
+        if (cb.ratio > 1 && cb.has_half && cb.half_kvc && cb.half_sc) {
+            snap.half_kvc[ks].resize(cfg.head_dim);
+            snap.half_sc[ks].resize(cfg.head_dim);
+            HF_CUDA_CHECK(cudaMemcpyAsync(snap.half_kvc[ks].data(), cb.half_kvc, static_cast<size_t>(cfg.head_dim) * sizeof(float), cudaMemcpyDeviceToHost, s));
+            HF_CUDA_CHECK(cudaMemcpyAsync(snap.half_sc[ks].data(),  cb.half_sc,  static_cast<size_t>(cfg.head_dim) * sizeof(float), cudaMemcpyDeviceToHost, s));
+        }
+    }
+    snap.full_rings.resize(static_cast<size_t>(nl) * ring_elems);
+    for (int li = 0; li < nl; ++li) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            snap.full_rings.data() + static_cast<size_t>(li) * ring_elems,
+            tp_kv_[0].layer_ring_kv[li], ring_elems * sizeof(float), cudaMemcpyDeviceToHost, s));
+    }
+    if (opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
+        snap.dspark_rings.resize(3 * ring_elems);
+        for (int b = 0; b < 3; ++b) {
+            if (tp_kv_[0].dspark_ring_kv[b]) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    snap.dspark_rings.data() + static_cast<size_t>(b) * ring_elems,
+                    tp_kv_[0].dspark_ring_kv[b], ring_elems * sizeof(float), cudaMemcpyDeviceToHost, s));
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(s));
+    if (exact_logits && !exact_logits->empty()) snap.last_logits = *exact_logits;
+    if (include_mid_ckpts && !active_mid_ckpts_.empty()) {
+        for (const auto& ck : active_mid_ckpts_) {
+            if (ck.pos > 0 && ck.pos < snap.pos) snap.mid_ckpts.push_back(ck);
+        }
+    }
+    snap.last_use = ++prefix_clock_;
+
+    const size_t sb = snap.total_bytes();
+    if (sb > limit) return;
+    while (!prefix_cache_.empty() && prefix_cache_bytes_ + sb > limit) {
+        size_t victim = 0;
+        for (size_t i = 1; i < prefix_cache_.size(); ++i) {
+            if (prefix_cache_[i].last_use < prefix_cache_[victim].last_use) victim = i;
+        }
+        prefix_cache_bytes_ -= prefix_cache_[victim].total_bytes();
+        prefix_cache_.erase(prefix_cache_.begin() + static_cast<ptrdiff_t>(victim));
+    }
+    prefix_cache_bytes_ += sb;
+    prefix_cache_.push_back(std::move(snap));
+}
+
+int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vector<float>* out_exact_logits) {
+    if (!weights_.is_tp() || N <= 0 || !tp_kv_[0].comp[0].use_fp4) return 0;
+
+    if (kv_.pos >= 64 && kv_.pos <= N && kv_.pos <= static_cast<int>(token_history_.size()) &&
+        std::memcmp(token_history_.data(), tokens, static_cast<size_t>(kv_.pos) * sizeof(int32_t)) == 0) {
+        if (kv_.pos < N) {
+            flush_engram_prefetch();
+            live_last_logits_.clear();
+            live_last_logits_pos_ = -1;
+            return kv_.pos;
+        }
+        if (kv_.pos == N && out_exact_logits && live_last_logits_pos_ == N && !live_last_logits_.empty()) {
+            flush_engram_prefetch();
+            *out_exact_logits = live_last_logits_;
+            return N;
+        }
+    }
+
+    int best_idx = -1;
+    int best_ckpt = -1;
+    int best_pos = 0;
+    for (size_t i = 0; i < prefix_cache_.size(); ++i) {
+        const auto& sn = prefix_cache_[i];
+        const int lim = std::min(sn.pos, N);
+        if (lim <= best_pos) continue;
+        int lcp = 0;
+        while (lcp < lim && sn.tokens[lcp] == tokens[lcp]) ++lcp;
+        if (lcp == sn.pos && sn.has_full_rings) {
+            if (sn.pos < N && sn.pos > best_pos) {
+                best_idx = static_cast<int>(i);
+                best_ckpt = -1;
+                best_pos = sn.pos;
+            } else if (sn.pos == N && out_exact_logits && !sn.last_logits.empty() && sn.pos > best_pos) {
+                best_idx = static_cast<int>(i);
+                best_ckpt = -1;
+                best_pos = sn.pos;
+            }
+        }
+        for (size_t ci = 0; ci < sn.mid_ckpts.size(); ++ci) {
+            const int cp = sn.mid_ckpts[ci].pos;
+            if (cp > best_pos && cp <= lcp && (N - cp) >= 2561 && (cp & 1) == 0) {
+                best_idx = static_cast<int>(i);
+                best_ckpt = static_cast<int>(ci);
+                best_pos = cp;
+            }
+        }
+    }
+    if (best_idx < 0 || best_pos <= 0) return 0;
+
+    auto& sn = prefix_cache_[best_idx];
+    sn.last_use = ++prefix_clock_;
+    const auto& cfg = weights_.config();
+    const int nl = cfg.num_hidden_layers;
+    const size_t ring_elems = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim;
+    const bool is_full = (best_ckpt < 0);
+
+    flush_engram_prefetch();
+    run_tp4_parallel([&](int r) {
+        auto& kv = tp_kv_[r];
+        auto s = ws_[r].compute_stream;
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            auto& cb = kv.comp[ks];
+            const int target_clen = is_full ? sn.clen[ks] : (best_pos / cb.ratio);
+            cb.clen = target_clen;
+            cb.mirror_clen = 0;
+            cb.causal_offset = is_full ? sn.causal_offset[ks] : 0;
+            cb.has_half = is_full ? sn.has_half[ks] : false;
+            if (target_clen > 0) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(cb.ckv_codes,  sn.ckv_codes[ks].data(),  static_cast<size_t>(target_clen) * kDsv41CkvCodeBytes,  cudaMemcpyHostToDevice, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(cb.ckv_scales, sn.ckv_scales[ks].data(), static_cast<size_t>(target_clen) * kDsv41CkvScaleBytes, cudaMemcpyHostToDevice, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(cb.ik_codes,   sn.ik_codes[ks].data(),   static_cast<size_t>(target_clen) * kDsv41IkCodeBytes,   cudaMemcpyHostToDevice, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(cb.ik_scales,  sn.ik_scales[ks].data(),  static_cast<size_t>(target_clen) * kDsv41IkScaleBytes,  cudaMemcpyHostToDevice, s));
+                if (cb.ik_bmin && cb.ik_bmax) {
+                    launch_dsv41_update_quest_minmax(cb.ik_codes, cb.ik_scales, 0, target_clen,
+                                                     cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s);
+                }
+            }
+            if (is_full && cb.ratio > 1 && cb.has_half && cb.half_kvc && cb.half_sc) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(cb.half_kvc, sn.half_kvc[ks].data(), static_cast<size_t>(cfg.head_dim) * sizeof(float), cudaMemcpyHostToDevice, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(cb.half_sc,  sn.half_sc[ks].data(),  static_cast<size_t>(cfg.head_dim) * sizeof(float), cudaMemcpyHostToDevice, s));
+            }
+        }
+        if (is_full) {
+            for (int li = 0; li < nl; ++li) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    kv.layer_ring_kv[li], sn.full_rings.data() + static_cast<size_t>(li) * ring_elems,
+                    ring_elems * sizeof(float), cudaMemcpyHostToDevice, s));
+            }
+            if (opts_.enable_dspark && weights_.num_mtp_layers() == 3 && !sn.dspark_rings.empty()) {
+                for (int b = 0; b < 3; ++b) {
+                    if (kv.dspark_ring_kv[b]) {
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            kv.dspark_ring_kv[b], sn.dspark_rings.data() + static_cast<size_t>(b) * ring_elems,
+                            ring_elems * sizeof(float), cudaMemcpyHostToDevice, s));
+                    }
+                }
+            }
+            kv.dspark_pos = sn.dspark_pos;
+        } else {
+            const auto& ck = sn.mid_ckpts[best_ckpt];
+            const int n21 = std::min(21, nl);
+            for (int li = 0; li < n21; ++li) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    kv.layer_ring_kv[li], ck.rings21.data() + static_cast<size_t>(li) * ring_elems,
+                    ring_elems * sizeof(float), cudaMemcpyHostToDevice, s));
+            }
+            for (int li = n21; li < nl; ++li) {
+                HF_CUDA_CHECK(cudaMemsetAsync(kv.layer_ring_kv[li], 0, ring_elems * sizeof(float), s));
+            }
+            kv.dspark_pos = 0;
+        }
+        kv.pos = best_pos;
+        HF_CUDA_CHECK(cudaStreamSynchronize(s));
+    });
+
+    kv_.pos = best_pos;
+    kv_.dspark_pos = is_full ? sn.dspark_pos : 0;
+    token_history_.assign(tokens, tokens + best_pos);
+    active_mid_ckpts_.clear();
+    for (const auto& ck : sn.mid_ckpts) {
+        if (ck.pos <= best_pos) active_mid_ckpts_.push_back(ck);
+    }
+    std::fill(last_topk_cnt_per_gpu_.begin(), last_topk_cnt_per_gpu_.end(), 0);
+    last_have_cand_ = false;
+    live_last_logits_.clear();
+    live_last_logits_pos_ = -1;
+    if (is_full && best_pos == N && out_exact_logits && !sn.last_logits.empty()) {
+        *out_exact_logits = sn.last_logits;
+    }
+    return best_pos;
+}
+
 void Dsv41Engine::release_tp4() {
+    clear_prefix_cache();
     flush_engram_prefetch();
     invalidate_tp4_graphs();
     for (int r = 0; r < 4; ++r) tp_graphs_[r].reset();
@@ -1346,6 +1607,10 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
             launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.h, b.pre, tb, H, hc, s);
         });
         run_layer_range_tp4(0, 21, tb, pos_start + c0, false, /*need_cand_out=*/is_last_chunk);
+        const int end_pos = pos_start + c0 + tb;
+        if (!is_last_chunk && (end_pos & 1) == 0 && (end_pos % 4096 == 0)) {
+            capture_mid_ckpt_tp4(end_pos);
+        }
         tb_last = tb;
     }
 

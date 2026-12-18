@@ -56,6 +56,7 @@ struct Dsv41GenResult {
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     int prompt_tokens = 0;
+    int cached_prompt_tokens = 0;
     int spec_steps = 0;
     int spec_drafted = 0;
     int spec_accepted = 0;
@@ -192,6 +193,9 @@ public:
     uint64_t get_pg_issued() const { return ws_.empty() ? 0 : ws_[0].stat_pg_issued; }
     void set_dspark_conf_threshold(float v) { opts_.dspark_conf_threshold = v; }
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
+    void clear_prefix_cache();
+    size_t prefix_cache_bytes() const { return prefix_cache_bytes_; }
+    size_t prefix_cache_entries() const { return prefix_cache_.size(); }
     void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
         vram_hits = lru_hits = cold_misses = 0;
         if (weights_.is_tp() && !ws_.empty()) {
@@ -352,6 +356,9 @@ private:
     void flush_engram_prefetch();
     void prefetch_engram_reset(int pos0);
     void prefetch_engram_append(int32_t tok);
+    int try_restore_prefix_tp4(const int32_t* tokens, int N, std::vector<float>* out_exact_logits);
+    void save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits);
+    void capture_mid_ckpt_tp4(int pos);
 
     Dsv41Tp4Comm tp4_comm_;
     Dsv41KvState tp_kv_[4];
@@ -396,6 +403,48 @@ private:
 
     std::vector<int> last_topk_cnt_per_gpu_;
     bool last_have_cand_ = false;
+
+    struct PrefixRingCkpt {
+        int pos = 0;
+        std::vector<float> rings21;
+        size_t bytes() const { return rings21.size() * sizeof(float); }
+    };
+    struct HostPrefixSnapshot {
+        std::vector<int32_t> tokens;
+        int pos = 0;
+        int dspark_pos = 0;
+        bool has_full_rings = false;
+        int clen[Dsv41KvState::kNumKvSrc] = {};
+        int causal_offset[Dsv41KvState::kNumKvSrc] = {};
+        bool has_half[Dsv41KvState::kNumKvSrc] = {};
+        std::vector<uint8_t> ckv_codes[Dsv41KvState::kNumKvSrc];
+        std::vector<uint8_t> ckv_scales[Dsv41KvState::kNumKvSrc];
+        std::vector<uint8_t> ik_codes[Dsv41KvState::kNumKvSrc];
+        std::vector<uint8_t> ik_scales[Dsv41KvState::kNumKvSrc];
+        std::vector<float> half_kvc[Dsv41KvState::kNumKvSrc];
+        std::vector<float> half_sc[Dsv41KvState::kNumKvSrc];
+        std::vector<float> full_rings;
+        std::vector<float> dspark_rings;
+        std::vector<float> last_logits;
+        std::vector<PrefixRingCkpt> mid_ckpts;
+        uint64_t last_use = 0;
+        size_t total_bytes() const {
+            size_t b = tokens.size() * sizeof(int32_t)
+                     + (full_rings.size() + dspark_rings.size() + last_logits.size()) * sizeof(float);
+            for (int s = 0; s < Dsv41KvState::kNumKvSrc; ++s) {
+                b += ckv_codes[s].size() + ckv_scales[s].size() + ik_codes[s].size() + ik_scales[s].size()
+                   + (half_kvc[s].size() + half_sc[s].size()) * sizeof(float);
+            }
+            for (const auto& ck : mid_ckpts) b += ck.bytes();
+            return b;
+        }
+    };
+    std::vector<HostPrefixSnapshot> prefix_cache_;
+    std::vector<PrefixRingCkpt> active_mid_ckpts_;
+    std::vector<float> live_last_logits_;
+    int live_last_logits_pos_ = -1;
+    uint64_t prefix_clock_ = 0;
+    size_t prefix_cache_bytes_ = 0;
 };
 
 } // namespace dsv41

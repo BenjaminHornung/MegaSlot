@@ -52,6 +52,8 @@ int main(int argc, char** argv) {
     bool diag_decode = false;
     bool bench_prose = false;
     bool test_cone = false;
+    bool test_500k = false;
+    int max_500k_len = 500000;
     std::string save_hot_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -63,6 +65,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--diag-decode") == 0) diag_decode = true;
         else if (std::strcmp(argv[i], "--bench-prose") == 0) bench_prose = true;
         else if (std::strcmp(argv[i], "--test-cone") == 0) test_cone = true;
+        else if (std::strcmp(argv[i], "--test-500k") == 0) test_500k = true;
+        else if (std::strcmp(argv[i], "--max-500k-len") == 0 && i + 1 < argc) max_500k_len = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--save-hot") == 0 && i + 1 < argc) save_hot_path = argv[++i];
     }
 
@@ -78,6 +82,152 @@ int main(int argc, char** argv) {
     opt.verbose = true;
 
     engine.init(model_dir, opt);
+    if (test_500k) {
+        const bool full_model = (engine.weights().vram_expert_count() > 0);
+        const int V = engine.config().vocab_size;
+        const std::string unit = "In modern distributed systems engineering, deterministic consistency across partitioned storage relies on write-ahead logs, snapshot isolation, and asynchronous compaction pipelines. ";
+        auto u_ids = engine.tokenizer().encode(unit, false);
+        const char* kKeys[6] = {"ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT"};
+        const char* kVals[6] = {"KESTREL-1042", "FALCON-2817", "OSPREY-3954", "HARRIER-5189", "MERLIN-6723", "PEREGRINE-8491"};
+        const double kFrac[6] = {0.10, 0.25, 0.40, 0.55, 0.70, 0.85};
+        auto build_doc = [&](int doc_len, const std::string& tag) {
+            auto hdr = engine.tokenizer().encode("<｜begin▁of▁sentence｜><｜User｜>Archive " + tag + ":\n\n", false);
+            std::vector<int32_t> body;
+            body.reserve(doc_len);
+            while (static_cast<int>(body.size()) < doc_len) body.insert(body.end(), u_ids.begin(), u_ids.end());
+            body.resize(doc_len);
+            std::vector<int32_t> out = hdr;
+            int prev = 0;
+            for (int k = 0; k < 6; ++k) {
+                int p = static_cast<int>(doc_len * kFrac[k]);
+                out.insert(out.end(), body.begin() + prev, body.begin() + p);
+                auto nd = engine.tokenizer().encode(std::string("\n[VAULT-") + kKeys[k] + "] Passcode is " + kVals[k] + ".\n", false);
+                out.insert(out.end(), nd.begin(), nd.end());
+                prev = p;
+            }
+            out.insert(out.end(), body.begin() + prev, body.end());
+            return out;
+        };
+
+        // 1) Prefix KV reuse & host snapshot across guest request (16K)
+        {
+            engine.clear_prefix_cache();
+            auto doc = build_doc(16000, "PFX16");
+            auto qA = engine.tokenizer().encode("\nQuestion: What is the VAULT-ALPHA passcode? Reply with passcode only.<｜Assistant｜></think>", false);
+            auto qB = engine.tokenizer().encode("\nQuestion: What is the VAULT-ECHO passcode? Reply with passcode only.<｜Assistant｜></think>", false);
+            auto pA = doc; pA.insert(pA.end(), qA.begin(), qA.end());
+            auto pB = doc; pB.insert(pB.end(), qB.begin(), qB.end());
+            Dsv41GenParams gp; gp.max_tokens = 16; gp.temperature = 0.0f; gp.use_dspark = true;
+            auto r1 = engine.generate(pA, gp);
+            auto a1 = engine.tokenizer().decode(r1.gen_ids, true);
+            std::printf("[PFX16 T1 cold] N=%d cached=%d pre=%.1f ms | ans='%s'\n", r1.prompt_tokens, r1.cached_prompt_tokens, r1.prefill_ms, a1.c_str());
+
+            auto r_same = engine.generate(pA, gp);
+            std::printf("[PFX16 T1 same] N=%d cached=%d pre=%.1f ms | match=%d\n",
+                        r_same.prompt_tokens, r_same.cached_prompt_tokens, r_same.prefill_ms, (r_same.gen_ids == r1.gen_ids) ? 1 : 0);
+
+            auto p_ext = pA;
+            p_ext.insert(p_ext.end(), r1.gen_ids.begin(), r1.gen_ids.end());
+            auto q_ext = engine.tokenizer().encode("<｜end▁of▁sentence｜><｜User｜>Now what is VAULT-CHARLIE?<｜Assistant｜></think>", false);
+            p_ext.insert(p_ext.end(), q_ext.begin(), q_ext.end());
+            auto r_ext = engine.generate(p_ext, gp);
+            auto a_ext = engine.tokenizer().decode(r_ext.gen_ids, true);
+            std::printf("[PFX16 T2 ext ] N=%d cached=%d pre=%.1f ms | ans='%s'\n", r_ext.prompt_tokens, r_ext.cached_prompt_tokens, r_ext.prefill_ms, a_ext.c_str());
+
+            auto guest = build_doc(4000, "GUEST");
+            auto pg = guest; pg.insert(pg.end(), qA.begin(), qA.end());
+            engine.generate(pg, gp);
+
+            auto rB = engine.generate(pB, gp);
+            auto aB = engine.tokenizer().decode(rB.gen_ids, true);
+            std::printf("[PFX16 T2 alt ] N=%d cached=%d pre=%.1f ms | ans='%s'\n", rB.prompt_tokens, rB.cached_prompt_tokens, rB.prefill_ms, aB.c_str());
+            if (r_same.cached_prompt_tokens != r1.prompt_tokens || r_ext.cached_prompt_tokens < r1.prompt_tokens || rB.cached_prompt_tokens < 8192) {
+                std::printf("[FAIL] Prefix KV reuse did not trigger as expected!\n");
+                return 1;
+            }
+            std::printf("[PASS] Prefix KV reuse verified (entries=%zu, cache=%.1f MiB)\n",
+                        engine.prefix_cache_entries(), engine.prefix_cache_bytes() / (1024.0 * 1024.0));
+        }
+
+        // 2) AR_LARGE_BF16 vs FP32 exact KL at 8K
+        {
+            auto doc = build_doc(8000, "BF16KL");
+            auto q = engine.tokenizer().encode("\nQuestion: What is VAULT-DELTA? Reply only with passcode.<｜Assistant｜></think>", false);
+            doc.insert(doc.end(), q.begin(), q.end());
+            std::vector<float> lf, lb;
+            unsetenv("NEFON_DSV41_AR_LARGE_BF16");
+            engine.reset();
+            auto t0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(doc.data(), static_cast<int>(doc.size()), lf, false);
+            double ms_f = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            setenv("NEFON_DSV41_AR_LARGE_BF16", "1", 1);
+            engine.reset();
+            t0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(doc.data(), static_cast<int>(doc.size()), lb, false);
+            double ms_b = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            unsetenv("NEFON_DSV41_AR_LARGE_BF16");
+            double kl=0, p1=0; int32_t af=0, ab=0;
+            compute_kl_metrics(lf.data(), lb.data(), V, kl, p1, af, ab);
+            std::printf("[AR_LARGE_BF16 8K] KL=%.6f p1=%.4f arg=%d/%d | fp32=%.1f ms (%.0f tok/s) vs bf16=%.1f ms (%.0f tok/s)\n",
+                        kl, p1, af, ab, ms_f, doc.size()*1000.0/ms_f, ms_b, doc.size()*1000.0/ms_b);
+        }
+
+        // 3) Quest Adaptive DSA vs exact (NO_ADAPT_DSA=1) KL at 65536 (if max_seq allows)
+        if (max_seq >= 66000 && max_500k_len >= 65536) {
+            auto doc = build_doc(65000, "QUEST64K");
+            auto q = engine.tokenizer().encode("\nQuestion: What is VAULT-BRAVO? Reply only with passcode.<｜Assistant｜></think>", false);
+            doc.insert(doc.end(), q.begin(), q.end());
+            std::vector<float> le, lq;
+            setenv("NEFON_DSV41_NO_ADAPT_DSA", "1", 1);
+            engine.reset();
+            auto t0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(doc.data(), static_cast<int>(doc.size()), le, false);
+            double ms_e = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            unsetenv("NEFON_DSV41_NO_ADAPT_DSA");
+            engine.reset();
+            t0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(doc.data(), static_cast<int>(doc.size()), lq, false);
+            double ms_q = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            double kl=0, p1=0; int32_t ae=0, aq=0;
+            compute_kl_metrics(le.data(), lq.data(), V, kl, p1, ae, aq);
+            std::printf("[QUEST 64K vs EXACT] KL=%.8f p1=%.4f arg=%d/%d | exact=%.1f ms (%.0f tok/s) vs quest=%.1f ms (%.0f tok/s)\n",
+                        kl, p1, ae, aq, ms_e, doc.size()*1000.0/ms_e, ms_q, doc.size()*1000.0/ms_q);
+        }
+
+        // 4) Multi-scale 128K / 256K / 500K prefill + 6/6 multi-needle recall + Warm Turn 2 + verbatim copy
+        for (int L : {131072, 262144, 500000}) {
+            if (L + 512 > max_seq || L > max_500k_len) continue;
+            engine.clear_prefix_cache();
+            auto doc = build_doc(L - 256, "LONG" + std::to_string(L));
+            auto q1 = engine.tokenizer().encode("\nList all 6 vault passcodes (ALPHA, BRAVO, CHARLIE, DELTA, ECHO, FOXTROT) verbatim.<｜Assistant｜></think>", false);
+            auto p1 = doc; p1.insert(p1.end(), q1.begin(), q1.end());
+            Dsv41GenParams gp; gp.max_tokens = 128; gp.temperature = 0.0f; gp.use_dspark = true;
+            auto r1 = engine.generate(p1, gp);
+            auto txt1 = engine.tokenizer().decode(r1.gen_ids, true);
+            int hits = 0;
+            for (int k = 0; k < 6; ++k) if (txt1.find(kVals[k]) != std::string::npos) ++hits;
+            std::printf("[LONG %6d T1] N=%d pre=%.1f ms (%.0f tok/s) dec=%.1f ms (%.2f tok/s) | needles=%d/6 | ans='%.160s'\n",
+                        L, r1.prompt_tokens, r1.prefill_ms, r1.prompt_tokens*1000.0/r1.prefill_ms,
+                        r1.decode_ms, (r1.gen_ids.size()>1 ? (r1.gen_ids.size()-1)*1000.0/r1.decode_ms : 0.0),
+                        hits, txt1.c_str());
+
+            auto p2 = p1;
+            p2.insert(p2.end(), r1.gen_ids.begin(), r1.gen_ids.end());
+            auto q2 = engine.tokenizer().encode("<｜end▁of▁sentence｜><｜User｜>Copy the exact sentence beginning with 'In modern distributed systems engineering' verbatim, and repeat VAULT-FOXTROT.<｜Assistant｜></think>", false);
+            p2.insert(p2.end(), q2.begin(), q2.end());
+            auto r2 = engine.generate(p2, gp);
+            auto txt2 = engine.tokenizer().decode(r2.gen_ids, true);
+            bool has_fox = (txt2.find(kVals[5]) != std::string::npos);
+            bool has_verb = (txt2.find("write-ahead logs, snapshot isolation, and asynchronous compaction pipelines.") != std::string::npos);
+            std::printf("[LONG %6d T2] N=%d cached=%d pre=%.1f ms | fox=%d verbatim=%d | ans='%.160s'\n",
+                        L, r2.prompt_tokens, r2.cached_prompt_tokens, r2.prefill_ms,
+                        has_fox?1:0, has_verb?1:0, txt2.c_str());
+            if (full_model && hits < 6) {
+                std::printf("[WARN] Recall %d/6 at L=%d\n", hits, L);
+            }
+        }
+        if (!test_cone && !bench_prose) return 0;
+    }
     if (test_cone) {
         const std::string unit = "In modern distributed systems engineering, deterministic consistency across partitioned storage relies on write-ahead logs, snapshot isolation, and asynchronous compaction pipelines. ";
         auto u_ids = engine.tokenizer().encode(unit, false);
