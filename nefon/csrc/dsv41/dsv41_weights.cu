@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <stdexcept>
 
@@ -299,8 +300,62 @@ void Dsv41EngramReader::open(const std::string& model_dir, const Dsv41Config& cf
         throw std::runtime_error("Dsv41EngramReader: failed to locate both Engram layer tables in " + eng_dir.string());
     }
 
+    // Cache tiny ~2.86 GiB/layer FP8 Engram scales in RAM when ample host memory is available,
+    // cutting random NVMe pread() IOPS in half on every Engram cache miss (100% bit-exact).
+    for (int i = 0; i < 2; ++i) scales_ram_[i].clear();
+    if (std::getenv("NEFON_DSV41_ENGRAM_NO_SCALE_RAM") == nullptr) {
+        size_t mem_avail_bytes = 0;
+        {
+            std::ifstream mf("/proc/meminfo");
+            std::string k; size_t v = 0;
+            while (mf >> k >> v) {
+                if (k == "MemAvailable:") { mem_avail_bytes = v * 1024ULL; break; }
+                std::string rest; std::getline(mf, rest);
+            }
+        }
+        const size_t need_scales = static_cast<size_t>(layer_files_[0].num_rows + layer_files_[1].num_rows) * 8ULL;
+        if (need_scales > 0 && mem_avail_bytes > need_scales + (24ULL << 30)) {
+            std::thread st_ths[2];
+            std::atomic<bool> ok{true};
+            for (int i = 0; i < 2; ++i) {
+                st_ths[i] = std::thread([&, i]() {
+                    const size_t sb = static_cast<size_t>(layer_files_[i].num_rows) * 8ULL;
+                    int fd = ::open(layer_files_[i].path.c_str(), O_RDONLY);
+                    if (fd < 0) { ok.store(false); return; }
+                    try {
+                        scales_ram_[i].resize(sb);
+                    } catch (...) {
+                        ::close(fd); ok.store(false); return;
+                    }
+                    size_t done = 0;
+                    while (done < sb) {
+                        const size_t chunk = std::min<size_t>(sb - done, 16ULL << 20);
+                        ssize_t n = ::pread(fd, scales_ram_[i].data() + done, chunk,
+                                            static_cast<off_t>(layer_files_[i].scales_offset + done));
+                        if (n <= 0) { ok.store(false); break; }
+                        done += static_cast<size_t>(n);
+                    }
+                    ::close(fd);
+                });
+            }
+            st_ths[0].join();
+            st_ths[1].join();
+            if (!ok.load()) {
+                for (int i = 0; i < 2; ++i) { scales_ram_[i].clear(); scales_ram_[i].shrink_to_fit(); }
+            }
+        }
+    }
+
+    if (const char* ec = std::getenv("NEFON_DSV41_ENGRAM_CACHE_ROWS")) {
+        long long r = std::atoll(ec);
+        if (r >= 0) cache_rows = static_cast<size_t>(r);
+    }
     cache_.init(cache_rows);
     stop_ = false;
+    if (const char* et = std::getenv("NEFON_DSV41_ENGRAM_THREADS")) {
+        int t = std::atoi(et);
+        if (t >= 1 && t <= 128) io_threads = t;
+    }
     const int nth = std::max(1, io_threads);
     for (int i = 0; i < nth; ++i) {
         workers_.emplace_back(&Dsv41EngramReader::worker_loop, this, i);
@@ -321,6 +376,7 @@ void Dsv41EngramReader::close() {
         workers_.clear();
     }
     queue_.clear();
+    for (int i = 0; i < 2; ++i) { scales_ram_[i].clear(); scales_ram_[i].shrink_to_fit(); }
     open_ = false;
 }
 
@@ -328,6 +384,9 @@ void Dsv41EngramReader::worker_loop(int /*worker_id*/) {
     int fds[2] = {-1, -1};
     for (int i = 0; i < 2; ++i) {
         fds[i] = ::open(layer_files_[i].path.c_str(), O_RDONLY);
+#ifdef POSIX_FADV_RANDOM
+        if (fds[i] >= 0) ::posix_fadvise(fds[i], 0, 0, POSIX_FADV_RANDOM);
+#endif
     }
     while (true) {
         Job job;
@@ -349,7 +408,12 @@ void Dsv41EngramReader::worker_loop(int /*worker_id*/) {
         const off_t off_s = static_cast<off_t>(meta.scales_offset + static_cast<size_t>(t.row_id) * 8ULL);
 
         ssize_t rc = (fds[li] >= 0) ? ::pread(fds[li], dst_c, 256, off_c) : -1;
-        ssize_t rs = (fds[li] >= 0) ? ::pread(fds[li], dst_s, 8, off_s) : -1;
+        ssize_t rs = 8;
+        if (!scales_ram_[li].empty()) {
+            std::memcpy(dst_s, scales_ram_[li].data() + static_cast<size_t>(t.row_id) * 8ULL, 8ULL);
+        } else {
+            rs = (fds[li] >= 0) ? ::pread(fds[li], dst_s, 8, off_s) : -1;
+        }
         if (rc != 256 || rs != 8) {
             std::memset(dst_c, 0, 256);
             std::memset(dst_s, 127, 8);
@@ -445,14 +509,35 @@ void* Dsv41Weights::alloc_host_pinned_slab(size_t bytes) {
     size_t aligned_bytes = align_up(bytes, 4096);
     HostSlab slab;
 
-    // Try 2MB HugePages up to 40 GiB total using MAP_POPULATE so allocation fails synchronously if exhausted.
+    // Dynamically consume available 2MB HugePages (reserving 1 GiB for mapped AllReduce ring/staging),
+    // overridable via NEFON_DSV41_HUGEPAGE_MAX_GIB (0 disables MAP_HUGETLB).
     size_t huge_used = 0;
     for (const auto& s : host_slabs_) {
         if (s.hugetlb) huge_used += s.bytes;
     }
+    if (host_slabs_.empty()) {
+        if (const char* env = std::getenv("NEFON_DSV41_HUGEPAGE_MAX_GIB")) {
+            long long g = std::atoll(env);
+            huge_cap_bytes_ = (g > 0) ? (static_cast<size_t>(g) << 30) : 0ULL;
+        } else {
+            std::ifstream mf("/proc/meminfo");
+            std::string key;
+            size_t val = 0, hp_free = 0, hp_sz_kb = 2048;
+            while (mf >> key >> val) {
+                if (key == "HugePages_Free:") hp_free = val;
+                else if (key == "Hugepagesize:") hp_sz_kb = val;
+                std::string rest;
+                std::getline(mf, rest);
+            }
+            const size_t free_bytes = hp_free * hp_sz_kb * 1024ULL;
+            constexpr size_t kReserve = 1ULL << 30;
+            huge_cap_bytes_ = (free_bytes > kReserve) ? (free_bytes - kReserve) : 0ULL;
+        }
+    }
+    const size_t huge_cap_bytes = huge_cap_bytes_;
     const size_t huge_bytes = align_up(bytes, 2ULL << 20);
     void* p = MAP_FAILED;
-    if (huge_used + huge_bytes <= (40ULL << 30)) {
+    if (huge_cap_bytes > 0 && huge_used + huge_bytes <= huge_cap_bytes) {
         p = mmap(nullptr, huge_bytes, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
     }
@@ -461,10 +546,14 @@ void* Dsv41Weights::alloc_host_pinned_slab(size_t bytes) {
         slab.bytes = huge_bytes;
         slab.hugetlb = true;
     } else {
-        if (posix_memalign(&p, 4096, aligned_bytes) != 0 || p == nullptr) {
+        if (posix_memalign(&p, 2ULL << 20, aligned_bytes) != 0 &&
+            posix_memalign(&p, 4096, aligned_bytes) != 0) {
             throw std::runtime_error("Dsv41Weights: posix_memalign failed for " +
                                      std::to_string(aligned_bytes) + " bytes");
         }
+#ifdef MADV_HUGEPAGE
+        (void)madvise(p, aligned_bytes, MADV_HUGEPAGE);
+#endif
         slab.ptr = p;
         slab.bytes = aligned_bytes;
         slab.hugetlb = false;

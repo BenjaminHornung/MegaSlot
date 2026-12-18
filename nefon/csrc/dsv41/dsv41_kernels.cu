@@ -780,20 +780,21 @@ __global__ void k_init_rope_table(
     if (pos >= max_seq || i >= half_d) return;
 
     const int dim = half_d * 2;
-    float freq = 1.0f / powf(base, static_cast<float>(2 * i) / static_cast<float>(dim));
+    const double base_d = static_cast<double>(base);
+    double freq = 1.0 / pow(base_d, static_cast<double>(2 * i) / static_cast<double>(dim));
     if (orig_seq > 0) {
-        auto corr = [&](float rot) {
-            return static_cast<float>(dim) * logf(static_cast<float>(orig_seq) / (rot * 2.0f * 3.14159265358979323846f))
-                   / (2.0f * logf(base));
+        auto corr = [&](double rot) {
+            return static_cast<double>(dim) * log(static_cast<double>(orig_seq) / (rot * 2.0 * 3.14159265358979323846))
+                   / (2.0 * log(base_d));
         };
-        const float low = fmaxf(floorf(corr(beta_fast)), 0.0f);
-        const float high = fminf(ceilf(corr(beta_slow)), static_cast<float>(dim - 1));
-        const float ramp = fminf(fmaxf((static_cast<float>(i) - low) / fmaxf(high - low, 1e-3f), 0.0f), 1.0f);
-        const float smooth = 1.0f - ramp;
-        freq = (freq / factor) * (1.0f - smooth) + freq * smooth;
+        const double low = fmax(floor(corr(static_cast<double>(beta_fast))), 0.0);
+        const double high = fmin(ceil(corr(static_cast<double>(beta_slow))), static_cast<double>(half_d - 1));
+        const double ramp = fmin(fmax((static_cast<double>(i) - low) / fmax(high - low, 1e-3), 0.0), 1.0);
+        const double smooth = 1.0 - ramp;
+        freq = (freq / static_cast<double>(factor)) * (1.0 - smooth) + freq * smooth;
     }
-    const float ang = static_cast<float>(pos) * freq;
-    cos_sin[static_cast<size_t>(pos) * half_d + i] = make_float2(cosf(ang), sinf(ang));
+    const double ang = static_cast<double>(pos) * freq;
+    cos_sin[static_cast<size_t>(pos) * half_d + i] = make_float2(static_cast<float>(cos(ang)), static_cast<float>(sin(ang)));
 }
 
 void launch_dsv41_init_rope_table(

@@ -275,6 +275,7 @@ private:
 
     bool open_ = false;
     LayerFileMeta layer_files_[2];
+    std::vector<uint8_t> scales_ram_[2];
     Dsv41EngramRowCache cache_;
     std::mutex cache_mu_;
 
@@ -293,8 +294,8 @@ struct Dsv41LoadOptions {
     bool load_routed_experts = true;      // False = dense-only fast load
     bool load_mtp = true;
     bool load_engram = true;
-    int engram_io_threads = 8;
-    size_t engram_cache_rows = 2097152;   // ~554 MB clock row cache
+    int engram_io_threads = 24;
+    size_t engram_cache_rows = 16777216;  // ~4.4 GB bounded clock row cache
     int max_layers = -1;                  // -1 = all layers
     bool verbose = true;
 };
@@ -368,6 +369,7 @@ private:
     std::vector<HostSlab> host_slabs_;
     std::vector<uint8_t*> swap_bounce_pin_;
     size_t total_host_pinned_bytes_ = 0;
+    size_t huge_cap_bytes_ = 0;
     size_t vram_expert_count_ = 0;
     size_t host_expert_count_ = 0;
 
