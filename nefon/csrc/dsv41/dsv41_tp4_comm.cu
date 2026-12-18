@@ -395,6 +395,8 @@ void Dsv41Tp4Comm::init(const int gpu_ids[kRanks], int /*max_chunk_tokens*/) {
         HF_CUDA_CHECK(cudaMalloc(&d_cta_seq_[r], static_cast<size_t>(kMaxCtas) * sizeof(uint32_t)));
         HF_CUDA_CHECK(cudaMemset(d_cta_seq_[r], 0, static_cast<size_t>(kMaxCtas) * sizeof(uint32_t)));
     }
+    const char* bf_env = std::getenv("NEFON_DSV41_AR_BF16");
+    ar_bf16_ = (bf_env != nullptr && bf_env[0] == '1');
     init_ = true;
 }
 
@@ -429,8 +431,7 @@ void Dsv41Tp4Comm::allreduce_f32(int rank, const float* d_in, float* d_out, int 
     auto* flags = reinterpret_cast<Tp4FlagSlot*>(base + off_flags_);
     auto* data  = reinterpret_cast<float*>(base + off_data_);
     const int stride = kMaxTokensFast * 4 * kHidden;
-    static const bool ar_bf16 = (std::getenv("NEFON_DSV41_AR_BF16") != nullptr && std::getenv("NEFON_DSV41_AR_BF16")[0] == '1');
-    if (ar_bf16) k_dsv41_tp4_allreduce<false, true><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
+    if (ar_bf16_) k_dsv41_tp4_allreduce<false, true><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
     else k_dsv41_tp4_allreduce<false, false><<<kMaxCtas, 256, 0, stream>>>(
         rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
 }
@@ -447,8 +448,7 @@ void Dsv41Tp4Comm::allreduce_hc_post_f32(
     const int stride = kMaxTokensFast * 4 * kHidden;
     for (int t0 = 0; t0 < T; t0 += kMaxTokensFast) {
         const int tb = std::min(kMaxTokensFast, T - t0);
-        static const bool ar_bf16_hc = (std::getenv("NEFON_DSV41_AR_BF16") != nullptr && std::getenv("NEFON_DSV41_AR_BF16")[0] == '1');
-        if (ar_bf16_hc) k_dsv41_tp4_allreduce<true, true><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride);
+        if (ar_bf16_) k_dsv41_tp4_allreduce<true, true><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride);
         else k_dsv41_tp4_allreduce<true, false><<<kMaxCtas, 256, 0, stream>>>(
             rank,
             d_in + static_cast<size_t>(t0) * kHidden,

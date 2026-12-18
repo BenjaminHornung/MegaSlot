@@ -49,6 +49,7 @@ int main(int argc, char** argv) {
     bool diag_kl = false;
     bool diag_real = false;
     bool diag_decode = false;
+    bool bench_prose = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (std::strcmp(argv[i], "--gen") == 0 && i + 1 < argc) gen_len = std::atoi(argv[++i]);
@@ -57,6 +58,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--diag-kl") == 0) diag_kl = true;
         else if (std::strcmp(argv[i], "--diag-real") == 0) diag_real = true;
         else if (std::strcmp(argv[i], "--diag-decode") == 0) diag_decode = true;
+        else if (std::strcmp(argv[i], "--bench-prose") == 0) bench_prose = true;
     }
 
     Dsv41Engine engine;
@@ -71,6 +73,106 @@ int main(int argc, char** argv) {
     opt.verbose = true;
 
     engine.init(model_dir, opt);
+    if (bench_prose) {
+        const struct { const char* name; const char* prompt; } kProse[] = {
+            {"prose_story", "Write a 900-word short story about a lighthouse keeper who discovers the light has been signaling to someone across the sea."},
+            {"prose_essay", "Write a detailed essay (about 800 words) on why mixture-of-experts architectures changed local LLM inference economics."},
+            {"prose_vi",    "Viết một bài văn khoảng 700 chữ tiếng Việt kể về một buổi chợ quê ngày Tết."},
+        };
+        auto run_one = [&](const char* tag, const std::string& ptxt, int max_tok, bool use_spec) {
+            auto chat = engine.tokenizer().format_chat({{"user", ptxt}}, true, false);
+            auto ids = engine.tokenizer().encode(chat, false);
+            uint64_t v0=0, l0=0, c0=0, v1=0, l1=0, c1=0;
+            engine.get_moe_stats(v0, l0, c0);
+            Dsv41GenParams gp;
+            gp.max_tokens = max_tok;
+            gp.temperature = 0.0f;
+            gp.use_dspark = use_spec;
+            auto r = engine.generate(ids, gp);
+            engine.get_moe_stats(v1, l1, c1);
+            uint64_t dv = v1 - v0, dl = l1 - l0, dc = c1 - c0;
+            uint64_t dtot = std::max<uint64_t>(1, dv + dl + dc);
+            double tps = (r.gen_ids.size() > 1 && r.decode_ms > 0) ? (double)(r.gen_ids.size() - 1) * 1000.0 / r.decode_ms : 0.0;
+            double acc_r = (r.spec_drafted > 0) ? 100.0 * r.spec_accepted / r.spec_drafted : 0.0;
+            double avg_a = (r.spec_steps > 0) ? (double)r.spec_accepted / r.spec_steps : 0.0;
+            double ms_st = (r.decode_steps > 0) ? r.decode_ms / r.decode_steps : 0.0;
+            std::printf("[%-20s] gen=%3zu st=%2d (%.1fms) dr=%3d acc=%3d (%.1f%%, +%.2f) | %.2f tok/s | pre=%.0fms | MoE v=%.1f%% lru=%.1f%% cold=%.1f%% (%llu)\n",
+                        tag, r.gen_ids.size(), use_spec ? r.spec_steps : r.decode_steps, ms_st,
+                        r.spec_drafted, r.spec_accepted, acc_r, avg_a,
+                        tps, r.prefill_ms,
+                        100.0 * dv / dtot, 100.0 * dl / dtot, 100.0 * dc / dtot,
+                        (unsigned long long)dc);
+            return r;
+        };
+
+        // 1. AR_BF16 vs FP32 KL on T=6 Paris prompt (exercises fast-path AllReduce!)
+        {
+            auto pids = engine.tokenizer().encode("<｜begin▁of▁sentence｜>The capital of France is", false);
+            if (pids.empty() || pids[0] != 0) pids.insert(pids.begin(), 0);
+            std::vector<float> lg_fp32, lg_bf16;
+            engine.set_tp4_ar_bf16(false);
+            engine.reset(); engine.prefill_prompt(pids.data(), (int)pids.size(), lg_fp32, false);
+            engine.set_tp4_ar_bf16(true);
+            engine.reset(); engine.prefill_prompt(pids.data(), (int)pids.size(), lg_bf16, false);
+            double kl_ar=0, tv_ar=0; int32_t a1=0, a2=0;
+            compute_kl_metrics(lg_fp32.data(), lg_bf16.data(), engine.config().vocab_size, kl_ar, tv_ar, a1, a2);
+            std::printf("[AR_BF16 KL vs FP32 T=6] KL=%.6f p1=%.6f arg_fp32=%d arg_bf16=%d\n", kl_ar, tv_ar, a1, a2);
+            engine.set_tp4_ar_bf16(false);
+        }
+
+        // 2. Cold 1st-pass + warm 2nd-pass on essay (128 tok) + exact greedy parity check (spec vs nospec)
+        auto r_no = run_one("essay_nospec_64", kProse[1].prompt, 64, false);
+        auto r_sp = run_one("essay_spec_64",   kProse[1].prompt, 64, true);
+        int first_diff = -1;
+        size_t nmin = std::min(r_no.gen_ids.size(), r_sp.gen_ids.size());
+        for (size_t i = 0; i < nmin; ++i) {
+            if (r_no.gen_ids[i] != r_sp.gen_ids[i]) { first_diff = (int)i; break; }
+        }
+        std::printf("[Parity] essay 64 greedy spec==nospec: %s (first_diff=%d)\n",
+                    (r_no.gen_ids == r_sp.gen_ids) ? "PASS" : "FAIL", first_diff);
+        if (first_diff >= 0) {
+            std::printf("  no[%d]=%d ('%s') vs sp[%d]=%d ('%s')\n",
+                        first_diff, r_no.gen_ids[first_diff], engine.tokenizer().decode_token(r_no.gen_ids[first_diff]).c_str(),
+                        first_diff, r_sp.gen_ids[first_diff], engine.tokenizer().decode_token(r_sp.gen_ids[first_diff]).c_str());
+            std::printf("  no tail: %.120s\n", engine.tokenizer().decode(r_no.gen_ids, true).c_str());
+            std::printf("  sp tail: %.120s\n", engine.tokenizer().decode(r_sp.gen_ids, true).c_str());
+            // Re-run spec with EARLY_ENGRAM=0 to isolate whether early Engram caused divergence
+            setenv("NEFON_DSV41_EARLY_ENGRAM", "0", 1);
+            auto r_sp0 = run_one("essay_spec_64_noepf", kProse[1].prompt, 64, true);
+            unsetenv("NEFON_DSV41_EARLY_ENGRAM");
+            std::printf("  spec(no_epf)==nospec: %d | spec(no_epf)==spec: %d\n",
+                        r_sp0.gen_ids == r_no.gen_ids ? 1 : 0, r_sp0.gen_ids == r_sp.gen_ids ? 1 : 0);
+        }
+
+        // 3. Conf threshold sweep on prose_essay (FP32, gen_len)
+        for (float th : {0.40f, 0.25f, 0.10f, 0.0f}) {
+            engine.set_dspark_conf_threshold(th);
+            char tag[32];
+            std::snprintf(tag, sizeof(tag), "essay_th=%.2f", th);
+            run_one(tag, kProse[1].prompt, gen_len, true);
+        }
+
+        // 4. Compare AR_BF16 on prose_essay at th=0.10
+        engine.set_dspark_conf_threshold(0.10f);
+        engine.set_tp4_ar_bf16(true);
+        run_one("essay_bf16_th=0.10", kProse[1].prompt, gen_len, true);
+        engine.set_tp4_ar_bf16(false);
+
+        // 5. All 3 prose prompts (FP32, th=0.10, cold vs warm for story & vi)
+        engine.set_dspark_conf_threshold(0.10f);
+        for (const auto& kp : kProse) {
+            run_one(kp.name, kp.prompt, gen_len, true);
+            std::string wtag = std::string(kp.name) + "_w2";
+            run_one(wtag.c_str(), kp.prompt, gen_len, true);
+        }
+
+        // 6. Per-phase timing breakdown (short 24-tok run on essay)
+        setenv("NEFON_DSV41_TIMING", "1", 1);
+        run_one("essay_timed_24", kProse[1].prompt, 24, true);
+        unsetenv("NEFON_DSV41_TIMING");
+        return 0;
+    }
+
     if (diag_kl) {
         setenv("NEFON_DSV41_PHOTON_ALL", "1", 1);
         std::vector<int32_t> ids(4096, 500); ids[0] = 0;

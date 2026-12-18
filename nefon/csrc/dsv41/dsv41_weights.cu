@@ -774,7 +774,7 @@ size_t Dsv41Weights::promote_hot_experts(
             swap_bounce_pin_.assign(kTpRanks, nullptr);
             for (int r = 0; r < kTpRanks; ++r) {
                 HF_CUDA_CHECK(cudaSetDevice(gpus_[r]));
-                HF_CUDA_CHECK(cudaHostAlloc(&swap_bounce_pin_[r], 8ULL << 20, cudaHostAllocDefault));
+                HF_CUDA_CHECK(cudaHostAlloc(&swap_bounce_pin_[r], 16ULL << 20, cudaHostAllocDefault));
             }
         }
         std::vector<std::thread> ths;
@@ -782,23 +782,42 @@ size_t Dsv41Weights::promote_hot_experts(
             ths.emplace_back([&, r]() {
                 HF_CUDA_CHECK(cudaSetDevice(gpus_[r]));
                 cudaStream_t stream = nullptr;
-                HF_CUDA_CHECK(cudaStreamCreate(&stream));
-                uint8_t* bounce = swap_bounce_pin_[r];
+                HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+                cudaEvent_t ev[2] = {};
+                HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming));
+                HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming));
+                uint8_t* bounce[2] = { swap_bounce_pin_[r], swap_bounce_pin_[r] + (8ULL << 20) };
+                struct Pending { uint8_t* hptr = nullptr; size_t eb = 0; int li = -1; int eh = -1; int ec = -1; uint8_t* vptr = nullptr; };
+                Pending pend[2];
+                auto finish_slot = [&](int sl) {
+                    if (!pend[sl].hptr) return;
+                    HF_CUDA_CHECK(cudaEventSynchronize(ev[sl]));
+                    std::memcpy(pend[sl].hptr, bounce[sl], pend[sl].eb);
+                    auto& lw = tp_layers_[r][pend[sl].li];
+                    lw.expert_vram_ptrs[pend[sl].eh] = pend[sl].vptr;
+                    lw.expert_host_ptrs[pend[sl].eh] = nullptr;
+                    lw.expert_host_ptrs[pend[sl].ec] = pend[sl].hptr;
+                    lw.expert_vram_ptrs[pend[sl].ec] = nullptr;
+                    if (on_swap) on_swap(r, pend[sl].li, pend[sl].eh, pend[sl].ec);
+                    pend[sl].hptr = nullptr;
+                };
+                int sl = 0;
                 for (const auto& sp : plan) {
+                    finish_slot(sl);
                     auto& lw = tp_layers_[r][sp.li];
                     const size_t eb = lw.expert_layout.total_bytes;
                     uint8_t* vptr = const_cast<uint8_t*>(lw.expert_vram_ptrs[sp.e_cold]);
                     uint8_t* hptr = const_cast<uint8_t*>(lw.expert_host_ptrs[sp.e_hot]);
-                    HF_CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, eb, cudaMemcpyDeviceToHost, stream));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(bounce[sl], vptr, eb, cudaMemcpyDeviceToHost, stream));
                     HF_CUDA_CHECK(cudaMemcpyAsync(vptr, hptr, eb, cudaMemcpyHostToDevice, stream));
-                    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
-                    std::memcpy(hptr, bounce, eb);
-                    lw.expert_vram_ptrs[sp.e_hot] = vptr;
-                    lw.expert_host_ptrs[sp.e_hot] = nullptr;
-                    lw.expert_host_ptrs[sp.e_cold] = hptr;
-                    lw.expert_vram_ptrs[sp.e_cold] = nullptr;
-                    if (on_swap) on_swap(r, sp.li, sp.e_hot, sp.e_cold);
+                    HF_CUDA_CHECK(cudaEventRecord(ev[sl], stream));
+                    pend[sl] = {hptr, eb, sp.li, sp.e_hot, sp.e_cold, vptr};
+                    sl ^= 1;
                 }
+                finish_slot(0);
+                finish_slot(1);
+                cudaEventDestroy(ev[0]);
+                cudaEventDestroy(ev[1]);
                 HF_CUDA_CHECK(cudaStreamDestroy(stream));
             });
         }

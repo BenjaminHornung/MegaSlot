@@ -179,6 +179,8 @@ public:
     const Dsv41Config& config() const { return weights_.config(); }
     const Dsv41EngineOptions& options() const { return opts_; }
     const Dsv41KvState& kv_state() const { return kv_; }
+    void set_dspark_conf_threshold(float v) { opts_.dspark_conf_threshold = v; }
+    void set_tp4_ar_bf16(bool v) { tp4_comm_.set_ar_bf16(v); }
     void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
         vram_hits = lru_hits = cold_misses = 0;
         if (weights_.is_tp() && !ws_.empty()) {
@@ -332,6 +334,9 @@ private:
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
     void save_spec_checkpoint_tp4(int n_tokens);
     void rollback_spec_checkpoint_tp4(int keep_pos);
+    void flush_engram_prefetch();
+    void prefetch_engram_reset(int pos0);
+    void prefetch_engram_append(int32_t tok);
 
     Dsv41Tp4Comm tp4_comm_;
     Dsv41KvState tp_kv_[4];
@@ -339,6 +344,13 @@ private:
     int32_t* h_argmax_pin_ = nullptr;
     float** d_ring_ptrs_[4] = {};
     float** d_bak_ptrs_[4] = {};
+
+    static constexpr int kMaxEgPrefetch = 16;
+    uint8_t* h_eg_codes_pin_[2] = {};
+    uint8_t* h_eg_scales_pin_[2] = {};
+    int eg_pf_pos_ = -1;
+    std::vector<int32_t> eg_pf_toks_;
+    std::shared_ptr<Dsv41EngramBatch> eg_pf_batches_[2][kMaxEgPrefetch];
     std::thread tp_threads_[4];
     std::mutex tp_mu_;
     std::condition_variable tp_cv_;

@@ -632,6 +632,7 @@ void Dsv41Engine::reset() {
     for (size_t i = 0; i < ws_.size(); ++i) streams[i] = ws_[i].compute_stream;
     kv_.reset(streams);
     if (weights_.is_tp()) {
+        flush_engram_prefetch();
         for (int r = 0; r < 4; ++r) tp_kv_[r].reset(streams);
     }
     token_history_.clear();
@@ -1793,6 +1794,10 @@ Dsv41GenResult Dsv41Engine::generate(
     if (params.on_token && !params.on_token(cur_tok)) { res.aborted = true; res.finish_reason = "abort"; return res; }
     if (is_stop(cur_tok)) { res.finish_reason = "stop"; return res; }
 
+    if (weights_.is_tp() && params.use_dspark && opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
+        prefetch_engram_reset(kv_.pos);
+        prefetch_engram_append(cur_tok);
+    }
     const auto t_dec0 = std::chrono::steady_clock::now();
     std::vector<cudaStream_t> streams(ws_.size());
     for (size_t i = 0; i < ws_.size(); ++i) streams[i] = ws_[i].compute_stream;
@@ -1810,7 +1815,7 @@ Dsv41GenResult Dsv41Engine::generate(
             std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
             uint64_t vh = 0, lh = 0, cm = 0;
             get_moe_stats(vh, lh, cm);
-            const uint64_t min_cm = weights_.is_tp() ? (256ULL * weights_.num_gpus()) : 24ULL;
+            const uint64_t min_cm = weights_.is_tp() ? 192ULL : 24ULL;
             if (cm > prev_cm + min_cm) {
                 promote_hot_experts(weights_.is_tp() ? 4 : 8);
             }
@@ -1846,6 +1851,10 @@ Dsv41GenResult Dsv41Engine::generate(
             if (params.on_token && !params.on_token(nxt)) { res.aborted = true; res.finish_reason = "abort"; break; }
             if (is_stop(nxt)) { res.finish_reason = "stop"; break; }
             cur_tok = nxt;
+            if (weights_.is_tp()) {
+                prefetch_engram_reset(kv_.pos);
+                prefetch_engram_append(cur_tok);
+            }
             continue;
         }
 
@@ -1899,6 +1908,10 @@ Dsv41GenResult Dsv41Engine::generate(
             token_history_.resize(p0 + 1 + accepted);
         }
 
+        if (weights_.is_tp() && !is_stop(next_tok)) {
+            prefetch_engram_reset(kv_.pos);
+            prefetch_engram_append(next_tok);
+        }
         dspark_seed(p0, 1 + accepted, 0);
         res.spec_accepted += accepted;
         ++res.decode_steps;

@@ -305,6 +305,10 @@ void Dsv41Engine::init_tp4() {
     HF_CUDA_CHECK(cudaHostAlloc(&h_argmax_pin_,  static_cast<size_t>(head_logits_cap_) * sizeof(int32_t), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_tok_pin_,  sizeof(int32_t), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_conf_pin_, sizeof(float),   cudaHostAllocPortable));
+    for (int ei = 0; ei < 2; ++ei) {
+        HF_CUDA_CHECK(cudaHostAlloc(&h_eg_codes_pin_[ei],  static_cast<size_t>(kMaxEgPrefetch) * 24 * 256, cudaHostAllocPortable));
+        HF_CUDA_CHECK(cudaHostAlloc(&h_eg_scales_pin_[ei], static_cast<size_t>(kMaxEgPrefetch) * 24 * 8,   cudaHostAllocPortable));
+    }
 
     // Dynamic LRU per GPU sized by largest rank-sharded expert slice (~3.5 MiB for 5-tile 3bpw)
     size_t max_slot_b = 0;
@@ -351,6 +355,7 @@ void Dsv41Engine::init_tp4() {
 }
 
 void Dsv41Engine::release_tp4() {
+    flush_engram_prefetch();
     stop_tp4_pool();
     const auto& gpus = weights_.gpus();
     for (int r = 0; r < static_cast<int>(gb_.size()); ++r) {
@@ -377,7 +382,58 @@ void Dsv41Engine::release_tp4() {
     }
     if (h_embed_stage_) { cudaFreeHost(h_embed_stage_); h_embed_stage_ = nullptr; }
     if (h_argmax_pin_)  { cudaFreeHost(h_argmax_pin_);  h_argmax_pin_ = nullptr; }
+    for (int ei = 0; ei < 2; ++ei) {
+        if (h_eg_codes_pin_[ei])  { cudaFreeHost(h_eg_codes_pin_[ei]);  h_eg_codes_pin_[ei] = nullptr; }
+        if (h_eg_scales_pin_[ei]) { cudaFreeHost(h_eg_scales_pin_[ei]); h_eg_scales_pin_[ei] = nullptr; }
+    }
     tp4_comm_.release();
+}
+
+void Dsv41Engine::flush_engram_prefetch() {
+    for (int ei = 0; ei < 2; ++ei) {
+        for (int i = 0; i < kMaxEgPrefetch; ++i) {
+            if (eg_pf_batches_[ei][i]) {
+                weights_.engram_reader().wait_batch(eg_pf_batches_[ei][i]);
+                eg_pf_batches_[ei][i].reset();
+            }
+        }
+    }
+    eg_pf_pos_ = -1;
+    eg_pf_toks_.clear();
+}
+
+void Dsv41Engine::prefetch_engram_reset(int pos0) {
+    const char* env = std::getenv("NEFON_DSV41_EARLY_ENGRAM");
+    if (env && env[0] == '0') return;
+    if (!h_eg_codes_pin_[0] || !h_eg_codes_pin_[1]) return;
+    flush_engram_prefetch();
+    eg_pf_pos_ = pos0;
+}
+
+void Dsv41Engine::prefetch_engram_append(int32_t tok) {
+    if (eg_pf_pos_ < 0 || static_cast<int>(eg_pf_toks_.size()) >= kMaxEgPrefetch) return;
+    const int idx = static_cast<int>(eg_pf_toks_.size());
+    eg_pf_toks_.push_back(tok);
+    const int abs_pos = eg_pf_pos_ + idx;
+    const int back = std::min(abs_pos, 7);
+    int32_t win[8];
+    for (int k = 0; k < back; ++k) {
+        const int p = abs_pos - back + k;
+        if (p < eg_pf_pos_) {
+            win[k] = (p < static_cast<int>(token_history_.size())) ? token_history_[p] : 0;
+        } else {
+            win[k] = eg_pf_toks_[p - eg_pf_pos_];
+        }
+    }
+    win[back] = tok;
+    int64_t rows[2 * 24];
+    tokenizer_.compute_engram_rows(win, back + 1, back, 1, rows);
+    for (int ei = 0; ei < 2; ++ei) {
+        eg_pf_batches_[ei][idx] = weights_.engram_reader().submit_rows(
+            ei, rows + ei * 24, 24,
+            h_eg_codes_pin_[ei]  + static_cast<size_t>(idx) * 24 * 256,
+            h_eg_scales_pin_[ei] + static_cast<size_t>(idx) * 24 * 8);
+    }
 }
 
 void Dsv41Engine::save_spec_checkpoint_tp4(int n_tokens) {
@@ -451,25 +507,55 @@ void Dsv41Engine::run_layer_range_tp4(
     const int og_r = cfg.o_groups / 4;            // 2
     const int T_attn = std::min(T, opts_.attn_tile_t);
 
-    // Submit Engram reads once on main thread (before L0 launches on all 4 GPUs!)
+    // Submit Engram reads once on main thread (or reuse in-flight early prefetch!)
     std::shared_ptr<Dsv41EngramBatch> eg_batch[2];
+    std::shared_ptr<Dsv41EngramBatch> eg_pf_use[2][kMaxEgPrefetch];
+    bool eg_use_pf = false;
+    const uint8_t* eg_src_codes[2] = {};
+    const uint8_t* eg_src_scales[2] = {};
     const bool need_eg0 = (l_begin <= 1 && 1 < l_end_excl);
     const bool need_eg1 = (l_begin <= 14 && 14 < l_end_excl);
     if ((need_eg0 || need_eg1) && static_cast<int>(token_history_.size()) >= pos0 + T) {
-        eg_row_ids_host_.resize(static_cast<size_t>(T) * 2 * 24);
-        tokenizer_.compute_engram_rows(token_history_.data(), pos0 + T, pos0, T, eg_row_ids_host_.data());
-        for (int ei = 0; ei < 2; ++ei) {
-            if ((ei == 0 && !need_eg0) || (ei == 1 && !need_eg1)) continue;
-            eg_flat_ids_[ei].resize(static_cast<size_t>(T) * 24);
+        if (T <= kMaxEgPrefetch && eg_pf_pos_ == pos0 && static_cast<int>(eg_pf_toks_.size()) >= T &&
+            h_eg_codes_pin_[0] && h_eg_codes_pin_[1]) {
+            bool match = true;
             for (int t = 0; t < T; ++t) {
-                std::memcpy(&eg_flat_ids_[ei][static_cast<size_t>(t) * 24],
-                            &eg_row_ids_host_[(static_cast<size_t>(t) * 2 + ei) * 24], 24 * sizeof(int64_t));
+                if (eg_pf_toks_[t] != token_history_[pos0 + t]) { match = false; break; }
             }
-            eg_codes_host_[ei].resize(static_cast<size_t>(T) * 24 * 256);
-            eg_scales_host_[ei].resize(static_cast<size_t>(T) * 24 * 8);
-            eg_batch[ei] = weights_.engram_reader().submit_rows(
-                ei, eg_flat_ids_[ei].data(), T * 24,
-                eg_codes_host_[ei].data(), eg_scales_host_[ei].data());
+            if (match) {
+                eg_use_pf = true;
+                for (int ei = 0; ei < 2; ++ei) {
+                    eg_src_codes[ei]  = h_eg_codes_pin_[ei];
+                    eg_src_scales[ei] = h_eg_scales_pin_[ei];
+                    for (int t = 0; t < T; ++t) eg_pf_use[ei][t] = std::move(eg_pf_batches_[ei][t]);
+                }
+                flush_engram_prefetch();
+            }
+        }
+        if (!eg_use_pf) {
+            if (eg_pf_pos_ >= 0) flush_engram_prefetch();
+            eg_row_ids_host_.resize(static_cast<size_t>(T) * 2 * 24);
+            tokenizer_.compute_engram_rows(token_history_.data(), pos0 + T, pos0, T, eg_row_ids_host_.data());
+            const bool use_pin = (T <= kMaxEgPrefetch && h_eg_codes_pin_[0] && h_eg_codes_pin_[1]);
+            for (int ei = 0; ei < 2; ++ei) {
+                if ((ei == 0 && !need_eg0) || (ei == 1 && !need_eg1)) continue;
+                eg_flat_ids_[ei].resize(static_cast<size_t>(T) * 24);
+                for (int t = 0; t < T; ++t) {
+                    std::memcpy(&eg_flat_ids_[ei][static_cast<size_t>(t) * 24],
+                                &eg_row_ids_host_[(static_cast<size_t>(t) * 2 + ei) * 24], 24 * sizeof(int64_t));
+                }
+                uint8_t* dst_c = use_pin ? h_eg_codes_pin_[ei] : nullptr;
+                uint8_t* dst_s = use_pin ? h_eg_scales_pin_[ei] : nullptr;
+                if (!use_pin) {
+                    eg_codes_host_[ei].resize(static_cast<size_t>(T) * 24 * 256);
+                    eg_scales_host_[ei].resize(static_cast<size_t>(T) * 24 * 8);
+                    dst_c = eg_codes_host_[ei].data();
+                    dst_s = eg_scales_host_[ei].data();
+                }
+                eg_src_codes[ei] = dst_c;
+                eg_src_scales[ei] = dst_s;
+                eg_batch[ei] = weights_.engram_reader().submit_rows(ei, eg_flat_ids_[ei].data(), T * 24, dst_c, dst_s);
+            }
         }
     }
 
@@ -504,12 +590,18 @@ void Dsv41Engine::run_layer_range_tp4(
             if ((li == 1 && need_eg0) || (li == 14 && need_eg1)) {
                 const int ei = (li == 1) ? 0 : 1;
                 const int owner = Dsv41Weights::tp_engram_owner(ei);
-                if (r == owner && lw.engram.present && eg_batch[ei]) {
-                    weights_.engram_reader().wait_batch(eg_batch[ei]);
+                if (r == owner && lw.engram.present && (eg_batch[ei] || eg_use_pf)) {
+                    if (eg_use_pf) {
+                        for (int t = 0; t < T; ++t) {
+                            if (eg_pf_use[ei][t]) weights_.engram_reader().wait_batch(eg_pf_use[ei][t]);
+                        }
+                    } else {
+                        weights_.engram_reader().wait_batch(eg_batch[ei]);
+                    }
                     for (int t0 = 0; t0 < T; t0 += T_attn) {
                         const int tb = std::min(T_attn, T - t0);
-                        HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_codes,  eg_codes_host_[ei].data()  + static_cast<size_t>(t0) * 24 * 256, static_cast<size_t>(tb) * 24 * 256, cudaMemcpyHostToDevice, s));
-                        HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_scales, eg_scales_host_[ei].data() + static_cast<size_t>(t0) * 24 * 8,   static_cast<size_t>(tb) * 24 * 8,   cudaMemcpyHostToDevice, s));
+                        HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_codes,  eg_src_codes[ei]  + static_cast<size_t>(t0) * 24 * 256, static_cast<size_t>(tb) * 24 * 256, cudaMemcpyHostToDevice, s));
+                        HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_scales, eg_src_scales[ei] + static_cast<size_t>(t0) * 24 * 8,   static_cast<size_t>(tb) * 24 * 8,   cudaMemcpyHostToDevice, s));
                         launch_dsv41_engram_apply(ws_[r].cublas, lw.engram, b.eg_codes, b.eg_scales,
                                                   b.eg_e16, b.eg_kv, b.h + static_cast<size_t>(t0) * hc * H,
                                                   cfg.rms_norm_eps, tb, H, hc, s);
@@ -711,9 +803,16 @@ void Dsv41Engine::run_layer_range_tp4(
             if (do_prof && r == 0) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_moe += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tmo0).count(); }
         }
         if (do_prof && r == 0) {
-            std::printf("  [TP4 T=%d break] eg=%.2f ms | attn=%.2f ms | moe=%.2f ms\n", T, t_eg, t_attn, t_moe);
+            std::printf("  [TP4 T=%d break] eg=%.2f ms | attn=%.2f ms | moe=%.2f ms (eg_pf=%d)\n", T, t_eg, t_attn, t_moe, eg_use_pf ? 1 : 0);
         }
     });
+    if (eg_use_pf) {
+        for (int ei = 0; ei < 2; ++ei) {
+            for (int t = 0; t < T; ++t) {
+                if (eg_pf_use[ei][t]) weights_.engram_reader().wait_batch(eg_pf_use[ei][t]);
+            }
+        }
+    }
 }
 
 void Dsv41Engine::compute_head_logits_tp4(int T_rows, bool need_all_logits, std::vector<float>& host_logits) {
@@ -982,6 +1081,7 @@ void Dsv41Engine::dspark_draft_tp4(
         if (cf < opts_.dspark_conf_threshold && i > 0) break;
         out_tokens.push_back(tk);
         out_confs.push_back(cf);
+        prefetch_engram_append(tk);
         cur_prev = tk;
         if (tk == tokenizer_.eos_token_id()) break;
     }

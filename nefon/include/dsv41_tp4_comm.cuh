@@ -31,6 +31,8 @@ public:
     void init(const int gpu_ids[kRanks], int max_chunk_tokens = 4096);
     void release();
     bool initialized() const { return init_; }
+    void set_ar_bf16(bool v) { ar_bf16_ = v; }
+    bool ar_bf16() const { return ar_bf16_; }
 
     // Fast path (T <= 16, H == 5120): sums in_f32[T, H] across 4 ranks -> out_f32[T, H] (may alias in_f32).
     // Must be called for all 4 ranks without intervening host synchronizations between ranks.
@@ -62,6 +64,7 @@ public:
 private:
     bool init_ = false;
     bool hugetlb_ = false;
+    bool ar_bf16_ = false;
     int gpus_[kRanks] = {};
     size_t host_bytes_ = 0;
     void* h_base_ = nullptr;
