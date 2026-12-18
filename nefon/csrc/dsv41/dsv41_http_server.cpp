@@ -148,6 +148,11 @@ Dsv41EncodedPrompt encode_openai_request(
     case_obj["drop_thinking"] = drop_thinking;
 
     ojson msgs = body["messages"];
+    for (auto& m : msgs) {
+        if (m.is_object() && m.contains("role") && m["role"].is_string() && m["role"].get<std::string>() == "developer") {
+            m["role"] = "system";
+        }
+    }
     bool suppress_tools = false;
     if (body.contains("tool_choice") && body["tool_choice"].is_string() && body["tool_choice"].get<std::string>() == "none") {
         suppress_tools = true;

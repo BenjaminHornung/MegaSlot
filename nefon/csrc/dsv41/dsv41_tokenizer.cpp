@@ -797,7 +797,8 @@ static Dsv41ContentBlock parse_block_ojson(const ojson& b) {
 
 static Dsv41ChatMessage parse_msg_ojson(const ojson& m) {
     Dsv41ChatMessage cm;
-    cm.role = m.value("role", "user");
+    cm.role = (m.contains("role") && m["role"].is_string()) ? m["role"].get<std::string>() : "user";
+    if (cm.role == "developer") cm.role = "system";
     if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) cm.reasoning_content = m["reasoning_content"].get<std::string>();
     if (m.contains("tool_call_id") && m["tool_call_id"].is_string()) cm.tool_call_id = m["tool_call_id"].get<std::string>();
     if (m.contains("name") && m["name"].is_string()) cm.name = m["name"].get<std::string>();
@@ -888,6 +889,9 @@ Dsv41EncodedPrompt Dsv41Tokenizer::encode_chat(
     const int effort = (opts.reasoning_effort <= 0) ? 75 : std::clamp(opts.reasoning_effort, 1, 100);
 
     std::vector<Dsv41ChatMessage> msgs = input_messages;
+    for (auto& m : msgs) {
+        if (m.role == "developer") m.role = "system";
+    }
     if (!opts.tools_json.empty() && !msgs.empty() && msgs[0].tools_json.empty()) {
         msgs[0].tools_json = opts.tools_json;
     }
@@ -1005,7 +1009,18 @@ Dsv41EncodedPrompt Dsv41Tokenizer::encode_chat(
 
         if (m.role == "system") {
             if (idx > 0) pb.append_sp(kSysTok);
-            pb.append_lit(m.content);
+            if (m.has_content_blocks && m.content.empty()) {
+                bool first = true;
+                for (const auto& b : m.content_blocks) {
+                    if (b.type == "text") {
+                        if (!first) pb.append_lit("\n\n");
+                        pb.append_lit(b.text);
+                        first = false;
+                    }
+                }
+            } else {
+                pb.append_lit(m.content);
+            }
             if (!m.tools_json.empty()) {
                 ojson tarr = ojson::parse(m.tools_json);
                 if (tarr.is_array() && !tarr.empty()) {
