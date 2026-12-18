@@ -271,6 +271,30 @@ void launch_exl3_group_linear(
     cudaStream_t stream
 );
 
+// Device-resident descriptor for zero-sync / CUDA-Graph-safe grouped EXL3 linear (used by DSV41 MoE).
+// Kernels read d_op->count on device and early-exit for b >= d_op->count.
+struct Exl3DevGroupOp {
+    static constexpr int kMaxBatch = 96;
+    int count;
+    int pad;
+    const uint16_t* trellis[kMaxBatch];
+    const half*     suh[kMaxBatch];
+    const half*     svh[kMaxBatch];
+    const half*     x[kMaxBatch];
+    float*          y_f32[kMaxBatch];
+};
+
+void launch_exl3_group_linear_dev(
+    const Exl3DevGroupOp* d_op,
+    void* scratch,
+    int max_batch,
+    int K,
+    int N,
+    int bits,
+    int M,
+    cudaStream_t stream
+);
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,
