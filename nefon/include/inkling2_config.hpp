@@ -18,6 +18,7 @@ enum class ModelArch : uint8_t {
     Qwen4_35B_A3B = 0,
     Inkling2_Loop = 1,
     Qwen4Exp      = 2,
+    NemoChonk     = 3,
 };
 
 // If `model_path` is a directory containing a GGUF checkpoint (ignoring dspark/mmproj auxiliary GGUFs),
@@ -28,6 +29,10 @@ inline std::string resolve_inkling2_model_path(const std::string& model_path) {
     }
     std::error_code ec;
     if (!std::filesystem::is_directory(model_path, ec)) return model_path;
+    if (std::filesystem::exists(model_path + "/params.json", ec) &&
+        std::filesystem::exists(model_path + "/tekken.json", ec)) {
+        return model_path;
+    }
     if (std::filesystem::exists(model_path + "/config.json", ec)) {
         std::ifstream f(model_path + "/config.json");
         if (f.is_open()) {
@@ -74,6 +79,26 @@ inline ModelArch detect_model_arch(const std::string& model_path) {
             return ModelArch::Qwen4Exp;
         }
         return ModelArch::Inkling2_Loop;
+    }
+    {
+        std::ifstream pf(resolved + "/params.json");
+        if (pf.is_open()) {
+            try {
+                nlohmann::json pj;
+                pf >> pj;
+                const auto& root = (pj.contains("text_config") && pj["text_config"].is_object())
+                    ? pj["text_config"] : pj;
+                const bool has_wide_res =
+                    root.contains("wide_residual") ||
+                    (root.contains("residual") && root["residual"].is_object() &&
+                     root["residual"].contains("wide_residual"));
+                if (root.contains("hybrid_layer_pattern") &&
+                    (root.contains("gdp") || has_wide_res)) {
+                    return ModelArch::NemoChonk;
+                }
+            } catch (...) {
+            }
+        }
     }
     std::ifstream f(resolved + "/config.json");
     if (!f.is_open()) return ModelArch::Qwen4_35B_A3B;

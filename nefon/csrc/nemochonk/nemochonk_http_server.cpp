@@ -1,0 +1,2182 @@
+#include "nemochonk_http_server.hpp"
+#include "gaad_lite_drafter.hpp"
+#include "server_helpers.hpp"
+#include "think_budget.hpp"
+#ifndef NEFON_VERSION
+#define NEFON_VERSION "dev"
+#endif
+#define CPPHTTPLIB_TCP_NODELAY true
+#include "httplib.h"
+#include "json.hpp"
+#include "web_tools.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <numeric>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+
+namespace hf {
+namespace nemochonk {
+
+namespace {
+
+constexpr int kMaxSpecDraft = 8;
+
+static uint64_t splitmix64(uint64_t& x) {
+    uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static double uniform01(uint64_t& rng) {
+    return static_cast<double>(splitmix64(rng) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static std::string make_req_id(uint64_t seq) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "chatcmpl-nc-%08llx",
+                  static_cast<unsigned long long>(seq ^ static_cast<uint64_t>(std::time(nullptr))));
+    return buf;
+}
+
+static std::string make_anthropic_msg_id(uint64_t seq) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "msg_nc_%08llx",
+                  static_cast<unsigned long long>(seq ^ static_cast<uint64_t>(std::time(nullptr))));
+    return buf;
+}
+
+static ChatEncodeOptions to_nemochonk_chat_opts(const hf::ChatEncodeOptions& src) {
+    ChatEncodeOptions dst;
+    dst.add_generation_prompt = src.add_generation_prompt;
+    dst.enable_thinking = src.enable_thinking;
+    dst.reasoning_effort = src.reasoning_effort;
+    dst.preserve_thinking = src.preserve_thinking;
+    return dst;
+}
+
+static float json_float_or(const nlohmann::json& obj, const char* key, float def) {
+    auto it = obj.find(key);
+    if (it != obj.end() && it->is_number()) return it->get<float>();
+    return def;
+}
+
+static int json_int_or(const nlohmann::json& obj, const char* key, int def) {
+    auto it = obj.find(key);
+    if (it != obj.end() && it->is_number_integer()) return it->get<int>();
+    return def;
+}
+
+static bool has_stop_match(const std::string& text, const std::vector<std::string>& stops,
+                           size_t& cut_pos, std::string& matched) {
+    cut_pos = std::string::npos;
+    matched.clear();
+    for (const auto& s : stops) {
+        if (s.empty()) continue;
+        size_t pos = text.find(s);
+        if (pos != std::string::npos && (cut_pos == std::string::npos || pos < cut_pos)) {
+            cut_pos = pos;
+            matched = s;
+        }
+    }
+    return cut_pos != std::string::npos;
+}
+
+static std::vector<std::string> parse_stops(const nlohmann::json& body, const char* key) {
+    std::vector<std::string> out;
+    if (!body.contains(key)) return out;
+    const auto& s = body[key];
+    if (s.is_string()) {
+        if (!s.get<std::string>().empty()) out.push_back(s.get<std::string>());
+    } else if (s.is_array()) {
+        for (const auto& item : s) {
+            if (item.is_string() && !item.get<std::string>().empty()) {
+                out.push_back(item.get<std::string>());
+            }
+        }
+    }
+    return out;
+}
+
+static int client_think_budget(const nlohmann::json& body) {
+    const nlohmann::json* v = nullptr;
+    if (body.contains("thinking_budget")) {
+        v = &body["thinking_budget"];
+    } else if (body.contains("thinking") && body["thinking"].is_object() &&
+               body["thinking"].contains("budget_tokens")) {
+        v = &body["thinking"]["budget_tokens"];
+    }
+    return (v && v->is_number_integer()) ? std::max(0, v->get<int>()) : 0;
+}
+
+static void set_prefix_hit_headers(httplib::Response& res, size_t prompt_tokens, size_t hit_tokens) {
+    res.set_header("X-Nefon-Prefix-Hit", std::to_string(hit_tokens));
+    res.set_header("X-Nefon-Prefix-Prompt", std::to_string(prompt_tokens));
+    res.set_header("X-Nefon-Prefix-Class", prefix_hit_class_name(classify_prefix_hit(prompt_tokens, hit_tokens)));
+}
+
+struct BusyGuard {
+    std::atomic<bool>& flag;
+    explicit BusyGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
+    ~BusyGuard() { flag.store(false); }
+};
+
+// ============================================================================
+// C++20 Concept-Guided Adapters for NemoChonkEngine Contract
+// ============================================================================
+
+template <typename Eng>
+size_t engine_prefix_match_len(const Eng& eng,
+                               const std::vector<int32_t>& ids32,
+                               const std::vector<int64_t>& ids64) {
+    if constexpr (requires { eng.prefix_match_len(ids32.data(), static_cast<int>(ids32.size())); }) {
+        return static_cast<size_t>(eng.prefix_match_len(ids32.data(), static_cast<int>(ids32.size())));
+    } else if constexpr (requires { eng.prefix_match_len(ids64.data(), static_cast<int>(ids64.size())); }) {
+        return static_cast<size_t>(eng.prefix_match_len(ids64.data(), static_cast<int>(ids64.size())));
+    } else if constexpr (requires { eng.prefix_match_len(ids64.data(), ids64.size()); }) {
+        return static_cast<size_t>(eng.prefix_match_len(ids64.data(), ids64.size()));
+    } else if constexpr (requires { eng.prefix_match_len(ids32); }) {
+        return static_cast<size_t>(eng.prefix_match_len(ids32));
+    } else {
+        return static_cast<size_t>(eng.prefix_match_len(ids64));
+    }
+}
+
+template <typename Eng>
+int32_t engine_eval_prefill(Eng& eng,
+                            const int32_t* ptr32,
+                            const int64_t* ptr64,
+                            int n,
+                            int start_pos,
+                            bool return_logits,
+                            bool& got_logits) {
+    got_logits = return_logits;
+    auto run_fn = [&](auto&& fn) -> int32_t {
+        using Ret = decltype(fn(return_logits));
+        if constexpr (std::is_void_v<Ret>) {
+            got_logits = true;
+            fn(true);
+            return -1;
+        } else {
+            return static_cast<int32_t>(fn(return_logits));
+        }
+    };
+    if constexpr (requires { eng.eval_prefill(ptr64, n, start_pos, std::function<bool()>{}); }) {
+        got_logits = true;
+        eng.eval_prefill(ptr64, n, start_pos, nullptr);
+        return -1;
+    } else if constexpr (requires { eng.eval_prefill(ptr32, n, start_pos, return_logits); }) {
+        return run_fn([&](bool rl) { return eng.eval_prefill(ptr32, n, start_pos, rl); });
+    } else if constexpr (requires { eng.eval_prefill(ptr64, n, start_pos, return_logits); }) {
+        return run_fn([&](bool rl) { return eng.eval_prefill(ptr64, n, start_pos, rl); });
+    } else if constexpr (requires { eng.eval_prefill(ptr32, n, return_logits); }) {
+        return run_fn([&](bool rl) { return eng.eval_prefill(ptr32, n, rl); });
+    } else if constexpr (requires { eng.eval_prefill(ptr64, n, return_logits); }) {
+        return run_fn([&](bool rl) { return eng.eval_prefill(ptr64, n, rl); });
+    } else {
+        std::vector<int32_t> v32(ptr32, ptr32 + n);
+        if constexpr (requires { eng.eval_prefill(v32, start_pos, return_logits); }) {
+            return run_fn([&](bool rl) { return eng.eval_prefill(v32, start_pos, rl); });
+        } else if constexpr (requires { eng.eval_prefill(v32, return_logits); }) {
+            return run_fn([&](bool rl) { return eng.eval_prefill(v32, rl); });
+        } else {
+            std::vector<int64_t> v64(ptr64, ptr64 + n);
+            return run_fn([&](bool rl) { return eng.eval_prefill(v64, rl); });
+        }
+    }
+}
+
+template <typename Eng>
+int engine_draft_mtp(Eng& eng, int64_t last_tok, int pos, int max_k, int32_t* out32) {
+    if (max_k <= 0) return 0;
+    if constexpr (requires { eng.draft_mtp(static_cast<int32_t>(last_tok), pos, max_k, out32); }) {
+        return static_cast<int>(eng.draft_mtp(static_cast<int32_t>(last_tok), pos, max_k, out32));
+    } else if constexpr (requires { eng.draft_mtp(last_tok, pos, max_k, static_cast<int64_t*>(nullptr)); }) {
+        std::vector<int64_t> tmp64(static_cast<size_t>(max_k));
+        int n = static_cast<int>(eng.draft_mtp(last_tok, pos, max_k, tmp64.data()));
+        const int take = std::clamp(n, 0, max_k);
+        for (int i = 0; i < take; ++i) out32[i] = static_cast<int32_t>(tmp64[static_cast<size_t>(i)]);
+        return take;
+    } else if constexpr (requires(std::vector<int32_t>& v) { eng.draft_mtp(static_cast<int32_t>(last_tok), pos, max_k, v); }) {
+        std::vector<int32_t> tmp32;
+        int n = static_cast<int>(eng.draft_mtp(static_cast<int32_t>(last_tok), pos, max_k, tmp32));
+        const int take = std::clamp(std::min(n, static_cast<int>(tmp32.size())), 0, max_k);
+        for (int i = 0; i < take; ++i) out32[i] = tmp32[static_cast<size_t>(i)];
+        return take;
+    } else {
+        std::vector<int64_t> tmp64;
+        int n = static_cast<int>(eng.draft_mtp(last_tok, pos, max_k, tmp64));
+        const int take = std::clamp(std::min(n, static_cast<int>(tmp64.size())), 0, max_k);
+        for (int i = 0; i < take; ++i) out32[i] = static_cast<int32_t>(tmp64[static_cast<size_t>(i)]);
+        return take;
+    }
+}
+
+struct VerifyOut {
+    int32_t accepted[kMaxSpecDraft] = {};
+    int n_accepted = 0;
+    int32_t next_tok = 0;
+};
+
+template <typename Eng>
+VerifyOut engine_verify_draft(Eng& eng,
+                              int64_t pending,
+                              const int32_t* draft32,
+                              int k,
+                              int pre_pos,
+                              bool return_logits) {
+    VerifyOut out;
+    auto invoke = [&]() {
+        if constexpr (requires { eng.verify_draft_tokens(static_cast<int32_t>(pending), draft32, k, return_logits); }) {
+            return eng.verify_draft_tokens(static_cast<int32_t>(pending), draft32, k, return_logits);
+        } else if constexpr (requires { eng.verify_draft_tokens(pending, static_cast<const int64_t*>(nullptr), k, return_logits); }) {
+            std::vector<int64_t> d64(draft32, draft32 + k);
+            return eng.verify_draft_tokens(pending, d64.data(), k, return_logits);
+        } else if constexpr (requires { eng.verify_draft_tokens(static_cast<int32_t>(pending), std::vector<int32_t>{}, k, return_logits); }) {
+            std::vector<int32_t> d32(draft32, draft32 + k);
+            return eng.verify_draft_tokens(static_cast<int32_t>(pending), d32, k, return_logits);
+        } else {
+            std::vector<int64_t> d64(draft32, draft32 + k);
+            return eng.verify_draft_tokens(pending, d64, k, return_logits);
+        }
+    };
+
+    auto vr = invoke();
+    using R = decltype(vr);
+    if constexpr (std::is_integral_v<R>) {
+        out.next_tok = static_cast<int32_t>(vr);
+        out.n_accepted = std::clamp(eng.current_seq_len() - pre_pos - 1, 0, k);
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[i] = draft32[i];
+        }
+    } else if constexpr (requires { vr.tokens; vr.count; }) {
+        const int cnt = std::max(1, vr.count);
+        if constexpr (requires { vr.n_accepted; }) {
+            out.n_accepted = std::clamp(static_cast<int>(vr.n_accepted), 0, std::min(k, cnt - 1));
+        } else {
+            out.n_accepted = std::clamp(cnt - 1, 0, k);
+        }
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[i] = static_cast<int32_t>(vr.tokens[i]);
+        }
+        out.next_tok = static_cast<int32_t>(vr.tokens[cnt - 1]);
+    } else if constexpr (requires { vr.accepted; vr.next_token; }) {
+        out.n_accepted = std::clamp(static_cast<int>(vr.accepted), 0, k);
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[i] = draft32[i];
+        }
+        out.next_tok = static_cast<int32_t>(vr.next_token);
+    } else if constexpr (requires { vr.n_accepted; vr.next_token; }) {
+        out.n_accepted = std::clamp(static_cast<int>(vr.n_accepted), 0, k);
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[i] = draft32[i];
+        }
+        out.next_tok = static_cast<int32_t>(vr.next_token);
+    } else if constexpr (requires { vr.n_accepted; vr.next_tok; }) {
+        out.n_accepted = std::clamp(static_cast<int>(vr.n_accepted), 0, k);
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[i] = draft32[i];
+        }
+        out.next_tok = static_cast<int32_t>(vr.next_tok);
+    } else if constexpr (requires { vr.size(); vr[0]; }) {
+        const int cnt = std::max(1, static_cast<int>(vr.size()));
+        out.n_accepted = std::clamp(cnt - 1, 0, k);
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[i] = static_cast<int32_t>(vr[static_cast<size_t>(i)]);
+        }
+        out.next_tok = static_cast<int32_t>(vr[static_cast<size_t>(cnt - 1)]);
+    }
+    return out;
+}
+
+template <typename Eng>
+void engine_try_load_session(Eng& eng, const std::string& path) {
+    if (path.empty()) return;
+    if constexpr (requires { eng.load_session(path); }) {
+        (void)eng.load_session(path);
+    }
+}
+
+template <typename Eng>
+void engine_try_save_session(Eng& eng, const std::string& path) {
+    if (path.empty()) return;
+    if constexpr (requires { eng.save_session(path); }) {
+        (void)eng.save_session(path);
+    }
+}
+
+struct ExtractedMoeStats {
+    uint64_t vram_hits = 0;
+    uint64_t ram_misses = 0;
+    uint64_t nvme_misses = 0;
+    uint64_t dma_bytes = 0;
+    uint64_t s2_redirects = 0;
+    uint64_t tail_skips = 0;
+    uint64_t m1_graphs = 0;
+    uint64_t shortcut_overlaps = 0;
+    size_t vram_bytes = 0;
+    size_t ram_bytes = 0;
+    size_t nvme_bytes = 0;
+    int total_experts = 0;
+    int vram_slots = 0;
+    int ram_experts = 0;
+};
+
+template <typename Eng>
+ExtractedMoeStats get_moe_stats(const Eng& eng) {
+    ExtractedMoeStats s;
+    const auto ms = eng.moe_stats();
+    if constexpr (requires { ms.hits_vram; }) s.vram_hits = ms.hits_vram;
+    else if constexpr (requires { ms.vram_hits; }) s.vram_hits = ms.vram_hits;
+    if constexpr (requires { ms.hits_ram; }) s.ram_misses = ms.hits_ram;
+    else if constexpr (requires { ms.ram_misses; }) s.ram_misses = ms.ram_misses;
+    else if constexpr (requires { ms.ram_hits; }) s.ram_misses = ms.ram_hits;
+    if constexpr (requires { ms.hits_nvme; }) s.nvme_misses = ms.hits_nvme;
+    else if constexpr (requires { ms.nvme_misses; }) s.nvme_misses = ms.nvme_misses;
+    if constexpr (requires { ms.dma_bytes; }) s.dma_bytes = ms.dma_bytes;
+    if constexpr (requires { ms.s2_redirects; }) s.s2_redirects = ms.s2_redirects;
+    if constexpr (requires { ms.tail_skips; }) s.tail_skips = ms.tail_skips;
+    if constexpr (requires { ms.m1_graphs; }) s.m1_graphs = ms.m1_graphs;
+    if constexpr (requires { ms.shortcut_overlaps; }) s.shortcut_overlaps = ms.shortcut_overlaps;
+    if constexpr (requires { ms.vram_bytes; }) s.vram_bytes = ms.vram_bytes;
+    if constexpr (requires { ms.ram_bytes; }) s.ram_bytes = ms.ram_bytes;
+    if constexpr (requires { ms.nvme_bytes; }) s.nvme_bytes = ms.nvme_bytes;
+    if constexpr (requires { ms.total_experts; }) s.total_experts = ms.total_experts;
+    if constexpr (requires { ms.vram_slots; }) s.vram_slots = ms.vram_slots;
+    if constexpr (requires { ms.ram_experts; }) s.ram_experts = ms.ram_experts;
+    return s;
+}
+
+struct ExtractedPrefixStats {
+    bool enabled = false;
+    int live_slots = 0;
+    int max_slots = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t saves = 0;
+    size_t cached_tokens = 0;
+    size_t saved_tokens = 0;
+    size_t evictions = 0;
+    size_t disk_hits = 0;
+    size_t ram_bytes = 0;
+};
+
+template <typename Eng>
+ExtractedPrefixStats get_prefix_stats(const Eng& eng) {
+    ExtractedPrefixStats s;
+    const auto ps = eng.prefix_cache_stats();
+    if constexpr (requires { ps.enabled; }) s.enabled = ps.enabled;
+    if constexpr (requires { ps.live_slots; }) s.live_slots = ps.live_slots;
+    if constexpr (requires { ps.max_slots; }) s.max_slots = ps.max_slots;
+    if constexpr (requires { ps.hits; }) s.hits = ps.hits;
+    if constexpr (requires { ps.misses; }) s.misses = ps.misses;
+    if constexpr (requires { ps.saves; }) s.saves = ps.saves;
+    if constexpr (requires { ps.cached_tokens; }) s.cached_tokens = ps.cached_tokens;
+    if constexpr (requires { ps.saved_tokens; }) s.saved_tokens = ps.saved_tokens;
+    if constexpr (requires { ps.evictions; }) s.evictions = ps.evictions;
+    if constexpr (requires { ps.disk_hits; }) s.disk_hits = ps.disk_hits;
+    if constexpr (requires { ps.ram_bytes; }) s.ram_bytes = ps.ram_bytes;
+    return s;
+}
+
+// ============================================================================
+// ThinkBudget & ToolChoiceForce (Mistral-5 [THINK]..[/THINK] & [TOOL_CALLS])
+// ============================================================================
+
+struct ThinkBudget {
+    bool enabled = false;
+    bool in_think = false;
+    int limit = 0; // 0 = unlimited (still tracks `used` for reasoning_tokens metric)
+    int used = 0;
+    int64_t open_id = 34;
+    int64_t close_id = 35;
+    std::vector<int64_t> forced;
+    bool fired = false;
+
+    static ThinkBudget make(bool thinking_enabled,
+                            int cfg_budget,
+                            int client_budget,
+                            int max_tokens,
+                            const TekkenTokenizer& tok) {
+        ThinkBudget b;
+        if (!thinking_enabled) return b;
+        b.enabled = true;
+        b.open_id = tok.think_open_id();
+        b.close_id = tok.think_close_id();
+        const int lim = think_limit(cfg_budget, client_budget, max_tokens);
+        if (lim <= 0) return b;
+        b.limit = lim;
+        const char* close_phrase = (max_tokens <= 256)
+            ? "\n[/THINK]"
+            : "\n\nI have reached my thinking budget, so I will stop reasoning here and act on what I have.\n[/THINK]";
+        b.forced = tok.tokenize_segment(close_phrase, /*allow_special=*/true);
+        return b;
+    }
+
+    void observe(int64_t t) {
+        if (!enabled) return;
+        if (t == open_id) {
+            in_think = true;
+        } else if (t == close_id) {
+            in_think = false;
+        } else if (in_think) {
+            ++used;
+        }
+    }
+
+    bool due() const { return enabled && in_think && limit > 0 && used >= limit; }
+
+    template <class EvalNextFn, class EmitFn>
+    bool force_close(NemoChonkEngine& eng,
+                     int64_t& pending,
+                     int max_ctx,
+                     EvalNextFn&& eval_next,
+                     EmitFn&& emit,
+                     const std::vector<int64_t>* extra_after = nullptr) {
+        in_think = false;
+        fired = true;
+        std::vector<int64_t> seq;
+        seq.reserve(forced.size() + 1 + (extra_after ? extra_after->size() : 0));
+        seq.push_back(pending);
+        seq.insert(seq.end(), forced.begin(), forced.end());
+        if (extra_after) seq.insert(seq.end(), extra_after->begin(), extra_after->end());
+        if (eng.current_seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true;
+
+        int64_t next_tok = 0;
+        for (size_t i = 0; i < seq.size(); ++i) {
+            const bool is_last = (i + 1 == seq.size());
+            next_tok = eval_next(seq[i], eng.current_seq_len(), is_last);
+        }
+        for (int64_t t : forced) {
+            if (!emit(t)) return false;
+        }
+        if (extra_after) {
+            for (int64_t t : *extra_after) {
+                if (!emit(t)) return false;
+            }
+        }
+        pending = next_tok;
+        return emit(pending);
+    }
+};
+
+struct ToolChoiceForce {
+    bool waiting_close = false;
+    bool triggered = false;
+    int64_t open_id = 34;
+    int64_t close_id = 35;
+    std::vector<int64_t> tokens;
+
+    static ToolChoiceForce make(bool thinking_enabled,
+                                const std::vector<int64_t>& forced_ids,
+                                const TekkenTokenizer& tok) {
+        ToolChoiceForce f;
+        if (thinking_enabled && !forced_ids.empty()) {
+            f.waiting_close = true;
+            f.open_id = tok.think_open_id();
+            f.close_id = tok.think_close_id();
+            f.tokens = forced_ids;
+        }
+        return f;
+    }
+
+    bool active() const { return waiting_close; }
+    bool due() const { return triggered; }
+
+    void observe(int64_t tok_id, int emitted_count) {
+        if (!waiting_close) return;
+        if (tok_id == close_id) {
+            waiting_close = false;
+            triggered = true;
+        } else if (emitted_count == 1 && tok_id != open_id) {
+            // Model skipped [THINK] on token 0; do not wait indefinitely for [/THINK].
+            waiting_close = false;
+        }
+    }
+
+    const std::vector<int64_t>* consume_for_think_close() {
+        if (!waiting_close) return nullptr;
+        waiting_close = false;
+        triggered = false;
+        return &tokens;
+    }
+
+    template <class EvalNextFn, class EmitFn>
+    bool inject(NemoChonkEngine& eng,
+                int64_t& pending,
+                int max_ctx,
+                EvalNextFn&& eval_next,
+                EmitFn&& emit) {
+        triggered = false;
+        if (tokens.empty()) return true;
+        std::vector<int64_t> seq;
+        seq.reserve(tokens.size() + 1);
+        seq.push_back(pending);
+        seq.insert(seq.end(), tokens.begin(), tokens.end());
+        if (eng.current_seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true;
+
+        int64_t next_tok = 0;
+        for (size_t i = 0; i < seq.size(); ++i) {
+            const bool is_last = (i + 1 == seq.size());
+            next_tok = eval_next(seq[i], eng.current_seq_len(), is_last);
+        }
+        for (int64_t t : tokens) {
+            if (!emit(t)) return false;
+        }
+        pending = next_tok;
+        return emit(pending);
+    }
+};
+
+// Prompt-lookup N-gram drafter over integer token history (4-gram then 3-gram).
+static int draft_ngram_tokens(
+    const std::vector<int64_t>& history,
+    int max_draft,
+    int32_t* out_draft)
+{
+    const int n_hist = static_cast<int>(history.size());
+    if (n_hist < 4 || max_draft <= 0) return 0;
+    for (int ng = 4; ng >= 3; --ng) {
+        if (n_hist < ng + 1) continue;
+        const int start_i = std::max(0, n_hist - 4096);
+        for (int i = n_hist - ng - 1; i >= start_i; --i) {
+            bool match = true;
+            for (int j = 0; j < ng; ++j) {
+                if (history[static_cast<size_t>(i + j)] != history[static_cast<size_t>(n_hist - ng + j)]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                const int avail = std::min(max_draft, n_hist - (i + ng));
+                for (int k = 0; k < avail; ++k) {
+                    out_draft[k] = static_cast<int32_t>(history[static_cast<size_t>(i + ng + k)]);
+                }
+                return avail;
+            }
+        }
+    }
+    return 0;
+}
+
+static GaaDLiteDrafter make_gaad_drafter(const TekkenTokenizer& tok,
+                                         const nlohmann::json& tools,
+                                         const std::string& forced_tool_name,
+                                         bool enabled) {
+    if (!enabled || !gaad_lite_enabled() || !tools.is_array() || tools.empty()) {
+        return GaaDLiteDrafter{};
+    }
+    return GaaDLiteDrafter(
+        GaaDLiteDrafter::extract_tools(tools),
+        [&tok](const std::string& text) -> std::vector<int> {
+            const std::vector<int64_t> ids = tok.tokenize_segment(text, /*allow_special=*/true);
+            return std::vector<int>(ids.begin(), ids.end());
+        },
+        forced_tool_name);
+}
+
+// Incremental SSE parser for Mistral-5 [TOOL_CALLS]name[ARGS]{...} blocks.
+// Only active when tools are provided; otherwise passes all content straight through.
+class Mistral5ToolCallStreamParser {
+public:
+    Mistral5ToolCallStreamParser(const nlohmann::json& tools,
+                                 std::string id_prefix,
+                                 bool enabled,
+                                 int max_tools = 0)
+        : tools_(tools), id_prefix_(std::move(id_prefix)), enabled_(enabled), max_tools_(max_tools) {}
+
+    template <typename EmitContentFn, typename EmitToolFn>
+    void feed(const std::string& delta, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
+        if (!enabled_) {
+            if (!delta.empty()) on_content(delta);
+            return;
+        }
+        if (reached_tool_cap()) return;
+
+        static constexpr std::string_view kTc = "[TOOL_CALLS]";
+        static constexpr std::string_view kArgs = "[ARGS]";
+        buf_ += delta;
+
+        while (!buf_.empty()) {
+            if (reached_tool_cap()) {
+                buf_.clear();
+                in_call_ = false;
+                break;
+            }
+            if (!in_call_) {
+                size_t pos = buf_.find(kTc);
+                if (pos != std::string::npos) {
+                    if (pos > 0) on_content(buf_.substr(0, pos));
+                    buf_.erase(0, pos);
+                    in_call_ = true;
+                    continue;
+                }
+                size_t safe = buf_.size();
+                for (size_t k = std::min(kTc.size() - 1, buf_.size()); k >= 1; --k) {
+                    if (buf_.compare(buf_.size() - k, k, kTc.data(), k) == 0) {
+                        safe = buf_.size() - k;
+                        break;
+                    }
+                }
+                if (safe > 0) {
+                    on_content(buf_.substr(0, safe));
+                    buf_.erase(0, safe);
+                }
+                break;
+            }
+
+            // in_call_: buf_ starts with "[TOOL_CALLS]"
+            size_t args_pos = buf_.find(kArgs, kTc.size());
+            if (args_pos == std::string::npos) {
+                size_t next_tc = buf_.find(kTc, kTc.size());
+                if (next_tc != std::string::npos) {
+                    on_content(buf_.substr(0, next_tc));
+                    buf_.erase(0, next_tc);
+                    continue;
+                }
+                break;
+            }
+
+            const size_t after_args = args_pos + kArgs.size();
+            size_t json_start = 0;
+            size_t json_end = find_balanced_json_end(buf_, after_args, json_start);
+            if (json_end == std::string::npos) {
+                size_t next_tc = buf_.find(kTc, after_args);
+                if (next_tc != std::string::npos) {
+                    std::string tail = trim_ascii_ws(buf_.substr(after_args, next_tc - after_args));
+                    if (tail.empty()) {
+                        emit_parsed_block(buf_.substr(0, next_tc), on_content, on_tool);
+                        buf_.erase(0, next_tc);
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            std::string block = buf_.substr(0, json_end);
+            buf_.erase(0, json_end);
+            in_call_ = false;
+            emit_parsed_block(block, on_content, on_tool);
+        }
+    }
+
+    template <typename EmitContentFn, typename EmitToolFn>
+    void finish(EmitContentFn&& on_content, EmitToolFn&& on_tool) {
+        if (!enabled_ || buf_.empty() || reached_tool_cap()) {
+            buf_.clear();
+            in_call_ = false;
+            return;
+        }
+        if (!in_call_) {
+            on_content(buf_);
+        } else {
+            emit_parsed_block(buf_, on_content, on_tool);
+        }
+        buf_.clear();
+        in_call_ = false;
+    }
+
+    bool emitted_any_tool() const { return tool_idx_ > 0; }
+    bool reached_tool_cap() const { return max_tools_ > 0 && tool_idx_ >= max_tools_; }
+    bool is_buffering() const { return in_call_; }
+
+private:
+    static size_t find_balanced_json_end(std::string_view s, size_t start, size_t& out_json_start) {
+        size_t i = start;
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+        if (i >= s.size() || (s[i] != '{' && s[i] != '[')) return std::string::npos;
+        out_json_start = i;
+        const char open_ch = s[i];
+        const char close_ch = (open_ch == '{') ? '}' : ']';
+        int depth = 0;
+        bool in_str = false;
+        bool escape = false;
+        for (; i < s.size(); ++i) {
+            const char c = s[i];
+            if (in_str) {
+                if (escape) escape = false;
+                else if (c == '\\') escape = true;
+                else if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') in_str = true;
+            else if (c == open_ch) ++depth;
+            else if (c == close_ch) {
+                --depth;
+                if (depth == 0) return i + 1;
+            }
+        }
+        return std::string::npos;
+    }
+
+    template <typename EmitContentFn, typename EmitToolFn>
+    void emit_parsed_block(const std::string& block, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
+        std::string clean;
+        nlohmann::json parsed;
+        Mistral5StreamParser::parse_tool_calls(block, clean, parsed, tools_, id_prefix_);
+        if (parsed.is_array() && !parsed.empty()) {
+            for (auto& tc : parsed) {
+                if (reached_tool_cap()) break;
+                tc["index"] = tool_idx_;
+                tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
+                ++tool_idx_;
+                on_tool(tc);
+            }
+        } else if (!clean.empty()) {
+            on_content(clean);
+        }
+    }
+
+    nlohmann::json tools_;
+    std::string id_prefix_;
+    bool enabled_ = true;
+    int max_tools_ = 0;
+    std::string buf_;
+    bool in_call_ = false;
+    int tool_idx_ = 0;
+};
+
+static std::string build_mistral5_forced_prefix(const ToolChoiceSpec& tc_spec,
+                                                const TekkenTokenizer& tok,
+                                                std::vector<int64_t>& out_ids) {
+    out_ids.clear();
+    if (!tc_spec.forces_tool()) return {};
+    if (tc_spec.mode == ToolChoiceMode::Named && !tc_spec.function_name.empty()) {
+        auto p1 = tok.tokenize_segment("[TOOL_CALLS]", /*allow_special=*/true);
+        auto p2 = tok.tokenize_segment(tc_spec.function_name, /*allow_special=*/false);
+        auto p3 = tok.tokenize_segment("[ARGS]", /*allow_special=*/true);
+        out_ids.insert(out_ids.end(), p1.begin(), p1.end());
+        out_ids.insert(out_ids.end(), p2.begin(), p2.end());
+        out_ids.insert(out_ids.end(), p3.begin(), p3.end());
+        return "[TOOL_CALLS]" + tc_spec.function_name + "[ARGS]";
+    }
+    out_ids = tok.tokenize_segment("[TOOL_CALLS]", /*allow_special=*/true);
+    return "[TOOL_CALLS]";
+}
+
+static void parse_mistral5_non_stream(
+    const std::string& raw_text,
+    bool tools_enabled,
+    bool allow_parallel_tools,
+    const nlohmann::json& tools,
+    const std::string& id_prefix,
+    std::string& out_reasoning,
+    std::string& out_clean_content,
+    nlohmann::json& out_tool_calls)
+{
+    if (tools_enabled) {
+        Mistral5StreamParser::parse_response(raw_text, out_reasoning, out_clean_content, out_tool_calls, id_prefix);
+        enforce_tool_call_cap(out_tool_calls, allow_parallel_tools);
+        (void)tools;
+    } else {
+        out_tool_calls = nlohmann::json::array();
+        Mistral5StreamParser sp(false);
+        auto [r1, c1] = sp.feed(raw_text);
+        auto [r2, c2] = sp.finish();
+        out_reasoning = trim_ascii_ws(r1 + r2);
+        std::string body = c1 + c2;
+        static constexpr std::string_view kEos = "</s>";
+        while (body.size() >= kEos.size() &&
+               body.compare(body.size() - kEos.size(), kEos.size(), kEos) == 0) {
+            body.resize(body.size() - kEos.size());
+        }
+        out_clean_content = trim_ascii_ws(body);
+    }
+}
+
+} // namespace
+
+std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& snap) {
+    const uint64_t tot_lookups = snap.moe.hits_vram + snap.moe.hits_ram + snap.moe.hits_nvme;
+    const double hit_rate = (tot_lookups > 0) ? (double(snap.moe.hits_vram) / double(tot_lookups)) : 0.0;
+    const uint64_t out_toks = snap.output_tokens_total;
+    const uint64_t reas_toks = snap.reasoning_tokens_total;
+
+    std::string o;
+    o.reserve(4096);
+    char buf[512];
+    auto metric = [&](const char* type, const char* name, const char* help, double v) {
+        const int n = std::snprintf(
+            buf, sizeof buf,
+            "# HELP nefon_%s %s\n# TYPE nefon_%s %s\nnefon_%s %.17g\n",
+            name, help, name, type, name, v);
+        if (n > 0) {
+            o.append(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+        }
+    };
+
+    metric("counter", "requests_total", "Requests accepted for generation.", double(snap.requests_total));
+    metric("counter", "requests_completed_total", "Requests that ran to completion.", double(snap.requests_completed_total));
+    metric("counter", "errors_total", "Rejected or failed requests.", double(snap.errors_total));
+    metric("counter", "requests_cancelled_total", "Requests cancelled by a client disconnect mid-run.", double(snap.requests_cancelled_total));
+    metric("counter", "requests_zero_output_total", "Completed requests with no output token.", double(snap.requests_zero_output_total));
+    metric("counter", "prompt_tokens_total", "Prompt tokens received.", double(snap.prompt_tokens_total));
+    metric("counter", "prefix_hit_tokens_total", "Prompt tokens restored from cache instead of prefilled.", double(snap.prefix_hit_tokens_total));
+    metric("counter", "prefix_full_hits_total", "Requests classified as full prefix hits.", double(snap.prefix_full_hits_total));
+    metric("counter", "prefix_cold_total", "Requests classified as cold prefix misses.", double(snap.prefix_cold_total));
+    metric("counter", "prefix_mismatch_early_total", "Requests classified as early prefix mismatch.", double(snap.prefix_mismatch_early_total));
+    metric("counter", "prefix_mismatch_late_total", "Requests classified as late prefix mismatch.", double(snap.prefix_mismatch_late_total));
+    metric("counter", "output_tokens_total", "Tokens generated.", double(out_toks));
+    metric("counter", "reasoning_tokens_total", "Generated tokens inside [THINK] blocks.", double(reas_toks));
+    metric("counter", "content_tokens_total", "Generated tokens outside [THINK] blocks.", double(out_toks >= reas_toks ? out_toks - reas_toks : 0));
+    metric("counter", "prefill_seconds_total", "Time from request start to the first token.", snap.prefill_seconds_total);
+    metric("counter", "decode_seconds_total", "Decode time after the first token.", snap.decode_seconds_total);
+    metric("counter", "decode_tokens_total", "Tokens produced in decode_seconds_total.", double(snap.decode_tokens_total));
+    metric("counter", "spec_steps_total", "Speculative decode steps.", double(snap.spec_steps_total));
+    metric("counter", "spec_accepted_tokens_total", "Draft tokens accepted over all speculative steps.", double(snap.spec_accepted_tokens_total));
+    metric("counter", "m1_steps_total", "Plain single-token decode steps.", double(snap.m1_steps_total));
+    metric("counter", "think_budget_forced_total", "Requests whose reasoning was cut by the thinking budget.", double(snap.think_budget_forced_total));
+
+    metric("gauge", "busy", "1 while a request is generating.", snap.busy ? 1.0 : 0.0);
+    metric("gauge", "seq_len", "Live sequence length in engine.", double(snap.seq_len));
+    metric("gauge", "effective_max_context_tokens", "Context limit in effect.", double(snap.effective_max_context_tokens));
+    metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(snap.device_memory_used_bytes));
+    metric("gauge", "device_memory_total_bytes", "Device memory total.", double(snap.device_memory_total_bytes));
+
+    // MoE 3-tier pool telemetry (VRAM / Host RAM / NVMe mmap + S2-MoE & tail-skip)
+    metric("gauge", "moe_vram_hit_rate", "Tier-0 VRAM MoE expert cache hit rate.", hit_rate);
+    metric("counter", "moe_vram_hits_total", "Tier-0 VRAM MoE expert cache hits.", double(snap.moe.hits_vram));
+    metric("counter", "moe_ram_hits_total", "Tier-1 host RAM MoE expert cache hits.", double(snap.moe.hits_ram));
+    metric("counter", "moe_nvme_hits_total", "Tier-2 NVMe mmap MoE expert cache hits.", double(snap.moe.hits_nvme));
+    metric("counter", "moe_s2_redirects_total", "S2-MoE verify-time tail expert redirects to VRAM.", double(snap.moe.s2_redirects));
+    metric("counter", "moe_tail_skips_total", "Low-weight MoE tail expert skips.", double(snap.moe.tail_skips));
+    metric("counter", "moe_dma_bytes_total", "Host-to-device MoE expert DMA bytes transferred.", double(snap.moe.dma_bytes));
+    metric("counter", "moe_m1_graphs_total", "M=1 HIP/CUDA graph decode step launches.", double(snap.moe.m1_graphs));
+    metric("counter", "moe_shortcut_overlaps_total", "Shortcut-MoE overlap launches.", double(snap.moe.shortcut_overlaps));
+    metric("gauge", "moe_vram_slots", "Total Tier-0 VRAM MoE expert slots across all layers.", double(snap.moe.vram_slots));
+    metric("gauge", "moe_total_experts", "Total MoE experts managed across all layers.", double(snap.moe.total_experts));
+    metric("gauge", "moe_ram_experts", "MoE experts resident in Tier-1 host RAM pool.", double(snap.moe.ram_experts));
+    metric("gauge", "moe_vram_bytes", "Tier-0 VRAM MoE expert cache capacity in bytes.", double(snap.moe.vram_bytes));
+    metric("gauge", "moe_ram_bytes", "Tier-1 host RAM MoE expert cache size in bytes.", double(snap.moe.ram_bytes));
+    metric("gauge", "moe_nvme_bytes", "Total MoE expert weight footprint in NVMe mmap in bytes.", double(snap.moe.nvme_bytes));
+
+    // KV & recurrent state quantization + host prefix cache telemetry
+    metric("gauge", "kv_mode_k4v2", "1 when NemoChonk DSA KV cache uses K4V2 quantization (0 for FP8).", snap.kv_mode == NemoChonkKvMode::K4V2 ? 1.0 : 0.0);
+    metric("gauge", "statetier_int8", "1 when GDP StateTier INT8 compression is enabled.", snap.statetier_int8 ? 1.0 : 0.0);
+    metric("counter", "prefix_cache_hits_total", "NemoChonk host prefix cache block hits.", double(snap.prefix_cache.hits));
+    metric("counter", "prefix_cache_misses_total", "NemoChonk host prefix cache block misses.", double(snap.prefix_cache.misses));
+    metric("gauge", "prefix_cache_cached_tokens", "Tokens currently cached in NemoChonk prefix KV ring.", double(snap.prefix_cache.cached_tokens));
+    metric("counter", "prefix_cache_saved_tokens_total", "Cumulative prompt tokens saved by NemoChonk prefix cache.", double(snap.prefix_cache.saved_tokens));
+    metric("counter", "prefix_cache_evictions_total", "NemoChonk prefix cache evictions.", double(snap.prefix_cache.evictions));
+    metric("counter", "prefix_cache_disk_hits_total", "NemoChonk prefix disk spill hits.", double(snap.prefix_cache.disk_hits));
+    return o;
+}
+
+NemoChonkHttpServer::NemoChonkHttpServer(
+    NemoChonkEngine& engine,
+    const TekkenTokenizer& tok,
+    const ServerConfig& cfg,
+    std::string session_file)
+    : engine_(engine), tok_(tok), chat_(tok), cfg_(cfg), session_file_(std::move(session_file))
+{
+    if (!session_file_.empty()) {
+        engine_try_load_session(engine_, session_file_);
+    }
+}
+
+NemoChonkHttpServer::~NemoChonkHttpServer() {
+    stop();
+    if (!session_file_.empty() && engine_.is_initialized()) {
+        std::lock_guard<std::mutex> lk(gen_mtx_);
+        engine_try_save_session(engine_, session_file_);
+    }
+}
+
+void NemoChonkHttpServer::stop() {
+    stop_requested_.store(true);
+    if (svr_ptr_) {
+        static_cast<httplib::Server*>(svr_ptr_)->stop();
+    }
+}
+
+int NemoChonkHttpServer::effective_max_ctx() const {
+    const int kv_cap = engine_.max_seq_len();
+    if (cfg_.max_context_override > 0) return std::min(kv_cap, cfg_.max_context_override);
+    return kv_cap;
+}
+
+int32_t NemoChonkHttpServer::sample_logits(
+    const float* logits,
+    int vocab_size,
+    const NemoChonkGenParams& params,
+    const std::vector<int64_t>& gen_ids,
+    uint64_t& rng_state) const
+{
+    const bool has_bias = !params.logit_bias.empty();
+    const bool has_penalties = !gen_ids.empty() &&
+                               (std::fabs(params.repetition_penalty - 1.0f) > 1e-5f ||
+                                std::fabs(params.presence_penalty) > 1e-5f ||
+                                std::fabs(params.frequency_penalty) > 1e-5f);
+    std::vector<float> buf;
+    const float* lptr = logits;
+    if (has_bias || has_penalties) {
+        buf.assign(logits, logits + vocab_size);
+        if (has_bias) {
+            for (const auto& [tok, bias] : params.logit_bias) {
+                if (tok >= 0 && tok < vocab_size) buf[tok] += bias;
+            }
+        }
+        if (has_penalties) {
+            std::unordered_map<int32_t, int> counts;
+            counts.reserve(gen_ids.size());
+            for (int64_t id : gen_ids) {
+                if (id >= 0 && id < vocab_size) ++counts[static_cast<int32_t>(id)];
+            }
+            for (const auto& [tok, cnt] : counts) {
+                float v = buf[tok];
+                if (std::fabs(params.repetition_penalty - 1.0f) > 1e-5f) {
+                    v = (v > 0.0f) ? (v / params.repetition_penalty) : (v * params.repetition_penalty);
+                }
+                v -= params.presence_penalty;
+                v -= params.frequency_penalty * static_cast<float>(cnt);
+                buf[tok] = v;
+            }
+        }
+        lptr = buf.data();
+    }
+
+    if (params.temperature <= 1e-6f) {
+        int32_t best = 0;
+        float best_v = lptr[0];
+        for (int i = 1; i < vocab_size; ++i) {
+            if (lptr[i] > best_v) {
+                best_v = lptr[i];
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    const int K = (params.top_k > 0 && params.top_k < vocab_size) ? params.top_k : std::min(vocab_size, 256);
+    std::vector<std::pair<float, int32_t>> top;
+    top.reserve(static_cast<size_t>(vocab_size));
+    for (int i = 0; i < vocab_size; ++i) {
+        top.emplace_back(lptr[i], i);
+    }
+    std::nth_element(top.begin(), top.begin() + K, top.end(),
+                     [](const auto& a, const auto& b) { return a.first > b.first; });
+    top.resize(static_cast<size_t>(K));
+    std::sort(top.begin(), top.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    const float max_l = top[0].first;
+    const float inv_t = 1.0f / params.temperature;
+    std::vector<float> probs(static_cast<size_t>(K));
+    double sum = 0.0;
+    for (int i = 0; i < K; ++i) {
+        const float p = std::exp((top[i].first - max_l) * inv_t);
+        probs[static_cast<size_t>(i)] = p;
+        sum += p;
+    }
+    if (!(sum > 0.0)) return top[0].second;
+    const double inv_sum = 1.0 / sum;
+
+    int keep = K;
+    if (params.min_p > 0.0f && params.min_p < 1.0f) {
+        const float thresh = probs[0] * params.min_p;
+        for (int i = 1; i < keep; ++i) {
+            if (probs[static_cast<size_t>(i)] < thresh) {
+                keep = i;
+                break;
+            }
+        }
+    }
+    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+        double cum = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            cum += probs[static_cast<size_t>(i)] * inv_sum;
+            if (cum >= static_cast<double>(params.top_p)) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    keep = std::max(1, keep);
+    double sub_sum = 0.0;
+    for (int i = 0; i < keep; ++i) sub_sum += probs[static_cast<size_t>(i)];
+    const double r = uniform01(rng_state) * sub_sum;
+    double acc = 0.0;
+    for (int i = 0; i < keep; ++i) {
+        acc += probs[static_cast<size_t>(i)];
+        if (acc >= r) return top[static_cast<size_t>(i)].second;
+    }
+    return top[static_cast<size_t>(keep - 1)].second;
+}
+
+NemoChonkGenResult NemoChonkHttpServer::run_generation(
+    uint64_t rid,
+    const std::vector<int64_t>& prompt_ids,
+    const NemoChonkGenParams& params,
+    const nlohmann::json& tools,
+    const std::string& forced_tool_name,
+    uint64_t& rng_state,
+    const std::function<bool(int64_t)>& on_token,
+    bool is_anthropic,
+    bool is_stream,
+    const std::function<bool()>& cancel_check)
+{
+    std::lock_guard<std::mutex> lk(gen_mtx_);
+    BusyGuard busy(busy_);
+    LiveTelemetry::ActiveGuard active(telemetry_);
+    (void)cudaSetDevice(cfg_.device_id);
+
+    NemoChonkGenResult res;
+    const int V = engine_.config().vocab_size;
+
+    // Greedy argmax fast-path: skip copying/scanning 262,144 floats on CPU whenever
+    // pure greedy decoding is requested and no penalty/logit-bias needs full logits.
+    const bool greedy_fast_path =
+        (params.temperature == 0.0f &&
+         params.repetition_penalty == 1.0f &&
+         params.presence_penalty == 0.0f &&
+         params.frequency_penalty == 0.0f &&
+         params.logit_bias.empty());
+    const bool return_logits = !greedy_fast_path;
+
+    telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
+
+    std::vector<int32_t> prompt_ids32(prompt_ids.size());
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        prompt_ids32[i] = static_cast<int32_t>(prompt_ids[i]);
+    }
+
+    size_t prefix_hit = 0;
+    if (!prompt_ids.empty()) {
+        prefix_hit = engine_prefix_match_len(engine_, prompt_ids32, prompt_ids);
+        if (prefix_hit >= prompt_ids.size()) {
+            prefix_hit = prompt_ids.size() - 1;
+        }
+    }
+    res.prefix_hit = prefix_hit;
+
+    const auto tp0 = std::chrono::steady_clock::now();
+    if (prefix_hit == 0) {
+        engine_.reset_sequence();
+    } else if (static_cast<int>(prefix_hit) < engine_.current_seq_len()) {
+        engine_.truncate_to(static_cast<int>(prefix_hit));
+    }
+
+    const int suf_len = static_cast<int>(prompt_ids.size() - prefix_hit);
+    bool got_prefill_logits = false;
+    int32_t first_argmax = -1;
+    if (suf_len > 0) {
+        first_argmax = engine_eval_prefill(
+            engine_,
+            prompt_ids32.data() + prefix_hit,
+            prompt_ids.data() + prefix_hit,
+            suf_len,
+            static_cast<int>(prefix_hit),
+            return_logits,
+            got_prefill_logits);
+    }
+    const auto tp1 = std::chrono::steady_clock::now();
+    res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    if (stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check())) {
+        res.aborted = true;
+        res.finish_reason = "stop";
+        cancelled_.fetch_add(1);
+        zero_output_.fetch_add(1);
+        return res;
+    }
+
+    int64_t next_tok = (greedy_fast_path && !got_prefill_logits && first_argmax >= 0)
+        ? static_cast<int64_t>(first_argmax)
+        : static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state));
+
+    telemetry_.mark_prefill_done(prefix_hit, 1);
+
+    const int ctx_cap = effective_max_ctx();
+    const int max_new = std::max(1, std::min(params.max_tokens, ctx_cap - engine_.current_seq_len() - 1));
+
+    ThinkBudget think_budget = ThinkBudget::make(
+        params.start_in_think, params.think_budget, params.client_think_budget, max_new, tok_);
+    ToolChoiceForce force_tool = ToolChoiceForce::make(
+        params.start_in_think, params.forced_after_think, tok_);
+
+    GaaDLiteDrafter gaad = make_gaad_drafter(tok_, tools, forced_tool_name, /*enabled=*/true);
+
+    std::vector<int64_t> history = prompt_ids;
+    history.reserve(prompt_ids.size() + static_cast<size_t>(max_new));
+
+    std::string raw_text;
+    std::string content_tail;
+    int emitted = 0;
+
+    auto eval_next_fn = [&](int64_t tok_in, int pos_in, bool is_last) -> int64_t {
+        const bool need_logits = is_last && !greedy_fast_path;
+        const int32_t am = engine_.eval_step(static_cast<int32_t>(tok_in), pos_in, need_logits);
+        if (need_logits) {
+            return static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state));
+        }
+        return static_cast<int64_t>(am);
+    };
+
+    auto emit_one = [&](int64_t tok_id) -> bool {
+        if (stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check())) {
+            res.aborted = true;
+            res.finish_reason = "stop";
+            return false;
+        }
+        if (tok_.is_stop_token(tok_id)) {
+            res.finish_reason = "stop";
+            return false;
+        }
+        res.gen_ids.push_back(tok_id);
+        history.push_back(tok_id);
+        ++emitted;
+
+        think_budget.observe(tok_id);
+        force_tool.observe(tok_id, emitted);
+
+        const std::string piece = tok_.decode_one(tok_id, /*skip_special_tokens=*/false);
+        raw_text += piece;
+        if (!think_budget.in_think && tok_id != tok_.think_open_id() && tok_id != tok_.think_close_id()) {
+            content_tail += piece;
+            if (content_tail.size() > 2048) {
+                content_tail.erase(0, content_tail.size() - 2048);
+            }
+        }
+        telemetry_.add_output_tokens(1, think_budget.in_think ? 1 : 0);
+
+        if (on_token && !on_token(tok_id)) {
+            res.aborted = true;
+            res.finish_reason = "stop";
+            return false;
+        }
+        if (!params.stop_sequences.empty()) {
+            size_t cut_pos = std::string::npos;
+            std::string matched;
+            if (has_stop_match(raw_text, params.stop_sequences, cut_pos, matched)) {
+                res.finish_reason = "stop";
+                res.matched_stop_sequence = matched;
+                return false;
+            }
+        }
+        if (emitted >= max_new) {
+            res.finish_reason = "length";
+            return false;
+        }
+        return true;
+    };
+
+    const bool can_mtp = engine_.has_mtp();
+    const bool can_ngram = cfg_.ngram_draft;
+    const bool can_gaad = gaad.enabled();
+
+    const auto td0 = std::chrono::steady_clock::now();
+    uint64_t req_spec_steps = 0;
+    uint64_t req_spec_accepted = 0;
+    uint64_t req_m1_steps = 0;
+
+    while (emitted < max_new) {
+        if (!emit_one(next_tok)) break;
+
+        if (think_budget.due()) {
+            const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+            if (!think_budget.force_close(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                break;
+            }
+            continue;
+        }
+
+        if (force_tool.due()) {
+            if (!force_tool.inject(engine_, next_tok, ctx_cap, eval_next_fn, emit_one)) {
+                break;
+            }
+            continue;
+        }
+
+        const int pos = engine_.current_seq_len();
+        const int rem_toks = max_new - emitted;
+        const int think_headroom = (think_budget.in_think && think_budget.limit > 0)
+            ? std::max(0, think_budget.limit - think_budget.used)
+            : rem_toks;
+        const int max_dk = std::min({kMaxSpecDraft, rem_toks - 1, think_headroom - 1});
+
+        if (greedy_fast_path && !force_tool.active() && max_dk >= 1 && (can_mtp || can_ngram || can_gaad)) {
+            int32_t draft_buf[kMaxSpecDraft] = {};
+            int dk = 0;
+            bool used_gaad = false;
+
+            if (can_mtp) {
+                dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, 3), draft_buf);
+            }
+            if (dk == 0 && can_ngram && max_dk >= 2) {
+                dk = draft_ngram_tokens(history, max_dk, draft_buf);
+            }
+            if (dk == 0 && can_gaad && !think_budget.in_think) {
+                auto gd = gaad.draft(content_tail, max_dk, pos);
+                if (!gd.empty()) {
+                    dk = std::min(max_dk, static_cast<int>(gd.size()));
+                    for (int i = 0; i < dk; ++i) draft_buf[i] = static_cast<int32_t>(gd[static_cast<size_t>(i)]);
+                    used_gaad = true;
+                }
+            }
+
+            if (dk >= 1) {
+                const VerifyOut vr = engine_verify_draft(
+                    engine_, next_tok, draft_buf, dk, pos, /*return_logits=*/false);
+                if (used_gaad) {
+                    gaad.observe(pos, vr.n_accepted);
+                }
+                ++req_spec_steps;
+                req_spec_accepted += static_cast<uint64_t>(vr.n_accepted);
+                total_spec_steps_.fetch_add(1, std::memory_order_relaxed);
+                total_spec_accepted_.fetch_add(static_cast<uint64_t>(vr.n_accepted), std::memory_order_relaxed);
+
+                bool done = false;
+                int consumed = 0;
+                for (int i = 0; i < vr.n_accepted; ++i) {
+                    if (!emit_one(static_cast<int64_t>(vr.accepted[i]))) {
+                        done = true;
+                        break;
+                    }
+                    ++consumed;
+                    if (think_budget.due() || force_tool.due()) {
+                        if (i + 1 < vr.n_accepted) {
+                            // Roll back unconsumed accepted suffix so think/tool injection runs at exact boundary.
+                            engine_.truncate_to(pos + 1 + consumed);
+                            next_tok = static_cast<int64_t>(vr.accepted[i + 1]);
+                        } else {
+                            next_tok = static_cast<int64_t>(vr.next_tok);
+                        }
+                        done = false;
+                        consumed = -1; // signal mid-burst boundary stop
+                        break;
+                    }
+                }
+                if (done) {
+                    const int target_len = pos + 1 + consumed;
+                    if (engine_.current_seq_len() > target_len) {
+                        engine_.truncate_to(target_len);
+                    }
+                    break;
+                }
+                if (consumed < 0) {
+                    if (think_budget.due()) {
+                        const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                        if (!think_budget.force_close(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                            break;
+                        }
+                    } else if (force_tool.due()) {
+                        if (!force_tool.inject(engine_, next_tok, ctx_cap, eval_next_fn, emit_one)) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                next_tok = static_cast<int64_t>(vr.next_tok);
+                continue;
+            }
+        }
+
+        // Standard M=1 step (greedy argmax fast-path when return_logits == false)
+        const int32_t am = engine_.eval_step(static_cast<int32_t>(next_tok), pos, return_logits);
+        ++req_m1_steps;
+        next_tok = greedy_fast_path
+            ? static_cast<int64_t>(am)
+            : static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state));
+    }
+
+    const auto td1 = std::chrono::steady_clock::now();
+    res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    res.spec_steps = req_spec_steps;
+    res.spec_accepted = req_spec_accepted;
+    res.m1_steps = req_m1_steps;
+    res.think_forced = think_budget.fired;
+
+    total_prompt_tokens_.fetch_add(prompt_ids.size());
+    total_prefix_hit_tokens_.fetch_add(prefix_hit);
+    (void)prefix_telemetry_.record(prompt_ids.size(), prefix_hit);
+    total_output_tokens_.fetch_add(res.gen_ids.size());
+    total_reasoning_tokens_.fetch_add(static_cast<uint64_t>(think_budget.used));
+    total_m1_steps_.fetch_add(req_m1_steps);
+    if (res.think_forced) total_think_forced_.fetch_add(1);
+    if (res.gen_ids.empty()) zero_output_.fetch_add(1);
+    total_prefill_us_.fetch_add(static_cast<uint64_t>(res.prefill_ms * 1000.0));
+    total_decode_us_.fetch_add(static_cast<uint64_t>(res.decode_ms * 1000.0));
+    if (res.gen_ids.size() > 1) {
+        total_decode_tokens_.fetch_add(res.gen_ids.size() - 1);
+    }
+    if (res.aborted) cancelled_.fetch_add(1);
+    else             completed_.fetch_add(1);
+
+    LiveTelemetry::RequestRecord rec;
+    rec.id = rid;
+    rec.ts_ms = LiveTelemetry::now_ms();
+    rec.api = is_anthropic ? "anthropic" : "openai";
+    rec.in_tokens = prompt_ids.size();
+    rec.prefix_hit = prefix_hit;
+    rec.out_tokens = res.gen_ids.size();
+    rec.prefill_ms = res.prefill_ms;
+    rec.decode_ms = res.decode_ms;
+    rec.spec_steps = static_cast<int>(req_spec_steps);
+    rec.spec_accepted = static_cast<int>(req_spec_accepted);
+    rec.finish_reason = res.finish_reason;
+    rec.stream = is_stream;
+    telemetry_.record_history(std::move(rec));
+
+    return res;
+}
+
+void NemoChonkHttpServer::run() {
+    httplib::Server svr;
+    svr_ptr_ = &svr;
+
+    svr.set_read_timeout(600, 0);
+    svr.set_write_timeout(600, 0);
+    svr.set_keep_alive_max_count(128);
+    svr.set_payload_max_length(64 * 1024 * 1024);
+
+    svr.set_default_headers({
+        {"Access-Control-Allow-Origin", "*"},
+        {"Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta"},
+        {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"}
+    });
+    svr.Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
+
+    auto serve_web_ui = [&](const httplib::Request&, httplib::Response& res) {
+        const auto html = web_ui_html();
+        res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
+    };
+    svr.Get("/", serve_web_ui);
+    svr.Get("/ui", serve_web_ui);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+
+    svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
+        size_t free_b = 0, tot_b = 0;
+        (void)cudaMemGetInfo(&free_b, &tot_b);
+        nlohmann::json feats = nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload", "greedy_fast_path"});
+        if (engine_.has_mtp()) feats.push_back("mtp");
+        if (cfg_.ngram_draft) feats.push_back("ngram_draft");
+        nlohmann::json j = {
+            {"status", "ok"},
+            {"engine", "nemochonk"},
+            {"version", NEFON_VERSION},
+#if defined(NEFON_USE_HIP)
+            {"backend", "hip"},
+#else
+            {"backend", "cuda"},
+#endif
+            {"features", feats},
+            {"has_mtp", engine_.has_mtp()},
+            {"model_id", cfg_.model_id},
+            {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
+            {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
+        };
+        res.set_content(j.dump(), "application/json");
+    });
+
+    svr.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
+        size_t free_b = 0, tot_b = 0;
+        (void)cudaMemGetInfo(&free_b, &tot_b);
+
+        NemoChonkMetricsSnapshot snap;
+        snap.requests_total = req_count_.load();
+        snap.requests_completed_total = completed_.load();
+        snap.errors_total = err_count_.load();
+        snap.requests_cancelled_total = cancelled_.load();
+        snap.requests_zero_output_total = zero_output_.load();
+        snap.prompt_tokens_total = total_prompt_tokens_.load();
+        snap.prefix_hit_tokens_total = total_prefix_hit_tokens_.load();
+        snap.prefix_full_hits_total = prefix_telemetry_.prefix_full_hits.load();
+        snap.prefix_cold_total = prefix_telemetry_.prefix_cold.load();
+        snap.prefix_mismatch_early_total = prefix_telemetry_.prefix_mismatch_early.load();
+        snap.prefix_mismatch_late_total = prefix_telemetry_.prefix_mismatch_late.load();
+        snap.output_tokens_total = total_output_tokens_.load();
+        snap.reasoning_tokens_total = total_reasoning_tokens_.load();
+        snap.prefill_seconds_total = total_prefill_us_.load() / 1e6;
+        snap.decode_seconds_total = total_decode_us_.load() / 1e6;
+        snap.decode_tokens_total = total_decode_tokens_.load();
+        snap.spec_steps_total = total_spec_steps_.load();
+        snap.spec_accepted_tokens_total = total_spec_accepted_.load();
+        snap.m1_steps_total = total_m1_steps_.load();
+        snap.think_budget_forced_total = total_think_forced_.load();
+        snap.busy = busy_.load();
+        snap.seq_len = engine_.current_seq_len();
+        snap.effective_max_context_tokens = effective_max_ctx();
+        snap.device_memory_used_bytes = (tot_b >= free_b) ? (tot_b - free_b) : 0;
+        snap.device_memory_total_bytes = tot_b;
+        snap.kv_mode = engine_.kv_mode();
+        snap.statetier_int8 = engine_.statetier_int8();
+        snap.moe = engine_.moe_stats();
+        snap.prefix_cache = engine_.prefix_cache_stats();
+
+        res.set_content(format_nemochonk_prometheus_metrics(snap), "text/plain; version=0.0.4");
+    });
+
+    svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(make_models_response(cfg_.model_id, effective_max_ctx(),
+                                             0,
+                                             static_cast<int64_t>(std::time(nullptr))).dump(),
+                        "application/json");
+    });
+
+    svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
+        size_t free_b = 0, tot_b = 0;
+        (void)cudaMemGetInfo(&free_b, &tot_b);
+        const auto ms = get_moe_stats(engine_);
+        const auto ps = get_prefix_stats(engine_);
+        const uint64_t tot_lookups = ms.vram_hits + ms.ram_misses + ms.nvme_misses;
+        const double hit_rate = (tot_lookups > 0) ? (double(ms.vram_hits) / double(tot_lookups)) : 0.0;
+
+        const char* drafter_str = engine_.has_mtp()
+            ? (cfg_.ngram_draft ? "mtp+ngram" : "mtp")
+            : (cfg_.ngram_draft ? "ngram" : "none");
+        const char* kv_mode_str = (engine_.kv_mode() == NemoChonkKvMode::K4V2)
+            ? "k4v2"
+            : ((engine_.kv_mode() == NemoChonkKvMode::FP8) ? "fp8" : "auto");
+
+        nlohmann::json j = {
+            {"engine", "nemochonk"},
+            {"version", NEFON_VERSION},
+#if defined(NEFON_USE_HIP)
+            {"backend", "hip"},
+#else
+            {"backend", "cuda"},
+#endif
+            {"model_id", cfg_.model_id},
+            {"kv_cache", kv_mode_str},
+            {"statetier_int8", engine_.statetier_int8()},
+            {"drafter", drafter_str},
+            {"web_fetch_enabled", cfg_.web_fetch_enabled},
+            {"web_search_enabled", cfg_.web_search_enabled},
+            {"busy", busy_.load()},
+            {"uptime_s", telemetry_.uptime_seconds()},
+            {"vram", {
+                {"used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
+                {"total_mib", std::round(tot_b / 104857.6) / 10.0}
+            }},
+            {"moe_cache", {
+                {"vram_mib", std::round((ms.vram_bytes / 1048576.0) * 10.0) / 10.0},
+                {"ram_mib", std::round((ms.ram_bytes / 1048576.0) * 10.0) / 10.0},
+                {"nvme_mib", std::round((ms.nvme_bytes / 1048576.0) * 10.0) / 10.0},
+                {"vram_slots", ms.vram_slots},
+                {"ram_experts", ms.ram_experts},
+                {"total_experts", ms.total_experts},
+                {"vram_hits", ms.vram_hits},
+                {"ram_misses", ms.ram_misses},
+                {"nvme_misses", ms.nvme_misses},
+                {"s2_redirects", ms.s2_redirects},
+                {"tail_skips", ms.tail_skips},
+                {"m1_graphs", ms.m1_graphs},
+                {"shortcut_overlaps", ms.shortcut_overlaps},
+                {"vram_hit_rate", std::round(hit_rate * 1000.0) / 1000.0},
+                {"dma_gib", std::round((double(ms.dma_bytes) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0}
+            }},
+            {"context", {
+                {"seq_len", engine_.current_seq_len()},
+                {"max_context", effective_max_ctx()}
+            }},
+            {"prefix_ring", {
+                {"enabled", ps.enabled},
+                {"kv_live", ps.live_slots},
+                {"kv_slots", ps.max_slots},
+                {"hits", ps.hits},
+                {"saves", ps.saves},
+                {"hit_ratio", prefix_telemetry_.ratio()},
+                {"spill_mib", std::round((double(ps.ram_bytes) / (1024.0 * 1024.0)) * 10.0) / 10.0}
+            }},
+            {"totals", {
+                {"requests", req_count_.load()},
+                {"completed", completed_.load()},
+                {"errors", err_count_.load()},
+                {"cancelled", cancelled_.load()},
+                {"prompt_tokens", total_prompt_tokens_.load()},
+                {"prefix_hit_tokens", total_prefix_hit_tokens_.load()},
+                {"output_tokens", total_output_tokens_.load()},
+                {"reasoning_tokens", total_reasoning_tokens_.load()},
+                {"prefill_s", total_prefill_us_.load() / 1e6},
+                {"decode_s", total_decode_us_.load() / 1e6},
+                {"decode_tokens", total_decode_tokens_.load()},
+                {"spec_steps", total_spec_steps_.load()},
+                {"spec_accepted", total_spec_accepted_.load()}
+            }},
+            {"active", telemetry_.active_json()},
+            {"recent", telemetry_.recent_json()}
+        };
+        res.set_content(j.dump(), "application/json");
+    });
+
+    // =========================================================================
+    // POST /v1/chat/completions (OpenAI-Compatible Streaming & Non-Streaming)
+    // =========================================================================
+    svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        const uint64_t rid = ++req_count_;
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", std::string("Invalid JSON: ") + e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
+        const bool stream = body.value("stream", false);
+        const bool include_usage = body.contains("stream_options") && body["stream_options"].is_object() &&
+                                   body["stream_options"].value("include_usage", false);
+        const nlohmann::json messages = body.value("messages", nlohmann::json::array());
+        const nlohmann::json tools = body.value("tools", nlohmann::json::array());
+
+        ToolChoiceSpec tc_spec;
+        try {
+            tc_spec = parse_tool_choice(body, tools, false);
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+        const nlohmann::json eff_tools = (tc_spec.mode == ToolChoiceMode::None) ? nlohmann::json::array() : tools;
+        const bool allow_parallel = parse_allow_parallel_tool_calls(body, false);
+
+        ChatEncodeOptions copts;
+        copts.add_generation_prompt = true;
+        if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
+            copts.enable_thinking = body["enable_thinking"].get<bool>();
+        } else if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() &&
+                   body["chat_template_kwargs"].contains("enable_thinking") &&
+                   body["chat_template_kwargs"]["enable_thinking"].is_boolean()) {
+            copts.enable_thinking = body["chat_template_kwargs"]["enable_thinking"].get<bool>();
+        }
+        if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+            copts.reasoning_effort = body["reasoning_effort"].get<std::string>();
+        } else if (body.contains("output_config") && body["output_config"].is_object() &&
+                   body["output_config"].contains("effort") && body["output_config"]["effort"].is_string()) {
+            copts.reasoning_effort = body["output_config"]["effort"].get<std::string>();
+        }
+        if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
+            copts.preserve_thinking = body["preserve_thinking"].get<bool>();
+        }
+
+        std::string eff_norm;
+        std::vector<int64_t> prompt_ids;
+        std::string forced_prefix;
+        std::vector<int64_t> forced_ids;
+        try {
+            eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
+                copts.enable_thinking, copts.reasoning_effort, tok_.default_reasoning_effort());
+            prompt_ids = chat_.render_tokens(messages, eff_tools, copts);
+            if (tc_spec.forces_tool()) {
+                forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
+                if (eff_norm == "none") {
+                    prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
+                    forced_ids.clear();
+                }
+            }
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
+        if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "Prompt exceeds max_context"}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
+        NemoChonkGenParams params;
+        const int req_max = json_int_or(body, "max_completion_tokens",
+                                        json_int_or(body, "max_tokens", cfg_.default_max_tokens));
+        params.max_tokens = std::clamp(req_max, 1, cfg_.cap_max_tokens);
+        params.temperature = json_float_or(body, "temperature", 0.0f);
+        params.top_p = json_float_or(body, "top_p", 0.95f);
+        params.min_p = json_float_or(body, "min_p", 0.0f);
+        params.top_k = json_int_or(body, "top_k", 40);
+        params.repetition_penalty = json_float_or(body, "repetition_penalty", 1.0f);
+        params.presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
+        params.frequency_penalty = json_float_or(body, "frequency_penalty", 0.0f);
+        params.stop_sequences = parse_stops(body, "stop");
+        params.allow_parallel_tools = allow_parallel;
+        params.reasoning_effort = eff_norm;
+        params.start_in_think = (eff_norm != "none");
+        params.think_budget = cfg_.think_budget;
+        params.forced_after_think = (eff_norm != "none") ? forced_ids : std::vector<int64_t>{};
+
+        int req_tb = client_think_budget(body);
+        if (req_tb <= 0 && cfg_.think_budget_from_effort) {
+            const std::string effort_key = copts.reasoning_effort.empty() ? eff_norm : copts.reasoning_effort;
+            const int eb = effort_think_budget(effort_key, params.max_tokens);
+            if (eb > 0) req_tb = eb;
+        }
+        params.client_think_budget = req_tb;
+
+        if (body.contains("logit_bias") && body["logit_bias"].is_object()) {
+            const int V = engine_.config().vocab_size;
+            for (auto it = body["logit_bias"].begin(); it != body["logit_bias"].end(); ++it) {
+                if (!it.value().is_number()) continue;
+                try {
+                    const int32_t tid = static_cast<int32_t>(std::stol(it.key()));
+                    if (tid >= 0 && tid < V) {
+                        params.logit_bias[tid] = it.value().get<float>();
+                    }
+                } catch (...) {}
+            }
+        }
+
+        uint64_t rng = parse_request_seed(body, rid * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::time(nullptr)));
+        const std::string req_id = make_req_id(rid);
+        const std::string model_out = body.value("model", cfg_.model_id);
+        const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
+        const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
+        const std::string forced_tool_name = (tc_spec.mode == ToolChoiceMode::Named) ? tc_spec.function_name : "";
+        const std::string prefill_forced_prefix = (eff_norm == "none") ? forced_prefix : std::string{};
+
+        if (!stream) {
+            NemoChonkGenResult gres;
+            try {
+                gres = run_generation(rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
+                                      nullptr, false, false, nullptr);
+            } catch (const std::exception& e) {
+                err_count_.fetch_add(1);
+                std::fprintf(stderr, "[NemoChonkServer] /v1/chat/completions error (rid=%llu): %s\n",
+                             static_cast<unsigned long long>(rid), e.what());
+                std::fflush(stderr);
+                res.status = 500;
+                res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump(),
+                                "application/json");
+                return;
+            }
+            std::string full_raw = prefill_forced_prefix + tok_.decode(gres.gen_ids, /*skip_special_tokens=*/false);
+            if (!gres.matched_stop_sequence.empty()) {
+                const size_t p = full_raw.find(gres.matched_stop_sequence);
+                if (p != std::string::npos) full_raw.resize(p);
+            }
+
+            std::string reasoning;
+            std::string clean_content;
+            nlohmann::json parsed_calls;
+            parse_mistral5_non_stream(
+                full_raw, tools_enabled, allow_parallel, eff_tools,
+                "call_" + std::to_string(rid) + "_",
+                reasoning, clean_content, parsed_calls);
+
+            std::string finish = gres.finish_reason;
+            if (parsed_calls.is_array() && !parsed_calls.empty()) finish = "tool_calls";
+
+            nlohmann::json msg = {{"role", "assistant"}};
+            if (!clean_content.empty() || !parsed_calls.is_array() || parsed_calls.empty()) {
+                msg["content"] = clean_content;
+            } else {
+                msg["content"] = nullptr;
+            }
+            if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
+            if (parsed_calls.is_array() && !parsed_calls.empty()) msg["tool_calls"] = parsed_calls;
+
+            const size_t new_prompt = (prompt_ids.size() > gres.prefix_hit) ? (prompt_ids.size() - gres.prefix_hit) : 0;
+            const double prompt_tps = (gres.prefill_ms > 0.0 && new_prompt > 0)
+                                          ? (double(new_prompt) / (gres.prefill_ms * 1e-3))
+                                          : 0.0;
+            const double tps = (gres.decode_ms > 0.0 && gres.gen_ids.size() > 1)
+                                   ? (double(gres.gen_ids.size() - 1) / (gres.decode_ms * 1e-3))
+                                   : 0.0;
+            const double avg_acc = (gres.spec_steps > 0)
+                                       ? (double(gres.spec_accepted) / double(gres.spec_steps))
+                                       : 0.0;
+
+            nlohmann::json resp = {
+                {"id", req_id},
+                {"object", "chat.completion"},
+                {"created", created_ts},
+                {"model", model_out},
+                {"choices", {{
+                    {"index", 0},
+                    {"message", std::move(msg)},
+                    {"finish_reason", finish}
+                }}},
+                {"usage", make_openai_usage(prompt_ids.size(), int(gres.gen_ids.size()), int(gres.prefix_hit))},
+                {"timings", {
+                    {"prompt_ms", gres.prefill_ms},
+                    {"prompt_per_second", prompt_tps},
+                    {"decode_ms", gres.decode_ms},
+                    {"predicted_ms", gres.decode_ms},
+                    {"tokens_per_second", tps},
+                    {"predicted_per_second", tps},
+                    {"spec_steps", gres.spec_steps},
+                    {"m1_steps", gres.m1_steps},
+                    {"avg_accepted", avg_acc}
+                }}
+            };
+            set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
+            res.set_content(resp.dump(), "application/json");
+            return;
+        }
+
+        // OpenAI Streaming SSE
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [=, this](size_t, httplib::DataSink& sink) mutable -> bool {
+                auto send_chunk = [&](const nlohmann::json& delta, const nlohmann::json& finish_reason,
+                                      const nlohmann::json* usage = nullptr) -> bool {
+                    nlohmann::json j = {
+                        {"id", req_id},
+                        {"object", "chat.completion.chunk"},
+                        {"created", created_ts},
+                        {"model", model_out},
+                        {"choices", {{
+                            {"index", 0},
+                            {"delta", delta},
+                            {"finish_reason", finish_reason}
+                        }}}
+                    };
+                    if (usage) j["usage"] = *usage;
+                    std::string line = "data: " + j.dump() + "\n\n";
+                    return sink.write(line.data(), line.size());
+                };
+
+                if (!send_chunk(nlohmann::json{{"role", "assistant"}}, nullptr)) {
+                    sink.done();
+                    return false;
+                }
+
+                Mistral5StreamParser sp(false);
+                Mistral5ToolCallStreamParser tc_parser(
+                    eff_tools, "call_" + std::to_string(rid) + "_",
+                    tools_enabled, allow_parallel ? 0 : 1);
+                StreamingStopWindow stop_win(params.stop_sequences);
+                SseKeepAlive keepalive(LiveTelemetry::now_ms());
+                bool any_tool = false;
+                bool stop_cut = false;
+
+                auto emit_content = [&](const std::string& s) {
+                    if (!s.empty()) {
+                        (void)send_chunk(nlohmann::json{{"content", s}}, nullptr);
+                        keepalive.mark_emitted(LiveTelemetry::now_ms());
+                    }
+                };
+                auto emit_tool = [&](const nlohmann::json& tc) {
+                    any_tool = true;
+                    (void)send_chunk(nlohmann::json{{"tool_calls", nlohmann::json::array({tc})}}, nullptr);
+                    keepalive.mark_emitted(LiveTelemetry::now_ms());
+                };
+                auto handle_piece = [&](const std::string& piece) -> bool {
+                    if (piece.empty() || stop_cut) return true;
+                    auto [rd, cd] = sp.feed(piece);
+                    if (!rd.empty()) {
+                        if (!send_chunk(nlohmann::json{{"reasoning_content", rd}}, nullptr)) return false;
+                        keepalive.mark_emitted(LiveTelemetry::now_ms());
+                    }
+                    if (!cd.empty()) {
+                        std::string safe_cd;
+                        if (stop_win.feed(cd, safe_cd)) {
+                            stop_cut = true;
+                        }
+                        if (!safe_cd.empty()) tc_parser.feed(safe_cd, emit_content, emit_tool);
+                    }
+                    if (keepalive.due(LiveTelemetry::now_ms(), tc_parser.is_buffering())) {
+                        const char* ping = SseKeepAlive::openai_ping_frame();
+                        if (!sink.write(ping, std::char_traits<char>::length(ping))) return false;
+                        keepalive.mark_emitted(LiveTelemetry::now_ms());
+                    }
+                    return true;
+                };
+
+                if (!prefill_forced_prefix.empty()) {
+                    (void)handle_piece(prefill_forced_prefix);
+                }
+
+                Utf8StreamDecoder utf8;
+                auto gres = run_generation(
+                    rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
+                    [&](int64_t tok_id) -> bool {
+                        if (!sink.is_writable()) return false;
+                        const std::string piece = utf8.push(tok_.decode_one(tok_id, /*skip_special_tokens=*/false));
+                        if (!handle_piece(piece)) return false;
+                        return sink.is_writable();
+                    },
+                    false, true,
+                    [&]() -> bool { return !sink.is_writable(); });
+
+                const std::string rem_u8 = utf8.flush();
+                if (!rem_u8.empty()) (void)handle_piece(rem_u8);
+                auto [rf, cf] = sp.finish();
+                if (!rf.empty()) (void)send_chunk(nlohmann::json{{"reasoning_content", rf}}, nullptr);
+                if (!cf.empty() && !stop_cut) {
+                    std::string safe_cf;
+                    if (stop_win.feed(cf, safe_cf)) stop_cut = true;
+                    if (!safe_cf.empty()) tc_parser.feed(safe_cf, emit_content, emit_tool);
+                }
+                if (!stop_cut) {
+                    const std::string rem_stop = stop_win.flush();
+                    if (!rem_stop.empty()) tc_parser.feed(rem_stop, emit_content, emit_tool);
+                }
+                tc_parser.finish(emit_content, emit_tool);
+
+                const std::string finish = any_tool ? "tool_calls" : gres.finish_reason;
+                (void)send_chunk(nlohmann::json::object(), finish);
+                if (include_usage) {
+                    nlohmann::json usage = make_openai_usage(prompt_ids.size(), int(gres.gen_ids.size()), int(gres.prefix_hit));
+                    nlohmann::json uj = {
+                        {"id", req_id},
+                        {"object", "chat.completion.chunk"},
+                        {"created", created_ts},
+                        {"model", model_out},
+                        {"choices", nlohmann::json::array()},
+                        {"usage", usage}
+                    };
+                    std::string uline = "data: " + uj.dump() + "\n\n";
+                    (void)sink.write(uline.data(), uline.size());
+                }
+                const std::string done = "data: [DONE]\n\n";
+                (void)sink.write(done.data(), done.size());
+                sink.done();
+                return true;
+            });
+    });
+
+    // =========================================================================
+    // POST /v1/messages/count_tokens & POST /v1/messages (Anthropic Messages API)
+    // =========================================================================
+    svr.Post("/v1/messages/count_tokens", [&](const httplib::Request& req, httplib::Response& res) {
+        try {
+            nlohmann::json body = nlohmann::json::parse(req.body);
+            nlohmann::json o_msgs, o_tools;
+            convert_anthropic_to_openai(body, o_msgs, o_tools);
+            ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
+            const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
+            ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
+            auto pids = chat_.render_tokens(o_msgs, eff_tools, copts);
+            res.set_content(nlohmann::json{{"input_tokens", pids.size()}}.dump(), "application/json");
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+        }
+    });
+
+    svr.Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
+        const uint64_t rid = ++req_count_;
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+            return;
+        }
+
+        nlohmann::json o_msgs, o_tools;
+        convert_anthropic_to_openai(body, o_msgs, o_tools);
+        preserve_anthropic_tool_input_order(req.body, o_msgs);
+
+        ToolChoiceSpec tc_spec;
+        try {
+            tc_spec = parse_tool_choice(body, o_tools, true);
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+            return;
+        }
+        const nlohmann::json eff_tools = (tc_spec.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
+        const bool allow_parallel = parse_allow_parallel_tool_calls(body, true);
+
+        ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
+        std::string eff_norm;
+        std::vector<int64_t> prompt_ids;
+        std::string forced_prefix;
+        std::vector<int64_t> forced_ids;
+        try {
+            eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
+                copts.enable_thinking, copts.reasoning_effort, tok_.default_reasoning_effort());
+            prompt_ids = chat_.render_tokens(o_msgs, eff_tools, copts);
+            if (tc_spec.forces_tool()) {
+                forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
+                if (eff_norm == "none") {
+                    prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
+                    forced_ids.clear();
+                }
+            }
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}.dump(), "application/json");
+            return;
+        }
+
+        if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Prompt exceeds max_context"}}}}.dump(), "application/json");
+            return;
+        }
+
+        const bool stream = body.value("stream", false);
+        NemoChonkGenParams params;
+        params.max_tokens = std::clamp(json_int_or(body, "max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
+        params.temperature = json_float_or(body, "temperature", 0.0f);
+        params.top_p = json_float_or(body, "top_p", 0.95f);
+        params.min_p = json_float_or(body, "min_p", 0.0f);
+        params.top_k = json_int_or(body, "top_k", 40);
+        params.repetition_penalty = json_float_or(body, "repetition_penalty", 1.0f);
+        params.presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
+        params.frequency_penalty = json_float_or(body, "frequency_penalty", 0.0f);
+        params.stop_sequences = parse_stops(body, "stop_sequences");
+        params.allow_parallel_tools = allow_parallel;
+        params.reasoning_effort = eff_norm;
+        params.start_in_think = (eff_norm != "none");
+        params.think_budget = cfg_.think_budget;
+        params.client_think_budget = resolve_anthropic_think_budget(body, 0);
+        params.forced_after_think = (eff_norm != "none") ? forced_ids : std::vector<int64_t>{};
+
+        uint64_t rng = parse_request_seed(body, rid * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::time(nullptr)));
+        const std::string msg_id = make_anthropic_msg_id(rid);
+        const std::string model_out = body.value("model", cfg_.model_id);
+        const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
+        const std::string forced_tool_name = (tc_spec.mode == ToolChoiceMode::Named) ? tc_spec.function_name : "";
+        const std::string prefill_forced_prefix = (eff_norm == "none") ? forced_prefix : std::string{};
+
+        if (!stream) {
+            auto gres = run_generation(rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
+                                       nullptr, true, false, nullptr);
+            std::string full_raw = prefill_forced_prefix + tok_.decode(gres.gen_ids, /*skip_special_tokens=*/false);
+            if (!gres.matched_stop_sequence.empty()) {
+                const size_t p = full_raw.find(gres.matched_stop_sequence);
+                if (p != std::string::npos) full_raw.resize(p);
+            }
+
+            std::string reasoning;
+            std::string clean_content;
+            nlohmann::json parsed_calls;
+            parse_mistral5_non_stream(
+                full_raw, tools_enabled, allow_parallel, eff_tools,
+                "toolu_" + std::to_string(rid) + "_",
+                reasoning, clean_content, parsed_calls);
+
+            nlohmann::json blocks = nlohmann::json::array();
+            if (!reasoning.empty()) {
+                blocks.push_back({{"type", "thinking"}, {"thinking", reasoning}});
+            }
+            if (!clean_content.empty()) {
+                blocks.push_back({{"type", "text"}, {"text", clean_content}});
+            }
+            const bool has_tools = parsed_calls.is_array() && !parsed_calls.empty();
+            if (has_tools) {
+                for (const auto& tc : parsed_calls) {
+                    nlohmann::json input_obj = nlohmann::json::object();
+                    if (tc.contains("function") && tc["function"].is_object() &&
+                        tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
+                        try {
+                            input_obj = nlohmann::json::parse(tc["function"]["arguments"].get<std::string>());
+                        } catch (...) {
+                            input_obj = nlohmann::json::object();
+                        }
+                    }
+                    blocks.push_back({
+                        {"type", "tool_use"},
+                        {"id", tc.value("id", "toolu_1")},
+                        {"name", tc.contains("function") ? tc["function"].value("name", "") : ""},
+                        {"input", std::move(input_obj)}
+                    });
+                }
+            }
+            if (blocks.empty()) {
+                blocks.push_back({{"type", "text"}, {"text", ""}});
+            }
+            const std::string stop_reason = has_tools
+                ? "tool_use"
+                : (gres.finish_reason == "length" ? "max_tokens" : "end_turn");
+
+            nlohmann::json resp = {
+                {"id", msg_id},
+                {"type", "message"},
+                {"role", "assistant"},
+                {"model", model_out},
+                {"content", std::move(blocks)},
+                {"stop_reason", stop_reason},
+                {"stop_sequence", gres.matched_stop_sequence.empty() ? nlohmann::json(nullptr) : nlohmann::json(gres.matched_stop_sequence)},
+                {"usage", {
+                    {"input_tokens", prompt_ids.size()},
+                    {"output_tokens", gres.gen_ids.size()},
+                    {"cache_read_input_tokens", gres.prefix_hit}
+                }}
+            };
+            set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
+            res.set_content(resp.dump(), "application/json");
+            return;
+        }
+
+        // Anthropic Streaming SSE
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [=, this](size_t, httplib::DataSink& sink) mutable -> bool {
+                auto send_ev = [&](const char* ev, const nlohmann::json& data) -> bool {
+                    std::string s = std::string("event: ") + ev + "\ndata: " + data.dump() + "\n\n";
+                    return sink.write(s.data(), s.size());
+                };
+
+                if (!send_ev("message_start", {
+                    {"type", "message_start"},
+                    {"message", {
+                        {"id", msg_id}, {"type", "message"}, {"role", "assistant"},
+                        {"model", model_out}, {"content", nlohmann::json::array()},
+                        {"stop_reason", nullptr}, {"stop_sequence", nullptr},
+                        {"usage", {{"input_tokens", prompt_ids.size()}, {"output_tokens", 0}, {"cache_read_input_tokens", 0}}}
+                    }}
+                })) {
+                    sink.done();
+                    return false;
+                }
+
+                int block_idx = 0;
+                int open_type = 0; // 0=none, 1=thinking, 2=text
+                SseKeepAlive keepalive(LiveTelemetry::now_ms());
+                auto close_open = [&]() {
+                    if (open_type != 0) {
+                        (void)send_ev("content_block_stop", {{"type", "content_block_stop"}, {"index", block_idx++}});
+                        open_type = 0;
+                    }
+                };
+                auto emit_thinking = [&](const std::string& s) {
+                    if (s.empty()) return;
+                    if (open_type != 1) {
+                        close_open();
+                        (void)send_ev("content_block_start", {
+                            {"type", "content_block_start"}, {"index", block_idx},
+                            {"content_block", {{"type", "thinking"}, {"thinking", ""}}}
+                        });
+                        open_type = 1;
+                    }
+                    (void)send_ev("content_block_delta", {
+                        {"type", "content_block_delta"}, {"index", block_idx},
+                        {"delta", {{"type", "thinking_delta"}, {"thinking", s}}}
+                    });
+                    keepalive.mark_emitted(LiveTelemetry::now_ms());
+                };
+                auto emit_text = [&](const std::string& s) {
+                    if (s.empty()) return;
+                    if (open_type != 2) {
+                        close_open();
+                        (void)send_ev("content_block_start", {
+                            {"type", "content_block_start"}, {"index", block_idx},
+                            {"content_block", {{"type", "text"}, {"text", ""}}}
+                        });
+                        open_type = 2;
+                    }
+                    (void)send_ev("content_block_delta", {
+                        {"type", "content_block_delta"}, {"index", block_idx},
+                        {"delta", {{"type", "text_delta"}, {"text", s}}}
+                    });
+                    keepalive.mark_emitted(LiveTelemetry::now_ms());
+                };
+                bool any_tool = false;
+                auto emit_tool = [&](const nlohmann::json& tc) {
+                    any_tool = true;
+                    close_open();
+                    const int idx = block_idx++;
+                    const std::string args = tc["function"].value("arguments", "{}");
+                    (void)send_ev("content_block_start", {
+                        {"type", "content_block_start"}, {"index", idx},
+                        {"content_block", {
+                            {"type", "tool_use"},
+                            {"id", tc.value("id", "toolu_1")},
+                            {"name", tc["function"].value("name", "")},
+                            {"input", nlohmann::json::object()}
+                        }}
+                    });
+                    (void)send_ev("content_block_delta", {
+                        {"type", "content_block_delta"}, {"index", idx},
+                        {"delta", {{"type", "input_json_delta"}, {"partial_json", args}}}
+                    });
+                    (void)send_ev("content_block_stop", {{"type", "content_block_stop"}, {"index", idx}});
+                    keepalive.mark_emitted(LiveTelemetry::now_ms());
+                };
+
+                Mistral5StreamParser sp(false);
+                Mistral5ToolCallStreamParser tc_parser(
+                    eff_tools, "toolu_" + std::to_string(rid) + "_",
+                    tools_enabled, allow_parallel ? 0 : 1);
+                StreamingStopWindow stop_win(params.stop_sequences);
+                bool stop_cut = false;
+
+                auto handle_piece = [&](const std::string& piece) -> bool {
+                    if (piece.empty() || stop_cut) return true;
+                    auto [rd, cd] = sp.feed(piece);
+                    emit_thinking(rd);
+                    if (!cd.empty()) {
+                        std::string safe_cd;
+                        if (stop_win.feed(cd, safe_cd)) stop_cut = true;
+                        if (!safe_cd.empty()) tc_parser.feed(safe_cd, emit_text, emit_tool);
+                    }
+                    if (keepalive.due(LiveTelemetry::now_ms(), tc_parser.is_buffering())) {
+                        const char* ping = SseKeepAlive::anthropic_ping_frame();
+                        if (!sink.write(ping, std::char_traits<char>::length(ping))) return false;
+                        keepalive.mark_emitted(LiveTelemetry::now_ms());
+                    }
+                    return true;
+                };
+
+                if (!prefill_forced_prefix.empty()) {
+                    (void)handle_piece(prefill_forced_prefix);
+                }
+
+                Utf8StreamDecoder utf8;
+                auto gres = run_generation(
+                    rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
+                    [&](int64_t tok_id) -> bool {
+                        if (!sink.is_writable()) return false;
+                        const std::string piece = utf8.push(tok_.decode_one(tok_id, /*skip_special_tokens=*/false));
+                        if (!handle_piece(piece)) return false;
+                        return sink.is_writable();
+                    },
+                    true, true,
+                    [&]() -> bool { return !sink.is_writable(); });
+
+                const std::string rem_u8 = utf8.flush();
+                if (!rem_u8.empty()) (void)handle_piece(rem_u8);
+                auto [rf, cf] = sp.finish();
+                emit_thinking(rf);
+                if (!cf.empty() && !stop_cut) {
+                    std::string safe_cf;
+                    if (stop_win.feed(cf, safe_cf)) stop_cut = true;
+                    if (!safe_cf.empty()) tc_parser.feed(safe_cf, emit_text, emit_tool);
+                }
+                if (!stop_cut) {
+                    const std::string rem_stop = stop_win.flush();
+                    if (!rem_stop.empty()) tc_parser.feed(rem_stop, emit_text, emit_tool);
+                }
+                tc_parser.finish(emit_text, emit_tool);
+                close_open();
+
+                const std::string stop_reason = any_tool
+                    ? "tool_use"
+                    : (gres.finish_reason == "length" ? "max_tokens" : "end_turn");
+                (void)send_ev("message_delta", {
+                    {"type", "message_delta"},
+                    {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
+                    {"usage", {{"output_tokens", gres.gen_ids.size()}}}
+                });
+                (void)send_ev("message_stop", {{"type", "message_stop"}});
+                sink.done();
+                return true;
+            });
+    });
+
+    std::printf("[NemoChonkServer] Listening on http://%s:%d (model=%s, max_ctx=%d, mtp=%s)\n",
+                cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str(), effective_max_ctx(),
+                engine_.has_mtp() ? "on" : "off");
+    std::fflush(stdout);
+    svr.listen(cfg_.host, cfg_.port);
+    svr_ptr_ = nullptr;
+}
+
+} // namespace nemochonk
+} // namespace hf

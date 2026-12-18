@@ -1,0 +1,49 @@
+# Production Serving Configuration: NemoChonk-Nano-95B-A7B on AMD RX 7900 XTX (24 GB, gfx1100)
+# Profile: warm_k4v2_pure_lru (verified winning 24 GB ROCm/HIP configuration)
+#
+# NOTE: `nefon-serve` configures options via CLI flags (`include/serve_cli.hpp`) and
+# environment variables (there is no `--config <yaml>` loader in `nefon-serve`).
+# Use the companion launcher `./launch_nemochonk_95b_24gb.sh` to start `nefon-serve`
+# with these exact verified settings, or pass the flags/env vars below directly.
+
+profile: warm_k4v2_pure_lru
+hardware:
+  gpu: AMD Radeon RX 7900 XTX (24 GB, gfx1100)
+  backend: hip
+
+server:
+  host: 127.0.0.1
+  port: 4470
+  model_id: nemochonk-nano-95b-a7b-preview
+  max_context: 32768
+  device: 0 # ordinal inside HIP_VISIBLE_DEVICES
+
+engine:
+  kv_mode: k4v2         # CLI: --kv-cache kvarn-k4v2 | Env: NEFON_NEMOCHONK_KV_MODE=k4v2
+  evict: pure_lru       # Env: NEFON_NEMOCHONK_EVICT=pure_lru
+  enable_mtp: true      # Default on; Env: NEFON_NEMOCHONK_ENABLE_MTP=1
+  moe_tail_skip: 0.0    # Lossless default. Set to 0.15 (--moe-tail-skip 0.15) for max-speed mode.
+
+env:
+  HIP_VISIBLE_DEVICES: "1"
+  NEFON_NEMOCHONK_EVICT: "pure_lru"
+  NEFON_NEMOCHONK_KV_MODE: "k4v2"
+  # Optional max-speed mode (trades minor tail approximation for higher throughput):
+  # NEFON_NEMOCHONK_TAIL_SKIP: "0.15"
+
+cli_flags:
+  - "--model"
+  - "<path/to/NemoChonk-Nano-95B-A7B-Preview>"
+  - "--host"
+  - "127.0.0.1"
+  - "--port"
+  - "4470"
+  - "--device"
+  - "0"
+  - "--max-context"
+  - "32768"
+  - "--kv-cache"
+  - "kvarn-k4v2"
+  # Max-speed mode (optional):
+  # - "--moe-tail-skip"
+  # - "0.15"
