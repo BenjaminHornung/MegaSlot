@@ -126,6 +126,8 @@ struct Dsv41DevMoeMiss {
     int32_t  miss_cnt;
     uint32_t n_vram_hit;
     uint32_t n_lru_hit;
+    uint32_t dirty_mask;      // bit t set if cold expert unique to t >= exact_prefix was ghost-skipped
+    uint32_t ghost_skipped;   // count of unique cold experts ghost-skipped this layer
     int32_t  pad;
     int32_t  miss_exp[kMaxRoutes];
     int32_t  miss_off[kMaxRoutes + 1];
@@ -191,6 +193,9 @@ struct Dsv41DeviceWorkspace {
     uint64_t stat_lru_hits = 0;
     uint64_t stat_cold_misses = 0;
     uint64_t stat_pg_issued = 0;
+    uint64_t stat_ghost_skipped = 0;
+    uint32_t step_dirty_mask = 0;
+    int32_t  last_exact_prefix = 999;
 
     // GPU-resident expert pointer table & async pre-gate prefetch state (zero runtime cudaMalloc)
     const uint8_t**  d_expert_ptrs = nullptr;     // [kMaxLayers * kMaxExperts] (static VRAM or LRU slot, else null)
@@ -203,6 +208,8 @@ struct Dsv41DeviceWorkspace {
     int32_t*         d_pg_idx = nullptr;          // [64]
     float*           d_pg_w = nullptr;            // [64]
     int32_t*         h_pg_idx = nullptr;          // pinned [64]
+    int32_t*         d_exact_prefix = nullptr;    // [1] constant addr for CUDA-Graph-safe ghost-cold gating
+    int32_t*         h_exact_prefix = nullptr;    // pinned [1]
     cudaEvent_t      ev_resolve = nullptr;
     cudaEvent_t      ev_moe_done = nullptr;
     cudaEvent_t      ev_pf_ready = nullptr;

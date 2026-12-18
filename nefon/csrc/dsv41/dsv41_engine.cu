@@ -1858,7 +1858,20 @@ Dsv41GenResult Dsv41Engine::generate(
     get_moe_stats(prev_vh, prev_lh, prev_cm);
     uint64_t ac_prev_vh = prev_vh, ac_prev_lh = prev_lh, ac_prev_cm = prev_cm;
     const float saved_conf_th = opts_.dspark_conf_threshold;
+    if (const char* ct = std::getenv("NEFON_DSV41_CONF_TH"); ct && ct[0] != '\0') {
+        opts_.dspark_conf_threshold = std::clamp(static_cast<float>(std::atof(ct)), 0.05f, 0.99f);
+    }
     struct ConfThGuard { float& dst; float val; ~ConfThGuard() { dst = val; } } conf_guard{opts_.dspark_conf_threshold, saved_conf_th};
+    const char* gc_env = std::getenv("NEFON_DSV41_GHOST_COLD");
+    const bool ghost_cold_on = !(gc_env && gc_env[0] == '0') && weights_.is_tp();
+    double ghost_surv_th = 0.25;
+    if (const char* gs = std::getenv("NEFON_DSV41_GHOST_SURV"); gs && gs[0] != '\0') {
+        ghost_surv_th = std::clamp(std::atof(gs), 0.01, 0.99);
+    }
+    int ghost_max_exact = 4;
+    if (const char* gm = std::getenv("NEFON_DSV41_GHOST_MAX_EXACT"); gm && gm[0] >= '1' && gm[0] <= '8') {
+        ghost_max_exact = std::atoi(gm);
+    }
     while (static_cast<int>(res.gen_ids.size()) < params.max_tokens && kv_.pos < opts_.max_seq_len - 8) {
         const int prom_every = weights_.is_tp() ? 64 : 16;
         if (res.decode_steps > 0 && (res.decode_steps % prom_every == 0) &&
@@ -1937,20 +1950,48 @@ Dsv41GenResult Dsv41Engine::generate(
         } else {
             kv_.save_spec_checkpoint(1 + K, streams, weights_.gpus());
         }
+        // Causal Prefix-Certified Ghost-Cold Speculative Gating (100% lossless / KL = 0):
+        // Tokens [0..exact_m-1] execute with full exact cold-expert DMA; suffix [exact_m..K] skips
+        // suffix-only cold misses and taints dirty_mask. Only tokens strictly < first_dirty are ever accepted.
+        int exact_m = 1 + K;
+        if (ghost_cold_on && K >= 1 && weights_.host_expert_count() > 0 && static_cast<int>(confs.size()) == K) {
+            exact_m = 1; // root t=0 is always certified exact
+            double surv = 1.0;
+            const int cap_m = std::min(1 + K, ghost_max_exact);
+            for (int i = 0; i < K && exact_m < cap_m; ++i) {
+                surv *= std::clamp<double>(confs[i], 0.0, 1.0);
+                if (surv >= ghost_surv_th) ++exact_m;
+                else break;
+            }
+        }
+        struct EpGuard { int& ref; ~EpGuard() { ref = 0; } } ep_guard{verify_exact_prefix_};
+        verify_exact_prefix_ = (exact_m < 1 + K) ? exact_m : 0;
+
         const bool fast_greedy = weights_.is_tp() && (params.temperature <= 0.0f);
         std::vector<int32_t> argmax_gids;
         if (fast_greedy) {
             forward_trunk(verify_in.data(), 1 + K, /*need_all_logits=*/false, nullptr, -1, /*capture_dspark_taps=*/true);
-            compute_head_argmax_tp4(1 + K, true, argmax_gids);
         } else {
             forward_trunk(verify_in.data(), 1 + K, /*need_all_logits=*/true, &logits, -1, /*capture_dspark_taps=*/true);
+        }
+        verify_exact_prefix_ = 0;
+
+        int first_dirty = 1 + K;
+        if (weights_.is_tp() && !ws_.empty()) {
+            uint32_t dm = 0u;
+            for (int r = 0; r < static_cast<int>(ws_.size()); ++r) dm |= ws_[r].step_dirty_mask;
+            if (dm != 0u) first_dirty = std::max(1, std::min(1 + K, __builtin_ctz(dm)));
+        }
+        if (fast_greedy) {
+            compute_head_argmax_tp4(first_dirty, true, argmax_gids);
         }
         ++res.spec_steps;
         res.spec_drafted += K;
 
         int accepted = 0;
         int32_t next_tok = -1;
-        for (int i = 0; i < K; ++i) {
+        const int max_chk = std::min(K, first_dirty);
+        for (int i = 0; i < max_chk; ++i) {
             const int32_t tgt = fast_greedy
                 ? argmax_gids[i]
                 : sample_logits(logits.data() + static_cast<size_t>(i) * vocab, vocab,
@@ -1962,12 +2003,21 @@ Dsv41GenResult Dsv41Engine::generate(
                 break;
             }
         }
-        if (accepted == K) {
-            next_tok = fast_greedy
-                ? argmax_gids[K]
-                : sample_logits(logits.data() + static_cast<size_t>(K) * vocab, vocab,
-                                params.temperature, params.top_p, params.top_k, rng);
-        } else {
+        if (next_tok < 0) {
+            if (first_dirty <= K) {
+                // Every token in [0..first_dirty-1] was certified exact and verified drafts[0..first_dirty-1].
+                // Never read dirty logits[first_dirty] or keep dirty KV[p0+first_dirty]; promote drafts[first_dirty-1]
+                // to next_tok so it becomes the exact root of the next step and KV rolls back to p0 + first_dirty.
+                next_tok = drafts[first_dirty - 1];
+                accepted = first_dirty - 1;
+            } else {
+                next_tok = fast_greedy
+                    ? argmax_gids[K]
+                    : sample_logits(logits.data() + static_cast<size_t>(K) * vocab, vocab,
+                                    params.temperature, params.top_p, params.top_k, rng);
+            }
+        }
+        if (accepted < K) {
             if (weights_.is_tp()) {
                 rollback_spec_checkpoint_tp4(p0 + 1 + accepted);
             } else {

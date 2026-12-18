@@ -259,6 +259,11 @@ void Dsv41DeviceWorkspace::init_dev_moe() {
     HF_CUDA_CHECK(cudaMalloc(&d_pg_idx, 64 * sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_pg_w,   64 * sizeof(float)));
     HF_CUDA_CHECK(cudaHostAlloc(&h_pg_idx, 64 * sizeof(int32_t), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaMalloc(&d_exact_prefix, sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_exact_prefix, sizeof(int32_t), cudaHostAllocPortable));
+    *h_exact_prefix = 999;
+    last_exact_prefix = 999;
+    HF_CUDA_CHECK(cudaMemcpy(d_exact_prefix, h_exact_prefix, sizeof(int32_t), cudaMemcpyHostToDevice));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_resolve,  cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_done, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_ready, cudaEventDisableTiming));
@@ -290,6 +295,8 @@ void Dsv41DeviceWorkspace::release() {
         if (ev_pf_ready)       { cudaEventDestroy(ev_pf_ready); ev_pf_ready = nullptr; }
         if (ev_moe_done)       { cudaEventDestroy(ev_moe_done); ev_moe_done = nullptr; }
         if (ev_resolve)        { cudaEventDestroy(ev_resolve);  ev_resolve = nullptr; }
+        if (h_exact_prefix)    { cudaFreeHost(h_exact_prefix);  h_exact_prefix = nullptr; }
+        if (d_exact_prefix)    { cudaFree(d_exact_prefix);      d_exact_prefix = nullptr; }
         if (h_pg_idx)          { cudaFreeHost(h_pg_idx);        h_pg_idx = nullptr; }
         if (d_pg_w)            { cudaFree(d_pg_w);              d_pg_w = nullptr; }
         if (d_pg_idx)          { cudaFree(d_pg_idx);            d_pg_idx = nullptr; }
@@ -3581,7 +3588,8 @@ __global__ void k_dsv41_resolve_moe_dev(
     Dsv41DevLayoutOffs lay,
     int T, int top_k, int E, int H, int inter,
     Dsv41DevMoePlan* __restrict__ plan,
-    Dsv41DevMoeMiss* __restrict__ miss
+    Dsv41DevMoeMiss* __restrict__ miss,
+    const int32_t* __restrict__ d_exact_prefix
 ) {
     __shared__ int16_t s_e2u[Dsv41GpuExpertLru::kMaxExperts];
     __shared__ int32_t s_u_exp[Dsv41DevMoePlan::kMaxRoutes];
@@ -3619,15 +3627,18 @@ __global__ void k_dsv41_resolve_moe_dev(
         s_b_cnt[0] = s_b_cnt[1] = s_b_cnt[2] = s_b_cnt[3] = 0;
         int f_cnt = 0;
         int f_pos = 0;
+        const int exact_m = (d_exact_prefix != nullptr) ? *d_exact_prefix : T;
         int m_cnt = 0;
         int m_pos = 0;
         uint32_t vh = 0, lh = 0;
+        uint32_t dirty_m = 0u;
+        uint32_t g_skip = 0u;
         for (int u = 0; u < n_uniq; ++u) {
             const int e = s_u_exp[u];
             const int mc = s_u_cnt[u];
-            if (expert_hits != nullptr) expert_hits[e] += static_cast<uint32_t>(mc);
             const uint8_t* ptr = expert_ptrs[e];
             if (ptr != nullptr) {
+                if (expert_hits != nullptr) expert_hits[e] += static_cast<uint32_t>(mc);
                 if (!is_static || is_static[e]) ++vh; else ++lh;
                 const int bi = (mc == 1) ? 0 : 1;
                 s_b_u[bi][s_b_cnt[bi]++] = u;
@@ -3641,15 +3652,30 @@ __global__ void k_dsv41_resolve_moe_dev(
                 }
                 ++f_cnt;
             } else if (miss != nullptr) {
-                miss->miss_exp[m_cnt] = e;
-                miss->miss_off[m_cnt] = m_pos;
-                for (int j = 0; j < mc; ++j) {
-                    miss->miss_rows[m_pos] = s_u_rows[u][j];
-                    miss->miss_wts[m_pos]  = s_u_wts[u][j];
-                    ++m_pos;
+                // s_u_rows[u] is strictly ascending in token index [0..T).
+                // If ALL tokens requesting this cold expert lie in the uncertified ghost suffix (>= exact_m),
+                // skip the DDR4 DMA and taint from min_row onward (causal prefix [0..min_row) remains bit-exact!).
+                const int min_row = s_u_rows[u][0];
+                if (min_row >= exact_m && min_row < 32) {
+                    dirty_m |= (1u << min_row);
+                    ++g_skip;
+                } else {
+                    if (expert_hits != nullptr) expert_hits[e] += static_cast<uint32_t>(mc);
+                    miss->miss_exp[m_cnt] = e;
+                    miss->miss_off[m_cnt] = m_pos;
+                    for (int j = 0; j < mc; ++j) {
+                        miss->miss_rows[m_pos] = s_u_rows[u][j];
+                        miss->miss_wts[m_pos]  = s_u_wts[u][j];
+                        ++m_pos;
+                    }
+                    ++m_cnt;
                 }
-                ++m_cnt;
             }
+        }
+        if (dirty_m != 0u) {
+            // Causal suffix spread: taint every position >= lowest set bit.
+            const uint32_t lsb = dirty_m & (~dirty_m + 1u);
+            dirty_m |= (~(lsb - 1u)) & ((T < 32) ? ((1u << T) - 1u) : 0xFFFFFFFFu);
         }
         s_f_cnt = f_cnt;
         plan->flat_op.num_exp = f_cnt;
@@ -3665,6 +3691,8 @@ __global__ void k_dsv41_resolve_moe_dev(
             miss->miss_cnt = m_cnt;
             miss->n_vram_hit = vh;
             miss->n_lru_hit = lh;
+            miss->dirty_mask = dirty_m;
+            miss->ghost_skipped = g_skip;
         }
     }
     __syncthreads();
@@ -3898,7 +3926,7 @@ void launch_dsv41_moe_dev_shared_and_resolve(
     k_dsv41_resolve_moe_dev<<<1, 128, 0, stream>>>(
         d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
-        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss);
+        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix);
 }
 
 void launch_dsv41_moe_dev_buckets(
@@ -3961,6 +3989,8 @@ void launch_dsv41_moe_dev_drain_cold(
     HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
     ws.stat_vram_hits += ws.h_moe_miss->n_vram_hit;
     ws.stat_lru_hits  += ws.h_moe_miss->n_lru_hit;
+    ws.stat_ghost_skipped += static_cast<uint64_t>(ws.h_moe_miss->ghost_skipped);
+    ws.step_dirty_mask    |= ws.h_moe_miss->dirty_mask;
     const int n_miss = ws.h_moe_miss->miss_cnt;
     ws.stat_cold_misses += static_cast<uint64_t>(n_miss);
     if (n_miss > 0) {
@@ -4108,7 +4138,7 @@ void launch_dsv41_moe_forward_dev(
     k_dsv41_resolve_moe_dev<<<1, 128, 0, stream>>>(
         d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
-        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss);
+        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix);
 
     if (!is_mtp) {
         HF_CUDA_CHECK(cudaEventRecord(ws.ev_resolve, stream));
@@ -4125,10 +4155,12 @@ void launch_dsv41_moe_forward_dev(
         return; // ZERO host sync!
     }
 
-    // 4. Sync tiny 788-byte miss packet (already landed while GPU executed Shared + resident buckets!)
+    // 4. Sync tiny miss packet (already landed while GPU executed Shared + resident buckets!)
     HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
-    ws.stat_vram_hits += ws.h_moe_miss->n_vram_hit;
-    ws.stat_lru_hits  += ws.h_moe_miss->n_lru_hit;
+    ws.stat_vram_hits     += ws.h_moe_miss->n_vram_hit;
+    ws.stat_lru_hits      += ws.h_moe_miss->n_lru_hit;
+    ws.stat_ghost_skipped += static_cast<uint64_t>(ws.h_moe_miss->ghost_skipped);
+    ws.step_dirty_mask    |= ws.h_moe_miss->dirty_mask;
     const int n_miss = ws.h_moe_miss->miss_cnt;
     ws.stat_cold_misses += static_cast<uint64_t>(n_miss);
 

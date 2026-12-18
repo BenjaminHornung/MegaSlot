@@ -1048,6 +1048,13 @@ void Dsv41Engine::run_layer_range_tp4(
     const bool do_eprof = (std::getenv("NEFON_DSV41_EVENT_PROF") != nullptr && T <= 8 && (l_end_excl - l_begin) <= 48);
     const char* cg_env = std::getenv("NEFON_DSV41_CUDA_GRAPH");
     const bool use_graph = !(cg_env && cg_env[0] == '0') && (T >= 1 && T <= kGraphMaxT);
+    const char* fm_env = std::getenv("NEFON_DSV41_FLAT_MOE");
+    const bool cur_flat_moe = !(fm_env && fm_env[0] == '0');
+    if (cur_flat_moe != last_flat_moe_) {
+        invalidate_tp4_graphs();
+        last_flat_moe_ = cur_flat_moe;
+    }
+    const int ep_val = (T <= 8 && verify_exact_prefix_ > 0 && verify_exact_prefix_ < T) ? verify_exact_prefix_ : 999;
     const char* pg_env = std::getenv("NEFON_DSV41_PREGATE");
     const bool use_pregate = (pg_env && pg_env[0] == '1') && (T <= 8) && (weights_.host_expert_count() > 0) &&
                              !(std::getenv("NEFON_DSV41_DEV_MOE") && std::getenv("NEFON_DSV41_DEV_MOE")[0] == '0');
@@ -1060,6 +1067,12 @@ void Dsv41Engine::run_layer_range_tp4(
         auto& b = gb_[r];
         auto& kv = tp_kv_[r];
         auto s = ws_[r].compute_stream;
+        if (l_begin == 0) ws_[r].step_dirty_mask = 0u;
+        if (T <= 8 && ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != ep_val) {
+            *ws_[r].h_exact_prefix = ep_val;
+            HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].d_exact_prefix, ws_[r].h_exact_prefix, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            ws_[r].last_exact_prefix = ep_val;
+        }
         int active_kv_src = -1;
         int cur_topk_cnt = 0;
         double t_eg = 0, t_attn = 0, t_moe = 0;
