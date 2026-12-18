@@ -92,6 +92,7 @@ void exl3_transposed_mma_fast_kernel(
     const half* x_tok = M_EQ_1 ? x_rot : (valid_b ? (x_rot + static_cast<size_t>(group_id) * K) : x_rot);
     const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_tok + (k_start << 4) + k_off0);
 
+    Dq5LaneMeta m5(lane_id);
     Dq6LaneMeta m6(lane_id);
     const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_total) * TILE_U32;
     const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_total + n_tile) * TILE_U32;
@@ -119,6 +120,20 @@ void exl3_transposed_mma_fast_kernel(
                 for (int kt = k_start; kt < k_end; ++kt) {
                     uint32_t a0, a1, a2, a3;
                     dq8_mul1_6bit_vara_mma_a<NT>(tile_ptr, m6, a0, a1, a2, a3);
+#if defined(NEFON_HIP_WMMA_GFX11)
+                    const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, wsmem.s_w[warp_id][kt & 1]);
+#else
+                    const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+#endif
+                    const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                    wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                    tile_ptr += kt_stride_u32;
+                    x_wptr   += 16;
+                }
+            } else if constexpr (K_BITS == 5 || K_BITS == 8) {
+                for (int kt = k_start; kt < k_end; ++kt) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_bits_mma_a<K_BITS, NT>(tile_ptr, lane_id, m5, m6, a0, a1, a2, a3);
 #if defined(NEFON_HIP_WMMA_GFX11)
                     const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, wsmem.s_w[warp_id][kt & 1]);
 #else
@@ -252,6 +267,36 @@ void exl3_transposed_mma_fast_kernel(
         for (int kt = k_start; kt < k_end; ++kt) {
             uint32_t a0, a1, a2, a3;
             dq8_mul1_6bit_vara_mma_a<NT>(tile_ptr, m6, a0, a1, a2, a3);
+
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) {
+                b0 = __ldg(x_ptr0);
+                b1 = __ldg(x_ptr0 + 4);
+            }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tile_ptr += kt_stride_u32;
+            x_ptr0   += 8;
+        }
+    } else if constexpr (K_BITS == 5 || K_BITS == 8) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (M_EQ_1 || M == 1) {
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_bits_mma_a<K_BITS, NT>(tile_ptr, lane_id, m5, m6, a0, a1, a2, a3);
+                const uint32_t b0 = __ldg(x_ptr0);
+                const uint32_t b1 = __ldg(x_ptr0 + 4);
+                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+                tile_ptr += kt_stride_u32;
+                x_ptr0   += 8;
+            }
+            d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+            d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+        } else
+#endif
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_bits_mma_a<K_BITS, NT>(tile_ptr, lane_id, m5, m6, a0, a1, a2, a3);
 
             uint32_t b0 = 0u, b1 = 0u;
             if (valid_b) {
@@ -452,31 +497,23 @@ static void launch_exl3_linear_decode_with_partials(
     const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
 
     auto launch_fused_k1 = [&]<bool NT>() {
-        if (M == 1) {
-            if (w.bits == 4) {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true, true, NT><<<n_blocks128, 256, 0, stream>>>(
+        auto dispatch_b = [&]<int B>() {
+            if (M == 1) {
+                if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, true, NT><<<n_blocks128, 256, 0, stream>>>(
                     x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<4, 8, false, false, true, NT><<<n_blocks128, 256, 0, stream>>>(
+                else          exl3_transposed_mma_fast_kernel<B, 8, false, false, true, NT><<<n_blocks128, 256, 0, stream>>>(
                     x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
             } else {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true, true, NT><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<6, 8, false, false, true, NT><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
-            }
-        } else {
-            if (w.bits == 4) {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true, false, NT><<<n_blocks128, 256, 0, stream>>>(
+                if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, false, NT><<<n_blocks128, 256, 0, stream>>>(
                     x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<4, 8, false, false, false, NT><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-            } else {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true, false, NT><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<6, 8, false, false, false, NT><<<n_blocks128, 256, 0, stream>>>(
+                else          exl3_transposed_mma_fast_kernel<B, 8, false, false, false, NT><<<n_blocks128, 256, 0, stream>>>(
                     x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
             }
-        }
+        };
+        if (w.bits == 4)      dispatch_b.template operator()<4>();
+        else if (w.bits == 5) dispatch_b.template operator()<5>();
+        else if (w.bits == 8) dispatch_b.template operator()<8>();
+        else                  dispatch_b.template operator()<6>();
     };
     auto dispatch_fused_k1 = [&]() {
         if (nt) launch_fused_k1.template operator()<true>();
@@ -503,28 +540,30 @@ static void launch_exl3_linear_decode_with_partials(
         dispatch_fused_k1();
     } else {
         auto launch_split_k = [&]<bool NT>() {
-            if (M == 1 && w.bits == 6 && w.in_features >= 2048 && (n_tiles & 1) == 0 && k_grid == 16) {
+            if (M == 1 && (w.bits == 6 || w.bits == 8) && w.in_features >= 2048 && (n_tiles & 1) == 0 && k_grid == 16) {
                 // Empirically 40% faster on M=1 out_proj/o_proj (4096->2048): NW_CTA=2 -> 1024 balanced CTAs!
                 dim3 grid_nw2(n_tiles >> 1, k_grid);
-                exl3_transposed_mma_fast_kernel<6, 2, true, true, true, NT><<<grid_nw2, 64, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                if (w.bits == 8) {
+                    exl3_transposed_mma_fast_kernel<8, 2, true, true, true, NT><<<grid_nw2, 64, 0, stream>>>(
+                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                } else {
+                    exl3_transposed_mma_fast_kernel<6, 2, true, true, true, NT><<<grid_nw2, 64, 0, stream>>>(
+                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                }
             } else {
                 dim3 grid(n_ctas, k_grid);
-                if (w.bits == 4) {
+                auto dispatch_sk = [&]<int B>() {
                     if (M == 1)
-                        exl3_transposed_mma_fast_kernel<4, 4, true, true, true, NT><<<grid, 128, 0, stream>>>(
+                        exl3_transposed_mma_fast_kernel<B, 4, true, true, true, NT><<<grid, 128, 0, stream>>>(
                             x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
                     else
-                        exl3_transposed_mma_fast_kernel<4, 4, true, true, false, NT><<<grid, 128, 0, stream>>>(
+                        exl3_transposed_mma_fast_kernel<B, 4, true, true, false, NT><<<grid, 128, 0, stream>>>(
                             x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
-                } else {
-                    if (M == 1)
-                        exl3_transposed_mma_fast_kernel<6, 4, true, true, true, NT><<<grid, 128, 0, stream>>>(
-                            x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
-                    else
-                        exl3_transposed_mma_fast_kernel<6, 4, true, true, false, NT><<<grid, 128, 0, stream>>>(
-                            x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
-                }
+                };
+                if (w.bits == 4)      dispatch_sk.template operator()<4>();
+                else if (w.bits == 5) dispatch_sk.template operator()<5>();
+                else if (w.bits == 8) dispatch_sk.template operator()<8>();
+                else                  dispatch_sk.template operator()<6>();
             }
         };
         if (nt) launch_split_k.template operator()<true>();
@@ -762,6 +801,7 @@ void exl3_multi_splitk_6bit_kernel(
     const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_p) * TILE_U32;
     const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_p + n_tile) * TILE_U32;
 
+    Dq5LaneMeta m5(lane_id);
     Dq6LaneMeta m6(lane_id);
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     if constexpr (!M_EQ_1) {
@@ -1020,6 +1060,7 @@ void exl3_multi_fused_k1_6bit_wmma_kernel(
     const size_t kt_stride_u32  = static_cast<size_t>(n_tiles_p) * TILE_U32;
     const uint32_t* tile_ptr    = trellis_u32 + static_cast<size_t>(n_tile) * TILE_U32;
 
+    Dq5LaneMeta m5(lane_id);
     Dq6LaneMeta m6(lane_id);
     wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     const wmma_hv_t zero_hv = {};
@@ -3109,7 +3150,8 @@ void moe_down_all_weighted_add_kernel(
 
         const bool valid_m = (group_id < M);
         const half* xm_ptr = valid_m ? (interm_shared + static_cast<size_t>(group_id) * K) : interm_shared;
-        Dq6LaneMeta m6(lane_id);
+        Dq5LaneMeta m5(lane_id);
+    Dq6LaneMeta m6(lane_id);
 
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         uint32_t p_lo = __ldg(tile_ptr + lane_id);
