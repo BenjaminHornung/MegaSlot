@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
     bool test_cone = false;
     bool test_500k = false;
     int max_500k_len = 500000;
+    int min_500k_len = 0;
     std::string save_hot_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -67,6 +68,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-cone") == 0) test_cone = true;
         else if (std::strcmp(argv[i], "--test-500k") == 0) test_500k = true;
         else if (std::strcmp(argv[i], "--max-500k-len") == 0 && i + 1 < argc) max_500k_len = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--min-500k-len") == 0 && i + 1 < argc) min_500k_len = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--save-hot") == 0 && i + 1 < argc) save_hot_path = argv[++i];
     }
 
@@ -110,7 +112,7 @@ int main(int argc, char** argv) {
         };
 
         // 1) Prefix KV reuse & host snapshot across guest request (16K)
-        {
+        if (min_500k_len == 0) {
             engine.clear_prefix_cache();
             auto doc = build_doc(16000, "PFX16");
             auto qA = engine.tokenizer().encode("\nQuestion: What is the VAULT-ALPHA passcode? Reply with passcode only.<｜Assistant｜></think>", false);
@@ -150,7 +152,7 @@ int main(int argc, char** argv) {
         }
 
         // 2) AR_LARGE_BF16 vs FP32 exact KL at 8K
-        {
+        if (min_500k_len == 0) {
             auto doc = build_doc(8000, "BF16KL");
             auto q = engine.tokenizer().encode("\nQuestion: What is VAULT-DELTA? Reply only with passcode.<｜Assistant｜></think>", false);
             doc.insert(doc.end(), q.begin(), q.end());
@@ -173,7 +175,7 @@ int main(int argc, char** argv) {
         }
 
         // 3) Quest Adaptive DSA vs exact (NO_ADAPT_DSA=1) KL at 136000 (threshold is 131072; >=135168 activates Quest2 too)
-        if (max_seq >= 138000 && max_500k_len >= 131072) {
+        if (min_500k_len <= 136000 && max_seq >= 138000 && max_500k_len >= 131072) {
             auto doc = build_doc(136000, "QUEST136K");
             auto q = engine.tokenizer().encode("\nQuestion: What is VAULT-BRAVO? Reply only with passcode.<｜Assistant｜></think>", false);
             doc.insert(doc.end(), q.begin(), q.end());
@@ -196,7 +198,7 @@ int main(int argc, char** argv) {
 
         // 4) Multi-scale 128K / 256K / 500K prefill + 6/6 multi-needle recall + Warm Turn 2 + verbatim copy
         for (int L : {131072, 262144, 500000}) {
-            if (L + 512 > max_seq || L > max_500k_len) continue;
+            if (L < min_500k_len || L + 512 > max_seq || L > max_500k_len) continue;
             engine.clear_prefix_cache();
             auto doc = build_doc(L - 256, "LONG" + std::to_string(L));
             auto q1 = engine.tokenizer().encode("\nList all 6 vault passcodes (ALPHA, BRAVO, CHARLIE, DELTA, ECHO, FOXTROT) verbatim.<｜Assistant｜></think>", false);
