@@ -7,22 +7,63 @@
 #include <string>
 #include <vector>
 
+#include <cmath>
+
+static void compute_kl_metrics(
+    const float* logits_exact, const float* logits_approx, int V,
+    double& out_kl_nats, double& out_top1_exact, int32_t& arg_exact, int32_t& arg_approx
+) {
+    float mx_e = logits_exact[0], mx_a = logits_approx[0];
+    arg_exact = 0; arg_approx = 0;
+    for (int i = 1; i < V; ++i) {
+        if (logits_exact[i] > mx_e) { mx_e = logits_exact[i]; arg_exact = i; }
+        if (logits_approx[i] > mx_a) { mx_a = logits_approx[i]; arg_approx = i; }
+    }
+    double se = 0.0, sa = 0.0;
+    for (int i = 0; i < V; ++i) {
+        se += std::exp(static_cast<double>(logits_exact[i] - mx_e));
+        sa += std::exp(static_cast<double>(logits_approx[i] - mx_a));
+    }
+    const double lze = std::log(se) + mx_e;
+    const double lza = std::log(sa) + mx_a;
+    double kl = 0.0;
+    for (int i = 0; i < V; ++i) {
+        const double pe = std::exp(static_cast<double>(logits_exact[i]) - lze);
+        if (pe > 1e-12) {
+            const double log_pe = static_cast<double>(logits_exact[i]) - lze;
+            const double log_pa = static_cast<double>(logits_approx[i]) - lza;
+            kl += pe * (log_pe - log_pa);
+        }
+    }
+    out_kl_nats = kl;
+    out_top1_exact = std::exp(static_cast<double>(logits_exact[arg_exact]) - lze);
+}
+
 using namespace hf::dsv41;
 
 int main(int argc, char** argv) {
     std::string model_dir = "/home/aisever/models/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw";
     int gen_len = 64;
-    int max_seq = 16384;
+    int max_seq = 131072;
+    bool photon_eval = false;
+    bool diag_kl = false;
+    bool diag_real = false;
+    bool diag_decode = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (std::strcmp(argv[i], "--gen") == 0 && i + 1 < argc) gen_len = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--photon-eval") == 0) photon_eval = true;
+        else if (std::strcmp(argv[i], "--diag-kl") == 0) diag_kl = true;
+        else if (std::strcmp(argv[i], "--diag-real") == 0) diag_real = true;
+        else if (std::strcmp(argv[i], "--diag-decode") == 0) diag_decode = true;
     }
 
     Dsv41Engine engine;
     Dsv41EngineOptions opt;
     opt.max_seq_len = max_seq;
-    opt.prefill_chunk = 2048;
+    opt.prefill_chunk = 4096;
+    opt.photon_tail_tokens = 256;
     opt.attn_tile_t = 512;
     opt.moe_slice_t = 1024;
     opt.enable_dspark = true;
@@ -30,6 +71,17 @@ int main(int argc, char** argv) {
     opt.verbose = true;
 
     engine.init(model_dir, opt);
+    if (diag_kl) {
+        setenv("NEFON_DSV41_PHOTON_ALL", "1", 1);
+        std::vector<int32_t> ids(4096, 500); ids[0] = 0;
+        std::vector<float> le, lp;
+        engine.reset(); engine.prefill_prompt(ids.data(), 4096, le, false);
+        engine.reset(); engine.prefill_prompt(ids.data(), 4096, lp, true);
+        double kl=0, t1=0; int32_t ae=0, ap=0;
+        compute_kl_metrics(le.data(), lp.data(), engine.config().vocab_size, kl, t1, ae, ap);
+        std::printf("[DIAG 4K 100%%] KL=%.6f exact_arg=%d photon_arg=%d\n", kl, ae, ap);
+        return 0;
+    }
 
     const std::string prompt_text = "<｜begin▁of▁sentence｜>The capital of France is";
     auto prompt_ids = engine.tokenizer().encode(prompt_text, false);
@@ -48,6 +100,54 @@ int main(int argc, char** argv) {
         }
     };
 
+
+    if (diag_decode) {
+        setenv("NEFON_DSV41_EXP_HIST", "1", 1);
+        const std::string cp = engine.tokenizer().format_chat({
+            {"user", "Implement a lock-free SPSC ring buffer and a fast radix sort in C++20 with full tests and explanation."}
+        }, true, false);
+        auto cids = engine.tokenizer().encode(cp, false);
+        Dsv41GenParams gp0; gp0.max_tokens = 128; gp0.temperature = 0.0f; gp0.use_dspark = false;
+        auto r0 = engine.generate(cids, gp0);
+        {
+            uint64_t vh=0, lh=0, cm=0; engine.get_moe_stats(vh, lh, cm);
+            uint64_t tot = vh + lh + cm;
+            std::printf("[DECODE T=1 Base 128] gen=%zu, %.1f ms -> %.2f tok/s (hit: vram=%.1f%% lru=%.1f%% cold=%.1f%%)\n",
+                        r0.gen_ids.size(), r0.decode_ms, (r0.gen_ids.size() - 1) * 1000.0 / r0.decode_ms,
+                        tot ? 100.0*vh/tot : 0, tot ? 100.0*lh/tot : 0, tot ? 100.0*cm/tot : 0);
+        }
+
+        Dsv41GenParams gp1; gp1.max_tokens = 128; gp1.temperature = 0.0f; gp1.use_dspark = true;
+        auto r1 = engine.generate(cids, gp1);
+        double acc = r1.spec_steps ? (double)r1.spec_accepted / r1.spec_steps : 0.0;
+        {
+            uint64_t vh=0, lh=0, cm=0; engine.get_moe_stats(vh, lh, cm);
+            uint64_t tot = vh + lh + cm;
+            std::printf("[DECODE DSpark 128] gen=%zu, steps=%d, avg+%.2f/step (%.1f%%), %.1f ms -> %.2f tok/s (cum vram=%.1f%% lru=%.1f%% cold=%.1f%%)\n",
+                        r1.gen_ids.size(), r1.spec_steps, acc,
+                        r1.spec_drafted ? 100.0 * r1.spec_accepted / r1.spec_drafted : 0.0,
+                        r1.decode_ms, (r1.gen_ids.size() - 1) * 1000.0 / r1.decode_ms,
+                        tot ? 100.0*vh/tot : 0, tot ? 100.0*lh/tot : 0, tot ? 100.0*cm/tot : 0);
+        }
+
+        for (int B : {1, 2, 4, 8, 16, 32}) {
+            engine.reset();
+            std::vector<float> lg;
+            engine.prefill_prompt(cids.data(), (int)cids.size(), lg, false);
+            std::vector<int32_t> batch(B);
+            for (int i = 0; i < B; ++i) batch[i] = 500 + i * 17;
+            engine.forward_trunk(batch.data(), B, true, &lg, -1, false); // warmup
+            auto b0 = std::chrono::steady_clock::now();
+            const int reps = (B <= 4) ? 16 : 10;
+            for (int r = 0; r < reps; ++r) {
+                for (int i = 0; i < B; ++i) batch[i] = 1000 + r * 31 + i * 7;
+                engine.forward_trunk(batch.data(), B, true, &lg, -1, false);
+            }
+            double bms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b0).count() / reps;
+            std::printf("[BATCH B=%2d] %.2f ms/step -> %.2f tok/s aggregate\n", B, bms, B * 1000.0 / bms);
+        }
+        return 0;
+    }
 
     if (std::getenv("NEFON_DSV41_PROF_DECODE")) {
         engine.reset();
@@ -76,6 +176,89 @@ int main(int argc, char** argv) {
             std::chrono::duration<double, std::milli>(t1-t0).count() / 20.0,
             std::chrono::duration<double, std::milli>(d1-d0).count() / 20.0,
             std::chrono::duration<double, std::milli>(v1-v0).count() / 10.0);
+        return 0;
+    }
+
+
+    if (diag_real) {
+        // 1) 4K KL sweep: 100%, 50%, 25% on realistic prose prompt
+        const std::string prose =
+            "The history of scientific computing spans from mechanical tabulators to modern heterogeneous GPU clusters. Numerical linear algebra relies on blocked matrix algorithms that maximize data reuse in fast SRAM and minimize off-chip memory traffic. ";
+        auto p_unit = engine.tokenizer().encode(prose, false);
+        std::vector<int32_t> p4k = engine.tokenizer().encode("<｜begin▁of▁sentence｜><｜User｜>Summarize the key theme of the following essay in one sentence:\n\n", false);
+        while ((int)p4k.size() < 4040) p4k.insert(p4k.end(), p_unit.begin(), p_unit.end());
+        p4k.resize(4040);
+        auto q_end = engine.tokenizer().encode("\n\nOne-sentence summary:<｜Assistant｜></think>", false);
+        p4k.insert(p4k.end(), q_end.begin(), q_end.end());
+        const int N4 = (int)p4k.size();
+
+        std::vector<float> lg_ex4;
+        engine.reset();
+        engine.prefill_prompt(p4k.data(), N4, lg_ex4, false);
+        for (const char* frac : {"1.0", "0.50", "0.25", "0.15"}) {
+            setenv("NEFON_DSV41_PHOTON_FRAC", frac, 1);
+            std::vector<float> lg_ph4;
+            engine.reset();
+            engine.prefill_prompt(p4k.data(), N4, lg_ph4, true);
+            double kl=0, t1=0; int32_t ae=0, ap=0;
+            compute_kl_metrics(lg_ex4.data(), lg_ph4.data(), engine.config().vocab_size, kl, t1, ae, ap);
+            std::printf("[4K KL frac=%s] KL=%.6f nats | exact=%d('%s') photon=%d('%s')\n",
+                        frac, kl, ae, engine.tokenizer().decode_token(ae).c_str(),
+                        ap, engine.tokenizer().decode_token(ap).c_str());
+        }
+        unsetenv("NEFON_DSV41_PHOTON_FRAC");
+
+        // 2) Benign factual 16K Needle (Exact vs PHOTON)
+        auto b_hdr = engine.tokenizer().encode("<｜begin▁of▁sentence｜><｜User｜>Read the essay and answer the question at the end.\n\n", false);
+        auto b_ndl = engine.tokenizer().encode("\nNote: Dr. Elena Vance discovered the rare mineral Cobaltite-7492 in the Aurora Valley expedition.\n", false);
+        auto b_q   = engine.tokenizer().encode("\n\nQuestion: What rare mineral did Dr. Elena Vance discover in the Aurora Valley expedition? Reply with ONLY the mineral name.<｜Assistant｜></think>", false);
+        std::vector<int32_t> n16 = b_hdr;
+        int front_t = 16384 - (int)b_q.size() - (int)b_ndl.size();
+        int ndl_pos = (int)(front_t * 0.37);
+        bool ins = false;
+        int ndl_span = 0;
+        while ((int)n16.size() < front_t) {
+            if (!ins && (int)n16.size() >= ndl_pos) {
+                ndl_span = (int)n16.size() / 64;
+                n16.insert(n16.end(), b_ndl.begin(), b_ndl.end());
+                ins = true;
+            }
+            n16.insert(n16.end(), p_unit.begin(), p_unit.end());
+        }
+        n16.resize(front_t);
+        n16.insert(n16.end(), b_q.begin(), b_q.end());
+        std::string sp_str = std::to_string(ndl_span);
+        setenv("NEFON_DSV41_CHECK_SPAN", sp_str.c_str(), 1);
+
+        auto gen_ans = [&](const std::vector<float>& lg0) {
+            uint64_t r = 1;
+            std::vector<int32_t> out;
+            int32_t c = Dsv41Engine::sample_logits(lg0.data(), engine.config().vocab_size, 0.0f, 1.0f, 1, r);
+            out.push_back(c);
+            for (int k = 1; k < 20 && c != engine.tokenizer().eos_token_id(); ++k) {
+                std::vector<float> tl;
+                engine.forward_trunk(&c, 1, false, &tl, -1, false);
+                c = Dsv41Engine::sample_logits(tl.data(), engine.config().vocab_size, 0.0f, 1.0f, 1, r);
+                out.push_back(c);
+            }
+            return engine.tokenizer().decode(out, true);
+        };
+
+        std::vector<float> lg_ex16, lg_ph16;
+        engine.reset();
+        engine.prefill_prompt(n16.data(), (int)n16.size(), lg_ex16, false);
+        std::string ex_ans = gen_ans(lg_ex16);
+
+        engine.reset();
+        engine.prefill_prompt(n16.data(), (int)n16.size(), lg_ph16, true);
+        std::string ph_ans = gen_ans(lg_ph16);
+
+        double kl16=0, t16=0; int32_t ae16=0, ap16=0;
+        compute_kl_metrics(lg_ex16.data(), lg_ph16.data(), engine.config().vocab_size, kl16, t16, ae16, ap16);
+        std::printf("[16K Benign Needle span=%d] KL=%.5f | exact=%d('%s') photon=%d('%s')\n",
+                    ndl_span, kl16, ae16, engine.tokenizer().decode_token(ae16).c_str(),
+                    ap16, engine.tokenizer().decode_token(ap16).c_str());
+        std::printf("  Exact Ans : '%s'\n  PHOTON Ans: '%s'\n", ex_ans.c_str(), ph_ans.c_str());
         return 0;
     }
 
@@ -136,6 +319,126 @@ int main(int argc, char** argv) {
                 (r_warm.gen_ids.size() > 1 && r_warm.decode_ms > 0)
                     ? (static_cast<double>(r_warm.gen_ids.size() - 1) * 1000.0 / r_warm.decode_ms) : 0.0,
                 engine.tokenizer().decode(r_bench.gen_ids, true).c_str());
+
+
+    if (photon_eval) {
+        // Build realistic synthetic haystack prompt of 16,384 tokens and test Exact vs PHOTON-DSA KL + Needle + Prefill tok/s across 16K/32K/64K!
+        const std::string filler =
+            "In modern distributed systems engineering, maintaining deterministic consistency across partitioned storage engines requires careful coordination of write-ahead logs, snapshot isolation boundaries, and asynchronous compaction pipelines. Memory hierarchy efficiency relies on aligning hot working sets within device SRAM and high-bandwidth memory while streaming cold state over PCIe DMA rings. ";
+        auto make_haystack = [&](int target_tokens, const std::string& needle_key, const std::string& needle_val, double needle_frac) {
+            auto bos_user_ids = engine.tokenizer().encode("<｜begin▁of▁sentence｜><｜User｜>Read the following records carefully.\n\n", false);
+            auto fill_ids = engine.tokenizer().encode(filler, false);
+            std::string q_str = "\n\nBased ONLY on the [RECORD] above, what is the exact verification code for " + needle_key + "? Reply with ONLY the exact code.<｜Assistant｜></think>";
+            std::string n_str = "\n[RECORD] The exact verification code for " + needle_key + " is " + needle_val + ". Status: VERIFIED. [END]\n";
+            auto q_ids = engine.tokenizer().encode(q_str, false);
+            auto n_ids = engine.tokenizer().encode(n_str, false);
+            std::vector<int32_t> ids = bos_user_ids;
+            ids.reserve(target_tokens + 128);
+            int front_target = std::max<int>(ids.size(), target_tokens - static_cast<int>(q_ids.size()) - static_cast<int>(n_ids.size()));
+            int needle_at = static_cast<int>(front_target * needle_frac);
+            bool inserted = false;
+            while (static_cast<int>(ids.size()) < front_target) {
+                if (!inserted && static_cast<int>(ids.size()) >= needle_at) {
+                    ids.insert(ids.end(), n_ids.begin(), n_ids.end());
+                    inserted = true;
+                }
+                ids.insert(ids.end(), fill_ids.begin(), fill_ids.end());
+            }
+            ids.resize(std::min<int>(ids.size(), front_target));
+            ids.insert(ids.end(), q_ids.begin(), q_ids.end());
+            return ids;
+        };
+
+        // 1) Exact vs PHOTON-DSA KL & Needle @ 16K
+        {
+            const std::string nval = "NEFON-7492-ALPHA";
+            auto ids16 = make_haystack(16384, "Project-Orion", nval, 0.37);
+            const int N = static_cast<int>(ids16.size());
+            std::vector<float> lg_exact, lg_photon;
+
+            engine.reset();
+            auto te0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(ids16.data(), N, lg_exact, /*allow_photon=*/false);
+            double exact_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+            {
+                uint64_t r2 = 1;
+                std::vector<int32_t> ex_toks;
+                int32_t cur = Dsv41Engine::sample_logits(lg_exact.data(), engine.config().vocab_size, 0.0f, 1.0f, 1, r2);
+                ex_toks.push_back(cur);
+                for (int step = 1; step < 16 && cur != engine.tokenizer().eos_token_id(); ++step) {
+                    std::vector<float> tmp_lg;
+                    engine.forward_trunk(&cur, 1, false, &tmp_lg, -1, false);
+                    cur = Dsv41Engine::sample_logits(tmp_lg.data(), engine.config().vocab_size, 0.0f, 1.0f, 1, r2);
+                    ex_toks.push_back(cur);
+                }
+                std::printf("  [16K Exact Needle Answer] '%s'\n", engine.tokenizer().decode(ex_toks, true).c_str());
+            }
+
+            engine.reset();
+            auto tp0 = std::chrono::steady_clock::now();
+            bool used_ph = engine.prefill_prompt(ids16.data(), N, lg_photon, /*allow_photon=*/true);
+            double photon_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+
+            double kl = 0.0, top1_p = 0.0;
+            int32_t ae = -1, ap = -1;
+            compute_kl_metrics(lg_exact.data(), lg_photon.data(), engine.config().vocab_size, kl, top1_p, ae, ap);
+            std::printf("  [16K Exact vs PHOTON] exact=%.1f ms (%.0f tok/s) | photon=%.1f ms (%.0f tok/s) | KL=%.5f nats | argmax exact=%d('%s') photon=%d('%s')\n",
+                        exact_ms, N * 1000.0 / exact_ms, photon_ms, N * 1000.0 / photon_ms, kl,
+                        ae, engine.tokenizer().decode_token(ae).c_str(),
+                        ap, engine.tokenizer().decode_token(ap).c_str());
+            check(used_ph, "PHOTON-DSA activated at 16K");
+            check(kl < 0.10, "16K PHOTON-DSA KL divergence < 0.10 nats");
+
+            // Test Needle generation right after PHOTON prefill
+            Dsv41GenParams gp; gp.max_tokens = 20; gp.temperature = 0.0f; gp.use_dspark = true;
+            // Continue generation from prefilled state
+            std::vector<int32_t> n_toks;
+            uint64_t rng = 1;
+            int32_t cur = Dsv41Engine::sample_logits(lg_photon.data(), engine.config().vocab_size, 0.0f, 1.0f, 1, rng);
+            n_toks.push_back(cur);
+            for (int step = 1; step < 16 && cur != engine.tokenizer().eos_token_id(); ++step) {
+                std::vector<float> tmp_lg;
+                engine.forward_trunk(&cur, 1, false, &tmp_lg, -1, false);
+                cur = Dsv41Engine::sample_logits(tmp_lg.data(), engine.config().vocab_size, 0.0f, 1.0f, 1, rng);
+                n_toks.push_back(cur);
+            }
+            std::string ans = engine.tokenizer().decode(n_toks, true);
+            std::printf("  [16K Needle Answer] '%s'\n", ans.c_str());
+            check(ans.find(nval) != std::string::npos || ans.find("7492") != std::string::npos,
+                  "16K Needle-in-a-Haystack recalled cleanly");
+        }
+
+        // 2) Prefill throughput + Needle @ 32K and 64K
+        for (int len : {32768, 65536}) {
+            if (len + 256 > engine.options().max_seq_len) continue;
+            const std::string nval = (len == 32768) ? "ZX-3819-DELTA" : "Q9-8841-OMEGA";
+            auto ids = make_haystack(len, "Vault-Key", nval, 0.25);
+            const int N = static_cast<int>(ids.size());
+            std::vector<float> lg;
+            engine.reset();
+            auto t0 = std::chrono::steady_clock::now();
+            engine.prefill_prompt(ids.data(), N, lg, /*allow_photon=*/true);
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            double tps = N * 1000.0 / ms;
+
+            uint64_t rng = 1;
+            std::vector<int32_t> n_toks;
+            int32_t cur = Dsv41Engine::sample_logits(lg.data(), engine.config().vocab_size, 0.0f, 1.0f, 1, rng);
+            n_toks.push_back(cur);
+            for (int step = 1; step < 16 && cur != engine.tokenizer().eos_token_id(); ++step) {
+                std::vector<float> tmp_lg;
+                engine.forward_trunk(&cur, 1, false, &tmp_lg, -1, false);
+                cur = Dsv41Engine::sample_logits(tmp_lg.data(), engine.config().vocab_size, 0.0f, 1.0f, 1, rng);
+                n_toks.push_back(cur);
+            }
+            std::string ans = engine.tokenizer().decode(n_toks, true);
+            std::printf("  [%dK PHOTON] N=%d in %.1f ms (%.0f tok/s) | Needle: '%s'\n",
+                        len / 1024, N, ms, tps, ans.c_str());
+            check(tps >= 3000.0, std::to_string(len / 1024) + "K PHOTON prefill >= 3000 tok/s");
+            check(ans.find(len == 32768 ? "3819" : "8841") != std::string::npos,
+                  std::to_string(len / 1024) + "K Needle-in-a-Haystack recalled cleanly");
+        }
+    }
 
     uint64_t vh = 0, lh = 0, cm = 0;
     engine.get_moe_stats(vh, lh, cm);

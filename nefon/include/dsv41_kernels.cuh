@@ -60,6 +60,27 @@ struct Dsv41GpuExpertLru {
     // Allocates an unused or LRU-evicted slot for (layer_id, expert_id) and marks it MRU.
     int acquire_slot(int layer_id, int expert_id);
 
+    // Invalidates a cached entry cleanly and demotes its slot to LRU tail.
+    inline void invalidate(int layer_id, int expert_id) {
+        if (capacity <= 0 || layer_id < 0 || layer_id >= kMaxLayers || expert_id < 0 || expert_id >= kMaxExperts) return;
+        const int idx = layer_id * kMaxExperts + expert_id;
+        const int s = key_to_slot[idx];
+        if (s < 0) return;
+        key_to_slot[idx] = -1;
+        slot_key[s] = 0xFFFFFFFFu;
+        if (s != tail) {
+            int p = prev[s], n = next[s];
+            if (p >= 0) next[p] = n;
+            if (n >= 0) prev[n] = p;
+            if (s == head) head = n;
+            prev[s] = tail;
+            next[s] = -1;
+            if (tail >= 0) next[tail] = s;
+            tail = s;
+            if (head < 0) head = s;
+        }
+    }
+
 private:
     void move_to_front(int s);
 };
@@ -136,7 +157,8 @@ void launch_dsv41_hc_mix_split(
     float rms_eps, float hc_eps, int sinkhorn_iters,
     int T, int H, int hc,
     float* d_pre, float* d_post, float* d_comb,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float* d_mix_scratch = nullptr
 );
 
 // Reduce h[T, hc, H] with pre[T, hc] + RMSNorm -> x_f32 [T, H] and/or x_f16 [T, H]
@@ -270,6 +292,59 @@ void launch_dsv41_sparse_attn_ex(
     cudaStream_t stream
 );
 
+void launch_dsv41_sparse_attn_fast(
+    const float* d_q_f32,
+    const float* d_kv_win_f32,
+    const float* d_ckv_f32,
+    const float* d_attn_sink,
+    const int32_t* d_topk_idx,
+    int topk_cnt,
+    int T, int H, int D,
+    int pos0, int win_base, int sliding_window,
+    float scale, float* d_out_f32,
+    bool ring_mode, int bidir_end,
+    float* d_split_scratch,
+    const int32_t* d_orig_pos,
+    int orig_pos_offset,
+    cudaStream_t stream,
+    const float* d_kv_batch = nullptr,
+    int batch_pos0 = 0
+);
+
+void launch_dsv41_finish_pos(
+    float* d_x_f32,
+    const float* d_norm_w,
+    float eps,
+    int n_vecs, int len, int rd,
+    const float* d_cos_sin,
+    const int32_t* d_pos_ids,
+    int pos0, int vpp, int pos_step, bool inverse_rope,
+    Dsv41QuantMode qmode,
+    half* d_out_f16,
+    cudaStream_t stream
+);
+
+void launch_dsv41_indexer_topk_pos(
+    cublasHandle_t cublas,
+    const Dsv41IndexerWeights& iw,
+    void* exl3_scratch,
+    const half* d_x_f16,
+    const float* d_qr_f32,
+    const float* d_ik_all_f32,
+    const float2* d_rope_comp,
+    const int32_t* d_pos_ids,
+    int pos_id_offset,
+    int rope_pos0, int causal_pos0, int ratio, int T, int total_clen,
+    int base_clen, int index_topk,
+    bool compute_cand, bool use_cand,
+    int cand_topk_blocks, int cand_block_size,
+    uint8_t* d_cand_mask, int cand_stride,
+    int32_t* d_topk_idx,
+    float* d_work_f32, size_t work_f32_elems,
+    float* d_probe_scores_out, // optional [T * total_clen] F32 copy for Stage 3 Tri-Signal
+    cudaStream_t stream
+);
+
 // Helper kernels for Dsv41Engine (taps, ring writes, odd/even ratio=2 compressor boundary, DSpark Markov+Conf)
 void launch_dsv41_hc_mean(
     const float* d_h_f32,   // [T, hc, H]
@@ -282,7 +357,8 @@ void launch_dsv41_write_ring(
     const float* d_kv_f32,  // [T, D]
     float* d_ring_f32,      // [win_cap, D]
     int pos0, int T, int D, int win_cap,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_pos_ids = nullptr
 );
 
 void launch_dsv41_gather_ring(

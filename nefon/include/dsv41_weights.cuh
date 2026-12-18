@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -183,6 +184,7 @@ struct Dsv41DenseLayerWeights {
     Dsv41ExpertBlobLayout expert_layout;
     std::vector<const uint8_t*> expert_vram_ptrs; // [num_experts], nullptr if not resident in VRAM
     std::vector<const uint8_t*> expert_host_ptrs; // [num_experts], nullptr if 100% resident in VRAM
+    mutable std::vector<uint32_t> expert_hits;    // [num_experts] routing frequency counters
 };
 
 // Bounded Clock row cache for Engram F8_E4M3 codes (256 B) + F8_E8M0 scales (8 B).
@@ -330,6 +332,12 @@ public:
     size_t vram_expert_count() const { return vram_expert_count_; }
     size_t host_expert_count() const { return host_expert_count_; }
 
+    // Swaps hot cold-host experts with coldest static-VRAM experts in-place (zero extra VRAM, 100% lossless).
+    size_t promote_hot_experts(
+        int max_swaps_per_layer = 24,
+        const std::function<void(int gi, int li, int e_hot, int e_cold)>& on_swap = nullptr
+    );
+
     // Reference helper: dequantize an Exl3Linear into row-major FP16 [out, in] on active GPU.
     static void dequant_exl3_to_f16(const Exl3Linear& w, half* d_out_f16, cudaStream_t stream = nullptr);
 
@@ -358,6 +366,7 @@ private:
     std::vector<Dsv41DenseLayerWeights> mtp_layers_;
 
     std::vector<HostSlab> host_slabs_;
+    std::vector<uint8_t*> swap_bounce_pin_;
     size_t total_host_pinned_bytes_ = 0;
     size_t vram_expert_count_ = 0;
     size_t host_expert_count_ = 0;

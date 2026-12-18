@@ -90,6 +90,7 @@ void Dsv41KvState::init(const Dsv41Weights& w, int max_seq) {
         cb.owner_gpu = (lid < nl) ? w.layer_to_gpu_idx(lid) : 0;
         cb.clen = 0;
         cb.mirror_clen = 0;
+        cb.causal_offset = 0;
         cb.cap = (max_seq + cb.ratio - 1) / cb.ratio + 8;
         HF_CUDA_CHECK(cudaSetDevice(w.gpus()[cb.owner_gpu]));
         HF_CUDA_CHECK(cudaMalloc(&cb.ckv, static_cast<size_t>(cb.cap) * cfg.head_dim * sizeof(float)));
@@ -133,6 +134,7 @@ void Dsv41KvState::reset(const std::vector<cudaStream_t>& /*streams*/) {
     for (int s = 0; s < kNumKvSrc; ++s) {
         comp[s].clen = 0;
         comp[s].mirror_clen = 0;
+        comp[s].causal_offset = 0;
         comp[s].has_half = false;
     }
     bak_ring_slots.clear();
@@ -332,6 +334,7 @@ void Dsv41Engine::release() {
         if (b.idx_work)     cudaFree(b.idx_work);
         if (b.cand_mask)    cudaFree(b.cand_mask);
         if (b.topk_idx)     cudaFree(b.topk_idx);
+        if (b.d_pos_ids)    cudaFree(b.d_pos_ids);
         if (b.moe_idx)      cudaFree(b.moe_idx);
         if (b.moe_w)        cudaFree(b.moe_w);
         if (b.moe_sc)       cudaFree(b.moe_sc);
@@ -347,6 +350,9 @@ void Dsv41Engine::release() {
     gb_.clear();
 
     if (h_bounce_) { cudaFreeHost(h_bounce_); h_bounce_ = nullptr; h_bounce_bytes_ = 0; }
+    if (h_l1_f16_) { std::free(h_l1_f16_); h_l1_f16_ = nullptr; }
+    if (h_l1_pre_) { std::free(h_l1_pre_); h_l1_pre_ = nullptr; }
+    h_l1_cap_ = 0;
     token_history_.clear();
     kv_.release(weights_);
     for (auto& w : ws_) w.release();
@@ -401,7 +407,7 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
     kv_.init(weights_, max_seq);
 
     gb_.resize(ng);
-    const int cand_stride = (max_seq + cfg.candidate_block_size - 1) & ~(cfg.candidate_block_size - 1);
+    const int cand_stride = (((max_seq + 31) >> 5) * 4 + 31) & ~31;
     const size_t idx_q_elems = static_cast<size_t>(T_attn) * cfg.index_n_heads * cfg.index_head_dim;
     const size_t idx_w_elems = static_cast<size_t>(T_attn) * cfg.index_n_heads;
     const size_t idx_qr_elems = (static_cast<size_t>(T_attn) * cfg.q_lora_rank + 1) / 2 + 16;
@@ -447,7 +453,8 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
             HF_CUDA_CHECK(cudaMalloc(&b.cand_mask, static_cast<size_t>(T_act) * cand_stride));
         }
         HF_CUDA_CHECK(cudaMalloc(&b.topk_idx, static_cast<size_t>(T_act) * cfg.index_topk * sizeof(int32_t)));
-        HF_CUDA_CHECK(cudaMalloc(&b.moe_idx,  static_cast<size_t>(T_act) * cfg.num_experts_per_tok * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&b.d_pos_ids, static_cast<size_t>(max_seq) * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&b.moe_idx,   static_cast<size_t>(T_act) * cfg.num_experts_per_tok * sizeof(int32_t)));
         HF_CUDA_CHECK(cudaMalloc(&b.moe_w,    static_cast<size_t>(T_act) * cfg.num_experts_per_tok * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.moe_sc,   static_cast<size_t>(T_act) * cfg.n_routed_experts * sizeof(half)));
 
@@ -524,6 +531,7 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
         }
     }
     if (opts.verbose) {
+        std::fflush(stdout);
         std::printf("[Dsv41Engine] Initialized across %d GPU(s): static_experts=%zu, host_cold=%zu, dynamic_lru=%d slots\n",
                     ng, weights_.vram_expert_count(), weights_.host_expert_count(), total_lru_slots);
     }
@@ -532,6 +540,31 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
     last_topk_cnt_per_gpu_.assign(ng, 0);
     last_have_cand_ = false;
     initialized_ = true;
+}
+
+__global__ void k_dsv41_untangle_o_f16(
+    const half* __restrict__ src, // [T, G, D]
+    half* __restrict__ dst,       // [G, T, D]
+    int T, int G, int D
+) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    const int g = blockIdx.z;
+    if (t >= T || g >= G || d >= D) return;
+    dst[(static_cast<size_t>(g) * T + t) * D + d] = src[(static_cast<size_t>(t) * G + g) * D + d];
+}
+
+size_t Dsv41Engine::promote_hot_experts(int max_swaps_per_layer) {
+    if (!initialized_) return 0;
+    for (size_t gi = 0; gi < ws_.size(); ++gi) {
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[gi]));
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws_[gi].compute_stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws_[gi].copy_stream));
+    }
+    return weights_.promote_hot_experts(max_swaps_per_layer, [&](int gi, int li, int e_hot, int e_cold) {
+        ws_[gi].lru.invalidate(li, e_hot);
+        ws_[gi].lru.invalidate(li, e_cold);
+    });
 }
 
 void Dsv41Engine::reset() {
@@ -610,7 +643,7 @@ void Dsv41Engine::handoff_gpu(
         }
     }
     if (copy_cand && sb.cand_mask && db.cand_mask) {
-        const int cand_w = (src_clen.back() > 0) ? ((src_clen.back() + cfg.candidate_block_size - 1) & ~(cfg.candidate_block_size - 1)) : 0;
+        const int cand_w = (src_clen.back() > 0) ? (((src_clen.back() + 31) >> 5) * 4) : 0;
         if (cand_w > 0) {
             const size_t src_pitch = static_cast<size_t>(sb.cand_stride);
             const size_t dst_pitch = static_cast<size_t>(db.cand_stride);
@@ -633,7 +666,9 @@ void Dsv41Engine::handoff_gpu(
 
 void Dsv41Engine::run_layer_range(
     int l_begin, int l_end_excl, const int32_t* /*h_tokens*/, int T, int pos0,
-    bool capture_dspark_taps, std::vector<int>& out_src_clen
+    bool capture_dspark_taps, std::vector<int>& out_src_clen,
+    const int32_t* h_pos_ids, float* h_l20_probe_scores, int l20_probe_rows, int ring_win_base,
+    bool write_ring_orig_pos, bool resume_from_l20
 ) {
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
@@ -644,9 +679,17 @@ void Dsv41Engine::run_layer_range(
     std::shared_ptr<Dsv41EngramBatch> eg_batch[2];
     const bool need_eg0 = (l_begin <= 1 && 1 < l_end_excl);
     const bool need_eg1 = (l_begin <= 14 && 14 < l_end_excl);
-    if ((need_eg0 || need_eg1) && static_cast<int>(token_history_.size()) >= pos0 + T) {
+    if ((need_eg0 || need_eg1) && !token_history_.empty()) {
         eg_row_ids_host_.resize(static_cast<size_t>(T) * 2 * 24);
-        tokenizer_.compute_engram_rows(token_history_.data(), pos0 + T, pos0, T, eg_row_ids_host_.data());
+        if (h_pos_ids != nullptr) {
+            for (int t = 0; t < T; ++t) {
+                tokenizer_.compute_engram_rows(
+                    token_history_.data(), static_cast<int>(token_history_.size()),
+                    h_pos_ids[t], 1, eg_row_ids_host_.data() + static_cast<size_t>(t) * 2 * 24);
+            }
+        } else if (static_cast<int>(token_history_.size()) >= pos0 + T) {
+            tokenizer_.compute_engram_rows(token_history_.data(), pos0 + T, pos0, T, eg_row_ids_host_.data());
+        }
         for (int ei = 0; ei < 2; ++ei) {
             if ((ei == 0 && !need_eg0) || (ei == 1 && !need_eg1)) continue;
             eg_flat_ids_[ei].resize(static_cast<size_t>(T) * 24);
@@ -664,12 +707,14 @@ void Dsv41Engine::run_layer_range(
     }
 
     int active_kv_src = -1;
-    int cur_topk_cnt = 0;
-    bool have_cand = false;
+    int cur_topk_cnt = resume_from_l20 ? std::min(cfg.index_topk, kv_.comp[3].clen) : 0;
+    bool have_cand = resume_from_l20;
     out_src_clen.assign(Dsv41KvState::kNumKvSrc, 0);
     for (int s = 0; s < Dsv41KvState::kNumKvSrc; ++s) out_src_clen[s] = kv_.comp[s].clen;
 
     const bool do_prof = (std::getenv("NEFON_DSV41_TIMING") != nullptr && T <= 8);
+    const bool do_pf_prof = ((std::getenv("NEFON_DSV41_PREFILL_PROF") != nullptr && T >= 512) || (std::getenv("NEFON_DSV41_DECODE_SUB") != nullptr && T <= 8));
+    double pf_eg = 0, pf_comp = 0, pf_qkv = 0, pf_idx = 0, pf_sa = 0, pf_wo = 0, pf_moe = 0;
     double t_eg_ms = 0, t_attn_ms = 0, t_moe_ms = 0, t_hoff_ms = 0;
     int prev_gi = (l_begin > 0) ? weights_.layer_to_gpu_idx(l_begin - 1) : 0;
 
@@ -680,9 +725,20 @@ void Dsv41Engine::run_layer_range(
         auto& b = gb_[gi];
         auto s = ws_[gi].compute_stream;
 
+        if (li == l_begin && h_pos_ids != nullptr) {
+            HF_CUDA_CHECK(cudaSetDevice(dev));
+            HF_CUDA_CHECK(cudaMemcpyAsync(b.d_pos_ids + pos0, h_pos_ids, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        }
         if (li > l_begin && gi != prev_gi) {
             auto th0 = std::chrono::steady_clock::now();
             handoff_gpu(prev_gi, gi, T, out_src_clen, cur_topk_cnt, have_cand);
+            if (h_pos_ids != nullptr) {
+                // Copy full [0 .. pos0 + T - 1] to mirror GPU so window checks [pos0 - 128 .. pos0 + T - 1] stay valid
+                HF_CUDA_CHECK(cudaMemcpyAsync(b.d_pos_ids + pos0, h_pos_ids, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                if (pos0 > 0) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(b.d_pos_ids, gb_[prev_gi].d_pos_ids, static_cast<size_t>(pos0) * sizeof(int32_t), cudaMemcpyDefault, s));
+                }
+            }
             if (do_prof) t_hoff_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
         }
         prev_gi = gi;
@@ -718,11 +774,12 @@ void Dsv41Engine::run_layer_range(
             }
         }
 
-        if (do_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_eg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - teg0).count(); }
+        if (do_prof || do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - teg0).count(); if (do_prof) t_eg_ms += dt; if (do_pf_prof) pf_eg += dt; }
         auto tat0 = std::chrono::steady_clock::now();
         launch_dsv41_hc_mix_split(b.h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
                                   cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
-                                  T, H, hc, b.a_pre, b.a_post, b.a_comb, s);
+                                  T, H, hc, b.a_pre, b.a_post, b.a_comb, s,
+                                  reinterpret_cast<float*>(ws_[gi].exl3_scratch));
         launch_dsv41_hc_pre_rmsnorm(b.h, b.pre, lw.attn_norm, cfg.rms_norm_eps, T, H, hc, b.x_f32, b.x_f16, s);
 
         const int ratio = cfg.ratio_for_layer(li);
@@ -760,7 +817,8 @@ void Dsv41Engine::run_layer_range(
                     }
                 }
                 if (new_clen > 0) {
-                    const int rope_pos0 = old_clen * ratio;
+                    const int rope_pos0 = old_clen * ratio + cb.causal_offset;
+                    const int32_t* d_comp_pos = (h_pos_ids != nullptr) ? (b.d_pos_ids + pos0) : nullptr;
                     if (lw.indexer.present && lw.indexer.owns_kv) {
                         const float alpha = 1.0f, beta = 0.0f;
                         HF_CUBLAS_CHECK(cublasSetStream(ws_[gi].cublas, s));
@@ -772,13 +830,13 @@ void Dsv41Engine::run_layer_range(
                             b.comp_scr16, CUDA_R_16F, cfg.head_dim,
                             &beta, d_ik_append, CUDA_R_32F, cfg.index_head_dim,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                        launch_dsv41_finish(d_ik_append, lw.indexer.k_norm, cfg.rms_norm_eps,
-                                            new_clen, cfg.index_head_dim, cfg.qk_rope_head_dim,
-                                            fc, rope_pos0, 1, ratio, false, Dsv41QuantMode::FP4_E8M0, nullptr, s);
+                        launch_dsv41_finish_pos(d_ik_append, lw.indexer.k_norm, cfg.rms_norm_eps,
+                                                new_clen, cfg.index_head_dim, cfg.qk_rope_head_dim,
+                                                fc, d_comp_pos, rope_pos0, 1, ratio, false, Dsv41QuantMode::FP4_E8M0, nullptr, s);
                     }
-                    launch_dsv41_finish(d_ckv_append, nullptr, 0.0f, new_clen, cfg.head_dim,
-                                        cfg.qk_rope_head_dim, fc, rope_pos0, 1, ratio, false,
-                                        Dsv41QuantMode::FP4_E4M3, nullptr, s);
+                    launch_dsv41_finish_pos(d_ckv_append, nullptr, 0.0f, new_clen, cfg.head_dim,
+                                            cfg.qk_rope_head_dim, fc, d_comp_pos, rope_pos0, 1, ratio, false,
+                                            Dsv41QuantMode::FP4_E4M3, nullptr, s);
                     cb.clen += new_clen;
                 }
             }
@@ -786,67 +844,129 @@ void Dsv41Engine::run_layer_range(
             out_src_clen[active_kv_src] = cur_clen;
         }
 
+        if (do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); pf_comp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tat0).count(); }
+        auto pq_t = std::chrono::steady_clock::now();
+        const int32_t* d_all_pos = (h_pos_ids != nullptr) ? (b.d_pos_ids + pos0) : nullptr;
+        const int32_t* d_full_pos = (h_pos_ids != nullptr) ? b.d_pos_ids : nullptr;
         launch_exl3_linear(b.x_f16, ws_[gi].exl3_scratch, lw.wq_a, b.qr, nullptr, T, s);
         launch_dsv41_finish(b.qr, lw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
                             Dsv41QuantMode::NONE, b.qr_f16, s);
         launch_exl3_linear(b.x_f16, ws_[gi].exl3_scratch, lw.wkv, b.kv, nullptr, T, s);
-        launch_dsv41_finish(b.kv, lw.kv_norm, cfg.rms_norm_eps, T, cfg.head_dim,
-                            cfg.qk_rope_head_dim, fc, pos0, 1, 1, false,
-                            Dsv41QuantMode::FP8_E4M3, nullptr, s);
-        launch_dsv41_write_ring(b.kv, kv_.layer_ring_kv[li], pos0, T, cfg.head_dim, cfg.sliding_window, s);
+        launch_dsv41_finish_pos(b.kv, lw.kv_norm, cfg.rms_norm_eps, T, cfg.head_dim,
+                                cfg.qk_rope_head_dim, fc, d_all_pos, pos0, 1, 1, false,
+                                Dsv41QuantMode::FP8_E4M3, nullptr, s);
 
         if (lw.indexer.present && ratio > 0) {
             cur_topk_cnt = std::min(cfg.index_topk, cur_clen);
         }
+        const int causal_off = (active_kv_src >= 0 && ratio > 0) ? kv_.comp[active_kv_src].causal_offset : 0;
 
+        if (do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); pf_qkv += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pq_t).count(); }
         for (int t0 = 0; t0 < T; t0 += T_attn) {
             const int tb = std::min(T_attn, T - t0);
             const int sub_pos0 = pos0 + t0;
+            const int32_t* d_sub_pos = d_all_pos ? (d_all_pos + t0) : nullptr;
             const half* qr16_sub = b.qr_f16 + static_cast<size_t>(t0) * cfg.q_lora_rank;
             const half* x16_sub  = b.x_f16  + static_cast<size_t>(t0) * H;
             const float* qr_sub  = b.qr     + static_cast<size_t>(t0) * cfg.q_lora_rank;
 
+            auto pqb_t = std::chrono::steady_clock::now();
             launch_exl3_linear(qr16_sub, ws_[gi].exl3_scratch, lw.wq_b, b.q, nullptr, tb, s);
-            launch_dsv41_finish(b.q, nullptr, 0.0f, tb * cfg.num_attention_heads, cfg.head_dim,
-                                cfg.qk_rope_head_dim, fc, sub_pos0, cfg.num_attention_heads, 1, false,
-                                Dsv41QuantMode::NONE, nullptr, s);
+            launch_dsv41_finish_pos(b.q, nullptr, 0.0f, tb * cfg.num_attention_heads, cfg.head_dim,
+                                    cfg.qk_rope_head_dim, fc, d_sub_pos, sub_pos0, cfg.num_attention_heads, 1, false,
+                                    Dsv41QuantMode::NONE, nullptr, s);
 
+            if (do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); pf_qkv += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pqb_t).count(); }
+            auto pidx_t = std::chrono::steady_clock::now();
             int32_t* topk_sub = b.topk_idx + static_cast<size_t>(t0) * cfg.index_topk;
             if (lw.indexer.present && ratio > 0) {
                 const bool comp_cand = (li == cfg.candidate_source_layer_id);
                 const bool use_cand  = (li > cfg.candidate_source_layer_id);
-                launch_dsv41_indexer_topk(
+                float* d_probe_gpu = nullptr;
+                const bool want_probe = ((comp_cand || li == l_end_excl - 1) && h_l20_probe_scores != nullptr && l20_probe_rows > 0 && t0 + tb > T - l20_probe_rows);
+                if (want_probe) {
+                    // Use comp_scr temporarily if fits, or allocate/use gb_[gi].h? Wait: cand_mask not needed on Stage 2 probe rows!
+                    // Actually copy only the last l20_probe_rows * cur_clen floats via d_probe_gpu = reinterpret_cast<float*>(ws_[gi].exl3_scratch) AFTER exl3 finishes!
+                    d_probe_gpu = reinterpret_cast<float*>(ws_[gi].exl3_scratch);
+                }
+                launch_dsv41_indexer_topk_pos(
                     ws_[gi].cublas, lw.indexer, ws_[gi].exl3_scratch,
                     x16_sub, qr_sub, d_ik_cur, b.rope_comp,
-                    sub_pos0, ratio, tb, cur_clen, 0, cur_topk_cnt, comp_cand, use_cand,
+                    d_all_pos, t0, sub_pos0, sub_pos0 - causal_off, ratio, tb, cur_clen, 0, cur_topk_cnt, comp_cand, use_cand,
                     cfg.candidate_topk_blocks, cfg.candidate_block_size,
                     b.cand_mask ? (b.cand_mask + static_cast<size_t>(t0) * b.cand_stride) : nullptr,
-                    b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, s);
+                    b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, d_probe_gpu, s);
+                if (want_probe) {
+                    const int p_global_start = T - l20_probe_rows;
+                    const int slice_start = std::max(0, p_global_start - t0);
+                    const int n_cp = tb - slice_start;
+                    const int out_row = (t0 + slice_start) - p_global_start;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        h_l20_probe_scores + static_cast<size_t>(out_row) * cur_clen,
+                        d_probe_gpu + static_cast<size_t>(slice_start) * cur_clen,
+                        static_cast<size_t>(n_cp) * cur_clen * sizeof(float),
+                        cudaMemcpyDeviceToHost, s));
+                    HF_CUDA_CHECK(cudaStreamSynchronize(s));
+                }
                 if (comp_cand) have_cand = true;
             }
 
-            launch_dsv41_sparse_attn_ex(
+            if (do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); pf_idx += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pidx_t).count(); }
+            auto psa_t = std::chrono::steady_clock::now();
+            // Enable Split-K FlashDecoding for T <= 16 (using exl3_scratch, 0 extra VRAM)
+            float* split_scr = (tb <= 16 && (h_pos_ids == nullptr)) ? reinterpret_cast<float*>(ws_[gi].exl3_scratch) : nullptr;
+            const int eff_win_base = (ring_win_base > 0 && li <= 20) ? std::max(0, ring_win_base - cfg.sliding_window) : ring_win_base;
+            launch_dsv41_sparse_attn_fast(
                 b.q, kv_.layer_ring_kv[li], (ratio > 0 ? d_ckv_cur : nullptr), lw.attn_sink,
                 (ratio > 0 && cur_topk_cnt > 0 ? topk_sub : nullptr),
                 (ratio > 0 ? cur_topk_cnt : 0),
                 tb, cfg.num_attention_heads, cfg.head_dim,
-                sub_pos0, 0, cfg.sliding_window,
+                sub_pos0, eff_win_base, cfg.sliding_window,
                 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
-                b.o_attn, /*ring_mode=*/true, /*bidir_end=*/-1, s);
+                b.o_attn, /*ring_mode=*/true, /*bidir_end=*/-1,
+                split_scr, d_full_pos, pos0 + t0, s, b.kv, pos0);
 
-            launch_dsv41_finish(b.o_attn, nullptr, 0.0f, tb * cfg.num_attention_heads, cfg.head_dim,
-                                cfg.qk_rope_head_dim, fc, sub_pos0, cfg.num_attention_heads, 1, true,
-                                Dsv41QuantMode::NONE, nullptr, s);
-            launch_dsv41_finish(b.o_attn, nullptr, 0.0f, tb * cfg.o_groups, 4096,
-                                0, nullptr, 0, 1, 1, false,
-                                Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
+            if (do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); pf_sa += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - psa_t).count(); }
+            auto pwo_t = std::chrono::steady_clock::now();
+            // Fused inverse RoPE + FP8_E4M3 quantization in ONE pass (4096 = 8 * 512, 32-aligned!)
+            launch_dsv41_finish_pos(b.o_attn, nullptr, 0.0f, tb * cfg.num_attention_heads, cfg.head_dim,
+                                    cfg.qk_rope_head_dim, fc, d_sub_pos, sub_pos0, cfg.num_attention_heads, 1, true,
+                                    Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
 
             if (tb == 1) {
+                Exl3GroupOp wop;
+                wop.count = cfg.o_groups;
+                wop.K = 4096;
+                wop.N = cfg.o_lora_rank;
+                wop.bits = lw.wo_a[0].bits;
                 for (int g = 0; g < cfg.o_groups; ++g) {
-                    launch_exl3_linear(b.o_f16 + static_cast<size_t>(g) * 4096, ws_[gi].exl3_scratch, lw.wo_a[g], nullptr,
-                                       b.wo_parts + static_cast<size_t>(g) * cfg.o_lora_rank, 1, s);
+                    wop.trellis[g] = lw.wo_a[g].trellis;
+                    wop.suh[g]     = lw.wo_a[g].suh;
+                    wop.svh[g]     = lw.wo_a[g].svh;
+                    wop.x[g]       = b.o_f16 + static_cast<size_t>(g) * 4096;
+                    wop.y_f16[g]   = b.wo_parts + static_cast<size_t>(g) * cfg.o_lora_rank;
                 }
+                launch_exl3_group_linear(wop, ws_[gi].exl3_scratch, 1, s);
                 launch_exl3_linear(b.wo_parts, ws_[gi].exl3_scratch, lw.wo_b, b.y_f32 + static_cast<size_t>(t0) * H, nullptr, 1, s);
+            } else if (tb <= 8) {
+                k_dsv41_untangle_o_f16<<<dim3((4096 + 255) / 256, tb, cfg.o_groups), 256, 0, s>>>(
+                    b.o_f16, b.wo_cat, tb, cfg.o_groups, 4096);
+                Exl3GroupOp wop;
+                wop.count = cfg.o_groups;
+                wop.K = 4096;
+                wop.N = cfg.o_lora_rank;
+                wop.bits = lw.wo_a[0].bits;
+                for (int g = 0; g < cfg.o_groups; ++g) {
+                    wop.trellis[g] = lw.wo_a[g].trellis;
+                    wop.suh[g]     = lw.wo_a[g].suh;
+                    wop.svh[g]     = lw.wo_a[g].svh;
+                    wop.x[g]       = b.wo_cat + static_cast<size_t>(g) * tb * 4096;
+                    wop.y_f16[g]   = b.wo_parts + static_cast<size_t>(g) * tb * cfg.o_lora_rank;
+                }
+                launch_exl3_group_linear(wop, ws_[gi].exl3_scratch, tb, s);
+                k_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, tb, cfg.o_groups), 256, 0, s>>>(
+                    b.wo_parts, b.wo_cat, cfg.o_groups, tb, cfg.o_lora_rank);
+                launch_exl3_linear(b.wo_cat, ws_[gi].exl3_scratch, lw.wo_b, b.y_f32 + static_cast<size_t>(t0) * H, nullptr, tb, s);
             } else {
                 for (int g = 0; g < cfg.o_groups; ++g) {
                     HF_CUDA_CHECK(cudaMemcpy2DAsync(
@@ -860,15 +980,24 @@ void Dsv41Engine::run_layer_range(
                     b.wo_parts, b.wo_cat, cfg.o_groups, tb, cfg.o_lora_rank);
                 launch_exl3_linear(b.wo_cat, ws_[gi].exl3_scratch, lw.wo_b, b.y_f32 + static_cast<size_t>(t0) * H, nullptr, tb, s);
             }
+            if (do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); pf_wo += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pwo_t).count(); }
         }
-
+        {
+            const int n_ring_w = std::min(T, cfg.sliding_window);
+            const int w_off = T - n_ring_w;
+            launch_dsv41_write_ring(
+                b.kv + static_cast<size_t>(w_off) * cfg.head_dim,
+                kv_.layer_ring_kv[li], pos0 + w_off, n_ring_w, cfg.head_dim, cfg.sliding_window, s,
+                (write_ring_orig_pos && d_all_pos != nullptr) ? (d_all_pos + w_off) : nullptr);
+        }
         launch_dsv41_hc_post(b.y_f32, b.h, b.a_post, b.a_comb, T, H, hc, b.h, s);
         if (do_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_attn_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tat0).count(); }
         auto tmo0 = std::chrono::steady_clock::now();
 
         launch_dsv41_hc_mix_split(b.h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                                   cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
-                                  T, H, hc, b.f_pre, b.f_post, b.f_comb, s);
+                                  T, H, hc, b.f_pre, b.f_post, b.f_comb, s,
+                                  reinterpret_cast<float*>(ws_[gi].exl3_scratch));
         launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, b.x_f16, s);
 
         launch_dsv41_moe_route(ws_[gi].cublas, b.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
@@ -877,10 +1006,15 @@ void Dsv41Engine::run_layer_range(
                                  cfg.moe_intermediate_size, cfg.num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
         launch_dsv41_hc_post(b.y_f32, b.h, b.f_post, b.f_comb, T, H, hc, b.h, s);
         HF_CUDA_CHECK(cudaMemcpyAsync(b.pre, b.f_pre, static_cast<size_t>(T) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s));
-        if (do_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_moe_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tmo0).count(); }
+        if (do_prof || do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tmo0).count(); if (do_prof) t_moe_ms += dt; if (do_pf_prof) pf_moe += dt; }
     }
     if (do_prof) {
         std::printf("  [T=%d break] eg=%.2f ms | attn=%.2f ms | moe=%.2f ms | handoff=%.2f ms\n", T, t_eg_ms, t_attn_ms, t_moe_ms, t_hoff_ms);
+    }
+    if (do_pf_prof) {
+        std::printf("  [PFPROF L%d..%d T=%d] eg=%.1f comp=%.1f qkv=%.1f idx=%.1f sa=%.1f wo=%.1f moe=%.1f\n",
+                    l_begin, l_end_excl, T, pf_eg, pf_comp, pf_qkv, pf_idx, pf_sa, pf_wo, pf_moe);
+        std::fflush(stdout);
     }
 }
 
@@ -1024,7 +1158,8 @@ void Dsv41Engine::dspark_draft(
         const auto& mw = weights_.mtp_layer(mb);
         launch_dsv41_hc_mix_split(d_dspark_h_, mw.hc_attn_fn, mw.hc_attn_scale, mw.hc_attn_base,
                                   cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
-                                  T, H, hc, b.a_pre, b.a_post, b.a_comb, s);
+                                  T, H, hc, b.a_pre, b.a_post, b.a_comb, s,
+                                  reinterpret_cast<float*>(ws_[gi].exl3_scratch));
         launch_dsv41_hc_pre_rmsnorm(d_dspark_h_, d_dspark_pre_, mw.attn_norm, cfg.rms_norm_eps, T, H, hc, b.x_f32, b.x_f16, s);
 
         launch_exl3_linear(b.x_f16, ws_[gi].exl3_scratch, mw.wq_a, b.qr, nullptr, T, s);
@@ -1061,13 +1196,31 @@ void Dsv41Engine::dspark_draft(
                             0, nullptr, 0, 1, 1, false,
                             Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
 
-        for (int g = 0; g < cfg.o_groups; ++g) {
-            HF_CUDA_CHECK(cudaMemcpy2DAsync(
-                b.wo_cat, 4096 * sizeof(half),
-                b.o_f16 + static_cast<size_t>(g) * 4096, cfg.o_groups * 4096 * sizeof(half),
-                4096 * sizeof(half), T, cudaMemcpyDeviceToDevice, s));
-            launch_exl3_linear(b.wo_cat, ws_[gi].exl3_scratch, mw.wo_a[g], nullptr,
-                               b.wo_parts + static_cast<size_t>(g) * T * cfg.o_lora_rank, T, s);
+        if (T <= 8) {
+            k_dsv41_untangle_o_f16<<<dim3((4096 + 255) / 256, T, cfg.o_groups), 256, 0, s>>>(
+                b.o_f16, b.wo_cat, T, cfg.o_groups, 4096);
+            Exl3GroupOp mwop;
+            mwop.count = cfg.o_groups;
+            mwop.K = 4096;
+            mwop.N = cfg.o_lora_rank;
+            mwop.bits = mw.wo_a[0].bits;
+            for (int g = 0; g < cfg.o_groups; ++g) {
+                mwop.trellis[g] = mw.wo_a[g].trellis;
+                mwop.suh[g]     = mw.wo_a[g].suh;
+                mwop.svh[g]     = mw.wo_a[g].svh;
+                mwop.x[g]       = b.wo_cat + static_cast<size_t>(g) * T * 4096;
+                mwop.y_f16[g]   = b.wo_parts + static_cast<size_t>(g) * T * cfg.o_lora_rank;
+            }
+            launch_exl3_group_linear(mwop, ws_[gi].exl3_scratch, T, s);
+        } else {
+            for (int g = 0; g < cfg.o_groups; ++g) {
+                HF_CUDA_CHECK(cudaMemcpy2DAsync(
+                    b.wo_cat, 4096 * sizeof(half),
+                    b.o_f16 + static_cast<size_t>(g) * 4096, cfg.o_groups * 4096 * sizeof(half),
+                    4096 * sizeof(half), T, cudaMemcpyDeviceToDevice, s));
+                launch_exl3_linear(b.wo_cat, ws_[gi].exl3_scratch, mw.wo_a[g], nullptr,
+                                   b.wo_parts + static_cast<size_t>(g) * T * cfg.o_lora_rank, T, s);
+            }
         }
         k_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, T, cfg.o_groups), 256, 0, s>>>(
             b.wo_parts, b.wo_cat, cfg.o_groups, T, cfg.o_lora_rank);
@@ -1076,7 +1229,8 @@ void Dsv41Engine::dspark_draft(
 
         launch_dsv41_hc_mix_split(d_dspark_h_, mw.hc_ffn_fn, mw.hc_ffn_scale, mw.hc_ffn_base,
                                   cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
-                                  T, H, hc, b.f_pre, b.f_post, b.f_comb, s);
+                                  T, H, hc, b.f_pre, b.f_post, b.f_comb, s,
+                                  reinterpret_cast<float*>(ws_[gi].exl3_scratch));
         launch_dsv41_hc_pre_rmsnorm(d_dspark_h_, b.a_pre, mw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, b.x_f16, s);
         launch_dsv41_moe_route(ws_[gi].cublas, b.x_f16, mw.gate_weight, mw.gate_bias, cfg.routed_scaling_factor,
                                T, H, cfg.dspark_n_routed_experts, cfg.dspark_num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
@@ -1112,10 +1266,332 @@ void Dsv41Engine::dspark_draft(
     }
 }
 
+bool Dsv41Engine::prefill_photon_dsa(
+    const int32_t* tokens, int N, std::vector<float>& last_logits
+) {
+    const auto& cfg = weights_.config();
+    const int H = cfg.hidden_size;
+    const int hc = cfg.hc_mult;
+    const int chunk = opts_.prefill_chunk;
+    const int n_tail = std::min(N / 2, std::max(128, opts_.photon_tail_tokens));
+    const int front_end = (N - n_tail) & ~1; // even split boundary for ratio=2 compressors
+    const int tail_len = N - front_end;
+    if (front_end < 512 || tail_len > chunk) return false;
+
+    reset();
+    token_history_.assign(tokens, tokens + N);
+
+    // Persistent uninitialized host storage for L1 outputs of ALL N tokens: avoids zero-init page faults
+    const size_t h1_stride = static_cast<size_t>(hc) * H;
+    if (static_cast<size_t>(N) > h_l1_cap_) {
+        std::free(h_l1_f16_); h_l1_f16_ = nullptr;
+        std::free(h_l1_pre_); h_l1_pre_ = nullptr;
+        const size_t f16_bytes = static_cast<size_t>(N) * h1_stride * sizeof(half);
+        const size_t pre_bytes = static_cast<size_t>(N) * hc * sizeof(float);
+        h_l1_f16_ = static_cast<half*>(std::malloc(f16_bytes));
+        h_l1_pre_ = static_cast<float*>(std::malloc(pre_bytes));
+        if (!h_l1_f16_ || !h_l1_pre_) throw std::bad_alloc();
+        // Fault pages in once at growth time rather than stalling D2H cudaMemcpyAsync in Stage 1
+        volatile char* p16 = reinterpret_cast<volatile char*>(h_l1_f16_);
+        for (size_t off = 0; off < f16_bytes; off += 4096) p16[off] = 0;
+        volatile char* ppr = reinterpret_cast<volatile char*>(h_l1_pre_);
+        for (size_t off = 0; off < pre_bytes; off += 4096) ppr[off] = 0;
+        h_l1_cap_ = static_cast<size_t>(N);
+    }
+
+    auto save_l1_chunk = [&](int p_base, int tb) {
+        auto s0 = ws_[0].compute_stream;
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[0]));
+        const int slice_t = std::max(1, std::min(tb, 256));
+        for (int t0 = 0; t0 < tb; t0 += slice_t) {
+            const int cur_t = std::min(slice_t, tb - t0);
+            const size_t elems = static_cast<size_t>(cur_t) * h1_stride;
+            half* d_tmp16 = reinterpret_cast<half*>(gb_[0].q);
+            launch_dsv41_f32_to_f16(gb_[0].h + static_cast<size_t>(t0) * h1_stride, d_tmp16, elems, s0);
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                h_l1_f16_ + static_cast<size_t>(p_base + t0) * h1_stride,
+                d_tmp16, elems * sizeof(half), cudaMemcpyDeviceToHost, s0));
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            h_l1_pre_ + static_cast<size_t>(p_base) * hc,
+            gb_[0].pre, static_cast<size_t>(tb) * hc * sizeof(float), cudaMemcpyDeviceToHost, s0));
+        HF_CUDA_CHECK(cudaStreamSynchronize(s0));
+    };
+
+    auto load_l1_rows = [&](const int32_t* idx_list, int count, int dst_gi = 0) {
+        auto s0 = ws_[dst_gi].compute_stream;
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[dst_gi]));
+        const int slice_t = std::max(1, std::min(count, 256));
+        std::vector<half>  st16(static_cast<size_t>(slice_t) * h1_stride);
+        std::vector<float> stp(static_cast<size_t>(slice_t) * hc);
+        for (int t0 = 0; t0 < count; t0 += slice_t) {
+            const int cur_t = std::min(slice_t, count - t0);
+            for (int i = 0; i < cur_t; ++i) {
+                const int src_p = idx_list[t0 + i];
+                std::memcpy(st16.data() + static_cast<size_t>(i) * h1_stride,
+                            h_l1_f16_ + static_cast<size_t>(src_p) * h1_stride,
+                            h1_stride * sizeof(half));
+                std::memcpy(stp.data() + static_cast<size_t>(i) * hc,
+                            h_l1_pre_ + static_cast<size_t>(src_p) * hc,
+                            hc * sizeof(float));
+            }
+            half* d_tmp16 = reinterpret_cast<half*>(gb_[dst_gi].q);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_tmp16, st16.data(), static_cast<size_t>(cur_t) * h1_stride * sizeof(half), cudaMemcpyHostToDevice, s0));
+            launch_dsv41_f16_to_f32(d_tmp16, gb_[dst_gi].h + static_cast<size_t>(t0) * h1_stride, static_cast<size_t>(cur_t) * h1_stride, s0);
+            HF_CUDA_CHECK(cudaMemcpyAsync(gb_[dst_gi].pre + static_cast<size_t>(t0) * hc, stp.data(),
+                                          static_cast<size_t>(cur_t) * hc * sizeof(float), cudaMemcpyHostToDevice, s0));
+        }
+    };
+
+    std::vector<int> src_clen;
+    const auto ts0 = std::chrono::steady_clock::now();
+    // ---- Stage 1: Exact L0..L1 (100% VRAM on GPU 0!) across ALL N tokens ----
+    for (int p = 0; p < N; p += chunk) {
+        const int tb = std::min(chunk, N - p);
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[0]));
+        auto s0 = ws_[0].compute_stream;
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_gpu0_, tokens + p, static_cast<size_t>(tb) * sizeof(int32_t), cudaMemcpyHostToDevice, s0));
+        launch_dsv41_embed_expand(weights_.embed_weight(), d_tok_gpu0_, gb_[0].h, gb_[0].pre, tb, H, hc, s0);
+        run_layer_range(0, 2, tokens + p, tb, p, false, src_clen);
+        save_l1_chunk(p, tb);
+    }
+
+    const auto ts1 = std::chrono::steady_clock::now();
+    // ---- Stage 2: Coarse 1/C pass through L2..L8 (GPUs 0..1, mostly static VRAM! Override via env) + 64-tok Query Anchor ----
+    int stage2_end = 9; // L8 native DSA indexer + kv_.comp[1]
+    if (std::getenv("NEFON_DSV41_PHOTON_STAGE2_L14")) stage2_end = 15;
+    if (std::getenv("NEFON_DSV41_PHOTON_STAGE2_L20")) stage2_end = 21;
+    const int stage2_kv_src = (stage2_end <= 9) ? 1 : ((stage2_end <= 15) ? 2 : 3);
+    const int stage2_ratio = cfg.ratio_for_layer(Dsv41KvState::kKvSrcLayers[stage2_kv_src]);
+    const int max_coarse_front = std::max(512, std::min(chunk - 64, 2048));
+    const int C = std::max(std::max(32, opts_.photon_compress), (front_end + max_coarse_front - 1) / max_coarse_front);
+    std::vector<int32_t> coarse_pos;
+    coarse_pos.reserve(front_end / C + 128);
+    for (int p = 0; p < front_end; p += C) coarse_pos.push_back(p);
+    if (coarse_pos.size() & 1) coarse_pos.pop_back(); // keep even pairs for ratio=2
+    const int n_coarse_front = static_cast<int>(coarse_pos.size());
+    const int n_probe = std::min(64, tail_len);
+    for (int i = 0; i < n_probe; ++i) coarse_pos.push_back(N - n_probe + i);
+
+    std::vector<float> probe_scores;
+    const int n_c_tot = static_cast<int>(coarse_pos.size());
+    for (int c0 = 0; c0 < n_c_tot; c0 += chunk) {
+        const int cb = std::min(chunk, n_c_tot - c0);
+        const bool is_last_c = (c0 + cb == n_c_tot);
+        load_l1_rows(coarse_pos.data() + c0, cb);
+        if (is_last_c) {
+            const int cur_probe_clen = kv_.comp[stage2_kv_src].clen + cb;
+            probe_scores.assign(static_cast<size_t>(n_probe) * cur_probe_clen, 0.0f);
+        }
+        run_layer_range(2, stage2_end, nullptr, cb, c0, false, src_clen,
+                        coarse_pos.data() + c0,
+                        is_last_c ? probe_scores.data() : nullptr,
+                        is_last_c ? n_probe : 0);
+    }
+
+    const auto ts2 = std::chrono::steady_clock::now();
+    // ---- Stage 3: Tri-Signal 64-token Span Selector (Structural + Lexical IDF Needle + Native L20 Indexer) ----
+    constexpr int kSpanSize = 64;
+    const int num_spans = (front_end + kSpanSize - 1) / kSpanSize;
+    std::vector<double> span_idx_score(num_spans, 0.0);
+        const int probe_clen_tot = (n_coarse_front + n_probe) / std::max(1, stage2_ratio);
+    const int probe_front_clen = n_coarse_front / std::max(1, stage2_ratio);
+    if (!probe_scores.empty() && static_cast<int>(probe_scores.size()) >= n_probe * probe_clen_tot) {
+        for (int ci = 0; ci < probe_front_clen; ++ci) {
+            float mx = -1e30f;
+            for (int r = 0; r < n_probe; ++r) {
+                float v = probe_scores[static_cast<size_t>(r) * probe_clen_tot + ci];
+                if (v > mx) mx = v;
+            }
+            const int tok_i = ci * stage2_ratio;
+            const int sp = (tok_i < n_coarse_front) ? (coarse_pos[tok_i] / kSpanSize) : -1;
+            if (sp >= 0 && sp < num_spans && mx > -1e20f) {
+                span_idx_score[sp] = std::max(span_idx_score[sp], static_cast<double>(mx));
+            }
+        }
+    }
+
+    // Lexical unigram + bigram IDF probe against final query tokens (focused on last 80 tokens, IDF-weighted on BOTH!)
+    std::vector<double> span_lex_score(num_spans, 0.0);
+    {
+        const int q0 = std::max(0, N - 80);
+        std::vector<int32_t> q_uni;
+        std::vector<uint64_t> q_bi;
+        for (int i = q0; i < N; ++i) {
+            if (tokens[i] > 10 && tokens[i] < 128000) q_uni.push_back(tokens[i]);
+            if (i > q0 && tokens[i] > 10 && tokens[i - 1] > 10 && tokens[i] < 128000 && tokens[i - 1] < 128000) {
+                q_bi.push_back((static_cast<uint64_t>(static_cast<uint32_t>(tokens[i - 1])) << 32) | static_cast<uint32_t>(tokens[i]));
+            }
+        }
+        std::sort(q_uni.begin(), q_uni.end());
+        q_uni.erase(std::unique(q_uni.begin(), q_uni.end()), q_uni.end());
+        std::sort(q_bi.begin(), q_bi.end());
+        q_bi.erase(std::unique(q_bi.begin(), q_bi.end()), q_bi.end());
+
+        std::vector<int> df_u(q_uni.size(), 0);
+        std::vector<int> df_b(q_bi.size(), 0);
+        std::vector<std::vector<int>> span_u(num_spans), span_b(num_spans);
+        for (int s = 0; s < num_spans; ++s) {
+            const int a = s * kSpanSize, b = std::min(front_end, a + kSpanSize);
+            auto& su = span_u[s];
+            auto& sb = span_b[s];
+            for (int i = a; i < b; ++i) {
+                auto it = std::lower_bound(q_uni.begin(), q_uni.end(), tokens[i]);
+                if (it != q_uni.end() && *it == tokens[i]) su.push_back(static_cast<int>(it - q_uni.begin()));
+                if (i > a) {
+                    uint64_t bg = (static_cast<uint64_t>(static_cast<uint32_t>(tokens[i - 1])) << 32) | static_cast<uint32_t>(tokens[i]);
+                    auto bit = std::lower_bound(q_bi.begin(), q_bi.end(), bg);
+                    if (bit != q_bi.end() && *bit == bg) sb.push_back(static_cast<int>(bit - q_bi.begin()));
+                }
+            }
+            std::sort(su.begin(), su.end()); su.erase(std::unique(su.begin(), su.end()), su.end());
+            std::sort(sb.begin(), sb.end()); sb.erase(std::unique(sb.begin(), sb.end()), sb.end());
+            for (int uid : su) ++df_u[uid];
+            for (int bid : sb) ++df_b[bid];
+        }
+        for (int s = 0; s < num_spans; ++s) {
+            double sc = 0.0;
+            for (int uid : span_u[s]) {
+                if (df_u[uid] <= std::max(1, (num_spans * 3) / 4)) {
+                    sc += std::log(1.0 + static_cast<double>(num_spans) / (1.0 + df_u[uid]));
+                }
+            }
+            for (int bid : span_b[s]) {
+                if (df_b[bid] <= std::max(1, (num_spans * 3) / 4)) {
+                    sc += 4.0 * std::log(1.0 + static_cast<double>(num_spans) / (1.0 + df_b[bid]));
+                }
+            }
+            span_lex_score[s] = sc;
+        }
+    }
+
+    // Normalize signals & select spans (~12-15% up to 8192 tokens, minimum 2048 tokens)
+    double max_idx = 1e-9, max_lex = 1e-9;
+    for (int s = 0; s < num_spans; ++s) {
+        max_idx = std::max(max_idx, span_idx_score[s]);
+        max_lex = std::max(max_lex, span_lex_score[s]);
+    }
+    std::vector<uint8_t> span_keep(num_spans, 0);
+    for (int s = 0; s < std::min(2, num_spans); ++s) span_keep[s] = 1; // Attention sinks
+    for (int s = std::max(0, num_spans - 3); s < num_spans; ++s) span_keep[s] = 1; // Guarantee full 128-tok window before front_end
+
+    int budget_tokens = std::clamp(front_end / 10, 1536, std::min(front_end, 2816));
+    if (const char* ef = std::getenv("NEFON_DSV41_PHOTON_FRAC")) {
+        double frac = std::atof(ef);
+        if (frac > 0.0) budget_tokens = std::clamp(static_cast<int>(front_end * frac), 512, front_end);
+    }
+    int budget_spans = std::max(4, budget_tokens / kSpanSize);
+    std::vector<std::pair<double, int>> ranked;
+    ranked.reserve(num_spans);
+    for (int s = 0; s < num_spans; ++s) {
+        if (span_keep[s]) { --budget_spans; continue; }
+        double combined = 0.65 * (span_idx_score[s] / max_idx) + 0.35 * (span_lex_score[s] / max_lex);
+        ranked.emplace_back(combined, s);
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (int i = 0; i < std::min(budget_spans, static_cast<int>(ranked.size())); ++i) {
+        span_keep[ranked[i].second] = 1;
+    }
+    if (std::getenv("NEFON_DSV41_PHOTON_ALL") != nullptr) std::fill(span_keep.begin(), span_keep.end(), 1);
+    if (const char* nd = std::getenv("NEFON_DSV41_CHECK_SPAN")) {
+        int sp = std::atoi(nd);
+        if (sp >= 0 && sp < num_spans) {
+            std::printf("  [Stage3] check span=%d/%d keep=%d idx_sc=%.4f lex_sc=%.4f (max_idx=%.4f max_lex=%.4f)\n",
+                        sp, num_spans, (int)span_keep[sp], span_idx_score[sp], span_lex_score[sp], max_idx, max_lex);
+        }
+    }
+
+    std::vector<int32_t> sel_pos;
+    sel_pos.reserve(budget_tokens + 128);
+    for (int s = 0; s < num_spans; ++s) {
+        if (!span_keep[s]) continue;
+        const int a = s * kSpanSize, b = std::min(front_end, a + kSpanSize);
+        for (int p = a; p < b; ++p) sel_pos.push_back(p);
+    }
+    if (sel_pos.size() & 1) sel_pos.pop_back();
+
+    // ---- Reset L2..L20 KV state for clean Stage 3b refresh ----
+    for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+        kv_.comp[ks].clen = 0;
+        kv_.comp[ks].mirror_clen = 0;
+        kv_.comp[ks].causal_offset = 0;
+        kv_.comp[ks].has_half = false;
+    }
+    for (int li = 2; li < cfg.num_hidden_layers; ++li) {
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[kv_.layer_gpu_idx[li]]));
+        HF_CUDA_CHECK(cudaMemsetAsync(kv_.layer_ring_kv[li], 0,
+                                      static_cast<size_t>(cfg.sliding_window) * cfg.head_dim * sizeof(float),
+                                      ws_[kv_.layer_gpu_idx[li]].compute_stream));
+    }
+
+    const auto ts3 = std::chrono::steady_clock::now();
+    // ---- Stage 3b+4a: Fused Exact L2..L20 on [Selected Spans, Tail] (runs L2..L20 ONCE instead of twice!) ----
+    const int n_sel = static_cast<int>(sel_pos.size());
+    std::vector<int32_t> comb_pos = sel_pos;
+    comb_pos.reserve(n_sel + tail_len);
+    for (int i = 0; i < tail_len; ++i) comb_pos.push_back(front_end + i);
+    const int n_comb = static_cast<int>(comb_pos.size());
+    int last_sb = 0;
+    for (int s0 = 0; s0 < n_comb; ) {
+        const int rem = n_comb - s0;
+        const int min_final = std::min(chunk, std::max(tail_len * 2, tail_len + cfg.sliding_window));
+        const int sb = (rem <= chunk) ? rem : ((rem - chunk < min_final) ? std::max(1, rem - min_final) : chunk);
+        const bool is_last_s3b = (s0 + sb == n_comb);
+        load_l1_rows(comb_pos.data() + s0, sb);
+        run_layer_range(2, 21, nullptr, sb, s0, false, src_clen, comb_pos.data() + s0, nullptr, 0, 0, is_last_s3b);
+        last_sb = sb;
+        s0 += sb;
+    }
+    for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+        auto& cb = kv_.comp[ks];
+        cb.causal_offset = N - (cb.clen * cb.ratio + (cb.has_half ? 1 : 0));
+    }
+
+    const auto ts3b = std::chrono::steady_clock::now();
+    // ---- Stage 4b: Compact tail rows on L20 GPU and run L21..L39 Tail + Head + DSpark Seed ----
+    const int gi_20 = weights_.layer_to_gpu_idx(20);
+    const int tail_off = last_sb - tail_len;
+    if (tail_off > 0) {
+        auto& b20 = gb_[gi_20];
+        auto s20 = ws_[gi_20].compute_stream;
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[gi_20]));
+        HF_CUDA_CHECK(cudaMemcpyAsync(b20.h, b20.h + static_cast<size_t>(tail_off) * hc * H,
+                                      static_cast<size_t>(tail_len) * hc * H * sizeof(float), cudaMemcpyDeviceToDevice, s20));
+        HF_CUDA_CHECK(cudaMemcpyAsync(b20.pre, b20.pre + static_cast<size_t>(tail_off) * hc,
+                                      static_cast<size_t>(tail_len) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s20));
+        HF_CUDA_CHECK(cudaMemcpyAsync(b20.topk_idx, b20.topk_idx + static_cast<size_t>(tail_off) * cfg.index_topk,
+                                      static_cast<size_t>(tail_len) * cfg.index_topk * sizeof(int32_t), cudaMemcpyDeviceToDevice, s20));
+        if (b20.cand_mask) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(b20.cand_mask, b20.cand_mask + static_cast<size_t>(tail_off) * b20.cand_stride,
+                                          static_cast<size_t>(tail_len) * b20.cand_stride, cudaMemcpyDeviceToDevice, s20));
+        }
+    }
+    run_layer_range(21, cfg.num_hidden_layers, tokens + front_end, tail_len, front_end, true, src_clen, nullptr, nullptr, 0, front_end, false, true);
+    kv_.pos = N;
+    compute_head_logits(tail_len, false, last_logits);
+
+    if (opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
+        const int n_seed = std::min(tail_len, tap_cap_);
+        dspark_seed(N - n_seed, n_seed, 0);
+    }
+    const auto ts4 = std::chrono::steady_clock::now();
+    if (opts_.verbose) {
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::printf("  [PHOTON Stages N=%d, C=%d, coarse=%d, sel=%d, tail=%d] S1=%.1fms S2=%.1fms S3=%.1fms S3b=%.1fms S4=%.1fms (tot=%.1fms -> %.0f tok/s)\n",
+                    N, C, n_c_tot, n_sel, tail_len, ms(ts0,ts1), ms(ts1,ts2), ms(ts2,ts3), ms(ts3,ts3b), ms(ts3b,ts4),
+                    ms(ts0,ts4), N * 1000.0 / ms(ts0,ts4));
+        std::fflush(stdout);
+    }
+    return true;
+}
+
 bool Dsv41Engine::prefill_prompt(
-    const int32_t* tokens, int N, std::vector<float>& last_logits, bool /*allow_photon*/
+    const int32_t* tokens, int N, std::vector<float>& last_logits, bool allow_photon
 ) {
     if (N <= 0) throw std::runtime_error("Dsv41Engine::prefill_prompt: empty prompt");
+    if (allow_photon && opts_.enable_photon && N >= opts_.photon_min_tokens) {
+        if (prefill_photon_dsa(tokens, N, last_logits)) return true;
+    }
     const int chunk = opts_.prefill_chunk;
     for (int p = 0; p < N; p += chunk) {
         const int tb = std::min(chunk, N - p);
@@ -1189,6 +1665,9 @@ Dsv41GenResult Dsv41Engine::generate(
     const auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
     res.used_photon = prefill_prompt(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()), logits, opts_.enable_photon);
+    if (std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
+        promote_hot_experts(48);
+    }
     const auto t_pre1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
@@ -1213,7 +1692,18 @@ Dsv41GenResult Dsv41Engine::generate(
     std::vector<float> confs;
     std::vector<int32_t> verify_in;
 
+    uint64_t prev_vh = 0, prev_lh = 0, prev_cm = 0;
+    get_moe_stats(prev_vh, prev_lh, prev_cm);
     while (static_cast<int>(res.gen_ids.size()) < params.max_tokens && kv_.pos < opts_.max_seq_len - 8) {
+        if (res.decode_steps > 0 && (res.decode_steps % 16 == 0) &&
+            std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
+            uint64_t vh = 0, lh = 0, cm = 0;
+            get_moe_stats(vh, lh, cm);
+            if (cm > prev_cm + 24) {
+                promote_hot_experts(8);
+            }
+            prev_cm = cm;
+        }
         if (!use_spec) {
             forward_trunk(&cur_tok, 1, false, &logits, -1, false);
             ++res.decode_steps;

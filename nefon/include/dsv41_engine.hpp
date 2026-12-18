@@ -22,14 +22,14 @@ struct Dsv41EngineOptions {
     int prefill_chunk = 4096;
     int attn_tile_t = 512;
     int moe_slice_t = 1024;
-    size_t vram_reserve_bytes = 2560ULL << 20;
+    size_t vram_reserve_bytes = 2176ULL << 20;
     size_t lru_safety_margin_bytes = 128ULL << 20;
     bool enable_dspark = true;
     float dspark_conf_threshold = 0.45f;
     bool enable_photon = true;
     int photon_compress = 8;
     int photon_min_tokens = 4096;
-    int photon_tail_tokens = 512;
+    int photon_tail_tokens = 256;
     bool verbose = true;
 };
 
@@ -72,6 +72,7 @@ struct Dsv41KvState {
         int owner_gpu = 0;
         int clen = 0;
         int cap = 0;
+        int causal_offset = 0;
         float* ckv = nullptr;
         float* ik  = nullptr;
         int mirror_gpu = -1;
@@ -116,6 +117,7 @@ public:
     void init(const std::string& model_dir, const Dsv41EngineOptions& opts = {});
     void release();
     void reset();
+    size_t promote_hot_experts(int max_swaps_per_layer = 24);
 
     void forward_trunk(
         const int32_t* tokens,
@@ -195,6 +197,7 @@ private:
         uint8_t* cand_mask = nullptr;
         int      cand_stride = 0;
         int32_t* topk_idx = nullptr;
+        int32_t* d_pos_ids = nullptr;
         int32_t* moe_idx = nullptr;
         float*   moe_w = nullptr;
         half*    moe_sc = nullptr;
@@ -218,8 +221,16 @@ private:
         int T,
         int pos0,
         bool capture_dspark_taps,
-        std::vector<int>& out_src_clen
+        std::vector<int>& out_src_clen,
+        const int32_t* h_pos_ids = nullptr,
+        float* h_l20_probe_scores = nullptr,
+        int l20_probe_rows = 0,
+        int ring_win_base = 0,
+        bool write_ring_orig_pos = false,
+        bool resume_from_l20 = false
     );
+
+    bool prefill_photon_dsa(const int32_t* tokens, int N, std::vector<float>& last_logits);
 
     void handoff_gpu(int src_gi, int dst_gi, int T, const std::vector<int>& src_clen, int cur_topk_cnt, bool copy_cand);
     void compute_head_logits(int T, bool need_all_logits, std::vector<float>& host_logits);
@@ -260,6 +271,10 @@ private:
     std::vector<int64_t> eg_row_ids_host_;
     std::vector<int64_t> eg_flat_ids_[2];
     std::vector<int32_t> token_history_;
+    half*  h_l1_f16_ = nullptr;
+    float* h_l1_pre_ = nullptr;
+    size_t h_l1_cap_ = 0;
+
     std::vector<int> last_topk_cnt_per_gpu_;
     bool last_have_cand_ = false;
 };

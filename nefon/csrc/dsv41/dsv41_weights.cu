@@ -509,6 +509,10 @@ void Dsv41Weights::free_host_slabs() {
 
 void Dsv41Weights::release() {
     engram_reader_.close();
+    for (uint8_t* p : swap_bounce_pin_) {
+        if (p) cudaFreeHost(p);
+    }
+    swap_bounce_pin_.clear();
     arenas_.clear();
     free_host_slabs();
     layers_.clear();
@@ -519,6 +523,69 @@ void Dsv41Weights::release() {
     head_ = {};
     vram_expert_count_ = 0;
     host_expert_count_ = 0;
+}
+
+size_t Dsv41Weights::promote_hot_experts(
+    int max_swaps_per_layer,
+    const std::function<void(int gi, int li, int e_hot, int e_cold)>& on_swap
+) {
+    if (max_swaps_per_layer <= 0 || vram_expert_count_ == 0 || host_expert_count_ == 0) return 0;
+    const int ng = static_cast<int>(gpus_.size());
+    std::atomic<size_t> total_swaps{0};
+    std::vector<std::thread> ths;
+    ths.reserve(ng);
+    for (int gi = 0; gi < ng; ++gi) {
+        ths.emplace_back([&, gi]() {
+            uint8_t* bounce = (gi < static_cast<int>(swap_bounce_pin_.size())) ? swap_bounce_pin_[gi] : nullptr;
+            if (!bounce) return;
+            HF_CUDA_CHECK(cudaSetDevice(gpus_[gi]));
+            cudaStream_t stream = nullptr;
+            HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+            size_t local_swaps = 0;
+            for (int li = 0; li < cfg_.num_hidden_layers; ++li) {
+                auto& lw = layers_[li];
+                if (lw.gpu_idx != gi || lw.expert_hits.size() != static_cast<size_t>(lw.num_experts)) continue;
+                std::vector<int> cold_cands, vram_cands;
+                cold_cands.reserve(lw.num_experts);
+                vram_cands.reserve(lw.num_experts);
+                for (int e = 0; e < lw.num_experts; ++e) {
+                    if (lw.expert_host_ptrs[e] != nullptr && lw.expert_hits[e] > 0) cold_cands.push_back(e);
+                    else if (lw.expert_vram_ptrs[e] != nullptr) vram_cands.push_back(e);
+                }
+                if (cold_cands.empty() || vram_cands.empty()) continue;
+                std::sort(cold_cands.begin(), cold_cands.end(), [&](int a, int b) {
+                    return lw.expert_hits[a] > lw.expert_hits[b];
+                });
+                std::sort(vram_cands.begin(), vram_cands.end(), [&](int a, int b) {
+                    return lw.expert_hits[a] < lw.expert_hits[b];
+                });
+                const size_t eb = lw.expert_layout.total_bytes;
+                const int lim = std::min(max_swaps_per_layer,
+                                         static_cast<int>(std::min(cold_cands.size(), vram_cands.size())));
+                for (int k = 0; k < lim; ++k) {
+                    const int e_hot = cold_cands[k];
+                    const int e_cold = vram_cands[k];
+                    if (lw.expert_hits[e_hot] <= lw.expert_hits[e_cold] + 1) break;
+                    uint8_t* vptr = const_cast<uint8_t*>(lw.expert_vram_ptrs[e_cold]);
+                    uint8_t* hptr = const_cast<uint8_t*>(lw.expert_host_ptrs[e_hot]);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, eb, cudaMemcpyDeviceToHost, stream));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(vptr, hptr, eb, cudaMemcpyHostToDevice, stream));
+                    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::memcpy(hptr, bounce, eb);
+                    lw.expert_vram_ptrs[e_hot] = vptr;
+                    lw.expert_host_ptrs[e_hot] = nullptr;
+                    lw.expert_host_ptrs[e_cold] = hptr;
+                    lw.expert_vram_ptrs[e_cold] = nullptr;
+                    if (on_swap) on_swap(gi, li, e_hot, e_cold);
+                    ++local_swaps;
+                }
+            }
+            HF_CUDA_CHECK(cudaStreamDestroy(stream));
+            total_swaps.fetch_add(local_swaps, std::memory_order_relaxed);
+        });
+    }
+    for (auto& th : ths) th.join();
+    return total_swaps.load();
 }
 
 size_t Dsv41Weights::total_vram_used_bytes() const {
@@ -611,6 +678,7 @@ void Dsv41Weights::load(const std::string& model_dir, const Dsv41LoadOptions& op
         lw.expert_layout = Dsv41ExpertBlobLayout::make(cfg_.hidden_size, cfg_.moe_intermediate_size, bw1, bw3, bw2);
         lw.expert_vram_ptrs.assign(lw.num_experts, nullptr);
         lw.expert_host_ptrs.assign(lw.num_experts, nullptr);
+        lw.expert_hits.assign(lw.num_experts, 0);
     }
     for (int mi = 0; mi < n_mtp; ++mi) {
         auto& mw = mtp_layers_[mi];
@@ -950,6 +1018,16 @@ void Dsv41Weights::load(const std::string& model_dir, const Dsv41LoadOptions& op
 
     if (opts.load_engram) {
         engram_reader_.open(model_dir, cfg_, opts.engram_io_threads, opts.engram_cache_rows);
+    }
+
+    swap_bounce_pin_.assign(ng, nullptr);
+    if (opts.load_routed_experts && host_expert_count_ > 0 && vram_expert_count_ > 0) {
+        size_t max_eb = 16ULL << 20;
+        for (const auto& lw : layers_) max_eb = std::max(max_eb, lw.expert_layout.total_bytes);
+        for (int gi = 0; gi < ng; ++gi) {
+            HF_CUDA_CHECK(cudaSetDevice(gpus_[gi]));
+            HF_CUDA_CHECK(cudaHostAlloc(&swap_bounce_pin_[gi], max_eb, cudaHostAllocDefault));
+        }
     }
 
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
