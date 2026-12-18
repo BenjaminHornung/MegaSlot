@@ -8,6 +8,7 @@
 #include "hyperfold_config.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
+#include "mtp_nanospec.cuh"
 #include "safetensors_loader.hpp"
 
 namespace hf {
@@ -152,6 +153,7 @@ struct Qwen4ModelWeights {
     GatedResidualWeights final_mixer;
     Exl3Linear lm_head; // 2048 -> 248320 (6 bpw)
     MTPWeights mtp;
+    MtpNanoSpecHead mtp_nanospec; // Optional NanoSpec sub-vocab INT8 MTP LM-head (NEFON_MTP_NANOSPEC=1)
     size_t total_gpu_weight_bytes = 0;
     size_t total_lora_bytes = 0;
     int lora_rank = 0;

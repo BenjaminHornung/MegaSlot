@@ -172,6 +172,16 @@ void launch_exl3_linear_prefill(
     bool input_prerotated = false
 );
 
+// Dequantize a 128-aligned row chunk `[n_offset .. n_offset + chunk_n)` of an EXL3 linear
+// with output WHT-128 + svh folded into FP16 `d_w_eff [chunk_n, w.in_features]`.
+void launch_exl3_dequant_wht_svh_chunk_f16(
+    const Exl3Linear& w,
+    int n_offset,
+    int chunk_n,
+    half* d_w_eff,
+    cudaStream_t stream
+);
+
 // Batched Grouped MoE Prefill (M > 8): reads each active 4-bpw expert once per <=16-token group!
 void launch_moe_prefill(
     const half* x,
@@ -520,7 +530,8 @@ void launch_mtp_single_step(
     float* d_out_logits,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int32_t* d_out_tok_i32 = nullptr
 );
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1

@@ -69,6 +69,7 @@ set(NEFON_GPU_SOURCES
     csrc/photon/post_l2_chunker.cu
     csrc/spec_decode/sampler_248k.cu
     csrc/spec_decode/mtp_drafter.cu
+    csrc/spec_decode/mtp_nanospec.cu
     csrc/spec_decode/dfly2_graph_runner.cu
     csrc/inkling2/inkling2_primitives.cu
     csrc/inkling2/inkling2_moe.cu
@@ -172,6 +173,7 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
+            tests/test_mtp_nanospec.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -247,6 +249,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_mtp_window_ring PRIVATE nefon_core)
     add_test(NAME mtp_window_ring COMMAND test_mtp_window_ring)
     set_tests_properties(mtp_window_ring PROPERTIES LABELS "gpu")
+
+    # NanoSpec sub-vocab INT8 MTP LM-head parity / dedup / FIFO / disabled-noop (GPU).
+    add_executable(test_mtp_nanospec tests/test_mtp_nanospec.cu)
+    target_link_libraries(test_mtp_nanospec PRIVATE nefon_core)
+    add_test(NAME mtp_nanospec COMMAND test_mtp_nanospec)
+    set_tests_properties(mtp_nanospec PROPERTIES LABELS "gpu")
 
     # HIP M=1 Split-K / MoE router epilogue fusion parity (fuse=0 vs fuse=1).
     add_executable(test_hip_splitk_fusion tests/test_hip_splitk_fusion.cu)

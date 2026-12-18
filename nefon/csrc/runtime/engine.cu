@@ -1803,6 +1803,7 @@ void HyperFoldEngine::release() {
     if (ev_ple_done_) { cudaEventDestroy(ev_ple_done_); ev_ple_done_ = nullptr; }
     ple_dma_in_flight_ = false;
     if (stream_aux_) { cudaStreamDestroy(stream_aux_); stream_aux_ = nullptr; }
+    weights_.mtp_nanospec.destroy();
     if (stream_compute_) { cudaStreamDestroy(stream_compute_); stream_compute_ = nullptr; }
     tier2_kv_.destroy();
     prefix_ring_.spill_all_live_to_disk();
@@ -2272,6 +2273,9 @@ const float* HyperFoldEngine::forward_tokens(
     const QsaPhotonCoarseHooks* qsa_probe_hooks
 ) {
     if (!initialized_ || M <= 0) return nullptr;
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(tokens, M, stream_compute_);
+    }
     prefix_ring_.invalidate_vram_tracking((kv_.seq_len / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS);
     if (kv_.seq_len + M > total_context_capacity()) {
         throw std::runtime_error("QSA KV cache capacity exceeded (" +
@@ -3279,6 +3283,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     Hash128 tenant_salt
 ) {
     if (!initialized_ || M <= 0) return 0;
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(tokens, M, stream_compute_);
+    }
     const bool has_visuals = host_dma_.has_visual_embedding_override();
 
     // Mode B compaction breaks the token<->KV position mapping, so nothing is resumable there.
@@ -5689,6 +5696,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
 
+    const bool use_nanospec = weights_.mtp_nanospec.valid();
+    if (use_nanospec) {
+        weights_.mtp_nanospec.ingest_tokens(&pending_token, 1, stream_compute_);
+    }
+
     // Snapshot the 4-slot indexer raw tail so rejected draft steps cannot corrupt
     // still-needed accepted block-start raw keys on rollback (replayed after verify).
     const bool mtp_snapshot_tail = mtp_kv_.ring_enabled() && (draft_k > 1);
@@ -5697,15 +5709,28 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
                                       4 * 128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
     }
     for (int k = 0; k < draft_k; ++k) {
-        launch_mtp_single_step(
-            cur_streams, cur_tok, mtp_base_pos + k,
-            weights_, host_dma_, mtp_kv_,
-            next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
-        launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
-                                  d_work_scratch_, d_argmax_out_, stream_compute_);
         int64_t d_tok = 0;
-        HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        if (use_nanospec) {
+            auto* d_tok_i32 = reinterpret_cast<int32_t*>(d_argmax_out_);
+            launch_mtp_single_step(
+                cur_streams, cur_tok, mtp_base_pos + k,
+                weights_, host_dma_, mtp_kv_,
+                next_streams, /*d_out_logits=*/nullptr, d_work_scratch_, cublas_, stream_compute_,
+                d_tok_i32);
+            int32_t tok32 = 0;
+            HF_CUDA_CHECK(cudaMemcpyAsync(&tok32, d_tok_i32, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+            d_tok = static_cast<int64_t>(tok32);
+        } else {
+            launch_mtp_single_step(
+                cur_streams, cur_tok, mtp_base_pos + k,
+                weights_, host_dma_, mtp_kv_,
+                next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
+            launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
+                                      d_work_scratch_, d_argmax_out_, stream_compute_);
+            HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        }
         verify_tokens[k + 1] = d_tok;
         cur_tok = d_tok;
         cur_streams = next_streams;
@@ -5737,6 +5762,9 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
+    if (use_nanospec) {
+        weights_.mtp_nanospec.ingest_tokens(res.emitted_tokens, res.num_emitted, stream_compute_);
+    }
     // Restore pre-draft raw-tail entries for the unfinished block's leading slots when the
     // accepted prefix stays in the same 4-token block (rejected drafts may have cycled over them).
     const int new_mtp_len = mtp_base_pos + res.num_emitted;
@@ -6204,6 +6232,9 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
 
     gaad_lite_truncate_emitted(res, stop_token);
     commit_speculative(verify_tokens, res.num_emitted, M);
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(res.emitted_tokens, res.num_emitted, stream_compute_);
+    }
 
     if (lazy_active_) {
         maybe_lazy_refresh_decode();
@@ -6280,6 +6311,9 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
 
     gaad_lite_truncate_emitted(res, stop_token);
     commit_speculative(verify_tokens, res.num_emitted, M);
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(res.emitted_tokens, res.num_emitted, stream_compute_);
+    }
 
     if (weights_.mtp.loaded && res.num_emitted >= 2 && (mtp_ring || mtp_base_pos + 1 < mtp_kv_.max_tokens)) {
         const int refresh_n = mtp_ring ? (res.num_emitted - 1)
