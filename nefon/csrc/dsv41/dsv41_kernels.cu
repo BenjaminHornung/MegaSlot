@@ -3246,7 +3246,7 @@ __global__ void k_dsv41_resolve_moe_dev(
             const uint8_t* ptr = expert_ptrs[e];
             if (ptr != nullptr) {
                 if (!is_static || is_static[e]) ++vh; else ++lh;
-                const int bi = (mc == 1) ? 0 : ((mc == 2) ? 1 : ((mc <= 4) ? 2 : 3));
+                const int bi = (mc == 1) ? 0 : 1;
                 s_b_u[bi][s_b_cnt[bi]++] = u;
             } else if (miss != nullptr) {
                 miss->miss_exp[m_cnt] = e;
@@ -3274,9 +3274,9 @@ __global__ void k_dsv41_resolve_moe_dev(
     }
     __syncthreads();
 
-    // Populate Exl3DevGroupOp descriptors for all 4 buckets in parallel across threads
-    constexpr int kBM[4] = {1, 2, 4, 8};
-    for (int bi = 0; bi < 4; ++bi) {
+    // Populate Exl3DevGroupOp descriptors for 2 buckets (bi=0: M=1, bi=1: M=T) in parallel
+    const int kBM[2] = {1, T};
+    for (int bi = 0; bi < 2; ++bi) {
         const int cnt = s_b_cnt[bi];
         if (tid < cnt) {
             const int u = s_b_u[bi][tid];
@@ -3513,22 +3513,18 @@ void launch_dsv41_moe_dev_buckets(
         launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[0], ws.exl3_scratch, max_e, inter, H, b2, 1, stream);
         k_dsv41_batch_add_m1_dev<<<(H + 255) / 256, 256, 0, stream>>>(ws.d_moe_plan, H, ws.moe_y_exp, d_out_f32);
     }
-    const int kMinT[4] = {1, 2, 3, 5};
-    const int kBM[4]   = {1, 2, 4, 8};
-    const int kDiv[4]  = {1, 2, 3, 5};
-    for (int bi = 1; bi < 4; ++bi) {
-        if (T < kMinT[bi]) continue;
-        const int M = kBM[bi];
-        const int max_e = std::max(1, std::min(24, n_rt / kDiv[bi]));
+    if (T >= 2) {
+        const int M = T;
+        const int max_e = std::max(1, std::min(24, n_rt / 2));
         const int max_rows = max_e * M;
         k_dsv41_gather_rows_dev<<<dim3((H / 2 + 255) / 256, max_rows), 256, 0, stream>>>(
-            ws.d_moe_plan, bi, M, H, d_x_f16, ws.moe_x_exp);
-        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[bi], ws.exl3_scratch, 2 * max_e, H, inter, b1, M, stream);
+            ws.d_moe_plan, 1, M, H, d_x_f16, ws.moe_x_exp);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[1], ws.exl3_scratch, 2 * max_e, H, inter, b1, M, stream);
         k_dsv41_swiglu_clamp_dev<<<(max_rows * inter + 255) / 256, 256, 0, stream>>>(
-            ws.d_moe_plan, bi, M, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
-        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[bi], ws.exl3_scratch, max_e, inter, H, b2, M, stream);
+            ws.d_moe_plan, 1, M, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[1], ws.exl3_scratch, max_e, inter, H, b2, M, stream);
         k_dsv41_scatter_add_mk_dev<<<(H + 255) / 256, 256, 0, stream>>>(
-            ws.d_moe_plan, bi, M, H, ws.moe_y_exp, d_out_f32);
+            ws.d_moe_plan, 1, M, H, ws.moe_y_exp, d_out_f32);
     }
 }
 
@@ -3711,22 +3707,18 @@ void launch_dsv41_moe_forward_dev(
         launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[0], ws.exl3_scratch, max_e, inter, H, b2, 1, stream);
         k_dsv41_batch_add_m1_dev<<<(H + 255) / 256, 256, 0, stream>>>(ws.d_moe_plan, H, ws.moe_y_exp, d_out_f32);
     }
-    const int kMinT[4] = {1, 2, 3, 5};
-    const int kBM[4]   = {1, 2, 4, 8};
-    const int kDiv[4]  = {1, 2, 3, 5};
-    for (int bi = 1; bi < 4; ++bi) {
-        if (T < kMinT[bi]) continue;
-        const int M = kBM[bi];
-        const int max_e = std::max(1, std::min(24, n_rt / kDiv[bi]));
+    if (T >= 2) {
+        const int M = T;
+        const int max_e = std::max(1, std::min(24, n_rt / 2));
         const int max_rows = max_e * M;
         k_dsv41_gather_rows_dev<<<dim3((H / 2 + 255) / 256, max_rows), 256, 0, stream>>>(
-            ws.d_moe_plan, bi, M, H, d_x_f16, ws.moe_x_exp);
-        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[bi], ws.exl3_scratch, 2 * max_e, H, inter, b1, M, stream);
+            ws.d_moe_plan, 1, M, H, d_x_f16, ws.moe_x_exp);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[1], ws.exl3_scratch, 2 * max_e, H, inter, b1, M, stream);
         k_dsv41_swiglu_clamp_dev<<<(max_rows * inter + 255) / 256, 256, 0, stream>>>(
-            ws.d_moe_plan, bi, M, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
-        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[bi], ws.exl3_scratch, max_e, inter, H, b2, M, stream);
+            ws.d_moe_plan, 1, M, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[1], ws.exl3_scratch, max_e, inter, H, b2, M, stream);
         k_dsv41_scatter_add_mk_dev<<<(H + 255) / 256, 256, 0, stream>>>(
-            ws.d_moe_plan, bi, M, H, ws.moe_y_exp, d_out_f32);
+            ws.d_moe_plan, 1, M, H, ws.moe_y_exp, d_out_f32);
     }
 
     if (is_mtp) {

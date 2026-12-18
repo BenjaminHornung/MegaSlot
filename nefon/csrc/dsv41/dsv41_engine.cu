@@ -96,7 +96,7 @@ void Dsv41KvState::init_for_rank(const Dsv41Weights& w, int max_seq, int rank) {
         cb.mirror_clen = 0;
         cb.causal_offset = 0;
         cb.cap = (max_seq + cb.ratio - 1) / cb.ratio + 8;
-        cb.use_fp4 = (std::getenv("NEFON_DSV41_FP32_KV") == nullptr || std::getenv("NEFON_DSV41_FP32_KV")[0] != 1);
+        cb.use_fp4 = (std::getenv("NEFON_DSV41_FP32_KV") == nullptr || std::getenv("NEFON_DSV41_FP32_KV")[0] != '1');
         HF_CUDA_CHECK(cudaSetDevice(w.gpus()[cb.owner_gpu]));
         if (cb.use_fp4) {
             HF_CUDA_CHECK(cudaMalloc(&cb.ckv_codes,  static_cast<size_t>(cb.cap) * kDsv41CkvCodeBytes));
@@ -408,7 +408,7 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
     const bool want_tp = opts.enable_tp && (opts.gpus.size() == 4) && !(tp_env && tp_env[0] == '0');
     lopt.enable_tp = want_tp;
     if (want_tp) {
-        const size_t min_res = (opts.max_seq_len <= 131072) ? (2048ULL << 20) : (2560ULL << 20);
+        const size_t min_res = (opts.max_seq_len <= 131072) ? (2304ULL << 20) : (2816ULL << 20);
         if (opts.max_seq_len <= 131072 && lopt.vram_reserve_bytes > min_res) {
             lopt.vram_reserve_bytes = min_res;
         } else if (opts.max_seq_len > 131072 && lopt.vram_reserve_bytes < min_res) {

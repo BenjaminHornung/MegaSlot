@@ -28,8 +28,8 @@ struct Dsv41EngineOptions {
     int prefill_chunk = 4096;
     int attn_tile_t = 512;
     int moe_slice_t = 1024;
-    size_t vram_reserve_bytes = 2176ULL << 20;
-    size_t lru_safety_margin_bytes = 128ULL << 20;
+    size_t vram_reserve_bytes = 2432ULL << 20;
+    size_t lru_safety_margin_bytes = 384ULL << 20;
     bool enable_dspark = true;
     float dspark_conf_threshold = 0.45f;
     bool enable_photon = true;
@@ -179,8 +179,10 @@ public:
     const Dsv41Config& config() const { return weights_.config(); }
     const Dsv41EngineOptions& options() const { return opts_; }
     const Dsv41KvState& kv_state() const { return kv_; }
+    void print_tp4_graph_stats() const;
+    uint64_t get_pg_issued() const { return ws_.empty() ? 0 : ws_[0].stat_pg_issued; }
     void set_dspark_conf_threshold(float v) { opts_.dspark_conf_threshold = v; }
-    void set_tp4_ar_bf16(bool v) { tp4_comm_.set_ar_bf16(v); }
+    void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
     void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
         vram_hits = lru_hits = cold_misses = 0;
         if (weights_.is_tp() && !ws_.empty()) {
@@ -336,6 +338,7 @@ private:
     void rollback_spec_checkpoint_tp4(int keep_pos);
     void sync_dev_moe_tables_tp4();
     void pull_dev_moe_hits_tp4();
+    void invalidate_tp4_graphs();
     void flush_engram_prefetch();
     void prefetch_engram_reset(int pos0);
     void prefetch_engram_append(int32_t tok);
@@ -353,6 +356,23 @@ private:
     int eg_pf_pos_ = -1;
     std::vector<int32_t> eg_pf_toks_;
     std::shared_ptr<Dsv41EngramBatch> eg_pf_batches_[2][kMaxEgPrefetch];
+
+    struct Tp4GraphSlot {
+        cudaGraphExec_t exec = nullptr;
+        uint8_t state = 0; // 0 = cold (run eager), 1 = warmed (capture), 2 = ready, 3 = disabled (fallback)
+    };
+    static constexpr int kGraphMaxL = 48;
+    static constexpr int kGraphMaxT = 6;
+    struct Tp4RankGraphs {
+        Tp4GraphSlot attn_pre[kGraphMaxL][kGraphMaxT][2];
+        Tp4GraphSlot attn_post[kGraphMaxL][kGraphMaxT];
+        Tp4GraphSlot moe_pre[kGraphMaxL][kGraphMaxT];
+        Tp4GraphSlot moe_buckets[kGraphMaxL][kGraphMaxT];
+        Tp4GraphSlot ds_pre[4];
+        Tp4GraphSlot ds_post[4];
+        Tp4GraphSlot ds_head;
+    };
+    std::unique_ptr<Tp4RankGraphs> tp_graphs_[4];
     std::thread tp_threads_[4];
     std::mutex tp_mu_;
     std::condition_variable tp_cv_;

@@ -42,6 +42,7 @@ static void compute_kl_metrics(
 using namespace hf::dsv41;
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string model_dir = "/home/aisever/models/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw";
     int gen_len = 64;
     int max_seq = 131072;
@@ -83,6 +84,7 @@ int main(int argc, char** argv) {
             auto chat = engine.tokenizer().format_chat({{"user", ptxt}}, true, false);
             auto ids = engine.tokenizer().encode(chat, false);
             uint64_t v0=0, l0=0, c0=0, v1=0, l1=0, c1=0;
+            uint64_t pg0 = engine.get_pg_issued();
             engine.get_moe_stats(v0, l0, c0);
             Dsv41GenParams gp;
             gp.max_tokens = max_tok;
@@ -96,12 +98,13 @@ int main(int argc, char** argv) {
             double acc_r = (r.spec_drafted > 0) ? 100.0 * r.spec_accepted / r.spec_drafted : 0.0;
             double avg_a = (r.spec_steps > 0) ? (double)r.spec_accepted / r.spec_steps : 0.0;
             double ms_st = (r.decode_steps > 0) ? r.decode_ms / r.decode_steps : 0.0;
-            std::printf("[%-20s] gen=%3zu st=%2d (%.1fms) dr=%3d acc=%3d (%.1f%%, +%.2f) | %.2f tok/s | pre=%.0fms | MoE v=%.1f%% lru=%.1f%% cold=%.1f%% (%llu)\n",
+            uint64_t dpg = engine.get_pg_issued() - pg0;
+            std::printf("[%-20s] gen=%3zu st=%2d (%.1fms) dr=%3d acc=%3d (%.1f%%, +%.2f) | %.2f tok/s | pre=%.0fms | MoE v=%.1f%% lru=%.1f%% cold=%.1f%% (%llu) pg=%llu\n",
                         tag, r.gen_ids.size(), use_spec ? r.spec_steps : r.decode_steps, ms_st,
                         r.spec_drafted, r.spec_accepted, acc_r, avg_a,
                         tps, r.prefill_ms,
                         100.0 * dv / dtot, 100.0 * dl / dtot, 100.0 * dc / dtot,
-                        (unsigned long long)dc);
+                        (unsigned long long)dc, (unsigned long long)dpg);
             return r;
         };
 
@@ -152,11 +155,18 @@ int main(int argc, char** argv) {
             run_one(tag, kProse[1].prompt, gen_len, true);
         }
 
-        // 4. Compare PREGATE=0 vs PREGATE=1 and AR_BF16 at th=0.45
+        // 4. Clean A/B on prose_essay at th=0.45 (PREGATE is now default OFF!)
         engine.set_dspark_conf_threshold(0.45f);
-        setenv("NEFON_DSV41_PREGATE", "0", 1);
-        run_one("essay_nopg_th=0.45", kProse[1].prompt, gen_len, true);
-        unsetenv("NEFON_DSV41_PREGATE");
+        run_one("essay_cg_dm_th=0.45", kProse[1].prompt, gen_len, true);
+        setenv("NEFON_DSV41_CUDA_GRAPH", "0", 1);
+        run_one("essay_nocg_dm", kProse[1].prompt, gen_len, true);
+        unsetenv("NEFON_DSV41_CUDA_GRAPH");
+        setenv("NEFON_DSV41_DEV_MOE", "0", 1);
+        run_one("essay_cg_nodm", kProse[1].prompt, gen_len, true);
+        unsetenv("NEFON_DSV41_DEV_MOE");
+        setenv("NEFON_DSV41_NO_PROMOTE", "1", 1);
+        run_one("essay_cg_dm_noprom", kProse[1].prompt, gen_len, true);
+        unsetenv("NEFON_DSV41_NO_PROMOTE");
         engine.set_tp4_ar_bf16(true);
         run_one("essay_bf16_th=0.45", kProse[1].prompt, gen_len, true);
         engine.set_tp4_ar_bf16(false);
@@ -170,9 +180,11 @@ int main(int argc, char** argv) {
         }
 
         // 6. Per-phase timing breakdown (short 24-tok run on essay)
-        setenv("NEFON_DSV41_TIMING", "1", 1);
-        run_one("essay_timed_24", kProse[1].prompt, 24, true);
-        unsetenv("NEFON_DSV41_TIMING");
+        setenv("NEFON_DSV41_EVENT_PROF", "1", 1);
+        run_one("essay_eprof_32", kProse[1].prompt, 32, true);
+        run_one("essay_eprof_t1_16", kProse[1].prompt, 16, false);
+        unsetenv("NEFON_DSV41_EVENT_PROF");
+        engine.print_tp4_graph_stats();
         return 0;
     }
 
