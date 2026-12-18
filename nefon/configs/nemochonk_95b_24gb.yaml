@@ -1,12 +1,12 @@
 # Production Serving Configuration: NemoChonk-Nano-95B-A7B on AMD RX 7900 XTX (24 GB, gfx1100)
-# Profile: warm_k4v2_pure_lru (verified winning 24 GB ROCm/HIP configuration)
+# Profile: q4_p1_strict0_m1_k4v2 (verified Weg-1 Champion: 71-84 tok/s decode, +0.0 pp on 60-item gate, 3K/6K needles PASS)
 #
 # NOTE: `nefon-serve` configures options via CLI flags (`include/serve_cli.hpp`) and
 # environment variables (there is no `--config <yaml>` loader in `nefon-serve`).
 # Use the companion launcher `./launch_nemochonk_95b_24gb.sh` to start `nefon-serve`
 # with these exact verified settings, or pass the flags/env vars below directly.
 
-profile: warm_k4v2_pure_lru
+profile: q4_p1_strict0_m1_k4v2
 hardware:
   gpu: AMD Radeon RX 7900 XTX (24 GB, gfx1100)
   backend: hip
@@ -19,10 +19,16 @@ server:
   device: 0 # ordinal inside HIP_VISIBLE_DEVICES
 
 engine:
-  kv_mode: k4v2         # CLI: --kv-cache kvarn-k4v2 | Env: NEFON_NEMOCHONK_KV_MODE=k4v2
-  evict: pure_lru       # Env: NEFON_NEMOCHONK_EVICT=pure_lru
-  enable_mtp: true      # Default on; Env: NEFON_NEMOCHONK_ENABLE_MTP=1
-  moe_tail_skip: 0.0    # Lossless default. Set to 0.15 (--moe-tail-skip 0.15) for max-speed mode.
+  kv_mode: k4v2             # CLI: --kv-cache kvarn-k4v2 | Env: NEFON_NEMOCHONK_KV_MODE=k4v2
+  q4_trunk: true            # 4.5 bpw Q4Sym32 dense trunk + LM head (+1.74 GiB freed for Tier-0 MoE VRAM)
+  psr_protect: 1            # Protect exact Top-1 expert; rerank unprotected cold misses to Tier-0 hits
+  psr_cap: strict0          # Enforce 0 cold misses outside protected rank (0.43-0.65 miss/layer)
+  belady_evict: true        # Farthest-future Belady eviction fed by Shortcut-MoE lookahead
+  enable_mtp: false         # Frees +0.65 GiB VRAM & enables full M=1 HIP-Graph decode
+  cpu_miss_cap: 0           # Direct GPU DMA promotion on rare Rank-0 misses
+  async_cpu_dispatch: false # Avoid per-layer thread wakeups when cpu_miss_cap=0
+  pin_mmap: sync            # Synchronous read-only mmap pinning for zero-repack DMA
+  moe_tail_skip: 0.0        # Lossless default. Set to 0.15 (--moe-tail-skip 0.15) for extra speed.
   # Optional load-time Swift-LoRA folding (zero extra disk, zero runtime decode overhead):
   # Single adapter:    lora: "<path/to/swift_lora_adapter>"
   # Multi-LoRA stack:  lora: "<swift_dir>:1.0,<pi_dir>:1.0"
@@ -36,10 +42,15 @@ engine:
 
 env:
   HIP_VISIBLE_DEVICES: "1"
-  NEFON_NEMOCHONK_EVICT: "pure_lru"
+  NEFON_NEMOCHONK_ENABLE_MTP: "0"
+  NEFON_NEMOCHONK_Q4_TRUNK: "1"
+  NEFON_NEMOCHONK_PSR_PROTECT: "1"
+  NEFON_NEMOCHONK_PSR_CAP: "strict0"
+  NEFON_NEMOCHONK_BELADY_EVICT: "1"
+  NEFON_NEMOCHONK_CPU_MISS_CAP: "0"
+  NEFON_NEMOCHONK_ASYNC_CPU_DISPATCH: "0"
+  NEFON_NEMOCHONK_PIN_MMAP: "sync"
   NEFON_NEMOCHONK_KV_MODE: "k4v2"
-  # Optional max-speed mode (trades minor tail approximation for higher throughput):
-  # NEFON_NEMOCHONK_TAIL_SKIP: "0.15"
 
 cli_flags:
   - "--model"
@@ -54,6 +65,7 @@ cli_flags:
   - "32768"
   - "--kv-cache"
   - "kvarn-k4v2"
+  - "--no-ngram-draft"
   # Max-speed mode (optional):
   # - "--moe-tail-skip"
   # - "0.15"

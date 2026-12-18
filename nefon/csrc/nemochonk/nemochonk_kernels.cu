@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstring>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace hf {
@@ -3242,8 +3244,25 @@ void launch_dsa_idx_score_topk(
 
     const int max_seq = past_len + M;
     const size_t score_stride = static_cast<size_t>(max_seq);
-    const int num_k_tiles = std::max(1, std::min((max_seq + 7) / 8, 256));
+    // Keep M=1 decode wide across key tiles (up to 256 CTAs), while bounding M>1 prefill
+    // grid width to 32 tiles/token (up to 16K CTAs at M=512 instead of 131K CTAs).
+    const int tile_cap = (M > 1) ? 32 : 256;
+    const int num_k_tiles = std::max(1, std::min((max_seq + 7) / 8, tile_cap));
     const dim3 score_grid(num_k_tiles, M);
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // On ROCm/WSL2-WDDM, flush pending prefill GEMM/DMA packets before the large 2D sparse
+    // indexer dispatch (M > 1, past_len + M > topk) to prevent AQL queue aperture faults.
+    // Zero impact on M == 1 decode or NVIDIA CUDA.
+    if (M > 1) {
+        const cudaError_t sync_err = cudaStreamSynchronize(stream);
+        if (sync_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("launch_dsa_idx_score_topk: cudaStreamSynchronize failed: ") +
+                cudaGetErrorString(sync_err));
+        }
+    }
+#endif
 
     if (idx_d == 128 && idx_h <= 8) {
         dsa_idx_score_d128_kernel<<<score_grid, 256, 0, stream>>>(

@@ -2149,9 +2149,10 @@ void NemoChonkMoePool::init(
                 ram_prefetched_bytes_.store(pinned_total, std::memory_order_relaxed);
                 if (pinned_total > 0) {
                     const int pinned_layers = mark_pinned_layers();
-                    std::printf("[NemoChonkMoE] Pinned %.2f GiB read-only mmap MoE (%d/%d layers)\n",
-                                double(pinned_total) / (1024.0 * 1024.0 * 1024.0),
-                                pinned_layers, num_layers);
+                    std::fprintf(stderr, "[NemoChonkMoE] Pinned %.2f GiB read-only mmap MoE (%d/%d layers)\n",
+                                 double(pinned_total) / (1024.0 * 1024.0 * 1024.0),
+                                 pinned_layers, num_layers);
+                    std::fflush(stderr);
                 }
             } else {
                 async_pin_iv = std::move(pin_iv);
