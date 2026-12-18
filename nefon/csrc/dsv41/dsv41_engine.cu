@@ -1863,15 +1863,25 @@ Dsv41GenResult Dsv41Engine::generate(
     }
     struct ConfThGuard { float& dst; float val; ~ConfThGuard() { dst = val; } } conf_guard{opts_.dspark_conf_threshold, saved_conf_th};
     const char* gc_env = std::getenv("NEFON_DSV41_GHOST_COLD");
-    const bool ghost_cold_on = !(gc_env && gc_env[0] == '0') && weights_.is_tp();
+    // 0 = off, 1 = always on, 2 (default auto) = enable only when EMA ungated cold-miss rate >= ghost_min_cold.
+    int ghost_mode = weights_.is_tp() ? 2 : 0;
+    if (gc_env && gc_env[0] == '0') ghost_mode = 0;
+    else if (gc_env && gc_env[0] == '1') ghost_mode = weights_.is_tp() ? 1 : 0;
     double ghost_surv_th = 0.25;
     if (const char* gs = std::getenv("NEFON_DSV41_GHOST_SURV"); gs && gs[0] != '\0') {
         ghost_surv_th = std::clamp(std::atof(gs), 0.01, 0.99);
+    }
+    double ghost_min_cold = 0.22;
+    if (const char* gmc = std::getenv("NEFON_DSV41_GHOST_MIN_COLD"); gmc && gmc[0] != '\0') {
+        ghost_min_cold = std::clamp(std::atof(gmc), 0.0, 1.0);
     }
     int ghost_max_exact = 4;
     if (const char* gm = std::getenv("NEFON_DSV41_GHOST_MAX_EXACT"); gm && gm[0] >= '1' && gm[0] <= '8') {
         ghost_max_exact = std::atoi(gm);
     }
+    uint64_t gc_prev_vh = prev_vh, gc_prev_lh = prev_lh, gc_prev_cm = prev_cm;
+    uint64_t gc_prev_gh = get_ghost_skipped();
+    double gc_ema_cold = 0.0;
     while (static_cast<int>(res.gen_ids.size()) < params.max_tokens && kv_.pos < opts_.max_seq_len - 8) {
         const int prom_every = weights_.is_tp() ? 64 : 16;
         if (res.decode_steps > 0 && (res.decode_steps % prom_every == 0) &&
@@ -1954,7 +1964,8 @@ Dsv41GenResult Dsv41Engine::generate(
         // Tokens [0..exact_m-1] execute with full exact cold-expert DMA; suffix [exact_m..K] skips
         // suffix-only cold misses and taints dirty_mask. Only tokens strictly < first_dirty are ever accepted.
         int exact_m = 1 + K;
-        if (ghost_cold_on && K >= 1 && weights_.host_expert_count() > 0 && static_cast<int>(confs.size()) == K) {
+        const bool ghost_active = (ghost_mode == 1) || (ghost_mode == 2 && gc_ema_cold >= ghost_min_cold);
+        if (ghost_active && K >= 1 && weights_.host_expert_count() > 0 && static_cast<int>(confs.size()) == K) {
             exact_m = 1; // root t=0 is always certified exact
             double surv = 1.0;
             const int cap_m = std::min(1 + K, ghost_max_exact);
@@ -1981,6 +1992,20 @@ Dsv41GenResult Dsv41Engine::generate(
             uint32_t dm = 0u;
             for (int r = 0; r < static_cast<int>(ws_.size()); ++r) dm |= ws_[r].step_dirty_mask;
             if (dm != 0u) first_dirty = std::max(1, std::min(1 + K, __builtin_ctz(dm)));
+            if (ghost_mode == 2) {
+                uint64_t vh = 0, lh = 0, cm = 0;
+                get_moe_stats(vh, lh, cm);
+                const uint64_t gh = get_ghost_skipped();
+                const uint64_t dc = (cm >= gc_prev_cm) ? (cm - gc_prev_cm) : 0;
+                const uint64_t dgh = (gh >= gc_prev_gh) ? (gh - gc_prev_gh) : 0;
+                const uint64_t dt = (vh >= gc_prev_vh ? vh - gc_prev_vh : 0)
+                                  + (lh >= gc_prev_lh ? lh - gc_prev_lh : 0) + dc + dgh;
+                if (dt > 0) {
+                    const double cr = static_cast<double>(dc + dgh) / static_cast<double>(dt);
+                    gc_ema_cold = 0.5 * gc_ema_cold + 0.5 * cr;
+                }
+                gc_prev_vh = vh; gc_prev_lh = lh; gc_prev_cm = cm; gc_prev_gh = gh;
+            }
         }
         if (fast_greedy) {
             compute_head_argmax_tp4(first_dirty, true, argmax_gids);

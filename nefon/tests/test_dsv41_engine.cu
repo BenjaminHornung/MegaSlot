@@ -358,6 +358,19 @@ int main(int argc, char** argv) {
             compute_kl_metrics(lg_fp32.data(), lg_bf16.data(), engine.config().vocab_size, kl_ar, tv_ar, a1, a2);
             std::printf("[AR_BF16 KL vs FP32 T=6] KL=%.6f p1=%.6f arg_fp32=%d arg_bf16=%d\n", kl_ar, tv_ar, a1, a2);
             engine.set_tp4_ar_bf16(false);
+            // Also check FLAT_MOE=1 vs legacy FLAT_MOE=0 KL in FP32 on the exact same T=6 prompt
+            std::vector<float> lg_leg, lg_leg_bf16;
+            setenv("NEFON_DSV41_FLAT_MOE", "0", 1);
+            engine.reset(); engine.prefill_prompt(pids.data(), (int)pids.size(), lg_leg, false);
+            engine.set_tp4_ar_bf16(true);
+            engine.reset(); engine.prefill_prompt(pids.data(), (int)pids.size(), lg_leg_bf16, false);
+            engine.set_tp4_ar_bf16(false);
+            unsetenv("NEFON_DSV41_FLAT_MOE");
+            double kl_fm=0, tv_fm=0, kl_lbf=0, tv_lbf=0; int32_t af1=0, af2=0, ab1=0, ab2=0;
+            compute_kl_metrics(lg_leg.data(), lg_fp32.data(), engine.config().vocab_size, kl_fm, tv_fm, af1, af2);
+            compute_kl_metrics(lg_leg.data(), lg_leg_bf16.data(), engine.config().vocab_size, kl_lbf, tv_lbf, ab1, ab2);
+            std::printf("[FLAT_MOE KL vs LEG T=6] KL=%.6f p1=%.6f arg_leg=%d arg_flat=%d\n", kl_fm, tv_fm, af1, af2);
+            std::printf("[AR_BF16 KL vs FP32 LEG] KL=%.6f p1=%.6f arg_fp32=%d arg_bf16=%d\n", kl_lbf, tv_lbf, ab1, ab2);
         }
 
         // 2. Cold 1st-pass + warm 2nd-pass on essay (128 tok) + exact greedy parity check (spec vs nospec)
@@ -409,6 +422,8 @@ int main(int argc, char** argv) {
         unsetenv("NEFON_DSV41_FLAT_MOE");
         setenv("NEFON_DSV41_GHOST_COLD", "0", 1);
         run_one("essay_noghost", kProse[1].prompt, gen_len, true);
+        setenv("NEFON_DSV41_GHOST_COLD", "1", 1);
+        run_one("essay_ghost_on", kProse[1].prompt, gen_len, true);
         unsetenv("NEFON_DSV41_GHOST_COLD");
         setenv("NEFON_DSV41_PREGATE", "1", 1);
         run_one("essay_pregate_hc", kProse[1].prompt, gen_len, true);

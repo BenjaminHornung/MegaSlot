@@ -3847,7 +3847,8 @@ __global__ void k_dsv41_resolve_moe_dev(
     int T, int top_k, int E, int H, int inter,
     Dsv41DevMoePlan* __restrict__ plan,
     Dsv41DevMoeMiss* __restrict__ miss,
-    const int32_t* __restrict__ d_exact_prefix
+    const int32_t* __restrict__ d_exact_prefix,
+    bool fill_flat
 ) {
     __shared__ int16_t s_e2u[Dsv41GpuExpertLru::kMaxExperts];
     __shared__ int32_t s_u_exp[Dsv41DevMoePlan::kMaxRoutes];
@@ -3907,17 +3908,20 @@ __global__ void k_dsv41_resolve_moe_dev(
                     if (miss != nullptr && lh < Dsv41DevMoeMiss::kMaxRoutes) miss->lru_hit_exp[lh] = e;
                     ++lh;
                 }
-                const int bi = (mc == 1) ? 0 : 1;
-                s_b_u[bi][s_b_cnt[bi]++] = u;
-                s_f_u[f_cnt] = u;
-                s_f_off[f_cnt] = f_pos;
-                for (int j = 0; j < mc; ++j) {
-                    plan->flat_op.tok_row[f_pos] = s_u_rows[u][j];
-                    plan->flat_op.exp_of_row[f_pos] = f_cnt;
-                    plan->flat_op.row_wt[f_pos] = s_u_wts[u][j];
-                    ++f_pos;
+                if (fill_flat) {
+                    s_f_u[f_cnt] = u;
+                    s_f_off[f_cnt] = f_pos;
+                    for (int j = 0; j < mc; ++j) {
+                        plan->flat_op.tok_row[f_pos] = s_u_rows[u][j];
+                        plan->flat_op.exp_of_row[f_pos] = f_cnt;
+                        plan->flat_op.row_wt[f_pos] = s_u_wts[u][j];
+                        ++f_pos;
+                    }
+                    ++f_cnt;
+                } else {
+                    const int bi = (mc == 1) ? 0 : 1;
+                    s_b_u[bi][s_b_cnt[bi]++] = u;
                 }
-                ++f_cnt;
             } else if (miss != nullptr) {
                 // s_u_rows[u] is strictly ascending in token index [0..T).
                 // If ALL tokens requesting this cold expert lie in the uncertified ghost suffix (>= exact_m),
@@ -3948,14 +3952,18 @@ __global__ void k_dsv41_resolve_moe_dev(
             const uint32_t lsb = dirty_m & (~dirty_m + 1u);
             dirty_m |= (~(lsb - 1u)) & ((T < 32) ? ((1u << T) - 1u) : 0xFFFFFFFFu);
         }
-        s_f_cnt = f_cnt;
-        plan->flat_op.num_exp = f_cnt;
-        plan->flat_op.total_rows = f_pos;
-        for (int bi = 0; bi < 4; ++bi) {
-            const int c = s_b_cnt[bi];
-            plan->n_exp[bi] = c;
-            plan->op_13[bi].count = 2 * c;
-            plan->op_2[bi].count  = c;
+        if (fill_flat) {
+            s_f_cnt = f_cnt;
+            plan->flat_op.num_exp = f_cnt;
+            plan->flat_op.total_rows = f_pos;
+        } else {
+            s_f_cnt = 0;
+            for (int bi = 0; bi < 4; ++bi) {
+                const int c = s_b_cnt[bi];
+                plan->n_exp[bi] = c;
+                plan->op_13[bi].count = 2 * c;
+                plan->op_2[bi].count  = c;
+            }
         }
         if (miss != nullptr) {
             miss->miss_off[m_cnt] = m_pos;
@@ -3969,7 +3977,8 @@ __global__ void k_dsv41_resolve_moe_dev(
     __syncthreads();
 
     // Populate Exl3FlatMoeOp expert pointers & CSR ranges in parallel (zero dummy rows)
-    if (tid < s_f_cnt) {
+    if (fill_flat) {
+        if (tid < s_f_cnt) {
         const int u = s_f_u[tid];
         const uint8_t* ptr = expert_ptrs[s_u_exp[u]];
         plan->flat_op.w1_tr[tid]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w1_tr);
@@ -3983,9 +3992,11 @@ __global__ void k_dsv41_resolve_moe_dev(
         plan->flat_op.w2_svh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w2_svh);
         plan->flat_op.row_off[tid] = s_f_off[tid];
         plan->flat_op.m_cnt[tid]   = s_u_cnt[u];
+        }
+        return;
     }
 
-    // Populate legacy Exl3DevGroupOp descriptors for 2 buckets (opt-out NEFON_DSV41_FLAT_MOE=0)
+    // Populate legacy Exl3DevGroupOp descriptors for 2 buckets (T=1 or opt-out NEFON_DSV41_FLAT_MOE=0)
     const int kBM[2] = {1, T};
     for (int bi = 0; bi < 2; ++bi) {
         const int cnt = s_b_cnt[bi];
@@ -4203,7 +4214,8 @@ void launch_dsv41_moe_dev_shared_and_resolve(
     k_dsv41_resolve_moe_dev<<<1, 128, 0, stream>>>(
         d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
-        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix);
+        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix,
+        (T >= 2) && !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0'));
 }
 
 void launch_dsv41_moe_dev_buckets(
@@ -4223,7 +4235,7 @@ void launch_dsv41_moe_dev_buckets(
     const int b1 = lw.expert_layout.bits_w1;
     const int b2 = lw.expert_layout.bits_w2;
     const char* fm_env = std::getenv("NEFON_DSV41_FLAT_MOE");
-    const bool use_flat = !(fm_env && fm_env[0] == '0');
+    const bool use_flat = (T >= 2) && !(fm_env && fm_env[0] == '0');
     if (use_flat) {
         const int max_e = std::min(Exl3FlatMoeOp::kMaxExp, n_rt);
         const int max_r = std::min(Exl3FlatMoeOp::kMaxRows, n_rt);
@@ -4426,7 +4438,8 @@ void launch_dsv41_moe_forward_dev(
     k_dsv41_resolve_moe_dev<<<1, 128, 0, stream>>>(
         d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
-        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix);
+        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix,
+        (T >= 2) && !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0'));
 
     if (!is_mtp) {
         HF_CUDA_CHECK(cudaEventRecord(ws.ev_resolve, stream));
