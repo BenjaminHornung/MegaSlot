@@ -700,19 +700,22 @@ void exl3_prefill_gemm_hip_db_kernel(
 template <int K_BITS, bool APPLY_WHT_SVH>
 __global__ __launch_bounds__(256)
 void exl3_dequant_wht_svh_f16_kernel(
-    const uint16_t* __restrict__ trellis, // [K/16, N/16, 16 * K_BITS]
-    const half* __restrict__ svh,         // [N]
-    half* __restrict__ w_eff,             // [N, K] row-major FP16
-    int K, int N
+    const uint16_t* __restrict__ trellis, // [K/16, total_N/16, 16 * K_BITS]
+    const half* __restrict__ svh,         // [total_N]
+    half* __restrict__ w_eff,             // [N, K] row-major FP16 (chunk starting at n_offset)
+    int K, int N,
+    int n_offset = 0, int total_N = 0
 ) {
     constexpr int BN = 128;
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8;
     constexpr int TILE_U32 = 8 * K_BITS;
 
-    const int bn = blockIdx.x * BN;
+    const int bn_loc = blockIdx.x * BN;
     const int bk = blockIdx.y * BK;
-    if (bn >= N || bk >= K) return;
+    if (bn_loc >= N || bk >= K) return;
+    const int bn = n_offset + bn_loc;
+    const int full_N = (total_N > 0) ? total_N : N;
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -723,7 +726,7 @@ void exl3_dequant_wht_svh_f16_kernel(
     __shared__ half s_B[BN][STRIDE_K];
 
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
-    const int n_tiles_total = N >> 4;
+    const int n_tiles_total = full_N >> 4;
     const int nt_base = bn >> 4;
     const Dq6LaneMeta m6(lane_id);
 
@@ -820,15 +823,44 @@ void exl3_dequant_wht_svh_f16_kernel(
     }
     __syncthreads();
 
-    // Coalesced uint4 store to w_eff[bn..bn+127, bk..bk+63]
+    // Coalesced uint4 store to w_eff[bn_loc..bn_loc+127, bk..bk+63]
     const int c_w = (tid & 7) << 3;
     const int r_base = tid >> 3;
     #pragma unroll
     for (int rr = 0; rr < 4; ++rr) {
         const int r = r_base + rr * 32;
-        *reinterpret_cast<uint4*>(w_eff + static_cast<size_t>(bn + r) * K + bk + c_w) =
+        *reinterpret_cast<uint4*>(w_eff + static_cast<size_t>(bn_loc + r) * K + bk + c_w) =
             *reinterpret_cast<const uint4*>(&s_B[r][c_w]);
     }
+}
+
+void launch_exl3_dequant_wht_svh_chunk_f16(
+    const Exl3Linear& w,
+    int n_offset,
+    int chunk_n,
+    half* d_w_eff,
+    cudaStream_t stream
+) {
+    if (chunk_n <= 0) return;
+    if (w.trellis == nullptr || w.svh == nullptr || d_w_eff == nullptr) {
+        throw std::runtime_error("launch_exl3_dequant_wht_svh_chunk_f16: null pointer");
+    }
+    if ((w.in_features & 127) != 0 || (w.out_features & 127) != 0 ||
+        (n_offset & 127) != 0 || (chunk_n & 127) != 0 ||
+        n_offset < 0 || n_offset + chunk_n > w.out_features) {
+        throw std::runtime_error("launch_exl3_dequant_wht_svh_chunk_f16: invalid chunk dimensions");
+    }
+    dim3 dq_grid(chunk_n >> 7, w.in_features >> 6);
+    if (w.bits == 4) {
+        exl3_dequant_wht_svh_f16_kernel<4, true><<<dq_grid, 256, 0, stream>>>(
+            w.trellis, w.svh, d_w_eff, w.in_features, chunk_n, n_offset, w.out_features);
+    } else if (w.bits == 6) {
+        exl3_dequant_wht_svh_f16_kernel<6, true><<<dq_grid, 256, 0, stream>>>(
+            w.trellis, w.svh, d_w_eff, w.in_features, chunk_n, n_offset, w.out_features);
+    } else {
+        throw std::runtime_error("launch_exl3_dequant_wht_svh_chunk_f16: unsupported EXL3 bit-width");
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 // Bit-exact FP32 WHT-128 + svh epilogue over cuBLAS FP32 output Y_rot[M, N].
@@ -2632,6 +2664,58 @@ void moe_prefill_shared_swiglu_wht128_kernel(
     *reinterpret_cast<uint2*>(out_rot_f16 + off) = ov;
 }
 
+// Dual-output variant for Shared-Expert LoRA prefill: writes BOTH raw h_act FP16 (for down_A)
+// and WHT-128 rotated (h_act * down_suh) FP16 (for EXL3 shared_down GEMM) in one pass!
+__global__ __launch_bounds__(256)
+void moe_prefill_shared_swiglu_wht128_dual_kernel(
+    const float* __restrict__ gate_f32,
+    const float* __restrict__ up_f32,
+    const half* __restrict__ down_suh,
+    half* __restrict__ out_raw_f16,
+    half* __restrict__ out_rot_f16,
+    int M
+) {
+    constexpr int K = ModelConfig::SHARED_INTERMEDIATE; // 512
+    const int warp = threadIdx.x >> 5; // 0..7
+    const int lane = threadIdx.x & 31; // 0..31
+    const int m    = blockIdx.x * 2 + (warp >> 2);
+    if (m >= M) return;
+    const int col4 = ((warp & 3) << 7) + (lane << 2);
+    const size_t off = static_cast<size_t>(m) * K + col4;
+
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(gate_f32 + off));
+    const float4 uv = __ldg(reinterpret_cast<const float4*>(up_f32 + off));
+    const float a0 = (gv.x / (1.0f + __expf(-gv.x))) * uv.x;
+    const float a1 = (gv.y / (1.0f + __expf(-gv.y))) * uv.y;
+    const float a2 = (gv.z / (1.0f + __expf(-gv.z))) * uv.z;
+    const float a3 = (gv.w / (1.0f + __expf(-gv.w))) * uv.w;
+
+    {
+        uint2 av;
+        const half2 ao0 = __floats2half2_rn(a0, a1);
+        const half2 ao1 = __floats2half2_rn(a2, a3);
+        av.x = *reinterpret_cast<const uint32_t*>(&ao0);
+        av.y = *reinterpret_cast<const uint32_t*>(&ao1);
+        *reinterpret_cast<uint2*>(out_raw_f16 + off) = av;
+    }
+
+    const uint2  sv = __ldg(reinterpret_cast<const uint2*>(down_suh + col4));
+    const half2  s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2  s1 = *reinterpret_cast<const half2*>(&sv.y);
+    float v0 = a0 * __low2float(s0);
+    float v1 = a1 * __high2float(s0);
+    float v2 = a2 * __low2float(s1);
+    float v3 = a3 * __high2float(s1);
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 ov;
+    const half2 o0 = __floats2half2_rn(v0, v1);
+    const half2 o1 = __floats2half2_rn(v2, v3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(out_rot_f16 + off) = ov;
+}
+
 // 100% Deterministic FP32 reduction over the 8 routed FP16 slots + shared expert (ZERO atomicAdd!)
 __global__ __launch_bounds__(256)
 void moe_prefill_reduce8_plus_shared_kernel(
@@ -2835,8 +2919,12 @@ void launch_moe_prefill(
     float* out_f32,
     void* scratch,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cublasHandle_t cublas
 ) {
+    const bool has_shared_lora = moe.shared_lora.active();
+    cublasHandle_t lora_cublas = (cublas != nullptr) ? cublas : g_exl3_prefill_cublas;
+
     const int mode = g_hf_diag_moe_override;
     if (mode != 0 && M >= 16) {
         const bool shared_only = (mode == -1);
@@ -2911,10 +2999,18 @@ void launch_moe_prefill(
         void* lin_scratch = sb.alloc(32ULL << 20);
         launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);
         launch_exl3_linear(x, lin_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, stream);
+        if (has_shared_lora) {
+            launch_shared_lora_gate_up_add(
+                x, moe.shared_lora, sh_gate_f32, sh_up_f32, lin_scratch, M, lora_cublas, stream);
+        }
         const int sh_interm_n = M * ModelConfig::SHARED_INTERMEDIATE;
         moe_prefill_shared_swiglu_kernel<<<(sh_interm_n + 255) / 256, 256, 0, stream>>>(
             sh_gate_f32, sh_up_f32, sh_interm_f16, sh_interm_n);
         launch_exl3_linear(sh_interm_f16, lin_scratch, moe.shared_down, sh_out_f32, nullptr, M, stream);
+        if (has_shared_lora) {
+            launch_shared_lora_down_add(
+                sh_interm_f16, moe.shared_lora, sh_out_f32, lin_scratch, M, lora_cublas, stream);
+        }
 
         const int total_vec = M * (ModelConfig::HIDDEN_SIZE / 4);
         moe_prefill_reducek_plus_shared_kernel<<<(total_vec + 255) / 256, 256, 0, stream>>>(
@@ -2987,6 +3083,9 @@ void launch_moe_prefill(
     auto* sh_gate_f32    = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     auto* sh_up_f32      = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     auto* sh_interm_f16  = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
+    half* sh_h_act_f16   = has_shared_lora
+        ? sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE)
+        : nullptr;
     auto* sh_out_f32     = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE);
     half* sh_xrot = moe_multi_wht
         ? sb.alloc_typed<half>(2ULL * static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE)
@@ -3041,14 +3140,23 @@ void launch_moe_prefill(
         launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);
         launch_exl3_linear(x, lin_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, stream);
     }
+    if (has_shared_lora) {
+        launch_shared_lora_gate_up_add(
+            x, moe.shared_lora, sh_gate_f32, sh_up_f32, lin_scratch, M, lora_cublas, stream);
+    }
     static const bool exl3_cublas_off = []() {
         const char* s = std::getenv("HF_EXL3_CUBLAS");
         return s == nullptr || std::atoi(s) == 0;
     }();
     const bool fused_sh_down = (M >= 32) && exl3_cublas_off;
     if (fused_sh_down) {
-        moe_prefill_shared_swiglu_wht128_kernel<<<(M + 1) / 2, 256, 0, stream>>>(
-            sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_f16, M);
+        if (has_shared_lora) {
+            moe_prefill_shared_swiglu_wht128_dual_kernel<<<(M + 1) / 2, 256, 0, stream>>>(
+                sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_h_act_f16, sh_interm_f16, M);
+        } else {
+            moe_prefill_shared_swiglu_wht128_kernel<<<(M + 1) / 2, 256, 0, stream>>>(
+                sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_f16, M);
+        }
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
         if (M >= 128) {
             dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 127) / 128);
@@ -3085,11 +3193,19 @@ void launch_moe_prefill(
                 sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
         }
 #endif
+        if (has_shared_lora) {
+            launch_shared_lora_down_add(
+                sh_h_act_f16, moe.shared_lora, sh_out_f32, lin_scratch, M, lora_cublas, stream);
+        }
     } else {
         const int sh_interm_n = M * ModelConfig::SHARED_INTERMEDIATE;
         moe_prefill_shared_swiglu_kernel<<<(sh_interm_n + 255) / 256, 256, 0, stream>>>(
             sh_gate_f32, sh_up_f32, sh_interm_f16, sh_interm_n);
         launch_exl3_linear(sh_interm_f16, lin_scratch, moe.shared_down, sh_out_f32, nullptr, M, stream);
+        if (has_shared_lora) {
+            launch_shared_lora_down_add(
+                sh_interm_f16, moe.shared_lora, sh_out_f32, lin_scratch, M, lora_cublas, stream);
+        }
     }
 
     // 5. 100% Deterministic reduction of 8 routed slots + shared expert (ZERO atomicAdd!)

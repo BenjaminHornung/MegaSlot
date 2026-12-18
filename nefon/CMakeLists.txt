@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.23 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.28 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.23 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.28 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -69,6 +69,7 @@ set(NEFON_GPU_SOURCES
     csrc/photon/post_l2_chunker.cu
     csrc/spec_decode/sampler_248k.cu
     csrc/spec_decode/mtp_drafter.cu
+    csrc/spec_decode/mtp_nanospec.cu
     csrc/spec_decode/dfly2_graph_runner.cu
     csrc/inkling2/inkling2_primitives.cu
     csrc/inkling2/inkling2_moe.cu
@@ -171,7 +172,8 @@ if(BUILD_TESTING)
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
-            tests/test_think_gdn_decay.cu tests/test_hip_splitk_fusion.cu
+            tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_think_gdn_decay.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -231,6 +233,11 @@ if(BUILD_TESTING)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
     set_tests_properties(prefix_ring_cache PROPERTIES LABELS "gpu")
 
+    add_executable(test_statetier_imprint tests/test_statetier_imprint.cu)
+    target_link_libraries(test_statetier_imprint PRIVATE nefon_core)
+    add_test(NAME statetier_imprint COMMAND test_statetier_imprint)
+    set_tests_properties(statetier_imprint PROPERTIES LABELS "gpu")
+
     add_executable(test_tier2_hot_tier tests/test_tier2_hot_tier.cu)
     target_link_libraries(test_tier2_hot_tier PRIVATE nefon_core)
     add_test(NAME tier2_hot_tier COMMAND test_tier2_hot_tier)
@@ -253,6 +260,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_mtp_window_ring PRIVATE nefon_core)
     add_test(NAME mtp_window_ring COMMAND test_mtp_window_ring)
     set_tests_properties(mtp_window_ring PROPERTIES LABELS "gpu")
+
+    # NanoSpec sub-vocab INT8 MTP LM-head parity / dedup / FIFO / disabled-noop (GPU).
+    add_executable(test_mtp_nanospec tests/test_mtp_nanospec.cu)
+    target_link_libraries(test_mtp_nanospec PRIVATE nefon_core)
+    add_test(NAME mtp_nanospec COMMAND test_mtp_nanospec)
+    set_tests_properties(mtp_nanospec PROPERTIES LABELS "gpu")
 
     # HIP M=1 Split-K / MoE router epilogue fusion parity (fuse=0 vs fuse=1).
     add_executable(test_hip_splitk_fusion tests/test_hip_splitk_fusion.cu)
@@ -316,6 +329,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_kvarn_kv PRIVATE nefon_core)
     add_test(NAME kvarn_kv COMMAND test_kvarn_kv)
     set_tests_properties(kvarn_kv PROPERTIES LABELS "gpu")
+    add_executable(test_kvarn_pp_scale tests/test_kvarn_pp_scale.cu)
+    target_link_libraries(test_kvarn_pp_scale PRIVATE nefon_core)
+    add_test(NAME kvarn_pp_scale COMMAND test_kvarn_pp_scale)
+    set_tests_properties(kvarn_pp_scale PROPERTIES LABELS "gpu")
     add_executable(test_hip_qsa_parity tests/test_hip_qsa_parity.cu)
     target_link_libraries(test_hip_qsa_parity PRIVATE nefon_core)
     add_test(NAME hip_qsa_parity COMMAND test_hip_qsa_parity)
@@ -329,6 +346,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_qsa_lora PRIVATE nefon_core)
     add_test(NAME qsa_lora COMMAND test_qsa_lora)
     set_tests_properties(qsa_lora PROPERTIES LABELS "gpu")
+
+    # PEFT Shared-Expert LoRA loader + GPU parity across M=1, 4, 32 (rank=0, 32, 64).
+    add_executable(test_shared_expert_lora tests/test_shared_expert_lora.cu)
+    target_link_libraries(test_shared_expert_lora PRIVATE nefon_core)
+    add_test(NAME shared_expert_lora COMMAND test_shared_expert_lora)
+    set_tests_properties(shared_expert_lora PROPERTIES LABELS "gpu")
 
     add_executable(test_inkling2_primitives tests/test_inkling2_primitives.cu)
     target_link_libraries(test_inkling2_primitives PRIVATE nefon_core)
