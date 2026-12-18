@@ -172,6 +172,16 @@ void launch_exl3_linear_prefill(
     bool input_prerotated = false
 );
 
+// Dequantize a 128-aligned row chunk `[n_offset .. n_offset + chunk_n)` of an EXL3 linear
+// with output WHT-128 + svh folded into FP16 `d_w_eff [chunk_n, w.in_features]`.
+void launch_exl3_dequant_wht_svh_chunk_f16(
+    const Exl3Linear& w,
+    int n_offset,
+    int chunk_n,
+    half* d_w_eff,
+    cudaStream_t stream
+);
+
 // Batched Grouped MoE Prefill (M > 8): reads each active 4-bpw expert once per <=16-token group!
 void launch_moe_prefill(
     const half* x,
@@ -179,7 +189,31 @@ void launch_moe_prefill(
     float* out_f32,
     void* scratch,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cublasHandle_t cublas = nullptr
+);
+
+// PEFT Shared-Expert LoRA delta additions (portable CUDA/HIP kernels for M <= MAX_VERIFY_TOK or cublas==nullptr;
+// optional cuBLAS/hipBLAS GEMM for eager prefill M > MAX_VERIFY_TOK).
+void launch_shared_lora_gate_up_add(
+    const half* x_f16,
+    const SharedExpLoraWeights& lora,
+    float* gate_f32,
+    float* up_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas = nullptr,
+    cudaStream_t stream = nullptr
+);
+
+void launch_shared_lora_down_add(
+    const half* h_act_f16,
+    const SharedExpLoraWeights& lora,
+    float* out_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas = nullptr,
+    cudaStream_t stream = nullptr
 );
 
 // Input is ALREADY suh * x -> WHT-128 rotated: decode path for M <= 8, prefill path for M > 8.
@@ -227,6 +261,7 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int fuse_override = -1,
+    cublasHandle_t cublas = nullptr,
     int coprune_layer_idx = -1
 );
 
@@ -242,6 +277,7 @@ void launch_moe_forward(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int fuse_override = -1,
+    cublasHandle_t cublas = nullptr,
     int coprune_layer_idx = -1
 );
 
@@ -422,7 +458,8 @@ void launch_qsa_kvarn_write_and_flush(
     const int32_t* d_past_len,
     int max_tokens,
     kvarn::KVarNMode mode,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int pp_scale_override = -1
 );
 
 void launch_qsa_lora_qkv_add(
@@ -476,7 +513,8 @@ void launch_qsa_forward(
     const int32_t* d_branch_b_idx = nullptr,      // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
     const QsaBatchDesc* batch_desc = nullptr,     // optional continuous-batching per-slot descriptor (M=1..8 independent reqs)
     int kv_base_offset = 0,                       // optional page-aligned KV offset for single-slot prefill into slot s > 0
-    half* idx_raw_override = nullptr              // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
+    half* idx_raw_override = nullptr,             // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
+    int hoist_wht_override = -1                   // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
@@ -515,7 +553,8 @@ void launch_mtp_single_step(
     float* d_out_logits,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int32_t* d_out_tok_i32 = nullptr
 );
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1
