@@ -311,9 +311,30 @@ Dsv41HttpServer::Dsv41HttpServer(
     if (cfg_.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
         cfg_.model_id = "deepseek-v4.1-flash-1214";
     }
+    if (cfg_.vision_max_attachments == 16) {
+        // Default ServerConfig is 16 (sized for smaller Qwen4 requests); agent harnesses like DeepSeek Harness
+        // routinely retain 20-100+ screenshots across long sessions, so raise dsv41's default unless explicitly overridden.
+        cfg_.vision_max_attachments = 128;
+    }
+    if (const char* vm = std::getenv("NEFON_DSV41_VISION_MAX_ATTACHMENTS"); vm && vm[0] >= '1' && vm[0] <= '9') {
+        cfg_.vision_max_attachments = std::max(1, std::atoi(vm));
+    }
+    if (const char* vc = std::getenv("NEFON_DSV41_VISION_CACHE_MB"); vc && vc[0] != '\0') {
+        const long long mb = std::atoll(vc);
+        vision_cache_limit_bytes_ = (mb <= 0) ? 0ULL : (static_cast<size_t>(mb) << 20);
+    }
     if (cfg_.vision_enabled && !cfg_.model_dir.empty() && Dsv41VisionEncoder::has_vision_weights(cfg_.model_dir)) {
         vision_available_ = true;
     }
+}
+
+static uint64_t fnv1a_str(const std::string& s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 Dsv41HttpServer::PreparedVisuals Dsv41HttpServer::prepare_visuals(const Dsv41EncodedPrompt& ep) {
@@ -326,35 +347,127 @@ Dsv41HttpServer::PreparedVisuals Dsv41HttpServer::prepare_visuals(const Dsv41Enc
         throw std::invalid_argument("Vision encoder is disabled or vision weights are missing");
     }
     if (static_cast<int>(ep.image_sources.size()) > cfg_.vision_max_attachments) {
-        throw std::invalid_argument("Too many image attachments");
+        throw std::invalid_argument(
+            "Too many image attachments (got " + std::to_string(ep.image_sources.size()) +
+            ", max " + std::to_string(cfg_.vision_max_attachments) +
+            "; pass --vision-max-attachments to raise)");
     }
     const auto t0 = std::chrono::steady_clock::now();
-    if (!vision_) {
-        vision_ = std::make_unique<Dsv41VisionEncoder>();
-        vision_->load(cfg_.model_dir);
-    }
-    VisualSourcePolicy pol;
-    pol.allow_data_uri = true;
-    pol.allow_http = cfg_.vision_allow_http;
-    pol.allow_local_file = cfg_.vision_allow_local_files;
+    const size_t n_imgs = ep.image_sources.size();
+    std::vector<uint64_t> hashes(n_imgs);
+    std::vector<std::shared_ptr<const Dsv41EncodedImage>> imgs(n_imgs);
+    std::vector<size_t> miss_indices;
+    miss_indices.reserve(n_imgs);
 
-    std::vector<Dsv41EncodedImage> imgs;
-    imgs.reserve(ep.image_sources.size());
-    for (const auto& src : ep.image_sources) {
-        imgs.push_back(vision_->encode_image(src, pol, engine_.weights().gpus()));
+    for (size_t i = 0; i < n_imgs; ++i) hashes[i] = fnv1a_str(ep.image_sources[i]);
+
+    if (vision_cache_limit_bytes_ > 0) {
+        std::lock_guard<std::mutex> clk(vision_cache_mtx_);
+        for (size_t i = 0; i < n_imgs; ++i) {
+            VisionCacheKey k{hashes[i], ep.image_sources[i]};
+            auto it = vision_index_.find(k);
+            if (it != vision_index_.end()) {
+                vision_lru_.splice(vision_lru_.begin(), vision_lru_, it->second);
+                imgs[i] = it->second->img;
+                ++pv.cache_hits;
+            } else {
+                miss_indices.push_back(i);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < n_imgs; ++i) miss_indices.push_back(i);
     }
+
+    // Deduplicate misses within the same request (e.g. identical repeated icons/screenshots).
+    if (!miss_indices.empty()) {
+        VisualSourcePolicy pol;
+        pol.allow_data_uri = true;
+        pol.allow_http = cfg_.vision_allow_http;
+        pol.allow_local_file = cfg_.vision_allow_local_files;
+
+        std::lock_guard<std::mutex> glk(gen_mtx_);
+        if (!vision_) {
+            vision_ = std::make_unique<Dsv41VisionEncoder>();
+            vision_->load(cfg_.model_dir);
+        }
+        std::unordered_map<VisionCacheKey, std::shared_ptr<const Dsv41EncodedImage>, VisionCacheKeyHash> req_seen;
+        for (size_t i : miss_indices) {
+            VisionCacheKey k{hashes[i], ep.image_sources[i]};
+            auto sit = req_seen.find(k);
+            if (sit != req_seen.end()) {
+                imgs[i] = sit->second;
+                ++pv.cache_hits;
+                continue;
+            }
+            // Re-check global cache in case another request encoded this image while we waited for gen_mtx_.
+            if (vision_cache_limit_bytes_ > 0) {
+                std::lock_guard<std::mutex> clk(vision_cache_mtx_);
+                auto it = vision_index_.find(k);
+                if (it != vision_index_.end()) {
+                    vision_lru_.splice(vision_lru_.begin(), vision_lru_, it->second);
+                    imgs[i] = it->second->img;
+                    req_seen.emplace(std::move(k), imgs[i]);
+                    ++pv.cache_hits;
+                    continue;
+                }
+            }
+            auto enc = std::make_shared<Dsv41EncodedImage>(
+                vision_->encode_image(ep.image_sources[i], pol, engine_.weights().gpus()));
+            imgs[i] = enc;
+            ++pv.cache_misses;
+            req_seen.emplace(k, enc);
+            if (vision_cache_limit_bytes_ > 0) {
+                const size_t eb = enc->embeds.size() * sizeof(__nv_bfloat16) + k.src.size();
+                if (eb <= vision_cache_limit_bytes_) {
+                    std::lock_guard<std::mutex> clk(vision_cache_mtx_);
+                    while (vision_cache_bytes_ + eb > vision_cache_limit_bytes_ && !vision_lru_.empty()) {
+                        auto& back = vision_lru_.back();
+                        vision_cache_bytes_ -= back.bytes;
+                        vision_index_.erase(back.key);
+                        vision_lru_.pop_back();
+                    }
+                    auto it = vision_index_.find(k);
+                    if (it != vision_index_.end()) {
+                        vision_cache_bytes_ -= it->second->bytes;
+                        vision_lru_.erase(it->second);
+                        vision_index_.erase(it);
+                    }
+                    vision_lru_.push_front(VisionCacheEntry{std::move(k), enc, eb});
+                    vision_index_[vision_lru_.front().key] = vision_lru_.begin();
+                    vision_cache_bytes_ += eb;
+                }
+            }
+        }
+    }
+
+    if (pv.cache_hits > 0) vision_cache_hits_.fetch_add(static_cast<uint64_t>(pv.cache_hits), std::memory_order_relaxed);
+    if (pv.cache_misses > 0) vision_cache_misses_.fetch_add(static_cast<uint64_t>(pv.cache_misses), std::memory_order_relaxed);
 
     const int32_t img_tid = tok_.image_token_id();
-    const int H = engine_.config().hidden_size;
     size_t img_idx = 0;
-    pv.expanded_ids.reserve(ep.token_ids.size() + imgs.size() * 1024);
+    size_t total_img_toks = 0;
+    size_t total_embed_elems = 0;
+    for (const auto& sp : imgs) {
+        total_img_toks += static_cast<size_t>(sp->plan.num_tokens());
+        total_embed_elems += sp->embeds.size();
+    }
+    const size_t max_seq = static_cast<size_t>(engine_.options().max_seq_len);
+    const size_t est_len = ep.token_ids.size() + total_img_toks - std::min(ep.token_ids.size(), n_imgs);
+    if (est_len >= max_seq) {
+        throw std::invalid_argument(
+            "Prompt with " + std::to_string(n_imgs) + " image(s) expands to " +
+            std::to_string(est_len) + " tokens, exceeding max_context " + std::to_string(max_seq));
+    }
+    pv.expanded_ids.reserve(est_len + 16);
+    pv.override_pos.reserve(total_img_toks);
+    pv.override_rows.reserve(total_embed_elems);
     for (int32_t tid : ep.token_ids) {
         if (tid != img_tid) {
             pv.expanded_ids.push_back(tid);
             continue;
         }
         if (img_idx >= imgs.size()) throw std::invalid_argument("Image placeholder count mismatch");
-        const auto& ei = imgs[img_idx++];
+        const auto& ei = *imgs[img_idx++];
         const int ntok = ei.plan.num_tokens();
         const int start = static_cast<int>(pv.expanded_ids.size());
         for (int k = 0; k < ntok; ++k) {
@@ -363,7 +476,6 @@ Dsv41HttpServer::PreparedVisuals Dsv41HttpServer::prepare_visuals(const Dsv41Enc
         }
         pv.override_rows.insert(pv.override_rows.end(), ei.embeds.begin(), ei.embeds.end());
     }
-    (void)H;
     pv.visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return pv;
 }
@@ -381,7 +493,7 @@ void Dsv41HttpServer::run() {
     svr_->set_read_timeout(600, 0);
     svr_->set_write_timeout(600, 0);
     svr_->set_keep_alive_timeout(30);
-    svr_->set_payload_max_length(64ULL * 1024ULL * 1024ULL);
+    svr_->set_payload_max_length(256ULL * 1024ULL * 1024ULL);
 
     std::string required_api_key;
     if (const char* ak = std::getenv("NEFON_API_KEY"); ak && ak[0] != 0) {
@@ -437,6 +549,9 @@ void Dsv41HttpServer::run() {
             {"features", feats},
             {"busy", busy_.load()},
             {"vision_enabled", vision_available_},
+            {"vision_max_attachments", cfg_.vision_max_attachments},
+            {"vision_cache_hits", vision_cache_hits_.load()},
+            {"vision_cache_misses", vision_cache_misses_.load()},
             {"prefix_cache_entries", engine_.prefix_cache_entries()},
             {"prefix_cache_pinned", engine_.prefix_cache_pinned()},
             {"prefix_cache_mib", std::round(engine_.prefix_cache_bytes() / (1024.0 * 1024.0) * 10.0) / 10.0},
@@ -464,6 +579,8 @@ void Dsv41HttpServer::run() {
         txt += "nefon_dsv41_prefix_cache_bytes " + std::to_string(engine_.prefix_cache_bytes()) + "\n";
         txt += "nefon_dsv41_prefix_cache_entries " + std::to_string(engine_.prefix_cache_entries()) + "\n";
         txt += "nefon_dsv41_prefix_cache_pinned " + std::to_string(engine_.prefix_cache_pinned()) + "\n";
+        txt += "nefon_dsv41_vision_cache_hits_total " + std::to_string(vision_cache_hits_.load()) + "\n";
+        txt += "nefon_dsv41_vision_cache_misses_total " + std::to_string(vision_cache_misses_.load()) + "\n";
         txt += "nefon_dsv41_moe_static_hits_total " + std::to_string(vh) + "\n";
         txt += "nefon_dsv41_moe_lru_hits_total " + std::to_string(lh) + "\n";
         txt += "nefon_dsv41_moe_cold_misses_total " + std::to_string(cm) + "\n";
@@ -507,7 +624,6 @@ void Dsv41HttpServer::run() {
         PreparedVisuals pv;
         try {
             if (!ep.image_sources.empty()) {
-                std::lock_guard<std::mutex> lk(gen_mtx_);
                 pv = prepare_visuals(ep);
             } else {
                 pv.expanded_ids = std::move(ep.token_ids);
@@ -519,13 +635,17 @@ void Dsv41HttpServer::run() {
         }
 
         Dsv41GenParams params;
-        const int req_max = body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer()
+        const int req_max = (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer())
             ? body["max_completion_tokens"].get<int>()
-            : body.value("max_tokens", cfg_.default_max_tokens);
+            : ((body.contains("max_tokens") && body["max_tokens"].is_number_integer())
+                ? body["max_tokens"].get<int>() : cfg_.default_max_tokens);
         params.max_tokens = std::clamp(req_max, 1, cfg_.cap_max_tokens);
-        params.temperature = body.value("temperature", 0.0f);
-        params.top_p = body.value("top_p", 0.95f);
-        params.top_k = body.value("top_k", 40);
+        params.temperature = (body.contains("temperature") && body["temperature"].is_number())
+            ? body["temperature"].get<float>() : 0.0f;
+        params.top_p = (body.contains("top_p") && body["top_p"].is_number())
+            ? body["top_p"].get<float>() : 0.95f;
+        params.top_k = (body.contains("top_k") && body["top_k"].is_number_integer())
+            ? body["top_k"].get<int>() : 40;
         params.use_dspark = engine_.options().enable_dspark;
         params.harness_prefix_tokens = ep.system_prefix_tokens;
 
@@ -790,7 +910,6 @@ void Dsv41HttpServer::run() {
         PreparedVisuals pv;
         try {
             if (!ep.image_sources.empty()) {
-                std::lock_guard<std::mutex> lk(gen_mtx_);
                 pv = prepare_visuals(ep);
             } else {
                 pv.expanded_ids = std::move(ep.token_ids);
@@ -802,10 +921,15 @@ void Dsv41HttpServer::run() {
         }
 
         Dsv41GenParams params;
-        params.max_tokens = std::clamp(ab.value("max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
-        params.temperature = ab.value("temperature", 0.0f);
-        params.top_p = ab.value("top_p", 0.95f);
-        params.top_k = ab.value("top_k", 40);
+        params.max_tokens = std::clamp(
+            (ab.contains("max_tokens") && ab["max_tokens"].is_number_integer()) ? ab["max_tokens"].get<int>() : cfg_.default_max_tokens,
+            1, cfg_.cap_max_tokens);
+        params.temperature = (ab.contains("temperature") && ab["temperature"].is_number())
+            ? ab["temperature"].get<float>() : 0.0f;
+        params.top_p = (ab.contains("top_p") && ab["top_p"].is_number())
+            ? ab["top_p"].get<float>() : 0.95f;
+        params.top_k = (ab.contains("top_k") && ab["top_k"].is_number_integer())
+            ? ab["top_k"].get<int>() : 40;
         params.use_dspark = engine_.options().enable_dspark;
         params.harness_prefix_tokens = ep.system_prefix_tokens;
         std::vector<std::string> stops;

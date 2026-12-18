@@ -6,9 +6,11 @@
 #include "http_server.hpp"
 
 #include <atomic>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace httplib {
@@ -47,12 +49,40 @@ private:
     std::atomic<uint64_t> total_output_tokens_{0};
     std::atomic<uint64_t> total_spec_steps_{0};
     std::atomic<uint64_t> total_spec_accepted_{0};
+    struct VisionCacheKey {
+        uint64_t hash = 0;
+        std::string src;
+        bool operator==(const VisionCacheKey& o) const noexcept {
+            return hash == o.hash && src == o.src;
+        }
+    };
+    struct VisionCacheKeyHash {
+        size_t operator()(const VisionCacheKey& k) const noexcept {
+            return static_cast<size_t>(k.hash);
+        }
+    };
+    struct VisionCacheEntry {
+        VisionCacheKey key;
+        std::shared_ptr<const Dsv41EncodedImage> img;
+        size_t bytes = 0;
+    };
+    std::mutex vision_cache_mtx_;
+    std::list<VisionCacheEntry> vision_lru_;
+    std::unordered_map<VisionCacheKey, std::list<VisionCacheEntry>::iterator, VisionCacheKeyHash> vision_index_;
+    size_t vision_cache_bytes_ = 0;
+    size_t vision_cache_limit_bytes_ = 1024ULL << 20;
+    std::atomic<uint64_t> vision_cache_hits_{0};
+    std::atomic<uint64_t> vision_cache_misses_{0};
+
     struct PreparedVisuals {
         std::vector<int32_t> expanded_ids;
         std::vector<int> override_pos;
         std::vector<__nv_bfloat16> override_rows;
         double visual_ms = 0.0;
+        int cache_hits = 0;
+        int cache_misses = 0;
     };
+    // Safe to call without holding gen_mtx_; acquires gen_mtx_ only when an image cache miss requires GPU encoding.
     PreparedVisuals prepare_visuals(const Dsv41EncodedPrompt& ep);
 };
 
