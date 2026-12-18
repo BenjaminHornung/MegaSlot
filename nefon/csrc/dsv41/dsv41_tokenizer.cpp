@@ -990,6 +990,7 @@ Dsv41EncodedPrompt Dsv41Tokenizer::encode_chat(
     }
 
     PromptBuilder pb;
+    size_t first_user_span_idx = static_cast<size_t>(-1);
     if (opts.add_default_bos_token) pb.append_sp(kBosTok);
 
     const int n_msg = static_cast<int>(merged.size());
@@ -1018,6 +1019,7 @@ Dsv41EncodedPrompt Dsv41Tokenizer::encode_chat(
                 pb.append_lit(to_py_ojson_str(rf));
             }
         } else if (m.role == "user") {
+            if (first_user_span_idx == static_cast<size_t>(-1)) first_user_span_idx = pb.spans.size();
             pb.append_sp(kUserTok);
             auto render_blocks = [&](const std::vector<Dsv41ContentBlock>& blks, bool in_tool) {
                 for (size_t bi = 0; bi < blks.size(); ++bi) {
@@ -1113,8 +1115,10 @@ Dsv41EncodedPrompt Dsv41Tokenizer::encode_chat(
     res.special_spans = std::move(pb.spans);
     res.token_ids.reserve(res.text.size() / 3 + 8);
     size_t cursor = 0;
-    for (const auto& [st, en] : res.special_spans) {
+    for (size_t si = 0; si < res.special_spans.size(); ++si) {
+        const auto& [st, en] = res.special_spans[si];
         if (st > cursor) encode_ordinary(res.text.substr(cursor, st - cursor), res.token_ids);
+        if (si == first_user_span_idx) res.system_prefix_tokens = static_cast<int>(res.token_ids.size());
         const std::string tok = res.text.substr(st, en - st);
         auto it = added_to_id_.find(tok);
         if (it == added_to_id_.end()) {

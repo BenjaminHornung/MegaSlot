@@ -59,6 +59,7 @@ struct Dsv41EncodedPrompt {
     std::vector<std::pair<size_t, size_t>> special_spans; // byte ranges [start, end)
     std::vector<int32_t> token_ids;
     std::vector<std::string> image_sources;
+    int system_prefix_tokens = 0; // exact token count immediately before the first real <|User|> token
 };
 
 class Dsv41Tokenizer {

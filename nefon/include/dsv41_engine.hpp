@@ -39,6 +39,8 @@ struct Dsv41EngineOptions {
     int photon_tail_tokens = 256;
     bool enable_tp = true;
     bool verbose = true;
+    size_t prefix_cache_bytes = 16384ULL << 20; // 0 = disabled (--no-prefix-ring); env NEFON_DSV41_PREFIX_CACHE_MIB overrides
+    std::string session_file;      // optional disk persistence file (--session-resume / --prefix-ring-file)
 };
 
 struct Dsv41GenParams {
@@ -47,6 +49,7 @@ struct Dsv41GenParams {
     float top_p = 0.95f;
     int top_k = 40;
     bool use_dspark = true;
+    int harness_prefix_tokens = 0; // if >= 256 and < N, pin an exact full-ring snapshot at this boundary
     std::vector<int32_t> stop_token_ids;
     std::function<bool(int32_t token_id)> on_token;
 };
@@ -200,6 +203,14 @@ public:
     void clear_prefix_cache();
     size_t prefix_cache_bytes() const { return prefix_cache_bytes_; }
     size_t prefix_cache_entries() const { return prefix_cache_.size(); }
+    size_t prefix_cache_pinned() const {
+        size_t n = 0;
+        for (const auto& sn : prefix_cache_) if (sn.pinned) ++n;
+        return n;
+    }
+    size_t prefix_cache_limit_bytes() const;
+    bool save_prefix_ring_disk(const std::string& path, bool pinned_only = false, size_t max_bytes = 0) const;
+    size_t load_prefix_ring_disk(const std::string& path);
     void set_embed_overrides(std::vector<int> positions, std::vector<__nv_bfloat16> rows_bf16);
     void clear_embed_overrides();
     void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
@@ -368,8 +379,8 @@ private:
     void flush_engram_prefetch();
     void prefetch_engram_reset(int pos0);
     void prefetch_engram_append(int32_t tok);
-    int try_restore_prefix_tp4(const int32_t* tokens, int N, std::vector<float>* out_exact_logits);
-    void save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits);
+    int try_restore_prefix_tp4(const int32_t* tokens, int N, std::vector<float>* out_exact_logits, int max_hit_pos = -1);
+    bool save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits, bool pinned = false);
     void capture_mid_ckpt_tp4(int pos);
 
     Dsv41Tp4Comm tp4_comm_;
@@ -426,6 +437,7 @@ private:
         int pos = 0;
         int dspark_pos = 0;
         bool has_full_rings = false;
+        bool pinned = false;
         int clen[Dsv41KvState::kNumKvSrc] = {};
         int causal_offset[Dsv41KvState::kNumKvSrc] = {};
         bool has_half[Dsv41KvState::kNumKvSrc] = {};
@@ -455,8 +467,10 @@ private:
     std::vector<PrefixRingCkpt> active_mid_ckpts_;
     std::vector<float> live_last_logits_;
     int live_last_logits_pos_ = -1;
+    int live_first_img_pos_ = -1;
     uint64_t prefix_clock_ = 0;
     size_t prefix_cache_bytes_ = 0;
+    uint64_t model_hash_ = 0;
     std::vector<__nv_bfloat16> embed_override_buf_;
     std::unordered_map<int, const __nv_bfloat16*> embed_override_map_;
 };

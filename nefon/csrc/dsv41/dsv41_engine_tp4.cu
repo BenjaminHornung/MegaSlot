@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <cstdlib>
 #include <cstring>
@@ -409,15 +410,24 @@ void Dsv41Engine::clear_prefix_cache() {
     active_mid_ckpts_.clear();
     live_last_logits_.clear();
     live_last_logits_pos_ = -1;
+    live_first_img_pos_ = -1;
     prefix_cache_bytes_ = 0;
 }
 
-static size_t prefix_cache_limit_bytes() {
-    size_t mib = 8192;
+size_t Dsv41Engine::prefix_cache_limit_bytes() const {
+    if (std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') return 0;
     if (const char* e = std::getenv("NEFON_DSV41_PREFIX_CACHE_MIB"); e && e[0] >= '0' && e[0] <= '9') {
-        mib = static_cast<size_t>(std::strtoull(e, nullptr, 10));
+        return static_cast<size_t>(std::strtoull(e, nullptr, 10)) << 20;
     }
-    return mib << 20;
+    return opts_.prefix_cache_bytes;
+}
+
+static size_t dsv41_max_pinned_prefixes() {
+    size_t v = 8;
+    if (const char* e = std::getenv("NEFON_DSV41_MAX_PINNED_PREFIXES"); e && e[0] >= '0' && e[0] <= '9') {
+        v = static_cast<size_t>(std::strtoull(e, nullptr, 10));
+    }
+    return v;
 }
 
 void Dsv41Engine::capture_mid_ckpt_tp4(int pos) {
@@ -441,21 +451,42 @@ void Dsv41Engine::capture_mid_ckpt_tp4(int pos) {
     active_mid_ckpts_.push_back(std::move(ck));
 }
 
-void Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits) {
-    if (!weights_.is_tp() || kv_.pos <= 0 || !tp_kv_[0].comp[0].use_fp4) return;
+bool Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits, bool pinned) {
+    if (!weights_.is_tp() || kv_.pos <= 0 || !tp_kv_[0].comp[0].use_fp4) return false;
     const size_t limit = prefix_cache_limit_bytes();
-    if (limit == 0) return;
-    if (static_cast<int>(token_history_.size()) < kv_.pos) return;
+    if (limit == 0) return false;
+    if (static_cast<int>(token_history_.size()) < kv_.pos) return false;
+    if (live_first_img_pos_ >= 0 && live_first_img_pos_ < kv_.pos) return false;
 
-    for (auto& existing : prefix_cache_) {
+    const size_t max_pin = dsv41_max_pinned_prefixes();
+    auto trim_pinned = [&](size_t keep_idx) {
+        while (prefix_cache_pinned() > max_pin) {
+            size_t oldest = static_cast<size_t>(-1);
+            for (size_t i = 0; i < prefix_cache_.size(); ++i) {
+                if (i == keep_idx || !prefix_cache_[i].pinned) continue;
+                if (oldest == static_cast<size_t>(-1) || prefix_cache_[i].last_use < prefix_cache_[oldest].last_use) oldest = i;
+            }
+            if (oldest == static_cast<size_t>(-1)) break;
+            prefix_cache_[oldest].pinned = false;
+        }
+    };
+
+    for (size_t i = 0; i < prefix_cache_.size(); ++i) {
+        auto& existing = prefix_cache_[i];
         if (existing.pos == kv_.pos &&
             std::memcmp(existing.tokens.data(), token_history_.data(), static_cast<size_t>(kv_.pos) * sizeof(int32_t)) == 0) {
             existing.last_use = ++prefix_clock_;
+            bool newly_pinned = false;
+            if (pinned && max_pin > 0 && !existing.pinned) {
+                existing.pinned = true;
+                newly_pinned = true;
+                trim_pinned(i);
+            }
             if (exact_logits && !exact_logits->empty() && existing.last_logits.empty()) {
                 existing.last_logits = *exact_logits;
                 prefix_cache_bytes_ += existing.last_logits.size() * sizeof(float);
             }
-            return;
+            return newly_pinned;
         }
     }
 
@@ -516,26 +547,48 @@ void Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::ve
             if (ck.pos > 0 && ck.pos < snap.pos) snap.mid_ckpts.push_back(ck);
         }
     }
+    snap.pinned = pinned && (max_pin > 0);
     snap.last_use = ++prefix_clock_;
 
     const size_t sb = snap.total_bytes();
-    if (sb > limit) return;
+    if (sb > limit) return false;
     while (!prefix_cache_.empty() && prefix_cache_bytes_ + sb > limit) {
-        size_t victim = 0;
-        for (size_t i = 1; i < prefix_cache_.size(); ++i) {
-            if (prefix_cache_[i].last_use < prefix_cache_[victim].last_use) victim = i;
+        size_t victim = static_cast<size_t>(-1);
+        for (size_t i = 0; i < prefix_cache_.size(); ++i) {
+            if (prefix_cache_[i].pinned) continue;
+            if (victim == static_cast<size_t>(-1) || prefix_cache_[i].last_use < prefix_cache_[victim].last_use) victim = i;
+        }
+        if (victim == static_cast<size_t>(-1)) {
+            victim = 0;
+            for (size_t i = 1; i < prefix_cache_.size(); ++i) {
+                if (prefix_cache_[i].last_use < prefix_cache_[victim].last_use) victim = i;
+            }
         }
         prefix_cache_bytes_ -= prefix_cache_[victim].total_bytes();
         prefix_cache_.erase(prefix_cache_.begin() + static_cast<ptrdiff_t>(victim));
     }
+    const bool is_pin = snap.pinned;
     prefix_cache_bytes_ += sb;
     prefix_cache_.push_back(std::move(snap));
+    if (is_pin) {
+        trim_pinned(prefix_cache_.size() - 1);
+        if (opts_.verbose) {
+            std::printf("[Dsv41Engine] Pinned harness prefix snapshot pos=%d (%.1f MiB, pinned=%zu/%zu, total=%zu / %.1f MiB)\n",
+                        kv_.pos, sb / (1024.0 * 1024.0), prefix_cache_pinned(), max_pin,
+                        prefix_cache_.size(), prefix_cache_bytes_ / (1024.0 * 1024.0));
+            std::fflush(stdout);
+        }
+    }
+    return is_pin;
 }
 
-int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vector<float>* out_exact_logits) {
+int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vector<float>* out_exact_logits, int max_hit_pos) {
     if (!weights_.is_tp() || N <= 0 || !tp_kv_[0].comp[0].use_fp4) return 0;
+    const int cap_n = (max_hit_pos >= 0) ? std::min(N, max_hit_pos) : N;
+    if (cap_n < 64) return 0;
 
-    if (kv_.pos >= 64 && kv_.pos <= N && kv_.pos <= static_cast<int>(token_history_.size()) &&
+    const bool live_clean = (live_first_img_pos_ < 0 || kv_.pos <= live_first_img_pos_);
+    if (live_clean && kv_.pos >= 64 && kv_.pos <= cap_n && kv_.pos <= static_cast<int>(token_history_.size()) &&
         std::memcmp(token_history_.data(), tokens, static_cast<size_t>(kv_.pos) * sizeof(int32_t)) == 0) {
         if (kv_.pos < N) {
             flush_engram_prefetch();
@@ -543,7 +596,7 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
             live_last_logits_pos_ = -1;
             return kv_.pos;
         }
-        if (kv_.pos == N && out_exact_logits && live_last_logits_pos_ == N && !live_last_logits_.empty()) {
+        if (kv_.pos == N && cap_n == N && out_exact_logits && live_last_logits_pos_ == N && !live_last_logits_.empty()) {
             flush_engram_prefetch();
             *out_exact_logits = live_last_logits_;
             return N;
@@ -555,7 +608,7 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
     int best_pos = 0;
     for (size_t i = 0; i < prefix_cache_.size(); ++i) {
         const auto& sn = prefix_cache_[i];
-        const int lim = std::min(sn.pos, N);
+        const int lim = std::min(sn.pos, cap_n);
         if (lim <= best_pos) continue;
         int lcp = 0;
         while (lcp < lim && sn.tokens[lcp] == tokens[lcp]) ++lcp;
@@ -658,10 +711,285 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
     last_have_cand_ = false;
     live_last_logits_.clear();
     live_last_logits_pos_ = -1;
+    live_first_img_pos_ = -1;
     if (is_full && best_pos == N && out_exact_logits && !sn.last_logits.empty()) {
         *out_exact_logits = sn.last_logits;
     }
     return best_pos;
+}
+
+namespace {
+constexpr uint64_t kDsv41DiskMagic = 0x4E46445634315031ULL;    // "NFDV41P1"
+constexpr uint64_t kDsv41DiskEndMagic = 0x315031345644464EULL;
+struct Dsv41DiskPrefixHeader {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t num_layers;
+    uint32_t hidden_size;
+    uint32_t head_dim;
+    uint32_t sliding_window;
+    uint32_t vocab_size;
+    uint32_t num_entries;
+    uint64_t model_hash;
+};
+} // namespace
+
+bool Dsv41Engine::save_prefix_ring_disk(const std::string& path, bool pinned_only, size_t max_bytes) const {
+    if (!initialized_ || !weights_.is_tp() || path.empty() || prefix_cache_.empty()) return false;
+    if (max_bytes == 0) {
+        size_t mib = 4096;
+        if (const char* e = std::getenv("NEFON_DSV41_SESSION_DISK_MIB"); e && e[0] >= '0' && e[0] <= '9') {
+            mib = static_cast<size_t>(std::strtoull(e, nullptr, 10));
+        }
+        max_bytes = mib << 20;
+    }
+    if (max_bytes == 0) return false;
+    try {
+        std::vector<size_t> order;
+        order.reserve(prefix_cache_.size());
+        for (size_t i = 0; i < prefix_cache_.size(); ++i) {
+            if (pinned_only && !prefix_cache_[i].pinned) continue;
+            order.push_back(i);
+        }
+        if (order.empty()) return false;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            if (prefix_cache_[a].pinned != prefix_cache_[b].pinned) return prefix_cache_[a].pinned > prefix_cache_[b].pinned;
+            return prefix_cache_[a].last_use > prefix_cache_[b].last_use;
+        });
+        std::vector<size_t> keep;
+        size_t total_b = sizeof(Dsv41DiskPrefixHeader) + sizeof(uint64_t);
+        size_t n_pin = 0;
+        for (size_t idx : order) {
+            const size_t sb = prefix_cache_[idx].total_bytes() + 256;
+            if (!keep.empty() && total_b + sb > max_bytes) continue;
+            keep.push_back(idx);
+            total_b += sb;
+            if (prefix_cache_[idx].pinned) ++n_pin;
+        }
+        if (keep.empty()) return false;
+
+        std::filesystem::path p(path);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+        const std::string tmp = path + ".tmp";
+        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
+        if (!os) return false;
+        auto wr = [&](const void* ptr, size_t n) {
+            if (n > 0) os.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(n));
+        };
+        const auto& cfg = weights_.config();
+        Dsv41DiskPrefixHeader hdr{
+            kDsv41DiskMagic, 1u,
+            static_cast<uint32_t>(cfg.num_hidden_layers),
+            static_cast<uint32_t>(cfg.hidden_size),
+            static_cast<uint32_t>(cfg.head_dim),
+            static_cast<uint32_t>(cfg.sliding_window),
+            static_cast<uint32_t>(cfg.vocab_size),
+            static_cast<uint32_t>(keep.size()),
+            model_hash_
+        };
+        wr(&hdr, sizeof(hdr));
+        for (size_t idx : keep) {
+            const auto& sn = prefix_cache_[idx];
+            const uint32_t pos = static_cast<uint32_t>(sn.pos);
+            const uint32_t dsp = static_cast<uint32_t>(sn.dspark_pos);
+            uint32_t flags = 0;
+            if (sn.has_full_rings) flags |= 1u;
+            if (sn.pinned) flags |= 2u;
+            if (!sn.dspark_rings.empty()) flags |= 4u;
+            if (!sn.last_logits.empty()) flags |= 8u;
+            const uint32_t n_mid = static_cast<uint32_t>(sn.mid_ckpts.size());
+            wr(&pos, sizeof(pos));
+            wr(&dsp, sizeof(dsp));
+            wr(&flags, sizeof(flags));
+            wr(&n_mid, sizeof(n_mid));
+            wr(&sn.last_use, sizeof(sn.last_use));
+            wr(sn.tokens.data(), static_cast<size_t>(pos) * sizeof(int32_t));
+            for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+                const uint32_t cl = static_cast<uint32_t>(sn.clen[ks]);
+                const uint32_t co = static_cast<uint32_t>(sn.causal_offset[ks]);
+                const uint32_t hh = sn.has_half[ks] ? 1u : 0u;
+                wr(&cl, sizeof(cl));
+                wr(&co, sizeof(co));
+                wr(&hh, sizeof(hh));
+                if (cl > 0) {
+                    wr(sn.ckv_codes[ks].data(), sn.ckv_codes[ks].size());
+                    wr(sn.ckv_scales[ks].data(), sn.ckv_scales[ks].size());
+                    wr(sn.ik_codes[ks].data(), sn.ik_codes[ks].size());
+                    wr(sn.ik_scales[ks].data(), sn.ik_scales[ks].size());
+                }
+                if (hh) {
+                    const uint32_t has_hbuf = (!sn.half_kvc[ks].empty() && !sn.half_sc[ks].empty()) ? 1u : 0u;
+                    wr(&has_hbuf, sizeof(has_hbuf));
+                    if (has_hbuf) {
+                        wr(sn.half_kvc[ks].data(), sn.half_kvc[ks].size() * sizeof(float));
+                        wr(sn.half_sc[ks].data(), sn.half_sc[ks].size() * sizeof(float));
+                    }
+                }
+            }
+            if (flags & 1u) wr(sn.full_rings.data(), sn.full_rings.size() * sizeof(float));
+            if (flags & 4u) wr(sn.dspark_rings.data(), sn.dspark_rings.size() * sizeof(float));
+            if (flags & 8u) {
+                const uint32_t nlgt = static_cast<uint32_t>(sn.last_logits.size());
+                wr(&nlgt, sizeof(nlgt));
+                wr(sn.last_logits.data(), sn.last_logits.size() * sizeof(float));
+            }
+            for (const auto& ck : sn.mid_ckpts) {
+                const uint32_t cp = static_cast<uint32_t>(ck.pos);
+                wr(&cp, sizeof(cp));
+                wr(ck.rings21.data(), ck.rings21.size() * sizeof(float));
+            }
+        }
+        const uint64_t endm = kDsv41DiskEndMagic;
+        wr(&endm, sizeof(endm));
+        os.flush();
+        if (!os.good()) {
+            os.close();
+            std::filesystem::remove(tmp);
+            return false;
+        }
+        os.close();
+        std::filesystem::rename(tmp, path);
+        if (opts_.verbose) {
+            std::printf("[Dsv41Engine] Saved prefix cache to %s (%zu entries, %zu pinned, %.1f MiB)\n",
+                        path.c_str(), keep.size(), n_pin, total_b / (1024.0 * 1024.0));
+            std::fflush(stdout);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+size_t Dsv41Engine::load_prefix_ring_disk(const std::string& path) {
+    if (!initialized_ || !weights_.is_tp() || path.empty()) return 0;
+    const size_t limit = prefix_cache_limit_bytes();
+    if (limit == 0) return 0;
+    try {
+        std::ifstream is(path, std::ios::binary);
+        if (!is) return 0;
+        auto rd = [&](void* ptr, size_t n) -> bool {
+            if (n == 0) return true;
+            return static_cast<bool>(is.read(reinterpret_cast<char*>(ptr), static_cast<std::streamsize>(n)));
+        };
+        Dsv41DiskPrefixHeader hdr{};
+        if (!rd(&hdr, sizeof(hdr))) return 0;
+        const auto& cfg = weights_.config();
+        if (hdr.magic != kDsv41DiskMagic || hdr.version != 1u ||
+            hdr.num_layers != static_cast<uint32_t>(cfg.num_hidden_layers) ||
+            hdr.hidden_size != static_cast<uint32_t>(cfg.hidden_size) ||
+            hdr.head_dim != static_cast<uint32_t>(cfg.head_dim) ||
+            hdr.sliding_window != static_cast<uint32_t>(cfg.sliding_window) ||
+            hdr.vocab_size != static_cast<uint32_t>(cfg.vocab_size) ||
+            hdr.model_hash != model_hash_ || hdr.num_entries > 4096u) {
+            if (opts_.verbose) std::printf("[Dsv41Engine] Ignoring stale/incompatible prefix cache %s\n", path.c_str());
+            return 0;
+        }
+        const size_t ring_elems = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim;
+        const size_t n21 = static_cast<size_t>(std::min(21, cfg.num_hidden_layers));
+        std::vector<HostPrefixSnapshot> parsed;
+        parsed.reserve(hdr.num_entries);
+        for (uint32_t ei = 0; ei < hdr.num_entries; ++ei) {
+            uint32_t pos = 0, dsp = 0, flags = 0, n_mid = 0;
+            uint64_t lu = 0;
+            if (!rd(&pos, sizeof(pos)) || !rd(&dsp, sizeof(dsp)) || !rd(&flags, sizeof(flags)) ||
+                !rd(&n_mid, sizeof(n_mid)) || !rd(&lu, sizeof(lu))) return 0;
+            if (pos == 0 || pos > static_cast<uint32_t>(opts_.max_seq_len) || n_mid > 2048u) return 0;
+            HostPrefixSnapshot sn;
+            sn.pos = static_cast<int>(pos);
+            sn.dspark_pos = static_cast<int>(dsp);
+            sn.has_full_rings = (flags & 1u) != 0u;
+            sn.pinned = (flags & 2u) != 0u;
+            sn.last_use = lu;
+            sn.tokens.resize(pos);
+            if (!rd(sn.tokens.data(), static_cast<size_t>(pos) * sizeof(int32_t))) return 0;
+            for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+                uint32_t cl = 0, co = 0, hh = 0;
+                if (!rd(&cl, sizeof(cl)) || !rd(&co, sizeof(co)) || !rd(&hh, sizeof(hh))) return 0;
+                if (cl > pos) return 0;
+                sn.clen[ks] = static_cast<int>(cl);
+                sn.causal_offset[ks] = static_cast<int>(co);
+                sn.has_half[ks] = (hh != 0u);
+                if (cl > 0) {
+                    sn.ckv_codes[ks].resize(static_cast<size_t>(cl) * kDsv41CkvCodeBytes);
+                    sn.ckv_scales[ks].resize(static_cast<size_t>(cl) * kDsv41CkvScaleBytes);
+                    sn.ik_codes[ks].resize(static_cast<size_t>(cl) * kDsv41IkCodeBytes);
+                    sn.ik_scales[ks].resize(static_cast<size_t>(cl) * kDsv41IkScaleBytes);
+                    if (!rd(sn.ckv_codes[ks].data(), sn.ckv_codes[ks].size()) ||
+                        !rd(sn.ckv_scales[ks].data(), sn.ckv_scales[ks].size()) ||
+                        !rd(sn.ik_codes[ks].data(), sn.ik_codes[ks].size()) ||
+                        !rd(sn.ik_scales[ks].data(), sn.ik_scales[ks].size())) return 0;
+                }
+                if (hh) {
+                    uint32_t has_hbuf = 0;
+                    if (!rd(&has_hbuf, sizeof(has_hbuf))) return 0;
+                    if (has_hbuf) {
+                        sn.half_kvc[ks].resize(cfg.head_dim);
+                        sn.half_sc[ks].resize(cfg.head_dim);
+                        if (!rd(sn.half_kvc[ks].data(), sn.half_kvc[ks].size() * sizeof(float)) ||
+                            !rd(sn.half_sc[ks].data(), sn.half_sc[ks].size() * sizeof(float))) return 0;
+                    }
+                }
+            }
+            if (flags & 1u) {
+                sn.full_rings.resize(static_cast<size_t>(cfg.num_hidden_layers) * ring_elems);
+                if (!rd(sn.full_rings.data(), sn.full_rings.size() * sizeof(float))) return 0;
+            }
+            if (flags & 4u) {
+                sn.dspark_rings.resize(3 * ring_elems);
+                if (!rd(sn.dspark_rings.data(), sn.dspark_rings.size() * sizeof(float))) return 0;
+            }
+            if (flags & 8u) {
+                uint32_t nlgt = 0;
+                if (!rd(&nlgt, sizeof(nlgt)) || nlgt != static_cast<uint32_t>(cfg.vocab_size)) return 0;
+                sn.last_logits.resize(nlgt);
+                if (!rd(sn.last_logits.data(), sn.last_logits.size() * sizeof(float))) return 0;
+            }
+            sn.mid_ckpts.resize(n_mid);
+            for (uint32_t ci = 0; ci < n_mid; ++ci) {
+                uint32_t cp = 0;
+                if (!rd(&cp, sizeof(cp)) || cp == 0 || cp >= pos) return 0;
+                sn.mid_ckpts[ci].pos = static_cast<int>(cp);
+                sn.mid_ckpts[ci].rings21.resize(n21 * ring_elems);
+                if (!rd(sn.mid_ckpts[ci].rings21.data(), sn.mid_ckpts[ci].rings21.size() * sizeof(float))) return 0;
+            }
+            parsed.push_back(std::move(sn));
+        }
+        uint64_t endm = 0;
+        if (!rd(&endm, sizeof(endm)) || endm != kDsv41DiskEndMagic) return 0;
+
+        size_t loaded = 0, loaded_pin = 0, added_b = 0;
+        for (auto& sn : parsed) {
+            bool dup = false;
+            for (auto& ex : prefix_cache_) {
+                if (ex.pos == sn.pos && std::memcmp(ex.tokens.data(), sn.tokens.data(), static_cast<size_t>(sn.pos) * sizeof(int32_t)) == 0) {
+                    if (sn.pinned) ex.pinned = true;
+                    if (ex.last_logits.empty() && !sn.last_logits.empty()) {
+                        prefix_cache_bytes_ += sn.last_logits.size() * sizeof(float);
+                        ex.last_logits = std::move(sn.last_logits);
+                    }
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const size_t sb = sn.total_bytes();
+            if (prefix_cache_bytes_ + sb > limit) continue;
+            if (sn.last_use > prefix_clock_) prefix_clock_ = sn.last_use;
+            if (sn.pinned) ++loaded_pin;
+            prefix_cache_bytes_ += sb;
+            added_b += sb;
+            prefix_cache_.push_back(std::move(sn));
+            ++loaded;
+        }
+        if (opts_.verbose && loaded > 0) {
+            std::printf("[Dsv41Engine] Loaded prefix cache from %s (%zu entries, %zu pinned, %.1f MiB)\n",
+                        path.c_str(), loaded, loaded_pin, added_b / (1024.0 * 1024.0));
+            std::fflush(stdout);
+        }
+        return loaded;
+    } catch (...) {
+        return 0;
+    }
 }
 
 void Dsv41Engine::release_tp4() {
@@ -1736,7 +2064,7 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
         run_layer_range_tp4(0, 21, tb, pos_start + c0, false, /*need_cand_out=*/is_last_chunk);
         record_pf_hist_ = false;
         const int end_pos = pos_start + c0 + tb;
-        if (!is_last_chunk && (end_pos & 1) == 0 && (end_pos % 4096 == 0)) {
+        if (!is_last_chunk && (end_pos & 1) == 0 && (end_pos % 2048 == 0)) {
             capture_mid_ckpt_tp4(end_pos);
         }
         tb_last = tb;

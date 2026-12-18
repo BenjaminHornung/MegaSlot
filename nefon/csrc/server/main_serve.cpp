@@ -90,6 +90,18 @@ int main(int argc, char** argv) {
             if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
                 dopt.photon_tail_tokens = opt.ecfg.photon_front_exact;
             }
+            dopt.prefix_cache_bytes = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    dopt.session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0]) dopt.session_file = std::string(xdg) + "/nefon/dsv41_session.bin";
+                    else if (home && home[0]) dopt.session_file = std::string(home) + "/.cache/nefon/dsv41_session.bin";
+                    else dopt.session_file = "/tmp/nefon_dsv41_session.bin";
+                }
+            }
             engine.init(opt.model_dir, dopt);
 
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {

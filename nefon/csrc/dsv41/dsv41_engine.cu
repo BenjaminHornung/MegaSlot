@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <stdexcept>
 
@@ -408,6 +409,13 @@ void Dsv41Engine::release() {
 void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& opts) {
     release();
     opts_ = opts;
+    {
+        std::string canon = model_dir;
+        try { canon = std::filesystem::weakly_canonical(model_dir).string(); } catch (...) {}
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : canon) { h ^= c; h *= 1099511628211ULL; }
+        model_hash_ = h;
+    }
 
     Dsv41LoadOptions lopt;
     lopt.gpus = opts.gpus;
@@ -655,6 +663,7 @@ void Dsv41Engine::reset() {
     active_mid_ckpts_.clear();
     live_last_logits_.clear();
     live_last_logits_pos_ = -1;
+    live_first_img_pos_ = -1;
     std::fill(last_topk_cnt_per_gpu_.begin(), last_topk_cnt_per_gpu_.end(), 0);
     last_have_cand_ = false;
 }
@@ -1809,30 +1818,56 @@ Dsv41GenResult Dsv41Engine::generate(
     const auto& cfg = weights_.config();
     const int vocab = cfg.vocab_size;
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    const int N_prompt = static_cast<int>(prompt_tokens.size());
+    const bool no_imgs = embed_override_map_.empty();
+    int min_ov_pos = N_prompt;
+    if (!no_imgs) {
+        for (const auto& kvp : embed_override_map_) {
+            if (kvp.first < min_ov_pos) min_ov_pos = kvp.first;
+        }
+    }
     const bool use_pcache = weights_.is_tp() &&
         !(std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') &&
-        prompt_tokens.size() >= 64 && embed_override_map_.empty();
+        prefix_cache_limit_bytes() > 0 && N_prompt >= 64;
 
     const auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
     int p_hit = 0;
-    if (use_pcache) {
-        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()), &logits);
+    if (use_pcache && (no_imgs || min_ov_pos >= 64)) {
+        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, &logits, no_imgs ? -1 : min_ov_pos);
     }
     res.cached_prompt_tokens = p_hit;
+    int cur_done = p_hit;
     if (p_hit == 0) {
         reset();
-        res.used_photon = prefill_prompt(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()), logits, opts_.enable_photon);
-    } else if (p_hit < static_cast<int>(prompt_tokens.size())) {
-        res.used_photon = prefill_prompt(prompt_tokens.data() + p_hit,
-                                         static_cast<int>(prompt_tokens.size()) - p_hit, logits, opts_.enable_photon);
     }
-    if (weights_.is_tp() && !logits.empty()) {
+    // Pin an exact 40-layer snapshot at the [system + tools] harness boundary so every new chat
+    // with the same harness starts warm (~2 ms restore), even when the user message is short or multimodal.
+    const int hp = params.harness_prefix_tokens;
+    const bool do_harness_split = use_pcache && hp >= 256 && hp < N_prompt && hp <= min_ov_pos && cur_done < hp;
+    if (do_harness_split) {
+        prefill_prompt(prompt_tokens.data() + cur_done, hp - cur_done, logits, opts_.enable_photon);
+        const bool newly_pinned = save_prefix_snapshot_tp4(/*include_mid_ckpts=*/true, /*exact_logits=*/nullptr, /*pinned=*/true);
+        if (newly_pinned && !opts_.session_file.empty()) {
+            (void)save_prefix_ring_disk(opts_.session_file + ".harness", /*pinned_only=*/true, /*max_bytes=*/1024ULL << 20);
+        }
+        cur_done = hp;
+    }
+    if (cur_done < N_prompt) {
+        res.used_photon = prefill_prompt(prompt_tokens.data() + cur_done, N_prompt - cur_done, logits, opts_.enable_photon);
+    }
+    if (!no_imgs && (live_first_img_pos_ < 0 || min_ov_pos < live_first_img_pos_)) {
+        live_first_img_pos_ = min_ov_pos;
+    }
+    if (weights_.is_tp() && no_imgs && !logits.empty()) {
         live_last_logits_ = logits;
-        live_last_logits_pos_ = static_cast<int>(prompt_tokens.size());
+        live_last_logits_pos_ = N_prompt;
+    } else if (!no_imgs) {
+        live_last_logits_.clear();
+        live_last_logits_pos_ = -1;
     }
-    if (use_pcache && prompt_tokens.size() >= 256 && p_hit < static_cast<int>(prompt_tokens.size())) {
-        save_prefix_snapshot_tp4(/*include_mid_ckpts=*/true, &logits);
+    if (use_pcache && no_imgs && N_prompt >= 64 && p_hit < N_prompt) {
+        save_prefix_snapshot_tp4(/*include_mid_ckpts=*/true, &logits, /*pinned=*/false);
     }
     if (std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
         if (prompt_tokens.size() <= 2048) {
@@ -2096,8 +2131,8 @@ Dsv41GenResult Dsv41Engine::generate(
 
     const auto t_dec1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
-    if (use_pcache && !res.aborted && kv_.pos >= 256 && kv_.pos > static_cast<int>(prompt_tokens.size())) {
-        save_prefix_snapshot_tp4(/*include_mid_ckpts=*/false, nullptr);
+    if (use_pcache && no_imgs && !res.aborted && kv_.pos >= 64 && kv_.pos > N_prompt) {
+        save_prefix_snapshot_tp4(/*include_mid_ckpts=*/false, nullptr, /*pinned=*/false);
     }
     return res;
 }

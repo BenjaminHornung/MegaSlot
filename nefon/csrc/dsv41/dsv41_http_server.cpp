@@ -438,7 +438,10 @@ void Dsv41HttpServer::run() {
             {"busy", busy_.load()},
             {"vision_enabled", vision_available_},
             {"prefix_cache_entries", engine_.prefix_cache_entries()},
+            {"prefix_cache_pinned", engine_.prefix_cache_pinned()},
             {"prefix_cache_mib", std::round(engine_.prefix_cache_bytes() / (1024.0 * 1024.0) * 10.0) / 10.0},
+            {"prefix_cache_limit_mib", std::round(engine_.prefix_cache_limit_bytes() / (1024.0 * 1024.0) * 10.0) / 10.0},
+            {"session_resume", !engine_.options().session_file.empty()},
             {"vram_used_gib", tot_b ? (std::round((tot_b - free_b) / 10737418.24) / 100.0) : 0.0},
             {"requests", total_requests_.load()},
             {"prompt_tokens", total_prompt_tokens_.load()},
@@ -459,6 +462,8 @@ void Dsv41HttpServer::run() {
         txt += "nefon_dsv41_spec_steps_total " + std::to_string(total_spec_steps_.load()) + "\n";
         txt += "nefon_dsv41_spec_accepted_total " + std::to_string(total_spec_accepted_.load()) + "\n";
         txt += "nefon_dsv41_prefix_cache_bytes " + std::to_string(engine_.prefix_cache_bytes()) + "\n";
+        txt += "nefon_dsv41_prefix_cache_entries " + std::to_string(engine_.prefix_cache_entries()) + "\n";
+        txt += "nefon_dsv41_prefix_cache_pinned " + std::to_string(engine_.prefix_cache_pinned()) + "\n";
         txt += "nefon_dsv41_moe_static_hits_total " + std::to_string(vh) + "\n";
         txt += "nefon_dsv41_moe_lru_hits_total " + std::to_string(lh) + "\n";
         txt += "nefon_dsv41_moe_cold_misses_total " + std::to_string(cm) + "\n";
@@ -522,6 +527,7 @@ void Dsv41HttpServer::run() {
         params.top_p = body.value("top_p", 0.95f);
         params.top_k = body.value("top_k", 40);
         params.use_dspark = engine_.options().enable_dspark;
+        params.harness_prefix_tokens = ep.system_prefix_tokens;
 
         std::vector<std::string> stops;
         if (body.contains("stop")) {
@@ -801,6 +807,7 @@ void Dsv41HttpServer::run() {
         params.top_p = ab.value("top_p", 0.95f);
         params.top_k = ab.value("top_k", 40);
         params.use_dspark = engine_.options().enable_dspark;
+        params.harness_prefix_tokens = ep.system_prefix_tokens;
         std::vector<std::string> stops;
         if (ab.contains("stop_sequences") && ab["stop_sequences"].is_array()) {
             for (const auto& s : ab["stop_sequences"]) if (s.is_string()) stops.push_back(s.get<std::string>());
@@ -867,7 +874,7 @@ void Dsv41HttpServer::run() {
                 {"stop_sequence", nullptr},
                 {"usage", {
                     {"input_tokens", uncached},
-                    {"cache_creation_input_tokens", 0},
+                    {"cache_creation_input_tokens", (prompt_ids.size() >= 64 && uncached > 0) ? uncached : 0},
                     {"cache_read_input_tokens", r.cached_prompt_tokens},
                     {"output_tokens", r.gen_ids.size()}
                 }}
@@ -965,10 +972,17 @@ void Dsv41HttpServer::run() {
                     total_output_tokens_.fetch_add(r.gen_ids.size());
 
                     const std::string sr = (tc_cnt > 0) ? "tool_use" : (hit_stop_seq ? "stop_sequence" : (r.finish_reason == "length" ? "max_tokens" : "end_turn"));
+                    const size_t uncached_s = (prompt_ids.size() > static_cast<size_t>(r.cached_prompt_tokens))
+                        ? (prompt_ids.size() - static_cast<size_t>(r.cached_prompt_tokens)) : 0;
                     qev("message_delta", {
                         {"type", "message_delta"},
                         {"delta", {{"stop_reason", sr}, {"stop_sequence", nullptr}}},
-                        {"usage", {{"output_tokens", r.gen_ids.size()}, {"cache_read_input_tokens", r.cached_prompt_tokens}}}
+                        {"usage", {
+                            {"input_tokens", uncached_s},
+                            {"cache_creation_input_tokens", (prompt_ids.size() >= 64 && uncached_s > 0) ? uncached_s : 0},
+                            {"cache_read_input_tokens", r.cached_prompt_tokens},
+                            {"output_tokens", r.gen_ids.size()}
+                        }}
                     });
                     qev("message_stop", {{"type", "message_stop"}});
                     {
@@ -1016,10 +1030,27 @@ void Dsv41HttpServer::run() {
             });
     });
 
-    std::printf("[nefon-serve] DeepSeek-V4.1 HTTP server listening on http://%s:%d (auth=%s, sse_keepalive=15s)\n",
-                cfg_.host.c_str(), cfg_.port, required_api_key.empty() ? "disabled" : "NEFON_API_KEY");
+    const std::string sf = engine_.options().session_file;
+    if (!sf.empty()) {
+        std::lock_guard<std::mutex> lk(gen_mtx_);
+        (void)engine_.load_prefix_ring_disk(sf);
+        (void)engine_.load_prefix_ring_disk(sf + ".harness");
+    }
+
+    std::printf("[nefon-serve] DeepSeek-V4.1 HTTP server listening on http://%s:%d (auth=%s, sse_keepalive=15s, prefix_cache=%.1f GiB, session_resume=%s)\n",
+                cfg_.host.c_str(), cfg_.port, required_api_key.empty() ? "disabled" : "NEFON_API_KEY",
+                engine_.prefix_cache_limit_bytes() / (1024.0 * 1024.0 * 1024.0),
+                sf.empty() ? "off" : sf.c_str());
     std::fflush(stdout);
     svr_->listen(cfg_.host, cfg_.port);
+
+    if (!sf.empty()) {
+        std::lock_guard<std::mutex> lk(gen_mtx_);
+        (void)engine_.save_prefix_ring_disk(sf);
+        if (engine_.prefix_cache_pinned() > 0) {
+            (void)engine_.save_prefix_ring_disk(sf + ".harness", /*pinned_only=*/true, /*max_bytes=*/1024ULL << 20);
+        }
+    }
 }
 
 } // namespace dsv41
