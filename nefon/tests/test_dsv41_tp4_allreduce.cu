@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -57,8 +58,72 @@ int main() {
                 md = std::max(md, std::fabs(got[i] - ref));
             }
         }
-        std::printf("[%s] TP4 AllReduce T=%d exactness (max_diff=%.2e)\n", md == 0.0f ? "PASS" : "FAIL", T, md);
-        if (md != 0.0f) return 1;
+        const char* bf16_env = std::getenv("NEFON_DSV41_AR_BF16");
+        const float tol = (bf16_env && bf16_env[0] == '1') ? 2.0e-2f : 0.0f;
+        std::printf("[%s] TP4 AllReduce T=%d exactness (max_diff=%.2e, tol=%.1e)\n", md <= tol ? "PASS" : "FAIL", T, md, tol);
+        if (md > tol) return 1;
+    }
+
+    // 1b. Fused AllReduce + HyperConnection post-residual with asymmetric comb[t, k, s]
+    {
+        const int T = 6;
+        const int hc = 4;
+        float *d_h[4] = {}, *d_post[4] = {}, *d_comb[4] = {};
+        std::vector<float> h_h0(T * hc * H), h_post(T * hc), h_comb(T * hc * hc);
+        for (float& v : h_h0) v = ud(rng);
+        for (float& v : h_post) v = ud(rng);
+        // Deliberately asymmetric comb so ct[k*4+s] != ct[s*4+k]
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < hc; ++k) {
+                for (int s = 0; s < hc; ++s) {
+                    h_comb[(t * hc + k) * hc + s] = (k == s ? 0.5f : 0.1f * (k + 1) - 0.03f * (s + 1)) + 0.01f * t;
+                }
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaMalloc(&d_h[r], h_h0.size() * 4));
+            HF_CUDA_CHECK(cudaMalloc(&d_post[r], h_post.size() * 4));
+            HF_CUDA_CHECK(cudaMalloc(&d_comb[r], h_comb.size() * 4));
+            HF_CUDA_CHECK(cudaMemcpy(d_h[r], h_h0.data(), h_h0.size() * 4, cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_post[r], h_post.data(), h_post.size() * 4, cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(d_comb[r], h_comb.data(), h_comb.size() * 4, cudaMemcpyHostToDevice));
+        }
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            comm.allreduce_hc_post_f32(r, d_in[r], d_h[r], d_post[r], d_comb[r], T, hc, streams[r]);
+        }
+        float md_hc = 0.0f;
+        float md_rank = 0.0f;
+        std::vector<float> got0;
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaStreamSynchronize(streams[r]));
+            std::vector<float> got(h_h0.size());
+            HF_CUDA_CHECK(cudaMemcpy(got.data(), d_h[r], got.size() * 4, cudaMemcpyDeviceToHost));
+            if (r == 0) got0 = got;
+            for (int t = 0; t < T; ++t) {
+                for (int d = 0; d < H; ++d) {
+                    const int idx = t * H + d;
+                    float y = ((h_in[0][idx] + h_in[1][idx]) + h_in[2][idx]) + h_in[3][idx];
+                    for (int s = 0; s < hc; ++s) {
+                        float ref = h_post[t * hc + s] * y;
+                        for (int k = 0; k < hc; ++k) {
+                            ref += h_comb[(t * hc + k) * hc + s] * h_h0[(t * hc + k) * H + d];
+                        }
+                        int out_i = (t * hc + s) * H + d;
+                        md_hc = std::max(md_hc, std::fabs(got[out_i] - ref));
+                        md_rank = std::max(md_rank, std::fabs(got[out_i] - got0[out_i]));
+                    }
+                }
+            }
+            cudaFree(d_h[r]); cudaFree(d_post[r]); cudaFree(d_comb[r]);
+        }
+        const char* bf16_env = std::getenv("NEFON_DSV41_AR_BF16");
+        const float tol = (bf16_env && bf16_env[0] == '1') ? 2.0e-2f : 1.0e-5f;
+        std::printf("[%s] TP4 AllReduce+HC_post T=%d asymmetric comb (max_diff=%.2e, rank_diff=%.2e, tol=%.1e)\n",
+                    (md_hc <= tol && md_rank == 0.0f) ? "PASS" : "FAIL", T, md_hc, md_rank, tol);
+        if (md_hc > tol || md_rank != 0.0f) return 1;
     }
 
     // 2. CUDA Graph replay parity (80 back-to-back AllReduces = full 40-layer forward)

@@ -38,7 +38,7 @@ public:
 
     // Fused AllReduce + HyperConnection post-residual update:
     //   y[t, d] = sum_r d_in_r[t, d]
-    //   h[t, s, d] = post[t, s] * y[t, d] + sum_k comb[t, s, k] * h[t, k, d]
+    //   h[t, s, d] = post[t, s] * y[t, d] + sum_k comb[t, k, s] * h[t, k, d]
     void allreduce_hc_post_f32(
         int rank, const float* d_in, float* d_h,
         const float* d_post, const float* d_comb,

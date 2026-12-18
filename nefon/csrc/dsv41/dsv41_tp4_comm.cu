@@ -180,7 +180,7 @@ __global__ void k_dsv41_tp4_allreduce(
                     for (int s = 0; s < 4; ++s) {
                         float r = pt[s] * vals[j];
                         #pragma unroll
-                        for (int k = 0; k < 4; ++k) r += ct[s * 4 + k] * hv[k];
+                        for (int k = 0; k < 4; ++k) r += ct[k * 4 + s] * hv[k];
                         ht[s * H] = r;
                     }
                 }
@@ -235,7 +235,7 @@ __global__ void k_dsv41_tp4_allreduce(
                     for (int s = 0; s < 4; ++s) {
                         float r = pt[s] * vals[j];
                         #pragma unroll
-                        for (int k = 0; k < 4; ++k) r += ct[s * 4 + k] * hv[k];
+                        for (int k = 0; k < 4; ++k) r += ct[k * 4 + s] * hv[k];
                         ht[s * H] = r;
                     }
                 }
