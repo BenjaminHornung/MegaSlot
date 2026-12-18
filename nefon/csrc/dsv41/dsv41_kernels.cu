@@ -43,9 +43,32 @@ void Dsv41GpuExpertLru::init(int dev, size_t total_bytes, size_t per_slot_bytes)
         HF_CUDA_CHECK(cudaEventCreateWithFlags(&ready_events[s], cudaEventDisableTiming));
         HF_CUDA_CHECK(cudaEventCreateWithFlags(&done_events[s], cudaEventDisableTiming));
     }
-    key_to_slot.assign(kMaxLayers * kMaxExperts, -1);
+    const char* s3_env = std::getenv("NEFON_DSV41_S3FIFO");
+    const bool en_s3 = !(s3_env && s3_env[0] == '0');
+    init_meta_only(capacity, en_s3);
+}
+
+void Dsv41GpuExpertLru::init_meta_only(int cap, bool enable_s3fifo) {
+    capacity = std::max(0, cap);
+    prev.assign(capacity, -1);
+    next.assign(capacity, -1);
+    slot_key.assign(capacity, 0xFFFFFFFFu);
+    key_to_slot.assign(kMaxLayers * kMaxExperts, int16_t(-1));
     count = 0;
     head = tail = -1;
+    use_s3fifo = enable_s3fifo && (capacity >= 16);
+    s_cap = use_s3fifo ? std::min(capacity - 4, std::max(capacity >= 64 ? 16 : 8, capacity / 6)) : 0;
+    m_cap = use_s3fifo ? (capacity - s_cap) : 0;
+    q_s.assign(capacity, -1);
+    q_m.assign(capacity, -1);
+    slot_freq.assign(capacity, 0);
+    ghost_ring.assign(kGhostCap, -1);
+    ghost_set.assign(kMaxLayers * kMaxExperts, 0);
+    freq_table.assign(kMaxLayers * kMaxExperts, 0);
+    s_head = s_tail = s_cnt = 0;
+    m_head = m_tail = m_cnt = 0;
+    ghost_head = ghost_cnt = 0;
+    freq_bumps = 0;
 }
 
 void Dsv41GpuExpertLru::release(int dev) {
@@ -61,6 +84,10 @@ void Dsv41GpuExpertLru::release(int dev) {
     next.clear();
     slot_key.clear();
     key_to_slot.clear();
+    q_s.clear(); q_m.clear(); slot_freq.clear();
+    ghost_ring.clear(); ghost_set.clear(); freq_table.clear();
+    s_cap = m_cap = s_head = s_tail = s_cnt = m_head = m_tail = m_cnt = 0;
+    ghost_head = ghost_cnt = 0; freq_bumps = 0;
     slot_bytes = 0;
     capacity = count = 0;
     head = tail = -1;
@@ -74,6 +101,14 @@ void Dsv41GpuExpertLru::clear() {
     std::fill(key_to_slot.begin(), key_to_slot.end(), int16_t(-1));
     count = 0;
     head = tail = -1;
+    std::fill(slot_freq.begin(), slot_freq.end(), uint8_t(0));
+    std::fill(ghost_ring.begin(), ghost_ring.end(), int32_t(-1));
+    std::fill(ghost_set.begin(), ghost_set.end(), uint8_t(0));
+    std::fill(freq_table.begin(), freq_table.end(), uint16_t(0));
+    s_head = s_tail = s_cnt = 0;
+    m_head = m_tail = m_cnt = 0;
+    ghost_head = ghost_cnt = 0;
+    freq_bumps = 0;
 }
 
 void Dsv41GpuExpertLru::move_to_front(int s) {
@@ -90,6 +125,7 @@ void Dsv41GpuExpertLru::move_to_front(int s) {
 }
 
 int Dsv41GpuExpertLru::acquire_slot(int layer_id, int expert_id) {
+    if (use_s3fifo) return acquire_s3fifo_skip(layer_id, expert_id, -1, nullptr, nullptr);
     const uint32_t new_key = (static_cast<uint32_t>(layer_id) << 16) | static_cast<uint32_t>(expert_id);
     int s = -1;
     if (count < capacity) {
@@ -118,7 +154,165 @@ int Dsv41GpuExpertLru::acquire_slot(int layer_id, int expert_id) {
     return s;
 }
 
+int Dsv41GpuExpertLru::acquire_s3fifo_skip(int layer_id, int expert_id, int skip_layer, int* out_ev_layer, int* out_ev_exp) {
+    if (out_ev_layer) *out_ev_layer = -1;
+    if (out_ev_exp) *out_ev_exp = -1;
+    if (capacity <= 0) return -1;
+    const bool valid_id = (layer_id >= 0 && layer_id < kMaxLayers && expert_id >= 0 && expert_id < kMaxExperts);
+    const int new_idx = valid_id ? (layer_id * kMaxExperts + expert_id) : -1;
+    if (new_idx >= 0 && key_to_slot[new_idx] >= 0) {
+        return touch_slot(layer_id, expert_id);
+    }
+    if (valid_id) bump_freq(layer_id, expert_id);
+
+    auto push_s = [&](int sl) { q_s[s_tail] = sl; s_tail = (s_tail + 1) % capacity; ++s_cnt; };
+    auto pop_s  = [&]() -> int { int sl = q_s[s_head]; s_head = (s_head + 1) % capacity; --s_cnt; return sl; };
+    auto push_m = [&](int sl) { q_m[m_tail] = sl; m_tail = (m_tail + 1) % capacity; ++m_cnt; };
+    auto pop_m  = [&]() -> int { int sl = q_m[m_head]; m_head = (m_head + 1) % capacity; --m_cnt; return sl; };
+    auto ghost_add = [&](uint32_t key) {
+        if (key == 0xFFFFFFFFu) return;
+        const int ol = static_cast<int>(key >> 16);
+        const int oe = static_cast<int>(key & 0xFFFFu);
+        if (ol < 0 || ol >= kMaxLayers || oe < 0 || oe >= kMaxExperts) return;
+        const int oidx = ol * kMaxExperts + oe;
+        if (ghost_set[oidx]) return;
+        if (ghost_cnt == kGhostCap) {
+            const int32_t drop = ghost_ring[ghost_head];
+            if (drop >= 0) ghost_set[drop] = 0;
+        } else {
+            ++ghost_cnt;
+        }
+        ghost_ring[ghost_head] = oidx;
+        ghost_set[oidx] = 1;
+        ghost_head = (ghost_head + 1) % kGhostCap;
+    };
+    auto key_freq = [&](uint32_t key) -> uint16_t {
+        if (key == 0xFFFFFFFFu) return 0;
+        const int ol = static_cast<int>(key >> 16);
+        const int oe = static_cast<int>(key & 0xFFFFu);
+        if (ol < 0 || ol >= kMaxLayers || oe < 0 || oe >= kMaxExperts) return 0;
+        return freq_table[ol * kMaxExperts + oe];
+    };
+    auto evict_from_m = [&](int sk, uint16_t admit_f = 65535u) -> int {
+        const int limit = m_cnt * 4;
+        int best_v = -1;
+        uint16_t best_f = 65535u;
+        for (int step = 0; step < limit && m_cnt > 0; ++step) {
+            const int v = pop_m();
+            const uint32_t ck = slot_key[v];
+            if (ck == 0xFFFFFFFFu) return v;
+            if (sk >= 0 && static_cast<int>(ck >> 16) == sk) { push_m(v); continue; }
+            if (slot_freq[v] > 0u) { --slot_freq[v]; push_m(v); continue; }
+            const uint16_t vf = key_freq(ck);
+            if (vf <= admit_f) return v;
+            if (vf < best_f) { best_f = vf; best_v = v; }
+            push_m(v);
+        }
+        if (best_v >= 0) {
+            // Pull best_v if forced (only happens when caller had no S victim)
+            for (int i = 0; i < m_cnt; ++i) {
+                const int v = pop_m();
+                if (v == best_v) return v;
+                push_m(v);
+            }
+        }
+        return -1;
+    };
+    auto evict_from_s = [&](int sk) -> int {
+        const int limit = s_cnt;
+        for (int step = 0; step < limit && s_cnt > 0; ++step) {
+            const int v = pop_s();
+            const uint32_t ck = slot_key[v];
+            if (ck == 0xFFFFFFFFu) return v;
+            if (sk >= 0 && static_cast<int>(ck >> 16) == sk) { push_s(v); continue; }
+            if (slot_freq[v] > 0u) {
+                slot_freq[v] = 0;
+                if (m_cnt < m_cap) {
+                    push_m(v);
+                    continue;
+                }
+                // TinyLFU admission gate when M is full
+                const int mf = q_m[m_head];
+                if (key_freq(ck) >= key_freq(slot_key[mf])) {
+                    const int mv = evict_from_m(sk);
+                    if (mv >= 0) { push_m(v); return mv; }
+                }
+                ghost_add(ck);
+                return v;
+            }
+            ghost_add(ck);
+            return v;
+        }
+        return -1;
+    };
+
+    // Peek the minimum frequency among up to 8 candidates at the head of M (or 0 if M has a tombstone).
+    auto m_victim_min_freq = [&](int sk) -> uint16_t {
+        if (m_cnt <= 0) return 0;
+        uint16_t best = 65535u;
+        const int scan = std::min(m_cnt, 8);
+        for (int i = 0; i < scan; ++i) {
+            const int v = q_m[(m_head + i) % capacity];
+            const uint32_t ck = slot_key[v];
+            if (ck == 0xFFFFFFFFu) return 0;
+            if (sk >= 0 && static_cast<int>(ck >> 16) == sk) continue;
+            const uint16_t f = key_freq(ck);
+            if (f < best) best = f;
+        }
+        return best;
+    };
+
+    const uint16_t cand_f = (new_idx >= 0) ? freq_table[new_idx] : 0u;
+    bool want_m = false;
+    if (new_idx >= 0) {
+        const bool was_ghost = (ghost_set[new_idx] != 0);
+        if (was_ghost) ghost_set[new_idx] = 0;
+        if (was_ghost || cand_f >= 2u) {
+            // TinyLFU admission: only bypass S into full M if candidate frequency >= M victim frequency.
+            want_m = (m_cnt < m_cap) || (cand_f >= m_victim_min_freq(skip_layer));
+        }
+    }
+
+    int s = -1;
+    if (count < capacity) {
+        s = count++;
+    } else {
+        if (want_m) {
+            s = (m_cnt >= m_cap) ? evict_from_m(skip_layer, cand_f) : evict_from_s(skip_layer);
+            if (s < 0) s = evict_from_s(skip_layer);
+            if (s < 0) s = evict_from_m(skip_layer);
+        } else {
+            s = (s_cnt >= s_cap || m_cnt == 0) ? evict_from_s(skip_layer) : evict_from_m(skip_layer);
+            if (s < 0) s = evict_from_m(skip_layer);
+            if (s < 0) s = evict_from_s(skip_layer);
+        }
+        if (s < 0) {
+            s = evict_from_s(-1);
+            if (s < 0) s = evict_from_m(-1);
+        }
+        const uint32_t old_key = slot_key[s];
+        if (old_key != 0xFFFFFFFFu) {
+            const int ol = static_cast<int>(old_key >> 16);
+            const int oe = static_cast<int>(old_key & 0xFFFFu);
+            if (ol >= 0 && ol < kMaxLayers && oe >= 0 && oe < kMaxExperts) {
+                key_to_slot[ol * kMaxExperts + oe] = -1;
+                if (out_ev_layer) *out_ev_layer = ol;
+                if (out_ev_exp) *out_ev_exp = oe;
+            }
+        }
+    }
+
+    const uint32_t new_key = (static_cast<uint32_t>(layer_id) << 16) | static_cast<uint32_t>(expert_id);
+    slot_key[s] = new_key;
+    slot_freq[s] = 0;
+    if (new_idx >= 0) key_to_slot[new_idx] = static_cast<int16_t>(s);
+    if ((want_m && m_cnt < m_cap) || s_cnt >= s_cap) push_m(s);
+    else push_s(s);
+    return s;
+}
+
 int Dsv41GpuExpertLru::acquire_slot_evict_skip(int layer_id, int expert_id, int skip_layer, int* out_ev_layer, int* out_ev_exp) {
+    if (use_s3fifo) return acquire_s3fifo_skip(layer_id, expert_id, skip_layer, out_ev_layer, out_ev_exp);
     if (out_ev_layer) *out_ev_layer = -1;
     if (out_ev_exp) *out_ev_exp = -1;
     const uint32_t new_key = (static_cast<uint32_t>(layer_id) << 16) | static_cast<uint32_t>(expert_id);
@@ -3702,7 +3896,11 @@ __global__ void k_dsv41_resolve_moe_dev(
             const int mc = s_u_cnt[u];
             const uint8_t* ptr = expert_ptrs[e];
             if (ptr != nullptr) {
-                if (expert_hits != nullptr) expert_hits[e] += static_cast<uint32_t>(mc);
+                if (expert_hits != nullptr) {
+                    uint32_t cert_mc = 0u;
+                    for (int j = 0; j < mc; ++j) if (s_u_rows[u][j] < exact_m) ++cert_mc;
+                    if (cert_mc > 0u) expert_hits[e] += cert_mc;
+                }
                 if (!is_static || is_static[e]) {
                     ++vh;
                 } else {
@@ -3729,7 +3927,11 @@ __global__ void k_dsv41_resolve_moe_dev(
                     dirty_m |= (1u << min_row);
                     ++g_skip;
                 } else {
-                    if (expert_hits != nullptr) expert_hits[e] += static_cast<uint32_t>(mc);
+                    if (expert_hits != nullptr) {
+                        uint32_t cert_mc = 0u;
+                        for (int j = 0; j < mc; ++j) if (s_u_rows[u][j] < exact_m) ++cert_mc;
+                        if (cert_mc > 0u) expert_hits[e] += cert_mc;
+                    }
                     miss->miss_exp[m_cnt] = e;
                     miss->miss_off[m_cnt] = m_pos;
                     for (int j = 0; j < mc; ++j) {

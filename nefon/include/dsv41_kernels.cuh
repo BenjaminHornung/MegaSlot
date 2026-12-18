@@ -48,13 +48,41 @@ struct Dsv41GpuExpertLru {
     std::vector<cudaEvent_t> done_events;
     std::vector<int16_t> key_to_slot; // [kMaxLayers * kMaxExperts], -1 = miss
 
+    // S3-FIFO + exact 16-bit aging TinyLFU admission (opt-out NEFON_DSV41_S3FIFO=0).
+    // Stops speculative one-hit-wonder draft misses from flushing the dynamic VRAM cache.
+    static constexpr int kGhostCap = 512;
+    static constexpr uint32_t kAgePeriod = 16384u;
+    bool use_s3fifo = true;
+    int s_cap = 0, m_cap = 0;
+    int s_head = 0, s_tail = 0, s_cnt = 0;
+    int m_head = 0, m_tail = 0, m_cnt = 0;
+    int ghost_head = 0, ghost_cnt = 0;
+    uint32_t freq_bumps = 0;
+    std::vector<int> q_s;
+    std::vector<int> q_m;
+    std::vector<uint8_t> slot_freq;   // 2-bit saturating [0..3]
+    std::vector<int32_t> ghost_ring;  // circular ring of evicted flat indices
+    std::vector<uint8_t> ghost_set;   // [kMaxLayers * kMaxExperts] O(1) ghost membership
+    std::vector<uint16_t> freq_table; // [kMaxLayers * kMaxExperts] exact aging TinyLFU counters
+
     void init(int dev, size_t total_bytes, size_t per_slot_bytes);
+    void init_meta_only(int cap, bool enable_s3fifo);
     void release(int dev);
     void clear();
 
     inline uint8_t* slot_ptr(int s) const { return pool + static_cast<size_t>(s) * slot_bytes; }
 
-    // Returns resident GPU pointer and marks MRU, or nullptr on miss.
+    inline void bump_freq(int layer_id, int expert_id) {
+        if (freq_table.empty() || layer_id < 0 || layer_id >= kMaxLayers || expert_id < 0 || expert_id >= kMaxExperts) return;
+        const int idx = layer_id * kMaxExperts + expert_id;
+        if (freq_table[idx] < 65535u) ++freq_table[idx];
+        if (++freq_bumps >= kAgePeriod) {
+            freq_bumps = 0;
+            for (uint16_t& f : freq_table) f >>= 1;
+        }
+    }
+
+    // Returns resident GPU slot index and records hit, or -1 on miss.
     inline int touch_slot(int layer_id, int expert_id) {
         if (capacity <= 0 || layer_id < 0 || layer_id >= kMaxLayers || expert_id < 0 || expert_id >= kMaxExperts) {
             return -1;
@@ -62,7 +90,12 @@ struct Dsv41GpuExpertLru {
         const int idx = layer_id * kMaxExperts + expert_id;
         const int s = key_to_slot[idx];
         if (s < 0) return -1;
-        move_to_front(s);
+        if (use_s3fifo) {
+            if (slot_freq[s] < 3u) ++slot_freq[s];
+            bump_freq(layer_id, expert_id);
+        } else {
+            move_to_front(s);
+        }
         return s;
     }
 
@@ -88,6 +121,10 @@ struct Dsv41GpuExpertLru {
         if (s < 0) return;
         key_to_slot[idx] = -1;
         slot_key[s] = 0xFFFFFFFFu;
+        if (use_s3fifo) {
+            slot_freq[s] = 0;
+            return; // lazy tombstone reclaimed in O(1) on next queue pop
+        }
         if (s != tail) {
             int p = prev[s], n = next[s];
             if (p >= 0) next[p] = n;
@@ -103,6 +140,7 @@ struct Dsv41GpuExpertLru {
 
 private:
     void move_to_front(int s);
+    int acquire_s3fifo_skip(int layer_id, int expert_id, int skip_layer, int* out_ev_layer, int* out_ev_exp);
 };
 
 // Persistent per-device scratch & cuBLAS handles (zero runtime allocation inside layer loop).

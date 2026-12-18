@@ -316,6 +316,8 @@ int main(int argc, char** argv) {
             auto ids = engine.tokenizer().encode(chat, false);
             uint64_t v0=0, l0=0, c0=0, v1=0, l1=0, c1=0;
             uint64_t pg0 = engine.get_pg_issued();
+            uint64_t pgh0 = engine.get_pg_hits();
+            uint64_t gh0 = engine.get_ghost_skipped();
             engine.get_moe_stats(v0, l0, c0);
             Dsv41GenParams gp;
             gp.max_tokens = max_tok;
@@ -330,12 +332,16 @@ int main(int argc, char** argv) {
             double avg_a = (r.spec_steps > 0) ? (double)r.spec_accepted / r.spec_steps : 0.0;
             double ms_st = (r.decode_steps > 0) ? r.decode_ms / r.decode_steps : 0.0;
             uint64_t dpg = engine.get_pg_issued() - pg0;
-            std::printf("[%-20s] gen=%3zu st=%2d (%.1fms) dr=%3d acc=%3d (%.1f%%, +%.2f) | %.2f tok/s | pre=%.0fms | MoE v=%.1f%% lru=%.1f%% cold=%.1f%% (%llu) pg=%llu\n",
+            uint64_t dpgh = engine.get_pg_hits() - pgh0;
+            uint64_t dgh = engine.get_ghost_skipped() - gh0;
+            double pg_prec = (dpg > 0) ? (100.0 * dpgh / dpg) : 0.0;
+            std::printf("[%-20s] gen=%3zu st=%2d (%.1fms) dr=%3d acc=%3d (%.1f%%, +%.2f) | %.2f tok/s | pre=%.0fms | MoE v=%.1f%% lru=%.1f%% cold=%.1f%% (%llu) gh=%llu pg=%llu/%llu(%.0f%%)\n",
                         tag, r.gen_ids.size(), use_spec ? r.spec_steps : r.decode_steps, ms_st,
                         r.spec_drafted, r.spec_accepted, acc_r, avg_a,
                         tps, r.prefill_ms,
                         100.0 * dv / dtot, 100.0 * dl / dtot, 100.0 * dc / dtot,
-                        (unsigned long long)dc, (unsigned long long)dpg);
+                        (unsigned long long)dc, (unsigned long long)dgh,
+                        (unsigned long long)dpgh, (unsigned long long)dpg, pg_prec);
             return r;
         };
 
@@ -398,6 +404,15 @@ int main(int argc, char** argv) {
         setenv("NEFON_DSV41_NO_PROMOTE", "1", 1);
         run_one("essay_cg_dm_noprom", kProse[1].prompt, gen_len, true);
         unsetenv("NEFON_DSV41_NO_PROMOTE");
+        setenv("NEFON_DSV41_FLAT_MOE", "0", 1);
+        run_one("essay_noflat", kProse[1].prompt, gen_len, true);
+        unsetenv("NEFON_DSV41_FLAT_MOE");
+        setenv("NEFON_DSV41_GHOST_COLD", "0", 1);
+        run_one("essay_noghost", kProse[1].prompt, gen_len, true);
+        unsetenv("NEFON_DSV41_GHOST_COLD");
+        setenv("NEFON_DSV41_PREGATE", "1", 1);
+        run_one("essay_pregate_hc", kProse[1].prompt, gen_len, true);
+        unsetenv("NEFON_DSV41_PREGATE");
         engine.set_tp4_ar_bf16(true);
         run_one("essay_bf16_th=0.45", kProse[1].prompt, gen_len, true);
         engine.set_tp4_ar_bf16(false);

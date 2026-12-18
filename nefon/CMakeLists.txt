@@ -383,6 +383,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_dsv41_dsml PRIVATE nefon_core)
     add_test(NAME dsv41_dsml COMMAND test_dsv41_dsml)
 
+    add_executable(test_dsv41_dsa_v2 tests/test_dsv41_dsa_v2.cpp)
+    target_link_libraries(test_dsv41_dsa_v2 PRIVATE nefon_core)
+    add_test(NAME dsv41_dsa_v2 COMMAND test_dsv41_dsa_v2)
+
     add_executable(test_dsv41_vision tests/test_dsv41_vision.cu)
     target_link_libraries(test_dsv41_vision PRIVATE nefon_core)
     add_test(NAME dsv41_vision COMMAND test_dsv41_vision)
