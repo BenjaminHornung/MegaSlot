@@ -142,7 +142,9 @@ void mxfp4_moe_expert_batch_cpu(
     int hidden_dim,
     float clamp_scale,
     float* out_batch,
-    float act_zero_thresh = -1.0f) noexcept;
+    float act_zero_thresh = -1.0f,
+    int hidden_begin = 0,
+    int hidden_end = -1) noexcept;
 
 } // namespace nemochonk
 } // namespace hf

@@ -578,6 +578,8 @@ NEMOCHONK_AVX512_TARGET void mxfp4_moe_expert_strip_avx512(
     const float* w_strip,
     int latent_dim,
     int hidden_dim,
+    int hidden_begin,
+    int hidden_end,
     float clamp_scale,
     float* out_strip,
     float act_zero_thresh) noexcept
@@ -613,8 +615,8 @@ NEMOCHONK_AVX512_TARGET void mxfp4_moe_expert_strip_avx512(
     int active_g_global[kBatchHiddenTile >> 5];
     int active_g_local_packed[kBatchHiddenTile >> 5];
 
-    for (int j_tile = 0; j_tile < hidden_dim; j_tile += kBatchHiddenTile) {
-        const int j_end = std::min(hidden_dim, j_tile + kBatchHiddenTile);
+    for (int j_tile = hidden_begin; j_tile < hidden_end; j_tile += kBatchHiddenTile) {
+        const int j_end = std::min(hidden_end, j_tile + kBatchHiddenTile);
         const int tile_len = j_end - j_tile;
         const int tile_ng = tile_len >> 5;
         const int g_tile_base = j_tile >> 5;
@@ -758,6 +760,8 @@ NEMOCHONK_AVX512_TARGET void mxfp4_moe_expert_batch_avx512(
     int M,
     int latent_dim,
     int hidden_dim,
+    int hidden_begin,
+    int hidden_end,
     float clamp_scale,
     float* out_batch,
     float act_zero_thresh) noexcept
@@ -770,19 +774,23 @@ NEMOCHONK_AVX512_TARGET void mxfp4_moe_expert_batch_avx512(
         switch (bs) {
             case 4:
                 mxfp4_moe_expert_strip_avx512<4>(
-                    w1_q, w1_s, w2_q, w2_s, x_strip, w_strip, latent_dim, hidden_dim, clamp_scale, out_strip, act_zero_thresh);
+                    w1_q, w1_s, w2_q, w2_s, x_strip, w_strip, latent_dim, hidden_dim,
+                    hidden_begin, hidden_end, clamp_scale, out_strip, act_zero_thresh);
                 break;
             case 3:
                 mxfp4_moe_expert_strip_avx512<3>(
-                    w1_q, w1_s, w2_q, w2_s, x_strip, w_strip, latent_dim, hidden_dim, clamp_scale, out_strip, act_zero_thresh);
+                    w1_q, w1_s, w2_q, w2_s, x_strip, w_strip, latent_dim, hidden_dim,
+                    hidden_begin, hidden_end, clamp_scale, out_strip, act_zero_thresh);
                 break;
             case 2:
                 mxfp4_moe_expert_strip_avx512<2>(
-                    w1_q, w1_s, w2_q, w2_s, x_strip, w_strip, latent_dim, hidden_dim, clamp_scale, out_strip, act_zero_thresh);
+                    w1_q, w1_s, w2_q, w2_s, x_strip, w_strip, latent_dim, hidden_dim,
+                    hidden_begin, hidden_end, clamp_scale, out_strip, act_zero_thresh);
                 break;
             default:
                 mxfp4_moe_expert_strip_avx512<1>(
-                    w1_q, w1_s, w2_q, w2_s, x_strip, w_strip, latent_dim, hidden_dim, clamp_scale, out_strip, act_zero_thresh);
+                    w1_q, w1_s, w2_q, w2_s, x_strip, w_strip, latent_dim, hidden_dim,
+                    hidden_begin, hidden_end, clamp_scale, out_strip, act_zero_thresh);
                 break;
         }
     }
@@ -1173,17 +1181,22 @@ void mxfp4_moe_expert_batch_cpu(
     int hidden_dim,
     float clamp_scale,
     float* out_batch,
-    float act_zero_thresh) noexcept
+    float act_zero_thresh,
+    int hidden_begin,
+    int hidden_end) noexcept
 {
-    if (M <= 0 || latent_dim <= 0 || hidden_dim <= 0) return;
+    const int r0 = std::max(0, hidden_begin);
+    const int r1 = (hidden_end < 0) ? hidden_dim : std::min(hidden_dim, hidden_end);
+    if (M <= 0 || latent_dim <= 0 || hidden_dim <= 0 || r0 >= r1) return;
 
     const float thresh = (act_zero_thresh >= 0.0f) ? act_zero_thresh : nemochonk_cpu_w2_act_thresh_env();
 
 #if NEMOCHONK_HAS_X86_AVX512_TARGET
-    if ((latent_dim & 31) == 0 && (hidden_dim & 31) == 0 && has_avx512_mxfp4()) {
+    if ((latent_dim & 31) == 0 && (hidden_dim & 31) == 0 &&
+        (r0 & 31) == 0 && (r1 & 31) == 0 && has_avx512_mxfp4()) {
         mxfp4_moe_expert_batch_avx512(
             w1_q, w1_s, w2_q, w2_s, x_latent_batch, weights,
-            M, latent_dim, hidden_dim, clamp_scale, out_batch, thresh);
+            M, latent_dim, hidden_dim, r0, r1, clamp_scale, out_batch, thresh);
         return;
     }
 #endif
@@ -1194,10 +1207,9 @@ void mxfp4_moe_expert_batch_cpu(
         if (w == 0.0f) continue;
         const float* x = x_latent_batch + size_t(m) * size_t(latent_dim);
         float* out = out_batch + size_t(m) * size_t(latent_dim);
-        mxfp4_moe_w1_clamped_relu2_tile_cpu(
-            w1_q, w1_s, x, latent_dim, 0, hidden_dim, clamp_scale, h_buf.data());
-        mxfp4_moe_w2_accum_tile_cpu(
-            w2_q, w2_s, h_buf.data(), hidden_dim, 0, latent_dim, w, out, thresh);
+        mxfp4_moe_expert_tile_cpu(
+            w1_q, w1_s, w2_q, w2_s, x, latent_dim, hidden_dim,
+            clamp_scale, w, r0, r1, h_buf.data(), out, thresh);
     }
 }
 

@@ -666,6 +666,8 @@ float* NemoChonkEngine::upload_packed_f32_3(
 void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOptions& opt) {
     release();
     opt_ = opt;
+    const bool eff_enable_mtp = resolve_bool_env("NEFON_NEMOCHONK_ENABLE_MTP", opt.enable_mtp);
+    opt_.enable_mtp = eff_enable_mtp;
     HF_CUDA_CHECK(cudaSetDevice(opt.device_id));
     HF_CUDA_CHECK(cudaStreamCreate(&stream_));
     if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
@@ -680,7 +682,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     const bool want_lm_screen = nemochonk_lm_screen_env_enabled();
     const bool want_mtp_nanospec =
         nemochonk_mtp_nanospec_env_enabled() &&
-        cfg_.has_mtp && opt.enable_mtp &&
+        cfg_.has_mtp && eff_enable_mtp &&
         st_.has_tensor("mtp_linear.weight");
     if ((want_lm_screen || want_mtp_nanospec) && st_.has_tensor("output.weight")) {
         const auto& oi = st_.get_info("output.weight");
@@ -717,12 +719,19 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     max_seq_len_ = std::max(64, std::min(opt.max_seq_len > 0 ? opt.max_seq_len : 32768, max_pos_cap));
     max_chunk_   = std::max(1, std::min(opt.prefill_chunk > 0 ? opt.prefill_chunk : 512, max_seq_len_));
 
-    // Allocate Static GPU Arena
+    // Allocate Static GPU Arena.
+    // On ROCm/HIP (especially WSL2/WDDM), reserve 1536 MiB headroom for rocBLAS/Tensile
+    // workspaces, PureLRU device pools, 72x3 HIP Graphs, and WDDM paging stability.
     size_t free_b = 0, total_b = 0;
     HF_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+#if defined(__HIP_PLATFORM_AMD__)
+    const size_t auto_reserve = (free_b > (4ULL << 30)) ? (1536ULL << 20) : (640ULL << 20);
+#else
+    const size_t auto_reserve = 640ULL << 20;
+#endif
     size_t arena_bytes = (opt.vram_arena_mib > 0)
         ? (size_t(opt.vram_arena_mib) << 20)
-        : ((free_b > (768ULL << 20)) ? (free_b - (640ULL << 20)) : (free_b * 9 / 10));
+        : ((free_b > auto_reserve + (256ULL << 20)) ? (free_b - auto_reserve) : (free_b * 9 / 10));
     arena_bytes &= ~((1ULL << 20) - 1);
     arena_.init(opt.device_id, arena_bytes);
 
@@ -884,7 +893,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
     // 3. Load optional MTP-3 weights
     bool mtp_has_moe_experts = false;
-    if (cfg_.has_mtp && opt.enable_mtp && st_.has_tensor("mtp_linear.weight")) {
+    if (cfg_.has_mtp && eff_enable_mtp && st_.has_tensor("mtp_linear.weight")) {
         mtp_.loaded = true;
         mtp_.is_moe = cfg_.mtp_is_moe;
         mtp_.has_shortcut = cfg_.mtp_shortcut_moe && st_.has_tensor("mtp_layers.0.shortcut_moe_pre_norm.weight");
@@ -1409,7 +1418,7 @@ void NemoChonkEngine::run_block_multi(
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, M, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
-        moe_pool_.begin_route_async(d_topk_ids_, d_topk_weights_, M, stream_);
+        moe_pool_.begin_route_async(d_topk_ids_, d_topk_weights_, M, stream_, d_moe_in_, save_spec_hist);
         ++shortcut_overlaps_;
     }
 
@@ -1487,6 +1496,27 @@ void NemoChonkEngine::forward_chunk(
 
     for (int m = 0; m < M; ++m) history_ids_.push_back(tokens[m]);
     lookup_embeddings_to_device(tokens, M, d_mixed_);
+
+    static const bool dbg_blocks = (std::getenv("NEFON_NEMOCHONK_DEBUG_BLOCKS") && std::string(std::getenv("NEFON_NEMOCHONK_DEBUG_BLOCKS")) == "1");
+    static int dbg_calls = 0;
+    const bool do_dbg = dbg_blocks && (dbg_calls++ < 2);
+    auto dbg_vec = [&](const char* tag, const float* d_ptr, int n) {
+        if (!do_dbg || !d_ptr || n <= 0) return;
+        std::vector<float> tmp(static_cast<size_t>(n), 0.0f);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        HF_CUDA_CHECK(cudaMemcpy(tmp.data(), d_ptr, size_t(n) * sizeof(float), cudaMemcpyDeviceToHost));
+        double sq = 0.0;
+        float mx = 0.0f;
+        int nans = 0;
+        for (float v : tmp) {
+            if (!std::isfinite(v)) { ++nans; continue; }
+            sq += double(v) * double(v);
+            mx = std::max(mx, std::fabs(v));
+        }
+        std::fprintf(stderr, "[DBG M=%d] %-24s l2=%.4g max=%.4g nan=%d\n", M, tag, std::sqrt(sq), mx, nans);
+        std::fflush(stderr);
+    };
+    if (do_dbg) dbg_vec("init_streams[0]", d_streams_, cfg_.dim * cfg_.num_residuals);
 
     const int H = cfg_.dim;
     const int R_RES = cfg_.num_residuals;
@@ -1647,6 +1677,20 @@ void NemoChonkEngine::forward_chunk(
         run_block_multi(b, M, past_len, save_spec_hist, /*read_already_done=*/true,
                         next_r1, next_nw1, next_out1,
                         next_r2, next_nw2, next_out2);
+        if (do_dbg) {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "blk%02d(%s,%s)", b, spec.is_gdp ? "GDP" : "DSA",
+                          spec.ffn_type == FfnType::Moe ? "MoE" : (spec.ffn_type == FfnType::Dense ? "Dns" : "Non"));
+            dbg_vec(buf, d_streams_ + size_t(M - 1) * size_t(R_RES * H), R_RES * H);
+            if (b == 0 || b == 1 || b == 5 || b == 6) {
+                dbg_vec("  sublayer_y", d_sublayer_y_ + size_t(M - 1) * size_t(H), H);
+                if (spec.ffn_type == FfnType::Moe) {
+                    dbg_vec("  moe_out_lat", d_moe_out_ + size_t(M - 1) * size_t(cfg_.moe_latent_dim), cfg_.moe_latent_dim);
+                    dbg_vec("  routed_out", d_routed_out_ + size_t(M - 1) * size_t(H), H);
+                    dbg_vec("  shexp_out", d_shexp_out_ + size_t(M - 1) * size_t(H), H);
+                }
+            }
+        }
     }
 
     cur_pos_ += M;
@@ -1720,6 +1764,7 @@ void NemoChonkEngine::forward_chunk(
                 }
             }
         } else {
+            if (do_dbg) dbg_vec("final_x_head", x_head, H);
             if (use_graphs && M == 1) {
                 if (!m1_head_logits_graph_) {
                     cudaGraph_t g = nullptr;
@@ -1736,6 +1781,7 @@ void NemoChonkEngine::forward_chunk(
                 launch_linear(w_output_, x_head, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
                 launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_);
             }
+            if (do_dbg) dbg_vec("logits", d_logits_, cfg_.vocab_size);
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 h_logits_.data(), d_logits_,
                 size_t(cfg_.vocab_size) * sizeof(float),

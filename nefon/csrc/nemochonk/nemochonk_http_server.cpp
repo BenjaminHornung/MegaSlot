@@ -170,7 +170,11 @@ int32_t engine_eval_prefill(Eng& eng,
             return static_cast<int32_t>(fn(return_logits));
         }
     };
-    if constexpr (requires { eng.eval_prefill(ptr32, n, start_pos, return_logits); }) {
+    if constexpr (requires { eng.eval_prefill(ptr64, n, start_pos, std::function<bool()>{}); }) {
+        got_logits = true;
+        eng.eval_prefill(ptr64, n, start_pos, nullptr);
+        return -1;
+    } else if constexpr (requires { eng.eval_prefill(ptr32, n, start_pos, return_logits); }) {
         return run_fn([&](bool rl) { return eng.eval_prefill(ptr32, n, start_pos, rl); });
     } else if constexpr (requires { eng.eval_prefill(ptr64, n, start_pos, return_logits); }) {
         return run_fn([&](bool rl) { return eng.eval_prefill(ptr64, n, start_pos, rl); });
@@ -265,6 +269,12 @@ VerifyOut engine_verify_draft(Eng& eng,
             out.accepted[i] = static_cast<int32_t>(vr.tokens[i]);
         }
         out.next_tok = static_cast<int32_t>(vr.tokens[cnt - 1]);
+    } else if constexpr (requires { vr.accepted; vr.next_token; }) {
+        out.n_accepted = std::clamp(static_cast<int>(vr.accepted), 0, k);
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[i] = draft32[i];
+        }
+        out.next_tok = static_cast<int32_t>(vr.next_token);
     } else if constexpr (requires { vr.n_accepted; vr.next_token; }) {
         out.n_accepted = std::clamp(static_cast<int>(vr.n_accepted), 0, k);
         for (int i = 0; i < out.n_accepted; ++i) {
@@ -1532,8 +1542,20 @@ void NemoChonkHttpServer::run() {
         const std::string prefill_forced_prefix = (eff_norm == "none") ? forced_prefix : std::string{};
 
         if (!stream) {
-            auto gres = run_generation(rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
-                                       nullptr, false, false, nullptr);
+            NemoChonkGenResult gres;
+            try {
+                gres = run_generation(rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
+                                      nullptr, false, false, nullptr);
+            } catch (const std::exception& e) {
+                err_count_.fetch_add(1);
+                std::fprintf(stderr, "[NemoChonkServer] /v1/chat/completions error (rid=%llu): %s\n",
+                             static_cast<unsigned long long>(rid), e.what());
+                std::fflush(stderr);
+                res.status = 500;
+                res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump(),
+                                "application/json");
+                return;
+            }
             std::string full_raw = prefill_forced_prefix + tok_.decode(gres.gen_ids, /*skip_special_tokens=*/false);
             if (!gres.matched_stop_sequence.empty()) {
                 const size_t p = full_raw.find(gres.matched_stop_sequence);

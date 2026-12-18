@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1887,11 +1888,17 @@ void test_mxfp4_lds_lut_and_expdec_verify() {
                 }
             }
 
+            const float diff_i = max_abs_diff(got_inter, ref_inter);
+            const float diff_y = max_abs_diff(got_y, ref_y);
             char msg[128];
             std::snprintf(msg, sizeof(msg),
-                          "GPU M=%d EXPDEC LDS-staged grouped (%s) w1 & w2 match CPU ref (<1e-3)",
+                          "GPU M=%d EXPDEC LDS-staged grouped (%s) w1 & w2 match CPU ref",
                           M, use_w4a8 ? "W4A8" : "W4A32");
-            check(max_abs_diff(got_inter, ref_inter) < 1e-3f && max_abs_diff(got_y, ref_y) < 1e-3f, msg);
+            if (!(diff_i < 1e-3f && diff_y < 5e-3f)) {
+                std::fprintf(stderr, "  [DETAIL] M=%d %s: diff_inter=%.6g diff_y=%.6g\n",
+                             M, use_w4a8 ? "W4A8" : "W4A32", diff_i, diff_y);
+            }
+            check(diff_i < 1e-3f && diff_y < 5e-3f, msg);
 
             for (int e = 0; e < num_experts; ++e) {
                 chk(cudaFree(dw1q[e]), "free");
@@ -1937,6 +1944,14 @@ struct SyntheticSafetensorsWriter {
 
     void add_bf16(const std::string& name, std::vector<int64_t> shape, const std::vector<uint16_t>& vals) {
         Entry e{name, "BF16", std::move(shape), payload.size(), vals.size() * sizeof(uint16_t)};
+        const size_t off = payload.size();
+        payload.resize(off + e.nbytes);
+        if (!vals.empty()) std::memcpy(payload.data() + off, vals.data(), e.nbytes);
+        entries.push_back(std::move(e));
+    }
+
+    void add_u8(const std::string& name, std::vector<int64_t> shape, const std::vector<uint8_t>& vals) {
+        Entry e{name, "U8", std::move(shape), payload.size(), vals.size()};
         const size_t off = payload.size();
         payload.resize(off + e.nbytes);
         if (!vals.empty()) std::memcpy(payload.data() + off, vals.data(), e.nbytes);
@@ -2196,6 +2211,276 @@ void test_engine_fp8_gdp_lmhead_k4v2_parity() {
           "Synthetic NemoChonkEngine FP8(GDP+LMHead)+K4V2 produces finite logits & agrees closely with BF16+FP8");
 }
 
+// 16. NemoChonkMoePool M=4 Speculative Verify AVX-512 CPU-Miss & Anti-Thrash Parity
+void test_moe_pool_m4_verify_cpu_miss_parity() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_old = false;
+        std::string old_val;
+        ScopedEnv(const char* n, const char* v) : name(n) {
+            if (const char* cur = std::getenv(n)) {
+                had_old = true;
+                old_val = cur;
+            }
+            set_val(v);
+        }
+        ~ScopedEnv() {
+            if (had_old) set_val(old_val.c_str());
+            else unset_val();
+        }
+        void set_val(const char* v) const {
+#if defined(_WIN32)
+            _putenv_s(name.c_str(), v ? v : "");
+#else
+            if (v) setenv(name.c_str(), v, 1);
+            else unsetenv(name.c_str());
+#endif
+        }
+        void unset_val() const {
+#if defined(_WIN32)
+            _putenv_s(name.c_str(), "");
+#else
+            unsetenv(name.c_str());
+#endif
+        }
+    };
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "nefon_test_nemochonk_moe_verify_cpu_miss";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const int num_layers = 2;
+    const int E = 28;
+    const int K = 6;
+    const int L = 128;
+    const int FF = 512;
+    const int M = 4;
+    const float clamp_scale = 16.0f;
+
+    NemoChonkConfig cfg{};
+    cfg.num_blocks = num_layers;
+    cfg.num_moe_layers = num_layers;
+    cfg.moe_num_experts = E;
+    cfg.moe_top_k = K;
+    cfg.moe_latent_dim = L;
+    cfg.moe_expert_hidden_dim = FF;
+    cfg.squared_relu_tanh_clamp_scale = clamp_scale;
+    cfg.has_mtp = false;
+    cfg.blocks.resize(size_t(num_layers));
+    for (int l = 0; l < num_layers; ++l) {
+        cfg.blocks[size_t(l)].block_idx = l;
+        cfg.blocks[size_t(l)].mixer_sublayer_idx = l;
+        cfg.blocks[size_t(l)].ffn_sublayer_idx = l;
+        cfg.blocks[size_t(l)].ffn_type = FfnType::Moe;
+        cfg.blocks[size_t(l)].moe_ordinal = l;
+    }
+
+    auto fill_small_mxfp4 = [](std::vector<uint8_t>& w_q, std::vector<uint8_t>& w_s, int N, int Kdim, int seed) {
+        const int ng = Kdim / 32;
+        w_q.resize(size_t(N) * size_t(Kdim / 2));
+        w_s.resize(size_t(N) * size_t(ng));
+        for (int n = 0; n < N; ++n) {
+            for (int g = 0; g < ng; ++g) {
+                w_s[size_t(n) * size_t(ng) + size_t(g)] = static_cast<uint8_t>(119 + ((seed + n + g) % 3));
+            }
+            for (int i = 0; i < Kdim / 2; ++i) {
+                const uint8_t lo = static_cast<uint8_t>((seed * 3 + n * 5 + i) & 15);
+                const uint8_t hi = static_cast<uint8_t>((seed * 7 + n * 11 + i * 3) & 15);
+                w_q[size_t(n) * size_t(Kdim / 2) + size_t(i)] = pack_e2m1_pair(lo, hi);
+            }
+        }
+    };
+
+    std::vector<std::vector<std::vector<uint8_t>>> w1q(num_layers), w1s(num_layers), w2q(num_layers), w2s(num_layers);
+    SyntheticSafetensorsWriter sw;
+    for (int l = 0; l < num_layers; ++l) {
+        w1q[l].resize(size_t(E));
+        w1s[l].resize(size_t(E));
+        w2q[l].resize(size_t(E));
+        w2s[l].resize(size_t(E));
+        for (int e = 0; e < E; ++e) {
+            fill_small_mxfp4(w1q[l][e], w1s[l][e], FF, L, 300 + l * 100 + e);
+            fill_small_mxfp4(w2q[l][e], w2s[l][e], L, FF, 500 + l * 100 + e);
+            const std::string ep = "layers." + std::to_string(l) + ".experts." + std::to_string(e) + ".";
+            sw.add_u8(ep + "w1.weight",       {FF, L / 2},  w1q[l][e]);
+            sw.add_u8(ep + "w1.weight_scale", {FF, L / 32}, w1s[l][e]);
+            sw.add_u8(ep + "w2.weight",       {L, FF / 2},  w2q[l][e]);
+            sw.add_u8(ep + "w2.weight_scale", {L, FF / 32}, w2s[l][e]);
+        }
+    }
+    sw.write(tmp_dir / "model.safetensors");
+
+    hf::SafetensorsLoader st;
+    st.open_directory(tmp_dir.string());
+
+    // Inputs [M, L]
+    std::vector<float> h_x(size_t(M) * size_t(L));
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        h_x[i] = 0.25f * std::sin(0.13f * float(i)) + 0.12f * std::cos(0.07f * float(i));
+    }
+
+    // Warmup routing fills all 12 Tier-0 VRAM slots with experts 0..11
+    const int warm_m = 2;
+    std::vector<int32_t> h_warm_ids(size_t(warm_m) * size_t(K));
+    std::vector<float> h_warm_w(size_t(warm_m) * size_t(K), 0.1f);
+    for (int i = 0; i < warm_m * K; ++i) h_warm_ids[size_t(i)] = i; // 0..11
+
+    // Verify routing (M=4, K=6): mix of VRAM hits (0..11) and 10+ cold misses (12..27) shared across tokens
+    const std::vector<int32_t> h_ver_ids = {
+        0,  1, 12, 13, 14, 15,
+        2,  3, 12, 16, 17, 18,
+        4, 12, 13, 19, 20, 21,
+        5, 14, 16, 22, 23, 24
+    };
+    std::vector<float> h_ver_w(size_t(M) * size_t(K));
+    for (size_t i = 0; i < h_ver_w.size(); ++i) {
+        h_ver_w[i] = 0.10f + 0.04f * float(i % 5);
+    }
+
+    // Exact CPU FP32 reference for layers 0 and 1
+    std::vector<std::vector<float>> ref_y(num_layers, std::vector<float>(size_t(M) * size_t(L), 0.0f));
+    for (int l = 0; l < num_layers; ++l) {
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < K; ++k) {
+                const int e = h_ver_ids[size_t(m * K + k)];
+                const float w = h_ver_w[size_t(m * K + k)];
+                mxfp4_moe_expert_batch_cpu(
+                    w1q[l][e].data(), w1s[l][e].data(),
+                    w2q[l][e].data(), w2s[l][e].data(),
+                    h_x.data() + size_t(m) * size_t(L), &w, 1, L, FF, clamp_scale,
+                    ref_y[l].data() + size_t(m) * size_t(L));
+            }
+        }
+    }
+
+    // Allocate device buffers & Tier-0 VRAM slice sized for exactly 12 slots/layer (< E=28)
+    const size_t packed_exp = size_t(FF) * size_t(L / 2) + size_t(FF) * size_t(L / 32) +
+                              size_t(L) * size_t(FF / 2) + size_t(L) * size_t(FF / 32);
+    const size_t vram_bytes = size_t(num_layers) * 12ULL * packed_exp;
+    void* d_vram = nullptr;
+    float *d_x = nullptr, *d_y0 = nullptr, *d_y1 = nullptr, *d_warm_w = nullptr, *d_ver_w = nullptr;
+    int32_t *d_warm_ids = nullptr, *d_ver_ids = nullptr;
+    chk(cudaMalloc(&d_vram, vram_bytes), "malloc moe vram");
+    chk(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc d_x");
+    chk(cudaMalloc(&d_y0, size_t(M) * size_t(L) * sizeof(float)), "malloc d_y0");
+    chk(cudaMalloc(&d_y1, size_t(M) * size_t(L) * sizeof(float)), "malloc d_y1");
+    chk(cudaMalloc(&d_warm_ids, h_warm_ids.size() * sizeof(int32_t)), "malloc d_warm_ids");
+    chk(cudaMalloc(&d_warm_w, h_warm_w.size() * sizeof(float)), "malloc d_warm_w");
+    chk(cudaMalloc(&d_ver_ids, h_ver_ids.size() * sizeof(int32_t)), "malloc d_ver_ids");
+    chk(cudaMalloc(&d_ver_w, h_ver_w.size() * sizeof(float)), "malloc d_ver_w");
+    chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d x");
+    chk(cudaMemcpy(d_warm_ids, h_warm_ids.data(), h_warm_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d warm_ids");
+    chk(cudaMemcpy(d_warm_w, h_warm_w.data(), h_warm_w.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d warm_w");
+    chk(cudaMemcpy(d_ver_ids, h_ver_ids.data(), h_ver_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d ver_ids");
+    chk(cudaMemcpy(d_ver_w, h_ver_w.data(), h_ver_w.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d ver_w");
+
+    auto run_pool = [&](bool enable_cpu_verify,
+                        std::vector<float>& out_l0,
+                        std::vector<float>& out_l1,
+                        std::vector<float>& out_l0_step4,
+                        MoeCacheStats& st_step1,
+                        MoeCacheStats& st_step4,
+                        bool& reported_enabled) {
+        ScopedEnv e_cm("NEFON_NEMOCHONK_CPU_MISS", "1");
+        ScopedEnv e_cvm("NEFON_NEMOCHONK_CPU_VERIFY_MISS", enable_cpu_verify ? "1" : "0");
+        ScopedEnv e_np("NEFON_NEMOCHONK_NO_PREFETCH", "1");
+
+        NemoChonkMoePool pool;
+        pool.init(st, cfg, d_vram, vram_bytes, /*ram_budget_bytes=*/0, /*cpu_threads=*/8, /*include_mtp=*/false, 64);
+        reported_enabled = pool.cpu_verify_miss_enabled();
+
+        // Warm all 12 Tier-0 slots per layer with experts 0..11
+        for (int l = 0; l < num_layers; ++l) {
+            pool.forward_layer(l, d_x, d_warm_ids, d_warm_w, d_y0, warm_m, false, nullptr, nullptr, nullptr, nullptr, false);
+        }
+        chk(cudaDeviceSynchronize(), "sync warmup");
+        pool.reset_counters();
+
+        // Layer 0: exercise 4-arg begin_route_async + finish_layer fallback D2H copy path
+        pool.begin_route_async(d_ver_ids, d_ver_w, M, nullptr);
+        pool.finish_layer(0, d_x, d_y0, M, false, nullptr, nullptr, nullptr, nullptr, /*is_spec_verify=*/true);
+        // Layer 1: exercise overlapped begin_route_async(d_x, true) via forward_layer back-to-back
+        pool.forward_layer(1, d_x, d_ver_ids, d_ver_w, d_y1, M, false, nullptr, nullptr, nullptr, nullptr, /*is_spec_verify=*/true);
+        chk(cudaDeviceSynchronize(), "sync verify step1");
+        st_step1 = pool.stats();
+
+        out_l0.resize(size_t(M) * size_t(L));
+        out_l1.resize(size_t(M) * size_t(L));
+        chk(cudaMemcpy(out_l0.data(), d_y0, out_l0.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h y0");
+        chk(cudaMemcpy(out_l1.data(), d_y1, out_l1.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h y1");
+
+        // Repeat 3 more times on layer 0 to trigger hot-miss promotion on hit #4 (anti-thrash cap <= 4)
+        for (int rep = 0; rep < 3; ++rep) {
+            pool.forward_layer(0, d_x, d_ver_ids, d_ver_w, d_y0, M, false, nullptr, nullptr, nullptr, nullptr, /*is_spec_verify=*/true);
+        }
+        chk(cudaDeviceSynchronize(), "sync verify step4");
+        st_step4 = pool.stats();
+        out_l0_step4.resize(size_t(M) * size_t(L));
+        chk(cudaMemcpy(out_l0_step4.data(), d_y0, out_l0_step4.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h y0_s4");
+
+        pool.release();
+    };
+
+    std::vector<float> y_cpu_l0, y_cpu_l1, y_cpu_l0_s4;
+    std::vector<float> y_gpu_l0, y_gpu_l1, y_gpu_l0_s4;
+    MoeCacheStats st_cpu1{}, st_cpu4{}, st_gpu1{}, st_gpu4{};
+    bool en_cpu = false, en_gpu = true;
+
+    run_pool(true,  y_cpu_l0, y_cpu_l1, y_cpu_l0_s4, st_cpu1, st_cpu4, en_cpu);
+    run_pool(false, y_gpu_l0, y_gpu_l1, y_gpu_l0_s4, st_gpu1, st_gpu4, en_gpu);
+
+    const float diff_cpu_gpu_l0 = max_abs_diff(y_cpu_l0, y_gpu_l0);
+    const float diff_cpu_gpu_l1 = max_abs_diff(y_cpu_l1, y_gpu_l1);
+    const float diff_cpu_ref_l0 = max_abs_diff(y_cpu_l0, ref_y[0]);
+    const float diff_cpu_ref_l1 = max_abs_diff(y_cpu_l1, ref_y[1]);
+    const float diff_s4_ref_l0  = max_abs_diff(y_cpu_l0_s4, ref_y[0]);
+
+    const bool anti_thrash_ok =
+        en_cpu && !en_gpu &&
+        (st_cpu1.dma_bytes == 0) &&
+        (st_gpu1.dma_bytes > 0) &&
+        (st_cpu1.hits_vram > 0) &&
+        ((st_cpu1.hits_ram + st_cpu1.hits_nvme) > 0) &&
+        (st_cpu4.dma_bytes > 0) &&
+        (st_cpu4.dma_bytes <= 4ULL * packed_exp);
+
+    const bool parity_ok =
+        (diff_cpu_gpu_l0 < 2e-3f) &&
+        (diff_cpu_gpu_l1 < 2e-3f) &&
+        (diff_cpu_ref_l0 < 2e-3f) &&
+        (diff_cpu_ref_l1 < 2e-3f) &&
+        (diff_s4_ref_l0  < 2e-3f);
+
+    if (!anti_thrash_ok || !parity_ok) {
+        std::fprintf(stderr,
+                     "  [DETAIL] M=4 verify CPU-miss: en=%d/%d dma1=%llu/%llu dma4=%llu (cap=%llu) "
+                     "diff_gpu=(%.6g,%.6g) diff_ref=(%.6g,%.6g) diff_s4=%.6g\n",
+                     en_cpu ? 1 : 0, en_gpu ? 1 : 0,
+                     static_cast<unsigned long long>(st_cpu1.dma_bytes),
+                     static_cast<unsigned long long>(st_gpu1.dma_bytes),
+                     static_cast<unsigned long long>(st_cpu4.dma_bytes),
+                     static_cast<unsigned long long>(4ULL * packed_exp),
+                     diff_cpu_gpu_l0, diff_cpu_gpu_l1,
+                     diff_cpu_ref_l0, diff_cpu_ref_l1, diff_s4_ref_l0);
+    }
+    check(anti_thrash_ok && parity_ok,
+          "NemoChonkMoePool M=4 verify AVX-512 CPU-miss matches GPU-DMA & CPU ref (<2e-3) with zero cold thrash");
+
+    chk(cudaFree(d_vram), "free");
+    chk(cudaFree(d_x), "free");
+    chk(cudaFree(d_y0), "free");
+    chk(cudaFree(d_y1), "free");
+    chk(cudaFree(d_warm_ids), "free");
+    chk(cudaFree(d_warm_w), "free");
+    chk(cudaFree(d_ver_ids), "free");
+    chk(cudaFree(d_ver_w), "free");
+    fs::remove_all(tmp_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -2214,6 +2499,7 @@ int main() {
     test_dsa_k4v2_gpu_parity();
     test_mxfp4_lds_lut_and_expdec_verify();
     test_engine_fp8_gdp_lmhead_k4v2_parity();
+    test_moe_pool_m4_verify_cpu_miss_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

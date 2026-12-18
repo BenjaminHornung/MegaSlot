@@ -98,12 +98,14 @@ public:
         float* d_y_out_f32,
         cudaStream_t compute_stream);
 
-    // Split API + convenience wrapper for M > 1 (prefill & M=2..7 speculative verification):
+    // Split API + convenience wrapper for M > 1 (prefill & M=2..8 speculative verification):
     void begin_route_async(
         const int32_t* d_topk_ids,
         const float* d_topk_weights,
         int M,
-        cudaStream_t compute_stream);
+        cudaStream_t compute_stream,
+        const float* d_x_f32 = nullptr,
+        bool is_spec_verify = false);
 
     void finish_layer(
         int layer_idx,
@@ -138,6 +140,7 @@ public:
     float s2_redirect_thresh() const { return s2_redirect_thresh_; }
     void set_super_expert_mask(int layer_idx, const uint32_t* host_mask_16_u32);
     bool pure_lru_enabled() const { return use_pure_lru_; }
+    bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }
 
     int num_layers() const { return static_cast<int>(layers_.size()); }
     MoeCacheStats stats() const { return stats_; }
@@ -285,6 +288,8 @@ private:
     cudaEvent_t ev_route_done_     = nullptr;
     cudaEvent_t ev_route_copy_     = nullptr;
     cudaEvent_t ev_y_cpu_h2d_      = nullptr;
+    cudaEvent_t ev_verify_x_copy_  = nullptr;
+    cudaEvent_t ev_verify_y_h2d_   = nullptr;
     cudaEvent_t ev_dma_done_       = nullptr;
     cudaEvent_t ev_compute_busy_   = nullptr;
     cudaEvent_t ev_bounce_done_[2] = {nullptr, nullptr};
@@ -292,7 +297,10 @@ private:
     cudaEvent_t ev_desc_h2d_[DESC_RING] = {};
     bool route_copy_recorded_      = false;
     bool route_copied_x_           = false;
+    bool route_copied_x_verify_    = false;
+    int  route_copied_x_verify_m_  = 0;
     bool y_cpu_h2d_recorded_       = false;
+    bool verify_y_h2d_recorded_    = false;
     cudaStream_t last_y_cpu_stream_ = nullptr;
 
     // Pinned host + device transfer buffers for M=1 and batched M>1 MoE
@@ -318,17 +326,41 @@ private:
 
     // Persistent AVX-512 worker pool (default clamp(hw/2, 4, 16)) + async background dispatcher
     static constexpr int DEFAULT_CPU_MISS_CAP = 6;
-    int    cpu_threads_        = 0;
-    int    cpu_miss_cap_       = DEFAULT_CPU_MISS_CAP;
-    bool   cpu_miss_enabled_   = false;
-    bool   async_cpu_dispatch_ = true;
-    float* h_x_m1_             = nullptr; // [L] pinned host copy of M=1 latent input
-    float* h_y_cpu_m1_         = nullptr; // [L] pinned host output from CPU misses
-    float* d_y_cpu_m1_         = nullptr; // [L] device buffer added into d_y_out_f32
-    std::vector<float> h_inter_cpu_;      // [16 * FF]
+    static constexpr int MAX_VERIFY_M         = 8;
+    int    cpu_threads_             = 0;
+    int    cpu_miss_cap_            = DEFAULT_CPU_MISS_CAP;
+    bool   cpu_miss_enabled_        = false;
+    bool   cpu_verify_miss_enabled_ = false;
+    bool   async_cpu_dispatch_      = true;
+    float* h_x_m1_                  = nullptr; // [L] pinned host copy of M=1 latent input
+    float* h_y_cpu_m1_              = nullptr; // [L] pinned host output from CPU misses
+    float* d_y_cpu_m1_              = nullptr; // [L] device buffer added into d_y_out_f32
+    float* h_x_verify_              = nullptr; // [MAX_VERIFY_M * L] pinned host copy of M=2..8 verify input
+    float* h_y_verify_              = nullptr; // [MAX_VERIFY_M * L] pinned host output from CPU verify misses
+    float* d_y_verify_              = nullptr; // [MAX_VERIFY_M * L] device buffer added into d_y_out_f32
+    std::vector<float> h_inter_cpu_;           // [16 * FF]
+    size_t verify_worker_stride_    = 0;       // 16-float aligned floats per worker (>= MAX_VERIFY_M * L)
+    std::vector<float> verify_worker_y_;       // [nw * verify_worker_stride_]
+    std::vector<float> verify_worker_x_;       // [nw * verify_worker_stride_]
+    std::vector<float> verify_worker_out_;     // [nw * verify_worker_stride_]
+    std::vector<uint8_t> verify_worker_touched_; // [nw * 64] cache-line padded per-worker flags
+    std::atomic<int> verify_next_task_{0};
+
+    struct CpuVerifyTask {
+        const uint8_t* w1_q = nullptr;
+        const uint8_t* w1_s = nullptr;
+        const uint8_t* w2_q = nullptr;
+        const uint8_t* w2_s = nullptr;
+        int   tok_idx[MAX_VERIFY_M] = {};
+        float tok_w[MAX_VERIFY_M]   = {};
+        int   tok_count = 0;
+        int   j_begin   = 0;
+        int   j_end     = 0;
+    };
+    std::vector<CpuVerifyTask> verify_tasks_;
 
     struct CpuMoeJob {
-        int phase = 0; // 1 = W1 + ClampedReLU2, 2 = W2 + weighted accum
+        int phase = 0; // 1 = M=1 W1+ClampedReLU2, 2 = M=1 W2+accum, 3 = M=2..8 verify expert-batch
         const uint8_t* w1_q_ptrs[16] = {};
         const uint8_t* w1_s_ptrs[16] = {};
         const uint8_t* w2_q_ptrs[16] = {};
@@ -338,6 +370,8 @@ private:
         int L = 0;
         int FF = 0;
         float clamp_scale = 16.0f;
+        int verify_M = 0;
+        int verify_num_tasks = 0;
     };
     CpuMoeJob cpu_job_;
     std::vector<std::thread> cpu_workers_;
@@ -368,6 +402,15 @@ private:
     void start_cpu_pool();
     void stop_cpu_pool();
     void run_cpu_m1_misses(const LayerDesc& ld, const int* miss_ids, const float* miss_w, int count);
+    void execute_verify_worker(int worker_id);
+    void run_cpu_verify_misses(
+        const LayerDesc& ld,
+        const std::vector<int>& cpu_misses,
+        const std::vector<int>& counts,
+        const std::vector<int>& offsets,
+        const std::vector<int32_t>& all_tok_idx,
+        const std::vector<float>& all_tok_w,
+        int M);
 };
 
 } // namespace nemochonk
