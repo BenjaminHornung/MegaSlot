@@ -64,6 +64,8 @@ struct Dsv41GenResult {
     int spec_steps = 0;
     int spec_drafted = 0;
     int spec_accepted = 0;
+    int suffix_steps = 0;
+    int suffix_accepted = 0;
     int decode_steps = 0;
     bool used_photon = false;
     bool aborted = false;
@@ -369,6 +371,10 @@ private:
     void ensure_ephemeral_tp4(bool enable);
     void compute_head_logits_tp4(int T_rows, bool need_all_logits, std::vector<float>& host_logits);
     void compute_head_argmax_tp4(int T_rows, bool need_all, std::vector<int32_t>& out_gids);
+    // Exact sharded GPU threshold-filtered top-K sampler (returns false if any row exceeds per-rank candidate cap -> caller falls back to full logits).
+    bool compute_head_sample_tp4(int T_rows, int max_chk, float temperature, float top_p, int top_k,
+                                 uint64_t& rng_state, const int32_t* drafts, int K,
+                                 std::vector<int32_t>& out_toks);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
     void save_spec_checkpoint_tp4(int n_tokens);
@@ -419,6 +425,8 @@ private:
     std::condition_variable tp_done_cv_;
     std::atomic<uint64_t> tp_epoch_{0};
     std::atomic<int> tp_rem_{0};
+    std::atomic<int> tp_sleepers_{0};
+    std::atomic<bool> tp_main_sleeping_{false};
     bool tp_stop_ = false;
     const std::function<void(int)>* tp_fn_ = nullptr;
     std::mutex tp_err_mu_;

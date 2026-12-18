@@ -1174,6 +1174,10 @@ void Dsv41HttpServer::run() {
         if (engine_.prefix_cache_pinned() > 0) {
             (void)engine_.save_prefix_ring_disk(sf + ".harness", /*pinned_only=*/true, /*max_bytes=*/1024ULL << 20);
         }
+        const char* hp_env = std::getenv("NEFON_DSV41_SAVE_HOT_PATH");
+        if ((hp_env && hp_env[0] != '\0') || total_output_tokens_.load() >= 10000) {
+            engine_.save_hot_profile((hp_env && hp_env[0] != '\0') ? std::string(hp_env) : (sf + ".hot_live.txt"));
+        }
     }
 }
 

@@ -127,17 +127,19 @@ void Dsv41Engine::start_tp4_pool() {
             HF_CUDA_CHECK(cudaSetDevice(dev));
             uint64_t seen = 0;
             while (true) {
-                // Brief spin (~100 us) for sub-microsecond decode dispatch, then sleep on cv
+                // Brief spin (~150 us) for sub-microsecond decode dispatch, then sleep on cv
                 uint64_t cur = tp_epoch_.load(std::memory_order_acquire);
-                for (int sp = 0; sp < 4000 && cur == seen && !tp_stop_; ++sp) {
+                for (int sp = 0; sp < 16000 && cur == seen && !tp_stop_; ++sp) {
 #if defined(__x86_64__) || defined(_M_X64)
                     __builtin_ia32_pause();
 #endif
                     cur = tp_epoch_.load(std::memory_order_acquire);
                 }
-                if (cur == seen) {
+                if (cur == seen && !tp_stop_) {
                     std::unique_lock<std::mutex> lk(tp_mu_);
+                    tp_sleepers_.fetch_add(1, std::memory_order_seq_cst);
                     tp_cv_.wait(lk, [&] { return tp_stop_ || tp_epoch_.load(std::memory_order_acquire) != seen; });
+                    tp_sleepers_.fetch_sub(1, std::memory_order_relaxed);
                     cur = tp_epoch_.load(std::memory_order_acquire);
                 }
                 if (tp_stop_) break;
@@ -153,9 +155,11 @@ void Dsv41Engine::start_tp4_pool() {
                     std::fflush(stderr);
                     std::abort();
                 }
-                if (tp_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> lk(tp_mu_);
-                    tp_done_cv_.notify_one();
+                if (tp_rem_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                    if (tp_main_sleeping_.load(std::memory_order_seq_cst)) {
+                        std::lock_guard<std::mutex> lk(tp_mu_);
+                        tp_done_cv_.notify_one();
+                    }
                 }
             }
         });
@@ -177,20 +181,22 @@ void Dsv41Engine::run_tp4_parallel(const std::function<void(int rank)>& fn) {
     tp_err_ = nullptr;
     tp_fn_ = &fn;
     tp_rem_.store(4, std::memory_order_relaxed);
-    tp_epoch_.fetch_add(1, std::memory_order_release);
-    {
+    tp_epoch_.fetch_add(1, std::memory_order_seq_cst);
+    if (tp_sleepers_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(tp_mu_);
         tp_cv_.notify_all();
     }
     // Brief spin wait on completion for ultra-low decode overhead
-    for (int sp = 0; sp < 4000 && tp_rem_.load(std::memory_order_acquire) > 0; ++sp) {
+    for (int sp = 0; sp < 16000 && tp_rem_.load(std::memory_order_acquire) > 0; ++sp) {
 #if defined(__x86_64__) || defined(_M_X64)
         __builtin_ia32_pause();
 #endif
     }
     if (tp_rem_.load(std::memory_order_acquire) > 0) {
         std::unique_lock<std::mutex> lk(tp_mu_);
+        tp_main_sleeping_.store(true, std::memory_order_seq_cst);
         tp_done_cv_.wait(lk, [&] { return tp_rem_.load(std::memory_order_acquire) == 0; });
+        tp_main_sleeping_.store(false, std::memory_order_relaxed);
     }
     tp_fn_ = nullptr;
     if (tp_err_) std::rethrow_exception(tp_err_);
@@ -2011,6 +2017,150 @@ void Dsv41Engine::compute_head_argmax_tp4(int T_rows, bool need_all, std::vector
     std::memcpy(out_gids.data(), h_argmax_pin_, static_cast<size_t>(n_out) * sizeof(int32_t));
 }
 
+
+struct Tp4LogitCand {
+    float val;
+    int32_t gid;
+};
+
+__global__ void k_tp4_row_max_and_filter(
+    const float* __restrict__ logits, // [T, lv]
+    int T, int lv, int vo,
+    float delta,                      // keep logits >= row_max - delta
+    int cap,                          // max candidates per row per rank
+    Tp4LogitCand* __restrict__ out_c, // [T, cap]
+    int32_t* __restrict__ out_cnt,    // [T] (exact count; if > cap -> overflow)
+    float* __restrict__ out_rmax      // [T]
+) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const float* row = logits + static_cast<size_t>(t) * lv;
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < lv; i += blockDim.x) {
+        mx = fmaxf(mx, row[i]);
+    }
+    __shared__ float sm[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        mx = (lane < (blockDim.x >> 5)) ? sm[lane] : -1e30f;
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        if (lane == 0) { sm[0] = mx; out_rmax[t] = mx; out_cnt[t] = 0; }
+    }
+    __syncthreads();
+    const float thresh = sm[0] - delta;
+    Tp4LogitCand* dst = out_c + static_cast<size_t>(t) * cap;
+    for (int i = threadIdx.x; i < lv; i += blockDim.x) {
+        const float v = row[i];
+        if (v >= thresh) {
+            const int slot = atomicAdd(&out_cnt[t], 1);
+            if (slot < cap) { dst[slot].val = v; dst[slot].gid = vo + i; }
+        }
+    }
+}
+
+bool Dsv41Engine::compute_head_sample_tp4(
+    int T_rows, int max_chk, float temperature, float top_p, int top_k,
+    uint64_t& rng_state, const int32_t* drafts, int K,
+    std::vector<int32_t>& out_toks
+) {
+    if (T_rows <= 0 || T_rows > 16 || temperature <= 1e-6f) return false;
+    constexpr int kCap = 256;
+    const int k = std::clamp(top_k > 0 ? top_k : 40, 1, weights_.config().vocab_size);
+    if (k > 128) return false;
+    // Any token with logit < global_max - 18*T has exp(-(18)) = 1.5e-8 relative probability.
+    const float delta = std::max(18.0f * temperature, 12.0f);
+
+    struct RankScratch {
+        Tp4LogitCand cands[16 * kCap];
+        int32_t cnt[16];
+        float rmax[16];
+    };
+    static thread_local RankScratch* h_pin[4] = {};
+    static thread_local RankScratch* d_scr[4] = {};
+    for (int r = 0; r < 4; ++r) {
+        if (!h_pin[r]) {
+            HF_CUDA_CHECK(cudaHostAlloc(&h_pin[r], sizeof(RankScratch), cudaHostAllocPortable));
+            HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+            HF_CUDA_CHECK(cudaMalloc(&d_scr[r], sizeof(RankScratch)));
+        }
+    }
+
+    const auto& cfg = weights_.config();
+    run_tp4_parallel([&](int r) {
+        auto& b = gb_[r];
+        auto s = ws_[r].compute_stream;
+        const int lv = Dsv41Weights::tp_vocab_size(r);
+        const int vo = Dsv41Weights::tp_vocab_offset(r);
+        launch_dsv41_hc_pre_rmsnorm(b.h, b.pre, weights_.tp_final_norm(r), cfg.rms_norm_eps,
+                                    T_rows, cfg.hidden_size, cfg.hc_mult, nullptr, b.x_f16, s);
+        launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, weights_.tp_lm_head(r), b.d_logits_local, nullptr, T_rows, s);
+        k_tp4_row_max_and_filter<<<T_rows, 256, 0, s>>>(
+            b.d_logits_local, T_rows, lv, vo, delta, kCap,
+            d_scr[r]->cands, d_scr[r]->cnt, d_scr[r]->rmax);
+        // Copy only cnt + rmax + active rows' candidates (~8 KB/token instead of 517 KB!)
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_pin[r], d_scr[r], sizeof(RankScratch), cudaMemcpyDeviceToHost, s));
+        HF_CUDA_CHECK(cudaStreamSynchronize(s));
+    });
+
+    out_toks.assign(T_rows, -1);
+    std::vector<Tp4LogitCand> merged;
+    merged.reserve(4 * kCap);
+    const int n_eval = std::min(T_rows, max_chk + 1);
+    for (int t = 0; t < n_eval; ++t) {
+        float gmax = -1e30f;
+        for (int r = 0; r < 4; ++r) gmax = std::max(gmax, h_pin[r]->rmax[t]);
+        const float gthresh = gmax - delta;
+        merged.clear();
+        for (int r = 0; r < 4; ++r) {
+            if (h_pin[r]->rmax[t] < gthresh) continue;
+            // If this rank had > kCap tokens within its local delta AND its local floor <= gthresh,
+            // it's safe only if cnt <= kCap; otherwise fall back to exact full logits.
+            if (h_pin[r]->cnt[t] > kCap) return false;
+            const int nc = h_pin[r]->cnt[t];
+            const Tp4LogitCand* src = h_pin[r]->cands + static_cast<size_t>(t) * kCap;
+            for (int i = 0; i < nc; ++i) {
+                if (src[i].val >= gthresh) merged.push_back(src[i]);
+            }
+        }
+        if (merged.empty()) return false;
+        const int keep_k = std::min(k, static_cast<int>(merged.size()));
+        std::partial_sort(merged.begin(), merged.begin() + keep_k, merged.end(),
+                          [](const Tp4LogitCand& a, const Tp4LogitCand& b) {
+                              return (a.val != b.val) ? (a.val > b.val) : (a.gid < b.gid);
+                          });
+        const float inv_t = 1.0f / temperature;
+        double probs[128];
+        double sum = 0.0;
+        for (int i = 0; i < keep_k; ++i) {
+            probs[i] = std::exp(static_cast<double>(merged[i].val - gmax) * inv_t);
+            sum += probs[i];
+        }
+        double cum = 0.0;
+        int keep = keep_k;
+        for (int i = 0; i < keep_k; ++i) {
+            probs[i] /= sum;
+            cum += probs[i];
+            if (cum >= top_p) { keep = i + 1; break; }
+        }
+        rng_state = rng_state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const double u = static_cast<double>((rng_state >> 11) & ((1ULL << 53) - 1)) / static_cast<double>(1ULL << 53);
+        double rv = u * cum;
+        int32_t chosen = merged[0].gid;
+        for (int i = 0; i < keep; ++i) {
+            rv -= probs[i];
+            if (rv <= 0.0) { chosen = merged[i].gid; break; }
+        }
+        out_toks[t] = chosen;
+        // Stop early once we hit the first rejected draft token!
+        if (drafts && t < K && chosen != drafts[t]) break;
+    }
+    return true;
+}
+
 void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vector<float>& last_logits) {
     if (N <= 0) return;
     if (N > 8) ensure_ephemeral_tp4(false);
@@ -2494,10 +2644,16 @@ void Dsv41Engine::dspark_draft_tp4(
             HF_CUDA_CHECK(cudaStreamSynchronize(s));
         }
     });
+    float cum_th = 0.50f;
+    if (const char* cm = std::getenv("NEFON_DSV41_DSPARK_CUM"); cm && cm[0] != '\0') {
+        cum_th = std::clamp(static_cast<float>(std::atof(cm)), 0.0f, 1.0f);
+    }
+    float cum = 1.0f;
     for (int i = 0; i < T; ++i) {
         const float cf = h_dspark_conf_pin_[i];
         const int32_t tk = h_dspark_tok_pin_[i];
-        if (cf < opts_.dspark_conf_threshold && i > 0) break;
+        cum *= std::clamp(cf, 0.0f, 1.0f);
+        if (i > 0 && (cf < opts_.dspark_conf_threshold || (cum_th > 0.0f && cum < cum_th))) break;
         out_tokens.push_back(tk);
         out_confs.push_back(cf);
         prefetch_engram_append(tk);

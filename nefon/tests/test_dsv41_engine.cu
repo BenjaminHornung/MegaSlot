@@ -556,6 +556,51 @@ int main(int argc, char** argv) {
         run_one("code_lru_cpp", "Write a fast C++20 thread-safe LRU cache with O(1) get and put methods, clean modular helpers, and brief complexity analysis.", gen_len, true);
         run_one("code_lru_cpp_w2", "Write a fast C++20 thread-safe LRU cache with O(1) get and put methods, clean modular helpers, and brief complexity analysis.", gen_len, true);
 
+        // 4c. DSpark cumulative confidence sweep + Suffix-Draft code-edit/copy test (KL=0)
+        engine.set_dspark_conf_threshold(0.35f);
+        for (const char* cv : {"0.0", "0.35", "0.50", "0.60"}) {
+            setenv("NEFON_DSV41_DSPARK_CUM", cv, 1);
+            char tag[32];
+            std::snprintf(tag, sizeof(tag), "essay_cum=%s", cv);
+            run_one(tag, kProse[1].prompt, gen_len, true);
+        }
+        unsetenv("NEFON_DSV41_DSPARK_CUM");
+        engine.set_dspark_conf_threshold(0.40f);
+        {
+            const std::string edit_prompt =
+                "Refactor this React + Tailwind gym pricing section to add a fourth Enterprise tier while keeping every existing tier, className, feature bullet, and button label completely intact:\n```tsx\n"
+                "export const PricingSection = () => (\n"
+                "  <section id=\"pricing\" className=\"py-24 bg-zinc-950 text-white\">\n"
+                "    <div className=\"max-w-7xl mx-auto px-6 grid grid-cols-1 md:grid-cols-3 gap-8\">\n"
+                "      <div className=\"rounded-2xl border border-zinc-800 bg-zinc-900/60 p-8 flex flex-col justify-between\">\n"
+                "        <div><h3 className=\"text-xl font-bold tracking-tight\">Starter</h3><p className=\"mt-2 text-zinc-400\">Essential gym access and locker room amenities.</p></div>\n"
+                "        <ul className=\"mt-6 space-y-3 text-sm text-zinc-300\"><li>24/7 Keycard Floor Access</li><li>Free Fitness Assessment</li><li>Mobile Workout Tracker</li><li>Towel & Sauna Service</li></ul>\n"
+                "        <button className=\"mt-8 w-full rounded-xl bg-emerald-500 py-3 font-semibold text-zinc-950 hover:bg-emerald-400 transition\">Start Free Trial</button>\n"
+                "      </div>\n"
+                "      <div className=\"rounded-2xl border border-emerald-500/60 bg-zinc-900 p-8 flex flex-col justify-between\">\n"
+                "        <div><h3 className=\"text-xl font-bold tracking-tight\">Pro Athlete</h3><p className=\"mt-2 text-zinc-400\">Unlimited classes, recovery lounge, and coaching.</p></div>\n"
+                "        <ul className=\"mt-6 space-y-3 text-sm text-zinc-300\"><li>24/7 Keycard Floor Access</li><li>Unlimited HIIT & Strength Classes</li><li>Cryotherapy & Cold Plunge</li><li>Weekly 1-on-1 Coach Check-in</li></ul>\n"
+                "        <button className=\"mt-8 w-full rounded-xl bg-emerald-500 py-3 font-semibold text-zinc-950 hover:bg-emerald-400 transition\">Start Free Trial</button>\n"
+                "      </div>\n"
+                "    </div>\n"
+                "  </section>\n"
+                ");\n```";
+            setenv("NEFON_DSV41_SUFFIX_DRAFT", "0", 1);
+            auto r_ns = run_one("tsx_edit_nosfx", edit_prompt, gen_len, true);
+            unsetenv("NEFON_DSV41_SUFFIX_DRAFT");
+            auto r_ws = run_one("tsx_edit_sfx", edit_prompt, gen_len, true);
+            std::printf("[Suffix] tsx_edit parity=%s | sfx_steps=%d sfx_acc=%d\n",
+                        (r_ns.gen_ids == r_ws.gen_ids) ? "EXACT" : "DIFF", r_ws.suffix_steps, r_ws.suffix_accepted);
+            // Also verify temperature > 0 fast GPU top-K sampling speed
+            Dsv41GenParams tp; tp.max_tokens = 128; tp.temperature = 0.6f; tp.top_k = 40; tp.top_p = 0.95f; tp.use_dspark = true;
+            auto pids = engine.tokenizer().encode(std::string("<｜begin▁of▁sentence｜><｜User｜>") + kProse[1].prompt + "<｜Assistant｜><｜thought｜>\n<｜/thought｜>", false);
+            engine.reset();
+            auto r_tmp = engine.generate(pids, tp);
+            double ttps = (r_tmp.gen_ids.size() > 1 && r_tmp.decode_ms > 0) ? (r_tmp.gen_ids.size() - 1) * 1000.0 / r_tmp.decode_ms : 0.0;
+            std::printf("[essay_temp=0.6     ] gen=%3zu st=%2d | %.2f tok/s | acc=%d/%d\n",
+                        r_tmp.gen_ids.size(), r_tmp.spec_steps, ttps, r_tmp.spec_accepted, r_tmp.spec_drafted);
+        }
+
         // 5. All 3 prose prompts (FP32, th=0.45, cold vs warm)
         engine.set_dspark_conf_threshold(0.45f);
         for (const auto& kp : kProse) {

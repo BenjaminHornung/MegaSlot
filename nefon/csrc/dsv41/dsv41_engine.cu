@@ -1828,6 +1828,10 @@ Dsv41GenResult Dsv41Engine::generate(
     const auto& cfg = weights_.config();
     const int vocab = cfg.vocab_size;
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    if (params.temperature > 1e-6f) {
+        const uint64_t ns = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        rng ^= ns * 0xBF58476D1CE4E5B9ULL + static_cast<uint64_t>(prompt_tokens.size());
+    }
     const int N_prompt = static_cast<int>(prompt_tokens.size());
     const bool no_imgs = embed_override_map_.empty();
     int min_ov_pos = N_prompt;
@@ -1917,6 +1921,98 @@ Dsv41GenResult Dsv41Engine::generate(
     std::vector<float> confs;
     std::vector<int32_t> verify_in;
 
+    // 100% lossless LZ77-style Suffix / Prompt-Lookup Drafter (scans last 32K tokens in O(1) amortized).
+    // On matching code/HTML/Tailwind/JSON/edit spans, drafts up to K=7 (T=8, inside CUDA Graph) and
+    // skips DSpark MTP drafting (~2.5 ms saved), verified identically against the exact target model!
+    struct SuffixMatcher {
+        enum { kWin = 32768, kMask = 65535 };
+        std::vector<int32_t> hist;
+        std::vector<int32_t> head;
+        std::vector<int32_t> prev;
+        bool enabled = false;
+        int min_n = 4;
+        int max_k = 7;
+        int cooldown = 0;
+        int last_hit = 0;
+        static inline uint32_t h3(int32_t a, int32_t b, int32_t c) noexcept {
+            uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9E3779B185EBCA87ULL;
+            x ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xC2B2AE3D27D4EB4FULL;
+            x ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x165667B19E3779F9ULL;
+            return static_cast<uint32_t>((x ^ (x >> 32)) & kMask);
+        }
+        void init(const std::vector<int32_t>& prompt, bool en) {
+            enabled = en;
+            if (!en) return;
+            if (const char* mn = std::getenv("NEFON_DSV41_SUFFIX_MIN_N"); mn && mn[0] != '\0') {
+                min_n = std::atoi(mn);
+                if (min_n <= 0) { enabled = false; return; }
+                min_n = std::clamp(min_n, 3, 12);
+            }
+            if (const char* mk = std::getenv("NEFON_DSV41_SUFFIX_MAX_K"); mk && mk[0] >= '1' && mk[0] <= '7') {
+                max_k = std::atoi(mk);
+            }
+            head.assign(kMask + 1, -1);
+            const size_t start = (prompt.size() > static_cast<size_t>(kWin)) ? (prompt.size() - kWin) : 0;
+            hist.reserve((prompt.size() - start) + 1024);
+            prev.reserve((prompt.size() - start) + 1024);
+            for (size_t i = start; i < prompt.size(); ++i) push(prompt[i]);
+        }
+        void push(int32_t tok) {
+            if (!enabled) return;
+            const int idx = static_cast<int>(hist.size());
+            hist.push_back(tok);
+            prev.push_back(-1);
+            if (idx >= 2) {
+                const uint32_t b = h3(hist[idx - 2], hist[idx - 1], tok);
+                prev[idx] = head[b];
+                head[b] = idx;
+            }
+        }
+        // Lookup exact suffix ending with (hist.back()-1, hist.back(), cur_tok); returns best match len (0 if none).
+        int draft(int32_t cur_tok, int32_t eos_id, int max_rem, std::vector<int32_t>& out, std::vector<float>& out_c) {
+            out.clear(); out_c.clear();
+            if (!enabled || cooldown > 0 || max_rem < 2) {
+                if (cooldown > 0) --cooldown;
+                return 0;
+            }
+            const int n = static_cast<int>(hist.size());
+            if (n < 4) return 0;
+            const int eff_min = (last_hit >= 3) ? std::max(3, min_n - 1) : min_n;
+            const int want_k = std::min(max_k, max_rem);
+            const uint32_t b = h3(hist[n - 2], hist[n - 1], cur_tok);
+            int best_p = -1, best_len = 0;
+            int probes = 0;
+            for (int p = head[b]; p >= 2 && probes < 24; p = prev[p], ++probes) {
+                if (p >= n - 1) continue; // need at least 1 continuation token strictly before current tail
+                if (hist[p] != cur_tok || hist[p - 1] != hist[n - 1] || hist[p - 2] != hist[n - 2]) continue;
+                int ml = 3;
+                const int lim = std::min({16, p, n - 1});
+                while (ml < lim && hist[p - ml] == hist[n - ml]) ++ml;
+                if (ml > best_len) {
+                    best_len = ml;
+                    best_p = p;
+                    if (best_len >= 12) break;
+                }
+            }
+            if (best_p < 0 || best_len < eff_min) return 0;
+            const int take_k = std::min(want_k, (best_len >= 6) ? max_k : std::min(max_k, 5));
+            const float base_conf = (best_len >= 8) ? 0.96f : ((best_len >= 5) ? 0.90f : 0.84f);
+            for (int j = 1; j <= take_k && (best_p + j) < n; ++j) {
+                const int32_t tk = hist[best_p + j];
+                out.push_back(tk);
+                out_c.push_back(std::max(0.55f, base_conf - 0.03f * (j - 1)));
+                if (tk == eos_id) break;
+            }
+            if (static_cast<int>(out.size()) < 2) { out.clear(); out_c.clear(); return 0; }
+            return best_len;
+        }
+    } suffix;
+    {
+        const char* se = std::getenv("NEFON_DSV41_SUFFIX_DRAFT");
+        const bool want_sfx = use_spec && weights_.is_tp() && !(se && se[0] == '0');
+        suffix.init(prompt_tokens, want_sfx);
+    }
+
     uint64_t prev_vh = 0, prev_lh = 0, prev_cm = 0;
     get_moe_stats(prev_vh, prev_lh, prev_cm);
     uint64_t ac_prev_vh = prev_vh, ac_prev_lh = prev_lh, ac_prev_cm = prev_cm;
@@ -1996,7 +2092,17 @@ Dsv41GenResult Dsv41Engine::generate(
             continue;
         }
 
-        dspark_draft(cur_tok, kv_.pos, drafts, confs);
+        bool used_suffix = false;
+        const int rem_toks = params.max_tokens - static_cast<int>(res.gen_ids.size());
+        const int sfx_ml = suffix.draft(cur_tok, tokenizer_.eos_token_id(), rem_toks, drafts, confs);
+        if (sfx_ml > 0 && !drafts.empty()) {
+            used_suffix = true;
+            if (weights_.is_tp()) {
+                for (int32_t tk : drafts) prefetch_engram_append(tk);
+            }
+        } else {
+            dspark_draft(cur_tok, kv_.pos, drafts, confs);
+        }
         if (drafts.empty()) {
             const int p0 = kv_.pos;
             forward_trunk(&cur_tok, 1, false, &logits, -1, true);
@@ -2006,6 +2112,8 @@ Dsv41GenResult Dsv41Engine::generate(
             res.gen_ids.push_back(nxt);
             if (params.on_token && !params.on_token(nxt)) { res.aborted = true; res.finish_reason = "abort"; break; }
             if (is_stop(nxt)) { res.finish_reason = "stop"; break; }
+            suffix.push(cur_tok);
+            suffix.last_hit = 0;
             cur_tok = nxt;
             if (weights_.is_tp()) {
                 prefetch_engram_reset(kv_.pos);
@@ -2044,8 +2152,9 @@ Dsv41GenResult Dsv41Engine::generate(
         verify_exact_prefix_ = (exact_m < 1 + K) ? exact_m : 0;
 
         const bool fast_greedy = weights_.is_tp() && (params.temperature <= 0.0f);
+        const bool try_gpu_sample = weights_.is_tp() && (params.temperature > 0.0f) && (params.top_k <= 128);
         std::vector<int32_t> argmax_gids;
-        if (fast_greedy) {
+        if (fast_greedy || try_gpu_sample) {
             forward_trunk(verify_in.data(), 1 + K, /*need_all_logits=*/false, nullptr, -1, /*capture_dspark_taps=*/true);
         } else {
             forward_trunk(verify_in.data(), 1 + K, /*need_all_logits=*/true, &logits, -1, /*capture_dspark_taps=*/true);
@@ -2072,17 +2181,26 @@ Dsv41GenResult Dsv41Engine::generate(
                 gc_prev_vh = vh; gc_prev_lh = lh; gc_prev_cm = cm; gc_prev_gh = gh;
             }
         }
+        bool have_gpu_toks = false;
+        const int max_chk = std::min(K, first_dirty);
         if (fast_greedy) {
             compute_head_argmax_tp4(first_dirty, true, argmax_gids);
+            have_gpu_toks = true;
+        } else if (try_gpu_sample) {
+            have_gpu_toks = compute_head_sample_tp4(first_dirty, max_chk, params.temperature, params.top_p,
+                                                    params.top_k, rng, drafts.data(), K, argmax_gids);
+            if (!have_gpu_toks) {
+                compute_head_logits_tp4(first_dirty, true, logits);
+            }
         }
         ++res.spec_steps;
         res.spec_drafted += K;
+        if (used_suffix) ++res.suffix_steps;
 
         int accepted = 0;
         int32_t next_tok = -1;
-        const int max_chk = std::min(K, first_dirty);
         for (int i = 0; i < max_chk; ++i) {
-            const int32_t tgt = fast_greedy
+            const int32_t tgt = have_gpu_toks
                 ? argmax_gids[i]
                 : sample_logits(logits.data() + static_cast<size_t>(i) * vocab, vocab,
                                 params.temperature, params.top_p, params.top_k, rng);
@@ -2101,7 +2219,7 @@ Dsv41GenResult Dsv41Engine::generate(
                 next_tok = drafts[first_dirty - 1];
                 accepted = first_dirty - 1;
             } else {
-                next_tok = fast_greedy
+                next_tok = have_gpu_toks
                     ? argmax_gids[K]
                     : sample_logits(logits.data() + static_cast<size_t>(K) * vocab, vocab,
                                     params.temperature, params.top_p, params.top_k, rng);
@@ -2122,6 +2240,15 @@ Dsv41GenResult Dsv41Engine::generate(
         }
         dspark_seed(p0, 1 + accepted, 0);
         res.spec_accepted += accepted;
+        if (used_suffix) {
+            res.suffix_accepted += accepted;
+            suffix.last_hit = accepted;
+            if (accepted == 0) suffix.cooldown = 2;
+        } else {
+            suffix.last_hit = 0;
+        }
+        suffix.push(cur_tok);
+        for (int i = 0; i < accepted; ++i) suffix.push(drafts[i]);
         ++res.decode_steps;
 
         bool stopped = false;
