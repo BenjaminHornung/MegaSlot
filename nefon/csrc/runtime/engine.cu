@@ -1686,8 +1686,14 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
-    HF_CUDA_CHECK(cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0));
+    cudaError_t irc = cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0);
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
+    if (irc == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        graph_ver_exec_[slot][M][is_sparse] = nullptr;
+    } else {
+        HF_CUDA_CHECK(irc);
+    }
 
     state_.committed = saved_committed;
     state_.working   = saved_working;
@@ -5422,7 +5428,12 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (ld <= fork_d) return tokens[ld];
         return tokens[branch_b + (ld - fork_d - 1)];
     };
-    if (!do_prof_ver && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads() &&
+    // Keep persistent CUDA/HIP verify graphs for M <= 6 (hot DFlash2/MTP steady-state) and
+    // tree verify (branch_b > 0). Occasional long GaaD-lite linear drafts (M = 7..16) run
+    // via the eager path below so we never lazily instantiate up to 40 extra 40-layer graphs
+    // (~1.5+ GiB driver VRAM) and trigger OOM on 24 GiB GPUs.
+    const bool allow_ver_graph = (M <= 6 || branch_b > 0);
+    if (!do_prof_ver && use_m1_cuda_graph_ && allow_ver_graph && host_dma_.has_disjoint_heads() &&
         kv_.seq_len + M <= ver_graph_limit) {
         for (int i = 0; i < M; ++i) {
             if (branch_b > 0 && i >= branch_b) {
@@ -5444,13 +5455,30 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
         const int slot = state_.committed;
         const int is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+        bool graph_ok = true;
         if (graph_ver_exec_[slot][M][is_sparse] == nullptr) {
-            capture_verify_graph(slot, M, is_sparse);
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (128ULL << 20)) {
+                graph_ok = false;
+            } else {
+                capture_verify_graph(slot, M, is_sparse);
+            }
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
-        HF_CUDA_CHECK(cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_));
-        return d_logits_;
+        if (graph_ok && graph_ver_exec_[slot][M][is_sparse] != nullptr) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
+            cudaError_t lrc = cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_);
+            if (lrc == cudaSuccess) {
+                return d_logits_;
+            }
+            if (lrc == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                cudaGraphExecDestroy(graph_ver_exec_[slot][M][is_sparse]);
+                graph_ver_exec_[slot][M][is_sparse] = nullptr;
+            } else {
+                HF_CUDA_CHECK(lrc);
+            }
+        }
     }
 
     if (ple_dma_in_flight_) {
