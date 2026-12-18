@@ -250,6 +250,27 @@ void launch_exl3_multi_linear_6bit(
     cudaStream_t stream
 );
 
+struct Exl3GroupOp {
+    static constexpr int kMaxBatch = 24;
+    int count = 0;
+    int K = 0;
+    int N = 0;
+    int bits = 0;
+    const uint16_t* trellis[kMaxBatch] = {};
+    const half*     suh[kMaxBatch]     = {};
+    const half*     svh[kMaxBatch]     = {};
+    const half*     x[kMaxBatch]       = {};
+    float*          y_f32[kMaxBatch]   = {};
+    half*           y_f16[kMaxBatch]   = {};
+};
+
+void launch_exl3_group_linear(
+    const Exl3GroupOp& op,
+    void* scratch,
+    int M,
+    cudaStream_t stream
+);
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,

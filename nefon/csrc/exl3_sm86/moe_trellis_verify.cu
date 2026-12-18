@@ -644,6 +644,249 @@ void launch_exl3_linear(
     }
 }
 
+__global__ __launch_bounds__(256)
+void wht128_in_f16_group_kernel(
+    Exl3GroupOp op,
+    half* __restrict__ x_rot,
+    int M
+) {
+    const int k_blocks = op.K >> 7;
+    const int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int per_b = M * k_blocks;
+    if (warp_global >= op.count * per_b) return;
+
+    const int b = warp_global / per_b;
+    const int rem = warp_global - b * per_b;
+    const int m = rem / k_blocks;
+    const int kb = rem - m * k_blocks;
+    const int lane = threadIdx.x & 31;
+    const int col = (kb << 7) + (lane << 2);
+
+    const uint2 xv = *reinterpret_cast<const uint2*>(op.x[b] + static_cast<size_t>(m) * op.K + col);
+    const uint2 sv = *reinterpret_cast<const uint2*>(op.suh[b] + col);
+    half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&sv.x));
+    half2 p1 = __hmul2(*reinterpret_cast<const half2*>(&xv.y), *reinterpret_cast<const half2*>(&sv.y));
+
+    float v0 = __low2float(p0), v1 = __high2float(p0), v2 = __low2float(p1), v3 = __high2float(p1);
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 out_v;
+    half2 o0 = __floats2half2_rn(v0, v1);
+    half2 o1 = __floats2half2_rn(v2, v3);
+    out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(x_rot + (static_cast<size_t>(b) * M + m) * op.K + col) = out_v;
+}
+
+template <int K_BITS, int NW_CTA, bool M_EQ_1>
+__global__ __launch_bounds__(NW_CTA * 32)
+void exl3_transposed_mma_group_kernel(
+    Exl3GroupOp op,
+    const half* __restrict__ x_rot_all,
+    float* __restrict__ partials_all,
+    int M, int k_grid
+) {
+    constexpr int TILE_U32 = exl3_tile_u32<K_BITS>();
+    const int b = blockIdx.z;
+    if (b >= op.count) return;
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(op.trellis[b]);
+    const half* x_rot = x_rot_all + static_cast<size_t>(b) * M * op.K;
+    float* partials = partials_all + static_cast<size_t>(b) * k_grid * M * op.N;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int n_tile = blockIdx.x * NW_CTA + warp_id;
+    const int n_tiles_total = op.N >> 4;
+    if (n_tile >= n_tiles_total) return;
+
+    const int total_kt = op.K >> 4;
+    const int ks = blockIdx.y;
+    const int kt_per = (total_kt + k_grid - 1) / k_grid;
+    const int k_start = ks * kt_per;
+    const int k_end = min(total_kt, k_start + kt_per);
+
+    const int group_id = lane_id >> 2;
+    const int tid_in_g = lane_id & 3;
+    const int k_off0 = tid_in_g * 2;
+    const bool valid_b = M_EQ_1 ? (group_id == 0) : (group_id < M);
+    const half* x_tok = M_EQ_1 ? x_rot : (valid_b ? (x_rot + static_cast<size_t>(group_id) * op.K) : x_rot);
+    const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_tok + (k_start << 4) + k_off0);
+
+    Dq6LaneMeta m6(lane_id);
+    const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_total) * TILE_U32;
+    const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_total + n_tile) * TILE_U32;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    if constexpr (K_BITS == 6) {
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tile_ptr += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    } else if constexpr (K_BITS == 4) {
+        const uint32_t* tp_lane = tile_ptr + lane_id;
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t p_lo = __ldg(tp_lane);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    } else {
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tile_ptr += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    }
+
+    const int n_lo = n_tile * 16 + group_id;
+    const int n_hi = n_lo + 8;
+    if constexpr (M_EQ_1) {
+        if (tid_in_g == 0) {
+            float* dst_ks = partials + static_cast<size_t>(ks) * op.N;
+            dst_ks[n_lo] = d0;
+            dst_ks[n_hi] = d2;
+        }
+    } else {
+        const int m0 = tid_in_g * 2;
+        const int m1 = m0 + 1;
+        float* dst_ks = partials + static_cast<size_t>(ks) * M * op.N;
+        if (m0 < M) { dst_ks[static_cast<size_t>(m0) * op.N + n_lo] = d0; dst_ks[static_cast<size_t>(m0) * op.N + n_hi] = d2; }
+        if (m1 < M) { dst_ks[static_cast<size_t>(m1) * op.N + n_lo] = d1; dst_ks[static_cast<size_t>(m1) * op.N + n_hi] = d3; }
+    }
+}
+
+template <bool OUT_FP32>
+__global__ __launch_bounds__(256)
+void wht128_reduce_out_svh_group_kernel(
+    Exl3GroupOp op,
+    const float* __restrict__ partials_all,
+    int M, int k_grid
+) {
+    const int n_blocks = op.N >> 7;
+    const int per_b = M * n_blocks;
+    const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_g >= op.count * per_b) return;
+
+    const int b = warp_g / per_b;
+    const int rem = warp_g - b * per_b;
+    const int m = rem / n_blocks;
+    const int nb = rem - m * n_blocks;
+    const int lane = threadIdx.x & 31;
+    const int col = (nb << 7) + (lane << 2);
+
+    const float* partials = partials_all + static_cast<size_t>(b) * k_grid * M * op.N;
+    const size_t ks_stride = static_cast<size_t>(M) * op.N;
+    const size_t base = static_cast<size_t>(m) * op.N + col;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    for (int ks = 0; ks < k_grid; ++ks) {
+        float4 f = *reinterpret_cast<const float4*>(partials + ks * ks_stride + base);
+        v0 += f.x; v1 += f.y; v2 += f.z; v3 += f.w;
+    }
+
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    const uint2 sv = *reinterpret_cast<const uint2*>(op.svh[b] + col);
+    half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+    v0 *= __low2float(s0);
+    v1 *= __high2float(s0);
+    v2 *= __low2float(s1);
+    v3 *= __high2float(s1);
+
+    if constexpr (OUT_FP32) {
+        *reinterpret_cast<float4*>(op.y_f32[b] + base) = make_float4(v0, v1, v2, v3);
+    } else {
+        uint2 o;
+        half2 h0 = __floats2half2_rn(v0, v1);
+        half2 h1 = __floats2half2_rn(v2, v3);
+        o.x = *reinterpret_cast<const uint32_t*>(&h0);
+        o.y = *reinterpret_cast<const uint32_t*>(&h1);
+        *reinterpret_cast<uint2*>(op.y_f16[b] + base) = o;
+    }
+}
+
+void launch_exl3_group_linear(
+    const Exl3GroupOp& op,
+    void* scratch,
+    int M,
+    cudaStream_t stream
+) {
+    if (op.count <= 0 || M <= 0) return;
+    if (op.count == 1 || M > EXL3_MAX_DECODE_M || op.count > Exl3GroupOp::kMaxBatch ||
+        (op.K & 127) != 0 || (op.N & 127) != 0) {
+        for (int b = 0; b < op.count; ++b) {
+            Exl3Linear lw;
+            lw.trellis = op.trellis[b];
+            lw.suh = op.suh[b];
+            lw.svh = op.svh[b];
+            lw.in_features = op.K;
+            lw.out_features = op.N;
+            lw.bits = op.bits;
+            launch_exl3_linear(op.x[b], scratch, lw, op.y_f32[b], op.y_f16[b], M, stream);
+        }
+        return;
+    }
+
+    const int n_tiles = op.N >> 4;
+    const int n_ctas = (n_tiles + 3) / 4;
+    const int total_kt = op.K >> 4;
+    int k_grid = 1;
+    while (op.count * n_ctas * k_grid < 328 && k_grid < 16 && (total_kt / (k_grid * 2)) >= 4 &&
+           (static_cast<size_t>(op.count) * (k_grid * 2) * M * op.N * sizeof(float) <= (24ULL << 20))) {
+        k_grid *= 2;
+    }
+
+    ScratchBumpAllocator sb(scratch, 32ULL << 20);
+    auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(op.count) * M * op.K);
+    auto* partials = sb.alloc_typed<float>(static_cast<size_t>(op.count) * k_grid * M * op.N);
+
+    const int total_w_in = op.count * M * (op.K >> 7);
+    wht128_in_f16_group_kernel<<<(total_w_in + 7) / 8, 256, 0, stream>>>(op, x_rot, M);
+
+    dim3 grid(n_ctas, k_grid, op.count);
+    auto dispatch_grp = [&](auto tag_bits) {
+        constexpr int KB = decltype(tag_bits)::value;
+        if (M == 1)
+            exl3_transposed_mma_group_kernel<KB, 4, true><<<grid, 128, 0, stream>>>(op, x_rot, partials, 1, k_grid);
+        else
+            exl3_transposed_mma_group_kernel<KB, 4, false><<<grid, 128, 0, stream>>>(op, x_rot, partials, M, k_grid);
+    };
+    switch (op.bits) {
+        case 2: dispatch_grp(std::integral_constant<int, 2>{}); break;
+        case 15: dispatch_grp(std::integral_constant<int, 15>{}); break;
+        case 25: dispatch_grp(std::integral_constant<int, 25>{}); break;
+        case 35: dispatch_grp(std::integral_constant<int, 35>{}); break;
+        case 3: dispatch_grp(std::integral_constant<int, 3>{}); break;
+        case 4: dispatch_grp(std::integral_constant<int, 4>{}); break;
+        case 5: dispatch_grp(std::integral_constant<int, 5>{}); break;
+        default: dispatch_grp(std::integral_constant<int, 6>{}); break;
+    }
+
+    const int total_w_red = op.count * M * (op.N >> 7);
+    const int threads_red = (total_w_red <= 128) ? 32 : 256;
+    const int warps_cta = threads_red >> 5;
+    const int blks_red = (total_w_red + warps_cta - 1) / warps_cta;
+    if (op.y_f32[0] != nullptr) {
+        wht128_reduce_out_svh_group_kernel<true><<<blks_red, threads_red, 0, stream>>>(op, partials, M, k_grid);
+    } else {
+        wht128_reduce_out_svh_group_kernel<false><<<blks_red, threads_red, 0, stream>>>(op, partials, M, k_grid);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_exl3_linear_prerotated(
     const half* x_rot,
     void* scratch,
