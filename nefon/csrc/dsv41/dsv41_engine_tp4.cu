@@ -331,6 +331,7 @@ void Dsv41Engine::init_tp4() {
     for (int r = 0; r < ng; ++r) {
         HF_CUDA_CHECK(cudaSetDevice(gpus[r]));
         ws_[r].init_lru(static_cast<size_t>(min_cap) * max_slot_b, max_slot_b);
+        ws_[r].init_dev_moe();
         if (opts_.verbose) {
             std::printf("[Dsv41Engine TP=4] GPU %d: free_after_init=%.1f MiB -> Dynamic LRU=%d slots (%.1f MiB, %.2f MiB/slot)\n",
                         gpus[r], free_arr[r] / (1024.0 * 1024.0), ws_[r].lru.capacity,
@@ -351,6 +352,7 @@ void Dsv41Engine::init_tp4() {
         HF_CUDA_CHECK(cudaMemcpy(d_bak_ptrs_[r],  tp_kv_[r].bak_layer_rings.data(), static_cast<size_t>(nl) * sizeof(float*), cudaMemcpyHostToDevice));
     }
 
+    sync_dev_moe_tables_tp4();
     start_tp4_pool();
 }
 
@@ -387,6 +389,67 @@ void Dsv41Engine::release_tp4() {
         if (h_eg_scales_pin_[ei]) { cudaFreeHost(h_eg_scales_pin_[ei]); h_eg_scales_pin_[ei] = nullptr; }
     }
     tp4_comm_.release();
+}
+
+void Dsv41Engine::sync_dev_moe_tables_tp4() {
+    if (!weights_.is_tp()) return;
+    const auto& cfg = weights_.config();
+    const int nl = cfg.num_hidden_layers;
+    const int n_mtp = weights_.num_mtp_layers();
+    constexpr int kML = Dsv41GpuExpertLru::kMaxLayers;
+    constexpr int kME = Dsv41GpuExpertLru::kMaxExperts;
+    std::vector<const uint8_t*> h_ptrs(kML * kME, nullptr);
+    std::vector<uint8_t> h_stat(kML * kME, 0);
+    std::vector<const uint8_t*> h_mtp(4 * kME, nullptr);
+    for (int r = 0; r < 4; ++r) {
+        if (!ws_[r].dev_moe_ready) continue;
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+        std::fill(h_ptrs.begin(), h_ptrs.end(), nullptr);
+        std::fill(h_stat.begin(), h_stat.end(), 0);
+        for (int li = 0; li < nl; ++li) {
+            const auto& lw = weights_.tp_layer(r, li);
+            for (int e = 0; e < lw.num_experts; ++e) {
+                if (lw.expert_vram_ptrs[e] != nullptr) {
+                    h_ptrs[li * kME + e] = lw.expert_vram_ptrs[e];
+                    h_stat[li * kME + e] = 1;
+                } else {
+                    const int sl = ws_[r].lru.peek_slot(li, e);
+                    if (sl >= 0) {
+                        h_ptrs[li * kME + e] = ws_[r].lru.slot_ptr(sl);
+                        h_stat[li * kME + e] = 0;
+                    }
+                }
+            }
+        }
+        std::fill(h_mtp.begin(), h_mtp.end(), nullptr);
+        for (int mi = 0; mi < n_mtp && mi < 4; ++mi) {
+            const auto& mw = weights_.tp_mtp_layer(r, mi);
+            for (int e = 0; e < mw.num_experts && e < kME; ++e) {
+                h_mtp[mi * kME + e] = mw.expert_vram_ptrs[e];
+            }
+        }
+        HF_CUDA_CHECK(cudaMemcpy(ws_[r].d_expert_ptrs, h_ptrs.data(), h_ptrs.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(ws_[r].d_expert_is_static, h_stat.data(), h_stat.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(ws_[r].d_mtp_expert_ptrs, h_mtp.data(), h_mtp.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+        ws_[r].ptr_patches.count = 0;
+    }
+}
+
+void Dsv41Engine::pull_dev_moe_hits_tp4() {
+    if (!weights_.is_tp() || ws_.empty() || !ws_[0].dev_moe_ready) return;
+    constexpr int kML = Dsv41GpuExpertLru::kMaxLayers;
+    constexpr int kME = Dsv41GpuExpertLru::kMaxExperts;
+    std::vector<uint32_t> h_hits(kML * kME, 0);
+    HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[0]));
+    HF_CUDA_CHECK(cudaMemcpy(h_hits.data(), ws_[0].d_expert_hits, h_hits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemset(ws_[0].d_expert_hits, 0, h_hits.size() * sizeof(uint32_t)));
+    const int nl = weights_.config().num_hidden_layers;
+    for (int li = 0; li < nl; ++li) {
+        auto& lw0 = weights_.tp_layer(0, li);
+        for (int e = 0; e < lw0.num_experts && e < static_cast<int>(lw0.expert_hits.size()); ++e) {
+            lw0.expert_hits[e] += h_hits[li * kME + e];
+        }
+    }
 }
 
 void Dsv41Engine::flush_engram_prefetch() {
@@ -560,6 +623,13 @@ void Dsv41Engine::run_layer_range_tp4(
     }
 
     const bool do_prof = (std::getenv("NEFON_DSV41_TIMING") != nullptr && T <= 8);
+    const char* pg_env = std::getenv("NEFON_DSV41_PREGATE");
+    const bool use_pregate = !(pg_env && pg_env[0] == '0') && (T <= 8) && (weights_.host_expert_count() > 0) &&
+                             !(std::getenv("NEFON_DSV41_DEV_MOE") && std::getenv("NEFON_DSV41_DEV_MOE")[0] == '0');
+    int max_pg = 4;
+    if (const char* pm = std::getenv("NEFON_DSV41_PREGATE_MAX"); pm && pm[0] >= '0' && pm[0] <= '9') {
+        max_pg = std::atoi(pm);
+    }
 
     run_tp4_parallel([&](int r) {
         auto& b = gb_[r];
@@ -617,6 +687,18 @@ void Dsv41Engine::run_layer_range_tp4(
                                       T, H, hc, b.a_pre, b.a_post, b.a_comb, s,
                                       reinterpret_cast<float*>(ws_[r].exl3_scratch));
             launch_dsv41_hc_pre_rmsnorm(b.h, b.pre, lw.attn_norm, cfg.rms_norm_eps, T, H, hc, b.x_f32, b.x_f16, s);
+            const bool do_pg = use_pregate && max_pg > 0 && ws_[r].dev_moe_ready && ws_[r].lru.capacity >= 64 &&
+                               (T * cfg.num_experts_per_tok <= 64);
+            if (do_pg) {
+                launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, ws_[r].moe_x_exp, s);
+                launch_dsv41_moe_route(ws_[r].cublas, ws_[r].moe_x_exp, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
+                                       T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, b.moe_sc, s);
+                HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_pg_ready, s));
+                HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_pg_ready, 0));
+                HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_pg_idx, ws_[r].d_pg_idx,
+                                              static_cast<size_t>(T) * cfg.num_experts_per_tok * sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, ws_[r].copy_stream));
+            }
 
             const int ratio = cfg.ratio_for_layer(li);
             const float* fc = reinterpret_cast<const float*>(ratio ? b.rope_comp : b.rope_win);
@@ -675,10 +757,20 @@ void Dsv41Engine::run_layer_range_tp4(
                 cur_clen = cb.clen;
             }
 
-            launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, lw.wq_a, b.qr, nullptr, T, s);
-            launch_dsv41_finish(b.qr, lw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
-                                Dsv41QuantMode::NONE, b.qr_f16, s);
-            launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, lw.wkv, b.kv, nullptr, T, s);
+            if (T <= 8 && lw.wq_a.bits == 6 && lw.wkv.bits == 6) {
+                Exl3MultiProj6 mp;
+                mp.count = 2;
+                mp.w[0] = &lw.wq_a; mp.y_f32[0] = b.qr;
+                mp.w[1] = &lw.wkv;  mp.y_f32[1] = b.kv;
+                launch_exl3_multi_linear_6bit(b.x_f16, ws_[r].exl3_scratch, mp, T, s);
+                launch_dsv41_finish(b.qr, lw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
+                                    Dsv41QuantMode::NONE, b.qr_f16, s);
+            } else {
+                launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, lw.wq_a, b.qr, nullptr, T, s);
+                launch_dsv41_finish(b.qr, lw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
+                                    Dsv41QuantMode::NONE, b.qr_f16, s);
+                launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, lw.wkv, b.kv, nullptr, T, s);
+            }
             launch_dsv41_finish_pos(b.kv, lw.kv_norm, cfg.rms_norm_eps, T, cfg.head_dim,
                                     cfg.qk_rope_head_dim, fc, nullptr, pos0, 1, 1, false,
                                     Dsv41QuantMode::FP8_E4M3, nullptr, s);
@@ -723,6 +815,9 @@ void Dsv41Engine::run_layer_range_tp4(
                     split_scr, nullptr, pos0 + t0, s, b.kv, pos0,
                     d_ckv_c, d_ckv_s);
 
+                if (do_pg && t0 == 0) {
+                    launch_dsv41_moe_pregate_issue(ws_[r], lw, T * cfg.num_experts_per_tok, max_pg, s);
+                }
                 launch_dsv41_finish_pos(b.o_attn, nullptr, 0.0f, tb * nh_r, cfg.head_dim,
                                         cfg.qk_rope_head_dim, fc, nullptr, sub_pos0, nh_r, 1, true,
                                         Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
@@ -790,8 +885,8 @@ void Dsv41Engine::run_layer_range_tp4(
 
             launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
                                    T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
-            launch_dsv41_moe_forward(ws_[r], lw, b.x_f16, b.moe_idx, b.moe_w, T, H,
-                                     inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
+            launch_dsv41_moe_forward_dev(ws_[r], lw, false, 0, b.x_f16, b.moe_idx, b.moe_w, T, H,
+                                         inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
 
             if (T <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.f_post, b.f_comb, T, hc, s);
@@ -812,6 +907,14 @@ void Dsv41Engine::run_layer_range_tp4(
                 if (eg_pf_use[ei][t]) weights_.engram_reader().wait_batch(eg_pf_use[ei][t]);
             }
         }
+    }
+    if (T > 8 && weights_.host_expert_count() > 0) {
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+            HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].compute_stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+        }
+        sync_dev_moe_tables_tp4();
     }
 }
 
@@ -1031,8 +1134,8 @@ void Dsv41Engine::dspark_draft_tp4(
             launch_dsv41_hc_pre_rmsnorm(b.d_ds_h, b.a_pre, mw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, b.x_f16, s);
             launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, mw.gate_weight, mw.gate_bias, cfg.routed_scaling_factor,
                                    T, H, cfg.dspark_n_routed_experts, cfg.dspark_num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
-            launch_dsv41_moe_forward(ws_[r], mw, b.x_f16, b.moe_idx, b.moe_w, T, H,
-                                     inter_r, cfg.dspark_num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
+            launch_dsv41_moe_forward_dev(ws_[r], mw, true, mb, b.x_f16, b.moe_idx, b.moe_w, T, H,
+                                         inter_r, cfg.dspark_num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
             tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.d_ds_h, b.f_post, b.f_comb, T, hc, s);
             HF_CUDA_CHECK(cudaMemcpyAsync(b.d_ds_pre, b.f_pre, static_cast<size_t>(T) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s));
         }

@@ -334,6 +334,8 @@ private:
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
     void save_spec_checkpoint_tp4(int n_tokens);
     void rollback_spec_checkpoint_tp4(int keep_pos);
+    void sync_dev_moe_tables_tp4();
+    void pull_dev_moe_hits_tp4();
     void flush_engram_prefetch();
     void prefetch_engram_reset(int pos0);
     void prefetch_engram_append(int32_t tok);

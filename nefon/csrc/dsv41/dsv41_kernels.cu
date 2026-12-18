@@ -118,6 +118,50 @@ int Dsv41GpuExpertLru::acquire_slot(int layer_id, int expert_id) {
     return s;
 }
 
+int Dsv41GpuExpertLru::acquire_slot_evict_skip(int layer_id, int expert_id, int skip_layer, int* out_ev_layer, int* out_ev_exp) {
+    if (out_ev_layer) *out_ev_layer = -1;
+    if (out_ev_exp) *out_ev_exp = -1;
+    const uint32_t new_key = (static_cast<uint32_t>(layer_id) << 16) | static_cast<uint32_t>(expert_id);
+    int s = -1;
+    if (count < capacity) {
+        s = count++;
+        prev[s] = -1;
+        next[s] = head;
+        if (head >= 0) prev[head] = s;
+        head = s;
+        if (tail < 0) tail = s;
+    } else {
+        s = tail;
+        if (skip_layer >= 0) {
+            int cur = tail;
+            while (cur >= 0) {
+                const uint32_t ck = slot_key[cur];
+                if (ck == 0xFFFFFFFFu || static_cast<int>(ck >> 16) != skip_layer) {
+                    s = cur;
+                    break;
+                }
+                cur = prev[cur];
+            }
+        }
+        const uint32_t old_key = slot_key[s];
+        if (old_key != 0xFFFFFFFFu) {
+            const int ol = static_cast<int>(old_key >> 16);
+            const int oe = static_cast<int>(old_key & 0xFFFFu);
+            if (ol >= 0 && ol < kMaxLayers && oe >= 0 && oe < kMaxExperts) {
+                key_to_slot[ol * kMaxExperts + oe] = -1;
+                if (out_ev_layer) *out_ev_layer = ol;
+                if (out_ev_exp) *out_ev_exp = oe;
+            }
+        }
+        move_to_front(s);
+    }
+    slot_key[s] = new_key;
+    if (layer_id >= 0 && layer_id < kMaxLayers && expert_id >= 0 && expert_id < kMaxExperts) {
+        key_to_slot[layer_id * kMaxExperts + expert_id] = static_cast<int16_t>(s);
+    }
+    return s;
+}
+
 void Dsv41DeviceWorkspace::init(int dev, size_t expert_slot_bytes, int max_moe_tokens) {
     release();
     device_id = dev;
@@ -192,8 +236,75 @@ void Dsv41DeviceWorkspace::init_lru(size_t lru_bytes, size_t per_slot_bytes) {
     }
 }
 
+__global__ void k_dsv41_patch_ptrs(const uint8_t** d_ptrs, Dsv41PtrPatchBatch batch) {
+    const int i = threadIdx.x;
+    if (i < batch.count) d_ptrs[batch.items[i].idx] = batch.items[i].ptr;
+}
+
+void Dsv41DeviceWorkspace::init_dev_moe() {
+    if (d_expert_ptrs) return;
+    HF_CUDA_CHECK(cudaSetDevice(device_id));
+    constexpr size_t kTot = static_cast<size_t>(Dsv41GpuExpertLru::kMaxLayers) * Dsv41GpuExpertLru::kMaxExperts;
+    HF_CUDA_CHECK(cudaMalloc(&d_expert_ptrs,      kTot * sizeof(const uint8_t*)));
+    HF_CUDA_CHECK(cudaMalloc(&d_expert_is_static, kTot * sizeof(uint8_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_expert_hits,      kTot * sizeof(uint32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_mtp_expert_ptrs,  4ULL * Dsv41GpuExpertLru::kMaxExperts * sizeof(const uint8_t*)));
+    HF_CUDA_CHECK(cudaMemset(d_expert_ptrs,      0, kTot * sizeof(const uint8_t*)));
+    HF_CUDA_CHECK(cudaMemset(d_expert_is_static, 0, kTot * sizeof(uint8_t)));
+    HF_CUDA_CHECK(cudaMemset(d_expert_hits,      0, kTot * sizeof(uint32_t)));
+    HF_CUDA_CHECK(cudaMemset(d_mtp_expert_ptrs,  0, 4ULL * Dsv41GpuExpertLru::kMaxExperts * sizeof(const uint8_t*)));
+    HF_CUDA_CHECK(cudaMalloc(&d_moe_plan, sizeof(Dsv41DevMoePlan)));
+    HF_CUDA_CHECK(cudaMalloc(&d_moe_miss, sizeof(Dsv41DevMoeMiss)));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_moe_miss, sizeof(Dsv41DevMoeMiss), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaMalloc(&d_pg_idx, 64 * sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_pg_w,   64 * sizeof(float)));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_pg_idx, 64 * sizeof(int32_t), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_resolve,  cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_done, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_ready, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pg_ready, cudaEventDisableTiming));
+    ptr_patches.count = 0;
+    pf_pending = false;
+    moe_done_recorded = false;
+    dev_moe_ready = true;
+}
+
+void Dsv41DeviceWorkspace::flush_ptr_patches(cudaStream_t stream) {
+    if (ptr_patches.count <= 0 || !d_expert_ptrs) { ptr_patches.count = 0; return; }
+    k_dsv41_patch_ptrs<<<1, Dsv41PtrPatchBatch::kMax, 0, stream>>>(d_expert_ptrs, ptr_patches);
+    ptr_patches.count = 0;
+}
+
+void Dsv41DeviceWorkspace::queue_ptr_patch(int layer_id, int expert_id, const uint8_t* ptr, cudaStream_t stream) {
+    if (!d_expert_ptrs || layer_id < 0 || layer_id >= Dsv41GpuExpertLru::kMaxLayers ||
+        expert_id < 0 || expert_id >= Dsv41GpuExpertLru::kMaxExperts) return;
+    if (ptr_patches.count >= Dsv41PtrPatchBatch::kMax) flush_ptr_patches(stream);
+    ptr_patches.items[ptr_patches.count++] = {layer_id * Dsv41GpuExpertLru::kMaxExperts + expert_id, ptr};
+}
+
 void Dsv41DeviceWorkspace::release() {
     lru.release(device_id);
+    if (d_expert_ptrs || d_moe_plan) {
+        cudaSetDevice(device_id);
+        if (ev_pg_ready)       { cudaEventDestroy(ev_pg_ready); ev_pg_ready = nullptr; }
+        if (ev_pf_ready)       { cudaEventDestroy(ev_pf_ready); ev_pf_ready = nullptr; }
+        if (ev_moe_done)       { cudaEventDestroy(ev_moe_done); ev_moe_done = nullptr; }
+        if (ev_resolve)        { cudaEventDestroy(ev_resolve);  ev_resolve = nullptr; }
+        if (h_pg_idx)          { cudaFreeHost(h_pg_idx);        h_pg_idx = nullptr; }
+        if (d_pg_w)            { cudaFree(d_pg_w);              d_pg_w = nullptr; }
+        if (d_pg_idx)          { cudaFree(d_pg_idx);            d_pg_idx = nullptr; }
+        if (h_moe_miss)        { cudaFreeHost(h_moe_miss);      h_moe_miss = nullptr; }
+        if (d_moe_miss)        { cudaFree(d_moe_miss);          d_moe_miss = nullptr; }
+        if (d_moe_plan)        { cudaFree(d_moe_plan);          d_moe_plan = nullptr; }
+        if (d_mtp_expert_ptrs) { cudaFree(d_mtp_expert_ptrs);   d_mtp_expert_ptrs = nullptr; }
+        if (d_expert_hits)     { cudaFree(d_expert_hits);       d_expert_hits = nullptr; }
+        if (d_expert_is_static){ cudaFree(d_expert_is_static);  d_expert_is_static = nullptr; }
+        if (d_expert_ptrs)     { cudaFree(d_expert_ptrs);       d_expert_ptrs = nullptr; }
+        dev_moe_ready = false;
+        pf_pending = false;
+        moe_done_recorded = false;
+        ptr_patches.count = 0;
+    }
     if (cublas || exl3_scratch || compute_stream || copy_stream || cold_stage_slots[0] || moe_gate) {
         cudaSetDevice(device_id);
     }
@@ -3062,6 +3173,651 @@ void launch_dsv41_moe_forward(
             }
         }
     }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// ============================================================================
+
+// ============================================================================
+// 8b. Zero-Sync GPU-Resident MoE Routing & Bucketing (T <= 8) + Pre-Gate DMA
+// ============================================================================
+
+struct Dsv41DevLayoutOffs {
+    size_t off_w1_tr, off_w1_suh, off_w1_svh;
+    size_t off_w3_tr, off_w3_suh, off_w3_svh;
+    size_t off_w2_tr, off_w2_suh, off_w2_svh;
+};
+
+__global__ void k_dsv41_resolve_moe_dev(
+    const int32_t* __restrict__ topk_idx,
+    const float* __restrict__ topk_w,
+    const uint8_t* const* __restrict__ expert_ptrs,
+    const uint8_t* __restrict__ is_static,
+    uint32_t* __restrict__ expert_hits,
+    const half* __restrict__ d_x_f16,
+    half* __restrict__ moe_x_exp,
+    float* __restrict__ moe_gate,
+    float* __restrict__ moe_up,
+    half* __restrict__ moe_inter_h,
+    float* __restrict__ moe_y_exp,
+    Dsv41DevLayoutOffs lay,
+    int T, int top_k, int E, int H, int inter,
+    Dsv41DevMoePlan* __restrict__ plan,
+    Dsv41DevMoeMiss* __restrict__ miss
+) {
+    __shared__ int16_t s_e2u[Dsv41GpuExpertLru::kMaxExperts];
+    __shared__ int32_t s_u_exp[Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_u_cnt[Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_u_rows[Dsv41DevMoePlan::kMaxRoutes][8];
+    __shared__ float   s_u_wts[Dsv41DevMoePlan::kMaxRoutes][8];
+    __shared__ int32_t s_b_u[4][Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_b_cnt[4];
+
+    const int tid = threadIdx.x;
+    for (int e = tid; e < E; e += blockDim.x) s_e2u[e] = -1;
+    __syncthreads();
+
+    if (tid == 0) {
+        int n_uniq = 0;
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < top_k; ++k) {
+                const int e = topk_idx[t * top_k + k];
+                if (e < 0 || e >= E) continue;
+                int u = s_e2u[e];
+                if (u < 0) {
+                    u = n_uniq++;
+                    s_e2u[e] = static_cast<int16_t>(u);
+                    s_u_exp[u] = e;
+                    s_u_cnt[u] = 0;
+                }
+                const int c = s_u_cnt[u]++;
+                s_u_rows[u][c] = t;
+                s_u_wts[u][c] = topk_w[t * top_k + k];
+            }
+        }
+        s_b_cnt[0] = s_b_cnt[1] = s_b_cnt[2] = s_b_cnt[3] = 0;
+        int m_cnt = 0;
+        int m_pos = 0;
+        uint32_t vh = 0, lh = 0;
+        for (int u = 0; u < n_uniq; ++u) {
+            const int e = s_u_exp[u];
+            const int mc = s_u_cnt[u];
+            if (expert_hits != nullptr) expert_hits[e] += static_cast<uint32_t>(mc);
+            const uint8_t* ptr = expert_ptrs[e];
+            if (ptr != nullptr) {
+                if (!is_static || is_static[e]) ++vh; else ++lh;
+                const int bi = (mc == 1) ? 0 : ((mc == 2) ? 1 : ((mc <= 4) ? 2 : 3));
+                s_b_u[bi][s_b_cnt[bi]++] = u;
+            } else if (miss != nullptr) {
+                miss->miss_exp[m_cnt] = e;
+                miss->miss_off[m_cnt] = m_pos;
+                for (int j = 0; j < mc; ++j) {
+                    miss->miss_rows[m_pos] = s_u_rows[u][j];
+                    miss->miss_wts[m_pos]  = s_u_wts[u][j];
+                    ++m_pos;
+                }
+                ++m_cnt;
+            }
+        }
+        for (int bi = 0; bi < 4; ++bi) {
+            const int c = s_b_cnt[bi];
+            plan->n_exp[bi] = c;
+            plan->op_13[bi].count = 2 * c;
+            plan->op_2[bi].count  = c;
+        }
+        if (miss != nullptr) {
+            miss->miss_off[m_cnt] = m_pos;
+            miss->miss_cnt = m_cnt;
+            miss->n_vram_hit = vh;
+            miss->n_lru_hit = lh;
+        }
+    }
+    __syncthreads();
+
+    // Populate Exl3DevGroupOp descriptors for all 4 buckets in parallel across threads
+    constexpr int kBM[4] = {1, 2, 4, 8};
+    for (int bi = 0; bi < 4; ++bi) {
+        const int cnt = s_b_cnt[bi];
+        if (tid < cnt) {
+            const int u = s_b_u[bi][tid];
+            const int e = s_u_exp[u];
+            const int mc = s_u_cnt[u];
+            const uint8_t* ptr = expert_ptrs[e];
+            const int M = kBM[bi];
+            const half* xm = nullptr;
+            if (bi == 0) {
+                const int r0 = s_u_rows[u][0];
+                plan->m1_row[tid] = r0;
+                plan->m1_wt[tid]  = s_u_wts[u][0];
+                xm = d_x_f16 + static_cast<size_t>(r0) * H;
+            } else {
+                const int base = tid * M;
+                for (int j = 0; j < M; ++j) {
+                    if (j < mc) {
+                        plan->mk_rows[bi - 1][base + j] = s_u_rows[u][j];
+                        plan->mk_wts[bi - 1][base + j]  = s_u_wts[u][j];
+                    } else {
+                        plan->mk_rows[bi - 1][base + j] = 0;
+                        plan->mk_wts[bi - 1][base + j]  = 0.0f;
+                    }
+                }
+                xm = moe_x_exp + static_cast<size_t>(base) * H;
+            }
+            const uint16_t* w1_tr = reinterpret_cast<const uint16_t*>(ptr + lay.off_w1_tr);
+            const half*     w1_su = reinterpret_cast<const half*>(ptr + lay.off_w1_suh);
+            const half*     w1_sv = reinterpret_cast<const half*>(ptr + lay.off_w1_svh);
+            const uint16_t* w3_tr = reinterpret_cast<const uint16_t*>(ptr + lay.off_w3_tr);
+            const half*     w3_su = reinterpret_cast<const half*>(ptr + lay.off_w3_suh);
+            const half*     w3_sv = reinterpret_cast<const half*>(ptr + lay.off_w3_svh);
+            const uint16_t* w2_tr = reinterpret_cast<const uint16_t*>(ptr + lay.off_w2_tr);
+            const half*     w2_su = reinterpret_cast<const half*>(ptr + lay.off_w2_suh);
+            const half*     w2_sv = reinterpret_cast<const half*>(ptr + lay.off_w2_svh);
+
+            const size_t row_off = static_cast<size_t>(tid) * M;
+            plan->op_13[bi].trellis[tid] = w1_tr;
+            plan->op_13[bi].suh[tid]     = w1_su;
+            plan->op_13[bi].svh[tid]     = w1_sv;
+            plan->op_13[bi].x[tid]       = xm;
+            plan->op_13[bi].y_f32[tid]   = moe_gate + row_off * inter;
+
+            plan->op_13[bi].trellis[cnt + tid] = w3_tr;
+            plan->op_13[bi].suh[cnt + tid]     = w3_su;
+            plan->op_13[bi].svh[cnt + tid]     = w3_sv;
+            plan->op_13[bi].x[cnt + tid]       = xm;
+            plan->op_13[bi].y_f32[cnt + tid]   = moe_up + row_off * inter;
+
+            plan->op_2[bi].trellis[tid] = w2_tr;
+            plan->op_2[bi].suh[tid]     = w2_su;
+            plan->op_2[bi].svh[tid]     = w2_sv;
+            plan->op_2[bi].x[tid]       = moe_inter_h + row_off * inter;
+            plan->op_2[bi].y_f32[tid]   = moe_y_exp + row_off * H;
+        }
+    }
+}
+
+__global__ void k_dsv41_swiglu_clamp_dev(
+    const Dsv41DevMoePlan* __restrict__ plan, int bi, int M, int inter,
+    const float* __restrict__ gate, const float* __restrict__ up, float lim, half* __restrict__ out
+) {
+    const int total = plan->n_exp[bi] * M * inter;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float g = fminf(gate[i], lim);
+    const float u = fmaxf(-lim, fminf(lim, up[i]));
+    out[i] = __float2half((g / (1.0f + expf(-g))) * u);
+}
+
+__global__ void k_dsv41_gather_rows_dev(
+    const Dsv41DevMoePlan* __restrict__ plan, int bi, int M, int H,
+    const half* __restrict__ x_all, half* __restrict__ x_out
+) {
+    const int total_rows = plan->n_exp[bi] * M;
+    const int r = blockIdx.y;
+    const int d2 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= total_rows || d2 * 2 >= H) return;
+    const int src_r = plan->mk_rows[bi - 1][r];
+    reinterpret_cast<half2*>(x_out + static_cast<size_t>(r) * H)[d2] =
+        reinterpret_cast<const half2*>(x_all + static_cast<size_t>(src_r) * H)[d2];
+}
+
+__global__ void k_dsv41_batch_add_m1_dev(
+    const Dsv41DevMoePlan* __restrict__ plan, int H,
+    const float* __restrict__ y_exp, float* __restrict__ d_out
+) {
+    const int cnt = plan->n_exp[0];
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cnt <= 0 || d >= H) return;
+    for (int i = 0; i < cnt; ++i) {
+        const int row = plan->m1_row[i];
+        d_out[static_cast<size_t>(row) * H + d] += plan->m1_wt[i] * y_exp[static_cast<size_t>(i) * H + d];
+    }
+}
+
+__global__ void k_dsv41_scatter_add_mk_dev(
+    const Dsv41DevMoePlan* __restrict__ plan, int bi, int M, int H,
+    const float* __restrict__ y_exp, float* __restrict__ d_out
+) {
+    const int total_rows = plan->n_exp[bi] * M;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (total_rows <= 0 || d >= H) return;
+    const int32_t* rows = plan->mk_rows[bi - 1];
+    const float*   wts  = plan->mk_wts[bi - 1];
+    for (int r = 0; r < total_rows; ++r) {
+        const float w = wts[r];
+        if (w != 0.0f) {
+            d_out[static_cast<size_t>(rows[r]) * H + d] += w * y_exp[static_cast<size_t>(r) * H + d];
+        }
+    }
+}
+
+void launch_dsv41_moe_pregate_issue(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    int n_routes, int max_prefetch,
+    cudaStream_t compute_stream
+) {
+    if (!ws.dev_moe_ready || ws.lru.capacity < 64 || n_routes <= 0 || max_prefetch <= 0) return;
+    HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+    int issued = 0;
+    const int E = lw.num_experts;
+    const int li = lw.layer_id;
+    bool waited_moe = false;
+    for (int i = 0; i < n_routes && issued < max_prefetch; ++i) {
+        const int e = ws.h_pg_idx[i];
+        if (e < 0 || e >= E) continue;
+        if (lw.expert_vram_ptrs[e] != nullptr) continue;
+        if (lw.expert_host_ptrs[e] == nullptr) continue;
+        if (ws.lru.peek_slot(li, e) >= 0) continue;
+        // Skip duplicate in same pregate list (lru.peek_slot handles ones we already inserted above)
+        int ev_l = -1, ev_e = -1;
+        const int slot = ws.lru.acquire_slot_evict_skip(li, e, li, &ev_l, &ev_e);
+        if (ev_l >= 0) ws.queue_ptr_patch(ev_l, ev_e, nullptr, compute_stream);
+        ws.queue_ptr_patch(li, e, ws.lru.slot_ptr(slot), compute_stream);
+        if (!waited_moe && ws.moe_done_recorded) {
+            HF_CUDA_CHECK(cudaStreamWaitEvent(ws.copy_stream, ws.ev_moe_done, 0));
+            waited_moe = true;
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            ws.lru.slot_ptr(slot), lw.expert_host_ptrs[e],
+            lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
+        HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
+        ++issued;
+    }
+    if (issued > 0) {
+        HF_CUDA_CHECK(cudaEventRecord(ws.ev_pf_ready, ws.copy_stream));
+        ws.pf_pending = true;
+        ws.stat_pg_issued += static_cast<uint64_t>(issued);
+    }
+}
+
+bool dsv41_moe_dev_eligible(const Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw, bool is_mtp, int T, int top_k) {
+    const char* dm_env = std::getenv("NEFON_DSV41_DEV_MOE");
+    if (dm_env && dm_env[0] == '0') return false;
+    if (!ws.dev_moe_ready || T <= 0 || T > 8 || T * top_k > Dsv41DevMoePlan::kMaxRoutes) return false;
+    if (lw.expert_layout.bits_w1 != lw.expert_layout.bits_w3) return false;
+    if ((lw.expert_layout.in_features & 127) != 0 || (lw.expert_layout.inter_features & 127) != 0) return false;
+    if (!is_mtp && ws.lru.capacity < 64 && !lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr) return false;
+    return true;
+}
+
+void launch_dsv41_moe_dev_shared_and_resolve(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    bool is_mtp, int mtp_idx,
+    const half* d_x_f16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    int T, int H, int inter, int top_k, float swiglu_limit,
+    float* d_out_f32,
+    cudaStream_t stream
+) {
+    const int E = lw.num_experts;
+    const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
+        (is_mtp ? (lw.expert_vram_ptrs[0] != nullptr)
+                : (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr)));
+    if (lw.shared_w1.bits == lw.shared_w3.bits) {
+        Exl3GroupOp sop;
+        sop.count = 2; sop.K = lw.shared_w1.in_features; sop.N = lw.shared_w1.out_features; sop.bits = lw.shared_w1.bits;
+        sop.trellis[0] = lw.shared_w1.trellis; sop.suh[0] = lw.shared_w1.suh; sop.svh[0] = lw.shared_w1.svh;
+        sop.x[0] = d_x_f16; sop.y_f32[0] = ws.moe_gate;
+        sop.trellis[1] = lw.shared_w3.trellis; sop.suh[1] = lw.shared_w3.suh; sop.svh[1] = lw.shared_w3.svh;
+        sop.x[1] = d_x_f16; sop.y_f32[1] = ws.moe_up;
+        launch_exl3_group_linear(sop, ws.exl3_scratch, T, stream);
+    } else {
+        launch_exl3_linear(d_x_f16, ws.exl3_scratch, lw.shared_w1, ws.moe_gate, nullptr, T, stream);
+        launch_exl3_linear(d_x_f16, ws.exl3_scratch, lw.shared_w3, ws.moe_up,   nullptr, T, stream);
+    }
+    k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(T) * inter + 255) / 256), 256, 0, stream>>>(
+        ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(T) * inter);
+    launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, lw.shared_w2, d_out_f32, nullptr, T, stream);
+    if (!has_any_routed) return;
+    const Dsv41DevLayoutOffs lay = {
+        lw.expert_layout.off_w1_tr, lw.expert_layout.off_w1_suh, lw.expert_layout.off_w1_svh,
+        lw.expert_layout.off_w3_tr, lw.expert_layout.off_w3_suh, lw.expert_layout.off_w3_svh,
+        lw.expert_layout.off_w2_tr, lw.expert_layout.off_w2_suh, lw.expert_layout.off_w2_svh
+    };
+    const uint8_t* const* d_ptrs = is_mtp
+        ? (ws.d_mtp_expert_ptrs + static_cast<size_t>(mtp_idx) * Dsv41GpuExpertLru::kMaxExperts)
+        : (ws.d_expert_ptrs + static_cast<size_t>(lw.layer_id) * Dsv41GpuExpertLru::kMaxExperts);
+    const uint8_t* d_stat = is_mtp ? nullptr
+        : (ws.d_expert_is_static + static_cast<size_t>(lw.layer_id) * Dsv41GpuExpertLru::kMaxExperts);
+    uint32_t* d_hits = is_mtp ? nullptr
+        : (ws.d_expert_hits + static_cast<size_t>(lw.layer_id) * Dsv41GpuExpertLru::kMaxExperts);
+    k_dsv41_resolve_moe_dev<<<1, 128, 0, stream>>>(
+        d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
+        ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
+        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss);
+}
+
+void launch_dsv41_moe_dev_buckets(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    bool is_mtp,
+    const half* d_x_f16,
+    int T, int H, int inter, int top_k, float swiglu_limit,
+    float* d_out_f32,
+    cudaStream_t stream
+) {
+    const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
+        (is_mtp ? (lw.expert_vram_ptrs[0] != nullptr)
+                : (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr)));
+    if (!has_any_routed) return;
+    const int n_rt = T * top_k;
+    const int b1 = lw.expert_layout.bits_w1;
+    const int b2 = lw.expert_layout.bits_w2;
+    {
+        const int max_e = std::min(48, n_rt);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[0], ws.exl3_scratch, 2 * max_e, H, inter, b1, 1, stream);
+        k_dsv41_swiglu_clamp_dev<<<(max_e * inter + 255) / 256, 256, 0, stream>>>(
+            ws.d_moe_plan, 0, 1, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[0], ws.exl3_scratch, max_e, inter, H, b2, 1, stream);
+        k_dsv41_batch_add_m1_dev<<<(H + 255) / 256, 256, 0, stream>>>(ws.d_moe_plan, H, ws.moe_y_exp, d_out_f32);
+    }
+    const int kMinT[4] = {1, 2, 3, 5};
+    const int kBM[4]   = {1, 2, 4, 8};
+    const int kDiv[4]  = {1, 2, 3, 5};
+    for (int bi = 1; bi < 4; ++bi) {
+        if (T < kMinT[bi]) continue;
+        const int M = kBM[bi];
+        const int max_e = std::max(1, std::min(24, n_rt / kDiv[bi]));
+        const int max_rows = max_e * M;
+        k_dsv41_gather_rows_dev<<<dim3((H / 2 + 255) / 256, max_rows), 256, 0, stream>>>(
+            ws.d_moe_plan, bi, M, H, d_x_f16, ws.moe_x_exp);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[bi], ws.exl3_scratch, 2 * max_e, H, inter, b1, M, stream);
+        k_dsv41_swiglu_clamp_dev<<<(max_rows * inter + 255) / 256, 256, 0, stream>>>(
+            ws.d_moe_plan, bi, M, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[bi], ws.exl3_scratch, max_e, inter, H, b2, M, stream);
+        k_dsv41_scatter_add_mk_dev<<<(H + 255) / 256, 256, 0, stream>>>(
+            ws.d_moe_plan, bi, M, H, ws.moe_y_exp, d_out_f32);
+    }
+}
+
+void launch_dsv41_moe_dev_drain_cold(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    const half* d_x_f16,
+    int H, int inter, float swiglu_limit,
+    float* d_out_f32,
+    cudaStream_t stream
+) {
+    const int b1 = lw.expert_layout.bits_w1;
+    HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+    ws.stat_vram_hits += ws.h_moe_miss->n_vram_hit;
+    ws.stat_lru_hits  += ws.h_moe_miss->n_lru_hit;
+    const int n_miss = ws.h_moe_miss->miss_cnt;
+    ws.stat_cold_misses += static_cast<uint64_t>(n_miss);
+    if (n_miss > 0) {
+        const int tot_m = ws.h_moe_miss->miss_off[n_miss];
+        bool any_multi = false;
+        for (int ci = 0; ci < n_miss; ++ci) {
+            if (ws.h_moe_miss->miss_off[ci + 1] - ws.h_moe_miss->miss_off[ci] > 1) { any_multi = true; break; }
+        }
+        if (any_multi && tot_m > 0) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(ws.d_moe_rows, ws.h_moe_miss->miss_rows, static_cast<size_t>(tot_m) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(ws.d_moe_wts,  ws.h_moe_miss->miss_wts,  static_cast<size_t>(tot_m) * sizeof(float),   cudaMemcpyHostToDevice, stream));
+        }
+        const int li = lw.layer_id;
+        const int n_init = std::min(n_miss, 32);
+        int c_slots[Dsv41DevMoeMiss::kMaxRoutes];
+        for (int ci = 0; ci < n_init; ++ci) {
+            const int e = ws.h_moe_miss->miss_exp[ci];
+            if (lw.expert_host_ptrs[e] == nullptr) { c_slots[ci] = -1; continue; }
+            int ev_l = -1, ev_e = -1;
+            const int slot = ws.lru.acquire_slot_evict_skip(li, e, li, &ev_l, &ev_e);
+            c_slots[ci] = slot;
+            if (ev_l >= 0) ws.queue_ptr_patch(ev_l, ev_e, nullptr, stream);
+            ws.queue_ptr_patch(li, e, ws.lru.slot_ptr(slot), stream);
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                ws.lru.slot_ptr(slot), lw.expert_host_ptrs[e],
+                lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
+            HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
+        }
+        for (int ci = 0; ci < n_miss; ++ci) {
+            const int slot = c_slots[ci];
+            if (slot < 0) continue;
+            HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ws.lru.ready_events[slot], 0));
+            const int off0 = ws.h_moe_miss->miss_off[ci];
+            const int mc = ws.h_moe_miss->miss_off[ci + 1] - off0;
+            Exl3Linear w1, w3, w2;
+            lw.expert_layout.build_views(ws.lru.slot_ptr(slot), w1, w3, w2);
+            const half* xm = (mc == 1) ? (d_x_f16 + static_cast<size_t>(ws.h_moe_miss->miss_rows[off0]) * H) : ws.moe_x_exp;
+            if (mc > 1) {
+                k_dsv41_gather_rows<<<dim3((H + 255) / 256, mc), 256, 0, stream>>>(
+                    d_x_f16, ws.d_moe_rows + off0, mc, H, ws.moe_x_exp);
+            }
+            Exl3GroupOp g13;
+            g13.count = 2; g13.K = H; g13.N = inter; g13.bits = b1;
+            g13.trellis[0] = w1.trellis; g13.suh[0] = w1.suh; g13.svh[0] = w1.svh; g13.x[0] = xm; g13.y_f32[0] = ws.moe_gate;
+            g13.trellis[1] = w3.trellis; g13.suh[1] = w3.suh; g13.svh[1] = w3.svh; g13.x[1] = xm; g13.y_f32[1] = ws.moe_up;
+            launch_exl3_group_linear(g13, ws.exl3_scratch, mc, stream);
+            k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(mc) * inter + 255) / 256), 256, 0, stream>>>(
+                ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(mc) * inter);
+            launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
+            if (mc == 1) {
+                k_dsv41_scatter_weighted_add_m1<<<(H + 255) / 256, 256, 0, stream>>>(
+                    ws.moe_y_exp, d_out_f32 + static_cast<size_t>(ws.h_moe_miss->miss_rows[off0]) * H,
+                    ws.h_moe_miss->miss_wts[off0], H);
+            } else {
+                k_dsv41_scatter_weighted_add<<<dim3((H + 255) / 256, mc), 256, 0, stream>>>(
+                    ws.moe_y_exp, ws.d_moe_rows + off0, ws.d_moe_wts + off0, mc, H, d_out_f32);
+            }
+            const int nxt = ci + n_init;
+            if (nxt < n_miss) {
+                const int ne = ws.h_moe_miss->miss_exp[nxt];
+                if (lw.expert_host_ptrs[ne] == nullptr) { c_slots[nxt] = -1; continue; }
+                int ev_l = -1, ev_e = -1;
+                const int nslot = ws.lru.acquire_slot_evict_skip(li, ne, li, &ev_l, &ev_e);
+                c_slots[nxt] = nslot;
+                if (ev_l >= 0) ws.queue_ptr_patch(ev_l, ev_e, nullptr, stream);
+                ws.queue_ptr_patch(li, ne, ws.lru.slot_ptr(nslot), stream);
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    ws.lru.slot_ptr(nslot), lw.expert_host_ptrs[ne],
+                    lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
+                HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[nslot], ws.copy_stream));
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaEventRecord(ws.ev_moe_done, stream));
+    ws.moe_done_recorded = true;
+}
+
+void launch_dsv41_moe_forward_dev(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    bool is_mtp, int mtp_idx,
+    const half* d_x_f16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    int T, int H, int inter, int top_k, float swiglu_limit,
+    float* d_out_f32,
+    cudaStream_t stream
+) {
+    if (T <= 0) return;
+    if (!dsv41_moe_dev_eligible(ws, lw, is_mtp, T, top_k)) {
+        launch_dsv41_moe_forward(ws, lw, d_x_f16, d_topk_idx, d_topk_w, T, H, inter, top_k, swiglu_limit, d_out_f32, stream);
+        return;
+    }
+    const int E = lw.num_experts;
+    const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
+        (is_mtp ? (lw.expert_vram_ptrs[0] != nullptr)
+                : (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr)));
+    if (!is_mtp) {
+        if (ws.pf_pending) {
+            HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ws.ev_pf_ready, 0));
+            ws.pf_pending = false;
+        }
+        ws.flush_ptr_patches(stream);
+    }
+
+    // 1. Shared experts (grouped w1+w3)
+    if (lw.shared_w1.bits == lw.shared_w3.bits) {
+        Exl3GroupOp sop;
+        sop.count = 2; sop.K = lw.shared_w1.in_features; sop.N = lw.shared_w1.out_features; sop.bits = lw.shared_w1.bits;
+        sop.trellis[0] = lw.shared_w1.trellis; sop.suh[0] = lw.shared_w1.suh; sop.svh[0] = lw.shared_w1.svh;
+        sop.x[0] = d_x_f16; sop.y_f32[0] = ws.moe_gate;
+        sop.trellis[1] = lw.shared_w3.trellis; sop.suh[1] = lw.shared_w3.suh; sop.svh[1] = lw.shared_w3.svh;
+        sop.x[1] = d_x_f16; sop.y_f32[1] = ws.moe_up;
+        launch_exl3_group_linear(sop, ws.exl3_scratch, T, stream);
+    } else {
+        launch_exl3_linear(d_x_f16, ws.exl3_scratch, lw.shared_w1, ws.moe_gate, nullptr, T, stream);
+        launch_exl3_linear(d_x_f16, ws.exl3_scratch, lw.shared_w3, ws.moe_up,   nullptr, T, stream);
+    }
+    k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(T) * inter + 255) / 256), 256, 0, stream>>>(
+        ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(T) * inter);
+    launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, lw.shared_w2, d_out_f32, nullptr, T, stream);
+
+    if (!has_any_routed) {
+        if (!is_mtp) {
+            HF_CUDA_CHECK(cudaEventRecord(ws.ev_moe_done, stream));
+            ws.moe_done_recorded = true;
+        }
+        return;
+    }
+
+    // 2. Resolve routing & partition into M=1/2/4/8 buckets + miss list strictly on GPU
+    const Dsv41DevLayoutOffs lay = {
+        lw.expert_layout.off_w1_tr, lw.expert_layout.off_w1_suh, lw.expert_layout.off_w1_svh,
+        lw.expert_layout.off_w3_tr, lw.expert_layout.off_w3_suh, lw.expert_layout.off_w3_svh,
+        lw.expert_layout.off_w2_tr, lw.expert_layout.off_w2_suh, lw.expert_layout.off_w2_svh
+    };
+    const uint8_t* const* d_ptrs = is_mtp
+        ? (ws.d_mtp_expert_ptrs + static_cast<size_t>(mtp_idx) * Dsv41GpuExpertLru::kMaxExperts)
+        : (ws.d_expert_ptrs + static_cast<size_t>(lw.layer_id) * Dsv41GpuExpertLru::kMaxExperts);
+    const uint8_t* d_stat = is_mtp ? nullptr
+        : (ws.d_expert_is_static + static_cast<size_t>(lw.layer_id) * Dsv41GpuExpertLru::kMaxExperts);
+    uint32_t* d_hits = is_mtp ? nullptr
+        : (ws.d_expert_hits + static_cast<size_t>(lw.layer_id) * Dsv41GpuExpertLru::kMaxExperts);
+
+    k_dsv41_resolve_moe_dev<<<1, 128, 0, stream>>>(
+        d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
+        ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
+        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss);
+
+    if (!is_mtp) {
+        HF_CUDA_CHECK(cudaEventRecord(ws.ev_resolve, stream));
+        HF_CUDA_CHECK(cudaStreamWaitEvent(ws.copy_stream, ws.ev_resolve, 0));
+        HF_CUDA_CHECK(cudaMemcpyAsync(ws.h_moe_miss, ws.d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws.copy_stream));
+    }
+
+    // 3. Immediately launch ALL resident buckets (M=1, 2, 4, 8) without waiting for host!
+    const int n_rt = T * top_k;
+    const int b1 = lw.expert_layout.bits_w1;
+    const int b2 = lw.expert_layout.bits_w2;
+    {
+        const int max_e = std::min(48, n_rt);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[0], ws.exl3_scratch, 2 * max_e, H, inter, b1, 1, stream);
+        k_dsv41_swiglu_clamp_dev<<<(max_e * inter + 255) / 256, 256, 0, stream>>>(
+            ws.d_moe_plan, 0, 1, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[0], ws.exl3_scratch, max_e, inter, H, b2, 1, stream);
+        k_dsv41_batch_add_m1_dev<<<(H + 255) / 256, 256, 0, stream>>>(ws.d_moe_plan, H, ws.moe_y_exp, d_out_f32);
+    }
+    const int kMinT[4] = {1, 2, 3, 5};
+    const int kBM[4]   = {1, 2, 4, 8};
+    const int kDiv[4]  = {1, 2, 3, 5};
+    for (int bi = 1; bi < 4; ++bi) {
+        if (T < kMinT[bi]) continue;
+        const int M = kBM[bi];
+        const int max_e = std::max(1, std::min(24, n_rt / kDiv[bi]));
+        const int max_rows = max_e * M;
+        k_dsv41_gather_rows_dev<<<dim3((H / 2 + 255) / 256, max_rows), 256, 0, stream>>>(
+            ws.d_moe_plan, bi, M, H, d_x_f16, ws.moe_x_exp);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_13[bi], ws.exl3_scratch, 2 * max_e, H, inter, b1, M, stream);
+        k_dsv41_swiglu_clamp_dev<<<(max_rows * inter + 255) / 256, 256, 0, stream>>>(
+            ws.d_moe_plan, bi, M, inter, ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h);
+        launch_exl3_group_linear_dev(&ws.d_moe_plan->op_2[bi], ws.exl3_scratch, max_e, inter, H, b2, M, stream);
+        k_dsv41_scatter_add_mk_dev<<<(H + 255) / 256, 256, 0, stream>>>(
+            ws.d_moe_plan, bi, M, H, ws.moe_y_exp, d_out_f32);
+    }
+
+    if (is_mtp) {
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return; // ZERO host sync!
+    }
+
+    // 4. Sync tiny 788-byte miss packet (already landed while GPU executed Shared + resident buckets!)
+    HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+    ws.stat_vram_hits += ws.h_moe_miss->n_vram_hit;
+    ws.stat_lru_hits  += ws.h_moe_miss->n_lru_hit;
+    const int n_miss = ws.h_moe_miss->miss_cnt;
+    ws.stat_cold_misses += static_cast<uint64_t>(n_miss);
+
+    if (n_miss > 0) {
+        const int tot_m = ws.h_moe_miss->miss_off[n_miss];
+        bool any_multi = false;
+        for (int ci = 0; ci < n_miss; ++ci) {
+            if (ws.h_moe_miss->miss_off[ci + 1] - ws.h_moe_miss->miss_off[ci] > 1) { any_multi = true; break; }
+        }
+        if (any_multi && tot_m > 0) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(ws.d_moe_rows, ws.h_moe_miss->miss_rows, static_cast<size_t>(tot_m) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(ws.d_moe_wts,  ws.h_moe_miss->miss_wts,  static_cast<size_t>(tot_m) * sizeof(float),   cudaMemcpyHostToDevice, stream));
+        }
+        const int li = lw.layer_id;
+        // Skip layer li when evicting so we never overwrite a slot that li's resident buckets are reading!
+        const int n_init = std::min(n_miss, 32);
+        int c_slots[Dsv41DevMoeMiss::kMaxRoutes];
+        for (int ci = 0; ci < n_init; ++ci) {
+            const int e = ws.h_moe_miss->miss_exp[ci];
+            if (lw.expert_host_ptrs[e] == nullptr) { c_slots[ci] = -1; continue; }
+            int ev_l = -1, ev_e = -1;
+            const int slot = ws.lru.acquire_slot_evict_skip(li, e, li, &ev_l, &ev_e);
+            c_slots[ci] = slot;
+            if (ev_l >= 0) ws.queue_ptr_patch(ev_l, ev_e, nullptr, stream);
+            ws.queue_ptr_patch(li, e, ws.lru.slot_ptr(slot), stream);
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                ws.lru.slot_ptr(slot), lw.expert_host_ptrs[e],
+                lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
+            HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
+        }
+        for (int ci = 0; ci < n_miss; ++ci) {
+            const int slot = c_slots[ci];
+            if (slot < 0) continue;
+            HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ws.lru.ready_events[slot], 0));
+            const int off0 = ws.h_moe_miss->miss_off[ci];
+            const int mc = ws.h_moe_miss->miss_off[ci + 1] - off0;
+            Exl3Linear w1, w3, w2;
+            lw.expert_layout.build_views(ws.lru.slot_ptr(slot), w1, w3, w2);
+            const half* xm = nullptr;
+            if (mc == 1) {
+                xm = d_x_f16 + static_cast<size_t>(ws.h_moe_miss->miss_rows[off0]) * H;
+            } else {
+                k_dsv41_gather_rows<<<dim3((H + 255) / 256, mc), 256, 0, stream>>>(
+                    d_x_f16, ws.d_moe_rows + off0, mc, H, ws.moe_x_exp);
+                xm = ws.moe_x_exp;
+            }
+            Exl3GroupOp g13;
+            g13.count = 2; g13.K = H; g13.N = inter; g13.bits = b1;
+            g13.trellis[0] = w1.trellis; g13.suh[0] = w1.suh; g13.svh[0] = w1.svh; g13.x[0] = xm; g13.y_f32[0] = ws.moe_gate;
+            g13.trellis[1] = w3.trellis; g13.suh[1] = w3.suh; g13.svh[1] = w3.svh; g13.x[1] = xm; g13.y_f32[1] = ws.moe_up;
+            launch_exl3_group_linear(g13, ws.exl3_scratch, mc, stream);
+            k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(mc) * inter + 255) / 256), 256, 0, stream>>>(
+                ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(mc) * inter);
+            launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
+            if (mc == 1) {
+                k_dsv41_scatter_weighted_add_m1<<<(H + 255) / 256, 256, 0, stream>>>(
+                    ws.moe_y_exp, d_out_f32 + static_cast<size_t>(ws.h_moe_miss->miss_rows[off0]) * H,
+                    ws.h_moe_miss->miss_wts[off0], H);
+            } else {
+                k_dsv41_scatter_weighted_add<<<dim3((H + 255) / 256, mc), 256, 0, stream>>>(
+                    ws.moe_y_exp, ws.d_moe_rows + off0, ws.d_moe_wts + off0, mc, H, d_out_f32);
+            }
+            const int nxt = ci + n_init;
+            if (nxt < n_miss) {
+                const int ne = ws.h_moe_miss->miss_exp[nxt];
+                if (lw.expert_host_ptrs[ne] == nullptr) { c_slots[nxt] = -1; continue; }
+                int ev_l = -1, ev_e = -1;
+                const int nslot = ws.lru.acquire_slot_evict_skip(li, ne, li, &ev_l, &ev_e);
+                c_slots[nxt] = nslot;
+                if (ev_l >= 0) ws.queue_ptr_patch(ev_l, ev_e, nullptr, stream);
+                ws.queue_ptr_patch(li, ne, ws.lru.slot_ptr(nslot), stream);
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    ws.lru.slot_ptr(nslot), lw.expert_host_ptrs[ne],
+                    lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
+                HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[nslot], ws.copy_stream));
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaEventRecord(ws.ev_moe_done, stream));
+    ws.moe_done_recorded = true;
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

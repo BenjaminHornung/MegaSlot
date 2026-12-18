@@ -620,10 +620,13 @@ size_t Dsv41Engine::promote_hot_experts(int max_swaps_per_layer) {
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[gi].compute_stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[gi].copy_stream));
     }
-    return weights_.promote_hot_experts(max_swaps_per_layer, [&](int gi, int li, int e_hot, int e_cold) {
+    if (weights_.is_tp()) pull_dev_moe_hits_tp4();
+    const size_t n_sw = weights_.promote_hot_experts(max_swaps_per_layer, [&](int gi, int li, int e_hot, int e_cold) {
         ws_[gi].lru.invalidate(li, e_hot);
         ws_[gi].lru.invalidate(li, e_cold);
     });
+    if (weights_.is_tp() && n_sw > 0) sync_dev_moe_tables_tp4();
+    return n_sw;
 }
 
 void Dsv41Engine::reset() {

@@ -1,4 +1,5 @@
 #pragma once
+#include "kernel_contract.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -72,6 +73,12 @@ struct Dsv41GpuExpertLru {
 
     // Allocates an unused or LRU-evicted slot for (layer_id, expert_id) and marks it MRU.
     int acquire_slot(int layer_id, int expert_id);
+    // Same as acquire_slot, preferring to avoid evicting slots owned by skip_layer, and reporting evicted (layer, exp).
+    int acquire_slot_evict_skip(int layer_id, int expert_id, int skip_layer, int* out_ev_layer, int* out_ev_exp);
+    inline int peek_slot(int layer_id, int expert_id) const {
+        if (capacity <= 0 || layer_id < 0 || layer_id >= kMaxLayers || expert_id < 0 || expert_id >= kMaxExperts) return -1;
+        return key_to_slot[layer_id * kMaxExperts + expert_id];
+    }
 
     // Invalidates a cached entry cleanly and demotes its slot to LRU tail.
     inline void invalidate(int layer_id, int expert_id) {
@@ -99,6 +106,44 @@ private:
 };
 
 // Persistent per-device scratch & cuBLAS handles (zero runtime allocation inside layer loop).
+
+// Zero-sync GPU-resident MoE routing plan & miss packet (for T <= 8 decode/verify).
+struct Dsv41DevMoePlan {
+    static constexpr int kMaxRoutes = 48; // T <= 8, top_k <= 6
+    static constexpr int kNumBuckets = 4; // M = 1, 2, 4, 8
+    Exl3DevGroupOp op_13[kNumBuckets];
+    Exl3DevGroupOp op_2[kNumBuckets];
+    int32_t n_exp[kNumBuckets];
+    int32_t m1_row[kMaxRoutes];
+    float   m1_wt[kMaxRoutes];
+    int32_t mk_rows[3][kMaxRoutes * 8];
+    float   mk_wts[3][kMaxRoutes * 8];
+};
+
+struct Dsv41DevMoeMiss {
+    static constexpr int kMaxRoutes = 48;
+    int32_t  miss_cnt;
+    uint32_t n_vram_hit;
+    uint32_t n_lru_hit;
+    int32_t  pad;
+    int32_t  miss_exp[kMaxRoutes];
+    int32_t  miss_off[kMaxRoutes + 1];
+    int32_t  miss_rows[kMaxRoutes];
+    float    miss_wts[kMaxRoutes];
+};
+
+struct Dsv41PtrPatch {
+    int32_t idx;
+    const uint8_t* ptr;
+};
+
+struct Dsv41PtrPatchBatch {
+    static constexpr int kMax = 64;
+    int32_t count;
+    int32_t pad;
+    Dsv41PtrPatch items[kMax];
+};
+
 struct Dsv41DeviceWorkspace {
     int device_id = 0;
     cublasHandle_t cublas = nullptr;
@@ -144,6 +189,31 @@ struct Dsv41DeviceWorkspace {
     uint64_t stat_vram_hits = 0;
     uint64_t stat_lru_hits = 0;
     uint64_t stat_cold_misses = 0;
+    uint64_t stat_pg_issued = 0;
+
+    // GPU-resident expert pointer table & async pre-gate prefetch state (zero runtime cudaMalloc)
+    const uint8_t**  d_expert_ptrs = nullptr;     // [kMaxLayers * kMaxExperts] (static VRAM or LRU slot, else null)
+    uint8_t*         d_expert_is_static = nullptr;// [kMaxLayers * kMaxExperts] (1 = static, 0 = lru/cold)
+    uint32_t*        d_expert_hits = nullptr;     // [kMaxLayers * kMaxExperts]
+    const uint8_t**  d_mtp_expert_ptrs = nullptr; // [4 * kMaxExperts]
+    Dsv41DevMoePlan* d_moe_plan = nullptr;
+    Dsv41DevMoeMiss* d_moe_miss = nullptr;
+    Dsv41DevMoeMiss* h_moe_miss = nullptr;        // pinned
+    int32_t*         d_pg_idx = nullptr;          // [64]
+    float*           d_pg_w = nullptr;            // [64]
+    int32_t*         h_pg_idx = nullptr;          // pinned [64]
+    cudaEvent_t      ev_resolve = nullptr;
+    cudaEvent_t      ev_moe_done = nullptr;
+    cudaEvent_t      ev_pf_ready = nullptr;
+    cudaEvent_t      ev_pg_ready = nullptr;
+    bool             pf_pending = false;
+    bool             moe_done_recorded = false;
+    bool             dev_moe_ready = false;
+    Dsv41PtrPatchBatch ptr_patches{};
+
+    void init_dev_moe();
+    void queue_ptr_patch(int layer_id, int expert_id, const uint8_t* ptr, cudaStream_t stream);
+    void flush_ptr_patches(cudaStream_t stream);
 
     void init(int dev, size_t expert_slot_bytes = 18ULL << 20, int max_moe_tokens = 4096);
     void init_engine(int dev, int max_moe_tokens, int slice_moe_tokens);
@@ -470,6 +540,42 @@ void launch_dsv41_moe_forward(
     int T, int H, int inter, int top_k, float swiglu_limit,
     float* d_out_f32,            // [T, H]
     cudaStream_t stream
+);
+
+// Zero-sync GPU-resident MoE forward for T <= 8 (falls back to launch_dsv41_moe_forward when ineligible).
+// When is_mtp==true && all experts resident, executes with ZERO host synchronization.
+void launch_dsv41_moe_forward_dev(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    bool is_mtp, int mtp_idx,
+    const half* d_x_f16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    int T, int H, int inter, int top_k, float swiglu_limit,
+    float* d_out_f32,
+    cudaStream_t stream
+);
+
+// Consume h_pg_idx (after waiting on copy_stream) and asynchronously DMA up to max_prefetch cold experts for lw into LRU.
+bool dsv41_moe_dev_eligible(const Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw, bool is_mtp, int T, int top_k);
+void launch_dsv41_moe_dev_shared_and_resolve(
+    Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw, bool is_mtp, int mtp_idx,
+    const half* d_x_f16, const int32_t* d_topk_idx, const float* d_topk_w,
+    int T, int H, int inter, int top_k, float swiglu_limit, float* d_out_f32, cudaStream_t stream);
+void launch_dsv41_moe_dev_buckets(
+    Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw, bool is_mtp,
+    const half* d_x_f16, int T, int H, int inter, int top_k, float swiglu_limit,
+    float* d_out_f32, cudaStream_t stream);
+void launch_dsv41_moe_dev_drain_cold(
+    Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw,
+    const half* d_x_f16, int H, int inter, float swiglu_limit,
+    float* d_out_f32, cudaStream_t stream);
+
+void launch_dsv41_moe_pregate_issue(
+    Dsv41DeviceWorkspace& ws,
+    const Dsv41DenseLayerWeights& lw,
+    int n_routes, int max_prefetch,
+    cudaStream_t compute_stream
 );
 
 } // namespace dsv41

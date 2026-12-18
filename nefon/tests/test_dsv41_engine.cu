@@ -145,21 +145,24 @@ int main(int argc, char** argv) {
         }
 
         // 3. Conf threshold sweep on prose_essay (FP32, gen_len)
-        for (float th : {0.40f, 0.25f, 0.10f, 0.0f}) {
+        for (float th : {0.60f, 0.50f, 0.40f, 0.30f}) {
             engine.set_dspark_conf_threshold(th);
             char tag[32];
             std::snprintf(tag, sizeof(tag), "essay_th=%.2f", th);
             run_one(tag, kProse[1].prompt, gen_len, true);
         }
 
-        // 4. Compare AR_BF16 on prose_essay at th=0.10
-        engine.set_dspark_conf_threshold(0.10f);
+        // 4. Compare PREGATE=0 vs PREGATE=1 and AR_BF16 at th=0.45
+        engine.set_dspark_conf_threshold(0.45f);
+        setenv("NEFON_DSV41_PREGATE", "0", 1);
+        run_one("essay_nopg_th=0.45", kProse[1].prompt, gen_len, true);
+        unsetenv("NEFON_DSV41_PREGATE");
         engine.set_tp4_ar_bf16(true);
-        run_one("essay_bf16_th=0.10", kProse[1].prompt, gen_len, true);
+        run_one("essay_bf16_th=0.45", kProse[1].prompt, gen_len, true);
         engine.set_tp4_ar_bf16(false);
 
-        // 5. All 3 prose prompts (FP32, th=0.10, cold vs warm for story & vi)
-        engine.set_dspark_conf_threshold(0.10f);
+        // 5. All 3 prose prompts (FP32, th=0.45, cold vs warm)
+        engine.set_dspark_conf_threshold(0.45f);
         for (const auto& kp : kProse) {
             run_one(kp.name, kp.prompt, gen_len, true);
             std::string wtag = std::string(kp.name) + "_w2";
