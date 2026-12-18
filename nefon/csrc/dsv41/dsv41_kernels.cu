@@ -539,7 +539,7 @@ void launch_dsv41_hc_mix_split(
     float* d_mix_scratch
 ) {
     if (T <= 0) return;
-    if (T <= 8 && hc == 4 && d_mix_scratch != nullptr) {
+    if (T <= 512 && hc == 4 && d_mix_scratch != nullptr) {
         k_dsv41_hc_mix_dots<<<dim3(25, T), 256, 0, stream>>>(
             d_h_f32, d_fn_f32, rms_eps, T, H * hc, d_mix_scratch);
         k_dsv41_hc_mix_sinkhorn<<<T, 32, 0, stream>>>(
@@ -1972,13 +1972,18 @@ __global__ void k_dsv41_batch_add_m1(
             acc += args.wts[i] * y_exp[static_cast<size_t>(i) * H + d];
         }
         out_f32[d] += acc;
-    } else {
+    } else if (T <= 8) {
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         for (int i = 0; i < args.count; ++i) {
             acc[args.rows[i]] += args.wts[i] * y_exp[static_cast<size_t>(i) * H + d];
         }
         for (int t = 0; t < T; ++t) {
             if (acc[t] != 0.0f) out_f32[static_cast<size_t>(t) * H + d] += acc[t];
+        }
+    } else {
+        for (int i = 0; i < args.count; ++i) {
+            atomicAdd(&out_f32[static_cast<size_t>(args.rows[i]) * H + d],
+                      args.wts[i] * y_exp[static_cast<size_t>(i) * H + d]);
         }
     }
 }
@@ -2151,7 +2156,7 @@ void launch_dsv41_moe_forward(
     struct ResMK { int e; const uint8_t* ptr; int M; int off0; };
     std::vector<ResM1> res_m1;
     std::vector<ResMK> res_mk;
-    if (T <= 8 && s_cap >= 64 &&
+    if (T <= 128 && s_cap >= 64 &&
         lw.expert_layout.bits_w1 == lw.expert_layout.bits_w3 &&
         (lw.expert_layout.in_features & 127) == 0 && (lw.expert_layout.inter_features & 127) == 0) {
         res_m1.reserve(n_vram + n_lru_hit);
@@ -2162,8 +2167,10 @@ void launch_dsv41_moe_forward(
             if (mc == 1) {
                 const int off0 = ws.cpu_offs[e];
                 res_m1.push_back({e, lw.expert_vram_ptrs[e], ws.h_moe_rows_flat[off0], ws.h_moe_wts_flat[off0]});
-            } else {
+            } else if (mc <= 8) {
                 res_mk.push_back({e, lw.expert_vram_ptrs[e], mc, ws.cpu_offs[e]});
+            } else {
+                run_expert_on_base(e, lw.expert_vram_ptrs[e]);
             }
         }
         for (int i = 0; i < n_lru_hit; ++i) {
@@ -2172,12 +2179,15 @@ void launch_dsv41_moe_forward(
             if (mc == 1) {
                 const int off0 = ws.cpu_offs[e];
                 res_m1.push_back({e, ws.cpu_lru_hit_ptrs[i], ws.h_moe_rows_flat[off0], ws.h_moe_wts_flat[off0]});
-            } else {
+            } else if (mc <= 8) {
                 res_mk.push_back({e, ws.cpu_lru_hit_ptrs[i], mc, ws.cpu_offs[e]});
+            } else {
+                run_expert_on_base(e, ws.cpu_lru_hit_ptrs[i]);
             }
         }
         // Batched execution for M >= 2 experts grouped by M_tot (T=2..8 DSpark / small-batch)
-        for (int mv = 2; mv <= T; ++mv) {
+        const int mv_cap = std::min(T, 8);
+        for (int mv = 2; mv <= mv_cap; ++mv) {
             std::vector<ResMK> grp;
             for (const auto& r : res_mk) if (r.M == mv) grp.push_back(r);
             if (grp.empty()) continue;

@@ -130,7 +130,19 @@ int main(int argc, char** argv) {
                         tot ? 100.0*vh/tot : 0, tot ? 100.0*lh/tot : 0, tot ? 100.0*cm/tot : 0);
         }
 
-        for (int B : {1, 2, 4, 8, 16, 32}) {
+        auto r2 = engine.generate(cids, gp1);
+        double acc2 = r2.spec_steps ? (double)r2.spec_accepted / r2.spec_steps : 0.0;
+        {
+            uint64_t vh=0, lh=0, cm=0; engine.get_moe_stats(vh, lh, cm);
+            uint64_t tot = vh + lh + cm;
+            std::printf("[DECODE DSpark Warm2 128] gen=%zu, steps=%d, avg+%.2f/step (%.1f%%), %.1f ms -> %.2f tok/s (cum vram=%.1f%% lru=%.1f%% cold=%.1f%%)\n",
+                        r2.gen_ids.size(), r2.spec_steps, acc2,
+                        r2.spec_drafted ? 100.0 * r2.spec_accepted / r2.spec_drafted : 0.0,
+                        r2.decode_ms, (r2.gen_ids.size() - 1) * 1000.0 / r2.decode_ms,
+                        tot ? 100.0*vh/tot : 0, tot ? 100.0*lh/tot : 0, tot ? 100.0*cm/tot : 0);
+        }
+
+        for (int B : {1, 4, 8, 16, 32, 64, 96, 128}) {
             engine.reset();
             std::vector<float> lg;
             engine.prefill_prompt(cids.data(), (int)cids.size(), lg, false);
