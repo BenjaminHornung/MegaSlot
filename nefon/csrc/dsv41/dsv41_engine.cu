@@ -92,9 +92,17 @@ void Dsv41KvState::init(const Dsv41Weights& w, int max_seq) {
         cb.mirror_clen = 0;
         cb.causal_offset = 0;
         cb.cap = (max_seq + cb.ratio - 1) / cb.ratio + 8;
+        cb.use_fp4 = (std::getenv("NEFON_DSV41_FP32_KV") == nullptr || std::getenv("NEFON_DSV41_FP32_KV")[0] != 1);
         HF_CUDA_CHECK(cudaSetDevice(w.gpus()[cb.owner_gpu]));
-        HF_CUDA_CHECK(cudaMalloc(&cb.ckv, static_cast<size_t>(cb.cap) * cfg.head_dim * sizeof(float)));
-        HF_CUDA_CHECK(cudaMalloc(&cb.ik,  static_cast<size_t>(cb.cap) * cfg.index_head_dim * sizeof(float)));
+        if (cb.use_fp4) {
+            HF_CUDA_CHECK(cudaMalloc(&cb.ckv_codes,  static_cast<size_t>(cb.cap) * kDsv41CkvCodeBytes));
+            HF_CUDA_CHECK(cudaMalloc(&cb.ckv_scales, static_cast<size_t>(cb.cap) * kDsv41CkvScaleBytes));
+            HF_CUDA_CHECK(cudaMalloc(&cb.ik_codes,   static_cast<size_t>(cb.cap) * kDsv41IkCodeBytes));
+            HF_CUDA_CHECK(cudaMalloc(&cb.ik_scales,  static_cast<size_t>(cb.cap) * kDsv41IkScaleBytes));
+        } else {
+            HF_CUDA_CHECK(cudaMalloc(&cb.ckv, static_cast<size_t>(cb.cap) * cfg.head_dim * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&cb.ik,  static_cast<size_t>(cb.cap) * cfg.index_head_dim * sizeof(float)));
+        }
         cb.has_half = false;
         if (cb.ratio > 1) {
             HF_CUDA_CHECK(cudaMalloc(&cb.half_kvc, static_cast<size_t>(cfg.head_dim) * sizeof(float)));
@@ -115,8 +123,15 @@ void Dsv41KvState::init(const Dsv41Weights& w, int max_seq) {
         cb.mirror_gpu = mg;
         if (mg >= 0) {
             HF_CUDA_CHECK(cudaSetDevice(w.gpus()[mg]));
-            HF_CUDA_CHECK(cudaMalloc(&cb.mirror_ckv, static_cast<size_t>(cb.cap) * cfg.head_dim * sizeof(float)));
-            HF_CUDA_CHECK(cudaMalloc(&cb.mirror_ik,  static_cast<size_t>(cb.cap) * cfg.index_head_dim * sizeof(float)));
+            if (cb.use_fp4) {
+                HF_CUDA_CHECK(cudaMalloc(&cb.mirror_ckv_codes,  static_cast<size_t>(cb.cap) * kDsv41CkvCodeBytes));
+                HF_CUDA_CHECK(cudaMalloc(&cb.mirror_ckv_scales, static_cast<size_t>(cb.cap) * kDsv41CkvScaleBytes));
+                HF_CUDA_CHECK(cudaMalloc(&cb.mirror_ik_codes,   static_cast<size_t>(cb.cap) * kDsv41IkCodeBytes));
+                HF_CUDA_CHECK(cudaMalloc(&cb.mirror_ik_scales,  static_cast<size_t>(cb.cap) * kDsv41IkScaleBytes));
+            } else {
+                HF_CUDA_CHECK(cudaMalloc(&cb.mirror_ckv, static_cast<size_t>(cb.cap) * cfg.head_dim * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&cb.mirror_ik,  static_cast<size_t>(cb.cap) * cfg.index_head_dim * sizeof(float)));
+            }
         }
     }
 
@@ -161,6 +176,10 @@ void Dsv41KvState::release(const Dsv41Weights& w) {
             cudaSetDevice(w.gpus()[cb.owner_gpu]);
             if (cb.ckv) cudaFree(cb.ckv);
             if (cb.ik)  cudaFree(cb.ik);
+            if (cb.ckv_codes)  cudaFree(cb.ckv_codes);
+            if (cb.ckv_scales) cudaFree(cb.ckv_scales);
+            if (cb.ik_codes)   cudaFree(cb.ik_codes);
+            if (cb.ik_scales)  cudaFree(cb.ik_scales);
             if (cb.half_kvc) cudaFree(cb.half_kvc);
             if (cb.half_sc)  cudaFree(cb.half_sc);
             if (cb.spec_kvc) cudaFree(cb.spec_kvc);
@@ -172,6 +191,10 @@ void Dsv41KvState::release(const Dsv41Weights& w) {
             cudaSetDevice(w.gpus()[cb.mirror_gpu]);
             if (cb.mirror_ckv) cudaFree(cb.mirror_ckv);
             if (cb.mirror_ik)  cudaFree(cb.mirror_ik);
+            if (cb.mirror_ckv_codes)  cudaFree(cb.mirror_ckv_codes);
+            if (cb.mirror_ckv_scales) cudaFree(cb.mirror_ckv_scales);
+            if (cb.mirror_ik_codes)   cudaFree(cb.mirror_ik_codes);
+            if (cb.mirror_ik_scales)  cudaFree(cb.mirror_ik_scales);
         }
         cb = {};
         bak_half_kvc[s] = nullptr;
@@ -346,6 +369,8 @@ void Dsv41Engine::release() {
         if (b.eg_kv)        cudaFree(b.eg_kv);
         if (b.comp_scr)     cudaFree(b.comp_scr);
         if (b.comp_scr16)   cudaFree(b.comp_scr16);
+        if (b.ckv_tmp)      cudaFree(b.ckv_tmp);
+        if (b.ik_tmp)       cudaFree(b.ik_tmp);
     }
     gb_.clear();
 
@@ -407,11 +432,13 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
     kv_.init(weights_, max_seq);
 
     gb_.resize(ng);
-    const int cand_stride = (((max_seq + 31) >> 5) * 4 + 31) & ~31;
+    const int max_cand_blocks = (max_seq + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+    const int cand_stride = (((max_cand_blocks + 31) >> 5) * 4 + 31) & ~31;
     const size_t idx_q_elems = static_cast<size_t>(T_attn) * cfg.index_n_heads * cfg.index_head_dim;
     const size_t idx_w_elems = static_cast<size_t>(T_attn) * cfg.index_n_heads;
-    const size_t idx_qr_elems = (static_cast<size_t>(T_attn) * cfg.q_lora_rank + 1) / 2 + 16;
-    const size_t idx_scores_elems = static_cast<size_t>(16) * (static_cast<size_t>(max_seq) + max_seq / cfg.candidate_block_size + 16);
+    const size_t idx_qr_elems = (static_cast<size_t>(T_attn) * cfg.q_lora_rank + 7) / 2
+                              + static_cast<size_t>(T_attn) * cfg.index_n_heads * (kDsv41IkCodeBytes + kDsv41IkScaleBytes) / 4 + 32;
+    const size_t idx_scores_elems = static_cast<size_t>(16) * (static_cast<size_t>(max_seq) + max_seq / cfg.candidate_block_size + 512);
     const size_t idx_work_elems = idx_q_elems + idx_w_elems + idx_qr_elems + idx_scores_elems;
 
     for (int gi = 0; gi < ng; ++gi) {
@@ -478,6 +505,8 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
 
         HF_CUDA_CHECK(cudaMalloc(&b.comp_scr,   static_cast<size_t>(T_act + 2) * 2 * cfg.head_dim * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.comp_scr16, static_cast<size_t>(T_act + 2) * 2 * cfg.head_dim * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&b.ckv_tmp,    static_cast<size_t>(T_act) * cfg.head_dim * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&b.ik_tmp,     static_cast<size_t>(T_act) * cfg.index_head_dim * sizeof(float)));
         HF_CUDA_CHECK(cudaStreamSynchronize(s));
     }
 
@@ -613,20 +642,45 @@ void Dsv41Engine::handoff_gpu(
         auto& cb = kv_.comp[ks];
         if (cb.mirror_gpu == dst_gi && cb.clen > cb.mirror_clen) {
             const int d_rows = cb.clen - cb.mirror_clen;
-            const size_t off_ckv = static_cast<size_t>(cb.mirror_clen) * cfg.head_dim;
-            const size_t off_ik  = static_cast<size_t>(cb.mirror_clen) * cfg.index_head_dim;
-            const size_t c_bytes = static_cast<size_t>(d_rows) * cfg.head_dim * sizeof(float);
-            const size_t i_bytes = static_cast<size_t>(d_rows) * cfg.index_head_dim * sizeof(float);
-            if (can_p2p) {
-                HF_CUDA_CHECK(cudaMemcpyPeerAsync(cb.mirror_ckv + off_ckv, gpus[dst_gi], cb.ckv + off_ckv, gpus[src_gi], c_bytes, s_dst));
-                HF_CUDA_CHECK(cudaMemcpyPeerAsync(cb.mirror_ik  + off_ik,  gpus[dst_gi], cb.ik  + off_ik,  gpus[src_gi], i_bytes, s_dst));
+            if (cb.use_fp4) {
+                const size_t m0 = static_cast<size_t>(cb.mirror_clen);
+                const size_t cc_b = static_cast<size_t>(d_rows) * kDsv41CkvCodeBytes;
+                const size_t cs_b = static_cast<size_t>(d_rows) * kDsv41CkvScaleBytes;
+                const size_t ic_b = static_cast<size_t>(d_rows) * kDsv41IkCodeBytes;
+                const size_t is_b = static_cast<size_t>(d_rows) * kDsv41IkScaleBytes;
+                if (can_p2p) {
+                    HF_CUDA_CHECK(cudaMemcpyPeerAsync(cb.mirror_ckv_codes  + m0 * kDsv41CkvCodeBytes,  gpus[dst_gi], cb.ckv_codes  + m0 * kDsv41CkvCodeBytes,  gpus[src_gi], cc_b, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyPeerAsync(cb.mirror_ckv_scales + m0 * kDsv41CkvScaleBytes, gpus[dst_gi], cb.ckv_scales + m0 * kDsv41CkvScaleBytes, gpus[src_gi], cs_b, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyPeerAsync(cb.mirror_ik_codes   + m0 * kDsv41IkCodeBytes,   gpus[dst_gi], cb.ik_codes   + m0 * kDsv41IkCodeBytes,   gpus[src_gi], ic_b, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyPeerAsync(cb.mirror_ik_scales  + m0 * kDsv41IkScaleBytes,  gpus[dst_gi], cb.ik_scales  + m0 * kDsv41IkScaleBytes,  gpus[src_gi], is_b, s_dst));
+                } else {
+                    uint8_t* hb = static_cast<uint8_t*>(h_bounce_);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(hb,                       cb.ckv_codes  + m0 * kDsv41CkvCodeBytes,  cc_b, cudaMemcpyDeviceToHost, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(hb + cc_b,                cb.ckv_scales + m0 * kDsv41CkvScaleBytes, cs_b, cudaMemcpyDeviceToHost, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(hb + cc_b + cs_b,         cb.ik_codes   + m0 * kDsv41IkCodeBytes,   ic_b, cudaMemcpyDeviceToHost, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(hb + cc_b + cs_b + ic_b,  cb.ik_scales  + m0 * kDsv41IkScaleBytes,  is_b, cudaMemcpyDeviceToHost, s_dst));
+                    HF_CUDA_CHECK(cudaStreamSynchronize(s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.mirror_ckv_codes  + m0 * kDsv41CkvCodeBytes,  hb,                      cc_b, cudaMemcpyHostToDevice, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.mirror_ckv_scales + m0 * kDsv41CkvScaleBytes, hb + cc_b,               cs_b, cudaMemcpyHostToDevice, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.mirror_ik_codes   + m0 * kDsv41IkCodeBytes,   hb + cc_b + cs_b,        ic_b, cudaMemcpyHostToDevice, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.mirror_ik_scales  + m0 * kDsv41IkScaleBytes,  hb + cc_b + cs_b + ic_b, is_b, cudaMemcpyHostToDevice, s_dst));
+                }
             } else {
-                uint8_t* hb = static_cast<uint8_t*>(h_bounce_);
-                HF_CUDA_CHECK(cudaMemcpyAsync(hb,           cb.ckv + off_ckv, c_bytes, cudaMemcpyDeviceToHost, s_dst));
-                HF_CUDA_CHECK(cudaMemcpyAsync(hb + c_bytes, cb.ik  + off_ik,  i_bytes, cudaMemcpyDeviceToHost, s_dst));
-                HF_CUDA_CHECK(cudaStreamSynchronize(s_dst));
-                HF_CUDA_CHECK(cudaMemcpyAsync(cb.mirror_ckv + off_ckv, hb,           c_bytes, cudaMemcpyHostToDevice, s_dst));
-                HF_CUDA_CHECK(cudaMemcpyAsync(cb.mirror_ik  + off_ik,  hb + c_bytes, i_bytes, cudaMemcpyHostToDevice, s_dst));
+                const size_t off_ckv = static_cast<size_t>(cb.mirror_clen) * cfg.head_dim;
+                const size_t off_ik  = static_cast<size_t>(cb.mirror_clen) * cfg.index_head_dim;
+                const size_t c_bytes = static_cast<size_t>(d_rows) * cfg.head_dim * sizeof(float);
+                const size_t i_bytes = static_cast<size_t>(d_rows) * cfg.index_head_dim * sizeof(float);
+                if (can_p2p) {
+                    HF_CUDA_CHECK(cudaMemcpyPeerAsync(cb.mirror_ckv + off_ckv, gpus[dst_gi], cb.ckv + off_ckv, gpus[src_gi], c_bytes, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyPeerAsync(cb.mirror_ik  + off_ik,  gpus[dst_gi], cb.ik  + off_ik,  gpus[src_gi], i_bytes, s_dst));
+                } else {
+                    uint8_t* hb = static_cast<uint8_t*>(h_bounce_);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(hb,           cb.ckv + off_ckv, c_bytes, cudaMemcpyDeviceToHost, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(hb + c_bytes, cb.ik  + off_ik,  i_bytes, cudaMemcpyDeviceToHost, s_dst));
+                    HF_CUDA_CHECK(cudaStreamSynchronize(s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.mirror_ckv + off_ckv, hb,           c_bytes, cudaMemcpyHostToDevice, s_dst));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.mirror_ik  + off_ik,  hb + c_bytes, i_bytes, cudaMemcpyHostToDevice, s_dst));
+                }
             }
             cb.mirror_clen = cb.clen;
         }
@@ -643,7 +697,8 @@ void Dsv41Engine::handoff_gpu(
         }
     }
     if (copy_cand && sb.cand_mask && db.cand_mask) {
-        const int cand_w = (src_clen.back() > 0) ? (((src_clen.back() + 31) >> 5) * 4) : 0;
+        const int n_cb = (src_clen.back() + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+        const int cand_w = (n_cb > 0) ? (((n_cb + 31) >> 5) * 4) : 0;
         if (cand_w > 0) {
             const size_t src_pitch = static_cast<size_t>(sb.cand_stride);
             const size_t dst_pitch = static_cast<size_t>(db.cand_stride);
@@ -787,16 +842,28 @@ void Dsv41Engine::run_layer_range(
 
         float* d_ckv_cur = nullptr;
         float* d_ik_cur  = nullptr;
+        const uint8_t* d_ckv_c_cur = nullptr;
+        const uint8_t* d_ckv_s_cur = nullptr;
+        const uint8_t* d_ik_c_cur  = nullptr;
+        const uint8_t* d_ik_s_cur  = nullptr;
         int cur_clen = 0;
         if (ratio > 0 && active_kv_src >= 0) {
             auto& cb = kv_.comp[active_kv_src];
-            d_ckv_cur = (cb.owner_gpu == gi) ? cb.ckv : cb.mirror_ckv;
-            d_ik_cur  = (cb.owner_gpu == gi) ? cb.ik  : cb.mirror_ik;
+            d_ckv_cur   = (cb.owner_gpu == gi) ? cb.ckv        : cb.mirror_ckv;
+            d_ik_cur    = (cb.owner_gpu == gi) ? cb.ik         : cb.mirror_ik;
+            d_ckv_c_cur = (cb.owner_gpu == gi) ? cb.ckv_codes  : cb.mirror_ckv_codes;
+            d_ckv_s_cur = (cb.owner_gpu == gi) ? cb.ckv_scales : cb.mirror_ckv_scales;
+            d_ik_c_cur  = (cb.owner_gpu == gi) ? cb.ik_codes   : cb.mirror_ik_codes;
+            d_ik_s_cur  = (cb.owner_gpu == gi) ? cb.ik_scales  : cb.mirror_ik_scales;
             if (lw.compressor.present) {
                 const int old_clen = cb.clen;
                 int new_clen = 0;
-                float* d_ckv_append = cb.ckv + static_cast<size_t>(old_clen) * cfg.head_dim;
-                float* d_ik_append  = cb.ik  + static_cast<size_t>(old_clen) * cfg.index_head_dim;
+                float* d_ckv_append = cb.use_fp4 ? b.ckv_tmp : (cb.ckv + static_cast<size_t>(old_clen) * cfg.head_dim);
+                float* d_ik_append  = cb.use_fp4 ? b.ik_tmp  : (cb.ik  + static_cast<size_t>(old_clen) * cfg.index_head_dim);
+                uint8_t* d_ik_c_app  = cb.use_fp4 ? (cb.ik_codes   + static_cast<size_t>(old_clen) * kDsv41IkCodeBytes)   : nullptr;
+                uint8_t* d_ik_s_app  = cb.use_fp4 ? (cb.ik_scales  + static_cast<size_t>(old_clen) * kDsv41IkScaleBytes)  : nullptr;
+                uint8_t* d_ckv_c_app = cb.use_fp4 ? (cb.ckv_codes  + static_cast<size_t>(old_clen) * kDsv41CkvCodeBytes)  : nullptr;
+                uint8_t* d_ckv_s_app = cb.use_fp4 ? (cb.ckv_scales + static_cast<size_t>(old_clen) * kDsv41CkvScaleBytes) : nullptr;
                 if (ratio == 1) {
                     new_clen = T;
                     launch_dsv41_compress(ws_[gi].cublas, lw.compressor, b.x_f16, d_ckv_append,
@@ -832,11 +899,13 @@ void Dsv41Engine::run_layer_range(
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                         launch_dsv41_finish_pos(d_ik_append, lw.indexer.k_norm, cfg.rms_norm_eps,
                                                 new_clen, cfg.index_head_dim, cfg.qk_rope_head_dim,
-                                                fc, d_comp_pos, rope_pos0, 1, ratio, false, Dsv41QuantMode::FP4_E8M0, nullptr, s);
+                                                fc, d_comp_pos, rope_pos0, 1, ratio, false, Dsv41QuantMode::FP4_E8M0, nullptr, s,
+                                                d_ik_c_app, d_ik_s_app);
                     }
                     launch_dsv41_finish_pos(d_ckv_append, nullptr, 0.0f, new_clen, cfg.head_dim,
                                             cfg.qk_rope_head_dim, fc, d_comp_pos, rope_pos0, 1, ratio, false,
-                                            Dsv41QuantMode::FP4_E4M3, nullptr, s);
+                                            Dsv41QuantMode::FP4_E4M3, nullptr, s,
+                                            d_ckv_c_app, d_ckv_s_app);
                     cb.clen += new_clen;
                 }
             }
@@ -895,7 +964,8 @@ void Dsv41Engine::run_layer_range(
                     d_all_pos, t0, sub_pos0, sub_pos0 - causal_off, ratio, tb, cur_clen, 0, cur_topk_cnt, comp_cand, use_cand,
                     cfg.candidate_topk_blocks, cfg.candidate_block_size,
                     b.cand_mask ? (b.cand_mask + static_cast<size_t>(t0) * b.cand_stride) : nullptr,
-                    b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, d_probe_gpu, s);
+                    b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, d_probe_gpu, s,
+                    d_ik_c_cur, d_ik_s_cur);
                 if (want_probe) {
                     const int p_global_start = T - l20_probe_rows;
                     const int slice_start = std::max(0, p_global_start - t0);
@@ -924,7 +994,8 @@ void Dsv41Engine::run_layer_range(
                 sub_pos0, eff_win_base, cfg.sliding_window,
                 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
                 b.o_attn, /*ring_mode=*/true, /*bidir_end=*/-1,
-                split_scr, d_full_pos, pos0 + t0, s, b.kv, pos0);
+                split_scr, d_full_pos, pos0 + t0, s, b.kv, pos0,
+                (ratio > 0 ? d_ckv_c_cur : nullptr), (ratio > 0 ? d_ckv_s_cur : nullptr));
 
             if (do_pf_prof) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); pf_sa += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - psa_t).count(); }
             auto pwo_t = std::chrono::steady_clock::now();

@@ -381,6 +381,11 @@ if(BUILD_TESTING)
     add_test(NAME dsv41_weights COMMAND test_dsv41_weights)
     set_tests_properties(dsv41_weights PROPERTIES LABELS "gpu")
 
+    add_executable(test_dsv41_fp4_kv_parity tests/test_dsv41_fp4_kv_parity.cu)
+    target_link_libraries(test_dsv41_fp4_kv_parity PRIVATE nefon_core)
+    add_test(NAME dsv41_fp4_kv_parity COMMAND test_dsv41_fp4_kv_parity)
+    set_tests_properties(dsv41_fp4_kv_parity PROPERTIES LABELS "gpu")
+
     add_executable(test_dsv41_kernels tests/test_dsv41_kernels.cu)
     target_link_libraries(test_dsv41_kernels PRIVATE nefon_core)
     add_test(NAME dsv41_kernels COMMAND test_dsv41_kernels)

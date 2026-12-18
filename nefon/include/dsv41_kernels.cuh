@@ -20,6 +20,14 @@ enum class Dsv41QuantMode : int {
     FP4_E8M0 = 3, // block=32, E8M0 scale (indexer Q/K)
 };
 
+// Bit-exact packed FP4 storage strides (7.1-7.5x smaller than FP32, zero rounding loss):
+//   ckv (D=512, FP4_E4M3, block=16): 256 B nibbles + 32 B FP8_E4M3 scales = 288 B/slot
+//   ik  (D=128, FP4_E8M0, block=32):  64 B nibbles +  4 B E8M0 scales     =  68 B/slot
+static constexpr int kDsv41CkvCodeBytes  = 256;
+static constexpr int kDsv41CkvScaleBytes = 32;
+static constexpr int kDsv41IkCodeBytes   = 64;
+static constexpr int kDsv41IkScaleBytes  = 4;
+
 // Fixed-capacity zero-heap GPU LRU cache for cold experts streamed over PCIe DMA.
 struct Dsv41GpuExpertLru {
     static constexpr int kMaxLayers = 48;
@@ -308,7 +316,9 @@ void launch_dsv41_sparse_attn_fast(
     int orig_pos_offset,
     cudaStream_t stream,
     const float* d_kv_batch = nullptr,
-    int batch_pos0 = 0
+    int batch_pos0 = 0,
+    const uint8_t* d_ckv_codes = nullptr,
+    const uint8_t* d_ckv_scales = nullptr
 );
 
 void launch_dsv41_finish_pos(
@@ -321,7 +331,9 @@ void launch_dsv41_finish_pos(
     int pos0, int vpp, int pos_step, bool inverse_rope,
     Dsv41QuantMode qmode,
     half* d_out_f16,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint8_t* d_out_fp4_codes = nullptr,
+    uint8_t* d_out_fp4_scales = nullptr
 );
 
 void launch_dsv41_indexer_topk_pos(
@@ -342,6 +354,23 @@ void launch_dsv41_indexer_topk_pos(
     int32_t* d_topk_idx,
     float* d_work_f32, size_t work_f32_elems,
     float* d_probe_scores_out, // optional [T * total_clen] F32 copy for Stage 3 Tri-Signal
+    cudaStream_t stream,
+    const uint8_t* d_ik_codes = nullptr,
+    const uint8_t* d_ik_scales = nullptr
+);
+
+// Direct packed FP4_E8M0 indexer scorer (dp4a exact 2*q . 2*k) for parity testing & reuse.
+void launch_dsv41_indexer_score_fp4_raw(
+    const uint8_t* d_q_codes,   // [tb, nh=32, 64]
+    const uint8_t* d_q_scales,  // [tb, nh=32, 4]
+    const float* d_w,           // [tb, nh=32]
+    const uint8_t* d_ik_codes,  // [clen, 64]
+    const uint8_t* d_ik_scales, // [clen, 4]
+    const uint8_t* d_cand_mask, // nullable 1-bit-per-block [tb, cand_stride]
+    int cand_stride, int cand_block_size,
+    int t_base, int tb, int clen, int pos0, int ratio,
+    int nh, int hd, float w_scale,
+    float* d_scores_out,
     cudaStream_t stream
 );
 

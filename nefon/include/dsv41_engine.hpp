@@ -73,12 +73,21 @@ struct Dsv41KvState {
         int clen = 0;
         int cap = 0;
         int causal_offset = 0;
+        bool use_fp4 = true;
         float* ckv = nullptr;
         float* ik  = nullptr;
+        uint8_t* ckv_codes = nullptr;
+        uint8_t* ckv_scales = nullptr;
+        uint8_t* ik_codes = nullptr;
+        uint8_t* ik_scales = nullptr;
         int mirror_gpu = -1;
         int mirror_clen = 0;
         float* mirror_ckv = nullptr;
         float* mirror_ik  = nullptr;
+        uint8_t* mirror_ckv_codes = nullptr;
+        uint8_t* mirror_ckv_scales = nullptr;
+        uint8_t* mirror_ik_codes = nullptr;
+        uint8_t* mirror_ik_scales = nullptr;
         bool has_half = false;
         float* half_kvc = nullptr;
         float* half_sc  = nullptr;
@@ -212,6 +221,8 @@ private:
 
         float* comp_scr = nullptr;
         half*  comp_scr16 = nullptr;
+        float* ckv_tmp = nullptr;
+        float* ik_tmp = nullptr;
     };
 
     void run_layer_range(

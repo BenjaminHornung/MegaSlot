@@ -252,6 +252,62 @@ __device__ __forceinline__ float fp4_e2m1_round(float val) {
     return copysignf(q, val);
 }
 
+__device__ __forceinline__ uint8_t fp4_e2m1_encode(float val) {
+    const uint8_t sgn = signbit(val) ? 8u : 0u;
+    const float a = fabsf(val);
+    uint8_t m;
+    if      (a <= 0.25f) m = 0u;
+    else if (a <  0.75f) m = 1u;
+    else if (a <= 1.25f) m = 2u;
+    else if (a <  1.75f) m = 3u;
+    else if (a <= 2.50f) m = 4u;
+    else if (a <  3.50f) m = 5u;
+    else if (a <= 5.00f) m = 6u;
+    else                 m = 7u;
+    return static_cast<uint8_t>(sgn | m);
+}
+
+__device__ __forceinline__ float fp4_e2m1_decode(uint32_t nib) {
+    const uint32_t mag = nib & 7u;
+    const uint32_t tbl = (mag & 4u) ? 0x0C080604u : 0x03020100u;
+    const int32_t v2 = static_cast<int32_t>((tbl >> ((mag & 3u) << 3)) & 0xFFu);
+    const float f = static_cast<float>(v2) * 0.5f;
+    return (nib & 8u) ? -f : f;
+}
+
+__device__ __forceinline__ uint32_t fp4_nib_to_i8x2_u8(uint32_t nib) {
+    const uint32_t mag = nib & 7u;
+    const uint32_t tbl = (mag & 4u) ? 0x0C080604u : 0x03020100u;
+    const int32_t v = static_cast<int32_t>((tbl >> ((mag & 3u) << 3)) & 0xFFu);
+    const int32_t sv = (nib & 8u) ? -v : v;
+    return static_cast<uint32_t>(sv) & 0xFFu;
+}
+
+__device__ __forceinline__ int32_t fp4_2b_to_i8x4(uint32_t b0, uint32_t b1) {
+    return static_cast<int32_t>(
+        (fp4_nib_to_i8x2_u8(b0 & 0x0Fu)) |
+        (fp4_nib_to_i8x2_u8(b0 >> 4) << 8) |
+        (fp4_nib_to_i8x2_u8(b1 & 0x0Fu) << 16) |
+        (fp4_nib_to_i8x2_u8(b1 >> 4) << 24)
+    );
+}
+
+__device__ __forceinline__ float e8m0_to_f32(uint8_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 23);
+}
+
+__device__ __forceinline__ int32_t dsv41_dp4a(int32_t a, int32_t b, int32_t c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    return __dp4a(a, b, c);
+#else
+    const int8_t a0 = static_cast<int8_t>(a & 0xFF), a1 = static_cast<int8_t>((a >> 8) & 0xFF),
+                 a2 = static_cast<int8_t>((a >> 16) & 0xFF), a3 = static_cast<int8_t>((a >> 24) & 0xFF);
+    const int8_t b0 = static_cast<int8_t>(b & 0xFF), b1 = static_cast<int8_t>((b >> 8) & 0xFF),
+                 b2 = static_cast<int8_t>((b >> 16) & 0xFF), b3 = static_cast<int8_t>((b >> 24) & 0xFF);
+    return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+#endif
+}
+
 // ============================================================================
 // 1. Embed Expand + Init Pre + Float/Half Conversions
 // ============================================================================
@@ -816,7 +872,9 @@ __global__ void k_dsv41_finish(
     const int32_t* __restrict__ d_pos_ids,
     int pos0, int vpp, int pos_step, bool inv_rope,
     int qmode,
-    half* __restrict__ out_f16
+    half* __restrict__ out_f16,
+    uint8_t* __restrict__ out_fp4_codes,
+    uint8_t* __restrict__ out_fp4_scales
 ) {
     const int v = blockIdx.x;
     if (v >= n_vecs) return;
@@ -885,6 +943,8 @@ __global__ void k_dsv41_finish(
         __syncthreads();
     } else if (qmode == static_cast<int>(Dsv41QuantMode::FP4_E4M3)) {
         // block=16 -> 2 blocks per warp
+        uint8_t* cv = out_fp4_codes ? (out_fp4_codes + static_cast<size_t>(v) * (len >> 1)) : nullptr;
+        uint8_t* sv = out_fp4_scales ? (out_fp4_scales + static_cast<size_t>(v) * (len >> 4)) : nullptr;
         for (int blk_pair = warp; blk_pair < (len >> 5); blk_pair += n_warps) {
             const int idx = (blk_pair << 5) + lane;
             const float val = xv[idx];
@@ -897,18 +957,33 @@ __global__ void k_dsv41_finish(
             const __nv_fp8_e4m3 qs(amax / 6.0f);
             const float s = static_cast<float>(qs);
             const float clamped = fmaxf(-6.0f, fminf(6.0f, val / s));
-            xv[idx] = fp4_e2m1_round(clamped) * s;
+            const uint8_t nib = fp4_e2m1_encode(clamped);
+            xv[idx] = fp4_e2m1_decode(nib) * s;
+            if (cv != nullptr) {
+                const uint32_t nib_hi = __shfl_down_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1);
+                if ((lane & 1) == 0) cv[idx >> 1] = static_cast<uint8_t>(nib | (nib_hi << 4));
+            }
+            if (sv != nullptr && (lane & 15) == 0) sv[idx >> 4] = qs.__x;
         }
         __syncthreads();
     } else if (qmode == static_cast<int>(Dsv41QuantMode::FP4_E8M0)) {
         // block=32 -> 1 warp per 32-element block
+        uint8_t* cv = out_fp4_codes ? (out_fp4_codes + static_cast<size_t>(v) * (len >> 1)) : nullptr;
+        uint8_t* sv = out_fp4_scales ? (out_fp4_scales + static_cast<size_t>(v) * (len >> 5)) : nullptr;
         for (int blk = warp; blk < (len >> 5); blk += n_warps) {
             const int idx = (blk << 5) + lane;
             const float val = xv[idx];
             const float amax = fmaxf(warp_max_f32(fabsf(val)), 6.0f * exp2f(-126.0f));
-            const float s = exp2f(ceilf(log2f(amax / 6.0f)));
+            const int exp_i = min(127, max(-126, static_cast<int>(ceilf(log2f(amax / 6.0f)))));
+            const float s = e8m0_to_f32(static_cast<uint8_t>(exp_i + 127));
             const float clamped = fmaxf(-6.0f, fminf(6.0f, val / s));
-            xv[idx] = fp4_e2m1_round(clamped) * s;
+            const uint8_t nib = fp4_e2m1_encode(clamped);
+            xv[idx] = fp4_e2m1_decode(nib) * s;
+            if (cv != nullptr) {
+                const uint32_t nib_hi = __shfl_down_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1);
+                if ((lane & 1) == 0) cv[idx >> 1] = static_cast<uint8_t>(nib | (nib_hi << 4));
+            }
+            if (sv != nullptr && lane == 0) sv[blk] = static_cast<uint8_t>(exp_i + 127);
         }
         __syncthreads();
     }
@@ -925,13 +1000,14 @@ void launch_dsv41_finish_pos(
     float* d_x_f32, const float* d_norm_w, float eps, int n_vecs, int len,
     int rd, const float* d_cos_sin, const int32_t* d_pos_ids,
     int pos0, int vpp, int pos_step, bool inverse_rope,
-    Dsv41QuantMode qmode, half* d_out_f16, cudaStream_t stream
+    Dsv41QuantMode qmode, half* d_out_f16, cudaStream_t stream,
+    uint8_t* d_out_fp4_codes, uint8_t* d_out_fp4_scales
 ) {
     if (n_vecs <= 0) return;
     k_dsv41_finish<<<n_vecs, 256, 0, stream>>>(
         d_x_f32, d_norm_w, eps, n_vecs, len, rd,
         reinterpret_cast<const float2*>(d_cos_sin), d_pos_ids, pos0, vpp, pos_step, inverse_rope,
-        static_cast<int>(qmode), d_out_f16);
+        static_cast<int>(qmode), d_out_f16, d_out_fp4_codes, d_out_fp4_scales);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1014,8 +1090,8 @@ __global__ void k_dsv41_indexer_score(
     const float* __restrict__ q,       // [t_blk, nh=32, hd=128]
     const float* __restrict__ w,       // [t_blk, nh=32]
     const float* __restrict__ ik,      // [clen, hd=128]
-    const uint8_t* __restrict__ cand,  // nullable [t_blk, cand_stride]
-    int cand_stride,
+    const uint8_t* __restrict__ cand,  // nullable 1-bit-per-block [t_blk, cand_stride]
+    int cand_stride, int cand_block_size,
     int t_base, int t_blk, int clen, int pos0, int ratio,
     int nh, int hd, float w_scale,
     float* __restrict__ score_out      // [t_blk, clen]
@@ -1032,7 +1108,8 @@ __global__ void k_dsv41_indexer_score(
     }
     if (cand != nullptr) {
         const uint32_t* cwords = reinterpret_cast<const uint32_t*>(cand + static_cast<size_t>(tb) * cand_stride);
-        if (((cwords[k >> 5] >> (k & 31)) & 1u) == 0u) {
+        const int blk = (cand_block_size == 8) ? (k >> 3) : (k / cand_block_size);
+        if (((cwords[blk >> 5] >> (blk & 31)) & 1u) == 0u) {
             score_out[static_cast<size_t>(tb) * clen + k] = -1e30f;
             return;
         }
@@ -1059,6 +1136,112 @@ __global__ void k_dsv41_indexer_score(
     score_out[static_cast<size_t>(tb) * clen + k] = sum;
 }
 
+
+// Bit-exact packed FP4_E8M0 indexer scorer using __dp4a on exact 2*q and 2*k integers.
+// Reads 68 B/key instead of 512 B/key (7.53x less bandwidth); 1 CTA = 256 keys x 1 query.
+__global__ void k_dsv41_indexer_score_fp4(
+    const uint8_t* __restrict__ q_codes,   // [t_blk, 32, 64]
+    const uint8_t* __restrict__ q_scales,  // [t_blk, 32, 4]
+    const float* __restrict__ w,           // [t_blk, 32]
+    const uint8_t* __restrict__ ik_codes,  // [clen, 64]
+    const uint8_t* __restrict__ ik_scales, // [clen, 4]
+    const uint8_t* __restrict__ cand,      // nullable 1-bit-per-block [t_blk, cand_stride]
+    int cand_stride, int cand_block_size,
+    int t_base, int t_blk, int clen, int pos0, int ratio,
+    float w_scale,
+    float* __restrict__ score_out          // [t_blk, clen]
+) {
+    const int tb = blockIdx.y;
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tid = threadIdx.x;
+    if (tb >= t_blk) return;
+
+    __shared__ int32_t s_q[32][32];
+    __shared__ float   s_qs[32][4];
+    __shared__ float   s_w[32];
+
+    const uint8_t* qc_t = q_codes  + static_cast<size_t>(tb) * 32 * 64;
+    const uint8_t* qs_t = q_scales + static_cast<size_t>(tb) * 32 * 4;
+    for (int idx = tid; idx < 1024; idx += 256) {
+        const int h = idx >> 5;
+        const int j = idx & 31;
+        const uint32_t b0 = qc_t[h * 64 + j * 2 + 0];
+        const uint32_t b1 = qc_t[h * 64 + j * 2 + 1];
+        s_q[h][j] = fp4_2b_to_i8x4(b0, b1);
+    }
+    if (tid < 128) {
+        s_qs[tid >> 2][tid & 3] = e8m0_to_f32(qs_t[tid]);
+    }
+    if (tid < 32) {
+        s_w[tid] = w[static_cast<size_t>(tb) * 32 + tid] * w_scale * 0.25f;
+    }
+    __syncthreads();
+
+    if (k >= clen) return;
+    const int q_pos = pos0 + t_base + tb;
+    const int q_len = (q_pos + 1) / ratio;
+    if (k >= q_len) {
+        score_out[static_cast<size_t>(tb) * clen + k] = -1e30f;
+        return;
+    }
+    if (cand != nullptr) {
+        const uint32_t* cwords = reinterpret_cast<const uint32_t*>(cand + static_cast<size_t>(tb) * cand_stride);
+        const int blk = (cand_block_size == 8) ? (k >> 3) : (k / cand_block_size);
+        if (((cwords[blk >> 5] >> (blk & 31)) & 1u) == 0u) {
+            score_out[static_cast<size_t>(tb) * clen + k] = -1e30f;
+            return;
+        }
+    }
+
+    const uint32_t* kc_u32 = reinterpret_cast<const uint32_t*>(ik_codes + static_cast<size_t>(k) * 64);
+    const uint32_t ks_u32 = *reinterpret_cast<const uint32_t*>(ik_scales + static_cast<size_t>(k) * 4);
+    float k_sc[4];
+    int32_t kv[4][8];
+    #pragma unroll
+    for (int blk = 0; blk < 4; ++blk) {
+        k_sc[blk] = e8m0_to_f32(static_cast<uint8_t>((ks_u32 >> (blk * 8)) & 0xFFu));
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t wd = kc_u32[blk * 4 + u];
+            kv[blk][u * 2 + 0] = fp4_2b_to_i8x4(wd & 0xFFu, (wd >> 8) & 0xFFu);
+            kv[blk][u * 2 + 1] = fp4_2b_to_i8x4((wd >> 16) & 0xFFu, (wd >> 24) & 0xFFu);
+        }
+    }
+
+    float sum = 0.0f;
+    for (int h = 0; h < 32; ++h) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int blk = 0; blk < 4; ++blk) {
+            int32_t acc = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc = dsv41_dp4a(s_q[h][blk * 8 + j], kv[blk][j], acc);
+            }
+            dot += static_cast<float>(acc) * (s_qs[h][blk] * k_sc[blk]);
+        }
+        sum += fmaxf(dot, 0.0f) * s_w[h];
+    }
+    score_out[static_cast<size_t>(tb) * clen + k] = sum;
+}
+
+void launch_dsv41_indexer_score_fp4_raw(
+    const uint8_t* d_q_codes, const uint8_t* d_q_scales, const float* d_w,
+    const uint8_t* d_ik_codes, const uint8_t* d_ik_scales,
+    const uint8_t* d_cand_mask, int cand_stride, int cand_block_size,
+    int t_base, int tb, int clen, int pos0, int ratio,
+    int /*nh*/, int /*hd*/, float w_scale,
+    float* d_scores_out, cudaStream_t stream
+) {
+    if (tb <= 0 || clen <= 0) return;
+    dim3 sgrid((clen + 255) / 256, tb);
+    k_dsv41_indexer_score_fp4<<<sgrid, 256, 0, stream>>>(
+        d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
+        d_cand_mask, cand_stride, cand_block_size,
+        t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 __global__ void k_dsv41_cand_and_topk(
     float* __restrict__ scores,    // [t_blk, clen] (clamped/modified in-place for block topk / token topk)
     int t_base, int t_blk, int clen, int pos0, int ratio,
@@ -1079,14 +1262,15 @@ __global__ void k_dsv41_cand_and_topk(
         const int nb = (clen + cand_block_size - 1) / cand_block_size;
         const int last_blk = (q_len > 0) ? ((q_len - 1) / cand_block_size) : -1;
         uint32_t* crow_u32 = reinterpret_cast<uint32_t*>(cand_out + static_cast<size_t>(tb) * cand_stride);
-        const int n_words = (clen + 31) >> 5;
+        const int n_words = (nb + 31) >> 5;
         for (int w = tid; w < n_words; w += blockDim.x) crow_u32[w] = 0u;
         __syncthreads();
         if (nb <= cand_topk_blocks) {
-            const int full_words = q_len >> 5;
+            const int n_valid_b = (q_len + cand_block_size - 1) / cand_block_size;
+            const int full_words = n_valid_b >> 5;
             for (int w = tid; w < full_words; w += blockDim.x) crow_u32[w] = 0xFFFFFFFFu;
-            if (tid == 0 && (q_len & 31) != 0) {
-                crow_u32[full_words] = (1u << (q_len & 31)) - 1u;
+            if (tid == 0 && (n_valid_b & 31) != 0) {
+                crow_u32[full_words] = (1u << (n_valid_b & 31)) - 1u;
             }
         } else {
             float* bmax = scores + static_cast<size_t>(t_blk) * clen + static_cast<size_t>(tb) * nb;
@@ -1124,12 +1308,7 @@ __global__ void k_dsv41_cand_and_topk(
                 if (best_b < 0 || c_val[0] <= -1e29f) break;
                 if (tid == 0) {
                     bmax[best_b] = -1e30f;
-                    // Since cand_block_size == 8, every block falls inside a single 32-bit word!
-                    const int k0 = best_b * cand_block_size;
-                    const int k1 = min(clen, k0 + cand_block_size);
-                    for (int k = k0; k < k1; ++k) {
-                        crow_u32[k >> 5] |= (1u << (k & 31));
-                    }
+                    crow_u32[best_b >> 5] |= (1u << (best_b & 31));
                 }
                 __syncthreads();
             }
@@ -1191,7 +1370,8 @@ void launch_dsv41_indexer_topk_pos(
     int cand_topk_blocks, int cand_block_size,
     uint8_t* d_cand_mask, int cand_stride,
     int32_t* d_topk_idx, float* d_work_f32, size_t work_f32_elems,
-    float* d_probe_scores_out, cudaStream_t stream
+    float* d_probe_scores_out, cudaStream_t stream,
+    const uint8_t* d_ik_codes, const uint8_t* d_ik_scales
 ) {
     if (T <= 0 || !iw.present) return;
     if (total_clen == 0) {
@@ -1200,11 +1380,21 @@ void launch_dsv41_indexer_topk_pos(
     }
 
     constexpr int nh = 32, hd = 128, rd = 64;
+    const bool use_fp4 = (d_ik_codes != nullptr && d_ik_scales != nullptr);
     float* d_q = d_work_f32;
     float* d_w = d_q + static_cast<size_t>(T) * nh * hd;
     half*  d_qr_f16 = reinterpret_cast<half*>(d_w + static_cast<size_t>(T) * nh);
-    float* d_scores = reinterpret_cast<float*>(d_qr_f16 + ((static_cast<size_t>(T) * 1280 + 1) & ~size_t(1)));
-    const size_t used_elems = static_cast<size_t>(d_scores - d_work_f32);
+    uint8_t* after_qr = reinterpret_cast<uint8_t*>(d_qr_f16 + ((static_cast<size_t>(T) * 1280 + 7) & ~size_t(7)));
+    uint8_t* d_q_codes = nullptr;
+    uint8_t* d_q_scales = nullptr;
+    if (use_fp4) {
+        d_q_codes = after_qr;
+        d_q_scales = d_q_codes + static_cast<size_t>(T) * nh * (hd >> 1);
+        after_qr = d_q_scales + static_cast<size_t>(T) * nh * (hd >> 5);
+    }
+    const size_t after_bytes = (static_cast<size_t>(after_qr - reinterpret_cast<uint8_t*>(d_work_f32)) + 15ULL) & ~15ULL;
+    const size_t used_elems = after_bytes / sizeof(float);
+    float* d_scores = d_work_f32 + used_elems;
     if (used_elems + static_cast<size_t>(total_clen) > work_f32_elems) {
         throw std::runtime_error("launch_dsv41_indexer_topk: insufficient work_f32 buffer");
     }
@@ -1215,7 +1405,8 @@ void launch_dsv41_indexer_topk_pos(
                             reinterpret_cast<const float*>(d_rope_comp),
                             d_pos_ids ? (d_pos_ids + pos_id_offset) : nullptr,
                             rope_pos0, nh, 1, false,
-                            Dsv41QuantMode::FP4_E8M0, nullptr, stream);
+                            Dsv41QuantMode::FP4_E8M0, nullptr, stream,
+                            d_q_codes, d_q_scales);
 
     const float alpha = 1.0f, beta = 0.0f;
     HF_CUBLAS_CHECK(cublasSetStream(cublas, stream));
@@ -1238,13 +1429,24 @@ void launch_dsv41_indexer_topk_pos(
     for (int t0 = 0; t0 < T; t0 += max_t_chunk) {
         const int tb = std::min(max_t_chunk, T - t0);
         dim3 sgrid((total_clen + 255) / 256, tb);
-        k_dsv41_indexer_score<<<sgrid, 256, 0, stream>>>(
-            d_q + static_cast<size_t>(t0) * nh * hd,
-            d_w + static_cast<size_t>(t0) * nh,
-            d_ik_all_f32,
-            use_cand ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
-            cand_stride,
-            t0, tb, total_clen, causal_pos0, ratio, nh, hd, w_scale, d_scores);
+        if (use_fp4) {
+            k_dsv41_indexer_score_fp4<<<sgrid, 256, 0, stream>>>(
+                d_q_codes + static_cast<size_t>(t0) * nh * (hd >> 1),
+                d_q_scales + static_cast<size_t>(t0) * nh * (hd >> 5),
+                d_w + static_cast<size_t>(t0) * nh,
+                d_ik_codes, d_ik_scales,
+                use_cand ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
+                cand_stride, cand_block_size,
+                t0, tb, total_clen, causal_pos0, ratio, w_scale, d_scores);
+        } else {
+            k_dsv41_indexer_score<<<sgrid, 256, 0, stream>>>(
+                d_q + static_cast<size_t>(t0) * nh * hd,
+                d_w + static_cast<size_t>(t0) * nh,
+                d_ik_all_f32,
+                use_cand ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
+                cand_stride, cand_block_size,
+                t0, tb, total_clen, causal_pos0, ratio, nh, hd, w_scale, d_scores);
+        }
         if (d_probe_scores_out != nullptr) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_probe_scores_out + static_cast<size_t>(t0) * total_clen,
@@ -1303,7 +1505,9 @@ __global__ void k_dsv41_sparse_attn(
     const int32_t* __restrict__ d_orig_pos,
     int orig_pos_offset,
     const float* __restrict__ d_kv_batch,
-    int batch_pos0
+    int batch_pos0,
+    const uint8_t* __restrict__ ckv_codes,
+    const uint8_t* __restrict__ ckv_scales
 ) {
     const int t = blockIdx.y;
     const int h0 = blockIdx.x * 8;
@@ -1352,16 +1556,37 @@ __global__ void k_dsv41_sparse_attn(
                     kv_src = kv_win + static_cast<size_t>(slot) * D;
                 }
             }
+        }
+        bool has_kv = false;
+        if (step < n_win) {
+            if (kv_src != nullptr) {
+                for (int i = threadIdx.x; i < D; i += 256) s_kv[i] = kv_src[i];
+                has_kv = true;
+            }
         } else {
             const int32_t cidx = tk_t[step - n_win];
-            if (cidx >= 0) kv_src = ckv + static_cast<size_t>(cidx) * D;
-        }
-        if (kv_src != nullptr) {
-            for (int i = threadIdx.x; i < D; i += 256) s_kv[i] = kv_src[i];
+            if (cidx >= 0) {
+                if (ckv_codes != nullptr) {
+                    const uint8_t* cr = ckv_codes + static_cast<size_t>(cidx) * (D >> 1);
+                    const uint8_t* sr = ckv_scales + static_cast<size_t>(cidx) * (D >> 4);
+                    for (int b = threadIdx.x; b < (D >> 1); b += 256) {
+                        const uint8_t packed = cr[b];
+                        __nv_fp8_e4m3 qs;
+                        qs.__x = sr[b >> 3];
+                        const float sc = static_cast<float>(qs);
+                        s_kv[2 * b + 0] = fp4_e2m1_decode(packed & 0x0Fu) * sc;
+                        s_kv[2 * b + 1] = fp4_e2m1_decode(packed >> 4)    * sc;
+                    }
+                } else {
+                    const float* cp = ckv + static_cast<size_t>(cidx) * D;
+                    for (int i = threadIdx.x; i < D; i += 256) s_kv[i] = cp[i];
+                }
+                has_kv = true;
+            }
         }
         __syncthreads();
 
-        if (kv_src != nullptr) {
+        if (has_kv) {
             float dot = 0.0f;
             #pragma unroll
             for (int c = 0; c < 16; ++c) dot += q_reg[c] * s_kv[c * 32 + lane];
@@ -1407,7 +1632,9 @@ __global__ void k_dsv41_sparse_attn_splitk(
     int n_splits,
     float* __restrict__ part_m, // [T, n_splits, H]
     float* __restrict__ part_l, // [T, n_splits, H]
-    float* __restrict__ part_o  // [T, n_splits, H, D]
+    float* __restrict__ part_o, // [T, n_splits, H, D]
+    const uint8_t* __restrict__ ckv_codes,
+    const uint8_t* __restrict__ ckv_scales
 ) {
     const int t = blockIdx.y;
     const int h0 = blockIdx.x * 8;
@@ -1457,16 +1684,37 @@ __global__ void k_dsv41_sparse_attn_splitk(
                     kv_src = kv_win + static_cast<size_t>(slot) * D;
                 }
             }
+        }
+        bool has_kv = false;
+        if (step < n_win) {
+            if (kv_src != nullptr) {
+                for (int i = threadIdx.x; i < D; i += 256) s_kv[i] = kv_src[i];
+                has_kv = true;
+            }
         } else {
             const int32_t cidx = tk_t[step - n_win];
-            if (cidx >= 0) kv_src = ckv + static_cast<size_t>(cidx) * D;
-        }
-        if (kv_src != nullptr) {
-            for (int i = threadIdx.x; i < D; i += 256) s_kv[i] = kv_src[i];
+            if (cidx >= 0) {
+                if (ckv_codes != nullptr) {
+                    const uint8_t* cr = ckv_codes + static_cast<size_t>(cidx) * (D >> 1);
+                    const uint8_t* sr = ckv_scales + static_cast<size_t>(cidx) * (D >> 4);
+                    for (int b = threadIdx.x; b < (D >> 1); b += 256) {
+                        const uint8_t packed = cr[b];
+                        __nv_fp8_e4m3 qs;
+                        qs.__x = sr[b >> 3];
+                        const float sc = static_cast<float>(qs);
+                        s_kv[2 * b + 0] = fp4_e2m1_decode(packed & 0x0Fu) * sc;
+                        s_kv[2 * b + 1] = fp4_e2m1_decode(packed >> 4)    * sc;
+                    }
+                } else {
+                    const float* cp = ckv + static_cast<size_t>(cidx) * D;
+                    for (int i = threadIdx.x; i < D; i += 256) s_kv[i] = cp[i];
+                }
+                has_kv = true;
+            }
         }
         __syncthreads();
 
-        if (kv_src != nullptr) {
+        if (has_kv) {
             float dot = 0.0f;
             #pragma unroll
             for (int c = 0; c < 16; ++c) dot += q_reg[c] * s_kv[c * 32 + lane];
@@ -1545,7 +1793,9 @@ __global__ void k_dsv41_sparse_attn_wmma(
     const int32_t* __restrict__ d_orig_pos,
     int orig_pos_offset,
     const float* __restrict__ d_kv_batch,
-    int batch_pos0
+    int batch_pos0,
+    const uint8_t* __restrict__ ckv_codes,
+    const uint8_t* __restrict__ ckv_scales
 ) {
     using namespace nvcuda::wmma;
     const int h0 = blockIdx.x * 16; // 0, 16, 32, 48
@@ -1626,6 +1876,7 @@ __global__ void k_dsv41_sparse_attn_wmma(
         const int r_row = tid >> 3;      // 0..15
         const int r_lane = tid & 7;      // 0..7 -> 64 floats per thread!
         const float* kv_ptr = nullptr;
+        int32_t fp4_cidx = -1;
         if (s_valid[r_row]) {
             const int step = step0 + r_row;
             if (step < n_win) {
@@ -1638,12 +1889,28 @@ __global__ void k_dsv41_sparse_attn_wmma(
                 }
             } else {
                 const int32_t cidx = tk_t[step - n_win];
-                kv_ptr = ckv + static_cast<size_t>(cidx) * D;
+                if (ckv_codes != nullptr) fp4_cidx = cidx;
+                else kv_ptr = ckv + static_cast<size_t>(cidx) * D;
             }
         }
-        if (kv_ptr != nullptr) {
+        half* dst_row = s_kv + r_row * Q_LD + r_lane * 64;
+        if (fp4_cidx >= 0) {
+            const uint8_t* cr = ckv_codes + static_cast<size_t>(fp4_cidx) * (D >> 1) + r_lane * 32;
+            const uint8_t* sr = ckv_scales + static_cast<size_t>(fp4_cidx) * (D >> 4) + r_lane * 4;
+            #pragma unroll
+            for (int blk = 0; blk < 4; ++blk) {
+                __nv_fp8_e4m3 qs;
+                qs.__x = sr[blk];
+                const float sc = static_cast<float>(qs);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t packed = cr[blk * 8 + j];
+                    dst_row[blk * 16 + j * 2 + 0] = __float2half(fp4_e2m1_decode(packed & 0x0Fu) * sc);
+                    dst_row[blk * 16 + j * 2 + 1] = __float2half(fp4_e2m1_decode(packed >> 4)    * sc);
+                }
+            }
+        } else if (kv_ptr != nullptr) {
             const float4* src4 = reinterpret_cast<const float4*>(kv_ptr + r_lane * 64);
-            half* dst_row = s_kv + r_row * Q_LD + r_lane * 64;
             #pragma unroll
             for (int c = 0; c < 16; ++c) {
                 float4 v4 = src4[c];
@@ -1653,7 +1920,7 @@ __global__ void k_dsv41_sparse_attn_wmma(
                 dst_row[c * 4 + 3] = __float2half(v4.w);
             }
         } else {
-            uint64_t* dst64 = reinterpret_cast<uint64_t*>(s_kv + r_row * Q_LD + r_lane * 64);
+            uint64_t* dst64 = reinterpret_cast<uint64_t*>(dst_row);
             #pragma unroll
             for (int c = 0; c < 16; ++c) dst64[c] = 0ULL;
         }
@@ -1742,7 +2009,8 @@ void launch_dsv41_sparse_attn_fast(
     int T, int H, int D, int pos0, int win_base, int sliding_window,
     float scale, float* d_out_f32, bool ring_mode, int bidir_end,
     float* d_split_scratch, const int32_t* d_orig_pos, int orig_pos_offset,
-    cudaStream_t stream, const float* d_kv_batch, int batch_pos0
+    cudaStream_t stream, const float* d_kv_batch, int batch_pos0,
+    const uint8_t* d_ckv_codes, const uint8_t* d_ckv_scales
 ) {
     if (T <= 0) return;
     if (d_split_scratch != nullptr && T <= 16) {
@@ -1754,7 +2022,8 @@ void launch_dsv41_sparse_attn_fast(
         k_dsv41_sparse_attn_splitk<<<sgrid, 256, 0, stream>>>(
             d_q_f32, d_kv_win_f32, d_ckv_f32, d_attn_sink, d_topk_idx, topk_cnt,
             T, H, D, pos0, win_base, sliding_window, scale, ring_mode, bidir_end,
-            d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, n_splits, part_m, part_l, part_o);
+            d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, n_splits, part_m, part_l, part_o,
+            d_ckv_codes, d_ckv_scales);
         dim3 mgrid((D + 255) / 256, H, T);
         k_dsv41_sparse_attn_merge<<<mgrid, 256, 0, stream>>>(
             part_m, part_l, part_o, d_out_f32, T, n_splits, H, D);
@@ -1762,8 +2031,8 @@ void launch_dsv41_sparse_attn_fast(
         return;
     }
     const bool allow_wmma = (std::getenv("NEFON_DSV41_NO_WMMA") == nullptr);
-    if (allow_wmma && T > 16 && H == 64 && D == 512) {
-        constexpr size_t kWmmaSmem = 16 * 520 * 4 + 16 * 512 * 4 + 1024 * 4 + 256 * 2; // 70,656 bytes
+    if (allow_wmma && T > 16 && (H % 16) == 0 && H >= 16 && D == 512) {
+        constexpr size_t kWmmaSmem = 16 * 520 * 4 + 16 * 512 * 4 + 1024 * 4 + 256 * 2;
         static thread_local int smem_set_dev = -1;
         int cur_dev = 0;
         cudaGetDevice(&cur_dev);
@@ -1771,11 +2040,11 @@ void launch_dsv41_sparse_attn_fast(
             cudaFuncSetAttribute(k_dsv41_sparse_attn_wmma, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kWmmaSmem));
             smem_set_dev = cur_dev;
         }
-        dim3 wgrid(4, T);
+        dim3 wgrid(H / 16, T);
         k_dsv41_sparse_attn_wmma<<<wgrid, 128, kWmmaSmem, stream>>>(
             d_q_f32, d_kv_win_f32, d_ckv_f32, d_attn_sink, d_topk_idx, topk_cnt,
             T, H, D, pos0, win_base, sliding_window, scale, d_out_f32, ring_mode, bidir_end,
-            d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0);
+            d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, d_ckv_codes, d_ckv_scales);
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
@@ -1783,7 +2052,7 @@ void launch_dsv41_sparse_attn_fast(
     k_dsv41_sparse_attn<<<grid, 256, 0, stream>>>(
         d_q_f32, d_kv_win_f32, d_ckv_f32, d_attn_sink, d_topk_idx, topk_cnt,
         T, H, D, pos0, win_base, sliding_window, scale, d_out_f32, ring_mode, bidir_end,
-        d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0);
+        d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, d_ckv_codes, d_ckv_scales);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
