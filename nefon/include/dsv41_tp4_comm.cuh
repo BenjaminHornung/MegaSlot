@@ -89,7 +89,7 @@ private:
     void* h_base_ = nullptr;
     void* d_base_[kRanks] = {};
     uint32_t* d_cta_seq_[kRanks] = {}; // [kMaxCtas] in each GPU VRAM (CUDA-Graph safe)
-    int large_tile_t_ = 128;
+    int large_tile_t_ = 256;
 
     size_t off_flags_ = 0;
     size_t off_data_ = 0;

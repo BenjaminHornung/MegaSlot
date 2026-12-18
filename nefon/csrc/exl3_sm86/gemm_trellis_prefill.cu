@@ -36,13 +36,13 @@ __device__ __forceinline__ void cp_async_cg_16_z(void* smem_ptr, const void* gme
 //    - Uses GA102 full-rate FP16-accum mma.sync.aligned.m16n8k16.f16.f16.f16.f16
 //      with per-BK=64 FP32 master promotion (RMSE < 4e-5) + fused WHT-128 + svh epilogue!
 // ============================================================================
-template <int K_BITS, int BM, bool OUT_FP32>
+template <int K_BITS, int BM, bool OUT_FP32, bool SPLIT_K = false>
 __global__ __launch_bounds__(256)
 void exl3_prefill_gemm_142t_kernel(
     const half* __restrict__ x_rot,       // [M, K] row-major FP16 (post suh * x -> WHT128)
     const uint16_t* __restrict__ trellis, // [K/16, N/16, 16 * K_BITS] uint16
     const half* __restrict__ svh,         // [N] FP16
-    float* __restrict__ y_f32,            // [M, N] if OUT_FP32
+    float* __restrict__ y_f32,            // [M, N] if OUT_FP32 (or [split_k, M, N] raw pre-WHT partials if SPLIT_K)
     half* __restrict__ y_f16,             // [M, N] if !OUT_FP32
     int M, int K, int N
 ) {
@@ -236,7 +236,16 @@ void exl3_prefill_gemm_142t_kernel(
         __syncthreads();
     }
 #else
-    for (int kb = 0; kb < K; kb += BK) {
+    int kb_begin = 0;
+    int kb_end = K;
+    if constexpr (SPLIT_K) {
+        const int n_kt = K >> 6;
+        const int sk = static_cast<int>(blockIdx.z);
+        const int n_sk = static_cast<int>(gridDim.z);
+        kb_begin = ((n_kt * sk) / n_sk) << 6;
+        kb_end   = ((n_kt * (sk + 1)) / n_sk) << 6;
+    }
+    for (int kb = kb_begin; kb < kb_end; kb += BK) {
         // 1. Kick off async DMA of A[64][64] so it overlaps 100% with 4-tile trellis dequant!
         cp_async_cg_16_z(&smem.gemm.A[r0_a][c_a], a_ptr0 + (v0_a ? kb : 0), v0_a);
         cp_async_cg_16_z(&smem.gemm.A[r1_a][c_a], a_ptr1 + (v1_a ? kb : 0), v1_a);
@@ -368,13 +377,16 @@ void exl3_prefill_gemm_142t_kernel(
     }
 #endif
 
-    // 4. Fused Epilogue: WHT-128 + svh reusing smem.ep[64][128]!
+    // 4. Fused Epilogue: WHT-128 + svh reusing smem.ep[64][128] (or raw partial store for SPLIT_K)!
     const int col4 = lane_id << 2;
-    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + bn + col4));
-    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
-    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
-    const float sv0 = __low2float(s0), sv1 = __high2float(s0);
-    const float sv2 = __low2float(s1), sv3 = __high2float(s1);
+    float sv0 = 0.0f, sv1 = 0.0f, sv2 = 0.0f, sv3 = 0.0f;
+    if constexpr (!SPLIT_K) {
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + bn + col4));
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        sv0 = __low2float(s0); sv1 = __high2float(s0);
+        sv2 = __low2float(s1); sv3 = __high2float(s1);
+    }
 
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
     const int ep_l16 = lane_id & 15;
@@ -408,6 +420,10 @@ void exl3_prefill_gemm_142t_kernel(
         const int g_r  = bm + ep_r;
         if (g_r < M) {
             float4 f = *reinterpret_cast<const float4*>(&smem.ep[ep_r][col4]);
+            if constexpr (SPLIT_K) {
+                const size_t dst_off = (static_cast<size_t>(blockIdx.z) * M + g_r) * N + bn + col4;
+                *reinterpret_cast<float4*>(y_f32 + dst_off) = f;
+            } else {
             float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
             wht128_warp_f32(v0, v1, v2, v3, lane_id);
             v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
@@ -422,7 +438,48 @@ void exl3_prefill_gemm_142t_kernel(
                 o.y = *reinterpret_cast<const uint32_t*>(&h1);
                 *reinterpret_cast<uint2*>(y_f16 + dst_off) = o;
             }
+            }
         }
+    }
+}
+
+template <bool OUT_FP32>
+__global__ __launch_bounds__(256)
+void exl3_splitk_reduce_wht128_kernel(
+    const float* __restrict__ partials, // [split_k, M, N]
+    const half* __restrict__ svh,       // [N]
+    float* __restrict__ y_f32,
+    half* __restrict__ y_f16,
+    int M, int N, int split_k
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.y * 8 + warp;
+    if (row >= M) return;
+    const int n0   = (blockIdx.x << 7) + (lane << 2);
+    const size_t plane = static_cast<size_t>(M) * N;
+    const size_t off0  = static_cast<size_t>(row) * N + n0;
+
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    for (int sk = 0; sk < split_k; ++sk) {
+        const float4 p = *reinterpret_cast<const float4*>(partials + static_cast<size_t>(sk) * plane + off0);
+        v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+    }
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + n0));
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+    v0 *= __low2float(s0); v1 *= __high2float(s0);
+    v2 *= __low2float(s1); v3 *= __high2float(s1);
+    if constexpr (OUT_FP32) {
+        *reinterpret_cast<float4*>(y_f32 + off0) = make_float4(v0, v1, v2, v3);
+    } else {
+        uint2 o;
+        half2 h0 = __floats2half2_rn(v0, v1);
+        half2 h1 = __floats2half2_rn(v2, v3);
+        o.x = *reinterpret_cast<const uint32_t*>(&h0);
+        o.y = *reinterpret_cast<const uint32_t*>(&h1);
+        *reinterpret_cast<uint2*>(y_f16 + off0) = o;
     }
 }
 
@@ -1129,12 +1186,45 @@ void launch_exl3_linear_prefill(
 #endif
 
     // BM=64 uses 96 regs (2 CTAs/SM -> 2x occupancy over BM=128's 166 regs!) with 1-phase epilogue!
-    dim3 grid(n_blocks, (M + 63) / 64);
+    // When n_blocks * m_blocks is small (e.g. TP4 MoE w1/w3 N=512..640 -> 4..5 CTAs vs 82 SMs!),
+    // split along K into deterministic FP32 partials and reduce + WHT128 in one epilogue pass.
+    const int m_blocks = (M + 63) / 64;
+    const int k_tiles = w.in_features >> 6;
+    static const bool allow_splitk = !(std::getenv("HF_EXL3_NO_SPLITK") && std::getenv("HF_EXL3_NO_SPLITK")[0] == '1');
+    int split_k = 1;
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (allow_splitk && (n_blocks * m_blocks <= 24) && k_tiles >= 16) {
+        const int base_ctas = std::max(1, n_blocks * m_blocks);
+        int want = std::min(16, (82 + base_ctas - 1) / base_ctas);
+        const size_t x_used = input_prerotated ? 0ULL : (static_cast<size_t>(M) * w.in_features * sizeof(half) + 4096ULL);
+        const size_t one_p = static_cast<size_t>(M) * w.out_features * sizeof(float);
+        while (want > 1 && (k_tiles < want * 2 || x_used + static_cast<size_t>(want) * one_p > (60ULL << 20))) {
+            --want;
+        }
+        if (want >= 2) split_k = want;
+    }
+#endif
+    float* sk_partials = (split_k > 1)
+        ? sb.alloc_typed<float>(static_cast<size_t>(split_k) * M * w.out_features)
+        : nullptr;
+    dim3 grid(n_blocks, m_blocks, split_k);
     auto dispatch_142 = [&](auto tag_bits) {
         constexpr int KB = decltype(tag_bits)::value;
-        if (out_fp32) exl3_prefill_gemm_142t_kernel<KB, 64, true><<<grid, 256, 0, stream>>>(
+#if !defined(__HIP_PLATFORM_AMD__)
+        if (split_k > 1) {
+            exl3_prefill_gemm_142t_kernel<KB, 64, true, true><<<grid, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, sk_partials, nullptr, M, w.in_features, w.out_features);
+            dim3 rgrid(n_blocks, (M + 7) / 8);
+            if (out_fp32) exl3_splitk_reduce_wht128_kernel<true><<<rgrid, 256, 0, stream>>>(
+                sk_partials, w.svh, y_f32, nullptr, M, w.out_features, split_k);
+            else          exl3_splitk_reduce_wht128_kernel<false><<<rgrid, 256, 0, stream>>>(
+                sk_partials, w.svh, nullptr, y_f16, M, w.out_features, split_k);
+            return;
+        }
+#endif
+        if (out_fp32) exl3_prefill_gemm_142t_kernel<KB, 64, true, false><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
-        else          exl3_prefill_gemm_142t_kernel<KB, 64, false><<<grid, 256, 0, stream>>>(
+        else          exl3_prefill_gemm_142t_kernel<KB, 64, false, false><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
     };
     switch (w.bits) {

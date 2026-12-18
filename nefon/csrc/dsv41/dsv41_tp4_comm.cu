@@ -670,7 +670,7 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
     if (use_bf16) {
         // 1024 tokens * 5120 * 2B = 10 MiB/rank (40 MiB total -> fits inside 64 MiB L3 cache!)
         const size_t max_t = (large_bytes / kRanks) / (static_cast<size_t>(kHidden) * sizeof(uint16_t));
-        const int tile_t = std::clamp(env_tile > 0 ? env_tile : 4096, 1, static_cast<int>(max_t));
+        const int tile_t = std::clamp(env_tile > 0 ? env_tile : 8192, 1, static_cast<int>(max_t));
         const size_t per_rank_u16 = static_cast<size_t>(tile_t) * kHidden;
         uint16_t* h_r[kRanks];
         for (int r = 0; r < kRanks; ++r) h_r[r] = reinterpret_cast<uint16_t*>(base_u8) + static_cast<size_t>(r) * per_rank_u16;
@@ -708,7 +708,7 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
 
     // FP32 canonical order; default tile_t=512 (10 MiB/rank, 40 MiB total -> L3-cache resident!)
     const size_t max_t = (large_bytes / kRanks) / (static_cast<size_t>(kHidden) * sizeof(float));
-    const int tile_t = std::clamp(env_tile > 0 ? env_tile : 2048, 1, static_cast<int>(max_t));
+    const int tile_t = std::clamp(env_tile > 0 ? env_tile : 4096, 1, static_cast<int>(max_t));
     const size_t per_rank_floats = static_cast<size_t>(tile_t) * kHidden;
     float* base_f = reinterpret_cast<float*>(base_u8);
     float* h_r[kRanks];
