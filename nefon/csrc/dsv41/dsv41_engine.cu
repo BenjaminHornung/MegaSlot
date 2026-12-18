@@ -428,10 +428,20 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
     const bool want_tp = opts.enable_tp && (opts.gpus.size() == 4) && !(tp_env && tp_env[0] == '0');
     lopt.enable_tp = want_tp;
     if (want_tp) {
-        const size_t min_res = (opts.max_seq_len <= 131072) ? (2304ULL << 20) : (3072ULL << 20);
-        if (opts.max_seq_len <= 131072 && lopt.vram_reserve_bytes > min_res) {
+        size_t min_res = (opts.max_seq_len <= 131072) ? (2304ULL << 20) : (3072ULL << 20);
+        if (opts.prefill_chunk > 4096) {
+            // Extra activation scratch (~165 MiB/1K tok above 4K; recycled into ephemeral decode LRU).
+            const size_t extra_k = (static_cast<size_t>(opts.prefill_chunk - 4096) + 1023ULL) / 1024ULL;
+            if (opts.max_seq_len <= 131072) {
+                min_res += extra_k * (160ULL << 20);
+            } else {
+                // 262K+ already reserves 3072 MiB; add a tighter delta to preserve static VRAM experts while keeping >= 180 base LRU slots.
+                min_res += extra_k * (96ULL << 20);
+            }
+        }
+        if (opts.max_seq_len <= 131072 && opts.prefill_chunk <= 4096 && lopt.vram_reserve_bytes > min_res) {
             lopt.vram_reserve_bytes = min_res;
-        } else if (opts.max_seq_len > 131072 && lopt.vram_reserve_bytes < min_res) {
+        } else if (lopt.vram_reserve_bytes < min_res) {
             lopt.vram_reserve_bytes = min_res;
         }
         if (const char* rv = std::getenv("NEFON_DSV41_VRAM_RESERVE_MIB"); rv && rv[0] >= '1' && rv[0] <= '9') {

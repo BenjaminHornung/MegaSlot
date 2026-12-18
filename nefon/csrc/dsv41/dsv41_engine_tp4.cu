@@ -358,6 +358,10 @@ void Dsv41Engine::init_tp4() {
             add_tail(b.x_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20);
             add_tail(b.y_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20);
             add_tail(b.x_f16,             static_cast<size_t>(T_act) * H * sizeof(half),       4ULL << 20);
+            add_tail(b.d_embed_in,        static_cast<size_t>(T_act) * H * sizeof(__nv_bfloat16), 4ULL << 20);
+            add_tail(b.qr,                static_cast<size_t>(T_act) * cfg.q_lora_rank * sizeof(float), 1ULL << 20);
+            add_tail(b.comp_scr,          static_cast<size_t>(T_act + 2) * 2 * cfg.head_dim * sizeof(float), 1ULL << 20);
+            add_tail(b.topk_idx,          static_cast<size_t>(T_act) * cfg.index_topk * sizeof(int32_t), 1ULL << 20);
         }
         ws_[r].init_dev_moe();
         tp_graphs_[r] = std::make_unique<Tp4RankGraphs>();
@@ -1609,10 +1613,17 @@ void Dsv41Engine::run_layer_range_tp4(
                     launch_dsv41_finish(b.qr, lw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
                                         Dsv41QuantMode::NONE, b.qr_f16, s);
                 } else {
-                    launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, lw.wq_a, b.qr, nullptr, T, s);
+                    // Slice at 4096 so gemm_trellis_prefill's 64 MiB x_rot scratch (4096*5120*2 = 40 MiB) never overflows when T > 4096.
+                    constexpr int kMaxExl3M = 4096;
+                    for (int m0 = 0; m0 < T; m0 += kMaxExl3M) {
+                        const int mb = std::min(kMaxExl3M, T - m0);
+                        launch_exl3_linear(b.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wq_a,
+                                           b.qr + static_cast<size_t>(m0) * cfg.q_lora_rank, nullptr, mb, s);
+                        launch_exl3_linear(b.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wkv,
+                                           b.kv + static_cast<size_t>(m0) * cfg.head_dim, nullptr, mb, s);
+                    }
                     launch_dsv41_finish(b.qr, lw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
                                         Dsv41QuantMode::NONE, b.qr_f16, s);
-                    launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, lw.wkv, b.kv, nullptr, T, s);
                 }
             }
             launch_dsv41_finish_pos(b.kv, lw.kv_norm, cfg.rms_norm_eps, T, cfg.head_dim,

@@ -3924,7 +3924,12 @@ void launch_dsv41_moe_forward(
 
     const bool use_lru_dma = (ws.lru.capacity > 0);
     const int safe_lru_avail = std::max(0, ws.lru.capacity - n_lru_hit);
-    const int lru_n_init = (use_lru_dma && safe_lru_avail > 0) ? std::min(n_cold, std::min(safe_lru_avail, 32)) : 0;
+    if (T > 128 && n_vram > 1) {
+        std::sort(ws.cpu_vram_list, ws.cpu_vram_list + n_vram,
+                  [&](int a, int b) { return ws.cpu_counts[a] > ws.cpu_counts[b]; });
+    }
+    const int init_cap = (T > 128) ? 64 : 32;
+    const int lru_n_init = (use_lru_dma && safe_lru_avail > 0) ? std::min(n_cold, std::min(safe_lru_avail, init_cap)) : 0;
     if (n_cold > 0) {
         if (use_lru_dma && lru_n_init > 0) {
             // Issue initial lookahead wave directly into non-colliding LRU slots

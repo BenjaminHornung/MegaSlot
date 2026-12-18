@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     std::string model_dir = "/home/aisever/models/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw";
     int gen_len = 64;
     int max_seq = 131072;
+    int prefill_chunk = 4096;
     bool photon_eval = false;
     bool diag_kl = false;
     bool diag_real = false;
@@ -62,6 +63,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (std::strcmp(argv[i], "--gen") == 0 && i + 1 < argc) gen_len = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) prefill_chunk = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--photon-eval") == 0) photon_eval = true;
         else if (std::strcmp(argv[i], "--diag-kl") == 0) diag_kl = true;
         else if (std::strcmp(argv[i], "--diag-real") == 0) diag_real = true;
@@ -79,7 +81,7 @@ int main(int argc, char** argv) {
     Dsv41Engine engine;
     Dsv41EngineOptions opt;
     opt.max_seq_len = max_seq;
-    opt.prefill_chunk = 4096;
+    opt.prefill_chunk = prefill_chunk;
     opt.photon_tail_tokens = 256;
     opt.attn_tile_t = 512;
     opt.moe_slice_t = 1024;
