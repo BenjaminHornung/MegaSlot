@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -409,7 +411,174 @@ int resolve_thread_count(int out_dim, int in_dim, int num_threads) {
     return num_threads;
 }
 
+std::string trim_ascii(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+bool try_parse_finite_float_exact(const std::string& s, float& out) {
+    if (s.empty()) return false;
+    if (std::isspace(static_cast<unsigned char>(s.front())) ||
+        std::isspace(static_cast<unsigned char>(s.back()))) {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const float val = std::strtof(s.c_str(), &end);
+    if (end != s.c_str() + s.size() || errno == ERANGE || !std::isfinite(val)) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+enum class FoldDtype { BF16, F16, F32 };
+
+struct FoldEntry {
+    float scale;
+    const SwiftLoRAAdapter::TargetPair* tp;
+};
+
+void fold_entries_into_buffer(
+    const std::string& mistral_weight_name,
+    const std::vector<FoldEntry>& entries,
+    FoldDtype dtype,
+    void* dst_buf,
+    int out_dim,
+    int in_dim,
+    int num_threads)
+{
+    if (dst_buf == nullptr) {
+        const char* kind = (dtype == FoldDtype::BF16) ? "w_bf16"
+            : ((dtype == FoldDtype::F16) ? "w_f16" : "w_f32");
+        throw std::runtime_error(
+            std::string("SwiftLoRA: null ") + kind + " pointer for '" + mistral_weight_name + "'");
+    }
+    for (const auto& e : entries) {
+        if (e.tp->out_dim != out_dim || e.tp->in_dim != in_dim) {
+            throw std::runtime_error(
+                "SwiftLoRA: dimension mismatch for '" + mistral_weight_name + "': adapter has [" +
+                std::to_string(e.tp->out_dim) + ", " + std::to_string(e.tp->in_dim) +
+                "], base weight has [" + std::to_string(out_dim) + ", " + std::to_string(in_dim) + "]");
+        }
+    }
+
+    bool any_nonzero = false;
+    for (const auto& e : entries) {
+        if (e.scale != 0.0f) {
+            any_nonzero = true;
+            break;
+        }
+    }
+    if (!any_nonzero) {
+        return;
+    }
+
+    const int eff_threads = resolve_thread_count(out_dim, in_dim, num_threads);
+    parallel_rows(out_dim, eff_threads, [&](int o) {
+        std::vector<float> acc(static_cast<size_t>(in_dim), 0.0f);
+        for (const auto& e : entries) {
+            if (e.scale == 0.0f) continue;
+            const float sc = e.scale;
+            const int rank = e.tp->rank;
+            const float* b_row = e.tp->b.data() + static_cast<size_t>(o) * static_cast<size_t>(rank);
+            for (int k = 0; k < rank; ++k) {
+                const float sc_b = sc * b_row[k];
+                const float* a_row = e.tp->a.data() + static_cast<size_t>(k) * static_cast<size_t>(in_dim);
+                for (int i = 0; i < in_dim; ++i) {
+                    acc[static_cast<size_t>(i)] += sc_b * a_row[i];
+                }
+            }
+        }
+        const size_t row_off = static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+        if (dtype == FoldDtype::BF16) {
+            uint16_t* w_row = static_cast<uint16_t*>(dst_buf) + row_off;
+            for (int i = 0; i < in_dim; ++i) {
+                const float base = bf16_bits_to_f32(w_row[i]);
+                w_row[i] = f32_to_bf16_bits(base + acc[static_cast<size_t>(i)]);
+            }
+        } else if (dtype == FoldDtype::F16) {
+            uint16_t* w_row = static_cast<uint16_t*>(dst_buf) + row_off;
+            for (int i = 0; i < in_dim; ++i) {
+                const float base = fp16_bits_to_f32(w_row[i]);
+                w_row[i] = f32_to_fp16_bits(base + acc[static_cast<size_t>(i)]);
+            }
+        } else {
+            float* w_row = static_cast<float*>(dst_buf) + row_off;
+            for (int i = 0; i < in_dim; ++i) {
+                w_row[i] += acc[static_cast<size_t>(i)];
+            }
+        }
+    });
+}
+
 } // namespace
+
+std::vector<SwiftLoRASpec> parse_lora_specs(
+    const std::string& raw_spec,
+    float default_scale)
+{
+    if (!std::isfinite(default_scale) || default_scale < 0.0f) {
+        throw std::runtime_error("SwiftLoRA: default lora_scale must be finite and >= 0");
+    }
+
+    const std::string trimmed_all = trim_ascii(raw_spec);
+    if (trimmed_all.empty()) {
+        return {};
+    }
+
+    std::vector<SwiftLoRASpec> out;
+    size_t start = 0;
+    while (start <= trimmed_all.size()) {
+        const size_t comma = trimmed_all.find(',', start);
+        const std::string raw_tok = (comma == std::string::npos)
+            ? trimmed_all.substr(start)
+            : trimmed_all.substr(start, comma - start);
+        const std::string tok = trim_ascii(raw_tok);
+        if (tok.empty()) {
+            throw std::runtime_error("SwiftLoRA: empty adapter entry in --lora spec '" + raw_spec + "'");
+        }
+
+        SwiftLoRASpec spec;
+        spec.dir = tok;
+        spec.scale = default_scale;
+
+        const size_t colon = tok.rfind(':');
+        if (colon != std::string::npos) {
+            const bool is_drive_colon =
+                (colon == 1 && std::isalpha(static_cast<unsigned char>(tok[0])) != 0);
+            const std::string suffix = tok.substr(colon + 1);
+            const bool suffix_has_sep =
+                (suffix.find('/') != std::string::npos || suffix.find('\\') != std::string::npos);
+
+            if (!is_drive_colon && !suffix_has_sep) {
+                float parsed_scale = 0.0f;
+                if (!try_parse_finite_float_exact(suffix, parsed_scale)) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: invalid scale '" + suffix + "' in --lora spec '" + tok + "'");
+                }
+                if (parsed_scale < 0.0f) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: negative scale '" + suffix + "' in --lora spec '" + tok + "'");
+                }
+                spec.dir = trim_ascii(tok.substr(0, colon));
+                if (spec.dir.empty()) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: missing adapter directory in --lora spec '" + tok + "'");
+                }
+                spec.scale = parsed_scale;
+            }
+        }
+
+        out.push_back(std::move(spec));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
 
 std::string SwiftLoRAAdapter::canonicalize_target_key(
     const std::string& raw_base_key,
@@ -598,6 +767,33 @@ std::string SwiftLoRAAdapter::canonicalize_target_key(
 
     throw std::runtime_error(
         "SwiftLoRA: unsupported target tensor '" + raw_base_key + "'");
+}
+
+SwiftLoRAAdapter::SwiftLoRAAdapter(SwiftLoRAAdapter&& other) noexcept {
+    std::lock_guard<std::mutex> lk(other.applied_mtx_);
+    r = other.r;
+    alpha = other.alpha;
+    use_rslora = other.use_rslora;
+    user_scale = other.user_scale;
+    effective_scale = other.effective_scale;
+    targets_ = std::move(other.targets_);
+    index_by_name_ = std::move(other.index_by_name_);
+    applied_flags_ = std::move(other.applied_flags_);
+}
+
+SwiftLoRAAdapter& SwiftLoRAAdapter::operator=(SwiftLoRAAdapter&& other) noexcept {
+    if (this != &other) {
+        std::scoped_lock lk(applied_mtx_, other.applied_mtx_);
+        r = other.r;
+        alpha = other.alpha;
+        use_rslora = other.use_rslora;
+        user_scale = other.user_scale;
+        effective_scale = other.effective_scale;
+        targets_ = std::move(other.targets_);
+        index_by_name_ = std::move(other.index_by_name_);
+        applied_flags_ = std::move(other.applied_flags_);
+    }
+    return *this;
 }
 
 void SwiftLoRAAdapter::clear() {
@@ -853,39 +1049,9 @@ bool SwiftLoRAAdapter::fold_into_bf16(
         return false;
     }
     const size_t tidx = it->second;
-    const TargetPair& tp = targets_[tidx];
-    if (w_bf16 == nullptr) {
-        throw std::runtime_error("SwiftLoRA: null w_bf16 pointer for '" + mistral_weight_name + "'");
-    }
-    if (tp.out_dim != out_dim || tp.in_dim != in_dim) {
-        throw std::runtime_error(
-            "SwiftLoRA: dimension mismatch for '" + mistral_weight_name + "': adapter has [" +
-            std::to_string(tp.out_dim) + ", " + std::to_string(tp.in_dim) +
-            "], base weight has [" + std::to_string(out_dim) + ", " + std::to_string(in_dim) + "]");
-    }
-
-    if (effective_scale != 0.0f) {
-        const float sc = effective_scale;
-        const int rank = tp.rank;
-        const int eff_threads = resolve_thread_count(out_dim, in_dim, num_threads);
-        parallel_rows(out_dim, eff_threads, [&](int o) {
-            std::vector<float> acc(static_cast<size_t>(in_dim), 0.0f);
-            const float* b_row = tp.b.data() + static_cast<size_t>(o) * static_cast<size_t>(rank);
-            for (int k = 0; k < rank; ++k) {
-                const float b_ok = b_row[k];
-                const float* a_row = tp.a.data() + static_cast<size_t>(k) * static_cast<size_t>(in_dim);
-                for (int i = 0; i < in_dim; ++i) {
-                    acc[static_cast<size_t>(i)] += b_ok * a_row[i];
-                }
-            }
-            uint16_t* w_row = w_bf16 + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
-            for (int i = 0; i < in_dim; ++i) {
-                const float base = bf16_bits_to_f32(w_row[i]);
-                w_row[i] = f32_to_bf16_bits(base + sc * acc[static_cast<size_t>(i)]);
-            }
-        });
-    }
-
+    std::vector<FoldEntry> entries{{effective_scale, &targets_[tidx]}};
+    fold_entries_into_buffer(
+        mistral_weight_name, entries, FoldDtype::BF16, w_bf16, out_dim, in_dim, num_threads);
     mark_applied(tidx);
     return true;
 }
@@ -902,39 +1068,9 @@ bool SwiftLoRAAdapter::fold_into_f16(
         return false;
     }
     const size_t tidx = it->second;
-    const TargetPair& tp = targets_[tidx];
-    if (w_f16 == nullptr) {
-        throw std::runtime_error("SwiftLoRA: null w_f16 pointer for '" + mistral_weight_name + "'");
-    }
-    if (tp.out_dim != out_dim || tp.in_dim != in_dim) {
-        throw std::runtime_error(
-            "SwiftLoRA: dimension mismatch for '" + mistral_weight_name + "': adapter has [" +
-            std::to_string(tp.out_dim) + ", " + std::to_string(tp.in_dim) +
-            "], base weight has [" + std::to_string(out_dim) + ", " + std::to_string(in_dim) + "]");
-    }
-
-    if (effective_scale != 0.0f) {
-        const float sc = effective_scale;
-        const int rank = tp.rank;
-        const int eff_threads = resolve_thread_count(out_dim, in_dim, num_threads);
-        parallel_rows(out_dim, eff_threads, [&](int o) {
-            std::vector<float> acc(static_cast<size_t>(in_dim), 0.0f);
-            const float* b_row = tp.b.data() + static_cast<size_t>(o) * static_cast<size_t>(rank);
-            for (int k = 0; k < rank; ++k) {
-                const float b_ok = b_row[k];
-                const float* a_row = tp.a.data() + static_cast<size_t>(k) * static_cast<size_t>(in_dim);
-                for (int i = 0; i < in_dim; ++i) {
-                    acc[static_cast<size_t>(i)] += b_ok * a_row[i];
-                }
-            }
-            uint16_t* w_row = w_f16 + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
-            for (int i = 0; i < in_dim; ++i) {
-                const float base = fp16_bits_to_f32(w_row[i]);
-                w_row[i] = f32_to_fp16_bits(base + sc * acc[static_cast<size_t>(i)]);
-            }
-        });
-    }
-
+    std::vector<FoldEntry> entries{{effective_scale, &targets_[tidx]}};
+    fold_entries_into_buffer(
+        mistral_weight_name, entries, FoldDtype::F16, w_f16, out_dim, in_dim, num_threads);
     mark_applied(tidx);
     return true;
 }
@@ -951,39 +1087,138 @@ bool SwiftLoRAAdapter::fold_into_f32(
         return false;
     }
     const size_t tidx = it->second;
-    const TargetPair& tp = targets_[tidx];
-    if (w_f32 == nullptr) {
-        throw std::runtime_error("SwiftLoRA: null w_f32 pointer for '" + mistral_weight_name + "'");
-    }
-    if (tp.out_dim != out_dim || tp.in_dim != in_dim) {
-        throw std::runtime_error(
-            "SwiftLoRA: dimension mismatch for '" + mistral_weight_name + "': adapter has [" +
-            std::to_string(tp.out_dim) + ", " + std::to_string(tp.in_dim) +
-            "], base weight has [" + std::to_string(out_dim) + ", " + std::to_string(in_dim) + "]");
-    }
-
-    if (effective_scale != 0.0f) {
-        const float sc = effective_scale;
-        const int rank = tp.rank;
-        const int eff_threads = resolve_thread_count(out_dim, in_dim, num_threads);
-        parallel_rows(out_dim, eff_threads, [&](int o) {
-            std::vector<float> acc(static_cast<size_t>(in_dim), 0.0f);
-            const float* b_row = tp.b.data() + static_cast<size_t>(o) * static_cast<size_t>(rank);
-            for (int k = 0; k < rank; ++k) {
-                const float b_ok = b_row[k];
-                const float* a_row = tp.a.data() + static_cast<size_t>(k) * static_cast<size_t>(in_dim);
-                for (int i = 0; i < in_dim; ++i) {
-                    acc[static_cast<size_t>(i)] += b_ok * a_row[i];
-                }
-            }
-            float* w_row = w_f32 + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
-            for (int i = 0; i < in_dim; ++i) {
-                w_row[i] += sc * acc[static_cast<size_t>(i)];
-            }
-        });
-    }
-
+    std::vector<FoldEntry> entries{{effective_scale, &targets_[tidx]}};
+    fold_entries_into_buffer(
+        mistral_weight_name, entries, FoldDtype::F32, w_f32, out_dim, in_dim, num_threads);
     mark_applied(tidx);
+    return true;
+}
+
+void SwiftLoRAStack::clear() {
+    adapters.clear();
+}
+
+size_t SwiftLoRAStack::num_targets() const {
+    size_t total = 0;
+    for (const auto& ad : adapters) {
+        total += ad.num_targets();
+    }
+    return total;
+}
+
+size_t SwiftLoRAStack::applied_count() const {
+    size_t total = 0;
+    for (const auto& ad : adapters) {
+        total += ad.applied_count();
+    }
+    return total;
+}
+
+bool SwiftLoRAStack::has_target(const std::string& mistral_weight_name) const {
+    for (const auto& ad : adapters) {
+        if (ad.has_target(mistral_weight_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SwiftLoRAStack::load_all(
+    const std::vector<SwiftLoRASpec>& specs,
+    const NemoChonkConfig& cfg,
+    std::string* err_out)
+{
+    clear();
+    try {
+        adapters.reserve(specs.size());
+        for (size_t i = 0; i < specs.size(); ++i) {
+            SwiftLoRAAdapter ad;
+            ad.load(specs[i].dir, cfg, specs[i].scale);
+            adapters.push_back(std::move(ad));
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (err_out != nullptr) {
+            *err_out = e.what();
+        }
+        clear();
+        return false;
+    }
+}
+
+bool SwiftLoRAStack::fold_impl(
+    const std::string& mistral_weight_name,
+    int dtype_kind,
+    void* dst_buf,
+    int out_dim,
+    int in_dim,
+    int num_threads) const
+{
+    std::vector<FoldEntry> entries;
+    std::vector<std::pair<const SwiftLoRAAdapter*, size_t>> matched;
+    for (const auto& ad : adapters) {
+        auto it = ad.index_by_name_.find(mistral_weight_name);
+        if (it != ad.index_by_name_.end()) {
+            entries.push_back({ad.effective_scale, &ad.targets_[it->second]});
+            matched.emplace_back(&ad, it->second);
+        }
+    }
+    if (entries.empty()) {
+        return false;
+    }
+    fold_entries_into_buffer(
+        mistral_weight_name, entries, static_cast<FoldDtype>(dtype_kind),
+        dst_buf, out_dim, in_dim, num_threads);
+    for (const auto& m : matched) {
+        m.first->mark_applied(m.second);
+    }
+    return true;
+}
+
+bool SwiftLoRAStack::fold_into_bf16(
+    const std::string& mistral_weight_name,
+    uint16_t* w_bf16,
+    int out_dim,
+    int in_dim,
+    int num_threads) const
+{
+    return fold_impl(
+        mistral_weight_name, static_cast<int>(FoldDtype::BF16), w_bf16, out_dim, in_dim, num_threads);
+}
+
+bool SwiftLoRAStack::fold_into_f16(
+    const std::string& mistral_weight_name,
+    uint16_t* w_f16,
+    int out_dim,
+    int in_dim,
+    int num_threads) const
+{
+    return fold_impl(
+        mistral_weight_name, static_cast<int>(FoldDtype::F16), w_f16, out_dim, in_dim, num_threads);
+}
+
+bool SwiftLoRAStack::fold_into_f32(
+    const std::string& mistral_weight_name,
+    float* w_f32,
+    int out_dim,
+    int in_dim,
+    int num_threads) const
+{
+    return fold_impl(
+        mistral_weight_name, static_cast<int>(FoldDtype::F32), w_f32, out_dim, in_dim, num_threads);
+}
+
+bool SwiftLoRAStack::verify_all_applied(std::string* err_out) const {
+    for (size_t i = 0; i < adapters.size(); ++i) {
+        try {
+            adapters[i].verify_all_applied();
+        } catch (const std::exception& e) {
+            if (err_out != nullptr) {
+                *err_out = "adapter[" + std::to_string(i) + "]: " + e.what();
+            }
+            return false;
+        }
+    }
     return true;
 }
 

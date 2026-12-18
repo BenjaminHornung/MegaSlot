@@ -291,7 +291,7 @@ private:
     SafetensorsLoader st_;
     NemoChonkConfig cfg_{};
     NemoChonkInitOptions opt_{};
-    std::unique_ptr<SwiftLoRAAdapter> active_lora_;
+    std::unique_ptr<SwiftLoRAStack> active_lora_stack_;
     bool has_lora_ = false;
     StaticGpuArena arena_;
     NemoChonkMoePool moe_pool_;
@@ -415,9 +415,10 @@ private:
 
     // M=1 HIP/CUDA Graphs
     bool use_m1_graphs_ = false;
+    bool fuse_graph_ac_ = true;
     std::vector<cudaGraphExec_t> m1_graph_a_; // Shortcut-MoE pre-dispatch
-    std::vector<cudaGraphExec_t> m1_graph_b_; // GDP + FFN/SharedExp + LaunchM1Hits
-    std::vector<cudaGraphExec_t> m1_graph_c_; // Shortcut-MoE epilogue + fused next wide_res read
+    std::vector<cudaGraphExec_t> m1_graph_b_; // GDP + FFN/SharedExp + LaunchM1Hits (+ optional next Graph A)
+    std::vector<cudaGraphExec_t> m1_graph_c_; // Shortcut-MoE epilogue + fused next wide_res read (+ optional next Graph A)
     cudaGraphExec_t m1_head_logits_graph_ = nullptr;
     cudaGraphExec_t m1_head_argmax_graph_ = nullptr;
 

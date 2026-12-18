@@ -2128,6 +2128,300 @@ void test_swift_lora_cpu() {
         }
         check(threw, "SwiftLoRAAdapter::load rejects adapter_model.safetensors with MXFP4 .experts. key");
     }
+
+    // 7d. parse_lora_specs: single path, comma-separated, default scale, Windows drive letter, invalid scales
+    {
+        {
+            const auto specs = parse_lora_specs("/path/to/ckpt-160", 0.9f);
+            check(specs.size() == 1 && specs[0].dir == "/path/to/ckpt-160" &&
+                      std::fabs(specs[0].scale - 0.9f) < 1e-6f,
+                  "parse_lora_specs: single path uses default_scale");
+        }
+        {
+            const auto specs = parse_lora_specs("/path/swift:1.0,/path/pi:0.8", 1.0f);
+            check(specs.size() == 2 &&
+                      specs[0].dir == "/path/swift" && std::fabs(specs[0].scale - 1.0f) < 1e-6f &&
+                      specs[1].dir == "/path/pi" && std::fabs(specs[1].scale - 0.8f) < 1e-6f,
+                  "parse_lora_specs: comma-separated paths with explicit scales");
+        }
+        {
+            const auto specs = parse_lora_specs(" /path/swift , /path/pi:0.75 ", 0.6f);
+            check(specs.size() == 2 &&
+                      specs[0].dir == "/path/swift" && std::fabs(specs[0].scale - 0.6f) < 1e-6f &&
+                      specs[1].dir == "/path/pi" && std::fabs(specs[1].scale - 0.75f) < 1e-6f,
+                  "parse_lora_specs: mixed default scale + explicit scale + whitespace trimming");
+        }
+        {
+            const auto specs_win_scaled = parse_lora_specs("C:\\foo:0.5,D:\\bar\\ckpt", 1.2f);
+            check(specs_win_scaled.size() == 2 &&
+                      specs_win_scaled[0].dir == "C:\\foo" &&
+                      std::fabs(specs_win_scaled[0].scale - 0.5f) < 1e-6f &&
+                      specs_win_scaled[1].dir == "D:\\bar\\ckpt" &&
+                      std::fabs(specs_win_scaled[1].scale - 1.2f) < 1e-6f,
+                  "parse_lora_specs: Windows drive letters C:\\foo:0.5 and D:\\bar\\ckpt parsed cleanly");
+
+            const auto specs_colon_dir = parse_lora_specs("/tmp/10:30/ckpt", 1.0f);
+            check(specs_colon_dir.size() == 1 &&
+                      specs_colon_dir[0].dir == "/tmp/10:30/ckpt" &&
+                      std::fabs(specs_colon_dir[0].scale - 1.0f) < 1e-6f,
+                  "parse_lora_specs: colon inside parent directory preserved");
+
+            const auto specs_empty = parse_lora_specs("   ", 1.0f);
+            check(specs_empty.empty(), "parse_lora_specs: empty spec returns empty vector");
+        }
+        {
+            const char* bad_specs[] = {
+                "/path/swift:-0.5",
+                "/path/swift:nan",
+                "/path/swift:inf",
+                "/path/swift:abc",
+                "/path/swift:",
+                ":0.5",
+                "/path/swift,,/path/pi",
+                "/path/swift,",
+            };
+            bool all_bad_rejected = true;
+            for (const char* bs : bad_specs) {
+                bool threw = false;
+                try {
+                    (void)parse_lora_specs(bs, 1.0f);
+                } catch (const std::runtime_error&) {
+                    threw = true;
+                }
+                if (!threw) {
+                    std::fprintf(stderr, "  [PARSE_GUARD_MISS] bad spec NOT rejected: '%s'\n", bs);
+                    all_bad_rejected = false;
+                }
+            }
+            bool bad_default_rejected = false;
+            try {
+                (void)parse_lora_specs("/path/swift", -0.25f);
+            } catch (const std::runtime_error&) {
+                bad_default_rejected = true;
+            }
+            check(all_bad_rejected && bad_default_rejected,
+                  "parse_lora_specs: invalid scales, empty entries, and negative default_scale rejected");
+        }
+    }
+
+    // 7e. SwiftLoRAStack: multi-LoRA single-pass FP32 folding (overlapping + non-overlapping targets)
+    {
+        const fs::path dir1 = fs::temp_directory_path() / "nefon_swift_lora_stack_1";
+        const fs::path dir2 = fs::temp_directory_path() / "nefon_swift_lora_stack_2";
+        std::error_code ec;
+        fs::remove_all(dir1, ec);
+        fs::remove_all(dir2, ec);
+        fs::create_directories(dir1);
+        fs::create_directories(dir2);
+        TempDirGuard cleanup1{dir1};
+        TempDirGuard cleanup2{dir2};
+
+        const int r1 = 4;
+        const float alpha1 = 8.0f;
+        const float user_s1 = 1.1f;
+        const bool rslora1 = true;
+        const double eff_s1 = (static_cast<double>(alpha1) / std::sqrt(static_cast<double>(r1))) *
+                              static_cast<double>(user_s1);
+
+        const int r2 = 6;
+        const float alpha2 = 9.0f;
+        const float user_s2 = 0.8f;
+        const bool rslora2 = false;
+        const double eff_s2 = (static_cast<double>(alpha2) / static_cast<double>(r2)) *
+                              static_cast<double>(user_s2);
+
+        {
+            nlohmann::json j1 = {{"r", r1}, {"alpha", alpha1}, {"use_rslora", rslora1}};
+            std::ofstream o1(dir1 / "swift_lora_config.json");
+            o1 << j1.dump(2);
+            nlohmann::json j2 = {{"r", r2}, {"alpha", alpha2}, {"use_rslora", rslora2}};
+            std::ofstream o2(dir2 / "swift_lora_config.json");
+            o2 << j2.dump(2);
+        }
+
+        // Overlapping target: layers.5.attention.wq.weight [24, 32]
+        // Adapter1-only target: layers.5.shared_experts.w1.weight [16, 32]
+        // Adapter2-only target: layers.1.ffn.ffn.w1.weight [20, 32]
+        const int wq_out = 24, wq_in = 32;
+        const int sh_out = 16, sh_in = 32;
+        const int fn_out = 20, fn_in = 32;
+
+        std::vector<double> a1_wq(r1 * wq_in), b1_wq(wq_out * r1);
+        std::vector<double> a2_wq(r2 * wq_in), b2_wq(wq_out * r2);
+        std::vector<double> a1_sh(r1 * sh_in), b1_sh(sh_out * r1);
+        std::vector<double> a2_fn(r2 * fn_in), b2_fn(fn_out * r2);
+
+        auto fill_bf16_pair = [&](int rank, int out_d, int in_d, int seed,
+                                  std::vector<double>& a64, std::vector<double>& b64,
+                                  std::vector<uint16_t>& a16, std::vector<uint16_t>& b16) {
+            a16.resize(static_cast<size_t>(rank) * static_cast<size_t>(in_d));
+            b16.resize(static_cast<size_t>(out_d) * static_cast<size_t>(rank));
+            for (size_t i = 0; i < a16.size(); ++i) {
+                const float v = 0.25f * std::sin(0.13f * static_cast<float>(i + seed * 17));
+                a16[i] = nemochonk_f32_to_bf16_bits(v);
+                a64[i] = static_cast<double>(nemochonk_bf16_bits_to_f32(a16[i]));
+            }
+            for (size_t i = 0; i < b16.size(); ++i) {
+                const float v = 0.30f * std::cos(0.21f * static_cast<float>(i + seed * 11));
+                b16[i] = nemochonk_f32_to_bf16_bits(v);
+                b64[i] = static_cast<double>(nemochonk_bf16_bits_to_f32(b16[i]));
+            }
+        };
+
+        auto fill_f32_pair = [&](int rank, int out_d, int in_d, int seed,
+                                 std::vector<double>& a64, std::vector<double>& b64,
+                                 std::vector<float>& a32, std::vector<float>& b32) {
+            a32.resize(static_cast<size_t>(rank) * static_cast<size_t>(in_d));
+            b32.resize(static_cast<size_t>(out_d) * static_cast<size_t>(rank));
+            for (size_t i = 0; i < a32.size(); ++i) {
+                a32[i] = 0.22f * std::cos(0.15f * static_cast<float>(i + seed * 19));
+                a64[i] = static_cast<double>(a32[i]);
+            }
+            for (size_t i = 0; i < b32.size(); ++i) {
+                b32[i] = 0.33f * std::sin(0.18f * static_cast<float>(i + seed * 23));
+                b64[i] = static_cast<double>(b32[i]);
+            }
+        };
+
+        std::vector<uint16_t> a1_wq_bf, b1_wq_bf, a1_sh_bf, b1_sh_bf;
+        std::vector<float> a2_wq_f32, b2_wq_f32, a2_fn_f32, b2_fn_f32;
+        fill_bf16_pair(r1, wq_out, wq_in, 1, a1_wq, b1_wq, a1_wq_bf, b1_wq_bf);
+        fill_bf16_pair(r1, sh_out, sh_in, 2, a1_sh, b1_sh, a1_sh_bf, b1_sh_bf);
+        fill_f32_pair(r2, wq_out, wq_in, 3, a2_wq, b2_wq, a2_wq_f32, b2_wq_f32);
+        fill_f32_pair(r2, fn_out, fn_in, 4, a2_fn, b2_fn, a2_fn_f32, b2_fn_f32);
+
+        write_synthetic_safetensors(
+            dir1 / "adapter_model.safetensors",
+            {
+                make_bf16_tensor("layers.5.attention.wq.weight.lora_A", r1, wq_in, a1_wq_bf),
+                make_bf16_tensor("layers.5.attention.wq.weight.lora_B", wq_out, r1, b1_wq_bf),
+                make_bf16_tensor("model.layers.3.mlp.shared_experts.w1.lora_A", r1, sh_in, a1_sh_bf),
+                make_bf16_tensor("model.layers.3.mlp.shared_experts.w1.lora_B", sh_out, r1, b1_sh_bf),
+            });
+        write_synthetic_safetensors(
+            dir2 / "adapter_model.safetensors",
+            {
+                make_f32_tensor("model.layers.3.mixer.wq.lora_A", r2, wq_in, a2_wq_f32),
+                make_f32_tensor("model.layers.3.mixer.wq.lora_B", wq_out, r2, b2_wq_f32),
+                make_f32_tensor("model.layers.0.mlp.w1.lora_A", r2, fn_in, a2_fn_f32),
+                make_f32_tensor("model.layers.0.mlp.w1.lora_B", fn_out, r2, b2_fn_f32),
+            });
+
+        const std::vector<SwiftLoRASpec> specs = parse_lora_specs(
+            dir1.string() + ":" + std::to_string(user_s1) + "," +
+            dir2.string() + ":" + std::to_string(user_s2),
+            1.0f);
+        SwiftLoRAStack stack;
+        std::string err;
+        const bool loaded = stack.load_all(specs, cfg, &err);
+        check(loaded && stack.size() == 2 && stack.num_targets() == 4 && err.empty(),
+              "SwiftLoRAStack::load_all loads 2 adapters (rslora=true + rslora=false, 4 total targets)");
+
+        check(stack.has_target("layers.5.attention.wq.weight") &&
+                  stack.has_target("layers.5.shared_experts.w1.weight") &&
+                  stack.has_target("layers.1.ffn.ffn.w1.weight") &&
+                  !stack.has_target("layers.5.attention.wk.weight"),
+              "SwiftLoRAStack::has_target matches overlapping and non-overlapping targets accurately");
+
+        auto make_base_bf16 = [](int out_d, int in_d, int seed,
+                                 std::vector<uint16_t>& w16, std::vector<double>& w64) {
+            const size_t ne = static_cast<size_t>(out_d) * static_cast<size_t>(in_d);
+            w16.resize(ne);
+            w64.resize(ne);
+            for (size_t idx = 0; idx < ne; ++idx) {
+                const float v = 0.7f * std::sin(0.09f * static_cast<float>(idx + seed * 41)) -
+                                0.15f * static_cast<float>(idx % 5);
+                w16[idx] = nemochonk_f32_to_bf16_bits(v);
+                w64[idx] = static_cast<double>(nemochonk_bf16_bits_to_f32(w16[idx]));
+            }
+        };
+
+        auto check_bf16_1ulp = [](const std::vector<uint16_t>& got,
+                                  const std::vector<double>& ref_f64) -> bool {
+            auto to_ordered = [](uint16_t b) -> int32_t {
+                return (b & 0x8000u) ? (0x8000 - static_cast<int32_t>(b)) : static_cast<int32_t>(b);
+            };
+            for (size_t idx = 0; idx < got.size(); ++idx) {
+                const uint16_t ref_bf16 = nemochonk_f32_to_bf16_bits(static_cast<float>(ref_f64[idx]));
+                if (std::abs(to_ordered(got[idx]) - to_ordered(ref_bf16)) > 1) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Fold overlapping target W_wq = W_0 + s1*(B1@A1) + s2*(B2@A2) in a single FP32 pass
+        std::vector<uint16_t> w_wq_bf16;
+        std::vector<double> w_wq_base64;
+        make_base_bf16(wq_out, wq_in, 7, w_wq_bf16, w_wq_base64);
+        const bool folded_wq = stack.fold_into_bf16("layers.5.attention.wq.weight", w_wq_bf16.data(), wq_out, wq_in);
+        std::vector<double> w_wq_ref64(w_wq_base64.size());
+        for (int o = 0; o < wq_out; ++o) {
+            for (int i = 0; i < wq_in; ++i) {
+                double d1 = 0.0;
+                for (int k = 0; k < r1; ++k) {
+                    d1 += b1_wq[static_cast<size_t>(o) * r1 + k] * a1_wq[static_cast<size_t>(k) * wq_in + i];
+                }
+                double d2 = 0.0;
+                for (int k = 0; k < r2; ++k) {
+                    d2 += b2_wq[static_cast<size_t>(o) * r2 + k] * a2_wq[static_cast<size_t>(k) * wq_in + i];
+                }
+                w_wq_ref64[static_cast<size_t>(o) * wq_in + i] =
+                    w_wq_base64[static_cast<size_t>(o) * wq_in + i] + eff_s1 * d1 + eff_s2 * d2;
+            }
+        }
+        check(folded_wq && check_bf16_1ulp(w_wq_bf16, w_wq_ref64),
+              "SwiftLoRAStack single-pass FP32 fold of 2 overlapping LoRAs matches FP64 W + s1*B1@A1 + s2*B2@A2 (<= 1 BF16 ULP)");
+
+        // Fold adapter1-only target -> adapter1 is 100% applied, adapter2 still has 1 unconsumed target!
+        std::vector<uint16_t> w_sh_bf16;
+        std::vector<double> w_sh_base64;
+        make_base_bf16(sh_out, sh_in, 8, w_sh_bf16, w_sh_base64);
+        const bool folded_sh = stack.fold_into_bf16("layers.5.shared_experts.w1.weight", w_sh_bf16.data(), sh_out, sh_in);
+        std::vector<double> w_sh_ref64(w_sh_base64.size());
+        for (int o = 0; o < sh_out; ++o) {
+            for (int i = 0; i < sh_in; ++i) {
+                double d1 = 0.0;
+                for (int k = 0; k < r1; ++k) {
+                    d1 += b1_sh[static_cast<size_t>(o) * r1 + k] * a1_sh[static_cast<size_t>(k) * sh_in + i];
+                }
+                w_sh_ref64[static_cast<size_t>(o) * sh_in + i] =
+                    w_sh_base64[static_cast<size_t>(o) * sh_in + i] + eff_s1 * d1;
+            }
+        }
+        check(folded_sh && check_bf16_1ulp(w_sh_bf16, w_sh_ref64),
+              "SwiftLoRAStack folds adapter1-only target accurately (<= 1 BF16 ULP)");
+
+        std::string partial_err;
+        const bool partial_ok = stack.verify_all_applied(&partial_err);
+        check(!partial_ok && partial_err.find("adapter[1]") != std::string::npos &&
+                  stack.applied_count() == 3,
+              "SwiftLoRAStack::verify_all_applied fails while adapter[1] still has unconsumed targets");
+
+        // Fold adapter2-only target -> all 4 targets across both adapters are now applied!
+        std::vector<uint16_t> w_fn_bf16;
+        std::vector<double> w_fn_base64;
+        make_base_bf16(fn_out, fn_in, 9, w_fn_bf16, w_fn_base64);
+        const bool folded_fn = stack.fold_into_bf16("layers.1.ffn.ffn.w1.weight", w_fn_bf16.data(), fn_out, fn_in);
+        std::vector<double> w_fn_ref64(w_fn_base64.size());
+        for (int o = 0; o < fn_out; ++o) {
+            for (int i = 0; i < fn_in; ++i) {
+                double d2 = 0.0;
+                for (int k = 0; k < r2; ++k) {
+                    d2 += b2_fn[static_cast<size_t>(o) * r2 + k] * a2_fn[static_cast<size_t>(k) * fn_in + i];
+                }
+                w_fn_ref64[static_cast<size_t>(o) * fn_in + i] =
+                    w_fn_base64[static_cast<size_t>(o) * fn_in + i] + eff_s2 * d2;
+            }
+        }
+        check(folded_fn && check_bf16_1ulp(w_fn_bf16, w_fn_ref64),
+              "SwiftLoRAStack folds adapter2-only target accurately (<= 1 BF16 ULP)");
+
+        std::string full_err;
+        const bool full_ok = stack.verify_all_applied(&full_err);
+        check(full_ok && full_err.empty() && stack.applied_count() == 4,
+              "SwiftLoRAStack::verify_all_applied passes once 100% of targets across all adapters are folded");
+    }
 }
 
 } // namespace

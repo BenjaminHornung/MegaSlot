@@ -317,7 +317,7 @@ void NemoChonkEngine::release() {
 
     arena_.release();
     st_.close();
-    active_lora_.reset();
+    active_lora_stack_.reset();
     has_lora_ = false;
 
     blocks_.clear();
@@ -355,7 +355,7 @@ MatrixWeight NemoChonkEngine::upload_matrix(
     const size_t ne = size_t(rows) * size_t(cols);
     const std::string qname = derive_qscale_name(name);
     const bool has_qscale = st_.has_tensor(qname);
-    const bool has_lora_target = (active_lora_ && active_lora_->has_target(name));
+    const bool has_lora_target = (active_lora_stack_ && active_lora_stack_->has_target(name));
 
     // Pre-quantized FP8 tensor in checkpoint
     if (ti.dtype == "F8_E4M3" || ti.dtype == "U8") {
@@ -407,7 +407,7 @@ MatrixWeight NemoChonkEngine::upload_matrix(
         if (has_lora_target) {
             converted_bf16.resize(ne);
             std::memcpy(converted_bf16.data(), raw, ne * sizeof(uint16_t));
-            active_lora_->fold_into_bf16(name, converted_bf16.data(), rows, cols, opt_.cpu_threads);
+            active_lora_stack_->fold_into_bf16(name, converted_bf16.data(), rows, cols, opt_.cpu_threads);
             w_bf16 = converted_bf16.data();
         } else {
             w_bf16 = static_cast<const uint16_t*>(raw);
@@ -420,7 +420,7 @@ MatrixWeight NemoChonkEngine::upload_matrix(
         if (has_lora_target) {
             std::vector<float> tmp_f32(ne);
             std::memcpy(tmp_f32.data(), raw, ne * sizeof(float));
-            active_lora_->fold_into_f32(name, tmp_f32.data(), rows, cols, opt_.cpu_threads);
+            active_lora_stack_->fold_into_f32(name, tmp_f32.data(), rows, cols, opt_.cpu_threads);
             for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(tmp_f32[i]);
         } else {
             const auto* src = static_cast<const float*>(raw);
@@ -435,7 +435,7 @@ MatrixWeight NemoChonkEngine::upload_matrix(
         if (has_lora_target) {
             std::vector<uint16_t> tmp_f16(ne);
             std::memcpy(tmp_f16.data(), raw, ne * sizeof(uint16_t));
-            active_lora_->fold_into_f16(name, tmp_f16.data(), rows, cols, opt_.cpu_threads);
+            active_lora_stack_->fold_into_f16(name, tmp_f16.data(), rows, cols, opt_.cpu_threads);
             for (size_t i = 0; i < ne; ++i) converted_bf16[i] = nemochonk_f32_to_bf16_bits(fp16_bits_to_f32(tmp_f16[i]));
         } else {
             const auto* src = static_cast<const uint16_t*>(raw);
@@ -720,8 +720,15 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     std::chrono::steady_clock::time_point lora_t0{};
     if (!opt.lora_dir.empty()) {
         lora_t0 = std::chrono::steady_clock::now();
-        active_lora_ = std::make_unique<SwiftLoRAAdapter>();
-        active_lora_->load(opt.lora_dir, cfg_, opt.lora_scale);
+        const std::vector<SwiftLoRASpec> specs = parse_lora_specs(opt.lora_dir, opt.lora_scale);
+        if (!specs.empty()) {
+            active_lora_stack_ = std::make_unique<SwiftLoRAStack>();
+            std::string lora_err;
+            if (!active_lora_stack_->load_all(specs, cfg_, &lora_err)) {
+                throw std::runtime_error(
+                    lora_err.empty() ? "SwiftLoRA: failed to load adapter stack" : lora_err);
+            }
+        }
     }
 
     // Optional LM-Head Screen & MTP NanoSpec (built before cudaMemGetInfo so arena sizing accounts for them)
@@ -937,21 +944,34 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         }
     }
 
-    if (active_lora_) {
-        active_lora_->verify_all_applied();
+    if (active_lora_stack_) {
+        std::string lora_err;
+        if (!active_lora_stack_->verify_all_applied(&lora_err)) {
+            throw std::runtime_error(lora_err);
+        }
         const double lora_sec = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - lora_t0).count();
         std::fprintf(stderr,
-            "[nemochonk] Swift-LoRA folded: %zu/%zu targets (r=%d, alpha=%.4g, rslora=%s, scale=%.4g) in %.2f s\n",
-            active_lora_->applied_count(),
-            active_lora_->num_targets(),
-            active_lora_->r,
-            static_cast<double>(active_lora_->alpha),
-            active_lora_->use_rslora ? "true" : "false",
-            static_cast<double>(active_lora_->effective_scale),
+            "[nemochonk] Swift-LoRA stack folded: %zu adapter(s), %zu/%zu targets in %.2f s\n",
+            active_lora_stack_->size(),
+            active_lora_stack_->applied_count(),
+            active_lora_stack_->num_targets(),
             lora_sec);
-        has_lora_ = (active_lora_->applied_count() > 0);
-        active_lora_.reset();
+        for (size_t ai = 0; ai < active_lora_stack_->adapters.size(); ++ai) {
+            const auto& ad = active_lora_stack_->adapters[ai];
+            std::fprintf(stderr,
+                "  adapter[%zu]: %zu/%zu targets (r=%d, alpha=%.4g, rslora=%s, user_scale=%.4g, eff_scale=%.4g)\n",
+                ai,
+                ad.applied_count(),
+                ad.num_targets(),
+                ad.r,
+                static_cast<double>(ad.alpha),
+                ad.use_rslora ? "true" : "false",
+                static_cast<double>(ad.user_scale),
+                static_cast<double>(ad.effective_scale));
+        }
+        has_lora_ = (active_lora_stack_->applied_count() > 0);
+        active_lora_stack_.reset();
     }
 
     // 3. Load optional MTP-3 weights
@@ -1166,6 +1186,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
     // 7. Setup M=1 HIP/CUDA Graphs & Host Buffers
     use_m1_graphs_ = (std::getenv("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
+    fuse_graph_ac_ = resolve_bool_env("NEFON_NEMOCHONK_FUSE_GRAPH_AC", true);
     m1_graph_a_.assign(size_t(cfg_.num_blocks), nullptr);
     m1_graph_b_.assign(size_t(cfg_.num_blocks), nullptr);
     m1_graph_c_.assign(size_t(cfg_.num_blocks), nullptr);
@@ -1649,6 +1670,16 @@ void NemoChonkEngine::forward_chunk(
     const int sh_ff = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
     const int n_blocks = cfg_.num_blocks;
     const bool use_graphs = (M == 1) && use_m1_graphs_;
+    const bool fuse_graph_ac = use_graphs && fuse_graph_ac_;
+    auto emit_m1_moe_pre_dispatch = [&](int target_b) {
+        const auto& tbw = blocks_[target_b];
+        launch_linear(tbw.routed_down, d_sc_in_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        launch_linear(tbw.gate, d_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        launch_nemochonk_router_topk(
+            d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
+            d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
+        moe_pool_.resolve_m1_slots_gpu(tbw.spec.moe_ordinal, d_topk_ids_, d_topk_weights_, stream_);
+    };
 
     // Block 0 initial wide residual read(s)
     if (n_blocks > 0) {
@@ -1663,6 +1694,7 @@ void NemoChonkEngine::forward_chunk(
         }
     }
 
+    bool moe_pre_dispatched = false;
     for (int b = 0; b < n_blocks; ++b) {
         if (M > 1 && (b & 3) == 0) check_cancelled(cancel_check);
 
@@ -1686,6 +1718,8 @@ void NemoChonkEngine::forward_chunk(
 
         const auto& bw = blocks_[b];
         const auto& spec = bw.spec;
+        const bool fuse_next_moe =
+            fuse_graph_ac && (b + 1 < n_blocks) && (blocks_[b + 1].spec.ffn_type == FfnType::Moe);
         const bool decensor_hot = has_decensor() && decensor_gpu_.is_hotspot(b);
         const float* wr_r1 = decensor_hot ? nullptr : next_r1;
         const float* wr_nw1 = decensor_hot ? nullptr : next_nw1;
@@ -1710,22 +1744,22 @@ void NemoChonkEngine::forward_chunk(
 
         if (M == 1 && use_graphs) {
             if (spec.ffn_type == FfnType::Moe) {
-                // Graph A: Shortcut-MoE pre-dispatch (down_proj -> gate -> router_topk -> resolve_m1_slots_gpu)
-                if (!m1_graph_a_[b]) {
-                    cudaGraph_t g = nullptr;
-                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
-                    launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                    launch_linear(bw.gate, d_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                    launch_nemochonk_router_topk(
-                        d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
-                        d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
-                    moe_pool_.resolve_m1_slots_gpu(spec.moe_ordinal, d_topk_ids_, d_topk_weights_, stream_);
-                    HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
-                    HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_a_[b], g, nullptr, nullptr, 0));
-                    HF_CUDA_CHECK(cudaGraphDestroy(g));
+                if (!moe_pre_dispatched) {
+                    // Graph A: Shortcut-MoE pre-dispatch (down_proj -> gate -> router_topk -> resolve_m1_slots_gpu)
+                    if (!m1_graph_a_[b]) {
+                        cudaGraph_t g = nullptr;
+                        HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                        emit_m1_moe_pre_dispatch(b);
+                        HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                        HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_a_[b], g, nullptr, nullptr, 0));
+                        HF_CUDA_CHECK(cudaGraphDestroy(g));
+                    }
+                    HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[b], stream_));
+                    ++m1_graph_launches_;
+                } else {
+                    // Already pre-dispatched inside the previous block's Graph C/B tail.
+                    moe_pre_dispatched = false;
                 }
-                HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[b], stream_));
-                ++m1_graph_launches_;
 
                 moe_pool_.begin_route_m1_async(spec.moe_ordinal, d_moe_in_, stream_);
                 ++shortcut_overlaps_;
@@ -1782,6 +1816,7 @@ void NemoChonkEngine::forward_chunk(
                 moe_pool_.finish_m1_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
 
                 // Graph C: routed_expert_norm + routed_expert_up_proj + fused wide_res_write_and_dual_read
+                //          (+ optional next-block Graph A pre-dispatch tail)
                 if (!m1_graph_c_[b]) {
                     cudaGraph_t g = nullptr;
                     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
@@ -1796,17 +1831,23 @@ void NemoChonkEngine::forward_chunk(
                     if (decensor_hot) {
                         emit_post_block_decensor_and_next_reads(1);
                     }
+                    if (fuse_next_moe) {
+                        emit_m1_moe_pre_dispatch(b + 1);
+                    }
                     HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                     HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_c_[b], g, nullptr, nullptr, 0));
                     HF_CUDA_CHECK(cudaGraphDestroy(g));
                 }
                 HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_c_[b], stream_));
                 ++m1_graph_launches_;
+                if (fuse_next_moe) {
+                    moe_pre_dispatched = true;
+                }
                 continue;
             }
 
             if (spec.is_gdp) {
-                // Graph B for GDP + Dense or GDP + None
+                // Graph B for GDP + Dense or GDP + None (+ optional next-block Graph A pre-dispatch tail)
                 if (!m1_graph_b_[b]) {
                     cudaGraph_t g = nullptr;
                     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
@@ -1816,12 +1857,18 @@ void NemoChonkEngine::forward_chunk(
                     if (decensor_hot) {
                         emit_post_block_decensor_and_next_reads(1);
                     }
+                    if (fuse_next_moe) {
+                        emit_m1_moe_pre_dispatch(b + 1);
+                    }
                     HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                     HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[b], g, nullptr, nullptr, 0));
                     HF_CUDA_CHECK(cudaGraphDestroy(g));
                 }
                 HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_b_[b], stream_));
                 ++m1_graph_launches_;
+                if (fuse_next_moe) {
+                    moe_pre_dispatched = true;
+                }
                 continue;
             }
         }
