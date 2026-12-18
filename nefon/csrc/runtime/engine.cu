@@ -1239,7 +1239,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
     weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_);
 
-    // 3a. Optional PEFT QSA LoRA adapter (~14 MiB FP16, fused QKV + pre-rotated o_proj)
+    // 3a. Optional PEFT LoRA adapter (QSA + Shared-Expert FP16)
     if (!cfg_.lora_dir.empty()) {
         weights_.load_peft_lora(cfg_.lora_dir, cfg_.lora_scale, arena_, stream_compute_);
     }
@@ -1701,8 +1701,14 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse, bool 
     }
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
-    HF_CUDA_CHECK(cudaGraphInstantiate(&target, graph, nullptr, nullptr, 0));
+    cudaError_t irc = cudaGraphInstantiate(&target, graph, nullptr, nullptr, 0);
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
+    if (irc == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        target = nullptr;
+    } else {
+        HF_CUDA_CHECK(irc);
+    }
 
     state_.committed = saved_committed;
     state_.working   = saved_working;
@@ -1819,6 +1825,7 @@ void HyperFoldEngine::release() {
     if (ev_ple_done_) { cudaEventDestroy(ev_ple_done_); ev_ple_done_ = nullptr; }
     ple_dma_in_flight_ = false;
     if (stream_aux_) { cudaStreamDestroy(stream_aux_); stream_aux_ = nullptr; }
+    weights_.mtp_nanospec.destroy();
     if (stream_compute_) { cudaStreamDestroy(stream_compute_); stream_compute_ = nullptr; }
     tier2_kv_.destroy();
     prefix_ring_.spill_all_live_to_disk();
@@ -2290,6 +2297,9 @@ const float* HyperFoldEngine::forward_tokens(
     bool greedy_lm_head
 ) {
     if (!initialized_ || M <= 0) return nullptr;
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(tokens, M, stream_compute_);
+    }
     prefix_ring_.invalidate_vram_tracking((kv_.seq_len / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS);
     if (kv_.seq_len + M > total_context_capacity()) {
         throw std::runtime_error("QSA KV cache capacity exceeded (" +
@@ -2505,7 +2515,8 @@ const float* HyperFoldEngine::forward_tokens(
             prof_end(t_hc_ms);
 
             prof_begin();
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_);
+            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
+                               nullptr, nullptr, nullptr, -1, cublas_);
             prof_end(t_moe_ms);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
@@ -2748,7 +2759,8 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
             launch_gated_residual_mix(
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_);
+            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
+                               nullptr, nullptr, nullptr, -1, cublas_);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
@@ -2926,7 +2938,8 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
         launch_gated_residual_mix(
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_);
+        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
+                           nullptr, nullptr, nullptr, -1, cublas_);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -3302,6 +3315,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     Hash128 tenant_salt
 ) {
     if (!initialized_ || M <= 0) return 0;
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(tokens, M, stream_compute_);
+    }
     const bool has_visuals = host_dma_.has_visual_embedding_override();
 
     // Mode B compaction breaks the token<->KV position mapping, so nothing is resumable there.
@@ -3843,7 +3859,8 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
                 launch_gated_residual_mix(
                     d_streams_, lw.mlp_hc, pend_y, pend_post,
                     d_mixed_, cur_post, d_work_scratch_, cublas_, M_batch, stream_compute_);
-                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_batch, stream_compute_);
+                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_batch, stream_compute_,
+                                   nullptr, nullptr, nullptr, -1, cublas_);
                 pend_y = d_sublayer_y_;
                 pend_post = cur_post;
                 std::swap(cur_post, alt_post);
@@ -4339,7 +4356,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 launch_gated_residual_mix(
                     d_streams_, lw.mlp_hc, pend_y, pend_post,
                     d_mixed_, cur_post, scratch_l02, cublas_, sub, stream_compute_);
-                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l02, sub, stream_compute_);
+                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l02, sub, stream_compute_,
+                                   nullptr, nullptr, nullptr, -1, cublas_);
                 pend_y = d_sublayer_y_;
                 pend_post = cur_post;
                 std::swap(cur_post, alt_post);
@@ -4478,7 +4496,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             launch_gated_residual_mix(
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, scratch_l339, cublas_, M_c2, stream_compute_);
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l339, M_c2, stream_compute_);
+            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l339, M_c2, stream_compute_,
+                               nullptr, nullptr, nullptr, -1, cublas_);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
@@ -5326,7 +5345,8 @@ void HyperFoldEngine::run_photon_trace_pair(
             launch_gated_residual_mix(
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_);
+            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_,
+                               nullptr, nullptr, nullptr, -1, cublas_);
             pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
 
             if (l == 2) {
@@ -5403,7 +5423,8 @@ void HyperFoldEngine::run_photon_trace_pair(
         launch_gated_residual_mix(
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M_c, stream_compute_);
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_c, stream_compute_);
+        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_c, stream_compute_,
+                           nullptr, nullptr, nullptr, -1, cublas_);
         pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
     }
     if (h_out_coarse_gdn_s_f16) {
@@ -5455,7 +5476,12 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (ld <= fork_d) return tokens[ld];
         return tokens[branch_b + (ld - fork_d - 1)];
     };
-    if (!do_prof_ver && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads() &&
+    // Keep persistent CUDA/HIP verify graphs for M <= 6 (hot DFlash2/MTP steady-state) and
+    // tree verify (branch_b > 0). Occasional long GaaD-lite linear drafts (M = 7..16) run
+    // via the eager path below so we never lazily instantiate up to 40 extra 40-layer graphs
+    // (~1.5+ GiB driver VRAM) and trigger OOM on 24 GiB GPUs.
+    const bool allow_ver_graph = (M <= 6 || branch_b > 0);
+    if (!do_prof_ver && use_m1_cuda_graph_ && allow_ver_graph && host_dma_.has_disjoint_heads() &&
         kv_.seq_len + M <= ver_graph_limit) {
         for (int i = 0; i < M; ++i) {
             if (branch_b > 0 && i >= branch_b) {
@@ -5479,14 +5505,31 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         const int is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
         cudaGraphExec_t* ver_graph = want_lm_screen ? &graph_ver_screen_exec_[slot][M][is_sparse]
                                                     : &graph_ver_exec_[slot][M][is_sparse];
+        bool graph_ok = true;
         if (*ver_graph == nullptr) {
-            if (want_lm_screen) last_step_had_overhead_ = true;
-            capture_verify_graph(slot, M, is_sparse, want_lm_screen);
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (128ULL << 20)) {
+                graph_ok = false;
+            } else {
+                if (want_lm_screen) last_step_had_overhead_ = true;
+                capture_verify_graph(slot, M, is_sparse, want_lm_screen);
+            }
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
-        HF_CUDA_CHECK(cudaGraphLaunch(*ver_graph, stream_compute_));
-        return d_logits_;
+        if (graph_ok && *ver_graph != nullptr) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
+            cudaError_t lrc = cudaGraphLaunch(*ver_graph, stream_compute_);
+            if (lrc == cudaSuccess) {
+                return d_logits_;
+            }
+            if (lrc == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                cudaGraphExecDestroy(*ver_graph);
+                *ver_graph = nullptr;
+            } else {
+                HF_CUDA_CHECK(lrc);
+            }
+        }
     }
 
     if (ple_dma_in_flight_) {
@@ -5571,7 +5614,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
         pb();
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_);
+                           stream_aux_, ev_fork_, ev_join_, -1, cublas_);
         pe(t_moe);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
@@ -5694,6 +5737,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
 
+    const bool use_nanospec = weights_.mtp_nanospec.valid();
+    if (use_nanospec) {
+        weights_.mtp_nanospec.ingest_tokens(&pending_token, 1, stream_compute_);
+    }
+
     // Snapshot the 4-slot indexer raw tail so rejected draft steps cannot corrupt
     // still-needed accepted block-start raw keys on rollback (replayed after verify).
     const bool mtp_snapshot_tail = mtp_kv_.ring_enabled() && (draft_k > 1);
@@ -5702,15 +5750,28 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
                                       4 * 128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
     }
     for (int k = 0; k < draft_k; ++k) {
-        launch_mtp_single_step(
-            cur_streams, cur_tok, mtp_base_pos + k,
-            weights_, host_dma_, mtp_kv_,
-            next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
-        launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
-                                  d_work_scratch_, d_argmax_out_, stream_compute_);
         int64_t d_tok = 0;
-        HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        if (use_nanospec) {
+            auto* d_tok_i32 = reinterpret_cast<int32_t*>(d_argmax_out_);
+            launch_mtp_single_step(
+                cur_streams, cur_tok, mtp_base_pos + k,
+                weights_, host_dma_, mtp_kv_,
+                next_streams, /*d_out_logits=*/nullptr, d_work_scratch_, cublas_, stream_compute_,
+                d_tok_i32);
+            int32_t tok32 = 0;
+            HF_CUDA_CHECK(cudaMemcpyAsync(&tok32, d_tok_i32, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+            d_tok = static_cast<int64_t>(tok32);
+        } else {
+            launch_mtp_single_step(
+                cur_streams, cur_tok, mtp_base_pos + k,
+                weights_, host_dma_, mtp_kv_,
+                next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
+            launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
+                                      d_work_scratch_, d_argmax_out_, stream_compute_);
+            HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        }
         verify_tokens[k + 1] = d_tok;
         cur_tok = d_tok;
         cur_streams = next_streams;
@@ -5743,6 +5804,9 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
+    if (use_nanospec) {
+        weights_.mtp_nanospec.ingest_tokens(res.emitted_tokens, res.num_emitted, stream_compute_);
+    }
     // Restore pre-draft raw-tail entries for the unfinished block's leading slots when the
     // accepted prefix stays in the same 4-token block (rejected drafts may have cycled over them).
     const int new_mtp_len = mtp_base_pos + res.num_emitted;
@@ -6213,6 +6277,9 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
 
     gaad_lite_truncate_emitted(res, stop_token);
     commit_speculative(verify_tokens, res.num_emitted, M);
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(res.emitted_tokens, res.num_emitted, stream_compute_);
+    }
 
     if (lazy_active_) {
         maybe_lazy_refresh_decode();
@@ -6290,6 +6357,9 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
 
     gaad_lite_truncate_emitted(res, stop_token);
     commit_speculative(verify_tokens, res.num_emitted, M);
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(res.emitted_tokens, res.num_emitted, stream_compute_);
+    }
 
     if (weights_.mtp.loaded && res.num_emitted >= 2 && (mtp_ring || mtp_base_pos + 1 < mtp_kv_.max_tokens)) {
         const int refresh_n = mtp_ring ? (res.num_emitted - 1)

@@ -4438,6 +4438,541 @@ static inline bool hip_fuse_epilogue_enabled(int fuse_override = -1) {
 #endif
 }
 
+// ============================================================================
+// 4. PEFT Shared-Expert LoRA Kernels (CUDA + HIP Wave32 clean, <= 8 KiB Smem)
+//    - Portable GPU kernels for decode/verify/captured graphs (M <= MAX_VERIFY_TOK)
+//      and whenever cublas == nullptr; optional cublasGemmEx for large prefill.
+// ============================================================================
+static inline void check_shared_lora_cublas(cublasStatus_t st, const char* where) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string(where) + " failed (status=" +
+                                 std::to_string(static_cast<int>(st)) + ")");
+    }
+}
+
+__global__ __launch_bounds__(256)
+void shared_lora_a_small_kernel(
+    const half* __restrict__ x,      // [M, K] (K divisible by 2)
+    const half* __restrict__ A,      // [R_total, K]
+    half* __restrict__ h_out,        // [M, R_total]
+    int M, int K, int R_total
+) {
+    const int r = blockIdx.x;
+    const int m = blockIdx.y;
+    if (r >= R_total || m >= M) return;
+    const int tid = threadIdx.x;
+    const half2* x2 = reinterpret_cast<const half2*>(x + static_cast<size_t>(m) * K);
+    const half2* a2 = reinterpret_cast<const half2*>(A + static_cast<size_t>(r) * K);
+    const int K2 = K >> 1;
+    float acc = 0.0f;
+    for (int i = tid; i < K2; i += 256) {
+        const float2 xf = __half22float2(x2[i]);
+        const float2 af = __half22float2(a2[i]);
+        acc += xf.x * af.x + xf.y * af.y;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    __shared__ float s_w[8];
+    if ((tid & 31) == 0) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[w];
+        h_out[static_cast<size_t>(m) * R_total + r] = __float2half(tot);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void shared_lora_a_batch_kernel(
+    const half* __restrict__ x,      // [M, K] (K divisible by 2, M <= 8)
+    const half* __restrict__ A,      // [R_total, K]
+    half* __restrict__ h_out,        // [M, R_total]
+    int M, int K, int R_total
+) {
+    const int r = blockIdx.x;
+    if (r >= R_total) return;
+    const int tid = threadIdx.x;
+    const int M_eff = (M < 8) ? M : 8;
+    const half2* a2 = reinterpret_cast<const half2*>(A + static_cast<size_t>(r) * K);
+    const int K2 = K >> 1;
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+    for (int i = tid; i < K2; i += 256) {
+        const float2 af = __half22float2(a2[i]);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M_eff) {
+                const float2 xf = __half22float2(
+                    reinterpret_cast<const half2*>(x + static_cast<size_t>(m) * K)[i]);
+                acc[m] += af.x * xf.x + af.y * xf.y;
+            }
+        }
+    }
+    __shared__ float s_w[8][8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < M_eff) {
+            float v = acc[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            }
+            if ((tid & 31) == 0) s_w[tid >> 5][m] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < M_eff) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[w][tid];
+        h_out[static_cast<size_t>(tid) * R_total + r] = __float2half(tot);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void shared_lora_gu_b_add_small_kernel(
+    const half* __restrict__ h_gu,   // [M, 2 * R]
+    const half* __restrict__ gate_B, // [512, R] (pre-scaled)
+    const half* __restrict__ up_B,   // [512, R] (pre-scaled)
+    float* __restrict__ gate_f32,    // [M, 512]
+    float* __restrict__ up_f32,      // [M, 512]
+    int M, int R
+) {
+    constexpr int I_DIM = ModelConfig::SHARED_INTERMEDIATE; // 512
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int g_idx = blockIdx.x * 256 + tid; // 0..1023 (0..511=gate, 512..1023=up)
+    const int R2 = 2 * R;
+
+    __shared__ float s_h[256]; // supports R <= 128 (2 * 128 = 256)
+    const half* hm = h_gu + static_cast<size_t>(m) * R2;
+    for (int i = tid; i < R2; i += 256) s_h[i] = __half2float(hm[i]);
+    __syncthreads();
+
+    if (g_idx < I_DIM) {
+        const half* row = gate_B + static_cast<size_t>(g_idx) * R;
+        float acc = 0.0f;
+        for (int r = 0; r < R; ++r) acc += s_h[r] * __half2float(row[r]);
+        gate_f32[static_cast<size_t>(m) * I_DIM + g_idx] += acc;
+    } else if (g_idx < 2 * I_DIM) {
+        const int col = g_idx - I_DIM;
+        const half* row = up_B + static_cast<size_t>(col) * R;
+        float acc = 0.0f;
+        for (int r = 0; r < R; ++r) acc += s_h[R + r] * __half2float(row[r]);
+        up_f32[static_cast<size_t>(m) * I_DIM + col] += acc;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void shared_lora_gu_b_add_batch_kernel(
+    const half* __restrict__ h_gu,   // [M, 2 * R] (M <= 8)
+    const half* __restrict__ gate_B, // [512, R] (pre-scaled)
+    const half* __restrict__ up_B,   // [512, R] (pre-scaled)
+    float* __restrict__ gate_f32,    // [M, 512]
+    float* __restrict__ up_f32,      // [M, 512]
+    int M, int R
+) {
+    constexpr int I_DIM = ModelConfig::SHARED_INTERMEDIATE; // 512
+    const int tid = threadIdx.x;
+    const int g_idx = blockIdx.x * 256 + tid; // 0..1023
+    const int R2 = 2 * R;
+    const int M_eff = (M < 8) ? M : 8;
+
+    __shared__ float s_h[8 * 256]; // 8 KiB, supports R <= 128
+    const int total_h = M_eff * R2;
+    for (int i = tid; i < total_h; i += 256) s_h[i] = __half2float(h_gu[i]);
+    __syncthreads();
+
+    if (g_idx >= 2 * I_DIM) return;
+    const bool is_gate = (g_idx < I_DIM);
+    const int col = is_gate ? g_idx : (g_idx - I_DIM);
+    const half* row = (is_gate ? gate_B : up_B) + static_cast<size_t>(col) * R;
+    const int h_off = is_gate ? 0 : R;
+
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+    const bool vec8 = ((R & 7) == 0) && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+    if (vec8) {
+        const int chunks = R >> 3;
+        const uint4* row4 = reinterpret_cast<const uint4*>(row);
+        for (int c = 0; c < chunks; ++c) {
+            const uint4 w = row4[c];
+            const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
+            const int r0 = c * 8;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M_eff) {
+                    const float* hm = &s_h[m * R2 + h_off + r0];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 wf = __half22float2(*reinterpret_cast<const half2*>(&ws[j]));
+                        acc[m] += hm[j * 2] * wf.x + hm[j * 2 + 1] * wf.y;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int r = 0; r < R; ++r) {
+            const float wv = __half2float(row[r]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M_eff) acc[m] += s_h[m * R2 + h_off + r] * wv;
+            }
+        }
+    }
+
+    float* dst_base = is_gate ? gate_f32 : up_f32;
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < M_eff) dst_base[static_cast<size_t>(m) * I_DIM + col] += acc[m];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void shared_lora_down_b_add_small_kernel(
+    const half* __restrict__ h_down, // [M, R]
+    const half* __restrict__ down_B, // [2048, R] (pre-scaled)
+    float* __restrict__ out_f32,     // [M, 2048]
+    int M, int R
+) {
+    constexpr int H_DIM = ModelConfig::HIDDEN_SIZE; // 2048
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int col = blockIdx.x * 256 + tid;
+    __shared__ float s_h[128]; // 512 B, supports R <= 128
+    const half* hm = h_down + static_cast<size_t>(m) * R;
+    if (tid < R) s_h[tid] = __half2float(hm[tid]);
+    __syncthreads();
+    if (col < H_DIM) {
+        const half* row = down_B + static_cast<size_t>(col) * R;
+        float acc = 0.0f;
+        for (int r = 0; r < R; ++r) acc += s_h[r] * __half2float(row[r]);
+        out_f32[static_cast<size_t>(m) * H_DIM + col] += acc;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void shared_lora_down_b_add_batch_kernel(
+    const half* __restrict__ h_down, // [M, R] (M <= 8)
+    const half* __restrict__ down_B, // [2048, R] (pre-scaled)
+    float* __restrict__ out_f32,     // [M, 2048]
+    int M, int R
+) {
+    constexpr int H_DIM = ModelConfig::HIDDEN_SIZE; // 2048
+    const int tid = threadIdx.x;
+    const int col = blockIdx.x * 256 + tid;
+    const int M_eff = (M < 8) ? M : 8;
+    __shared__ float s_h[8 * 128]; // 4 KiB, supports R <= 128
+    const int total_h = M_eff * R;
+    for (int i = tid; i < total_h; i += 256) s_h[i] = __half2float(h_down[i]);
+    __syncthreads();
+    if (col >= H_DIM) return;
+    const half* row = down_B + static_cast<size_t>(col) * R;
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+    const bool vec8 = ((R & 7) == 0) && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+    if (vec8) {
+        const int chunks = R >> 3;
+        const uint4* row4 = reinterpret_cast<const uint4*>(row);
+        for (int c = 0; c < chunks; ++c) {
+            const uint4 w = row4[c];
+            const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
+            const int r0 = c * 8;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M_eff) {
+                    const float* hm = &s_h[m * R + r0];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 wf = __half22float2(*reinterpret_cast<const half2*>(&ws[j]));
+                        acc[m] += hm[j * 2] * wf.x + hm[j * 2 + 1] * wf.y;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int r = 0; r < R; ++r) {
+            const float wv = __half2float(row[r]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M_eff) acc[m] += s_h[m * R + r] * wv;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < M_eff) out_f32[static_cast<size_t>(m) * H_DIM + col] += acc[m];
+    }
+}
+
+// Fused SwiGLU producing BOTH raw h_act (FP16 for down_proj LoRA-A) AND WHT-128 rotated
+// (h_act * shared_down.suh) (FP16 for EXL3 shared_down). Grid: dim3(4, M), Block: 32.
+__global__ __launch_bounds__(32)
+void moe_shared_swiglu_dual_rot_kernel(
+    const float* __restrict__ sh_gate_f32, // [M, 512]
+    const float* __restrict__ sh_up_f32,   // [M, 512]
+    const half* __restrict__ sh_down_suh,  // [512]
+    half* __restrict__ sh_h_act_f16,       // [M, 512] raw FP16
+    half* __restrict__ sh_interm_rot       // [M, 512] WHT128-rotated FP16
+) {
+    constexpr int I_DIM = ModelConfig::SHARED_INTERMEDIATE; // 512
+    const int nb   = blockIdx.x; // 0..3
+    const int m    = blockIdx.y; // 0..M-1
+    const int lane = threadIdx.x; // 0..31
+    const int col  = (nb << 7) + (lane << 2);
+    const size_t off = static_cast<size_t>(m) * I_DIM + col;
+
+    const float4 gf = *reinterpret_cast<const float4*>(sh_gate_f32 + off);
+    const float4 uf = *reinterpret_cast<const float4*>(sh_up_f32 + off);
+    auto silu = [](float v) { return v / (1.0f + __expf(-v)); };
+
+    const float a0 = silu(gf.x) * uf.x;
+    const float a1 = silu(gf.y) * uf.y;
+    const float a2 = silu(gf.z) * uf.z;
+    const float a3 = silu(gf.w) * uf.w;
+
+    {
+        uint2 av;
+        const half2 ah0 = __floats2half2_rn(a0, a1);
+        const half2 ah1 = __floats2half2_rn(a2, a3);
+        av.x = *reinterpret_cast<const uint32_t*>(&ah0);
+        av.y = *reinterpret_cast<const uint32_t*>(&ah1);
+        *reinterpret_cast<uint2*>(sh_h_act_f16 + off) = av;
+    }
+
+    const uint2 dsu = __ldg(reinterpret_cast<const uint2*>(sh_down_suh + col));
+    const half2 ds0 = *reinterpret_cast<const half2*>(&dsu.x);
+    const half2 ds1 = *reinterpret_cast<const half2*>(&dsu.y);
+    float v0 = a0 * __low2float(ds0);
+    float v1 = a1 * __high2float(ds0);
+    float v2 = a2 * __low2float(ds1);
+    float v3 = a3 * __high2float(ds1);
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 ov;
+    const half2 h0 = __floats2half2_rn(v0, v1);
+    const half2 h1 = __floats2half2_rn(v2, v3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&h0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(sh_interm_rot + off) = ov;
+}
+
+void launch_shared_lora_gate_up_add(
+    const half* x_f16,
+    const SharedExpLoraWeights& lora,
+    float* gate_f32,
+    float* up_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+) {
+    if (!lora.active() || M <= 0) return;
+    const int R = lora.rank;
+    if (R <= 0 || R > 128) {
+        throw std::runtime_error("SharedExpLora: unsupported rank " + std::to_string(R) + " (expected 1..128)");
+    }
+    const int R2 = 2 * R;
+    auto* h_f16 = reinterpret_cast<half*>(scratch_buf);
+    if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK || cublas == nullptr) {
+        if (M <= 8) {
+            shared_lora_a_batch_kernel<<<dim3(R2), 256, 0, stream>>>(
+                x_f16, lora.gu_A, h_f16, M, ModelConfig::HIDDEN_SIZE, R2);
+            shared_lora_gu_b_add_batch_kernel<<<dim3(4), 256, 0, stream>>>(
+                h_f16, lora.gate_B, lora.up_B, gate_f32, up_f32, M, R);
+        } else {
+            shared_lora_a_small_kernel<<<dim3(R2, M), 256, 0, stream>>>(
+                x_f16, lora.gu_A, h_f16, M, ModelConfig::HIDDEN_SIZE, R2);
+            shared_lora_gu_b_add_small_kernel<<<dim3(4, M), 256, 0, stream>>>(
+                h_f16, lora.gate_B, lora.up_B, gate_f32, up_f32, M, R);
+        }
+    } else {
+        check_shared_lora_cublas(cublasSetStream(cublas, stream), "shared_lora_gu cublasSetStream");
+        const float one = 1.0f, zero = 0.0f;
+        check_shared_lora_cublas(
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         R2, M, ModelConfig::HIDDEN_SIZE,
+                         &one, lora.gu_A, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                         x_f16, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                         &zero, h_f16, CUDA_R_16F, R2,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "shared_lora_gu A GemmEx");
+        check_shared_lora_cublas(
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         ModelConfig::SHARED_INTERMEDIATE, M, R,
+                         &one, lora.gate_B, CUDA_R_16F, R,
+                         h_f16, CUDA_R_16F, R2,
+                         &one, gate_f32, CUDA_R_32F, ModelConfig::SHARED_INTERMEDIATE,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "shared_lora_gu gate_B GemmEx");
+        check_shared_lora_cublas(
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         ModelConfig::SHARED_INTERMEDIATE, M, R,
+                         &one, lora.up_B, CUDA_R_16F, R,
+                         h_f16 + R, CUDA_R_16F, R2,
+                         &one, up_f32, CUDA_R_32F, ModelConfig::SHARED_INTERMEDIATE,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "shared_lora_gu up_B GemmEx");
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_shared_lora_down_add(
+    const half* h_act_f16,
+    const SharedExpLoraWeights& lora,
+    float* out_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+) {
+    if (!lora.active() || M <= 0) return;
+    const int R = lora.rank;
+    if (R <= 0 || R > 128) {
+        throw std::runtime_error("SharedExpLora: unsupported rank " + std::to_string(R) + " (expected 1..128)");
+    }
+    auto* h_f16 = reinterpret_cast<half*>(scratch_buf);
+    if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK || cublas == nullptr) {
+        if (M <= 8) {
+            shared_lora_a_batch_kernel<<<dim3(R), 256, 0, stream>>>(
+                h_act_f16, lora.down_A, h_f16, M, ModelConfig::SHARED_INTERMEDIATE, R);
+            shared_lora_down_b_add_batch_kernel<<<dim3(8), 256, 0, stream>>>(
+                h_f16, lora.down_B, out_f32, M, R);
+        } else {
+            shared_lora_a_small_kernel<<<dim3(R, M), 256, 0, stream>>>(
+                h_act_f16, lora.down_A, h_f16, M, ModelConfig::SHARED_INTERMEDIATE, R);
+            shared_lora_down_b_add_small_kernel<<<dim3(8, M), 256, 0, stream>>>(
+                h_f16, lora.down_B, out_f32, M, R);
+        }
+    } else {
+        check_shared_lora_cublas(cublasSetStream(cublas, stream), "shared_lora_down cublasSetStream");
+        const float one = 1.0f, zero = 0.0f;
+        check_shared_lora_cublas(
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         R, M, ModelConfig::SHARED_INTERMEDIATE,
+                         &one, lora.down_A, CUDA_R_16F, ModelConfig::SHARED_INTERMEDIATE,
+                         h_act_f16, CUDA_R_16F, ModelConfig::SHARED_INTERMEDIATE,
+                         &zero, h_f16, CUDA_R_16F, R,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "shared_lora_down A GemmEx");
+        check_shared_lora_cublas(
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         ModelConfig::HIDDEN_SIZE, M, R,
+                         &one, lora.down_B, CUDA_R_16F, R,
+                         h_f16, CUDA_R_16F, R,
+                         &one, out_f32, CUDA_R_32F, ModelConfig::HIDDEN_SIZE,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "shared_lora_down B GemmEx");
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// Compute complete Shared Expert with LoRA for decode/verify M <= EXL3_MAX_DECODE_M:
+//   gate_total = shared_gate(x) + d_gate(x)
+//   up_total   = shared_up(x)   + d_up(x)
+//   h_act      = SiLU(gate_total) * up_total
+//   shared_out = shared_down(h_act) + d_down(h_act)   (pre-sigmoid shared_expert_gate scaling)
+static void launch_moe_shared_expert_with_lora(
+    const half* x,
+    const MoEWeights& moe,
+    float* shared_out_f32,
+    void* sh_scratch,
+    int M,
+    cudaStream_t stream,
+    cublasHandle_t cublas
+) {
+    constexpr int K = ModelConfig::HIDDEN_SIZE;         // 2048
+    constexpr int I = ModelConfig::SHARED_INTERMEDIATE; // 512
+
+    ScratchBumpAllocator sb(sh_scratch, 4ULL << 20);
+    auto* sh_gate_f32   = sb.alloc_typed<float>(static_cast<size_t>(M) * I);
+    auto* sh_up_f32     = sb.alloc_typed<float>(static_cast<size_t>(M) * I);
+    auto* sh_h_act_f16  = sb.alloc_typed<half>(static_cast<size_t>(M) * I);
+    auto* sh_interm_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * I);
+    auto* x_rot_all     = sb.alloc_typed<half>(2ULL * static_cast<size_t>(M) * K);
+    auto* gu_partials   = sb.alloc_typed<float>(8ULL * static_cast<size_t>(M) * (2 * I));
+    auto* down_partials = sb.alloc_typed<float>(16ULL * static_cast<size_t>(M) * K);
+    auto* lora_h_f16    = sb.alloc_typed<half>(static_cast<size_t>(M) * static_cast<size_t>(2 * moe.shared_lora.rank));
+
+    // 1. Base shared_gate(x) and shared_up(x) -> FP32 [M, 512]
+    if (moe.shared_gate.bits == 6 && moe.shared_up.bits == 6) {
+        Exl3MultiKernelArgs args{};
+        args.count = 2;
+        args.K = K;
+        const Exl3Linear* ws[2] = { &moe.shared_gate, &moe.shared_up };
+        float* ys[2] = { sh_gate_f32, sh_up_f32 };
+        int cum_n = 0, cum_cta = 0, cum_blk128 = 0;
+        for (int i = 0; i < 2; ++i) {
+            args.trellis[i]    = ws[i]->trellis;
+            args.suh[i]        = ws[i]->suh;
+            args.svh[i]        = ws[i]->svh;
+            args.y_f32[i]      = ys[i];
+            args.y_f16[i]      = nullptr;
+            args.out_n[i]      = ws[i]->out_features;
+            args.n_off[i]      = cum_n;
+            args.cta_off[i]    = cum_cta;
+            args.blk128_off[i] = cum_blk128;
+            cum_n      += args.out_n[i];
+            cum_cta    += (args.out_n[i] >> 6);
+            cum_blk128 += (args.out_n[i] >> 7);
+        }
+        args.cta_off[2]    = cum_cta;
+        args.blk128_off[2] = cum_blk128;
+        args.total_N       = cum_n;
+
+        constexpr int k_grid = 8;
+        const int in_warps = M * (K >> 7);
+        if (in_warps * 2 <= 96) {
+            wht128_in_multi_f16_kernel<<<dim3(in_warps, 2), 32, 0, stream>>>(x, args, x_rot_all, M);
+        } else {
+            wht128_in_multi_f16_kernel<<<dim3((in_warps + 7) / 8, 2), 256, 0, stream>>>(x, args, x_rot_all, M);
+        }
+        if (M == 1) {
+            exl3_multi_splitk_6bit_kernel<true><<<dim3(cum_cta, k_grid), 128, 0, stream>>>(
+                x_rot_all, args, gu_partials, 1, k_grid);
+        } else {
+            exl3_multi_splitk_6bit_kernel<false><<<dim3(cum_cta, k_grid), 128, 0, stream>>>(
+                x_rot_all, args, gu_partials, M, k_grid);
+        }
+        const int tot_red = M * cum_blk128;
+        const int thr_red = (tot_red <= 128) ? 32 : 256;
+        const int w_cta   = thr_red >> 5;
+        const int red_blks = (tot_red + w_cta - 1) / w_cta;
+        wht128_reduce_multi_svh_kernel<<<red_blks, thr_red, 0, stream>>>(gu_partials, args, M, k_grid);
+    } else {
+        launch_wht128_in_f16(x, moe.shared_gate.suh, x_rot_all, M, K, stream);
+        launch_exl3_linear_decode_with_partials(x_rot_all, moe.shared_gate, gu_partials, sh_gate_f32, nullptr, M, stream);
+        launch_wht128_in_f16(x, moe.shared_up.suh, x_rot_all, M, K, stream);
+        launch_exl3_linear_decode_with_partials(x_rot_all, moe.shared_up, gu_partials, sh_up_f32, nullptr, M, stream);
+    }
+
+    // 2. Add Shared-Expert Gate+Up LoRA deltas
+    launch_shared_lora_gate_up_add(x, moe.shared_lora, sh_gate_f32, sh_up_f32, lora_h_f16, M, cublas, stream);
+
+    // 3. Fused SwiGLU -> raw h_act (FP16) AND WHT128-rotated sh_interm_rot (FP16)
+    moe_shared_swiglu_dual_rot_kernel<<<dim3(4, M), 32, 0, stream>>>(
+        sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_h_act_f16, sh_interm_rot);
+
+    // 4. Base shared_down(sh_interm_rot) -> shared_out_f32 [M, 2048]
+    launch_exl3_linear_decode_with_partials(
+        sh_interm_rot, moe.shared_down, down_partials, shared_out_f32, nullptr, M, stream);
+
+    // 5. Add Shared-Expert Down LoRA delta
+    launch_shared_lora_down_add(sh_h_act_f16, moe.shared_lora, shared_out_f32, lora_h_f16, M, cublas, stream);
+
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,
@@ -4448,8 +4983,11 @@ void launch_moe_decode_verify(
     cudaStream_t stream_aux,
     cudaEvent_t ev_fork,
     cudaEvent_t ev_join,
-    int fuse_override
+    int fuse_override,
+    cublasHandle_t cublas
 ) {
+    const bool has_shared_lora = moe.shared_lora.active();
+
     if (M == 1 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr && !prefer_single_stream_moe_hip()) {
         // DUAL-STREAM M=1 MoE: 6-bpw Shared Expert overlaps 100% on stream_aux while stream_compute runs PURE 4-bpw Routed!
         ScratchBumpAllocator sb(scratch, 64ULL << 20);
@@ -4465,14 +5003,18 @@ void launch_moe_decode_verify(
         // Non-overlapping slice for fast fused Split-K shared expert on stream_aux!
         auto* sh_interm_rot   = sb.alloc_typed<half>(ModelConfig::SHARED_INTERMEDIATE);
         auto* shared_out_f32  = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
-        void* sh_lin_scratch  = sb.alloc(32ULL << 20);
+        void* sh_lin_scratch  = sb.alloc(has_shared_lora ? (4ULL << 20) : (32ULL << 20));
 
         // Fork fast fused 6-bpw Shared Expert onto stream_aux at t=0 (completely independent of router!)
         HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
         HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-        launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, 1, stream_aux);
-        launch_exl3_linear_prerotated(
-            sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, 1, stream_aux);
+        if (has_shared_lora) {
+            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, 1, stream_aux, cublas);
+        } else {
+            launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, 1, stream_aux);
+            launch_exl3_linear_prerotated(
+                sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, 1, stream_aux);
+        }
         HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
 
         // Meanwhile on stream_compute: Router -> Fused Zero-Spill Top-8 + Rotate -> 100% Pure 4-bpw Routed MoE!
@@ -4497,7 +5039,43 @@ void launch_moe_decode_verify(
     }
 
     if (M == 1) {
-        // Single-stream M=1 fallback (optionally fused via NEFON_HIP_FUSE_EPILOGUE)
+        if (has_shared_lora) {
+            // Single-stream M=1 with Shared-Expert LoRA: run isolated shared-expert+LoRA alongside
+            // pure 4-bpw routed kernels so the shared expert is NEVER double-counted!
+            (void)fuse_override;
+            ScratchBumpAllocator sb(scratch, 32ULL << 20);
+            auto* router_partials = sb.alloc_typed<float>(2 * 257);
+            auto* topk_ids        = sb.alloc_typed<int32_t>(8);
+            auto* topk_weights    = sb.alloc_typed<float>(8);
+            auto* shared_scale    = sb.alloc_typed<float>(1);
+            auto* xrot_routed     = sb.alloc_typed<half>(16ULL * ModelConfig::HIDDEN_SIZE);
+            auto* partials_routed = sb.alloc_typed<float>(16ULL * 4ULL * ModelConfig::MOE_INTERMEDIATE);
+            auto* interm_routed   = sb.alloc_typed<half>(8ULL * ModelConfig::MOE_INTERMEDIATE);
+            auto* down_partials   = sb.alloc_typed<float>(8ULL * 2ULL * ModelConfig::HIDDEN_SIZE);
+            auto* shared_out_f32  = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
+            void* sh_lin_scratch  = sb.alloc(4ULL << 20);
+
+            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, 1, stream, cublas);
+
+            moe_router_gemv_m1_splitk_kernel<<<dim3(2, 257), 128, 0, stream>>>(
+                x, moe.router_gate, moe.shared_expert_gate, router_partials);
+            moe_top8_and_rotate_routed_m1_kernel<<<dim3(4, 16), 128, 0, stream>>>(
+                router_partials, x, moe.gate_suh, moe.up_suh,
+                topk_ids, topk_weights, shared_scale, xrot_routed);
+            moe_gate_up_m1_routed_4bit_kernel<<<dim3(8, 4, 16), 128, 0, stream>>>(
+                topk_ids, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed);
+            moe_reduce_swiglu_routed_m1_kernel<<<dim3(4, 8), 32, 0, stream>>>(
+                topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed);
+            moe_down_m1_routed_4bit_kernel<<<dim3(32, 2, 8), 128, 0, stream>>>(
+                interm_routed, topk_ids, moe.down_trellis, down_partials);
+
+            moe_down_m1_routed_plus_shared_sum_kernel<<<ModelConfig::HIDDEN_SIZE / 128, 256, 0, stream>>>(
+                down_partials, shared_out_f32, topk_ids, topk_weights, shared_scale, moe.down_svh, out_f32);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            return;
+        }
+
+        // Single-stream M=1 fallback (optionally fused via NEFON_HIP_FUSE_EPILOGUE) — 100% untouched baseline!
         ScratchBumpAllocator sb(scratch, 32ULL << 20);
         auto* topk_ids        = sb.alloc_typed<int32_t>(8);
         auto* topk_weights    = sb.alloc_typed<float>(8);
@@ -4567,21 +5145,30 @@ void launch_moe_decode_verify(
     // Unified single-stream Shared+Routed MoE on AMD HIP (!has_aux):
     // merges 5 sequential Shared Expert launches into the Routed verify grid (12 -> 7 launches/layer,
     // -200 launches/step, 100% GPU overlap of 6-bpw Shared with 4-bpw Routed!).
-    const bool fuse_shared = (!has_aux);
+    // Disabled when Shared-Expert LoRA is active so SwiGLU(gate+d_gate)*(up+d_up) and down+d_down are exact!
+    const bool fuse_shared = (!has_aux) && (!has_shared_lora);
     auto* xrot_shared      = fuse_shared ? sb.alloc_typed<half>(2ULL * M * ModelConfig::HIDDEN_SIZE) : nullptr;
     auto* partials_shared  = fuse_shared ? sb.alloc_typed<float>(2ULL * M * 4ULL * ModelConfig::MOE_INTERMEDIATE) : nullptr;
     auto* sh_interm_rot    = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     auto* sh_down_partials = fuse_shared ? sb.alloc_typed<float>(static_cast<size_t>(M) * 2ULL * ModelConfig::HIDDEN_SIZE) : nullptr;
     auto* shared_out_f32   = fuse_shared ? nullptr : sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE);
-    void* sh_lin_scratch   = fuse_shared ? nullptr : sb.alloc(32ULL << 20);
+    void* sh_lin_scratch   = fuse_shared ? nullptr : sb.alloc(has_shared_lora ? (4ULL << 20) : (32ULL << 20));
 
     if (!fuse_shared) {
-        HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-        HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-        launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, M, stream_aux);
-        launch_exl3_linear_prerotated(
-            sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, M, stream_aux);
-        HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+        if (has_aux) {
+            HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+            HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+        }
+        if (has_shared_lora) {
+            launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, M, sh_stream, cublas);
+        } else {
+            launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, M, sh_stream);
+            launch_exl3_linear_prerotated(
+                sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, M, sh_stream);
+        }
+        if (has_aux) {
+            HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+        }
     }
 
     auto dispatch_router_worklist = [&]<int MCAP>() {
@@ -4687,13 +5274,14 @@ void launch_moe_forward(
     cudaStream_t stream_aux,
     cudaEvent_t ev_fork,
     cudaEvent_t ev_join,
-    int fuse_override
+    int fuse_override,
+    cublasHandle_t cublas
 ) {
     if (M > EXL3_MAX_DECODE_M) {
-        launch_moe_prefill(x, moe, out_f32, scratch, M, stream);
+        launch_moe_prefill(x, moe, out_f32, scratch, M, stream, cublas);
         return;
     }
-    launch_moe_decode_verify(x, moe, out_f32, scratch, M, stream, stream_aux, ev_fork, ev_join, fuse_override);
+    launch_moe_decode_verify(x, moe, out_f32, scratch, M, stream, stream_aux, ev_fork, ev_join, fuse_override, cublas);
 }
 
 void test_launch_moe_router_top8_m1(
