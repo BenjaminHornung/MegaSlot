@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "lsa_rope_utils.hpp"
+#include "json.hpp"
 #include "photon_prefix_layout.hpp"
 #include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
@@ -12,6 +13,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <array>
+#include <fstream>
+#include <unordered_set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +48,110 @@ bool mtp_idx_reuse_enabled() {
     return enabled;
 }
 namespace {
+
+// ---------------------------------------------------------------------------
+// Think-scoped overthinking-marker penalty (arXiv:2606.00206)
+// ---------------------------------------------------------------------------
+
+// Base64 alphabet lookup for tiktoken.model pieces.
+int b64_value(unsigned char c) {
+    static const std::array<int8_t, 256> table = [] {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) t[static_cast<unsigned char>(alphabet[i])] = static_cast<int8_t>(i);
+        return t;
+    }();
+    return table[c];
+}
+
+void base64_decode_token(std::string_view in, std::string& out) {
+    out.clear();
+    out.reserve(in.size() * 3 / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char c : in) {
+        const int v = b64_value(c);
+        if (v < 0) continue;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
+        }
+    }
+}
+
+// Adds `bias` to every masked vocabulary entry of the rows selected by row_mask.
+// Row m is only touched when bit m is set, so answer/code rows stay bit-identical.
+__global__ void apply_vocab_mask_bias_rowmask_kernel(
+    float* __restrict__ logits,
+    const uint8_t* __restrict__ tok_mask,
+    float bias,
+    uint32_t row_mask,
+    int M,
+    int V
+) {
+    const int m = blockIdx.y;
+    if (m >= M || ((row_mask >> m) & 1u) == 0u) return;
+    float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += blockDim.x * gridDim.x) {
+        if (tok_mask[i] != 0u) row[i] += bias;
+    }
+}
+
+// Resolve the  thinking / </think> special-token ids from the model directory,
+// falling back to the Qwen4 defaults when the files are absent or unparsable.
+void resolve_think_token_ids(const std::string& model_dir, int64_t& open_id, int64_t& close_id) {
+    open_id  = kQwen4ThinkOpenId;
+    close_id = kQwen4ThinkCloseId;
+    bool have_open = false, have_close = false;
+    auto apply = [&](int64_t id, const std::string& content) {
+        if (content == " thinking") { open_id = id; have_open = true; }
+        else if (content == "</think>") { close_id = id; have_close = true; }
+    };
+
+    std::ifstream cf(model_dir + "/tokenizer_config.json");
+    if (cf) {
+        try {
+            const auto j = nlohmann::json::parse(cf);
+            if (j.contains("added_tokens_decoder") && j["added_tokens_decoder"].is_object()) {
+                for (auto it = j["added_tokens_decoder"].begin(); it != j["added_tokens_decoder"].end(); ++it) {
+                    if (!it.value().is_object() || !it.value().contains("content")) continue;
+                    apply(std::stoll(it.key()), it.value()["content"].get<std::string>());
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Overthink] tokenizer_config.json think-id lookup failed: %s\n", e.what());
+        }
+    }
+    if (!have_open || !have_close) {
+        std::ifstream tf(model_dir + "/tokenizer.json");
+        if (tf) {
+            try {
+                const auto j = nlohmann::json::parse(tf);
+                if (j.contains("added_tokens") && j["added_tokens"].is_array()) {
+                    for (const auto& t : j["added_tokens"]) {
+                        if (!t.is_object() || !t.contains("content") || !t.contains("id")) continue;
+                        apply(t["id"].get<int64_t>(), t["content"].get<std::string>());
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[Overthink] tokenizer.json think-id lookup failed: %s\n", e.what());
+            }
+        }
+    }
+    if (open_id < 0 || open_id >= ModelConfig::VOCAB_SIZE) {
+        std::fprintf(stderr, "[Overthink] WARNING: invalid  thinking id %lld, using %lld\n",
+                     static_cast<long long>(open_id), static_cast<long long>(kQwen4ThinkOpenId));
+        open_id = kQwen4ThinkOpenId;
+    }
+    if (close_id < 0 || close_id >= ModelConfig::VOCAB_SIZE) {
+        std::fprintf(stderr, "[Overthink] WARNING: invalid </think> id %lld, using %lld\n",
+                     static_cast<long long>(close_id), static_cast<long long>(kQwen4ThinkCloseId));
+        close_id = kQwen4ThinkCloseId;
+    }
+}
 
 __global__ __launch_bounds__(256)
 void photon_mean_pool_c_kernel(
@@ -1098,10 +1206,71 @@ HyperFoldEngine::~HyperFoldEngine() {
     release();
 }
 
+void HyperFoldEngine::init_overthink_config(const std::string& model_dir) {
+    overthink_penalty_ = overthink_penalty_from_env(std::getenv("NEFON_OVERTHINK_PENALTY"));
+    if (!overthink_penalty_enabled(overthink_penalty_)) {
+        overthink_penalty_ = 0.0f;
+        return;
+    }
+    overthink_markers_ = overthink_markers_from_env(std::getenv("NEFON_OVERTHINK_MARKERS"));
+    resolve_think_token_ids(model_dir, think_start_id_, think_end_id_);
+    think_tracker_.think_start_id = think_start_id_;
+    think_tracker_.think_end_id   = think_end_id_;
+    think_tracker_.reset();
+    std::fprintf(stderr,
+                 "[Overthink] enabled: penalty=%.3f markers=%zu think_start=%lld think_end=%lld"
+                 " (exact decoded-token match, only inside  thinking)\n",
+                 static_cast<double>(overthink_penalty_), overthink_markers_.size(),
+                 static_cast<long long>(think_start_id_), static_cast<long long>(think_end_id_));
+}
+
+void HyperFoldEngine::build_overthink_token_mask(const std::string& model_dir) {
+    std::vector<uint8_t> host_mask(ModelConfig::VOCAB_SIZE, 0);
+    int matched_tokens = 0;
+    int matched_markers = 0;
+    std::unordered_set<std::string> seen;
+
+    std::ifstream tk(model_dir + "/tiktoken.model");
+    if (!tk) {
+        std::fprintf(stderr,
+                     "[Overthink] WARNING: cannot open %s/tiktoken.model; no marker tokens will be penalized\n",
+                     model_dir.c_str());
+    } else {
+        std::string line;
+        std::string piece;
+        while (std::getline(tk, line)) {
+            if (line.empty()) continue;
+            const size_t sp = line.find(' ');
+            if (sp == std::string::npos) continue;
+            base64_decode_token(std::string_view(line.data(), sp), piece);
+            const int rank = std::atoi(line.c_str() + sp + 1);
+            if (rank < 0 || rank >= ModelConfig::VOCAB_SIZE) continue;
+            if (match_overthink_marker(piece, overthink_markers_)) {
+                host_mask[static_cast<size_t>(rank)] = 1;
+                ++matched_tokens;
+                if (seen.insert(piece).second) ++matched_markers;
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_overthink_tok_mask_, host_mask.data(),
+                                 static_cast<size_t>(ModelConfig::VOCAB_SIZE) * sizeof(uint8_t),
+                                 cudaMemcpyHostToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    std::fprintf(stderr,
+                 "[Overthink] tiktoken scan: %d marker token ids (%d/%zu markers matched),"
+                 " think_start=%lld think_end=%lld\n",
+                 matched_tokens, matched_markers, overthink_markers_.size(),
+                 static_cast<long long>(think_start_id_), static_cast<long long>(think_end_id_));
+    if (matched_tokens == 0) {
+        std::fprintf(stderr, "[Overthink] WARNING: no marker token ids matched; the penalty is inert\n");
+    }
+}
+
 void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConfig& cfg) {
     release();
     cache_scout_.reset();
     cfg_ = cfg;
+    init_overthink_config(model_dir);
     HF_CUDA_CHECK(cudaSetDevice(cfg_.device_id));
     if (const char* cs = std::getenv("HF_PREFILL_CHUNK")) {
         int c = std::atoi(cs);
@@ -1395,10 +1564,14 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_ver_inv_       = sb.alloc_typed<int32_t>(MV * ModelConfig::PLE_NUM_HEADS);
     d_ver_heads_     = sb.alloc_typed<int32_t>(MV * ModelConfig::PLE_NUM_HEADS);
     d_batch_pkt_     = sb.alloc_typed<BatchDecodePacket>(1);
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        d_overthink_tok_mask_ = sb.alloc_typed<uint8_t>(ModelConfig::VOCAB_SIZE);
+    }
     void* d_cublas_ws = sb.alloc(32ULL << 20);
     cublasSetWorkspace(cublas_, d_cublas_ws, 32ULL << 20);
     work_scratch_bytes_ = sb.capacity() - sb.used() - 4096;
     d_work_scratch_  = sb.alloc(work_scratch_bytes_);
+    if (d_overthink_tok_mask_ != nullptr) build_overthink_token_mask(model_dir);
 
     // Allocate 16-slot pinned host packet ring + DFly2 & Verify runtime packets
     HF_CUDA_CHECK(cudaHostAlloc(&h_dfly_pkt_, sizeof(DFly2RuntimePacket), cudaHostAllocDefault));
@@ -2067,6 +2240,10 @@ void HyperFoldEngine::release() {
     d_embed_mapped_ = nullptr;
     has_photon_gdn_anchor_   = false;
     initialized_ = false;
+    d_overthink_tok_mask_ = nullptr;
+    overthink_markers_.clear();
+    overthink_penalty_ = 0.0f;
+    think_tracker_.reset();
 }
 
 void HyperFoldEngine::set_prefetch_install_gate(std::function<void(const std::function<void()>&)> gate) {
@@ -2410,6 +2587,7 @@ void HyperFoldEngine::resolve_photon_anchor(const int64_t* tokens, int comp_star
 }
 
 void HyperFoldEngine::reset_state(bool skip_state_reset) {
+    think_tracker_.reset();
     disarm_lazy_photon();
     has_photon_gdn_anchor_ = false;
     gdn_log_decay_shift_ = 0.0f;
@@ -2924,6 +3102,38 @@ const float* HyperFoldEngine::forward_tokens(
     return last_logits_ptr;
 }
 
+void HyperFoldEngine::apply_overthink_penalty(float* logits, int rows, uint32_t row_mask) {
+    if (!overthink_penalty_enabled(overthink_penalty_) || logits == nullptr || rows <= 0 || row_mask == 0u) return;
+    if (rows < 32) row_mask &= (1u << rows) - 1u;
+    if (row_mask == 0u) return;
+    constexpr int kThreads = 256;
+    const int blocks = (ModelConfig::VOCAB_SIZE + kThreads - 1) / kThreads;
+    apply_vocab_mask_bias_rowmask_kernel<<<dim3(blocks, rows), kThreads, 0, stream_compute_>>>(
+        logits, d_overthink_tok_mask_, overthink_penalty_, row_mask, rows, ModelConfig::VOCAB_SIZE);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    last_fwd_computed_argmax_ = false; // a precomputed argmax is stale after the bias
+}
+
+void HyperFoldEngine::advance_decode_think(const int64_t* committed, int n) {
+    if (!overthink_penalty_enabled(overthink_penalty_) || committed == nullptr || n <= 0) return;
+    // The last token of a multi-token step is the only one whose logits were kept
+    // (forward_tokens projects just that row), so only its row mask matters here.
+    ThinkStateTracker probe = think_tracker_;
+    probe.advance_committed(committed, n - 1);
+    if (probe.row_mask(committed + n - 1, 1) != 0u) apply_overthink_penalty(d_logits_, 1, 1u);
+    think_tracker_.advance_committed(committed, n);
+}
+
+void HyperFoldEngine::seed_think_from_prompt(const int64_t* prompt, int n, bool have_logits) {
+    if (!overthink_penalty_enabled(overthink_penalty_)) return;
+    think_tracker_.think_start_id = think_start_id_;
+    think_tracker_.think_end_id   = think_end_id_;
+    think_tracker_.reset();
+    think_tracker_.advance_committed(prompt, n);
+    // The first generated token follows the prompt: penalize iff it starts inside  thinking.
+    if (have_logits && think_tracker_.in_think) apply_overthink_penalty(d_logits_, 1, 1u);
+}
+
 int HyperFoldEngine::slot_seq_len(int slot) const {
     if (slot == 0) return kv_.seq_len;
     if (slot > 0 && slot < max_batch_slots_) return extra_slots_[slot - 1].seq_len;
@@ -2953,6 +3163,9 @@ void HyperFoldEngine::reset_slot(int slot) {
     es.seq_len = 0;
     es.ple_last_ids[0] = ModelConfig::PLE_EOS_TOKEN_ID;
     es.ple_last_ids[1] = ModelConfig::PLE_EOS_TOKEN_ID;
+    es.think.think_start_id = think_start_id_;
+    es.think.think_end_id   = think_end_id_;
+    es.think.reset();
 }
 
 const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int M, bool compute_logits) {
@@ -2960,7 +3173,11 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
     invalidate_live_cursor();
     prefix_ring_.invalidate_vram_tracking(0);
     if (slot == 0) {
-        return forward_tokens(tokens, M, compute_logits);
+        const float* logits = forward_tokens(tokens, M, compute_logits);
+        if (overthink_penalty_enabled(overthink_penalty_)) {
+            seed_think_from_prompt(tokens, M, compute_logits);
+        }
+        return logits;
     }
     if (slot < 0 || slot >= max_batch_slots_) {
         throw std::runtime_error("prefill_slot: invalid slot " + std::to_string(slot));
@@ -3080,6 +3297,13 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
         es.ple_last_ids[1] = hist[chunk + 1];
         offset += chunk;
     }
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        es.think.think_start_id = think_start_id_;
+        es.think.think_end_id   = think_end_id_;
+        es.think.reset();
+        es.think.advance_committed(tokens, M);
+        if (compute_logits && es.think.in_think) apply_overthink_penalty(d_logits_, 1, 1u);
+    }
     return last_logits_ptr;
 }
 
@@ -3151,6 +3375,20 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
             es.seq_len += 1;
             es.ple_last_ids[0] = es.ple_last_ids[1];
             es.ple_last_ids[1] = tokens[m];
+        }
+    }
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        uint32_t think_rows = 0;
+        for (int m = 0; m < B; ++m) {
+            const int s = slot_ids[m];
+            ThinkStateTracker& tr = (s == 0) ? think_tracker_ : extra_slots_[s - 1].think;
+            if ((tr.row_mask(tokens + m, 1) & 1u) != 0u) think_rows |= (1u << m);
+        }
+        apply_overthink_penalty(d_logits_, B, think_rows);
+        for (int m = 0; m < B; ++m) {
+            const int s = slot_ids[m];
+            ThinkStateTracker& tr = (s == 0) ? think_tracker_ : extra_slots_[s - 1].think;
+            tr.advance_one(tokens[m]);
         }
     }
     return d_logits_;
@@ -3720,6 +3958,8 @@ bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint, H
     stash_.sess_tenant_salt   = std::exchange(sess_tenant_salt_, Hash128{});
     stash_.sess_tiles      = std::exchange(sess_tiles_, std::vector<int>{});
     stash_.sess_anchor     = std::exchange(sess_anchor_f16_, std::vector<uint8_t>{});
+    stash_.think = think_tracker_;
+    think_tracker_.reset();
     guest_ = true;
     ++consecutive_guests_;
     std::fprintf(stderr, "[Session] guest request (%d tokens, shares %d with the session, guest #%d): %d-token session kept\n",
@@ -3749,6 +3989,7 @@ void HyperFoldEngine::end_guest() {
         sess_tenant_salt_   = std::exchange(stash_.sess_tenant_salt, Hash128{});
         sess_tiles_      = std::move(stash_.sess_tiles);
         sess_anchor_f16_ = std::move(stash_.sess_anchor);
+        think_tracker_ = stash_.think;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[Session] failed to restore session after guest request, dropping it: %s\n", e.what());
         reset_state();
@@ -4150,6 +4391,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         save_checkpoint(ckpt_last_, M);
     }
     last_turn_had_visuals_ = has_visuals;
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        seed_think_from_prompt(tokens, M, compute_logits);
+    }
     return restored;
 }
 
@@ -5924,6 +6168,15 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     }
     last_fwd_computed_argmax_ = false;
     const int past_len = kv_.seq_len;
+    auto apply_think_verify_rows = [&]() {
+        if (!overthink_penalty_enabled(overthink_penalty_)) return;
+        // Row m predicts after tokens[m]; </think> rows are forced off by the tracker.
+        // shortcut: tree verify rows use the linear think mask; branch-B rows are
+        // speculative and re-verified after compaction, so a wrong soft bias there
+        // cannot break losslessness.
+        const uint32_t row_mask = think_tracker_.row_mask(tokens, M);
+        if (row_mask != 0u) apply_overthink_penalty(d_logits_, M, row_mask);
+    };
 
     int64_t hist[2 + DualSlotRecurrentState::MAX_VERIFY_TOK];
     hist[0] = state_.ple_last_ids[0];
@@ -5988,6 +6241,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
             gdn_ver_shift_synced_ = true;
             cudaError_t lrc = cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_);
             if (lrc == cudaSuccess) {
+                apply_think_verify_rows();
                 return d_logits_;
             }
             if (lrc == cudaErrorMemoryAllocation) {
@@ -6131,6 +6385,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         ++diag_prof_ver_cnt;
     }
+    apply_think_verify_rows();
     return d_logits_;
 }
 
@@ -6164,6 +6419,11 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
     } else {
         state_.ple_last_ids[0] = verify_tokens[num_accepted - 2];
         state_.ple_last_ids[1] = verify_tokens[num_accepted - 1];
+    }
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        // verify_tokens[0..num_accepted) are the tokens actually committed (branch-B
+        // compaction rewrote them before this call).
+        think_tracker_.advance_committed(verify_tokens, num_accepted);
     }
 }
 
@@ -6228,6 +6488,10 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         weights_.mtp_nanospec.ingest_tokens(&pending_token, 1, stream_compute_);
     }
 
+    const bool think_pen = overthink_penalty_enabled(overthink_penalty_);
+    ThinkStateTracker draft_think;
+    if (think_pen) draft_think = think_tracker_; // probe: pending + drafts are not committed yet
+
     // Snapshot the 4-slot indexer raw tail so rejected draft steps cannot corrupt
     // still-needed accepted block-start raw keys on rollback (replayed after verify).
     const bool mtp_snapshot_tail = mtp_kv_.ring_enabled() && (draft_k > 1);
@@ -6236,7 +6500,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
                                       4 * 128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
     }
     const bool mtp_idx_reuse = mtp_idx_reuse_enabled();
-    const bool fast_draft = mtp_fast_draft_enabled() && d_embed_mapped_ != nullptr &&
+    const bool fast_draft = !think_pen && mtp_fast_draft_enabled() && d_embed_mapped_ != nullptr &&
                             d_mtp_draft_toks_ != nullptr &&
                             (mtp_kv_.ring_enabled() || mtp_base_pos + draft_k <= mtp_kv_.max_tokens);
     if (fast_draft) {
@@ -6265,7 +6529,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         for (int k = 0; k < draft_k; ++k) {
             const int idx_reuse_mode = mtp_idx_reuse ? (k == 0 ? 1 : 2) : 0;
             int64_t d_tok = 0;
-            if (use_nanospec) {
+            if (use_nanospec && !think_pen) {
                 auto* d_tok_i32 = reinterpret_cast<int32_t*>(d_argmax_out_);
                 launch_mtp_single_step(
                     cur_streams, cur_tok, mtp_base_pos + k,
@@ -6283,6 +6547,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
                     weights_, host_dma_, mtp_kv_,
                     next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
                     idx_reuse_mode);
+                if (think_pen) {
+                    const uint32_t rm = draft_think.row_mask(&cur_tok, 1);
+                    if (rm != 0u) apply_overthink_penalty(d_mtp_logits_, 1, 1u);
+                    draft_think.advance_one(cur_tok);
+                }
                 launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
                                           d_work_scratch_, d_argmax_out_, stream_compute_);
                 HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t),
@@ -6673,6 +6942,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
         }
         if (exp_tok < min_verify_yield) {
             forward_tokens(&pending_token, 1, /*compute_logits=*/true);
+            advance_decode_think(&pending_token, 1);
             int64_t tok = sample_token_gpu(params, step_counter);
             SpeculativeAcceptResult res{};
             res.num_accepted_drafts = 0;

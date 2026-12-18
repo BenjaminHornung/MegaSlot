@@ -385,6 +385,11 @@ if(BUILD_TESTING)
     target_include_directories(test_evict_mtp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME evict_mtp COMMAND test_evict_mtp)
 
+    # CPU-only: exact overthinking-marker matching + think-scoped verify row masks.
+    add_executable(test_overthink_penalty tests/test_overthink_penalty.cpp)
+    target_include_directories(test_overthink_penalty PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME overthink_penalty COMMAND test_overthink_penalty)
+
     # Prefix-hit telemetry classifier + CacheScout async prefetch worker (CPU).
     add_executable(test_prefix_scout tests/test_prefix_scout.cpp)
     target_include_directories(test_prefix_scout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

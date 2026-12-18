@@ -21,6 +21,7 @@
 #include "prefix_ring_cache.cuh"
 #include "cache_scout.hpp"
 #include "sampler_248k.cuh"
+#include "overthink_penalty.hpp"
 #include "dfly2_drafter.cuh"
 #include "qwen4_dflash2.cuh"
 #include "photon_adapter.cuh"
@@ -341,6 +342,11 @@ public:
     // Copy last-token FP32 logits [248320] to host vector (for parity tests / custom sampling)
     void copy_last_logits_to_host(std::vector<float>& out_logits) const;
 
+    // Think-scoped overthinking-marker penalty: advance the  thinking tracker over
+    // `n` freshly committed decode tokens and penalize the next-token logits when
+    // the last committed token is inside  thinking (a no-op when the penalty is 0).
+    void advance_decode_think(const int64_t* committed, int n);
+
     // Telemetry / state accessors
     static constexpr int MAX_BATCH_SLOTS = 8;
     int max_batch_slots() const { return max_batch_slots_; }
@@ -508,6 +514,7 @@ private:
         half*   qsa_idx_raw = nullptr; // [10][4][128] FP16 (10 KiB)
         int     seq_len     = 0;
         int64_t ple_last_ids[2] = {ModelConfig::PLE_EOS_TOKEN_ID, ModelConfig::PLE_EOS_TOKEN_ID};
+        ThinkStateTracker think; // per-slot  thinking state for the row-masked penalty
     };
     struct alignas(256) BatchDecodePacket {
         __nv_bfloat16 embed[MAX_BATCH_SLOTS * ModelConfig::HIDDEN_SIZE];
@@ -528,6 +535,19 @@ private:
     cudaGraphExec_t    graph_batch_exec_[MAX_BATCH_SLOTS + 1][2] = {}; // [B][is_sparse]
 
     bool last_fwd_computed_argmax_ = false;
+
+    // Think-scoped overthinking-marker logit penalty (NEFON_OVERTHINK_PENALTY).
+    // penalty == 0 leaves every path bit-identical to upstream.
+    float overthink_penalty_ = 0.0f;
+    std::vector<std::string> overthink_markers_;
+    int64_t think_start_id_ = kQwen4ThinkOpenId;
+    int64_t think_end_id_   = kQwen4ThinkCloseId;
+    uint8_t* d_overthink_tok_mask_ = nullptr; // [VOCAB_SIZE] 1 = penalized marker token
+    ThinkStateTracker think_tracker_;        // main (slot 0) sequence
+    void init_overthink_config(const std::string& model_dir);
+    void build_overthink_token_mask(const std::string& model_dir);
+    void apply_overthink_penalty(float* logits, int rows, uint32_t row_mask);
+    void seed_think_from_prompt(const int64_t* prompt, int n, bool have_logits);
     bool use_m1_cuda_graph_ = true;
     float gdn_log_decay_shift_ = 0.0f;
     float gdn_ver_shift_in_device_ = 0.0f;
@@ -651,6 +671,7 @@ private:
         Hash128 sess_tenant_salt{};
         std::vector<int>     sess_tiles;
         std::vector<uint8_t> sess_anchor;
+        ThinkStateTracker think; //  thinking state set aside with the session
     };
     SessionStash stash_;
     bool guest_ = false;

@@ -265,6 +265,7 @@ struct ThinkBudget {
         if (extra_after) seq.insert(seq.end(), extra_after->begin(), extra_after->end());
         if (eng.seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true; // no headroom; the loop's length check ends the request
         eng.forward_tokens(seq.data(), static_cast<int>(seq.size()), true);
+        eng.advance_decode_think(seq.data(), static_cast<int>(seq.size()));
         for (int64_t t : forced) {
             if (!emit(t)) return false;
         }
@@ -376,6 +377,7 @@ struct ToolChoiceForce {
         seq.insert(seq.end(), tokens.begin(), tokens.end());
         if (eng.seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true;
         eng.forward_tokens(seq.data(), static_cast<int>(seq.size()), true);
+        eng.advance_decode_think(seq.data(), static_cast<int>(seq.size()));
         for (int64_t t : tokens) {
             if (!emit(t)) return false;
         }
@@ -1029,6 +1031,7 @@ struct OpenAiHttpServer::BatchScheduler {
                             a.spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
                             owner.engine_.forward_tokens(&a.pending_tok, 1, true);
+                            owner.engine_.advance_decode_think(&a.pending_tok, 1);
                             a.pending_tok = owner.engine_.sample_token_gpu(a.job->sp, a.step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = owner.engine_.consume_step_overhead();
@@ -2107,6 +2110,7 @@ void OpenAiHttpServer::run() {
                         spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
+                        engine_.advance_decode_think(&pending, 1);
                         pending = cg->sample_next(engine_, sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
@@ -2666,6 +2670,7 @@ void OpenAiHttpServer::run() {
                             spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
                             engine_.forward_tokens(&pending, 1, true);
+                            engine_.advance_decode_think(&pending, 1);
                             pending = cg->sample_next(engine_, sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
@@ -3102,6 +3107,7 @@ void OpenAiHttpServer::run() {
                         spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
+                        engine_.advance_decode_think(&pending, 1);
                         pending = cg->sample_next(engine_, sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
@@ -3507,6 +3513,7 @@ void OpenAiHttpServer::run() {
                             spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
                             engine_.forward_tokens(&pending, 1, true);
+                            engine_.advance_decode_think(&pending, 1);
                             pending = cg->sample_next(engine_, sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
