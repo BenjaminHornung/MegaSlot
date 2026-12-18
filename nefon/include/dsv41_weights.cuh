@@ -297,6 +297,8 @@ struct Dsv41LoadOptions {
     int engram_io_threads = 24;
     size_t engram_cache_rows = 16777216;  // ~4.4 GB bounded clock row cache
     int max_layers = -1;                  // -1 = all layers
+    bool enable_tp = false;               // 4-GPU Tensor Parallelism ([5,5,4,4]/[4,4,5,5]x128 alternating)
+    std::vector<float> layer_vram_weights; // optional per-layer Zipf VRAM weight (size num_layers)
     bool verbose = true;
 };
 
@@ -317,13 +319,40 @@ public:
     int layer_to_gpu_idx(int layer_id) const { return layer_gpu_idx_[layer_id]; }
     int layer_to_device(int layer_id) const { return gpus_[layer_gpu_idx_[layer_id]]; }
 
-    const __nv_bfloat16* embed_weight() const { return d_embed_bf16_; } // on GPU 0
-    const float* final_norm() const { return d_final_norm_f32_; }       // on last GPU
-    const Exl3Linear& lm_head() const { return head_; }                 // on last GPU
+    static constexpr int kTpRanks = 4;
+    // Alternating [5,5,4,4] (even layers) / [4,4,5,5] (odd layers) x 128 = 2304 -> exact 25.00% VRAM per GPU!
+    static inline int tp_inter_tiles(int layer_id, int rank) {
+        const bool odd = (layer_id & 1) != 0;
+        return odd ? ((rank < 2) ? 4 : 5) : ((rank < 2) ? 5 : 4);
+    }
+    static inline int tp_inter_size(int layer_id, int rank) { return tp_inter_tiles(layer_id, rank) * 128; }
+    static inline int tp_inter_offset(int layer_id, int rank) {
+        int off = 0;
+        for (int r = 0; r < rank; ++r) off += tp_inter_size(layer_id, r);
+        return off;
+    }
+    // 129,280 / 128 = 1010 = 253 + 253 + 252 + 252 -> [32384, 32384, 32256, 32256]
+    static inline int tp_vocab_size(int rank) { return (rank < 2 ? 253 : 252) * 128; }
+    static inline int tp_vocab_offset(int rank) {
+        int off = 0;
+        for (int r = 0; r < rank; ++r) off += tp_vocab_size(r);
+        return off;
+    }
 
-    const Dsv41DenseLayerWeights& layer(int li) const { return layers_[li]; }
-    const Dsv41DenseLayerWeights& mtp_layer(int mi) const { return mtp_layers_[mi]; }
-    int num_mtp_layers() const { return static_cast<int>(mtp_layers_.size()); }
+    bool is_tp() const { return tp_mode_; }
+    const __nv_bfloat16* embed_weight() const { return d_embed_bf16_; }
+    const __nv_bfloat16* host_embed_weight() const { return h_embed_bf16_; }
+    const float* final_norm() const { return d_final_norm_f32_; }
+    const Exl3Linear& lm_head() const { return head_; }
+    const float* tp_final_norm(int rank) const { return tp_final_norm_[rank]; }
+    const Exl3Linear& tp_lm_head(int rank) const { return tp_head_[rank]; }
+
+    const Dsv41DenseLayerWeights& layer(int li) const { return tp_mode_ ? tp_layers_[0][li] : layers_[li]; }
+    const Dsv41DenseLayerWeights& tp_layer(int rank, int li) const { return tp_layers_[rank][li]; }
+    const Dsv41DenseLayerWeights& mtp_layer(int mi) const { return tp_mode_ ? tp_mtp_layers_[0][mi] : mtp_layers_[mi]; }
+    const Dsv41DenseLayerWeights& tp_mtp_layer(int rank, int mi) const { return tp_mtp_layers_[rank][mi]; }
+    int num_mtp_layers() const { return static_cast<int>(tp_mode_ ? tp_mtp_layers_[0].size() : mtp_layers_.size()); }
+    static inline int tp_engram_owner(int engram_idx) { return (engram_idx == 0) ? 0 : 1; }
 
     Dsv41EngramReader& engram_reader() { return engram_reader_; }
     const Dsv41EngramReader& engram_reader() const { return engram_reader_; }
@@ -350,6 +379,7 @@ private:
         bool cuda_registered = false;
     };
 
+    void load_tp4(const std::string& model_dir, const SafetensorsLoader& st, const Dsv41LoadOptions& opts);
     void* alloc_host_pinned_slab(size_t bytes);
     void free_host_slabs();
 
@@ -363,8 +393,14 @@ private:
     const float* d_final_norm_f32_ = nullptr;
     Exl3Linear head_;
 
+    bool tp_mode_ = false;
     std::vector<Dsv41DenseLayerWeights> layers_;
     std::vector<Dsv41DenseLayerWeights> mtp_layers_;
+    std::vector<Dsv41DenseLayerWeights> tp_layers_[kTpRanks];
+    std::vector<Dsv41DenseLayerWeights> tp_mtp_layers_[kTpRanks];
+    Exl3Linear tp_head_[kTpRanks];
+    const float* tp_final_norm_[kTpRanks] = {};
+    const __nv_bfloat16* h_embed_bf16_ = nullptr;
 
     std::vector<HostSlab> host_slabs_;
     std::vector<uint8_t*> swap_bounce_pin_;

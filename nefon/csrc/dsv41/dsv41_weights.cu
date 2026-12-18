@@ -161,6 +161,127 @@ void copy_expert_blob(const SafetensorsLoader& st, const std::string& exp_pfx,
     cp(".w2.svh",     lay.off_w2_svh, lay.svh_out_bytes);
 }
 
+Exl3Linear upload_exl3_linear_slice(
+    const SafetensorsLoader& st, const std::string& prefix, StaticGpuArena& arena,
+    void* bounce, size_t bounce_cap, cudaStream_t s,
+    int full_in, int full_out, int in_beg, int in_len, int out_beg, int out_len
+) {
+    if (in_beg == 0 && in_len == full_in && out_beg == 0 && out_len == full_out) {
+        return upload_exl3_linear(st, prefix, arena, bounce, bounce_cap, s, full_in, full_out);
+    }
+    Exl3Linear w;
+    const auto& tinfo = st.get_info(prefix + ".trellis");
+    const int bits = dsv41_bits_from_last_dim(tinfo.shape[2]);
+    if (tinfo.shape[0] * 16 != full_in || tinfo.shape[1] * 16 != full_out) {
+        throw std::runtime_error("Dsv41Weights: slice shape mismatch for " + prefix);
+    }
+    const size_t tile_bytes = static_cast<size_t>(tinfo.shape[2]) * sizeof(uint16_t);
+    const size_t nt_full = static_cast<size_t>(full_out / 16);
+    const size_t kt0 = static_cast<size_t>(in_beg / 16);
+    const size_t kt_len = static_cast<size_t>(in_len / 16);
+    const size_t nt0 = static_cast<size_t>(out_beg / 16);
+    const size_t nt_len = static_cast<size_t>(out_len / 16);
+    const size_t tr_bytes = kt_len * nt_len * tile_bytes;
+
+    const uint8_t* raw_tr = static_cast<const uint8_t*>(st.raw_ptr(prefix + ".trellis"));
+    void* d_tr = arena.alloc(tr_bytes, (prefix + ".trellis").c_str(), 256);
+    if (nt0 == 0 && nt_len == nt_full) {
+        copy_raw_h2d(raw_tr + kt0 * nt_full * tile_bytes, d_tr, tr_bytes, bounce, bounce_cap, s);
+    } else {
+        std::vector<uint8_t> tmp(tr_bytes);
+        const size_t row_src = nt_full * tile_bytes;
+        const size_t row_dst = nt_len * tile_bytes;
+        for (size_t kt = 0; kt < kt_len; ++kt) {
+            std::memcpy(tmp.data() + kt * row_dst, raw_tr + (kt0 + kt) * row_src + nt0 * tile_bytes, row_dst);
+        }
+        copy_raw_h2d(tmp.data(), d_tr, tr_bytes, bounce, bounce_cap, s);
+    }
+    const size_t suh_bytes = static_cast<size_t>(in_len) * sizeof(uint16_t);
+    const size_t svh_bytes = static_cast<size_t>(out_len) * sizeof(uint16_t);
+    void* d_suh = arena.alloc(suh_bytes, (prefix + ".suh").c_str(), 256);
+    void* d_svh = arena.alloc(svh_bytes, (prefix + ".svh").c_str(), 256);
+    copy_raw_h2d(static_cast<const uint8_t*>(st.raw_ptr(prefix + ".suh")) + static_cast<size_t>(in_beg) * 2,
+                 d_suh, suh_bytes, bounce, bounce_cap, s);
+    copy_raw_h2d(static_cast<const uint8_t*>(st.raw_ptr(prefix + ".svh")) + static_cast<size_t>(out_beg) * 2,
+                 d_svh, svh_bytes, bounce, bounce_cap, s);
+    w.trellis = static_cast<const uint16_t*>(d_tr);
+    w.suh = static_cast<const half*>(d_suh);
+    w.svh = static_cast<const half*>(d_svh);
+    w.in_features = in_len;
+    w.out_features = out_len;
+    w.bits = bits;
+    return w;
+}
+
+void copy_expert_blob_slice(
+    const SafetensorsLoader& st, const std::string& exp_pfx,
+    int full_in, int full_inter, int inter_beg, int inter_len,
+    const Dsv41ExpertBlobLayout& lay, uint8_t* dst
+) {
+    auto cp_col_tr = [&](const std::string& suffix, size_t off) {
+        const auto& info = st.get_info(exp_pfx + suffix);
+        const size_t tile_b = static_cast<size_t>(info.shape[2]) * 2;
+        const size_t kt_len = static_cast<size_t>(full_in / 16);
+        const size_t nt_full = static_cast<size_t>(full_inter / 16);
+        const size_t nt0 = static_cast<size_t>(inter_beg / 16);
+        const size_t nt_len = static_cast<size_t>(inter_len / 16);
+        const uint8_t* src = static_cast<const uint8_t*>(st.raw_ptr(exp_pfx + suffix));
+        uint8_t* d = dst + off;
+        const size_t row_s = nt_full * tile_b;
+        const size_t row_d = nt_len * tile_b;
+        for (size_t kt = 0; kt < kt_len; ++kt) {
+            std::memcpy(d + kt * row_d, src + kt * row_s + nt0 * tile_b, row_d);
+        }
+    };
+    cp_col_tr(".w1.trellis", lay.off_w1_tr);
+    cp_col_tr(".w3.trellis", lay.off_w3_tr);
+    {
+        const auto& info = st.get_info(exp_pfx + ".w2.trellis");
+        const size_t tile_b = static_cast<size_t>(info.shape[2]) * 2;
+        const size_t nt_full = static_cast<size_t>(full_in / 16);
+        const size_t kt0 = static_cast<size_t>(inter_beg / 16);
+        const uint8_t* src = static_cast<const uint8_t*>(st.raw_ptr(exp_pfx + ".w2.trellis"));
+        std::memcpy(dst + lay.off_w2_tr, src + kt0 * nt_full * tile_b, lay.w2_tr_bytes);
+    }
+    std::memcpy(dst + lay.off_w1_suh, st.raw_ptr(exp_pfx + ".w1.suh"), lay.suh_in_bytes);
+    std::memcpy(dst + lay.off_w1_svh, static_cast<const uint8_t*>(st.raw_ptr(exp_pfx + ".w1.svh")) + static_cast<size_t>(inter_beg) * 2, lay.svh_inter_bytes);
+    std::memcpy(dst + lay.off_w3_suh, st.raw_ptr(exp_pfx + ".w3.suh"), lay.suh_in_bytes);
+    std::memcpy(dst + lay.off_w3_svh, static_cast<const uint8_t*>(st.raw_ptr(exp_pfx + ".w3.svh")) + static_cast<size_t>(inter_beg) * 2, lay.svh_inter_bytes);
+    std::memcpy(dst + lay.off_w2_suh, static_cast<const uint8_t*>(st.raw_ptr(exp_pfx + ".w2.suh")) + static_cast<size_t>(inter_beg) * 2, lay.suh_inter_bytes);
+    std::memcpy(dst + lay.off_w2_svh, st.raw_ptr(exp_pfx + ".w2.svh"), lay.svh_out_bytes);
+}
+
+void* upload_raw_slice(
+    const SafetensorsLoader& st, const std::string& name, StaticGpuArena& arena,
+    void* bounce, size_t bounce_cap, cudaStream_t s, size_t byte_off, size_t nbytes
+) {
+    void* d = arena.alloc(nbytes, name.c_str(), 256);
+    copy_raw_h2d(static_cast<const uint8_t*>(st.raw_ptr(name)) + byte_off, d, nbytes, bounce, bounce_cap, s);
+    return d;
+}
+
+float* upload_as_f32_slice(
+    const SafetensorsLoader& st, const std::string& name, StaticGpuArena& arena,
+    void* bounce, size_t bounce_cap, cudaStream_t s, size_t elem_off, size_t n
+) {
+    const auto& info = st.get_info(name);
+    std::vector<float> tmp(n);
+    const void* raw = st.raw_ptr(name);
+    if (info.dtype == "F32") {
+        std::memcpy(tmp.data(), static_cast<const float*>(raw) + elem_off, n * sizeof(float));
+    } else if (info.dtype == "BF16") {
+        const uint16_t* u = static_cast<const uint16_t*>(raw) + elem_off;
+        for (size_t i = 0; i < n; ++i) tmp[i] = bf16_bits_to_f32(u[i]);
+    } else {
+        const uint16_t* u = static_cast<const uint16_t*>(raw) + elem_off;
+        for (size_t i = 0; i < n; ++i) tmp[i] = fp16_bits_to_f32(u[i]);
+    }
+    float* d = arena.alloc_typed<float>(n, name.c_str(), 256);
+    copy_raw_h2d(tmp.data(), d, n * sizeof(float), bounce, bounce_cap, s);
+    return d;
+}
+
+
 } // namespace
 
 // ============================================================================
@@ -604,10 +725,18 @@ void Dsv41Weights::release() {
     swap_bounce_pin_.clear();
     arenas_.clear();
     free_host_slabs();
+    tp_mode_ = false;
     layers_.clear();
     mtp_layers_.clear();
+    for (int r = 0; r < kTpRanks; ++r) {
+        tp_layers_[r].clear();
+        tp_mtp_layers_[r].clear();
+        tp_head_[r] = {};
+        tp_final_norm_[r] = nullptr;
+    }
     layer_gpu_idx_.clear();
     d_embed_bf16_ = nullptr;
+    h_embed_bf16_ = nullptr;
     d_final_norm_f32_ = nullptr;
     head_ = {};
     vram_expert_count_ = 0;
@@ -619,6 +748,63 @@ size_t Dsv41Weights::promote_hot_experts(
     const std::function<void(int gi, int li, int e_hot, int e_cold)>& on_swap
 ) {
     if (max_swaps_per_layer <= 0 || vram_expert_count_ == 0 || host_expert_count_ == 0) return 0;
+    if (tp_mode_) {
+        const int nl = static_cast<int>(tp_layers_[0].size());
+        struct SwapPair { int li; int e_hot; int e_cold; };
+        std::vector<SwapPair> plan;
+        for (int li = 0; li < nl; ++li) {
+            const auto& lw0 = tp_layers_[0][li];
+            std::vector<int> cold_cands, vram_cands;
+            for (int e = 0; e < lw0.num_experts; ++e) {
+                if (lw0.expert_host_ptrs[e] != nullptr && lw0.expert_hits[e] > 0) cold_cands.push_back(e);
+                else if (lw0.expert_vram_ptrs[e] != nullptr) vram_cands.push_back(e);
+            }
+            if (cold_cands.empty() || vram_cands.empty()) continue;
+            std::sort(cold_cands.begin(), cold_cands.end(), [&](int a, int b) { return lw0.expert_hits[a] > lw0.expert_hits[b]; });
+            std::sort(vram_cands.begin(), vram_cands.end(), [&](int a, int b) { return lw0.expert_hits[a] < lw0.expert_hits[b]; });
+            const int lim = std::min(max_swaps_per_layer, static_cast<int>(std::min(cold_cands.size(), vram_cands.size())));
+            for (int k = 0; k < lim; ++k) {
+                if (lw0.expert_hits[cold_cands[k]] <= lw0.expert_hits[vram_cands[k]] + 1) break;
+                plan.push_back({li, cold_cands[k], vram_cands[k]});
+            }
+        }
+        if (plan.empty()) return 0;
+        if (swap_bounce_pin_.size() != kTpRanks) {
+            for (uint8_t* p : swap_bounce_pin_) if (p) cudaFreeHost(p);
+            swap_bounce_pin_.assign(kTpRanks, nullptr);
+            for (int r = 0; r < kTpRanks; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(gpus_[r]));
+                HF_CUDA_CHECK(cudaHostAlloc(&swap_bounce_pin_[r], 8ULL << 20, cudaHostAllocDefault));
+            }
+        }
+        std::vector<std::thread> ths;
+        for (int r = 0; r < kTpRanks; ++r) {
+            ths.emplace_back([&, r]() {
+                HF_CUDA_CHECK(cudaSetDevice(gpus_[r]));
+                cudaStream_t stream = nullptr;
+                HF_CUDA_CHECK(cudaStreamCreate(&stream));
+                uint8_t* bounce = swap_bounce_pin_[r];
+                for (const auto& sp : plan) {
+                    auto& lw = tp_layers_[r][sp.li];
+                    const size_t eb = lw.expert_layout.total_bytes;
+                    uint8_t* vptr = const_cast<uint8_t*>(lw.expert_vram_ptrs[sp.e_cold]);
+                    uint8_t* hptr = const_cast<uint8_t*>(lw.expert_host_ptrs[sp.e_hot]);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, eb, cudaMemcpyDeviceToHost, stream));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(vptr, hptr, eb, cudaMemcpyHostToDevice, stream));
+                    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::memcpy(hptr, bounce, eb);
+                    lw.expert_vram_ptrs[sp.e_hot] = vptr;
+                    lw.expert_host_ptrs[sp.e_hot] = nullptr;
+                    lw.expert_host_ptrs[sp.e_cold] = hptr;
+                    lw.expert_vram_ptrs[sp.e_cold] = nullptr;
+                    if (on_swap) on_swap(r, sp.li, sp.e_hot, sp.e_cold);
+                }
+                HF_CUDA_CHECK(cudaStreamDestroy(stream));
+            });
+        }
+        for (auto& th : ths) th.join();
+        return plan.size();
+    }
     const int ng = static_cast<int>(gpus_.size());
     std::atomic<size_t> total_swaps{0};
     std::vector<std::thread> ths;
@@ -685,6 +871,359 @@ size_t Dsv41Weights::total_vram_used_bytes() const {
     return tot;
 }
 
+
+void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoader& st, const Dsv41LoadOptions& opts) {
+    const auto t0 = std::chrono::steady_clock::now();
+    tp_mode_ = true;
+    constexpr int ng = kTpRanks;
+    const int nl = cfg_.num_hidden_layers;
+    const int n_mtp = opts.load_mtp ? cfg_.num_nextn_predict_layers : 0;
+
+    for (int r = 0; r < ng; ++r) {
+        tp_layers_[r].resize(nl);
+        tp_mtp_layers_[r].resize(n_mtp);
+    }
+
+    // 1. Keep embed.weight in pinned host RAM (1.32 GiB saved from GPU VRAM -> +105 VRAM experts!)
+    {
+        const auto& einfo = st.get_info("embed.weight");
+        void* p = alloc_host_pinned_slab(einfo.nbytes);
+        std::memcpy(p, st.raw_ptr("embed.weight"), einfo.nbytes);
+        h_embed_bf16_ = static_cast<const __nv_bfloat16*>(p);
+    }
+
+    // 2. Discover per-rank sharded expert blob layouts
+    for (int li = 0; li < nl; ++li) {
+        const std::string ep0 = "layers." + std::to_string(li) + ".ffn.experts.0";
+        const int bw1 = dsv41_bits_from_last_dim(st.get_info(ep0 + ".w1.trellis").shape[2]);
+        const int bw3 = dsv41_bits_from_last_dim(st.get_info(ep0 + ".w3.trellis").shape[2]);
+        const int bw2 = dsv41_bits_from_last_dim(st.get_info(ep0 + ".w2.trellis").shape[2]);
+        for (int r = 0; r < ng; ++r) {
+            auto& lw = tp_layers_[r][li];
+            lw.layer_id = li;
+            lw.gpu_idx = r;
+            lw.device_id = gpus_[r];
+            lw.num_experts = cfg_.n_routed_experts;
+            lw.expert_layout = Dsv41ExpertBlobLayout::make(cfg_.hidden_size, tp_inter_size(li, r), bw1, bw3, bw2);
+            lw.expert_vram_ptrs.assign(lw.num_experts, nullptr);
+            lw.expert_host_ptrs.assign(lw.num_experts, nullptr);
+            lw.expert_hits.assign(lw.num_experts, 0);
+        }
+    }
+    for (int mi = 0; mi < n_mtp; ++mi) {
+        const std::string ep0 = "mtp." + std::to_string(mi) + ".ffn.experts.0";
+        const int bw1 = dsv41_bits_from_last_dim(st.get_info(ep0 + ".w1.trellis").shape[2]);
+        const int bw3 = dsv41_bits_from_last_dim(st.get_info(ep0 + ".w3.trellis").shape[2]);
+        const int bw2 = dsv41_bits_from_last_dim(st.get_info(ep0 + ".w2.trellis").shape[2]);
+        for (int r = 0; r < ng; ++r) {
+            auto& mw = tp_mtp_layers_[r][mi];
+            mw.layer_id = nl + mi;
+            mw.gpu_idx = r;
+            mw.device_id = gpus_[r];
+            mw.num_experts = cfg_.dspark_n_routed_experts;
+            mw.expert_layout = Dsv41ExpertBlobLayout::make(cfg_.hidden_size, tp_inter_size(nl + mi, r), bw1, bw3, bw2);
+            mw.expert_vram_ptrs.assign(mw.num_experts, nullptr);
+            mw.expert_host_ptrs.assign(mw.num_experts, nullptr);
+        }
+    }
+
+    auto load_dense_tp = [&](int r, Dsv41DenseLayerWeights& lw, const std::string& pfx, int lid, bool is_mtp,
+                             void* bounce, size_t bounce_cap, cudaStream_t stream) {
+        StaticGpuArena& arena = *arenas_[r];
+        const int H = cfg_.hidden_size;
+        const int hc = cfg_.hc_mult;
+        const int q_a_dim = cfg_.q_lora_rank;
+        const int kv_a_dim = cfg_.head_dim;
+        const int nh = cfg_.num_attention_heads;
+        const int nh_r = nh / ng;
+        const int hd = cfg_.head_dim;
+        const int og_r = cfg_.o_groups / ng;
+        const int slice_out = cfg_.o_lora_rank;
+        const int inter = cfg_.moe_intermediate_size;
+        const int inter_r = tp_inter_size(lid, r);
+        const int inter_off = tp_inter_offset(lid, r);
+
+        lw.attn_norm = upload_as_f32(st, pfx + "attn_norm.weight", arena, bounce, bounce_cap, stream);
+        lw.ffn_norm  = upload_as_f32(st, pfx + "ffn_norm.weight", arena, bounce, bounce_cap, stream);
+        lw.hc_attn_base  = upload_as_f32(st, pfx + "hc_attn_base", arena, bounce, bounce_cap, stream);
+        lw.hc_attn_fn    = upload_as_f32(st, pfx + "hc_attn_fn", arena, bounce, bounce_cap, stream);
+        lw.hc_attn_scale = upload_as_f32(st, pfx + "hc_attn_scale", arena, bounce, bounce_cap, stream);
+        lw.hc_ffn_base   = upload_as_f32(st, pfx + "hc_ffn_base", arena, bounce, bounce_cap, stream);
+        lw.hc_ffn_fn     = upload_as_f32(st, pfx + "hc_ffn_fn", arena, bounce, bounce_cap, stream);
+        lw.hc_ffn_scale  = upload_as_f32(st, pfx + "hc_ffn_scale", arena, bounce, bounce_cap, stream);
+
+        lw.attn_sink = upload_as_f32_slice(st, pfx + "attn.attn_sink", arena, bounce, bounce_cap, stream,
+                                           static_cast<size_t>(r) * nh_r, nh_r);
+        lw.q_norm    = upload_as_f32(st, pfx + "attn.q_norm.weight", arena, bounce, bounce_cap, stream);
+        lw.kv_norm   = upload_as_f32(st, pfx + "attn.kv_norm.weight", arena, bounce, bounce_cap, stream);
+
+        lw.wq_a = upload_exl3_linear(st, pfx + "attn.wq_a", arena, bounce, bounce_cap, stream, H, q_a_dim);
+        lw.wq_b = upload_exl3_linear_slice(st, pfx + "attn.wq_b", arena, bounce, bounce_cap, stream,
+                                           q_a_dim, nh * hd, 0, q_a_dim, r * nh_r * hd, nh_r * hd);
+        lw.wkv  = upload_exl3_linear(st, pfx + "attn.wkv", arena, bounce, bounce_cap, stream, H, kv_a_dim);
+        for (int g = 0; g < og_r; ++g) {
+            lw.wo_a[g] = upload_exl3_linear(st, pfx + "attn.wo_a.slice." + std::to_string(r * og_r + g),
+                                            arena, bounce, bounce_cap, stream, (nh / cfg_.o_groups) * hd, slice_out);
+        }
+        lw.wo_b = upload_exl3_linear_slice(st, pfx + "attn.wo_b", arena, bounce, bounce_cap, stream,
+                                           cfg_.o_groups * slice_out, H, r * og_r * slice_out, og_r * slice_out, 0, H);
+
+        if (!is_mtp && cfg_.is_kv_source(lid)) {
+            lw.compressor.present = true;
+            lw.compressor.ratio = cfg_.ratio_for_layer(lid);
+            const std::string cpfx = pfx + "attn.compressor.";
+            lw.compressor.ape  = upload_as_f32(st, cpfx + "ape", arena, bounce, bounce_cap, stream);
+            lw.compressor.norm = upload_as_f32(st, cpfx + "norm.weight", arena, bounce, bounce_cap, stream);
+            lw.compressor.wkv  = static_cast<const half*>(upload_raw_tensor(st, cpfx + "wkv.weight", arena, bounce, bounce_cap, stream));
+            if (st.has_tensor(cpfx + "wgate.weight")) {
+                lw.compressor.wgate = static_cast<const half*>(upload_raw_tensor(st, cpfx + "wgate.weight", arena, bounce, bounce_cap, stream));
+            }
+        }
+        if (!is_mtp && cfg_.is_index_source(lid)) {
+            lw.indexer.present = true;
+            lw.indexer.owns_kv = cfg_.is_kv_source(lid);
+            const std::string ipfx = pfx + "attn.indexer.";
+            lw.indexer.wq_b = upload_exl3_linear(st, ipfx + "wq_b", arena, bounce, bounce_cap, stream,
+                                                 q_a_dim, cfg_.index_n_heads * cfg_.index_head_dim);
+            lw.indexer.weights_proj = static_cast<const half*>(upload_raw_tensor(st, ipfx + "weights_proj.weight", arena, bounce, bounce_cap, stream));
+            if (lw.indexer.owns_kv) {
+                lw.indexer.k_norm = upload_as_f32(st, ipfx + "k_norm.weight", arena, bounce, bounce_cap, stream);
+                lw.indexer.wk = static_cast<const half*>(upload_raw_tensor(st, ipfx + "wk.weight", arena, bounce, bounce_cap, stream));
+            }
+        }
+        if (!is_mtp) {
+            for (int ei = 0; ei < static_cast<int>(cfg_.engram_layer_ids.size()); ++ei) {
+                if (cfg_.engram_layer_ids[ei] == lid && r == tp_engram_owner(ei)) {
+                    lw.engram.present = true;
+                    lw.engram.engram_idx = ei;
+                    const std::string epfx = pfx + "engram.";
+                    const size_t n_qk = static_cast<size_t>(hc) * H;
+                    const uint16_t* q_u = static_cast<const uint16_t*>(st.raw_ptr(epfx + "q_weight"));
+                    const uint16_t* k_u = static_cast<const uint16_t*>(st.raw_ptr(epfx + "k_weight"));
+                    std::vector<float> qk(n_qk);
+                    for (size_t i = 0; i < n_qk; ++i) qk[i] = bf16_bits_to_f32(q_u[i]) * bf16_bits_to_f32(k_u[i]);
+                    float* d_qk = arena.alloc_typed<float>(n_qk, "engram_qk_prod", 256);
+                    copy_raw_h2d(qk.data(), d_qk, n_qk * sizeof(float), bounce, bounce_cap, stream);
+                    lw.engram.qk_prod = d_qk;
+                    lw.engram.wkv = static_cast<const half*>(upload_raw_tensor(st, epfx + "wkv.weight", arena, bounce, bounce_cap, stream));
+                }
+            }
+        }
+
+        lw.gate_weight = static_cast<const half*>(upload_raw_tensor(st, pfx + "ffn.gate.weight", arena, bounce, bounce_cap, stream));
+        lw.gate_bias   = upload_as_f32(st, pfx + "ffn.gate.bias", arena, bounce, bounce_cap, stream);
+        lw.shared_w1   = upload_exl3_linear_slice(st, pfx + "ffn.shared_experts.w1", arena, bounce, bounce_cap, stream,
+                                                  H, inter, 0, H, inter_off, inter_r);
+        lw.shared_w3   = upload_exl3_linear_slice(st, pfx + "ffn.shared_experts.w3", arena, bounce, bounce_cap, stream,
+                                                  H, inter, 0, H, inter_off, inter_r);
+        lw.shared_w2   = upload_exl3_linear_slice(st, pfx + "ffn.shared_experts.w2", arena, bounce, bounce_cap, stream,
+                                                  inter, H, inter_off, inter_r, 0, H);
+
+        if (is_mtp && st.has_tensor(pfx + "main_norm.weight")) {
+            lw.main_norm = upload_as_f32(st, pfx + "main_norm.weight", arena, bounce, bounce_cap, stream);
+            lw.main_proj = upload_exl3_linear(st, pfx + "main_proj", arena, bounce, bounce_cap, stream,
+                                              (cfg_.hc_mult - 1) * H, H);
+        }
+        if (is_mtp && st.has_tensor(pfx + "norm.weight")) {
+            lw.mtp_norm = upload_as_f32(st, pfx + "norm.weight", arena, bounce, bounce_cap, stream);
+            if (st.has_tensor(pfx + "confidence_head.proj.weight")) {
+                lw.confidence_proj = static_cast<const half*>(upload_raw_tensor(st, pfx + "confidence_head.proj.weight", arena, bounce, bounce_cap, stream));
+            }
+            if (st.has_tensor(pfx + "markov_head.markov_w1.weight")) {
+                lw.markov_w1 = static_cast<const __nv_bfloat16*>(upload_raw_tensor(st, pfx + "markov_head.markov_w1.weight", arena, bounce, bounce_cap, stream));
+                const int mr = cfg_.dspark_markov_rank;
+                const size_t vo = static_cast<size_t>(tp_vocab_offset(r)) * mr * sizeof(uint16_t);
+                const size_t vb = static_cast<size_t>(tp_vocab_size(r)) * mr * sizeof(uint16_t);
+                lw.markov_w2 = static_cast<const half*>(upload_raw_slice(st, pfx + "markov_head.markov_w2.weight", arena, bounce, bounce_cap, stream, vo, vb));
+            }
+        }
+    };
+
+    // 3. Parallel upload of dense trunk + sharded lm_head + MTP across all 4 GPUs
+    {
+        std::vector<std::thread> ths;
+        for (int r = 0; r < ng; ++r) {
+            ths.emplace_back([&, r]() {
+                HF_CUDA_CHECK(cudaSetDevice(gpus_[r]));
+                cudaStream_t stream = nullptr;
+                HF_CUDA_CHECK(cudaStreamCreate(&stream));
+                constexpr size_t kBounce = 32ULL << 20;
+                void* bounce = nullptr;
+                HF_CUDA_CHECK(cudaHostAlloc(&bounce, kBounce, cudaHostAllocDefault));
+                for (int li = 0; li < nl; ++li) {
+                    load_dense_tp(r, tp_layers_[r][li], "layers." + std::to_string(li) + ".", li, false, bounce, kBounce, stream);
+                }
+                tp_final_norm_[r] = upload_as_f32(st, "norm.weight", *arenas_[r], bounce, kBounce, stream);
+                tp_head_[r] = upload_exl3_linear_slice(st, "head", *arenas_[r], bounce, kBounce, stream,
+                                                       cfg_.hidden_size, cfg_.vocab_size,
+                                                       0, cfg_.hidden_size, tp_vocab_offset(r), tp_vocab_size(r));
+                for (int mi = 0; mi < n_mtp; ++mi) {
+                    load_dense_tp(r, tp_mtp_layers_[r][mi], "mtp." + std::to_string(mi) + ".", nl + mi, true, bounce, kBounce, stream);
+                }
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                HF_CUDA_CHECK(cudaFreeHost(bounce));
+                HF_CUDA_CHECK(cudaStreamDestroy(stream));
+            });
+        }
+        for (auto& th : ths) th.join();
+    }
+
+    // 4. Routed experts: 100% MTP in VRAM, then uniform (or Zipf-weighted) across all 40 layers
+    if (opts.load_routed_experts) {
+        size_t avail[ng];
+        for (int r = 0; r < ng; ++r) {
+            size_t a = arenas_[r]->remaining();
+            a = static_cast<size_t>(static_cast<double>(a) * std::clamp(opts.vram_experts_frac, 0.0, 1.0));
+            for (int mi = 0; mi < n_mtp; ++mi) {
+                const size_t mb = static_cast<size_t>(tp_mtp_layers_[r][mi].num_experts) * tp_mtp_layers_[r][mi].expert_layout.total_bytes;
+                a = (a > mb) ? (a - mb) : 0;
+            }
+            avail[r] = a;
+        }
+        std::vector<double> lw_wt(nl, 1.0);
+        if (static_cast<int>(opts.layer_vram_weights.size()) == nl) {
+            for (int li = 0; li < nl; ++li) lw_wt[li] = std::max(0.1, static_cast<double>(opts.layer_vram_weights[li]));
+        }
+        double lo = 0.0, hi = static_cast<double>(cfg_.n_routed_experts) * 10.0;
+        for (int it = 0; it < 40; ++it) {
+            double mid = 0.5 * (lo + hi);
+            bool fits = true;
+            for (int r = 0; r < ng && fits; ++r) {
+                size_t used = 0;
+                for (int li = 0; li < nl; ++li) {
+                    int cnt = std::clamp(static_cast<int>(std::floor(mid * lw_wt[li])), 0, tp_layers_[r][li].num_experts);
+                    used += static_cast<size_t>(cnt) * tp_layers_[r][li].expert_layout.total_bytes;
+                }
+                if (used > avail[r]) fits = false;
+            }
+            if (fits) lo = mid; else hi = mid;
+        }
+        std::vector<int> vcnt(nl, 0);
+        for (int li = 0; li < nl; ++li) {
+            vcnt[li] = std::clamp(static_cast<int>(std::floor(lo * lw_wt[li])), 0, cfg_.n_routed_experts);
+        }
+
+        struct VramJob { int id; int e; uint8_t* dst; };
+        struct HostJob { int li; int r; int e; size_t sidx; size_t soff; };
+        std::vector<VramJob> vjobs[ng];
+        std::vector<HostJob> hjobs;
+
+        for (int mi = 0; mi < n_mtp; ++mi) {
+            for (int e = 0; e < tp_mtp_layers_[0][mi].num_experts; ++e) {
+                for (int r = 0; r < ng; ++r) {
+                    const size_t eb = tp_mtp_layers_[r][mi].expert_layout.total_bytes;
+                    uint8_t* dp = static_cast<uint8_t*>(arenas_[r]->alloc(eb, "tp_mtp_exp", 256));
+                    tp_mtp_layers_[r][mi].expert_vram_ptrs[e] = dp;
+                    vjobs[r].push_back({-1 - mi, e, dp});
+                }
+                ++vram_expert_count_;
+            }
+        }
+
+        constexpr size_t kMaxSlabBytes = 2ULL << 30;
+        std::vector<size_t> slab_sizes;
+        size_t cur_sb = 0;
+        for (int li = 0; li < nl; ++li) {
+            for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                bool can_vram = (e < vcnt[li]);
+                for (int r = 0; r < ng && can_vram; ++r) {
+                    if (arenas_[r]->remaining() < tp_layers_[r][li].expert_layout.total_bytes) can_vram = false;
+                }
+                if (can_vram) {
+                    for (int r = 0; r < ng; ++r) {
+                        const size_t eb = tp_layers_[r][li].expert_layout.total_bytes;
+                        uint8_t* dp = static_cast<uint8_t*>(arenas_[r]->alloc(eb, "tp_vram_exp", 256));
+                        tp_layers_[r][li].expert_vram_ptrs[e] = dp;
+                        vjobs[r].push_back({li, e, dp});
+                    }
+                    ++vram_expert_count_;
+                } else {
+                    for (int r = 0; r < ng; ++r) {
+                        const size_t eb = tp_layers_[r][li].expert_layout.total_bytes;
+                        if (cur_sb + eb > kMaxSlabBytes && cur_sb > 0) {
+                            slab_sizes.push_back(cur_sb);
+                            cur_sb = 0;
+                        }
+                        hjobs.push_back({li, r, e, slab_sizes.size(), cur_sb});
+                        cur_sb += eb;
+                    }
+                    ++host_expert_count_;
+                }
+            }
+        }
+        if (cur_sb > 0) slab_sizes.push_back(cur_sb);
+        std::vector<uint8_t*> slab_bases;
+        for (size_t sb : slab_sizes) slab_bases.push_back(static_cast<uint8_t*>(alloc_host_pinned_slab(sb)));
+        for (const auto& hj : hjobs) {
+            tp_layers_[hj.r][hj.li].expert_host_ptrs[hj.e] = slab_bases[hj.sidx] + hj.soff;
+        }
+
+        std::vector<std::thread> ths;
+        for (int r = 0; r < ng; ++r) {
+            ths.emplace_back([&, r]() {
+                HF_CUDA_CHECK(cudaSetDevice(gpus_[r]));
+                cudaStream_t stream = nullptr;
+                HF_CUDA_CHECK(cudaStreamCreate(&stream));
+                constexpr size_t kMaxEb = 8ULL << 20;
+                uint8_t* bounce[2] = {};
+                cudaEvent_t ev[2] = {};
+                for (int b = 0; b < 2; ++b) {
+                    HF_CUDA_CHECK(cudaHostAlloc(&bounce[b], kMaxEb, cudaHostAllocDefault));
+                    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming));
+                }
+                int slot = 0;
+                for (const auto& vj : vjobs[r]) {
+                    HF_CUDA_CHECK(cudaEventSynchronize(ev[slot]));
+                    const int lid = (vj.id >= 0) ? vj.id : (nl + (-1 - vj.id));
+                    const auto& lay = (vj.id >= 0) ? tp_layers_[r][vj.id].expert_layout : tp_mtp_layers_[r][-1 - vj.id].expert_layout;
+                    const std::string pfx = (vj.id >= 0)
+                        ? ("layers." + std::to_string(vj.id) + ".ffn.experts." + std::to_string(vj.e))
+                        : ("mtp." + std::to_string(-1 - vj.id) + ".ffn.experts." + std::to_string(vj.e));
+                    copy_expert_blob_slice(st, pfx, cfg_.hidden_size, cfg_.moe_intermediate_size,
+                                           tp_inter_offset(lid, r), tp_inter_size(lid, r), lay, bounce[slot]);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(vj.dst, bounce[slot], lay.total_bytes, cudaMemcpyHostToDevice, stream));
+                    HF_CUDA_CHECK(cudaEventRecord(ev[slot], stream));
+                    slot ^= 1;
+                }
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                for (int b = 0; b < 2; ++b) { cudaEventDestroy(ev[b]); cudaFreeHost(bounce[b]); }
+                HF_CUDA_CHECK(cudaStreamDestroy(stream));
+            });
+        }
+        std::atomic<size_t> next_hj{0};
+        for (int ti = 0; ti < 20; ++ti) {
+            ths.emplace_back([&]() {
+                while (true) {
+                    size_t idx = next_hj.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= hjobs.size()) break;
+                    const auto& hj = hjobs[idx];
+                    auto& lw = tp_layers_[hj.r][hj.li];
+                    uint8_t* dst = const_cast<uint8_t*>(lw.expert_host_ptrs[hj.e]);
+                    copy_expert_blob_slice(st, "layers." + std::to_string(hj.li) + ".ffn.experts." + std::to_string(hj.e),
+                                           cfg_.hidden_size, cfg_.moe_intermediate_size,
+                                           tp_inter_offset(hj.li, hj.r), tp_inter_size(hj.li, hj.r),
+                                           lw.expert_layout, dst);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+    }
+
+    for (auto& a : arenas_) a->freeze();
+    if (opts.load_engram) engram_reader_.open(model_dir, cfg_, opts.engram_io_threads, opts.engram_cache_rows);
+
+    if (opts.verbose) {
+        size_t hp_used_b = 0;
+        for (const auto& s : host_slabs_) if (s.hugetlb) hp_used_b += s.bytes;
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("[Dsv41Weights TP=4] Loaded across 4 GPUs in %.2f s: VRAM=%.2f GiB, HostPinned=%.2f GiB (HugeTLB=%.2f GiB), "
+                    "experts(vram=%zu, host=%zu), mtp=%d\n",
+                    dt, total_vram_used_bytes() / (1024.0 * 1024.0 * 1024.0),
+                    total_host_pinned_bytes_ / (1024.0 * 1024.0 * 1024.0), hp_used_b / (1024.0 * 1024.0 * 1024.0),
+                    vram_expert_count_, host_expert_count_, n_mtp);
+    }
+}
+
 void Dsv41Weights::load(const std::string& model_dir, const Dsv41LoadOptions& opts) {
     const auto t0 = std::chrono::steady_clock::now();
     release();
@@ -749,7 +1288,11 @@ void Dsv41Weights::load(const std::string& model_dir, const Dsv41LoadOptions& op
         arenas_[gi]->init(dev, target, 128ULL << 20);
     }
 
-    layers_.resize(cfg_.num_hidden_layers);
+    if (opts.enable_tp && ng == kTpRanks) {
+        load_tp4(model_dir, st, opts);
+        return;
+    }
+        layers_.resize(cfg_.num_hidden_layers);
     const int n_mtp = opts.load_mtp ? cfg_.num_nextn_predict_layers : 0;
     mtp_layers_.resize(n_mtp);
 
