@@ -1036,6 +1036,14 @@ int main() {
     test_min_vram_opt_in_cli();
     test_web_ui_telemetry();
     test_lora_cli();
+    {
+        const char* av1[] = {"nefon-serve", "--model", "m"};
+        auto o1 = parse_serve_cli(3, const_cast<char**>(av1));
+        check(o1.enable_dflash2 == true, "CLI enable_dflash2 defaults to true");
+        const char* av2[] = {"nefon-serve", "--model", "m", "--no-dflash2"};
+        auto o2 = parse_serve_cli(4, const_cast<char**>(av2));
+        check(o2.enable_dflash2 == false, "CLI --no-dflash2 disables enable_dflash2");
+    }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

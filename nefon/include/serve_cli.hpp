@@ -44,6 +44,7 @@ struct ServeCliOptions {
     float moe_tail_skip = 0.0f;         // 0.0 = 100% lossless; e.g. 0.06 skips cold VRAM misses with weight < 0.06
     std::string hc_quant = "q8";        // "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
+    bool enable_dflash2 = true;         // Auto-enable DFlash-2 when available (--no-dflash2 to disable)
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
 };
@@ -174,6 +175,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
+        else if (a == "--no-dflash2") { opt.enable_dflash2 = false; }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
         else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
         else if (a == "--photon") { opt.ecfg.load_photon = true; opt.ecfg.photon_path = next(); }
@@ -381,7 +383,7 @@ inline void print_serve_usage() {
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--no-ngram-draft] "
-                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
+                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--no-dflash2] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "

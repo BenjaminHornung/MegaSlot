@@ -197,35 +197,11 @@ int main(int argc, char** argv) {
             if (opt.ecfg.max_batch_slots > 0) {
                 mopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 32);
             }
-            if (std::getenv("NEFON_MUSE_DFLASH2") != nullptr || !opt.draft_model_path.empty()) {
-                mopt.reserve_vram_mib = 3072;
-            }
-            mopt.prefix_ring_bytes  = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
-            mopt.prefix_spill_dir   = opt.ecfg.prefix_spill_dir;
-            mopt.prefix_spill_bytes = opt.ecfg.prefix_spill_gib << 30;
-            mopt.lora_dir           = opt.ecfg.lora_dir;
-            mopt.lora_scale         = opt.ecfg.lora_scale;
-            engine.init(opt.model_dir, mopt);
-
-            std::string session_file;
-            if (opt.ecfg.session_resume) {
-                session_file = !opt.ecfg.prefix_ring_file.empty()
-                    ? opt.ecfg.prefix_ring_file
-                    : (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/nefon/muse_glimmer_session.bin");
-                (void)engine.load_session(session_file);
-            }
-
-            muse_glimmer::MuseGlimmerTokenizer tok;
-            if (engine.is_exl3()) {
-                tok.load_from_hf_dir(resolve_inkling2_model_path(opt.model_dir));
-            } else {
-                tok.load_from_gguf(engine.gguf());
-            }
-
-            muse_glimmer::MuseGlimmerDFlash2 dflash;
-            muse_glimmer::MuseGlimmerDFlash2* dflash_ptr = nullptr;
-            if (std::getenv("NEFON_MUSE_DFLASH2") != nullptr || !opt.draft_model_path.empty()) {
-                std::string df2_path = opt.draft_model_path;
+            const char* env_df2 = std::getenv("NEFON_MUSE_DFLASH2");
+            const bool want_dflash2 = opt.enable_dflash2 && !(env_df2 && env_df2[0] == '0');
+            std::string df2_path;
+            if (want_dflash2) {
+                df2_path = opt.draft_model_path;
                 if (df2_path.empty()) {
                     std::error_code ec;
                     std::filesystem::path mpath(opt.model_dir);
@@ -255,10 +231,40 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!df2_path.empty() && std::filesystem::exists(df2_path)) {
-                    dflash.init(df2_path, engine);
-                    dflash_ptr = &dflash;
+                if (!df2_path.empty() && !std::filesystem::exists(df2_path)) {
+                    df2_path.clear();
                 }
+            }
+            if (!df2_path.empty()) {
+                mopt.reserve_vram_mib = std::max<size_t>(mopt.reserve_vram_mib, 3072);
+            }
+            mopt.prefix_ring_bytes  = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
+            mopt.prefix_spill_dir   = opt.ecfg.prefix_spill_dir;
+            mopt.prefix_spill_bytes = opt.ecfg.prefix_spill_gib << 30;
+            mopt.lora_dir           = opt.ecfg.lora_dir;
+            mopt.lora_scale         = opt.ecfg.lora_scale;
+            engine.init(opt.model_dir, mopt);
+
+            std::string session_file;
+            if (opt.ecfg.session_resume) {
+                session_file = !opt.ecfg.prefix_ring_file.empty()
+                    ? opt.ecfg.prefix_ring_file
+                    : (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/nefon/muse_glimmer_session.bin");
+                (void)engine.load_session(session_file);
+            }
+
+            muse_glimmer::MuseGlimmerTokenizer tok;
+            if (engine.is_exl3()) {
+                tok.load_from_hf_dir(resolve_inkling2_model_path(opt.model_dir));
+            } else {
+                tok.load_from_gguf(engine.gguf());
+            }
+
+            muse_glimmer::MuseGlimmerDFlash2 dflash;
+            muse_glimmer::MuseGlimmerDFlash2* dflash_ptr = nullptr;
+            if (!df2_path.empty()) {
+                dflash.init(df2_path, engine);
+                dflash_ptr = &dflash;
             }
 
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
