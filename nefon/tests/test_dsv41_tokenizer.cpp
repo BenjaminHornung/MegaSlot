@@ -149,6 +149,20 @@ int main(int argc, char** argv) {
         } catch (const std::invalid_argument&) { threw = true; }
         check(threw, "raw <｜deepseek_image｜> inside user text is rejected");
     }
+    {
+        hf::dsv41::Dsv41ChatMessage sm, dm, um;
+        sm.role = "system"; sm.content = "Follow instructions.\n\nBe concise.";
+        dm.role = "developer"; dm.content = sm.content;
+        um.role = "user"; um.content = "Hello";
+        auto es = tok.encode_chat({sm, um});
+        auto ed = tok.encode_chat({dm, um});
+        check(es.token_ids == ed.token_ids && es.system_prefix_tokens == ed.system_prefix_tokens && es.system_prefix_tokens > 0,
+              "developer role matches system tokens and prefix boundary");
+        const std::string jdev = R"({"messages":[{"role":"developer","content":[{"type":"text","text":"Follow instructions."},{"type":"text","text":"Be concise."}]},{"role":"user","content":"Hello"}]})";
+        auto ej = tok.encode_chat_json(jdev, "thinking", true);
+        check(ej.token_ids == es.token_ids && ej.system_prefix_tokens == es.system_prefix_tokens,
+              "developer role array text blocks match system string");
+    }
     // Verify all official encoding/tests/test_input_{1..5}.json -> test_output_{1..5}.txt byte-for-byte
     for (int fi = 1; fi <= 5; ++fi) {
         const std::string ip = model_dir + "/encoding/tests/test_input_" + std::to_string(fi) + ".json";

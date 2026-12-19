@@ -1198,7 +1198,7 @@ void launch_exl3_linear_prefill(
         int want = std::min(16, (82 + base_ctas - 1) / base_ctas);
         const size_t x_used = input_prerotated ? 0ULL : (static_cast<size_t>(M) * w.in_features * sizeof(half) + 4096ULL);
         const size_t one_p = static_cast<size_t>(M) * w.out_features * sizeof(float);
-        while (want > 1 && (k_tiles < want * 2 || x_used + static_cast<size_t>(want) * one_p > (60ULL << 20))) {
+        while (want > 1 && (k_tiles < want * 2 || x_used + static_cast<size_t>(want) * one_p > (28ULL << 20))) {
             --want;
         }
         if (want >= 2) split_k = want;

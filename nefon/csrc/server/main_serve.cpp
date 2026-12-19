@@ -85,7 +85,8 @@ int main(int argc, char** argv) {
             }
             dopt.enable_dspark = (std::getenv("NEFON_NO_DSPARK") == nullptr);
             dopt.enable_photon = (opt.prefill_profile != "default" &&
-                                  opt.prefill_profile != "exact");
+                                  opt.prefill_profile != "exact" &&
+                                  opt.prefill_profile != "lossless");
             if (opt.photon_compress > 0) dopt.photon_compress = opt.photon_compress;
             if (opt.photon_threshold_explicit && opt.ecfg.photon_threshold >= 512) {
                 dopt.photon_min_tokens = opt.ecfg.photon_threshold;
