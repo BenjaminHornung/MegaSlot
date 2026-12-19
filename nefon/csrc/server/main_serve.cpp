@@ -11,8 +11,10 @@
 #include "qwen4exp_draft.hpp"
 #include "qwen4exp_engine.hpp"
 #include "qwen4exp_http_server.hpp"
+#if defined(NEFON_HAS_DSV41)
 #include "dsv41_engine.hpp"
 #include "dsv41_http_server.hpp"
+#endif
 
 #include <csignal>
 #include <cstdio>
@@ -28,7 +30,9 @@ using namespace hf;
 static OpenAiHttpServer* g_server = nullptr;
 static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
 static qwen4exp::Qwen4ExpHttpServer* g_qwen4exp_server = nullptr;
+#if defined(NEFON_HAS_DSV41)
 static dsv41::Dsv41HttpServer* g_dsv41_server = nullptr;
+#endif
 static volatile sig_atomic_t g_signal_count = 0;
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
@@ -38,7 +42,9 @@ static void on_signal(int sig) {
     if (g_server) g_server->stop();
     if (g_inkling2_server) g_inkling2_server->stop();
     if (g_qwen4exp_server) g_qwen4exp_server->stop();
+#if defined(NEFON_HAS_DSV41)
     if (g_dsv41_server) g_dsv41_server->stop();
+#endif
 }
 
 int main(int argc, char** argv) {
@@ -72,6 +78,7 @@ int main(int argc, char** argv) {
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
         if (arch == ModelArch::DeepSeekV41) {
+#if defined(NEFON_HAS_DSV41)
             dsv41::Dsv41Engine engine;
             dsv41::Dsv41EngineOptions dopt;
             if (opt.scfg.max_context_override > 0) {
@@ -122,6 +129,10 @@ int main(int argc, char** argv) {
             server.run();
             g_dsv41_server = nullptr;
             return 0;
+#else
+            std::fprintf(stderr, "Error: DeepSeek-V4.1 backend requires a CUDA build (reconfigure with -DNEFON_USE_HIP=OFF).\n");
+            return 1;
+#endif
         }
 
         if (arch == ModelArch::Qwen4Exp) {
