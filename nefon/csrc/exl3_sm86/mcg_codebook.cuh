@@ -137,16 +137,12 @@ __device__ __forceinline__ void dq8_mul1_4bit_reg_mma_a(
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
 }
 
-// VarA Zero-Shuffle K=6 decode via direct weight load (0 __shfl_sync, 40 regs -> 48 warps/SM, 870 GB/s!)
-template <bool NT = false>
-__device__ __forceinline__ void dq8_mul1_6bit_vara_mma_a(
-    const uint32_t* __restrict__ tile_ptr,
+// Decode 8 weights of a 6-bit EXL3 tile from already-loaded (u0, u1, u2) registers.
+__device__ __forceinline__ void dq8_mul1_6bit_from_regs(
+    uint32_t u0, uint32_t u1, uint32_t u2,
     const Dq6LaneMeta& m,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
-    uint32_t u0 = ld_weight<NT>(tile_ptr + m.idx0);
-    uint32_t u1 = ld_weight<NT>(tile_ptr + m.idx1);
-    uint32_t u2 = ld_weight<NT>(tile_ptr + m.idx2);
     uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
     uint32_t mid = __funnelshift_r(u1, u0, m.sh);
     uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
@@ -169,6 +165,19 @@ __device__ __forceinline__ void dq8_mul1_6bit_vara_mma_a(
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+// VarA Zero-Shuffle K=6 decode via direct weight load (0 __shfl_sync, 40 regs -> 48 warps/SM, 870 GB/s!)
+template <bool NT = false>
+__device__ __forceinline__ void dq8_mul1_6bit_vara_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    const Dq6LaneMeta& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    uint32_t u0 = ld_weight<NT>(tile_ptr + m.idx0);
+    uint32_t u1 = ld_weight<NT>(tile_ptr + m.idx1);
+    uint32_t u2 = ld_weight<NT>(tile_ptr + m.idx2);
+    dq8_mul1_6bit_from_regs(u0, u1, u2, m, a0, a1, a2, a3);
 }
 
 // Zero-Smem register-shuffle K=6 decode: 48 u32s = 128B (lanes 0..31) + 64B (lanes 0..15)!

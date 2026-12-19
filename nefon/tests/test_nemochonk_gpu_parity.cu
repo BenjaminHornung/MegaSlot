@@ -4593,6 +4593,267 @@ void test_exl3_prefill_grouped_parity() {
     chk(cudaStreamDestroy(stream), "f");
 }
 
+// 25. Phase-3A1 Roofline Kernel Parity:
+//     - EXL3 Backbone M=2,3,4,6,8 register-tiled fdot2 (4b/5b/6b, Split-K + wide k_grid=1 + 2-out fusion)
+//     - EXL3 MoE M=1 2N W2 + W1 prologue prefetch & M=4 grouped (cnt=1,2,3,4)
+//     - EXL3 MoE WMMA TILE_M=64 prefill (NM=1,2,3,4 + multi-tile) vs scalar TILE_M=8 & M=1 GPU-routed
+void test_phase3a1_exl3_roofline_parity() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p3a1 stream");
+
+    // 25a & 25b: EXL3 Backbone M=2,3,4,6,8 (4b/5b/6b, Split-K + wide k_grid=1 + 2-out routed_dn+gate)
+    {
+        constexpr int K = 512;
+        constexpr int MAX_M = 8;
+        void* d_ws = nullptr;
+        chk(cudaMalloc(&d_ws, 68ULL << 20), "p3a1 ws");
+
+        auto make_mat = [&](int in_f, int out_f, int bits, uint32_t seed,
+                            uint16_t*& dt, half*& dsu, half*& dsv) -> hf::Exl3Linear {
+            const size_t n_u16 = size_t(in_f / 16) * size_t(out_f / 16) * size_t(16 * bits);
+            std::vector<uint16_t> tr(n_u16);
+            uint32_t s = seed ^ 0xA5A55A5Au;
+            for (size_t i = 0; i < n_u16; ++i) {
+                s = s * 1664525u + 1013904223u;
+                tr[i] = static_cast<uint16_t>((s >> 16) & 0xFFFFu);
+            }
+            std::vector<half> su(static_cast<size_t>(in_f)), sv(static_cast<size_t>(out_f));
+            for (int i = 0; i < in_f; ++i) su[size_t(i)] = __float2half_rn(((i & 1) ? 0.11f : -0.11f) * (0.85f + 0.15f * std::sin(0.07f * i)));
+            for (int i = 0; i < out_f; ++i) sv[size_t(i)] = __float2half_rn(((i & 2) ? 0.13f : -0.13f) * (0.85f + 0.15f * std::cos(0.09f * i)));
+            chk(cudaMalloc(&dt, n_u16 * sizeof(uint16_t)), "p3 dt");
+            chk(cudaMalloc(&dsu, size_t(in_f) * sizeof(half)), "p3 dsu");
+            chk(cudaMalloc(&dsv, size_t(out_f) * sizeof(half)), "p3 dsv");
+            chk(cudaMemcpy(dt, tr.data(), n_u16 * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d dt");
+            chk(cudaMemcpy(dsu, su.data(), size_t(in_f) * sizeof(half), cudaMemcpyHostToDevice), "h2d dsu");
+            chk(cudaMemcpy(dsv, sv.data(), size_t(out_f) * sizeof(half), cudaMemcpyHostToDevice), "h2d dsv");
+            return hf::Exl3Linear{dt, dsu, dsv, in_f, out_f, bits};
+        };
+
+        std::vector<float> h_x(size_t(MAX_M) * K);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.25f * std::sin(0.041f * float(i + 1));
+        float* d_x = nullptr;
+        chk(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "p3 x");
+        chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d x");
+
+        auto check_m_batch = [&](int N, int bits, const char* label) {
+            uint16_t* dt = nullptr; half *dsu = nullptr, *dsv = nullptr;
+            hf::Exl3Linear w = make_mat(K, N, bits, 777u + uint32_t(bits) * 19u + uint32_t(N), dt, dsu, dsv);
+            float *d_y_m = nullptr, *d_y_ref = nullptr;
+            chk(cudaMalloc(&d_y_m, size_t(MAX_M) * N * sizeof(float)), "ym");
+            chk(cudaMalloc(&d_y_ref, size_t(MAX_M) * N * sizeof(float)), "yref");
+
+            // Compute row-by-row M=1 reference for all 8 rows
+            for (int r = 0; r < MAX_M; ++r) {
+                launch_exl3_matrix_linear(w, d_x + size_t(r) * K, d_y_ref + size_t(r) * N, 1, false, d_ws, stream);
+            }
+            chk(cudaStreamSynchronize(stream), "ref sync");
+            std::vector<float> h_ref_all(size_t(MAX_M) * N);
+            chk(cudaMemcpy(h_ref_all.data(), d_y_ref, h_ref_all.size() * 4, cudaMemcpyDeviceToHost), "d2h ref");
+
+            float worst_rel = 0.0f;
+            for (int M : {2, 3, 4, 6, 8}) {
+                chk(cudaMemsetAsync(d_y_m, 0x7F, size_t(M) * N * 4, stream), "poison ym");
+                launch_exl3_matrix_linear(w, d_x, d_y_m, M, false, d_ws, stream);
+                chk(cudaStreamSynchronize(stream), "m sync");
+                std::vector<float> h_got(size_t(M) * N);
+                chk(cudaMemcpy(h_got.data(), d_y_m, h_got.size() * 4, cudaMemcpyDeviceToHost), "d2h got");
+                std::vector<float> h_ref(h_ref_all.begin(), h_ref_all.begin() + ptrdiff_t(size_t(M) * N));
+                float max_mag = 0.0f;
+                for (float v : h_ref) max_mag = std::max(max_mag, std::fabs(v));
+                const float rel = max_abs_diff(h_got, h_ref) / std::max(1.0f, max_mag);
+                worst_rel = std::max(worst_rel, rel);
+            }
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "%s (max_rel=%.2e < 5e-4)", label, worst_rel);
+            check(worst_rel < 5e-4f, msg);
+            chk(cudaFree(dt), "f"); chk(cudaFree(dsu), "f"); chk(cudaFree(dsv), "f");
+            chk(cudaFree(d_y_m), "f"); chk(cudaFree(d_y_ref), "f");
+        };
+
+        check_m_batch(1024, 4, "Phase3A1 EXL3-4b Split-K M=2,3,4,6,8 register-tiled fdot2 matches M=1 ref");
+        check_m_batch(1024, 5, "Phase3A1 EXL3-5b Split-K M=2,3,4,6,8 register-tiled fdot2 matches M=1 ref");
+        check_m_batch(1024, 6, "Phase3A1 EXL3-6b Split-K M=2,3,4,6,8 register-tiled fdot2 matches M=1 ref");
+        check_m_batch(16384, 6, "Phase3A1 EXL3-6b wide k_grid=1 LM-head M=2,3,4,6,8 matches M=1 ref");
+
+        // 25b: 2-output fused routed_down (768) + gate (512) EXL3-6b parity (M=1, 4)
+        {
+            uint16_t *dt0 = nullptr, *dt1 = nullptr;
+            half *su0 = nullptr, *sv0 = nullptr, *su1 = nullptr, *sv1 = nullptr;
+            hf::Exl3Linear w0 = make_mat(K, 768, 6, 301u, dt0, su0, sv0);
+            hf::Exl3Linear w1 = make_mat(K, 512, 6, 302u, dt1, su1, sv1);
+            const hf::Exl3Linear* ws[2] = {&w0, &w1};
+            float *ym0 = nullptr, *ym1 = nullptr, *yr0 = nullptr, *yr1 = nullptr;
+            chk(cudaMalloc(&ym0, 4ULL * 768 * 4), "m"); chk(cudaMalloc(&ym1, 4ULL * 512 * 4), "m");
+            chk(cudaMalloc(&yr0, 4ULL * 768 * 4), "m"); chk(cudaMalloc(&yr1, 4ULL * 512 * 4), "m");
+            float* ys[2] = {ym0, ym1};
+            float worst = 0.0f;
+            for (int M : {1, 4}) {
+                launch_exl3_matrix_linear_multi(ws, ys, 2, d_x, M, d_ws, stream);
+                launch_exl3_matrix_linear(w0, d_x, yr0, M, false, d_ws, stream);
+                launch_exl3_matrix_linear(w1, d_x, yr1, M, false, d_ws, stream);
+                chk(cudaStreamSynchronize(stream), "2out sync");
+                std::vector<float> gm0(size_t(M) * 768), gr0(size_t(M) * 768), gm1(size_t(M) * 512), gr1(size_t(M) * 512);
+                chk(cudaMemcpy(gm0.data(), ym0, gm0.size() * 4, cudaMemcpyDeviceToHost), "c");
+                chk(cudaMemcpy(gr0.data(), yr0, gr0.size() * 4, cudaMemcpyDeviceToHost), "c");
+                chk(cudaMemcpy(gm1.data(), ym1, gm1.size() * 4, cudaMemcpyDeviceToHost), "c");
+                chk(cudaMemcpy(gr1.data(), yr1, gr1.size() * 4, cudaMemcpyDeviceToHost), "c");
+                worst = std::max(worst, std::max(max_abs_diff(gm0, gr0), max_abs_diff(gm1, gr1)));
+            }
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "Phase3A1 Fused 2-output EXL3-6b (768+512 M=1,4) matches single-matrix ref (max_diff=%.2e < 5e-4)", worst);
+            check(worst < 5e-4f, msg);
+            chk(cudaFree(dt0), "f"); chk(cudaFree(su0), "f"); chk(cudaFree(sv0), "f");
+            chk(cudaFree(dt1), "f"); chk(cudaFree(su1), "f"); chk(cudaFree(sv1), "f");
+            chk(cudaFree(ym0), "f"); chk(cudaFree(ym1), "f"); chk(cudaFree(yr0), "f"); chk(cudaFree(yr1), "f");
+        }
+        chk(cudaFree(d_x), "f");
+        chk(cudaFree(d_ws), "f");
+    }
+
+    // 25c & 25d: EXL3 MoE M=1 (2N W2 + prologue W1), M=4 grouped (cnt=1,2,3,4), and WMMA TILE_M=64 (NM=1..4) vs scalar TILE_M=8
+    {
+        constexpr int E = 64, L = 768, FF = 1024, K = 10;
+        NemoChonkConfig cfg{};
+        cfg.moe_num_experts = E;
+        cfg.moe_latent_dim = L;
+        cfg.moe_expert_hidden_dim = FF;
+        cfg.moe_top_k = K;
+        cfg.squared_relu_tanh_clamp_scale = 16.0f;
+
+        std::vector<int> w1b(E, 2), w2b(E, 2);
+        for (int e = 0; e < 20; ++e) w2b[e] = 3; // Aligned-REAM {2,3}b
+
+        const size_t pool_bytes = 256ULL << 20;
+        void* d_pool = nullptr;
+        chk(cudaMalloc(&d_pool, pool_bytes), "p3 moe pool");
+        NemoChonkMoePool pool;
+        pool.init_exl3_synthetic(cfg, d_pool, pool_bytes, w1b, w2b, 1);
+
+        // 25c: M=4 grouped explicitly hitting cnt = 1, 2, 3, 4 vs M=1 GPU-routed per-row reference
+        {
+            constexpr int M4 = 4;
+            std::vector<float> h_x(size_t(M4) * L);
+            for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.25f * std::sin(0.031f * float(i + 1));
+            std::vector<int32_t> h_ids(size_t(M4) * K);
+            std::vector<float> h_w(size_t(M4) * K);
+            // Experts 0,1 hit by all 4 tokens (cnt=4); 2,3 hit by 3 tokens (cnt=3); 4,5 hit by 2 tokens (cnt=2); rest cnt=1!
+            for (int m = 0; m < M4; ++m) {
+                for (int k = 0; k < K; ++k) {
+                    int e = 20 + m * K + k;
+                    if (k == 0 || k == 1) e = k;                      // cnt = 4
+                    else if ((k == 2 || k == 3) && m < 3) e = k;      // cnt = 3
+                    else if ((k == 4 || k == 5) && m < 2) e = k;      // cnt = 2
+                    h_ids[size_t(m) * K + k] = e % E;
+                    h_w[size_t(m) * K + k] = 0.12f + 0.03f * float(k);
+                }
+            }
+            float *d_x = nullptr, *d_y_grp = nullptr, *d_y_m1 = nullptr, *d_w = nullptr;
+            int32_t* d_ids = nullptr;
+            chk(cudaMalloc(&d_x, h_x.size() * 4), "m"); chk(cudaMalloc(&d_y_grp, h_x.size() * 4), "m");
+            chk(cudaMalloc(&d_y_m1, h_x.size() * 4), "m"); chk(cudaMalloc(&d_ids, h_ids.size() * 4), "m");
+            chk(cudaMalloc(&d_w, h_w.size() * 4), "m");
+            chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice), "c");
+
+            pool.begin_route_async(0, d_ids, d_w, M4, stream, d_x, true);
+            pool.finish_layer(0, d_x, d_y_grp, M4, false, nullptr, nullptr, nullptr, stream, true);
+            for (int r = 0; r < M4; ++r) {
+                pool.launch_m1_exl3_full_vram_direct(
+                    0, d_ids + size_t(r) * K, d_w + size_t(r) * K,
+                    d_x + size_t(r) * L, d_y_m1 + size_t(r) * L, stream);
+            }
+            chk(cudaStreamSynchronize(stream), "m4 vs m1 sync");
+            std::vector<float> h_grp(size_t(M4) * L), h_m1(size_t(M4) * L);
+            chk(cudaMemcpy(h_grp.data(), d_y_grp, h_grp.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(h_m1.data(), d_y_m1, h_m1.size() * 4, cudaMemcpyDeviceToHost), "c");
+            float max_mag = 0.0f;
+            for (float v : h_m1) max_mag = std::max(max_mag, std::fabs(v));
+            const float rel = max_abs_diff(h_grp, h_m1) / std::max(1.0f, max_mag);
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "Phase3A1 EXL3 MoE M=4 grouped (cnt=1,2,3,4) matches M=1 2N W2 (max_rel=%.2e < 1e-4)", rel);
+            check(rel < 1e-4f, msg);
+            chk(cudaFree(d_x), "f"); chk(cudaFree(d_y_grp), "f"); chk(cudaFree(d_y_m1), "f");
+            chk(cudaFree(d_ids), "f"); chk(cudaFree(d_w), "f");
+        }
+
+        // 25d: WMMA TILE_M=64 (forcing cnt in [1..16], [17..32], [33..48], [49..64], >64!) vs scalar TILE_M=8
+        {
+            constexpr int M_PF = 256;
+            std::vector<float> h_x(size_t(M_PF) * L);
+            for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.2f * std::cos(0.023f * float(i + 1));
+            std::vector<int32_t> h_ids(size_t(M_PF) * K);
+            std::vector<float> h_w(size_t(M_PF) * K);
+            uint32_t rng = 54321u;
+            for (int m = 0; m < M_PF; ++m) {
+                std::vector<uint8_t> used(E, 0);
+                // Force exact NM=4 (>64 multi-tile -> expert 0 gets 90), NM=4 (expert 1 gets 55),
+                // NM=3 (expert 2 gets 40), NM=2 (expert 3 gets 22), NM=1 (cold experts 4..63)
+                for (int k = 0; k < K; ++k) {
+                    int e = -1;
+                    if (k == 0 && m < 90) e = 0;
+                    else if (k == 1 && m < 55) e = 1;
+                    else if (k == 2 && m < 40) e = 2;
+                    else if (k == 3 && m < 22) e = 3;
+                    else {
+                        rng = rng * 1664525u + 1013904223u;
+                        e = 4 + static_cast<int>((rng >> 16) % uint32_t(E - 4));
+                    }
+                    while (used[size_t(e)]) e = (e + 1) % E;
+                    used[size_t(e)] = 1;
+                    h_ids[size_t(m) * K + k] = e;
+                    h_w[size_t(m) * K + k] = 0.1f + 0.04f * float(k);
+                }
+            }
+            float *d_x = nullptr, *d_y_wmma = nullptr, *d_y_scal = nullptr, *d_w = nullptr;
+            int32_t* d_ids = nullptr;
+            chk(cudaMalloc(&d_x, h_x.size() * 4), "m"); chk(cudaMalloc(&d_y_wmma, h_x.size() * 4), "m");
+            chk(cudaMalloc(&d_y_scal, h_x.size() * 4), "m"); chk(cudaMalloc(&d_ids, h_ids.size() * 4), "m");
+            chk(cudaMalloc(&d_w, h_w.size() * 4), "m");
+            chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice), "c");
+
+            float worst_rel = 0.0f;
+            for (int M : {32, 64, 128, 256}) {
+                for (bool add : {false, true}) {
+                    chk(cudaMemsetAsync(d_y_wmma, 0, size_t(M) * L * 4, stream), "z");
+                    chk(cudaMemsetAsync(d_y_scal, 0, size_t(M) * L * 4, stream), "z");
+                    pool.set_exl3_prefill_grouped(true);
+                    pool.set_exl3_prefill_wmma(true);
+                    pool.begin_route_async(0, d_ids, d_w, M, stream, d_x, false);
+                    pool.finish_layer(0, d_x, d_y_wmma, M, add, nullptr, nullptr, nullptr, stream, false);
+
+                    pool.set_exl3_prefill_wmma(false);
+                    pool.begin_route_async(0, d_ids, d_w, M, stream, d_x, false);
+                    pool.finish_layer(0, d_x, d_y_scal, M, add, nullptr, nullptr, nullptr, stream, false);
+                    chk(cudaStreamSynchronize(stream), "wmma vs scal sync");
+
+                    std::vector<float> hw(size_t(M) * L), hs(size_t(M) * L);
+                    chk(cudaMemcpy(hw.data(), d_y_wmma, hw.size() * 4, cudaMemcpyDeviceToHost), "c");
+                    chk(cudaMemcpy(hs.data(), d_y_scal, hs.size() * 4, cudaMemcpyDeviceToHost), "c");
+                    float max_mag = 0.0f;
+                    for (float v : hs) max_mag = std::max(max_mag, std::fabs(v));
+                    worst_rel = std::max(worst_rel, max_abs_diff(hw, hs) / std::max(1.0f, max_mag));
+                }
+            }
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "Phase3A1 WMMA TILE_M=64 (NM=1,2,3,4 + multi-tile, M=32..256, add=0/1) matches scalar TILE_M=8 (max_rel=%.2e < 1e-4)",
+                          worst_rel);
+            check(worst_rel < 1e-4f, msg);
+            chk(cudaFree(d_x), "f"); chk(cudaFree(d_y_wmma), "f"); chk(cudaFree(d_y_scal), "f");
+            chk(cudaFree(d_ids), "f"); chk(cudaFree(d_w), "f");
+        }
+
+        pool.release();
+        chk(cudaFree(d_pool), "f");
+    }
+
+    chk(cudaStreamDestroy(stream), "p3a1 destroy stream");
+}
+
 } // namespace
 
 int main() {
@@ -4620,6 +4881,7 @@ int main() {
     test_dseif0x_speedups_gpu_parity();
     test_mtp_graph_capture_parity();
     test_exl3_prefill_grouped_parity();
+    test_phase3a1_exl3_roofline_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

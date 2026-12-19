@@ -183,6 +183,8 @@ public:
     bool is_full_vram_exl3() const noexcept { return exl3_mode_ && full_vram_exl3_; }
     bool exl3_prefill_grouped() const noexcept { return exl3_prefill_grouped_; }
     void set_exl3_prefill_grouped(bool enabled) noexcept { exl3_prefill_grouped_ = enabled; }
+    bool exl3_prefill_wmma() const noexcept { return exl3_prefill_wmma_mode_ != 0; }
+    void set_exl3_prefill_wmma(bool enabled) noexcept { exl3_prefill_wmma_mode_ = enabled ? 2 : 0; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
     // Synthetic 100%-VRAM EXL3-v5 initializer for GPU micro-benchmarks (zero disk I/O).
@@ -430,6 +432,7 @@ private:
     bool exl3_mode_ = false;
     bool full_vram_exl3_ = false;
     bool exl3_prefill_grouped_ = true;
+    int exl3_prefill_wmma_mode_ = 1; // 0=scalar TILE_M=8, 1=auto (WMMA TILE_M=64 when M*K>=4*E), 2=forced WMMA
     int exl3_max_m_slot_ = 0;
     size_t exl3_max_expert_bytes_ = 0;
     size_t exl3_max_pairs_ = 0;

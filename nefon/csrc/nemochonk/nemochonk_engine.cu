@@ -2278,8 +2278,17 @@ void NemoChonkEngine::run_block_multi(
 
     // Shortcut-MoE Pre-Dispatch BEFORE Mixer
     if (spec.ffn_type == FfnType::Moe) {
-        launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, M, false, d_scratch_bf16_, cublas_, stream_);
-        launch_linear(bw.gate, d_sc_in_, d_router_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
+        if (M <= 8 && bw.routed_down.is_exl3 && bw.gate.is_exl3 &&
+            bw.routed_down.exl3.bits == bw.gate.exl3.bits &&
+            bw.routed_down.cols == bw.gate.cols &&
+            (bw.routed_down.rows % 128 == 0) && (bw.gate.rows % 128 == 0)) {
+            const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
+            float* ys[2] = {d_moe_in_, d_router_logits_};
+            launch_exl3_matrix_linear_multi(ws, ys, 2, d_sc_in_, M, d_scratch_bf16_, stream_);
+        } else {
+            launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, M, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(bw.gate, d_sc_in_, d_router_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
+        }
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, M, bw.num_experts, cfg_.moe_top_k, stream_);
@@ -2421,8 +2430,17 @@ void NemoChonkEngine::forward_chunk(
     const bool fuse_graph_ac = use_graphs && fuse_graph_ac_;
     auto emit_m1_moe_pre_dispatch = [&](int target_b) {
         const auto& tbw = blocks_[target_b];
-        launch_linear(tbw.routed_down, d_sc_in_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
-        launch_linear(tbw.gate, d_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        if (tbw.routed_down.is_exl3 && tbw.gate.is_exl3 &&
+            tbw.routed_down.exl3.bits == tbw.gate.exl3.bits &&
+            tbw.routed_down.cols == tbw.gate.cols &&
+            (tbw.routed_down.rows % 128 == 0) && (tbw.gate.rows % 128 == 0)) {
+            const hf::Exl3Linear* ws[2] = {&tbw.routed_down.exl3, &tbw.gate.exl3};
+            float* ys[2] = {d_moe_in_, d_router_logits_};
+            launch_exl3_matrix_linear_multi(ws, ys, 2, d_sc_in_, 1, d_scratch_bf16_, stream_);
+        } else {
+            launch_linear(tbw.routed_down, d_sc_in_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(tbw.gate, d_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        }
         launch_nemochonk_router_topk(
             d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, 1, tbw.num_experts, cfg_.moe_top_k, stream_);
@@ -3229,8 +3247,17 @@ int NemoChonkEngine::draft_mtp(
         launch_rmsnorm_f32(d_mtp_res_, mtp_.attn_norm, d_mtp_normed_, 1, H, cfg_.norm_eps, stream_);
         if (mtp_.is_moe && mtp_.has_shortcut) {
             launch_rmsnorm_f32(d_mtp_res_, mtp_.shortcut_norm, d_mtp_sc_in_, 1, H, cfg_.norm_eps, stream_);
-            launch_linear(mtp_.routed_down, d_mtp_sc_in_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
-            launch_linear(mtp_.gate, d_mtp_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            if (mtp_.routed_down.is_exl3 && mtp_.gate.is_exl3 &&
+                mtp_.routed_down.exl3.bits == mtp_.gate.exl3.bits &&
+                mtp_.routed_down.cols == mtp_.gate.cols &&
+                (mtp_.routed_down.rows % 128 == 0) && (mtp_.gate.rows % 128 == 0)) {
+                const hf::Exl3Linear* ws[2] = {&mtp_.routed_down.exl3, &mtp_.gate.exl3};
+                float* ys[2] = {d_moe_in_, d_router_logits_};
+                launch_exl3_matrix_linear_multi(ws, ys, 2, d_mtp_sc_in_, 1, d_scratch_bf16_, stream_);
+            } else {
+                launch_linear(mtp_.routed_down, d_mtp_sc_in_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                launch_linear(mtp_.gate, d_mtp_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            }
             launch_nemochonk_router_topk(
                 d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                 d_topk_ids_, d_topk_weights_, 1, mtp_.num_experts, cfg_.moe_top_k, stream_);
@@ -3329,8 +3356,17 @@ int NemoChonkEngine::draft_mtp(
         launch_rmsnorm_f32(d_mtp_res_, mtp_.ffn_norm, d_mtp_normed_, 1, H, cfg_.norm_eps, stream_);
         if (mtp_.is_moe) {
             if (!mtp_.has_shortcut) {
-                launch_linear(mtp_.routed_down, d_mtp_normed_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                launch_linear(mtp_.gate, d_mtp_normed_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                if (mtp_.routed_down.is_exl3 && mtp_.gate.is_exl3 &&
+                    mtp_.routed_down.exl3.bits == mtp_.gate.exl3.bits &&
+                    mtp_.routed_down.cols == mtp_.gate.cols &&
+                    (mtp_.routed_down.rows % 128 == 0) && (mtp_.gate.rows % 128 == 0)) {
+                    const hf::Exl3Linear* ws[2] = {&mtp_.routed_down.exl3, &mtp_.gate.exl3};
+                    float* ys[2] = {d_moe_in_, d_router_logits_};
+                    launch_exl3_matrix_linear_multi(ws, ys, 2, d_mtp_normed_, 1, d_scratch_bf16_, stream_);
+                } else {
+                    launch_linear(mtp_.routed_down, d_mtp_normed_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                    launch_linear(mtp_.gate, d_mtp_normed_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                }
                 launch_nemochonk_router_topk(
                     d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                     d_topk_ids_, d_topk_weights_, 1, mtp_.num_experts, cfg_.moe_top_k, stream_);
