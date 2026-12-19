@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "lsa_rope_utils.hpp"
+#include "json.hpp"
 #include "photon_prefix_layout.hpp"
 #include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
@@ -12,6 +13,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <array>
+#include <fstream>
+#include <unordered_set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +48,110 @@ bool mtp_idx_reuse_enabled() {
     return enabled;
 }
 namespace {
+
+// ---------------------------------------------------------------------------
+// Think-scoped overthinking-marker penalty (arXiv:2606.00206)
+// ---------------------------------------------------------------------------
+
+// Base64 alphabet lookup for tiktoken.model pieces.
+int b64_value(unsigned char c) {
+    static const std::array<int8_t, 256> table = [] {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) t[static_cast<unsigned char>(alphabet[i])] = static_cast<int8_t>(i);
+        return t;
+    }();
+    return table[c];
+}
+
+void base64_decode_token(std::string_view in, std::string& out) {
+    out.clear();
+    out.reserve(in.size() * 3 / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char c : in) {
+        const int v = b64_value(c);
+        if (v < 0) continue;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
+        }
+    }
+}
+
+// Adds `bias` to every masked vocabulary entry of the rows selected by row_mask.
+// Row m is only touched when bit m is set, so answer/code rows stay bit-identical.
+__global__ void apply_vocab_mask_bias_rowmask_kernel(
+    float* __restrict__ logits,
+    const uint8_t* __restrict__ tok_mask,
+    float bias,
+    uint32_t row_mask,
+    int M,
+    int V
+) {
+    const int m = blockIdx.y;
+    if (m >= M || ((row_mask >> m) & 1u) == 0u) return;
+    float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += blockDim.x * gridDim.x) {
+        if (tok_mask[i] != 0u) row[i] += bias;
+    }
+}
+
+// Resolve the  thinking / </think> special-token ids from the model directory,
+// falling back to the Qwen4 defaults when the files are absent or unparsable.
+void resolve_think_token_ids(const std::string& model_dir, int64_t& open_id, int64_t& close_id) {
+    open_id  = kQwen4ThinkOpenId;
+    close_id = kQwen4ThinkCloseId;
+    bool have_open = false, have_close = false;
+    auto apply = [&](int64_t id, const std::string& content) {
+        if (content == " thinking") { open_id = id; have_open = true; }
+        else if (content == "</think>") { close_id = id; have_close = true; }
+    };
+
+    std::ifstream cf(model_dir + "/tokenizer_config.json");
+    if (cf) {
+        try {
+            const auto j = nlohmann::json::parse(cf);
+            if (j.contains("added_tokens_decoder") && j["added_tokens_decoder"].is_object()) {
+                for (auto it = j["added_tokens_decoder"].begin(); it != j["added_tokens_decoder"].end(); ++it) {
+                    if (!it.value().is_object() || !it.value().contains("content")) continue;
+                    apply(std::stoll(it.key()), it.value()["content"].get<std::string>());
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Overthink] tokenizer_config.json think-id lookup failed: %s\n", e.what());
+        }
+    }
+    if (!have_open || !have_close) {
+        std::ifstream tf(model_dir + "/tokenizer.json");
+        if (tf) {
+            try {
+                const auto j = nlohmann::json::parse(tf);
+                if (j.contains("added_tokens") && j["added_tokens"].is_array()) {
+                    for (const auto& t : j["added_tokens"]) {
+                        if (!t.is_object() || !t.contains("content") || !t.contains("id")) continue;
+                        apply(t["id"].get<int64_t>(), t["content"].get<std::string>());
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[Overthink] tokenizer.json think-id lookup failed: %s\n", e.what());
+            }
+        }
+    }
+    if (open_id < 0 || open_id >= ModelConfig::VOCAB_SIZE) {
+        std::fprintf(stderr, "[Overthink] WARNING: invalid  thinking id %lld, using %lld\n",
+                     static_cast<long long>(open_id), static_cast<long long>(kQwen4ThinkOpenId));
+        open_id = kQwen4ThinkOpenId;
+    }
+    if (close_id < 0 || close_id >= ModelConfig::VOCAB_SIZE) {
+        std::fprintf(stderr, "[Overthink] WARNING: invalid </think> id %lld, using %lld\n",
+                     static_cast<long long>(close_id), static_cast<long long>(kQwen4ThinkCloseId));
+        close_id = kQwen4ThinkCloseId;
+    }
+}
 
 __global__ __launch_bounds__(256)
 void photon_mean_pool_c_kernel(
@@ -1098,10 +1206,71 @@ HyperFoldEngine::~HyperFoldEngine() {
     release();
 }
 
+void HyperFoldEngine::init_overthink_config(const std::string& model_dir) {
+    overthink_penalty_ = overthink_penalty_from_env(std::getenv("NEFON_OVERTHINK_PENALTY"));
+    if (!overthink_penalty_enabled(overthink_penalty_)) {
+        overthink_penalty_ = 0.0f;
+        return;
+    }
+    overthink_markers_ = overthink_markers_from_env(std::getenv("NEFON_OVERTHINK_MARKERS"));
+    resolve_think_token_ids(model_dir, think_start_id_, think_end_id_);
+    think_tracker_.think_start_id = think_start_id_;
+    think_tracker_.think_end_id   = think_end_id_;
+    think_tracker_.reset();
+    std::fprintf(stderr,
+                 "[Overthink] enabled: penalty=%.3f markers=%zu think_start=%lld think_end=%lld"
+                 " (exact decoded-token match, only inside  thinking)\n",
+                 static_cast<double>(overthink_penalty_), overthink_markers_.size(),
+                 static_cast<long long>(think_start_id_), static_cast<long long>(think_end_id_));
+}
+
+void HyperFoldEngine::build_overthink_token_mask(const std::string& model_dir) {
+    std::vector<uint8_t> host_mask(ModelConfig::VOCAB_SIZE, 0);
+    int matched_tokens = 0;
+    int matched_markers = 0;
+    std::unordered_set<std::string> seen;
+
+    std::ifstream tk(model_dir + "/tiktoken.model");
+    if (!tk) {
+        std::fprintf(stderr,
+                     "[Overthink] WARNING: cannot open %s/tiktoken.model; no marker tokens will be penalized\n",
+                     model_dir.c_str());
+    } else {
+        std::string line;
+        std::string piece;
+        while (std::getline(tk, line)) {
+            if (line.empty()) continue;
+            const size_t sp = line.find(' ');
+            if (sp == std::string::npos) continue;
+            base64_decode_token(std::string_view(line.data(), sp), piece);
+            const int rank = std::atoi(line.c_str() + sp + 1);
+            if (rank < 0 || rank >= ModelConfig::VOCAB_SIZE) continue;
+            if (match_overthink_marker(piece, overthink_markers_)) {
+                host_mask[static_cast<size_t>(rank)] = 1;
+                ++matched_tokens;
+                if (seen.insert(piece).second) ++matched_markers;
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_overthink_tok_mask_, host_mask.data(),
+                                 static_cast<size_t>(ModelConfig::VOCAB_SIZE) * sizeof(uint8_t),
+                                 cudaMemcpyHostToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    std::fprintf(stderr,
+                 "[Overthink] tiktoken scan: %d marker token ids (%d/%zu markers matched),"
+                 " think_start=%lld think_end=%lld\n",
+                 matched_tokens, matched_markers, overthink_markers_.size(),
+                 static_cast<long long>(think_start_id_), static_cast<long long>(think_end_id_));
+    if (matched_tokens == 0) {
+        std::fprintf(stderr, "[Overthink] WARNING: no marker token ids matched; the penalty is inert\n");
+    }
+}
+
 void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConfig& cfg) {
     release();
     cache_scout_.reset();
     cfg_ = cfg;
+    init_overthink_config(model_dir);
     HF_CUDA_CHECK(cudaSetDevice(cfg_.device_id));
     if (const char* cs = std::getenv("HF_PREFILL_CHUNK")) {
         int c = std::atoi(cs);
@@ -1395,10 +1564,14 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_ver_inv_       = sb.alloc_typed<int32_t>(MV * ModelConfig::PLE_NUM_HEADS);
     d_ver_heads_     = sb.alloc_typed<int32_t>(MV * ModelConfig::PLE_NUM_HEADS);
     d_batch_pkt_     = sb.alloc_typed<BatchDecodePacket>(1);
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        d_overthink_tok_mask_ = sb.alloc_typed<uint8_t>(ModelConfig::VOCAB_SIZE);
+    }
     void* d_cublas_ws = sb.alloc(32ULL << 20);
     cublasSetWorkspace(cublas_, d_cublas_ws, 32ULL << 20);
     work_scratch_bytes_ = sb.capacity() - sb.used() - 4096;
     d_work_scratch_  = sb.alloc(work_scratch_bytes_);
+    if (d_overthink_tok_mask_ != nullptr) build_overthink_token_mask(model_dir);
 
     // Allocate 16-slot pinned host packet ring + DFly2 & Verify runtime packets
     HF_CUDA_CHECK(cudaHostAlloc(&h_dfly_pkt_, sizeof(DFly2RuntimePacket), cudaHostAllocDefault));
@@ -1521,6 +1694,69 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         }
     }
     init_evict_planner();
+    init_batch_spec();
+    init_ple_ahead();
+}
+
+// Multi-slot batch-MTP lane configuration. Opt-in only: with NEFON_BATCH_MTP
+// unset and --batch-mtp absent this leaves batch_spec_cfg_.enabled == false and
+// every entry point falls straight through to the upstream batch/solo paths.
+void HyperFoldEngine::init_batch_spec() {
+    batch_spec_cfg_ = hf::batchspec::from_env();
+    if (cfg_.batch_mtp) batch_spec_cfg_.enabled = true;
+    batch_spec_cfg_.max_slots = std::min(MAX_BATCH_SLOTS, std::max(1, max_batch_slots_));
+    if (batch_spec_cfg_.max_draft_k <= 0 && spec_max_draft_k() > 0) {
+        batch_spec_cfg_.max_draft_k = spec_max_draft_k();
+    }
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+        spec_slots_[s].reset(s, s * slot_kv_cap_);
+    }
+    last_batch_plan_ = hf::batchspec::Plan{};
+    if (batch_spec_cfg_.enabled && !weights_.mtp.loaded) {
+        // The lane needs the built-in MTP head; without it there is nothing to draft.
+        batch_spec_cfg_.enabled = false;
+        std::fprintf(stderr, "[Engine] --batch-mtp ignored: no MTP head loaded (use --mtp)\n");
+    }
+    if (!batch_spec_cfg_.enabled) {
+        std::fprintf(stderr, "[Engine] Batch-MTP: off (upstream B=1..%d batching + solo MTP path)\n",
+                     max_batch_slots_);
+        return;
+    }
+    char ladder[64] = {};
+    hf::batchspec::format_ladder(batch_spec_cfg_, ladder, sizeof(ladder));
+    std::fprintf(stderr,
+                 "[Engine] Batch-MTP: ladder=[%s] buckets=%s max_k=%d slots=%d\n",
+                 ladder, batch_spec_cfg_.fixed_buckets ? "{1,2,4,6,8}" : "adaptive",
+                 batch_spec_cfg_.max_draft_k, batch_spec_cfg_.max_slots);
+}
+
+// PLE-AHEAD worker: packs the next M=1 packet's PLE rows off the critical path.
+void HyperFoldEngine::init_ple_ahead() {
+    ple_ahead_cfg_ = hf::pleahead::enabled_from_env();
+    const size_t embed_bytes = sizeof(__nv_bfloat16) * ModelConfig::HIDDEN_SIZE;
+    const size_t ngram_bytes = sizeof(int16_t) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS;
+    ple_ahead_.configure(ple_ahead_cfg_, embed_bytes, ngram_bytes, /*slots=*/2);
+    if (!ple_ahead_cfg_) return;
+    ple_ahead_.set_packer([this](const int64_t hist3[3], void* embed_dst, void* ngram_dst) {
+        host_dma_.pack_m1_token_host(hist3,
+                                     reinterpret_cast<__nv_bfloat16*>(embed_dst),
+                                     reinterpret_cast<int16_t*>(ngram_dst));
+    });
+    ple_ahead_.start();
+    std::fprintf(stderr, "[Engine] PLE-AHEAD: on (async next-token PLE packing)\n");
+}
+
+void HyperFoldEngine::ple_ahead_request(const int64_t hist3[3]) {
+    if (!ple_ahead_cfg_) return;
+    (void)ple_ahead_.request(hist3);
+}
+
+bool HyperFoldEngine::ple_ahead_take(const int64_t hist3[3], void* embed_dst, int16_t* ngram_dst) {
+    if (!ple_ahead_cfg_) return false;
+    return ple_ahead_.take(hist3, embed_dst,
+                           sizeof(__nv_bfloat16) * ModelConfig::HIDDEN_SIZE,
+                           ngram_dst,
+                           sizeof(int16_t) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS);
 }
 
 void HyperFoldEngine::init_evict_planner() {
@@ -1864,8 +2100,14 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
-    HF_CUDA_CHECK(cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0));
+    cudaError_t irc = cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0);
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
+    if (irc == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        graph_ver_exec_[slot][M][is_sparse] = nullptr;
+    } else {
+        HF_CUDA_CHECK(irc);
+    }
 
     state_.committed = saved_committed;
     state_.working   = saved_working;
@@ -1962,6 +2204,10 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
 
 void HyperFoldEngine::release() {
     stop_prefetch_async();
+    // Join the PLE-AHEAD worker before any host pool it reads is torn down.
+    ple_ahead_.stop();
+    ple_ahead_cfg_ = false;
+    batch_spec_cfg_.enabled = false;
     destroy_m1_graphs();
     for (int i = 0; i < M1_PKT_RING; ++i) {
         if (ev_m1_dma_[i]) { cudaEventDestroy(ev_m1_dma_[i]); ev_m1_dma_[i] = nullptr; }
@@ -1994,6 +2240,10 @@ void HyperFoldEngine::release() {
     d_embed_mapped_ = nullptr;
     has_photon_gdn_anchor_   = false;
     initialized_ = false;
+    d_overthink_tok_mask_ = nullptr;
+    overthink_markers_.clear();
+    overthink_penalty_ = 0.0f;
+    think_tracker_.reset();
 }
 
 void HyperFoldEngine::set_prefetch_install_gate(std::function<void(const std::function<void()>&)> gate) {
@@ -2337,6 +2587,7 @@ void HyperFoldEngine::resolve_photon_anchor(const int64_t* tokens, int comp_star
 }
 
 void HyperFoldEngine::reset_state(bool skip_state_reset) {
+    think_tracker_.reset();
     disarm_lazy_photon();
     has_photon_gdn_anchor_ = false;
     gdn_log_decay_shift_ = 0.0f;
@@ -2550,7 +2801,11 @@ const float* HyperFoldEngine::forward_tokens(
         M1InputPacket* h_pkt = &h_m1_packet_[pkt_idx];
 
         int64_t hist3[3] = { state_.ple_last_ids[0], state_.ple_last_ids[1], tokens[0] };
-        host_dma_.pack_m1_token_host(hist3, h_pkt->embed, h_pkt->ngram_rows);
+        // PLE-AHEAD: consume a worker-thread packet when the 3-token key matches
+        // exactly, otherwise pack synchronously as before (never a correctness risk).
+        if (!ple_ahead_take(hist3, h_pkt->embed, h_pkt->ngram_rows)) {
+            host_dma_.pack_m1_token_host(hist3, h_pkt->embed, h_pkt->ngram_rows);
+        }
         h_pkt->past_len = kv_.seq_len;
         h_pkt->gdn_log_decay_shift = gdn_log_decay_shift_;
 
@@ -2847,6 +3102,38 @@ const float* HyperFoldEngine::forward_tokens(
     return last_logits_ptr;
 }
 
+void HyperFoldEngine::apply_overthink_penalty(float* logits, int rows, uint32_t row_mask) {
+    if (!overthink_penalty_enabled(overthink_penalty_) || logits == nullptr || rows <= 0 || row_mask == 0u) return;
+    if (rows < 32) row_mask &= (1u << rows) - 1u;
+    if (row_mask == 0u) return;
+    constexpr int kThreads = 256;
+    const int blocks = (ModelConfig::VOCAB_SIZE + kThreads - 1) / kThreads;
+    apply_vocab_mask_bias_rowmask_kernel<<<dim3(blocks, rows), kThreads, 0, stream_compute_>>>(
+        logits, d_overthink_tok_mask_, overthink_penalty_, row_mask, rows, ModelConfig::VOCAB_SIZE);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    last_fwd_computed_argmax_ = false; // a precomputed argmax is stale after the bias
+}
+
+void HyperFoldEngine::advance_decode_think(const int64_t* committed, int n) {
+    if (!overthink_penalty_enabled(overthink_penalty_) || committed == nullptr || n <= 0) return;
+    // The last token of a multi-token step is the only one whose logits were kept
+    // (forward_tokens projects just that row), so only its row mask matters here.
+    ThinkStateTracker probe = think_tracker_;
+    probe.advance_committed(committed, n - 1);
+    if (probe.row_mask(committed + n - 1, 1) != 0u) apply_overthink_penalty(d_logits_, 1, 1u);
+    think_tracker_.advance_committed(committed, n);
+}
+
+void HyperFoldEngine::seed_think_from_prompt(const int64_t* prompt, int n, bool have_logits) {
+    if (!overthink_penalty_enabled(overthink_penalty_)) return;
+    think_tracker_.think_start_id = think_start_id_;
+    think_tracker_.think_end_id   = think_end_id_;
+    think_tracker_.reset();
+    think_tracker_.advance_committed(prompt, n);
+    // The first generated token follows the prompt: penalize iff it starts inside  thinking.
+    if (have_logits && think_tracker_.in_think) apply_overthink_penalty(d_logits_, 1, 1u);
+}
+
 int HyperFoldEngine::slot_seq_len(int slot) const {
     if (slot == 0) return kv_.seq_len;
     if (slot > 0 && slot < max_batch_slots_) return extra_slots_[slot - 1].seq_len;
@@ -2876,6 +3163,9 @@ void HyperFoldEngine::reset_slot(int slot) {
     es.seq_len = 0;
     es.ple_last_ids[0] = ModelConfig::PLE_EOS_TOKEN_ID;
     es.ple_last_ids[1] = ModelConfig::PLE_EOS_TOKEN_ID;
+    es.think.think_start_id = think_start_id_;
+    es.think.think_end_id   = think_end_id_;
+    es.think.reset();
 }
 
 const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int M, bool compute_logits) {
@@ -2883,7 +3173,11 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
     invalidate_live_cursor();
     prefix_ring_.invalidate_vram_tracking(0);
     if (slot == 0) {
-        return forward_tokens(tokens, M, compute_logits);
+        const float* logits = forward_tokens(tokens, M, compute_logits);
+        if (overthink_penalty_enabled(overthink_penalty_)) {
+            seed_think_from_prompt(tokens, M, compute_logits);
+        }
+        return logits;
     }
     if (slot < 0 || slot >= max_batch_slots_) {
         throw std::runtime_error("prefill_slot: invalid slot " + std::to_string(slot));
@@ -3003,6 +3297,13 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
         es.ple_last_ids[1] = hist[chunk + 1];
         offset += chunk;
     }
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        es.think.think_start_id = think_start_id_;
+        es.think.think_end_id   = think_end_id_;
+        es.think.reset();
+        es.think.advance_committed(tokens, M);
+        if (compute_logits && es.think.in_think) apply_overthink_penalty(d_logits_, 1, 1u);
+    }
     return last_logits_ptr;
 }
 
@@ -3076,6 +3377,20 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
             es.ple_last_ids[1] = tokens[m];
         }
     }
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        uint32_t think_rows = 0;
+        for (int m = 0; m < B; ++m) {
+            const int s = slot_ids[m];
+            ThinkStateTracker& tr = (s == 0) ? think_tracker_ : extra_slots_[s - 1].think;
+            if ((tr.row_mask(tokens + m, 1) & 1u) != 0u) think_rows |= (1u << m);
+        }
+        apply_overthink_penalty(d_logits_, B, think_rows);
+        for (int m = 0; m < B; ++m) {
+            const int s = slot_ids[m];
+            ThinkStateTracker& tr = (s == 0) ? think_tracker_ : extra_slots_[s - 1].think;
+            tr.advance_one(tokens[m]);
+        }
+    }
     return d_logits_;
 }
 
@@ -3098,6 +3413,169 @@ void HyperFoldEngine::forward_batch_decode(
         out_tokens, d_spec_emitted_, static_cast<size_t>(B) * sizeof(int64_t),
         cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+}
+
+// Multi-slot batch-MTP step (NEFON_BATCH_MTP=1 / --batch-mtp).
+//
+// Execution model, all lossless by construction:
+//   1. The poly.16 ladder decides each slot's draft width for this step's
+//      concurrency. Only the owner slot (0) owns the dual-slot verify/commit
+//      state, so it is the only slot declared `verify_capable`; every other slot
+//      is pinned to draft_k = 0 and rides the batched decode graph, which emits
+//      exactly one verified token - the same tokens the upstream path emits.
+//   2. The batched slots are split into fixed {1,2,4,6,8} graph buckets (or one
+//      group of their exact size without NEFON_BATCH_FIXED_BUCKETS), so every
+//      launch hits an already captured graph shape.
+//   3. Each slot's KV position / GDN-QSA commit offset / accepted counter is
+//      tracked independently and `isolated()` is asserted before any work runs:
+//      a slot whose window would overlap another aborts the step instead of
+//      silently contaminating it.
+void HyperFoldEngine::forward_batch_mtp_decode(
+    const int32_t* slot_ids,
+    const int64_t* tokens,
+    const SamplingParams* params,
+    const uint64_t* step_counters,
+    int B,
+    BatchMtpStep* out
+) {
+    if (out == nullptr) throw std::runtime_error("forward_batch_mtp_decode: out == nullptr");
+    *out = BatchMtpStep{};
+    if (B <= 0) return;
+
+    const bool lane = batch_spec_cfg_.enabled && weights_.mtp.loaded && B > 0 && cfg_.load_mtp;
+    if (!lane) {
+        // Disabled (default): exactly the upstream behaviour.
+        std::vector<int64_t> next(static_cast<size_t>(B));
+        forward_batch_decode(slot_ids, tokens, params, step_counters, B, next.data());
+        for (int m = 0; m < B; ++m) {
+            out->emitted_count[m] = 1;
+            out->emitted[m][0] = next[static_cast<size_t>(m)];
+        }
+        out->bucket = B;
+        out->groups = 1;
+        return;
+    }
+
+    if (B == 1 && slot_ids[0] == 0) {
+        // Single slot: same contract as the solo --mtp path, driven by the ladder's
+        // c=1 width. Lossless greedy parity holds either way.
+        const int k = std::max(1, hf::batchspec::draft_width(batch_spec_cfg_, 1));
+        const SpeculativeAcceptResult r = decode_step_speculative_mtp(
+            tokens[0], k, params[0], step_counters[0]);
+        auto& st = spec_slots_[0];
+        st.kv_base = 0;
+        st.kv_pos  = std::max(0, slot_seq_len(0) - r.num_emitted);
+        (void)hf::batchspec::begin_step(st, r.num_accepted_drafts);
+        if (hf::batchspec::apply_step(st, r.num_accepted_drafts) < 0) {
+            throw std::runtime_error("forward_batch_mtp_decode: impossible accept count");
+        }
+        out->emitted_count[0]   = r.num_emitted;
+        out->accepted_drafts[0] = r.num_accepted_drafts;
+        std::memcpy(out->emitted[0], r.emitted_tokens,
+                    static_cast<size_t>(r.num_emitted) * sizeof(int64_t));
+        out->bucket   = 1;
+        out->groups   = 1;
+        out->drafting = 1;
+        return;
+    }
+
+    const int c = std::min({B, max_batch_slots_, MAX_BATCH_SLOTS});
+    int32_t sids[MAX_BATCH_SLOTS];
+    int kv_pos[MAX_BATCH_SLOTS];
+    int kv_base[MAX_BATCH_SLOTS];
+    bool capable[MAX_BATCH_SLOTS];
+    for (int i = 0; i < c; ++i) {
+        const int s = slot_ids[i];
+        if (s < 0 || s >= max_batch_slots_) {
+            throw std::runtime_error("forward_batch_mtp_decode: invalid slot " + std::to_string(s));
+        }
+        sids[i]     = s;
+        kv_pos[i]   = slot_seq_len(s);
+        kv_base[i]  = s * slot_kv_cap_;
+        capable[i]  = (s == 0); // dual-slot verify/commit state exists for slot 0 only
+        auto& st = spec_slots_[s];
+        if (st.slot != s) st.reset(s, kv_base[i]);
+        st.kv_base = kv_base[i];
+        st.kv_pos  = kv_pos[i];
+    }
+
+    last_batch_plan_ = hf::batchspec::make_plan(batch_spec_cfg_, sids, kv_pos, kv_base, capable, c);
+    for (int i = 0; i < c; ++i) {
+        const int s = sids[i];
+        if (!hf::batchspec::begin_step(spec_slots_[s], last_batch_plan_.slots[i].draft_k)) {
+            throw std::runtime_error("forward_batch_mtp_decode: draft width out of range");
+        }
+    }
+    // Isolation contract: snapshot the *active* slots (ids may be sparse) and
+    // assert distinct ids with pairwise disjoint absolute KV windows. A violation
+    // aborts the step rather than letting one slot's rollback touch another's KV.
+    hf::batchspec::SlotState active_states[MAX_BATCH_SLOTS];
+    for (int i = 0; i < c; ++i) active_states[i] = spec_slots_[sids[i]];
+    if (!hf::batchspec::isolated(active_states, c)) {
+        throw std::runtime_error("forward_batch_mtp_decode: per-slot state isolation violated");
+    }
+
+    out->bucket   = last_batch_plan_.bucket;
+    out->drafting = last_batch_plan_.drafting_slots;
+
+    int grouped[MAX_BATCH_SLOTS];
+    int n_grouped = 0;
+    for (int i = 0; i < c; ++i) {
+        const auto& sp = last_batch_plan_.slots[i];
+        if (!sp.drafting) {
+            grouped[n_grouped++] = i;
+            continue;
+        }
+        // Speculative window on the owner slot: same verify/commit machinery as
+        // the solo --mtp path, just driven by the ladder's width.
+        const SpeculativeAcceptResult r = decode_step_speculative_mtp(
+            tokens[i], sp.draft_k, params[i], step_counters[i]);
+        const int slot = sids[i];
+        const int emitted = hf::batchspec::apply_step(spec_slots_[slot], r.num_accepted_drafts);
+        if (emitted < 0) {
+            throw std::runtime_error("forward_batch_mtp_decode: verify returned an impossible accept count");
+        }
+        out->accepted_drafts[i] = r.num_accepted_drafts;
+        out->emitted_count[i]   = static_cast<int32_t>(emitted);
+        std::memcpy(out->emitted[i], r.emitted_tokens,
+                    static_cast<size_t>(emitted) * sizeof(int64_t));
+    }
+
+    // Batched slots: fixed-bucket groups so every launch reuses a captured graph.
+    int group_sizes[MAX_BATCH_SLOTS] = {};
+    const int groups = hf::batchspec::split_groups(n_grouped, batch_spec_cfg_.fixed_buckets,
+                                                   group_sizes, MAX_BATCH_SLOTS);
+    out->groups = groups;
+    int cursor = 0;
+    for (int g = 0; g < groups; ++g) {
+        const int n = std::min(group_sizes[g], n_grouped - cursor);
+        if (n <= 0) break;
+        int32_t g_sids[MAX_BATCH_SLOTS];
+        int64_t g_toks[MAX_BATCH_SLOTS];
+        SamplingParams g_sps[MAX_BATCH_SLOTS];
+        uint64_t g_ctr[MAX_BATCH_SLOTS];
+        int64_t g_out[MAX_BATCH_SLOTS];
+        for (int j = 0; j < n; ++j) {
+            const int i = grouped[cursor + j];
+            g_sids[j] = sids[i];
+            g_toks[j] = tokens[i];
+            g_sps[j]  = params[i];
+            g_ctr[j]  = step_counters[i];
+        }
+        forward_batch_decode(g_sids, g_toks, g_sps, g_ctr, n, g_out);
+        for (int j = 0; j < n; ++j) {
+            const int i    = grouped[cursor + j];
+            const int slot = g_sids[j];
+            const int emitted = hf::batchspec::apply_step(spec_slots_[slot], 0);
+            if (emitted != 1) {
+                throw std::runtime_error("forward_batch_mtp_decode: batched slot emitted != 1");
+            }
+            out->accepted_drafts[i] = 0;
+            out->emitted_count[i]   = 1;
+            out->emitted[i][0]      = g_out[j];
+        }
+        cursor += n;
+    }
 }
 
 void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
@@ -3480,6 +3958,8 @@ bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint, H
     stash_.sess_tenant_salt   = std::exchange(sess_tenant_salt_, Hash128{});
     stash_.sess_tiles      = std::exchange(sess_tiles_, std::vector<int>{});
     stash_.sess_anchor     = std::exchange(sess_anchor_f16_, std::vector<uint8_t>{});
+    stash_.think = think_tracker_;
+    think_tracker_.reset();
     guest_ = true;
     ++consecutive_guests_;
     std::fprintf(stderr, "[Session] guest request (%d tokens, shares %d with the session, guest #%d): %d-token session kept\n",
@@ -3509,6 +3989,7 @@ void HyperFoldEngine::end_guest() {
         sess_tenant_salt_   = std::exchange(stash_.sess_tenant_salt, Hash128{});
         sess_tiles_      = std::move(stash_.sess_tiles);
         sess_anchor_f16_ = std::move(stash_.sess_anchor);
+        think_tracker_ = stash_.think;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[Session] failed to restore session after guest request, dropping it: %s\n", e.what());
         reset_state();
@@ -3690,6 +4171,10 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // Window at the end of the prompt that is measured for the question before the answer
     // starts (same size as the PHOTON prefill's probe).
     constexpr int kProbeWindow = 256;
+
+    // A ring restore is fast, but the suffix prefill that follows is not: give a client that
+    // left during the restore an immediate escape before any exact forward runs.
+    check_cancel();
 
     // Exact 1x prefill of [from, to) in 2,048-token chunks, capturing ring boundaries along the way.
     auto exact_range = [&](int from, int to, bool logits, bool pin_boundaries = false) {
@@ -3906,6 +4391,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         save_checkpoint(ckpt_last_, M);
     }
     last_turn_had_visuals_ = has_visuals;
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        seed_think_from_prompt(tokens, M, compute_logits);
+    }
     return restored;
 }
 
@@ -5680,6 +6168,15 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     }
     last_fwd_computed_argmax_ = false;
     const int past_len = kv_.seq_len;
+    auto apply_think_verify_rows = [&]() {
+        if (!overthink_penalty_enabled(overthink_penalty_)) return;
+        // Row m predicts after tokens[m]; </think> rows are forced off by the tracker.
+        // shortcut: tree verify rows use the linear think mask; branch-B rows are
+        // speculative and re-verified after compaction, so a wrong soft bias there
+        // cannot break losslessness.
+        const uint32_t row_mask = think_tracker_.row_mask(tokens, M);
+        if (row_mask != 0u) apply_overthink_penalty(d_logits_, M, row_mask);
+    };
 
     int64_t hist[2 + DualSlotRecurrentState::MAX_VERIFY_TOK];
     hist[0] = state_.ple_last_ids[0];
@@ -5700,7 +6197,12 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (ld <= fork_d) return tokens[ld];
         return tokens[branch_b + (ld - fork_d - 1)];
     };
-    if (!do_prof_ver && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads() &&
+    // Keep persistent CUDA/HIP verify graphs for M <= 6 (hot DFlash2/MTP steady-state) and
+    // tree verify (branch_b > 0). Occasional long GaaD-lite linear drafts (M = 7..16) run
+    // via the eager path below so we never lazily instantiate up to 40 extra 40-layer graphs
+    // (~1.5+ GiB driver VRAM) and trigger OOM on 24 GiB GPUs.
+    const bool allow_ver_graph = (M <= 6 || branch_b > 0);
+    if (!do_prof_ver && use_m1_cuda_graph_ && allow_ver_graph && host_dma_.has_disjoint_heads() &&
         kv_.seq_len + M <= ver_graph_limit) {
         for (int i = 0; i < M; ++i) {
             if (branch_b > 0 && i >= branch_b) {
@@ -5723,15 +6225,33 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
         const int slot = state_.committed;
         const int is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+        bool graph_ok = true;
         if (graph_ver_exec_[slot][M][is_sparse] == nullptr) {
-            capture_verify_graph(slot, M, is_sparse);
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (128ULL << 20)) {
+                graph_ok = false;
+            } else {
+                capture_verify_graph(slot, M, is_sparse);
+            }
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
-        gdn_ver_shift_in_device_ = gdn_log_decay_shift_;
-        gdn_ver_shift_synced_ = true;
-        HF_CUDA_CHECK(cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_));
-        return d_logits_;
+        if (graph_ok && graph_ver_exec_[slot][M][is_sparse] != nullptr) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
+            gdn_ver_shift_in_device_ = gdn_log_decay_shift_;
+            gdn_ver_shift_synced_ = true;
+            cudaError_t lrc = cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_);
+            if (lrc == cudaSuccess) {
+                apply_think_verify_rows();
+                return d_logits_;
+            }
+            if (lrc == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                cudaGraphExecDestroy(graph_ver_exec_[slot][M][is_sparse]);
+                graph_ver_exec_[slot][M][is_sparse] = nullptr;
+            } else {
+                HF_CUDA_CHECK(lrc);
+            }
+        }
     }
 
 
@@ -5865,6 +6385,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         ++diag_prof_ver_cnt;
     }
+    apply_think_verify_rows();
     return d_logits_;
 }
 
@@ -5898,6 +6419,11 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
     } else {
         state_.ple_last_ids[0] = verify_tokens[num_accepted - 2];
         state_.ple_last_ids[1] = verify_tokens[num_accepted - 1];
+    }
+    if (overthink_penalty_enabled(overthink_penalty_)) {
+        // verify_tokens[0..num_accepted) are the tokens actually committed (branch-B
+        // compaction rewrote them before this call).
+        think_tracker_.advance_committed(verify_tokens, num_accepted);
     }
 }
 
@@ -5962,6 +6488,10 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         weights_.mtp_nanospec.ingest_tokens(&pending_token, 1, stream_compute_);
     }
 
+    const bool think_pen = overthink_penalty_enabled(overthink_penalty_);
+    ThinkStateTracker draft_think;
+    if (think_pen) draft_think = think_tracker_; // probe: pending + drafts are not committed yet
+
     // Snapshot the 4-slot indexer raw tail so rejected draft steps cannot corrupt
     // still-needed accepted block-start raw keys on rollback (replayed after verify).
     const bool mtp_snapshot_tail = mtp_kv_.ring_enabled() && (draft_k > 1);
@@ -5970,7 +6500,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
                                       4 * 128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
     }
     const bool mtp_idx_reuse = mtp_idx_reuse_enabled();
-    const bool fast_draft = mtp_fast_draft_enabled() && d_embed_mapped_ != nullptr &&
+    const bool fast_draft = !think_pen && mtp_fast_draft_enabled() && d_embed_mapped_ != nullptr &&
                             d_mtp_draft_toks_ != nullptr &&
                             (mtp_kv_.ring_enabled() || mtp_base_pos + draft_k <= mtp_kv_.max_tokens);
     if (fast_draft) {
@@ -5999,7 +6529,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         for (int k = 0; k < draft_k; ++k) {
             const int idx_reuse_mode = mtp_idx_reuse ? (k == 0 ? 1 : 2) : 0;
             int64_t d_tok = 0;
-            if (use_nanospec) {
+            if (use_nanospec && !think_pen) {
                 auto* d_tok_i32 = reinterpret_cast<int32_t*>(d_argmax_out_);
                 launch_mtp_single_step(
                     cur_streams, cur_tok, mtp_base_pos + k,
@@ -6017,6 +6547,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
                     weights_, host_dma_, mtp_kv_,
                     next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
                     idx_reuse_mode);
+                if (think_pen) {
+                    const uint32_t rm = draft_think.row_mask(&cur_tok, 1);
+                    if (rm != 0u) apply_overthink_penalty(d_mtp_logits_, 1, 1u);
+                    draft_think.advance_one(cur_tok);
+                }
                 launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
                                           d_work_scratch_, d_argmax_out_, stream_compute_);
                 HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t),
@@ -6056,6 +6591,13 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
+    // PLE-AHEAD: the next M=1 step's packet key is fully known now, so let the
+    // worker pack it while the commit/KV refresh below still runs on the GPU.
+    if (ple_ahead_cfg_ && res.num_emitted >= 1) {
+        const int64_t hist3[3] = { state_.ple_last_ids[0], state_.ple_last_ids[1],
+                                   res.emitted_tokens[res.num_emitted - 1] };
+        ple_ahead_request(hist3);
+    }
     if (use_nanospec) {
         weights_.mtp_nanospec.ingest_tokens(res.emitted_tokens, res.num_emitted, stream_compute_);
     }
@@ -6400,6 +6942,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
         }
         if (exp_tok < min_verify_yield) {
             forward_tokens(&pending_token, 1, /*compute_logits=*/true);
+            advance_decode_think(&pending_token, 1);
             int64_t tok = sample_token_gpu(params, step_counter);
             SpeculativeAcceptResult res{};
             res.num_accepted_drafts = 0;

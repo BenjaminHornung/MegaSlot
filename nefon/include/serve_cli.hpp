@@ -53,6 +53,12 @@ struct ServeCliOptions {
     float decensor_think_strength = -1.0f;
     float decensor_answer_strength = -1.0f;
     float decensor_threshold_scale = 1.0f;
+
+    // PolyStrata draft-head upgrades (MTP + DFlash-2); all opt-in, target verify untouched.
+    std::string draft_vocab_file;       // --draft-vocab-file: curated draft rows (raw int32 IDs)
+    int draft_head_q4 = -1;             // --draft-head-q4 / --no-draft-head-q4: -1 = unset
+    int draft_head_q4_rows = 0;         // --draft-head-q4-rows: 0 = unset (registry default)
+    bool dump_settings = false;         // --dump-settings: print the NEFON_* registry JSON and exit
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -131,6 +137,13 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (!opt.ecfg.kv_cache_mode.empty() && opt.ecfg.kv_cache_mode != "int8") {
         setenv("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str(), 1);
     }
+
+    // 3. PolyStrata draft-head upgrades (curated draft vocabulary + compact Q4_0 head).
+    if (!opt.draft_vocab_file.empty()) {
+        setenv("NEFON_DRAFT_VOCAB_FILE", opt.draft_vocab_file.c_str(), 1);
+    }
+    if (opt.draft_head_q4 >= 0)         set_i("NEFON_DRAFT_HEAD_Q4", opt.draft_head_q4);
+    if (opt.draft_head_q4_rows > 0)     set_i("NEFON_DRAFT_HEAD_Q4_ROWS", opt.draft_head_q4_rows);
 }
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
@@ -179,6 +192,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
         else if (a == "--min-vram") opt.ecfg.min_vram = true;
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
+        // Multi-slot batch-MTP speculative lane (needs --mtp; NEFON_BATCH_MTP=1 is the env form).
+        else if (a == "--batch-mtp") { opt.ecfg.batch_mtp = true; setenv("NEFON_BATCH_MTP", "1", 1); }
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
@@ -292,6 +307,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.hc_quant = q;
         }
         else if (a == "--draft-model") opt.draft_model_path = next();
+        else if (a == "--draft-vocab-file") opt.draft_vocab_file = next();
+        else if (a == "--draft-head-q4") opt.draft_head_q4 = 1;
+        else if (a == "--no-draft-head-q4") opt.draft_head_q4 = 0;
+        else if (a == "--draft-head-q4-rows") {
+            int n = std::stoi(next());
+            if (n < 1024) throw std::invalid_argument("--draft-head-q4-rows must be >= 1024");
+            opt.draft_head_q4_rows = n;
+        }
+        else if (a == "--dump-settings") opt.dump_settings = true;
         else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--default-max-tokens") {
@@ -408,7 +432,7 @@ inline void print_serve_usage() {
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
-                "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--no-ngram-draft] "
+                "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--batch-mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
@@ -422,6 +446,10 @@ inline void print_serve_usage() {
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Runtime conditional decensoring (NemoChonk): [--decensor <map_dir_or_safetensors>] "
                 "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
+                "       Draft LM-head (PolyStrata, opt-in; the exact target output.weight is never modified):\n"
+                "       [--draft-vocab-file <draft_vocab.bin> (= NEFON_DRAFT_VOCAB_FILE)] "
+                "[--draft-head-q4 (= NEFON_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"
+                "       [--dump-settings] prints the NEFON_* settings registry as JSON and exits\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

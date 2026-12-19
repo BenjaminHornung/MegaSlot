@@ -9,6 +9,7 @@
 
 #include "engine.hpp"
 #include "prefix_telemetry.hpp"
+#include "reasoning_restore_cache.hpp"
 #include "tokenizer.hpp"
 #include "chat_encoder.hpp"
 #include "vision_tower.hpp"
@@ -117,11 +118,16 @@ private:
     const Qwen4Tokenizer& tok_;
     Qwen4ChatEncoder chat_;
     ServerConfig cfg_;
+    // Exact-prefix multi-turn reasoning restoration: re-attaches the `reasoning_content`
+    // that coding agents strip from prior turns so the tokenized prompt still matches the
+    // cached KV/GDN prefix. Bounded LRU, thread-safe (NEFON_RESTORE_REASONING*).
+    ReasoningRestoreCache reasoning_cache_;
     std::unique_ptr<VisionTower> vision_;
     std::unique_ptr<LsaMemoryBank> lsa_memory_;
     LsaAuthRegistry lsa_auth_;
     std::mutex gen_mtx_;
     std::vector<int64_t> last_prompt_tokens_;        // guarded by gen_mtx_
+    Hash128 last_prompt_tenant_salt_{};              // guarded by gen_mtx_ (isolates multi-tenant diff)
     std::atomic<int> last_prefix_first_diff_{-1};    // updated with last_prompt_tokens_
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};

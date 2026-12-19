@@ -374,7 +374,10 @@ static void launch_mtp_step_core(
     launch_moe_forward(d_mixed, l0.moe, d_sub_y, work, 1, stream);
     launch_gated_residual_apply(d_out_streams, d_sub_y, d_post_b, 1, stream);
 
-    // 4. Collapse streams via mtp.final_mixer -> NanoSpec sub-vocab INT8 argmax OR shared 6-bpw lm_head
+    // 4. Collapse streams via mtp.final_mixer -> draft-head argmax OR shared 6-bpw lm_head.
+    //    Both draft-head modes (INT8 FIFO and Q4_0 planar) return a full-vocabulary token ID
+    //    through `d_out_tok_i32`, which is what the next step feeds to
+    //    launch_mtp_embed_gather_bf16 and what the target verify compares against.
     launch_gated_residual_mix(
         d_out_streams, weights.mtp.final_mixer, nullptr, nullptr, d_mixed, nullptr, work, cublas, 1, stream);
     if (d_out_tok_i32 != nullptr && weights.mtp_nanospec.valid()) {

@@ -801,6 +801,7 @@ bool PrefixRingCache::install_prefetched_kv_chunk(const Hash128& hash, const uin
     kv_slot_epoch_[ks] = ++access_epoch_;
     kv_slot_hits_[ks] = 1;
     kv_slot_pinned_[ks] = 0;
+    kv_slot_kind_[ks] = 0;
     kv_slot_has_exact_mask_[ks] = meta.has_exact_mask ? 1 : 0;
     std::memcpy(&kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], meta.exact_mask, 8 * sizeof(uint64_t));
 
@@ -1022,6 +1023,7 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, 
     kv_slot_epoch_.assign(num_kv_slots_, 0);
     kv_slot_hits_.assign(num_kv_slots_, 0);
     kv_slot_pinned_.assign(num_kv_slots_, 0);
+    kv_slot_kind_.assign(num_kv_slots_, 0);
     kv_slot_has_exact_mask_.assign(num_kv_slots_, 0);
     kv_slot_exact_mask_.assign(static_cast<size_t>(num_kv_slots_) * 8, ~0ULL);
 
@@ -1030,6 +1032,9 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, 
     state_slot_epoch_.assign(num_state_slots_, 0);
     state_slot_hits_.assign(num_state_slots_, 0);
     state_slot_pinned_.assign(num_state_slots_, 0);
+    state_slot_kind_.assign(num_state_slots_, 0);
+    message_boundary_hint_.store(0, std::memory_order_relaxed);
+    message_boundary_captures_.store(0, std::memory_order_relaxed);
 
     gen_counter_ = 1;
     access_epoch_ = 1;
@@ -1126,6 +1131,7 @@ void PrefixRingCache::clear(bool clear_disk) {
     std::fill(kv_slot_epoch_.begin(), kv_slot_epoch_.end(), 0);
     std::fill(kv_slot_hits_.begin(), kv_slot_hits_.end(), 0);
     std::fill(kv_slot_pinned_.begin(), kv_slot_pinned_.end(), 0);
+    std::fill(kv_slot_kind_.begin(), kv_slot_kind_.end(), 0);
     std::fill(kv_slot_has_exact_mask_.begin(), kv_slot_has_exact_mask_.end(), 0);
     std::fill(kv_slot_exact_mask_.begin(), kv_slot_exact_mask_.end(), ~0ULL);
 
@@ -1134,6 +1140,9 @@ void PrefixRingCache::clear(bool clear_disk) {
     std::fill(state_slot_epoch_.begin(), state_slot_epoch_.end(), 0);
     std::fill(state_slot_hits_.begin(), state_slot_hits_.end(), 0);
     std::fill(state_slot_pinned_.begin(), state_slot_pinned_.end(), 0);
+    std::fill(state_slot_kind_.begin(), state_slot_kind_.end(), 0);
+    message_boundary_hint_.store(0, std::memory_order_relaxed);
+    message_boundary_captures_.store(0, std::memory_order_relaxed);
 
     vram_chunk_hashes_.clear();
     vram_preserved_tokens_ = 0;
@@ -1176,6 +1185,100 @@ int PrefixRingCache::pinned_state_slots() const {
     int n = 0;
     for (int i = 0; i < num_state_slots_; ++i) if (state_slot_gen_[i] != 0 && state_slot_pinned_[i]) ++n;
     return n;
+}
+
+int PrefixRingCache::message_boundary_kv_slots() const {
+    int n = 0;
+    for (int i = 0; i < num_kv_slots_; ++i) {
+        if (kv_slot_gen_[i] != 0 && kv_slot_kind_[i] == static_cast<uint8_t>(BoundaryKind::MessageBoundary)) ++n;
+    }
+    return n;
+}
+
+int PrefixRingCache::message_boundary_state_slots() const {
+    int n = 0;
+    for (int i = 0; i < num_state_slots_; ++i) {
+        if (state_slot_gen_[i] != 0 && state_slot_kind_[i] == static_cast<uint8_t>(BoundaryKind::MessageBoundary)) ++n;
+    }
+    return n;
+}
+
+void PrefixRingCache::note_message_boundary_hint(int token_offset) {
+    if (!enabled_ || token_offset <= 0 || (token_offset % BLOCK_TOKENS) != 0) {
+        message_boundary_hint_.store(0, std::memory_order_relaxed);
+        return;
+    }
+    message_boundary_hint_.store(token_offset, std::memory_order_relaxed);
+}
+
+BoundaryKind PrefixRingCache::consume_boundary_hint_(int prefix_len) const {
+    const int hint = message_boundary_hint_.load(std::memory_order_relaxed);
+    if (hint <= 0 || prefix_len != hint) return BoundaryKind::Periodic;
+    message_boundary_hint_.store(0, std::memory_order_relaxed);
+    message_boundary_captures_.fetch_add(1, std::memory_order_relaxed);
+    return BoundaryKind::MessageBoundary;
+}
+
+int PrefixRingCache::find_message_boundary_victim_locked(bool kv_pool) const {
+    const int n = kv_pool ? num_kv_slots_ : num_state_slots_;
+    const auto& gen = kv_pool ? kv_slot_gen_ : state_slot_gen_;
+    const auto& kind = kv_pool ? kv_slot_kind_ : state_slot_kind_;
+    const auto& pin = kv_pool ? kv_slot_pinned_ : state_slot_pinned_;
+    const auto& ep = kv_pool ? kv_slot_epoch_ : state_slot_epoch_;
+    const uint64_t guard_ep = capture_guard_epoch_;
+    int best = -1;
+    uint64_t best_ep = UINT64_MAX;
+    for (int i = 0; i < n; ++i) {
+        if (gen[i] == 0) continue;
+        if (kind[i] != static_cast<uint8_t>(BoundaryKind::MessageBoundary)) continue;
+        if (pin[i]) continue;
+        if (guard_ep != 0 && ep[i] >= guard_ep) continue; // never reclaim the in-flight capture
+        if (ep[i] < best_ep) {
+            best_ep = ep[i];
+            best = i;
+        }
+    }
+    return best;
+}
+
+WarmupAdmission PrefixRingCache::would_evict_protected(int incoming_tokens, int protect_tokens) const {
+    WarmupAdmission adm;
+    if (!enabled_) {
+        adm.admit = false;
+        adm.reason = "disabled";
+        return adm;
+    }
+    int free_kv = 0, free_state = 0;
+    std::vector<CacheSlotView> kv_used, state_used;
+    auto collect = [&](bool kv_pool, int& free_slots, std::vector<CacheSlotView>& used) {
+        const int n = kv_pool ? num_kv_slots_ : num_state_slots_;
+        if (n <= 0) return;
+        const auto& gen = kv_pool ? kv_slot_gen_ : state_slot_gen_;
+        const auto& kind = kv_pool ? kv_slot_kind_ : state_slot_kind_;
+        const auto& pin = kv_pool ? kv_slot_pinned_ : state_slot_pinned_;
+        const auto& ep = kv_pool ? kv_slot_epoch_ : state_slot_epoch_;
+        const auto& owner = kv_pool ? kv_slot_owner_ : state_slot_owner_;
+        const uint64_t guard_ep = capture_guard_epoch_;
+        free_slots = 0;
+        used.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            if (gen[i] == 0) {
+                ++free_slots;
+                continue;
+            }
+            CacheSlotView v;
+            v.pinned = pin[i] != 0;
+            v.message_boundary = kind[i] == static_cast<uint8_t>(BoundaryKind::MessageBoundary);
+            v.in_capture = (guard_ep != 0 && ep[i] >= guard_ep);
+            auto it = entries_.find(owner[i]);
+            v.prefix_len = (it != entries_.end()) ? it->second.prefix_len : 0;
+            used.push_back(v);
+        }
+    };
+    collect(/*kv_pool=*/true, free_kv, kv_used);
+    collect(/*kv_pool=*/false, free_state, state_used);
+    return plan_non_evicting_warmup(free_kv, kv_used, free_state, state_used, incoming_tokens,
+                                    BLOCK_TOKENS, protect_tokens);
 }
 
 void PrefixRingCache::pin_boundary(const Hash128& boundary_hash) {
@@ -1238,6 +1341,17 @@ int PrefixRingCache::alloc_kv_slot_locked(const Hash128* skip_hashes, size_t ski
         if (kv_slot_gen_[i] == 0) return i;
     }
 
+    // 1b. Message-boundary checkpoints are the cheapest victim: they exist only to absorb an
+    //     edited/retried final user turn, so they go before any periodic checkpoint.
+    {
+        const int mb = find_message_boundary_victim_locked(/*kv_pool=*/true);
+        if (mb >= 0) {
+            spill_kv_slot_if_protected(mb);
+            kv_slot_kind_[mb] = 0; // the reusing capture decides the kind
+            return mb;
+        }
+    }
+
     auto is_skipped = [&](int i) -> bool {
         if (!skip_hashes || skip_count == 0) return false;
         const Hash128& o = kv_slot_owner_[i];
@@ -1295,6 +1409,7 @@ int PrefixRingCache::alloc_kv_slot_locked(const Hash128* skip_hashes, size_t ski
     if (victim < 0) return -1;
 
     spill_kv_slot_if_protected(victim);
+    kv_slot_kind_[victim] = 0; // the reusing capture decides the kind
     return victim;
 }
 
@@ -1318,6 +1433,17 @@ int PrefixRingCache::alloc_state_slot_locked(const Hash128& preferred_parent, bo
     // 1. First free slot
     for (int i = 0; i < num_state_slots_; ++i) {
         if (state_slot_gen_[i] == 0) return i;
+    }
+
+    // 1b. Message-boundary imprints are reclaimed before periodic checkpoints (same policy
+    //     as alloc_kv_slot_locked, so a boundary's two slots are never split across policies).
+    {
+        const int mb = find_message_boundary_victim_locked(/*kv_pool=*/false);
+        if (mb >= 0) {
+            spill_state_slot_if_protected(mb);
+            state_slot_kind_[mb] = 0; // the reusing capture decides the kind
+            return mb;
+        }
     }
 
     // 2. 2Q LRU over unpinned state slots (skip slots from the active capture session)
@@ -2036,6 +2162,7 @@ void PrefixRingCache::capture_boundary(
         : alloc_kv_slot_locked();
     const bool reuse_live_kv = (existing != entries_.end() && kv_slot_live(existing->second));
     const uint64_t kv_gen = reuse_live_kv ? existing->second.kv_gen : ++gen_counter_;
+    const BoundaryKind bkind = consume_boundary_hint_(prefix_len);
     if (!reuse_live_kv) {
         kv_slot_gen_[kv_slot] = kv_gen;
         kv_slot_owner_[kv_slot] = boundary_hash;
@@ -2043,6 +2170,7 @@ void PrefixRingCache::capture_boundary(
         kv_slot_hits_[kv_slot] = 0;
         kv_slot_pinned_[kv_slot] = 0;
     }
+    if (bkind == BoundaryKind::MessageBoundary) kv_slot_kind_[kv_slot] = static_cast<uint8_t>(bkind);
 
     const int st_slot = alloc_state_slot_locked(parent_hash, supersede_parent_state);
     const uint64_t st_gen = ++gen_counter_;
@@ -2051,6 +2179,7 @@ void PrefixRingCache::capture_boundary(
     state_slot_epoch_[st_slot] = ++access_epoch_;
     state_slot_hits_[st_slot] = 0;
     state_slot_pinned_[st_slot] = 0;
+    state_slot_kind_[st_slot] = static_cast<uint8_t>(bkind);
 
     if (!reuse_live_kv) {
         // Pack the newest 2,048-token QSA KV chunk (GPU staging -> D2H, or host-side from Tier-2)
@@ -2145,6 +2274,8 @@ void PrefixRingCache::capture_kv_only_boundary(
     kv_slot_epoch_[kv_slot] = ++access_epoch_;
     kv_slot_hits_[kv_slot] = 0;
     kv_slot_pinned_[kv_slot] = 0;
+    const BoundaryKind bkind = consume_boundary_hint_(prefix_len);
+    if (bkind == BoundaryKind::MessageBoundary) kv_slot_kind_[kv_slot] = static_cast<uint8_t>(bkind);
 
     uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * kv_chunk_bytes_;
     if (fits_vram) {

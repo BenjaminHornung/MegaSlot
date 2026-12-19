@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.23 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.28 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.23 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.28 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -102,6 +102,7 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/spec_decode/constrained_grammar.cpp
     csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
@@ -184,7 +185,7 @@ if(BUILD_TESTING)
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_coprune_verify.cu tests/test_df2_fused_kv.cu tests/test_pure_lru.cu tests/test_hip_nt_parity.cu tests/test_mtp_window_ring.cu tests/test_mtp_fast_draft.cu tests/test_ple_int8_parity.cu tests/test_hip_splitk_fusion.cu tests/test_s2_moe_redirect.cu tests/test_think_gdn_decay.cu tests/test_statetier_imprint.cu
-            tests/test_shared_expert_lora.cu tests/test_mtp_nanospec.cu tests/test_gdn_conv_sweep_fuse.cu tests/test_hc_int4_parity.cu
+            tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu tests/test_mtp_nanospec.cu tests/test_gdn_conv_sweep_fuse.cu tests/test_hc_int4_parity.cu tests/test_exl3_multi_bpw.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -230,6 +231,18 @@ if(BUILD_TESTING)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
     add_test(NAME server_helpers COMMAND test_server_helpers)
 
+    # Strata/PolyStrata agent serving: exact-prefix reasoning restoration, message-boundary
+    # checkpoints, Anthropic cache_control breakpoints, non-evicting warm-up guard (CPU).
+    add_executable(test_poly_serving_prefix tests/test_poly_serving_prefix.cpp)
+    target_link_libraries(test_poly_serving_prefix PRIVATE nefon_core)
+    add_test(NAME poly_serving_prefix COMMAND test_poly_serving_prefix)
+
+    # Native C++20 constrained decoding: JSON object / JSON Schema / Qwen4 XML
+    # tool-call grammar, token bitmask cache, forced-token fast path (CPU).
+    add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)
+    target_link_libraries(test_poly_constrained_grammar PRIVATE nefon_core)
+    add_test(NAME poly_constrained_grammar COMMAND test_poly_constrained_grammar)
+
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)
@@ -237,6 +250,22 @@ if(BUILD_TESTING)
         add_test(NAME no_fork_or_shell
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_fork_or_shell.py
                          ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    endif()
+
+    # CPU-only: PolyStrata curated draft vocabulary (loader/remap), the Q4_0 block-32
+    # planar draft-head math the GEMV kernels call, and the NEFON_* settings registry.
+    # Header-only on purpose: no GPU, no nefon_core, runs in seconds.
+    add_executable(test_poly_draft_vocab_registry tests/test_poly_draft_vocab_registry.cpp)
+    target_include_directories(test_poly_draft_vocab_registry PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME poly_draft_vocab_registry COMMAND test_poly_draft_vocab_registry)
+
+    # CPU-only: the offline draft-vocabulary generator on a synthetic tokenizer.json.
+    if(Python3_FOUND)
+        add_test(NAME poly_draft_vocab_generator
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build_draft_vocab.py)
     endif()
 
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
@@ -320,6 +349,12 @@ if(BUILD_TESTING)
     add_test(NAME pure_lru COMMAND test_pure_lru)
     set_tests_properties(pure_lru PROPERTIES LABELS "gpu")
 
+    # EXL3 multi-BPW dequant + linear parity (K = 1,2,3,4,5,6,8).
+    add_executable(test_exl3_multi_bpw tests/test_exl3_multi_bpw.cu)
+    target_link_libraries(test_exl3_multi_bpw PRIVATE nefon_core)
+    add_test(NAME exl3_multi_bpw COMMAND test_exl3_multi_bpw)
+    set_tests_properties(exl3_multi_bpw PROPERTIES LABELS "gpu")
+
     # Non-temporal weight load parity (NT=false vs NT=true) for EXL3 dense/MoE + INT8 HC mixer.
     add_executable(test_hip_nt_parity tests/test_hip_nt_parity.cu)
     target_link_libraries(test_hip_nt_parity PRIVATE nefon_core)
@@ -353,6 +388,11 @@ if(BUILD_TESTING)
     target_include_directories(test_evict_mtp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME evict_mtp COMMAND test_evict_mtp)
 
+    # CPU-only: exact overthinking-marker matching + think-scoped verify row masks.
+    add_executable(test_overthink_penalty tests/test_overthink_penalty.cpp)
+    target_include_directories(test_overthink_penalty PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME overthink_penalty COMMAND test_overthink_penalty)
+
     # Prefix-hit telemetry classifier + CacheScout async prefetch worker (CPU).
     add_executable(test_prefix_scout tests/test_prefix_scout.cpp)
     target_include_directories(test_prefix_scout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -363,6 +403,14 @@ if(BUILD_TESTING)
     add_executable(test_lsa_rope_utils tests/test_lsa_rope_utils.cpp)
     target_include_directories(test_lsa_rope_utils PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME lsa_rope_utils COMMAND test_lsa_rope_utils)
+
+    # CPU-only: PolyStrata batch-speculation lane (ladder / fixed buckets /
+    # per-slot isolation), MADV_NOHUGEPAGE host-pool guard, Warm-Pin mirror
+    # accounting, EXPDEC LDS staging parity, PLE-AHEAD lookaside.
+    add_executable(test_poly_batch_spec_moe tests/test_poly_batch_spec_moe.cpp)
+    target_include_directories(test_poly_batch_spec_moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_poly_batch_spec_moe PRIVATE Threads::Threads)
+    add_test(NAME poly_batch_spec_moe COMMAND test_poly_batch_spec_moe)
 
     # CPU-only: Phase-1 Multi-Tenant PHOTON-LSA Memory Bank + KVGov Boundary Salting + Auth/ACL.
     add_executable(test_lsa_memory_bank tests/test_lsa_memory_bank.cpp)
@@ -376,7 +424,6 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_inkling2_moe.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_inkling2_engine.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_kvarn_kv.cu PROPERTIES LANGUAGE HIP)
-        set_source_files_properties(tests/test_kvarn_pp_scale.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_ggml_quants.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hip_qsa_parity.cu PROPERTIES LANGUAGE HIP)

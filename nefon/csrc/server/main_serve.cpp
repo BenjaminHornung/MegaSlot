@@ -11,6 +11,7 @@
 #include "qwen4exp_draft.hpp"
 #include "qwen4exp_engine.hpp"
 #include "qwen4exp_http_server.hpp"
+#include "settings_registry.hpp"
 #include "nemochonk_engine.hpp"
 #include "nemochonk_http_server.hpp"
 #include "tekken_tokenizer.hpp"
@@ -91,12 +92,30 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "warning: unknown flag ignored: %s\n", flag.c_str());
     }
 
+    // CLI overrides land in the environment first so the registry sees exactly what the
+    // engine will read.
+    apply_serve_cli_env(opt);
+
+    // ---- central NEFON_* settings registry -------------------------------------------
+    // Catches the three failure modes plain getenv() cannot: a typo'd flag name, a value
+    // that does not parse (silently 0 for atoi()), and mutually exclusive switches.
+    const settings::Report settings_report = settings::validate_env();
+    if (opt.dump_settings) {
+        std::fputs(settings::to_json(settings_report, /*include_registry=*/true).c_str(), stdout);
+        return 0;
+    }
+    std::fputs(settings::banner(settings_report).c_str(), stderr);
+    if (!settings_report.errors.empty()) {
+        std::fprintf(stderr,
+                     "Error: %zu invalid NEFON_* setting(s) above; unset or fix them.\n",
+                     settings_report.errors.size());
+        return 1;
+    }
+
     if (opt.model_dir.empty()) {
         std::fprintf(stderr, "Error: --model <dir> is required. Run with --help for usage.\n");
         return 1;
     }
-
-    apply_serve_cli_env(opt);
 
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);

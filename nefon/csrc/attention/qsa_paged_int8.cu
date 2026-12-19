@@ -7721,7 +7721,9 @@ void launch_qsa_forward(
         const uint8_t* tiles_l = kv.kvarn_tiles + qsa_ord * l_tile_stride;
         const int v_bits = (kv.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
 
-        if (M <= QSA_MAX_DEC_M && !coarse_8x) {
+        // Prefill attention ignores d_past_len (past_len=0 inside CUDA Graph) and d_branch_b_idx;
+        // on CUDA QSA_MAX_DEC_M=8 < MAX_VERIFY_TOK=16, so speculative verify / graph calls must stay on decode/verify kernels.
+        if ((M <= QSA_MAX_DEC_M || d_past_len != nullptr || speculative_verify) && !coarse_8x) {
             const int S_SPLITS = (M == 1) ? 32 : ((M <= 3) ? 16 : 8);
             const size_t n_slots = static_cast<size_t>(M) * 16 * S_SPLITS;
             auto* p_max = sb.alloc_typed<float>(n_slots);
@@ -7820,7 +7822,9 @@ void launch_qsa_forward(
         return;
     }
 
-    if (M <= QSA_MAX_DEC_M && !coarse_8x) {
+    // Prefill attention ignores d_past_len (past_len=0 inside CUDA Graph) and d_branch_b_idx;
+    // on CUDA QSA_MAX_DEC_M=8 < MAX_VERIFY_TOK=16, so speculative verify / graph calls must stay on decode/verify kernels.
+    if ((M <= QSA_MAX_DEC_M || d_past_len != nullptr || speculative_verify) && !coarse_8x) {
         if (use_sparse) {
             if (tier2 != nullptr && t2_cache_blks > 0 && (d_past_len != nullptr || max_end_pos > kv.max_tokens)) {
                 launch_tier2_resolve_dispatch(

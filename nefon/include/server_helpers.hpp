@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <string>
+#include <vector>
 
 #include "chat_encoder.hpp"
 #include "json.hpp"
@@ -267,8 +269,31 @@ inline uint64_t parse_request_seed(const nlohmann::json& body, uint64_t fallback
     return fallback_seed;
 }
 
-inline int resolve_anthropic_think_budget(const nlohmann::json& body, int default_think_budget) {
-    if (body.contains("thinking") && body["thinking"].is_object()) {
+// Non-evicting ephemeral warm-up request: header `X-Nefon-Warmup: non-evicting` or JSON
+// `"cache_warmup": "non_evicting"` / `"cache_warmup": true`. A warm-up prefills the prefix
+// into PrefixRingCache without generating, and is refused when it would evict a protected
+// long session (>= 8,192 tokens).
+inline bool wants_non_evicting_warmup(const std::string& header_value, const nlohmann::json& body) {
+    auto norm = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+        s = s.substr(b, e - b);
+        std::replace(s.begin(), s.end(), '_', '-');
+        return s;
+    };
+    if (norm(header_value) == "non-evicting") return true;
+    if (body.is_object() && body.contains("cache_warmup")) {
+        const auto& cw = body["cache_warmup"];
+        if (cw.is_boolean()) return cw.get<bool>();
+        if (cw.is_string()) return norm(cw.get<std::string>()) == "non-evicting";
+    }
+    return false;
+}
+
+inline int resolve_anthropic_think_budget(const nlohmann::json& body, int default_think_budget) {    if (body.contains("thinking") && body["thinking"].is_object()) {
         const auto& th = body["thinking"];
         if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer()) {
             const int bt = th["budget_tokens"].get<int>();
@@ -309,22 +334,52 @@ inline ChatEncodeOptions parse_anthropic_think_opts(const nlohmann::json& body) 
     return copts;
 }
 
+// Anthropic `cache_control: {"type": "ephemeral"}` marks a content block whose prefix the
+// client wants cached. Anything that is an object without an explicit non-ephemeral type
+// means "cache up to here" too, so future TTL knobs degrade to the same behaviour.
+inline bool block_wants_cache(const nlohmann::json& blk) {
+    if (!blk.is_object() || !blk.contains("cache_control")) return false;
+    const auto& cc = blk["cache_control"];
+    if (cc.is_null()) return false;
+    if (cc.is_object()) {
+        const std::string t = cc.value("type", "");
+        return t.empty() || t == "ephemeral";
+    }
+    return cc.is_boolean() ? cc.get<bool>() : false;
+}
+
+// `out_cache_break_messages` (optional) receives the indices of the converted OpenAI
+// messages whose source blocks carried a cache_control breakpoint; the server maps them to
+// token offsets with EncodedChatPrompt::message_end and hands them to PrefixRingCache.
 inline void convert_anthropic_to_openai(
     const nlohmann::json& body,
     nlohmann::json& out_messages,
-    nlohmann::json& out_tools
+    nlohmann::json& out_tools,
+    std::vector<int>* out_cache_break_messages = nullptr
 ) {
     out_messages = nlohmann::json::array();
     out_tools    = nlohmann::json::array();
+
+    auto mark_break = [&](int idx) {
+        if (!out_cache_break_messages || idx < 0) return;
+        if (std::find(out_cache_break_messages->begin(), out_cache_break_messages->end(), idx) !=
+            out_cache_break_messages->end()) {
+            return;
+        }
+        out_cache_break_messages->push_back(idx);
+    };
+    auto mark_last = [&]() { mark_break(static_cast<int>(out_messages.size()) - 1); };
 
     // 1. Top-level `system` (string OR array of {type:"text", text:...})
     if (body.contains("system")) {
         const auto& sys = body["system"];
         std::string sys_text;
+        bool sys_break = false;
         if (sys.is_string()) {
             sys_text = sys.get<std::string>();
         } else if (sys.is_array()) {
             for (const auto& blk : sys) {
+                if (blk.is_object() && block_wants_cache(blk)) sys_break = true;
                 if (blk.is_object() && blk.value("type", "") == "text" && blk.contains("text") && blk["text"].is_string()) {
                     if (!sys_text.empty()) sys_text += "\n\n";
                     sys_text += blk["text"].get<std::string>();
@@ -333,6 +388,7 @@ inline void convert_anthropic_to_openai(
         }
         if (!sys_text.empty()) {
             out_messages.push_back({{"role", "system"}, {"content", sys_text}});
+            if (sys_break) mark_last();
         }
     }
 
@@ -358,8 +414,10 @@ inline void convert_anthropic_to_openai(
             if (role == "assistant") {
                 std::string text_acc, think_acc;
                 nlohmann::json tcalls = nlohmann::json::array();
+                bool asst_break = false;
                 for (const auto& blk : content) {
                     if (!blk.is_object()) continue;
+                    if (block_wants_cache(blk)) asst_break = true;
                     const std::string btype = blk.value("type", "");
                     if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
                         text_acc += blk["text"].get<std::string>();
@@ -383,15 +441,18 @@ inline void convert_anthropic_to_openai(
                 if (!think_acc.empty()) omsg["reasoning_content"] = think_acc;
                 if (!tcalls.empty())    omsg["tool_calls"] = tcalls;
                 out_messages.push_back(std::move(omsg));
+                if (asst_break) mark_last();
             } else {
                 // User message: may contain tool_result blocks, visual blocks, and/or text blocks
                 std::string user_text;
                 nlohmann::json user_parts = nlohmann::json::array();
                 bool has_visual_block = false;
                 bool emitted_tool = false;
+                bool user_break = false;
                 for (const auto& blk : content) {
                     if (!blk.is_object()) continue;
                     const std::string btype = blk.value("type", "");
+                    if (btype != "tool_result" && block_wants_cache(blk)) user_break = true;
                     if (btype == "tool_result") {
                         std::string tr_text;
                         if (blk.contains("content")) {
@@ -418,6 +479,7 @@ inline void convert_anthropic_to_openai(
                             {"tool_call_id", blk.value("tool_use_id", "")},
                             {"content", tr_text}
                         });
+                        if (block_wants_cache(blk)) mark_last();
                         emitted_tool = true;
                     } else if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
                         const std::string t = blk["text"].get<std::string>();
@@ -432,8 +494,10 @@ inline void convert_anthropic_to_openai(
                 }
                 if (has_visual_block) {
                     out_messages.push_back({{"role", "user"}, {"content", std::move(user_parts)}});
+                    if (user_break) mark_last();
                 } else if (!user_text.empty() || !emitted_tool) {
                     out_messages.push_back({{"role", "user"}, {"content", user_text}});
+                    if (user_break) mark_last();
                 }
             }
         }

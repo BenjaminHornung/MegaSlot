@@ -1115,7 +1115,8 @@ void launch_speculative_verify_248k(
     constexpr int V = ModelConfig::VOCAB_SIZE;
     constexpr int NB = 128;
     const int B = K + 1;
-    ScratchBumpAllocator sb(d_scratch, 16ULL << 20);
+    // B <= MAX_VERIFY_TOK (16) needs ~17.4 MiB (q_exp[V] + fb_probs[B*V] + sparse buffers); 16 MiB overflows at K=15 (GaaD-lite).
+    ScratchBumpAllocator sb(d_scratch, 32ULL << 20);
 
     if (params.temperature <= 1e-5f) {
         auto* bvals  = sb.alloc_typed<float>(static_cast<size_t>(B) * NB);
@@ -1154,6 +1155,43 @@ void launch_speculative_verify_248k(
         d_draft_tokens, d_draft_probs_full, d_draft_probs_sub, d_sub_to_full,
         q_exp, fb_probs, sub_vocab, per_slot_sub_ids ? 1 : 0, K, V, inv_temp, params.top_p, params.top_k,
         params.seed, step_counter, d_out_num_accepted, d_out_emitted_tokens);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+
+// ============================================================================
+// Constrained decoding: apply a token bitmask to the FP32 logits.
+// Bit i of `bitmask` (word i/32, bit i%32) allows token i; every other logit
+// becomes -INFINITY, so the existing greedy / top-p / speculative-verify kernels
+// run unchanged. A nullptr mask is a no-op: unconstrained steps pay zero.
+// ============================================================================
+namespace {
+
+__global__ __launch_bounds__(256)
+void apply_token_bitmask_kernel(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ bitmask,
+    int vocab_size
+) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= vocab_size) return;
+    const uint32_t words = __ldg(bitmask + (i >> 5));
+    if (((words >> (i & 31)) & 1u) == 0u) {
+        logits[i] = -INFINITY;
+    }
+}
+
+} // namespace
+
+void launch_apply_token_bitmask(
+    float* d_logits,
+    const uint32_t* d_bitmask,
+    int vocab_size,
+    cudaStream_t stream
+) {
+    if (d_logits == nullptr || d_bitmask == nullptr || vocab_size <= 0) return;
+    const int blocks = (vocab_size + 255) / 256;
+    apply_token_bitmask_kernel<<<blocks, 256, 0, stream>>>(d_logits, d_bitmask, vocab_size);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
