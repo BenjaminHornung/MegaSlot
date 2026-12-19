@@ -479,7 +479,8 @@ private:
         const int32_t* span_starts_64,
         const uint32_t* span_is_island_head,
         int num_spans,
-        int halo_tokens
+        int halo_tokens,
+        int max_spans_override = 0
     );
     void disarm_lazy_photon();
     void maybe_lazy_refresh_decode();

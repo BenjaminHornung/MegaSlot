@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "photon_dsa_selector.hpp"
 #include "lsa_rope_utils.hpp"
 #include "photon_prefix_layout.hpp"
 #include "prefix_ring_cache.cuh"
@@ -239,6 +240,85 @@ __global__ __launch_bounds__(256)
 void trace_f32_to_f16_kernel(const float* __restrict__ src, half* __restrict__ dst, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i]);
+}
+
+__global__ __launch_bounds__(256)
+void trace_f16_to_f32_kernel(const half* __restrict__ src, float* __restrict__ dst, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]);
+}
+
+// Collapse [q_tiles * 48, 4, 2048] FP16 Post-L2 tail streams -> L2-normalized [q_tiles, 512] FP16 query signatures
+// compatible with photon_pool_tile48_signatures_kernel output `d_tile_sigs`.
+__global__ __launch_bounds__(256)
+void photon_collapse_q_tail_to_sigs_kernel(
+    const half* __restrict__ tail_l2_f16,  // [q_tiles * 48, 4, 2048] FP16
+    const float* __restrict__ collapse_w,  // [4]
+    half* __restrict__ q_sigs_out,         // [q_tiles, 512] FP16
+    int q_tiles
+) {
+    const int qt = blockIdx.x;
+    if (qt >= q_tiles) return;
+    const int tid = threadIdx.x; // 0..255 -> 2 output dims per thread
+    const float cw0 = collapse_w[0], cw1 = collapse_w[1], cw2 = collapse_w[2], cw3 = collapse_w[3];
+    const int d0 = tid * 8;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const int tok_base = qt * 48;
+    for (int dt = 0; dt < 48; ++dt) {
+        const size_t base = static_cast<size_t>(tok_base + dt) * ModelConfig::HC_FLAT_DIM;
+        float vals[8] = {0,0,0,0,0,0,0,0};
+        const float cws[4] = {cw0, cw1, cw2, cw3};
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(tail_l2_f16 + base + static_cast<size_t>(s) * 2048 + d0));
+            const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&raw.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&raw.w));
+            const float w = cws[s];
+            vals[0] += w * f0.x; vals[1] += w * f0.y;
+            vals[2] += w * f1.x; vals[3] += w * f1.y;
+            vals[4] += w * f2.x; vals[5] += w * f2.y;
+            vals[6] += w * f3.x; vals[7] += w * f3.y;
+        }
+        acc0 += vals[0] + vals[1] + vals[2] + vals[3];
+        acc1 += vals[4] + vals[5] + vals[6] + vals[7];
+    }
+    acc0 *= (1.0f / (48.0f * 4.0f));
+    acc1 *= (1.0f / (48.0f * 4.0f));
+    float sq = acc0 * acc0 + acc1 * acc1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    __shared__ float s_red[8];
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_red[0]+s_red[1]+s_red[2]+s_red[3]+s_red[4]+s_red[5]+s_red[6]+s_red[7];
+        s_red[0] = rsqrtf(fmaxf(tot, 1e-12f));
+    }
+    __syncthreads();
+    const float inv = s_red[0];
+    half* dst = q_sigs_out + static_cast<size_t>(qt) * 512;
+    dst[tid * 2 + 0] = __float2half(acc0 * inv);
+    dst[tid * 2 + 1] = __float2half(acc1 * inv);
+}
+
+// Reduce [q_tiles, n_tiles] col-major similarity matrix (n_tiles rows x q_tiles cols) -> max per tile [n_tiles]
+__global__ __launch_bounds__(256)
+void photon_reduce_max_cols_kernel(
+    const float* __restrict__ sim_mat, // [q_tiles][n_tiles]
+    float* __restrict__ out_max,       // [n_tiles]
+    int n_tiles,
+    int q_tiles
+) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tiles) return;
+    float mx = -1.0f;
+    for (int q = 0; q < q_tiles; ++q) {
+        float v = sim_mat[static_cast<size_t>(q) * n_tiles + t];
+        if (v > mx) mx = v;
+    }
+    out_max[t] = fmaxf(0.0f, mx);
 }
 
 // Pool each 48-token refreshable tile of Post-L2 h_bar^(2) [win_tiles * 48, 2048] FP16 into an
@@ -537,433 +617,9 @@ static std::vector<int> photon_v4_select_bm25_tiles(
             }
         }
     }
-    std::sort(out.begin(), out.end());
-    return out;
-}
+    std::sort(out.begin// PHOTON-DSA selectors moved to include/photon_dsa_selector.hpp.
 
-// PHOTON-DSA: Domain-agnostic Structural Segment Partitioner + Segment-Level Inverted Index
-// + Relevance-Gated Submodular Greedy Weighted Set Cover (Persistent Multi-Turn Coverage!).
-struct PhotonDsaSegment {
-    int t_lo; // inclusive 48-token tile index
-    int t_hi; // exclusive 48-token tile index
-};
-
-static std::vector<PhotonDsaSegment> photon_dsa_build_segments(
-    const int64_t* full_tokens,
-    int comp_start,
-    int N_pre,
-    int max_seg_tiles = 40,
-    int64_t* out_delim = nullptr,
-    int64_t* out_role  = nullptr
-) {
-    std::vector<PhotonDsaSegment> segs;
-    const int n_tiles = N_pre / 48;
-    if (n_tiles <= 0) return segs;
-
-    // 1. O(N) scan for high-ID special/control delimiter tokens (e.g. <|im_start|>, <|start_header_id|>, etc.)
-    // Require >= 2 distinct following tokens (roles) so closing markers like <|im_end|>\n are NOT chosen!
-    std::unordered_map<int64_t, int> spec_cnt;
-    std::unordered_map<int64_t, std::unordered_map<int64_t, int>> spec_next;
-    spec_cnt.reserve(64);
-    for (int i = 0; i + 1 < N_pre; ++i) {
-        const int64_t tok = full_tokens[comp_start + i];
-        if (tok >= 151640) {
-            spec_cnt[tok]++;
-            spec_next[tok][full_tokens[comp_start + i + 1]]++;
-        }
-    }
-    int64_t best_delim = -1;
-    int best_delim_cnt = 0;
-    for (const auto& kv : spec_cnt) {
-        if (kv.second >= 6 && kv.second <= N_pre / 32 && spec_next[kv.first].size() >= 2 &&
-            kv.second > best_delim_cnt) {
-            best_delim = kv.first;
-            best_delim_cnt = kv.second;
-        }
-    }
-
-    std::vector<int> raw_cuts; // token offsets relative to comp_start
-    int64_t init_role = -1;
-    if (best_delim >= 0) {
-        std::unordered_map<int64_t, int> role_cnt;
-        std::unordered_map<int64_t, int> role_first;
-        std::vector<std::pair<int, int64_t>> marks;
-        marks.reserve(static_cast<size_t>(best_delim_cnt));
-        for (int i = 0; i + 1 < N_pre; ++i) {
-            if (full_tokens[comp_start + i] == best_delim) {
-                // Skip sub-messages whose body starts immediately with a special wrapper tag
-                // (e.g. <|im_start|>user\n<tool_response> -> belongs INSIDE the enclosing user turn!)
-                const bool is_special_submsg =
-                    ((i + 2 < N_pre && full_tokens[comp_start + i + 2] >= 151640) ||
-                     (i + 3 < N_pre && full_tokens[comp_start + i + 3] >= 151640));
-                if (is_special_submsg) continue;
-                const int64_t r = full_tokens[comp_start + i + 1];
-                marks.push_back({i, r});
-                role_cnt[r]++;
-                if (role_first.find(r) == role_first.end()) role_first[r] = i;
-            }
-        }
-        // Pick cycle-initiator role: minimum frequency >= 4 (e.g. 'user' in user/tool/assistant loops!),
-        // tie-broken by earliest occurrence (e.g. 'user' in equal-freq user/assistant chats!).
-        int best_rc = INT_MAX;
-        int best_first = INT_MAX;
-        for (const auto& kv : role_cnt) {
-            if (kv.second >= 4) {
-                const int rf = role_first[kv.first];
-                if (kv.second < best_rc || (kv.second == best_rc && rf < best_first)) {
-                    best_rc = kv.second;
-                    best_first = rf;
-                    init_role = kv.first;
-                }
-            }
-        }
-        if (init_role >= 0) {
-            for (const auto& mk : marks) {
-                if (mk.second == init_role) raw_cuts.push_back(mk.first);
-            }
-        } else {
-            for (const auto& mk : marks) raw_cuts.push_back(mk.first);
-        }
-    }
-
-    if (out_delim) *out_delim = best_delim;
-    if (out_role)  *out_role  = init_role;
-
-    // Convert token cuts to tile ranges [t_lo, t_hi)
-    std::vector<int> tile_cuts;
-    tile_cuts.push_back(0);
-    if (raw_cuts.size() >= 3) {
-        for (int c : raw_cuts) {
-            const int tc = std::max(0, std::min(n_tiles, c / 48));
-            if (tc > tile_cuts.back()) tile_cuts.push_back(tc);
-        }
-    } else {
-        // Fallback for unstructured single-document prompts: ~24-tile (1,152-tok) structural blocks
-        const int step = std::min(24, max_seg_tiles);
-        for (int tc = step; tc < n_tiles; tc += step) tile_cuts.push_back(tc);
-    }
-    if (tile_cuts.back() < n_tiles) tile_cuts.push_back(n_tiles);
-
-    // Split overly long segments (> max_seg_tiles) and merge tiny fragments (< 4 tiles)
-    for (size_t i = 0; i + 1 < tile_cuts.size(); ++i) {
-        int a = tile_cuts[i];
-        int b = tile_cuts[i + 1];
-        if (b <= a) continue;
-        if (b - a < 4 && !segs.empty() && (b - segs.back().t_lo) <= max_seg_tiles) {
-            segs.back().t_hi = b;
-            continue;
-        }
-        while (b - a > max_seg_tiles) {
-            int mid = a + max_seg_tiles;
-            // Snap split to an inner delimiter if one exists in [a + max_seg_tiles/2 .. a + max_seg_tiles]
-            if (best_delim >= 0) {
-                for (int p = (a + max_seg_tiles) * 48; p >= (a + max_seg_tiles / 2) * 48; --p) {
-                    if (p < N_pre && full_tokens[comp_start + p] == best_delim) {
-                        const int st = p / 48;
-                        if (st > a + 4 && st < b) { mid = st; break; }
-                    }
-                }
-            }
-            segs.push_back({a, mid});
-            a = mid;
-        }
-        if (b > a) {
-            if (b - a < 4 && !segs.empty() && (b - segs.back().t_lo) <= max_seg_tiles) {
-                segs.back().t_hi = b;
-            } else {
-                segs.push_back({a, b});
-            }
-        }
-    }
-    return segs;
-}
-
-static std::vector<int> photon_dsa_select_segments(
-    const int64_t* full_tokens,
-    int comp_start,
-    int N_pre,
-    const int64_t* query_tokens,
-    int query_len,
-    const std::vector<uint8_t>& already_exact_tile,
-    int budget_tiles,
-    bool is_warm_turn,
-    bool dbg = false
-) {
-    std::vector<int> out;
-    const int n_tiles = N_pre / 48;
-    if (n_tiles <= 0 || query_len <= 0 || budget_tiles <= 0) return out;
-
-    static const int max_seg_tiles = []() {
-        const char* s = std::getenv("HF_PHOTON_DSA_MAX_SEG");
-        return s ? std::max(8, std::atoi(s)) : 42;
-    }();
-    static const float gamma_decay = []() {
-        const char* s = std::getenv("HF_PHOTON_DSA_GAMMA");
-        return s ? static_cast<float>(std::atof(s)) : 0.30f;
-    }();
-    static const float stop_rem_warm = []() {
-        const char* s = std::getenv("HF_PHOTON_DSA_STOP_WARM");
-        return s ? static_cast<float>(std::atof(s)) : 0.22f;
-    }();
-    static const float min_gain_warm = []() {
-        const char* s = std::getenv("HF_PHOTON_DSA_MINGAIN_WARM");
-        return s ? static_cast<float>(std::atof(s)) : 0.012f;
-    }();
-    static const int max_coh_warm = []() {
-        const char* s = std::getenv("HF_PHOTON_DSA_MAX_COH");
-        return s ? std::atoi(s) : 3;
-    }();
-
-    int64_t d_tok = -1, r_tok = -1;
-    std::vector<PhotonDsaSegment> segs = photon_dsa_build_segments(
-        full_tokens, comp_start, N_pre, max_seg_tiles, &d_tok, &r_tok);
-    const int S = static_cast<int>(segs.size());
-    if (S <= 0) return out;
-
-    // 1. Isolate CURRENT turn's query tokens: snap start to the LAST initiating turn boundary
-    // inside query_tokens so the PREVIOUS turn's assistant response never pollutes the query!
-    int q_start = std::max(0, query_len - 1536);
-    if (d_tok >= 0 && r_tok >= 0) {
-        const int min_turn_toks = is_warm_turn ? 8 : 64;
-        for (int i = query_len - 4; i >= q_start; --i) {
-            if (query_tokens[i] == d_tok && query_tokens[i + 1] == r_tok) {
-                const bool is_spec_sub =
-                    (query_tokens[i + 2] >= 151640) || (query_tokens[i + 3] >= 151640);
-                if (!is_spec_sub && (query_len - i) >= min_turn_toks) {
-                    q_start = i;
-                    break;
-                }
-            }
-        }
-    } else if (is_warm_turn) {
-        // Fallback when compressed prefix had no chat delimiters (e.g. single-block long doc):
-        // strip the preceding assistant reply by snapping to the last special turn-start before
-        // the trailing generation prompt (<|im_start|>assistant\n).
-        for (int i = query_len - 8; i >= q_start; --i) {
-            if (query_tokens[i] >= 151640 && query_tokens[i + 1] < 151640) {
-                q_start = i;
-                break;
-            }
-        }
-    }
-    const int q_win = query_len - q_start;
-    const int64_t* q_ptr = query_tokens + q_start;
-    // Universal Tail-of-Query Recency Salience: in chat, RAG, and agentic tool-use prompts,
-    // the closing ~128 tokens of the active turn carry the immediate command / closing schema /
-    // transformation directive (and for short QA queries, cover the entire question!).
-    // Boosting the tail prevents bulky middle tool payloads from drowning out the active intent.
-    const int tail_sal_start = std::max(0, q_win - 128);
-    static const float intent_boost = []() {
-        const char* s = std::getenv("HF_PHOTON_DSA_INTENT_BOOST");
-        return s ? static_cast<float>(std::atof(s)) : 6.0f;
-    }();
-    auto pack_bi = [](int64_t a, int64_t b) -> uint64_t {
-        return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
-               static_cast<uint64_t>(static_cast<uint32_t>(b));
-    };
-
-    std::unordered_map<int64_t, int> u_idx; u_idx.reserve(static_cast<size_t>(q_win) * 2);
-    std::unordered_map<uint64_t, int> b_idx; b_idx.reserve(static_cast<size_t>(q_win) * 2);
-    std::vector<uint8_t> u_in_intent; u_in_intent.reserve(static_cast<size_t>(q_win));
-    std::vector<uint8_t> b_in_intent; b_in_intent.reserve(static_cast<size_t>(q_win));
-    for (int i = 0; i < q_win; ++i) {
-        const uint8_t in_sal = (i >= tail_sal_start) ? 1u : 0u;
-        auto iu = u_idx.find(q_ptr[i]);
-        if (iu == u_idx.end()) {
-            const int id = static_cast<int>(u_idx.size());
-            u_idx[q_ptr[i]] = id;
-            u_in_intent.push_back(in_sal);
-        } else if (in_sal) {
-            u_in_intent[iu->second] = 1u;
-        }
-        if (i + 1 < q_win) {
-            const uint64_t bk = pack_bi(q_ptr[i], q_ptr[i + 1]);
-            const uint8_t bi_sal = (i >= tail_sal_start) ? 1u : 0u;
-            auto ib = b_idx.find(bk);
-            if (ib == b_idx.end()) {
-                const int id = static_cast<int>(b_idx.size());
-                b_idx[bk] = id;
-                b_in_intent.push_back(bi_sal);
-            } else if (bi_sal) {
-                b_in_intent[ib->second] = 1u;
-            }
-        }
-    }
-    const int QU = static_cast<int>(u_idx.size());
-    const int QB = static_cast<int>(b_idx.size());
-    if (QU == 0) return out;
-
-    // 2. Build segment-level postings & document frequencies in O(N)
-    std::vector<int> df_u(static_cast<size_t>(QU), 0), seen_u(static_cast<size_t>(QU), -1);
-    std::vector<int> df_b(static_cast<size_t>(QB), 0), seen_b(static_cast<size_t>(QB), -1);
-    std::vector<std::vector<int>> seg_u(static_cast<size_t>(S)), seg_b(static_cast<size_t>(S));
-    for (int s = 0; s < S; ++s) {
-        const int p0 = comp_start + segs[s].t_lo * 48;
-        const int p1 = comp_start + segs[s].t_hi * 48;
-        auto& su = seg_u[s];
-        auto& sb = seg_b[s];
-        for (int p = p0; p < p1; ++p) {
-            auto iu = u_idx.find(full_tokens[p]);
-            if (iu != u_idx.end()) {
-                const int qi = iu->second;
-                if (seen_u[qi] != s) { seen_u[qi] = s; df_u[qi]++; su.push_back(qi); }
-            }
-            if (p + 1 < p1) {
-                auto ib = b_idx.find(pack_bi(full_tokens[p], full_tokens[p + 1]));
-                if (ib != b_idx.end()) {
-                    const int qi = ib->second;
-                    if (seen_b[qi] != s) { seen_b[qi] = s; df_b[qi]++; sb.push_back(qi); }
-                }
-            }
-        }
-    }
-
-    // 3. Segment-level IDF^2 weights (boilerplate appearing in >= 95% of segments gets exact 0!)
-    std::vector<float> w_u(static_cast<size_t>(QU), 0.0f);
-    std::vector<float> w_b(static_cast<size_t>(QB), 0.0f);
-    const float s1 = static_cast<float>(S) + 1.0f;
-    const int max_df_keep = std::max(1, static_cast<int>(0.90f * static_cast<float>(S)));
-    double total_q_w = 0.0;
-    for (int i = 0; i < QU; ++i) {
-        if (df_u[i] > 0 && df_u[i] <= max_df_keep) {
-            const float v = std::log(s1 / (static_cast<float>(df_u[i]) + 0.5f));
-            const float hdr_m = u_in_intent[i] ? intent_boost : 1.0f;
-            const float needle = (u_in_intent[i] && df_u[i] <= 2) ? 4.0f : 1.0f;
-            w_u[i] = v * v * hdr_m * needle;
-            total_q_w += w_u[i];
-        }
-    }
-    for (int i = 0; i < QB; ++i) {
-        if (df_b[i] > 0 && df_b[i] <= max_df_keep) {
-            const float v = std::log(s1 / (static_cast<float>(df_b[i]) + 0.5f));
-            const float hdr_m = b_in_intent[i] ? intent_boost : 1.0f;
-            const float needle = (b_in_intent[i] && df_b[i] <= 2) ? 4.0f : 1.0f;
-            w_b[i] = 2.5f * v * v * hdr_m * needle;
-            total_q_w += w_b[i];
-        }
-    }
-    if (total_q_w <= 1e-6) return out;
-
-    // 4. Phrase-Coherence score per segment (normalized bigram overlap -> identifies same-task/same-schema segments!)
-    std::vector<float> coh(static_cast<size_t>(S), 0.0f);
-    float max_coh = 0.0f;
-    for (int s = 0; s < S; ++s) {
-        float c = 0.0f;
-        for (int qi : seg_b[s]) c += w_b[qi];
-        coh[s] = c;
-        if (c > max_coh) max_coh = c;
-    }
-    std::vector<float> ncoh(static_cast<size_t>(S), 0.0f);
-    for (int s = 0; s < S; ++s) {
-        ncoh[s] = (max_coh > 1e-6f) ? (coh[s] / max_coh) : 0.0f;
-    }
-
-    // 5. Persistent Coverage Accounting: pre-discount features already covered by COHERENT exact segments!
-    std::vector<float> rem_u = w_u;
-    std::vector<float> rem_b = w_b;
-    std::vector<uint8_t> seg_done(static_cast<size_t>(S), 0u);
-    int n_already_coherent = 0;
-    for (int s = 0; s < S; ++s) {
-        int ex_cnt = 0;
-        const int slen = segs[s].t_hi - segs[s].t_lo;
-        for (int t = segs[s].t_lo; t < segs[s].t_hi; ++t) {
-            if (t < static_cast<int>(already_exact_tile.size()) && already_exact_tile[t]) ++ex_cnt;
-        }
-        if (ex_cnt * 5 >= slen * 4) { // >= 80% exact
-            seg_done[s] = 1u;
-            if (ncoh[s] >= 0.45f) {
-                ++n_already_coherent;
-                for (int qi : seg_u[s]) rem_u[qi] *= gamma_decay;
-                for (int qi : seg_b[s]) rem_b[qi] *= gamma_decay;
-            }
-        }
-    }
-
-    auto sum_rem = [&]() {
-        double r = 0.0;
-        for (float x : rem_u) r += x;
-        for (float x : rem_b) r += x;
-        return r;
-    };
-    const double init_rem_frac = sum_rem() / total_q_w;
-    if (is_warm_turn && (init_rem_frac < stop_rem_warm || n_already_coherent >= max_coh_warm)) {
-        if (dbg) {
-            std::fprintf(stderr, "[PHOTON-DSA] warm SKIP (already covered): S=%d q_win=%d coh_exact=%d init_rem=%.3f\n",
-                         S, q_win, n_already_coherent, init_rem_frac);
-        }
-        return out;
-    }
-
-    // 6. Submodular Greedy Weighted Set Cover over Structural Segments
-    std::vector<uint8_t> picked_tile(static_cast<size_t>(n_tiles), 0u);
-    for (int t = 0; t < n_tiles; ++t) {
-        if (t < static_cast<int>(already_exact_tile.size()) && already_exact_tile[t]) picked_tile[t] = 1u;
-    }
-    const float min_gain = is_warm_turn ? min_gain_warm : 0.008f;
-    std::vector<int> chosen_segs;
-    int cur_coh_cnt = n_already_coherent;
-    while (static_cast<int>(out.size()) < budget_tiles) {
-        if (is_warm_turn && cur_coh_cnt >= max_coh_warm) break;
-        int best_s = -1;
-        double best_sc = -1.0;
-        double best_raw_gain = 0.0;
-        for (int s = 0; s < S; ++s) {
-            if (seg_done[s]) continue;
-            // Never burn refresh compute on incoherent off-task segments once coherent ones exist!
-            if (max_coh > 1e-6f && ncoh[s] < 0.35f) continue;
-            int new_cnt = 0;
-            for (int t = segs[s].t_lo; t < segs[s].t_hi; ++t) {
-                if (!picked_tile[t]) ++new_cnt;
-            }
-            if (new_cnt <= 0) { seg_done[s] = 1u; continue; }
-            // Avoid partially slicing a segment at the end unless it is the very first pick
-            if (!chosen_segs.empty() && static_cast<int>(out.size()) + new_cnt > budget_tiles + 8) continue;
-
-            double mg = 0.0;
-            for (int qi : seg_u[s]) mg += rem_u[qi];
-            for (int qi : seg_b[s]) mg += rem_b[qi];
-            const double nc = ncoh[s];
-            const double mult = 0.15 + 2.85 * nc * nc;
-            const double rec  = 1.0 + 0.15 * (static_cast<double>(s) / static_cast<double>(std::max(1, S - 1)));
-            const double sc   = (mg * mult * rec) / std::max(8.0, static_cast<double>(new_cnt));
-            if (sc > best_sc) {
-                best_sc = sc;
-                best_s = s;
-                best_raw_gain = mg;
-            }
-        }
-        if (best_s < 0) break;
-        if (!chosen_segs.empty() && (best_raw_gain / total_q_w) < min_gain) break;
-        if (is_warm_turn && chosen_segs.empty() && (best_raw_gain / total_q_w) < min_gain) break;
-
-        seg_done[best_s] = 1u;
-        chosen_segs.push_back(best_s);
-        if (ncoh[best_s] >= 0.45f) ++cur_coh_cnt;
-        for (int t = segs[best_s].t_lo; t < segs[best_s].t_hi && static_cast<int>(out.size()) < budget_tiles + 8; ++t) {
-            if (!picked_tile[t]) {
-                picked_tile[t] = 1u;
-                out.push_back(t);
-            }
-        }
-        for (int qi : seg_u[best_s]) rem_u[qi] *= gamma_decay;
-        for (int qi : seg_b[best_s]) rem_b[qi] *= gamma_decay;
-        if (is_warm_turn && (sum_rem() / total_q_w) < stop_rem_warm) break;
-    }
-
-    if (dbg) {
-        const double fin_rem = sum_rem() / total_q_w;
-        std::fprintf(stderr, "[PHOTON-DSA] %s S=%d q_win=%d delim=%lld role=%lld coh_exact=%d picked_segs=%zu tiles=%zu/%d rem=%.3f->%.3f segs=[",
-                     is_warm_turn ? "warm" : "cold", S, q_win,
-                     static_cast<long long>(d_tok), static_cast<long long>(r_tok),
-                     n_already_coherent, chosen_segs.size(), out.size(), n_tiles, init_rem_frac, fin_rem);
-        for (size_t i = 0; i < chosen_segs.size(); ++i) {
-            const int s = chosen_segs[i];
-            std::fprintf(stderr, "%s%d(t=%d..%d,c=%.2f)", i ? "," : "", s, segs[s].t_lo, segs[s].t_hi, ncoh[s]);
-        }
-        std::fprintf(stderr, "]\n");
-    }
-
-    std::sort(out.begin(), out.end());
+(), out.end());
     return out;
 }
 
@@ -3669,14 +3325,16 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
     const int32_t* span_starts_64,
     const uint32_t* span_is_island_head,
     int num_spans,
-    int halo_tokens
+    int halo_tokens,
+    int max_spans_override
 ) {
     if (num_spans <= 0 || full_tokens == nullptr || span_starts_64 == nullptr) return;
     constexpr int SPAN_LEN = 64;
     const Tier2ColdKvPool* t2 = tier2_kv_.enabled ? &tier2_kv_ : nullptr;
     uint8_t* ws = static_cast<uint8_t*>(d_work_scratch_);
     int32_t* d_span_starts = reinterpret_cast<int32_t*>(ws + (work_scratch_bytes_ - 4096ULL)); // tail of scratch: disjoint even at M=2048!
-    const int max_spans_per_batch = std::min(32, std::max(1, cfg_.max_prefill_chunk / SPAN_LEN));
+    int max_spans_per_batch = std::min(32, std::max(1, cfg_.max_prefill_chunk / SPAN_LEN));
+    if (max_spans_override > 0) max_spans_per_batch = std::min(max_spans_per_batch, max_spans_override);
 
     int s_off = 0;
     while (s_off < num_spans) {
@@ -4165,7 +3823,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         (std::getenv("HF_PHOTON_DSA") != nullptr && std::atoi(std::getenv("HF_PHOTON_DSA")) != 0);
     static const int v4_ckpt_stride = []() {
         const char* s = std::getenv("HF_PHOTON_GDN_CKPT_STRIDE");
-        return s ? std::max(2016, std::atoi(s)) : 16128; // 16K stride: ~11 ckpts on 200K instead of 90 (2.7 GiB!)
+        return s ? std::max(2016, std::atoi(s)) : 4032; // 4K stride: 4x fresher GDN checkpoints for Stage 3b islands
     }();
     active_gdn_ckpt_root_ = compute_gdn_ckpt_root(full_tokens, total_M);
     GdnCkptBucket* cur_ckpt_bucket = v4_ckpt_save ? &reset_gdn_ckpt_bucket(active_gdn_ckpt_root_) : nullptr;
@@ -4642,7 +4300,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     static const bool dsa_enabled = (std::getenv("HF_PHOTON_DSA") != nullptr && std::atoi(std::getenv("HF_PHOTON_DSA")) != 0);
     static const int dsa_budget_env = []() {
         const char* s = std::getenv("HF_PHOTON_DSA_BUDGET");
-        return s ? std::atoi(s) : 108;
+        return s ? std::atoi(s) : -1; // < 0 => context-adaptive scaling
     }();
     static const bool dsa_dbg = (std::getenv("HF_PHOTON_DSA_DEBUG") != nullptr);
     static const bool v4_enabled = (std::getenv("HF_PHOTON_V4") != nullptr && std::atoi(std::getenv("HF_PHOTON_V4")) != 0);
@@ -4669,8 +4327,156 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
     std::vector<int> v4_pre_tiles;
     const int halo_toks_early = (eff_start >= 16 && (N_pre % 48) == 0) ? 16 : 0;
+    static const bool dsa_split_l2_env = []() {
+        const char* s = std::getenv("HF_PHOTON_DSA_SPLIT_L2");
+        return s ? (std::atoi(s) != 0) : true;
+    }();
+    const int n_q_tiles_probe = std::min(4, N_tail / 48);
+    const int probe_toks = std::max(std::min(N_tail, 16), n_q_tiles_probe * 48);
+    const size_t tail_l2_off = (work_scratch_bytes_ >= (368ULL << 20)) ? (364ULL << 20) : work_scratch_bytes_;
+    const size_t probe_l2_bytes = static_cast<size_t>(probe_toks) * ModelConfig::HC_FLAT_DIM * sizeof(half);
+    const size_t tail_l2_bytes = static_cast<size_t>(N_tail) * ModelConfig::HC_FLAT_DIM * sizeof(half);
+    const bool use_probe_l2 = dsa_enabled && dsa_split_l2_env && (halo_toks_early == 16) && !diag_no_stage3b &&
+                              collect_tile_sigs && !diag_reslift &&
+                              (kv_.d_exact_blk_mask != nullptr && kv_.d_lazy_max_blk != nullptr && kv_blk_end <= kv_.max_blocks) &&
+                              (work_scratch_bytes_ >= tail_l2_off + probe_l2_bytes + 65536ULL);
+    const bool use_split_l2 = use_probe_l2 && (work_scratch_bytes_ >= tail_l2_off + tail_l2_bytes + 65536ULL);
+    const int cached_l2_toks = use_split_l2 ? N_tail : probe_toks;
+    half* d_tail_l2 = use_probe_l2 ? reinterpret_cast<half*>(ws + tail_l2_off) : nullptr;
 
-    // Early-arm d_exact_blk_mask (and in PHOTON-DSA / v4, run structural segment refresh BEFORE N_tail!)
+    std::vector<float> h_lastb_gdn_st, h_pre_l02_gdn_st;
+    std::vector<half> h_lastb_gdn_cv, h_lastb_ple_cv, h_pre_l02_gdn_cv, h_pre_l02_ple_cv;
+    int64_t lastb_ple_ids[2] = {0, 0};
+    int64_t pre_l02_ple_ids[2] = {state_.ple_last_ids[0], state_.ple_last_ids[1]};
+    int split_last_b = 0;
+
+    if (use_probe_l2) {
+        if (!use_split_l2) {
+            const size_t l02_st_f = 3ULL * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
+            const size_t l02_cv_h = 3ULL * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS;
+            h_pre_l02_gdn_st.resize(l02_st_f);
+            h_pre_l02_gdn_cv.resize(l02_cv_h);
+            h_pre_l02_ple_cv.resize(DualSlotRecurrentState::PLE_CONV_HALFS);
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_pre_l02_gdn_st.data(), state_.gdn_state[c_slot], l02_st_f * sizeof(float), cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_pre_l02_gdn_cv.data(), state_.gdn_conv[c_slot], l02_cv_h * sizeof(half), cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_pre_l02_ple_cv.data(), state_.ple_conv[c_slot], DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half), cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        }
+        const int tail_start = eff_start + N_pre;
+        const int tail_end   = total_M;
+        split_last_b = (use_split_l2 && prefix_ring_.enabled())
+            ? photon_tail_leaf_boundary(tail_start, tail_end, total_M, PrefixRingCache::BLOCK_TOKENS)
+            : 0;
+        const int max_sub = std::min(cfg_.max_prefill_chunk, 1024);
+
+        // Step A: Run L0 -> L1.ple -> L1 -> L2 ONCE on N_tail, caching Post-L2 [N_tail, 8192] FP16 in d_tail_l2!
+        int t_off = 0;
+        while (t_off < N_tail) {
+            check_cancel();
+            int sub = std::min(max_sub, N_tail - t_off);
+            if (split_last_b > tail_start + t_off && tail_start + t_off + sub > split_last_b) {
+                sub = split_last_b - (tail_start + t_off);
+            }
+            std::vector<int64_t> hist(static_cast<size_t>(2 + sub));
+            hist[0] = state_.ple_last_ids[0];
+            hist[1] = state_.ple_last_ids[1];
+            for (int i = 0; i < sub; ++i) hist[2 + i] = full_tokens[tail_start + t_off + i];
+
+            if (ple_dma_in_flight_) {
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_ple_done_));
+                ple_dma_in_flight_ = false;
+            }
+            const int num_unique = host_dma_.prefetch_tokens_async(
+                hist.data(), /*ctx_len=*/2, sub,
+                d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_, true);
+            host_dma_.wait_dma_on_stream(stream_compute_);
+            launch_expand_streams_bf16_to_f32(d_embed_stage_, d_streams_, sub, stream_compute_);
+
+            const float* pend_y = nullptr;
+            const float* pend_post = nullptr;
+            float* cur_post = d_post_a_;
+            float* alt_post = d_post_b_;
+            for (int l = 0; l < 3; ++l) {
+                if (l == ModelConfig::PLE_LAYER_IDX) {
+                    if (pend_y != nullptr) {
+                        launch_gated_residual_apply(d_streams_, pend_y, pend_post, sub, stream_compute_);
+                        pend_y = nullptr; pend_post = nullptr;
+                    }
+                    launch_ple_engram_forward(
+                        d_streams_, weights_.ple,
+                        d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
+                        state_, /*speculative_verify=*/false,
+                        d_work_scratch_, cublas_, sub, stream_compute_);
+                    HF_CUDA_CHECK(cudaEventRecord(ev_ple_done_, stream_compute_));
+                    ple_dma_in_flight_ = true;
+                }
+                const auto& lw = weights_.layers[l];
+                launch_gated_residual_mix(
+                    d_streams_, lw.attn_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
+                launch_gdn_forward(
+                    d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
+                    state_, /*speculative_verify=*/false,
+                    d_sublayer_y_, d_work_scratch_, cublas_, sub, stream_compute_);
+                pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
+
+                launch_gated_residual_mix(
+                    d_streams_, lw.mlp_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
+                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_);
+                pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
+                if (dflash2_.loaded() && (tail_start + t_off + sub > total_M - Qwen4DFlash2::SWA)) {
+                    const int tap_slot = dflash2_.tap_slot_for_layer(l);
+                    if (tap_slot >= 0) {
+                        dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, sub, stream_compute_);
+                    }
+                }
+            }
+            if (pend_y != nullptr) {
+                launch_gated_residual_apply(d_streams_, pend_y, pend_post, sub, stream_compute_);
+            }
+            if (use_split_l2) {
+                const size_t n_elems = static_cast<size_t>(sub) * ModelConfig::HC_FLAT_DIM;
+                trace_f32_to_f16_kernel<<<static_cast<unsigned int>((n_elems + 255) / 256), 256, 0, stream_compute_>>>(
+                    d_streams_, d_tail_l2 + static_cast<size_t>(t_off) * ModelConfig::HC_FLAT_DIM, n_elems);
+            } else {
+                const int cache_lo = N_tail - probe_toks;
+                const int ov_lo = std::max(t_off, cache_lo);
+                const int ov_hi = t_off + sub;
+                if (ov_hi > ov_lo) {
+                    const int skip = ov_lo - t_off;
+                    const int cnt  = ov_hi - ov_lo;
+                    const int dst  = ov_lo - cache_lo;
+                    const size_t n_elems = static_cast<size_t>(cnt) * ModelConfig::HC_FLAT_DIM;
+                    trace_f32_to_f16_kernel<<<static_cast<unsigned int>((n_elems + 255) / 256), 256, 0, stream_compute_>>>(
+                        d_streams_ + static_cast<size_t>(skip) * ModelConfig::HC_FLAT_DIM,
+                        d_tail_l2 + static_cast<size_t>(dst) * ModelConfig::HC_FLAT_DIM,
+                        n_elems);
+                }
+            }
+
+            state_.ple_last_ids[0] = hist[sub];
+            state_.ple_last_ids[1] = hist[sub + 1];
+
+            if (split_last_b > tail_start && split_last_b < tail_end &&
+                tail_start + t_off + sub == split_last_b) {
+                const size_t l02_st_f = 3ULL * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
+                const size_t l02_cv_h = 3ULL * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS;
+                h_lastb_gdn_st.resize(l02_st_f);
+                h_lastb_gdn_cv.resize(l02_cv_h);
+                h_lastb_ple_cv.resize(DualSlotRecurrentState::PLE_CONV_HALFS);
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_lastb_gdn_st.data(), state_.gdn_state[c_slot], l02_st_f * sizeof(float), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_lastb_gdn_cv.data(), state_.gdn_conv[c_slot], l02_cv_h * sizeof(half), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_lastb_ple_cv.data(), state_.ple_conv[c_slot], DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+                lastb_ple_ids[0] = state_.ple_last_ids[0];
+                lastb_ple_ids[1] = state_.ple_last_ids[1];
+            }
+            t_off += sub;
+        }
+    }
+
+    // Early-arm d_exact_blk_mask (and in PHOTON-DSA / v4, run structural/Tri-Signal refresh BEFORE N_tail L3..L39!)
     if (kv_.d_exact_blk_mask != nullptr && kv_.d_lazy_max_blk != nullptr && kv_blk_end <= kv_.max_blocks) {
         const int total_blks = (total_M + 3) / 4;
         const int mask_len   = std::min(kv_.max_blocks, total_blks);
@@ -4679,23 +4485,114 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
         if ((dsa_enabled || v4_enabled) && halo_toks_early == 16 && !diag_no_stage3b) {
             const int n_tiles = N_pre / 48;
-            const int raw_budget = dsa_enabled ? dsa_budget_env : v4_budget_env;
+            const int dsa_adaptive_budget = photon_dsa_adaptive_budget(n_tiles);
+            const int raw_budget = dsa_enabled
+                ? ((dsa_budget_env >= 0) ? dsa_budget_env : dsa_adaptive_budget)
+                : v4_budget_env;
             const int eff_budget = std::min(raw_budget, std::max(32, n_tiles / 2));
             std::vector<uint8_t> none_exact(static_cast<size_t>(n_tiles), 0u);
-            v4_pre_tiles = dsa_enabled
-                ? photon_dsa_select_segments(
+
+            if (use_probe_l2) {
+                // Step B: Tri-Signal GPU Probe (Post-L2 Cosine + L3 QSA Indexer + k-NN Novelty) in <0.35 ms!
+                std::vector<float> h_idx, h_sem, h_nov;
+                const int n_q_tiles = std::min(4, cached_l2_toks / 48);
+                if (n_q_tiles >= 1 && photon_.collapse_w != nullptr) {
+                    const int q_tail_toks = n_q_tiles * 48;
+                    const half* q_tail_ptr = d_tail_l2 + static_cast<size_t>(cached_l2_toks - q_tail_toks) * ModelConfig::HC_FLAT_DIM;
+                    half* d_q_sigs = reinterpret_cast<half*>(ws);
+                    float* d_sim_q = reinterpret_cast<float*>(ws + (64ULL << 10));
+                    float* d_sem_max = d_sim_q + static_cast<size_t>(n_q_tiles) * n_tiles;
+                    photon_collapse_q_tail_to_sigs_kernel<<<n_q_tiles, 256, 0, stream_compute_>>>(
+                        q_tail_ptr, photon_.collapse_w, d_q_sigs, n_q_tiles);
+                    cublasSetStream(cublas_, stream_compute_);
+                    const float one = 1.0f, zero = 0.0f;
+                    cublasGemmEx(
+                        cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                        n_tiles, n_q_tiles, 512,
+                        &one,
+                        d_tile_sigs, CUDA_R_16F, 512,
+                        d_q_sigs, CUDA_R_16F, 512,
+                        &zero,
+                        d_sim_q, CUDA_R_32F, n_tiles,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    photon_reduce_max_cols_kernel<<<(n_tiles + 255) / 256, 256, 0, stream_compute_>>>(
+                        d_sim_q, d_sem_max, n_tiles, n_q_tiles);
+                    h_sem.resize(static_cast<size_t>(n_tiles));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(h_sem.data(), d_sem_max, static_cast<size_t>(n_tiles) * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, stream_compute_));
+                }
+
+                // QSA Layer-3 (qsa_ord=0) Indexer Probe over last P=16 query tokens
+                const int P_probe = std::min(cached_l2_toks, 16);
+                if (P_probe >= 1) {
+                    const half* p_l2 = d_tail_l2 + static_cast<size_t>(cached_l2_toks - P_probe) * ModelConfig::HC_FLAT_DIM;
+                    const size_t p_elems = static_cast<size_t>(P_probe) * ModelConfig::HC_FLAT_DIM;
+                    trace_f16_to_f32_kernel<<<static_cast<unsigned int>((p_elems + 255) / 256), 256, 0, stream_compute_>>>(
+                        p_l2, d_streams_, p_elems);
+                    launch_gated_residual_mix(
+                        d_streams_, weights_.layers[3].attn_hc, nullptr, nullptr,
+                        d_mixed_, d_post_a_, d_work_scratch_, cublas_, P_probe, stream_compute_);
+                    float* d_idx_scores = reinterpret_cast<float*>(ws + aux_off);
+                    launch_qsa_probe_idx_tile_scores(
+                        d_mixed_, weights_.layers[3].qsa, 0, kv_, t2,
+                        P_probe, total_M - P_probe, kv_blk_start, n_tiles,
+                        d_idx_scores, d_work_scratch_, cublas_, stream_compute_);
+                    h_idx.resize(static_cast<size_t>(n_tiles));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(h_idx.data(), d_idx_scores, static_cast<size_t>(n_tiles) * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, stream_compute_));
+                }
+
+                // k-NN structural novelty on d_tile_sigs (using [0..340 MiB) scratch so d_tail_l2 at 364 MiB is safe!)
+                if (n_tiles >= 16 && n_tiles <= 4096) {
+                    float* d_nov_out = reinterpret_cast<float*>(ws + aux_off + (4ULL << 20));
+                    float* d_sim_mat = reinterpret_cast<float*>(ws);
+                    const int max_t_chunk = std::max(1, std::min(n_tiles, static_cast<int>((128ULL << 20) /
+                        (static_cast<size_t>(n_tiles) * sizeof(float)))));
+                    cublasSetStream(cublas_, stream_compute_);
+                    const float one = 1.0f, zero = 0.0f;
+                    for (int t0 = 0; t0 < n_tiles; t0 += max_t_chunk) {
+                        const int tc = std::min(max_t_chunk, n_tiles - t0);
+                        cublasGemmEx(
+                            cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                            n_tiles, tc, 512,
+                            &one,
+                            d_tile_sigs, CUDA_R_16F, 512,
+                            d_tile_sigs + static_cast<size_t>(t0) * 512, CUDA_R_16F, 512,
+                            &zero,
+                            d_sim_mat, CUDA_R_32F, n_tiles,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        photon_knn8_novelty_score_kernel<float><<<tc, 256, 0, stream_compute_>>>(
+                            d_sim_mat, d_nov_out, t0, tc, n_tiles);
+                    }
+                    h_nov.resize(static_cast<size_t>(n_tiles));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(h_nov.data(), d_nov_out, static_cast<size_t>(n_tiles) * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, stream_compute_));
+                }
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+
+                v4_pre_tiles = photon_dsa_select_tiles_v3(
                     full_tokens, eff_start, N_pre,
                     full_tokens + eff_start + N_pre, N_tail,
-                    none_exact, eff_budget, /*is_warm_turn=*/false, dsa_dbg)
-                : photon_v4_select_bm25_tiles(
-                    full_tokens, eff_start, N_pre,
-                    full_tokens + eff_start + N_pre, N_tail,
-                    none_exact, eff_budget, v4_exp_back, v4_exp_fwd);
+                    h_idx, h_sem, h_nov,
+                    none_exact, eff_budget, /*is_warm_turn=*/false, dsa_dbg);
+            } else {
+                v4_pre_tiles = dsa_enabled
+                    ? photon_dsa_select_segments(
+                        full_tokens, eff_start, N_pre,
+                        full_tokens + eff_start + N_pre, N_tail,
+                        none_exact, eff_budget, /*is_warm_turn=*/false, dsa_dbg)
+                    : photon_v4_select_bm25_tiles(
+                        full_tokens, eff_start, N_pre,
+                        full_tokens + eff_start + N_pre, N_tail,
+                        none_exact, eff_budget, v4_exp_back, v4_exp_fwd);
+            }
 
             if (!v4_pre_tiles.empty()) {
                 std::vector<int32_t>  v4_starts;
                 std::vector<uint32_t> v4_is_head;
-                const int max_spans_batch = std::min(32, std::max(1, cfg_.max_prefill_chunk / 64));
+                const int max_spans_batch = use_probe_l2
+                    ? std::min(16, std::max(1, cfg_.max_prefill_chunk / 64))
+                    : std::min(32, std::max(1, cfg_.max_prefill_chunk / 64));
                 build_seeded_islands_from_tiles(
                     v4_pre_tiles, eff_start, N_pre, max_spans_batch,
                     v4_starts, v4_is_head, &lazy_exact_blk_mask_);
@@ -4705,7 +4602,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 const int32_t max_b_early = kv_blk_end;
                 HF_CUDA_CHECK(cudaMemcpyAsync(kv_.d_lazy_max_blk, &max_b_early, sizeof(int32_t), cudaMemcpyHostToDevice, stream_compute_));
 
-                // Snapshot recurrent state + idx_raw at eff_start + N_pre before span refresh!
+                // Snapshot recurrent state + idx_raw before span refresh!
                 HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[w_slot], state_.gdn_state[c_slot], gdn_st_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
                 HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[w_slot],  state_.gdn_conv[c_slot],  gdn_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
                 HF_CUDA_CHECK(cudaMemcpyAsync(state_.ple_conv[w_slot],  state_.ple_conv[c_slot],  ple_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
@@ -4715,7 +4612,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
                 refresh_compressed_spans_exact(
                     full_tokens, v4_starts.data(), v4_is_head.data(),
-                    static_cast<int>(v4_starts.size()), halo_toks_early);
+                    static_cast<int>(v4_starts.size()), halo_toks_early,
+                    use_probe_l2 ? 16 : 0);
 
                 HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[c_slot], state_.gdn_state[w_slot], gdn_st_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
                 HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[c_slot],  state_.gdn_conv[w_slot],  gdn_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
@@ -4779,17 +4677,134 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         }
     }
 
-    // PHOTON-DSA fast single-pass exact tail (ZERO redundant Stage 3a/3b double-forward!)
+    // PHOTON-DSA fast single-pass exact tail (Split-L2 resumes L3..L39 from d_tail_l2 with 0% L0..L2 recompute!)
     if (dsa_enabled && halo_toks_early == 16 && !diag_no_stage3b) {
+        if (use_probe_l2 && !use_split_l2 && !h_pre_l02_gdn_st.empty()) {
+            const size_t l02_st_f = 3ULL * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
+            const size_t l02_cv_h = 3ULL * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS;
+            HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[c_slot], h_pre_l02_gdn_st.data(), l02_st_f * sizeof(float), cudaMemcpyHostToDevice, stream_compute_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[c_slot],  h_pre_l02_gdn_cv.data(), l02_cv_h * sizeof(half),  cudaMemcpyHostToDevice, stream_compute_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(state_.ple_conv[c_slot],  h_pre_l02_ple_cv.data(), DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half), cudaMemcpyHostToDevice, stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+            state_.ple_last_ids[0] = pre_l02_ple_ids[0];
+            state_.ple_last_ids[1] = pre_l02_ple_ids[1];
+        }
         const int tail_start = eff_start + N_pre;
         const int tail_end   = total_M;
         const int last_b     = photon_tail_leaf_boundary(tail_start, tail_end, total_M, PrefixRingCache::BLOCK_TOKENS);
         const float* out_logits = nullptr;
+
+        auto run_tail_l339_range = [&](int abs_lo, int abs_hi, bool need_logits) -> const float* {
+            const float* res = nullptr;
+            const int max_sub = std::min(cfg_.max_prefill_chunk, 1024);
+            int cur = abs_lo;
+            while (cur < abs_hi) {
+                check_cancel();
+                const int sub = std::min(max_sub, abs_hi - cur);
+                const int t_off = cur - tail_start;
+                const int past_len = kv_.seq_len;
+                const bool is_last = (cur + sub == abs_hi) && need_logits;
+                const bool need_df2_taps = dflash2_.loaded() && (cur + sub > total_M - Qwen4DFlash2::SWA);
+
+                const size_t n_elems = static_cast<size_t>(sub) * ModelConfig::HC_FLAT_DIM;
+                trace_f16_to_f32_kernel<<<static_cast<unsigned int>((n_elems + 255) / 256), 256, 0, stream_compute_>>>(
+                    d_tail_l2 + static_cast<size_t>(t_off) * ModelConfig::HC_FLAT_DIM, d_streams_, n_elems);
+
+
+                const float* pend_y = nullptr;
+                const float* pend_post = nullptr;
+                float* cur_post = d_post_a_;
+                float* alt_post = d_post_b_;
+                for (int l = 3; l < ModelConfig::NUM_LAYERS; ++l) {
+                    const auto& lw = weights_.layers[l];
+                    launch_gated_residual_mix(
+                        d_streams_, lw.attn_hc, pend_y, pend_post,
+                        d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
+                    if (lw.is_qsa) {
+                        launch_qsa_forward(
+                            d_mixed_, lw.qsa, ModelConfig::qsa_layer_ordinal(l),
+                            kv_, past_len, d_sublayer_y_, d_work_scratch_, sub, stream_compute_,
+                            nullptr, false, cublas_, false, nullptr, t2);
+                    } else {
+                        launch_gdn_forward(
+                            d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
+                            state_, /*speculative_verify=*/false,
+                            d_sublayer_y_, d_work_scratch_, cublas_, sub, stream_compute_);
+                    }
+                    pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
+
+                    launch_gated_residual_mix(
+                        d_streams_, lw.mlp_hc, pend_y, pend_post,
+                        d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
+                    launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_);
+                    pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
+                    if (need_df2_taps) {
+                        const int tap_slot = dflash2_.tap_slot_for_layer(l);
+                        if (tap_slot >= 0) {
+                            dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, sub, stream_compute_);
+                        }
+                    }
+
+                }
+                if (is_last) {
+                    launch_gated_residual_mix(
+                        d_streams_, weights_.final_mixer, pend_y, pend_post,
+                        d_mixed_, nullptr, d_work_scratch_, cublas_, sub, stream_compute_);
+                    const float* last_streams = d_streams_ + static_cast<size_t>(sub - 1) * ModelConfig::HC_FLAT_DIM;
+                    const half*  last_hidden  = d_mixed_   + static_cast<size_t>(sub - 1) * ModelConfig::HIDDEN_SIZE;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_prev_streams_, last_streams,
+                                                  ModelConfig::HC_FLAT_DIM * sizeof(float),
+                                                  cudaMemcpyDeviceToDevice, stream_compute_));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_last_mixed_, last_hidden,
+                                                  ModelConfig::HIDDEN_SIZE * sizeof(half),
+                                                  cudaMemcpyDeviceToDevice, stream_compute_));
+                    launch_exl3_linear(last_hidden, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+                    res = d_logits_;
+                } else if (pend_y != nullptr) {
+                    launch_gated_residual_apply(d_streams_, pend_y, pend_post, sub, stream_compute_);
+                }
+                kv_.seq_len += sub;
+                if (need_df2_taps) {
+                    const int skip = std::max(0, (total_M - Qwen4DFlash2::SWA) - cur);
+                    dflash2_.ingest_taps(past_len + skip, sub - skip, stream_compute_, cublas_, d_work_scratch_, skip);
+                } else if (dflash2_.loaded()) {
+                    dflash2_.set_ctx_len(past_len + sub);
+                }
+                cur += sub;
+            }
+            return res;
+        };
+
         if (prefix_ring_.enabled() && last_b > 0 && last_b <= total_context_capacity()) {
             if (last_b > tail_start) {
                 const bool need_l = compute_logits && (last_b == tail_end);
-                out_logits = forward_tokens(full_tokens + tail_start, last_b - tail_start, need_l, nullptr);
+                out_logits = use_split_l2
+                    ? run_tail_l339_range(tail_start, last_b, need_l)
+                    : forward_tokens(full_tokens + tail_start, last_b - tail_start, need_l, nullptr);
             }
+            // If Split-L2 ran L0..L2 past last_b, swap in exact L0..L2 state at last_b for PrefixRing capture!
+            std::vector<float> save_end_gdn_st;
+            std::vector<half>  save_end_gdn_cv, save_end_ple_cv;
+            int64_t save_end_ple_ids[2] = { state_.ple_last_ids[0], state_.ple_last_ids[1] };
+            const bool swap_l02 = use_split_l2 && !h_lastb_gdn_st.empty() && last_b > tail_start && last_b < tail_end;
+            if (swap_l02) {
+                const size_t l02_st_f = 3ULL * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
+                const size_t l02_cv_h = 3ULL * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS;
+                save_end_gdn_st.resize(l02_st_f);
+                save_end_gdn_cv.resize(l02_cv_h);
+                save_end_ple_cv.resize(DualSlotRecurrentState::PLE_CONV_HALFS);
+                HF_CUDA_CHECK(cudaMemcpyAsync(save_end_gdn_st.data(), state_.gdn_state[c_slot], l02_st_f * sizeof(float), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(save_end_gdn_cv.data(), state_.gdn_conv[c_slot], l02_cv_h * sizeof(half), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(save_end_ple_cv.data(), state_.ple_conv[c_slot], DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+
+                HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[c_slot], h_lastb_gdn_st.data(), l02_st_f * sizeof(float), cudaMemcpyHostToDevice, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[c_slot],  h_lastb_gdn_cv.data(), l02_cv_h * sizeof(half),  cudaMemcpyHostToDevice, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(state_.ple_conv[c_slot],  h_lastb_ple_cv.data(), DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half), cudaMemcpyHostToDevice, stream_compute_));
+                state_.ple_last_ids[0] = lastb_ple_ids[0];
+                state_.ple_last_ids[1] = lastb_ple_ids[1];
+            }
+
             Hash128 ch{};
             for (int b = PrefixRingCache::BLOCK_TOKENS; b <= last_b; b += PrefixRingCache::BLOCK_TOKENS) {
                 Hash128 ph = ch;
@@ -4814,11 +4829,24 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                     leaf_captured = true;
                 }
             }
+            if (swap_l02) {
+                const size_t l02_st_f = 3ULL * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
+                const size_t l02_cv_h = 3ULL * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS;
+                HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[c_slot], save_end_gdn_st.data(), l02_st_f * sizeof(float), cudaMemcpyHostToDevice, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[c_slot],  save_end_gdn_cv.data(), l02_cv_h * sizeof(half),  cudaMemcpyHostToDevice, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(state_.ple_conv[c_slot],  save_end_ple_cv.data(), DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half), cudaMemcpyHostToDevice, stream_compute_));
+                state_.ple_last_ids[0] = save_end_ple_ids[0];
+                state_.ple_last_ids[1] = save_end_ple_ids[1];
+            }
             if (tail_end > last_b) {
-                out_logits = forward_tokens(full_tokens + last_b, tail_end - last_b, compute_logits, nullptr);
+                out_logits = use_split_l2
+                    ? run_tail_l339_range(last_b, tail_end, compute_logits)
+                    : forward_tokens(full_tokens + last_b, tail_end - last_b, compute_logits, nullptr);
             }
         } else {
-            out_logits = forward_tokens(suffix_tokens + N_pre, N_tail, compute_logits, nullptr);
+            out_logits = use_split_l2
+                ? run_tail_l339_range(tail_start, tail_end, compute_logits)
+                : forward_tokens(suffix_tokens + N_pre, N_tail, compute_logits, nullptr);
         }
         lazy_exact_tiles_ = v4_pre_tiles;
         if (leaf_captured && !lazy_exact_tiles_.empty()) {

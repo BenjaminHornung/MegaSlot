@@ -11,6 +11,10 @@
 #include "qwen4exp_draft.hpp"
 #include "qwen4exp_engine.hpp"
 #include "qwen4exp_http_server.hpp"
+#if defined(NEFON_HAS_DSV41)
+#include "dsv41_engine.hpp"
+#include "dsv41_http_server.hpp"
+#endif
 
 #include <csignal>
 #include <cstdio>
@@ -26,6 +30,9 @@ using namespace hf;
 static OpenAiHttpServer* g_server = nullptr;
 static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
 static qwen4exp::Qwen4ExpHttpServer* g_qwen4exp_server = nullptr;
+#if defined(NEFON_HAS_DSV41)
+static dsv41::Dsv41HttpServer* g_dsv41_server = nullptr;
+#endif
 static volatile sig_atomic_t g_signal_count = 0;
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
@@ -35,6 +42,9 @@ static void on_signal(int sig) {
     if (g_server) g_server->stop();
     if (g_inkling2_server) g_inkling2_server->stop();
     if (g_qwen4exp_server) g_qwen4exp_server->stop();
+#if defined(NEFON_HAS_DSV41)
+    if (g_dsv41_server) g_dsv41_server->stop();
+#endif
 }
 
 int main(int argc, char** argv) {
@@ -67,6 +77,64 @@ int main(int argc, char** argv) {
 
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
+        if (arch == ModelArch::DeepSeekV41) {
+#if defined(NEFON_HAS_DSV41)
+            dsv41::Dsv41Engine engine;
+            dsv41::Dsv41EngineOptions dopt;
+            if (opt.scfg.max_context_override > 0) {
+                dopt.max_seq_len = opt.scfg.max_context_override;
+            }
+            if (opt.prefill_chunk > 0) {
+                dopt.prefill_chunk = opt.prefill_chunk;
+            }
+            if (opt.ecfg.max_batch_slots > 0) {
+                dopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
+            }
+            dopt.enable_dspark = (std::getenv("NEFON_NO_DSPARK") == nullptr);
+            dopt.enable_photon = (opt.prefill_profile != "default" &&
+                                  opt.prefill_profile != "exact" &&
+                                  opt.prefill_profile != "lossless");
+            if (opt.photon_compress > 0) dopt.photon_compress = opt.photon_compress;
+            if (opt.photon_threshold_explicit && opt.ecfg.photon_threshold >= 512) {
+                dopt.photon_min_tokens = opt.ecfg.photon_threshold;
+            }
+            if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
+                dopt.photon_tail_tokens = opt.ecfg.photon_front_exact;
+            }
+            dopt.prefix_cache_bytes = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    dopt.session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0]) dopt.session_file = std::string(xdg) + "/nefon/dsv41_session.bin";
+                    else if (home && home[0]) dopt.session_file = std::string(home) + "/.cache/nefon/dsv41_session.bin";
+                    else dopt.session_file = "/tmp/nefon_dsv41_session.bin";
+                }
+            }
+            engine.init(opt.model_dir, dopt);
+
+            if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
+                opt.scfg.model_id = "deepseek-v4.1-flash-1214";
+            }
+            if (opt.scfg.model_dir.empty()) opt.scfg.model_dir = opt.model_dir;
+            dsv41::Dsv41HttpServer server(engine, engine.tokenizer(), opt.scfg);
+            g_dsv41_server = &server;
+#if !defined(_WIN32)
+            std::signal(SIGPIPE, SIG_IGN);
+#endif
+            std::signal(SIGINT, on_signal);
+            std::signal(SIGTERM, on_signal);
+            server.run();
+            g_dsv41_server = nullptr;
+            return 0;
+#else
+            std::fprintf(stderr, "Error: DeepSeek-V4.1 backend requires a CUDA build (reconfigure with -DNEFON_USE_HIP=OFF).\n");
+            return 1;
+#endif
+        }
+
         if (arch == ModelArch::Qwen4Exp) {
             qwen4exp::Qwen4ExpDraftModel draft_model;
             qwen4exp::Qwen4ExpDraftModel* draft_ptr = nullptr;
@@ -83,7 +151,7 @@ int main(int argc, char** argv) {
                 qopt.max_seq_len = opt.scfg.max_context_override;
             }
             if (opt.prefill_chunk > 0) {
-                qopt.prefill_chunk = opt.prefill_chunk;
+                qopt.prefill_chunk = std::min(opt.prefill_chunk, 4096);
             }
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
                 qopt.vram_arena_mib = opt.ecfg.vram_arena_mib;
@@ -220,7 +288,7 @@ int main(int argc, char** argv) {
                 iopt.max_seq_len = opt.scfg.max_context_override;
             }
             if (opt.prefill_chunk > 0) {
-                iopt.max_chunk_tokens = opt.prefill_chunk;
+                iopt.max_chunk_tokens = std::min(opt.prefill_chunk, 4096);
             }
             iopt.max_batch_slots = opt.ecfg.max_batch_slots;
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {

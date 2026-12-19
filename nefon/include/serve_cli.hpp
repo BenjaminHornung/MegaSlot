@@ -217,9 +217,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--prefill-chunk") {
             int ch = std::stoi(next());
-            if (ch < 64 || ch > 4096) throw std::invalid_argument("--prefill-chunk must be in [64, 4096]");
+            if (ch < 64 || ch > 16384) throw std::invalid_argument("--prefill-chunk must be in [64, 16384]");
             opt.prefill_chunk = ch;
-            opt.ecfg.max_prefill_chunk = ch;
+            opt.ecfg.max_prefill_chunk = std::min(ch, 4096);
         }
         else if (a == "--exl3-cublas") {
             int m = std::stoi(next());

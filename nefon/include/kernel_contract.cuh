@@ -250,6 +250,100 @@ void launch_exl3_multi_linear_6bit(
     cudaStream_t stream
 );
 
+// Additive k-bit (4, 5, 6) multi-projection launcher (delegates 6-bit directly to launch_exl3_multi_linear_6bit).
+void launch_exl3_multi_linear_kbit(
+    const half* x,
+    void* scratch,
+    const Exl3MultiProj6& spec,
+    int M,
+    int bits,
+    cudaStream_t stream
+);
+
+struct Exl3GroupOp {
+    static constexpr int kMaxBatch = 24;
+    int count = 0;
+    int K = 0;
+    int N = 0;
+    int bits = 0;
+    const uint16_t* trellis[kMaxBatch] = {};
+    const half*     suh[kMaxBatch]     = {};
+    const half*     svh[kMaxBatch]     = {};
+    const half*     x[kMaxBatch]       = {};
+    float*          y_f32[kMaxBatch]   = {};
+    half*           y_f16[kMaxBatch]   = {};
+};
+
+void launch_exl3_group_linear(
+    const Exl3GroupOp& op,
+    void* scratch,
+    int M,
+    cudaStream_t stream
+);
+
+// Device-resident descriptor for zero-sync / CUDA-Graph-safe grouped EXL3 linear (used by DSV41 MoE).
+// Kernels read d_op->count on device and early-exit for b >= d_op->count.
+struct Exl3DevGroupOp {
+    static constexpr int kMaxBatch = 96;
+    int count;
+    int pad;
+    const uint16_t* trellis[kMaxBatch];
+    const half*     suh[kMaxBatch];
+    const half*     svh[kMaxBatch];
+    const half*     x[kMaxBatch];
+    float*          y_f32[kMaxBatch];
+};
+
+void launch_exl3_group_linear_dev(
+    const Exl3DevGroupOp* d_op,
+    void* scratch,
+    int max_batch,
+    int K,
+    int N,
+    int bits,
+    int M,
+    cudaStream_t stream
+);
+
+// Additive flat-CSR variable-M fused MoE descriptor & launcher (DSV41; Qwen4 untouched).
+// Eliminates M=T bucket padding and fuses gate/up WHT+SwiGLU+down_suh and down WHT+scatter.
+struct Exl3FlatMoeOp {
+    static constexpr int kMaxExp = 48;   // T <= 8, top_k <= 6
+    static constexpr int kMaxRows = 48;  // sum(m_cnt) <= T * top_k <= 48
+    int32_t num_exp;                     // unique resident experts U <= 48
+    int32_t total_rows;                  // total resident (token, expert) pairs R <= 48
+    const uint16_t* w1_tr[kMaxExp];
+    const half*     w1_suh[kMaxExp];
+    const half*     w1_svh[kMaxExp];
+    const uint16_t* w3_tr[kMaxExp];
+    const half*     w3_suh[kMaxExp];
+    const half*     w3_svh[kMaxExp];
+    const uint16_t* w2_tr[kMaxExp];
+    const half*     w2_suh[kMaxExp];
+    const half*     w2_svh[kMaxExp];
+    int32_t row_off[kMaxExp];
+    int32_t m_cnt[kMaxExp];
+    int32_t tok_row[kMaxRows];
+    int32_t exp_of_row[kMaxRows];
+    float   row_wt[kMaxRows];
+};
+
+void launch_exl3_flat_moe_dev(
+    const Exl3FlatMoeOp* d_op,
+    const half* d_x_f16,       // [T, H]
+    float* d_out_f32,          // [T, H] (accumulated into in-place, deterministic per token)
+    void* scratch,             // >= 32 MiB
+    int max_exp,
+    int max_rows,
+    int T,
+    int H,
+    int inter,
+    int bits_gu,
+    int bits_dn,
+    float swiglu_limit,
+    cudaStream_t stream
+);
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,
@@ -496,6 +590,24 @@ void launch_qsa_forward(
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
 // `[fork_depth + 1 .. fork_depth + count]` in QSA KV + indexer before partial commit.
+// PHOTON-DSA v3: Score last P query tokens against compressed-region QSA Indexer keys [comp_blk_start .. comp_blk_start + n_tiles*12)
+// and reduce per 48-token tile into `out_tile_scores[n_tiles]`.
+void launch_qsa_probe_idx_tile_scores(
+    const half* x_f16,
+    const QSAWeights& qsa,
+    int qsa_ord,
+    const QsaPagedKvCache& kv,
+    const Tier2ColdKvPool* tier2,
+    int P,
+    int q_past_len,
+    int comp_blk_start,
+    int n_tiles,
+    float* out_tile_scores,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
+
 void launch_compact_qsa_branch_b(
     QsaPagedKvCache& kv,
     const Qwen4ModelWeights& weights,
