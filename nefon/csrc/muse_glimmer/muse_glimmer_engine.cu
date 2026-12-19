@@ -695,7 +695,7 @@ void MuseGlimmerEngine::swa_slot0_copy(bool to_host, std::vector<uint8_t>& buf) 
 void MuseGlimmerEngine::save_prefill_checkpoint() {
     if (!initialized_) return;
     const int pos = cur_pos_;
-    if (pos <= swa_cap_ - 32 || pos != static_cast<int>(history_ids_.size())) {
+    if (pos <= swa_cap_ - 32) {
         swa_ckpt_pos_ = 0;
         return;
     }
@@ -704,9 +704,14 @@ void MuseGlimmerEngine::save_prefill_checkpoint() {
     swa_ckpt_pos_ = pos;
 }
 
-bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_pos) {
+bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     if (slot < 0 || slot >= max_batch_slots_) return false;
     const int cur = (slot == 0) ? cur_pos_ : slot_pos_[size_t(slot)];
+    const int cur_raw = (slot == 0) ? static_cast<int>(history_ids_.size())
+                                    : static_cast<int>(slot_history_[size_t(slot)].size());
+    if (new_raw_pos < 0 || new_raw_pos > cur_raw) return false;
+    const int trim = cur_raw - new_raw_pos;
+    const int new_pos = cur - trim;
     if (new_pos < 0 || new_pos > cur) return false;
     bool ok = (new_pos == cur || cur <= swa_cap_ - 32 || (cur - new_pos) <= 32);
     bool need_swa_restore = false;
@@ -721,10 +726,10 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_pos) {
         slot_pos_[size_t(slot)] = new_pos;
         if (slot == 0) {
             cur_pos_ = new_pos;
-            if (history_ids_.size() > size_t(new_pos)) history_ids_.resize(size_t(new_pos));
+            if (history_ids_.size() > size_t(new_raw_pos)) history_ids_.resize(size_t(new_raw_pos));
         }
-        if (slot_history_[size_t(slot)].size() > size_t(new_pos)) {
-            slot_history_[size_t(slot)].resize(size_t(new_pos));
+        if (slot_history_[size_t(slot)].size() > size_t(new_raw_pos)) {
+            slot_history_[size_t(slot)].resize(size_t(new_raw_pos));
         }
         const size_t keep_pages = size_t((new_pos + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE);
         auto& pt = slot_page_tables_[size_t(slot)];
@@ -934,10 +939,14 @@ bool MuseGlimmerEngine::load_session(const std::string& path) {
 
 void MuseGlimmerEngine::rewind_to(int new_pos) {
     new_pos = std::clamp(new_pos, 0, cur_pos_);
+    const int trim = cur_pos_ - new_pos;
     cur_pos_ = new_pos;
     if (!slot_pos_.empty()) slot_pos_[0] = new_pos;
-    if (history_ids_.size() > size_t(new_pos)) {
-        history_ids_.resize(size_t(new_pos));
+    if (trim > 0 && history_ids_.size() >= size_t(trim)) {
+        history_ids_.resize(history_ids_.size() - size_t(trim));
+    }
+    if (trim > 0 && !slot_history_.empty() && slot_history_[0].size() >= size_t(trim)) {
+        slot_history_[0].resize(slot_history_[0].size() - size_t(trim));
     }
 }
 
@@ -956,11 +965,13 @@ int32_t MuseGlimmerEngine::forward_chunk(
         std::vector<int32_t> tok32(static_cast<size_t>(M));
         for (int m = 0; m < M; ++m) {
             int64_t t = h_tokens[m];
-            if (!is_batched) {
-                slot_history_[size_t(slot_id)].push_back(t);
-                if (slot_id == 0) history_ids_.push_back(t);
-            } else {
-                slot_history_[size_t(batch_slots[m])].push_back(t);
+            if (!suppress_history_) {
+                if (!is_batched) {
+                    slot_history_[size_t(slot_id)].push_back(t);
+                    if (slot_id == 0) history_ids_.push_back(t);
+                } else {
+                    slot_history_[size_t(batch_slots[m])].push_back(t);
+                }
             }
             if (t < 0 || t >= cfg_.vocab_size) t = 0;
             tok32[static_cast<size_t>(m)] = static_cast<int32_t>(t);
@@ -1575,6 +1586,15 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                     }
                 }
             }
+                slot_history_[size_t(slot)].insert(slot_history_[size_t(slot)].end(), h_tokens, h_tokens + num_tokens);
+                if (slot == 0) {
+                    history_ids_.insert(history_ids_.end(), h_tokens, h_tokens + num_tokens);
+                }
+                struct SuppressGuard {
+                    bool& f;
+                    explicit SuppressGuard(bool& flag) : f(flag) { f = true; }
+                    ~SuppressGuard() { f = false; }
+                } suppress_guard(suppress_history_);
                 slot_photon_l02_pos_[size_t(slot)] = slot_pos_[size_t(slot)];
                 for (int off = 0; off < head; off += max_chunk_) {
                     const int c = std::min(max_chunk_, head - off);

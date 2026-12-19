@@ -276,6 +276,7 @@ private:
     float* d_lora_tmp_          = nullptr;
 
     int cur_pos_ = 0;
+    bool suppress_history_ = false;
     std::vector<int64_t> history_ids_;
     int swa_ckpt_pos_ = 0;
     std::vector<uint8_t> swa_ckpt_buf_;
