@@ -863,7 +863,7 @@ void SwiftLoRAAdapter::load(
         throw std::runtime_error("SwiftLoRA: invalid alpha in config");
     }
 
-    use_rslora = acfg.value("use_rslora", true);
+    use_rslora = acfg.value("use_rslora", false);
     user_scale = user_lora_scale;
     const double base_scale = use_rslora
         ? (static_cast<double>(alpha) / std::sqrt(static_cast<double>(r)))

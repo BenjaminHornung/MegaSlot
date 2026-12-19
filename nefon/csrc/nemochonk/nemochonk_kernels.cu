@@ -1201,7 +1201,7 @@ __global__ __launch_bounds__(128)
 void gdp_state_quant_vaxis_i8_kernel(
     const float* __restrict__ state_f32,
     int8_t* __restrict__ out_q,
-    uint16_t* __restrict__ out_scale_f16,
+    float* __restrict__ out_scale_f32,
     int num_heads_total,
     int DK,
     int DV)
@@ -1220,10 +1220,8 @@ void gdp_state_quant_vaxis_i8_kernel(
         const float v = src_head[static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk)];
         amax = fmaxf(amax, fabsf(v));
     }
-    const float raw_scale = fmaxf(amax / 127.0f, 1e-8f);
-    const uint16_t sc_bits = nc_f32_to_fp16_bits(raw_scale);
-    const float sc_f32 = nc_fp16_bits_to_f32(sc_bits);
-    out_scale_f16[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)] = sc_bits;
+    const float sc_f32 = (amax > 0.0f) ? fmaxf(amax / 127.0f, 1e-30f) : 0.0f;
+    out_scale_f32[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)] = sc_f32;
 
     for (int dv = 0; dv < DV; ++dv) {
         const size_t off = static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk);
@@ -1235,7 +1233,7 @@ void gdp_state_quant_vaxis_i8_kernel(
 __global__ __launch_bounds__(128)
 void gdp_state_dequant_vaxis_i8_kernel(
     const int8_t* __restrict__ q_in,
-    const uint16_t* __restrict__ scale_f16,
+    const float* __restrict__ scale_f32,
     float* __restrict__ out_state_f32,
     int num_heads_total,
     int DK,
@@ -1249,8 +1247,7 @@ void gdp_state_dequant_vaxis_i8_kernel(
     const size_t head_off = static_cast<size_t>(h) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
     const int8_t* src_head = q_in + head_off;
     float* dst_head = out_state_f32 + head_off;
-    const float sc_f32 = nc_fp16_bits_to_f32(
-        scale_f16[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)]);
+    const float sc_f32 = scale_f32[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)];
 
     for (int dv = 0; dv < DV; ++dv) {
         const size_t off = static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk);
@@ -3141,37 +3138,37 @@ void launch_gdp_mamba2_gate_and_norm(
 void launch_gdp_state_quant_vaxis_i8(
     const float* state_f32,
     int8_t* out_q,
-    uint16_t* out_scale_f16,
+    float* out_scale_f32,
     int num_heads_total,
     int DK,
     int DV,
     cudaStream_t stream)
 {
-    if (!state_f32 || !out_q || !out_scale_f16 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
+    if (!state_f32 || !out_q || !out_scale_f32 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
         return;
     }
     const dim3 grid(static_cast<unsigned int>(num_heads_total),
                     static_cast<unsigned int>((DK + 127) / 128));
     gdp_state_quant_vaxis_i8_kernel<<<grid, 128, 0, stream>>>(
-        state_f32, out_q, out_scale_f16, num_heads_total, DK, DV);
+        state_f32, out_q, out_scale_f32, num_heads_total, DK, DV);
 }
 
 void launch_gdp_state_dequant_vaxis_i8(
     const int8_t* q_in,
-    const uint16_t* scale_f16,
+    const float* scale_f32,
     float* out_state_f32,
     int num_heads_total,
     int DK,
     int DV,
     cudaStream_t stream)
 {
-    if (!q_in || !scale_f16 || !out_state_f32 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
+    if (!q_in || !scale_f32 || !out_state_f32 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
         return;
     }
     const dim3 grid(static_cast<unsigned int>(num_heads_total),
                     static_cast<unsigned int>((DK + 127) / 128));
     gdp_state_dequant_vaxis_i8_kernel<<<grid, 128, 0, stream>>>(
-        q_in, scale_f16, out_state_f32, num_heads_total, DK, DV);
+        q_in, scale_f32, out_state_f32, num_heads_total, DK, DV);
 }
 
 void launch_dsa_kv_quant_store_fp8(
@@ -3251,10 +3248,19 @@ void launch_dsa_idx_score_topk(
     const dim3 score_grid(num_k_tiles, M);
 
 #if defined(__HIP_PLATFORM_AMD__)
-    // On ROCm/WSL2-WDDM, flush pending prefill GEMM/DMA packets before the large 2D sparse
-    // indexer dispatch (M > 1, past_len + M > topk) to prevent AQL queue aperture faults.
-    // Zero impact on M == 1 decode or NVIDIA CUDA.
-    if (M > 1) {
+    // Gate stream sync to native Windows WDDM or explicit NEFON_DSA_IDX_SYNC=1 so Linux/WSL
+    // ROCm verify and prefill steps do not pay 8-256 host round-trips per chunk.
+    static const bool need_dsa_idx_sync = []() {
+        if (const char* env = std::getenv("NEFON_DSA_IDX_SYNC"); env && env[0]) {
+            return env[0] != '0' && env[0] != 'n' && env[0] != 'N' && env[0] != 'f' && env[0] != 'F';
+        }
+#if defined(_WIN32)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    if (need_dsa_idx_sync && M > 1) {
         const cudaError_t sync_err = cudaStreamSynchronize(stream);
         if (sync_err != cudaSuccess) {
             throw std::runtime_error(
@@ -3904,12 +3910,12 @@ void gdp_mamba2_gate_and_norm_cpu(
 void gdp_state_quant_vaxis_i8_cpu(
     const float* state_f32,
     int8_t* out_q,
-    uint16_t* out_scale_f16,
+    float* out_scale_f32,
     int num_heads_total,
     int DK,
     int DV)
 {
-    if (!state_f32 || !out_q || !out_scale_f16 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
+    if (!state_f32 || !out_q || !out_scale_f32 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
         return;
     }
     for (int h = 0; h < num_heads_total; ++h) {
@@ -3922,10 +3928,8 @@ void gdp_state_quant_vaxis_i8_cpu(
                 const float v = src_head[static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk)];
                 amax = std::max(amax, std::fabs(v));
             }
-            const float raw_scale = std::max(amax / 127.0f, 1e-8f);
-            const uint16_t sc_bits = nc_f32_to_fp16_bits(raw_scale);
-            const float sc_f32 = nc_fp16_bits_to_f32(sc_bits);
-            out_scale_f16[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)] = sc_bits;
+            const float sc_f32 = (amax > 0.0f) ? std::max(amax / 127.0f, 1e-30f) : 0.0f;
+            out_scale_f32[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)] = sc_f32;
 
             for (int dv = 0; dv < DV; ++dv) {
                 const size_t off = static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk);
@@ -3938,13 +3942,13 @@ void gdp_state_quant_vaxis_i8_cpu(
 
 void gdp_state_dequant_vaxis_i8_cpu(
     const int8_t* q_in,
-    const uint16_t* scale_f16,
+    const float* scale_f32,
     float* out_state_f32,
     int num_heads_total,
     int DK,
     int DV)
 {
-    if (!q_in || !scale_f16 || !out_state_f32 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
+    if (!q_in || !scale_f32 || !out_state_f32 || num_heads_total <= 0 || DK <= 0 || DV <= 0) {
         return;
     }
     for (int h = 0; h < num_heads_total; ++h) {
@@ -3952,8 +3956,7 @@ void gdp_state_dequant_vaxis_i8_cpu(
         const int8_t* src_head = q_in + head_off;
         float* dst_head = out_state_f32 + head_off;
         for (int dk = 0; dk < DK; ++dk) {
-            const float sc_f32 = nc_fp16_bits_to_f32(
-                scale_f16[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)]);
+            const float sc_f32 = scale_f32[static_cast<size_t>(h) * static_cast<size_t>(DK) + static_cast<size_t>(dk)];
             for (int dv = 0; dv < DV; ++dv) {
                 const size_t off = static_cast<size_t>(dv) * static_cast<size_t>(DK) + static_cast<size_t>(dk);
                 dst_head[off] = static_cast<float>(src_head[off]) * sc_f32;

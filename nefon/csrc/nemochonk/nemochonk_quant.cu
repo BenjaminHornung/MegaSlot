@@ -304,6 +304,45 @@ void f32_to_bf16_kernel(
 }
 
 __global__ __launch_bounds__(256)
+void f32_to_f16_vec4_kernel(
+    const float4* __restrict__ src,
+    uint2* __restrict__ dst,
+    size_t n4)
+{
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 f = src[i];
+    const half2 h0 = __floats2half2_rn(f.x, f.y);
+    const half2 h1 = __floats2half2_rn(f.z, f.w);
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&h0);
+    out.y = *reinterpret_cast<const uint32_t*>(&h1);
+    dst[i] = out;
+}
+
+__global__ __launch_bounds__(256)
+void f32_to_f16_kernel(
+    const float* __restrict__ src,
+    half* __restrict__ dst,
+    size_t n)
+{
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __float2half_rn(src[i]);
+}
+
+__global__ __launch_bounds__(256)
+void add_f32_inplace_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    size_t n)
+{
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] += src[i];
+}
+
+__global__ __launch_bounds__(256)
 void mxfp8_dequant_bf16_kernel(
     const uint8_t* __restrict__ W_fp8,
     const uint8_t* __restrict__ W_ue8m0,
@@ -1832,6 +1871,75 @@ void launch_f32_to_bf16(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+void launch_f32_to_f16(
+    const float* src,
+    half* dst,
+    size_t num_elems,
+    cudaStream_t stream)
+{
+    if (num_elems == 0) return;
+    if ((num_elems & 3ULL) == 0 &&
+        (reinterpret_cast<uintptr_t>(src) & 15ULL) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 7ULL) == 0) {
+        const size_t n4 = num_elems >> 2;
+        f32_to_f16_vec4_kernel<<<int((n4 + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const float4*>(src),
+            reinterpret_cast<uint2*>(dst),
+            n4);
+    } else {
+        f32_to_f16_kernel<<<int((num_elems + 255) / 256), 256, 0, stream>>>(
+            src, dst, num_elems);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_exl3_matrix_linear(
+    const hf::Exl3Linear& w,
+    const float* x_f32,
+    float* y_f32,
+    int M,
+    bool add_to_y,
+    void* d_scratch,
+    cudaStream_t stream,
+    int nt_override)
+{
+    if (M <= 0 || w.in_features <= 0 || w.out_features <= 0) return;
+    if (d_scratch == nullptr) {
+        throw std::invalid_argument("launch_exl3_matrix_linear: d_scratch must not be null");
+    }
+    if ((w.in_features & 127) != 0 || (w.out_features & 127) != 0) {
+        throw std::invalid_argument("launch_exl3_matrix_linear: EXL3 in_features and out_features must be multiples of 128");
+    }
+
+    auto align256 = [](size_t n) noexcept -> size_t {
+        return (n + 255ULL) & ~255ULL;
+    };
+
+    uint8_t* base = static_cast<uint8_t*>(d_scratch);
+    const size_t x_elems = static_cast<size_t>(M) * static_cast<size_t>(w.in_features);
+    half* x_f16 = reinterpret_cast<half*>(base);
+    launch_f32_to_f16(x_f32, x_f16, x_elems, stream);
+
+    size_t off = align256(x_elems * sizeof(half));
+    float* y_target = y_f32;
+    float* y_tmp = nullptr;
+    const size_t y_elems = static_cast<size_t>(M) * static_cast<size_t>(w.out_features);
+    if (add_to_y) {
+        y_tmp = reinterpret_cast<float*>(base + off);
+        off += align256(y_elems * sizeof(float));
+        y_target = y_tmp;
+    }
+
+    void* scratch_rest = static_cast<void*>(base + off);
+    hf::launch_exl3_linear(x_f16, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+
+    if (add_to_y) {
+        const int blocks = static_cast<int>((y_elems + 255ULL) / 256ULL);
+        add_f32_inplace_kernel<<<blocks, 256, 0, stream>>>(y_f32, y_tmp, y_elems);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
+}
+
 void launch_mxfp8_dequant_bf16(
     const uint8_t* W_fp8,
     const uint8_t* W_ue8m0,
@@ -2052,6 +2160,12 @@ void launch_linear(
     cudaStream_t stream,
     int nt_override)
 {
+    if (w.is_exl3) {
+        launch_exl3_matrix_linear(
+            w.exl3, x_f32, y_f32, M, add_to_y,
+            static_cast<void*>(d_scratch_bf16), stream, nt_override);
+        return;
+    }
     if (w.is_q4) {
         if (M <= 0 || w.rows <= 0 || w.cols <= 0) return;
         Q4TrunkWeight qw{

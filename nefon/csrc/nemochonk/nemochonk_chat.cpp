@@ -482,17 +482,28 @@ std::pair<std::string, std::string> Mistral5StreamParser::feed(std::string_view 
 
     while (!buf_.empty()) {
         if (state_ == State::Init) {
-            if (buf_.size() >= kTagThinkOpen.size()) {
-                if (buf_.compare(0, kTagThinkOpen.size(), kTagThinkOpen) == 0) {
-                    buf_.erase(0, kTagThinkOpen.size());
+            size_t ws = 0;
+            while (ws < buf_.size() &&
+                   (buf_[ws] == ' ' || buf_[ws] == '\t' || buf_[ws] == '\r' || buf_[ws] == '\n')) {
+                ++ws;
+            }
+            if (ws == buf_.size()) {
+                // Only leading whitespace so far; hold until non-whitespace arrives so
+                // leading whitespace before "[THINK]" does not miss the think block.
+                break;
+            }
+            const std::string_view tail(buf_.data() + ws, buf_.size() - ws);
+            if (tail.size() >= kTagThinkOpen.size()) {
+                if (tail.compare(0, kTagThinkOpen.size(), kTagThinkOpen) == 0) {
+                    buf_.erase(0, ws + kTagThinkOpen.size());
                     state_ = State::InThink;
                     continue;
                 }
                 state_ = State::InContent;
                 continue;
             }
-            // Buffer is shorter than "[THINK]"; hold only while it is a strict prefix.
-            if (kTagThinkOpen.compare(0, buf_.size(), buf_) == 0) {
+            // Non-whitespace tail is shorter than "[THINK]"; hold only while it is a strict prefix.
+            if (kTagThinkOpen.compare(0, tail.size(), tail) == 0) {
                 break;
             }
             state_ = State::InContent;

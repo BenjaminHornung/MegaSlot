@@ -48,7 +48,7 @@ struct SwiftLoRAAdapter {
 
     int r = 0;
     float alpha = 0.0f;
-    bool use_rslora = true;
+    bool use_rslora = false;
     float user_scale = 1.0f;
     float effective_scale = 0.0f;
 

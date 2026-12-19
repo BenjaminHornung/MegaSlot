@@ -451,7 +451,7 @@ struct ThinkBudget {
         seq.push_back(pending);
         seq.insert(seq.end(), forced.begin(), forced.end());
         if (extra_after) seq.insert(seq.end(), extra_after->begin(), extra_after->end());
-        if (eng.current_seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true;
+        if (eng.current_seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return false;
 
         int64_t next_tok = 0;
         for (size_t i = 0; i < seq.size(); ++i) {
@@ -467,7 +467,7 @@ struct ThinkBudget {
             }
         }
         pending = next_tok;
-        return emit(pending);
+        return true;
     }
 };
 
@@ -492,7 +492,7 @@ struct ToolChoiceForce {
     }
 
     bool active() const { return waiting_close; }
-    bool due() const { return triggered; }
+    bool due() const { return triggered && !tokens.empty(); }
 
     void observe(int64_t tok_id, int emitted_count) {
         if (!waiting_close) return;
@@ -524,7 +524,7 @@ struct ToolChoiceForce {
         seq.reserve(tokens.size() + 1);
         seq.push_back(pending);
         seq.insert(seq.end(), tokens.begin(), tokens.end());
-        if (eng.current_seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true;
+        if (eng.current_seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return false;
 
         int64_t next_tok = 0;
         for (size_t i = 0; i < seq.size(); ++i) {
@@ -535,7 +535,7 @@ struct ToolChoiceForce {
             if (!emit(t)) return false;
         }
         pending = next_tok;
-        return emit(pending);
+        return true;
     }
 };
 
@@ -884,6 +884,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     int mtp_draft_k)
     : engine_(engine), tok_(tok), chat_(tok), cfg_(cfg), session_file_(std::move(session_file))
 {
+    engine_.set_think_token_ids(tok_.think_open_id(), tok_.think_close_id());
     const int cfg_depth = engine_.is_initialized() ? engine_.config().mtp_depth : 3;
     const int eng_dk = (mtp_draft_k > 0)
         ? mtp_draft_k
@@ -1061,32 +1062,33 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         prompt_ids32[i] = static_cast<int32_t>(prompt_ids[i]);
     }
 
-    size_t prefix_hit = 0;
+    size_t raw_prefix_hit = 0;
     if (!prompt_ids.empty()) {
-        prefix_hit = engine_prefix_match_len(engine_, prompt_ids32, prompt_ids);
-        if (prefix_hit >= prompt_ids.size()) {
-            prefix_hit = prompt_ids.size() - 1;
-        }
+        raw_prefix_hit = engine_prefix_match_len(engine_, prompt_ids32, prompt_ids);
     }
+    const NemoChonkPrefillPlan prefill_plan =
+        plan_nemochonk_prefill(prompt_ids.size(), raw_prefix_hit, engine_.current_seq_len());
+    const size_t prefix_hit = prefill_plan.prefix_hit;
     res.prefix_hit = prefix_hit;
 
     const auto tp0 = std::chrono::steady_clock::now();
-    if (prefix_hit == 0) {
+    if (prefill_plan.reset_before_prefill) {
         engine_.reset_sequence();
-    } else if (static_cast<int>(prefix_hit) < engine_.current_seq_len()) {
-        engine_.truncate_to(static_cast<int>(prefix_hit));
+    } else if (prefill_plan.eval_start > 0 &&
+               static_cast<int>(prefill_plan.eval_start) < engine_.current_seq_len()) {
+        engine_.truncate_to(static_cast<int>(prefill_plan.eval_start));
     }
 
-    const int suf_len = static_cast<int>(prompt_ids.size() - prefix_hit);
+    const int suf_len = static_cast<int>(prompt_ids.size() - prefill_plan.eval_start);
     bool got_prefill_logits = false;
     int32_t first_argmax = -1;
     if (suf_len > 0) {
         first_argmax = engine_eval_prefill(
             engine_,
-            prompt_ids32.data() + prefix_hit,
-            prompt_ids.data() + prefix_hit,
+            prompt_ids32.data() + prefill_plan.eval_start,
+            prompt_ids.data() + prefill_plan.eval_start,
             suf_len,
-            static_cast<int>(prefix_hit),
+            static_cast<int>(prefill_plan.eval_start),
             return_logits,
             got_prefill_logits);
     }
@@ -1264,13 +1266,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     }
                     ++consumed;
                     if (think_budget.due() || force_tool.due()) {
-                        if (i + 1 < vr.n_accepted) {
-                            // Roll back unconsumed accepted suffix so think/tool injection runs at exact boundary.
-                            engine_.truncate_to(pos + 1 + consumed);
-                            next_tok = static_cast<int64_t>(vr.accepted[i + 1]);
-                        } else {
-                            next_tok = static_cast<int64_t>(vr.next_tok);
-                        }
+                        // Roll back so vr.accepted[i] (just emitted) is pending evaluation,
+                        // matching the exact invariant expected by force_close()/inject().
+                        engine_.truncate_to(pos + consumed);
+                        next_tok = static_cast<int64_t>(vr.accepted[i]);
                         done = false;
                         consumed = -1; // signal mid-burst boundary stop
                         break;

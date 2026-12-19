@@ -1310,16 +1310,21 @@ void test_cpu_ref_primitives() {
         const size_t n_scales = static_cast<size_t>(num_heads) * DK;
         std::vector<float> state(n_elems), deq(n_elems);
         std::vector<int8_t> q(n_elems);
-        std::vector<uint16_t> scales(n_scales);
+        std::vector<float> scales(n_scales);
 
         for (int h = 0; h < num_heads; ++h) {
             for (int v = 0; v < DV; ++v) {
                 const float amp = (v & 1) ? 5.0f : 0.75f;
                 for (int k = 0; k < DK; ++k) {
                     const size_t idx = (static_cast<size_t>(h) * DV + v) * DK + k;
-                    state[idx] = (h == 0 && k == 0)
-                        ? 0.0f
-                        : amp * std::sin(0.09f * h + 0.17f * v + 0.23f * k);
+                    if (h == 0 && k == 0) {
+                        state[idx] = 0.0f;
+                    } else if (h == 0 && k == 1) {
+                        // Small amplitude <= 3.79e-6 that underflowed to 0 under FP16 scale
+                        state[idx] = 1.0e-6f * std::sin(0.31f * v + 0.5f);
+                    } else {
+                        state[idx] = amp * std::sin(0.09f * h + 0.17f * v + 0.23f * k);
+                    }
                 }
             }
         }
@@ -1330,8 +1335,11 @@ void test_cpu_ref_primitives() {
         double l2_diff = 0.0, l2_norm = 0.0;
         float max_err = 0.0f, max_val = 0.0f;
         bool zero_col_ok = true;
+        bool tiny_col_ok = (scales[1] > 0.0f);
         for (int v = 0; v < DV; ++v) {
             if (deq[static_cast<size_t>(v) * DK] != 0.0f) zero_col_ok = false;
+            const size_t tidx = static_cast<size_t>(v) * DK + 1;
+            if (std::fabs(deq[tidx] - state[tidx]) > 2e-8f) tiny_col_ok = false;
         }
         for (size_t i = 0; i < n_elems; ++i) {
             const double d = static_cast<double>(deq[i]) - static_cast<double>(state[i]);
@@ -1342,7 +1350,7 @@ void test_cpu_ref_primitives() {
         }
         const float l2_rel = static_cast<float>(std::sqrt(l2_diff / std::max(l2_norm, 1e-12)));
         const float peak_rel = max_err / std::max(max_val, 1e-6f);
-        check(zero_col_ok && l2_rel < 2e-2f && peak_rel < 2e-2f,
+        check(zero_col_ok && tiny_col_ok && l2_rel < 2e-2f && peak_rel < 2e-2f,
               "STATETIER cpu_ref::gdp_state_quant/dequant_vaxis_i8_cpu reconstruction error < 2e-2f");
     }
 
@@ -2832,13 +2840,113 @@ void test_weg1_part_a_cpu() {
         st.total_vram_hits = 57344;  // 80.00%
         st.total_ram_misses = 14336; // 2.00 misses/layer, 56.00 misses/tok
         st.total_psr_reranks = 512;
+        st.dma_bytes = 512ULL * 1024ULL * 1024ULL; // 512.00 MiB, 2.00 MiB/tok
         const std::string line = NemoChonkMoePool::format_stats_summary(st, "periodic");
         check(line.find("[NemoChonkMoE][stats:periodic]") != std::string::npos &&
                   line.find("slot_hit_rate=80.00%") != std::string::npos &&
                   line.find("misses/layer=2.00") != std::string::npos &&
                   line.find("misses/tok=56.00") != std::string::npos &&
-                  line.find("psr_reranks=512") != std::string::npos,
-              "MoE telemetry summary formats slot_hit_rate%, misses/layer, misses/tok, psr_reranks accurately");
+                  line.find("psr_reranks=512") != std::string::npos &&
+                  line.find("dma_bytes=536870912") != std::string::npos &&
+                  line.find("dma_mib=512.00") != std::string::npos &&
+                  line.find("dma_mib/tok=2.00") != std::string::npos,
+              "MoE telemetry summary formats slot_hit_rate%, misses, psr_reranks, and dma_bytes/dma_mib accurately");
+    }
+}
+
+void test_batch1_correctness_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== Batch 1 Correctness Tests (Prefix Plan, rsLoRA Default, Stream [THINK]) ===\n");
+
+    // 11a. Prefix-cache plan: prefix_hit > current_seq_len() must reset cleanly with eval_start=0
+    {
+        const auto p1 = plan_nemochonk_prefill(/*prompt_len=*/300, /*raw_prefix_hit=*/256, /*current_seq_len=*/0);
+        check(p1.prefix_hit == 256 && p1.eval_start == 0 && p1.reset_before_prefill,
+              "plan_nemochonk_prefill: prefix_hit=256 > cur_len=0 resets and evaluates from start_pos=0");
+
+        const auto p2 = plan_nemochonk_prefill(/*prompt_len=*/256, /*raw_prefix_hit=*/256, /*current_seq_len=*/100);
+        check(p2.prefix_hit == 255 && p2.eval_start == 0 && p2.reset_before_prefill,
+              "plan_nemochonk_prefill: raw_prefix_hit >= prompt_len clamps to prompt_len-1 and resets when > cur_len");
+
+        const auto p3 = plan_nemochonk_prefill(/*prompt_len=*/400, /*raw_prefix_hit=*/256, /*current_seq_len=*/300);
+        check(p3.prefix_hit == 256 && p3.eval_start == 0 && !p3.reset_before_prefill,
+              "plan_nemochonk_prefill: prefix_hit <= cur_len keeps live state for eval_prefill(start_pos=0) verification");
+
+        const auto p4 = plan_nemochonk_prefill(/*prompt_len=*/0, /*raw_prefix_hit=*/0, /*current_seq_len=*/50);
+        check(p4.prefix_hit == 0 && p4.eval_start == 0 && !p4.reset_before_prefill,
+              "plan_nemochonk_prefill: empty prompt handled safely");
+    }
+
+    // 11b. SwiftLoRA use_rslora default must be false (matching PEFT default: alpha / r)
+    {
+        namespace fs = std::filesystem;
+        const fs::path ad_dir = fs::temp_directory_path() / "nefon_test_rslora_default_false";
+        std::error_code ec;
+        fs::remove_all(ad_dir, ec);
+        fs::create_directories(ad_dir, ec);
+
+        // Omit "use_rslora" completely from adapter_config.json
+        nlohmann::json jcfg = {{"r", 16}, {"lora_alpha", 32.0}};
+        {
+            std::ofstream os(ad_dir / "adapter_config.json");
+            os << jcfg.dump(2);
+        }
+        // Minimal valid adapter_model.safetensors with 1 F32 A/B pair
+        {
+            const int r = 16, in_d = 4, out_d = 4;
+            std::vector<float> a(size_t(r * in_d), 0.25f);
+            std::vector<float> b(size_t(out_d * r), 0.5f);
+            const size_t a_bytes = a.size() * sizeof(float);
+            const size_t b_bytes = b.size() * sizeof(float);
+            nlohmann::json hdr = {
+                {"base_model.model.layers.0.attention.wq.lora_A.weight", {
+                    {"dtype", "F32"}, {"shape", {r, in_d}}, {"data_offsets", {0, a_bytes}}}},
+                {"base_model.model.layers.0.attention.wq.lora_B.weight", {
+                    {"dtype", "F32"}, {"shape", {out_d, r}}, {"data_offsets", {a_bytes, a_bytes + b_bytes}}}}
+            };
+            const std::string hs = hdr.dump();
+            const uint64_t hlen = hs.size();
+            std::ofstream os(ad_dir / "adapter_model.safetensors", std::ios::binary);
+            os.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+            os.write(hs.data(), std::streamsize(hs.size()));
+            os.write(reinterpret_cast<const char*>(a.data()), std::streamsize(a_bytes));
+            os.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b_bytes));
+        }
+
+        NemoChonkConfig cfg;
+        cfg.n_sublayers = 1;
+        cfg.hybrid_layer_pattern = "*";
+        cfg.parse_hybrid_pattern();
+        SwiftLoRAAdapter ad;
+        ad.load(ad_dir.string(), cfg, /*user_lora_scale=*/1.0f);
+        // PEFT default: alpha/r = 32/16 = 2.0 (NOT alpha/sqrt(r) = 8.0)
+        check(!ad.use_rslora && std::fabs(ad.effective_scale - 2.0f) < 1e-6f,
+              "SwiftLoRAAdapter omits use_rslora -> defaults to false (effective_scale = alpha/r = 2.0)");
+        fs::remove_all(ad_dir, ec);
+    }
+
+    // 11c. Mistral5StreamParser handles leading whitespace before [THINK] and preserves whitespace otherwise
+    {
+        Mistral5StreamParser sp(false);
+        std::string r_all, c_all;
+        const char* chunks[] = {"  ", "\n", "[TH", "INK]step", " 1[/THI", "NK]done"};
+        for (const char* ch : chunks) {
+            auto [r, c] = sp.feed(ch);
+            r_all += r;
+            c_all += c;
+        }
+        auto [rf, cf] = sp.finish();
+        r_all += rf;
+        c_all += cf;
+        check(r_all == "step 1" && c_all == "done",
+              "Mistral5StreamParser detects [THINK] after leading whitespace across split chunks");
+
+        Mistral5StreamParser sp2(false);
+        auto [r1, c1] = sp2.feed("  \n");
+        auto [r2, c2] = sp2.feed("hello");
+        auto [r3, c3] = sp2.finish();
+        check((r1 + r2 + r3).empty() && (c1 + c2 + c3) == "  \nhello",
+              "Mistral5StreamParser preserves leading whitespace when stream does not start with [THINK]");
     }
 }
 
@@ -2857,6 +2965,7 @@ int main(int argc, char** argv) {
     test_safe_json_dump_cpu();
     test_moe_safe_eviction_cpu();
     test_weg1_part_a_cpu();
+    test_batch1_correctness_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

@@ -184,11 +184,11 @@ void launch_gdp_mamba2_gate_and_norm(
 
 // STATETIER Value-Axis INT8 GDP state compression/decompression:
 // state_f32 is [num_heads_total, DV, DK]. Each (head_idx, dk) row of DV floats
-// stores an IEEE-754 FP16 scale = max(amax / 127.0f, 1e-8f) and INT8 elements.
+// stores an IEEE-754 FP32 scale = (amax > 0 ? max(amax / 127.0f, 1e-30f) : 0.0f) and INT8 elements.
 void launch_gdp_state_quant_vaxis_i8(
     const float* state_f32,
     int8_t* out_q,
-    uint16_t* out_scale_f16,
+    float* out_scale_f32,
     int num_heads_total,
     int DK,
     int DV,
@@ -196,7 +196,7 @@ void launch_gdp_state_quant_vaxis_i8(
 
 void launch_gdp_state_dequant_vaxis_i8(
     const int8_t* q_in,
-    const uint16_t* scale_f16,
+    const float* scale_f32,
     float* out_state_f32,
     int num_heads_total,
     int DK,
@@ -439,14 +439,14 @@ void gdp_mamba2_gate_and_norm_cpu(
 void gdp_state_quant_vaxis_i8_cpu(
     const float* state_f32,
     int8_t* out_q,
-    uint16_t* out_scale_f16,
+    float* out_scale_f32,
     int num_heads_total,
     int DK,
     int DV);
 
 void gdp_state_dequant_vaxis_i8_cpu(
     const int8_t* q_in,
-    const uint16_t* scale_f16,
+    const float* scale_f32,
     float* out_state_f32,
     int num_heads_total,
     int DK,

@@ -52,6 +52,17 @@ struct MoeCacheStats {
 //   - Tier 2 (NVMe mmap):Direct fallback into mmap'd SafetensorsLoader shards.
 //   - Persistent AVX-512 worker pool (default clamp(hw/2, 4, 16) threads) with async
 //     background dispatch for M=1 Tier-1 RAM misses overlapped with GPU Mixer + SharedExpert + VRAM hits.
+struct Exl3MoeExpertDev {
+    const uint16_t* w1_trellis = nullptr;
+    const half*     w1_suh = nullptr;
+    const half*     w1_svh = nullptr;
+    const uint16_t* w2_trellis = nullptr;
+    const half*     w2_suh = nullptr;
+    const half*     w2_svh = nullptr;
+    int32_t         w1_bits = 4;
+    int32_t         w2_bits = 4;
+};
+
 class NemoChonkMoePool {
 public:
     NemoChonkMoePool() = default;
@@ -151,6 +162,7 @@ public:
     bool belady_evict_enabled() const { return belady_evict_enabled_; }
     bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }
     bool moe_stats_enabled() const { return moe_stats_enabled_; }
+    bool is_exl3_mode() const noexcept { return exl3_mode_; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
     // Device-side Tier-0 VRAM residency table [num_experts] (>= 0 resident, < 0 cold) for PSR reranking.
@@ -208,6 +220,29 @@ public:
     void reset_counters();
 
 private:
+    struct Exl3ExpertDesc {
+        const void* w1_trellis_raw = nullptr;
+        const void* w1_suh_raw = nullptr;
+        const void* w1_svh_raw = nullptr;
+        std::string w1_suh_dtype;
+        std::string w1_svh_dtype;
+        int w1_bits = 4;
+        size_t w1_trellis_bytes = 0;
+
+        const void* w2_trellis_raw = nullptr;
+        const void* w2_suh_raw = nullptr;
+        const void* w2_svh_raw = nullptr;
+        std::string w2_suh_dtype;
+        std::string w2_svh_dtype;
+        int w2_bits = 4;
+        size_t w2_trellis_bytes = 0;
+
+        size_t vram_bytes = 0;
+        bool in_vram = false;
+        hf::Exl3Linear w1_gpu{};
+        hf::Exl3Linear w2_gpu{};
+    };
+
     struct LayerDesc {
         int layer_idx = 0;
         size_t w1_q_bytes = 0;
@@ -244,6 +279,9 @@ private:
         uint64_t evict_count = 0;
         uint32_t super_mask[16] = {};          // 512-bit super-expert protection mask
         nefon::pure_lru::PureLRU* pure_lru = nullptr;
+
+        // EXL3-v5 mixed-BPW per-expert descriptors (used when exl3_mode_ == true)
+        std::vector<Exl3ExpertDesc> exl3_experts; // [E]
     };
 
     struct SlotUpdate {
@@ -289,7 +327,77 @@ private:
     bool is_layer_pinned(int layer_idx) const noexcept;
     void join_async_cpu_dispatch();
 
+    void init_exl3(
+        const SafetensorsLoader& st,
+        const NemoChonkConfig& cfg,
+        void* vram_base,
+        size_t vram_bytes,
+        const std::vector<std::pair<std::string, bool>>& layer_specs);
+    void stage_cold_exl3_expert_async(
+        const Exl3ExpertDesc& ex,
+        hf::Exl3Linear& out_w1,
+        hf::Exl3Linear& out_w2,
+        cudaStream_t compute_stream);
+    void launch_exl3_gpu_routed(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        int M,
+        bool add_to_y,
+        cudaStream_t compute_stream);
+    void finish_exl3_m1(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        bool add_to_y,
+        cudaStream_t compute_stream);
+    void finish_exl3_batch(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        int M,
+        bool add_to_y,
+        cudaStream_t compute_stream);
+
+    static constexpr int EXL3_GPU_BATCH_MAX_M = 8;
+
     NemoChonkConfig cfg_{};
+    bool exl3_mode_ = false;
+    bool full_vram_exl3_ = false;
+    int exl3_max_m_slot_ = 0;
+    size_t exl3_max_expert_bytes_ = 0;
+    size_t exl3_max_pairs_ = 0;
+    size_t exl3_ws_bytes_ = 0;
+
+    Exl3MoeExpertDev* d_exl3_expert_table_ = nullptr; // [num_layers, E]
+    half* d_exl3_x_rot_ = nullptr;                     // [EXL3_GPU_BATCH_MAX_M * K, L]
+    half* d_exl3_a1_rot_ = nullptr;                    // [EXL3_GPU_BATCH_MAX_M * K, FF]
+    half* d_exl3_x_f16_ = nullptr;
+    float* d_exl3_h1_f32_ = nullptr;
+    half* d_exl3_a1_f16_ = nullptr;
+    float* d_exl3_y_f32_ = nullptr;
+    void* d_exl3_ws_ = nullptr;
+    int32_t* d_exl3_tok_idx_ = nullptr;
+    float* d_exl3_tok_w_ = nullptr;
+    uint8_t* d_exl3_stage_ = nullptr;
+
+    uint8_t* h_exl3_stage_ = nullptr;
+    int32_t* h_exl3_tok_idx_ = nullptr;
+    float* h_exl3_tok_w_ = nullptr;
+    cudaEvent_t ev_exl3_stage_ = nullptr;
+    cudaEvent_t ev_exl3_tok_h2d_ = nullptr;
+    bool exl3_stage_busy_ = false;
+    bool exl3_tok_h2d_recorded_ = false;
+    const int32_t* exl3_m1_topk_ids_ptr_ = nullptr;
+    const float* exl3_m1_topk_w_ptr_ = nullptr;
+    const int32_t* exl3_batch_topk_ids_ptr_ = nullptr;
+    const float* exl3_batch_topk_w_ptr_ = nullptr;
+    bool exl3_batch_used_gpu_route_ = false;
+    std::vector<int> exl3_counts_;
+    std::vector<int> exl3_offsets_;
+    std::vector<int> exl3_cursors_;
     std::vector<LayerDesc> layers_;
     std::unique_ptr<std::atomic<uint8_t>[]> layer_pinned_;
     int layer_pinned_count_ = 0;

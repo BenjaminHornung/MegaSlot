@@ -147,6 +147,86 @@ void launch_argmax_batch(const float* logits, int32_t* out_argmax, int M, int V,
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+__global__ __launch_bounds__(256)
+void pack_qkv_rows_f32_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int M,
+    int q_dim,
+    int k_dim,
+    int v_dim)
+{
+    const int C = q_dim + k_dim + v_dim;
+    const size_t total = size_t(M) * size_t(C);
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int m = static_cast<int>(idx / size_t(C));
+    const int c = static_cast<int>(idx - size_t(m) * size_t(C));
+    float val = 0.0f;
+    if (c < q_dim) {
+        val = q[size_t(m) * size_t(q_dim) + size_t(c)];
+    } else if (c < q_dim + k_dim) {
+        val = k[size_t(m) * size_t(k_dim) + size_t(c - q_dim)];
+    } else {
+        val = v[size_t(m) * size_t(v_dim) + size_t(c - q_dim - k_dim)];
+    }
+    out[idx] = val;
+}
+
+void launch_pack_qkv_rows_f32(
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    int M,
+    int q_dim,
+    int k_dim,
+    int v_dim,
+    cudaStream_t stream)
+{
+    const size_t total = size_t(M) * size_t(q_dim + k_dim + v_dim);
+    if (total == 0) return;
+    pack_qkv_rows_f32_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(
+        q, k, v, out, M, q_dim, k_dim, v_dim);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void concat_pair_rows_f32_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int M,
+    int H)
+{
+    const int two_h = H * 2;
+    const size_t total = size_t(M) * size_t(two_h);
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int m = static_cast<int>(idx / size_t(two_h));
+    const int c = static_cast<int>(idx - size_t(m) * size_t(two_h));
+    out[idx] = (c < H)
+        ? a[size_t(m) * size_t(H) + size_t(c)]
+        : b[size_t(m) * size_t(H) + size_t(c - H)];
+}
+
+void launch_concat_pair_rows_f32(
+    const float* a,
+    const float* b,
+    float* out,
+    int M,
+    int H,
+    cudaStream_t stream)
+{
+    const size_t total = size_t(M) * size_t(H) * 2ULL;
+    if (total == 0) return;
+    concat_pair_rows_f32_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(
+        a, b, out, M, H);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 struct SessionHeader {
     uint64_t magic;
     uint32_t version;
@@ -378,12 +458,14 @@ void NemoChonkEngine::release() {
     h_logits_.clear();
     h_verify_logits_.clear();
     h_kv_pack_stage_.clear();
+    h_mtp_emb_buf_.clear();
 
     tok_emb_ptr_ = nullptr;
     tok_emb_dtype_.clear();
     tok_emb_wide_ = false;
     cur_pos_ = 0;
     mtp_kv_pos_ = 0;
+    mtp_kv_batch_cap_ = 1;
     mtp_draft_k_ = 3;
     psr_cap_ = 0;
     psr_protect_ = 2;
@@ -397,10 +479,12 @@ void NemoChonkEngine::release() {
     gdp_decay_shift_ = 0.0f;
     d_gdp_state_q_ = nullptr;
     d_gdp_state_s_ = nullptr;
+    d_gdp_qkv_tmp_ = nullptr;
     d_q4_argmax_vals_ = nullptr;
     d_q4_argmax_idx_ = nullptr;
     use_q4_trunk_ = false;
     use_q4_lm_head_ = false;
+    has_exl3_backbone_ = false;
     q4_trunk_matrices_ = 0;
     q4_trunk_vram_bytes_ = 0;
     q4_trunk_mxfp8_equiv_bytes_ = 0;
@@ -620,6 +704,84 @@ MatrixWeight NemoChonkEngine::upload_matrix(
     uint16_t* d_bf16 = arena_.alloc_typed<uint16_t>(ne, name.c_str(), 256);
     HF_CUDA_CHECK(cudaMemcpy(d_bf16, w_bf16, ne * sizeof(uint16_t), cudaMemcpyHostToDevice));
     return MatrixWeight{d_bf16, nullptr, rows, cols, false};
+}
+
+MatrixWeight NemoChonkEngine::upload_matrix_auto(
+    const std::string& prefix_no_suffix, int rows, int cols, bool try_fp8)
+{
+    const std::string tkey = prefix_no_suffix + ".trellis";
+    if (st_.has_tensor(tkey)) {
+        const auto& ti = st_.get_info(tkey);
+        if (ti.shape.size() != 3 ||
+            ti.shape[0] != cols / 16 ||
+            ti.shape[1] != rows / 16 ||
+            (ti.shape[2] % 16) != 0) {
+            throw std::runtime_error(
+                "NemoChonkEngine: unexpected EXL3 trellis shape for " + tkey);
+        }
+        const int bits = static_cast<int>(ti.shape[2] / 16);
+        if (bits != 1 && bits != 2 && bits != 3 && bits != 4 &&
+            bits != 5 && bits != 6 && bits != 8) {
+            throw std::runtime_error(
+                "NemoChonkEngine: unsupported EXL3 bit width " + std::to_string(bits) +
+                " for " + tkey);
+        }
+        if ((cols & 127) != 0 || (rows & 127) != 0) {
+            throw std::runtime_error(
+                "NemoChonkEngine: EXL3 matrix dims must be multiples of 128 for " + tkey);
+        }
+        const size_t trellis_elems = size_t(cols / 16) * size_t(rows / 16) * size_t(16 * bits);
+        const size_t trellis_bytes = trellis_elems * sizeof(uint16_t);
+        if (ti.nbytes < trellis_bytes) {
+            throw std::runtime_error("NemoChonkEngine: EXL3 trellis size mismatch for " + tkey);
+        }
+        uint16_t* d_trellis = arena_.alloc_typed<uint16_t>(trellis_elems, tkey.c_str(), 256);
+        HF_CUDA_CHECK(cudaMemcpy(d_trellis, st_.raw_ptr(tkey), trellis_bytes, cudaMemcpyHostToDevice));
+
+        auto upload_f16_vec = [&](const std::string& key, size_t expected_elems) -> const half* {
+            const auto& fi = st_.get_info(key);
+            const void* fraw = st_.raw_ptr(key);
+            size_t ne = 1;
+            for (int64_t d : fi.shape) ne *= size_t(d);
+            if (ne != expected_elems) {
+                throw std::runtime_error("NemoChonkEngine: EXL3 scale size mismatch for " + key);
+            }
+            half* d_h = arena_.alloc_typed<half>(expected_elems, key.c_str(), 256);
+            if (fi.dtype == "F16") {
+                HF_CUDA_CHECK(cudaMemcpy(d_h, fraw, expected_elems * sizeof(half), cudaMemcpyHostToDevice));
+            } else {
+                std::vector<half> tmp(expected_elems);
+                if (fi.dtype == "BF16") {
+                    const auto* s = static_cast<const uint16_t*>(fraw);
+                    for (size_t i = 0; i < expected_elems; ++i) {
+                        tmp[i] = __float2half_rn(nemochonk_bf16_bits_to_f32(s[i]));
+                    }
+                } else if (fi.dtype == "F32") {
+                    const auto* s = static_cast<const float*>(fraw);
+                    for (size_t i = 0; i < expected_elems; ++i) {
+                        tmp[i] = __float2half_rn(s[i]);
+                    }
+                } else {
+                    throw std::runtime_error("NemoChonkEngine: unsupported dtype '" + fi.dtype + "' for " + key);
+                }
+                HF_CUDA_CHECK(cudaMemcpy(d_h, tmp.data(), expected_elems * sizeof(half), cudaMemcpyHostToDevice));
+            }
+            return d_h;
+        };
+
+        const half* d_suh = upload_f16_vec(prefix_no_suffix + ".suh", size_t(cols));
+        const half* d_svh = upload_f16_vec(prefix_no_suffix + ".svh", size_t(rows));
+
+        MatrixWeight mw{};
+        mw.ptr = d_trellis;
+        mw.rows = rows;
+        mw.cols = cols;
+        mw.is_exl3 = true;
+        mw.exl3 = hf::Exl3Linear{d_trellis, d_suh, d_svh, cols, rows, bits};
+        has_exl3_backbone_ = true;
+        return mw;
+    }
+    return upload_matrix(prefix_no_suffix + ".weight", rows, cols, try_fp8);
 }
 
 MatrixWeight NemoChonkEngine::upload_packed_bf16_3(
@@ -1057,7 +1219,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
     d_final_read_logit_ = upload_f32("wide_residual_readout.read_logit", size_t(cfg_.num_residuals));
     d_final_norm_w_     = upload_f32("norm.weight", size_t(cfg_.dim));
-    w_output_           = upload_matrix("output.weight", cfg_.vocab_size, cfg_.dim, q_lm_head);
+    w_output_           = upload_matrix_auto("output", cfg_.vocab_size, cfg_.dim, q_lm_head);
 
     const int H = cfg_.dim;
     const int R_RES = cfg_.num_residuals;
@@ -1118,16 +1280,26 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         const std::string mp = "layers." + std::to_string(spec.mixer_sublayer_idx) + ".";
         load_wide_conn(mp, "attention", bw.attn_conn);
 
+        bool any_sep_gdp_qkv = false;
         if (spec.is_gdp) {
-            bw.gdp_wqkv = upload_packed_bf16_3(
-                mp + "attention.wq.weight", gdp_q_dim,
-                mp + "attention.wk.weight", gdp_k_dim,
-                mp + "attention.wv.weight", gdp_v_dim,
-                H, q_gdp);
-            bw.gdp_wo_gate = upload_matrix(mp + "attention.wo_gate.weight", gdp_vo_dim, H, q_gdp);
-            bw.gdp_w_decay = upload_matrix(mp + "attention.w_decay.weight", V_H, H, false);
-            bw.gdp_w_beta  = upload_matrix(mp + "attention.w_beta.weight", V_H * R_HH, H, false);
-            bw.gdp_wo      = upload_matrix(mp + "attention.wo.weight", H, gdp_vo_dim, q_gdp);
+            if (st_.has_tensor(mp + "attention.wq.trellis") &&
+                st_.has_tensor(mp + "attention.wk.trellis") &&
+                st_.has_tensor(mp + "attention.wv.trellis")) {
+                bw.gdp_wq = upload_matrix_auto(mp + "attention.wq", gdp_q_dim, H, q_gdp);
+                bw.gdp_wk = upload_matrix_auto(mp + "attention.wk", gdp_k_dim, H, q_gdp);
+                bw.gdp_wv = upload_matrix_auto(mp + "attention.wv", gdp_v_dim, H, q_gdp);
+                any_sep_gdp_qkv = true;
+            } else {
+                bw.gdp_wqkv = upload_packed_bf16_3(
+                    mp + "attention.wq.weight", gdp_q_dim,
+                    mp + "attention.wk.weight", gdp_k_dim,
+                    mp + "attention.wv.weight", gdp_v_dim,
+                    H, q_gdp);
+            }
+            bw.gdp_wo_gate = upload_matrix_auto(mp + "attention.wo_gate", gdp_vo_dim, H, q_gdp);
+            bw.gdp_w_decay = upload_matrix_auto(mp + "attention.w_decay", V_H, H, false);
+            bw.gdp_w_beta  = upload_matrix_auto(mp + "attention.w_beta", V_H * R_HH, H, false);
+            bw.gdp_wo      = upload_matrix_auto(mp + "attention.wo", H, gdp_vo_dim, q_gdp);
             bw.gdp_conv_w  = upload_packed_f32_3(
                 mp + "attention.q_conv1d.weight", size_t(gdp_q_dim) * size_t(CK),
                 mp + "attention.k_conv1d.weight", size_t(gdp_k_dim) * size_t(CK),
@@ -1136,38 +1308,40 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             bw.gdp_dt_bias = upload_f32(mp + "attention.decay.dt_bias", size_t(V_H));
             bw.gdp_o_norm  = upload_f32(mp + "attention.o_norm.weight", size_t(gdp_vo_dim));
         } else {
-            bw.dsa_wq = upload_matrix(mp + "attention.wq.weight", dsa_q_dim, H, q_dsa_and_mtp_lin);
-            bw.dsa_wk = upload_matrix(mp + "attention.wk.weight", dsa_kv_dim, H, q_dsa_and_mtp_lin);
-            bw.dsa_wv = upload_matrix(mp + "attention.wv.weight", dsa_kv_dim, H, q_dsa_and_mtp_lin);
-            bw.dsa_wo = upload_matrix(mp + "attention.wo.weight", H, dsa_q_dim, q_dsa_and_mtp_lin);
+            bw.dsa_wq = upload_matrix_auto(mp + "attention.wq", dsa_q_dim, H, q_dsa_and_mtp_lin);
+            bw.dsa_wk = upload_matrix_auto(mp + "attention.wk", dsa_kv_dim, H, q_dsa_and_mtp_lin);
+            bw.dsa_wv = upload_matrix_auto(mp + "attention.wv", dsa_kv_dim, H, q_dsa_and_mtp_lin);
+            bw.dsa_wo = upload_matrix_auto(mp + "attention.wo", H, dsa_q_dim, q_dsa_and_mtp_lin);
             if (spec.has_indexer) {
                 blk_indexer_ordinal_[b] = num_indexer_layers_++;
                 bw.idx_q_in_norm_w  = upload_f32(mp + "attention.indexer.q_input_norm.weight", size_t(H));
                 bw.idx_q_in_norm_b  = upload_f32(mp + "attention.indexer.q_input_norm.bias", size_t(H));
-                bw.idx_wq_b         = upload_matrix(mp + "attention.indexer.wq_b.weight",
-                                                    cfg_.dsa_n_heads * cfg_.dsa_head_dim, H, q_dsa_and_mtp_lin);
-                bw.idx_wk           = upload_matrix(mp + "attention.indexer.wk.weight", cfg_.dsa_head_dim, H, false);
-                bw.idx_weights_proj = upload_matrix(mp + "attention.indexer.weights_proj.weight", cfg_.dsa_n_heads, H, false);
+                bw.idx_wq_b         = upload_matrix_auto(mp + "attention.indexer.wq_b",
+                                                         cfg_.dsa_n_heads * cfg_.dsa_head_dim, H, q_dsa_and_mtp_lin);
+                bw.idx_wk           = upload_matrix_auto(mp + "attention.indexer.wk", cfg_.dsa_head_dim, H, false);
+                bw.idx_weights_proj = upload_matrix_auto(mp + "attention.indexer.weights_proj", cfg_.dsa_n_heads, H, false);
                 bw.idx_k_norm_w     = upload_f32(mp + "attention.indexer.k_norm.weight", size_t(cfg_.dsa_head_dim));
                 bw.idx_k_norm_b     = upload_f32(mp + "attention.indexer.k_norm.bias", size_t(cfg_.dsa_head_dim));
             }
         }
+        (void)any_sep_gdp_qkv;
 
         if (spec.ffn_type == FfnType::Dense) {
             std::string fp = "layers." + std::to_string(spec.ffn_sublayer_idx) + ".";
-            if (!st_.has_tensor(fp + "ffn.ffn.w1.weight")) fp = mp;
+            if (!st_.has_tensor(fp + "ffn.ffn.w1.weight") && !st_.has_tensor(fp + "ffn.ffn.w1.trellis")) fp = mp;
             load_wide_conn(fp, "ffn", bw.ffn_conn);
-            bw.dense_w1 = upload_matrix(fp + "ffn.ffn.w1.weight", cfg_.hidden_dim, H, q_ffn_and_shexp);
-            bw.dense_w2 = upload_matrix(fp + "ffn.ffn.w2.weight", H, cfg_.hidden_dim, q_ffn_and_shexp);
+            bw.dense_w1 = upload_matrix_auto(fp + "ffn.ffn.w1", cfg_.hidden_dim, H, q_ffn_and_shexp);
+            bw.dense_w2 = upload_matrix_auto(fp + "ffn.ffn.w2", H, cfg_.hidden_dim, q_ffn_and_shexp);
         } else if (spec.ffn_type == FfnType::Moe) {
             std::string ep = mp;
-            if (!st_.has_tensor(ep + "gate.weight") && spec.ffn_sublayer_idx >= 0) {
+            if (!st_.has_tensor(ep + "gate.weight") && !st_.has_tensor(ep + "gate.trellis") &&
+                spec.ffn_sublayer_idx >= 0) {
                 ep = "layers." + std::to_string(spec.ffn_sublayer_idx) + ".";
             }
             load_wide_conn(ep, "ffn", bw.ffn_conn);
             bw.shortcut_read_logit = upload_f32(ep + "shortcut_moe_reader.read_logit", size_t(R_RES));
             bw.shortcut_norm_w     = upload_f32(ep + "shortcut_moe_pre_norm.weight", size_t(H));
-            bw.gate                = upload_matrix(ep + "gate.weight", cfg_.moe_num_experts, H, false);
+            bw.gate                = upload_matrix_auto(ep + "gate", cfg_.moe_num_experts, H, false);
             if (st_.has_tensor(ep + "router_biases")) {
                 bw.router_biases   = upload_f32(ep + "router_biases", size_t(cfg_.moe_num_experts));
                 if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
@@ -1175,11 +1349,11 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                         read_f32_host(ep + "router_biases", size_t(cfg_.moe_num_experts));
                 }
             }
-            bw.routed_down         = upload_matrix(ep + "routed_expert_down_proj.weight", cfg_.moe_latent_dim, H, false);
+            bw.routed_down         = upload_matrix_auto(ep + "routed_expert_down_proj", cfg_.moe_latent_dim, H, false);
             bw.routed_norm         = upload_f32(ep + "routed_expert_norm.weight", size_t(cfg_.moe_latent_dim));
-            bw.routed_up           = upload_matrix(ep + "routed_expert_up_proj.weight", H, cfg_.moe_latent_dim, false);
-            bw.shexp_w1            = upload_matrix(ep + "shared_experts.w1.weight", sh_ff, H, q_ffn_and_shexp);
-            bw.shexp_w2            = upload_matrix(ep + "shared_experts.w2.weight", H, sh_ff, q_ffn_and_shexp);
+            bw.routed_up           = upload_matrix_auto(ep + "routed_expert_up_proj", H, cfg_.moe_latent_dim, false);
+            bw.shexp_w1            = upload_matrix_auto(ep + "shared_experts.w1", sh_ff, H, q_ffn_and_shexp);
+            bw.shexp_w2            = upload_matrix_auto(ep + "shared_experts.w2", H, sh_ff, q_ffn_and_shexp);
         }
     }
 
@@ -1215,28 +1389,29 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
     // 3. Load optional MTP-3 weights
     bool mtp_has_moe_experts = false;
-    if (cfg_.has_mtp && eff_enable_mtp && st_.has_tensor("mtp_linear.weight")) {
+    if (cfg_.has_mtp && eff_enable_mtp &&
+        (st_.has_tensor("mtp_linear.weight") || st_.has_tensor("mtp_linear.trellis"))) {
         mtp_.loaded = true;
         mtp_.is_moe = cfg_.mtp_is_moe;
         mtp_.has_shortcut = cfg_.mtp_shortcut_moe && st_.has_tensor("mtp_layers.0.shortcut_moe_pre_norm.weight");
         if (st_.has_tensor("mtp_norm_e.weight")) mtp_.norm_e = upload_f32("mtp_norm_e.weight", size_t(H));
         if (st_.has_tensor("mtp_norm_h.weight")) mtp_.norm_h = upload_f32("mtp_norm_h.weight", size_t(H));
-        mtp_.mtp_linear = upload_matrix("mtp_linear.weight", H, 2 * H, q_dsa_and_mtp_lin);
+        mtp_.mtp_linear = upload_matrix_auto("mtp_linear", H, 2 * H, q_dsa_and_mtp_lin);
         mtp_.norm       = upload_f32("mtp_norm.weight", size_t(H));
 
         const std::string p = "mtp_layers.0.";
         mtp_.attn_norm = upload_f32(p + "attention_norm.weight", size_t(H));
-        mtp_.wq = upload_matrix(p + "attention.wq.weight", dsa_q_dim, H, q_dsa_and_mtp_lin);
-        mtp_.wk = upload_matrix(p + "attention.wk.weight", dsa_kv_dim, H, q_dsa_and_mtp_lin);
-        mtp_.wv = upload_matrix(p + "attention.wv.weight", dsa_kv_dim, H, q_dsa_and_mtp_lin);
-        mtp_.wo = upload_matrix(p + "attention.wo.weight", H, dsa_q_dim, q_dsa_and_mtp_lin);
+        mtp_.wq = upload_matrix_auto(p + "attention.wq", dsa_q_dim, H, q_dsa_and_mtp_lin);
+        mtp_.wk = upload_matrix_auto(p + "attention.wk", dsa_kv_dim, H, q_dsa_and_mtp_lin);
+        mtp_.wv = upload_matrix_auto(p + "attention.wv", dsa_kv_dim, H, q_dsa_and_mtp_lin);
+        mtp_.wo = upload_matrix_auto(p + "attention.wo", H, dsa_q_dim, q_dsa_and_mtp_lin);
 
         mtp_.idx_q_in_norm_w  = upload_f32(p + "attention.indexer.q_input_norm.weight", size_t(H));
         mtp_.idx_q_in_norm_b  = upload_f32(p + "attention.indexer.q_input_norm.bias", size_t(H));
-        mtp_.idx_wq_b         = upload_matrix(p + "attention.indexer.wq_b.weight",
-                                              cfg_.mtp_dsa_n_heads * cfg_.mtp_dsa_head_dim, H, q_dsa_and_mtp_lin);
-        mtp_.idx_wk           = upload_matrix(p + "attention.indexer.wk.weight", cfg_.mtp_dsa_head_dim, H, false);
-        mtp_.idx_weights_proj = upload_matrix(p + "attention.indexer.weights_proj.weight", cfg_.mtp_dsa_n_heads, H, false);
+        mtp_.idx_wq_b         = upload_matrix_auto(p + "attention.indexer.wq_b",
+                                                   cfg_.mtp_dsa_n_heads * cfg_.mtp_dsa_head_dim, H, q_dsa_and_mtp_lin);
+        mtp_.idx_wk           = upload_matrix_auto(p + "attention.indexer.wk", cfg_.mtp_dsa_head_dim, H, false);
+        mtp_.idx_weights_proj = upload_matrix_auto(p + "attention.indexer.weights_proj", cfg_.mtp_dsa_n_heads, H, false);
         mtp_.idx_k_norm_w     = upload_f32(p + "attention.indexer.k_norm.weight", size_t(cfg_.mtp_dsa_head_dim));
         mtp_.idx_k_norm_b     = upload_f32(p + "attention.indexer.k_norm.bias", size_t(cfg_.mtp_dsa_head_dim));
         mtp_.ffn_norm         = upload_f32(p + "ffn_norm.weight", size_t(H));
@@ -1245,23 +1420,30 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             if (mtp_.has_shortcut) {
                 mtp_.shortcut_norm = upload_f32(p + "shortcut_moe_pre_norm.weight", size_t(H));
             }
-            mtp_.gate = upload_matrix(p + "gate.weight", cfg_.moe_num_experts, H, false);
+            mtp_.gate = upload_matrix_auto(p + "gate", cfg_.moe_num_experts, H, false);
             if (st_.has_tensor(p + "router_biases")) {
                 mtp_.router_biases = upload_f32(p + "router_biases", size_t(cfg_.moe_num_experts));
                 moe_router_biases_host[size_t(cfg_.num_moe_layers)] =
                     read_f32_host(p + "router_biases", size_t(cfg_.moe_num_experts));
             }
-            mtp_.routed_down = upload_matrix(p + "routed_expert_down_proj.weight", cfg_.moe_latent_dim, H, false);
+            mtp_.routed_down = upload_matrix_auto(p + "routed_expert_down_proj", cfg_.moe_latent_dim, H, false);
             mtp_.routed_norm = upload_f32(p + "routed_expert_norm.weight", size_t(cfg_.moe_latent_dim));
-            mtp_.routed_up   = upload_matrix(p + "routed_expert_up_proj.weight", H, cfg_.moe_latent_dim, false);
-            mtp_.shexp_w1    = upload_matrix(p + "shared_experts.w1.weight", sh_ff, H, q_ffn_and_shexp);
-            mtp_.shexp_w2    = upload_matrix(p + "shared_experts.w2.weight", H, sh_ff, q_ffn_and_shexp);
-            mtp_has_moe_experts = st_.has_tensor(p + "experts.0.w1.weight");
+            mtp_.routed_up   = upload_matrix_auto(p + "routed_expert_up_proj", H, cfg_.moe_latent_dim, false);
+            mtp_.shexp_w1    = upload_matrix_auto(p + "shared_experts.w1", sh_ff, H, q_ffn_and_shexp);
+            mtp_.shexp_w2    = upload_matrix_auto(p + "shared_experts.w2", H, sh_ff, q_ffn_and_shexp);
+            mtp_has_moe_experts =
+                st_.has_tensor(p + "experts.0.w1.weight") ||
+                st_.has_tensor(p + "experts.0.w1.trellis") ||
+                st_.has_tensor(p + "feed_forward.experts.0.w1.weight") ||
+                st_.has_tensor(p + "feed_forward.experts.0.w1.trellis") ||
+                st_.has_tensor("model.mtp_layers.0.ffn.experts.w1_experts.0.trellis");
         } else {
-            const std::string w1k = st_.has_tensor(p + "ffn.ffn.w1.weight") ? (p + "ffn.ffn.w1.weight") : (p + "feed_forward.w1.weight");
-            const std::string w2k = st_.has_tensor(p + "ffn.ffn.w2.weight") ? (p + "ffn.ffn.w2.weight") : (p + "feed_forward.w2.weight");
-            mtp_.dense_w1 = upload_matrix(w1k, cfg_.hidden_dim, H, q_ffn_and_shexp);
-            mtp_.dense_w2 = upload_matrix(w2k, H, cfg_.hidden_dim, q_ffn_and_shexp);
+            const std::string w1p = (st_.has_tensor(p + "ffn.ffn.w1.weight") || st_.has_tensor(p + "ffn.ffn.w1.trellis"))
+                ? (p + "ffn.ffn.w1") : (p + "feed_forward.w1");
+            const std::string w2p = (st_.has_tensor(p + "ffn.ffn.w2.weight") || st_.has_tensor(p + "ffn.ffn.w2.trellis"))
+                ? (p + "ffn.ffn.w2") : (p + "feed_forward.w2");
+            mtp_.dense_w1 = upload_matrix_auto(w1p, cfg_.hidden_dim, H, q_ffn_and_shexp);
+            mtp_.dense_w2 = upload_matrix_auto(w2p, H, cfg_.hidden_dim, q_ffn_and_shexp);
         }
     }
 
@@ -1281,12 +1463,12 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     gdp_state_elems_ = size_t(gdp_heads_total_) * size_t(DV) * size_t(DK);
     gdp_conv_elems_  = size_t(cfg_.num_gdp_layers) * size_t(gdp_c_dim) * size_t(cfg_.gdp_conv_state_len());
     gdp_state_q_bytes_ = gdp_state_elems_ * sizeof(int8_t);
-    gdp_state_s_bytes_ = size_t(gdp_heads_total_) * size_t(DK) * sizeof(uint16_t);
+    gdp_state_s_bytes_ = size_t(gdp_heads_total_) * size_t(DK) * sizeof(float);
     d_gdp_state_      = arena_.alloc_typed<float>(std::max<size_t>(1, gdp_state_elems_), "gdp_state");
     d_gdp_conv_state_ = arena_.alloc_typed<float>(std::max<size_t>(1, gdp_conv_elems_), "gdp_conv_state");
     if (statetier_int8_ && gdp_state_elems_ > 0) {
         d_gdp_state_q_ = arena_.alloc_typed<int8_t>(gdp_state_elems_, "gdp_state_q");
-        d_gdp_state_s_ = arena_.alloc_typed<uint16_t>(size_t(gdp_heads_total_) * size_t(DK), "gdp_state_s");
+        d_gdp_state_s_ = arena_.alloc_typed<float>(size_t(gdp_heads_total_) * size_t(DK), "gdp_state_s");
     }
     if (opt_.enable_spec_verify) {
         d_gdp_state_hist_ = arena_.alloc_typed<float>(std::max<size_t>(1, size_t(MAX_SPEC_K) * gdp_state_elems_), "gdp_state_hist");
@@ -1307,15 +1489,17 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
     if (mtp_.loaded) {
         const size_t mtp_idx_rb = dsa_idx_k_row_bytes(cfg_.mtp_dsa_head_dim);
+        mtp_kv_batch_cap_ = std::max(1, std::min(max_chunk_, 64));
         d_mtp_kv_cache_    = arena_.alloc_typed<uint8_t>(dsa_kv_layer_bytes_, "mtp_kv_cache");
         d_mtp_idx_k_cache_ = arena_.alloc_typed<uint8_t>(size_t(max_seq_len_) * mtp_idx_rb, "mtp_idx_k_cache");
         d_last_trunk_hidden_ = arena_.alloc_typed<float>(size_t(H), "last_trunk_hidden");
         d_mtp_hidden_        = arena_.alloc_typed<float>(size_t(H), "mtp_hidden");
-        d_mtp_cat_           = arena_.alloc_typed<float>(size_t(2 * H), "mtp_cat");
+        d_mtp_cat_           = arena_.alloc_typed<float>(size_t(mtp_kv_batch_cap_) * size_t(2 * H), "mtp_cat");
         d_mtp_x_             = arena_.alloc_typed<float>(size_t(H), "mtp_x");
         d_mtp_res_           = arena_.alloc_typed<float>(size_t(H), "mtp_res");
         d_mtp_normed_        = arena_.alloc_typed<float>(size_t(H), "mtp_normed");
         d_mtp_sc_in_         = arena_.alloc_typed<float>(size_t(H), "mtp_sc_in");
+        h_mtp_emb_buf_.resize(size_t(mtp_kv_batch_cap_) * size_t(H), 0.0f);
         if (opt_.enable_spec_verify) {
             d_verify_hiddens_ = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1) * size_t(H), "verify_hiddens");
         }
@@ -1339,6 +1523,16 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     d_topk_weights_  = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.moe_top_k), "topk_weights");
 
     d_buf_qkv_       = arena_.alloc_typed<float>(size_t(MS) * size_t(gdp_c_dim), "buf_qkv");
+    bool need_gdp_qkv_tmp = false;
+    for (const auto& bw : blocks_) {
+        if (bw.spec.is_gdp && bw.gdp_wq.is_exl3) {
+            need_gdp_qkv_tmp = true;
+            break;
+        }
+    }
+    if (need_gdp_qkv_tmp && MS > 1) {
+        d_gdp_qkv_tmp_ = arena_.alloc_typed<float>(size_t(MS) * size_t(gdp_c_dim), "gdp_qkv_tmp");
+    }
     d_buf_zgate_     = arena_.alloc_typed<float>(size_t(MS) * size_t(gdp_vo_dim), "buf_zgate");
     d_buf_decay_     = arena_.alloc_typed<float>(size_t(MS) * size_t(V_H), "buf_decay");
     d_buf_beta_      = arena_.alloc_typed<float>(size_t(MS) * size_t(V_H * R_HH), "buf_beta");
@@ -1389,6 +1583,15 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     const size_t moe_scratch  = size_t(cfg_.moe_expert_hidden_dim) * size_t(cfg_.moe_latent_dim) +
                                 size_t(MS) * (size_t(cfg_.moe_expert_hidden_dim) + 2ULL * size_t(cfg_.moe_latent_dim));
     scratch_bf16_elems_ = std::max(gemm_scratch, moe_scratch);
+    if (has_exl3_backbone_ || w_output_.is_exl3) {
+        // launch_exl3_linear_prefill reserves up to 64 MiB via ScratchBumpAllocator, plus x_f16/y_tmp.
+        const size_t exl3_ws_bytes =
+            (64ULL << 20) +
+            size_t(MS) * size_t(max_k_lin) * sizeof(half) +
+            size_t(MS) * size_t(std::min(max_n_lin, 32768)) * sizeof(float) + 4096ULL;
+        const size_t exl3_bf16_elems = (exl3_ws_bytes + sizeof(__nv_bfloat16) - 1) / sizeof(__nv_bfloat16);
+        scratch_bf16_elems_ = std::max(scratch_bf16_elems_, exl3_bf16_elems);
+    }
     d_scratch_bf16_ = arena_.alloc_typed<__nv_bfloat16>(scratch_bf16_elems_, "scratch_bf16");
 
     // 6. Hand ALL remaining Static GPU Arena VRAM to NemoChonkMoePool (Tier-0 MXFP4 LRU+LFU)
@@ -1704,7 +1907,26 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
         float* conv_hist = (save_spec_hist && d_gdp_conv_hist_)  ? (d_gdp_conv_hist_ + conv_off) : nullptr;
         float* ssm_hist  = (save_spec_hist && d_gdp_state_hist_) ? (d_gdp_state_hist_ + ssm_off) : nullptr;
 
-        launch_linear(bw.gdp_wqkv,    d_mixed_, d_buf_qkv_,   M, false, d_scratch_bf16_, cublas_, stream_);
+        const int q_dim = QK_H * DK;
+        const int k_dim = QK_H * R_HH * DK;
+        const int v_dim = V_H * R_HH * DV;
+        if (bw.gdp_wq.is_exl3) {
+            if (M == 1) {
+                launch_linear(bw.gdp_wq, d_mixed_, d_buf_qkv_,                 1, false, d_scratch_bf16_, cublas_, stream_);
+                launch_linear(bw.gdp_wk, d_mixed_, d_buf_qkv_ + q_dim,         1, false, d_scratch_bf16_, cublas_, stream_);
+                launch_linear(bw.gdp_wv, d_mixed_, d_buf_qkv_ + q_dim + k_dim, 1, false, d_scratch_bf16_, cublas_, stream_);
+            } else {
+                float* q_tmp = d_gdp_qkv_tmp_;
+                float* k_tmp = q_tmp + size_t(M) * size_t(q_dim);
+                float* v_tmp = k_tmp + size_t(M) * size_t(k_dim);
+                launch_linear(bw.gdp_wq, d_mixed_, q_tmp, M, false, d_scratch_bf16_, cublas_, stream_);
+                launch_linear(bw.gdp_wk, d_mixed_, k_tmp, M, false, d_scratch_bf16_, cublas_, stream_);
+                launch_linear(bw.gdp_wv, d_mixed_, v_tmp, M, false, d_scratch_bf16_, cublas_, stream_);
+                launch_pack_qkv_rows_f32(q_tmp, k_tmp, v_tmp, d_buf_qkv_, M, q_dim, k_dim, v_dim, stream_);
+            }
+        } else {
+            launch_linear(bw.gdp_wqkv, d_mixed_, d_buf_qkv_, M, false, d_scratch_bf16_, cublas_, stream_);
+        }
         launch_linear(bw.gdp_wo_gate, d_mixed_, d_buf_zgate_, M, false, d_scratch_bf16_, cublas_, stream_);
         launch_linear(bw.gdp_w_decay, d_mixed_, d_buf_decay_, M, false, d_scratch_bf16_, cublas_, stream_);
         launch_linear(bw.gdp_w_beta,  d_mixed_, d_buf_beta_,  M, false, d_scratch_bf16_, cublas_, stream_);
@@ -1901,11 +2123,11 @@ void NemoChonkEngine::forward_chunk(
 
     for (int m = 0; m < M; ++m) history_ids_.push_back(tokens[m]);
     if (has_decensor()) {
-        // Track Tekken v15 [THINK] (34) / [/THINK] (35) boundaries automatically.
+        // Track tokenizer [THINK] / [/THINK] boundaries automatically.
         bool next_think = decensor_in_think_;
         for (int m = 0; m < M; ++m) {
-            if (tokens[m] == 34) next_think = true;
-            else if (tokens[m] == 35) next_think = false;
+            if (think_open_id_ >= 0 && tokens[m] == think_open_id_) next_think = true;
+            else if (think_close_id_ >= 0 && tokens[m] == think_close_id_) next_think = false;
         }
         set_decensor_think_mode(next_think);
     }
@@ -2177,6 +2399,27 @@ void NemoChonkEngine::forward_chunk(
         moe_pool_.record_tokens_processed(static_cast<uint64_t>(M));
     }
 
+    if (n_blocks == 0) {
+        launch_wide_res_read_rmsnorm(
+            d_streams_, d_final_read_logit_, d_final_norm_w_,
+            d_mixed_, M, H, R_RES, cfg_.norm_eps, stream_);
+    }
+
+    // Populate MTP-3 KV & indexer K cache during eval_prefill / eval_step using exact trunk
+    // hidden states BEFORE overwriting d_last_trunk_hidden_.
+    // Note: for save_spec_hist (verify_draft_tokens), verify_draft_tokens commits only the
+    // accepted prefix [0..n_acc] into MTP KV after checking acceptance.
+    if (has_mtp() && !save_spec_hist && d_mtp_kv_cache_ && d_mtp_idx_k_cache_) {
+        if (past_len > 0 && mtp_kv_pos_ == past_len - 1 && d_last_trunk_hidden_) {
+            populate_mtp_kv_batch(&tokens[0], d_last_trunk_hidden_, 1, mtp_kv_pos_);
+            mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
+        }
+        if (M > 1) {
+            populate_mtp_kv_batch(tokens + 1, d_mixed_, M - 1, mtp_kv_pos_);
+            mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + (M - 1));
+        }
+    }
+
     // Save trunk hidden state(s) for MTP-3 before LM head
     if (mtp_.loaded) {
         if (save_spec_hist && d_verify_hiddens_ && M <= MAX_SPEC_K + 1) {
@@ -2190,12 +2433,6 @@ void NemoChonkEngine::forward_chunk(
                 size_t(H) * sizeof(float),
                 cudaMemcpyDeviceToDevice, stream_));
         }
-    }
-
-    if (n_blocks == 0) {
-        launch_wide_res_read_rmsnorm(
-            d_streams_, d_final_read_logit_, d_final_norm_w_,
-            d_mixed_, M, H, R_RES, cfg_.norm_eps, stream_);
     }
 
     if (!compute_logits) {
@@ -2227,6 +2464,9 @@ void NemoChonkEngine::forward_chunk(
                         launch_mxfp8_gemv_argmax_f32(
                             static_cast<const uint8_t*>(w_output_.ptr), w_output_.ue8m0_scales,
                             d_mixed_, d_argmax_scratch_, d_argmax_, cfg_.vocab_size, H, stream_);
+                    } else if (w_output_.is_exl3) {
+                        launch_linear(w_output_, d_mixed_, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                        launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_);
                     } else {
                         launch_bf16_gemv_argmax_f32(
                             static_cast<const uint16_t*>(w_output_.ptr),
@@ -2255,6 +2495,9 @@ void NemoChonkEngine::forward_chunk(
                     launch_mxfp8_gemv_argmax_f32(
                         static_cast<const uint8_t*>(w_output_.ptr), w_output_.ue8m0_scales,
                         x_head, d_argmax_scratch_, d_argmax_, cfg_.vocab_size, H, stream_);
+                } else if (w_output_.is_exl3) {
+                    launch_linear(w_output_, x_head, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                    launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_);
                 } else {
                     launch_bf16_gemv_argmax_f32(
                         static_cast<const uint16_t*>(w_output_.ptr),
@@ -2409,9 +2652,6 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
     int64_t toks[MAX_SPEC_K + 1];
     toks[0] = pending_token;
     for (int i = 0; i < K; ++i) toks[i + 1] = draft_ids[i];
-    if (mtp_nanospec_.valid()) {
-        mtp_nanospec_.ingest_tokens(toks, M, stream_);
-    }
 
     int32_t argmax[MAX_SPEC_K + 1] = {};
     forward_chunk(toks, M, /*compute_logits=*/true, return_logits,
@@ -2423,6 +2663,10 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
     }
     res.accepted = n_acc;
     res.next_token = argmax[n_acc];
+
+    if (mtp_nanospec_.valid()) {
+        mtp_nanospec_.ingest_tokens(toks, n_acc + 1, stream_);
+    }
 
     if (n_acc < K) {
         if (d_gdp_state_ && d_gdp_state_hist_ && gdp_state_elems_ > 0) {
@@ -2436,6 +2680,21 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
                 gdp_conv_elems_ * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
         }
     }
+
+    // Commit exact trunk hidden states for ALL (n_acc + 1) accepted tokens into MTP KV cache
+    // BEFORE updating d_last_trunk_hidden_. This closes the n_acc == K full-acceptance hole
+    // and keeps MTP KV aligned even when drafts came from ngram/GaaD.
+    if (has_mtp() && d_mtp_kv_cache_ && d_mtp_idx_k_cache_) {
+        if (base_pos > 0 && d_last_trunk_hidden_) {
+            populate_mtp_kv_batch(&toks[0], d_last_trunk_hidden_, 1, mtp_kv_pos_);
+            mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
+        }
+        if (n_acc > 0 && d_verify_hiddens_) {
+            populate_mtp_kv_batch(toks + 1, d_verify_hiddens_, n_acc, mtp_kv_pos_);
+            mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + n_acc);
+        }
+    }
+
     if (mtp_.loaded && d_last_trunk_hidden_ && d_verify_hiddens_) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_last_trunk_hidden_, d_verify_hiddens_ + size_t(n_acc) * size_t(cfg_.dim),
@@ -2449,12 +2708,85 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
 
     cur_pos_ = base_pos + n_acc + 1;
     history_ids_.resize(size_t(cur_pos_));
-    if (has_mtp()) {
-        mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + n_acc + 1);
-    }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     save_prefix_boundaries(base_pos, cur_pos_);
     return res;
+}
+
+void NemoChonkEngine::populate_mtp_kv_batch(
+    const int64_t* tokens,
+    const float* d_h_prev,
+    int count,
+    int start_kv_pos)
+{
+    if (!has_mtp() || !tokens || !d_h_prev || count <= 0 ||
+        start_kv_pos < 0 || start_kv_pos >= max_seq_len_ ||
+        !d_mtp_kv_cache_ || !d_mtp_idx_k_cache_) {
+        return;
+    }
+    const int total = std::min(count, max_seq_len_ - start_kv_pos);
+    if (total <= 0) return;
+
+    const int H = cfg_.dim;
+    const int D = cfg_.head_dim;
+    const int idx_d = cfg_.mtp_dsa_head_dim;
+    const int row_elems = tok_emb_wide_ ? cfg_.residual_dim() : H;
+    const int batch_cap = std::max(1, mtp_kv_batch_cap_);
+    if (h_mtp_emb_buf_.size() < size_t(batch_cap) * size_t(H)) {
+        h_mtp_emb_buf_.resize(size_t(batch_cap) * size_t(H), 0.0f);
+    }
+
+    for (int off = 0; off < total; off += batch_cap) {
+        const int B = std::min(batch_cap, total - off);
+        const int kv_pos = start_kv_pos + off;
+
+        for (int m = 0; m < B; ++m) {
+            int64_t tid = tokens[off + m];
+            if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
+            float* dst = h_mtp_emb_buf_.data() + size_t(m) * size_t(H);
+            if (tok_emb_dtype_ == "BF16") {
+                const uint16_t* src = static_cast<const uint16_t*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
+                for (int i = 0; i < H; ++i) dst[i] = nemochonk_bf16_bits_to_f32(src[i]);
+            } else if (tok_emb_dtype_ == "F32") {
+                const float* src = static_cast<const float*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
+                std::memcpy(dst, src, size_t(H) * sizeof(float));
+            } else {
+                const uint16_t* src = static_cast<const uint16_t*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
+                for (int i = 0; i < H; ++i) dst[i] = fp16_bits_to_f32(src[i]);
+            }
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_sc_in_, h_mtp_emb_buf_.data(), size_t(B) * size_t(H) * sizeof(float),
+            cudaMemcpyHostToDevice, stream_));
+
+        const float* h_slice = d_h_prev + size_t(off) * size_t(H);
+        const float* e_normed = d_sc_in_;
+        if (mtp_.norm_e) {
+            launch_rmsnorm_f32(d_sc_in_, mtp_.norm_e, d_ffn_in_, B, H, cfg_.norm_eps, stream_);
+            e_normed = d_ffn_in_;
+        }
+        const float* h_normed = h_slice;
+        if (mtp_.norm_h) {
+            launch_rmsnorm_f32(h_slice, mtp_.norm_h, d_sublayer_y_, B, H, cfg_.norm_eps, stream_);
+            h_normed = d_sublayer_y_;
+        }
+        launch_concat_pair_rows_f32(e_normed, h_normed, d_mtp_cat_, B, H, stream_);
+        launch_linear(mtp_.mtp_linear, d_mtp_cat_, d_ffn_in_, B, false, d_scratch_bf16_, cublas_, stream_);
+        launch_rmsnorm_f32(d_ffn_in_, mtp_.attn_norm, d_sublayer_y_, B, H, cfg_.norm_eps, stream_);
+
+        launch_linear(mtp_.wk, d_sublayer_y_, d_dsa_k_, B, false, d_scratch_bf16_, cublas_, stream_);
+        launch_linear(mtp_.wv, d_sublayer_y_, d_dsa_v_, B, false, d_scratch_bf16_, cublas_, stream_);
+        if (kv_mode_ == NemoChonkKvMode::K4V2) {
+            launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, B, max_seq_len_, D, stream_);
+        } else {
+            launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, B, max_seq_len_, D, stream_);
+        }
+
+        launch_linear(mtp_.idx_wk, d_sublayer_y_, d_idx_k_, B, false, d_scratch_bf16_, cublas_, stream_);
+        launch_dsa_idx_k_quant_store_fp8(
+            d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+            d_mtp_idx_k_cache_, kv_pos, B, max_seq_len_, idx_d, stream_);
+    }
 }
 
 int NemoChonkEngine::draft_mtp(
@@ -2641,6 +2973,9 @@ int NemoChonkEngine::draft_mtp(
             launch_mxfp8_gemv_argmax_f32(
                 static_cast<const uint8_t*>(w_output_.ptr), w_output_.ue8m0_scales,
                 d_mtp_hidden_, d_argmax_scratch_, d_argmax_, cfg_.vocab_size, H, stream_);
+        } else if (w_output_.is_exl3) {
+            launch_linear(w_output_, d_mtp_hidden_, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_);
         } else {
             launch_bf16_gemv_argmax_f32(
                 static_cast<const uint16_t*>(w_output_.ptr),
@@ -3167,7 +3502,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
                 HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
             } else {
                 std::vector<int8_t> hq(gdp_state_elems_);
-                std::vector<uint16_t> hs(gdp_state_s_bytes_ / sizeof(uint16_t));
+                std::vector<float> hs(gdp_state_s_bytes_ / sizeof(float));
                 std::vector<float> hf(gdp_state_elems_);
                 is.read(reinterpret_cast<char*>(hq.data()), std::streamsize(gdp_state_q_bytes_));
                 is.read(reinterpret_cast<char*>(hs.data()), std::streamsize(gdp_state_s_bytes_));

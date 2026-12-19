@@ -113,12 +113,19 @@ public:
     const NemoChonkConfig& config() const;
     int max_seq_len() const;
     int current_seq_len() const;
+    int mtp_kv_pos() const { return mtp_kv_pos_; }
     bool has_mtp() const;
     int mtp_draft_k() const { return mtp_draft_k_; }
     static int resolve_mtp_draft_k(int opt_draft_k, int cfg_mtp_depth, const char* env_val = nullptr) noexcept;
     bool has_lora() const { return has_lora_; }
     bool has_decensor() const { return decensor_cfg_.is_enabled() && decensor_gpu_.is_uploaded(); }
     void set_decensor_think_mode(bool in_think_mode);
+    void set_think_token_ids(int64_t open_id, int64_t close_id) noexcept {
+        think_open_id_ = open_id;
+        think_close_id_ = close_id;
+    }
+    int64_t think_open_id() const noexcept { return think_open_id_; }
+    int64_t think_close_id() const noexcept { return think_close_id_; }
 
     size_t prefix_match_len(const int64_t* tokens, size_t n_tokens) const;
     void reset_sequence();
@@ -152,6 +159,7 @@ public:
     float gdp_decay_shift() const { return gdp_decay_shift_; }
     bool statetier_int8() const { return statetier_int8_; }
     bool q4_trunk() const { return use_q4_trunk_; }
+    bool is_moe_exl3() const { return moe_pool_.is_exl3_mode(); }
     NemoChonkKvMode kv_mode() const { return kv_mode_; }
 
     void save_session(const std::string& path) const;
@@ -174,6 +182,9 @@ private:
 
         // GDP mixer weights
         MatrixWeight gdp_wqkv{};          // [C, dim] MXFP8 or BF16 (packed wq + wk + wv)
+        MatrixWeight gdp_wq{};            // [q_dim, dim] optional separate Q (EXL3 / PyTorch layout)
+        MatrixWeight gdp_wk{};            // [k_dim, dim] optional separate K (EXL3 / PyTorch layout)
+        MatrixWeight gdp_wv{};            // [v_dim, dim] optional separate V (EXL3 / PyTorch layout)
         MatrixWeight gdp_wo_gate{};       // [v_dim, dim] MXFP8 or BF16
         MatrixWeight gdp_w_decay{};       // [v_heads, dim] BF16
         MatrixWeight gdp_w_beta{};        // [v_heads * R, dim] BF16
@@ -262,6 +273,7 @@ private:
     };
 
     MatrixWeight upload_matrix(const std::string& name, int rows, int cols, bool quantize_fp8);
+    MatrixWeight upload_matrix_auto(const std::string& prefix_no_suffix, int rows, int cols, bool try_fp8);
     MatrixWeight upload_packed_bf16_3(
         const std::string& n0, int r0,
         const std::string& n1, int r1,
@@ -275,6 +287,7 @@ private:
         const std::string& n2, size_t e2);
 
     void lookup_embeddings_to_device(const int64_t* tokens, int M, float* d_dst_dim);
+    void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void destroy_m1_graphs();
     void check_cancelled(const std::function<bool()>& cancel_check);
 
@@ -345,7 +358,7 @@ private:
     float* d_gdp_state_hist_ = nullptr;
     float* d_gdp_conv_hist_ = nullptr;
     int8_t* d_gdp_state_q_ = nullptr;
-    uint16_t* d_gdp_state_s_ = nullptr;
+    float* d_gdp_state_s_ = nullptr;
 
     NemoChonkKvMode kv_mode_ = NemoChonkKvMode::FP8;
     size_t dsa_kv_row_bytes_ = 0;
@@ -358,16 +371,18 @@ private:
     uint8_t* d_dsa_idx_k_cache_ = nullptr;
 
     // MTP KV & Indexer K cache + hidden state
+    int mtp_kv_batch_cap_ = 1;
     uint8_t* d_mtp_kv_cache_ = nullptr;
     uint8_t* d_mtp_idx_k_cache_ = nullptr;
     float* d_last_trunk_hidden_ = nullptr; // [dim]
     float* d_mtp_hidden_ = nullptr;        // [dim]
-    float* d_mtp_cat_ = nullptr;           // [2 * dim]
+    float* d_mtp_cat_ = nullptr;           // [mtp_kv_batch_cap_, 2 * dim]
     float* d_mtp_x_ = nullptr;             // [dim]
     float* d_mtp_res_ = nullptr;           // [dim]
     float* d_mtp_normed_ = nullptr;        // [dim]
     float* d_mtp_sc_in_ = nullptr;         // [dim]
     float* d_verify_hiddens_ = nullptr;    // [MAX_SPEC_K + 1, dim]
+    std::vector<float> h_mtp_emb_buf_;     // [mtp_kv_batch_cap_, dim] host staging for MTP KV prefill/update
 
     // Activation & GEMM scratch buffers
     float* d_streams_ = nullptr;           // [max_chunk_, residual_dim]
@@ -386,6 +401,7 @@ private:
     float* d_topk_weights_ = nullptr;      // [max_chunk_, moe_top_k]
 
     float* d_buf_qkv_ = nullptr;           // [max_chunk_, gdp_qkv_dim]
+    float* d_gdp_qkv_tmp_ = nullptr;       // [max_chunk_, gdp_qkv_dim] optional for separate EXL3 Q/K/V packing
     float* d_buf_zgate_ = nullptr;         // [max_chunk_, gdp_v_dim]
     float* d_buf_decay_ = nullptr;         // [max_chunk_, gdp_n_v_heads]
     float* d_buf_beta_ = nullptr;          // [max_chunk_, gdp_n_v_heads * gdp_num_householder]
@@ -417,6 +433,7 @@ private:
     // Optional Q4Sym32 Dense Trunk (NEFON_NEMOCHONK_Q4_TRUNK=1)
     bool use_q4_trunk_ = false;
     bool use_q4_lm_head_ = false;
+    bool has_exl3_backbone_ = false;
     size_t q4_trunk_matrices_ = 0;
     size_t q4_trunk_vram_bytes_ = 0;
     size_t q4_trunk_mxfp8_equiv_bytes_ = 0;
@@ -429,6 +446,8 @@ private:
     DecensorConfig decensor_cfg_;
     DecensorGpuState decensor_gpu_;
     bool decensor_in_think_ = false;
+    int64_t think_open_id_ = 34;
+    int64_t think_close_id_ = 35;
 
     // Host history, logits, and telemetry
     std::vector<int64_t> history_ids_;

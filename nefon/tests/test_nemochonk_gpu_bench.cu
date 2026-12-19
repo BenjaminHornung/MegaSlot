@@ -588,7 +588,7 @@ void bench_gdp_dsa_lru_statetier(BenchSummary& sum) {
         float *d_g = nullptr, *d_beta = nullptr, *d_states = nullptr, *d_out = nullptr;
         float *d_z = nullptr, *d_onw = nullptr;
         int8_t* d_state_q = nullptr;
-        uint16_t* d_state_sc = nullptr;
+        float* d_state_sc = nullptr;
 
         chk(cudaMalloc(&d_qkv, C * sizeof(float)), "malloc gdp qkv");
         chk(cudaMalloc(&d_cw, C * conv_k * sizeof(float)), "malloc gdp cw");
@@ -604,7 +604,7 @@ void bench_gdp_dsa_lru_statetier(BenchSummary& sum) {
         chk(cudaMalloc(&d_z, H_V * DV * sizeof(float)), "malloc gdp z");
         chk(cudaMalloc(&d_onw, H_V * DV * sizeof(float)), "malloc gdp onw");
         chk(cudaMalloc(&d_state_q, kTotalStateElems * sizeof(int8_t)), "malloc statetier q");
-        chk(cudaMalloc(&d_state_sc, kTotalScales * sizeof(uint16_t)), "malloc statetier sc");
+        chk(cudaMalloc(&d_state_sc, kTotalScales * sizeof(float)), "malloc statetier sc");
 
         chk(cudaMemset(d_qkv, 0, C * sizeof(float)), "memset");
         chk(cudaMemset(d_cw, 0, C * conv_k * sizeof(float)), "memset");
@@ -637,7 +637,7 @@ void bench_gdp_dsa_lru_statetier(BenchSummary& sum) {
         });
 
         const double fp32_mib = static_cast<double>(kTotalStateElems * sizeof(float)) / (1024.0 * 1024.0);
-        const double i8_mib = static_cast<double>(kTotalStateElems + kTotalScales * sizeof(uint16_t)) / (1024.0 * 1024.0);
+        const double i8_mib = static_cast<double>(kTotalStateElems + kTotalScales * sizeof(float)) / (1024.0 * 1024.0);
         std::printf("  GDP H3 (32 x 24x128x64, M=1): %7.3f ms total (%6.3f ms/layer)\n",
                     sum.gdp_32_ms, sum.gdp_layer_ms);
         std::printf("  STATETIER Quant   (%.2f->%.2f MiB): %7.3f ms  (%.2fx footprint)\n",

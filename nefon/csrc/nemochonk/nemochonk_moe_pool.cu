@@ -1,5 +1,6 @@
 #include "nemochonk_moe_pool.cuh"
 #include "arena_allocator.cuh"
+#include "exl3_sm86/mcg_codebook.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
 
 #include <algorithm>
@@ -513,6 +514,376 @@ __global__ void nemochonk_moe_update_slot_map_kernel(
     }
 }
 
+__global__ __launch_bounds__(256)
+void clamped_relu2_f32_to_f16_kernel(
+    const float* __restrict__ src,
+    half* __restrict__ dst,
+    size_t n,
+    float clamp_scale)
+{
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __float2half_rn(nemochonk_clamped_relu2(src[i], clamp_scale));
+}
+
+__global__ __launch_bounds__(256)
+void weighted_add_f32_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    float weight,
+    int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = fmaf(weight, src[i], dst[i]);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void gather_f32_to_f16_rows_kernel(
+    const float* __restrict__ x_f32,
+    const int32_t* __restrict__ tok_idx,
+    half* __restrict__ dst_f16,
+    int cnt,
+    int L)
+{
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(cnt) * size_t(L);
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / size_t(L));
+    const int d = static_cast<int>(idx - size_t(r) * size_t(L));
+    const int m = tok_idx[r];
+    dst_f16[idx] = __float2half_rn(x_f32[size_t(m) * size_t(L) + size_t(d)]);
+}
+
+__global__ __launch_bounds__(256)
+void scatter_weighted_add_f32_rows_kernel(
+    const float* __restrict__ y_e_f32,
+    const int32_t* __restrict__ tok_idx,
+    const float* __restrict__ tok_w,
+    float* __restrict__ y_out_f32,
+    int cnt,
+    int L)
+{
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(cnt) * size_t(L);
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / size_t(L));
+    const int d = static_cast<int>(idx - size_t(r) * size_t(L));
+    const int m = tok_idx[r];
+    const float w = tok_w[r];
+    atomicAdd(&y_out_f32[size_t(m) * size_t(L) + size_t(d)], w * y_e_f32[idx]);
+}
+
+// ============================================================================
+// Portable CUDA+HIP GPU-Indexed Mixed-BPW EXL3-v5 MoE Kernels (Zero Host Syncs,
+// Zero Atomics, 100% Graph-Capturable across M=1 decode & M=2..8 MTP verify)
+// ============================================================================
+
+__device__ __forceinline__ float nc_exl3_dot2_f16_acc(uint32_t u, uint32_t v, float acc) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return hf::dot2_f16_acc(u, v, acc);
+#else
+    const float2 fu = __half22float2(*reinterpret_cast<const half2*>(&u));
+    const float2 fv = __half22float2(*reinterpret_cast<const half2*>(&v));
+    return fmaf(fu.x, fv.x, fmaf(fu.y, fv.y, acc));
+#endif
+}
+
+template <int K_BITS>
+__device__ __forceinline__ void nc_exl3_splitk_tile_loop(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ x_u32_base,
+    int n_tiles,
+    int nt,
+    int k_start,
+    int k_end,
+    int lane,
+    float& acc0,
+    float& acc1)
+{
+    constexpr int TILE_U32 = 8 * K_BITS;
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
+    const uint32_t* wp = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
+    const uint32_t* x_u32 = x_u32_base + (k_start << 3) + (lane & 3);
+    const hf::Dq5LaneMeta m5(lane);
+    const hf::Dq6LaneMeta m6(lane);
+
+    for (int kt = k_start; kt < k_end; ++kt) {
+        uint32_t a0, a1, a2, a3;
+        hf::dq8_mul1_bits_mma_a<K_BITS, false>(wp, lane, m5, m6, a0, a1, a2, a3);
+        const uint32_t x0 = __ldg(x_u32);
+        const uint32_t x1 = __ldg(x_u32 + 4);
+        acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+        acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+        wp += kt_stride;
+        x_u32 += 8;
+    }
+}
+
+// Stage 1: Per-pair input scaling by expert w1_suh + WHT-128 -> FP16 [total_pairs, L]
+__global__ __launch_bounds__(128)
+void nemochonk_exl3_moe_prerot_x_kernel(
+    const float* __restrict__ x_f32,                 // [M, L]
+    const int32_t* __restrict__ topk_ids,            // [M * K]
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    half* __restrict__ x_rot,                        // [M * K, L]
+    int L, int K, int E)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kb   = blockIdx.x * 4 + warp;
+    if (kb >= (L >> 7)) return;
+
+    const int pair = blockIdx.y;
+    const int e    = topk_ids[pair];
+    if (e < 0 || e >= E) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w1_trellis || !ex.w1_suh) return;
+
+    const int tok = pair / K;
+    const int col = (kb << 7) + (lane << 2);
+
+    const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
+    const uint2 sv  = *reinterpret_cast<const uint2*>(ex.w1_suh + col);
+    const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
+
+    float v0 = xf.x * __low2float(s0);
+    float v1 = xf.y * __high2float(s0);
+    float v2 = xf.z * __low2float(s1);
+    float v3 = xf.w * __high2float(s1);
+    hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 ov;
+    const half2 o0 = __floats2half2_rn(v0, v1);
+    const half2 o1 = __floats2half2_rn(v2, v3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(x_rot + static_cast<size_t>(pair) * static_cast<size_t>(L) + col) = ov;
+}
+
+// Stage 2 & 4: Uniform-CTA mixed-BPW Split-K EXL3 GEMV for W1 (IS_W2=false) or W2 (IS_W2=true)
+template <bool IS_W2>
+__global__ __launch_bounds__(128)
+void nemochonk_exl3_moe_splitk_kernel(
+    const half* __restrict__ in_rot,                 // [total_pairs, K_DIM]
+    const int32_t* __restrict__ topk_ids,            // [total_pairs]
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    float* __restrict__ partials,                    // [k_grid, total_pairs, N_DIM]
+    int K_DIM, int N_DIM, int total_pairs, int E, int k_grid)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nt   = blockIdx.x * 4 + warp;
+    const int kp   = blockIdx.y;
+    const int pair = blockIdx.z;
+    const int n_tiles = N_DIM >> 4;
+    if (nt >= n_tiles || pair >= total_pairs) return;
+
+    const int e = topk_ids[pair];
+    if (e < 0 || e >= E) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    const uint16_t* trellis = IS_W2 ? ex.w2_trellis : ex.w1_trellis;
+    if (!trellis) return;
+    const int bits = IS_W2 ? ex.w2_bits : ex.w1_bits;
+
+    const int total_kt = K_DIM >> 4;
+    const int kt_per   = (total_kt + k_grid - 1) / k_grid;
+    const int k_start  = kp * kt_per;
+    const int k_end    = min(total_kt, k_start + kt_per);
+
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
+    const uint32_t* x_u32_base = reinterpret_cast<const uint32_t*>(
+        in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (k_start < k_end) {
+        switch (bits) {
+            case 1: nc_exl3_splitk_tile_loop<1>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+            case 2: nc_exl3_splitk_tile_loop<2>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+            case 3: nc_exl3_splitk_tile_loop<3>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+            case 4: nc_exl3_splitk_tile_loop<4>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+            case 5: nc_exl3_splitk_tile_loop<5>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+            case 6: nc_exl3_splitk_tile_loop<6>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+            case 8: nc_exl3_splitk_tile_loop<8>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+            default: break;
+        }
+    }
+
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2);
+    if ((lane & 3) == 0) {
+        const int r = lane >> 2;
+        float* dst = partials + (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pair)) * static_cast<size_t>(N_DIM) + (nt << 4);
+        dst[r]     = acc0;
+        dst[r + 8] = acc1;
+    }
+}
+
+// Stage 3: Fused W1 split-K reduce + WHT-128 + w1_svh + clamped_relu2 + w2_suh + WHT-128 -> FP16 [total_pairs, FF]
+__global__ __launch_bounds__(128)
+void nemochonk_exl3_moe_w1_reduce_relu2_rot_kernel(
+    const float* __restrict__ partials,              // [k_grid, total_pairs, FF]
+    const int32_t* __restrict__ topk_ids,            // [total_pairs]
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    half* __restrict__ a1_rot,                       // [total_pairs, FF]
+    int FF, int total_pairs, int E, int k_grid,
+    float clamp_scale)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb   = blockIdx.x * 4 + warp;
+    if (nb >= (FF >> 7)) return;
+
+    const int pair = blockIdx.y;
+    const int e    = topk_ids[pair];
+    if (e < 0 || e >= E) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w1_trellis || !ex.w1_svh || !ex.w2_suh) return;
+
+    const int col = (nb << 7) + (lane << 2);
+    const size_t stride_kp = static_cast<size_t>(total_pairs) * static_cast<size_t>(FF);
+    const float* pp = partials + static_cast<size_t>(pair) * static_cast<size_t>(FF) + col;
+
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    for (int kp = 0; kp < k_grid; ++kp) {
+        const float4 f = *reinterpret_cast<const float4*>(pp + static_cast<size_t>(kp) * stride_kp);
+        v0 += f.x; v1 += f.y; v2 += f.z; v3 += f.w;
+    }
+    hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    const uint2 sv = *reinterpret_cast<const uint2*>(ex.w1_svh + col);
+    const uint2 du = *reinterpret_cast<const uint2*>(ex.w2_suh + col);
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+    const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
+
+    float d0 = nemochonk_clamped_relu2(v0 * __low2float(s0),  clamp_scale) * __low2float(u0);
+    float d1 = nemochonk_clamped_relu2(v1 * __high2float(s0), clamp_scale) * __high2float(u0);
+    float d2 = nemochonk_clamped_relu2(v2 * __low2float(s1),  clamp_scale) * __low2float(u1);
+    float d3 = nemochonk_clamped_relu2(v3 * __high2float(s1), clamp_scale) * __high2float(u1);
+    hf::wht128_warp_f32(d0, d1, d2, d3, lane);
+
+    uint2 ov;
+    const half2 o0 = __floats2half2_rn(d0, d1);
+    const half2 o1 = __floats2half2_rn(d2, d3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(a1_rot + static_cast<size_t>(pair) * static_cast<size_t>(FF) + col) = ov;
+}
+
+// Stage 5: Deterministic W2 split-K reduce + WHT-128 + w2_svh * weight -> y_out_f32 [M, L] (zero atomics!)
+__global__ __launch_bounds__(256)
+void nemochonk_exl3_moe_w2_reduce_kernel(
+    const float* __restrict__ partials,              // [k_grid, M * K, L]
+    const int32_t* __restrict__ topk_ids,            // [M * K]
+    const float* __restrict__ topk_w,                // [M * K]
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    float* __restrict__ y_out_f32,                   // [M, L]
+    int L, int M, int K, int E, int k_grid,
+    bool add_to_y)
+{
+    __shared__ float s_acc[8][128];
+    const int nb   = blockIdx.x;
+    const int m    = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int loc  = lane << 2;
+    const int col  = (nb << 7) + loc;
+    const int total_pairs = M * K;
+    const size_t stride_kp = static_cast<size_t>(total_pairs) * static_cast<size_t>(L);
+
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (int ks = warp; ks < K; ks += 8) {
+        const int pair = m * K + ks;
+        const int e    = topk_ids[pair];
+        if (e < 0 || e >= E) continue;
+        const Exl3MoeExpertDev& ex = experts[e];
+        if (!ex.w2_trellis || !ex.w2_svh) continue;
+        const float wt = topk_w[pair];
+
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        const float* pp = partials + static_cast<size_t>(pair) * static_cast<size_t>(L) + col;
+        for (int kp = 0; kp < k_grid; ++kp) {
+            const float4 f = *reinterpret_cast<const float4*>(pp + static_cast<size_t>(kp) * stride_kp);
+            v0 += f.x; v1 += f.y; v2 += f.z; v3 += f.w;
+        }
+        hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+        const uint2 sv = *reinterpret_cast<const uint2*>(ex.w2_svh + col);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        sum0 = fmaf(v0 * __low2float(s0),  wt, sum0);
+        sum1 = fmaf(v1 * __high2float(s0), wt, sum1);
+        sum2 = fmaf(v2 * __low2float(s1),  wt, sum2);
+        sum3 = fmaf(v3 * __high2float(s1), wt, sum3);
+    }
+    *reinterpret_cast<float4*>(&s_acc[warp][loc]) = make_float4(sum0, sum1, sum2, sum3);
+    __syncthreads();
+
+    if (warp == 0) {
+        const int active = min(8, K);
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (int w = 0; w < active; ++w) {
+            const float4 f = *reinterpret_cast<const float4*>(&s_acc[w][loc]);
+            t0 += f.x; t1 += f.y; t2 += f.z; t3 += f.w;
+        }
+        float* dst = y_out_f32 + static_cast<size_t>(m) * static_cast<size_t>(L) + col;
+        if (add_to_y) {
+            const float4 prev = *reinterpret_cast<const float4*>(dst);
+            *reinterpret_cast<float4*>(dst) = make_float4(prev.x + t0, prev.y + t1, prev.z + t2, prev.w + t3);
+        } else {
+            *reinterpret_cast<float4*>(dst) = make_float4(t0, t1, t2, t3);
+        }
+    }
+}
+
+inline void copy_scale_to_f16_host(
+    const void* raw, const std::string& dtype, size_t count, half* dst)
+{
+    if (dtype == "F16") {
+        std::memcpy(dst, raw, count * sizeof(half));
+    } else if (dtype == "BF16") {
+        const auto* s = static_cast<const uint16_t*>(raw);
+        for (size_t i = 0; i < count; ++i) {
+            dst[i] = __float2half_rn(nemochonk_bf16_bits_to_f32(s[i]));
+        }
+    } else if (dtype == "F32") {
+        const auto* s = static_cast<const float*>(raw);
+        for (size_t i = 0; i < count; ++i) {
+            dst[i] = __float2half_rn(s[i]);
+        }
+    } else {
+        throw std::runtime_error("NemoChonkMoePool: unsupported EXL3 scale dtype '" + dtype + "'");
+    }
+}
+
+struct Exl3ExpertOffsets {
+    size_t off_w1_t = 0;
+    size_t off_w1_suh = 0;
+    size_t off_w1_svh = 0;
+    size_t off_w2_t = 0;
+    size_t off_w2_suh = 0;
+    size_t off_w2_svh = 0;
+    size_t total = 0;
+};
+
+inline Exl3ExpertOffsets compute_exl3_expert_offsets(
+    size_t w1_trellis_bytes, size_t w2_trellis_bytes, int L, int FF) noexcept
+{
+    Exl3ExpertOffsets o{};
+    o.off_w1_t   = 0;
+    o.off_w1_suh = align256(w1_trellis_bytes);
+    o.off_w1_svh = o.off_w1_suh + align256(size_t(L) * sizeof(half));
+    o.off_w2_t   = o.off_w1_svh + align256(size_t(FF) * sizeof(half));
+    o.off_w2_suh = o.off_w2_t   + align256(w2_trellis_bytes);
+    o.off_w2_svh = o.off_w2_suh + align256(size_t(FF) * sizeof(half));
+    o.total      = o.off_w2_svh + align256(size_t(L) * sizeof(half));
+    return o;
+}
+
 } // namespace
 
 NemoChonkMoePool::~NemoChonkMoePool() {
@@ -726,6 +1097,9 @@ bool NemoChonkMoePool::layer_populated_for_topk(int layer_idx, int top_k) const 
         return false;
     }
     const auto& ld = layers_[size_t(layer_idx)];
+    if (exl3_mode_) {
+        return ld.num_vram_slots >= top_k;
+    }
     if (ld.num_vram_slots < top_k) {
         return false;
     }
@@ -780,11 +1154,16 @@ std::string NemoChonkMoePool::format_stats_summary(const MoeCacheStats& s, const
     const double misses_per_tok = (s.total_tokens > 0)
         ? (double(s.total_ram_misses) / double(s.total_tokens))
         : 0.0;
-    char buf[384];
+    const double dma_mib = double(s.dma_bytes) / (1024.0 * 1024.0);
+    const double dma_mib_per_tok = (s.total_tokens > 0)
+        ? (dma_mib / double(s.total_tokens))
+        : 0.0;
+    char buf[512];
     std::snprintf(
         buf, sizeof(buf),
         "[NemoChonkMoE][stats:%s] tokens=%llu routed=%llu vram_hits=%llu ram_misses=%llu "
-        "slot_hit_rate=%.2f%% misses/layer=%.2f misses/tok=%.2f psr_reranks=%llu",
+        "slot_hit_rate=%.2f%% misses/layer=%.2f misses/tok=%.2f psr_reranks=%llu "
+        "dma_bytes=%llu dma_mib=%.2f dma_mib/tok=%.2f",
         (tag && tag[0]) ? tag : "periodic",
         static_cast<unsigned long long>(s.total_tokens),
         static_cast<unsigned long long>(s.total_routed_slots),
@@ -793,7 +1172,10 @@ std::string NemoChonkMoePool::format_stats_summary(const MoeCacheStats& s, const
         slot_hit_pct,
         misses_per_layer,
         misses_per_tok,
-        static_cast<unsigned long long>(s.total_psr_reranks));
+        static_cast<unsigned long long>(s.total_psr_reranks),
+        static_cast<unsigned long long>(s.dma_bytes),
+        dma_mib,
+        dma_mib_per_tok);
     return std::string(buf);
 }
 
@@ -1408,6 +1790,44 @@ void NemoChonkMoePool::release() {
     if (copy_stream_) {
         (void)cudaStreamSynchronize(copy_stream_);
     }
+    if (exl3_stage_busy_ && ev_exl3_stage_) {
+        (void)cudaEventSynchronize(ev_exl3_stage_);
+    }
+    if (exl3_tok_h2d_recorded_ && ev_exl3_tok_h2d_) {
+        (void)cudaEventSynchronize(ev_exl3_tok_h2d_);
+    }
+    if (ev_exl3_stage_)   { (void)cudaEventDestroy(ev_exl3_stage_); ev_exl3_stage_ = nullptr; }
+    if (ev_exl3_tok_h2d_) { (void)cudaEventDestroy(ev_exl3_tok_h2d_); ev_exl3_tok_h2d_ = nullptr; }
+    if (h_exl3_stage_)    { (void)cudaFreeHost(h_exl3_stage_); h_exl3_stage_ = nullptr; }
+    if (h_exl3_tok_idx_)  { (void)cudaFreeHost(h_exl3_tok_idx_); h_exl3_tok_idx_ = nullptr; }
+    if (h_exl3_tok_w_)    { (void)cudaFreeHost(h_exl3_tok_w_); h_exl3_tok_w_ = nullptr; }
+    exl3_mode_ = false;
+    full_vram_exl3_ = false;
+    exl3_max_m_slot_ = 0;
+    exl3_max_expert_bytes_ = 0;
+    exl3_max_pairs_ = 0;
+    exl3_ws_bytes_ = 0;
+    d_exl3_expert_table_ = nullptr;
+    d_exl3_x_rot_ = nullptr;
+    d_exl3_a1_rot_ = nullptr;
+    d_exl3_x_f16_ = nullptr;
+    d_exl3_h1_f32_ = nullptr;
+    d_exl3_a1_f16_ = nullptr;
+    d_exl3_y_f32_ = nullptr;
+    d_exl3_ws_ = nullptr;
+    d_exl3_tok_idx_ = nullptr;
+    d_exl3_tok_w_ = nullptr;
+    d_exl3_stage_ = nullptr;
+    exl3_stage_busy_ = false;
+    exl3_tok_h2d_recorded_ = false;
+    exl3_m1_topk_ids_ptr_ = nullptr;
+    exl3_m1_topk_w_ptr_ = nullptr;
+    exl3_batch_topk_ids_ptr_ = nullptr;
+    exl3_batch_topk_w_ptr_ = nullptr;
+    exl3_batch_used_gpu_route_ = false;
+    exl3_counts_.clear();
+    exl3_offsets_.clear();
+    exl3_cursors_.clear();
     for (auto& ld : layers_) {
         if (ld.pure_lru) {
             (void)nefon::pure_lru::destroy_lru(ld.pure_lru);
@@ -1592,6 +2012,62 @@ void NemoChonkMoePool::init(
 
     if (E <= 0 || L <= 0 || FF <= 0 || (L & 31) != 0 || (FF & 31) != 0) {
         throw std::invalid_argument("NemoChonkMoePool: invalid MoE dimensions (L and FF must be multiples of 32)");
+    }
+
+    // Auto-detect EXL3-v5 mixed-BPW routed experts before MXFP4 path:
+    //   1) PyTorch export_exl3_model_safetensors layout:
+    //      "model.layers.<block_idx>.ffn.experts.w1_experts.0.trellis"
+    //   2) Sublayer EXL3 layout:
+    //      "layers.<sub_idx>.feed_forward.experts.0.w1.trellis" (or "layers.<sub_idx>.experts.0.w1.trellis")
+    std::vector<std::pair<std::string, bool>> exl3_layer_specs;
+    exl3_layer_specs.reserve(size_t(cfg.num_moe_layers) + (include_mtp ? 1 : 0));
+    bool detected_exl3 = false;
+    for (const auto& blk : cfg.blocks) {
+        if (blk.ffn_type != FfnType::Moe) continue;
+        const std::string pt_pfx =
+            "model.layers." + std::to_string(blk.block_idx) + ".ffn.experts.";
+        if (st.has_tensor(pt_pfx + "w1_experts.0.trellis")) {
+            detected_exl3 = true;
+            exl3_layer_specs.emplace_back(pt_pfx, true);
+            continue;
+        }
+        bool matched_sub = false;
+        const int cand_subs[2] = {blk.mixer_sublayer_idx, blk.ffn_sublayer_idx};
+        for (int sidx : cand_subs) {
+            if (sidx < 0) continue;
+            const std::string ff_pfx = "layers." + std::to_string(sidx) + ".feed_forward.experts.";
+            if (st.has_tensor(ff_pfx + "0.w1.trellis")) {
+                detected_exl3 = true;
+                exl3_layer_specs.emplace_back(ff_pfx, false);
+                matched_sub = true;
+                break;
+            }
+            const std::string ex_pfx = "layers." + std::to_string(sidx) + ".experts.";
+            if (st.has_tensor(ex_pfx + "0.w1.trellis")) {
+                detected_exl3 = true;
+                exl3_layer_specs.emplace_back(ex_pfx, false);
+                matched_sub = true;
+                break;
+            }
+        }
+        if (detected_exl3 && !matched_sub) {
+            throw std::runtime_error(
+                "NemoChonkMoePool: mixed EXL3/non-EXL3 MoE layers not supported (missing EXL3 at block " +
+                std::to_string(blk.block_idx) + ")");
+        }
+    }
+    if (detected_exl3) {
+        if (include_mtp && cfg.has_mtp && cfg.mtp_is_moe) {
+            if (st.has_tensor("model.mtp_layers.0.ffn.experts.w1_experts.0.trellis")) {
+                exl3_layer_specs.emplace_back("model.mtp_layers.0.ffn.experts.", true);
+            } else if (st.has_tensor("mtp_layers.0.feed_forward.experts.0.w1.trellis")) {
+                exl3_layer_specs.emplace_back("mtp_layers.0.feed_forward.experts.", false);
+            } else if (st.has_tensor("mtp_layers.0.experts.0.w1.trellis")) {
+                exl3_layer_specs.emplace_back("mtp_layers.0.experts.", false);
+            }
+        }
+        init_exl3(st, cfg, vram_base, vram_bytes, exl3_layer_specs);
+        return;
     }
 
     // Collect prefixes for all trunk MoE blocks (and optional MTP layer).
@@ -2667,12 +3143,693 @@ bool NemoChonkMoePool::stage_wave_async(
     return true;
 }
 
+void NemoChonkMoePool::init_exl3(
+    const SafetensorsLoader& st,
+    const NemoChonkConfig& cfg,
+    void* vram_base,
+    size_t vram_bytes,
+    const std::vector<std::pair<std::string, bool>>& layer_specs)
+{
+    const int E = cfg.moe_num_experts;
+    const int L = cfg.moe_latent_dim;
+    const int FF = cfg.moe_expert_hidden_dim;
+    const int K = cfg.moe_top_k;
+    const int num_layers = static_cast<int>(layer_specs.size());
+
+    if (num_layers == 0) {
+        return;
+    }
+    if ((L & 127) != 0 || (FF & 127) != 0) {
+        throw std::invalid_argument(
+            "NemoChonkMoePool(EXL3): L and FF must be multiples of 128 (got L=" +
+            std::to_string(L) + ", FF=" + std::to_string(FF) + ")");
+    }
+    if (vram_base == nullptr || vram_bytes == 0) {
+        throw std::runtime_error("NemoChonkMoePool(EXL3): null or zero vram_base");
+    }
+
+    layers_.resize(size_t(num_layers));
+    size_t total_exl3_bytes = 0;
+    exl3_max_expert_bytes_ = 0;
+    uint64_t total_bits_sum = 0;
+
+    auto validate_bits = [](int b, const std::string& key) {
+        if (b != 1 && b != 2 && b != 3 && b != 4 && b != 5 && b != 6 && b != 8) {
+            throw std::runtime_error(
+                "NemoChonkMoePool(EXL3): unsupported bit width " + std::to_string(b) + " for " + key);
+        }
+    };
+
+    for (int l = 0; l < num_layers; ++l) {
+        auto& ld = layers_[size_t(l)];
+        ld.layer_idx = l;
+        ld.exl3_experts.resize(size_t(E));
+        ld.expert_to_slot.assign(size_t(E), -1);
+        const std::string& pfx = layer_specs[size_t(l)].first;
+        const bool is_pt_split = layer_specs[size_t(l)].second;
+
+        for (int e = 0; e < E; ++e) {
+            auto& ex = ld.exl3_experts[size_t(e)];
+            const std::string w1_pfx = is_pt_split
+                ? (pfx + "w1_experts." + std::to_string(e))
+                : (pfx + std::to_string(e) + ".w1");
+            const std::string w2_pfx = is_pt_split
+                ? (pfx + "w2_experts." + std::to_string(e))
+                : (pfx + std::to_string(e) + ".w2");
+
+            const std::string w1_tk = w1_pfx + ".trellis";
+            const auto& t1 = st.get_info(w1_tk);
+            if (t1.shape.size() != 3 || t1.shape[0] != L / 16 || t1.shape[1] != FF / 16 || (t1.shape[2] % 16) != 0) {
+                throw std::runtime_error("NemoChonkMoePool(EXL3): unexpected trellis shape for " + w1_tk);
+            }
+            ex.w1_bits = static_cast<int>(t1.shape[2] / 16);
+            validate_bits(ex.w1_bits, w1_tk);
+            ex.w1_trellis_bytes = size_t(L / 16) * size_t(FF / 16) * size_t(16 * ex.w1_bits) * sizeof(uint16_t);
+            if (t1.nbytes < ex.w1_trellis_bytes) {
+                throw std::runtime_error("NemoChonkMoePool(EXL3): truncated trellis for " + w1_tk);
+            }
+            ex.w1_trellis_raw = st.raw_ptr(w1_tk);
+            {
+                const auto& si = st.get_info(w1_pfx + ".suh");
+                const auto& vi = st.get_info(w1_pfx + ".svh");
+                ex.w1_suh_raw = st.raw_ptr(w1_pfx + ".suh");
+                ex.w1_svh_raw = st.raw_ptr(w1_pfx + ".svh");
+                ex.w1_suh_dtype = si.dtype;
+                ex.w1_svh_dtype = vi.dtype;
+            }
+
+            const std::string w2_tk = w2_pfx + ".trellis";
+            const auto& t2 = st.get_info(w2_tk);
+            if (t2.shape.size() != 3 || t2.shape[0] != FF / 16 || t2.shape[1] != L / 16 || (t2.shape[2] % 16) != 0) {
+                throw std::runtime_error("NemoChonkMoePool(EXL3): unexpected trellis shape for " + w2_tk);
+            }
+            ex.w2_bits = static_cast<int>(t2.shape[2] / 16);
+            validate_bits(ex.w2_bits, w2_tk);
+            ex.w2_trellis_bytes = size_t(FF / 16) * size_t(L / 16) * size_t(16 * ex.w2_bits) * sizeof(uint16_t);
+            if (t2.nbytes < ex.w2_trellis_bytes) {
+                throw std::runtime_error("NemoChonkMoePool(EXL3): truncated trellis for " + w2_tk);
+            }
+            ex.w2_trellis_raw = st.raw_ptr(w2_tk);
+            {
+                const auto& si = st.get_info(w2_pfx + ".suh");
+                const auto& vi = st.get_info(w2_pfx + ".svh");
+                ex.w2_suh_raw = st.raw_ptr(w2_pfx + ".suh");
+                ex.w2_svh_raw = st.raw_ptr(w2_pfx + ".svh");
+                ex.w2_suh_dtype = si.dtype;
+                ex.w2_svh_dtype = vi.dtype;
+            }
+
+            const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
+                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+            ex.vram_bytes = offs.total;
+            total_exl3_bytes += ex.vram_bytes;
+            exl3_max_expert_bytes_ = std::max(exl3_max_expert_bytes_, ex.vram_bytes);
+            total_bits_sum += uint64_t(ex.w1_bits + ex.w2_bits);
+        }
+    }
+
+    // Carve EXL3 MoE scratch buffers from vram_base (256-byte aligned).
+    exl3_max_pairs_ = size_t(max_m_route_) * size_t(std::max(1, K));
+    exl3_max_m_slot_ = std::min(max_m_route_, 128);
+    const int max_dim = std::max(L, FF);
+    const size_t gpu_route_pairs = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(std::max(1, K));
+    const size_t table_bytes = align256(size_t(num_layers) * size_t(E) * sizeof(Exl3MoeExpertDev));
+    const size_t x_rot_bytes = align256(gpu_route_pairs * size_t(L) * sizeof(half));
+    const size_t a1_rot_bytes = align256(gpu_route_pairs * size_t(FF) * sizeof(half));
+    const size_t gpu_partials_min =
+        align256(std::max(
+            size_t(2) * gpu_route_pairs * size_t(FF),
+            size_t(4) * gpu_route_pairs * size_t(L)) * sizeof(float));
+    const size_t decode_ws =
+        align256(16ULL * size_t(max_dim) * sizeof(half)) +
+        align256(16ULL * 16ULL * size_t(max_dim) * sizeof(float)) + 4096ULL;
+
+    auto compute_scratch_bytes = [&](int m_slot, size_t& ws_out) -> size_t {
+        const size_t prefill_ws = align256(size_t(m_slot) * size_t(max_dim) * sizeof(half)) + 4096ULL;
+        ws_out = align256(std::max({decode_ws, prefill_ws, gpu_partials_min}));
+        // launch_exl3_linear_prefill (M >= 32) requests up to 64 MiB via ScratchBumpAllocator.
+        // Reserve >= 64 MiB on production GPUs so prefill/cuBLAS modes never overrun d_exl3_ws_.
+        if (vram_bytes >= (512ULL << 20)) {
+            ws_out = std::max<size_t>(ws_out, 64ULL << 20);
+        } else if (vram_bytes >= (64ULL << 20)) {
+            ws_out = std::max<size_t>(ws_out, 8ULL << 20);
+        }
+        return table_bytes + x_rot_bytes + a1_rot_bytes
+             + align256(size_t(m_slot) * size_t(L) * sizeof(half))
+             + align256(size_t(m_slot) * size_t(FF) * sizeof(float))
+             + align256(size_t(m_slot) * size_t(FF) * sizeof(half))
+             + align256(size_t(m_slot) * size_t(L) * sizeof(float))
+             + align256(exl3_max_pairs_ * sizeof(int32_t))
+             + align256(exl3_max_pairs_ * sizeof(float))
+             + ws_out;
+    };
+
+    size_t ws_bytes = 0;
+    size_t scratch_bytes = compute_scratch_bytes(exl3_max_m_slot_, ws_bytes);
+    while (exl3_max_m_slot_ > 16 && scratch_bytes + exl3_max_expert_bytes_ > vram_bytes) {
+        exl3_max_m_slot_ /= 2;
+        scratch_bytes = compute_scratch_bytes(exl3_max_m_slot_, ws_bytes);
+    }
+    // Enforce invariant: never invoke launch_exl3_linear_prefill (M >= 32) without >= 64 MiB scratch.
+    if (ws_bytes < (64ULL << 20) && exl3_max_m_slot_ >= 32) {
+        exl3_max_m_slot_ = 16;
+        scratch_bytes = compute_scratch_bytes(exl3_max_m_slot_, ws_bytes);
+    }
+    if (scratch_bytes >= vram_bytes) {
+        throw std::runtime_error(
+            "NemoChonkMoePool(EXL3): insufficient VRAM for EXL3 MoE scratch (" +
+            std::to_string(vram_bytes >> 20) + " MiB < " +
+            std::to_string(scratch_bytes >> 20) + " MiB)");
+    }
+
+    uint8_t* vp = static_cast<uint8_t*>(vram_base);
+    size_t v_off = 0;
+    auto carve = [&](size_t bytes) -> uint8_t* {
+        v_off = align256(v_off);
+        uint8_t* p = vp + v_off;
+        v_off += align256(bytes);
+        return p;
+    };
+
+    d_exl3_expert_table_ = reinterpret_cast<Exl3MoeExpertDev*>(carve(table_bytes));
+    d_exl3_x_rot_        = reinterpret_cast<half*>(carve(x_rot_bytes));
+    d_exl3_a1_rot_       = reinterpret_cast<half*>(carve(a1_rot_bytes));
+    d_exl3_x_f16_   = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(half)));
+    d_exl3_h1_f32_  = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(float)));
+    d_exl3_a1_f16_  = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(half)));
+    d_exl3_y_f32_   = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float)));
+    d_exl3_tok_idx_ = reinterpret_cast<int32_t*>(carve(exl3_max_pairs_ * sizeof(int32_t)));
+    d_exl3_tok_w_   = reinterpret_cast<float*>(carve(exl3_max_pairs_ * sizeof(float)));
+    d_exl3_ws_      = static_cast<void*>(carve(ws_bytes));
+    exl3_ws_bytes_  = ws_bytes;
+
+    const size_t rem_vram = (vram_bytes > v_off) ? (vram_bytes - v_off) : 0;
+    full_vram_exl3_ = (total_exl3_bytes <= rem_vram);
+
+    size_t resident_budget = rem_vram;
+    if (!full_vram_exl3_) {
+        const size_t stage_sz = align256(exl3_max_expert_bytes_);
+        if (rem_vram < stage_sz) {
+            throw std::runtime_error(
+                "NemoChonkMoePool(EXL3): insufficient VRAM even for 1 cold-expert staging slot");
+        }
+        d_exl3_stage_ = carve(stage_sz);
+        resident_budget = (vram_bytes > v_off) ? (vram_bytes - v_off) : 0;
+        HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_stage_, stage_sz, cudaHostAllocDefault));
+        HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_exl3_stage_, cudaEventDisableTiming));
+    }
+
+    // Upload resident experts into vram_base (256-byte aligned).
+    // Round-robin across layers when partial so every layer gets balanced VRAM coverage.
+    std::vector<uint8_t> upload_buf(align256(exl3_max_expert_bytes_));
+    size_t resident_bytes = 0;
+    int resident_experts = 0;
+    size_t cold_bytes = 0;
+
+    auto upload_one_expert = [&](int l, int e) -> bool {
+        auto& ld = layers_[size_t(l)];
+        auto& ex = ld.exl3_experts[size_t(e)];
+        if (resident_bytes + ex.vram_bytes > resident_budget) {
+            return false;
+        }
+        const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
+            ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+        uint8_t* dst_gpu = carve(ex.vram_bytes);
+
+        std::memcpy(upload_buf.data() + offs.off_w1_t, ex.w1_trellis_raw, ex.w1_trellis_bytes);
+        copy_scale_to_f16_host(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L),
+                               reinterpret_cast<half*>(upload_buf.data() + offs.off_w1_suh));
+        copy_scale_to_f16_host(ex.w1_svh_raw, ex.w1_svh_dtype, size_t(FF),
+                               reinterpret_cast<half*>(upload_buf.data() + offs.off_w1_svh));
+        std::memcpy(upload_buf.data() + offs.off_w2_t, ex.w2_trellis_raw, ex.w2_trellis_bytes);
+        copy_scale_to_f16_host(ex.w2_suh_raw, ex.w2_suh_dtype, size_t(FF),
+                               reinterpret_cast<half*>(upload_buf.data() + offs.off_w2_suh));
+        copy_scale_to_f16_host(ex.w2_svh_raw, ex.w2_svh_dtype, size_t(L),
+                               reinterpret_cast<half*>(upload_buf.data() + offs.off_w2_svh));
+
+        HF_CUDA_CHECK(cudaMemcpy(dst_gpu, upload_buf.data(), ex.vram_bytes, cudaMemcpyHostToDevice));
+        ex.in_vram = true;
+        ex.w1_gpu = hf::Exl3Linear{
+            reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w1_t),
+            reinterpret_cast<const half*>(dst_gpu + offs.off_w1_suh),
+            reinterpret_cast<const half*>(dst_gpu + offs.off_w1_svh),
+            L, FF, ex.w1_bits
+        };
+        ex.w2_gpu = hf::Exl3Linear{
+            reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w2_t),
+            reinterpret_cast<const half*>(dst_gpu + offs.off_w2_suh),
+            reinterpret_cast<const half*>(dst_gpu + offs.off_w2_svh),
+            FF, L, ex.w2_bits
+        };
+        ld.expert_to_slot[size_t(e)] = e;
+        ++ld.num_vram_slots;
+        resident_bytes += ex.vram_bytes;
+        ++resident_experts;
+        return true;
+    };
+
+    if (full_vram_exl3_) {
+        for (int l = 0; l < num_layers; ++l) {
+            for (int e = 0; e < E; ++e) {
+                (void)upload_one_expert(l, e);
+            }
+        }
+    } else {
+        for (int e = 0; e < E; ++e) {
+            for (int l = 0; l < num_layers; ++l) {
+                if (!upload_one_expert(l, e)) {
+                    cold_bytes += layers_[size_t(l)].exl3_experts[size_t(e)].vram_bytes;
+                }
+            }
+        }
+    }
+
+    // Upload GPU-indexed EXL3 expert table [num_layers, E] (nullptr entries denote cold experts)
+    {
+        std::vector<Exl3MoeExpertDev> h_table(size_t(num_layers) * size_t(E));
+        for (int l = 0; l < num_layers; ++l) {
+            for (int e = 0; e < E; ++e) {
+                const auto& ex = layers_[size_t(l)].exl3_experts[size_t(e)];
+                auto& dev = h_table[size_t(l) * size_t(E) + size_t(e)];
+                if (ex.in_vram) {
+                    dev.w1_trellis = ex.w1_gpu.trellis;
+                    dev.w1_suh     = ex.w1_gpu.suh;
+                    dev.w1_svh     = ex.w1_gpu.svh;
+                    dev.w2_trellis = ex.w2_gpu.trellis;
+                    dev.w2_suh     = ex.w2_gpu.suh;
+                    dev.w2_svh     = ex.w2_gpu.svh;
+                    dev.w1_bits    = ex.w1_bits;
+                    dev.w2_bits    = ex.w2_bits;
+                }
+            }
+        }
+        HF_CUDA_CHECK(cudaMemcpy(
+            d_exl3_expert_table_, h_table.data(),
+            h_table.size() * sizeof(Exl3MoeExpertDev), cudaMemcpyHostToDevice));
+    }
+
+    exl3_counts_.assign(size_t(E), 0);
+    exl3_offsets_.assign(size_t(E), 0);
+    exl3_cursors_.assign(size_t(E), 0);
+
+    // Minimal async routing D2H + batched index H2D + device residency table for PSR
+    HF_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_done_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_copy_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_exl3_tok_h2d_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_topk_ids_, exl3_max_pairs_ * sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_topk_w_,   exl3_max_pairs_ * sizeof(float),   cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_idx_, exl3_max_pairs_ * sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_w_,   exl3_max_pairs_ * sizeof(float),   cudaHostAllocDefault));
+
+    HF_CUDA_CHECK(cudaMalloc(&d_expert_to_slot_, size_t(num_layers) * size_t(E) * sizeof(int32_t)));
+    std::vector<int32_t> h_e2s(size_t(num_layers) * size_t(E), -1);
+    for (int l = 0; l < num_layers; ++l) {
+        std::memcpy(h_e2s.data() + size_t(l) * size_t(E),
+                    layers_[size_t(l)].expert_to_slot.data(),
+                    size_t(E) * sizeof(int32_t));
+    }
+    HF_CUDA_CHECK(cudaMemcpy(d_expert_to_slot_, h_e2s.data(),
+                             h_e2s.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMalloc(&d_psr_reranks_, sizeof(uint64_t)));
+    HF_CUDA_CHECK(cudaMemset(d_psr_reranks_, 0, sizeof(uint64_t)));
+
+    exl3_mode_ = true;
+
+    stats_.vram_bytes = v_off;
+    stats_.ram_bytes = cold_bytes;
+    stats_.nvme_bytes = total_exl3_bytes;
+    stats_.total_experts = num_layers * E;
+    stats_.vram_slots = resident_experts;
+    stats_.ram_experts = num_layers * E - resident_experts;
+
+    const double avg_bpw = (num_layers > 0 && E > 0)
+        ? (double(total_bits_sum) / double(2ULL * size_t(num_layers) * size_t(E)))
+        : 0.0;
+    std::printf(
+        "[NemoChonkMoE] Ready (EXL3-v5 mixed-BPW avg=%.2f bpw, %s): total=%.2f GiB | VRAM=%.2f GiB (%d/%d experts, %.1f%%)\n",
+        avg_bpw,
+        full_vram_exl3_ ? "100% VRAM resident" : "VRAM + cold staging",
+        double(total_exl3_bytes) / (1024.0 * 1024.0 * 1024.0),
+        double(v_off) / (1024.0 * 1024.0 * 1024.0),
+        resident_experts, num_layers * E,
+        100.0 * double(resident_experts) / double(std::max(1, num_layers * E)));
+}
+
+void NemoChonkMoePool::stage_cold_exl3_expert_async(
+    const Exl3ExpertDesc& ex,
+    hf::Exl3Linear& out_w1,
+    hf::Exl3Linear& out_w2,
+    cudaStream_t compute_stream)
+{
+    const int L = cfg_.moe_latent_dim;
+    const int FF = cfg_.moe_expert_hidden_dim;
+    if (exl3_stage_busy_ && ev_exl3_stage_) {
+        HF_CUDA_CHECK(cudaEventSynchronize(ev_exl3_stage_));
+        exl3_stage_busy_ = false;
+    }
+
+    const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
+        ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+    std::memcpy(h_exl3_stage_ + offs.off_w1_t, ex.w1_trellis_raw, ex.w1_trellis_bytes);
+    copy_scale_to_f16_host(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L),
+                           reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w1_suh));
+    copy_scale_to_f16_host(ex.w1_svh_raw, ex.w1_svh_dtype, size_t(FF),
+                           reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w1_svh));
+    std::memcpy(h_exl3_stage_ + offs.off_w2_t, ex.w2_trellis_raw, ex.w2_trellis_bytes);
+    copy_scale_to_f16_host(ex.w2_suh_raw, ex.w2_suh_dtype, size_t(FF),
+                           reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w2_suh));
+    copy_scale_to_f16_host(ex.w2_svh_raw, ex.w2_svh_dtype, size_t(L),
+                           reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w2_svh));
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_exl3_stage_, h_exl3_stage_, ex.vram_bytes,
+        cudaMemcpyHostToDevice, compute_stream));
+    stats_.dma_bytes += ex.vram_bytes;
+
+    out_w1 = hf::Exl3Linear{
+        reinterpret_cast<const uint16_t*>(d_exl3_stage_ + offs.off_w1_t),
+        reinterpret_cast<const half*>(d_exl3_stage_ + offs.off_w1_suh),
+        reinterpret_cast<const half*>(d_exl3_stage_ + offs.off_w1_svh),
+        L, FF, ex.w1_bits
+    };
+    out_w2 = hf::Exl3Linear{
+        reinterpret_cast<const uint16_t*>(d_exl3_stage_ + offs.off_w2_t),
+        reinterpret_cast<const half*>(d_exl3_stage_ + offs.off_w2_suh),
+        reinterpret_cast<const half*>(d_exl3_stage_ + offs.off_w2_svh),
+        FF, L, ex.w2_bits
+    };
+}
+
+void NemoChonkMoePool::launch_exl3_gpu_routed(
+    int layer_idx,
+    const float* d_x_f32,
+    float* d_y_out_f32,
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    int M,
+    bool add_to_y,
+    cudaStream_t compute_stream)
+{
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0 || M > EXL3_GPU_BATCH_MAX_M) {
+        return;
+    }
+    const int E = cfg_.moe_num_experts;
+    const int L = cfg_.moe_latent_dim;
+    const int FF = cfg_.moe_expert_hidden_dim;
+    const int K = cfg_.moe_top_k;
+    const int total_pairs = M * K;
+    const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(E);
+    float* d_partials = static_cast<float*>(d_exl3_ws_);
+    const size_t partials_cap_floats = exl3_ws_bytes_ / sizeof(float);
+
+    const int max_kg1 = std::max(1, static_cast<int>(partials_cap_floats / (size_t(total_pairs) * size_t(FF))));
+    const int max_kg2 = std::max(1, static_cast<int>(partials_cap_floats / (size_t(total_pairs) * size_t(L))));
+    const int k_grid1 = std::min({(M == 1) ? 4 : 2, std::max(1, L >> 4), max_kg1});
+    const int k_grid2 = std::min({(M == 1) ? 8 : 4, std::max(1, FF >> 4), max_kg2});
+
+    // 1. Pre-rotate x_f32 with per-expert w1_suh + WHT-128 -> FP16 [M*K, L]
+    nemochonk_exl3_moe_prerot_x_kernel<<<dim3(((L >> 7) + 3) / 4, total_pairs), 128, 0, compute_stream>>>(
+        d_x_f32, d_topk_ids, d_experts, d_exl3_x_rot_, L, K, E);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    // 2. Mixed-BPW Split-K W1 GEMV -> partials [k_grid1, M*K, FF]
+    nemochonk_exl3_moe_splitk_kernel<false><<<dim3(FF >> 6, k_grid1, total_pairs), 128, 0, compute_stream>>>(
+        d_exl3_x_rot_, d_topk_ids, d_experts, d_partials, L, FF, total_pairs, E, k_grid1);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    // 3. Fused W1 reduce + WHT-128 + w1_svh + clamped_relu2 + w2_suh + WHT-128 -> FP16 [M*K, FF]
+    nemochonk_exl3_moe_w1_reduce_relu2_rot_kernel<<<dim3(((FF >> 7) + 3) / 4, total_pairs), 128, 0, compute_stream>>>(
+        d_partials, d_topk_ids, d_experts, d_exl3_a1_rot_, FF, total_pairs, E, k_grid1,
+        cfg_.squared_relu_tanh_clamp_scale);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    // 4. Mixed-BPW Split-K W2 GEMV -> partials [k_grid2, M*K, L]
+    nemochonk_exl3_moe_splitk_kernel<true><<<dim3(L >> 6, k_grid2, total_pairs), 128, 0, compute_stream>>>(
+        d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    // 5. Deterministic W2 reduce + WHT-128 + w2_svh * wt -> y_out_f32 [M, L] (zero atomics)
+    nemochonk_exl3_moe_w2_reduce_kernel<<<dim3(L >> 7, M), 256, 0, compute_stream>>>(
+        d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
+        L, M, K, E, k_grid2, add_to_y);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void NemoChonkMoePool::finish_exl3_m1(
+    int layer_idx,
+    const float* d_x_f32,
+    float* d_y_out_f32,
+    bool add_to_y,
+    cudaStream_t compute_stream)
+{
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return;
+    const auto& ld = layers_[size_t(layer_idx)];
+    const int E = cfg_.moe_num_experts;
+    const int L = cfg_.moe_latent_dim;
+    const int FF = cfg_.moe_expert_hidden_dim;
+    const int K = cfg_.moe_top_k;
+
+    // Fast path: when 100% VRAM resident, launch_m1_hits_gpu already executed ALL K experts
+    // inside the GPU graph with zero host syncs and zero D2H traffic.
+    if (full_vram_exl3_) {
+        if (!add_to_y && exl3_m1_topk_ids_ptr_ == nullptr) {
+            // Standalone finish_layer(M=1) call when resolve_m1_slots_gpu was not used
+            // (e.g. non-graph M=1 path where begin_route_async saved exl3_batch_topk_ids_ptr_).
+            if (exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
+                launch_exl3_gpu_routed(
+                    layer_idx, d_x_f32, d_y_out_f32,
+                    exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
+                    1, add_to_y, compute_stream);
+            }
+        }
+        stats_.total_token_layers += 1ULL;
+        stats_.total_routed_slots += uint64_t(K);
+        stats_.hits_vram += uint64_t(K);
+        stats_.total_vram_hits += uint64_t(K);
+        return;
+    }
+
+    // Partial-VRAM path: launch_m1_hits_gpu already computed all resident VRAM experts into d_y_out_f32.
+    // Only stage and add any cold (non-resident) experts here.
+    if (route_copy_recorded_) {
+        HF_CUDA_CHECK(cudaEventSynchronize(ev_route_copy_));
+        route_copy_recorded_ = false;
+    } else {
+        HF_CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+    }
+
+    stats_.total_token_layers += 1ULL;
+
+    int cold_count = 0;
+    for (int k = 0; k < K; ++k) {
+        const int e = h_topk_ids_[k];
+        if (e < 0 || e >= E) continue;
+        ++stats_.total_routed_slots;
+        if (ld.exl3_experts[size_t(e)].in_vram) {
+            ++stats_.hits_vram;
+            ++stats_.total_vram_hits;
+        } else {
+            ++cold_count;
+            ++stats_.hits_ram;
+            ++stats_.total_ram_misses;
+        }
+    }
+    if (cold_count == 0) {
+        return;
+    }
+
+    launch_f32_to_f16(d_x_f32, d_exl3_x_f16_, size_t(L), compute_stream);
+    for (int k = 0; k < K; ++k) {
+        const int e = h_topk_ids_[k];
+        const float wt = h_topk_w_[k];
+        if (e < 0 || e >= E) continue;
+        const auto& ex = ld.exl3_experts[size_t(e)];
+        if (ex.in_vram) continue;
+
+        hf::Exl3Linear w1{};
+        hf::Exl3Linear w2{};
+        stage_cold_exl3_expert_async(ex, w1, w2, compute_stream);
+
+        hf::launch_exl3_linear(d_exl3_x_f16_, d_exl3_ws_, w1, d_exl3_h1_f32_, nullptr, 1, compute_stream);
+        clamped_relu2_f32_to_f16_kernel<<<(FF + 255) / 256, 256, 0, compute_stream>>>(
+            d_exl3_h1_f32_, d_exl3_a1_f16_, size_t(FF), cfg_.squared_relu_tanh_clamp_scale);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        hf::launch_exl3_linear(d_exl3_a1_f16_, d_exl3_ws_, w2, d_exl3_y_f32_, nullptr, 1, compute_stream);
+        weighted_add_f32_kernel<<<(L + 255) / 256, 256, 0, compute_stream>>>(
+            d_y_out_f32, d_exl3_y_f32_, wt, L);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        HF_CUDA_CHECK(cudaEventRecord(ev_exl3_stage_, compute_stream));
+        exl3_stage_busy_ = true;
+    }
+}
+
+void NemoChonkMoePool::finish_exl3_batch(
+    int layer_idx,
+    const float* d_x_f32,
+    float* d_y_out_f32,
+    int M,
+    bool add_to_y,
+    cudaStream_t compute_stream)
+{
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0) return;
+
+    const int E = cfg_.moe_num_experts;
+    const int L = cfg_.moe_latent_dim;
+    const int FF = cfg_.moe_expert_hidden_dim;
+    const int K = cfg_.moe_top_k;
+
+    // Zero-sync GPU-indexed path for full-VRAM MTP-3 / spec-verify (M = 2..8):
+    // 5 launches per layer, zero host syncs, zero D2H, zero atomics!
+    if (exl3_batch_used_gpu_route_ && full_vram_exl3_ && M <= EXL3_GPU_BATCH_MAX_M &&
+        exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
+        launch_exl3_gpu_routed(
+            layer_idx, d_x_f32, d_y_out_f32,
+            exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
+            M, add_to_y, compute_stream);
+        stats_.total_token_layers += uint64_t(M);
+        stats_.total_routed_slots += uint64_t(M) * uint64_t(K);
+        stats_.hits_vram += uint64_t(M) * uint64_t(K);
+        stats_.total_vram_hits += uint64_t(M) * uint64_t(K);
+        exl3_batch_used_gpu_route_ = false;
+        return;
+    }
+
+    if (route_copy_recorded_) {
+        HF_CUDA_CHECK(cudaEventSynchronize(ev_route_copy_));
+        route_copy_recorded_ = false;
+    } else {
+        HF_CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+    }
+
+    const auto& ld = layers_[size_t(layer_idx)];
+    if (!add_to_y) {
+        HF_CUDA_CHECK(cudaMemsetAsync(
+            d_y_out_f32, 0, size_t(M) * size_t(L) * sizeof(float), compute_stream));
+    }
+    stats_.total_token_layers += uint64_t(M);
+
+    const int max_m_chunk = std::max(1, static_cast<int>(exl3_max_pairs_ / size_t(std::max(1, K))));
+    for (int m0 = 0; m0 < M; m0 += max_m_chunk) {
+        const int mc = std::min(max_m_chunk, M - m0);
+        if (m0 > 0) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                h_topk_ids_, exl3_batch_topk_ids_ptr_ + size_t(m0) * size_t(K),
+                size_t(mc) * size_t(K) * sizeof(int32_t), cudaMemcpyDeviceToHost, copy_stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                h_topk_w_, exl3_batch_topk_w_ptr_ + size_t(m0) * size_t(K),
+                size_t(mc) * size_t(K) * sizeof(float), cudaMemcpyDeviceToHost, copy_stream_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+        }
+
+        std::fill(exl3_counts_.begin(), exl3_counts_.end(), 0);
+        for (int m = 0; m < mc; ++m) {
+            for (int k = 0; k < K; ++k) {
+                const int e = h_topk_ids_[m * K + k];
+                if (e >= 0 && e < E) ++exl3_counts_[size_t(e)];
+            }
+        }
+        int total_pairs = 0;
+        for (int e = 0; e < E; ++e) {
+            exl3_offsets_[size_t(e)] = total_pairs;
+            exl3_cursors_[size_t(e)] = total_pairs;
+            total_pairs += exl3_counts_[size_t(e)];
+        }
+        if (total_pairs == 0) continue;
+
+        if (exl3_tok_h2d_recorded_ && ev_exl3_tok_h2d_) {
+            HF_CUDA_CHECK(cudaEventSynchronize(ev_exl3_tok_h2d_));
+            exl3_tok_h2d_recorded_ = false;
+        }
+
+        for (int m = 0; m < mc; ++m) {
+            for (int k = 0; k < K; ++k) {
+                const int e = h_topk_ids_[m * K + k];
+                if (e >= 0 && e < E) {
+                    const int pos = exl3_cursors_[size_t(e)]++;
+                    h_exl3_tok_idx_[pos] = m0 + m;
+                    h_exl3_tok_w_[pos] = h_topk_w_[m * K + k];
+                }
+            }
+        }
+
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_exl3_tok_idx_, h_exl3_tok_idx_, size_t(total_pairs) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, compute_stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_exl3_tok_w_, h_exl3_tok_w_, size_t(total_pairs) * sizeof(float),
+            cudaMemcpyHostToDevice, compute_stream));
+        HF_CUDA_CHECK(cudaEventRecord(ev_exl3_tok_h2d_, compute_stream));
+        exl3_tok_h2d_recorded_ = true;
+
+        for (int e = 0; e < E; ++e) {
+            const int cnt = exl3_counts_[size_t(e)];
+            if (cnt <= 0) continue;
+            const int off = exl3_offsets_[size_t(e)];
+            const auto& ex = ld.exl3_experts[size_t(e)];
+            stats_.total_routed_slots += uint64_t(cnt);
+
+            hf::Exl3Linear w1{};
+            hf::Exl3Linear w2{};
+            if (ex.in_vram) {
+                w1 = ex.w1_gpu;
+                w2 = ex.w2_gpu;
+                stats_.hits_vram += uint64_t(cnt);
+                stats_.total_vram_hits += uint64_t(cnt);
+            } else {
+                stage_cold_exl3_expert_async(ex, w1, w2, compute_stream);
+                stats_.hits_ram += uint64_t(cnt);
+                stats_.total_ram_misses += uint64_t(cnt);
+            }
+
+            for (int p0 = 0; p0 < cnt; p0 += exl3_max_m_slot_) {
+                const int c = std::min(exl3_max_m_slot_, cnt - p0);
+                const int32_t* d_idx_slice = d_exl3_tok_idx_ + off + p0;
+                const float* d_w_slice = d_exl3_tok_w_ + off + p0;
+
+                const size_t x_elems = size_t(c) * size_t(L);
+                gather_f32_to_f16_rows_kernel<<<int((x_elems + 255) / 256), 256, 0, compute_stream>>>(
+                    d_x_f32, d_idx_slice, d_exl3_x_f16_, c, L);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+
+                hf::launch_exl3_linear(
+                    d_exl3_x_f16_, d_exl3_ws_, w1, d_exl3_h1_f32_, nullptr, c, compute_stream);
+
+                const size_t h_elems = size_t(c) * size_t(FF);
+                clamped_relu2_f32_to_f16_kernel<<<int((h_elems + 255) / 256), 256, 0, compute_stream>>>(
+                    d_exl3_h1_f32_, d_exl3_a1_f16_, h_elems, cfg_.squared_relu_tanh_clamp_scale);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+
+                hf::launch_exl3_linear(
+                    d_exl3_a1_f16_, d_exl3_ws_, w2, d_exl3_y_f32_, nullptr, c, compute_stream);
+
+                scatter_weighted_add_f32_rows_kernel<<<int((x_elems + 255) / 256), 256, 0, compute_stream>>>(
+                    d_exl3_y_f32_, d_idx_slice, d_w_slice, d_y_out_f32, c, L);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+            }
+
+            if (!ex.in_vram) {
+                HF_CUDA_CHECK(cudaEventRecord(ev_exl3_stage_, compute_stream));
+                exl3_stage_busy_ = true;
+            }
+        }
+    }
+}
+
 void NemoChonkMoePool::resolve_m1_slots_gpu(
     int layer_idx,
     const int32_t* d_topk_ids,
     const float* d_topk_weights,
     cudaStream_t compute_stream)
 {
+    if (exl3_mode_) {
+        (void)layer_idx;
+        (void)compute_stream;
+        exl3_m1_topk_ids_ptr_ = d_topk_ids;
+        exl3_m1_topk_w_ptr_ = d_topk_weights;
+        return;
+    }
     const auto& ld = layers_[layer_idx];
     const int E = cfg_.moe_num_experts;
     const int K = cfg_.moe_top_k;
@@ -2695,6 +3852,25 @@ void NemoChonkMoePool::begin_route_m1_async(
     cudaStream_t compute_stream)
 {
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) {
+        return;
+    }
+    if (exl3_mode_) {
+        (void)d_x_f32;
+        if (full_vram_exl3_) {
+            // 100% VRAM resident: zero D2H copy, zero host sync — Graph B executes all K experts on GPU.
+            return;
+        }
+        const int K = cfg_.moe_top_k;
+        HF_CUDA_CHECK(cudaEventRecord(ev_route_done_, compute_stream));
+        HF_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_route_done_, 0));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            h_topk_ids_, exl3_m1_topk_ids_ptr_, size_t(K) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, copy_stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            h_topk_w_, exl3_m1_topk_w_ptr_, size_t(K) * sizeof(float),
+            cudaMemcpyDeviceToHost, copy_stream_));
+        HF_CUDA_CHECK(cudaEventRecord(ev_route_copy_, copy_stream_));
+        route_copy_recorded_ = true;
         return;
     }
     join_async_cpu_dispatch();
@@ -2744,6 +3920,16 @@ void NemoChonkMoePool::launch_m1_hits_gpu(
     float* d_y_out_f32,
     cudaStream_t compute_stream)
 {
+    if (exl3_mode_) {
+        if (exl3_m1_topk_ids_ptr_ && exl3_m1_topk_w_ptr_) {
+            // Capturable inside Graph B: executes all VRAM-resident experts in 5 GPU-indexed launches!
+            launch_exl3_gpu_routed(
+                layer_idx, d_x_f32, d_y_out_f32,
+                exl3_m1_topk_ids_ptr_, exl3_m1_topk_w_ptr_,
+                1, /*add_to_y=*/false, compute_stream);
+        }
+        return;
+    }
     (void)layer_idx;
     const int K = cfg_.moe_top_k;
     const int L = cfg_.moe_latent_dim;
@@ -2767,6 +3953,10 @@ void NemoChonkMoePool::finish_m1_layer(
     float* d_y_out_f32,
     cudaStream_t compute_stream)
 {
+    if (exl3_mode_) {
+        finish_exl3_m1(layer_idx, d_x_f32, d_y_out_f32, /*add_to_y=*/false, compute_stream);
+        return;
+    }
     (void)d_x_f32;
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) {
         return;
@@ -2994,6 +4184,33 @@ void NemoChonkMoePool::begin_route_async(
     const float* d_x_f32,
     bool is_spec_verify)
 {
+    if (exl3_mode_) {
+        (void)layer_idx;
+        (void)d_x_f32;
+        (void)is_spec_verify;
+        exl3_batch_topk_ids_ptr_ = d_topk_ids;
+        exl3_batch_topk_w_ptr_ = d_topk_weights;
+        if (full_vram_exl3_ && M <= EXL3_GPU_BATCH_MAX_M) {
+            // Zero-sync GPU-indexed path for M=1..8 (covers MTP-3 verify & non-graph M=1).
+            exl3_batch_used_gpu_route_ = true;
+            return;
+        }
+        exl3_batch_used_gpu_route_ = false;
+        const int K = cfg_.moe_top_k;
+        const int max_m_chunk = std::max(1, static_cast<int>(exl3_max_pairs_ / size_t(std::max(1, K))));
+        const int copy_m = std::min(M, max_m_chunk);
+        HF_CUDA_CHECK(cudaEventRecord(ev_route_done_, compute_stream));
+        HF_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_route_done_, 0));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            h_topk_ids_, d_topk_ids, size_t(copy_m) * size_t(K) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, copy_stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            h_topk_w_, d_topk_weights, size_t(copy_m) * size_t(K) * sizeof(float),
+            cudaMemcpyDeviceToHost, copy_stream_));
+        HF_CUDA_CHECK(cudaEventRecord(ev_route_copy_, copy_stream_));
+        route_copy_recorded_ = true;
+        return;
+    }
     join_async_cpu_dispatch();
     dispatch_verify_ready_ = false;
     dispatch_dma_promoted_ = false;
@@ -3057,6 +4274,39 @@ void NemoChonkMoePool::finish_layer(
     cudaStream_t compute_stream,
     bool is_spec_verify)
 {
+    if (exl3_mode_) {
+        (void)d_scratch_bf16;
+        (void)d_scratch_f32;
+        (void)cublas;
+        (void)is_spec_verify;
+        if (M == 1 && exl3_batch_used_gpu_route_ && full_vram_exl3_ &&
+            exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
+            launch_exl3_gpu_routed(
+                layer_idx, d_x_f32, d_y_out_f32,
+                exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
+                1, add_to_y, compute_stream);
+            stats_.total_token_layers += 1ULL;
+            stats_.total_routed_slots += uint64_t(cfg_.moe_top_k);
+            stats_.hits_vram += uint64_t(cfg_.moe_top_k);
+            stats_.total_vram_hits += uint64_t(cfg_.moe_top_k);
+            exl3_batch_used_gpu_route_ = false;
+        } else if (M == 1 && !full_vram_exl3_) {
+            // Standalone non-graph M=1 on partial-VRAM EXL3: run VRAM hits via GPU-indexed kernel,
+            // then stage/add cold experts via finish_exl3_m1.
+            if (exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
+                launch_exl3_gpu_routed(
+                    layer_idx, d_x_f32, d_y_out_f32,
+                    exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
+                    1, add_to_y, compute_stream);
+            }
+            finish_exl3_m1(layer_idx, d_x_f32, d_y_out_f32, /*add_to_y=*/true, compute_stream);
+        } else if (M == 1) {
+            finish_exl3_m1(layer_idx, d_x_f32, d_y_out_f32, add_to_y, compute_stream);
+        } else if (M > 1) {
+            finish_exl3_batch(layer_idx, d_x_f32, d_y_out_f32, M, add_to_y, compute_stream);
+        }
+        return;
+    }
     (void)d_scratch_f32;
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return;
     auto& ld = layers_[layer_idx];
@@ -3518,7 +4768,7 @@ void NemoChonkMoePool::finish_layer(
                 wave_cnts[j] = counts[promote_misses[j]];
             }
             std::vector<uint32_t> belady_dist;
-            if (belady_evict_enabled_ && ld.pure_lru == nullptr && ld.num_vram_slots > 0) {
+            if (belady_evict_enabled_ && M > 1 && ld.pure_lru == nullptr && ld.num_vram_slots > 0) {
                 belady_dist.resize(size_t(ld.num_vram_slots));
                 compute_belady_next_use_dist(
                     ld.num_vram_slots,
@@ -3671,7 +4921,7 @@ void NemoChonkMoePool::finish_layer(
             wave_cnts[j] = counts[promote_misses[i + j]];
         }
         std::vector<uint32_t> belady_dist;
-        if (belady_evict_enabled_ && ld.pure_lru == nullptr && ld.num_vram_slots > 0) {
+        if (belady_evict_enabled_ && M > 1 && ld.pure_lru == nullptr && ld.num_vram_slots > 0) {
             belady_dist.resize(size_t(ld.num_vram_slots));
             compute_belady_next_use_dist(
                 ld.num_vram_slots,

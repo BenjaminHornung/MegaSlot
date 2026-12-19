@@ -1344,9 +1344,11 @@ void test_statetier_vaxis_i8_parity() {
             const float amp = (v & 1) ? 4.5f : 0.8f;
             for (int k = 0; k < DK; ++k) {
                 const size_t idx = (size_t(h) * DV + v) * DK + k;
-                // Leave head 0, dk=0 all zeros to exercise zero-scale handling
+                // Leave head 0, dk=0 all zeros; dk=1 small amplitude <= 3.79e-6 (tests FP32 scale non-underflow)
                 if (h == 0 && k == 0) {
                     h_state[idx] = 0.0f;
+                } else if (h == 0 && k == 1) {
+                    h_state[idx] = 1.0e-6f * std::sin(0.29f * v + 0.4f);
                 } else {
                     h_state[idx] = amp * std::sin(0.07f * h + 0.13f * v + 0.19f * k);
                 }
@@ -1355,7 +1357,7 @@ void test_statetier_vaxis_i8_parity() {
     }
 
     std::vector<int8_t> ref_q(n_elems), got_q(n_elems);
-    std::vector<uint16_t> ref_sc(n_scales), got_sc(n_scales);
+    std::vector<float> ref_sc(n_scales), got_sc(n_scales);
     std::vector<float> ref_deq(n_elems), got_deq(n_elems);
 
     cpu_ref::gdp_state_quant_vaxis_i8_cpu(h_state.data(), ref_q.data(), ref_sc.data(), num_heads, DK, DV);
@@ -1363,10 +1365,10 @@ void test_statetier_vaxis_i8_parity() {
 
     float *d_state = nullptr, *d_deq = nullptr;
     int8_t* d_q = nullptr;
-    uint16_t* d_sc = nullptr;
+    float* d_sc = nullptr;
     chk(cudaMalloc(&d_state, n_elems * sizeof(float)), "malloc state");
     chk(cudaMalloc(&d_q, n_elems * sizeof(int8_t)), "malloc q");
-    chk(cudaMalloc(&d_sc, n_scales * sizeof(uint16_t)), "malloc sc");
+    chk(cudaMalloc(&d_sc, n_scales * sizeof(float)), "malloc sc");
     chk(cudaMalloc(&d_deq, n_elems * sizeof(float)), "malloc deq");
     chk(cudaMemcpy(d_state, h_state.data(), n_elems * sizeof(float), cudaMemcpyHostToDevice), "h2d state");
 
@@ -1374,12 +1376,17 @@ void test_statetier_vaxis_i8_parity() {
     launch_gdp_state_dequant_vaxis_i8(d_q, d_sc, d_deq, num_heads, DK, DV, nullptr);
 
     chk(cudaMemcpy(got_q.data(), d_q, n_elems * sizeof(int8_t), cudaMemcpyDeviceToHost), "d2h q");
-    chk(cudaMemcpy(got_sc.data(), d_sc, n_scales * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h sc");
+    chk(cudaMemcpy(got_sc.data(), d_sc, n_scales * sizeof(float), cudaMemcpyDeviceToHost), "d2h sc");
     chk(cudaMemcpy(got_deq.data(), d_deq, n_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h deq");
 
     int max_q_diff = 0;
     for (size_t i = 0; i < n_elems; ++i) {
         max_q_diff = std::max(max_q_diff, std::abs(int(got_q[i]) - int(ref_q[i])));
+    }
+    bool tiny_col_preserved = (got_sc[1] > 0.0f);
+    for (int v = 0; v < DV; ++v) {
+        const size_t tidx = size_t(v) * DK + 1;
+        if (std::fabs(got_deq[tidx] - h_state[tidx]) > 2e-8f) tiny_col_preserved = false;
     }
     double l2_diff = 0.0, l2_norm = 0.0;
     float max_orig = 0.0f;
@@ -1393,8 +1400,8 @@ void test_statetier_vaxis_i8_parity() {
     const float max_rel_vs_peak = max_abs_diff(got_deq, h_state) / std::max(max_orig, 1e-6f);
     const float cpu_gpu_deq_diff = max_abs_diff(got_deq, ref_deq);
 
-    check(max_q_diff <= 1 && cpu_gpu_deq_diff < 2e-2f,
-          "GPU STATETIER gdp_state_quant/dequant_vaxis_i8 matches cpu_ref (32*24 heads, DK=128, DV=64)");
+    check(max_q_diff <= 1 && cpu_gpu_deq_diff < 2e-2f && tiny_col_preserved,
+          "GPU STATETIER gdp_state_quant/dequant_vaxis_i8 (FP32 scale) matches cpu_ref & preserves 1e-6f col");
     check(l2_rel < 2e-2f && max_rel_vs_peak < 2e-2f,
           "GPU STATETIER INT8 value-axis reconstruction error < 2e-2f");
 
@@ -1953,6 +1960,22 @@ struct SyntheticSafetensorsWriter {
 
     void add_u8(const std::string& name, std::vector<int64_t> shape, const std::vector<uint8_t>& vals) {
         Entry e{name, "U8", std::move(shape), payload.size(), vals.size()};
+        const size_t off = payload.size();
+        payload.resize(off + e.nbytes);
+        if (!vals.empty()) std::memcpy(payload.data() + off, vals.data(), e.nbytes);
+        entries.push_back(std::move(e));
+    }
+
+    void add_u16(const std::string& name, std::vector<int64_t> shape, const std::vector<uint16_t>& vals) {
+        Entry e{name, "U16", std::move(shape), payload.size(), vals.size() * sizeof(uint16_t)};
+        const size_t off = payload.size();
+        payload.resize(off + e.nbytes);
+        if (!vals.empty()) std::memcpy(payload.data() + off, vals.data(), e.nbytes);
+        entries.push_back(std::move(e));
+    }
+
+    void add_f16(const std::string& name, std::vector<int64_t> shape, const std::vector<uint16_t>& vals) {
+        Entry e{name, "F16", std::move(shape), payload.size(), vals.size() * sizeof(uint16_t)};
         const size_t off = payload.size();
         payload.resize(off + e.nbytes);
         if (!vals.empty()) std::memcpy(payload.data() + off, vals.data(), e.nbytes);
@@ -2680,6 +2703,442 @@ void test_q4_trunk_gpu_parity() {
         chk(cudaFree(d_sc_vals), "free");
         chk(cudaFree(d_sc_idx), "free");
     }
+
+    // 17b. R=4 Small-M row-tiled GEMM parity (rows=3072 >= 256 hits R=4, rows=128 < 256 hits R=1)
+    //      including non-multiple-of-16 tail (rows=3075) across M=1,2,4,7,8 and add_to_y=false/true
+    {
+        const int row_cases[] = {3072, 3075, 128};
+        const int cols = 512;
+        const int m_cases[] = {1, 2, 4, 7, 8};
+        bool all_r4_ok = true;
+        float worst_diff = 0.0f;
+
+        for (int rows : row_cases) {
+            const size_t q4_bytes = q4_trunk_q4_bytes(rows, cols);
+            const size_t sc_bytes = q4_trunk_scale_bytes(rows, cols);
+            std::vector<float> h_w(size_t(rows) * size_t(cols));
+            for (size_t i = 0; i < h_w.size(); ++i) {
+                h_w[i] = 0.15f * std::sin(0.017f * float(i + 1)) + 0.05f * std::cos(0.031f * float(i));
+            }
+            std::vector<uint8_t> h_q4(q4_bytes);
+            std::vector<uint16_t> h_sc(sc_bytes / sizeof(uint16_t));
+            quantize_f32_to_q4_trunk_cpu(h_w.data(), h_q4.data(), h_sc.data(), rows, cols);
+
+            uint8_t* d_q4 = nullptr;
+            uint16_t* d_sc = nullptr;
+            float *d_x = nullptr, *d_y = nullptr;
+            chk(cudaMalloc(&d_q4, q4_bytes), "q4 r4 malloc q4");
+            chk(cudaMalloc(&d_sc, sc_bytes), "q4 r4 malloc sc");
+            chk(cudaMalloc(&d_x, size_t(8) * size_t(cols) * sizeof(float)), "q4 r4 malloc x");
+            chk(cudaMalloc(&d_y, size_t(8) * size_t(rows) * sizeof(float)), "q4 r4 malloc y");
+            chk(cudaMemcpy(d_q4, h_q4.data(), q4_bytes, cudaMemcpyHostToDevice), "q4 r4 h2d q4");
+            chk(cudaMemcpy(d_sc, h_sc.data(), sc_bytes, cudaMemcpyHostToDevice), "q4 r4 h2d sc");
+            Q4TrunkWeight qw{d_q4, d_sc, rows, cols};
+
+            for (int M : m_cases) {
+                std::vector<float> h_x(size_t(M) * size_t(cols));
+                for (size_t i = 0; i < h_x.size(); ++i) {
+                    h_x[i] = 0.3f * std::cos(0.023f * float(i + 3 * M));
+                }
+                chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "q4 r4 h2d x");
+
+                for (bool add_to_y : {false, true}) {
+                    std::vector<float> ref_y(size_t(M) * size_t(rows), add_to_y ? 0.25f : 0.0f);
+                    std::vector<float> got_y(size_t(M) * size_t(rows), add_to_y ? 0.25f : 0.0f);
+                    chk(cudaMemcpy(d_y, got_y.data(), got_y.size() * sizeof(float), cudaMemcpyHostToDevice), "q4 r4 h2d y");
+
+                    q4_trunk_gemv_cpu_ref(h_q4.data(), h_sc.data(), h_x.data(), ref_y.data(), rows, cols, M, add_to_y);
+                    launch_q4_trunk_linear(qw, d_x, d_y, M, nullptr, add_to_y);
+                    chk(cudaMemcpy(got_y.data(), d_y, got_y.size() * sizeof(float), cudaMemcpyDeviceToHost), "q4 r4 d2h y");
+
+                    const float d = max_abs_diff(got_y, ref_y);
+                    worst_diff = std::max(worst_diff, d);
+                    if (d >= 1e-3f) all_r4_ok = false;
+                }
+            }
+            chk(cudaFree(d_q4), "free");
+            chk(cudaFree(d_sc), "free");
+            chk(cudaFree(d_x), "free");
+            chk(cudaFree(d_y), "free");
+        }
+        check(all_r4_ok,
+              "GPU q4_trunk_gemm_small_m R=4/R=1 (rows=3072,3075,128; M=1,2,4,7,8; add_to_y) matches CPU ref (<1e-3)");
+    }
+}
+
+// 18. End-to-End Weg-2 EXL3-v5 Mixed-BPW MoE (GPU-indexed Graph M=1 & Verify M=4)
+//     + EXL3 LM-Head Greedy Argmax + MTP-3 KV Prefill & Full-Accept Parity
+void test_mtp_kv_prefill_and_exl3_gpu_parity() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "nefon_test_nemochonk_exl3_mtp_kv";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const int dim = 128;
+    const int head_dim = 256;
+    const int hidden_dim = 256;
+    const int n_heads = 2;
+    const int n_kv_heads = 1;
+    const int vocab_size = 256;
+    const int num_res = 3;
+    const int dsa_topk = 4, idx_h = 2, idx_d = 128;
+    const int E = 4, K = 2, L = 128, FF = 256, sh_ff = 256;
+
+    // 1 DSA+MoE trunk block ("*E") + 1 MTP-3 layer with EXL3 routed experts + EXL3 LM head!
+    nlohmann::json params = {
+        {"dim", dim},
+        {"n_layers", 2},
+        {"head_dim", head_dim},
+        {"hidden_dim", hidden_dim},
+        {"n_heads", n_heads},
+        {"n_kv_heads", n_kv_heads},
+        {"vocab_size", vocab_size},
+        {"max_position_embeddings", 256},
+        {"norm_eps", 1e-5},
+        {"squared_relu_tanh_clamp_scale", 16.0},
+        {"hybrid_layer_pattern", "*E"},
+        {"dsa", {
+            {"topk", dsa_topk},
+            {"n_heads", idx_h},
+            {"head_dim", idx_d},
+            {"norm_eps", 1e-6},
+            {"fp8_indexer", true},
+            {"fp8_kv_cache", true}
+        }},
+        {"moe", {
+            {"num_experts", E},
+            {"top_k", K},
+            {"expert_hidden_dim", FF},
+            {"num_shared_experts", 1},
+            {"expert_latent_dim", L}
+        }},
+        {"residual", {
+            {"wide_residual", {
+                {"num_residuals", num_res},
+                {"wide_embedding", false},
+                {"write_init_scale", 0.01},
+                {"retention", {{"init", 0.999}, {"max_forget", 0.1}}}
+            }}
+        }},
+        {"mtp", {
+            {"depth", 3},
+            {"is_moe", true},
+            {"shortcut_moe", true},
+            {"dsa", {
+                {"topk", dsa_topk},
+                {"n_heads", idx_h},
+                {"head_dim", idx_d},
+                {"norm_eps", 1e-6}
+            }}
+        }}
+    };
+    {
+        std::ofstream pf(tmp_dir / "params.json");
+        pf << params.dump(2);
+    }
+
+    auto make_f32 = [](size_t n, float scale, float phase) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = scale * std::sin(0.037f * float(i + 1) + phase);
+        return v;
+    };
+    auto make_bf16 = [&](size_t n, float scale, float phase) {
+        std::vector<uint16_t> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            v[i] = nemochonk_f32_to_bf16_bits(scale * std::sin(0.043f * float(i + 1) + phase));
+        }
+        return v;
+    };
+    auto add_exl3_mat = [&](SyntheticSafetensorsWriter& w, const std::string& pfx,
+                            int in_f, int out_f, int bits, uint32_t seed) {
+        const size_t n_u16 = size_t(in_f / 16) * size_t(out_f / 16) * size_t(16 * bits);
+        std::vector<uint16_t> trellis(n_u16);
+        uint32_t s = seed ^ 0x9e3779b9u;
+        for (size_t i = 0; i < n_u16; ++i) {
+            s = s * 1664525u + 1013904223u;
+            trellis[i] = static_cast<uint16_t>((s >> 16) & 0xFFFFu);
+        }
+        auto f32_to_f16_u16 = [](float x) -> uint16_t {
+            const half h = __float2half_rn(x);
+            uint16_t bits = 0;
+            std::memcpy(&bits, &h, sizeof(bits));
+            return bits;
+        };
+        std::vector<uint16_t> suh(static_cast<size_t>(in_f));
+        std::vector<uint16_t> svh(static_cast<size_t>(out_f));
+        for (int i = 0; i < in_f; ++i) {
+            const float val = ((i & 1) ? 0.12f : -0.12f) * (0.8f + 0.2f * std::sin(0.11f * i + float(seed & 15u)));
+            suh[size_t(i)] = f32_to_f16_u16(val);
+        }
+        for (int i = 0; i < out_f; ++i) {
+            const float val = ((i & 2) ? 0.15f : -0.15f) * (0.8f + 0.2f * std::cos(0.09f * i + float(seed & 31u)));
+            svh[size_t(i)] = f32_to_f16_u16(val);
+        }
+        w.add_u16(pfx + ".trellis", {in_f / 16, out_f / 16, 16 * bits}, trellis);
+        w.add_f16(pfx + ".suh", {in_f}, suh);
+        w.add_f16(pfx + ".svh", {out_f}, svh);
+    };
+
+    SyntheticSafetensorsWriter sw;
+    sw.add_bf16("tok_embeddings.weight", {vocab_size, dim}, make_bf16(size_t(vocab_size) * dim, 0.25f, 0.1f));
+    sw.add_f32("wide_residual_readout.read_logit", {num_res}, std::vector<float>(num_res, 0.0f));
+    sw.add_f32("norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    // EXL3-6b LM head!
+    add_exl3_mat(sw, "output", dim, vocab_size, 6, 777u);
+
+    auto add_wide_conn = [&](const std::string& pfx, const std::string& br) {
+        sw.add_f32(pfx + br + "_connection.reader.read_logit", {num_res}, std::vector<float>(num_res, 0.0f));
+        sw.add_f32(pfx + br + "_connection.writer.write_logit", {num_res}, std::vector<float>(num_res, -2.0f));
+        sw.add_f32(pfx + br + "_connection.writer.discount.retention_logit", {num_res}, std::vector<float>(num_res, 4.0f));
+        sw.add_f32(pfx + br + "_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    };
+
+    // Block 0: DSA (sublayer 0) + MoE (sublayer 1)
+    add_wide_conn("layers.0.", "attention");
+    sw.add_bf16("layers.0.attention.wq.weight", {n_heads * head_dim, dim}, make_bf16(size_t(n_heads * head_dim) * dim, 0.08f, 0.2f));
+    sw.add_bf16("layers.0.attention.wk.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 0.3f));
+    sw.add_bf16("layers.0.attention.wv.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 0.4f));
+    sw.add_bf16("layers.0.attention.wo.weight", {dim, n_heads * head_dim}, make_bf16(size_t(dim) * n_heads * head_dim, 0.08f, 0.5f));
+    sw.add_f32("layers.0.attention.indexer.q_input_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_f32("layers.0.attention.indexer.q_input_norm.bias", {dim}, std::vector<float>(dim, 0.0f));
+    sw.add_bf16("layers.0.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(size_t(idx_h * idx_d) * dim, 0.08f, 0.6f));
+    sw.add_bf16("layers.0.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(size_t(idx_d) * dim, 0.08f, 0.7f));
+    sw.add_bf16("layers.0.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(size_t(idx_h) * dim, 0.08f, 0.8f));
+    sw.add_f32("layers.0.attention.indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+    sw.add_f32("layers.0.attention.indexer.k_norm.bias", {idx_d}, std::vector<float>(idx_d, 0.0f));
+
+    add_wide_conn("layers.1.", "ffn");
+    sw.add_f32("layers.1.shortcut_moe_reader.read_logit", {num_res}, std::vector<float>(num_res, 0.0f));
+    sw.add_f32("layers.1.shortcut_moe_pre_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_bf16("layers.1.gate.weight", {E, dim}, make_bf16(size_t(E) * dim, 0.1f, 1.0f));
+    sw.add_f32("layers.1.router_biases", {E}, make_f32(size_t(E), 0.05f, 1.1f));
+    sw.add_bf16("layers.1.routed_expert_down_proj.weight", {L, dim}, make_bf16(size_t(L) * dim, 0.08f, 1.2f));
+    sw.add_f32("layers.1.routed_expert_norm.weight", {L}, std::vector<float>(L, 1.0f));
+    sw.add_bf16("layers.1.routed_expert_up_proj.weight", {dim, L}, make_bf16(size_t(dim) * L, 0.08f, 1.3f));
+    sw.add_bf16("layers.1.shared_experts.w1.weight", {sh_ff, dim}, make_bf16(size_t(sh_ff) * dim, 0.08f, 1.4f));
+    sw.add_bf16("layers.1.shared_experts.w2.weight", {dim, sh_ff}, make_bf16(size_t(dim) * sh_ff, 0.08f, 1.5f));
+    // Mixed-BPW EXL3 routed experts: bits = {2, 3, 4, 6} in the SAME layer!
+    const int exp_bits[4] = {2, 3, 4, 6};
+    for (int e = 0; e < E; ++e) {
+        add_exl3_mat(sw, "layers.1.experts." + std::to_string(e) + ".w1", L, FF, exp_bits[e], 100u + uint32_t(e) * 7u);
+        add_exl3_mat(sw, "layers.1.experts." + std::to_string(e) + ".w2", FF, L, exp_bits[(e + 1) & 3], 200u + uint32_t(e) * 11u);
+    }
+
+    // MTP-3 layer with EXL3 routed experts!
+    sw.add_f32("mtp_norm_e.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_f32("mtp_norm_h.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_bf16("mtp_linear.weight", {dim, 2 * dim}, make_bf16(size_t(dim) * 2 * dim, 0.08f, 2.0f));
+    sw.add_f32("mtp_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_f32("mtp_layers.0.attention_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_bf16("mtp_layers.0.attention.wq.weight", {n_heads * head_dim, dim}, make_bf16(size_t(n_heads * head_dim) * dim, 0.08f, 2.1f));
+    sw.add_bf16("mtp_layers.0.attention.wk.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 2.2f));
+    sw.add_bf16("mtp_layers.0.attention.wv.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 2.3f));
+    sw.add_bf16("mtp_layers.0.attention.wo.weight", {dim, n_heads * head_dim}, make_bf16(size_t(dim) * n_heads * head_dim, 0.08f, 2.4f));
+    sw.add_f32("mtp_layers.0.attention.indexer.q_input_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_f32("mtp_layers.0.attention.indexer.q_input_norm.bias", {dim}, std::vector<float>(dim, 0.0f));
+    sw.add_bf16("mtp_layers.0.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(size_t(idx_h * idx_d) * dim, 0.08f, 2.5f));
+    sw.add_bf16("mtp_layers.0.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(size_t(idx_d) * dim, 0.08f, 2.6f));
+    sw.add_bf16("mtp_layers.0.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(size_t(idx_h) * dim, 0.08f, 2.7f));
+    sw.add_f32("mtp_layers.0.attention.indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+    sw.add_f32("mtp_layers.0.attention.indexer.k_norm.bias", {idx_d}, std::vector<float>(idx_d, 0.0f));
+    sw.add_f32("mtp_layers.0.ffn_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_f32("mtp_layers.0.shortcut_moe_pre_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+    sw.add_bf16("mtp_layers.0.gate.weight", {E, dim}, make_bf16(size_t(E) * dim, 0.1f, 2.8f));
+    sw.add_f32("mtp_layers.0.router_biases", {E}, make_f32(size_t(E), 0.05f, 2.9f));
+    sw.add_bf16("mtp_layers.0.routed_expert_down_proj.weight", {L, dim}, make_bf16(size_t(L) * dim, 0.08f, 3.0f));
+    sw.add_f32("mtp_layers.0.routed_expert_norm.weight", {L}, std::vector<float>(L, 1.0f));
+    sw.add_bf16("mtp_layers.0.routed_expert_up_proj.weight", {dim, L}, make_bf16(size_t(dim) * L, 0.08f, 3.1f));
+    sw.add_bf16("mtp_layers.0.shared_experts.w1.weight", {sh_ff, dim}, make_bf16(size_t(sh_ff) * dim, 0.08f, 3.2f));
+    sw.add_bf16("mtp_layers.0.shared_experts.w2.weight", {dim, sh_ff}, make_bf16(size_t(dim) * sh_ff, 0.08f, 3.3f));
+    for (int e = 0; e < E; ++e) {
+        add_exl3_mat(sw, "mtp_layers.0.experts." + std::to_string(e) + ".w1", L, FF, exp_bits[e], 300u + uint32_t(e) * 13u);
+        add_exl3_mat(sw, "mtp_layers.0.experts." + std::to_string(e) + ".w2", FF, L, exp_bits[(e + 2) & 3], 400u + uint32_t(e) * 17u);
+    }
+
+    sw.write(tmp_dir / "model.safetensors");
+
+    // 18a. Standalone NemoChonkMoePool EXL3 GPU-indexed M=1 (graph-captured!) & M=4 verify parity
+    //      against reference hf::launch_exl3_linear per expert.
+    {
+        NemoChonkConfig cfg = NemoChonkConfig::parse_params_json(tmp_dir.string());
+        hf::SafetensorsLoader st;
+        st.open_directory(tmp_dir.string());
+
+        void* d_pool_vram = nullptr;
+        const size_t pool_bytes = 32ULL << 20;
+        chk(cudaMalloc(&d_pool_vram, pool_bytes), "exl3 pool malloc");
+        NemoChonkMoePool pool;
+        pool.init(st, cfg, d_pool_vram, pool_bytes, /*ram=*/0, /*threads=*/2, /*include_mtp=*/true, /*max_m=*/32);
+        check(pool.is_exl3_mode() && pool.num_layers() == 2,
+              "NemoChonkMoePool detects EXL3-v5 mixed-BPW trunk + MTP routed experts (2 layers)");
+
+        const int M = 4;
+        std::vector<float> h_x(size_t(M) * L);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.2f * std::sin(0.05f * float(i + 1));
+        std::vector<int32_t> h_ids = {0, 3,  1, 2,  2, 0,  3, 1};
+        std::vector<float> h_w     = {0.6f, 0.4f,  0.7f, 0.3f,  0.55f, 0.45f,  0.8f, 0.2f};
+
+        float *d_x = nullptr, *d_y_m1 = nullptr, *d_y_m4 = nullptr, *d_w = nullptr;
+        int32_t* d_ids = nullptr;
+        chk(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "exl3 x");
+        chk(cudaMalloc(&d_y_m1, size_t(L) * sizeof(float)), "exl3 y_m1");
+        chk(cudaMalloc(&d_y_m4, size_t(M) * L * sizeof(float)), "exl3 y_m4");
+        chk(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)), "exl3 ids");
+        chk(cudaMalloc(&d_w, h_w.size() * sizeof(float)), "exl3 w");
+        chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d x");
+        chk(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d ids");
+        chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d w");
+
+        cudaStream_t stream = nullptr;
+        chk(cudaStreamCreate(&stream), "create stream");
+
+        // Graph-captured M=1 EXL3 MoE execution!
+        pool.resolve_m1_slots_gpu(0, d_ids, d_w, stream);
+        pool.begin_route_m1_async(0, d_x, stream);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t gexec = nullptr;
+        chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "begin capture exl3 m1");
+        pool.launch_m1_hits_gpu(0, d_x, d_y_m1, stream);
+        chk(cudaStreamEndCapture(stream, &graph), "end capture exl3 m1");
+        chk(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0), "instantiate exl3 m1");
+        chk(cudaGraphDestroy(graph), "destroy graph");
+        chk(cudaGraphLaunch(gexec, stream), "launch graph exl3 m1");
+        pool.finish_m1_layer(0, d_x, d_y_m1, stream);
+        chk(cudaStreamSynchronize(stream), "sync exl3 m1");
+        chk(cudaGraphExecDestroy(gexec), "destroy gexec");
+
+        // Zero-sync M=4 GPU-indexed EXL3 MoE execution!
+        pool.begin_route_async(0, d_ids, d_w, M, stream, d_x, /*is_spec_verify=*/true);
+        pool.finish_layer(0, d_x, d_y_m4, M, /*add_to_y=*/false, nullptr, nullptr, nullptr, stream, true);
+        chk(cudaStreamSynchronize(stream), "sync exl3 m4");
+
+        std::vector<float> got_m1(L), got_m4(size_t(M) * L);
+        chk(cudaMemcpy(got_m1.data(), d_y_m1, size_t(L) * sizeof(float), cudaMemcpyDeviceToHost), "d2h m1");
+        chk(cudaMemcpy(got_m4.data(), d_y_m4, size_t(M) * L * sizeof(float), cudaMemcpyDeviceToHost), "d2h m4");
+
+        // Compare row 0 of M=4 against graph-captured M=1 AND against reference hf::launch_exl3_linear!
+        std::vector<float> m4_row0(got_m4.begin(), got_m4.begin() + L);
+        const float m1_vs_m4 = max_abs_diff(got_m1, m4_row0);
+
+        // Compute exact reference for row 0 using hf::launch_exl3_linear
+        void* d_ref_ws = nullptr;
+        chk(cudaMalloc(&d_ref_ws, 36ULL << 20), "ref ws");
+        std::vector<float> ref_row0(L, 0.0f);
+        float *d_h1 = nullptr, *d_y2 = nullptr;
+        chk(cudaMalloc(&d_h1, size_t(FF) * sizeof(float)), "ref h1");
+        chk(cudaMalloc(&d_y2, size_t(L) * sizeof(float)), "ref y2");
+        for (int k = 0; k < K; ++k) {
+            const int e = h_ids[size_t(k)];
+            const float wt = h_w[size_t(k)];
+            auto upload_exl3 = [&](const std::string& pfx, int in_f, int out_f,
+                                   uint16_t*& dt, half*& dsu, half*& dsv) -> hf::Exl3Linear {
+                const auto& ti = st.get_info(pfx + ".trellis");
+                const int bits = int(ti.shape[2] / 16);
+                chk(cudaMalloc(&dt, ti.nbytes), "ref dt");
+                chk(cudaMalloc(&dsu, size_t(in_f) * sizeof(half)), "ref dsu");
+                chk(cudaMalloc(&dsv, size_t(out_f) * sizeof(half)), "ref dsv");
+                chk(cudaMemcpy(dt, st.raw_ptr(pfx + ".trellis"), ti.nbytes, cudaMemcpyHostToDevice), "h2d dt");
+                chk(cudaMemcpy(dsu, st.raw_ptr(pfx + ".suh"), size_t(in_f) * sizeof(half), cudaMemcpyHostToDevice), "h2d suh");
+                chk(cudaMemcpy(dsv, st.raw_ptr(pfx + ".svh"), size_t(out_f) * sizeof(half), cudaMemcpyHostToDevice), "h2d svh");
+                return hf::Exl3Linear{dt, dsu, dsv, in_f, out_f, bits};
+            };
+            uint16_t *t1 = nullptr, *t2 = nullptr;
+            half *su1 = nullptr, *sv1 = nullptr, *su2 = nullptr, *sv2 = nullptr;
+            hf::Exl3Linear w1 = upload_exl3("layers.1.experts." + std::to_string(e) + ".w1", L, FF, t1, su1, sv1);
+            hf::Exl3Linear w2 = upload_exl3("layers.1.experts." + std::to_string(e) + ".w2", FF, L, t2, su2, sv2);
+
+            launch_exl3_matrix_linear(w1, d_x, d_h1, 1, false, d_ref_ws, stream);
+            launch_clamped_relu2_inplace(d_h1, size_t(FF), cfg.squared_relu_tanh_clamp_scale, stream);
+            launch_exl3_matrix_linear(w2, d_h1, d_y2, 1, false, d_ref_ws, stream);
+            chk(cudaStreamSynchronize(stream), "sync ref");
+            std::vector<float> hy(L);
+            chk(cudaMemcpy(hy.data(), d_y2, size_t(L) * sizeof(float), cudaMemcpyDeviceToHost), "d2h ref y");
+            for (int d = 0; d < L; ++d) ref_row0[size_t(d)] += wt * hy[size_t(d)];
+
+            chk(cudaFree(t1), "free"); chk(cudaFree(su1), "free"); chk(cudaFree(sv1), "free");
+            chk(cudaFree(t2), "free"); chk(cudaFree(su2), "free"); chk(cudaFree(sv2), "free");
+        }
+        const float m1_vs_ref = max_abs_diff(got_m1, ref_row0);
+        check(m1_vs_m4 < 1e-4f && m1_vs_ref < 5e-3f,
+              "GPU-indexed EXL3-v5 mixed-BPW MoE (Graph M=1 & Verify M=4) matches launch_exl3_linear ref");
+
+        pool.release();
+        chk(cudaFree(d_h1), "free"); chk(cudaFree(d_y2), "free"); chk(cudaFree(d_ref_ws), "free");
+        chk(cudaFree(d_x), "free"); chk(cudaFree(d_y_m1), "free"); chk(cudaFree(d_y_m4), "free");
+        chk(cudaFree(d_ids), "free"); chk(cudaFree(d_w), "free"); chk(cudaFree(d_pool_vram), "free");
+        chk(cudaStreamDestroy(stream), "destroy stream");
+    }
+
+    // 18b. End-to-End NemoChonkEngine: EXL3 LM-head greedy argmax + EXL3 MTP-3 KV prefill & full-accept
+    {
+        NemoChonkInitOptions opt;
+        opt.vram_arena_mib = 192;
+        opt.max_seq_len = 128;
+        opt.prefill_chunk = 32;
+        opt.enable_mtp = true;
+        opt.enable_spec_verify = true;
+        opt.backbone_quant = NemoChonkBackboneQuant::BF16;
+
+        NemoChonkEngine eng;
+        eng.init(tmp_dir.string(), opt);
+        check(eng.is_moe_exl3() && eng.has_mtp(),
+              "NemoChonkEngine loads EXL3-6b LM head + EXL3 MoE + EXL3 MTP-3 routed experts");
+
+        const std::vector<int64_t> prompt = {1, 7, 13, 29, 41, 53};
+        eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+        check(eng.current_seq_len() == 6 && eng.mtp_kv_pos() == 5,
+              "eval_prefill populates MTP-3 KV cache for prompt tokens (mtp_kv_pos == cur_pos - 1)");
+
+        // Compare EXL3 LM-head greedy fast-path (return_logits=false) vs full logits (return_logits=true)
+        const int32_t tok_after_prompt = int32_t(
+            std::max_element(eng.host_logits(), eng.host_logits() + vocab_size) - eng.host_logits());
+        const int32_t greedy_am = eng.eval_step(tok_after_prompt, eng.current_seq_len(), /*return_logits=*/false);
+        const int mtp_pos_after_step = eng.mtp_kv_pos();
+
+        eng.reset_sequence();
+        eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+        const int32_t logits_am = eng.eval_step(tok_after_prompt, eng.current_seq_len(), /*return_logits=*/true);
+        const int32_t host_am = int32_t(
+            std::max_element(eng.host_logits(), eng.host_logits() + vocab_size) - eng.host_logits());
+        check(greedy_am == logits_am && greedy_am == host_am && mtp_pos_after_step == 6,
+              "EXL3-6b LM head greedy fast-path matches full logits argmax & eval_step updates MTP KV");
+
+        // Compute ground-truth next 3 greedy tokens via eval_step so we can force n_acc == K=3 full acceptance!
+        std::vector<int64_t> gt_drafts(3);
+        int64_t cur_t = greedy_am;
+        for (int i = 0; i < 3; ++i) {
+            cur_t = eng.eval_step(cur_t, eng.current_seq_len(), /*return_logits=*/false);
+            gt_drafts[size_t(i)] = cur_t;
+        }
+
+        // Replay back to pos=7, run draft_mtp (tests EXL3 MTP + EXL3 LM head), then force n_acc == 3 verify!
+        eng.reset_sequence();
+        eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+        (void)eng.eval_step(tok_after_prompt, eng.current_seq_len(), /*return_logits=*/false);
+
+        std::vector<int64_t> mtp_drafts;
+        const int n_draft = eng.draft_mtp(greedy_am, eng.current_seq_len(), 3, mtp_drafts);
+        check(n_draft == 3 && mtp_drafts.size() == 3,
+              "draft_mtp produces K=3 drafts cleanly on EXL3 LM head + EXL3 MTP MoE");
+
+        const NemoChonkVerifyResult vr = eng.verify_draft_tokens(
+            greedy_am, gt_drafts.data(), 3, /*return_logits=*/false);
+        check(vr.accepted == 3 && eng.current_seq_len() == 11 && eng.mtp_kv_pos() == 10,
+              "verify_draft_tokens n_acc==K full-acceptance fills last MTP KV slot (mtp_kv_pos == cur_pos - 1)");
+
+        // Subsequent draft_mtp after full acceptance must succeed without hole or error
+        std::vector<int64_t> mtp_drafts2;
+        const int n_draft2 = eng.draft_mtp(vr.next_token, eng.current_seq_len(), 3, mtp_drafts2);
+        check(n_draft2 == 3 && mtp_drafts2.size() == 3,
+              "subsequent draft_mtp succeeds cleanly after full-acceptance verify");
+
+        eng.release();
+    }
+
+    fs::remove_all(tmp_dir, ec);
 }
 
 } // namespace
@@ -2702,6 +3161,7 @@ int main() {
     test_engine_fp8_gdp_lmhead_k4v2_parity();
     test_moe_pool_m4_verify_cpu_miss_parity();
     test_q4_trunk_gpu_parity();
+    test_mtp_kv_prefill_and_exl3_gpu_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

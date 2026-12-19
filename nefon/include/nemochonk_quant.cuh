@@ -5,6 +5,9 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 
+#include "model_weights.cuh"
+#include "kernel_contract.cuh"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -212,6 +215,8 @@ struct MatrixWeight {
     int cols = 0;
     bool is_fp8 = false;
     bool is_q4 = false;
+    bool is_exl3 = false;
+    hf::Exl3Linear exl3{};
 };
 
 void launch_f32_to_bf16(
@@ -219,6 +224,25 @@ void launch_f32_to_bf16(
     __nv_bfloat16* dst,
     size_t num_elems,
     cudaStream_t stream);
+
+void launch_f32_to_f16(
+    const float* src,
+    half* dst,
+    size_t num_elems,
+    cudaStream_t stream);
+
+// Portable CUDA+HIP EXL3-v5 mul1 linear: Y[M, N] = (add_to_y ? Y : 0) + X[M, K] @ W_exl3^T.
+// d_scratch must be 256-byte aligned and large enough for:
+//   align256(M*K*2) + (add_to_y ? align256(M*N*4) : 0) + launch_exl3_linear workspace.
+void launch_exl3_matrix_linear(
+    const hf::Exl3Linear& w,
+    const float* x_f32,
+    float* y_f32,
+    int M,
+    bool add_to_y,
+    void* d_scratch,
+    cudaStream_t stream,
+    int nt_override = -1);
 
 // Dequantizes MXFP8 [N, K] (K % 32 == 0) into row-major BF16 [N, K].
 void launch_mxfp8_dequant_bf16(

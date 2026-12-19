@@ -87,6 +87,34 @@ struct NemoChonkMetricsSnapshot {
 /// Format NemoChonk Prometheus text exposition (`/metrics`).
 std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& snap);
 
+/// Pure prefill plan helper so prefix-cache hits never exceed current_seq_len() or
+/// cause eval_prefill() to throw `start_pos > current_seq_len`.
+struct NemoChonkPrefillPlan {
+    size_t prefix_hit = 0;
+    size_t eval_start = 0;
+    bool reset_before_prefill = false;
+};
+
+inline NemoChonkPrefillPlan plan_nemochonk_prefill(
+    size_t prompt_len,
+    size_t raw_prefix_hit,
+    int current_seq_len) noexcept
+{
+    NemoChonkPrefillPlan plan{};
+    if (prompt_len == 0) {
+        return plan;
+    }
+    plan.prefix_hit = (raw_prefix_hit >= prompt_len) ? (prompt_len - 1) : raw_prefix_hit;
+    const size_t cur_len = (current_seq_len > 0) ? static_cast<size_t>(current_seq_len) : 0;
+    // Always pass full prompt at eval_start=0 so NemoChonkEngine::eval_prefill either reuses
+    // matching live history or restores the cached prefix snapshot via restore_longest_prefix().
+    // When cached prefix_hit exceeds live current_seq_len(), reset first so eval_prefill
+    // restores the longer cached snapshot instead of only keeping the shorter live prefix.
+    plan.eval_start = 0;
+    plan.reset_before_prefill = (plan.prefix_hit > cur_len);
+    return plan;
+}
+
 /// Serialize JSON safely, replacing truncated or invalid UTF-8 sequences with U+FFFD
 /// instead of throwing nlohmann::json::type_error.
 inline std::string safe_json_dump(const nlohmann::json& j) {
