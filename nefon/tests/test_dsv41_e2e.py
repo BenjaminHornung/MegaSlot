@@ -26,6 +26,9 @@ import urllib.parse
 import urllib.request
 
 
+API_KEY = os.environ.get("NEFON_API_KEY", "")
+
+
 class CheckError(AssertionError):
     pass
 
@@ -33,6 +36,8 @@ class CheckError(AssertionError):
 def req_json(url, method="GET", payload=None, headers=None, timeout=600):
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     hdrs = {"Accept": "application/json"}
+    if API_KEY and not url.rstrip("/").endswith("/health"):
+        hdrs["Authorization"] = f"Bearer {API_KEY}"
     if data is not None:
         hdrs["Content-Type"] = "application/json"
     if headers:
@@ -57,6 +62,8 @@ def req_json(url, method="GET", payload=None, headers=None, timeout=600):
 def req_sse(url, payload, headers=None, timeout=600):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     hdrs = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if API_KEY:
+        hdrs["Authorization"] = f"Bearer {API_KEY}"
     if headers:
         hdrs.update(headers)
     r = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
@@ -554,7 +561,10 @@ def t8_cancel(base, ctx):
         "max_tokens": 2048, "stream": True,
         "messages": [{"role": "user", "content": "Write a very long 2000-word story about counting stars across the universe."}],
     }).encode("utf-8")
-    conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+    t8_hdrs = {"Content-Type": "application/json"}
+    if API_KEY:
+        t8_hdrs["Authorization"] = f"Bearer {API_KEY}"
+    conn.request("POST", "/v1/chat/completions", body=body, headers=t8_hdrs)
     resp = conn.getresponse()
     if resp.status != 200:
         raise CheckError(f"T8 start HTTP {resp.status}")
@@ -607,9 +617,12 @@ def main():
     ap.add_argument("--image", default="")
     ap.add_argument("--only", default="")
     ap.add_argument("--long-len", type=int, default=32000)
+    ap.add_argument("--api-key", default=os.environ.get("NEFON_API_KEY", ""))
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
+    global API_KEY
+    API_KEY = args.api_key
     base = args.url.rstrip("/")
     try:
         st, _, _ = req_json(f"{base}/health", timeout=10)

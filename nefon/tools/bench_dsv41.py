@@ -26,7 +26,7 @@ PROMPTS = [
 ]
 
 
-def ask_stream(url, model, msgs, max_tokens, thinking, effort=None):
+def ask_stream(url, model, msgs, max_tokens, thinking, effort=None, api_key=""):
     payload = {
         "model": model,
         "max_tokens": max_tokens,
@@ -40,10 +40,13 @@ def ask_stream(url, model, msgs, max_tokens, thinking, effort=None):
         payload["reasoning_effort"] = "none"
     elif effort is not None:
         payload["reasoning_effort"] = effort
+    hdrs = {"Content-Type": "application/json"}
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         f"{url.rstrip('/')}/v1/chat/completions",
         json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        {"Content-Type": "application/json"},
+        hdrs,
     )
     t0 = time.monotonic()
     first = None
@@ -113,6 +116,7 @@ def main():
     ap.add_argument("--prose-only", action="store_true")
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--prefill-lens", default="4000,8000,16000,32000,64000,128000,256000,500000")
+    ap.add_argument("--api-key", default=os.environ.get("NEFON_API_KEY", ""))
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -128,7 +132,7 @@ def main():
         items = [x for x in PROMPTS if (not args.prose_only or x[0].startswith("prose_"))]
         for think in modes:
             for k, p in items:
-                r = ask_stream(args.url, model, [{"role": "user", "content": p}], args.max_tokens, think)
+                r = ask_stream(args.url, model, [{"role": "user", "content": p}], args.max_tokens, think, api_key=args.api_key)
                 r["k"] = k
                 r["think"] = think
                 res["decode"].append(r)
@@ -142,7 +146,7 @@ def main():
             off += chars
             if off > max(0, len(corpus) - 1_000_000):
                 off = 0
-            r = ask_stream(args.url, model, [{"role": "user", "content": f"[{args.label}-{n}-{time.time()}]\n{txt}\n\nIn one sentence, what kinds of documents are above?"}], 32, False)
+            r = ask_stream(args.url, model, [{"role": "user", "content": f"[{args.label}-{n}-{time.time()}]\n{txt}\n\nIn one sentence, what kinds of documents are above?"}], 32, False, api_key=args.api_key)
             res["prefill"].append(r)
             print(f"prefill in={r['in']:7d} ttft={r['ttft']:7.2f}s  {r['prefill']:7.1f} t/s", flush=True)
     if args.out:
