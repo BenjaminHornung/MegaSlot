@@ -59,6 +59,7 @@ struct ServerConfig {
     int device_id = 0;                     // GPU device index for cudaSetDevice on worker threads
     bool web_fetch_enabled = false;        // --web-tools / --no-web-tools (opt-in by default)
     bool web_search_enabled = false;       // --web-tools / --web-search / --no-web-search (opt-in by default)
+    std::string ext_tools_path;            // --ext-tools <script>: external tool provider (--list / --call <name>)
     // Phase-1 Multi-Tenant PHOTON-LSA Memory Bank
     std::string memory_dir;  // --memory-dir <dir>: enables /v1/memory/* endpoints
     std::string memory_acl;  // --memory-acl <path>: enables Bearer auth + KVGov Boundary Salting
