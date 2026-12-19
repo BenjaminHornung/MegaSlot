@@ -418,23 +418,87 @@ void Dsv41Engine::init_tp4() {
     start_tp4_pool();
 }
 
+namespace {
+inline void mix_row_hash(const uint8_t* ptr, size_t nbytes, uint64_t& h_lo, uint64_t& h_hi) {
+    size_t off = 0;
+    while (off + 8 <= nbytes) {
+        uint64_t w;
+        std::memcpy(&w, ptr + off, 8);
+        h_lo ^= w;
+        h_lo *= 0x100000001B3ULL;
+        h_hi ^= (w ^ (w >> 33)) * 0xFF51AFD7ED558CCDULL;
+        h_hi *= 0x9E3779B97F4A7C15ULL;
+        off += 8;
+    }
+    for (; off < nbytes; ++off) {
+        h_lo ^= ptr[off];
+        h_lo *= 0x100000001B3ULL;
+        h_hi ^= static_cast<uint64_t>(ptr[off]) + 0x9E3779B97F4A7C15ULL;
+        h_hi *= 0xC4CEB9FE1A85EC53ULL;
+    }
+}
+
+template <typename SpanVec>
+int dsv41_img_spans_match_limit(const SpanVec& a, const SpanVec& b, int lim) {
+    size_t ia = 0, ib = 0;
+    auto has_a = [&]() { return ia < a.size() && a[ia].start < lim; };
+    auto has_b = [&]() { return ib < b.size() && b[ib].start < lim; };
+    while (has_a() || has_b()) {
+        if (has_a() && has_b() && a[ia].start == b[ib].start) {
+            const int ea = a[ia].start + a[ia].len;
+            const int eb = b[ib].start + b[ib].len;
+            if (a[ia] == b[ib] && ea <= lim && eb <= lim) {
+                ++ia;
+                ++ib;
+                continue;
+            }
+            return a[ia].start;
+        }
+        if (has_a() && (!has_b() || a[ia].start < b[ib].start)) return a[ia].start;
+        return b[ib].start;
+    }
+    return lim;
+}
+} // namespace
+
 void Dsv41Engine::set_embed_overrides(std::vector<int> positions, std::vector<__nv_bfloat16> rows_bf16) {
     const int H = weights_.config().hidden_size;
     embed_override_map_.clear();
+    pending_img_spans_.clear();
     embed_override_buf_ = std::move(rows_bf16);
     if (embed_override_buf_.size() != positions.size() * static_cast<size_t>(H)) {
         embed_override_buf_.clear();
         throw std::invalid_argument("set_embed_overrides: rows_bf16 size mismatch");
     }
+    if (positions.empty()) return;
     embed_override_map_.reserve(positions.size());
     for (size_t i = 0; i < positions.size(); ++i) {
         embed_override_map_[positions[i]] = embed_override_buf_.data() + i * static_cast<size_t>(H);
+    }
+    std::sort(positions.begin(), positions.end());
+    positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+    const size_t row_bytes = static_cast<size_t>(H) * sizeof(__nv_bfloat16);
+    size_t i = 0;
+    while (i < positions.size()) {
+        const int start = positions[i];
+        size_t j = i + 1;
+        while (j < positions.size() && positions[j] == positions[j - 1] + 1) ++j;
+        const int len = static_cast<int>(j - i);
+        uint64_t h_lo = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(start);
+        uint64_t h_hi = 0x84222325CBF29CE4ULL ^ (static_cast<uint64_t>(len) << 32);
+        for (size_t k = i; k < j; ++k) {
+            const auto* ptr = reinterpret_cast<const uint8_t*>(embed_override_map_.at(positions[k]));
+            mix_row_hash(ptr, row_bytes, h_lo, h_hi);
+        }
+        pending_img_spans_.push_back(ImgOverrideSpan{start, len, h_lo, h_hi});
+        i = j;
     }
 }
 
 void Dsv41Engine::clear_embed_overrides() {
     embed_override_map_.clear();
     embed_override_buf_.clear();
+    pending_img_spans_.clear();
 }
 
 void Dsv41Engine::clear_prefix_cache() {
@@ -443,6 +507,7 @@ void Dsv41Engine::clear_prefix_cache() {
     live_last_logits_.clear();
     live_last_logits_pos_ = -1;
     live_first_img_pos_ = -1;
+    live_img_spans_.clear();
     prefix_cache_bytes_ = 0;
 }
 
@@ -488,7 +553,16 @@ bool Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::ve
     const size_t limit = prefix_cache_limit_bytes();
     if (limit == 0) return false;
     if (static_cast<int>(token_history_.size()) < kv_.pos) return false;
-    if (live_first_img_pos_ >= 0 && live_first_img_pos_ < kv_.pos) return false;
+    std::vector<ImgOverrideSpan> cur_spans;
+    for (const auto& sp : live_img_spans_) {
+        if (sp.start < kv_.pos) {
+            if (sp.start + sp.len > kv_.pos) return false;
+            cur_spans.push_back(sp);
+        }
+    }
+    if (pinned && !cur_spans.empty()) return false;
+    if (!cur_spans.empty() && std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE") &&
+        std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE")[0] == '1') return false;
 
     const size_t max_pin = dsv41_max_pinned_prefixes();
     auto trim_pinned = [&](size_t keep_idx) {
@@ -506,6 +580,7 @@ bool Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::ve
     for (size_t i = 0; i < prefix_cache_.size(); ++i) {
         auto& existing = prefix_cache_[i];
         if (existing.pos == kv_.pos &&
+            existing.img_spans == cur_spans &&
             std::memcmp(existing.tokens.data(), token_history_.data(), static_cast<size_t>(kv_.pos) * sizeof(int32_t)) == 0) {
             existing.last_use = ++prefix_clock_;
             bool newly_pinned = false;
@@ -531,6 +606,7 @@ bool Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::ve
     snap.dspark_pos = tp_kv_[0].dspark_pos;
     snap.has_full_rings = true;
     snap.tokens.assign(token_history_.begin(), token_history_.begin() + kv_.pos);
+    snap.img_spans = std::move(cur_spans);
 
     HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[0]));
     auto s = ws_[0].compute_stream;
@@ -619,8 +695,13 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
     const int cap_n = (max_hit_pos >= 0) ? std::min(N, max_hit_pos) : N;
     if (cap_n < 64) return 0;
 
-    const bool live_clean = (live_first_img_pos_ < 0 || kv_.pos <= live_first_img_pos_);
-    if (live_clean && kv_.pos >= 64 && kv_.pos <= cap_n && kv_.pos <= static_cast<int>(token_history_.size()) &&
+    const bool allow_mm = !(std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE") &&
+                            std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE")[0] == '1');
+    const bool live_clean = live_img_spans_.empty() || live_img_spans_.front().start >= kv_.pos;
+    const bool live_imgs_ok = live_clean
+        ? (pending_img_spans_.empty() || pending_img_spans_.front().start >= kv_.pos)
+        : (allow_mm && dsv41_img_spans_match_limit(live_img_spans_, pending_img_spans_, kv_.pos) == kv_.pos);
+    if (live_imgs_ok && kv_.pos >= 64 && kv_.pos <= cap_n && kv_.pos <= static_cast<int>(token_history_.size()) &&
         std::memcmp(token_history_.data(), tokens, static_cast<size_t>(kv_.pos) * sizeof(int32_t)) == 0) {
         if (kv_.pos < N) {
             flush_engram_prefetch();
@@ -644,6 +725,7 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
         if (lim <= best_pos) continue;
         int lcp = 0;
         while (lcp < lim && sn.tokens[lcp] == tokens[lcp]) ++lcp;
+        lcp = dsv41_img_spans_match_limit(sn.img_spans, pending_img_spans_, lcp);
         if (lcp == sn.pos && sn.has_full_rings) {
             if (sn.pos < N && sn.pos > best_pos) {
                 best_idx = static_cast<int>(i);
@@ -743,7 +825,11 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
     last_have_cand_ = false;
     live_last_logits_.clear();
     live_last_logits_pos_ = -1;
-    live_first_img_pos_ = -1;
+    live_img_spans_.clear();
+    for (const auto& sp : sn.img_spans) {
+        if (sp.start + sp.len <= best_pos) live_img_spans_.push_back(sp);
+    }
+    live_first_img_pos_ = live_img_spans_.empty() ? -1 : live_img_spans_.front().start;
     if (is_full && best_pos == N && out_exact_logits && !sn.last_logits.empty()) {
         *out_exact_logits = sn.last_logits;
     }
@@ -781,6 +867,7 @@ bool Dsv41Engine::save_prefix_ring_disk(const std::string& path, bool pinned_onl
         order.reserve(prefix_cache_.size());
         for (size_t i = 0; i < prefix_cache_.size(); ++i) {
             if (pinned_only && !prefix_cache_[i].pinned) continue;
+            if (!prefix_cache_[i].img_spans.empty()) continue;
             order.push_back(i);
         }
         if (order.empty()) return false;
@@ -2743,6 +2830,7 @@ void Dsv41Engine::set_active_slot(int slot) {
         std::swap(live_last_logits_, bs.live_last_logits);
         std::swap(live_last_logits_pos_, bs.live_last_logits_pos);
         std::swap(live_first_img_pos_, bs.live_first_img_pos);
+        std::swap(live_img_spans_, bs.live_img_spans);
     };
     swap_with(batch_slots_[active_slot_]);
     swap_with(batch_slots_[slot]);

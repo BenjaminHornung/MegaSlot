@@ -682,6 +682,7 @@ void Dsv41Engine::reset() {
     live_last_logits_.clear();
     live_last_logits_pos_ = -1;
     live_first_img_pos_ = -1;
+    live_img_spans_.clear();
     std::fill(last_topk_cnt_per_gpu_.begin(), last_topk_cnt_per_gpu_.end(), 0);
     last_have_cand_ = false;
 }
@@ -1851,12 +1852,15 @@ Dsv41GenResult Dsv41Engine::generate(
     const bool use_pcache = weights_.is_tp() &&
         !(std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') &&
         prefix_cache_limit_bytes() > 0 && N_prompt >= 64;
+    const bool allow_mm_pcache =
+        !(std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE")[0] == '1');
+    const bool cache_imgs_ok = no_imgs || allow_mm_pcache;
 
     const auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
     int p_hit = 0;
-    if (use_pcache && (no_imgs || min_ov_pos >= 64)) {
-        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, &logits, no_imgs ? -1 : min_ov_pos);
+    if (use_pcache && (cache_imgs_ok || min_ov_pos >= 64)) {
+        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, &logits, cache_imgs_ok ? -1 : min_ov_pos);
     }
     res.cached_prompt_tokens = p_hit;
     int cur_done = p_hit;
@@ -1878,17 +1882,19 @@ Dsv41GenResult Dsv41Engine::generate(
     if (cur_done < N_prompt) {
         res.used_photon = prefill_prompt(prompt_tokens.data() + cur_done, N_prompt - cur_done, logits, opts_.enable_photon);
     }
-    if (!no_imgs && (live_first_img_pos_ < 0 || min_ov_pos < live_first_img_pos_)) {
-        live_first_img_pos_ = min_ov_pos;
+    live_img_spans_.clear();
+    for (const auto& sp : pending_img_spans_) {
+        if (sp.start + sp.len <= kv_.pos) live_img_spans_.push_back(sp);
     }
-    if (weights_.is_tp() && no_imgs && !logits.empty()) {
+    live_first_img_pos_ = live_img_spans_.empty() ? -1 : live_img_spans_.front().start;
+    if (weights_.is_tp() && cache_imgs_ok && !logits.empty()) {
         live_last_logits_ = logits;
         live_last_logits_pos_ = N_prompt;
-    } else if (!no_imgs) {
+    } else {
         live_last_logits_.clear();
         live_last_logits_pos_ = -1;
     }
-    if (use_pcache && no_imgs && N_prompt >= 64 && p_hit < N_prompt) {
+    if (use_pcache && cache_imgs_ok && N_prompt >= 64 && p_hit < N_prompt) {
         save_prefix_snapshot_tp4(/*include_mid_ckpts=*/true, &logits, /*pinned=*/false);
     }
     if (std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
@@ -2280,7 +2286,7 @@ Dsv41GenResult Dsv41Engine::generate(
 
     const auto t_dec1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
-    if (use_pcache && no_imgs && !res.aborted && res.finish_reason != "yield" && kv_.pos >= 64 && kv_.pos > N_prompt) {
+    if (use_pcache && cache_imgs_ok && !res.aborted && res.finish_reason != "yield" && kv_.pos >= 64 && kv_.pos > N_prompt) {
         save_prefix_snapshot_tp4(/*include_mid_ckpts=*/false, nullptr, /*pinned=*/false);
     }
     return res;

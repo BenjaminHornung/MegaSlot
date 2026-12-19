@@ -404,6 +404,15 @@ private:
 
     Dsv41Tp4Comm tp4_comm_;
     Dsv41KvState tp_kv_[4];
+    struct ImgOverrideSpan {
+        int start = 0;
+        int len = 0;
+        uint64_t hash_lo = 0;
+        uint64_t hash_hi = 0;
+        bool operator==(const ImgOverrideSpan& o) const {
+            return start == o.start && len == o.len && hash_lo == o.hash_lo && hash_hi == o.hash_hi;
+        }
+    };
     struct BatchSlotState {
         Dsv41KvState tp_kv[4];
         float** d_ring_ptrs[4] = {};
@@ -414,6 +423,7 @@ private:
         std::vector<float> live_last_logits;
         int live_last_logits_pos = -1;
         int live_first_img_pos = -1;
+        std::vector<ImgOverrideSpan> live_img_spans;
     };
     int max_batch_slots_ = 1;
     int active_slot_ = 0;
@@ -486,9 +496,11 @@ private:
         std::vector<float> dspark_rings;
         std::vector<float> last_logits;
         std::vector<PrefixRingCkpt> mid_ckpts;
+        std::vector<ImgOverrideSpan> img_spans;
         uint64_t last_use = 0;
         size_t total_bytes() const {
             size_t b = tokens.size() * sizeof(int32_t)
+                     + img_spans.size() * sizeof(ImgOverrideSpan)
                      + (full_rings.size() + dspark_rings.size() + last_logits.size()) * sizeof(float);
             for (int s = 0; s < Dsv41KvState::kNumKvSrc; ++s) {
                 b += ckv_codes[s].size() + ckv_scales[s].size() + ik_codes[s].size() + ik_scales[s].size()
@@ -503,6 +515,8 @@ private:
     std::vector<float> live_last_logits_;
     int live_last_logits_pos_ = -1;
     int live_first_img_pos_ = -1;
+    std::vector<ImgOverrideSpan> live_img_spans_;
+    std::vector<ImgOverrideSpan> pending_img_spans_;
     uint64_t prefix_clock_ = 0;
     size_t prefix_cache_bytes_ = 0;
     uint64_t model_hash_ = 0;
