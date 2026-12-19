@@ -98,11 +98,11 @@ std::string render_atem(const nlohmann::json& tc) {
         } else if (v.is_null()) {
             out += "null";
         } else if (v.is_object() || v.is_array()) {
-            out += esc_text(v.dump());
+            out += esc_text(v.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         } else if (v.is_string()) {
             out += esc_text(v.get<std::string>());
         } else {
-            out += esc_text(v.dump());
+            out += esc_text(v.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         }
         out += "</atem:parameter>\n";
     }
@@ -126,9 +126,9 @@ std::string fn_line(const std::string& name, const nlohmann::json& fn) {
     }
     std::string out = "\n" + esc_text(name) + "(";
     if (!desc.empty()) {
-        out += esc_text(nlohmann::json(desc).dump());
+        out += esc_text(nlohmann::json(desc).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
     }
-    out += "): " + esc_text(params.dump());
+    out += "): " + esc_text(params.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
     return out;
 }
 
@@ -348,7 +348,7 @@ void parse_atem_calls(std::string_view body, nlohmann::json& tool_calls_out) {
             tool_calls_out.push_back({
                 {"id", "call_muse_" + std::to_string(seq)},
                 {"type", "function"},
-                {"function", {{"name", fn_name}, {"arguments", args.dump()}}}
+                {"function", {{"name", fn_name}, {"arguments", args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}}}
             });
         }
 

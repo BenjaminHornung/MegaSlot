@@ -1329,7 +1329,7 @@ void MuseGlimmerHttpServer::run() {
                     {"decode_tok_per_s", decode_tps}
                 }}
             };
-            res.set_content(resp.dump(), "application/json");
+            res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
             return;
         }
 
@@ -1522,7 +1522,7 @@ void MuseGlimmerHttpServer::run() {
                     {"output_tokens", gr.gen_ids.size()}
                 }}
             };
-            res.set_content(resp.dump(), "application/json");
+            res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
             return;
         }
 
@@ -1556,7 +1556,7 @@ void MuseGlimmerHttpServer::run() {
                 });
                 sse += format_anthropic_sse("content_block_delta", {
                     {"type", "content_block_delta"}, {"index", idx},
-                    {"delta", {{"type", "input_json_delta"}, {"partial_json", blk["input"].dump()}}}
+                    {"delta", {{"type", "input_json_delta"}, {"partial_json", blk["input"].dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}}}
                 });
             } else {
                 sse += format_anthropic_sse("content_block_start", {
@@ -1652,7 +1652,7 @@ void MuseGlimmerHttpServer::run() {
                     {"total_tokens", prompt_ids.size() + gr.gen_ids.size()}
                 }}
             };
-            res.set_content(resp.dump(), "application/json");
+            res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
             return;
         }
 

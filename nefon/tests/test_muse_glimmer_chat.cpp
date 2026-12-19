@@ -166,6 +166,18 @@ int main() {
         assert(prompt.find("\"path\"") != std::string::npos);
     }
 
+    // 7. Incomplete UTF-8 bytes inside <atem:parameter> must not throw during json::dump
+    {
+        const std::string raw =
+            " to=get_weather<|message|><atem:function_calls>\n"
+            "<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Helsinki \xF0\x9F</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>";
+        const auto parsed = parse_muse_glimmer_response(raw);
+        assert(parsed.tool_calls.size() == 1);
+        assert(parsed.tool_calls[0]["function"]["name"] == "get_weather");
+    }
+
     std::printf("[test_muse_glimmer_chat] ALL PASSED\n");
     return 0;
 }
