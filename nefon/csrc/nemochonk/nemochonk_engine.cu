@@ -1669,19 +1669,6 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         d_q4_argmax_sumexp_ = arena_.alloc_typed<float>(q4_sc, "q4_argmax_sumexp");
     }
 
-    // Confidence-Gated Adaptive MTP thresholds (Feature 1)
-    auto parse_prob_env = [](const char* name, float def_val) -> float {
-        const char* s = std::getenv(name);
-        if (!s || !s[0]) return def_val;
-        char* end = nullptr;
-        const float v = std::strtof(s, &end);
-        if (end == s || !std::isfinite(v)) return def_val;
-        return std::clamp(v, 0.0f, 1.0f);
-    };
-    spec_min_    = parse_prob_env("NEFON_NEMOCHONK_SPEC_MIN", 0.30f);
-    spec_chain1_ = parse_prob_env("NEFON_NEMOCHONK_SPEC_CHAIN1", 0.85f);
-    spec_chain2_ = parse_prob_env("NEFON_NEMOCHONK_SPEC_CHAIN2", 0.70f);
-
     // Adaptive 32K EMA + Prompt-History MTP Draft Shortlist (Feature 2)
     draft_sl_n_ = 0;
     draft_sl_ready_ = false;
@@ -1704,6 +1691,23 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             }
         }
     }
+
+    // Confidence-Gated Adaptive MTP thresholds (Feature 1 + Weg-2 break-even auto-tuning):
+    // Weg-2 full-VRAM EXL3 with 32K shortlist has ~0.11 ms draft head & 0 PCIe misses,
+    // so much lower break-even thresholds (0.20 / 0.45 / 0.40) maximize MTP-3 acceptance!
+    auto parse_prob_env = [](const char* name, float def_val) -> float {
+        const char* s = std::getenv(name);
+        if (!s || !s[0]) return def_val;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || !std::isfinite(v)) return def_val;
+        return std::clamp(v, 0.0f, 1.0f);
+    };
+    const bool weg2_fast_draft = moe_pool_.is_full_vram_exl3() && (draft_sl_n_ > 0);
+    spec_min_    = parse_prob_env("NEFON_NEMOCHONK_SPEC_MIN",    weg2_fast_draft ? 0.20f : 0.30f);
+    spec_chain1_ = parse_prob_env("NEFON_NEMOCHONK_SPEC_CHAIN1", weg2_fast_draft ? 0.45f : 0.85f);
+    spec_chain2_ = parse_prob_env("NEFON_NEMOCHONK_SPEC_CHAIN2", weg2_fast_draft ? 0.40f : 0.70f);
+
     if (draft_sl_n_ > 0) {
         d_vocab_ema_ = arena_.alloc_typed<float>(size_t(cfg_.vocab_size), "draft_vocab_ema");
         HF_CUDA_CHECK(cudaMemsetAsync(d_vocab_ema_, 0, size_t(cfg_.vocab_size) * sizeof(float), stream_));
@@ -1711,8 +1715,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             const int n_blks = draft_sl_n_ >> 7;
             d_sl_block_ids_ = arena_.alloc_typed<int32_t>(size_t(n_blks), "draft_sl_exl3_blocks");
             std::fprintf(stderr,
-                "[NemoChonkMTP] Adaptive 32K EXL3-6b WHT-128 block shortlist enabled (%d rows = %d blocks, 0 MiB extra weight VRAM)\n",
-                draft_sl_n_, n_blks);
+                "[NemoChonkMTP] Adaptive 32K EXL3-6b WHT-128 block shortlist enabled (%d rows = %d blocks, 0 MiB extra weight VRAM, spec_min=%.2f chain1=%.2f chain2=%.2f)\n",
+                draft_sl_n_, n_blks, spec_min_, spec_chain1_, spec_chain2_);
         } else {
             d_sl_ids_ = arena_.alloc_typed<int32_t>(size_t(draft_sl_n_), "draft_sl_ids");
             if (w_output_.is_q4) {
@@ -2085,16 +2089,13 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
             if (can_fuse_4) {
                 const hf::Exl3Linear* ws[4] = {
                     &bw.gdp_wq.exl3, &bw.gdp_wk.exl3, &bw.gdp_wv.exl3, &bw.gdp_wo_gate.exl3};
+                float* ys[4] = {d_buf_qkv_, d_buf_qkv_ + q_dim, d_buf_qkv_ + q_dim + k_dim, d_buf_zgate_};
                 if (M == 1) {
-                    float* ys[4] = {d_buf_qkv_, d_buf_qkv_ + q_dim, d_buf_qkv_ + q_dim + k_dim, d_buf_zgate_};
                     launch_exl3_matrix_linear_multi(ws, ys, 4, d_mixed_, 1, d_scratch_bf16_, stream_);
                 } else {
-                    float* q_tmp = d_gdp_qkv_tmp_;
-                    float* k_tmp = q_tmp + size_t(M) * size_t(q_dim);
-                    float* v_tmp = k_tmp + size_t(M) * size_t(k_dim);
-                    float* ys[4] = {q_tmp, k_tmp, v_tmp, d_buf_zgate_};
-                    launch_exl3_matrix_linear_multi(ws, ys, 4, d_mixed_, M, d_scratch_bf16_, stream_);
-                    launch_pack_qkv_rows_f32(q_tmp, k_tmp, v_tmp, d_buf_qkv_, M, q_dim, k_dim, v_dim, stream_);
+                    // D6: Direct strided write into packed d_buf_qkv_[M, C] — eliminates 32x pack_qkv_rows_f32!
+                    const int strides[4] = {C, C, C, 0};
+                    launch_exl3_matrix_linear_multi(ws, ys, 4, d_mixed_, M, d_scratch_bf16_, stream_, -1, strides);
                 }
                 gdp_zgate_done = true;
             } else if (M == 1) {
@@ -2116,8 +2117,18 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
         if (!gdp_zgate_done) {
             launch_linear(bw.gdp_wo_gate, d_mixed_, d_buf_zgate_, M, false, d_scratch_bf16_, cublas_, stream_);
         }
-        launch_linear(bw.gdp_w_decay, d_mixed_, d_buf_decay_, M, false, d_scratch_bf16_, cublas_, stream_);
-        launch_linear(bw.gdp_w_beta,  d_mixed_, d_buf_beta_,  M, false, d_scratch_bf16_, cublas_, stream_);
+        if (M <= 8 && !bw.gdp_w_decay.is_exl3 && !bw.gdp_w_decay.is_q4 && !bw.gdp_w_decay.is_fp8 &&
+            !bw.gdp_w_beta.is_exl3 && !bw.gdp_w_beta.is_q4 && !bw.gdp_w_beta.is_fp8 &&
+            bw.gdp_w_decay.cols == bw.gdp_w_beta.cols) {
+            // Fused 96-CTA (24+72) BF16 GEMV pair sharing d_mixed_ (eliminates 32 launches/tok!)
+            launch_bf16_linear_pair(
+                static_cast<const uint16_t*>(bw.gdp_w_decay.ptr), bw.gdp_w_decay.rows, d_buf_decay_,
+                static_cast<const uint16_t*>(bw.gdp_w_beta.ptr),  bw.gdp_w_beta.rows,  d_buf_beta_,
+                d_mixed_, M, bw.gdp_w_decay.cols, d_scratch_bf16_, cublas_, stream_);
+        } else {
+            launch_linear(bw.gdp_w_decay, d_mixed_, d_buf_decay_, M, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(bw.gdp_w_beta,  d_mixed_, d_buf_beta_,  M, false, d_scratch_bf16_, cublas_, stream_);
+        }
 
         launch_gdp_conv1d_silu(d_buf_qkv_, bw.gdp_conv_w, conv_st, M, C, CK, stream_, conv_hist, gdp_conv_elems_);
         launch_gdp_compute_gates(
@@ -2274,10 +2285,16 @@ void NemoChonkEngine::run_block_multi(
         M, H, R_RES, cfg_.norm_eps, stream_);
 
     if (spec.ffn_type == FfnType::Dense) {
-        launch_linear(bw.dense_w1, d_ffn_in_, d_ffn_inter_, M, false, d_scratch_bf16_, cublas_, stream_);
-        launch_clamped_relu2_inplace(d_ffn_inter_, size_t(M) * size_t(cfg_.hidden_dim),
-                                     cfg_.squared_relu_tanh_clamp_scale, stream_);
-        launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+        if (M <= 8 && bw.dense_w1.is_exl3 && bw.dense_w2.is_exl3) {
+            launch_exl3_ffn_clamped_relu2(
+                bw.dense_w1.exl3, bw.dense_w2.exl3, d_ffn_in_, d_sublayer_y_, M,
+                cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
+        } else {
+            launch_linear(bw.dense_w1, d_ffn_in_, d_ffn_inter_, M, false, d_scratch_bf16_, cublas_, stream_);
+            launch_clamped_relu2_inplace(d_ffn_inter_, size_t(M) * size_t(cfg_.hidden_dim),
+                                         cfg_.squared_relu_tanh_clamp_scale, stream_);
+            launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+        }
         launch_wide_res_write_and_dual_read_rmsnorm(
             d_streams_, d_sublayer_y_, nullptr,
             bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
@@ -2288,10 +2305,16 @@ void NemoChonkEngine::run_block_multi(
     }
 
     // Shortcut-MoE Shared Expert + Routed MoE + Epilogue + Fused Next Read
-    launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, M, false, d_scratch_bf16_, cublas_, stream_);
-    launch_clamped_relu2_inplace(d_shexp_inter_, size_t(M) * size_t(sh_ff),
-                                 cfg_.squared_relu_tanh_clamp_scale, stream_);
-    launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+    if (M <= 8 && bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3) {
+        launch_exl3_ffn_clamped_relu2(
+            bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, M,
+            cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
+    } else {
+        launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, M, false, d_scratch_bf16_, cublas_, stream_);
+        launch_clamped_relu2_inplace(d_shexp_inter_, size_t(M) * size_t(sh_ff),
+                                     cfg_.squared_relu_tanh_clamp_scale, stream_);
+        launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+    }
 
     moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M, /*add_to_y=*/false,
                            d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
@@ -2478,10 +2501,16 @@ void NemoChonkEngine::forward_chunk(
                             bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
                             nullptr, nullptr, nullptr,
                             1, H, R_RES, cfg_.norm_eps, stream_);
-                        launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                        launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff),
-                                                     cfg_.squared_relu_tanh_clamp_scale, stream_);
-                        launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3) {
+                            launch_exl3_ffn_clamped_relu2(
+                                bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, 1,
+                                cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
+                        } else {
+                            launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                            launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff),
+                                                         cfg_.squared_relu_tanh_clamp_scale, stream_);
+                            launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                        }
                         moe_pool_.launch_m1_hits_gpu(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
                         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                         HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[b], g, nullptr, nullptr, 0));
@@ -2501,10 +2530,16 @@ void NemoChonkEngine::forward_chunk(
                             bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
                             nullptr, nullptr, nullptr,
                             1, H, R_RES, cfg_.norm_eps, stream_);
-                        launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                        launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff),
-                                                     cfg_.squared_relu_tanh_clamp_scale, stream_);
-                        launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3) {
+                            launch_exl3_ffn_clamped_relu2(
+                                bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, 1,
+                                cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
+                        } else {
+                            launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                            launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff),
+                                                         cfg_.squared_relu_tanh_clamp_scale, stream_);
+                            launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                        }
                         moe_pool_.launch_m1_hits_gpu(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
                         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                         HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[b], g, nullptr, nullptr, 0));
@@ -3262,9 +3297,15 @@ int NemoChonkEngine::draft_mtp(
                     moe_pool_.begin_route_m1_async(cfg_.num_moe_layers, d_moe_in_, stream_);
                 }
             }
-            launch_linear(mtp_.shexp_w1, d_mtp_normed_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
-            launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff), cfg_.squared_relu_tanh_clamp_scale, stream_);
-            launch_linear(mtp_.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            if (mtp_.shexp_w1.is_exl3 && mtp_.shexp_w2.is_exl3) {
+                launch_exl3_ffn_clamped_relu2(
+                    mtp_.shexp_w1.exl3, mtp_.shexp_w2.exl3, d_mtp_normed_, d_shexp_out_, 1,
+                    cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
+            } else {
+                launch_linear(mtp_.shexp_w1, d_mtp_normed_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff), cfg_.squared_relu_tanh_clamp_scale, stream_);
+                launch_linear(mtp_.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            }
 
             if (mtp_has_moe_pool) {
                 moe_pool_.launch_m1_hits_gpu(cfg_.num_moe_layers, d_moe_in_, d_moe_out_, stream_);
@@ -3277,9 +3318,15 @@ int NemoChonkEngine::draft_mtp(
                                               cudaMemcpyDeviceToDevice, stream_));
             }
         } else {
-            launch_linear(mtp_.dense_w1, d_mtp_normed_, d_ffn_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
-            launch_clamped_relu2_inplace(d_ffn_inter_, size_t(cfg_.hidden_dim), cfg_.squared_relu_tanh_clamp_scale, stream_);
-            launch_linear(mtp_.dense_w2, d_ffn_inter_, d_sublayer_y_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            if (mtp_.dense_w1.is_exl3 && mtp_.dense_w2.is_exl3) {
+                launch_exl3_ffn_clamped_relu2(
+                    mtp_.dense_w1.exl3, mtp_.dense_w2.exl3, d_mtp_normed_, d_sublayer_y_, 1,
+                    cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
+            } else {
+                launch_linear(mtp_.dense_w1, d_mtp_normed_, d_ffn_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                launch_clamped_relu2_inplace(d_ffn_inter_, size_t(cfg_.hidden_dim), cfg_.squared_relu_tanh_clamp_scale, stream_);
+                launch_linear(mtp_.dense_w2, d_ffn_inter_, d_sublayer_y_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            }
         }
         launch_vec_add_f32(d_mtp_res_, d_sublayer_y_, d_mtp_res_, size_t(H), stream_);
         launch_rmsnorm_f32(d_mtp_res_, mtp_.norm, d_mtp_hidden_, 1, H, cfg_.norm_eps, stream_);

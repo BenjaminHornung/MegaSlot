@@ -100,6 +100,14 @@ __device__ __forceinline__ float warp_allreduce_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float half_warp_allreduce_sum(float v) {
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
 __device__ __forceinline__ float warp_reduce_max(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -258,6 +266,198 @@ void wide_res_init_kernel(
     for (int s = 0; s < num_res; ++s) {
         dst[static_cast<size_t>(s) * static_cast<size_t>(H)] = v;
     }
+}
+
+// Zero-spill vectorized float4 fast path for H % 128 == 0 && H in [128, 4096] (e.g. H=3072 -> 768 threads = 1 float4/thread!).
+// Eliminates dynamic reg[16] scratch spills and nontemporal norm_w loads.
+__global__ __launch_bounds__(1024)
+void wide_res_read_rmsnorm_f4_kernel(
+    const float* __restrict__ streams,
+    const float* __restrict__ read_logit,
+    const float* __restrict__ norm_w,
+    float* __restrict__ out,
+    int M, int H, int num_res, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int d4 = tid << 2;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+
+    __shared__ float s_r[32];
+    __shared__ float s_red[32];
+    if (tid < num_res && tid < 32) {
+        s_r[tid] = sigmoid_safe(read_logit[tid]);
+    }
+    __syncthreads();
+
+    const float* base = streams + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    float4 mix = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = 0; s < num_res; ++s) {
+        const float r_s = (s < 32) ? s_r[s] : sigmoid_safe(read_logit[s]);
+        const float4 sv = *reinterpret_cast<const float4*>(base + static_cast<size_t>(s) * static_cast<size_t>(H) + d4);
+        mix.x = fmaf(r_s, sv.x, mix.x);
+        mix.y = fmaf(r_s, sv.y, mix.y);
+        mix.z = fmaf(r_s, sv.z, mix.z);
+        mix.w = fmaf(r_s, sv.w, mix.w);
+    }
+
+    float sq = fmaf(mix.x, mix.x, fmaf(mix.y, mix.y, fmaf(mix.z, mix.z, mix.w * mix.w)));
+    sq = warp_reduce_sum(sq);
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nwarps) ? s_red[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) s_red[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    const float inv = s_red[0];
+    float4 nw = norm_w ? *reinterpret_cast<const float4*>(norm_w + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float4 res = make_float4(mix.x * inv * nw.x, mix.y * inv * nw.y, mix.z * inv * nw.z, mix.w * inv * nw.w);
+    *reinterpret_cast<float4*>(out + static_cast<size_t>(m) * static_cast<size_t>(H) + d4) = res;
+}
+
+__global__ __launch_bounds__(1024)
+void wide_res_write_and_dual_read_rmsnorm_f4_kernel(
+    float* __restrict__ streams,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, int H, int num_res, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int d4 = tid << 2;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+    const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+
+    __shared__ float s_w[32];
+    __shared__ float s_ret[32];
+    __shared__ float s_r1[32];
+    __shared__ float s_r2[32];
+    __shared__ float s_red1[32];
+    __shared__ float s_red2[32];
+
+    if (tid < num_res && tid < 32) {
+        s_w[tid]   = 2.0f * sigmoid_safe(write_logit[tid]);
+        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(retention_logit[tid]);
+        s_r1[tid]  = sigmoid_safe(read_logit1[tid]);
+        if (has_out2) {
+            s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+        }
+    }
+    __syncthreads();
+
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+    float* base = streams + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    float4 u = update ? *reinterpret_cast<const float4*>(update + tok_off + d4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (extra_update) {
+        const float4 eu = *reinterpret_cast<const float4*>(extra_update + tok_off + d4);
+        u.x += eu.x; u.y += eu.y; u.z += eu.z; u.w += eu.w;
+    }
+
+    float4 mix1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 mix2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = 0; s < num_res; ++s) {
+        const float w_s   = (s < 32) ? s_w[s]   : (2.0f * sigmoid_safe(write_logit[s]));
+        const float ret_s = (s < 32) ? s_ret[s] : (1.0f - max_forget * sigmoid_neg_safe(retention_logit[s]));
+        const float r1_s  = (s < 32) ? s_r1[s]  : sigmoid_safe(read_logit1[s]);
+        float4* sp = reinterpret_cast<float4*>(base + static_cast<size_t>(s) * static_cast<size_t>(H) + d4);
+        const float4 oldv = *sp;
+        const float4 upd = make_float4(
+            fmaf(oldv.x, ret_s, u.x * w_s),
+            fmaf(oldv.y, ret_s, u.y * w_s),
+            fmaf(oldv.z, ret_s, u.z * w_s),
+            fmaf(oldv.w, ret_s, u.w * w_s));
+        *sp = upd;
+        mix1.x = fmaf(r1_s, upd.x, mix1.x);
+        mix1.y = fmaf(r1_s, upd.y, mix1.y);
+        mix1.z = fmaf(r1_s, upd.z, mix1.z);
+        mix1.w = fmaf(r1_s, upd.w, mix1.w);
+        if (has_out2) {
+            const float r2_s = (s < 32) ? s_r2[s] : sigmoid_safe(read_logit2[s]);
+            mix2.x = fmaf(r2_s, upd.x, mix2.x);
+            mix2.y = fmaf(r2_s, upd.y, mix2.y);
+            mix2.z = fmaf(r2_s, upd.z, mix2.z);
+            mix2.w = fmaf(r2_s, upd.w, mix2.w);
+        }
+    }
+
+    float sq1 = warp_reduce_sum(fmaf(mix1.x, mix1.x, fmaf(mix1.y, mix1.y, fmaf(mix1.z, mix1.z, mix1.w * mix1.w))));
+    if (lane == 0) s_red1[warp] = sq1;
+    if (has_out2) {
+        float sq2 = warp_reduce_sum(fmaf(mix2.x, mix2.x, fmaf(mix2.y, mix2.y, fmaf(mix2.z, mix2.z, mix2.w * mix2.w))));
+        if (lane == 0) s_red2[warp] = sq2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float t1 = warp_reduce_sum((lane < nwarps) ? s_red1[lane] : 0.0f);
+        if (lane == 0) s_red1[0] = rsqrtf(t1 / static_cast<float>(H) + eps);
+        if (has_out2) {
+            float t2 = warp_reduce_sum((lane < nwarps) ? s_red2[lane] : 0.0f);
+            if (lane == 0) s_red2[0] = rsqrtf(t2 / static_cast<float>(H) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv1 = s_red1[0];
+    const float4 nw1 = norm_w1 ? *reinterpret_cast<const float4*>(norm_w1 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    *reinterpret_cast<float4*>(out1 + tok_off + d4) = make_float4(
+        mix1.x * inv1 * nw1.x, mix1.y * inv1 * nw1.y, mix1.z * inv1 * nw1.z, mix1.w * inv1 * nw1.w);
+    if (has_out2) {
+        const float inv2 = s_red2[0];
+        const float4 nw2 = norm_w2 ? *reinterpret_cast<const float4*>(norm_w2 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        *reinterpret_cast<float4*>(out2 + tok_off + d4) = make_float4(
+            mix2.x * inv2 * nw2.x, mix2.y * inv2 * nw2.y, mix2.z * inv2 * nw2.z, mix2.w * inv2 * nw2.w);
+    }
+}
+
+__global__ __launch_bounds__(1024)
+void rmsnorm_f32_f4_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int M, int H, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int d4 = tid << 2;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+
+    const float4 v = *reinterpret_cast<const float4*>(x + tok_off + d4);
+    float sq = warp_reduce_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
+    __shared__ float s_red[32];
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = warp_reduce_sum((lane < nwarps) ? s_red[lane] : 0.0f);
+        if (lane == 0) s_red[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    const float inv = s_red[0];
+    const float4 nw = w ? *reinterpret_cast<const float4*>(w + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    *reinterpret_cast<float4*>(out + tok_off + d4) = make_float4(
+        v.x * inv * nw.x, v.y * inv * nw.y, v.z * inv * nw.z, v.w * inv * nw.w);
 }
 
 __global__ __launch_bounds__(256)
@@ -810,10 +1010,11 @@ void gdp_compute_gates_kernel(
     }
 }
 
-// Fast register-resident GDP recurrence for DK=128, DV=64, num_householder <= 8.
-// Grid: (H_V), Block: 128 threads (4 warps x 16 DV-rows x 32 lanes of float4 across DK=128).
+// Fast Split-DV register-resident GDP recurrence for DK=128, DV=64, num_householder <= 8.
+// Grid: (H_V * 4) = 96 CTAs (saturates all 96 CUs on RX 7900 XTX & 128+ SMs on RTX 4090/5090!).
+// Block: 256 threads (8 warps = 16 half-warps; 16 DV-rows/CTA, 8 state floats = 2 float4/thread!).
 // State layout: [H_V, DV, DK] FP32.
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void gdp_recurrence_h3_dk128_dv64_kernel(
     const float* __restrict__ qkv_convolved,
     const float* __restrict__ g_f32,
@@ -826,149 +1027,111 @@ void gdp_recurrence_h3_dk128_dv64_kernel(
 {
     constexpr int DK = 128;
     constexpr int DV = 64;
-    constexpr int ROWS_PER_WARP = 16; // 64 / 4 warps
+    constexpr int DV_SPLITS = 4;
+    constexpr int ROWS_PER_CTA = DV / DV_SPLITS; // 16 DV rows per CTA
     constexpr int MAX_R = 8;
 
-    const int h = blockIdx.x;
+    const int h = blockIdx.x >> 2;
+    const int s = blockIdx.x & 3;
     if (h >= H_V) {
         return;
     }
     const int h_qk = (h * H_QK) / H_V;
+    const int i_base = s * ROWS_PER_CTA;
 
-    const int tid = threadIdx.x; // 0..127
-    const int warp = tid >> 5;   // 0..3
-    const int lane = tid & 31;   // 0..31
-    const int i_base = warp * ROWS_PER_WARP;
-    const int j0 = lane * 4;
+    const int tid = threadIdx.x;   // 0..255
+    const int warp = tid >> 5;     // 0..7
+    const int lane = tid & 31;     // 0..31
+    const int row_local = tid >> 4; // 0..15 (1 half-warp per DV row)
+    const int ln = tid & 15;        // 0..15 (lane within half-warp)
+    const int c0 = ln << 3;         // 0, 8, ..., 120 (8 DK floats per thread)
+    const int dv_row = i_base + row_local;
 
     const size_t q_dim = static_cast<size_t>(H_QK) * DK;
     const size_t k_dim = static_cast<size_t>(H_QK) * num_householder * DK;
     const size_t v_dim = static_cast<size_t>(H_V) * num_householder * DV;
     const size_t qkv_dim = q_dim + k_dim + v_dim;
 
-    float* s_head = state_f32 + static_cast<size_t>(h) * (DV * DK);
-    float4 s_reg[ROWS_PER_WARP];
-#pragma unroll
-    for (int r = 0; r < ROWS_PER_WARP; ++r) {
-        const float* sp = s_head + static_cast<size_t>(i_base + r) * DK + j0;
-        s_reg[r] = make_float4(sp[0], sp[1], sp[2], sp[3]);
-    }
+    float* s_row = state_f32 + (static_cast<size_t>(h) * DV + dv_row) * DK + c0;
+    float4 s0 = *reinterpret_cast<const float4*>(s_row);
+    float4 s1 = *reinterpret_cast<const float4*>(s_row + 4);
 
     __shared__ alignas(16) float s_q[DK];
     __shared__ alignas(16) float s_k[MAX_R][DK];
-    __shared__ float s_red[4][1 + MAX_R];
-    __shared__ float s_inv[1 + MAX_R];
 
     constexpr float INV_SQRT_DK = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
 
     for (int m = 0; m < M; ++m) {
         const float* row = qkv_convolved + static_cast<size_t>(m) * qkv_dim;
 
-        // 1. Load & L2-normalize q and k[0..R-1]
-        const float qv = row[static_cast<size_t>(h_qk) * DK + tid];
-        float q_sq = warp_reduce_sum(qv * qv);
-        if (lane == 0) {
-            s_red[warp][0] = q_sq;
-        }
-
-        float kv_u[MAX_R];
-        for (int u = 0; u < num_householder; ++u) {
-            const float kv = row[q_dim + (static_cast<size_t>(h_qk) * num_householder + u) * DK + tid];
-            kv_u[u] = kv;
-            const float k_sq = warp_reduce_sum(kv * kv);
-            if (lane == 0) {
-                s_red[warp][1 + u] = k_sq;
-            }
-        }
-        __syncthreads();
-
-        if (tid <= num_householder) {
-            const float tot = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
-            float inv = rsqrtf(tot + 1e-6f);
-            if (tid == 0) {
+        // 1. Parallel 1-warp L2-normalization of q (warp 0) and k[0..R-1] (warps 1..R):
+        //    Each warp processes all 128 floats (32 lanes x float4) -> ZERO cross-warp shared reduction!
+        for (int vec = warp; vec <= num_householder; vec += 8) {
+            const float* src = (vec == 0)
+                ? (row + static_cast<size_t>(h_qk) * DK + (lane << 2))
+                : (row + q_dim + (static_cast<size_t>(h_qk) * num_householder + (vec - 1)) * DK + (lane << 2));
+            const float4 v = *reinterpret_cast<const float4*>(src);
+            float sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+            sq = warp_allreduce_sum(sq);
+            float inv = rsqrtf(sq + 1e-6f);
+            if (vec == 0) {
                 inv *= INV_SQRT_DK;
             }
-            s_inv[tid] = inv;
+            const float4 vn = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+            float* dst = (vec == 0) ? (s_q + (lane << 2)) : (s_k[vec - 1] + (lane << 2));
+            *reinterpret_cast<float4*>(dst) = vn;
         }
         __syncthreads();
 
-        s_q[tid] = qv * s_inv[0];
-        for (int u = 0; u < num_householder; ++u) {
-            s_k[u][tid] = kv_u[u] * s_inv[1 + u];
-        }
-        __syncthreads();
-
-        // 2. Householder recurrence (zero __syncthreads inside!)
+        // 2. Decay state once + Householder reflections (zero __syncthreads inside!)
         const float g_exp = __expf(g_f32[static_cast<size_t>(m) * H_V + h]);
-        const float4 q4 = *reinterpret_cast<const float4*>(&s_q[j0]);
+        s0.x *= g_exp; s0.y *= g_exp; s0.z *= g_exp; s0.w *= g_exp;
+        s1.x *= g_exp; s1.y *= g_exp; s1.z *= g_exp; s1.w *= g_exp;
 
         for (int u = 0; u < num_householder; ++u) {
-            const float4 k4 = *reinterpret_cast<const float4*>(&s_k[u][j0]);
+            const float4 k0 = *reinterpret_cast<const float4*>(&s_k[u][c0]);
+            const float4 k1 = *reinterpret_cast<const float4*>(&s_k[u][c0 + 4]);
             const float beta_u = beta_f32[(static_cast<size_t>(m) * H_V + h) * num_householder + u];
-            const float* v_ptr = row + q_dim + k_dim +
-                (static_cast<size_t>(h) * num_householder + u) * DV + i_base;
-            const float v_local = (lane < ROWS_PER_WARP) ? v_ptr[lane] : 0.0f;
+            const float v_target = row[q_dim + k_dim + (static_cast<size_t>(h) * num_householder + u) * DV + dv_row];
 
-            if (u == 0) {
-#pragma unroll
-                for (int r = 0; r < ROWS_PER_WARP; ++r) {
-                    s_reg[r].x *= g_exp;
-                    s_reg[r].y *= g_exp;
-                    s_reg[r].z *= g_exp;
-                    s_reg[r].w *= g_exp;
-                }
-            }
-
-#pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; ++r) {
-                float v_pred = fmaf(s_reg[r].x, k4.x,
-                               fmaf(s_reg[r].y, k4.y,
-                               fmaf(s_reg[r].z, k4.z, s_reg[r].w * k4.w)));
-                v_pred = warp_allreduce_sum(v_pred);
-                const float v_target = __shfl_sync(0xFFFFFFFFu, v_local, r);
-                const float dv = beta_u * (v_target - v_pred);
-                s_reg[r].x = fmaf(dv, k4.x, s_reg[r].x);
-                s_reg[r].y = fmaf(dv, k4.y, s_reg[r].y);
-                s_reg[r].z = fmaf(dv, k4.z, s_reg[r].z);
-                s_reg[r].w = fmaf(dv, k4.w, s_reg[r].w);
-            }
+            float v_pred = fmaf(s0.x, k0.x, fmaf(s0.y, k0.y, fmaf(s0.z, k0.z, s0.w * k0.w)))
+                         + fmaf(s1.x, k1.x, fmaf(s1.y, k1.y, fmaf(s1.z, k1.z, s1.w * k1.w)));
+            v_pred = half_warp_allreduce_sum(v_pred);
+            const float dv = beta_u * (v_target - v_pred);
+            s0.x = fmaf(dv, k0.x, s0.x);
+            s0.y = fmaf(dv, k0.y, s0.y);
+            s0.z = fmaf(dv, k0.z, s0.z);
+            s0.w = fmaf(dv, k0.w, s0.w);
+            s1.x = fmaf(dv, k1.x, s1.x);
+            s1.y = fmaf(dv, k1.y, s1.y);
+            s1.z = fmaf(dv, k1.z, s1.z);
+            s1.w = fmaf(dv, k1.w, s1.w);
         }
 
         // 3. Output query projection after final Householder reflection
-#pragma unroll
-        for (int r = 0; r < ROWS_PER_WARP; ++r) {
-            float op = fmaf(s_reg[r].x, q4.x,
-                       fmaf(s_reg[r].y, q4.y,
-                       fmaf(s_reg[r].z, q4.z, s_reg[r].w * q4.w)));
-            op = warp_reduce_sum(op);
-            if (lane == 0) {
-                out_f32[(static_cast<size_t>(m) * H_V + h) * DV + i_base + r] = op;
-            }
+        const float4 q0 = *reinterpret_cast<const float4*>(&s_q[c0]);
+        const float4 q1 = *reinterpret_cast<const float4*>(&s_q[c0 + 4]);
+        float op = fmaf(s0.x, q0.x, fmaf(s0.y, q0.y, fmaf(s0.z, q0.z, s0.w * q0.w)))
+                 + fmaf(s1.x, q1.x, fmaf(s1.y, q1.y, fmaf(s1.z, q1.z, s1.w * q1.w)));
+        op = half_warp_allreduce_sum(op);
+        if (ln == 0) {
+            out_f32[(static_cast<size_t>(m) * H_V + h) * DV + dv_row] = op;
         }
 
         // 4. Optional rollback snapshot for speculative verification (m < M - 1)
         if (state_hist && m < M - 1) {
-            float* sh = state_hist + static_cast<size_t>(m) * hist_stride + static_cast<size_t>(h) * (DV * DK);
-#pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; ++r) {
-                float* shp = sh + static_cast<size_t>(i_base + r) * DK + j0;
-                shp[0] = s_reg[r].x;
-                shp[1] = s_reg[r].y;
-                shp[2] = s_reg[r].z;
-                shp[3] = s_reg[r].w;
-            }
+            float* shp = state_hist + static_cast<size_t>(m) * hist_stride
+                       + (static_cast<size_t>(h) * DV + dv_row) * DK + c0;
+            *reinterpret_cast<float4*>(shp)     = s0;
+            *reinterpret_cast<float4*>(shp + 4) = s1;
         }
-        __syncthreads();
+        if (m + 1 < M) {
+            __syncthreads();
+        }
     }
 
-#pragma unroll
-    for (int r = 0; r < ROWS_PER_WARP; ++r) {
-        float* sp = s_head + static_cast<size_t>(i_base + r) * DK + j0;
-        sp[0] = s_reg[r].x;
-        sp[1] = s_reg[r].y;
-        sp[2] = s_reg[r].z;
-        sp[3] = s_reg[r].w;
-    }
+    *reinterpret_cast<float4*>(s_row)     = s0;
+    *reinterpret_cast<float4*>(s_row + 4) = s1;
 }
 
 // General fallback GDP recurrence supporting arbitrary DK, DV, num_householder.
@@ -3899,8 +4062,17 @@ void launch_wide_res_read_rmsnorm(
     if (M <= 0 || H <= 0 || num_res <= 0) {
         return;
     }
-    wide_res_read_rmsnorm_kernel<<<M, 256, 0, stream>>>(
-        streams, read_logit, norm_w, out, M, H, num_res, eps);
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
+        (norm_w == nullptr || (reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0u);
+    if (aligned16 && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        wide_res_read_rmsnorm_f4_kernel<<<M, H >> 2, 0, stream>>>(
+            streams, read_logit, norm_w, out, M, H, num_res, eps);
+    } else {
+        wide_res_read_rmsnorm_kernel<<<M, 256, 0, stream>>>(
+            streams, read_logit, norm_w, out, M, H, num_res, eps);
+    }
 }
 
 void launch_wide_res_write(
@@ -3941,10 +4113,25 @@ void launch_wide_res_write_and_dual_read_rmsnorm(
     if (M <= 0 || H <= 0 || num_res <= 0) {
         return;
     }
-    wide_res_write_and_dual_read_rmsnorm_kernel<<<M, 256, 0, stream>>>(
-        streams, update, extra_update, write_logit, retention_logit, max_forget,
-        read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-        M, H, num_res, eps);
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out1) & 15u) == 0u) &&
+        (update == nullptr || (reinterpret_cast<uintptr_t>(update) & 15u) == 0u) &&
+        (extra_update == nullptr || (reinterpret_cast<uintptr_t>(extra_update) & 15u) == 0u) &&
+        (norm_w1 == nullptr || (reinterpret_cast<uintptr_t>(norm_w1) & 15u) == 0u) &&
+        (out2 == nullptr || (reinterpret_cast<uintptr_t>(out2) & 15u) == 0u) &&
+        (norm_w2 == nullptr || (reinterpret_cast<uintptr_t>(norm_w2) & 15u) == 0u);
+    if (aligned16 && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        wide_res_write_and_dual_read_rmsnorm_f4_kernel<<<M, H >> 2, 0, stream>>>(
+            streams, update, extra_update, write_logit, retention_logit, max_forget,
+            read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
+            M, H, num_res, eps);
+    } else {
+        wide_res_write_and_dual_read_rmsnorm_kernel<<<M, 256, 0, stream>>>(
+            streams, update, extra_update, write_logit, retention_logit, max_forget,
+            read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
+            M, H, num_res, eps);
+    }
 }
 
 void launch_clamped_relu2_inplace(
@@ -3970,7 +4157,15 @@ void launch_rmsnorm_f32(
     if (M <= 0 || H <= 0) {
         return;
     }
-    rmsnorm_f32_kernel<<<M, 256, 0, stream>>>(x, w, out, M, H, eps);
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
+        (w == nullptr || (reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
+    if (aligned16 && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        rmsnorm_f32_f4_kernel<<<M, H >> 2, 0, stream>>>(x, w, out, M, H, eps);
+    } else {
+        rmsnorm_f32_kernel<<<M, 256, 0, stream>>>(x, w, out, M, H, eps);
+    }
 }
 
 void launch_layernorm_f32(
@@ -4061,7 +4256,7 @@ void launch_gdp_recurrence_h3(
         return;
     }
     if (DK == 128 && DV == 64 && num_householder <= 8) {
-        gdp_recurrence_h3_dk128_dv64_kernel<<<H_V, 128, 0, stream>>>(
+        gdp_recurrence_h3_dk128_dv64_kernel<<<H_V * 4, 256, 0, stream>>>(
             qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
             M, H_QK, H_V, num_householder, state_hist, hist_stride);
     } else {

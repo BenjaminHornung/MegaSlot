@@ -284,6 +284,7 @@ struct Exl3MultiProj6 {
     const Exl3Linear* w[4] = {nullptr, nullptr, nullptr, nullptr};
     float* y_f32[4]        = {nullptr, nullptr, nullptr, nullptr};
     half*  y_f16[4]        = {nullptr, nullptr, nullptr, nullptr};
+    int    y_row_stride[4] = {0, 0, 0, 0}; // optional custom row stride (0 = w[i]->out_features)
     int count = 0;
 
     // Optional fused M=1 causal conv1d (k=4, state=3) + SiLU on projection 0 (GDN qkv):
@@ -302,12 +303,39 @@ void launch_exl3_multi_linear_6bit(
     int nt_override = -1
 );
 
+// Portable CUDA+HIP single-output EXL3 linear taking FP32 input directly (1-kernel fused LDS-WHT-in + GEMV + WHT-out when eligible!).
+void launch_exl3_linear_f32(
+    const float* x_f32,
+    void* scratch,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    int nt_override = -1
+);
+
 // Portable CUDA+HIP fused multi-output EXL3 linear taking FP32 input directly (zero f32->f16 launch!).
 // Supports uniform bit-width (1..8b) across count in 1..4 projections sharing x_f32[M, K].
 void launch_exl3_multi_linear_f32(
     const float* x_f32,
     void* scratch,
     const Exl3MultiProj6& spec,
+    int M,
+    cudaStream_t stream,
+    int nt_override = -1
+);
+
+// Portable CUDA+HIP fused EXL3 FFN (SharedExp / Dense) for M <= 8:
+// w1 GEMV -> WHT128 -> *w1.svh -> ClampedReLU2(clamp_scale) -> *w2.suh -> WHT128 -> a1_rot_f16 -> w2 GEMV -> y_f32!
+// Eliminates intermediate f32 buffer round-trip, clamped_relu2 launch, w1 reduce launch, w2 input-WHT launch, and w2 reduce launch!
+void launch_exl3_ffn_clamped_relu2_f32(
+    const float* x_f32,
+    void* scratch,
+    const Exl3Linear& w1,
+    const Exl3Linear& w2,
+    float clamp_scale,
+    float* y_f32,
     int M,
     cudaStream_t stream,
     int nt_override = -1

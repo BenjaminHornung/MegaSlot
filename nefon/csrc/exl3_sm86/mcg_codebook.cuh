@@ -30,9 +30,10 @@ static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) =
 #endif
 
 // Decode two 16-bit trellis states using EXL3 mul1 codebook -> half2 (bit-exact with ExLlamaV3).
-__device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
-    uint32_t x0 = (w0 & 0xFFFFu) * EXL3_MUL1_CONST;
-    uint32_t x1 = (w1 & 0xFFFFu) * EXL3_MUL1_CONST;
+// Fast variant when caller guarantees w0, w1 are already zero-extended 16-bit values (<= 0xFFFFu).
+__device__ __forceinline__ half2 decode_mul1_2_u16(uint32_t w0, uint32_t w1) {
+    uint32_t x0 = w0 * EXL3_MUL1_CONST;
+    uint32_t x1 = w1 * EXL3_MUL1_CONST;
     uint32_t sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
     uint32_t sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
     uint32_t h01  = __byte_perm(sum0, sum1, 0x5410u);
@@ -41,6 +42,10 @@ __device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
     return __hfma2(*reinterpret_cast<const half2*>(&h01),
                    *reinterpret_cast<const half2*>(&ki),
                    *reinterpret_cast<const half2*>(&kb));
+}
+
+__device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
+    return decode_mul1_2_u16(w0 & 0xFFFFu, w1 & 0xFFFFu);
 }
 
 // Single-value EXL3 mul1 decode (used by PLE tail-biting ring dequant).
@@ -121,10 +126,10 @@ __device__ __forceinline__ void dq8_mul1_4bit_reg_mma_a(
     HF_BFE16_IMM(w1, s, 4);
     w0 = __byte_perm(s, 0u, 0x7721u);
 
-    half2 f00 = decode_mul1_2(w0, w1);
-    half2 f01 = decode_mul1_2(w2, w3);
-    half2 f10 = decode_mul1_2(w4, w5);
-    half2 f11 = decode_mul1_2(w6, w7);
+    half2 f00 = decode_mul1_2_u16(w0, w1);
+    half2 f01 = decode_mul1_2_u16(w2, w3);
+    half2 f10 = decode_mul1_2_u16(w4, w5);
+    half2 f11 = decode_mul1_2_u16(w6, w7);
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -155,10 +160,10 @@ __device__ __forceinline__ void dq8_mul1_6bit_vara_mma_a(
     HF_BFE16_IMM(w1, mid, 4);
     HF_BFE16_IMM(w0, mid, 10);
 
-    half2 f00 = decode_mul1_2(w0, w1);
-    half2 f01 = decode_mul1_2(w2, w3);
-    half2 f10 = decode_mul1_2(w4, w5);
-    half2 f11 = decode_mul1_2(w6, w7);
+    half2 f00 = decode_mul1_2_u16(w0, w1);
+    half2 f01 = decode_mul1_2_u16(w2, w3);
+    half2 f10 = decode_mul1_2_u16(w4, w5);
+    half2 f11 = decode_mul1_2_u16(w6, w7);
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -194,10 +199,10 @@ __device__ __forceinline__ void dq8_mul1_6bit_reg_mma_a(
     HF_BFE16_IMM(w1, mid, 4);
     HF_BFE16_IMM(w0, mid, 10);
 
-    half2 f00 = decode_mul1_2(w0, w1);
-    half2 f01 = decode_mul1_2(w2, w3);
-    half2 f10 = decode_mul1_2(w4, w5);
-    half2 f11 = decode_mul1_2(w6, w7);
+    half2 f00 = decode_mul1_2_u16(w0, w1);
+    half2 f01 = decode_mul1_2_u16(w2, w3);
+    half2 f10 = decode_mul1_2_u16(w4, w5);
+    half2 f11 = decode_mul1_2_u16(w6, w7);
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -219,10 +224,10 @@ __device__ __forceinline__ void dq8_mul1_1bit_decode(
     HF_BFE16_IMM(w2, val, 5);
     HF_BFE16_IMM(w1, val, 6);
     HF_BFE16_IMM(w0, val, 7);
-    half2 f00 = decode_mul1_2(w0, w1);
-    half2 f01 = decode_mul1_2(w2, w3);
-    half2 f10 = decode_mul1_2(w4, w5);
-    half2 f11 = decode_mul1_2(w6, w7);
+    half2 f00 = decode_mul1_2_u16(w0, w1);
+    half2 f01 = decode_mul1_2_u16(w2, w3);
+    half2 f10 = decode_mul1_2_u16(w4, w5);
+    half2 f11 = decode_mul1_2_u16(w6, w7);
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
@@ -268,10 +273,10 @@ __device__ __forceinline__ void dq8_mul1_2bit_decode(
     HF_BFE16_IMM(w2, val, 10);
     HF_BFE16_IMM(w1, val, 12);
     HF_BFE16_IMM(w0, val, 14);
-    half2 f00 = decode_mul1_2(w0, w1);
-    half2 f01 = decode_mul1_2(w2, w3);
-    half2 f10 = decode_mul1_2(w4, w5);
-    half2 f11 = decode_mul1_2(w6, w7);
+    half2 f00 = decode_mul1_2_u16(w0, w1);
+    half2 f01 = decode_mul1_2_u16(w2, w3);
+    half2 f10 = decode_mul1_2_u16(w4, w5);
+    half2 f11 = decode_mul1_2_u16(w6, w7);
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
@@ -325,10 +330,10 @@ __device__ __forceinline__ void dq8_mul1_3bit_reg_mma_a(
     HF_BFE16_IMM(w2, lo, 15);
     w1 = s & 0xFFFFu;
     HF_BFE16_IMM(w0, s, 3);
-    half2 f00 = decode_mul1_2(w0, w1);
-    half2 f01 = decode_mul1_2(w2, w3);
-    half2 f10 = decode_mul1_2(w4, w5);
-    half2 f11 = decode_mul1_2(w6, w7);
+    half2 f00 = decode_mul1_2_u16(w0, w1);
+    half2 f01 = decode_mul1_2_u16(w2, w3);
+    half2 f10 = decode_mul1_2_u16(w4, w5);
+    half2 f11 = decode_mul1_2_u16(w6, w7);
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
@@ -870,29 +875,42 @@ __device__ __forceinline__ uint32_t dq5_fshift(uint32_t b, uint32_t a, uint32_t 
     return static_cast<uint32_t>(((static_cast<uint64_t>(a) << 32) | b) >> shift);
 }
 
+__device__ __forceinline__ void dq8_mul1_5bit_from_regs(
+    uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1,
+    const Dq5LaneMeta& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t sh0 = m.sh[0];
+    const uint32_t sh1 = m.sh[1];
+    const uint32_t w0 = dq5_fshift(hi0, lo0, sh0 + 15u) & 0xFFFFu;
+    const uint32_t w1 = dq5_fshift(hi0, lo0, sh0 + 10u) & 0xFFFFu;
+    const uint32_t w2 = dq5_fshift(hi0, lo0, sh0 +  5u) & 0xFFFFu;
+    const uint32_t w3 = dq5_fshift(hi0, lo0, sh0)       & 0xFFFFu;
+    const uint32_t w4 = dq5_fshift(hi1, lo1, sh1 + 15u) & 0xFFFFu;
+    const uint32_t w5 = dq5_fshift(hi1, lo1, sh1 + 10u) & 0xFFFFu;
+    const uint32_t w6 = dq5_fshift(hi1, lo1, sh1 +  5u) & 0xFFFFu;
+    const uint32_t w7 = dq5_fshift(hi1, lo1, sh1)       & 0xFFFFu;
+    const half2 f00 = decode_mul1_2_u16(w0, w1);
+    const half2 f01 = decode_mul1_2_u16(w2, w3);
+    const half2 f10 = decode_mul1_2_u16(w4, w5);
+    const half2 f11 = decode_mul1_2_u16(w6, w7);
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
 template <bool NT>
 __device__ __forceinline__ void dq8_mul1_5bit_mma_a(
     const uint32_t* __restrict__ tile_ptr,
     const Dq5LaneMeta& m,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
-    uint32_t w[8];
-    #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const uint32_t lo = ld_weight<NT>(tile_ptr + m.idx0[h]);
-        const uint32_t hi = ld_weight<NT>(tile_ptr + m.idx2[h]);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            w[h * 4 + i] = dq5_fshift(hi, lo, m.sh[h] + (3 - i) * 5) & 0xFFFFu;
-    }
-    const half2 f00 = decode_mul1_2(w[0], w[1]);
-    const half2 f01 = decode_mul1_2(w[2], w[3]);
-    const half2 f10 = decode_mul1_2(w[4], w[5]);
-    const half2 f11 = decode_mul1_2(w[6], w[7]);
-    a0 = *reinterpret_cast<const uint32_t*>(&f00);
-    a1 = *reinterpret_cast<const uint32_t*>(&f10);
-    a2 = *reinterpret_cast<const uint32_t*>(&f01);
-    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+    const uint32_t lo0 = ld_weight<NT>(tile_ptr + m.idx0[0]);
+    const uint32_t hi0 = ld_weight<NT>(tile_ptr + m.idx2[0]);
+    const uint32_t lo1 = ld_weight<NT>(tile_ptr + m.idx0[1]);
+    const uint32_t hi1 = ld_weight<NT>(tile_ptr + m.idx2[1]);
+    dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m, a0, a1, a2, a3);
 }
 
 // Vectorized K=8 decode: 1x coalesced 64-bit uint2 load + 1x warp shuffle
@@ -915,10 +933,10 @@ __device__ __forceinline__ void dq8_exl3_8bit_vara_mma_a(
     uint32_t w6 = (u2 >> 8) & 0xFFFFu;
     uint32_t w7 = u2 & 0xFFFFu;
 
-    half2 f00 = decode_mul1_2(w0, w1);
-    half2 f01 = decode_mul1_2(w2, w3);
-    half2 f10 = decode_mul1_2(w4, w5);
-    half2 f11 = decode_mul1_2(w6, w7);
+    half2 f00 = decode_mul1_2_u16(w0, w1);
+    half2 f01 = decode_mul1_2_u16(w2, w3);
+    half2 f10 = decode_mul1_2_u16(w4, w5);
+    half2 f11 = decode_mul1_2_u16(w6, w7);
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);

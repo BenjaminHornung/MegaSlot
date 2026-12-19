@@ -245,12 +245,27 @@ void launch_exl3_matrix_linear(
     int nt_override = -1);
 
 // Portable CUDA+HIP fused multi-output EXL3-v5 linear for 2..4 projections sharing x_f32[M, K].
+// Optional `y_row_stride[i]` (>0) overrides row stride for projection i (e.g. direct QKV pack on M=2..8!).
 void launch_exl3_matrix_linear_multi(
     const hf::Exl3Linear* const* weights,
     float* const* y_f32,
     int count,
     const float* x_f32,
     int M,
+    void* d_scratch,
+    cudaStream_t stream,
+    int nt_override = -1,
+    const int* y_row_stride = nullptr);
+
+// Portable CUDA+HIP fused EXL3-v5 FFN (SharedExp / Dense):
+// w1 -> WHT128 -> *w1.svh -> ClampedReLU2 -> *w2.suh -> WHT128 -> w2 -> y_f32 (3 launches instead of 7!).
+void launch_exl3_ffn_clamped_relu2(
+    const hf::Exl3Linear& w1,
+    const hf::Exl3Linear& w2,
+    const float* x_f32,
+    float* y_f32,
+    int M,
+    float clamp_scale,
     void* d_scratch,
     cudaStream_t stream,
     int nt_override = -1);
@@ -315,6 +330,18 @@ void launch_bf16_linear(
     int N,
     int K,
     bool add_to_y,
+    __nv_bfloat16* d_scratch_bf16,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    int nt_override = -1);
+
+// Fused pair of small BF16 linears sharing x_f32[M, K] (e.g. GDP w_decay [24,3072] + w_beta [72,3072] -> 96 CTAs = 1 full wave!).
+void launch_bf16_linear_pair(
+    const uint16_t* W0_bf16, int N0, float* y0_f32,
+    const uint16_t* W1_bf16, int N1, float* y1_f32,
+    const float* x_f32,
+    int M,
+    int K,
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,

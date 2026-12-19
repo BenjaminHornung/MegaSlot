@@ -170,6 +170,7 @@ public:
     bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }
     bool moe_stats_enabled() const { return moe_stats_enabled_; }
     bool is_exl3_mode() const noexcept { return exl3_mode_; }
+    bool is_full_vram_exl3() const noexcept { return exl3_mode_ && full_vram_exl3_; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
     // Synthetic 100%-VRAM EXL3-v5 initializer for GPU micro-benchmarks (zero disk I/O).
