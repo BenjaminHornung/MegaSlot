@@ -178,6 +178,35 @@ int main() {
         assert(parsed.tool_calls[0]["function"]["name"] == "get_weather");
     }
 
+    // 8. Flexible XML attribute quoting/spacing, self-closing value=, <parameter>, and JSON fallback
+    {
+        const std::string raw =
+            " to=write<|message|><atem:function_calls>\n"
+            "<atem:invoke name='write'>\n"
+            "<atem:parameter name='path'>index.html</atem:parameter>\n"
+            "<atem:parameter name = \"content\"><h1>Hello</h1></atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eom|>"
+            "<|start|>assistant to=write<|message|><atem:function_calls>\n"
+            "<atem:parameter name=\"path\" value=\"style.css\" />\n"
+            "<parameter name=\"content\">body {}</parameter>\n"
+            "</atem:function_calls><|eom|>"
+            "<|start|>assistant to=write<|message|>{\"path\":\"app.js\",\"content\":\"console.log(1)\"}<|eot|>";
+        const auto parsed = parse_muse_glimmer_response(raw);
+        assert(parsed.tool_calls.size() == 3);
+        auto a0 = nlohmann::json::parse(parsed.tool_calls[0]["function"]["arguments"].get<std::string>());
+        auto a1 = nlohmann::json::parse(parsed.tool_calls[1]["function"]["arguments"].get<std::string>());
+        auto a2 = nlohmann::json::parse(parsed.tool_calls[2]["function"]["arguments"].get<std::string>());
+        assert(parsed.tool_calls[0]["function"]["name"] == "write");
+        assert(a0["path"] == "index.html");
+        assert(a0["content"] == "<h1>Hello</h1>");
+        assert(parsed.tool_calls[1]["function"]["name"] == "write");
+        assert(a1["path"] == "style.css");
+        assert(a1["content"] == "body {}");
+        assert(parsed.tool_calls[2]["function"]["name"] == "write");
+        assert(a2["path"] == "app.js");
+        assert(a2["content"] == "console.log(1)");
+    }
+
     std::printf("[test_muse_glimmer_chat] ALL PASSED\n");
     return 0;
 }

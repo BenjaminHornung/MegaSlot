@@ -267,26 +267,115 @@ std::string unescape_xml_attr(std::string_view sv) {
     return s;
 }
 
-void parse_atem_calls(std::string_view body, nlohmann::json& tool_calls_out) {
+std::string extract_xml_attr(std::string_view tag, std::string_view attr_name) {
+    size_t pos = 0;
+    while (pos < tag.size()) {
+        size_t found = tag.find(attr_name, pos);
+        if (found == std::string_view::npos) return "";
+        if (found > 0 && tag[found - 1] != ' ' && tag[found - 1] != '\t' &&
+            tag[found - 1] != '\n' && tag[found - 1] != '\r') {
+            pos = found + attr_name.size();
+            continue;
+        }
+        size_t p = found + attr_name.size();
+        while (p < tag.size() && (tag[p] == ' ' || tag[p] == '\t' || tag[p] == '\n' || tag[p] == '\r')) ++p;
+        if (p >= tag.size() || tag[p] != '=') {
+            pos = found + attr_name.size();
+            continue;
+        }
+        ++p;
+        while (p < tag.size() && (tag[p] == ' ' || tag[p] == '\t' || tag[p] == '\n' || tag[p] == '\r')) ++p;
+        if (p >= tag.size() || (tag[p] != '"' && tag[p] != '\'')) {
+            pos = found + attr_name.size();
+            continue;
+        }
+        char quote = tag[p++];
+        size_t q_end = tag.find(quote, p);
+        if (q_end == std::string_view::npos) return "";
+        return unescape_xml_attr(tag.substr(p, q_end - p));
+    }
+    return "";
+}
+
+void parse_atem_params(std::string_view inv_body, nlohmann::json& args) {
+    size_t ppos = 0;
+    while (ppos < inv_body.size()) {
+        size_t ps_atem = inv_body.find("<atem:parameter", ppos);
+        size_t ps_plain = inv_body.find("<parameter", ppos);
+        size_t ps = std::min(ps_atem, ps_plain);
+        if (ps == std::string_view::npos) break;
+
+        const bool is_atem = (ps == ps_atem);
+        const std::string_view close_tag = is_atem ? std::string_view("</atem:parameter>") : std::string_view("</parameter>");
+
+        size_t pe = inv_body.find('>', ps);
+        if (pe == std::string_view::npos) break;
+
+        std::string_view ptag = inv_body.substr(ps, pe - ps);
+        const bool self_closing = (!ptag.empty() && ptag.back() == '/');
+        std::string param_name = extract_xml_attr(ptag, "name");
+
+        size_t pc = std::string_view::npos;
+        std::string val_str;
+        if (self_closing) {
+            val_str = extract_xml_attr(ptag, "value");
+            ppos = pe + 1;
+        } else {
+            pc = inv_body.find(close_tag, pe + 1);
+            if (pc == std::string_view::npos && is_atem) {
+                // Fallback if model closed <atem:parameter> with </parameter>
+                size_t pc_plain = inv_body.find("</parameter>", pe + 1);
+                if (pc_plain != std::string_view::npos) {
+                    val_str = std::string(inv_body.substr(pe + 1, pc_plain - (pe + 1)));
+                    ppos = pc_plain + 12;
+                } else {
+                    val_str = std::string(inv_body.substr(pe + 1));
+                    ppos = inv_body.size();
+                }
+            } else if (pc == std::string_view::npos) {
+                val_str = std::string(inv_body.substr(pe + 1));
+                ppos = inv_body.size();
+            } else {
+                val_str = std::string(inv_body.substr(pe + 1, pc - (pe + 1)));
+                ppos = pc + close_tag.size();
+            }
+        }
+
+        if (!param_name.empty()) {
+            if (val_str == "true") {
+                args[param_name] = true;
+            } else if (val_str == "false") {
+                args[param_name] = false;
+            } else if (val_str == "null") {
+                args[param_name] = nullptr;
+            } else if (!val_str.empty() && (val_str.front() == '{' || val_str.front() == '[')) {
+                try {
+                    args[param_name] = nlohmann::json::parse(val_str);
+                } catch (...) {
+                    args[param_name] = val_str;
+                }
+            } else {
+                args[param_name] = val_str;
+            }
+        }
+    }
+}
+
+void parse_atem_calls(std::string_view body, nlohmann::json& tool_calls_out, std::string_view default_fn_name = "") {
     static std::atomic<uint64_t> g_call_seq{0};
     size_t pos = 0;
+    bool found_invoke = false;
     while (true) {
         size_t inv_pos = body.find("<atem:invoke", pos);
         if (inv_pos == std::string_view::npos) break;
         size_t tag_end = body.find('>', inv_pos);
         if (tag_end == std::string_view::npos) break;
+        found_invoke = true;
 
-        std::string fn_name;
-        {
-            std::string_view tag = body.substr(inv_pos, tag_end - inv_pos);
-            size_t np = tag.find("name=\"");
-            if (np != std::string_view::npos) {
-                np += 6;
-                size_t nq = tag.find('"', np);
-                if (nq != std::string_view::npos) {
-                    fn_name = unescape_xml_attr(tag.substr(np, nq - np));
-                }
-            }
+        std::string_view tag = body.substr(inv_pos, tag_end - inv_pos);
+        std::string fn_name = extract_xml_attr(tag, "name");
+        if (fn_name.empty() && !default_fn_name.empty()) {
+            fn_name = std::string(default_fn_name);
         }
 
         size_t inv_close = body.find("</atem:invoke>", tag_end);
@@ -295,53 +384,7 @@ void parse_atem_calls(std::string_view body, nlohmann::json& tool_calls_out) {
             : body.substr(tag_end + 1, inv_close - (tag_end + 1));
 
         nlohmann::json args = nlohmann::json::object();
-        size_t ppos = 0;
-        while (true) {
-            size_t ps = inv_body.find("<atem:parameter", ppos);
-            if (ps == std::string_view::npos) break;
-            size_t pe = inv_body.find('>', ps);
-            if (pe == std::string_view::npos) break;
-
-            std::string param_name;
-            {
-                std::string_view ptag = inv_body.substr(ps, pe - ps);
-                size_t np = ptag.find("name=\"");
-                if (np != std::string_view::npos) {
-                    np += 6;
-                    size_t nq = ptag.find('"', np);
-                    if (nq != std::string_view::npos) {
-                        param_name = unescape_xml_attr(ptag.substr(np, nq - np));
-                    }
-                }
-            }
-
-            size_t pc = inv_body.find("</atem:parameter>", pe);
-            std::string_view val_sv = (pc == std::string_view::npos)
-                ? inv_body.substr(pe + 1)
-                : inv_body.substr(pe + 1, pc - (pe + 1));
-
-            if (!param_name.empty()) {
-                std::string val_str(val_sv);
-                if (val_str == "true") {
-                    args[param_name] = true;
-                } else if (val_str == "false") {
-                    args[param_name] = false;
-                } else if (val_str == "null") {
-                    args[param_name] = nullptr;
-                } else if (!val_str.empty() && (val_str.front() == '{' || val_str.front() == '[')) {
-                    try {
-                        args[param_name] = nlohmann::json::parse(val_str);
-                    } catch (...) {
-                        args[param_name] = val_str;
-                    }
-                } else {
-                    args[param_name] = val_str;
-                }
-            }
-
-            if (pc == std::string_view::npos) break;
-            ppos = pc + 17; // strlen("</atem:parameter>")
-        }
+        parse_atem_params(inv_body, args);
 
         if (!fn_name.empty()) {
             uint64_t seq = ++g_call_seq;
@@ -354,6 +397,19 @@ void parse_atem_calls(std::string_view body, nlohmann::json& tool_calls_out) {
 
         if (inv_close == std::string_view::npos) break;
         pos = inv_close + 14; // strlen("</atem:invoke>")
+    }
+
+    if (!found_invoke && !default_fn_name.empty()) {
+        nlohmann::json args = nlohmann::json::object();
+        parse_atem_params(body, args);
+        if (!args.empty()) {
+            uint64_t seq = ++g_call_seq;
+            tool_calls_out.push_back({
+                {"id", "call_muse_" + std::to_string(seq)},
+                {"type", "function"},
+                {"function", {{"name", std::string(default_fn_name)}, {"arguments", args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}}}
+            });
+        }
     }
 }
 
@@ -558,12 +614,39 @@ ParsedMuseGlimmerResponse parse_muse_glimmer_response(std::string_view raw_text)
             if (!res.reasoning_content.empty()) res.reasoning_content += "\n";
             append_clean_streaming(res.reasoning_content, body);
         } else {
-            size_t atem_pos = body.find("<atem:");
+            size_t atem_pos = std::min(body.find("<atem:"), body.find("<parameter"));
+            const bool is_tool_recipient = (recipient != "user" && recipient != "commentary");
             if (atem_pos != std::string_view::npos) {
                 append_clean_streaming(res.content, body.substr(0, atem_pos));
-                parse_atem_calls(body.substr(atem_pos), res.tool_calls);
-            } else if (recipient == "user" || recipient == "commentary") {
-                append_clean_streaming(res.content, body);
+                parse_atem_calls(body.substr(atem_pos), res.tool_calls,
+                                 is_tool_recipient ? std::string_view(recipient) : std::string_view(""));
+            } else if (is_tool_recipient) {
+                std::string_view trimmed = body;
+                while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\n' || trimmed.front() == '\r' || trimmed.front() == '\t')) {
+                    trimmed.remove_prefix(1);
+                }
+                while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\n' || trimmed.back() == '\r' || trimmed.back() == '\t')) {
+                    trimmed.remove_suffix(1);
+                }
+                bool parsed_json = false;
+                if (!trimmed.empty() && trimmed.front() == '{' && body_end != std::string_view::npos) {
+                    try {
+                        auto j = nlohmann::json::parse(trimmed);
+                        if (j.is_object()) {
+                            static std::atomic<uint64_t> g_json_call_seq{0};
+                            uint64_t seq = ++g_json_call_seq;
+                            res.tool_calls.push_back({
+                                {"id", "call_muse_j" + std::to_string(seq)},
+                                {"type", "function"},
+                                {"function", {{"name", recipient}, {"arguments", j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}}}
+                            });
+                            parsed_json = true;
+                        }
+                    } catch (...) {}
+                }
+                if (!parsed_json) {
+                    append_clean_streaming(res.content, body);
+                }
             } else {
                 append_clean_streaming(res.content, body);
             }
