@@ -40,8 +40,10 @@ static dsv41::Dsv41HttpServer* g_dsv41_server = nullptr;
 #endif
 static volatile sig_atomic_t g_signal_count = 0;
 static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_last_sig = SIGINT;
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
+    g_last_sig = sig;
     g_stop_requested = 1;
     if (g_signal_count >= 2) {
         _exit(128 + sig);
@@ -54,9 +56,13 @@ struct SignalWatcher {
     SignalWatcher() {
         th = std::thread([this]() {
             bool stopped = false;
+            std::chrono::steady_clock::time_point stop_at{};
             while (!done.load(std::memory_order_relaxed)) {
                 if (!stopped && g_stop_requested) {
                     stopped = true;
+                    stop_at = std::chrono::steady_clock::now();
+                    std::fprintf(stderr, "\n[nefon-serve] Shutting down (signal %d)...\n",
+                                 static_cast<int>(g_last_sig));
                     if (g_server) g_server->stop();
                     if (g_inkling2_server) g_inkling2_server->stop();
                     if (g_qwen4exp_server) g_qwen4exp_server->stop();
@@ -64,6 +70,10 @@ struct SignalWatcher {
 #if defined(NEFON_HAS_DSV41)
                     if (g_dsv41_server) g_dsv41_server->stop();
 #endif
+                } else if (stopped &&
+                           std::chrono::steady_clock::now() - stop_at >= std::chrono::seconds(2)) {
+                    std::fprintf(stderr, "[nefon-serve] Shutdown timeout reached; forcing exit.\n");
+                    _exit(128 + static_cast<int>(g_last_sig));
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }

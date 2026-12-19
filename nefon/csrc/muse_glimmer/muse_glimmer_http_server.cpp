@@ -261,6 +261,9 @@ MuseGlimmerHttpServer::MuseGlimmerHttpServer(
 
 MuseGlimmerHttpServer::~MuseGlimmerHttpServer() {
     stop();
+    if (batch_thread_.joinable()) {
+        batch_thread_.join();
+    }
 }
 
 void MuseGlimmerHttpServer::stop() {
@@ -1358,6 +1361,7 @@ void MuseGlimmerHttpServer::run() {
                 std::string sent_content;
 
                 const auto gr = run_generation(rid, prompt_ids, params, rng, [&](int64_t tok_id) -> bool {
+                    if (svr_ && !svr_->is_running()) return false;
                     raw_acc += tok_.decode_one(tok_id, false);
                     const auto parsed = parse_muse_glimmer_response(raw_acc);
 
