@@ -1,5 +1,6 @@
 #include "nemochonk_quant.cuh"
 #include "nemochonk_q4_trunk.cuh"
+#include "exl3_sm86/mcg_codebook.cuh"
 #include "nontemporal_load.cuh"
 #include "kernel_contract.cuh"
 #include "arena_allocator.cuh"
@@ -1893,6 +1894,42 @@ void launch_f32_to_f16(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+__global__ __launch_bounds__(256)
+void nemochonk_wht128_in_f32_to_f16_kernel(
+    const float* __restrict__ x_f32,
+    const half* __restrict__ suh,
+    half* __restrict__ x_rot,
+    int M,
+    int K)
+{
+    const int k_blocks = K >> 7;
+    const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_g >= M * k_blocks) return;
+
+    const int m = warp_g / k_blocks;
+    const int kb = warp_g - m * k_blocks;
+    const int lane = threadIdx.x & 31;
+    const int col = (kb << 7) + (lane << 2);
+
+    const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + col);
+    const uint2 sv = *reinterpret_cast<const uint2*>(suh + col);
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+
+    float v0 = xf.x * __low2float(s0);
+    float v1 = xf.y * __high2float(s0);
+    float v2 = xf.z * __low2float(s1);
+    float v3 = xf.w * __high2float(s1);
+    hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 out_v;
+    const half2 o0 = __floats2half2_rn(v0, v1);
+    const half2 o1 = __floats2half2_rn(v2, v3);
+    out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(x_rot + static_cast<size_t>(m) * K + col) = out_v;
+}
+
 void launch_exl3_matrix_linear(
     const hf::Exl3Linear& w,
     const float* x_f32,
@@ -1917,9 +1954,6 @@ void launch_exl3_matrix_linear(
 
     uint8_t* base = static_cast<uint8_t*>(d_scratch);
     const size_t x_elems = static_cast<size_t>(M) * static_cast<size_t>(w.in_features);
-    half* x_f16 = reinterpret_cast<half*>(base);
-    launch_f32_to_f16(x_f32, x_f16, x_elems, stream);
-
     size_t off = align256(x_elems * sizeof(half));
     float* y_target = y_f32;
     float* y_tmp = nullptr;
@@ -1931,13 +1965,81 @@ void launch_exl3_matrix_linear(
     }
 
     void* scratch_rest = static_cast<void*>(base + off);
-    hf::launch_exl3_linear(x_f16, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+    if (M <= 8) {
+        // Fused f32 * suh -> WHT-128 -> x_rot_f16 (eliminates separate f32_to_f16 launch!)
+        half* x_rot = reinterpret_cast<half*>(base);
+        const int total_warps = M * (w.in_features >> 7);
+        if (total_warps <= 64) {
+            nemochonk_wht128_in_f32_to_f16_kernel<<<total_warps, 32, 0, stream>>>(
+                x_f32, w.suh, x_rot, M, w.in_features);
+        } else {
+            nemochonk_wht128_in_f32_to_f16_kernel<<<(total_warps + 7) / 8, 256, 0, stream>>>(
+                x_f32, w.suh, x_rot, M, w.in_features);
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        hf::launch_exl3_linear_prerotated(x_rot, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+    } else {
+        half* x_f16 = reinterpret_cast<half*>(base);
+        launch_f32_to_f16(x_f32, x_f16, x_elems, stream);
+        hf::launch_exl3_linear(x_f16, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+    }
 
     if (add_to_y) {
         const int blocks = static_cast<int>((y_elems + 255ULL) / 256ULL);
         add_f32_inplace_kernel<<<blocks, 256, 0, stream>>>(y_f32, y_tmp, y_elems);
         HF_CUDA_CHECK(cudaPeekAtLastError());
     }
+}
+
+void launch_exl3_matrix_linear_multi(
+    const hf::Exl3Linear* const* weights,
+    float* const* y_f32,
+    int count,
+    const float* x_f32,
+    int M,
+    void* d_scratch,
+    cudaStream_t stream,
+    int nt_override)
+{
+    if (M <= 0 || count <= 0 || !weights || !y_f32) return;
+    if (d_scratch == nullptr) {
+        throw std::invalid_argument("launch_exl3_matrix_linear_multi: d_scratch must not be null");
+    }
+    if (count == 1) {
+        launch_exl3_matrix_linear(*weights[0], x_f32, y_f32[0], M, false, d_scratch, stream, nt_override);
+        return;
+    }
+    if (count > 4 || M > 8) {
+        for (int i = 0; i < count; ++i) {
+            launch_exl3_matrix_linear(*weights[i], x_f32, y_f32[i], M, false, d_scratch, stream, nt_override);
+        }
+        return;
+    }
+    hf::Exl3MultiProj6 spec{};
+    spec.count = count;
+    for (int i = 0; i < count; ++i) {
+        spec.w[i] = weights[i];
+        spec.y_f32[i] = y_f32[i];
+        spec.y_f16[i] = nullptr;
+    }
+    hf::launch_exl3_multi_linear_f32(x_f32, d_scratch, spec, M, stream, nt_override);
+}
+
+void launch_exl3_matrix_argmax(
+    const hf::Exl3Linear& w,
+    const float* x_f32,
+    float* d_argmax_scratch,
+    int32_t* d_out_argmax,
+    void* d_scratch,
+    cudaStream_t stream,
+    int nt_override)
+{
+    if (w.in_features <= 0 || w.out_features <= 0) return;
+    if (d_scratch == nullptr || d_argmax_scratch == nullptr || d_out_argmax == nullptr) {
+        throw std::invalid_argument("launch_exl3_matrix_argmax: null scratch/output pointer");
+    }
+    hf::launch_exl3_linear_argmax_f32(
+        x_f32, d_scratch, w, d_argmax_scratch, d_out_argmax, stream, nt_override);
 }
 
 void launch_mxfp8_dequant_bf16(

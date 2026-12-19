@@ -1238,11 +1238,31 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     const int dsa_kv_dim = cfg_.kv_dim();
     const int sh_ff      = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
 
+    auto load_wide_conn_split = [&](const std::string& conn_pfx,
+                                    const std::string& norm_pfx,
+                                    const std::string& branch,
+                                    WideConnectionWeights& out) {
+        out.read_logit      = upload_f32(conn_pfx + branch + "_connection.reader.read_logit", size_t(R_RES));
+        out.write_logit     = upload_f32(conn_pfx + branch + "_connection.writer.write_logit", size_t(R_RES));
+        out.retention_logit = upload_f32(conn_pfx + branch + "_connection.writer.discount.retention_logit", size_t(R_RES));
+        out.norm_w          = upload_f32(norm_pfx + branch + "_norm.weight", size_t(H));
+    };
     auto load_wide_conn = [&](const std::string& pfx, const std::string& branch, WideConnectionWeights& out) {
-        out.read_logit      = upload_f32(pfx + branch + "_connection.reader.read_logit", size_t(R_RES));
-        out.write_logit     = upload_f32(pfx + branch + "_connection.writer.write_logit", size_t(R_RES));
-        out.retention_logit = upload_f32(pfx + branch + "_connection.writer.discount.retention_logit", size_t(R_RES));
-        out.norm_w          = upload_f32(pfx + branch + "_norm.weight", size_t(H));
+        load_wide_conn_split(pfx, pfx, branch, out);
+    };
+    auto detect_gate_num_experts = [&](const std::string& gate_pfx, int fallback_e) -> int {
+        if (st_.has_tensor(gate_pfx + ".weight")) {
+            const auto& gi = st_.get_info(gate_pfx + ".weight");
+            if (!gi.shape.empty() && gi.shape[0] > 0) {
+                return static_cast<int>(gi.shape[0]);
+            }
+        } else if (st_.has_tensor(gate_pfx + ".trellis")) {
+            const auto& gi = st_.get_info(gate_pfx + ".trellis");
+            if (gi.shape.size() >= 2 && gi.shape[1] > 0) {
+                return static_cast<int>(gi.shape[1] * 16);
+            }
+        }
+        return fallback_e;
     };
 
     auto read_f32_host = [&](const std::string& name, size_t expected_elems) -> std::vector<float> {
@@ -1272,6 +1292,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     blk_indexer_ordinal_.assign(size_t(cfg_.num_blocks), -1);
     num_indexer_layers_ = 0;
     std::vector<std::vector<float>> moe_router_biases_host(size_t(cfg_.num_moe_layers) + 1);
+    std::vector<int> resolved_moe_counts(size_t(std::max(0, cfg_.num_moe_layers)), cfg_.moe_num_experts);
+    bool any_heterogeneous_moe = false;
 
     for (int b = 0; b < cfg_.num_blocks; ++b) {
         auto& bw = blocks_[b];
@@ -1282,8 +1304,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
         bool any_sep_gdp_qkv = false;
         if (spec.is_gdp) {
-            if (st_.has_tensor(mp + "attention.wq.trellis") &&
-                st_.has_tensor(mp + "attention.wk.trellis") &&
+            if (st_.has_tensor(mp + "attention.wq.trellis") ||
+                st_.has_tensor(mp + "attention.wk.trellis") ||
                 st_.has_tensor(mp + "attention.wv.trellis")) {
                 bw.gdp_wq = upload_matrix_auto(mp + "attention.wq", gdp_q_dim, H, q_gdp);
                 bw.gdp_wk = upload_matrix_auto(mp + "attention.wk", gdp_k_dim, H, q_gdp);
@@ -1329,24 +1351,64 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         if (spec.ffn_type == FfnType::Dense) {
             std::string fp = "layers." + std::to_string(spec.ffn_sublayer_idx) + ".";
             if (!st_.has_tensor(fp + "ffn.ffn.w1.weight") && !st_.has_tensor(fp + "ffn.ffn.w1.trellis")) fp = mp;
-            load_wide_conn(fp, "ffn", bw.ffn_conn);
+            const std::string conn_pfx = st_.has_tensor(fp + "ffn_connection.reader.read_logit") ? fp : mp;
+            const std::string norm_pfx = st_.has_tensor(fp + "ffn_norm.weight") ? fp : mp;
+            load_wide_conn_split(conn_pfx, norm_pfx, "ffn", bw.ffn_conn);
             bw.dense_w1 = upload_matrix_auto(fp + "ffn.ffn.w1", cfg_.hidden_dim, H, q_ffn_and_shexp);
             bw.dense_w2 = upload_matrix_auto(fp + "ffn.ffn.w2", H, cfg_.hidden_dim, q_ffn_and_shexp);
         } else if (spec.ffn_type == FfnType::Moe) {
+            const std::string fp = (spec.ffn_sublayer_idx >= 0)
+                ? ("layers." + std::to_string(spec.ffn_sublayer_idx) + ".")
+                : mp;
+            auto has_gate_at = [&](const std::string& pfx) {
+                return st_.has_tensor(pfx + ".weight") || st_.has_tensor(pfx + ".trellis");
+            };
             std::string ep = mp;
-            if (!st_.has_tensor(ep + "gate.weight") && !st_.has_tensor(ep + "gate.trellis") &&
-                spec.ffn_sublayer_idx >= 0) {
-                ep = "layers." + std::to_string(spec.ffn_sublayer_idx) + ".";
+            std::string gate_pfx = mp + "gate";
+            if (has_gate_at(mp + "gate")) {
+                ep = mp;
+                gate_pfx = mp + "gate";
+            } else if (has_gate_at(mp + "feed_forward.gate")) {
+                ep = mp;
+                gate_pfx = mp + "feed_forward.gate";
+            } else if (spec.ffn_sublayer_idx >= 0 && has_gate_at(fp + "gate")) {
+                ep = fp;
+                gate_pfx = fp + "gate";
+            } else if (spec.ffn_sublayer_idx >= 0 && has_gate_at(fp + "feed_forward.gate")) {
+                ep = fp;
+                gate_pfx = fp + "feed_forward.gate";
             }
-            load_wide_conn(ep, "ffn", bw.ffn_conn);
+            // Note: exl3_quant.py exports MoE ffn_connection under layers.<ffn_sublayer_idx>.*
+            // while ffn_norm / gate / shortcut / experts live under layers.<mixer_sublayer_idx>.*.
+            // Resolve connection and norm prefixes independently so both Mistral-5 and EXL3 exports load seamlessly.
+            const std::string conn_pfx = st_.has_tensor(ep + "ffn_connection.reader.read_logit")
+                ? ep
+                : (st_.has_tensor(fp + "ffn_connection.reader.read_logit") ? fp : mp);
+            const std::string norm_pfx = st_.has_tensor(ep + "ffn_norm.weight")
+                ? ep
+                : (st_.has_tensor(fp + "ffn_norm.weight") ? fp : mp);
+            load_wide_conn_split(conn_pfx, norm_pfx, "ffn", bw.ffn_conn);
+
+            const int cfg_e_l = cfg_.moe_experts_for_layer(spec.moe_ordinal);
+            bw.num_experts = detect_gate_num_experts(gate_pfx, cfg_e_l);
+            if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
+                resolved_moe_counts[size_t(spec.moe_ordinal)] = bw.num_experts;
+                if (bw.num_experts != cfg_.moe_num_experts) {
+                    any_heterogeneous_moe = true;
+                }
+            }
+
             bw.shortcut_read_logit = upload_f32(ep + "shortcut_moe_reader.read_logit", size_t(R_RES));
             bw.shortcut_norm_w     = upload_f32(ep + "shortcut_moe_pre_norm.weight", size_t(H));
-            bw.gate                = upload_matrix_auto(ep + "gate", cfg_.moe_num_experts, H, false);
-            if (st_.has_tensor(ep + "router_biases")) {
-                bw.router_biases   = upload_f32(ep + "router_biases", size_t(cfg_.moe_num_experts));
+            bw.gate                = upload_matrix_auto(gate_pfx, bw.num_experts, H, false);
+            const std::string bias_key = st_.has_tensor(ep + "router_biases")
+                ? (ep + "router_biases")
+                : (ep + "feed_forward.router_biases");
+            if (st_.has_tensor(bias_key)) {
+                bw.router_biases   = upload_f32(bias_key, size_t(bw.num_experts));
                 if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
                     moe_router_biases_host[size_t(spec.moe_ordinal)] =
-                        read_f32_host(ep + "router_biases", size_t(cfg_.moe_num_experts));
+                        read_f32_host(bias_key, size_t(bw.num_experts));
                 }
             }
             bw.routed_down         = upload_matrix_auto(ep + "routed_expert_down_proj", cfg_.moe_latent_dim, H, false);
@@ -1355,6 +1417,9 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             bw.shexp_w1            = upload_matrix_auto(ep + "shared_experts.w1", sh_ff, H, q_ffn_and_shexp);
             bw.shexp_w2            = upload_matrix_auto(ep + "shared_experts.w2", H, sh_ff, q_ffn_and_shexp);
         }
+    }
+    if (cfg_.num_moe_layers > 0 && (any_heterogeneous_moe || !cfg_.moe_num_experts_per_layer.empty())) {
+        cfg_.moe_num_experts_per_layer = resolved_moe_counts;
     }
 
     if (active_lora_stack_) {
@@ -1420,11 +1485,19 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             if (mtp_.has_shortcut) {
                 mtp_.shortcut_norm = upload_f32(p + "shortcut_moe_pre_norm.weight", size_t(H));
             }
-            mtp_.gate = upload_matrix_auto(p + "gate", cfg_.moe_num_experts, H, false);
-            if (st_.has_tensor(p + "router_biases")) {
-                mtp_.router_biases = upload_f32(p + "router_biases", size_t(cfg_.moe_num_experts));
+            const std::string mtp_gate_pfx =
+                (st_.has_tensor(p + "gate.weight") || st_.has_tensor(p + "gate.trellis"))
+                    ? (p + "gate")
+                    : (p + "feed_forward.gate");
+            mtp_.num_experts = detect_gate_num_experts(mtp_gate_pfx, cfg_.moe_num_experts);
+            mtp_.gate = upload_matrix_auto(mtp_gate_pfx, mtp_.num_experts, H, false);
+            const std::string mtp_bias_key = st_.has_tensor(p + "router_biases")
+                ? (p + "router_biases")
+                : (p + "feed_forward.router_biases");
+            if (st_.has_tensor(mtp_bias_key)) {
+                mtp_.router_biases = upload_f32(mtp_bias_key, size_t(mtp_.num_experts));
                 moe_router_biases_host[size_t(cfg_.num_moe_layers)] =
-                    read_f32_host(p + "router_biases", size_t(cfg_.moe_num_experts));
+                    read_f32_host(mtp_bias_key, size_t(mtp_.num_experts));
             }
             mtp_.routed_down = upload_matrix_auto(p + "routed_expert_down_proj", cfg_.moe_latent_dim, H, false);
             mtp_.routed_norm = upload_f32(p + "routed_expert_norm.weight", size_t(cfg_.moe_latent_dim));
@@ -1518,14 +1591,15 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     d_moe_in_        = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.moe_latent_dim), "moe_in");
     d_moe_out_       = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.moe_latent_dim), "moe_out");
     d_routed_out_    = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "routed_out");
-    d_router_logits_ = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.moe_num_experts), "router_logits");
+    const int max_moe_e = std::max(cfg_.max_moe_num_experts(), mtp_.num_experts);
+    d_router_logits_ = arena_.alloc_typed<float>(size_t(MS) * size_t(std::max(1, max_moe_e)), "router_logits");
     d_topk_ids_      = arena_.alloc_typed<int32_t>(size_t(MS) * size_t(cfg_.moe_top_k), "topk_ids");
     d_topk_weights_  = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.moe_top_k), "topk_weights");
 
     d_buf_qkv_       = arena_.alloc_typed<float>(size_t(MS) * size_t(gdp_c_dim), "buf_qkv");
     bool need_gdp_qkv_tmp = false;
     for (const auto& bw : blocks_) {
-        if (bw.spec.is_gdp && bw.gdp_wq.is_exl3) {
+        if (bw.spec.is_gdp && bw.gdp_wq.ptr != nullptr) {
             need_gdp_qkv_tmp = true;
             break;
         }
@@ -1577,7 +1651,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     }
 
     const int max_k_lin = std::max({H, cfg_.hidden_dim, gdp_vo_dim, dsa_q_dim, 2 * H});
-    const int max_n_lin = std::max({cfg_.vocab_size, cfg_.hidden_dim, gdp_c_dim, dsa_q_dim, cfg_.moe_num_experts});
+    const int max_n_lin = std::max({cfg_.vocab_size, cfg_.hidden_dim, gdp_c_dim, dsa_q_dim, max_moe_e});
     const size_t w_tile_elems = std::min<size_t>(8ULL << 20, size_t(max_n_lin) * size_t(max_k_lin));
     const size_t gemm_scratch = size_t(MS) * size_t(max_k_lin) + w_tile_elems;
     const size_t moe_scratch  = size_t(cfg_.moe_expert_hidden_dim) * size_t(cfg_.moe_latent_dim) +
@@ -1612,13 +1686,16 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         const int tier0_slots_per_layer =
             (num_pool_layers > 0) ? (moe_pool_.stats().vram_slots / num_pool_layers) : 0;
         const int raw_k_pin = resolve_pin_super_experts_env();
-        const int k_pin = std::min({raw_k_pin, tier0_slots_per_layer / 2, cfg_.moe_num_experts, 512});
-        if (k_pin > 0) {
-            std::vector<int> order(size_t(cfg_.moe_num_experts));
+        if (raw_k_pin > 0 && tier0_slots_per_layer >= 2) {
+            std::vector<int> order;
             for (int l = 0; l < num_pool_layers; ++l) {
                 if (size_t(l) >= moe_router_biases_host.size()) break;
                 const auto& biases = moe_router_biases_host[size_t(l)];
-                if (int(biases.size()) != cfg_.moe_num_experts) continue;
+                const int e_l = static_cast<int>(biases.size());
+                if (e_l <= 0) continue;
+                const int k_pin = std::min({raw_k_pin, tier0_slots_per_layer / 2, e_l, 512});
+                if (k_pin <= 0) continue;
+                order.resize(size_t(e_l));
                 std::iota(order.begin(), order.end(), 0);
                 std::partial_sort(
                     order.begin(), order.begin() + k_pin, order.end(),
@@ -1910,8 +1987,30 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
         const int q_dim = QK_H * DK;
         const int k_dim = QK_H * R_HH * DK;
         const int v_dim = V_H * R_HH * DV;
-        if (bw.gdp_wq.is_exl3) {
-            if (M == 1) {
+        bool gdp_zgate_done = false;
+        if (bw.gdp_wq.ptr != nullptr) {
+            const bool can_fuse_4 =
+                (M <= 8) &&
+                bw.gdp_wq.is_exl3 && bw.gdp_wk.is_exl3 && bw.gdp_wv.is_exl3 && bw.gdp_wo_gate.is_exl3 &&
+                (bw.gdp_wq.exl3.bits == bw.gdp_wk.exl3.bits) &&
+                (bw.gdp_wq.exl3.bits == bw.gdp_wv.exl3.bits) &&
+                (bw.gdp_wq.exl3.bits == bw.gdp_wo_gate.exl3.bits);
+            if (can_fuse_4) {
+                const hf::Exl3Linear* ws[4] = {
+                    &bw.gdp_wq.exl3, &bw.gdp_wk.exl3, &bw.gdp_wv.exl3, &bw.gdp_wo_gate.exl3};
+                if (M == 1) {
+                    float* ys[4] = {d_buf_qkv_, d_buf_qkv_ + q_dim, d_buf_qkv_ + q_dim + k_dim, d_buf_zgate_};
+                    launch_exl3_matrix_linear_multi(ws, ys, 4, d_mixed_, 1, d_scratch_bf16_, stream_);
+                } else {
+                    float* q_tmp = d_gdp_qkv_tmp_;
+                    float* k_tmp = q_tmp + size_t(M) * size_t(q_dim);
+                    float* v_tmp = k_tmp + size_t(M) * size_t(k_dim);
+                    float* ys[4] = {q_tmp, k_tmp, v_tmp, d_buf_zgate_};
+                    launch_exl3_matrix_linear_multi(ws, ys, 4, d_mixed_, M, d_scratch_bf16_, stream_);
+                    launch_pack_qkv_rows_f32(q_tmp, k_tmp, v_tmp, d_buf_qkv_, M, q_dim, k_dim, v_dim, stream_);
+                }
+                gdp_zgate_done = true;
+            } else if (M == 1) {
                 launch_linear(bw.gdp_wq, d_mixed_, d_buf_qkv_,                 1, false, d_scratch_bf16_, cublas_, stream_);
                 launch_linear(bw.gdp_wk, d_mixed_, d_buf_qkv_ + q_dim,         1, false, d_scratch_bf16_, cublas_, stream_);
                 launch_linear(bw.gdp_wv, d_mixed_, d_buf_qkv_ + q_dim + k_dim, 1, false, d_scratch_bf16_, cublas_, stream_);
@@ -1927,7 +2026,9 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
         } else {
             launch_linear(bw.gdp_wqkv, d_mixed_, d_buf_qkv_, M, false, d_scratch_bf16_, cublas_, stream_);
         }
-        launch_linear(bw.gdp_wo_gate, d_mixed_, d_buf_zgate_, M, false, d_scratch_bf16_, cublas_, stream_);
+        if (!gdp_zgate_done) {
+            launch_linear(bw.gdp_wo_gate, d_mixed_, d_buf_zgate_, M, false, d_scratch_bf16_, cublas_, stream_);
+        }
         launch_linear(bw.gdp_w_decay, d_mixed_, d_buf_decay_, M, false, d_scratch_bf16_, cublas_, stream_);
         launch_linear(bw.gdp_w_beta,  d_mixed_, d_buf_beta_,  M, false, d_scratch_bf16_, cublas_, stream_);
 
@@ -1952,9 +2053,23 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
     const float dsa_scale = 1.0f / std::sqrt(float(D));
     uint8_t* kv_cache = d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_;
 
-    launch_linear(bw.dsa_wq, d_mixed_, d_dsa_q_, M, false, d_scratch_bf16_, cublas_, stream_);
-    launch_linear(bw.dsa_wk, d_mixed_, d_dsa_k_, M, false, d_scratch_bf16_, cublas_, stream_);
-    launch_linear(bw.dsa_wv, d_mixed_, d_dsa_v_, M, false, d_scratch_bf16_, cublas_, stream_);
+    bool idx_wk_fused = false;
+    if (M <= 8 && bw.dsa_wq.is_exl3 && bw.dsa_wk.is_exl3 && bw.dsa_wv.is_exl3 &&
+        bw.dsa_wq.exl3.bits == bw.dsa_wk.exl3.bits &&
+        bw.dsa_wq.exl3.bits == bw.dsa_wv.exl3.bits) {
+        const bool fuse_idx_wk =
+            spec.has_indexer && bw.idx_wk.is_exl3 && (bw.idx_wk.exl3.bits == bw.dsa_wq.exl3.bits);
+        const hf::Exl3Linear* ws[4] = {
+            &bw.dsa_wq.exl3, &bw.dsa_wk.exl3, &bw.dsa_wv.exl3,
+            fuse_idx_wk ? &bw.idx_wk.exl3 : nullptr};
+        float* ys[4] = {d_dsa_q_, d_dsa_k_, d_dsa_v_, fuse_idx_wk ? d_idx_k_ : nullptr};
+        launch_exl3_matrix_linear_multi(ws, ys, fuse_idx_wk ? 4 : 3, d_mixed_, M, d_scratch_bf16_, stream_);
+        idx_wk_fused = fuse_idx_wk;
+    } else {
+        launch_linear(bw.dsa_wq, d_mixed_, d_dsa_q_, M, false, d_scratch_bf16_, cublas_, stream_);
+        launch_linear(bw.dsa_wk, d_mixed_, d_dsa_k_, M, false, d_scratch_bf16_, cublas_, stream_);
+        launch_linear(bw.dsa_wv, d_mixed_, d_dsa_v_, M, false, d_scratch_bf16_, cublas_, stream_);
+    }
     if (kv_mode_ == NemoChonkKvMode::K4V2) {
         launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_);
     } else {
@@ -1969,7 +2084,9 @@ void NemoChonkEngine::run_mixer(const BlockWeights& bw, int M, int past_len, boo
 
         launch_layernorm_f32(d_mixed_, bw.idx_q_in_norm_w, bw.idx_q_in_norm_b, d_idx_q_in_, M, H, cfg_.dsa_norm_eps, stream_);
         launch_linear(bw.idx_wq_b, d_idx_q_in_, d_idx_q_, M, false, d_scratch_bf16_, cublas_, stream_);
-        launch_linear(bw.idx_wk, d_mixed_, d_idx_k_, M, false, d_scratch_bf16_, cublas_, stream_);
+        if (!idx_wk_fused) {
+            launch_linear(bw.idx_wk, d_mixed_, d_idx_k_, M, false, d_scratch_bf16_, cublas_, stream_);
+        }
         launch_linear(bw.idx_weights_proj, d_mixed_, d_idx_w_, M, false, d_scratch_bf16_, cublas_, stream_);
         launch_dsa_idx_q_prepare(d_idx_q_, d_idx_w_, d_idx_q_, d_idx_w_scaled_, M, idx_h, idx_d, stream_);
         launch_dsa_idx_k_quant_store_fp8(
@@ -2035,13 +2152,13 @@ void NemoChonkEngine::run_block_multi(
         launch_linear(bw.gate, d_sc_in_, d_router_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
-            d_topk_ids_, d_topk_weights_, M, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
+            d_topk_ids_, d_topk_weights_, M, bw.num_experts, cfg_.moe_top_k, stream_);
         if ((psr_cap_ > 0 || psr_strict_zero_) && (M == 1 || (save_spec_hist && M <= 8))) {
             launch_nemochonk_psr_rerank(
                 d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits,
                 moe_pool_.device_expert_to_slot(spec.moe_ordinal),
                 cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
-                M, cfg_.moe_num_experts, cfg_.moe_top_k,
+                M, bw.num_experts, cfg_.moe_top_k,
                 psr_cap_, psr_protect_,
                 moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
         }
@@ -2166,13 +2283,13 @@ void NemoChonkEngine::forward_chunk(
         launch_linear(tbw.gate, d_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
         launch_nemochonk_router_topk(
             d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
-            d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
+            d_topk_ids_, d_topk_weights_, 1, tbw.num_experts, cfg_.moe_top_k, stream_);
         if (psr_cap_ > 0 || psr_strict_zero_) {
             launch_nemochonk_psr_rerank(
                 d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits,
                 moe_pool_.device_expert_to_slot(tbw.spec.moe_ordinal),
                 cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
-                1, cfg_.moe_num_experts, cfg_.moe_top_k,
+                1, tbw.num_experts, cfg_.moe_top_k,
                 psr_cap_, psr_protect_,
                 moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
         }
@@ -2465,8 +2582,8 @@ void NemoChonkEngine::forward_chunk(
                             static_cast<const uint8_t*>(w_output_.ptr), w_output_.ue8m0_scales,
                             d_mixed_, d_argmax_scratch_, d_argmax_, cfg_.vocab_size, H, stream_);
                     } else if (w_output_.is_exl3) {
-                        launch_linear(w_output_, d_mixed_, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                        launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_);
+                        launch_exl3_matrix_argmax(
+                            w_output_.exl3, d_mixed_, d_argmax_scratch_, d_argmax_, d_scratch_bf16_, stream_);
                     } else {
                         launch_bf16_gemv_argmax_f32(
                             static_cast<const uint16_t*>(w_output_.ptr),
@@ -2496,8 +2613,8 @@ void NemoChonkEngine::forward_chunk(
                         static_cast<const uint8_t*>(w_output_.ptr), w_output_.ue8m0_scales,
                         x_head, d_argmax_scratch_, d_argmax_, cfg_.vocab_size, H, stream_);
                 } else if (w_output_.is_exl3) {
-                    launch_linear(w_output_, x_head, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                    launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_);
+                    launch_exl3_matrix_argmax(
+                        w_output_.exl3, x_head, d_argmax_scratch_, d_argmax_, d_scratch_bf16_, stream_);
                 } else {
                     launch_bf16_gemv_argmax_f32(
                         static_cast<const uint16_t*>(w_output_.ptr),
@@ -2879,14 +2996,14 @@ int NemoChonkEngine::draft_mtp(
             launch_linear(mtp_.gate, d_mtp_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
             launch_nemochonk_router_topk(
                 d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
-                d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
+                d_topk_ids_, d_topk_weights_, 1, mtp_.num_experts, cfg_.moe_top_k, stream_);
             if (mtp_has_moe_pool) {
                 if (psr_mtp_enabled_ && (psr_cap_ > 0 || psr_strict_zero_)) {
                     launch_nemochonk_psr_rerank(
                         d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                         moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
                         cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
-                        1, cfg_.moe_num_experts, cfg_.moe_top_k,
+                        1, mtp_.num_experts, cfg_.moe_top_k,
                         psr_cap_, psr_protect_,
                         moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
                 }
@@ -2895,9 +3012,22 @@ int NemoChonkEngine::draft_mtp(
             }
         }
 
-        launch_linear(mtp_.wq, d_mtp_normed_, d_dsa_q_, 1, false, d_scratch_bf16_, cublas_, stream_);
-        launch_linear(mtp_.wk, d_mtp_normed_, d_dsa_k_, 1, false, d_scratch_bf16_, cublas_, stream_);
-        launch_linear(mtp_.wv, d_mtp_normed_, d_dsa_v_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        bool mtp_idx_wk_fused = false;
+        if (mtp_.wq.is_exl3 && mtp_.wk.is_exl3 && mtp_.wv.is_exl3 &&
+            mtp_.wq.exl3.bits == mtp_.wk.exl3.bits &&
+            mtp_.wq.exl3.bits == mtp_.wv.exl3.bits) {
+            const bool fuse_idx_wk = mtp_.idx_wk.is_exl3 && (mtp_.idx_wk.exl3.bits == mtp_.wq.exl3.bits);
+            const hf::Exl3Linear* ws[4] = {
+                &mtp_.wq.exl3, &mtp_.wk.exl3, &mtp_.wv.exl3,
+                fuse_idx_wk ? &mtp_.idx_wk.exl3 : nullptr};
+            float* ys[4] = {d_dsa_q_, d_dsa_k_, d_dsa_v_, fuse_idx_wk ? d_idx_k_ : nullptr};
+            launch_exl3_matrix_linear_multi(ws, ys, fuse_idx_wk ? 4 : 3, d_mtp_normed_, 1, d_scratch_bf16_, stream_);
+            mtp_idx_wk_fused = fuse_idx_wk;
+        } else {
+            launch_linear(mtp_.wq, d_mtp_normed_, d_dsa_q_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(mtp_.wk, d_mtp_normed_, d_dsa_k_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(mtp_.wv, d_mtp_normed_, d_dsa_v_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        }
         if (kv_mode_ == NemoChonkKvMode::K4V2) {
             launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, 1, max_seq_len_, D, stream_);
         } else {
@@ -2907,7 +3037,9 @@ int NemoChonkEngine::draft_mtp(
         launch_layernorm_f32(d_mtp_normed_, mtp_.idx_q_in_norm_w, mtp_.idx_q_in_norm_b,
                              d_idx_q_in_, 1, H, cfg_.mtp_dsa_norm_eps, stream_);
         launch_linear(mtp_.idx_wq_b, d_idx_q_in_, d_idx_q_, 1, false, d_scratch_bf16_, cublas_, stream_);
-        launch_linear(mtp_.idx_wk, d_mtp_normed_, d_idx_k_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        if (!mtp_idx_wk_fused) {
+            launch_linear(mtp_.idx_wk, d_mtp_normed_, d_idx_k_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        }
         launch_linear(mtp_.idx_weights_proj, d_mtp_normed_, d_idx_w_, 1, false, d_scratch_bf16_, cublas_, stream_);
         launch_dsa_idx_q_prepare(d_idx_q_, d_idx_w_, d_idx_q_, d_idx_w_scaled_, 1, idx_h, idx_d, stream_);
         launch_dsa_idx_k_quant_store_fp8(
@@ -2936,14 +3068,14 @@ int NemoChonkEngine::draft_mtp(
                 launch_linear(mtp_.gate, d_mtp_normed_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
                 launch_nemochonk_router_topk(
                     d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
-                    d_topk_ids_, d_topk_weights_, 1, cfg_.moe_num_experts, cfg_.moe_top_k, stream_);
+                    d_topk_ids_, d_topk_weights_, 1, mtp_.num_experts, cfg_.moe_top_k, stream_);
                 if (mtp_has_moe_pool) {
                     if (psr_mtp_enabled_ && (psr_cap_ > 0 || psr_strict_zero_)) {
                         launch_nemochonk_psr_rerank(
                             d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                             moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
                             cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
-                            1, cfg_.moe_num_experts, cfg_.moe_top_k,
+                            1, mtp_.num_experts, cfg_.moe_top_k,
                             psr_cap_, psr_protect_,
                             moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
                     }
@@ -2989,8 +3121,8 @@ int NemoChonkEngine::draft_mtp(
                 static_cast<const uint8_t*>(w_output_.ptr), w_output_.ue8m0_scales,
                 d_mtp_hidden_, d_argmax_scratch_, d_argmax_, cfg_.vocab_size, H, stream_);
         } else if (w_output_.is_exl3) {
-            launch_linear(w_output_, d_mtp_hidden_, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
-            launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_);
+            launch_exl3_matrix_argmax(
+                w_output_.exl3, d_mtp_hidden_, d_argmax_scratch_, d_argmax_, d_scratch_bf16_, stream_);
         } else {
             launch_bf16_gemv_argmax_f32(
                 static_cast<const uint16_t*>(w_output_.ptr),

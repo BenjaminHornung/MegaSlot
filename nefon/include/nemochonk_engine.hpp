@@ -214,6 +214,7 @@ private:
 
         float* shortcut_read_logit = nullptr; // [num_residuals] F32
         float* shortcut_norm_w = nullptr;     // [dim] F32
+        int num_experts = 0;                  // per-layer routed expert count E_l (layer-adaptive REAM)
         MatrixWeight gate{};                  // [num_experts, dim] BF16
         float* router_biases = nullptr;       // [num_experts] F32 (optional)
         MatrixWeight routed_down{};           // [latent_dim, dim] BF16
@@ -247,6 +248,7 @@ private:
 
         float* ffn_norm = nullptr;        // [dim] F32
         float* shortcut_norm = nullptr;   // [dim] F32
+        int num_experts = 0;              // MTP routed expert count (may differ from trunk REAM)
         MatrixWeight gate{};
         float* router_biases = nullptr;
         MatrixWeight routed_down{};

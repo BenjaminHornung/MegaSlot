@@ -302,6 +302,29 @@ void launch_exl3_multi_linear_6bit(
     int nt_override = -1
 );
 
+// Portable CUDA+HIP fused multi-output EXL3 linear taking FP32 input directly (zero f32->f16 launch!).
+// Supports uniform bit-width (1..8b) across count in 1..4 projections sharing x_f32[M, K].
+void launch_exl3_multi_linear_f32(
+    const float* x_f32,
+    void* scratch,
+    const Exl3MultiProj6& spec,
+    int M,
+    cudaStream_t stream,
+    int nt_override = -1
+);
+
+// Portable CUDA+HIP fused M=1 EXL3 GEMV + WHT128 + svh + zero-materialization argmax (ideal for 262K LM head).
+// d_argmax_scratch must hold at least 2 * (w.out_features / 128) floats.
+void launch_exl3_linear_argmax_f32(
+    const float* x_f32,
+    void* scratch,
+    const Exl3Linear& w,
+    float* d_argmax_scratch,
+    int32_t* d_out_argmax,
+    cudaStream_t stream,
+    int nt_override = -1
+);
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,

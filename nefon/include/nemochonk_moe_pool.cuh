@@ -174,6 +174,14 @@ public:
         const std::vector<int>& w2_bits_per_expert,
         int num_layers = 1);
 
+    // Heterogeneous per-layer synthetic 100%-VRAM EXL3-v5 initializer (layer-adaptive REAM testing).
+    void init_exl3_synthetic_heterogeneous(
+        const NemoChonkConfig& cfg,
+        void* vram_base,
+        size_t vram_bytes,
+        const std::vector<std::vector<int>>& w1_bits_per_layer,
+        const std::vector<std::vector<int>>& w2_bits_per_layer);
+
     // Device-side Tier-0 VRAM residency table [num_experts] (>= 0 resident, < 0 cold) for PSR reranking.
     const int32_t* device_expert_to_slot(int layer_idx) const noexcept;
     uint64_t* device_psr_reranks_counter() noexcept { return d_psr_reranks_; }
@@ -225,6 +233,11 @@ public:
         uint32_t* out_next_use_dist) noexcept;
 
     int num_layers() const { return static_cast<int>(layers_.size()); }
+    int layer_num_experts(int layer_idx) const noexcept {
+        if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return 0;
+        return layers_[static_cast<size_t>(layer_idx)].num_experts;
+    }
+    int max_num_experts() const noexcept { return max_num_experts_; }
     MoeCacheStats stats() const;
     void reset_counters();
 
@@ -254,6 +267,7 @@ private:
 
     struct LayerDesc {
         int layer_idx = 0;
+        int num_experts = 0; // per-layer routed expert count E_l (layer-adaptive REAM)
         size_t w1_q_bytes = 0;
         size_t w1_s_bytes = 0;
         size_t w2_q_bytes = 0;
@@ -375,6 +389,7 @@ private:
     static constexpr int EXL3_GPU_BATCH_MAX_M = 8;
 
     NemoChonkConfig cfg_{};
+    int max_num_experts_ = 0; // stride for d_exl3_expert_table_, d_expert_to_slot_, h_slot_sync_
     bool exl3_mode_ = false;
     bool full_vram_exl3_ = false;
     int exl3_max_m_slot_ = 0;

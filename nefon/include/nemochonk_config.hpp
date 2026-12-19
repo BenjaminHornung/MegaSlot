@@ -87,6 +87,7 @@ struct NemoChonkConfig {
 
     // Mixture of Experts (MoE)
     int moe_num_experts               = 512;
+    std::vector<int> moe_num_experts_per_layer; // optional [num_moe_layers] for layer-adaptive REAM
     int moe_top_k                     = 10;
     float moe_routed_scale            = 3.16f;
     int moe_expert_hidden_dim         = 4096;
@@ -144,6 +145,23 @@ struct NemoChonkConfig {
     int gdp_v_dim() const { return gdp_n_v_heads * gdp_v_head_dim; }
     int gdp_conv_state_len() const { return gdp_conv_kernel_size > 0 ? gdp_conv_kernel_size - 1 : 0; }
     int residual_dim() const { return num_residuals * dim; }
+
+    int moe_experts_for_layer(int moe_ordinal) const noexcept {
+        if (moe_ordinal >= 0 &&
+            moe_ordinal < static_cast<int>(moe_num_experts_per_layer.size()) &&
+            moe_num_experts_per_layer[static_cast<size_t>(moe_ordinal)] > 0) {
+            return moe_num_experts_per_layer[static_cast<size_t>(moe_ordinal)];
+        }
+        return moe_num_experts;
+    }
+
+    int max_moe_num_experts() const noexcept {
+        int mx = moe_num_experts;
+        for (int e : moe_num_experts_per_layer) {
+            if (e > mx) mx = e;
+        }
+        return mx;
+    }
 
     int block_for_sublayer(int sublayer_idx) const {
         if (sublayer_idx < 0 || sublayer_idx >= static_cast<int>(sublayer_to_block.size())) {
@@ -358,7 +376,7 @@ struct NemoChonkConfig {
             j, {"max_position_embeddings", "max_seq_len"}, c.max_position_embeddings);
         c.rope_theta                    = json_get_or(j, "rope_theta", c.rope_theta);
         c.norm_eps                      = json_get_or(j, "norm_eps", c.norm_eps);
-        c.tied_embeddings               = json_get_or(j, "tied_embeddings", c.tied_embeddings);
+        c.tied_embeddings               = json_get_any_or(j, {"tied_embeddings", "tie_embeddings"}, c.tied_embeddings);
         c.nope                          = json_get_or(j, "nope", c.nope);
         c.ffn_type                      = json_get_or(j, "ffn_type", c.ffn_type);
         c.layer_naming_convention       = json_get_or(j, "layer_naming_convention", c.layer_naming_convention);
@@ -460,9 +478,27 @@ struct NemoChonkConfig {
         }
 
         // MoE section
+        const nlohmann::json* moe_by_block_obj = nullptr;
+        const nlohmann::json* moe_by_sublayer_obj = nullptr;
         if (j.contains("moe") && j["moe"].is_object()) {
             const auto& m = j["moe"];
-            c.moe_num_experts               = json_get_or(m, "num_experts", c.moe_num_experts);
+            c.moe_num_experts               = json_get_any_or(m, {"num_experts", "n_routed_experts"}, c.moe_num_experts);
+            if (m.contains("num_experts_per_layer") && m["num_experts_per_layer"].is_array()) {
+                c.moe_num_experts_per_layer.clear();
+                for (const auto& item : m["num_experts_per_layer"]) {
+                    if (!item.is_number_integer() || item.get<int>() <= 0) {
+                        throw std::runtime_error(
+                            "NemoChonkConfig: moe.num_experts_per_layer entries must be positive integers");
+                    }
+                    c.moe_num_experts_per_layer.push_back(item.get<int>());
+                }
+            }
+            if (m.contains("num_experts_by_block") && m["num_experts_by_block"].is_object()) {
+                moe_by_block_obj = &m["num_experts_by_block"];
+            }
+            if (m.contains("num_experts_by_sublayer") && m["num_experts_by_sublayer"].is_object()) {
+                moe_by_sublayer_obj = &m["num_experts_by_sublayer"];
+            }
             c.moe_top_k                     = json_get_any_or(m, {"top_k", "num_experts_per_tok"}, c.moe_top_k);
             c.moe_routed_scale              = json_get_or(m, "routed_scale", c.moe_routed_scale);
             c.moe_expert_hidden_dim         = json_get_or(m, "expert_hidden_dim", c.moe_expert_hidden_dim);
@@ -585,6 +621,47 @@ struct NemoChonkConfig {
         }
 
         c.parse_hybrid_pattern();
+
+        if (c.moe_num_experts_per_layer.empty() && c.num_moe_layers > 0 &&
+            (moe_by_block_obj != nullptr || moe_by_sublayer_obj != nullptr)) {
+            std::vector<int> resolved(static_cast<size_t>(c.num_moe_layers), c.moe_num_experts);
+            bool any_found = false;
+            for (const auto& blk : c.blocks) {
+                if (blk.ffn_type != FfnType::Moe || blk.moe_ordinal < 0) continue;
+                int val = -1;
+                if (moe_by_block_obj != nullptr) {
+                    const std::string bk = std::to_string(blk.block_idx);
+                    if (moe_by_block_obj->contains(bk) && (*moe_by_block_obj)[bk].is_number_integer()) {
+                        val = (*moe_by_block_obj)[bk].get<int>();
+                    }
+                }
+                if (val <= 0 && moe_by_sublayer_obj != nullptr) {
+                    const int cands[2] = {blk.mixer_sublayer_idx, blk.ffn_sublayer_idx};
+                    for (int sidx : cands) {
+                        if (sidx < 0) continue;
+                        const std::string sk = std::to_string(sidx);
+                        if (moe_by_sublayer_obj->contains(sk) && (*moe_by_sublayer_obj)[sk].is_number_integer()) {
+                            val = (*moe_by_sublayer_obj)[sk].get<int>();
+                            break;
+                        }
+                    }
+                }
+                if (val > 0) {
+                    resolved[static_cast<size_t>(blk.moe_ordinal)] = val;
+                    any_found = true;
+                }
+            }
+            if (any_found) {
+                c.moe_num_experts_per_layer = std::move(resolved);
+            }
+        }
+        if (!c.moe_num_experts_per_layer.empty() && c.num_moe_layers > 0 &&
+            static_cast<int>(c.moe_num_experts_per_layer.size()) != c.num_moe_layers) {
+            throw std::runtime_error(
+                "NemoChonkConfig: moe.num_experts_per_layer length (" +
+                std::to_string(c.moe_num_experts_per_layer.size()) +
+                ") does not match num_moe_layers (" + std::to_string(c.num_moe_layers) + ")");
+        }
         return c;
     }
 

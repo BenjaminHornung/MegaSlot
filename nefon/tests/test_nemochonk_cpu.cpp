@@ -2948,6 +2948,48 @@ void test_batch1_correctness_cpu() {
         check((r1 + r2 + r3).empty() && (c1 + c2 + c3) == "  \nhello",
               "Mistral5StreamParser preserves leading whitespace when stream does not start with [THINK]");
     }
+
+    // 11d. Heterogeneous layer-adaptive REAM params.json parsing (num_experts_per_layer, by_block, tie_embeddings)
+    {
+        const std::string j1 = R"({
+            "dim": 256, "n_layers": 4, "hybrid_layer_pattern": "ME*E",
+            "tie_embeddings": true,
+            "moe": {
+                "num_experts": 14,
+                "num_experts_per_layer": [16, 12],
+                "top_k": 2,
+                "expert_hidden_dim": 128,
+                "expert_latent_dim": 128
+            },
+            "exl3_quant": {
+                "format": "nemochonk_exl3_v5",
+                "recipe": "nemochonk_ream448_2p15_24gb",
+                "key_format": "nefon"
+            }
+        })";
+        const auto c1 = NemoChonkConfig::parse_params_json_string(j1);
+        check(c1.tied_embeddings &&
+              c1.num_moe_layers == 2 &&
+              c1.moe_num_experts == 14 &&
+              c1.moe_experts_for_layer(0) == 16 &&
+              c1.moe_experts_for_layer(1) == 12 &&
+              c1.max_moe_num_experts() == 16,
+              "NemoChonkConfig parses moe.num_experts_per_layer [16, 12] + tie_embeddings + exl3_quant");
+
+        const std::string j2 = R"({
+            "dim": 256, "n_layers": 4, "hybrid_layer_pattern": "ME*E",
+            "moe": {
+                "num_experts": 14,
+                "num_experts_by_block": {"0": 18, "1": 10},
+                "top_k": 2
+            }
+        })";
+        const auto c2 = NemoChonkConfig::parse_params_json_string(j2);
+        check(c2.moe_experts_for_layer(0) == 18 &&
+              c2.moe_experts_for_layer(1) == 10 &&
+              c2.max_moe_num_experts() == 18,
+              "NemoChonkConfig resolves moe.num_experts_by_block when num_experts_per_layer omitted");
+    }
 }
 
 } // namespace

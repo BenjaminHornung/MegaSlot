@@ -244,6 +244,27 @@ void launch_exl3_matrix_linear(
     cudaStream_t stream,
     int nt_override = -1);
 
+// Portable CUDA+HIP fused multi-output EXL3-v5 linear for 2..4 projections sharing x_f32[M, K].
+void launch_exl3_matrix_linear_multi(
+    const hf::Exl3Linear* const* weights,
+    float* const* y_f32,
+    int count,
+    const float* x_f32,
+    int M,
+    void* d_scratch,
+    cudaStream_t stream,
+    int nt_override = -1);
+
+// Portable CUDA+HIP zero-materialization M=1 EXL3-v5 GEMV + fused argmax (for 262K LM head).
+void launch_exl3_matrix_argmax(
+    const hf::Exl3Linear& w,
+    const float* x_f32,
+    float* d_argmax_scratch,
+    int32_t* d_out_argmax,
+    void* d_scratch,
+    cudaStream_t stream,
+    int nt_override = -1);
+
 // Dequantizes MXFP8 [N, K] (K % 32 == 0) into row-major BF16 [N, K].
 void launch_mxfp8_dequant_bf16(
     const uint8_t* W_fp8,
