@@ -1981,6 +1981,404 @@ void bench_gdp_and_wr_95b() {
     chk(cudaStreamDestroy(stream), "destroy gdp stream");
 }
 
+// ============================================================================
+// [12] Phase-2 Roofline Sprint A/B Benchmarks:
+//   [12A] MTP-3 Draft Latency (MTP_GRAPHS=0 vs MTP_GRAPHS=1) on 95B EXL3-v5 @ 4K & 32K
+//   [12B] 28-Layer EXL3-v5 MoE Prefill (M=32,64,128,256,512; PREFILL_GROUPED=0 vs 1)
+// ============================================================================
+void bench_phase2_mtp_graphs_and_exl3_prefill() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p2 stream");
+
+    // Warm up GPU clocks
+    {
+        float* dw = nullptr;
+        chk(cudaMalloc(&dw, 32ULL << 20), "p2 warm");
+        for (int i = 0; i < 16; ++i) chk(cudaMemsetAsync(dw, i, 32ULL << 20, stream), "p2 warm set");
+        chk(cudaStreamSynchronize(stream), "p2 warm sync");
+        chk(cudaFree(dw), "p2 warm free");
+    }
+
+    // ------------------------------------------------------------------------
+    // [12A] 95B-Scale Weg-2 EXL3-v5 MTP-3 Draft Latency: Eager vs CUDA/HIP Graph
+    // ------------------------------------------------------------------------
+    {
+        constexpr int H = 3072, D = 256, n_heads = 16, idx_h = 4, idx_d = 128, topk = 2048;
+        constexpr int E = 448, L = 768, FF = 4096, sh_ff = 4096, K = 10, V = 262144;
+        constexpr int kSlBlocks = 256; // 32K EXL3-6b WHT-128 block shortlist
+        const float dsa_scale = 1.0f / std::sqrt(float(D));
+
+        std::printf("\n=== [12A] Phase-2 Weg-2 95B MTP-3 Draft A/B Benchmark (MTP_GRAPHS=0 vs 1, EXL3-v5 + 32K Shortlist) ===\n");
+
+        // Helper to allocate a synthetic EXL3 linear weight
+        struct OwnExl3 {
+            uint16_t* t = nullptr;
+            half* su = nullptr;
+            half* sv = nullptr;
+            hf::Exl3Linear w{};
+            void alloc(int in_f, int out_f, int bits) {
+                const size_t tb = (size_t(in_f) / 16ULL) * (size_t(out_f) / 16ULL) * size_t(bits) * 16ULL * sizeof(uint16_t);
+                chk(cudaMalloc(&t, tb), "mtp exl3 t");
+                chk(cudaMalloc(&su, size_t(in_f) * sizeof(half)), "mtp exl3 su");
+                chk(cudaMalloc(&sv, size_t(out_f) * sizeof(half)), "mtp exl3 sv");
+                chk(cudaMemset(t, 0x55, tb), "m");
+                chk(cudaMemset(su, 0x3C, size_t(in_f) * sizeof(half)), "m");
+                chk(cudaMemset(sv, 0x3C, size_t(out_f) * sizeof(half)), "m");
+                w = hf::Exl3Linear{t, su, sv, in_f, out_f, bits};
+            }
+            void free_all() {
+                if (t) chk(cudaFree(t), "f");
+                if (su) chk(cudaFree(su), "f");
+                if (sv) chk(cudaFree(sv), "f");
+            }
+        };
+
+        OwnExl3 w_mtp_lin, w_wq, w_wk, w_wv, w_wo, w_idx_wq, w_idx_wk, w_shexp1, w_shexp2, w_rdn, w_rup, w_lm;
+        w_mtp_lin.alloc(2 * H, H, 5);
+        w_wq.alloc(H, n_heads * D, 5);
+        w_wk.alloc(H, D, 5);
+        w_wv.alloc(H, D, 5);
+        w_wo.alloc(n_heads * D, H, 5);
+        w_idx_wq.alloc(H, idx_h * idx_d, 5);
+        w_idx_wk.alloc(H, idx_d, 5);
+        w_shexp1.alloc(H, sh_ff, 5);
+        w_shexp2.alloc(sh_ff, H, 5);
+        w_rdn.alloc(H, L, 6);
+        w_rup.alloc(L, H, 6);
+        w_lm.alloc(H, V, 6);
+
+        // BF16 small projections: gate [E, H] and idx_weights_proj [idx_h, H]
+        uint16_t *d_gate = nullptr, *d_idx_wproj = nullptr;
+        chk(cudaMalloc(&d_gate, size_t(E) * H * sizeof(uint16_t)), "gate");
+        chk(cudaMalloc(&d_idx_wproj, size_t(idx_h) * H * sizeof(uint16_t)), "iwp");
+        chk(cudaMemset(d_gate, 0x3C, size_t(E) * H * sizeof(uint16_t)), "m");
+        chk(cudaMemset(d_idx_wproj, 0x3C, size_t(idx_h) * H * sizeof(uint16_t)), "m");
+
+        // Full-VRAM Aligned-REAM-448 MTP MoE pool (1 layer, 448 experts)
+        NemoChonkConfig cfg{};
+        cfg.moe_num_experts = E;
+        cfg.moe_latent_dim = L;
+        cfg.moe_expert_hidden_dim = FF;
+        cfg.moe_top_k = K;
+        cfg.squared_relu_tanh_clamp_scale = 16.0f;
+        std::vector<int> w1b(E, 2), w2b(E, 2);
+        for (int e = 0; e < 116; ++e) w2b[e] = 3;
+        const size_t pool_bytes = 1200ULL << 20;
+        void* d_pool = nullptr;
+        chk(cudaMalloc(&d_pool, pool_bytes), "mtp pool");
+        NemoChonkMoePool pool;
+        pool.init_exl3_synthetic(cfg, d_pool, pool_bytes, w1b, w2b, 1);
+
+        // Activations, norms, scratch, pinned H2D/D2H buffers
+        float *d_norm_h = nullptr, *d_norm_l = nullptr, *d_norm_id = nullptr, *d_bias_id = nullptr, *d_rbias = nullptr;
+        float *d_mixed = nullptr, *d_last_h = nullptr, *d_mtp_h = nullptr, *d_cat = nullptr;
+        float *d_res = nullptr, *d_normed = nullptr, *d_sc_in = nullptr, *d_moe_in = nullptr, *d_moe_out = nullptr;
+        float *d_routed_out = nullptr, *d_shexp_out = nullptr, *d_sublayer_y = nullptr, *d_rlogits = nullptr;
+        float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn_out = nullptr;
+        float *d_iq_in = nullptr, *d_iq = nullptr, *d_ik = nullptr, *d_iw = nullptr, *d_iws = nullptr;
+        float *d_topk_w = nullptr, *d_am_sc = nullptr;
+        int32_t *d_topk_ids = nullptr, *d_idx_topk = nullptr, *d_idx_cnt = nullptr, *d_mtp_pos = nullptr, *d_sl_blks = nullptr;
+        uint32_t* d_draft_pair = nullptr;
+        __nv_bfloat16* d_ws = nullptr;
+
+        chk(cudaMalloc(&d_norm_h, H * 4), "m"); chk(cudaMalloc(&d_norm_l, L * 4), "m");
+        chk(cudaMalloc(&d_norm_id, idx_d * 4), "m"); chk(cudaMalloc(&d_bias_id, idx_d * 4), "m");
+        chk(cudaMalloc(&d_rbias, E * 4), "m");
+        chk(cudaMalloc(&d_mixed, (H + 1) * 4), "m"); chk(cudaMalloc(&d_last_h, H * 4), "m");
+        chk(cudaMalloc(&d_mtp_h, H * 4), "m"); chk(cudaMalloc(&d_cat, 2 * H * 4), "m");
+        chk(cudaMalloc(&d_res, H * 4), "m"); chk(cudaMalloc(&d_normed, H * 4), "m");
+        chk(cudaMalloc(&d_sc_in, H * 4), "m"); chk(cudaMalloc(&d_moe_in, L * 4), "m");
+        chk(cudaMalloc(&d_moe_out, L * 4), "m"); chk(cudaMalloc(&d_routed_out, H * 4), "m");
+        chk(cudaMalloc(&d_shexp_out, H * 4), "m"); chk(cudaMalloc(&d_sublayer_y, H * 4), "m");
+        chk(cudaMalloc(&d_rlogits, E * 4), "m");
+        chk(cudaMalloc(&d_q, n_heads * D * 4), "m"); chk(cudaMalloc(&d_k, D * 4), "m");
+        chk(cudaMalloc(&d_v, D * 4), "m"); chk(cudaMalloc(&d_attn_out, n_heads * D * 4), "m");
+        chk(cudaMalloc(&d_iq_in, H * 4), "m"); chk(cudaMalloc(&d_iq, idx_h * idx_d * 4), "m");
+        chk(cudaMalloc(&d_ik, idx_d * 4), "m"); chk(cudaMalloc(&d_iw, idx_h * 4), "m");
+        chk(cudaMalloc(&d_iws, idx_h * 4), "m");
+        chk(cudaMalloc(&d_topk_w, K * 4), "m"); chk(cudaMalloc(&d_topk_ids, K * 4), "m");
+        chk(cudaMalloc(&d_idx_topk, topk * 4), "m"); chk(cudaMalloc(&d_idx_cnt, 4), "m");
+        d_mtp_pos = reinterpret_cast<int32_t*>(d_mixed + H);
+        chk(cudaMalloc(&d_draft_pair, 8), "m");
+        chk(cudaMalloc(&d_am_sc, size_t(V / 128) * 3 * sizeof(float)), "m");
+        chk(cudaMalloc(&d_sl_blks, kSlBlocks * sizeof(int32_t)), "m");
+        chk(cudaMalloc(&d_ws, 68ULL << 20), "m");
+
+        std::vector<float> h_ones_h(H, 1.0f), h_ones_l(L, 1.0f), h_ones_id(idx_d, 1.0f), h_zeros_e(E, 0.0f);
+        std::vector<int32_t> h_sl(kSlBlocks);
+        for (int b = 0; b < kSlBlocks; ++b) h_sl[size_t(b)] = b * 7;
+        chk(cudaMemcpy(d_norm_h, h_ones_h.data(), H * 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_norm_l, h_ones_l.data(), L * 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_norm_id, h_ones_id.data(), idx_d * 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemset(d_bias_id, 0, idx_d * 4), "c");
+        chk(cudaMemcpy(d_rbias, h_zeros_e.data(), E * 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_sl_blks, h_sl.data(), kSlBlocks * 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemset(d_last_h, 0x3D, H * 4), "c");
+        chk(cudaMemset(d_mtp_h, 0x3D, H * 4), "c");
+
+        float* h_emb = nullptr;
+        int32_t* h_pos = nullptr;
+        uint32_t* h_pair = nullptr;
+        chk(cudaHostAlloc(&h_emb, (H + 1) * sizeof(float), cudaHostAllocDefault), "h_emb");
+        chk(cudaHostAlloc(&h_pos, sizeof(int32_t), cudaHostAllocDefault), "h_pos");
+        chk(cudaHostAlloc(&h_pair, 2 * sizeof(uint32_t), cudaHostAllocDefault), "h_pair");
+        for (int i = 0; i < H; ++i) h_emb[i] = 0.25f * std::sin(0.01f * float(i + 1));
+
+        warmup_dsa_fast_scratch(stream);
+
+        auto bench_ctx = [&](int ctx_len, bool use_sl) {
+            const int max_seq = ctx_len + 16;
+            uint8_t *d_kv = nullptr, *d_ix = nullptr;
+            float* d_scores = nullptr;
+            const size_t ix_bytes = size_t(max_seq) * dsa_idx_k_row_bytes(idx_d);
+            chk(cudaMalloc(&d_kv, size_t(max_seq) * dsa_kv_row_bytes_k4v2(D)), "kv");
+            chk(cudaMalloc(&d_ix, ix_bytes), "ix");
+            chk(cudaMalloc(&d_scores, size_t(max_seq) * sizeof(float)), "sc");
+            chk(cudaMemset(d_kv, 0x55, size_t(max_seq) * dsa_kv_row_bytes_k4v2(D)), "mkv");
+            // Populate realistic non-tied FP8 indexer keys so hist11 exercises normal distributions!
+            {
+                std::vector<uint8_t> h_ix(ix_bytes);
+                const size_t rb = dsa_idx_k_row_bytes(idx_d);
+                uint32_t r = 987654321u;
+                const float one_sc = 1.0f;
+                for (int p = 0; p < max_seq; ++p) {
+                    uint8_t* row = h_ix.data() + size_t(p) * rb;
+                    for (int j = 0; j < idx_d; ++j) {
+                        r = r * 1664525u + 1013904223u;
+                        row[j] = static_cast<uint8_t>(0x20u + ((r >> 24) & 0x3Fu));
+                    }
+                    std::memcpy(row + idx_d, &one_sc, sizeof(float));
+                }
+                chk(cudaMemcpy(d_ix, h_ix.data(), ix_bytes, cudaMemcpyHostToDevice), "h2d ix");
+            }
+
+            int32_t* d_tok_out = reinterpret_cast<int32_t*>(d_draft_pair);
+            float*   d_prob_out = reinterpret_cast<float*>(d_draft_pair + 1);
+
+            auto emit_step = [&](int g_idx, int kv_pos_eager, bool graph_mode) {
+                const float* h_prev = (g_idx == 0) ? d_last_h : d_mtp_h;
+                launch_rmsnorm_f32(d_mixed, d_norm_h, d_cat, 1, H, 1e-5f, stream);
+                launch_rmsnorm_f32(h_prev, d_norm_h, d_cat + H, 1, H, 1e-5f, stream);
+                launch_exl3_matrix_linear(w_mtp_lin.w, d_cat, d_res, 1, false, d_ws, stream);
+
+                launch_rmsnorm_f32(d_res, d_norm_h, d_normed, 1, H, 1e-5f, stream);
+                launch_rmsnorm_f32(d_res, d_norm_h, d_sc_in, 1, H, 1e-5f, stream);
+                launch_exl3_matrix_linear(w_rdn.w, d_sc_in, d_moe_in, 1, false, d_ws, stream);
+                launch_bf16_linear(d_gate, d_sc_in, d_rlogits, 1, E, H, false, d_ws, nullptr, stream);
+                launch_nemochonk_router_topk(d_rlogits, d_rbias, false, 3.16f, d_topk_ids, d_topk_w, 1, E, K, stream);
+                if (!graph_mode) {
+                    pool.resolve_m1_slots_gpu(0, d_topk_ids, d_topk_w, stream);
+                    pool.begin_route_m1_async(0, d_moe_in, stream);
+                }
+
+                const hf::Exl3Linear* ws4[4] = {&w_wq.w, &w_wk.w, &w_wv.w, &w_idx_wk.w};
+                float* ys4[4] = {d_q, d_k, d_v, d_ik};
+                launch_exl3_matrix_linear_multi(ws4, ys4, 4, d_normed, 1, d_ws, stream);
+
+                if (graph_mode) {
+                    launch_dsa_kv_quant_store_k4v2_dpos(d_k, d_v, d_kv, d_mtp_pos, max_seq, D, stream);
+                } else {
+                    launch_dsa_kv_quant_store_k4v2(d_k, d_v, d_kv, kv_pos_eager, 1, max_seq, D, stream);
+                }
+
+                launch_layernorm_f32(d_normed, d_norm_h, d_norm_h, d_iq_in, 1, H, 1e-5f, stream);
+                launch_exl3_matrix_linear(w_idx_wq.w, d_iq_in, d_iq, 1, false, d_ws, stream);
+                launch_bf16_linear(d_idx_wproj, d_normed, d_iw, 1, idx_h, H, false, d_ws, nullptr, stream);
+                launch_dsa_idx_q_prepare(d_iq, d_iw, d_iq, d_iws, 1, idx_h, idx_d, stream);
+                if (graph_mode) {
+                    launch_dsa_idx_k_quant_store_fp8_dpos(d_ik, d_norm_id, d_bias_id, 1e-5f, d_ix, d_mtp_pos, max_seq, idx_d, stream);
+                    launch_dsa_idx_score_topk_dpos(d_iq, d_iws, d_ix, d_scores, d_idx_topk, d_idx_cnt, d_mtp_pos, true, true, max_seq, idx_h, idx_d, topk, stream);
+                    launch_dsa_sparse_mqa_k4v2_dpos(d_q, d_kv, d_idx_topk, d_idx_cnt, d_attn_out, d_mtp_pos, 64, n_heads, D, topk, dsa_scale, stream);
+                } else {
+                    launch_dsa_idx_k_quant_store_fp8(d_ik, d_norm_id, d_bias_id, 1e-5f, d_ix, kv_pos_eager, 1, max_seq, idx_d, stream);
+                    launch_dsa_idx_score_topk(d_iq, d_iws, d_ix, d_scores, d_idx_topk, d_idx_cnt, kv_pos_eager, 1, idx_h, idx_d, topk, stream);
+                    launch_dsa_sparse_mqa_k4v2(d_q, d_kv, d_idx_topk, d_idx_cnt, d_attn_out, kv_pos_eager, 1, n_heads, D, topk, dsa_scale, stream);
+                }
+                launch_exl3_matrix_linear(w_wo.w, d_attn_out, d_sublayer_y, 1, false, d_ws, stream);
+                launch_vec_add_f32(d_res, d_sublayer_y, d_res, size_t(H), stream);
+
+                launch_rmsnorm_f32(d_res, d_norm_h, d_normed, 1, H, 1e-5f, stream);
+                launch_exl3_ffn_clamped_relu2(w_shexp1.w, w_shexp2.w, d_normed, d_shexp_out, 1, 16.0f, d_ws, stream);
+                if (graph_mode) {
+                    pool.launch_m1_exl3_full_vram_direct(0, d_topk_ids, d_topk_w, d_moe_in, d_moe_out, stream);
+                } else {
+                    pool.launch_m1_hits_gpu(0, d_moe_in, d_moe_out, stream);
+                    pool.finish_m1_layer(0, d_moe_in, d_moe_out, stream);
+                }
+                launch_rmsnorm_f32(d_moe_out, d_norm_l, d_moe_out, 1, L, 1e-5f, stream);
+                launch_exl3_matrix_linear(w_rup.w, d_moe_out, d_routed_out, 1, false, d_ws, stream);
+                launch_vec_add_f32(d_shexp_out, d_routed_out, d_sublayer_y, size_t(H), stream);
+                launch_vec_add_f32(d_res, d_sublayer_y, d_res, size_t(H), stream);
+                launch_rmsnorm_f32(d_res, d_norm_h, d_mtp_h, 1, H, 1e-5f, stream);
+
+                launch_exl3_matrix_argmax_prob(
+                    w_lm.w, d_mtp_h, d_am_sc, d_tok_out, d_prob_out, d_ws, stream,
+                    use_sl ? d_sl_blks : nullptr, use_sl ? kSlBlocks : 0);
+            };
+
+            // Capture 2 static graphs: g[0] (d==0) and g[1] (d>0)
+            cudaGraphExec_t ge[2] = {nullptr, nullptr};
+            for (int gi = 0; gi < 2; ++gi) {
+                cudaGraph_t g = nullptr;
+                chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "mtp cap");
+                emit_step(gi, ctx_len, true);
+                chk(cudaStreamEndCapture(stream, &g), "mtp end");
+                chk(cudaGraphInstantiate(&ge[gi], g, nullptr, nullptr, 0), "mtp inst");
+                chk(cudaGraphDestroy(g), "mtp dg");
+            }
+
+            // Wall-clock measurement of realistic 3-step draft_mtp() cycle (includes packed H2D emb+pos, 8B D2H, per-step sync!)
+            auto bench_cycle = [&](bool graph_mode) -> double {
+                auto run_one = [&]() {
+                    for (int d = 0; d < 3; ++d) {
+                        if (graph_mode) {
+                            const int32_t pos_val = ctx_len + d;
+                            std::memcpy(h_emb + H, &pos_val, sizeof(int32_t));
+                            chk(cudaMemcpyAsync(d_mixed, h_emb, size_t(H + 1) * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d emb+pos");
+                            chk(cudaGraphLaunch(ge[(d == 0) ? 0 : 1], stream), "mtp gl");
+                        } else {
+                            chk(cudaMemcpyAsync(d_mixed, h_emb, size_t(H) * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d emb");
+                            emit_step((d == 0) ? 0 : 1, ctx_len + d, false);
+                        }
+                        chk(cudaMemcpyAsync(h_pair, d_draft_pair, 8, cudaMemcpyDeviceToHost, stream), "d2h pair");
+                        chk(cudaStreamSynchronize(stream), "mtp step sync");
+                    }
+                };
+                for (int w = 0; w < 5; ++w) run_one();
+                const int iters = 30;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < iters; ++it) run_one();
+                const auto t1 = std::chrono::steady_clock::now();
+                return std::chrono::duration<double, std::milli>(t1 - t0).count() / double(iters);
+            };
+
+            const double eager_ms = bench_cycle(false);
+            const double graph_ms = bench_cycle(true);
+            std::printf("  [ctx=%5d, %s] MTP_GRAPHS=0: %6.3f ms/cycle (%.3f ms/step) | MTP_GRAPHS=1: %6.3f ms/cycle (%.3f ms/step) | Saved: %+.3f ms (%.2fx)\n",
+                        ctx_len, use_sl ? "32K SL" : "262K  ",
+                        eager_ms, eager_ms / 3.0, graph_ms, graph_ms / 3.0,
+                        eager_ms - graph_ms, eager_ms / graph_ms);
+
+            chk(cudaGraphExecDestroy(ge[0]), "dge0");
+            chk(cudaGraphExecDestroy(ge[1]), "dge1");
+            chk(cudaFree(d_kv), "f"); chk(cudaFree(d_ix), "f"); chk(cudaFree(d_scores), "f");
+        };
+
+        bench_ctx(4096, true);
+        bench_ctx(32768, true);
+        bench_ctx(4096, false);
+
+        pool.release();
+        w_mtp_lin.free_all(); w_wq.free_all(); w_wk.free_all(); w_wv.free_all(); w_wo.free_all();
+        w_idx_wq.free_all(); w_idx_wk.free_all(); w_shexp1.free_all(); w_shexp2.free_all();
+        w_rdn.free_all(); w_rup.free_all(); w_lm.free_all();
+        chk(cudaFree(d_gate), "f"); chk(cudaFree(d_idx_wproj), "f"); chk(cudaFree(d_pool), "f");
+        chk(cudaFree(d_norm_h), "f"); chk(cudaFree(d_norm_l), "f"); chk(cudaFree(d_norm_id), "f");
+        chk(cudaFree(d_bias_id), "f"); chk(cudaFree(d_rbias), "f");
+        chk(cudaFree(d_mixed), "f"); chk(cudaFree(d_last_h), "f"); chk(cudaFree(d_mtp_h), "f");
+        chk(cudaFree(d_cat), "f"); chk(cudaFree(d_res), "f"); chk(cudaFree(d_normed), "f");
+        chk(cudaFree(d_sc_in), "f"); chk(cudaFree(d_moe_in), "f"); chk(cudaFree(d_moe_out), "f");
+        chk(cudaFree(d_routed_out), "f"); chk(cudaFree(d_shexp_out), "f"); chk(cudaFree(d_sublayer_y), "f");
+        chk(cudaFree(d_rlogits), "f"); chk(cudaFree(d_q), "f"); chk(cudaFree(d_k), "f");
+        chk(cudaFree(d_v), "f"); chk(cudaFree(d_attn_out), "f"); chk(cudaFree(d_iq_in), "f");
+        chk(cudaFree(d_iq), "f"); chk(cudaFree(d_ik), "f"); chk(cudaFree(d_iw), "f");
+        chk(cudaFree(d_iws), "f"); chk(cudaFree(d_topk_w), "f"); chk(cudaFree(d_topk_ids), "f");
+        chk(cudaFree(d_idx_topk), "f"); chk(cudaFree(d_idx_cnt), "f");
+        chk(cudaFree(d_draft_pair), "f"); chk(cudaFree(d_am_sc), "f"); chk(cudaFree(d_sl_blks), "f");
+        chk(cudaFree(d_ws), "f");
+        chk(cudaFreeHost(h_emb), "f"); chk(cudaFreeHost(h_pos), "f"); chk(cudaFreeHost(h_pair), "f");
+    }
+
+    // ------------------------------------------------------------------------
+    // [12B] 28-Layer EXL3-v5 MoE Prefill A/B Benchmark (M = 32, 64, 128, 256, 512)
+    // ------------------------------------------------------------------------
+    {
+        constexpr int E = 448, L = 768, FF = 4096, K = 10, kLayers28 = 28, kMaxM = 512;
+        std::printf("\n=== [12B] Phase-2 28-Layer EXL3-v5 MoE Prefill A/B (Aligned-REAM-448, E=%d, L=%d, FF=%d, K=%d) ===\n",
+                    E, L, FF, K);
+
+        NemoChonkConfig cfg{};
+        cfg.moe_num_experts = E;
+        cfg.moe_latent_dim = L;
+        cfg.moe_expert_hidden_dim = FF;
+        cfg.moe_top_k = K;
+        cfg.squared_relu_tanh_clamp_scale = 16.0f;
+
+        std::vector<int> w1b(E, 2), w2b(E, 2);
+        for (int e = 0; e < 116; ++e) w2b[e] = 3; // ~2.13 bpw Aligned-REAM-448
+
+        const size_t pool_bytes = 1200ULL << 20;
+        void* d_pool = nullptr;
+        chk(cudaMalloc(&d_pool, pool_bytes), "pf pool");
+        NemoChonkMoePool pool;
+        pool.init_exl3_synthetic(cfg, d_pool, pool_bytes, w1b, w2b, 1);
+
+        float *d_x = nullptr, *d_y = nullptr, *d_w = nullptr;
+        int32_t* d_ids = nullptr;
+        chk(cudaMalloc(&d_x, size_t(kMaxM) * L * sizeof(float)), "pf x");
+        chk(cudaMalloc(&d_y, size_t(kMaxM) * L * sizeof(float)), "pf y");
+        chk(cudaMalloc(&d_ids, size_t(kMaxM) * K * sizeof(int32_t)), "pf ids");
+        chk(cudaMalloc(&d_w, size_t(kMaxM) * K * sizeof(float)), "pf w");
+
+        std::vector<float> h_x(size_t(kMaxM) * L);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.25f * std::sin(0.03f * float(i + 1));
+        chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d x");
+
+        // Realistic Zipf/mixed routing across 448 experts (30% hot top-32, 70% spread across 448)
+        std::vector<int32_t> h_ids(size_t(kMaxM) * K);
+        std::vector<float> h_w(size_t(kMaxM) * K, 0.316f);
+        uint32_t rng = 42u;
+        for (int m = 0; m < kMaxM; ++m) {
+            std::vector<uint8_t> used(E, 0);
+            for (int k = 0; k < K; ++k) {
+                rng = rng * 1664525u + 1013904223u;
+                int e = (k < 3) ? static_cast<int>((rng >> 16) % 32u)
+                                : static_cast<int>((rng >> 16) % uint32_t(E));
+                while (used[size_t(e)]) e = (e + 1) % E;
+                used[size_t(e)] = 1;
+                h_ids[size_t(m) * K + k] = e;
+            }
+        }
+        chk(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d ids");
+        chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d w");
+
+        const int test_ms[] = {32, 64, 128, 256, 512};
+        for (int M : test_ms) {
+            auto run_28 = [&](bool grouped) -> double {
+                pool.set_exl3_prefill_grouped(grouped);
+                // Use wall-clock around 28 layers + sync so baseline host D2H/CPU-hist/H2D overhead is included!
+                auto do_one = [&]() {
+                    for (int l = 0; l < kLayers28; ++l) {
+                        pool.begin_route_async(0, d_ids, d_w, M, stream, d_x, false);
+                        pool.finish_layer(0, d_x, d_y, M, false, nullptr, nullptr, nullptr, stream, false);
+                    }
+                    chk(cudaStreamSynchronize(stream), "pf 28 sync");
+                };
+                do_one(); // warmup
+                const int iters = (M <= 128) ? 5 : 3;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < iters; ++it) do_one();
+                const auto t1 = std::chrono::steady_clock::now();
+                return std::chrono::duration<double, std::milli>(t1 - t0).count() / double(iters);
+            };
+
+            const double base_ms = run_28(false);
+            const double grp_ms  = run_28(true);
+            const double base_tps = double(M) / (base_ms / 1e3);
+            const double grp_tps  = double(M) / (grp_ms / 1e3);
+            std::printf("  M=%3d (28L): PREFILL_GROUPED=0: %7.2f ms (%6.0f tok/s) | PREFILL_GROUPED=1: %6.2f ms (%6.0f tok/s) | Speedup: %5.2fx\n",
+                        M, base_ms, base_tps, grp_ms, grp_tps, base_ms / grp_ms);
+        }
+
+        pool.release();
+        chk(cudaFree(d_x), "f"); chk(cudaFree(d_y), "f");
+        chk(cudaFree(d_ids), "f"); chk(cudaFree(d_w), "f"); chk(cudaFree(d_pool), "f");
+    }
+
+    chk(cudaStreamDestroy(stream), "destroy p2 stream");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1996,6 +2394,7 @@ int main(int argc, char** argv) {
     bool only_exl3_bb = false;
     bool only_speedups = false;
     bool only_gdp = false;
+    bool only_phase2 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--exl3-bench") == 0) only_exl3 = true;
         else if (std::strcmp(argv[i], "--q4-bench") == 0) only_q4 = true;
@@ -2003,6 +2402,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--exl3-backbone-bench") == 0) only_exl3_bb = true;
         else if (std::strcmp(argv[i], "--speedups-bench") == 0) only_speedups = true;
         else if (std::strcmp(argv[i], "--gdp-bench") == 0) only_gdp = true;
+        else if (std::strcmp(argv[i], "--phase2-bench") == 0) only_phase2 = true;
     }
 
     if (only_exl3) {
@@ -2027,6 +2427,10 @@ int main(int argc, char** argv) {
     }
     if (only_gdp) {
         bench_gdp_and_wr_95b();
+        return 0;
+    }
+    if (only_phase2) {
+        bench_phase2_mtp_graphs_and_exl3_prefill();
         return 0;
     }
 

@@ -1428,13 +1428,15 @@ void dsa_kv_quant_store_fp8_kernel(
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
     uint8_t* __restrict__ kv_cache_bytes,
-    int past_len, int M, int max_seq, int D)
+    int past_len, int M, int max_seq, int D,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M) {
         return;
     }
-    const int pos = past_len + m;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int pos = eff_past + m;
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -1523,13 +1525,15 @@ void dsa_idx_k_quant_store_fp8_kernel(
     const float* __restrict__ k_norm_b,
     float norm_eps,
     uint8_t* __restrict__ idx_k_cache_bytes,
-    int past_len, int M, int max_seq, int idx_d)
+    int past_len, int M, int max_seq, int idx_d,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M) {
         return;
     }
-    const int pos = past_len + m;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int pos = eff_past + m;
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -1618,10 +1622,15 @@ void dsa_idx_k_quant_store_fp8_kernel(
 }
 
 __global__ __launch_bounds__(256)
-void dsa_idx_dense_counts_kernel(int32_t* __restrict__ topk_counts, int past_len, int M) {
+void dsa_idx_dense_counts_kernel(
+    int32_t* __restrict__ topk_counts,
+    int past_len, int M,
+    const int32_t* __restrict__ d_past_len = nullptr)
+{
     const int m = blockIdx.x * blockDim.x + threadIdx.x;
     if (m < M) {
-        topk_counts[m] = past_len + m + 1;
+        const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+        topk_counts[m] = eff_past + m + 1;
     }
 }
 
@@ -1727,7 +1736,8 @@ void dsa_idx_score_h4_d128_mt_kernel(
     const float* __restrict__ iw_scaled,
     const uint8_t* __restrict__ idx_k_cache_bytes,
     float* __restrict__ scores,
-    int past_len, int M, int topk, size_t score_stride)
+    int past_len, int M, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     constexpr int D = 128;
     constexpr int H = 4;
@@ -1735,6 +1745,7 @@ void dsa_idx_score_h4_d128_mt_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int d0 = lane * 4;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
 
     __shared__ float s_fp8_lut[256];
     __shared__ alignas(16) float s_q[FIXED_M][H][D];
@@ -1756,12 +1767,12 @@ void dsa_idx_score_h4_d128_mt_kernel(
     }
     __syncthreads();
 
-    const int max_seq = past_len + M;
+    const int max_seq = eff_past + M;
     const size_t row_bytes = dsa_idx_k_row_bytes(D);
     const int step = gridDim.x * 8;
 
     if constexpr (FIXED_M == 1) {
-        if (past_len + 1 <= topk) return;
+        if (eff_past + 1 <= topk) return;
         const float4 q0 = *reinterpret_cast<const float4*>(&s_q[0][0][d0]);
         const float4 q1 = *reinterpret_cast<const float4*>(&s_q[0][1][d0]);
         const float4 q2 = *reinterpret_cast<const float4*>(&s_q[0][2][d0]);
@@ -1806,7 +1817,7 @@ void dsa_idx_score_h4_d128_mt_kernel(
 
 #pragma unroll
             for (int m = 0; m < FIXED_M; ++m) {
-                const int seq_len = past_len + m + 1;
+                const int seq_len = eff_past + m + 1;
                 if (seq_len > topk && j < seq_len) {
                     const float4 q0 = *reinterpret_cast<const float4*>(&s_q[m][0][d0]);
                     const float4 q1 = *reinterpret_cast<const float4*>(&s_q[m][1][d0]);
@@ -1837,14 +1848,16 @@ void dsa_idx_score_d128_kernel(
     const float* __restrict__ iw_scaled,
     const uint8_t* __restrict__ idx_k_cache_bytes,
     float* __restrict__ scores,
-    int past_len, int M, int idx_h, int topk, size_t score_stride)
+    int past_len, int M, int idx_h, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     constexpr int D = 128;
     const int m = blockIdx.y;
     if (m >= M) {
         return;
     }
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
     if (seq_len <= topk) {
         return;
     }
@@ -1909,13 +1922,15 @@ void dsa_idx_score_general_kernel(
     const float* __restrict__ iw_scaled,
     const uint8_t* __restrict__ idx_k_cache_bytes,
     float* __restrict__ scores,
-    int past_len, int M, int idx_h, int idx_d, int topk, size_t score_stride)
+    int past_len, int M, int idx_h, int idx_d, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.y;
     if (m >= M) {
         return;
     }
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
     if (seq_len <= topk) {
         return;
     }
@@ -1960,14 +1975,16 @@ void dsa_idx_exact_radix_topk_kernel(
     const float* __restrict__ scores,
     int32_t* __restrict__ topk_idx,
     int32_t* __restrict__ topk_counts,
-    int past_len, int M, int topk, size_t score_stride)
+    int past_len, int M, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M) {
         return;
     }
     const int tid = threadIdx.x;
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
 
     if (topk <= 0) {
         if (tid == 0) {
@@ -2107,11 +2124,13 @@ __global__ __launch_bounds__(256)
 void dsa_idx_topk_hist11_kernel(
     const float* __restrict__ scores,
     uint32_t* __restrict__ g_hist,
-    int past_len, int M, int topk, size_t score_stride)
+    int past_len, int M, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.y;
     if (m >= M) return;
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
     if (topk <= 0 || seq_len <= topk) return;
 
     const int tid = threadIdx.x;
@@ -2146,12 +2165,14 @@ void dsa_idx_topk_find_cut11_kernel(
     uint32_t* __restrict__ g_hist,
     DsaIdxCutMetaDev* __restrict__ meta,
     int32_t* __restrict__ topk_counts,
-    int past_len, int M, int topk)
+    int past_len, int M, int topk,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
 
     if (topk <= 0 || seq_len <= topk) {
         if (tid == 0) {
@@ -2236,13 +2257,15 @@ void dsa_idx_topk_partition11_kernel(
     int32_t* __restrict__ topk_idx,
     uint32_t* __restrict__ g_cand_keys,
     int32_t* __restrict__ g_cand_idx,
-    int past_len, int M, int topk, size_t score_stride)
+    int past_len, int M, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.y;
     if (m >= M) return;
     if (meta[m].skip) return;
 
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
     const uint32_t cut_bin = meta[m].cut_bin;
     const bool collect_cands = (meta[m].rem_k > 0) && (meta[m].tie_count <= DSA_IDX_MAX_CANDS);
 
@@ -2305,7 +2328,8 @@ void dsa_idx_topk_finish_cut_kernel(
     const int32_t* __restrict__ g_cand_idx,
     int32_t* __restrict__ topk_idx,
     int32_t* __restrict__ topk_counts,
-    int past_len, int M, int topk, size_t score_stride)
+    int past_len, int M, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -2315,7 +2339,8 @@ void dsa_idx_topk_finish_cut_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
 
     if (dm.rem_k <= 0) {
         if (tid == 0) topk_counts[m] = topk;
@@ -2491,7 +2516,8 @@ void dsa_sparse_mqa_fp8_d256_kvreuse_kernel(
     float* __restrict__ split_m,
     float* __restrict__ split_l,
     float* __restrict__ split_o,
-    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits)
+    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     constexpr int D = 256;
     constexpr size_t ROW_BYTES = 528;
@@ -2537,7 +2563,8 @@ void dsa_sparse_mqa_fp8_d256_kvreuse_kernel(
         q1_4 = qb.x * scale; q1_5 = qb.y * scale; q1_6 = qb.z * scale; q1_7 = qb.w * scale;
     }
 
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -2656,7 +2683,8 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
     float* __restrict__ split_m,
     float* __restrict__ split_l,
     float* __restrict__ split_o,
-    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits)
+    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     constexpr int D = 256;
     constexpr size_t ROW_BYTES = 240;
@@ -2698,7 +2726,8 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
         q1_4 = qb.x * scale; q1_5 = qb.y * scale; q1_6 = qb.z * scale; q1_7 = qb.w * scale;
     }
 
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -2985,7 +3014,8 @@ void dsa_sparse_mqa_fp8_general_kernel(
     const int32_t* __restrict__ topk_idx,
     const int32_t* __restrict__ topk_counts,
     float* __restrict__ out_f32,
-    int past_len, int M, int n_heads, int D, int topk_cap, float scale)
+    int past_len, int M, int n_heads, int D, int topk_cap, float scale,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.x;
     const int qh = blockIdx.y;
@@ -3003,7 +3033,8 @@ void dsa_sparse_mqa_fp8_general_kernel(
     const float* q_ptr = q_in + q_base;
     float* o_ptr = out_f32 + q_base;
 
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -3112,7 +3143,8 @@ void dsa_kv_quant_store_k4v2_d256_kernel(
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
     uint8_t* __restrict__ kv_cache_bytes,
-    int past_len, int M, int max_seq)
+    int past_len, int M, int max_seq,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     constexpr int D = 256;
     constexpr size_t ROW_BYTES = 240;
@@ -3121,7 +3153,8 @@ void dsa_kv_quant_store_k4v2_d256_kernel(
     if (m >= M) {
         return;
     }
-    const int pos = past_len + m;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int pos = eff_past + m;
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -3184,13 +3217,15 @@ void dsa_kv_quant_store_k4v2_general_kernel(
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
     uint8_t* __restrict__ kv_cache_bytes,
-    int past_len, int M, int max_seq, int D)
+    int past_len, int M, int max_seq, int D,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M) {
         return;
     }
-    const int pos = past_len + m;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int pos = eff_past + m;
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -3398,7 +3433,8 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     const int32_t* __restrict__ topk_idx,
     const int32_t* __restrict__ topk_counts,
     float* __restrict__ out_f32,
-    int past_len, int M, int n_heads, int D, int topk_cap, float scale)
+    int past_len, int M, int n_heads, int D, int topk_cap, float scale,
+    const int32_t* __restrict__ d_past_len = nullptr)
 {
     const int m = blockIdx.x;
     const int qh = blockIdx.y;
@@ -3418,7 +3454,8 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     const float* q_ptr = q_in + q_base;
     float* o_ptr = out_f32 + q_base;
 
-    const int seq_len = past_len + m + 1;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -4576,6 +4613,183 @@ void launch_dsa_sparse_mqa_k4v2(
         dsa_sparse_mqa_k4v2_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
             past_len, M, n_heads, D, topk_cap, scale);
+    }
+}
+
+void warmup_dsa_fast_scratch(cudaStream_t stream) {
+    (void)get_dsa_fast_scratch(stream);
+}
+
+void launch_dsa_kv_quant_store_fp8_dpos(
+    const float* k_in,
+    const float* v_in,
+    uint8_t* kv_cache_bytes,
+    const int32_t* d_past_len, int max_seq, int D,
+    cudaStream_t stream)
+{
+    if (D <= 0) return;
+    dsa_kv_quant_store_fp8_kernel<<<1, 256, 0, stream>>>(
+        k_in, v_in, kv_cache_bytes, 0, 1, max_seq, D, d_past_len);
+}
+
+void launch_dsa_kv_quant_store_k4v2_dpos(
+    const float* k_in,
+    const float* v_in,
+    uint8_t* kv_cache_bytes,
+    const int32_t* d_past_len, int max_seq, int D,
+    cudaStream_t stream)
+{
+    if (D <= 0) return;
+    if (D == 256) {
+        dsa_kv_quant_store_k4v2_d256_kernel<<<1, 256, 0, stream>>>(
+            k_in, v_in, kv_cache_bytes, 0, 1, max_seq, d_past_len);
+    } else {
+        dsa_kv_quant_store_k4v2_general_kernel<<<1, 256, 0, stream>>>(
+            k_in, v_in, kv_cache_bytes, 0, 1, max_seq, D, d_past_len);
+    }
+}
+
+void launch_dsa_idx_k_quant_store_fp8_dpos(
+    const float* ik_in,
+    const float* k_norm_w,
+    const float* k_norm_b,
+    float norm_eps,
+    uint8_t* idx_k_cache_bytes,
+    const int32_t* d_past_len, int max_seq, int idx_d,
+    cudaStream_t stream)
+{
+    if (idx_d <= 0) return;
+    dsa_idx_k_quant_store_fp8_kernel<<<1, 256, 0, stream>>>(
+        ik_in, k_norm_w, k_norm_b, norm_eps, idx_k_cache_bytes, 0, 1, max_seq, idx_d, d_past_len);
+}
+
+void launch_dsa_idx_score_topk_dpos(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    float* d_scores_scratch,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    bool sparse_mode, bool use_hist11, int max_seq_cap,
+    int idx_h, int idx_d, int topk,
+    cudaStream_t stream)
+{
+    if (!sparse_mode) {
+        dsa_idx_dense_counts_kernel<<<1, 256, 0, stream>>>(d_topk_counts, 0, 1, d_past_len);
+        return;
+    }
+
+    const size_t score_stride = static_cast<size_t>(std::max(1, max_seq_cap));
+    const dim3 score_grid(256, 1);
+
+    if (idx_d == 128 && idx_h == 4) {
+        dsa_idx_score_h4_d128_mt_kernel<1><<<score_grid, 256, 0, stream>>>(
+            iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, 1, topk, score_stride, d_past_len);
+    } else if (idx_d == 128 && idx_h <= 8) {
+        dsa_idx_score_d128_kernel<<<score_grid, 256, 0, stream>>>(
+            iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
+            0, 1, idx_h, topk, score_stride, d_past_len);
+    } else {
+        dsa_idx_score_general_kernel<<<score_grid, 256, 0, stream>>>(
+            iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
+            0, 1, idx_h, idx_d, topk, score_stride, d_past_len);
+    }
+
+    DsaFastScratch* fast_sc = use_hist11 ? get_dsa_fast_scratch(stream) : nullptr;
+    if (fast_sc != nullptr) {
+        constexpr int num_b = 32;
+        dsa_idx_topk_hist11_kernel<<<dim3(num_b, 1), 256, 0, stream>>>(
+            d_scores_scratch, fast_sc->idx_hist, 0, 1, topk, score_stride, d_past_len);
+        dsa_idx_topk_find_cut11_kernel<<<1, 256, 0, stream>>>(
+            fast_sc->idx_hist, fast_sc->idx_meta, d_topk_counts, 0, 1, topk, d_past_len);
+        dsa_idx_topk_partition11_kernel<<<dim3(num_b, 1), 256, 0, stream>>>(
+            d_scores_scratch, fast_sc->idx_meta, d_topk_idx,
+            fast_sc->cand_keys, fast_sc->cand_idx, 0, 1, topk, score_stride, d_past_len);
+        dsa_idx_topk_finish_cut_kernel<<<1, 256, 0, stream>>>(
+            d_scores_scratch, fast_sc->idx_meta, fast_sc->cand_keys, fast_sc->cand_idx,
+            d_topk_idx, d_topk_counts, 0, 1, topk, score_stride, d_past_len);
+    } else {
+        dsa_idx_exact_radix_topk_kernel<<<1, 256, 0, stream>>>(
+            d_scores_scratch, d_topk_idx, d_topk_counts, 0, 1, topk, score_stride, d_past_len);
+    }
+}
+
+void launch_dsa_sparse_mqa_fp8_dpos(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    const int32_t* d_past_len, int mqa_splits,
+    int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream)
+{
+    if (n_heads <= 0 || D <= 0) return;
+    if (D == 256) {
+        const int q_groups = (n_heads + 15) / 16;
+        const int want_s = (n_heads <= DSA_FAST_MAX_HEADS)
+            ? std::clamp(mqa_splits, 1, DSA_FAST_MAX_SPLITS)
+            : 1;
+        DsaFastScratch* fast_sc = (want_s > 1) ? get_dsa_fast_scratch(stream) : nullptr;
+        if (fast_sc != nullptr && want_s > 1) {
+            dsa_sparse_mqa_fp8_d256_kvreuse_kernel<true><<<dim3(1, q_groups, want_s), 256, 0, stream>>>(
+                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                0, 1, n_heads, topk_cap, scale, want_s, d_past_len);
+            dsa_mqa_split_reduce_d256_kernel<<<dim3(1, n_heads), 256, 0, stream>>>(
+                fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
+                1, n_heads, want_s);
+        } else {
+            dsa_sparse_mqa_fp8_d256_kvreuse_kernel<false><<<dim3(1, q_groups, 1), 256, 0, stream>>>(
+                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                nullptr, nullptr, nullptr,
+                0, 1, n_heads, topk_cap, scale, 1, d_past_len);
+        }
+    } else {
+        const dim3 grid(1, n_heads);
+        dsa_sparse_mqa_fp8_general_kernel<<<grid, 256, 0, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            0, 1, n_heads, D, topk_cap, scale, d_past_len);
+    }
+}
+
+void launch_dsa_sparse_mqa_k4v2_dpos(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    const int32_t* d_past_len, int mqa_splits,
+    int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream)
+{
+    if (n_heads <= 0 || D <= 0) return;
+    if (D == 256) {
+        const int q_groups = (n_heads + 15) / 16;
+        const int want_s = (n_heads <= DSA_FAST_MAX_HEADS)
+            ? std::clamp(mqa_splits, 1, DSA_FAST_MAX_SPLITS)
+            : 1;
+        DsaFastScratch* fast_sc = (want_s > 1) ? get_dsa_fast_scratch(stream) : nullptr;
+        if (fast_sc != nullptr && want_s > 1) {
+            dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<true><<<dim3(1, q_groups, want_s), 256, 0, stream>>>(
+                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                0, 1, n_heads, topk_cap, scale, want_s, d_past_len);
+            dsa_mqa_split_reduce_d256_kernel<<<dim3(1, n_heads), 256, 0, stream>>>(
+                fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
+                1, n_heads, want_s);
+        } else {
+            dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<false><<<dim3(1, q_groups, 1), 256, 0, stream>>>(
+                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                nullptr, nullptr, nullptr,
+                0, 1, n_heads, topk_cap, scale, 1, d_past_len);
+        }
+    } else {
+        const dim3 grid(1, n_heads);
+        dsa_sparse_mqa_k4v2_general_kernel<<<grid, 256, 0, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            0, 1, n_heads, D, topk_cap, scale, d_past_len);
     }
 }
 

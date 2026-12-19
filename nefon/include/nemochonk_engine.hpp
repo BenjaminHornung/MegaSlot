@@ -129,6 +129,9 @@ public:
     float last_draft_prob() const noexcept { return last_draft_prob_; }
     int draft_shortlist_size() const noexcept { return draft_sl_n_; }
     bool draft_shortlist_ready() const noexcept { return draft_sl_ready_; }
+    bool mtp_graphs_enabled() const noexcept { return use_mtp_graphs_; }
+    void set_mtp_graphs_enabled(bool enabled);
+    uint64_t mtp_graph_launches() const noexcept { return mtp_graph_launches_; }
     bool w2_sparse_enabled() const noexcept { return moe_pool_.w2_sparse_enabled(); }
     bool save_hot_file(const std::string& path = {}) const { return moe_pool_.save_hot_file(path); }
     bool has_lora() const { return has_lora_; }
@@ -306,6 +309,7 @@ private:
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void refresh_draft_shortlist();
     void destroy_m1_graphs();
+    void destroy_mtp_graphs();
     void check_cancelled(const std::function<bool()>& cancel_check);
 
     void run_mixer(const BlockWeights& bw, int M, int past_len, bool save_spec_hist);
@@ -443,6 +447,9 @@ private:
     float* d_argmax_scratch_ = nullptr;    // max(standard argmax+prob, lm_screen, nanospec)
     int32_t* d_argmax_ = nullptr;          // [MAX_SPEC_K + 1]
     uint32_t* d_draft_pair_ = nullptr;     // [2] packed {int32_t tok, float prob} for 8-byte D2H
+    int32_t* d_mtp_pos_ = nullptr;         // [1] device scalar kv_pos for graph-captured draft_mtp()
+    int32_t* h_mtp_pos_ = nullptr;         // [1] pinned host scalar for async H2D into d_mtp_pos_
+    uint32_t* h_draft_pair_ = nullptr;     // [2] pinned host pair for async 8-byte D2H from d_draft_pair_
     float* d_q4_argmax_vals_ = nullptr;    // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
     int32_t* d_q4_argmax_idx_ = nullptr;   // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
     float* d_q4_argmax_sumexp_ = nullptr;  // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
@@ -496,12 +503,17 @@ private:
 
     // M=1 HIP/CUDA Graphs
     bool use_m1_graphs_ = false;
+    bool use_mtp_graphs_ = false;
     bool fuse_graph_ac_ = true;
     std::vector<cudaGraphExec_t> m1_graph_a_; // Shortcut-MoE pre-dispatch
     std::vector<cudaGraphExec_t> m1_graph_b_; // GDP + FFN/SharedExp + LaunchM1Hits (+ optional next Graph A)
     std::vector<cudaGraphExec_t> m1_graph_c_; // Shortcut-MoE epilogue + fused next wide_res read (+ optional next Graph A)
     cudaGraphExec_t m1_head_logits_graph_ = nullptr;
     cudaGraphExec_t m1_head_argmax_graph_ = nullptr;
+    cudaGraphExec_t mtp_draft_graph_[2] = {nullptr, nullptr}; // [0]: d==0 (d_last_trunk_hidden_), [1]: d>0 (d_mtp_hidden_)
+    bool mtp_draft_graph_use_sl_ = false;
+    int mtp_draft_graph_regime_ = -1;
+    uint64_t mtp_graph_launches_ = 0;
 
     // Host-RAM Prefix Cache + Disk Spill + CacheScout
     mutable std::mutex prefix_mtx_;

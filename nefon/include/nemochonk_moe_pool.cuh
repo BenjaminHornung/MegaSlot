@@ -123,6 +123,16 @@ public:
         float* d_y_out_f32,
         cudaStream_t compute_stream);
 
+    // 100% single-stream, zero-event, graph-capturable M=1 full-VRAM EXL3 fastpath (used by MTP graphs).
+    void launch_m1_exl3_full_vram_direct(
+        int layer_idx,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        cudaStream_t compute_stream);
+    void record_m1_exl3_full_vram_stats() noexcept;
+
     // Split API + convenience wrapper for M > 1 (prefill & M=2..8 speculative verification):
     void begin_route_async(
         int layer_idx,
@@ -171,6 +181,8 @@ public:
     bool moe_stats_enabled() const { return moe_stats_enabled_; }
     bool is_exl3_mode() const noexcept { return exl3_mode_; }
     bool is_full_vram_exl3() const noexcept { return exl3_mode_ && full_vram_exl3_; }
+    bool exl3_prefill_grouped() const noexcept { return exl3_prefill_grouped_; }
+    void set_exl3_prefill_grouped(bool enabled) noexcept { exl3_prefill_grouped_ = enabled; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
     // Synthetic 100%-VRAM EXL3-v5 initializer for GPU micro-benchmarks (zero disk I/O).
@@ -387,6 +399,16 @@ private:
         int M,
         bool add_to_y,
         cudaStream_t compute_stream);
+    void launch_exl3_gpu_routed_prefill(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        int M,
+        bool add_to_y,
+        cudaStream_t compute_stream);
+    bool can_use_exl3_prefill_grouped(int layer_idx, int M) const noexcept;
     void finish_exl3_m1(
         int layer_idx,
         const float* d_x_f32,
@@ -407,6 +429,7 @@ private:
     int max_num_experts_ = 0; // stride for d_exl3_expert_table_, d_expert_to_slot_, h_slot_sync_
     bool exl3_mode_ = false;
     bool full_vram_exl3_ = false;
+    bool exl3_prefill_grouped_ = true;
     int exl3_max_m_slot_ = 0;
     size_t exl3_max_expert_bytes_ = 0;
     size_t exl3_max_pairs_ = 0;

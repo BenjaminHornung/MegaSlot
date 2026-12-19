@@ -278,6 +278,65 @@ void launch_dsa_sparse_mqa_k4v2(
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream);
 
+// Device-position (M=1 Graph-Capturable) DSA overloads: read past_len from *d_past_len on GPU.
+// Call warmup_dsa_fast_scratch(stream) once outside graph capture before capturing sparse/split-KV graphs.
+void warmup_dsa_fast_scratch(cudaStream_t stream);
+
+void launch_dsa_kv_quant_store_fp8_dpos(
+    const float* k_in,
+    const float* v_in,
+    uint8_t* kv_cache_bytes,
+    const int32_t* d_past_len, int max_seq, int D,
+    cudaStream_t stream);
+
+void launch_dsa_kv_quant_store_k4v2_dpos(
+    const float* k_in,
+    const float* v_in,
+    uint8_t* kv_cache_bytes,
+    const int32_t* d_past_len, int max_seq, int D,
+    cudaStream_t stream);
+
+void launch_dsa_idx_k_quant_store_fp8_dpos(
+    const float* ik_in,
+    const float* k_norm_w,
+    const float* k_norm_b,
+    float norm_eps,
+    uint8_t* idx_k_cache_bytes,
+    const int32_t* d_past_len, int max_seq, int idx_d,
+    cudaStream_t stream);
+
+void launch_dsa_idx_score_topk_dpos(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    float* d_scores_scratch,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    bool sparse_mode, bool use_hist11, int max_seq_cap,
+    int idx_h, int idx_d, int topk,
+    cudaStream_t stream);
+
+void launch_dsa_sparse_mqa_fp8_dpos(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    const int32_t* d_past_len, int mqa_splits,
+    int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream);
+
+void launch_dsa_sparse_mqa_k4v2_dpos(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    const int32_t* d_past_len, int mqa_splits,
+    int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream);
+
 // ============================================================================
 // 5. Latent-MoE Router (NORMALIZED_SIGMOID + router_biases, routed_scale=3.16f)
 // ============================================================================

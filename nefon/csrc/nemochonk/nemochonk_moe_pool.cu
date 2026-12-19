@@ -594,6 +594,7 @@ void scatter_weighted_add_f32_rows_kernel(
 
 static constexpr int EXL3_GRP_MAX_PAIRS = 128; // covers M <= 8, K <= 16
 static constexpr int EXL3_GRP_MAX_M     = 8;
+static constexpr int EXL3_PREFILL_LDS_MAX_E = 1024;
 static constexpr size_t EXL3_GRP_PLAN_BYTES = 8192ULL; // 256-aligned prefix carved from d_exl3_ws_
 
 struct Exl3GroupPlanDev {
@@ -602,6 +603,14 @@ struct Exl3GroupPlanDev {
     int32_t uniq_e[EXL3_GRP_MAX_PAIRS];
     int32_t uniq_cnt[EXL3_GRP_MAX_PAIRS];
     int32_t uniq_pairs[EXL3_GRP_MAX_PAIRS][EXL3_GRP_MAX_M];
+};
+
+// Lightweight view shared by M=2..8 (Exl3GroupPlanDev) and M>8 (tiled prefill plan).
+struct Exl3GroupPlanView {
+    const int32_t* num_uniq;
+    const int32_t* uniq_e;
+    const int32_t* uniq_cnt;
+    const int32_t* uniq_pairs; // [max_tiles, EXL3_GRP_MAX_M] row-major
 };
 
 __device__ __forceinline__ float nc_exl3_dot2_f16_acc(uint32_t u, uint32_t v, float acc) {
@@ -723,6 +732,115 @@ void nemochonk_exl3_moe_group_experts_kernel(
     if (96 + lane < num_u) {
         plan->uniq_e[96 + lane]   = my_e3;
         plan->uniq_cnt[96 + lane] = my_c3;
+    }
+}
+
+// Single-CTA LDS parallel tiled expert grouping for M > 8 EXL3 MoE prefill (E <= 1024):
+// Groups all total_pairs = M * K assignments by expert_id and partitions each expert's
+// tokens into tiles of up to EXL3_GRP_MAX_M (8) tokens so W1 & W2 reuse the exact grouped
+// EXL3 kernels with ZERO host syncs, ZERO D2H/H2D, and up to 8x fewer weight loads/dequants!
+__global__ __launch_bounds__(256)
+void nemochonk_exl3_moe_tile_prefill_kernel(
+    const int32_t* __restrict__ topk_ids, // [total_pairs]
+    int32_t* __restrict__ out_num_tiles,  // [1]
+    int32_t* __restrict__ out_tile_e,     // [max_tiles]
+    int32_t* __restrict__ out_tile_cnt,   // [max_tiles]
+    int32_t* __restrict__ out_tile_pairs, // [max_tiles * EXL3_GRP_MAX_M]
+    int total_pairs,
+    int E,
+    int max_tiles)
+{
+    __shared__ int32_t s_cnt[EXL3_PREFILL_LDS_MAX_E];
+    __shared__ int32_t s_tile_off[EXL3_PREFILL_LDS_MAX_E];
+    __shared__ int32_t s_cur[EXL3_PREFILL_LDS_MAX_E];
+    __shared__ int32_t s_warp_tot[8];
+
+    const int tid  = threadIdx.x; // 0..255
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
+
+    for (int e = tid; e < E; e += 256) {
+        s_cnt[e] = 0;
+        s_cur[e] = 0;
+    }
+    __syncthreads();
+
+    // Pass 1: Histogram pair counts per expert in LDS
+    for (int p = tid; p < total_pairs; p += 256) {
+        const int e = topk_ids[p];
+        if (e >= 0 && e < E) {
+            atomicAdd(&s_cnt[e], 1);
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: Exclusive prefix sum of ceil(s_cnt[e] / 8) across E <= 1024 experts
+    const int e_base = tid * 4;
+    int32_t nt[4] = {0, 0, 0, 0};
+    int32_t local_sum = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = e_base + i;
+        if (e < E) {
+            const int c = s_cnt[e];
+            nt[i] = (c > 0) ? ((c + EXL3_GRP_MAX_M - 1) >> 3) : 0;
+            local_sum += nt[i];
+        }
+    }
+
+    int32_t v = local_sum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int32_t n = __shfl_up_sync(0xFFFFFFFFu, v, off);
+        if (lane >= off) v += n;
+    }
+    if (lane == 31) {
+        s_warp_tot[warp] = v;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t acc = 0;
+        for (int w = 0; w < 8; ++w) {
+            const int32_t tmp = s_warp_tot[w];
+            s_warp_tot[w] = acc;
+            acc += tmp;
+        }
+        *out_num_tiles = (acc < max_tiles) ? acc : max_tiles;
+    }
+    __syncthreads();
+
+    int32_t off_acc = s_warp_tot[warp] + (v - local_sum);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = e_base + i;
+        if (e < E) {
+            s_tile_off[e] = off_acc;
+            const int c = s_cnt[e];
+            for (int t = 0; t < nt[i]; ++t) {
+                const int tile = off_acc + t;
+                if (tile < max_tiles) {
+                    out_tile_e[tile] = e;
+                    const int rem = c - (t << 3);
+                    out_tile_cnt[tile] = (rem > EXL3_GRP_MAX_M) ? EXL3_GRP_MAX_M : rem;
+                }
+            }
+            off_acc += nt[i];
+        }
+    }
+    __syncthreads();
+
+    // Pass 3: Scatter pairs into tiles [tile * 8 + (slot & 7)]
+    for (int p = tid; p < total_pairs; p += 256) {
+        const int e = topk_ids[p];
+        if (e >= 0 && e < E) {
+            const int slot = atomicAdd(&s_cur[e], 1);
+            const int tile = s_tile_off[e] + (slot >> 3);
+            const int lane_m = slot & 7;
+            if (tile < max_tiles) {
+                out_tile_pairs[tile * EXL3_GRP_MAX_M + lane_m] = p;
+            }
+        }
     }
 }
 
@@ -1331,7 +1449,7 @@ template <int BITS_MODE, int MAX_M, bool NT = false>
 __global__ __launch_bounds__(256)
 void nemochonk_exl3_moe_w1_fused_grouped_kernel(
     const float* __restrict__ x_f32,                 // [M, L]
-    const Exl3GroupPlanDev* __restrict__ plan,
+    Exl3GroupPlanView plan,
     const Exl3MoeExpertDev* __restrict__ experts,    // [E]
     half* __restrict__ a1_rot,                       // [M * K, FF]
     int L, int FF, int K, int E,
@@ -1341,10 +1459,10 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
     __shared__ float s_out[MAX_M][128];
 
     const int u = blockIdx.y;
-    if (u >= plan->num_uniq) return;
+    if (u >= *plan.num_uniq) return;
 
-    const int e   = plan->uniq_e[u];
-    const int cnt = plan->uniq_cnt[u];
+    const int e   = plan.uniq_e[u];
+    const int cnt = plan.uniq_cnt[u];
     if (e < 0 || e >= E || cnt <= 0) return;
     const Exl3MoeExpertDev& ex = experts[e];
     if (!ex.w1_trellis || !ex.w1_suh || !ex.w1_svh || !ex.w2_suh) return;
@@ -1357,7 +1475,7 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
     int32_t pair_ids[MAX_M];
 #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
-        pair_ids[m] = (m < cnt) ? plan->uniq_pairs[u][m] : 0;
+        pair_ids[m] = (m < cnt) ? plan.uniq_pairs[u * EXL3_GRP_MAX_M + m] : 0;
     }
 
     // Step A: Pre-rotate x_f32[tok_m] for all cnt tokens collaboratively into LDS s_x[m * L]
@@ -1496,13 +1614,13 @@ template <int BITS_MODE, int MAX_M, bool NT = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
     const half* __restrict__ a1_rot,                 // [total_pairs, FF]
-    const Exl3GroupPlanDev* __restrict__ plan,
+    Exl3GroupPlanView plan,
     const Exl3MoeExpertDev* __restrict__ experts,    // [E]
     float* __restrict__ partials,                    // [k_grid, total_pairs, L]
     int FF, int L, int total_pairs, int E, int k_grid)
 {
     const int u = blockIdx.z;
-    if (u >= plan->num_uniq) return;
+    if (u >= *plan.num_uniq) return;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1511,8 +1629,8 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
     const int n_tiles = L >> 4;
     if (nt >= n_tiles) return;
 
-    const int e   = plan->uniq_e[u];
-    const int cnt = plan->uniq_cnt[u];
+    const int e   = plan.uniq_e[u];
+    const int cnt = plan.uniq_cnt[u];
     if (e < 0 || e >= E || cnt <= 0) return;
     const Exl3MoeExpertDev& ex = experts[e];
     if (!ex.w2_trellis) return;
@@ -1520,7 +1638,7 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
     int32_t pair_ids[MAX_M];
 #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
-        pair_ids[m] = (m < cnt) ? plan->uniq_pairs[u][m] : 0;
+        pair_ids[m] = (m < cnt) ? plan.uniq_pairs[u * EXL3_GRP_MAX_M + m] : 0;
     }
 
     const int total_kt = FF >> 4;
@@ -4853,6 +4971,13 @@ void NemoChonkMoePool::init_exl3(
     HF_CUDA_CHECK(cudaMemset(d_psr_reranks_, 0, sizeof(uint64_t)));
 
     exl3_mode_ = true;
+    {
+        bool grouped_pf = true;
+        if (const char* env = std::getenv("NEFON_EXL3_PREFILL_GROUPED"); env && env[0]) {
+            grouped_pf = (env[0] != '0' && env[0] != 'n' && env[0] != 'N' && env[0] != 'f' && env[0] != 'F');
+        }
+        exl3_prefill_grouped_ = grouped_pf;
+    }
 
     stats_.vram_bytes = v_off;
     stats_.ram_bytes = cold_bytes;
@@ -4951,14 +5076,43 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         }
     }
 
-    exl3_max_m_slot_ = 16;
-    exl3_max_pairs_  = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K);
+    exl3_max_m_slot_ = 64;
+    exl3_max_pairs_  = size_t(512) * size_t(std::max(1, K));
     const size_t table_bytes  = size_t(num_layers) * size_t(max_num_experts_) * sizeof(Exl3MoeExpertDev);
     const size_t x_rot_bytes  = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(L) * sizeof(half);
     const size_t a1_rot_bytes = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(FF) * sizeof(half);
-    const size_t ws_bytes     = std::max<size_t>(
+    const size_t ws_min_bytes = std::max<size_t>(
         8ULL * size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(FF) * sizeof(float),
         16ULL << 20);
+    size_t ws_bytes = (vram_bytes >= (256ULL << 20)) ? std::max<size_t>(ws_min_bytes, 64ULL << 20) : ws_min_bytes;
+    while (exl3_max_m_slot_ > 16) {
+        const size_t est = align256(table_bytes) + align256(x_rot_bytes) + align256(a1_rot_bytes)
+            + align256(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(half))
+            + align256(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(float))
+            + align256(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(half))
+            + align256(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float))
+            + align256(exl3_max_pairs_ * sizeof(int32_t))
+            + align256(exl3_max_pairs_ * sizeof(float))
+            + align256(ws_bytes) + total_exl3_bytes + 4096ULL;
+        if (est <= vram_bytes) break;
+        exl3_max_m_slot_ /= 2;
+    }
+    if (ws_bytes > ws_min_bytes) {
+        const size_t est = align256(table_bytes) + align256(x_rot_bytes) + align256(a1_rot_bytes)
+            + align256(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(half))
+            + align256(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(float))
+            + align256(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(half))
+            + align256(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float))
+            + align256(exl3_max_pairs_ * sizeof(int32_t))
+            + align256(exl3_max_pairs_ * sizeof(float))
+            + align256(ws_bytes) + total_exl3_bytes + 4096ULL;
+        if (est > vram_bytes) {
+            ws_bytes = ws_min_bytes;
+        }
+    }
+    if (ws_bytes < (64ULL << 20) && exl3_max_m_slot_ >= 32) {
+        exl3_max_m_slot_ = 16;
+    }
 
     uint8_t* vp = static_cast<uint8_t*>(vram_base);
     size_t v_off = 0;
@@ -5040,8 +5194,27 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         d_exl3_expert_table_, h_table.data(),
         h_table.size() * sizeof(Exl3MoeExpertDev), cudaMemcpyHostToDevice));
 
+    exl3_counts_.assign(size_t(max_num_experts_), 0);
+    exl3_offsets_.assign(size_t(max_num_experts_), 0);
+    exl3_cursors_.assign(size_t(max_num_experts_), 0);
+    HF_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_done_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_copy_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_exl3_tok_h2d_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_topk_ids_, exl3_max_pairs_ * sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_topk_w_,   exl3_max_pairs_ * sizeof(float),   cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_idx_, exl3_max_pairs_ * sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_w_,   exl3_max_pairs_ * sizeof(float),   cudaHostAllocDefault));
+
     full_vram_exl3_ = true;
     exl3_mode_ = true;
+    {
+        bool grouped_pf = true;
+        if (const char* env = std::getenv("NEFON_EXL3_PREFILL_GROUPED"); env && env[0]) {
+            grouped_pf = (env[0] != '0' && env[0] != 'n' && env[0] != 'N' && env[0] != 'f' && env[0] != 'F');
+        }
+        exl3_prefill_grouped_ = grouped_pf;
+    }
     stats_.vram_bytes = v_off;
     stats_.ram_bytes = 0;
     stats_.total_experts = total_experts_all;
@@ -5210,6 +5383,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             d_topk_ids, d_plan, total_pairs, E, grp_max_m);
         HF_CUDA_CHECK(cudaPeekAtLastError());
 
+        const Exl3GroupPlanView plan_view{
+            &d_plan->num_uniq, d_plan->uniq_e, d_plan->uniq_cnt, &d_plan->uniq_pairs[0][0]};
         const dim3 g_w1(FF >> 7, total_pairs);
         const dim3 g_w2(L >> 6, k_grid2, total_pairs);
         auto launch_grp = [&]<bool NT>() {
@@ -5218,19 +5393,19 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                 switch (w1_mode) {
                     case 2:
                         nemochonk_exl3_moe_w1_fused_grouped_kernel<2, MM, NT><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
-                            d_x_f32, d_plan, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                            d_x_f32, plan_view, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
                         break;
                     case 3:
                         nemochonk_exl3_moe_w1_fused_grouped_kernel<3, MM, NT><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
-                            d_x_f32, d_plan, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                            d_x_f32, plan_view, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
                         break;
                     case 23:
                         nemochonk_exl3_moe_w1_fused_grouped_kernel<23, MM, NT><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
-                            d_x_f32, d_plan, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                            d_x_f32, plan_view, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
                         break;
                     default:
                         nemochonk_exl3_moe_w1_fused_grouped_kernel<0, MM, NT><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
-                            d_x_f32, d_plan, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                            d_x_f32, plan_view, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
                         break;
                 }
             };
@@ -5243,19 +5418,19 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                 switch (w2_mode) {
                     case 2:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<2, MM, NT><<<g_w2, 128, 0, compute_stream>>>(
-                            d_exl3_a1_rot_, d_plan, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                            d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
                         break;
                     case 3:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<3, MM, NT><<<g_w2, 128, 0, compute_stream>>>(
-                            d_exl3_a1_rot_, d_plan, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                            d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
                         break;
                     case 23:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<23, MM, NT><<<g_w2, 128, 0, compute_stream>>>(
-                            d_exl3_a1_rot_, d_plan, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                            d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
                         break;
                     default:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<0, MM, NT><<<g_w2, 128, 0, compute_stream>>>(
-                            d_exl3_a1_rot_, d_plan, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                            d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
                         break;
                 }
             };
@@ -5298,6 +5473,202 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
         L, M, K, E, k_grid2, add_to_y);
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+bool NemoChonkMoePool::can_use_exl3_prefill_grouped(int layer_idx, int M) const noexcept {
+    if (!exl3_mode_ || !full_vram_exl3_ || !exl3_prefill_grouped_) return false;
+    if (M <= EXL3_GPU_BATCH_MAX_M) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return false;
+    const int E = layers_[size_t(layer_idx)].num_experts;
+    const int L = cfg_.moe_latent_dim;
+    const int FF = cfg_.moe_expert_hidden_dim;
+    const int K = cfg_.moe_top_k;
+    if (E <= 0 || E > EXL3_PREFILL_LDS_MAX_E || K <= 0) return false;
+    if (size_t(EXL3_GRP_MAX_M) * size_t(L) * sizeof(half) > 32768ULL) return false;
+    // Must be able to fit at least 16 tokens in d_exl3_ws_
+    const size_t min_tp = size_t(std::min(M, 16)) * size_t(K);
+    const size_t min_mt = std::min(min_tp, size_t(E) + (min_tp >> 3));
+    const size_t min_need =
+        256ULL + ((min_mt * (2ULL + size_t(EXL3_GRP_MAX_M)) * sizeof(int32_t) + 1023ULL) & ~255ULL) +
+        ((min_tp * size_t(FF) * sizeof(half) + 255ULL) & ~255ULL) +
+        ((min_tp * size_t(L) * sizeof(float) + 255ULL) & ~255ULL);
+    return d_exl3_ws_ != nullptr && exl3_ws_bytes_ >= min_need;
+}
+
+void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
+    int layer_idx,
+    const float* d_x_f32,
+    float* d_y_out_f32,
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    int M,
+    bool add_to_y,
+    cudaStream_t compute_stream)
+{
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0) return;
+    const auto& ld = layers_[size_t(layer_idx)];
+    const int E = ld.num_experts;
+    const int L = cfg_.moe_latent_dim;
+    const int FF = cfg_.moe_expert_hidden_dim;
+    const int K = cfg_.moe_top_k;
+    const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
+
+    auto pick_bits_mode = [](uint16_t mask) noexcept -> int {
+        if (mask == (1u << 2)) return 2;
+        if (mask == (1u << 3)) return 3;
+        if (mask != 0 && (mask & ~((1u << 2) | (1u << 3))) == 0) return 23;
+        return 0;
+    };
+    const int w1_mode = pick_bits_mode(ld.exl3_w1_bits_mask);
+    const int w2_mode = pick_bits_mode(ld.exl3_w2_bits_mask);
+
+    static const int env_kg2_pf = []() {
+        if (const char* s = std::getenv("NEFON_EXL3_KG2_PREFILL"); s && s[0]) {
+            return std::clamp(std::atoi(s), 1, 8);
+        }
+        return 0;
+    }();
+    int k_grid2 = (env_kg2_pf > 0) ? env_kg2_pf : ((M <= 128) ? 2 : 1);
+    k_grid2 = std::min(k_grid2, std::max(1, FF >> 4));
+
+    auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    auto chunk_ws_bytes = [&](int mc, int kg2) noexcept -> size_t {
+        const size_t tp = size_t(mc) * size_t(K);
+        const size_t mt = std::min(tp, size_t(E) + (tp >> 3));
+        return align256(sizeof(int32_t))
+             + align256(mt * sizeof(int32_t))
+             + align256(mt * sizeof(int32_t))
+             + align256(mt * size_t(EXL3_GRP_MAX_M) * sizeof(int32_t))
+             + align256(tp * size_t(FF) * sizeof(half))
+             + align256(size_t(kg2) * tp * size_t(L) * sizeof(float));
+    };
+
+    // If k_grid2 > 1 prevents fitting M in a single chunk, drop k_grid2 to 1 first.
+    if (k_grid2 > 1 && chunk_ws_bytes(M, k_grid2) > exl3_ws_bytes_ &&
+        chunk_ws_bytes(M, 1) <= exl3_ws_bytes_) {
+        k_grid2 = 1;
+    }
+
+    int mc_cap = M;
+    while (mc_cap > 16 && chunk_ws_bytes(mc_cap, k_grid2) > exl3_ws_bytes_) {
+        mc_cap = (mc_cap + 1) / 2;
+    }
+    if (chunk_ws_bytes(mc_cap, k_grid2) > exl3_ws_bytes_ && k_grid2 > 1) {
+        k_grid2 = 1;
+        mc_cap = M;
+        while (mc_cap > 16 && chunk_ws_bytes(mc_cap, k_grid2) > exl3_ws_bytes_) {
+            mc_cap = (mc_cap + 1) / 2;
+        }
+    }
+
+    uint8_t* ws_base = static_cast<uint8_t*>(d_exl3_ws_);
+    const size_t grp_smem_bytes = size_t(EXL3_GRP_MAX_M) * size_t(L) * sizeof(half);
+
+    for (int m0 = 0; m0 < M; m0 += mc_cap) {
+        const int mc = std::min(mc_cap, M - m0);
+        const int tp = mc * K;
+        const int mt = std::min(tp, E + (tp >> 3));
+
+        size_t off = 0;
+        auto carve_ws = [&](size_t bytes) noexcept -> uint8_t* {
+            off = align256(off);
+            uint8_t* p = ws_base + off;
+            off += align256(bytes);
+            return p;
+        };
+
+        int32_t* d_num_tiles  = reinterpret_cast<int32_t*>(carve_ws(sizeof(int32_t)));
+        int32_t* d_tile_e     = reinterpret_cast<int32_t*>(carve_ws(size_t(mt) * sizeof(int32_t)));
+        int32_t* d_tile_cnt   = reinterpret_cast<int32_t*>(carve_ws(size_t(mt) * sizeof(int32_t)));
+        int32_t* d_tile_pairs = reinterpret_cast<int32_t*>(carve_ws(size_t(mt) * size_t(EXL3_GRP_MAX_M) * sizeof(int32_t)));
+        half*    d_a1_rot     = reinterpret_cast<half*>(carve_ws(size_t(tp) * size_t(FF) * sizeof(half)));
+        float*   d_partials   = reinterpret_cast<float*>(carve_ws(size_t(k_grid2) * size_t(tp) * size_t(L) * sizeof(float)));
+
+        const float*   x_slice   = d_x_f32 + size_t(m0) * size_t(L);
+        float*         y_slice   = d_y_out_f32 + size_t(m0) * size_t(L);
+        const int32_t* ids_slice = d_topk_ids + size_t(m0) * size_t(K);
+        const float*   w_slice   = d_topk_weights + size_t(m0) * size_t(K);
+
+        // 1) GPU tiled grouping (1 CTA, ~5 us, zero host sync)
+        nemochonk_exl3_moe_tile_prefill_kernel<<<1, 256, 0, compute_stream>>>(
+            ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, tp, E, mt);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        const Exl3GroupPlanView plan_view{d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs};
+        const dim3 g_w1(FF >> 7, mt);
+        const dim3 g_w2(L >> 6, k_grid2, mt);
+
+        // 2) Grouped W1 + ClampedReLU2 + WHT-128 (reuses W1 trellis up to 8x per tile!)
+        switch (w1_mode) {
+            case 2:
+                nemochonk_exl3_moe_w1_fused_grouped_kernel<2, EXL3_GRP_MAX_M, false><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                    x_slice, plan_view, d_experts, d_a1_rot, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                break;
+            case 3:
+                nemochonk_exl3_moe_w1_fused_grouped_kernel<3, EXL3_GRP_MAX_M, false><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                    x_slice, plan_view, d_experts, d_a1_rot, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                break;
+            case 23:
+                nemochonk_exl3_moe_w1_fused_grouped_kernel<23, EXL3_GRP_MAX_M, false><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                    x_slice, plan_view, d_experts, d_a1_rot, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                break;
+            default:
+                nemochonk_exl3_moe_w1_fused_grouped_kernel<0, EXL3_GRP_MAX_M, false><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                    x_slice, plan_view, d_experts, d_a1_rot, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                break;
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        // 3) Grouped Split-K W2 (reuses W2 trellis up to 8x per tile!)
+        switch (w2_mode) {
+            case 2:
+                nemochonk_exl3_moe_w2_splitk_grouped_kernel<2, EXL3_GRP_MAX_M, false><<<g_w2, 128, 0, compute_stream>>>(
+                    d_a1_rot, plan_view, d_experts, d_partials, FF, L, tp, E, k_grid2);
+                break;
+            case 3:
+                nemochonk_exl3_moe_w2_splitk_grouped_kernel<3, EXL3_GRP_MAX_M, false><<<g_w2, 128, 0, compute_stream>>>(
+                    d_a1_rot, plan_view, d_experts, d_partials, FF, L, tp, E, k_grid2);
+                break;
+            case 23:
+                nemochonk_exl3_moe_w2_splitk_grouped_kernel<23, EXL3_GRP_MAX_M, false><<<g_w2, 128, 0, compute_stream>>>(
+                    d_a1_rot, plan_view, d_experts, d_partials, FF, L, tp, E, k_grid2);
+                break;
+            default:
+                nemochonk_exl3_moe_w2_splitk_grouped_kernel<0, EXL3_GRP_MAX_M, false><<<g_w2, 128, 0, compute_stream>>>(
+                    d_a1_rot, plan_view, d_experts, d_partials, FF, L, tp, E, k_grid2);
+                break;
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        // 4) Deterministic W2 reduce + WHT-128 + weighted sum -> y_out_f32 [mc, L] (zero atomics!)
+        nemochonk_exl3_moe_w2_reduce_kernel<<<dim3(L >> 7, mc), 256, 0, compute_stream>>>(
+            d_partials, ids_slice, w_slice, d_experts, y_slice,
+            L, mc, K, E, k_grid2, add_to_y);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
+}
+
+void NemoChonkMoePool::launch_m1_exl3_full_vram_direct(
+    int layer_idx,
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    const float* d_x_f32,
+    float* d_y_out_f32,
+    cudaStream_t compute_stream)
+{
+    if (!exl3_mode_ || !full_vram_exl3_) return;
+    launch_exl3_gpu_routed(
+        layer_idx, d_x_f32, d_y_out_f32,
+        d_topk_ids, d_topk_weights,
+        1, /*add_to_y=*/false, compute_stream);
+}
+
+void NemoChonkMoePool::record_m1_exl3_full_vram_stats() noexcept {
+    const int K = cfg_.moe_top_k;
+    stats_.total_token_layers += 1ULL;
+    stats_.total_routed_slots += uint64_t(K);
+    stats_.hits_vram += uint64_t(K);
+    stats_.total_vram_hits += uint64_t(K);
 }
 
 void NemoChonkMoePool::finish_exl3_m1(
@@ -5405,14 +5776,21 @@ void NemoChonkMoePool::finish_exl3_batch(
     const int FF = cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
 
-    // Zero-sync GPU-indexed path for full-VRAM MTP-3 / spec-verify (M = 2..8):
-    // 5 launches per layer, zero host syncs, zero D2H, zero atomics!
-    if (exl3_batch_used_gpu_route_ && full_vram_exl3_ && M <= EXL3_GPU_BATCH_MAX_M &&
+    // Zero-sync GPU-indexed path for full-VRAM MTP-3 / spec-verify (M = 2..8)
+    // AND grouped tiled GPU prefill (M > 8): zero host syncs, zero D2H/H2D, zero atomics!
+    if (exl3_batch_used_gpu_route_ && full_vram_exl3_ &&
         exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
-        launch_exl3_gpu_routed(
-            layer_idx, d_x_f32, d_y_out_f32,
-            exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
-            M, add_to_y, compute_stream);
+        if (M <= EXL3_GPU_BATCH_MAX_M) {
+            launch_exl3_gpu_routed(
+                layer_idx, d_x_f32, d_y_out_f32,
+                exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
+                M, add_to_y, compute_stream);
+        } else {
+            launch_exl3_gpu_routed_prefill(
+                layer_idx, d_x_f32, d_y_out_f32,
+                exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
+                M, add_to_y, compute_stream);
+        }
         stats_.total_token_layers += uint64_t(M);
         stats_.total_routed_slots += uint64_t(M) * uint64_t(K);
         stats_.hits_vram += uint64_t(M) * uint64_t(K);
@@ -5941,8 +6319,8 @@ void NemoChonkMoePool::begin_route_async(
         (void)is_spec_verify;
         exl3_batch_topk_ids_ptr_ = d_topk_ids;
         exl3_batch_topk_w_ptr_ = d_topk_weights;
-        if (full_vram_exl3_ && M <= EXL3_GPU_BATCH_MAX_M) {
-            // Zero-sync GPU-indexed path for M=1..8 (covers MTP-3 verify & non-graph M=1).
+        if (full_vram_exl3_ && (M <= EXL3_GPU_BATCH_MAX_M || can_use_exl3_prefill_grouped(layer_idx, M))) {
+            // Zero-sync GPU-indexed path for M=1..8 (MTP verify / M=1) and grouped tiled prefill (M > 8).
             exl3_batch_used_gpu_route_ = true;
             return;
         }
