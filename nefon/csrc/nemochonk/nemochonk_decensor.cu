@@ -885,6 +885,30 @@ bool DecensorGpuState::prepare_launch(
     return true;
 }
 
+DecensorBlockDeviceView DecensorGpuState::block_device_view(
+    int block_idx, const DecensorConfig& cfg) const noexcept
+{
+    DecensorBlockDeviceView v{};
+    if (!uploaded_ || d_directions_ == nullptr || d_thresholds_ == nullptr ||
+        d_layer_weights_ == nullptr || d_mode_strength_ == nullptr ||
+        cfg.strength_scale <= 0.0f || block_idx < 0 || block_idx >= num_blocks_) {
+        return v;
+    }
+    const int slot = block_to_slot_[static_cast<size_t>(block_idx)];
+    if (slot < 0 || slot >= num_hotspots_) {
+        return v;
+    }
+    const size_t dir_off = static_cast<size_t>(slot) * static_cast<size_t>(rank_) * static_cast<size_t>(dim_);
+    const size_t tau_off = static_cast<size_t>(slot) * static_cast<size_t>(rank_);
+    v.directions = d_directions_ + dir_off;
+    v.thresholds = d_thresholds_ + tau_off;
+    v.layer_weight = d_layer_weights_ + slot;
+    v.mode_strength = d_mode_strength_;
+    v.rank = rank_;
+    v.threshold_scale = (cfg.threshold_scale >= 0.0f) ? cfg.threshold_scale : default_threshold_scale_;
+    return v;
+}
+
 DecensorGpuState::~DecensorGpuState() {
     free();
 }

@@ -2565,17 +2565,19 @@ void test_moe_safe_eviction_cpu() {
 void test_weg1_part_a_cpu() {
     using namespace hf::nemochonk;
 
-    // 10a. Configurable NemoChonk MTP Draft Depth (--draft-k 1..3 & NEFON_NEMOCHONK_DRAFT_K)
+    // 10a. Configurable NemoChonk MTP Draft Depth (--draft-k 1..6 & NEFON_NEMOCHONK_DRAFT_K)
     {
         check(NemoChonkEngine::resolve_mtp_draft_k(0, 3, nullptr) == 3 &&
                   NemoChonkEngine::resolve_mtp_draft_k(1, 3, nullptr) == 1 &&
                   NemoChonkEngine::resolve_mtp_draft_k(2, 3, nullptr) == 2 &&
                   NemoChonkEngine::resolve_mtp_draft_k(3, 3, nullptr) == 3 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(5, 3, nullptr) == 5 &&
                   NemoChonkEngine::resolve_mtp_draft_k(0, 3, "1") == 1 &&
-                  NemoChonkEngine::resolve_mtp_draft_k(0, 3, "2") == 2 &&
+                  NemoChonkEngine::resolve_mtp_draft_k(0, 3, "6") == 6 &&
                   NemoChonkEngine::resolve_mtp_draft_k(1, 3, "3") == 1 &&
-                  NemoChonkEngine::resolve_mtp_draft_k(5, 2, nullptr) == 2,
-              "MTP draft_k resolution: default=3, CLI overrides env, clamps cleanly to [1, mtp_depth]");
+                  NemoChonkEngine::resolve_mtp_draft_k(9, 2, nullptr) == NemoChonkEngine::MAX_SPEC_K &&
+                  NemoChonkEngine::resolve_mtp_draft_k(0, 2, nullptr) == 2,
+              "MTP draft_k resolution: default=mtp_depth, CLI/env support up to MAX_SPEC_K=6");
     }
 
     // 10b. PSR Training-Free Cache-Prior Reranking (arXiv:2610.34721)

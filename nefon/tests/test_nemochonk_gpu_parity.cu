@@ -1982,6 +1982,14 @@ struct SyntheticSafetensorsWriter {
         entries.push_back(std::move(e));
     }
 
+    void add_i32(const std::string& name, std::vector<int64_t> shape, const std::vector<int32_t>& vals) {
+        Entry e{name, "I32", std::move(shape), payload.size(), vals.size() * sizeof(int32_t)};
+        const size_t off = payload.size();
+        payload.resize(off + e.nbytes);
+        if (!vals.empty()) std::memcpy(payload.data() + off, vals.data(), e.nbytes);
+        entries.push_back(std::move(e));
+    }
+
     void write(const std::filesystem::path& path) const {
         nlohmann::json hdr = nlohmann::json::object();
         for (const auto& e : entries) {
@@ -4854,6 +4862,847 @@ void test_phase3a1_exl3_roofline_parity() {
     chk(cudaStreamDestroy(stream), "p3a1 destroy stream");
 }
 
+// ============================================================================
+// 26. Phase-3A2 P0 Fixes & Wins Parity:
+//     26a. Decensor null-guard + fused wide_res_write_decensor_and_dual_read_rmsnorm parity (<1e-5)
+//     26b. GPU Sampler + Lossless Speculative Sampling exact distribution & greedy parity
+//     26c. Zero-Copy GDP State Ring wraparound rollback parity (<1e-5)
+//     26d. 128K-scale Tiled Indexer GEMM (TILE_M=16, TILE_K=16) parity (<1e-4)
+//     26e. End-to-End Engine: --lora EXL3 guard, M=1 DSA & M=2..4 Verify Graph bit-exactness,
+//          --decensor hotspot no-crash & think rollback, GPU sampled verify, prefix-cache mtp_kv_pos_
+// ============================================================================
+void test_phase3a2_p0_fixes_and_wins_parity() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p3a2 stream");
+
+    // ------------------------------------------------------------------------
+    // 26a. Null-guard + Fused wide_res_write_decensor_and_dual_read_rmsnorm
+    // ------------------------------------------------------------------------
+    {
+        auto test_decensor_shape = [&](int H, int M, const char* tag) {
+            constexpr int R = 3;
+            constexpr int K = 4;
+            constexpr float eps = 1e-5f;
+            constexpr float max_forget = 0.1f;
+
+            std::vector<float> h_streams(size_t(M) * R * H);
+            std::vector<float> h_upd(size_t(M) * H), h_extra(size_t(M) * H);
+            std::vector<float> h_wl = {-0.5f, 0.2f, 0.8f};
+            std::vector<float> h_rl = {2.0f, 3.0f, 4.0f};
+            std::vector<float> h_r1 = {-0.3f, 0.4f, 0.9f};
+            std::vector<float> h_r2 = {0.7f, -0.2f, 0.1f};
+            std::vector<float> h_nw1(H), h_nw2(H);
+            for (size_t i = 0; i < h_streams.size(); ++i) h_streams[i] = 0.4f * std::sin(0.017f * float(i + 1));
+            for (size_t i = 0; i < h_upd.size(); ++i) {
+                h_upd[i] = 0.3f * std::cos(0.023f * float(i + 1));
+                h_extra[i] = 0.2f * std::sin(0.031f * float(i + 1));
+            }
+            for (int d = 0; d < H; ++d) {
+                h_nw1[d] = 0.9f + 0.2f * std::sin(0.05f * float(d));
+                h_nw2[d] = 1.1f - 0.2f * std::cos(0.07f * float(d));
+            }
+
+            // Build an orthonormal rank-4 decensor map with 1 hotspot block (block 0)
+            // Mix active & inactive thresholds so some directions trigger and some don't!
+            DecensorMap dmap;
+            dmap.dim = H;
+            dmap.num_blocks = 2;
+            dmap.num_hotspots = 1;
+            dmap.rank = K;
+            dmap.default_think_strength = 0.8f;
+            dmap.default_answer_strength = 1.3f;
+            dmap.default_threshold_scale = 1.0f;
+            dmap.layer_indices = {0};
+            dmap.layer_weights = {0.75f};
+            dmap.block_to_slot = {0, -1};
+            dmap.directions.assign(size_t(K) * H, 0.0f);
+            for (int j = 0; j < K; ++j) {
+                double norm2 = 0.0;
+                for (int d = 0; d < H; ++d) {
+                    float v = (d % K == j) ? std::cos(0.013f * float(d + j + 1)) : 0.0f;
+                    dmap.directions[size_t(j) * H + d] = v;
+                    norm2 += double(v) * double(v);
+                }
+                float inv_n = 1.0f / float(std::sqrt(norm2));
+                for (int d = 0; d < H; ++d) dmap.directions[size_t(j) * H + d] *= inv_n;
+            }
+            dmap.thresholds = {-10.0f, 0.0f, 100.0f, -5.0f}; // j=0,3 always active, j=2 inactive!
+
+            DecensorConfig dcfg;
+            dcfg.map_path = "synthetic";
+            dcfg.strength_scale = 1.0f;
+            DecensorGpuState dgpu;
+            chk(dgpu.upload(dmap, stream) ? cudaSuccess : cudaErrorMemoryAllocation, "dgpu upload");
+            dgpu.set_think_mode(false, dcfg, stream);
+            const DecensorBlockDeviceView dv = dgpu.block_device_view(0, dcfg);
+
+            float *d_s_ref = nullptr, *d_s_fus = nullptr, *d_s_null = nullptr, *d_s_wr = nullptr;
+            float *d_u = nullptr, *d_eu = nullptr, *d_wl = nullptr, *d_rl = nullptr;
+            float *d_r1 = nullptr, *d_r2 = nullptr, *d_nw1 = nullptr, *d_nw2 = nullptr;
+            float *d_o1_ref = nullptr, *d_o2_ref = nullptr, *d_o1_fus = nullptr, *d_o2_fus = nullptr;
+            chk(cudaMalloc(&d_s_ref, h_streams.size() * 4), "m");
+            chk(cudaMalloc(&d_s_fus, h_streams.size() * 4), "m");
+            chk(cudaMalloc(&d_s_null, h_streams.size() * 4), "m");
+            chk(cudaMalloc(&d_s_wr, h_streams.size() * 4), "m");
+            chk(cudaMalloc(&d_u, h_upd.size() * 4), "m");
+            chk(cudaMalloc(&d_eu, h_extra.size() * 4), "m");
+            chk(cudaMalloc(&d_wl, R * 4), "m"); chk(cudaMalloc(&d_rl, R * 4), "m");
+            chk(cudaMalloc(&d_r1, R * 4), "m"); chk(cudaMalloc(&d_r2, R * 4), "m");
+            chk(cudaMalloc(&d_nw1, H * 4), "m"); chk(cudaMalloc(&d_nw2, H * 4), "m");
+            chk(cudaMalloc(&d_o1_ref, size_t(M) * H * 4), "m");
+            chk(cudaMalloc(&d_o2_ref, size_t(M) * H * 4), "m");
+            chk(cudaMalloc(&d_o1_fus, size_t(M) * H * 4), "m");
+            chk(cudaMalloc(&d_o2_fus, size_t(M) * H * 4), "m");
+
+            chk(cudaMemcpy(d_s_ref, h_streams.data(), h_streams.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_s_fus, h_streams.data(), h_streams.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_s_null, h_streams.data(), h_streams.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_s_wr, h_streams.data(), h_streams.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_u, h_upd.data(), h_upd.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_eu, h_extra.data(), h_extra.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_wl, h_wl.data(), R * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_rl, h_rl.data(), R * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_r1, h_r1.data(), R * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_r2, h_r2.data(), R * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_nw1, h_nw1.data(), H * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_nw2, h_nw2.data(), H * 4, cudaMemcpyHostToDevice), "c");
+
+            // 1) Null-guard check: passing nullptr read_logit1/out1 must NOT crash and match wide_res_write!
+            launch_wide_res_write_and_dual_read_rmsnorm(
+                d_s_null, d_u, d_eu, d_wl, d_rl, max_forget,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                M, H, R, eps, stream);
+            launch_wide_res_write(d_s_wr, d_u, d_eu, d_wl, d_rl, max_forget, M, H, R, stream);
+
+            // 2) Reference separate write + decensor + dual read
+            launch_wide_res_write(d_s_ref, d_u, d_eu, d_wl, d_rl, max_forget, M, H, R, stream);
+            dgpu.launch_apply_wide_res_f32(d_s_ref, M, R, 0, dcfg, stream);
+            launch_wide_res_read_rmsnorm(d_s_ref, d_r1, d_nw1, d_o1_ref, M, H, R, eps, stream);
+            launch_wide_res_read_rmsnorm(d_s_ref, d_r2, d_nw2, d_o2_ref, M, H, R, eps, stream);
+
+            // 3) Fused 1-kernel write + decensor + dual read
+            launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+                d_s_fus, d_u, d_eu, d_wl, d_rl, max_forget,
+                dv.directions, dv.thresholds, dv.layer_weight, dv.mode_strength, dv.rank, dv.threshold_scale,
+                d_r1, d_nw1, d_o1_fus, d_r2, d_nw2, d_o2_fus,
+                M, H, R, eps, stream);
+            chk(cudaStreamSynchronize(stream), "decensor parity sync");
+
+            std::vector<float> hs_ref(h_streams.size()), hs_fus(h_streams.size());
+            std::vector<float> hs_null(h_streams.size()), hs_wr(h_streams.size());
+            std::vector<float> ho1_ref(size_t(M) * H), ho1_fus(size_t(M) * H);
+            std::vector<float> ho2_ref(size_t(M) * H), ho2_fus(size_t(M) * H);
+            chk(cudaMemcpy(hs_ref.data(), d_s_ref, hs_ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(hs_fus.data(), d_s_fus, hs_fus.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(hs_null.data(), d_s_null, hs_null.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(hs_wr.data(), d_s_wr, hs_wr.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(ho1_ref.data(), d_o1_ref, ho1_ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(ho1_fus.data(), d_o1_fus, ho1_fus.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(ho2_ref.data(), d_o2_ref, ho2_ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(ho2_fus.data(), d_o2_fus, ho2_fus.size() * 4, cudaMemcpyDeviceToHost), "c");
+
+            const float diff_null = max_abs_diff(hs_null, hs_wr);
+            const float diff_s  = max_abs_diff(hs_ref, hs_fus);
+            const float diff_o1 = max_abs_diff(ho1_ref, ho1_fus);
+            const float diff_o2 = max_abs_diff(ho2_ref, ho2_fus);
+            const float worst = std::max({diff_s, diff_o1, diff_o2});
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "Phase3A2 Fused Decensor %s (H=%d M=%d) null_guard=%.1e fused_max_diff=%.2e < 1e-5",
+                          tag, H, M, diff_null, worst);
+            check(diff_null == 0.0f && worst < 1e-5f, msg);
+
+            dgpu.free();
+            chk(cudaFree(d_s_ref), "f"); chk(cudaFree(d_s_fus), "f");
+            chk(cudaFree(d_s_null), "f"); chk(cudaFree(d_s_wr), "f");
+            chk(cudaFree(d_u), "f"); chk(cudaFree(d_eu), "f");
+            chk(cudaFree(d_wl), "f"); chk(cudaFree(d_rl), "f");
+            chk(cudaFree(d_r1), "f"); chk(cudaFree(d_r2), "f");
+            chk(cudaFree(d_nw1), "f"); chk(cudaFree(d_nw2), "f");
+            chk(cudaFree(d_o1_ref), "f"); chk(cudaFree(d_o2_ref), "f");
+            chk(cudaFree(d_o1_fus), "f"); chk(cudaFree(d_o2_fus), "f");
+        };
+        test_decensor_shape(3072, 1, "f4-M1");
+        test_decensor_shape(3072, 4, "f4-M4");
+        test_decensor_shape(192,  4, "scalar-M4");
+    }
+
+    // ------------------------------------------------------------------------
+    // 26b. GPU Sampler + Lossless Speculative Sampling Exact Distribution Parity
+    // ------------------------------------------------------------------------
+    {
+        constexpr int V = 2048;
+        constexpr int M = 4;
+        std::vector<float> h_logits(size_t(M) * V, -8.0f);
+        // Distinct peaked synthetic distribution on tokens 0..7 so we can verify exact probabilities!
+        const float base_top[8] = {3.2f, 2.9f, 2.5f, 2.1f, 1.6f, 1.0f, 0.2f, -1.0f};
+        for (int m = 0; m < M; ++m) {
+            for (int i = 0; i < 8; ++i) {
+                h_logits[size_t(m) * V + i] = base_top[(i + m) % 8];
+            }
+        }
+
+        float* d_logits = nullptr;
+        int32_t* d_drafts = nullptr;
+        GpuSampleRowOut* d_out = nullptr;
+        chk(cudaMalloc(&d_logits, h_logits.size() * 4), "m");
+        chk(cudaMalloc(&d_drafts, 3 * sizeof(int32_t)), "m");
+        chk(cudaMalloc(&d_out, M * sizeof(GpuSampleRowOut)), "m");
+        chk(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice), "c");
+
+        // 1) Greedy equivalence (T=0)
+        const int32_t h_d_greedy[3] = {0, 7, 5}; // m=0 argmax is 0 (accept), m=1 argmax is 7 (accept), m=2 argmax is 6 (reject)
+        chk(cudaMemcpy(d_drafts, h_d_greedy, 3 * sizeof(int32_t), cudaMemcpyHostToDevice), "c");
+        launch_nemochonk_gpu_sample_verify(
+            d_logits, M, V, 0.0f, 0, 1.0f, 0.0f, 12345ULL, d_drafts, 3, d_out, stream);
+        chk(cudaStreamSynchronize(stream), "greedy sample sync");
+        GpuSampleRowOut h_out[M];
+        chk(cudaMemcpy(h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost), "c");
+        check(h_out[0].token == 0 && h_out[0].accepted == 1 &&
+              h_out[1].token == 7 && h_out[1].accepted == 1 &&
+              h_out[2].token == 6 && h_out[2].accepted == 0 &&
+              h_out[3].token == 5 && h_out[3].accepted == 0,
+              "Phase3A2 GPU Sampler T=0 greedy & speculative verify exact");
+
+        // 2) Lossless speculative sampling exact distribution test (T=0.8, top_p=0.92, min_p=0.02, top_k=0)
+        const float T = 0.8f, top_p = 0.92f, min_p = 0.02f;
+        // Compute exact reference target distribution p_ref for row 0
+        std::vector<std::pair<float, int>> sorted0(V);
+        for (int v = 0; v < V; ++v) sorted0[size_t(v)] = {h_logits[size_t(v)], v};
+        std::sort(sorted0.begin(), sorted0.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        const float max_l = sorted0[0].first;
+        std::vector<double> probs(V, 0.0);
+        double z_all = 0.0;
+        for (int i = 0; i < V; ++i) {
+            probs[size_t(i)] = std::exp((sorted0[size_t(i)].first - max_l) / T);
+            z_all += probs[size_t(i)];
+        }
+        int keep = V;
+        for (int i = 1; i < keep; ++i) {
+            if (probs[size_t(i)] < probs[0] * min_p) { keep = i; break; }
+        }
+        double cum = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            cum += probs[size_t(i)] / z_all;
+            if (cum >= top_p) { keep = i + 1; break; }
+        }
+        std::vector<double> p_ref(V, 0.0);
+        double z_keep = 0.0;
+        for (int i = 0; i < keep; ++i) z_keep += probs[size_t(i)];
+        for (int i = 0; i < keep; ++i) p_ref[size_t(sorted0[size_t(i)].second)] = probs[size_t(i)] / z_keep;
+
+        // Run N=6000 speculative draws with draft=0 (which has p_ref[0] ~ 0.36)
+        constexpr int N_TRIALS = 6000;
+        const int32_t d_spec = 0;
+        chk(cudaMemcpy(d_drafts, &d_spec, sizeof(int32_t), cudaMemcpyHostToDevice), "c");
+        std::vector<int> counts(V, 0);
+        int acc_cnt = 0;
+        for (int t = 0; t < N_TRIALS; ++t) {
+            launch_nemochonk_gpu_sample_verify(
+                d_logits, 1, V, T, 0, top_p, min_p, 0x9E3779B97F4A7C15ULL * uint64_t(t + 1),
+                d_drafts, 1, d_out, stream);
+            GpuSampleRowOut ro{};
+            chk(cudaMemcpyAsync(&ro, d_out, sizeof(ro), cudaMemcpyDeviceToHost, stream), "c");
+            chk(cudaStreamSynchronize(stream), "s");
+            if (ro.token >= 0 && ro.token < V) ++counts[size_t(ro.token)];
+            acc_cnt += ro.accepted;
+        }
+        double max_p_err = 0.0;
+        for (int v = 0; v < V; ++v) {
+            const double emp = double(counts[size_t(v)]) / double(N_TRIALS);
+            max_p_err = std::max(max_p_err, std::fabs(emp - p_ref[size_t(v)]));
+        }
+        const double emp_acc = double(acc_cnt) / double(N_TRIALS);
+        const double acc_err = std::fabs(emp_acc - p_ref[0]);
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "Phase3A2 Lossless Speculative GPU Sampler (N=%d, T=0.8, top_p=0.92, min_p=0.02): "
+                      "acc=%.4f vs p(x)=%.4f (err=%.4f), max_tv_err=%.4f < 0.025",
+                      N_TRIALS, emp_acc, p_ref[0], acc_err, max_p_err);
+        check(acc_err < 0.025 && max_p_err < 0.025, msg);
+
+        // 3) All-tied uniform logits + top_k=40 strictly restricts samples to [0..39]
+        std::vector<float> h_tied(V, 1.5f);
+        chk(cudaMemcpy(d_logits, h_tied.data(), V * 4, cudaMemcpyHostToDevice), "c");
+        bool tied_ok = true;
+        for (int t = 0; t < 200; ++t) {
+            launch_nemochonk_gpu_sample_verify(
+                d_logits, 1, V, 1.0f, 40, 1.0f, 0.0f, 7777ULL + uint64_t(t),
+                nullptr, 0, d_out, stream);
+            GpuSampleRowOut ro{};
+            chk(cudaMemcpyAsync(&ro, d_out, sizeof(ro), cudaMemcpyDeviceToHost, stream), "c");
+            chk(cudaStreamSynchronize(stream), "s");
+            if (ro.token < 0 || ro.token >= 40) { tied_ok = false; break; }
+        }
+        check(tied_ok, "Phase3A2 GPU Sampler all-tied uniform logits + top_k=40 strictly emits [0..39]");
+
+        // 4) Incremental penalty + logit_bias parity across M=3 verify rows
+        std::vector<float> h_pen_l(size_t(3) * V, 1.0f);
+        chk(cudaMemcpy(d_logits, h_pen_l.data(), h_pen_l.size() * 4, cudaMemcpyHostToDevice), "c");
+        const int32_t h_pids[1] = {10};
+        const int32_t h_pcnt[1] = {2};
+        const int32_t h_dr[2] = {10, 20};
+        const int32_t h_bids[1] = {30};
+        const float   h_bvals[1] = {2.5f};
+        int32_t *d_pi = nullptr, *d_pc = nullptr, *d_bi = nullptr;
+        float* d_bv = nullptr;
+        chk(cudaMalloc(&d_pi, 4), "m"); chk(cudaMalloc(&d_pc, 4), "m");
+        chk(cudaMalloc(&d_bi, 4), "m"); chk(cudaMalloc(&d_bv, 4), "m");
+        chk(cudaMemcpy(d_pi, h_pids, 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_pc, h_pcnt, 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_drafts, h_dr, 8, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_bi, h_bids, 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_bv, h_bvals, 4, cudaMemcpyHostToDevice), "c");
+        launch_sampler_apply_penalties_bias(
+            d_logits, 3, V, d_pi, d_pc, 1, d_drafts, 2, d_bi, d_bv, 1,
+            2.0f, 0.5f, 0.25f, stream);
+        chk(cudaStreamSynchronize(stream), "pen sync");
+        chk(cudaMemcpy(h_pen_l.data(), d_logits, h_pen_l.size() * 4, cudaMemcpyDeviceToHost), "c");
+        // Row 0: tok 10 cnt=2 -> 1/2 - 0.5 - 0.5 = -0.5; tok 20 cnt=0 -> 1.0; tok 30 -> 3.5
+        // Row 1: tok 10 cnt=3 -> 1/2 - 0.5 - 0.75 = -0.75; tok 20 cnt=0 -> 1.0
+        // Row 2: tok 10 cnt=3 -> -0.75; tok 20 cnt=1 -> 1/2 - 0.5 - 0.25 = -0.25
+        const bool pen_ok =
+            std::fabs(h_pen_l[0 * V + 10] - (-0.5f)) < 1e-5f &&
+            std::fabs(h_pen_l[0 * V + 20] - 1.0f) < 1e-5f &&
+            std::fabs(h_pen_l[0 * V + 30] - 3.5f) < 1e-5f &&
+            std::fabs(h_pen_l[1 * V + 10] - (-0.75f)) < 1e-5f &&
+            std::fabs(h_pen_l[1 * V + 20] - 1.0f) < 1e-5f &&
+            std::fabs(h_pen_l[2 * V + 10] - (-0.75f)) < 1e-5f &&
+            std::fabs(h_pen_l[2 * V + 20] - (-0.25f)) < 1e-5f;
+        check(pen_ok, "Phase3A2 GPU Sampler sparse penalties + incremental draft counts + logit_bias exact");
+
+        chk(cudaFree(d_pi), "f"); chk(cudaFree(d_pc), "f"); chk(cudaFree(d_bi), "f"); chk(cudaFree(d_bv), "f");
+        chk(cudaFree(d_logits), "f"); chk(cudaFree(d_drafts), "f"); chk(cudaFree(d_out), "f");
+    }
+
+    // ------------------------------------------------------------------------
+    // 26c. Zero-Copy GDP State Ring Wraparound Rollback Parity (DK=128, DV=64, R=3)
+    // ------------------------------------------------------------------------
+    {
+        constexpr int H_QK = 4, H_V = 4, DK = 128, DV = 64, R_HH = 3, CK = 4;
+        constexpr int C = H_QK * DK + H_QK * R_HH * DK + H_V * R_HH * DV;
+        constexpr int RING_SLOTS = 4;
+        constexpr int M_VER = 4;
+        const size_t ssm_elems = size_t(H_V) * DV * DK;
+        const size_t conv_elems = size_t(C) * (CK - 1);
+
+        std::vector<float> h_cw(size_t(C) * CK);
+        for (size_t i = 0; i < h_cw.size(); ++i) h_cw[i] = 0.2f * std::sin(0.011f * float(i + 1));
+
+        float *d_cw = nullptr, *d_ring_ssm = nullptr, *d_ring_conv = nullptr;
+        float *d_ref_ssm = nullptr, *d_ref_conv = nullptr;
+        float *d_qkv_ring = nullptr, *d_qkv_ref = nullptr, *d_g = nullptr, *d_beta = nullptr;
+        float *d_out_ring = nullptr, *d_out_ref = nullptr;
+        int32_t* d_slot = nullptr;
+        chk(cudaMalloc(&d_cw, h_cw.size() * 4), "m");
+        chk(cudaMalloc(&d_ring_ssm, RING_SLOTS * ssm_elems * 4), "m");
+        chk(cudaMalloc(&d_ring_conv, RING_SLOTS * conv_elems * 4), "m");
+        chk(cudaMalloc(&d_ref_ssm, ssm_elems * 4), "m");
+        chk(cudaMalloc(&d_ref_conv, conv_elems * 4), "m");
+        chk(cudaMalloc(&d_qkv_ring, size_t(M_VER) * C * 4), "m");
+        chk(cudaMalloc(&d_qkv_ref, size_t(C) * 4), "m");
+        chk(cudaMalloc(&d_g, size_t(M_VER) * H_V * 4), "m");
+        chk(cudaMalloc(&d_beta, size_t(M_VER) * H_V * R_HH * 4), "m");
+        chk(cudaMalloc(&d_out_ring, size_t(M_VER) * H_V * DV * 4), "m");
+        chk(cudaMalloc(&d_out_ref, size_t(M_VER) * H_V * DV * 4), "m");
+        chk(cudaMalloc(&d_slot, sizeof(int32_t)), "m");
+
+        chk(cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemset(d_ring_ssm, 0, RING_SLOTS * ssm_elems * 4), "z");
+        chk(cudaMemset(d_ring_conv, 0, RING_SLOTS * conv_elems * 4), "z");
+        chk(cudaMemset(d_ref_ssm, 0, ssm_elems * 4), "z");
+        chk(cudaMemset(d_ref_conv, 0, conv_elems * 4), "z");
+
+        const int acc_seq[6] = {0, 1, 2, 3, 1, 2}; // Exercises wraparound across all 4 ring slots!
+        int ring_slot = 0;
+        float worst_diff = 0.0f;
+        for (int cyc = 0; cyc < 6; ++cyc) {
+            std::vector<float> h_qkv(size_t(M_VER) * C);
+            std::vector<float> h_g(size_t(M_VER) * H_V);
+            std::vector<float> h_beta(size_t(M_VER) * H_V * R_HH);
+            for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = 0.3f * std::cos(0.019f * float(i + cyc * 97 + 1));
+            for (size_t i = 0; i < h_g.size(); ++i) h_g[i] = -0.15f - 0.1f * std::fabs(std::sin(float(i + cyc)));
+            for (size_t i = 0; i < h_beta.size(); ++i) h_beta[i] = 0.25f + 0.1f * std::sin(float(i + cyc));
+
+            chk(cudaMemcpy(d_qkv_ring, h_qkv.data(), h_qkv.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_g, h_g.data(), h_g.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_slot, &ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice), "c");
+
+            // Ring verify M=4 (saves S_0..S_3 in slots (ring_slot + 0..3) % 4)
+            launch_gdp_conv1d_silu(d_qkv_ring, d_cw, d_ring_conv, M_VER, C, CK, stream,
+                                   d_ring_conv, conv_elems, d_slot, RING_SLOTS);
+            launch_gdp_recurrence_h3(d_qkv_ring, d_g, d_beta, d_ring_ssm, d_out_ring,
+                                     M_VER, H_QK, H_V, DK, DV, R_HH, stream,
+                                     d_ring_ssm, ssm_elems, d_slot, RING_SLOTS);
+
+            // Reference M=1 step-by-step for only the (n_acc + 1) accepted tokens!
+            const int n_acc = acc_seq[cyc];
+            for (int m = 0; m <= n_acc; ++m) {
+                chk(cudaMemcpyAsync(d_qkv_ref, h_qkv.data() + size_t(m) * C, size_t(C) * 4, cudaMemcpyHostToDevice, stream), "c");
+                launch_gdp_conv1d_silu(d_qkv_ref, d_cw, d_ref_conv, 1, C, CK, stream);
+                launch_gdp_recurrence_h3(d_qkv_ref, d_g + size_t(m) * H_V, d_beta + size_t(m) * H_V * R_HH,
+                                         d_ref_ssm, d_out_ref + size_t(m) * H_V * DV,
+                                         1, H_QK, H_V, DK, DV, R_HH, stream);
+            }
+            chk(cudaStreamSynchronize(stream), "ring sync");
+
+            // Zero-copy rollback: advance slot only!
+            ring_slot = (ring_slot + n_acc) % RING_SLOTS;
+
+            // Compare accepted outputs & final committed SSM state
+            std::vector<float> ho_ring(size_t(n_acc + 1) * H_V * DV), ho_ref(size_t(n_acc + 1) * H_V * DV);
+            std::vector<float> hs_ring(ssm_elems), hs_ref(ssm_elems);
+            chk(cudaMemcpy(ho_ring.data(), d_out_ring, ho_ring.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(ho_ref.data(), d_out_ref, ho_ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(hs_ring.data(), d_ring_ssm + size_t(ring_slot) * ssm_elems, ssm_elems * 4, cudaMemcpyDeviceToHost), "c");
+            chk(cudaMemcpy(hs_ref.data(), d_ref_ssm, ssm_elems * 4, cudaMemcpyDeviceToHost), "c");
+            worst_diff = std::max(worst_diff, max_abs_diff(ho_ring, ho_ref));
+            worst_diff = std::max(worst_diff, max_abs_diff(hs_ring, hs_ref));
+        }
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "Phase3A2 Zero-Copy GDP State Ring (6 verify cycles, wraparound n_acc={0,1,2,3,1,2}) max_diff=%.2e < 1e-5",
+                      worst_diff);
+        check(worst_diff < 1e-5f, msg);
+
+        chk(cudaFree(d_cw), "f"); chk(cudaFree(d_ring_ssm), "f"); chk(cudaFree(d_ring_conv), "f");
+        chk(cudaFree(d_ref_ssm), "f"); chk(cudaFree(d_ref_conv), "f");
+        chk(cudaFree(d_qkv_ring), "f"); chk(cudaFree(d_qkv_ref), "f");
+        chk(cudaFree(d_g), "f"); chk(cudaFree(d_beta), "f");
+        chk(cudaFree(d_out_ring), "f"); chk(cudaFree(d_out_ref), "f"); chk(cudaFree(d_slot), "f");
+    }
+
+    // ------------------------------------------------------------------------
+    // 26d. Tiled 16x16 Indexer GEMM Scorer (M=64, past_len=4096, topk=2048) Parity
+    // ------------------------------------------------------------------------
+    {
+        constexpr int past_len = 4096, M_PF = 64, idx_h = 4, idx_d = 128, topk = 2048;
+        constexpr int max_seq = past_len + M_PF;
+        const size_t rb = dsa_idx_k_row_bytes(idx_d);
+
+        std::vector<uint8_t> h_ik_cache(size_t(max_seq) * rb);
+        uint32_t rng = 13579u;
+        for (int p = 0; p < max_seq; ++p) {
+            uint8_t* row = h_ik_cache.data() + size_t(p) * rb;
+            for (int d = 0; d < idx_d; ++d) {
+                rng = rng * 1664525u + 1013904223u;
+                row[d] = static_cast<uint8_t>(0x20u + ((rng >> 24) & 0x3Fu));
+            }
+            const float sc = 0.5f + 0.5f * std::fabs(std::sin(0.01f * float(p + 1)));
+            std::memcpy(row + idx_d, &sc, sizeof(float));
+        }
+        std::vector<float> h_iq(size_t(M_PF) * idx_h * idx_d);
+        std::vector<float> h_iws(size_t(M_PF) * idx_h);
+        for (size_t i = 0; i < h_iq.size(); ++i) h_iq[i] = 0.35f * std::sin(0.029f * float(i + 1));
+        for (size_t i = 0; i < h_iws.size(); ++i) h_iws[i] = 0.4f + 0.15f * float(i % 4);
+
+        uint8_t* d_ik = nullptr;
+        float *d_iq = nullptr, *d_iws = nullptr, *d_scores = nullptr;
+        int32_t *d_topk = nullptr, *d_cnt = nullptr;
+        chk(cudaMalloc(&d_ik, h_ik_cache.size()), "m");
+        chk(cudaMalloc(&d_iq, h_iq.size() * 4), "m");
+        chk(cudaMalloc(&d_iws, h_iws.size() * 4), "m");
+        chk(cudaMalloc(&d_scores, size_t(M_PF) * max_seq * 4), "m");
+        chk(cudaMalloc(&d_topk, size_t(M_PF) * topk * 4), "m");
+        chk(cudaMalloc(&d_cnt, size_t(M_PF) * 4), "m");
+        chk(cudaMemcpy(d_ik, h_ik_cache.data(), h_ik_cache.size(), cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * 4, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(d_iws, h_iws.data(), h_iws.size() * 4, cudaMemcpyHostToDevice), "c");
+
+        launch_dsa_idx_score_topk(d_iq, d_iws, d_ik, d_scores, d_topk, d_cnt,
+                                  past_len, M_PF, idx_h, idx_d, topk, stream);
+        chk(cudaStreamSynchronize(stream), "tiled idx sync");
+
+        std::vector<float> h_sc_gpu(size_t(M_PF) * max_seq);
+        chk(cudaMemcpy(h_sc_gpu.data(), d_scores, h_sc_gpu.size() * 4, cudaMemcpyDeviceToHost), "c");
+
+        // Compare against CPU reference on sampled rows (0, 15, 16, 31, 48, 63)
+        float worst_sc = 0.0f;
+        for (int m : {0, 15, 16, 31, 48, 63}) {
+            const int seq_len = past_len + m + 1;
+            for (int j = 0; j < seq_len; ++j) {
+                const uint8_t* kr = h_ik_cache.data() + size_t(j) * rb;
+                float ks = 0.0f;
+                std::memcpy(&ks, kr + idx_d, sizeof(float));
+                float total = 0.0f;
+                for (int h = 0; h < idx_h; ++h) {
+                    float dot = 0.0f;
+                    const float* qh = h_iq.data() + (size_t(m) * idx_h + h) * idx_d;
+                    for (int d = 0; d < idx_d; ++d) dot += qh[d] * nemochonk_fp8_e4m3fn_to_f32(kr[d]);
+                    total += h_iws[size_t(m) * idx_h + h] * std::max(0.0f, dot * ks);
+                }
+                worst_sc = std::max(worst_sc, std::fabs(total - h_sc_gpu[size_t(m) * max_seq + j]));
+            }
+        }
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "Phase3A2 Tiled 16x16 Indexer Scorer (M=%d, ctx=%d) matches CPU ref (max_abs_diff=%.2e < 1e-4)",
+                      M_PF, max_seq, worst_sc);
+        check(worst_sc < 1e-4f, msg);
+
+        chk(cudaFree(d_ik), "f"); chk(cudaFree(d_iq), "f"); chk(cudaFree(d_iws), "f");
+        chk(cudaFree(d_scores), "f"); chk(cudaFree(d_topk), "f"); chk(cudaFree(d_cnt), "f");
+    }
+
+    // ------------------------------------------------------------------------
+    // 26e. End-to-End Engine: --lora EXL3 Guard, M=1 DSA & M=2..4 Verify Graph Parity,
+    //      --decensor Hotspot No-Crash & Think Rollback, GPU Sampled Verify, Prefix-Cache mtp_kv_pos_
+    // ------------------------------------------------------------------------
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() / "nefon_test_nemochonk_phase3a2_e2e";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+
+        constexpr int dim = 128, num_res = 3, vocab_size = 256, n_heads = 2, n_kv_heads = 1, head_dim = 64;
+        constexpr int idx_h = 2, idx_d = 32, dsa_topk = 16;
+        constexpr int QK_H = 2, V_H = 2, DK = 32, DV = 32, R_HH = 2, CK = 4;
+        constexpr int L = 128, FF = 128, sh_ff = 128, E = 4, K_MOE = 2;
+
+        // 2-block hybrid: Block 0 = GDP+Dense ("M-"), Block 1 = DSA+MoE ("*E") -> 4 sublayers
+        {
+            nlohmann::json params = {
+                {"dim", dim},
+                {"n_layers", 4},
+                {"head_dim", head_dim},
+                {"hidden_dim", dim},
+                {"n_heads", n_heads},
+                {"n_kv_heads", n_kv_heads},
+                {"norm_eps", 1e-5},
+                {"vocab_size", vocab_size},
+                {"max_position_embeddings", 1024},
+                {"squared_relu_tanh_clamp_scale", 16.0},
+                {"hybrid_layer_pattern", "M-*E"},
+                {"residual", {
+                    {"wide_residual", {
+                        {"num_residuals", num_res},
+                        {"wide_embedding", false},
+                        {"write_init_scale", 0.01},
+                        {"retention", {{"init", 0.999}, {"max_forget", 0.1}}}
+                    }}
+                }},
+                {"gdp", {
+                    {"n_qk_heads", QK_H},
+                    {"n_v_heads", V_H},
+                    {"qk_head_dim", DK},
+                    {"v_head_dim", DV},
+                    {"num_householder", R_HH},
+                    {"conv_kernel_size", CK},
+                    {"decay", {{"lower_bound", -10.0}}}
+                }},
+                {"dsa", {
+                    {"n_heads", idx_h},
+                    {"head_dim", idx_d},
+                    {"topk", dsa_topk},
+                    {"norm_eps", 1e-5},
+                    {"fp8_indexer", true},
+                    {"fp8_kv_cache", true}
+                }},
+                {"moe", {
+                    {"num_experts", E},
+                    {"top_k", K_MOE},
+                    {"expert_latent_dim", L},
+                    {"expert_hidden_dim", FF},
+                    {"num_shared_experts", 1},
+                    {"routed_scale", 3.16},
+                    {"shortcut_moe", true},
+                    {"bias_on_logits", false}
+                }},
+                {"mtp", {
+                    {"depth", 3},
+                    {"is_moe", true},
+                    {"shortcut_moe", true},
+                    {"dsa", {
+                        {"n_heads", idx_h},
+                        {"head_dim", idx_d},
+                        {"topk", dsa_topk},
+                        {"norm_eps", 1e-5}
+                    }}
+                }}
+            };
+            std::ofstream ofs(tmp_dir / "params.json");
+            ofs << params.dump(2) << "\n";
+        }
+
+        auto make_bf16 = [](size_t n, float scale, float phase) {
+            std::vector<uint16_t> out(n);
+            for (size_t i = 0; i < n; ++i) {
+                float v = scale * std::sin(0.031f * float(i + 1) + phase);
+                out[i] = nemochonk_f32_to_bf16_bits(v);
+            }
+            return out;
+        };
+        auto make_f32 = [](size_t n, float scale, float phase) {
+            std::vector<float> out(n);
+            for (size_t i = 0; i < n; ++i) out[i] = scale * std::cos(0.027f * float(i + 1) + phase);
+            return out;
+        };
+        auto add_exl3_mat = [](SyntheticSafetensorsWriter& sw, const std::string& pfx,
+                               int in_f, int out_f, int bits, uint32_t seed) {
+            const int tiles_k = in_f / 16, tiles_n = out_f / 16;
+            const size_t t_elems = size_t(tiles_k) * size_t(tiles_n) * size_t(bits) * 16ULL;
+            std::vector<uint16_t> trellis(t_elems);
+            uint32_t r = seed;
+            for (size_t i = 0; i < t_elems; ++i) {
+                r = r * 1664525u + 1013904223u;
+                trellis[i] = static_cast<uint16_t>(r >> 16);
+            }
+            std::vector<uint16_t> suh(size_t(in_f), 0x3C00u);
+            std::vector<uint16_t> svh(size_t(out_f), 0x3800u);
+            sw.add_u16(pfx + ".trellis", {tiles_k, tiles_n, bits * 16}, trellis);
+            sw.add_f16(pfx + ".suh", {in_f}, suh);
+            sw.add_f16(pfx + ".svh", {out_f}, svh);
+        };
+
+        SyntheticSafetensorsWriter sw;
+        sw.add_bf16("tok_embeddings.weight", {vocab_size, dim}, make_bf16(size_t(vocab_size) * dim, 0.25f, 0.1f));
+        sw.add_f32("wide_residual_readout.read_logit", {num_res}, std::vector<float>(num_res, 0.0f));
+        sw.add_f32("norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        add_exl3_mat(sw, "output", dim, vocab_size, 6, 888u);
+
+        auto add_wide_conn = [&](const std::string& pfx, const std::string& br) {
+            sw.add_f32(pfx + br + "_connection.reader.read_logit", {num_res}, std::vector<float>(num_res, 0.0f));
+            sw.add_f32(pfx + br + "_connection.writer.write_logit", {num_res}, std::vector<float>(num_res, -2.0f));
+            sw.add_f32(pfx + br + "_connection.writer.discount.retention_logit", {num_res}, std::vector<float>(num_res, 4.0f));
+            sw.add_f32(pfx + br + "_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        };
+
+        // Block 0: layers.0 (GDP) + layers.1 (Dense)
+        const int gq = QK_H * DK, gk = QK_H * R_HH * DK, gv = V_H * R_HH * DV, gvo = V_H * DV;
+        add_wide_conn("layers.0.", "attention");
+        sw.add_bf16("layers.0.attention.wq.weight", {gq, dim}, make_bf16(size_t(gq) * dim, 0.08f, 0.1f));
+        sw.add_bf16("layers.0.attention.wk.weight", {gk, dim}, make_bf16(size_t(gk) * dim, 0.08f, 0.2f));
+        sw.add_bf16("layers.0.attention.wv.weight", {gv, dim}, make_bf16(size_t(gv) * dim, 0.08f, 0.3f));
+        sw.add_bf16("layers.0.attention.wo_gate.weight", {gvo, dim}, make_bf16(size_t(gvo) * dim, 0.08f, 0.4f));
+        sw.add_bf16("layers.0.attention.w_decay.weight", {V_H, dim}, make_bf16(size_t(V_H) * dim, 0.08f, 0.5f));
+        sw.add_bf16("layers.0.attention.w_beta.weight", {V_H * R_HH, dim}, make_bf16(size_t(V_H * R_HH) * dim, 0.08f, 0.6f));
+        sw.add_bf16("layers.0.attention.wo.weight", {dim, gvo}, make_bf16(size_t(dim) * gvo, 0.08f, 0.7f));
+        sw.add_f32("layers.0.attention.q_conv1d.weight", {gq, CK}, make_f32(size_t(gq) * CK, 0.1f, 0.1f));
+        sw.add_f32("layers.0.attention.k_conv1d.weight", {gk, CK}, make_f32(size_t(gk) * CK, 0.1f, 0.2f));
+        sw.add_f32("layers.0.attention.v_conv1d.weight", {gv, CK}, make_f32(size_t(gv) * CK, 0.1f, 0.3f));
+        sw.add_f32("layers.0.attention.decay.A_log", {V_H}, std::vector<float>(V_H, -1.0f));
+        sw.add_f32("layers.0.attention.decay.dt_bias", {V_H}, std::vector<float>(V_H, 0.0f));
+        sw.add_f32("layers.0.attention.o_norm.weight", {gvo}, std::vector<float>(gvo, 1.0f));
+
+        add_wide_conn("layers.1.", "ffn");
+        add_exl3_mat(sw, "layers.1.ffn.ffn.w1", dim, dim, 5, 41u);
+        add_exl3_mat(sw, "layers.1.ffn.ffn.w2", dim, dim, 5, 42u);
+
+        // Block 1: layers.2 (DSA) + layers.3 (MoE)
+        add_wide_conn("layers.2.", "attention");
+        sw.add_bf16("layers.2.attention.wq.weight", {n_heads * head_dim, dim}, make_bf16(size_t(n_heads * head_dim) * dim, 0.08f, 0.2f));
+        sw.add_bf16("layers.2.attention.wk.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 0.3f));
+        sw.add_bf16("layers.2.attention.wv.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 0.4f));
+        sw.add_bf16("layers.2.attention.wo.weight", {dim, n_heads * head_dim}, make_bf16(size_t(dim) * n_heads * head_dim, 0.08f, 0.5f));
+        sw.add_f32("layers.2.attention.indexer.q_input_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("layers.2.attention.indexer.q_input_norm.bias", {dim}, std::vector<float>(dim, 0.0f));
+        sw.add_bf16("layers.2.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(size_t(idx_h * idx_d) * dim, 0.08f, 0.6f));
+        sw.add_bf16("layers.2.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(size_t(idx_d) * dim, 0.08f, 0.7f));
+        sw.add_bf16("layers.2.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(size_t(idx_h) * dim, 0.08f, 0.8f));
+        sw.add_f32("layers.2.attention.indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+        sw.add_f32("layers.2.attention.indexer.k_norm.bias", {idx_d}, std::vector<float>(idx_d, 0.0f));
+
+        add_wide_conn("layers.3.", "ffn");
+        sw.add_f32("layers.3.shortcut_moe_reader.read_logit", {num_res}, std::vector<float>(num_res, 0.0f));
+        sw.add_f32("layers.3.shortcut_moe_pre_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("layers.3.gate.weight", {E, dim}, make_bf16(size_t(E) * dim, 0.1f, 1.0f));
+        sw.add_f32("layers.3.router_biases", {E}, make_f32(size_t(E), 0.05f, 1.1f));
+        sw.add_bf16("layers.3.routed_expert_down_proj.weight", {L, dim}, make_bf16(size_t(L) * dim, 0.08f, 1.2f));
+        sw.add_f32("layers.3.routed_expert_norm.weight", {L}, std::vector<float>(L, 1.0f));
+        sw.add_bf16("layers.3.routed_expert_up_proj.weight", {dim, L}, make_bf16(size_t(dim) * L, 0.08f, 1.3f));
+        add_exl3_mat(sw, "layers.3.shared_experts.w1", dim, sh_ff, 5, 51u);
+        add_exl3_mat(sw, "layers.3.shared_experts.w2", sh_ff, dim, 5, 52u);
+        const int exp_bits[4] = {2, 3, 4, 6};
+        for (int e = 0; e < E; ++e) {
+            add_exl3_mat(sw, "layers.3.experts." + std::to_string(e) + ".w1", L, FF, exp_bits[e], 110u + uint32_t(e) * 7u);
+            add_exl3_mat(sw, "layers.3.experts." + std::to_string(e) + ".w2", FF, L, exp_bits[(e + 1) & 3], 210u + uint32_t(e) * 11u);
+        }
+
+        // MTP layer
+        sw.add_f32("mtp_norm_e.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("mtp_norm_h.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("mtp_linear.weight", {dim, 2 * dim}, make_bf16(size_t(dim) * 2 * dim, 0.08f, 2.0f));
+        sw.add_f32("mtp_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("mtp_layers.0.attention_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("mtp_layers.0.attention.wq.weight", {n_heads * head_dim, dim}, make_bf16(size_t(n_heads * head_dim) * dim, 0.08f, 2.1f));
+        sw.add_bf16("mtp_layers.0.attention.wk.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 2.2f));
+        sw.add_bf16("mtp_layers.0.attention.wv.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 2.3f));
+        sw.add_bf16("mtp_layers.0.attention.wo.weight", {dim, n_heads * head_dim}, make_bf16(size_t(dim) * n_heads * head_dim, 0.08f, 2.4f));
+        sw.add_f32("mtp_layers.0.attention.indexer.q_input_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("mtp_layers.0.attention.indexer.q_input_norm.bias", {dim}, std::vector<float>(dim, 0.0f));
+        sw.add_bf16("mtp_layers.0.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(size_t(idx_h * idx_d) * dim, 0.08f, 2.5f));
+        sw.add_bf16("mtp_layers.0.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(size_t(idx_d) * dim, 0.08f, 2.6f));
+        sw.add_bf16("mtp_layers.0.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(size_t(idx_h) * dim, 0.08f, 2.7f));
+        sw.add_f32("mtp_layers.0.attention.indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+        sw.add_f32("mtp_layers.0.attention.indexer.k_norm.bias", {idx_d}, std::vector<float>(idx_d, 0.0f));
+        sw.add_f32("mtp_layers.0.ffn_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("mtp_layers.0.shortcut_moe_pre_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("mtp_layers.0.gate.weight", {E, dim}, make_bf16(size_t(E) * dim, 0.1f, 2.8f));
+        sw.add_f32("mtp_layers.0.router_biases", {E}, make_f32(size_t(E), 0.05f, 2.9f));
+        sw.add_bf16("mtp_layers.0.routed_expert_down_proj.weight", {L, dim}, make_bf16(size_t(L) * dim, 0.08f, 3.0f));
+        sw.add_f32("mtp_layers.0.routed_expert_norm.weight", {L}, std::vector<float>(L, 1.0f));
+        sw.add_bf16("mtp_layers.0.routed_expert_up_proj.weight", {dim, L}, make_bf16(size_t(dim) * L, 0.08f, 3.1f));
+        add_exl3_mat(sw, "mtp_layers.0.shared_experts.w1", dim, sh_ff, 5, 81u);
+        add_exl3_mat(sw, "mtp_layers.0.shared_experts.w2", sh_ff, dim, 5, 82u);
+        for (int e = 0; e < E; ++e) {
+            add_exl3_mat(sw, "mtp_layers.0.experts." + std::to_string(e) + ".w1", L, FF, exp_bits[e], 310u + uint32_t(e) * 13u);
+            add_exl3_mat(sw, "mtp_layers.0.experts." + std::to_string(e) + ".w2", FF, L, exp_bits[(e + 2) & 3], 410u + uint32_t(e) * 17u);
+        }
+        sw.write(tmp_dir / "model.safetensors");
+
+        // Write a synthetic decensor map targeting BOTH blocks (block 0 GDP+Dense and block 1 DSA+MoE)
+        const fs::path dec_file = tmp_dir / "nemochonk_decensor_map.safetensors";
+        {
+            SyntheticSafetensorsWriter dw;
+            std::vector<int32_t> lidx = {0, 1};
+            std::vector<float> dirs(2 * 2 * dim, 0.0f);
+            for (int s = 0; s < 2; ++s) {
+                for (int j = 0; j < 2; ++j) {
+                    dirs[(size_t(s) * 2 + j) * dim + j] = 1.0f;
+                }
+            }
+            std::vector<float> taus = {-10.0f, -10.0f, -10.0f, -10.0f};
+            std::vector<float> lws = {0.5f, 0.5f};
+            dw.add_i32("layer_indices", {2}, lidx);
+            dw.add_f32("directions", {2, 2, dim}, dirs);
+            dw.add_f32("thresholds", {2, 2}, taus);
+            dw.add_f32("layer_weights", {2}, lws);
+            dw.write(dec_file);
+        }
+
+        // 1) Explicit --lora + EXL3 Startup Guard
+        {
+            NemoChonkEngine eng_guard;
+            NemoChonkInitOptions opt_g;
+            opt_g.vram_arena_mib = 192;
+            opt_g.lora_dir = "/tmp/nonexistent_lora";
+            bool threw_actionable = false;
+            try {
+                eng_guard.init(tmp_dir.string(), opt_g);
+            } catch (const std::runtime_error& ex) {
+                const std::string msg(ex.what());
+                threw_actionable = (msg.find("EXL3") != std::string::npos) &&
+                                   (msg.find("BF16") != std::string::npos);
+            }
+            check(threw_actionable, "Phase3A2 --lora + EXL3 startup guard fails immediately with clear BF16 merge guidance");
+        }
+
+        // 2) Verify Graphs (M=2..4) + M=1 DSA Graphs + Decensor Fused Hotspot No-Crash & Think Rollback
+        {
+            NemoChonkInitOptions opt;
+            opt.max_seq_len = 512;
+            opt.prefill_chunk = 64;
+            opt.vram_arena_mib = 192;
+            opt.enable_mtp = true;
+            opt.mtp_draft_k = 3;
+            opt.backbone_quant = NemoChonkBackboneQuant::BF16;
+            opt.decensor.map_path = dec_file.string();
+            opt.decensor.strength_scale = 1.0f;
+
+            NemoChonkEngine eng;
+            eng.init(tmp_dir.string(), opt);
+            check(eng.has_decensor() && eng.verify_graphs_enabled() && eng.gdp_ring_slots() == 4,
+                  "Phase3A2 Engine initializes fused Decensor + Verify Graphs + 4-slot Zero-Copy GDP Ring");
+
+            const std::vector<int64_t> prompt = {1, 5, 9, 13, 17, 21, 25, 29};
+            auto run_verify_seq = [&](bool v_graphs, std::vector<int32_t>& out_toks, std::vector<float>& out_logits) {
+                eng.reset_sequence();
+                eng.set_verify_graphs_enabled(v_graphs);
+                eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+                int64_t cur = int64_t(std::max_element(eng.host_logits(), eng.host_logits() + vocab_size) - eng.host_logits());
+                const int64_t drafts[3] = {34, 11, 22}; // 34 == think_open_id_!
+                // Dense DSA regime (past_len=8 -> 8+4=12 <= dsa_topk=16)
+                for (int vc = 0; vc < 2; ++vc) {
+                    const auto vr = eng.verify_draft_tokens(cur, drafts, 3, /*return_logits=*/true);
+                    out_toks.push_back(vr.accepted);
+                    out_toks.push_back(vr.next_token);
+                    cur = vr.next_token;
+                }
+                // Advance cleanly past dsa_topk=16 via M=1 DSA graphs into Sparse DSA regime
+                while (eng.current_seq_len() < 18) {
+                    cur = eng.eval_step(cur, eng.current_seq_len(), false);
+                    out_toks.push_back(int32_t(cur));
+                }
+                // Sparse DSA regime (past_len >= 18 > dsa_topk=16)
+                for (int vc = 0; vc < 3; ++vc) {
+                    const auto vr = eng.verify_draft_tokens(cur, drafts, 3, /*return_logits=*/true);
+                    out_toks.push_back(vr.accepted);
+                    out_toks.push_back(vr.next_token);
+                    cur = vr.next_token;
+                }
+                out_logits.assign(eng.host_logits(), eng.host_logits() + vocab_size);
+            };
+
+            std::vector<int32_t> toks_eager, toks_graph;
+            std::vector<float> logits_eager, logits_graph;
+            run_verify_seq(false, toks_eager, logits_eager);
+            const uint64_t launches_before = eng.verify_graph_launches();
+            run_verify_seq(true, toks_graph, logits_graph);
+            const uint64_t launches_after = eng.verify_graph_launches();
+            const float l_diff = max_abs_diff(logits_eager, logits_graph);
+            if (!(launches_after >= launches_before + 4 && toks_eager == toks_graph && l_diff < 1e-4f)) {
+                std::fprintf(stderr, "  [DEBUG] Phase3A2 verify graph: launches=%llu->%llu toks_eq=%d l_diff=%.6g\n",
+                             (unsigned long long)launches_before, (unsigned long long)launches_after,
+                             int(toks_eager == toks_graph), l_diff);
+            }
+            check(launches_after >= launches_before + 4 && toks_eager == toks_graph && l_diff < 1e-4f,
+                  "Phase3A2 M=1 DSA Graph + M=4 Verify Graph (Dense + Sparse) + Fused Decensor matches Eager bit-identically");
+
+            // Test decensor think-mode rollback on rejected [THINK] draft token!
+            eng.reset_sequence();
+            eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+            check(!eng.decensor_in_think(), "Phase3A2 Decensor starts outside think mode");
+            // Force draft_0 = think_open_id (34) when argmax != 34 -> must reject and roll back think_mode to false!
+            const int32_t expected_next = int32_t(std::max_element(eng.host_logits(), eng.host_logits() + vocab_size) - eng.host_logits());
+            const int64_t bogus_think = (expected_next == 34) ? 35 : 34;
+            eng.set_think_token_ids(bogus_think, 35);
+            const int64_t think_drafts[3] = {bogus_think, 7, 8};
+            const auto vr_rb = eng.verify_draft_tokens(1, think_drafts, 3, false);
+            check(vr_rb.accepted == 0 && !eng.decensor_in_think(),
+                  "Phase3A2 Decensor rolls back think_mode cleanly when [THINK] draft token is rejected");
+
+            // Test GPU sampled verify + eval_step_sampled (temperature=0.7, top_p=0.95)
+            NemoChonkSampleParams sp;
+            sp.temperature = 0.7f;
+            sp.top_p = 0.95f;
+            sp.top_k = 0;
+            sp.rng_seed = 424242ULL;
+            const int32_t st1 = eng.eval_step_sampled(vr_rb.next_token, eng.current_seq_len(), sp);
+            sp.rng_seed = 424243ULL;
+            const int64_t sd[3] = {3, 4, 5};
+            const auto svr = eng.verify_draft_tokens_sampled(st1, sd, 3, sp);
+            check(st1 >= 0 && st1 < vocab_size && svr.next_token >= 0 && svr.next_token < vocab_size,
+                  "Phase3A2 eval_step_sampled + verify_draft_tokens_sampled (T=0.7, top_p=0.95) run cleanly on Verify Graph");
+
+            // Test Prefix-Cache >256 tokens (300 tokens -> not 256-aligned!) restores 256 tokens AND exact mtp_kv_pos_==255!
+            std::vector<int64_t> long_prompt(300);
+            for (int i = 0; i < 300; ++i) long_prompt[size_t(i)] = (i * 7 + 3) % (vocab_size - 4) + 3;
+            eng.reset_sequence();
+            eng.eval_prefill(long_prompt.data(), int(long_prompt.size()), 0);
+            eng.capture_prefix_snapshot();
+            const std::vector<float> cold_logits(eng.host_logits(), eng.host_logits() + vocab_size);
+            eng.reset_sequence();
+            eng.eval_prefill(long_prompt.data(), int(long_prompt.size()), 0);
+            const auto pstats = eng.prefix_cache_stats();
+            const std::vector<float> warm_logits(eng.host_logits(), eng.host_logits() + vocab_size);
+            std::vector<int64_t> d_after_hit;
+            const int dn_hit = eng.draft_mtp(long_prompt.back(), eng.current_seq_len(), 3, d_after_hit);
+            check(pstats.hits >= 1 && pstats.saved_tokens >= 256 &&
+                  eng.mtp_kv_pos() == eng.current_seq_len() - 1 && dn_hit >= 0,
+                  "Phase3A2 Prefix-Cache (300 non-aligned prompt) hits 256 tokens AND restores exact mtp_kv_pos_ == cur_pos - 1");
+
+            eng.release();
+        }
+
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    chk(cudaStreamDestroy(stream), "p3a2 destroy stream");
+}
+
 } // namespace
 
 int main() {
@@ -4882,6 +5731,7 @@ int main() {
     test_mtp_graph_capture_parity();
     test_exl3_prefill_grouped_parity();
     test_phase3a1_exl3_roofline_parity();
+    test_phase3a2_p0_fixes_and_wins_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

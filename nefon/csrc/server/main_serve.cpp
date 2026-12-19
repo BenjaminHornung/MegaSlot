@@ -157,16 +157,14 @@ int main(int argc, char** argv) {
                     nopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
                 }
             }
-            if constexpr (requires { nopt.enable_spec_verify = true; }) {
-                nopt.enable_spec_verify = true;
-            }
             if constexpr (requires { nopt.enable_mtp = true; }) {
-                if (opt.ecfg.load_mtp) {
-                    nopt.enable_mtp = true;
-                }
+                nopt.enable_mtp = opt.ecfg.load_mtp;
+            }
+            if constexpr (requires { nopt.enable_spec_verify = true; }) {
+                nopt.enable_spec_verify = opt.ecfg.load_mtp || opt.scfg.ngram_draft;
             }
             const int nc_draft_k = (opt.ecfg.dfly2_draft_k_explicit && opt.ecfg.dfly2_draft_k > 0)
-                ? std::clamp(opt.ecfg.dfly2_draft_k, 1, 3)
+                ? std::clamp(opt.ecfg.dfly2_draft_k, 1, 6)
                 : 0;
             if constexpr (requires { nopt.mtp_draft_k = nc_draft_k; }) {
                 if (nc_draft_k > 0) {

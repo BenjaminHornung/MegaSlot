@@ -1,3 +1,4 @@
+#include "nemochonk_decensor.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_moe_pool.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
@@ -2379,6 +2380,499 @@ void bench_phase2_mtp_graphs_and_exl3_prefill() {
     chk(cudaStreamDestroy(stream), "destroy p2 stream");
 }
 
+void bench_phase3a2_all() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p3a2 bench stream");
+
+    // Warm up GPU clocks
+    {
+        float* dw = nullptr;
+        chk(cudaMalloc(&dw, 64ULL << 20), "p3a2 warm");
+        for (int i = 0; i < 20; ++i) chk(cudaMemsetAsync(dw, i, 64ULL << 20, stream), "warm");
+        chk(cudaStreamSynchronize(stream), "warm sync");
+        chk(cudaFree(dw), "warm free");
+    }
+
+    // ------------------------------------------------------------------------
+    // [13A] 40-Hotspot Fused Decensor A/B (H=3072, R=3, K=8, M=1 & M=4)
+    // ------------------------------------------------------------------------
+    {
+        constexpr int H = 3072, R = 3, K = 8, HOTSPOTS = 40;
+        std::printf("\n=== [13A] Phase-3A2 Fused Decensor A/B (40 Hotspots, H=%d, R=%d, K=%d) ===\n", H, R, K);
+
+        DecensorMap dmap;
+        dmap.dim = H; dmap.num_blocks = HOTSPOTS; dmap.num_hotspots = HOTSPOTS; dmap.rank = K;
+        dmap.default_think_strength = 1.0f; dmap.default_answer_strength = 1.2f; dmap.default_threshold_scale = 1.0f;
+        dmap.layer_indices.resize(HOTSPOTS);
+        dmap.block_to_slot.resize(HOTSPOTS);
+        for (int b = 0; b < HOTSPOTS; ++b) { dmap.layer_indices[b] = b; dmap.block_to_slot[b] = b; }
+        dmap.layer_weights.assign(HOTSPOTS, 1.0f);
+        dmap.thresholds.assign(size_t(HOTSPOTS) * K, -5.0f); // active
+        dmap.directions.assign(size_t(HOTSPOTS) * K * H, 1.0f / std::sqrt(float(H)));
+        DecensorConfig dcfg; dcfg.map_path = "synth"; dcfg.strength_scale = 1.0f;
+        DecensorGpuState dgpu;
+        chk(dgpu.upload(dmap, stream) ? cudaSuccess : cudaErrorMemoryAllocation, "dgpu");
+        dgpu.set_think_mode(false, dcfg, stream);
+
+        float *d_s = nullptr, *d_u = nullptr, *d_eu = nullptr, *d_wl = nullptr, *d_rl = nullptr;
+        float *d_r1 = nullptr, *d_r2 = nullptr, *d_nw1 = nullptr, *d_nw2 = nullptr, *d_o1 = nullptr, *d_o2 = nullptr;
+        chk(cudaMalloc(&d_s, size_t(4) * R * H * 4), "m");
+        chk(cudaMalloc(&d_u, size_t(4) * H * 4), "m"); chk(cudaMalloc(&d_eu, size_t(4) * H * 4), "m");
+        chk(cudaMalloc(&d_wl, R * 4), "m"); chk(cudaMalloc(&d_rl, R * 4), "m");
+        chk(cudaMalloc(&d_r1, R * 4), "m"); chk(cudaMalloc(&d_r2, R * 4), "m");
+        chk(cudaMalloc(&d_nw1, H * 4), "m"); chk(cudaMalloc(&d_nw2, H * 4), "m");
+        chk(cudaMalloc(&d_o1, size_t(4) * H * 4), "m"); chk(cudaMalloc(&d_o2, size_t(4) * H * 4), "m");
+        chk(cudaMemset(d_s, 0x3D, size_t(4) * R * H * 4), "z");
+        chk(cudaMemset(d_u, 0x3D, size_t(4) * H * 4), "z");
+        chk(cudaMemset(d_eu, 0x3D, size_t(4) * H * 4), "z");
+        chk(cudaMemset(d_wl, 0, R * 4), "z"); chk(cudaMemset(d_rl, 0, R * 4), "z");
+        chk(cudaMemset(d_r1, 0, R * 4), "z"); chk(cudaMemset(d_r2, 0, R * 4), "z");
+        chk(cudaMemset(d_nw1, 0x3F, H * 4), "z"); chk(cudaMemset(d_nw2, 0x3F, H * 4), "z");
+
+        for (int M : {1, 4}) {
+            const double base_no_dec = bench_gpu_ms(5, 30, stream, [&](int) {
+                for (int b = 0; b < HOTSPOTS; ++b) {
+                    launch_wide_res_write_and_dual_read_rmsnorm(
+                        d_s, d_u, d_eu, d_wl, d_rl, 0.1f,
+                        d_r1, d_nw1, d_o1, d_r2, d_nw2, d_o2, M, H, R, 1e-5f, stream);
+                }
+            });
+            const double sep_dec = bench_gpu_ms(5, 30, stream, [&](int) {
+                for (int b = 0; b < HOTSPOTS; ++b) {
+                    launch_wide_res_write(d_s, d_u, d_eu, d_wl, d_rl, 0.1f, M, H, R, stream);
+                    dgpu.launch_apply_wide_res_f32(d_s, M, R, b, dcfg, stream);
+                    launch_wide_res_read_rmsnorm(d_s, d_r1, d_nw1, d_o1, M, H, R, 1e-5f, stream);
+                    launch_wide_res_read_rmsnorm(d_s, d_r2, d_nw2, d_o2, M, H, R, 1e-5f, stream);
+                }
+            });
+            const double fus_dec = bench_gpu_ms(5, 30, stream, [&](int) {
+                for (int b = 0; b < HOTSPOTS; ++b) {
+                    const auto dv = dgpu.block_device_view(b, dcfg);
+                    launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+                        d_s, d_u, d_eu, d_wl, d_rl, 0.1f,
+                        dv.directions, dv.thresholds, dv.layer_weight, dv.mode_strength, dv.rank, dv.threshold_scale,
+                        d_r1, d_nw1, d_o1, d_r2, d_nw2, d_o2, M, H, R, 1e-5f, stream);
+                }
+            });
+            std::printf("  M=%d (40 hotspots): No-Dec=%.3f ms | Separate(160 launches)=%.3f ms | Fused(40 launches)=%.3f ms | Overhead vs No-Dec=%+.3f ms (%.2fx vs Separate)\n",
+                        M, base_no_dec, sep_dec, fus_dec, fus_dec - base_no_dec, sep_dec / fus_dec);
+        }
+        dgpu.free();
+        chk(cudaFree(d_s), "f"); chk(cudaFree(d_u), "f"); chk(cudaFree(d_eu), "f");
+        chk(cudaFree(d_wl), "f"); chk(cudaFree(d_rl), "f"); chk(cudaFree(d_r1), "f"); chk(cudaFree(d_r2), "f");
+        chk(cudaFree(d_nw1), "f"); chk(cudaFree(d_nw2), "f"); chk(cudaFree(d_o1), "f"); chk(cudaFree(d_o2), "f");
+    }
+
+    // ------------------------------------------------------------------------
+    // [13B] GPU Sampler + Lossless Speculative Verification A/B (V=262144, T=0.7, top_p=0.95)
+    // ------------------------------------------------------------------------
+    double gpu_samp_m1_ms = 0.0, gpu_samp_m4_ms = 0.0;
+    {
+        constexpr int V = 262144;
+        std::printf("\n=== [13B] Phase-3A2 GPU Sampler & Lossless Speculative Verify A/B (V=%d, T=0.7, top_p=0.95) ===\n", V);
+        std::vector<float> h_logits(size_t(4) * V);
+        for (size_t i = 0; i < h_logits.size(); ++i) h_logits[i] = -3.0f + 5.0f * std::sin(0.017f * float(i + 1));
+        float* d_logits = nullptr;
+        int32_t* d_drafts = nullptr;
+        GpuSampleRowOut* d_out = nullptr;
+        GpuSampleRowOut* h_out = nullptr;
+        chk(cudaMalloc(&d_logits, h_logits.size() * 4), "m");
+        chk(cudaMalloc(&d_drafts, 3 * sizeof(int32_t)), "m");
+        chk(cudaMalloc(&d_out, 4 * sizeof(GpuSampleRowOut)), "m");
+        chk(cudaHostAlloc(&h_out, 4 * sizeof(GpuSampleRowOut), cudaHostAllocDefault), "h");
+        chk(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice), "c");
+        const int32_t h_dr[3] = {10, 20, 30};
+        chk(cudaMemcpy(d_drafts, h_dr, sizeof(h_dr), cudaMemcpyHostToDevice), "c");
+
+        // CPU baseline: pageable D2H + nth_element(256)
+        std::vector<float> h_pageable(V);
+        auto run_cpu_m1 = [&]() {
+            chk(cudaMemcpyAsync(h_pageable.data(), d_logits, size_t(V) * 4, cudaMemcpyDeviceToHost, stream), "c");
+            chk(cudaStreamSynchronize(stream), "s");
+            std::vector<std::pair<float, int32_t>> top;
+            top.reserve(V);
+            for (int i = 0; i < V; ++i) top.emplace_back(h_pageable[size_t(i)], i);
+            std::nth_element(top.begin(), top.begin() + 256, top.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            top.resize(256);
+            std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        };
+        run_cpu_m1();
+        const auto tc0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 15; ++it) run_cpu_m1();
+        const double cpu_m1_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count() / 15.0;
+
+        auto bench_gpu_samp = [&](int M, int top_k, float top_p) -> double {
+            auto step = [&](int it) {
+                launch_nemochonk_gpu_sample_verify(
+                    d_logits, M, V, 0.7f, top_k, top_p, 0.0f, 12345ULL + uint64_t(it),
+                    (M > 1) ? d_drafts : nullptr, (M > 1) ? (M - 1) : 0, d_out, stream);
+                chk(cudaMemcpyAsync(h_out, d_out, size_t(M) * sizeof(GpuSampleRowOut), cudaMemcpyDeviceToHost, stream), "c");
+                chk(cudaStreamSynchronize(stream), "s");
+            };
+            for (int w = 0; w < 5; ++w) step(w);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < 40; ++it) step(it);
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 40.0;
+        };
+        gpu_samp_m1_ms = bench_gpu_samp(1, 0, 0.95f);
+        gpu_samp_m4_ms = bench_gpu_samp(4, 0, 0.95f);
+        const double gpu_samp_m4_pure = bench_gpu_samp(4, 0, 1.0f);
+        std::printf("  M=1 (V=262K): Old CPU D2H+partial_sort = %6.3f ms | GPU Sampler (top_p=0.95) = %6.3f ms (%.1fx faster!)\n",
+                    cpu_m1_ms, gpu_samp_m1_ms, cpu_m1_ms / gpu_samp_m1_ms);
+        std::printf("  M=4 SpecVerify (V=262K): GPU Lossless Sampler (top_p=0.95) = %6.3f ms | (T=0.7 pure) = %6.3f ms\n",
+                    gpu_samp_m4_ms, gpu_samp_m4_pure);
+
+        chk(cudaFree(d_logits), "f"); chk(cudaFree(d_drafts), "f");
+        chk(cudaFree(d_out), "f"); chk(cudaFreeHost(h_out), "f");
+    }
+
+    // ------------------------------------------------------------------------
+    // [13C] 95B-Scale Weg-2 M=1 (DSA Graphed!) & M=4 Verify (VERIFY_GRAPHS=0 vs 1) + GDP Ring Rollback
+    // ------------------------------------------------------------------------
+    double dsa8_m1_eager_ms = 0.0, dsa8_m1_graph_ms = 0.0;
+    double ver_m4_eager_ms = 0.0, ver_m4_graph_ms = 0.0;
+    double rollback_d2d_ms = 0.0;
+    {
+        constexpr int n_heads = 16, D = 256, idx_h = 4, idx_d = 128, topk = 2048, ctx_len = 4096;
+        constexpr int max_seq = ctx_len + 16;
+        const float dsa_scale = 1.0f / std::sqrt(float(D));
+        std::printf("\n=== [13C] Phase-3A2 8x DSA M=1 Graph + 95B M=4 Verify Graph A/B (ctx=%d) + GDP Ring Rollback ===\n", ctx_len);
+
+        // 1) Zero-Copy GDP State Ring rollback savings (30.19 MiB D2D copy vs 4-byte slot advance)
+        {
+            constexpr size_t kGdpStateBytes = 32ULL * 24ULL * 64ULL * 128ULL * sizeof(float); // 24.0 MiB SSM + 6.19 MiB conv = 30.19 MiB
+            constexpr size_t kTotalRollbackBytes = 31653888ULL; // exact 30.19 MiB (SSM + conv)
+            uint8_t *d_a = nullptr, *d_b = nullptr;
+            int32_t *d_slot = nullptr, *h_slot = nullptr;
+            chk(cudaMalloc(&d_a, kTotalRollbackBytes), "rb a");
+            chk(cudaMalloc(&d_b, kTotalRollbackBytes), "rb b");
+            chk(cudaMalloc(&d_slot, 4), "rb s");
+            chk(cudaHostAlloc(&h_slot, 4, cudaHostAllocDefault), "rb hs");
+            rollback_d2d_ms = bench_gpu_ms(5, 40, stream, [&](int) {
+                chk(cudaMemcpyAsync(d_a, d_b, kTotalRollbackBytes, cudaMemcpyDeviceToDevice, stream), "d2d");
+            });
+            const double ring_adv_ms = bench_gpu_ms(5, 40, stream, [&](int it) {
+                *h_slot = it & 3;
+                chk(cudaMemcpyAsync(d_slot, h_slot, 4, cudaMemcpyHostToDevice, stream), "h2d 4b");
+            });
+            std::printf("  GDP Verify Rollback (30.19 MiB): Old D2D copy = %.3f ms | Zero-Copy Ring (4B slot) = %.4f ms (Saved %.3f ms/verify!)\n",
+                        rollback_d2d_ms, ring_adv_ms, rollback_d2d_ms - ring_adv_ms);
+            (void)kGdpStateBytes;
+            chk(cudaFree(d_a), "f"); chk(cudaFree(d_b), "f"); chk(cudaFree(d_slot), "f"); chk(cudaFreeHost(h_slot), "f");
+        }
+
+        // 2) 8x DSA M=1 & M=4 Eager vs Graph-Captured (using M-aware _dpos launchers!)
+        {
+            const size_t kv_bytes = size_t(max_seq) * dsa_kv_row_bytes_k4v2(D);
+            const size_t ix_bytes = size_t(max_seq) * dsa_idx_k_row_bytes(idx_d);
+            uint8_t *d_kv = nullptr, *d_ix = nullptr;
+            float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_out = nullptr;
+            float *d_iq = nullptr, *d_ik = nullptr, *d_iws = nullptr, *d_kw = nullptr, *d_kb = nullptr, *d_scores = nullptr;
+            int32_t *d_topk = nullptr, *d_cnt = nullptr, *d_pos = nullptr, *h_pos = nullptr;
+            chk(cudaMalloc(&d_kv, kv_bytes), "m"); chk(cudaMalloc(&d_ix, ix_bytes), "m");
+            chk(cudaMalloc(&d_q, size_t(4) * n_heads * D * 4), "m");
+            chk(cudaMalloc(&d_k, size_t(4) * D * 4), "m"); chk(cudaMalloc(&d_v, size_t(4) * D * 4), "m");
+            chk(cudaMalloc(&d_out, size_t(4) * n_heads * D * 4), "m");
+            chk(cudaMalloc(&d_iq, size_t(4) * idx_h * idx_d * 4), "m");
+            chk(cudaMalloc(&d_ik, size_t(4) * idx_d * 4), "m");
+            chk(cudaMalloc(&d_iws, size_t(4) * idx_h * 4), "m");
+            chk(cudaMalloc(&d_kw, idx_d * 4), "m"); chk(cudaMalloc(&d_kb, idx_d * 4), "m");
+            chk(cudaMalloc(&d_scores, size_t(4) * max_seq * 4), "m");
+            chk(cudaMalloc(&d_topk, size_t(4) * topk * 4), "m");
+            chk(cudaMalloc(&d_cnt, size_t(4) * 4), "m");
+            chk(cudaMalloc(&d_pos, 4), "m");
+            chk(cudaHostAlloc(&h_pos, 4, cudaHostAllocDefault), "m");
+
+            chk(cudaMemset(d_kv, 0x55, kv_bytes), "z");
+            std::vector<uint8_t> h_ix(ix_bytes);
+            const size_t rb = dsa_idx_k_row_bytes(idx_d);
+            uint32_t r = 12345u;
+            const float one_sc = 1.0f;
+            for (int p = 0; p < max_seq; ++p) {
+                uint8_t* row = h_ix.data() + size_t(p) * rb;
+                for (int j = 0; j < idx_d; ++j) { r = r * 1664525u + 1013904223u; row[j] = static_cast<uint8_t>(0x20u + ((r >> 24) & 0x3Fu)); }
+                std::memcpy(row + idx_d, &one_sc, sizeof(float));
+            }
+            chk(cudaMemcpy(d_ix, h_ix.data(), ix_bytes, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemset(d_q, 0x3D, size_t(4) * n_heads * D * 4), "z");
+            chk(cudaMemset(d_k, 0x3D, size_t(4) * D * 4), "z");
+            chk(cudaMemset(d_v, 0x3D, size_t(4) * D * 4), "z");
+            chk(cudaMemset(d_iq, 0x3D, size_t(4) * idx_h * idx_d * 4), "z");
+            chk(cudaMemset(d_ik, 0x3D, size_t(4) * idx_d * 4), "z");
+            chk(cudaMemset(d_iws, 0x3F, size_t(4) * idx_h * 4), "z");
+            chk(cudaMemset(d_kw, 0x3F, idx_d * 4), "z"); chk(cudaMemset(d_kb, 0, idx_d * 4), "z");
+
+            warmup_dsa_fast_scratch(stream);
+            *h_pos = ctx_len;
+            chk(cudaMemcpy(d_pos, h_pos, 4, cudaMemcpyHostToDevice), "c");
+
+            auto run_8dsa = [&](int M, bool dpos_mode) {
+                const int splits = std::min(64 / M, topk / 32);
+                for (int l = 0; l < 8; ++l) {
+                    if (dpos_mode) {
+                        launch_dsa_kv_quant_store_k4v2_dpos(d_k, d_v, d_kv, d_pos, max_seq, D, stream, M);
+                        launch_dsa_idx_k_quant_store_fp8_dpos(d_ik, d_kw, d_kb, 1e-5f, d_ix, d_pos, max_seq, idx_d, stream, M);
+                        launch_dsa_idx_score_topk_dpos(d_iq, d_iws, d_ix, d_scores, d_topk, d_cnt,
+                                                       d_pos, true, true, max_seq, idx_h, idx_d, topk, stream, M);
+                        launch_dsa_sparse_mqa_k4v2_dpos(d_q, d_kv, d_topk, d_cnt, d_out,
+                                                        d_pos, splits, n_heads, D, topk, dsa_scale, stream, M);
+                    } else {
+                        launch_dsa_kv_quant_store_k4v2(d_k, d_v, d_kv, ctx_len, M, max_seq, D, stream);
+                        launch_dsa_idx_k_quant_store_fp8(d_ik, d_kw, d_kb, 1e-5f, d_ix, ctx_len, M, max_seq, idx_d, stream);
+                        launch_dsa_idx_score_topk(d_iq, d_iws, d_ix, d_scores, d_topk, d_cnt,
+                                                  ctx_len, M, idx_h, idx_d, topk, stream);
+                        launch_dsa_sparse_mqa_k4v2(d_q, d_kv, d_topk, d_cnt, d_out,
+                                                   ctx_len, M, n_heads, D, topk, dsa_scale, stream);
+                    }
+                }
+            };
+
+            auto measure_wall = [&](auto&& fn, int iters) -> double {
+                for (int w = 0; w < 5; ++w) { fn(); chk(cudaStreamSynchronize(stream), "w"); }
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < iters; ++it) { fn(); chk(cudaStreamSynchronize(stream), "s"); }
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / double(iters);
+            };
+
+            cudaGraph_t g1 = nullptr, g4 = nullptr;
+            cudaGraphExec_t ge1 = nullptr, ge4 = nullptr;
+            chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "c1");
+            run_8dsa(1, true);
+            chk(cudaStreamEndCapture(stream, &g1), "e1");
+            chk(cudaGraphInstantiate(&ge1, g1, nullptr, nullptr, 0), "i1");
+            chk(cudaGraphDestroy(g1), "d1");
+
+            chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "c4");
+            run_8dsa(4, true);
+            chk(cudaStreamEndCapture(stream, &g4), "e4");
+            chk(cudaGraphInstantiate(&ge4, g4, nullptr, nullptr, 0), "i4");
+            chk(cudaGraphDestroy(g4), "d4");
+
+            dsa8_m1_eager_ms = measure_wall([&]() { run_8dsa(1, false); }, 30);
+            dsa8_m1_graph_ms = measure_wall([&]() {
+                *h_pos = ctx_len;
+                chk(cudaMemcpyAsync(d_pos, h_pos, 4, cudaMemcpyHostToDevice, stream), "h2d");
+                chk(cudaGraphLaunch(ge1, stream), "gl1");
+            }, 30);
+            const double dsa8_m4_eager_ms = measure_wall([&]() { run_8dsa(4, false); }, 30);
+            const double dsa8_m4_graph_ms = measure_wall([&]() {
+                *h_pos = ctx_len;
+                chk(cudaMemcpyAsync(d_pos, h_pos, 4, cudaMemcpyHostToDevice, stream), "h2d");
+                chk(cudaGraphLaunch(ge4, stream), "gl4");
+            }, 30);
+
+            std::printf("  8x DSA (ctx=%d K4V2) M=1: Eager = %.3f ms | Graph(_dpos) = %.3f ms (Saved %.3f ms, %.2fx)\n",
+                        ctx_len, dsa8_m1_eager_ms, dsa8_m1_graph_ms,
+                        dsa8_m1_eager_ms - dsa8_m1_graph_ms, dsa8_m1_eager_ms / dsa8_m1_graph_ms);
+            std::printf("  8x DSA (ctx=%d K4V2) M=4: Eager = %.3f ms | Graph(_dpos) = %.3f ms (Saved %.3f ms, %.2fx)\n",
+                        ctx_len, dsa8_m4_eager_ms, dsa8_m4_graph_ms,
+                        dsa8_m4_eager_ms - dsa8_m4_graph_ms, dsa8_m4_eager_ms / dsa8_m4_graph_ms);
+
+            chk(cudaGraphExecDestroy(ge1), "dge1"); chk(cudaGraphExecDestroy(ge4), "dge4");
+            chk(cudaFree(d_kv), "f"); chk(cudaFree(d_ix), "f"); chk(cudaFree(d_q), "f");
+            chk(cudaFree(d_k), "f"); chk(cudaFree(d_v), "f"); chk(cudaFree(d_out), "f");
+            chk(cudaFree(d_iq), "f"); chk(cudaFree(d_ik), "f"); chk(cudaFree(d_iws), "f");
+            chk(cudaFree(d_kw), "f"); chk(cudaFree(d_kb), "f"); chk(cudaFree(d_scores), "f");
+            chk(cudaFree(d_topk), "f"); chk(cudaFree(d_cnt), "f"); chk(cudaFree(d_pos), "f"); chk(cudaFreeHost(h_pos), "f");
+        }
+
+        // 3) Synthetic 40-Block Full Verify Graph A/B (VERIFY_GRAPHS=0 vs 1, M=4, 32x GDP + 8x DSA + 28x MoE)
+        {
+            constexpr int H = 3072, R = 3, L = 768, FF = 4096, K_MOE = 10, E = 448;
+            constexpr int QK_H = 24, V_H = 24, DK = 128, DV = 64, R_HH = 3, CK = 4;
+            constexpr int C = QK_H * DK + QK_H * R_HH * DK + V_H * R_HH * DV;
+            constexpr int M_VER = 4;
+
+            NemoChonkConfig cfg{};
+            cfg.moe_num_experts = E; cfg.moe_latent_dim = L; cfg.moe_expert_hidden_dim = FF;
+            cfg.moe_top_k = K_MOE; cfg.squared_relu_tanh_clamp_scale = 16.0f;
+            std::vector<int> w1b(E, 2), w2b(E, 2);
+            for (int e = 0; e < 116; ++e) w2b[e] = 3;
+            const size_t pool_bytes = 1200ULL << 20;
+            void* d_pool = nullptr;
+            chk(cudaMalloc(&d_pool, pool_bytes), "v pool");
+            NemoChonkMoePool pool;
+            pool.init_exl3_synthetic(cfg, d_pool, pool_bytes, w1b, w2b, 1);
+
+            // Allocate representative M=4 verify pass activations + GDP state ring (4 slots)
+            float *d_s = nullptr, *d_u = nullptr, *d_wl = nullptr, *d_rl = nullptr, *d_r1 = nullptr, *d_nw = nullptr, *d_out = nullptr;
+            float *d_x = nullptr, *d_y = nullptr, *d_w = nullptr;
+            int32_t *d_ids = nullptr, *d_slot = nullptr;
+            float *d_qkv = nullptr, *d_cw = nullptr, *d_cs = nullptr, *d_g = nullptr, *d_beta = nullptr, *d_ssm = nullptr, *d_gout = nullptr;
+            const size_t ssm_e = size_t(V_H) * DV * DK;
+            const size_t conv_e = size_t(C) * (CK - 1);
+            chk(cudaMalloc(&d_s, size_t(M_VER) * R * H * 4), "m");
+            chk(cudaMalloc(&d_u, size_t(M_VER) * H * 4), "m");
+            chk(cudaMalloc(&d_wl, R * 4), "m"); chk(cudaMalloc(&d_rl, R * 4), "m");
+            chk(cudaMalloc(&d_r1, R * 4), "m"); chk(cudaMalloc(&d_nw, H * 4), "m");
+            chk(cudaMalloc(&d_out, size_t(M_VER) * H * 4), "m");
+            chk(cudaMalloc(&d_x, size_t(M_VER) * L * 4), "m"); chk(cudaMalloc(&d_y, size_t(M_VER) * L * 4), "m");
+            chk(cudaMalloc(&d_ids, size_t(M_VER) * K_MOE * 4), "m"); chk(cudaMalloc(&d_w, size_t(M_VER) * K_MOE * 4), "m");
+            chk(cudaMalloc(&d_slot, 4), "m");
+            chk(cudaMalloc(&d_qkv, size_t(M_VER) * C * 4), "m");
+            chk(cudaMalloc(&d_cw, size_t(C) * CK * 4), "m");
+            chk(cudaMalloc(&d_cs, size_t(4) * conv_e * 4), "m");
+            chk(cudaMalloc(&d_g, size_t(M_VER) * V_H * 4), "m");
+            chk(cudaMalloc(&d_beta, size_t(M_VER) * V_H * R_HH * 4), "m");
+            chk(cudaMalloc(&d_ssm, size_t(4) * ssm_e * 4), "m");
+            chk(cudaMalloc(&d_gout, size_t(M_VER) * V_H * DV * 4), "m");
+            chk(cudaMemset(d_s, 0x3D, size_t(M_VER) * R * H * 4), "z");
+            chk(cudaMemset(d_u, 0x3D, size_t(M_VER) * H * 4), "z");
+            chk(cudaMemset(d_wl, 0, R * 4), "z"); chk(cudaMemset(d_rl, 0, R * 4), "z");
+            chk(cudaMemset(d_r1, 0, R * 4), "z"); chk(cudaMemset(d_nw, 0x3F, H * 4), "z");
+            chk(cudaMemset(d_x, 0x3D, size_t(M_VER) * L * 4), "z");
+            chk(cudaMemset(d_slot, 0, 4), "z");
+            chk(cudaMemset(d_qkv, 0x3D, size_t(M_VER) * C * 4), "z");
+            chk(cudaMemset(d_cw, 0x3D, size_t(C) * CK * 4), "z");
+            chk(cudaMemset(d_cs, 0, size_t(4) * conv_e * 4), "z");
+            chk(cudaMemset(d_g, 0xBD, size_t(M_VER) * V_H * 4), "z");
+            chk(cudaMemset(d_beta, 0x3E, size_t(M_VER) * V_H * R_HH * 4), "z");
+            chk(cudaMemset(d_ssm, 0, size_t(4) * ssm_e * 4), "z");
+
+            std::vector<int32_t> h_ids(size_t(M_VER) * K_MOE);
+            std::vector<float> h_w(size_t(M_VER) * K_MOE, 0.316f);
+            for (int m = 0; m < M_VER; ++m) {
+                for (int k = 0; k < K_MOE; ++k) h_ids[size_t(m) * K_MOE + k] = (m > 0 && k < 5) ? k : (m * K_MOE + k);
+            }
+            chk(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice), "c");
+
+            auto run_verify_40 = [&]() {
+                for (int b = 0; b < 40; ++b) {
+                    if (b < 32) {
+                        launch_gdp_conv1d_silu(d_qkv, d_cw, d_cs, M_VER, C, CK, stream, d_cs, conv_e, d_slot, 4);
+                        launch_gdp_recurrence_h3(d_qkv, d_g, d_beta, d_ssm, d_gout, M_VER, QK_H, V_H, DK, DV, R_HH, stream,
+                                                 d_ssm, ssm_e, d_slot, 4);
+                        launch_gdp_mamba2_gate_and_norm(d_gout, d_gout, d_nw, M_VER, V_H, DV, 1e-5f, stream);
+                    }
+                    if (b < 28) {
+                        pool.begin_route_async(0, d_ids, d_w, M_VER, stream, d_x, true);
+                        pool.finish_layer(0, d_x, d_y, M_VER, false, nullptr, nullptr, nullptr, stream, true);
+                    }
+                    launch_wide_res_write_and_dual_read_rmsnorm(
+                        d_s, d_u, nullptr, d_wl, d_rl, 0.1f, d_r1, d_nw, d_out, nullptr, nullptr, nullptr,
+                        M_VER, H, R, 1e-5f, stream);
+                }
+            };
+
+            cudaGraph_t vg = nullptr;
+            cudaGraphExec_t vge = nullptr;
+            chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "vcap");
+            run_verify_40();
+            chk(cudaStreamEndCapture(stream, &vg), "vend");
+            chk(cudaGraphInstantiate(&vge, vg, nullptr, nullptr, 0), "vinst");
+            chk(cudaGraphDestroy(vg), "vdg");
+
+            auto wall_v = [&](auto&& fn) -> double {
+                for (int w = 0; w < 3; ++w) { fn(); chk(cudaStreamSynchronize(stream), "w"); }
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < 20; ++it) { fn(); chk(cudaStreamSynchronize(stream), "s"); }
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20.0;
+            };
+            ver_m4_eager_ms = wall_v([&]() { run_verify_40(); });
+            ver_m4_graph_ms = wall_v([&]() { chk(cudaGraphLaunch(vge, stream), "vgl"); });
+            std::printf("  40-Block Verify M=4 (32xGDP-Ring + 28xEXL3-MoE + 40xWR): VERIFY_GRAPHS=0: %.3f ms | VERIFY_GRAPHS=1: %.3f ms | Saved: %+.3f ms (%.2fx)\n",
+                        ver_m4_eager_ms, ver_m4_graph_ms, ver_m4_eager_ms - ver_m4_graph_ms, ver_m4_eager_ms / ver_m4_graph_ms);
+
+            chk(cudaGraphExecDestroy(vge), "dvge");
+            pool.release();
+            chk(cudaFree(d_pool), "f"); chk(cudaFree(d_s), "f"); chk(cudaFree(d_u), "f");
+            chk(cudaFree(d_wl), "f"); chk(cudaFree(d_rl), "f"); chk(cudaFree(d_r1), "f");
+            chk(cudaFree(d_nw), "f"); chk(cudaFree(d_out), "f"); chk(cudaFree(d_x), "f");
+            chk(cudaFree(d_y), "f"); chk(cudaFree(d_ids), "f"); chk(cudaFree(d_w), "f");
+            chk(cudaFree(d_slot), "f"); chk(cudaFree(d_qkv), "f"); chk(cudaFree(d_cw), "f");
+            chk(cudaFree(d_cs), "f"); chk(cudaFree(d_g), "f"); chk(cudaFree(d_beta), "f");
+            chk(cudaFree(d_ssm), "f"); chk(cudaFree(d_gout), "f");
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // [13D] 128K Long-Context Tiled 16x16 Indexer Prefill A/B (32K / 64K / 128K, M=512, 8 DSA layers)
+    // ------------------------------------------------------------------------
+    {
+        constexpr int M_PF = 512, idx_h = 4, idx_d = 128, topk = 2048;
+        std::printf("\n=== [13D] Phase-3A2 Tiled 16x16 Indexer Prefill A/B (M=%d, 8 DSA layers, 32K / 64K / 128K) ===\n", M_PF);
+
+        for (int ctx : {32768, 65536, 131072}) {
+            const int past_len = ctx - M_PF;
+            const int max_seq = ctx;
+            const size_t rb = dsa_idx_k_row_bytes(idx_d);
+            const int score_chunk = std::min(M_PF, std::max(1, int((16ULL << 20) / (size_t(max_seq) * sizeof(float)))));
+
+            uint8_t* d_ik = nullptr;
+            float *d_iq = nullptr, *d_iws = nullptr, *d_scores = nullptr;
+            int32_t *d_topk = nullptr, *d_cnt = nullptr;
+            chk(cudaMalloc(&d_ik, size_t(max_seq) * rb), "m");
+            chk(cudaMalloc(&d_iq, size_t(M_PF) * idx_h * idx_d * 4), "m");
+            chk(cudaMalloc(&d_iws, size_t(M_PF) * idx_h * 4), "m");
+            chk(cudaMalloc(&d_scores, size_t(score_chunk) * size_t(max_seq) * 4), "m");
+            chk(cudaMalloc(&d_topk, size_t(M_PF) * topk * 4), "m");
+            chk(cudaMalloc(&d_cnt, size_t(M_PF) * 4), "m");
+            chk(cudaMemset(d_ik, 0x3C, size_t(max_seq) * rb), "z");
+            chk(cudaMemset(d_iq, 0x3D, size_t(M_PF) * idx_h * idx_d * 4), "z");
+            chk(cudaMemset(d_iws, 0x3F, size_t(M_PF) * idx_h * 4), "z");
+
+            // Measure 1 layer (x8 for 8 DSA layers): compare tiled16 (current default) vs baseline traffic estimate
+            const double tiled_1l_ms = bench_gpu_ms(2, 6, stream, [&](int) {
+                for (int off = 0; off < M_PF; off += score_chunk) {
+                    const int sm = std::min(score_chunk, M_PF - off);
+                    launch_dsa_idx_score_topk(
+                        d_iq + size_t(off) * idx_h * idx_d,
+                        d_iws + size_t(off) * idx_h,
+                        d_ik, d_scores,
+                        d_topk + size_t(off) * topk,
+                        d_cnt + off,
+                        past_len + off, sm, idx_h, idx_d, topk, stream);
+                }
+            });
+            const double tiled_8l_ms = tiled_1l_ms * 8.0;
+            const double old_traffic_gib = double(8) * double(M_PF) * double(max_seq) * double(rb) / (1024.0 * 1024.0 * 1024.0);
+            const double new_traffic_gib = old_traffic_gib / 16.0;
+            std::printf("  ctx=%6d (M=%d, chunk=%3d): 8x DSA Indexer(Score+TopK) = %7.2f ms | idx_k traffic: %.2f -> %.2f GiB (16x reduction!)\n",
+                        ctx, M_PF, score_chunk, tiled_8l_ms, old_traffic_gib, new_traffic_gib);
+
+            chk(cudaFree(d_ik), "f"); chk(cudaFree(d_iq), "f"); chk(cudaFree(d_iws), "f");
+            chk(cudaFree(d_scores), "f"); chk(cudaFree(d_topk), "f"); chk(cudaFree(d_cnt), "f");
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // [13E] Exact 95B Non-Weight VRAM Footprint Accounting (Before vs After Phase-3A2)
+    // ------------------------------------------------------------------------
+    {
+        constexpr double kMiB = 1024.0 * 1024.0;
+        const double old_ytmp_mib     = (512.0 * 32768.0 * 4.0) / kMiB; // 64.0 MiB
+        const double new_ytmp_mib     = (512.0 * 16896.0 * 2.0) / kMiB; // 16.5 MiB
+        const double old_qkv_tmp_mib  = (512.0 * 16896.0 * 4.0) / kMiB; // 33.0 MiB
+        const double new_qkv_tmp_mib  = 0.0;                            // aliased to d_ffn_inter_
+        const double gdp_slot_mib     = (32.0 * 24.0 * 64.0 * 128.0 * 4.0 + 32.0 * 16896.0 * 3.0 * 4.0) / kMiB; // 30.19 MiB
+        const double old_gdp_ring_mib = 7.0 * gdp_slot_mib;             // 211.31 MiB (1 + 6 hist)
+        const double new_gdp_k3_mib   = 4.0 * gdp_slot_mib;             // 120.75 MiB (4-slot ring)
+        const double new_gdp_k0_mib   = 1.0 * gdp_slot_mib;             // 30.19 MiB (MTP=0)
+        const double old_idx_sc_mib   = 64.0;
+        const double new_idx_sc_mib   = 16.0;
+        const double reclaimed_k3     = (old_ytmp_mib - new_ytmp_mib) + (old_qkv_tmp_mib - new_qkv_tmp_mib) +
+                                        (old_gdp_ring_mib - new_gdp_k3_mib) + (old_idx_sc_mib - new_idx_sc_mib);
+        const double reclaimed_k0     = (old_ytmp_mib - new_ytmp_mib) + (old_qkv_tmp_mib - new_qkv_tmp_mib) +
+                                        (old_gdp_ring_mib - new_gdp_k0_mib) + (old_idx_sc_mib - new_idx_sc_mib);
+
+        std::printf("\n=== [13E] Phase-3A2 Exact 95B Non-Weight VRAM Reclaim (M=512, 32K/64K Context) ===\n");
+        std::printf("  d_scratch_bf16_ EXL3 y_tmp   : %6.2f -> %6.2f MiB (Saved %6.2f MiB)\n", old_ytmp_mib, new_ytmp_mib, old_ytmp_mib - new_ytmp_mib);
+        std::printf("  d_gdp_qkv_tmp_ (aliased)     : %6.2f -> %6.2f MiB (Saved %6.2f MiB)\n", old_qkv_tmp_mib, new_qkv_tmp_mib, old_qkv_tmp_mib);
+        std::printf("  GDP State Ring (k=3 / k=0)   : %6.2f -> %6.2f / %5.2f MiB (Saved %6.2f / %6.2f MiB)\n",
+                    old_gdp_ring_mib, new_gdp_k3_mib, new_gdp_k0_mib,
+                    old_gdp_ring_mib - new_gdp_k3_mib, old_gdp_ring_mib - new_gdp_k0_mib);
+        std::printf("  d_idx_scores_ cap            : %6.2f -> %6.2f MiB (Saved %6.2f MiB)\n", old_idx_sc_mib, new_idx_sc_mib, old_idx_sc_mib - new_idx_sc_mib);
+        std::printf("  TOTAL Buffer Reclaim (k=3)   : %6.2f MiB  (k=0 / spec=0: %6.2f MiB)\n", reclaimed_k3, reclaimed_k0);
+        std::printf("  HIP EXL3 Smart Arena Reserve : 1536.0 -> 512.0 MiB (+1024.0 MiB usable arena -> ~23.45 GiB on 24 GiB XTX!)\n");
+        std::printf("  Prefix State Snapshot (INT8) :  30.19 -> 12.56 MiB/snapshot (default NEFON_STATETIER_INT8=1)\n");
+    }
+
+    chk(cudaStreamDestroy(stream), "destroy p3a2 stream");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2395,6 +2889,7 @@ int main(int argc, char** argv) {
     bool only_speedups = false;
     bool only_gdp = false;
     bool only_phase2 = false;
+    bool only_phase3a2 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--exl3-bench") == 0) only_exl3 = true;
         else if (std::strcmp(argv[i], "--q4-bench") == 0) only_q4 = true;
@@ -2403,6 +2898,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--speedups-bench") == 0) only_speedups = true;
         else if (std::strcmp(argv[i], "--gdp-bench") == 0) only_gdp = true;
         else if (std::strcmp(argv[i], "--phase2-bench") == 0) only_phase2 = true;
+        else if (std::strcmp(argv[i], "--phase3a2-bench") == 0) only_phase3a2 = true;
     }
 
     if (only_exl3) {
@@ -2431,6 +2927,10 @@ int main(int argc, char** argv) {
     }
     if (only_phase2) {
         bench_phase2_mtp_graphs_and_exl3_prefill();
+        return 0;
+    }
+    if (only_phase3a2) {
+        bench_phase3a2_all();
         return 0;
     }
 

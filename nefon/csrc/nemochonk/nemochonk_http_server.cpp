@@ -969,15 +969,18 @@ int32_t NemoChonkHttpServer::sample_logits(
         return best;
     }
 
-    const int K = (params.top_k > 0 && params.top_k < vocab_size) ? params.top_k : std::min(vocab_size, 256);
+    const bool use_topk = (params.top_k > 0 && params.top_k < vocab_size);
+    const int K = use_topk ? params.top_k : vocab_size;
     std::vector<std::pair<float, int32_t>> top;
     top.reserve(static_cast<size_t>(vocab_size));
     for (int i = 0; i < vocab_size; ++i) {
         top.emplace_back(lptr[i], i);
     }
-    std::nth_element(top.begin(), top.begin() + K, top.end(),
-                     [](const auto& a, const auto& b) { return a.first > b.first; });
-    top.resize(static_cast<size_t>(K));
+    if (use_topk) {
+        std::nth_element(top.begin(), top.begin() + K, top.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        top.resize(static_cast<size_t>(K));
+    }
     std::sort(top.begin(), top.end(),
               [](const auto& a, const auto& b) { return a.first > b.first; });
 
@@ -1103,9 +1106,64 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         return res;
     }
 
-    int64_t next_tok = (greedy_fast_path && !got_prefill_logits && first_argmax >= 0)
-        ? static_cast<int64_t>(first_argmax)
-        : static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state));
+    const bool has_penalties =
+        (std::fabs(params.repetition_penalty - 1.0f) > 1e-5f ||
+         std::fabs(params.presence_penalty) > 1e-5f ||
+         std::fabs(params.frequency_penalty) > 1e-5f);
+    std::vector<int32_t> bias_ids;
+    std::vector<float>   bias_vals;
+    if (!params.logit_bias.empty()) {
+        bias_ids.reserve(params.logit_bias.size());
+        bias_vals.reserve(params.logit_bias.size());
+        for (const auto& [tok, bias] : params.logit_bias) {
+            if (tok >= 0 && tok < V) {
+                bias_ids.push_back(tok);
+                bias_vals.push_back(bias);
+            }
+        }
+    }
+    std::unordered_map<int32_t, int32_t> pen_idx_map;
+    std::vector<int32_t> pen_ids;
+    std::vector<int32_t> pen_counts;
+    auto record_pen_token = [&](int64_t tid) {
+        if (!has_penalties || tid < 0 || tid >= V) return;
+        const int32_t t32 = static_cast<int32_t>(tid);
+        auto it = pen_idx_map.find(t32);
+        if (it == pen_idx_map.end()) {
+            pen_idx_map.emplace(t32, static_cast<int32_t>(pen_ids.size()));
+            pen_ids.push_back(t32);
+            pen_counts.push_back(1);
+        } else {
+            pen_counts[static_cast<size_t>(it->second)] += 1;
+        }
+    };
+    auto make_sample_params = [&]() -> NemoChonkSampleParams {
+        NemoChonkSampleParams sp;
+        sp.temperature = params.temperature;
+        sp.top_p = params.top_p;
+        sp.min_p = params.min_p;
+        sp.top_k = params.top_k;
+        sp.repetition_penalty = params.repetition_penalty;
+        sp.presence_penalty = params.presence_penalty;
+        sp.frequency_penalty = params.frequency_penalty;
+        sp.rng_seed = splitmix64(rng_state);
+        sp.penalty_token_ids = pen_ids.empty() ? nullptr : pen_ids.data();
+        sp.penalty_token_counts = pen_counts.empty() ? nullptr : pen_counts.data();
+        sp.num_penalty_tokens = static_cast<int>(pen_ids.size());
+        sp.logit_bias_ids = bias_ids.empty() ? nullptr : bias_ids.data();
+        sp.logit_bias_vals = bias_vals.empty() ? nullptr : bias_vals.data();
+        sp.num_logit_bias = static_cast<int>(bias_ids.size());
+        return sp;
+    };
+
+    int64_t next_tok = 0;
+    if (greedy_fast_path && !got_prefill_logits && first_argmax >= 0) {
+        next_tok = static_cast<int64_t>(first_argmax);
+    } else if (!greedy_fast_path && suf_len > 0) {
+        next_tok = static_cast<int64_t>(engine_.sample_last_logits_gpu(make_sample_params()));
+    } else {
+        next_tok = static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state));
+    }
 
     telemetry_.mark_prefill_done(prefix_hit, 1);
 
@@ -1127,12 +1185,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     int emitted = 0;
 
     auto eval_next_fn = [&](int64_t tok_in, int pos_in, bool is_last) -> int64_t {
-        const bool need_logits = is_last && !greedy_fast_path;
-        const int32_t am = engine_.eval_step(static_cast<int32_t>(tok_in), pos_in, need_logits);
-        if (need_logits) {
-            return static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state));
+        if (is_last && !greedy_fast_path) {
+            return static_cast<int64_t>(engine_.eval_step_sampled(tok_in, pos_in, make_sample_params()));
         }
-        return static_cast<int64_t>(am);
+        return static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(tok_in), pos_in, false));
     };
 
     auto emit_one = [&](int64_t tok_id) -> bool {
@@ -1146,6 +1202,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             return false;
         }
         res.gen_ids.push_back(tok_id);
+        record_pen_token(tok_id);
         history.push_back(tok_id);
         ++emitted;
 
@@ -1222,7 +1279,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             : rem_toks;
         const int max_dk = std::min({kMaxSpecDraft, rem_toks - 1, think_headroom - 1});
 
-        if (greedy_fast_path && !force_tool.active() && max_dk >= 1 && (can_mtp || can_ngram || can_gaad)) {
+        if (!force_tool.active() && max_dk >= 1 && (can_mtp || can_ngram || can_gaad)) {
             int32_t draft_buf[kMaxSpecDraft] = {};
             int dk = 0;
             bool used_gaad = false;
@@ -1247,8 +1304,19 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             }
 
             if (dk >= 1) {
-                const VerifyOut vr = engine_verify_draft(
-                    engine_, next_tok, draft_buf, dk, pos, /*return_logits=*/false);
+                VerifyOut vr{};
+                if (greedy_fast_path) {
+                    vr = engine_verify_draft(
+                        engine_, next_tok, draft_buf, dk, pos, /*return_logits=*/false);
+                } else {
+                    int64_t draft64[kMaxSpecDraft] = {};
+                    for (int i = 0; i < dk; ++i) draft64[i] = static_cast<int64_t>(draft_buf[i]);
+                    const NemoChonkVerifyResult svr = engine_.verify_draft_tokens_sampled(
+                        next_tok, draft64, dk, make_sample_params());
+                    vr.n_accepted = std::clamp(svr.accepted, 0, dk);
+                    for (int i = 0; i < vr.n_accepted; ++i) vr.accepted[i] = draft_buf[i];
+                    vr.next_tok = svr.next_token;
+                }
                 if (used_gaad) {
                     gaad.observe(pos, vr.n_accepted);
                 }
@@ -1300,13 +1368,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             }
         }
 
-        // Standard M=1 step (greedy argmax fast-path when return_logits == false)
-        const int32_t am = engine_.eval_step(static_cast<int32_t>(next_tok), pos, return_logits);
+        // Standard M=1 step (zero-D2H greedy argmax fast-path OR zero-D2H GPU sampler!)
         ++req_m1_steps;
-        next_tok = greedy_fast_path
-            ? static_cast<int64_t>(am)
-            : static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state));
+        if (greedy_fast_path) {
+            next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), pos, false));
+        } else {
+            next_tok = static_cast<int64_t>(engine_.eval_step_sampled(next_tok, pos, make_sample_params()));
+        }
     }
+
+    // Snapshot completed prefix blocks at request-end (not only when cur_pos_ % 256 == 0!)
+    engine_.capture_prefix_snapshot();
 
     const auto td1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -1622,7 +1694,7 @@ void NemoChonkHttpServer::run() {
         params.temperature = json_float_or(body, "temperature", 0.0f);
         params.top_p = json_float_or(body, "top_p", 0.95f);
         params.min_p = json_float_or(body, "min_p", 0.0f);
-        params.top_k = json_int_or(body, "top_k", 40);
+        params.top_k = json_int_or(body, "top_k", 0);
         params.repetition_penalty = json_float_or(body, "repetition_penalty", 1.0f);
         params.presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
         params.frequency_penalty = json_float_or(body, "frequency_penalty", 0.0f);
@@ -1948,7 +2020,7 @@ void NemoChonkHttpServer::run() {
         params.temperature = json_float_or(body, "temperature", 0.0f);
         params.top_p = json_float_or(body, "top_p", 0.95f);
         params.min_p = json_float_or(body, "min_p", 0.0f);
-        params.top_k = json_int_or(body, "top_k", 40);
+        params.top_k = json_int_or(body, "top_k", 0);
         params.repetition_penalty = json_float_or(body, "repetition_penalty", 1.0f);
         params.presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
         params.frequency_penalty = json_float_or(body, "frequency_penalty", 0.0f);

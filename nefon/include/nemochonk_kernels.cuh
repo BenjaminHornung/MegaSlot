@@ -76,6 +76,7 @@ void launch_wide_res_write(
 
 // Fused WideWrite + 1 or 2 WideRead+RMSNorm targets in a single kernel launch.
 // out2 / read_logit2 / norm_w2 are optional (pass nullptr for single-read mode).
+// If read_logit1 == nullptr || out1 == nullptr, safely falls back to wide_res_write (+ optional read2).
 void launch_wide_res_write_and_dual_read_rmsnorm(
     float* streams,
     const float* update,
@@ -83,6 +84,30 @@ void launch_wide_res_write_and_dual_read_rmsnorm(
     const float* write_logit,
     const float* retention_logit,
     float max_forget,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream);
+
+// Fused WideWrite + Runtime Decensor (mean_r(streams) projection, rank <= 8) + 1 or 2 WideRead+RMSNorm
+// in a single portable CUDA+HIP kernel launch (zero extra global reads/writes of residual streams).
+void launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+    float* streams,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* decensor_dirs_k_dim,
+    const float* decensor_taus_k,
+    const float* decensor_layer_weight,
+    const float* decensor_mode_strength,
+    int decensor_rank,
+    float decensor_threshold_scale,
     const float* read_logit1,
     const float* norm_w1,
     float* out1,
@@ -133,6 +158,9 @@ void launch_vec_add_f32(
 // Causal depthwise conv1d over C channels with SiLU(dot) applied in-place to qkv_f32 [M, C].
 // conv_w_f32: [C, conv_k], conv_state_f32: [C, conv_k - 1] updated in-place.
 // state_hist: optional [(M - 1) * hist_stride] rollback snapshots at m * hist_stride + c * (conv_k - 1) + k for m < M - 1.
+// Zero-Copy Ring mode: when ring_slots > 1 && d_ring_slot != nullptr, reads slot *d_ring_slot and
+//   - if state_hist == conv_state_f32 (spec-verify ring): writes step m state into slot (*d_ring_slot + m) % ring_slots
+//   - if state_hist == nullptr (normal M=1/prefill): updates slot *d_ring_slot in-place.
 void launch_gdp_conv1d_silu(
     float* qkv_f32,
     const float* conv_w_f32,
@@ -140,7 +168,9 @@ void launch_gdp_conv1d_silu(
     int M, int C, int conv_k,
     cudaStream_t stream,
     float* state_hist = nullptr,
-    size_t hist_stride = 0);
+    size_t hist_stride = 0,
+    const int32_t* d_ring_slot = nullptr,
+    int ring_slots = 1);
 
 // Computes GDP decay g[M, V_HEADS] and update step sizes beta[M, V_HEADS, num_householder]:
 //   g[m, h] = -exp(a_log[h]) * softplus(decay_raw[m, h] + dt_bias[h]) (clamped >= lower_bound if has_lower_bound)
@@ -161,6 +191,9 @@ void launch_gdp_compute_gates(
 // GDP Householder-R recurrence with state [H_V, DV, DK] FP32.
 // qkv_convolved [M, H_QK*DK + H_QK*R*DK + H_V*R*DV]: head-major, Householder-inner for k [h,u,dk] and v [h,u,dv].
 // state_hist: optional [(M - 1) * hist_stride] snapshots at m * hist_stride + h * DV * DK + ... for m < M - 1.
+// Zero-Copy Ring mode: when ring_slots > 1 && d_ring_slot != nullptr, reads slot *d_ring_slot and
+//   - if state_hist == state_f32 (spec-verify ring): writes step m state into slot (*d_ring_slot + m) % ring_slots
+//   - if state_hist == nullptr (normal M=1/prefill): updates slot *d_ring_slot in-place.
 void launch_gdp_recurrence_h3(
     const float* qkv_convolved,
     const float* g_f32,
@@ -170,7 +203,9 @@ void launch_gdp_recurrence_h3(
     int M, int H_QK, int H_V, int DK, int DV, int num_householder,
     cudaStream_t stream,
     float* state_hist = nullptr,
-    size_t hist_stride = 0);
+    size_t hist_stride = 0,
+    const int32_t* d_ring_slot = nullptr,
+    int ring_slots = 1);
 
 // Mamba2 norm_before_gate=False:
 //   1) val = out_f32[m, h, d] * silu(z_gate_f32[m, h, d])
@@ -278,7 +313,7 @@ void launch_dsa_sparse_mqa_k4v2(
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream);
 
-// Device-position (M=1 Graph-Capturable) DSA overloads: read past_len from *d_past_len on GPU.
+// Device-position (M=1..8 Graph-Capturable) DSA overloads: read past_len from *d_past_len on GPU.
 // Call warmup_dsa_fast_scratch(stream) once outside graph capture before capturing sparse/split-KV graphs.
 void warmup_dsa_fast_scratch(cudaStream_t stream);
 
@@ -287,14 +322,16 @@ void launch_dsa_kv_quant_store_fp8_dpos(
     const float* v_in,
     uint8_t* kv_cache_bytes,
     const int32_t* d_past_len, int max_seq, int D,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int M = 1);
 
 void launch_dsa_kv_quant_store_k4v2_dpos(
     const float* k_in,
     const float* v_in,
     uint8_t* kv_cache_bytes,
     const int32_t* d_past_len, int max_seq, int D,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int M = 1);
 
 void launch_dsa_idx_k_quant_store_fp8_dpos(
     const float* ik_in,
@@ -303,7 +340,8 @@ void launch_dsa_idx_k_quant_store_fp8_dpos(
     float norm_eps,
     uint8_t* idx_k_cache_bytes,
     const int32_t* d_past_len, int max_seq, int idx_d,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int M = 1);
 
 void launch_dsa_idx_score_topk_dpos(
     const float* iq,
@@ -315,7 +353,8 @@ void launch_dsa_idx_score_topk_dpos(
     const int32_t* d_past_len,
     bool sparse_mode, bool use_hist11, int max_seq_cap,
     int idx_h, int idx_d, int topk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int M = 1);
 
 void launch_dsa_sparse_mqa_fp8_dpos(
     const float* q_in,
@@ -325,7 +364,8 @@ void launch_dsa_sparse_mqa_fp8_dpos(
     float* out_f32,
     const int32_t* d_past_len, int mqa_splits,
     int n_heads, int D, int topk_cap, float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int M = 1);
 
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
@@ -335,6 +375,72 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     float* out_f32,
     const int32_t* d_past_len, int mqa_splits,
     int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream,
+    int M = 1);
+
+// ============================================================================
+// 4b. Portable GPU Sampler & Lossless Speculative Verification (CUDA + HIP)
+// ============================================================================
+
+struct NemoChonkSampleParams {
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int   top_k = 0; // <= 0 disables top-k truncation (OpenAI behavior)
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    uint64_t rng_seed = 0;
+
+    // Optional sparse host penalty & logit-bias lists (applied on GPU in-place before sampling)
+    const int32_t* penalty_token_ids = nullptr;
+    const int32_t* penalty_token_counts = nullptr;
+    int num_penalty_tokens = 0;
+    const int32_t* logit_bias_ids = nullptr;
+    const float*   logit_bias_vals = nullptr;
+    int num_logit_bias = 0;
+};
+
+struct GpuSampleRowOut {
+    int32_t token = 0;
+    int32_t accepted = 0; // 1 if draft_ids[m] accepted, 0 otherwise
+};
+
+// Applies sparse logit bias + repetition/presence/frequency penalties in-place on d_logits [M, V],
+// including exact incremental counts of d_draft_ids[0..m-1] for row m during speculative verify.
+void launch_sampler_apply_penalties_bias(
+    float* d_logits,
+    int M, int V,
+    const int32_t* d_pen_ids,
+    const int32_t* d_pen_counts,
+    int n_pen,
+    const int32_t* d_draft_ids, // optional [M-1] for incremental counts on row m >= 1
+    int n_drafts,
+    const int32_t* d_bias_ids,
+    const float* d_bias_vals,
+    int n_bias,
+    float rep_penalty,
+    float pres_penalty,
+    float freq_penalty,
+    cudaStream_t stream);
+
+// Exact GPU Sampler + Lossless Speculative Verification over d_logits [M, V] (1 <= M <= 8).
+// For each row m in [0..M-1]:
+//   - If d_draft_ids != nullptr && m < n_drafts: tests lossless acceptance u < p_m(x_m),
+//     emitting x_m on accept (out[m].accepted=1) or a sample from exact residual p'_m(v != x_m) on reject!
+//   - Otherwise (non-speculative or bonus row m == n_drafts): samples y_m ~ p_m(v) directly.
+// Supports exact temperature, top_k (>0 only), min_p, top_p, and greedy (temperature <= 1e-6f).
+void launch_nemochonk_gpu_sample_verify(
+    const float* d_logits,
+    int M, int V,
+    float temperature,
+    int top_k,
+    float top_p,
+    float min_p,
+    uint64_t rng_seed,
+    const int32_t* d_draft_ids, // optional [n_drafts] on device
+    int n_drafts,
+    GpuSampleRowOut* d_out,     // [M] on device
     cudaStream_t stream);
 
 // ============================================================================

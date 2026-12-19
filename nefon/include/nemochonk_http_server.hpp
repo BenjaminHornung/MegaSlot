@@ -24,7 +24,7 @@ struct NemoChonkGenParams {
     float temperature = 0.0f;
     float top_p = 0.95f;
     float min_p = 0.0f;
-    int top_k = 40;
+    int top_k = 0; // <= 0 disables top_k truncation (OpenAI behavior)
     float repetition_penalty = 1.0f;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;

@@ -128,6 +128,20 @@ void apply_decensor_wide_res_cpu_f32(
     float eff_strength,
     float threshold_scale);
 
+struct DecensorBlockDeviceView {
+    const float* directions = nullptr;    // [K, dim]
+    const float* thresholds = nullptr;    // [K]
+    const float* layer_weight = nullptr;  // [1]
+    const float* mode_strength = nullptr; // [1]
+    int rank = 0;
+    float threshold_scale = 1.0f;
+
+    bool valid() const noexcept {
+        return directions != nullptr && thresholds != nullptr &&
+               layer_weight != nullptr && mode_strength != nullptr && rank > 0;
+    }
+};
+
 class DecensorGpuState {
 public:
     static constexpr int MAX_RANK = DecensorMap::MAX_RANK;
@@ -148,6 +162,7 @@ public:
         if (!uploaded_ || block_idx < 0 || block_idx >= num_blocks_) return false;
         return block_to_slot_[static_cast<size_t>(block_idx)] >= 0;
     }
+    DecensorBlockDeviceView block_device_view(int block_idx, const DecensorConfig& cfg) const noexcept;
     int dim() const noexcept { return dim_; }
     int num_blocks() const noexcept { return num_blocks_; }
     int num_hotspots() const noexcept { return num_hotspots_; }

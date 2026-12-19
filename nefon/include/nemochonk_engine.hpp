@@ -4,6 +4,7 @@
 #include "cache_scout.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_decensor.hpp"
+#include "nemochonk_kernels.cuh"
 #include "nemochonk_lora.hpp"
 #include "nemochonk_moe_pool.cuh"
 #include "nemochonk_quant.cuh"
@@ -132,10 +133,14 @@ public:
     bool mtp_graphs_enabled() const noexcept { return use_mtp_graphs_; }
     void set_mtp_graphs_enabled(bool enabled);
     uint64_t mtp_graph_launches() const noexcept { return mtp_graph_launches_; }
+    bool verify_graphs_enabled() const noexcept { return use_verify_graphs_; }
+    void set_verify_graphs_enabled(bool enabled);
+    uint64_t verify_graph_launches() const noexcept { return verify_graph_launches_; }
     bool w2_sparse_enabled() const noexcept { return moe_pool_.w2_sparse_enabled(); }
     bool save_hot_file(const std::string& path = {}) const { return moe_pool_.save_hot_file(path); }
     bool has_lora() const { return has_lora_; }
     bool has_decensor() const { return decensor_cfg_.is_enabled() && decensor_gpu_.is_uploaded(); }
+    bool decensor_in_think() const noexcept { return decensor_in_think_; }
     void set_decensor_think_mode(bool in_think_mode);
     void set_think_token_ids(int64_t open_id, int64_t close_id) noexcept {
         think_open_id_ = open_id;
@@ -143,8 +148,13 @@ public:
     }
     int64_t think_open_id() const noexcept { return think_open_id_; }
     int64_t think_close_id() const noexcept { return think_close_id_; }
+    int gdp_ring_slots() const noexcept { return gdp_ring_slots_; }
+    int gdp_ring_slot() const noexcept { return gdp_ring_slot_; }
+    size_t arena_used_bytes() const noexcept { return arena_.used(); }
+    size_t arena_capacity_bytes() const noexcept { return arena_.capacity(); }
 
     size_t prefix_match_len(const int64_t* tokens, size_t n_tokens) const;
+    void capture_prefix_snapshot();
     void reset_sequence();
     void truncate_to(int new_len);
 
@@ -156,11 +166,20 @@ public:
 
     int32_t eval_step(int64_t token, int pos, bool return_logits = true);
 
+    int32_t sample_last_logits_gpu(const NemoChonkSampleParams& sp);
+    int32_t eval_step_sampled(int64_t token, int pos, const NemoChonkSampleParams& sp);
+
     NemoChonkVerifyResult verify_draft_tokens(
         int64_t pending_token,
         const int64_t* draft_ids,
         int draft_k,
         bool return_logits = true);
+
+    NemoChonkVerifyResult verify_draft_tokens_sampled(
+        int64_t pending_token,
+        const int64_t* draft_ids,
+        int draft_k,
+        const NemoChonkSampleParams& sp);
 
     int draft_mtp(
         int64_t last_token,
@@ -284,7 +303,6 @@ private:
     };
 
     struct PrefixStateEntry {
-        std::vector<int64_t> tokens;
         std::vector<uint8_t> state_bytes;
         int prefix_len = 0;
         uint64_t last_use = 0;
@@ -308,15 +326,36 @@ private:
     void lookup_embeddings_to_device(const int64_t* tokens, int M, float* d_dst_dim);
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void refresh_draft_shortlist();
+    void sync_decensor_think_mode_from_history();
+    void sync_gdp_ring_slot_to_device();
+    float* current_gdp_state() const noexcept {
+        return d_gdp_state_ ? (d_gdp_state_ + size_t(gdp_ring_slot_) * gdp_state_elems_) : nullptr;
+    }
+    float* current_gdp_conv_state() const noexcept {
+        return d_gdp_conv_state_ ? (d_gdp_conv_state_ + size_t(gdp_ring_slot_) * gdp_conv_elems_) : nullptr;
+    }
+    void run_gpu_sampler(
+        int M,
+        const NemoChonkSampleParams& sp,
+        const int64_t* draft_ids,
+        int draft_k,
+        GpuSampleRowOut* out_host);
     void destroy_m1_graphs();
+    void destroy_m1_dsa_graphs();
     void destroy_mtp_graphs();
+    void destroy_verify_graphs();
     void check_cancelled(const std::function<bool()>& cancel_check);
 
-    void run_mixer(const BlockWeights& bw, int M, int past_len, bool save_spec_hist);
+    void run_mixer(
+        const BlockWeights& bw, int M, int past_len, bool save_spec_hist,
+        bool dsa_use_dpos = false, bool dsa_sparse_mode = false,
+        bool dsa_use_hist11 = false, int dsa_mqa_splits = 1);
     void run_block_multi(
         int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
         const float* next_r1, const float* next_nw1, float* next_out1,
-        const float* next_r2, const float* next_nw2, float* next_out2);
+        const float* next_r2, const float* next_nw2, float* next_out2,
+        bool dsa_use_dpos = false, bool dsa_sparse_mode = false,
+        bool dsa_use_hist11 = false, int dsa_mqa_splits = 1);
     void forward_chunk(
         const int64_t* tokens,
         int M,
@@ -325,9 +364,11 @@ private:
         bool all_token_logits,
         bool save_spec_hist,
         int32_t* h_argmax_out,
-        const std::function<bool()>& cancel_check);
+        const std::function<bool()>& cancel_check,
+        bool skip_host_sync_if_no_copy = false);
 
-    void save_prefix_boundaries(int old_pos, int new_pos);
+    void save_prefix_boundaries(int old_pos, int new_pos, int ring_base_slot = -1);
+    void save_prefix_state_at_slot(const Hash128& h, int prefix_len, int ring_slot);
     int restore_longest_prefix(const int64_t* tokens, int max_restore_tokens);
     void evict_prefix_kv_if_needed(size_t incoming_bytes);
     void evict_prefix_state_if_needed(size_t incoming_bytes);
@@ -366,18 +407,20 @@ private:
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_{};
 
-    // Recurrent GDP states & DSA KV/Indexer caches
+    // Recurrent GDP states (Zero-Copy State Ring) & DSA KV/Indexer caches
     size_t gdp_state_elems_ = 0;
     size_t gdp_conv_elems_ = 0;
     int gdp_heads_total_ = 0;
+    int gdp_ring_slots_ = 1;
+    int gdp_ring_slot_ = 0;
+    int32_t* d_gdp_ring_slot_ = nullptr; // [1] device scalar for graph-safe Zero-Copy GDP ring
+    int32_t* h_gdp_ring_slot_ = nullptr; // [1] pinned host scalar
     size_t gdp_state_q_bytes_ = 0;
     size_t gdp_state_s_bytes_ = 0;
     bool statetier_int8_ = false;
     float gdp_decay_shift_ = 0.0f;
-    float* d_gdp_state_ = nullptr;
-    float* d_gdp_conv_state_ = nullptr;
-    float* d_gdp_state_hist_ = nullptr;
-    float* d_gdp_conv_hist_ = nullptr;
+    float* d_gdp_state_ = nullptr;       // [gdp_ring_slots_, gdp_state_elems_]
+    float* d_gdp_conv_state_ = nullptr;  // [gdp_ring_slots_, gdp_conv_elems_]
     int8_t* d_gdp_state_q_ = nullptr;
     float* d_gdp_state_s_ = nullptr;
 
@@ -403,7 +446,7 @@ private:
     float* d_mtp_normed_ = nullptr;        // [dim]
     float* d_mtp_sc_in_ = nullptr;         // [dim]
     float* d_verify_hiddens_ = nullptr;    // [MAX_SPEC_K + 1, dim]
-    std::vector<float> h_mtp_emb_buf_;     // [mtp_kv_batch_cap_, dim] host staging for MTP KV prefill/update
+    float* h_mtp_emb_buf_ = nullptr;       // [mtp_kv_batch_cap_, dim] pinned host staging for MTP KV prefill/update
 
     // Activation & GEMM scratch buffers
     float* d_streams_ = nullptr;           // [max_chunk_, residual_dim]
@@ -422,7 +465,8 @@ private:
     float* d_topk_weights_ = nullptr;      // [max_chunk_, moe_top_k]
 
     float* d_buf_qkv_ = nullptr;           // [max_chunk_, gdp_qkv_dim]
-    float* d_gdp_qkv_tmp_ = nullptr;       // [max_chunk_, gdp_qkv_dim] optional for separate EXL3 Q/K/V packing
+    float* d_gdp_qkv_tmp_ = nullptr;       // aliased into d_ffn_inter_ (saves 33 MiB) or fallback
+    int gdp_qkv_tmp_chunk_ = 0;
     float* d_buf_zgate_ = nullptr;         // [max_chunk_, gdp_v_dim]
     float* d_buf_decay_ = nullptr;         // [max_chunk_, gdp_n_v_heads]
     float* d_buf_beta_ = nullptr;          // [max_chunk_, gdp_n_v_heads * gdp_num_householder]
@@ -449,7 +493,19 @@ private:
     uint32_t* d_draft_pair_ = nullptr;     // [2] packed {int32_t tok, float prob} for 8-byte D2H
     int32_t* d_mtp_pos_ = nullptr;         // [1] device scalar kv_pos for graph-captured draft_mtp()
     int32_t* h_mtp_pos_ = nullptr;         // [1] pinned host scalar for async H2D into d_mtp_pos_
+    int32_t* d_dsa_pos_ = nullptr;         // [1] dedicated device scalar past_len for M=1 DSA & M=2..7 Verify graphs
+    int32_t* h_dsa_pos_ = nullptr;         // [1] pinned host scalar for async H2D into d_dsa_pos_
+    int32_t* h_verify_argmax_ = nullptr;   // [MAX_SPEC_K + 1] pinned host buffer for zero-stall verify argmax D2H
     uint32_t* h_draft_pair_ = nullptr;     // [2] pinned host pair for async 8-byte D2H from d_draft_pair_
+    int32_t* d_sample_draft_ids_ = nullptr;   // [MAX_SPEC_K] device draft IDs for GPU sampler
+    GpuSampleRowOut* d_sample_out_ = nullptr; // [MAX_SPEC_K + 1] device output for GPU sampler
+    GpuSampleRowOut* h_sample_out_ = nullptr; // [MAX_SPEC_K + 1] pinned host output for GPU sampler
+    int32_t* d_pen_ids_ = nullptr;
+    int32_t* d_pen_counts_ = nullptr;
+    int pen_cap_ = 0;
+    int32_t* d_bias_ids_ = nullptr;
+    float* d_bias_vals_ = nullptr;
+    int bias_cap_ = 0;
     float* d_q4_argmax_vals_ = nullptr;    // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
     int32_t* d_q4_argmax_idx_ = nullptr;   // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
     float* d_q4_argmax_sumexp_ = nullptr;  // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
@@ -474,6 +530,7 @@ private:
     uint16_t* d_sl_scales_ = nullptr;      // [draft_sl_n_, dim / 32] gathered Q4Sym32 shortlist scales
     std::vector<float> h_sl_ema_;
     std::vector<int32_t> h_sl_ids_;
+    std::vector<int64_t> last_draft_ids_;
 
     // Optional Q4Sym32 Dense Trunk (NEFON_NEMOCHONK_Q4_TRUNK=1)
     bool use_q4_trunk_ = false;
@@ -501,12 +558,14 @@ private:
     uint64_t m1_graph_launches_ = 0;
     uint64_t shortcut_overlaps_ = 0;
 
-    // M=1 HIP/CUDA Graphs
+    // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs
     bool use_m1_graphs_ = false;
     bool use_mtp_graphs_ = false;
+    bool use_verify_graphs_ = false;
     bool fuse_graph_ac_ = true;
+    int m1_dsa_graph_regime_ = -1;
     std::vector<cudaGraphExec_t> m1_graph_a_; // Shortcut-MoE pre-dispatch
-    std::vector<cudaGraphExec_t> m1_graph_b_; // GDP + FFN/SharedExp + LaunchM1Hits (+ optional next Graph A)
+    std::vector<cudaGraphExec_t> m1_graph_b_; // GDP/DSA + FFN/SharedExp + LaunchM1Hits (+ optional next Graph A)
     std::vector<cudaGraphExec_t> m1_graph_c_; // Shortcut-MoE epilogue + fused next wide_res read (+ optional next Graph A)
     cudaGraphExec_t m1_head_logits_graph_ = nullptr;
     cudaGraphExec_t m1_head_argmax_graph_ = nullptr;
@@ -514,6 +573,9 @@ private:
     bool mtp_draft_graph_use_sl_ = false;
     int mtp_draft_graph_regime_ = -1;
     uint64_t mtp_graph_launches_ = 0;
+    cudaGraphExec_t verify_graph_[MAX_SPEC_K + 2] = {};
+    int verify_graph_regime_[MAX_SPEC_K + 2] = {};
+    uint64_t verify_graph_launches_ = 0;
 
     // Host-RAM Prefix Cache + Disk Spill + CacheScout
     mutable std::mutex prefix_mtx_;
