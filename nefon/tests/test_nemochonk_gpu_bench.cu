@@ -1,5 +1,7 @@
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_moe_pool.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
+#include "nemochonk_q4_trunk.cuh"
 #include "nemochonk_quant.cuh"
 #include "pure_lru.cuh"
 
@@ -807,14 +809,355 @@ void print_projected_summary(const BenchSummary& sum) {
                 sum.moe_gpu_hit4_sparse_ms, sum.moe_cpu_miss3_sparse_ms, sum.lm_nanospec_ms);
 }
 
+void bench_exl3_weg2_95b() {
+    using namespace hf::nemochonk;
+    constexpr int E = 448;
+    constexpr int L = 768;
+    constexpr int FF = 4096;
+    constexpr int K = 10;
+    constexpr int kLayers28 = 28;
+    constexpr int kNumSets = 28; // 28 distinct routing sets x 10 experts = 280 experts (~440-550 MiB > 96 MiB L3)
+
+    std::printf("\n=== [6] Weg-2 95B-Scale EXL3-v5 MoE (Aligned-REAM-448: E=%d, L=%d, FF=%d, K=%d) ===\n",
+                E, L, FF, K);
+
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "exl3 bench stream");
+
+    auto run_cfg = [&](const char* label, const std::vector<int>& w1b, const std::vector<int>& w2b) {
+        NemoChonkConfig cfg{};
+        cfg.moe_num_experts = E;
+        cfg.moe_latent_dim = L;
+        cfg.moe_expert_hidden_dim = FF;
+        cfg.moe_top_k = K;
+        cfg.squared_relu_tanh_clamp_scale = 16.0f;
+
+        // 1.15 GiB VRAM buffer easily holds 448 experts (706-883 MiB) + workspace
+        const size_t pool_bytes = 1200ULL << 20;
+        void* d_pool = nullptr;
+        chk(cudaMalloc(&d_pool, pool_bytes), "malloc exl3 pool");
+
+        NemoChonkMoePool pool;
+        pool.init_exl3_synthetic(cfg, d_pool, pool_bytes, w1b, w2b, 1);
+
+        constexpr int kMaxM = 4;
+        float *d_x = nullptr, *d_y = nullptr;
+        chk(cudaMalloc(&d_x, size_t(kMaxM) * L * sizeof(float)), "malloc exl3 x");
+        chk(cudaMalloc(&d_y, size_t(kMaxM) * L * sizeof(float)), "malloc exl3 y");
+        std::vector<float> h_x(size_t(kMaxM) * L);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.25f * std::sin(0.03f * float(i + 1));
+        chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d exl3 x");
+
+        // Prepare kNumSets=28 distinct cold-cache routing sets for M=1, M=3, M=4 (both 0% and 50% overlap)
+        auto make_sets = [&](int M, bool overlap50, int32_t*& d_ids, float*& d_w) {
+            std::vector<int32_t> h_ids(size_t(kNumSets) * M * K);
+            std::vector<float> h_w(size_t(kNumSets) * M * K, 0.316f);
+            for (int s = 0; s < kNumSets; ++s) {
+                const int base = (s * 16) % E;
+                for (int m = 0; m < M; ++m) {
+                    for (int k = 0; k < K; ++k) {
+                        int eid;
+                        if (overlap50 && m > 0 && k < (K / 2)) {
+                            // 50% overlap with token 0 (shared hot experts across MTP draft tokens)
+                            eid = (base + k) % E;
+                        } else {
+                            eid = (base + m * K + k) % E;
+                        }
+                        h_ids[(size_t(s) * M + m) * K + k] = eid;
+                    }
+                }
+            }
+            chk(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)), "malloc ids");
+            chk(cudaMalloc(&d_w, h_w.size() * sizeof(float)), "malloc w");
+            chk(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d ids");
+            chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d w");
+        };
+
+        int32_t *d_ids_m1 = nullptr, *d_ids_m3_ov = nullptr, *d_ids_m3_no = nullptr;
+        int32_t *d_ids_m4_ov = nullptr, *d_ids_m4_no = nullptr;
+        float *d_w_m1 = nullptr, *d_w_m3_ov = nullptr, *d_w_m3_no = nullptr;
+        float *d_w_m4_ov = nullptr, *d_w_m4_no = nullptr;
+        make_sets(1, false, d_ids_m1, d_w_m1);
+        make_sets(3, true,  d_ids_m3_ov, d_w_m3_ov);
+        make_sets(3, false, d_ids_m3_no, d_w_m3_no);
+        make_sets(4, true,  d_ids_m4_ov, d_w_m4_ov);
+        make_sets(4, false, d_ids_m4_no, d_w_m4_no);
+
+        // 1) M=1 Eager (28 cold-cache layers per iter)
+        const double m1_eager_28 = bench_gpu_ms(3, 15, stream, [&](int) {
+            for (int s = 0; s < kLayers28; ++s) {
+                pool.resolve_m1_slots_gpu(0, d_ids_m1 + s * K, d_w_m1 + s * K, stream);
+                pool.launch_m1_hits_gpu(0, d_x, d_y, stream);
+            }
+        });
+
+        // 2) M=1 HIP/CUDA Graph-captured (28 distinct cold-cache layers inside graph)
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "begin capture exl3 28");
+        for (int s = 0; s < kLayers28; ++s) {
+            pool.resolve_m1_slots_gpu(0, d_ids_m1 + s * K, d_w_m1 + s * K, stream);
+            pool.launch_m1_hits_gpu(0, d_x, d_y, stream);
+        }
+        chk(cudaStreamEndCapture(stream, &g), "end capture exl3 28");
+        chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "instantiate exl3 28");
+        chk(cudaGraphDestroy(g), "destroy graph exl3 28");
+        const double m1_graph_28 = bench_gpu_ms(5, 25, stream, [&](int) {
+            chk(cudaGraphLaunch(ge, stream), "launch graph exl3 28");
+        });
+        chk(cudaGraphExecDestroy(ge), "destroy ge exl3 28");
+
+        // 3) M=3 Verify (50% overlap & 0% overlap)
+        const double m3_ov_28 = bench_gpu_ms(3, 15, stream, [&](int) {
+            for (int s = 0; s < kLayers28; ++s) {
+                pool.begin_route_async(0, d_ids_m3_ov + s * 3 * K, d_w_m3_ov + s * 3 * K, 3, stream, d_x, true);
+                pool.finish_layer(0, d_x, d_y, 3, false, nullptr, nullptr, nullptr, stream, true);
+            }
+        });
+        const double m3_no_28 = bench_gpu_ms(3, 15, stream, [&](int) {
+            for (int s = 0; s < kLayers28; ++s) {
+                pool.begin_route_async(0, d_ids_m3_no + s * 3 * K, d_w_m3_no + s * 3 * K, 3, stream, d_x, true);
+                pool.finish_layer(0, d_x, d_y, 3, false, nullptr, nullptr, nullptr, stream, true);
+            }
+        });
+
+        // 4) M=4 Verify (50% overlap & 0% overlap)
+        const double m4_ov_28 = bench_gpu_ms(3, 15, stream, [&](int) {
+            for (int s = 0; s < kLayers28; ++s) {
+                pool.begin_route_async(0, d_ids_m4_ov + s * 4 * K, d_w_m4_ov + s * 4 * K, 4, stream, d_x, true);
+                pool.finish_layer(0, d_x, d_y, 4, false, nullptr, nullptr, nullptr, stream, true);
+            }
+        });
+        const double m4_no_28 = bench_gpu_ms(3, 15, stream, [&](int) {
+            for (int s = 0; s < kLayers28; ++s) {
+                pool.begin_route_async(0, d_ids_m4_no + s * 4 * K, d_w_m4_no + s * 4 * K, 4, stream, d_x, true);
+                pool.finish_layer(0, d_x, d_y, 4, false, nullptr, nullptr, nullptr, stream, true);
+            }
+        });
+
+        // Compute theoretical weight bytes read across 28 layers for M=1
+        double avg_w_bytes_per_exp = 0.0;
+        for (int e = 0; e < E; ++e) {
+            avg_w_bytes_per_exp += double(L) * double(FF) * double(w1b[e] + w2b[e]) / 8.0;
+        }
+        avg_w_bytes_per_exp /= double(E);
+        const double m1_bytes_28 = avg_w_bytes_per_exp * double(K) * double(kLayers28);
+
+        std::printf("  [%s] (28-layer M=1 weight traffic = %.1f MB)\n", label, m1_bytes_28 / 1e6);
+        std::printf("    M=1 Eager  : %6.3f ms / 28L (%6.3f ms/L, %5.1f GB/s)\n",
+                    m1_eager_28, m1_eager_28 / 28.0, (m1_bytes_28 / 1e9) / (m1_eager_28 / 1e3));
+        std::printf("    M=1 Graph  : %6.3f ms / 28L (%6.3f ms/L, %5.1f GB/s)\n",
+                    m1_graph_28, m1_graph_28 / 28.0, (m1_bytes_28 / 1e9) / (m1_graph_28 / 1e3));
+        std::printf("    M=3 50%% ov : %6.3f ms / 28L (%6.3f ms/L, %6.3f ms/tok-eq)\n",
+                    m3_ov_28, m3_ov_28 / 28.0, m3_ov_28 / 3.0);
+        std::printf("    M=3  0%% ov : %6.3f ms / 28L (%6.3f ms/L, %6.3f ms/tok-eq)\n",
+                    m3_no_28, m3_no_28 / 28.0, m3_no_28 / 3.0);
+        std::printf("    M=4 50%% ov : %6.3f ms / 28L (%6.3f ms/L, %6.3f ms/tok-eq)\n",
+                    m4_ov_28, m4_ov_28 / 28.0, m4_ov_28 / 4.0);
+        std::printf("    M=4  0%% ov : %6.3f ms / 28L (%6.3f ms/L, %6.3f ms/tok-eq)\n",
+                    m4_no_28, m4_no_28 / 28.0, m4_no_28 / 4.0);
+
+        pool.release();
+        chk(cudaFree(d_ids_m1), "free"); chk(cudaFree(d_w_m1), "free");
+        chk(cudaFree(d_ids_m3_ov), "free"); chk(cudaFree(d_w_m3_ov), "free");
+        chk(cudaFree(d_ids_m3_no), "free"); chk(cudaFree(d_w_m3_no), "free");
+        chk(cudaFree(d_ids_m4_ov), "free"); chk(cudaFree(d_w_m4_ov), "free");
+        chk(cudaFree(d_ids_m4_no), "free"); chk(cudaFree(d_w_m4_no), "free");
+        chk(cudaFree(d_x), "free"); chk(cudaFree(d_y), "free");
+        chk(cudaFree(d_pool), "free");
+    };
+
+    run_cfg("2b/2b uniform (2.00 bpw)", std::vector<int>(E, 2), std::vector<int>(E, 2));
+    run_cfg("2b/3b uniform (2.50 bpw)", std::vector<int>(E, 2), std::vector<int>(E, 3));
+    {
+        std::vector<int> w1(E, 2), w2(E, 2);
+        for (int e = 0; e < 116; ++e) w2[e] = 3; // 26% of W2 @ 3b -> ~2.13 bpw avg
+        run_cfg("Aligned-REAM-448 (~2.13 bpw)", w1, w2);
+    }
+
+    // EXL3-6b LM-Head (V=262144, H=3072)
+    {
+        constexpr int V = 262144, H = 3072, BITS = 6;
+        const size_t t_bytes = (size_t(H) / 16ULL) * (size_t(V) / 16ULL) * size_t(BITS) * 16ULL * sizeof(uint16_t);
+        uint16_t* d_t = nullptr;
+        half *d_su = nullptr, *d_sv = nullptr;
+        float *d_x = nullptr, *d_logits = nullptr;
+        void* d_ws = nullptr;
+        int32_t* d_arg = nullptr;
+        chk(cudaMalloc(&d_t, t_bytes), "malloc lm exl3 t");
+        chk(cudaMalloc(&d_su, size_t(H) * sizeof(half)), "malloc lm exl3 su");
+        chk(cudaMalloc(&d_sv, size_t(V) * sizeof(half)), "malloc lm exl3 sv");
+        chk(cudaMalloc(&d_x, size_t(4) * H * sizeof(float)), "malloc lm exl3 x");
+        chk(cudaMalloc(&d_logits, size_t(4) * V * sizeof(float)), "malloc lm exl3 logits");
+        chk(cudaMalloc(&d_ws, 68ULL << 20), "malloc lm exl3 ws");
+        chk(cudaMalloc(&d_arg, 4 * sizeof(int32_t)), "malloc lm exl3 arg");
+        chk(cudaMemset(d_t, 0x55, t_bytes), "memset t");
+        chk(cudaMemset(d_su, 0x3C, size_t(H) * sizeof(half)), "memset su");
+        chk(cudaMemset(d_sv, 0x3C, size_t(V) * sizeof(half)), "memset sv");
+        chk(cudaMemset(d_x, 0, size_t(4) * H * sizeof(float)), "memset x");
+
+        hf::Exl3Linear w{d_t, d_su, d_sv, H, V, BITS};
+        const double lm_m1 = bench_gpu_ms(5, 20, stream, [&](int) {
+            launch_exl3_matrix_linear(w, d_x, d_logits, 1, false, d_ws, stream);
+        });
+        const double lm_m4 = bench_gpu_ms(5, 20, stream, [&](int) {
+            launch_exl3_matrix_linear(w, d_x, d_logits, 4, false, d_ws, stream);
+        });
+        std::printf("  [EXL3-6b LM-Head V=%d, H=%d] (weight=%.1f MB)\n", V, H, double(t_bytes) / 1e6);
+        std::printf("    M=1 launch_exl3_matrix_linear: %6.3f ms (%5.1f GB/s)\n",
+                    lm_m1, (double(t_bytes) / 1e9) / (lm_m1 / 1e3));
+        std::printf("    M=4 launch_exl3_matrix_linear: %6.3f ms (%6.3f ms/tok)\n",
+                    lm_m4, lm_m4 / 4.0);
+
+        chk(cudaFree(d_t), "free"); chk(cudaFree(d_su), "free"); chk(cudaFree(d_sv), "free");
+        chk(cudaFree(d_x), "free"); chk(cudaFree(d_logits), "free");
+        chk(cudaFree(d_ws), "free"); chk(cudaFree(d_arg), "free");
+    }
+
+    chk(cudaStreamDestroy(stream), "destroy exl3 stream");
+}
+
+void bench_q4_trunk_95b() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== [7] Weg-1 95B Q4Sym32 Trunk + LM-Head Micro-Benchmark ===\n");
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "q4 bench stream");
+
+    struct Shape { const char* name; int rows; int cols; int count; };
+    const Shape shapes[] = {
+        {"gdp_wqkv",  16896,  3072, 32},
+        {"shexp_w1",   8192,  3072, 28},
+        {"dense_w1",  12288,  3072,  4},
+        {"shexp_w2",   3072,  8192, 28},
+        {"dense_w2",   3072, 12288,  4},
+        {"wo_3072",    3072,  3072, 40},
+        {"routed_up",  3072,   768, 28},
+        {"routed_dn",   768,  3072, 28},
+        {"router_g",    512,  3072, 28},
+    };
+
+    double tot_m1 = 0.0, tot_m3 = 0.0, tot_m4 = 0.0;
+    // Warm up GPU clocks (ROCm/WSL2 starts at low DPM clock on cold launch)
+    {
+        uint8_t* dw = nullptr; uint16_t* ds = nullptr; float *dx = nullptr, *dy = nullptr;
+        chk(cudaMalloc(&dw, size_t(16896) * 1536), "w"); chk(cudaMalloc(&ds, size_t(16896) * 96 * 2), "s");
+        chk(cudaMalloc(&dx, 3072 * 4), "x"); chk(cudaMalloc(&dy, 16896 * 4), "y");
+        Q4TrunkWeight ww{dw, ds, 16896, 3072};
+        for (int i = 0; i < 40; ++i) launch_q4_trunk_linear(ww, dx, dy, 1, stream, false);
+        chk(cudaStreamSynchronize(stream), "warmup");
+        chk(cudaFree(dw), "f"); chk(cudaFree(ds), "f"); chk(cudaFree(dx), "f"); chk(cudaFree(dy), "f");
+    }
+    for (const auto& sh : shapes) {
+        // Use multiple copies (>=128 MB) to defeat 96 MiB Infinity Cache
+        const size_t q4_bytes = size_t(sh.rows) * size_t(sh.cols / 2);
+        const size_t sc_bytes = size_t(sh.rows) * size_t(sh.cols / 32) * sizeof(uint16_t);
+        const size_t mat_bytes = q4_bytes + sc_bytes;
+        const int copies = std::max(1, static_cast<int>((160ULL << 20) / std::max<size_t>(1, mat_bytes)));
+
+        std::vector<uint8_t*> dq(copies);
+        std::vector<uint16_t*> ds(copies);
+        for (int c = 0; c < copies; ++c) {
+            chk(cudaMalloc(&dq[c], q4_bytes), "malloc q4");
+            chk(cudaMalloc(&ds[c], sc_bytes), "malloc sc");
+            chk(cudaMemset(dq[c], 0x79, q4_bytes), "memset q4");
+            chk(cudaMemset(ds[c], 0x3C, sc_bytes), "memset sc");
+        }
+        float *d_x = nullptr, *d_y = nullptr;
+        chk(cudaMalloc(&d_x, size_t(4) * sh.cols * sizeof(float)), "malloc x");
+        chk(cudaMalloc(&d_y, size_t(4) * sh.rows * sizeof(float)), "malloc y");
+        chk(cudaMemset(d_x, 0, size_t(4) * sh.cols * sizeof(float)), "memset x");
+
+        auto run_m = [&](int M) {
+            return bench_gpu_ms(5, std::max(20, copies * 2), stream, [&](int it) {
+                const int c = it % copies;
+                Q4TrunkWeight w{dq[c], ds[c], sh.rows, sh.cols};
+                launch_q4_trunk_linear(w, d_x, d_y, M, stream, false);
+            });
+        };
+        const double ms1 = run_m(1);
+        const double ms3 = run_m(3);
+        const double ms4 = run_m(4);
+        tot_m1 += ms1 * sh.count;
+        tot_m3 += ms3 * sh.count;
+        tot_m4 += ms4 * sh.count;
+
+        const double bw1 = (double(mat_bytes) / 1e9) / (ms1 / 1e3);
+        const double bw4 = (double(mat_bytes) / 1e9) / (ms4 / 1e3);
+        std::printf("  %-10s %6dx%-5d (x%2d): M=1 %6.3f ms (%5.1f GB/s) | M=3 %6.3f ms | M=4 %6.3f ms (%5.1f GB/s)\n",
+                    sh.name, sh.rows, sh.cols, sh.count, ms1, bw1, ms3, ms4, bw4);
+
+        for (int c = 0; c < copies; ++c) { chk(cudaFree(dq[c]), "free"); chk(cudaFree(ds[c]), "free"); }
+        chk(cudaFree(d_x), "free"); chk(cudaFree(d_y), "free");
+    }
+
+    // Q4 LM-Head (262144 x 3072)
+    {
+        constexpr int V = 262144, H = 3072;
+        const size_t q4_bytes = size_t(V) * size_t(H / 2);
+        const size_t sc_bytes = size_t(V) * size_t(H / 32) * sizeof(uint16_t);
+        const size_t mat_bytes = q4_bytes + sc_bytes;
+        uint8_t* dq = nullptr;
+        uint16_t* ds = nullptr;
+        float *d_x = nullptr, *d_y = nullptr, *d_sv = nullptr;
+        int32_t *d_si = nullptr, *d_out = nullptr;
+        chk(cudaMalloc(&dq, q4_bytes), "malloc lm q4");
+        chk(cudaMalloc(&ds, sc_bytes), "malloc lm sc");
+        chk(cudaMalloc(&d_x, size_t(4) * H * sizeof(float)), "malloc lm x");
+        chk(cudaMalloc(&d_y, size_t(4) * V * sizeof(float)), "malloc lm y");
+        chk(cudaMalloc(&d_sv, size_t(q4_trunk_argmax_scratch_elems(V)) * sizeof(float)), "malloc lm sv");
+        chk(cudaMalloc(&d_si, size_t(q4_trunk_argmax_scratch_elems(V)) * sizeof(int32_t)), "malloc lm si");
+        chk(cudaMalloc(&d_out, sizeof(int32_t)), "malloc lm out");
+        chk(cudaMemset(dq, 0x79, q4_bytes), "memset");
+        chk(cudaMemset(ds, 0x3C, sc_bytes), "memset");
+        chk(cudaMemset(d_x, 0, size_t(4) * H * sizeof(float)), "memset");
+
+        Q4TrunkWeight w{dq, ds, V, H};
+        const double lm_arg1 = bench_gpu_ms(5, 25, stream, [&](int) {
+            launch_q4_trunk_gemv_argmax_f32(w, d_x, d_out, nullptr, d_sv, d_si, stream);
+        });
+        const double lm_lin4 = bench_gpu_ms(5, 20, stream, [&](int) {
+            launch_q4_trunk_linear(w, d_x, d_y, 4, stream, false);
+        });
+        tot_m1 += lm_arg1;
+        tot_m4 += lm_lin4;
+        std::printf("  %-10s %6dx%-5d (x 1): M=1 argmax %6.3f ms (%5.1f GB/s) | M=4 lin %6.3f ms (%5.1f GB/s)\n",
+                    "lm_head", V, H, lm_arg1, (double(mat_bytes) / 1e9) / (lm_arg1 / 1e3),
+                    lm_lin4, (double(mat_bytes) / 1e9) / (lm_lin4 / 1e3));
+
+        chk(cudaFree(dq), "free"); chk(cudaFree(ds), "free");
+        chk(cudaFree(d_x), "free"); chk(cudaFree(d_y), "free");
+        chk(cudaFree(d_sv), "free"); chk(cudaFree(d_si), "free"); chk(cudaFree(d_out), "free");
+    }
+
+    std::printf("  ==> TOTAL Q4 Trunk (+LM-Head): M=1 = %.3f ms | M=3 (no LM) = %.3f ms | M=4 (+LM) = %.3f ms\n",
+                tot_m1, tot_m3, tot_m4);
+    chk(cudaStreamDestroy(stream), "destroy q4 stream");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     int dev = 0;
     chk(cudaGetDevice(&dev), "get device");
     chk(cudaGetDeviceProperties(&prop, dev), "get device props");
     std::printf("NemoChonk-Nano 95B Benchmark on GPU %d: %s\n", dev, prop.name);
+
+    bool only_exl3 = false;
+    bool only_q4 = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--exl3-bench") == 0) only_exl3 = true;
+        else if (std::strcmp(argv[i], "--q4-bench") == 0) only_q4 = true;
+    }
+
+    if (only_exl3) {
+        bench_exl3_weg2_95b();
+        return 0;
+    }
+    if (only_q4) {
+        bench_q4_trunk_95b();
+        return 0;
+    }
 
     BenchSummary sum;
     bench_lm_head(sum);
@@ -822,5 +1165,7 @@ int main() {
     bench_moe_tier1_cpu(sum);
     bench_gdp_dsa_lru_statetier(sum);
     print_projected_summary(sum);
+    bench_exl3_weg2_95b();
+    bench_q4_trunk_95b();
     return 0;
 }

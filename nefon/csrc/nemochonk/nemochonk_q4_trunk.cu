@@ -94,8 +94,33 @@ __device__ __forceinline__ bool q4_argmax_better(float v, int32_t idx, float bes
     return (v > best_v) || (v == best_v && idx < best_idx);
 }
 
-// Unpack 8 offset-8 symmetric 4-bit nibbles from a uint32_t word and FMA-dot with 8 FP32 activations.
-// Exact zero (nibble 8) evaluates to 0.0f.
+// Unpack 8 offset-8 symmetric 4-bit nibbles from a uint32_t word into 8 floats ONCE
+// so M=2..8 GEMM kernels never repeat bit-unpacking/int-to-float across M tokens.
+__device__ __forceinline__ void q4_unpack8_f32(uint32_t w, float f[8]) {
+    f[0] = static_cast<float>(static_cast<int>((w      ) & 0xFu) - 8);
+    f[1] = static_cast<float>(static_cast<int>((w >>  4) & 0xFu) - 8);
+    f[2] = static_cast<float>(static_cast<int>((w >>  8) & 0xFu) - 8);
+    f[3] = static_cast<float>(static_cast<int>((w >> 12) & 0xFu) - 8);
+    f[4] = static_cast<float>(static_cast<int>((w >> 16) & 0xFu) - 8);
+    f[5] = static_cast<float>(static_cast<int>((w >> 20) & 0xFu) - 8);
+    f[6] = static_cast<float>(static_cast<int>((w >> 24) & 0xFu) - 8);
+    f[7] = static_cast<float>(static_cast<int>((w >> 28) & 0xFu) - 8);
+}
+
+__device__ __forceinline__ float q4_dot8_f32(const float f[8], const float4& x0, const float4& x1) {
+    float s = f[0] * x0.x;
+    s = fmaf(f[1], x0.y, s);
+    s = fmaf(f[2], x0.z, s);
+    s = fmaf(f[3], x0.w, s);
+    s = fmaf(f[4], x1.x, s);
+    s = fmaf(f[5], x1.y, s);
+    s = fmaf(f[6], x1.z, s);
+    s = fmaf(f[7], x1.w, s);
+    return s;
+}
+
+// Unpack 8 offset-8 symmetric 4-bit nibbles from a uint32_t word and FMA-dot with 8 FP32 activations
+// using minimal live VGPRs (1 nibble decoded at a time — critical for M=1 occupancy).
 __device__ __forceinline__ float q4_octo_dot_f32(uint32_t w, const float4& x0, const float4& x1) {
     float s = static_cast<float>(static_cast<int>(w & 0xFu) - 8) * x0.x;
     s = fmaf(static_cast<float>(static_cast<int>((w >>  4) & 0xFu) - 8), x0.y, s);
@@ -199,83 +224,21 @@ void q4_trunk_gemv_m1_splitk_kernel(
     }
 }
 
-// M = 1 GEMV Kernel with R=4 output-row tiling per warp (reuses activation x across 4 rows,
-// cutting global/L1 activation traffic 4x). Used for rows >= 256.
-__global__ __launch_bounds__(128)
-void q4_trunk_gemv_m1_r4_kernel(
-    const uint8_t* __restrict__ d_q4,
-    const uint16_t* __restrict__ d_scales,
-    const float* __restrict__ d_x,
-    float* __restrict__ d_y,
-    int rows,
-    int cols,
-    bool add_to_y)
-{
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * 4 + warp) * 4;
-    if (row0 >= rows) return;
-
-    const int ng = cols >> 5;
-    const size_t w_stride = static_cast<size_t>(cols >> 1);
-    const size_t s_stride = static_cast<size_t>(ng);
-
-    const uint4* w_rows[4];
-    const uint16_t* s_rows[4];
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int rr = (row0 + r < rows) ? (row0 + r) : (rows - 1);
-        w_rows[r] = reinterpret_cast<const uint4*>(d_q4 + static_cast<size_t>(rr) * w_stride);
-        s_rows[r] = d_scales + static_cast<size_t>(rr) * s_stride;
-    }
-
-    for (int g = lane; g < ng; g += 32) {
-        uint4 wv[4];
-        float sc[4];
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            wv[r] = q4_ld_streaming(w_rows[r] + g);
-            sc[r] = q4_fp16_bits_to_f32(q4_ld_streaming(s_rows[r] + g));
-        }
-
-        const float4* x4 = reinterpret_cast<const float4*>(d_x + (g << 5));
-        const float4 xa0 = x4[0], xb0 = x4[1];
-        const float4 xa1 = x4[2], xb1 = x4[3];
-        const float4 xa2 = x4[4], xb2 = x4[5];
-        const float4 xa3 = x4[6], xb3 = x4[7];
-
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            float g_dot = q4_octo_dot_f32(wv[r].x, xa0, xb0);
-            g_dot += q4_octo_dot_f32(wv[r].y, xa1, xb1);
-            g_dot += q4_octo_dot_f32(wv[r].z, xa2, xb2);
-            g_dot += q4_octo_dot_f32(wv[r].w, xa3, xb3);
-            acc[r] = fmaf(g_dot, sc[r], acc[r]);
-        }
-    }
-
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const float v = q4_warp_sum32(acc[r]);
-        const int row = row0 + r;
-        if (lane == 0 && row < rows) {
-            if (add_to_y) d_y[row] += v;
-            else          d_y[row]  = v;
-        }
-    }
-}
-
 // ============================================================================
-// Small-M GEMM Kernel (M = 2..8):
-//   R_ROWS = 4 tiles 4 output rows per warp, loading activation x[m, k_off..k_off+7]
-//   ONCE and reusing it across all 4 output rows (4x activation bandwidth reduction).
-//   R_ROWS = 1 fallback preserves CTA occupancy on tiny row counts (rows < 256).
+// Small-M GEMM Kernels (M = 2..8):
+//   1) q4_trunk_gemm_small_m_lds_kernel<M_BATCH, R_ROWS>:
+//      256 threads (8 warps) cooperatively stage a 1024-column activation tile
+//      for all M tokens into bank-conflict-free LDS layout s_x[M][8][32] (float4),
+//      then each warp computes R_ROWS output rows unpacking each Q4 weight nibble
+//      ONCE and reusing it across all M tokens. Cuts L1 activation traffic 16x
+//      and weight unpack ALU ops Mx while staying <= 40 VGPRs (full occupancy).
+//   2) q4_trunk_gemm_small_m_splitk_kernel<M_BATCH>:
+//      4-warp Split-K per row for small row counts (rows <= 1024, cols >= 1024).
 // ============================================================================
 
 template <int M_BATCH, int R_ROWS>
-__global__ __launch_bounds__(128)
-void q4_trunk_gemm_small_m_kernel(
+__global__ __launch_bounds__(256)
+void q4_trunk_gemm_small_m_lds_kernel(
     const uint8_t* __restrict__ d_q4,
     const uint16_t* __restrict__ d_scales,
     const float* __restrict__ d_x,
@@ -284,10 +247,14 @@ void q4_trunk_gemm_small_m_kernel(
     int cols,
     bool add_to_y)
 {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * 4 + warp) * R_ROWS;
-    if (row0 >= rows) return;
+    // Bank-conflict-free transposed float4 layout: [M_BATCH][8 float4s per grp32][32 groups]
+    // For M_BATCH=4: 4 * 8 * 32 * 16 = 16 KiB LDS; for M_BATCH=8: 32 KiB LDS.
+    __shared__ float4 s_x[M_BATCH][8][32];
+
+    const int tid  = threadIdx.x;       // 0..255
+    const int warp = tid >> 5;          // 0..7
+    const int lane = tid & 31;          // 0..31
+    const int row0 = (blockIdx.x * 8 + warp) * R_ROWS;
 
     const int ng = cols >> 5;
     const size_t w_stride = static_cast<size_t>(cols >> 1);
@@ -295,65 +262,151 @@ void q4_trunk_gemm_small_m_kernel(
 
     const uint4* w_rows[R_ROWS];
     const uint16_t* s_rows[R_ROWS];
+    float acc[R_ROWS][M_BATCH];
 #pragma unroll
     for (int r = 0; r < R_ROWS; ++r) {
         const int rr = (row0 + r < rows) ? (row0 + r) : (rows - 1);
         w_rows[r] = reinterpret_cast<const uint4*>(d_q4 + static_cast<size_t>(rr) * w_stride);
         s_rows[r] = d_scales + static_cast<size_t>(rr) * s_stride;
-    }
-
-    float acc[R_ROWS][M_BATCH];
-#pragma unroll
-    for (int r = 0; r < R_ROWS; ++r) {
 #pragma unroll
         for (int m = 0; m < M_BATCH; ++m) {
             acc[r][m] = 0.0f;
         }
     }
 
-    for (int g = lane; g < ng; g += 32) {
-        uint4 wv[R_ROWS];
-        float sc[R_ROWS];
-#pragma unroll
-        for (int r = 0; r < R_ROWS; ++r) {
-            wv[r] = q4_ld_streaming(w_rows[r] + g);
-            sc[r] = q4_fp16_bits_to_f32(q4_ld_streaming(s_rows[r] + g));
-        }
+    const int ld_g = tid >> 3;   // 0..31 (group within 1024-col tile)
+    const int ld_f = tid & 7;    // 0..7  (float4 within group32)
 
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            uint32_t wr[R_ROWS];
-#pragma unroll
-            for (int r = 0; r < R_ROWS; ++r) {
-                wr[r] = (s == 0) ? wv[r].x : ((s == 1) ? wv[r].y : ((s == 2) ? wv[r].z : wv[r].w));
-            }
-            const int k_off = (g << 5) + (s << 3);
+    for (int g0 = 0; g0 < ng; g0 += 32) {
+        const int g_cnt = (ng - g0 < 32) ? (ng - g0) : 32;
+        if (ld_g < g_cnt) {
+            const size_t k_off = static_cast<size_t>((g0 + ld_g) << 5) + static_cast<size_t>(ld_f << 2);
 #pragma unroll
             for (int m = 0; m < M_BATCH; ++m) {
-                const float4* x4 = reinterpret_cast<const float4*>(
-                    d_x + static_cast<size_t>(m) * static_cast<size_t>(cols) + static_cast<size_t>(k_off));
-                const float4 xa = x4[0];
-                const float4 xb = x4[1];
+                s_x[m][ld_f][ld_g] = *reinterpret_cast<const float4*>(
+                    d_x + static_cast<size_t>(m) * static_cast<size_t>(cols) + k_off);
+            }
+        }
+        __syncthreads();
+
+        if (row0 < rows && lane < g_cnt) {
+            const int g = g0 + lane;
 #pragma unroll
-                for (int r = 0; r < R_ROWS; ++r) {
-                    acc[r][m] = fmaf(q4_octo_dot_f32(wr[r], xa, xb), sc[r], acc[r][m]);
+            for (int r = 0; r < R_ROWS; ++r) {
+                const uint4 w_vec = q4_ld_streaming(w_rows[r] + g);
+                const float sc    = q4_fp16_bits_to_f32(q4_ld_streaming(s_rows[r] + g));
+                const uint32_t words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
+                float g_dot[M_BATCH];
+#pragma unroll
+                for (int m = 0; m < M_BATCH; ++m) g_dot[m] = 0.0f;
+
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    float fw[8];
+                    q4_unpack8_f32(words[s], fw);
+#pragma unroll
+                    for (int m = 0; m < M_BATCH; ++m) {
+                        const float4 xa = s_x[m][s * 2 + 0][lane];
+                        const float4 xb = s_x[m][s * 2 + 1][lane];
+                        g_dot[m] += q4_dot8_f32(fw, xa, xb);
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < M_BATCH; ++m) {
+                    acc[r][m] = fmaf(g_dot[m], sc, acc[r][m]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row0 < rows) {
+#pragma unroll
+        for (int r = 0; r < R_ROWS; ++r) {
+            const int row = row0 + r;
+#pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                const float v = q4_warp_sum32(acc[r][m]);
+                if (lane == 0 && row < rows) {
+                    const size_t y_idx = static_cast<size_t>(m) * static_cast<size_t>(rows) + static_cast<size_t>(row);
+                    if (add_to_y) d_y[y_idx] += v;
+                    else          d_y[y_idx]  = v;
                 }
             }
         }
     }
+}
+
+template <int M_BATCH>
+__global__ __launch_bounds__(128)
+void q4_trunk_gemm_small_m_splitk_kernel(
+    const uint8_t* __restrict__ d_q4,
+    const uint16_t* __restrict__ d_scales,
+    const float* __restrict__ d_x,
+    float* __restrict__ d_y,
+    int rows,
+    int cols,
+    bool add_to_y)
+{
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int ng   = cols >> 5;
+
+    const uint4* w_row    = reinterpret_cast<const uint4*>(d_q4 + static_cast<size_t>(row) * static_cast<size_t>(cols >> 1));
+    const uint16_t* s_row = d_scales + static_cast<size_t>(row) * static_cast<size_t>(ng);
+
+    float acc[M_BATCH];
+#pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    for (int g = tid; g < ng; g += 128) {
+        const uint4 w_vec  = q4_ld_streaming(w_row + g);
+        const float sc     = q4_fp16_bits_to_f32(q4_ld_streaming(s_row + g));
+        const uint32_t words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
+        float g_dot[M_BATCH];
+#pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) g_dot[m] = 0.0f;
 
 #pragma unroll
-    for (int r = 0; r < R_ROWS; ++r) {
-        const int row = row0 + r;
+        for (int s = 0; s < 4; ++s) {
+            float fw[8];
+            q4_unpack8_f32(words[s], fw);
+            const size_t k_off = static_cast<size_t>((g << 5) + (s << 3));
 #pragma unroll
-        for (int m = 0; m < M_BATCH; ++m) {
-            const float v = q4_warp_sum32(acc[r][m]);
-            if (lane == 0 && row < rows) {
-                const size_t y_idx = static_cast<size_t>(m) * static_cast<size_t>(rows) + static_cast<size_t>(row);
-                if (add_to_y) d_y[y_idx] += v;
-                else          d_y[y_idx]  = v;
+            for (int m = 0; m < M_BATCH; ++m) {
+                const float4* x4 = reinterpret_cast<const float4*>(
+                    d_x + static_cast<size_t>(m) * static_cast<size_t>(cols) + k_off);
+                g_dot[m] += q4_dot8_f32(fw, x4[0], x4[1]);
             }
         }
+#pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            acc[m] = fmaf(g_dot[m], sc, acc[m]);
+        }
+    }
+
+    __shared__ float s_part[4][M_BATCH];
+#pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        const float v = q4_warp_sum32(acc[m]);
+        if (lane == 0) {
+            s_part[warp][m] = v;
+        }
+    }
+    __syncthreads();
+
+    if (tid < M_BATCH) {
+        const int m = tid;
+        const float tot = s_part[0][m] + s_part[1][m] + s_part[2][m] + s_part[3][m];
+        const size_t y_idx = static_cast<size_t>(m) * static_cast<size_t>(rows) + static_cast<size_t>(row);
+        if (add_to_y) d_y[y_idx] += tot;
+        else          d_y[y_idx]  = tot;
     }
 }
 
@@ -518,10 +571,6 @@ void dispatch_q4_trunk_small_m(
         if (w.rows <= 256 && w.cols >= 1024) {
             q4_trunk_gemv_m1_splitk_kernel<<<w.rows, 128, 0, stream>>>(
                 w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
-        } else if (w.rows >= 256) {
-            const int blocks = (w.rows + 15) / 16;
-            q4_trunk_gemv_m1_r4_kernel<<<blocks, 128, 0, stream>>>(
-                w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
         } else {
             const int blocks = (w.rows + 3) / 4;
             q4_trunk_gemv_m1_kernel<<<blocks, 128, 0, stream>>>(
@@ -531,47 +580,32 @@ void dispatch_q4_trunk_small_m(
         return;
     }
 
-    auto launch_r = [&](auto r_tag) {
-        constexpr int R = decltype(r_tag)::value;
-        const int rows_per_blk = 4 * R;
-        const int blocks = (w.rows + rows_per_blk - 1) / rows_per_blk;
-        switch (chunk_m) {
-            case 2:
-                q4_trunk_gemm_small_m_kernel<2, R><<<blocks, 128, 0, stream>>>(
-                    w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
-                break;
-            case 3:
-                q4_trunk_gemm_small_m_kernel<3, R><<<blocks, 128, 0, stream>>>(
-                    w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
-                break;
-            case 4:
-                q4_trunk_gemm_small_m_kernel<4, R><<<blocks, 128, 0, stream>>>(
-                    w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
-                break;
-            case 5:
-                q4_trunk_gemm_small_m_kernel<5, R><<<blocks, 128, 0, stream>>>(
-                    w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
-                break;
-            case 6:
-                q4_trunk_gemm_small_m_kernel<6, R><<<blocks, 128, 0, stream>>>(
-                    w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
-                break;
-            case 7:
-                q4_trunk_gemm_small_m_kernel<7, R><<<blocks, 128, 0, stream>>>(
-                    w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
-                break;
-            case 8:
-                q4_trunk_gemm_small_m_kernel<8, R><<<blocks, 128, 0, stream>>>(
-                    w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
-                break;
-            default:
-                break;
+    const bool use_splitk = (w.rows <= 1024 && w.cols >= 1024);
+    const bool use_r2     = (!use_splitk && w.rows >= 8192);
+    auto launch_m = [&](auto m_tag) {
+        constexpr int MB = decltype(m_tag)::value;
+        if (use_splitk) {
+            q4_trunk_gemm_small_m_splitk_kernel<MB><<<w.rows, 128, 0, stream>>>(
+                w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
+        } else if (use_r2) {
+            const int blocks = (w.rows + 15) / 16;
+            q4_trunk_gemm_small_m_lds_kernel<MB, 2><<<blocks, 256, 0, stream>>>(
+                w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
+        } else {
+            const int blocks = (w.rows + 7) / 8;
+            q4_trunk_gemm_small_m_lds_kernel<MB, 1><<<blocks, 256, 0, stream>>>(
+                w.d_q4, w.d_scales, d_x, d_y, w.rows, w.cols, add_to_y);
         }
     };
-    if (w.rows >= 256) {
-        launch_r(std::integral_constant<int, 4>{});
-    } else {
-        launch_r(std::integral_constant<int, 1>{});
+    switch (chunk_m) {
+        case 2: launch_m(std::integral_constant<int, 2>{}); break;
+        case 3: launch_m(std::integral_constant<int, 3>{}); break;
+        case 4: launch_m(std::integral_constant<int, 4>{}); break;
+        case 5: launch_m(std::integral_constant<int, 5>{}); break;
+        case 6: launch_m(std::integral_constant<int, 6>{}); break;
+        case 7: launch_m(std::integral_constant<int, 7>{}); break;
+        case 8: launch_m(std::integral_constant<int, 8>{}); break;
+        default: break;
     }
     Q4_TRUNK_CUDA_CHECK(cudaPeekAtLastError());
 }

@@ -2682,16 +2682,31 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
     }
 
     // Commit exact trunk hidden states for ALL (n_acc + 1) accepted tokens into MTP KV cache
-    // BEFORE updating d_last_trunk_hidden_. This closes the n_acc == K full-acceptance hole
-    // and keeps MTP KV aligned even when drafts came from ngram/GaaD.
+    // BEFORE updating d_last_trunk_hidden_. Fuse both segments into a single batched
+    // populate_mtp_kv_batch call when base_pos > 0 && n_acc > 0 (cuts MTP KV kernel launches
+    // and mtp_linear weight reads in half!).
     if (has_mtp() && d_mtp_kv_cache_ && d_mtp_idx_k_cache_) {
-        if (base_pos > 0 && d_last_trunk_hidden_) {
-            populate_mtp_kv_batch(&toks[0], d_last_trunk_hidden_, 1, mtp_kv_pos_);
-            mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
-        }
-        if (n_acc > 0 && d_verify_hiddens_) {
-            populate_mtp_kv_batch(toks + 1, d_verify_hiddens_, n_acc, mtp_kv_pos_);
-            mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + n_acc);
+        const bool do_first = (base_pos > 0 && d_last_trunk_hidden_ != nullptr);
+        const bool do_rest  = (n_acc > 0 && d_verify_hiddens_ != nullptr);
+        if (do_first && do_rest && d_mixed_ != nullptr) {
+            const size_t row_bytes = size_t(cfg_.dim) * sizeof(float);
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_mixed_, d_last_trunk_hidden_, row_bytes,
+                cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_mixed_ + size_t(cfg_.dim), d_verify_hiddens_, size_t(n_acc) * row_bytes,
+                cudaMemcpyDeviceToDevice, stream_));
+            populate_mtp_kv_batch(toks, d_mixed_, 1 + n_acc, mtp_kv_pos_);
+            mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1 + n_acc);
+        } else {
+            if (do_first) {
+                populate_mtp_kv_batch(&toks[0], d_last_trunk_hidden_, 1, mtp_kv_pos_);
+                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
+            }
+            if (do_rest) {
+                populate_mtp_kv_batch(toks + 1, d_verify_hiddens_, n_acc, mtp_kv_pos_);
+                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + n_acc);
+            }
         }
     }
 

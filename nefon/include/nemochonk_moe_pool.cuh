@@ -165,6 +165,15 @@ public:
     bool is_exl3_mode() const noexcept { return exl3_mode_; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
+    // Synthetic 100%-VRAM EXL3-v5 initializer for GPU micro-benchmarks (zero disk I/O).
+    void init_exl3_synthetic(
+        const NemoChonkConfig& cfg,
+        void* vram_base,
+        size_t vram_bytes,
+        const std::vector<int>& w1_bits_per_expert,
+        const std::vector<int>& w2_bits_per_expert,
+        int num_layers = 1);
+
     // Device-side Tier-0 VRAM residency table [num_experts] (>= 0 resident, < 0 cold) for PSR reranking.
     const int32_t* device_expert_to_slot(int layer_idx) const noexcept;
     uint64_t* device_psr_reranks_counter() noexcept { return d_psr_reranks_; }
@@ -282,6 +291,8 @@ private:
 
         // EXL3-v5 mixed-BPW per-expert descriptors (used when exl3_mode_ == true)
         std::vector<Exl3ExpertDesc> exl3_experts; // [E]
+        uint16_t exl3_w1_bits_mask = 0;           // bitmask of (1u << w1_bits) present in layer
+        uint16_t exl3_w2_bits_mask = 0;           // bitmask of (1u << w2_bits) present in layer
     };
 
     struct SlotUpdate {

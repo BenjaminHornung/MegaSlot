@@ -514,6 +514,18 @@ __global__ void nemochonk_moe_update_slot_map_kernel(
     }
 }
 
+__global__ void nemochonk_moe_update_slot_map_1_kernel(
+    int32_t* __restrict__ expert_to_slot,
+    int32_t old_e,
+    int32_t new_e,
+    int32_t slot,
+    int E)
+{
+    if (threadIdx.x != 0) return;
+    if (old_e >= 0 && old_e < E) expert_to_slot[old_e] = -1;
+    if (new_e >= 0 && new_e < E) expert_to_slot[new_e] = slot;
+}
+
 __global__ __launch_bounds__(256)
 void clamped_relu2_f32_to_f16_kernel(
     const float* __restrict__ src,
@@ -580,6 +592,18 @@ void scatter_weighted_add_f32_rows_kernel(
 // Zero Atomics, 100% Graph-Capturable across M=1 decode & M=2..8 MTP verify)
 // ============================================================================
 
+static constexpr int EXL3_GRP_MAX_PAIRS = 128; // covers M <= 8, K <= 16
+static constexpr int EXL3_GRP_MAX_M     = 8;
+static constexpr size_t EXL3_GRP_PLAN_BYTES = 8192ULL; // 256-aligned prefix carved from d_exl3_ws_
+
+struct Exl3GroupPlanDev {
+    int32_t num_uniq;
+    int32_t pad[3];
+    int32_t uniq_e[EXL3_GRP_MAX_PAIRS];
+    int32_t uniq_cnt[EXL3_GRP_MAX_PAIRS];
+    int32_t uniq_pairs[EXL3_GRP_MAX_PAIRS][EXL3_GRP_MAX_M];
+};
+
 __device__ __forceinline__ float nc_exl3_dot2_f16_acc(uint32_t u, uint32_t v, float acc) {
 #if defined(__HIP_PLATFORM_AMD__)
     return hf::dot2_f16_acc(u, v, acc);
@@ -590,7 +614,162 @@ __device__ __forceinline__ float nc_exl3_dot2_f16_acc(uint32_t u, uint32_t v, fl
 #endif
 }
 
-template <int K_BITS>
+__device__ __forceinline__ uint32_t nc_warp_ballot32(bool pred) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint32_t>(__ballot(pred) & 0xFFFFFFFFULL);
+#else
+    return __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+}
+
+// Single-warp register-resident parallel on-GPU expert grouping for M=2..8 MTP verify:
+// Uses warp ballot across 32 lanes (4 register banks = up to 128 unique experts) to
+// collapse duplicate expert visits in O(total_pairs) warp ops (~2 us vs 20+ us serial!).
+// Zero host syncs, zero atomics, 100% Graph-safe and portable CUDA+HIP.
+__global__ __launch_bounds__(32)
+void nemochonk_exl3_moe_group_experts_kernel(
+    const int32_t* __restrict__ topk_ids, // [total_pairs]
+    Exl3GroupPlanDev* __restrict__ plan,
+    int total_pairs,
+    int E,
+    int max_group_m)
+{
+    __shared__ int32_t s_ids[EXL3_GRP_MAX_PAIRS];
+    const int lane = threadIdx.x;
+    for (int i = lane; i < total_pairs; i += 32) {
+        s_ids[i] = topk_ids[i];
+    }
+    __syncthreads();
+
+    // 4 banks x 32 lanes = 128 unique-expert slots held purely in VGPRs!
+    int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1;
+    int32_t my_c0 = 0,  my_c1 = 0,  my_c2 = 0,  my_c3 = 0;
+    int num_u = 0;
+
+    for (int p = 0; p < total_pairs; ++p) {
+        const int e = s_ids[p];
+        if (e < 0 || e >= E) continue;
+
+        int found_u = -1;
+        uint32_t m0 = nc_warp_ballot32(my_e0 == e && my_c0 < max_group_m);
+        if (m0 != 0u) {
+            const int l = __ffs(static_cast<int>(m0)) - 1;
+            found_u = l;
+            if (lane == l) {
+                plan->uniq_pairs[found_u][my_c0] = p;
+                ++my_c0;
+            }
+        } else if (num_u > 32) {
+            uint32_t m1 = nc_warp_ballot32(my_e1 == e && my_c1 < max_group_m);
+            if (m1 != 0u) {
+                const int l = __ffs(static_cast<int>(m1)) - 1;
+                found_u = 32 + l;
+                if (lane == l) {
+                    plan->uniq_pairs[found_u][my_c1] = p;
+                    ++my_c1;
+                }
+            } else if (num_u > 64) {
+                uint32_t m2 = nc_warp_ballot32(my_e2 == e && my_c2 < max_group_m);
+                if (m2 != 0u) {
+                    const int l = __ffs(static_cast<int>(m2)) - 1;
+                    found_u = 64 + l;
+                    if (lane == l) {
+                        plan->uniq_pairs[found_u][my_c2] = p;
+                        ++my_c2;
+                    }
+                } else if (num_u > 96) {
+                    uint32_t m3 = nc_warp_ballot32(my_e3 == e && my_c3 < max_group_m);
+                    if (m3 != 0u) {
+                        const int l = __ffs(static_cast<int>(m3)) - 1;
+                        found_u = 96 + l;
+                        if (lane == l) {
+                            plan->uniq_pairs[found_u][my_c3] = p;
+                            ++my_c3;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (found_u < 0 && num_u < EXL3_GRP_MAX_PAIRS) {
+            const int bank = num_u >> 5;
+            const int l    = num_u & 31;
+            if (lane == l) {
+                if (bank == 0)      { my_e0 = e; my_c0 = 1; }
+                else if (bank == 1) { my_e1 = e; my_c1 = 1; }
+                else if (bank == 2) { my_e2 = e; my_c2 = 1; }
+                else                { my_e3 = e; my_c3 = 1; }
+                plan->uniq_pairs[num_u][0] = p;
+            }
+            ++num_u;
+        }
+    }
+
+    if (lane == 0) {
+        plan->num_uniq = num_u;
+    }
+    if (lane < num_u) {
+        plan->uniq_e[lane]   = my_e0;
+        plan->uniq_cnt[lane] = my_c0;
+    }
+    if (32 + lane < num_u) {
+        plan->uniq_e[32 + lane]   = my_e1;
+        plan->uniq_cnt[32 + lane] = my_c1;
+    }
+    if (64 + lane < num_u) {
+        plan->uniq_e[64 + lane]   = my_e2;
+        plan->uniq_cnt[64 + lane] = my_c2;
+    }
+    if (96 + lane < num_u) {
+        plan->uniq_e[96 + lane]   = my_e3;
+        plan->uniq_cnt[96 + lane] = my_c3;
+    }
+}
+
+// Decode half of a full-warp 2-tile 2-bit register bundle (which=0 -> lanes 0..15, which=1 -> lanes 16..31).
+template <int WHICH>
+__device__ __forceinline__ void nc_dq8_2bit_from_pair(
+    uint32_t reg_pair,
+    uint32_t i_lo,
+    uint32_t i_hi,
+    uint32_t sh,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3)
+{
+    constexpr uint32_t BASE = (WHICH == 0) ? 0u : 16u;
+    const uint32_t u_lo = __shfl_sync(0xFFFFFFFFu, reg_pair, BASE + i_lo);
+    const uint32_t u_hi = __shfl_sync(0xFFFFFFFFu, reg_pair, BASE + i_hi);
+    hf::dq8_mul1_2bit_decode(__funnelshift_r(u_lo, u_hi, sh), a0, a1, a2, a3);
+}
+
+// Decode 3-bit EXL3 tile from already-prefetched (u0, u1, u2) registers (bit-exact with dq8_mul1_3bit_reg_mma_a).
+__device__ __forceinline__ void nc_dq8_3bit_from_regs(
+    uint32_t u0, uint32_t u1, uint32_t u2,
+    uint32_t sh,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3)
+{
+    const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+    const uint32_t mid = __funnelshift_r(u1, u0, sh);
+    uint32_t s, w0, w1, w2, w3, w4, w5, w6, w7;
+    HF_FSHF_IMM(s, lo, mid, 18);
+    w7 = lo & 0xFFFFu;
+    HF_BFE16_IMM(w6, lo, 3);
+    HF_BFE16_IMM(w5, lo, 6);
+    HF_BFE16_IMM(w4, lo, 9);
+    HF_BFE16_IMM(w3, lo, 12);
+    HF_BFE16_IMM(w2, lo, 15);
+    w1 = s & 0xFFFFu;
+    HF_BFE16_IMM(w0, s, 3);
+    const half2 f00 = hf::decode_mul1_2(w0, w1);
+    const half2 f01 = hf::decode_mul1_2(w2, w3);
+    const half2 f10 = hf::decode_mul1_2(w4, w5);
+    const half2 f11 = hf::decode_mul1_2(w6, w7);
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+template <int K_BITS, bool NT>
 __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
     const uint32_t* __restrict__ trellis_u32,
     const uint32_t* __restrict__ x_u32_base,
@@ -606,12 +785,84 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
     const uint32_t* x_u32 = x_u32_base + (k_start << 3) + (lane & 3);
+
+    if constexpr (K_BITS == 2) {
+        // Full-warp 2-tile-per-load + software-pipelined prefetch:
+        // Lanes 0..15 load tile kt, lanes 16..31 load tile kt+1 in ONE branchless load!
+        const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
+        const uint32_t i_hi = (i_lo + 15u) & 15u;
+        const uint32_t sh   = (lane & 1) ? 0u : 16u;
+        const size_t lane_off = ((lane >= 16) ? kt_stride : 0ULL) + static_cast<size_t>(lane & 15);
+        const int n_pairs = (k_end - k_start) >> 1;
+        if (n_pairs > 0) {
+            uint32_t reg_cur = hf::ld_weight<NT>(wp + lane_off);
+            wp += (kt_stride << 1);
+            for (int p = 0; p < n_pairs; ++p) {
+                uint32_t reg_nxt = (p + 1 < n_pairs) ? hf::ld_weight<NT>(wp + lane_off) : 0u;
+                wp += (kt_stride << 1);
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_2bit_from_pair<0>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
+                const uint32_t x0 = __ldg(x_u32);
+                const uint32_t x1 = __ldg(x_u32 + 4);
+                acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+                acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+
+                nc_dq8_2bit_from_pair<1>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
+                const uint32_t x2 = __ldg(x_u32 + 8);
+                const uint32_t x3 = __ldg(x_u32 + 12);
+                acc0 = nc_exl3_dot2_f16_acc(a0, x2, nc_exl3_dot2_f16_acc(a2, x3, acc0));
+                acc1 = nc_exl3_dot2_f16_acc(a1, x2, nc_exl3_dot2_f16_acc(a3, x3, acc1));
+                x_u32 += 16;
+                reg_cur = reg_nxt;
+            }
+        }
+        if ((k_end - k_start) & 1) {
+            const uint32_t* wp_tail = trellis_u32 + (static_cast<size_t>(k_end - 1) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
+            const uint32_t reg_b = (lane < 16) ? hf::ld_weight<NT>(wp_tail + lane) : 0u;
+            uint32_t a0, a1, a2, a3;
+            hf::dq8_mul1_2bit_reg_mma_a(reg_b, lane, a0, a1, a2, a3);
+            const uint32_t x0 = __ldg(x_u32);
+            const uint32_t x1 = __ldg(x_u32 + 4);
+            acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+            acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+        }
+        return;
+    }
+
+    if constexpr (K_BITS == 3) {
+        const hf::Dq3LaneMeta m3(lane);
+        const int n_tiles_k = k_end - k_start;
+        if (n_tiles_k > 0) {
+            uint32_t u0 = hf::ld_weight<NT>(wp + m3.idx0);
+            uint32_t u1 = hf::ld_weight<NT>(wp + m3.idx1);
+            uint32_t u2 = hf::ld_weight<NT>(wp + m3.idx2);
+            wp += kt_stride;
+            for (int i = 0; i < n_tiles_k; ++i) {
+                uint32_t nu0 = 0u, nu1 = 0u, nu2 = 0u;
+                if (i + 1 < n_tiles_k) {
+                    nu0 = hf::ld_weight<NT>(wp + m3.idx0);
+                    nu1 = hf::ld_weight<NT>(wp + m3.idx1);
+                    nu2 = hf::ld_weight<NT>(wp + m3.idx2);
+                    wp += kt_stride;
+                }
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
+                const uint32_t x0 = __ldg(x_u32);
+                const uint32_t x1 = __ldg(x_u32 + 4);
+                acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+                acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+                x_u32 += 8;
+                u0 = nu0; u1 = nu1; u2 = nu2;
+            }
+        }
+        return;
+    }
+
     const hf::Dq5LaneMeta m5(lane);
     const hf::Dq6LaneMeta m6(lane);
-
     for (int kt = k_start; kt < k_end; ++kt) {
         uint32_t a0, a1, a2, a3;
-        hf::dq8_mul1_bits_mma_a<K_BITS, false>(wp, lane, m5, m6, a0, a1, a2, a3);
+        hf::dq8_mul1_bits_mma_a<K_BITS, NT>(wp, lane, m5, m6, a0, a1, a2, a3);
         const uint32_t x0 = __ldg(x_u32);
         const uint32_t x1 = __ldg(x_u32 + 4);
         acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
@@ -621,7 +872,694 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
     }
 }
 
-// Stage 1: Per-pair input scaling by expert w1_suh + WHT-128 -> FP16 [total_pairs, L]
+// LDS-backed single-token tile loop (used by fused W1 kernel; zero global/L1 activation traffic)
+template <int K_BITS, bool NT>
+__device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ s_x_u32,
+    int n_tiles,
+    int nt,
+    int total_kt,
+    int lane,
+    float& acc0,
+    float& acc1)
+{
+    constexpr int TILE_U32 = 8 * K_BITS;
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
+    const uint32_t* wp = trellis_u32 + static_cast<size_t>(nt) * static_cast<size_t>(TILE_U32);
+    const uint32_t* xp = s_x_u32 + (lane & 3);
+
+    if constexpr (K_BITS == 2) {
+        const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
+        const uint32_t i_hi = (i_lo + 15u) & 15u;
+        const uint32_t sh   = (lane & 1) ? 0u : 16u;
+        const size_t lane_off = ((lane >= 16) ? kt_stride : 0ULL) + static_cast<size_t>(lane & 15);
+        const int n_pairs = total_kt >> 1;
+        if (n_pairs > 0) {
+            uint32_t reg_cur = hf::ld_weight<NT>(wp + lane_off);
+            wp += (kt_stride << 1);
+            for (int p = 0; p < n_pairs; ++p) {
+                uint32_t reg_nxt = (p + 1 < n_pairs) ? hf::ld_weight<NT>(wp + lane_off) : 0u;
+                wp += (kt_stride << 1);
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_2bit_from_pair<0>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
+                const uint32_t x0 = xp[0];
+                const uint32_t x1 = xp[4];
+                acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+                acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+
+                nc_dq8_2bit_from_pair<1>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
+                const uint32_t x2 = xp[8];
+                const uint32_t x3 = xp[12];
+                acc0 = nc_exl3_dot2_f16_acc(a0, x2, nc_exl3_dot2_f16_acc(a2, x3, acc0));
+                acc1 = nc_exl3_dot2_f16_acc(a1, x2, nc_exl3_dot2_f16_acc(a3, x3, acc1));
+                xp += 16;
+                reg_cur = reg_nxt;
+            }
+        }
+        return;
+    }
+
+    if constexpr (K_BITS == 3) {
+        const hf::Dq3LaneMeta m3(lane);
+        if (total_kt > 0) {
+            uint32_t u0 = hf::ld_weight<NT>(wp + m3.idx0);
+            uint32_t u1 = hf::ld_weight<NT>(wp + m3.idx1);
+            uint32_t u2 = hf::ld_weight<NT>(wp + m3.idx2);
+            wp += kt_stride;
+            for (int kt = 0; kt < total_kt; ++kt) {
+                uint32_t nu0 = 0u, nu1 = 0u, nu2 = 0u;
+                if (kt + 1 < total_kt) {
+                    nu0 = hf::ld_weight<NT>(wp + m3.idx0);
+                    nu1 = hf::ld_weight<NT>(wp + m3.idx1);
+                    nu2 = hf::ld_weight<NT>(wp + m3.idx2);
+                    wp += kt_stride;
+                }
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
+                const uint32_t x0 = xp[0];
+                const uint32_t x1 = xp[4];
+                acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+                acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+                xp += 8;
+                u0 = nu0; u1 = nu1; u2 = nu2;
+            }
+        }
+        return;
+    }
+
+    const hf::Dq5LaneMeta m5(lane);
+    const hf::Dq6LaneMeta m6(lane);
+    for (int kt = 0; kt < total_kt; ++kt) {
+        uint32_t a0, a1, a2, a3;
+        hf::dq8_mul1_bits_mma_a<K_BITS, NT>(wp, lane, m5, m6, a0, a1, a2, a3);
+        const uint32_t x0 = xp[0];
+        const uint32_t x1 = xp[4];
+        acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+        acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+        wp += kt_stride;
+        xp += 8;
+    }
+}
+
+// Multi-token LDS-backed tile loop: loads & dequantizes trellis tile ONCE across cnt <= MAX_M tokens!
+template <int K_BITS, int MAX_M>
+__device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ s_x_u32,
+    int x_stride_u32,
+    int cnt,
+    int n_tiles,
+    int nt,
+    int total_kt,
+    int lane,
+    float acc0[MAX_M],
+    float acc1[MAX_M])
+{
+    constexpr int TILE_U32 = 8 * K_BITS;
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
+    const uint32_t* wp = trellis_u32 + static_cast<size_t>(nt) * static_cast<size_t>(TILE_U32);
+    const int k_lane = lane & 3;
+
+    if constexpr (K_BITS == 2) {
+        const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
+        const uint32_t i_hi = (i_lo + 15u) & 15u;
+        const uint32_t sh   = (lane & 1) ? 0u : 16u;
+        const size_t lane_off = ((lane >= 16) ? kt_stride : 0ULL) + static_cast<size_t>(lane & 15);
+        const int n_pairs = total_kt >> 1;
+        if (n_pairs > 0) {
+            uint32_t reg_cur = hf::ld_weight<true>(wp + lane_off);
+            wp += (kt_stride << 1);
+            for (int p = 0; p < n_pairs; ++p) {
+                uint32_t reg_nxt = (p + 1 < n_pairs) ? hf::ld_weight<true>(wp + lane_off) : 0u;
+                wp += (kt_stride << 1);
+                const int x_off0 = (p << 4) + k_lane;
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_2bit_from_pair<0>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < cnt) {
+                        const uint32_t* xp = s_x_u32 + m * x_stride_u32 + x_off0;
+                        acc0[m] = nc_exl3_dot2_f16_acc(a0, xp[0], nc_exl3_dot2_f16_acc(a2, xp[4], acc0[m]));
+                        acc1[m] = nc_exl3_dot2_f16_acc(a1, xp[0], nc_exl3_dot2_f16_acc(a3, xp[4], acc1[m]));
+                    }
+                }
+                nc_dq8_2bit_from_pair<1>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < cnt) {
+                        const uint32_t* xp = s_x_u32 + m * x_stride_u32 + x_off0 + 8;
+                        acc0[m] = nc_exl3_dot2_f16_acc(a0, xp[0], nc_exl3_dot2_f16_acc(a2, xp[4], acc0[m]));
+                        acc1[m] = nc_exl3_dot2_f16_acc(a1, xp[0], nc_exl3_dot2_f16_acc(a3, xp[4], acc1[m]));
+                    }
+                }
+                reg_cur = reg_nxt;
+            }
+        }
+        return;
+    }
+
+    if constexpr (K_BITS == 3) {
+        const hf::Dq3LaneMeta m3(lane);
+        if (total_kt > 0) {
+            uint32_t u0 = hf::ld_weight<true>(wp + m3.idx0);
+            uint32_t u1 = hf::ld_weight<true>(wp + m3.idx1);
+            uint32_t u2 = hf::ld_weight<true>(wp + m3.idx2);
+            wp += kt_stride;
+            for (int kt = 0; kt < total_kt; ++kt) {
+                uint32_t nu0 = 0u, nu1 = 0u, nu2 = 0u;
+                if (kt + 1 < total_kt) {
+                    nu0 = hf::ld_weight<true>(wp + m3.idx0);
+                    nu1 = hf::ld_weight<true>(wp + m3.idx1);
+                    nu2 = hf::ld_weight<true>(wp + m3.idx2);
+                    wp += kt_stride;
+                }
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
+                const int x_off = (kt << 3) + k_lane;
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < cnt) {
+                        const uint32_t* xp = s_x_u32 + m * x_stride_u32 + x_off;
+                        acc0[m] = nc_exl3_dot2_f16_acc(a0, xp[0], nc_exl3_dot2_f16_acc(a2, xp[4], acc0[m]));
+                        acc1[m] = nc_exl3_dot2_f16_acc(a1, xp[0], nc_exl3_dot2_f16_acc(a3, xp[4], acc1[m]));
+                    }
+                }
+                u0 = nu0; u1 = nu1; u2 = nu2;
+            }
+        }
+        return;
+    }
+
+    const hf::Dq5LaneMeta m5(lane);
+    const hf::Dq6LaneMeta m6(lane);
+    for (int kt = 0; kt < total_kt; ++kt) {
+        uint32_t a0, a1, a2, a3;
+        hf::dq8_mul1_bits_mma_a<K_BITS, true>(wp, lane, m5, m6, a0, a1, a2, a3);
+        const int x_off = (kt << 3) + k_lane;
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < cnt) {
+                const uint32_t* xp = s_x_u32 + m * x_stride_u32 + x_off;
+                const uint32_t x0 = xp[0];
+                const uint32_t x1 = xp[4];
+                acc0[m] = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0[m]));
+                acc1[m] = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1[m]));
+            }
+        }
+        wp += kt_stride;
+    }
+}
+
+// Multi-token global-backed split-K tile loop for W2: loads & dequantizes trellis tile ONCE across cnt <= MAX_M tokens!
+template <int K_BITS, int MAX_M>
+__device__ __forceinline__ void nc_exl3_splitk_tile_loop_grouped(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ in_rot_u32,
+    const int32_t pair_ids[MAX_M],
+    int cnt,
+    int K_DIM,
+    int n_tiles,
+    int nt,
+    int k_start,
+    int k_end,
+    int lane,
+    float acc0[MAX_M],
+    float acc1[MAX_M])
+{
+    constexpr int TILE_U32 = 8 * K_BITS;
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
+    const uint32_t* wp = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
+    const size_t row_u32 = static_cast<size_t>(K_DIM >> 1);
+    const uint32_t* x_ptrs[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        const int p = (m < cnt) ? pair_ids[m] : 0;
+        x_ptrs[m] = in_rot_u32 + static_cast<size_t>(p) * row_u32 + (k_start << 3) + (lane & 3);
+    }
+
+    if constexpr (K_BITS == 2) {
+        const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
+        const uint32_t i_hi = (i_lo + 15u) & 15u;
+        const uint32_t sh   = (lane & 1) ? 0u : 16u;
+        const size_t lane_off = ((lane >= 16) ? kt_stride : 0ULL) + static_cast<size_t>(lane & 15);
+        const int n_pairs = (k_end - k_start) >> 1;
+        if (n_pairs > 0) {
+            uint32_t reg_cur = hf::ld_weight<true>(wp + lane_off);
+            wp += (kt_stride << 1);
+            for (int p = 0; p < n_pairs; ++p) {
+                uint32_t reg_nxt = (p + 1 < n_pairs) ? hf::ld_weight<true>(wp + lane_off) : 0u;
+                wp += (kt_stride << 1);
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_2bit_from_pair<0>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < cnt) {
+                        const uint32_t x0 = __ldg(x_ptrs[m]);
+                        const uint32_t x1 = __ldg(x_ptrs[m] + 4);
+                        acc0[m] = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0[m]));
+                        acc1[m] = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1[m]));
+                    }
+                }
+                nc_dq8_2bit_from_pair<1>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < cnt) {
+                        const uint32_t x2 = __ldg(x_ptrs[m] + 8);
+                        const uint32_t x3 = __ldg(x_ptrs[m] + 12);
+                        acc0[m] = nc_exl3_dot2_f16_acc(a0, x2, nc_exl3_dot2_f16_acc(a2, x3, acc0[m]));
+                        acc1[m] = nc_exl3_dot2_f16_acc(a1, x2, nc_exl3_dot2_f16_acc(a3, x3, acc1[m]));
+                        x_ptrs[m] += 16;
+                    }
+                }
+                reg_cur = reg_nxt;
+            }
+        }
+        if ((k_end - k_start) & 1) {
+            const uint32_t* wp_tail = trellis_u32 + (static_cast<size_t>(k_end - 1) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
+            const uint32_t reg_b = (lane < 16) ? hf::ld_weight<true>(wp_tail + lane) : 0u;
+            uint32_t a0, a1, a2, a3;
+            hf::dq8_mul1_2bit_reg_mma_a(reg_b, lane, a0, a1, a2, a3);
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < cnt) {
+                    const uint32_t x0 = __ldg(x_ptrs[m]);
+                    const uint32_t x1 = __ldg(x_ptrs[m] + 4);
+                    acc0[m] = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0[m]));
+                    acc1[m] = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1[m]));
+                }
+            }
+        }
+        return;
+    }
+
+    if constexpr (K_BITS == 3) {
+        const hf::Dq3LaneMeta m3(lane);
+        const int n_tiles_k = k_end - k_start;
+        if (n_tiles_k > 0) {
+            uint32_t u0 = hf::ld_weight<true>(wp + m3.idx0);
+            uint32_t u1 = hf::ld_weight<true>(wp + m3.idx1);
+            uint32_t u2 = hf::ld_weight<true>(wp + m3.idx2);
+            wp += kt_stride;
+            for (int i = 0; i < n_tiles_k; ++i) {
+                uint32_t nu0 = 0u, nu1 = 0u, nu2 = 0u;
+                if (i + 1 < n_tiles_k) {
+                    nu0 = hf::ld_weight<true>(wp + m3.idx0);
+                    nu1 = hf::ld_weight<true>(wp + m3.idx1);
+                    nu2 = hf::ld_weight<true>(wp + m3.idx2);
+                    wp += kt_stride;
+                }
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < cnt) {
+                        const uint32_t x0 = __ldg(x_ptrs[m]);
+                        const uint32_t x1 = __ldg(x_ptrs[m] + 4);
+                        acc0[m] = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0[m]));
+                        acc1[m] = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1[m]));
+                        x_ptrs[m] += 8;
+                    }
+                }
+                u0 = nu0; u1 = nu1; u2 = nu2;
+            }
+        }
+        return;
+    }
+
+    const hf::Dq5LaneMeta m5(lane);
+    const hf::Dq6LaneMeta m6(lane);
+    for (int kt = k_start; kt < k_end; ++kt) {
+        uint32_t a0, a1, a2, a3;
+        hf::dq8_mul1_bits_mma_a<K_BITS, true>(wp, lane, m5, m6, a0, a1, a2, a3);
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < cnt) {
+                const uint32_t x0 = __ldg(x_ptrs[m]);
+                const uint32_t x1 = __ldg(x_ptrs[m] + 4);
+                acc0[m] = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0[m]));
+                acc1[m] = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1[m]));
+                x_ptrs[m] += 8;
+            }
+        }
+        wp += kt_stride;
+    }
+}
+
+// BITS_MODE: 2 = 2b only, 3 = 3b only, 23 = {2b,3b} mixed (Aligned-REAM-448), 0 = all {1..8}b.
+template <int BITS_MODE, bool NT>
+__global__ __launch_bounds__(256)
+void nemochonk_exl3_moe_w1_fused_m1_kernel(
+    const float* __restrict__ x_f32,                 // [1, L]
+    const int32_t* __restrict__ topk_ids,            // [K]
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    half* __restrict__ a1_rot,                       // [K, FF]
+    int L, int FF, int K, int E,
+    float clamp_scale)
+{
+    extern __shared__ half s_x[]; // [L]
+    __shared__ float s_out[128];
+
+    const int tid  = threadIdx.x; // 0..255
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
+    const int nb   = blockIdx.x;  // 0 .. (FF >> 7) - 1
+    const int pair = blockIdx.y;  // 0 .. K - 1
+    if (pair >= K) return;
+
+    const int e = topk_ids[pair];
+    if (e < 0 || e >= E) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w1_trellis || !ex.w1_suh || !ex.w1_svh || !ex.w2_suh) return;
+
+    // Step A: Pre-rotate x_f32 with expert w1_suh + WHT-128 directly into LDS s_x[L]
+    const int k_blks = L >> 7;
+    for (int kb = warp; kb < k_blks; kb += 8) {
+        const int col = (kb << 7) + (lane << 2);
+        const float4 xf = *reinterpret_cast<const float4*>(x_f32 + col);
+        const uint2 sv  = *reinterpret_cast<const uint2*>(ex.w1_suh + col);
+        const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
+        float v0 = xf.x * __low2float(s0);
+        float v1 = xf.y * __high2float(s0);
+        float v2 = xf.z * __low2float(s1);
+        float v3 = xf.w * __high2float(s1);
+        hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+        uint2 ov;
+        const half2 o0 = __floats2half2_rn(v0, v1);
+        const half2 o1 = __floats2half2_rn(v2, v3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(s_x + col) = ov;
+    }
+    __syncthreads();
+
+    // Step B: Single-pass EXL3 W1 GEMV over all L/16 k-tiles from LDS (zero partials!)
+    const int n_tiles  = FF >> 4;
+    const int total_kt = L >> 4;
+    const int nt       = (nb << 3) + warp;
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w1_trellis);
+    const uint32_t* s_x_u32     = reinterpret_cast<const uint32_t*>(s_x);
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if constexpr (BITS_MODE == 2) {
+        nc_exl3_lds_tile_loop_m1<2, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
+    } else if constexpr (BITS_MODE == 3) {
+        nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
+    } else if constexpr (BITS_MODE == 23) {
+        if (ex.w1_bits == 2) {
+            nc_exl3_lds_tile_loop_m1<2, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
+        } else if (ex.w1_bits == 3) {
+            nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
+        }
+    } else {
+        switch (ex.w1_bits) {
+            case 1: nc_exl3_lds_tile_loop_m1<1, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 2: nc_exl3_lds_tile_loop_m1<2, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 3: nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 4: nc_exl3_lds_tile_loop_m1<4, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 5: nc_exl3_lds_tile_loop_m1<5, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 6: nc_exl3_lds_tile_loop_m1<6, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 8: nc_exl3_lds_tile_loop_m1<8, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            default: break;
+        }
+    }
+
+    // Step C: Reduce 4 lanes per output row into s_out[128]
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2);
+    if ((lane & 3) == 0) {
+        const int r = (warp << 4) + (lane >> 2);
+        s_out[r]     = acc0;
+        s_out[r + 8] = acc1;
+    }
+    __syncthreads();
+
+    // Step D: Warp 0 runs WHT-128 + w1_svh + ClampedReLU2 + w2_suh + WHT-128 -> a1_rot
+    if (warp == 0) {
+        const int loc = lane << 2;
+        const int col = (nb << 7) + loc;
+        const float4 f = *reinterpret_cast<const float4*>(&s_out[loc]);
+        float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+        hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+        const uint2 sv = *reinterpret_cast<const uint2*>(ex.w1_svh + col);
+        const uint2 du = *reinterpret_cast<const uint2*>(ex.w2_suh + col);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+        const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
+
+        float d0 = nemochonk_clamped_relu2(v0 * __low2float(s0),  clamp_scale) * __low2float(u0);
+        float d1 = nemochonk_clamped_relu2(v1 * __high2float(s0), clamp_scale) * __high2float(u0);
+        float d2 = nemochonk_clamped_relu2(v2 * __low2float(s1),  clamp_scale) * __low2float(u1);
+        float d3 = nemochonk_clamped_relu2(v3 * __high2float(s1), clamp_scale) * __high2float(u1);
+        hf::wht128_warp_f32(d0, d1, d2, d3, lane);
+
+        uint2 ov;
+        const half2 o0 = __floats2half2_rn(d0, d1);
+        const half2 o1 = __floats2half2_rn(d2, d3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(a1_rot + static_cast<size_t>(pair) * static_cast<size_t>(FF) + col) = ov;
+    }
+}
+
+// Fused Batched Grouped W1 Kernel for M=2..8 MTP verify:
+// Loads & dequantizes W1 trellis ONCE for all cnt <= MAX_M tokens routing to unique expert e!
+template <int BITS_MODE, int MAX_M>
+__global__ __launch_bounds__(256)
+void nemochonk_exl3_moe_w1_fused_grouped_kernel(
+    const float* __restrict__ x_f32,                 // [M, L]
+    const Exl3GroupPlanDev* __restrict__ plan,
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    half* __restrict__ a1_rot,                       // [M * K, FF]
+    int L, int FF, int K, int E,
+    float clamp_scale)
+{
+    extern __shared__ half s_x[]; // [MAX_M * L]
+    __shared__ float s_out[MAX_M][128];
+
+    const int u = blockIdx.y;
+    if (u >= plan->num_uniq) return;
+
+    const int e   = plan->uniq_e[u];
+    const int cnt = plan->uniq_cnt[u];
+    if (e < 0 || e >= E || cnt <= 0) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w1_trellis || !ex.w1_suh || !ex.w1_svh || !ex.w2_suh) return;
+
+    const int tid  = threadIdx.x; // 0..255
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
+    const int nb   = blockIdx.x;  // 0 .. (FF >> 7) - 1
+
+    int32_t pair_ids[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        pair_ids[m] = (m < cnt) ? plan->uniq_pairs[u][m] : 0;
+    }
+
+    // Step A: Pre-rotate x_f32[tok_m] for all cnt tokens collaboratively into LDS s_x[m * L]
+    const int k_blks = L >> 7;
+    const int total_blks = cnt * k_blks;
+    for (int idx = warp; idx < total_blks; idx += 8) {
+        const int m   = idx / k_blks;
+        const int kb  = idx - m * k_blks;
+        const int tok = pair_ids[m] / K;
+        const int col = (kb << 7) + (lane << 2);
+
+        const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
+        const uint2 sv  = *reinterpret_cast<const uint2*>(ex.w1_suh + col);
+        const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
+        float v0 = xf.x * __low2float(s0);
+        float v1 = xf.y * __high2float(s0);
+        float v2 = xf.z * __low2float(s1);
+        float v3 = xf.w * __high2float(s1);
+        hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+        uint2 ov;
+        const half2 o0 = __floats2half2_rn(v0, v1);
+        const half2 o1 = __floats2half2_rn(v2, v3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(s_x + m * L + col) = ov;
+    }
+    __syncthreads();
+
+    // Step B: Single-pass EXL3 W1 GEMV reusing w1_trellis across all cnt tokens
+    const int n_tiles  = FF >> 4;
+    const int total_kt = L >> 4;
+    const int nt       = (nb << 3) + warp;
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w1_trellis);
+    const uint32_t* s_x_u32     = reinterpret_cast<const uint32_t*>(s_x);
+    const int x_stride_u32      = L >> 1;
+
+    float acc0[MAX_M], acc1[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+    if constexpr (BITS_MODE == 2) {
+        nc_exl3_lds_tile_loop_grouped<2, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1);
+    } else if constexpr (BITS_MODE == 3) {
+        nc_exl3_lds_tile_loop_grouped<3, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1);
+    } else if constexpr (BITS_MODE == 23) {
+        if (ex.w1_bits == 2) {
+            nc_exl3_lds_tile_loop_grouped<2, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1);
+        } else if (ex.w1_bits == 3) {
+            nc_exl3_lds_tile_loop_grouped<3, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1);
+        }
+    } else {
+        switch (ex.w1_bits) {
+            case 1: nc_exl3_lds_tile_loop_grouped<1, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 2: nc_exl3_lds_tile_loop_grouped<2, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 3: nc_exl3_lds_tile_loop_grouped<3, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 4: nc_exl3_lds_tile_loop_grouped<4, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 5: nc_exl3_lds_tile_loop_grouped<5, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 6: nc_exl3_lds_tile_loop_grouped<6, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 8: nc_exl3_lds_tile_loop_grouped<8, MAX_M>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            default: break;
+        }
+    }
+
+    // Step C: Reduce all cnt tokens into s_out[m][128]
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < cnt) {
+            acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 1);
+            acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 2);
+            acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 1);
+            acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 2);
+            if ((lane & 3) == 0) {
+                const int r = (warp << 4) + (lane >> 2);
+                s_out[m][r]     = acc0[m];
+                s_out[m][r + 8] = acc1[m];
+            }
+        }
+    }
+    __syncthreads();
+
+    // Step D: Warps 0..cnt-1 in parallel run WHT-128 + w1_svh + ClampedReLU2 + w2_suh + WHT-128 -> a1_rot[pair_m]
+    if (warp < cnt) {
+        const int m   = warp;
+        const int loc = lane << 2;
+        const int col = (nb << 7) + loc;
+        const float4 f = *reinterpret_cast<const float4*>(&s_out[m][loc]);
+        float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+        hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+        const uint2 sv = *reinterpret_cast<const uint2*>(ex.w1_svh + col);
+        const uint2 du = *reinterpret_cast<const uint2*>(ex.w2_suh + col);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+        const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
+
+        float d0 = nemochonk_clamped_relu2(v0 * __low2float(s0),  clamp_scale) * __low2float(u0);
+        float d1 = nemochonk_clamped_relu2(v1 * __high2float(s0), clamp_scale) * __high2float(u0);
+        float d2 = nemochonk_clamped_relu2(v2 * __low2float(s1),  clamp_scale) * __low2float(u1);
+        float d3 = nemochonk_clamped_relu2(v3 * __high2float(s1), clamp_scale) * __high2float(u1);
+        hf::wht128_warp_f32(d0, d1, d2, d3, lane);
+
+        uint2 ov;
+        const half2 o0 = __floats2half2_rn(d0, d1);
+        const half2 o1 = __floats2half2_rn(d2, d3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(a1_rot + static_cast<size_t>(pair_ids[m]) * static_cast<size_t>(FF) + col) = ov;
+    }
+}
+
+// Grouped Split-K W2 GEMV for M=2..8: loads & dequantizes W2 trellis ONCE across cnt <= MAX_M tokens!
+template <int BITS_MODE, int MAX_M>
+__global__ __launch_bounds__(128)
+void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
+    const half* __restrict__ a1_rot,                 // [total_pairs, FF]
+    const Exl3GroupPlanDev* __restrict__ plan,
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    float* __restrict__ partials,                    // [k_grid, total_pairs, L]
+    int FF, int L, int total_pairs, int E, int k_grid)
+{
+    const int u = blockIdx.z;
+    if (u >= plan->num_uniq) return;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nt   = blockIdx.x * 4 + warp;
+    const int kp   = blockIdx.y;
+    const int n_tiles = L >> 4;
+    if (nt >= n_tiles) return;
+
+    const int e   = plan->uniq_e[u];
+    const int cnt = plan->uniq_cnt[u];
+    if (e < 0 || e >= E || cnt <= 0) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w2_trellis) return;
+
+    int32_t pair_ids[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        pair_ids[m] = (m < cnt) ? plan->uniq_pairs[u][m] : 0;
+    }
+
+    const int total_kt = FF >> 4;
+    const int kt_per   = (total_kt + k_grid - 1) / k_grid;
+    const int k_start  = kp * kt_per;
+    const int k_end    = min(total_kt, k_start + kt_per);
+
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w2_trellis);
+    const uint32_t* a1_u32      = reinterpret_cast<const uint32_t*>(a1_rot);
+
+    float acc0[MAX_M], acc1[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+    if (k_start < k_end) {
+        if constexpr (BITS_MODE == 2) {
+            nc_exl3_splitk_tile_loop_grouped<2, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+        } else if constexpr (BITS_MODE == 3) {
+            nc_exl3_splitk_tile_loop_grouped<3, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+        } else if constexpr (BITS_MODE == 23) {
+            if (ex.w2_bits == 2) {
+                nc_exl3_splitk_tile_loop_grouped<2, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+            } else if (ex.w2_bits == 3) {
+                nc_exl3_splitk_tile_loop_grouped<3, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+            }
+        } else {
+            switch (ex.w2_bits) {
+                case 1: nc_exl3_splitk_tile_loop_grouped<1, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 2: nc_exl3_splitk_tile_loop_grouped<2, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 3: nc_exl3_splitk_tile_loop_grouped<3, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 4: nc_exl3_splitk_tile_loop_grouped<4, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 5: nc_exl3_splitk_tile_loop_grouped<5, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 6: nc_exl3_splitk_tile_loop_grouped<6, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 8: nc_exl3_splitk_tile_loop_grouped<8, MAX_M>(trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                default: break;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < cnt) {
+            acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 1);
+            acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 2);
+            acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 1);
+            acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 2);
+            if ((lane & 3) == 0) {
+                const int r = lane >> 2;
+                float* dst = partials + (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pair_ids[m])) * static_cast<size_t>(L) + (nt << 4);
+                dst[r]     = acc0[m];
+                dst[r + 8] = acc1[m];
+            }
+        }
+    }
+}
+
+// Stage 1 (fallback): Per-pair input scaling by expert w1_suh + WHT-128 -> FP16 [total_pairs, L]
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_prerot_x_kernel(
     const float* __restrict__ x_f32,                 // [M, L]
@@ -664,7 +1602,7 @@ void nemochonk_exl3_moe_prerot_x_kernel(
 }
 
 // Stage 2 & 4: Uniform-CTA mixed-BPW Split-K EXL3 GEMV for W1 (IS_W2=false) or W2 (IS_W2=true)
-template <bool IS_W2>
+template <bool IS_W2, int BITS_MODE = 0, bool NT = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_splitk_kernel(
     const half* __restrict__ in_rot,                 // [total_pairs, K_DIM]
@@ -699,15 +1637,27 @@ void nemochonk_exl3_moe_splitk_kernel(
 
     float acc0 = 0.0f, acc1 = 0.0f;
     if (k_start < k_end) {
-        switch (bits) {
-            case 1: nc_exl3_splitk_tile_loop<1>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
-            case 2: nc_exl3_splitk_tile_loop<2>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
-            case 3: nc_exl3_splitk_tile_loop<3>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
-            case 4: nc_exl3_splitk_tile_loop<4>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
-            case 5: nc_exl3_splitk_tile_loop<5>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
-            case 6: nc_exl3_splitk_tile_loop<6>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
-            case 8: nc_exl3_splitk_tile_loop<8>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
-            default: break;
+        if constexpr (BITS_MODE == 2) {
+            nc_exl3_splitk_tile_loop<2, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+        } else if constexpr (BITS_MODE == 3) {
+            nc_exl3_splitk_tile_loop<3, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+        } else if constexpr (BITS_MODE == 23) {
+            if (bits == 2) {
+                nc_exl3_splitk_tile_loop<2, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+            } else if (bits == 3) {
+                nc_exl3_splitk_tile_loop<3, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+            }
+        } else {
+            switch (bits) {
+                case 1: nc_exl3_splitk_tile_loop<1, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 2: nc_exl3_splitk_tile_loop<2, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 3: nc_exl3_splitk_tile_loop<3, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 4: nc_exl3_splitk_tile_loop<4, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 5: nc_exl3_splitk_tile_loop<5, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 6: nc_exl3_splitk_tile_loop<6, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                case 8: nc_exl3_splitk_tile_loop<8, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                default: break;
+            }
         }
     }
 
@@ -3420,6 +4370,8 @@ void NemoChonkMoePool::init_exl3(
                     dev.w2_svh     = ex.w2_gpu.svh;
                     dev.w1_bits    = ex.w1_bits;
                     dev.w2_bits    = ex.w2_bits;
+                    layers_[size_t(l)].exl3_w1_bits_mask |= static_cast<uint16_t>(1u << ex.w1_bits);
+                    layers_[size_t(l)].exl3_w2_bits_mask |= static_cast<uint16_t>(1u << ex.w2_bits);
                 }
             }
         }
@@ -3474,6 +4426,152 @@ void NemoChonkMoePool::init_exl3(
         double(v_off) / (1024.0 * 1024.0 * 1024.0),
         resident_experts, num_layers * E,
         100.0 * double(resident_experts) / double(std::max(1, num_layers * E)));
+}
+
+void NemoChonkMoePool::init_exl3_synthetic(
+    const NemoChonkConfig& cfg,
+    void* vram_base,
+    size_t vram_bytes,
+    const std::vector<int>& w1_bits_per_expert,
+    const std::vector<int>& w2_bits_per_expert,
+    int num_layers)
+{
+    release();
+    cfg_ = cfg;
+    HF_CUDA_CHECK(cudaGetDevice(&device_id_));
+
+    const int E  = cfg_.moe_num_experts;
+    const int L  = cfg_.moe_latent_dim;
+    const int FF = cfg_.moe_expert_hidden_dim;
+    const int K  = cfg_.moe_top_k;
+    if (num_layers <= 0 || E <= 0 || (L & 127) != 0 || (FF & 127) != 0 || !vram_base) {
+        throw std::invalid_argument("NemoChonkMoePool::init_exl3_synthetic: invalid dimensions or null vram");
+    }
+    if (static_cast<int>(w1_bits_per_expert.size()) != E || static_cast<int>(w2_bits_per_expert.size()) != E) {
+        throw std::invalid_argument("NemoChonkMoePool::init_exl3_synthetic: bits vector size != E");
+    }
+
+    auto align256 = [](size_t n) noexcept -> size_t {
+        return (n + 255ULL) & ~255ULL;
+    };
+
+    layers_.clear();
+    layers_.resize(size_t(num_layers));
+    exl3_max_expert_bytes_ = 0;
+    size_t total_exl3_bytes = 0;
+
+    for (int l = 0; l < num_layers; ++l) {
+        auto& ld = layers_[size_t(l)];
+        ld.layer_idx = l;
+        ld.expert_to_slot.assign(size_t(E), -1);
+        ld.exl3_experts.resize(size_t(E));
+        for (int e = 0; e < E; ++e) {
+            auto& ex = ld.exl3_experts[size_t(e)];
+            ex.w1_bits = w1_bits_per_expert[size_t(e)];
+            ex.w2_bits = w2_bits_per_expert[size_t(e)];
+            ex.w1_trellis_bytes = (size_t(L) / 16ULL) * (size_t(FF) / 16ULL) * size_t(ex.w1_bits) * 16ULL * sizeof(uint16_t);
+            ex.w2_trellis_bytes = (size_t(FF) / 16ULL) * (size_t(L) / 16ULL) * size_t(ex.w2_bits) * 16ULL * sizeof(uint16_t);
+            const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
+                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+            ex.vram_bytes = align256(offs.total);
+            exl3_max_expert_bytes_ = std::max(exl3_max_expert_bytes_, ex.vram_bytes);
+            total_exl3_bytes += ex.vram_bytes;
+        }
+    }
+
+    exl3_max_m_slot_ = 16;
+    exl3_max_pairs_  = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K);
+    const size_t table_bytes  = size_t(num_layers) * size_t(E) * sizeof(Exl3MoeExpertDev);
+    const size_t x_rot_bytes  = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(L) * sizeof(half);
+    const size_t a1_rot_bytes = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(FF) * sizeof(half);
+    const size_t ws_bytes     = std::max<size_t>(
+        8ULL * size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(FF) * sizeof(float),
+        16ULL << 20);
+
+    uint8_t* vp = static_cast<uint8_t*>(vram_base);
+    size_t v_off = 0;
+    auto carve = [&](size_t bytes) -> uint8_t* {
+        v_off = align256(v_off);
+        uint8_t* p = vp + v_off;
+        v_off += align256(bytes);
+        return p;
+    };
+
+    d_exl3_expert_table_ = reinterpret_cast<Exl3MoeExpertDev*>(carve(table_bytes));
+    d_exl3_x_rot_        = reinterpret_cast<half*>(carve(x_rot_bytes));
+    d_exl3_a1_rot_       = reinterpret_cast<half*>(carve(a1_rot_bytes));
+    d_exl3_x_f16_        = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(half)));
+    d_exl3_h1_f32_       = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(float)));
+    d_exl3_a1_f16_       = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(half)));
+    d_exl3_y_f32_        = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float)));
+    d_exl3_tok_idx_      = reinterpret_cast<int32_t*>(carve(exl3_max_pairs_ * sizeof(int32_t)));
+    d_exl3_tok_w_        = reinterpret_cast<float*>(carve(exl3_max_pairs_ * sizeof(float)));
+    d_exl3_ws_           = static_cast<void*>(carve(ws_bytes));
+    exl3_ws_bytes_       = ws_bytes;
+
+    if (align256(v_off) + total_exl3_bytes > vram_bytes) {
+        throw std::runtime_error("NemoChonkMoePool::init_exl3_synthetic: insufficient VRAM");
+    }
+
+    const size_t experts_start_off = align256(v_off);
+    std::vector<uint16_t> h_seed(16384, 0x3C00u);
+    for (size_t i = 0; i < h_seed.size(); ++i) {
+        if ((i & 3) == 1) h_seed[i] = 0xBC00u;
+    }
+    uint8_t* exp_cursor = vp + experts_start_off;
+    size_t fill_rem = total_exl3_bytes;
+    const size_t seed_bytes = h_seed.size() * sizeof(uint16_t);
+    while (fill_rem > 0) {
+        const size_t chunk = std::min(fill_rem, seed_bytes);
+        HF_CUDA_CHECK(cudaMemcpy(exp_cursor, h_seed.data(), chunk, cudaMemcpyHostToDevice));
+        exp_cursor += chunk;
+        fill_rem -= chunk;
+    }
+
+    std::vector<Exl3MoeExpertDev> h_table(size_t(num_layers) * size_t(E));
+    for (int l = 0; l < num_layers; ++l) {
+        auto& ld = layers_[size_t(l)];
+        for (int e = 0; e < E; ++e) {
+            auto& ex = ld.exl3_experts[size_t(e)];
+            const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
+                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+            uint8_t* dst_gpu = carve(ex.vram_bytes);
+            ex.in_vram = true;
+            ex.w1_gpu = hf::Exl3Linear{
+                reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w1_t),
+                reinterpret_cast<const half*>(dst_gpu + offs.off_w1_suh),
+                reinterpret_cast<const half*>(dst_gpu + offs.off_w1_svh),
+                L, FF, ex.w1_bits
+            };
+            ex.w2_gpu = hf::Exl3Linear{
+                reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w2_t),
+                reinterpret_cast<const half*>(dst_gpu + offs.off_w2_suh),
+                reinterpret_cast<const half*>(dst_gpu + offs.off_w2_svh),
+                FF, L, ex.w2_bits
+            };
+            ld.expert_to_slot[size_t(e)] = e;
+            ++ld.num_vram_slots;
+            auto& dev = h_table[size_t(l) * size_t(E) + size_t(e)];
+            dev.w1_trellis = ex.w1_gpu.trellis;
+            dev.w1_suh     = ex.w1_gpu.suh;
+            dev.w1_svh     = ex.w1_gpu.svh;
+            dev.w2_trellis = ex.w2_gpu.trellis;
+            dev.w2_suh     = ex.w2_gpu.suh;
+            dev.w2_svh     = ex.w2_gpu.svh;
+            dev.w1_bits    = ex.w1_bits;
+            dev.w2_bits    = ex.w2_bits;
+            ld.exl3_w1_bits_mask |= static_cast<uint16_t>(1u << ex.w1_bits);
+            ld.exl3_w2_bits_mask |= static_cast<uint16_t>(1u << ex.w2_bits);
+        }
+    }
+    HF_CUDA_CHECK(cudaMemcpy(
+        d_exl3_expert_table_, h_table.data(),
+        h_table.size() * sizeof(Exl3MoeExpertDev), cudaMemcpyHostToDevice));
+
+    full_vram_exl3_ = true;
+    exl3_mode_ = true;
+    stats_.vram_bytes = v_off;
+    stats_.ram_bytes = 0;
 }
 
 void NemoChonkMoePool::stage_cold_exl3_expert_async(
@@ -3534,42 +4632,184 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0 || M > EXL3_GPU_BATCH_MAX_M) {
         return;
     }
+    const auto& ld = layers_[size_t(layer_idx)];
     const int E = cfg_.moe_num_experts;
     const int L = cfg_.moe_latent_dim;
     const int FF = cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
     const int total_pairs = M * K;
     const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(E);
-    float* d_partials = static_cast<float*>(d_exl3_ws_);
-    const size_t partials_cap_floats = exl3_ws_bytes_ / sizeof(float);
 
-    const int max_kg1 = std::max(1, static_cast<int>(partials_cap_floats / (size_t(total_pairs) * size_t(FF))));
+    auto pick_bits_mode = [](uint16_t mask) noexcept -> int {
+        if (mask == (1u << 2)) return 2;
+        if (mask == (1u << 3)) return 3;
+        if (mask != 0 && (mask & ~((1u << 2) | (1u << 3))) == 0) return 23;
+        return 0;
+    };
+    const int w1_mode = pick_bits_mode(ld.exl3_w1_bits_mask);
+    const int w2_mode = pick_bits_mode(ld.exl3_w2_bits_mask);
+
+    // Optional runtime k_grid2 override for tuning sweeps (defaults: 8 for M=1, 4 for M>1)
+    static const int env_kg2_m1 = []() {
+        if (const char* s = std::getenv("NEFON_EXL3_KG2_M1"); s && s[0]) return std::clamp(std::atoi(s), 1, 16);
+        return 8;
+    }();
+    static const int env_kg2_mb = []() {
+        if (const char* s = std::getenv("NEFON_EXL3_KG2_MB"); s && s[0]) return std::clamp(std::atoi(s), 1, 16);
+        return 4;
+    }();
+
+    uint8_t* ws_base = static_cast<uint8_t*>(d_exl3_ws_);
+    Exl3GroupPlanDev* d_plan = reinterpret_cast<Exl3GroupPlanDev*>(ws_base);
+    const bool have_plan_prefix = (exl3_ws_bytes_ > EXL3_GRP_PLAN_BYTES + 4096ULL);
+    float* d_partials = reinterpret_cast<float*>(ws_base + (have_plan_prefix ? EXL3_GRP_PLAN_BYTES : 0ULL));
+    const size_t partials_cap_floats = (exl3_ws_bytes_ - (have_plan_prefix ? EXL3_GRP_PLAN_BYTES : 0ULL)) / sizeof(float);
+
     const int max_kg2 = std::max(1, static_cast<int>(partials_cap_floats / (size_t(total_pairs) * size_t(L))));
-    const int k_grid1 = std::min({(M == 1) ? 4 : 2, std::max(1, L >> 4), max_kg1});
-    const int k_grid2 = std::min({(M == 1) ? 8 : 4, std::max(1, FF >> 4), max_kg2});
+    const int k_grid2 = std::min({(M == 1) ? env_kg2_m1 : env_kg2_mb, std::max(1, FF >> 4), max_kg2});
 
-    // 1. Pre-rotate x_f32 with per-expert w1_suh + WHT-128 -> FP16 [M*K, L]
+    // Fast 3-kernel fused path for M=1 (zero W1 partials, zero prerot_x kernel, NT weight loads!)
+    if (M == 1 && size_t(L) * sizeof(half) <= 32768ULL) {
+        const size_t smem_bytes = size_t(L) * sizeof(half);
+        const dim3 g_w1(FF >> 7, K);
+        switch (w1_mode) {
+            case 2:
+                nemochonk_exl3_moe_w1_fused_m1_kernel<2, true><<<g_w1, 256, smem_bytes, compute_stream>>>(
+                    d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                break;
+            case 3:
+                nemochonk_exl3_moe_w1_fused_m1_kernel<3, true><<<g_w1, 256, smem_bytes, compute_stream>>>(
+                    d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                break;
+            case 23:
+                nemochonk_exl3_moe_w1_fused_m1_kernel<23, true><<<g_w1, 256, smem_bytes, compute_stream>>>(
+                    d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                break;
+            default:
+                nemochonk_exl3_moe_w1_fused_m1_kernel<0, true><<<g_w1, 256, smem_bytes, compute_stream>>>(
+                    d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                break;
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        const dim3 g_w2(L >> 6, k_grid2, K);
+        switch (w2_mode) {
+            case 2:
+                nemochonk_exl3_moe_splitk_kernel<true, 2, true><<<g_w2, 128, 0, compute_stream>>>(
+                    d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2);
+                break;
+            case 3:
+                nemochonk_exl3_moe_splitk_kernel<true, 3, true><<<g_w2, 128, 0, compute_stream>>>(
+                    d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2);
+                break;
+            case 23:
+                nemochonk_exl3_moe_splitk_kernel<true, 23, true><<<g_w2, 128, 0, compute_stream>>>(
+                    d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2);
+                break;
+            default:
+                nemochonk_exl3_moe_splitk_kernel<true, 0, true><<<g_w2, 128, 0, compute_stream>>>(
+                    d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2);
+                break;
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        nemochonk_exl3_moe_w2_reduce_kernel<<<dim3(L >> 7, 1), 256, 0, compute_stream>>>(
+            d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
+            L, 1, K, E, k_grid2, add_to_y);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    // Fast GPU-grouped multi-token path for M=2..8 MTP verify:
+    // Groups duplicate expert visits on-GPU (1 warp, zero host syncs) and reuses
+    // W1 & W2 trellis weight loads + dequantization across all tokens hitting each expert!
+    const int grp_max_m = (M <= 4) ? 4 : EXL3_GRP_MAX_M;
+    const size_t grp_smem_bytes = size_t(grp_max_m) * size_t(L) * sizeof(half);
+    if (M >= 2 && have_plan_prefix && total_pairs <= EXL3_GRP_MAX_PAIRS && grp_smem_bytes <= 32768ULL) {
+        nemochonk_exl3_moe_group_experts_kernel<<<1, 32, 0, compute_stream>>>(
+            d_topk_ids, d_plan, total_pairs, E, grp_max_m);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        const dim3 g_w1(FF >> 7, total_pairs);
+        auto launch_w1_grp = [&](auto max_m_tag) {
+            constexpr int MM = decltype(max_m_tag)::value;
+            switch (w1_mode) {
+                case 2:
+                    nemochonk_exl3_moe_w1_fused_grouped_kernel<2, MM><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                        d_x_f32, d_plan, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                    break;
+                case 3:
+                    nemochonk_exl3_moe_w1_fused_grouped_kernel<3, MM><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                        d_x_f32, d_plan, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                    break;
+                case 23:
+                    nemochonk_exl3_moe_w1_fused_grouped_kernel<23, MM><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                        d_x_f32, d_plan, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                    break;
+                default:
+                    nemochonk_exl3_moe_w1_fused_grouped_kernel<0, MM><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                        d_x_f32, d_plan, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                    break;
+            }
+        };
+        if (grp_max_m == 4) launch_w1_grp(std::integral_constant<int, 4>{});
+        else                launch_w1_grp(std::integral_constant<int, 8>{});
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        const dim3 g_w2(L >> 6, k_grid2, total_pairs);
+        auto launch_w2_grp = [&](auto max_m_tag) {
+            constexpr int MM = decltype(max_m_tag)::value;
+            switch (w2_mode) {
+                case 2:
+                    nemochonk_exl3_moe_w2_splitk_grouped_kernel<2, MM><<<g_w2, 128, 0, compute_stream>>>(
+                        d_exl3_a1_rot_, d_plan, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                    break;
+                case 3:
+                    nemochonk_exl3_moe_w2_splitk_grouped_kernel<3, MM><<<g_w2, 128, 0, compute_stream>>>(
+                        d_exl3_a1_rot_, d_plan, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                    break;
+                case 23:
+                    nemochonk_exl3_moe_w2_splitk_grouped_kernel<23, MM><<<g_w2, 128, 0, compute_stream>>>(
+                        d_exl3_a1_rot_, d_plan, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                    break;
+                default:
+                    nemochonk_exl3_moe_w2_splitk_grouped_kernel<0, MM><<<g_w2, 128, 0, compute_stream>>>(
+                        d_exl3_a1_rot_, d_plan, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                    break;
+            }
+        };
+        if (grp_max_m == 4) launch_w2_grp(std::integral_constant<int, 4>{});
+        else                launch_w2_grp(std::integral_constant<int, 8>{});
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        nemochonk_exl3_moe_w2_reduce_kernel<<<dim3(L >> 7, M), 256, 0, compute_stream>>>(
+            d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
+            L, M, K, E, k_grid2, add_to_y);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    // Fallback 5-kernel split-K path (for extraordinarily large L > 16384 or total_pairs > 128)
+    const int max_kg1 = std::max(1, static_cast<int>(partials_cap_floats / (size_t(total_pairs) * size_t(FF))));
+    const int k_grid1 = std::min({(M == 1) ? 2 : 1, std::max(1, L >> 4), max_kg1});
+
     nemochonk_exl3_moe_prerot_x_kernel<<<dim3(((L >> 7) + 3) / 4, total_pairs), 128, 0, compute_stream>>>(
         d_x_f32, d_topk_ids, d_experts, d_exl3_x_rot_, L, K, E);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
-    // 2. Mixed-BPW Split-K W1 GEMV -> partials [k_grid1, M*K, FF]
-    nemochonk_exl3_moe_splitk_kernel<false><<<dim3(FF >> 6, k_grid1, total_pairs), 128, 0, compute_stream>>>(
+    nemochonk_exl3_moe_splitk_kernel<false, 0, false><<<dim3(FF >> 6, k_grid1, total_pairs), 128, 0, compute_stream>>>(
         d_exl3_x_rot_, d_topk_ids, d_experts, d_partials, L, FF, total_pairs, E, k_grid1);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
-    // 3. Fused W1 reduce + WHT-128 + w1_svh + clamped_relu2 + w2_suh + WHT-128 -> FP16 [M*K, FF]
     nemochonk_exl3_moe_w1_reduce_relu2_rot_kernel<<<dim3(((FF >> 7) + 3) / 4, total_pairs), 128, 0, compute_stream>>>(
         d_partials, d_topk_ids, d_experts, d_exl3_a1_rot_, FF, total_pairs, E, k_grid1,
         cfg_.squared_relu_tanh_clamp_scale);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
-    // 4. Mixed-BPW Split-K W2 GEMV -> partials [k_grid2, M*K, L]
-    nemochonk_exl3_moe_splitk_kernel<true><<<dim3(L >> 6, k_grid2, total_pairs), 128, 0, compute_stream>>>(
+    nemochonk_exl3_moe_splitk_kernel<true, 0, false><<<dim3(L >> 6, k_grid2, total_pairs), 128, 0, compute_stream>>>(
         d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
-    // 5. Deterministic W2 reduce + WHT-128 + w2_svh * wt -> y_out_f32 [M, L] (zero atomics)
     nemochonk_exl3_moe_w2_reduce_kernel<<<dim3(L >> 7, M), 256, 0, compute_stream>>>(
         d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
         L, M, K, E, k_grid2, add_to_y);
@@ -4134,22 +5374,13 @@ void NemoChonkMoePool::finish_m1_layer(
         return;
     }
 
-    if (used_async && dma_promoted) {
-        HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
-    } else {
+    if (!(used_async && dma_promoted)) {
         promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask, 0,
                            miss_slots, &in_flight_since_clock_, compute_stream, h_slot_upd_);
-        HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
-        HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
     }
 
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(gpu_k) * sizeof(SlotUpdate),
-                                  cudaMemcpyHostToDevice, compute_stream));
-    nemochonk_moe_update_slot_map_kernel<<<1, 32, 0, compute_stream>>>(
-        d_expert_to_slot_ + size_t(layer_idx) * size_t(E),
-        reinterpret_cast<const SlotUpdateDev*>(d_slot_upd_), gpu_k, E);
-    HF_CUDA_CHECK(cudaPeekAtLastError());
-
+    // Queue all miss metadata H2D copies on copy_stream_ right behind the expert DMA so they
+    // overlap with Graph B and avoid per-copy SDMA blit stalls on compute_stream!
     Mxfp4MoeM1Desc& hm = h_m1_desc_[1];
     for (int i = 0; i < gpu_k; ++i) {
         const uint8_t* base = ld.vram_base + size_t(miss_slots[i]) * ld.packed_bytes;
@@ -4160,10 +5391,27 @@ void NemoChonkMoePool::finish_m1_layer(
         hm.w[i] = gpu_w[i];
     }
     h_gpu_miss_k_[1] = gpu_k;
+    if (gpu_k > 1) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(gpu_k) * sizeof(SlotUpdate),
+                                      cudaMemcpyHostToDevice, copy_stream_));
+    }
     HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[1], &hm, sizeof(Mxfp4MoeM1Desc),
-                                  cudaMemcpyHostToDevice, compute_stream));
+                                  cudaMemcpyHostToDevice, copy_stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_gpu_miss_k_, &h_gpu_miss_k_[1], sizeof(int32_t),
-                                  cudaMemcpyHostToDevice, compute_stream));
+                                  cudaMemcpyHostToDevice, copy_stream_));
+    HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
+    HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
+
+    if (gpu_k == 1) {
+        nemochonk_moe_update_slot_map_1_kernel<<<1, 32, 0, compute_stream>>>(
+            d_expert_to_slot_ + size_t(layer_idx) * size_t(E),
+            h_slot_upd_[0].old_e, h_slot_upd_[0].new_e, h_slot_upd_[0].slot, E);
+    } else {
+        nemochonk_moe_update_slot_map_kernel<<<1, 32, 0, compute_stream>>>(
+            d_expert_to_slot_ + size_t(layer_idx) * size_t(E),
+            reinterpret_cast<const SlotUpdateDev*>(d_slot_upd_), gpu_k, E);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 
     launch_mxfp4_moe_w1_clamped_relu2_m1(
         &d_m1_desc_[1], d_gpu_miss_k_, d_x_q_m1_, d_x_s_m1_, d_inter_m1_,
