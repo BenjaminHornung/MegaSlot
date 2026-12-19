@@ -47,12 +47,13 @@ struct ServeCliOptions {
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
 
-    // NemoChonk runtime conditional decensoring (nemochonk_decensor_v1 / prose_pc32_gs_v1)
+    // NemoChonk runtime conditional decensoring & expert cache persistence
     std::string decensor_map_path;
     float decensor_strength = 1.0f;
     float decensor_think_strength = -1.0f;
     float decensor_answer_strength = -1.0f;
     float decensor_threshold_scale = 1.0f;
+    std::string hot_file;               // --hot-file: persist & preload Tier-0 hot MoE experts
 
     // PolyStrata draft-head upgrades (MTP + DFlash-2); all opt-in, target verify untouched.
     std::string draft_vocab_file;       // --draft-vocab-file: curated draft rows (raw int32 IDs)
@@ -144,6 +145,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     }
     if (opt.draft_head_q4 >= 0)         set_i("NEFON_DRAFT_HEAD_Q4", opt.draft_head_q4);
     if (opt.draft_head_q4_rows > 0)     set_i("NEFON_DRAFT_HEAD_Q4_ROWS", opt.draft_head_q4_rows);
+    if (!opt.hot_file.empty()) {
+        setenv("NEFON_NEMOCHONK_HOT_FILE", opt.hot_file.c_str(), 1);
+    }
 }
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
@@ -401,6 +405,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (!(f >= 0.0f) || f > 10.0f) throw std::invalid_argument("--decensor-threshold-scale must be in [0.0, 10.0]");
             opt.decensor_threshold_scale = f;
         }
+        else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
             return opt;
@@ -446,6 +451,7 @@ inline void print_serve_usage() {
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Runtime conditional decensoring (NemoChonk): [--decensor <map_dir_or_safetensors>] "
                 "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
+                "       Expert cache persistence (NemoChonk): [--hot-file <path> (= NEFON_NEMOCHONK_HOT_FILE)]\n"
                 "       Draft LM-head (PolyStrata, opt-in; the exact target output.weight is never modified):\n"
                 "       [--draft-vocab-file <draft_vocab.bin> (= NEFON_DRAFT_VOCAB_FILE)] "
                 "[--draft-head-q4 (= NEFON_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"

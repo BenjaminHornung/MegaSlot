@@ -84,9 +84,16 @@ public:
         size_t ram_budget_bytes,
         int cpu_threads = 0,
         bool include_mtp = false,
-        int max_m_route = 4096);
+        int max_m_route = 4096,
+        const std::string& hot_file = {});
 
     void release();
+
+    // Expert cache persistence (--hot-file): load/preload top hot experts or save current stats.
+    int  load_hot_file(const std::string& path);
+    bool save_hot_file(const std::string& path = {}) const;
+    bool w2_sparse_enabled() const noexcept { return w2_col_major_; }
+    float hot_half_life() const noexcept { return hot_half_life_; }
 
     // M=1 Graph-Capturable 4-Phase Split API:
     //   1. resolve_m1_slots_gpu()  — GPU partitions top-K into VRAM hits vs misses into d_m1_desc_[0] & d_route_res_
@@ -209,7 +216,8 @@ public:
         uint32_t prot_thr,
         uint64_t in_flight_since_clock,
         bool strict_in_flight_safe,
-        const uint32_t* next_use_dist = nullptr) noexcept;
+        const uint32_t* next_use_dist = nullptr,
+        const float* expert_hot_fast = nullptr) noexcept;
     static int select_belady_victim(
         int num_vram_slots,
         const int32_t* slot_to_expert,
@@ -290,6 +298,8 @@ private:
         // Tier 1 residency + promotion frequency tracking
         std::vector<uint8_t> expert_in_ram;    // [E] -> 1 once touched/prefetched
         std::vector<uint16_t> ram_miss_hits;   // [E] -> frequency filter before Tier-0 promotion
+        std::vector<float> hot_long;           // [E] -> long-term decayed usage for --hot-file
+        std::vector<float> hot_fast;           // [E] -> half-life-48 burst usage (in units of hot_fast_inc_)
         bool is_pinned = false;                // true if shard ranges are registered for fast DMA
 
         // Tier 0 (VRAM frequency-protected LRU+LFU cache for this layer)
@@ -349,6 +359,10 @@ private:
         int bounce_base, uint8_t* stage_vram_base, ExpPtrs* out_ptrs);
 
     void touch_pure_lru_hits(LayerDesc& ld, const int* hit_ids, int hit_k);
+    void copy_expert_to_vram_async(
+        const LayerDesc& ld, int e, uint8_t* dst_vram,
+        const uint8_t* bounce_src, bool layer_pinned);
+    void record_expert_touch(LayerDesc& ld, int e, float weight = 1.0f) noexcept;
     bool is_layer_pinned(int layer_idx) const noexcept;
     void join_async_cpu_dispatch();
 
@@ -509,6 +523,21 @@ private:
     float*   d_inter_m1_         = nullptr; // [K, FF]
     int8_t*  d_inter_q_m1_       = nullptr; // [K, FF]
     float*   d_inter_s_m1_       = nullptr; // [K, FF / 32]
+
+    // 86%-Sparse Column-Major MXFP4 W2 GPU buffers + optional sparsity probe counters
+    bool     w2_col_major_       = false;
+    bool     w2_sparsity_probe_  = false;
+    uint8_t* d_w2_tmp_q_         = nullptr; // [max_w2_q_bytes] scratch for GPU transpose
+    uint8_t* d_w2_tmp_s_         = nullptr; // [max_w2_s_bytes] scratch for GPU transpose
+    float*   d_w2_part_m1_       = nullptr; // [max_k * nc * L] deterministic sparse W2 partials
+    uint64_t* d_w2_sparsity_cnt_ = nullptr; // [4] {tot_e, zero_e, tot_g, zero_g}
+
+    // --hot-file persistence + Half-Life-48 fast decay state
+    std::string hot_file_;
+    float    hot_half_life_      = 48.0f;
+    float    hot_fast_inc_       = 1.0f;
+    uint64_t hot_aged_tokens_    = 0;
+    uint64_t next_hot_save_toks_ = 500;
 
     int8_t*  d_x_q_batch_        = nullptr; // [max_m_route_, L]
     float*   d_x_s_batch_        = nullptr; // [max_m_route_, L / 32]

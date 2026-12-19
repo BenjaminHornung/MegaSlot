@@ -6,6 +6,8 @@
 #include "nemochonk_moe_pool.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
 #include "nemochonk_quant.cuh"
+#include "serve_cli.hpp"
+#include "settings_registry.hpp"
 #include "tekken_tokenizer.hpp"
 
 #include <algorithm>
@@ -2989,6 +2991,53 @@ void test_batch1_correctness_cpu() {
               c2.moe_experts_for_layer(1) == 10 &&
               c2.max_moe_num_experts() == 18,
               "NemoChonkConfig resolves moe.num_experts_by_block when num_experts_per_layer omitted");
+    }
+
+    // 11e. Half-Life-48 eviction ranking, --hot-file CLI flag, and new NEFON_NEMOCHONK_* settings registry
+    {
+        const int32_t s2e[4] = {10, 11, 12, 13};
+        const uint64_t lru[4] = {100, 101, 102, 103};
+        const uint32_t freq[4] = {16, 16, 16, 16};
+        const uint32_t sup[16] = {};
+        float hot_fast[16] = {};
+        hot_fast[10] = 5.0f;
+        hot_fast[11] = 1.2f; // lowest fast-decayed score -> should be evicted first
+        hot_fast[12] = 9.0f;
+        hot_fast[13] = 3.5f;
+        const int v1 = NemoChonkMoePool::select_lfu_lru_victim(
+            4, s2e, lru, freq, sup, nullptr, 4u, 0, false, nullptr, hot_fast);
+        check(v1 == 1, "Half-Life-48 select_lfu_lru_victim evicts lowest hot_fast slot first");
+
+        // Belady + Half-Life-48 tie-break: slots 0, 1, 2 have equal farthest dist=UINT32_MAX, slot 3 has dist=1
+        const uint32_t dist[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, 1u};
+        hot_fast[11] = 8.0f;
+        hot_fast[10] = 0.5f; // now slot 0 has lowest hot_fast among UINT32_MAX dist slots
+        const int v2 = NemoChonkMoePool::select_lfu_lru_victim(
+            4, s2e, lru, freq, sup, nullptr, 4u, 0, false, dist, hot_fast);
+        check(v2 == 0, "Belady + Half-Life-48 evicts lowest hot_fast among equal farthest-future slots");
+
+        // --hot-file CLI parsing
+        const char* argv_cli[] = {"nefon-serve", "--model", "/tmp/m", "--hot-file", "/tmp/nc.hot"};
+        const auto cli = hf::parse_serve_cli(5, argv_cli);
+        check(cli.hot_file == "/tmp/nc.hot", "parse_serve_cli parses --hot-file cleanly");
+
+        // Settings registry recognizes all 9 new NemoChonk speedup env flags
+        const char* new_flags[] = {
+            "NEFON_NEMOCHONK_SPEC_MIN",
+            "NEFON_NEMOCHONK_SPEC_CHAIN1",
+            "NEFON_NEMOCHONK_SPEC_CHAIN2",
+            "NEFON_NEMOCHONK_DRAFT_SHORTLIST",
+            "NEFON_NEMOCHONK_DRAFT_SHORTLIST_DECAY",
+            "NEFON_NEMOCHONK_W2_SPARSE",
+            "NEFON_NEMOCHONK_W2_SPARSITY_PROBE",
+            "NEFON_NEMOCHONK_HOT_FILE",
+            "NEFON_NEMOCHONK_XC_HALF",
+        };
+        bool all_reg = true;
+        for (const char* fn : new_flags) {
+            if (hf::settings::find_spec(fn) == nullptr) all_reg = false;
+        }
+        check(all_reg, "settings_registry registers all new NEFON_NEMOCHONK_* speedup flags");
     }
 }
 

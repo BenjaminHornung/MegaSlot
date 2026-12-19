@@ -265,6 +265,20 @@ void launch_exl3_matrix_argmax(
     cudaStream_t stream,
     int nt_override = -1);
 
+// Portable CUDA+HIP zero-materialization M=1 EXL3-v5 GEMV + fused argmax + exact top-1 prob.
+// Optional 128-row WHT block shortlist (`d_block_ids`, `num_blocks`, e.g. 256 blocks = 32,768 rows).
+void launch_exl3_matrix_argmax_prob(
+    const hf::Exl3Linear& w,
+    const float* x_f32,
+    float* d_argmax_scratch,
+    int32_t* d_out_argmax,
+    float* d_out_prob,
+    void* d_scratch,
+    cudaStream_t stream,
+    const int32_t* d_block_ids = nullptr,
+    int num_blocks = 0,
+    int nt_override = -1);
+
 // Dequantizes MXFP8 [N, K] (K % 32 == 0) into row-major BF16 [N, K].
 void launch_mxfp8_dequant_bf16(
     const uint8_t* W_fp8,
@@ -337,6 +351,43 @@ void launch_bf16_gemv_argmax_f32(
     int32_t* d_argmax_out,
     int N,
     int K,
+    cudaStream_t stream);
+
+// Fused M=1 GEMV + Argmax + Exact Online Softmax Top-1 Prob for MXFP8 & BF16 LM-heads.
+// Optional `d_row_ids` + `num_rows` restricts GEMV to a shortlisted row subset with 0 extra VRAM.
+// d_scratch needs at least ((num_rows_eff + 3) / 4) * 3 floats.
+void launch_mxfp8_gemv_argmax_prob_f32(
+    const uint8_t* W_fp8,
+    const uint8_t* W_ue8m0,
+    const float* x_f32,
+    float* d_scratch,
+    int32_t* d_argmax_out,
+    float* d_prob_out,
+    int N,
+    int K,
+    cudaStream_t stream,
+    const int32_t* d_row_ids = nullptr,
+    int num_rows = 0);
+
+void launch_bf16_gemv_argmax_prob_f32(
+    const uint16_t* W_bf16,
+    const float* x_f32,
+    float* d_scratch,
+    int32_t* d_argmax_out,
+    float* d_prob_out,
+    int N,
+    int K,
+    cudaStream_t stream,
+    const int32_t* d_row_ids = nullptr,
+    int num_rows = 0);
+
+// Update vocab softmax EMA in place on GPU: ema[i] = decay * ema[i] + softmax(logits_row)[i].
+void launch_vocab_softmax_ema_f32(
+    const float* d_logits,
+    float* d_ema,
+    int n_rows,
+    int V,
+    float decay,
     cudaStream_t stream);
 
 // ============================================================================
@@ -428,6 +479,69 @@ void launch_mxfp4_moe_w2_accum_m1(
     cudaStream_t stream,
     bool add_to_y = false,
     float act_zero_thresh = 0.0f);
+
+// ============================================================================
+// 86%-Sparse Column-Major MXFP4 W2 GPU Kernels (Portable CUDA + AMD Wave32/64)
+// ============================================================================
+// Column-major layout (exact same byte size as row-major, zero extra VRAM/disk):
+//   w2_q_col: [FF, L / 2]  (col j, row-pair rb: lo nibble = row 2*rb, hi nibble = row 2*rb+1)
+//   w2_s_col: [FF / 32, L] (group g = j / 32, row r)
+
+void launch_mxfp4_w2_transpose_gpu(
+    const uint8_t* w2_q_row,
+    const uint8_t* w2_s_row,
+    uint8_t* w2_q_col,
+    uint8_t* w2_s_col,
+    int L,
+    int FF,
+    cudaStream_t stream);
+
+void launch_mxfp4_w2_col_dequant_bf16(
+    const uint8_t* w2_q_col,
+    const uint8_t* w2_s_col,
+    __nv_bfloat16* dst_bf16,
+    int L,
+    int FF,
+    cudaStream_t stream);
+
+// Required float elements in d_part for launch_mxfp4_moe_w2_sparse_m1:
+//   max_k * max(1, FF / 1024) * L
+constexpr size_t mxfp4_moe_w2_sparse_part_elems(int max_k, int L, int FF) noexcept {
+    return static_cast<size_t>(max_k) * static_cast<size_t>((FF >= 1024) ? (FF / 1024) : 1) * static_cast<size_t>(L);
+}
+
+// Sparse column-major W2 GEMV for M=1 (reads FP32 inter_f32 directly, skips all exact 0.0f columns!).
+// Optional d_sparsity_counters[4] (uint64_t): {total_elems, zero_elems, total_blk32, zero_blk32}.
+void launch_mxfp4_moe_w2_sparse_m1(
+    const Mxfp4MoeM1Desc* d_desc,
+    const int32_t* d_num_active,
+    const float* inter_f32,
+    float* d_part_f32,
+    float* y_out_f32,
+    int max_k,
+    int L,
+    int FF,
+    cudaStream_t stream,
+    bool add_to_y = false,
+    uint64_t* d_sparsity_counters = nullptr);
+
+struct Mxfp4MoeExpertDesc;
+
+// Sparse column-major W2 GEMV for M > 1 grouped experts (uses sparse kernel for tok_count < 16,
+// and launch_mxfp4_w2_col_dequant_bf16 + cuBLAS for tok_count >= 16 when cublas/scratch provided).
+void launch_mxfp4_moe_w2_sparse_grouped(
+    const Mxfp4MoeExpertDesc* d_experts,
+    int num_experts,
+    const int32_t* d_sorted_slots,
+    const float* d_sorted_weights,
+    const float* inter_f32,
+    float* y_out_f32,
+    int L,
+    int FF,
+    cudaStream_t stream,
+    const Mxfp4MoeExpertDesc* h_experts = nullptr,
+    __nv_bfloat16* d_scratch_bf16 = nullptr,
+    cublasHandle_t cublas = nullptr);
 
 // ============================================================================
 // MoE M > 1 Grouped Kernels

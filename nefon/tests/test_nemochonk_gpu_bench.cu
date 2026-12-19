@@ -1448,12 +1448,40 @@ void bench_exl3_backbone_95b() {
         lm_m4 = bench_gpu_ms(5, 20, stream, [&](int) {
             launch_exl3_matrix_linear(w, d_x, d_y, 4, false, d_ws, stream);
         });
+
+        // 32K Adaptive WHT-128 Block Shortlist (256 blocks = 2,048 16-row tiles = 75.5 MB, 0 extra VRAM!)
+        constexpr int kSlBlocks = 256;
+        std::vector<int32_t> h_sl_blks(kSlBlocks);
+        for (int b = 0; b < kSlBlocks; ++b) h_sl_blks[size_t(b)] = b * 7; // spread across vocab
+        int32_t* d_sl_blks = nullptr;
+        float *d_am_sc3 = nullptr, *d_prob_out = nullptr;
+        chk(cudaMalloc(&d_sl_blks, size_t(kSlBlocks) * sizeof(int32_t)), "sl blks");
+        chk(cudaMalloc(&d_am_sc3, size_t(V / 128) * 3 * sizeof(float)), "am sc3");
+        chk(cudaMalloc(&d_prob_out, sizeof(float)), "prob out");
+        chk(cudaMemcpy(d_sl_blks, h_sl_blks.data(), size_t(kSlBlocks) * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d sl blks");
+
+        chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "lm sl cap");
+        launch_exl3_matrix_argmax_prob(w, d_x, d_am_sc3, d_am_out, d_prob_out, d_ws, stream, d_sl_blks, kSlBlocks);
+        chk(cudaStreamEndCapture(stream, &g), "lm sl end");
+        chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "lm sl inst");
+        chk(cudaGraphDestroy(g), "lm sl dg");
+        const double lm_sl32k_graph = bench_gpu_ms(5, 30, stream, [&](int) {
+            chk(cudaGraphLaunch(ge, stream), "lm sl launch");
+        });
+        chk(cudaGraphExecDestroy(ge), "lm sl dge");
+
         const double lm_mb = double(t_bytes) / 1e6;
+        const double sl_mb = lm_mb * double(kSlBlocks) / double(V / 128);
         std::printf("  %-12s %6dx%-4d 6b (x 1, %6.1f MB): M=1 Logits %6.3f ms (%5.1f GB/s) | Argmax %6.3f ms (%5.1f GB/s) | M=4 %6.3f ms (%5.1f GB/s)\n",
                     "lm_head", V, H, lm_mb,
                     lm_m1_graph, (lm_mb / 1e3) / (lm_m1_graph / 1e3),
                     lm_argmax_graph, (lm_mb / 1e3) / (lm_argmax_graph / 1e3),
                     lm_m4, (lm_mb / 1e3) / (lm_m4 / 1e3));
+        std::printf("  %-12s  32768x%-4d 6b (256 blk, %4.1f MB): Draft Argmax+Prob %6.3f ms (%5.1f GB/s, %.2fx faster vs 262K!)\n",
+                    "lm_sl32k", H, sl_mb,
+                    lm_sl32k_graph, (sl_mb / 1e3) / (lm_sl32k_graph / 1e3),
+                    lm_argmax_graph / lm_sl32k_graph);
+        chk(cudaFree(d_sl_blks), "f"); chk(cudaFree(d_am_sc3), "f"); chk(cudaFree(d_prob_out), "f");
         chk(cudaFree(dt), "f"); chk(cudaFree(dsu), "f"); chk(cudaFree(dsv), "f");
         chk(cudaFree(d_am_sc), "f"); chk(cudaFree(d_am_out), "f");
     }
@@ -1559,6 +1587,160 @@ void bench_exl3_backbone_95b() {
     chk(cudaStreamDestroy(stream), "destroy bb stream");
 }
 
+void bench_sparse_w2_and_q4_shortlist() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "sw2 stream");
+
+    // A. 86%-Sparse Column-Major MXFP4 W2 vs Row-Major MXFP4 W2 (L=768, FF=4096, pool=128 experts -> 427 MiB)
+    {
+        constexpr int L = 768, FF = 4096, kPool = 128, kSets = 12, kMaxK = 10;
+        const size_t q_bytes = size_t(L) * (FF / 2);
+        const size_t s_bytes = size_t(L) * (FF / 32);
+        std::printf("\n=== [10A] 86%%-Sparse MXFP4 W2 Benchmark (L=%d, FF=%d, pool=%d experts, random 86%% exact zeros) ===\n",
+                    L, FF, kPool);
+
+        std::vector<uint8_t*> dq_row(kPool), ds_row(kPool), dq_col(kPool), ds_col(kPool);
+        std::vector<uint8_t> hq(q_bytes, 0x55), hs(s_bytes, 126);
+        for (int e = 0; e < kPool; ++e) {
+            chk(cudaMalloc(&dq_row[size_t(e)], q_bytes), "qr");
+            chk(cudaMalloc(&ds_row[size_t(e)], s_bytes), "sr");
+            chk(cudaMalloc(&dq_col[size_t(e)], q_bytes), "qc");
+            chk(cudaMalloc(&ds_col[size_t(e)], s_bytes), "sc");
+            chk(cudaMemcpy(dq_row[size_t(e)], hq.data(), q_bytes, cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(ds_row[size_t(e)], hs.data(), s_bytes, cudaMemcpyHostToDevice), "h2d");
+            launch_mxfp4_w2_transpose_gpu(dq_row[size_t(e)], ds_row[size_t(e)], dq_col[size_t(e)], ds_col[size_t(e)], L, FF, stream);
+        }
+
+        std::vector<Mxfp4MoeM1Desc> h_row_d(kSets), h_col_d(kSets);
+        for (int s = 0; s < kSets; ++s) {
+            for (int k = 0; k < kMaxK; ++k) {
+                const int eid = (s * kMaxK + k) % kPool;
+                h_row_d[size_t(s)].w2_q[k] = dq_row[size_t(eid)];
+                h_row_d[size_t(s)].w2_s[k] = ds_row[size_t(eid)];
+                h_row_d[size_t(s)].w[k] = 0.25f;
+                h_col_d[size_t(s)].w2_q[k] = dq_col[size_t(eid)];
+                h_col_d[size_t(s)].w2_s[k] = ds_col[size_t(eid)];
+                h_col_d[size_t(s)].w[k] = 0.25f;
+            }
+        }
+        Mxfp4MoeM1Desc *d_row_d = nullptr, *d_col_d = nullptr;
+        int32_t *d_k4 = nullptr, *d_k10 = nullptr;
+        float *d_inter = nullptr, *d_is = nullptr, *d_part = nullptr, *d_y = nullptr;
+        int8_t* d_iq = nullptr;
+        chk(cudaMalloc(&d_row_d, kSets * sizeof(Mxfp4MoeM1Desc)), "rd");
+        chk(cudaMalloc(&d_col_d, kSets * sizeof(Mxfp4MoeM1Desc)), "cd");
+        chk(cudaMalloc(&d_k4, sizeof(int32_t)), "k4"); chk(cudaMalloc(&d_k10, sizeof(int32_t)), "k10");
+        chk(cudaMalloc(&d_inter, kMaxK * FF * sizeof(float)), "inter");
+        chk(cudaMalloc(&d_iq, kMaxK * FF), "iq");
+        chk(cudaMalloc(&d_is, kMaxK * (FF / 32) * sizeof(float)), "is");
+        chk(cudaMalloc(&d_part, mxfp4_moe_w2_sparse_part_elems(kMaxK, L, FF) * sizeof(float)), "part");
+        chk(cudaMalloc(&d_y, L * sizeof(float)), "y");
+        chk(cudaMemcpy(d_row_d, h_row_d.data(), kSets * sizeof(Mxfp4MoeM1Desc), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_col_d, h_col_d.data(), kSets * sizeof(Mxfp4MoeM1Desc), cudaMemcpyHostToDevice), "h2d");
+        const int32_t v4 = 4, v10 = 10;
+        chk(cudaMemcpy(d_k4, &v4, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_k10, &v10, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d");
+
+        // Independent random 86% exact zeros (realistic ClampedReLU2 distribution!)
+        std::vector<float> h_inter(kMaxK * FF, 0.0f);
+        uint32_t rng = 1337u;
+        for (size_t i = 0; i < h_inter.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            if ((rng % 100u) < 14u) h_inter[i] = 0.5f;
+        }
+        chk(cudaMemcpy(d_inter, h_inter.data(), h_inter.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d inter");
+
+        auto bench_k = [&](int K_act, const int32_t* d_kptr) {
+            const double row_ms = bench_gpu_ms(5, 40, stream, [&](int it) {
+                const Mxfp4MoeM1Desc* dp = d_row_d + (it % kSets);
+                launch_mxfp4_quant_act_int8_active(d_inter, d_iq, d_is, d_kptr, K_act, FF, stream);
+                launch_mxfp4_moe_w2_accum_m1(dp, d_kptr, d_iq, d_is, d_y, K_act, L, FF, stream, false, 0.0f);
+            });
+            const double col_ms = bench_gpu_ms(5, 40, stream, [&](int it) {
+                const Mxfp4MoeM1Desc* dp = d_col_d + (it % kSets);
+                launch_mxfp4_moe_w2_sparse_m1(dp, d_kptr, d_inter, d_part, d_y, K_act, L, FF, stream, false);
+            });
+            std::printf("  K=%2d W2 only: Row-Major+Quant = %.4f ms | Sparse Col-Major (86%% zero) = %.4f ms (%.2fx faster, %.3f ms saved x 28L = %.2f ms/tok)\n",
+                        K_act, row_ms, col_ms, row_ms / col_ms, row_ms - col_ms, (row_ms - col_ms) * 28.0);
+        };
+        bench_k(4, d_k4);
+        bench_k(10, d_k10);
+
+        const double tr_ms = bench_gpu_ms(5, 50, stream, [&](int it) {
+            const int e = it % kPool;
+            launch_mxfp4_w2_transpose_gpu(dq_row[size_t(e)], ds_row[size_t(e)], dq_col[size_t(e)], ds_col[size_t(e)], L, FF, stream);
+        });
+        std::printf("  GPU W2 Transpose (1 expert, 1.67 MB): %.4f ms (%.1f us)\n", tr_ms, tr_ms * 1000.0);
+
+        for (int e = 0; e < kPool; ++e) {
+            chk(cudaFree(dq_row[size_t(e)]), "f"); chk(cudaFree(ds_row[size_t(e)]), "f");
+            chk(cudaFree(dq_col[size_t(e)]), "f"); chk(cudaFree(ds_col[size_t(e)]), "f");
+        }
+        chk(cudaFree(d_row_d), "f"); chk(cudaFree(d_col_d), "f");
+        chk(cudaFree(d_k4), "f"); chk(cudaFree(d_k10), "f");
+        chk(cudaFree(d_inter), "f"); chk(cudaFree(d_iq), "f"); chk(cudaFree(d_is), "f");
+        chk(cudaFree(d_part), "f"); chk(cudaFree(d_y), "f");
+    }
+
+    // B. Q4Sym32 32K Shortlist (Gathered 54 MiB vs Indirect 0 MiB vs Full 262K 432 MiB)
+    {
+        constexpr int V = 262144, H = 3072, S = 32768;
+        std::printf("\n=== [10B] Q4Sym32 32K Draft Shortlist Benchmark (V=%d -> S=%d, H=%d) ===\n", V, S, H);
+        uint8_t *dq = nullptr, *dsl_q = nullptr;
+        uint16_t *ds = nullptr, *dsl_s = nullptr;
+        float *dx = nullptr, *dsv = nullptr, *dse = nullptr, *dprob = nullptr;
+        int32_t *dsi = nullptr, *dout = nullptr, *dsl_ids = nullptr;
+        const int nb = q4_trunk_argmax_scratch_elems(V);
+        chk(cudaMalloc(&dq, q4_trunk_q4_bytes(V, H)), "q");
+        chk(cudaMalloc(&ds, q4_trunk_scale_bytes(V, H)), "s");
+        chk(cudaMalloc(&dsl_q, q4_trunk_q4_bytes(S, H)), "sq");
+        chk(cudaMalloc(&dsl_s, q4_trunk_scale_bytes(S, H)), "ss");
+        chk(cudaMalloc(&dx, H * sizeof(float)), "x");
+        chk(cudaMalloc(&dsv, nb * sizeof(float)), "sv");
+        chk(cudaMalloc(&dsi, nb * sizeof(int32_t)), "si");
+        chk(cudaMalloc(&dse, nb * sizeof(float)), "se");
+        chk(cudaMalloc(&dout, sizeof(int32_t)), "out");
+        chk(cudaMalloc(&dprob, sizeof(float)), "prob");
+        chk(cudaMalloc(&dsl_ids, S * sizeof(int32_t)), "ids");
+        chk(cudaMemset(dq, 0x79, q4_trunk_q4_bytes(V, H)), "m");
+        chk(cudaMemset(ds, 0x3C, q4_trunk_scale_bytes(V, H)), "m");
+        chk(cudaMemset(dx, 0, H * sizeof(float)), "m");
+
+        std::vector<int32_t> h_ids(S);
+        for (int i = 0; i < S; ++i) h_ids[size_t(i)] = i * 7;
+        chk(cudaMemcpy(dsl_ids, h_ids.data(), S * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d ids");
+
+        Q4TrunkWeight w_full{dq, ds, V, H};
+        Q4TrunkWeight w_sl{dsl_q, dsl_s, S, H};
+        const double gather_ms = bench_gpu_ms(5, 30, stream, [&](int) {
+            launch_q4_trunk_gather_rows(w_full, dsl_ids, S, w_sl, stream);
+        });
+        const double full_ms = bench_gpu_ms(5, 25, stream, [&](int) {
+            launch_q4_trunk_gemv_argmax_prob_f32(w_full, dx, dout, dprob, dsv, dsi, dse, stream);
+        });
+        const double sl_gather_ms = bench_gpu_ms(5, 40, stream, [&](int) {
+            launch_q4_trunk_gemv_argmax_prob_f32(w_sl, dx, dout, dprob, dsv, dsi, dse, stream, dsl_ids, S, false);
+        });
+        const double sl_indir_ms = bench_gpu_ms(5, 40, stream, [&](int) {
+            launch_q4_trunk_gemv_argmax_prob_f32(w_full, dx, dout, dprob, dsv, dsi, dse, stream, dsl_ids, S, true);
+        });
+        std::printf("  Full 262K Q4 Argmax+Prob     : %6.3f ms (452.9 MB)\n", full_ms);
+        std::printf("  32K Q4 Gathered Argmax+Prob  : %6.3f ms ( 56.6 MB, %.2fx faster | gather=%.3f ms)\n",
+                    sl_gather_ms, full_ms / sl_gather_ms, gather_ms);
+        std::printf("  32K Q4 Indirect Argmax+Prob  : %6.3f ms (  0.1 MB extra VRAM, %.2fx faster)\n",
+                    sl_indir_ms, full_ms / sl_indir_ms);
+
+        chk(cudaFree(dq), "f"); chk(cudaFree(ds), "f");
+        chk(cudaFree(dsl_q), "f"); chk(cudaFree(dsl_s), "f");
+        chk(cudaFree(dx), "f"); chk(cudaFree(dsv), "f"); chk(cudaFree(dsi), "f");
+        chk(cudaFree(dse), "f"); chk(cudaFree(dout), "f"); chk(cudaFree(dprob), "f");
+        chk(cudaFree(dsl_ids), "f");
+    }
+
+    chk(cudaStreamDestroy(stream), "destroy sw2 stream");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1572,11 +1754,13 @@ int main(int argc, char** argv) {
     bool only_q4 = false;
     bool only_dsa = false;
     bool only_exl3_bb = false;
+    bool only_speedups = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--exl3-bench") == 0) only_exl3 = true;
         else if (std::strcmp(argv[i], "--q4-bench") == 0) only_q4 = true;
         else if (std::strcmp(argv[i], "--dsa-bench") == 0) only_dsa = true;
         else if (std::strcmp(argv[i], "--exl3-backbone-bench") == 0) only_exl3_bb = true;
+        else if (std::strcmp(argv[i], "--speedups-bench") == 0) only_speedups = true;
     }
 
     if (only_exl3) {
@@ -1593,6 +1777,10 @@ int main(int argc, char** argv) {
     }
     if (only_exl3_bb) {
         bench_exl3_backbone_95b();
+        return 0;
+    }
+    if (only_speedups) {
+        bench_sparse_w2_and_q4_shortlist();
         return 0;
     }
 

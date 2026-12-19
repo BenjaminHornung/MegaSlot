@@ -539,6 +539,32 @@ void launch_q4_trunk_gemv_argmax_f32(
     int32_t* d_scratch_idx,
     cudaStream_t stream);
 
+// Gather `num_rows` rows indexed by d_row_ids[0..num_rows) from `src` into contiguous `dst`.
+void launch_q4_trunk_gather_rows(
+    const Q4TrunkWeight& src,
+    const int32_t* d_row_ids,
+    int num_rows,
+    Q4TrunkWeight& dst,
+    cudaStream_t stream);
+
+// Fused M=1 GEMV + Argmax + Exact Online Softmax Top-1 Probability (exp(max - logsumexp)).
+// If `d_row_ids != nullptr`:
+//   - `indirect_rows == false`: `w` is a gathered shortlist of `num_rows` rows; d_row_ids maps local -> global token ID.
+//   - `indirect_rows == true`:  `w` is the full matrix; Stage 1 gathers row `d_row_ids[r]` on-the-fly with 0 extra VRAM.
+// d_scratch_vals, d_scratch_idx, d_scratch_sumexp each hold at least q4_trunk_argmax_scratch_elems(num_rows).
+void launch_q4_trunk_gemv_argmax_prob_f32(
+    const Q4TrunkWeight& w,
+    const float* d_x,
+    int32_t* d_out_idx,
+    float* d_out_prob,
+    float* d_scratch_vals,
+    int32_t* d_scratch_idx,
+    float* d_scratch_sumexp,
+    cudaStream_t stream,
+    const int32_t* d_row_ids = nullptr,
+    int num_rows = 0,
+    bool indirect_rows = false);
+
 #endif // defined(NEMOCHONK_Q4_HAS_CUDA_STREAM)
 
 } // namespace nemochonk

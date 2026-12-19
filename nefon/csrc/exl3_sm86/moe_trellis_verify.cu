@@ -1682,22 +1682,25 @@ void launch_exl3_multi_linear_f32(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-// Zero-materialization fused M=1 EXL3 GEMV + WHT128 + svh + per-CTA argmax (Stage 1)
-template <int K_BITS, bool NT>
+// Zero-materialization fused M=1 EXL3 GEMV + WHT128 + svh + per-CTA argmax (+ optional top-1 prob & block shortlist)
+template <int K_BITS, bool NT, bool WITH_PROB = false>
 __global__ __launch_bounds__(256)
 void exl3_lm_head_argmax_stage1_kernel(
     const half* __restrict__ x_rot,       // [K]
     const uint16_t* __restrict__ trellis, // [K/16, N/16, 16*K_BITS]
     const half* __restrict__ svh,         // [N]
-    float* __restrict__ block_vals,       // [N / 128]
-    int32_t* __restrict__ block_idx,      // [N / 128]
+    float* __restrict__ block_vals,       // [num_blocks]
+    int32_t* __restrict__ block_idx,      // [num_blocks]
+    float* __restrict__ block_sumexp,     // [num_blocks] (used when WITH_PROB)
+    const int32_t* __restrict__ d_block_ids, // optional [num_blocks] WHT-128 block indices
     int K, int N
 ) {
     constexpr int TILE_U32 = 8 * K_BITS;
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
     const int warp_id = threadIdx.x >> 5; // 0..7
     const int lane_id = threadIdx.x & 31;
-    const int n_tile  = blockIdx.x * 8 + warp_id;
+    const int blk128  = (d_block_ids != nullptr) ? d_block_ids[blockIdx.x] : static_cast<int>(blockIdx.x);
+    const int n_tile  = blk128 * 8 + warp_id;
     const int n_tiles_total = N >> 4;
     if (n_tile >= n_tiles_total) return;
 
@@ -1837,7 +1840,7 @@ void exl3_lm_head_argmax_stage1_kernel(
 
     if (warp_id == 0) {
         const int col4 = lane_id << 2;
-        const int out_col = blockIdx.x * 128 + col4;
+        const int out_col = blk128 * 128 + col4;
         const float4 f = *reinterpret_cast<const float4*>(&s_out[col4]);
         float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
         wht128_warp_f32(v0, v1, v2, v3, lane_id);
@@ -1856,15 +1859,100 @@ void exl3_lm_head_argmax_stage1_kernel(
         if (v2 > bv) { bv = v2; bi = out_col + 2; }
         if (v3 > bv) { bv = v3; bi = out_col + 3; }
 
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov   = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-            const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        if constexpr (WITH_PROB) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov   = __shfl_xor_sync(0xFFFFFFFFu, bv, off, 32);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off, 32);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            float se = __expf(v0 - bv) + __expf(v1 - bv) + __expf(v2 - bv) + __expf(v3 - bv);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                se += __shfl_down_sync(0xFFFFFFFFu, se, off, 32);
+            }
+            if (lane_id == 0) {
+                block_vals[blockIdx.x]   = bv;
+                block_idx[blockIdx.x]    = bi;
+                block_sumexp[blockIdx.x] = se;
+            }
+        } else {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov   = __shfl_down_sync(0xFFFFFFFFu, bv, off, 32);
+                const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off, 32);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane_id == 0) {
+                block_vals[blockIdx.x] = bv;
+                block_idx[blockIdx.x]  = bi;
+            }
         }
-        if (lane_id == 0) {
-            block_vals[blockIdx.x] = bv;
-            block_idx[blockIdx.x]  = bi;
+    }
+}
+
+__device__ __forceinline__ void exl3_online_lse_merge(
+    float& bv, int32_t& bi, float& bl,
+    float v, int32_t idx, float l)
+{
+    if (l <= 0.0f) return;
+    if (bl <= 0.0f) {
+        bv = v; bi = idx; bl = l;
+        return;
+    }
+    if (v > bv) {
+        bl = bl * __expf(bv - v) + l;
+        bv = v;
+        bi = idx;
+    } else if (v == bv) {
+        bl += l;
+        if (idx < bi) bi = idx;
+    } else {
+        bl += l * __expf(v - bv);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void exl3_lm_head_argmax_prob_stage2_kernel(
+    const float* __restrict__ block_vals,
+    const int32_t* __restrict__ block_idx,
+    const float* __restrict__ block_sumexp,
+    int32_t* __restrict__ out_argmax,
+    float* __restrict__ out_prob,
+    int num_blocks
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    float bv = -3.402823466e+38f;
+    int32_t bi = 0x7FFFFFFF;
+    float bl = 0.0f;
+    for (int i = tid; i < num_blocks; i += 256) {
+        exl3_online_lse_merge(bv, bi, bl, block_vals[i], block_idx[i], block_sumexp[i]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov   = __shfl_down_sync(0xFFFFFFFFu, bv, off, 32);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off, 32);
+        const float ol   = __shfl_down_sync(0xFFFFFFFFu, bl, off, 32);
+        exl3_online_lse_merge(bv, bi, bl, ov, oi, ol);
+    }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    __shared__ float sl[8];
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; sl[warp] = bl; }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = -3.402823466e+38f;
+        int32_t fi = 0x7FFFFFFF;
+        float fl = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            exl3_online_lse_merge(fv, fi, fl, sv[w], si[w], sl[w]);
+        }
+        out_argmax[0] = (fi == 0x7FFFFFFF) ? 0 : fi;
+        if (out_prob != nullptr) {
+            out_prob[0] = (fl > 0.0f && isfinite(fl)) ? (1.0f / fl) : 0.0f;
         }
     }
 }
@@ -1889,8 +1977,8 @@ void exl3_lm_head_argmax_stage2_kernel(
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov   = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        const float ov   = __shfl_down_sync(0xFFFFFFFFu, bv, off, 32);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off, 32);
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
     __shared__ float sv[8];
@@ -1937,13 +2025,63 @@ void launch_exl3_linear_argmax_f32(
     const bool nt = nefon_nontemporal_weight_loads(1, nt_override);
     auto dispatch_s1 = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
-            exl3_lm_head_argmax_stage1_kernel<B, NT><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, block_vals, block_idx, w.in_features, w.out_features);
+            exl3_lm_head_argmax_stage1_kernel<B, NT, false><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, block_vals, block_idx, nullptr, nullptr, w.in_features, w.out_features);
         });
     };
     if (nt) dispatch_s1.template operator()<true>();
     else    dispatch_s1.template operator()<false>();
     exl3_lm_head_argmax_stage2_kernel<<<1, 256, 0, stream>>>(block_vals, block_idx, d_out_argmax, n_blocks128);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_exl3_linear_argmax_prob_f32(
+    const float* x_f32,
+    void* scratch,
+    const Exl3Linear& w,
+    float* d_argmax_scratch,
+    int32_t* d_out_argmax,
+    float* d_out_prob,
+    cudaStream_t stream,
+    const int32_t* d_block_ids,
+    int num_blocks,
+    int nt_override
+) {
+    const int total_blocks128 = w.out_features >> 7;
+    const int n_blocks = (d_block_ids != nullptr && num_blocks > 0)
+        ? std::min(num_blocks, total_blocks128)
+        : total_blocks128;
+    if (n_blocks <= 0 || w.in_features <= 0) return;
+
+    ScratchBumpAllocator sb(scratch, 32ULL << 20);
+    auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(w.in_features));
+    Exl3MultiKernelArgs in_args{};
+    in_args.count = 1;
+    in_args.K = w.in_features;
+    in_args.suh[0] = w.suh;
+    const int in_warps = w.in_features >> 7;
+    if (in_warps <= 64) {
+        wht128_in_multi_f32_kernel<<<dim3(in_warps, 1), 32, 0, stream>>>(x_f32, in_args, x_rot, 1);
+    } else {
+        wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, 1), 256, 0, stream>>>(x_f32, in_args, x_rot, 1);
+    }
+
+    float* block_vals = d_argmax_scratch;
+    int32_t* block_idx = reinterpret_cast<int32_t*>(d_argmax_scratch + n_blocks);
+    float* block_sumexp = d_argmax_scratch + 2 * n_blocks;
+    const bool nt = nefon_nontemporal_weight_loads(1, nt_override);
+    auto dispatch_s1 = [&]<bool NT>() {
+        exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
+            exl3_lm_head_argmax_stage1_kernel<B, NT, true><<<n_blocks, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, block_vals, block_idx, block_sumexp,
+                (d_block_ids != nullptr && num_blocks > 0) ? d_block_ids : nullptr,
+                w.in_features, w.out_features);
+        });
+    };
+    if (nt) dispatch_s1.template operator()<true>();
+    else    dispatch_s1.template operator()<false>();
+    exl3_lm_head_argmax_prob_stage2_kernel<<<1, 256, 0, stream>>>(
+        block_vals, block_idx, block_sumexp, d_out_argmax, d_out_prob, n_blocks);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

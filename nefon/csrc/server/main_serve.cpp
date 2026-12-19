@@ -186,6 +186,11 @@ int main(int argc, char** argv) {
                 nopt.decensor.answer_strength = opt.decensor_answer_strength;
                 nopt.decensor.threshold_scale = opt.decensor_threshold_scale;
             }
+            if constexpr (requires { nopt.hot_file = opt.hot_file; }) {
+                if (!opt.hot_file.empty()) {
+                    nopt.hot_file = opt.hot_file;
+                }
+            }
             engine.init(opt.model_dir, nopt);
 
             nemochonk::TekkenTokenizer tok;

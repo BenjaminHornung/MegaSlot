@@ -60,6 +60,7 @@ struct NemoChonkInitOptions {
     std::string lora_dir;
     float lora_scale = 1.0f;
     DecensorConfig decensor;
+    std::string hot_file;
 };
 
 struct NemoChonkPrefixCacheStats {
@@ -117,6 +118,19 @@ public:
     bool has_mtp() const;
     int mtp_draft_k() const { return mtp_draft_k_; }
     static int resolve_mtp_draft_k(int opt_draft_k, int cfg_mtp_depth, const char* env_val = nullptr) noexcept;
+    void set_spec_thresholds(float spec_min, float spec_chain1, float spec_chain2) noexcept {
+        spec_min_ = spec_min;
+        spec_chain1_ = spec_chain1;
+        spec_chain2_ = spec_chain2;
+    }
+    float spec_min() const noexcept { return spec_min_; }
+    float spec_chain1() const noexcept { return spec_chain1_; }
+    float spec_chain2() const noexcept { return spec_chain2_; }
+    float last_draft_prob() const noexcept { return last_draft_prob_; }
+    int draft_shortlist_size() const noexcept { return draft_sl_n_; }
+    bool draft_shortlist_ready() const noexcept { return draft_sl_ready_; }
+    bool w2_sparse_enabled() const noexcept { return moe_pool_.w2_sparse_enabled(); }
+    bool save_hot_file(const std::string& path = {}) const { return moe_pool_.save_hot_file(path); }
     bool has_lora() const { return has_lora_; }
     bool has_decensor() const { return decensor_cfg_.is_enabled() && decensor_gpu_.is_uploaded(); }
     void set_decensor_think_mode(bool in_think_mode);
@@ -290,6 +304,7 @@ private:
 
     void lookup_embeddings_to_device(const int64_t* tokens, int M, float* d_dst_dim);
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
+    void refresh_draft_shortlist();
     void destroy_m1_graphs();
     void check_cancelled(const std::function<bool()>& cancel_check);
 
@@ -425,12 +440,33 @@ private:
     int32_t* d_idx_counts_ = nullptr;      // [max_chunk_]
 
     float* d_logits_ = nullptr;            // [MAX_SPEC_K + 1, vocab_size]
-    float* d_argmax_scratch_ = nullptr;    // max(standard argmax, lm_screen, nanospec)
+    float* d_argmax_scratch_ = nullptr;    // max(standard argmax+prob, lm_screen, nanospec)
     int32_t* d_argmax_ = nullptr;          // [MAX_SPEC_K + 1]
+    uint32_t* d_draft_pair_ = nullptr;     // [2] packed {int32_t tok, float prob} for 8-byte D2H
     float* d_q4_argmax_vals_ = nullptr;    // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
     int32_t* d_q4_argmax_idx_ = nullptr;   // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
+    float* d_q4_argmax_sumexp_ = nullptr;  // [q4_trunk_argmax_scratch_elems(vocab_size)] when w_output_.is_q4
     __nv_bfloat16* d_scratch_bf16_ = nullptr;
     size_t scratch_bf16_elems_ = 0;
+
+    // Confidence-Gated Adaptive MTP thresholds (Feature 1)
+    float spec_min_ = 0.30f;
+    float spec_chain1_ = 0.85f;
+    float spec_chain2_ = 0.70f;
+    float last_draft_prob_ = 1.0f;
+
+    // Adaptive 32K EMA + Prompt-History MTP Draft Shortlist (Feature 2)
+    int draft_sl_n_ = 0;                   // 0 = disabled (full vocab), default 32768
+    float draft_sl_decay_ = 0.99f;
+    bool draft_sl_ready_ = false;
+    int draft_sl_since_ = 0;
+    float* d_vocab_ema_ = nullptr;         // [vocab_size] GPU softmax EMA
+    int32_t* d_sl_ids_ = nullptr;          // [draft_sl_n_] sorted token IDs (Q4/FP8/BF16)
+    int32_t* d_sl_block_ids_ = nullptr;    // [draft_sl_n_ / 128] sorted WHT-128 block IDs (EXL3)
+    uint8_t* d_sl_q4_ = nullptr;           // [draft_sl_n_, dim / 2] gathered Q4Sym32 shortlist rows
+    uint16_t* d_sl_scales_ = nullptr;      // [draft_sl_n_, dim / 32] gathered Q4Sym32 shortlist scales
+    std::vector<float> h_sl_ema_;
+    std::vector<int32_t> h_sl_ids_;
 
     // Optional Q4Sym32 Dense Trunk (NEFON_NEMOCHONK_Q4_TRUNK=1)
     bool use_q4_trunk_ = false;

@@ -325,6 +325,24 @@ void launch_exl3_linear_argmax_f32(
     int nt_override = -1
 );
 
+// Portable CUDA+HIP fused M=1 EXL3 GEMV + WHT128 + svh + argmax + exact online softmax top-1 prob.
+// Optional 128-row WHT block shortlist: if `d_block_ids != nullptr` and `num_blocks > 0`,
+// evaluates ONLY those `num_blocks` 128-row WHT blocks (e.g., 256 blocks = 32,768 rows = 2,048 16-row tiles)
+// with ZERO extra VRAM and ZERO gather overhead!
+// d_argmax_scratch must hold at least 3 * n_blocks_eff floats.
+void launch_exl3_linear_argmax_prob_f32(
+    const float* x_f32,
+    void* scratch,
+    const Exl3Linear& w,
+    float* d_argmax_scratch,
+    int32_t* d_out_argmax,
+    float* d_out_prob,
+    cudaStream_t stream,
+    const int32_t* d_block_ids = nullptr,
+    int num_blocks = 0,
+    int nt_override = -1
+);
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,

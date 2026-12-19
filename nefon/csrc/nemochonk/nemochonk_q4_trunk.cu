@@ -526,8 +526,8 @@ void q4_trunk_argmax_reduce_kernel(
     // Logical 32-lane sub-warp argmax reduction (safe on both wave32 and wave64)
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float   ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        const float   ov = __shfl_down_sync(0xFFFFFFFFu, bv, off, 32);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off, 32);
         if (q4_argmax_better(ov, oi, bv, bi)) {
             bv = ov;
             bi = oi;
@@ -691,6 +691,228 @@ void launch_q4_trunk_gemv_argmax_f32(
 
     q4_trunk_argmax_reduce_kernel<<<1, 256, 0, stream>>>(
         d_scratch_vals, d_scratch_idx, d_out_idx, d_out_val, nblocks);
+    Q4_TRUNK_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+namespace {
+
+__global__ __launch_bounds__(256)
+void q4_trunk_gather_rows_kernel(
+    const uint8_t* __restrict__ src_q4,
+    const uint16_t* __restrict__ src_scales,
+    const int32_t* __restrict__ d_row_ids,
+    uint8_t* __restrict__ dst_q4,
+    uint16_t* __restrict__ dst_scales,
+    int num_rows,
+    int cols)
+{
+    const int dst_r = blockIdx.x;
+    if (dst_r >= num_rows) return;
+    const int src_r = d_row_ids[dst_r];
+    const int q4_u4 = cols >> 5; // (cols / 2) / 16 == cols / 32
+    const uint4* sq = reinterpret_cast<const uint4*>(src_q4 + static_cast<size_t>(src_r) * static_cast<size_t>(cols >> 1));
+    uint4* dq = reinterpret_cast<uint4*>(dst_q4 + static_cast<size_t>(dst_r) * static_cast<size_t>(cols >> 1));
+    for (int i = threadIdx.x; i < q4_u4; i += blockDim.x) {
+        dq[i] = sq[i];
+    }
+    const int ng = cols >> 5;
+    const uint16_t* ss = src_scales + static_cast<size_t>(src_r) * static_cast<size_t>(ng);
+    uint16_t* ds = dst_scales + static_cast<size_t>(dst_r) * static_cast<size_t>(ng);
+    for (int i = threadIdx.x; i < ng; i += blockDim.x) {
+        ds[i] = ss[i];
+    }
+}
+
+__device__ __forceinline__ void q4_online_lse_merge(
+    float& bv, int32_t& bi, float& bl,
+    float v, int32_t idx, float l)
+{
+    if (l <= 0.0f) return;
+    if (bl <= 0.0f) {
+        bv = v;
+        bi = idx;
+        bl = l;
+        return;
+    }
+    if (v > bv) {
+        bl = bl * __expf(bv - v) + l;
+        bv = v;
+        bi = idx;
+    } else if (v == bv) {
+        bl += l;
+        if (idx < bi) bi = idx;
+    } else {
+        bl += l * __expf(v - bv);
+    }
+}
+
+template <bool INDIRECT>
+__global__ __launch_bounds__(128)
+void q4_trunk_gemv_argmax_prob_stage1_kernel(
+    const uint8_t* __restrict__ d_q4,
+    const uint16_t* __restrict__ d_scales,
+    const float* __restrict__ d_x,
+    const int32_t* __restrict__ d_row_ids,
+    float* __restrict__ d_block_vals,
+    int32_t* __restrict__ d_block_idx,
+    float* __restrict__ d_block_sumexp,
+    int num_rows,
+    int cols)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int local_r = blockIdx.x * 4 + warp;
+
+    float val = -INFINITY;
+    int32_t out_id = 0x7FFFFFFF;
+    if (local_r < num_rows) {
+        const int src_row = INDIRECT ? d_row_ids[local_r] : local_r;
+        out_id = (d_row_ids != nullptr) ? d_row_ids[local_r] : local_r;
+        const int ng = cols >> 5;
+        const uint4* w_row = reinterpret_cast<const uint4*>(
+            d_q4 + static_cast<size_t>(src_row) * static_cast<size_t>(cols >> 1));
+        const uint16_t* s_row = d_scales + static_cast<size_t>(src_row) * static_cast<size_t>(ng);
+
+        float acc = 0.0f;
+        for (int g = lane; g < ng; g += 32) {
+            const uint4 w_vec     = q4_ld_streaming(w_row + g);
+            const uint16_t s_bits = q4_ld_streaming(s_row + g);
+            const float sc        = q4_fp16_bits_to_f32(s_bits);
+            acc = fmaf(q4_group32_dot_f32(w_vec, d_x + (g << 5)), sc, acc);
+        }
+        val = q4_warp_sum32(acc);
+    }
+
+    __shared__ float   s_v[4];
+    __shared__ int32_t s_i[4];
+    if (lane == 0) {
+        s_v[warp] = val;
+        s_i[warp] = out_id;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float   bv = -INFINITY;
+        int32_t bi = 0x7FFFFFFF;
+        float   bl = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (s_i[j] != 0x7FFFFFFF) {
+                q4_online_lse_merge(bv, bi, bl, s_v[j], s_i[j], 1.0f);
+            }
+        }
+        d_block_vals[blockIdx.x]   = bv;
+        d_block_idx[blockIdx.x]    = bi;
+        d_block_sumexp[blockIdx.x] = bl;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void q4_trunk_argmax_prob_reduce_kernel(
+    const float* __restrict__ d_vals,
+    const int32_t* __restrict__ d_idxs,
+    const float* __restrict__ d_sumexp,
+    int32_t* __restrict__ d_out_idx,
+    float* __restrict__ d_out_prob,
+    int nblocks)
+{
+    const int tid = threadIdx.x;
+    float   bv = -INFINITY;
+    int32_t bi = 0x7FFFFFFF;
+    float   bl = 0.0f;
+
+    for (int i = tid; i < nblocks; i += 256) {
+        q4_online_lse_merge(bv, bi, bl, d_vals[i], d_idxs[i], d_sumexp[i]);
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_down_sync(0xFFFFFFFFu, bv, off, 32);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off, 32);
+        const float   ol = __shfl_down_sync(0xFFFFFFFFu, bl, off, 32);
+        q4_online_lse_merge(bv, bi, bl, ov, oi, ol);
+    }
+
+    __shared__ float   s_v[8];
+    __shared__ int32_t s_i[8];
+    __shared__ float   s_l[8];
+    if ((tid & 31) == 0) {
+        s_v[tid >> 5] = bv;
+        s_i[tid >> 5] = bi;
+        s_l[tid >> 5] = bl;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float   fv = -INFINITY;
+        int32_t fi = 0x7FFFFFFF;
+        float   fl = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            q4_online_lse_merge(fv, fi, fl, s_v[w], s_i[w], s_l[w]);
+        }
+        *d_out_idx = (fi == 0x7FFFFFFF) ? 0 : fi;
+        if (d_out_prob != nullptr) {
+            *d_out_prob = (fl > 0.0f && isfinite(fl)) ? (1.0f / fl) : 0.0f;
+        }
+    }
+}
+
+} // namespace
+
+void launch_q4_trunk_gather_rows(
+    const Q4TrunkWeight& src,
+    const int32_t* d_row_ids,
+    int num_rows,
+    Q4TrunkWeight& dst,
+    cudaStream_t stream)
+{
+    if (num_rows <= 0) return;
+    if (!src.valid() || !dst.valid() || !d_row_ids || src.cols != dst.cols || num_rows > dst.rows || (src.cols & 31) != 0) {
+        throw std::invalid_argument("launch_q4_trunk_gather_rows: invalid arguments");
+    }
+    q4_trunk_gather_rows_kernel<<<num_rows, 256, 0, stream>>>(
+        src.d_q4, src.d_scales, d_row_ids, dst.d_q4, dst.d_scales, num_rows, src.cols);
+    Q4_TRUNK_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_q4_trunk_gemv_argmax_prob_f32(
+    const Q4TrunkWeight& w,
+    const float* d_x,
+    int32_t* d_out_idx,
+    float* d_out_prob,
+    float* d_scratch_vals,
+    int32_t* d_scratch_idx,
+    float* d_scratch_sumexp,
+    cudaStream_t stream,
+    const int32_t* d_row_ids,
+    int num_rows,
+    bool indirect_rows)
+{
+    if (!w.valid() || (w.cols & 31) != 0) {
+        throw std::invalid_argument("launch_q4_trunk_gemv_argmax_prob_f32: invalid Q4TrunkWeight");
+    }
+    if (!d_x || !d_out_idx || !d_scratch_vals || !d_scratch_idx || !d_scratch_sumexp) {
+        throw std::invalid_argument("launch_q4_trunk_gemv_argmax_prob_f32: null pointer argument");
+    }
+    const int rows_eff = (num_rows > 0) ? num_rows : w.rows;
+    if (indirect_rows && !d_row_ids) {
+        throw std::invalid_argument("launch_q4_trunk_gemv_argmax_prob_f32: indirect_rows requires d_row_ids");
+    }
+    const int nblocks = q4_trunk_argmax_scratch_elems(rows_eff);
+    if (indirect_rows) {
+        q4_trunk_gemv_argmax_prob_stage1_kernel<true><<<nblocks, 128, 0, stream>>>(
+            w.d_q4, w.d_scales, d_x, d_row_ids,
+            d_scratch_vals, d_scratch_idx, d_scratch_sumexp, rows_eff, w.cols);
+    } else {
+        q4_trunk_gemv_argmax_prob_stage1_kernel<false><<<nblocks, 128, 0, stream>>>(
+            w.d_q4, w.d_scales, d_x, d_row_ids,
+            d_scratch_vals, d_scratch_idx, d_scratch_sumexp, rows_eff, w.cols);
+    }
+    Q4_TRUNK_CUDA_CHECK(cudaPeekAtLastError());
+
+    q4_trunk_argmax_prob_reduce_kernel<<<1, 256, 0, stream>>>(
+        d_scratch_vals, d_scratch_idx, d_scratch_sumexp, d_out_idx, d_out_prob, nblocks);
     Q4_TRUNK_CUDA_CHECK(cudaPeekAtLastError());
 }
 
