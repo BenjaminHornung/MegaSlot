@@ -2,6 +2,7 @@
 
 #include "arena_allocator.cuh"
 #include "gguf_loader.hpp"
+#include "model_weights.cuh"
 #include "muse_glimmer_config.hpp"
 
 #include <cstddef>
@@ -122,6 +123,10 @@ public:
     cublasHandle_t cublas() const { return cublas_; }
 
     bool is_initialized() const { return initialized_; }
+    bool is_exl3() const { return is_exl3_; }
+    int logits_stride() const { return (w_output_.rows > cfg_.vocab_size) ? w_output_.rows : cfg_.vocab_size; }
+    void output_exl3_logits_to(const float* d_x_norm, float* d_logits_out, int B, cudaStream_t stream = nullptr);
+    void output_exl3_logits_f16_to(const float* d_x_norm, __half* d_logits_out, int B, cudaStream_t stream = nullptr);
     const MuseGlimmerConfig& config() const { return cfg_; }
     const GgufLoader& gguf() const { return gguf_; }
     int device_id() const { return device_id_; }
@@ -144,6 +149,8 @@ private:
         uint32_t type = 0;
         int rows      = 0;
         int cols      = 0;
+        Exl3Linear exl3{};
+        bool is_exl3  = false;
     };
 
     struct LoraProj {
@@ -171,6 +178,8 @@ private:
 
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
     float* upload_f32_required(const std::string& name, size_t expected_elems);
+    void linear_f32(const QuantWeight& w, const float* d_x, float* d_y, int M);
+    void output_logits_f32(const float* d_x_norm, int B);
     void ensure_slot_pages(int slot_id, int needed_tokens);
     void run_layer_range(int l_begin, int l_end, int M, int past_len);
     int32_t forward_chunk(const int64_t* h_tokens, int M, bool compute_logits, float* h_logits_out,
@@ -186,6 +195,7 @@ private:
     cublasHandle_t cublas_ = nullptr;
     int device_id_        = 0;
     bool initialized_     = false;
+    bool is_exl3_         = false;
     bool rope_neox_       = true;
     bool kv_int8_         = false;
 
@@ -254,6 +264,8 @@ private:
     __nv_bfloat16* d_x_bf16_    = nullptr;
     __nv_bfloat16* d_y_bf16_    = nullptr;
     __nv_bfloat16* d_w_bf16_    = nullptr;
+    __half* d_exl3_x_f16_       = nullptr;
+    void*   d_exl3_scratch_     = nullptr;
     int8_t* d_x_i8_             = nullptr;
     int8_t* d_y_i8_             = nullptr;
     float* d_x_scale_           = nullptr;

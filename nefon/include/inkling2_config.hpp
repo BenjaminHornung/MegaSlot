@@ -94,6 +94,9 @@ inline ModelArch detect_model_arch(const std::string& model_path) {
         if (mt == "deepseek_v41" || mt == "deepseek_v41_text") {
             return ModelArch::DeepSeekV41;
         }
+        if (mt == "muse_glimmer" || mt == "muse_glimmer_text") {
+            return ModelArch::MuseGlimmer;
+        }
         if (j.contains("architectures") && j["architectures"].is_array()) {
             for (const auto& a : j["architectures"]) {
                 if (!a.is_string()) continue;
@@ -103,6 +106,9 @@ inline ModelArch detect_model_arch(const std::string& model_path) {
                 }
                 if (as.find("DeepseekV41") != std::string::npos) {
                     return ModelArch::DeepSeekV41;
+                }
+                if (as.find("MuseGlimmer") != std::string::npos) {
+                    return ModelArch::MuseGlimmer;
                 }
             }
         }

@@ -348,7 +348,7 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
     d_res_       = arena_.alloc_typed<float>(size_t(B) * size_t(H), "df2_res", 256);
     d_ffn_gate_  = arena_.alloc_typed<float>(size_t(B) * size_t(FF), "df2_fg", 256);
     d_ffn_up_    = arena_.alloc_typed<float>(size_t(B) * size_t(FF), "df2_fu", 256);
-    d_logits_    = arena_.alloc_typed<float>(size_t(B - 1) * size_t(V), "df2_log", 256);
+    d_logits_    = arena_.alloc_typed<float>(size_t(B - 1) * size_t(target_->logits_stride()), "df2_log", 256);
     d_argmax_    = arena_.alloc_typed<int32_t>(size_t(B), "df2_arg", 256);
 
     d_x_bf16_    = arena_.alloc_typed<__nv_bfloat16>(size_t(max_tap_m) * size_t(max_act), "df2_xbf16", 256);
@@ -556,10 +556,18 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
         if (ls != 1.0f && ls > 0.0f) {
             launch_mg_scale_f32(d_x_norm_, ls, size_t(B - 1) * size_t(H), stream);
         }
-        ggml_q::launch_ggml_linear(target_->output_type(), target_->output_ptr(), d_x_norm_, d_logits_,
-                                   B - 1, V, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+        if (target_->is_exl3()) {
+            target_->output_exl3_logits_f16_to(d_x_norm_, reinterpret_cast<__half*>(d_logits_), B - 1, stream);
+        } else {
+            ggml_q::launch_ggml_linear(target_->output_type(), target_->output_ptr(), d_x_norm_, d_logits_,
+                                       B - 1, V, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+        }
     }
-    mg_df2_argmax_rows_kernel<<<B - 1, 256, 0, stream>>>(d_logits_, B - 1, V, d_argmax_);
+    if (target_->is_exl3()) {
+        launch_mg_argmax_rows_f16(reinterpret_cast<const __half*>(d_logits_), B - 1, V, d_argmax_, stream, target_->logits_stride());
+    } else {
+        launch_mg_argmax_rows_f32(d_logits_, B - 1, V, d_argmax_, stream, target_->logits_stride());
+    }
 
     if (use_graph) {
         HF_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));

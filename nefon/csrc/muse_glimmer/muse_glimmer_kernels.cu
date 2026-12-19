@@ -124,6 +124,54 @@ void mg_rmsnorm_bf16_kernel(
 }
 
 __global__ __launch_bounds__(256)
+void mg_rmsnorm_f16_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    __half* __restrict__ out_f16,
+    int M, int H, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const float* xr = x + size_t(m) * size_t(H);
+    __half* yr = out_f16 + size_t(m) * size_t(H);
+
+    float sq = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        const float v = xr[d];
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float s_red[256];
+    const float tot = block_reduce_sum_256(sq, s_red);
+    const float inv = rsqrtf(tot / float(H) + eps);
+    for (int d = tid; d < H; d += 256) {
+        yr[d] = __float2half(xr[d] * inv * w[d]);
+    }
+}
+
+__device__ __forceinline__ void mg_store_attn_res4(
+    float4 res, float* out, __nv_bfloat16* out_bf16, __half* out_f16, size_t off, int lane)
+{
+    if (out_f16 != nullptr) {
+        const __half2 h0 = __floats2half2_rn(res.x, res.y);
+        const __half2 h1 = __floats2half2_rn(res.z, res.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&h0);
+        u.y = *reinterpret_cast<const uint32_t*>(&h1);
+        reinterpret_cast<uint2*>(out_f16 + off)[lane] = u;
+    } else if (out_bf16 != nullptr) {
+        const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(res.x), __float2bfloat16(res.y));
+        const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(res.z), __float2bfloat16(res.w));
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&b0);
+        u.y = *reinterpret_cast<const uint32_t*>(&b1);
+        reinterpret_cast<uint2*>(out_bf16 + off)[lane] = u;
+    } else {
+        reinterpret_cast<float4*>(out + off)[lane] = res;
+    }
+}
+
+__global__ __launch_bounds__(256)
 void mg_rmsnorm_i8_kernel(
     const float* __restrict__ x,
     const float* __restrict__ w,
@@ -641,7 +689,8 @@ void mg_gqa_attention_d128_gqa16_prefill_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int M, int n_q_heads, int n_kv_heads,
     int sliding_window, int cache_capacity,
-    const int32_t* __restrict__ d_page_table = nullptr)
+    const int32_t* __restrict__ d_page_table = nullptr,
+    __half* __restrict__ out_f16 = nullptr)
 {
     const int m = int(blockIdx.x);
     const int kvh = int(blockIdx.y);
@@ -728,16 +777,7 @@ void mg_gqa_attention_d128_gqa16_prefill_kernel(
             res.z *= 1.0f / (1.0f + __expf(-g4.z));
             res.w *= 1.0f / (1.0f + __expf(-g4.w));
         }
-        if (out_bf16 != nullptr) {
-            const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(res.x), __float2bfloat16(res.y));
-            const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(res.z), __float2bfloat16(res.w));
-            uint2 u;
-            u.x = *reinterpret_cast<const uint32_t*>(&b0);
-            u.y = *reinterpret_cast<const uint32_t*>(&b1);
-            reinterpret_cast<uint2*>(out_bf16 + off)[lane] = u;
-        } else {
-            reinterpret_cast<float4*>(out + off)[lane] = res;
-        }
+        mg_store_attn_res4(res, out, out_bf16, out_f16, off, lane);
     }
 }
 
@@ -940,6 +980,15 @@ void mg_silu_mul_kernel(float* __restrict__ gate, const float* __restrict__ up, 
 }
 
 __global__ __launch_bounds__(256)
+void mg_silu_mul_f16_kernel(const float* __restrict__ gate, const float* __restrict__ up, __half* __restrict__ out_f16, size_t n) {
+    const size_t idx = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (idx < n) {
+        const float g = gate[idx];
+        out_f16[idx] = __float2half((g / (1.0f + __expf(-g))) * up[idx]);
+    }
+}
+
+__global__ __launch_bounds__(256)
 void mg_scale_f32_kernel(float* __restrict__ x, float scale, size_t n) {
     const size_t idx = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (idx < n) {
@@ -955,14 +1004,21 @@ void mg_softcap_f32_kernel(float* __restrict__ logits, float softcap, int vocab_
     }
 }
 
+template <typename T>
 __global__ __launch_bounds__(256)
-void mg_argmax_f32_kernel(const float* __restrict__ logits, int vocab_size, int32_t* __restrict__ out) {
+void mg_argmax_kernel(const T* __restrict__ logits, int vocab_size, int32_t* __restrict__ out, int row_stride = 0) {
     const int tid = threadIdx.x;
-    const float* row = logits + size_t(blockIdx.x) * size_t(vocab_size);
+    const int stride = (row_stride > 0) ? row_stride : vocab_size;
+    const T* row = logits + size_t(blockIdx.x) * size_t(stride);
     float best_v = -1e38f;
     int32_t best_i = 0;
     for (int i = tid; i < vocab_size; i += 256) {
-        const float v = row[i];
+        float v;
+        if constexpr (std::is_same_v<T, __half>) {
+            v = __half2float(row[i]);
+        } else {
+            v = row[i];
+        }
         if (v > best_v) {
             best_v = v;
             best_i = i;
@@ -1263,6 +1319,14 @@ void launch_mg_rmsnorm_bf16(
     mg_rmsnorm_bf16_kernel<<<M, 256, 0, stream>>>(x, w, out_bf16, M, H, eps);
 }
 
+void launch_mg_rmsnorm_f16(
+    const float* x, const float* w, __half* out_f16,
+    int M, int H, float eps, cudaStream_t stream)
+{
+    if (M <= 0) return;
+    mg_rmsnorm_f16_kernel<<<M, 256, 0, stream>>>(x, w, out_f16, M, H, eps);
+}
+
 void launch_mg_rmsnorm_res_add(
     float* residual, const float* x, const float* w,
     int M, int H, float eps, cudaStream_t stream)
@@ -1438,7 +1502,8 @@ void mg_gqa_attention_d128_gqa16_prefill_i8_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int M, int n_q_heads, int n_kv_heads,
     int sliding_window, int cache_capacity,
-    const int32_t* __restrict__ d_page_table = nullptr)
+    const int32_t* __restrict__ d_page_table = nullptr,
+    __half* __restrict__ out_f16 = nullptr)
 {
     const int m = int(blockIdx.x);
     const int kvh = int(blockIdx.y);
@@ -1533,16 +1598,7 @@ void mg_gqa_attention_d128_gqa16_prefill_i8_kernel(
             res.z *= 1.0f / (1.0f + __expf(-g4.z));
             res.w *= 1.0f / (1.0f + __expf(-g4.w));
         }
-        if (out_bf16 != nullptr) {
-            const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(res.x), __float2bfloat16(res.y));
-            const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(res.z), __float2bfloat16(res.w));
-            uint2 u;
-            u.x = *reinterpret_cast<const uint32_t*>(&b0);
-            u.y = *reinterpret_cast<const uint32_t*>(&b1);
-            reinterpret_cast<uint2*>(out_bf16 + off)[lane] = u;
-        } else {
-            reinterpret_cast<float4*>(out + off)[lane] = res;
-        }
+        mg_store_attn_res4(res, out, out_bf16, out_f16, off, lane);
     }
 }
 
@@ -1721,7 +1777,8 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int M, int n_q_heads, int n_kv_heads,
     int sliding_window, int cache_capacity,
-    const int32_t* __restrict__ d_page_table = nullptr)
+    const int32_t* __restrict__ d_page_table = nullptr,
+    __half* __restrict__ out_f16 = nullptr)
 {
     const int m_base = int(blockIdx.x) * 4;
     const int kvh    = int(blockIdx.y);
@@ -1875,16 +1932,7 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
                         res.z *= 1.0f / (1.0f + __expf(-g4.z));
                         res.w *= 1.0f / (1.0f + __expf(-g4.w));
                     }
-                    if (out_bf16 != nullptr) {
-                        const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(res.x), __float2bfloat16(res.y));
-                        const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(res.z), __float2bfloat16(res.w));
-                        uint2 u;
-                        u.x = *reinterpret_cast<const uint32_t*>(&b0);
-                        u.y = *reinterpret_cast<const uint32_t*>(&b1);
-                        reinterpret_cast<uint2*>(out_bf16 + off)[lane] = u;
-                    } else {
-                        reinterpret_cast<float4*>(out + off)[lane] = res;
-                    }
+                    mg_store_attn_res4(res, out, out_bf16, out_f16, off, lane);
                 }
             }
         }
@@ -1897,7 +1945,8 @@ void mg_gqa_attention_d128_m_combine_kernel(
     const float* __restrict__ gate,
     float* __restrict__ out,
     __nv_bfloat16* __restrict__ out_bf16,
-    int n_q_heads, int split_k)
+    int n_q_heads, int split_k,
+    __half* __restrict__ out_f16 = nullptr)
 {
     const int m    = int(blockIdx.x);
     const int qh   = int(blockIdx.y);
@@ -1936,16 +1985,7 @@ void mg_gqa_attention_d128_m_combine_kernel(
         res.z *= 1.0f / (1.0f + __expf(-g4.z));
         res.w *= 1.0f / (1.0f + __expf(-g4.w));
     }
-    if (out_bf16 != nullptr) {
-        const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(res.x), __float2bfloat16(res.y));
-        const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(res.z), __float2bfloat16(res.w));
-        uint2 u;
-        u.x = *reinterpret_cast<const uint32_t*>(&b0);
-        u.y = *reinterpret_cast<const uint32_t*>(&b1);
-        reinterpret_cast<uint2*>(out_bf16 + off)[lane] = u;
-    } else {
-        reinterpret_cast<float4*>(out + off)[lane] = res;
-    }
+    mg_store_attn_res4(res, out, out_bf16, out_f16, off, lane);
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -2187,7 +2227,7 @@ void launch_mg_gqa_attention_i8(
     int past_len, int M, int n_q_heads, int n_kv_heads, int head_dim,
     int sliding_window, int cache_capacity, cudaStream_t stream,
     const float* gate, float* d_partial, const int32_t* d_past_len, __nv_bfloat16* out_bf16,
-    const int32_t* d_page_table)
+    const int32_t* d_page_table, __half* out_f16)
 {
     if (M <= 0) return;
     (void)head_dim;
@@ -2211,7 +2251,7 @@ void launch_mg_gqa_attention_i8(
                         q, k_cache, v_cache, k_scale, v_scale, d_partial, split_k, past_len, d_past_len,
                         M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
                     mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-                        d_partial, gate, out, out_bf16, n_q_heads, split_k);
+                        d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
                     return;
                 }
 #endif
@@ -2219,21 +2259,21 @@ void launch_mg_gqa_attention_i8(
                 dim3 grid((M + 3) / 4, n_kv_heads, split_k);
                 mg_gqa_attention_d128_gqa16_br4_prefill_kernel<true, true><<<grid, 256, 0, stream>>>(
                     q, k_cache, v_cache, k_scale, v_scale, gate, out, out_bf16, d_partial, split_k, past_len, d_past_len,
-                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
                 mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-                    d_partial, gate, out, out_bf16, n_q_heads, split_k);
+                    d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
                 return;
             }
             dim3 grid((M + 3) / 4, n_kv_heads);
             mg_gqa_attention_d128_gqa16_br4_prefill_kernel<true, false><<<grid, 256, 0, stream>>>(
                 q, k_cache, v_cache, k_scale, v_scale, gate, out, out_bf16, nullptr, 1, past_len, d_past_len,
-                M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
             return;
         }
         dim3 grid(M, n_kv_heads);
         mg_gqa_attention_d128_gqa16_prefill_i8_kernel<<<grid, 128, 0, stream>>>(
             q, k_cache, v_cache, k_scale, v_scale, gate, out, out_bf16, past_len, d_past_len,
-            M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+            M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
         return;
     }
     const int warps = M * n_q_heads;
@@ -2248,7 +2288,7 @@ void launch_mg_gqa_attention(
     int past_len, int M, int n_q_heads, int n_kv_heads, int head_dim,
     int sliding_window, int cache_capacity, cudaStream_t stream,
     const float* gate, float* d_partial, const int32_t* d_past_len, __nv_bfloat16* out_bf16,
-    const int32_t* d_page_table)
+    const int32_t* d_page_table, __half* out_f16)
 {
     if (M <= 0) return;
     if (head_dim == 128) {
@@ -2272,7 +2312,7 @@ void launch_mg_gqa_attention(
                             q, k_cache, v_cache, nullptr, nullptr, d_partial, split_k, past_len, d_past_len,
                             M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
                         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-                            d_partial, gate, out, out_bf16, n_q_heads, split_k);
+                            d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
                         return;
                     }
 #endif
@@ -2280,21 +2320,21 @@ void launch_mg_gqa_attention(
                     dim3 grid((M + 3) / 4, n_kv_heads, split_k);
                     mg_gqa_attention_d128_gqa16_br4_prefill_kernel<false, true><<<grid, 256, 0, stream>>>(
                         q, k_cache, v_cache, nullptr, nullptr, gate, out, out_bf16, d_partial, split_k, past_len, d_past_len,
-                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
                     mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-                        d_partial, gate, out, out_bf16, n_q_heads, split_k);
+                        d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
                     return;
                 }
                 dim3 grid((M + 3) / 4, n_kv_heads);
                 mg_gqa_attention_d128_gqa16_br4_prefill_kernel<false, false><<<grid, 256, 0, stream>>>(
                     q, k_cache, v_cache, nullptr, nullptr, gate, out, out_bf16, nullptr, 1, past_len, d_past_len,
-                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
                 return;
             }
             dim3 grid(M, n_kv_heads);
             mg_gqa_attention_d128_gqa16_prefill_kernel<<<grid, 128, 0, stream>>>(
                 q, k_cache, v_cache, gate, out, out_bf16, past_len, d_past_len,
-                M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
             return;
         }
         const int warps = M * n_q_heads;
@@ -2320,6 +2360,11 @@ void launch_mg_silu_mul(float* gate, const float* up, size_t n, cudaStream_t str
     mg_silu_mul_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(gate, up, n);
 }
 
+void launch_mg_silu_mul_f16(const float* gate, const float* up, __half* out_f16, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    mg_silu_mul_f16_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(gate, up, out_f16, n);
+}
+
 void launch_mg_scale_f32(float* x, float scale, size_t n, cudaStream_t stream) {
     if (n == 0) return;
     mg_scale_f32_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(x, scale, n);
@@ -2332,7 +2377,7 @@ void launch_mg_softcap_f32(float* logits, float softcap, int vocab_size, cudaStr
 
 void launch_mg_argmax_f32(const float* logits, int vocab_size, int32_t* d_argmax_out, cudaStream_t stream) {
     if (vocab_size <= 0) return;
-    mg_argmax_f32_kernel<<<1, 256, 0, stream>>>(logits, vocab_size, d_argmax_out);
+    mg_argmax_kernel<float><<<1, 256, 0, stream>>>(logits, vocab_size, d_argmax_out);
 }
 
 __global__ void mg_topk64_rows_f32_kernel(
@@ -2340,11 +2385,13 @@ __global__ void mg_topk64_rows_f32_kernel(
     int vocab_size,
     int32_t* __restrict__ d_argmax_out,
     int32_t* __restrict__ d_topk_ids_out,
-    float* __restrict__ d_topk_vals_out)
+    float* __restrict__ d_topk_vals_out,
+    int row_stride = 0)
 {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const float* row = logits + size_t(b) * size_t(vocab_size);
+    const int stride = (row_stride > 0) ? row_stride : vocab_size;
+    const float* row = logits + size_t(b) * size_t(stride);
 
     float lv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
     int32_t li[4] = {0, 0, 0, 0};
@@ -2405,17 +2452,22 @@ __global__ void mg_topk64_rows_f32_kernel(
     }
 }
 
-void launch_mg_argmax_rows_f32(const float* logits, int M, int vocab_size, int32_t* d_argmax_out, cudaStream_t stream) {
+void launch_mg_argmax_rows_f32(const float* logits, int M, int vocab_size, int32_t* d_argmax_out, cudaStream_t stream, int row_stride) {
     if (M <= 0 || vocab_size <= 0) return;
-    mg_argmax_f32_kernel<<<M, 256, 0, stream>>>(logits, vocab_size, d_argmax_out);
+    mg_argmax_kernel<float><<<M, 256, 0, stream>>>(logits, vocab_size, d_argmax_out, row_stride);
+}
+
+void launch_mg_argmax_rows_f16(const __half* logits, int M, int vocab_size, int32_t* d_argmax_out, cudaStream_t stream, int row_stride) {
+    if (M <= 0 || vocab_size <= 0) return;
+    mg_argmax_kernel<__half><<<M, 256, 0, stream>>>(logits, vocab_size, d_argmax_out, row_stride);
 }
 
 void launch_mg_topk64_rows_f32(
     const float* logits, int M, int vocab_size,
-    int32_t* d_argmax_out, int32_t* d_topk_ids_out, float* d_topk_vals_out, cudaStream_t stream)
+    int32_t* d_argmax_out, int32_t* d_topk_ids_out, float* d_topk_vals_out, cudaStream_t stream, int row_stride)
 {
     if (M <= 0 || vocab_size <= 0) return;
-    mg_topk64_rows_f32_kernel<<<M, 256, 0, stream>>>(logits, vocab_size, d_argmax_out, d_topk_ids_out, d_topk_vals_out);
+    mg_topk64_rows_f32_kernel<<<M, 256, 0, stream>>>(logits, vocab_size, d_argmax_out, d_topk_ids_out, d_topk_vals_out, row_stride);
 }
 
 void launch_mg_q_norm_rope_batched(

@@ -3,6 +3,8 @@
 #include "gguf_loader.hpp"
 
 #include <cstdint>
+#include <fstream>
+#include <json.hpp>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,6 +33,7 @@ struct MuseGlimmerConfig {
     int sliding_window            = 2048;
     float logit_scale             = 0.1961161345243454f; // 1 / sqrt(26)
     float final_logit_softcapping = 20.0f;
+    float qk_scale_factor         = 3.87f;
 
     int64_t bos_token_id          = 200000;
     int64_t eos_token_id          = 200001;
@@ -96,6 +99,68 @@ struct MuseGlimmerConfig {
             const bool swa = (l < static_cast<int>(swa_pat.size()))
                                  ? (swa_pat[static_cast<size_t>(l)] != 0)
                                  : ((l % 4) != 3);
+            c.is_swa_layer[static_cast<size_t>(l)] = swa ? 1 : 0;
+            if (swa) ++c.num_swa_layers;
+            else ++c.num_global_layers;
+        }
+        return c;
+    }
+
+    static MuseGlimmerConfig from_json(const std::string& model_dir) {
+        std::ifstream f(model_dir + "/config.json");
+        if (!f.is_open()) {
+            throw std::runtime_error("MuseGlimmerConfig: failed to open " + model_dir + "/config.json");
+        }
+        nlohmann::json root;
+        f >> root;
+        const auto& tc = root.contains("text_config") && root["text_config"].is_object()
+                             ? root["text_config"]
+                             : root;
+        MuseGlimmerConfig c;
+        c.num_layers              = tc.value("num_hidden_layers", c.num_layers);
+        c.hidden_size             = tc.value("hidden_size", c.hidden_size);
+        c.intermediate_size       = tc.value("intermediate_size", c.intermediate_size);
+        c.num_heads               = tc.value("num_attention_heads", c.num_heads);
+        c.num_kv_heads            = tc.value("num_key_value_heads", c.num_kv_heads);
+        c.head_dim                = tc.value("head_dim", c.head_dim);
+        c.vocab_size              = tc.value("vocab_size", c.vocab_size);
+        c.context_length          = tc.value("max_position_embeddings", c.context_length);
+
+        c.rope_dim                = c.head_dim;
+        if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
+            c.rope_theta = tc["rope_parameters"].value("rope_theta", c.rope_theta);
+        } else {
+            c.rope_theta = tc.value("rope_theta", c.rope_theta);
+        }
+        c.rope_theta_swa          = c.rope_theta;
+        if (tc.contains("layer_rope_theta") && tc["layer_rope_theta"].is_array()) {
+            for (const auto& v : tc["layer_rope_theta"]) {
+                if (v.is_number() && v.get<float>() > 0.0f) {
+                    c.rope_theta_swa = v.get<float>();
+                    break;
+                }
+            }
+        }
+        c.rms_norm_eps            = tc.value("rms_norm_eps", c.rms_norm_eps);
+
+        c.sliding_window          = tc.value("sliding_window", c.sliding_window);
+        c.logit_scale             = tc.value("output_multiplier", c.logit_scale);
+        c.final_logit_softcapping = tc.value("final_logit_softcapping", c.final_logit_softcapping);
+        c.qk_scale_factor         = tc.value("qk_scale_factor", c.qk_scale_factor);
+
+        c.bos_token_id            = tc.value("bos_token_id", c.bos_token_id);
+        c.eos_token_id            = tc.value("eos_token_id", c.eos_token_id);
+
+        c.is_swa_layer.resize(static_cast<size_t>(c.num_layers), 0);
+        c.num_swa_layers = 0;
+        c.num_global_layers = 0;
+        const bool has_lt = tc.contains("layer_types") && tc["layer_types"].is_array();
+        for (int l = 0; l < c.num_layers; ++l) {
+            bool swa = ((l % 4) != 3);
+            if (has_lt && l < static_cast<int>(tc["layer_types"].size()) &&
+                tc["layer_types"][static_cast<size_t>(l)].is_string()) {
+                swa = (tc["layer_types"][static_cast<size_t>(l)].get<std::string>() == "sliding_attention");
+            }
             c.is_swa_layer[static_cast<size_t>(l)] = swa ? 1 : 0;
             if (swa) ++c.num_swa_layers;
             else ++c.num_global_layers;

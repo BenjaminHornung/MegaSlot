@@ -1,6 +1,7 @@
 #include "muse_glimmer_engine.hpp"
 #include "ggml_quants.cuh"
 #include "inkling2_config.hpp"
+#include "kernel_contract.cuh"
 #include "muse_glimmer_kernels.cuh"
 #include "safetensors_loader.hpp"
 
@@ -17,6 +18,15 @@
 
 namespace hf {
 namespace muse_glimmer {
+
+namespace {
+
+__global__ void mg_f32_to_f16_kernel(const float* __restrict__ in, __half* __restrict__ out, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half(in[i]);
+}
+
+} // namespace
 
 MuseGlimmerEngine::~MuseGlimmerEngine() {
     release();
@@ -55,11 +65,56 @@ void MuseGlimmerEngine::release() {
         cudaStreamDestroy(stream_);
         stream_ = nullptr;
     }
+    d_exl3_x_f16_ = nullptr;
+    d_exl3_scratch_ = nullptr;
     arena_.release();
     layers_.clear();
     history_ids_.clear();
     cur_pos_ = 0;
+    is_exl3_ = false;
     initialized_ = false;
+}
+
+void MuseGlimmerEngine::linear_f32(const QuantWeight& w, const float* d_x, float* d_y, int M) {
+    if (w.is_exl3) {
+        const size_t n = static_cast<size_t>(M) * static_cast<size_t>(w.cols);
+        const int blocks = static_cast<int>((n + 255) / 256);
+        mg_f32_to_f16_kernel<<<blocks, 256, 0, stream_>>>(d_x, d_exl3_x_f16_, n);
+        launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, w.exl3, d_y, nullptr, M, stream_);
+        return;
+    }
+    ggml_q::launch_ggml_linear(w.type, w.ptr, d_x, d_y, M, w.rows, w.cols,
+                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+}
+
+void MuseGlimmerEngine::output_exl3_logits_to(const float* d_x_norm, float* d_logits_out, int B, cudaStream_t stream) {
+    cudaStream_t s = stream ? stream : stream_;
+    const size_t n = static_cast<size_t>(B) * static_cast<size_t>(w_output_.cols);
+    const int blocks = static_cast<int>((n + 255) / 256);
+    mg_f32_to_f16_kernel<<<blocks, 256, 0, s>>>(d_x_norm, d_exl3_x_f16_, n);
+    launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, w_output_.exl3, d_logits_out, nullptr, B, s);
+}
+
+void MuseGlimmerEngine::output_exl3_logits_f16_to(const float* d_x_norm, __half* d_logits_out, int B, cudaStream_t stream) {
+    cudaStream_t s = stream ? stream : stream_;
+    const size_t n = static_cast<size_t>(B) * static_cast<size_t>(w_output_.cols);
+    const int blocks = static_cast<int>((n + 255) / 256);
+    mg_f32_to_f16_kernel<<<blocks, 256, 0, s>>>(d_x_norm, d_exl3_x_f16_, n);
+    launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, w_output_.exl3, nullptr, d_logits_out, B, s);
+}
+
+void MuseGlimmerEngine::output_logits_f32(const float* d_x_norm, int B) {
+    if (w_output_.is_exl3) {
+        linear_f32(w_output_, d_x_norm, d_logits_, B);
+        return;
+    }
+    if (B == 1) {
+        ggml_q::launch_ggml_gemv_f32(w_output_.type, w_output_.ptr, d_x_norm, d_logits_,
+                                     cfg_.vocab_size, cfg_.hidden_size, stream_);
+        return;
+    }
+    ggml_q::launch_ggml_linear(w_output_.type, w_output_.ptr, d_x_norm, d_logits_, B, cfg_.vocab_size, cfg_.hidden_size,
+                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
 }
 
 MuseGlimmerEngine::QuantWeight MuseGlimmerEngine::upload_tensor(const std::string& name, int rows, int cols) {
@@ -101,13 +156,27 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     cublasSetStream(cublas_, stream_);
 
     const std::string resolved = resolve_inkling2_model_path(model_path);
-    gguf_.open(resolved);
-    cfg_ = MuseGlimmerConfig::from_gguf(gguf_);
-
-    if (const char* env_neox = std::getenv("NEFON_MUSE_ROPE_NEOX"); env_neox && env_neox[0] == '1') {
-        rope_neox_ = true;
+    const bool is_gguf = (resolved.size() >= 5 && resolved.compare(resolved.size() - 5, 5, ".gguf") == 0);
+    SafetensorsLoader st;
+    int lm_head_rows = 0;
+    if (is_gguf) {
+        is_exl3_ = false;
+        gguf_.open(resolved);
+        cfg_ = MuseGlimmerConfig::from_gguf(gguf_);
+        lm_head_rows = cfg_.vocab_size;
     } else {
-        rope_neox_ = false;
+        is_exl3_ = true;
+        cfg_ = MuseGlimmerConfig::from_json(resolved);
+        st.open_directory(resolved);
+        lm_head_rows = st.has_tensor("lm_head.svh")
+                           ? static_cast<int>(st.get_info("lm_head.svh").shape.at(0))
+                           : cfg_.vocab_size;
+    }
+
+    if (const char* env_neox = std::getenv("NEFON_MUSE_ROPE_NEOX")) {
+        rope_neox_ = (env_neox[0] == '1');
+    } else {
+        rope_neox_ = is_exl3_;
     }
     use_m1_graph_ = (std::getenv("NEFON_MUSE_NO_GRAPH") == nullptr);
     kv_int8_ = opt.kv_int8 || (std::getenv("NEFON_MUSE_KV_INT8") != nullptr);
@@ -122,7 +191,13 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
 
     max_seq_len_ = std::min(opt.max_seq_len > 0 ? opt.max_seq_len : 32768, cfg_.context_length);
     max_seq_len_ = (max_seq_len_ + 31) & ~31;
-    max_chunk_   = std::clamp(opt.prefill_chunk > 0 ? opt.prefill_chunk : 1024, 1, std::min(2048, max_seq_len_));
+    int req_chunk = opt.prefill_chunk;
+    if (req_chunk <= 0) {
+        if (const char* env_pc = std::getenv("HF_PREFILL_CHUNK")) {
+            req_chunk = std::atoi(env_pc);
+        }
+    }
+    max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : 1024, 1, std::min(2048, max_seq_len_));
     swa_cap_     = std::min(cfg_.sliding_window > 0 ? (cfg_.sliding_window + 32) : 2080, max_seq_len_);
     max_batch_slots_ = std::clamp(opt.max_batch_slots, 1, 32);
     if (const char* mb_env = std::getenv("NEFON_MUSE_MAX_BATCH")) {
@@ -134,12 +209,25 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     slot_photon_l02_pos_.assign(size_t(max_batch_slots_), 0);
 
     size_t weight_bytes = 0;
-    for (const auto& kv : gguf_.tensors()) {
-        size_t sz = kv.second.nbytes;
-        if (kv.second.type != uint32_t(GgmlType::F32) && kv.first.find("norm") != std::string::npos) {
-            sz = size_t(cfg_.hidden_size) * sizeof(float);
+    if (is_exl3_) {
+        for (const auto& kv : st.tensors()) {
+            if (kv.first.rfind("model.vision_tower.", 0) == 0) continue;
+            if (kv.first.size() >= 5 && kv.first.compare(kv.first.size() - 5, 5, ".mul1") == 0) continue;
+            size_t sz = kv.second.nbytes;
+            if (kv.first.find("norm.weight") != std::string::npos) {
+                sz = size_t(cfg_.hidden_size) * sizeof(float);
+            }
+            weight_bytes += std::max<size_t>(sz, 4096) + 512;
         }
-        weight_bytes += std::max<size_t>(sz, 4096) + 512;
+        weight_bytes += 2ULL * (size_t(cfg_.head_dim) * sizeof(float) + 512);
+    } else {
+        for (const auto& kv : gguf_.tensors()) {
+            size_t sz = kv.second.nbytes;
+            if (kv.second.type != uint32_t(GgmlType::F32) && kv.first.find("norm") != std::string::npos) {
+                sz = size_t(cfg_.hidden_size) * sizeof(float);
+            }
+            weight_bytes += std::max<size_t>(sz, 4096) + 512;
+        }
     }
 
     const size_t kv_dim = size_t(cfg_.kv_dim());
@@ -153,15 +241,24 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     const int QD = cfg_.q_dim();
     const int KVD = cfg_.kv_dim();
     const int max_act = std::max({H, QD, FF});
-    w_bf16_elems_ = 8ULL << 20;
+    w_bf16_elems_ = is_exl3_ ? 0ULL : (8ULL << 20);
 
     const size_t partial_elems = 16ULL * size_t(cfg_.num_heads) * 32ULL * size_t(cfg_.head_dim + 2);
-    const size_t logits_elems = size_t(std::max(16, max_batch_slots_)) * size_t(cfg_.vocab_size);
+    const int logits_stride = std::max(cfg_.vocab_size, lm_head_rows);
+    const size_t logits_elems = size_t(std::max(16, max_batch_slots_)) * size_t(logits_stride);
+    const size_t exl3_scratch_bytes = is_exl3_
+        ? ((64ULL << 20) + size_t(max_chunk_) * size_t(max_act) * sizeof(__half) + 4096ULL)
+        : 0ULL;
+    const size_t ggml_scratch_bytes = is_exl3_
+        ? 0ULL
+        : ((2ULL * size_t(max_chunk_) * size_t(max_act) + w_bf16_elems_) * sizeof(__nv_bfloat16) +
+           32ULL * size_t(max_act) + 64ULL * size_t(max_act / 32 + 1) * sizeof(float));
     const size_t scratch_bytes =
         size_t(max_chunk_) * (3ULL * H + 3ULL * QD + 2ULL * KVD + 2ULL * FF) * sizeof(float) +
         (logits_elems + partial_elems) * sizeof(float) +
         size_t(max_chunk_ + 16) * sizeof(int32_t) +
-        (2ULL * size_t(max_chunk_) * size_t(max_act) + w_bf16_elems_) * sizeof(__nv_bfloat16) +
+        ggml_scratch_bytes +
+        exl3_scratch_bytes +
         (18ULL << 20);
 
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
@@ -228,37 +325,140 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
 
     arena_.init(device_id_, arena_bytes);
 
-    w_embd_     = upload_tensor("token_embd.weight", cfg_.vocab_size, H);
-    w_output_   = gguf_.has_tensor("output.weight")
-                      ? upload_tensor("output.weight", cfg_.vocab_size, H)
-                      : w_embd_;
-    w_out_norm_ = upload_f32_required("output_norm.weight", size_t(H));
-
     layers_.resize(size_t(cfg_.num_layers));
     int swa_ord = 0;
     int global_ord = 0;
 
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        auto& lw = layers_[size_t(l)];
-        const std::string p = "blk." + std::to_string(l) + ".";
-        lw.is_swa = cfg_.is_swa(l);
-        lw.cache_ord = lw.is_swa ? swa_ord++ : global_ord++;
+    if (is_exl3_) {
+        auto upload_st_raw = [&](const std::string& name, size_t expected_bytes) -> void* {
+            const auto& info = st.get_info(name);
+            if (expected_bytes > 0 && info.nbytes != expected_bytes) {
+                throw std::runtime_error("MuseGlimmerEngine EXL3: size mismatch for " + name);
+            }
+            void* dst = arena_.alloc(info.nbytes, "mg_weight", 256);
+            st.copy_to_gpu(name, dst, info.nbytes, stream_);
+            return dst;
+        };
+        auto upload_st_f32_norm = [&](const std::string& name, size_t expected_elems, bool add_one) -> float* {
+            const auto& info = st.get_info(name);
+            std::vector<float> tmp(expected_elems);
+            if (info.dtype == "F32") {
+                std::memcpy(tmp.data(), st.raw_ptr(name), expected_elems * sizeof(float));
+            } else if (info.dtype == "BF16") {
+                const uint16_t* p = static_cast<const uint16_t*>(st.raw_ptr(name));
+                for (size_t i = 0; i < expected_elems; ++i) {
+                    uint32_t u = uint32_t(p[i]) << 16;
+                    std::memcpy(&tmp[i], &u, 4);
+                }
+            } else if (info.dtype == "F16") {
+                const __half* p = static_cast<const __half*>(st.raw_ptr(name));
+                for (size_t i = 0; i < expected_elems; ++i) tmp[i] = __half2float(p[i]);
+            } else {
+                throw std::runtime_error("MuseGlimmerEngine EXL3: unsupported norm dtype " + info.dtype + " for " + name);
+            }
+            if (add_one) {
+                for (size_t i = 0; i < expected_elems; ++i) tmp[i] += 1.0f;
+            }
+            float* dst = arena_.alloc_typed<float>(expected_elems, "mg_norm", 256);
+            HF_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), expected_elems * sizeof(float), cudaMemcpyHostToDevice));
+            return dst;
+        };
+        auto upload_st_exl3 = [&](const std::string& prefix, int in_feat, int out_feat_expected, bool allow_padded_out) -> QuantWeight {
+            const auto& tinfo = st.get_info(prefix + ".trellis");
+            if (tinfo.shape.size() != 3) {
+                throw std::runtime_error("MuseGlimmerEngine EXL3: expected 3D trellis for " + prefix);
+            }
+            const int bits = static_cast<int>(tinfo.shape[2] / 16);
+            const int actual_in = static_cast<int>(tinfo.shape[0] * 16);
+            const int actual_out = static_cast<int>(tinfo.shape[1] * 16);
+            if (actual_in != in_feat || (!allow_padded_out && actual_out != out_feat_expected) ||
+                (allow_padded_out && actual_out < out_feat_expected)) {
+                throw std::runtime_error("MuseGlimmerEngine EXL3: shape mismatch for " + prefix);
+            }
+            const uint32_t mul1 = *static_cast<const uint32_t*>(st.raw_ptr(prefix + ".mul1"));
+            if (mul1 != 0x83DCD12Du) {
+                throw std::runtime_error("MuseGlimmerEngine EXL3: unsupported mul1 codebook in " + prefix);
+            }
+            QuantWeight qw;
+            qw.is_exl3 = true;
+            qw.rows = actual_out;
+            qw.cols = actual_in;
+            qw.exl3.trellis = static_cast<const uint16_t*>(upload_st_raw(prefix + ".trellis", 0));
+            qw.exl3.suh     = static_cast<const half*>(upload_st_raw(prefix + ".suh", size_t(actual_in) * sizeof(half)));
+            qw.exl3.svh     = static_cast<const half*>(upload_st_raw(prefix + ".svh", size_t(actual_out) * sizeof(half)));
+            qw.exl3.in_features  = actual_in;
+            qw.exl3.out_features = actual_out;
+            qw.exl3.bits         = bits;
+            return qw;
+        };
 
-        lw.attn_norm      = upload_f32_required(p + "attn_norm.weight", size_t(H));
-        lw.post_attn_norm = upload_f32_required(p + "post_attention_norm.weight", size_t(H));
-        lw.ffn_norm       = upload_f32_required(p + "ffn_norm.weight", size_t(H));
-        lw.post_ffw_norm  = upload_f32_required(p + "post_ffw_norm.weight", size_t(H));
-        lw.q_norm         = upload_f32_required(p + "attn_q_norm.weight", size_t(cfg_.head_dim));
-        lw.k_norm         = upload_f32_required(p + "attn_k_norm.weight", size_t(cfg_.head_dim));
+        void* emb_ptr = upload_st_raw("model.language_model.embed_tokens.weight", size_t(cfg_.vocab_size) * size_t(H) * 2ULL);
+        w_embd_     = QuantWeight{emb_ptr, uint32_t(GgmlType::BF16), cfg_.vocab_size, H};
+        w_output_   = upload_st_exl3("lm_head", H, cfg_.vocab_size, true);
+        w_out_norm_ = upload_st_f32_norm("model.language_model.norm.weight", size_t(H), false);
 
-        lw.wq       = upload_tensor(p + "attn_q.weight", QD, H);
-        lw.wk       = upload_tensor(p + "attn_k.weight", KVD, H);
-        lw.wv       = upload_tensor(p + "attn_v.weight", KVD, H);
-        lw.wgate    = upload_tensor(p + "attn_gate.weight", QD, H);
-        lw.wo       = upload_tensor(p + "attn_output.weight", H, QD);
-        lw.ffn_gate = upload_tensor(p + "ffn_gate.weight", FF, H);
-        lw.ffn_up   = upload_tensor(p + "ffn_up.weight", FF, H);
-        lw.ffn_down = upload_tensor(p + "ffn_down.weight", H, FF);
+        std::vector<float> qn_host(size_t(cfg_.head_dim), cfg_.qk_scale_factor);
+        std::vector<float> kn_host(size_t(cfg_.head_dim), 1.0f);
+        float* d_const_q_norm = arena_.alloc_typed<float>(size_t(cfg_.head_dim), "mg_qnorm_const", 256);
+        float* d_const_k_norm = arena_.alloc_typed<float>(size_t(cfg_.head_dim), "mg_knorm_const", 256);
+        HF_CUDA_CHECK(cudaMemcpy(d_const_q_norm, qn_host.data(), size_t(cfg_.head_dim) * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_const_k_norm, kn_host.data(), size_t(cfg_.head_dim) * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            auto& lw = layers_[size_t(l)];
+            const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+            lw.is_swa = cfg_.is_swa(l);
+            lw.cache_ord = lw.is_swa ? swa_ord++ : global_ord++;
+
+            lw.attn_norm      = upload_st_f32_norm(p + "input_layernorm.weight", size_t(H), true);
+            lw.post_attn_norm = upload_st_f32_norm(p + "post_attention_layernorm.weight", size_t(H), true);
+            lw.ffn_norm       = upload_st_f32_norm(p + "pre_feedforward_layernorm.weight", size_t(H), true);
+            lw.post_ffw_norm  = upload_st_f32_norm(p + "post_feedforward_layernorm.weight", size_t(H), true);
+            lw.q_norm = st.has_tensor(p + "self_attn.q_norm.weight")
+                            ? upload_st_f32_norm(p + "self_attn.q_norm.weight", size_t(cfg_.head_dim), false)
+                            : d_const_q_norm;
+            lw.k_norm = st.has_tensor(p + "self_attn.k_norm.weight")
+                            ? upload_st_f32_norm(p + "self_attn.k_norm.weight", size_t(cfg_.head_dim), false)
+                            : d_const_k_norm;
+
+            lw.wq       = upload_st_exl3(p + "self_attn.q_proj", H, QD, false);
+            lw.wk       = upload_st_exl3(p + "self_attn.k_proj", H, KVD, false);
+            lw.wv       = upload_st_exl3(p + "self_attn.v_proj", H, KVD, false);
+            lw.wgate    = upload_st_exl3(p + "self_attn.gate_proj", H, QD, false);
+            lw.wo       = upload_st_exl3(p + "self_attn.o_proj", QD, H, false);
+            lw.ffn_gate = upload_st_exl3(p + "mlp.gate_proj", H, FF, false);
+            lw.ffn_up   = upload_st_exl3(p + "mlp.up_proj", H, FF, false);
+            lw.ffn_down = upload_st_exl3(p + "mlp.down_proj", FF, H, false);
+        }
+    } else {
+        w_embd_     = upload_tensor("token_embd.weight", cfg_.vocab_size, H);
+        w_output_   = gguf_.has_tensor("output.weight")
+                          ? upload_tensor("output.weight", cfg_.vocab_size, H)
+                          : w_embd_;
+        w_out_norm_ = upload_f32_required("output_norm.weight", size_t(H));
+
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            auto& lw = layers_[size_t(l)];
+            const std::string p = "blk." + std::to_string(l) + ".";
+            lw.is_swa = cfg_.is_swa(l);
+            lw.cache_ord = lw.is_swa ? swa_ord++ : global_ord++;
+
+            lw.attn_norm      = upload_f32_required(p + "attn_norm.weight", size_t(H));
+            lw.post_attn_norm = upload_f32_required(p + "post_attention_norm.weight", size_t(H));
+            lw.ffn_norm       = upload_f32_required(p + "ffn_norm.weight", size_t(H));
+            lw.post_ffw_norm  = upload_f32_required(p + "post_ffw_norm.weight", size_t(H));
+            lw.q_norm         = upload_f32_required(p + "attn_q_norm.weight", size_t(cfg_.head_dim));
+            lw.k_norm         = upload_f32_required(p + "attn_k_norm.weight", size_t(cfg_.head_dim));
+
+            lw.wq       = upload_tensor(p + "attn_q.weight", QD, H);
+            lw.wk       = upload_tensor(p + "attn_k.weight", KVD, H);
+            lw.wv       = upload_tensor(p + "attn_v.weight", KVD, H);
+            lw.wgate    = upload_tensor(p + "attn_gate.weight", QD, H);
+            lw.wo       = upload_tensor(p + "attn_output.weight", H, QD);
+            lw.ffn_gate = upload_tensor(p + "ffn_gate.weight", FF, H);
+            lw.ffn_up   = upload_tensor(p + "ffn_up.weight", FF, H);
+            lw.ffn_down = upload_tensor(p + "ffn_down.weight", H, FF);
+        }
     }
 
     const size_t global_pool_tokens = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
@@ -298,17 +498,22 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     d_v_        = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(KVD), "mg_v", 256);
     d_ffn_gate_ = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(FF), "mg_fgate", 256);
     d_ffn_up_   = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(FF), "mg_fup", 256);
-    d_logits_   = arena_.alloc_typed<float>(size_t(std::max(16, max_batch_slots_)) * size_t(cfg_.vocab_size), "mg_logits", 256);
+    d_logits_   = arena_.alloc_typed<float>(logits_elems, "mg_logits", 256);
 
-    d_x_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * size_t(max_act), "mg_xbf16", 256);
-    d_y_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * size_t(max_act), "mg_ybf16", 256);
-    d_w_bf16_   = arena_.alloc_typed<__nv_bfloat16>(w_bf16_elems_, "mg_wbf16", 256);
-    d_x_i8_     = arena_.alloc_typed<int8_t>(16ULL * size_t(max_act), "mg_xi8", 256);
-    d_y_i8_     = arena_.alloc_typed<int8_t>(16ULL * size_t(max_act), "mg_yi8", 256);
-    d_x_scale_  = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_xs", 256);
-    d_x_sum_    = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_xsum", 256);
-    d_y_scale_  = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_ys", 256);
-    d_y_sum_    = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_ysum", 256);
+    if (is_exl3_) {
+        d_exl3_x_f16_   = arena_.alloc_typed<__half>(size_t(max_chunk_) * size_t(max_act), "mg_exl3_xf16", 256);
+        d_exl3_scratch_ = arena_.alloc(64ULL << 20, "mg_exl3_scratch", 256);
+    } else {
+        d_x_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * size_t(max_act), "mg_xbf16", 256);
+        d_y_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * size_t(max_act), "mg_ybf16", 256);
+        d_w_bf16_   = arena_.alloc_typed<__nv_bfloat16>(w_bf16_elems_, "mg_wbf16", 256);
+        d_x_i8_     = arena_.alloc_typed<int8_t>(16ULL * size_t(max_act), "mg_xi8", 256);
+        d_y_i8_     = arena_.alloc_typed<int8_t>(16ULL * size_t(max_act), "mg_yi8", 256);
+        d_x_scale_  = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_xs", 256);
+        d_x_sum_    = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_xsum", 256);
+        d_y_scale_  = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_ys", 256);
+        d_y_sum_    = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_ysum", 256);
+    }
 
     if (lora_r > 0) {
         lora_rank_ = lora_r;
@@ -853,7 +1058,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
                                                         d_x_bf16_, d_k_, d_v_, M, KVD, H,
                                                         d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
             }
-        } else if (M >= 16) {
+        } else if (!is_exl3_ && M >= 16) {
             launch_mg_rmsnorm_bf16(d_x_, lw.attn_norm, d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_);
             ggml_q::launch_ggml_linear_pair_bf16_in(lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
                                                     d_x_bf16_, d_q_, d_gate_, M, QD, H,
@@ -861,20 +1066,22 @@ int32_t MuseGlimmerEngine::forward_chunk(
             ggml_q::launch_ggml_linear_pair_bf16_in(lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
                                                     d_x_bf16_, d_k_, d_v_, M, KVD, H,
                                                     d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        } else if (is_exl3_) {
+            launch_mg_rmsnorm_f16(d_x_, lw.attn_norm, d_exl3_x_f16_, M, H, cfg_.rms_norm_eps, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wq.exl3, d_q_, nullptr, M, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wk.exl3, d_k_, nullptr, M, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wv.exl3, d_v_, nullptr, M, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wgate.exl3, d_gate_, nullptr, M, stream_);
         } else {
             launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, M, H, cfg_.rms_norm_eps, stream_);
-            ggml_q::launch_ggml_linear(lw.wq.type, lw.wq.ptr, d_x_norm_, d_q_, M, QD, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.wk.type, lw.wk.ptr, d_x_norm_, d_k_, M, KVD, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.wv.type, lw.wv.ptr, d_x_norm_, d_v_, M, KVD, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.wgate.type, lw.wgate.ptr, d_x_norm_, d_gate_, M, QD, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            linear_f32(lw.wq, d_x_norm_, d_q_, M);
+            linear_f32(lw.wk, d_x_norm_, d_k_, M);
+            linear_f32(lw.wv, d_x_norm_, d_v_, M);
+            linear_f32(lw.wgate, d_x_norm_, d_gate_, M);
         }
 
         if (lora_rank_ > 0 && (lw.lora_q.A || lw.lora_k.A || lw.lora_v.A)) {
-            if (use_q8in || M >= 16) launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, M, H, cfg_.rms_norm_eps, stream_);
+            if (is_exl3_ || use_q8in || (!is_exl3_ && M >= 16)) launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, M, H, cfg_.rms_norm_eps, stream_);
             apply_lora(lw.lora_q, d_x_norm_, d_q_, QD, H);
             apply_lora(lw.lora_k, d_x_norm_, d_k_, KVD, H);
             apply_lora(lw.lora_v, d_x_norm_, d_v_, KVD, H);
@@ -919,8 +1126,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
                     launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
                     ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, M, H, QD, stream_);
                 } else {
-                    ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, M, H, QD,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    linear_f32(lw.wo, d_attn_out_, d_res_, M);
                 }
             } else {
                 launch_mg_kv_norm_rope_store_i8(d_k_, d_v_, lw.k_norm, kc, vc, ks, vs, past_len, M, HKV, D,
@@ -937,18 +1143,23 @@ int32_t MuseGlimmerEngine::forward_chunk(
                     } else {
                         launch_mg_gqa_attention_i8(d_q_, kc, vc, ks, vs, d_attn_out_, past_len, M, HQ, HKV, D,
                                                    lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                                   d_gate_, (M <= 16) ? d_attn_partial_ : nullptr, d_past_len, d_x_bf16_, page_table);
+                                                   d_gate_, (M <= 16) ? d_attn_partial_ : nullptr, d_past_len,
+                                                   is_exl3_ ? nullptr : d_x_bf16_, page_table,
+                                                   is_exl3_ ? d_exl3_x_f16_ : nullptr);
                         if (do_prof) cudaEventRecord(ev2, stream_);
-                        ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, M, H, QD,
-                                                           d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                        if (is_exl3_) {
+                            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
+                        } else {
+                            ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, M, H, QD,
+                                                               d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                        }
                     }
                 } else {
                     launch_mg_gqa_attention_i8(d_q_, kc, vc, ks, vs, d_attn_out_, past_len, M, HQ, HKV, D,
                                                lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                                d_gate_, (M == 1) ? d_attn_partial_ : nullptr, d_past_len, nullptr, page_table);
                     if (do_prof) cudaEventRecord(ev2, stream_);
-                    ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, M, H, QD,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    linear_f32(lw.wo, d_attn_out_, d_res_, M);
                 }
             }
         } else {
@@ -968,8 +1179,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
                     launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
                     ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, M, H, QD, stream_);
                 } else {
-                    ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, M, H, QD,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    linear_f32(lw.wo, d_attn_out_, d_res_, M);
                 }
             } else {
                 launch_mg_kv_norm_rope_store(d_k_, d_v_, lw.k_norm, k_cache, v_cache, past_len, M, HKV, D,
@@ -979,15 +1189,20 @@ int32_t MuseGlimmerEngine::forward_chunk(
                 if (M > 1 && HQ / HKV == 16 && D == 128) {
                     launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, M, HQ, HKV, D,
                                             lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                            d_gate_, (M <= 16) ? d_attn_partial_ : nullptr, d_past_len, d_x_bf16_, page_table);
-                    ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, M, H, QD,
-                                                       d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                                            d_gate_, (M <= 16) ? d_attn_partial_ : nullptr, d_past_len,
+                                            is_exl3_ ? nullptr : d_x_bf16_, page_table,
+                                            is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                    if (is_exl3_) {
+                        launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
+                    } else {
+                        ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, M, H, QD,
+                                                           d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    }
                 } else {
                     launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, M, HQ, HKV, D,
                                             lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                             d_gate_, (M == 1) ? d_attn_partial_ : nullptr, d_past_len, nullptr, page_table);
-                    ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, M, H, QD,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    linear_f32(lw.wo, d_attn_out_, d_res_, M);
                 }
             }
         }
@@ -1031,15 +1246,18 @@ int32_t MuseGlimmerEngine::forward_chunk(
                 ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, M, H, FF,
                                            d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
             }
+        } else if (is_exl3_) {
+            launch_mg_rmsnorm_f16(d_x_, lw.ffn_norm, d_exl3_x_f16_, M, H, cfg_.rms_norm_eps, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, d_ffn_gate_, nullptr, M, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, d_ffn_up_, nullptr, M, stream_);
+            launch_mg_silu_mul_f16(d_ffn_gate_, d_ffn_up_, d_exl3_x_f16_, size_t(M) * size_t(FF), stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_down.exl3, d_res_, nullptr, M, stream_);
         } else {
             launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, M, H, cfg_.rms_norm_eps, stream_);
-            ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_x_norm_, d_ffn_gate_, M, FF, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.ffn_up.type, lw.ffn_up.ptr, d_x_norm_, d_ffn_up_, M, FF, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            linear_f32(lw.ffn_gate, d_x_norm_, d_ffn_gate_, M);
+            linear_f32(lw.ffn_up, d_x_norm_, d_ffn_up_, M);
             launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(M) * size_t(FF), stream_);
-            ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, M, H, FF,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            linear_f32(lw.ffn_down, d_ffn_gate_, d_res_, M);
         }
         launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_ffw_norm, M, H, cfg_.rms_norm_eps, stream_);
         if (do_prof) {
@@ -1085,8 +1303,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
     }
 
     if (h_logits_out != nullptr) {
-        ggml_q::launch_ggml_gemv_f32(w_output_.type, w_output_.ptr, d_x_norm_, d_logits_,
-                                     cfg_.vocab_size, H, stream_);
+        output_logits_f32(d_x_norm_, 1);
         if (cfg_.final_logit_softcapping > 0.0f) {
             launch_mg_softcap_f32(d_logits_, cfg_.final_logit_softcapping, cfg_.vocab_size, stream_);
         }
@@ -1104,8 +1321,13 @@ int32_t MuseGlimmerEngine::forward_chunk(
         return best_id;
     }
 
-    ggml_q::launch_ggml_gemv_argmax_f32(w_output_.type, w_output_.ptr, d_x_norm_, d_logits_,
-                                        d_argmax_, cfg_.vocab_size, H, stream_);
+    if (w_output_.is_exl3) {
+        output_exl3_logits_f16_to(d_x_norm_, reinterpret_cast<__half*>(d_logits_), 1);
+        launch_mg_argmax_rows_f16(reinterpret_cast<const __half*>(d_logits_), 1, cfg_.vocab_size, d_argmax_, stream_, logits_stride());
+    } else {
+        ggml_q::launch_ggml_gemv_argmax_f32(w_output_.type, w_output_.ptr, d_x_norm_, d_logits_,
+                                            d_argmax_, cfg_.vocab_size, H, stream_);
+    }
     int32_t h_argmax = 0;
     HF_CUDA_CHECK(cudaMemcpyAsync(&h_argmax, d_argmax_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -1141,11 +1363,10 @@ void MuseGlimmerEngine::verify_block_impl(
             if (cfg_.logit_scale != 1.0f && cfg_.logit_scale > 0.0f) {
                 launch_mg_scale_f32(d_x_norm_, cfg_.logit_scale, size_t(B) * size_t(H), stream_);
             }
-            ggml_q::launch_ggml_linear(w_output_.type, w_output_.ptr, d_x_norm_, d_logits_, B, V, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            output_logits_f32(d_x_norm_, B);
         }
         if ((want_topk || h_logits_all != nullptr) && cfg_.final_logit_softcapping > 0.0f) {
-            launch_mg_softcap_f32(d_logits_, cfg_.final_logit_softcapping, B * V, stream_);
+            launch_mg_softcap_f32(d_logits_, cfg_.final_logit_softcapping, B * logits_stride(), stream_);
         }
     };
 
@@ -1176,9 +1397,9 @@ void MuseGlimmerEngine::verify_block_impl(
             forward_chunk(nullptr, B, false, nullptr, d_taps_out, kTapLayers, d_taps_out ? 5 : 0, 0, nullptr, d_cur_pos_);
             run_out_proj(true);
             if (want_topk) {
-                launch_mg_topk64_rows_f32(d_logits_, B, V, d_argmax_, d_topk_ids_, d_topk_vals_, stream_);
+                launch_mg_topk64_rows_f32(d_logits_, B, V, d_argmax_, d_topk_ids_, d_topk_vals_, stream_, logits_stride());
             } else {
-                launch_mg_argmax_rows_f32(d_logits_, B, V, d_argmax_, stream_);
+                launch_mg_argmax_rows_f32(d_logits_, B, V, d_argmax_, stream_, logits_stride());
             }
             HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
             HF_CUDA_CHECK(cudaGraphInstantiate(&g_exec, graph, nullptr, nullptr, 0));
@@ -1202,7 +1423,7 @@ void MuseGlimmerEngine::verify_block_impl(
     run_out_proj(B >= 4 && B <= 16);
 
     if (want_topk) {
-        launch_mg_topk64_rows_f32(d_logits_, B, V, d_argmax_, d_topk_ids_, d_topk_vals_, stream_);
+        launch_mg_topk64_rows_f32(d_logits_, B, V, d_argmax_, d_topk_ids_, d_topk_vals_, stream_, logits_stride());
         if (h_argmax_all != nullptr) {
             HF_CUDA_CHECK(cudaMemcpyAsync(h_argmax_all, d_argmax_, size_t(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         }
@@ -1210,8 +1431,16 @@ void MuseGlimmerEngine::verify_block_impl(
         HF_CUDA_CHECK(cudaMemcpyAsync(h_topk_vals, d_topk_vals_, size_t(B) * 64ULL * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     } else if (h_logits_all != nullptr) {
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_logits_all, d_logits_, size_t(B) * size_t(V) * sizeof(float),
-                                      cudaMemcpyDeviceToHost, stream_));
+        const int lstride = logits_stride();
+        if (lstride != V && B > 1) {
+            HF_CUDA_CHECK(cudaMemcpy2DAsync(h_logits_all, size_t(V) * sizeof(float),
+                                            d_logits_, size_t(lstride) * sizeof(float),
+                                            size_t(V) * sizeof(float), size_t(B),
+                                            cudaMemcpyDeviceToHost, stream_));
+        } else {
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_logits_all, d_logits_, size_t(B) * size_t(V) * sizeof(float),
+                                          cudaMemcpyDeviceToHost, stream_));
+        }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
         if (h_argmax_all != nullptr) {
             for (int b = 0; b < B; ++b) {
@@ -1225,7 +1454,7 @@ void MuseGlimmerEngine::verify_block_impl(
             }
         }
     } else if (h_argmax_all != nullptr) {
-        launch_mg_argmax_rows_f32(d_logits_, B, V, d_argmax_, stream_);
+        launch_mg_argmax_rows_f32(d_logits_, B, V, d_argmax_, stream_, logits_stride());
         HF_CUDA_CHECK(cudaMemcpyAsync(h_argmax_all, d_argmax_, size_t(B) * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost, stream_));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -1285,7 +1514,7 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
         }
 
         const int C = (photon_compress_ >= 2) ? photon_compress_
-                    : (dense_large ? ((num_tokens >= 49152) ? 8 : 4)
+                    : (dense_large ? ((num_tokens >= 49152) ? 16 : 8)
                                    : ((num_tokens >= 32768) ? 32 : ((num_tokens >= 4096) ? 16 : 8)));
         const int cap_head = dense_large ? 1024 : 256;
         const int cap_tail = dense_large ? 4096 : std::min(2048, std::max(256, num_tokens / 4));
@@ -1306,30 +1535,43 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                     ++freq[h_tokens[head + i]];
                 }
                 is_salient.assign(static_cast<size_t>(n_win), 0);
-                const int max_salient_wins = dense_large ? std::max(4, n_win / 8) : std::max(2, 256 / C);
+                // Group into contiguous 256-token macro-blocks for dense_large so we never fragment
+                // prefill into hundreds of tiny M=4/M=8 forward_chunk calls.
+                const int group_wins = dense_large ? std::max(1, 256 / C) : 1;
+                const int n_groups = (n_win + group_wins - 1) / group_wins;
+                const int max_groups = dense_large ? std::min(8, std::max(2, n_groups / 8)) : std::max(2, 256 / C);
                 std::vector<std::pair<float, int>> scored;
-                scored.reserve(static_cast<size_t>(n_win));
-                for (int w = 0; w < n_win; ++w) {
+                scored.reserve(static_cast<size_t>(n_groups));
+                for (int g = 0; g < n_groups; ++g) {
+                    const int w0 = g * group_wins;
+                    const int w1 = std::min(n_win, w0 + group_wins);
                     float score = 0.0f;
-                    for (int j = 0; j < C; ++j) {
-                        const int f = freq[h_tokens[head + w * C + j]];
-                        if (f <= 2) {
-                            score += 1.0f / static_cast<float>(f);
-                        } else if (f <= 8) {
-                            score += 0.1f / static_cast<float>(f);
+                    for (int w = w0; w < w1; ++w) {
+                        for (int j = 0; j < C; ++j) {
+                            const int f = freq[h_tokens[head + w * C + j]];
+                            if (f <= 2) {
+                                score += 1.0f / static_cast<float>(f);
+                            } else if (f <= 8) {
+                                score += 0.1f / static_cast<float>(f);
+                            }
                         }
                     }
                     if (score > 0.0f) {
-                        score += 1e-4f * static_cast<float>(w) / static_cast<float>(std::max(1, n_win));
-                        scored.emplace_back(score, w);
+                        score += 1e-4f * static_cast<float>(g) / static_cast<float>(std::max(1, n_groups));
+                        scored.emplace_back(score, g);
                     }
                 }
-                const size_t keep = std::min(static_cast<size_t>(max_salient_wins), scored.size());
+                const size_t keep = std::min(static_cast<size_t>(max_groups), scored.size());
                 if (keep > 0) {
                     std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(keep), scored.end(),
                                       [](const auto& a, const auto& b) { return a.first > b.first; });
                     for (size_t k = 0; k < keep; ++k) {
-                        is_salient[static_cast<size_t>(scored[k].second)] = 1;
+                        const int g = scored[k].second;
+                        const int w0 = g * group_wins;
+                        const int w1 = std::min(n_win, w0 + group_wins);
+                        for (int w = w0; w < w1; ++w) {
+                            is_salient[static_cast<size_t>(w)] = 1;
+                        }
                     }
                 }
             }
@@ -1451,10 +1693,9 @@ void MuseGlimmerEngine::batched_decode_step(
                 if (cfg_.logit_scale != 1.0f && cfg_.logit_scale > 0.0f) {
                     launch_mg_scale_f32(d_x_norm_, cfg_.logit_scale, size_t(B) * size_t(H), stream_);
                 }
-                ggml_q::launch_ggml_linear(w_output_.type, w_output_.ptr, d_x_norm_, d_logits_, B, V, H,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                output_logits_f32(d_x_norm_, B);
             }
-            launch_mg_argmax_rows_f32(d_logits_, B, V, d_argmax_, stream_);
+            launch_mg_argmax_rows_f32(d_logits_, B, V, d_argmax_, stream_, logits_stride());
             HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
             HF_CUDA_CHECK(cudaGraphInstantiate(&batched_graphs_[B], graph, nullptr, nullptr, 0));
             HF_CUDA_CHECK(cudaGraphDestroy(graph));
@@ -1479,16 +1720,23 @@ void MuseGlimmerEngine::batched_decode_step(
         if (cfg_.logit_scale != 1.0f && cfg_.logit_scale > 0.0f) {
             launch_mg_scale_f32(d_x_norm_, cfg_.logit_scale, size_t(B) * size_t(H), stream_);
         }
-        ggml_q::launch_ggml_linear(w_output_.type, w_output_.ptr, d_x_norm_, d_logits_, B, V, H,
-                                   d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        output_logits_f32(d_x_norm_, B);
     }
 
     if (h_logits_out != nullptr) {
+        const int lstride = logits_stride();
         if (cfg_.final_logit_softcapping > 0.0f) {
-            launch_mg_softcap_f32(d_logits_, cfg_.final_logit_softcapping, B * V, stream_);
+            launch_mg_softcap_f32(d_logits_, cfg_.final_logit_softcapping, B * lstride, stream_);
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_logits_out, d_logits_, size_t(B) * size_t(V) * sizeof(float),
-                                      cudaMemcpyDeviceToHost, stream_));
+        if (lstride != V && B > 1) {
+            HF_CUDA_CHECK(cudaMemcpy2DAsync(h_logits_out, size_t(V) * sizeof(float),
+                                            d_logits_, size_t(lstride) * sizeof(float),
+                                            size_t(V) * sizeof(float), size_t(B),
+                                            cudaMemcpyDeviceToHost, stream_));
+        } else {
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_logits_out, d_logits_, size_t(B) * size_t(V) * sizeof(float),
+                                          cudaMemcpyDeviceToHost, stream_));
+        }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
         if (h_argmax_out != nullptr) {
             for (int b = 0; b < B; ++b) {
@@ -1502,7 +1750,7 @@ void MuseGlimmerEngine::batched_decode_step(
             }
         }
     } else if (h_argmax_out != nullptr) {
-        launch_mg_argmax_rows_f32(d_logits_, B, V, d_argmax_, stream_);
+        launch_mg_argmax_rows_f32(d_logits_, B, V, d_argmax_, stream_, logits_stride());
         HF_CUDA_CHECK(cudaMemcpyAsync(h_argmax_out, d_argmax_, size_t(B) * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost, stream_));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -1543,7 +1791,7 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                                                d_q_, d_gate_, cur_m, QD, H, stream_);
             ggml_q::launch_ggml_q4k_pair_q8_in(lw.wk.ptr, lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                                                d_k_, d_v_, cur_m, KVD, H, stream_);
-        } else if (cur_m >= 16) {
+        } else if (!is_exl3_ && cur_m >= 16) {
             launch_mg_rmsnorm_bf16(d_x_, lw.attn_norm, d_x_bf16_, cur_m, H, cfg_.rms_norm_eps, stream_);
             ggml_q::launch_ggml_linear_pair_bf16_in(lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
                                                     d_x_bf16_, d_q_, d_gate_, cur_m, QD, H,
@@ -1551,16 +1799,18 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             ggml_q::launch_ggml_linear_pair_bf16_in(lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
                                                     d_x_bf16_, d_k_, d_v_, cur_m, KVD, H,
                                                     d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        } else if (is_exl3_) {
+            launch_mg_rmsnorm_f16(d_x_, lw.attn_norm, d_exl3_x_f16_, cur_m, H, cfg_.rms_norm_eps, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wq.exl3, d_q_, nullptr, cur_m, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wk.exl3, d_k_, nullptr, cur_m, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wv.exl3, d_v_, nullptr, cur_m, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wgate.exl3, d_gate_, nullptr, cur_m, stream_);
         } else {
             launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, cur_m, H, cfg_.rms_norm_eps, stream_);
-            ggml_q::launch_ggml_linear(lw.wq.type, lw.wq.ptr, d_x_norm_, d_q_, cur_m, QD, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.wk.type, lw.wk.ptr, d_x_norm_, d_k_, cur_m, KVD, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.wv.type, lw.wv.ptr, d_x_norm_, d_v_, cur_m, KVD, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.wgate.type, lw.wgate.ptr, d_x_norm_, d_gate_, cur_m, QD, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            linear_f32(lw.wq, d_x_norm_, d_q_, cur_m);
+            linear_f32(lw.wk, d_x_norm_, d_k_, cur_m);
+            linear_f32(lw.wv, d_x_norm_, d_v_, cur_m);
+            linear_f32(lw.wgate, d_x_norm_, d_gate_, cur_m);
         }
 
         const int cache_cap = lw.is_swa ? swa_cap_ : (num_global_pages_ * MG_KV_PAGE_SIZE);
@@ -1588,15 +1838,20 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             if (cur_m > 1 && HQ / HKV == 16 && D == 128) {
                 launch_mg_gqa_attention_i8(d_q_, kc, vc, ks, vs, d_attn_out_, past_len, cur_m, HQ, HKV, D,
                                            lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                           d_gate_, nullptr, nullptr, d_x_bf16_, page_table);
-                ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, cur_m, H, QD,
-                                                   d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                                           d_gate_, nullptr, nullptr,
+                                           is_exl3_ ? nullptr : d_x_bf16_, page_table,
+                                           is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                if (is_exl3_) {
+                    launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, cur_m, stream_);
+                } else {
+                    ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, cur_m, H, QD,
+                                                       d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                }
             } else {
                 launch_mg_gqa_attention_i8(d_q_, kc, vc, ks, vs, d_attn_out_, past_len, cur_m, HQ, HKV, D,
                                            lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                            d_gate_, nullptr, nullptr, nullptr, page_table);
-                ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, cur_m, H, QD,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                linear_f32(lw.wo, d_attn_out_, d_res_, cur_m);
             }
         } else {
             __half* k_cache = (lw.is_swa ? d_swa_k_cache_ : d_global_k_cache_) + size_t(lw.cache_ord) * layer_stride + s_kv_off;
@@ -1608,15 +1863,20 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             if (cur_m > 1 && HQ / HKV == 16 && D == 128) {
                 launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, cur_m, HQ, HKV, D,
                                         lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                        d_gate_, nullptr, nullptr, d_x_bf16_, page_table);
-                ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, cur_m, H, QD,
-                                                   d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                                        d_gate_, nullptr, nullptr,
+                                        is_exl3_ ? nullptr : d_x_bf16_, page_table,
+                                        is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                if (is_exl3_) {
+                    launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, cur_m, stream_);
+                } else {
+                    ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, cur_m, H, QD,
+                                                       d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                }
             } else {
                 launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, cur_m, HQ, HKV, D,
                                         lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                         d_gate_, nullptr, nullptr, nullptr, page_table);
-                ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, cur_m, H, QD,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                linear_f32(lw.wo, d_attn_out_, d_res_, cur_m);
             }
         }
         launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_attn_norm, cur_m, H, cfg_.rms_norm_eps, stream_);
@@ -1637,15 +1897,18 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                 ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, cur_m, H, FF,
                                            d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
             }
+        } else if (is_exl3_) {
+            launch_mg_rmsnorm_f16(d_x_, lw.ffn_norm, d_exl3_x_f16_, cur_m, H, cfg_.rms_norm_eps, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, d_ffn_gate_, nullptr, cur_m, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, d_ffn_up_, nullptr, cur_m, stream_);
+            launch_mg_silu_mul_f16(d_ffn_gate_, d_ffn_up_, d_exl3_x_f16_, size_t(cur_m) * size_t(FF), stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_down.exl3, d_res_, nullptr, cur_m, stream_);
         } else {
             launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, cur_m, H, cfg_.rms_norm_eps, stream_);
-            ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_x_norm_, d_ffn_gate_, cur_m, FF, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear(lw.ffn_up.type, lw.ffn_up.ptr, d_x_norm_, d_ffn_up_, cur_m, FF, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            linear_f32(lw.ffn_gate, d_x_norm_, d_ffn_gate_, cur_m);
+            linear_f32(lw.ffn_up, d_x_norm_, d_ffn_up_, cur_m);
             launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(cur_m) * size_t(FF), stream_);
-            ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, cur_m, H, FF,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            linear_f32(lw.ffn_down, d_ffn_gate_, d_res_, cur_m);
         }
         launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_ffw_norm, cur_m, H, cfg_.rms_norm_eps, stream_);
     };

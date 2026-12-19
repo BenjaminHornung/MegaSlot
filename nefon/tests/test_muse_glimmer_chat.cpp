@@ -2,6 +2,7 @@
 #include "muse_glimmer_chat.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -109,6 +110,40 @@ int main() {
     if (std::filesystem::exists(model_dir)) {
         const auto arch = hf::detect_model_arch(model_dir);
         assert(arch == hf::ModelArch::MuseGlimmer);
+    }
+
+    // 5. Optional EXL3 Safetensors model directory detection + HF tokenizer test
+    const std::string exl3_dir = "models/Muse-Glimmer-1.5-30B-EXL3-4.0bpw";
+    if (std::filesystem::exists(exl3_dir + "/config.json") &&
+        std::filesystem::exists(exl3_dir + "/tokenizer.json")) {
+        const auto arch = hf::detect_model_arch(exl3_dir);
+        assert(arch == hf::ModelArch::MuseGlimmer);
+        MuseGlimmerTokenizer tok;
+        tok.load_from_hf_dir(exl3_dir);
+        assert(tok.vocab_size() == 202048);
+        assert(tok.bos_token_id() == 200000);
+        assert(tok.eos_token_id() == 200001);
+        assert(tok.eot_token_id() == 200008);
+        const auto ids = tok.encode("<|begin_of_text|>Hello world!<|eot|>", true);
+        assert(!ids.empty());
+        assert(ids.front() == tok.bos_token_id());
+        assert(ids.back() == tok.eot_token_id());
+        const std::string decoded = tok.decode(ids, true);
+        assert(decoded == "Hello world!");
+
+        // Benchmark 1.7 MB (~400K tokens) encode speed (catches PCRE2 O(N^2) UTF-8 re-validation)
+        std::string filler =
+            "In modern sparse mixture-of-experts language models, hybrid recurrent layers "
+            "such as gated delta networks combine with block-sparse attention layers to "
+            "balance linear-time long-context compression with exact token retrieval. ";
+        std::string big;
+        big.reserve(1800000);
+        for (int i = 0; i < 8000; ++i) big += filler;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto big_ids = tok.encode(big, true);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("[test_muse_glimmer_chat] 1.7MB encode -> %zu tokens in %.1f ms\n", big_ids.size(), ms);
+        assert(big_ids.size() > 250000);
     }
 
     // 6. Anthropic-style tool definition with input_schema (no OpenAI wrapper)

@@ -272,9 +272,6 @@ void MuseGlimmerHttpServer::stop() {
         batch_stop_ = true;
     }
     batch_cv_.notify_all();
-    if (batch_thread_.joinable()) {
-        batch_thread_.join();
-    }
 }
 
 MuseGlimmerGenResult MuseGlimmerHttpServer::run_batched_generation(
@@ -1701,6 +1698,14 @@ void MuseGlimmerHttpServer::run() {
     std::fprintf(stderr, "[MuseGlimmerHttpServer] Listening on http://%s:%d (model_id='%s')\n",
                  cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr_->listen(cfg_.host, cfg_.port);
+    {
+        std::lock_guard<std::mutex> lk(batch_mtx_);
+        batch_stop_ = true;
+    }
+    batch_cv_.notify_all();
+    if (batch_thread_.joinable()) {
+        batch_thread_.join();
+    }
 }
 
 } // namespace muse_glimmer

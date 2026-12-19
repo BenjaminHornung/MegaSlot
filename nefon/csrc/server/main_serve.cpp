@@ -39,19 +39,41 @@ static muse_glimmer::MuseGlimmerHttpServer* g_muse_glimmer_server = nullptr;
 static dsv41::Dsv41HttpServer* g_dsv41_server = nullptr;
 #endif
 static volatile sig_atomic_t g_signal_count = 0;
+static volatile sig_atomic_t g_stop_requested = 0;
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
+    g_stop_requested = 1;
     if (g_signal_count >= 2) {
         _exit(128 + sig);
     }
-    if (g_server) g_server->stop();
-    if (g_inkling2_server) g_inkling2_server->stop();
-    if (g_qwen4exp_server) g_qwen4exp_server->stop();
-    if (g_muse_glimmer_server) g_muse_glimmer_server->stop();
-#if defined(NEFON_HAS_DSV41)
-    if (g_dsv41_server) g_dsv41_server->stop();
-#endif
 }
+
+struct SignalWatcher {
+    std::atomic<bool> done{false};
+    std::thread th;
+    SignalWatcher() {
+        th = std::thread([this]() {
+            bool stopped = false;
+            while (!done.load(std::memory_order_relaxed)) {
+                if (!stopped && g_stop_requested) {
+                    stopped = true;
+                    if (g_server) g_server->stop();
+                    if (g_inkling2_server) g_inkling2_server->stop();
+                    if (g_qwen4exp_server) g_qwen4exp_server->stop();
+                    if (g_muse_glimmer_server) g_muse_glimmer_server->stop();
+#if defined(NEFON_HAS_DSV41)
+                    if (g_dsv41_server) g_dsv41_server->stop();
+#endif
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        });
+    }
+    ~SignalWatcher() {
+        done.store(true, std::memory_order_relaxed);
+        if (th.joinable()) th.join();
+    }
+};
 
 int main(int argc, char** argv) {
     ServeCliOptions opt;
@@ -70,6 +92,8 @@ int main(int argc, char** argv) {
         print_serve_usage();
         return 0;
     }
+
+    SignalWatcher sig_watcher;
     for (const auto& flag : opt.unknown_flags) {
         std::fprintf(stderr, "warning: unknown flag ignored: %s\n", flag.c_str());
     }
@@ -192,7 +216,11 @@ int main(int argc, char** argv) {
             }
 
             muse_glimmer::MuseGlimmerTokenizer tok;
-            tok.load_from_gguf(engine.gguf());
+            if (engine.is_exl3()) {
+                tok.load_from_hf_dir(resolve_inkling2_model_path(opt.model_dir));
+            } else {
+                tok.load_from_gguf(engine.gguf());
+            }
 
             muse_glimmer::MuseGlimmerDFlash2 dflash;
             muse_glimmer::MuseGlimmerDFlash2* dflash_ptr = nullptr;
@@ -203,13 +231,26 @@ int main(int argc, char** argv) {
                     std::filesystem::path mpath(opt.model_dir);
                     std::filesystem::path mdir = std::filesystem::is_directory(mpath, ec) ? mpath : mpath.parent_path();
                     if (std::filesystem::is_directory(mdir, ec)) {
-                        for (const auto& e : std::filesystem::directory_iterator(mdir, ec)) {
-                            if (!e.is_regular_file(ec)) continue;
-                            const std::string fn = e.path().filename().string();
-                            if ((fn.rfind("dflash", 0) == 0 || fn.rfind("DFlash", 0) == 0) &&
-                                fn.size() > 5 && fn.compare(fn.size() - 5, 5, ".gguf") == 0) {
-                                df2_path = e.path().string();
-                                break;
+                        auto find_dflash_in = [&](const std::filesystem::path& dir) -> std::string {
+                            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                                if (!e.is_regular_file(ec)) continue;
+                                const std::string fn = e.path().filename().string();
+                                if ((fn.rfind("dflash", 0) == 0 || fn.rfind("DFlash", 0) == 0) &&
+                                    fn.size() > 5 && fn.compare(fn.size() - 5, 5, ".gguf") == 0) {
+                                    return e.path().string();
+                                }
+                            }
+                            return {};
+                        };
+                        df2_path = find_dflash_in(mdir);
+                        if (df2_path.empty() && mdir.has_parent_path()) {
+                            for (const auto& sib : std::filesystem::directory_iterator(mdir.parent_path(), ec)) {
+                                if (!sib.is_directory(ec)) continue;
+                                const std::string dn = sib.path().filename().string();
+                                if (dn.find("Muse-Glimmer") != std::string::npos || dn.find("muse-glimmer") != std::string::npos) {
+                                    df2_path = find_dflash_in(sib.path());
+                                    if (!df2_path.empty()) break;
+                                }
                             }
                         }
                     }

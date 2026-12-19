@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -585,7 +586,7 @@ MuseGlimmerTokenizer::~MuseGlimmerTokenizer() {
     }
 }
 
-void MuseGlimmerTokenizer::load_from_gguf(const GgufLoader& gguf) {
+void MuseGlimmerTokenizer::compile_regex_() {
     if (regex_) {
         pcre2_code_free(regex_);
         regex_ = nullptr;
@@ -609,6 +610,10 @@ void MuseGlimmerTokenizer::load_from_gguf(const GgufLoader& gguf) {
         throw std::runtime_error("MuseGlimmerTokenizer: PCRE2 compile failed");
     }
     pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE);
+}
+
+void MuseGlimmerTokenizer::load_from_gguf(const GgufLoader& gguf) {
+    compile_regex_();
 
     auto tokens = gguf.read_string_array("tokenizer.ggml.tokens");
     if (tokens.empty()) {
@@ -674,6 +679,138 @@ void MuseGlimmerTokenizer::load_from_gguf(const GgufLoader& gguf) {
                  static_cast<long long>(bos_id_), static_cast<long long>(eos_id_), static_cast<long long>(eot_id_));
 }
 
+void MuseGlimmerTokenizer::load_from_hf_dir(const std::string& dir) {
+    compile_regex_();
+
+    std::ifstream tf(dir + "/tokenizer.json");
+    if (!tf.is_open()) {
+        throw std::runtime_error("MuseGlimmerTokenizer: failed to open " + dir + "/tokenizer.json");
+    }
+    nlohmann::json tj;
+    tf >> tj;
+
+    if (!tj.contains("model") || !tj["model"].is_object()) {
+        throw std::runtime_error("MuseGlimmerTokenizer: tokenizer.json missing 'model' object");
+    }
+    const auto& model = tj["model"];
+    const auto& vocab = model.at("vocab");
+    const auto& merges = model.at("merges");
+
+    int64_t max_id = -1;
+    for (auto it = vocab.begin(); it != vocab.end(); ++it) {
+        const int64_t id = it.value().get<int64_t>();
+        if (id > max_id) max_id = id;
+    }
+    if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+        for (const auto& at : tj["added_tokens"]) {
+            if (!at.is_object() || !at.contains("id")) continue;
+            const int64_t id = at["id"].get<int64_t>();
+            if (id > max_id) max_id = id;
+        }
+    }
+    if (max_id < 0) {
+        throw std::runtime_error("MuseGlimmerTokenizer: empty vocab in " + dir + "/tokenizer.json");
+    }
+
+    std::string byte_to_utf8[256];
+    std::unordered_map<std::string, uint8_t> utf8_to_byte;
+    build_byte_level_tables(byte_to_utf8, utf8_to_byte);
+
+    const size_t n_vocab = static_cast<size_t>(max_id + 1);
+    id_to_piece_.assign(n_vocab, "");
+    is_special_.assign(n_vocab, false);
+    piece_to_id_.clear();
+    piece_to_id_.reserve(n_vocab * 2);
+    merge_ranks_.clear();
+    merge_ranks_.reserve(merges.size() * 2 + 16);
+    specials_.clear();
+
+    for (auto it = vocab.begin(); it != vocab.end(); ++it) {
+        const int64_t id = it.value().get<int64_t>();
+        if (id < 0 || static_cast<size_t>(id) >= n_vocab) continue;
+        std::string raw = decode_byte_level_piece(it.key(), utf8_to_byte);
+        id_to_piece_[static_cast<size_t>(id)] = raw;
+        piece_to_id_[raw] = id;
+    }
+
+    if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+        for (const auto& at : tj["added_tokens"]) {
+            if (!at.is_object() || !at.contains("id") || !at.contains("content")) continue;
+            const int64_t id = at["id"].get<int64_t>();
+            if (id < 0 || static_cast<size_t>(id) >= n_vocab) continue;
+            const std::string content = at["content"].get<std::string>();
+            const bool special = at.value("special", true);
+            id_to_piece_[static_cast<size_t>(id)] = content;
+            is_special_[static_cast<size_t>(id)] = special;
+            piece_to_id_[content] = id;
+            specials_.emplace_back(content, id);
+        }
+    }
+
+    int32_t rank = 0;
+    for (const auto& m : merges) {
+        std::string ma, mb;
+        if (m.is_array() && m.size() >= 2) {
+            ma = m[0].get<std::string>();
+            mb = m[1].get<std::string>();
+        } else if (m.is_string()) {
+            const std::string ms = m.get<std::string>();
+            const size_t sp = ms.find(' ');
+            if (sp == std::string::npos) {
+                ++rank;
+                continue;
+            }
+            ma = ms.substr(0, sp);
+            mb = ms.substr(sp + 1);
+        } else {
+            ++rank;
+            continue;
+        }
+        std::string a = decode_byte_level_piece(ma, utf8_to_byte);
+        std::string b = decode_byte_level_piece(mb, utf8_to_byte);
+        std::string key;
+        key.reserve(a.size() + 1 + b.size());
+        key.append(a);
+        key.push_back('\0');
+        key.append(b);
+        merge_ranks_[std::move(key)] = rank++;
+    }
+
+    bos_id_ = 200000;
+    eos_id_ = 200001;
+    eot_id_ = 200008;
+    std::ifstream cf(dir + "/tokenizer_config.json");
+    if (cf.is_open()) {
+        try {
+            nlohmann::json cj;
+            cf >> cj;
+            auto lookup_tok = [&](const char* field, int64_t& dst) {
+                if (!cj.contains(field)) return;
+                std::string tok;
+                if (cj[field].is_string()) tok = cj[field].get<std::string>();
+                else if (cj[field].is_object() && cj[field].contains("content")) tok = cj[field]["content"].get<std::string>();
+                if (!tok.empty()) {
+                    auto it = piece_to_id_.find(tok);
+                    if (it != piece_to_id_.end()) dst = it->second;
+                }
+            };
+            lookup_tok("bos_token", bos_id_);
+            lookup_tok("eos_token", eos_id_);
+        } catch (...) {
+        }
+    }
+    if (auto it = piece_to_id_.find("<|eot|>"); it != piece_to_id_.end()) {
+        eot_id_ = it->second;
+    }
+
+    std::sort(specials_.begin(), specials_.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+
+    std::fprintf(stderr, "[MuseGlimmerTokenizer] Loaded HF %zu vocab (%zu merges, %zu specials, bos=%lld eos=%lld eot=%lld)\n",
+                 n_vocab, merges.size(), specials_.size(),
+                 static_cast<long long>(bos_id_), static_cast<long long>(eos_id_), static_cast<long long>(eot_id_));
+}
+
 void MuseGlimmerTokenizer::bpe_encode_bytes(std::string_view bytes, std::vector<int64_t>& out) const {
     if (bytes.empty()) return;
     if (bytes.size() == 1) {
@@ -719,30 +856,51 @@ void MuseGlimmerTokenizer::bpe_encode_bytes(std::string_view bytes, std::vector<
 std::vector<int64_t> MuseGlimmerTokenizer::encode(std::string_view text, bool allow_special) const {
     std::vector<int64_t> out;
     if (text.empty()) return out;
+    out.reserve(text.size() / 3 + 16);
+
+    std::unordered_map<std::string_view, std::vector<int64_t>> chunk_cache;
+    chunk_cache.reserve(1024);
+    std::vector<int64_t> tmp_ids;
+
+    auto encode_chunk = [&](std::string_view sv) {
+        if (sv.empty()) return;
+        if (auto it = chunk_cache.find(sv); it != chunk_cache.end()) {
+            out.insert(out.end(), it->second.begin(), it->second.end());
+            return;
+        }
+        tmp_ids.clear();
+        bpe_encode_bytes(sv, tmp_ids);
+        out.insert(out.end(), tmp_ids.begin(), tmp_ids.end());
+        if (chunk_cache.size() < 16384 && sv.size() <= 128) {
+            chunk_cache.emplace(sv, tmp_ids);
+        }
+    };
 
     auto encode_plain = [&](std::string_view plain) {
         if (plain.empty()) return;
         if (!regex_) {
-            bpe_encode_bytes(plain, out);
+            encode_chunk(plain);
             return;
         }
         pcre2_match_data* md = pcre2_match_data_create_from_pattern(regex_, nullptr);
         PCRE2_SIZE offset = 0;
         const PCRE2_SIZE len = plain.size();
+        uint32_t match_opts = 0;
         while (offset < len) {
             int rc = pcre2_match(
                 regex_, reinterpret_cast<PCRE2_SPTR>(plain.data()), len, offset,
-                0, md, nullptr);
+                match_opts, md, nullptr);
+            match_opts = PCRE2_NO_UTF_CHECK;
             if (rc <= 0) {
-                bpe_encode_bytes(plain.substr(offset), out);
+                encode_chunk(plain.substr(offset));
                 break;
             }
             PCRE2_SIZE* ovec = pcre2_get_ovector_pointer(md);
             if (ovec[0] > offset) {
-                bpe_encode_bytes(plain.substr(offset, ovec[0] - offset), out);
+                encode_chunk(plain.substr(offset, ovec[0] - offset));
             }
             if (ovec[1] > ovec[0]) {
-                bpe_encode_bytes(plain.substr(ovec[0], ovec[1] - ovec[0]), out);
+                encode_chunk(plain.substr(ovec[0], ovec[1] - ovec[0]));
             }
             offset = (ovec[1] > offset) ? ovec[1] : (offset + 1);
         }
@@ -754,27 +912,48 @@ std::vector<int64_t> MuseGlimmerTokenizer::encode(std::string_view text, bool al
         return out;
     }
 
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t best_pos = std::string_view::npos;
-        size_t best_idx = 0;
-        for (size_t i = 0; i < specials_.size(); ++i) {
-            size_t p = text.find(specials_[i].first, pos);
-            if (p != std::string_view::npos && (best_pos == std::string_view::npos || p < best_pos)) {
-                best_pos = p;
-                best_idx = i;
-                if (best_pos == pos) break;
+    bool seen_first[256] = {};
+    std::string first_chars;
+    for (const auto& sp : specials_) {
+        if (!sp.first.empty()) {
+            const unsigned char c = static_cast<unsigned char>(sp.first[0]);
+            if (!seen_first[c]) {
+                seen_first[c] = true;
+                first_chars.push_back(static_cast<char>(c));
             }
         }
-        if (best_pos == std::string_view::npos) {
-            encode_plain(text.substr(pos));
+    }
+
+    size_t pos = 0;
+    size_t plain_start = 0;
+    while (pos < text.size()) {
+        const size_t cand = (first_chars.size() == 1)
+                                ? text.find(first_chars[0], pos)
+                                : text.find_first_of(first_chars, pos);
+        if (cand == std::string_view::npos) {
+            encode_plain(text.substr(plain_start));
             break;
         }
-        if (best_pos > pos) {
-            encode_plain(text.substr(pos, best_pos - pos));
+        size_t matched_idx = specials_.size();
+        for (size_t i = 0; i < specials_.size(); ++i) {
+            const auto& sp = specials_[i].first;
+            if (cand + sp.size() <= text.size() &&
+                text[cand] == sp[0] &&
+                text.compare(cand, sp.size(), sp) == 0) {
+                matched_idx = i;
+                break;
+            }
         }
-        out.push_back(specials_[best_idx].second);
-        pos = best_pos + specials_[best_idx].first.size();
+        if (matched_idx < specials_.size()) {
+            if (cand > plain_start) {
+                encode_plain(text.substr(plain_start, cand - plain_start));
+            }
+            out.push_back(specials_[matched_idx].second);
+            pos = cand + specials_[matched_idx].first.size();
+            plain_start = pos;
+        } else {
+            pos = cand + 1;
+        }
     }
     return out;
 }

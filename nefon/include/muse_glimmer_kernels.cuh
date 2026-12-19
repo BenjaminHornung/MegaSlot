@@ -29,6 +29,14 @@ void launch_mg_rmsnorm_bf16(
     int M, int H, float eps,
     cudaStream_t stream);
 
+// RMSNorm FP32 -> FP16 direct (eliminates f32_to_f16 conversion kernel before EXL3)
+void launch_mg_rmsnorm_f16(
+    const float* x,
+    const float* w,
+    __half* out_f16,
+    int M, int H, float eps,
+    cudaStream_t stream);
+
 // RMSNorm FP32 -> Q8_32 (int8_t[M, H], float scale[M, H/32], float sum[M, H/32])
 void launch_mg_rmsnorm_i8(
     const float* x,
@@ -112,7 +120,8 @@ void launch_mg_gqa_attention(
     float* d_partial = nullptr,
     const int32_t* d_past_len = nullptr,
     __nv_bfloat16* out_bf16 = nullptr,
-    const int32_t* d_page_table = nullptr);
+    const int32_t* d_page_table = nullptr,
+    __half* out_f16 = nullptr);
 
 // Symmetric per-head-token INT8 KV store (k_scale, v_scale: [cache_capacity, n_kv_heads])
 void launch_mg_kv_norm_rope_store_i8(
@@ -148,7 +157,8 @@ void launch_mg_gqa_attention_i8(
     float* d_partial = nullptr,
     const int32_t* d_past_len = nullptr,
     __nv_bfloat16* out_bf16 = nullptr,
-    const int32_t* d_page_table = nullptr);
+    const int32_t* d_page_table = nullptr,
+    __half* out_f16 = nullptr);
 
 // out[i] *= sigmoid(gate[i])
 void launch_mg_sigmoid_gate_mul(
@@ -161,6 +171,14 @@ void launch_mg_sigmoid_gate_mul(
 void launch_mg_silu_mul(
     float* gate,
     const float* up,
+    size_t n,
+    cudaStream_t stream);
+
+// out_f16[i] = half(silu(gate[i]) * up[i])
+void launch_mg_silu_mul_f16(
+    const float* gate,
+    const float* up,
+    __half* out_f16,
     size_t n,
     cudaStream_t stream);
 
@@ -213,7 +231,15 @@ void launch_mg_argmax_rows_f32(
     const float* logits,
     int M, int vocab_size,
     int32_t* d_argmax_out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int row_stride = 0);
+
+void launch_mg_argmax_rows_f16(
+    const __half* logits,
+    int M, int vocab_size,
+    int32_t* d_argmax_out,
+    cudaStream_t stream,
+    int row_stride = 0);
 
 void launch_mg_topk64_rows_f32(
     const float* logits,
@@ -221,7 +247,8 @@ void launch_mg_topk64_rows_f32(
     int32_t* d_argmax_out,
     int32_t* d_topk_ids_out,
     float* d_topk_vals_out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int row_stride = 0);
 
 void launch_mg_q_norm_rope_batched(
     float* q, const float* q_norm, const int32_t* d_batch_pos,

@@ -45,6 +45,7 @@ public:
     MuseGlimmerTokenizer& operator=(const MuseGlimmerTokenizer&) = delete;
 
     void load_from_gguf(const GgufLoader& gguf);
+    void load_from_hf_dir(const std::string& dir);
 
     std::vector<int64_t> encode(std::string_view text, bool allow_special = true) const;
     std::string decode(const std::vector<int64_t>& ids, bool skip_special_tokens = false) const;
@@ -57,6 +58,7 @@ public:
     int vocab_size() const { return static_cast<int>(id_to_piece_.size()); }
 
 private:
+    void compile_regex_();
     void bpe_encode_bytes(std::string_view bytes, std::vector<int64_t>& out) const;
 
     std::vector<std::string> id_to_piece_;
