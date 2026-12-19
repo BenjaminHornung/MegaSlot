@@ -7329,11 +7329,11 @@ void launch_qsa_probe_idx_tile_scores(
 #if defined(__HIP_PLATFORM_AMD__)
     auto* raw_dots = sb.alloc_typed<half>(static_cast<size_t>(P) * 4 * max_t_chunk * 12);
     using DotT = half;
-    const cudaDataType dot_dt = CUDA_R_16F;
+    const hipDataType dot_dt = CUDA_R_16F;
 #else
     auto* raw_dots = sb.alloc_typed<float>(static_cast<size_t>(P) * 4 * max_t_chunk * 12);
     using DotT = float;
-    const cudaDataType dot_dt = CUDA_R_32F;
+    const hipDataType dot_dt = CUDA_R_32F;
 #endif
 
     for (int t_off = 0; t_off < n_tiles; t_off += max_t_chunk) {
