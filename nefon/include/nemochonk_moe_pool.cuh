@@ -185,6 +185,7 @@ public:
     bool is_exl3_mode() const noexcept { return exl3_mode_; }
     bool enable_exl3_resident_only() noexcept;
     bool is_exl3_resident_only() const noexcept { return exl3_mode_ && exl3_resident_only_; }
+    bool is_trunk_full_vram_exl3() const noexcept { return exl3_mode_ && trunk_full_vram_exl3_; }
     bool is_full_vram_exl3() const noexcept { return exl3_mode_ && (full_vram_exl3_ || exl3_resident_only_); }
     bool exl3_prefill_grouped() const noexcept { return exl3_prefill_grouped_; }
     void set_exl3_prefill_grouped(bool enabled) noexcept { exl3_prefill_grouped_ = enabled; }
@@ -441,6 +442,7 @@ private:
     int max_num_experts_ = 0; // stride for d_exl3_expert_table_, d_expert_to_slot_, h_slot_sync_
     bool exl3_mode_ = false;
     bool full_vram_exl3_ = false;
+    bool trunk_full_vram_exl3_ = false;
     bool exl3_resident_only_ = false;
     bool exl3_prefill_grouped_ = true;
     int exl3_prefill_wmma_mode_ = 1; // 0=scalar TILE_M=8, 1=auto (WMMA TILE_M=64 when M*K>=4*E), 2=forced WMMA

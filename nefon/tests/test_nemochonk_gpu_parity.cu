@@ -5956,21 +5956,23 @@ void test_phase3a3_exl3_resident_only_and_vram_reclaim() {
         hf::SafetensorsLoader st;
         st.open_directory(tmp_dir.string());
 
-        // Construct distinct router biases per layer so coldest expert per layer is uniquely known!
-        // For layer l, coldest expert is cold_e[l] = (l + 2) % E (given bias -10.0f); others have positive biases.
+        // Construct distinct router biases per layer so hottest/coldest experts are uniquely known!
+        // In DeepSeek/Mistral-5 aux-loss-free balancing: most-NEGATIVE bias = hottest super-expert,
+        // most-POSITIVE bias = coldest under-selected tail expert!
+        // Give MTP expert `mtp_hot = 3` bias -10.0f (hottest -> kept!) and all others ascending positive biases.
         std::vector<std::vector<float>> biases_host(NUM_LAYERS, std::vector<float>(E, 0.0f));
-        std::vector<int> expected_cold(NUM_LAYERS, 0);
+        const int mtp_hot = 3;
         for (int l = 0; l < NUM_LAYERS; ++l) {
-            expected_cold[size_t(l)] = (l + 2) % E;
             for (int e = 0; e < E; ++e) {
-                biases_host[size_t(l)][size_t(e)] = (e == expected_cold[size_t(l)]) ? -10.0f : (1.0f + 0.1f * float(e));
+                biases_host[size_t(l)][size_t(e)] = (l == NUM_TRUNK && e == mtp_hot) ? -10.0f : (0.1f * float(e));
             }
         }
 
         // Exact per-expert VRAM size at L=128, FF=128, 2b = 2*(4096+256+256) = 9216 bytes.
         // External workspace (64 MiB) covers d_exl3_ws_ so vram_base does NOT carve ws_bytes!
-        // Size vram_base so scratch_no_ws + 1 stage slot + exactly 57 experts fit (< 64 total, 57/64 = 89.1%).
-        // MTP gets 8/8 first (8*9216 = 73728 <= 15% of 57*9216 = 78796), leaving 49 slots = 7/8 per trunk layer!
+        // Size vram_base so scratch_no_ws + 1 stage slot + exactly 59 experts fit (< 64 total):
+        // Trunk-first upload fills ALL 56/56 trunk experts (100.0% bit-exact trunk!) and puts the
+        // remaining 3 slots into MTP (keeping hottest mtp_hot=3 plus e=0,1 with lowest biases!).
         const size_t ext_ws_bytes = 64ULL << 20;
         void* d_ext_ws = nullptr;
         chk(cudaMalloc(&d_ext_ws, ext_ws_bytes), "p3a3 ext_ws");
@@ -5988,7 +5990,7 @@ void test_phase3a3_exl3_resident_only_and_vram_reclaim() {
             + a256(size_t(64) * L * sizeof(float))
             + a256(size_t(64 * K) * sizeof(int32_t))
             + a256(size_t(64 * K) * sizeof(float));
-        const size_t tight_vram_bytes = scratch_no_ws + a256(exp_b) + 57ULL * exp_b;
+        const size_t tight_vram_bytes = scratch_no_ws + a256(exp_b) + 59ULL * exp_b;
         void* d_vram = nullptr;
         chk(cudaMalloc(&d_vram, tight_vram_bytes), "p3a3 tight_vram");
 
@@ -6003,27 +6005,31 @@ void test_phase3a3_exl3_resident_only_and_vram_reclaim() {
                            size_t(E) * sizeof(int32_t), cudaMemcpyDeviceToHost), "p3a3 d2h e2s");
         }
 
-        // Check MTP layer (layer 7) is 100% resident (8/8)
+        // Check ALL 7 trunk layers are 100.0% resident (56/56)!
+        int trunk_res = 0;
+        for (int l = 0; l < NUM_TRUNK; ++l) {
+            for (int e = 0; e < E; ++e) {
+                if (h_e2s[size_t(l) * E + e] >= 0) ++trunk_res;
+            }
+        }
+        // Check MTP layer (layer 7) kept the 3 hottest (most-negative bias) experts: {3, 0, 1}!
         int mtp_res = 0;
         for (int e = 0; e < E; ++e) {
             if (h_e2s[size_t(NUM_TRUNK) * E + e] >= 0) ++mtp_res;
         }
-        // Check every trunk layer 0..6 kept all 7 hot experts and spilled ONLY expected_cold[l]!
-        bool trunk_hot_sort_ok = true;
-        for (int l = 0; l < NUM_TRUNK; ++l) {
-            for (int e = 0; e < E; ++e) {
-                const bool is_res = (h_e2s[size_t(l) * E + e] >= 0);
-                const bool should_res = (e != expected_cold[size_t(l)]);
-                if (is_res != should_res) trunk_hot_sort_ok = false;
-            }
-        }
+        const bool mtp_hot_ok =
+            (mtp_res == 3) &&
+            (h_e2s[size_t(NUM_TRUNK) * E + 3] >= 0) &&
+            (h_e2s[size_t(NUM_TRUNK) * E + 0] >= 0) &&
+            (h_e2s[size_t(NUM_TRUNK) * E + 1] >= 0);
 
-        check(pool.is_exl3_mode() && !pool.is_full_vram_exl3() && ms.vram_slots == 57 && ms.vram_bytes <= tight_vram_bytes,
-              "Phase3A3 ext_exl3_ws sharing avoids carving workspace from vram_base (exact 57/64 partial residency fits tight VRAM)");
-        check(mtp_res == E && trunk_hot_sort_ok,
-              "Phase3A3 hot-sorted partial EXL3 upload keeps 100% MTP experts first and spills only coldest-bias tail experts per trunk layer");
+        check(pool.is_exl3_mode() && !pool.is_full_vram_exl3() && pool.is_trunk_full_vram_exl3() &&
+                  ms.vram_slots == 59 && ms.vram_bytes <= tight_vram_bytes,
+              "Phase3A3 ext_exl3_ws sharing avoids carving workspace from vram_base (exact 59/64 fits tight VRAM, 100% trunk)");
+        check(trunk_res == NUM_TRUNK * E && mtp_hot_ok,
+              "Phase3A3b trunk-first + ascending-bias partial EXL3 keeps 100% trunk experts & hottest negative-bias MTP experts");
         check(pool.enable_exl3_resident_only() && pool.is_exl3_resident_only() && pool.is_full_vram_exl3(),
-              "Phase3A3 enable_exl3_resident_only succeeds on real SafetensorsLoader hot-sorted partial EXL3 pool");
+              "Phase3A3 enable_exl3_resident_only succeeds on real SafetensorsLoader trunk-first partial EXL3 pool");
 
         pool.release();
         st.close();

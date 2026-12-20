@@ -1922,15 +1922,31 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             const bool explicit_strict_zero_env =
                 (env_sz != nullptr && env_sz[0] != '\0') ||
                 (env_cap != nullptr && (std::strcmp(env_cap, "strict0") == 0 || std::strcmp(env_cap, "zero") == 0));
+            const bool explicit_disable =
+                (env_sz != nullptr && (env_sz[0] == '0' || env_sz[0] == 'n' || env_sz[0] == 'N' || env_sz[0] == 'f' || env_sz[0] == 'F'));
             const MoeCacheStats ms = moe_pool_.stats();
             const double residency_pct =
                 100.0 * double(ms.vram_slots) / double(std::max<int>(1, ms.total_experts));
-            if (psr_strict_zero_ || (!explicit_strict_zero_env && residency_pct >= 92.0)) {
+            if (moe_pool_.is_trunk_full_vram_exl3() && !explicit_disable) {
+                // 100.0% of trunk experts are in VRAM! Only MTP drafter is partial ->
+                // keep trunk 100% bit-exact (0 trunk PSR calls!) and apply PSR strict0 ONLY to MTP.
+                // Lossless speculative verification guarantees mathematically bit-identical outputs!
+                if (moe_pool_.enable_exl3_resident_only()) {
+                    mtp_resident_only_psr_ = true;
+                    std::fprintf(stderr,
+                        "[nemochonk] EXL3 100%%-Lossless Trunk + Resident-Only MTP Fast-Path ENABLED "
+                        "(%.1f%% total VRAM, %d/%d experts, 0 trunk PSR): "
+                        "100%% bit-exact trunk + M=1/Verify/MTP Graphs + WMMA Prefill active!\n",
+                        residency_pct, ms.vram_slots, ms.total_experts);
+                    std::fflush(stderr);
+                }
+            } else if (psr_strict_zero_ || (!explicit_strict_zero_env && residency_pct >= 92.0)) {
                 if (moe_pool_.enable_exl3_resident_only()) {
                     psr_strict_zero_ = true;
                     psr_cap_ = 0;
                     psr_protect_ = 0;
                     psr_mtp_enabled_ = true;
+                    mtp_resident_only_psr_ = true;
                     std::fprintf(stderr,
                         "[nemochonk] EXL3 Resident-Only Fast-Path ENABLED (%.1f%% VRAM, %d/%d experts, PSR strict0): "
                         "100%% zero-sync GPU MoE + M=1/Verify/MTP Graphs + WMMA Prefill active!\n",
@@ -3885,7 +3901,15 @@ int NemoChonkEngine::draft_mtp(
                 d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                 d_topk_ids_, d_topk_weights_, 1, mtp_.num_experts, cfg_.moe_top_k, stream_);
             if (mtp_has_moe_pool) {
-                if ((psr_mtp_enabled_ || moe_pool_.is_exl3_resident_only()) && (psr_cap_ > 0 || psr_strict_zero_)) {
+                if (mtp_resident_only_psr_) {
+                    launch_nemochonk_psr_rerank(
+                        d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
+                        moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
+                        cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
+                        1, mtp_.num_experts, cfg_.moe_top_k,
+                        0, 0,
+                        moe_pool_.device_psr_reranks_counter(), stream_, /*allow_zero_cap=*/true);
+                } else if (psr_mtp_enabled_ && (psr_cap_ > 0 || psr_strict_zero_)) {
                     launch_nemochonk_psr_rerank(
                         d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                         moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
@@ -3994,7 +4018,15 @@ int NemoChonkEngine::draft_mtp(
                     d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                     d_topk_ids_, d_topk_weights_, 1, mtp_.num_experts, cfg_.moe_top_k, stream_);
                 if (mtp_has_moe_pool) {
-                    if ((psr_mtp_enabled_ || moe_pool_.is_exl3_resident_only()) && (psr_cap_ > 0 || psr_strict_zero_)) {
+                    if (mtp_resident_only_psr_) {
+                        launch_nemochonk_psr_rerank(
+                            d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
+                            moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
+                            cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
+                            1, mtp_.num_experts, cfg_.moe_top_k,
+                            0, 0,
+                            moe_pool_.device_psr_reranks_counter(), stream_, /*allow_zero_cap=*/true);
+                    } else if (psr_mtp_enabled_ && (psr_cap_ > 0 || psr_strict_zero_)) {
                         launch_nemochonk_psr_rerank(
                             d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                             moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),

@@ -4051,6 +4051,7 @@ void NemoChonkMoePool::release() {
     if (h_exl3_tok_w_)    { (void)cudaFreeHost(h_exl3_tok_w_); h_exl3_tok_w_ = nullptr; }
     exl3_mode_ = false;
     full_vram_exl3_ = false;
+    trunk_full_vram_exl3_ = false;
     exl3_resident_only_ = false;
     max_num_experts_ = 0;
     exl3_max_m_slot_ = 0;
@@ -5993,6 +5994,11 @@ void NemoChonkMoePool::init_exl3(
         return true;
     };
 
+    const int trunk_layers =
+        (cfg_.num_moe_layers > 0 && num_layers == cfg_.num_moe_layers + 1)
+            ? cfg_.num_moe_layers
+            : num_layers;
+
     if (full_vram_exl3_) {
         for (int l = 0; l < num_layers; ++l) {
             for (int e = 0; e < layers_[size_t(l)].num_experts; ++e) {
@@ -6000,50 +6006,45 @@ void NemoChonkMoePool::init_exl3(
             }
         }
     } else {
-        // Hot-sorted partial EXL3 upload:
-        //   1) Sort each layer's experts by descending router bias (fallback: ascending expert id).
-        //   2) If MTP layer exists (last layer when num_layers == cfg_.num_moe_layers + 1) and fits
-        //      within 15% of resident_budget, upload 100% of MTP experts first for zero-miss drafting.
-        //   3) Round-robin remaining layers by hotness rank so only the coldest tail experts spill.
+        // Trunk-first, hot-sorted partial EXL3 upload:
+        //   1) Sort each layer's experts by:
+        //      (a) higher bit-width first (pins all 3b/3b super-experts in VRAM!),
+        //      (b) ASCENDING router bias (in DeepSeek/Mistral-5 aux-loss-free load balancing,
+        //          strongly NEGATIVE router_biases mark the hottest super-experts, while
+        //          POSITIVE biases mark the coldest under-selected tail experts!),
+        //      (c) expert id ascending.
+        //   2) Upload ALL trunk layers (0..trunk_layers-1) round-robin FIRST so trunk stays
+        //      100.0% VRAM-resident (100% bit-exact outputs!) whenever trunk fits.
+        //   3) Upload the MTP drafter layer (trunk_layers, if present) into remaining VRAM in
+        //      hotness order (lossless speculative verification guarantees 0 quality impact!).
         std::vector<std::vector<int>> layer_order(static_cast<size_t>(num_layers));
         for (int l = 0; l < num_layers; ++l) {
             const int E_l = layers_[size_t(l)].num_experts;
+            const auto& exs = layers_[size_t(l)].exl3_experts;
             auto& order = layer_order[size_t(l)];
             order.resize(size_t(E_l));
             for (int e = 0; e < E_l; ++e) order[size_t(e)] = e;
-            if (router_biases_host != nullptr &&
-                size_t(l) < router_biases_host->size() &&
-                static_cast<int>((*router_biases_host)[size_t(l)].size()) >= E_l) {
-                const auto& biases = (*router_biases_host)[size_t(l)];
-                std::sort(order.begin(), order.end(), [&biases](int a, int b) {
-                    const float ba = biases[size_t(a)];
-                    const float bb = biases[size_t(b)];
-                    if (ba != bb) return ba > bb;
-                    return a < b;
-                });
-            }
-        }
-
-        int rr_layers_end = num_layers;
-        if (cfg_.num_moe_layers > 0 && num_layers == cfg_.num_moe_layers + 1) {
-            const int mtp_l = num_layers - 1;
-            size_t mtp_total_bytes = 0;
-            for (const auto& ex : layers_[size_t(mtp_l)].exl3_experts) {
-                mtp_total_bytes += ex.vram_bytes;
-            }
-            if (mtp_total_bytes > 0 &&
-                double(mtp_total_bytes) <= 0.15 * double(resident_budget)) {
-                for (int e : layer_order[size_t(mtp_l)]) {
-                    if (!upload_one_expert(mtp_l, e)) {
-                        cold_bytes += layers_[size_t(mtp_l)].exl3_experts[size_t(e)].vram_bytes;
-                    }
+            const bool has_bias =
+                (router_biases_host != nullptr &&
+                 size_t(l) < router_biases_host->size() &&
+                 static_cast<int>((*router_biases_host)[size_t(l)].size()) >= E_l);
+            const std::vector<float>* biases_ptr = has_bias ? &(*router_biases_host)[size_t(l)] : nullptr;
+            std::sort(order.begin(), order.end(), [&exs, biases_ptr](int a, int b) {
+                const int bits_a = exs[size_t(a)].w1_bits + exs[size_t(a)].w2_bits;
+                const int bits_b = exs[size_t(b)].w1_bits + exs[size_t(b)].w2_bits;
+                if (bits_a != bits_b) return bits_a > bits_b;
+                if (biases_ptr != nullptr) {
+                    const float ba = (*biases_ptr)[size_t(a)];
+                    const float bb = (*biases_ptr)[size_t(b)];
+                    if (ba != bb) return ba < bb; // most negative = hottest in aux-loss-free balancing
                 }
-                rr_layers_end = mtp_l;
-            }
+                return a < b;
+            });
         }
 
+        // Phase A: Trunk layers first (round-robin by hotness rank)
         for (int rank = 0; rank < max_num_experts_; ++rank) {
-            for (int l = 0; l < rr_layers_end; ++l) {
+            for (int l = 0; l < trunk_layers; ++l) {
                 if (rank >= layers_[size_t(l)].num_experts) continue;
                 const int e = layer_order[size_t(l)][size_t(rank)];
                 if (!upload_one_expert(l, e)) {
@@ -6051,6 +6052,31 @@ void NemoChonkMoePool::init_exl3(
                 }
             }
         }
+        // Phase B: MTP drafter layer(s) into remaining VRAM (hotness order)
+        for (int l = trunk_layers; l < num_layers; ++l) {
+            for (int e : layer_order[size_t(l)]) {
+                if (!upload_one_expert(l, e)) {
+                    cold_bytes += layers_[size_t(l)].exl3_experts[size_t(e)].vram_bytes;
+                }
+            }
+        }
+    }
+
+    int trunk_resident = 0;
+    int trunk_total = 0;
+    trunk_full_vram_exl3_ = true;
+    for (int l = 0; l < trunk_layers; ++l) {
+        trunk_resident += layers_[size_t(l)].num_vram_slots;
+        trunk_total += layers_[size_t(l)].num_experts;
+        if (layers_[size_t(l)].num_vram_slots < layers_[size_t(l)].num_experts) {
+            trunk_full_vram_exl3_ = false;
+        }
+    }
+    int mtp_resident = 0;
+    int mtp_total = 0;
+    for (int l = trunk_layers; l < num_layers; ++l) {
+        mtp_resident += layers_[size_t(l)].num_vram_slots;
+        mtp_total += layers_[size_t(l)].num_experts;
     }
 
     // Upload GPU-indexed EXL3 expert table [num_layers, max_num_experts_] (nullptr entries denote cold/unused)
@@ -6132,14 +6158,29 @@ void NemoChonkMoePool::init_exl3(
     const double avg_bpw = (total_experts_all > 0)
         ? (double(total_bits_sum) / double(2ULL * size_t(total_experts_all)))
         : 0.0;
-    std::printf(
-        "[NemoChonkMoE] Ready (EXL3-v5 mixed-BPW avg=%.2f bpw, %s): total=%.2f GiB | VRAM=%.2f GiB (%d/%d experts, %.1f%%)\n",
-        avg_bpw,
-        full_vram_exl3_ ? "100% VRAM resident" : "VRAM + cold staging",
-        double(total_exl3_bytes) / (1024.0 * 1024.0 * 1024.0),
-        double(v_off) / (1024.0 * 1024.0 * 1024.0),
-        resident_experts, total_experts_all,
-        100.0 * double(resident_experts) / double(std::max(1, total_experts_all)));
+    if (mtp_total > 0) {
+        std::printf(
+            "[NemoChonkMoE] Ready (EXL3-v5 mixed-BPW avg=%.2f bpw, %s): total=%.2f GiB | VRAM=%.2f GiB (%d/%d experts, %.1f%% | trunk=%d/%d %.1f%%, mtp=%d/%d %.1f%%)\n",
+            avg_bpw,
+            full_vram_exl3_ ? "100% VRAM resident" : (trunk_full_vram_exl3_ ? "100% trunk VRAM + partial MTP" : "VRAM + cold staging"),
+            double(total_exl3_bytes) / (1024.0 * 1024.0 * 1024.0),
+            double(v_off) / (1024.0 * 1024.0 * 1024.0),
+            resident_experts, total_experts_all,
+            100.0 * double(resident_experts) / double(std::max(1, total_experts_all)),
+            trunk_resident, trunk_total,
+            100.0 * double(trunk_resident) / double(std::max(1, trunk_total)),
+            mtp_resident, mtp_total,
+            100.0 * double(mtp_resident) / double(std::max(1, mtp_total)));
+    } else {
+        std::printf(
+            "[NemoChonkMoE] Ready (EXL3-v5 mixed-BPW avg=%.2f bpw, %s): total=%.2f GiB | VRAM=%.2f GiB (%d/%d experts, %.1f%%)\n",
+            avg_bpw,
+            full_vram_exl3_ ? "100% VRAM resident" : "VRAM + cold staging",
+            double(total_exl3_bytes) / (1024.0 * 1024.0 * 1024.0),
+            double(v_off) / (1024.0 * 1024.0 * 1024.0),
+            resident_experts, total_experts_all,
+            100.0 * double(resident_experts) / double(std::max(1, total_experts_all)));
+    }
 }
 
 void NemoChonkMoePool::init_exl3_synthetic(
@@ -6374,6 +6415,7 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_w_,   exl3_max_pairs_ * sizeof(float),   cudaHostAllocDefault));
 
     full_vram_exl3_ = (resident_experts == total_experts_all);
+    trunk_full_vram_exl3_ = full_vram_exl3_;
     exl3_mode_ = true;
     {
         bool grouped_pf = true;

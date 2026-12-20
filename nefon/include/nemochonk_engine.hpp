@@ -393,6 +393,7 @@ private:
     int psr_protect_ = 2;
     bool psr_strict_zero_ = false;
     bool psr_mtp_enabled_ = false;
+    bool mtp_resident_only_psr_ = false;
 
     // Host-RAM token embeddings (mmap pointer into st_)
     const void* tok_emb_ptr_ = nullptr;
