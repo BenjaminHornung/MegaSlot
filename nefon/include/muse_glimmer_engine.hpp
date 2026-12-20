@@ -137,6 +137,7 @@ public:
     bool photon_enabled() const { return enable_photon_; }
     bool kv_cache_int8() const { return kv_int8_; }
     hf::kvarn::KVarNMode kvarn_mode() const { return kvarn_mode_; }
+    int last_prefill_compressed_from() const { return last_prefill_compressed_from_; }
     int lora_rank() const { return lora_rank_; }
     int photon_min_tokens() const { return photon_min_tokens_; }
     bool try_reuse_prefix_slot(int slot, int new_pos);
@@ -202,6 +203,7 @@ private:
     bool rope_neox_       = true;
     bool kv_int8_         = false;
     bool use_kvarn_global_ = false;
+    int last_prefill_compressed_from_ = -1;
     hf::kvarn::KVarNMode kvarn_mode_ = hf::kvarn::KVarNMode::OFF;
     hf::kvarn::KVarNTileLayout kvarn_layout_{};
 

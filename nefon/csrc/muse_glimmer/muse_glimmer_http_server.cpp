@@ -690,6 +690,11 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         lcp < 512) {
         lcp = 0;
     }
+    if (engine_.last_prefill_compressed_from() >= 0 &&
+        static_cast<int>(lcp) > engine_.last_prefill_compressed_from() &&
+        static_cast<int>(prompt_ids.size()) < 4096) {
+        lcp = static_cast<size_t>(engine_.last_prefill_compressed_from());
+    }
     if (lcp > 0 && engine_.try_reuse_prefix(static_cast<int>(lcp))) {
         res.prefix_hit = lcp;
     } else {

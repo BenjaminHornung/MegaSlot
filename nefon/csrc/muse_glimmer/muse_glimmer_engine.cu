@@ -71,6 +71,7 @@ void MuseGlimmerEngine::release() {
     layers_.clear();
     history_ids_.clear();
     cur_pos_ = 0;
+    last_prefill_compressed_from_ = -1;
     is_exl3_ = false;
     initialized_ = false;
 }
@@ -247,7 +248,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     const size_t kv_elem_bytes = kv_int8_ ? sizeof(int8_t) : sizeof(__half);
     const size_t kv_scale_extra = kv_int8_ ? (size_t(cfg_.num_kv_heads) * sizeof(float)) : 0ULL;
     const size_t swa_kv_bytes = 2ULL * size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) *
-                                size_t(swa_cap_) * (kv_dim * kv_elem_bytes + kv_scale_extra);
+                                size_t(swa_cap_) * kv_dim * sizeof(__half);
 
     const int H  = cfg_.hidden_size;
     const int FF = cfg_.intermediate_size;
@@ -483,11 +484,9 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     }
 
     const size_t global_pool_tokens = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
+    d_swa_k_cache_ = arena_.alloc_typed<__half>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_k", 256);
+    d_swa_v_cache_ = arena_.alloc_typed<__half>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_v", 256);
     if (kv_int8_) {
-        d_swa_k_cache_i8_    = arena_.alloc_typed<int8_t>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_k_i8", 256);
-        d_swa_v_cache_i8_    = arena_.alloc_typed<int8_t>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_v_i8", 256);
-        d_swa_k_scale_       = arena_.alloc_typed<float>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * size_t(cfg_.num_kv_heads), "mg_swa_ks", 256);
-        d_swa_v_scale_       = arena_.alloc_typed<float>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * size_t(cfg_.num_kv_heads), "mg_swa_vs", 256);
         if (use_kvarn_global_) {
             const size_t n_glob = size_t(std::max(1, cfg_.num_global_layers));
             d_global_kvarn_tiles_  = arena_.alloc_typed<uint8_t>(n_glob * size_t(num_global_pages_) * size_t(cfg_.num_kv_heads) * size_t(kvarn_layout_.tile_bytes), "mg_glob_kvarn", 256);
@@ -502,8 +501,6 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
             d_global_v_scale_    = arena_.alloc_typed<float>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * size_t(cfg_.num_kv_heads), "mg_glob_vs", 256);
         }
     } else {
-        d_swa_k_cache_    = arena_.alloc_typed<__half>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_k", 256);
-        d_swa_v_cache_    = arena_.alloc_typed<__half>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_v", 256);
         d_global_k_cache_ = arena_.alloc_typed<__half>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * kv_dim, "mg_glob_k", 256);
         d_global_v_cache_ = arena_.alloc_typed<__half>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * kv_dim, "mg_glob_v", 256);
     }
@@ -658,6 +655,7 @@ int MuseGlimmerEngine::estimate_prefill_kv_tokens(int num_tokens) const {
 
 void MuseGlimmerEngine::reset() {
     cur_pos_ = 0;
+    last_prefill_compressed_from_ = -1;
     history_ids_.clear();
     swa_ckpt_pos_ = 0;
     std::fill(slot_pos_.begin(), slot_pos_.end(), 0);
@@ -684,6 +682,7 @@ void MuseGlimmerEngine::reset_slot(int slot) {
     }
     if (slot == 0) {
         cur_pos_ = 0;
+    last_prefill_compressed_from_ = -1;
         history_ids_.clear();
         swa_ckpt_pos_ = 0;
     }
@@ -695,29 +694,17 @@ void MuseGlimmerEngine::swa_slot0_copy(bool to_host, std::vector<uint8_t>& buf) 
     const int hkv = cfg_.num_kv_heads;
     const size_t swa_layer_stride = size_t(max_batch_slots_) * size_t(swa_cap_) * size_t(KVD);
     const size_t swa_s_stride = size_t(max_batch_slots_) * size_t(swa_cap_) * size_t(hkv);
-    const size_t kv_bytes = kv_int8_ ? size_t(swa_cap_) * size_t(KVD) : size_t(swa_cap_) * size_t(KVD) * sizeof(__half);
-    const size_t sc_bytes = kv_int8_ ? size_t(swa_cap_) * size_t(hkv) * sizeof(float) : 0;
-    const size_t per_layer = 2 * kv_bytes + 2 * sc_bytes;
+    const size_t kv_bytes = size_t(swa_cap_) * size_t(KVD) * sizeof(__half);
+    const size_t per_layer = 2 * kv_bytes;
     if (to_host) buf.resize(size_t(n_swa) * per_layer);
 
     const auto kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
     size_t off = 0;
     for (int s = 0; s < n_swa; ++s) {
-        if (kv_int8_) {
-            void* k_dev = d_swa_k_cache_i8_ + size_t(s) * swa_layer_stride;
-            void* v_dev = d_swa_v_cache_i8_ + size_t(s) * swa_layer_stride;
-            void* ks_dev = d_swa_k_scale_ + size_t(s) * swa_s_stride;
-            void* vs_dev = d_swa_v_scale_ + size_t(s) * swa_s_stride;
-            HF_CUDA_CHECK(cudaMemcpyAsync(to_host ? (void*)(buf.data() + off) : k_dev, to_host ? k_dev : (void*)(buf.data() + off), kv_bytes, kind, stream_)); off += kv_bytes;
-            HF_CUDA_CHECK(cudaMemcpyAsync(to_host ? (void*)(buf.data() + off) : v_dev, to_host ? v_dev : (void*)(buf.data() + off), kv_bytes, kind, stream_)); off += kv_bytes;
-            HF_CUDA_CHECK(cudaMemcpyAsync(to_host ? (void*)(buf.data() + off) : ks_dev, to_host ? ks_dev : (void*)(buf.data() + off), sc_bytes, kind, stream_)); off += sc_bytes;
-            HF_CUDA_CHECK(cudaMemcpyAsync(to_host ? (void*)(buf.data() + off) : vs_dev, to_host ? vs_dev : (void*)(buf.data() + off), sc_bytes, kind, stream_)); off += sc_bytes;
-        } else {
-            void* k_dev = d_swa_k_cache_ + size_t(s) * swa_layer_stride;
-            void* v_dev = d_swa_v_cache_ + size_t(s) * swa_layer_stride;
-            HF_CUDA_CHECK(cudaMemcpyAsync(to_host ? (void*)(buf.data() + off) : k_dev, to_host ? k_dev : (void*)(buf.data() + off), kv_bytes, kind, stream_)); off += kv_bytes;
-            HF_CUDA_CHECK(cudaMemcpyAsync(to_host ? (void*)(buf.data() + off) : v_dev, to_host ? v_dev : (void*)(buf.data() + off), kv_bytes, kind, stream_)); off += kv_bytes;
-        }
+        void* k_dev = d_swa_k_cache_ + size_t(s) * swa_layer_stride;
+        void* v_dev = d_swa_v_cache_ + size_t(s) * swa_layer_stride;
+        HF_CUDA_CHECK(cudaMemcpyAsync(to_host ? (void*)(buf.data() + off) : k_dev, to_host ? k_dev : (void*)(buf.data() + off), kv_bytes, kind, stream_)); off += kv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(to_host ? (void*)(buf.data() + off) : v_dev, to_host ? v_dev : (void*)(buf.data() + off), kv_bytes, kind, stream_)); off += kv_bytes;
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
@@ -742,6 +729,9 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     if (new_raw_pos < 0 || new_raw_pos > cur_raw) return false;
     const int trim = cur_raw - new_raw_pos;
     const int new_pos = cur - trim;
+    if (slot == 0 && last_prefill_compressed_from_ >= 0 && new_raw_pos <= last_prefill_compressed_from_) {
+        last_prefill_compressed_from_ = -1;
+    }
     if (use_kvarn_global_ && (new_pos & 127) != 0 && (cur >> 7) != (new_pos >> 7)) {
         return false;
     }
@@ -813,27 +803,12 @@ bool MuseGlimmerEngine::save_session(const std::string& path) const {
         const size_t swa_s_stride = size_t(max_batch_slots_) * size_t(scap) * size_t(hkv);
         std::vector<uint8_t> buf;
         for (int s = 0; s < n_swa; ++s) {
-            if (kv_int8_) {
-                const size_t nb = size_t(swa_toks) * size_t(KVD);
-                buf.resize(nb);
-                HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_swa_k_cache_i8_ + size_t(s) * swa_layer_stride, nb, cudaMemcpyDeviceToHost));
-                wr(buf.data(), nb);
-                HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_swa_v_cache_i8_ + size_t(s) * swa_layer_stride, nb, cudaMemcpyDeviceToHost));
-                wr(buf.data(), nb);
-                const size_t sb = size_t(swa_toks) * size_t(hkv) * sizeof(float);
-                buf.resize(sb);
-                HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_swa_k_scale_ + size_t(s) * swa_s_stride, sb, cudaMemcpyDeviceToHost));
-                wr(buf.data(), sb);
-                HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_swa_v_scale_ + size_t(s) * swa_s_stride, sb, cudaMemcpyDeviceToHost));
-                wr(buf.data(), sb);
-            } else {
-                const size_t nb = size_t(swa_toks) * size_t(KVD) * sizeof(__half);
-                buf.resize(nb);
-                HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_swa_k_cache_ + size_t(s) * swa_layer_stride, nb, cudaMemcpyDeviceToHost));
-                wr(buf.data(), nb);
-                HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_swa_v_cache_ + size_t(s) * swa_layer_stride, nb, cudaMemcpyDeviceToHost));
-                wr(buf.data(), nb);
-            }
+            const size_t nb = size_t(swa_toks) * size_t(KVD) * sizeof(__half);
+            buf.resize(nb);
+            HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_swa_k_cache_ + size_t(s) * swa_layer_stride, nb, cudaMemcpyDeviceToHost));
+            wr(buf.data(), nb);
+            HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_swa_v_cache_ + size_t(s) * swa_layer_stride, nb, cudaMemcpyDeviceToHost));
+            wr(buf.data(), nb);
         }
     }
     if (n_pages > 0 || (use_kvarn_global_ && (cpos & 127) > 0)) {
@@ -930,27 +905,12 @@ bool MuseGlimmerEngine::load_session(const std::string& path) {
         const size_t swa_s_stride = size_t(max_batch_slots_) * size_t(scap) * size_t(hkv);
         std::vector<uint8_t> buf;
         for (int s = 0; s < n_swa; ++s) {
-            if (kv_int8_) {
-                const size_t nb = size_t(swa_toks) * size_t(KVD);
-                buf.resize(nb);
-                if (!rd(buf.data(), nb)) { reset(); return false; }
-                HF_CUDA_CHECK(cudaMemcpy(d_swa_k_cache_i8_ + size_t(s) * swa_layer_stride, buf.data(), nb, cudaMemcpyHostToDevice));
-                if (!rd(buf.data(), nb)) { reset(); return false; }
-                HF_CUDA_CHECK(cudaMemcpy(d_swa_v_cache_i8_ + size_t(s) * swa_layer_stride, buf.data(), nb, cudaMemcpyHostToDevice));
-                const size_t sb = size_t(swa_toks) * size_t(hkv) * sizeof(float);
-                buf.resize(sb);
-                if (!rd(buf.data(), sb)) { reset(); return false; }
-                HF_CUDA_CHECK(cudaMemcpy(d_swa_k_scale_ + size_t(s) * swa_s_stride, buf.data(), sb, cudaMemcpyHostToDevice));
-                if (!rd(buf.data(), sb)) { reset(); return false; }
-                HF_CUDA_CHECK(cudaMemcpy(d_swa_v_scale_ + size_t(s) * swa_s_stride, buf.data(), sb, cudaMemcpyHostToDevice));
-            } else {
-                const size_t nb = size_t(swa_toks) * size_t(KVD) * sizeof(__half);
-                buf.resize(nb);
-                if (!rd(buf.data(), nb)) { reset(); return false; }
-                HF_CUDA_CHECK(cudaMemcpy(d_swa_k_cache_ + size_t(s) * swa_layer_stride, buf.data(), nb, cudaMemcpyHostToDevice));
-                if (!rd(buf.data(), nb)) { reset(); return false; }
-                HF_CUDA_CHECK(cudaMemcpy(d_swa_v_cache_ + size_t(s) * swa_layer_stride, buf.data(), nb, cudaMemcpyHostToDevice));
-            }
+            const size_t nb = size_t(swa_toks) * size_t(KVD) * sizeof(__half);
+            buf.resize(nb);
+            if (!rd(buf.data(), nb)) { reset(); return false; }
+            HF_CUDA_CHECK(cudaMemcpy(d_swa_k_cache_ + size_t(s) * swa_layer_stride, buf.data(), nb, cudaMemcpyHostToDevice));
+            if (!rd(buf.data(), nb)) { reset(); return false; }
+            HF_CUDA_CHECK(cudaMemcpy(d_swa_v_cache_ + size_t(s) * swa_layer_stride, buf.data(), nb, cudaMemcpyHostToDevice));
         }
     }
     if (n_pages > 0 || (use_kvarn_global_ && (cpos & 127) > 0)) {
@@ -1232,14 +1192,14 @@ int32_t MuseGlimmerEngine::forward_chunk(
                 if (do_prof) cudaEventRecord(ev2, stream_);
                 linear_f32(lw.wo, d_attn_out_, d_res_, M);
             }
-        } else if (kv_int8_) {
+        } else if (!lw.is_swa && kv_int8_) {
             const size_t slot_s_stride = size_t(cache_cap) * size_t(HKV);
-            const size_t s_stride = lw.is_swa ? (size_t(max_batch_slots_) * slot_s_stride) : slot_s_stride;
-            const size_t s_sc_off = (!lw.is_swa || is_batched) ? 0ULL : (size_t(slot_id) * slot_s_stride);
-            int8_t* kc = (lw.is_swa ? d_swa_k_cache_i8_ : d_global_k_cache_i8_) + size_t(lw.cache_ord) * layer_stride + s_kv_off;
-            int8_t* vc = (lw.is_swa ? d_swa_v_cache_i8_ : d_global_v_cache_i8_) + size_t(lw.cache_ord) * layer_stride + s_kv_off;
-            float* ks  = (lw.is_swa ? d_swa_k_scale_    : d_global_k_scale_)    + size_t(lw.cache_ord) * s_stride + s_sc_off;
-            float* vs  = (lw.is_swa ? d_swa_v_scale_    : d_global_v_scale_)    + size_t(lw.cache_ord) * s_stride + s_sc_off;
+            const size_t s_stride = slot_s_stride;
+            const size_t s_sc_off = 0ULL;
+            int8_t* kc = d_global_k_cache_i8_ + size_t(lw.cache_ord) * layer_stride + s_kv_off;
+            int8_t* vc = d_global_v_cache_i8_ + size_t(lw.cache_ord) * layer_stride + s_kv_off;
+            float* ks  = d_global_k_scale_    + size_t(lw.cache_ord) * s_stride + s_sc_off;
+            float* vs  = d_global_v_scale_    + size_t(lw.cache_ord) * s_stride + s_sc_off;
             if (is_batched) {
                 launch_mg_kv_norm_rope_store_batched_i8(d_k_, d_v_, lw.k_norm, kc, vc, ks, vs,
                                                         d_batch_pos_, d_batch_slots_, slot_kv_stride, slot_s_stride,
@@ -1704,6 +1664,9 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                     }
                 }
             }
+                if (slot == 0 && last_prefill_compressed_from_ < 0) {
+                    last_prefill_compressed_from_ = static_cast<int>(history_ids_.size()) + head;
+                }
                 slot_history_[size_t(slot)].insert(slot_history_[size_t(slot)].end(), h_tokens, h_tokens + num_tokens);
                 if (slot == 0) {
                     history_ids_.insert(history_ids_.end(), h_tokens, h_tokens + num_tokens);
@@ -1992,14 +1955,14 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                                               d_gate_, nullptr);
                 linear_f32(lw.wo, d_attn_out_, d_res_, cur_m);
             }
-        } else if (kv_int8_) {
+        } else if (!lw.is_swa && kv_int8_) {
             const size_t slot_s_stride = size_t(cache_cap) * size_t(HKV);
-            const size_t s_stride = lw.is_swa ? (size_t(max_batch_slots_) * slot_s_stride) : slot_s_stride;
-            const size_t s_sc_off = lw.is_swa ? (size_t(slot_id) * slot_s_stride) : 0ULL;
-            int8_t* kc = (lw.is_swa ? d_swa_k_cache_i8_ : d_global_k_cache_i8_) + size_t(lw.cache_ord) * layer_stride + s_kv_off;
-            int8_t* vc = (lw.is_swa ? d_swa_v_cache_i8_ : d_global_v_cache_i8_) + size_t(lw.cache_ord) * layer_stride + s_kv_off;
-            float* ks  = (lw.is_swa ? d_swa_k_scale_    : d_global_k_scale_)    + size_t(lw.cache_ord) * s_stride + s_sc_off;
-            float* vs  = (lw.is_swa ? d_swa_v_scale_    : d_global_v_scale_)    + size_t(lw.cache_ord) * s_stride + s_sc_off;
+            const size_t s_stride = slot_s_stride;
+            const size_t s_sc_off = 0ULL;
+            int8_t* kc = d_global_k_cache_i8_ + size_t(lw.cache_ord) * layer_stride + s_kv_off;
+            int8_t* vc = d_global_v_cache_i8_ + size_t(lw.cache_ord) * layer_stride + s_kv_off;
+            float* ks  = d_global_k_scale_    + size_t(lw.cache_ord) * s_stride + s_sc_off;
+            float* vs  = d_global_v_scale_    + size_t(lw.cache_ord) * s_stride + s_sc_off;
             launch_mg_kv_norm_rope_store_i8(d_k_, d_v_, lw.k_norm, kc, vc, ks, vs, past_len, cur_m, HKV, D,
                                             cfg_.rope_dim, theta, cfg_.rms_norm_eps, lw.is_swa, rope_neox_,
                                             cache_cap, stream_, nullptr, page_table);
