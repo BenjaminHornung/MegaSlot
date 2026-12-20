@@ -5923,14 +5923,29 @@ void ggml_linear_q4k_pair_bm16_bn32_bk256_q8in_gfx11_kernel(
     float* __restrict__ out_sum,
     int M, int N, int K, size_t rbytes)
 {
-    __shared__ int8_t  s_A[16][264];
-    __shared__ uint8_t s_B[32][264];
-    __shared__ float   s_xs[16][9];
-    __shared__ float   s_xsum[16][9];
-    __shared__ float   s_ds[32][9];
-    __shared__ float   s_dm[32][9];
-    __shared__ float   s_red0[4][16][32];
-    __shared__ float   s_red1[4][16][32];
+    union PairSmem {
+        struct {
+            int8_t  s_A[16][264];
+            uint8_t s_B[32][264];
+            float   s_xs[16][9];
+            float   s_xsum[16][9];
+            float   s_ds[32][9];
+            float   s_dm[32][9];
+        } k;
+        struct {
+            float s_red0[4][16][32];
+            float s_red1[4][16][32];
+        } e;
+    };
+    __shared__ PairSmem psmem;
+    auto& s_A    = psmem.k.s_A;
+    auto& s_B    = psmem.k.s_B;
+    auto& s_xs   = psmem.k.s_xs;
+    auto& s_xsum = psmem.k.s_xsum;
+    auto& s_ds   = psmem.k.s_ds;
+    auto& s_dm   = psmem.k.s_dm;
+    auto& s_red0 = psmem.e.s_red0;
+    auto& s_red1 = psmem.e.s_red1;
 
     const int cta_n = int(blockIdx.x) * 32;
     const int tid   = int(threadIdx.x);
