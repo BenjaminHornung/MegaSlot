@@ -737,6 +737,79 @@ struct NoWaitBiasController {
     }
 };
 
+// ============================================================================
+// 5. Opt-In SwiReasoning + SpecReason [/THINK] Early-Exit (Default OFF = 0.0)
+// ============================================================================
+
+struct ThinkEarlyExitController {
+    float mtp_think_exit_prob = 0.0f; // 0.0 = OFF; (0, 1] triggers on MTP d=0 [/THINK]
+    float entropy_think_exit = 0.0f;  // 0.0 = OFF; (0, 2] triggers after N low-uncertainty steps
+    int min_think_tokens = 32;        // minimum [THINK] tokens before early-exit can fire
+    int entropy_steps = 8;            // consecutive low-uncertainty steps required
+    int64_t think_close_id = 35;
+
+    int low_entropy_streak = 0;
+    bool triggered_mtp = false;
+    bool triggered_entropy = false;
+
+    bool enabled() const noexcept {
+        return mtp_think_exit_prob > 0.0f || entropy_think_exit > 0.0f;
+    }
+
+    void reset() noexcept {
+        low_entropy_streak = 0;
+        triggered_mtp = false;
+        triggered_entropy = false;
+    }
+
+    bool eligible(bool in_think, int think_used) const noexcept {
+        return enabled() && in_think && think_used >= std::max(0, min_think_tokens);
+    }
+
+    // SpecReason-style probe: if MTP d=0 draft head predicts [/THINK] with
+    // probability >= mtp_think_exit_prob after min_think_tokens, trigger exit.
+    bool check_mtp_draft(bool in_think, int think_used, int64_t d0_tok, float d0_prob) noexcept {
+        if (mtp_think_exit_prob <= 0.0f || !in_think || think_used < std::max(0, min_think_tokens)) {
+            return false;
+        }
+        if (d0_tok == think_close_id && d0_prob >= mtp_think_exit_prob && !std::isnan(d0_prob)) {
+            triggered_mtp = true;
+            return true;
+        }
+        return false;
+    }
+
+    // SwiReasoning-style low-entropy collapse: uncertainty (e.g. 1 - top1_prob or H)
+    // stays <= entropy_think_exit for `entropy_steps` consecutive think tokens after min_think_tokens.
+    bool observe_uncertainty(bool in_think, int think_used, float uncertainty) noexcept {
+        if (entropy_think_exit <= 0.0f) return false;
+        if (!in_think || think_used < std::max(0, min_think_tokens) ||
+            !(uncertainty >= 0.0f) || std::isnan(uncertainty)) {
+            low_entropy_streak = 0;
+            return false;
+        }
+        if (uncertainty <= entropy_think_exit) {
+            ++low_entropy_streak;
+            if (low_entropy_streak >= std::max(1, entropy_steps)) {
+                triggered_entropy = true;
+                return true;
+            }
+        } else {
+            low_entropy_streak = 0;
+        }
+        return false;
+    }
+
+    bool observe_top1_prob(bool in_think, int think_used, float top1_prob) noexcept {
+        if (!(top1_prob >= 0.0f && top1_prob <= 1.0001f) || std::isnan(top1_prob)) {
+            low_entropy_streak = 0;
+            return false;
+        }
+        const float u = std::max(0.0f, 1.0f - std::min(1.0f, top1_prob));
+        return observe_uncertainty(in_think, think_used, u);
+    }
+};
+
 struct NemoChonkGenParams {
     int max_tokens = 4096;
     float temperature = 0.0f;
@@ -759,6 +832,10 @@ struct NemoChonkGenParams {
     ResponseFormatSpec response_format;
     float nowait_bias = 0.0f;
     float think_close_ramp = 0.0f;
+    float mtp_think_exit_prob = 0.0f;
+    float entropy_think_exit = 0.0f;
+    int think_exit_min_tokens = 32;
+    int entropy_think_exit_steps = 8;
 };
 
 struct NemoChonkGenResult {

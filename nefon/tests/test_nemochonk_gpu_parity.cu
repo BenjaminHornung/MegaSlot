@@ -605,6 +605,8 @@ void test_gdp_parity() {
     run_gdp_case(4, 2, 4, 16, 8, 3, "GPU GDP M=4 prefill (general DK=16,DV=8,R=3) matches cpu_ref");
     run_gdp_case(1, 2, 2, 128, 64, 3, "GPU GDP M=1 decode (fast DK=128,DV=64,R=3) matches cpu_ref");
     run_gdp_case(3, 2, 2, 128, 64, 3, "GPU GDP M=3 prefill (fast DK=128,DV=64,R=3) matches cpu_ref");
+    run_gdp_case(64, 2, 2, 128, 64, 3, "GPU GDP M=64 chunk-pipelined prefill (DK=128,DV=64,R=3) matches cpu_ref");
+    run_gdp_case(129, 2, 2, 128, 64, 3, "GPU GDP M=129 tail prefill (DK=128,DV=64,R=3) matches cpu_ref");
 }
 
 // 5. DSA Parity (indexer + sparse MQA)

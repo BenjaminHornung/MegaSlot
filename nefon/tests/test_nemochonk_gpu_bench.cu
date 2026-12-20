@@ -1885,6 +1885,32 @@ void bench_gdp_and_wr_95b() {
         chk(cudaFree(d_state), "f"); chk(cudaFree(d_out), "f"); chk(cudaFree(d_hist), "f");
     }
 
+    // 1b) 32x GDP H3 M=512 prefill (chunk-pipelined vs serial)
+    {
+        constexpr int kLayers = 32, H_QK = 24, H_V = 24, DK = 128, DV = 64, R = 3, M = 512;
+        const size_t qkv_dim = size_t(H_QK) * DK + size_t(H_QK) * R * DK + size_t(H_V) * R * DV;
+        const size_t state_elems = size_t(H_V) * DV * DK;
+        float *d_qkv = nullptr, *d_g = nullptr, *d_beta = nullptr, *d_state = nullptr, *d_out = nullptr;
+        chk(cudaMalloc(&d_qkv, size_t(M) * qkv_dim * sizeof(float)), "qkv512");
+        chk(cudaMalloc(&d_g, size_t(M) * H_V * sizeof(float)), "g512");
+        chk(cudaMalloc(&d_beta, size_t(M) * H_V * R * sizeof(float)), "b512");
+        chk(cudaMalloc(&d_state, size_t(kLayers) * state_elems * sizeof(float)), "st512");
+        chk(cudaMalloc(&d_out, size_t(M) * H_V * DV * sizeof(float)), "out512");
+        chk(cudaMemset(d_qkv, 0x3D, size_t(M) * qkv_dim * sizeof(float)), "m");
+        chk(cudaMemset(d_g, 0, size_t(M) * H_V * sizeof(float)), "m");
+        chk(cudaMemset(d_beta, 0, size_t(M) * H_V * R * sizeof(float)), "m");
+        chk(cudaMemset(d_state, 0, size_t(kLayers) * state_elems * sizeof(float)), "m");
+        const double m512_ms = bench_gpu_ms(3, 12, stream, [&](int) {
+            for (int l = 0; l < kLayers; ++l) {
+                launch_gdp_recurrence_h3(d_qkv, d_g, d_beta, d_state + size_t(l) * state_elems, d_out,
+                                         M, H_QK, H_V, DK, DV, R, stream);
+            }
+        });
+        std::printf("  32x GDP H3 M=512 Prefill   : %6.3f ms (%.3f ms/L)\n", m512_ms, m512_ms / kLayers);
+        chk(cudaFree(d_qkv), "f"); chk(cudaFree(d_g), "f"); chk(cudaFree(d_beta), "f");
+        chk(cudaFree(d_state), "f"); chk(cudaFree(d_out), "f");
+    }
+
     // 2) 32x w_decay (24x3072 BF16) + w_beta (72x3072 BF16): Unfused vs Fused Pair
     {
         constexpr int kLayers = 32, H = 3072, R1 = 24, R2 = 72;

@@ -412,6 +412,7 @@ struct ThinkBudget {
     int64_t open_id = 34;
     int64_t close_id = 35;
     std::vector<int64_t> forced;
+    std::vector<int64_t> early_close_forced;
     bool fired = false;
 
     static ThinkBudget make(bool thinking_enabled,
@@ -434,6 +435,12 @@ struct ThinkBudget {
         return b;
     }
 
+    void ensure_early_close_tokens(const TekkenTokenizer& tok) {
+        if (early_close_forced.empty()) {
+            early_close_forced = tok.tokenize_segment("\n[/THINK]", /*allow_special=*/true);
+        }
+    }
+
     void observe(int64_t t) {
         if (!enabled) return;
         if (t == open_id) {
@@ -448,18 +455,19 @@ struct ThinkBudget {
     bool due() const { return enabled && in_think && limit > 0 && used >= limit; }
 
     template <class EvalNextFn, class EmitFn>
-    bool force_close(NemoChonkEngine& eng,
-                     int64_t& pending,
-                     int max_ctx,
-                     EvalNextFn&& eval_next,
-                     EmitFn&& emit,
-                     const std::vector<int64_t>* extra_after = nullptr) {
+    bool force_close_with(NemoChonkEngine& eng,
+                          int64_t& pending,
+                          int max_ctx,
+                          EvalNextFn&& eval_next,
+                          EmitFn&& emit,
+                          const std::vector<int64_t>& close_toks,
+                          const std::vector<int64_t>* extra_after = nullptr) {
         in_think = false;
         fired = true;
         std::vector<int64_t> seq;
-        seq.reserve(forced.size() + 1 + (extra_after ? extra_after->size() : 0));
+        seq.reserve(close_toks.size() + 1 + (extra_after ? extra_after->size() : 0));
         seq.push_back(pending);
-        seq.insert(seq.end(), forced.begin(), forced.end());
+        seq.insert(seq.end(), close_toks.begin(), close_toks.end());
         if (extra_after) seq.insert(seq.end(), extra_after->begin(), extra_after->end());
         if (eng.current_seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return false;
 
@@ -468,7 +476,7 @@ struct ThinkBudget {
             const bool is_last = (i + 1 == seq.size());
             next_tok = eval_next(seq[i], eng.current_seq_len(), is_last);
         }
-        for (int64_t t : forced) {
+        for (int64_t t : close_toks) {
             if (!emit(t)) return false;
         }
         if (extra_after) {
@@ -478,6 +486,29 @@ struct ThinkBudget {
         }
         pending = next_tok;
         return true;
+    }
+
+    template <class EvalNextFn, class EmitFn>
+    bool force_close(NemoChonkEngine& eng,
+                     int64_t& pending,
+                     int max_ctx,
+                     EvalNextFn&& eval_next,
+                     EmitFn&& emit,
+                     const std::vector<int64_t>* extra_after = nullptr) {
+        return force_close_with(eng, pending, max_ctx, std::forward<EvalNextFn>(eval_next),
+                                std::forward<EmitFn>(emit), forced, extra_after);
+    }
+
+    template <class EvalNextFn, class EmitFn>
+    bool force_close_early(NemoChonkEngine& eng,
+                           int64_t& pending,
+                           int max_ctx,
+                           EvalNextFn&& eval_next,
+                           EmitFn&& emit,
+                           const std::vector<int64_t>* extra_after = nullptr) {
+        const auto& toks = early_close_forced.empty() ? forced : early_close_forced;
+        return force_close_with(eng, pending, max_ctx, std::forward<EvalNextFn>(eval_next),
+                                std::forward<EmitFn>(emit), toks, extra_after);
     }
 };
 
@@ -1400,6 +1431,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
     ThinkBudget think_budget = ThinkBudget::make(
         params.start_in_think, params.think_budget, params.client_think_budget, max_new, tok_);
+    ThinkEarlyExitController early_exit;
+    early_exit.mtp_think_exit_prob = std::clamp(params.mtp_think_exit_prob, 0.0f, 1.0f);
+    early_exit.entropy_think_exit = std::clamp(params.entropy_think_exit, 0.0f, 2.0f);
+    early_exit.min_think_tokens = std::max(0, params.think_exit_min_tokens);
+    early_exit.entropy_steps = std::max(1, params.entropy_think_exit_steps);
+    early_exit.think_close_id = tok_.think_close_id();
+    if (early_exit.enabled() && think_budget.enabled) {
+        think_budget.ensure_early_close_tokens(tok_);
+    }
     ToolChoiceForce force_tool = ToolChoiceForce::make(
         params.start_in_think, params.forced_after_think, tok_);
 
@@ -1556,6 +1596,29 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             }
             if (dk == 0 && can_mtp) {
                 dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, eff_mtp_k), draft_buf);
+                if (early_exit.check_mtp_draft(
+                        think_budget.in_think, think_budget.used,
+                        engine_.last_draft_d0_token(), engine_.last_draft_d0_prob()) &&
+                    next_tok != tok_.think_close_id()) {
+                    const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                    if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                        break;
+                    }
+                    early_exit.reset();
+                    continue;
+                }
+                if (dk == 0 && early_exit.entropy_think_exit > 0.0f &&
+                    engine_.last_draft_d0_token() >= 0 &&
+                    early_exit.observe_top1_prob(
+                        think_budget.in_think, think_budget.used, engine_.last_draft_d0_prob()) &&
+                    next_tok != tok_.think_close_id()) {
+                    const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                    if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                        break;
+                    }
+                    early_exit.reset();
+                    continue;
+                }
                 // Suffix-Hybrid extension: if MTP drafted dk < 6 tokens and the virtual tail
                 // matches a 4-gram anywhere in the 256K prompt+history, append up to K=6 at ZERO GPU cost!
                 if (suffix_hybrid && dk >= 1 && dk < std::min(max_dk, 6) && n_hist >= 4) {
@@ -1665,21 +1728,50 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     continue;
                 }
                 next_tok = static_cast<int64_t>(vr.next_tok);
+                if (early_exit.entropy_think_exit > 0.0f &&
+                    early_exit.eligible(think_budget.in_think, think_budget.used)) {
+                    float p1 = engine_.last_logits_top1_prob();
+                    if (p1 < 0.0f) p1 = engine_.last_draft_d0_prob();
+                    if (early_exit.observe_top1_prob(think_budget.in_think, think_budget.used, p1) &&
+                        next_tok != tok_.think_close_id()) {
+                        const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                        if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                            break;
+                        }
+                        early_exit.reset();
+                    }
+                }
                 continue;
             }
         }
 
         // Standard M=1 step (zero-D2H greedy argmax fast-path, GPU sampler, OR grammar-masked host sample)
         ++req_m1_steps;
+        const bool need_m1_top1 =
+            early_exit.entropy_think_exit > 0.0f &&
+            !can_mtp &&
+            early_exit.eligible(think_budget.in_think, think_budget.used);
         if (step_grammar) {
             (void)engine_.eval_step(static_cast<int32_t>(next_tok), pos, /*return_logits=*/true);
             next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
-        } else if (step_greedy_fast) {
+        } else if (step_greedy_fast && !need_m1_top1) {
             next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), pos, false));
         } else {
             next_tok = static_cast<int64_t>(engine_.eval_step_sampled(
                 next_tok, pos,
                 make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit)));
+        }
+        if (need_m1_top1) {
+            const float p1 = engine_.last_logits_top1_prob();
+            if (p1 >= 0.0f &&
+                early_exit.observe_top1_prob(think_budget.in_think, think_budget.used, p1) &&
+                next_tok != tok_.think_close_id()) {
+                const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                    break;
+                }
+                early_exit.reset();
+            }
         }
     }
 
@@ -1846,7 +1938,7 @@ void NemoChonkHttpServer::run() {
         nlohmann::json feats = nlohmann::json::array({
             "cancel", "think_budget", "moe_3tier_offload", "greedy_fast_path",
             "anthropic_cache_control", "priority_queue", "prefix_warm",
-            "constrained_grammar", "nowait_bias"
+            "constrained_grammar", "nowait_bias", "think_early_exit"
         });
         if (engine_.has_mtp()) feats.push_back("mtp");
         if (cfg_.ngram_draft) feats.push_back("ngram_draft");
@@ -1947,6 +2039,10 @@ void NemoChonkHttpServer::run() {
             {"mtp_draft_k", mtp_draft_k_},
             {"nowait_bias", cfg_.nowait_bias},
             {"think_close_ramp", cfg_.think_close_ramp},
+            {"mtp_think_exit_prob", cfg_.mtp_think_exit_prob},
+            {"entropy_think_exit", cfg_.entropy_think_exit},
+            {"think_exit_min_tokens", cfg_.think_exit_min_tokens},
+            {"entropy_think_exit_steps", cfg_.entropy_think_exit_steps},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", busy_.load()},
@@ -2225,6 +2321,10 @@ void NemoChonkHttpServer::run() {
         params.response_format = std::move(rf_spec);
         params.nowait_bias = std::max(0.0f, json_float_or(body, "nowait_bias", cfg_.nowait_bias));
         params.think_close_ramp = std::max(0.0f, json_float_or(body, "think_close_ramp", cfg_.think_close_ramp));
+        params.mtp_think_exit_prob = std::clamp(json_float_or(body, "mtp_think_exit_prob", cfg_.mtp_think_exit_prob), 0.0f, 1.0f);
+        params.entropy_think_exit = std::clamp(json_float_or(body, "entropy_think_exit", cfg_.entropy_think_exit), 0.0f, 2.0f);
+        params.think_exit_min_tokens = std::max(0, json_int_or(body, "think_exit_min_tokens", cfg_.think_exit_min_tokens));
+        params.entropy_think_exit_steps = std::max(1, json_int_or(body, "entropy_think_exit_steps", cfg_.entropy_think_exit_steps));
 
         int req_tb = client_think_budget(body);
         if (req_tb <= 0 && cfg_.think_budget_from_effort) {
@@ -2573,6 +2673,10 @@ void NemoChonkHttpServer::run() {
         params.response_format = std::move(rf_spec);
         params.nowait_bias = std::max(0.0f, json_float_or(body, "nowait_bias", cfg_.nowait_bias));
         params.think_close_ramp = std::max(0.0f, json_float_or(body, "think_close_ramp", cfg_.think_close_ramp));
+        params.mtp_think_exit_prob = std::clamp(json_float_or(body, "mtp_think_exit_prob", cfg_.mtp_think_exit_prob), 0.0f, 1.0f);
+        params.entropy_think_exit = std::clamp(json_float_or(body, "entropy_think_exit", cfg_.entropy_think_exit), 0.0f, 2.0f);
+        params.think_exit_min_tokens = std::max(0, json_int_or(body, "think_exit_min_tokens", cfg_.think_exit_min_tokens));
+        params.entropy_think_exit_steps = std::max(1, json_int_or(body, "entropy_think_exit_steps", cfg_.entropy_think_exit_steps));
 
         const size_t max_cc_bp = cache_break_offsets.empty()
             ? 0u

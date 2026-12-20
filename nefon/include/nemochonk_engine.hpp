@@ -134,6 +134,9 @@ public:
     float spec_chain1() const noexcept { return spec_chain1_; }
     float spec_chain2() const noexcept { return spec_chain2_; }
     float last_draft_prob() const noexcept { return last_draft_prob_; }
+    int32_t last_draft_d0_token() const noexcept { return last_draft_d0_tok_; }
+    float last_draft_d0_prob() const noexcept { return last_draft_d0_prob_; }
+    float last_logits_top1_prob();
     int draft_shortlist_size() const noexcept { return draft_sl_n_; }
     bool draft_shortlist_ready() const noexcept { return draft_sl_ready_; }
     bool mtp_graphs_enabled() const noexcept { return use_mtp_graphs_; }
@@ -544,6 +547,10 @@ private:
     float spec_chain1_ = 0.85f;
     float spec_chain2_ = 0.70f;
     float last_draft_prob_ = 1.0f;
+    int32_t last_draft_d0_tok_ = -1;
+    float last_draft_d0_prob_ = 0.0f;
+    int last_logits_rows_ = 0;
+    int last_logits_selected_row_ = 0;
 
     // Adaptive 32K EMA + Prompt-History MTP Draft Shortlist (Feature 2)
     int draft_sl_n_ = 0;                   // 0 = disabled (full vocab), default 32768

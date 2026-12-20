@@ -505,6 +505,16 @@ void launch_nemochonk_gpu_sample_verify(
     GpuSampleRowOut* d_out,     // [M] on device
     cudaStream_t stream);
 
+// Exact single-row softmax top-1 probability reduction (zero 1-MB D2H).
+// Writes top1_prob in [0, 1] into d_out_prob (1 float).
+// Scratch requirement: at least 128 floats (64 block max + 64 block sumexp).
+void launch_logits_row_top1_prob_f32(
+    const float* d_logits_row,
+    int V,
+    float* d_scratch,
+    float* d_out_prob,
+    cudaStream_t stream);
+
 // ============================================================================
 // 5. Latent-MoE Router (NORMALIZED_SIGMOID + router_biases, routed_scale=3.16f)
 // ============================================================================

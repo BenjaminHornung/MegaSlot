@@ -3527,6 +3527,108 @@ void test_serving_quick_wins_cpu() {
               logits_after[static_cast<size_t>(ctrl.think_close_id)] == 1.0f,
               "QuickWin-4: NoWait & [/THINK] ramp immediately OFF after [/THINK] (in_think == false)");
     }
+
+    // 12e. Opt-In SwiReasoning + SpecReason [/THINK] Early-Exit (Default OFF)
+    {
+        const char* argv_def[] = {"nefon-serve", "--model", "/tmp/m"};
+        const auto cli_def = hf::parse_serve_cli(3, argv_def);
+        check(cli_def.scfg.mtp_think_exit_prob == 0.0f &&
+              cli_def.scfg.entropy_think_exit == 0.0f &&
+              cli_def.scfg.think_exit_min_tokens == 32 &&
+              cli_def.scfg.entropy_think_exit_steps == 8,
+              "Phase5A-1: --mtp-think-exit-prob and --entropy-think-exit default to 0.0 (OFF)");
+
+        const char* argv_on[] = {
+            "nefon-serve", "--model", "/tmp/m",
+            "--mtp-think-exit-prob", "0.45",
+            "--entropy-think-exit", "0.15",
+            "--think-exit-min-tokens", "48",
+            "--entropy-think-exit-steps", "6"
+        };
+        const auto cli_on = hf::parse_serve_cli(11, argv_on);
+        check(std::fabs(cli_on.scfg.mtp_think_exit_prob - 0.45f) < 1e-6f &&
+              std::fabs(cli_on.scfg.entropy_think_exit - 0.15f) < 1e-6f &&
+              cli_on.scfg.think_exit_min_tokens == 48 &&
+              cli_on.scfg.entropy_think_exit_steps == 6,
+              "Phase5A-1: parse_serve_cli parses early-exit flags cleanly");
+
+        // Default OFF never triggers even after min_think with p=1.0 [/THINK] or 100 low-entropy steps
+        ThinkEarlyExitController off_ctrl;
+        bool any_off = false;
+        for (int i = 0; i < 100; ++i) {
+            any_off |= off_ctrl.check_mtp_draft(true, 64 + i, 35, 1.0f);
+            any_off |= off_ctrl.observe_top1_prob(true, 64 + i, 1.0f);
+        }
+        check(!off_ctrl.enabled() && !any_off && !off_ctrl.triggered_mtp && !off_ctrl.triggered_entropy,
+              "Phase5A-1: Default OFF ThinkEarlyExitController causes zero triggers");
+
+        // MTP [/THINK] probe: honors min_think_tokens, token_id==35, threshold, and in_think
+        ThinkEarlyExitController mtp_ctrl;
+        mtp_ctrl.mtp_think_exit_prob = 0.40f;
+        mtp_ctrl.min_think_tokens = 32;
+        mtp_ctrl.think_close_id = 35;
+        check(!mtp_ctrl.check_mtp_draft(true, 31, 35, 0.99f),
+              "Phase5A-1: MTP early-exit waits until think_used >= min_think_tokens");
+        check(!mtp_ctrl.check_mtp_draft(false, 64, 35, 0.99f),
+              "Phase5A-1: MTP early-exit ignores tokens outside [THINK]");
+        check(!mtp_ctrl.check_mtp_draft(true, 64, 42, 0.99f),
+              "Phase5A-1: MTP early-exit ignores non-[/THINK] tokens");
+        check(!mtp_ctrl.check_mtp_draft(true, 64, 35, 0.39f),
+              "Phase5A-1: MTP early-exit does not fire below probability threshold");
+        check(mtp_ctrl.check_mtp_draft(true, 32, 35, 0.40f) && mtp_ctrl.triggered_mtp,
+              "Phase5A-1: MTP early-exit fires cleanly at think_used==min_think & p==threshold");
+
+        // Low-entropy collapse: honors min_think_tokens, resets streak on spike/non-think/NaN, fires at N=8
+        ThinkEarlyExitController ent_ctrl;
+        ent_ctrl.entropy_think_exit = 0.15f;
+        ent_ctrl.min_think_tokens = 32;
+        ent_ctrl.entropy_steps = 8;
+        for (int i = 0; i < 16; ++i) {
+            check(!ent_ctrl.observe_top1_prob(true, i, 0.99f),
+                  "Phase5A-1: Entropy early-exit waits before min_think_tokens");
+        }
+        check(ent_ctrl.low_entropy_streak == 0,
+              "Phase5A-1: Streak remains 0 before min_think_tokens");
+
+        for (int i = 0; i < 7; ++i) {
+            check(!ent_ctrl.observe_top1_prob(true, 32 + i, 0.90f),
+                  "Phase5A-1: Entropy early-exit does not fire before N=8 consecutive steps");
+        }
+        // High-entropy spike resets streak
+        check(!ent_ctrl.observe_top1_prob(true, 39, 0.50f) && ent_ctrl.low_entropy_streak == 0,
+              "Phase5A-1: High-entropy step resets low-entropy streak to 0");
+        // NaN also resets safely
+        check(!ent_ctrl.observe_top1_prob(true, 40, 0.99f) && ent_ctrl.low_entropy_streak == 1,
+              "Phase5A-1: Streak restarts after reset");
+        check(!ent_ctrl.observe_top1_prob(true, 41, std::numeric_limits<float>::quiet_NaN()) &&
+              ent_ctrl.low_entropy_streak == 0,
+              "Phase5A-1: NaN top1_prob resets streak safely");
+        // 8 consecutive low-uncertainty steps (1 - 0.85 == 0.15 <= 0.15) fire on step 8
+        bool fired_8 = false;
+        for (int i = 0; i < 8; ++i) {
+            fired_8 = ent_ctrl.observe_top1_prob(true, 42 + i, 0.86f);
+            if (i < 7) check(!fired_8, "Phase5A-1: Entropy streak step < 8 does not fire");
+        }
+        check(fired_8 && ent_ctrl.triggered_entropy,
+              "Phase5A-1: Entropy early-exit fires cleanly on 8th consecutive low-entropy step");
+        // Invalid CLI ranges rejected
+        bool bad_mtp = false;
+        try {
+            const char* bad[] = {"nefon-serve", "--model", "/tmp/m", "--mtp-think-exit-prob", "1.5"};
+            (void)hf::parse_serve_cli(5, bad);
+        } catch (const std::invalid_argument&) {
+            bad_mtp = true;
+        }
+        bool bad_ent = false;
+        try {
+            const char* bad[] = {"nefon-serve", "--model", "/tmp/m", "--entropy-think-exit", "-0.1"};
+            (void)hf::parse_serve_cli(5, bad);
+        } catch (const std::invalid_argument&) {
+            bad_ent = true;
+        }
+        check(bad_mtp && bad_ent,
+              "Phase5A-1: parse_serve_cli rejects out-of-range early-exit thresholds");
+    }
 }
 
 void test_per_layer_ff_dim_cpu() {

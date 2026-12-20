@@ -353,6 +353,26 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (!(f >= 0.0f) || f > 20.0f) throw std::invalid_argument("--think-close-ramp must be in [0.0, 20.0]");
             opt.scfg.think_close_ramp = f;
         }
+        else if (a == "--mtp-think-exit-prob") {
+            float f = std::stof(next());
+            if (!(f >= 0.0f) || f > 1.0f) throw std::invalid_argument("--mtp-think-exit-prob must be in [0.0, 1.0]");
+            opt.scfg.mtp_think_exit_prob = f;
+        }
+        else if (a == "--entropy-think-exit") {
+            float f = std::stof(next());
+            if (!(f >= 0.0f) || f > 2.0f) throw std::invalid_argument("--entropy-think-exit must be in [0.0, 2.0]");
+            opt.scfg.entropy_think_exit = f;
+        }
+        else if (a == "--think-exit-min-tokens") {
+            int n = std::stoi(next());
+            if (n < 0) throw std::invalid_argument("--think-exit-min-tokens must be >= 0");
+            opt.scfg.think_exit_min_tokens = n;
+        }
+        else if (a == "--entropy-think-exit-steps") {
+            int n = std::stoi(next());
+            if (n < 1) throw std::invalid_argument("--entropy-think-exit-steps must be >= 1");
+            opt.scfg.entropy_think_exit_steps = n;
+        }
         else if (a == "--no-vision") opt.scfg.vision_enabled = false;
         else if (a == "--vision-max-attachments") {
             int n = std::stoi(next());
@@ -468,7 +488,8 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
-                "[--think-budget <tok>] [--think-budget-from-effort] [--nowait-bias <float>] [--think-close-ramp <float>] [--session-resume]\n"
+                "[--think-budget <tok>] [--think-budget-from-effort] [--nowait-bias <float>] [--think-close-ramp <float>] "
+                "[--mtp-think-exit-prob <float>] [--entropy-think-exit <float>] [--think-exit-min-tokens <N>] [--entropy-think-exit-steps <N>] [--session-resume]\n"
                 "       Runtime conditional decensoring (NemoChonk): [--decensor <map_dir_or_safetensors>] "
                 "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
                 "       Expert cache persistence (NemoChonk): [--hot-file <path> (= NEFON_NEMOCHONK_HOT_FILE)]\n"

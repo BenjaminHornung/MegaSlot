@@ -61,6 +61,11 @@ struct ServerConfig {
     float nowait_bias = 0.0f;
     // Opt-in linear positive prior ramp on [/THINK] from 50%..100% think budget (0.0 = OFF by default).
     float think_close_ramp = 0.0f;
+    // Opt-in SwiReasoning / SpecReason early-exit from [THINK] (0.0 = OFF by default).
+    float mtp_think_exit_prob = 0.0f;   // (0, 1]: close [THINK] when MTP d=0 predicts [/THINK] with p >= threshold
+    float entropy_think_exit = 0.0f;    // (0, 2]: close [THINK] when (1 - top1_prob) <= threshold for N consecutive steps
+    int think_exit_min_tokens = 32;     // minimum [THINK] tokens before early-exit can trigger
+    int entropy_think_exit_steps = 8;   // consecutive low-entropy steps required for entropy_think_exit
     int photon_threshold = 8192;
     int device_id = 0;                     // GPU device index for cudaSetDevice on worker threads
     bool web_fetch_enabled = false;        // --web-tools / --no-web-tools (opt-in by default)
