@@ -189,7 +189,6 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     if (use_kvarn_global_) {
         const int v_bits = (kvarn_mode_ == kvarn::KVarNMode::K4V2) ? 2 : 4;
         kvarn_layout_ = kvarn::KVarNTileLayout::make(128, 4, v_bits);
-        use_m1_graph_ = false;
     }
     kv_int8_ = use_kvarn_global_ || opt.kv_int8 || (std::getenv("NEFON_MUSE_KV_INT8") != nullptr);
     enable_photon_ = opt.enable_photon || (std::getenv("NEFON_MUSE_PHOTON") != nullptr);
@@ -1201,12 +1200,13 @@ int32_t MuseGlimmerEngine::forward_chunk(
             __half* vtail = d_global_kvarn_tail_v_ + size_t(lw.cache_ord) * tail_layer_stride;
             launch_mg_kv_store_kvarn(d_k_, d_v_, lw.k_norm, ktail, vtail, d_kvarn_kv_f16_, d_kvarn_rot_scratch_,
                                      ktiles, tile_bytes, slot_page_tables_[size_t(slot_id)].data(),
-                                     past_len, M, HKV, cfg_.rms_norm_eps, v_bits, stream_);
+                                     past_len, M, HKV, cfg_.rms_norm_eps, v_bits, stream_, d_past_len);
             if (M > 1 && HQ / HKV == 16 && D == 128) {
                 if (use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) {
                     launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
                                                   past_len, M, HQ, HKV, v_bits, stream_,
-                                                  d_gate_, (M <= 16) ? d_attn_partial_ : nullptr);
+                                                  d_gate_, (M <= 16) ? d_attn_partial_ : nullptr,
+                                                  nullptr, nullptr, d_past_len);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
                     ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, M, H, QD, stream_);
@@ -1215,7 +1215,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
                                                   past_len, M, HQ, HKV, v_bits, stream_,
                                                   d_gate_, (M <= 16) ? d_attn_partial_ : nullptr,
                                                   is_exl3_ ? nullptr : d_x_bf16_,
-                                                  is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                                                  is_exl3_ ? d_exl3_x_f16_ : nullptr, d_past_len);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     if (is_exl3_) {
                         launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
@@ -1227,7 +1227,8 @@ int32_t MuseGlimmerEngine::forward_chunk(
             } else {
                 launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
                                               past_len, M, HQ, HKV, v_bits, stream_,
-                                              d_gate_, (M == 1) ? d_attn_partial_ : nullptr);
+                                              d_gate_, (M == 1) ? d_attn_partial_ : nullptr,
+                                              nullptr, nullptr, d_past_len);
                 if (do_prof) cudaEventRecord(ev2, stream_);
                 linear_f32(lw.wo, d_attn_out_, d_res_, M);
             }
@@ -1498,7 +1499,8 @@ void MuseGlimmerEngine::verify_block_impl(
     };
 
     if (use_m1_graph_ && B >= 4 && B <= 16 && h_logits_all == nullptr && h_argmax_all != nullptr &&
-        cur_pos_ >= 64 && cur_pos_ + B <= max_seq_len_) {
+        cur_pos_ >= 64 && cur_pos_ + B <= max_seq_len_ &&
+        (!use_kvarn_global_ || ((cur_pos_ & 127) + B < 128))) {
         cudaGraphExec_t& g_exec = want_topk ? verify_topk_graph_ : verify_graph_;
         float*& g_taps = want_topk ? verify_topk_taps_ : verify_graph_taps_;
         int& g_b = want_topk ? verify_topk_b_ : verify_graph_b_;
@@ -1797,7 +1799,8 @@ void MuseGlimmerEngine::batched_decode_step(
                              (H & 255) == 0 && (cfg_.logit_scale == 1.0f || cfg_.logit_scale <= 0.0f) &&
                              std::getenv("NEFON_NO_Q8IN") == nullptr);
 
-    if (use_m1_graph_ && B >= 1 && B <= 16 && h_logits_out == nullptr && h_argmax_out != nullptr) {
+    if (use_m1_graph_ && B >= 1 && B <= 16 && h_logits_out == nullptr && h_argmax_out != nullptr &&
+        (!use_kvarn_global_ || (B == 1 && (slot_pos_[size_t(h_slots[0])] & 127) + 1 < 128))) {
         int32_t tok32[16];
         int32_t bslots[16];
         int32_t bpos[16];

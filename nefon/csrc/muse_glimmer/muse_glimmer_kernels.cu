@@ -2727,19 +2727,22 @@ __global__ void mg_kv_norm_to_f16_kernel(
     const float* __restrict__ k_norm,
     __half* __restrict__ k_out,
     __half* __restrict__ v_out,
-    int M, int n_kv_heads, float eps)
+    int M, int n_kv_heads, float eps,
+    int past_len, const int32_t* __restrict__ d_past_len, int tail_mode)
 {
     const int tok = blockIdx.x;
     const int hk = blockIdx.y;
     const int lane = threadIdx.x & 31;
     if (tok >= M || hk >= n_kv_heads) return;
 
-    const int base = (tok * n_kv_heads + hk) * 128;
+    const int src_base = (tok * n_kv_heads + hk) * 128;
+    const int dst_tok = tail_mode ? (((d_past_len ? *d_past_len : past_len) & 127) + tok) : tok;
+    const int dst_base = (dst_tok * n_kv_heads + hk) * 128;
     float kv[4];
     float ss = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float x = k_in[base + lane * 4 + i];
+        const float x = k_in[src_base + lane * 4 + i];
         kv[i] = x;
         ss += x * x;
     }
@@ -2750,8 +2753,8 @@ __global__ void mg_kv_norm_to_f16_kernel(
     for (int i = 0; i < 4; ++i) {
         const int d = lane * 4 + i;
         const float w = k_norm ? k_norm[d] : 1.0f;
-        k_out[base + d] = __float2half(kv[i] * inv_rms * w);
-        v_out[base + d] = __float2half(v_in[base + d]);
+        k_out[dst_base + d] = __float2half(kv[i] * inv_rms * w);
+        v_out[dst_base + d] = __float2half(v_in[src_base + d]);
     }
 }
 
@@ -2785,6 +2788,7 @@ void mg_gqa_attention_d128_kvarn_kernel(
     float* __restrict__ d_partial,
     int split_k,
     int past_len,
+    const int32_t* __restrict__ d_past_len,
     int M,
     int n_q_heads,
     int n_kv_heads)
@@ -2800,10 +2804,11 @@ void mg_gqa_attention_d128_kvarn_kernel(
     const int split_id = SPLIT_K ? blockIdx.z : 0;
     if (m >= M || hq >= n_q_heads) return;
 
+    const int eff_past = d_past_len ? *d_past_len : past_len;
     const int group_size = n_q_heads / n_kv_heads;
     const int hk = hq / group_size;
-    const int q_pos = past_len + m;
-    const int total_tokens = past_len + M;
+    const int q_pos = eff_past + m;
+    const int total_tokens = eff_past + M;
     const int total_full_pages = total_tokens >> 7;
     const int tail_tokens = total_tokens & 127;
 
@@ -2973,15 +2978,21 @@ void launch_mg_kv_store_kvarn(
     const float* k, const float* v, const float* k_norm,
     __half* k_tail, __half* v_tail, __half* kv_f16_scratch, float* rot_scratch,
     uint8_t* kvarn_tiles, size_t tile_bytes, const int32_t* h_page_table,
-    int past_len, int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream)
+    int past_len, int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream,
+    const int32_t* d_past_len)
 {
     if (M <= 0) return;
+    if (d_past_len != nullptr) {
+        mg_kv_norm_to_f16_kernel<<<dim3(M, n_kv_heads), 32, 0, stream>>>(
+            k, v, k_norm, k_tail, v_tail, M, n_kv_heads, eps, past_len, d_past_len, 1);
+        return;
+    }
     const int kvd = n_kv_heads * 128;
     __half* k_f16 = kv_f16_scratch;
     __half* v_f16 = kv_f16_scratch + static_cast<size_t>(M) * kvd;
 
     mg_kv_norm_to_f16_kernel<<<dim3(M, n_kv_heads), 32, 0, stream>>>(
-        k, v, k_norm, k_f16, v_f16, M, n_kv_heads, eps);
+        k, v, k_norm, k_f16, v_f16, M, n_kv_heads, eps, 0, nullptr, 0);
 
     const bool use_pp = kvarn::kvarn_pp_scale_enabled();
     int offset = 0;
@@ -3034,21 +3045,21 @@ void launch_mg_gqa_attention_kvarn(
     const int32_t* d_page_table, float* out,
     int past_len, int M, int n_q_heads, int n_kv_heads, int v_bits,
     cudaStream_t stream, const float* gate, float* d_partial,
-    __nv_bfloat16* out_bf16, __half* out_f16)
+    __nv_bfloat16* out_bf16, __half* out_f16, const int32_t* d_past_len)
 {
     if (M <= 0) return;
     const int total_full_pages = (past_len + M) >> 7;
-    if (M <= 16 && d_partial != nullptr && total_full_pages >= 4) {
-        const int split_k = (total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8);
+    if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
+        const int split_k = d_past_len ? 16 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
         dim3 grid(M, n_q_heads, split_k);
         if (v_bits == 2) {
             mg_gqa_attention_d128_kvarn_kernel<2, true><<<grid, 32, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, M, n_q_heads, n_kv_heads);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
         } else {
             mg_gqa_attention_d128_kvarn_kernel<4, true><<<grid, 32, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, M, n_q_heads, n_kv_heads);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
@@ -3059,11 +3070,11 @@ void launch_mg_gqa_attention_kvarn(
     if (v_bits == 2) {
         mg_gqa_attention_d128_kvarn_kernel<2, false><<<(warps + 3) / 4, 128, 0, stream>>>(
             q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-            out, out_bf16, out_f16, nullptr, 1, past_len, M, n_q_heads, n_kv_heads);
+            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads);
     } else {
         mg_gqa_attention_d128_kvarn_kernel<4, false><<<(warps + 3) / 4, 128, 0, stream>>>(
             q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-            out, out_bf16, out_f16, nullptr, 1, past_len, M, n_q_heads, n_kv_heads);
+            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads);
     }
 }
 
