@@ -1193,9 +1193,21 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                     d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
         } else if (is_exl3_) {
             launch_mg_rmsnorm_f16(d_x_, lw.attn_norm, d_exl3_x_f16_, M, H, cfg_.rms_norm_eps, stream_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wq.exl3, d_q_, nullptr, M, stream_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wk.exl3, d_k_, nullptr, M, stream_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wv.exl3, d_v_, nullptr, M, stream_);
+            const int qkv_bits = lw.wq.exl3.bits;
+            if (M <= 16 && (qkv_bits == 4 || qkv_bits == 5 || qkv_bits == 6) &&
+                lw.wk.exl3.bits == qkv_bits && lw.wv.exl3.bits == qkv_bits &&
+                (QD & 127) == 0 && (KVD & 127) == 0) {
+                Exl3MultiProj6 qkv_spec{};
+                qkv_spec.count = 3;
+                qkv_spec.w[0] = &lw.wq.exl3; qkv_spec.y_f32[0] = d_q_;
+                qkv_spec.w[1] = &lw.wk.exl3; qkv_spec.y_f32[1] = d_k_;
+                qkv_spec.w[2] = &lw.wv.exl3; qkv_spec.y_f32[2] = d_v_;
+                launch_exl3_multi_linear_kbit(d_exl3_x_f16_, d_exl3_scratch_, qkv_spec, M, qkv_bits, stream_);
+            } else {
+                launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wq.exl3, d_q_, nullptr, M, stream_);
+                launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wk.exl3, d_k_, nullptr, M, stream_);
+                launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wv.exl3, d_v_, nullptr, M, stream_);
+            }
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wgate.exl3, d_gate_, nullptr, M, stream_);
             if (do_prof) cudaEventRecord(ev1, stream_);
         } else {
@@ -1434,8 +1446,18 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                d_exl3_x_f16_, M, H, cfg_.rms_norm_eps, stream_);
             __half* fg16 = reinterpret_cast<__half*>(d_ffn_gate_);
             __half* fu16 = reinterpret_cast<__half*>(d_ffn_up_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, nullptr, fg16, M, stream_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, nullptr, fu16, M, stream_);
+            const int gu_bits = lw.ffn_gate.exl3.bits;
+            if (M <= 16 && (gu_bits == 4 || gu_bits == 5 || gu_bits == 6) &&
+                lw.ffn_up.exl3.bits == gu_bits && (FF & 127) == 0) {
+                Exl3MultiProj6 gu_spec{};
+                gu_spec.count = 2;
+                gu_spec.w[0] = &lw.ffn_gate.exl3; gu_spec.y_f16[0] = fg16;
+                gu_spec.w[1] = &lw.ffn_up.exl3;   gu_spec.y_f16[1] = fu16;
+                launch_exl3_multi_linear_kbit(d_exl3_x_f16_, d_exl3_scratch_, gu_spec, M, gu_bits, stream_);
+            } else {
+                launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, nullptr, fg16, M, stream_);
+                launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, nullptr, fu16, M, stream_);
+            }
             launch_mg_silu_mul_f16_in(fg16, fu16, d_exl3_x_f16_, size_t(M) * size_t(FF), stream_);
             if (do_prof) cudaEventRecord(ev4, stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_down.exl3, d_res_, nullptr, M, stream_);
