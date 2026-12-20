@@ -691,8 +691,17 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             res.token_logprobs.push_back(std::move(pending_lp));
             has_pending_lp = false;
         }
+        const bool in_reasoning =
+            (generated_text.find("to=user<|message|>") == std::string::npos &&
+             generated_text.find("<atem:function_calls>") == std::string::npos &&
+             generated_text.find("<|call|>") == std::string::npos);
         // Returns: 0 = continue, 1 = stop/hit_stop, 2 = abort, 3 = length, 4 = think_budget_hit
         if (tok_.is_stop_token(tok)) {
+            if (!think_budget_hit && in_reasoning &&
+                static_cast<int>(res.gen_ids.size()) + 64 < limit) {
+                think_budget_hit = true;
+                return 4;
+            }
             res.finish_reason = "stop";
             return 1;
         }
@@ -719,6 +728,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         if (params.think_budget > 0 && !think_budget_hit &&
             static_cast<int>(res.gen_ids.size()) >= params.think_budget &&
             generated_text.find("to=user<|message|>") == std::string::npos &&
+            generated_text.find("<atem:function_calls>") == std::string::npos &&
             generated_text.find("<|call|>") == std::string::npos) {
             think_budget_hit = true;
             return 4;
@@ -736,6 +746,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             if (loop) {
                 if (!think_budget_hit &&
                     generated_text.find("to=user<|message|>") == std::string::npos &&
+                    generated_text.find("<atem:function_calls>") == std::string::npos &&
                     generated_text.find("<|call|>") == std::string::npos) {
                     think_budget_hit = true;
                     return 4;
@@ -904,7 +915,8 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         }
     }
     if (think_budget_hit && !res.aborted && static_cast<int>(res.gen_ids.size()) < limit) {
-        const std::vector<int64_t> switch_ids = tok_.encode(" to=user<|message|>", false);
+        const std::vector<int64_t> switch_ids =
+            tok_.encode("<|eom|><|start|>assistant to=user<|message|>", true);
         if (!switch_ids.empty() && engine_.cur_pos() + static_cast<int>(switch_ids.size()) < engine_.max_seq_len()) {
             for (int64_t st : switch_ids) {
                 res.gen_ids.push_back(st);
