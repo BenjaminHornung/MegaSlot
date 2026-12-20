@@ -4051,6 +4051,7 @@ void NemoChonkMoePool::release() {
     if (h_exl3_tok_w_)    { (void)cudaFreeHost(h_exl3_tok_w_); h_exl3_tok_w_ = nullptr; }
     exl3_mode_ = false;
     full_vram_exl3_ = false;
+    exl3_resident_only_ = false;
     max_num_experts_ = 0;
     exl3_max_m_slot_ = 0;
     exl3_max_expert_bytes_ = 0;
@@ -4209,6 +4210,19 @@ void NemoChonkMoePool::set_super_expert_mask(int layer_idx, const uint32_t* host
     }
 }
 
+bool NemoChonkMoePool::enable_exl3_resident_only() noexcept {
+    if (!exl3_mode_ || layers_.empty() || cfg_.moe_top_k <= 0) {
+        return false;
+    }
+    for (const auto& ld : layers_) {
+        if (ld.num_vram_slots < cfg_.moe_top_k) {
+            return false;
+        }
+    }
+    exl3_resident_only_ = true;
+    return true;
+}
+
 void NemoChonkMoePool::init(
     const SafetensorsLoader& st,
     const NemoChonkConfig& cfg,
@@ -4218,7 +4232,10 @@ void NemoChonkMoePool::init(
     int cpu_threads,
     bool include_mtp,
     int max_m_route,
-    const std::string& hot_file)
+    const std::string& hot_file,
+    void* ext_exl3_ws,
+    size_t ext_exl3_ws_bytes,
+    const std::vector<std::vector<float>>* router_biases_host)
 {
     release();
     hot_file_ = hot_file;
@@ -4340,9 +4357,13 @@ void NemoChonkMoePool::init(
                 exl3_layer_specs.emplace_back("mtp_layers.0.experts.", false);
             }
         }
-        init_exl3(st, cfg, vram_base, vram_bytes, exl3_layer_specs);
+        init_exl3(st, cfg, vram_base, vram_bytes, exl3_layer_specs,
+                  ext_exl3_ws, ext_exl3_ws_bytes, router_biases_host);
         return;
     }
+    (void)ext_exl3_ws;
+    (void)ext_exl3_ws_bytes;
+    (void)router_biases_host;
 
     // Collect prefixes for all trunk MoE blocks (and optional MTP layer).
     std::vector<std::string> layer_prefixes;
@@ -5697,7 +5718,10 @@ void NemoChonkMoePool::init_exl3(
     const NemoChonkConfig& cfg,
     void* vram_base,
     size_t vram_bytes,
-    const std::vector<std::pair<std::string, bool>>& layer_specs)
+    const std::vector<std::pair<std::string, bool>>& layer_specs,
+    void* ext_exl3_ws,
+    size_t ext_exl3_ws_bytes,
+    const std::vector<std::vector<float>>* router_biases_host)
 {
     const int L = cfg.moe_latent_dim;
     const int FF = cfg.moe_expert_hidden_dim;
@@ -5847,6 +5871,7 @@ void NemoChonkMoePool::init_exl3(
         } else if (vram_bytes >= (64ULL << 20)) {
             ws_out = std::max<size_t>(ws_out, 8ULL << 20);
         }
+        const bool use_ext_ws = (ext_exl3_ws != nullptr && ext_exl3_ws_bytes >= ws_out);
         return table_bytes + x_rot_bytes + a1_rot_bytes
              + align256(size_t(m_slot) * size_t(L) * sizeof(half))
              + align256(size_t(m_slot) * size_t(FF) * sizeof(float))
@@ -5854,7 +5879,7 @@ void NemoChonkMoePool::init_exl3(
              + align256(size_t(m_slot) * size_t(L) * sizeof(float))
              + align256(exl3_max_pairs_ * sizeof(int32_t))
              + align256(exl3_max_pairs_ * sizeof(float))
-             + ws_out;
+             + (use_ext_ws ? 0ULL : ws_out);
     };
 
     size_t ws_bytes = 0;
@@ -5863,8 +5888,10 @@ void NemoChonkMoePool::init_exl3(
         exl3_max_m_slot_ /= 2;
         scratch_bytes = compute_scratch_bytes(exl3_max_m_slot_, ws_bytes);
     }
+    const bool using_ext_ws = (ext_exl3_ws != nullptr && ext_exl3_ws_bytes >= ws_bytes);
+    const size_t eff_ws_bytes = using_ext_ws ? ext_exl3_ws_bytes : ws_bytes;
     // Enforce invariant: never invoke launch_exl3_linear_prefill (M >= 32) without >= 64 MiB scratch.
-    if (ws_bytes < (64ULL << 20) && exl3_max_m_slot_ >= 32) {
+    if (eff_ws_bytes < (64ULL << 20) && exl3_max_m_slot_ >= 32) {
         exl3_max_m_slot_ = 16;
         scratch_bytes = compute_scratch_bytes(exl3_max_m_slot_, ws_bytes);
     }
@@ -5893,8 +5920,13 @@ void NemoChonkMoePool::init_exl3(
     d_exl3_y_f32_   = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float)));
     d_exl3_tok_idx_ = reinterpret_cast<int32_t*>(carve(exl3_max_pairs_ * sizeof(int32_t)));
     d_exl3_tok_w_   = reinterpret_cast<float*>(carve(exl3_max_pairs_ * sizeof(float)));
-    d_exl3_ws_      = static_cast<void*>(carve(ws_bytes));
-    exl3_ws_bytes_  = ws_bytes;
+    if (ext_exl3_ws != nullptr && ext_exl3_ws_bytes >= ws_bytes) {
+        d_exl3_ws_     = ext_exl3_ws;
+        exl3_ws_bytes_ = ext_exl3_ws_bytes;
+    } else {
+        d_exl3_ws_     = static_cast<void*>(carve(ws_bytes));
+        exl3_ws_bytes_ = ws_bytes;
+    }
 
     const size_t rem_vram = (vram_bytes > v_off) ? (vram_bytes - v_off) : 0;
     full_vram_exl3_ = (total_exl3_bytes <= rem_vram);
@@ -5968,9 +6000,52 @@ void NemoChonkMoePool::init_exl3(
             }
         }
     } else {
-        for (int e = 0; e < max_num_experts_; ++e) {
-            for (int l = 0; l < num_layers; ++l) {
-                if (e >= layers_[size_t(l)].num_experts) continue;
+        // Hot-sorted partial EXL3 upload:
+        //   1) Sort each layer's experts by descending router bias (fallback: ascending expert id).
+        //   2) If MTP layer exists (last layer when num_layers == cfg_.num_moe_layers + 1) and fits
+        //      within 15% of resident_budget, upload 100% of MTP experts first for zero-miss drafting.
+        //   3) Round-robin remaining layers by hotness rank so only the coldest tail experts spill.
+        std::vector<std::vector<int>> layer_order(static_cast<size_t>(num_layers));
+        for (int l = 0; l < num_layers; ++l) {
+            const int E_l = layers_[size_t(l)].num_experts;
+            auto& order = layer_order[size_t(l)];
+            order.resize(size_t(E_l));
+            for (int e = 0; e < E_l; ++e) order[size_t(e)] = e;
+            if (router_biases_host != nullptr &&
+                size_t(l) < router_biases_host->size() &&
+                static_cast<int>((*router_biases_host)[size_t(l)].size()) >= E_l) {
+                const auto& biases = (*router_biases_host)[size_t(l)];
+                std::sort(order.begin(), order.end(), [&biases](int a, int b) {
+                    const float ba = biases[size_t(a)];
+                    const float bb = biases[size_t(b)];
+                    if (ba != bb) return ba > bb;
+                    return a < b;
+                });
+            }
+        }
+
+        int rr_layers_end = num_layers;
+        if (cfg_.num_moe_layers > 0 && num_layers == cfg_.num_moe_layers + 1) {
+            const int mtp_l = num_layers - 1;
+            size_t mtp_total_bytes = 0;
+            for (const auto& ex : layers_[size_t(mtp_l)].exl3_experts) {
+                mtp_total_bytes += ex.vram_bytes;
+            }
+            if (mtp_total_bytes > 0 &&
+                double(mtp_total_bytes) <= 0.15 * double(resident_budget)) {
+                for (int e : layer_order[size_t(mtp_l)]) {
+                    if (!upload_one_expert(mtp_l, e)) {
+                        cold_bytes += layers_[size_t(mtp_l)].exl3_experts[size_t(e)].vram_bytes;
+                    }
+                }
+                rr_layers_end = mtp_l;
+            }
+        }
+
+        for (int rank = 0; rank < max_num_experts_; ++rank) {
+            for (int l = 0; l < rr_layers_end; ++l) {
+                if (rank >= layers_[size_t(l)].num_experts) continue;
+                const int e = layer_order[size_t(l)][size_t(rank)];
                 if (!upload_one_expert(l, e)) {
                     cold_bytes += layers_[size_t(l)].exl3_experts[size_t(e)].vram_bytes;
                 }
@@ -6073,7 +6148,8 @@ void NemoChonkMoePool::init_exl3_synthetic(
     size_t vram_bytes,
     const std::vector<int>& w1_bits_per_expert,
     const std::vector<int>& w2_bits_per_expert,
-    int num_layers)
+    int num_layers,
+    int max_resident_per_layer)
 {
     if (num_layers <= 0) {
         throw std::invalid_argument("NemoChonkMoePool::init_exl3_synthetic: num_layers <= 0");
@@ -6084,7 +6160,7 @@ void NemoChonkMoePool::init_exl3_synthetic(
     }
     std::vector<std::vector<int>> w1_all(size_t(num_layers), w1_bits_per_expert);
     std::vector<std::vector<int>> w2_all(size_t(num_layers), w2_bits_per_expert);
-    init_exl3_synthetic_heterogeneous(cfg, vram_base, vram_bytes, w1_all, w2_all);
+    init_exl3_synthetic_heterogeneous(cfg, vram_base, vram_bytes, w1_all, w2_all, max_resident_per_layer);
 }
 
 void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
@@ -6092,7 +6168,8 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     void* vram_base,
     size_t vram_bytes,
     const std::vector<std::vector<int>>& w1_bits_per_layer,
-    const std::vector<std::vector<int>>& w2_bits_per_layer)
+    const std::vector<std::vector<int>>& w2_bits_per_layer,
+    int max_resident_per_layer)
 {
     release();
     cfg_ = cfg;
@@ -6223,13 +6300,22 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     }
 
     std::vector<Exl3MoeExpertDev> h_table(size_t(num_layers) * size_t(max_num_experts_));
+    int resident_experts = 0;
+    size_t cold_bytes = 0;
     for (int l = 0; l < num_layers; ++l) {
         auto& ld = layers_[size_t(l)];
+        const int res_limit = (max_resident_per_layer >= 0)
+            ? std::min(ld.num_experts, max_resident_per_layer)
+            : ld.num_experts;
         for (int e = 0; e < ld.num_experts; ++e) {
             auto& ex = ld.exl3_experts[size_t(e)];
             const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
                 ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
             uint8_t* dst_gpu = carve(ex.vram_bytes);
+            if (e >= res_limit) {
+                cold_bytes += ex.vram_bytes;
+                continue;
+            }
             ex.in_vram = true;
             ex.w1_gpu = hf::Exl3Linear{
                 reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w1_t),
@@ -6245,6 +6331,7 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
             };
             ld.expert_to_slot[size_t(e)] = e;
             ++ld.num_vram_slots;
+            ++resident_experts;
             auto& dev = h_table[size_t(l) * size_t(max_num_experts_) + size_t(e)];
             dev.w1_trellis = ex.w1_gpu.trellis;
             dev.w1_suh     = ex.w1_gpu.suh;
@@ -6262,6 +6349,18 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         d_exl3_expert_table_, h_table.data(),
         h_table.size() * sizeof(Exl3MoeExpertDev), cudaMemcpyHostToDevice));
 
+    HF_CUDA_CHECK(cudaMalloc(&d_expert_to_slot_, size_t(num_layers) * size_t(max_num_experts_) * sizeof(int32_t)));
+    std::vector<int32_t> h_e2s(size_t(num_layers) * size_t(max_num_experts_), -1);
+    for (int l = 0; l < num_layers; ++l) {
+        std::memcpy(h_e2s.data() + size_t(l) * size_t(max_num_experts_),
+                    layers_[size_t(l)].expert_to_slot.data(),
+                    size_t(layers_[size_t(l)].num_experts) * sizeof(int32_t));
+    }
+    HF_CUDA_CHECK(cudaMemcpy(d_expert_to_slot_, h_e2s.data(),
+                             h_e2s.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMalloc(&d_psr_reranks_, sizeof(uint64_t)));
+    HF_CUDA_CHECK(cudaMemset(d_psr_reranks_, 0, sizeof(uint64_t)));
+
     exl3_counts_.assign(size_t(max_num_experts_), 0);
     exl3_offsets_.assign(size_t(max_num_experts_), 0);
     exl3_cursors_.assign(size_t(max_num_experts_), 0);
@@ -6274,7 +6373,7 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_idx_, exl3_max_pairs_ * sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_w_,   exl3_max_pairs_ * sizeof(float),   cudaHostAllocDefault));
 
-    full_vram_exl3_ = true;
+    full_vram_exl3_ = (resident_experts == total_experts_all);
     exl3_mode_ = true;
     {
         bool grouped_pf = true;
@@ -6291,9 +6390,10 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         exl3_prefill_wmma_mode_ = wmma_pf;
     }
     stats_.vram_bytes = v_off;
-    stats_.ram_bytes = 0;
+    stats_.ram_bytes = cold_bytes;
     stats_.total_experts = total_experts_all;
-    stats_.vram_slots = total_experts_all;
+    stats_.vram_slots = resident_experts;
+    stats_.ram_experts = total_experts_all - resident_experts;
 }
 
 void NemoChonkMoePool::stage_cold_exl3_expert_async(
@@ -6576,7 +6676,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
 }
 
 bool NemoChonkMoePool::can_use_exl3_prefill_grouped(int layer_idx, int M) const noexcept {
-    if (!exl3_mode_ || !full_vram_exl3_ || !exl3_prefill_grouped_) return false;
+    if (!is_full_vram_exl3() || !exl3_prefill_grouped_) return false;
     if (M <= EXL3_GPU_BATCH_MAX_M) return false;
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return false;
     const int E = layers_[size_t(layer_idx)].num_experts;
@@ -6826,7 +6926,7 @@ void NemoChonkMoePool::launch_m1_exl3_full_vram_direct(
     float* d_y_out_f32,
     cudaStream_t compute_stream)
 {
-    if (!exl3_mode_ || !full_vram_exl3_) return;
+    if (!is_full_vram_exl3()) return;
     launch_exl3_gpu_routed(
         layer_idx, d_x_f32, d_y_out_f32,
         d_topk_ids, d_topk_weights,
@@ -6855,9 +6955,9 @@ void NemoChonkMoePool::finish_exl3_m1(
     const int FF = cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
 
-    // Fast path: when 100% VRAM resident, launch_m1_hits_gpu already executed ALL K experts
-    // inside the GPU graph with zero host syncs and zero D2H traffic.
-    if (full_vram_exl3_) {
+    // Fast path: when 100% VRAM resident (or EXL3 resident-only fast-path), launch_m1_hits_gpu
+    // already executed ALL K experts inside the GPU graph with zero host syncs and zero D2H traffic.
+    if (is_full_vram_exl3()) {
         if (!add_to_y && exl3_m1_topk_ids_ptr_ == nullptr) {
             // Standalone finish_layer(M=1) call when resolve_m1_slots_gpu was not used
             // (e.g. non-graph M=1 path where begin_route_async saved exl3_batch_topk_ids_ptr_).
@@ -6946,9 +7046,9 @@ void NemoChonkMoePool::finish_exl3_batch(
     const int FF = cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
 
-    // Zero-sync GPU-indexed path for full-VRAM MTP-3 / spec-verify (M = 2..8)
+    // Zero-sync GPU-indexed path for full-VRAM (or resident-only) MTP-3 / spec-verify (M = 2..8)
     // AND grouped tiled GPU prefill (M > 8): zero host syncs, zero D2H/H2D, zero atomics!
-    if (exl3_batch_used_gpu_route_ && full_vram_exl3_ &&
+    if (exl3_batch_used_gpu_route_ && is_full_vram_exl3() &&
         exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
         if (M <= EXL3_GPU_BATCH_MAX_M) {
             launch_exl3_gpu_routed(
@@ -7129,8 +7229,8 @@ void NemoChonkMoePool::begin_route_m1_async(
     }
     if (exl3_mode_) {
         (void)d_x_f32;
-        if (full_vram_exl3_) {
-            // 100% VRAM resident: zero D2H copy, zero host sync — Graph B executes all K experts on GPU.
+        if (is_full_vram_exl3()) {
+            // 100% VRAM resident (or resident-only): zero D2H copy, zero host sync — Graph B executes all K experts on GPU.
             return;
         }
         const int K = cfg_.moe_top_k;
@@ -7489,7 +7589,7 @@ void NemoChonkMoePool::begin_route_async(
         (void)is_spec_verify;
         exl3_batch_topk_ids_ptr_ = d_topk_ids;
         exl3_batch_topk_w_ptr_ = d_topk_weights;
-        if (full_vram_exl3_ && (M <= EXL3_GPU_BATCH_MAX_M || can_use_exl3_prefill_grouped(layer_idx, M))) {
+        if (is_full_vram_exl3() && (M <= EXL3_GPU_BATCH_MAX_M || can_use_exl3_prefill_grouped(layer_idx, M))) {
             // Zero-sync GPU-indexed path for M=1..8 (MTP verify / M=1) and grouped tiled prefill (M > 8).
             exl3_batch_used_gpu_route_ = true;
             return;
@@ -7578,7 +7678,7 @@ void NemoChonkMoePool::finish_layer(
         (void)d_scratch_f32;
         (void)cublas;
         (void)is_spec_verify;
-        if (M == 1 && exl3_batch_used_gpu_route_ && full_vram_exl3_ &&
+        if (M == 1 && exl3_batch_used_gpu_route_ && is_full_vram_exl3() &&
             exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
             launch_exl3_gpu_routed(
                 layer_idx, d_x_f32, d_y_out_f32,
@@ -7589,7 +7689,7 @@ void NemoChonkMoePool::finish_layer(
             stats_.hits_vram += uint64_t(cfg_.moe_top_k);
             stats_.total_vram_hits += uint64_t(cfg_.moe_top_k);
             exl3_batch_used_gpu_route_ = false;
-        } else if (M == 1 && !full_vram_exl3_) {
+        } else if (M == 1 && !is_full_vram_exl3()) {
             // Standalone non-graph M=1 on partial-VRAM EXL3: run VRAM hits via GPU-indexed kernel,
             // then stage/add cold experts via finish_exl3_m1.
             if (exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {

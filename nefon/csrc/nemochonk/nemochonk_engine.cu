@@ -534,6 +534,8 @@ void NemoChonkEngine::release() {
     mtp_draft_k_ = 3;
     psr_cap_ = 0;
     psr_protect_ = 2;
+    psr_strict_zero_ = false;
+    psr_mtp_enabled_ = false;
     max_seq_len_ = 0;
     m1_graph_launches_ = 0;
     mtp_graph_launches_ = 0;
@@ -1293,17 +1295,17 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     max_chunk_   = std::max(1, std::min(opt.prefill_chunk > 0 ? opt.prefill_chunk : 512, max_seq_len_));
 
     // Allocate Static GPU Arena.
-    // On ROCm/HIP: for EXL3 checkpoints (static VRAM layout, no dynamic PureLRU bloat),
-    // reserve a tight safe 512 MiB so 24 GiB cards get ~23.45 GiB usable arena (fits 23.51 GiB
-    // REAM448-2.13bpw + 64K KV 100% in VRAM!). Overrideable via NEFON_VRAM_RESERVE_MIB / --vram-arena-mib.
+    // For EXL3 checkpoints (static VRAM layout, no dynamic PureLRU bloat),
+    // reserve a tight safe 224 MiB with 160 MiB driver headroom so 24 GiB cards maximize
+    // usable arena VRAM. Overrideable via NEFON_VRAM_RESERVE_MIB / --vram-arena-mib.
     size_t free_b = 0, total_b = 0;
     HF_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
 #if defined(__HIP_PLATFORM_AMD__)
     const size_t default_reserve_mib = checkpoint_has_exl3
-        ? 512ULL
+        ? 224ULL
         : ((free_b > (4ULL << 30)) ? 1536ULL : 640ULL);
 #else
-    const size_t default_reserve_mib = checkpoint_has_exl3 ? 512ULL : 640ULL;
+    const size_t default_reserve_mib = checkpoint_has_exl3 ? 224ULL : 640ULL;
 #endif
     const int env_reserve_mib = resolve_int_env("NEFON_VRAM_RESERVE_MIB", -1);
     const size_t auto_reserve = (env_reserve_mib >= 0)
@@ -1313,7 +1315,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         ? (size_t(opt.vram_arena_mib) << 20)
         : ((free_b > auto_reserve + (256ULL << 20)) ? (free_b - auto_reserve) : (free_b * 9 / 10));
     arena_bytes &= ~((1ULL << 20) - 1);
-    arena_.init(opt.device_id, arena_bytes);
+    const size_t driver_headroom_bytes = checkpoint_has_exl3 ? (160ULL << 20) : (320ULL << 20);
+    arena_.init(opt.device_id, arena_bytes, driver_headroom_bytes);
 
     // 1. Token embeddings remain in Host RAM (mmap via SafetensorsLoader)
     {
@@ -1771,11 +1774,18 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     d_idx_w_         = arena_.alloc_typed<float>(size_t(MS) * size_t(max_idx_h), "idx_w");
     d_idx_w_scaled_  = arena_.alloc_typed<float>(size_t(MS) * size_t(max_idx_h), "idx_w_scaled");
 
-    // Shrink d_idx_scores_ cap from 64 MiB -> 16 MiB (still holds 32 rows @ 128K = 2x TILE_M=16; saves 48 MiB!)
+    // Shrink d_idx_scores_ cap from 64 MiB -> 16 MiB and alias with d_buf_qkv_ when safe!
+    // d_buf_qkv_ (GDP-only) and d_idx_scores_ (DSA/MTP-only) are 100% disjoint on stream_ (including graphs).
     const int idx_score_rows = std::max(
         MAX_SPEC_K + 1,
         std::min(MS, int((16ULL << 20) / (size_t(max_seq_len_) * sizeof(float)))));
-    d_idx_scores_    = arena_.alloc_typed<float>(size_t(idx_score_rows) * size_t(max_seq_len_), "idx_scores");
+    const size_t idx_score_elems = size_t(idx_score_rows) * size_t(max_seq_len_);
+    const size_t qkv_buf_elems   = size_t(MS) * size_t(gdp_c_dim);
+    if (d_buf_qkv_ != nullptr && qkv_buf_elems >= idx_score_elems) {
+        d_idx_scores_ = d_buf_qkv_;
+    } else {
+        d_idx_scores_ = arena_.alloc_typed<float>(idx_score_elems, "idx_scores");
+    }
     d_idx_topk_      = arena_.alloc_typed<int32_t>(size_t(MS) * size_t(std::max(1, max_idx_k)), "idx_topk");
     d_idx_counts_    = arena_.alloc_typed<int32_t>(size_t(MS), "idx_counts");
 
@@ -1903,7 +1913,32 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         void* moe_vram_base = arena_.alloc(moe_vram_rem, "moe_tier0_vram_cache", 256);
         const size_t moe_ram_bytes = resolve_moe_ram_budget_bytes(opt.moe_ram_gib);
         moe_pool_.init(st_, cfg_, moe_vram_base, moe_vram_rem, moe_ram_bytes,
-                       opt.cpu_threads, mtp_has_moe_experts, MS, opt.hot_file);
+                       opt.cpu_threads, mtp_has_moe_experts, MS, opt.hot_file,
+                       d_scratch_bf16_, scratch_bf16_elems_ * sizeof(__nv_bfloat16),
+                       &moe_router_biases_host);
+        if (moe_pool_.is_exl3_mode() && !moe_pool_.is_full_vram_exl3()) {
+            const char* env_sz  = std::getenv("NEFON_NEMOCHONK_PSR_STRICT_ZERO");
+            const char* env_cap = std::getenv("NEFON_NEMOCHONK_PSR_CAP");
+            const bool explicit_strict_zero_env =
+                (env_sz != nullptr && env_sz[0] != '\0') ||
+                (env_cap != nullptr && (std::strcmp(env_cap, "strict0") == 0 || std::strcmp(env_cap, "zero") == 0));
+            const MoeCacheStats ms = moe_pool_.stats();
+            const double residency_pct =
+                100.0 * double(ms.vram_slots) / double(std::max<int>(1, ms.total_experts));
+            if (psr_strict_zero_ || (!explicit_strict_zero_env && residency_pct >= 92.0)) {
+                if (moe_pool_.enable_exl3_resident_only()) {
+                    psr_strict_zero_ = true;
+                    psr_cap_ = 0;
+                    psr_protect_ = 0;
+                    psr_mtp_enabled_ = true;
+                    std::fprintf(stderr,
+                        "[nemochonk] EXL3 Resident-Only Fast-Path ENABLED (%.1f%% VRAM, %d/%d experts, PSR strict0): "
+                        "100%% zero-sync GPU MoE + M=1/Verify/MTP Graphs + WMMA Prefill active!\n",
+                        residency_pct, ms.vram_slots, ms.total_experts);
+                    std::fflush(stderr);
+                }
+            }
+        }
         if (opt.moe_tail_skip > 0.0f && moe_pool_.tail_skip_thresh() <= 0.0f) {
             moe_pool_.set_tail_skip_thresh(opt.moe_tail_skip);
         }
@@ -2514,7 +2549,8 @@ void NemoChonkEngine::run_block_multi(
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, M, bw.num_experts, cfg_.moe_top_k, stream_);
-        if ((psr_cap_ > 0 || psr_strict_zero_) && (M == 1 || (save_spec_hist && M <= 8))) {
+        if ((psr_cap_ > 0 || psr_strict_zero_) &&
+            (moe_pool_.is_exl3_resident_only() || M == 1 || (save_spec_hist && M <= 8))) {
             launch_nemochonk_psr_rerank(
                 d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits,
                 moe_pool_.device_expert_to_slot(spec.moe_ordinal),
@@ -3849,7 +3885,7 @@ int NemoChonkEngine::draft_mtp(
                 d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                 d_topk_ids_, d_topk_weights_, 1, mtp_.num_experts, cfg_.moe_top_k, stream_);
             if (mtp_has_moe_pool) {
-                if (psr_mtp_enabled_ && (psr_cap_ > 0 || psr_strict_zero_)) {
+                if ((psr_mtp_enabled_ || moe_pool_.is_exl3_resident_only()) && (psr_cap_ > 0 || psr_strict_zero_)) {
                     launch_nemochonk_psr_rerank(
                         d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                         moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),
@@ -3958,7 +3994,7 @@ int NemoChonkEngine::draft_mtp(
                     d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                     d_topk_ids_, d_topk_weights_, 1, mtp_.num_experts, cfg_.moe_top_k, stream_);
                 if (mtp_has_moe_pool) {
-                    if (psr_mtp_enabled_ && (psr_cap_ > 0 || psr_strict_zero_)) {
+                    if ((psr_mtp_enabled_ || moe_pool_.is_exl3_resident_only()) && (psr_cap_ > 0 || psr_strict_zero_)) {
                         launch_nemochonk_psr_rerank(
                             d_router_logits_, mtp_.router_biases, cfg_.moe_bias_on_logits,
                             moe_pool_.device_expert_to_slot(cfg_.num_moe_layers),

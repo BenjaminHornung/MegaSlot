@@ -6498,10 +6498,11 @@ void launch_nemochonk_psr_rerank(
         topk_ids == nullptr || topk_weights == nullptr) {
         return;
     }
+    const int eff_protect = (allow_zero_cap && psr_cap == 0) ? 0 : psr_protect;
     nemochonk_psr_rerank_kernel<<<M, 256, 0, stream>>>(
         router_logits, router_biases, bias_on_logits, expert_to_slot,
         routed_scale, topk_ids, topk_weights,
-        M, num_experts, top_k, psr_cap, psr_protect, d_rerank_count);
+        M, num_experts, top_k, psr_cap, eff_protect, d_rerank_count);
 }
 
 uint64_t nemochonk_psr_rerank_cpu(
@@ -6524,7 +6525,8 @@ uint64_t nemochonk_psr_rerank_cpu(
     }
 
     const int eff_k = std::min(top_k, num_experts);
-    const int prot = std::clamp(psr_protect, 0, eff_k);
+    const int eff_protect = (allow_zero_cap && psr_cap == 0) ? 0 : psr_protect;
+    const int prot = std::clamp(eff_protect, 0, eff_k);
     uint64_t total_replaced = 0;
 
     std::vector<float> scores(static_cast<size_t>(num_experts));

@@ -85,7 +85,10 @@ public:
         int cpu_threads = 0,
         bool include_mtp = false,
         int max_m_route = 4096,
-        const std::string& hot_file = {});
+        const std::string& hot_file = {},
+        void* ext_exl3_ws = nullptr,
+        size_t ext_exl3_ws_bytes = 0,
+        const std::vector<std::vector<float>>* router_biases_host = nullptr);
 
     void release();
 
@@ -180,29 +183,33 @@ public:
     bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }
     bool moe_stats_enabled() const { return moe_stats_enabled_; }
     bool is_exl3_mode() const noexcept { return exl3_mode_; }
-    bool is_full_vram_exl3() const noexcept { return exl3_mode_ && full_vram_exl3_; }
+    bool enable_exl3_resident_only() noexcept;
+    bool is_exl3_resident_only() const noexcept { return exl3_mode_ && exl3_resident_only_; }
+    bool is_full_vram_exl3() const noexcept { return exl3_mode_ && (full_vram_exl3_ || exl3_resident_only_); }
     bool exl3_prefill_grouped() const noexcept { return exl3_prefill_grouped_; }
     void set_exl3_prefill_grouped(bool enabled) noexcept { exl3_prefill_grouped_ = enabled; }
     bool exl3_prefill_wmma() const noexcept { return exl3_prefill_wmma_mode_ != 0; }
     void set_exl3_prefill_wmma(bool enabled) noexcept { exl3_prefill_wmma_mode_ = enabled ? 2 : 0; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
-    // Synthetic 100%-VRAM EXL3-v5 initializer for GPU micro-benchmarks (zero disk I/O).
+    // Synthetic 100%-VRAM (or partial when max_resident_per_layer >= 0) EXL3-v5 initializer for GPU tests.
     void init_exl3_synthetic(
         const NemoChonkConfig& cfg,
         void* vram_base,
         size_t vram_bytes,
         const std::vector<int>& w1_bits_per_expert,
         const std::vector<int>& w2_bits_per_expert,
-        int num_layers = 1);
+        int num_layers = 1,
+        int max_resident_per_layer = -1);
 
-    // Heterogeneous per-layer synthetic 100%-VRAM EXL3-v5 initializer (layer-adaptive REAM testing).
+    // Heterogeneous per-layer synthetic EXL3-v5 initializer (layer-adaptive REAM & partial-VRAM testing).
     void init_exl3_synthetic_heterogeneous(
         const NemoChonkConfig& cfg,
         void* vram_base,
         size_t vram_bytes,
         const std::vector<std::vector<int>>& w1_bits_per_layer,
-        const std::vector<std::vector<int>>& w2_bits_per_layer);
+        const std::vector<std::vector<int>>& w2_bits_per_layer,
+        int max_resident_per_layer = -1);
 
     // Device-side Tier-0 VRAM residency table [num_experts] (>= 0 resident, < 0 cold) for PSR reranking.
     const int32_t* device_expert_to_slot(int layer_idx) const noexcept;
@@ -386,7 +393,10 @@ private:
         const NemoChonkConfig& cfg,
         void* vram_base,
         size_t vram_bytes,
-        const std::vector<std::pair<std::string, bool>>& layer_specs);
+        const std::vector<std::pair<std::string, bool>>& layer_specs,
+        void* ext_exl3_ws = nullptr,
+        size_t ext_exl3_ws_bytes = 0,
+        const std::vector<std::vector<float>>* router_biases_host = nullptr);
     void stage_cold_exl3_expert_async(
         const Exl3ExpertDesc& ex,
         hf::Exl3Linear& out_w1,
@@ -431,6 +441,7 @@ private:
     int max_num_experts_ = 0; // stride for d_exl3_expert_table_, d_expert_to_slot_, h_slot_sync_
     bool exl3_mode_ = false;
     bool full_vram_exl3_ = false;
+    bool exl3_resident_only_ = false;
     bool exl3_prefill_grouped_ = true;
     int exl3_prefill_wmma_mode_ = 1; // 0=scalar TILE_M=8, 1=auto (WMMA TILE_M=64 when M*K>=4*E), 2=forced WMMA
     int exl3_max_m_slot_ = 0;

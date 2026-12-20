@@ -2720,9 +2720,9 @@ void test_weg1_part_a_cpu() {
                   "PSR rerank: scarce VRAM resident pool replaces lowest-scoring excess cold expert first");
         }
 
-        // Case 4: Strict zero cold cap in unprotected ranks (psr_cap=0, allow_zero_cap=true, psr_protect=2)
-        // Token 0 has 6 cold experts in ranks 2..9 (2,4,6,7,8,9) and 6 resident candidates outside top-10 (12,15,18,22,25,28)
-        // -> ALL 6 unprotected cold experts must be replaced; ranks 0..1 stay protected!
+        // Case 4: Strict zero cold cap with scarce VRAM pool (8 resident < K=10, allow_zero_cap=true, psr_protect=2)
+        // With eff_protect=0 forced on strict0, all 8 cold entries are excess, and the 6 spare resident
+        // candidates replace the 6 lowest-scoring cold entries (ranks 2,4,6,7,8,9), leaving ranks 0..1 intact.
         {
             std::vector<int32_t> ids(base_ids.begin(), base_ids.begin() + K);
             std::vector<float> w(base_w.begin(), base_w.begin() + K);
@@ -2737,7 +2737,51 @@ void test_weg1_part_a_cpu() {
             for (int k = 0; k < K; ++k) wsum += w[k];
             check(r == 6 && ids[0] == 0 && ids[1] == 1 && unprot_cold == 0 &&
                       std::fabs(wsum - routed_scale) < 1e-4f,
-                  "PSR rerank: strict0 (allow_zero_cap=true) replaces all unprotected cold experts while protecting top-2");
+                  "PSR rerank: strict0 with scarce pool replaces 6 lowest cold experts and renormalizes");
+        }
+
+        // Case 5: Strict zero cold cap with sufficient VRAM pool (>= K resident experts) across M=1, 4, 32
+        // Must force eff_protect=0 so NOT EVEN top k=0,1 remain cold!
+        {
+            std::vector<int32_t> full_enough_slot(E, -1);
+            int slot_idx = 0;
+            for (int e = 12; e < 28; ++e) full_enough_slot[size_t(e)] = slot_idx++; // 16 resident >= K=10, while 0..11 are ALL cold!
+            bool all_zero_cold = true;
+            for (int test_m : {1, 4, 32}) {
+                std::vector<float> ml(size_t(test_m) * E, -5.0f);
+                for (int m = 0; m < test_m; ++m) {
+                    for (int e = 0; e < E; ++e) {
+                        // Force top-K to start with cold experts 0..9 (including k=0,1!)
+                        ml[size_t(m) * E + e] = 6.0f - 0.15f * float((e + m) % E);
+                    }
+                    // Ensure k=0,1 are definitely cold (<12)
+                    ml[size_t(m) * E + (m % 6)] = 10.0f;
+                    ml[size_t(m) * E + ((m + 1) % 6)] = 9.5f;
+                }
+                std::vector<int32_t> mids(size_t(test_m) * K);
+                std::vector<float> mw(size_t(test_m) * K);
+                cpu_ref::router_topk_cpu(
+                    ml.data(), biases.data(), false, routed_scale,
+                    mids.data(), mw.data(), test_m, E, K);
+                const uint64_t rr = nemochonk_psr_rerank_cpu(
+                    ml.data(), biases.data(), false, full_enough_slot.data(), routed_scale,
+                    mids.data(), mw.data(), test_m, E, K, /*psr_cap=*/0, /*psr_protect=*/2, /*allow_zero_cap=*/true);
+                if (rr == 0) all_zero_cold = false;
+                for (int m = 0; m < test_m; ++m) {
+                    float ws = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        const int32_t e = mids[size_t(m) * K + k];
+                        if (e < 0 || e >= E || full_enough_slot[size_t(e)] < 0) all_zero_cold = false;
+                        for (int k2 = k + 1; k2 < K; ++k2) {
+                            if (mids[size_t(m) * K + k2] == e) all_zero_cold = false;
+                        }
+                        ws += mw[size_t(m) * K + k];
+                    }
+                    if (std::fabs(ws - routed_scale) > 1e-4f) all_zero_cold = false;
+                }
+            }
+            check(all_zero_cold,
+                  "PSR rerank: strict0 (allow_zero_cap=true, psr_cap=0, psr_protect=2) guarantees 0 cold experts including k=0,1 across M=1,4,32");
         }
     }
 

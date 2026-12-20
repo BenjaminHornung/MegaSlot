@@ -5703,6 +5703,338 @@ void test_phase3a2_p0_fixes_and_wins_parity() {
     chk(cudaStreamDestroy(stream), "p3a2 destroy stream");
 }
 
+// 27. Phase-3A3: Zero-Miss EXL3-v5 Resident-Only Fast-Path + External Workspace Reclaim +
+//                Hot-Sorted Partial EXL3 Upload + MTP Priority
+void test_phase3a3_exl3_resident_only_and_vram_reclaim() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p3a3 stream");
+
+    // 27a & 27b: GPU PSR strict0 (allow_zero_cap=true, psr_cap=0, psr_protect=2 -> eff_protect=0)
+    //            + Partial EXL3 NemoChonkMoePool + enable_exl3_resident_only() across M=1, M=4, M=32
+    {
+        constexpr int E = 64, R = 48, L = 768, FF = 1024, K = 10;
+        constexpr float routed_scale = 3.16f;
+        NemoChonkConfig cfg{};
+        cfg.moe_num_experts = E;
+        cfg.moe_latent_dim = L;
+        cfg.moe_expert_hidden_dim = FF;
+        cfg.moe_top_k = K;
+        cfg.squared_relu_tanh_clamp_scale = 16.0f;
+
+        std::vector<int> w1b(E, 2), w2b(E, 2);
+        for (int e = 0; e < 20; ++e) w2b[size_t(e)] = 3; // Aligned-REAM {2,3}b
+
+        const size_t pool_bytes = 256ULL << 20;
+        void *d_pool_full = nullptr, *d_pool_part = nullptr, *d_pool_tiny = nullptr;
+        chk(cudaMalloc(&d_pool_full, pool_bytes), "p3a3 pool_full");
+        chk(cudaMalloc(&d_pool_part, pool_bytes), "p3a3 pool_part");
+        chk(cudaMalloc(&d_pool_tiny, pool_bytes), "p3a3 pool_tiny");
+
+        NemoChonkMoePool pool_full, pool_part, pool_tiny;
+        pool_full.init_exl3_synthetic(cfg, d_pool_full, pool_bytes, w1b, w2b, 1, /*max_resident_per_layer=*/-1);
+        pool_part.init_exl3_synthetic(cfg, d_pool_part, pool_bytes, w1b, w2b, 1, /*max_resident_per_layer=*/R);
+        pool_tiny.init_exl3_synthetic(cfg, d_pool_tiny, pool_bytes, w1b, w2b, 1, /*max_resident_per_layer=*/K - 1);
+
+        check(pool_full.is_full_vram_exl3() && !pool_full.is_exl3_resident_only(),
+              "Phase3A3 full-VRAM synthetic pool reports is_full_vram_exl3=true, is_exl3_resident_only=false");
+        check(!pool_part.is_full_vram_exl3() && !pool_part.is_exl3_resident_only(),
+              "Phase3A3 partial EXL3 pool starts with is_full_vram_exl3=false before enable_exl3_resident_only");
+        check(!pool_tiny.enable_exl3_resident_only() && !pool_tiny.is_exl3_resident_only(),
+              "Phase3A3 enable_exl3_resident_only rejects layer with num_vram_slots < top_k");
+        check(pool_part.enable_exl3_resident_only() && pool_part.is_exl3_resident_only() && pool_part.is_full_vram_exl3(),
+              "Phase3A3 enable_exl3_resident_only activates zero-sync full-VRAM fast-path when slots >= top_k");
+
+        constexpr int MAX_M = 32;
+        std::vector<float> h_logits(size_t(MAX_M) * E);
+        std::vector<float> h_bias(E, 0.0f);
+        std::vector<float> h_x(size_t(MAX_M) * L);
+        for (int e = 0; e < E; ++e) h_bias[size_t(e)] = 0.01f * float((e * 7) % 13 - 6);
+        for (int m = 0; m < MAX_M; ++m) {
+            for (int e = 0; e < E; ++e) {
+                // Deliberately rank cold experts [R..E-1] HIGHEST so raw top-K puts cold experts at k=0,1,...!
+                if (e >= R) {
+                    h_logits[size_t(m) * E + e] = 8.0f - 0.15f * float((e - R + m) % (E - R));
+                } else {
+                    h_logits[size_t(m) * E + e] = 2.0f * std::sin(0.37f * float(m * E + e + 1));
+                }
+            }
+        }
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.22f * std::cos(0.029f * float(i + 1));
+
+        std::vector<int32_t> h_e2s(E, -1);
+        for (int e = 0; e < R; ++e) h_e2s[size_t(e)] = e;
+
+        float *d_logits = nullptr, *d_bias = nullptr, *d_w = nullptr, *d_x = nullptr, *d_y_part = nullptr, *d_y_ref = nullptr;
+        int32_t* d_ids = nullptr;
+        chk(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)), "p3a3 d_logits");
+        chk(cudaMalloc(&d_bias, h_bias.size() * sizeof(float)), "p3a3 d_bias");
+        chk(cudaMalloc(&d_ids, size_t(MAX_M) * K * sizeof(int32_t)), "p3a3 d_ids");
+        chk(cudaMalloc(&d_w, size_t(MAX_M) * K * sizeof(float)), "p3a3 d_w");
+        chk(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "p3a3 d_x");
+        chk(cudaMalloc(&d_y_part, h_x.size() * sizeof(float)), "p3a3 d_y_part");
+        chk(cudaMalloc(&d_y_ref, h_x.size() * sizeof(float)), "p3a3 d_y_ref");
+        chk(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d logits");
+        chk(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d bias");
+        chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d x");
+
+        bool psr_all_resident_ok = true;
+        bool psr_cpu_parity_ok = true;
+        float worst_moe_diff = 0.0f;
+        bool any_nonfinite = false;
+
+        for (int M : {1, 4, 32}) {
+            launch_nemochonk_router_topk(
+                d_logits, d_bias, false, routed_scale,
+                d_ids, d_w, M, E, K, stream);
+            // Pass psr_protect=2 with allow_zero_cap=true, psr_cap=0 -> MUST force eff_protect=0!
+            launch_nemochonk_psr_rerank(
+                d_logits, d_bias, false,
+                pool_part.device_expert_to_slot(0),
+                routed_scale, d_ids, d_w,
+                M, E, K, /*psr_cap=*/0, /*psr_protect=*/2,
+                pool_part.device_psr_reranks_counter(), stream, /*allow_zero_cap=*/true);
+            chk(cudaStreamSynchronize(stream), "p3a3 psr sync");
+
+            std::vector<int32_t> gpu_ids(size_t(M) * K);
+            std::vector<float> gpu_w(size_t(M) * K);
+            chk(cudaMemcpy(gpu_ids.data(), d_ids, gpu_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h ids");
+            chk(cudaMemcpy(gpu_w.data(), d_w, gpu_w.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h w");
+
+            // CPU reference check
+            std::vector<int32_t> cpu_ids(size_t(M) * K);
+            std::vector<float> cpu_w(size_t(M) * K);
+            cpu_ref::router_topk_cpu(
+                h_logits.data(), h_bias.data(), false, routed_scale,
+                cpu_ids.data(), cpu_w.data(), M, E, K);
+            (void)nemochonk_psr_rerank_cpu(
+                h_logits.data(), h_bias.data(), false, h_e2s.data(), routed_scale,
+                cpu_ids.data(), cpu_w.data(), M, E, K, /*psr_cap=*/0, /*psr_protect=*/2, /*allow_zero_cap=*/true);
+
+            for (int m = 0; m < M; ++m) {
+                float wsum = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    const int32_t e = gpu_ids[size_t(m) * K + k];
+                    if (e < 0 || e >= E || h_e2s[size_t(e)] < 0) psr_all_resident_ok = false;
+                    for (int k2 = k + 1; k2 < K; ++k2) {
+                        if (gpu_ids[size_t(m) * K + k2] == e) psr_all_resident_ok = false;
+                    }
+                    if (e != cpu_ids[size_t(m) * K + k] ||
+                        std::fabs(gpu_w[size_t(m) * K + k] - cpu_w[size_t(m) * K + k]) > 1e-5f) {
+                        psr_cpu_parity_ok = false;
+                    }
+                    wsum += gpu_w[size_t(m) * K + k];
+                }
+                if (std::fabs(wsum - routed_scale) > 1e-4f) psr_all_resident_ok = false;
+            }
+
+            auto compare_outputs = [&](const char* tag) {
+                chk(cudaStreamSynchronize(stream), tag);
+                std::vector<float> hp(size_t(M) * L), hr(size_t(M) * L);
+                chk(cudaMemcpy(hp.data(), d_y_part, hp.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h yp");
+                chk(cudaMemcpy(hr.data(), d_y_ref, hr.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h yr");
+                for (float v : hp) {
+                    if (!std::isfinite(v)) any_nonfinite = true;
+                }
+                const float diff = max_abs_diff(hp, hr);
+                worst_moe_diff = std::max(worst_moe_diff, diff);
+            };
+
+            if (M == 1) {
+                // M=1 direct (MTP graph path)
+                chk(cudaMemset(d_y_part, 0x7F, size_t(L) * sizeof(float)), "p1");
+                chk(cudaMemset(d_y_ref,  0x7F, size_t(L) * sizeof(float)), "r1");
+                pool_part.launch_m1_exl3_full_vram_direct(0, d_ids, d_w, d_x, d_y_part, stream);
+                pool_full.launch_m1_exl3_full_vram_direct(0, d_ids, d_w, d_x, d_y_ref, stream);
+                compare_outputs("p3a3 m1 direct");
+
+                // M=1 4-phase graph-capturable split API
+                chk(cudaMemset(d_y_part, 0x7F, size_t(L) * sizeof(float)), "p1s");
+                chk(cudaMemset(d_y_ref,  0x7F, size_t(L) * sizeof(float)), "r1s");
+                pool_part.resolve_m1_slots_gpu(0, d_ids, d_w, stream);
+                pool_part.begin_route_m1_async(0, d_x, stream);
+                pool_part.launch_m1_hits_gpu(0, d_x, d_y_part, stream);
+                pool_part.finish_m1_layer(0, d_x, d_y_part, stream);
+                pool_full.resolve_m1_slots_gpu(0, d_ids, d_w, stream);
+                pool_full.begin_route_m1_async(0, d_x, stream);
+                pool_full.launch_m1_hits_gpu(0, d_x, d_y_ref, stream);
+                pool_full.finish_m1_layer(0, d_x, d_y_ref, stream);
+                compare_outputs("p3a3 m1 split");
+            } else if (M == 4) {
+                chk(cudaMemset(d_y_part, 0x7F, size_t(M) * L * sizeof(float)), "p4");
+                chk(cudaMemset(d_y_ref,  0x7F, size_t(M) * L * sizeof(float)), "r4");
+                pool_part.begin_route_async(0, d_ids, d_w, M, stream, d_x, true);
+                pool_part.finish_layer(0, d_x, d_y_part, M, false, nullptr, nullptr, nullptr, stream, true);
+                pool_full.begin_route_async(0, d_ids, d_w, M, stream, d_x, true);
+                pool_full.finish_layer(0, d_x, d_y_ref, M, false, nullptr, nullptr, nullptr, stream, true);
+                compare_outputs("p3a3 m4 grouped");
+            } else {
+                // M=32 prefill: test both scalar TILE_M=8 and WMMA TILE_M=64 paths!
+                for (bool wmma : {false, true}) {
+                    pool_part.set_exl3_prefill_grouped(true);
+                    pool_full.set_exl3_prefill_grouped(true);
+                    pool_part.set_exl3_prefill_wmma(wmma);
+                    pool_full.set_exl3_prefill_wmma(wmma);
+                    chk(cudaMemset(d_y_part, 0x7F, size_t(M) * L * sizeof(float)), "p32");
+                    chk(cudaMemset(d_y_ref,  0x7F, size_t(M) * L * sizeof(float)), "r32");
+                    pool_part.begin_route_async(0, d_ids, d_w, M, stream, d_x, false);
+                    pool_part.finish_layer(0, d_x, d_y_part, M, false, nullptr, nullptr, nullptr, stream, false);
+                    pool_full.begin_route_async(0, d_ids, d_w, M, stream, d_x, false);
+                    pool_full.finish_layer(0, d_x, d_y_ref, M, false, nullptr, nullptr, nullptr, stream, false);
+                    compare_outputs(wmma ? "p3a3 m32 wmma" : "p3a3 m32 scalar");
+                }
+            }
+        }
+
+        check(psr_all_resident_ok && psr_cpu_parity_ok,
+              "Phase3A3 GPU PSR strict0 (allow_zero_cap=true, psr_cap=0, psr_protect=2) guarantees 0 cold experts including k=0,1 across M=1,4,32 and matches CPU");
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "Phase3A3 Partial EXL3 + enable_exl3_resident_only() + PSR strict0 matches full resident ref on M=1,4,32 (max_diff=%.2e < 1e-5)",
+                      worst_moe_diff);
+        check(!any_nonfinite && worst_moe_diff < 1e-5f, msg);
+
+        pool_full.release();
+        pool_part.release();
+        pool_tiny.release();
+        chk(cudaFree(d_logits), "f"); chk(cudaFree(d_bias), "f");
+        chk(cudaFree(d_ids), "f"); chk(cudaFree(d_w), "f");
+        chk(cudaFree(d_x), "f"); chk(cudaFree(d_y_part), "f"); chk(cudaFree(d_y_ref), "f");
+        chk(cudaFree(d_pool_full), "f"); chk(cudaFree(d_pool_part), "f"); chk(cudaFree(d_pool_tiny), "f");
+    }
+
+    // 27c: Real SafetensorsLoader init_exl3() with external workspace sharing (ext_exl3_ws)
+    //      + hot-sorted partial upload + 100%-first MTP priority upload!
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() / "nefon_p3a3_exl3_hotsort";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+
+        constexpr int NUM_TRUNK = 7;
+        constexpr int NUM_LAYERS = NUM_TRUNK + 1; // 7 trunk + 1 MTP = 8 layers (MTP is 12.5% <= 15% budget)
+        constexpr int E = 8, L = 128, FF = 128, K = 2, BITS = 2;
+        NemoChonkConfig cfg{};
+        cfg.num_blocks = NUM_TRUNK;
+        cfg.num_moe_layers = NUM_TRUNK;
+        cfg.moe_num_experts = E;
+        cfg.moe_latent_dim = L;
+        cfg.moe_expert_hidden_dim = FF;
+        cfg.moe_top_k = K;
+        cfg.has_mtp = true;
+        cfg.mtp_is_moe = true;
+        cfg.squared_relu_tanh_clamp_scale = 16.0f;
+        cfg.blocks.resize(NUM_TRUNK);
+        for (int b = 0; b < NUM_TRUNK; ++b) {
+            cfg.blocks[size_t(b)].block_idx = b;
+            cfg.blocks[size_t(b)].mixer_sublayer_idx = b;
+            cfg.blocks[size_t(b)].ffn_sublayer_idx = b;
+            cfg.blocks[size_t(b)].ffn_type = FfnType::Moe;
+            cfg.blocks[size_t(b)].moe_ordinal = b;
+        }
+
+        const size_t t_elems = size_t(L / 16) * size_t(FF / 16) * size_t(16 * BITS);
+        std::vector<uint16_t> tr(t_elems, 0x3C00u);
+        std::vector<float> sv(size_t(L), 0.1f);
+        SyntheticSafetensorsWriter sw;
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            const std::string pfx = (l < NUM_TRUNK)
+                ? ("layers." + std::to_string(l) + ".experts.")
+                : "mtp_layers.0.experts.";
+            for (int e = 0; e < E; ++e) {
+                sw.add_u16(pfx + std::to_string(e) + ".w1.trellis", {L / 16, FF / 16, 16 * BITS}, tr);
+                sw.add_f32(pfx + std::to_string(e) + ".w1.suh", {L}, sv);
+                sw.add_f32(pfx + std::to_string(e) + ".w1.svh", {FF}, sv);
+                sw.add_u16(pfx + std::to_string(e) + ".w2.trellis", {FF / 16, L / 16, 16 * BITS}, tr);
+                sw.add_f32(pfx + std::to_string(e) + ".w2.suh", {FF}, sv);
+                sw.add_f32(pfx + std::to_string(e) + ".w2.svh", {L}, sv);
+            }
+        }
+        sw.write(tmp_dir / "model.safetensors");
+
+        hf::SafetensorsLoader st;
+        st.open_directory(tmp_dir.string());
+
+        // Construct distinct router biases per layer so coldest expert per layer is uniquely known!
+        // For layer l, coldest expert is cold_e[l] = (l + 2) % E (given bias -10.0f); others have positive biases.
+        std::vector<std::vector<float>> biases_host(NUM_LAYERS, std::vector<float>(E, 0.0f));
+        std::vector<int> expected_cold(NUM_LAYERS, 0);
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            expected_cold[size_t(l)] = (l + 2) % E;
+            for (int e = 0; e < E; ++e) {
+                biases_host[size_t(l)][size_t(e)] = (e == expected_cold[size_t(l)]) ? -10.0f : (1.0f + 0.1f * float(e));
+            }
+        }
+
+        // Exact per-expert VRAM size at L=128, FF=128, 2b = 2*(4096+256+256) = 9216 bytes.
+        // External workspace (64 MiB) covers d_exl3_ws_ so vram_base does NOT carve ws_bytes!
+        // Size vram_base so scratch_no_ws + 1 stage slot + exactly 57 experts fit (< 64 total, 57/64 = 89.1%).
+        // MTP gets 8/8 first (8*9216 = 73728 <= 15% of 57*9216 = 78796), leaving 49 slots = 7/8 per trunk layer!
+        const size_t ext_ws_bytes = 64ULL << 20;
+        void* d_ext_ws = nullptr;
+        chk(cudaMalloc(&d_ext_ws, ext_ws_bytes), "p3a3 ext_ws");
+
+        // Measure exact scratch_no_ws by computing aligned sizes (max_m_route = 64):
+        auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+        const size_t exp_b = 9216ULL;
+        const size_t scratch_no_ws =
+            a256(size_t(NUM_LAYERS) * E * sizeof(Exl3MoeExpertDev))
+            + a256(size_t(8 * K) * L * sizeof(half))
+            + a256(size_t(8 * K) * FF * sizeof(half))
+            + a256(size_t(64) * L * sizeof(half))
+            + a256(size_t(64) * FF * sizeof(float))
+            + a256(size_t(64) * FF * sizeof(half))
+            + a256(size_t(64) * L * sizeof(float))
+            + a256(size_t(64 * K) * sizeof(int32_t))
+            + a256(size_t(64 * K) * sizeof(float));
+        const size_t tight_vram_bytes = scratch_no_ws + a256(exp_b) + 57ULL * exp_b;
+        void* d_vram = nullptr;
+        chk(cudaMalloc(&d_vram, tight_vram_bytes), "p3a3 tight_vram");
+
+        NemoChonkMoePool pool;
+        pool.init(st, cfg, d_vram, tight_vram_bytes, 0, 1, /*include_mtp=*/true,
+                  /*max_m_route=*/64, {}, d_ext_ws, ext_ws_bytes, &biases_host);
+
+        const MoeCacheStats ms = pool.stats();
+        std::vector<int32_t> h_e2s(size_t(NUM_LAYERS) * E, -1);
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            chk(cudaMemcpy(h_e2s.data() + size_t(l) * E, pool.device_expert_to_slot(l),
+                           size_t(E) * sizeof(int32_t), cudaMemcpyDeviceToHost), "p3a3 d2h e2s");
+        }
+
+        // Check MTP layer (layer 7) is 100% resident (8/8)
+        int mtp_res = 0;
+        for (int e = 0; e < E; ++e) {
+            if (h_e2s[size_t(NUM_TRUNK) * E + e] >= 0) ++mtp_res;
+        }
+        // Check every trunk layer 0..6 kept all 7 hot experts and spilled ONLY expected_cold[l]!
+        bool trunk_hot_sort_ok = true;
+        for (int l = 0; l < NUM_TRUNK; ++l) {
+            for (int e = 0; e < E; ++e) {
+                const bool is_res = (h_e2s[size_t(l) * E + e] >= 0);
+                const bool should_res = (e != expected_cold[size_t(l)]);
+                if (is_res != should_res) trunk_hot_sort_ok = false;
+            }
+        }
+
+        check(pool.is_exl3_mode() && !pool.is_full_vram_exl3() && ms.vram_slots == 57 && ms.vram_bytes <= tight_vram_bytes,
+              "Phase3A3 ext_exl3_ws sharing avoids carving workspace from vram_base (exact 57/64 partial residency fits tight VRAM)");
+        check(mtp_res == E && trunk_hot_sort_ok,
+              "Phase3A3 hot-sorted partial EXL3 upload keeps 100% MTP experts first and spills only coldest-bias tail experts per trunk layer");
+        check(pool.enable_exl3_resident_only() && pool.is_exl3_resident_only() && pool.is_full_vram_exl3(),
+              "Phase3A3 enable_exl3_resident_only succeeds on real SafetensorsLoader hot-sorted partial EXL3 pool");
+
+        pool.release();
+        st.close();
+        chk(cudaFree(d_vram), "f");
+        chk(cudaFree(d_ext_ws), "f");
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    chk(cudaStreamDestroy(stream), "p3a3 destroy stream");
+}
+
 } // namespace
 
 int main() {
@@ -5732,6 +6064,7 @@ int main() {
     test_exl3_prefill_grouped_parity();
     test_phase3a1_exl3_roofline_parity();
     test_phase3a2_p0_fixes_and_wins_parity();
+    test_phase3a3_exl3_resident_only_and_vram_reclaim();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
