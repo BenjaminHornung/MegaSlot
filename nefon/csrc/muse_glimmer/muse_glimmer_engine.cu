@@ -659,6 +659,7 @@ void MuseGlimmerEngine::reset() {
     history_ids_.clear();
     swa_ckpt_pos_ = 0;
     swa_ckpt_raw_pos_ = 0;
+    swa_ckpts_.clear();
     std::fill(slot_pos_.begin(), slot_pos_.end(), 0);
     for (auto& h : slot_history_) h.clear();
     std::fill(slot_photon_l02_pos_.begin(), slot_photon_l02_pos_.end(), 0);
@@ -687,6 +688,7 @@ void MuseGlimmerEngine::reset_slot(int slot) {
         history_ids_.clear();
         swa_ckpt_pos_ = 0;
         swa_ckpt_raw_pos_ = 0;
+        swa_ckpts_.clear();
     }
 }
 
@@ -714,6 +716,7 @@ void MuseGlimmerEngine::swa_slot0_copy(bool to_host, std::vector<uint8_t>& buf) 
 void MuseGlimmerEngine::save_prefill_checkpoint() {
     if (!initialized_) return;
     const int pos = cur_pos_;
+    const int raw_pos = static_cast<int>(history_ids_.size());
     if (pos <= swa_cap_ - 32) {
         swa_ckpt_pos_ = 0;
         swa_ckpt_raw_pos_ = 0;
@@ -722,7 +725,23 @@ void MuseGlimmerEngine::save_prefill_checkpoint() {
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
     swa_slot0_copy(true, swa_ckpt_buf_);
     swa_ckpt_pos_ = pos;
-    swa_ckpt_raw_pos_ = static_cast<int>(history_ids_.size());
+    swa_ckpt_raw_pos_ = raw_pos;
+    // Also retain up to kMaxSwaCheckpoints distinct checkpoints (>32 tokens apart)
+    // so short branch rewinds (e.g. tool-retry / aborted sub-turn) hit SWA ckpt.
+    if (!swa_ckpts_.empty() && std::abs(swa_ckpts_.back().pos - pos) <= 32) {
+        swa_ckpts_.back().pos = pos;
+        swa_ckpts_.back().raw_pos = raw_pos;
+        swa_ckpts_.back().buf = swa_ckpt_buf_;
+    } else {
+        if (static_cast<int>(swa_ckpts_.size()) >= kMaxSwaCheckpoints) {
+            swa_ckpts_.erase(swa_ckpts_.begin());
+        }
+        SwaCheckpoint ck;
+        ck.pos = pos;
+        ck.raw_pos = raw_pos;
+        ck.buf = swa_ckpt_buf_;
+        swa_ckpts_.push_back(std::move(ck));
+    }
 }
 
 bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
@@ -742,13 +761,31 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     if (new_pos < 0 || new_pos > cur) return false;
     bool ok = (new_pos == cur || cur <= swa_cap_ - 32 || (cur - new_pos) <= 32);
     bool need_swa_restore = false;
+    std::vector<uint8_t>* restore_buf = nullptr;
     if (!ok && slot == 0 && swa_ckpt_pos_ > 0 && new_pos <= swa_ckpt_pos_ && (swa_ckpt_pos_ - new_pos) <= 32) {
         ok = true;
         need_swa_restore = true;
+        restore_buf = &swa_ckpt_buf_;
+    }
+    if (!ok && slot == 0 && !swa_ckpts_.empty()) {
+        for (int ci = static_cast<int>(swa_ckpts_.size()) - 1; ci >= 0; --ci) {
+            const auto& ck = swa_ckpts_[size_t(ci)];
+            if (ck.pos > 0 && new_pos <= ck.pos && (ck.pos - new_pos) <= 32) {
+                ok = true;
+                need_swa_restore = true;
+                restore_buf = &swa_ckpts_[size_t(ci)].buf;
+                break;
+            }
+        }
     }
     if (ok) {
-        if (need_swa_restore) {
-            swa_slot0_copy(false, swa_ckpt_buf_);
+        if (need_swa_restore && restore_buf != nullptr) {
+            swa_slot0_copy(false, *restore_buf);
+        }
+        if (slot == 0) {
+            while (!swa_ckpts_.empty() && swa_ckpts_.back().pos > new_pos + 32) {
+                swa_ckpts_.pop_back();
+            }
         }
         slot_pos_[size_t(slot)] = new_pos;
         if (slot == 0) {

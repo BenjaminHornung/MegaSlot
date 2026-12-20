@@ -302,6 +302,13 @@ private:
     int cur_pos_ = 0;
     bool suppress_history_ = false;
     std::vector<int64_t> history_ids_;
+    struct SwaCheckpoint {
+        int pos = 0;
+        int raw_pos = 0;
+        std::vector<uint8_t> buf;
+    };
+    static constexpr int kMaxSwaCheckpoints = 4;
+    std::vector<SwaCheckpoint> swa_ckpts_;
     int swa_ckpt_pos_ = 0;
     int swa_ckpt_raw_pos_ = 0;
     std::vector<uint8_t> swa_ckpt_buf_;
