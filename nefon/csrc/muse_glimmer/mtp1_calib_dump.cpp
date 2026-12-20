@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string corpus_path;
     std::string out_path = "/tmp/mg_mtp1_calib.bin";
+    std::string lm_head_out;
     int max_tokens = 32768;
     int seq_len = 512;
 
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--corpus" && i + 1 < argc) corpus_path = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (a == "--lm-head-out" && i + 1 < argc) lm_head_out = argv[++i];
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--seq-len" && i + 1 < argc) seq_len = std::min(512, std::stoi(argv[++i]));
     }
@@ -75,7 +77,28 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Failed to open %s\n", out_path.c_str());
         return 1;
     }
-    const uint32_t magic = 0x3150544Du; // "MTP1"
+    if (!lm_head_out.empty() && engine.gguf().has_tensor("output.weight")) {
+        const auto& ti = engine.gguf().get_tensor("output.weight");
+        const int V = engine.config().vocab_size;
+        const size_t rb = hf::ggml_q::row_bytes(ti.type, H);
+        const uint8_t* base = static_cast<const uint8_t*>(engine.gguf().raw_ptr("output.weight"));
+        std::ofstream lmf(lm_head_out, std::ios::binary);
+        const uint32_t lhdr[2] = {uint32_t(V), uint32_t(H)};
+        lmf.write(reinterpret_cast<const char*>(lhdr), sizeof(lhdr));
+        std::vector<float> row_f32(static_cast<size_t>(H));
+        std::vector<uint16_t> row_f16(static_cast<size_t>(H));
+        for (int r = 0; r < V; ++r) {
+            hf::ggml_q::dequant_row_cpu(ti.type, base + size_t(r) * rb, row_f32.data(), H);
+            for (int c = 0; c < H; ++c) {
+                const __half h = __float2half(row_f32[size_t(c)]);
+                std::memcpy(&row_f16[size_t(c)], &h, sizeof(uint16_t));
+            }
+            lmf.write(reinterpret_cast<const char*>(row_f16.data()), row_f16.size() * sizeof(uint16_t));
+        }
+        std::printf("[nefon-mtp1-calib] dumped lm_head (%d x %d F16) to %s\n", V, H, lm_head_out.c_str());
+    }
+
+    const uint32_t magic = 0x3250544Du; // "MTP2" (includes int32 token IDs per seq)
     const uint32_t hdr[2] = {magic, uint32_t(H)};
     out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
     out.write(reinterpret_cast<const char*>(h_out_norm.data()), size_t(H) * sizeof(float));
@@ -107,6 +130,7 @@ int main(int argc, char** argv) {
         auto emb16 = f32_to_f16_vec(h_emb);
         const uint32_t uL = static_cast<uint32_t>(L);
         out.write(reinterpret_cast<const char*>(&uL), sizeof(uL));
+        out.write(reinterpret_cast<const char*>(ids32.data()), ids32.size() * sizeof(int32_t));
         out.write(reinterpret_cast<const char*>(emb16.data()), emb16.size() * sizeof(uint16_t));
         out.write(reinterpret_cast<const char*>(hid16.data()), hid16.size() * sizeof(uint16_t));
         total_toks += L;

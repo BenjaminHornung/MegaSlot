@@ -144,19 +144,30 @@ def train_calib(args) -> None:
     seqs = []
     with open(args.calib, "rb") as f:
         magic, H = struct.unpack("<II", f.read(8))
-        if magic != 0x3150544D:
+        if magic not in (0x3150544D, 0x3250544D):
             raise ValueError(f"Bad calib magic: {hex(magic)}")
+        has_ids = (magic == 0x3250544D)
         out_norm_w = np.frombuffer(f.read(H * 4), dtype=np.float32).copy()
         while True:
             hdr = f.read(4)
             if not hdr:
                 break
             (L,) = struct.unpack("<I", hdr)
+            ids = np.frombuffer(f.read(L * 4), dtype=np.int32).copy() if has_ids else None
             emb = np.frombuffer(f.read(L * H * 2), dtype=np.float16).reshape(L, H).copy()
             hid = np.frombuffer(f.read(L * H * 2), dtype=np.float16).reshape(L, H).copy()
-            seqs.append((emb, hid))
+            seqs.append((ids, emb, hid))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lm_head_w = None
+    if args.lm_head:
+        with open(args.lm_head, "rb") as lf:
+            V, lH = struct.unpack("<II", lf.read(8))
+            assert lH == H, f"lm_head H mismatch: {lH} != {H}"
+            lm_np = np.frombuffer(lf.read(V * H * 2), dtype=np.float16).reshape(V, H)
+            lm_head_w = torch.from_numpy(lm_np.copy()).to(device=device, dtype=torch.bfloat16)
+        print(f"[train_mg_mtp1] loaded lm_head ({V} x {H}) onto {device}")
+
     FF = int(args.ff_dim or H)
     mtp = Mtp1Head(H, FF, 1e-6).to(device=device, dtype=torch.bfloat16)
     with torch.no_grad():
@@ -169,7 +180,8 @@ def train_calib(args) -> None:
     for epoch in range(args.epochs):
         total_loss = 0.0
         total_cos = 0.0
-        for emb_np, hid_np in seqs:
+        total_acc = 0.0
+        for ids_np, emb_np, hid_np in seqs:
             emb_t1 = torch.from_numpy(emb_np[1:-1]).to(device=device, dtype=torch.bfloat16)
             h_t = torch.from_numpy(hid_np[:-2]).to(device=device, dtype=torch.bfloat16)
             h_target = torch.from_numpy(hid_np[1:-1]).to(device=device, dtype=torch.bfloat16)
@@ -178,6 +190,21 @@ def train_calib(args) -> None:
             l1 = F.smooth_l1_loss(pred.float(), h_target.float(), beta=0.5)
             cos = F.cosine_similarity(pred.float(), h_target.float(), dim=-1).mean()
             loss = l1 + (1.0 - cos)
+            if lm_head_w is not None and ids_np is not None:
+                tgt_ids = torch.from_numpy(ids_np[2:]).to(device=device, dtype=torch.long)
+                normed = mtp.out_norm(pred)
+                # Chunk CE over 128-token slices to keep peak logit VRAM < 100 MB
+                ce_sum = 0.0
+                correct = 0
+                n_tok = int(tgt_ids.shape[0])
+                for s0 in range(0, n_tok, 128):
+                    s1 = min(n_tok, s0 + 128)
+                    logits = F.linear(normed[s0:s1], lm_head_w).float()
+                    ce_sum = ce_sum + F.cross_entropy(logits, tgt_ids[s0:s1], reduction="sum")
+                    correct += int((logits.argmax(dim=-1) == tgt_ids[s0:s1]).sum().item())
+                ce = ce_sum / max(1, n_tok)
+                loss = 0.5 * loss + 0.5 * ce
+                total_acc += correct / max(1, n_tok)
 
             opt.zero_grad()
             loss.backward()
@@ -187,7 +214,8 @@ def train_calib(args) -> None:
             total_loss += float(loss.item())
             total_cos += float(cos.item())
         n = max(1, len(seqs))
-        print(f"[epoch {epoch + 1}/{args.epochs}] seqs={len(seqs)} loss={total_loss / n:.4f} cos={total_cos / n:.4f}")
+        acc_str = f" top1={100.0 * total_acc / n:.1f}%" if lm_head_w is not None else ""
+        print(f"[epoch {epoch + 1}/{args.epochs}] seqs={len(seqs)} loss={total_loss / n:.4f} cos={total_cos / n:.4f}{acc_str}")
 
     state = {
         "mtp.enorm.weight": mtp.enorm.weight.detach().float().cpu().numpy(),
@@ -311,6 +339,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Distill and export Muse-Glimmer MTP-1 GGUF head")
     ap.add_argument("--verify-export", default="", help="Write a synthetic MTP-1 GGUF and exit")
     ap.add_argument("--calib", default="", help="Binary hidden-state dump from nefon-mtp1-calib")
+    ap.add_argument("--lm-head", default="", help="Optional F16 lm_head dump from nefon-mtp1-calib for CE loss")
     ap.add_argument("--model", default="", help="Path to HF Muse-Glimmer checkpoint")
     ap.add_argument("--corpus", default="", help="JSONL file with {\"text\": ...} calibration samples")
     ap.add_argument("--out", default="mtp1-Muse-Glimmer-1.5-30B-F16.gguf", help="Output GGUF path")
