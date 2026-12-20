@@ -141,7 +141,7 @@ def train_calib(args) -> None:
             h = self.ffn_norm(x)
             return x + self.ffn_down(F.silu(self.ffn_gate(h)) * self.ffn_up(h))
 
-    seqs = []
+    seq_index = []
     with open(args.calib, "rb") as f:
         magic, H = struct.unpack("<II", f.read(8))
         if magic not in (0x3150544D, 0x3250544D):
@@ -153,10 +153,16 @@ def train_calib(args) -> None:
             if not hdr:
                 break
             (L,) = struct.unpack("<I", hdr)
-            ids = np.frombuffer(f.read(L * 4), dtype=np.int32).copy() if has_ids else None
-            emb = np.frombuffer(f.read(L * H * 2), dtype=np.float16).reshape(L, H).copy()
-            hid = np.frombuffer(f.read(L * H * 2), dtype=np.float16).reshape(L, H).copy()
-            seqs.append((ids, emb, hid))
+            off = f.tell()
+            rec_bytes = (L * 4 if has_ids else 0) + L * H * 4
+            f.seek(rec_bytes, os.SEEK_CUR)
+            seq_index.append((L, off))
+
+    rng = np.random.default_rng(42)
+    perm = rng.permutation(len(seq_index))
+    n_val = max(1, int(len(seq_index) * args.val_frac)) if len(seq_index) >= 10 else 0
+    val_idx = [seq_index[i] for i in perm[:n_val]]
+    train_idx = [seq_index[i] for i in perm[n_val:]]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     lm_head_w = None
@@ -175,49 +181,91 @@ def train_calib(args) -> None:
     mtp.out_norm.weight.requires_grad_(False)
 
     opt = torch.optim.AdamW([p for p in mtp.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs * len(seqs)))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs * len(train_idx)))
 
-    for epoch in range(args.epochs):
-        total_loss = 0.0
-        total_cos = 0.0
-        total_acc = 0.0
-        for ids_np, emb_np, hid_np in seqs:
-            emb_t1 = torch.from_numpy(emb_np[1:-1]).to(device=device, dtype=torch.bfloat16)
-            h_t = torch.from_numpy(hid_np[:-2]).to(device=device, dtype=torch.bfloat16)
-            h_target = torch.from_numpy(hid_np[1:-1]).to(device=device, dtype=torch.bfloat16)
+    def read_seq(fh, L: int, off: int):
+        fh.seek(off)
+        ids = np.frombuffer(fh.read(L * 4), dtype=np.int32).copy() if has_ids else None
+        emb = np.frombuffer(fh.read(L * H * 2), dtype=np.float16).reshape(L, H).copy()
+        hid = np.frombuffer(fh.read(L * H * 2), dtype=np.float16).reshape(L, H).copy()
+        return ids, emb, hid
 
-            pred = mtp.forward_hidden(emb_t1, h_t)
-            l1 = F.smooth_l1_loss(pred.float(), h_target.float(), beta=0.5)
-            cos = F.cosine_similarity(pred.float(), h_target.float(), dim=-1).mean()
-            loss = l1 + (1.0 - cos)
-            if lm_head_w is not None and ids_np is not None:
-                tgt_ids = torch.from_numpy(ids_np[2:]).to(device=device, dtype=torch.long)
-                normed = mtp.out_norm(pred)
-                # Chunk CE over 128-token slices to keep peak logit VRAM < 100 MB
-                ce_sum = 0.0
-                correct = 0
-                n_tok = int(tgt_ids.shape[0])
-                for s0 in range(0, n_tok, 128):
-                    s1 = min(n_tok, s0 + 128)
-                    logits = F.linear(normed[s0:s1], lm_head_w).float()
-                    ce_sum = ce_sum + F.cross_entropy(logits, tgt_ids[s0:s1], reduction="sum")
-                    correct += int((logits.argmax(dim=-1) == tgt_ids[s0:s1]).sum().item())
-                ce = ce_sum / max(1, n_tok)
-                loss = 0.5 * loss + 0.5 * ce
-                total_acc += correct / max(1, n_tok)
-
+    def step_seq(ids_np, emb_np, hid_np, train: bool):
+        emb_t1 = torch.from_numpy(emb_np[1:-1]).to(device=device, dtype=torch.bfloat16)
+        h_t = torch.from_numpy(hid_np[:-2]).to(device=device, dtype=torch.bfloat16)
+        h_target = torch.from_numpy(hid_np[1:-1]).to(device=device, dtype=torch.bfloat16)
+        pred = mtp.forward_hidden(emb_t1, h_t)
+        l1 = F.smooth_l1_loss(pred.float(), h_target.float(), beta=0.5)
+        cos = F.cosine_similarity(pred.float(), h_target.float(), dim=-1).mean()
+        loss = l1 + (1.0 - cos)
+        acc = 0.0
+        if lm_head_w is not None and ids_np is not None:
+            tgt_ids = torch.from_numpy(ids_np[2:]).to(device=device, dtype=torch.long)
+            normed = mtp.out_norm(pred)
+            ce_sum = 0.0
+            correct = 0
+            n_tok = int(tgt_ids.shape[0])
+            for s0 in range(0, n_tok, 128):
+                s1 = min(n_tok, s0 + 128)
+                logits = F.linear(normed[s0:s1], lm_head_w).float()
+                ce_sum = ce_sum + F.cross_entropy(logits, tgt_ids[s0:s1], reduction="sum")
+                correct += int((logits.argmax(dim=-1) == tgt_ids[s0:s1]).sum().item())
+            ce = ce_sum / max(1, n_tok)
+            loss = 0.5 * loss + 0.5 * ce
+            acc = correct / max(1, n_tok)
+        if train:
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(mtp.parameters(), 1.0)
             opt.step()
             sched.step()
-            total_loss += float(loss.item())
-            total_cos += float(cos.item())
-        n = max(1, len(seqs))
-        acc_str = f" top1={100.0 * total_acc / n:.1f}%" if lm_head_w is not None else ""
-        print(f"[epoch {epoch + 1}/{args.epochs}] seqs={len(seqs)} loss={total_loss / n:.4f} cos={total_cos / n:.4f}{acc_str}")
+        return float(loss.item()), float(cos.item()), acc
 
-    state = {
+    best_val = float("inf")
+    best_state = None
+    with open(args.calib, "rb") as fh:
+        for epoch in range(args.epochs):
+            mtp.train()
+            tr_l = tr_c = tr_a = 0.0
+            order = rng.permutation(len(train_idx))
+            for idx_i in order:
+                L, off = train_idx[int(idx_i)]
+                ids_np, emb_np, hid_np = read_seq(fh, L, off)
+                l, c, a = step_seq(ids_np, emb_np, hid_np, train=True)
+                tr_l += l; tr_c += c; tr_a += a
+            nt = max(1, len(train_idx))
+
+            val_str = ""
+            val_metric = tr_l / nt
+            if val_idx:
+                mtp.eval()
+                va_l = va_c = va_a = 0.0
+                with torch.no_grad():
+                    for L, off in val_idx:
+                        ids_np, emb_np, hid_np = read_seq(fh, L, off)
+                        l, c, a = step_seq(ids_np, emb_np, hid_np, train=False)
+                        va_l += l; va_c += c; va_a += a
+                nv = len(val_idx)
+                val_metric = va_l / nv
+                va_acc_str = f" val_top1={100.0 * va_a / nv:.1f}%" if lm_head_w is not None else ""
+                val_str = f" | val_loss={val_metric:.4f} val_cos={va_c / nv:.4f}{va_acc_str}"
+
+            if val_metric < best_val:
+                best_val = val_metric
+                best_state = {
+                    "mtp.enorm.weight": mtp.enorm.weight.detach().float().cpu().numpy().copy(),
+                    "mtp.hnorm.weight": mtp.hnorm.weight.detach().float().cpu().numpy().copy(),
+                    "mtp.fc.weight": mtp.fc.weight.detach().half().cpu().numpy().copy(),
+                    "mtp.ffn_norm.weight": mtp.ffn_norm.weight.detach().float().cpu().numpy().copy(),
+                    "mtp.ffn_gate.weight": mtp.ffn_gate.weight.detach().half().cpu().numpy().copy(),
+                    "mtp.ffn_up.weight": mtp.ffn_up.weight.detach().half().cpu().numpy().copy(),
+                    "mtp.ffn_down.weight": mtp.ffn_down.weight.detach().half().cpu().numpy().copy(),
+                    "mtp.out_norm.weight": mtp.out_norm.weight.detach().float().cpu().numpy().copy(),
+                }
+            acc_str = f" top1={100.0 * tr_a / nt:.1f}%" if lm_head_w is not None else ""
+            print(f"[epoch {epoch + 1}/{args.epochs}] tr_seqs={len(train_idx)} loss={tr_l / nt:.4f} cos={tr_c / nt:.4f}{acc_str}{val_str}")
+
+    state = best_state if best_state is not None else {
         "mtp.enorm.weight": mtp.enorm.weight.detach().float().cpu().numpy(),
         "mtp.hnorm.weight": mtp.hnorm.weight.detach().float().cpu().numpy(),
         "mtp.fc.weight": mtp.fc.weight.detach().half().cpu().numpy(),
@@ -346,6 +394,7 @@ def main() -> int:
     ap.add_argument("--ff-dim", type=int, default=0, help="MTP-1 FFN intermediate size (default: hidden_size)")
     ap.add_argument("--seq-len", type=int, default=1024, help="Max sequence length per sample")
     ap.add_argument("--epochs", type=int, default=2, help="Distillation epochs")
+    ap.add_argument("--val-frac", type=float, default=0.05, help="Validation fraction for --calib")
     ap.add_argument("--lr", type=float, default=1e-4, help="AdamW learning rate")
     args = ap.parse_args()
 
