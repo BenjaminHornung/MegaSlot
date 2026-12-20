@@ -1498,6 +1498,7 @@ struct Exl3MultiKernelArgs {
     const half*     gdn_conv_in;
     half*           gdn_conv_out;
     float*          gdn_qkv_silu;
+    half*           fuse_silu_mul_out;
 };
 
 __global__ __launch_bounds__(256)
@@ -1725,8 +1726,49 @@ void wht128_reduce_multi_svh_kernel(
     Exl3MultiKernelArgs args,
     int M, int k_grid
 ) {
-    const int total_blks = args.blk128_off[args.count];
     const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (args.fuse_silu_mul_out != nullptr && args.count == 2 && args.out_n[0] == args.out_n[1]) {
+        const int n_blks = args.blk128_off[1];
+        if (warp_g >= M * n_blks) return;
+        const int m = warp_g / n_blks;
+        const int local_nb = warp_g - m * n_blks;
+        const int local_col = (local_nb << 7) + (lane << 2);
+        const size_t ks_stride = static_cast<size_t>(M) * args.total_N;
+        const size_t base0 = static_cast<size_t>(m) * args.total_N + args.n_off[0] + local_col;
+        const size_t base1 = static_cast<size_t>(m) * args.total_N + args.n_off[1] + local_col;
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        for (int ks = 0; ks < k_grid; ++ks) {
+            const float4 fg = *reinterpret_cast<const float4*>(partials + ks * ks_stride + base0);
+            const float4 fu = *reinterpret_cast<const float4*>(partials + ks * ks_stride + base1);
+            g0 += fg.x; g1 += fg.y; g2 += fg.z; g3 += fg.w;
+            u0 += fu.x; u1 += fu.y; u2 += fu.z; u3 += fu.w;
+        }
+        wht128_warp_f32(g0, g1, g2, g3, lane);
+        wht128_warp_f32(u0, u1, u2, u3, lane);
+        const uint2 sg = __ldg(reinterpret_cast<const uint2*>(args.svh[0] + local_col));
+        const uint2 su = __ldg(reinterpret_cast<const uint2*>(args.svh[1] + local_col));
+        const half2 sg0 = *reinterpret_cast<const half2*>(&sg.x);
+        const half2 sg1 = *reinterpret_cast<const half2*>(&sg.y);
+        const half2 su0 = *reinterpret_cast<const half2*>(&su.x);
+        const half2 su1 = *reinterpret_cast<const half2*>(&su.y);
+        g0 *= __low2float(sg0); g1 *= __high2float(sg0);
+        g2 *= __low2float(sg1); g3 *= __high2float(sg1);
+        u0 *= __low2float(su0); u1 *= __high2float(su0);
+        u2 *= __low2float(su1); u3 *= __high2float(su1);
+        auto silu = [](float x) -> float { return x / (1.0f + __expf(-x)); };
+        const half2 h0 = __floats2half2_rn(silu(g0) * u0, silu(g1) * u1);
+        const half2 h1 = __floats2half2_rn(silu(g2) * u2, silu(g3) * u3);
+        uint2 out_u2;
+        out_u2.x = *reinterpret_cast<const uint32_t*>(&h0);
+        out_u2.y = *reinterpret_cast<const uint32_t*>(&h1);
+        const size_t out_base = static_cast<size_t>(m) * args.out_n[0] + local_col;
+        *reinterpret_cast<uint2*>(args.fuse_silu_mul_out + out_base) = out_u2;
+        return;
+    }
+
+    const int total_blks = args.blk128_off[args.count];
     if (warp_g >= M * total_blks) return;
 
     const int m = warp_g / total_blks;
@@ -1737,7 +1779,6 @@ void wht128_reduce_multi_svh_kernel(
         if (i < args.count && g_nb >= args.blk128_off[i]) p = i;
     }
     const int local_nb = g_nb - args.blk128_off[p];
-    const int lane = threadIdx.x & 31;
     const int local_col = (local_nb << 7) + (lane << 2);
     const int part_col  = args.n_off[p] + local_col;
 
@@ -1958,6 +1999,7 @@ void launch_exl3_multi_linear_6bit(
     args.cta_off[spec.count]    = cum_cta;
     args.blk128_off[spec.count] = cum_blk128;
     args.total_N = cum_n;
+    args.fuse_silu_mul_out = (spec.count == 2 && args.out_n[0] == args.out_n[1]) ? spec.fuse_silu_mul_out : nullptr;
     args.gdn_conv_w   = spec.gdn_conv_w;
     args.gdn_conv_in  = spec.gdn_conv_in;
     args.gdn_conv_out = spec.gdn_conv_out;
@@ -1999,7 +2041,7 @@ void launch_exl3_multi_linear_6bit(
         exl3_multi_splitk_6bit_kernel<false><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
     }
 
-    const int tot_red = M * cum_blk128;
+    const int tot_red = (args.fuse_silu_mul_out != nullptr) ? (M * args.blk128_off[1]) : (M * cum_blk128);
     const int thr_red = (tot_red <= 128) ? 32 : 256;
     const int w_cta   = thr_red >> 5;
     const int red_blks = (tot_red + w_cta - 1) / w_cta;
@@ -2211,6 +2253,7 @@ void launch_exl3_multi_linear_kbit(
     args.cta_off[spec.count]    = cum_cta;
     args.blk128_off[spec.count] = cum_blk128;
     args.total_N = cum_n;
+    args.fuse_silu_mul_out = (spec.count == 2 && args.out_n[0] == args.out_n[1]) ? spec.fuse_silu_mul_out : nullptr;
 
     const int total_kt = args.K >> 4;
     const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
@@ -2237,7 +2280,7 @@ void launch_exl3_multi_linear_kbit(
         else        exl3_multi_splitk_kbit_kernel<4, false><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
     }
 
-    const int tot_red = M * cum_blk128;
+    const int tot_red = (args.fuse_silu_mul_out != nullptr) ? (M * args.blk128_off[1]) : (M * cum_blk128);
     const int thr_red = (tot_red <= 128) ? 32 : 256;
     const int w_cta   = thr_red >> 5;
     wht128_reduce_multi_svh_kernel<<<(tot_red + w_cta - 1) / w_cta, thr_red, 0, stream>>>(partials, args, M, k_grid);
@@ -5996,7 +6039,7 @@ static void launch_moe_shared_expert_with_lora(
             exl3_multi_splitk_6bit_kernel<false><<<dim3(cum_cta, k_grid), 128, 0, stream>>>(
                 x_rot_all, args, gu_partials, M, k_grid);
         }
-        const int tot_red = M * cum_blk128;
+        const int tot_red = (args.fuse_silu_mul_out != nullptr) ? (M * args.blk128_off[1]) : (M * cum_blk128);
         const int thr_red = (tot_red <= 128) ? 32 : 256;
         const int w_cta   = thr_red >> 5;
         const int red_blks = (tot_red + w_cta - 1) / w_cta;

@@ -1488,14 +1488,15 @@ void MuseGlimmerEngine::forward_layer_impl(
                 lw.ffn_up.exl3.bits == gu_bits && (FF & 127) == 0) {
                 Exl3MultiProj6 gu_spec{};
                 gu_spec.count = 2;
-                gu_spec.w[0] = &lw.ffn_gate.exl3; gu_spec.y_f16[0] = fg16;
-                gu_spec.w[1] = &lw.ffn_up.exl3;   gu_spec.y_f16[1] = fu16;
+                gu_spec.w[0] = &lw.ffn_gate.exl3;
+                gu_spec.w[1] = &lw.ffn_up.exl3;
+                gu_spec.fuse_silu_mul_out = d_exl3_x_f16_;
                 launch_exl3_multi_linear_kbit(d_exl3_x_f16_, d_exl3_scratch_, gu_spec, M, gu_bits, stream_);
             } else {
                 launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, nullptr, fg16, M, stream_);
                 launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, nullptr, fu16, M, stream_);
+                launch_mg_silu_mul_f16_in(fg16, fu16, d_exl3_x_f16_, size_t(M) * size_t(FF), stream_);
             }
-            launch_mg_silu_mul_f16_in(fg16, fu16, d_exl3_x_f16_, size_t(M) * size_t(FF), stream_);
             if (do_prof) cudaEventRecord(ev4, stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_down.exl3, d_res_, nullptr, M, stream_);
         } else {
