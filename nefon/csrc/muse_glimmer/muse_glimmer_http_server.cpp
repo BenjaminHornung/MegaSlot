@@ -577,6 +577,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     while (lcp < max_lcp && hist[lcp] == prompt_ids[lcp]) {
         ++lcp;
     }
+    const size_t raw_lcp = lcp;
     // Keep at least 1 token to prefill so we obtain logits for the final prompt token.
     if (lcp == prompt_ids.size() && lcp > 0) {
         --lcp;
@@ -597,6 +598,23 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     } else {
         engine_.reset();
         res.prefix_hit = 0;
+    }
+    if (const char* pd = std::getenv("NEFON_PREFIX_DIFF_LOG"); pd && pd[0] != '\0' && std::atoi(pd) != 0) {
+        std::string ctx_h, ctx_p;
+        if (raw_lcp < hist.size() && raw_lcp < prompt_ids.size()) {
+            const size_t s = (raw_lcp > 8) ? (raw_lcp - 8) : 0;
+            const size_t eh = std::min(hist.size(), raw_lcp + 8);
+            const size_t ep = std::min(prompt_ids.size(), raw_lcp + 8);
+            for (size_t i = s; i < eh; ++i) ctx_h += tok_.decode_one(hist[i], false);
+            for (size_t i = s; i < ep; ++i) ctx_p += tok_.decode_one(prompt_ids[i], false);
+        }
+        std::fprintf(stderr,
+            "[PrefixDiff] rid=%llu hist=%zu prompt=%zu raw_lcp=%zu hit=%zu cur_pos=%d\n"
+            "  hist@diff:   %s\n"
+            "  prompt@diff: %s\n",
+            static_cast<unsigned long long>(rid), hist.size(), prompt_ids.size(),
+            raw_lcp, res.prefix_hit, engine_.cur_pos(),
+            ctx_h.c_str(), ctx_p.c_str());
     }
 
     const int vocab_size = engine_.config().vocab_size;
