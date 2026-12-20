@@ -1631,8 +1631,8 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
 
         const int C = (photon_compress_ >= 2) ? photon_compress_
                     : (dense_large ? ((num_tokens >= 49152) ? 16 : 8)
-                                   : ((num_tokens >= 32768) ? 32 : ((num_tokens >= 4096) ? 16 : 8)));
-        const int cap_head = dense_large ? 1024 : 256;
+                                   : ((num_tokens >= 24576) ? 32 : 8));
+        const int cap_head = dense_large ? 1024 : 512;
         const int cap_tail = dense_large ? 4096 : std::min(2048, std::max(256, num_tokens / 4));
         const int h_cfg = dense_large ? std::max(photon_head_tokens_, cap_head) : std::min(photon_head_tokens_, cap_head);
         const int t_cfg = std::max(photon_tail_tokens_, cap_tail);
@@ -1651,11 +1651,11 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                     ++freq[h_tokens[head + i]];
                 }
                 is_salient.assign(static_cast<size_t>(n_win), 0);
-                // Group into contiguous 256-token macro-blocks for dense_large so we never fragment
-                // prefill into hundreds of tiny M=4/M=8 forward_chunk calls.
-                const int group_wins = dense_large ? std::max(1, 256 / C) : 1;
+                // Group into contiguous macro-blocks (256-tok for dense_large, 128-tok otherwise)
+                // so we preserve up to 1024 salient tokens without fragmenting forward_chunk.
+                const int group_wins = dense_large ? std::max(1, 256 / C) : std::max(1, 128 / C);
                 const int n_groups = (n_win + group_wins - 1) / group_wins;
-                const int max_groups = dense_large ? std::min(8, std::max(2, n_groups / 8)) : std::max(2, 256 / C);
+                const int max_groups = dense_large ? std::min(8, std::max(2, n_groups / 8)) : std::min(8, std::max(2, n_groups / 8));
                 std::vector<std::pair<float, int>> scored;
                 scored.reserve(static_cast<size_t>(n_groups));
                 for (int g = 0; g < n_groups; ++g) {
