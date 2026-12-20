@@ -531,7 +531,7 @@ static void launch_exl3_linear_decode_with_partials(
     // Small/medium N (512..8192): High-occupancy NW_CTA=4 (128 threads/CTA) Split-K partial buffer
     const int n_ctas = (n_tiles + 3) / 4; // 4 warps/CTA = 64 cols/CTA (avoids 16-blk/SM warp cap!)
     const int total_kt = w.in_features >> 4;
-    const int target_ctas = get_hip_splitk_target_ctas(328, 4);
+    const int target_ctas = get_hip_splitk_target_ctas(328, 6);
     int k_grid = 1;
     while (n_ctas * k_grid < target_ctas && k_grid < 16 && (total_kt / (k_grid * 2)) >= 4) {
         k_grid *= 2;
