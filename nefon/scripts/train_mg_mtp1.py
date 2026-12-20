@@ -107,6 +107,102 @@ def verify_export(out_path: str) -> None:
     print(f"[verify-export] wrote {out_path} ({sz} bytes, H={H}, FF={FF})")
 
 
+def train_calib(args) -> None:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class RmsNorm(nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-6):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(dim))
+            self.eps = eps
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            v = x.float()
+            inv = torch.rsqrt(v.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            return (v * inv).to(x.dtype) * self.weight
+
+    class Mtp1Head(nn.Module):
+        def __init__(self, hidden_size: int, ff_dim: int, eps: float):
+            super().__init__()
+            self.enorm = RmsNorm(hidden_size, eps)
+            self.hnorm = RmsNorm(hidden_size, eps)
+            self.fc = nn.Linear(2 * hidden_size, hidden_size, bias=False)
+            self.ffn_norm = RmsNorm(hidden_size, eps)
+            self.ffn_gate = nn.Linear(hidden_size, ff_dim, bias=False)
+            self.ffn_up = nn.Linear(hidden_size, ff_dim, bias=False)
+            self.ffn_down = nn.Linear(ff_dim, hidden_size, bias=False)
+            self.out_norm = RmsNorm(hidden_size, eps)
+
+        def forward_hidden(self, emb: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+            cat = torch.cat([self.enorm(emb), self.hnorm(hidden)], dim=-1)
+            x = hidden + self.fc(cat)
+            h = self.ffn_norm(x)
+            return x + self.ffn_down(F.silu(self.ffn_gate(h)) * self.ffn_up(h))
+
+    seqs = []
+    with open(args.calib, "rb") as f:
+        magic, H = struct.unpack("<II", f.read(8))
+        if magic != 0x3150544D:
+            raise ValueError(f"Bad calib magic: {hex(magic)}")
+        out_norm_w = np.frombuffer(f.read(H * 4), dtype=np.float32).copy()
+        while True:
+            hdr = f.read(4)
+            if not hdr:
+                break
+            (L,) = struct.unpack("<I", hdr)
+            emb = np.frombuffer(f.read(L * H * 2), dtype=np.float16).reshape(L, H).copy()
+            hid = np.frombuffer(f.read(L * H * 2), dtype=np.float16).reshape(L, H).copy()
+            seqs.append((emb, hid))
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    FF = int(args.ff_dim or H)
+    mtp = Mtp1Head(H, FF, 1e-6).to(device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        mtp.out_norm.weight.copy_(torch.from_numpy(out_norm_w).to(device=device, dtype=torch.bfloat16))
+    mtp.out_norm.weight.requires_grad_(False)
+
+    opt = torch.optim.AdamW([p for p in mtp.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs * len(seqs)))
+
+    for epoch in range(args.epochs):
+        total_loss = 0.0
+        total_cos = 0.0
+        for emb_np, hid_np in seqs:
+            emb_t1 = torch.from_numpy(emb_np[1:-1]).to(device=device, dtype=torch.bfloat16)
+            h_t = torch.from_numpy(hid_np[:-2]).to(device=device, dtype=torch.bfloat16)
+            h_target = torch.from_numpy(hid_np[1:-1]).to(device=device, dtype=torch.bfloat16)
+
+            pred = mtp.forward_hidden(emb_t1, h_t)
+            l1 = F.smooth_l1_loss(pred.float(), h_target.float(), beta=0.5)
+            cos = F.cosine_similarity(pred.float(), h_target.float(), dim=-1).mean()
+            loss = l1 + (1.0 - cos)
+
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(mtp.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            total_loss += float(loss.item())
+            total_cos += float(cos.item())
+        n = max(1, len(seqs))
+        print(f"[epoch {epoch + 1}/{args.epochs}] seqs={len(seqs)} loss={total_loss / n:.4f} cos={total_cos / n:.4f}")
+
+    state = {
+        "mtp.enorm.weight": mtp.enorm.weight.detach().float().cpu().numpy(),
+        "mtp.hnorm.weight": mtp.hnorm.weight.detach().float().cpu().numpy(),
+        "mtp.fc.weight": mtp.fc.weight.detach().half().cpu().numpy(),
+        "mtp.ffn_norm.weight": mtp.ffn_norm.weight.detach().float().cpu().numpy(),
+        "mtp.ffn_gate.weight": mtp.ffn_gate.weight.detach().half().cpu().numpy(),
+        "mtp.ffn_up.weight": mtp.ffn_up.weight.detach().half().cpu().numpy(),
+        "mtp.ffn_down.weight": mtp.ffn_down.weight.detach().half().cpu().numpy(),
+        "mtp.out_norm.weight": mtp.out_norm.weight.detach().float().cpu().numpy(),
+    }
+    write_mtp1_gguf(args.out, state, H, FF)
+    print(f"[train_mg_mtp1] exported {args.out}")
+
+
 def train_distill(args) -> None:
     import torch
     import torch.nn as nn
@@ -214,6 +310,7 @@ def train_distill(args) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Distill and export Muse-Glimmer MTP-1 GGUF head")
     ap.add_argument("--verify-export", default="", help="Write a synthetic MTP-1 GGUF and exit")
+    ap.add_argument("--calib", default="", help="Binary hidden-state dump from nefon-mtp1-calib")
     ap.add_argument("--model", default="", help="Path to HF Muse-Glimmer checkpoint")
     ap.add_argument("--corpus", default="", help="JSONL file with {\"text\": ...} calibration samples")
     ap.add_argument("--out", default="mtp1-Muse-Glimmer-1.5-30B-F16.gguf", help="Output GGUF path")
@@ -226,8 +323,11 @@ def main() -> int:
     if args.verify_export:
         verify_export(args.verify_export)
         return 0
+    if args.calib:
+        train_calib(args)
+        return 0
     if not args.model or not args.corpus:
-        ap.error("--model and --corpus are required unless --verify-export is set")
+        ap.error("--calib or (--model and --corpus) are required unless --verify-export is set")
     train_distill(args)
     return 0
 

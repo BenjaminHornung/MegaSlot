@@ -177,6 +177,9 @@ target_link_libraries(nefon-serve PRIVATE nefon_core)
 add_executable(nefon-lsa-dump csrc/tools/lsa_dump.cpp)
 target_link_libraries(nefon-lsa-dump PRIVATE nefon_core)
 
+add_executable(nefon-mtp1-calib csrc/muse_glimmer/mtp1_calib_dump.cpp)
+target_link_libraries(nefon-mtp1-calib PRIVATE nefon_core)
+
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
 #   NEFON_TEST_MODEL_DIR: when set, the model-backed tests are registered as well

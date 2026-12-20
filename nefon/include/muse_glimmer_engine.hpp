@@ -118,6 +118,7 @@ public:
         float* h_logits_out = nullptr);
 
     const void* embed_ptr() const { return w_embd_.ptr; }
+    const float* out_norm_ptr() const { return w_out_norm_; }
     const float* hidden_buffer() const { return d_x_; }
     uint32_t embed_type() const { return w_embd_.type; }
     const void* output_ptr() const { return w_output_.ptr; }
