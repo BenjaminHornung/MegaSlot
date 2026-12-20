@@ -2638,6 +2638,22 @@ void launch_mg_gqa_attention_i8(
         return;
     }
     if (M > 1 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
+        if (M > 16 && M <= 1024 && sliding_window == 0 && past_len >= 1024 &&
+            d_partial != nullptr && d_past_len == nullptr) {
+            for (int m0 = 0; m0 < M; m0 += 16) {
+                const int mc = (M - m0 < 16) ? (M - m0) : 16;
+                const size_t q_off = size_t(m0) * size_t(n_q_heads) * 128ULL;
+                launch_mg_gqa_attention_i8(
+                    q + q_off, k_cache, v_cache, k_scale, v_scale,
+                    out ? (out + q_off) : nullptr,
+                    past_len + m0, mc, n_q_heads, n_kv_heads, head_dim,
+                    sliding_window, cache_capacity, stream,
+                    gate ? (gate + q_off) : nullptr, d_partial, nullptr,
+                    out_bf16 ? (out_bf16 + q_off) : nullptr, d_page_table,
+                    out_f16 ? (out_f16 + q_off) : nullptr);
+            }
+            return;
+        }
         if (M >= 2) {
             if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -2699,6 +2715,22 @@ void launch_mg_gqa_attention(
             return;
         }
         if (M > 1 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
+            if (M > 16 && M <= 1024 && sliding_window == 0 && past_len >= 1024 &&
+                d_partial != nullptr && d_past_len == nullptr) {
+                for (int m0 = 0; m0 < M; m0 += 16) {
+                    const int mc = (M - m0 < 16) ? (M - m0) : 16;
+                    const size_t q_off = size_t(m0) * size_t(n_q_heads) * 128ULL;
+                    launch_mg_gqa_attention(
+                        q + q_off, k_cache, v_cache,
+                        out ? (out + q_off) : nullptr,
+                        past_len + m0, mc, n_q_heads, n_kv_heads, head_dim,
+                        sliding_window, cache_capacity, stream,
+                        gate ? (gate + q_off) : nullptr, d_partial, nullptr,
+                        out_bf16 ? (out_bf16 + q_off) : nullptr, d_page_table,
+                        out_f16 ? (out_f16 + q_off) : nullptr);
+                }
+                return;
+            }
             if (M >= 4) {
                 if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -3742,6 +3774,22 @@ void launch_mg_gqa_attention_kvarn(
 {
     if (M <= 0) return;
     const int total_full_pages = (past_len + M) >> 7;
+    if (M > 16 && M <= 1024 && total_full_pages >= 4 &&
+        n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
+        d_partial != nullptr && d_past_len == nullptr) {
+        for (int m0 = 0; m0 < M; m0 += 16) {
+            const int mc = (M - m0 < 16) ? (M - m0) : 16;
+            const size_t q_off = size_t(m0) * size_t(n_q_heads) * 128ULL;
+            launch_mg_gqa_attention_kvarn(
+                q + q_off, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
+                out ? (out + q_off) : nullptr,
+                past_len + m0, mc, n_q_heads, n_kv_heads, v_bits, stream,
+                gate ? (gate + q_off) : nullptr, d_partial,
+                out_bf16 ? (out_bf16 + q_off) : nullptr,
+                out_f16 ? (out_f16 + q_off) : nullptr, nullptr);
+        }
+        return;
+    }
     if (M >= 2 && M <= 16 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
         d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
         const int split_k = d_past_len ? 16 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));

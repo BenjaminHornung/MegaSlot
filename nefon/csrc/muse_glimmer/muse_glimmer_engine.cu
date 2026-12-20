@@ -1248,7 +1248,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                 if (use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) {
                     launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
                                                   past_len, M, HQ, HKV, v_bits, stream_,
-                                                  d_gate_, (M <= 16) ? d_attn_partial_ : nullptr,
+                                                  d_gate_, d_attn_partial_,
                                                   nullptr, nullptr, d_past_len);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
@@ -1256,7 +1256,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                 } else {
                     launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
                                                   past_len, M, HQ, HKV, v_bits, stream_,
-                                                  d_gate_, (M <= 16) ? d_attn_partial_ : nullptr,
+                                                  d_gate_, d_attn_partial_,
                                                   is_exl3_ ? nullptr : d_x_bf16_,
                                                   is_exl3_ ? d_exl3_x_f16_ : nullptr, d_past_len);
                     if (do_prof) cudaEventRecord(ev2, stream_);
@@ -1307,14 +1307,14 @@ void MuseGlimmerEngine::forward_layer_impl(
                     if (use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) {
                         launch_mg_gqa_attention_i8(d_q_, kc, vc, ks, vs, d_attn_out_, past_len, M, HQ, HKV, D,
                                                    lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                                   d_gate_, (M <= 16) ? d_attn_partial_ : nullptr, d_past_len, nullptr, page_table);
+                                                   d_gate_, d_attn_partial_, d_past_len, nullptr, page_table);
                         if (do_prof) cudaEventRecord(ev2, stream_);
                         launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
                         ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, M, H, QD, stream_);
                     } else {
                         launch_mg_gqa_attention_i8(d_q_, kc, vc, ks, vs, d_attn_out_, past_len, M, HQ, HKV, D,
                                                    lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                                   d_gate_, (M <= 16) ? d_attn_partial_ : nullptr, d_past_len,
+                                                   d_gate_, d_attn_partial_, d_past_len,
                                                    is_exl3_ ? nullptr : d_x_bf16_, page_table,
                                                    is_exl3_ ? d_exl3_x_f16_ : nullptr);
                         if (do_prof) cudaEventRecord(ev2, stream_);
@@ -1360,7 +1360,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                 if (M > 1 && HQ / HKV == 16 && D == 128) {
                     launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, M, HQ, HKV, D,
                                             lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                            d_gate_, (M <= 16) ? d_attn_partial_ : nullptr, d_past_len,
+                                            d_gate_, d_attn_partial_, d_past_len,
                                             is_exl3_ ? nullptr : d_x_bf16_, page_table,
                                             is_exl3_ ? d_exl3_x_f16_ : nullptr);
                     if (is_exl3_) {
