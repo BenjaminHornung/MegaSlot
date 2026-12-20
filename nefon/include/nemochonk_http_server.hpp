@@ -144,7 +144,8 @@ private:
         int vocab_size,
         const NemoChonkGenParams& params,
         const std::vector<int64_t>& gen_ids,
-        uint64_t& rng_state) const;
+        uint64_t& rng_state,
+        int32_t banned_tok = -1) const;
 
     NemoChonkGenResult run_generation(
         uint64_t rid,

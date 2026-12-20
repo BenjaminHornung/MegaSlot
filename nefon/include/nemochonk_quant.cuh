@@ -281,7 +281,8 @@ void launch_exl3_matrix_argmax(
     int32_t* d_out_argmax,
     void* d_scratch,
     cudaStream_t stream,
-    int nt_override = -1);
+    int nt_override = -1,
+    int banned_tok = -1);
 
 // Portable CUDA+HIP zero-materialization M=1 EXL3-v5 GEMV + fused argmax + exact top-1 prob.
 // Optional 128-row WHT block shortlist (`d_block_ids`, `num_blocks`, e.g. 256 blocks = 32,768 rows).

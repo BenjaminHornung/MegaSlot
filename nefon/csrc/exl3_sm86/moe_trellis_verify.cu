@@ -1208,6 +1208,21 @@ static inline void exl3_dispatch_bits_verify(int bits, F&& fn) {
     }
 }
 
+template <typename F>
+static inline void exl3_dispatch_hip_mcap(int M, bool use_hip_dot2, F&& fn) {
+    if (!use_hip_dot2) {
+        fn.template operator()<0>();
+    } else if (M <= 2) {
+        fn.template operator()<2>();
+    } else if (M == 3) {
+        fn.template operator()<3>();
+    } else if (M == 4) {
+        fn.template operator()<4>();
+    } else {
+        fn.template operator()<8>();
+    }
+}
+
 void launch_exl3_linear_decode_with_partials(
     const half* x_rot,
     const Exl3Linear& w,
@@ -1231,21 +1246,13 @@ void launch_exl3_linear_decode_with_partials(
                     x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
                 else          exl3_transposed_mma_fast_kernel<B, 8, false, false, true, NT><<<n_blocks128, 256, 0, stream>>>(
                     x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
-            } else if (use_hip_dot2 && M <= 4) {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, false, NT, 4><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<B, 8, false, false, false, NT, 4><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-            } else if (use_hip_dot2) {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, false, NT, 8><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<B, 8, false, false, false, NT, 8><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
             } else {
-                if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, false, NT, 0><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-                else          exl3_transposed_mma_fast_kernel<B, 8, false, false, false, NT, 0><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                    if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, false, NT, MCAP><<<n_blocks128, 256, 0, stream>>>(
+                        x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                    else          exl3_transposed_mma_fast_kernel<B, 8, false, false, false, NT, MCAP><<<n_blocks128, 256, 0, stream>>>(
+                        x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                });
             }
         };
         exl3_dispatch_bits_verify(w.bits, dispatch_b);
@@ -1288,18 +1295,15 @@ void launch_exl3_linear_decode_with_partials(
             } else {
                 dim3 grid(n_ctas, k_grid);
                 auto dispatch_sk = [&]<int B>() {
-                    if (M == 1)
+                    if (M == 1) {
                         exl3_transposed_mma_fast_kernel<B, 4, true, true, true, NT><<<grid, 128, 0, stream>>>(
                             x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
-                    else if (use_hip_dot2 && M <= 4)
-                        exl3_transposed_mma_fast_kernel<B, 4, true, true, false, NT, 4><<<grid, 128, 0, stream>>>(
-                            x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
-                    else if (use_hip_dot2)
-                        exl3_transposed_mma_fast_kernel<B, 4, true, true, false, NT, 8><<<grid, 128, 0, stream>>>(
-                            x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
-                    else
-                        exl3_transposed_mma_fast_kernel<B, 4, true, true, false, NT, 0><<<grid, 128, 0, stream>>>(
-                            x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
+                    } else {
+                        exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                            exl3_transposed_mma_fast_kernel<B, 4, true, true, false, NT, MCAP><<<grid, 128, 0, stream>>>(
+                                x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
+                        });
+                    }
                 };
                 exl3_dispatch_bits_verify(w.bits, dispatch_sk);
             }
@@ -1534,35 +1538,23 @@ void launch_exl3_linear_f32(
                         x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid);
                     else          exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
                         x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid);
-                } else if (use_hip_dot2 && M <= 4) {
-                    if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, 4><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
-                    else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, 4><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
-                } else if (use_hip_dot2) {
-                    if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, 8><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
-                    else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, 8><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
                 } else {
-                    if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, 0><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
-                    else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, 0><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                    exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                        if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
+                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                        else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
+                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                    });
                 }
             } else {
                 if (M == 1) {
                     exl3_splitk_f32_lds_kernel<B, 4, true, true,  NT, false, false, false><<<grid, 128, smem_x, stream>>>(
                         x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid);
-                } else if (use_hip_dot2 && M <= 4) {
-                    exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, false, 4><<<grid, 128, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
-                } else if (use_hip_dot2) {
-                    exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, false, 8><<<grid, 128, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
                 } else {
-                    exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, false, 0><<<grid, 128, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                    exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                        exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, false, MCAP><<<grid, 128, smem_x, stream>>>(
+                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                    });
                 }
             }
         });
@@ -2839,10 +2831,16 @@ void launch_exl3_multi_linear_f32(
         const int target_ctas   = (env_multi_target > 0)
             ? env_multi_target
             : ((M == 1 && cum_blk128 >= 128) ? get_hip_splitk_target_ctas(288, 3)
+               : (cum_blk128 < 64)           ? get_hip_splitk_target_ctas(384, 4)
                                              : get_hip_splitk_target_ctas(576, 6));
         const int max_kg_mem    = std::max(1, static_cast<int>(
             (16ULL << 20) / (static_cast<size_t>(M) * static_cast<size_t>(args.total_N) * sizeof(float))));
-        const int k_grid        = pick_exl3_kblk_divisor(base_ctas, k_blocks, target_ctas, std::min(32, max_kg_mem));
+        // Wave-aware cap: avoid slice_K=128 (k_grid == k_blocks) over-splitting when
+        // k_blocks/2 already yields >= 288 CTAs (e.g. DSA_4out 37x8=296 CTAs -> +15% faster!).
+        const int wave_kg_cap   = (k_blocks >= 4 && base_ctas * (k_blocks / 2) >= 288)
+            ? (k_blocks / 2) : 32;
+        const int k_grid        = pick_exl3_kblk_divisor(
+            base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}));
         const int slice_K       = (k_blocks / k_grid) << 7;
         const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
         const size_t smem_cap   = (M == 1) ? 32768ULL : 16384ULL;
@@ -2854,15 +2852,21 @@ void launch_exl3_multi_linear_f32(
             auto launch_m = [&]<bool NT>() {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
                     if (fused_reduce) {
-                        if (M == 1)                       exl3_multi_splitk_f32_lds_kernel<8, true,  B, NT, true>    <<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, 1, k_grid);
-                        else if (use_hip_dot2 && M <= 4)  exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true,  4><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
-                        else if (use_hip_dot2)            exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true,  8><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
-                        else                              exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true,  0><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
+                        if (M == 1) {
+                            exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, 1, k_grid);
+                        } else {
+                            exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
+                            });
+                        }
                     } else {
-                        if (M == 1)                       exl3_multi_splitk_f32_lds_kernel<4, true,  B, NT, false>   <<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, 1, k_grid);
-                        else if (use_hip_dot2 && M <= 4)  exl3_multi_splitk_f32_lds_kernel<4, false, B, NT, false, 4><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
-                        else if (use_hip_dot2)            exl3_multi_splitk_f32_lds_kernel<4, false, B, NT, false, 8><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
-                        else                              exl3_multi_splitk_f32_lds_kernel<4, false, B, NT, false, 0><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
+                        if (M == 1) {
+                            exl3_multi_splitk_f32_lds_kernel<4, true, B, NT, false><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, 1, k_grid);
+                        } else {
+                            exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                                exl3_multi_splitk_f32_lds_kernel<4, false, B, NT, false, MCAP><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
+                            });
+                        }
                     }
                 });
             };
@@ -3003,23 +3007,25 @@ void launch_exl3_ffn_clamped_relu2_f32(
     auto launch_w1 = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w1.bits, [&]<int B>() {
             if (fused_reduce) {
-                if (M == 1) exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  true, false><<<g1, 256, smem1, stream>>>(
-                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, 1, K1, FF, kg1);
-                else if (use_hip_dot2 && M <= 4) exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  true, false, 4><<<g1, 256, smem1, stream>>>(
-                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
-                else if (use_hip_dot2) exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  true, false, 8><<<g1, 256, smem1, stream>>>(
-                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
-                else        exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  true, false, 0><<<g1, 256, smem1, stream>>>(
-                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
+                if (M == 1) {
+                    exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  true, false><<<g1, 256, smem1, stream>>>(
+                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, 1, K1, FF, kg1);
+                } else {
+                    exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                        exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  true, false, MCAP><<<g1, 256, smem1, stream>>>(
+                            x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
+                    });
+                }
             } else {
-                if (M == 1) exl3_splitk_f32_lds_kernel<B, 4, true,  true,  NT, false, false, false><<<g1, 128, smem1, stream>>>(
-                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, K1, FF, kg1);
-                else if (use_hip_dot2 && M <= 4) exl3_splitk_f32_lds_kernel<B, 4, true,  false, NT, false, false, false, 4><<<g1, 128, smem1, stream>>>(
-                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, K1, FF, kg1);
-                else if (use_hip_dot2) exl3_splitk_f32_lds_kernel<B, 4, true,  false, NT, false, false, false, 8><<<g1, 128, smem1, stream>>>(
-                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, K1, FF, kg1);
-                else        exl3_splitk_f32_lds_kernel<B, 4, true,  false, NT, false, false, false, 0><<<g1, 128, smem1, stream>>>(
-                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, K1, FF, kg1);
+                if (M == 1) {
+                    exl3_splitk_f32_lds_kernel<B, 4, true,  true,  NT, false, false, false><<<g1, 128, smem1, stream>>>(
+                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, K1, FF, kg1);
+                } else {
+                    exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                        exl3_splitk_f32_lds_kernel<B, 4, true,  false, NT, false, false, false, MCAP><<<g1, 128, smem1, stream>>>(
+                            x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, K1, FF, kg1);
+                    });
+                }
             }
         });
     };
@@ -3047,23 +3053,25 @@ void launch_exl3_ffn_clamped_relu2_f32(
     auto launch_w2 = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w2.bits, [&]<int B>() {
             if (fused_reduce) {
-                if (M == 1) exl3_splitk_f32_lds_kernel<B, 8, true, true,  NT, true,  false, true><<<g2, 256, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2);
-                else if (use_hip_dot2 && M <= 4) exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, 4><<<g2, 256, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
-                else if (use_hip_dot2) exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, 8><<<g2, 256, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
-                else        exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, 0><<<g2, 256, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                if (M == 1) {
+                    exl3_splitk_f32_lds_kernel<B, 8, true, true,  NT, true,  false, true><<<g2, 256, smem2, stream>>>(
+                        nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2);
+                } else {
+                    exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                        exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, MCAP><<<g2, 256, smem2, stream>>>(
+                            nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                    });
+                }
             } else {
-                if (M == 1) exl3_splitk_f32_lds_kernel<B, 4, true, true,  NT, false, false, true><<<g2, 128, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, FF, N2, kg2);
-                else if (use_hip_dot2 && M <= 4) exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, true, 4><<<g2, 128, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
-                else if (use_hip_dot2) exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, true, 8><<<g2, 128, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
-                else        exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, true, 0><<<g2, 128, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                if (M == 1) {
+                    exl3_splitk_f32_lds_kernel<B, 4, true, true,  NT, false, false, true><<<g2, 128, smem2, stream>>>(
+                        nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, FF, N2, kg2);
+                } else {
+                    exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                        exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, true, MCAP><<<g2, 128, smem2, stream>>>(
+                            nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                    });
+                }
             }
         });
     };
@@ -3090,7 +3098,8 @@ void exl3_lm_head_argmax_stage1_kernel(
     int32_t* __restrict__ block_idx,      // [num_blocks]
     float* __restrict__ block_sumexp,     // [num_blocks] (used when WITH_PROB)
     const int32_t* __restrict__ d_block_ids, // optional [num_blocks] WHT-128 block indices
-    int K, int N
+    int K, int N,
+    int banned_tok = -1
 ) {
     constexpr int TILE_U32 = 8 * K_BITS;
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
@@ -3250,6 +3259,14 @@ void exl3_lm_head_argmax_stage1_kernel(
         v2 *= __low2float(s1);
         v3 *= __high2float(s1);
 
+        if (banned_tok >= 0 && (banned_tok >> 2) == (out_col >> 2)) {
+            const int rem = banned_tok & 3;
+            if (rem == 0) v0 = -3.402823466e+38f;
+            else if (rem == 1) v1 = -3.402823466e+38f;
+            else if (rem == 2) v2 = -3.402823466e+38f;
+            else v3 = -3.402823466e+38f;
+        }
+
         float bv = v0;
         int32_t bi = out_col;
         if (v1 > bv) { bv = v1; bi = out_col + 1; }
@@ -3399,7 +3416,8 @@ void launch_exl3_linear_argmax_f32(
     float* d_argmax_scratch,
     int32_t* d_out_argmax,
     cudaStream_t stream,
-    int nt_override
+    int nt_override,
+    int banned_tok
 ) {
     const int n_blocks128 = w.out_features >> 7;
     if (n_blocks128 <= 0 || w.in_features <= 0) return;
@@ -3425,7 +3443,7 @@ void launch_exl3_linear_argmax_f32(
     auto dispatch_s1 = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
             exl3_lm_head_argmax_stage1_kernel<B, NT, false><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, block_vals, block_idx, nullptr, nullptr, w.in_features, w.out_features);
+                x_rot, w.trellis, w.svh, block_vals, block_idx, nullptr, nullptr, w.in_features, w.out_features, banned_tok);
         });
     };
     if (nt) dispatch_s1.template operator()<true>();

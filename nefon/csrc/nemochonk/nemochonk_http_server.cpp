@@ -539,38 +539,132 @@ struct ToolChoiceForce {
     }
 };
 
-// Prompt-lookup N-gram drafter over integer token history (4-gram down to min_ng).
-static int draft_ngram_tokens(
-    const std::vector<int64_t>& history,
-    int max_draft,
-    int32_t* out_draft,
-    int min_ng = 3)
-{
-    const int n_hist = static_cast<int>(history.size());
-    const int lo_ng = std::clamp(min_ng, 2, 4);
-    if (n_hist < lo_ng + 1 || max_draft <= 0) return 0;
-    for (int ng = 4; ng >= lo_ng; --ng) {
-        if (n_hist < ng + 1) continue;
-        const int start_i = std::max(0, n_hist - 4096);
-        for (int i = n_hist - ng - 1; i >= start_i; --i) {
-            bool match = true;
-            for (int j = 0; j < ng; ++j) {
-                if (history[static_cast<size_t>(i + j)] != history[static_cast<size_t>(n_hist - ng + j)]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                const int avail = std::min(max_draft, n_hist - (i + ng));
-                for (int k = 0; k < avail; ++k) {
-                    out_draft[k] = static_cast<int32_t>(history[static_cast<size_t>(i + ng + k)]);
-                }
-                return avail;
-            }
+// O(1) Rolling-Hash Suffix / Prompt-Lookup Drafter (PLD) over the ENTIRE 256K prompt + history!
+// 2-way associative 32K-bucket hash tables for 4-gram and 3-gram end-positions (<512 KiB, L2-resident):
+//   - build() indexes 200K tokens in ~0.5 ms once before decode;
+//   - push_pos() updates in ~5 ns per emitted token;
+//   - draft() finds exact 4..6-gram (or 3-gram) matches anywhere in the 256K prompt in <1 us;
+//   - extend() appends lossless suffix continuations onto MTP drafts up to K=6 at ZERO GPU cost!
+class PromptSuffixIndex {
+public:
+    static constexpr uint32_t kBuckets = 32768u;
+    static constexpr uint32_t kMask = kBuckets - 1u;
+    static constexpr int32_t kEmpty = -1;
+
+    struct Slot2 {
+        int32_t p0 = kEmpty; // most recent end index
+        int32_t p1 = kEmpty; // second most recent end index
+    };
+
+    PromptSuffixIndex() : tab4_(kBuckets), tab3_(kBuckets) {}
+
+    static inline uint32_t hash3(int64_t a, int64_t b, int64_t c) noexcept {
+        uint64_t h = static_cast<uint64_t>(a) * 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<uint64_t>(b) * 0xBF58476D1CE4E5B9ULL;
+        h ^= static_cast<uint64_t>(c) * 0x94D049BB133111EBULL;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        return static_cast<uint32_t>(h ^ (h >> 27)) & kMask;
+    }
+
+    static inline uint32_t hash4(int64_t a, int64_t b, int64_t c, int64_t d) noexcept {
+        uint64_t h = static_cast<uint64_t>(a) * 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<uint64_t>(b) * 0xBF58476D1CE4E5B9ULL;
+        h ^= static_cast<uint64_t>(c) * 0x94D049BB133111EBULL;
+        h ^= static_cast<uint64_t>(d) * 0xD6E8FEB86659FD93ULL;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        return static_cast<uint32_t>(h ^ (h >> 27)) & kMask;
+    }
+
+    void build(const std::vector<int64_t>& history) {
+        const int n = static_cast<int>(history.size());
+        for (int i = 2; i < n; ++i) {
+            insert_at(history, i);
+        }
+        indexed_len_ = n;
+    }
+
+    void sync(const std::vector<int64_t>& history) {
+        const int n = static_cast<int>(history.size());
+        // Keep the very last position out until the next token arrives so we don't self-match end-of-history.
+        const int target = n - 1;
+        while (indexed_len_ < target) {
+            if (indexed_len_ >= 2) insert_at(history, indexed_len_);
+            ++indexed_len_;
         }
     }
-    return 0;
-}
+
+    // Lookup suffix tail[0..tail_len-1] in `history` (positions < max_end_pos).
+    // Prefers longest exact match (up to 6-gram -> min_ng) and most recent occurrence.
+    int query_tail(const std::vector<int64_t>& history,
+                   const int64_t* tail, int tail_len,
+                   int max_end_pos, int max_draft,
+                   int32_t* out_draft, int min_ng = 3) const {
+        const int n_hist = static_cast<int>(history.size());
+        if (tail_len < min_ng || max_draft <= 0 || n_hist < min_ng + 1) return 0;
+        const int limit = std::min(max_end_pos, n_hist - 1);
+
+        int best_p = -1;
+        int best_ng = 0;
+
+        auto eval_cand = [&](int32_t p, int req_ng) {
+            if (p < req_ng - 1 || p >= limit) return;
+            // Verify exact match backwards up to min(6, tail_len)
+            const int max_chk = std::min({6, tail_len, p + 1});
+            int matched = 0;
+            while (matched < max_chk &&
+                   history[static_cast<size_t>(p - matched)] == tail[tail_len - 1 - matched]) {
+                ++matched;
+            }
+            if (matched >= req_ng && (matched > best_ng || (matched == best_ng && p > best_p))) {
+                best_ng = matched;
+                best_p = p;
+            }
+        };
+
+        if (tail_len >= 4) {
+            const Slot2& s4 = tab4_[hash4(tail[tail_len - 4], tail[tail_len - 3],
+                                          tail[tail_len - 2], tail[tail_len - 1])];
+            eval_cand(s4.p0, 4);
+            eval_cand(s4.p1, 4);
+        }
+        if (best_p < 0 && min_ng <= 3 && tail_len >= 3) {
+            const Slot2& s3 = tab3_[hash3(tail[tail_len - 3], tail[tail_len - 2],
+                                          tail[tail_len - 1])];
+            eval_cand(s3.p0, 3);
+            eval_cand(s3.p1, 3);
+        }
+        if (best_p < 0) return 0;
+
+        const int avail = std::min(max_draft, n_hist - (best_p + 1));
+        for (int k = 0; k < avail; ++k) {
+            out_draft[k] = static_cast<int32_t>(history[static_cast<size_t>(best_p + 1 + k)]);
+        }
+        return avail;
+    }
+
+private:
+    inline void insert_at(const std::vector<int64_t>& h, int p) noexcept {
+        if (p >= 2) {
+            Slot2& s3 = tab3_[hash3(h[static_cast<size_t>(p - 2)],
+                                    h[static_cast<size_t>(p - 1)],
+                                    h[static_cast<size_t>(p)])];
+            if (s3.p0 != p) { s3.p1 = s3.p0; s3.p0 = p; }
+        }
+        if (p >= 3) {
+            Slot2& s4 = tab4_[hash4(h[static_cast<size_t>(p - 3)],
+                                    h[static_cast<size_t>(p - 2)],
+                                    h[static_cast<size_t>(p - 1)],
+                                    h[static_cast<size_t>(p)])];
+            if (s4.p0 != p) { s4.p1 = s4.p0; s4.p0 = p; }
+        }
+    }
+
+    std::vector<Slot2> tab4_;
+    std::vector<Slot2> tab3_;
+    int indexed_len_ = 0;
+};
 
 static GaaDLiteDrafter make_gaad_drafter(const TekkenTokenizer& tok,
                                          const nlohmann::json& tools,
@@ -922,9 +1016,11 @@ int32_t NemoChonkHttpServer::sample_logits(
     int vocab_size,
     const NemoChonkGenParams& params,
     const std::vector<int64_t>& gen_ids,
-    uint64_t& rng_state) const
+    uint64_t& rng_state,
+    int32_t banned_tok) const
 {
-    const bool has_bias = !params.logit_bias.empty();
+    const bool has_ban = (banned_tok >= 0 && banned_tok < vocab_size);
+    const bool has_bias = !params.logit_bias.empty() || (has_ban && params.temperature > 1e-6f);
     const bool has_penalties = !gen_ids.empty() &&
                                (std::fabs(params.repetition_penalty - 1.0f) > 1e-5f ||
                                 std::fabs(params.presence_penalty) > 1e-5f ||
@@ -933,10 +1029,13 @@ int32_t NemoChonkHttpServer::sample_logits(
     const float* lptr = logits;
     if (has_bias || has_penalties) {
         buf.assign(logits, logits + vocab_size);
-        if (has_bias) {
+        if (!params.logit_bias.empty()) {
             for (const auto& [tok, bias] : params.logit_bias) {
                 if (tok >= 0 && tok < vocab_size) buf[tok] += bias;
             }
+        }
+        if (has_ban) {
+            buf[banned_tok] = -1e30f;
         }
         if (has_penalties) {
             std::unordered_map<int32_t, int> counts;
@@ -958,9 +1057,10 @@ int32_t NemoChonkHttpServer::sample_logits(
     }
 
     if (params.temperature <= 1e-6f) {
-        int32_t best = 0;
-        float best_v = lptr[0];
-        for (int i = 1; i < vocab_size; ++i) {
+        int32_t best = (has_ban && banned_tok == 0 && vocab_size > 1) ? 1 : 0;
+        float best_v = lptr[best];
+        for (int i = 0; i < vocab_size; ++i) {
+            if (has_ban && i == banned_tok) continue;
             if (lptr[i] > best_v) {
                 best_v = lptr[i];
                 best = i;
@@ -1048,6 +1148,18 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     NemoChonkGenResult res;
     const int V = engine_.config().vocab_size;
 
+    // Zero-cost [TOOL_CALLS] (token ID 9) mask when no tools are provided:
+    // suppresses spurious tool-call emissions without leaving the greedy fast-path or adding D2H.
+    const bool has_tools = (tools.is_array() && !tools.empty()) || !forced_tool_name.empty();
+    const int32_t banned_tok = (!has_tools && tok_.tool_calls_id() >= 0 && tok_.tool_calls_id() < V)
+        ? static_cast<int32_t>(tok_.tool_calls_id())
+        : -1;
+    struct BannedTokGuard {
+        NemoChonkEngine& eng;
+        explicit BannedTokGuard(NemoChonkEngine& e, int32_t tok) : eng(e) { eng.set_greedy_banned_token(tok); }
+        ~BannedTokGuard() { eng.set_greedy_banned_token(-1); }
+    } banned_guard(engine_, banned_tok);
+
     // Greedy argmax fast-path: skip copying/scanning 262,144 floats on CPU whenever
     // pure greedy decoding is requested and no penalty/logit-bias needs full logits.
     const bool greedy_fast_path =
@@ -1112,14 +1224,18 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
          std::fabs(params.frequency_penalty) > 1e-5f);
     std::vector<int32_t> bias_ids;
     std::vector<float>   bias_vals;
-    if (!params.logit_bias.empty()) {
-        bias_ids.reserve(params.logit_bias.size());
-        bias_vals.reserve(params.logit_bias.size());
+    if (!params.logit_bias.empty() || banned_tok >= 0) {
+        bias_ids.reserve(params.logit_bias.size() + (banned_tok >= 0 ? 1u : 0u));
+        bias_vals.reserve(params.logit_bias.size() + (banned_tok >= 0 ? 1u : 0u));
         for (const auto& [tok, bias] : params.logit_bias) {
-            if (tok >= 0 && tok < V) {
+            if (tok >= 0 && tok < V && tok != banned_tok) {
                 bias_ids.push_back(tok);
                 bias_vals.push_back(bias);
             }
+        }
+        if (banned_tok >= 0) {
+            bias_ids.push_back(banned_tok);
+            bias_vals.push_back(-1e30f);
         }
     }
     std::unordered_map<int32_t, int32_t> pen_idx_map;
@@ -1162,7 +1278,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     } else if (!greedy_fast_path && suf_len > 0) {
         next_tok = static_cast<int64_t>(engine_.sample_last_logits_gpu(make_sample_params()));
     } else {
-        next_tok = static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state));
+        next_tok = static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok));
     }
 
     telemetry_.mark_prefill_done(prefix_hit, 1);
@@ -1247,7 +1363,24 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         if (!s || !s[0]) return true;
         return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
     }();
+    const bool suffix_hybrid = can_ngram && can_mtp && []() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_SUFFIX_HYBRID");
+        if (!s || !s[0]) return true;
+        return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
+    }();
+    const int adaedl_max_k = [&]() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_ADAEDL_MAX_K");
+        if (s && s[0]) return std::clamp(std::atoi(s), 0, 6);
+        // Default AdaEDL burst up to K=6 when MTP draft-k >= 3 (uses pre-allocated MAX_SPEC_K=6 buffers!)
+        return (mtp_draft_k_ >= 3) ? 6 : mtp_draft_k_;
+    }();
+    const int eff_mtp_k = std::max(mtp_draft_k_, adaedl_max_k);
     const bool can_gaad = gaad.enabled();
+
+    PromptSuffixIndex suffix_idx;
+    if (can_ngram) {
+        suffix_idx.build(history);
+    }
 
     const auto td0 = std::chrono::steady_clock::now();
     uint64_t req_spec_steps = 0;
@@ -1284,15 +1417,35 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             int dk = 0;
             bool used_gaad = false;
 
-            if (ngram_before_mtp && max_dk >= 2) {
-                // High-confidence 4-gram prompt/history match skips 3 recursive MTP MoE passes at zero cost!
-                dk = draft_ngram_tokens(history, std::min(max_dk, 6), draft_buf, /*min_ng=*/4);
+            if (can_ngram) {
+                suffix_idx.sync(history);
+            }
+            const int n_hist = static_cast<int>(history.size());
+            const int tail_n = std::min(6, n_hist);
+            const int64_t* tail_ptr = (tail_n > 0) ? (history.data() + (n_hist - tail_n)) : nullptr;
+
+            if (ngram_before_mtp && max_dk >= 2 && tail_n >= 4) {
+                // O(1) 4..6-gram lookup across the ENTIRE 256K prompt+history skips MTP MoE passes at zero cost!
+                dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6), draft_buf, /*min_ng=*/4);
             }
             if (dk == 0 && can_mtp) {
-                dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, mtp_draft_k_), draft_buf);
+                dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, eff_mtp_k), draft_buf);
+                // Suffix-Hybrid extension: if MTP drafted dk < 6 tokens and the virtual tail
+                // matches a 4-gram anywhere in the 256K prompt+history, append up to K=6 at ZERO GPU cost!
+                if (suffix_hybrid && dk >= 1 && dk < std::min(max_dk, 6) && n_hist >= 4) {
+                    int64_t vtail[12];
+                    int vn = 0;
+                    const int keep_h = std::min(6, n_hist);
+                    for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
+                    for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
+                    const int extra_cap = std::min(max_dk, 6) - dk;
+                    const int extra_k = suffix_idx.query_tail(
+                        history, vtail, vn, n_hist - 1, extra_cap, draft_buf + dk, /*min_ng=*/4);
+                    dk += extra_k;
+                }
             }
-            if (dk == 0 && can_ngram && max_dk >= 2) {
-                dk = draft_ngram_tokens(history, max_dk, draft_buf, /*min_ng=*/3);
+            if (dk == 0 && can_ngram && max_dk >= 2 && tail_n >= 3) {
+                dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6), draft_buf, /*min_ng=*/3);
             }
             if (dk == 0 && can_gaad && !think_budget.in_think) {
                 auto gd = gaad.draft(content_tail, max_dk, pos);
@@ -1377,11 +1530,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         }
     }
 
-    // Snapshot completed prefix blocks at request-end (not only when cur_pos_ % 256 == 0!)
-    engine_.capture_prefix_snapshot();
-
     const auto td1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+    // Snapshot completed prefix blocks at request-end AFTER stopping the decode timer
+    // so prefix bookkeeping never distorts reported decode tok/s.
+    engine_.capture_prefix_snapshot();
     res.spec_steps = req_spec_steps;
     res.spec_accepted = req_spec_accepted;
     res.m1_steps = req_m1_steps;

@@ -154,6 +154,8 @@ public:
     }
     int64_t think_open_id() const noexcept { return think_open_id_; }
     int64_t think_close_id() const noexcept { return think_close_id_; }
+    void set_greedy_banned_token(int32_t tok) noexcept { greedy_banned_tok_ = tok; }
+    int32_t greedy_banned_token() const noexcept { return greedy_banned_tok_; }
     int gdp_ring_slots() const noexcept { return gdp_ring_slots_; }
     int gdp_ring_slot() const noexcept { return gdp_ring_slot_; }
     size_t arena_used_bytes() const noexcept { return arena_.used(); }
@@ -392,6 +394,9 @@ private:
     NemoChonkMoePool moe_pool_;
 
     cudaStream_t stream_ = nullptr;
+    cudaStream_t kv_stage_stream_ = nullptr;
+    cudaEvent_t ev_kv_stage_start_ = nullptr;
+    cudaEvent_t ev_kv_stage_done_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
     bool initialized_ = false;
     int max_seq_len_ = 0;
@@ -588,14 +593,21 @@ private:
     std::vector<cudaGraphExec_t> m1_graph_b_; // GDP/DSA + FFN/SharedExp + LaunchM1Hits (+ optional next Graph A)
     std::vector<cudaGraphExec_t> m1_graph_c_; // Shortcut-MoE epilogue + fused next wide_res read (+ optional next Graph A)
     cudaGraphExec_t m1_head_logits_graph_ = nullptr;
+    int32_t m1_head_logits_graph_banned_tok_ = -2;
     cudaGraphExec_t m1_head_argmax_graph_ = nullptr;
+    int32_t m1_head_argmax_graph_banned_tok_ = -2;
+    cudaGraphExec_t m1_whole_graph_[2] = {nullptr, nullptr}; // [0]=greedy argmax, [1]=logits+argmax (full-VRAM EXL3)
+    int m1_whole_graph_regime_[2] = {-1, -1};
+    int32_t m1_whole_graph_banned_tok_[2] = {-2, -2};
     cudaGraphExec_t mtp_draft_graph_[2] = {nullptr, nullptr}; // [0]: d==0 (d_last_trunk_hidden_), [1]: d>0 (d_mtp_hidden_)
     bool mtp_draft_graph_use_sl_ = false;
     int mtp_draft_graph_regime_ = -1;
     uint64_t mtp_graph_launches_ = 0;
     cudaGraphExec_t verify_graph_[MAX_SPEC_K + 2] = {};
     int verify_graph_regime_[MAX_SPEC_K + 2] = {};
+    int32_t verify_graph_banned_tok_[MAX_SPEC_K + 2] = {};
     uint64_t verify_graph_launches_ = 0;
+    int32_t greedy_banned_tok_ = -1;
 
     // Host-RAM Prefix Cache + Disk Spill + CacheScout
     mutable std::mutex prefix_mtx_;

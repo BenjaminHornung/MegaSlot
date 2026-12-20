@@ -6968,6 +6968,254 @@ void test_phase4b_prefill_mtp_moe_parity() {
     chk(cudaStreamDestroy(stream), "p4b destroy stream");
 }
 
+void test_phase4c_batch1_parity() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p4c b1 stream");
+
+    // 1. Zero-cost banned_tok in launch_exl3_matrix_argmax (tools empty vs tools present)
+    {
+        constexpr int K = 512;
+        constexpr int N = 1024;
+        const size_t n_u16 = size_t(K / 16) * size_t(N / 16) * size_t(16 * 6);
+        std::vector<uint16_t> tr(n_u16);
+        uint32_t s = 0x12345678u;
+        for (size_t i = 0; i < n_u16; ++i) {
+            s = s * 1664525u + 1013904223u;
+            tr[i] = static_cast<uint16_t>((s >> 16) & 0xFFFFu);
+        }
+        std::vector<half> su(K), sv(N);
+        for (int i = 0; i < K; ++i) su[i] = __float2half_rn(0.11f * ((i & 1) ? 1.0f : -1.0f));
+        for (int i = 0; i < N; ++i) sv[i] = __float2half_rn(0.13f * ((i & 2) ? 1.0f : -1.0f));
+        std::vector<float> hx(K);
+        for (int i = 0; i < K; ++i) hx[i] = 0.3f * std::sin(0.05f * float(i + 1));
+
+        uint16_t* dt = nullptr; half *dsu = nullptr, *dsv = nullptr;
+        float *dx = nullptr, *dy = nullptr, *d_arg_sc = nullptr;
+        int32_t* d_arg = nullptr;
+        void* d_ws = nullptr;
+        chk(cudaMalloc(&dt, n_u16 * 2), "m"); chk(cudaMalloc(&dsu, K * 2), "m"); chk(cudaMalloc(&dsv, N * 2), "m");
+        chk(cudaMalloc(&dx, K * 4), "m"); chk(cudaMalloc(&dy, N * 4), "m");
+        chk(cudaMalloc(&d_arg_sc, size_t(N / 128) * 3 * 4), "m");
+        chk(cudaMalloc(&d_arg, 4), "m"); chk(cudaMalloc(&d_ws, 36ULL << 20), "m");
+        chk(cudaMemcpy(dt, tr.data(), n_u16 * 2, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(dsu, su.data(), K * 2, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(dsv, sv.data(), N * 2, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(dx, hx.data(), K * 4, cudaMemcpyHostToDevice), "c");
+
+        hf::Exl3Linear w{dt, dsu, dsv, K, N, 6};
+        launch_exl3_matrix_linear(w, dx, dy, 1, false, d_ws, stream);
+        std::vector<float> hy(N);
+        chk(cudaStreamSynchronize(stream), "s");
+        chk(cudaMemcpy(hy.data(), dy, N * 4, cudaMemcpyDeviceToHost), "c");
+
+        int32_t ref_top1 = 0, ref_top2 = 0;
+        float v1 = -1e38f, v2 = -1e38f;
+        for (int i = 0; i < N; ++i) {
+            if (hy[i] > v1) { v2 = v1; ref_top2 = ref_top1; v1 = hy[i]; ref_top1 = i; }
+            else if (hy[i] > v2) { v2 = hy[i]; ref_top2 = i; }
+        }
+
+        int32_t got_unbanned = -1, got_banned = -1;
+        launch_exl3_matrix_argmax(w, dx, d_arg_sc, d_arg, d_ws, stream, -1, -1);
+        chk(cudaMemcpyAsync(&got_unbanned, d_arg, 4, cudaMemcpyDeviceToHost, stream), "c");
+        launch_exl3_matrix_argmax(w, dx, d_arg_sc, d_arg, d_ws, stream, -1, ref_top1);
+        chk(cudaMemcpyAsync(&got_banned, d_arg, 4, cudaMemcpyDeviceToHost, stream), "c");
+        chk(cudaStreamSynchronize(stream), "s");
+
+        check(got_unbanned == ref_top1, "Phase-4C EXL3 argmax unbanned matches exact top-1");
+        check(got_banned == ref_top2 && got_banned != ref_top1,
+              "Phase-4C EXL3 argmax banned_tok skips top-1 and selects exact top-2");
+
+        chk(cudaFree(dt), "f"); chk(cudaFree(dsu), "f"); chk(cudaFree(dsv), "f");
+        chk(cudaFree(dx), "f"); chk(cudaFree(dy), "f"); chk(cudaFree(d_arg_sc), "f");
+        chk(cudaFree(d_arg), "f"); chk(cudaFree(d_ws), "f");
+    }
+
+    // 2. N=448 BF16 Router Gate Split-K parity for M=1,2,3,4
+    {
+        constexpr int N = 448;
+        constexpr int K = 3072;
+        std::vector<uint16_t> hw(size_t(N) * K);
+        std::vector<float> hx(size_t(4) * K);
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = nemochonk_f32_to_bf16_bits(0.05f * std::sin(0.013f * float(i + 1)));
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = 0.25f * std::cos(0.017f * float(i + 1));
+
+        uint16_t* dw = nullptr; float *dx = nullptr, *dy = nullptr;
+        chk(cudaMalloc(&dw, hw.size() * 2), "m");
+        chk(cudaMalloc(&dx, hx.size() * 4), "m");
+        chk(cudaMalloc(&dy, size_t(4) * N * 4), "m");
+        chk(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice), "c");
+        chk(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "c");
+
+        float worst = 0.0f;
+        for (int M : {1, 2, 3, 4}) {
+            chk(cudaMemsetAsync(dy, 0, size_t(M) * N * 4, stream), "z");
+            launch_bf16_linear(dw, dx, dy, M, N, K, false, nullptr, nullptr, stream);
+            chk(cudaStreamSynchronize(stream), "s");
+            std::vector<float> got(size_t(M) * N);
+            chk(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "c");
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        acc += nemochonk_bf16_bits_to_f32(hw[size_t(n) * K + k]) * hx[size_t(m) * K + k];
+                    }
+                    worst = std::max(worst, std::fabs(got[size_t(m) * N + n] - acc));
+                }
+            }
+        }
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "Phase-4C N=448 BF16 Router Split-K M=1..4 parity (max_diff=%.2e < 1e-4)", worst);
+        check(worst < 1e-4f, msg);
+        chk(cudaFree(dw), "f"); chk(cudaFree(dx), "f"); chk(cudaFree(dy), "f");
+    }
+
+    chk(cudaStreamDestroy(stream), "p4c b1 destroy stream");
+}
+
+void test_phase4c_batch3_wmma_indexer_parity() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p4c b3 stream");
+
+    // Verify FP16-WMMA INT4 Indexer Prefill Scorer vs exact CPU FP32 INT4 reference:
+    // Requirement: score_cos >= 0.999 AND Top-2048 Recall >= 0.995!
+    constexpr int M = 64;
+    constexpr int PAST = 8192;
+    constexpr int MAX_SEQ = PAST + M;
+    constexpr int H = 4;
+    constexpr int D = 128;
+    constexpr int TOPK = 2048;
+
+    std::vector<float> h_iq(size_t(M) * H * D);
+    std::vector<float> h_iw(size_t(M) * H);
+    std::vector<float> h_ik(size_t(MAX_SEQ) * D);
+    std::vector<float> h_knw(D, 1.0f), h_knb(D, 0.0f);
+
+    uint32_t s = 0x51A7F3C1u;
+    auto rnd = [&]() -> float {
+        s = s * 1664525u + 1013904223u;
+        return (static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f) - 1.0f;
+    };
+    for (float& v : h_iq) v = 2.0f * rnd();
+    for (float& v : h_iw) v = 0.25f + 0.5f * std::fabs(rnd());
+    for (float& v : h_ik) v = 1.5f * rnd();
+    // Inject strong signal keys for each query so top-K is sharp and realistic
+    for (int m = 0; m < M; ++m) {
+        const int target_k = (m * 97) % PAST;
+        for (int d = 0; d < D; ++d) {
+            h_ik[size_t(target_k) * D + d] += 0.6f * h_iq[size_t(m) * H * D + d];
+        }
+    }
+
+    const size_t row_bytes = dsa_idx_k_row_bytes_i4(D);
+    float *d_iq = nullptr, *d_iw = nullptr, *d_iq_p = nullptr, *d_iw_p = nullptr;
+    float *d_ik = nullptr, *d_knw = nullptr, *d_knb = nullptr, *d_scores = nullptr;
+    uint8_t* d_k_cache = nullptr;
+    int32_t *d_topk = nullptr, *d_cnt = nullptr;
+    chk(cudaMalloc(&d_iq, h_iq.size() * 4), "m");
+    chk(cudaMalloc(&d_iw, h_iw.size() * 4), "m");
+    chk(cudaMalloc(&d_iq_p, h_iq.size() * 4), "m");
+    chk(cudaMalloc(&d_iw_p, h_iw.size() * 4), "m");
+    chk(cudaMalloc(&d_ik, h_ik.size() * 4), "m");
+    chk(cudaMalloc(&d_knw, D * 4), "m");
+    chk(cudaMalloc(&d_knb, D * 4), "m");
+    chk(cudaMalloc(&d_k_cache, size_t(MAX_SEQ) * row_bytes), "m");
+    chk(cudaMalloc(&d_scores, size_t(M) * MAX_SEQ * 4), "m");
+    chk(cudaMalloc(&d_topk, size_t(M) * TOPK * 4), "m");
+    chk(cudaMalloc(&d_cnt, size_t(M) * 4), "m");
+
+    chk(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * 4, cudaMemcpyHostToDevice), "c");
+    chk(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * 4, cudaMemcpyHostToDevice), "c");
+    chk(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * 4, cudaMemcpyHostToDevice), "c");
+    chk(cudaMemcpy(d_knw, h_knw.data(), D * 4, cudaMemcpyHostToDevice), "c");
+    chk(cudaMemcpy(d_knb, h_knb.data(), D * 4, cudaMemcpyHostToDevice), "c");
+
+    launch_dsa_idx_q_prepare(d_iq, d_iw, d_iq_p, d_iw_p, M, H, D, stream, true);
+    launch_dsa_idx_k_quant_store_i4(d_ik, d_knw, d_knb, 1e-5f, d_k_cache, 0, MAX_SEQ, MAX_SEQ, D, stream);
+    launch_dsa_idx_score_topk(d_iq_p, d_iw_p, d_k_cache, d_scores, d_topk, d_cnt, PAST, M, H, D, TOPK, stream, true);
+    chk(cudaStreamSynchronize(stream), "s");
+
+    std::vector<float> h_iq_p(h_iq.size()), h_iw_p(h_iw.size()), h_scores_got(size_t(M) * MAX_SEQ);
+    std::vector<uint8_t> h_k_cache(size_t(MAX_SEQ) * row_bytes);
+    std::vector<int32_t> h_topk_got(size_t(M) * TOPK);
+    chk(cudaMemcpy(h_iq_p.data(), d_iq_p, h_iq_p.size() * 4, cudaMemcpyDeviceToHost), "c");
+    chk(cudaMemcpy(h_iw_p.data(), d_iw_p, h_iw_p.size() * 4, cudaMemcpyDeviceToHost), "c");
+    chk(cudaMemcpy(h_scores_got.data(), d_scores, h_scores_got.size() * 4, cudaMemcpyDeviceToHost), "c");
+    chk(cudaMemcpy(h_k_cache.data(), d_k_cache, h_k_cache.size(), cudaMemcpyDeviceToHost), "c");
+    chk(cudaMemcpy(h_topk_got.data(), d_topk, h_topk_got.size() * 4, cudaMemcpyDeviceToHost), "c");
+
+    // Exact FP32 reference over the quantized INT4 key cache (for 8 sampled rows -> fast & thorough!)
+    std::vector<float> k_deq(size_t(MAX_SEQ) * D);
+    for (int j = 0; j < MAX_SEQ; ++j) {
+        const uint8_t* kr = h_k_cache.data() + size_t(j) * row_bytes;
+        float gsc[4];
+        for (int g = 0; g < 4; ++g) {
+            uint16_t h16 = 0;
+            std::memcpy(&h16, kr + 64 + g * 2, 2);
+            half hh;
+            std::memcpy(&hh, &h16, 2);
+            gsc[g] = __half2float(hh);
+        }
+        for (int b = 0; b < 64; ++b) {
+            const uint8_t byte = kr[b];
+            const int d0 = b * 2;
+            k_deq[size_t(j) * D + d0]     = (float(byte & 0xFu) - 7.5f) * gsc[d0 >> 5];
+            k_deq[size_t(j) * D + d0 + 1] = (float((byte >> 4) & 0xFu) - 7.5f) * gsc[(d0 + 1) >> 5];
+        }
+    }
+
+    double min_cos = 1.0;
+    double min_recall = 1.0;
+    for (int m = 0; m < M; m += 8) {
+        const int sl = PAST + m + 1;
+        std::vector<float> ref_sc(static_cast<size_t>(sl), 0.0f);
+        double dot_ab = 0.0, na = 0.0, nb = 0.0;
+        for (int j = 0; j < sl; ++j) {
+            float tot = 0.0f;
+            for (int h = 0; h < H; ++h) {
+                float d = 0.0f;
+                const float* qh = h_iq_p.data() + (size_t(m) * H + h) * D;
+                const float* kj = k_deq.data() + size_t(j) * D;
+                for (int i = 0; i < D; ++i) d += qh[i] * kj[i];
+                tot += h_iw_p[size_t(m) * H + h] * std::max(0.0f, d);
+            }
+            ref_sc[static_cast<size_t>(j)] = tot;
+            const double got = static_cast<double>(h_scores_got[size_t(m) * MAX_SEQ + j]);
+            dot_ab += double(tot) * got;
+            na += double(tot) * double(tot);
+            nb += got * got;
+        }
+        const double cos_m = (na > 0.0 && nb > 0.0) ? (dot_ab / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+        min_cos = std::min(min_cos, cos_m);
+
+        std::vector<int> ord(static_cast<size_t>(sl));
+        std::iota(ord.begin(), ord.end(), 0);
+        std::nth_element(ord.begin(), ord.begin() + TOPK, ord.end(),
+                         [&](int a, int b) { return ref_sc[a] > ref_sc[b]; });
+        std::vector<uint8_t> in_ref(static_cast<size_t>(sl), 0);
+        for (int i = 0; i < TOPK; ++i) in_ref[static_cast<size_t>(ord[i])] = 1;
+        int hits = 0;
+        for (int i = 0; i < TOPK; ++i) {
+            const int idx = h_topk_got[size_t(m) * TOPK + i];
+            if (idx >= 0 && idx < sl && in_ref[static_cast<size_t>(idx)]) ++hits;
+        }
+        min_recall = std::min(min_recall, double(hits) / double(TOPK));
+    }
+
+    char msg[200];
+    std::snprintf(msg, sizeof(msg),
+                  "Phase-4C FP16-WMMA INT4 Indexer Prefill (M=%d, seq=%d, topk=%d): cos=%.6f >= 0.999 & recall=%.5f >= 0.995",
+                  M, MAX_SEQ, TOPK, min_cos, min_recall);
+    check(min_cos >= 0.999 && min_recall >= 0.995, msg);
+
+    chk(cudaFree(d_iq), "f"); chk(cudaFree(d_iw), "f"); chk(cudaFree(d_iq_p), "f"); chk(cudaFree(d_iw_p), "f");
+    chk(cudaFree(d_ik), "f"); chk(cudaFree(d_knw), "f"); chk(cudaFree(d_knb), "f"); chk(cudaFree(d_k_cache), "f");
+    chk(cudaFree(d_scores), "f"); chk(cudaFree(d_topk), "f"); chk(cudaFree(d_cnt), "f");
+    chk(cudaStreamDestroy(stream), "p4c b3 destroy stream");
+}
+
 } // namespace
 
 int main() {
@@ -7000,6 +7248,8 @@ int main() {
     test_phase3a3_exl3_resident_only_and_vram_reclaim();
     test_phase4a_long_context_host_kv_and_idx_int4();
     test_phase4b_prefill_mtp_moe_parity();
+    test_phase4c_batch1_parity();
+    test_phase4c_batch3_wmma_indexer_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

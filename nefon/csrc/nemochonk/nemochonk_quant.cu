@@ -751,6 +751,69 @@ void bf16_gemv_pair_splitk_kernel(
 
 template <bool NT, int M_BATCH>
 __global__ __launch_bounds__(128)
+void bf16_gemm_small_m_splitk_kernel(
+    const uint16_t* __restrict__ W_bf16,
+    const float* __restrict__ x_f32,
+    float* __restrict__ y_f32,
+    int N,
+    int K,
+    bool add_to_y)
+{
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n8 = K >> 3;
+    const uint4* w_row8 = reinterpret_cast<const uint4*>(W_bf16 + size_t(row) * size_t(K));
+
+    float acc[M_BATCH];
+#pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) acc[m] = 0.0f;
+
+    for (int g8 = tid; g8 < n8; g8 += 128) {
+        const uint4 w_vec = ld_weight<NT>(w_row8 + g8);
+        const float w0 = __uint_as_float(w_vec.x << 16);
+        const float w1 = __uint_as_float(w_vec.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float(w_vec.y << 16);
+        const float w3 = __uint_as_float(w_vec.y & 0xFFFF0000u);
+        const float w4 = __uint_as_float(w_vec.z << 16);
+        const float w5 = __uint_as_float(w_vec.z & 0xFFFF0000u);
+        const float w6 = __uint_as_float(w_vec.w << 16);
+        const float w7 = __uint_as_float(w_vec.w & 0xFFFF0000u);
+        const int k_off = g8 << 3;
+#pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            const float4* x4 = reinterpret_cast<const float4*>(x_f32 + size_t(m) * size_t(K) + size_t(k_off));
+            const float4 xa = x4[0];
+            const float4 xb = x4[1];
+            float s = fmaf(w0, xa.x, w1 * xa.y);
+            s = fmaf(w2, xa.z, s);
+            s = fmaf(w3, xa.w, s);
+            s = fmaf(w4, xb.x, s);
+            s = fmaf(w5, xb.y, s);
+            s = fmaf(w6, xb.z, s);
+            s = fmaf(w7, xb.w, s);
+            acc[m] += s;
+        }
+    }
+
+    __shared__ float s_part[M_BATCH][4];
+#pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        acc[m] = warp_sum(acc[m]);
+        if (lane == 0) s_part[m][warp] = acc[m];
+    }
+    __syncthreads();
+    if (tid < M_BATCH) {
+        const float tot = s_part[tid][0] + s_part[tid][1] + s_part[tid][2] + s_part[tid][3];
+        if (add_to_y) y_f32[size_t(tid) * size_t(N) + size_t(row)] += tot;
+        else          y_f32[size_t(tid) * size_t(N) + size_t(row)] = tot;
+    }
+}
+
+template <bool NT, int M_BATCH>
+__global__ __launch_bounds__(128)
 void bf16_gemm_small_m_kernel(
     const uint16_t* __restrict__ W_bf16,
     const float* __restrict__ x_f32,
@@ -1755,6 +1818,20 @@ void dispatch_bf16_small_m(
     const float* x_f32, float* y_f32,
     int M, int N, int K, bool add_to_y, cudaStream_t stream)
 {
+    if (N <= 512 && K >= 1024) {
+        switch (M) {
+            case 2: bf16_gemm_small_m_splitk_kernel<NT, 2><<<N, 128, 0, stream>>>(W_bf16, x_f32, y_f32, N, K, add_to_y); break;
+            case 3: bf16_gemm_small_m_splitk_kernel<NT, 3><<<N, 128, 0, stream>>>(W_bf16, x_f32, y_f32, N, K, add_to_y); break;
+            case 4: bf16_gemm_small_m_splitk_kernel<NT, 4><<<N, 128, 0, stream>>>(W_bf16, x_f32, y_f32, N, K, add_to_y); break;
+            case 5: bf16_gemm_small_m_splitk_kernel<NT, 5><<<N, 128, 0, stream>>>(W_bf16, x_f32, y_f32, N, K, add_to_y); break;
+            case 6: bf16_gemm_small_m_splitk_kernel<NT, 6><<<N, 128, 0, stream>>>(W_bf16, x_f32, y_f32, N, K, add_to_y); break;
+            case 7: bf16_gemm_small_m_splitk_kernel<NT, 7><<<N, 128, 0, stream>>>(W_bf16, x_f32, y_f32, N, K, add_to_y); break;
+            case 8: bf16_gemm_small_m_splitk_kernel<NT, 8><<<N, 128, 0, stream>>>(W_bf16, x_f32, y_f32, N, K, add_to_y); break;
+            default: break;
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
     const int blocks = (N + 3) / 4;
     switch (M) {
         case 2: bf16_gemm_small_m_kernel<NT, 2><<<blocks, 128, 0, stream>>>(W_bf16, x_f32, y_f32, N, K, add_to_y); break;
@@ -2174,14 +2251,15 @@ void launch_exl3_matrix_argmax(
     int32_t* d_out_argmax,
     void* d_scratch,
     cudaStream_t stream,
-    int nt_override)
+    int nt_override,
+    int banned_tok)
 {
     if (w.in_features <= 0 || w.out_features <= 0) return;
     if (d_scratch == nullptr || d_argmax_scratch == nullptr || d_out_argmax == nullptr) {
         throw std::invalid_argument("launch_exl3_matrix_argmax: null scratch/output pointer");
     }
     hf::launch_exl3_linear_argmax_f32(
-        x_f32, d_scratch, w, d_argmax_scratch, d_out_argmax, stream, nt_override);
+        x_f32, d_scratch, w, d_argmax_scratch, d_out_argmax, stream, nt_override, banned_tok);
 }
 
 void launch_exl3_matrix_argmax_prob(
@@ -2341,7 +2419,7 @@ void launch_bf16_linear(
     const bool use_nt = nefon_nontemporal_weight_loads(M, nt_override);
 
     if (M == 1 && (K & 7) == 0) {
-        if (N <= 256 && K >= 1024) {
+        if (N <= 512 && K >= 1024) {
             if (use_nt) {
                 bf16_gemv_m1_splitk_kernel<true><<<N, 128, 0, stream>>>(
                     W_bf16, x_f32, y_f32, N, K, add_to_y);

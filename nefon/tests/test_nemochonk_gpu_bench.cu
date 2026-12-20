@@ -2799,22 +2799,25 @@ void bench_phase3a2_all() {
             const int past_len = ctx - M_PF;
             const int max_seq = ctx;
             const size_t rb = dsa_idx_k_row_bytes(idx_d);
+            const size_t rb_i4 = dsa_idx_k_row_bytes_i4(idx_d);
             const int score_chunk = std::min(M_PF, std::max(1, int((16ULL << 20) / (size_t(max_seq) * sizeof(float)))));
 
             uint8_t* d_ik = nullptr;
+            uint8_t* d_ik_i4 = nullptr;
             float *d_iq = nullptr, *d_iws = nullptr, *d_scores = nullptr;
             int32_t *d_topk = nullptr, *d_cnt = nullptr;
             chk(cudaMalloc(&d_ik, size_t(max_seq) * rb), "m");
+            chk(cudaMalloc(&d_ik_i4, size_t(max_seq) * rb_i4), "m");
             chk(cudaMalloc(&d_iq, size_t(M_PF) * idx_h * idx_d * 4), "m");
             chk(cudaMalloc(&d_iws, size_t(M_PF) * idx_h * 4), "m");
             chk(cudaMalloc(&d_scores, size_t(score_chunk) * size_t(max_seq) * 4), "m");
             chk(cudaMalloc(&d_topk, size_t(M_PF) * topk * 4), "m");
             chk(cudaMalloc(&d_cnt, size_t(M_PF) * 4), "m");
             chk(cudaMemset(d_ik, 0x3C, size_t(max_seq) * rb), "z");
+            chk(cudaMemset(d_ik_i4, 0x3C, size_t(max_seq) * rb_i4), "z");
             chk(cudaMemset(d_iq, 0x3D, size_t(M_PF) * idx_h * idx_d * 4), "z");
             chk(cudaMemset(d_iws, 0x3F, size_t(M_PF) * idx_h * 4), "z");
 
-            // Measure 1 layer (x8 for 8 DSA layers): compare tiled16 (current default) vs baseline traffic estimate
             const double tiled_1l_ms = bench_gpu_ms(2, 6, stream, [&](int) {
                 for (int off = 0; off < M_PF; off += score_chunk) {
                     const int sm = std::min(score_chunk, M_PF - off);
@@ -2824,16 +2827,25 @@ void bench_phase3a2_all() {
                         d_ik, d_scores,
                         d_topk + size_t(off) * topk,
                         d_cnt + off,
-                        past_len + off, sm, idx_h, idx_d, topk, stream);
+                        past_len + off, sm, idx_h, idx_d, topk, stream, false);
                 }
             });
-            const double tiled_8l_ms = tiled_1l_ms * 8.0;
-            const double old_traffic_gib = double(8) * double(M_PF) * double(max_seq) * double(rb) / (1024.0 * 1024.0 * 1024.0);
-            const double new_traffic_gib = old_traffic_gib / 16.0;
-            std::printf("  ctx=%6d (M=%d, chunk=%3d): 8x DSA Indexer(Score+TopK) = %7.2f ms | idx_k traffic: %.2f -> %.2f GiB (16x reduction!)\n",
-                        ctx, M_PF, score_chunk, tiled_8l_ms, old_traffic_gib, new_traffic_gib);
+            const double i4_1l_ms = bench_gpu_ms(2, 6, stream, [&](int) {
+                for (int off = 0; off < M_PF; off += score_chunk) {
+                    const int sm = std::min(score_chunk, M_PF - off);
+                    launch_dsa_idx_score_topk(
+                        d_iq + size_t(off) * idx_h * idx_d,
+                        d_iws + size_t(off) * idx_h,
+                        d_ik_i4, d_scores,
+                        d_topk + size_t(off) * topk,
+                        d_cnt + off,
+                        past_len + off, sm, idx_h, idx_d, topk, stream, true);
+                }
+            });
+            std::printf("  ctx=%6d (M=%d, chunk=%3d): 8x FP8 = %7.2f ms | 8x INT4 = %7.2f ms\n",
+                        ctx, M_PF, score_chunk, tiled_1l_ms * 8.0, i4_1l_ms * 8.0);
 
-            chk(cudaFree(d_ik), "f"); chk(cudaFree(d_iq), "f"); chk(cudaFree(d_iws), "f");
+            chk(cudaFree(d_ik), "f"); chk(cudaFree(d_ik_i4), "f"); chk(cudaFree(d_iq), "f"); chk(cudaFree(d_iws), "f");
             chk(cudaFree(d_scores), "f"); chk(cudaFree(d_topk), "f"); chk(cudaFree(d_cnt), "f");
         }
     }

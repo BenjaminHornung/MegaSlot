@@ -6919,7 +6919,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     // Fast GPU-grouped multi-token path for M=2..8 MTP verify:
     // Groups duplicate expert visits on-GPU (1 warp, zero host syncs) and reuses
     // W1 & W2 trellis weight loads + dequantization across all tokens hitting each expert!
-    const int grp_max_m = (M <= 4) ? 4 : EXL3_GRP_MAX_M;
+    // Exact grp_max_m = M for M in {2,3,4} avoids 4-row VGPR/LDS bloat on M=2/3.
+    const int grp_max_m = (M <= 4) ? M : EXL3_GRP_MAX_M;
     const size_t grp_smem_bytes = size_t(grp_max_m) * size_t(L) * sizeof(half);
     if (M >= 2 && have_plan_prefix && total_pairs <= EXL3_GRP_MAX_PAIRS && grp_smem_bytes <= 32768ULL) {
         nemochonk_exl3_moe_group_experts_kernel<<<1, 32, 0, compute_stream>>>(
@@ -6930,6 +6931,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             &d_plan->num_uniq, d_plan->uniq_e, d_plan->uniq_cnt, &d_plan->uniq_pairs[0][0], nullptr};
         const dim3 g_w1(FF >> 7, total_pairs);
         const dim3 g_w2(L >> 6, k_grid2, total_pairs);
+        static const bool env_w2_2n_mb = parse_bool_env("NEFON_EXL3_W2_2N_MB", true);
+        const bool use_2n_w2_mb = env_w2_2n_mb && (grp_max_m <= 4) && ((L & 127) == 0);
         auto launch_grp = [&]<bool NT>() {
             auto launch_w1_grp = [&](auto max_m_tag) {
                 constexpr int MM = decltype(max_m_tag)::value;
@@ -6952,32 +6955,26 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                         break;
                 }
             };
-            if (grp_max_m == 4) launch_w1_grp(std::integral_constant<int, 4>{});
-            else                launch_w1_grp(std::integral_constant<int, 8>{});
-            HF_CUDA_CHECK(cudaPeekAtLastError());
-
-            static const bool env_w2_2n_mb = parse_bool_env("NEFON_EXL3_W2_2N_MB", true);
-            const bool use_2n_w2_mb = env_w2_2n_mb && (grp_max_m == 4) && ((L & 127) == 0);
             auto launch_w2_grp = [&](auto max_m_tag) {
                 constexpr int MM = decltype(max_m_tag)::value;
-                if constexpr (MM == 4) {
+                if constexpr (MM <= 4) {
                     if (use_2n_w2_mb) {
                         const dim3 g_w2_2n(L >> 7, k_grid2, total_pairs);
                         switch (w2_mode) {
                             case 2:
-                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<2, 4, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<2, MM, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
                                     d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
                                 break;
                             case 3:
-                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<3, 4, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<3, MM, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
                                     d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
                                 break;
                             case 23:
-                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<23, 4, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<23, MM, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
                                     d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
                                 break;
                             default:
-                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<0, 4, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<0, MM, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
                                     d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
                                 break;
                         }
@@ -7003,8 +7000,15 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                         break;
                 }
             };
-            if (grp_max_m == 4) launch_w2_grp(std::integral_constant<int, 4>{});
-            else                launch_w2_grp(std::integral_constant<int, 8>{});
+            auto dispatch_mm = [&](auto&& fn) {
+                if (grp_max_m == 2)      fn(std::integral_constant<int, 2>{});
+                else if (grp_max_m == 3) fn(std::integral_constant<int, 3>{});
+                else if (grp_max_m == 4) fn(std::integral_constant<int, 4>{});
+                else                     fn(std::integral_constant<int, EXL3_GRP_MAX_M>{});
+            };
+            dispatch_mm(launch_w1_grp);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            dispatch_mm(launch_w2_grp);
             HF_CUDA_CHECK(cudaPeekAtLastError());
         };
         if (use_nt) launch_grp.template operator()<true>();

@@ -880,25 +880,24 @@ __device__ __forceinline__ void cp_async_wait() {
 }
 #endif
 
-__device__ __forceinline__ uint32_t dq5_fshift(uint32_t b, uint32_t a, uint32_t shift) {
-    return static_cast<uint32_t>(((static_cast<uint64_t>(a) << 32) | b) >> shift);
-}
-
 __device__ __forceinline__ void dq8_mul1_5bit_from_regs(
     uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1,
     const Dq5LaneMeta& m,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
-    const uint32_t sh0 = m.sh[0];
-    const uint32_t sh1 = m.sh[1];
-    const uint32_t w0 = dq5_fshift(hi0, lo0, sh0 + 15u) & 0xFFFFu;
-    const uint32_t w1 = dq5_fshift(hi0, lo0, sh0 + 10u) & 0xFFFFu;
-    const uint32_t w2 = dq5_fshift(hi0, lo0, sh0 +  5u) & 0xFFFFu;
-    const uint32_t w3 = dq5_fshift(hi0, lo0, sh0)       & 0xFFFFu;
-    const uint32_t w4 = dq5_fshift(hi1, lo1, sh1 + 15u) & 0xFFFFu;
-    const uint32_t w5 = dq5_fshift(hi1, lo1, sh1 + 10u) & 0xFFFFu;
-    const uint32_t w6 = dq5_fshift(hi1, lo1, sh1 +  5u) & 0xFFFFu;
-    const uint32_t w7 = dq5_fshift(hi1, lo1, sh1)       & 0xFFFFu;
+    // m.sh[h] is always in [0..31], and the four 16-bit windows at +0, +5, +10, +15
+    // span only 31 bits ([sh .. sh+30]), so one 32-bit funnel shift suffices per half.
+    const uint32_t v0 = __funnelshift_r(hi0, lo0, m.sh[0]);
+    const uint32_t v1 = __funnelshift_r(hi1, lo1, m.sh[1]);
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    HF_BFE16_IMM(w0, v0, 15);
+    HF_BFE16_IMM(w1, v0, 10);
+    HF_BFE16_IMM(w2, v0,  5);
+    w3 = v0 & 0xFFFFu;
+    HF_BFE16_IMM(w4, v1, 15);
+    HF_BFE16_IMM(w5, v1, 10);
+    HF_BFE16_IMM(w6, v1,  5);
+    w7 = v1 & 0xFFFFu;
     const half2 f00 = decode_mul1_2_u16(w0, w1);
     const half2 f01 = decode_mul1_2_u16(w2, w3);
     const half2 f10 = decode_mul1_2_u16(w4, w5);

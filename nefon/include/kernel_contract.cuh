@@ -352,7 +352,8 @@ void launch_exl3_linear_argmax_f32(
     float* d_argmax_scratch,
     int32_t* d_out_argmax,
     cudaStream_t stream,
-    int nt_override = -1
+    int nt_override = -1,
+    int banned_tok = -1
 );
 
 // Portable CUDA+HIP fused M=1 EXL3 GEMV + WHT128 + svh + argmax + exact online softmax top-1 prob.
