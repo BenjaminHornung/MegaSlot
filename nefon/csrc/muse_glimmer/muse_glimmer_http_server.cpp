@@ -1,4 +1,5 @@
 #include "muse_glimmer_http_server.hpp"
+#include "http_common.hpp"
 #include "web_tools.hpp"
 #include "web_ui.hpp"
 
@@ -18,6 +19,10 @@ namespace hf {
 namespace muse_glimmer {
 
 namespace {
+using hf::http_common::valid_utf8_prefix_len;
+using hf::http_common::format_sse_data;
+using hf::http_common::format_anthropic_sse;
+using hf::http_common::anthropic_to_oai_messages;
 
 bool const_time_eq_str(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
@@ -122,114 +127,6 @@ std::vector<std::string> parse_stop_sequences(const nlohmann::json& j, const cha
         }
     }
     return out;
-}
-
-size_t valid_utf8_prefix_len(std::string_view s) {
-    if (s.empty()) return 0;
-    size_t n = s.size();
-    size_t check = (n >= 4) ? (n - 4) : 0;
-    // Walk back past trailing continuation bytes (10xxxxxx)
-    size_t pos = n;
-    while (pos > check && (static_cast<unsigned char>(s[pos - 1]) & 0xC0) == 0x80) {
-        --pos;
-    }
-    if (pos == check && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) {
-        return n;
-    }
-    if (pos > 0 && pos <= n) {
-        size_t lead_idx = (pos == n) ? (n - 1) : (pos - 1);
-        unsigned char c = static_cast<unsigned char>(s[lead_idx]);
-        size_t expected = 1;
-        if ((c & 0x80) == 0x00) expected = 1;
-        else if ((c & 0xE0) == 0xC0) expected = 2;
-        else if ((c & 0xF0) == 0xE0) expected = 3;
-        else if ((c & 0xF8) == 0xF0) expected = 4;
-        else return n;
-        if (lead_idx + expected > n) {
-            return lead_idx;
-        }
-    }
-    return n;
-}
-
-std::string format_sse_data(const nlohmann::json& j) {
-    return "data: " + j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n\n";
-}
-
-std::string format_anthropic_sse(const char* event, const nlohmann::json& j) {
-    return std::string("event: ") + event + "\ndata: " +
-           j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n\n";
-}
-
-nlohmann::json anthropic_to_oai_messages(const nlohmann::json& body) {
-    nlohmann::json oai_msgs = nlohmann::json::array();
-    if (body.contains("system") && (body["system"].is_string() || body["system"].is_array())) {
-        oai_msgs.push_back({{"role", "system"}, {"content", body["system"]}});
-    }
-    if (!body.contains("messages") || !body["messages"].is_array()) {
-        return oai_msgs;
-    }
-    for (const auto& m : body["messages"]) {
-        if (!m.is_object()) continue;
-        const std::string role = m.value("role", "user");
-        if (!m.contains("content") || !m["content"].is_array()) {
-            oai_msgs.push_back(m);
-            continue;
-        }
-        const auto& blocks = m["content"];
-        if (role == "assistant") {
-            std::string reasoning;
-            nlohmann::json text_blocks = nlohmann::json::array();
-            nlohmann::json tool_calls = nlohmann::json::array();
-            for (const auto& blk : blocks) {
-                if (!blk.is_object()) continue;
-                const std::string btype = blk.value("type", "");
-                if (btype == "thinking") {
-                    const std::string th = blk.value("thinking", "");
-                    if (!th.empty()) {
-                        if (!reasoning.empty()) reasoning += "\n";
-                        reasoning += th;
-                    }
-                } else if (btype == "tool_use") {
-                    const std::string args = blk.contains("input") ? blk["input"].dump() : "{}";
-                    tool_calls.push_back({
-                        {"id", blk.value("id", "")},
-                        {"type", "function"},
-                        {"function", {{"name", blk.value("name", "")}, {"arguments", args}}}
-                    });
-                } else {
-                    text_blocks.push_back(blk);
-                }
-            }
-            nlohmann::json out_msg = {{"role", "assistant"}, {"content", text_blocks}};
-            if (!reasoning.empty()) out_msg["reasoning_content"] = reasoning;
-            if (!tool_calls.empty()) out_msg["tool_calls"] = tool_calls;
-            oai_msgs.push_back(std::move(out_msg));
-        } else {
-            nlohmann::json pending_blocks = nlohmann::json::array();
-            auto flush_pending = [&]() {
-                if (!pending_blocks.empty()) {
-                    oai_msgs.push_back({{"role", role}, {"content", pending_blocks}});
-                    pending_blocks = nlohmann::json::array();
-                }
-            };
-            for (const auto& blk : blocks) {
-                if (!blk.is_object()) continue;
-                if (blk.value("type", "") == "tool_result") {
-                    flush_pending();
-                    oai_msgs.push_back({
-                        {"role", "tool"},
-                        {"tool_call_id", blk.value("tool_use_id", "")},
-                        {"content", blk.value("content", nlohmann::json(""))}
-                    });
-                } else {
-                    pending_blocks.push_back(blk);
-                }
-            }
-            flush_pending();
-        }
-    }
-    return oai_msgs;
 }
 
 } // namespace

@@ -186,6 +186,15 @@ private:
     void output_logits_f32(const float* d_x_norm, int B);
     void ensure_slot_pages(int slot_id, int needed_tokens);
     void run_layer_range(int l_begin, int l_end, int M, int past_len);
+    void forward_layer_impl(int l, int M, int past_len, int slot_id, bool is_batched,
+                            const int32_t* d_past_len, bool allow_splitk, bool ensure_pages,
+                            bool do_prof = false,
+                            cudaEvent_t ev0 = nullptr, cudaEvent_t ev1 = nullptr,
+                            cudaEvent_t ev2 = nullptr, cudaEvent_t ev3 = nullptr,
+                            cudaEvent_t ev4 = nullptr, cudaEvent_t ev5 = nullptr,
+                            double* prof_qkv = nullptr, double* prof_attn = nullptr,
+                            double* prof_wo = nullptr, double* prof_ffn_gu = nullptr,
+                            double* prof_ffn_dn = nullptr);
     int32_t forward_chunk(const int64_t* h_tokens, int M, bool compute_logits, float* h_logits_out,
                           float* d_taps_out = nullptr, const int* tap_layers = nullptr, int num_taps = 0,
                           int slot_id = 0, const int* batch_slots = nullptr,

@@ -1046,18 +1046,6 @@ int32_t MuseGlimmerEngine::forward_chunk(
     launch_mg_rmsnorm(d_x_, nullptr, d_x_, M, H, cfg_.rms_norm_eps, stream_);
 
     const bool do_prof = (M == 16 && d_past_len == nullptr && std::getenv("NEFON_MUSE_PROFILE") != nullptr);
-    auto apply_lora = [&](const LoraProj& lp, const float* d_in, float* d_out, int out_d, int in_d) {
-        if (lp.A == nullptr || lp.B == nullptr || lp.rank <= 0) return;
-        const float one = 1.0f, zero = 0.0f;
-        cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, lp.rank, M, in_d,
-                     &one, lp.A, CUDA_R_32F, in_d, d_in, CUDA_R_32F, in_d,
-                     &zero, d_lora_tmp_, CUDA_R_32F, lp.rank,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, out_d, M, lp.rank,
-                     &lp.scale, lp.B, CUDA_R_32F, lp.rank, d_lora_tmp_, CUDA_R_32F, lp.rank,
-                     &one, d_out, CUDA_R_32F, out_d,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-    };
     double prof_qkv = 0, prof_attn = 0, prof_wo = 0, prof_ffn_gu = 0, prof_ffn_dn = 0;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr, ev3 = nullptr, ev4 = nullptr, ev5 = nullptr;
     if (do_prof) {
@@ -1081,8 +1069,90 @@ int32_t MuseGlimmerEngine::forward_chunk(
                 }
             }
         }
-        const auto& lw = layers_[size_t(l)];
-        if (do_prof) cudaEventRecord(ev0, stream_);
+        forward_layer_impl(l, M, past_len, slot_id, is_batched, d_past_len, true, false,
+                           do_prof, ev0, ev1, ev2, ev3, ev4, ev5,
+                           &prof_qkv, &prof_attn, &prof_wo, &prof_ffn_gu, &prof_ffn_dn);
+    }
+    if (do_prof) {
+        static int prof_cnt = 0;
+        if ((prof_cnt++ & 7) == 0) {
+            std::fprintf(stderr,
+                         "[VerifyProfile M=16 past=%d] qkv=%.2fms attn=%.2fms wo=%.2fms ffn_gu=%.2fms ffn_dn=%.2fms sum=%.2fms\n",
+                         past_len, prof_qkv, prof_attn, prof_wo, prof_ffn_gu, prof_ffn_dn,
+                         prof_qkv + prof_attn + prof_wo + prof_ffn_gu + prof_ffn_dn);
+        }
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
+        cudaEventDestroy(ev3); cudaEventDestroy(ev4); cudaEventDestroy(ev5);
+    }
+
+    if (is_batched) {
+        for (int m = 0; m < M; ++m) {
+            slot_pos_[size_t(batch_slots[m])] += 1;
+        }
+    } else {
+        if (slot_id == 0) cur_pos_ = past_len + M;
+        slot_pos_[size_t(slot_id)] = past_len + M;
+    }
+    if (!compute_logits) {
+        return 0;
+    }
+
+    const float* d_last = d_x_ + size_t(M - 1) * size_t(H);
+    launch_mg_rmsnorm(d_last, w_out_norm_, d_x_norm_, 1, H, cfg_.rms_norm_eps, stream_);
+    if (cfg_.logit_scale != 1.0f && cfg_.logit_scale > 0.0f) {
+        launch_mg_scale_f32(d_x_norm_, cfg_.logit_scale, size_t(H), stream_);
+    }
+
+    if (h_logits_out != nullptr) {
+        output_logits_f32(d_x_norm_, 1);
+        if (cfg_.final_logit_softcapping > 0.0f) {
+            launch_mg_softcap_f32(d_logits_, cfg_.final_logit_softcapping, cfg_.vocab_size, stream_);
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_logits_out, d_logits_, size_t(cfg_.vocab_size) * sizeof(float),
+                                      cudaMemcpyDeviceToHost, stream_));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        int32_t best_id = 0;
+        float best_val = h_logits_out[0];
+        for (int i = 1; i < cfg_.vocab_size; ++i) {
+            if (h_logits_out[i] > best_val) {
+                best_val = h_logits_out[i];
+                best_id = i;
+            }
+        }
+        return best_id;
+    }
+
+    if (w_output_.is_exl3) {
+        output_exl3_logits_f16_to(d_x_norm_, reinterpret_cast<__half*>(d_logits_), 1);
+        launch_mg_argmax_rows_f16(reinterpret_cast<const __half*>(d_logits_), 1, cfg_.vocab_size, d_argmax_, stream_, logits_stride());
+    } else {
+        ggml_q::launch_ggml_gemv_argmax_f32(w_output_.type, w_output_.ptr, d_x_norm_, d_logits_,
+                                            d_argmax_, cfg_.vocab_size, H, stream_);
+    }
+    int32_t h_argmax = 0;
+    HF_CUDA_CHECK(cudaMemcpyAsync(&h_argmax, d_argmax_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return h_argmax;
+}
+
+void MuseGlimmerEngine::forward_layer_impl(
+    int l, int M, int past_len, int slot_id, bool is_batched,
+    const int32_t* d_past_len, bool allow_splitk, bool ensure_pages,
+    bool do_prof,
+    cudaEvent_t ev0, cudaEvent_t ev1, cudaEvent_t ev2,
+    cudaEvent_t ev3, cudaEvent_t ev4, cudaEvent_t ev5,
+    double* prof_qkv, double* prof_attn, double* prof_wo,
+    double* prof_ffn_gu, double* prof_ffn_dn)
+{
+    const int H   = cfg_.hidden_size;
+    const int FF  = cfg_.intermediate_size;
+    const int HQ  = cfg_.num_heads;
+    const int HKV = cfg_.num_kv_heads;
+    const int D   = cfg_.head_dim;
+    const int QD  = cfg_.q_dim();
+    const int KVD = cfg_.kv_dim();
+    const auto& lw = layers_[size_t(l)];
+    if (do_prof) cudaEventRecord(ev0, stream_);
 
         const bool use_q8in = (M >= 2 && M <= 16 && (H & 255) == 0 &&
                                lw.wq.type == uint32_t(GgmlType::Q4_K) &&
@@ -1127,6 +1197,18 @@ int32_t MuseGlimmerEngine::forward_chunk(
         }
 
         if (lora_rank_ > 0 && (lw.lora_q.A || lw.lora_k.A || lw.lora_v.A)) {
+            auto apply_lora = [&](const LoraProj& lp, const float* d_in, float* d_out, int out_d, int in_d) {
+                if (lp.A == nullptr || lp.B == nullptr || lp.rank <= 0) return;
+                const float one = 1.0f, zero = 0.0f;
+                cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, lp.rank, M, in_d,
+                             &one, lp.A, CUDA_R_32F, in_d, d_in, CUDA_R_32F, in_d,
+                             &zero, d_lora_tmp_, CUDA_R_32F, lp.rank,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, out_d, M, lp.rank,
+                             &lp.scale, lp.B, CUDA_R_32F, lp.rank, d_lora_tmp_, CUDA_R_32F, lp.rank,
+                             &one, d_out, CUDA_R_32F, out_d,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            };
             if (is_exl3_ || use_q8in || (!is_exl3_ && M >= 16)) launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, M, H, cfg_.rms_norm_eps, stream_);
             apply_lora(lw.lora_q, d_x_norm_, d_q_, QD, H);
             apply_lora(lw.lora_k, d_x_norm_, d_k_, KVD, H);
@@ -1141,6 +1223,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
         const int page_table_stride = (!lw.is_swa && is_batched) ? max_pages_per_slot_ : 0;
         const bool apply_rope = lw.is_swa;
         const float theta = lw.is_swa ? cfg_.rope_theta_swa : cfg_.rope_theta;
+        if (ensure_pages && !lw.is_swa) ensure_slot_pages(slot_id, past_len + M);
         if (do_prof) cudaEventRecord(ev1, stream_);
 
         if (is_batched) {
@@ -1362,69 +1445,8 @@ int32_t MuseGlimmerEngine::forward_chunk(
             cudaEventElapsedTime(&d23, ev2, ev3);
             cudaEventElapsedTime(&d34, ev3, ev4);
             cudaEventElapsedTime(&d45, ev4, ev5);
-            prof_qkv += d01; prof_attn += d12; prof_wo += d23; prof_ffn_gu += d34; prof_ffn_dn += d45;
+            *prof_qkv += d01; *prof_attn += d12; *prof_wo += d23; *prof_ffn_gu += d34; *prof_ffn_dn += d45;
         }
-    }
-    if (do_prof) {
-        static int prof_cnt = 0;
-        if ((prof_cnt++ & 7) == 0) {
-            std::fprintf(stderr,
-                         "[VerifyProfile M=16 past=%d] qkv=%.2fms attn=%.2fms wo=%.2fms ffn_gu=%.2fms ffn_dn=%.2fms sum=%.2fms\n",
-                         past_len, prof_qkv, prof_attn, prof_wo, prof_ffn_gu, prof_ffn_dn,
-                         prof_qkv + prof_attn + prof_wo + prof_ffn_gu + prof_ffn_dn);
-        }
-        cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
-        cudaEventDestroy(ev3); cudaEventDestroy(ev4); cudaEventDestroy(ev5);
-    }
-
-    if (is_batched) {
-        for (int m = 0; m < M; ++m) {
-            slot_pos_[size_t(batch_slots[m])] += 1;
-        }
-    } else {
-        if (slot_id == 0) cur_pos_ = past_len + M;
-        slot_pos_[size_t(slot_id)] = past_len + M;
-    }
-    if (!compute_logits) {
-        return 0;
-    }
-
-    const float* d_last = d_x_ + size_t(M - 1) * size_t(H);
-    launch_mg_rmsnorm(d_last, w_out_norm_, d_x_norm_, 1, H, cfg_.rms_norm_eps, stream_);
-    if (cfg_.logit_scale != 1.0f && cfg_.logit_scale > 0.0f) {
-        launch_mg_scale_f32(d_x_norm_, cfg_.logit_scale, size_t(H), stream_);
-    }
-
-    if (h_logits_out != nullptr) {
-        output_logits_f32(d_x_norm_, 1);
-        if (cfg_.final_logit_softcapping > 0.0f) {
-            launch_mg_softcap_f32(d_logits_, cfg_.final_logit_softcapping, cfg_.vocab_size, stream_);
-        }
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_logits_out, d_logits_, size_t(cfg_.vocab_size) * sizeof(float),
-                                      cudaMemcpyDeviceToHost, stream_));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
-        int32_t best_id = 0;
-        float best_val = h_logits_out[0];
-        for (int i = 1; i < cfg_.vocab_size; ++i) {
-            if (h_logits_out[i] > best_val) {
-                best_val = h_logits_out[i];
-                best_id = i;
-            }
-        }
-        return best_id;
-    }
-
-    if (w_output_.is_exl3) {
-        output_exl3_logits_f16_to(d_x_norm_, reinterpret_cast<__half*>(d_logits_), 1);
-        launch_mg_argmax_rows_f16(reinterpret_cast<const __half*>(d_logits_), 1, cfg_.vocab_size, d_argmax_, stream_, logits_stride());
-    } else {
-        ggml_q::launch_ggml_gemv_argmax_f32(w_output_.type, w_output_.ptr, d_x_norm_, d_logits_,
-                                            d_argmax_, cfg_.vocab_size, H, stream_);
-    }
-    int32_t h_argmax = 0;
-    HF_CUDA_CHECK(cudaMemcpyAsync(&h_argmax, d_argmax_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    return h_argmax;
 }
 
 void MuseGlimmerEngine::verify_block_impl(
