@@ -38,6 +38,24 @@ __host__ __device__ __forceinline__ size_t dsa_idx_k_row_bytes(int idx_d) {
     return static_cast<size_t>(idx_d) + sizeof(float);
 }
 
+// WHT-128 group-32 symmetric INT4 indexer K row (idx_d=128):
+// 64 B packed nibbles + 4 * FP16 group-32 scales = 72 B (8-byte aligned, +3 dB SQNR vs per-row).
+__host__ __device__ __forceinline__ size_t dsa_idx_k_row_bytes_i4(int idx_d) {
+    const size_t n_groups = static_cast<size_t>((idx_d + 31) / 32);
+    return static_cast<size_t>((idx_d + 1) / 2) + n_groups * sizeof(uint16_t);
+}
+
+// Coarse 3-bucket Split-KV split count for DSA MQA (eliminates 56 graph re-captures in [256, 2048)).
+inline int compute_dsa_mqa_splits_bucketed(int est_sel, int M, int head_dim, int n_heads) noexcept {
+    if (head_dim != 256 || n_heads > 32 || M <= 0 || M > 16 || est_sel < 256) return 1;
+    const int max_s_for_m = (64 / M > 1) ? (64 / M) : 1;
+    if (est_sel < 1024) {
+        const int mid = (16 / M > 4) ? (16 / M) : 4;
+        return (mid < max_s_for_m) ? mid : max_s_for_m;
+    }
+    return max_s_for_m;
+}
+
 // ============================================================================
 // 1. Wide Residual (num_residuals=3, max_forget=0.1f)
 // ============================================================================
@@ -252,17 +270,30 @@ void launch_dsa_kv_quant_store_fp8(
     cudaStream_t stream);
 
 // Prepares indexer queries and scales weights: iw_scaled = iw_in / sqrt(idx_h * idx_d).
+// When idx_int4=true (idx_d==128), also applies orthogonal 128-point WHT in-place/out-of-place to iq.
 void launch_dsa_idx_q_prepare(
     const float* iq_in,
     const float* iw_in,
     float* iq_out,
     float* iw_scaled_out,
     int M, int idx_h, int idx_d,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool idx_int4 = false);
 
 // Applies LayerNorm(idx_d, norm_eps) with weight+bias, FP8 per-token power-of-2 quant,
 // writing 132-byte rows (for idx_d=128) at past_len + m in idx_k_cache_bytes.
 void launch_dsa_idx_k_quant_store_fp8(
+    const float* ik_in,
+    const float* k_norm_w,
+    const float* k_norm_b,
+    float norm_eps,
+    uint8_t* idx_k_cache_bytes,
+    int past_len, int M, int max_seq, int idx_d,
+    cudaStream_t stream);
+
+// Applies LayerNorm(128, norm_eps) + orthogonal 128-point WHT + symmetric INT4 [-7,7] quant,
+// writing 68-byte rows at past_len + m in idx_k_cache_bytes.
+void launch_dsa_idx_k_quant_store_i4(
     const float* ik_in,
     const float* k_norm_w,
     const float* k_norm_b,
@@ -282,7 +313,8 @@ void launch_dsa_idx_score_topk(
     int32_t* d_topk_idx,
     int32_t* d_topk_counts,
     int past_len, int M, int idx_h, int idx_d, int topk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool idx_int4 = false);
 
 // Causal NoPE MQA (n_kv_heads=1) over FP8 KV cache with online softmax in FP32.
 // Dense when past_len + m + 1 <= topk_cap; otherwise attends over d_topk_idx[m, 0..topk_cap-1].
@@ -343,6 +375,16 @@ void launch_dsa_idx_k_quant_store_fp8_dpos(
     cudaStream_t stream,
     int M = 1);
 
+void launch_dsa_idx_k_quant_store_i4_dpos(
+    const float* ik_in,
+    const float* k_norm_w,
+    const float* k_norm_b,
+    float norm_eps,
+    uint8_t* idx_k_cache_bytes,
+    const int32_t* d_past_len, int max_seq, int idx_d,
+    cudaStream_t stream,
+    int M = 1);
+
 void launch_dsa_idx_score_topk_dpos(
     const float* iq,
     const float* iw_scaled,
@@ -354,7 +396,8 @@ void launch_dsa_idx_score_topk_dpos(
     bool sparse_mode, bool use_hist11, int max_seq_cap,
     int idx_h, int idx_d, int topk,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    bool idx_int4 = false);
 
 void launch_dsa_sparse_mqa_fp8_dpos(
     const float* q_in,

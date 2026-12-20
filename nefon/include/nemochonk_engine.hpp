@@ -41,7 +41,7 @@ enum class NemoChonkKvMode : uint8_t { Auto = 0, FP8 = 1, K4V2 = 2 };
 struct NemoChonkInitOptions {
     int device_id = 0;
     int max_seq_len = 32768;
-    int prefill_chunk = 512;
+    int prefill_chunk = 0; // 0 = auto (512 default; 256 for EXL3 >= 128K to guarantee 100% full-VRAM residency)
     int vram_arena_mib = 0;
     float moe_ram_gib = 0.0f;
     float moe_tail_skip = 0.0f;
@@ -62,15 +62,21 @@ struct NemoChonkInitOptions {
     float lora_scale = 1.0f;
     DecensorConfig decensor;
     std::string hot_file;
+    bool dsa_kv_host = false;
 };
 
 struct NemoChonkPrefixCacheStats {
+    bool enabled = false;
+    int live_slots = 0;
+    int max_slots = 0;
     size_t hits = 0;
     size_t misses = 0;
+    size_t saves = 0;
     size_t cached_tokens = 0;
     size_t saved_tokens = 0;
     size_t evictions = 0;
     size_t disk_hits = 0;
+    size_t ram_bytes = 0;
 };
 
 struct NemoChonkMoeStats {
@@ -197,6 +203,10 @@ public:
     bool q4_trunk() const { return use_q4_trunk_; }
     bool is_moe_exl3() const { return moe_pool_.is_exl3_mode(); }
     NemoChonkKvMode kv_mode() const { return kv_mode_; }
+    bool dsa_kv_is_host() const noexcept { return dsa_kv_is_host_; }
+    bool idx_int4() const noexcept { return idx_int4_; }
+    bool idx_scores_aliased() const noexcept { return d_idx_scores_ != nullptr && d_idx_scores_ == d_buf_qkv_; }
+    int idx_score_rows() const noexcept { return idx_score_rows_; }
 
     void save_session(const std::string& path) const;
     bool load_session(const std::string& path);
@@ -426,17 +436,22 @@ private:
     float* d_gdp_state_s_ = nullptr;
 
     NemoChonkKvMode kv_mode_ = NemoChonkKvMode::FP8;
+    bool dsa_kv_is_host_ = false;
+    bool idx_int4_ = false;
     size_t dsa_kv_row_bytes_ = 0;
     size_t dsa_idx_k_row_bytes_ = 0;
+    size_t mtp_idx_k_row_bytes_ = 0;
     size_t dsa_kv_layer_bytes_ = 0;
     size_t dsa_idx_k_layer_bytes_ = 0;
     std::vector<int> blk_indexer_ordinal_; // [num_blocks] -> 0..num_idx-1 or -1
     int num_indexer_layers_ = 0;
+    uint8_t* h_dsa_kv_cache_ = nullptr;
     uint8_t* d_dsa_kv_cache_ = nullptr;
     uint8_t* d_dsa_idx_k_cache_ = nullptr;
 
     // MTP KV & Indexer K cache + hidden state
     int mtp_kv_batch_cap_ = 1;
+    uint8_t* h_mtp_kv_cache_ = nullptr;
     uint8_t* d_mtp_kv_cache_ = nullptr;
     uint8_t* d_mtp_idx_k_cache_ = nullptr;
     float* d_last_trunk_hidden_ = nullptr; // [dim]
@@ -484,7 +499,8 @@ private:
     float* d_idx_k_ = nullptr;             // [max_chunk_, dsa_head_dim]
     float* d_idx_w_ = nullptr;             // [max_chunk_, dsa_n_heads]
     float* d_idx_w_scaled_ = nullptr;      // [max_chunk_, dsa_n_heads]
-    float* d_idx_scores_ = nullptr;        // [max_chunk_, max_seq_len_]
+    float* d_idx_scores_ = nullptr;        // [idx_score_rows_, max_seq_len_] (aliased into d_buf_qkv_ when fits)
+    int idx_score_rows_ = 0;
     int32_t* d_idx_topk_ = nullptr;        // [max_chunk_, dsa_topk]
     int32_t* d_idx_counts_ = nullptr;      // [max_chunk_]
 
@@ -580,6 +596,9 @@ private:
 
     // Host-RAM Prefix Cache + Disk Spill + CacheScout
     mutable std::mutex prefix_mtx_;
+    bool prefix_ring_enabled_ = false;
+    int prefix_hashed_blocks_ = 0;
+    Hash128 prefix_rolling_hash_{};
     std::unordered_map<Hash128, PrefixKvChunk, Hash128Hasher> prefix_kv_ring_;
     std::unordered_map<Hash128, PrefixStateEntry, Hash128Hasher> prefix_state_ring_;
     std::vector<uint8_t> h_kv_pack_stage_;
@@ -592,6 +611,7 @@ private:
     mutable uint64_t prefix_clock_ = 0;
     mutable size_t prefix_hits_ = 0;
     mutable size_t prefix_misses_ = 0;
+    mutable size_t prefix_saves_ = 0;
     mutable size_t prefix_saved_tokens_ = 0;
     mutable size_t prefix_evictions_ = 0;
     mutable size_t prefix_disk_hits_ = 0;

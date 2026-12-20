@@ -189,6 +189,29 @@ int main(int argc, char** argv) {
                     nopt.hot_file = opt.hot_file;
                 }
             }
+            if constexpr (requires { nopt.dsa_kv_host = true; }) {
+                if (opt.dsa_kv_host == 1) {
+                    nopt.dsa_kv_host = true;
+                }
+            }
+            if (!opt.ecfg.alloc_prefix_ring) {
+                nopt.prefix_kv_budget_gb = 0.0f;
+                nopt.prefix_ring_ram_mib = 0;
+            } else if (opt.prefix_ring_gib_explicit) {
+                if (opt.ecfg.prefix_ring_gib == 0) {
+                    nopt.prefix_kv_budget_gb = 0.0f;
+                    nopt.prefix_ring_ram_mib = 0;
+                } else {
+                    const double total_gib = static_cast<double>(opt.ecfg.prefix_ring_gib);
+                    const double kv_frac = std::clamp(double(opt.ecfg.prefix_kv_pct) / 100.0, 0.50, 0.92);
+                    nopt.prefix_kv_budget_gb = static_cast<float>(total_gib * kv_frac);
+                    nopt.prefix_ring_ram_mib = std::max<size_t>(
+                        64ULL, static_cast<size_t>(total_gib * (1.0 - kv_frac) * 1024.0));
+                }
+            }
+            if (!opt.ecfg.prefix_spill_dir.empty()) {
+                nopt.prefix_disk_spill_dir = opt.ecfg.prefix_spill_dir;
+            }
             engine.init(opt.model_dir, nopt);
 
             nemochonk::TekkenTokenizer tok;

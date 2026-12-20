@@ -3067,7 +3067,7 @@ void test_batch1_correctness_cpu() {
         const auto cli = hf::parse_serve_cli(5, argv_cli);
         check(cli.hot_file == "/tmp/nc.hot", "parse_serve_cli parses --hot-file cleanly");
 
-        // Settings registry recognizes all 9 new NemoChonk speedup env flags
+        // Settings registry recognizes all new NemoChonk speedup + Phase-4A env flags
         const char* new_flags[] = {
             "NEFON_NEMOCHONK_SPEC_MIN",
             "NEFON_NEMOCHONK_SPEC_CHAIN1",
@@ -3078,12 +3078,38 @@ void test_batch1_correctness_cpu() {
             "NEFON_NEMOCHONK_W2_SPARSITY_PROBE",
             "NEFON_NEMOCHONK_HOT_FILE",
             "NEFON_NEMOCHONK_XC_HALF",
+            "NEFON_NEMOCHONK_KV_HOST",
+            "NEFON_NEMOCHONK_IDX_INT4",
         };
         bool all_reg = true;
         for (const char* fn : new_flags) {
             if (hf::settings::find_spec(fn) == nullptr) all_reg = false;
         }
-        check(all_reg, "settings_registry registers all new NEFON_NEMOCHONK_* speedup flags");
+        check(all_reg, "settings_registry registers all new NEFON_NEMOCHONK_* speedup + Phase-4A flags");
+
+        // Phase-4A CLI flags: --dsa-kv-host, --no-dsa-kv-host, --prefix-ring-gib
+        const char* argv_p4a[] = {"nefon-serve", "--model", "/tmp/m", "--dsa-kv-host", "--prefix-ring-gib", "8"};
+        const auto cli_p4a = hf::parse_serve_cli(6, argv_p4a);
+        check(cli_p4a.dsa_kv_host == 1 && cli_p4a.prefix_ring_gib_explicit && cli_p4a.ecfg.prefix_ring_gib == 8,
+              "Phase-4A parse_serve_cli parses --dsa-kv-host & --prefix-ring-gib cleanly");
+
+        const char* argv_p4a_no[] = {"nefon-serve", "--model", "/tmp/m", "--no-dsa-kv-host", "--no-prefix-ring"};
+        const auto cli_p4a_no = hf::parse_serve_cli(5, argv_p4a_no);
+        check(cli_p4a_no.dsa_kv_host == 0 && !cli_p4a_no.ecfg.alloc_prefix_ring,
+              "Phase-4A parse_serve_cli parses --no-dsa-kv-host & --no-prefix-ring cleanly");
+
+        // Phase-4A WHT-128 INT4 row stride & 3-bucket MQA split regime check
+        check(dsa_idx_k_row_bytes_i4(128) == 72, "Phase-4A dsa_idx_k_row_bytes_i4(128) == 72 bytes (8B aligned, group-32 FP16 scales)");
+        std::vector<int> m1_splits, m4_splits;
+        for (int sel = 1; sel <= 2048; ++sel) {
+            const int s1 = compute_dsa_mqa_splits_bucketed(sel, 1, 256, 16);
+            const int s4 = compute_dsa_mqa_splits_bucketed(sel, 4, 256, 16);
+            if (m1_splits.empty() || m1_splits.back() != s1) m1_splits.push_back(s1);
+            if (m4_splits.empty() || m4_splits.back() != s4) m4_splits.push_back(s4);
+        }
+        check(m1_splits.size() == 3 && m1_splits[0] == 1 && m1_splits[1] == 16 && m1_splits[2] == 64 &&
+              m4_splits.size() == 3 && m4_splits[0] == 1 && m4_splits[1] == 4 && m4_splits[2] == 16,
+              "Phase-4A 3-bucket DSA MQA splits produce exactly 3 regimes {1,16,64} (M=1) and {1,4,16} (M=4)");
     }
 }
 

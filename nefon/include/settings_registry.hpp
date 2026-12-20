@@ -447,6 +447,10 @@ inline const std::vector<Spec>& registry() {
                        "Binary expert-cache persistence path (--hot-file)"),
         detail::mk_float("NEFON_NEMOCHONK_XC_HALF", "48.0", 1.0, 10000.0,
                          "Half-life in tokens for fast Tier-0 MoE expert cache decay"),
+        detail::mk_str("NEFON_NEMOCHONK_KV_HOST", "auto", "auto|0|1|off|on|false|true",
+                       "Zero-copy pinned host-RAM DSA+MTP KV cache (auto enables at >=131072 on EXL3)"),
+        detail::mk_str("NEFON_NEMOCHONK_IDX_INT4", "auto", "auto|0|1|off|on|false|true",
+                       "WHT-128 symmetric INT4 DSA indexer K cache (auto enables at >=131072 on EXL3)"),
     };
     return reg;
 }

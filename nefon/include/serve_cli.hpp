@@ -54,6 +54,8 @@ struct ServeCliOptions {
     float decensor_answer_strength = -1.0f;
     float decensor_threshold_scale = 1.0f;
     std::string hot_file;               // --hot-file: persist & preload Tier-0 hot MoE experts
+    int dsa_kv_host = -1;               // --dsa-kv-host / --no-dsa-kv-host: -1 = unset (auto)
+    bool prefix_ring_gib_explicit = false;
 
     // PolyStrata draft-head upgrades (MTP + DFlash-2); all opt-in, target verify untouched.
     std::string draft_vocab_file;       // --draft-vocab-file: curated draft rows (raw int32 IDs)
@@ -148,6 +150,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (!opt.hot_file.empty()) {
         setenv("NEFON_NEMOCHONK_HOT_FILE", opt.hot_file.c_str(), 1);
     }
+    if (opt.dsa_kv_host >= 0) {
+        set_i("NEFON_NEMOCHONK_KV_HOST", opt.dsa_kv_host);
+    }
 }
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
@@ -168,7 +173,10 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--model-id") opt.scfg.model_id = next();
         else if (a == "--device") { int d = std::stoi(next()); opt.ecfg.device_id = d; opt.scfg.device_id = d; }
         else if (a == "--no-prefix-ring") opt.ecfg.alloc_prefix_ring = false;
-        else if (a == "--prefix-ring-gib") opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--prefix-ring-gib") {
+            opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::stoull(next()));
+            opt.prefix_ring_gib_explicit = true;
+        }
         else if (a == "--prefix-ring-file") { opt.ecfg.prefix_ring_file = next(); opt.ecfg.alloc_prefix_ring = true; }
         else if (a == "--mmap-ngram") opt.ecfg.mmap_ngram = true;
         else if (a == "--prefix-kv-pct") {
@@ -406,6 +414,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.decensor_threshold_scale = f;
         }
         else if (a == "--hot-file") opt.hot_file = next();
+        else if (a == "--dsa-kv-host") opt.dsa_kv_host = 1;
+        else if (a == "--no-dsa-kv-host") opt.dsa_kv_host = 0;
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
             return opt;
@@ -452,6 +462,7 @@ inline void print_serve_usage() {
                 "       Runtime conditional decensoring (NemoChonk): [--decensor <map_dir_or_safetensors>] "
                 "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
                 "       Expert cache persistence (NemoChonk): [--hot-file <path> (= NEFON_NEMOCHONK_HOT_FILE)]\n"
+                "       Long-context VRAM savings (NemoChonk): [--dsa-kv-host | --no-dsa-kv-host (= NEFON_NEMOCHONK_KV_HOST)]\n"
                 "       Draft LM-head (PolyStrata, opt-in; the exact target output.weight is never modified):\n"
                 "       [--draft-vocab-file <draft_vocab.bin> (= NEFON_DRAFT_VOCAB_FILE)] "
                 "[--draft-head-q4 (= NEFON_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"

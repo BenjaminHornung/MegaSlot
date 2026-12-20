@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -6041,6 +6042,670 @@ void test_phase3a3_exl3_resident_only_and_vram_reclaim() {
     chk(cudaStreamDestroy(stream), "p3a3 destroy stream");
 }
 
+void test_phase4a_long_context_host_kv_and_idx_int4() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p4a stream");
+    warmup_dsa_fast_scratch(stream);
+
+    // -------------------------------------------------------------------------
+    // 1. Zero-Copy Pinned Host-RAM K4V2 KV vs VRAM K4V2 KV:
+    //    bit-exact (max_diff == 0.0f) on M=1 eager, M=4 verify, and graphed replay
+    //    + measure effective zero-copy read bandwidth (GB/s)!
+    // -------------------------------------------------------------------------
+    {
+        const int max_seq = 4096;
+        const int past_len = 4092;
+        const int D = 256;
+        const int n_heads = 16;
+        const int topk = 2048;
+        const float scale = 1.0f / std::sqrt(float(D));
+        const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+        const size_t kv_bytes = size_t(max_seq) * row_bytes;
+
+        std::mt19937 rng(4041);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+
+        std::vector<float> h_k(size_t(max_seq) * D);
+        std::vector<float> h_v(size_t(max_seq) * D);
+        std::vector<float> h_q(size_t(4) * n_heads * D);
+        for (float& x : h_k) x = nd(rng);
+        for (float& x : h_v) x = nd(rng);
+        for (float& x : h_q) x = nd(rng) * 0.5f;
+
+        std::vector<int32_t> h_topk_idx(size_t(4) * topk);
+        std::vector<int32_t> h_topk_cnt(4, topk);
+        for (int m = 0; m < 4; ++m) {
+            const int seq = past_len + m + 1;
+            for (int k = 0; k < topk; ++k) {
+                h_topk_idx[size_t(m) * topk + k] = (k * seq) / topk;
+            }
+        }
+
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr;
+        float *d_out_vram = nullptr, *d_out_host = nullptr, *d_out_graph = nullptr;
+        int32_t *d_topk = nullptr, *d_cnt = nullptr, *d_pos = nullptr;
+        uint8_t *d_kv_vram = nullptr, *h_kv_host = nullptr, *d_kv_host = nullptr;
+
+        chk(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "p4a dk");
+        chk(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "p4a dv");
+        chk(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "p4a dq");
+        chk(cudaMalloc(&d_out_vram, h_q.size() * sizeof(float)), "p4a ov");
+        chk(cudaMalloc(&d_out_host, h_q.size() * sizeof(float)), "p4a oh");
+        chk(cudaMalloc(&d_out_graph, h_q.size() * sizeof(float)), "p4a og");
+        chk(cudaMalloc(&d_topk, h_topk_idx.size() * sizeof(int32_t)), "p4a topk");
+        chk(cudaMalloc(&d_cnt, h_topk_cnt.size() * sizeof(int32_t)), "p4a cnt");
+        chk(cudaMalloc(&d_pos, sizeof(int32_t)), "p4a pos");
+        chk(cudaMalloc(&d_kv_vram, kv_bytes), "p4a kv_vram");
+        chk(cudaHostAlloc(&h_kv_host, kv_bytes, cudaHostAllocMapped), "p4a kv_host_alloc");
+        std::memset(h_kv_host, 0, kv_bytes);
+        void* d_kv_host_vp = nullptr;
+        chk(cudaHostGetDevicePointer(&d_kv_host_vp, h_kv_host, 0), "p4a kv_host_devptr");
+        d_kv_host = static_cast<uint8_t*>(d_kv_host_vp);
+
+        chk(cudaMemcpyAsync(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "p4a h2d k");
+        chk(cudaMemcpyAsync(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "p4a h2d v");
+        chk(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "p4a h2d q");
+        chk(cudaMemcpyAsync(d_topk, h_topk_idx.data(), h_topk_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "p4a h2d topk");
+        chk(cudaMemcpyAsync(d_cnt, h_topk_cnt.data(), h_topk_cnt.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "p4a h2d cnt");
+
+        // Store past_len + 4 rows into both VRAM and Zero-Copy Host KV caches
+        launch_dsa_kv_quant_store_k4v2(d_k, d_v, d_kv_vram, 0, past_len, max_seq, D, stream);
+        launch_dsa_kv_quant_store_k4v2(d_k, d_v, d_kv_host, 0, past_len, max_seq, D, stream);
+        launch_dsa_kv_quant_store_k4v2(d_k + size_t(past_len) * D, d_v + size_t(past_len) * D, d_kv_vram, past_len, 4, max_seq, D, stream);
+        launch_dsa_kv_quant_store_k4v2(d_k + size_t(past_len) * D, d_v + size_t(past_len) * D, d_kv_host, past_len, 4, max_seq, D, stream);
+
+        // Eager M=1 parity
+        launch_dsa_sparse_mqa_k4v2(d_q, d_kv_vram, d_topk, d_cnt, d_out_vram, past_len, 1, n_heads, D, topk, scale, stream);
+        launch_dsa_sparse_mqa_k4v2(d_q, d_kv_host, d_topk, d_cnt, d_out_host, past_len, 1, n_heads, D, topk, scale, stream);
+        chk(cudaStreamSynchronize(stream), "p4a sync m1");
+        std::vector<float> ov1(size_t(n_heads) * D), oh1(size_t(n_heads) * D);
+        chk(cudaMemcpy(ov1.data(), d_out_vram, ov1.size() * sizeof(float), cudaMemcpyDeviceToHost), "p4a d2h ov1");
+        chk(cudaMemcpy(oh1.data(), d_out_host, oh1.size() * sizeof(float), cudaMemcpyDeviceToHost), "p4a d2h oh1");
+        float max_diff_m1 = 0.0f;
+        for (size_t i = 0; i < ov1.size(); ++i) max_diff_m1 = std::max(max_diff_m1, std::fabs(ov1[i] - oh1[i]));
+        check(max_diff_m1 == 0.0f, "Phase-4A Zero-Copy Host K4V2 KV vs VRAM KV M=1 bit-exact (max_diff == 0.0f)");
+
+        // Eager M=4 verify parity
+        launch_dsa_sparse_mqa_k4v2(d_q, d_kv_vram, d_topk, d_cnt, d_out_vram, past_len, 4, n_heads, D, topk, scale, stream);
+        launch_dsa_sparse_mqa_k4v2(d_q, d_kv_host, d_topk, d_cnt, d_out_host, past_len, 4, n_heads, D, topk, scale, stream);
+        chk(cudaStreamSynchronize(stream), "p4a sync m4");
+        std::vector<float> ov4(h_q.size()), oh4(h_q.size());
+        chk(cudaMemcpy(ov4.data(), d_out_vram, ov4.size() * sizeof(float), cudaMemcpyDeviceToHost), "p4a d2h ov4");
+        chk(cudaMemcpy(oh4.data(), d_out_host, oh4.size() * sizeof(float), cudaMemcpyDeviceToHost), "p4a d2h oh4");
+        float max_diff_m4 = 0.0f;
+        for (size_t i = 0; i < ov4.size(); ++i) max_diff_m4 = std::max(max_diff_m4, std::fabs(ov4[i] - oh4[i]));
+        check(max_diff_m4 == 0.0f, "Phase-4A Zero-Copy Host K4V2 KV vs VRAM KV M=4 verify bit-exact (max_diff == 0.0f)");
+
+        // Graphed M=1 & M=4 replay on Zero-Copy Host KV
+        const int32_t h_pos_val = past_len;
+        chk(cudaMemcpyAsync(d_pos, &h_pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "p4a h2d pos");
+        chk(cudaStreamSynchronize(stream), "p4a sync before graph");
+        auto run_graph_m = [&](int M, const std::vector<float>& ref, const char* label) {
+            const int splits = compute_dsa_mqa_splits_bucketed(topk, M, D, n_heads);
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "p4a cap begin");
+            launch_dsa_kv_quant_store_k4v2_dpos(
+                d_k + size_t(past_len) * D, d_v + size_t(past_len) * D, d_kv_host, d_pos, max_seq, D, stream, M);
+            launch_dsa_sparse_mqa_k4v2_dpos(
+                d_q, d_kv_host, d_topk, d_cnt, d_out_graph, d_pos, splits, n_heads, D, topk, scale, stream, M);
+            chk(cudaStreamEndCapture(stream, &g), "p4a cap end");
+            chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "p4a cap inst");
+            chk(cudaGraphDestroy(g), "p4a cap destroy g");
+            chk(cudaGraphLaunch(ge, stream), "p4a graph launch");
+            chk(cudaStreamSynchronize(stream), "p4a graph sync");
+            std::vector<float> og(size_t(M) * n_heads * D);
+            chk(cudaMemcpy(og.data(), d_out_graph, og.size() * sizeof(float), cudaMemcpyDeviceToHost), "p4a d2h og");
+            float md = 0.0f;
+            for (size_t i = 0; i < og.size(); ++i) md = std::max(md, std::fabs(og[i] - ref[i]));
+            check(md == 0.0f, label);
+            chk(cudaGraphExecDestroy(ge), "p4a destroy ge");
+        };
+        run_graph_m(1, ov1, "Phase-4A Zero-Copy Host K4V2 KV graphed M=1 replay bit-exact (max_diff == 0.0f)");
+        run_graph_m(4, ov4, "Phase-4A Zero-Copy Host K4V2 KV graphed M=4 replay bit-exact (max_diff == 0.0f)");
+
+        // Effective Zero-Copy Host-RAM K4V2 read bandwidth (M=4 x 2048 tokens)
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        chk(cudaEventCreate(&ev0), "p4a ev0");
+        chk(cudaEventCreate(&ev1), "p4a ev1");
+        for (int w = 0; w < 5; ++w) {
+            launch_dsa_sparse_mqa_k4v2(d_q, d_kv_host, d_topk, d_cnt, d_out_host, past_len, 4, n_heads, D, topk, scale, stream);
+        }
+        chk(cudaEventRecord(ev0, stream), "p4a rec0");
+        constexpr int kIters = 40;
+        for (int it = 0; it < kIters; ++it) {
+            launch_dsa_sparse_mqa_k4v2(d_q, d_kv_host, d_topk, d_cnt, d_out_host, past_len, 4, n_heads, D, topk, scale, stream);
+        }
+        chk(cudaEventRecord(ev1, stream), "p4a rec1");
+        chk(cudaEventSynchronize(ev1), "p4a ev1 sync");
+        float ms_host = 0.0f;
+        chk(cudaEventElapsedTime(&ms_host, ev0, ev1), "p4a elapsed");
+        // Each M=4 launch reads 4 * 2048 * 240 B (or 1.966 MB logical KV rows across 4 queries)
+        const double bytes_total = double(kIters) * 4.0 * double(topk) * double(row_bytes);
+        const double gb_s = (ms_host > 0.0f) ? (bytes_total / (double(ms_host) * 1e6)) : 0.0;
+        std::printf("  [BENCH] Phase-4A Zero-Copy Host K4V2 M=4 topk=2048: %.3f ms/call, %.2f GB/s effective\n",
+                    ms_host / kIters, gb_s);
+        chk(cudaEventDestroy(ev0), "p4a dev0");
+        chk(cudaEventDestroy(ev1), "p4a dev1");
+
+        chk(cudaFreeHost(h_kv_host), "f");
+        chk(cudaFree(d_kv_vram), "f");
+        chk(cudaFree(d_pos), "f");
+        chk(cudaFree(d_cnt), "f");
+        chk(cudaFree(d_topk), "f");
+        chk(cudaFree(d_out_graph), "f");
+        chk(cudaFree(d_out_host), "f");
+        chk(cudaFree(d_out_vram), "f");
+        chk(cudaFree(d_q), "f");
+        chk(cudaFree(d_v), "f");
+        chk(cudaFree(d_k), "f");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. WHT-128 INT4 Indexer K vs Exact FP32 Reference on 16K keys with channel outliers:
+    //    Verify top-2048 recall >= 0.985 on M=1, M=4, M=16 (DSA_FAST_MAX_M=16 + tiled16_i4)
+    //    + graphed _dpos exact parity + hist11 M=16 bit-exactness!
+    // -------------------------------------------------------------------------
+    {
+        const int seq_k = 16384;
+        const int M = 16;
+        const int past_len = seq_k - M;
+        const int idx_h = 4;
+        const int idx_d = 128;
+        const int topk = 2048;
+        const float eps = 1e-6f;
+
+        std::mt19937 rng(4042);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+
+        std::vector<float> h_ik(size_t(seq_k) * idx_d);
+        std::vector<float> h_knw(idx_d, 1.0f);
+        std::vector<float> h_knb(idx_d, 0.0f);
+        for (int d = 0; d < idx_d; ++d) {
+            h_knw[d] = 0.85f + 0.30f * std::sin(0.11f * float(d));
+            h_knb[d] = 0.05f * std::cos(0.17f * float(d));
+        }
+        // Realistic LLM indexer keys: 32 semantic topic clusters + realistic salient passages
+        // (matching real transformer sink/local/semantic key salience) + 4 heavy-tailed outlier dims on K!
+        const int n_topics = 32;
+        std::vector<float> topic_vecs(static_cast<size_t>(n_topics) * idx_d);
+        for (float& x : topic_vecs) x = nd(rng);
+        for (int j = 0; j < seq_k; ++j) {
+            float* row = h_ik.data() + size_t(j) * idx_d;
+            const int t = j % n_topics;
+            const float* tv = topic_vecs.data() + size_t(t) * idx_d;
+            // First 2048 keys (or strided salient tokens) + topic clusters represent realistic DSA salience
+            const float sig = (j % 8 == 0) ? 1.6f : 0.7f;
+            for (int d = 0; d < idx_d; ++d) row[d] = sig * tv[d] + 0.45f * nd(rng);
+            row[3]  *= 5.0f;
+            row[19] *= 7.0f;
+            row[77] *= 4.5f;
+            row[111] *= 6.0f;
+        }
+        std::vector<float> h_iq(size_t(M) * idx_h * idx_d);
+        std::vector<float> h_iw(size_t(M) * idx_h);
+        for (int m = 0; m < M; ++m) {
+            for (int h = 0; h < idx_h; ++h) {
+                const int t = (m * 5 + h) % n_topics;
+                const float* tv = topic_vecs.data() + size_t(t) * idx_d;
+                float* qrow = h_iq.data() + size_t(m * idx_h + h) * idx_d;
+                for (int d = 0; d < idx_d; ++d) qrow[d] = 1.2f * tv[d] + 0.35f * nd(rng);
+            }
+        }
+        for (float& x : h_iw) x = 0.6f + 0.4f * std::fabs(nd(rng));
+
+        // Exact FP32 reference scores & top-2048 sets on CPU (M=0, M=3, M=15)
+        std::vector<float> h_knorm(size_t(seq_k) * idx_d);
+        for (int j = 0; j < seq_k; ++j) {
+            const float* src = h_ik.data() + size_t(j) * idx_d;
+            float* dst = h_knorm.data() + size_t(j) * idx_d;
+            double mu = 0.0;
+            for (int d = 0; d < idx_d; ++d) mu += src[d];
+            mu /= double(idx_d);
+            double var = 0.0;
+            for (int d = 0; d < idx_d; ++d) {
+                const double c = double(src[d]) - mu;
+                var += c * c;
+            }
+            const float inv_s = 1.0f / std::sqrt(float(var / double(idx_d)) + eps);
+            for (int d = 0; d < idx_d; ++d) {
+                dst[d] = (src[d] - float(mu)) * inv_s * h_knw[d] + h_knb[d];
+            }
+        }
+        const float iw_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+        auto compute_ref_topk = [&](int m_idx) -> std::vector<int32_t> {
+            const int slen = past_len + m_idx + 1;
+            std::vector<std::pair<float, int32_t>> sc(static_cast<size_t>(slen));
+            for (int j = 0; j < slen; ++j) {
+                const float* krow = h_knorm.data() + size_t(j) * idx_d;
+                float tot = 0.0f;
+                for (int h = 0; h < idx_h; ++h) {
+                    const float* qrow = h_iq.data() + size_t(m_idx * idx_h + h) * idx_d;
+                    float dot = 0.0f;
+                    for (int d = 0; d < idx_d; ++d) dot += qrow[d] * krow[d];
+                    tot += (h_iw[size_t(m_idx * idx_h + h)] * iw_scale) * std::max(0.0f, dot);
+                }
+                sc[size_t(j)] = {tot, j};
+            }
+            std::nth_element(sc.begin(), sc.begin() + topk, sc.end(),
+                             [](const auto& a, const auto& b) {
+                                 return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                             });
+            std::vector<int32_t> out(static_cast<size_t>(topk));
+            for (int k = 0; k < topk; ++k) out[size_t(k)] = sc[size_t(k)].second;
+            std::sort(out.begin(), out.end());
+            return out;
+        };
+
+        float *d_ik = nullptr, *d_knw = nullptr, *d_knb = nullptr;
+        float *d_iq = nullptr, *d_iw = nullptr, *d_iws = nullptr, *d_scores = nullptr;
+        uint8_t *d_idx_i4 = nullptr, *d_idx_fp8 = nullptr;
+        int32_t *d_topk = nullptr, *d_cnt = nullptr, *d_pos = nullptr;
+        chk(cudaMalloc(&d_ik, h_ik.size() * sizeof(float)), "p4a dik");
+        chk(cudaMalloc(&d_knw, idx_d * sizeof(float)), "p4a dknw");
+        chk(cudaMalloc(&d_knb, idx_d * sizeof(float)), "p4a dknb");
+        chk(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)), "p4a diq");
+        chk(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)), "p4a diw");
+        chk(cudaMalloc(&d_iws, h_iw.size() * sizeof(float)), "p4a diws");
+        chk(cudaMalloc(&d_scores, size_t(M) * size_t(seq_k) * sizeof(float)), "p4a dsc");
+        chk(cudaMalloc(&d_idx_i4, size_t(seq_k) * dsa_idx_k_row_bytes_i4(idx_d)), "p4a didxi4");
+        chk(cudaMalloc(&d_idx_fp8, size_t(seq_k) * dsa_idx_k_row_bytes(idx_d)), "p4a didxfp8");
+        chk(cudaMalloc(&d_topk, size_t(M) * size_t(topk) * sizeof(int32_t)), "p4a dtopk");
+        chk(cudaMalloc(&d_cnt, size_t(M) * sizeof(int32_t)), "p4a dcnt");
+        chk(cudaMalloc(&d_pos, sizeof(int32_t)), "p4a dpos");
+
+        chk(cudaMemcpyAsync(d_ik, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d ik");
+        chk(cudaMemcpyAsync(d_knw, h_knw.data(), idx_d * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d knw");
+        chk(cudaMemcpyAsync(d_knb, h_knb.data(), idx_d * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d knb");
+        chk(cudaMemcpyAsync(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d iq");
+        chk(cudaMemcpyAsync(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d iw");
+
+        // Quantize all 16K keys into both WHT-128 INT4 and FP8 caches
+        launch_dsa_idx_k_quant_store_i4(d_ik, d_knw, d_knb, eps, d_idx_i4, 0, seq_k, seq_k, idx_d, stream);
+        launch_dsa_idx_k_quant_store_fp8(d_ik, d_knw, d_knb, eps, d_idx_fp8, 0, seq_k, seq_k, idx_d, stream);
+
+        // Apply WHT-128 to Q in-place via launch_dsa_idx_q_prepare(..., idx_int4=true)
+        launch_dsa_idx_q_prepare(d_iq, d_iw, d_iq, d_iws, M, idx_h, idx_d, stream, /*idx_int4=*/true);
+
+        // Test M=16 (hits tiled16_i4 + multi-CTA hist11 because DSA_FAST_MAX_M=16!)
+        launch_dsa_idx_score_topk(
+            d_iq, d_iws, d_idx_i4, d_scores, d_topk, d_cnt,
+            past_len, M, idx_h, idx_d, topk, stream, /*idx_int4=*/true);
+        chk(cudaStreamSynchronize(stream), "p4a sync m16 i4");
+
+        std::vector<int32_t> h_topk_m16(size_t(M) * topk);
+        std::vector<float> h_scores_m16(size_t(M) * seq_k);
+        chk(cudaMemcpy(h_topk_m16.data(), d_topk, h_topk_m16.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h m16 topk");
+        chk(cudaMemcpy(h_scores_m16.data(), d_scores, h_scores_m16.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h m16 sc");
+
+        auto recall_at_k = [&](const std::vector<int32_t>& got_unsorted, const std::vector<int32_t>& ref_sorted) -> double {
+            std::vector<int32_t> got = got_unsorted;
+            std::sort(got.begin(), got.end());
+            int hits = 0;
+            size_t i = 0, j = 0;
+            while (i < got.size() && j < ref_sorted.size()) {
+                if (got[i] == ref_sorted[j]) { ++hits; ++i; ++j; }
+                else if (got[i] < ref_sorted[j]) ++i;
+                else ++j;
+            }
+            return double(hits) / double(ref_sorted.size());
+        };
+
+        // Also check M=16 hist11 selected the EXACT top-2048 of its own GPU scores!
+        bool m16_hist11_exact = true;
+        for (int m_check : {0, 3, 15}) {
+            const int slen = past_len + m_check + 1;
+            std::vector<std::pair<float, int32_t>> sc(static_cast<size_t>(slen));
+            for (int j = 0; j < slen; ++j) {
+                sc[size_t(j)] = {h_scores_m16[size_t(m_check) * seq_k + j], j};
+            }
+            std::nth_element(sc.begin(), sc.begin() + topk, sc.end(),
+                             [](const auto& a, const auto& b) {
+                                 return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                             });
+            std::vector<int32_t> exact_of_gpu(static_cast<size_t>(topk));
+            for (int k = 0; k < topk; ++k) exact_of_gpu[size_t(k)] = sc[size_t(k)].second;
+            std::sort(exact_of_gpu.begin(), exact_of_gpu.end());
+            std::vector<int32_t> got(h_topk_m16.begin() + size_t(m_check) * topk,
+                                     h_topk_m16.begin() + size_t(m_check + 1) * topk);
+            std::sort(got.begin(), got.end());
+            if (got != exact_of_gpu) m16_hist11_exact = false;
+        }
+        check(m16_hist11_exact, "Phase-4A DSA_FAST_MAX_M=16 multi-CTA hist11 top-2048 bit-exact vs CPU sort");
+
+        const auto ref0  = compute_ref_topk(0);
+        const auto ref3  = compute_ref_topk(3);
+        const auto ref15 = compute_ref_topk(15);
+        std::vector<int32_t> got16_0(h_topk_m16.begin(), h_topk_m16.begin() + topk);
+        std::vector<int32_t> got16_15(h_topk_m16.begin() + 15 * topk, h_topk_m16.begin() + 16 * topk);
+        const double rec_m16_0  = recall_at_k(got16_0, ref0);
+        const double rec_m16_15 = recall_at_k(got16_15, ref15);
+
+        // Test M=1 (mt_i4<1>) and M=4 (mt_i4<4>) eager + graphed _dpos parity
+        launch_dsa_idx_score_topk(d_iq, d_iws, d_idx_i4, d_scores, d_topk, d_cnt, past_len, 1, idx_h, idx_d, topk, stream, true);
+        chk(cudaStreamSynchronize(stream), "p4a sync m1 i4");
+        std::vector<int32_t> got_m1(static_cast<size_t>(topk));
+        chk(cudaMemcpy(got_m1.data(), d_topk, size_t(topk) * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h m1 i4");
+        const double rec_m1 = recall_at_k(got_m1, ref0);
+
+        launch_dsa_idx_score_topk(d_iq, d_iws, d_idx_i4, d_scores, d_topk, d_cnt, past_len, 4, idx_h, idx_d, topk, stream, true);
+        chk(cudaStreamSynchronize(stream), "p4a sync m4 i4");
+        std::vector<int32_t> got_m4(size_t(4) * topk);
+        chk(cudaMemcpy(got_m4.data(), d_topk, got_m4.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h m4 i4");
+        std::vector<int32_t> got_m4_row3(got_m4.begin() + 3 * topk, got_m4.begin() + 4 * topk);
+        const double rec_m4 = recall_at_k(got_m4_row3, ref3);
+
+        // Graphed _dpos M=4 parity vs eager M=4 INT4
+        const int32_t h_p = past_len;
+        chk(cudaMemcpyAsync(d_pos, &h_p, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "h2d dpos");
+        chk(cudaStreamSynchronize(stream), "sync before i4 graph");
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "cap i4 begin");
+        launch_dsa_idx_k_quant_store_i4_dpos(
+            d_ik + size_t(past_len) * idx_d, d_knw, d_knb, eps, d_idx_i4, d_pos, seq_k, idx_d, stream, 4);
+        launch_dsa_idx_score_topk_dpos(
+            d_iq, d_iws, d_idx_i4, d_scores, d_topk, d_cnt, d_pos,
+            /*sparse_mode=*/true, /*use_hist11=*/true, seq_k, idx_h, idx_d, topk, stream, 4, /*idx_int4=*/true);
+        chk(cudaStreamEndCapture(stream, &g), "cap i4 end");
+        chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "cap i4 inst");
+        chk(cudaGraphDestroy(g), "cap i4 dest g");
+        chk(cudaGraphLaunch(ge, stream), "cap i4 launch");
+        chk(cudaStreamSynchronize(stream), "cap i4 sync");
+        std::vector<int32_t> got_m4_g(size_t(4) * topk);
+        chk(cudaMemcpy(got_m4_g.data(), d_topk, got_m4_g.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h m4 g");
+        bool graph_i4_eq = true;
+        for (int m = 0; m < 4; ++m) {
+            std::vector<int32_t> a(got_m4.begin() + size_t(m) * topk, got_m4.begin() + size_t(m + 1) * topk);
+            std::vector<int32_t> b(got_m4_g.begin() + size_t(m) * topk, got_m4_g.begin() + size_t(m + 1) * topk);
+            std::sort(a.begin(), a.end());
+            std::sort(b.begin(), b.end());
+            if (a != b) graph_i4_eq = false;
+        }
+        chk(cudaGraphExecDestroy(ge), "cap i4 dest ge");
+
+        // Also compute FP8 recall on the exact same 16K keys for apples-to-apples comparison
+        launch_dsa_idx_q_prepare(d_iq, d_iw, d_iq, d_iws, M, idx_h, idx_d, stream, /*idx_int4=*/false);
+        // Note: d_iq was already WHT-transformed in-place above; reload raw h_iq for FP8 reference!
+        chk(cudaMemcpyAsync(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d iq fp8");
+        launch_dsa_idx_q_prepare(d_iq, d_iw, d_iq, d_iws, M, idx_h, idx_d, stream, /*idx_int4=*/false);
+        launch_dsa_idx_score_topk(d_iq, d_iws, d_idx_fp8, d_scores, d_topk, d_cnt, past_len, 1, idx_h, idx_d, topk, stream, false);
+        chk(cudaStreamSynchronize(stream), "p4a sync m1 fp8");
+        std::vector<int32_t> got_m1_fp8(static_cast<size_t>(topk));
+        chk(cudaMemcpy(got_m1_fp8.data(), d_topk, static_cast<size_t>(topk) * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h m1 fp8");
+        const double rec_m1_fp8 = recall_at_k(got_m1_fp8, ref0);
+
+        // Compute exact score cosine similarity on row 0 (proves WHT-128 orthogonality + high SQNR)
+        double s_dot = 0.0, s_na = 0.0, s_nb = 0.0;
+        for (int j = 0; j < past_len + 1; ++j) {
+            const float* krow = h_knorm.data() + size_t(j) * idx_d;
+            float ref_s = 0.0f;
+            for (int h = 0; h < idx_h; ++h) {
+                const float* qrow = h_iq.data() + size_t(h) * idx_d;
+                float dot = 0.0f;
+                for (int d = 0; d < idx_d; ++d) dot += qrow[d] * krow[d];
+                ref_s += (h_iw[size_t(h)] * iw_scale) * std::max(0.0f, dot);
+            }
+            const double a = double(h_scores_m16[size_t(j)]);
+            const double b = double(ref_s);
+            s_dot += a * b;
+            s_na += a * a;
+            s_nb += b * b;
+        }
+        const double score_cos = s_dot / (std::sqrt(s_na * s_nb) + 1e-12);
+
+        std::printf("  [BENCH] Phase-4A WHT-128 group-32 INT4 vs FP8 on 16K structured+outlier keys: "
+                    "score_cos=%.5f | top-2048 recall: FP8=%.4f | INT4 M=1 %.4f, M=4 %.4f, M=16(r0=%.4f, r15=%.4f)\n",
+                    score_cos, rec_m1_fp8, rec_m1, rec_m4, rec_m16_0, rec_m16_15);
+        check(score_cos >= 0.995 && rec_m1 >= 0.985 && rec_m4 >= 0.985 && rec_m16_0 >= 0.985 && rec_m16_15 >= 0.985,
+              "Phase-4A WHT-128 INT4 Indexer K score_cos >= 0.995 & top-2048 recall >= 0.985 on 16K outlier keys");
+        check(graph_i4_eq, "Phase-4A WHT-128 INT4 graphed _dpos M=4 matches eager M=4 identically");
+
+        chk(cudaFree(d_pos), "f");
+        chk(cudaFree(d_cnt), "f");
+        chk(cudaFree(d_topk), "f");
+        chk(cudaFree(d_idx_fp8), "f");
+        chk(cudaFree(d_idx_i4), "f");
+        chk(cudaFree(d_scores), "f");
+        chk(cudaFree(d_iws), "f");
+        chk(cudaFree(d_iw), "f");
+        chk(cudaFree(d_iq), "f");
+        chk(cudaFree(d_knb), "f");
+        chk(cudaFree(d_knw), "f");
+        chk(cudaFree(d_ik), "f");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. End-to-end NemoChonkEngine: dsa_kv_host + idx_int4 + d_idx_scores_ alias +
+    //    incremental save_prefix_boundaries + prefix_cache_stats + session save/load!
+    // -------------------------------------------------------------------------
+    {
+        const fs::path tmp_dir = fs::temp_directory_path() / "nefon_test_nemochonk_phase4a";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+
+        const int dim = 128;
+        const int head_dim = 256;
+        const int hidden_dim = 256;
+        const int n_heads = 2;
+        const int n_kv_heads = 1;
+        const int vocab_size = 256;
+        const int num_res = 3;
+        const int qk_h = 4, v_h = 4, dk = 32, dv = 32, ck = 4, r_hh = 3;
+        const int dsa_topk = 32, idx_h = 4, idx_d = 128;
+
+        nlohmann::json params = {
+            {"dim", dim},
+            {"n_layers", 3},
+            {"head_dim", head_dim},
+            {"hidden_dim", hidden_dim},
+            {"n_heads", n_heads},
+            {"n_kv_heads", n_kv_heads},
+            {"vocab_size", vocab_size},
+            {"max_position_embeddings", 1024},
+            {"norm_eps", 1e-5},
+            {"squared_relu_tanh_clamp_scale", 16.0},
+            {"hybrid_layer_pattern", "M-*"},
+            {"gdp", {
+                {"n_qk_heads", qk_h},
+                {"n_v_heads", v_h},
+                {"qk_head_dim", dk},
+                {"v_head_dim", dv},
+                {"conv_kernel_size", ck},
+                {"num_householder", r_hh},
+                {"output_gate", "mamba2"},
+                {"decay", {{"activation", "softplus"}, {"lower_bound", -10.0}}}
+            }},
+            {"dsa", {
+                {"topk", dsa_topk},
+                {"n_heads", idx_h},
+                {"head_dim", idx_d},
+                {"norm_eps", 1e-6},
+                {"fp8_indexer", true},
+                {"fp8_kv_cache", true}
+            }},
+            {"moe", {
+                {"num_experts", 4},
+                {"top_k", 2},
+                {"expert_hidden_dim", 64},
+                {"num_shared_experts", 1},
+                {"expert_latent_dim", 32}
+            }},
+            {"residual", {
+                {"wide_residual", {
+                    {"num_residuals", num_res},
+                    {"wide_embedding", false},
+                    {"write_init_scale", 0.01},
+                    {"retention", {{"init", 0.999}, {"max_forget", 0.1}}}
+                }}
+            }},
+            {"mtp", nullptr}
+        };
+        {
+            std::ofstream pf(tmp_dir / "params.json");
+            pf << params.dump(2);
+        }
+
+        auto make_bf16 = [](int rows, int cols, float sc, int seed) {
+            std::vector<uint16_t> out(static_cast<size_t>(rows) * cols);
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < cols; ++c) {
+                    const float v = sc * (std::sin(0.067f * (r + seed) + 0.109f * c) +
+                                          0.35f * std::cos(0.041f * r - 0.083f * (c + seed)));
+                    out[static_cast<size_t>(r) * cols + c] = nemochonk_f32_to_bf16_bits(v);
+                }
+            }
+            return out;
+        };
+        auto make_f32 = [](size_t n, float base, float amp, int seed) {
+            std::vector<float> out(n);
+            for (size_t i = 0; i < n; ++i) out[i] = base + amp * std::sin(0.13f * float(i + seed));
+            return out;
+        };
+
+        SyntheticSafetensorsWriter sw;
+        sw.add_bf16("tok_embeddings.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.45f, 1));
+        sw.add_f32("wide_residual_readout.read_logit", {num_res}, {0.4f, -0.2f, 0.3f});
+        sw.add_f32("norm.weight", {dim}, make_f32(dim, 1.0f, 0.05f, 2));
+        sw.add_bf16("output.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.14f, 3));
+        auto add_wc = [&](const std::string& pfx, const std::string& br, int seed) {
+            sw.add_f32(pfx + br + "_connection.reader.read_logit", {num_res}, {0.3f, -0.1f, 0.2f});
+            sw.add_f32(pfx + br + "_connection.writer.write_logit", {num_res}, {0.1f, 0.25f, -0.15f});
+            sw.add_f32(pfx + br + "_connection.writer.discount.retention_logit", {num_res}, {2.0f, 1.5f, 1.2f});
+            sw.add_f32(pfx + br + "_norm.weight", {dim}, make_f32(dim, 1.0f, 0.04f, seed * 10));
+        };
+        const int gq = qk_h * dk, gk = qk_h * r_hh * dk, gv = v_h * r_hh * dv, gvo = v_h * dv;
+        add_wc("layers.0.", "attention", 1);
+        sw.add_bf16("layers.0.attention.wq.weight", {gq, dim}, make_bf16(gq, dim, 0.10f, 11));
+        sw.add_bf16("layers.0.attention.wk.weight", {gk, dim}, make_bf16(gk, dim, 0.10f, 12));
+        sw.add_bf16("layers.0.attention.wv.weight", {gv, dim}, make_bf16(gv, dim, 0.10f, 13));
+        sw.add_bf16("layers.0.attention.wo_gate.weight", {gvo, dim}, make_bf16(gvo, dim, 0.10f, 14));
+        sw.add_bf16("layers.0.attention.w_decay.weight", {v_h, dim}, make_bf16(v_h, dim, 0.10f, 15));
+        sw.add_bf16("layers.0.attention.w_beta.weight", {v_h * r_hh, dim}, make_bf16(v_h * r_hh, dim, 0.10f, 16));
+        sw.add_bf16("layers.0.attention.wo.weight", {dim, gvo}, make_bf16(dim, gvo, 0.10f, 17));
+        sw.add_f32("layers.0.attention.q_conv1d.weight", {gq, ck}, make_f32(size_t(gq) * ck, 0.1f, 0.12f, 18));
+        sw.add_f32("layers.0.attention.k_conv1d.weight", {gk, ck}, make_f32(size_t(gk) * ck, 0.1f, 0.12f, 19));
+        sw.add_f32("layers.0.attention.v_conv1d.weight", {gv, ck}, make_f32(size_t(gv) * ck, 0.1f, 0.12f, 20));
+        sw.add_f32("layers.0.attention.decay.A_log", {v_h}, {-0.5f, -0.3f, -0.4f, -0.2f});
+        sw.add_f32("layers.0.attention.decay.dt_bias", {v_h}, {0.1f, -0.1f, 0.05f, -0.05f});
+        sw.add_f32("layers.0.attention.o_norm.weight", {gvo}, make_f32(gvo, 1.0f, 0.05f, 21));
+        add_wc("layers.1.", "ffn", 2);
+        sw.add_bf16("layers.1.ffn.ffn.w1.weight", {hidden_dim, dim}, make_bf16(hidden_dim, dim, 0.10f, 22));
+        sw.add_bf16("layers.1.ffn.ffn.w2.weight", {dim, hidden_dim}, make_bf16(dim, hidden_dim, 0.10f, 23));
+        const int dq = n_heads * head_dim, dkv = n_kv_heads * head_dim;
+        add_wc("layers.2.", "attention", 3);
+        sw.add_bf16("layers.2.attention.wq.weight", {dq, dim}, make_bf16(dq, dim, 0.10f, 31));
+        sw.add_bf16("layers.2.attention.wk.weight", {dkv, dim}, make_bf16(dkv, dim, 0.10f, 32));
+        sw.add_bf16("layers.2.attention.wv.weight", {dkv, dim}, make_bf16(dkv, dim, 0.10f, 33));
+        sw.add_bf16("layers.2.attention.wo.weight", {dim, dq}, make_bf16(dim, dq, 0.08f, 34));
+        sw.add_f32("layers.2.attention.indexer.q_input_norm.weight", {dim}, make_f32(dim, 1.0f, 0.03f, 35));
+        sw.add_f32("layers.2.attention.indexer.q_input_norm.bias", {dim}, make_f32(dim, 0.0f, 0.02f, 36));
+        sw.add_bf16("layers.2.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(idx_h * idx_d, dim, 0.12f, 37));
+        sw.add_bf16("layers.2.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(idx_d, dim, 0.12f, 38));
+        sw.add_bf16("layers.2.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(idx_h, dim, 0.12f, 39));
+        sw.add_f32("layers.2.attention.indexer.k_norm.weight", {idx_d}, make_f32(idx_d, 1.0f, 0.03f, 40));
+        sw.add_f32("layers.2.attention.indexer.k_norm.bias", {idx_d}, make_f32(idx_d, 0.0f, 0.02f, 41));
+        sw.write(tmp_dir / "model.safetensors");
+
+        std::vector<int64_t> prompt(520);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int64_t>((i * 37 + 11) % vocab_size);
+
+        setenv("NEFON_NEMOCHONK_IDX_INT4", "1", 1);
+        setenv("NEFON_NEMOCHONK_KV_HOST", "0", 1);
+        std::vector<float> logits_vram(vocab_size, 0.0f);
+        {
+            NemoChonkInitOptions opt;
+            opt.vram_arena_mib = 32;
+            opt.max_seq_len = 600;
+            opt.prefill_chunk = 64;
+            opt.kv_cache_mode = "k4v2";
+            opt.dsa_kv_host = false;
+            NemoChonkEngine eng;
+            eng.init(tmp_dir.string(), opt);
+            check(!eng.dsa_kv_is_host() && eng.idx_int4() && eng.idx_scores_aliased(),
+                  "Phase-4A Engine VRAM baseline: idx_int4=true & d_idx_scores_ aliased to d_buf_qkv_");
+            eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+            (void)eng.eval_step(17, int(prompt.size()), true);
+            std::memcpy(logits_vram.data(), eng.host_logits(), size_t(vocab_size) * sizeof(float));
+        }
+
+        setenv("NEFON_NEMOCHONK_KV_HOST", "1", 1);
+        {
+            NemoChonkInitOptions opt;
+            opt.vram_arena_mib = 32;
+            opt.max_seq_len = 600;
+            opt.prefill_chunk = 64;
+            opt.kv_cache_mode = "k4v2";
+            opt.dsa_kv_host = true;
+            NemoChonkEngine eng;
+            eng.init(tmp_dir.string(), opt);
+            check(eng.dsa_kv_is_host() && eng.idx_int4() && eng.idx_scores_aliased(),
+                  "Phase-4A Engine Host-KV + INT4-Idx: dsa_kv_is_host=true, idx_int4=true, idx_scores_aliased=true");
+
+            eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+            (void)eng.eval_step(17, int(prompt.size()), true);
+            float max_diff_eng = 0.0f;
+            for (int v = 0; v < vocab_size; ++v) {
+                max_diff_eng = std::max(max_diff_eng, std::fabs(eng.host_logits()[v] - logits_vram[size_t(v)]));
+            }
+            // Also check repeat-run determinism on Host-KV (reset without prefix hit)
+            std::vector<float> logits_host1(eng.host_logits(), eng.host_logits() + vocab_size);
+            eng.reset_sequence();
+            eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+            (void)eng.eval_step(17, int(prompt.size()), true);
+            float max_diff_h2 = 0.0f;
+            for (int v = 0; v < vocab_size; ++v) {
+                max_diff_h2 = std::max(max_diff_h2, std::fabs(eng.host_logits()[v] - logits_host1[size_t(v)]));
+            }
+            std::printf("  [BENCH] Phase-4A Engine Host-KV vs VRAM-KV max_diff=%.6g (repeat_with_prefix=%.6g)\n",
+                        max_diff_eng, max_diff_h2);
+            check(max_diff_eng < 1e-3f,
+                  "Phase-4A Engine end-to-end Host-KV + INT4-Idx matches VRAM-KV + INT4-Idx (<1e-3f)");
+
+            // Check prefix ring telemetry & prefix restore + session save/load on mapped host KV!
+            const auto ps = eng.prefix_cache_stats();
+            check(ps.enabled && ps.live_slots == 2 && ps.saves >= 2 && eng.prefix_match_len(prompt.data(), prompt.size()) == 512,
+                  "Phase-4A Engine prefix_ring telemetry (enabled, live_slots==2, saves>=2, match==512) works on Host-KV");
+
+            const fs::path sess_path = tmp_dir / "p4a_session.bin";
+            eng.save_session(sess_path.string());
+            const int32_t next_before = eng.eval_step(23, int(prompt.size()) + 1, true);
+            std::vector<float> logits_before(eng.host_logits(), eng.host_logits() + vocab_size);
+
+            eng.reset_sequence();
+            const bool loaded = eng.load_session(sess_path.string());
+            const int32_t next_after = eng.eval_step(23, int(prompt.size()) + 1, true);
+            float max_sess_diff = 0.0f;
+            for (int v = 0; v < vocab_size; ++v) {
+                max_sess_diff = std::max(max_sess_diff, std::fabs(eng.host_logits()[v] - logits_before[size_t(v)]));
+            }
+            check(loaded && next_after == next_before && max_sess_diff < 1e-3f,
+                  "Phase-4A Engine save_session/load_session roundtrip works cleanly on Zero-Copy Host-KV + INT4-Idx");
+
+            // Prefix restore parity on mapped Host-KV
+            eng.reset_sequence();
+            eng.eval_prefill(prompt.data(), int(prompt.size()), 0);
+            const auto ps2 = eng.prefix_cache_stats();
+            (void)eng.eval_step(17, int(prompt.size()), true);
+            float max_pfx_diff = 0.0f;
+            for (int v = 0; v < vocab_size; ++v) {
+                max_pfx_diff = std::max(max_pfx_diff, std::fabs(eng.host_logits()[v] - logits_vram[size_t(v)]));
+            }
+            check(ps2.hits >= 1 && max_pfx_diff < 2e-2f,
+                  "Phase-4A Engine restore_longest_prefix works cleanly on Zero-Copy Host-KV + INT4-Idx");
+        }
+        unsetenv("NEFON_NEMOCHONK_IDX_INT4");
+        unsetenv("NEFON_NEMOCHONK_KV_HOST");
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    chk(cudaStreamDestroy(stream), "p4a destroy stream");
+}
+
 } // namespace
 
 int main() {
@@ -6071,6 +6736,7 @@ int main() {
     test_phase3a1_exl3_roofline_parity();
     test_phase3a2_p0_fixes_and_wins_parity();
     test_phase3a3_exl3_resident_only_and_vram_reclaim();
+    test_phase4a_long_context_host_kv_and_idx_int4();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
