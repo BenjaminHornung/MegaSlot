@@ -76,6 +76,21 @@ void launch_mg_rmsnorm_res_add_norm(
     int M, int H, float eps,
     cudaStream_t stream);
 
+void launch_mg_rmsnorm_res_add_norm_i8(
+    float* residual, const float* x, const float* w_post, const float* w_next,
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    int M, int H, float eps, cudaStream_t stream);
+
+void launch_mg_rmsnorm_res_add_norm_bf16(
+    float* residual, const float* x, const float* w_post, const float* w_next,
+    __nv_bfloat16* out_bf16, int M, int H, float eps, cudaStream_t stream);
+
+void launch_mg_rmsnorm_res_add_norm_f16(
+    float* residual, const float* x, const float* w_post, const float* w_next,
+    __half* out_f16, int M, int H, float eps, cudaStream_t stream);
+
+void launch_mg_silu_mul_f16_in(const __half* gate, const __half* up, __half* out, size_t n, cudaStream_t stream);
+
 // Per-head Q RMSNorm + optional RoPE (for SWA local layers; global layers are NoPE).
 // If `d_past_len != nullptr`, reads past_len from device memory (for Graph capture).
 void launch_mg_q_norm_rope(

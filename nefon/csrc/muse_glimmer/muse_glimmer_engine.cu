@@ -1084,7 +1084,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
         const auto& lw = layers_[size_t(l)];
         if (do_prof) cudaEventRecord(ev0, stream_);
 
-        const bool use_q8in = (M >= 4 && M <= 16 && (H & 255) == 0 &&
+        const bool use_q8in = (M >= 2 && M <= 16 && (H & 255) == 0 &&
                                lw.wq.type == uint32_t(GgmlType::Q4_K) &&
                                lw.wgate.type == uint32_t(GgmlType::Q4_K) &&
                                lw.wk.type == uint32_t(GgmlType::Q4_K) &&
@@ -1294,13 +1294,13 @@ int32_t MuseGlimmerEngine::forward_chunk(
                 }
             }
         }
-        launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_attn_norm, M, H, cfg_.rms_norm_eps, stream_);
         if (do_prof) cudaEventRecord(ev3, stream_);
 
         if (use_q8in && lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) &&
             lw.ffn_up.type == uint32_t(GgmlType::Q4_K) && lw.ffn_down.type == uint32_t(GgmlType::Q4_K) &&
             (FF & 255) == 0) {
-            launch_mg_rmsnorm_i8(d_x_, lw.ffn_norm, d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_);
+            launch_mg_rmsnorm_res_add_norm_i8(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
+                                              d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_);
             if (ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                     d_y_i8_, d_y_scale_, d_y_sum_, M, FF, H, stream_)) {
@@ -1319,7 +1319,8 @@ int32_t MuseGlimmerEngine::forward_chunk(
             }
         } else if (M >= 16 && lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) &&
             lw.ffn_up.type == uint32_t(GgmlType::Q4_K) && (H & 63) == 0) {
-            launch_mg_rmsnorm_bf16(d_x_, lw.ffn_norm, d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_);
+            launch_mg_rmsnorm_res_add_norm_bf16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
+                                                d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_);
             if (ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, M, FF, H, stream_)) {
                 if (do_prof) cudaEventRecord(ev4, stream_);
@@ -1335,12 +1336,16 @@ int32_t MuseGlimmerEngine::forward_chunk(
                                            d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
             }
         } else if (is_exl3_) {
-            launch_mg_rmsnorm_f16(d_x_, lw.ffn_norm, d_exl3_x_f16_, M, H, cfg_.rms_norm_eps, stream_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, d_ffn_gate_, nullptr, M, stream_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, d_ffn_up_, nullptr, M, stream_);
-            launch_mg_silu_mul_f16(d_ffn_gate_, d_ffn_up_, d_exl3_x_f16_, size_t(M) * size_t(FF), stream_);
+            launch_mg_rmsnorm_res_add_norm_f16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
+                                               d_exl3_x_f16_, M, H, cfg_.rms_norm_eps, stream_);
+            __half* fg16 = reinterpret_cast<__half*>(d_ffn_gate_);
+            __half* fu16 = reinterpret_cast<__half*>(d_ffn_up_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, nullptr, fg16, M, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, nullptr, fu16, M, stream_);
+            launch_mg_silu_mul_f16_in(fg16, fu16, d_exl3_x_f16_, size_t(M) * size_t(FF), stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_down.exl3, d_res_, nullptr, M, stream_);
         } else {
+            launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_attn_norm, M, H, cfg_.rms_norm_eps, stream_);
             launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, M, H, cfg_.rms_norm_eps, stream_);
             linear_f32(lw.ffn_gate, d_x_norm_, d_ffn_gate_, M);
             linear_f32(lw.ffn_up, d_x_norm_, d_ffn_up_, M);
@@ -2010,11 +2015,10 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                 linear_f32(lw.wo, d_attn_out_, d_res_, cur_m);
             }
         }
-        launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_attn_norm, cur_m, H, cfg_.rms_norm_eps, stream_);
-
         if (cur_m >= 16 && lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) &&
             lw.ffn_up.type == uint32_t(GgmlType::Q4_K) && (H & 63) == 0) {
-            launch_mg_rmsnorm_bf16(d_x_, lw.ffn_norm, d_x_bf16_, cur_m, H, cfg_.rms_norm_eps, stream_);
+            launch_mg_rmsnorm_res_add_norm_bf16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
+                                                d_x_bf16_, cur_m, H, cfg_.rms_norm_eps, stream_);
             if (ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_)) {
                 ggml_q::launch_ggml_linear_bf16_in(lw.ffn_down.type, lw.ffn_down.ptr, d_y_bf16_, d_res_, cur_m, H, FF,
@@ -2029,12 +2033,16 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                                            d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
             }
         } else if (is_exl3_) {
-            launch_mg_rmsnorm_f16(d_x_, lw.ffn_norm, d_exl3_x_f16_, cur_m, H, cfg_.rms_norm_eps, stream_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, d_ffn_gate_, nullptr, cur_m, stream_);
-            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, d_ffn_up_, nullptr, cur_m, stream_);
-            launch_mg_silu_mul_f16(d_ffn_gate_, d_ffn_up_, d_exl3_x_f16_, size_t(cur_m) * size_t(FF), stream_);
+            launch_mg_rmsnorm_res_add_norm_f16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
+                                               d_exl3_x_f16_, cur_m, H, cfg_.rms_norm_eps, stream_);
+            __half* fg16 = reinterpret_cast<__half*>(d_ffn_gate_);
+            __half* fu16 = reinterpret_cast<__half*>(d_ffn_up_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, nullptr, fg16, cur_m, stream_);
+            launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, nullptr, fu16, cur_m, stream_);
+            launch_mg_silu_mul_f16_in(fg16, fu16, d_exl3_x_f16_, size_t(cur_m) * size_t(FF), stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_down.exl3, d_res_, nullptr, cur_m, stream_);
         } else {
+            launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_attn_norm, cur_m, H, cfg_.rms_norm_eps, stream_);
             launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, cur_m, H, cfg_.rms_norm_eps, stream_);
             linear_f32(lw.ffn_gate, d_x_norm_, d_ffn_gate_, cur_m);
             linear_f32(lw.ffn_up, d_x_norm_, d_ffn_up_, cur_m);
