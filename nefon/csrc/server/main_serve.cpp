@@ -15,6 +15,7 @@
 #include "muse_glimmer_dflash2.cuh"
 #include "muse_glimmer_engine.hpp"
 #include "muse_glimmer_http_server.hpp"
+#include "muse_glimmer_mtp1.cuh"
 #if defined(NEFON_HAS_DSV41)
 #include "dsv41_engine.hpp"
 #include "dsv41_http_server.hpp"
@@ -286,11 +287,17 @@ int main(int argc, char** argv) {
                 dflash.init(df2_path, engine);
                 dflash_ptr = &dflash;
             }
+            muse_glimmer::MuseGlimmerMtp1 mtp1;
+            muse_glimmer::MuseGlimmerMtp1* mtp1_ptr = nullptr;
+            if (!opt.mtp1_model_path.empty() && dflash_ptr != nullptr) {
+                mtp1.init(opt.mtp1_model_path, engine);
+                mtp1_ptr = &mtp1;
+            }
 
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "muse-glimmer-1.5-30b";
             }
-            muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr);
+            muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr);
             g_muse_glimmer_server = &server;
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);

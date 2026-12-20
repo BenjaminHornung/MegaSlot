@@ -1,5 +1,6 @@
 #include "kvarn_kv.cuh"
 #include "muse_glimmer_kernels.cuh"
+#include "muse_glimmer_mtp1.cuh"
 #include "ggml_quants.cuh"
 
 #include <cassert>
@@ -827,6 +828,48 @@ int main() {
         cudaFree(dqd); cudaFree(dgd); cudaFree(dout_ref); cudaFree(dout_kv); cudaFree(dpart);
         cudaFree(dk_ref); cudaFree(dv_ref); cudaFree(dk_tail); cudaFree(dv_tail); cudaFree(dkv_scr);
         cudaFree(drot); cudaFree(dtiles); cudaFree(dpt);
+    }
+
+    {
+        const int H = 512;
+        const float eps = 1e-6f;
+        std::vector<float> h_emb(H), h_hid(H), h_we(H), h_wh(H), h_ref(2 * H), h_got(2 * H);
+        double ss0 = 0.0, ss1 = 0.0;
+        for (int i = 0; i < H; ++i) {
+            h_emb[i] = 0.1f * std::sin(float(i) * 0.13f);
+            h_hid[i] = 0.2f * std::cos(float(i) * 0.07f);
+            h_we[i] = 0.9f + 0.01f * float(i % 7);
+            h_wh[i] = 1.1f - 0.01f * float(i % 5);
+            ss0 += double(h_emb[i]) * h_emb[i];
+            ss1 += double(h_hid[i]) * h_hid[i];
+        }
+        const float inv0 = 1.0f / std::sqrt(float(ss0 / H) + eps);
+        const float inv1 = 1.0f / std::sqrt(float(ss1 / H) + eps);
+        for (int i = 0; i < H; ++i) {
+            h_ref[i] = h_emb[i] * inv0 * h_we[i];
+            h_ref[H + i] = h_hid[i] * inv1 * h_wh[i];
+        }
+        float *de = nullptr, *dh = nullptr, *dwe = nullptr, *dwh = nullptr, *dcat = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&de, H * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dh, H * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dwe, H * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dwh, H * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dcat, 2 * H * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(de, h_emb.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dh, h_hid.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dwe, h_we.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dwh, h_wh.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+        launch_mg_mtp1_rmsnorm_concat(de, dh, dwe, dwh, dcat, H, eps, stream);
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_got.data(), dcat, 2 * H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        float max_err = 0.0f;
+        for (int i = 0; i < 2 * H; ++i) max_err = std::max(max_err, std::fabs(h_got[i] - h_ref[i]));
+        std::printf("[test_muse_glimmer] MTP-1 rmsnorm_concat max_err=%.2e\n", max_err);
+        if (max_err > 1e-5f) {
+            std::fprintf(stderr, "FAIL: MTP-1 rmsnorm_concat max_err=%.2e\n", max_err);
+            return 1;
+        }
+        cudaFree(de); cudaFree(dh); cudaFree(dwe); cudaFree(dwh); cudaFree(dcat);
     }
 
     cudaStreamDestroy(stream);

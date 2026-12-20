@@ -86,6 +86,7 @@ set(NEFON_GPU_SOURCES
     csrc/muse_glimmer/muse_glimmer_kernels.cu
     csrc/muse_glimmer/muse_glimmer_engine.cu
     csrc/muse_glimmer/muse_glimmer_dflash2.cu
+    csrc/muse_glimmer/muse_glimmer_mtp1.cu
 )
 
 set(NEFON_HOST_SOURCES

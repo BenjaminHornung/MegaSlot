@@ -148,8 +148,9 @@ MuseGlimmerHttpServer::MuseGlimmerHttpServer(
     MuseGlimmerEngine& engine,
     const MuseGlimmerTokenizer& tokenizer,
     const ServerConfig& cfg,
-    MuseGlimmerDFlash2* dflash)
-    : engine_(engine), tok_(tokenizer), cfg_(cfg), dflash_(dflash)
+    MuseGlimmerDFlash2* dflash,
+    MuseGlimmerMtp1* mtp1)
+    : engine_(engine), tok_(tokenizer), cfg_(cfg), dflash_(dflash), mtp1_(mtp1)
 {
     svr_ = std::make_unique<httplib::Server>();
     if (engine_.max_batch_slots() > 1) {
@@ -765,6 +766,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             ngram.seed_prompt(prompt_ids.data(), prompt_ids.size());
         }
         double dbg_draft_ms = 0.0, dbg_verify_ms = 0.0, dbg_accept_ms = 0.0;
+        int mtp_hidden_row = -1;
 
         while (static_cast<int>(res.gen_ids.size()) < limit) {
             if (tok_.is_stop_token(next_tok)) {
@@ -781,7 +783,13 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             const bool ngram_hit = use_ngram &&
                 ngram.try_match_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8);
             if (!ngram_hit) {
-                dflash_->draft_block(next_tok, base_pos, draft_block.data());
+                int64_t mtp1_tok = -1;
+                if (mtp1_ && mtp1_->is_initialized() && mtp_hidden_row >= 0) {
+                    const float* h_ptr = engine_.hidden_buffer() +
+                        size_t(mtp_hidden_row) * size_t(engine_.config().hidden_size);
+                    mtp1_tok = mtp1_->predict_next(next_tok, h_ptr);
+                }
+                dflash_->draft_block(next_tok, base_pos, draft_block.data(), mtp1_tok);
                 if (use_ngram) {
                     (void)ngram.try_splice_tail(next_tok, B, draft_block.data(), /*min_avail=*/4);
                 }
@@ -860,6 +868,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
 
             engine_.rewind_to(base_pos + k_acc);
+            mtp_hidden_row = k_acc - 1;
             if (ngram_hit) ngram.note_fastpath_result(k_acc);
             if (stopped) break;
             const auto td3 = std::chrono::steady_clock::now();

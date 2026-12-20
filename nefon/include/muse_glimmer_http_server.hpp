@@ -4,6 +4,7 @@
 #include "muse_glimmer_chat.hpp"
 #include "muse_glimmer_dflash2.cuh"
 #include "muse_glimmer_engine.hpp"
+#include "muse_glimmer_mtp1.cuh"
 
 #include <atomic>
 #include <chrono>
@@ -68,7 +69,8 @@ public:
     MuseGlimmerHttpServer(MuseGlimmerEngine& engine,
                           const MuseGlimmerTokenizer& tokenizer,
                           const ServerConfig& cfg,
-                          MuseGlimmerDFlash2* dflash = nullptr);
+                          MuseGlimmerDFlash2* dflash = nullptr,
+                          MuseGlimmerMtp1* mtp1 = nullptr);
     ~MuseGlimmerHttpServer();
 
     void run();
@@ -111,6 +113,7 @@ private:
     const MuseGlimmerTokenizer& tok_;
     ServerConfig cfg_;
     MuseGlimmerDFlash2* dflash_ = nullptr;
+    MuseGlimmerMtp1* mtp1_ = nullptr;
     std::unique_ptr<httplib::Server> svr_;
     std::mutex gen_mtx_;
     std::mutex batch_mtx_;
