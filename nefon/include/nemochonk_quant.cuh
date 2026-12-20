@@ -258,7 +258,9 @@ void launch_exl3_matrix_linear_multi(
     const int* y_row_stride = nullptr);
 
 // Portable CUDA+HIP fused EXL3-v5 FFN (SharedExp / Dense):
-// w1 -> WHT128 -> *w1.svh -> ClampedReLU2 -> *w2.suh -> WHT128 -> w2 -> y_f32 (3 launches instead of 7!).
+// w1 -> WHT128 -> *w1.svh -> ClampedReLU2 -> *w2.suh -> WHT128 -> w2 -> y_f32.
+// For M > 8 (prefill), optional `d_inter_f32` ([M, w1.out_features]) enables fused
+// ClampedReLU2 + w2.suh + WHT-128 -> prerotated W2 prefill GEMM!
 void launch_exl3_ffn_clamped_relu2(
     const hf::Exl3Linear& w1,
     const hf::Exl3Linear& w2,
@@ -268,7 +270,8 @@ void launch_exl3_ffn_clamped_relu2(
     float clamp_scale,
     void* d_scratch,
     cudaStream_t stream,
-    int nt_override = -1);
+    int nt_override = -1,
+    float* d_inter_f32 = nullptr);
 
 // Portable CUDA+HIP zero-materialization M=1 EXL3-v5 GEMV + fused argmax (for 262K LM head).
 void launch_exl3_matrix_argmax(
@@ -408,14 +411,17 @@ void launch_bf16_gemv_argmax_prob_f32(
     const int32_t* d_row_ids = nullptr,
     int num_rows = 0);
 
-// Update vocab softmax EMA in place on GPU: ema[i] = decay * ema[i] + softmax(logits_row)[i].
+// Update vocab softmax EMA in place on GPU (multi-CTA vectorized):
+//   ema[i] = decay^n_rows * ema[i] + sum_r decay^(n_rows-1-r) * softmax(logits_r)[i].
+// Optional `d_scratch` (>= 4112 floats, e.g. d_argmax_scratch_) avoids internal scratch lookup.
 void launch_vocab_softmax_ema_f32(
     const float* d_logits,
     float* d_ema,
     int n_rows,
     int V,
     float decay,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* d_scratch = nullptr);
 
 // ============================================================================
 // GPU Native MXFP4 Kernels (Direct E2M1 + UE8M0, Zero Double Quantization)

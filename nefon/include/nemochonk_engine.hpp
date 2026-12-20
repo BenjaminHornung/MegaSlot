@@ -540,6 +540,7 @@ private:
     float draft_sl_decay_ = 0.99f;
     bool draft_sl_ready_ = false;
     int draft_sl_since_ = 0;
+    int draft_sl_refreshes_ = 0;
     float* d_vocab_ema_ = nullptr;         // [vocab_size] GPU softmax EMA
     int32_t* d_sl_ids_ = nullptr;          // [draft_sl_n_] sorted token IDs (Q4/FP8/BF16)
     int32_t* d_sl_block_ids_ = nullptr;    // [draft_sl_n_ / 128] sorted WHT-128 block IDs (EXL3)
@@ -547,6 +548,8 @@ private:
     uint16_t* d_sl_scales_ = nullptr;      // [draft_sl_n_, dim / 32] gathered Q4Sym32 shortlist scales
     std::vector<float> h_sl_ema_;
     std::vector<int32_t> h_sl_ids_;
+    float* h_sl_ema_pinned_ = nullptr;     // [vocab_size] pinned host buffer for zero-bounce EMA D2H
+    int32_t* h_sl_ids_pinned_ = nullptr;   // [draft_sl_n_ or num_blocks] pinned host buffer for zero-bounce shortlist H2D
     std::vector<int64_t> last_draft_ids_;
 
     // Optional Q4Sym32 Dense Trunk (NEFON_NEMOCHONK_Q4_TRUNK=1)
@@ -602,6 +605,8 @@ private:
     std::unordered_map<Hash128, PrefixKvChunk, Hash128Hasher> prefix_kv_ring_;
     std::unordered_map<Hash128, PrefixStateEntry, Hash128Hasher> prefix_state_ring_;
     std::vector<uint8_t> h_kv_pack_stage_;
+    uint8_t* h_prefix_stage_ = nullptr; // pinned host staging for 24 GB/s prefix state & KV D2H
+    size_t h_prefix_stage_bytes_ = 0;
     size_t prefix_kv_bytes_used_ = 0;
     size_t prefix_kv_bytes_budget_ = 0;
     size_t prefix_state_bytes_used_ = 0;

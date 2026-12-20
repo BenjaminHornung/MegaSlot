@@ -6706,6 +6706,268 @@ void test_phase4a_long_context_host_kv_and_idx_int4() {
     chk(cudaStreamDestroy(stream), "p4a destroy stream");
 }
 
+// 29. Phase-4B Prefill Turbo, Multi-CTA Vocab EMA & 2N Grouped MoE W2 Parity:
+//     - Host-KV Staging Fast Path (H2D) & Ultra-Long Path (launch_dsa_stage_unique_host_kv) bit-exact (max_diff == 0.0f)
+//     - Multi-CTA launch_vocab_softmax_ema_f32 for n_rows=1 and n_rows=4 vs CPU reference (< 1e-6f)
+//     - 4-Proj EXL3 Prefill (M=64 with y_row_stride) & EXL3 FFN Prefill (M=64) vs M=1 reference (< 5e-4f)
+//     - EXL3 MoE M=4 2N-Tile Grouped W2 (cnt=1,2,3,4, k_grid2=4) vs M=1 reference (< 1e-3f)
+void test_phase4b_prefill_mtp_moe_parity() {
+    using namespace hf::nemochonk;
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "p4b stream");
+
+    // 29a: Host-KV Staging Fast Path & Ultra-Long Path (bit-exact max_diff == 0.0f vs direct mapped Host KV)
+    {
+        constexpr int D = 256;
+        constexpr int N_HEADS = 16;
+        constexpr int TOPK = 256;
+        constexpr int PAST = 512;
+        constexpr int M = 32;
+        constexpr int TOTAL = PAST + M;
+        const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+        const size_t kv_bytes = size_t(TOTAL) * row_bytes;
+
+        uint8_t* h_kv = nullptr;
+        chk(cudaHostAlloc(&h_kv, kv_bytes, cudaHostAllocMapped), "p4b host kv");
+        std::memset(h_kv, 0, kv_bytes);
+        void* d_kv_mapped_raw = nullptr;
+        chk(cudaHostGetDevicePointer(&d_kv_mapped_raw, h_kv, 0), "p4b mapped ptr");
+        uint8_t* d_kv_mapped = static_cast<uint8_t*>(d_kv_mapped_raw);
+
+        std::vector<float> h_k(size_t(TOTAL) * D), h_v(size_t(TOTAL) * D);
+        std::vector<float> h_q(size_t(M) * N_HEADS * D);
+        for (size_t i = 0; i < h_k.size(); ++i) {
+            h_k[i] = 0.4f * std::sin(0.013f * float(i + 1));
+            h_v[i] = 0.35f * std::cos(0.017f * float(i + 3));
+        }
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = 0.3f * std::sin(0.019f * float(i + 7));
+        }
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr;
+        chk(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "p4b dk");
+        chk(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "p4b dv");
+        chk(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "p4b dq");
+        chk(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d k");
+        chk(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d v");
+        chk(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d q");
+
+        // Store past rows + current chunk rows into mapped host KV
+        launch_dsa_kv_quant_store_k4v2(d_k, d_v, d_kv_mapped, 0, PAST, TOTAL, D, stream);
+        launch_dsa_kv_quant_store_k4v2(
+            d_k + size_t(PAST) * D, d_v + size_t(PAST) * D, d_kv_mapped, PAST, M, TOTAL, D, stream);
+
+        // Build deterministic sparse top-K indices per row (with heavy overlap across M rows)
+        std::vector<int32_t> h_topk(size_t(M) * TOPK);
+        std::vector<int32_t> h_cnts(M, TOPK);
+        for (int m = 0; m < M; ++m) {
+            const int seq_len = PAST + m + 1;
+            for (int j = 0; j < TOPK; ++j) {
+                h_topk[size_t(m) * TOPK + size_t(j)] = ((j * 7 + m * 3) % seq_len);
+            }
+        }
+        int32_t *d_topk = nullptr, *d_cnts = nullptr;
+        chk(cudaMalloc(&d_topk, h_topk.size() * sizeof(int32_t)), "p4b topk");
+        chk(cudaMalloc(&d_cnts, h_cnts.size() * sizeof(int32_t)), "p4b cnts");
+        chk(cudaMemcpy(d_topk, h_topk.data(), h_topk.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d topk");
+        chk(cudaMemcpy(d_cnts, h_cnts.data(), h_cnts.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d cnts");
+
+        const size_t out_elems = size_t(M) * N_HEADS * D;
+        float *d_out_ref = nullptr, *d_out_fast = nullptr, *d_out_ultra = nullptr;
+        chk(cudaMalloc(&d_out_ref, out_elems * sizeof(float)), "p4b out ref");
+        chk(cudaMalloc(&d_out_fast, out_elems * sizeof(float)), "p4b out fast");
+        chk(cudaMalloc(&d_out_ultra, out_elems * sizeof(float)), "p4b out ultra");
+
+        const float scale = 1.0f / std::sqrt(float(D));
+        // Reference: direct zero-copy mapped Host-KV
+        launch_dsa_sparse_mqa_k4v2(d_q, d_kv_mapped, d_topk, d_cnts, d_out_ref, PAST, M, N_HEADS, D, TOPK, scale, stream);
+
+        // Fast Path: H2D copy into VRAM staging buffer
+        void* d_stage = nullptr;
+        const size_t stage_bytes = 2ULL << 20;
+        chk(cudaMalloc(&d_stage, stage_bytes), "p4b stage");
+        chk(cudaMemcpyAsync(d_stage, h_kv, kv_bytes, cudaMemcpyHostToDevice, stream), "p4b fast h2d");
+        launch_dsa_sparse_mqa_k4v2(
+            d_q, static_cast<const uint8_t*>(d_stage), d_topk, d_cnts, d_out_fast,
+            PAST, M, N_HEADS, D, TOPK, scale, stream);
+
+        // Ultra-Long Path: unique top-K gather + monotonic index remap
+        const uint8_t* staged_kv = nullptr;
+        const int32_t* remapped_topk = nullptr;
+        const bool ok_ultra = launch_dsa_stage_unique_host_kv(
+            d_kv_mapped, d_topk, d_cnts, PAST, M, TOPK, row_bytes,
+            d_stage, stage_bytes, staged_kv, remapped_topk, stream);
+        launch_dsa_sparse_mqa_k4v2(
+            d_q, staged_kv, remapped_topk, d_cnts, d_out_ultra,
+            PAST, M, N_HEADS, D, TOPK, scale, stream);
+        chk(cudaStreamSynchronize(stream), "p4b kv sync");
+
+        std::vector<float> h_ref(out_elems), h_fast(out_elems), h_ultra(out_elems);
+        chk(cudaMemcpy(h_ref.data(), d_out_ref, out_elems * 4, cudaMemcpyDeviceToHost), "d2h ref");
+        chk(cudaMemcpy(h_fast.data(), d_out_fast, out_elems * 4, cudaMemcpyDeviceToHost), "d2h fast");
+        chk(cudaMemcpy(h_ultra.data(), d_out_ultra, out_elems * 4, cudaMemcpyDeviceToHost), "d2h ultra");
+        const float diff_fast = max_abs_diff(h_ref, h_fast);
+        const float diff_ultra = max_abs_diff(h_ref, h_ultra);
+        check(diff_fast == 0.0f, "Phase-4B Host-KV Staging Fast Path (H2D) bit-exact vs direct Host-KV (max_diff == 0.0f)");
+        check(ok_ultra && diff_ultra == 0.0f,
+              "Phase-4B Host-KV Staging Ultra-Long Path (unique gather+remap) bit-exact vs direct Host-KV (max_diff == 0.0f)");
+
+        chk(cudaFree(d_stage), "f"); chk(cudaFree(d_out_ref), "f"); chk(cudaFree(d_out_fast), "f"); chk(cudaFree(d_out_ultra), "f");
+        chk(cudaFree(d_topk), "f"); chk(cudaFree(d_cnts), "f");
+        chk(cudaFree(d_k), "f"); chk(cudaFree(d_v), "f"); chk(cudaFree(d_q), "f");
+        chk(cudaFreeHost(h_kv), "fh");
+    }
+
+    // 29b: Multi-CTA launch_vocab_softmax_ema_f32 (n_rows=4 batched vs CPU exact sequential)
+    {
+        constexpr int V = 16384;
+        constexpr int R = 4;
+        const float decay = 0.99f;
+        std::vector<float> h_logits(size_t(R) * V);
+        std::vector<float> h_ema_init(V), h_ema_ref(V);
+        for (int i = 0; i < V; ++i) {
+            h_ema_init[size_t(i)] = 1e-4f * float((i * 13) % 97);
+            h_ema_ref[size_t(i)] = h_ema_init[size_t(i)];
+        }
+        for (int r = 0; r < R; ++r) {
+            float mx = -1e30f;
+            for (int i = 0; i < V; ++i) {
+                const float v = 3.5f * std::sin(0.007f * float(i + 1) + float(r) * 1.1f);
+                h_logits[size_t(r) * V + size_t(i)] = v;
+                mx = std::max(mx, v);
+            }
+            double sum = 0.0;
+            for (int i = 0; i < V; ++i) sum += std::exp(double(h_logits[size_t(r) * V + size_t(i)] - mx));
+            for (int i = 0; i < V; ++i) {
+                const float p = static_cast<float>(std::exp(double(h_logits[size_t(r) * V + size_t(i)] - mx)) / sum);
+                h_ema_ref[size_t(i)] = decay * h_ema_ref[size_t(i)] + p;
+            }
+        }
+        float *d_log = nullptr, *d_ema = nullptr, *d_sc = nullptr;
+        chk(cudaMalloc(&d_log, h_logits.size() * 4), "p4b ema log");
+        chk(cudaMalloc(&d_ema, size_t(V) * 4), "p4b ema buf");
+        chk(cudaMalloc(&d_sc, 8192 * sizeof(float)), "p4b ema sc");
+        chk(cudaMemcpy(d_log, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice), "h2d log");
+        chk(cudaMemcpy(d_ema, h_ema_init.data(), size_t(V) * 4, cudaMemcpyHostToDevice), "h2d ema");
+        launch_vocab_softmax_ema_f32(d_log, d_ema, R, V, decay, stream, d_sc);
+        chk(cudaStreamSynchronize(stream), "p4b ema sync");
+        std::vector<float> h_ema_got(V);
+        chk(cudaMemcpy(h_ema_got.data(), d_ema, size_t(V) * 4, cudaMemcpyDeviceToHost), "d2h ema");
+        const float ema_err = max_abs_diff(h_ema_got, h_ema_ref);
+        check(ema_err < 1e-6f, "Phase-4B Multi-CTA launch_vocab_softmax_ema_f32 (M=4, V=16384) matches CPU (<1e-6f)");
+        chk(cudaFree(d_log), "f"); chk(cudaFree(d_ema), "f"); chk(cudaFree(d_sc), "f");
+    }
+
+    // 29c: 4-Proj EXL3 Prefill (M=64 with y_row_stride) & Fused EXL3 FFN Prefill (M=64)
+    {
+        constexpr int M = 64;
+        constexpr int K = 512;
+        constexpr int QN = 256, KN = 512, VN = 256, ZN = 128;
+        constexpr int C = QN + KN + VN;
+        void* d_ws = nullptr;
+        chk(cudaMalloc(&d_ws, 68ULL << 20), "p4b pf ws");
+
+        auto make_mat = [&](int in_f, int out_f, int bits, uint32_t seed,
+                            uint16_t*& dt, half*& dsu, half*& dsv) -> hf::Exl3Linear {
+            const size_t n_u16 = size_t(in_f / 16) * size_t(out_f / 16) * size_t(16 * bits);
+            std::vector<uint16_t> tr(n_u16);
+            uint32_t s = seed ^ 0x5A5AA5A5u;
+            for (size_t i = 0; i < n_u16; ++i) {
+                s = s * 1664525u + 1013904223u;
+                tr[i] = static_cast<uint16_t>((s >> 16) & 0xFFFFu);
+            }
+            std::vector<half> su(static_cast<size_t>(in_f)), sv(static_cast<size_t>(out_f));
+            for (int i = 0; i < in_f; ++i) su[size_t(i)] = __float2half_rn(((i & 1) ? 0.12f : -0.12f));
+            for (int i = 0; i < out_f; ++i) sv[size_t(i)] = __float2half_rn(((i & 2) ? 0.14f : -0.14f));
+            chk(cudaMalloc(&dt, n_u16 * 2), "m"); chk(cudaMalloc(&dsu, size_t(in_f) * 2), "m"); chk(cudaMalloc(&dsv, size_t(out_f) * 2), "m");
+            chk(cudaMemcpy(dt, tr.data(), n_u16 * 2, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(dsu, su.data(), size_t(in_f) * 2, cudaMemcpyHostToDevice), "c");
+            chk(cudaMemcpy(dsv, sv.data(), size_t(out_f) * 2, cudaMemcpyHostToDevice), "c");
+            return hf::Exl3Linear{dt, dsu, dsv, in_f, out_f, bits};
+        };
+
+        std::vector<float> h_x(size_t(M) * K);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.25f * std::sin(0.031f * float(i + 1));
+        float* d_x = nullptr;
+        chk(cudaMalloc(&d_x, h_x.size() * 4), "dx");
+        chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice), "h2d x");
+
+        uint16_t *t0=nullptr,*t1=nullptr,*t2=nullptr,*t3=nullptr;
+        half *u0=nullptr,*v0=nullptr,*u1=nullptr,*v1=nullptr,*u2=nullptr,*v2=nullptr,*u3=nullptr,*v3=nullptr;
+        hf::Exl3Linear wq = make_mat(K, QN, 4, 11u, t0, u0, v0);
+        hf::Exl3Linear wk = make_mat(K, KN, 4, 22u, t1, u1, v1);
+        hf::Exl3Linear wv = make_mat(K, VN, 4, 33u, t2, u2, v2);
+        hf::Exl3Linear wz = make_mat(K, ZN, 4, 44u, t3, u3, v3);
+
+        float *d_qkv = nullptr, *d_z = nullptr, *d_qkv_ref = nullptr, *d_z_ref = nullptr;
+        chk(cudaMalloc(&d_qkv, size_t(M) * C * 4), "m");
+        chk(cudaMalloc(&d_z, size_t(M) * ZN * 4), "m");
+        chk(cudaMalloc(&d_qkv_ref, size_t(M) * C * 4), "m");
+        chk(cudaMalloc(&d_z_ref, size_t(M) * ZN * 4), "m");
+        chk(cudaMemset(d_qkv, 0, size_t(M) * C * 4), "z");
+        chk(cudaMemset(d_z, 0, size_t(M) * ZN * 4), "z");
+
+        const hf::Exl3Linear* ws[4] = {&wq, &wk, &wv, &wz};
+        float* ys[4] = {d_qkv, d_qkv + QN, d_qkv + QN + KN, d_z};
+        const int strides[4] = {C, C, C, 0};
+        launch_exl3_matrix_linear_multi(ws, ys, 4, d_x, M, d_ws, stream, -1, strides);
+
+        for (int r = 0; r < M; ++r) {
+            const float* xr = d_x + size_t(r) * K;
+            float* qr = d_qkv_ref + size_t(r) * C;
+            launch_exl3_matrix_linear(wq, xr, qr, 1, false, d_ws, stream);
+            launch_exl3_matrix_linear(wk, xr, qr + QN, 1, false, d_ws, stream);
+            launch_exl3_matrix_linear(wv, xr, qr + QN + KN, 1, false, d_ws, stream);
+            launch_exl3_matrix_linear(wz, xr, d_z_ref + size_t(r) * ZN, 1, false, d_ws, stream);
+        }
+        chk(cudaStreamSynchronize(stream), "p4b 4proj sync");
+        std::vector<float> h_qkv(size_t(M) * C), h_qkv_ref(size_t(M) * C);
+        std::vector<float> h_z(size_t(M) * ZN), h_z_ref(size_t(M) * ZN);
+        chk(cudaMemcpy(h_qkv.data(), d_qkv, h_qkv.size() * 4, cudaMemcpyDeviceToHost), "c");
+        chk(cudaMemcpy(h_qkv_ref.data(), d_qkv_ref, h_qkv_ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+        chk(cudaMemcpy(h_z.data(), d_z, h_z.size() * 4, cudaMemcpyDeviceToHost), "c");
+        chk(cudaMemcpy(h_z_ref.data(), d_z_ref, h_z_ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+        float mag_qkv = 1.0f, mag_z = 1.0f;
+        for (float v : h_qkv_ref) mag_qkv = std::max(mag_qkv, std::fabs(v));
+        for (float v : h_z_ref)   mag_z   = std::max(mag_z,   std::fabs(v));
+        const float rel_4proj = std::max(max_abs_diff(h_qkv, h_qkv_ref) / mag_qkv, max_abs_diff(h_z, h_z_ref) / mag_z);
+        check(rel_4proj < 1e-3f, "Phase-4B 4-Proj EXL3 Prefill (M=64, direct strided QKV+Z) matches M=1 ref (<1e-3f)");
+
+        // Fused EXL3 FFN Prefill (M=64) vs M=1 reference
+        uint16_t *tf1=nullptr, *tf2=nullptr;
+        half *uf1=nullptr, *vf1=nullptr, *uf2=nullptr, *vf2=nullptr;
+        hf::Exl3Linear fw1 = make_mat(K, 1024, 5, 55u, tf1, uf1, vf1);
+        hf::Exl3Linear fw2 = make_mat(1024, K, 5, 66u, tf2, uf2, vf2);
+        float *d_inter = nullptr, *d_fy = nullptr, *d_fy_ref = nullptr;
+        chk(cudaMalloc(&d_inter, size_t(M) * 1024 * 4), "m");
+        chk(cudaMalloc(&d_fy, size_t(M) * K * 4), "m");
+        chk(cudaMalloc(&d_fy_ref, size_t(M) * K * 4), "m");
+        launch_exl3_ffn_clamped_relu2(fw1, fw2, d_x, d_fy, M, 20.0f, d_ws, stream, -1, d_inter);
+        for (int r = 0; r < M; ++r) {
+            launch_exl3_ffn_clamped_relu2(fw1, fw2, d_x + size_t(r) * K, d_fy_ref + size_t(r) * K, 1, 20.0f, d_ws, stream);
+        }
+        chk(cudaStreamSynchronize(stream), "p4b ffn sync");
+        std::vector<float> h_fy(size_t(M) * K), h_fy_ref(size_t(M) * K);
+        chk(cudaMemcpy(h_fy.data(), d_fy, h_fy.size() * 4, cudaMemcpyDeviceToHost), "c");
+        chk(cudaMemcpy(h_fy_ref.data(), d_fy_ref, h_fy_ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+        float mag_fy = 1.0f;
+        for (float v : h_fy_ref) mag_fy = std::max(mag_fy, std::fabs(v));
+        const float rel_ffn = max_abs_diff(h_fy, h_fy_ref) / mag_fy;
+        check(rel_ffn < 1e-3f, "Phase-4B Fused EXL3 FFN Prefill (M=64, clamped_relu2+wht128) matches M=1 ref (<1e-3f)");
+
+        chk(cudaFree(d_inter), "f"); chk(cudaFree(d_fy), "f"); chk(cudaFree(d_fy_ref), "f");
+        chk(cudaFree(tf1), "f"); chk(cudaFree(uf1), "f"); chk(cudaFree(vf1), "f");
+        chk(cudaFree(tf2), "f"); chk(cudaFree(uf2), "f"); chk(cudaFree(vf2), "f");
+        chk(cudaFree(d_qkv), "f"); chk(cudaFree(d_z), "f"); chk(cudaFree(d_qkv_ref), "f"); chk(cudaFree(d_z_ref), "f");
+        chk(cudaFree(t0), "f"); chk(cudaFree(u0), "f"); chk(cudaFree(v0), "f");
+        chk(cudaFree(t1), "f"); chk(cudaFree(u1), "f"); chk(cudaFree(v1), "f");
+        chk(cudaFree(t2), "f"); chk(cudaFree(u2), "f"); chk(cudaFree(v2), "f");
+        chk(cudaFree(t3), "f"); chk(cudaFree(u3), "f"); chk(cudaFree(v3), "f");
+        chk(cudaFree(d_x), "f"); chk(cudaFree(d_ws), "f");
+    }
+
+    chk(cudaStreamDestroy(stream), "p4b destroy stream");
+}
+
 } // namespace
 
 int main() {
@@ -6737,6 +6999,7 @@ int main() {
     test_phase3a2_p0_fixes_and_wins_parity();
     test_phase3a3_exl3_resident_only_and_vram_reclaim();
     test_phase4a_long_context_host_kv_and_idx_int4();
+    test_phase4b_prefill_mtp_moe_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

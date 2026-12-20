@@ -219,7 +219,8 @@ void launch_exl3_linear_prefill(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    bool input_prerotated = false
+    bool input_prerotated = false,
+    int y_row_stride = 0
 );
 
 // Dequantize a 128-aligned row chunk `[n_offset .. n_offset + chunk_n)` of an EXL3 linear
@@ -275,7 +276,8 @@ void launch_exl3_linear_prerotated(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    int nt_override = -1
+    int nt_override = -1,
+    int y_row_stride = 0
 );
 
 // Fused multi-projection 6-bpw EXL3 linear sharing the same input x (M <= 8, count in 2..4).

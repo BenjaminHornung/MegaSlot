@@ -2000,6 +2000,43 @@ void nemochonk_wht128_in_f32_to_f16_kernel(
     *reinterpret_cast<uint2*>(x_rot + static_cast<size_t>(m) * K + col) = out_v;
 }
 
+__global__ __launch_bounds__(256)
+void nemochonk_clamped_relu2_wht128_in_f32_to_f16_kernel(
+    const float* __restrict__ inter_f32,
+    const half* __restrict__ suh,
+    half* __restrict__ a1_rot,
+    int M,
+    int K,
+    float clamp_scale)
+{
+    const int k_blocks = K >> 7;
+    const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_g >= M * k_blocks) return;
+
+    const int m = warp_g / k_blocks;
+    const int kb = warp_g - m * k_blocks;
+    const int lane = threadIdx.x & 31;
+    const int col = (kb << 7) + (lane << 2);
+
+    const float4 xf = *reinterpret_cast<const float4*>(inter_f32 + static_cast<size_t>(m) * K + col);
+    const uint2 sv = *reinterpret_cast<const uint2*>(suh + col);
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+
+    float v0 = nemochonk_clamped_relu2(xf.x, clamp_scale) * __low2float(s0);
+    float v1 = nemochonk_clamped_relu2(xf.y, clamp_scale) * __high2float(s0);
+    float v2 = nemochonk_clamped_relu2(xf.z, clamp_scale) * __low2float(s1);
+    float v3 = nemochonk_clamped_relu2(xf.w, clamp_scale) * __high2float(s1);
+    hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 out_v;
+    const half2 o0 = __floats2half2_rn(v0, v1);
+    const half2 o1 = __floats2half2_rn(v2, v3);
+    out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(a1_rot + static_cast<size_t>(m) * K + col) = out_v;
+}
+
 void launch_exl3_matrix_linear(
     const hf::Exl3Linear& w,
     const float* x_f32,
@@ -2039,9 +2076,13 @@ void launch_exl3_matrix_linear(
         // 1-kernel zero-atomic fused LDS-WHT-in + EXL3 GEMV + WHT-out when eligible (fallback to split-K!)
         hf::launch_exl3_linear_f32(x_f32, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
     } else {
-        half* x_f16 = reinterpret_cast<half*>(base);
-        launch_f32_to_f16(x_f32, x_f16, x_elems, stream);
-        hf::launch_exl3_linear(x_f16, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+        // Fused F32 -> suh*x -> WHT128 -> FP16 (eliminates separate f32_to_f16 + wht128_in!)
+        half* x_rot = reinterpret_cast<half*>(base);
+        const int in_warps = M * (w.in_features >> 7);
+        nemochonk_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
+            x_f32, w.suh, x_rot, M, w.in_features);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        hf::launch_exl3_linear_prerotated(x_rot, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
     }
 
     if (add_to_y) {
@@ -2070,7 +2111,7 @@ void launch_exl3_matrix_linear_multi(
         launch_exl3_matrix_linear(*weights[0], x_f32, y_f32[0], M, false, d_scratch, stream, nt_override);
         return;
     }
-    if (count > 4 || M > 8) {
+    if (count > 4) {
         for (int i = 0; i < count; ++i) {
             launch_exl3_matrix_linear(*weights[i], x_f32, y_f32[i], M, false, d_scratch, stream, nt_override);
         }
@@ -2096,14 +2137,34 @@ void launch_exl3_ffn_clamped_relu2(
     float clamp_scale,
     void* d_scratch,
     cudaStream_t stream,
-    int nt_override)
+    int nt_override,
+    float* d_inter_f32)
 {
     if (M <= 0 || w1.in_features <= 0 || w1.out_features <= 0 || w2.out_features <= 0) return;
     if (d_scratch == nullptr) {
         throw std::invalid_argument("launch_exl3_ffn_clamped_relu2: d_scratch must not be null");
     }
-    hf::launch_exl3_ffn_clamped_relu2_f32(
-        x_f32, d_scratch, w1, w2, clamp_scale, y_f32, M, stream, nt_override);
+    if (M <= 8) {
+        hf::launch_exl3_ffn_clamped_relu2_f32(
+            x_f32, d_scratch, w1, w2, clamp_scale, y_f32, M, stream, nt_override);
+        return;
+    }
+    if (d_inter_f32 == nullptr) {
+        throw std::invalid_argument("launch_exl3_ffn_clamped_relu2: d_inter_f32 required for M > 8");
+    }
+    auto align256 = [](size_t n) noexcept -> size_t {
+        return (n + 255ULL) & ~255ULL;
+    };
+    launch_exl3_matrix_linear(w1, x_f32, d_inter_f32, M, false, d_scratch, stream, nt_override);
+    uint8_t* base = static_cast<uint8_t*>(d_scratch);
+    half* a1_rot = reinterpret_cast<half*>(base);
+    const size_t a1_off = align256(static_cast<size_t>(M) * static_cast<size_t>(w1.out_features) * sizeof(half));
+    void* rest = static_cast<void*>(base + a1_off);
+    const int in_warps = M * (w1.out_features >> 7);
+    nemochonk_clamped_relu2_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
+        d_inter_f32, w2.suh, a1_rot, M, w1.out_features, clamp_scale);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    hf::launch_exl3_linear_prerotated(a1_rot, rest, w2, y_f32, nullptr, M, stream, nt_override);
 }
 
 void launch_exl3_matrix_argmax(
@@ -4225,41 +4286,185 @@ void argmax_prob_reduce_blocks_kernel(
     }
 }
 
-__global__ __launch_bounds__(1024)
-void vocab_softmax_ema_kernel(
+static constexpr int VOCAB_EMA_MAX_BLOCKS = 256;
+static constexpr int VOCAB_EMA_MAX_BATCH  = 8;
+
+__device__ __forceinline__ void vocab_ema_lse_merge(float& m, float& s, float om, float os) {
+    if (os <= 0.0f) return;
+    if (s <= 0.0f) {
+        m = om;
+        s = os;
+        return;
+    }
+    if (om > m) {
+        s = s * __expf(m - om) + os;
+        m = om;
+    } else {
+        s += os * __expf(om - m);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void vocab_softmax_stats_stage1_kernel(
     const float* __restrict__ logits,
-    float* __restrict__ ema,
+    float* __restrict__ block_max,
+    float* __restrict__ block_sum,
     int V,
-    float decay)
+    int n_blocks)
 {
-    __shared__ float red[1024];
+    const int b = blockIdx.x;
+    const int r = blockIdx.y;
     const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* row = logits + static_cast<size_t>(r) * static_cast<size_t>(V);
+
     float m = -3.402823466e+38f;
-    for (int i = tid; i < V; i += 1024) {
-        m = fmaxf(m, logits[i]);
+    float s = 0.0f;
+    if ((V & 3) == 0 && (reinterpret_cast<uintptr_t>(row) & 15u) == 0u) {
+        const int V4 = V >> 2;
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int stride = n_blocks * 256;
+        for (int i = b * 256 + tid; i < V4; i += stride) {
+            const float4 v = row4[i];
+            const float mx = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+            const float su = __expf(v.x - mx) + __expf(v.y - mx) + __expf(v.z - mx) + __expf(v.w - mx);
+            vocab_ema_lse_merge(m, s, mx, su);
+        }
+    } else {
+        const int stride = n_blocks * 256;
+        for (int i = b * 256 + tid; i < V; i += stride) {
+            vocab_ema_lse_merge(m, s, row[i], 1.0f);
+        }
     }
-    red[tid] = m;
-    __syncthreads();
-    for (int s = 512; s > 0; s >>= 1) {
-        if (tid < s) red[tid] = fmaxf(red[tid], red[tid + s]);
-        __syncthreads();
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_down_sync(0xFFFFFFFFu, m, off, 32);
+        const float os = __shfl_down_sync(0xFFFFFFFFu, s, off, 32);
+        vocab_ema_lse_merge(m, s, om, os);
     }
-    m = red[0];
+
+    __shared__ float sm[8];
+    __shared__ float ss[8];
+    if (lane == 0) {
+        sm[warp] = m;
+        ss[warp] = s;
+    }
     __syncthreads();
 
-    float sum = 0.0f;
-    for (int i = tid; i < V; i += 1024) {
-        sum += __expf(logits[i] - m);
+    if (tid == 0) {
+        float fm = -3.402823466e+38f;
+        float fs = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            vocab_ema_lse_merge(fm, fs, sm[w], ss[w]);
+        }
+        block_max[r * n_blocks + b] = fm;
+        block_sum[r * n_blocks + b] = fs;
     }
-    red[tid] = sum;
+}
+
+__global__ __launch_bounds__(256)
+void vocab_softmax_stats_stage2_kernel(
+    const float* __restrict__ block_max,
+    const float* __restrict__ block_sum,
+    float* __restrict__ row_max,
+    float* __restrict__ row_inv_sum,
+    int n_blocks)
+{
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float m = -3.402823466e+38f;
+    float s = 0.0f;
+    for (int i = tid; i < n_blocks; i += 256) {
+        vocab_ema_lse_merge(m, s, block_max[r * n_blocks + i], block_sum[r * n_blocks + i]);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_down_sync(0xFFFFFFFFu, m, off, 32);
+        const float os = __shfl_down_sync(0xFFFFFFFFu, s, off, 32);
+        vocab_ema_lse_merge(m, s, om, os);
+    }
+
+    __shared__ float sm[8];
+    __shared__ float ss[8];
+    if (lane == 0) {
+        sm[warp] = m;
+        ss[warp] = s;
+    }
     __syncthreads();
-    for (int s = 512; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
-        __syncthreads();
+
+    if (tid == 0) {
+        float fm = -3.402823466e+38f;
+        float fs = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            vocab_ema_lse_merge(fm, fs, sm[w], ss[w]);
+        }
+        row_max[r] = fm;
+        row_inv_sum[r] = (fs > 0.0f && isfinite(fs)) ? (1.0f / fs) : 0.0f;
     }
-    const float inv = (red[0] > 0.0f && isfinite(red[0])) ? (1.0f / red[0]) : 0.0f;
-    for (int i = tid; i < V; i += 1024) {
-        ema[i] = fmaf(decay, ema[i], __expf(logits[i] - m) * inv);
+}
+
+__global__ __launch_bounds__(256)
+void vocab_softmax_ema_apply_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ ema,
+    const float* __restrict__ row_max,
+    const float* __restrict__ row_inv_sum,
+    int n_rows,
+    int V,
+    float decay,
+    float decay_pow_m)
+{
+    __shared__ float s_max[VOCAB_EMA_MAX_BATCH];
+    __shared__ float s_inv[VOCAB_EMA_MAX_BATCH];
+    if (threadIdx.x < n_rows) {
+        s_max[threadIdx.x] = row_max[threadIdx.x];
+        s_inv[threadIdx.x] = row_inv_sum[threadIdx.x];
+    }
+    __syncthreads();
+
+    const int tid = blockIdx.x * 256 + threadIdx.x;
+    const int stride = gridDim.x * 256;
+    if ((V & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(ema) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u) {
+        const int V4 = V >> 2;
+        float4* ema4 = reinterpret_cast<float4*>(ema);
+        const float4* log4 = reinterpret_cast<const float4*>(logits);
+        for (int i = tid; i < V4; i += stride) {
+            float4 e = ema4[i];
+            e.x *= decay_pow_m;
+            e.y *= decay_pow_m;
+            e.z *= decay_pow_m;
+            e.w *= decay_pow_m;
+            float w = 1.0f;
+            for (int r = n_rows - 1; r >= 0; --r) {
+                const float4 l = log4[static_cast<size_t>(r) * static_cast<size_t>(V4) + i];
+                const float rm = s_max[r];
+                const float sc = w * s_inv[r];
+                e.x = fmaf(sc, __expf(l.x - rm), e.x);
+                e.y = fmaf(sc, __expf(l.y - rm), e.y);
+                e.z = fmaf(sc, __expf(l.z - rm), e.z);
+                e.w = fmaf(sc, __expf(l.w - rm), e.w);
+                w *= decay;
+            }
+            ema4[i] = e;
+        }
+    } else {
+        for (int i = tid; i < V; i += stride) {
+            float e = ema[i] * decay_pow_m;
+            float w = 1.0f;
+            for (int r = n_rows - 1; r >= 0; --r) {
+                const float l = logits[static_cast<size_t>(r) * static_cast<size_t>(V) + i];
+                e = fmaf(w * s_inv[r], __expf(l - s_max[r]), e);
+                w *= decay;
+            }
+            ema[i] = e;
+        }
     }
 }
 
@@ -4672,12 +4877,42 @@ void launch_vocab_softmax_ema_f32(
     int n_rows,
     int V,
     float decay,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float* d_scratch)
 {
     if (!d_logits || !d_ema || n_rows <= 0 || V <= 0) return;
-    for (int r = 0; r < n_rows; ++r) {
-        vocab_softmax_ema_kernel<<<1, 1024, 0, stream>>>(
-            d_logits + size_t(r) * size_t(V), d_ema, V, decay);
+
+    float* ws = d_scratch;
+    if (ws == nullptr) {
+        static float* s_ema_ws = nullptr;
+        if (s_ema_ws == nullptr) {
+            constexpr size_t ws_floats = size_t(VOCAB_EMA_MAX_BATCH) * size_t(2 * VOCAB_EMA_MAX_BLOCKS + 2);
+            HF_CUDA_CHECK(cudaMalloc(&s_ema_ws, ws_floats * sizeof(float)));
+        }
+        ws = s_ema_ws;
+    }
+
+    const int n_blocks = std::max(1, std::min(VOCAB_EMA_MAX_BLOCKS, (V + 1023) / 1024));
+    const int apply_blocks = ((V & 3) == 0)
+        ? std::max(1, std::min(512, ((V >> 2) + 255) / 256))
+        : std::max(1, std::min(512, (V + 255) / 256));
+
+    for (int off = 0; off < n_rows; off += VOCAB_EMA_MAX_BATCH) {
+        const int bm = std::min(VOCAB_EMA_MAX_BATCH, n_rows - off);
+        const float* log_slice = d_logits + size_t(off) * size_t(V);
+        float* b_max   = ws;
+        float* b_sum   = b_max + size_t(bm) * size_t(n_blocks);
+        float* r_max   = b_sum + size_t(bm) * size_t(n_blocks);
+        float* r_inv   = r_max + size_t(bm);
+
+        vocab_softmax_stats_stage1_kernel<<<dim3(n_blocks, bm), 256, 0, stream>>>(
+            log_slice, b_max, b_sum, V, n_blocks);
+        vocab_softmax_stats_stage2_kernel<<<bm, 256, 0, stream>>>(
+            b_max, b_sum, r_max, r_inv, n_blocks);
+        float d_pow = 1.0f;
+        for (int i = 0; i < bm; ++i) d_pow *= decay;
+        vocab_softmax_ema_apply_kernel<<<apply_blocks, 256, 0, stream>>>(
+            log_slice, d_ema, r_max, r_inv, bm, V, decay, d_pow);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

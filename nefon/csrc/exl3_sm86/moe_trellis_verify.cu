@@ -1476,13 +1476,14 @@ void launch_exl3_linear_f32(
         spec.y_f32[0] = y_f32;
         spec.y_f16[0] = y_f16;
         if (M <= EXL3_MAX_DECODE_M && n_blocks128 >= 256) {
-            // Fast LM-head path: WHT-in + k_grid=1 fused kernel (785 GB/s!)
+            // Fast LM-head path: WHT-in + k_grid=1 fused kernel (788 GB/s with NT loads on >=128K vocab!)
+            const bool lm_nt = (nt_override >= 0) ? nt : (nt || (n_blocks128 >= 1024));
             ScratchBumpAllocator sb(scratch, 32ULL << 20);
             auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
             const int in_warps = M * k_blocks;
             if (in_warps <= 64) wht128_in_single_f32_kernel<<<in_warps, 32, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features);
             else                wht128_in_single_f32_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features);
-            launch_exl3_linear_decode_with_partials(x_rot, w, nullptr, y_f32, y_f16, M, stream, nt);
+            launch_exl3_linear_decode_with_partials(x_rot, w, nullptr, y_f32, y_f16, M, stream, lm_nt);
             return;
         }
         launch_exl3_multi_linear_f32(x_f32, scratch, spec, M, stream, nt_override);
@@ -1588,10 +1589,11 @@ void launch_exl3_linear_prerotated(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    int nt_override
+    int nt_override,
+    int y_row_stride
 ) {
     if (M > 8) {
-        launch_exl3_linear_prefill(x_rot, scratch, w, y_f32, y_f16, M, stream, true);
+        launch_exl3_linear_prefill(x_rot, scratch, w, y_f32, y_f16, M, stream, true, y_row_stride);
         return;
     }
     ScratchBumpAllocator sb(scratch, 32ULL << 20);
@@ -2676,6 +2678,48 @@ void exl3_multi_splitk_f32_lds_kernel(
     }
 }
 
+// Shared-x fused multi-projection WHT-128 for prefill (M > 8):
+// Reads x_f32 [M, K] ONCE from HBM into registers and produces up to 4 rotated FP16 views
+// (each with its own suh[p]) in a single kernel launch (eliminates 4x f32_to_f16 + 4x wht128_in!).
+__global__ __launch_bounds__(256)
+void wht128_in_multi_f32_shared_x_kernel(
+    const float* __restrict__ x_f32,
+    Exl3MultiKernelArgs args,
+    half* __restrict__ x_rot_all,
+    int M
+) {
+    const int k_blocks = args.K >> 7;
+    const int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_global >= M * k_blocks) return;
+
+    const int m = warp_global / k_blocks;
+    const int kb = warp_global - m * k_blocks;
+    const int lane = threadIdx.x & 31;
+    const int col = (kb << 7) + (lane << 2);
+
+    const float4 xv = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * args.K + col);
+    const size_t proj_stride = static_cast<size_t>(M) * static_cast<size_t>(args.K);
+    const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(args.K) + static_cast<size_t>(col);
+
+    for (int p = 0; p < args.count; ++p) {
+        const uint2 sv = *reinterpret_cast<const uint2*>(args.suh[p] + col);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        float v0 = xv.x * __low2float(s0);
+        float v1 = xv.y * __high2float(s0);
+        float v2 = xv.z * __low2float(s1);
+        float v3 = xv.w * __high2float(s1);
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+
+        uint2 out_v;
+        half2 o0 = __floats2half2_rn(v0, v1);
+        half2 o1 = __floats2half2_rn(v2, v3);
+        out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
+        out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(x_rot_all + static_cast<size_t>(p) * proj_stride + row_off) = out_v;
+    }
+}
+
 void launch_exl3_multi_linear_f32(
     const float* x_f32,
     void* scratch,
@@ -2686,19 +2730,46 @@ void launch_exl3_multi_linear_f32(
 ) {
     if (spec.count <= 0 || M <= 0) return;
     auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
-    if (M > EXL3_MAX_DECODE_M) {
+    if (M > 8) {
         const int K = spec.w[0]->in_features;
+        bool same_k = (spec.count <= 4);
+        for (int i = 1; i < spec.count; ++i) {
+            if (spec.w[i]->in_features != K) { same_k = false; break; }
+        }
+        const size_t one_x_elems = static_cast<size_t>(M) * static_cast<size_t>(K);
+        const size_t all_x_bytes = align256(static_cast<size_t>(spec.count) * one_x_elems * sizeof(half));
+        const int in_warps = M * (K >> 7);
+        if (same_k && spec.count >= 2 && all_x_bytes <= (16ULL << 20)) {
+            Exl3MultiKernelArgs in_args{};
+            in_args.count = spec.count;
+            in_args.K = K;
+            for (int i = 0; i < spec.count; ++i) in_args.suh[i] = spec.w[i]->suh;
+            half* x_rot_all = static_cast<half*>(scratch);
+            void* rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + all_x_bytes);
+            wht128_in_multi_f32_shared_x_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
+                x_f32, in_args, x_rot_all, M);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            for (int i = 0; i < spec.count; ++i) {
+                launch_exl3_linear_prerotated(
+                    x_rot_all + static_cast<size_t>(i) * one_x_elems, rest,
+                    *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
+                    spec.y_row_stride[i]);
+            }
+            return;
+        }
         Exl3MultiKernelArgs single_args{};
         single_args.count = 1;
-        single_args.K = K;
-        const size_t x_off = align256(static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(half));
-        half* x_rot = static_cast<half*>(scratch);
-        void* rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + x_off);
-        const int in_warps = M * (K >> 7);
         for (int i = 0; i < spec.count; ++i) {
+            single_args.K = spec.w[i]->in_features;
             single_args.suh[0] = spec.w[i]->suh;
-            wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, 1), 256, 0, stream>>>(x_f32, single_args, x_rot, M);
-            launch_exl3_linear_prerotated(x_rot, rest, *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override);
+            const size_t x_off = align256(static_cast<size_t>(M) * static_cast<size_t>(single_args.K) * sizeof(half));
+            half* x_rot = static_cast<half*>(scratch);
+            void* rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + x_off);
+            const int iw = M * (single_args.K >> 7);
+            wht128_in_multi_f32_kernel<<<dim3((iw + 7) / 8, 1), 256, 0, stream>>>(x_f32, single_args, x_rot, M);
+            launch_exl3_linear_prerotated(
+                x_rot, rest, *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
+                spec.y_row_stride[i]);
         }
         return;
     }
@@ -2761,7 +2832,14 @@ void launch_exl3_multi_linear_f32(
     if (sk_mode > 0 && cum_blk128 < 256) {
         const bool fused_reduce = (sk_mode == 2) && (cum_blk128 <= EXL3_SPLITK_MAX_BLK128);
         const int base_ctas     = fused_reduce ? cum_blk128 : cum_cta;
-        const int target_ctas   = get_hip_splitk_target_ctas(576, 6);
+        static const int env_multi_target = []() {
+            if (const char* s = std::getenv("NEFON_EXL3_MULTI_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
+            return 0;
+        }();
+        const int target_ctas   = (env_multi_target > 0)
+            ? env_multi_target
+            : ((M == 1 && cum_blk128 >= 128) ? get_hip_splitk_target_ctas(288, 3)
+                                             : get_hip_splitk_target_ctas(576, 6));
         const int max_kg_mem    = std::max(1, static_cast<int>(
             (16ULL << 20) / (static_cast<size_t>(M) * static_cast<size_t>(args.total_N) * sizeof(float))));
         const int k_grid        = pick_exl3_kblk_divisor(base_ctas, k_blocks, target_ctas, std::min(32, max_kg_mem));
@@ -3341,7 +3419,9 @@ void launch_exl3_linear_argmax_f32(
 
     float* block_vals = d_argmax_scratch;
     int32_t* block_idx = reinterpret_cast<int32_t*>(d_argmax_scratch + n_blocks128);
-    const bool nt = nefon_nontemporal_weight_loads(1, nt_override);
+    const bool nt = (nt_override >= 0)
+        ? nefon_nontemporal_weight_loads(1, nt_override)
+        : (nefon_nontemporal_weight_loads(1, -1) || (n_blocks128 >= 1024));
     auto dispatch_s1 = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
             exl3_lm_head_argmax_stage1_kernel<B, NT, false><<<n_blocks128, 256, 0, stream>>>(
@@ -3388,7 +3468,9 @@ void launch_exl3_linear_argmax_prob_f32(
     float* block_vals = d_argmax_scratch;
     int32_t* block_idx = reinterpret_cast<int32_t*>(d_argmax_scratch + n_blocks);
     float* block_sumexp = d_argmax_scratch + 2 * n_blocks;
-    const bool nt = nefon_nontemporal_weight_loads(1, nt_override);
+    const bool nt = (nt_override >= 0)
+        ? nefon_nontemporal_weight_loads(1, nt_override)
+        : (nefon_nontemporal_weight_loads(1, -1) || (n_blocks >= 1024));
     auto dispatch_s1 = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
             exl3_lm_head_argmax_stage1_kernel<B, NT, true><<<n_blocks, 256, 0, stream>>>(

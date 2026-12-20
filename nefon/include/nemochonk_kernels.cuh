@@ -421,6 +421,25 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     cudaStream_t stream,
     int M = 1);
 
+// Ultra-Long Prefill Host-KV Staging (Zero-Extra-VRAM):
+// When total_pos * row_bytes > staging_bytes and all queries are sparse (past_len >= topk_cap),
+// gathers only the unique selected top-K KV rows into `staging_buf` in strictly ascending order
+// (guaranteeing remapped_slot <= orig_pos < seq_len) and remaps `d_topk_idx` -> `out_remapped_topk`.
+// Returns true on success (bit-exact vs direct host KV); returns false if unique rows exceed capacity.
+bool launch_dsa_stage_unique_host_kv(
+    const uint8_t* kv_cache_host_dev,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk_cap,
+    size_t row_bytes,
+    void* staging_buf,
+    size_t staging_bytes,
+    const uint8_t*& out_staged_kv,
+    const int32_t*& out_remapped_topk,
+    cudaStream_t stream);
+
 // ============================================================================
 // 4b. Portable GPU Sampler & Lossless Speculative Verification (CUDA + HIP)
 // ============================================================================

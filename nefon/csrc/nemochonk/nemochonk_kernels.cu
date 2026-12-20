@@ -5804,6 +5804,239 @@ void launch_dsa_sparse_mqa_k4v2(
     }
 }
 
+__global__ __launch_bounds__(256)
+void dsa_stage_mark_topk_kernel(
+    const int32_t* __restrict__ d_topk_idx,
+    const int32_t* __restrict__ d_topk_counts,
+    uint8_t* __restrict__ d_mark,
+    int total_pos,
+    int M,
+    int topk_cap)
+{
+    const int m = blockIdx.y;
+    const int j = blockIdx.x * 256 + threadIdx.x;
+    if (m >= M || j >= topk_cap) return;
+    const int n_sel = d_topk_counts ? min(d_topk_counts[m], topk_cap) : topk_cap;
+    if (j >= n_sel) return;
+    const int32_t p = d_topk_idx[static_cast<size_t>(m) * static_cast<size_t>(topk_cap) + static_cast<size_t>(j)];
+    if (p >= 0 && p < total_pos) {
+        d_mark[p] = 1u;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dsa_stage_block_count_kernel(
+    const uint8_t* __restrict__ d_mark,
+    int32_t* __restrict__ d_block_counts,
+    int total_pos)
+{
+    __shared__ int32_t s_cnt[256];
+    const int tid = threadIdx.x;
+    const int p = blockIdx.x * 256 + tid;
+    s_cnt[tid] = (p < total_pos && d_mark[p] != 0u) ? 1 : 0;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        d_block_counts[blockIdx.x] = s_cnt[0];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dsa_stage_block_prefix_kernel(
+    int32_t* __restrict__ d_block_counts,
+    int n_blocks)
+{
+    __shared__ int32_t s[256];
+    const int tid = threadIdx.x;
+    int32_t carry = 0;
+    for (int base = 0; base < n_blocks; base += 256) {
+        const int idx = base + tid;
+        s[tid] = (idx < n_blocks) ? d_block_counts[idx] : 0;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            const int32_t add = (tid >= off) ? s[tid - off] : 0;
+            __syncthreads();
+            s[tid] += add;
+            __syncthreads();
+        }
+        if (idx < n_blocks) {
+            d_block_counts[idx] = carry + ((tid > 0) ? s[tid - 1] : 0);
+        }
+        carry += s[255];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        d_block_counts[n_blocks] = carry;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dsa_stage_assign_compact_kernel(
+    const uint8_t* __restrict__ d_mark,
+    const int32_t* __restrict__ d_block_offsets,
+    int32_t* __restrict__ d_pos_to_compact,
+    int32_t* __restrict__ d_unique_pos,
+    int total_pos)
+{
+    __shared__ int32_t s[256];
+    const int tid = threadIdx.x;
+    const int p = blockIdx.x * 256 + tid;
+    const int32_t mk = (p < total_pos && d_mark[p] != 0u) ? 1 : 0;
+    s[tid] = mk;
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        const int32_t add = (tid >= off) ? s[tid - off] : 0;
+        __syncthreads();
+        s[tid] += add;
+        __syncthreads();
+    }
+    if (p < total_pos) {
+        if (mk != 0) {
+            const int32_t slot = d_block_offsets[blockIdx.x] + ((tid > 0) ? s[tid - 1] : 0);
+            d_pos_to_compact[p] = slot;
+            d_unique_pos[slot] = p;
+        } else {
+            d_pos_to_compact[p] = -1;
+        }
+    }
+}
+
+__global__ __launch_bounds__(32)
+void dsa_stage_gather_rows_kernel(
+    const uint8_t* __restrict__ kv_cache_host_dev,
+    const int32_t* __restrict__ d_unique_pos,
+    uint8_t* __restrict__ d_compact_kv,
+    int unique_cnt,
+    size_t row_bytes)
+{
+    const int slot = blockIdx.x;
+    if (slot >= unique_cnt) return;
+    const int lane = threadIdx.x;
+    const int32_t src_p = d_unique_pos[slot];
+    const uint8_t* src = kv_cache_host_dev + static_cast<size_t>(src_p) * row_bytes;
+    uint8_t* dst = d_compact_kv + static_cast<size_t>(slot) * row_bytes;
+    if ((row_bytes & 15ULL) == 0ULL &&
+        (reinterpret_cast<uintptr_t>(src) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+        const int n_u4 = static_cast<int>(row_bytes >> 4);
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        for (int i = lane; i < n_u4; i += 32) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (size_t i = static_cast<size_t>(lane); i < row_bytes; i += 32ULL) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dsa_stage_remap_topk_kernel(
+    const int32_t* __restrict__ d_topk_idx,
+    const int32_t* __restrict__ d_topk_counts,
+    const int32_t* __restrict__ d_pos_to_compact,
+    int32_t* __restrict__ d_remapped_topk,
+    int total_pos,
+    int M,
+    int topk_cap)
+{
+    const int m = blockIdx.y;
+    const int j = blockIdx.x * 256 + threadIdx.x;
+    if (m >= M || j >= topk_cap) return;
+    const int n_sel = d_topk_counts ? min(d_topk_counts[m], topk_cap) : topk_cap;
+    const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(topk_cap) + static_cast<size_t>(j);
+    if (j < n_sel) {
+        const int32_t p = d_topk_idx[idx];
+        d_remapped_topk[idx] = (p >= 0 && p < total_pos) ? d_pos_to_compact[p] : -1;
+    } else {
+        d_remapped_topk[idx] = -1;
+    }
+}
+
+bool launch_dsa_stage_unique_host_kv(
+    const uint8_t* kv_cache_host_dev,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk_cap,
+    size_t row_bytes,
+    void* staging_buf,
+    size_t staging_bytes,
+    const uint8_t*& out_staged_kv,
+    const int32_t*& out_remapped_topk,
+    cudaStream_t stream)
+{
+    out_staged_kv = kv_cache_host_dev;
+    out_remapped_topk = d_topk_idx;
+    if (!kv_cache_host_dev || !d_topk_idx || !staging_buf || M <= 0 || topk_cap <= 0 || row_bytes == 0) {
+        return false;
+    }
+    // Every row m in [0..M-1] must be strictly sparse (past_len + m + 1 > topk_cap) so all accesses go through remapped_topk.
+    if (past_len < topk_cap) {
+        return false;
+    }
+    const int total_pos = past_len + M;
+    const int n_blocks = (total_pos + 255) / 256;
+    auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+
+    const size_t mark_bytes    = align256(static_cast<size_t>(total_pos));
+    const size_t map_bytes     = align256(static_cast<size_t>(total_pos) * sizeof(int32_t));
+    const size_t bcnt_bytes    = align256(static_cast<size_t>(n_blocks + 1) * sizeof(int32_t));
+    const size_t remap_bytes   = align256(static_cast<size_t>(M) * static_cast<size_t>(topk_cap) * sizeof(int32_t));
+    const size_t meta_bytes    = mark_bytes + map_bytes + bcnt_bytes + remap_bytes;
+    if (meta_bytes + row_bytes + 512ULL >= staging_bytes) {
+        return false;
+    }
+    const size_t rem_bytes = staging_bytes - meta_bytes - 256ULL;
+    const size_t max_unique_cap = rem_bytes / (row_bytes + sizeof(int32_t));
+    if (max_unique_cap == 0) {
+        return false;
+    }
+
+    uint8_t* base = static_cast<uint8_t*>(staging_buf);
+    size_t off = 0;
+    uint8_t* d_mark          = base + off; off += mark_bytes;
+    int32_t* d_pos_to_compact = reinterpret_cast<int32_t*>(base + off); off += map_bytes;
+    int32_t* d_block_counts  = reinterpret_cast<int32_t*>(base + off); off += bcnt_bytes;
+    int32_t* d_remapped_topk = reinterpret_cast<int32_t*>(base + off); off += remap_bytes;
+    int32_t* d_unique_pos    = reinterpret_cast<int32_t*>(base + off);
+    off += align256(max_unique_cap * sizeof(int32_t));
+    uint8_t* d_compact_kv    = base + off;
+
+    HF_CUDA_CHECK(cudaMemsetAsync(d_mark, 0, static_cast<size_t>(total_pos), stream));
+    const dim3 topk_grid((topk_cap + 255) / 256, M);
+    dsa_stage_mark_topk_kernel<<<topk_grid, 256, 0, stream>>>(
+        d_topk_idx, d_topk_counts, d_mark, total_pos, M, topk_cap);
+    dsa_stage_block_count_kernel<<<n_blocks, 256, 0, stream>>>(d_mark, d_block_counts, total_pos);
+    dsa_stage_block_prefix_kernel<<<1, 256, 0, stream>>>(d_block_counts, n_blocks);
+
+    int32_t unique_cnt = 0;
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        &unique_cnt, d_block_counts + n_blocks, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    if (unique_cnt <= 0 || static_cast<size_t>(unique_cnt) > max_unique_cap) {
+        return false;
+    }
+
+    dsa_stage_assign_compact_kernel<<<n_blocks, 256, 0, stream>>>(
+        d_mark, d_block_counts, d_pos_to_compact, d_unique_pos, total_pos);
+    dsa_stage_gather_rows_kernel<<<unique_cnt, 32, 0, stream>>>(
+        kv_cache_host_dev, d_unique_pos, d_compact_kv, unique_cnt, row_bytes);
+    dsa_stage_remap_topk_kernel<<<topk_grid, 256, 0, stream>>>(
+        d_topk_idx, d_topk_counts, d_pos_to_compact, d_remapped_topk, total_pos, M, topk_cap);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    out_staged_kv = d_compact_kv;
+    out_remapped_topk = d_remapped_topk;
+    return true;
+}
+
 void warmup_dsa_fast_scratch(cudaStream_t stream) {
     (void)get_dsa_fast_scratch(stream);
 }

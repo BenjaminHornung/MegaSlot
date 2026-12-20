@@ -1302,6 +1302,12 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
         nc_exl3_lds_tile_loop_exact<K_BITS, 2, NT, HAS_PRE>(trellis_u32, s_x_u32, x_stride_u32, n_tiles, nt, total_kt, lane, acc0, acc1, pre_reg0);
         return;
     }
+    if constexpr (MAX_M >= 3) {
+        if (cnt == 3) {
+            nc_exl3_lds_tile_loop_exact<K_BITS, 3, NT, HAS_PRE>(trellis_u32, s_x_u32, x_stride_u32, n_tiles, nt, total_kt, lane, acc0, acc1, pre_reg0);
+            return;
+        }
+    }
 
     constexpr int TILE_U32 = 8 * K_BITS;
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
@@ -1525,7 +1531,181 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_grouped(
         nc_exl3_splitk_tile_loop_exact<K_BITS, 2, NT>(trellis_u32, in_rot_u32, pair_ids, 2, K_DIM, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
         return;
     }
+    if constexpr (MAX_M >= 3) {
+        if (cnt == 3) {
+            nc_exl3_splitk_tile_loop_exact<K_BITS, 3, NT>(trellis_u32, in_rot_u32, pair_ids, 3, K_DIM, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+            return;
+        }
+    }
     nc_exl3_splitk_tile_loop_exact<K_BITS, MAX_M, NT>(trellis_u32, in_rot_u32, pair_ids, cnt, K_DIM, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+}
+
+// 2-N-Tile/Warp Grouped Split-K W2 Loop for M=2..4:
+//   - Loads a1_rot ONCE per (k-tile, m) and reuses across BOTH nt0 and nt0+1!
+//   - 2-bit: ONE contiguous 128-byte load (wp0 + lane) covers BOTH nt0 & nt0+1!
+//   - 3-bit: 1-deep prefetch across both nt0 & nt0+1!
+//   - HALF the CTAs (L>>7 vs L>>6) and HALF the global a1_rot traffic!
+template <int K_BITS, int CNT, bool NT = false>
+__device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ in_rot_u32,
+    const int32_t* pair_ids,
+    int cnt,
+    int K_DIM,
+    int n_tiles,
+    int nt0,
+    int k_start,
+    int k_end,
+    int lane,
+    float* acc0_0, float* acc1_0,
+    float* acc0_1, float* acc1_1)
+{
+    constexpr int TILE_U32 = 8 * K_BITS;
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
+    const uint32_t* wp0 = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) * static_cast<size_t>(TILE_U32);
+    const size_t row_u32 = static_cast<size_t>(K_DIM >> 1);
+    const uint32_t* x_base = in_rot_u32 + (k_start << 3) + (lane & 3);
+    const int n_kt = k_end - k_start;
+
+    size_t p_off[CNT];
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        const int pm = (m < cnt) ? pair_ids[m] : pair_ids[0];
+        p_off[m] = static_cast<size_t>(pm) * row_u32;
+    }
+
+    float r0_0[CNT], r1_0[CNT], r0_1[CNT], r1_1[CNT];
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        r0_0[m] = acc0_0[m]; r1_0[m] = acc1_0[m];
+        r0_1[m] = acc0_1[m]; r1_1[m] = acc1_1[m];
+    }
+
+    auto dot_2n = [&](uint32_t a0_0, uint32_t a1_0, uint32_t a2_0, uint32_t a3_0,
+                      uint32_t a0_1, uint32_t a1_1, uint32_t a2_1, uint32_t a3_1) {
+#pragma unroll
+        for (int m = 0; m < CNT; ++m) {
+            const uint32_t* xp = x_base + p_off[m];
+            const uint32_t b0 = __ldg(xp);
+            const uint32_t b1 = __ldg(xp + 4);
+            r0_0[m] = nc_exl3_dot2_f16_acc(a0_0, b0, nc_exl3_dot2_f16_acc(a2_0, b1, r0_0[m]));
+            r1_0[m] = nc_exl3_dot2_f16_acc(a1_0, b0, nc_exl3_dot2_f16_acc(a3_0, b1, r1_0[m]));
+            r0_1[m] = nc_exl3_dot2_f16_acc(a0_1, b0, nc_exl3_dot2_f16_acc(a2_1, b1, r0_1[m]));
+            r1_1[m] = nc_exl3_dot2_f16_acc(a1_1, b0, nc_exl3_dot2_f16_acc(a3_1, b1, r1_1[m]));
+        }
+        x_base += 8;
+    };
+
+    if constexpr (K_BITS == 2) {
+        const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
+        const uint32_t i_hi = (i_lo + 15u) & 15u;
+        const uint32_t sh   = (lane & 1) ? 0u : 16u;
+
+        auto consume_2n = [&](uint32_t reg_val) {
+            uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+            nc_dq8_2bit_from_pair<0>(reg_val, i_lo, i_hi, sh, a0_0, a1_0, a2_0, a3_0);
+            nc_dq8_2bit_from_pair<1>(reg_val, i_lo, i_hi, sh, a0_1, a1_1, a2_1, a3_1);
+            dot_2n(a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1);
+        };
+
+        if (n_kt >= 2) {
+            uint32_t reg0 = hf::ld_weight<NT>(wp0 + lane); wp0 += kt_stride;
+            uint32_t reg1 = hf::ld_weight<NT>(wp0 + lane); wp0 += kt_stride;
+            for (int kt = 0; kt + 2 < n_kt; ++kt) {
+                const uint32_t reg2 = hf::ld_weight<NT>(wp0 + lane);
+                wp0 += kt_stride;
+                consume_2n(reg0);
+                reg0 = reg1;
+                reg1 = reg2;
+            }
+            consume_2n(reg0);
+            consume_2n(reg1);
+        } else if (n_kt == 1) {
+            consume_2n(hf::ld_weight<NT>(wp0 + lane));
+        }
+    } else if constexpr (K_BITS == 3) {
+        const hf::Dq3LaneMeta m3(lane);
+        if (n_kt > 0) {
+            const uint32_t* wp1 = wp0 + TILE_U32;
+            uint32_t u0_0 = hf::ld_weight<NT>(wp0 + m3.idx0);
+            uint32_t u1_0 = hf::ld_weight<NT>(wp0 + m3.idx1);
+            uint32_t u2_0 = hf::ld_weight<NT>(wp0 + m3.idx2);
+            uint32_t u0_1 = hf::ld_weight<NT>(wp1 + m3.idx0);
+            uint32_t u1_1 = hf::ld_weight<NT>(wp1 + m3.idx1);
+            uint32_t u2_1 = hf::ld_weight<NT>(wp1 + m3.idx2);
+            wp0 += kt_stride;
+            for (int kt = 0; kt + 1 < n_kt; ++kt) {
+                const uint32_t* np1 = wp0 + TILE_U32;
+                const uint32_t nu0_0 = hf::ld_weight<NT>(wp0 + m3.idx0);
+                const uint32_t nu1_0 = hf::ld_weight<NT>(wp0 + m3.idx1);
+                const uint32_t nu2_0 = hf::ld_weight<NT>(wp0 + m3.idx2);
+                const uint32_t nu0_1 = hf::ld_weight<NT>(np1 + m3.idx0);
+                const uint32_t nu1_1 = hf::ld_weight<NT>(np1 + m3.idx1);
+                const uint32_t nu2_1 = hf::ld_weight<NT>(np1 + m3.idx2);
+                wp0 += kt_stride;
+                uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+                nc_dq8_3bit_from_regs(u0_0, u1_0, u2_0, m3.sh, a0_0, a1_0, a2_0, a3_0);
+                nc_dq8_3bit_from_regs(u0_1, u1_1, u2_1, m3.sh, a0_1, a1_1, a2_1, a3_1);
+                dot_2n(a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1);
+                u0_0 = nu0_0; u1_0 = nu1_0; u2_0 = nu2_0;
+                u0_1 = nu0_1; u1_1 = nu1_1; u2_1 = nu2_1;
+            }
+            uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+            nc_dq8_3bit_from_regs(u0_0, u1_0, u2_0, m3.sh, a0_0, a1_0, a2_0, a3_0);
+            nc_dq8_3bit_from_regs(u0_1, u1_1, u2_1, m3.sh, a0_1, a1_1, a2_1, a3_1);
+            dot_2n(a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1);
+        }
+    } else {
+        const hf::Dq5LaneMeta m5(lane);
+        const hf::Dq6LaneMeta m6(lane);
+        for (int kt = 0; kt < n_kt; ++kt) {
+            uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+            hf::dq8_mul1_bits_mma_a<K_BITS, NT>(wp0, lane, m5, m6, a0_0, a1_0, a2_0, a3_0);
+            hf::dq8_mul1_bits_mma_a<K_BITS, NT>(wp0 + TILE_U32, lane, m5, m6, a0_1, a1_1, a2_1, a3_1);
+            dot_2n(a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1);
+            wp0 += kt_stride;
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        acc0_0[m] = r0_0[m]; acc1_0[m] = r1_0[m];
+        acc0_1[m] = r0_1[m]; acc1_1[m] = r1_1[m];
+    }
+}
+
+template <int K_BITS, int MAX_M, bool NT = false>
+__device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_grouped(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ in_rot_u32,
+    const int32_t pair_ids[MAX_M],
+    int cnt,
+    int K_DIM,
+    int n_tiles,
+    int nt0,
+    int k_start,
+    int k_end,
+    int lane,
+    float acc0_0[MAX_M], float acc1_0[MAX_M],
+    float acc0_1[MAX_M], float acc1_1[MAX_M])
+{
+    if (cnt == 2) {
+        nc_exl3_splitk_tile_loop_2n_exact<K_BITS, 2, NT>(
+            trellis_u32, in_rot_u32, pair_ids, 2, K_DIM, n_tiles, nt0, k_start, k_end, lane,
+            acc0_0, acc1_0, acc0_1, acc1_1);
+        return;
+    }
+    if constexpr (MAX_M >= 3) {
+        if (cnt == 3) {
+            nc_exl3_splitk_tile_loop_2n_exact<K_BITS, 3, NT>(
+                trellis_u32, in_rot_u32, pair_ids, 3, K_DIM, n_tiles, nt0, k_start, k_end, lane,
+                acc0_0, acc1_0, acc0_1, acc1_1);
+            return;
+        }
+    }
+    nc_exl3_splitk_tile_loop_2n_exact<K_BITS, MAX_M, NT>(
+        trellis_u32, in_rot_u32, pair_ids, cnt, K_DIM, n_tiles, nt0, k_start, k_end, lane,
+        acc0_0, acc1_0, acc0_1, acc1_1);
 }
 
 // ============================================================================
@@ -2706,6 +2886,127 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
         acc0_1 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0_1));
         acc1_1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1_1));
         wp0 += kt_stride;
+    }
+}
+
+template <int BITS_MODE, int MAX_M, bool NT = false>
+__global__ __launch_bounds__(128)
+void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
+    const half* __restrict__ a1_rot,                 // [total_pairs, FF]
+    Exl3GroupPlanView plan,
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    float* __restrict__ partials,                    // [k_grid, total_pairs, L]
+    int FF, int L, int total_pairs, int E, int k_grid)
+{
+    const int u = blockIdx.z;
+    if (u >= *plan.num_uniq) return;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb   = blockIdx.x;
+    const int nt0  = (nb << 3) + (warp << 1);
+    const int kp   = blockIdx.y;
+    const int n_tiles = L >> 4;
+    if (nt0 + 1 >= n_tiles) return;
+
+    const int e   = plan.uniq_e[u];
+    const int cnt = plan.uniq_cnt[u];
+    if (e < 0 || e >= E || cnt <= 0) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w2_trellis) return;
+
+    int32_t pair_ids[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        pair_ids[m] = (m < cnt) ? plan.uniq_pairs[u * EXL3_GRP_MAX_M + m] : 0;
+    }
+
+    const int total_kt = FF >> 4;
+    const int kt_per   = (total_kt + k_grid - 1) / k_grid;
+    const int k_start  = kp * kt_per;
+    const int k_end    = min(total_kt, k_start + kt_per);
+
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w2_trellis);
+    const uint32_t* a1_u32      = reinterpret_cast<const uint32_t*>(a1_rot);
+
+    float acc0_0[MAX_M], acc1_0[MAX_M], acc0_1[MAX_M], acc1_1[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        acc0_0[m] = 0.0f; acc1_0[m] = 0.0f;
+        acc0_1[m] = 0.0f; acc1_1[m] = 0.0f;
+    }
+
+    if (k_start < k_end) {
+        if (cnt == 1) {
+            const uint32_t* x0_u32 = a1_u32 + static_cast<size_t>(pair_ids[0]) * static_cast<size_t>(FF >> 1);
+            auto run_1 = [&]<int B>() {
+                nc_exl3_splitk_tile_loop_2n<B, NT>(
+                    trellis_u32, x0_u32, n_tiles, nt0, k_start, k_end, lane,
+                    acc0_0[0], acc1_0[0], acc0_1[0], acc1_1[0]);
+            };
+            if constexpr (BITS_MODE == 2)      run_1.template operator()<2>();
+            else if constexpr (BITS_MODE == 3) run_1.template operator()<3>();
+            else if constexpr (BITS_MODE == 23) {
+                if (ex.w2_bits == 2)      run_1.template operator()<2>();
+                else if (ex.w2_bits == 3) run_1.template operator()<3>();
+            } else {
+                switch (ex.w2_bits) {
+                    case 1: run_1.template operator()<1>(); break;
+                    case 2: run_1.template operator()<2>(); break;
+                    case 3: run_1.template operator()<3>(); break;
+                    case 4: run_1.template operator()<4>(); break;
+                    case 5: run_1.template operator()<5>(); break;
+                    case 6: run_1.template operator()<6>(); break;
+                    case 8: run_1.template operator()<8>(); break;
+                    default: break;
+                }
+            }
+        } else {
+            auto run_g = [&]<int B>() {
+                nc_exl3_splitk_tile_loop_2n_grouped<B, MAX_M, NT>(
+                    trellis_u32, a1_u32, pair_ids, cnt, FF, n_tiles, nt0, k_start, k_end, lane,
+                    acc0_0, acc1_0, acc0_1, acc1_1);
+            };
+            if constexpr (BITS_MODE == 2)      run_g.template operator()<2>();
+            else if constexpr (BITS_MODE == 3) run_g.template operator()<3>();
+            else if constexpr (BITS_MODE == 23) {
+                if (ex.w2_bits == 2)      run_g.template operator()<2>();
+                else if (ex.w2_bits == 3) run_g.template operator()<3>();
+            } else {
+                switch (ex.w2_bits) {
+                    case 1: run_g.template operator()<1>(); break;
+                    case 2: run_g.template operator()<2>(); break;
+                    case 3: run_g.template operator()<3>(); break;
+                    case 4: run_g.template operator()<4>(); break;
+                    case 5: run_g.template operator()<5>(); break;
+                    case 6: run_g.template operator()<6>(); break;
+                    case 8: run_g.template operator()<8>(); break;
+                    default: break;
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < cnt) {
+            acc0_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_0[m], 1);
+            acc0_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_0[m], 2);
+            acc1_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_0[m], 1);
+            acc1_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_0[m], 2);
+            acc0_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_1[m], 1);
+            acc0_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_1[m], 2);
+            acc1_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_1[m], 1);
+            acc1_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_1[m], 2);
+            if ((lane & 3) == 0) {
+                const int r = lane >> 2;
+                float* dst = partials + (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pair_ids[m])) * static_cast<size_t>(L) + (nt0 << 4);
+                dst[r]      = acc0_0[m];
+                dst[r + 8]  = acc1_0[m];
+                dst[r + 16] = acc0_1[m];
+                dst[r + 24] = acc1_1[m];
+            }
+        }
     }
 }
 
@@ -6520,7 +6821,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     }();
     static const int env_kg2_mb = []() {
         if (const char* s = std::getenv("NEFON_EXL3_KG2_MB"); s && s[0]) return std::clamp(std::atoi(s), 1, 16);
-        return 8;
+        return 4;
     }();
 
     uint8_t* ws_base = static_cast<uint8_t*>(d_exl3_ws_);
@@ -6655,8 +6956,34 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             else                launch_w1_grp(std::integral_constant<int, 8>{});
             HF_CUDA_CHECK(cudaPeekAtLastError());
 
+            static const bool env_w2_2n_mb = parse_bool_env("NEFON_EXL3_W2_2N_MB", true);
+            const bool use_2n_w2_mb = env_w2_2n_mb && (grp_max_m == 4) && ((L & 127) == 0);
             auto launch_w2_grp = [&](auto max_m_tag) {
                 constexpr int MM = decltype(max_m_tag)::value;
+                if constexpr (MM == 4) {
+                    if (use_2n_w2_mb) {
+                        const dim3 g_w2_2n(L >> 7, k_grid2, total_pairs);
+                        switch (w2_mode) {
+                            case 2:
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<2, 4, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
+                                    d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                                break;
+                            case 3:
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<3, 4, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
+                                    d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                                break;
+                            case 23:
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<23, 4, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
+                                    d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                                break;
+                            default:
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<0, 4, NT><<<g_w2_2n, 128, 0, compute_stream>>>(
+                                    d_exl3_a1_rot_, plan_view, d_experts, d_partials, FF, L, total_pairs, E, k_grid2);
+                                break;
+                        }
+                        return;
+                    }
+                }
                 switch (w2_mode) {
                     case 2:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<2, MM, NT><<<g_w2, 128, 0, compute_stream>>>(
