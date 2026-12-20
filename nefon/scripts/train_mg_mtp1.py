@@ -28,6 +28,71 @@ GGUF_TYPE_UINT32 = 4
 GGUF_TYPE_STRING = 8
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
+GGML_TYPE_Q8_0 = 8
+GGML_TYPE_Q4_K = 12
+
+
+def quantize_q8_0_np(arr: np.ndarray) -> bytes:
+    """Quantize a 2D float32/float16 [rows, cols] array (cols % 32 == 0) to GGML Q8_0."""
+    f = np.ascontiguousarray(arr, dtype=np.float32)
+    rows, cols = f.shape
+    assert cols % 32 == 0
+    blk = f.reshape(rows * (cols // 32), 32)
+    amax = np.max(np.abs(blk), axis=1, keepdims=True)
+    d = (amax / 127.0).astype(np.float16)
+    inv_d = np.where(d.astype(np.float32) > 0.0, 1.0 / d.astype(np.float32), 0.0)
+    qs = np.clip(np.rint(blk * inv_d), -127, 127).astype(np.int8)
+    out = np.empty((blk.shape[0], 34), dtype=np.uint8)
+    out[:, :2] = d.view(np.uint8)
+    out[:, 2:] = qs.view(np.uint8)
+    return out.tobytes()
+
+
+def quantize_q4_k_np(arr: np.ndarray) -> bytes:
+    """Quantize a 2D float32/float16 [rows, cols] array (cols % 256 == 0) to GGML Q4_K."""
+    f = np.ascontiguousarray(arr, dtype=np.float32)
+    rows, cols = f.shape
+    assert cols % 256 == 0
+    sb = f.reshape(rows * (cols // 256), 8, 32)  # [N_sb, 8 sub-blocks, 32]
+    mins = np.min(sb, axis=2)                      # [N_sb, 8]
+    maxs = np.max(sb, axis=2)                      # [N_sb, 8]
+    neg_mins = np.maximum(0.0, -mins)              # [N_sb, 8]
+    scales_f = np.maximum(0.0, maxs - (-neg_mins)) / 15.0  # [N_sb, 8]
+
+    d = np.max(scales_f, axis=1, keepdims=True) / 63.0     # [N_sb, 1]
+    dmin = np.max(neg_mins, axis=1, keepdims=True) / 63.0  # [N_sb, 1]
+    d_f16 = d.astype(np.float16)
+    dmin_f16 = dmin.astype(np.float16)
+    d_val = np.where(d_f16.astype(np.float32) > 0, d_f16.astype(np.float32), 1.0)
+    dm_val = np.where(dmin_f16.astype(np.float32) > 0, dmin_f16.astype(np.float32), 1.0)
+
+    sc = np.clip(np.rint(scales_f / d_val), 0, 63).astype(np.uint8)    # [N_sb, 8]
+    mn = np.clip(np.rint(neg_mins / dm_val), 0, 63).astype(np.uint8)   # [N_sb, 8]
+
+    # Pack 8x 6-bit scales & mins into 12 bytes (GGML Q4_K get_scale_min_k4 layout)
+    packed_sc = np.zeros((sb.shape[0], 12), dtype=np.uint8)
+    packed_sc[:, 0:4] = sc[:, 0:4] & 0x3F
+    packed_sc[:, 4:8] = mn[:, 0:4] & 0x3F
+    packed_sc[:, 8:12] = (sc[:, 4:8] & 0x0F) | ((mn[:, 4:8] & 0x0F) << 4)
+    packed_sc[:, 0:4] |= ((sc[:, 4:8] >> 4) & 0x03) << 6
+    packed_sc[:, 4:8] |= ((mn[:, 4:8] >> 4) & 0x03) << 6
+
+    eff_d = (d_f16.astype(np.float32) * sc.astype(np.float32))[:, :, None]
+    eff_m = (dmin_f16.astype(np.float32) * mn.astype(np.float32))[:, :, None]
+    inv_ed = np.where(eff_d > 0.0, 1.0 / eff_d, 0.0)
+    q = np.clip(np.rint((sb + eff_m) * inv_ed), 0, 15).astype(np.uint8)  # [N_sb, 8, 32]
+
+    # Pack pairs of 32-element sub-blocks into 32 bytes each (low nibble = even, high nibble = odd)
+    q_pairs = q.reshape(sb.shape[0], 4, 2, 32)
+    qs = (q_pairs[:, :, 0, :] & 0x0F) | ((q_pairs[:, :, 1, :] & 0x0F) << 4)  # [N_sb, 4, 32]
+    qs_flat = qs.reshape(sb.shape[0], 128)
+
+    out = np.empty((sb.shape[0], 144), dtype=np.uint8)
+    out[:, 0:2] = d_f16.view(np.uint8)
+    out[:, 2:4] = dmin_f16.view(np.uint8)
+    out[:, 4:16] = packed_sc
+    out[:, 16:144] = qs_flat
+    return out.tobytes()
 
 
 def _pack_gguf_str(s: str) -> bytes:
@@ -35,7 +100,9 @@ def _pack_gguf_str(s: str) -> bytes:
     return struct.pack("<Q", len(b)) + b
 
 
-def write_mtp1_gguf(out_path: str, tensors: dict[str, np.ndarray], hidden_size: int, ff_dim: int) -> None:
+def write_mtp1_gguf(
+    out_path: str, tensors: dict[str, np.ndarray], hidden_size: int, ff_dim: int, quant: str = "f16"
+) -> None:
     """Write an MTP-1 checkpoint in GGUF v3 format (32-byte aligned)."""
     kv_entries = [
         ("general.architecture", GGUF_TYPE_STRING, _pack_gguf_str("muse-glimmer-mtp1")),
@@ -43,14 +110,15 @@ def write_mtp1_gguf(out_path: str, tensors: dict[str, np.ndarray], hidden_size: 
         ("mtp1.intermediate_size", GGUF_TYPE_UINT32, struct.pack("<I", ff_dim)),
     ]
 
+    proj_gtype = {"f16": GGML_TYPE_F16, "q8_0": GGML_TYPE_Q8_0, "q4_k": GGML_TYPE_Q4_K}[quant]
     tensor_order = [
         ("mtp.enorm.weight", GGML_TYPE_F32),
         ("mtp.hnorm.weight", GGML_TYPE_F32),
-        ("mtp.fc.weight", GGML_TYPE_F16),
+        ("mtp.fc.weight", proj_gtype),
         ("mtp.ffn_norm.weight", GGML_TYPE_F32),
-        ("mtp.ffn_gate.weight", GGML_TYPE_F16),
-        ("mtp.ffn_up.weight", GGML_TYPE_F16),
-        ("mtp.ffn_down.weight", GGML_TYPE_F16),
+        ("mtp.ffn_gate.weight", proj_gtype),
+        ("mtp.ffn_up.weight", proj_gtype),
+        ("mtp.ffn_down.weight", proj_gtype),
         ("mtp.out_norm.weight", GGML_TYPE_F32),
     ]
 
@@ -74,7 +142,12 @@ def write_mtp1_gguf(out_path: str, tensors: dict[str, np.ndarray], hidden_size: 
         for d in dims:
             header += struct.pack("<Q", int(d))
         header += struct.pack("<IQ", gtype, cur_offset)
-        raw = arr.tobytes()
+        if gtype == GGML_TYPE_Q4_K:
+            raw = quantize_q4_k_np(arr)
+        elif gtype == GGML_TYPE_Q8_0:
+            raw = quantize_q8_0_np(arr)
+        else:
+            raw = arr.tobytes()
         pad = (32 - (len(raw) % 32)) % 32
         data_chunks.append(raw + (b"\x00" * pad))
         cur_offset += len(raw) + pad
@@ -89,8 +162,8 @@ def write_mtp1_gguf(out_path: str, tensors: dict[str, np.ndarray], hidden_size: 
             f.write(c)
 
 
-def verify_export(out_path: str) -> None:
-    H, FF = 128, 256
+def verify_export(out_path: str, quant: str = "f16") -> None:
+    H, FF = 256, 256
     rng = np.random.default_rng(42)
     tensors = {
         "mtp.enorm.weight": np.ones((H,), dtype=np.float32),
@@ -102,9 +175,9 @@ def verify_export(out_path: str) -> None:
         "mtp.ffn_down.weight": rng.normal(0, 0.02, (H, FF)).astype(np.float16),
         "mtp.out_norm.weight": np.ones((H,), dtype=np.float32),
     }
-    write_mtp1_gguf(out_path, tensors, H, FF)
+    write_mtp1_gguf(out_path, tensors, H, FF, quant=quant)
     sz = os.path.getsize(out_path)
-    print(f"[verify-export] wrote {out_path} ({sz} bytes, H={H}, FF={FF})")
+    print(f"[verify-export] wrote {out_path} ({sz} bytes, H={H}, FF={FF}, quant={quant})")
 
 
 def train_calib(args) -> None:
@@ -275,7 +348,7 @@ def train_calib(args) -> None:
         "mtp.ffn_down.weight": mtp.ffn_down.weight.detach().half().cpu().numpy(),
         "mtp.out_norm.weight": mtp.out_norm.weight.detach().float().cpu().numpy(),
     }
-    write_mtp1_gguf(args.out, state, H, FF)
+    write_mtp1_gguf(args.out, state, H, FF, quant=args.quant)
     print(f"[train_mg_mtp1] exported {args.out}")
 
 
@@ -379,7 +452,7 @@ def train_distill(args) -> None:
         "mtp.ffn_down.weight": mtp.ffn_down.weight.detach().half().cpu().numpy(),
         "mtp.out_norm.weight": mtp.out_norm.weight.detach().float().cpu().numpy(),
     }
-    write_mtp1_gguf(args.out, state, H, FF)
+    write_mtp1_gguf(args.out, state, H, FF, quant=args.quant)
     print(f"[train_mg_mtp1] exported {args.out}")
 
 
@@ -391,6 +464,7 @@ def main() -> int:
     ap.add_argument("--model", default="", help="Path to HF Muse-Glimmer checkpoint")
     ap.add_argument("--corpus", default="", help="JSONL file with {\"text\": ...} calibration samples")
     ap.add_argument("--out", default="mtp1-Muse-Glimmer-1.5-30B-F16.gguf", help="Output GGUF path")
+    ap.add_argument("--quant", default="f16", choices=["f16", "q8_0", "q4_k"], help="Projection weight quant format")
     ap.add_argument("--ff-dim", type=int, default=0, help="MTP-1 FFN intermediate size (default: hidden_size)")
     ap.add_argument("--seq-len", type=int, default=1024, help="Max sequence length per sample")
     ap.add_argument("--epochs", type=int, default=2, help="Distillation epochs")
@@ -399,7 +473,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.verify_export:
-        verify_export(args.verify_export)
+        verify_export(args.verify_export, quant=args.quant)
         return 0
     if args.calib:
         train_calib(args)
