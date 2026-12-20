@@ -641,7 +641,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     const int rem_len = static_cast<int>(prompt_ids.size() - res.prefix_hit);
     int32_t next_tok = 0;
     if (use_df2) {
-        dflash_->reset();
+        if (res.prefix_hit == 0 || !dflash_->restore_checkpoint(engine_.cur_pos())) {
+            dflash_->reset();
+        }
         const int tap_window = std::min(rem_len, (rem_len >= 4096) ? 1024 : 512);
         const int head_no_tap = rem_len - tap_window;
         if (head_no_tap > 0) {
@@ -655,6 +657,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 dflash_->accept_context(past_len, chunk_len, d_taps);
             },
             greedy ? nullptr : logits.data());
+        dflash_->save_checkpoint(engine_.cur_pos());
     } else {
         next_tok = engine_.prefill(
             prompt_ids.data() + res.prefix_hit,

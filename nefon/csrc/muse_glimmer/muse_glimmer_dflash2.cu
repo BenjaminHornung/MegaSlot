@@ -501,6 +501,62 @@ void MuseGlimmerDFlash2::reset() {
     ctx_pos_ = 0;
 }
 
+void MuseGlimmerDFlash2::save_checkpoint(int pos) {
+    if (!initialized_ || pos <= 0) return;
+    cudaStream_t stream = target_->stream();
+    const size_t KVD = size_t(n_kv_heads_) * size_t(head_dim_);
+    const size_t per_layer_bytes = size_t(ring_cap_) * KVD * sizeof(__half);
+    const size_t total_bytes = size_t(num_layers_) * 2ULL * per_layer_bytes;
+
+    Df2Checkpoint* dst = nullptr;
+    if (!ckpts_.empty() && std::abs(ckpts_.back().pos - pos) <= 32) {
+        dst = &ckpts_.back();
+    } else {
+        if (static_cast<int>(ckpts_.size()) >= kMaxDf2Checkpoints) {
+            ckpts_.erase(ckpts_.begin());
+        }
+        ckpts_.emplace_back();
+        dst = &ckpts_.back();
+    }
+    dst->pos = pos;
+    dst->buf.resize(total_bytes);
+    size_t off = 0;
+    for (int l = 0; l < num_layers_; ++l) {
+        const auto& lw = layers_[size_t(l)];
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst->buf.data() + off, lw.k_cache, per_layer_bytes, cudaMemcpyDeviceToHost, stream));
+        off += per_layer_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst->buf.data() + off, lw.v_cache, per_layer_bytes, cudaMemcpyDeviceToHost, stream));
+        off += per_layer_bytes;
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+bool MuseGlimmerDFlash2::restore_checkpoint(int pos) {
+    if (!initialized_ || pos <= 0) return false;
+    for (int ci = static_cast<int>(ckpts_.size()) - 1; ci >= 0; --ci) {
+        const auto& ck = ckpts_[size_t(ci)];
+        if (ck.pos > 0 && pos <= ck.pos && (ck.pos - pos) <= 32) {
+            cudaStream_t stream = target_->stream();
+            const size_t KVD = size_t(n_kv_heads_) * size_t(head_dim_);
+            const size_t per_layer_bytes = size_t(ring_cap_) * KVD * sizeof(__half);
+            size_t off = 0;
+            for (int l = 0; l < num_layers_; ++l) {
+                const auto& lw = layers_[size_t(l)];
+                HF_CUDA_CHECK(cudaMemcpyAsync(lw.k_cache, ck.buf.data() + off, per_layer_bytes, cudaMemcpyHostToDevice, stream));
+                off += per_layer_bytes;
+                HF_CUDA_CHECK(cudaMemcpyAsync(lw.v_cache, ck.buf.data() + off, per_layer_bytes, cudaMemcpyHostToDevice, stream));
+                off += per_layer_bytes;
+            }
+            ctx_pos_ = pos;
+            while (!ckpts_.empty() && ckpts_.back().pos > pos + 32) {
+                ckpts_.pop_back();
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 void MuseGlimmerDFlash2::accept_context(int past_len, int M_acc, const float* d_taps, int taps_stride) {
     if (M_acc <= 0 || !initialized_) return;
     if (taps_stride < M_acc) taps_stride = M_acc;

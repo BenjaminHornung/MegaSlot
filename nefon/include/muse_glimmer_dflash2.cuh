@@ -27,6 +27,8 @@ public:
     void init(const std::string& gguf_path, MuseGlimmerEngine& target_engine);
     void release();
     void reset();
+    void save_checkpoint(int pos);
+    bool restore_checkpoint(int pos);
 
     // Update DFlash2's context KV cache with `M_acc` newly accepted tokens whose
     // 5-layer target taps `[5, taps_stride, H]` reside in `d_taps_buf_` (from verify_block).
@@ -86,6 +88,12 @@ private:
     float rms_eps_    = 1e-5f;
     int64_t mask_id_  = 201818;
     int ctx_pos_      = 0;
+    struct Df2Checkpoint {
+        int pos = 0;
+        std::vector<uint8_t> buf;
+    };
+    static constexpr int kMaxDf2Checkpoints = 4;
+    std::vector<Df2Checkpoint> ckpts_;
 
     QuantWeight w_fc_;
     float* w_enc_norm_ = nullptr;
