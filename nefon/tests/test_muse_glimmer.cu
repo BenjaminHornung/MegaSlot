@@ -777,6 +777,11 @@ int main() {
         std::vector<float> ref_d(QD);
         check_cuda(cudaMemcpy(ref_d.data(), dout_ref, QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_oref");
 
+        launch_mg_gqa_attention(dq, dk_ref, dv_ref, dout_ref, T - 16, 16, HQ, HKV, D, 0, n_pages * 128, stream, dg, dpart, nullptr, nullptr, dpt);
+        check_cuda(cudaStreamSynchronize(stream), "sync kv_ref_m16");
+        std::vector<float> ref_m16(16 * QD);
+        check_cuda(cudaMemcpy(ref_m16.data(), dout_ref, 16 * QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_oref_m16");
+
         for (int v_bits : {4, 2}) {
             const size_t tb = size_t(hf::kvarn::KVarNTileLayout::make(128, 4, v_bits).tile_bytes);
             launch_mg_kv_store_kvarn(dk, dv, dkn, dk_tail, dv_tail, dkv_scr, drot, dtiles, tb, h_pt.data(), 0, T - 1, HKV, 1e-6f, v_bits, stream);
@@ -797,6 +802,23 @@ int main() {
             const double min_cos = (v_bits == 4) ? 0.995 : 0.93;
             if (cos_sim < min_cos) {
                 std::fprintf(stderr, "FAIL: KVarN K4V%d cosine %.6f < %.2f\n", v_bits, cos_sim, min_cos);
+                return 1;
+            }
+
+            launch_mg_gqa_attention_kvarn(dq, dtiles, tb, dk_tail, dv_tail, dpt, dout_kv, T - 16, 16, HQ, HKV, v_bits, stream, dg, dpart);
+            check_cuda(cudaStreamSynchronize(stream), "sync kv_kvarn_m16");
+            std::vector<float> got_m16(16 * QD);
+            check_cuda(cudaMemcpy(got_m16.data(), dout_kv, 16 * QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_okv_m16");
+            double dot16 = 0.0, nr16 = 0.0, ng16 = 0.0;
+            for (int i = 0; i < 16 * QD; ++i) {
+                dot16 += double(ref_m16[i]) * double(got_m16[i]);
+                nr16  += double(ref_m16[i]) * double(ref_m16[i]);
+                ng16  += double(got_m16[i]) * double(got_m16[i]);
+            }
+            const double cos16 = dot16 / (std::sqrt(nr16 * ng16) + 1e-12);
+            std::printf("[test_muse_glimmer] KVarN K4V%d verify(M=16) parity cosine=%.6f\n", v_bits, cos16);
+            if (cos16 < min_cos) {
+                std::fprintf(stderr, "FAIL: KVarN K4V%d verify(M=16) cosine %.6f < %.2f\n", v_bits, cos16, min_cos);
                 return 1;
             }
         }

@@ -2972,6 +2972,303 @@ void mg_gqa_attention_d128_kvarn_kernel(
     }
 }
 
+template <int V_BITS, bool SPLIT_K>
+__global__ __launch_bounds__(256)
+void mg_gqa_attention_d128_gqa16_kvarn_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ kvarn_tiles,
+    size_t tile_bytes,
+    const __half* __restrict__ k_tail,
+    const __half* __restrict__ v_tail,
+    const int32_t* __restrict__ d_page_table,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    __nv_bfloat16* __restrict__ out_bf16,
+    __half* __restrict__ out_f16,
+    float* __restrict__ d_partial,
+    int split_k,
+    int past_len,
+    const int32_t* __restrict__ d_past_len,
+    int M,
+    int n_q_heads,
+    int n_kv_heads)
+{
+    constexpr int D = 128;
+    constexpr int G = kvarn::KVARN_GROUP;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+
+    const int m_base = blockIdx.x * 2;
+    const int hk = blockIdx.y;
+    const int split_id = SPLIT_K ? blockIdx.z : 0;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (m_base >= M || hk >= n_kv_heads) return;
+
+    const int eff_past = d_past_len ? *d_past_len : past_len;
+    const int total_tokens = eff_past + M;
+    const int total_full_pages = total_tokens >> 7;
+    const int tail_tokens = total_tokens & 127;
+    const int q_pos_max = eff_past + min(M - 1, m_base + 1);
+
+    __shared__ __half s_q_unrot[2][16][D];
+    __shared__ __half s_q_rot[2][16][D];
+    __shared__ __half s_kv[8][D];
+
+    const float scale = 1.0f / sqrtf(128.0f);
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int mr = p >> 1;
+        const int hr = warp * 2 + (p & 1);
+        const int m = m_base + mr;
+        if (m < M) {
+            const int hq = hk * 16 + hr;
+            const int q_base = (m * n_q_heads + hq) * D;
+            float qr[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = lane * 4 + i;
+                const float qv = q[q_base + d] * scale;
+                s_q_unrot[mr][hr][d] = __float2half(qv);
+                qr[i] = qv;
+            }
+            kvarn::fwht_warp<D>(qr, lane);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s_q_rot[mr][hr][lane * 4 + i] = __float2half(qr[i]);
+            }
+        }
+    }
+    __syncthreads();
+
+    float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float out_rot[4][4] = {{0}};
+    float out_unrot[4][4] = {{0}};
+
+    const size_t tile_stride = static_cast<size_t>(n_kv_heads) * tile_bytes;
+    const int step = SPLIT_K ? split_k : 1;
+
+    for (int p = split_id; p < total_full_pages; p += step) {
+        const int page_start = p * G;
+        if (page_start > q_pos_max) break;
+
+        const int pid = d_page_table[p];
+        const uint8_t* tbase = kvarn_tiles + static_cast<size_t>(pid) * tile_stride + static_cast<size_t>(hk) * tile_bytes;
+        const uint8_t* k_packed = tbase + L.k_packed_off;
+        const __half* k_s_col = reinterpret_cast<const __half*>(tbase + L.k_s_col_off);
+        const __half* k_zp    = reinterpret_cast<const __half*>(tbase + L.k_zp_off);
+        const __half* k_s_row = reinterpret_cast<const __half*>(tbase + L.k_s_row_off);
+        const uint8_t* v_packed = tbase + L.v_packed_off;
+        const __half* v_s_col = reinterpret_cast<const __half*>(tbase + L.v_s_col_off);
+        const __half* v_s_row = reinterpret_cast<const __half*>(tbase + L.v_s_row_off);
+        const __half* v_zp    = reinterpret_cast<const __half*>(tbase + L.v_zp_off);
+
+        float ksc[4], kzp[4], vsc[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane * 4 + i;
+            ksc[i] = __half2float(k_s_col[d]);
+            kzp[i] = __half2float(k_zp[d]);
+            vsc[i] = __half2float(v_s_col[d]);
+        }
+
+        for (int g0 = 0; g0 < G; g0 += 8) {
+            if (page_start + g0 > q_pos_max) break;
+            const int g = g0 + warp;
+            {
+                const float ksr = __half2float(k_s_row[g]);
+                const uint16_t kp = reinterpret_cast<const uint16_t*>(k_packed + static_cast<size_t>(g) * L.k_row_bytes)[lane];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float qk = float((kp >> (i * 4)) & 0xFu);
+                    s_kv[warp][lane * 4 + i] = __float2half((qk * ksc[i] + kzp[i]) * ksr);
+                }
+            }
+            __syncthreads();
+
+            float scores[4][8];
+            #pragma unroll
+            for (int pr = 0; pr < 4; ++pr) {
+                const int mr = pr >> 1;
+                const int hr = warp * 2 + (pr & 1);
+                const int m = m_base + mr;
+                if (m < M) {
+                    float qr[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) qr[i] = __half2float(s_q_rot[mr][hr][lane * 4 + i]);
+                    const int q_pos = eff_past + m;
+                    float sub_max = -1e30f;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        float kd = 0.0f;
+                        if (page_start + g0 + j <= q_pos) {
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                kd += qr[i] * __half2float(s_kv[j][lane * 4 + i]);
+                            }
+                            kd = warp_reduce_sum32(kd);
+                            kd = __shfl_sync(0xFFFFFFFFu, kd, 0);
+                            sub_max = fmaxf(sub_max, kd);
+                        } else {
+                            kd = -1e30f;
+                        }
+                        scores[pr][j] = kd;
+                    }
+                    const float m_new = fmaxf(m_max[pr], sub_max);
+                    const float alpha = (m_max[pr] > -1e20f) ? expf(m_max[pr] - m_new) : 0.0f;
+                    l_sum[pr] *= alpha;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        out_rot[pr][i] *= alpha;
+                        out_unrot[pr][i] *= alpha;
+                    }
+                    m_max[pr] = m_new;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float prob = (page_start + g0 + j <= q_pos) ? expf(scores[pr][j] - m_new) : 0.0f;
+                        scores[pr][j] = prob;
+                        l_sum[pr] += prob;
+                    }
+                }
+            }
+            __syncthreads();
+
+            {
+                const float vsr = __half2float(v_s_row[g]);
+                const float vzp = __half2float(v_zp[g]);
+                const uint8_t* vrow = v_packed + static_cast<size_t>(g) * L.v_row_bytes;
+                if constexpr (V_BITS == 2) {
+                    const uint8_t vp = vrow[lane];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float qv = float((vp >> (i * 2)) & 0x3u);
+                        s_kv[warp][lane * 4 + i] = __float2half((qv * vsr + vzp) * vsc[i]);
+                    }
+                } else {
+                    const uint16_t vp = reinterpret_cast<const uint16_t*>(vrow)[lane];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float qv = float((vp >> (i * 4)) & 0xFu);
+                        s_kv[warp][lane * 4 + i] = __float2half((qv * vsr + vzp) * vsc[i]);
+                    }
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int pr = 0; pr < 4; ++pr) {
+                const int mr = pr >> 1;
+                if (m_base + mr < M) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float prob = scores[pr][j];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            out_rot[pr][i] += prob * __half2float(s_kv[j][lane * 4 + i]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (split_id == 0 && tail_tokens > 0) {
+        const int tail_base = total_full_pages * G;
+        const int kvd = n_kv_heads * D;
+        for (int g0 = 0; g0 < tail_tokens; g0 += 8) {
+            if (tail_base + g0 > q_pos_max) break;
+            const int cnt = min(8, tail_tokens - g0);
+            #pragma unroll
+            for (int pr = 0; pr < 4; ++pr) {
+                const int mr = pr >> 1;
+                const int hr = warp * 2 + (pr & 1);
+                const int m = m_base + mr;
+                if (m < M) {
+                    float qu[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) qu[i] = __half2float(s_q_unrot[mr][hr][lane * 4 + i]);
+                    const int q_pos = eff_past + m;
+                    float scores[8];
+                    float sub_max = -1e30f;
+                    for (int j = 0; j < cnt; ++j) {
+                        float kd = 0.0f;
+                        if (tail_base + g0 + j <= q_pos) {
+                            const int kv_off = (g0 + j) * kvd + hk * D + lane * 4;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) kd += qu[i] * __half2float(k_tail[kv_off + i]);
+                            kd = warp_reduce_sum32(kd);
+                            kd = __shfl_sync(0xFFFFFFFFu, kd, 0);
+                            sub_max = fmaxf(sub_max, kd);
+                        } else {
+                            kd = -1e30f;
+                        }
+                        scores[j] = kd;
+                    }
+                    const float m_new = fmaxf(m_max[pr], sub_max);
+                    const float alpha = (m_max[pr] > -1e20f) ? expf(m_max[pr] - m_new) : 0.0f;
+                    l_sum[pr] *= alpha;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        out_rot[pr][i] *= alpha;
+                        out_unrot[pr][i] *= alpha;
+                    }
+                    m_max[pr] = m_new;
+                    for (int j = 0; j < cnt; ++j) {
+                        if (tail_base + g0 + j <= q_pos) {
+                            const float prob = expf(scores[j] - m_new);
+                            l_sum[pr] += prob;
+                            const int kv_off = (g0 + j) * kvd + hk * D + lane * 4;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                out_unrot[pr][i] += prob * __half2float(v_tail[kv_off + i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int pr = 0; pr < 4; ++pr) {
+        const int mr = pr >> 1;
+        const int hr = warp * 2 + (pr & 1);
+        const int m = m_base + mr;
+        if (m < M) {
+            const int hq = hk * 16 + hr;
+            kvarn::fwht_warp<D>(out_rot[pr], lane);
+            if constexpr (SPLIT_K) {
+                const size_t p_off = ((static_cast<size_t>(m) * n_q_heads + hq) * split_k + split_id) * (D + 2);
+                const float inv_l = (l_sum[pr] > 0.0f) ? (1.0f / l_sum[pr]) : 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    d_partial[p_off + lane * 4 + i] = (out_rot[pr][i] + out_unrot[pr][i]) * inv_l;
+                }
+                if (lane == 0) {
+                    d_partial[p_off + D]     = m_max[pr];
+                    d_partial[p_off + D + 1] = l_sum[pr];
+                }
+            } else {
+                const int q_base = (m * n_q_heads + hq) * D;
+                const float inv_l = (l_sum[pr] > 0.0f) ? (1.0f / l_sum[pr]) : 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int d = lane * 4 + i;
+                    float val = (out_rot[pr][i] + out_unrot[pr][i]) * inv_l;
+                    if (gate) {
+                        const float g = gate[q_base + d];
+                        val *= 1.0f / (1.0f + expf(-g));
+                    }
+                    out[q_base + d] = val;
+                    if (out_bf16) out_bf16[q_base + d] = __float2bfloat16(val);
+                    if (out_f16)  out_f16[q_base + d]  = __float2half(val);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 void launch_mg_kv_store_kvarn(
@@ -3049,6 +3346,23 @@ void launch_mg_gqa_attention_kvarn(
 {
     if (M <= 0) return;
     const int total_full_pages = (past_len + M) >> 7;
+    if (M >= 4 && M <= 16 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
+        d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
+        const int split_k = d_past_len ? 16 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
+        dim3 grid((M + 1) / 2, n_kv_heads, split_k);
+        if (v_bits == 2) {
+            mg_gqa_attention_d128_gqa16_kvarn_kernel<2, true><<<grid, 256, 0, stream>>>(
+                q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+        } else {
+            mg_gqa_attention_d128_gqa16_kvarn_kernel<4, true><<<grid, 256, 0, stream>>>(
+                q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+        }
+        mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
+            d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
+        return;
+    }
     if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
         const int split_k = d_past_len ? 16 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
         dim3 grid(M, n_q_heads, split_k);
