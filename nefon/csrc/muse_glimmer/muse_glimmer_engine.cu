@@ -658,6 +658,7 @@ void MuseGlimmerEngine::reset() {
     last_prefill_compressed_from_ = -1;
     history_ids_.clear();
     swa_ckpt_pos_ = 0;
+    swa_ckpt_raw_pos_ = 0;
     std::fill(slot_pos_.begin(), slot_pos_.end(), 0);
     for (auto& h : slot_history_) h.clear();
     std::fill(slot_photon_l02_pos_.begin(), slot_photon_l02_pos_.end(), 0);
@@ -685,6 +686,7 @@ void MuseGlimmerEngine::reset_slot(int slot) {
     last_prefill_compressed_from_ = -1;
         history_ids_.clear();
         swa_ckpt_pos_ = 0;
+        swa_ckpt_raw_pos_ = 0;
     }
 }
 
@@ -714,11 +716,13 @@ void MuseGlimmerEngine::save_prefill_checkpoint() {
     const int pos = cur_pos_;
     if (pos <= swa_cap_ - 32) {
         swa_ckpt_pos_ = 0;
+        swa_ckpt_raw_pos_ = 0;
         return;
     }
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
     swa_slot0_copy(true, swa_ckpt_buf_);
     swa_ckpt_pos_ = pos;
+    swa_ckpt_raw_pos_ = static_cast<int>(history_ids_.size());
 }
 
 bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
@@ -761,6 +765,11 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
             pt.pop_back();
         }
         return true;
+    }
+    if (const char* pd = std::getenv("NEFON_PREFIX_DIFF_LOG"); pd && pd[0] != '\0' && std::atoi(pd) != 0) {
+        std::fprintf(stderr,
+            "[PrefixReuseFail] slot=%d cur=%d cur_raw=%d new_raw=%d new_pos=%d swa_ckpt=%d swa_ckpt_raw=%d\n",
+            slot, cur, cur_raw, new_raw_pos, new_pos, swa_ckpt_pos_, swa_ckpt_raw_pos_);
     }
     reset_slot(slot);
     return false;

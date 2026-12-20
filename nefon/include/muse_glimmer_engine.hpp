@@ -138,6 +138,7 @@ public:
     bool kv_cache_int8() const { return kv_int8_; }
     hf::kvarn::KVarNMode kvarn_mode() const { return kvarn_mode_; }
     int last_prefill_compressed_from() const { return last_prefill_compressed_from_; }
+    int swa_ckpt_raw_pos() const { return swa_ckpt_raw_pos_; }
     int lora_rank() const { return lora_rank_; }
     int photon_min_tokens() const { return photon_min_tokens_; }
     bool try_reuse_prefix_slot(int slot, int new_pos);
@@ -302,6 +303,7 @@ private:
     bool suppress_history_ = false;
     std::vector<int64_t> history_ids_;
     int swa_ckpt_pos_ = 0;
+    int swa_ckpt_raw_pos_ = 0;
     std::vector<uint8_t> swa_ckpt_buf_;
     void swa_slot0_copy(bool to_host, std::vector<uint8_t>& buf);
     std::function<bool()> cancel_check_;
