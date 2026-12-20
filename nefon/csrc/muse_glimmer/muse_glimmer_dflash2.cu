@@ -169,6 +169,125 @@ void mg_df2_block_attn_d128_kernel(
     reinterpret_cast<float4*>(out + size_t(warp_global) * 128)[lane] = acc;
 }
 
+__global__ __launch_bounds__(128)
+void mg_df2_block_attn_gqa4_splitk_kernel(
+    const float* __restrict__ q,          // [B, 32, 128]
+    const __half* __restrict__ ctx_k,     // [RING_CAP, 8, 128]
+    const __half* __restrict__ ctx_v,     // [RING_CAP, 8, 128]
+    float* __restrict__ partial,          // [B, n_q_heads, split_k, 130]
+    int past_len_arg, int B,
+    int n_q_heads, int n_kv_heads,
+    int swa_window, int ring_cap, int split_k,
+    const int32_t* __restrict__ d_past_len = nullptr)
+{
+    const int b   = int(blockIdx.x);
+    const int kvh = int(blockIdx.y);
+    const int ks  = int(blockIdx.z);
+    if (b >= B || kvh >= n_kv_heads || ks >= split_k) return;
+
+    const int warp = threadIdx.x >> 5; // 0..3 -> 4 Q heads per KV head
+    const int lane = threadIdx.x & 31;
+    const int qh   = kvh * 4 + warp;
+
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int q_pos    = past_len + b;
+    const int k_start  = (swa_window > 0 && q_pos + 1 > swa_window) ? (q_pos + 1 - swa_window) : 0;
+    const int k_end    = past_len + B;
+    const int total_k  = (k_end > k_start) ? (k_end - k_start) : 0;
+    const int k_per    = (total_k + split_k - 1) / split_k;
+    const int ks_start = k_start + ks * k_per;
+    const int ks_end   = min(k_end, ks_start + k_per);
+
+    constexpr float kScale = 0.08838834764831844f;
+    float4 q4 = reinterpret_cast<const float4*>(q + (size_t(b) * size_t(n_q_heads) + size_t(qh)) * 128)[lane];
+    q4.x *= kScale; q4.y *= kScale; q4.z *= kScale; q4.w *= kScale;
+
+    __shared__ float4 s_k[32];
+    __shared__ float4 s_v[32];
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float4 acc  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int kp = ks_start; kp < ks_end; ++kp) {
+        if (warp == 0) {
+            const int slot = kp % ring_cap;
+            const size_t kv_off = (size_t(slot) * size_t(n_kv_heads) + size_t(kvh)) * 128;
+            const uint2 ku = reinterpret_cast<const uint2*>(ctx_k + kv_off)[lane];
+            const uint2 vu = reinterpret_cast<const uint2*>(ctx_v + kv_off)[lane];
+            const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&ku.x));
+            const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&ku.y));
+            const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&vu.x));
+            const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vu.y));
+            s_k[lane] = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+            s_v[lane] = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+        }
+        __syncthreads();
+
+        const float4 k4 = s_k[lane];
+        float dot = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        }
+        const float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        const float new_max = fmaxf(m_max, score);
+        const float alpha   = __expf(m_max - new_max);
+        const float p       = __expf(score - new_max);
+        l_sum = l_sum * alpha + p;
+        const float4 v4 = s_v[lane];
+        acc.x = acc.x * alpha + p * v4.x;
+        acc.y = acc.y * alpha + p * v4.y;
+        acc.z = acc.z * alpha + p * v4.z;
+        acc.w = acc.w * alpha + p * v4.w;
+        m_max = new_max;
+        __syncthreads();
+    }
+
+    float* dst = partial + ((size_t(b) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k) + size_t(ks)) * 130;
+    reinterpret_cast<float4*>(dst)[lane] = acc;
+    if (lane == 0) {
+        dst[128] = m_max;
+        dst[129] = l_sum;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void mg_df2_block_attn_combine_kernel(
+    const float* __restrict__ partial, // [B, n_q_heads, split_k, 130]
+    float* __restrict__ out,           // [B, n_q_heads, 128]
+    int B, int n_q_heads, int split_k)
+{
+    const int b  = int(blockIdx.x);
+    const int qh = int(blockIdx.y);
+    if (b >= B || qh >= n_q_heads) return;
+    const int lane = threadIdx.x & 31;
+    const float* base = partial + (size_t(b) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k) * 130;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float4 acc  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int ks = 0; ks < split_k; ++ks) {
+        const float* p = base + size_t(ks) * 130;
+        const float mk = p[128];
+        const float lk = p[129];
+        if (lk <= 0.0f) continue;
+        const float4 vk = reinterpret_cast<const float4*>(p)[lane];
+        const float new_max = fmaxf(m_max, mk);
+        const float a = __expf(m_max - new_max);
+        const float b_w = __expf(mk - new_max);
+        l_sum = l_sum * a + lk * b_w;
+        acc.x = acc.x * a + vk.x * b_w;
+        acc.y = acc.y * a + vk.y * b_w;
+        acc.z = acc.z * a + vk.z * b_w;
+        acc.w = acc.w * a + vk.w * b_w;
+        m_max = new_max;
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    acc.x *= inv_l; acc.y *= inv_l; acc.z *= inv_l; acc.w *= inv_l;
+    reinterpret_cast<float4*>(out + (size_t(b) * size_t(n_q_heads) + size_t(qh)) * 128)[lane] = acc;
+}
+
 __global__ __launch_bounds__(256)
 void mg_df2_argmax_rows_kernel(
     const float* __restrict__ logits, // [M, V]
@@ -345,6 +464,7 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
     d_k_         = arena_.alloc_typed<float>(size_t(max_tap_m) * size_t(KVD), "df2_k", 256);
     d_v_         = arena_.alloc_typed<float>(size_t(max_tap_m) * size_t(KVD), "df2_v", 256);
     d_attn_out_  = arena_.alloc_typed<float>(size_t(B) * size_t(QD), "df2_ao", 256);
+    d_attn_partial_ = arena_.alloc_typed<float>(size_t(B) * size_t(n_q_heads_) * 4ULL * 130ULL, "df2_apart", 256);
     d_res_       = arena_.alloc_typed<float>(size_t(B) * size_t(H), "df2_res", 256);
     d_ffn_gate_  = arena_.alloc_typed<float>(size_t(B) * size_t(FF), "df2_fg", 256);
     d_ffn_up_    = arena_.alloc_typed<float>(size_t(B) * size_t(FF), "df2_fu", 256);
@@ -505,9 +625,17 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
                                      past_len, B, n_kv_heads_, head_dim_, head_dim_,
                                      rope_theta_, rms_eps_, true, true, ring_cap_, stream, d_plen_arg);
 
-        const int warps = B * n_q_heads_;
-        mg_df2_block_attn_d128_kernel<<<(warps + 3) / 4, 128, 0, stream>>>(
-            d_q_, lw.k_cache, lw.v_cache, d_attn_out_, past_len, B, n_q_heads_, n_kv_heads_, swa_window_, ring_cap_, d_plen_arg);
+        if (n_kv_heads_ > 0 && (n_q_heads_ / n_kv_heads_) == 4 && d_attn_partial_ != nullptr) {
+            mg_df2_block_attn_gqa4_splitk_kernel<<<dim3(B, n_kv_heads_, 4), 128, 0, stream>>>(
+                d_q_, lw.k_cache, lw.v_cache, d_attn_partial_, past_len, B, n_q_heads_, n_kv_heads_,
+                swa_window_, ring_cap_, 4, d_plen_arg);
+            mg_df2_block_attn_combine_kernel<<<dim3(B, n_q_heads_), 32, 0, stream>>>(
+                d_attn_partial_, d_attn_out_, B, n_q_heads_, 4);
+        } else {
+            const int warps = B * n_q_heads_;
+            mg_df2_block_attn_d128_kernel<<<(warps + 3) / 4, 128, 0, stream>>>(
+                d_q_, lw.k_cache, lw.v_cache, d_attn_out_, past_len, B, n_q_heads_, n_kv_heads_, swa_window_, ring_cap_, d_plen_arg);
+        }
 
         if (use_q8in && lw.wo.type == 12 && (QD & 255) == 0) {
             launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, B, QD, stream);

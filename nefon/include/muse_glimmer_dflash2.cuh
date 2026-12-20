@@ -107,6 +107,7 @@ private:
     float* d_k_          = nullptr; // [16, 1024]
     float* d_v_          = nullptr; // [16, 1024]
     float* d_attn_out_   = nullptr; // [16, 4096]
+    float* d_attn_partial_ = nullptr; // [16, 32, 4, 130] split-K=4 partial buffer
     float* d_res_        = nullptr; // [16, H]
     float* d_ffn_gate_   = nullptr; // [16, 19968]
     float* d_ffn_up_     = nullptr; // [16, 19968]
