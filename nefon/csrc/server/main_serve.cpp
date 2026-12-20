@@ -203,7 +203,17 @@ int main(int argc, char** argv) {
             if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
                 mopt.photon_head_tokens = opt.ecfg.photon_front_exact;
             }
-            mopt.kv_int8 = (opt.ecfg.kv_cache_mode == "int8" || std::getenv("NEFON_MUSE_KV_INT8") != nullptr);
+            hf::kvarn::KVarNMode kv_mode = hf::kvarn::KVarNMode::OFF;
+            (void)hf::kvarn::parse_kvarn_mode(opt.ecfg.kv_cache_mode, kv_mode);
+            if (kv_mode == hf::kvarn::KVarNMode::OFF) {
+                if (const char* env_kv = std::getenv("NEFON_KVARN_MODE")) {
+                    (void)hf::kvarn::parse_kvarn_mode(env_kv, kv_mode);
+                }
+            }
+            mopt.kvarn_mode = kv_mode;
+            mopt.kv_int8 = (kv_mode != hf::kvarn::KVarNMode::OFF ||
+                            opt.ecfg.kv_cache_mode == "int8" ||
+                            std::getenv("NEFON_MUSE_KV_INT8") != nullptr);
             if (opt.ecfg.max_batch_slots > 0) {
                 mopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 32);
             }

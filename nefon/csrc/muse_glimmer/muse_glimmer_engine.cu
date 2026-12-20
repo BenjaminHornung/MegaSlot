@@ -179,7 +179,19 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         rope_neox_ = is_exl3_;
     }
     use_m1_graph_ = (std::getenv("NEFON_MUSE_NO_GRAPH") == nullptr);
-    kv_int8_ = opt.kv_int8 || (std::getenv("NEFON_MUSE_KV_INT8") != nullptr);
+    kvarn_mode_   = opt.kvarn_mode;
+    if (kvarn_mode_ == kvarn::KVarNMode::OFF) {
+        if (const char* env_kv = std::getenv("NEFON_KVARN_MODE")) {
+            (void)kvarn::parse_kvarn_mode(env_kv, kvarn_mode_);
+        }
+    }
+    use_kvarn_global_ = (kvarn_mode_ != kvarn::KVarNMode::OFF) && (cfg_.head_dim == 128);
+    if (use_kvarn_global_) {
+        const int v_bits = (kvarn_mode_ == kvarn::KVarNMode::K4V2) ? 2 : 4;
+        kvarn_layout_ = kvarn::KVarNTileLayout::make(128, 4, v_bits);
+        use_m1_graph_ = false;
+    }
+    kv_int8_ = use_kvarn_global_ || opt.kv_int8 || (std::getenv("NEFON_MUSE_KV_INT8") != nullptr);
     enable_photon_ = opt.enable_photon || (std::getenv("NEFON_MUSE_PHOTON") != nullptr);
     enable_photon_dsa_ = opt.enable_photon_dsa || (std::getenv("NEFON_MUSE_PHOTON_DSA") != nullptr);
     photon_compress_    = opt.photon_compress;
@@ -199,10 +211,12 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     }
     max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : 1024, 1, std::min(2048, max_seq_len_));
     swa_cap_     = std::min(cfg_.sliding_window > 0 ? (cfg_.sliding_window + 32) : 2080, max_seq_len_);
-    max_batch_slots_ = std::clamp(opt.max_batch_slots, 1, 32);
-    if (const char* mb_env = std::getenv("NEFON_MUSE_MAX_BATCH")) {
-        const int mb = std::atoi(mb_env);
-        if (mb >= 1 && mb <= 32) max_batch_slots_ = mb;
+    max_batch_slots_ = use_kvarn_global_ ? 1 : std::clamp(opt.max_batch_slots, 1, 32);
+    if (!use_kvarn_global_) {
+        if (const char* mb_env = std::getenv("NEFON_MUSE_MAX_BATCH")) {
+            const int mb = std::atoi(mb_env);
+            if (mb >= 1 && mb <= 32) max_batch_slots_ = mb;
+        }
     }
     slot_pos_.assign(size_t(max_batch_slots_), 0);
     slot_history_.assign(size_t(max_batch_slots_), {});
@@ -253,12 +267,18 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         ? 0ULL
         : ((2ULL * size_t(max_chunk_) * size_t(max_act) + w_bf16_elems_) * sizeof(__nv_bfloat16) +
            32ULL * size_t(max_act) + 64ULL * size_t(max_act / 32 + 1) * sizeof(float));
+    const size_t kvarn_scratch_bytes = use_kvarn_global_
+        ? (2ULL * size_t(std::max(1, cfg_.num_global_layers)) * size_t(MG_KV_PAGE_SIZE) * size_t(KVD) * sizeof(__half) +
+           2ULL * size_t(max_chunk_) * size_t(KVD) * sizeof(__half) +
+           size_t(cfg_.num_kv_heads) * size_t(MG_KV_PAGE_SIZE) * size_t(cfg_.head_dim) * sizeof(float) + 4096ULL)
+        : 0ULL;
     const size_t scratch_bytes =
         size_t(max_chunk_) * (3ULL * H + 3ULL * QD + 2ULL * KVD + 2ULL * FF) * sizeof(float) +
         (logits_elems + partial_elems) * sizeof(float) +
         size_t(max_chunk_ + 16) * sizeof(int32_t) +
         ggml_scratch_bytes +
         exl3_scratch_bytes +
+        kvarn_scratch_bytes +
         (18ULL << 20);
 
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
@@ -266,8 +286,10 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     HF_CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
 
     max_pages_per_slot_ = (max_seq_len_ + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
-    const size_t kv_page_bytes = 2ULL * size_t(std::max(1, cfg_.num_global_layers)) *
-                                 size_t(MG_KV_PAGE_SIZE) * (kv_dim * kv_elem_bytes + kv_scale_extra);
+    const size_t kv_page_bytes = use_kvarn_global_
+        ? (size_t(std::max(1, cfg_.num_global_layers)) * size_t(cfg_.num_kv_heads) * size_t(kvarn_layout_.tile_bytes))
+        : (2ULL * size_t(std::max(1, cfg_.num_global_layers)) *
+           size_t(MG_KV_PAGE_SIZE) * (kv_dim * kv_elem_bytes + kv_scale_extra));
     const size_t page_table_bytes = size_t(max_batch_slots_) * size_t(max_pages_per_slot_) * sizeof(int32_t);
     size_t lora_bytes = 0;
     int lora_r = 0;
@@ -465,12 +487,21 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     if (kv_int8_) {
         d_swa_k_cache_i8_    = arena_.alloc_typed<int8_t>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_k_i8", 256);
         d_swa_v_cache_i8_    = arena_.alloc_typed<int8_t>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_v_i8", 256);
-        d_global_k_cache_i8_ = arena_.alloc_typed<int8_t>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * kv_dim, "mg_glob_k_i8", 256);
-        d_global_v_cache_i8_ = arena_.alloc_typed<int8_t>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * kv_dim, "mg_glob_v_i8", 256);
         d_swa_k_scale_       = arena_.alloc_typed<float>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * size_t(cfg_.num_kv_heads), "mg_swa_ks", 256);
         d_swa_v_scale_       = arena_.alloc_typed<float>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * size_t(cfg_.num_kv_heads), "mg_swa_vs", 256);
-        d_global_k_scale_    = arena_.alloc_typed<float>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * size_t(cfg_.num_kv_heads), "mg_glob_ks", 256);
-        d_global_v_scale_    = arena_.alloc_typed<float>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * size_t(cfg_.num_kv_heads), "mg_glob_vs", 256);
+        if (use_kvarn_global_) {
+            const size_t n_glob = size_t(std::max(1, cfg_.num_global_layers));
+            d_global_kvarn_tiles_  = arena_.alloc_typed<uint8_t>(n_glob * size_t(num_global_pages_) * size_t(cfg_.num_kv_heads) * size_t(kvarn_layout_.tile_bytes), "mg_glob_kvarn", 256);
+            d_global_kvarn_tail_k_ = arena_.alloc_typed<__half>(n_glob * size_t(MG_KV_PAGE_SIZE) * kv_dim, "mg_glob_tail_k", 256);
+            d_global_kvarn_tail_v_ = arena_.alloc_typed<__half>(n_glob * size_t(MG_KV_PAGE_SIZE) * kv_dim, "mg_glob_tail_v", 256);
+            d_kvarn_kv_f16_        = arena_.alloc_typed<__half>(2ULL * size_t(max_chunk_) * kv_dim, "mg_kvarn_kv16", 256);
+            d_kvarn_rot_scratch_   = arena_.alloc_typed<float>(size_t(cfg_.num_kv_heads) * size_t(MG_KV_PAGE_SIZE) * size_t(cfg_.head_dim), "mg_kvarn_rot", 256);
+        } else {
+            d_global_k_cache_i8_ = arena_.alloc_typed<int8_t>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * kv_dim, "mg_glob_k_i8", 256);
+            d_global_v_cache_i8_ = arena_.alloc_typed<int8_t>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * kv_dim, "mg_glob_v_i8", 256);
+            d_global_k_scale_    = arena_.alloc_typed<float>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * size_t(cfg_.num_kv_heads), "mg_glob_ks", 256);
+            d_global_v_scale_    = arena_.alloc_typed<float>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * size_t(cfg_.num_kv_heads), "mg_glob_vs", 256);
+        }
     } else {
         d_swa_k_cache_    = arena_.alloc_typed<__half>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_k", 256);
         d_swa_v_cache_    = arena_.alloc_typed<__half>(size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_swa_layers)) * size_t(swa_cap_) * kv_dim, "mg_swa_v", 256);
@@ -712,6 +743,9 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     if (new_raw_pos < 0 || new_raw_pos > cur_raw) return false;
     const int trim = cur_raw - new_raw_pos;
     const int new_pos = cur - trim;
+    if (use_kvarn_global_ && (new_pos & 127) != 0 && (cur >> 7) != (new_pos >> 7)) {
+        return false;
+    }
     if (new_pos < 0 || new_pos > cur) return false;
     bool ok = (new_pos == cur || cur <= swa_cap_ - 32 || (cur - new_pos) <= 32);
     bool need_swa_restore = false;
@@ -757,7 +791,7 @@ bool MuseGlimmerEngine::save_session(const std::string& path) const {
     if (!f) return false;
 
     const uint32_t magic = 0x4D475331u; // "MGS1"
-    const int32_t kv_i8 = kv_int8_ ? 1 : 0;
+    const int32_t kv_i8 = use_kvarn_global_ ? (2 + static_cast<int32_t>(kvarn_mode_)) : (kv_int8_ ? 1 : 0);
     const int32_t n_swa = std::max(1, cfg_.num_swa_layers);
     const int32_t n_glob = std::max(1, cfg_.num_global_layers);
     const int32_t hkv = cfg_.num_kv_heads;
@@ -803,12 +837,32 @@ bool MuseGlimmerEngine::save_session(const std::string& path) const {
             }
         }
     }
-    if (n_pages > 0) {
+    if (n_pages > 0 || (use_kvarn_global_ && (cpos & 127) > 0)) {
         const size_t glob_pool_toks = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
         const size_t glob_layer_stride = glob_pool_toks * size_t(KVD);
         const size_t glob_s_stride = glob_pool_toks * size_t(hkv);
         std::vector<uint8_t> buf;
         for (int g = 0; g < n_glob; ++g) {
+            if (use_kvarn_global_) {
+                const size_t tile_stride = size_t(hkv) * size_t(kvarn_layout_.tile_bytes);
+                const size_t layer_tile_stride = size_t(num_global_pages_) * tile_stride;
+                buf.resize(tile_stride);
+                for (int32_t pid : slot_page_tables_[0]) {
+                    HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_global_kvarn_tiles_ + size_t(g) * layer_tile_stride + size_t(pid) * tile_stride, tile_stride, cudaMemcpyDeviceToHost));
+                    wr(buf.data(), tile_stride);
+                }
+                const int tail_toks = cpos & 127;
+                if (tail_toks > 0) {
+                    const size_t tail_bytes = size_t(tail_toks) * size_t(KVD) * sizeof(__half);
+                    const size_t tail_layer_stride = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+                    buf.resize(tail_bytes);
+                    HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_global_kvarn_tail_k_ + size_t(g) * tail_layer_stride, tail_bytes, cudaMemcpyDeviceToHost));
+                    wr(buf.data(), tail_bytes);
+                    HF_CUDA_CHECK(cudaMemcpy(buf.data(), d_global_kvarn_tail_v_ + size_t(g) * tail_layer_stride, tail_bytes, cudaMemcpyDeviceToHost));
+                    wr(buf.data(), tail_bytes);
+                }
+                continue;
+            }
             for (int32_t pid : slot_page_tables_[0]) {
                 const size_t tok_off = size_t(pid) * size_t(MG_KV_PAGE_SIZE);
                 if (kv_int8_) {
@@ -854,7 +908,8 @@ bool MuseGlimmerEngine::load_session(const std::string& path) {
         !rd(&n_pages, 4) || !rd(&hist_len, 8)) {
         return false;
     }
-    if (scap != swa_cap_ || kv_i8 != (kv_int8_ ? 1 : 0) ||
+    const int32_t expected_kv = use_kvarn_global_ ? (2 + static_cast<int32_t>(kvarn_mode_)) : (kv_int8_ ? 1 : 0);
+    if (scap != swa_cap_ || kv_i8 != expected_kv ||
         n_swa != std::max(1, cfg_.num_swa_layers) || n_glob != std::max(1, cfg_.num_global_layers) ||
         hkv != cfg_.num_kv_heads || hd != cfg_.head_dim || cpos < 0 || cpos > max_seq_len_) {
         return false;
@@ -899,12 +954,33 @@ bool MuseGlimmerEngine::load_session(const std::string& path) {
             }
         }
     }
-    if (n_pages > 0) {
+    if (n_pages > 0 || (use_kvarn_global_ && (cpos & 127) > 0)) {
         const size_t glob_pool_toks = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
         const size_t glob_layer_stride = glob_pool_toks * size_t(KVD);
         const size_t glob_s_stride = glob_pool_toks * size_t(hkv);
         std::vector<uint8_t> buf;
         for (int g = 0; g < n_glob; ++g) {
+            if (use_kvarn_global_) {
+                const size_t tile_stride = size_t(hkv) * size_t(kvarn_layout_.tile_bytes);
+                const size_t layer_tile_stride = size_t(num_global_pages_) * tile_stride;
+                buf.resize(tile_stride);
+                for (int p = 0; p < n_pages; ++p) {
+                    const int32_t pid = slot_page_tables_[0][size_t(p)];
+                    if (!rd(buf.data(), tile_stride)) { reset(); return false; }
+                    HF_CUDA_CHECK(cudaMemcpy(d_global_kvarn_tiles_ + size_t(g) * layer_tile_stride + size_t(pid) * tile_stride, buf.data(), tile_stride, cudaMemcpyHostToDevice));
+                }
+                const int tail_toks = cpos & 127;
+                if (tail_toks > 0) {
+                    const size_t tail_bytes = size_t(tail_toks) * size_t(KVD) * sizeof(__half);
+                    const size_t tail_layer_stride = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+                    buf.resize(tail_bytes);
+                    if (!rd(buf.data(), tail_bytes)) { reset(); return false; }
+                    HF_CUDA_CHECK(cudaMemcpy(d_global_kvarn_tail_k_ + size_t(g) * tail_layer_stride, buf.data(), tail_bytes, cudaMemcpyHostToDevice));
+                    if (!rd(buf.data(), tail_bytes)) { reset(); return false; }
+                    HF_CUDA_CHECK(cudaMemcpy(d_global_kvarn_tail_v_ + size_t(g) * tail_layer_stride, buf.data(), tail_bytes, cudaMemcpyHostToDevice));
+                }
+                continue;
+            }
             for (int p = 0; p < n_pages; ++p) {
                 const size_t tok_off = size_t(slot_page_tables_[0][size_t(p)]) * size_t(MG_KV_PAGE_SIZE);
                 if (kv_int8_) {
@@ -1115,7 +1191,47 @@ int32_t MuseGlimmerEngine::forward_chunk(
             launch_mg_q_norm_rope(d_q_, lw.q_norm, past_len, M, HQ, D, cfg_.rope_dim, theta,
                                   cfg_.rms_norm_eps, apply_rope, rope_neox_, stream_, d_past_len);
         }
-        if (kv_int8_) {
+        if (!lw.is_swa && use_kvarn_global_) {
+            const int v_bits = (kvarn_mode_ == kvarn::KVarNMode::K4V2) ? 2 : 4;
+            const size_t tile_bytes = size_t(kvarn_layout_.tile_bytes);
+            const size_t layer_tile_stride = size_t(num_global_pages_) * size_t(HKV) * tile_bytes;
+            const size_t tail_layer_stride = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+            uint8_t* ktiles = d_global_kvarn_tiles_ + size_t(lw.cache_ord) * layer_tile_stride;
+            __half* ktail = d_global_kvarn_tail_k_ + size_t(lw.cache_ord) * tail_layer_stride;
+            __half* vtail = d_global_kvarn_tail_v_ + size_t(lw.cache_ord) * tail_layer_stride;
+            launch_mg_kv_store_kvarn(d_k_, d_v_, lw.k_norm, ktail, vtail, d_kvarn_kv_f16_, d_kvarn_rot_scratch_,
+                                     ktiles, tile_bytes, slot_page_tables_[size_t(slot_id)].data(),
+                                     past_len, M, HKV, cfg_.rms_norm_eps, v_bits, stream_);
+            if (M > 1 && HQ / HKV == 16 && D == 128) {
+                if (use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) {
+                    launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
+                                                  past_len, M, HQ, HKV, v_bits, stream_,
+                                                  d_gate_, (M <= 16) ? d_attn_partial_ : nullptr);
+                    if (do_prof) cudaEventRecord(ev2, stream_);
+                    launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
+                    ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, M, H, QD, stream_);
+                } else {
+                    launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
+                                                  past_len, M, HQ, HKV, v_bits, stream_,
+                                                  d_gate_, (M <= 16) ? d_attn_partial_ : nullptr,
+                                                  is_exl3_ ? nullptr : d_x_bf16_,
+                                                  is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                    if (do_prof) cudaEventRecord(ev2, stream_);
+                    if (is_exl3_) {
+                        launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
+                    } else {
+                        ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, M, H, QD,
+                                                           d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                    }
+                }
+            } else {
+                launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
+                                              past_len, M, HQ, HKV, v_bits, stream_,
+                                              d_gate_, (M == 1) ? d_attn_partial_ : nullptr);
+                if (do_prof) cudaEventRecord(ev2, stream_);
+                linear_f32(lw.wo, d_attn_out_, d_res_, M);
+            }
+        } else if (kv_int8_) {
             const size_t slot_s_stride = size_t(cache_cap) * size_t(HKV);
             const size_t s_stride = lw.is_swa ? (size_t(max_batch_slots_) * slot_s_stride) : slot_s_stride;
             const size_t s_sc_off = (!lw.is_swa || is_batched) ? 0ULL : (size_t(slot_id) * slot_s_stride);
@@ -1844,7 +1960,36 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
 
         launch_mg_q_norm_rope(d_q_, lw.q_norm, past_len, cur_m, HQ, D, cfg_.rope_dim, theta,
                               cfg_.rms_norm_eps, lw.is_swa, rope_neox_, stream_);
-        if (kv_int8_) {
+        if (!lw.is_swa && use_kvarn_global_) {
+            const int v_bits = (kvarn_mode_ == kvarn::KVarNMode::K4V2) ? 2 : 4;
+            const size_t tile_bytes = size_t(kvarn_layout_.tile_bytes);
+            const size_t layer_tile_stride = size_t(num_global_pages_) * size_t(HKV) * tile_bytes;
+            const size_t tail_layer_stride = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+            uint8_t* ktiles = d_global_kvarn_tiles_ + size_t(lw.cache_ord) * layer_tile_stride;
+            __half* ktail = d_global_kvarn_tail_k_ + size_t(lw.cache_ord) * tail_layer_stride;
+            __half* vtail = d_global_kvarn_tail_v_ + size_t(lw.cache_ord) * tail_layer_stride;
+            launch_mg_kv_store_kvarn(d_k_, d_v_, lw.k_norm, ktail, vtail, d_kvarn_kv_f16_, d_kvarn_rot_scratch_,
+                                     ktiles, tile_bytes, slot_page_tables_[size_t(slot_id)].data(),
+                                     past_len, cur_m, HKV, cfg_.rms_norm_eps, v_bits, stream_);
+            if (cur_m > 1 && HQ / HKV == 16 && D == 128) {
+                launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
+                                              past_len, cur_m, HQ, HKV, v_bits, stream_,
+                                              d_gate_, nullptr,
+                                              is_exl3_ ? nullptr : d_x_bf16_,
+                                              is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                if (is_exl3_) {
+                    launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, cur_m, stream_);
+                } else {
+                    ggml_q::launch_ggml_linear_bf16_in(lw.wo.type, lw.wo.ptr, d_x_bf16_, d_res_, cur_m, H, QD,
+                                                       d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                }
+            } else {
+                launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
+                                              past_len, cur_m, HQ, HKV, v_bits, stream_,
+                                              d_gate_, nullptr);
+                linear_f32(lw.wo, d_attn_out_, d_res_, cur_m);
+            }
+        } else if (kv_int8_) {
             const size_t slot_s_stride = size_t(cache_cap) * size_t(HKV);
             const size_t s_stride = lw.is_swa ? (size_t(max_batch_slots_) * slot_s_stride) : slot_s_stride;
             const size_t s_sc_off = lw.is_swa ? (size_t(slot_id) * slot_s_stride) : 0ULL;

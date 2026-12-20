@@ -1,3 +1,4 @@
+#include "kvarn_kv.cuh"
 #include "muse_glimmer_kernels.cuh"
 #include "ggml_quants.cuh"
 
@@ -704,6 +705,106 @@ int main() {
         cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_xf); cudaFree(d_xi8);
         cudaFree(d_xs); cudaFree(d_xsum); cudaFree(d_oi8); cudaFree(d_os);
         cudaFree(d_osum); cudaFree(d_yg); cudaFree(d_yg2); cudaFree(d_yu2);
+    }
+
+    // 7. KVarN paged global KV (K4V4 & K4V2) parity vs FP16 reference (multi-page + partial tail + decode split-K)
+    {
+        const int T = 530; // 4 full 128-token pages + 18 tail tokens
+        const int HQ = 32, HKV = 2, D = 128;
+        const int KVD = HKV * D, QD = HQ * D;
+        const int n_pages = (T + 127) / 128;
+        std::vector<int32_t> h_pt(n_pages);
+        for (int p = 0; p < n_pages; ++p) h_pt[p] = n_pages - 1 - p; // reversed page order to test indirection
+
+        std::vector<float> h_k(T * KVD), h_v(T * KVD), h_kn(D, 1.0f);
+        std::vector<float> h_q(T * QD), h_gate(T * QD, 0.5f), h_qd(QD), h_gd(QD, 0.5f);
+        for (int t = 0; t < T; ++t) {
+            for (int hk = 0; hk < HKV; ++hk) {
+                for (int d = 0; d < D; ++d) {
+                    const int idx = (t * HKV + hk) * D + d;
+                    h_k[idx] = 0.5f * std::sin(0.11f * float(d) + 0.03f * float(t) + 0.7f * float(hk));
+                    h_v[idx] = 0.5f * std::sin(3.71f * float(d * d + 17 * d) + 0.7f * float(hk)) +
+                               0.15f * std::sin(0.73f * float(d) + 1.37f * float(t));
+                }
+            }
+        }
+        for (int i = 0; i < T * QD; ++i) h_q[i] = 0.4f * std::sin(0.11f * float(i % D) + 0.03f * float((i / QD) % 17));
+        for (int h = 0; h < HQ; ++h) {
+            for (int d = 0; d < D; ++d) {
+                h_qd[h * D + d] = 1.2f * std::sin(0.11f * float(d) + 0.03f * float(100 + h * 7) + 0.7f * float(h / 16));
+            }
+        }
+
+        float *dk = nullptr, *dv = nullptr, *dkn = nullptr, *dq = nullptr, *dg = nullptr;
+        float *dqd = nullptr, *dgd = nullptr, *dout_ref = nullptr, *dout_kv = nullptr, *dpart = nullptr;
+        __half *dk_ref = nullptr, *dv_ref = nullptr, *dk_tail = nullptr, *dv_tail = nullptr, *dkv_scr = nullptr;
+        float *drot = nullptr;
+        uint8_t *dtiles = nullptr;
+        int32_t *dpt = nullptr;
+
+        const size_t tile_bytes_max = size_t(hf::kvarn::KVarNTileLayout::make(128, 4, 4).tile_bytes);
+        check_cuda(cudaMalloc(&dk, T * KVD * sizeof(float)), "kv_dk");
+        check_cuda(cudaMalloc(&dv, T * KVD * sizeof(float)), "kv_dv");
+        check_cuda(cudaMalloc(&dkn, D * sizeof(float)), "kv_dkn");
+        check_cuda(cudaMalloc(&dq, T * QD * sizeof(float)), "kv_dq");
+        check_cuda(cudaMalloc(&dg, T * QD * sizeof(float)), "kv_dg");
+        check_cuda(cudaMalloc(&dqd, QD * sizeof(float)), "kv_dqd");
+        check_cuda(cudaMalloc(&dgd, QD * sizeof(float)), "kv_dgd");
+        check_cuda(cudaMalloc(&dout_ref, T * QD * sizeof(float)), "kv_oref");
+        check_cuda(cudaMalloc(&dout_kv, T * QD * sizeof(float)), "kv_okv");
+        check_cuda(cudaMalloc(&dpart, 16ULL * HQ * 32ULL * (D + 2) * sizeof(float)), "kv_part");
+        check_cuda(cudaMalloc(&dk_ref, n_pages * 128 * KVD * sizeof(__half)), "kv_kref");
+        check_cuda(cudaMalloc(&dv_ref, n_pages * 128 * KVD * sizeof(__half)), "kv_vref");
+        check_cuda(cudaMalloc(&dk_tail, 128 * KVD * sizeof(__half)), "kv_kt");
+        check_cuda(cudaMalloc(&dv_tail, 128 * KVD * sizeof(__half)), "kv_vt");
+        check_cuda(cudaMalloc(&dkv_scr, 2ULL * T * KVD * sizeof(__half)), "kv_scr");
+        check_cuda(cudaMalloc(&drot, HKV * 128 * D * sizeof(float)), "kv_rot");
+        check_cuda(cudaMalloc(&dtiles, n_pages * HKV * tile_bytes_max), "kv_tiles");
+        check_cuda(cudaMalloc(&dpt, n_pages * sizeof(int32_t)), "kv_pt");
+
+        check_cuda(cudaMemcpy(dk, h_k.data(), T * KVD * sizeof(float), cudaMemcpyHostToDevice), "cp_dk");
+        check_cuda(cudaMemcpy(dv, h_v.data(), T * KVD * sizeof(float), cudaMemcpyHostToDevice), "cp_dv");
+        check_cuda(cudaMemcpy(dkn, h_kn.data(), D * sizeof(float), cudaMemcpyHostToDevice), "cp_dkn");
+        check_cuda(cudaMemcpy(dq, h_q.data(), T * QD * sizeof(float), cudaMemcpyHostToDevice), "cp_dq");
+        check_cuda(cudaMemcpy(dg, h_gate.data(), T * QD * sizeof(float), cudaMemcpyHostToDevice), "cp_dg");
+        check_cuda(cudaMemcpy(dqd, h_qd.data(), QD * sizeof(float), cudaMemcpyHostToDevice), "cp_dqd");
+        check_cuda(cudaMemcpy(dgd, h_gd.data(), QD * sizeof(float), cudaMemcpyHostToDevice), "cp_dgd");
+        check_cuda(cudaMemcpy(dpt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice), "cp_dpt");
+
+        launch_mg_kv_norm_rope_store(dk, dv, dkn, dk_ref, dv_ref, 0, T, HKV, D, D, 10000.0f, 1e-6f, false, true, n_pages * 128, stream, nullptr, dpt);
+        launch_mg_gqa_attention(dqd, dk_ref, dv_ref, dout_ref, T - 1, 1, HQ, HKV, D, 0, n_pages * 128, stream, dgd, dpart, nullptr, nullptr, dpt);
+        check_cuda(cudaStreamSynchronize(stream), "sync kv_ref");
+        std::vector<float> ref_d(QD);
+        check_cuda(cudaMemcpy(ref_d.data(), dout_ref, QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_oref");
+
+        for (int v_bits : {4, 2}) {
+            const size_t tb = size_t(hf::kvarn::KVarNTileLayout::make(128, 4, v_bits).tile_bytes);
+            launch_mg_kv_store_kvarn(dk, dv, dkn, dk_tail, dv_tail, dkv_scr, drot, dtiles, tb, h_pt.data(), 0, T - 1, HKV, 1e-6f, v_bits, stream);
+            launch_mg_kv_store_kvarn(dk + (T - 1) * KVD, dv + (T - 1) * KVD, dkn, dk_tail, dv_tail, dkv_scr, drot, dtiles, tb, h_pt.data(), T - 1, 1, HKV, 1e-6f, v_bits, stream);
+            launch_mg_gqa_attention_kvarn(dqd, dtiles, tb, dk_tail, dv_tail, dpt, dout_kv, T - 1, 1, HQ, HKV, v_bits, stream, dgd, dpart);
+            check_cuda(cudaStreamSynchronize(stream), "sync kv_kvarn");
+            std::vector<float> got_d(QD);
+            check_cuda(cudaMemcpy(got_d.data(), dout_kv, QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_okv");
+
+            double dot = 0.0, nr = 0.0, ng = 0.0;
+            for (int i = 0; i < QD; ++i) {
+                dot += double(ref_d[i]) * double(got_d[i]);
+                nr  += double(ref_d[i]) * double(ref_d[i]);
+                ng  += double(got_d[i]) * double(got_d[i]);
+            }
+            const double cos_sim = dot / (std::sqrt(nr * ng) + 1e-12);
+            std::printf("[test_muse_glimmer] KVarN K4V%d decode parity cosine=%.6f\n", v_bits, cos_sim);
+            const double min_cos = (v_bits == 4) ? 0.995 : 0.93;
+            if (cos_sim < min_cos) {
+                std::fprintf(stderr, "FAIL: KVarN K4V%d cosine %.6f < %.2f\n", v_bits, cos_sim, min_cos);
+                return 1;
+            }
+        }
+
+        cudaFree(dk); cudaFree(dv); cudaFree(dkn); cudaFree(dq); cudaFree(dg);
+        cudaFree(dqd); cudaFree(dgd); cudaFree(dout_ref); cudaFree(dout_kv); cudaFree(dpart);
+        cudaFree(dk_ref); cudaFree(dv_ref); cudaFree(dk_tail); cudaFree(dv_tail); cudaFree(dkv_scr);
+        cudaFree(drot); cudaFree(dtiles); cudaFree(dpt);
     }
 
     cudaStreamDestroy(stream);

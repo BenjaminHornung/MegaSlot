@@ -2,6 +2,7 @@
 
 #include "arena_allocator.cuh"
 #include "gguf_loader.hpp"
+#include "kvarn_kv.cuh"
 #include "model_weights.cuh"
 #include "muse_glimmer_config.hpp"
 
@@ -29,6 +30,7 @@ struct MuseGlimmerInitOptions {
     int photon_head_tokens = 512;
     int photon_tail_tokens = 512;
     bool kv_int8           = false;
+    hf::kvarn::KVarNMode kvarn_mode = hf::kvarn::KVarNMode::OFF;
     int max_batch_slots    = 1;
     size_t reserve_vram_mib = 256;
     size_t prefix_ring_bytes = 0;
@@ -134,6 +136,7 @@ public:
     int max_seq_len() const { return max_seq_len_; }
     bool photon_enabled() const { return enable_photon_; }
     bool kv_cache_int8() const { return kv_int8_; }
+    hf::kvarn::KVarNMode kvarn_mode() const { return kvarn_mode_; }
     int lora_rank() const { return lora_rank_; }
     int photon_min_tokens() const { return photon_min_tokens_; }
     bool try_reuse_prefix_slot(int slot, int new_pos);
@@ -198,6 +201,9 @@ private:
     bool is_exl3_         = false;
     bool rope_neox_       = true;
     bool kv_int8_         = false;
+    bool use_kvarn_global_ = false;
+    hf::kvarn::KVarNMode kvarn_mode_ = hf::kvarn::KVarNMode::OFF;
+    hf::kvarn::KVarNTileLayout kvarn_layout_{};
 
     QuantWeight w_embd_;
     QuantWeight w_output_;
@@ -231,6 +237,12 @@ private:
     float* d_swa_v_scale_        = nullptr;
     float* d_global_k_scale_     = nullptr;
     float* d_global_v_scale_     = nullptr;
+
+    uint8_t* d_global_kvarn_tiles_ = nullptr;
+    __half* d_global_kvarn_tail_k_ = nullptr;
+    __half* d_global_kvarn_tail_v_ = nullptr;
+    __half* d_kvarn_kv_f16_        = nullptr;
+    float* d_kvarn_rot_scratch_    = nullptr;
 
     // Scratch buffers
     void verify_block_impl(

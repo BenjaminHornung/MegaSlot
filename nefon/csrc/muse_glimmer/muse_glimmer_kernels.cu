@@ -1,4 +1,5 @@
 #include "muse_glimmer_kernels.cuh"
+#include "kvarn_kv.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -2716,6 +2717,354 @@ void launch_mg_q4k_gate_up_silu(
 void launch_mg_photon_pool_f32(const float* x, float* out, int M_out, int H, int C, cudaStream_t stream) {
     if (M_out <= 0 || H <= 0 || C <= 0) return;
     mg_photon_pool_f32_kernel<<<M_out, 256, 0, stream>>>(x, out, M_out, H, C);
+}
+
+namespace {
+
+__global__ void mg_kv_norm_to_f16_kernel(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ k_norm,
+    __half* __restrict__ k_out,
+    __half* __restrict__ v_out,
+    int M, int n_kv_heads, float eps)
+{
+    const int tok = blockIdx.x;
+    const int hk = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    if (tok >= M || hk >= n_kv_heads) return;
+
+    const int base = (tok * n_kv_heads + hk) * 128;
+    float kv[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float x = k_in[base + lane * 4 + i];
+        kv[i] = x;
+        ss += x * x;
+    }
+    ss = warp_reduce_sum32(ss);
+    ss = __shfl_sync(0xFFFFFFFFu, ss, 0);
+    const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane * 4 + i;
+        const float w = k_norm ? k_norm[d] : 1.0f;
+        k_out[base + d] = __float2half(kv[i] * inv_rms * w);
+        v_out[base + d] = __float2half(v_in[base + d]);
+    }
+}
+
+__global__ void mg_copy_kv_f16_kernel(
+    const __half* __restrict__ k_src,
+    const __half* __restrict__ v_src,
+    __half* __restrict__ k_dst,
+    __half* __restrict__ v_dst,
+    int n_elems)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n_elems) {
+        k_dst[idx] = k_src[idx];
+        v_dst[idx] = v_src[idx];
+    }
+}
+
+template <int V_BITS, bool SPLIT_K>
+__global__ __launch_bounds__(128)
+void mg_gqa_attention_d128_kvarn_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ kvarn_tiles,
+    size_t tile_bytes,
+    const __half* __restrict__ k_tail,
+    const __half* __restrict__ v_tail,
+    const int32_t* __restrict__ d_page_table,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    __nv_bfloat16* __restrict__ out_bf16,
+    __half* __restrict__ out_f16,
+    float* __restrict__ d_partial,
+    int split_k,
+    int past_len,
+    int M,
+    int n_q_heads,
+    int n_kv_heads)
+{
+    constexpr int D = 128;
+    constexpr int G = kvarn::KVARN_GROUP;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int m = SPLIT_K ? blockIdx.x : ((blockIdx.x * 4 + wid) / n_q_heads);
+    const int hq = SPLIT_K ? blockIdx.y : ((blockIdx.x * 4 + wid) % n_q_heads);
+    const int split_id = SPLIT_K ? blockIdx.z : 0;
+    if (m >= M || hq >= n_q_heads) return;
+
+    const int group_size = n_q_heads / n_kv_heads;
+    const int hk = hq / group_size;
+    const int q_pos = past_len + m;
+    const int total_tokens = past_len + M;
+    const int total_full_pages = total_tokens >> 7;
+    const int tail_tokens = total_tokens & 127;
+
+    const float scale = 1.0f / sqrtf(128.0f);
+    const int q_base = (m * n_q_heads + hq) * D;
+    float q_unrot[4];
+    float q_rot[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float qv = q[q_base + lane * 4 + i] * scale;
+        q_unrot[i] = qv;
+        q_rot[i] = qv;
+    }
+    kvarn::fwht_warp<D>(q_rot, lane);
+
+    __shared__ float s_scores[4][G];
+    const int s_slot = SPLIT_K ? 0 : wid;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float out_rot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float out_unrot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const size_t tile_stride = static_cast<size_t>(n_kv_heads) * tile_bytes;
+    const size_t head_stride = tile_bytes;
+    const int step = SPLIT_K ? split_k : 1;
+
+    for (int p = split_id; p < total_full_pages; p += step) {
+        const int tok_end = min(G, (q_pos + 1) - p * G);
+        if (tok_end <= 0) break;
+
+        const int pid = d_page_table[p];
+        const uint8_t* tbase = kvarn_tiles + static_cast<size_t>(pid) * tile_stride + static_cast<size_t>(hk) * head_stride;
+        const uint8_t* k_packed = tbase + L.k_packed_off;
+        const half* k_s_col = reinterpret_cast<const half*>(tbase + L.k_s_col_off);
+        const half* k_zp    = reinterpret_cast<const half*>(tbase + L.k_zp_off);
+        const half* k_s_row = reinterpret_cast<const half*>(tbase + L.k_s_row_off);
+
+        float q_scaled[4];
+        float q_zp_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane * 4 + i;
+            q_scaled[i] = q_rot[i] * __half2float(k_s_col[d]);
+            q_zp_part += q_rot[i] * __half2float(k_zp[d]);
+        }
+        float q_zp_dot = warp_reduce_sum32(q_zp_part);
+        q_zp_dot = __shfl_sync(0xFFFFFFFFu, q_zp_dot, 0);
+
+        float tile_max = -1e30f;
+        for (int g = 0; g < tok_end; ++g) {
+            float kd = kvarn::kvarn_dot_k4_lane<D>(k_packed + static_cast<size_t>(g) * L.k_row_bytes, q_scaled, lane);
+            kd = warp_reduce_sum32(kd);
+            if (lane == 0) {
+                const float sc = __half2float(k_s_row[g]) * (kd + q_zp_dot);
+                s_scores[s_slot][g] = sc;
+                tile_max = fmaxf(tile_max, sc);
+            }
+        }
+        __syncwarp();
+        tile_max = __shfl_sync(0xFFFFFFFFu, tile_max, 0);
+
+        const float m_new = fmaxf(m_max, tile_max);
+        const float alpha = (m_max > -1e20f) ? expf(m_max - m_new) : 0.0f;
+        l_sum *= alpha;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            out_rot[i] *= alpha;
+            out_unrot[i] *= alpha;
+        }
+        m_max = m_new;
+
+        const uint8_t* v_packed = tbase + L.v_packed_off;
+        const half* v_s_col = reinterpret_cast<const half*>(tbase + L.v_s_col_off);
+        const half* v_s_row = reinterpret_cast<const half*>(tbase + L.v_s_row_off);
+        const half* v_zp    = reinterpret_cast<const half*>(tbase + L.v_zp_off);
+
+        float tile_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float zp_sum = 0.0f;
+        for (int g = 0; g < tok_end; ++g) {
+            const float prob = expf(s_scores[s_slot][g] - m_new);
+            l_sum += prob;
+            zp_sum += prob * __half2float(v_zp[g]);
+            kvarn::kvarn_acc_v_lane<D, V_BITS>(v_packed + static_cast<size_t>(g) * L.v_row_bytes,
+                                               prob * __half2float(v_s_row[g]), tile_acc, lane);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            out_rot[i] += __half2float(v_s_col[lane * 4 + i]) * (tile_acc[i] + zp_sum);
+        }
+    }
+
+    if (split_id == 0 && tail_tokens > 0) {
+        const int tail_end = min(tail_tokens, (q_pos + 1) - total_full_pages * G);
+        if (tail_end > 0) {
+            const int kvd = n_kv_heads * D;
+            float tail_max = -1e30f;
+            for (int g = 0; g < tail_end; ++g) {
+                const int kv_off = g * kvd + hk * D + lane * 4;
+                float kd = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    kd += q_unrot[i] * __half2float(k_tail[kv_off + i]);
+                }
+                kd = warp_reduce_sum32(kd);
+                if (lane == 0) {
+                    s_scores[s_slot][g] = kd;
+                    tail_max = fmaxf(tail_max, kd);
+                }
+            }
+            __syncwarp();
+            tail_max = __shfl_sync(0xFFFFFFFFu, tail_max, 0);
+            const float m_new = fmaxf(m_max, tail_max);
+            const float alpha = (m_max > -1e20f) ? expf(m_max - m_new) : 0.0f;
+            l_sum *= alpha;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                out_rot[i] *= alpha;
+                out_unrot[i] *= alpha;
+            }
+            m_max = m_new;
+            for (int g = 0; g < tail_end; ++g) {
+                const float prob = expf(s_scores[s_slot][g] - m_new);
+                l_sum += prob;
+                const int kv_off = g * kvd + hk * D + lane * 4;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    out_unrot[i] += prob * __half2float(v_tail[kv_off + i]);
+                }
+            }
+        }
+    }
+
+    kvarn::fwht_warp<D>(out_rot, lane);
+
+    if constexpr (SPLIT_K) {
+        const size_t p_off = ((static_cast<size_t>(m) * n_q_heads + hq) * split_k + split_id) * (D + 2);
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            d_partial[p_off + lane * 4 + i] = (out_rot[i] + out_unrot[i]) * inv_l;
+        }
+        if (lane == 0) {
+            d_partial[p_off + D]     = m_max;
+            d_partial[p_off + D + 1] = l_sum;
+        }
+    } else {
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane * 4 + i;
+            float val = (out_rot[i] + out_unrot[i]) * inv_l;
+            if (gate) {
+                const float g = gate[q_base + d];
+                val *= 1.0f / (1.0f + expf(-g));
+            }
+            out[q_base + d] = val;
+            if (out_bf16) out_bf16[q_base + d] = __float2bfloat16(val);
+            if (out_f16)  out_f16[q_base + d]  = __float2half(val);
+        }
+    }
+}
+
+} // namespace
+
+void launch_mg_kv_store_kvarn(
+    const float* k, const float* v, const float* k_norm,
+    __half* k_tail, __half* v_tail, __half* kv_f16_scratch, float* rot_scratch,
+    uint8_t* kvarn_tiles, size_t tile_bytes, const int32_t* h_page_table,
+    int past_len, int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream)
+{
+    if (M <= 0) return;
+    const int kvd = n_kv_heads * 128;
+    __half* k_f16 = kv_f16_scratch;
+    __half* v_f16 = kv_f16_scratch + static_cast<size_t>(M) * kvd;
+
+    mg_kv_norm_to_f16_kernel<<<dim3(M, n_kv_heads), 32, 0, stream>>>(
+        k, v, k_norm, k_f16, v_f16, M, n_kv_heads, eps);
+
+    const bool use_pp = kvarn::kvarn_pp_scale_enabled();
+    int offset = 0;
+    int cur_pos = past_len;
+    const size_t tile_stride = static_cast<size_t>(n_kv_heads) * tile_bytes;
+
+    while (offset < M) {
+        const int tail_off = cur_pos & 127;
+        const int take = std::min(M - offset, 128 - tail_off);
+        const int n_elems = take * kvd;
+        if (tail_off == 0 && take == 128) {
+            const int pid = h_page_table[cur_pos >> 7];
+            if (v_bits == 2) {
+                kvarn::kvarn_quantize_tiles_kernel<128, 4, 2, __half><<<dim3(1, n_kv_heads), 256, 0, stream>>>(
+                    k_f16 + static_cast<size_t>(offset) * kvd,
+                    v_f16 + static_cast<size_t>(offset) * kvd,
+                    kvd, 128, rot_scratch, kvarn_tiles, tile_stride, tile_bytes, pid, use_pp);
+            } else {
+                kvarn::kvarn_quantize_tiles_kernel<128, 4, 4, __half><<<dim3(1, n_kv_heads), 256, 0, stream>>>(
+                    k_f16 + static_cast<size_t>(offset) * kvd,
+                    v_f16 + static_cast<size_t>(offset) * kvd,
+                    kvd, 128, rot_scratch, kvarn_tiles, tile_stride, tile_bytes, pid, use_pp);
+            }
+        } else {
+            mg_copy_kv_f16_kernel<<<(n_elems + 255) / 256, 256, 0, stream>>>(
+                k_f16 + static_cast<size_t>(offset) * kvd,
+                v_f16 + static_cast<size_t>(offset) * kvd,
+                k_tail + static_cast<size_t>(tail_off) * kvd,
+                v_tail + static_cast<size_t>(tail_off) * kvd,
+                n_elems);
+            if (tail_off + take == 128) {
+                const int pid = h_page_table[cur_pos >> 7];
+                if (v_bits == 2) {
+                    kvarn::kvarn_quantize_tiles_kernel<128, 4, 2, __half><<<dim3(1, n_kv_heads), 256, 0, stream>>>(
+                        k_tail, v_tail, kvd, 128, rot_scratch, kvarn_tiles, tile_stride, tile_bytes, pid, use_pp);
+                } else {
+                    kvarn::kvarn_quantize_tiles_kernel<128, 4, 4, __half><<<dim3(1, n_kv_heads), 256, 0, stream>>>(
+                        k_tail, v_tail, kvd, 128, rot_scratch, kvarn_tiles, tile_stride, tile_bytes, pid, use_pp);
+                }
+            }
+        }
+        offset += take;
+        cur_pos += take;
+    }
+}
+
+void launch_mg_gqa_attention_kvarn(
+    const float* q, const uint8_t* kvarn_tiles, size_t tile_bytes,
+    const __half* k_tail, const __half* v_tail,
+    const int32_t* d_page_table, float* out,
+    int past_len, int M, int n_q_heads, int n_kv_heads, int v_bits,
+    cudaStream_t stream, const float* gate, float* d_partial,
+    __nv_bfloat16* out_bf16, __half* out_f16)
+{
+    if (M <= 0) return;
+    const int total_full_pages = (past_len + M) >> 7;
+    if (M <= 16 && d_partial != nullptr && total_full_pages >= 4) {
+        const int split_k = (total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8);
+        dim3 grid(M, n_q_heads, split_k);
+        if (v_bits == 2) {
+            mg_gqa_attention_d128_kvarn_kernel<2, true><<<grid, 32, 0, stream>>>(
+                q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
+                out, out_bf16, out_f16, d_partial, split_k, past_len, M, n_q_heads, n_kv_heads);
+        } else {
+            mg_gqa_attention_d128_kvarn_kernel<4, true><<<grid, 32, 0, stream>>>(
+                q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
+                out, out_bf16, out_f16, d_partial, split_k, past_len, M, n_q_heads, n_kv_heads);
+        }
+        mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
+            d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
+        return;
+    }
+
+    const int warps = M * n_q_heads;
+    if (v_bits == 2) {
+        mg_gqa_attention_d128_kvarn_kernel<2, false><<<(warps + 3) / 4, 128, 0, stream>>>(
+            q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
+            out, out_bf16, out_f16, nullptr, 1, past_len, M, n_q_heads, n_kv_heads);
+    } else {
+        mg_gqa_attention_d128_kvarn_kernel<4, false><<<(warps + 3) / 4, 128, 0, stream>>>(
+            q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
+            out, out_bf16, out_f16, nullptr, 1, past_len, M, n_q_heads, n_kv_heads);
+    }
 }
 
 } // namespace muse_glimmer
