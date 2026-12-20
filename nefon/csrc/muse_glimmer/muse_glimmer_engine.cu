@@ -1197,6 +1197,7 @@ void MuseGlimmerEngine::forward_layer_impl(
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wk.exl3, d_k_, nullptr, M, stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wv.exl3, d_v_, nullptr, M, stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wgate.exl3, d_gate_, nullptr, M, stream_);
+            if (do_prof) cudaEventRecord(ev1, stream_);
         } else {
             launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, M, H, cfg_.rms_norm_eps, stream_);
             linear_f32(lw.wq, d_x_norm_, d_q_, M);
@@ -1372,6 +1373,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                             d_gate_, d_attn_partial_, d_past_len,
                                             is_exl3_ ? nullptr : d_x_bf16_, page_table,
                                             is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                    if (do_prof) cudaEventRecord(ev2, stream_);
                     if (is_exl3_) {
                         launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
                     } else {
@@ -1435,6 +1437,7 @@ void MuseGlimmerEngine::forward_layer_impl(
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_gate.exl3, nullptr, fg16, M, stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_up.exl3, nullptr, fu16, M, stream_);
             launch_mg_silu_mul_f16_in(fg16, fu16, d_exl3_x_f16_, size_t(M) * size_t(FF), stream_);
+            if (do_prof) cudaEventRecord(ev4, stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.ffn_down.exl3, d_res_, nullptr, M, stream_);
         } else {
             launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_attn_norm, M, H, cfg_.rms_norm_eps, stream_);

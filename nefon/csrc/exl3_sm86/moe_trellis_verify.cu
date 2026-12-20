@@ -629,8 +629,8 @@ void launch_exl3_linear(
 
     ScratchBumpAllocator sb(scratch, 32ULL << 20);
     auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(EXL3_MAX_DECODE_M) * w.in_features);
-    // Up to k_grid=16 partials for small/medium N
-    float* partials = (w.out_features <= 16384)
+    // Up to k_grid=16 partials for small/medium/FFN N (16*16*24576*4 = 24 MiB < 32 MiB scratch)
+    float* partials = (w.out_features <= 24576)
         ? sb.alloc_typed<float>(16ULL * static_cast<size_t>(EXL3_MAX_DECODE_M) * w.out_features)
         : nullptr;
 
