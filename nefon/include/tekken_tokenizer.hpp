@@ -48,6 +48,10 @@ public:
     // Only eos_id_ ("</s>") is a stop token; never stop on bos_id_ ("<s>").
     bool is_stop_token(int64_t id) const { return id == eos_id_; }
 
+    bool is_special_token(int64_t id) const {
+        return id >= 0 && static_cast<size_t>(id) < is_special_.size() && is_special_[static_cast<size_t>(id)];
+    }
+
     int vocab_size() const { return vocab_size_; }
 
     int64_t bos_token_id() const { return bos_id_; }

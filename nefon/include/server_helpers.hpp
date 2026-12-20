@@ -397,24 +397,28 @@ inline void convert_anthropic_to_openai(
         for (const auto& m : body["messages"]) {
             if (!m.is_object()) continue;
             const std::string role = m.value("role", "user");
+            const bool msg_break = block_wants_cache(m);
             if (!m.contains("content")) {
                 out_messages.push_back({{"role", role}, {"content", ""}});
+                if (msg_break) mark_last();
                 continue;
             }
             const auto& content = m["content"];
             if (content.is_string()) {
                 out_messages.push_back({{"role", role}, {"content", content.get<std::string>()}});
+                if (msg_break) mark_last();
                 continue;
             }
             if (!content.is_array()) {
                 out_messages.push_back({{"role", role}, {"content", content.dump()}});
+                if (msg_break) mark_last();
                 continue;
             }
 
             if (role == "assistant") {
                 std::string text_acc, think_acc;
                 nlohmann::json tcalls = nlohmann::json::array();
-                bool asst_break = false;
+                bool asst_break = msg_break;
                 for (const auto& blk : content) {
                     if (!blk.is_object()) continue;
                     if (block_wants_cache(blk)) asst_break = true;
@@ -448,7 +452,7 @@ inline void convert_anthropic_to_openai(
                 nlohmann::json user_parts = nlohmann::json::array();
                 bool has_visual_block = false;
                 bool emitted_tool = false;
-                bool user_break = false;
+                bool user_break = msg_break;
                 for (const auto& blk : content) {
                     if (!blk.is_object()) continue;
                     const std::string btype = blk.value("type", "");

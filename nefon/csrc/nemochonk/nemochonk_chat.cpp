@@ -415,6 +415,149 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens(
     return ids;
 }
 
+std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
+    const nlohmann::json& messages,
+    const nlohmann::json& tools,
+    const ChatEncodeOptions& opts,
+    std::vector<int>* out_msg_end_tokens,
+    int* out_tools_end_token
+) const {
+    if (out_msg_end_tokens) out_msg_end_tokens->clear();
+    if (out_tools_end_token) *out_tools_end_token = 0;
+
+    const std::string eff = normalize_reasoning_effort(
+        opts.enable_thinking, opts.reasoning_effort, tok_.default_reasoning_effort());
+
+    nlohmann::json msgs = nlohmann::json::array();
+    if (messages.is_array()) {
+        for (const auto& m : messages) {
+            nlohmann::json mc = m;
+            if (!mc.contains("reasoning_content") && mc.contains("reasoning")) {
+                mc["reasoning_content"] = mc["reasoning"];
+            }
+            msgs.push_back(std::move(mc));
+        }
+    }
+    msgs = reorder_tool_results(msgs);
+
+    if (!opts.preserve_thinking) {
+        int last_user = -1;
+        for (int i = static_cast<int>(msgs.size()) - 1; i >= 0; --i) {
+            if (msgs[static_cast<size_t>(i)].value("role", "") == "user") {
+                last_user = i;
+                break;
+            }
+        }
+        for (int i = 0; i < last_user; ++i) {
+            auto& msg = msgs[static_cast<size_t>(i)];
+            if (msg.value("role", "") == "assistant") {
+                msg["reasoning_content"] = "";
+            }
+        }
+    }
+
+    std::vector<int64_t> ids;
+    auto push_seg = [&](std::string_view text, bool allow_special) {
+        if (text.empty()) return;
+        auto piece = tok_.tokenize_segment(text, allow_special);
+        ids.insert(ids.end(), piece.begin(), piece.end());
+    };
+
+    push_seg(kTagBos, true);
+
+    const bool has_tools = tools.is_array() && !tools.empty();
+    bool tools_and_settings_emitted = false;
+    auto emit_tools_and_settings = [&]() {
+        if (tools_and_settings_emitted) return;
+        tools_and_settings_emitted = true;
+        if (has_tools) {
+            push_seg(kTagToolsOpen, true);
+            push_seg(format_available_tools_json(tools), false);
+            push_seg(kTagToolsClose, true);
+            if (out_tools_end_token) *out_tools_end_token = static_cast<int>(ids.size());
+        }
+        push_seg(kTagSettingsOpen, true);
+        push_seg("{\"reasoning_effort\": \"" + eff + "\"}", false);
+        push_seg(kTagSettingsClose, true);
+    };
+
+    if (out_msg_end_tokens) out_msg_end_tokens->reserve(msgs.size());
+    for (const auto& m : msgs) {
+        const std::string role = m.value("role", "");
+        const std::string content = m.contains("content") ? json_to_text(m["content"]) : "";
+
+        if (role == "system" || role == "developer") {
+            push_seg(kTagSysOpen, true);
+            push_seg(content, false);
+            push_seg(kTagSysClose, true);
+        } else if (role == "user") {
+            emit_tools_and_settings();
+            push_seg(kTagInstOpen, true);
+            push_seg(content, false);
+            push_seg(kTagInstClose, true);
+        } else if (role == "assistant") {
+            emit_tools_and_settings();
+            const std::string reasoning = m.contains("reasoning_content")
+                ? json_to_text(m["reasoning_content"])
+                : "";
+            if (!reasoning.empty()) {
+                push_seg(kTagThinkOpen, true);
+                push_seg(reasoning, false);
+                push_seg(kTagThinkClose, true);
+            }
+            if (!content.empty()) {
+                push_seg(content, false);
+            }
+            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                for (const auto& tc : m["tool_calls"]) {
+                    if (!tc.is_object()) continue;
+                    std::string fn_name;
+                    nlohmann::json args_raw;
+                    if (tc.contains("function") && tc["function"].is_object()) {
+                        fn_name = tc["function"].value("name", "");
+                        if (tc["function"].contains("arguments")) args_raw = tc["function"]["arguments"];
+                    } else {
+                        fn_name = tc.value("name", "");
+                        if (tc.contains("arguments")) args_raw = tc["arguments"];
+                    }
+                    std::string args_str;
+                    if (args_raw.is_string()) {
+                        args_str = args_raw.get<std::string>();
+                        if (args_str.empty()) args_str = "{}";
+                    } else if (args_raw.is_null()) {
+                        args_str = "{}";
+                    } else {
+                        try {
+                            auto ord = nlohmann::ordered_json::parse(args_raw.dump());
+                            args_str = ord.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
+                        } catch (...) {
+                            args_str = args_raw.dump();
+                        }
+                    }
+                    push_seg(kTagToolCalls, true);
+                    push_seg(fn_name, false);
+                    push_seg(kTagArgs, true);
+                    push_seg(args_str, false);
+                }
+            }
+            push_seg(kTagEos, true);
+        } else if (role == "tool") {
+            emit_tools_and_settings();
+            push_seg(kTagToolResOpen, true);
+            push_seg(content, false);
+            push_seg(kTagToolResClose, true);
+        }
+        if (out_msg_end_tokens) {
+            out_msg_end_tokens->push_back(static_cast<int>(ids.size()));
+        }
+    }
+
+    if (!tools_and_settings_emitted && opts.add_generation_prompt) {
+        emit_tools_and_settings();
+    }
+    return ids;
+}
+
 size_t Mistral5ChatEncoder::system_prefix_len(const int64_t* ids, size_t n) const {
     if (!ids || n == 0) return 0;
     size_t pos = 0;

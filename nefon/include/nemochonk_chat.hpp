@@ -48,6 +48,16 @@ public:
         const nlohmann::json& tools = nlohmann::json::array(),
         const ChatEncodeOptions& opts = {}) const;
 
+    // Render tokens while recording exact token end-offsets for each message
+    // (`out_msg_end_tokens[i]`) and for the `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]`
+    // + `[MODEL_SETTINGS]...[/MODEL_SETTINGS]` prefix (`out_tools_end_token`).
+    std::vector<int64_t> render_tokens_with_boundaries(
+        const nlohmann::json& messages,
+        const nlohmann::json& tools,
+        const ChatEncodeOptions& opts,
+        std::vector<int>* out_msg_end_tokens,
+        int* out_tools_end_token = nullptr) const;
+
     // Shared prefix length in tokens across <s> + [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]
     // + [AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS] + [MODEL_SETTINGS]...[/MODEL_SETTINGS],
     // stopping before the first [INST] user turn.

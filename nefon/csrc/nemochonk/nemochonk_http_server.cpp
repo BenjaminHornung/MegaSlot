@@ -124,6 +124,16 @@ static void set_prefix_hit_headers(httplib::Response& res, size_t prompt_tokens,
     res.set_header("X-Nefon-Prefix-Class", prefix_hit_class_name(classify_prefix_hit(prompt_tokens, hit_tokens)));
 }
 
+static void set_cache_breakpoint_header(httplib::Response& res, const std::vector<int>& offsets) {
+    if (offsets.empty()) return;
+    std::string v;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        if (i > 0) v.push_back(',');
+        v += std::to_string(offsets[i]);
+    }
+    res.set_header("X-Nefon-Cache-Breakpoints", v);
+}
+
 struct BusyGuard {
     std::atomic<bool>& flag;
     explicit BusyGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
@@ -988,21 +998,41 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     if (!session_file_.empty()) {
         engine_try_load_session(engine_, session_file_);
     }
+    if (cfg_.nowait_bias > 0.0f) {
+        (void)ensure_nowait_tokens();
+    }
 }
 
 NemoChonkHttpServer::~NemoChonkHttpServer() {
     stop();
     if (!session_file_.empty() && engine_.is_initialized()) {
-        std::lock_guard<std::mutex> lk(gen_mtx_);
-        engine_try_save_session(engine_, session_file_);
+        auto lease = turn_gate_.acquire(RequestPriority::High, nullptr, 25, /*allow_after_stop=*/true);
+        if (lease) {
+            engine_try_save_session(engine_, session_file_);
+        }
     }
 }
 
 void NemoChonkHttpServer::stop() {
     stop_requested_.store(true);
+    turn_gate_.notify_stop();
     if (svr_ptr_) {
         static_cast<httplib::Server*>(svr_ptr_)->stop();
     }
+}
+
+std::shared_ptr<const GrammarVocabIndex> NemoChonkHttpServer::ensure_grammar_vocab() {
+    std::call_once(grammar_vocab_once_, [this]() {
+        grammar_vocab_ = build_tekken_grammar_vocab(tok_);
+    });
+    return grammar_vocab_;
+}
+
+const std::vector<int32_t>& NemoChonkHttpServer::ensure_nowait_tokens() {
+    std::call_once(nowait_tokens_once_, [this]() {
+        nowait_tokens_ = resolve_nowait_token_ids(tok_);
+    });
+    return nowait_tokens_;
 }
 
 int NemoChonkHttpServer::effective_max_ctx() const {
@@ -1017,8 +1047,12 @@ int32_t NemoChonkHttpServer::sample_logits(
     const NemoChonkGenParams& params,
     const std::vector<int64_t>& gen_ids,
     uint64_t& rng_state,
-    int32_t banned_tok) const
+    int32_t banned_tok,
+    const uint32_t* grammar_mask) const
 {
+    auto mask_allows = [grammar_mask](int i) noexcept -> bool {
+        return !grammar_mask || (((grammar_mask[i >> 5] >> (i & 31)) & 1u) != 0u);
+    };
     const bool has_ban = (banned_tok >= 0 && banned_tok < vocab_size);
     const bool has_bias = !params.logit_bias.empty() || (has_ban && params.temperature > 1e-6f);
     const bool has_penalties = !gen_ids.empty() &&
@@ -1057,25 +1091,31 @@ int32_t NemoChonkHttpServer::sample_logits(
     }
 
     if (params.temperature <= 1e-6f) {
-        int32_t best = (has_ban && banned_tok == 0 && vocab_size > 1) ? 1 : 0;
-        float best_v = lptr[best];
+        int32_t best = -1;
+        float best_v = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < vocab_size; ++i) {
             if (has_ban && i == banned_tok) continue;
-            if (lptr[i] > best_v) {
+            if (!mask_allows(i)) continue;
+            if (best < 0 || lptr[i] > best_v) {
                 best_v = lptr[i];
                 best = i;
             }
         }
-        return best;
+        return (best >= 0) ? best : static_cast<int32_t>(tok_.eos_token_id());
     }
 
-    const bool use_topk = (params.top_k > 0 && params.top_k < vocab_size);
-    const int K = use_topk ? params.top_k : vocab_size;
     std::vector<std::pair<float, int32_t>> top;
-    top.reserve(static_cast<size_t>(vocab_size));
+    top.reserve(grammar_mask ? 1024u : static_cast<size_t>(vocab_size));
     for (int i = 0; i < vocab_size; ++i) {
+        if (has_ban && i == banned_tok) continue;
+        if (!mask_allows(i)) continue;
         top.emplace_back(lptr[i], i);
     }
+    if (top.empty()) return static_cast<int32_t>(tok_.eos_token_id());
+
+    const int avail = static_cast<int>(top.size());
+    const bool use_topk = (params.top_k > 0 && params.top_k < avail);
+    const int K = use_topk ? params.top_k : avail;
     if (use_topk) {
         std::nth_element(top.begin(), top.begin() + K, top.end(),
                          [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -1138,14 +1178,22 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     const std::function<bool(int64_t)>& on_token,
     bool is_anthropic,
     bool is_stream,
-    const std::function<bool()>& cancel_check)
+    const std::function<bool()>& cancel_check,
+    const std::function<bool(size_t)>& on_prefill_done)
 {
-    std::lock_guard<std::mutex> lk(gen_mtx_);
+    NemoChonkGenResult res;
+    auto lease = turn_gate_.acquire(params.priority, cancel_check);
+    if (!lease) {
+        res.aborted = true;
+        res.finish_reason = "stop";
+        cancelled_.fetch_add(1);
+        zero_output_.fetch_add(1);
+        return res;
+    }
     BusyGuard busy(busy_);
     LiveTelemetry::ActiveGuard active(telemetry_);
     (void)cudaSetDevice(cfg_.device_id);
 
-    NemoChonkGenResult res;
     const int V = engine_.config().vocab_size;
 
     // Zero-cost [TOOL_CALLS] (token ID 9) mask when no tools are provided:
@@ -1160,15 +1208,35 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         ~BannedTokGuard() { eng.set_greedy_banned_token(-1); }
     } banned_guard(engine_, banned_tok);
 
+    // Reasoning-Aware Constrained Decoding (0.00 ms overhead when response_format is inactive).
+    ReasoningAwareGrammar rag;
+    if (params.response_format.active() && constrained_grammar_enabled()) {
+        rag.configure(
+            params.response_format,
+            ensure_grammar_vocab(),
+            params.start_in_think,
+            tok_.think_open_id(),
+            tok_.think_close_id());
+    }
+
+    // Opt-in NoWait hesitation suppression + [/THINK] prior ramp (default 0.0 = OFF).
+    NoWaitBiasController nowait;
+    nowait.nowait_bias = std::max(0.0f, params.nowait_bias);
+    nowait.think_close_ramp = std::max(0.0f, params.think_close_ramp);
+    nowait.think_close_id = static_cast<int32_t>(tok_.think_close_id());
+    if (nowait.nowait_bias > 0.0f) {
+        nowait.hesitation_ids = &ensure_nowait_tokens();
+    }
+
     // Greedy argmax fast-path: skip copying/scanning 262,144 floats on CPU whenever
     // pure greedy decoding is requested and no penalty/logit-bias needs full logits.
-    const bool greedy_fast_path =
+    const bool base_greedy_fast_path =
         (params.temperature == 0.0f &&
          params.repetition_penalty == 1.0f &&
          params.presence_penalty == 0.0f &&
          params.frequency_penalty == 0.0f &&
          params.logit_bias.empty());
-    const bool return_logits = !greedy_fast_path;
+    const bool return_logits = !base_greedy_fast_path || rag.has_grammar();
 
     telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
 
@@ -1194,6 +1262,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         engine_.truncate_to(static_cast<int>(prefill_plan.eval_start));
     }
 
+    if (!params.cache_breakpoints.empty()) {
+        engine_.set_pending_prefix_breakpoints(params.cache_breakpoints);
+    }
+
     const int suf_len = static_cast<int>(prompt_ids.size() - prefill_plan.eval_start);
     bool got_prefill_logits = false;
     int32_t first_argmax = -1;
@@ -1207,6 +1279,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             return_logits,
             got_prefill_logits);
     }
+    if (!params.cache_breakpoints.empty()) {
+        (void)engine_.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), params.cache_breakpoints);
+    }
     const auto tp1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
@@ -1218,26 +1293,37 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         return res;
     }
 
+    if (on_prefill_done && !on_prefill_done(prefix_hit)) {
+        res.aborted = true;
+        res.finish_reason = "stop";
+        cancelled_.fetch_add(1);
+        zero_output_.fetch_add(1);
+        return res;
+    }
+
     const bool has_penalties =
         (std::fabs(params.repetition_penalty - 1.0f) > 1e-5f ||
          std::fabs(params.presence_penalty) > 1e-5f ||
          std::fabs(params.frequency_penalty) > 1e-5f);
-    std::vector<int32_t> bias_ids;
-    std::vector<float>   bias_vals;
+    std::vector<int32_t> base_bias_ids;
+    std::vector<float>   base_bias_vals;
     if (!params.logit_bias.empty() || banned_tok >= 0) {
-        bias_ids.reserve(params.logit_bias.size() + (banned_tok >= 0 ? 1u : 0u));
-        bias_vals.reserve(params.logit_bias.size() + (banned_tok >= 0 ? 1u : 0u));
+        base_bias_ids.reserve(params.logit_bias.size() + (banned_tok >= 0 ? 1u : 0u));
+        base_bias_vals.reserve(params.logit_bias.size() + (banned_tok >= 0 ? 1u : 0u));
         for (const auto& [tok, bias] : params.logit_bias) {
             if (tok >= 0 && tok < V && tok != banned_tok) {
-                bias_ids.push_back(tok);
-                bias_vals.push_back(bias);
+                base_bias_ids.push_back(tok);
+                base_bias_vals.push_back(bias);
             }
         }
         if (banned_tok >= 0) {
-            bias_ids.push_back(banned_tok);
-            bias_vals.push_back(-1e30f);
+            base_bias_ids.push_back(banned_tok);
+            base_bias_vals.push_back(-1e30f);
         }
     }
+    std::vector<int32_t> step_bias_ids;
+    std::vector<float>   step_bias_vals;
+
     std::unordered_map<int32_t, int32_t> pen_idx_map;
     std::vector<int32_t> pen_ids;
     std::vector<int32_t> pen_counts;
@@ -1253,7 +1339,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             pen_counts[static_cast<size_t>(it->second)] += 1;
         }
     };
-    auto make_sample_params = [&]() -> NemoChonkSampleParams {
+    auto make_sample_params = [&](bool in_think_now, int think_used_now, int think_limit_now) -> NemoChonkSampleParams {
         NemoChonkSampleParams sp;
         sp.temperature = params.temperature;
         sp.top_p = params.top_p;
@@ -1266,17 +1352,43 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         sp.penalty_token_ids = pen_ids.empty() ? nullptr : pen_ids.data();
         sp.penalty_token_counts = pen_counts.empty() ? nullptr : pen_counts.data();
         sp.num_penalty_tokens = static_cast<int>(pen_ids.size());
-        sp.logit_bias_ids = bias_ids.empty() ? nullptr : bias_ids.data();
-        sp.logit_bias_vals = bias_vals.empty() ? nullptr : bias_vals.data();
-        sp.num_logit_bias = static_cast<int>(bias_ids.size());
+
+        const bool add_nowait = nowait.active_now(in_think_now, think_used_now, think_limit_now);
+        if (add_nowait) {
+            step_bias_ids = base_bias_ids;
+            step_bias_vals = base_bias_vals;
+            nowait.append_active_biases(in_think_now, think_used_now, think_limit_now, V, banned_tok,
+                                        step_bias_ids, step_bias_vals);
+            sp.logit_bias_ids = step_bias_ids.empty() ? nullptr : step_bias_ids.data();
+            sp.logit_bias_vals = step_bias_vals.empty() ? nullptr : step_bias_vals.data();
+            sp.num_logit_bias = static_cast<int>(step_bias_ids.size());
+        } else {
+            sp.logit_bias_ids = base_bias_ids.empty() ? nullptr : base_bias_ids.data();
+            sp.logit_bias_vals = base_bias_vals.empty() ? nullptr : base_bias_vals.data();
+            sp.num_logit_bias = static_cast<int>(base_bias_ids.size());
+        }
         return sp;
     };
 
+    auto sample_grammar_step = [&](const uint32_t* gmask, bool allow_forced) -> int64_t {
+        if (allow_forced) {
+            int64_t forced = -1;
+            if (rag.try_forced_token(gmask, forced)) {
+                return forced;
+            }
+        }
+        return static_cast<int64_t>(
+            sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok, gmask));
+    };
+
     int64_t next_tok = 0;
-    if (greedy_fast_path && !got_prefill_logits && first_argmax >= 0) {
+    if (rag.should_mask()) {
+        const uint32_t* gm = rag.current_mask();
+        next_tok = sample_grammar_step(gm, /*allow_forced=*/true);
+    } else if (base_greedy_fast_path && !got_prefill_logits && first_argmax >= 0) {
         next_tok = static_cast<int64_t>(first_argmax);
-    } else if (!greedy_fast_path && suf_len > 0) {
-        next_tok = static_cast<int64_t>(engine_.sample_last_logits_gpu(make_sample_params()));
+    } else if (!base_greedy_fast_path && suf_len > 0) {
+        next_tok = static_cast<int64_t>(engine_.sample_last_logits_gpu(make_sample_params(false, 0, 0)));
     } else {
         next_tok = static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok));
     }
@@ -1291,7 +1403,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     ToolChoiceForce force_tool = ToolChoiceForce::make(
         params.start_in_think, params.forced_after_think, tok_);
 
-    GaaDLiteDrafter gaad = make_gaad_drafter(tok_, tools, forced_tool_name, /*enabled=*/true);
+    GaaDLiteDrafter gaad = make_gaad_drafter(tok_, tools, forced_tool_name, /*enabled=*/!rag.has_grammar());
 
     std::vector<int64_t> history = prompt_ids;
     history.reserve(prompt_ids.size() + static_cast<size_t>(max_new));
@@ -1301,8 +1413,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     int emitted = 0;
 
     auto eval_next_fn = [&](int64_t tok_in, int pos_in, bool is_last) -> int64_t {
-        if (is_last && !greedy_fast_path) {
-            return static_cast<int64_t>(engine_.eval_step_sampled(tok_in, pos_in, make_sample_params()));
+        if (is_last && rag.has_grammar()) {
+            const bool closing_think_to_body =
+                (rag.phase() == ReasoningAwareGrammar::Phase::InThink && tok_in == tok_.think_close_id());
+            if (rag.should_mask() || closing_think_to_body) {
+                (void)engine_.eval_step(static_cast<int32_t>(tok_in), pos_in, /*return_logits=*/true);
+                const uint32_t* gm = closing_think_to_body ? rag.body_mask_preview() : rag.current_mask();
+                return sample_grammar_step(gm, /*allow_forced=*/!closing_think_to_body);
+            }
+        }
+        if (is_last && !base_greedy_fast_path) {
+            return static_cast<int64_t>(engine_.eval_step_sampled(tok_in, pos_in, make_sample_params(false, 0, 0)));
         }
         return static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(tok_in), pos_in, false));
     };
@@ -1324,6 +1445,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
         think_budget.observe(tok_id);
         force_tool.observe(tok_id, emitted);
+        rag.observe(tok_id);
 
         const std::string piece = tok_.decode_one(tok_id, /*skip_special_tokens=*/false);
         raw_text += piece;
@@ -1405,6 +1527,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             continue;
         }
 
+        const bool step_grammar = rag.should_mask();
+        const bool step_nowait = nowait.active_now(think_budget.in_think, think_budget.used, think_budget.limit);
+        const bool step_greedy_fast = base_greedy_fast_path && !step_nowait && !step_grammar;
+
         const int pos = engine_.current_seq_len();
         const int rem_toks = max_new - emitted;
         const int think_headroom = (think_budget.in_think && think_budget.limit > 0)
@@ -1412,7 +1538,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             : rem_toks;
         const int max_dk = std::min({kMaxSpecDraft, rem_toks - 1, think_headroom - 1});
 
-        if (!force_tool.active() && max_dk >= 1 && (can_mtp || can_ngram || can_gaad)) {
+        if (!force_tool.active() && !step_grammar && max_dk >= 1 && (can_mtp || can_ngram || can_gaad)) {
             int32_t draft_buf[kMaxSpecDraft] = {};
             int dk = 0;
             bool used_gaad = false;
@@ -1458,14 +1584,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
             if (dk >= 1) {
                 VerifyOut vr{};
-                if (greedy_fast_path) {
+                if (step_greedy_fast) {
                     vr = engine_verify_draft(
                         engine_, next_tok, draft_buf, dk, pos, /*return_logits=*/false);
                 } else {
                     int64_t draft64[kMaxSpecDraft] = {};
                     for (int i = 0; i < dk; ++i) draft64[i] = static_cast<int64_t>(draft_buf[i]);
                     const NemoChonkVerifyResult svr = engine_.verify_draft_tokens_sampled(
-                        next_tok, draft64, dk, make_sample_params());
+                        next_tok, draft64, dk,
+                        make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit));
                     vr.n_accepted = std::clamp(svr.accepted, 0, dk);
                     for (int i = 0; i < vr.n_accepted; ++i) vr.accepted[i] = draft_buf[i];
                     vr.next_tok = svr.next_token;
@@ -1480,17 +1607,23 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
                 bool done = false;
                 int consumed = 0;
+                bool reeval_boundary_m1 = false;
                 for (int i = 0; i < vr.n_accepted; ++i) {
+                    const bool was_in_think = think_budget.in_think;
+                    const bool was_grammar_off = !rag.should_mask();
                     if (!emit_one(static_cast<int64_t>(vr.accepted[i]))) {
                         done = true;
                         break;
                     }
                     ++consumed;
-                    if (think_budget.due() || force_tool.due()) {
+                    const bool grammar_just_turned_on = (was_grammar_off && rag.should_mask());
+                    const bool nowait_just_turned_off = (step_nowait && was_in_think && !think_budget.in_think);
+                    if (think_budget.due() || force_tool.due() || grammar_just_turned_on || nowait_just_turned_off) {
                         // Roll back so vr.accepted[i] (just emitted) is pending evaluation,
-                        // matching the exact invariant expected by force_close()/inject().
+                        // guaranteeing exact post-[/THINK] grammar masking / zero-bias re-sampling.
                         engine_.truncate_to(pos + consumed);
                         next_tok = static_cast<int64_t>(vr.accepted[i]);
+                        reeval_boundary_m1 = (!think_budget.due() && !force_tool.due());
                         done = false;
                         consumed = -1; // signal mid-burst boundary stop
                         break;
@@ -1513,6 +1646,21 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         if (!force_tool.inject(engine_, next_tok, ctx_cap, eval_next_fn, emit_one)) {
                             break;
                         }
+                    } else if (reeval_boundary_m1) {
+                        // Evaluate the just-emitted boundary token (e.g. [/THINK]) once at M=1 so
+                        // the first answer token is sampled with grammar mask ON and NoWait bias OFF.
+                        const int bpos = engine_.current_seq_len();
+                        ++req_m1_steps;
+                        if (rag.should_mask()) {
+                            (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, /*return_logits=*/true);
+                            next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
+                        } else if (base_greedy_fast_path) {
+                            next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), bpos, false));
+                        } else {
+                            next_tok = static_cast<int64_t>(engine_.eval_step_sampled(
+                                next_tok, bpos,
+                                make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit)));
+                        }
                     }
                     continue;
                 }
@@ -1521,12 +1669,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             }
         }
 
-        // Standard M=1 step (zero-D2H greedy argmax fast-path OR zero-D2H GPU sampler!)
+        // Standard M=1 step (zero-D2H greedy argmax fast-path, GPU sampler, OR grammar-masked host sample)
         ++req_m1_steps;
-        if (greedy_fast_path) {
+        if (step_grammar) {
+            (void)engine_.eval_step(static_cast<int32_t>(next_tok), pos, /*return_logits=*/true);
+            next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
+        } else if (step_greedy_fast) {
             next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), pos, false));
         } else {
-            next_tok = static_cast<int64_t>(engine_.eval_step_sampled(next_tok, pos, make_sample_params()));
+            next_tok = static_cast<int64_t>(engine_.eval_step_sampled(
+                next_tok, pos,
+                make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit)));
         }
     }
 
@@ -1536,6 +1689,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     // Snapshot completed prefix blocks at request-end AFTER stopping the decode timer
     // so prefix bookkeeping never distorts reported decode tok/s.
     engine_.capture_prefix_snapshot();
+    if (!params.cache_breakpoints.empty()) {
+        (void)engine_.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), params.cache_breakpoints);
+    }
     res.spec_steps = req_spec_steps;
     res.spec_accepted = req_spec_accepted;
     res.m1_steps = req_m1_steps;
@@ -1575,6 +1731,90 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     return res;
 }
 
+NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
+    uint64_t rid,
+    const std::vector<int64_t>& prompt_ids,
+    RequestPriority prio,
+    const std::vector<int>& cache_breakpoints,
+    const std::function<bool()>& cancel_check)
+{
+    NemoChonkWarmResult wres;
+    wres.prompt_tokens = prompt_ids.size();
+    auto lease = turn_gate_.acquire(prio, cancel_check);
+    if (!lease) {
+        wres.aborted = true;
+        cancelled_.fetch_add(1);
+        return wres;
+    }
+    BusyGuard busy(busy_);
+    LiveTelemetry::ActiveGuard active(telemetry_);
+    (void)cudaSetDevice(cfg_.device_id);
+
+    telemetry_.begin_prefill(rid, /*is_anthropic=*/false, prompt_ids.size());
+
+    std::vector<int32_t> prompt_ids32(prompt_ids.size());
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        prompt_ids32[i] = static_cast<int32_t>(prompt_ids[i]);
+    }
+    size_t raw_prefix_hit = 0;
+    if (!prompt_ids.empty()) {
+        raw_prefix_hit = engine_prefix_match_len(engine_, prompt_ids32, prompt_ids);
+    }
+    const NemoChonkPrefillPlan prefill_plan =
+        plan_nemochonk_prefill(prompt_ids.size(), raw_prefix_hit, engine_.current_seq_len());
+    wres.prefix_hit_tokens = prefill_plan.prefix_hit;
+
+    const auto tp0 = std::chrono::steady_clock::now();
+    if (prefill_plan.reset_before_prefill) {
+        engine_.reset_sequence();
+    } else if (prefill_plan.eval_start > 0 &&
+               static_cast<int>(prefill_plan.eval_start) < engine_.current_seq_len()) {
+        engine_.truncate_to(static_cast<int>(prefill_plan.eval_start));
+    }
+
+    if (!cache_breakpoints.empty()) {
+        engine_.set_pending_prefix_breakpoints(cache_breakpoints);
+    }
+
+    const int suf_len = static_cast<int>(prompt_ids.size() - prefill_plan.eval_start);
+    bool got_logits = false;
+    if (suf_len > 0) {
+        (void)engine_eval_prefill(
+            engine_,
+            prompt_ids32.data() + prefill_plan.eval_start,
+            prompt_ids.data() + prefill_plan.eval_start,
+            suf_len,
+            static_cast<int>(prefill_plan.eval_start),
+            /*return_logits=*/false,
+            got_logits);
+    }
+    engine_.capture_prefix_snapshot();
+    if (!cache_breakpoints.empty()) {
+        (void)engine_.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
+    }
+    const auto tp1 = std::chrono::steady_clock::now();
+    wres.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    if (stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check())) {
+        wres.aborted = true;
+        cancelled_.fetch_add(1);
+        return wres;
+    }
+
+    telemetry_.mark_prefill_done(wres.prefix_hit_tokens, 0);
+    total_prompt_tokens_.fetch_add(prompt_ids.size());
+    total_prefix_hit_tokens_.fetch_add(wres.prefix_hit_tokens);
+    (void)prefix_telemetry_.record(prompt_ids.size(), wres.prefix_hit_tokens);
+    total_prefill_us_.fetch_add(static_cast<uint64_t>(wres.prefill_ms * 1000.0));
+    completed_.fetch_add(1);
+
+    wres.ok = true;
+    wres.cached = !prompt_ids.empty() &&
+                  (engine_.current_seq_len() >= static_cast<int>(prompt_ids.size()) ||
+                   engine_.prefix_cache_stats().enabled);
+    return wres;
+}
+
 void NemoChonkHttpServer::run() {
     httplib::Server svr;
     svr_ptr_ = &svr;
@@ -1586,7 +1826,7 @@ void NemoChonkHttpServer::run() {
 
     svr.set_default_headers({
         {"Access-Control-Allow-Origin", "*"},
-        {"Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta"},
+        {"Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority"},
         {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"}
     });
     svr.Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
@@ -1603,7 +1843,11 @@ void NemoChonkHttpServer::run() {
         (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
-        nlohmann::json feats = nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload", "greedy_fast_path"});
+        nlohmann::json feats = nlohmann::json::array({
+            "cancel", "think_budget", "moe_3tier_offload", "greedy_fast_path",
+            "anthropic_cache_control", "priority_queue", "prefix_warm",
+            "constrained_grammar", "nowait_bias"
+        });
         if (engine_.has_mtp()) feats.push_back("mtp");
         if (cfg_.ngram_draft) feats.push_back("ngram_draft");
         nlohmann::json j = {
@@ -1687,6 +1931,7 @@ void NemoChonkHttpServer::run() {
             ? "k4v2"
             : ((engine_.kv_mode() == NemoChonkKvMode::FP8) ? "fp8" : "auto");
 
+        const auto qcounts = turn_gate_.queue_counts();
         nlohmann::json j = {
             {"engine", "nemochonk"},
             {"version", NEFON_VERSION},
@@ -1700,9 +1945,16 @@ void NemoChonkHttpServer::run() {
             {"statetier_int8", engine_.statetier_int8()},
             {"drafter", drafter_str},
             {"mtp_draft_k", mtp_draft_k_},
+            {"nowait_bias", cfg_.nowait_bias},
+            {"think_close_ramp", cfg_.think_close_ramp},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", busy_.load()},
+            {"priority_queue", {
+                {"high", qcounts.high},
+                {"normal", qcounts.normal},
+                {"background", qcounts.background}
+            }},
             {"uptime_s", telemetry_.uptime_seconds()},
             {"vram", {
                 {"used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
@@ -1761,6 +2013,103 @@ void NemoChonkHttpServer::run() {
     });
 
     // =========================================================================
+    // POST /api/warm (Prefill-Only Prefix Warming, Background Priority)
+    // =========================================================================
+    svr.Post("/api/warm", [&](const httplib::Request& req, httplib::Response& res) {
+        const uint64_t rid = ++req_count_;
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", std::string("Invalid JSON: ") + e.what()}}), "application/json");
+            return;
+        }
+
+        const RequestPriority prio = parse_request_priority(
+            req.get_header_value("X-Nefon-Priority"), body, RequestPriority::Background);
+
+        std::vector<int64_t> prompt_ids;
+        std::vector<int> cache_breaks;
+        try {
+            const WarmRequestFormat wfmt = detect_warm_request_format(body);
+            if (wfmt == WarmRequestFormat::RawPrompt) {
+                const std::string p = body["prompt"].get<std::string>();
+                prompt_ids = tok_.encode(p, /*add_bos=*/true, /*add_eos=*/false, /*allow_special=*/true);
+            } else if (wfmt == WarmRequestFormat::Anthropic) {
+                nlohmann::json o_msgs, o_tools;
+                std::vector<int> msg_breaks;
+                convert_anthropic_to_openai(body, o_msgs, o_tools, &msg_breaks);
+                preserve_anthropic_tool_input_order(req.body, o_msgs);
+                ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
+                const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
+                ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
+                std::vector<int> msg_ends;
+                int tools_end = 0;
+                prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, eff_tools, copts, &msg_ends, &tools_end);
+                const auto cc = extract_anthropic_cache_control(body, msg_breaks);
+                cache_breaks = resolve_cache_control_offsets(cc, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
+            } else {
+                const nlohmann::json messages = body.value("messages", nlohmann::json::array());
+                const nlohmann::json tools = body.value("tools", nlohmann::json::array());
+                ToolChoiceSpec tc = parse_tool_choice(body, tools, false);
+                const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : tools;
+                ChatEncodeOptions copts;
+                copts.add_generation_prompt = true;
+                if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
+                    copts.enable_thinking = body["enable_thinking"].get<bool>();
+                }
+                if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+                    copts.reasoning_effort = body["reasoning_effort"].get<std::string>();
+                }
+                if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
+                    copts.preserve_thinking = body["preserve_thinking"].get<bool>();
+                }
+                std::vector<int> msg_ends;
+                int tools_end = 0;
+                prompt_ids = chat_.render_tokens_with_boundaries(messages, eff_tools, copts, &msg_ends, &tools_end);
+                const auto cc = extract_anthropic_cache_control(body);
+                cache_breaks = resolve_cache_control_offsets(cc, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
+            }
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", e.what()}}), "application/json");
+            return;
+        }
+
+        if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", "Prompt exceeds max_context"}}), "application/json");
+            return;
+        }
+
+        NemoChonkWarmResult wres;
+        try {
+            wres = run_prefill_only(rid, prompt_ids, prio, cache_breaks, nullptr);
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 500;
+            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", e.what()}}), "application/json");
+            return;
+        }
+
+        set_prefix_hit_headers(res, wres.prompt_tokens, wres.prefix_hit_tokens);
+        set_cache_breakpoint_header(res, cache_breaks);
+        nlohmann::json out = {
+            {"ok", wres.ok},
+            {"prompt_tokens", wres.prompt_tokens},
+            {"prefix_hit_tokens", wres.prefix_hit_tokens},
+            {"prefill_ms", wres.prefill_ms},
+            {"cached", wres.cached},
+            {"priority", request_priority_name(prio)}
+        };
+        res.set_content(safe_json_dump(out), "application/json");
+    });
+
+    // =========================================================================
     // POST /v1/chat/completions (OpenAI-Compatible Streaming & Non-Streaming)
     // =========================================================================
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
@@ -1782,8 +2131,10 @@ void NemoChonkHttpServer::run() {
         const nlohmann::json tools = body.value("tools", nlohmann::json::array());
 
         ToolChoiceSpec tc_spec;
+        ResponseFormatSpec rf_spec;
         try {
             tc_spec = parse_tool_choice(body, tools, false);
+            rf_spec = ResponseFormatSpec::parse(body);
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
@@ -1812,14 +2163,24 @@ void NemoChonkHttpServer::run() {
             copts.preserve_thinking = body["preserve_thinking"].get<bool>();
         }
 
+        const AnthropicCacheControlInfo cc_info = extract_anthropic_cache_control(body);
         std::string eff_norm;
         std::vector<int64_t> prompt_ids;
+        std::vector<int> cache_break_offsets;
         std::string forced_prefix;
         std::vector<int64_t> forced_ids;
         try {
             eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                 copts.enable_thinking, copts.reasoning_effort, tok_.default_reasoning_effort());
-            prompt_ids = chat_.render_tokens(messages, eff_tools, copts);
+            if (cc_info.has_any) {
+                std::vector<int> msg_ends;
+                int tools_end = 0;
+                prompt_ids = chat_.render_tokens_with_boundaries(messages, eff_tools, copts, &msg_ends, &tools_end);
+                cache_break_offsets = resolve_cache_control_offsets(
+                    cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
+            } else {
+                prompt_ids = chat_.render_tokens(messages, eff_tools, copts);
+            }
             if (tc_spec.forces_tool()) {
                 forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
                 if (eff_norm == "none") {
@@ -1858,6 +2219,12 @@ void NemoChonkHttpServer::run() {
         params.start_in_think = (eff_norm != "none");
         params.think_budget = cfg_.think_budget;
         params.forced_after_think = (eff_norm != "none") ? forced_ids : std::vector<int64_t>{};
+        params.priority = parse_request_priority(
+            req.get_header_value("X-Nefon-Priority"), body, RequestPriority::Normal);
+        params.cache_breakpoints = cache_break_offsets;
+        params.response_format = std::move(rf_spec);
+        params.nowait_bias = std::max(0.0f, json_float_or(body, "nowait_bias", cfg_.nowait_bias));
+        params.think_close_ramp = std::max(0.0f, json_float_or(body, "think_close_ramp", cfg_.think_close_ramp));
 
         int req_tb = client_think_budget(body);
         if (req_tb <= 0 && cfg_.think_budget_from_effort) {
@@ -1964,11 +2331,13 @@ void NemoChonkHttpServer::run() {
                 }}
             };
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
+            set_cache_breakpoint_header(res, cache_break_offsets);
             res.set_content(safe_json_dump(resp), "application/json");
             return;
         }
 
         // OpenAI Streaming SSE
+        set_cache_breakpoint_header(res, cache_break_offsets);
         res.set_chunked_content_provider(
             "text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) mutable -> bool {
@@ -2123,12 +2492,16 @@ void NemoChonkHttpServer::run() {
         }
 
         nlohmann::json o_msgs, o_tools;
-        convert_anthropic_to_openai(body, o_msgs, o_tools);
+        std::vector<int> msg_breaks;
+        convert_anthropic_to_openai(body, o_msgs, o_tools, &msg_breaks);
         preserve_anthropic_tool_input_order(req.body, o_msgs);
+        const AnthropicCacheControlInfo cc_info = extract_anthropic_cache_control(body, msg_breaks);
 
         ToolChoiceSpec tc_spec;
+        ResponseFormatSpec rf_spec;
         try {
             tc_spec = parse_tool_choice(body, o_tools, true);
+            rf_spec = ResponseFormatSpec::parse(body);
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
@@ -2141,12 +2514,21 @@ void NemoChonkHttpServer::run() {
         ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
         std::string eff_norm;
         std::vector<int64_t> prompt_ids;
+        std::vector<int> cache_break_offsets;
         std::string forced_prefix;
         std::vector<int64_t> forced_ids;
         try {
             eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                 copts.enable_thinking, copts.reasoning_effort, tok_.default_reasoning_effort());
-            prompt_ids = chat_.render_tokens(o_msgs, eff_tools, copts);
+            if (cc_info.has_any) {
+                std::vector<int> msg_ends;
+                int tools_end = 0;
+                prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, eff_tools, copts, &msg_ends, &tools_end);
+                cache_break_offsets = resolve_cache_control_offsets(
+                    cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
+            } else {
+                prompt_ids = chat_.render_tokens(o_msgs, eff_tools, copts);
+            }
             if (tc_spec.forces_tool()) {
                 forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
                 if (eff_norm == "none") {
@@ -2185,6 +2567,17 @@ void NemoChonkHttpServer::run() {
         params.think_budget = cfg_.think_budget;
         params.client_think_budget = resolve_anthropic_think_budget(body, 0);
         params.forced_after_think = (eff_norm != "none") ? forced_ids : std::vector<int64_t>{};
+        params.priority = parse_request_priority(
+            req.get_header_value("X-Nefon-Priority"), body, RequestPriority::Normal);
+        params.cache_breakpoints = cache_break_offsets;
+        params.response_format = std::move(rf_spec);
+        params.nowait_bias = std::max(0.0f, json_float_or(body, "nowait_bias", cfg_.nowait_bias));
+        params.think_close_ramp = std::max(0.0f, json_float_or(body, "think_close_ramp", cfg_.think_close_ramp));
+
+        const size_t max_cc_bp = cache_break_offsets.empty()
+            ? 0u
+            : static_cast<size_t>(cache_break_offsets.back());
+        const bool prefix_cache_on = engine_.prefix_cache_stats().enabled;
 
         uint64_t rng = parse_request_seed(body, rid * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::time(nullptr)));
         const std::string msg_id = make_anthropic_msg_id(rid);
@@ -2194,8 +2587,16 @@ void NemoChonkHttpServer::run() {
         const std::string prefill_forced_prefix = (eff_norm == "none") ? forced_prefix : std::string{};
 
         if (!stream) {
-            auto gres = run_generation(rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
-                                       nullptr, true, false, nullptr);
+            NemoChonkGenResult gres;
+            try {
+                gres = run_generation(rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
+                                      nullptr, true, false, nullptr);
+            } catch (const std::exception& e) {
+                err_count_.fetch_add(1);
+                res.status = 500;
+                res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "api_error"}, {"message", e.what()}}}}), "application/json");
+                return;
+            }
             std::string full_raw = prefill_forced_prefix + tok_.decode(gres.gen_ids, /*skip_special_tokens=*/false);
             if (!gres.matched_stop_sequence.empty()) {
                 const size_t p = full_raw.find(gres.matched_stop_sequence);
@@ -2244,6 +2645,10 @@ void NemoChonkHttpServer::run() {
                 ? "tool_use"
                 : (gres.finish_reason == "length" ? "max_tokens" : "end_turn");
 
+            const AnthropicUsage usage = compute_anthropic_usage(
+                prompt_ids.size(), gres.prefix_hit, gres.gen_ids.size(),
+                cc_info.has_any, max_cc_bp, prefix_cache_on);
+
             nlohmann::json resp = {
                 {"id", msg_id},
                 {"type", "message"},
@@ -2252,18 +2657,16 @@ void NemoChonkHttpServer::run() {
                 {"content", std::move(blocks)},
                 {"stop_reason", stop_reason},
                 {"stop_sequence", gres.matched_stop_sequence.empty() ? nlohmann::json(nullptr) : nlohmann::json(gres.matched_stop_sequence)},
-                {"usage", {
-                    {"input_tokens", prompt_ids.size()},
-                    {"output_tokens", gres.gen_ids.size()},
-                    {"cache_read_input_tokens", gres.prefix_hit}
-                }}
+                {"usage", usage.to_json()}
             };
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
+            set_cache_breakpoint_header(res, cache_break_offsets);
             res.set_content(safe_json_dump(resp), "application/json");
             return;
         }
 
         // Anthropic Streaming SSE
+        set_cache_breakpoint_header(res, cache_break_offsets);
         res.set_chunked_content_provider(
             "text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) mutable -> bool {
@@ -2272,18 +2675,24 @@ void NemoChonkHttpServer::run() {
                     return sink.write(s.data(), s.size());
                 };
 
-                if (!send_ev("message_start", {
-                    {"type", "message_start"},
-                    {"message", {
-                        {"id", msg_id}, {"type", "message"}, {"role", "assistant"},
-                        {"model", model_out}, {"content", nlohmann::json::array()},
-                        {"stop_reason", nullptr}, {"stop_sequence", nullptr},
-                        {"usage", {{"input_tokens", prompt_ids.size()}, {"output_tokens", 0}, {"cache_read_input_tokens", 0}}}
-                    }}
-                })) {
-                    sink.done();
-                    return false;
-                }
+                bool msg_started = false;
+                AnthropicUsage start_usage{};
+                auto ensure_message_start = [&](size_t prefix_hit_val) -> bool {
+                    if (msg_started) return true;
+                    msg_started = true;
+                    start_usage = compute_anthropic_usage(
+                        prompt_ids.size(), prefix_hit_val, 0,
+                        cc_info.has_any, max_cc_bp, prefix_cache_on);
+                    return send_ev("message_start", {
+                        {"type", "message_start"},
+                        {"message", {
+                            {"id", msg_id}, {"type", "message"}, {"role", "assistant"},
+                            {"model", model_out}, {"content", nlohmann::json::array()},
+                            {"stop_reason", nullptr}, {"stop_sequence", nullptr},
+                            {"usage", start_usage.to_json()}
+                        }}
+                    });
+                };
 
                 int block_idx = 0;
                 int open_type = 0; // 0=none, 1=thinking, 2=text
@@ -2373,10 +2782,6 @@ void NemoChonkHttpServer::run() {
                     return true;
                 };
 
-                if (!prefill_forced_prefix.empty()) {
-                    (void)handle_piece(prefill_forced_prefix);
-                }
-
                 Utf8StreamDecoder utf8;
                 auto gres = run_generation(
                     rid, prompt_ids, params, eff_tools, forced_tool_name, rng,
@@ -2387,7 +2792,21 @@ void NemoChonkHttpServer::run() {
                         return sink.is_writable();
                     },
                     true, true,
-                    [&]() -> bool { return !sink.is_writable(); });
+                    [&]() -> bool { return !sink.is_writable(); },
+                    [&](size_t phit) -> bool {
+                        if (!ensure_message_start(phit)) return false;
+                        if (!prefill_forced_prefix.empty()) {
+                            return handle_piece(prefill_forced_prefix);
+                        }
+                        return true;
+                    });
+
+                if (!msg_started) {
+                    if (!ensure_message_start(gres.prefix_hit)) {
+                        sink.done();
+                        return false;
+                    }
+                }
 
                 const std::string rem_u8 = utf8.flush();
                 if (!rem_u8.empty()) (void)handle_piece(rem_u8);
@@ -2408,10 +2827,13 @@ void NemoChonkHttpServer::run() {
                 const std::string stop_reason = any_tool
                     ? "tool_use"
                     : (gres.finish_reason == "length" ? "max_tokens" : "end_turn");
+                const AnthropicUsage final_usage = compute_anthropic_usage(
+                    prompt_ids.size(), gres.prefix_hit, gres.gen_ids.size(),
+                    cc_info.has_any, max_cc_bp, prefix_cache_on);
                 (void)send_ev("message_delta", {
                     {"type", "message_delta"},
-                    {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
-                    {"usage", {{"output_tokens", gres.gen_ids.size()}}}
+                    {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", gres.matched_stop_sequence.empty() ? nlohmann::json(nullptr) : nlohmann::json(gres.matched_stop_sequence)}}},
+                    {"usage", final_usage.to_json()}
                 });
                 (void)send_ev("message_stop", {{"type", "message_stop"}});
                 sink.done();

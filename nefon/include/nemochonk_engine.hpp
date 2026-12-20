@@ -162,6 +162,9 @@ public:
     size_t arena_capacity_bytes() const noexcept { return arena_.capacity(); }
 
     size_t prefix_match_len(const int64_t* tokens, size_t n_tokens) const;
+    void set_pending_prefix_breakpoints(std::vector<int> offsets);
+    size_t pin_prefix_boundaries(const int64_t* tokens, size_t n_tokens, const std::vector<int>& offsets);
+    static constexpr int prefix_block_tokens() noexcept { return PREFIX_BLOCK_TOKENS; }
     void capture_prefix_snapshot();
     void reset_sequence();
     void truncate_to(int new_len);
@@ -312,6 +315,7 @@ private:
         std::vector<uint8_t> data;
         uint64_t last_use = 0;
         bool dirty_spill = true;
+        bool pinned = false;
     };
 
     struct PrefixStateEntry {
@@ -319,6 +323,7 @@ private:
         int prefix_len = 0;
         uint64_t last_use = 0;
         bool dirty_spill = true;
+        bool pinned = false;
     };
 
     MatrixWeight upload_matrix(const std::string& name, int rows, int cols, bool quantize_fp8);
@@ -634,6 +639,7 @@ private:
     mutable size_t prefix_disk_hits_ = 0;
     mutable PrefixDiskSpill disk_spill_;
     std::unique_ptr<CacheScout> cache_scout_;
+    std::vector<int> pending_prefix_breakpoints_;
 };
 
 } // namespace nemochonk

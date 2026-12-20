@@ -110,7 +110,416 @@ struct Node {
     int32_t max_len = -1;
 };
 
-enum class GrammarKind : uint8_t { JsonObject, JsonSchema, XmlTools };
+enum class GrammarKind : uint8_t { JsonObject, JsonSchema, XmlTools, Regex };
+
+// ---------------------------------------------------------------------------
+// Self-contained byte-level Thompson NFA for regex response_format constraints
+// ---------------------------------------------------------------------------
+
+constexpr int kMaxRegexStates = 256;
+
+struct RegexBits {
+    std::array<uint64_t, 4> w = {0, 0, 0, 0};
+
+    bool any() const noexcept { return (w[0] | w[1] | w[2] | w[3]) != 0; }
+    bool test(int i) const noexcept { return ((w[i >> 6] >> (i & 63)) & 1ull) != 0ull; }
+    void set(int i) noexcept { w[i >> 6] |= (1ull << (i & 63)); }
+    void or_with(const RegexBits& o) noexcept {
+        w[0] |= o.w[0];
+        w[1] |= o.w[1];
+        w[2] |= o.w[2];
+        w[3] |= o.w[3];
+    }
+    uint64_t hash() const noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ull ^ (w[0] * 0xBF58476D1CE4E5B9ull);
+        h ^= (w[1] + 0x94D049BB133111EBull) * 0xD6E8FEB86659FD93ull;
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+        h ^= (w[2] * 0x9E3779B97F4A7C15ull) ^ (w[3] * 0x94D049BB133111EBull);
+        return h ^ (h >> 27);
+    }
+};
+
+struct RegexNfa {
+    enum class Op : uint8_t { Split, Match, Accept };
+    struct NfaState {
+        Op op = Op::Split;
+        int out1 = -1;
+        int out2 = -1;
+        std::array<uint64_t, 4> bytes = {0, 0, 0, 0};
+    };
+
+    std::vector<NfaState> states;
+    std::vector<RegexBits> eps_closure;
+    int start = -1;
+    int accept = -1;
+
+    static inline void set_byte(std::array<uint64_t, 4>& m, uint8_t b) noexcept {
+        m[b >> 6] |= (1ull << (b & 63));
+    }
+    static inline bool test_byte(const std::array<uint64_t, 4>& m, uint8_t b) noexcept {
+        return ((m[b >> 6] >> (b & 63)) & 1ull) != 0ull;
+    }
+
+    int add_state(Op op, int out1 = -1, int out2 = -1) {
+        if (static_cast<int>(states.size()) >= kMaxRegexStates) {
+            throw std::runtime_error("regex pattern exceeds maximum NFA state limit (256)");
+        }
+        NfaState st;
+        st.op = op;
+        st.out1 = out1;
+        st.out2 = out2;
+        states.push_back(st);
+        return static_cast<int>(states.size()) - 1;
+    }
+
+    void finalize() {
+        const int n = static_cast<int>(states.size());
+        eps_closure.assign(static_cast<size_t>(n), RegexBits{});
+        for (int i = 0; i < n; ++i) {
+            RegexBits vis;
+            std::vector<int> stack = {i};
+            vis.set(i);
+            while (!stack.empty()) {
+                const int u = stack.back();
+                stack.pop_back();
+                if (states[static_cast<size_t>(u)].op == Op::Split) {
+                    const int o1 = states[static_cast<size_t>(u)].out1;
+                    const int o2 = states[static_cast<size_t>(u)].out2;
+                    if (o1 >= 0 && !vis.test(o1)) { vis.set(o1); stack.push_back(o1); }
+                    if (o2 >= 0 && !vis.test(o2)) { vis.set(o2); stack.push_back(o2); }
+                }
+            }
+            eps_closure[static_cast<size_t>(i)] = vis;
+        }
+    }
+
+    RegexBits initial() const noexcept {
+        if (start < 0 || static_cast<size_t>(start) >= eps_closure.size()) return RegexBits{};
+        return eps_closure[static_cast<size_t>(start)];
+    }
+
+    RegexBits step(const RegexBits& cur, uint8_t b) const noexcept {
+        RegexBits next;
+        for (int word = 0; word < 4; ++word) {
+            uint64_t bits = cur.w[word];
+            while (bits != 0ull) {
+                const int tz = std::countr_zero(bits);
+                const int s = (word << 6) + tz;
+                bits &= (bits - 1ull);
+                const NfaState& st = states[static_cast<size_t>(s)];
+                if (st.op == Op::Match && test_byte(st.bytes, b) && st.out1 >= 0) {
+                    next.or_with(eps_closure[static_cast<size_t>(st.out1)]);
+                }
+            }
+        }
+        return next;
+    }
+
+    bool can_finish(const RegexBits& cur) const noexcept {
+        return accept >= 0 && cur.test(accept);
+    }
+};
+
+class RegexCompiler {
+public:
+    explicit RegexCompiler(std::string_view pat) : p_(pat) {}
+
+    RegexNfa compile() {
+        if (p_.empty()) {
+            throw std::runtime_error("empty regex pattern in response_format");
+        }
+        Frag f = parse_alt();
+        if (pos_ != p_.size()) {
+            throw std::runtime_error("unexpected character in regex pattern at position " + std::to_string(pos_));
+        }
+        const int acc = nfa_.add_state(RegexNfa::Op::Accept);
+        patch(f.outs, acc);
+        nfa_.start = f.start;
+        nfa_.accept = acc;
+        nfa_.finalize();
+        return std::move(nfa_);
+    }
+
+private:
+    struct OutRef {
+        int state = -1;
+        bool second = false;
+    };
+    struct Frag {
+        int start = -1;
+        std::vector<OutRef> outs;
+    };
+
+    void patch(const std::vector<OutRef>& outs, int target) {
+        for (const auto& o : outs) {
+            auto& st = nfa_.states[static_cast<size_t>(o.state)];
+            if (o.second) st.out2 = target;
+            else          st.out1 = target;
+        }
+    }
+
+    Frag make_epsilon() {
+        const int s = nfa_.add_state(RegexNfa::Op::Split);
+        return {s, {{s, false}}};
+    }
+
+    Frag make_match(const std::array<uint64_t, 4>& mask) {
+        const int s = nfa_.add_state(RegexNfa::Op::Match);
+        nfa_.states[static_cast<size_t>(s)].bytes = mask;
+        return {s, {{s, false}}};
+    }
+
+    static void add_class_escape(std::array<uint64_t, 4>& m, char esc) {
+        auto add_range = [&](int lo, int hi) {
+            for (int c = lo; c <= hi; ++c) RegexNfa::set_byte(m, static_cast<uint8_t>(c));
+        };
+        auto add_inv = [&](auto pred) {
+            for (int c = 0; c < 256; ++c) {
+                if (!pred(c)) RegexNfa::set_byte(m, static_cast<uint8_t>(c));
+            }
+        };
+        switch (esc) {
+            case 'd': add_range('0', '9'); break;
+            case 'D': add_inv([](int c) { return c >= '0' && c <= '9'; }); break;
+            case 'w':
+                add_range('a', 'z'); add_range('A', 'Z'); add_range('0', '9');
+                RegexNfa::set_byte(m, '_');
+                break;
+            case 'W':
+                add_inv([](int c) {
+                    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || c == '_';
+                });
+                break;
+            case 's':
+                RegexNfa::set_byte(m, ' '); RegexNfa::set_byte(m, '\t');
+                RegexNfa::set_byte(m, '\n'); RegexNfa::set_byte(m, '\r');
+                RegexNfa::set_byte(m, '\f'); RegexNfa::set_byte(m, '\v');
+                break;
+            case 'S':
+                add_inv([](int c) {
+                    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+                });
+                break;
+            case 'n': RegexNfa::set_byte(m, '\n'); break;
+            case 'r': RegexNfa::set_byte(m, '\r'); break;
+            case 't': RegexNfa::set_byte(m, '\t'); break;
+            default:  RegexNfa::set_byte(m, static_cast<uint8_t>(esc)); break;
+        }
+    }
+
+    Frag parse_alt() {
+        Frag lhs = parse_concat();
+        while (pos_ < p_.size() && p_[pos_] == '|') {
+            ++pos_;
+            Frag rhs = parse_concat();
+            const int sp = nfa_.add_state(RegexNfa::Op::Split, lhs.start, rhs.start);
+            std::vector<OutRef> outs = std::move(lhs.outs);
+            outs.insert(outs.end(), rhs.outs.begin(), rhs.outs.end());
+            lhs = {sp, std::move(outs)};
+        }
+        return lhs;
+    }
+
+    Frag parse_concat() {
+        bool have = false;
+        Frag acc;
+        while (pos_ < p_.size() && p_[pos_] != '|' && p_[pos_] != ')') {
+            Frag item = parse_quantified();
+            if (!have) {
+                acc = std::move(item);
+                have = true;
+            } else {
+                patch(acc.outs, item.start);
+                acc.outs = std::move(item.outs);
+            }
+        }
+        return have ? acc : make_epsilon();
+    }
+
+    Frag parse_quantified() {
+        const size_t atom_begin = pos_;
+        Frag atom = parse_atom();
+        const size_t atom_end = pos_;
+        while (pos_ < p_.size()) {
+            const char c = p_[pos_];
+            if (c == '*') {
+                ++pos_;
+                if (pos_ < p_.size() && p_[pos_] == '?') ++pos_;
+                const int sp = nfa_.add_state(RegexNfa::Op::Split, atom.start, -1);
+                patch(atom.outs, sp);
+                atom = {sp, {{sp, true}}};
+            } else if (c == '+') {
+                ++pos_;
+                if (pos_ < p_.size() && p_[pos_] == '?') ++pos_;
+                const int sp = nfa_.add_state(RegexNfa::Op::Split, atom.start, -1);
+                patch(atom.outs, sp);
+                atom = {atom.start, {{sp, true}}};
+            } else if (c == '?') {
+                ++pos_;
+                if (pos_ < p_.size() && p_[pos_] == '?') ++pos_;
+                const int sp = nfa_.add_state(RegexNfa::Op::Split, atom.start, -1);
+                std::vector<OutRef> outs = std::move(atom.outs);
+                outs.push_back({sp, true});
+                atom = {sp, std::move(outs)};
+            } else if (c == '{') {
+                size_t q = pos_ + 1;
+                auto read_num = [&]() -> int {
+                    int val = 0;
+                    bool any = false;
+                    while (q < p_.size() && p_[q] >= '0' && p_[q] <= '9') {
+                        val = std::min(1000, val * 10 + (p_[q] - '0'));
+                        any = true;
+                        ++q;
+                    }
+                    return any ? val : -1;
+                };
+                const int m = read_num();
+                if (m < 0) break;
+                int n = m;
+                bool unbounded = false;
+                if (q < p_.size() && p_[q] == ',') {
+                    ++q;
+                    if (q < p_.size() && p_[q] == '}') {
+                        unbounded = true;
+                    } else {
+                        n = read_num();
+                        if (n < m) throw std::runtime_error("invalid {m,n} quantifier in regex");
+                    }
+                }
+                if (q >= p_.size() || p_[q] != '}') break;
+                const size_t after_brace = q + 1;
+                pos_ = after_brace;
+                if (pos_ < p_.size() && p_[pos_] == '?') ++pos_;
+
+                auto clone_atom = [&]() -> Frag {
+                    const size_t saved = pos_;
+                    pos_ = atom_begin;
+                    Frag copy = parse_atom();
+                    pos_ = saved;
+                    (void)atom_end;
+                    return copy;
+                };
+
+                Frag rep = (m == 0) ? make_epsilon() : std::move(atom);
+                for (int i = 1; i < m; ++i) {
+                    Frag nxt = clone_atom();
+                    patch(rep.outs, nxt.start);
+                    rep.outs = std::move(nxt.outs);
+                }
+                if (unbounded) {
+                    Frag tail = clone_atom();
+                    const int sp = nfa_.add_state(RegexNfa::Op::Split, tail.start, -1);
+                    patch(tail.outs, sp);
+                    patch(rep.outs, sp);
+                    rep.outs = {{sp, true}};
+                } else {
+                    for (int i = m; i < n; ++i) {
+                        Frag opt = clone_atom();
+                        const int sp = nfa_.add_state(RegexNfa::Op::Split, opt.start, -1);
+                        patch(rep.outs, sp);
+                        rep.outs = std::move(opt.outs);
+                        rep.outs.push_back({sp, true});
+                    }
+                }
+                atom = std::move(rep);
+            } else {
+                break;
+            }
+        }
+        return atom;
+    }
+
+    Frag parse_atom() {
+        const char c = p_[pos_];
+        if (c == '(') {
+            ++pos_;
+            if (pos_ + 1 < p_.size() && p_[pos_] == '?' && p_[pos_ + 1] == ':') {
+                pos_ += 2;
+            }
+            Frag inner = parse_alt();
+            if (pos_ >= p_.size() || p_[pos_] != ')') {
+                throw std::runtime_error("unclosed '(' in regex pattern");
+            }
+            ++pos_;
+            return inner;
+        }
+        if (c == '^' || c == '$') {
+            ++pos_;
+            return make_epsilon();
+        }
+        if (c == '.') {
+            ++pos_;
+            std::array<uint64_t, 4> m = {0, 0, 0, 0};
+            for (int b = 0; b < 256; ++b) {
+                if (b != '\n' && b != '\r') RegexNfa::set_byte(m, static_cast<uint8_t>(b));
+            }
+            return make_match(m);
+        }
+        if (c == '[') {
+            return parse_char_class();
+        }
+        if (c == '\\') {
+            ++pos_;
+            if (pos_ >= p_.size()) throw std::runtime_error("dangling '\\' in regex pattern");
+            std::array<uint64_t, 4> m = {0, 0, 0, 0};
+            add_class_escape(m, p_[pos_++]);
+            return make_match(m);
+        }
+        ++pos_;
+        std::array<uint64_t, 4> m = {0, 0, 0, 0};
+        RegexNfa::set_byte(m, static_cast<uint8_t>(c));
+        return make_match(m);
+    }
+
+    Frag parse_char_class() {
+        ++pos_; // consume '['
+        bool negate = false;
+        if (pos_ < p_.size() && p_[pos_] == '^') {
+            negate = true;
+            ++pos_;
+        }
+        std::array<uint64_t, 4> m = {0, 0, 0, 0};
+        bool first = true;
+        while (pos_ < p_.size() && (first || p_[pos_] != ']')) {
+            first = false;
+            if (p_[pos_] == '\\') {
+                ++pos_;
+                if (pos_ >= p_.size()) throw std::runtime_error("unclosed '[' in regex pattern");
+                add_class_escape(m, p_[pos_++]);
+                continue;
+            }
+            const uint8_t lo = static_cast<uint8_t>(p_[pos_++]);
+            if (pos_ + 1 < p_.size() && p_[pos_] == '-' && p_[pos_ + 1] != ']') {
+                ++pos_; // consume '-'
+                uint8_t hi = 0;
+                if (p_[pos_] == '\\') {
+                    ++pos_;
+                    if (pos_ >= p_.size()) throw std::runtime_error("unclosed '[' in regex pattern");
+                    hi = static_cast<uint8_t>(p_[pos_++]);
+                } else {
+                    hi = static_cast<uint8_t>(p_[pos_++]);
+                }
+                if (lo > hi) throw std::runtime_error("invalid character range in regex [...]");
+                for (int b = lo; b <= hi; ++b) RegexNfa::set_byte(m, static_cast<uint8_t>(b));
+            } else {
+                RegexNfa::set_byte(m, lo);
+            }
+        }
+        if (pos_ >= p_.size() || p_[pos_] != ']') {
+            throw std::runtime_error("unclosed '[' in regex pattern");
+        }
+        ++pos_; // consume ']'
+        if (negate) {
+            for (auto& w : m) w = ~w;
+        }
+        return make_match(m);
+    }
+
+    std::string_view p_;
+    size_t pos_ = 0;
+    RegexNfa nfa_;
+};
 
 struct XmlParam {
     std::string name;
@@ -1439,6 +1848,22 @@ ResponseFormatSpec ResponseFormatSpec::parse(const nlohmann::json& body) {
         spec.kind = Kind::JsonObject;
         return spec;
     }
+    if (type == "regex" || type == "grammar") {
+        std::string pat;
+        if (rf.contains("regex") && rf["regex"].is_string()) {
+            pat = rf["regex"].get<std::string>();
+        } else if (rf.contains("pattern") && rf["pattern"].is_string()) {
+            pat = rf["pattern"].get<std::string>();
+        } else if (rf.contains("grammar") && rf["grammar"].is_string()) {
+            pat = rf["grammar"].get<std::string>();
+        }
+        if (pat.empty()) {
+            throw std::runtime_error("response_format " + type + " requires a non-empty pattern string");
+        }
+        spec.kind = Kind::Regex;
+        spec.pattern = std::move(pat);
+        return spec;
+    }
     if (type != "json_schema") {
         throw std::runtime_error("unsupported response_format.type: " +
                                  (type.empty() ? std::string("<empty>") : type));
@@ -1639,6 +2064,8 @@ struct ConstrainedGrammar::Impl {
     std::shared_ptr<const GrammarVocabIndex> vocab;
     Spec spec;
     State state;
+    RegexNfa regex_nfa;
+    RegexBits regex_state;
     bool finished = false;
     bool failed = false;
     Stats stats;
@@ -1655,13 +2082,44 @@ struct ConstrainedGrammar::Impl {
         cache[0].words.assign(static_cast<size_t>(words), 0u);
     }
 
-    bool can_finish() const { return state_can_finish(spec, state); }
+    bool can_finish() const {
+        if (spec.kind == GrammarKind::Regex) return regex_nfa.can_finish(regex_state);
+        return state_can_finish(spec, state);
+    }
 
     void compute_mask(uint32_t* out) {
         std::fill(out, out + words, 0u);
 
         auto set_bit = [out](int i) { out[i >> 5] |= (1u << (i & 31)); };
         auto is_set = [out](int i) { return ((out[i >> 5] >> (i & 31)) & 1u) != 0u; };
+
+        if (spec.kind == GrammarKind::Regex) {
+            bool first_ok[256] = {};
+            RegexBits after_first[256];
+            for (int b = 0; b < 256; ++b) {
+                after_first[b] = regex_nfa.step(regex_state, static_cast<uint8_t>(b));
+                first_ok[b] = after_first[b].any();
+            }
+            for (int i = 0; i < vocab->vocab_size; ++i) {
+                if ((vocab->flags[static_cast<size_t>(i)] & kTokSpecial) != 0) continue;
+                const std::string& bytes = vocab->token_bytes[static_cast<size_t>(i)];
+                if (bytes.empty()) continue;
+                const uint8_t b0 = static_cast<uint8_t>(bytes[0]);
+                if (!first_ok[b0]) continue;
+                RegexBits cur = after_first[b0];
+                bool ok = true;
+                for (size_t k = 1; k < bytes.size(); ++k) {
+                    cur = regex_nfa.step(cur, static_cast<uint8_t>(bytes[k]));
+                    if (!cur.any()) { ok = false; break; }
+                }
+                if (ok) set_bit(i);
+            }
+            if (can_finish() && vocab->eos_token >= 0 && vocab->eos_token < vocab->vocab_size) {
+                set_bit(vocab->eos_token);
+            }
+            return;
+        }
+
         auto or_bits = [&](const std::vector<uint32_t>& t) {
             for (int i = 0; i < words; ++i) out[i] |= t[static_cast<size_t>(i)];
         };
@@ -1910,6 +2368,20 @@ ConstrainedGrammar::Ptr ConstrainedGrammar::json_schema(std::shared_ptr<const Gr
     return Ptr(new ConstrainedGrammar(std::move(impl)));
 }
 
+ConstrainedGrammar::Ptr ConstrainedGrammar::regex(std::shared_ptr<const GrammarVocabIndex> vocab,
+                                                  std::string_view pattern) {
+    RegexCompiler compiler(pattern);
+    RegexNfa nfa = compiler.compile();
+    auto impl = std::make_unique<Impl>();
+    impl->vocab = std::move(vocab);
+    impl->spec.kind = GrammarKind::Regex;
+    impl->regex_nfa = std::move(nfa);
+    impl->regex_state = impl->regex_nfa.initial();
+    State s;
+    impl->init(s);
+    return Ptr(new ConstrainedGrammar(std::move(impl)));
+}
+
 namespace {
 
 // Ordered parameter list for a tool: `required` declaration order first, then the
@@ -2035,7 +2507,9 @@ void ConstrainedGrammar::fill_mask(uint32_t* words_out) {
         if (eos >= 0 && eos < impl_->vocab->vocab_size) words_out[eos >> 5] |= (1u << (eos & 31));
         return;
     }
-    const uint64_t sig = state_signature(impl_->spec, impl_->state);
+    const uint64_t sig = (impl_->spec.kind == GrammarKind::Regex)
+        ? impl_->regex_state.hash()
+        : state_signature(impl_->spec, impl_->state);
     for (auto& e : impl_->cache) {
         if (e.valid && e.sig == sig) {
             const auto t0 = SteadyClock::now();
@@ -2067,6 +2541,18 @@ void ConstrainedGrammar::fill_mask(uint32_t* words_out) {
 }
 
 bool ConstrainedGrammar::accept_text(std::string_view bytes) {
+    if (impl_->spec.kind == GrammarKind::Regex) {
+        RegexBits cur = impl_->regex_state;
+        for (char ch : bytes) {
+            cur = impl_->regex_nfa.step(cur, static_cast<uint8_t>(ch));
+            if (!cur.any()) {
+                impl_->failed = true;
+                return false;
+            }
+        }
+        impl_->regex_state = cur;
+        return true;
+    }
     const Ctx cx{impl_->spec};
     for (char ch : bytes) {
         if (!step(cx, impl_->state, static_cast<uint8_t>(ch))) {

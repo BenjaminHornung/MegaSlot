@@ -343,6 +343,16 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
         else if (a == "--think-budget-from-effort") opt.scfg.think_budget_from_effort = true;
+        else if (a == "--nowait-bias") {
+            float f = std::stof(next());
+            if (!(f >= 0.0f) || f > 20.0f) throw std::invalid_argument("--nowait-bias must be in [0.0, 20.0]");
+            opt.scfg.nowait_bias = f;
+        }
+        else if (a == "--think-close-ramp") {
+            float f = std::stof(next());
+            if (!(f >= 0.0f) || f > 20.0f) throw std::invalid_argument("--think-close-ramp must be in [0.0, 20.0]");
+            opt.scfg.think_close_ramp = f;
+        }
         else if (a == "--no-vision") opt.scfg.vision_enabled = false;
         else if (a == "--vision-max-attachments") {
             int n = std::stoi(next());
@@ -458,7 +468,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
-                "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
+                "[--think-budget <tok>] [--think-budget-from-effort] [--nowait-bias <float>] [--think-close-ramp <float>] [--session-resume]\n"
                 "       Runtime conditional decensoring (NemoChonk): [--decensor <map_dir_or_safetensors>] "
                 "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
                 "       Expert cache persistence (NemoChonk): [--hot-file <path> (= NEFON_NEMOCHONK_HOT_FILE)]\n"

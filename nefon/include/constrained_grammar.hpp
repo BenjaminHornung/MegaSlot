@@ -57,15 +57,17 @@ bool tool_grammar_enabled();         // NEFON_TOOL_GRAMMAR, default off
 // ---------------------------------------------------------------------------
 
 struct ResponseFormatSpec {
-    enum class Kind { None, JsonObject, JsonSchema };
+    enum class Kind { None, JsonObject, JsonSchema, Regex };
     Kind kind = Kind::None;
     nlohmann::json schema;  // populated for JsonSchema
+    std::string pattern;    // populated for Regex / Grammar
 
     bool active() const { return kind != Kind::None; }
 
     // Parse `response_format` out of a chat-completions request body.
-    // Accepts `{"type":"json_object"}`, `{"type":"json_schema", ...}` and
-    // `{"type":"text"}`. Throws std::runtime_error with a client-safe message
+    // Accepts `{"type":"json_object"}`, `{"type":"json_schema", ...}`,
+    // `{"type":"regex","regex":"..."}` / `{"type":"grammar","grammar":"..."}`,
+    // and `{"type":"text"}`. Throws std::runtime_error with a client-safe message
     // for malformed/unknown values.
     static ResponseFormatSpec parse(const nlohmann::json& body);
 };
@@ -168,6 +170,10 @@ public:
     // `{"type":"json_schema", ...}`: the compiled schema subset.
     static Ptr json_schema(std::shared_ptr<const GrammarVocabIndex> vocab,
                            const nlohmann::json& schema);
+    // `{"type":"regex", "regex": ...}` / `{"type":"grammar", "grammar": ...}`:
+    // byte-level Thompson NFA regex constraint (up to 256 states).
+    static Ptr regex(std::shared_ptr<const GrammarVocabIndex> vocab,
+                     std::string_view pattern);
     // Qwen4 XML tool-call grammar generated from OpenAI / Anthropic `tools`.
     static Ptr xml_tool_calls(std::shared_ptr<const GrammarVocabIndex> vocab,
                               const nlohmann::json& tools, Options opt);

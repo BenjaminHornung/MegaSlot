@@ -3728,17 +3728,41 @@ void NemoChonkEngine::eval_prefill(
     const int prefill_start_pos = cur_pos_;
     const int final_target_pos = cur_pos_ + rem;
     const int final_aligned_pos = (final_target_pos / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+
+    // Collect any explicit cache_control breakpoint boundaries (aligned to 256-token blocks)
+    // plus the final aligned boundary of this prefill.
+    std::vector<int> snap_targets;
+    if (want_prefix_snap) {
+        for (int bp : pending_prefix_breakpoints_) {
+            const int aligned = (bp / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+            if (aligned > prefill_start_pos && aligned <= final_aligned_pos) {
+                snap_targets.push_back(aligned);
+            }
+        }
+        if (final_aligned_pos > prefill_start_pos) {
+            snap_targets.push_back(final_aligned_pos);
+        }
+        std::sort(snap_targets.begin(), snap_targets.end());
+        snap_targets.erase(std::unique(snap_targets.begin(), snap_targets.end()), snap_targets.end());
+    }
+    pending_prefix_breakpoints_.clear();
+    size_t next_snap_idx = 0;
+    int last_snap_pos = prefill_start_pos;
+
     int off = 0;
     while (off < rem) {
         check_cancelled(cancel_check);
         int m = std::min(max_chunk_, rem - off);
-        // Align ONLY the chunk crossing the final 256-token boundary of this prefill so GDP state
-        // is captured cleanly once at prompt end without mid-prefill GPU pipeline drains!
-        if (want_prefix_snap && final_aligned_pos > cur_pos_ && cur_pos_ + m > final_aligned_pos) {
-            m = final_aligned_pos - cur_pos_;
+        while (next_snap_idx < snap_targets.size() && snap_targets[next_snap_idx] <= cur_pos_) {
+            ++next_snap_idx;
+        }
+        // Align chunk when crossing an explicit cache_control boundary or the final 256-token boundary.
+        if (next_snap_idx < snap_targets.size() && cur_pos_ + m > snap_targets[next_snap_idx]) {
+            m = snap_targets[next_snap_idx] - cur_pos_;
         }
         const bool is_last = (off + m == rem);
-        const bool is_final_boundary = (want_prefix_snap && cur_pos_ + m == final_aligned_pos);
+        const bool is_snap_boundary =
+            (next_snap_idx < snap_targets.size() && cur_pos_ + m == snap_targets[next_snap_idx]);
         forward_chunk(tokens + eval_offset + off, m,
                       /*compute_logits=*/is_last,
                       /*return_logits=*/is_last,
@@ -3746,8 +3770,10 @@ void NemoChonkEngine::eval_prefill(
                       /*save_spec_hist=*/false,
                       nullptr, cancel_check,
                       /*skip_host_sync_if_no_copy=*/!is_last);
-        if (is_final_boundary) {
-            save_prefix_boundaries(prefill_start_pos, cur_pos_);
+        if (is_snap_boundary) {
+            save_prefix_boundaries(last_snap_pos, cur_pos_);
+            last_snap_pos = cur_pos_;
+            ++next_snap_idx;
         }
         off += m;
     }
@@ -4731,9 +4757,18 @@ int NemoChonkEngine::draft_mtp(
 void NemoChonkEngine::evict_prefix_kv_if_needed(size_t incoming_bytes) {
     while (!prefix_kv_ring_.empty() &&
            prefix_kv_bytes_used_ + incoming_bytes > prefix_kv_bytes_budget_) {
-        auto victim = prefix_kv_ring_.begin();
+        auto victim = prefix_kv_ring_.end();
         for (auto it = prefix_kv_ring_.begin(); it != prefix_kv_ring_.end(); ++it) {
-            if (it->second.last_use < victim->second.last_use) victim = it;
+            if (it->second.pinned) continue;
+            if (victim == prefix_kv_ring_.end() || it->second.last_use < victim->second.last_use) {
+                victim = it;
+            }
+        }
+        if (victim == prefix_kv_ring_.end()) {
+            victim = prefix_kv_ring_.begin();
+            for (auto it = prefix_kv_ring_.begin(); it != prefix_kv_ring_.end(); ++it) {
+                if (it->second.last_use < victim->second.last_use) victim = it;
+            }
         }
         if (disk_spill_.enabled() && victim->second.dirty_spill) {
             PrefixDiskSpill::KvDiskMeta meta{};
@@ -4749,9 +4784,18 @@ void NemoChonkEngine::evict_prefix_kv_if_needed(size_t incoming_bytes) {
 void NemoChonkEngine::evict_prefix_state_if_needed(size_t incoming_bytes) {
     while (!prefix_state_ring_.empty() &&
            prefix_state_bytes_used_ + incoming_bytes > prefix_state_bytes_budget_) {
-        auto victim = prefix_state_ring_.begin();
+        auto victim = prefix_state_ring_.end();
         for (auto it = prefix_state_ring_.begin(); it != prefix_state_ring_.end(); ++it) {
-            if (it->second.last_use < victim->second.last_use) victim = it;
+            if (it->second.pinned) continue;
+            if (victim == prefix_state_ring_.end() || it->second.last_use < victim->second.last_use) {
+                victim = it;
+            }
+        }
+        if (victim == prefix_state_ring_.end()) {
+            victim = prefix_state_ring_.begin();
+            for (auto it = prefix_state_ring_.begin(); it != prefix_state_ring_.end(); ++it) {
+                if (it->second.last_use < victim->second.last_use) victim = it;
+            }
         }
         if (disk_spill_.enabled() && victim->second.dirty_spill) {
             PrefixDiskSpill::StateDiskMeta meta{};
@@ -4765,6 +4809,59 @@ void NemoChonkEngine::evict_prefix_state_if_needed(size_t incoming_bytes) {
         prefix_state_ring_.erase(victim);
         ++prefix_evictions_;
     }
+}
+
+void NemoChonkEngine::set_pending_prefix_breakpoints(std::vector<int> offsets) {
+    pending_prefix_breakpoints_ = std::move(offsets);
+}
+
+size_t NemoChonkEngine::pin_prefix_boundaries(
+    const int64_t* tokens,
+    size_t n_tokens,
+    const std::vector<int>& offsets)
+{
+    if (!initialized_ || !tokens || n_tokens < size_t(PREFIX_BLOCK_TOKENS) || offsets.empty()) {
+        return 0;
+    }
+    int max_blk = 0;
+    std::vector<int> target_blks;
+    target_blks.reserve(offsets.size());
+    for (int off : offsets) {
+        if (off <= 0) continue;
+        const size_t clamped = std::min(static_cast<size_t>(off), n_tokens);
+        const int blk = static_cast<int>(clamped / size_t(PREFIX_BLOCK_TOKENS));
+        if (blk > 0) {
+            target_blks.push_back(blk);
+            if (blk > max_blk) max_blk = blk;
+        }
+    }
+    if (target_blks.empty()) return 0;
+    std::sort(target_blks.begin(), target_blks.end());
+    target_blks.erase(std::unique(target_blks.begin(), target_blks.end()), target_blks.end());
+
+    std::lock_guard<std::mutex> lk(prefix_mtx_);
+    size_t pinned_count = 0;
+    Hash128 h{};
+    size_t ti = 0;
+    for (int b = 0; b < max_blk; ++b) {
+        h = hf::blake3_128_chain(h, tokens + size_t(b) * size_t(PREFIX_BLOCK_TOKENS), PREFIX_BLOCK_TOKENS);
+        auto kit = prefix_kv_ring_.find(h);
+        if (kit != prefix_kv_ring_.end()) {
+            kit->second.pinned = true;
+            kit->second.last_use = ++prefix_clock_;
+            ++pinned_count;
+        }
+        if (ti < target_blks.size() && (b + 1) == target_blks[ti]) {
+            auto sit = prefix_state_ring_.find(h);
+            if (sit != prefix_state_ring_.end()) {
+                sit->second.pinned = true;
+                sit->second.last_use = ++prefix_clock_;
+                ++pinned_count;
+            }
+            ++ti;
+        }
+    }
+    return pinned_count;
 }
 
 size_t NemoChonkEngine::prefix_match_len(const int64_t* tokens, size_t n_tokens) const {

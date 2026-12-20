@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +24,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -3113,6 +3116,419 @@ void test_batch1_correctness_cpu() {
     }
 }
 
+// ============================================================================
+// 12. Serving Quick-Wins (cache_control + Pi Usage, PriorityQueue + /api/warm,
+//     Reasoning-Aware Constrained Decoding ab [/THINK], Opt-In NoWait Bias)
+// ============================================================================
+void test_serving_quick_wins_cpu() {
+    using namespace hf::nemochonk;
+    using nlohmann::json;
+
+    // 12a. Anthropic cache_control: ephemeral (system, messages, tools) + Usage (Anthropic & OpenAI/Pi)
+    {
+        TekkenTokenizer tok;
+        tok.load_from_json_string(make_synthetic_tekken_json());
+        Mistral5ChatEncoder enc(tok);
+
+        json anth_body = {
+            {"model", "nemochonk-nano-95b-a7b-preview"},
+            {"system", json::array({
+                {{"type", "text"}, {"text", "You are a helpful coding agent."}, {"cache_control", {{"type", "ephemeral"}}}}
+            })},
+            {"tools", json::array({
+                {{"name", "read_file"}, {"description", "Read file"},
+                 {"input_schema", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}}}}},
+                 {"cache_control", {{"type", "ephemeral"}}}}
+            })},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", json::array({
+                    {{"type", "text"}, {"text", "hello world"}, {"cache_control", {{"type", "ephemeral"}}}}
+                })}},
+                {{"role", "assistant"}, {"content", json::array({
+                    {{"type", "text"}, {"text", "hello"}}
+                })}},
+                {{"role", "user"}, {"content", "next turn"}}
+            })}
+        };
+
+        json o_msgs, o_tools;
+        std::vector<int> msg_breaks;
+        hf::convert_anthropic_to_openai(anth_body, o_msgs, o_tools, &msg_breaks);
+        const auto cc = extract_anthropic_cache_control(anth_body, msg_breaks);
+        check(cc.has_any && cc.system_marked && cc.tools_marked &&
+              cc.message_indices.size() == 2 && cc.message_indices[0] == 0 && cc.message_indices[1] == 1,
+              "QuickWin-1: extract_anthropic_cache_control detects system, tools, and message breakpoints");
+
+        ChatEncodeOptions copts;
+        copts.add_generation_prompt = true;
+        copts.enable_thinking = false;
+        std::vector<int> msg_ends;
+        int tools_end = 0;
+        const auto ids_bound = enc.render_tokens_with_boundaries(o_msgs, o_tools, copts, &msg_ends, &tools_end);
+        const auto ids_plain = enc.render_tokens(o_msgs, o_tools, copts);
+        check(ids_bound == ids_plain && msg_ends.size() == o_msgs.size() && tools_end > 0,
+              "QuickWin-1: render_tokens_with_boundaries matches render_tokens bit-for-bit with msg & tools boundaries");
+
+        const auto offs = resolve_cache_control_offsets(cc, msg_ends, tools_end, static_cast<int>(ids_bound.size()));
+        check(offs.size() == 3 && offs[0] < offs[1] && offs[1] < offs[2] && offs.back() < static_cast<int>(ids_bound.size()),
+              "QuickWin-1: resolve_cache_control_offsets produces sorted unique system/tools/msg token offsets");
+
+        // OpenAI-style Pi/Cline message + tool cache_control accepted cleanly
+        json pi_body = {
+            {"messages", json::array({
+                {{"role", "system"}, {"content", json::array({
+                    {{"type", "text"}, {"text", "sys"}, {"cache_control", {{"type", "ephemeral"}}}}
+                })}},
+                {{"role", "user"}, {"content", "hi"}}
+            })},
+            {"tools", json::array({
+                {{"type", "function"}, {"function", {{"name", "run"}, {"parameters", {{"type", "object"}}}}},
+                 {"cache_control", {{"type", "ephemeral"}}}}
+            })}
+        };
+        const auto pi_cc = extract_anthropic_cache_control(pi_body);
+        check(pi_cc.has_any && pi_cc.system_marked && pi_cc.tools_marked && pi_cc.message_indices.size() == 1,
+              "QuickWin-1: OpenAI/Pi cache_control annotations on messages & tools parsed cleanly");
+
+        // Anthropic usage invariants across all scenarios
+        const auto u_cold_cc = compute_anthropic_usage(1000, 0, 50, true, 800, true);
+        check(u_cold_cc.cache_read_input_tokens == 0 &&
+              u_cold_cc.cache_creation_input_tokens == 800 &&
+              u_cold_cc.input_tokens == 200 &&
+              u_cold_cc.output_tokens == 50,
+              "QuickWin-1: Anthropic usage cold miss with cache_control@800 -> create=800, read=0, input=200");
+
+        const auto u_warm_cc = compute_anthropic_usage(1000, 768, 40, true, 800, true);
+        check(u_warm_cc.cache_read_input_tokens == 768 &&
+              u_warm_cc.cache_creation_input_tokens == 32 &&
+              u_warm_cc.input_tokens == 200 &&
+              (u_warm_cc.input_tokens + u_warm_cc.cache_creation_input_tokens + u_warm_cc.cache_read_input_tokens == 1000),
+              "QuickWin-1: Anthropic usage warm hit@768 with cache_control@800 -> read=768, create=32, input=200");
+
+        const auto u_past_bp = compute_anthropic_usage(1000, 900, 10, true, 800, true);
+        check(u_past_bp.cache_read_input_tokens == 900 &&
+              u_past_bp.cache_creation_input_tokens == 0 &&
+              u_past_bp.input_tokens == 100,
+              "QuickWin-1: Anthropic usage hit past breakpoint -> read=900, create=0, input=100");
+
+        const auto u_no_cc = compute_anthropic_usage(1000, 512, 20, false, 0, true);
+        check(u_no_cc.cache_read_input_tokens == 512 &&
+              u_no_cc.cache_creation_input_tokens == 0 &&
+              u_no_cc.input_tokens == 488,
+              "QuickWin-1: Anthropic usage without cache_control -> read=512, create=0, input=488");
+
+        const auto u_oai = hf::make_openai_usage(1000, 42, 768);
+        check(u_oai["prompt_tokens"] == 1000 &&
+              u_oai["completion_tokens"] == 42 &&
+              u_oai["total_tokens"] == 1042 &&
+              u_oai["prompt_tokens_details"]["cached_tokens"] == 768,
+              "QuickWin-1: OpenAI/Pi usage reports prompt_tokens_details.cached_tokens consistently");
+    }
+
+    // 12b. Priority Queue (High > Normal > Background, FIFO within level, Anti-Starvation, Cancel-Safety) + /api/warm
+    {
+        check(parse_request_priority("high", json::object()) == RequestPriority::High &&
+              parse_request_priority("interactive", json::object()) == RequestPriority::High &&
+              parse_request_priority("", json{{"priority", "background"}}) == RequestPriority::Background &&
+              parse_request_priority("", json{{"priority", "batch"}}) == RequestPriority::Background &&
+              parse_request_priority("high", json{{"priority", "background"}}) == RequestPriority::High &&
+              parse_request_priority("", json::object(), RequestPriority::Background) == RequestPriority::Background,
+              "QuickWin-2: parse_request_priority handles header precedence, JSON fallback, and synonyms");
+
+        // Ordering: High overtakes Background & Normal; FIFO preserved within same priority
+        {
+            PriorityTurnGate gate(/*anti_starvation_limit=*/8);
+            auto holder = gate.acquire(RequestPriority::Normal);
+            check(holder.acquired(), "QuickWin-2: initial holder acquires PriorityTurnGate immediately");
+
+            std::mutex ord_mtx;
+            std::vector<std::string> order;
+            std::atomic<int> queued{0};
+
+            auto spawn = [&](std::string label, RequestPriority prio) {
+                return std::thread([&, label = std::move(label), prio]() {
+                    queued.fetch_add(1);
+                    auto l = gate.acquire(prio);
+                    {
+                        std::lock_guard<std::mutex> lk(ord_mtx);
+                        order.push_back(label);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                });
+            };
+
+            std::vector<std::thread> threads;
+            threads.push_back(spawn("bg1", RequestPriority::Background));
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            threads.push_back(spawn("bg2", RequestPriority::Background));
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            threads.push_back(spawn("norm1", RequestPriority::Normal));
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            threads.push_back(spawn("high1", RequestPriority::High));
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            threads.push_back(spawn("high2", RequestPriority::High));
+
+            while (gate.queue_counts().total() < 5) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            const auto qc = gate.queue_counts();
+            const bool counts_ok = (qc.high == 2 && qc.normal == 1 && qc.background == 2);
+            holder.release();
+            for (auto& t : threads) t.join();
+
+            const std::vector<std::string> expected = {"high1", "high2", "norm1", "bg1", "bg2"};
+            check(counts_ok && order == expected,
+                  "QuickWin-2: PriorityTurnGate dispatches High > Normal > Background with strict FIFO per level");
+        }
+
+        // Anti-starvation: after 2 High grants, waiting Background is promoted once
+        {
+            PriorityTurnGate gate(/*anti_starvation_limit=*/2);
+            auto holder = gate.acquire(RequestPriority::Normal);
+            std::mutex ord_mtx;
+            std::vector<std::string> order;
+            auto spawn = [&](std::string label, RequestPriority prio) {
+                return std::thread([&, label = std::move(label), prio]() {
+                    auto l = gate.acquire(prio);
+                    std::lock_guard<std::mutex> lk(ord_mtx);
+                    order.push_back(label);
+                });
+            };
+            std::vector<std::thread> ts;
+            ts.push_back(spawn("bg", RequestPriority::Background));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ts.push_back(spawn("h1", RequestPriority::High));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ts.push_back(spawn("h2", RequestPriority::High));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ts.push_back(spawn("h3", RequestPriority::High));
+            while (gate.queue_counts().total() < 4) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            holder.release();
+            for (auto& t : ts) t.join();
+            const std::vector<std::string> expected = {"h1", "h2", "bg", "h3"};
+            check(order == expected,
+                  "QuickWin-2: PriorityTurnGate anti-starvation promotes lower priority after streak limit");
+        }
+
+        // Cancel-safety while queued
+        {
+            PriorityTurnGate gate;
+            auto holder = gate.acquire(RequestPriority::High);
+            std::atomic<bool> cancel_flag{false};
+            bool cancelled_cleanly = false;
+            std::thread waiter([&]() {
+                auto l = gate.acquire(RequestPriority::Background, [&]() { return cancel_flag.load(); }, 5);
+                cancelled_cleanly = !l.acquired();
+            });
+            while (gate.queue_counts().background < 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            cancel_flag.store(true);
+            waiter.join();
+            const bool empty_after = (gate.queue_counts().total() == 0);
+            holder.release();
+            auto next = gate.acquire(RequestPriority::Normal);
+            check(cancelled_cleanly && empty_after && next.acquired(),
+                  "QuickWin-2: PriorityTurnGate cancels disconnected waiter cleanly without leaking slot");
+        }
+
+        // /api/warm request format detection
+        check(detect_warm_request_format(json{{"prompt", "hello"}}) == WarmRequestFormat::RawPrompt &&
+              detect_warm_request_format(json{{"system", "sys"}, {"messages", json::array()}}) == WarmRequestFormat::Anthropic &&
+              detect_warm_request_format(json{{"messages", json::array()}, {"tools", json::array({{{"name", "f"}, {"input_schema", json::object()}}})}}) == WarmRequestFormat::Anthropic &&
+              detect_warm_request_format(json{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}}) == WarmRequestFormat::OpenAI,
+              "QuickWin-2: detect_warm_request_format classifies RawPrompt, Anthropic, and OpenAI payloads");
+        bool bad_warm_threw = false;
+        try {
+            (void)detect_warm_request_format(json::object());
+        } catch (const std::runtime_error&) {
+            bad_warm_threw = true;
+        }
+        check(bad_warm_threw, "QuickWin-2: detect_warm_request_format rejects empty object");
+    }
+
+    // 12c. Reasoning-Aware Constrained Decoding (free in [THINK], active ab [/THINK], json_schema + regex)
+    {
+        TekkenTokenizer tok;
+        tok.load_from_json_string(make_synthetic_tekken_json());
+        auto vocab = build_tekken_grammar_vocab(tok);
+
+        const int64_t think_open = tok.think_open_id();
+        const int64_t think_close = tok.think_close_id();
+        auto tok_of = [&](const std::string& s) -> int64_t {
+            auto ids = tok.tokenize_segment(s, /*allow_special=*/false);
+            return ids.empty() ? -1 : ids[0];
+        };
+        auto bit_on = [](const uint32_t* m, int64_t id) -> bool {
+            return m && id >= 0 && (((m[id >> 5] >> (id & 31)) & 1u) != 0u);
+        };
+
+        // Disabled when no response_format -> zero overhead
+        {
+            const auto rf_none = hf::ResponseFormatSpec::parse(json::object());
+            ReasoningAwareGrammar rag;
+            rag.configure(rf_none, vocab, true, think_open, think_close);
+            check(!rag.has_grammar() && !rag.should_mask() && rag.phase() == ReasoningAwareGrammar::Phase::Disabled,
+                  "QuickWin-3: ReasoningAwareGrammar stays Disabled with zero overhead when response_format omitted");
+        }
+
+        // json_schema + thinking enabled: free during [THINK], strictly constrained after [/THINK]
+        {
+            const json req_body = {
+                {"response_format", {
+                    {"type", "json_schema"},
+                    {"json_schema", {
+                        {"name", "answer_schema"},
+                        {"schema", {
+                            {"type", "object"},
+                            {"properties", {{"answer", {{"type", "integer"}}}}},
+                            {"required", json::array({"answer"})},
+                            {"additionalProperties", false}
+                        }}
+                    }}
+                }}
+            };
+            const auto rf = hf::ResponseFormatSpec::parse(req_body);
+            ReasoningAwareGrammar rag;
+            rag.configure(rf, vocab, /*thinking_enabled=*/true, think_open, think_close);
+
+            const int64_t tok_lbrace = tok_of("{");
+            const int64_t tok_hello = tok_of("hello");
+            const uint32_t* m0 = rag.current_mask();
+            check(rag.phase() == ReasoningAwareGrammar::Phase::AwaitThinkOrBody &&
+                  bit_on(m0, think_open) && bit_on(m0, tok_lbrace) && !bit_on(m0, tok_hello),
+                  "QuickWin-3: AwaitThinkOrBody allows [THINK] or valid JSON start '{', blocks invalid prose");
+
+            // Emit [THINK] -> grammar deactivates completely for free reasoning!
+            rag.observe(think_open);
+            check(rag.phase() == ReasoningAwareGrammar::Phase::InThink && !rag.should_mask() &&
+                  rag.current_mask() == nullptr,
+                  "QuickWin-3: inside [THINK] grammar is 100% inactive (free thinking)");
+            // Arbitrary reasoning tokens do NOT fail or touch the grammar
+            for (int64_t tid : tok.tokenize_segment("Wait, let me think: 6 * 7 = 42!", false)) {
+                rag.observe(tid);
+            }
+            check(rag.phase() == ReasoningAwareGrammar::Phase::InThink && !rag.should_mask(),
+                  "QuickWin-3: arbitrary reasoning prose inside [THINK] keeps grammar pristine");
+
+            // Emit [/THINK] -> grammar activates immediately on the very next token!
+            rag.observe(think_close);
+            const uint32_t* m_after = rag.current_mask();
+            check(rag.phase() == ReasoningAwareGrammar::Phase::Constrained && rag.should_mask() &&
+                  bit_on(m_after, tok_lbrace) && !bit_on(m_after, tok_hello) && !bit_on(m_after, think_open),
+                  "QuickWin-3: emitting [/THINK] immediately activates json_schema mask");
+
+            // Feed valid JSON conforming to schema -> accepted and finishes cleanly
+            const std::string valid_json = R"({"answer":42})";
+            bool all_ok = true;
+            for (int64_t tid : tok.tokenize_segment(valid_json, false)) {
+                const uint32_t* m = rag.current_mask();
+                if (!bit_on(m, tid)) all_ok = false;
+                rag.observe(tid);
+            }
+            const uint32_t* m_end = rag.current_mask();
+            check(all_ok && rag.grammar()->can_finish() && bit_on(m_end, tok.eos_token_id()),
+                  "QuickWin-3: post-[/THINK] valid json_schema output passes mask at every token and allows EOS");
+        }
+
+        // Regex response_format
+        {
+            const json rf_regex_body = {
+                {"response_format", {{"type", "regex"}, {"regex", "^(yes|no)-[0-9]{2}$"}}}
+            };
+            const auto rf_re = hf::ResponseFormatSpec::parse(rf_regex_body);
+            check(rf_re.kind == hf::ResponseFormatSpec::Kind::Regex && rf_re.pattern == "^(yes|no)-[0-9]{2}$",
+                  "QuickWin-3: ResponseFormatSpec parses response_format type=regex");
+
+            ReasoningAwareGrammar rag;
+            rag.configure(rf_re, vocab, /*thinking_enabled=*/false, think_open, think_close);
+            const uint32_t* m_re = rag.current_mask();
+            check(rag.should_mask() && bit_on(m_re, tok_of("y")) && bit_on(m_re, tok_of("n")) && !bit_on(m_re, tok_of("m")),
+                  "QuickWin-3: regex grammar mask allows 'y'/'n' and blocks 'm'");
+            bool ok_yes = true;
+            for (int64_t tid : tok.tokenize_segment("yes-42", false)) {
+                if (!bit_on(rag.current_mask(), tid)) ok_yes = false;
+                rag.observe(tid);
+            }
+            check(ok_yes && rag.grammar()->can_finish() && bit_on(rag.current_mask(), tok.eos_token_id()),
+                  "QuickWin-3: regex grammar accepts 'yes-42' and permits EOS");
+            // Extra digit must be disallowed
+            check(!bit_on(rag.current_mask(), tok_of("3")),
+                  "QuickWin-3: regex grammar blocks extra digit after 'yes-42'");
+        }
+    }
+
+    // 12d. Opt-In NoWait Hesitation-Suppression + [/THINK] Prior-Ramp (Default OFF)
+    {
+        // CLI default OFF + explicit opt-in
+        const char* argv_def[] = {"nefon-serve", "--model", "/tmp/m"};
+        const auto cli_def = hf::parse_serve_cli(3, argv_def);
+        check(cli_def.scfg.nowait_bias == 0.0f && cli_def.scfg.think_close_ramp == 0.0f,
+              "QuickWin-4: --nowait-bias and --think-close-ramp default to 0.0 (OFF)");
+
+        const char* argv_on[] = {"nefon-serve", "--model", "/tmp/m", "--nowait-bias", "3.0", "--think-close-ramp", "2.5"};
+        const auto cli_on = hf::parse_serve_cli(7, argv_on);
+        check(std::fabs(cli_on.scfg.nowait_bias - 3.0f) < 1e-6f &&
+              std::fabs(cli_on.scfg.think_close_ramp - 2.5f) < 1e-6f,
+              "QuickWin-4: parse_serve_cli parses --nowait-bias & --think-close-ramp cleanly");
+
+        // Build synthetic Tekken vocab containing hesitation words + non-matching neighbors
+        json root = json::parse(make_synthetic_tekken_json());
+        int next_r = static_cast<int>(root["vocab"].size());
+        const char* extras[] = {"Wait", " Wait", "Actually", "Hmm", "Alternatively", "waiting", "await"};
+        for (const char* w : extras) {
+            root["vocab"].push_back({{"rank", next_r++}, {"token_str", w}});
+        }
+        root["config"]["default_vocab_size"] = 1000 + next_r;
+
+        TekkenTokenizer tok;
+        tok.load_from_json_string(root.dump());
+        const auto nw_ids = resolve_nowait_token_ids(tok);
+
+        const int32_t id_wait = static_cast<int32_t>(tok.tokenize_segment("Wait", false)[0]);
+        const int32_t id_swait = static_cast<int32_t>(tok.tokenize_segment(" Wait", false)[0]);
+        const int32_t id_waiting = static_cast<int32_t>(tok.tokenize_segment("waiting", false)[0]);
+        const bool has_wait = std::find(nw_ids.begin(), nw_ids.end(), id_wait) != nw_ids.end();
+        const bool has_swait = std::find(nw_ids.begin(), nw_ids.end(), id_swait) != nw_ids.end();
+        const bool has_waiting = std::find(nw_ids.begin(), nw_ids.end(), id_waiting) != nw_ids.end();
+        check(nw_ids.size() == 5 && has_wait && has_swait && !has_waiting,
+              "QuickWin-4: resolve_nowait_token_ids dynamically matches exact hesitation tokens and skips 'waiting'");
+
+        NoWaitBiasController ctrl;
+        ctrl.nowait_bias = 3.0f;
+        ctrl.think_close_ramp = 4.0f;
+        ctrl.think_close_id = static_cast<int32_t>(tok.think_close_id());
+        ctrl.hesitation_ids = &nw_ids;
+
+        // During in_think == true: hesitation suppressed, [/THINK] ramps linearly from 50%..100%
+        check(ctrl.active_now(true, 10, 100) &&
+              std::fabs(ctrl.compute_close_boost(true, 50, 100) - 0.0f) < 1e-6f &&
+              std::fabs(ctrl.compute_close_boost(true, 75, 100) - 2.0f) < 1e-6f &&
+              std::fabs(ctrl.compute_close_boost(true, 100, 100) - 4.0f) < 1e-6f,
+              "QuickWin-4: [/THINK] prior ramp is 0 <= 50% budget and ramps linearly to full boost at 100%");
+
+        std::vector<float> logits(static_cast<size_t>(tok.vocab_size()), 1.0f);
+        ctrl.apply_to_host_logits(logits.data(), tok.vocab_size(), /*in_think=*/true, 75, 100);
+        check(std::fabs(logits[static_cast<size_t>(id_wait)] - (-2.0f)) < 1e-6f &&
+              std::fabs(logits[static_cast<size_t>(id_waiting)] - 1.0f) < 1e-6f &&
+              std::fabs(logits[static_cast<size_t>(ctrl.think_close_id)] - 3.0f) < 1e-6f,
+              "QuickWin-4: NoWait applies -3.0 bias to hesitation tokens & +2.0 boost to [/THINK] during in_think");
+
+        // Immediately after [/THINK] (in_think == false): ZERO bias, bit-identical logits!
+        std::vector<float> logits_after(static_cast<size_t>(tok.vocab_size()), 1.0f);
+        ctrl.apply_to_host_logits(logits_after.data(), tok.vocab_size(), /*in_think=*/false, 75, 100);
+        std::vector<int32_t> b_ids;
+        std::vector<float> b_vals;
+        ctrl.append_active_biases(false, 75, 100, tok.vocab_size(), -1, b_ids, b_vals);
+        check(!ctrl.active_now(false, 75, 100) && b_ids.empty() && b_vals.empty() &&
+              logits_after[static_cast<size_t>(id_wait)] == 1.0f &&
+              logits_after[static_cast<size_t>(ctrl.think_close_id)] == 1.0f,
+              "QuickWin-4: NoWait & [/THINK] ramp immediately OFF after [/THINK] (in_think == false)");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3129,6 +3545,7 @@ int main(int argc, char** argv) {
     test_moe_safe_eviction_cpu();
     test_weg1_part_a_cpu();
     test_batch1_correctness_cpu();
+    test_serving_quick_wins_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
