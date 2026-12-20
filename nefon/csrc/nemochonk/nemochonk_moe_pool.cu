@@ -652,6 +652,63 @@ void nemochonk_exl3_moe_group_experts_kernel(
     }
     __syncthreads();
 
+    // For total_pairs <= 64 (covers M=2..6, K<=10, including M=4 verify!),
+    // 2 register banks (64 slots) suffice and cut dead branch checks in half.
+    if (total_pairs <= 64) {
+        int32_t my_e0 = -1, my_e1 = -1;
+        int32_t my_c0 = 0,  my_c1 = 0;
+        int num_u = 0;
+
+        for (int p = 0; p < total_pairs; ++p) {
+            const int e = s_ids[p];
+            if (e < 0 || e >= E) continue;
+
+            int found_u = -1;
+            uint32_t m0 = nc_warp_ballot32(my_e0 == e && my_c0 < max_group_m);
+            if (m0 != 0u) {
+                const int l = __ffs(static_cast<int>(m0)) - 1;
+                found_u = l;
+                if (lane == l) {
+                    plan->uniq_pairs[found_u][my_c0] = p;
+                    ++my_c0;
+                }
+            } else if (num_u > 32) {
+                uint32_t m1 = nc_warp_ballot32(my_e1 == e && my_c1 < max_group_m);
+                if (m1 != 0u) {
+                    const int l = __ffs(static_cast<int>(m1)) - 1;
+                    found_u = 32 + l;
+                    if (lane == l) {
+                        plan->uniq_pairs[found_u][my_c1] = p;
+                        ++my_c1;
+                    }
+                }
+            }
+
+            if (found_u < 0 && num_u < EXL3_GRP_MAX_PAIRS) {
+                const int l = num_u & 31;
+                if (lane == l) {
+                    if (num_u < 32) { my_e0 = e; my_c0 = 1; }
+                    else            { my_e1 = e; my_c1 = 1; }
+                    plan->uniq_pairs[num_u][0] = p;
+                }
+                ++num_u;
+            }
+        }
+
+        if (lane == 0) {
+            plan->num_uniq = num_u;
+        }
+        if (lane < num_u) {
+            plan->uniq_e[lane]   = my_e0;
+            plan->uniq_cnt[lane] = my_c0;
+        }
+        if (32 + lane < num_u) {
+            plan->uniq_e[32 + lane]   = my_e1;
+            plan->uniq_cnt[32 + lane] = my_c1;
+        }
+        return;
+    }
+
     // 4 banks x 32 lanes = 128 unique-expert slots held purely in VGPRs!
     int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1;
     int32_t my_c0 = 0,  my_c1 = 0,  my_c2 = 0,  my_c3 = 0;
@@ -1308,6 +1365,12 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
             return;
         }
     }
+    if constexpr (MAX_M == 4) {
+        if (cnt == 4) {
+            nc_exl3_lds_tile_loop_exact<K_BITS, 4, NT, HAS_PRE>(trellis_u32, s_x_u32, x_stride_u32, n_tiles, nt, total_kt, lane, acc0, acc1, pre_reg0);
+            return;
+        }
+    }
 
     constexpr int TILE_U32 = 8 * K_BITS;
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
@@ -1602,10 +1665,24 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
         const uint32_t sh   = (lane & 1) ? 0u : 16u;
 
         auto consume_2n = [&](uint32_t reg_val) {
+            uint32_t b0[CNT], b1[CNT];
+#pragma unroll
+            for (int m = 0; m < CNT; ++m) {
+                const uint32_t* xp = x_base + p_off[m];
+                b0[m] = __ldg(xp);
+                b1[m] = __ldg(xp + 4);
+            }
+            x_base += 8;
             uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
             nc_dq8_2bit_from_pair<0>(reg_val, i_lo, i_hi, sh, a0_0, a1_0, a2_0, a3_0);
             nc_dq8_2bit_from_pair<1>(reg_val, i_lo, i_hi, sh, a0_1, a1_1, a2_1, a3_1);
-            dot_2n(a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1);
+#pragma unroll
+            for (int m = 0; m < CNT; ++m) {
+                r0_0[m] = nc_exl3_dot2_f16_acc(a0_0, b0[m], nc_exl3_dot2_f16_acc(a2_0, b1[m], r0_0[m]));
+                r1_0[m] = nc_exl3_dot2_f16_acc(a1_0, b0[m], nc_exl3_dot2_f16_acc(a3_0, b1[m], r1_0[m]));
+                r0_1[m] = nc_exl3_dot2_f16_acc(a0_1, b0[m], nc_exl3_dot2_f16_acc(a2_1, b1[m], r0_1[m]));
+                r1_1[m] = nc_exl3_dot2_f16_acc(a1_1, b0[m], nc_exl3_dot2_f16_acc(a3_1, b1[m], r1_1[m]));
+            }
         };
 
         if (n_kt >= 2) {
@@ -1703,6 +1780,14 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_grouped(
             return;
         }
     }
+    if constexpr (MAX_M == 4) {
+        if (cnt == 4) {
+            nc_exl3_splitk_tile_loop_2n_exact<K_BITS, 4, NT>(
+                trellis_u32, in_rot_u32, pair_ids, 4, K_DIM, n_tiles, nt0, k_start, k_end, lane,
+                acc0_0, acc1_0, acc0_1, acc1_1);
+            return;
+        }
+    }
     nc_exl3_splitk_tile_loop_2n_exact<K_BITS, MAX_M, NT>(
         trellis_u32, in_rot_u32, pair_ids, cnt, K_DIM, n_tiles, nt0, k_start, k_end, lane,
         acc0_0, acc1_0, acc0_1, acc1_1);
@@ -1753,15 +1838,26 @@ __device__ __forceinline__ void nc_exl3_hip_wmma16_tile_loop_1n(
         (void)slot; (void)a0; (void)a1; (void)a2; (void)a3;
 #endif
     };
-    // Low-VGPR WMMA step: reuses ONE 8-VGPR b_hv across mb=0..NM-1 (keeps VGPRs <= 96 = 16 waves/SIMD!)
+    // Low-VGPR software-pipelined WMMA step: prefetches b_{mb+1} before wmma(b_mb)
+    // to overlap global activation loads with v_wmma for NM >= 2!
     auto wmma_from_ahv = [&](const hf::wmma_hv_t& a_hv, const hf::wmma_hv_t& b0,
                              const half* x_b_sub, const half* x_l_sub) {
-        wacc[0] = hf::wmma_f16_f32_16x16x16(a_hv, b0, wacc[0]);
+        if constexpr (NM == 1) {
+            wacc[0] = hf::wmma_f16_f32_16x16x16(a_hv, b0, wacc[0]);
+        } else {
+            const half* p1 = (NM == 2) ? x_l_sub : (x_b_sub + 2048ULL);
+            hf::wmma_hv_t b_cur = hf::ld_wmma_hv(p1, whi);
+            wacc[0] = hf::wmma_f16_f32_16x16x16(a_hv, b0, wacc[0]);
 #pragma unroll
-        for (int mb = 1; mb < NM; ++mb) {
-            const half* p = (mb == NM - 1) ? x_l_sub : (x_b_sub + static_cast<size_t>(mb) * 2048ULL);
-            const hf::wmma_hv_t bm = hf::ld_wmma_hv(p, whi);
-            wacc[mb] = hf::wmma_f16_f32_16x16x16(a_hv, bm, wacc[mb]);
+            for (int mb = 1; mb < NM; ++mb) {
+                hf::wmma_hv_t b_nxt{};
+                if (mb + 1 < NM) {
+                    const half* pn = (mb + 1 == NM - 1) ? x_l_sub : (x_b_sub + static_cast<size_t>(mb + 1) * 2048ULL);
+                    b_nxt = hf::ld_wmma_hv(pn, whi);
+                }
+                wacc[mb] = hf::wmma_f16_f32_16x16x16(a_hv, b_cur, wacc[mb]);
+                b_cur = b_nxt;
+            }
         }
     };
 
@@ -1785,33 +1881,31 @@ __device__ __forceinline__ void nc_exl3_hip_wmma16_tile_loop_1n(
             const half* xl0 = x_l_kb + (sub0 << 4);
             const half* xb1 = x_b_kb + (sub1 << 4);
             const half* xl1 = x_l_kb + (sub1 << 4);
-            // Prefetch b0 for sub0 BEFORE dq8 so L0/L1 latency is 100% hidden!
+            // Prefetch b0 for sub0 BEFORE dq8, and issue BOTH a_hv0 + a_hv1 + b0_1
+            // back-to-back after lgkmcnt(0) so LDS & global latencies overlap with wmma!
             const hf::wmma_hv_t b0_0 = hf::ld_wmma_hv((NM == 1) ? xl0 : xb0, whi);
             uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
             nc_dq8_2bit_from_pair<0>(reg_cur, i_lo, i_hi, sh, a0_0, a1_0, a2_0, a3_0);
             store_sw(0, a0_0, a1_0, a2_0, a3_0);
             nc_dq8_2bit_from_pair<1>(reg_cur, i_lo, i_hi, sh, a0_1, a1_1, a2_1, a3_1);
             store_sw(1, a0_1, a1_1, a2_1, a3_1);
+            const hf::wmma_hv_t b0_1 = hf::ld_wmma_hv((NM == 1) ? xl1 : xb1, whi);
 #if defined(NEFON_HIP_WMMA_GFX11)
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
             const hf::wmma_hv_t a_hv0 = hf::ld_wmma_hv(&s_w_warp[0][l16][0], whi);
-#else
-            const hf::wmma_hv_t a_hv0 = hf::mma_a_to_wmma_hv(a0_0, a1_0, a2_0, a3_0, lane);
-#endif
-            const hf::wmma_hv_t b0_1 = hf::ld_wmma_hv((NM == 1) ? xl1 : xb1, whi);
-            wmma_from_ahv(a_hv0, b0_0, xb0, xl0);
-#if defined(NEFON_HIP_WMMA_GFX11)
             const hf::wmma_hv_t a_hv1 = hf::ld_wmma_hv(&s_w_warp[1][l16][0], whi);
 #else
+            const hf::wmma_hv_t a_hv0 = hf::mma_a_to_wmma_hv(a0_0, a1_0, a2_0, a3_0, lane);
             const hf::wmma_hv_t a_hv1 = hf::mma_a_to_wmma_hv(a0_1, a1_1, a2_1, a3_1, lane);
 #endif
+            wmma_from_ahv(a_hv0, b0_0, xb0, xl0);
             wmma_from_ahv(a_hv1, b0_1, xb1, xl1);
         };
 
         for (int kb = 0; kb + 1 < n_kb; ++kb) {
             const half* x_b_kb = tile_x_base + static_cast<size_t>(kb) * kb_stride_half;
             const half* x_l_kb = tile_x_last + static_cast<size_t>(kb) * kb_stride_half;
-#pragma unroll
+#pragma unroll 1
             for (int p = 0; p < 4; ++p) {
                 const uint32_t reg2 = hf::ld_weight<NT>(wp + lane_off);
                 wp += pair_stride;
@@ -1822,7 +1916,7 @@ __device__ __forceinline__ void nc_exl3_hip_wmma16_tile_loop_1n(
         }
         const half* x_b_last = tile_x_base + static_cast<size_t>(n_kb - 1) * kb_stride_half;
         const half* x_l_last = tile_x_last + static_cast<size_t>(n_kb - 1) * kb_stride_half;
-#pragma unroll
+#pragma unroll 1
         for (int p = 0; p < 2; ++p) {
             const uint32_t reg2 = hf::ld_weight<NT>(wp + lane_off);
             wp += pair_stride;
@@ -3277,9 +3371,33 @@ void nemochonk_exl3_moe_w2_reduce_kernel(
 
         float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
         const float* pp = partials + static_cast<size_t>(pair) * static_cast<size_t>(L) + col;
-        for (int kp = 0; kp < k_grid; ++kp) {
-            const float4 f = *reinterpret_cast<const float4*>(pp + static_cast<size_t>(kp) * stride_kp);
-            v0 += f.x; v1 += f.y; v2 += f.z; v3 += f.w;
+        if (k_grid == 8) {
+            const float4 f0 = *reinterpret_cast<const float4*>(pp + 0 * stride_kp);
+            const float4 f1 = *reinterpret_cast<const float4*>(pp + 1 * stride_kp);
+            const float4 f2 = *reinterpret_cast<const float4*>(pp + 2 * stride_kp);
+            const float4 f3 = *reinterpret_cast<const float4*>(pp + 3 * stride_kp);
+            const float4 f4 = *reinterpret_cast<const float4*>(pp + 4 * stride_kp);
+            const float4 f5 = *reinterpret_cast<const float4*>(pp + 5 * stride_kp);
+            const float4 f6 = *reinterpret_cast<const float4*>(pp + 6 * stride_kp);
+            const float4 f7 = *reinterpret_cast<const float4*>(pp + 7 * stride_kp);
+            v0 = ((f0.x + f1.x) + (f2.x + f3.x)) + ((f4.x + f5.x) + (f6.x + f7.x));
+            v1 = ((f0.y + f1.y) + (f2.y + f3.y)) + ((f4.y + f5.y) + (f6.y + f7.y));
+            v2 = ((f0.z + f1.z) + (f2.z + f3.z)) + ((f4.z + f5.z) + (f6.z + f7.z));
+            v3 = ((f0.w + f1.w) + (f2.w + f3.w)) + ((f4.w + f5.w) + (f6.w + f7.w));
+        } else if (k_grid == 4) {
+            const float4 f0 = *reinterpret_cast<const float4*>(pp + 0 * stride_kp);
+            const float4 f1 = *reinterpret_cast<const float4*>(pp + 1 * stride_kp);
+            const float4 f2 = *reinterpret_cast<const float4*>(pp + 2 * stride_kp);
+            const float4 f3 = *reinterpret_cast<const float4*>(pp + 3 * stride_kp);
+            v0 = (f0.x + f1.x) + (f2.x + f3.x);
+            v1 = (f0.y + f1.y) + (f2.y + f3.y);
+            v2 = (f0.z + f1.z) + (f2.z + f3.z);
+            v3 = (f0.w + f1.w) + (f2.w + f3.w);
+        } else {
+            for (int kp = 0; kp < k_grid; ++kp) {
+                const float4 f = *reinterpret_cast<const float4*>(pp + static_cast<size_t>(kp) * stride_kp);
+                v0 += f.x; v1 += f.y; v2 += f.z; v3 += f.w;
+            }
         }
         hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
@@ -5058,7 +5176,7 @@ void NemoChonkMoePool::init(
     HF_CUDA_CHECK(cudaHostAlloc(&h_route_res_, sizeof(MoeM1RouteRes), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaMalloc(&d_route_res_,    sizeof(MoeM1RouteRes)));
     HF_CUDA_CHECK(cudaHostAlloc(&h_gpu_miss_k_, 2 * sizeof(int32_t), cudaHostAllocDefault));
-    HF_CUDA_CHECK(cudaMalloc(&d_gpu_miss_k_,   sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_gpu_miss_k_,   2 * sizeof(int32_t)));
 
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_done_, cudaEventDisableTiming));
@@ -7950,6 +8068,22 @@ void NemoChonkMoePool::finish_m1_layer(
         }
     }
 
+    // If async dispatch didn't already kick off GPU-DMA, start it BEFORE CPU AVX-512 misses
+    // whenever strictly safe evictable slots exist so PCIe H2D overlaps with CPU misses + y_cpu H2D!
+    bool early_dma_promoted = false;
+    if (gpu_k > 0 && !(used_async && dma_promoted) && cpu_k > 0 &&
+        ld.pure_lru == nullptr && E <= 512) {
+        const int safe_slots = count_safe_evictable_slots(
+            ld.num_vram_slots, ld.slot_to_expert.data(), ld.slot_last_use.data(),
+            ld.super_mask, active_mask, in_flight_since_clock_);
+        if (safe_slots >= gpu_k) {
+            promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask, 0,
+                               miss_slots, &in_flight_since_clock_, /*compute_stream=*/nullptr,
+                               h_slot_upd_, /*strict_no_compute_sync=*/true);
+            early_dma_promoted = true;
+        }
+    }
+
     if (cpu_k > 0) {
         stats_.ram_bytes = std::max(ram_prefetched_bytes_.load(std::memory_order_relaxed),
                                     size_t(stats_.ram_experts) * max_packed_bytes_);
@@ -7976,7 +8110,7 @@ void NemoChonkMoePool::finish_m1_layer(
         return;
     }
 
-    if (!(used_async && dma_promoted)) {
+    if (!(used_async && dma_promoted) && !early_dma_promoted) {
         promote_wave_async(ld, gpu_ids, nullptr, gpu_k, active_mask, 0,
                            miss_slots, &in_flight_since_clock_, compute_stream, h_slot_upd_);
     }
@@ -7999,7 +8133,7 @@ void NemoChonkMoePool::finish_m1_layer(
     }
     HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[1], &hm, sizeof(Mxfp4MoeM1Desc),
                                   cudaMemcpyHostToDevice, copy_stream_));
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_gpu_miss_k_, &h_gpu_miss_k_[1], sizeof(int32_t),
+    HF_CUDA_CHECK(cudaMemcpyAsync(&d_gpu_miss_k_[1], &h_gpu_miss_k_[1], sizeof(int32_t),
                                   cudaMemcpyHostToDevice, copy_stream_));
     HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
     HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
@@ -8016,18 +8150,18 @@ void NemoChonkMoePool::finish_m1_layer(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     launch_mxfp4_moe_w1_clamped_relu2_m1(
-        &d_m1_desc_[1], d_gpu_miss_k_, d_x_q_m1_, d_x_s_m1_, d_inter_m1_,
+        &d_m1_desc_[1], &d_gpu_miss_k_[1], d_x_q_m1_, d_x_s_m1_, d_inter_m1_,
         gpu_k, L, FF, cfg_.squared_relu_tanh_clamp_scale, compute_stream);
     if (w2_col_major_) {
         launch_mxfp4_moe_w2_sparse_m1(
-            &d_m1_desc_[1], d_gpu_miss_k_, d_inter_m1_, d_w2_part_m1_, d_y_out_f32,
+            &d_m1_desc_[1], &d_gpu_miss_k_[1], d_inter_m1_, d_w2_part_m1_, d_y_out_f32,
             gpu_k, L, FF, compute_stream, /*add_to_y=*/true,
             w2_sparsity_probe_ ? d_w2_sparsity_cnt_ : nullptr);
     } else {
         launch_mxfp4_quant_act_int8_active(
-            d_inter_m1_, d_inter_q_m1_, d_inter_s_m1_, d_gpu_miss_k_, gpu_k, FF, compute_stream);
+            d_inter_m1_, d_inter_q_m1_, d_inter_s_m1_, &d_gpu_miss_k_[1], gpu_k, FF, compute_stream);
         launch_mxfp4_moe_w2_accum_m1(
-            &d_m1_desc_[1], d_gpu_miss_k_, d_inter_q_m1_, d_inter_s_m1_, d_y_out_f32,
+            &d_m1_desc_[1], &d_gpu_miss_k_[1], d_inter_q_m1_, d_inter_s_m1_, d_y_out_f32,
             gpu_k, L, FF, compute_stream, /*add_to_y=*/true);
     }
 }
@@ -8306,6 +8440,51 @@ void NemoChonkMoePool::finish_layer(
             touch_pure_lru_hits(ld, hit_ids, hit_k);
         }
 
+        // Overlap miss H2D DMA on copy_stream_ with hit compute on compute_stream
+        // whenever strictly safe evictable slots exist (uses disjoint d_m1_desc_[1] & d_gpu_miss_k_[1]!).
+        int miss_slots[16] = {};
+        bool miss_dma_started = false;
+        if (miss_k > 0) {
+            for (int i = 0; i < miss_k; ++i) {
+                const int e = miss_ids[i];
+                if (!ld.expert_in_ram[e]) {
+                    advise_expert_willneed(
+                        ld.mmap_w1_q[e], ld.w1_q_bytes,
+                        ld.mmap_w1_s[e], ld.w1_s_bytes,
+                        ld.mmap_w2_q[e], ld.w2_q_bytes,
+                        ld.mmap_w2_s[e], ld.w2_s_bytes);
+                }
+            }
+            if (hit_k > 0 && ld.pure_lru == nullptr && E <= 512) {
+                const int safe_slots = count_safe_evictable_slots(
+                    ld.num_vram_slots, ld.slot_to_expert.data(), ld.slot_last_use.data(),
+                    ld.super_mask, active_mask.data(), in_flight_since_clock_);
+                if (safe_slots >= miss_k) {
+                    promote_wave_async(ld, miss_ids, nullptr, miss_k, active_mask.data(), 0,
+                                       miss_slots, &in_flight_since_clock_, /*compute_stream=*/nullptr,
+                                       h_slot_upd_, /*strict_no_compute_sync=*/true);
+                    Mxfp4MoeM1Desc& hm = h_m1_desc_[1];
+                    for (int i = 0; i < miss_k; ++i) {
+                        const uint8_t* base = ld.vram_base + size_t(miss_slots[i]) * ld.packed_bytes;
+                        hm.w1_q[i] = base + ld.off_w1_q;
+                        hm.w1_s[i] = base + ld.off_w1_s;
+                        hm.w2_q[i] = base + ld.off_w2_q;
+                        hm.w2_s[i] = base + ld.off_w2_s;
+                        hm.w[i] = miss_w[i];
+                    }
+                    h_gpu_miss_k_[1] = miss_k;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(miss_k) * sizeof(SlotUpdate),
+                                                  cudaMemcpyHostToDevice, copy_stream_));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[1], &hm, sizeof(Mxfp4MoeM1Desc),
+                                                  cudaMemcpyHostToDevice, copy_stream_));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(&d_gpu_miss_k_[1], &h_gpu_miss_k_[1], sizeof(int32_t),
+                                                  cudaMemcpyHostToDevice, copy_stream_));
+                    HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
+                    miss_dma_started = true;
+                }
+            }
+        }
+
         launch_mxfp4_quant_act_int8(d_x_f32, d_x_q_m1_, d_x_s_m1_, 1, L, compute_stream);
         bool y_initialized = add_to_y;
         if (hit_k > 0) {
@@ -8321,21 +8500,21 @@ void NemoChonkMoePool::finish_layer(
             h_gpu_miss_k_[0] = hit_k;
             HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[0], &hd, sizeof(Mxfp4MoeM1Desc),
                                           cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_gpu_miss_k_, &h_gpu_miss_k_[0], sizeof(int32_t),
+            HF_CUDA_CHECK(cudaMemcpyAsync(&d_gpu_miss_k_[0], &h_gpu_miss_k_[0], sizeof(int32_t),
                                           cudaMemcpyHostToDevice, compute_stream));
             launch_mxfp4_moe_w1_clamped_relu2_m1(
-                &d_m1_desc_[0], d_gpu_miss_k_, d_x_q_m1_, d_x_s_m1_, d_inter_m1_,
+                &d_m1_desc_[0], &d_gpu_miss_k_[0], d_x_q_m1_, d_x_s_m1_, d_inter_m1_,
                 hit_k, L, FF, cfg_.squared_relu_tanh_clamp_scale, compute_stream);
             if (w2_col_major_) {
                 launch_mxfp4_moe_w2_sparse_m1(
-                    &d_m1_desc_[0], d_gpu_miss_k_, d_inter_m1_, d_w2_part_m1_, d_y_out_f32,
+                    &d_m1_desc_[0], &d_gpu_miss_k_[0], d_inter_m1_, d_w2_part_m1_, d_y_out_f32,
                     hit_k, L, FF, compute_stream, y_initialized,
                     w2_sparsity_probe_ ? d_w2_sparsity_cnt_ : nullptr);
             } else {
                 launch_mxfp4_quant_act_int8_active(
-                    d_inter_m1_, d_inter_q_m1_, d_inter_s_m1_, d_gpu_miss_k_, hit_k, FF, compute_stream);
+                    d_inter_m1_, d_inter_q_m1_, d_inter_s_m1_, &d_gpu_miss_k_[0], hit_k, FF, compute_stream);
                 launch_mxfp4_moe_w2_accum_m1(
-                    &d_m1_desc_[0], d_gpu_miss_k_, d_inter_q_m1_, d_inter_s_m1_, d_y_out_f32,
+                    &d_m1_desc_[0], &d_gpu_miss_k_[0], d_inter_q_m1_, d_inter_s_m1_, d_y_out_f32,
                     hit_k, L, FF, compute_stream, y_initialized);
             }
             y_initialized = true;
@@ -8345,56 +8524,47 @@ void NemoChonkMoePool::finish_layer(
         }
 
         if (miss_k > 0) {
-            for (int i = 0; i < miss_k; ++i) {
-                const int e = miss_ids[i];
-                if (!ld.expert_in_ram[e]) {
-                    advise_expert_willneed(
-                        ld.mmap_w1_q[e], ld.w1_q_bytes,
-                        ld.mmap_w1_s[e], ld.w1_s_bytes,
-                        ld.mmap_w2_q[e], ld.w2_q_bytes,
-                        ld.mmap_w2_s[e], ld.w2_s_bytes);
+            if (!miss_dma_started) {
+                promote_wave_async(ld, miss_ids, nullptr, miss_k, active_mask.data(), 0,
+                                   miss_slots, &in_flight_since_clock_, compute_stream, h_slot_upd_);
+                Mxfp4MoeM1Desc& hm = h_m1_desc_[1];
+                for (int i = 0; i < miss_k; ++i) {
+                    const uint8_t* base = ld.vram_base + size_t(miss_slots[i]) * ld.packed_bytes;
+                    hm.w1_q[i] = base + ld.off_w1_q;
+                    hm.w1_s[i] = base + ld.off_w1_s;
+                    hm.w2_q[i] = base + ld.off_w2_q;
+                    hm.w2_s[i] = base + ld.off_w2_s;
+                    hm.w[i] = miss_w[i];
                 }
+                h_gpu_miss_k_[1] = miss_k;
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(miss_k) * sizeof(SlotUpdate),
+                                              cudaMemcpyHostToDevice, copy_stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[1], &hm, sizeof(Mxfp4MoeM1Desc),
+                                              cudaMemcpyHostToDevice, copy_stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(&d_gpu_miss_k_[1], &h_gpu_miss_k_[1], sizeof(int32_t),
+                                              cudaMemcpyHostToDevice, copy_stream_));
+                HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
             }
-            int miss_slots[16];
-            promote_wave_async(ld, miss_ids, nullptr, miss_k, active_mask.data(), 0,
-                               miss_slots, &in_flight_since_clock_, compute_stream, h_slot_upd_);
-            HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_, copy_stream_));
             HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_dma_done_, 0));
 
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_, size_t(miss_k) * sizeof(SlotUpdate),
-                                          cudaMemcpyHostToDevice, compute_stream));
             nemochonk_moe_update_slot_map_kernel<<<1, 32, 0, compute_stream>>>(
                 d_expert_to_slot_ + size_t(layer_idx) * size_t(max_num_experts_),
                 reinterpret_cast<const SlotUpdateDev*>(d_slot_upd_), miss_k, E);
             HF_CUDA_CHECK(cudaPeekAtLastError());
 
-            Mxfp4MoeM1Desc& hm = h_m1_desc_[1];
-            for (int i = 0; i < miss_k; ++i) {
-                const uint8_t* base = ld.vram_base + size_t(miss_slots[i]) * ld.packed_bytes;
-                hm.w1_q[i] = base + ld.off_w1_q;
-                hm.w1_s[i] = base + ld.off_w1_s;
-                hm.w2_q[i] = base + ld.off_w2_q;
-                hm.w2_s[i] = base + ld.off_w2_s;
-                hm.w[i] = miss_w[i];
-            }
-            h_gpu_miss_k_[1] = miss_k;
-            HF_CUDA_CHECK(cudaMemcpyAsync(&d_m1_desc_[1], &hm, sizeof(Mxfp4MoeM1Desc),
-                                          cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_gpu_miss_k_, &h_gpu_miss_k_[1], sizeof(int32_t),
-                                          cudaMemcpyHostToDevice, compute_stream));
             launch_mxfp4_moe_w1_clamped_relu2_m1(
-                &d_m1_desc_[1], d_gpu_miss_k_, d_x_q_m1_, d_x_s_m1_, d_inter_m1_,
+                &d_m1_desc_[1], &d_gpu_miss_k_[1], d_x_q_m1_, d_x_s_m1_, d_inter_m1_,
                 miss_k, L, FF, cfg_.squared_relu_tanh_clamp_scale, compute_stream);
             if (w2_col_major_) {
                 launch_mxfp4_moe_w2_sparse_m1(
-                    &d_m1_desc_[1], d_gpu_miss_k_, d_inter_m1_, d_w2_part_m1_, d_y_out_f32,
+                    &d_m1_desc_[1], &d_gpu_miss_k_[1], d_inter_m1_, d_w2_part_m1_, d_y_out_f32,
                     miss_k, L, FF, compute_stream, y_initialized,
                     w2_sparsity_probe_ ? d_w2_sparsity_cnt_ : nullptr);
             } else {
                 launch_mxfp4_quant_act_int8_active(
-                    d_inter_m1_, d_inter_q_m1_, d_inter_s_m1_, d_gpu_miss_k_, miss_k, FF, compute_stream);
+                    d_inter_m1_, d_inter_q_m1_, d_inter_s_m1_, &d_gpu_miss_k_[1], miss_k, FF, compute_stream);
                 launch_mxfp4_moe_w2_accum_m1(
-                    &d_m1_desc_[1], d_gpu_miss_k_, d_inter_q_m1_, d_inter_s_m1_, d_y_out_f32,
+                    &d_m1_desc_[1], &d_gpu_miss_k_[1], d_inter_q_m1_, d_inter_s_m1_, d_y_out_f32,
                     miss_k, L, FF, compute_stream, y_initialized);
             }
         }
@@ -8720,10 +8890,6 @@ void NemoChonkMoePool::finish_layer(
         return;
     }
 
-    if (!hits.empty()) {
-        run_expert_batch(hits.data(), hit_ptrs.data(), int(hits.size()));
-    }
-
     // 2. Partition misses into Tier-0 promotion (empty slots + hot misses) vs ping-pong staged waves
     int empty_slots = 0;
     for (int s = 0; s < ld.num_vram_slots; ++s) {
@@ -8750,6 +8916,24 @@ void NemoChonkMoePool::finish_layer(
     }
 
     const size_t max_prom_wave = std::min(size_t(WAVE_SLOTS), size_t(std::max(1, ld.num_vram_slots)));
+    bool bounce_busy[2] = {false, false};
+    ExpPtrs pre_stage_ptrs[WAVE_SLOTS];
+    bool pre_staged_wave0 = false;
+    if (!hits.empty() && !stage_misses.empty()) {
+        // Overlap wave-0 staging DMA into disjoint d_stage_vram_ directly with Tier-0 hit compute!
+        const size_t wave0 = std::min(size_t(WAVE_SLOTS), stage_misses.size());
+        uint8_t* stage_base = d_stage_vram_;
+        const bool used_b = stage_wave_async(
+            ld, stage_misses.data(), int(wave0), 0, stage_base, pre_stage_ptrs);
+        HF_CUDA_CHECK(cudaEventRecord(ev_bounce_done_[0], copy_stream_));
+        bounce_busy[0] = used_b;
+        pre_staged_wave0 = true;
+    }
+
+    if (!hits.empty()) {
+        run_expert_batch(hits.data(), hit_ptrs.data(), int(hits.size()));
+    }
+
     if (ld.pure_lru && !hits.empty()) {
         const size_t first_wave = std::min(max_prom_wave, promote_misses.size());
         if (promote_misses.empty() || int(hits.size()) + int(first_wave) > ld.num_vram_slots) {
@@ -8758,7 +8942,6 @@ void NemoChonkMoePool::finish_layer(
     }
 
     bool promoted_any = false;
-    bool bounce_busy[2] = {false, false};
     int wave_idx = 0;
 
     // 2a. Stream cold/bulk misses through ping-pong VRAM staging ring
@@ -8766,20 +8949,24 @@ void NemoChonkMoePool::finish_layer(
     for (size_t i = 0; i < stage_misses.size(); i += size_t(WAVE_SLOTS), ++wave_idx, ++staged_waves) {
         const size_t wave = std::min(size_t(WAVE_SLOTS), stage_misses.size() - i);
         const int half = staged_waves & 1;
-        if (bounce_busy[half]) {
-            HF_CUDA_CHECK(cudaEventSynchronize(ev_bounce_done_[half]));
-            bounce_busy[half] = false;
-        }
-        uint8_t* stage_base = d_stage_vram_ + size_t(half * WAVE_SLOTS) * max_packed_bytes_;
-        if (staged_waves >= 2) {
-            HF_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_stage_free_[half], 0));
-        }
         ExpPtrs wave_ptrs[WAVE_SLOTS];
-        const bool used_b = stage_wave_async(
-            ld, stage_misses.data() + i, int(wave), half * WAVE_SLOTS, stage_base, wave_ptrs);
-        HF_CUDA_CHECK(cudaEventRecord(ev_bounce_done_[half], copy_stream_));
+        if (staged_waves == 0 && pre_staged_wave0) {
+            std::memcpy(wave_ptrs, pre_stage_ptrs, wave * sizeof(ExpPtrs));
+        } else {
+            if (bounce_busy[half]) {
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_bounce_done_[half]));
+                bounce_busy[half] = false;
+            }
+            uint8_t* stage_base = d_stage_vram_ + size_t(half * WAVE_SLOTS) * max_packed_bytes_;
+            if (staged_waves >= 2) {
+                HF_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_stage_free_[half], 0));
+            }
+            const bool used_b = stage_wave_async(
+                ld, stage_misses.data() + i, int(wave), half * WAVE_SLOTS, stage_base, wave_ptrs);
+            HF_CUDA_CHECK(cudaEventRecord(ev_bounce_done_[half], copy_stream_));
+            bounce_busy[half] = used_b;
+        }
         HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_bounce_done_[half], 0));
-        bounce_busy[half] = used_b;
 
         run_expert_batch(stage_misses.data() + i, wave_ptrs, int(wave));
         HF_CUDA_CHECK(cudaEventRecord(ev_stage_free_[half], compute_stream));

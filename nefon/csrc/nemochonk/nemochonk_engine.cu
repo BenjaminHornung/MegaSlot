@@ -230,6 +230,133 @@ void launch_concat_pair_rows_f32(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+__global__ __launch_bounds__(1)
+void nemochonk_inc_i32_kernel(int32_t* p) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        p[0] += 1;
+    }
+}
+
+__device__ __forceinline__ float fp16_bits_to_f32_dev(uint16_t h) noexcept {
+    const uint32_t sign = (uint32_t(h) & 0x8000u) << 16;
+    const uint32_t exp = (uint32_t(h) >> 10) & 0x1Fu;
+    const uint32_t mant = uint32_t(h) & 0x3FFu;
+    uint32_t f_bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            f_bits = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 113;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x3FFu;
+            f_bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        f_bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f_bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return __uint_as_float(f_bits);
+}
+
+// Zero-sync device-side embedding lookup from mapped pinned host (or registered mmap) table.
+// dtype_code: 0 = BF16, 1 = F32, 2 = F16. Bit-identical to host lookup_embeddings_to_device().
+template <int DTYPE_CODE>
+__global__ __launch_bounds__(256)
+void nemochonk_embed_lookup_rows_kernel(
+    const void* __restrict__ emb,
+    const int32_t* __restrict__ d_tok_ids,
+    float* __restrict__ dst,
+    int H,
+    int row_elems,
+    int V)
+{
+    const int m = blockIdx.x;
+    int32_t tid = d_tok_ids[m];
+    if (tid < 0 || tid >= V) tid = 0;
+    float* out_row = dst + size_t(m) * size_t(H);
+    const size_t row_off = size_t(tid) * size_t(row_elems);
+
+    if constexpr (DTYPE_CODE == 0) {
+        const uint16_t* src_row = static_cast<const uint16_t*>(emb) + row_off;
+        if (((H & 7) == 0) &&
+            ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(out_row) & 15u) == 0u)) {
+            const uint4* src_v = reinterpret_cast<const uint4*>(src_row);
+            float4* out_v = reinterpret_cast<float4*>(out_row);
+            const int n8 = H >> 3;
+            for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+                const uint4 p = src_v[i];
+                float4 o0, o1;
+                o0.x = __uint_as_float((p.x & 0xFFFFu) << 16);
+                o0.y = __uint_as_float((p.x >> 16) << 16);
+                o0.z = __uint_as_float((p.y & 0xFFFFu) << 16);
+                o0.w = __uint_as_float((p.y >> 16) << 16);
+                o1.x = __uint_as_float((p.z & 0xFFFFu) << 16);
+                o1.y = __uint_as_float((p.z >> 16) << 16);
+                o1.z = __uint_as_float((p.w & 0xFFFFu) << 16);
+                o1.w = __uint_as_float((p.w >> 16) << 16);
+                out_v[2 * i]     = o0;
+                out_v[2 * i + 1] = o1;
+            }
+            return;
+        }
+        for (int d = threadIdx.x; d < H; d += blockDim.x) {
+            out_row[d] = __uint_as_float(uint32_t(src_row[d]) << 16);
+        }
+    } else if constexpr (DTYPE_CODE == 1) {
+        const float* src_row = static_cast<const float*>(emb) + row_off;
+        if (((H & 3) == 0) &&
+            ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(out_row) & 15u) == 0u)) {
+            const float4* src_v = reinterpret_cast<const float4*>(src_row);
+            float4* out_v = reinterpret_cast<float4*>(out_row);
+            const int n4 = H >> 2;
+            for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+                out_v[i] = src_v[i];
+            }
+            return;
+        }
+        for (int d = threadIdx.x; d < H; d += blockDim.x) {
+            out_row[d] = src_row[d];
+        }
+    } else {
+        const uint16_t* src_row = static_cast<const uint16_t*>(emb) + row_off;
+        for (int d = threadIdx.x; d < H; d += blockDim.x) {
+            out_row[d] = fp16_bits_to_f32_dev(src_row[d]);
+        }
+    }
+}
+
+void launch_embed_lookup_rows(
+    const void* d_emb,
+    const int32_t* d_tok_ids,
+    float* d_dst,
+    int M,
+    int H,
+    int row_elems,
+    int V,
+    int dtype_code,
+    cudaStream_t stream)
+{
+    if (!d_emb || !d_tok_ids || !d_dst || M <= 0 || H <= 0) return;
+    if (dtype_code == 0) {
+        nemochonk_embed_lookup_rows_kernel<0><<<M, 256, 0, stream>>>(
+            d_emb, d_tok_ids, d_dst, H, row_elems, V);
+    } else if (dtype_code == 1) {
+        nemochonk_embed_lookup_rows_kernel<1><<<M, 256, 0, stream>>>(
+            d_emb, d_tok_ids, d_dst, H, row_elems, V);
+    } else {
+        nemochonk_embed_lookup_rows_kernel<2><<<M, 256, 0, stream>>>(
+            d_emb, d_tok_ids, d_dst, H, row_elems, V);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 struct SessionHeader {
     uint64_t magic;
     uint32_t version;
@@ -413,9 +540,17 @@ void NemoChonkEngine::destroy_mtp_graphs() {
             (void)cudaGraphExecDestroy(mtp_draft_graph_[i]);
             mtp_draft_graph_[i] = nullptr;
         }
+        for (int k = 0; k <= MAX_SPEC_K; ++k) {
+            if (mtp_chain_graph_[i][k]) {
+                (void)cudaGraphExecDestroy(mtp_chain_graph_[i][k]);
+                mtp_chain_graph_[i][k] = nullptr;
+            }
+        }
     }
     mtp_draft_graph_regime_ = -1;
     mtp_draft_graph_use_sl_ = false;
+    mtp_chain_graph_regime_ = -1;
+    mtp_chain_graph_use_sl_ = false;
 }
 
 void NemoChonkEngine::set_mtp_graphs_enabled(bool enabled) {
@@ -432,6 +567,8 @@ void NemoChonkEngine::destroy_verify_graphs() {
             verify_graph_[i] = nullptr;
         }
         verify_graph_regime_[i] = -1;
+        verify_graph_banned_tok_[i] = -2;
+        verify_graph_dev_emb_[i] = false;
     }
 }
 
@@ -479,6 +616,7 @@ void NemoChonkEngine::destroy_m1_graphs() {
         }
         m1_whole_graph_regime_[i] = -1;
         m1_whole_graph_banned_tok_[i] = -2;
+        m1_whole_graph_dev_emb_[i] = false;
     }
     m1_dsa_graph_regime_ = -1;
     destroy_mtp_graphs();
@@ -524,6 +662,9 @@ void NemoChonkEngine::release() {
     decensor_in_think_ = false;
 
     if (h_emb_buf_)       { (void)cudaFreeHost(h_emb_buf_); h_emb_buf_ = nullptr; }
+    if (h_tok_emb_pinned_) { (void)cudaFreeHost(h_tok_emb_pinned_); h_tok_emb_pinned_ = nullptr; }
+    if (tok_emb_reg_ptr_)  { (void)cudaHostUnregister(tok_emb_reg_ptr_); tok_emb_reg_ptr_ = nullptr; tok_emb_reg_bytes_ = 0; }
+    d_tok_emb_mapped_ = nullptr;
     if (h_mtp_emb_buf_)   { (void)cudaFreeHost(h_mtp_emb_buf_); h_mtp_emb_buf_ = nullptr; }
     if (h_dsa_kv_cache_)  { (void)cudaFreeHost(h_dsa_kv_cache_); h_dsa_kv_cache_ = nullptr; }
     if (h_mtp_kv_cache_)  { (void)cudaFreeHost(h_mtp_kv_cache_); h_mtp_kv_cache_ = nullptr; }
@@ -533,11 +674,15 @@ void NemoChonkEngine::release() {
     idx_int4_ = false;
     mtp_idx_k_row_bytes_ = 0;
     idx_score_rows_ = 0;
-    if (h_mtp_pos_)       { (void)cudaFreeHost(h_mtp_pos_); h_mtp_pos_ = nullptr; }
-    if (h_dsa_pos_)       { (void)cudaFreeHost(h_dsa_pos_); h_dsa_pos_ = nullptr; }
+    if (h_mtp_ctrl_)      { (void)cudaFreeHost(h_mtp_ctrl_); h_mtp_ctrl_ = nullptr; }
+    h_mtp_pos_ = nullptr;
+    if (h_dsa_ctrl_)      { (void)cudaFreeHost(h_dsa_ctrl_); h_dsa_ctrl_ = nullptr; }
+    h_dsa_pos_ = nullptr;
+    if (h_mtp_tok_ids_)   { (void)cudaFreeHost(h_mtp_tok_ids_); h_mtp_tok_ids_ = nullptr; }
     if (h_gdp_ring_slot_) { (void)cudaFreeHost(h_gdp_ring_slot_); h_gdp_ring_slot_ = nullptr; }
     if (h_verify_argmax_) { (void)cudaFreeHost(h_verify_argmax_); h_verify_argmax_ = nullptr; }
-    if (h_draft_pair_)    { (void)cudaFreeHost(h_draft_pair_); h_draft_pair_ = nullptr; }
+    if (h_draft_pairs_)   { (void)cudaFreeHost(h_draft_pairs_); h_draft_pairs_ = nullptr; }
+    h_draft_pair_ = nullptr;
     if (h_sample_out_)    { (void)cudaFreeHost(h_sample_out_); h_sample_out_ = nullptr; }
     if (h_sl_ema_pinned_) { (void)cudaFreeHost(h_sl_ema_pinned_); h_sl_ema_pinned_ = nullptr; }
     if (h_sl_ids_pinned_) { (void)cudaFreeHost(h_sl_ids_pinned_); h_sl_ids_pinned_ = nullptr; }
@@ -575,6 +720,7 @@ void NemoChonkEngine::release() {
 
     tok_emb_ptr_ = nullptr;
     tok_emb_dtype_.clear();
+    tok_emb_dtype_code_ = 0;
     tok_emb_wide_ = false;
     cur_pos_ = 0;
     mtp_kv_pos_ = 0;
@@ -587,6 +733,8 @@ void NemoChonkEngine::release() {
     max_seq_len_ = 0;
     m1_graph_launches_ = 0;
     mtp_graph_launches_ = 0;
+    mtp_chain_launches_ = 0;
+    mtp_chain_k_ = 0;
     verify_graph_launches_ = 0;
     use_mtp_graphs_ = false;
     use_verify_graphs_ = false;
@@ -607,9 +755,15 @@ void NemoChonkEngine::release() {
     d_q4_argmax_vals_ = nullptr;
     d_q4_argmax_idx_ = nullptr;
     d_q4_argmax_sumexp_ = nullptr;
+    d_draft_pairs_ = nullptr;
     d_draft_pair_ = nullptr;
+    d_mtp_ctrl_ = nullptr;
+    d_mtp_tok_in_ = nullptr;
     d_mtp_pos_ = nullptr;
+    d_dsa_ctrl_ = nullptr;
     d_dsa_pos_ = nullptr;
+    d_dsa_toks_ = nullptr;
+    d_mtp_tok_ids_ = nullptr;
     d_sample_draft_ids_ = nullptr;
     d_sample_out_ = nullptr;
     spec_min_ = 0.30f;
@@ -1375,24 +1529,81 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     arena_.init(opt.device_id, arena_bytes, driver_headroom_bytes);
 
     // 1. Token embeddings remain in Host RAM (mmap via SafetensorsLoader)
+    //    Optionally expose a zero-copy mapped device pointer so MTP, M=1, and Verify graphs
+    //    perform device-side embedding lookup with ZERO CPU loop and ZERO H2D embedding copy!
     {
         const auto& te = st_.get_info("tok_embeddings.weight");
         tok_emb_ptr_ = st_.raw_ptr("tok_embeddings.weight");
         tok_emb_dtype_ = te.dtype;
+        tok_emb_dtype_code_ = (te.dtype == "BF16") ? 0 : ((te.dtype == "F32") ? 1 : 2);
         tok_emb_wide_ = (te.shape.size() >= 2 && te.shape[1] == cfg_.residual_dim());
-        if (tok_emb_ptr_ && te.nbytes > 0) {
+
+        const bool want_mapped_emb =
+            !tok_emb_wide_ &&
+            resolve_bool_env("NEFON_NEMOCHONK_MAPPED_EMB", true);
+        if (want_mapped_emb && tok_emb_ptr_ && te.nbytes > 0) {
+            // Fast path A: zero-extra-RAM in-place read-only mapping (CUDA / Linux KFD)
+            const uintptr_t a = reinterpret_cast<uintptr_t>(tok_emb_ptr_);
+            const uintptr_t al = a & ~uintptr_t(4095);
+            const size_t reg_len = (te.nbytes + size_t(a - al) + 4095ULL) & ~4095ULL;
+            if (cudaHostRegister(reinterpret_cast<void*>(al), reg_len,
+                                 cudaHostRegisterMapped | cudaHostRegisterReadOnly) == cudaSuccess) {
+                void* d_base = nullptr;
+                if (cudaHostGetDevicePointer(&d_base, reinterpret_cast<void*>(al), 0) == cudaSuccess && d_base != nullptr) {
+                    tok_emb_reg_ptr_ = reinterpret_cast<void*>(al);
+                    tok_emb_reg_bytes_ = reg_len;
+                    d_tok_emb_mapped_ = static_cast<const uint8_t*>(d_base) + size_t(a - al);
+                } else {
+                    (void)cudaGetLastError();
+                    (void)cudaHostUnregister(reinterpret_cast<void*>(al));
+                }
+            } else {
+                (void)cudaGetLastError();
+            }
+
+            // Fast path B: pinned mapped host copy (WSL2 /dev/dxg rejects hostRegister on mmap; capped at 2.5 GiB)
+            if (!d_tok_emb_mapped_ && te.nbytes <= (2560ULL << 20)) {
+                void* hp = nullptr;
+                if (cudaHostAlloc(&hp, te.nbytes, cudaHostAllocMapped) == cudaSuccess && hp != nullptr) {
+                    std::memcpy(hp, tok_emb_ptr_, te.nbytes);
+                    void* d_ptr = nullptr;
+                    if (cudaHostGetDevicePointer(&d_ptr, hp, 0) == cudaSuccess && d_ptr != nullptr) {
+                        h_tok_emb_pinned_ = hp;
+                        d_tok_emb_mapped_ = d_ptr;
+                    } else {
+                        (void)cudaGetLastError();
+                        (void)cudaFreeHost(hp);
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+
+        if (!d_tok_emb_mapped_ && tok_emb_ptr_ && te.nbytes > 0) {
             const uintptr_t a = reinterpret_cast<uintptr_t>(tok_emb_ptr_);
             const uintptr_t al = a & ~uintptr_t(4095);
             (void)madvise(reinterpret_cast<void*>(al), te.nbytes + size_t(a - al), MADV_RANDOM);
         }
+        if (d_tok_emb_mapped_) {
+            std::fprintf(stderr,
+                "[nemochonk] Zero-sync mapped tok_embeddings enabled (%s, %.1f MiB, mode=%s)\n",
+                tok_emb_dtype_.c_str(), double(te.nbytes) / (1024.0 * 1024.0),
+                tok_emb_reg_ptr_ ? "mmap-register" : "pinned-mapped");
+            std::fflush(stderr);
+        }
     }
     const size_t emb_row_elems = tok_emb_wide_ ? size_t(cfg_.residual_dim()) : size_t(cfg_.dim);
     HF_CUDA_CHECK(cudaHostAlloc(&h_emb_buf_, size_t(max_chunk_) * emb_row_elems * sizeof(float), cudaHostAllocDefault));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_mtp_pos_, sizeof(int32_t), cudaHostAllocDefault));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_dsa_pos_, sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_mtp_ctrl_, 2 * sizeof(int32_t), cudaHostAllocDefault));
+    h_mtp_pos_ = h_mtp_ctrl_ + 1;
+    HF_CUDA_CHECK(cudaHostAlloc(&h_dsa_ctrl_, size_t(MAX_SPEC_K + 2) * sizeof(int32_t), cudaHostAllocDefault));
+    h_dsa_pos_ = h_dsa_ctrl_;
+    HF_CUDA_CHECK(cudaHostAlloc(&h_mtp_tok_ids_, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_gdp_ring_slot_, sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_verify_argmax_, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), cudaHostAllocDefault));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_draft_pair_, 2 * sizeof(uint32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_draft_pairs_, size_t(2 * MAX_SPEC_K) * sizeof(uint32_t), cudaHostAllocDefault));
+    h_draft_pair_ = h_draft_pairs_;
     HF_CUDA_CHECK(cudaHostAlloc(&h_sample_out_, size_t(MAX_SPEC_K + 1) * sizeof(GpuSampleRowOut), cudaHostAllocDefault));
 
     // 2. Upload Top-Level & Block Dense Weights
@@ -1946,13 +2157,17 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     d_logits_           = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1) * size_t(cfg_.vocab_size), "logits");
     d_argmax_scratch_   = arena_.alloc_typed<float>(argmax_sc_floats, "argmax_scratch");
     d_argmax_           = arena_.alloc_typed<int32_t>(MAX_SPEC_K + 1, "argmax");
-    d_draft_pair_       = arena_.alloc_typed<uint32_t>(2, "draft_argmax_prob_pair");
-    d_dsa_pos_          = arena_.alloc_typed<int32_t>(1, "dsa_past_len");
+    d_draft_pairs_      = arena_.alloc_typed<uint32_t>(size_t(2 * MAX_SPEC_K), "draft_argmax_prob_pairs");
+    d_draft_pair_       = d_draft_pairs_;
+    d_dsa_ctrl_         = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 2), "dsa_ctrl");
+    d_dsa_pos_          = d_dsa_ctrl_;
+    d_dsa_toks_         = d_dsa_ctrl_ + 1;
     d_sample_draft_ids_ = arena_.alloc_typed<int32_t>(MAX_SPEC_K, "sample_draft_ids");
     d_sample_out_       = arena_.alloc_typed<GpuSampleRowOut>(MAX_SPEC_K + 1, "sample_out");
-    d_mtp_pos_          = (max_chunk_ >= 2)
-        ? reinterpret_cast<int32_t*>(d_mixed_ + size_t(H))
-        : arena_.alloc_typed<int32_t>(1, "mtp_draft_kv_pos");
+    d_mtp_ctrl_         = arena_.alloc_typed<int32_t>(2, "mtp_draft_ctrl");
+    d_mtp_tok_in_       = d_mtp_ctrl_;
+    d_mtp_pos_          = d_mtp_ctrl_ + 1;
+    d_mtp_tok_ids_      = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 1), "mtp_kv_tok_ids");
     if (w_output_.is_q4) {
         const size_t q4_sc = static_cast<size_t>(std::max(1, q4_trunk_argmax_scratch_elems(w_output_.rows)));
         d_q4_argmax_vals_   = arena_.alloc_typed<float>(q4_sc, "q4_argmax_vals");
@@ -2171,6 +2386,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     use_m1_graphs_ = (std::getenv("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
     const bool mtp_default_graphs = use_m1_graphs_ && (!mtp_has_moe_experts || moe_pool_.is_full_vram_exl3());
     use_mtp_graphs_ = use_m1_graphs_ && resolve_bool_env("NEFON_NEMOCHONK_MTP_GRAPHS", mtp_default_graphs);
+    mtp_chain_k_ = std::clamp(resolve_int_env("NEFON_NEMOCHONK_MTP_CHAIN_K", 0), 0, MAX_SPEC_K);
     const bool verify_default_graphs =
         use_m1_graphs_ && (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3());
     use_verify_graphs_ = use_m1_graphs_ && resolve_bool_env("NEFON_NEMOCHONK_VERIFY_GRAPHS", verify_default_graphs);
@@ -2182,6 +2398,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     for (int i = 0; i < MAX_SPEC_K + 2; ++i) {
         verify_graph_[i] = nullptr;
         verify_graph_regime_[i] = -1;
+        verify_graph_banned_tok_[i] = -2;
+        verify_graph_dev_emb_[i] = false;
     }
 
     h_logits_.resize(size_t(cfg_.vocab_size), 0.0f);
@@ -2953,11 +3171,49 @@ void NemoChonkEngine::forward_chunk(
         }
         set_decensor_think_mode(next_think);
     }
-    lookup_embeddings_to_device(tokens, M, d_mixed_);
-
     static const bool dbg_blocks = (std::getenv("NEFON_NEMOCHONK_DEBUG_BLOCKS") && std::string(std::getenv("NEFON_NEMOCHONK_DEBUG_BLOCKS")) == "1");
     static int dbg_calls = 0;
     const bool do_dbg = dbg_blocks && (dbg_calls++ < 2);
+
+    const int H = cfg_.dim;
+    const int R_RES = cfg_.num_residuals;
+    const int sh_ff = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
+    const int n_blocks = cfg_.num_blocks;
+    const bool use_graphs = (M == 1) && use_m1_graphs_;
+    const bool fuse_graph_ac = use_graphs && fuse_graph_ac_;
+
+    // Whole-Pass M=1 Full-VRAM Graph Capture (1 single graph launch for embed + all 40 blocks + LM-head!)
+    // Eliminates ~70 separate graph launches + 56 host MoE hooks + host embed loop per M=1 step on full-VRAM EXL3.
+    static const bool env_m1_whole_graph = resolve_bool_env("NEFON_NEMOCHONK_M1_WHOLE_GRAPH", true);
+    const bool can_m1_whole_graph =
+        env_m1_whole_graph &&
+        (M == 1) && use_graphs &&
+        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3()) &&
+        compute_logits && !all_token_logits &&
+        (cancel_check == nullptr) && !do_dbg &&
+        (d_dsa_pos_ != nullptr) && (h_dsa_pos_ != nullptr);
+
+    // Whole-Pass M=2..7 Verify Graph Capture (full-VRAM EXL3 / non-MoE)
+    const bool straddles_dsa_topk =
+        (cfg_.num_dsa_layers > 0 && past_len < cfg_.dsa_topk && past_len + M > cfg_.dsa_topk);
+    const bool can_verify_graph =
+        (M >= 2 && M <= MAX_SPEC_K + 1) &&
+        use_verify_graphs_ &&
+        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3()) &&
+        save_spec_hist && compute_logits && all_token_logits &&
+        (cancel_check == nullptr) && !do_dbg && !straddles_dsa_topk &&
+        (d_dsa_pos_ != nullptr) && (h_dsa_pos_ != nullptr);
+
+    const bool use_dev_emb_in_graph =
+        (can_m1_whole_graph || can_verify_graph) &&
+        (d_tok_emb_mapped_ != nullptr) && !tok_emb_wide_ &&
+        (d_dsa_ctrl_ != nullptr) && (h_dsa_ctrl_ != nullptr) && (d_dsa_toks_ != nullptr) &&
+        (M <= MAX_SPEC_K + 1);
+
+    if (!use_dev_emb_in_graph) {
+        lookup_embeddings_to_device(tokens, M, d_mixed_);
+    }
+
     auto dbg_vec = [&](const char* tag, const float* d_ptr, int n) {
         if (!do_dbg || !d_ptr || n <= 0) return;
         std::vector<float> tmp(static_cast<size_t>(n), 0.0f);
@@ -2975,24 +3231,6 @@ void NemoChonkEngine::forward_chunk(
         std::fflush(stderr);
     };
     if (do_dbg) dbg_vec("init_streams[0]", d_streams_, cfg_.dim * cfg_.num_residuals);
-
-    const int H = cfg_.dim;
-    const int R_RES = cfg_.num_residuals;
-    const int sh_ff = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
-    const int n_blocks = cfg_.num_blocks;
-    const bool use_graphs = (M == 1) && use_m1_graphs_;
-    const bool fuse_graph_ac = use_graphs && fuse_graph_ac_;
-
-    // Whole-Pass M=1 Full-VRAM Graph Capture (1 single graph launch for all 40 blocks + LM-head!)
-    // Eliminates ~70 separate graph launches + 56 host MoE hooks per M=1 step on full-VRAM EXL3.
-    static const bool env_m1_whole_graph = resolve_bool_env("NEFON_NEMOCHONK_M1_WHOLE_GRAPH", true);
-    const bool can_m1_whole_graph =
-        env_m1_whole_graph &&
-        (M == 1) && use_graphs &&
-        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3()) &&
-        compute_logits && !all_token_logits &&
-        (cancel_check == nullptr) && !do_dbg &&
-        (d_dsa_pos_ != nullptr) && (h_dsa_pos_ != nullptr);
 
     if (can_m1_whole_graph) {
         // Populate MTP KV cache using the PREVIOUS step's d_last_trunk_hidden_ BEFORE
@@ -3013,11 +3251,22 @@ void NemoChonkEngine::forward_chunk(
         const int m1_regime = (m1_sparse ? (m1_hist11 ? 3 : 2) : ((m1_splits > 1) ? 1 : 0)) | (m1_splits << 4);
 
         warmup_dsa_fast_scratch(stream_);
-        *h_dsa_pos_ = static_cast<int32_t>(past_len);
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_dsa_pos_, h_dsa_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        if (use_dev_emb_in_graph) {
+            int64_t tid = tokens[0];
+            if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
+            h_dsa_ctrl_[0] = static_cast<int32_t>(past_len);
+            h_dsa_ctrl_[1] = static_cast<int32_t>(tid);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_dsa_ctrl_, h_dsa_ctrl_, 2 * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream_));
+        } else {
+            *h_dsa_pos_ = static_cast<int32_t>(past_len);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_dsa_pos_, h_dsa_pos_, sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream_));
+        }
 
         if ((m1_whole_graph_regime_[slot] != m1_regime ||
-             m1_whole_graph_banned_tok_[slot] != greedy_banned_tok_) &&
+             m1_whole_graph_banned_tok_[slot] != greedy_banned_tok_ ||
+             m1_whole_graph_dev_emb_[slot] != use_dev_emb_in_graph) &&
             m1_whole_graph_[slot] != nullptr) {
             (void)cudaGraphExecDestroy(m1_whole_graph_[slot]);
             m1_whole_graph_[slot] = nullptr;
@@ -3025,6 +3274,12 @@ void NemoChonkEngine::forward_chunk(
         if (!m1_whole_graph_[slot]) {
             cudaGraph_t g = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+            if (use_dev_emb_in_graph) {
+                launch_embed_lookup_rows(
+                    d_tok_emb_mapped_, d_dsa_toks_, d_mixed_, 1, H, H,
+                    cfg_.vocab_size, tok_emb_dtype_code_, stream_);
+                launch_wide_res_init(d_mixed_, d_streams_, 1, H, R_RES, stream_);
+            }
             if (n_blocks > 0) {
                 const auto& b0 = blocks_[0];
                 launch_wide_res_read_rmsnorm(
@@ -3109,6 +3364,7 @@ void NemoChonkEngine::forward_chunk(
             HF_CUDA_CHECK(cudaGraphDestroy(g));
             m1_whole_graph_regime_[slot] = m1_regime;
             m1_whole_graph_banned_tok_[slot] = greedy_banned_tok_;
+            m1_whole_graph_dev_emb_[slot] = use_dev_emb_in_graph;
         }
         HF_CUDA_CHECK(cudaGraphLaunch(m1_whole_graph_[slot], stream_));
         ++m1_graph_launches_;
@@ -3148,17 +3404,6 @@ void NemoChonkEngine::forward_chunk(
         return;
     }
 
-    // Whole-Pass M=2..7 Verify Graph Capture (full-VRAM EXL3 / non-MoE)
-    const bool straddles_dsa_topk =
-        (cfg_.num_dsa_layers > 0 && past_len < cfg_.dsa_topk && past_len + M > cfg_.dsa_topk);
-    const bool can_verify_graph =
-        (M >= 2 && M <= MAX_SPEC_K + 1) &&
-        use_verify_graphs_ &&
-        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3()) &&
-        save_spec_hist && compute_logits && all_token_logits &&
-        (cancel_check == nullptr) && !do_dbg && !straddles_dsa_topk &&
-        (d_dsa_pos_ != nullptr) && (h_dsa_pos_ != nullptr);
-
     if (can_verify_graph) {
         const bool v_sparse = (past_len + M > cfg_.dsa_topk);
         const bool v_hist11 = v_sparse && (past_len + M >= 2048);
@@ -3167,10 +3412,24 @@ void NemoChonkEngine::forward_chunk(
         const int v_regime = (v_sparse ? (v_hist11 ? 3 : 2) : ((v_mqa_splits > 1) ? 1 : 0)) | (v_mqa_splits << 4);
 
         warmup_dsa_fast_scratch(stream_);
-        *h_dsa_pos_ = static_cast<int32_t>(past_len);
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_dsa_pos_, h_dsa_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        if (use_dev_emb_in_graph) {
+            h_dsa_ctrl_[0] = static_cast<int32_t>(past_len);
+            for (int m = 0; m < M; ++m) {
+                int64_t tid = tokens[m];
+                if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
+                h_dsa_ctrl_[1 + m] = static_cast<int32_t>(tid);
+            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_dsa_ctrl_, h_dsa_ctrl_, size_t(M + 1) * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream_));
+        } else {
+            *h_dsa_pos_ = static_cast<int32_t>(past_len);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_dsa_pos_, h_dsa_pos_, sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream_));
+        }
 
-        if ((verify_graph_regime_[M] != v_regime || verify_graph_banned_tok_[M] != greedy_banned_tok_) &&
+        if ((verify_graph_regime_[M] != v_regime ||
+             verify_graph_banned_tok_[M] != greedy_banned_tok_ ||
+             verify_graph_dev_emb_[M] != use_dev_emb_in_graph) &&
             verify_graph_[M] != nullptr) {
             (void)cudaGraphExecDestroy(verify_graph_[M]);
             verify_graph_[M] = nullptr;
@@ -3178,6 +3437,12 @@ void NemoChonkEngine::forward_chunk(
         if (!verify_graph_[M]) {
             cudaGraph_t g = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+            if (use_dev_emb_in_graph) {
+                launch_embed_lookup_rows(
+                    d_tok_emb_mapped_, d_dsa_toks_, d_mixed_, M, H, H,
+                    cfg_.vocab_size, tok_emb_dtype_code_, stream_);
+                launch_wide_res_init(d_mixed_, d_streams_, M, H, R_RES, stream_);
+            }
             if (n_blocks > 0) {
                 const auto& b0 = blocks_[0];
                 launch_wide_res_read_rmsnorm(
@@ -3231,6 +3496,7 @@ void NemoChonkEngine::forward_chunk(
             HF_CUDA_CHECK(cudaGraphDestroy(g));
             verify_graph_regime_[M] = v_regime;
             verify_graph_banned_tok_[M] = greedy_banned_tok_;
+            verify_graph_dev_emb_[M] = use_dev_emb_in_graph;
         }
         HF_CUDA_CHECK(cudaGraphLaunch(verify_graph_[M], stream_));
         ++verify_graph_launches_;
@@ -4190,24 +4456,40 @@ void NemoChonkEngine::populate_mtp_kv_batch(
         const int B = std::min(batch_cap, total - off);
         const int kv_pos = start_kv_pos + off;
 
-        for (int m = 0; m < B; ++m) {
-            int64_t tid = tokens[off + m];
-            if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
-            float* dst = h_mtp_emb_buf_ + size_t(m) * size_t(H);
-            if (tok_emb_dtype_ == "BF16") {
-                const uint16_t* src = static_cast<const uint16_t*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
-                for (int i = 0; i < H; ++i) dst[i] = nemochonk_bf16_bits_to_f32(src[i]);
-            } else if (tok_emb_dtype_ == "F32") {
-                const float* src = static_cast<const float*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
-                std::memcpy(dst, src, size_t(H) * sizeof(float));
-            } else {
-                const uint16_t* src = static_cast<const uint16_t*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
-                for (int i = 0; i < H; ++i) dst[i] = fp16_bits_to_f32(src[i]);
+        if (d_tok_emb_mapped_ != nullptr && !tok_emb_wide_ &&
+            d_mtp_tok_ids_ != nullptr && h_mtp_tok_ids_ != nullptr &&
+            B <= (MAX_SPEC_K + 1) && off == 0) {
+            for (int m = 0; m < B; ++m) {
+                int64_t tid = tokens[off + m];
+                if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
+                h_mtp_tok_ids_[m] = static_cast<int32_t>(tid);
             }
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_mtp_tok_ids_, h_mtp_tok_ids_, size_t(B) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, stream_));
+            launch_embed_lookup_rows(
+                d_tok_emb_mapped_, d_mtp_tok_ids_, d_sc_in_, B, H, row_elems,
+                cfg_.vocab_size, tok_emb_dtype_code_, stream_);
+        } else {
+            for (int m = 0; m < B; ++m) {
+                int64_t tid = tokens[off + m];
+                if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
+                float* dst = h_mtp_emb_buf_ + size_t(m) * size_t(H);
+                if (tok_emb_dtype_ == "BF16") {
+                    const uint16_t* src = static_cast<const uint16_t*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
+                    for (int i = 0; i < H; ++i) dst[i] = nemochonk_bf16_bits_to_f32(src[i]);
+                } else if (tok_emb_dtype_ == "F32") {
+                    const float* src = static_cast<const float*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
+                    std::memcpy(dst, src, size_t(H) * sizeof(float));
+                } else {
+                    const uint16_t* src = static_cast<const uint16_t*>(tok_emb_ptr_) + size_t(tid) * size_t(row_elems);
+                    for (int i = 0; i < H; ++i) dst[i] = fp16_bits_to_f32(src[i]);
+                }
+            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_sc_in_, h_mtp_emb_buf_, size_t(B) * size_t(H) * sizeof(float),
+                cudaMemcpyHostToDevice, stream_));
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_sc_in_, h_mtp_emb_buf_, size_t(B) * size_t(H) * sizeof(float),
-            cudaMemcpyHostToDevice, stream_));
 
         const float* h_slice = d_h_prev + size_t(off) * size_t(H);
         const float* e_normed = d_sc_in_;
@@ -4411,7 +4693,8 @@ int NemoChonkEngine::draft_mtp(
     }
 
     auto emit_mtp_step_body = [&](int g_idx, int kv_pos_eager, bool graph_mode,
-                                  bool sparse_mode, bool use_hist11, int mqa_splits) {
+                                  bool sparse_mode, bool use_hist11, int mqa_splits,
+                                  uint32_t* d_pair_out) {
         const float* h_prev = (g_idx == 0) ? d_last_trunk_hidden_ : d_mtp_hidden_;
         if (mtp_.norm_e) {
             launch_rmsnorm_f32(d_mixed_, mtp_.norm_e, d_mtp_cat_, 1, H, cfg_.norm_eps, stream_);
@@ -4638,8 +4921,8 @@ int NemoChonkEngine::draft_mtp(
         launch_vec_add_f32(d_mtp_res_, d_sublayer_y_, d_mtp_res_, size_t(H), stream_);
         launch_rmsnorm_f32(d_mtp_res_, mtp_.norm, d_mtp_hidden_, 1, H, cfg_.norm_eps, stream_);
 
-        int32_t* d_tok_out  = reinterpret_cast<int32_t*>(d_draft_pair_);
-        float*   d_prob_out = reinterpret_cast<float*>(d_draft_pair_ + 1);
+        int32_t* d_tok_out  = reinterpret_cast<int32_t*>(d_pair_out);
+        float*   d_prob_out = reinterpret_cast<float*>(d_pair_out + 1);
 
         if (mtp_nanospec_.valid()) {
             launch_nemochonk_mtp_nanospec_argmax(
@@ -4682,7 +4965,178 @@ int NemoChonkEngine::draft_mtp(
         }
     };
 
+    struct DraftOutPair {
+        int32_t tok;
+        float   prob;
+    };
     float cum_prob = 1.0f;
+    // Returns: 1 = continue drafting, 0 = break (keep current drafts), -1 = abort with 0 drafts.
+    auto process_draft_pair = [&](int d, const DraftOutPair& pair) -> int {
+        last_draft_prob_ = pair.prob;
+        if (d == 0) {
+            last_draft_d0_tok_ = pair.tok;
+            last_draft_d0_prob_ = pair.prob;
+        }
+        cum_prob *= pair.prob;
+
+        if (spec_min_ > 0.0f) {
+            if (d == 0) {
+                if (pair.prob < spec_min_) {
+                    return -1;
+                }
+                out_draft_ids.push_back(static_cast<int64_t>(pair.tok));
+                if (d + 1 >= k_steps || pair.prob < spec_chain1_) {
+                    return 0;
+                }
+            } else if (d < 3) {
+                if (pair.prob < spec_chain2_) {
+                    return 0;
+                }
+                out_draft_ids.push_back(static_cast<int64_t>(pair.tok));
+                if (d + 1 >= k_steps) {
+                    return 0;
+                }
+                if (d == 1) {
+                    if (pair.prob < spec_chain1_) return 0;
+                } else {
+                    // AdaEDL burst beyond K=3: continue to K=4 only on high cumulative confidence!
+                    if (pair.prob < 0.78f || cum_prob < 0.48f) return 0;
+                }
+            } else {
+                // AdaEDL deep chain (d = 3, 4, 5 -> K = 4, 5, 6): keep only confident continuations
+                if (pair.prob < 0.65f) {
+                    return 0;
+                }
+                out_draft_ids.push_back(static_cast<int64_t>(pair.tok));
+                if (d + 1 >= k_steps) {
+                    return 0;
+                }
+                const float next_p_min = (d == 3) ? 0.82f : 0.85f;
+                const float next_c_min = (d == 3) ? 0.42f : 0.36f;
+                if (pair.prob < next_p_min || cum_prob < next_c_min) {
+                    return 0;
+                }
+            }
+        } else {
+            out_draft_ids.push_back(static_cast<int64_t>(pair.tok));
+        }
+        return 1;
+    };
+
+    const bool can_mtp_chain_graph =
+        can_mtp_graph &&
+        (d_tok_emb_mapped_ != nullptr) && !tok_emb_wide_ &&
+        (d_mtp_ctrl_ != nullptr) && (h_mtp_ctrl_ != nullptr) &&
+        (d_mtp_tok_in_ != nullptr) && (d_draft_pairs_ != nullptr) && (h_draft_pairs_ != nullptr);
+
+    if (can_mtp_chain_graph) {
+        const int row_elems = H;
+        const int chunk_k = (mtp_chain_k_ > 0)
+            ? std::clamp(mtp_chain_k_, 1, k_steps)
+            : ((spec_min_ <= 0.0f) ? k_steps : std::min(k_steps, 3));
+
+        auto regime_for_pos = [&](int kvp, bool& sp, bool& h11, int& spl) -> int {
+            sp = (kvp + 1 > topk);
+            h11 = sp && (kvp + 1 >= 2048);
+            const int est_sel = sp ? topk : (kvp + 1);
+            spl = compute_dsa_mqa_splits_bucketed(est_sel, 1, D, n_heads);
+            return (sp ? (h11 ? 3 : 2) : ((spl > 1) ? 1 : 0)) | (spl << 4);
+        };
+
+        for (int d0 = 0; d0 < k_steps; ) {
+            bool sp0 = false, h11_0 = false;
+            int spl0 = 1;
+            const int kvp0 = mtp_kv_pos_ + d0;
+            const int r0 = regime_for_pos(kvp0, sp0, h11_0, spl0);
+
+            int max_len = std::min(chunk_k, k_steps - d0);
+            int len = 1;
+            while (len < max_len) {
+                bool spn = false, h11_n = false;
+                int spln = 1;
+                if (regime_for_pos(kvp0 + len, spn, h11_n, spln) != r0) break;
+                ++len;
+            }
+
+            if (r0 != mtp_chain_graph_regime_ || use_sl != mtp_chain_graph_use_sl_) {
+                for (int i = 0; i < 2; ++i) {
+                    for (int k = 0; k <= MAX_SPEC_K; ++k) {
+                        if (mtp_chain_graph_[i][k]) {
+                            (void)cudaGraphExecDestroy(mtp_chain_graph_[i][k]);
+                            mtp_chain_graph_[i][k] = nullptr;
+                        }
+                    }
+                }
+                mtp_chain_graph_regime_ = r0;
+                mtp_chain_graph_use_sl_ = use_sl;
+            }
+
+            const int64_t tok0 = (d0 == 0) ? last_token : out_draft_ids[size_t(d0 - 1)];
+            int64_t tid0 = tok0;
+            if (tid0 < 0 || tid0 >= cfg_.vocab_size) tid0 = 0;
+            h_mtp_ctrl_[0] = static_cast<int32_t>(tid0);
+            h_mtp_ctrl_[1] = static_cast<int32_t>(kvp0);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctrl_, h_mtp_ctrl_, 2 * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream_));
+
+            const int is_cont = (d0 == 0) ? 0 : 1;
+            if (!mtp_chain_graph_[is_cont][len]) {
+                cudaGraph_t g = nullptr;
+                HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                for (int s = 0; s < len; ++s) {
+                    if (s > 0) {
+                        nemochonk_inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_);
+                        HF_CUDA_CHECK(cudaPeekAtLastError());
+                    }
+                    const int32_t* d_tok_src = (s == 0)
+                        ? d_mtp_tok_in_
+                        : reinterpret_cast<const int32_t*>(d_draft_pairs_ + size_t(2 * (s - 1)));
+                    launch_embed_lookup_rows(
+                        d_tok_emb_mapped_, d_tok_src, d_mixed_, 1, H, row_elems,
+                        cfg_.vocab_size, tok_emb_dtype_code_, stream_);
+                    emit_mtp_step_body(
+                        (is_cont == 0 && s == 0) ? 0 : 1, 0,
+                        /*graph_mode=*/true, sp0, h11_0, spl0,
+                        d_draft_pairs_ + size_t(2 * s));
+                }
+                HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                HF_CUDA_CHECK(cudaGraphInstantiate(&mtp_chain_graph_[is_cont][len], g, nullptr, nullptr, 0));
+                HF_CUDA_CHECK(cudaGraphDestroy(g));
+            }
+
+            HF_CUDA_CHECK(cudaGraphLaunch(mtp_chain_graph_[is_cont][len], stream_));
+            mtp_graph_launches_ += static_cast<uint64_t>(len);
+            ++mtp_chain_launches_;
+            if (mtp_has_moe_pool) {
+                for (int s = 0; s < len; ++s) {
+                    moe_pool_.record_m1_exl3_full_vram_stats();
+                }
+            }
+
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                h_draft_pairs_, d_draft_pairs_, size_t(len) * sizeof(DraftOutPair),
+                cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+            bool stop = false;
+            for (int s = 0; s < len; ++s) {
+                DraftOutPair pair = {0, 1.0f};
+                std::memcpy(&pair, h_draft_pairs_ + size_t(2 * s), sizeof(DraftOutPair));
+                const int rc = process_draft_pair(d0 + s, pair);
+                if (rc < 0) return 0;
+                if (rc == 0) {
+                    stop = true;
+                    break;
+                }
+            }
+            if (stop) break;
+            d0 += len;
+        }
+
+        last_draft_ids_ = out_draft_ids;
+        return static_cast<int>(out_draft_ids.size());
+    }
+
     for (int d = 0; d < k_steps; ++d) {
         const int64_t tok = (d == 0) ? last_token : out_draft_ids[size_t(d - 1)];
         const int kv_pos = mtp_kv_pos_ + d;
@@ -4709,27 +5163,24 @@ int NemoChonkEngine::draft_mtp(
             const int mqa_splits = compute_dsa_mqa_splits_bucketed(est_sel, 1, D, n_heads);
             const int regime = (sparse_mode ? (use_hist11 ? 3 : 2) : ((mqa_splits > 1) ? 1 : 0)) | (mqa_splits << 4);
             if (regime != mtp_draft_graph_regime_ || use_sl != mtp_draft_graph_use_sl_) {
-                destroy_mtp_graphs();
+                for (int i = 0; i < 2; ++i) {
+                    if (mtp_draft_graph_[i]) {
+                        (void)cudaGraphExecDestroy(mtp_draft_graph_[i]);
+                        mtp_draft_graph_[i] = nullptr;
+                    }
+                }
                 mtp_draft_graph_regime_ = regime;
                 mtp_draft_graph_use_sl_ = use_sl;
             }
-            // Pack kv_pos immediately after the H-float embedding row so ONE async H2D transfers both!
-            if (d_mtp_pos_ == reinterpret_cast<int32_t*>(d_mixed_ + size_t(H))) {
-                const int32_t pos_i32 = kv_pos;
-                std::memcpy(h_emb_buf_ + H, &pos_i32, sizeof(int32_t));
-                HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, h_emb_buf_, size_t(H + 1) * sizeof(float),
-                                              cudaMemcpyHostToDevice, stream_));
-            } else {
-                HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, h_emb_buf_, size_t(H) * sizeof(float),
-                                              cudaMemcpyHostToDevice, stream_));
-                *h_mtp_pos_ = kv_pos;
-                HF_CUDA_CHECK(cudaMemcpyAsync(d_mtp_pos_, h_mtp_pos_, sizeof(int32_t),
-                                              cudaMemcpyHostToDevice, stream_));
-            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, h_emb_buf_, size_t(H) * sizeof(float),
+                                          cudaMemcpyHostToDevice, stream_));
+            *h_mtp_pos_ = kv_pos;
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_mtp_pos_, h_mtp_pos_, sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream_));
             if (!mtp_draft_graph_[g_idx]) {
                 cudaGraph_t g = nullptr;
                 HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
-                emit_mtp_step_body(g_idx, kv_pos, /*graph_mode=*/true, sparse_mode, use_hist11, mqa_splits);
+                emit_mtp_step_body(g_idx, kv_pos, /*graph_mode=*/true, sparse_mode, use_hist11, mqa_splits, d_draft_pair_);
                 HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                 HF_CUDA_CHECK(cudaGraphInstantiate(&mtp_draft_graph_[g_idx], g, nullptr, nullptr, 0));
                 HF_CUDA_CHECK(cudaGraphDestroy(g));
@@ -4742,13 +5193,10 @@ int NemoChonkEngine::draft_mtp(
         } else {
             HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, h_emb_buf_, size_t(H) * sizeof(float),
                                           cudaMemcpyHostToDevice, stream_));
-            emit_mtp_step_body(g_idx, kv_pos, /*graph_mode=*/false, false, false, 1);
+            emit_mtp_step_body(g_idx, kv_pos, /*graph_mode=*/false, false, false, 1, d_draft_pair_);
         }
 
-        struct DraftOutPair {
-            int32_t tok;
-            float   prob;
-        } pair = {0, 1.0f};
+        DraftOutPair pair = {0, 1.0f};
         if (h_draft_pair_) {
             HF_CUDA_CHECK(cudaMemcpyAsync(h_draft_pair_, d_draft_pair_, sizeof(DraftOutPair),
                                           cudaMemcpyDeviceToHost, stream_));
@@ -4759,54 +5207,9 @@ int NemoChonkEngine::draft_mtp(
                                           cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
-        last_draft_prob_ = pair.prob;
-        if (d == 0) {
-            last_draft_d0_tok_ = pair.tok;
-            last_draft_d0_prob_ = pair.prob;
-        }
-        cum_prob *= pair.prob;
-
-        if (spec_min_ > 0.0f) {
-            if (d == 0) {
-                if (pair.prob < spec_min_) {
-                    return 0;
-                }
-                out_draft_ids.push_back(static_cast<int64_t>(pair.tok));
-                if (d + 1 >= k_steps || pair.prob < spec_chain1_) {
-                    break;
-                }
-            } else if (d < 3) {
-                if (pair.prob < spec_chain2_) {
-                    break;
-                }
-                out_draft_ids.push_back(static_cast<int64_t>(pair.tok));
-                if (d + 1 >= k_steps) {
-                    break;
-                }
-                if (d == 1) {
-                    if (pair.prob < spec_chain1_) break;
-                } else {
-                    // AdaEDL burst beyond K=3: continue to K=4 only on high cumulative confidence!
-                    if (pair.prob < 0.78f || cum_prob < 0.48f) break;
-                }
-            } else {
-                // AdaEDL deep chain (d = 3, 4, 5 -> K = 4, 5, 6): keep only confident continuations
-                if (pair.prob < 0.65f) {
-                    break;
-                }
-                out_draft_ids.push_back(static_cast<int64_t>(pair.tok));
-                if (d + 1 >= k_steps) {
-                    break;
-                }
-                const float next_p_min = (d == 3) ? 0.82f : 0.85f;
-                const float next_c_min = (d == 3) ? 0.42f : 0.36f;
-                if (pair.prob < next_p_min || cum_prob < next_c_min) {
-                    break;
-                }
-            }
-        } else {
-            out_draft_ids.push_back(static_cast<int64_t>(pair.tok));
-        }
+        const int rc = process_draft_pair(d, pair);
+        if (rc < 0) return 0;
+        if (rc == 0) break;
     }
 
     last_draft_ids_ = out_draft_ids;

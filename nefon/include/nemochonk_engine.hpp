@@ -142,6 +142,10 @@ public:
     bool mtp_graphs_enabled() const noexcept { return use_mtp_graphs_; }
     void set_mtp_graphs_enabled(bool enabled);
     uint64_t mtp_graph_launches() const noexcept { return mtp_graph_launches_; }
+    uint64_t mtp_chain_launches() const noexcept { return mtp_chain_launches_; }
+    int mtp_chain_k() const noexcept { return mtp_chain_k_; }
+    void set_mtp_chain_k(int k) noexcept { mtp_chain_k_ = k; }
+    bool has_mapped_embeddings() const noexcept { return d_tok_emb_mapped_ != nullptr; }
     bool verify_graphs_enabled() const noexcept { return use_verify_graphs_; }
     void set_verify_graphs_enabled(bool enabled);
     uint64_t verify_graph_launches() const noexcept { return verify_graph_launches_; }
@@ -418,8 +422,13 @@ private:
     bool psr_mtp_enabled_ = false;
     bool mtp_resident_only_psr_ = false;
 
-    // Host-RAM token embeddings (mmap pointer into st_)
+    // Host-RAM token embeddings (mmap pointer into st_) + optional zero-copy mapped device view
     const void* tok_emb_ptr_ = nullptr;
+    void* tok_emb_reg_ptr_ = nullptr;
+    size_t tok_emb_reg_bytes_ = 0;
+    void* h_tok_emb_pinned_ = nullptr;
+    const void* d_tok_emb_mapped_ = nullptr;
+    int tok_emb_dtype_code_ = 0; // 0=BF16, 1=F32, 2=F16
     std::string tok_emb_dtype_;
     bool tok_emb_wide_ = false;
     float* h_emb_buf_ = nullptr; // [max_chunk_, dim or residual_dim] pinned
@@ -520,13 +529,23 @@ private:
     float* d_logits_ = nullptr;            // [MAX_SPEC_K + 1, vocab_size]
     float* d_argmax_scratch_ = nullptr;    // max(standard argmax+prob, lm_screen, nanospec)
     int32_t* d_argmax_ = nullptr;          // [MAX_SPEC_K + 1]
-    uint32_t* d_draft_pair_ = nullptr;     // [2] packed {int32_t tok, float prob} for 8-byte D2H
-    int32_t* d_mtp_pos_ = nullptr;         // [1] device scalar kv_pos for graph-captured draft_mtp()
-    int32_t* h_mtp_pos_ = nullptr;         // [1] pinned host scalar for async H2D into d_mtp_pos_
-    int32_t* d_dsa_pos_ = nullptr;         // [1] dedicated device scalar past_len for M=1 DSA & M=2..7 Verify graphs
-    int32_t* h_dsa_pos_ = nullptr;         // [1] pinned host scalar for async H2D into d_dsa_pos_
+    uint32_t* d_draft_pairs_ = nullptr;    // [2 * MAX_SPEC_K] packed {int32_t tok, float prob} per draft step
+    uint32_t* d_draft_pair_ = nullptr;     // alias to d_draft_pairs_ (step 0 / single-pair helpers)
+    int32_t* d_mtp_ctrl_ = nullptr;        // [2] contiguous {last_tok, kv_pos} for single 8B H2D
+    int32_t* d_mtp_tok_in_ = nullptr;      // alias to d_mtp_ctrl_[0]
+    int32_t* d_mtp_pos_ = nullptr;         // dedicated device scalar kv_pos (alias to d_mtp_ctrl_[1])
+    int32_t* h_mtp_ctrl_ = nullptr;        // [2] pinned host {last_tok, kv_pos}
+    int32_t* h_mtp_pos_ = nullptr;         // alias to h_mtp_ctrl_[1]
+    int32_t* d_dsa_ctrl_ = nullptr;        // [MAX_SPEC_K + 2] contiguous {past_len, tok_0..tok_M-1}
+    int32_t* d_dsa_pos_ = nullptr;         // dedicated device scalar past_len (alias to d_dsa_ctrl_[0])
+    int32_t* d_dsa_toks_ = nullptr;        // alias to d_dsa_ctrl_[1]
+    int32_t* h_dsa_ctrl_ = nullptr;        // [MAX_SPEC_K + 2] pinned host {past_len, tok_0..tok_M-1}
+    int32_t* h_dsa_pos_ = nullptr;         // alias to h_dsa_ctrl_[0]
+    int32_t* d_mtp_tok_ids_ = nullptr;     // [MAX_SPEC_K + 1] device token IDs for populate_mtp_kv_batch
+    int32_t* h_mtp_tok_ids_ = nullptr;     // [MAX_SPEC_K + 1] pinned host token IDs for populate_mtp_kv_batch
     int32_t* h_verify_argmax_ = nullptr;   // [MAX_SPEC_K + 1] pinned host buffer for zero-stall verify argmax D2H
-    uint32_t* h_draft_pair_ = nullptr;     // [2] pinned host pair for async 8-byte D2H from d_draft_pair_
+    uint32_t* h_draft_pairs_ = nullptr;    // [2 * MAX_SPEC_K] pinned host pairs for single D2H readout
+    uint32_t* h_draft_pair_ = nullptr;     // alias to h_draft_pairs_
     int32_t* d_sample_draft_ids_ = nullptr;   // [MAX_SPEC_K] device draft IDs for GPU sampler
     GpuSampleRowOut* d_sample_out_ = nullptr; // [MAX_SPEC_K + 1] device output for GPU sampler
     GpuSampleRowOut* h_sample_out_ = nullptr; // [MAX_SPEC_K + 1] pinned host output for GPU sampler
@@ -611,13 +630,20 @@ private:
     cudaGraphExec_t m1_whole_graph_[2] = {nullptr, nullptr}; // [0]=greedy argmax, [1]=logits+argmax (full-VRAM EXL3)
     int m1_whole_graph_regime_[2] = {-1, -1};
     int32_t m1_whole_graph_banned_tok_[2] = {-2, -2};
+    bool m1_whole_graph_dev_emb_[2] = {false, false};
     cudaGraphExec_t mtp_draft_graph_[2] = {nullptr, nullptr}; // [0]: d==0 (d_last_trunk_hidden_), [1]: d>0 (d_mtp_hidden_)
     bool mtp_draft_graph_use_sl_ = false;
     int mtp_draft_graph_regime_ = -1;
+    cudaGraphExec_t mtp_chain_graph_[2][MAX_SPEC_K + 1] = {}; // [is_cont][len=1..MAX_SPEC_K] zero-sync chained MTP graphs
+    bool mtp_chain_graph_use_sl_ = false;
+    int mtp_chain_graph_regime_ = -1;
+    int mtp_chain_k_ = 0; // 0 = auto (k_steps when spec_min<=0; env NEFON_NEMOCHONK_MTP_CHAIN_K)
     uint64_t mtp_graph_launches_ = 0;
+    uint64_t mtp_chain_launches_ = 0;
     cudaGraphExec_t verify_graph_[MAX_SPEC_K + 2] = {};
     int verify_graph_regime_[MAX_SPEC_K + 2] = {};
     int32_t verify_graph_banned_tok_[MAX_SPEC_K + 2] = {};
+    bool verify_graph_dev_emb_[MAX_SPEC_K + 2] = {};
     uint64_t verify_graph_launches_ = 0;
     int32_t greedy_banned_tok_ = -1;
 
