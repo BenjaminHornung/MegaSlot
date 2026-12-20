@@ -36,7 +36,8 @@ public:
 
     // Draft `block_size_ - 1` (15) tokens after `anchor_tok` at `past_len`.
     // Writes `[anchor_tok, d1, ..., d15]` into `out_block` (`block_size_` elements).
-    void draft_block(int64_t anchor_tok, int past_len, int64_t* out_block);
+    // If `mtp1_override >= 0`, `out_block[1]` is overridden with `mtp1_override`.
+    void draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override = -1);
 
     bool is_initialized() const { return initialized_; }
     int block_size() const { return block_size_; }

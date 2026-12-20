@@ -1,5 +1,6 @@
 #include "muse_glimmer_http_server.hpp"
 #include "http_common.hpp"
+#include "ngram_draft_matcher.hpp"
 #include "web_tools.hpp"
 #include "web_ui.hpp"
 
@@ -758,6 +759,11 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         std::vector<float> topk_vals(use_topk64 ? size_t(B) * 64ULL : 0);
         std::vector<float> logits_all((!greedy && !use_topk64) ? size_t(B) * size_t(vocab_size) : 0);
         const bool df2_dbg = (std::getenv("NEFON_DF2_DEBUG") != nullptr);
+        const bool use_ngram = (std::getenv("NEFON_NO_DF2_NGRAM") == nullptr);
+        NgramDraftMatcher ngram;
+        if (use_ngram) {
+            ngram.seed_prompt(prompt_ids.data(), prompt_ids.size());
+        }
         double dbg_draft_ms = 0.0, dbg_verify_ms = 0.0, dbg_accept_ms = 0.0;
 
         while (static_cast<int>(res.gen_ids.size()) < limit) {
@@ -772,7 +778,14 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
 
             const int base_pos = engine_.cur_pos();
             const auto td0 = std::chrono::steady_clock::now();
-            dflash_->draft_block(next_tok, base_pos, draft_block.data());
+            const bool ngram_hit = use_ngram &&
+                ngram.try_match_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8);
+            if (!ngram_hit) {
+                dflash_->draft_block(next_tok, base_pos, draft_block.data());
+                if (use_ngram) {
+                    (void)ngram.try_splice_tail(next_tok, B, draft_block.data(), /*min_avail=*/4);
+                }
+            }
             const auto td1 = std::chrono::steady_clock::now();
             if (use_topk64) {
                 engine_.verify_block_topk64(draft_block.data(), B, argmax_all.data(),
@@ -796,6 +809,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
 
             int k_acc = 1; // draft_block[0] == next_tok is always accepted
+            if (use_ngram) ngram.push_token(draft_block[0]);
             int status = emit_tok(draft_block[0]);
             if (status != 0) {
                 engine_.rewind_to(base_pos + k_acc);
@@ -819,6 +833,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 if (t_tok == draft_block[size_t(j + 1)]) {
                     ++k_acc;
                     ++res.spec_accepted;
+                    if (use_ngram) ngram.push_token(t_tok);
                     status = emit_tok(t_tok);
                     if (status != 0) {
                         stopped = true;
@@ -845,6 +860,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
 
             engine_.rewind_to(base_pos + k_acc);
+            if (ngram_hit) ngram.note_fastpath_result(k_acc);
             if (stopped) break;
             const auto td3 = std::chrono::steady_clock::now();
             dflash_->accept_context(base_pos, k_acc, dflash_->taps_buffer(), B);

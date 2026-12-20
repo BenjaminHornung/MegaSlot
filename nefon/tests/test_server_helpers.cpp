@@ -5,6 +5,7 @@
 #include "web_tools.hpp"
 #include "session_policy.hpp"
 #include "serve_cli.hpp"
+#include "ngram_draft_matcher.hpp"
 #include "video_ingest.hpp"
 #include "json.hpp"
 
@@ -1043,6 +1044,22 @@ int main() {
         const char* av2[] = {"nefon-serve", "--model", "m", "--no-dflash2"};
         auto o2 = parse_serve_cli(4, const_cast<char**>(av2));
         check(o2.enable_dflash2 == false, "CLI --no-dflash2 disables enable_dflash2");
+    }
+    {
+        NgramDraftMatcher m;
+        std::vector<int64_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 999, 10, 20, 30};
+        m.seed_prompt(prompt.data(), prompt.size());
+        int64_t blk[8] = {};
+        check(m.try_match_fastpath(40, 8, blk, 8), "NgramDraftMatcher fastpath matches 4-gram");
+        check(blk[0] == 40 && blk[1] == 50 && blk[7] == 110, "NgramDraftMatcher fills exact continuation");
+        m.note_fastpath_result(1);
+        check(!m.try_match_fastpath(40, 8, blk, 8), "NgramDraftMatcher cools down after k_acc=1 miss");
+        int64_t sblk[6] = {30, 40, -1, -1, -1, -1};
+        NgramDraftMatcher m2;
+        std::vector<int64_t> p2 = {10, 20, 30, 40, 50, 60, 70, 80, 999, 10, 20};
+        m2.seed_prompt(p2.data(), p2.size());
+        check(m2.try_splice_tail(30, 6, sblk, 4) && sblk[2] == 50 && sblk[5] == 80,
+              "NgramDraftMatcher splices tail when 3-gram + d1 match");
     }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;

@@ -598,7 +598,7 @@ void MuseGlimmerDFlash2::accept_context(int past_len, int M_acc, const float* d_
     ctx_pos_ = past_len + M_acc;
 }
 
-void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* out_block) {
+void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override) {
     out_block[0] = anchor_tok;
     cudaStream_t stream = target_->stream();
     cublasHandle_t cublas = target_->cublas();
@@ -787,6 +787,9 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     for (int i = 0; i < B - 1; ++i) {
         out_block[i + 1] = h_arg[i];
+    }
+    if (mtp1_override >= 0 && B >= 2) {
+        out_block[1] = mtp1_override;
     }
 }
 
