@@ -1098,7 +1098,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
         for (int m = 0; m < M; ++m) {
             slot_pos_[size_t(batch_slots[m])] += 1;
         }
-    } else {
+    } else if (d_past_len == nullptr) {
         if (slot_id == 0) cur_pos_ = past_len + M;
         slot_pos_[size_t(slot_id)] = past_len + M;
     }
