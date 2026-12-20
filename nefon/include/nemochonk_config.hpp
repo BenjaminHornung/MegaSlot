@@ -91,6 +91,7 @@ struct NemoChonkConfig {
     int moe_top_k                     = 10;
     float moe_routed_scale            = 3.16f;
     int moe_expert_hidden_dim         = 4096;
+    std::vector<int> moe_expert_hidden_dims; // optional [num_moe_layers] for per-layer dead-neuron narrowing (128-aligned)
     int moe_num_shared_experts        = 1;
     int moe_latent_dim                = 768;
     bool moe_latent_rms_norm          = true;
@@ -159,6 +160,23 @@ struct NemoChonkConfig {
         int mx = moe_num_experts;
         for (int e : moe_num_experts_per_layer) {
             if (e > mx) mx = e;
+        }
+        return mx;
+    }
+
+    int moe_expert_hidden_dim_for_layer(int moe_ordinal) const noexcept {
+        if (moe_ordinal >= 0 &&
+            moe_ordinal < static_cast<int>(moe_expert_hidden_dims.size()) &&
+            moe_expert_hidden_dims[static_cast<size_t>(moe_ordinal)] > 0) {
+            return moe_expert_hidden_dims[static_cast<size_t>(moe_ordinal)];
+        }
+        return moe_expert_hidden_dim;
+    }
+
+    int max_moe_expert_hidden_dim() const noexcept {
+        int mx = moe_expert_hidden_dim;
+        for (int ff : moe_expert_hidden_dims) {
+            if (ff > mx) mx = ff;
         }
         return mx;
     }
@@ -480,6 +498,8 @@ struct NemoChonkConfig {
         // MoE section
         const nlohmann::json* moe_by_block_obj = nullptr;
         const nlohmann::json* moe_by_sublayer_obj = nullptr;
+        const nlohmann::json* moe_ff_by_block_obj = nullptr;
+        const nlohmann::json* moe_ff_by_sublayer_obj = nullptr;
         if (j.contains("moe") && j["moe"].is_object()) {
             const auto& m = j["moe"];
             c.moe_num_experts               = json_get_any_or(m, {"num_experts", "n_routed_experts"}, c.moe_num_experts);
@@ -502,6 +522,27 @@ struct NemoChonkConfig {
             c.moe_top_k                     = json_get_any_or(m, {"top_k", "num_experts_per_tok"}, c.moe_top_k);
             c.moe_routed_scale              = json_get_or(m, "routed_scale", c.moe_routed_scale);
             c.moe_expert_hidden_dim         = json_get_or(m, "expert_hidden_dim", c.moe_expert_hidden_dim);
+            const char* ff_arr_key = (m.contains("expert_hidden_dims") && m["expert_hidden_dims"].is_array())
+                ? "expert_hidden_dims"
+                : ((m.contains("expert_hidden_dim_per_layer") && m["expert_hidden_dim_per_layer"].is_array())
+                    ? "expert_hidden_dim_per_layer"
+                    : nullptr);
+            if (ff_arr_key != nullptr) {
+                c.moe_expert_hidden_dims.clear();
+                for (const auto& item : m[ff_arr_key]) {
+                    if (!item.is_number_integer() || item.get<int>() <= 0) {
+                        throw std::runtime_error(
+                            "NemoChonkConfig: moe.expert_hidden_dims entries must be positive integers");
+                    }
+                    c.moe_expert_hidden_dims.push_back(item.get<int>());
+                }
+            }
+            if (m.contains("expert_hidden_dims_by_block") && m["expert_hidden_dims_by_block"].is_object()) {
+                moe_ff_by_block_obj = &m["expert_hidden_dims_by_block"];
+            }
+            if (m.contains("expert_hidden_dims_by_sublayer") && m["expert_hidden_dims_by_sublayer"].is_object()) {
+                moe_ff_by_sublayer_obj = &m["expert_hidden_dims_by_sublayer"];
+            }
             c.moe_num_shared_experts        = json_get_or(m, "num_shared_experts", c.moe_num_shared_experts);
             c.moe_latent_dim                = json_get_any_or(m, {"expert_latent_dim", "latent_dim"}, c.moe_latent_dim);
             c.moe_latent_rms_norm           = json_get_any_or(
@@ -538,6 +579,16 @@ struct NemoChonkConfig {
                 j, {"moe_top_k", "moe_num_experts_per_tok"}, c.moe_top_k);
             c.moe_routed_scale              = json_get_or(j, "moe_routed_scale", c.moe_routed_scale);
             c.moe_expert_hidden_dim         = json_get_or(j, "moe_expert_hidden_dim", c.moe_expert_hidden_dim);
+            if (j.contains("moe_expert_hidden_dims") && j["moe_expert_hidden_dims"].is_array()) {
+                c.moe_expert_hidden_dims.clear();
+                for (const auto& item : j["moe_expert_hidden_dims"]) {
+                    if (!item.is_number_integer() || item.get<int>() <= 0) {
+                        throw std::runtime_error(
+                            "NemoChonkConfig: moe_expert_hidden_dims entries must be positive integers");
+                    }
+                    c.moe_expert_hidden_dims.push_back(item.get<int>());
+                }
+            }
             c.moe_num_shared_experts        = json_get_or(j, "moe_num_shared_experts", c.moe_num_shared_experts);
             c.moe_latent_dim                = json_get_any_or(
                 j, {"moe_expert_latent_dim", "moe_latent_dim"}, c.moe_latent_dim);
@@ -660,6 +711,46 @@ struct NemoChonkConfig {
             throw std::runtime_error(
                 "NemoChonkConfig: moe.num_experts_per_layer length (" +
                 std::to_string(c.moe_num_experts_per_layer.size()) +
+                ") does not match num_moe_layers (" + std::to_string(c.num_moe_layers) + ")");
+        }
+        if (c.moe_expert_hidden_dims.empty() && c.num_moe_layers > 0 &&
+            (moe_ff_by_block_obj != nullptr || moe_ff_by_sublayer_obj != nullptr)) {
+            std::vector<int> resolved_ff(static_cast<size_t>(c.num_moe_layers), c.moe_expert_hidden_dim);
+            bool any_found = false;
+            for (const auto& blk : c.blocks) {
+                if (blk.ffn_type != FfnType::Moe || blk.moe_ordinal < 0) continue;
+                int val = -1;
+                if (moe_ff_by_block_obj != nullptr) {
+                    const std::string bk = std::to_string(blk.block_idx);
+                    if (moe_ff_by_block_obj->contains(bk) && (*moe_ff_by_block_obj)[bk].is_number_integer()) {
+                        val = (*moe_ff_by_block_obj)[bk].get<int>();
+                    }
+                }
+                if (val <= 0 && moe_ff_by_sublayer_obj != nullptr) {
+                    const int cands[2] = {blk.mixer_sublayer_idx, blk.ffn_sublayer_idx};
+                    for (int sidx : cands) {
+                        if (sidx < 0) continue;
+                        const std::string sk = std::to_string(sidx);
+                        if (moe_ff_by_sublayer_obj->contains(sk) && (*moe_ff_by_sublayer_obj)[sk].is_number_integer()) {
+                            val = (*moe_ff_by_sublayer_obj)[sk].get<int>();
+                            break;
+                        }
+                    }
+                }
+                if (val > 0) {
+                    resolved_ff[static_cast<size_t>(blk.moe_ordinal)] = val;
+                    any_found = true;
+                }
+            }
+            if (any_found) {
+                c.moe_expert_hidden_dims = std::move(resolved_ff);
+            }
+        }
+        if (!c.moe_expert_hidden_dims.empty() && c.num_moe_layers > 0 &&
+            static_cast<int>(c.moe_expert_hidden_dims.size()) != c.num_moe_layers) {
+            throw std::runtime_error(
+                "NemoChonkConfig: moe.expert_hidden_dims length (" +
+                std::to_string(c.moe_expert_hidden_dims.size()) +
                 ") does not match num_moe_layers (" + std::to_string(c.num_moe_layers) + ")");
         }
         return c;

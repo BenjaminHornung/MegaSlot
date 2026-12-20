@@ -3529,6 +3529,82 @@ void test_serving_quick_wins_cpu() {
     }
 }
 
+void test_per_layer_ff_dim_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== Per-Layer Dead-Neuron Narrowing Config (CPU) ===\n");
+
+    // 1) Explicit moe.expert_hidden_dims array
+    const std::string j_arr = R"({
+        "dim": 256, "n_layers": 4, "hybrid_layer_pattern": "ME*E",
+        "moe": {
+            "num_experts": 16,
+            "top_k": 4,
+            "expert_hidden_dim": 4096,
+            "expert_hidden_dims": [3328, 4096],
+            "expert_latent_dim": 768
+        }
+    })";
+    const auto c_arr = NemoChonkConfig::parse_params_json_string(j_arr);
+    check(c_arr.num_moe_layers == 2 &&
+          c_arr.moe_expert_hidden_dim == 4096 &&
+          c_arr.moe_expert_hidden_dims.size() == 2 &&
+          c_arr.moe_expert_hidden_dim_for_layer(0) == 3328 &&
+          c_arr.moe_expert_hidden_dim_for_layer(1) == 4096 &&
+          c_arr.max_moe_expert_hidden_dim() == 4096,
+          "NemoChonkConfig parses moe.expert_hidden_dims [3328, 4096]");
+
+    // 2) Backward compatibility when expert_hidden_dims is omitted
+    const std::string j_legacy = R"({
+        "dim": 256, "n_layers": 4, "hybrid_layer_pattern": "ME*E",
+        "moe": {
+            "num_experts": 16,
+            "top_k": 4,
+            "expert_hidden_dim": 4096,
+            "expert_latent_dim": 768
+        }
+    })";
+    const auto c_legacy = NemoChonkConfig::parse_params_json_string(j_legacy);
+    check(c_legacy.moe_expert_hidden_dims.empty() &&
+          c_legacy.moe_expert_hidden_dim_for_layer(0) == 4096 &&
+          c_legacy.moe_expert_hidden_dim_for_layer(1) == 4096 &&
+          c_legacy.max_moe_expert_hidden_dim() == 4096,
+          "NemoChonkConfig preserves 100% backward compatibility when moe.expert_hidden_dims omitted");
+
+    // 3) Object map moe.expert_hidden_dims_by_block fallback
+    const std::string j_blk = R"({
+        "dim": 256, "n_layers": 4, "hybrid_layer_pattern": "ME*E",
+        "moe": {
+            "num_experts": 16,
+            "top_k": 4,
+            "expert_hidden_dim": 4096,
+            "expert_hidden_dims_by_block": {"0": 3328, "1": 3840},
+            "expert_latent_dim": 768
+        }
+    })";
+    const auto c_blk = NemoChonkConfig::parse_params_json_string(j_blk);
+    check(c_blk.moe_expert_hidden_dim_for_layer(0) == 3328 &&
+          c_blk.moe_expert_hidden_dim_for_layer(1) == 3840 &&
+          c_blk.max_moe_expert_hidden_dim() == 4096,
+          "NemoChonkConfig resolves moe.expert_hidden_dims_by_block");
+
+    // 4) Length mismatch throws cleanly
+    bool threw = false;
+    try {
+        const std::string j_bad = R"({
+            "dim": 256, "n_layers": 4, "hybrid_layer_pattern": "ME*E",
+            "moe": {
+                "num_experts": 16,
+                "expert_hidden_dim": 4096,
+                "expert_hidden_dims": [3328, 3840, 4096]
+            }
+        })";
+        (void)NemoChonkConfig::parse_params_json_string(j_bad);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "NemoChonkConfig rejects mismatched moe.expert_hidden_dims length");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3546,6 +3622,7 @@ int main(int argc, char** argv) {
     test_weg1_part_a_cpu();
     test_batch1_correctness_cpu();
     test_serving_quick_wins_cpu();
+    test_per_layer_ff_dim_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

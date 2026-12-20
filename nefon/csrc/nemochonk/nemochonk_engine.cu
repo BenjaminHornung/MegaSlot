@@ -2044,8 +2044,9 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     const int max_n_lin = std::max({cfg_.vocab_size, cfg_.hidden_dim, gdp_c_dim, dsa_q_dim, max_moe_e});
     const size_t w_tile_elems = std::min<size_t>(8ULL << 20, size_t(max_n_lin) * size_t(max_k_lin));
     const size_t gemm_scratch = size_t(MS) * size_t(max_k_lin) + w_tile_elems;
-    const size_t moe_scratch  = size_t(cfg_.moe_expert_hidden_dim) * size_t(cfg_.moe_latent_dim) +
-                                size_t(MS) * (size_t(cfg_.moe_expert_hidden_dim) + 2ULL * size_t(cfg_.moe_latent_dim));
+    const int max_moe_ff = cfg_.max_moe_expert_hidden_dim();
+    const size_t moe_scratch  = size_t(max_moe_ff) * size_t(cfg_.moe_latent_dim) +
+                                size_t(MS) * (size_t(max_moe_ff) + 2ULL * size_t(cfg_.moe_latent_dim));
     scratch_bf16_elems_ = std::max(gemm_scratch, moe_scratch);
     if (has_exl3_backbone_ || w_output_.is_exl3) {
         // launch_exl3_linear_prefill reserves up to 64 MiB via ScratchBumpAllocator, plus x_rot_all
@@ -2072,6 +2073,20 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                        opt.cpu_threads, mtp_has_moe_experts, MS, opt.hot_file,
                        d_scratch_bf16_, scratch_bf16_elems_ * sizeof(__nv_bfloat16),
                        &moe_router_biases_host);
+        if (moe_pool_.num_layers() >= cfg_.num_moe_layers) {
+            std::vector<int> resolved_ff(static_cast<size_t>(cfg_.num_moe_layers), cfg_.moe_expert_hidden_dim);
+            bool any_hetero_ff = false;
+            for (int l = 0; l < cfg_.num_moe_layers; ++l) {
+                const int ff_l = moe_pool_.layer_ff_dim(l);
+                if (ff_l > 0) {
+                    resolved_ff[static_cast<size_t>(l)] = ff_l;
+                    if (ff_l != cfg_.moe_expert_hidden_dim) any_hetero_ff = true;
+                }
+            }
+            if (any_hetero_ff || !cfg_.moe_expert_hidden_dims.empty()) {
+                cfg_.moe_expert_hidden_dims = std::move(resolved_ff);
+            }
+        }
         if (moe_pool_.is_exl3_mode() && !moe_pool_.is_full_vram_exl3()) {
             const char* env_sz  = std::getenv("NEFON_NEMOCHONK_PSR_STRICT_ZERO");
             const char* env_cap = std::getenv("NEFON_NEMOCHONK_PSR_CAP");

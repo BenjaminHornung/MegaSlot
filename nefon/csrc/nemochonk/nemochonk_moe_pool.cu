@@ -4064,7 +4064,7 @@ void NemoChonkMoePool::run_cpu_m1_misses(
     const LayerDesc& ld, const int* miss_ids, const float* miss_w, int count)
 {
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
     const int nw = int(cpu_workers_.size()) + 1;
 
     cpu_job_.num_experts = count;
@@ -4180,7 +4180,7 @@ void NemoChonkMoePool::run_cpu_verify_misses(
     int M)
 {
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
     const int nw = int(cpu_workers_.size()) + 1;
     const int n_exp = int(cpu_misses.size());
     if (n_exp <= 0 || M <= 0) return;
@@ -4355,6 +4355,7 @@ void NemoChonkMoePool::release() {
     trunk_full_vram_exl3_ = false;
     exl3_resident_only_ = false;
     max_num_experts_ = 0;
+    max_ff_dim_ = 0;
     exl3_max_m_slot_ = 0;
     exl3_max_expert_bytes_ = 0;
     exl3_max_pairs_ = 0;
@@ -4600,10 +4601,10 @@ void NemoChonkMoePool::init(
 
     const int E_cfg_max = cfg.max_moe_num_experts();
     const int L = cfg.moe_latent_dim;
-    const int FF = cfg.moe_expert_hidden_dim;
+    const int FF_cfg_max = cfg.max_moe_expert_hidden_dim();
     const int K = cfg.moe_top_k;
 
-    if (E_cfg_max <= 0 || L <= 0 || FF <= 0 || (L & 31) != 0 || (FF & 31) != 0) {
+    if (E_cfg_max <= 0 || L <= 0 || FF_cfg_max <= 0 || (L & 31) != 0 || (FF_cfg_max & 31) != 0) {
         throw std::invalid_argument("NemoChonkMoePool: invalid MoE dimensions (L and FF must be multiples of 32)");
     }
 
@@ -4688,11 +4689,6 @@ void NemoChonkMoePool::init(
         return;
     }
 
-    const size_t w1_q_bytes = size_t(FF) * size_t(L / 2);
-    const size_t w1_s_bytes = size_t(FF) * size_t(L / 32);
-    const size_t w2_q_bytes = size_t(L) * size_t(FF / 2);
-    const size_t w2_s_bytes = size_t(L) * size_t(FF / 32);
-
     layers_.resize(size_t(num_layers));
     layer_pinned_ = std::make_unique<std::atomic<uint8_t>[]>(size_t(num_layers));
     layer_pinned_count_ = num_layers;
@@ -4703,6 +4699,7 @@ void NemoChonkMoePool::init(
     int total_experts_all = 0;
     max_packed_bytes_ = 0;
     max_num_experts_ = 0;
+    max_ff_dim_ = 0;
 
     auto detect_mxfp4_layer_experts = [&](const std::string& pfx, int hint_e) -> int {
         auto has_e = [&](int e) {
@@ -4724,9 +4721,30 @@ void NemoChonkMoePool::init(
         if (E_l <= 0) {
             throw std::runtime_error("NemoChonkMoePool: zero experts detected at " + pfx);
         }
+        const int hint_ff = (l < cfg.num_moe_layers)
+            ? cfg.moe_expert_hidden_dim_for_layer(l)
+            : cfg.moe_expert_hidden_dim;
+        int FF_l = hint_ff;
+        {
+            const auto& t0 = st.get_info(pfx + "experts.0.w1.weight");
+            if (t0.shape.size() == 2 && t0.shape[0] > 0) {
+                FF_l = static_cast<int>(t0.shape[0]);
+            }
+        }
+        if (FF_l <= 0 || (FF_l & 31) != 0) {
+            throw std::runtime_error(
+                "NemoChonkMoePool: invalid per-layer FF=" + std::to_string(FF_l) + " at " + pfx);
+        }
+        const size_t w1_q_bytes = size_t(FF_l) * size_t(L / 2);
+        const size_t w1_s_bytes = size_t(FF_l) * size_t(L / 32);
+        const size_t w2_q_bytes = size_t(L) * size_t(FF_l / 2);
+        const size_t w2_s_bytes = size_t(L) * size_t(FF_l / 32);
+
         ld.layer_idx = l;
         ld.num_experts = E_l;
+        ld.ff_dim = FF_l;
         max_num_experts_ = std::max(max_num_experts_, E_l);
+        max_ff_dim_ = std::max(max_ff_dim_, FF_l);
         total_experts_all += E_l;
         ld.w1_q_bytes = w1_q_bytes;
         ld.w1_s_bytes = w1_s_bytes;
@@ -5063,15 +5081,15 @@ void NemoChonkMoePool::init(
 
     HF_CUDA_CHECK(cudaMalloc(&d_x_q_m1_,     size_t(L) * sizeof(int8_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_x_s_m1_,     size_t(L / 32) * sizeof(float)));
-    HF_CUDA_CHECK(cudaMalloc(&d_inter_m1_,   size_t(K) * size_t(FF) * sizeof(float)));
-    HF_CUDA_CHECK(cudaMalloc(&d_inter_q_m1_, size_t(K) * size_t(FF) * sizeof(int8_t)));
-    HF_CUDA_CHECK(cudaMalloc(&d_inter_s_m1_, size_t(K) * size_t(FF / 32) * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_inter_m1_,   size_t(K) * size_t(max_ff_dim_) * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_inter_q_m1_, size_t(K) * size_t(max_ff_dim_) * sizeof(int8_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_inter_s_m1_, size_t(K) * size_t(max_ff_dim_ / 32) * sizeof(float)));
 
     HF_CUDA_CHECK(cudaMalloc(&d_x_q_batch_,     size_t(max_m_route_) * size_t(L) * sizeof(int8_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_x_s_batch_,     size_t(max_m_route_) * size_t(L / 32) * sizeof(float)));
-    HF_CUDA_CHECK(cudaMalloc(&d_inter_batch_,   size_t(max_batch_pairs_) * size_t(FF) * sizeof(float)));
-    HF_CUDA_CHECK(cudaMalloc(&d_inter_q_batch_, size_t(max_batch_pairs_) * size_t(FF) * sizeof(int8_t)));
-    HF_CUDA_CHECK(cudaMalloc(&d_inter_s_batch_, size_t(max_batch_pairs_) * size_t(FF / 32) * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_inter_batch_,   size_t(max_batch_pairs_) * size_t(max_ff_dim_) * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_inter_q_batch_, size_t(max_batch_pairs_) * size_t(max_ff_dim_) * sizeof(int8_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_inter_s_batch_, size_t(max_batch_pairs_) * size_t(max_ff_dim_ / 32) * sizeof(float)));
 
     desc_slab_bytes_ = align_up(
         size_t(512) * sizeof(Mxfp4MoeExpertDesc) +
@@ -5093,7 +5111,7 @@ void NemoChonkMoePool::init(
     }
 
     // 86%-Sparse Column-Major MXFP4 W2 GPU kernel buffers (default ON when L & FF are multiples of 32)
-    w2_col_major_ = ((L & 31) == 0 && (FF & 31) == 0) && parse_bool_env("NEFON_NEMOCHONK_W2_SPARSE", true);
+    w2_col_major_ = ((L & 31) == 0 && (max_ff_dim_ & 31) == 0) && parse_bool_env("NEFON_NEMOCHONK_W2_SPARSE", true);
     w2_sparsity_probe_ = w2_col_major_ && parse_bool_env("NEFON_NEMOCHONK_W2_SPARSITY_PROBE", false);
     if (w2_col_major_) {
         size_t max_w2_q = 0, max_w2_s = 0;
@@ -5103,7 +5121,7 @@ void NemoChonkMoePool::init(
         }
         HF_CUDA_CHECK(cudaMalloc(&d_w2_tmp_q_, std::max<size_t>(max_w2_q, 256)));
         HF_CUDA_CHECK(cudaMalloc(&d_w2_tmp_s_, std::max<size_t>(max_w2_s, 256)));
-        const size_t part_elems = mxfp4_moe_w2_sparse_part_elems(std::max(K, 16), L, FF);
+        const size_t part_elems = mxfp4_moe_w2_sparse_part_elems(std::max(K, 16), L, max_ff_dim_);
         HF_CUDA_CHECK(cudaMalloc(&d_w2_part_m1_, part_elems * sizeof(float)));
         if (w2_sparsity_probe_) {
             HF_CUDA_CHECK(cudaMalloc(&d_w2_sparsity_cnt_, 4 * sizeof(uint64_t)));
@@ -5159,7 +5177,7 @@ void NemoChonkMoePool::init(
         HF_CUDA_CHECK(cudaHostAlloc(&h_x_m1_,     size_t(L) * sizeof(float), cudaHostAllocDefault));
         HF_CUDA_CHECK(cudaHostAlloc(&h_y_cpu_m1_, size_t(L) * sizeof(float), cudaHostAllocDefault));
         HF_CUDA_CHECK(cudaMalloc(&d_y_cpu_m1_,    size_t(L) * sizeof(float)));
-        h_inter_cpu_.resize(16 * size_t(FF));
+        h_inter_cpu_.resize(16 * size_t(max_ff_dim_));
         start_cpu_pool();
 
         const char* cvm_env = std::getenv("NEFON_NEMOCHONK_CPU_VERIFY_MISS");
@@ -5465,7 +5483,7 @@ void NemoChonkMoePool::copy_expert_to_vram_async(
     const uint8_t* bounce_src, bool layer_pinned)
 {
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
     const uint8_t* src_packed = (bounce_src != nullptr)
         ? bounce_src
         : ((!ld.host_packed.empty() && ld.host_packed[e]) ? ld.host_packed[e] : nullptr);
@@ -6026,17 +6044,17 @@ void NemoChonkMoePool::init_exl3(
     const std::vector<std::vector<float>>* router_biases_host)
 {
     const int L = cfg.moe_latent_dim;
-    const int FF = cfg.moe_expert_hidden_dim;
+    const int base_FF = cfg.moe_expert_hidden_dim;
     const int K = cfg.moe_top_k;
     const int num_layers = static_cast<int>(layer_specs.size());
 
     if (num_layers == 0) {
         return;
     }
-    if ((L & 127) != 0 || (FF & 127) != 0) {
+    if ((L & 127) != 0 || (base_FF & 127) != 0) {
         throw std::invalid_argument(
             "NemoChonkMoePool(EXL3): L and FF must be multiples of 128 (got L=" +
-            std::to_string(L) + ", FF=" + std::to_string(FF) + ")");
+            std::to_string(L) + ", FF=" + std::to_string(base_FF) + ")");
     }
     if (vram_base == nullptr || vram_bytes == 0) {
         throw std::runtime_error("NemoChonkMoePool(EXL3): null or zero vram_base");
@@ -6044,10 +6062,14 @@ void NemoChonkMoePool::init_exl3(
 
     layers_.resize(size_t(num_layers));
     size_t total_exl3_bytes = 0;
+    size_t uniform_base_exl3_bytes = 0;
     exl3_max_expert_bytes_ = 0;
-    uint64_t total_bits_sum = 0;
+    uint64_t total_bits_weighted_sum = 0;
+    uint64_t total_ff_weight_sum = 0;
     int total_experts_all = 0;
+    int narrowed_layers = 0;
     max_num_experts_ = 0;
+    max_ff_dim_ = 0;
 
     auto validate_bits = [](int b, const std::string& key) {
         if (b != 1 && b != 2 && b != 3 && b != 4 && b != 5 && b != 6 && b != 8) {
@@ -6080,9 +6102,39 @@ void NemoChonkMoePool::init_exl3(
         if (E_l <= 0) {
             throw std::runtime_error("NemoChonkMoePool(EXL3): zero experts detected at " + pfx);
         }
+
+        // Auto-detect per-layer FF_l directly from expert 0's w1.trellis shape [L/16, FF_l/16, bits*16].
+        const std::string w1_tk0 = is_pt_split
+            ? (pfx + "w1_experts.0.trellis")
+            : (pfx + "0.w1.trellis");
+        const auto& t1_0 = st.get_info(w1_tk0);
+        if (t1_0.shape.size() != 3 || t1_0.shape[0] != L / 16 || t1_0.shape[1] <= 0 || (t1_0.shape[2] % 16) != 0) {
+            throw std::runtime_error("NemoChonkMoePool(EXL3): unexpected trellis shape for " + w1_tk0);
+        }
+        const int FF_l = static_cast<int>(t1_0.shape[1] * 16);
+        if (FF_l <= 0 || (FF_l & 127) != 0) {
+            throw std::runtime_error(
+                "NemoChonkMoePool(EXL3): detected per-layer FF=" + std::to_string(FF_l) +
+                " must be a positive multiple of 128 for " + w1_tk0);
+        }
+        if (l < cfg.num_moe_layers && !cfg.moe_expert_hidden_dims.empty()) {
+            const int cfg_ff = cfg.moe_expert_hidden_dim_for_layer(l);
+            if (cfg_ff != FF_l) {
+                throw std::runtime_error(
+                    "NemoChonkMoePool(EXL3): params.json moe.expert_hidden_dims[" + std::to_string(l) +
+                    "]=" + std::to_string(cfg_ff) + " does not match checkpoint trellis FF=" +
+                    std::to_string(FF_l) + " for " + w1_tk0);
+            }
+        }
+        if (FF_l < base_FF) {
+            ++narrowed_layers;
+        }
+
         ld.layer_idx = l;
         ld.num_experts = E_l;
+        ld.ff_dim = FF_l;
         max_num_experts_ = std::max(max_num_experts_, E_l);
+        max_ff_dim_ = std::max(max_ff_dim_, FF_l);
         total_experts_all += E_l;
         ld.exl3_experts.resize(size_t(E_l));
         ld.expert_to_slot.assign(size_t(E_l), -1);
@@ -6098,12 +6150,12 @@ void NemoChonkMoePool::init_exl3(
 
             const std::string w1_tk = w1_pfx + ".trellis";
             const auto& t1 = st.get_info(w1_tk);
-            if (t1.shape.size() != 3 || t1.shape[0] != L / 16 || t1.shape[1] != FF / 16 || (t1.shape[2] % 16) != 0) {
+            if (t1.shape.size() != 3 || t1.shape[0] != L / 16 || t1.shape[1] != FF_l / 16 || (t1.shape[2] % 16) != 0) {
                 throw std::runtime_error("NemoChonkMoePool(EXL3): unexpected trellis shape for " + w1_tk);
             }
             ex.w1_bits = static_cast<int>(t1.shape[2] / 16);
             validate_bits(ex.w1_bits, w1_tk);
-            ex.w1_trellis_bytes = size_t(L / 16) * size_t(FF / 16) * size_t(16 * ex.w1_bits) * sizeof(uint16_t);
+            ex.w1_trellis_bytes = size_t(L / 16) * size_t(FF_l / 16) * size_t(16 * ex.w1_bits) * sizeof(uint16_t);
             if (t1.nbytes < ex.w1_trellis_bytes) {
                 throw std::runtime_error("NemoChonkMoePool(EXL3): truncated trellis for " + w1_tk);
             }
@@ -6119,12 +6171,12 @@ void NemoChonkMoePool::init_exl3(
 
             const std::string w2_tk = w2_pfx + ".trellis";
             const auto& t2 = st.get_info(w2_tk);
-            if (t2.shape.size() != 3 || t2.shape[0] != FF / 16 || t2.shape[1] != L / 16 || (t2.shape[2] % 16) != 0) {
+            if (t2.shape.size() != 3 || t2.shape[0] != FF_l / 16 || t2.shape[1] != L / 16 || (t2.shape[2] % 16) != 0) {
                 throw std::runtime_error("NemoChonkMoePool(EXL3): unexpected trellis shape for " + w2_tk);
             }
             ex.w2_bits = static_cast<int>(t2.shape[2] / 16);
             validate_bits(ex.w2_bits, w2_tk);
-            ex.w2_trellis_bytes = size_t(FF / 16) * size_t(L / 16) * size_t(16 * ex.w2_bits) * sizeof(uint16_t);
+            ex.w2_trellis_bytes = size_t(FF_l / 16) * size_t(L / 16) * size_t(16 * ex.w2_bits) * sizeof(uint16_t);
             if (t2.nbytes < ex.w2_trellis_bytes) {
                 throw std::runtime_error("NemoChonkMoePool(EXL3): truncated trellis for " + w2_tk);
             }
@@ -6139,25 +6191,31 @@ void NemoChonkMoePool::init_exl3(
             }
 
             const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
-                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF_l);
             ex.vram_bytes = offs.total;
             total_exl3_bytes += ex.vram_bytes;
+            {
+                const size_t base_w1_b = size_t(L / 16) * size_t(base_FF / 16) * size_t(16 * ex.w1_bits) * sizeof(uint16_t);
+                const size_t base_w2_b = size_t(base_FF / 16) * size_t(L / 16) * size_t(16 * ex.w2_bits) * sizeof(uint16_t);
+                uniform_base_exl3_bytes += compute_exl3_expert_offsets(base_w1_b, base_w2_b, L, base_FF).total;
+            }
             exl3_max_expert_bytes_ = std::max(exl3_max_expert_bytes_, ex.vram_bytes);
-            total_bits_sum += uint64_t(ex.w1_bits + ex.w2_bits);
+            total_bits_weighted_sum += uint64_t(ex.w1_bits + ex.w2_bits) * uint64_t(FF_l);
+            total_ff_weight_sum += 2ULL * uint64_t(FF_l);
         }
     }
 
-    // Carve EXL3 MoE scratch buffers from vram_base (256-byte aligned).
+    // Carve EXL3 MoE scratch buffers from vram_base (256-byte aligned), sized for max_ff_dim_.
     exl3_max_pairs_ = size_t(max_m_route_) * size_t(std::max(1, K));
     exl3_max_m_slot_ = std::min(max_m_route_, 128);
-    const int max_dim = std::max(L, FF);
+    const int max_dim = std::max(L, max_ff_dim_);
     const size_t gpu_route_pairs = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(std::max(1, K));
     const size_t table_bytes = align256(size_t(num_layers) * size_t(max_num_experts_) * sizeof(Exl3MoeExpertDev));
     const size_t x_rot_bytes = align256(gpu_route_pairs * size_t(L) * sizeof(half));
-    const size_t a1_rot_bytes = align256(gpu_route_pairs * size_t(FF) * sizeof(half));
+    const size_t a1_rot_bytes = align256(gpu_route_pairs * size_t(max_ff_dim_) * sizeof(half));
     const size_t gpu_partials_min =
         align256(std::max(
-            size_t(2) * gpu_route_pairs * size_t(FF),
+            size_t(2) * gpu_route_pairs * size_t(max_ff_dim_),
             size_t(4) * gpu_route_pairs * size_t(L)) * sizeof(float));
     const size_t decode_ws =
         align256(16ULL * size_t(max_dim) * sizeof(half)) +
@@ -6176,8 +6234,8 @@ void NemoChonkMoePool::init_exl3(
         const bool use_ext_ws = (ext_exl3_ws != nullptr && ext_exl3_ws_bytes >= ws_out);
         return table_bytes + x_rot_bytes + a1_rot_bytes
              + align256(size_t(m_slot) * size_t(L) * sizeof(half))
-             + align256(size_t(m_slot) * size_t(FF) * sizeof(float))
-             + align256(size_t(m_slot) * size_t(FF) * sizeof(half))
+             + align256(size_t(m_slot) * size_t(max_ff_dim_) * sizeof(float))
+             + align256(size_t(m_slot) * size_t(max_ff_dim_) * sizeof(half))
              + align256(size_t(m_slot) * size_t(L) * sizeof(float))
              + align256(exl3_max_pairs_ * sizeof(int32_t))
              + align256(exl3_max_pairs_ * sizeof(float))
@@ -6217,8 +6275,8 @@ void NemoChonkMoePool::init_exl3(
     d_exl3_x_rot_        = reinterpret_cast<half*>(carve(x_rot_bytes));
     d_exl3_a1_rot_       = reinterpret_cast<half*>(carve(a1_rot_bytes));
     d_exl3_x_f16_   = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(half)));
-    d_exl3_h1_f32_  = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(float)));
-    d_exl3_a1_f16_  = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(half)));
+    d_exl3_h1_f32_  = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(float)));
+    d_exl3_a1_f16_  = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(half)));
     d_exl3_y_f32_   = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float)));
     d_exl3_tok_idx_ = reinterpret_cast<int32_t*>(carve(exl3_max_pairs_ * sizeof(int32_t)));
     d_exl3_tok_w_   = reinterpret_cast<float*>(carve(exl3_max_pairs_ * sizeof(float)));
@@ -6256,20 +6314,21 @@ void NemoChonkMoePool::init_exl3(
     auto upload_one_expert = [&](int l, int e) -> bool {
         auto& ld = layers_[size_t(l)];
         auto& ex = ld.exl3_experts[size_t(e)];
+        const int FF_l = ld.ff_dim;
         if (resident_bytes + ex.vram_bytes > resident_budget) {
             return false;
         }
         const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
-            ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+            ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF_l);
         uint8_t* dst_gpu = carve(ex.vram_bytes);
 
         std::memcpy(upload_buf.data() + offs.off_w1_t, ex.w1_trellis_raw, ex.w1_trellis_bytes);
         copy_scale_to_f16_host(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L),
                                reinterpret_cast<half*>(upload_buf.data() + offs.off_w1_suh));
-        copy_scale_to_f16_host(ex.w1_svh_raw, ex.w1_svh_dtype, size_t(FF),
+        copy_scale_to_f16_host(ex.w1_svh_raw, ex.w1_svh_dtype, size_t(FF_l),
                                reinterpret_cast<half*>(upload_buf.data() + offs.off_w1_svh));
         std::memcpy(upload_buf.data() + offs.off_w2_t, ex.w2_trellis_raw, ex.w2_trellis_bytes);
-        copy_scale_to_f16_host(ex.w2_suh_raw, ex.w2_suh_dtype, size_t(FF),
+        copy_scale_to_f16_host(ex.w2_suh_raw, ex.w2_suh_dtype, size_t(FF_l),
                                reinterpret_cast<half*>(upload_buf.data() + offs.off_w2_suh));
         copy_scale_to_f16_host(ex.w2_svh_raw, ex.w2_svh_dtype, size_t(L),
                                reinterpret_cast<half*>(upload_buf.data() + offs.off_w2_svh));
@@ -6280,13 +6339,13 @@ void NemoChonkMoePool::init_exl3(
             reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w1_t),
             reinterpret_cast<const half*>(dst_gpu + offs.off_w1_suh),
             reinterpret_cast<const half*>(dst_gpu + offs.off_w1_svh),
-            L, FF, ex.w1_bits
+            L, FF_l, ex.w1_bits
         };
         ex.w2_gpu = hf::Exl3Linear{
             reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w2_t),
             reinterpret_cast<const half*>(dst_gpu + offs.off_w2_suh),
             reinterpret_cast<const half*>(dst_gpu + offs.off_w2_svh),
-            FF, L, ex.w2_bits
+            FF_l, L, ex.w2_bits
         };
         ld.expert_to_slot[size_t(e)] = e;
         ++ld.num_vram_slots;
@@ -6456,8 +6515,8 @@ void NemoChonkMoePool::init_exl3(
     stats_.vram_slots = resident_experts;
     stats_.ram_experts = total_experts_all - resident_experts;
 
-    const double avg_bpw = (total_experts_all > 0)
-        ? (double(total_bits_sum) / double(2ULL * size_t(total_experts_all)))
+    const double avg_bpw = (total_ff_weight_sum > 0)
+        ? (double(total_bits_weighted_sum) / double(total_ff_weight_sum))
         : 0.0;
     if (mtp_total > 0) {
         std::printf(
@@ -6481,6 +6540,13 @@ void NemoChonkMoePool::init_exl3(
             double(v_off) / (1024.0 * 1024.0 * 1024.0),
             resident_experts, total_experts_all,
             100.0 * double(resident_experts) / double(std::max(1, total_experts_all)));
+    }
+    if (narrowed_layers > 0 && uniform_base_exl3_bytes > total_exl3_bytes) {
+        std::printf(
+            "[NemoChonkMoE] Per-layer dead-neuron narrowing active: %d/%d layers narrowed | saved %.1f MiB VRAM vs uniform FF=%d\n",
+            narrowed_layers, num_layers,
+            double(uniform_base_exl3_bytes - total_exl3_bytes) / (1024.0 * 1024.0),
+            base_FF);
     }
 }
 
@@ -6511,7 +6577,8 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     size_t vram_bytes,
     const std::vector<std::vector<int>>& w1_bits_per_layer,
     const std::vector<std::vector<int>>& w2_bits_per_layer,
-    int max_resident_per_layer)
+    int max_resident_per_layer,
+    const std::vector<int>& ff_dim_per_layer)
 {
     release();
     cfg_ = cfg;
@@ -6519,11 +6586,13 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
 
     const int num_layers = static_cast<int>(w1_bits_per_layer.size());
     const int L  = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
     const int K  = cfg_.moe_top_k;
     if (num_layers <= 0 || static_cast<int>(w2_bits_per_layer.size()) != num_layers ||
-        (L & 127) != 0 || (FF & 127) != 0 || !vram_base) {
+        (L & 127) != 0 || !vram_base) {
         throw std::invalid_argument("NemoChonkMoePool::init_exl3_synthetic: invalid dimensions or null vram");
+    }
+    if (!ff_dim_per_layer.empty() && static_cast<int>(ff_dim_per_layer.size()) != num_layers) {
+        throw std::invalid_argument("NemoChonkMoePool::init_exl3_synthetic: ff_dim_per_layer size != num_layers");
     }
 
     auto align256 = [](size_t n) noexcept -> size_t {
@@ -6536,16 +6605,25 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     size_t total_exl3_bytes = 0;
     int total_experts_all = 0;
     max_num_experts_ = 0;
+    max_ff_dim_ = 0;
 
     for (int l = 0; l < num_layers; ++l) {
         const int E_l = static_cast<int>(w1_bits_per_layer[size_t(l)].size());
         if (E_l <= 0 || static_cast<int>(w2_bits_per_layer[size_t(l)].size()) != E_l) {
             throw std::invalid_argument("NemoChonkMoePool::init_exl3_synthetic: invalid per-layer bits vector");
         }
+        const int FF_l = !ff_dim_per_layer.empty()
+            ? ff_dim_per_layer[size_t(l)]
+            : cfg_.moe_expert_hidden_dim_for_layer(l);
+        if (FF_l <= 0 || (FF_l & 127) != 0) {
+            throw std::invalid_argument("NemoChonkMoePool::init_exl3_synthetic: invalid per-layer FF_l (must be 128-aligned)");
+        }
         auto& ld = layers_[size_t(l)];
         ld.layer_idx = l;
         ld.num_experts = E_l;
+        ld.ff_dim = FF_l;
         max_num_experts_ = std::max(max_num_experts_, E_l);
+        max_ff_dim_ = std::max(max_ff_dim_, FF_l);
         total_experts_all += E_l;
         ld.expert_to_slot.assign(size_t(E_l), -1);
         ld.exl3_experts.resize(size_t(E_l));
@@ -6553,10 +6631,10 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
             auto& ex = ld.exl3_experts[size_t(e)];
             ex.w1_bits = w1_bits_per_layer[size_t(l)][size_t(e)];
             ex.w2_bits = w2_bits_per_layer[size_t(l)][size_t(e)];
-            ex.w1_trellis_bytes = (size_t(L) / 16ULL) * (size_t(FF) / 16ULL) * size_t(ex.w1_bits) * 16ULL * sizeof(uint16_t);
-            ex.w2_trellis_bytes = (size_t(FF) / 16ULL) * (size_t(L) / 16ULL) * size_t(ex.w2_bits) * 16ULL * sizeof(uint16_t);
+            ex.w1_trellis_bytes = (size_t(L) / 16ULL) * (size_t(FF_l) / 16ULL) * size_t(ex.w1_bits) * 16ULL * sizeof(uint16_t);
+            ex.w2_trellis_bytes = (size_t(FF_l) / 16ULL) * (size_t(L) / 16ULL) * size_t(ex.w2_bits) * 16ULL * sizeof(uint16_t);
             const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
-                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF_l);
             ex.vram_bytes = align256(offs.total);
             exl3_max_expert_bytes_ = std::max(exl3_max_expert_bytes_, ex.vram_bytes);
             total_exl3_bytes += ex.vram_bytes;
@@ -6567,16 +6645,16 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     exl3_max_pairs_  = size_t(512) * size_t(std::max(1, K));
     const size_t table_bytes  = size_t(num_layers) * size_t(max_num_experts_) * sizeof(Exl3MoeExpertDev);
     const size_t x_rot_bytes  = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(L) * sizeof(half);
-    const size_t a1_rot_bytes = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(FF) * sizeof(half);
+    const size_t a1_rot_bytes = size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(max_ff_dim_) * sizeof(half);
     const size_t ws_min_bytes = std::max<size_t>(
-        8ULL * size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(FF) * sizeof(float),
+        8ULL * size_t(EXL3_GPU_BATCH_MAX_M) * size_t(K) * size_t(max_ff_dim_) * sizeof(float),
         16ULL << 20);
     size_t ws_bytes = (vram_bytes >= (256ULL << 20)) ? std::max<size_t>(ws_min_bytes, 64ULL << 20) : ws_min_bytes;
     while (exl3_max_m_slot_ > 16) {
         const size_t est = align256(table_bytes) + align256(x_rot_bytes) + align256(a1_rot_bytes)
             + align256(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(half))
-            + align256(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(float))
-            + align256(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(half))
+            + align256(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(float))
+            + align256(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(half))
             + align256(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float))
             + align256(exl3_max_pairs_ * sizeof(int32_t))
             + align256(exl3_max_pairs_ * sizeof(float))
@@ -6587,8 +6665,8 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     if (ws_bytes > ws_min_bytes) {
         const size_t est = align256(table_bytes) + align256(x_rot_bytes) + align256(a1_rot_bytes)
             + align256(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(half))
-            + align256(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(float))
-            + align256(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(half))
+            + align256(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(float))
+            + align256(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(half))
             + align256(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float))
             + align256(exl3_max_pairs_ * sizeof(int32_t))
             + align256(exl3_max_pairs_ * sizeof(float))
@@ -6614,8 +6692,8 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     d_exl3_x_rot_        = reinterpret_cast<half*>(carve(x_rot_bytes));
     d_exl3_a1_rot_       = reinterpret_cast<half*>(carve(a1_rot_bytes));
     d_exl3_x_f16_        = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(half)));
-    d_exl3_h1_f32_       = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(float)));
-    d_exl3_a1_f16_       = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(FF) * sizeof(half)));
+    d_exl3_h1_f32_       = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(float)));
+    d_exl3_a1_f16_       = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(half)));
     d_exl3_y_f32_        = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float)));
     d_exl3_tok_idx_      = reinterpret_cast<int32_t*>(carve(exl3_max_pairs_ * sizeof(int32_t)));
     d_exl3_tok_w_        = reinterpret_cast<float*>(carve(exl3_max_pairs_ * sizeof(float)));
@@ -6646,13 +6724,14 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     size_t cold_bytes = 0;
     for (int l = 0; l < num_layers; ++l) {
         auto& ld = layers_[size_t(l)];
+        const int FF_l = ld.ff_dim;
         const int res_limit = (max_resident_per_layer >= 0)
             ? std::min(ld.num_experts, max_resident_per_layer)
             : ld.num_experts;
         for (int e = 0; e < ld.num_experts; ++e) {
             auto& ex = ld.exl3_experts[size_t(e)];
             const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
-                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
+                ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF_l);
             uint8_t* dst_gpu = carve(ex.vram_bytes);
             if (e >= res_limit) {
                 cold_bytes += ex.vram_bytes;
@@ -6663,13 +6742,13 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
                 reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w1_t),
                 reinterpret_cast<const half*>(dst_gpu + offs.off_w1_suh),
                 reinterpret_cast<const half*>(dst_gpu + offs.off_w1_svh),
-                L, FF, ex.w1_bits
+                L, FF_l, ex.w1_bits
             };
             ex.w2_gpu = hf::Exl3Linear{
                 reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w2_t),
                 reinterpret_cast<const half*>(dst_gpu + offs.off_w2_suh),
                 reinterpret_cast<const half*>(dst_gpu + offs.off_w2_svh),
-                FF, L, ex.w2_bits
+                FF_l, L, ex.w2_bits
             };
             ld.expert_to_slot[size_t(e)] = e;
             ++ld.num_vram_slots;
@@ -6741,12 +6820,13 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
 
 void NemoChonkMoePool::stage_cold_exl3_expert_async(
     const Exl3ExpertDesc& ex,
+    int ff_dim,
     hf::Exl3Linear& out_w1,
     hf::Exl3Linear& out_w2,
     cudaStream_t compute_stream)
 {
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ff_dim > 0) ? ff_dim : cfg_.moe_expert_hidden_dim;
     if (exl3_stage_busy_ && ev_exl3_stage_) {
         HF_CUDA_CHECK(cudaEventSynchronize(ev_exl3_stage_));
         exl3_stage_busy_ = false;
@@ -6800,7 +6880,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const auto& ld = layers_[size_t(layer_idx)];
     const int E = ld.num_experts;
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
     const int total_pairs = M * K;
     const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
@@ -7054,7 +7134,9 @@ bool NemoChonkMoePool::can_use_exl3_prefill_grouped(int layer_idx, int M) const 
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return false;
     const int E = layers_[size_t(layer_idx)].num_experts;
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (layers_[size_t(layer_idx)].ff_dim > 0)
+        ? layers_[size_t(layer_idx)].ff_dim
+        : cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
     if (E <= 0 || E > EXL3_PREFILL_LDS_MAX_E || K <= 0) return false;
     if (size_t(EXL3_GRP_MAX_M) * size_t(L) * sizeof(half) > 32768ULL) return false;
@@ -7082,7 +7164,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
     const auto& ld = layers_[size_t(layer_idx)];
     const int E = ld.num_experts;
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
     const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
 
@@ -7101,11 +7183,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
         }
         return 0;
     }();
-    int k_grid2 = (env_kg2_pf > 0) ? env_kg2_pf : ((M <= 128) ? 2 : 1);
-    k_grid2 = std::min(k_grid2, std::max(1, FF >> 4));
-
     const bool use_wmma = (exl3_prefill_wmma_mode_ == 2) ||
                           (exl3_prefill_wmma_mode_ == 1 && static_cast<int64_t>(M) * static_cast<int64_t>(K) * 2LL >= 5LL * static_cast<int64_t>(E));
+    int k_grid2 = (env_kg2_pf > 0) ? env_kg2_pf : ((M <= 128) ? 2 : 1);
+    k_grid2 = std::min(k_grid2, std::max(1, use_wmma ? (FF >> 7) : (FF >> 4)));
     const int tile_m = use_wmma ? EXL3_PF_TILE_M : EXL3_GRP_MAX_M;
     const int tile_shift = use_wmma ? 6 : 3;
 
@@ -7325,7 +7406,7 @@ void NemoChonkMoePool::finish_exl3_m1(
     const auto& ld = layers_[size_t(layer_idx)];
     const int E = ld.num_experts;
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
 
     // Fast path: when 100% VRAM resident (or EXL3 resident-only fast-path), launch_m1_hits_gpu
@@ -7387,7 +7468,7 @@ void NemoChonkMoePool::finish_exl3_m1(
 
         hf::Exl3Linear w1{};
         hf::Exl3Linear w2{};
-        stage_cold_exl3_expert_async(ex, w1, w2, compute_stream);
+        stage_cold_exl3_expert_async(ex, FF, w1, w2, compute_stream);
 
         hf::launch_exl3_linear(d_exl3_x_f16_, d_exl3_ws_, w1, d_exl3_h1_f32_, nullptr, 1, compute_stream);
         clamped_relu2_f32_to_f16_kernel<<<(FF + 255) / 256, 256, 0, compute_stream>>>(
@@ -7416,7 +7497,7 @@ void NemoChonkMoePool::finish_exl3_batch(
     const auto& ld_hdr = layers_[size_t(layer_idx)];
     const int E = ld_hdr.num_experts;
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld_hdr.ff_dim > 0) ? ld_hdr.ff_dim : cfg_.moe_expert_hidden_dim;
     const int K = cfg_.moe_top_k;
 
     // Zero-sync GPU-indexed path for full-VRAM (or resident-only) MTP-3 / spec-verify (M = 2..8)
@@ -7524,7 +7605,7 @@ void NemoChonkMoePool::finish_exl3_batch(
                 stats_.hits_vram += uint64_t(cnt);
                 stats_.total_vram_hits += uint64_t(cnt);
             } else {
-                stage_cold_exl3_expert_async(ex, w1, w2, compute_stream);
+                stage_cold_exl3_expert_async(ex, FF, w1, w2, compute_stream);
                 stats_.hits_ram += uint64_t(cnt);
                 stats_.total_ram_misses += uint64_t(cnt);
             }
@@ -7676,10 +7757,14 @@ void NemoChonkMoePool::launch_m1_hits_gpu(
         }
         return;
     }
-    (void)layer_idx;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) {
+        return;
+    }
     const int K = cfg_.moe_top_k;
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (layers_[size_t(layer_idx)].ff_dim > 0)
+        ? layers_[size_t(layer_idx)].ff_dim
+        : cfg_.moe_expert_hidden_dim;
     const int32_t* d_hit_k = &d_route_res_->hit_k;
 
     launch_mxfp4_quant_act_int8(d_x_f32, d_x_q_m1_, d_x_s_m1_, 1, L, compute_stream);
@@ -7716,7 +7801,7 @@ void NemoChonkMoePool::finish_m1_layer(
     }
     auto& ld = layers_[layer_idx];
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
     const int E = ld.num_experts;
 
     // Join background CPU miss dispatcher BEFORE acquiring reg_rw_mtx_ to avoid
@@ -8084,7 +8169,7 @@ void NemoChonkMoePool::finish_layer(
     auto& ld = layers_[layer_idx];
     const int K = cfg_.moe_top_k;
     const int L = cfg_.moe_latent_dim;
-    const int FF = cfg_.moe_expert_hidden_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
     const int E = ld.num_experts;
 
     if (M <= 0) return;

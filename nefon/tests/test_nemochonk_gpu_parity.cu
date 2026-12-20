@@ -7216,6 +7216,277 @@ void test_phase4c_batch3_wmma_indexer_parity() {
     chk(cudaStreamDestroy(stream), "p4c b3 destroy stream");
 }
 
+void test_per_layer_dead_neuron_narrowing_exl3_parity() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+    std::printf("\n=== 32. Per-Layer Dead-Neuron Narrowing EXL3 MoE Parity (L0=3328, L1=4096) ===\n");
+
+    const fs::path tmp_het = fs::temp_directory_path() / "nefon_per_layer_ff_exl3_het";
+    const fs::path tmp_uni = fs::temp_directory_path() / "nefon_per_layer_ff_exl3_uni";
+    const fs::path tmp_l0  = fs::temp_directory_path() / "nefon_per_layer_ff_exl3_ref0";
+    const fs::path tmp_l1  = fs::temp_directory_path() / "nefon_per_layer_ff_exl3_ref1";
+    std::error_code ec;
+    for (const auto& p : {tmp_het, tmp_uni, tmp_l0, tmp_l1}) {
+        fs::remove_all(p, ec);
+        fs::create_directories(p, ec);
+    }
+
+    constexpr int E = 8;
+    constexpr int L = 768;
+    constexpr int FF0 = 3328;
+    constexpr int FF1 = 4096;
+    constexpr int K = 4;
+    const int w1_bits[E] = {3, 3, 2, 2, 2, 3, 2, 2};
+    const int w2_bits[E] = {3, 2, 3, 2, 2, 3, 2, 2};
+
+    auto make_cfg = [&](int num_moe, int base_ff) {
+        NemoChonkConfig cfg{};
+        cfg.num_blocks = num_moe;
+        cfg.num_moe_layers = num_moe;
+        cfg.moe_num_experts = E;
+        cfg.moe_latent_dim = L;
+        cfg.moe_expert_hidden_dim = base_ff;
+        cfg.moe_top_k = K;
+        cfg.has_mtp = false;
+        cfg.squared_relu_tanh_clamp_scale = 16.0f;
+        cfg.blocks.resize(size_t(num_moe));
+        for (int b = 0; b < num_moe; ++b) {
+            cfg.blocks[size_t(b)].block_idx = b;
+            cfg.blocks[size_t(b)].mixer_sublayer_idx = b;
+            cfg.blocks[size_t(b)].ffn_sublayer_idx = b;
+            cfg.blocks[size_t(b)].ffn_type = FfnType::Moe;
+            cfg.blocks[size_t(b)].moe_ordinal = b;
+        }
+        return cfg;
+    };
+
+    auto fill_u16 = [](size_t n, uint32_t seed) {
+        std::vector<uint16_t> out(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            out[i] = static_cast<uint16_t>(s >> 16);
+        }
+        return out;
+    };
+    auto fill_f32_scale = [](size_t n, uint32_t seed, float amp) {
+        std::vector<float> out(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            const float sign = (s & 1u) ? 1.0f : -1.0f;
+            out[i] = sign * amp * (0.5f + 0.5f * float((s >> 8) & 0xFFu) / 255.0f);
+        }
+        return out;
+    };
+
+    auto add_layer_experts = [&](SyntheticSafetensorsWriter& sw, int dst_layer_id, int ff_dim, uint32_t seed_base) {
+        const std::string pfx = "layers." + std::to_string(dst_layer_id) + ".experts.";
+        for (int e = 0; e < E; ++e) {
+            const int b1 = w1_bits[e];
+            const int b2 = w2_bits[e];
+            const size_t t1_n = size_t(L / 16) * size_t(ff_dim / 16) * size_t(16 * b1);
+            const size_t t2_n = size_t(ff_dim / 16) * size_t(L / 16) * size_t(16 * b2);
+            const uint32_t sb = seed_base + uint32_t(e) * 97u;
+            sw.add_u16(pfx + std::to_string(e) + ".w1.trellis", {L / 16, ff_dim / 16, 16 * b1}, fill_u16(t1_n, sb + 1));
+            sw.add_f32(pfx + std::to_string(e) + ".w1.suh", {L}, fill_f32_scale(L, sb + 2, 0.08f));
+            sw.add_f32(pfx + std::to_string(e) + ".w1.svh", {ff_dim}, fill_f32_scale(ff_dim, sb + 3, 0.08f));
+            sw.add_u16(pfx + std::to_string(e) + ".w2.trellis", {ff_dim / 16, L / 16, 16 * b2}, fill_u16(t2_n, sb + 4));
+            sw.add_f32(pfx + std::to_string(e) + ".w2.suh", {ff_dim}, fill_f32_scale(ff_dim, sb + 5, 0.08f));
+            sw.add_f32(pfx + std::to_string(e) + ".w2.svh", {L}, fill_f32_scale(L, sb + 6, 0.08f));
+        }
+    };
+
+    // Write heterogeneous 2-layer checkpoint (L0=3328, L1=4096), uniform [4096, 4096] checkpoint,
+    // and standalone 1-layer reference checkpoints (exact same seeds/weights as L0 and L1!).
+    {
+        SyntheticSafetensorsWriter sw_het;
+        add_layer_experts(sw_het, 0, FF0, 10001u);
+        add_layer_experts(sw_het, 1, FF1, 20001u);
+        sw_het.write(tmp_het / "model.safetensors");
+
+        SyntheticSafetensorsWriter sw_uni;
+        add_layer_experts(sw_uni, 0, FF1, 10001u);
+        add_layer_experts(sw_uni, 1, FF1, 20001u);
+        sw_uni.write(tmp_uni / "model.safetensors");
+
+        SyntheticSafetensorsWriter sw_l0;
+        add_layer_experts(sw_l0, 0, FF0, 10001u);
+        sw_l0.write(tmp_l0 / "model.safetensors");
+
+        SyntheticSafetensorsWriter sw_l1;
+        add_layer_experts(sw_l1, 0, FF1, 20001u);
+        sw_l1.write(tmp_l1 / "model.safetensors");
+    }
+
+    hf::SafetensorsLoader st_het, st_uni, st_l0, st_l1;
+    st_het.open_directory(tmp_het.string());
+    st_uni.open_directory(tmp_uni.string());
+    st_l0.open_directory(tmp_l0.string());
+    st_l1.open_directory(tmp_l1.string());
+
+    const size_t pool_bytes = 256ULL << 20;
+    void *d_pool_het = nullptr, *d_pool_uni = nullptr, *d_pool_l0 = nullptr, *d_pool_l1 = nullptr;
+    chk(cudaMalloc(&d_pool_het, pool_bytes), "malloc het");
+    chk(cudaMalloc(&d_pool_uni, pool_bytes), "malloc uni");
+    chk(cudaMalloc(&d_pool_l0,  pool_bytes), "malloc ref0");
+    chk(cudaMalloc(&d_pool_l1,  pool_bytes), "malloc ref1");
+
+    // 1) Auto-detection WITHOUT moe_expert_hidden_dims in cfg (100% backward compatible!)
+    NemoChonkConfig cfg_het_auto = make_cfg(2, FF1);
+    NemoChonkMoePool pool_het;
+    pool_het.init(st_het, cfg_het_auto, d_pool_het, pool_bytes, 0, 1, false, 128);
+
+    NemoChonkConfig cfg_uni = make_cfg(2, FF1);
+    NemoChonkMoePool pool_uni;
+    pool_uni.init(st_uni, cfg_uni, d_pool_uni, pool_bytes, 0, 1, false, 128);
+
+    NemoChonkConfig cfg_l0 = make_cfg(1, FF0);
+    NemoChonkMoePool pool_l0;
+    pool_l0.init(st_l0, cfg_l0, d_pool_l0, pool_bytes, 0, 1, false, 128);
+
+    NemoChonkConfig cfg_l1 = make_cfg(1, FF1);
+    NemoChonkMoePool pool_l1;
+    pool_l1.init(st_l1, cfg_l1, d_pool_l1, pool_bytes, 0, 1, false, 128);
+
+    check(pool_het.layer_ff_dim(0) == FF0 &&
+          pool_het.layer_ff_dim(1) == FF1 &&
+          pool_het.max_ff_dim() == FF1,
+          "Per-Layer EXL3 auto-detects L0 FF=3328 & L1 FF=4096 directly from trellis shapes");
+
+    // 2) Verify EXACT VRAM savings (arena allocates only w1(FF_l)+w2(FF_l), zero 4096 padding!)
+    auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    auto exp_bytes = [&](int ff, int b1, int b2) noexcept -> size_t {
+        const size_t w1t = size_t(L / 16) * size_t(ff / 16) * size_t(16 * b1) * sizeof(uint16_t);
+        const size_t w2t = size_t(ff / 16) * size_t(L / 16) * size_t(16 * b2) * sizeof(uint16_t);
+        return align256(w1t) + align256(size_t(L) * sizeof(half)) + align256(size_t(ff) * sizeof(half))
+             + align256(w2t) + align256(size_t(ff) * sizeof(half)) + align256(size_t(L) * sizeof(half));
+    };
+    size_t expected_saved_bytes = 0;
+    for (int e = 0; e < E; ++e) {
+        expected_saved_bytes += exp_bytes(FF1, w1_bits[e], w2_bits[e]) - exp_bytes(FF0, w1_bits[e], w2_bits[e]);
+    }
+    const MoeCacheStats st_h = pool_het.stats();
+    const MoeCacheStats st_u = pool_uni.stats();
+    const size_t actual_saved_nvme = (st_u.nvme_bytes > st_h.nvme_bytes) ? (st_u.nvme_bytes - st_h.nvme_bytes) : 0;
+    const size_t actual_saved_vram = (st_u.vram_bytes > st_h.vram_bytes) ? (st_u.vram_bytes - st_h.vram_bytes) : 0;
+    char vram_msg[256];
+    std::snprintf(vram_msg, sizeof(vram_msg),
+                  "Per-Layer EXL3 VRAM arena saves exact bytes without 4096-padding (saved=%zu B, expected=%zu B)",
+                  actual_saved_vram, expected_saved_bytes);
+    check(actual_saved_nvme == expected_saved_bytes &&
+          actual_saved_vram == expected_saved_bytes &&
+          expected_saved_bytes > 0,
+          vram_msg);
+
+    // 3) Verify explicit cfg.moe_expert_hidden_dims = {3328, 4096} matches & mismatch throws
+    {
+        NemoChonkConfig cfg_bad = make_cfg(2, FF1);
+        cfg_bad.moe_expert_hidden_dims = {3712, FF1};
+        bool threw = false;
+        try {
+            NemoChonkMoePool tmp_bad;
+            tmp_bad.init(st_het, cfg_bad, d_pool_uni, pool_bytes, 0, 1, false, 128);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "Per-Layer EXL3 throws on mismatch between params.json expert_hidden_dims and checkpoint trellis");
+    }
+
+    // 4) Numerical parity across M=1, M=4 grouped verify, and M=64 prefill (WMMA + scalar) on BOTH L0=3328 & L1=4096
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "per_layer_ff stream");
+    constexpr int MAX_M = 64;
+    std::vector<float> h_x(size_t(MAX_M) * L);
+    std::vector<int32_t> h_ids(size_t(MAX_M) * K);
+    std::vector<float> h_w(size_t(MAX_M) * K);
+    uint32_t rng = 98765u;
+    auto next_u32 = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        h_x[i] = (float(next_u32() & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
+    }
+    for (int m = 0; m < MAX_M; ++m) {
+        std::vector<uint8_t> used(E, 0);
+        for (int k = 0; k < K; ++k) {
+            int e = int((next_u32() >> 16) % uint32_t(E));
+            while (used[size_t(e)]) e = (e + 1) % E;
+            used[size_t(e)] = 1;
+            h_ids[size_t(m) * K + k] = e;
+            h_w[size_t(m) * K + k] = 0.15f + 0.07f * float(k);
+        }
+    }
+
+    float *d_x = nullptr, *d_w = nullptr, *d_y_het = nullptr, *d_y_ref = nullptr;
+    int32_t* d_ids = nullptr;
+    chk(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "m x");
+    chk(cudaMalloc(&d_w, h_w.size() * sizeof(float)), "m w");
+    chk(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)), "m ids");
+    chk(cudaMalloc(&d_y_het, h_x.size() * sizeof(float)), "m yh");
+    chk(cudaMalloc(&d_y_ref, h_x.size() * sizeof(float)), "m yr");
+    chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "c x");
+    chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice), "c w");
+    chk(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "c ids");
+
+    auto check_layer_parity = [&](int layer_idx, NemoChonkMoePool& ref_pool, int ff_dim) {
+        const int test_ms[3] = {1, 4, 64};
+        for (int M : test_ms) {
+            const int modes = (M == 64) ? 2 : 1; // for M=64 test both WMMA=true and WMMA=false
+            for (int mode = 0; mode < modes; ++mode) {
+                if (M == 64) {
+                    pool_het.set_exl3_prefill_grouped(true);
+                    pool_het.set_exl3_prefill_wmma(mode == 0);
+                    ref_pool.set_exl3_prefill_grouped(false); // independent scalar reference!
+                }
+                chk(cudaMemsetAsync(d_y_het, 0x7F, size_t(M) * L * sizeof(float), stream), "poison h");
+                chk(cudaMemsetAsync(d_y_ref, 0x7F, size_t(M) * L * sizeof(float), stream), "poison r");
+
+                if (M == 1) {
+                    pool_het.launch_m1_exl3_full_vram_direct(layer_idx, d_ids, d_w, d_x, d_y_het, stream);
+                    ref_pool.resolve_m1_slots_gpu(0, d_ids, d_w, stream);
+                    ref_pool.launch_m1_hits_gpu(0, d_x, d_y_ref, stream);
+                    ref_pool.finish_m1_layer(0, d_x, d_y_ref, stream);
+                } else {
+                    pool_het.begin_route_async(layer_idx, d_ids, d_w, M, stream, d_x, M == 4);
+                    pool_het.finish_layer(layer_idx, d_x, d_y_het, M, false, nullptr, nullptr, nullptr, stream, M == 4);
+                    ref_pool.begin_route_async(0, d_ids, d_w, M, stream, d_x, M == 4);
+                    ref_pool.finish_layer(0, d_x, d_y_ref, M, false, nullptr, nullptr, nullptr, stream, M == 4);
+                }
+                chk(cudaStreamSynchronize(stream), "sync parity");
+
+                std::vector<float> h_het(size_t(M) * L), h_ref(size_t(M) * L);
+                chk(cudaMemcpy(h_het.data(), d_y_het, h_het.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h h");
+                chk(cudaMemcpy(h_ref.data(), d_y_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h r");
+                const float diff = max_abs_diff(h_ref, h_het);
+                float max_mag = 0.0f;
+                for (float v : h_ref) max_mag = std::max(max_mag, std::fabs(v));
+                const float rel = diff / std::max(1.0f, max_mag);
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                              "Per-Layer EXL3 L%d (FF=%d) M=%d %s parity: max_diff=%.2e rel=%.2e < 1e-3",
+                              layer_idx, ff_dim, M,
+                              (M == 64 ? (mode == 0 ? "WMMA-prefill" : "scalar-prefill")
+                                       : (M == 4 ? "grouped-verify" : "M1-direct")),
+                              diff, rel);
+                check(diff < 1e-3f && rel < 1e-3f && max_mag > 1e-4f, msg);
+            }
+        }
+    };
+
+    check_layer_parity(0, pool_l0, FF0);
+    check_layer_parity(1, pool_l1, FF1);
+
+    pool_het.release();
+    pool_uni.release();
+    pool_l0.release();
+    pool_l1.release();
+    chk(cudaFree(d_x), "f"); chk(cudaFree(d_w), "f"); chk(cudaFree(d_ids), "f");
+    chk(cudaFree(d_y_het), "f"); chk(cudaFree(d_y_ref), "f");
+    chk(cudaFree(d_pool_het), "f"); chk(cudaFree(d_pool_uni), "f");
+    chk(cudaFree(d_pool_l0), "f"); chk(cudaFree(d_pool_l1), "f");
+    chk(cudaStreamDestroy(stream), "destroy stream");
+    for (const auto& p : {tmp_het, tmp_uni, tmp_l0, tmp_l1}) fs::remove_all(p, ec);
+}
+
 } // namespace
 
 int main() {
@@ -7250,6 +7521,7 @@ int main() {
     test_phase4b_prefill_mtp_moe_parity();
     test_phase4c_batch1_parity();
     test_phase4c_batch3_wmma_indexer_parity();
+    test_per_layer_dead_neuron_narrowing_exl3_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

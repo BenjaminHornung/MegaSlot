@@ -203,14 +203,15 @@ public:
         int num_layers = 1,
         int max_resident_per_layer = -1);
 
-    // Heterogeneous per-layer synthetic EXL3-v5 initializer (layer-adaptive REAM & partial-VRAM testing).
+    // Heterogeneous per-layer synthetic EXL3-v5 initializer (layer-adaptive REAM, per-layer FF_l & partial-VRAM testing).
     void init_exl3_synthetic_heterogeneous(
         const NemoChonkConfig& cfg,
         void* vram_base,
         size_t vram_bytes,
         const std::vector<std::vector<int>>& w1_bits_per_layer,
         const std::vector<std::vector<int>>& w2_bits_per_layer,
-        int max_resident_per_layer = -1);
+        int max_resident_per_layer = -1,
+        const std::vector<int>& ff_dim_per_layer = {});
 
     // Device-side Tier-0 VRAM residency table [num_experts] (>= 0 resident, < 0 cold) for PSR reranking.
     const int32_t* device_expert_to_slot(int layer_idx) const noexcept;
@@ -268,7 +269,12 @@ public:
         if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return 0;
         return layers_[static_cast<size_t>(layer_idx)].num_experts;
     }
+    int layer_ff_dim(int layer_idx) const noexcept {
+        if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return 0;
+        return layers_[static_cast<size_t>(layer_idx)].ff_dim;
+    }
     int max_num_experts() const noexcept { return max_num_experts_; }
+    int max_ff_dim() const noexcept { return max_ff_dim_; }
     MoeCacheStats stats() const;
     void reset_counters();
 
@@ -299,6 +305,7 @@ private:
     struct LayerDesc {
         int layer_idx = 0;
         int num_experts = 0; // per-layer routed expert count E_l (layer-adaptive REAM)
+        int ff_dim = 0;      // per-layer routed expert hidden dim FF_l (dead-neuron narrowing)
         size_t w1_q_bytes = 0;
         size_t w1_s_bytes = 0;
         size_t w2_q_bytes = 0;
@@ -400,6 +407,7 @@ private:
         const std::vector<std::vector<float>>* router_biases_host = nullptr);
     void stage_cold_exl3_expert_async(
         const Exl3ExpertDesc& ex,
+        int ff_dim,
         hf::Exl3Linear& out_w1,
         hf::Exl3Linear& out_w2,
         cudaStream_t compute_stream);
@@ -440,6 +448,7 @@ private:
 
     NemoChonkConfig cfg_{};
     int max_num_experts_ = 0; // stride for d_exl3_expert_table_, d_expert_to_slot_, h_slot_sync_
+    int max_ff_dim_ = 0;      // max per-layer routed expert hidden dim across layers (for scratch sizing)
     bool exl3_mode_ = false;
     bool full_vram_exl3_ = false;
     bool trunk_full_vram_exl3_ = false;
