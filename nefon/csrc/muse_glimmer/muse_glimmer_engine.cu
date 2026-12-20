@@ -1620,7 +1620,7 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                 }
                 const float unique_ratio = static_cast<float>(probe_freq.size()) / static_cast<float>(probe_n);
                 if (unique_ratio > 0.08f) {
-                    if (num_tokens < 24576) {
+                    if (num_tokens < 12288) {
                         run_photon = false;
                     } else {
                         dense_large = true;

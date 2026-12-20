@@ -723,7 +723,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     const bool use_topk64 = (!greedy && !params.return_logprobs &&
                              params.repeat_penalty == 1.0f && params.presence_penalty == 0.0f &&
                              params.frequency_penalty == 0.0f &&
-                             params.top_k > 0 && params.top_k <= 64);
+                             params.top_k <= 64);
     if (use_df2 && limit > 1) {
         const int B = dflash_->block_size();
         std::vector<int64_t> draft_block(static_cast<size_t>(B));
