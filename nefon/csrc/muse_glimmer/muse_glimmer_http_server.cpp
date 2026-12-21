@@ -600,6 +600,10 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         (static_cast<int>(hist.size()) - static_cast<int>(lcp)) > 32) {
         lcp = static_cast<size_t>(engine_.swa_ckpt_raw_pos());
     }
+    if (engine_.use_kvarn_global() && (lcp & 127u) != 0 &&
+        (engine_.cur_pos() >> 7) != (static_cast<int>(lcp) >> 7)) {
+        lcp &= ~size_t(127u);
+    }
     if (lcp > 0 && engine_.try_reuse_prefix(static_cast<int>(lcp))) {
         res.prefix_hit = lcp;
     } else {
