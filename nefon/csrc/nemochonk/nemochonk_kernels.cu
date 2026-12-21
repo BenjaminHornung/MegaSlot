@@ -12,6 +12,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace hf {
 namespace nemochonk {
@@ -8603,6 +8606,38 @@ void launch_dsa_idx_k_quant_store_i4(
         ik_in, k_norm_w, k_norm_b, norm_eps, idx_k_cache_bytes, past_len, M, max_seq);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+inline void maybe_sync_dsa_idx_amd(cudaStream_t stream, int M, const char* caller) {
+    // On native Windows WDDM and WSL2 /dev/dxg ROCm (no /dev/kfd), flush pending prefill
+    // packets before the sparse indexer scorer to avoid ROCr/DXG recycled AQL queue
+    // HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION faults.
+    // Zero impact on native Linux KFD, CUDA, M==1 decode, or M<=8 verify on WSL2.
+    static const int min_sync_m = []() -> int {
+        if (const char* env = std::getenv("NEFON_DSA_IDX_SYNC"); env && env[0]) {
+            const bool on = (env[0] != '0' && env[0] != 'n' && env[0] != 'N' &&
+                             env[0] != 'f' && env[0] != 'F');
+            return on ? 2 : 0;
+        }
+#if defined(_WIN32)
+        return 2;
+#elif defined(__linux__)
+        const bool is_wsl2_dxg = (access("/dev/dxg", F_OK) == 0) && (access("/dev/kfd", F_OK) != 0);
+        return is_wsl2_dxg ? 9 : 0;
+#else
+        return 0;
+#endif
+    }();
+    if (min_sync_m > 0 && M >= min_sync_m && !dsa_stream_is_capturing(stream)) {
+        const cudaError_t sync_err = cudaStreamSynchronize(stream);
+        if (sync_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string(caller) + ": cudaStreamSynchronize failed: " +
+                cudaGetErrorString(sync_err));
+        }
+    }
+}
+#endif
+
 void launch_dsa_idx_score_topk(
     const float* iq,
     const float* iw_scaled,
@@ -8632,26 +8667,7 @@ void launch_dsa_idx_score_topk(
     const dim3 score_grid(num_k_tiles, M);
 
 #if defined(__HIP_PLATFORM_AMD__)
-    // Gate stream sync to native Windows WDDM or explicit NEFON_DSA_IDX_SYNC=1 so Linux/WSL
-    // ROCm verify and prefill steps do not pay 8-256 host round-trips per chunk.
-    static const bool need_dsa_idx_sync = []() {
-        if (const char* env = std::getenv("NEFON_DSA_IDX_SYNC"); env && env[0]) {
-            return env[0] != '0' && env[0] != 'n' && env[0] != 'N' && env[0] != 'f' && env[0] != 'F';
-        }
-#if defined(_WIN32)
-        return true;
-#else
-        return false;
-#endif
-    }();
-    if (need_dsa_idx_sync && M > 1) {
-        const cudaError_t sync_err = cudaStreamSynchronize(stream);
-        if (sync_err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("launch_dsa_idx_score_topk: cudaStreamSynchronize failed: ") +
-                cudaGetErrorString(sync_err));
-        }
-    }
+    maybe_sync_dsa_idx_amd(stream, M, "launch_dsa_idx_score_topk");
 #endif
 
     DsaFastScratch* fast_sc = (M <= DSA_FAST_MAX_M && max_seq >= 2048)
@@ -8872,6 +8888,11 @@ void launch_dsa_idx_score_topk_bf16(
 
     const int max_seq = past_len + M;
     const size_t score_stride = static_cast<size_t>(max_seq);
+
+#if defined(__HIP_PLATFORM_AMD__)
+    maybe_sync_dsa_idx_amd(stream, M, "launch_dsa_idx_score_topk_bf16");
+#endif
+
     DsaFastScratch* fast_sc = (M <= DSA_FAST_MAX_M && max_seq >= 2048)
         ? get_dsa_fast_scratch(stream) : nullptr;
     static const bool use_idx_fused = []() {
