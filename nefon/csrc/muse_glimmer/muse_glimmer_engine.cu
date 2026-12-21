@@ -638,6 +638,10 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         };
         const bool use_kmaj = (std::getenv("NEFON_NO_Q4K_KMAJ") == nullptr);
         for (auto& lw : layers_) {
+            try_repack(lw.wq, use_kmaj);
+            try_repack(lw.wgate, use_kmaj);
+            try_repack(lw.wk, use_kmaj);
+            try_repack(lw.wv, use_kmaj);
             try_repack(lw.wo, use_kmaj);
             try_repack(lw.ffn_gate, use_kmaj);
             try_repack(lw.ffn_up, use_kmaj);
@@ -2135,12 +2139,19 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             }
         } else if (!is_exl3_ && cur_m >= 16) {
             launch_mg_rmsnorm_bf16(d_x_, lw.attn_norm, d_x_bf16_, cur_m, H, cfg_.rms_norm_eps, stream_);
-            ggml_q::launch_ggml_linear_pair_bf16_in(lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
-                                                    d_x_bf16_, d_q_, d_gate_, cur_m, QD, H,
-                                                    d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
-            ggml_q::launch_ggml_linear_pair_bf16_in(lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
-                                                    d_x_bf16_, d_k_, d_v_, cur_m, KVD, H,
-                                                    d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            if (lw.wq.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wq.ptr, d_x_bf16_, d_q_, cur_m, QD, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_, lw.wq.is_q4k_t16_kmaj);
+                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wgate.ptr, d_x_bf16_, d_gate_, cur_m, QD, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_, lw.wgate.is_q4k_t16_kmaj);
+                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wk.ptr, d_x_bf16_, d_k_, cur_m, KVD, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_, lw.wk.is_q4k_t16_kmaj);
+                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wv.ptr, d_x_bf16_, d_v_, cur_m, KVD, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_, lw.wv.is_q4k_t16_kmaj);
+            } else {
+                ggml_q::launch_ggml_linear_pair_bf16_in(lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
+                                                        d_x_bf16_, d_q_, d_gate_, cur_m, QD, H,
+                                                        d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                ggml_q::launch_ggml_linear_pair_bf16_in(lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
+                                                        d_x_bf16_, d_k_, d_v_, cur_m, KVD, H,
+                                                        d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+            }
         } else if (is_exl3_) {
             launch_mg_rmsnorm_f16(d_x_, lw.attn_norm, d_exl3_x_f16_, cur_m, H, cfg_.rms_norm_eps, stream_);
             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wq.exl3, d_q_, nullptr, cur_m, stream_);
