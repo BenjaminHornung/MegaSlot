@@ -240,7 +240,7 @@ bool launch_ggml_q4k_t16_quad_q8_in(
     const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
-    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream, bool kmaj = false);
 
 bool launch_ggml_q4k_t16_gate_up_silu_q8_in(
     const void* W_gate_t16, const void* W_up_t16,
@@ -253,6 +253,10 @@ void launch_ggml_q4k_t16_linear_bf16_in(
     int M, int N, int K,
     __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
     __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream, bool kmaj = false);
+
+void launch_ggml_q4k_t16_embed_lookup(
+    const void* W_t16_dev, const int32_t* d_token_ids,
+    float* out_f32, int M, int N, int K, cudaStream_t stream, bool kmaj = false);
 
 bool launch_ggml_q4k_gate_up_silu_q8_in(
     const void* W_gate, const void* W_up,

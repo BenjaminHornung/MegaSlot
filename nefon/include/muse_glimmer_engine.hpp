@@ -121,9 +121,12 @@ public:
     const float* out_norm_ptr() const { return w_out_norm_; }
     const float* hidden_buffer() const { return d_x_; }
     uint32_t embed_type() const { return w_embd_.type; }
+    bool embed_is_q4k_t16() const { return w_embd_.is_q4k_t16; }
+    bool embed_is_q4k_t16_kmaj() const { return w_embd_.is_q4k_t16_kmaj; }
     const void* output_ptr() const { return w_output_.ptr; }
     uint32_t output_type() const { return w_output_.type; }
     bool output_is_q4k_t16() const { return w_output_.is_q4k_t16; }
+    bool output_is_q4k_t16_kmaj() const { return w_output_.is_q4k_t16_kmaj; }
     cudaStream_t stream() const { return stream_; }
     cublasHandle_t cublas() const { return cublas_; }
 
