@@ -89,6 +89,22 @@ struct SignalWatcher {
     }
 };
 
+static void print_startup_banner(const ServeCliOptions& opt,
+                                 const char* arch_name,
+                                 int max_ctx,
+                                 const char* drafter,
+                                 bool photon) {
+    std::fprintf(stderr,
+        "\n[nefon-serve] Ready:\n"
+        "  Web UI:     http://%s:%d/ui\n"
+        "  Model:      %s (arch=%s)\n"
+        "  KV/Ctx:     kv=%s max_ctx=%d\n"
+        "  Drafter:    %s  PHOTON=%s\n\n",
+        opt.scfg.host.c_str(), opt.scfg.port, opt.scfg.model_id.c_str(), arch_name,
+        opt.ecfg.kv_cache_mode.empty() ? "int8" : opt.ecfg.kv_cache_mode.c_str(),
+        max_ctx, drafter, photon ? "on" : "off");
+}
+
 int main(int argc, char** argv) {
     ServeCliOptions opt;
     try {
@@ -329,6 +345,8 @@ int main(int argc, char** argv) {
             if (opt.scfg.model_dir.empty()) opt.scfg.model_dir = opt.model_dir;
             dsv41::Dsv41HttpServer server(engine, engine.tokenizer(), opt.scfg);
             g_dsv41_server.store(&server, std::memory_order_release);
+            print_startup_banner(opt, "deepseek-v4.1", dopt.max_seq_len,
+                                 dopt.enable_dspark ? "dspark" : "none", dopt.enable_photon);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -466,6 +484,9 @@ int main(int argc, char** argv) {
             }
             muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr);
             g_muse_glimmer_server.store(&server, std::memory_order_release);
+            print_startup_banner(opt, "muse-glimmer", engine.max_seq_len(),
+                                 mtp1_ptr ? "dflash2+mtp1" : (dflash_ptr ? "dflash2" : "none"),
+                                 engine.photon_enabled());
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -579,6 +600,9 @@ int main(int argc, char** argv) {
             qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
                                                 std::move(qwen38_session_file), std::move(mmproj_path));
             g_qwen4exp_server.store(&server, std::memory_order_release);
+            print_startup_banner(opt, "qwen4exp", engine.max_seq_len(),
+                                 draft_ptr ? "dfly2" : "none",
+                                 opt.prefill_profile != "default" && opt.prefill_profile != "lossless");
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -762,6 +786,9 @@ int main(int argc, char** argv) {
                                       opt.prefill_profile == "photon-dsa-fast");
             inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file), ink2_photon);
             g_inkling2_server.store(&server, std::memory_order_release);
+            print_startup_banner(opt, "inkling2", static_cast<int>(engine.max_seq_len()),
+                                 dflash2_ptr ? "dflash2" : (dspark_ptr ? "dspark" : "none"),
+                                 ink2_photon);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -781,6 +808,7 @@ int main(int argc, char** argv) {
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg);
         g_server.store(&server, std::memory_order_release);
+        print_startup_banner(opt, "qwen4", engine.total_context_capacity(), "gaad/mtp", false);
 #if !defined(_WIN32)
         std::signal(SIGPIPE, SIG_IGN);
 #endif

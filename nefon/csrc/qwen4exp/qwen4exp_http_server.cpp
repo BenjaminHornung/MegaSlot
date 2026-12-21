@@ -1,4 +1,5 @@
 #include "qwen4exp_http_server.hpp"
+#include "http_common.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
 #ifndef NEFON_VERSION
@@ -1084,6 +1085,12 @@ void Qwen4ExpHttpServer::run() {
                                              static_cast<int64_t>(std::time(nullptr))).dump(),
                         "application/json");
     });
+    http_common::register_model_detail_endpoint(svr, cfg_.model_id, effective_max_ctx(), "nefon-qwen4exp");
+    http_common::register_tokenize_endpoints(svr, tok_);
+    static std::atomic<uint64_t> qwen4exp_qdepth{0};
+    static http_common::LogRingBuffer qwen4exp_log_ring{128};
+    http_common::register_queue_and_logs_endpoints(
+        svr, qwen4exp_qdepth, qwen4exp_log_ring, [this]() { return busy_.load(); });
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
@@ -1352,6 +1359,9 @@ void Qwen4ExpHttpServer::run() {
                     {"avg_accepted", avg_acc}
                 }}
             };
+            http_common::set_nefon_telemetry_headers(
+                res, gres.prefix_hit, gres.prefix_hit > 0 ? "hit" : "miss",
+                gres.spec_accepted, gres.spec_steps);
             res.set_content(resp.dump(), "application/json");
             return;
         }
@@ -1619,6 +1629,9 @@ void Qwen4ExpHttpServer::run() {
                     {"cache_read_input_tokens", gres.prefix_hit}
                 }}
             };
+            http_common::set_nefon_telemetry_headers(
+                res, gres.prefix_hit, gres.prefix_hit > 0 ? "hit" : "miss",
+                gres.spec_accepted, gres.spec_steps);
             res.set_content(resp.dump(), "application/json");
             return;
         }
