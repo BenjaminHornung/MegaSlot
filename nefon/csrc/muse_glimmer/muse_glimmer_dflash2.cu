@@ -767,7 +767,7 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
             launch_mg_f32_to_i8(d_conv_, d_x_i8_, d_x_scale_, d_x_sum_, B, H, stream);
             if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16) {
                 bool gus_ok = false;
-                if (B <= 8 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
+                if (B <= 16 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
                     gus_ok = ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
                         lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                         d_y_i8_, d_y_scale_, d_y_sum_, B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj);
