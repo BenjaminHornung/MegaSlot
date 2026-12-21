@@ -191,6 +191,13 @@ bool launch_ggml_q4k_pair_q8_in(
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y0_f32, float* y1_f32, int M, int N, int K, cudaStream_t stream);
 
+// Fused 4-projection Q4_K x Q8_32 linear sharing (x_i8, x_scale, x_sum) across arbitrary N[0..3].
+bool launch_ggml_q4k_quad_q8_in(
+    const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
+
 bool launch_ggml_q4k_gate_up_silu_q8_in(
     const void* W_gate, const void* W_up,
     const int8_t* x_i8, const float* x_scale, const float* x_sum,

@@ -180,7 +180,7 @@ void mg_rmsnorm_i8_kernel(
     int8_t* __restrict__ out_i8,
     float* __restrict__ out_scale,
     float* __restrict__ out_sum,
-    int M, int H, float eps)
+    int M, int H, float eps, float out_scale_mult)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -200,7 +200,7 @@ void mg_rmsnorm_i8_kernel(
     }
     __shared__ float s_red[256];
     const float tot = block_reduce_sum_256(sq, s_red);
-    const float inv = rsqrtf(tot / float(H) + eps);
+    const float inv = rsqrtf(tot / float(H) + eps) * out_scale_mult;
 
     for (int g = warp; g < ng; g += 8) {
         const int d = g * 32 + lane;
@@ -1310,10 +1310,10 @@ void launch_mg_rmsnorm(
 void launch_mg_rmsnorm_i8(
     const float* x, const float* w,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, float eps, cudaStream_t stream)
+    int M, int H, float eps, cudaStream_t stream, float out_scale_mult)
 {
     if (M <= 0) return;
-    mg_rmsnorm_i8_kernel<<<M, 256, 0, stream>>>(x, w, out_i8, out_scale, out_sum, M, H, eps);
+    mg_rmsnorm_i8_kernel<<<M, 256, 0, stream>>>(x, w, out_i8, out_scale, out_sum, M, H, eps, out_scale_mult);
 }
 
 void launch_mg_f32_to_i8(

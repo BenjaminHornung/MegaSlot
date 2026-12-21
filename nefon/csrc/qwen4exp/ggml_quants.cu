@@ -5908,14 +5908,13 @@ bool launch_ggml_q4k_gate_up_silu_wmma_bf16(
 }
 
 template <bool SPLIT_K, int MAX_M = 16>
-__global__ __launch_bounds__(128)
-void ggml_linear_q4k_bm16_bn32_bk256_q8in_gfx11_kernel(
+__device__ __forceinline__ void ggml_linear_q4k_bn32_bk256_q8in_impl(
     const uint8_t* __restrict__ W_dev,
     const int8_t* __restrict__ X_i8,
     const float* __restrict__ X_scale,
     const float* __restrict__ X_sum,
     float* __restrict__ Y_f32,
-    int M, int N, int K, size_t rbytes)
+    int M, int N, int K, size_t rbytes, int cta_n)
 {
     __shared__ int8_t  s_A[16][272];
     __shared__ uint8_t s_B[32][272];
@@ -5925,7 +5924,6 @@ void ggml_linear_q4k_bm16_bn32_bk256_q8in_gfx11_kernel(
     __shared__ float   s_dm[32][9];
     __shared__ float   s_red[2][16][32];
 
-    const int cta_n = int(blockIdx.x) * 32;
     const int tid   = int(threadIdx.x);
     const int warp  = tid >> 5;  // 0..3
     const int wn    = warp & 1;  // 0..1
@@ -6060,6 +6058,44 @@ void ggml_linear_q4k_bm16_bn32_bk256_q8in_gfx11_kernel(
             }
         }
     }
+}
+
+template <bool SPLIT_K, int MAX_M = 16>
+__global__ __launch_bounds__(128)
+void ggml_linear_q4k_bm16_bn32_bk256_q8in_gfx11_kernel(
+    const uint8_t* __restrict__ W_dev,
+    const int8_t* __restrict__ X_i8,
+    const float* __restrict__ X_scale,
+    const float* __restrict__ X_sum,
+    float* __restrict__ Y_f32,
+    int M, int N, int K, size_t rbytes)
+{
+    ggml_linear_q4k_bn32_bk256_q8in_impl<SPLIT_K, MAX_M>(
+        W_dev, X_i8, X_scale, X_sum, Y_f32, M, N, K, rbytes, int(blockIdx.x) * 32);
+}
+
+struct Q4kQuadSpec {
+    const uint8_t* w[4];
+    float* y[4];
+    int n[4];
+    int cta_off[5];
+};
+
+__global__ __launch_bounds__(128)
+void ggml_linear_q4k_quad_bm16_bn32_bk256_q8in_gfx11_kernel(
+    Q4kQuadSpec spec,
+    const int8_t* __restrict__ X_i8,
+    const float* __restrict__ X_scale,
+    const float* __restrict__ X_sum,
+    int M, int K, size_t rbytes)
+{
+    const int bx = int(blockIdx.x);
+    int p = 0;
+    if (bx >= spec.cta_off[2]) p = (bx >= spec.cta_off[3]) ? 3 : 2;
+    else if (bx >= spec.cta_off[1]) p = 1;
+    const int cta_n = (bx - spec.cta_off[p]) * 32;
+    ggml_linear_q4k_bn32_bk256_q8in_impl<false, 16>(
+        spec.w[p], X_i8, X_scale, X_sum, spec.y[p], M, spec.n[p], K, rbytes, cta_n);
 }
 
 template <bool SPLIT_K, bool FUSED_SILU>
@@ -6939,6 +6975,37 @@ bool launch_ggml_q4k_pair_q8_in(
     return true;
 }
 
+bool launch_ggml_q4k_quad_q8_in(
+    const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream)
+{
+    if (M <= 0 || M > 16 || (K & 255) != 0 || (std::getenv("NEFON_NO_Q8IN") != nullptr) ||
+        (std::getenv("NEFON_NO_W4A8") != nullptr) || (std::getenv("NEFON_NO_WMMA_LINEAR") != nullptr)) {
+        return false;
+    }
+    const size_t rb = row_bytes(uint32_t(GgmlType::Q4_K), K);
+    if (((reinterpret_cast<uintptr_t>(W0_dev) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(W1_dev) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(W2_dev) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(W3_dev) & 15u) != 0) || ((rb & 15u) != 0)) {
+        return false;
+    }
+    Q4kQuadSpec spec{};
+    spec.w[0] = static_cast<const uint8_t*>(W0_dev); spec.y[0] = y0_f32; spec.n[0] = N0;
+    spec.w[1] = static_cast<const uint8_t*>(W1_dev); spec.y[1] = y1_f32; spec.n[1] = N1;
+    spec.w[2] = static_cast<const uint8_t*>(W2_dev); spec.y[2] = y2_f32; spec.n[2] = N2;
+    spec.w[3] = static_cast<const uint8_t*>(W3_dev); spec.y[3] = y3_f32; spec.n[3] = N3;
+    spec.cta_off[0] = 0;
+    for (int i = 0; i < 4; ++i) spec.cta_off[i + 1] = spec.cta_off[i] + (spec.n[i] + 31) / 32;
+    dim3 grid(spec.cta_off[4]);
+    ggml_linear_q4k_quad_bm16_bn32_bk256_q8in_gfx11_kernel<<<grid, 128, 0, stream>>>(
+        spec, x_i8, x_scale, x_sum, M, K, rb);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+}
+
 bool launch_ggml_q4k_gate_up_silu_q8_in(
     const void* W_gate, const void* W_up,
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
@@ -7262,6 +7329,13 @@ bool launch_ggml_q4k_gate_up_silu_q8_in(
     return false;
 }
 #endif
+bool launch_ggml_q4k_quad_q8_in(
+    const void*, const void*, const void*, const void*,
+    const int8_t*, const float*, const float*,
+    float*, float*, float*, float*,
+    int, int, int, int, int, int, cudaStream_t) {
+    return false;
+}
 #endif
 
 #if !defined(__HIP_PLATFORM_AMD__)

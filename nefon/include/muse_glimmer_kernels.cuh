@@ -45,7 +45,8 @@ void launch_mg_rmsnorm_i8(
     float* out_scale,
     float* out_sum,
     int M, int H, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float out_scale_mult = 1.0f);
 
 // FP32 -> Q8_32 quantization (H % 32 == 0)
 void launch_mg_f32_to_i8(
