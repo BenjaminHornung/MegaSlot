@@ -197,6 +197,23 @@ void launch_pack_qkv_rows_f32(
 }
 
 __global__ __launch_bounds__(256)
+void concat_pair_rows_f32_vec4_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int H4)
+{
+    const int m = blockIdx.y;
+    const int c4 = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int two_h4 = H4 * 2;
+    if (c4 >= two_h4) return;
+    const float4* src = (c4 < H4)
+        ? (reinterpret_cast<const float4*>(a) + size_t(m) * size_t(H4) + size_t(c4))
+        : (reinterpret_cast<const float4*>(b) + size_t(m) * size_t(H4) + size_t(c4 - H4));
+    reinterpret_cast<float4*>(out)[size_t(m) * size_t(two_h4) + size_t(c4)] = *src;
+}
+
+__global__ __launch_bounds__(256)
 void concat_pair_rows_f32_kernel(
     const float* __restrict__ a,
     const float* __restrict__ b,
@@ -223,8 +240,18 @@ void launch_concat_pair_rows_f32(
     int H,
     cudaStream_t stream)
 {
+    if (M <= 0 || H <= 0) return;
+    if (((H & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(b) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)) {
+        const int H4 = H >> 2;
+        const dim3 grid(static_cast<unsigned int>((H4 * 2 + 255) / 256), static_cast<unsigned int>(M));
+        concat_pair_rows_f32_vec4_kernel<<<grid, 256, 0, stream>>>(a, b, out, H4);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
     const size_t total = size_t(M) * size_t(H) * 2ULL;
-    if (total == 0) return;
     concat_pair_rows_f32_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(
         a, b, out, M, H);
     HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -234,6 +261,13 @@ __global__ __launch_bounds__(1)
 void nemochonk_inc_i32_kernel(int32_t* p) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         p[0] += 1;
+    }
+}
+
+__global__ __launch_bounds__(1)
+void nemochonk_set_dec_i32_kernel(const int32_t* __restrict__ src, int32_t* __restrict__ dst) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        dst[0] = src[0] - 1;
     }
 }
 
@@ -261,6 +295,195 @@ __device__ __forceinline__ float fp16_bits_to_f32_dev(uint16_t h) noexcept {
         f_bits = sign | ((exp + 112u) << 23) | (mant << 13);
     }
     return __uint_as_float(f_bits);
+}
+
+// Fused speculative MTP input prep inside verify_graph_cache_[M]:
+//   e = mapped_embed_lookup(d_tok_ids[m])
+//   h = (m == 0) ? d_last_trunk_hidden : d_verify_hiddens[m - 1]
+//   d_mtp_cat[m, 0..H-1]   = rmsnorm(e, norm_e, eps)
+//   d_mtp_cat[m, H..2H-1]  = rmsnorm(h, norm_h, eps)
+// Replaces 2x D2D + 1x H2D + embed_lookup + norm_e + norm_h + concat_pair_rows (7 -> 1 launch!).
+template <int DTYPE_CODE>
+__global__ __launch_bounds__(256)
+void nemochonk_mtp_prep_cat_rmsnorm_kernel(
+    const void* __restrict__ emb,
+    const int32_t* __restrict__ d_tok_ids,
+    const float* __restrict__ d_last_trunk_hidden,
+    const float* __restrict__ d_verify_hiddens,
+    const float* __restrict__ norm_e,
+    const float* __restrict__ norm_h,
+    float* __restrict__ d_mtp_cat,
+    int H,
+    int row_elems,
+    int V,
+    float eps)
+{
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    int32_t tid_tok = d_tok_ids[m];
+    if (tid_tok < 0 || tid_tok >= V) tid_tok = 0;
+
+    const float* h_src = (m == 0)
+        ? d_last_trunk_hidden
+        : (d_verify_hiddens + size_t(m - 1) * size_t(H));
+    float* out_e = d_mtp_cat + size_t(m) * size_t(2 * H);
+    float* out_h = out_e + H;
+
+    const size_t row_off = size_t(tid_tok) * size_t(row_elems);
+    float sq_e = 0.0f;
+    float sq_h = 0.0f;
+
+    if constexpr (DTYPE_CODE == 0) {
+        const uint16_t* e_src = static_cast<const uint16_t*>(emb) + row_off;
+        for (int d = tid; d < H; d += 256) {
+            const float ev = __uint_as_float(uint32_t(e_src[d]) << 16);
+            const float hv = h_src[d];
+            out_e[d] = ev;
+            out_h[d] = hv;
+            sq_e = fmaf(ev, ev, sq_e);
+            sq_h = fmaf(hv, hv, sq_h);
+        }
+    } else if constexpr (DTYPE_CODE == 1) {
+        const float* e_src = static_cast<const float*>(emb) + row_off;
+        for (int d = tid; d < H; d += 256) {
+            const float ev = e_src[d];
+            const float hv = h_src[d];
+            out_e[d] = ev;
+            out_h[d] = hv;
+            sq_e = fmaf(ev, ev, sq_e);
+            sq_h = fmaf(hv, hv, sq_h);
+        }
+    } else {
+        const uint16_t* e_src = static_cast<const uint16_t*>(emb) + row_off;
+        for (int d = tid; d < H; d += 256) {
+            const float ev = fp16_bits_to_f32_dev(e_src[d]);
+            const float hv = h_src[d];
+            out_e[d] = ev;
+            out_h[d] = hv;
+            sq_e = fmaf(ev, ev, sq_e);
+            sq_h = fmaf(hv, hv, sq_h);
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq_e += __shfl_down_sync(0xFFFFFFFFu, sq_e, off);
+        sq_h += __shfl_down_sync(0xFFFFFFFFu, sq_h, off);
+    }
+    __shared__ float s_e[8];
+    __shared__ float s_h[8];
+    __shared__ float s_inv_e;
+    __shared__ float s_inv_h;
+    if (lane == 0) {
+        s_e[warp] = sq_e;
+        s_h[warp] = sq_h;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float se = 0.0f, sh = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            se += s_e[w];
+            sh += s_h[w];
+        }
+        s_inv_e = rsqrtf(se / float(H) + eps);
+        s_inv_h = rsqrtf(sh / float(H) + eps);
+    }
+    __syncthreads();
+
+    const float inv_e = s_inv_e;
+    const float inv_h = s_inv_h;
+    if (norm_e != nullptr) {
+        for (int d = tid; d < H; d += 256) out_e[d] = out_e[d] * inv_e * norm_e[d];
+    }
+    if (norm_h != nullptr) {
+        for (int d = tid; d < H; d += 256) out_h[d] = out_h[d] * inv_h * norm_h[d];
+    }
+}
+
+void launch_mtp_prep_cat_rmsnorm(
+    const void* d_emb,
+    const int32_t* d_tok_ids,
+    const float* d_last_trunk_hidden,
+    const float* d_verify_hiddens,
+    const float* norm_e,
+    const float* norm_h,
+    float* d_mtp_cat,
+    int M,
+    int H,
+    int row_elems,
+    int V,
+    float eps,
+    int dtype_code,
+    cudaStream_t stream)
+{
+    if (!d_emb || !d_tok_ids || !d_last_trunk_hidden || !d_verify_hiddens || !d_mtp_cat || M <= 0 || H <= 0) {
+        return;
+    }
+    if (dtype_code == 0) {
+        nemochonk_mtp_prep_cat_rmsnorm_kernel<0><<<M, 256, 0, stream>>>(
+            d_emb, d_tok_ids, d_last_trunk_hidden, d_verify_hiddens,
+            norm_e, norm_h, d_mtp_cat, H, row_elems, V, eps);
+    } else if (dtype_code == 1) {
+        nemochonk_mtp_prep_cat_rmsnorm_kernel<1><<<M, 256, 0, stream>>>(
+            d_emb, d_tok_ids, d_last_trunk_hidden, d_verify_hiddens,
+            norm_e, norm_h, d_mtp_cat, H, row_elems, V, eps);
+    } else {
+        nemochonk_mtp_prep_cat_rmsnorm_kernel<2><<<M, 256, 0, stream>>>(
+            d_emb, d_tok_ids, d_last_trunk_hidden, d_verify_hiddens,
+            norm_e, norm_h, d_mtp_cat, H, row_elems, V, eps);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// On-GPU greedy verify commit (inside verify_graph_cache_[M]):
+//   - Computes exact accepted count n_acc in [0..K]
+//   - Advances *d_gdp_ring_slot = (*d_gdp_ring_slot + n_acc) % ring_slots
+//   - Copies d_verify_hiddens[n_acc] -> d_last_trunk_hidden (float4 vectorized)
+// Eliminates post-sync 4B H2D ring update + H-float D2D hidden copy!
+__global__ __launch_bounds__(256)
+void nemochonk_verify_commit_kernel(
+    const int32_t* __restrict__ d_argmax,
+    const int32_t* __restrict__ d_toks,
+    const float* __restrict__ d_verify_hiddens,
+    int32_t* __restrict__ d_gdp_ring_slot,
+    float* __restrict__ d_last_trunk_hidden,
+    int K,
+    int H,
+    int ring_slots)
+{
+    __shared__ int s_n_acc;
+    if (threadIdx.x == 0) {
+        int n_acc = 0;
+        while (n_acc < K && d_argmax[n_acc] == d_toks[1 + n_acc]) {
+            ++n_acc;
+        }
+        s_n_acc = n_acc;
+        if (d_gdp_ring_slot != nullptr && ring_slots > 1) {
+            d_gdp_ring_slot[0] = (d_gdp_ring_slot[0] + n_acc) % ring_slots;
+        }
+    }
+    __syncthreads();
+    if (d_verify_hiddens != nullptr && d_last_trunk_hidden != nullptr) {
+        const float* src = d_verify_hiddens + size_t(s_n_acc) * size_t(H);
+        if (((H & 3) == 0) &&
+            ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(d_last_trunk_hidden) & 15u) == 0u)) {
+            const float4* s4 = reinterpret_cast<const float4*>(src);
+            float4* d4 = reinterpret_cast<float4*>(d_last_trunk_hidden);
+            const int H4 = H >> 2;
+            for (int i = threadIdx.x; i < H4; i += 256) {
+                d4[i] = s4[i];
+            }
+        } else {
+            for (int i = threadIdx.x; i < H; i += 256) {
+                d_last_trunk_hidden[i] = src[i];
+            }
+        }
+    }
 }
 
 // Zero-sync device-side embedding lookup from mapped pinned host (or registered mmap) table.
@@ -708,6 +931,9 @@ void NemoChonkEngine::release() {
         prefix_disk_hits_ = 0;
     }
 
+    // Ensure all async work on stream_ finishes before freeing pinned host buffers, events, or arena VRAM.
+    wait_clear_kv_prefetch();
+    if (stream_) { (void)cudaStreamSynchronize(stream_); }
     destroy_m1_graphs();
     m1_graph_a_.clear();
     m1_graph_b_.clear();
@@ -738,6 +964,13 @@ void NemoChonkEngine::release() {
     if (h_dsa_ctrl_)      { (void)cudaFreeHost(h_dsa_ctrl_); h_dsa_ctrl_ = nullptr; }
     h_dsa_pos_ = nullptr;
     if (h_mtp_tok_ids_)   { (void)cudaFreeHost(h_mtp_tok_ids_); h_mtp_tok_ids_ = nullptr; }
+    for (int i = 0; i < PF_TOK_RING_SLOTS; ++i) {
+        if (ev_pf_tok_ids_[i]) { (void)cudaEventDestroy(ev_pf_tok_ids_[i]); ev_pf_tok_ids_[i] = nullptr; }
+        if (h_pf_tok_ids_ring_[i]) { (void)cudaFreeHost(h_pf_tok_ids_ring_[i]); h_pf_tok_ids_ring_[i] = nullptr; }
+    }
+    d_pf_tok_ids_ = nullptr;
+    pf_tok_ids_cap_ = 0;
+    pf_tok_ids_slot_ = 0;
     if (h_gdp_ring_slot_) { (void)cudaFreeHost(h_gdp_ring_slot_); h_gdp_ring_slot_ = nullptr; }
     if (h_verify_argmax_) { (void)cudaFreeHost(h_verify_argmax_); h_verify_argmax_ = nullptr; }
     if (h_draft_pairs_)   { (void)cudaFreeHost(h_draft_pairs_); h_draft_pairs_ = nullptr; }
@@ -765,6 +998,16 @@ void NemoChonkEngine::release() {
     prof_reset_totals();
     prefill_profile_enabled_ = false;
 
+    if (kv_prefetch_active_ && stream_ && ev_kv_stage_done_) {
+        (void)cudaStreamWaitEvent(stream_, ev_kv_stage_done_, 0);
+    }
+    if (kv_stage_stream_) { (void)cudaStreamSynchronize(kv_stage_stream_); }
+    kv_prefetch_active_ = false;
+    kv_prefetch_qo_ = -1;
+    kv_prefetch_past_len_ = -1;
+    kv_prefetch_m_ = 0;
+    kv_prefetch_ptr_ = nullptr;
+    kv_prefetch_safe_bottom_ = 0;
     if (ev_kv_stage_start_) { (void)cudaEventDestroy(ev_kv_stage_start_); ev_kv_stage_start_ = nullptr; }
     if (ev_kv_stage_done_)  { (void)cudaEventDestroy(ev_kv_stage_done_);  ev_kv_stage_done_ = nullptr; }
     if (kv_stage_stream_)   { (void)cudaStreamDestroy(kv_stage_stream_);  kv_stage_stream_ = nullptr; }
@@ -821,6 +1064,18 @@ void NemoChonkEngine::release() {
     use_mtp_graphs_ = false;
     use_verify_graphs_ = false;
     use_graph_cache_ = true;
+    ingraph_mtp_kv_ = true;
+    vocab_ema_stride_ = 4;
+    vocab_ema_round_ = 0;
+    last_verify_ingraph_mtp_kv_ = false;
+    last_verify_ingraph_greedy_commit_ = false;
+    gdp_decode_fused_ = true;
+    gdp_wy_prefill_ = false;
+    dsa_idx_bf16_fused_ = true;
+    dsa_kv_cross_prefetch_ = true;
+    moe_super_batch_ = 0;
+    d_shared_big_ = nullptr;
+    shared_big_elems_ = 0;
     dsa_host_stage_opt_ = 0;
     prefix_fast_lookup_ = true;
     m1_dsa_graph_regime_ = -1;
@@ -1588,14 +1843,39 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     const int max_pos_cap = (cfg_.max_position_embeddings > 0) ? cfg_.max_position_embeddings : 1048576;
     max_seq_len_ = std::max(64, std::min(opt.max_seq_len > 0 ? opt.max_seq_len : 32768, max_pos_cap));
     // With activation buffer aliasing (-28 MiB at MS=512) + Phase-4A Host-KV & INT4 indexer,
-    // 256K fits 100.0% full VRAM at prefill_chunk=512 (~1.75x faster MoE prefill!); use 256 only for >256K (e.g. 512K).
+    // 256K fits 100.0% full VRAM at S=256 micro-batch + M_wide=1024 MoE super-batch (default on EXL3 <=256K!).
     // NEFON_NEMOCHONK_PREFILL_CHUNK overrides cleanly (clamped to [128, 1024]).
-    const int auto_prefill_chunk = (checkpoint_has_exl3 && max_seq_len_ > 262144) ? 256 : 512;
+    ingraph_mtp_kv_        = resolve_bool_env("NEFON_NEMOCHONK_INGRAPH_MTP_KV", false);
+    vocab_ema_stride_      = std::max(0, resolve_int_env("NEFON_NEMOCHONK_VOCAB_EMA_STRIDE", 4));
+    vocab_ema_round_       = 0;
+    gdp_decode_fused_      = resolve_bool_env("NEFON_GDP_DECODE_FUSED", true);
+    gdp_wy_prefill_        = resolve_bool_env("NEFON_GDP_WY_PREFILL", false);
+    dsa_idx_bf16_fused_    = resolve_bool_env("NEFON_DSA_IDX_BF16_FUSED", true);
+    dsa_kv_cross_prefetch_ = resolve_bool_env("NEFON_DSA_KV_CROSS_PREFETCH", true);
+
+    const char* env_sb_str = std::getenv("NEFON_NEMOCHONK_MOE_SUPER_BATCH");
+    const int env_sb = (env_sb_str && env_sb_str[0]) ? std::clamp(std::atoi(env_sb_str), 0, 4096) : 1024;
     const int env_prefill_chunk = resolve_int_env("NEFON_NEMOCHONK_PREFILL_CHUNK", 0);
+    const bool auto_use_sb =
+        checkpoint_has_exl3 && cfg_.num_moe_layers > 0 &&
+        max_seq_len_ >= 1024 && max_seq_len_ <= 262144 &&
+        env_sb >= 1024 && env_prefill_chunk == 0 && opt.prefill_chunk == 0;
+    const int auto_prefill_chunk = (checkpoint_has_exl3 && max_seq_len_ > 262144) ? 256 : 512;
     const int raw_prefill_chunk = (env_prefill_chunk > 0)
         ? std::clamp(env_prefill_chunk, 128, 1024)
         : (opt.prefill_chunk > 0 ? opt.prefill_chunk : auto_prefill_chunk);
     max_chunk_   = std::max(1, std::min(raw_prefill_chunk, max_seq_len_));
+    if (auto_use_sb) {
+        moe_super_batch_ = std::min(max_seq_len_, std::max(2 * max_chunk_, (env_sb / max_chunk_) * max_chunk_));
+    } else if ((env_prefill_chunk > 0 || opt.prefill_chunk > 0) &&
+               env_sb_str && env_sb_str[0] &&
+               checkpoint_has_exl3 && cfg_.num_moe_layers > 0 &&
+               env_sb >= 2 * max_chunk_ && (env_sb % max_chunk_ == 0) &&
+               env_sb <= max_seq_len_) {
+        moe_super_batch_ = env_sb;
+    } else {
+        moe_super_batch_ = 0;
+    }
     if (env_prefill_chunk > 0 || (opt.prefill_chunk > 0 && opt.prefill_chunk != 512)) {
         const auto chunk_scratch_bytes = [&](int ms) -> size_t {
             const int max_e = cfg_.max_moe_num_experts();
@@ -2164,20 +2444,144 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         std::fflush(stderr);
     }
 
-    // 5. Allocate Activation & GEMM Scratch Buffers
+    // 5. Allocate Activation & GEMM Scratch Buffers (with d_shared_big_ aliasing & S=512/M_wide=1024 super-batch!)
     const int MS = max_chunk_;
-    d_streams_       = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.residual_dim()), "streams");
+    bool need_gdp_qkv_tmp = false;
+    for (const auto& bw : blocks_) {
+        const bool gdp_4_exl3 =
+            bw.gdp_wq.is_exl3 && bw.gdp_wk.is_exl3 && bw.gdp_wv.is_exl3 && bw.gdp_wo_gate.is_exl3;
+        if (bw.spec.is_gdp && bw.gdp_wq.ptr != nullptr && !gdp_4_exl3) {
+            need_gdp_qkv_tmp = true;
+            break;
+        }
+    }
+    if (need_gdp_qkv_tmp) {
+        moe_super_batch_ = 0;
+    }
+    const int M_wide = (moe_super_batch_ >= 2 * MS) ? moe_super_batch_ : MS;
+    if (moe_super_batch_ >= 2 * MS) {
+        std::fprintf(stderr,
+            "[nemochonk] MoE super-batch enabled: micro_batch S=%d, M_wide=%d (d_shared_big_ aliasing ON)\n",
+            MS, M_wide);
+        std::fflush(stderr);
+    }
+
+    d_streams_       = arena_.alloc_typed<float>(size_t(M_wide) * size_t(cfg_.residual_dim()), "streams");
     d_mixed_         = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "mixed");
     d_sc_in_         = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "sc_in");
     d_ffn_in_        = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "ffn_in");
     d_sublayer_y_    = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "sublayer_y");
     const size_t ffn_inter_elems = size_t(MS) * size_t(cfg_.hidden_dim);
-    d_ffn_inter_     = arena_.alloc_typed<float>(ffn_inter_elems, "ffn_inter");
+    // Alias d_shexp_out_ = d_sublayer_y_ (shexp runs after mixer sublayer_y is consumed)
+    // and d_routed_out_ = d_ffn_in_ (routed_up runs after shexp finishes reading d_ffn_in_) -> saves 12 MiB at MS=512!
+    d_shexp_out_     = d_sublayer_y_;
+    d_moe_in_        = arena_.alloc_typed<float>(size_t(M_wide) * size_t(cfg_.moe_latent_dim), "moe_in");
+    d_moe_out_       = arena_.alloc_typed<float>(size_t(M_wide) * size_t(cfg_.moe_latent_dim), "moe_out");
+    d_routed_out_    = d_ffn_in_;
+    const int max_moe_e = std::max(cfg_.max_moe_num_experts(), mtp_.num_experts);
+    d_router_logits_ = arena_.alloc_typed<float>(size_t(MS) * size_t(std::max(1, max_moe_e)), "router_logits");
+    d_topk_ids_      = arena_.alloc_typed<int32_t>(size_t(M_wide) * size_t(cfg_.moe_top_k), "topk_ids");
+    d_topk_weights_  = arena_.alloc_typed<float>(size_t(M_wide) * size_t(cfg_.moe_top_k), "topk_weights");
+
+    const size_t qkv_buf_elems = size_t(MS) * size_t(gdp_c_dim);
+    const int max_idx_h = std::max(cfg_.dsa_n_heads, cfg_.mtp_dsa_n_heads);
+    const int max_idx_d = std::max(cfg_.dsa_head_dim, cfg_.mtp_dsa_head_dim);
+    const int max_idx_k = std::max(cfg_.dsa_topk, cfg_.mtp_dsa_topk);
+    auto align64_f = [](size_t n) noexcept -> size_t { return (n + 63ULL) & ~63ULL; };
+    const size_t dsa_q_elems    = size_t(MS) * size_t(dsa_q_dim);
+    const size_t dsa_out_elems  = size_t(MS) * size_t(dsa_q_dim);
+    const size_t idx_topk_elems = size_t(MS) * size_t(std::max(1, max_idx_k));
+    const size_t dsa_alias_need = align64_f(dsa_q_elems) + align64_f(dsa_out_elems) + align64_f(idx_topk_elems);
+
+    // Shrink d_idx_scores_ cap to <=16 MiB. When NEFON_DSA_IDX_BF16_FUSED != 0 (default 1),
+    // score entries are uint16_t (2 B instead of 4 B -> 32 rows @ 262K, 64 rows @ 128K, capped <= DSA_FAST_MAX_M_PUBLIC=64!).
+    const size_t score_elem_bytes = dsa_idx_bf16_fused_ ? sizeof(uint16_t) : sizeof(float);
+    const int cap_by_16m = std::min(
+        DSA_FAST_MAX_M_PUBLIC,
+        std::max(1, int((16ULL << 20) / (size_t(max_seq_len_) * score_elem_bytes))));
+    const int cap_by_qkv = int((qkv_buf_elems * sizeof(float)) / (size_t(max_seq_len_) * score_elem_bytes));
+    const int cap_rows = (!need_gdp_qkv_tmp || cap_by_qkv < MAX_SPEC_K + 1)
+        ? cap_by_16m
+        : std::min(cap_by_16m, cap_by_qkv);
+    idx_score_rows_ = std::max(MAX_SPEC_K + 1, std::min(MS, cap_rows));
+    const size_t idx_score_elems =
+        (size_t(idx_score_rows_) * size_t(max_seq_len_) * score_elem_bytes + sizeof(float) - 1ULL) / sizeof(float);
+
+    if (!need_gdp_qkv_tmp) {
+        // Lifetime-disjoint on stream_: GDP (buf_qkv) | Dense/ShExp/MTP (ffn_inter) | DSA (dsa_q+attn+topk+idx_scores)
+        // Allocated immediately before d_scratch_bf16_ so (d_shared_big_ + d_scratch_bf16_) forms ONE contiguous
+        // ~116 MiB workspace for 1-pass M_wide=1024 MoE prefill with ZERO extra VRAM!
+        const size_t dsa_total = dsa_alias_need + idx_score_elems;
+        const size_t mtp_cat_need = mtp_.loaded ? (size_t(MS) * size_t(2 * H)) : 0ULL;
+        const size_t shexp_need = size_t(MS) * size_t(sh_ff);
+        shared_big_elems_ = std::max({qkv_buf_elems, ffn_inter_elems, shexp_need, mtp_cat_need, dsa_total});
+        d_shared_big_   = arena_.alloc_typed<float>(shared_big_elems_, "shared_qkv_ffn_dsa");
+        d_buf_qkv_      = d_shared_big_;
+        d_ffn_inter_    = d_shared_big_;
+        d_shexp_inter_  = d_shared_big_;
+        d_dsa_q_        = d_shared_big_;
+        d_dsa_attn_out_ = d_shared_big_ + align64_f(dsa_q_elems);
+        d_idx_topk_     = reinterpret_cast<int32_t*>(
+            d_shared_big_ + align64_f(dsa_q_elems) + align64_f(dsa_out_elems));
+        d_idx_scores_   = d_shared_big_ + dsa_alias_need;
+    } else {
+        d_ffn_inter_ = arena_.alloc_typed<float>(ffn_inter_elems, "ffn_inter");
+        if (size_t(MS) * size_t(sh_ff) <= ffn_inter_elems) {
+            d_shexp_inter_ = d_ffn_inter_;
+        } else {
+            d_shexp_inter_ = arena_.alloc_typed<float>(size_t(MS) * size_t(sh_ff), "shexp_inter");
+        }
+        d_buf_qkv_ = arena_.alloc_typed<float>(qkv_buf_elems, "buf_qkv");
+        if (MS > 1) {
+            if (ffn_inter_elems >= size_t(gdp_c_dim)) {
+                d_gdp_qkv_tmp_ = d_ffn_inter_;
+                gdp_qkv_tmp_chunk_ = std::min(MS, static_cast<int>(ffn_inter_elems / size_t(gdp_c_dim)));
+            } else {
+                d_gdp_qkv_tmp_ = arena_.alloc_typed<float>(size_t(gdp_c_dim), "gdp_qkv_tmp");
+                gdp_qkv_tmp_chunk_ = 1;
+            }
+        }
+        if (dsa_alias_need <= ffn_inter_elems) {
+            d_dsa_q_        = d_ffn_inter_;
+            d_dsa_attn_out_ = d_ffn_inter_ + align64_f(dsa_q_elems);
+            d_idx_topk_     = reinterpret_cast<int32_t*>(
+                d_ffn_inter_ + align64_f(dsa_q_elems) + align64_f(dsa_out_elems));
+        } else {
+            d_dsa_q_        = arena_.alloc_typed<float>(dsa_q_elems, "dsa_q");
+            d_dsa_attn_out_ = arena_.alloc_typed<float>(dsa_out_elems, "dsa_attn_out");
+            d_idx_topk_     = arena_.alloc_typed<int32_t>(idx_topk_elems, "idx_topk");
+        }
+        if (qkv_buf_elems >= idx_score_elems) {
+            d_idx_scores_ = d_buf_qkv_;
+        } else {
+            d_idx_scores_ = arena_.alloc_typed<float>(idx_score_elems, "idx_scores");
+        }
+    }
+
+    // Allocate d_scratch_bf16_ immediately after d_shared_big_ so they are contiguous in arena_!
+    {
+        const int max_k_lin = std::max({H, cfg_.hidden_dim, gdp_vo_dim, dsa_q_dim, 2 * H});
+        const int max_n_lin = std::max({cfg_.vocab_size, cfg_.hidden_dim, gdp_c_dim, dsa_q_dim, max_moe_e});
+        const size_t w_tile_elems = std::min<size_t>(8ULL << 20, size_t(max_n_lin) * size_t(max_k_lin));
+        const size_t gemm_scratch = size_t(MS) * size_t(max_k_lin) + w_tile_elems;
+        const int max_moe_ff = cfg_.max_moe_expert_hidden_dim();
+        const size_t moe_scratch  = size_t(max_moe_ff) * size_t(cfg_.moe_latent_dim) +
+                                    size_t(MS) * (size_t(max_moe_ff) + 2ULL * size_t(cfg_.moe_latent_dim));
+        scratch_bf16_elems_ = std::max(gemm_scratch, moe_scratch);
+        if (has_exl3_backbone_ || w_output_.is_exl3) {
+            const size_t lm_head_tmp = size_t(MAX_SPEC_K + 1) * size_t(cfg_.vocab_size) * sizeof(float);
+            const size_t exl3_ws_bytes =
+                (64ULL << 20) +
+                size_t(MS) * size_t(max_k_lin) * sizeof(half) +
+                lm_head_tmp + 4096ULL;
+            const size_t exl3_bf16_elems = (exl3_ws_bytes + sizeof(__nv_bfloat16) - 1) / sizeof(__nv_bfloat16);
+            scratch_bf16_elems_ = std::max(scratch_bf16_elems_, exl3_bf16_elems);
+        }
+        d_scratch_bf16_ = arena_.alloc_typed<__nv_bfloat16>(scratch_bf16_elems_, "scratch_bf16");
+    }
+
     if (mtp_.loaded) {
-        // Alias d_mtp_cat_ into d_ffn_inter_ (100% disjoint: MTP KV populate runs after trunk FFN,
-        // and draft_mtp uses d_mtp_cat_ only for mtp_linear BEFORE attention/FFN!) -> saves 1.5 MiB VRAM
-        // AND enables single-pass B=512 MTP KV prefill instead of 8x B=64 loops!
-        if (size_t(MS) * size_t(2 * H) <= ffn_inter_elems) {
+        if (size_t(MS) * size_t(2 * H) <= (d_shared_big_ ? shared_big_elems_ : ffn_inter_elems)) {
             mtp_kv_batch_cap_ = MS;
             d_mtp_cat_ = d_ffn_inter_;
         } else {
@@ -2188,69 +2592,13 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             &h_mtp_emb_buf_, size_t(mtp_kv_batch_cap_) * size_t(H) * sizeof(float), cudaHostAllocDefault));
         std::memset(h_mtp_emb_buf_, 0, size_t(mtp_kv_batch_cap_) * size_t(H) * sizeof(float));
     }
-    // Alias d_shexp_inter_ with d_ffn_inter_ (Dense FFN and MoE SharedExp are 100% disjoint) -> saves 8 MiB at MS=512.
-    if (size_t(MS) * size_t(sh_ff) <= ffn_inter_elems) {
-        d_shexp_inter_ = d_ffn_inter_;
-    } else {
-        d_shexp_inter_ = arena_.alloc_typed<float>(size_t(MS) * size_t(sh_ff), "shexp_inter");
-    }
-    // Alias d_shexp_out_ = d_sublayer_y_ (shexp runs after mixer sublayer_y is consumed)
-    // and d_routed_out_ = d_ffn_in_ (routed_up runs after shexp finishes reading d_ffn_in_) -> saves 12 MiB at MS=512!
-    d_shexp_out_     = d_sublayer_y_;
-    d_moe_in_        = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.moe_latent_dim), "moe_in");
-    d_moe_out_       = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.moe_latent_dim), "moe_out");
-    d_routed_out_    = d_ffn_in_;
-    const int max_moe_e = std::max(cfg_.max_moe_num_experts(), mtp_.num_experts);
-    d_router_logits_ = arena_.alloc_typed<float>(size_t(MS) * size_t(std::max(1, max_moe_e)), "router_logits");
-    d_topk_ids_      = arena_.alloc_typed<int32_t>(size_t(MS) * size_t(cfg_.moe_top_k), "topk_ids");
-    d_topk_weights_  = arena_.alloc_typed<float>(size_t(MS) * size_t(cfg_.moe_top_k), "topk_weights");
 
-    d_buf_qkv_       = arena_.alloc_typed<float>(size_t(MS) * size_t(gdp_c_dim), "buf_qkv");
-    bool need_gdp_qkv_tmp = false;
-    for (const auto& bw : blocks_) {
-        if (bw.spec.is_gdp && bw.gdp_wq.ptr != nullptr) {
-            need_gdp_qkv_tmp = true;
-            break;
-        }
-    }
-    if (need_gdp_qkv_tmp && MS > 1) {
-        // Alias d_gdp_qkv_tmp_ with d_ffn_inter_ (100% idle during GDP mixer!) -> saves 33.0 MiB VRAM!
-        const size_t ffn_floats = size_t(MS) * size_t(cfg_.hidden_dim);
-        if (ffn_floats >= size_t(gdp_c_dim)) {
-            d_gdp_qkv_tmp_ = d_ffn_inter_;
-            gdp_qkv_tmp_chunk_ = std::min(MS, static_cast<int>(ffn_floats / size_t(gdp_c_dim)));
-        } else {
-            d_gdp_qkv_tmp_ = arena_.alloc_typed<float>(size_t(gdp_c_dim), "gdp_qkv_tmp");
-            gdp_qkv_tmp_chunk_ = 1;
-        }
-    }
     d_buf_zgate_     = arena_.alloc_typed<float>(size_t(MS) * size_t(gdp_vo_dim), "buf_zgate");
     d_buf_decay_     = arena_.alloc_typed<float>(size_t(MS) * size_t(V_H), "buf_decay");
     d_buf_beta_      = arena_.alloc_typed<float>(size_t(MS) * size_t(V_H * R_HH), "buf_beta");
     d_buf_g_         = arena_.alloc_typed<float>(size_t(MS) * size_t(V_H), "buf_g");
     d_buf_beta_sig_  = arena_.alloc_typed<float>(size_t(MS) * size_t(V_H * R_HH), "buf_beta_sig");
     d_buf_gdp_out_   = arena_.alloc_typed<float>(size_t(MS) * size_t(gdp_vo_dim), "buf_gdp_out");
-
-    const int max_idx_h = std::max(cfg_.dsa_n_heads, cfg_.mtp_dsa_n_heads);
-    const int max_idx_d = std::max(cfg_.dsa_head_dim, cfg_.mtp_dsa_head_dim);
-    const int max_idx_k = std::max(cfg_.dsa_topk, cfg_.mtp_dsa_topk);
-    // Alias d_dsa_q_, d_dsa_attn_out_, d_idx_topk_ into d_ffn_inter_ (100% lifetime-disjoint on stream_:
-    // DSA mixer never runs concurrently with Dense/MoE FFN or non-EXL3 GDP QKV pack!) -> saves 20 MiB at MS=512!
-    auto align64_f = [](size_t n) noexcept -> size_t { return (n + 63ULL) & ~63ULL; };
-    const size_t dsa_q_elems    = size_t(MS) * size_t(dsa_q_dim);
-    const size_t dsa_out_elems  = size_t(MS) * size_t(dsa_q_dim);
-    const size_t idx_topk_elems = size_t(MS) * size_t(std::max(1, max_idx_k));
-    const size_t dsa_alias_need = align64_f(dsa_q_elems) + align64_f(dsa_out_elems) + align64_f(idx_topk_elems);
-    if (d_ffn_inter_ != nullptr && dsa_alias_need <= ffn_inter_elems) {
-        d_dsa_q_        = d_ffn_inter_;
-        d_dsa_attn_out_ = d_ffn_inter_ + align64_f(dsa_q_elems);
-        d_idx_topk_     = reinterpret_cast<int32_t*>(
-            d_ffn_inter_ + align64_f(dsa_q_elems) + align64_f(dsa_out_elems));
-    } else {
-        d_dsa_q_        = arena_.alloc_typed<float>(dsa_q_elems, "dsa_q");
-        d_dsa_attn_out_ = arena_.alloc_typed<float>(dsa_out_elems, "dsa_attn_out");
-        d_idx_topk_     = arena_.alloc_typed<int32_t>(idx_topk_elems, "idx_topk");
-    }
     d_dsa_k_         = arena_.alloc_typed<float>(size_t(MS) * size_t(dsa_kv_dim), "dsa_k");
     d_dsa_v_         = arena_.alloc_typed<float>(size_t(MS) * size_t(dsa_kv_dim), "dsa_v");
     // Alias d_idx_q_in_ = d_ffn_in_ (DSA indexer runs strictly before FFN reads/writes d_ffn_in_) -> saves 6 MiB at MS=512!
@@ -2259,23 +2607,16 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     d_idx_k_         = arena_.alloc_typed<float>(size_t(MS) * size_t(max_idx_d), "idx_k");
     d_idx_w_         = arena_.alloc_typed<float>(size_t(MS) * size_t(max_idx_h), "idx_w");
     d_idx_w_scaled_  = arena_.alloc_typed<float>(size_t(MS) * size_t(max_idx_h), "idx_w_scaled");
-
-    // Shrink d_idx_scores_ cap to <=16 MiB and alias with d_buf_qkv_ whenever qkv_buf_elems fits!
-    // d_buf_qkv_ (GDP-only) and d_idx_scores_ (DSA/MTP-only) are 100% disjoint on stream_ (including graphs).
-    const size_t qkv_buf_elems = size_t(MS) * size_t(gdp_c_dim);
-    const int cap_by_16m = int((16ULL << 20) / (size_t(max_seq_len_) * sizeof(float)));
-    const int cap_by_qkv = int(qkv_buf_elems / size_t(max_seq_len_));
-    const int cap_rows = (cap_by_qkv >= MAX_SPEC_K + 1)
-        ? std::min(cap_by_16m, cap_by_qkv)
-        : cap_by_16m;
-    idx_score_rows_ = std::max(MAX_SPEC_K + 1, std::min(MS, cap_rows));
-    const size_t idx_score_elems = size_t(idx_score_rows_) * size_t(max_seq_len_);
-    if (d_buf_qkv_ != nullptr && qkv_buf_elems >= idx_score_elems) {
-        d_idx_scores_ = d_buf_qkv_;
-    } else {
-        d_idx_scores_ = arena_.alloc_typed<float>(idx_score_elems, "idx_scores");
-    }
     d_idx_counts_    = arena_.alloc_typed<int32_t>(size_t(MS), "idx_counts");
+
+    pf_tok_ids_cap_ = std::max(MAX_SPEC_K + 1, M_wide);
+    d_pf_tok_ids_ = arena_.alloc_typed<int32_t>(size_t(pf_tok_ids_cap_), "pf_tok_ids");
+    for (int i = 0; i < PF_TOK_RING_SLOTS; ++i) {
+        HF_CUDA_CHECK(cudaHostAlloc(
+            &h_pf_tok_ids_ring_[i], size_t(pf_tok_ids_cap_) * sizeof(int32_t), cudaHostAllocDefault));
+        HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_tok_ids_[i], cudaEventDisableTiming));
+    }
+    pf_tok_ids_slot_ = 0;
 
     size_t argmax_sc_bytes = size_t((cfg_.vocab_size + 3) / 4) * 3ULL * sizeof(float);
     if (lm_head_screen_.valid()) {
@@ -2321,7 +2662,9 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         if (std::isfinite(v) && v >= 0.5f && v <= 0.9999f) draft_sl_decay_ = v;
     }
     if (mtp_.loaded && !mtp_nanospec_.valid()) {
-        int raw_sl = w_output_.is_exl3 ? 49152 : 32768;
+        int raw_sl = w_output_.is_exl3
+            ? ((cfg_.vocab_size <= 163840) ? 16384 : 49152)
+            : 32768;
         if (const char* s = std::getenv("NEFON_NEMOCHONK_DRAFT_SHORTLIST"); s && s[0] != '\0') {
             raw_sl = std::atoi(s);
         }
@@ -2390,27 +2733,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         std::fflush(stderr);
     }
 
-    const int max_k_lin = std::max({H, cfg_.hidden_dim, gdp_vo_dim, dsa_q_dim, 2 * H});
-    const int max_n_lin = std::max({cfg_.vocab_size, cfg_.hidden_dim, gdp_c_dim, dsa_q_dim, max_moe_e});
-    const size_t w_tile_elems = std::min<size_t>(8ULL << 20, size_t(max_n_lin) * size_t(max_k_lin));
-    const size_t gemm_scratch = size_t(MS) * size_t(max_k_lin) + w_tile_elems;
-    const int max_moe_ff = cfg_.max_moe_expert_hidden_dim();
-    const size_t moe_scratch  = size_t(max_moe_ff) * size_t(cfg_.moe_latent_dim) +
-                                size_t(MS) * (size_t(max_moe_ff) + 2ULL * size_t(cfg_.moe_latent_dim));
-    scratch_bf16_elems_ = std::max(gemm_scratch, moe_scratch);
-    if (has_exl3_backbone_ || w_output_.is_exl3) {
-        // launch_exl3_linear_prefill reserves up to 64 MiB via ScratchBumpAllocator, plus x_rot_all
-        // (up to MS * max_k_lin * sizeof(half) = 12 MiB at MS=512, matching 4 * 512 * 3072 * 2)
-        // and LM-head / small scratch tail (7 MiB; engine never passes add_to_y=true on prefill!).
-        const size_t lm_head_tmp = size_t(MAX_SPEC_K + 1) * size_t(cfg_.vocab_size) * sizeof(float);
-        const size_t exl3_ws_bytes =
-            (64ULL << 20) +
-            size_t(MS) * size_t(max_k_lin) * sizeof(half) +
-            lm_head_tmp + 4096ULL;
-        const size_t exl3_bf16_elems = (exl3_ws_bytes + sizeof(__nv_bfloat16) - 1) / sizeof(__nv_bfloat16);
-        scratch_bf16_elems_ = std::max(scratch_bf16_elems_, exl3_bf16_elems);
-    }
-    d_scratch_bf16_ = arena_.alloc_typed<__nv_bfloat16>(scratch_bf16_elems_, "scratch_bf16");
+    // d_scratch_bf16_ was already allocated immediately after d_shared_big_ above.
 
     // 5b. Load & upload Graph-Safe Runtime Multi-LoRA adapters into the static arena (0 bytes when unset!)
     if (!opt.runtime_lora_spec.empty()) {
@@ -2639,9 +2962,20 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             : 0;
         void* moe_vram_base = arena_.alloc(moe_vram_rem, "moe_tier0_vram_cache", 256);
         const size_t moe_ram_bytes = resolve_moe_ram_budget_bytes(opt.moe_ram_gib);
+        void* moe_ws_ptr = d_scratch_bf16_;
+        size_t moe_ws_bytes = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
+        if (d_shared_big_ != nullptr && d_scratch_bf16_ != nullptr) {
+            const uintptr_t sb_start = reinterpret_cast<uintptr_t>(d_shared_big_);
+            const uintptr_t sc_start = reinterpret_cast<uintptr_t>(d_scratch_bf16_);
+            const uintptr_t sc_end   = sc_start + moe_ws_bytes;
+            if (sc_start >= sb_start && sc_start <= sb_start + shared_big_elems_ * sizeof(float) + 4096ULL) {
+                moe_ws_ptr   = d_shared_big_;
+                moe_ws_bytes = static_cast<size_t>(sc_end - sb_start);
+            }
+        }
         moe_pool_.init(st_, cfg_, moe_vram_base, moe_vram_rem, moe_ram_bytes,
-                       opt.cpu_threads, mtp_has_moe_experts, MS, opt.hot_file,
-                       d_scratch_bf16_, scratch_bf16_elems_ * sizeof(__nv_bfloat16),
+                       opt.cpu_threads, mtp_has_moe_experts, M_wide, opt.hot_file,
+                       moe_ws_ptr, moe_ws_bytes,
                        &moe_router_biases_host);
         if (moe_pool_.num_layers() >= cfg_.num_moe_layers) {
             std::vector<int> resolved_ff(static_cast<size_t>(cfg_.num_moe_layers), cfg_.moe_expert_hidden_dim);
@@ -3023,16 +3357,56 @@ void NemoChonkEngine::set_gdp_decay_shift(float shift) {
 
 void NemoChonkEngine::check_cancelled(const std::function<bool()>& cancel_check) {
     if (cancel_check && cancel_check()) {
+        wait_clear_kv_prefetch();
         if (stream_) (void)cudaStreamSynchronize(stream_);
         reset_sequence();
         throw NemoChonkCancelled{};
     }
 }
 
+void NemoChonkEngine::wait_clear_kv_prefetch() {
+    if (kv_prefetch_active_) {
+        if (stream_ && ev_kv_stage_done_) {
+            (void)cudaStreamWaitEvent(stream_, ev_kv_stage_done_, 0);
+        }
+        kv_prefetch_active_ = false;
+        kv_prefetch_qo_ = -1;
+        kv_prefetch_past_len_ = -1;
+        kv_prefetch_m_ = 0;
+        kv_prefetch_ptr_ = nullptr;
+        kv_prefetch_safe_bottom_ = 0;
+    }
+}
+
+void NemoChonkEngine::stage_prefill_token_ids(const int64_t* tokens, int count) {
+    const int slot = pf_tok_ids_slot_;
+    pf_tok_ids_slot_ = (pf_tok_ids_slot_ + 1) % PF_TOK_RING_SLOTS;
+    if (ev_pf_tok_ids_[slot] != nullptr) {
+        HF_CUDA_CHECK(cudaEventSynchronize(ev_pf_tok_ids_[slot]));
+    }
+    int32_t* h_dst = h_pf_tok_ids_ring_[slot];
+    const int V = cfg_.vocab_size;
+    for (int i = 0; i < count; ++i) {
+        int64_t tid = tokens[i];
+        if (tid < 0 || tid >= V) tid = 0;
+        h_dst[i] = static_cast<int32_t>(tid);
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_pf_tok_ids_, h_dst, size_t(count) * sizeof(int32_t),
+        cudaMemcpyHostToDevice, stream_));
+    if (ev_pf_tok_ids_[slot] != nullptr) {
+        HF_CUDA_CHECK(cudaEventRecord(ev_pf_tok_ids_[slot], stream_));
+    }
+}
+
 void NemoChonkEngine::reset_sequence() {
+    wait_clear_kv_prefetch();
     cur_pos_ = 0;
     mtp_kv_pos_ = 0;
     gdp_ring_slot_ = 0;
+    vocab_ema_round_ = 0;
+    last_verify_ingraph_mtp_kv_ = false;
+    last_verify_ingraph_greedy_commit_ = false;
     prefix_hashed_blocks_ = 0;
     prefix_rolling_hash_ = active_runtime_lora_hash_;
     active_prefix_adapter_hash_ = active_runtime_lora_hash_;
@@ -3097,6 +3471,16 @@ void NemoChonkEngine::lookup_embeddings_to_device(const int64_t* tokens, int M, 
     const int row_elems = tok_emb_wide_ ? cfg_.residual_dim() : cfg_.dim;
     const int V = cfg_.vocab_size;
 
+    if (d_tok_emb_mapped_ != nullptr && !tok_emb_wide_ &&
+        d_pf_tok_ids_ != nullptr && M <= pf_tok_ids_cap_) {
+        stage_prefill_token_ids(tokens, M);
+        launch_embed_lookup_rows(
+            d_tok_emb_mapped_, d_pf_tok_ids_, d_dst, M, cfg_.dim, row_elems,
+            V, tok_emb_dtype_code_, stream_);
+        launch_wide_res_init(d_dst, d_streams_, M, cfg_.dim, cfg_.num_residuals, stream_);
+        return;
+    }
+
     parallel_rows(M, (M >= 16) ? 8 : 1, [&](int m) {
         int64_t tid = tokens[m];
         if (tid < 0 || tid >= V) tid = 0;
@@ -3127,7 +3511,8 @@ void NemoChonkEngine::lookup_embeddings_to_device(const int64_t* tokens, int M, 
 
 void NemoChonkEngine::run_mixer(
     const BlockWeights& bw, int M, int past_len, bool save_spec_hist,
-    bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits)
+    bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
+    int next_dsa_qo, bool sb_first_mb, bool sb_last_mb, int sb_total_m)
 {
     const auto& spec = bw.spec;
     const int H = cfg_.dim;
@@ -3217,21 +3602,55 @@ void NemoChonkEngine::run_mixer(
             launch_linear(bw.gdp_w_beta,  d_mixed_, d_buf_beta_,  M, false, d_scratch_bf16_, cublas_, stream_);
         }
 
-        launch_gdp_conv1d_silu(
-            d_buf_qkv_, bw.gdp_conv_w, conv_st, M, C, CK, stream_,
-            conv_hist, gdp_conv_elems_, d_gdp_ring_slot_, gdp_ring_slots_);
-        launch_gdp_compute_gates(
-            d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
-            cfg_.gdp_has_decay_lower_bound, cfg_.gdp_decay_lower_bound,
-            d_buf_g_, d_buf_beta_sig_, M, V_H, R_HH, stream_,
-            (M <= 8) ? gdp_decay_shift_ : 0.0f);
-        if (prof_chunk_active_) prof_mark(kProfDense);
-        launch_gdp_recurrence_h3(
-            d_buf_qkv_, d_buf_g_, d_buf_beta_sig_, ssm_st, d_buf_gdp_out_,
-            M, QK_H, V_H, DK, DV, R_HH, stream_,
-            ssm_hist, gdp_state_elems_, d_gdp_ring_slot_, gdp_ring_slots_);
-        launch_gdp_mamba2_gate_and_norm(d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm, M, V_H, DV, cfg_.norm_eps, stream_);
-        if (prof_chunk_active_) prof_mark(kProfGdp);
+        if (gdp_decode_fused_ && M <= 8 && CK == 4 && QK_H == V_H &&
+            DK == 128 && DV == 64 && R_HH <= 8 &&
+            bw.gdp_o_norm != nullptr && d_buf_zgate_ != nullptr) {
+            launch_gdp_decode_fused_h3(
+                d_buf_qkv_, bw.gdp_conv_w, conv_st,
+                d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
+                cfg_.gdp_has_decay_lower_bound, cfg_.gdp_decay_lower_bound,
+                gdp_decay_shift_,
+                ssm_st, d_buf_gdp_out_,
+                M, QK_H, V_H, DK, DV, R_HH, CK, stream_,
+                conv_hist, gdp_conv_elems_,
+                ssm_hist, gdp_state_elems_,
+                d_gdp_ring_slot_, gdp_ring_slots_,
+                d_buf_zgate_, bw.gdp_o_norm, cfg_.norm_eps,
+                d_buf_qkv_, d_buf_g_, d_buf_beta_sig_);
+            if (prof_chunk_active_) prof_mark(kProfGdp);
+        } else {
+            const size_t avail_sc_bytes = kv_prefetch_active_
+                ? kv_prefetch_safe_bottom_
+                : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
+            float* conv_halo = (M > 8 && conv_hist == nullptr && d_scratch_bf16_ != nullptr)
+                ? reinterpret_cast<float*>(d_scratch_bf16_)
+                : nullptr;
+            const size_t conv_halo_elems = (conv_halo != nullptr) ? (avail_sc_bytes / sizeof(float)) : 0ULL;
+            launch_gdp_conv1d_silu_2d(
+                d_buf_qkv_, bw.gdp_conv_w, conv_st, M, C, CK,
+                conv_halo, conv_halo_elems, stream_,
+                conv_hist, gdp_conv_elems_, d_gdp_ring_slot_, gdp_ring_slots_);
+            launch_gdp_compute_gates(
+                d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
+                cfg_.gdp_has_decay_lower_bound, cfg_.gdp_decay_lower_bound,
+                d_buf_g_, d_buf_beta_sig_, M, V_H, R_HH, stream_,
+                (M <= 8) ? gdp_decay_shift_ : 0.0f);
+            if (prof_chunk_active_) prof_mark(kProfDense);
+            if (gdp_wy_prefill_ && M >= 32 && ssm_hist == nullptr && d_scratch_bf16_ != nullptr) {
+                launch_gdp_recurrence_h3_wy_fp32(
+                    d_buf_qkv_, d_buf_g_, d_buf_beta_sig_, ssm_st, d_buf_gdp_out_,
+                    d_scratch_bf16_, avail_sc_bytes,
+                    M, QK_H, V_H, DK, DV, R_HH, stream_,
+                    gdp_state_elems_, d_gdp_ring_slot_, gdp_ring_slots_);
+            } else {
+                launch_gdp_recurrence_h3(
+                    d_buf_qkv_, d_buf_g_, d_buf_beta_sig_, ssm_st, d_buf_gdp_out_,
+                    M, QK_H, V_H, DK, DV, R_HH, stream_,
+                    ssm_hist, gdp_state_elems_, d_gdp_ring_slot_, gdp_ring_slots_);
+            }
+            launch_gdp_mamba2_gate_and_norm(d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm, M, V_H, DV, cfg_.norm_eps, stream_);
+            if (prof_chunk_active_) prof_mark(kProfGdp);
+        }
         launch_linear(bw.gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
         apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, V_H * DV, H);
         if (prof_chunk_active_) prof_mark(kProfDense);
@@ -3288,6 +3707,13 @@ void NemoChonkEngine::run_mixer(
         }
     }
 
+    const bool kv_cross_hit =
+        kv_prefetch_active_ &&
+        !dsa_use_dpos &&
+        (qo == kv_prefetch_qo_) &&
+        (kv_prefetch_ptr_ != nullptr) &&
+        (past_len >= kv_prefetch_past_len_) &&
+        (past_len + M <= kv_prefetch_past_len_ + kv_prefetch_m_);
     bool kv_stage_async_started = false;
     if (spec.has_indexer) {
         const int idx_o = blk_indexer_ordinal_[spec.block_idx];
@@ -3305,12 +3731,9 @@ void NemoChonkEngine::run_mixer(
         launch_linear(bw.idx_weights_proj, d_mixed_, d_idx_w_, M, false, d_scratch_bf16_, cublas_, stream_);
 
         // Phase-4C 2-Stream Host-KV Staging Overlap (0 extra VRAM!):
-        // idx_weights_proj is the last consumer of d_scratch_bf16_ before dsa_wo, and
-        // dsa_kv_quant_store has already written rows [past_len..past_len+M-1] into h_dsa_kv_cache_.
-        // When NEFON_DSA_HOST_STAGE_OPT >= 1 (default) and every row in the chunk is strictly sparse
-        // (past_len >= topk), SKIP re-staging the full prefix [0..total_pos) over PCIe every chunk!
-        // Only dense/straddling chunks (past_len < topk) or legacy mode (=0) copy the full prefix.
-        if (allow_full_prefix_stage && !dsa_use_dpos && dsa_kv_is_host_ && M > 8 &&
+        // Skip full-prefix copy if cross-layer prefetch already staged this layer at top of d_scratch_bf16_!
+        if (!kv_cross_hit && !kv_prefetch_active_ &&
+            allow_full_prefix_stage && !dsa_use_dpos && dsa_kv_is_host_ && M > 8 &&
             d_scratch_bf16_ != nullptr && h_dsa_kv_cache_ != nullptr &&
             kv_stage_stream_ != nullptr && ev_kv_stage_start_ != nullptr && ev_kv_stage_done_ != nullptr) {
             const size_t need_bytes = size_t(total_pos) * dsa_kv_row_bytes_;
@@ -3356,14 +3779,25 @@ void NemoChonkEngine::run_mixer(
             const int score_chunk = std::min(M, std::max(1, idx_score_rows_));
             for (int off = 0; off < M; off += score_chunk) {
                 const int sm = std::min(score_chunk, M - off);
-                launch_dsa_idx_score_topk(
-                    d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
-                    d_idx_w_scaled_ + size_t(off) * size_t(idx_h),
-                    idx_k_cache,
-                    d_idx_scores_,
-                    d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
-                    d_idx_counts_ + off,
-                    past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_);
+                if (dsa_idx_bf16_fused_) {
+                    launch_dsa_idx_score_topk_bf16(
+                        d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
+                        d_idx_w_scaled_ + size_t(off) * size_t(idx_h),
+                        idx_k_cache,
+                        reinterpret_cast<uint16_t*>(d_idx_scores_),
+                        d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
+                        d_idx_counts_ + off,
+                        past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_);
+                } else {
+                    launch_dsa_idx_score_topk(
+                        d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
+                        d_idx_w_scaled_ + size_t(off) * size_t(idx_h),
+                        idx_k_cache,
+                        d_idx_scores_,
+                        d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
+                        d_idx_counts_ + off,
+                        past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_);
+                }
             }
         }
     }
@@ -3383,19 +3817,28 @@ void NemoChonkEngine::run_mixer(
                 d_dsa_attn_out_, d_dsa_pos_, dsa_mqa_splits, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_, M);
         }
     } else {
-        // Phase-4B/6 Zero-Extra-VRAM Host-KV Staging for Prefill (M > 8):
-        // d_scratch_bf16_ (~83-95 MiB) is 100% idle during dsa_sparse_mqa.
-        // - NEFON_DSA_HOST_STAGE_OPT=0 (legacy): full-prefix H2D copy when need_bytes <= staging_bytes.
-        // - NEFON_DSA_HOST_STAGE_OPT=1 (default): dense/straddling chunks (past_len < topk) copy
-        //   full prefix (<= ~600 KiB in K4V2); strictly sparse chunks (past_len >= topk) skip the
-        //   full-prefix re-copy and stage ONLY unique selected top-K rows (or direct zero-copy fallback).
-        // - NEFON_DSA_HOST_STAGE_OPT=2: strictly sparse chunks use direct zero-copy host sparse gather.
         const uint8_t* mqa_kv_ptr = kv_cache;
         const int32_t* mqa_topk_ptr = spec.use_sparse ? d_idx_topk_ : nullptr;
-        if (kv_stage_async_started) {
+        if (kv_cross_hit) {
+            if (sb_first_mb) {
+                HF_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_kv_stage_done_, 0));
+            }
+            // Dual-write the new M rows into the staged device KV buffer (no PCIe readback!).
+            if (kv_mode_ == NemoChonkKvMode::K4V2) {
+                launch_dsa_kv_quant_store_k4v2(
+                    d_dsa_k_, d_dsa_v_, kv_prefetch_ptr_, past_len, M,
+                    kv_prefetch_past_len_ + kv_prefetch_m_, D, stream_);
+            } else {
+                launch_dsa_kv_quant_store_fp8(
+                    d_dsa_k_, d_dsa_v_, kv_prefetch_ptr_, past_len, M,
+                    kv_prefetch_past_len_ + kv_prefetch_m_, D, stream_);
+            }
+            mqa_kv_ptr = kv_prefetch_ptr_;
+        } else if (kv_stage_async_started) {
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_kv_stage_done_, 0));
             mqa_kv_ptr = reinterpret_cast<const uint8_t*>(d_scratch_bf16_);
-        } else if (dsa_kv_is_host_ && M > 8 && d_scratch_bf16_ != nullptr && h_dsa_kv_cache_ != nullptr) {
+        } else if (!kv_prefetch_active_ && dsa_kv_is_host_ && M > 8 &&
+                   d_scratch_bf16_ != nullptr && h_dsa_kv_cache_ != nullptr) {
             const size_t need_bytes = size_t(total_pos) * dsa_kv_row_bytes_;
             const size_t staging_bytes = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
             if (allow_full_prefix_stage && need_bytes > 0 && need_bytes <= staging_bytes) {
@@ -3430,6 +3873,58 @@ void NemoChonkEngine::run_mixer(
                 spec.use_sparse ? d_idx_counts_ : nullptr,
                 d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_);
         }
+
+        // Cross-layer async host-KV prefetch for the next DSA layer while preceding GDP+MoE layers run!
+        if (sb_last_mb) {
+            if (kv_cross_hit) {
+                kv_prefetch_active_ = false;
+                kv_prefetch_qo_ = -1;
+                kv_prefetch_past_len_ = -1;
+                kv_prefetch_m_ = 0;
+                kv_prefetch_ptr_ = nullptr;
+                kv_prefetch_safe_bottom_ = 0;
+            }
+            if (!kv_prefetch_active_ && dsa_kv_cross_prefetch_ && dsa_kv_is_host_ &&
+                dsa_host_stage_opt_ == 0 && next_dsa_qo >= 0 && M > 8 &&
+                d_scratch_bf16_ != nullptr && h_dsa_kv_cache_ != nullptr &&
+                kv_stage_stream_ != nullptr && ev_kv_stage_start_ != nullptr && ev_kv_stage_done_ != nullptr) {
+                const int next_m = (sb_total_m > 0) ? sb_total_m : M;
+                const int base_past = (sb_total_m > 0) ? (past_len - (sb_total_m - M)) : past_len;
+                if (base_past > 0 && next_m > 0) {
+                    const size_t total_sc_bytes = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
+                    const size_t need_bytes = size_t(base_past + next_m) * dsa_kv_row_bytes_;
+                    const size_t prefix_bytes = size_t(base_past) * dsa_kv_row_bytes_;
+                    const size_t tp = size_t(next_m) * size_t(cfg_.moe_top_k);
+                    const size_t moe_est = moe_pool_.exl3_prefill_fused_w1w2()
+                        ? (moe_pool_.exl3_prefill_atomic_y()
+                            ? (1ULL << 20)
+                            : (tp * size_t(cfg_.moe_latent_dim) * sizeof(float) + (2ULL << 20)))
+                        : (tp * size_t(cfg_.max_moe_expert_hidden_dim()) * sizeof(half) +
+                           tp * size_t(cfg_.moe_latent_dim) * sizeof(float) + (2ULL << 20));
+                    const size_t dense_est = (max_chunk_ > 256) ? (48ULL << 20) : (32ULL << 20);
+                    const size_t safe_bottom = (std::max(moe_est, dense_est) + 255ULL) & ~255ULL;
+                    if (need_bytes > 0 && need_bytes + safe_bottom <= total_sc_bytes) {
+                        const size_t stage_off = (total_sc_bytes - need_bytes) & ~255ULL;
+                        if (stage_off >= safe_bottom) {
+                            uint8_t* d_next_stage = reinterpret_cast<uint8_t*>(d_scratch_bf16_) + stage_off;
+                            const uint8_t* h_next_layer = h_dsa_kv_cache_ + size_t(next_dsa_qo) * dsa_kv_layer_bytes_;
+                            HF_CUDA_CHECK(cudaEventRecord(ev_kv_stage_start_, stream_));
+                            HF_CUDA_CHECK(cudaStreamWaitEvent(kv_stage_stream_, ev_kv_stage_start_, 0));
+                            HF_CUDA_CHECK(cudaMemcpyAsync(
+                                d_next_stage, h_next_layer, prefix_bytes,
+                                cudaMemcpyHostToDevice, kv_stage_stream_));
+                            HF_CUDA_CHECK(cudaEventRecord(ev_kv_stage_done_, kv_stage_stream_));
+                            kv_prefetch_active_ = true;
+                            kv_prefetch_qo_ = next_dsa_qo;
+                            kv_prefetch_past_len_ = base_past;
+                            kv_prefetch_m_ = next_m;
+                            kv_prefetch_ptr_ = d_next_stage;
+                            kv_prefetch_safe_bottom_ = stage_off;
+                        }
+                    }
+                }
+            }
+        }
     }
     if (prof_chunk_active_) prof_mark(kProfDsa);
     launch_linear(bw.dsa_wo, d_dsa_attn_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
@@ -3441,7 +3936,8 @@ void NemoChonkEngine::run_block_multi(
     int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
     const float* next_r1, const float* next_nw1, float* next_out1,
     const float* next_r2, const float* next_nw2, float* next_out2,
-    bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits)
+    bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
+    int next_dsa_qo)
 {
     const auto& bw = blocks_[b];
     const auto& spec = bw.spec;
@@ -3517,7 +4013,7 @@ void NemoChonkEngine::run_block_multi(
         if (prof_chunk_active_) prof_mark(kProfMoe);
     }
 
-    run_mixer(bw, M, past_len, save_spec_hist, dsa_use_dpos, dsa_sparse_mode, dsa_use_hist11, dsa_mqa_splits);
+    run_mixer(bw, M, past_len, save_spec_hist, dsa_use_dpos, dsa_sparse_mode, dsa_use_hist11, dsa_mqa_splits, next_dsa_qo);
 
     if (spec.ffn_type == FfnType::None) {
         emit_block_final_wr(d_sublayer_y_, nullptr, bw.attn_conn);
@@ -3586,6 +4082,369 @@ void NemoChonkEngine::run_block_multi(
     if (prof_chunk_active_) prof_mark(kProfNorms);
 }
 
+void NemoChonkEngine::run_block_superbatch(
+    int b, int M_wide, int S, int past_len, int next_dsa_qo)
+{
+    const auto& bw = blocks_[b];
+    const auto& spec = bw.spec;
+    const int H = cfg_.dim;
+    const int R_RES = cfg_.num_residuals;
+    const int sh_ff = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
+    const int L = cfg_.moe_latent_dim;
+    const int K = cfg_.moe_top_k;
+    const DecensorBlockDeviceView dec = has_decensor()
+        ? decensor_gpu_.block_device_view(b, decensor_cfg_)
+        : DecensorBlockDeviceView{};
+
+    float* const orig_streams = d_streams_;
+    struct StreamsRestore {
+        float*& ref;
+        float* saved;
+        ~StreamsRestore() { ref = saved; }
+    } restore_guard{d_streams_, orig_streams};
+
+    if (spec.ffn_type != FfnType::Moe) {
+        // Non-MoE (GDP/DSA + Dense/None): process causal micro-batches of S while threading cross-layer KV prefetch.
+        for (int off = 0; off < M_wide; off += S) {
+            const int cm = std::min(S, M_wide - off);
+            const bool is_first = (off == 0);
+            const bool is_last  = (off + cm >= M_wide);
+            d_streams_ = orig_streams + size_t(off) * size_t(R_RES * H);
+
+            launch_wide_res_read_rmsnorm(
+                d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w,
+                d_mixed_, cm, H, R_RES, cfg_.norm_eps, stream_);
+            if (prof_chunk_active_) prof_mark(kProfNorms);
+
+            run_mixer(bw, cm, past_len + off, /*save_spec_hist=*/false,
+                      /*dsa_use_dpos=*/false, /*dsa_sparse_mode=*/false,
+                      /*dsa_use_hist11=*/false, /*dsa_mqa_splits=*/1,
+                      is_last ? next_dsa_qo : -1,
+                      is_first, is_last, M_wide);
+
+            if (spec.ffn_type == FfnType::None) {
+                if (dec.valid()) {
+                    launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+                        d_streams_, d_sublayer_y_, nullptr,
+                        bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                        dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
+                        dec.rank, dec.threshold_scale,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        cm, H, R_RES, cfg_.norm_eps, stream_);
+                } else {
+                    launch_wide_res_write(
+                        d_streams_, d_sublayer_y_, nullptr,
+                        bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                        cm, H, R_RES, stream_);
+                }
+                if (prof_chunk_active_) prof_mark(kProfNorms);
+                continue;
+            }
+
+            launch_wide_res_write_and_dual_read_rmsnorm(
+                d_streams_, d_sublayer_y_, nullptr,
+                bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
+                nullptr, nullptr, nullptr,
+                cm, H, R_RES, cfg_.norm_eps, stream_);
+            if (prof_chunk_active_) prof_mark(kProfNorms);
+
+            const bool has_dense_lora =
+                has_runtime_lora_ && (bw.lora_slot_dense_w1 >= 0 || bw.lora_slot_dense_w2 >= 0);
+            if (bw.dense_w1.is_exl3 && bw.dense_w2.is_exl3 && !has_dense_lora) {
+                launch_exl3_ffn_clamped_relu2(
+                    bw.dense_w1.exl3, bw.dense_w2.exl3, d_ffn_in_, d_sublayer_y_, cm,
+                    cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1, d_ffn_inter_);
+            } else {
+                launch_linear(bw.dense_w1, d_ffn_in_, d_ffn_inter_, cm, false, d_scratch_bf16_, cublas_, stream_);
+                apply_runtime_lora_if_targeted(bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, cm, H, cfg_.hidden_dim);
+                launch_clamped_relu2_inplace(d_ffn_inter_, size_t(cm) * size_t(cfg_.hidden_dim),
+                                             cfg_.squared_relu_tanh_clamp_scale, stream_);
+                launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, cm, false, d_scratch_bf16_, cublas_, stream_);
+                apply_runtime_lora_if_targeted(bw.lora_slot_dense_w2, d_ffn_inter_, d_sublayer_y_, cm, cfg_.hidden_dim, H);
+            }
+            if (prof_chunk_active_) prof_mark(kProfDense);
+
+            if (dec.valid()) {
+                launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+                    d_streams_, d_sublayer_y_, nullptr,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                    dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
+                    dec.rank, dec.threshold_scale,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    cm, H, R_RES, cfg_.norm_eps, stream_);
+            } else {
+                launch_wide_res_write(
+                    d_streams_, d_sublayer_y_, nullptr,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                    cm, H, R_RES, stream_);
+            }
+            if (prof_chunk_active_) prof_mark(kProfNorms);
+        }
+        return;
+    }
+
+    // Step 1: Causal micro-batches S -> router/routed_down + mixer + attn_conn write (defer MoE & ShExp).
+    for (int off = 0; off < M_wide; off += S) {
+        const int cm = std::min(S, M_wide - off);
+        const bool is_first = (off == 0);
+        const bool is_last  = (off + cm >= M_wide);
+        d_streams_ = orig_streams + size_t(off) * size_t(R_RES * H);
+
+        launch_wide_res_read_rmsnorm(
+            d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w,
+            d_mixed_, cm, H, R_RES, cfg_.norm_eps, stream_);
+        launch_wide_res_read_rmsnorm(
+            d_streams_, bw.shortcut_read_logit, bw.shortcut_norm_w,
+            d_sc_in_, cm, H, R_RES, cfg_.norm_eps, stream_);
+        if (prof_chunk_active_) prof_mark(kProfNorms);
+
+        float* moe_in_sl = d_moe_in_ + size_t(off) * size_t(L);
+        int32_t* topk_ids_sl = d_topk_ids_ + size_t(off) * size_t(K);
+        float* topk_w_sl = d_topk_weights_ + size_t(off) * size_t(K);
+        if (bw.routed_down.is_exl3 && bw.gate.is_exl3 &&
+            bw.routed_down.cols == bw.gate.cols &&
+            (bw.routed_down.rows % 128 == 0) && (bw.gate.rows % 128 == 0)) {
+            const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
+            float* ys[2] = {moe_in_sl, d_router_logits_};
+            launch_exl3_matrix_linear_multi(ws, ys, 2, d_sc_in_, cm, d_scratch_bf16_, stream_);
+        } else {
+            launch_linear(bw.routed_down, d_sc_in_, moe_in_sl, cm, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(bw.gate, d_sc_in_, d_router_logits_, cm, false, d_scratch_bf16_, cublas_, stream_);
+        }
+        apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, moe_in_sl, cm, H, L);
+        if (prof_chunk_active_) prof_mark(kProfDense);
+
+        launch_nemochonk_router_topk(
+            d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
+            topk_ids_sl, topk_w_sl, cm, bw.num_experts, K, stream_);
+        ++shortcut_overlaps_;
+        if (prof_chunk_active_) prof_mark(kProfMoe);
+
+        run_mixer(bw, cm, past_len + off, /*save_spec_hist=*/false,
+                  /*dsa_use_dpos=*/false, /*dsa_sparse_mode=*/false,
+                  /*dsa_use_hist11=*/false, /*dsa_mqa_splits=*/1,
+                  is_last ? next_dsa_qo : -1,
+                  is_first, is_last, M_wide);
+
+        launch_wide_res_write(
+            d_streams_, d_sublayer_y_, nullptr,
+            bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+            cm, H, R_RES, stream_);
+        if (prof_chunk_active_) prof_mark(kProfNorms);
+    }
+
+    // Step 2: Single wide MoE pass across ALL M_wide tokens (1x expert weight read per 1024 tokens!).
+    // Clear any cross-layer DSA host-KV prefetch into top of d_scratch_bf16_ before wide MoE borrows
+    // the contiguous [d_shared_big_ .. d_scratch_bf16_ end] workspace.
+    if (M_wide > max_chunk_) {
+        wait_clear_kv_prefetch();
+    }
+    moe_pool_.begin_route_async(spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M_wide, stream_, d_moe_in_, false);
+    moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M_wide, /*add_to_y=*/false,
+                           d_scratch_bf16_, nullptr, cublas_, stream_, false);
+    if (prof_chunk_active_) prof_mark(kProfMoe);
+
+    // Step 3: Single routed_norm across M_wide.
+    launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M_wide, L, cfg_.norm_eps, stream_);
+    if (prof_chunk_active_) prof_mark(kProfNorms);
+
+    // Step 4: Causal micro-batches S -> ffn_read + shexp + routed_up + final wide_res write (with Runtime LoRA + Decensor).
+    const bool has_shexp_lora =
+        has_runtime_lora_ && (bw.lora_slot_shexp_w1 >= 0 || bw.lora_slot_shexp_w2 >= 0);
+    for (int off = 0; off < M_wide; off += S) {
+        const int cm = std::min(S, M_wide - off);
+        d_streams_ = orig_streams + size_t(off) * size_t(R_RES * H);
+
+        launch_wide_res_read_rmsnorm(
+            d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+            d_ffn_in_, cm, H, R_RES, cfg_.norm_eps, stream_);
+        if (prof_chunk_active_) prof_mark(kProfNorms);
+
+        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && !has_shexp_lora) {
+            launch_exl3_ffn_clamped_relu2(
+                bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, cm,
+                cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1, d_shexp_inter_);
+        } else {
+            launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, cm, false, d_scratch_bf16_, cublas_, stream_);
+            apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, cm, H, sh_ff);
+            launch_clamped_relu2_inplace(d_shexp_inter_, size_t(cm) * size_t(sh_ff),
+                                         cfg_.squared_relu_tanh_clamp_scale, stream_);
+            launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, cm, false, d_scratch_bf16_, cublas_, stream_);
+            apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, cm, sh_ff, H);
+        }
+        const float* moe_out_sl = d_moe_out_ + size_t(off) * size_t(L);
+        launch_linear(bw.routed_up, moe_out_sl, d_routed_out_, cm, false, d_scratch_bf16_, cublas_, stream_);
+        apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, moe_out_sl, d_routed_out_, cm, L, H);
+        if (prof_chunk_active_) prof_mark(kProfDense);
+
+        if (dec.valid()) {
+            launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+                d_streams_, d_shexp_out_, d_routed_out_,
+                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
+                dec.rank, dec.threshold_scale,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                cm, H, R_RES, cfg_.norm_eps, stream_);
+        } else {
+            launch_wide_res_write(
+                d_streams_, d_shexp_out_, d_routed_out_,
+                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                cm, H, R_RES, stream_);
+        }
+        if (prof_chunk_active_) prof_mark(kProfNorms);
+    }
+}
+
+void NemoChonkEngine::forward_prefill_superbatch(
+    const int64_t* tokens,
+    int M_wide,
+    bool compute_logits,
+    bool return_logits,
+    const std::function<bool()>& cancel_check,
+    bool skip_host_sync_if_no_copy)
+{
+    if (M_wide <= 0) return;
+    const int past_len = cur_pos_;
+    if (past_len + M_wide > max_seq_len_) {
+        throw std::runtime_error(
+            "NemoChonkEngine: sequence length exceeds max_seq_len (" +
+            std::to_string(past_len + M_wide) + " > " + std::to_string(max_seq_len_) + ")");
+    }
+    last_verify_ingraph_mtp_kv_ = false;
+    last_verify_ingraph_greedy_commit_ = false;
+
+    for (int m = 0; m < M_wide; ++m) history_ids_.push_back(tokens[m]);
+    if (has_decensor()) {
+        bool next_think = decensor_in_think_;
+        for (int m = 0; m < M_wide; ++m) {
+            if (think_open_id_ >= 0 && tokens[m] == think_open_id_) next_think = true;
+            else if (think_close_id_ >= 0 && tokens[m] == think_close_id_) next_think = false;
+        }
+        set_decensor_think_mode(next_think);
+    }
+
+    const int S = max_chunk_;
+    const int H = cfg_.dim;
+    const int R_RES = cfg_.num_residuals;
+    const int n_blocks = cfg_.num_blocks;
+    const bool prof_this_chunk = prefill_profile_enabled_;
+    if (prof_this_chunk) prof_start_chunk();
+
+    // Populate d_streams_[0..M_wide-1] in micro-batches of S (1x token-ID ring H2D when mapped!).
+    float* const orig_streams = d_streams_;
+    if (d_tok_emb_mapped_ != nullptr && !tok_emb_wide_ &&
+        d_pf_tok_ids_ != nullptr && M_wide <= pf_tok_ids_cap_) {
+        stage_prefill_token_ids(tokens, M_wide);
+        for (int off = 0; off < M_wide; off += S) {
+            const int cm = std::min(S, M_wide - off);
+            launch_embed_lookup_rows(
+                d_tok_emb_mapped_, d_pf_tok_ids_ + off, d_mixed_, cm, H, H,
+                cfg_.vocab_size, tok_emb_dtype_code_, stream_);
+            launch_wide_res_init(
+                d_mixed_, orig_streams + size_t(off) * size_t(R_RES * H), cm, H, R_RES, stream_);
+        }
+    } else {
+        for (int off = 0; off < M_wide; off += S) {
+            const int cm = std::min(S, M_wide - off);
+            d_streams_ = orig_streams + size_t(off) * size_t(R_RES * H);
+            lookup_embeddings_to_device(tokens + off, cm, d_mixed_);
+        }
+        d_streams_ = orig_streams;
+    }
+    if (prof_this_chunk) prof_mark(kProfOther);
+
+    // Precompute next DSA ordinal per block for cross-layer host-KV prefetch.
+    const bool want_cross_pf =
+        dsa_kv_cross_prefetch_ && dsa_kv_is_host_ && (dsa_host_stage_opt_ == 0);
+    for (int b = 0; b < n_blocks; ++b) {
+        if ((b & 3) == 0) check_cancelled(cancel_check);
+        int next_dsa_qo = -1;
+        if (want_cross_pf && !blocks_[b].spec.is_gdp) {
+            for (int nb = b + 1; nb < n_blocks; ++nb) {
+                if (!blocks_[nb].spec.is_gdp) {
+                    next_dsa_qo = blocks_[nb].spec.dsa_ordinal;
+                    break;
+                }
+            }
+        }
+        run_block_superbatch(b, M_wide, S, past_len, next_dsa_qo);
+    }
+    wait_clear_kv_prefetch();
+
+    cur_pos_ += M_wide;
+    if (cfg_.num_moe_layers > 0) {
+        moe_pool_.record_tokens_processed(static_cast<uint64_t>(M_wide));
+    }
+
+    // Final readout + MTP KV populate + d_last_trunk_hidden_ update in micro-batches of S.
+    int last_cm = 0;
+    for (int off = 0; off < M_wide; off += S) {
+        const int cm = std::min(S, M_wide - off);
+        last_cm = cm;
+        launch_wide_res_read_rmsnorm(
+            orig_streams + size_t(off) * size_t(R_RES * H),
+            d_final_read_logit_, d_final_norm_w_,
+            d_mixed_, cm, H, R_RES, cfg_.norm_eps, stream_);
+        if (has_mtp() && d_mtp_kv_cache_ && d_mtp_idx_k_cache_) {
+            if (((off == 0 && past_len > 0 && mtp_kv_pos_ == past_len - 1) || off > 0) &&
+                d_last_trunk_hidden_ != nullptr) {
+                populate_mtp_kv_batch(&tokens[off], d_last_trunk_hidden_, 1, mtp_kv_pos_);
+                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
+            }
+            if (cm > 1) {
+                populate_mtp_kv_batch(tokens + off + 1, d_mixed_, cm - 1, mtp_kv_pos_);
+                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + (cm - 1));
+            }
+        }
+        if (mtp_.loaded && d_last_trunk_hidden_) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_last_trunk_hidden_, d_mixed_ + size_t(cm - 1) * size_t(H),
+                size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        }
+    }
+    if (prof_chunk_active_) prof_mark(kProfOther);
+
+    if (!compute_logits) {
+        return;
+    }
+
+    const float* x_head = d_mixed_ + size_t(std::max(0, last_cm - 1)) * size_t(H);
+    const bool want_d_logits = return_logits || skip_host_sync_if_no_copy;
+    if (!want_d_logits) {
+        last_logits_rows_ = 0;
+        last_logits_selected_row_ = 0;
+        if (w_output_.is_exl3) {
+            launch_exl3_matrix_argmax(
+                w_output_.exl3, x_head, d_argmax_scratch_, d_argmax_, d_scratch_bf16_,
+                stream_, -1, greedy_banned_tok_);
+        } else {
+            launch_linear(w_output_, x_head, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_, greedy_banned_tok_);
+        }
+    } else {
+        launch_linear(w_output_, x_head, d_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
+        launch_argmax_batch(d_logits_, d_argmax_, 1, cfg_.vocab_size, stream_, greedy_banned_tok_);
+        if (d_vocab_ema_ != nullptr && draft_sl_n_ > 0) {
+            launch_vocab_softmax_ema_f32(
+                d_logits_, d_vocab_ema_, 1, cfg_.vocab_size, draft_sl_decay_, stream_, d_argmax_scratch_);
+            draft_sl_since_ += 1;
+        }
+        if (prof_chunk_active_) prof_mark(kProfLmHead);
+        if (return_logits) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                h_logits_.data(), d_logits_,
+                size_t(cfg_.vocab_size) * sizeof(float),
+                cudaMemcpyDeviceToHost, stream_));
+        }
+        last_logits_rows_ = 1;
+        last_logits_selected_row_ = 0;
+    }
+    if (return_logits || !skip_host_sync_if_no_copy) {
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+}
+
 void NemoChonkEngine::forward_chunk(
     const int64_t* tokens,
     int M,
@@ -3598,6 +4457,8 @@ void NemoChonkEngine::forward_chunk(
     bool skip_host_sync_if_no_copy)
 {
     if (M <= 0) return;
+    last_verify_ingraph_mtp_kv_ = false;
+    last_verify_ingraph_greedy_commit_ = false;
     const int past_len = cur_pos_;
     if (past_len + M > max_seq_len_) {
         throw std::runtime_error(
@@ -3881,7 +4742,20 @@ void NemoChonkEngine::forward_chunk(
         const bool v_hist11 = v_sparse && (past_len + M >= 2048);
         const int est_sel = v_sparse ? cfg_.dsa_topk : (past_len + M);
         const int v_mqa_splits = compute_dsa_mqa_splits_bucketed(est_sel, M, cfg_.head_dim, cfg_.n_heads);
-        const int v_regime = (v_sparse ? (v_hist11 ? 3 : 2) : ((v_mqa_splits > 1) ? 1 : 0)) | (v_mqa_splits << 4);
+        const bool v_mtp_spec =
+            ingraph_mtp_kv_ && has_mtp() && use_dev_emb_in_graph &&
+            (past_len > 0) && (mtp_kv_pos_ == past_len - 1) && (mtp_kv_pos_ + M <= max_seq_len_) &&
+            (d_mtp_kv_cache_ != nullptr) && (d_mtp_idx_k_cache_ != nullptr) &&
+            (d_last_trunk_hidden_ != nullptr) && (d_verify_hiddens_ != nullptr) &&
+            (d_mtp_cat_ != nullptr) && (mtp_kv_batch_cap_ >= M) &&
+            (d_mtp_pos_ != nullptr);
+        const bool v_greedy_commit =
+            v_mtp_spec && (h_argmax_out != nullptr) && (d_gdp_ring_slot_ != nullptr);
+        const int v_mtp_mode = v_greedy_commit ? 2 : (v_mtp_spec ? 1 : 0);
+        const int v_regime =
+            (v_sparse ? (v_hist11 ? 3 : 2) : ((v_mqa_splits > 1) ? 1 : 0)) |
+            (v_mqa_splits << 4) |
+            (v_mtp_mode << 12);
 
         warmup_dsa_fast_scratch(stream_);
         if (use_dev_emb_in_graph) {
@@ -3978,6 +4852,54 @@ void NemoChonkEngine::forward_chunk(
             }
             launch_linear(w_output_, d_mixed_, d_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
             launch_argmax_batch(d_logits_, d_argmax_, M, cfg_.vocab_size, stream_, greedy_banned_tok_);
+            if (v_mtp_spec) {
+                // Speculatively populate all M MTP KV rows inside the graph (rejected tail rows are
+                // overwritten on the next verify round, identical invariant to gdp_state_ring!).
+                nemochonk_set_dec_i32_kernel<<<1, 1, 0, stream_>>>(d_dsa_pos_, d_mtp_pos_);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                launch_mtp_prep_cat_rmsnorm(
+                    d_tok_emb_mapped_, d_dsa_toks_, d_last_trunk_hidden_, d_verify_hiddens_,
+                    mtp_.norm_e, mtp_.norm_h, d_mtp_cat_, M, H, H,
+                    cfg_.vocab_size, cfg_.norm_eps, tok_emb_dtype_code_, stream_);
+                launch_linear(mtp_.mtp_linear, d_mtp_cat_, d_ffn_in_, M, false, d_scratch_bf16_, cublas_, stream_);
+                launch_rmsnorm_f32(d_ffn_in_, mtp_.attn_norm, d_sublayer_y_, M, H, cfg_.norm_eps, stream_);
+                if (mtp_.wk.is_exl3 && mtp_.wv.is_exl3 && mtp_.idx_wk.is_exl3 &&
+                    mtp_.wk.exl3.bits == mtp_.wv.exl3.bits &&
+                    mtp_.wk.exl3.bits == mtp_.idx_wk.exl3.bits) {
+                    const hf::Exl3Linear* ws[3] = {&mtp_.wk.exl3, &mtp_.wv.exl3, &mtp_.idx_wk.exl3};
+                    float* ys[3] = {d_dsa_k_, d_dsa_v_, d_idx_k_};
+                    launch_exl3_matrix_linear_multi(ws, ys, 3, d_sublayer_y_, M, d_scratch_bf16_, stream_);
+                } else {
+                    launch_linear(mtp_.wk, d_sublayer_y_, d_dsa_k_, M, false, d_scratch_bf16_, cublas_, stream_);
+                    launch_linear(mtp_.wv, d_sublayer_y_, d_dsa_v_, M, false, d_scratch_bf16_, cublas_, stream_);
+                    launch_linear(mtp_.idx_wk, d_sublayer_y_, d_idx_k_, M, false, d_scratch_bf16_, cublas_, stream_);
+                }
+                const int D = cfg_.head_dim;
+                const int idx_d = cfg_.mtp_dsa_head_dim;
+                if (kv_mode_ == NemoChonkKvMode::K4V2) {
+                    launch_dsa_kv_quant_store_k4v2_dpos(
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
+                } else {
+                    launch_dsa_kv_quant_store_fp8_dpos(
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
+                }
+                if (idx_int4_) {
+                    launch_dsa_idx_k_quant_store_i4_dpos(
+                        d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+                        d_mtp_idx_k_cache_, d_mtp_pos_, max_seq_len_, idx_d, stream_, M);
+                } else {
+                    launch_dsa_idx_k_quant_store_fp8_dpos(
+                        d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+                        d_mtp_idx_k_cache_, d_mtp_pos_, max_seq_len_, idx_d, stream_, M);
+                }
+                if (v_greedy_commit) {
+                    nemochonk_verify_commit_kernel<<<1, 256, 0, stream_>>>(
+                        d_argmax_, d_dsa_toks_, d_verify_hiddens_,
+                        d_gdp_ring_slot_, d_last_trunk_hidden_,
+                        M - 1, H, gdp_ring_slots_);
+                    HF_CUDA_CHECK(cudaPeekAtLastError());
+                }
+            }
             HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
             HF_CUDA_CHECK(cudaGraphInstantiate(&v_entry->exec, g, nullptr, nullptr, 0));
             HF_CUDA_CHECK(cudaGraphDestroy(g));
@@ -3988,6 +4910,8 @@ void NemoChonkEngine::forward_chunk(
         v_entry->last_use = ++verify_graph_clock_;
         HF_CUDA_CHECK(cudaGraphLaunch(v_entry->exec, stream_));
         ++verify_graph_launches_;
+        last_verify_ingraph_mtp_kv_ = v_mtp_spec;
+        last_verify_ingraph_greedy_commit_ = v_greedy_commit;
         cur_pos_ += M;
         last_logits_rows_ = M;
         last_logits_selected_row_ = 0;
@@ -4272,9 +5196,20 @@ void NemoChonkEngine::forward_chunk(
         }
 
         // Eager execution (M > 1, or M == 1 without graph capture)
+        int next_dsa_qo = -1;
+        if (M > 8 && dsa_kv_cross_prefetch_ && dsa_kv_is_host_ &&
+            dsa_host_stage_opt_ == 0 && !spec.is_gdp) {
+            for (int nb = b + 1; nb < n_blocks; ++nb) {
+                if (!blocks_[nb].spec.is_gdp) {
+                    next_dsa_qo = blocks_[nb].spec.dsa_ordinal;
+                    break;
+                }
+            }
+        }
         run_block_multi(b, M, past_len, save_spec_hist, /*read_already_done=*/true,
                         next_r1, next_nw1, next_out1,
-                        next_r2, next_nw2, next_out2);
+                        next_r2, next_nw2, next_out2,
+                        false, false, false, 1, next_dsa_qo);
         if (do_dbg) {
             char buf[48];
             std::snprintf(buf, sizeof(buf), "blk%02d(%s,%s)", b, spec.is_gdp ? "GDP" : "DSA",
@@ -4290,6 +5225,7 @@ void NemoChonkEngine::forward_chunk(
             }
         }
     }
+    wait_clear_kv_prefetch();
 
     cur_pos_ += M;
     if (cfg_.num_moe_layers > 0) {
@@ -4574,9 +5510,11 @@ void NemoChonkEngine::eval_prefill(
     }
 
     int off = 0;
+    const bool use_sb = (moe_super_batch_ >= 2 * max_chunk_) && moe_pool_.is_full_vram_exl3();
     while (off < rem) {
         check_cancelled(cancel_check);
-        int m = std::min(max_chunk_, rem - off);
+        const int step_cap = use_sb ? moe_super_batch_ : max_chunk_;
+        int m = std::min(step_cap, rem - off);
         while (next_snap_idx < snap_targets.size() && snap_targets[next_snap_idx] <= cur_pos_) {
             ++next_snap_idx;
         }
@@ -4584,16 +5522,28 @@ void NemoChonkEngine::eval_prefill(
         if (next_snap_idx < snap_targets.size() && cur_pos_ + m > snap_targets[next_snap_idx]) {
             m = snap_targets[next_snap_idx] - cur_pos_;
         }
+        if (use_sb && m > max_chunk_ && (m % max_chunk_) != 0) {
+            m = (m / max_chunk_) * max_chunk_;
+        }
         const bool is_last = (off + m == rem);
         const bool is_snap_boundary =
             (next_snap_idx < snap_targets.size() && cur_pos_ + m == snap_targets[next_snap_idx]);
-        forward_chunk(tokens + eval_offset + off, m,
-                      /*compute_logits=*/is_last,
-                      /*return_logits=*/is_last,
-                      /*all_token_logits=*/false,
-                      /*save_spec_hist=*/false,
-                      nullptr, cancel_check,
-                      /*skip_host_sync_if_no_copy=*/!is_last);
+        if (use_sb && m >= 512 && (m % max_chunk_) == 0) {
+            forward_prefill_superbatch(
+                tokens + eval_offset + off, m,
+                /*compute_logits=*/is_last,
+                /*return_logits=*/is_last,
+                cancel_check,
+                /*skip_host_sync_if_no_copy=*/!is_last);
+        } else {
+            forward_chunk(tokens + eval_offset + off, m,
+                          /*compute_logits=*/is_last,
+                          /*return_logits=*/is_last,
+                          /*all_token_logits=*/false,
+                          /*save_spec_hist=*/false,
+                          nullptr, cancel_check,
+                          /*skip_host_sync_if_no_copy=*/!is_last);
+        }
         if (prof_chunk_active_) {
             prof_flush();
             prof_chunk_active_ = false;
@@ -4798,44 +5748,60 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
         mtp_nanospec_.ingest_tokens(toks, n_acc + 1, stream_);
     }
     if (d_vocab_ema_ != nullptr && draft_sl_n_ > 0) {
-        launch_vocab_softmax_ema_f32(
-            d_logits_, d_vocab_ema_, n_acc + 1, cfg_.vocab_size, draft_sl_decay_, stream_, d_argmax_scratch_);
+        ++vocab_ema_round_;
+        const int refresh_interval = (draft_sl_refreshes_ <= 1) ? 12 : 32;
+        const bool should_ema =
+            (vocab_ema_stride_ <= 1) ||
+            !draft_sl_ready_ ||
+            (draft_sl_since_ + (n_acc + 1) >= refresh_interval) ||
+            ((vocab_ema_round_ % uint64_t(vocab_ema_stride_)) == 0ULL);
+        if (should_ema) {
+            const int ema_rows = (draft_sl_ready_ && vocab_ema_stride_ > 1) ? 1 : (n_acc + 1);
+            launch_vocab_softmax_ema_f32(
+                d_logits_, d_vocab_ema_, ema_rows, cfg_.vocab_size, draft_sl_decay_, stream_, d_argmax_scratch_);
+        }
         draft_sl_since_ += (n_acc + 1);
     }
 
     // Zero-Copy GDP State Ring rollback: slot (old_ring_slot + n_acc) % gdp_ring_slots_
     // ALREADY holds exact committed state S_{n_acc} -> 0 bytes D2D copied!
     gdp_ring_slot_ = (old_ring_slot + n_acc) % gdp_ring_slots_;
-    sync_gdp_ring_slot_to_device();
+    if (!last_verify_ingraph_greedy_commit_) {
+        sync_gdp_ring_slot_to_device();
+    }
 
     // Commit exact trunk hidden states for ALL (n_acc + 1) accepted tokens into MTP KV cache
-    // BEFORE updating d_last_trunk_hidden_.
+    // (already populated speculatively inside verify_graph_cache_[M] when last_verify_ingraph_mtp_kv_ == true!).
     if (has_mtp() && d_mtp_kv_cache_ && d_mtp_idx_k_cache_) {
-        const bool do_first = (base_pos > 0 && d_last_trunk_hidden_ != nullptr);
-        const bool do_rest  = (n_acc > 0 && d_verify_hiddens_ != nullptr);
-        if (do_first && do_rest && d_mixed_ != nullptr) {
-            const size_t row_bytes = size_t(cfg_.dim) * sizeof(float);
-            HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_mixed_, d_last_trunk_hidden_, row_bytes,
-                cudaMemcpyDeviceToDevice, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_mixed_ + size_t(cfg_.dim), d_verify_hiddens_, size_t(n_acc) * row_bytes,
-                cudaMemcpyDeviceToDevice, stream_));
-            populate_mtp_kv_batch(toks, d_mixed_, 1 + n_acc, mtp_kv_pos_);
+        if (last_verify_ingraph_mtp_kv_) {
             mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1 + n_acc);
         } else {
-            if (do_first) {
-                populate_mtp_kv_batch(&toks[0], d_last_trunk_hidden_, 1, mtp_kv_pos_);
-                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
-            }
-            if (do_rest) {
-                populate_mtp_kv_batch(toks + 1, d_verify_hiddens_, n_acc, mtp_kv_pos_);
-                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + n_acc);
+            const bool do_first = (base_pos > 0 && d_last_trunk_hidden_ != nullptr);
+            const bool do_rest  = (n_acc > 0 && d_verify_hiddens_ != nullptr);
+            if (do_first && do_rest && d_mixed_ != nullptr) {
+                const size_t row_bytes = size_t(cfg_.dim) * sizeof(float);
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_mixed_, d_last_trunk_hidden_, row_bytes,
+                    cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_mixed_ + size_t(cfg_.dim), d_verify_hiddens_, size_t(n_acc) * row_bytes,
+                    cudaMemcpyDeviceToDevice, stream_));
+                populate_mtp_kv_batch(toks, d_mixed_, 1 + n_acc, mtp_kv_pos_);
+                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1 + n_acc);
+            } else {
+                if (do_first) {
+                    populate_mtp_kv_batch(&toks[0], d_last_trunk_hidden_, 1, mtp_kv_pos_);
+                    mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
+                }
+                if (do_rest) {
+                    populate_mtp_kv_batch(toks + 1, d_verify_hiddens_, n_acc, mtp_kv_pos_);
+                    mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + n_acc);
+                }
             }
         }
     }
 
-    if (mtp_.loaded && d_last_trunk_hidden_ && d_verify_hiddens_) {
+    if (!last_verify_ingraph_greedy_commit_ && mtp_.loaded && d_last_trunk_hidden_ && d_verify_hiddens_) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_last_trunk_hidden_, d_verify_hiddens_ + size_t(n_acc) * size_t(cfg_.dim),
             size_t(cfg_.dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
@@ -4903,8 +5869,18 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens_sampled(
         mtp_nanospec_.ingest_tokens(toks, n_acc + 1, stream_);
     }
     if (d_vocab_ema_ != nullptr && draft_sl_n_ > 0) {
-        launch_vocab_softmax_ema_f32(
-            d_logits_, d_vocab_ema_, n_acc + 1, cfg_.vocab_size, draft_sl_decay_, stream_, d_argmax_scratch_);
+        ++vocab_ema_round_;
+        const int refresh_interval = (draft_sl_refreshes_ <= 1) ? 12 : 32;
+        const bool should_ema =
+            (vocab_ema_stride_ <= 1) ||
+            !draft_sl_ready_ ||
+            (draft_sl_since_ + (n_acc + 1) >= refresh_interval) ||
+            ((vocab_ema_round_ % uint64_t(vocab_ema_stride_)) == 0ULL);
+        if (should_ema) {
+            const int ema_rows = (draft_sl_ready_ && vocab_ema_stride_ > 1) ? 1 : (n_acc + 1);
+            launch_vocab_softmax_ema_f32(
+                d_logits_, d_vocab_ema_, ema_rows, cfg_.vocab_size, draft_sl_decay_, stream_, d_argmax_scratch_);
+        }
         draft_sl_since_ += (n_acc + 1);
     }
 
@@ -4912,26 +5888,30 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens_sampled(
     sync_gdp_ring_slot_to_device();
 
     if (has_mtp() && d_mtp_kv_cache_ && d_mtp_idx_k_cache_) {
-        const bool do_first = (base_pos > 0 && d_last_trunk_hidden_ != nullptr);
-        const bool do_rest  = (n_acc > 0 && d_verify_hiddens_ != nullptr);
-        if (do_first && do_rest && d_mixed_ != nullptr) {
-            const size_t row_bytes = size_t(cfg_.dim) * sizeof(float);
-            HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_mixed_, d_last_trunk_hidden_, row_bytes,
-                cudaMemcpyDeviceToDevice, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_mixed_ + size_t(cfg_.dim), d_verify_hiddens_, size_t(n_acc) * row_bytes,
-                cudaMemcpyDeviceToDevice, stream_));
-            populate_mtp_kv_batch(toks, d_mixed_, 1 + n_acc, mtp_kv_pos_);
+        if (last_verify_ingraph_mtp_kv_) {
             mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1 + n_acc);
         } else {
-            if (do_first) {
-                populate_mtp_kv_batch(&toks[0], d_last_trunk_hidden_, 1, mtp_kv_pos_);
-                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
-            }
-            if (do_rest) {
-                populate_mtp_kv_batch(toks + 1, d_verify_hiddens_, n_acc, mtp_kv_pos_);
-                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + n_acc);
+            const bool do_first = (base_pos > 0 && d_last_trunk_hidden_ != nullptr);
+            const bool do_rest  = (n_acc > 0 && d_verify_hiddens_ != nullptr);
+            if (do_first && do_rest && d_mixed_ != nullptr) {
+                const size_t row_bytes = size_t(cfg_.dim) * sizeof(float);
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_mixed_, d_last_trunk_hidden_, row_bytes,
+                    cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_mixed_ + size_t(cfg_.dim), d_verify_hiddens_, size_t(n_acc) * row_bytes,
+                    cudaMemcpyDeviceToDevice, stream_));
+                populate_mtp_kv_batch(toks, d_mixed_, 1 + n_acc, mtp_kv_pos_);
+                mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1 + n_acc);
+            } else {
+                if (do_first) {
+                    populate_mtp_kv_batch(&toks[0], d_last_trunk_hidden_, 1, mtp_kv_pos_);
+                    mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
+                }
+                if (do_rest) {
+                    populate_mtp_kv_batch(toks + 1, d_verify_hiddens_, n_acc, mtp_kv_pos_);
+                    mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + n_acc);
+                }
             }
         }
     }
@@ -4974,18 +5954,10 @@ void NemoChonkEngine::populate_mtp_kv_batch(
         const int kv_pos = start_kv_pos + off;
 
         if (d_tok_emb_mapped_ != nullptr && !tok_emb_wide_ &&
-            d_mtp_tok_ids_ != nullptr && h_mtp_tok_ids_ != nullptr &&
-            B <= (MAX_SPEC_K + 1) && off == 0) {
-            for (int m = 0; m < B; ++m) {
-                int64_t tid = tokens[off + m];
-                if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
-                h_mtp_tok_ids_[m] = static_cast<int32_t>(tid);
-            }
-            HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_mtp_tok_ids_, h_mtp_tok_ids_, size_t(B) * sizeof(int32_t),
-                cudaMemcpyHostToDevice, stream_));
+            d_pf_tok_ids_ != nullptr && B <= pf_tok_ids_cap_) {
+            stage_prefill_token_ids(tokens + off, B);
             launch_embed_lookup_rows(
-                d_tok_emb_mapped_, d_mtp_tok_ids_, d_sc_in_, B, H, row_elems,
+                d_tok_emb_mapped_, d_pf_tok_ids_, d_sc_in_, B, H, row_elems,
                 cfg_.vocab_size, tok_emb_dtype_code_, stream_);
         } else {
             for (int m = 0; m < B; ++m) {

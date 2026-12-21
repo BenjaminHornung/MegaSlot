@@ -191,6 +191,19 @@ public:
     void set_exl3_prefill_grouped(bool enabled) noexcept { exl3_prefill_grouped_ = enabled; }
     bool exl3_prefill_wmma() const noexcept { return exl3_prefill_wmma_mode_ != 0; }
     void set_exl3_prefill_wmma(bool enabled) noexcept { exl3_prefill_wmma_mode_ = enabled ? 2 : 0; }
+    bool exl3_prefill_fused_w1w2() const noexcept { return exl3_prefill_fused_w1w2_; }
+    void set_exl3_prefill_fused_w1w2(bool enabled) noexcept { exl3_prefill_fused_w1w2_ = enabled; }
+    bool exl3_prefill_atomic_y() const noexcept { return exl3_prefill_atomic_y_; }
+    void set_exl3_prefill_atomic_y(bool enabled) noexcept { exl3_prefill_atomic_y_ = enabled; }
+    bool exl3_prefill_nt() const noexcept { return exl3_prefill_nt_; }
+    void set_exl3_prefill_nt(bool enabled) noexcept { exl3_prefill_nt_ = enabled; }
+    bool exl3_moe_twobucket() const noexcept { return exl3_moe_twobucket_; }
+    void set_exl3_moe_twobucket(bool enabled) noexcept { exl3_moe_twobucket_ = enabled; }
+    bool exl3_moe_2b_vara() const noexcept { return exl3_moe_2b_vara_; }
+    void set_exl3_moe_2b_vara(bool enabled) noexcept { exl3_moe_2b_vara_ = enabled; }
+    bool exl3_moe_w2_red_10w() const noexcept { return exl3_moe_w2_red_10w_; }
+    void set_exl3_moe_w2_red_10w(bool enabled) noexcept { exl3_moe_w2_red_10w_ = enabled; }
+    size_t exl3_reclaimed_scratch_bytes() const noexcept { return exl3_reclaimed_scratch_bytes_; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
     // Synthetic 100%-VRAM (or partial when max_resident_per_layer >= 0) EXL3-v5 initializer for GPU tests.
@@ -455,6 +468,18 @@ private:
     bool exl3_resident_only_ = false;
     bool exl3_prefill_grouped_ = true;
     int exl3_prefill_wmma_mode_ = 1; // 0=scalar TILE_M=8, 1=auto (WMMA TILE_M=64 when M*K>=4*E), 2=forced WMMA
+    bool exl3_prefill_fused_w1w2_ = true;
+    bool exl3_prefill_atomic_y_ = false;
+    bool exl3_prefill_nt_ = true;
+    bool exl3_moe_twobucket_ = true;
+    bool exl3_moe_2b_vara_ = true;
+    bool exl3_moe_w2_red_10w_ = true;
+    bool exl3_moe_w2_fused_sk_ = false;
+    bool exl3_moe_w2_a1_lds_ = true;
+    bool exl3_moe_w2_xpref_ = false;
+    bool exl3_moe_w2_2n_m1_ = true;
+    bool exl3_moe_w2_2n_mb_ = true;
+    size_t exl3_reclaimed_scratch_bytes_ = 0;
     int exl3_max_m_slot_ = 0;
     size_t exl3_max_expert_bytes_ = 0;
     size_t exl3_max_pairs_ = 0;

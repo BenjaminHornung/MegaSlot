@@ -225,6 +225,97 @@ void launch_gdp_recurrence_h3(
     const int32_t* d_ring_slot = nullptr,
     int ring_slots = 1);
 
+// 2D-parallel conv1d_silu_k4 prefill launcher with optional caller-supplied halo scratch.
+// Required halo elements (floats): ((M + 63) / 64) * 3 * C (only used when conv_k == 4 && M > 8 && state_hist == nullptr).
+constexpr size_t gdp_conv1d_k4_halo_elems(int M, int C) noexcept {
+    return static_cast<size_t>((M > 0 ? (M + 63) / 64 : 0)) * static_cast<size_t>(3) * static_cast<size_t>(C > 0 ? C : 0);
+}
+
+void launch_gdp_conv1d_silu_2d(
+    float* qkv_f32,
+    const float* conv_w_f32,
+    float* conv_state_f32,
+    int M, int C, int conv_k,
+    float* d_halo_scratch,
+    size_t halo_scratch_elems,
+    cudaStream_t stream,
+    float* state_hist = nullptr,
+    size_t hist_stride = 0,
+    const int32_t* d_ring_slot = nullptr,
+    int ring_slots = 1);
+
+// Fused GDP decode chain (conv1d_silu_k4 + compute_gates + recurrence_h3 [+ optional z_gate*silu + o_norm])
+// for M <= 8, conv_k == 4, H_QK == H_V, DK == 128, DV == 64, num_householder <= 8.
+// Uses 1 CTA per head (zero inter-CTA conv_state ring races; collapses 3-4 launches -> 1 launch!).
+// Falls back cleanly to the separate launchers for unsupported shapes.
+void launch_gdp_decode_fused_h3(
+    const float* qkv_raw_f32,
+    const float* conv_w_f32,
+    float* conv_state_f32,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* ssm_state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder, int conv_k,
+    cudaStream_t stream,
+    float* conv_state_hist = nullptr,
+    size_t conv_hist_stride = 0,
+    float* ssm_state_hist = nullptr,
+    size_t ssm_hist_stride = 0,
+    const int32_t* d_ring_slot = nullptr,
+    int ring_slots = 1,
+    const float* z_gate_f32 = nullptr,
+    const float* o_norm_w = nullptr,
+    float norm_eps = 1e-5f,
+    float* qkv_tmp_f32 = nullptr,
+    float* g_tmp_f32 = nullptr,
+    float* beta_tmp_f32 = nullptr);
+
+// Pure-FP32 Chunkwise WY (BT=16) GDP-H3 prefill (0.00 MiB extra VRAM using caller-supplied d_scratch).
+// Scratch sizing helper returns required bytes for processing M tokens in one WY block (pass <= M to sub-chunk).
+size_t gdp_wy_scratch_bytes(int M, int H_V, int DK, int DV, int num_householder);
+
+void launch_gdp_recurrence_h3_wy_fp32(
+    const float* qkv_convolved,
+    const float* g_f32,
+    const float* beta_f32,
+    float* state_f32,
+    float* out_f32,
+    void* d_scratch,
+    size_t scratch_bytes,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    cudaStream_t stream,
+    size_t hist_stride = 0,
+    const int32_t* d_ring_slot = nullptr,
+    int ring_slots = 1);
+
+// Direct f32 x bf16 -> f32 linear and fused pair for skinny N <= 128 at any M (implemented in nemochonk_quant.cu).
+// Eliminates f32_to_bf16 casts and skinny cublasGemmEx calls for GDP w_decay/w_beta (N=24,72) & idx_weights_proj (N=4).
+void launch_bf16_linear_direct_small_n(
+    const uint16_t* W_bf16,
+    const float* x_f32,
+    float* y_f32,
+    int M,
+    int N,
+    int K,
+    bool add_to_y,
+    cudaStream_t stream,
+    int nt_override = -1);
+
+void launch_bf16_linear_pair_direct_small_n(
+    const uint16_t* W0_bf16, int N0, float* y0_f32,
+    const uint16_t* W1_bf16, int N1, float* y1_f32,
+    const float* x_f32,
+    int M,
+    int K,
+    cudaStream_t stream,
+    int nt_override = -1);
+
 // Mamba2 norm_before_gate=False:
 //   1) val = out_f32[m, h, d] * silu(z_gate_f32[m, h, d])
 //   2) Group RMSNorm over d in 0..DV-1, scaled by o_norm_w[h * DV + d].
@@ -315,6 +406,23 @@ void launch_dsa_idx_score_topk(
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
     bool idx_int4 = false);
+
+// BF16-score variant (uint16_t*): halves scores buffer traffic and doubles idx_score_rows_ in the same 16 MiB.
+// Fuses hist11 accumulation into the WMMA INT4 epilogue when NEFON_DSA_IDX_BF16_FUSED != 0 (default 1).
+// d_scores_bf16_scratch must hold at least M * (past_len + M) uint16_t elements when past_len + M > topk.
+void launch_dsa_idx_score_topk_bf16(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    uint16_t* d_scores_bf16_scratch,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len, int M, int idx_h, int idx_d, int topk,
+    cudaStream_t stream,
+    bool idx_int4 = true);
+
+// Max rows supported by the multi-CTA hist11 fast top-K scratch pool (DsaFastScratch).
+constexpr int DSA_FAST_MAX_M_PUBLIC = 64;
 
 // Causal NoPE MQA (n_kv_heads=1) over FP8 KV cache with online softmax in FP32.
 // Dense when past_len + m + 1 <= topk_cap; otherwise attends over d_topk_idx[m, 0..topk_cap-1].

@@ -225,8 +225,20 @@ public:
     NemoChonkKvMode kv_mode() const { return kv_mode_; }
     bool dsa_kv_is_host() const noexcept { return dsa_kv_is_host_; }
     bool idx_int4() const noexcept { return idx_int4_; }
-    bool idx_scores_aliased() const noexcept { return d_idx_scores_ != nullptr && d_idx_scores_ == d_buf_qkv_; }
+    bool idx_scores_aliased() const noexcept {
+        return d_idx_scores_ != nullptr && d_buf_qkv_ != nullptr &&
+               (d_idx_scores_ == d_buf_qkv_ ||
+                (d_shared_big_ != nullptr &&
+                 d_idx_scores_ >= d_shared_big_ &&
+                 d_idx_scores_ < d_shared_big_ + shared_big_elems_));
+    }
     int idx_score_rows() const noexcept { return idx_score_rows_; }
+    int moe_super_batch() const noexcept { return moe_super_batch_; }
+    bool ingraph_mtp_kv_enabled() const noexcept { return ingraph_mtp_kv_; }
+    int vocab_ema_stride() const noexcept { return vocab_ema_stride_; }
+    bool gdp_decode_fused_enabled() const noexcept { return gdp_decode_fused_; }
+    bool dsa_idx_bf16_fused_enabled() const noexcept { return dsa_idx_bf16_fused_; }
+    bool dsa_kv_cross_prefetch_enabled() const noexcept { return dsa_kv_cross_prefetch_; }
 
     void save_session(const std::string& path) const;
     bool load_session(const std::string& path);
@@ -429,6 +441,8 @@ private:
         const std::string& n2, size_t e2);
 
     void lookup_embeddings_to_device(const int64_t* tokens, int M, float* d_dst_dim);
+    void stage_prefill_token_ids(const int64_t* tokens, int count);
+    void wait_clear_kv_prefetch();
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void refresh_draft_shortlist();
     void sync_decensor_think_mode_from_history();
@@ -471,13 +485,25 @@ private:
     void run_mixer(
         const BlockWeights& bw, int M, int past_len, bool save_spec_hist,
         bool dsa_use_dpos = false, bool dsa_sparse_mode = false,
-        bool dsa_use_hist11 = false, int dsa_mqa_splits = 1);
+        bool dsa_use_hist11 = false, int dsa_mqa_splits = 1,
+        int next_dsa_qo = -1, bool sb_first_mb = true, bool sb_last_mb = true,
+        int sb_total_m = 0);
     void run_block_multi(
         int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
         const float* next_r1, const float* next_nw1, float* next_out1,
         const float* next_r2, const float* next_nw2, float* next_out2,
         bool dsa_use_dpos = false, bool dsa_sparse_mode = false,
-        bool dsa_use_hist11 = false, int dsa_mqa_splits = 1);
+        bool dsa_use_hist11 = false, int dsa_mqa_splits = 1,
+        int next_dsa_qo = -1);
+    void run_block_superbatch(
+        int b, int M_wide, int S, int past_len, int next_dsa_qo);
+    void forward_prefill_superbatch(
+        const int64_t* tokens,
+        int M_wide,
+        bool compute_logits,
+        bool return_logits,
+        const std::function<bool()>& cancel_check,
+        bool skip_host_sync_if_no_copy);
     void forward_chunk(
         const int64_t* tokens,
         int M,
@@ -527,6 +553,7 @@ private:
     bool initialized_ = false;
     int max_seq_len_ = 0;
     int max_chunk_ = 512;
+    int moe_super_batch_ = 0;
     int cur_pos_ = 0;
     int mtp_kv_pos_ = 0;
     int mtp_draft_k_ = 3;
@@ -617,6 +644,8 @@ private:
     int32_t* d_topk_ids_ = nullptr;        // [max_chunk_, moe_top_k]
     float* d_topk_weights_ = nullptr;      // [max_chunk_, moe_top_k]
 
+    float* d_shared_big_ = nullptr;        // lifetime-disjoint alias pool for qkv/ffn/dsa when !need_gdp_qkv_tmp
+    size_t shared_big_elems_ = 0;
     float* d_buf_qkv_ = nullptr;           // [max_chunk_, gdp_qkv_dim]
     float* d_gdp_qkv_tmp_ = nullptr;       // aliased into d_ffn_inter_ (saves 33 MiB) or fallback
     int gdp_qkv_tmp_chunk_ = 0;
@@ -658,6 +687,12 @@ private:
     int32_t* h_dsa_pos_ = nullptr;         // alias to h_dsa_ctrl_[0]
     int32_t* d_mtp_tok_ids_ = nullptr;     // [MAX_SPEC_K + 1] device token IDs for populate_mtp_kv_batch
     int32_t* h_mtp_tok_ids_ = nullptr;     // [MAX_SPEC_K + 1] pinned host token IDs for populate_mtp_kv_batch
+    static constexpr int PF_TOK_RING_SLOTS = 4;
+    int32_t* h_pf_tok_ids_ring_[PF_TOK_RING_SLOTS] = {};
+    cudaEvent_t ev_pf_tok_ids_[PF_TOK_RING_SLOTS] = {};
+    int32_t* d_pf_tok_ids_ = nullptr;
+    int pf_tok_ids_cap_ = 0;
+    int pf_tok_ids_slot_ = 0;
     int32_t* h_verify_argmax_ = nullptr;   // [MAX_SPEC_K + 1] pinned host buffer for zero-stall verify argmax D2H
     uint32_t* h_draft_pairs_ = nullptr;    // [2 * MAX_SPEC_K] pinned host pairs for single D2H readout
     uint32_t* h_draft_pair_ = nullptr;     // alias to h_draft_pairs_
@@ -735,6 +770,21 @@ private:
     bool use_verify_graphs_ = false;
     bool use_graph_cache_ = true;
     bool fuse_graph_ac_ = true;
+    bool ingraph_mtp_kv_ = true;
+    int vocab_ema_stride_ = 4;
+    uint64_t vocab_ema_round_ = 0;
+    bool last_verify_ingraph_mtp_kv_ = false;
+    bool last_verify_ingraph_greedy_commit_ = false;
+    bool gdp_decode_fused_ = true;
+    bool gdp_wy_prefill_ = false;
+    bool dsa_idx_bf16_fused_ = true;
+    bool dsa_kv_cross_prefetch_ = true;
+    bool kv_prefetch_active_ = false;
+    int kv_prefetch_qo_ = -1;
+    int kv_prefetch_past_len_ = -1;
+    int kv_prefetch_m_ = 0;
+    uint8_t* kv_prefetch_ptr_ = nullptr;
+    size_t kv_prefetch_safe_bottom_ = 0;
     int m1_dsa_graph_regime_ = -1;
     std::vector<cudaGraphExec_t> m1_graph_a_; // Shortcut-MoE pre-dispatch
     std::vector<cudaGraphExec_t> m1_graph_b_; // GDP/DSA + FFN/SharedExp + LaunchM1Hits (+ optional next Graph A)

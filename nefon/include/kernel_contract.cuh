@@ -232,6 +232,19 @@ void launch_exl3_linear_prefill(
     int y_row_stride = 0
 );
 
+// Pointer-table BM=256 multi-output prefill super-GEMM (count in 2..4, uniform bits & K).
+// Returns true if launched, false if caller should fall back to per-projection launches.
+bool launch_exl3_prefill_multi_4out(
+    const half* const* x_rot_ptrs,
+    const Exl3Linear* const* weights,
+    float* const* y_f32_ptrs,
+    half* const* y_f16_ptrs,
+    const int* y_row_strides,
+    int count,
+    int M,
+    cudaStream_t stream
+);
+
 // Dequantize a 128-aligned row chunk `[n_offset .. n_offset + chunk_n)` of an EXL3 linear
 // with output WHT-128 + svh folded into FP16 `d_w_eff [chunk_n, w.in_features]`.
 void launch_exl3_dequant_wht_svh_chunk_f16(

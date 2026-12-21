@@ -367,21 +367,23 @@ __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
     float d2[M_CAP]
 ) {
     if (k_start >= k_end) return;
-    const uint32_t* x_row_ptr[M_CAP];
+    const uint32_t* x_cur = x_base_u32;
+    const uint32_t row_stride_u32 = static_cast<uint32_t>(x_row_stride_u32);
+    uint32_t row_off[M_CAP];
     #pragma unroll
     for (int r = 0; r < M_CAP; ++r) {
-        x_row_ptr[r] = x_base_u32 + static_cast<size_t>((r < M) ? r : 0) * x_row_stride_u32;
+        row_off[r] = (r < M) ? (static_cast<uint32_t>(r) * row_stride_u32) : 0u;
     }
 
     auto acc_tile = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
         uint32_t b0[M_CAP], b1[M_CAP];
         #pragma unroll
         for (int r = 0; r < M_CAP; ++r) {
-            const uint32_t* xr = x_row_ptr[r];
+            const uint32_t* xr = x_cur + row_off[r];
             b0[r] = LDS_X ? xr[0] : __ldg(xr);
             b1[r] = LDS_X ? xr[4] : __ldg(xr + 4);
-            x_row_ptr[r] = xr + 8;
         }
+        x_cur += 8;
         #pragma unroll
         for (int r = 0; r < M_CAP; ++r) {
             d0[r] = dot2_f16_acc(a0, b0[r], dot2_f16_acc(a2, b1[r], d0[r]));
@@ -1565,7 +1567,9 @@ static inline int exl3_fused_sk_mode() {
 }
 
 // Pick largest divisor of k_blocks (= K/128) <= max_kg that reaches target_ctas (for exact 128-aligned LDS slices!)
-static inline int pick_exl3_kblk_divisor(int base_ctas, int k_blocks, int target_ctas, int max_kg) {
+static inline int pick_exl3_kblk_divisor(
+    int base_ctas, int k_blocks, int target_ctas, int max_kg, bool no_overshoot = false
+) {
     if (base_ctas >= target_ctas || k_blocks <= 1 || max_kg <= 1) return 1;
     const int cap = std::min(k_blocks, max_kg);
     const int want = std::min(cap, (target_ctas + base_ctas - 1) / base_ctas);
@@ -1575,16 +1579,51 @@ static inline int pick_exl3_kblk_divisor(int base_ctas, int k_blocks, int target
         if (d <= want) best_le = d;
         if (d >= want && best_ge < 0) best_ge = d;
     }
-    if (best_ge > 0 && best_ge * 2 <= want * 3) return best_ge;
+    if (!no_overshoot && best_ge > 0 && best_ge * 2 <= want * 3) return best_ge;
     return best_le;
+}
+
+static inline bool exl3_m4_nw4_enabled() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool en = []() {
+        const char* s = std::getenv("NEFON_EXL3_M4_NW4");
+        if (s && s[0] != '\0') return std::atoi(s) != 0;
+        return false;
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
+static inline int exl3_pick_m4_nw_cta(int base_n_ctas, int M, bool fused_reduce) {
+    if (!fused_reduce) return 4;
+    if (M >= 2 && M <= 8 && exl3_m4_nw4_enabled()) {
+        if (base_n_ctas <= 12) return 2;
+        if (base_n_ctas <= 36) return 4;
+    }
+    return 8;
 }
 
 // Shared wave-aware split-K grid selector for single-output linear and FFN fused kernels.
 // Avoids k_grid == k_blocks (slice_K = 128 -> only 8 k-tiles/CTA, heavy atomic contention &
 // starved prefetch pipeline) while keeping enough CTAs to saturate all CUs on large N / M > 1.
 static inline int exl3_pick_fused_sk_kgrid(
-    int base_ctas, int k_blocks, int M, bool fused_reduce, int max_kg_mem, int env_target_override
+    int base_ctas, int k_blocks, int M, bool fused_reduce, int max_kg_mem, int env_target_override,
+    int nw_cta = 8
 ) {
+    if (fused_reduce && nw_cta < 8) {
+        const int base8 = base_ctas / (8 / nw_cta);
+        const bool small_or_short = (base8 <= 12) || (k_blocks <= 12);
+        const int target_ctas = (env_target_override > 0)
+            ? env_target_override
+            : (small_or_short ? get_hip_splitk_target_ctas(256, 2)
+                              : get_hip_splitk_target_ctas(384, 4));
+        const int wave_kg_cap = (k_blocks >= 4) ? (k_blocks / 2) : k_blocks;
+        return pick_exl3_kblk_divisor(
+            base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}),
+            /*no_overshoot=*/(env_target_override <= 0));
+    }
     const bool favor_deeper_k =
         fused_reduce &&
         ((M == 1 && base_ctas <= 36 && k_blocks <= 32) ||
@@ -1680,12 +1719,12 @@ void launch_exl3_linear_f32(
         if (const char* s = std::getenv("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
         return 0;
     }();
-    const int nw_cta        = fused_reduce ? 8 : 4;
+    const int nw_cta        = exl3_pick_m4_nw_cta(n_blocks128, M, fused_reduce);
     const int base_ctas     = (w.out_features >> 4) / nw_cta;
     const int max_kg_mem    = std::max(1, static_cast<int>(
         (16ULL << 20) / (static_cast<size_t>(M) * static_cast<size_t>(w.out_features) * sizeof(float))));
     const int k_grid        = exl3_pick_fused_sk_kgrid(
-        base_ctas, k_blocks, M, fused_reduce, max_kg_mem, env_target_ctas);
+        base_ctas, k_blocks, M, fused_reduce, max_kg_mem, env_target_ctas, nw_cta);
     const int slice_K       = (k_blocks / k_grid) << 7;
     const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
     const size_t smem_cap   = (M == 1) ? 32768ULL : 16384ULL;
@@ -1719,10 +1758,25 @@ void launch_exl3_linear_f32(
                         x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                        if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
-                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
-                        else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
-                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+#if defined(__HIP_PLATFORM_AMD__)
+                        if (nw_cta == 2) {
+                            if (out_fp32) exl3_splitk_f32_lds_kernel<B, 2, true,  false, NT, true,  false, false, MCAP><<<grid, 64, smem_x, stream>>>(
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                            else          exl3_splitk_f32_lds_kernel<B, 2, false, false, NT, true,  false, false, MCAP><<<grid, 64, smem_x, stream>>>(
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                        } else if (nw_cta == 4) {
+                            if (out_fp32) exl3_splitk_f32_lds_kernel<B, 4, true,  false, NT, true,  false, false, MCAP><<<grid, 128, smem_x, stream>>>(
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                            else          exl3_splitk_f32_lds_kernel<B, 4, false, false, NT, true,  false, false, MCAP><<<grid, 128, smem_x, stream>>>(
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                        } else
+#endif
+                        {
+                            if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                            else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                        }
                     });
                 }
             } else {
@@ -2734,6 +2788,17 @@ void wht128_in_multi_f32_shared_x_kernel(
     }
 }
 
+bool launch_exl3_prefill_multi_4out(
+    const half* const* x_rot_ptrs,
+    const Exl3Linear* const* weights,
+    float* const* y_f32_ptrs,
+    half* const* y_f16_ptrs,
+    const int* y_row_strides,
+    int count,
+    int M,
+    cudaStream_t stream
+);
+
 void launch_exl3_multi_linear_f32(
     const float* x_f32,
     void* scratch,
@@ -2763,9 +2828,18 @@ void launch_exl3_multi_linear_f32(
             wht128_in_multi_f32_shared_x_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
                 x_f32, in_args, x_rot_all, M);
             HF_CUDA_CHECK(cudaPeekAtLastError());
+            const half* x_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (int i = 0; i < spec.count; ++i) {
+                x_ptrs[i] = x_rot_all + static_cast<size_t>(i) * one_x_elems;
+            }
+            if (launch_exl3_prefill_multi_4out(
+                    x_ptrs, spec.w, spec.y_f32, spec.y_f16, spec.y_row_stride,
+                    spec.count, M, stream)) {
+                return;
+            }
             for (int i = 0; i < spec.count; ++i) {
                 launch_exl3_linear_prerotated(
-                    x_rot_all + static_cast<size_t>(i) * one_x_elems, rest,
+                    x_ptrs[i], rest,
                     *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
                     spec.y_row_stride[i]);
             }
@@ -2856,12 +2930,13 @@ void launch_exl3_multi_linear_f32(
                                  : get_hip_splitk_target_ctas(576, 6));
         const int max_kg_mem    = std::max(1, static_cast<int>(
             (16ULL << 20) / (static_cast<size_t>(M) * static_cast<size_t>(args.total_N) * sizeof(float))));
-        // Wave-aware cap: avoid slice_K=128 (k_grid == k_blocks) over-splitting when
-        // k_blocks/2 already yields >= 288 CTAs (e.g. DSA_4out 37x8=296 CTAs -> +15% faster!).
+        // Wave-aware cap + no 1.5x overshoot: avoid slice_K=128 over-splitting and fix DSA_4out
+        // (base_ctas=37, k_blocks=24, want=11 -> 8 = 296 CTAs instead of 12 = 444 CTAs!).
         const int wave_kg_cap   = (k_blocks >= 4 && base_ctas * (k_blocks / 2) >= 288)
             ? (k_blocks / 2) : 32;
+        const bool no_overshoot = (env_multi_target <= 0 && fused_reduce && base_ctas >= 24 && k_blocks >= 12);
         const int k_grid        = pick_exl3_kblk_divisor(
-            base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}));
+            base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}), no_overshoot);
         const int slice_K       = (k_blocks / k_grid) << 7;
         const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
         const size_t smem_cap   = (M == 1) ? 32768ULL : 16384ULL;
@@ -3015,10 +3090,10 @@ void launch_exl3_ffn_clamped_relu2_f32(
         if (const char* s = std::getenv("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
         return 0;
     }();
-    const int nw1 = fused_reduce ? 8 : 4;
+    const int nw1 = fused_reduce ? ((M >= 2 && M <= 8 && exl3_m4_nw4_enabled() && blk1 <= 36) ? 4 : 8) : 4;
     const int base1 = (FF >> 4) / nw1;
     const int max_kg1 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * FF)));
-    const int kg1 = exl3_pick_fused_sk_kgrid(base1, kb1, M, fused_reduce, max_kg1, env_ffn_target);
+    const int kg1 = exl3_pick_fused_sk_kgrid(base1, kb1, M, fused_reduce, max_kg1, env_ffn_target, nw1);
     const size_t smem1 = static_cast<size_t>(M) * static_cast<size_t>((kb1 / kg1) << 7) * sizeof(half);
     dim3 g1(base1, kg1);
     const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
@@ -3030,8 +3105,16 @@ void launch_exl3_ffn_clamped_relu2_f32(
                         x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, 1, K1, FF, kg1);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                        exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  true, false, MCAP><<<g1, 256, smem1, stream>>>(
-                            x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
+#if defined(__HIP_PLATFORM_AMD__)
+                        if (nw1 == 4) {
+                            exl3_splitk_f32_lds_kernel<B, 4, false, false, NT, true,  true, false, MCAP><<<g1, 128, smem1, stream>>>(
+                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
+                        } else
+#endif
+                        {
+                            exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  true, false, MCAP><<<g1, 256, smem1, stream>>>(
+                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
+                        }
                     });
                 }
             } else {
@@ -3059,10 +3142,10 @@ void launch_exl3_ffn_clamped_relu2_f32(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     // 2) W2: Prerotated Split-K reading a1_rot directly -> y_f32 (zero w2 input-WHT!)
-    const int nw2 = fused_reduce ? 8 : 4;
+    const int nw2 = fused_reduce ? ((M >= 2 && M <= 8 && exl3_m4_nw4_enabled() && blk2 <= 36) ? 4 : 8) : 4;
     const int base2 = (N2 >> 4) / nw2;
     const int max_kg2 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * N2)));
-    const int kg2 = exl3_pick_fused_sk_kgrid(base2, kb2, M, fused_reduce, max_kg2, env_ffn_target);
+    const int kg2 = exl3_pick_fused_sk_kgrid(base2, kb2, M, fused_reduce, max_kg2, env_ffn_target, nw2);
     const size_t smem2 = static_cast<size_t>(M) * static_cast<size_t>((kb2 / kg2) << 7) * sizeof(half);
     dim3 g2(base2, kg2);
     auto launch_w2 = [&]<bool NT>() {
@@ -3073,8 +3156,16 @@ void launch_exl3_ffn_clamped_relu2_f32(
                         nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                        exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, MCAP><<<g2, 256, smem2, stream>>>(
-                            nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+#if defined(__HIP_PLATFORM_AMD__)
+                        if (nw2 == 4) {
+                            exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, true,  false, true, MCAP><<<g2, 128, smem2, stream>>>(
+                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                        } else
+#endif
+                        {
+                            exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, MCAP><<<g2, 256, smem2, stream>>>(
+                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                        }
                     });
                 }
             } else {

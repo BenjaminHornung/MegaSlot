@@ -2402,6 +2402,345 @@ void launch_mxfp8_linear(
     }
 }
 
+// Direct f32 x bf16 -> f32 skinny-N kernels (N <= 128, any M > 0).
+// Eliminates f32_to_bf16 casts and skinny cublasGemmEx calls (e.g. GDP decay/beta N=24,72 & idx_weights N=4).
+// 100% CUDA + ROCm/HIP portable; coalesced 128-B uint4 weight loads + shared-X tiling!
+template <bool NT, int BM>
+__global__ __launch_bounds__(128)
+void bf16_linear_direct_n8_kernel(
+    const uint16_t* __restrict__ W_bf16,
+    const float* __restrict__ x_f32,
+    float* __restrict__ y_f32,
+    int M,
+    int N,
+    int K,
+    bool add_to_y)
+{
+    // 1 warp (32 lanes) per row, 4 warps = up to 4 rows/iter; lane loads 8 BF16s (uint4) = 256 BF16s/warp/step!
+    constexpr int BK = 256;
+    const int m0 = blockIdx.x * BM;
+    const int m_cnt = min(BM, M - m0);
+    if (m_cnt <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ alignas(16) float s_x[BM][BK];
+
+    const int k_tiles = (K + BK - 1) / BK;
+    // Max 2 iterations cover N <= 8; loop handles up to N <= 128 safely if ever invoked directly.
+    for (int n0 = 0; n0 < N; n0 += 4) {
+        const int n = n0 + warp;
+        const bool n_valid = (n < N);
+        const uint16_t* w_row = n_valid ? (W_bf16 + size_t(n) * size_t(K)) : nullptr;
+
+        float acc[BM];
+#pragma unroll
+        for (int mb = 0; mb < BM; ++mb) acc[mb] = 0.0f;
+
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            const int k0 = kt * BK;
+            const int k_rem = min(BK, K - k0);
+            const int tot_f4 = (m_cnt * BK) >> 2;
+            for (int i4 = tid; i4 < tot_f4; i4 += 128) {
+                const int mb = i4 / (BK >> 2);
+                const int col = (i4 - mb * (BK >> 2)) << 2;
+                float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (col + 3 < k_rem) {
+                    xv = *reinterpret_cast<const float4*>(x_f32 + size_t(m0 + mb) * size_t(K) + size_t(k0 + col));
+                } else if (col < k_rem) {
+                    const float* xp = x_f32 + size_t(m0 + mb) * size_t(K) + size_t(k0 + col);
+                    xv.x = xp[0];
+                    if (col + 1 < k_rem) xv.y = xp[1];
+                    if (col + 2 < k_rem) xv.z = xp[2];
+                }
+                *reinterpret_cast<float4*>(&s_x[mb][col]) = xv;
+            }
+            __syncthreads();
+
+            const int k_off = lane << 3;
+            if (n_valid && k_off < k_rem) {
+                uint4 w_vec = make_uint4(0u, 0u, 0u, 0u);
+                if (k_off + 7 < k_rem) {
+                    w_vec = ld_weight<NT>(reinterpret_cast<const uint4*>(w_row + k0 + k_off));
+                } else {
+                    uint16_t tmp[8] = {};
+                    for (int t = 0; t < k_rem - k_off; ++t) tmp[t] = w_row[k0 + k_off + t];
+                    w_vec.x = uint32_t(tmp[0]) | (uint32_t(tmp[1]) << 16);
+                    w_vec.y = uint32_t(tmp[2]) | (uint32_t(tmp[3]) << 16);
+                    w_vec.z = uint32_t(tmp[4]) | (uint32_t(tmp[5]) << 16);
+                    w_vec.w = uint32_t(tmp[6]) | (uint32_t(tmp[7]) << 16);
+                }
+                const float w0 = __uint_as_float(w_vec.x << 16);
+                const float w1 = __uint_as_float(w_vec.x & 0xFFFF0000u);
+                const float w2 = __uint_as_float(w_vec.y << 16);
+                const float w3 = __uint_as_float(w_vec.y & 0xFFFF0000u);
+                const float w4 = __uint_as_float(w_vec.z << 16);
+                const float w5 = __uint_as_float(w_vec.z & 0xFFFF0000u);
+                const float w6 = __uint_as_float(w_vec.w << 16);
+                const float w7 = __uint_as_float(w_vec.w & 0xFFFF0000u);
+#pragma unroll
+                for (int mb = 0; mb < BM; ++mb) {
+                    if (mb < m_cnt) {
+                        const float4 xa = *reinterpret_cast<const float4*>(&s_x[mb][k_off]);
+                        const float4 xb = *reinterpret_cast<const float4*>(&s_x[mb][k_off + 4]);
+                        float s = fmaf(w0, xa.x, w1 * xa.y);
+                        s = fmaf(w2, xa.z, s);
+                        s = fmaf(w3, xa.w, s);
+                        s = fmaf(w4, xb.x, s);
+                        s = fmaf(w5, xb.y, s);
+                        s = fmaf(w6, xb.z, s);
+                        s = fmaf(w7, xb.w, s);
+                        acc[mb] += s;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (n_valid) {
+#pragma unroll
+            for (int mb = 0; mb < BM; ++mb) {
+                float v = warp_sum(acc[mb]);
+                if (lane == 0 && mb < m_cnt) {
+                    float* dst = y_f32 + size_t(m0 + mb) * size_t(N) + size_t(n);
+                    if (add_to_y) *dst += v;
+                    else *dst = v;
+                }
+            }
+        }
+    }
+}
+
+template <bool NT, int BM, int MAX_NIT>
+__global__ __launch_bounds__(256)
+void bf16_linear_direct_small_n_pair_kernel(
+    const uint16_t* __restrict__ W0_bf16, int N0, float* __restrict__ y0_f32,
+    const uint16_t* __restrict__ W1_bf16, int N1, float* __restrict__ y1_f32,
+    const float* __restrict__ x_f32,
+    int M,
+    int K,
+    bool add_to_y)
+{
+    // 8 threads per row (each loads uint4 = 8 BF16s -> 64 BF16s = 128 B exact cache line per row!).
+    // 256 threads = 32 rows per iteration; reads X[BM, 64] ONCE for ALL N0 + N1 <= 128 rows!
+    constexpr int BK = 64;
+    const int m0 = blockIdx.x * BM;
+    const int m_cnt = min(BM, M - m0);
+    if (m_cnt <= 0) return;
+
+    const int N_tot = N0 + N1;
+    const int tid = threadIdx.x;
+    const int row_loc = tid >> 3;   // 0..31
+    const int k_lane  = tid & 7;    // 0..7
+    const int k_off   = k_lane << 3;
+
+    __shared__ alignas(16) float s_x[BM][BK];
+
+    float acc[MAX_NIT][BM];
+#pragma unroll
+    for (int ni = 0; ni < MAX_NIT; ++ni) {
+#pragma unroll
+        for (int mb = 0; mb < BM; ++mb) acc[ni][mb] = 0.0f;
+    }
+
+    const int k_tiles = (K + BK - 1) / BK;
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int k0 = kt * BK;
+        const int k_rem = min(BK, K - k0);
+        // Load s_x[m_cnt][BK] cooperatively as float4
+        const int tot_f4 = m_cnt * (BK >> 2);
+        for (int i4 = tid; i4 < tot_f4; i4 += 256) {
+            const int mb = i4 / (BK >> 2);
+            const int col = (i4 - mb * (BK >> 2)) << 2;
+            float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (col + 3 < k_rem) {
+                xv = *reinterpret_cast<const float4*>(x_f32 + size_t(m0 + mb) * size_t(K) + size_t(k0 + col));
+            } else if (col < k_rem) {
+                const float* xp = x_f32 + size_t(m0 + mb) * size_t(K) + size_t(k0 + col);
+                xv.x = xp[0];
+                if (col + 1 < k_rem) xv.y = xp[1];
+                if (col + 2 < k_rem) xv.z = xp[2];
+            }
+            *reinterpret_cast<float4*>(&s_x[mb][col]) = xv;
+        }
+        __syncthreads();
+
+        if (k_off < k_rem) {
+#pragma unroll
+            for (int ni = 0; ni < MAX_NIT; ++ni) {
+                const int g_row = ni * 32 + row_loc;
+                if (g_row < N_tot) {
+                    const bool is_w1 = (g_row >= N0);
+                    const int row = is_w1 ? (g_row - N0) : g_row;
+                    const uint16_t* w_row = (is_w1 ? W1_bf16 : W0_bf16) + size_t(row) * size_t(K) + size_t(k0 + k_off);
+                    uint4 w_vec;
+                    if (k_off + 7 < k_rem) {
+                        w_vec = ld_weight<NT>(reinterpret_cast<const uint4*>(w_row));
+                    } else {
+                        uint16_t tmp[8] = {};
+                        for (int t = 0; t < k_rem - k_off; ++t) tmp[t] = w_row[t];
+                        w_vec.x = uint32_t(tmp[0]) | (uint32_t(tmp[1]) << 16);
+                        w_vec.y = uint32_t(tmp[2]) | (uint32_t(tmp[3]) << 16);
+                        w_vec.z = uint32_t(tmp[4]) | (uint32_t(tmp[5]) << 16);
+                        w_vec.w = uint32_t(tmp[6]) | (uint32_t(tmp[7]) << 16);
+                    }
+                    const float w0 = __uint_as_float(w_vec.x << 16);
+                    const float w1 = __uint_as_float(w_vec.x & 0xFFFF0000u);
+                    const float w2 = __uint_as_float(w_vec.y << 16);
+                    const float w3 = __uint_as_float(w_vec.y & 0xFFFF0000u);
+                    const float w4 = __uint_as_float(w_vec.z << 16);
+                    const float w5 = __uint_as_float(w_vec.z & 0xFFFF0000u);
+                    const float w6 = __uint_as_float(w_vec.w << 16);
+                    const float w7 = __uint_as_float(w_vec.w & 0xFFFF0000u);
+#pragma unroll
+                    for (int mb = 0; mb < BM; ++mb) {
+                        if (mb < m_cnt) {
+                            const float4 xa = *reinterpret_cast<const float4*>(&s_x[mb][k_off]);
+                            const float4 xb = *reinterpret_cast<const float4*>(&s_x[mb][k_off + 4]);
+                            float s = fmaf(w0, xa.x, w1 * xa.y);
+                            s = fmaf(w2, xa.z, s);
+                            s = fmaf(w3, xa.w, s);
+                            s = fmaf(w4, xb.x, s);
+                            s = fmaf(w5, xb.y, s);
+                            s = fmaf(w6, xb.z, s);
+                            s = fmaf(w7, xb.w, s);
+                            acc[ni][mb] += s;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int ni = 0; ni < MAX_NIT; ++ni) {
+        const int g_row = ni * 32 + row_loc;
+        const bool is_w1 = (g_row >= N0);
+        const int row = is_w1 ? (g_row - N0) : g_row;
+        const int N_cur = is_w1 ? N1 : N0;
+        float* y_cur = is_w1 ? y1_f32 : y0_f32;
+#pragma unroll
+        for (int mb = 0; mb < BM; ++mb) {
+            float v = acc[ni][mb];
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            }
+            if (k_lane == 0 && g_row < N_tot && mb < m_cnt) {
+                float* dst = y_cur + size_t(m0 + mb) * size_t(N_cur) + size_t(row);
+                if (add_to_y) *dst += v;
+                else *dst = v;
+            }
+        }
+    }
+}
+
+static bool nefon_bf16_direct_small_n_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_BF16_DIRECT_SMALL_N");
+        return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+    }();
+    return enabled;
+}
+
+void launch_bf16_linear_direct_small_n(
+    const uint16_t* W_bf16,
+    const float* x_f32,
+    float* y_f32,
+    int M,
+    int N,
+    int K,
+    bool add_to_y,
+    cudaStream_t stream,
+    int nt_override)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (M <= 8 || N > 128 || (K & 7) != 0 ||
+        ((reinterpret_cast<uintptr_t>(W_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(x_f32) & 15u) != 0u)) {
+        launch_bf16_linear(W_bf16, x_f32, y_f32, M, N, K, add_to_y, nullptr, nullptr, stream, nt_override);
+        return;
+    }
+    const bool use_nt = nefon_nontemporal_weight_loads(M, nt_override);
+    auto dispatch = [&]<bool NT>() {
+        if (N <= 8) {
+            constexpr int BM = 8;
+            const int blocks = (M + BM - 1) / BM;
+            bf16_linear_direct_n8_kernel<NT, BM><<<blocks, 128, 0, stream>>>(
+                W_bf16, x_f32, y_f32, M, N, K, add_to_y);
+        } else if (M >= 1024) {
+            constexpr int BM = 8;
+            const int blocks = (M + BM - 1) / BM;
+            if (N <= 32)      bf16_linear_direct_small_n_pair_kernel<NT, BM, 1><<<blocks, 256, 0, stream>>>(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y);
+            else if (N <= 64) bf16_linear_direct_small_n_pair_kernel<NT, BM, 2><<<blocks, 256, 0, stream>>>(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y);
+            else if (N <= 96) bf16_linear_direct_small_n_pair_kernel<NT, BM, 3><<<blocks, 256, 0, stream>>>(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y);
+            else              bf16_linear_direct_small_n_pair_kernel<NT, BM, 4><<<blocks, 256, 0, stream>>>(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y);
+        } else {
+            constexpr int BM = 4;
+            const int blocks = (M + BM - 1) / BM;
+            if (N <= 32)      bf16_linear_direct_small_n_pair_kernel<NT, BM, 1><<<blocks, 256, 0, stream>>>(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y);
+            else if (N <= 64) bf16_linear_direct_small_n_pair_kernel<NT, BM, 2><<<blocks, 256, 0, stream>>>(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y);
+            else if (N <= 96) bf16_linear_direct_small_n_pair_kernel<NT, BM, 3><<<blocks, 256, 0, stream>>>(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y);
+            else              bf16_linear_direct_small_n_pair_kernel<NT, BM, 4><<<blocks, 256, 0, stream>>>(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y);
+        }
+    };
+    if (use_nt) dispatch.template operator()<true>();
+    else        dispatch.template operator()<false>();
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_bf16_linear_pair_direct_small_n(
+    const uint16_t* W0_bf16, int N0, float* y0_f32,
+    const uint16_t* W1_bf16, int N1, float* y1_f32,
+    const float* x_f32,
+    int M,
+    int K,
+    cudaStream_t stream,
+    int nt_override)
+{
+    const int N_tot = N0 + N1;
+    if (M <= 0 || K <= 0 || N_tot <= 0) return;
+    if (N1 <= 0 || W1_bf16 == nullptr || y1_f32 == nullptr) {
+        launch_bf16_linear_direct_small_n(W0_bf16, x_f32, y0_f32, M, N0, K, false, stream, nt_override);
+        return;
+    }
+    if (N0 <= 0 || W0_bf16 == nullptr || y0_f32 == nullptr) {
+        launch_bf16_linear_direct_small_n(W1_bf16, x_f32, y1_f32, M, N1, K, false, stream, nt_override);
+        return;
+    }
+    if (M <= 8 || N_tot > 128 || (K & 7) != 0 ||
+        ((reinterpret_cast<uintptr_t>(W0_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(W1_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(x_f32) & 15u) != 0u)) {
+        launch_bf16_linear_pair(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, nullptr, nullptr, stream, nt_override);
+        return;
+    }
+    const bool use_nt = nefon_nontemporal_weight_loads(M, nt_override);
+    auto dispatch = [&]<bool NT>() {
+        if (M >= 1024) {
+            constexpr int BM = 8;
+            const int blocks = (M + BM - 1) / BM;
+            if (N_tot <= 32)      bf16_linear_direct_small_n_pair_kernel<NT, BM, 1><<<blocks, 256, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, false);
+            else if (N_tot <= 64) bf16_linear_direct_small_n_pair_kernel<NT, BM, 2><<<blocks, 256, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, false);
+            else if (N_tot <= 96) bf16_linear_direct_small_n_pair_kernel<NT, BM, 3><<<blocks, 256, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, false);
+            else                  bf16_linear_direct_small_n_pair_kernel<NT, BM, 4><<<blocks, 256, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, false);
+        } else {
+            constexpr int BM = 4;
+            const int blocks = (M + BM - 1) / BM;
+            if (N_tot <= 32)      bf16_linear_direct_small_n_pair_kernel<NT, BM, 1><<<blocks, 256, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, false);
+            else if (N_tot <= 64) bf16_linear_direct_small_n_pair_kernel<NT, BM, 2><<<blocks, 256, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, false);
+            else if (N_tot <= 96) bf16_linear_direct_small_n_pair_kernel<NT, BM, 3><<<blocks, 256, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, false);
+            else                  bf16_linear_direct_small_n_pair_kernel<NT, BM, 4><<<blocks, 256, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, false);
+        }
+    };
+    if (use_nt) dispatch.template operator()<true>();
+    else        dispatch.template operator()<false>();
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_bf16_linear(
     const uint16_t* W_bf16,
     const float* x_f32,
@@ -2416,6 +2755,12 @@ void launch_bf16_linear(
     int nt_override)
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
+    if (M > 8 && N <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&
+        ((reinterpret_cast<uintptr_t>(W_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u)) {
+        launch_bf16_linear_direct_small_n(W_bf16, x_f32, y_f32, M, N, K, add_to_y, stream, nt_override);
+        return;
+    }
     const bool use_nt = nefon_nontemporal_weight_loads(M, nt_override);
 
     if (M == 1 && (K & 7) == 0) {
@@ -2521,6 +2866,13 @@ void launch_bf16_linear_pair(
         if (use_nt) launch_m.template operator()<true>();
         else        launch_m.template operator()<false>();
         HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+    if (M > 8 && (N0 + N1) <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&
+        ((reinterpret_cast<uintptr_t>(W0_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(W1_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u)) {
+        launch_bf16_linear_pair_direct_small_n(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, stream, nt_override);
         return;
     }
     launch_bf16_linear(W0_bf16, x_f32, y0_f32, M, N0, K, false, d_scratch_bf16, cublas, stream, nt_override);

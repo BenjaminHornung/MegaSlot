@@ -29,13 +29,36 @@ static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) =
     asm("bfe.u32 %0, %1, " #imm ", 16;" : "=r"(dst) : "r"(src))
 #endif
 
+#ifndef NEFON_HIP_SAD_U8
+#define NEFON_HIP_SAD_U8 1
+#endif
+
 // Decode two 16-bit trellis states using EXL3 mul1 codebook -> half2 (bit-exact with ExLlamaV3).
 // Fast variant when caller guarantees w0, w1 are already zero-extended 16-bit values (<= 0xFFFFu).
+// Unsigned byte range proof: x0, x1 are arbitrary uint32_t; unsigned __dp4a(x, 0x01010101u, 0x6400u)
+// computes sum_{i=0..3} byte_i(x) + 0x6400u in [0x6400u..0x67FCu], which is bit-exact with AMDGPU
+// 1-cycle v_sad_u8(x, 0u, 0x6400u) = sum_{i=0..3} |byte_i(x) - 0| + 0x6400u.
 __device__ __forceinline__ half2 decode_mul1_2_u16(uint32_t w0, uint32_t w1) {
     uint32_t x0 = w0 * EXL3_MUL1_CONST;
     uint32_t x1 = w1 * EXL3_MUL1_CONST;
-    uint32_t sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
-    uint32_t sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
+    uint32_t sum0, sum1;
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_SAD_U8 && defined(__HIP_DEVICE_COMPILE__)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_sad_u8)
+    sum0 = __builtin_amdgcn_sad_u8(x0, 0u, EXL3_MUL1_ACC);
+    sum1 = __builtin_amdgcn_sad_u8(x1, 0u, EXL3_MUL1_ACC);
+#else
+    sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
+    sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
+#endif
+#else
+    sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
+    sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
+#endif
+#else
+    sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
+    sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
+#endif
     uint32_t h01  = __byte_perm(sum0, sum1, 0x5410u);
     uint32_t ki   = EXL3_MUL1_KINV2;
     uint32_t kb   = EXL3_MUL1_KBIAS2;
@@ -51,7 +74,20 @@ __device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
 // Single-value EXL3 mul1 decode (used by PLE tail-biting ring dequant).
 __device__ __forceinline__ half decode_mul1_1(uint32_t w) {
     uint32_t x = (w & 0xFFFFu) * EXL3_MUL1_CONST;
-    uint32_t sum = __dp4a(x, 0x01010101u, EXL3_MUL1_ACC);
+    uint32_t sum;
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_SAD_U8 && defined(__HIP_DEVICE_COMPILE__)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_sad_u8)
+    sum = __builtin_amdgcn_sad_u8(x, 0u, EXL3_MUL1_ACC);
+#else
+    sum = __dp4a(x, 0x01010101u, EXL3_MUL1_ACC);
+#endif
+#else
+    sum = __dp4a(x, 0x01010101u, EXL3_MUL1_ACC);
+#endif
+#else
+    sum = __dp4a(x, 0x01010101u, EXL3_MUL1_ACC);
+#endif
     uint16_t h16 = static_cast<uint16_t>(sum);
     return __hfma(__ushort_as_half(h16), __ushort_as_half(0x1eee), __ushort_as_half(0xc931));
 }
@@ -842,6 +878,83 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
+}
+
+// Portable CUDA fallback matching HIP RDNA3/4 Wave32 16x16x16 WMMA API/semantics:
+//   a: lane (l16 = lane & 15) holds A[l16, 0..15] (16 halfs, replicated across hi=0,1).
+//   b: lane (l16 = lane & 15) holds B[l16, 0..15] (16 halfs, computes C = A * B^T).
+//   c: lane ((hi << 4) | l16) holds C[row = 8*hi + i, col = l16] for i in 0..7.
+struct wmma_hv_t {
+    uint32_t w[8];
+    __device__ __forceinline__ half& operator[](int i) { return reinterpret_cast<half*>(w)[i]; }
+    __device__ __forceinline__ const half& operator[](int i) const { return reinterpret_cast<const half*>(w)[i]; }
+};
+
+struct wmma_fv8_t {
+    float v[8];
+    __device__ __forceinline__ float& operator[](int i) { return v[i]; }
+    __device__ __forceinline__ const float& operator[](int i) const { return v[i]; }
+};
+
+template <bool NT = false>
+__device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int /*hi*/) {
+    const uint4 a = ld_weight<NT>(reinterpret_cast<const uint4*>(p));
+    const uint4 b = ld_weight<NT>(reinterpret_cast<const uint4*>(p) + 1);
+    wmma_hv_t res;
+    res.w[0] = a.x; res.w[1] = a.y; res.w[2] = a.z; res.w[3] = a.w;
+    res.w[4] = b.x; res.w[5] = b.y; res.w[6] = b.z; res.w[7] = b.w;
+    return res;
+}
+
+__device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 8 * hi + i; }
+
+__device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) {
+    auto shfl_w4 = [](const uint32_t* w, int src, int sel) -> uint32_t {
+        const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, w[0], src);
+        const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, w[1], src);
+        const uint32_t s2 = __shfl_sync(0xFFFFFFFFu, w[2], src);
+        const uint32_t s3 = __shfl_sync(0xFFFFFFFFu, w[3], src);
+        return (sel & 2) ? ((sel & 1) ? s3 : s2) : ((sel & 1) ? s1 : s0);
+    };
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uint32_t a0 = shfl_w4(a.w,     g,     t);
+    const uint32_t a1 = shfl_w4(a.w,     g + 8, t);
+    const uint32_t a2 = shfl_w4(a.w + 4, g,     t);
+    const uint32_t a3 = shfl_w4(a.w + 4, g + 8, t);
+    const uint32_t b0_lo = shfl_w4(b.w,     g,     t);
+    const uint32_t b1_lo = shfl_w4(b.w + 4, g,     t);
+    const uint32_t b0_hi = shfl_w4(b.w,     g + 8, t);
+    const uint32_t b1_hi = shfl_w4(b.w + 4, g + 8, t);
+
+    float d0_lo = 0.0f, d1_lo = 0.0f, d2_lo = 0.0f, d3_lo = 0.0f;
+    float d0_hi = 0.0f, d1_hi = 0.0f, d2_hi = 0.0f, d3_hi = 0.0f;
+    mma_m16n8k16_f32_f16(d0_lo, d1_lo, d2_lo, d3_lo, a0, a1, a2, a3, b0_lo, b1_lo);
+    mma_m16n8k16_f32_f16(d0_hi, d1_hi, d2_hi, d3_hi, a0, a1, a2, a3, b0_hi, b1_hi);
+
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    const bool n_hi  = (l16 >= 8);
+    const bool c_odd = ((l16 & 1) != 0);
+    const int t_src  = (l16 & 7) >> 1;
+    wmma_fv8_t out = c;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int src = (i << 2) | t_src;
+        const float v0l = __shfl_sync(0xFFFFFFFFu, d0_lo, src);
+        const float v1l = __shfl_sync(0xFFFFFFFFu, d1_lo, src);
+        const float v2l = __shfl_sync(0xFFFFFFFFu, d2_lo, src);
+        const float v3l = __shfl_sync(0xFFFFFFFFu, d3_lo, src);
+        const float v0h = __shfl_sync(0xFFFFFFFFu, d0_hi, src);
+        const float v1h = __shfl_sync(0xFFFFFFFFu, d1_hi, src);
+        const float v2h = __shfl_sync(0xFFFFFFFFu, d2_hi, src);
+        const float v3h = __shfl_sync(0xFFFFFFFFu, d3_hi, src);
+        const float vlo = hi ? (c_odd ? v3l : v2l) : (c_odd ? v1l : v0l);
+        const float vhi = hi ? (c_odd ? v3h : v2h) : (c_odd ? v1h : v0h);
+        out.v[i] += n_hi ? vhi : vlo;
+    }
+    return out;
 }
 
 // GA102 full-rate 142-TFLOPS mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
