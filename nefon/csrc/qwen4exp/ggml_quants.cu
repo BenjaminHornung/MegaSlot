@@ -7245,6 +7245,23 @@ bool launch_ggml_q4k_gate_up_silu_wmma_bf16(
     int, int, int, cudaStream_t) {
     return false;
 }
+#if defined(__HIP_PLATFORM_AMD__)
+bool launch_ggml_q4k_linear_q8_in(
+    const void*, const int8_t*, const float*, const float*, float*,
+    int, int, int, cudaStream_t) {
+    return false;
+}
+bool launch_ggml_q4k_pair_q8_in(
+    const void*, const void*, const int8_t*, const float*, const float*,
+    float*, float*, int, int, int, cudaStream_t) {
+    return false;
+}
+bool launch_ggml_q4k_gate_up_silu_q8_in(
+    const void*, const void*, const int8_t*, const float*, const float*,
+    int8_t*, float*, float*, int, int, int, cudaStream_t) {
+    return false;
+}
+#endif
 #endif
 
 #if !defined(__HIP_PLATFORM_AMD__)
@@ -7360,7 +7377,7 @@ void ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel(
 }
 #endif
 
-#if !defined(__HIP_PLATFORM_AMD__) || !defined(NEFON_HIP_WMMA_GFX11)
+#if !defined(__HIP_PLATFORM_AMD__)
 bool launch_ggml_q4k_linear_q8_in(
     const void* W_dev, const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y_f32, int M, int N, int K, cudaStream_t stream) {
