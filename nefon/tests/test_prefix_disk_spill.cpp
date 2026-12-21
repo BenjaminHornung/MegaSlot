@@ -24,6 +24,91 @@
 using namespace hf;
 namespace fs = std::filesystem;
 
+namespace hf {
+struct PrefixDiskSpillTestAccess {
+    static void push_dup_pair_kv(PrefixDiskSpill& sp, Hash128 h,
+                                 const PrefixDiskSpill::KvDiskMeta& meta_old,
+                                 const std::vector<uint8_t>& payload_old,
+                                 const PrefixDiskSpill::KvDiskMeta& meta_new,
+                                 const std::vector<uint8_t>& payload_new) {
+        std::lock_guard<std::mutex> lk(sp.mtx_);
+        PrefixDiskSpill::PendingWrite pw1;
+        pw1.is_state = false;
+        pw1.hash = h;
+        pw1.kv_meta = meta_old;
+        pw1.payload = payload_old;
+        sp.pending_.push_back(std::move(pw1));
+
+        PrefixDiskSpill::PendingWrite pw2;
+        pw2.is_state = false;
+        pw2.hash = h;
+        pw2.kv_meta = meta_new;
+        pw2.payload = payload_new;
+        sp.pending_.push_back(std::move(pw2));
+    }
+
+    static void push_dup_pair_state(PrefixDiskSpill& sp, Hash128 h,
+                                    const PrefixDiskSpill::StateDiskMeta& meta_old,
+                                    const std::vector<uint8_t>& payload_old,
+                                    const PrefixDiskSpill::StateDiskMeta& meta_new,
+                                    const std::vector<uint8_t>& payload_new) {
+        std::lock_guard<std::mutex> lk(sp.mtx_);
+        PrefixDiskSpill::PendingWrite pw1;
+        pw1.is_state = true;
+        pw1.hash = h;
+        pw1.st_meta = meta_old;
+        pw1.payload = payload_old;
+        sp.pending_.push_back(std::move(pw1));
+
+        PrefixDiskSpill::PendingWrite pw2;
+        pw2.is_state = true;
+        pw2.hash = h;
+        pw2.st_meta = meta_new;
+        pw2.payload = payload_new;
+        sp.pending_.push_back(std::move(pw2));
+    }
+
+    static uint64_t kv_gen(PrefixDiskSpill& sp, Hash128 h) {
+        std::lock_guard<std::mutex> lk(sp.mtx_);
+        auto it = sp.kv_gen_.find(h);
+        return it != sp.kv_gen_.end() ? it->second : 0;
+    }
+
+    static uint64_t st_gen(PrefixDiskSpill& sp, Hash128 h) {
+        std::lock_guard<std::mutex> lk(sp.mtx_);
+        auto it = sp.st_gen_.find(h);
+        return it != sp.st_gen_.end() ? it->second : 0;
+    }
+
+    static bool try_handle_bad_kv(PrefixDiskSpill& sp, Hash128 h, const std::string& path,
+                                  uint64_t read_gen, bool unlink_file) {
+        std::lock_guard<std::mutex> lk(sp.mtx_);
+        return sp.try_handle_bad_kv_locked(h, path, read_gen, unlink_file);
+    }
+
+    static bool try_handle_bad_state(PrefixDiskSpill& sp, Hash128 h, const std::string& path,
+                                     uint64_t read_gen, bool unlink_file) {
+        std::lock_guard<std::mutex> lk(sp.mtx_);
+        return sp.try_handle_bad_state_locked(h, path, read_gen, unlink_file);
+    }
+
+    static void poison_cached_kv_meta(PrefixDiskSpill& sp, Hash128 h, int bad_prefix_tokens) {
+        std::lock_guard<std::mutex> lk(sp.mtx_);
+        auto it = sp.kv_index_.find(h);
+        if (it != sp.kv_index_.end()) it->second.prefix_tokens = bad_prefix_tokens;
+    }
+
+    static void poison_cached_state_meta(PrefixDiskSpill& sp, Hash128 h, int bad_prefix_tokens) {
+        std::lock_guard<std::mutex> lk(sp.mtx_);
+        auto it = sp.st_index_.find(h);
+        if (it != sp.st_index_.end()) it->second.prefix_tokens = bad_prefix_tokens;
+    }
+
+    static std::string kv_path(PrefixDiskSpill& sp, Hash128 h) { return sp.kv_path(h); }
+    static std::string state_path(PrefixDiskSpill& sp, Hash128 h) { return sp.state_path(h); }
+};
+} // namespace hf
+
 namespace {
 
 int g_pass = 0;
@@ -422,6 +507,182 @@ int main(int argc, char** argv) {
         fs::remove_all(audit_dir + "_lock");
         fs::remove_all(audit_dir + "_fp");
         fs::remove_all(audit_dir + "_shutdown");
+    }
+
+    // P1-2 & P1-3 Astra audit fixes verification
+    {
+        const std::string p1_dir = test_dir + "_p1";
+        fs::remove_all(p1_dir);
+
+        // (a) Newest-first pending-queue shadow returns newest payload & metadata for duplicate keys
+        {
+            PrefixDiskSpill sp;
+            check(sp.init(p1_dir, 8ULL << 20, KV_SZ, ST_SZ, 0, 0xA1B2C3D4ULL),
+                  "p1(a): init succeeds");
+            const Hash128 hk = mk_hash(3001), hs = mk_hash(3002);
+            auto kv_old = mk_payload(KV_SZ, 1);
+            auto kv_new = mk_payload(KV_SZ, 2);
+            auto st_old = mk_payload(ST_SZ, 3);
+            auto st_new = mk_payload(ST_SZ, 4);
+
+            PrefixDiskSpill::KvDiskMeta km_old{}; km_old.prefix_tokens = 256;
+            PrefixDiskSpill::KvDiskMeta km_new{}; km_new.prefix_tokens = 512; km_new.has_exact_mask = true;
+            km_new.exact_mask[0] = 0xCAFEBABE11223344ULL;
+            PrefixDiskSpill::StateDiskMeta sm_old{}; sm_old.prefix_tokens = 256;
+            PrefixDiskSpill::StateDiskMeta sm_new{}; sm_new.prefix_tokens = 768;
+            sm_new.ple_last_ids[0] = 777; sm_new.ple_last_ids[1] = 888;
+
+            // Inject old then new directly into pending_ under lock (simulating in-flight write_one
+            // holding old entry at front while newer replacement sits behind it) and verify reads
+            // strictly shadow oldest with newest before writer drains them.
+            std::vector<uint8_t> rd_kv(KV_SZ, 0), rd_st(ST_SZ, 0);
+            PrefixDiskSpill::KvDiskMeta out_km{};
+            PrefixDiskSpill::StateDiskMeta out_sm{};
+            sp.flush();
+            PrefixDiskSpillTestAccess::push_dup_pair_kv(sp, hk, km_old, kv_old, km_new, kv_new);
+            // read_kv must search newest-first and return kv_new + km_new (not kv_old + km_old)
+            const bool kv_ok = sp.read_kv(hk, rd_kv.data(), KV_SZ, &out_km);
+            check(kv_ok && rd_kv == kv_new && out_km.prefix_tokens == 512 &&
+                      out_km.has_exact_mask && out_km.exact_mask[0] == 0xCAFEBABE11223344ULL,
+                  "p1(a): duplicate pending KV returns newest payload and metadata");
+
+            PrefixDiskSpillTestAccess::push_dup_pair_state(sp, hs, sm_old, st_old, sm_new, st_new);
+            const bool st_ok = sp.read_state(hs, rd_st.data(), ST_SZ, &out_sm);
+            check(st_ok && rd_st == st_new && out_sm.prefix_tokens == 768 &&
+                      out_sm.ple_last_ids[0] == 777 && out_sm.ple_last_ids[1] == 888,
+                  "p1(a): duplicate pending state returns newest payload and metadata");
+            // Wake writer via a dummy enqueue so flush() drains the manually pushed entries cleanly.
+            auto p_wake = mk_payload(KV_SZ, 99);
+            PrefixDiskSpill::KvDiskMeta km_wake{}; km_wake.prefix_tokens = 256;
+            sp.enqueue_kv(mk_hash(3099), km_wake, p_wake.data(), KV_SZ);
+            check(sp.flush() && sp.write_errors() == 0,
+                  "p1(a): flush() returns true with zero write errors");
+            sp.release();
+        }
+
+        // (b) Per-key generation guard prevents stale read failure from unlinking newer replacement
+        {
+            PrefixDiskSpill sp;
+            check(sp.init(p1_dir, 8ULL << 20, KV_SZ, ST_SZ, 0, 0xA1B2C3D4ULL),
+                  "p1(b): init succeeds");
+            const Hash128 hk = mk_hash(3101), hs = mk_hash(3102);
+            auto kv_v1 = mk_payload(KV_SZ, 10), kv_v2 = mk_payload(KV_SZ, 20);
+            auto st_v1 = mk_payload(ST_SZ, 30), st_v2 = mk_payload(ST_SZ, 40);
+            PrefixDiskSpill::KvDiskMeta km{}; km.prefix_tokens = 256;
+            PrefixDiskSpill::StateDiskMeta sm{}; sm.prefix_tokens = 256;
+
+            sp.enqueue_kv(hk, km, kv_v1.data(), KV_SZ);
+            sp.enqueue_state(hs, sm, st_v1.data(), ST_SZ);
+            check(sp.flush(), "p1(b): initial flush succeeds");
+            const uint64_t kv_gen_v1 = PrefixDiskSpillTestAccess::kv_gen(sp, hk);
+            const uint64_t st_gen_v1 = PrefixDiskSpillTestAccess::st_gen(sp, hs);
+            check(kv_gen_v1 > 0 && st_gen_v1 > 0, "p1(b): initial generations assigned");
+
+            // Replace both keys with v2 -> generations must advance monotonically
+            sp.enqueue_kv(hk, km, kv_v2.data(), KV_SZ);
+            sp.enqueue_state(hs, sm, st_v2.data(), ST_SZ);
+            check(sp.flush(), "p1(b): replacement flush succeeds");
+            const uint64_t kv_gen_v2 = PrefixDiskSpillTestAccess::kv_gen(sp, hk);
+            const uint64_t st_gen_v2 = PrefixDiskSpillTestAccess::st_gen(sp, hs);
+            check(kv_gen_v2 > kv_gen_v1 && st_gen_v2 > st_gen_v1,
+                  "p1(b): per-key generations advance monotonically on replacement");
+
+            const std::string kv_p = PrefixDiskSpillTestAccess::kv_path(sp, hk);
+            const std::string st_p = PrefixDiskSpillTestAccess::state_path(sp, hs);
+
+            // Attempt stale failure cleanup using v1 generations -> MUST NOT unlink or evict v2!
+            check(!PrefixDiskSpillTestAccess::try_handle_bad_kv(sp, hk, kv_p, kv_gen_v1, true) &&
+                      fs::exists(kv_p) && sp.has_kv(hk),
+                  "p1(b): stale KV generation guard refuses to unlink/evict newer v2");
+            check(!PrefixDiskSpillTestAccess::try_handle_bad_state(sp, hs, st_p, st_gen_v1, true) &&
+                      fs::exists(st_p) && sp.has_state(hs),
+                  "p1(b): stale state generation guard refuses to unlink/evict newer v2");
+
+            // Verify v2 data is still readable bit-exact
+            std::vector<uint8_t> rd_kv(KV_SZ, 0), rd_st(ST_SZ, 0);
+            check(sp.read_kv(hk, rd_kv.data(), KV_SZ) && rd_kv == kv_v2 &&
+                      sp.read_state(hs, rd_st.data(), ST_SZ) && rd_st == st_v2,
+                  "p1(b): newer v2 KV and state remain intact and readable");
+
+            // Cleanup using current v2 generation MUST succeed and unlink
+            check(PrefixDiskSpillTestAccess::try_handle_bad_kv(sp, hk, kv_p, kv_gen_v2, true) &&
+                      !fs::exists(kv_p) && !sp.has_kv(hk),
+                  "p1(b): matching KV generation unlinks and evicts");
+            check(PrefixDiskSpillTestAccess::try_handle_bad_state(sp, hs, st_p, st_gen_v2, true) &&
+                      !fs::exists(st_p) && !sp.has_state(hs),
+                  "p1(b): matching state generation unlinks and evicts");
+            sp.release();
+        }
+
+        // (c) Validated metadata returned directly from verified read fd (not pre-open cache)
+        {
+            PrefixDiskSpill sp;
+            check(sp.init(p1_dir, 8ULL << 20, KV_SZ, ST_SZ, 0, 0xA1B2C3D4ULL),
+                  "p1(c): init succeeds");
+            const Hash128 hk = mk_hash(3201), hs = mk_hash(3202);
+            auto kv_p_data = mk_payload(KV_SZ, 51);
+            auto st_p_data = mk_payload(ST_SZ, 52);
+            PrefixDiskSpill::KvDiskMeta km{}; km.prefix_tokens = 1024;
+            km.has_exact_mask = true; km.exact_mask[0] = 0x1234567890ABCDEFULL;
+            PrefixDiskSpill::StateDiskMeta sm{}; sm.prefix_tokens = 2048;
+            sm.ple_last_ids[0] = 42; sm.ple_last_ids[1] = 84;
+            sp.enqueue_kv(hk, km, kv_p_data.data(), KV_SZ);
+            sp.enqueue_state(hs, sm, st_p_data.data(), ST_SZ);
+            check(sp.flush(), "p1(c): flush succeeds");
+
+            // Poison in-memory cached index metadata; read_kv/read_state MUST return the
+            // real verified metadata read from the same file descriptor.
+            PrefixDiskSpillTestAccess::poison_cached_kv_meta(sp, hk, 999999);
+            PrefixDiskSpillTestAccess::poison_cached_state_meta(sp, hs, 888888);
+
+            std::vector<uint8_t> rd_kv(KV_SZ, 0), rd_st(ST_SZ, 0);
+            PrefixDiskSpill::KvDiskMeta out_km{};
+            PrefixDiskSpill::StateDiskMeta out_sm{};
+            check(sp.read_kv(hk, rd_kv.data(), KV_SZ, &out_km) &&
+                      out_km.prefix_tokens == 1024 && out_km.has_exact_mask &&
+                      out_km.exact_mask[0] == 0x1234567890ABCDEFULL,
+                  "p1(c): read_kv returns verified metadata from read fd");
+            check(sp.read_state(hs, rd_st.data(), ST_SZ, &out_sm) &&
+                      out_sm.prefix_tokens == 2048 && out_sm.ple_last_ids[0] == 42 &&
+                      out_sm.ple_last_ids[1] == 84,
+                  "p1(c): read_state returns verified metadata from read fd");
+
+            // Trailing garbage appended to KV file must be rejected via fstat on same fd
+            const std::string kv_p = PrefixDiskSpillTestAccess::kv_path(sp, hk);
+            {
+                std::ofstream f(kv_p, std::ios::binary | std::ios::app);
+                f << "EXTRA";
+            }
+            check(!sp.read_kv(hk, rd_kv.data(), KV_SZ, &out_km) && !fs::exists(kv_p),
+                  "p1(c): read_kv rejects file with trailing bytes via fstat");
+            sp.release();
+        }
+
+        // (d) flush() returns true on clean persistence and false with write_errors > 0 on failure
+        {
+            const std::string err_dir = p1_dir + "_err";
+            fs::remove_all(err_dir);
+            PrefixDiskSpill sp;
+            check(sp.init(err_dir, 4ULL << 20, KV_SZ, ST_SZ, 0, 0xA1B2C3D4ULL),
+                  "p1(d): init succeeds");
+            const Hash128 h_ok = mk_hash(3301), h_bad = mk_hash(3302);
+            auto p_kv = mk_payload(KV_SZ, 77);
+            PrefixDiskSpill::KvDiskMeta km{}; km.prefix_tokens = 256;
+            check(sp.enqueue_kv(h_ok, km, p_kv.data(), KV_SZ) && sp.flush() && sp.write_errors() == 0,
+                  "p1(d): flush() returns true and write_errors()==0 on clean write");
+
+            // Replace target final path with a directory so atomic rename() fails with EISDIR (even as root).
+            const std::string bad_path = PrefixDiskSpillTestAccess::kv_path(sp, h_bad);
+            fs::create_directory(bad_path);
+            check(sp.enqueue_kv(h_bad, km, p_kv.data(), KV_SZ),
+                  "p1(d): enqueue_kv accepts write whose rename will fail");
+            check(!sp.flush() && sp.write_errors() >= 1 && !sp.last_error().empty() && !sp.has_kv(h_bad),
+                  "p1(d): flush() returns false, increments write_errors, records last_error, and does not index failed write");
+            sp.release();
+            fs::remove_all(err_dir);
+        }
+
+        fs::remove_all(p1_dir);
     }
 
     if (run_bench) {

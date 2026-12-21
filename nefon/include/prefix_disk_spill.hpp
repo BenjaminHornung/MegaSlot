@@ -72,7 +72,9 @@ public:
     bool init(const std::string& dir, size_t max_bytes, size_t kv_payload_bytes, size_t state_payload_bytes,
               uint32_t kv_layout_tag = 0, uint64_t model_fp = 0);
     void release();
-    void flush();
+    // Blocks until all queued writes finish. Returns true only if enabled, not stopped,
+    // and zero write/directory-sync errors have occurred.
+    bool flush();
     void clear();
 
     bool enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
@@ -107,8 +109,12 @@ public:
     uint64_t l3_kv_hits() const { return l3_kv_hits_.load(std::memory_order_relaxed); }
     uint64_t l3_state_hits() const { return l3_state_hits_.load(std::memory_order_relaxed); }
     uint64_t l3_spills() const { return l3_spills_.load(std::memory_order_relaxed); }
+    uint64_t write_errors() const noexcept { return write_errors_.load(std::memory_order_relaxed); }
+    std::string last_error() const;
 
 private:
+    friend struct PrefixDiskSpillTestAccess;
+
     struct DiskKvHeader {
         uint32_t magic;
         uint32_t version;
@@ -157,6 +163,9 @@ private:
     std::string gdn_path(Hash128 root_h, int pos) const;
     void writer_loop();
     void write_one(const PendingWrite& pw);
+    bool try_handle_bad_kv_locked(Hash128 hash, const std::string& path, uint64_t read_gen, bool unlink_file);
+    bool try_handle_bad_state_locked(Hash128 hash, const std::string& path, uint64_t read_gen, bool unlink_file);
+    bool has_pending_locked(bool is_state, Hash128 hash) const noexcept;
     void enforce_disk_budget_locked();
     void scan_existing();
     void release_lock() noexcept;
@@ -187,6 +196,9 @@ private:
 
     std::unordered_map<Hash128, KvDiskMeta, Hash128Hasher> kv_index_;
     std::unordered_map<Hash128, StateDiskMeta, Hash128Hasher> st_index_;
+    std::unordered_map<Hash128, uint64_t, Hash128Hasher> kv_gen_;
+    std::unordered_map<Hash128, uint64_t, Hash128Hasher> st_gen_;
+    uint64_t next_gen_ = 1;
     std::unordered_map<std::string, uint64_t> gdn_files_; // path -> size
 
     uint64_t epoch_ = 0;
@@ -194,6 +206,8 @@ private:
     std::atomic<uint64_t> l3_kv_hits_{0};
     std::atomic<uint64_t> l3_state_hits_{0};
     std::atomic<uint64_t> l3_spills_{0};
+    std::atomic<uint64_t> write_errors_{0};
+    std::string last_error_; // guarded by mtx_
 };
 
 } // namespace hf

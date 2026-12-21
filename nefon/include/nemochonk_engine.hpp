@@ -379,7 +379,7 @@ private:
     };
 
     struct PrefixKvChunk {
-        std::vector<uint8_t> data;
+        std::shared_ptr<std::vector<uint8_t>> data;
         Hash128 parent_hash{};
         int block_idx = -1;
         std::vector<int64_t> tokens;
@@ -389,7 +389,7 @@ private:
     };
 
     struct PrefixStateEntry {
-        std::vector<uint8_t> state_bytes;
+        std::shared_ptr<std::vector<uint8_t>> state_bytes;
         Hash128 parent_hash{};
         int block_idx = -1;
         int prefix_len = 0;
@@ -585,7 +585,8 @@ private:
     std::vector<float> runtime_lora_scales_;                  // [0] = 0.0f, [1..N] = user scale
     std::vector<LoRAPhaseGate> runtime_lora_phase_gates_;     // [0..N-1] default phase gate per adapter
     std::unordered_map<std::string, int> runtime_lora_index_; // name -> table idx (1..N; base "" = 0)
-    std::vector<Hash128> runtime_lora_hashes_;                // [0] = {0,0}, [1..N] = blake3(name:scale:phase)
+    std::vector<Hash128> runtime_lora_hashes_;                // [0] = {0,0}, [1..N] = blake3(content_hash:scale_bits:phase_mask)
+    std::vector<Hash128> runtime_lora_content_hashes_;        // [0] = {0,0}, [1..N] = blake3(adapter tensor contents)
     std::vector<std::vector<RuntimeLoRASlotDesc>> host_lora_slot_tables_; // [N+1][num_target_slots]
     std::vector<RuntimeLoRASlotDesc> scratch_lora_slot_table_;
     RuntimeLoRASlotDesc* d_active_lora_slots_ = nullptr;
@@ -908,6 +909,7 @@ private:
     }
     uint64_t model_fp_ = 0;
     Hash128 model_fp_hash_{};
+    Hash128 folded_lora_fp_hash_{};
     Hash128 prefix_rolling_hash_{};
     std::vector<Hash128> last_prefix_hashes_;
     std::vector<int64_t> last_prefix_tokens_;

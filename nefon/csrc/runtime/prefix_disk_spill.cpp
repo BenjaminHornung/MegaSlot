@@ -148,17 +148,40 @@ bool fsync_fd_all(int fd) {
 #endif
 }
 
-void fsync_parent_dir(const std::string& path) {
+bool fsync_parent_dir(const std::string& path, std::string* err_out = nullptr) {
 #if !defined(_WIN32)
     const fs::path parent = fs::path(path).parent_path();
-    if (parent.empty()) return;
+    if (parent.empty()) return true;
     int dfd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        ::close(dfd);
+    if (dfd < 0) {
+        const int err = errno;
+        std::fprintf(stderr, "[PrefixSpill] Warning: failed to open parent dir %s for fsync: %s\n",
+                     parent.c_str(), std::strerror(err));
+        if (err_out) *err_out = "open parent dir " + parent.string() + ": " + std::strerror(err);
+        return false;
     }
+    bool ok = true;
+    while (::fsync(dfd) != 0) {
+        if (errno == EINTR) continue;
+        const int err = errno;
+        std::fprintf(stderr, "[PrefixSpill] Warning: fsync failed on parent dir %s: %s\n",
+                     parent.c_str(), std::strerror(err));
+        if (err_out) *err_out = "fsync parent dir " + parent.string() + ": " + std::strerror(err);
+        ok = false;
+        break;
+    }
+    if (::close(dfd) != 0) {
+        const int err = errno;
+        std::fprintf(stderr, "[PrefixSpill] Warning: close failed on parent dir %s: %s\n",
+                     parent.c_str(), std::strerror(err));
+        if (ok && err_out) *err_out = "close parent dir " + parent.string() + ": " + std::strerror(err);
+        ok = false;
+    }
+    return ok;
 #else
     (void)path;
+    (void)err_out;
+    return true;
 #endif
 }
 
@@ -176,28 +199,59 @@ bool is_temp_spill_file(const fs::path& p) {
     return name.find(".tmp.") != std::string::npos;
 }
 
-bool atomic_write_file(const std::string& final_path,
-                       const void* hdr, size_t hdr_bytes,
-                       const void* payload, size_t payload_bytes) {
+struct WriteFileResult {
+    bool committed = false;
+    bool dir_synced = false;
+    std::string error;
+};
+
+WriteFileResult atomic_write_file(const std::string& final_path,
+                                  const void* hdr, size_t hdr_bytes,
+                                  const void* payload, size_t payload_bytes) {
+    WriteFileResult res;
     const uint64_t seq = g_tmp_ctr.fetch_add(1, std::memory_order_relaxed);
     std::string tmp_path = final_path + ".tmp." + std::to_string(current_pid()) + "." + std::to_string(seq);
     int fd = spill_open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        const int err = errno;
+        res.error = "open " + tmp_path + ": " + std::strerror(err);
+        return res;
+    }
     bool ok = true;
-    if (hdr && hdr_bytes > 0) ok = write_all_fd(fd, hdr, hdr_bytes);
-    if (ok && payload && payload_bytes > 0) ok = write_all_fd(fd, payload, payload_bytes);
-    if (ok) ok = fsync_fd_all(fd);
-    if (::close(fd) != 0) ok = false;
+    if (hdr && hdr_bytes > 0) {
+        ok = write_all_fd(fd, hdr, hdr_bytes);
+        if (!ok) res.error = "write header " + tmp_path + ": " + std::strerror(errno);
+    }
+    if (ok && payload && payload_bytes > 0) {
+        ok = write_all_fd(fd, payload, payload_bytes);
+        if (!ok) res.error = "write payload " + tmp_path + ": " + std::strerror(errno);
+    }
+    if (ok) {
+        ok = fsync_fd_all(fd);
+        if (!ok) res.error = "fsync " + tmp_path + ": " + std::strerror(errno);
+    }
+    if (::close(fd) != 0) {
+        const int err = errno;
+        if (ok) res.error = "close " + tmp_path + ": " + std::strerror(err);
+        ok = false;
+    }
     if (!ok) {
         ::unlink(tmp_path.c_str());
-        return false;
+        return res;
     }
     if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        const int err = errno;
+        res.error = "rename " + tmp_path + " -> " + final_path + ": " + std::strerror(err);
         ::unlink(tmp_path.c_str());
-        return false;
+        return res;
     }
-    fsync_parent_dir(final_path);
-    return true;
+    res.committed = true;
+    std::string dir_err;
+    res.dir_synced = fsync_parent_dir(final_path, &dir_err);
+    if (!res.dir_synced) {
+        res.error = std::move(dir_err);
+    }
+    return res;
 }
 
 } // namespace
@@ -378,6 +432,11 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
     kv_payload_bytes_ = kv_payload_bytes;
     state_payload_bytes_ = state_payload_bytes;
     stop_ = false;
+    write_errors_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        last_error_.clear();
+    }
 
     scan_existing();
     writer_ = std::thread(&PrefixDiskSpill::writer_loop, this);
@@ -408,6 +467,8 @@ void PrefixDiskSpill::release() {
             pending_.clear();
             kv_index_.clear();
             st_index_.clear();
+            kv_gen_.clear();
+            st_gen_.clear();
             gdn_files_.clear();
             total_bytes_.store(0);
         }
@@ -416,10 +477,16 @@ void PrefixDiskSpill::release() {
     release_lock();
 }
 
-void PrefixDiskSpill::flush() {
-    if (!enabled()) return;
+bool PrefixDiskSpill::flush() {
+    if (!enabled()) return false;
     std::unique_lock<std::mutex> lk(mtx_);
     cv_done_.wait(lk, [&]() { return stop_ || (pending_.empty() && !writer_busy_); });
+    return !stop_ && write_errors_.load(std::memory_order_relaxed) == 0;
+}
+
+std::string PrefixDiskSpill::last_error() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return last_error_;
 }
 
 void PrefixDiskSpill::clear() {
@@ -509,6 +576,7 @@ void PrefixDiskSpill::scan_existing() {
         m.last_epoch = ++epoch_;
         m.file_bytes = static_cast<uint64_t>(st.st_size);
         kv_index_[h] = m;
+        kv_gen_[h] = next_gen_++;
         bytes += m.file_bytes;
     }
 
@@ -561,6 +629,7 @@ void PrefixDiskSpill::scan_existing() {
         m.last_epoch = ++epoch_;
         m.file_bytes = static_cast<uint64_t>(st.st_size);
         st_index_[h] = m;
+        st_gen_[h] = next_gen_++;
         bytes += m.file_bytes;
     }
 
@@ -580,12 +649,14 @@ bool PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
     if (!enabled() || !payload || payload_bytes != kv_payload_bytes_) return false;
     std::unique_lock<std::mutex> lk(mtx_);
     if (stop_) return false;
-    // Update queued duplicate if not currently being written by writer_loop (index 0 when writer_busy_)
+    // Update newest queued duplicate if not currently being written by writer_loop (index 0 when writer_busy_)
     const size_t start_idx = writer_busy_ ? 1 : 0;
-    for (size_t i = start_idx; i < pending_.size(); ++i) {
-        auto& pw = pending_[i];
+    for (size_t i = pending_.size(); i > start_idx; --i) {
+        auto& pw = pending_[i - 1];
         if (!pw.is_state && pw.hash == hash) {
             pw.kv_meta = meta;
+            pw.kv_meta.last_epoch = ++epoch_;
+            pw.kv_meta.file_bytes = sizeof(DiskKvHeader) + payload_bytes;
             std::memcpy(pw.payload.data(), payload, payload_bytes);
             return true;
         }
@@ -613,10 +684,12 @@ bool PrefixDiskSpill::enqueue_state(Hash128 hash, const StateDiskMeta& meta,
     std::unique_lock<std::mutex> lk(mtx_);
     if (stop_) return false;
     const size_t start_idx = writer_busy_ ? 1 : 0;
-    for (size_t i = start_idx; i < pending_.size(); ++i) {
-        auto& pw = pending_[i];
+    for (size_t i = pending_.size(); i > start_idx; --i) {
+        auto& pw = pending_[i - 1];
         if (pw.is_state && pw.hash == hash) {
             pw.st_meta = meta;
+            pw.st_meta.last_epoch = ++epoch_;
+            pw.st_meta.file_bytes = sizeof(DiskStateHeader) + payload_bytes;
             std::memcpy(pw.payload.data(), payload, payload_bytes);
             return true;
         }
@@ -676,8 +749,23 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.payload_checksum = compute_payload_checksum(pw.payload.data(), pw.payload.size());
         hdr.model_fp = model_fp_;
 
-        if (atomic_write_file(kv_path(pw.hash), &hdr, sizeof(hdr), pw.payload.data(), pw.payload.size())) {
+        const std::string path = kv_path(pw.hash);
+        const WriteFileResult wres = atomic_write_file(
+            path, &hdr, sizeof(hdr), pw.payload.data(), pw.payload.size());
+        if (!wres.committed) {
+            write_errors_.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[PrefixSpill] Error: failed to persist KV %s: %s\n",
+                         path.c_str(), wres.error.c_str());
             std::lock_guard<std::mutex> lk(mtx_);
+            last_error_ = wres.error;
+        } else {
+            if (!wres.dir_synced) {
+                write_errors_.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!wres.dir_synced) {
+                last_error_ = wres.error;
+            }
             auto it = kv_index_.find(pw.hash);
             uint64_t new_sz = sizeof(hdr) + pw.payload.size();
             if (it == kv_index_.end()) {
@@ -687,6 +775,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
             m.file_bytes = new_sz;
             m.last_epoch = ++epoch_;
             kv_index_[pw.hash] = m;
+            kv_gen_[pw.hash] = next_gen_++;
             l3_spills_.fetch_add(1, std::memory_order_relaxed);
             enforce_disk_budget_locked();
         }
@@ -710,8 +799,23 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.model_fp = model_fp_;
         std::memcpy(hdr.tiles, pw.st_meta.tiles, static_cast<size_t>(hdr.n_tiles) * sizeof(int));
 
-        if (atomic_write_file(state_path(pw.hash), &hdr, sizeof(hdr), pw.payload.data(), pw.payload.size())) {
+        const std::string path = state_path(pw.hash);
+        const WriteFileResult wres = atomic_write_file(
+            path, &hdr, sizeof(hdr), pw.payload.data(), pw.payload.size());
+        if (!wres.committed) {
+            write_errors_.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[PrefixSpill] Error: failed to persist state %s: %s\n",
+                         path.c_str(), wres.error.c_str());
             std::lock_guard<std::mutex> lk(mtx_);
+            last_error_ = wres.error;
+        } else {
+            if (!wres.dir_synced) {
+                write_errors_.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!wres.dir_synced) {
+                last_error_ = wres.error;
+            }
             auto it = st_index_.find(pw.hash);
             uint64_t new_sz = sizeof(hdr) + pw.payload.size();
             if (it == st_index_.end()) {
@@ -721,6 +825,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
             m.file_bytes = new_sz;
             m.last_epoch = ++epoch_;
             st_index_[pw.hash] = m;
+            st_gen_[pw.hash] = next_gen_++;
             l3_spills_.fetch_add(1, std::memory_order_relaxed);
             enforce_disk_budget_locked();
         }
@@ -779,12 +884,61 @@ void PrefixDiskSpill::enforce_disk_budget_locked() {
     }
 }
 
+bool PrefixDiskSpill::has_pending_locked(bool is_state, Hash128 hash) const noexcept {
+    for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+        if (it->is_state == is_state && it->hash == hash) return true;
+    }
+    return false;
+}
+
+bool PrefixDiskSpill::try_handle_bad_kv_locked(Hash128 hash, const std::string& path,
+                                               uint64_t read_gen, bool unlink_file) {
+    if (has_pending_locked(/*is_state=*/false, hash)) return false;
+    auto it = kv_index_.find(hash);
+    if (it == kv_index_.end()) return false;
+    auto git = kv_gen_.find(hash);
+    const uint64_t cur_gen = (git != kv_gen_.end()) ? git->second : 0;
+    if (cur_gen != read_gen) return false;
+    bool unlinked = false;
+    if (unlink_file) {
+        unlinked = unlink_spill_file(path);
+    }
+    if (unlinked) {
+        const uint64_t sz = it->second.file_bytes;
+        const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+        total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+    }
+    kv_index_.erase(it);
+    return true;
+}
+
+bool PrefixDiskSpill::try_handle_bad_state_locked(Hash128 hash, const std::string& path,
+                                                  uint64_t read_gen, bool unlink_file) {
+    if (has_pending_locked(/*is_state=*/true, hash)) return false;
+    auto it = st_index_.find(hash);
+    if (it == st_index_.end()) return false;
+    auto git = st_gen_.find(hash);
+    const uint64_t cur_gen = (git != st_gen_.end()) ? git->second : 0;
+    if (cur_gen != read_gen) return false;
+    bool unlinked = false;
+    if (unlink_file) {
+        unlinked = unlink_spill_file(path);
+    }
+    if (unlinked) {
+        const uint64_t sz = it->second.file_bytes;
+        const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+        total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+    }
+    st_index_.erase(it);
+    return true;
+}
+
 bool PrefixDiskSpill::has_kv(Hash128 hash, KvDiskMeta* out_meta) const {
     if (!enabled()) return false;
     std::lock_guard<std::mutex> lk(mtx_);
-    for (const auto& pw : pending_) {
-        if (!pw.is_state && pw.hash == hash) {
-            if (out_meta) *out_meta = pw.kv_meta;
+    for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+        if (!it->is_state && it->hash == hash) {
+            if (out_meta) *out_meta = it->kv_meta;
             return true;
         }
     }
@@ -797,9 +951,9 @@ bool PrefixDiskSpill::has_kv(Hash128 hash, KvDiskMeta* out_meta) const {
 bool PrefixDiskSpill::has_state(Hash128 hash, StateDiskMeta* out_meta) const {
     if (!enabled()) return false;
     std::lock_guard<std::mutex> lk(mtx_);
-    for (const auto& pw : pending_) {
-        if (pw.is_state && pw.hash == hash) {
-            if (out_meta) *out_meta = pw.st_meta;
+    for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+        if (it->is_state && it->hash == hash) {
+            if (out_meta) *out_meta = it->st_meta;
             return true;
         }
     }
@@ -811,13 +965,15 @@ bool PrefixDiskSpill::has_state(Hash128 hash, StateDiskMeta* out_meta) const {
 
 bool PrefixDiskSpill::read_kv(Hash128 hash, void* dst_payload, size_t payload_bytes, KvDiskMeta* out_meta) {
     if (!enabled() || !dst_payload || payload_bytes != kv_payload_bytes_) return false;
-    KvDiskMeta meta{};
+    uint64_t read_epoch = 0;
+    uint64_t read_gen = 0;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        for (const auto& pw : pending_) {
-            if (!pw.is_state && pw.hash == hash) {
-                std::memcpy(dst_payload, pw.payload.data(), payload_bytes);
-                if (out_meta) *out_meta = pw.kv_meta;
+        for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+            if (!it->is_state && it->hash == hash) {
+                if (it->payload.size() != payload_bytes) return false;
+                std::memcpy(dst_payload, it->payload.data(), payload_bytes);
+                if (out_meta) *out_meta = it->kv_meta;
                 l3_kv_hits_.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
@@ -825,33 +981,44 @@ bool PrefixDiskSpill::read_kv(Hash128 hash, void* dst_payload, size_t payload_by
         auto it = kv_index_.find(hash);
         if (it == kv_index_.end()) return false;
         it->second.last_epoch = ++epoch_;
-        meta = it->second;
+        read_epoch = it->second.last_epoch;
+        auto git = kv_gen_.find(hash);
+        read_gen = (git != kv_gen_.end()) ? git->second : 0;
     }
 
     const std::string path = kv_path(hash);
     int fd = spill_open(path, O_RDONLY);
     if (fd < 0) {
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = kv_index_.find(hash);
-        if (it != kv_index_.end()) {
-            const uint64_t sz = it->second.file_bytes;
-            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
-            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
-            kv_index_.erase(it);
+        if (!has_pending_locked(/*is_state=*/false, hash)) {
+            auto it = kv_index_.find(hash);
+            auto git = kv_gen_.find(hash);
+            const uint64_t cur_gen = (git != kv_gen_.end()) ? git->second : 0;
+            if (it != kv_index_.end() && cur_gen == read_gen) {
+                const uint64_t sz = it->second.file_bytes;
+                const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+                kv_index_.erase(it);
+            }
         }
         return false;
     }
+    struct stat st{};
+    const bool stat_ok = (::fstat(fd, &st) == 0);
     DiskKvHeader hdr{};
     const bool hdr_read = pread_all_fd(fd, &hdr, sizeof(hdr), 0);
-    const bool hdr_struct_ok = hdr_read &&
-                               hdr.magic == KV_MAGIC &&
-                               hdr.version == FORMAT_VER &&
-                               hdr.hash_hi == hash.hi &&
-                               hdr.hash_lo == hash.lo &&
-                               hdr.payload_bytes == payload_bytes;
-    const bool foreign_scope = hdr_struct_ok &&
+    const bool hdr_base_ok = stat_ok && hdr_read &&
+                             hdr.magic == KV_MAGIC &&
+                             hdr.version == FORMAT_VER &&
+                             hdr.hash_hi == hash.hi &&
+                             hdr.hash_lo == hash.lo &&
+                             hdr.payload_bytes == payload_bytes;
+    const bool foreign_scope = hdr_base_ok &&
                                ((((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) != kv_layout_tag_) ||
                                 (hdr.model_fp != model_fp_));
+    const bool size_ok = hdr_base_ok &&
+                         (static_cast<uint64_t>(st.st_size) == sizeof(DiskKvHeader) + payload_bytes);
+    const bool hdr_struct_ok = hdr_base_ok && size_ok;
     bool payload_ok = false;
     if (hdr_struct_ok && !foreign_scope) {
         payload_ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<int64_t>(sizeof(DiskKvHeader))) &&
@@ -859,39 +1026,40 @@ bool PrefixDiskSpill::read_kv(Hash128 hash, void* dst_payload, size_t payload_by
     }
     ::close(fd);
     if (!hdr_struct_ok || foreign_scope || !payload_ok) {
-        bool unlinked = false;
         if (!foreign_scope) {
             std::fprintf(stderr,
                          "[PrefixSpill] Rejecting corrupted KV spill file %s (hdr_ok=%d payload_ok=%d)\n",
                          path.c_str(), hdr_struct_ok ? 1 : 0, payload_ok ? 1 : 0);
-            unlinked = unlink_spill_file(path);
         }
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = kv_index_.find(hash);
-        if (it != kv_index_.end()) {
-            if (unlinked) {
-                const uint64_t sz = it->second.file_bytes;
-                const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
-                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
-            }
-            kv_index_.erase(it);
-        }
+        (void)try_handle_bad_kv_locked(hash, path, read_gen, /*unlink_file=*/!foreign_scope);
         return false;
     }
-    if (out_meta) *out_meta = meta;
+    if (out_meta) {
+        KvDiskMeta verified{};
+        verified.parent_hash = Hash128{hdr.parent_hi, hdr.parent_lo};
+        verified.prefix_tokens = hdr.prefix_tokens;
+        std::memcpy(verified.exact_mask, hdr.exact_mask, sizeof(verified.exact_mask));
+        verified.has_exact_mask = (hdr.flags & 1u) != 0;
+        verified.last_epoch = read_epoch;
+        verified.file_bytes = static_cast<uint64_t>(st.st_size);
+        *out_meta = verified;
+    }
     l3_kv_hits_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
 bool PrefixDiskSpill::read_state(Hash128 hash, void* dst_payload, size_t payload_bytes, StateDiskMeta* out_meta) {
     if (!enabled() || !dst_payload || payload_bytes != state_payload_bytes_) return false;
-    StateDiskMeta meta{};
+    uint64_t read_epoch = 0;
+    uint64_t read_gen = 0;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        for (const auto& pw : pending_) {
-            if (pw.is_state && pw.hash == hash) {
-                std::memcpy(dst_payload, pw.payload.data(), payload_bytes);
-                if (out_meta) *out_meta = pw.st_meta;
+        for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+            if (it->is_state && it->hash == hash) {
+                if (it->payload.size() != payload_bytes) return false;
+                std::memcpy(dst_payload, it->payload.data(), payload_bytes);
+                if (out_meta) *out_meta = it->st_meta;
                 l3_state_hits_.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
@@ -899,33 +1067,44 @@ bool PrefixDiskSpill::read_state(Hash128 hash, void* dst_payload, size_t payload
         auto it = st_index_.find(hash);
         if (it == st_index_.end()) return false;
         it->second.last_epoch = ++epoch_;
-        meta = it->second;
+        read_epoch = it->second.last_epoch;
+        auto git = st_gen_.find(hash);
+        read_gen = (git != st_gen_.end()) ? git->second : 0;
     }
 
     const std::string path = state_path(hash);
     int fd = spill_open(path, O_RDONLY);
     if (fd < 0) {
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = st_index_.find(hash);
-        if (it != st_index_.end()) {
-            const uint64_t sz = it->second.file_bytes;
-            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
-            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
-            st_index_.erase(it);
+        if (!has_pending_locked(/*is_state=*/true, hash)) {
+            auto it = st_index_.find(hash);
+            auto git = st_gen_.find(hash);
+            const uint64_t cur_gen = (git != st_gen_.end()) ? git->second : 0;
+            if (it != st_index_.end() && cur_gen == read_gen) {
+                const uint64_t sz = it->second.file_bytes;
+                const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+                st_index_.erase(it);
+            }
         }
         return false;
     }
+    struct stat st{};
+    const bool stat_ok = (::fstat(fd, &st) == 0);
     DiskStateHeader hdr{};
     const bool hdr_read = pread_all_fd(fd, &hdr, sizeof(hdr), 0);
-    const bool hdr_struct_ok = hdr_read &&
-                               hdr.magic == STATE_MAGIC &&
-                               hdr.version == FORMAT_VER &&
-                               hdr.hash_hi == hash.hi &&
-                               hdr.hash_lo == hash.lo &&
-                               hdr.payload_bytes == payload_bytes;
-    const bool foreign_scope = hdr_struct_ok &&
+    const bool hdr_base_ok = stat_ok && hdr_read &&
+                             hdr.magic == STATE_MAGIC &&
+                             hdr.version == FORMAT_VER &&
+                             hdr.hash_hi == hash.hi &&
+                             hdr.hash_lo == hash.lo &&
+                             hdr.payload_bytes == payload_bytes;
+    const bool foreign_scope = hdr_base_ok &&
                                ((((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) != kv_layout_tag_) ||
                                 (hdr.model_fp != model_fp_));
+    const bool size_ok = hdr_base_ok &&
+                         (static_cast<uint64_t>(st.st_size) == sizeof(DiskStateHeader) + payload_bytes);
+    const bool hdr_struct_ok = hdr_base_ok && size_ok;
     bool payload_ok = false;
     if (hdr_struct_ok && !foreign_scope) {
         payload_ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<int64_t>(sizeof(DiskStateHeader))) &&
@@ -933,26 +1112,30 @@ bool PrefixDiskSpill::read_state(Hash128 hash, void* dst_payload, size_t payload
     }
     ::close(fd);
     if (!hdr_struct_ok || foreign_scope || !payload_ok) {
-        bool unlinked = false;
         if (!foreign_scope) {
             std::fprintf(stderr,
                          "[PrefixSpill] Rejecting corrupted state spill file %s (hdr_ok=%d payload_ok=%d)\n",
                          path.c_str(), hdr_struct_ok ? 1 : 0, payload_ok ? 1 : 0);
-            unlinked = unlink_spill_file(path);
         }
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = st_index_.find(hash);
-        if (it != st_index_.end()) {
-            if (unlinked) {
-                const uint64_t sz = it->second.file_bytes;
-                const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
-                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
-            }
-            st_index_.erase(it);
-        }
+        (void)try_handle_bad_state_locked(hash, path, read_gen, /*unlink_file=*/!foreign_scope);
         return false;
     }
-    if (out_meta) *out_meta = meta;
+    if (out_meta) {
+        StateDiskMeta verified{};
+        verified.parent_hash = Hash128{hdr.parent_hi, hdr.parent_lo};
+        verified.prefix_tokens = hdr.prefix_tokens;
+        verified.comp_start = hdr.comp_start;
+        verified.comp_end = hdr.comp_end;
+        verified.n_tiles = std::clamp(hdr.n_tiles, 0, MAX_HDR_TILES);
+        std::memcpy(verified.tiles, hdr.tiles, static_cast<size_t>(verified.n_tiles) * sizeof(int));
+        verified.ple_last_ids[0] = hdr.ple_last_ids[0];
+        verified.ple_last_ids[1] = hdr.ple_last_ids[1];
+        verified.kv_has_exact_mask = (hdr.flags & 1u) != 0;
+        verified.last_epoch = read_epoch;
+        verified.file_bytes = static_cast<uint64_t>(st.st_size);
+        *out_meta = verified;
+    }
     l3_state_hits_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -960,8 +1143,22 @@ bool PrefixDiskSpill::read_state(Hash128 hash, void* dst_payload, size_t payload
 bool PrefixDiskSpill::write_gdn_ckpt(Hash128 root_hash, int pos, const void* f16_data, size_t bytes) {
     if (!enabled() || !f16_data || bytes == 0) return false;
     const std::string p = gdn_path(root_hash, pos);
-    if (!atomic_write_file(p, nullptr, 0, f16_data, bytes)) return false;
+    const WriteFileResult wres = atomic_write_file(p, nullptr, 0, f16_data, bytes);
+    if (!wres.committed) {
+        write_errors_.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr, "[PrefixSpill] Error: failed to persist GDN ckpt %s: %s\n",
+                     p.c_str(), wres.error.c_str());
+        std::lock_guard<std::mutex> lk(mtx_);
+        last_error_ = wres.error;
+        return false;
+    }
+    if (!wres.dir_synced) {
+        write_errors_.fetch_add(1, std::memory_order_relaxed);
+    }
     std::lock_guard<std::mutex> lk(mtx_);
+    if (!wres.dir_synced) {
+        last_error_ = wres.error;
+    }
     auto it = gdn_files_.find(p);
     if (it == gdn_files_.end()) {
         gdn_files_[p] = bytes;
