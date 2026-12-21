@@ -50,6 +50,8 @@ private:
         uint32_t type = 0;
         int rows      = 0;
         int cols      = 0;
+        bool is_q4k_t16 = false;
+        bool is_q4k_t16_kmaj = false;
     };
 
     struct LayerWeights {

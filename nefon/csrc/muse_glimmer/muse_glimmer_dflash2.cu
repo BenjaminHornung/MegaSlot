@@ -491,6 +491,33 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
     ggml_q::launch_ggml_embed_lookup(target_->embed_type(), target_->embed_ptr(), d_tok_, d_mask_embd_, 1, H, target_->stream());
     launch_mg_rmsnorm(d_mask_embd_, nullptr, d_mask_embd_, 1, H, rms_eps_, target_->stream());
 
+    if (ggml_q::has_fused_moe_wmma() && std::getenv("NEFON_NO_Q4K_T16") == nullptr) {
+        auto try_repack = [&](QuantWeight& w, bool kmaj) {
+            if (w.ptr == nullptr || w.type != 12u || (w.rows & 15) != 0 || (w.cols & 255) != 0) return;
+            const size_t rb = size_t(w.cols >> 8) * 144ULL;
+            int chunk_rows = std::max(16, int((w_bf16_elems_ * sizeof(__nv_bfloat16)) / rb) & ~15);
+            if (kmaj) {
+                if (chunk_rows < 1024 && w.rows > chunk_rows) return;
+                chunk_rows = std::min(1024, chunk_rows & ~1023);
+                if (chunk_rows == 0) chunk_rows = w.rows;
+            }
+            for (int r0 = 0; r0 < w.rows; r0 += chunk_rows) {
+                const int nr = std::min(chunk_rows, w.rows - r0);
+                uint8_t* p = static_cast<uint8_t*>(w.ptr) + size_t(r0) * rb;
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_w_bf16_, p, size_t(nr) * rb, cudaMemcpyDeviceToDevice, target_->stream()));
+                if (!ggml_q::launch_ggml_q4k_repack_t16(d_w_bf16_, p, nr, w.cols, target_->stream(), kmaj)) return;
+            }
+            w.is_q4k_t16 = true;
+            w.is_q4k_t16_kmaj = kmaj;
+        };
+        const bool use_kmaj = (std::getenv("NEFON_NO_Q4K_KMAJ") == nullptr);
+        for (auto& lw : layers_) {
+            try_repack(lw.ffn_gate, use_kmaj);
+            try_repack(lw.ffn_up, use_kmaj);
+            try_repack(lw.ffn_down, use_kmaj);
+        }
+    }
+
     arena_.freeze();
     HF_CUDA_CHECK(cudaStreamSynchronize(target_->stream()));
     initialized_ = true;
@@ -720,10 +747,23 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
         if (use_q8in && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && lw.ffn_down.type == 12 && (FF & 255) == 0) {
             launch_mg_f32_to_i8(d_conv_, d_x_i8_, d_x_scale_, d_x_sum_, B, H, stream);
-            ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(lw.ffn_gate.ptr, lw.ffn_up.ptr,
-                                                      d_x_i8_, d_x_scale_, d_x_sum_,
-                                                      d_y_i8_, d_y_scale_, d_y_sum_, B, FF, H, stream);
-            ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, B, H, FF, stream);
+            if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                    lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_gate_, B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj);
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                    lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_up_, B, FF, H, stream, lw.ffn_up.is_q4k_t16_kmaj);
+                launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, B, FF, stream);
+            } else {
+                ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(lw.ffn_gate.ptr, lw.ffn_up.ptr,
+                                                          d_x_i8_, d_x_scale_, d_x_sum_,
+                                                          d_y_i8_, d_y_scale_, d_y_sum_, B, FF, H, stream);
+            }
+            if (lw.ffn_down.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
+                                                         d_res_, B, H, FF, stream, lw.ffn_down.is_q4k_t16_kmaj);
+            } else {
+                ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, B, H, FF, stream);
+            }
         } else if (B >= 9 && B <= 16 && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && (H & 63) == 0) {
             ggml_q::launch_f32_to_bf16(d_conv_, d_x_bf16_, size_t(B) * size_t(H), stream);
             if (ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
