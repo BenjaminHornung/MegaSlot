@@ -123,6 +123,7 @@ public:
     uint32_t embed_type() const { return w_embd_.type; }
     const void* output_ptr() const { return w_output_.ptr; }
     uint32_t output_type() const { return w_output_.type; }
+    bool output_is_q4k_t32() const { return w_output_.is_q4k_t32; }
     cudaStream_t stream() const { return stream_; }
     cublasHandle_t cublas() const { return cublas_; }
 

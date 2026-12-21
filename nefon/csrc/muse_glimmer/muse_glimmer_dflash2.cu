@@ -753,10 +753,16 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
     const int V = target_->config().vocab_size;
     const float ls = target_->config().logit_scale;
-    if (use_q8in && (B - 1) >= 4 && target_->output_type() == 12 && (ls == 1.0f || ls <= 0.0f)) {
-        launch_mg_rmsnorm_i8(d_x_ + size_t(H), w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, B - 1, H, rms_eps_, stream);
-        ggml_q::launch_ggml_q4k_linear_q8_in(target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_,
-                                             d_logits_, B - 1, V, H, stream);
+    const float ls_mult = (ls > 0.0f) ? ls : 1.0f;
+    if (use_q8in && (B - 1) >= 4 && target_->output_type() == 12) {
+        launch_mg_rmsnorm_i8(d_x_ + size_t(H), w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, B - 1, H, rms_eps_, stream, ls_mult);
+        if (target_->output_is_q4k_t32()) {
+            ggml_q::launch_ggml_q4k_t32_linear_q8_in(target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_,
+                                                     d_logits_, B - 1, V, H, stream);
+        } else {
+            ggml_q::launch_ggml_q4k_linear_q8_in(target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_,
+                                                 d_logits_, B - 1, V, H, stream);
+        }
     } else {
         launch_mg_rmsnorm(d_x_ + size_t(H), w_out_norm_, d_x_norm_, B - 1, H, rms_eps_, stream);
         if (ls != 1.0f && ls > 0.0f) {
@@ -764,6 +770,10 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
         }
         if (target_->is_exl3()) {
             target_->output_exl3_logits_f16_to(d_x_norm_, reinterpret_cast<__half*>(d_logits_), B - 1, stream);
+        } else if (target_->output_is_q4k_t32()) {
+            ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(B - 1) * size_t(H), stream);
+            ggml_q::launch_ggml_q4k_t32_linear_bf16_in(target_->output_ptr(), d_x_bf16_, d_logits_,
+                                                       B - 1, V, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
         } else {
             ggml_q::launch_ggml_linear(target_->output_type(), target_->output_ptr(), d_x_norm_, d_logits_,
                                        B - 1, V, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
