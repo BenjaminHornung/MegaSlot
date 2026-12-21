@@ -985,7 +985,7 @@ int main() {
                 bench_cold("Q4K_T16_GUS", [&](int idx) {
                     launch_ggml_q4k_t16_gate_up_silu_q8_in(
                         cold_t[idx], cold_t[(idx + 1) % n_cold], dxb_i8, dxb_s, dxb_sum,
-                        d_gus_i8, d_gus_s, d_gus_sum, Mb, Nb, Kb, nullptr);
+                        d_gus_i8, d_gus_s, d_gus_sum, Mb, Nb, Kb, nullptr, true);
                 });
                 bench_cold("RAW_U4_READ", [&](int idx) {
                     bench_raw_u4_read_kernel<<<624, 256>>>(

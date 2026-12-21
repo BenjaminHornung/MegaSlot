@@ -7748,8 +7748,7 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
     __shared__ union {
         struct {
             int8_t A[2][MAX_M][264];
-            float  xs[2][MAX_M][9];
-            float  xsum[2][MAX_M][9];
+            float2 xsc[2][MAX_M][9];
         } s;
         float red[2][MAX_M][32];
     } smem;
@@ -7798,8 +7797,7 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
         if (a_r < MAX_M) {
             *reinterpret_cast<uint4*>(&smem.s.A[buf][a_r][a_g * 32 + 0])  = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 0);
             *reinterpret_cast<uint4*>(&smem.s.A[buf][a_r][a_g * 32 + 16]) = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 16);
-            smem.s.xs[buf][a_r][a_g]   = xs_row[sb * 8 + a_g];
-            smem.s.xsum[buf][a_r][a_g] = xsum_row[sb * 8 + a_g];
+            smem.s.xsc[buf][a_r][a_g] = make_float2(xs_row[sb * 8 + a_g], xsum_row[sb * 8 + a_g]);
         }
     };
 
@@ -7862,7 +7860,8 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
             #pragma unroll
             for (int i = 0; i < (MAX_M / 2); ++i) {
                 const int m_idx = 2 * i + hi;
-                acc[i] += (smem.s.xs[cur][m_idx][g] * ds) * float(iacc[i]) - dm * smem.s.xsum[cur][m_idx][g];
+                const float2 xsc = smem.s.xsc[cur][m_idx][g];
+                acc[i] += (xsc.x * ds) * float(iacc[i]) - dm * xsc.y;
             }
         }
         __syncthreads();
@@ -8545,10 +8544,9 @@ void ggml_q4k_t16_gate_up_silu_bn32_bk256_q8in_gfx11_kernel(
     __shared__ union {
         struct {
             int8_t A[2][MAX_M][264];
-            float  xs[2][MAX_M][9];
-            float  xsum[2][MAX_M][9];
+            float2 xsc[2][MAX_M][9];
         } s;
-        float red[2][2][MAX_M][32];
+        float red[2][MAX_M][32];
     } smem;
 
     const int tid   = int(threadIdx.x);
@@ -8593,8 +8591,7 @@ void ggml_q4k_t16_gate_up_silu_bn32_bk256_q8in_gfx11_kernel(
         if (a_r < MAX_M) {
             *reinterpret_cast<uint4*>(&smem.s.A[buf][a_r][a_g * 32 + 0])  = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 0);
             *reinterpret_cast<uint4*>(&smem.s.A[buf][a_r][a_g * 32 + 16]) = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 16);
-            smem.s.xs[buf][a_r][a_g]   = xs_row[sb * 8 + a_g];
-            smem.s.xsum[buf][a_r][a_g] = xsum_row[sb * 8 + a_g];
+            smem.s.xsc[buf][a_r][a_g] = make_float2(xs_row[sb * 8 + a_g], xsum_row[sb * 8 + a_g]);
         }
     };
 
@@ -8610,13 +8607,6 @@ void ggml_q4k_t16_gate_up_silu_bn32_bk256_q8in_gfx11_kernel(
         const uint8_t* tu = get_tile(W_up_t16, sb);
         const uint4 hg = *reinterpret_cast<const uint4*>(tg + l16 * 16);
         const uint4 hu = *reinterpret_cast<const uint4*>(tu + l16 * 16);
-        uint4 qg_arr[4], qu_arr[4];
-        #pragma unroll
-        for (int sg = 0; sg < 4; ++sg) {
-            const int g = wk * 4 + sg;
-            qg_arr[sg] = *reinterpret_cast<const uint4*>(tg + 256 + g * 256 + l16 * 16);
-            qu_arr[sg] = *reinterpret_cast<const uint4*>(tu + 256 + g * 256 + l16 * 16);
-        }
         const float dg  = fp16_bits_to_f32(uint16_t(hg.x & 0xFFFFu));
         const float dmg = fp16_bits_to_f32(uint16_t(hg.x >> 16));
         const float du  = fp16_bits_to_f32(uint16_t(hu.x & 0xFFFFu));
@@ -8624,19 +8614,21 @@ void ggml_q4k_t16_gate_up_silu_bn32_bk256_q8in_gfx11_kernel(
         const uint32_t scg_u[3] = {hg.y, hg.z, hg.w};
         const uint32_t scu_u[3] = {hu.y, hu.z, hu.w};
 
+        uint4 q_arr[4];
         #pragma unroll
         for (int sg = 0; sg < 4; ++sg) {
             const int g = wk * 4 + sg;
-            uint8_t scg, mng, scu, mnu;
+            q_arr[sg] = *reinterpret_cast<const uint4*>(tg + 256 + g * 256 + l16 * 16);
+        }
+        #pragma unroll
+        for (int sg = 0; sg < 4; ++sg) {
+            const int g = wk * 4 + sg;
+            uint8_t scg, mng;
             get_scale_min_k4(g, reinterpret_cast<const uint8_t*>(scg_u), scg, mng);
-            get_scale_min_k4(g, reinterpret_cast<const uint8_t*>(scu_u), scu, mnu);
             const float dsg = dg * float(scg), dmg_f = dmg * float(mng);
-            const float dsu = du * float(scu), dmu_f = dmu * float(mnu);
-
             const wmma_iu8x16_t a0 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 0]));
             const wmma_iu8x16_t a1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 16]));
-
-            const uint4 qg = qg_arr[sg];
+            const uint4 qg = q_arr[sg];
             int4 w0, w1;
             w0.x = int(qg.x & 0x0F0F0F0Fu); w0.y = int(qg.y & 0x0F0F0F0Fu);
             w0.z = int(qg.z & 0x0F0F0F0Fu); w0.w = int(qg.w & 0x0F0F0F0Fu);
@@ -8645,8 +8637,29 @@ void ggml_q4k_t16_gate_up_silu_bn32_bk256_q8in_gfx11_kernel(
             wmma_i32x8_t ig = {0, 0, 0, 0, 0, 0, 0, 0};
             ig = wmma_iu8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, w0), ig);
             ig = wmma_iu8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, w1), ig);
+            #pragma unroll
+            for (int i = 0; i < (MAX_M / 2); ++i) {
+                const int m_idx = 2 * i + hi;
+                const float2 xsc = smem.s.xsc[cur][m_idx][g];
+                acc_g[i] += (xsc.x * dsg) * float(ig[i]) - dmg_f * xsc.y;
+            }
+        }
 
-            const uint4 qu = qu_arr[sg];
+        #pragma unroll
+        for (int sg = 0; sg < 4; ++sg) {
+            const int g = wk * 4 + sg;
+            q_arr[sg] = *reinterpret_cast<const uint4*>(tu + 256 + g * 256 + l16 * 16);
+        }
+        #pragma unroll
+        for (int sg = 0; sg < 4; ++sg) {
+            const int g = wk * 4 + sg;
+            uint8_t scu, mnu;
+            get_scale_min_k4(g, reinterpret_cast<const uint8_t*>(scu_u), scu, mnu);
+            const float dsu = du * float(scu), dmu_f = dmu * float(mnu);
+            const wmma_iu8x16_t a0 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 0]));
+            const wmma_iu8x16_t a1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 16]));
+            const uint4 qu = q_arr[sg];
+            int4 w0, w1;
             w0.x = int(qu.x & 0x0F0F0F0Fu); w0.y = int(qu.y & 0x0F0F0F0Fu);
             w0.z = int(qu.z & 0x0F0F0F0Fu); w0.w = int(qu.w & 0x0F0F0F0Fu);
             w1.x = int((qu.x >> 4) & 0x0F0F0F0Fu); w1.y = int((qu.y >> 4) & 0x0F0F0F0Fu);
@@ -8654,13 +8667,11 @@ void ggml_q4k_t16_gate_up_silu_bn32_bk256_q8in_gfx11_kernel(
             wmma_i32x8_t iu = {0, 0, 0, 0, 0, 0, 0, 0};
             iu = wmma_iu8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, w0), iu);
             iu = wmma_iu8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, w1), iu);
-
             #pragma unroll
             for (int i = 0; i < (MAX_M / 2); ++i) {
                 const int m_idx = 2 * i + hi;
-                const float xs = smem.s.xs[cur][m_idx][g], xsm = smem.s.xsum[cur][m_idx][g];
-                acc_g[i] += (xs * dsg) * float(ig[i]) - dmg_f * xsm;
-                acc_u[i] += (xs * dsu) * float(iu[i]) - dmu_f * xsm;
+                const float2 xsc = smem.s.xsc[cur][m_idx][g];
+                acc_u[i] += (xsc.x * dsu) * float(iu[i]) - dmu_f * xsc.y;
             }
         }
         __syncthreads();
@@ -8670,30 +8681,44 @@ void ggml_q4k_t16_gate_up_silu_bn32_bk256_q8in_gfx11_kernel(
     const int col = wn * 16 + l16;
     #pragma unroll
     for (int i = 0; i < (MAX_M / 2); ++i) {
-        const int m_idx = 2 * i + hi;
-        smem.red[0][wk][m_idx][col] = acc_g[i];
-        smem.red[1][wk][m_idx][col] = acc_u[i];
+        smem.red[wk][2 * i + hi][col] = acc_g[i];
+    }
+    __syncthreads();
+    float g_vals[MAX_M / 4];
+    #pragma unroll
+    for (int k = 0; k < (MAX_M / 4); ++k) {
+        const int m = warp + k * 4;
+        g_vals[k] = smem.red[0][m][lane] + smem.red[1][m][lane];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < (MAX_M / 2); ++i) {
+        smem.red[wk][2 * i + hi][col] = acc_u[i];
     }
     __syncthreads();
 
     if (bx * 32 + lane < N) {
         const int ng_out = N >> 5;
-        for (int m = warp; m < M; m += 4) {
-            const float g = smem.red[0][0][m][lane] + smem.red[0][1][m][lane];
-            const float u = smem.red[1][0][m][lane] + smem.red[1][1][m][lane];
-            const float val = (g / (1.0f + __expf(-g))) * u;
-            float mx = fabsf(val);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-            const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
-            const int qi = max(-127, min(127, __float2int_rn(val / xs)));
-            out_i8[size_t(m) * size_t(N) + size_t(bx * 32 + lane)] = static_cast<int8_t>(qi);
-            float qsum = float(qi);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
-            if (lane == 0) {
-                out_scale[size_t(m) * size_t(ng_out) + size_t(bx)] = xs;
-                out_sum[size_t(m) * size_t(ng_out) + size_t(bx)]   = qsum * xs;
+        #pragma unroll
+        for (int k = 0; k < (MAX_M / 4); ++k) {
+            const int m = warp + k * 4;
+            if (m < M) {
+                const float g = g_vals[k];
+                const float u = smem.red[0][m][lane] + smem.red[1][m][lane];
+                const float val = (g / (1.0f + __expf(-g))) * u;
+                float mx = fabsf(val);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+                const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
+                const int qi = max(-127, min(127, __float2int_rn(val / xs)));
+                out_i8[size_t(m) * size_t(N) + size_t(bx * 32 + lane)] = static_cast<int8_t>(qi);
+                float qsum = float(qi);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+                if (lane == 0) {
+                    out_scale[size_t(m) * size_t(ng_out) + size_t(bx)] = xs;
+                    out_sum[size_t(m) * size_t(ng_out) + size_t(bx)]   = qsum * xs;
+                }
             }
         }
     }
