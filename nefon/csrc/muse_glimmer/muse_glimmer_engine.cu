@@ -1572,7 +1572,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                               d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_);
             bool gu_ok = false;
             if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16) {
-                if (M <= 8 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
+                if (M <= 16 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
                     gu_ok = ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
                         lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                         d_y_i8_, d_y_scale_, d_y_sum_, M, FF, H, stream_, lw.ffn_gate.is_q4k_t16_kmaj);
