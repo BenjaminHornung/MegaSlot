@@ -617,6 +617,133 @@ int main() {
         }
     }
 
+    // Parity test for Q4K_T32 (repack_t32, linear_q8_in, quad_q8_in, gate_up_silu_q8_in) vs Q4_K q8_in
+    if (has_fused_moe_wmma()) {
+        const int M = 16, K = 512, N0 = 128, N1 = 128, N2 = 64, N3 = 64;
+        auto make_q4k_host = [&](int N) {
+            const size_t rb = size_t(K / 256) * 144ULL;
+            const size_t bytes = size_t(N) * rb;
+            std::vector<uint8_t> buf(bytes);
+            std::mt19937 rng(12345 + N);
+            for (size_t i = 0; i < bytes; ++i) buf[i] = uint8_t(rng() & 0xFFu);
+            for (int r = 0; r < N; ++r) {
+                for (int sb = 0; sb < K / 256; ++sb) {
+                    uint8_t* blk = buf.data() + size_t(r) * rb + size_t(sb) * 144;
+                    // Valid small fp16 d=0.25 (0x3400), dmin=0.125 (0x3000)
+                    blk[0] = 0x00; blk[1] = 0x34;
+                    blk[2] = 0x00; blk[3] = 0x30;
+                }
+            }
+            return buf;
+        };
+        auto h_w0 = make_q4k_host(N0), h_w1 = make_q4k_host(N1), h_w2 = make_q4k_host(N2), h_w3 = make_q4k_host(N3);
+        const int ng = K >> 5, ng_out = N0 >> 5;
+        std::vector<int8_t> h_xi8(size_t(M) * K);
+        std::vector<float> h_xs(size_t(M) * ng), h_xsum(size_t(M) * ng);
+        std::mt19937 rng_x(777);
+        for (int m = 0; m < M; ++m) {
+            for (int g = 0; g < ng; ++g) {
+                float xs = 0.02f + 0.005f * float((m + g) % 5);
+                int s = 0;
+                for (int k = 0; k < 32; ++k) {
+                    int8_t q = int8_t(int(rng_x() % 121) - 60);
+                    h_xi8[size_t(m) * K + g * 32 + k] = q;
+                    s += int(q);
+                }
+                h_xs[size_t(m) * ng + g] = xs;
+                h_xsum[size_t(m) * ng + g] = float(s) * xs;
+            }
+        }
+        int8_t *d_xi8 = nullptr, *d_oi8_ref = nullptr, *d_oi8_t32 = nullptr;
+        float *d_xs = nullptr, *d_xsum = nullptr;
+        float *d_os_ref = nullptr, *d_osum_ref = nullptr, *d_os_t32 = nullptr, *d_osum_t32 = nullptr;
+        void *dw0 = nullptr, *dw1 = nullptr, *dw2 = nullptr, *dw3 = nullptr;
+        void *dt0 = nullptr, *dt1 = nullptr, *dt2 = nullptr, *dt3 = nullptr;
+        float *dy0_r = nullptr, *dy1_r = nullptr, *dy2_r = nullptr, *dy3_r = nullptr;
+        float *dy0_t = nullptr, *dy1_t = nullptr, *dy2_t = nullptr, *dy3_t = nullptr;
+
+        HF_CUDA_CHECK(cudaMalloc(&d_xi8, h_xi8.size()));
+        HF_CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_xsum, h_xsum.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(d_xi8, h_xi8.data(), h_xi8.size(), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_xsum, h_xsum.data(), h_xsum.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        auto alloc_w = [&](const std::vector<uint8_t>& hw, void*& dw, void*& dt, int N) {
+            HF_CUDA_CHECK(cudaMalloc(&dw, hw.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dt, hw.size()));
+            HF_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+            if (!launch_ggml_q4k_repack_t32(dw, dt, N, K, nullptr)) {
+                std::fprintf(stderr, "FAIL repack_t32\n"); std::exit(1);
+            }
+        };
+        alloc_w(h_w0, dw0, dt0, N0); alloc_w(h_w1, dw1, dt1, N1);
+        alloc_w(h_w2, dw2, dt2, N2); alloc_w(h_w3, dw3, dt3, N3);
+
+        HF_CUDA_CHECK(cudaMalloc(&dy0_r, size_t(M) * N0 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy1_r, size_t(M) * N1 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy2_r, size_t(M) * N2 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy3_r, size_t(M) * N3 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy0_t, size_t(M) * N0 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy1_t, size_t(M) * N1 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy2_t, size_t(M) * N2 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy3_t, size_t(M) * N3 * sizeof(float)));
+
+        bool ok_r = launch_ggml_q4k_quad_q8_in(dw0, dw1, dw2, dw3, d_xi8, d_xs, d_xsum,
+                                               dy0_r, dy1_r, dy2_r, dy3_r, M, N0, N1, N2, N3, K, nullptr);
+        bool ok_t = launch_ggml_q4k_t32_quad_q8_in(dt0, dt1, dt2, dt3, d_xi8, d_xs, d_xsum,
+                                                   dy0_t, dy1_t, dy2_t, dy3_t, M, N0, N1, N2, N3, K, nullptr);
+        bool ok_l = launch_ggml_q4k_t32_linear_q8_in(dt0, d_xi8, d_xs, d_xsum, dy0_t, M, N0, K, nullptr);
+        if (!ok_r || !ok_t || !ok_l) {
+            std::fprintf(stderr, "FAIL launching Q4K_T32 quad/linear\n");
+            return 1;
+        }
+        auto check_vec = [&](const char* lbl, float* dr, float* dt, int N) {
+            std::vector<float> hr(size_t(M) * N), ht(size_t(M) * N);
+            HF_CUDA_CHECK(cudaMemcpy(hr.data(), dr, hr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(ht.data(), dt, ht.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float md = 0.0f;
+            for (size_t i = 0; i < hr.size(); ++i) md = std::max(md, std::fabs(hr[i] - ht[i]));
+            std::printf("  Q4K_T32 %s (M=%d N=%d K=%d): max_diff=%.2e\n", lbl, M, N, K, md);
+            if (md > 1e-4f) { std::fprintf(stderr, "FAIL Q4K_T32 %s parity!\n", lbl); std::exit(1); }
+        };
+        check_vec("quad[0]/linear", dy0_r, dy0_t, N0);
+        check_vec("quad[1]", dy1_r, dy1_t, N1);
+        check_vec("quad[2]", dy2_r, dy2_t, N2);
+        check_vec("quad[3]", dy3_r, dy3_t, N3);
+
+        HF_CUDA_CHECK(cudaMalloc(&d_oi8_ref, size_t(M) * N0));
+        HF_CUDA_CHECK(cudaMalloc(&d_oi8_t32, size_t(M) * N0));
+        HF_CUDA_CHECK(cudaMalloc(&d_os_ref, size_t(M) * ng_out * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_osum_ref, size_t(M) * ng_out * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_os_t32, size_t(M) * ng_out * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_osum_t32, size_t(M) * ng_out * sizeof(float)));
+        bool ok_gu_r = launch_ggml_q4k_gate_up_silu_q8_in(dw0, dw1, d_xi8, d_xs, d_xsum,
+                                                         d_oi8_ref, d_os_ref, d_osum_ref, M, N0, K, nullptr);
+        bool ok_gu_t = launch_ggml_q4k_t32_gate_up_silu_q8_in(dt0, dt1, d_xi8, d_xs, d_xsum,
+                                                             d_oi8_t32, d_os_t32, d_osum_t32, M, N0, K, nullptr);
+        if (!ok_gu_r || !ok_gu_t) {
+            std::fprintf(stderr, "FAIL launching Q4K_T32 gate_up_silu\n");
+            return 1;
+        }
+        std::vector<int8_t> ho_r(size_t(M) * N0), ho_t(size_t(M) * N0);
+        HF_CUDA_CHECK(cudaMemcpy(ho_r.data(), d_oi8_ref, ho_r.size(), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(ho_t.data(), d_oi8_t32, ho_t.size(), cudaMemcpyDeviceToHost));
+        int max_idiff = 0;
+        for (size_t i = 0; i < ho_r.size(); ++i) max_idiff = std::max(max_idiff, std::abs(int(ho_r[i]) - int(ho_t[i])));
+        std::printf("  Q4K_T32 gate_up_silu_q8_in (M=%d N=%d K=%d): max_i8_diff=%d\n", M, N0, K, max_idiff);
+        if (max_idiff > 1) { std::fprintf(stderr, "FAIL Q4K_T32 gate_up_silu parity!\n"); return 1; }
+
+        (void)cudaFree(d_xi8); (void)cudaFree(d_xs); (void)cudaFree(d_xsum);
+        (void)cudaFree(dw0); (void)cudaFree(dw1); (void)cudaFree(dw2); (void)cudaFree(dw3);
+        (void)cudaFree(dt0); (void)cudaFree(dt1); (void)cudaFree(dt2); (void)cudaFree(dt3);
+        (void)cudaFree(dy0_r); (void)cudaFree(dy1_r); (void)cudaFree(dy2_r); (void)cudaFree(dy3_r);
+        (void)cudaFree(dy0_t); (void)cudaFree(dy1_t); (void)cudaFree(dy2_t); (void)cudaFree(dy3_t);
+        (void)cudaFree(d_oi8_ref); (void)cudaFree(d_oi8_t32);
+        (void)cudaFree(d_os_ref); (void)cudaFree(d_osum_ref);
+        (void)cudaFree(d_os_t32); (void)cudaFree(d_osum_t32);
+    }
+
     cublasDestroy(cublas);
     (void)cudaFree(d_x); (void)cudaFree(d_y); (void)cudaFree(d_x_bf); (void)cudaFree(d_w_bf); (void)cudaFree(d_y_bf);
     std::printf("[test_ggml_quants] ALL 19 GGML TYPES + MoE M=1 PASSED!\n");

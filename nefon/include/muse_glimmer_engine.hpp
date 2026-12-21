@@ -158,6 +158,7 @@ private:
         int cols      = 0;
         Exl3Linear exl3{};
         bool is_exl3  = false;
+        bool is_q4k_t32 = false;
     };
 
     struct LoraProj {
@@ -186,6 +187,7 @@ private:
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
     float* upload_f32_required(const std::string& name, size_t expected_elems);
     void linear_f32(const QuantWeight& w, const float* d_x, float* d_y, int M);
+    void linear_bf16_in(const QuantWeight& w, const __nv_bfloat16* d_x_bf16, float* d_y, int M);
     void output_logits_f32(const float* d_x_norm, int B);
     void ensure_slot_pages(int slot_id, int needed_tokens);
     void run_layer_range(int l_begin, int l_end, int M, int past_len);
