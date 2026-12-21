@@ -1005,6 +1005,37 @@ void mg_silu_mul_f16_kernel(const float* __restrict__ gate, const float* __restr
 }
 
 __global__ __launch_bounds__(256)
+void mg_silu_mul_i8_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    float* __restrict__ out_sum,
+    int M, int FF)
+{
+    const int m = blockIdx.y;
+    const int g = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int ng = FF >> 5;
+    if (m >= M || g >= ng) return;
+    const int lane = int(threadIdx.x) & 31;
+    const size_t idx = size_t(m) * size_t(FF) + size_t(g) * 32 + size_t(lane);
+    const float gv = gate[idx];
+    const float uv = up[idx];
+    const float val = (gv / (1.0f + __expf(-gv))) * uv;
+    float mx = warp_reduce_max32(fabsf(val));
+    mx = __shfl_sync(0xFFFFFFFFu, mx, 0);
+    const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
+    const int qi = max(-127, min(127, __float2int_rn(val / xs)));
+    out_i8[idx] = static_cast<int8_t>(qi);
+    const float qsum = warp_reduce_sum32(float(qi));
+    if (lane == 0) {
+        const size_t sg = size_t(m) * size_t(ng) + size_t(g);
+        out_scale[sg] = xs;
+        out_sum[sg] = qsum * xs;
+    }
+}
+
+__global__ __launch_bounds__(256)
 void mg_scale_f32_kernel(float* __restrict__ x, float scale, size_t n) {
     const size_t idx = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (idx < n) {
@@ -2792,6 +2823,22 @@ void launch_mg_silu_mul(float* gate, const float* up, size_t n, cudaStream_t str
 void launch_mg_silu_mul_f16(const float* gate, const float* up, __half* out_f16, size_t n, cudaStream_t stream) {
     if (n == 0) return;
     mg_silu_mul_f16_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(gate, up, out_f16, n);
+}
+
+void launch_mg_silu_mul_i8(
+    const float* gate,
+    const float* up,
+    int8_t* out_i8,
+    float* out_scale,
+    float* out_sum,
+    int M,
+    int FF,
+    cudaStream_t stream)
+{
+    if (M <= 0 || FF <= 0) return;
+    const int ng = FF >> 5;
+    dim3 grid((ng + 7) / 8, M);
+    mg_silu_mul_i8_kernel<<<grid, 256, 0, stream>>>(gate, up, out_i8, out_scale, out_sum, M, FF);
 }
 
 void launch_mg_scale_f32(float* x, float scale, size_t n, cudaStream_t stream) {

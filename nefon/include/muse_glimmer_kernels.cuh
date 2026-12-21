@@ -198,6 +198,17 @@ void launch_mg_silu_mul_f16(
     size_t n,
     cudaStream_t stream);
 
+// Q8_32(silu(gate) * up): out_i8 [M, FF], out_scale/out_sum [M, FF/32]
+void launch_mg_silu_mul_i8(
+    const float* gate,
+    const float* up,
+    int8_t* out_i8,
+    float* out_scale,
+    float* out_sum,
+    int M,
+    int FF,
+    cudaStream_t stream);
+
 // x[i] *= scale
 void launch_mg_scale_f32(
     float* x,
