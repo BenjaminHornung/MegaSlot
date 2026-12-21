@@ -509,6 +509,8 @@ private:
     int32_t* d_expert_to_slot_ = nullptr;
     uint32_t* d_super_expert_mask_ = nullptr;
     uint64_t* d_psr_reranks_ = nullptr;
+    uint32_t* d_exl3_w2_done_ = nullptr; // [max(1, L>>7) * 32] cache-line padded last-CTA split-K counters
+    int exl3_w2_done_cap_ = 0;           // number of 128-col blocks allocated in d_exl3_w2_done_
     int* h_lru_keys_ = nullptr;
     int* h_lru_slots_ = nullptr;
     int* d_lru_keys_ = nullptr;

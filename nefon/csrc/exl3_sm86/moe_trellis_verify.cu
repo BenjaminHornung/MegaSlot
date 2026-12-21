@@ -1937,68 +1937,7 @@ void exl3_multi_splitk_6bit_kernel(
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     // VarA: ZERO __shfl_sync + direct L1 __ldg + hoisted x_ptr0!
 #if defined(__HIP_PLATFORM_AMD__)
-    if constexpr (M_EQ_1 && BITS == 6) {
-        if (k_start < k_end) {
-            uint32_t c0 = ld_weight<NT>(tile_ptr + m6.idx0);
-            uint32_t c1 = ld_weight<NT>(tile_ptr + m6.idx1);
-            uint32_t c2 = ld_weight<NT>(tile_ptr + m6.idx2);
-            for (int kt = k_start; kt < k_end; ++kt) {
-                uint32_t n0 = 0u, n1 = 0u, n2 = 0u;
-                if (kt + 1 < k_end) {
-                    const uint32_t* tpn = tile_ptr + kt_stride_u32;
-                    n0 = ld_weight<NT>(tpn + m6.idx0);
-                    n1 = ld_weight<NT>(tpn + m6.idx1);
-                    n2 = ld_weight<NT>(tpn + m6.idx2);
-                }
-                const uint32_t b0 = __ldg(x_ptr0);
-                const uint32_t b1 = __ldg(x_ptr0 + 4);
-                uint32_t lo  = __funnelshift_r(c2, c1, m6.sh);
-                uint32_t mid = __funnelshift_r(c1, c0, m6.sh);
-                uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
-                HF_FSHF_IMM(m0, lo, mid, 18);
-                w7 = lo & 0xFFFFu;
-                HF_BFE16_IMM(w6, lo, 6);
-                HF_BFE16_IMM(w5, lo, 12);
-                w4 = m0 & 0xFFFFu;
-                HF_BFE16_IMM(w3, m0, 6);
-                HF_BFE16_IMM(w2, m0, 12);
-                HF_BFE16_IMM(w1, mid, 4);
-                HF_BFE16_IMM(w0, mid, 10);
-                half2 f00 = decode_mul1_2(w0, w1);
-                half2 f01 = decode_mul1_2(w2, w3);
-                half2 f10 = decode_mul1_2(w4, w5);
-                half2 f11 = decode_mul1_2(w6, w7);
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&f00);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&f10);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&f01);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&f11);
-                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
-                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
-                c0 = n0; c1 = n1; c2 = n2;
-                tile_ptr += kt_stride_u32;
-                x_ptr0   += 8;
-            }
-        }
-        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
-        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
-    } else if constexpr (M_EQ_1 && BITS == 4) {
-        const uint32_t* tp_lane = tile_ptr + lane_id;
-        uint32_t p_lo = (k_start < k_end) ? ld_weight<NT>(tp_lane) : 0u;
-        for (int kt = k_start; kt < k_end; ++kt) {
-            const uint32_t p_next = (kt + 1 < k_end) ? ld_weight<NT>(tp_lane + kt_stride_u32) : 0u;
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
-            const uint32_t b0 = __ldg(x_ptr0);
-            const uint32_t b1 = __ldg(x_ptr0 + 4);
-            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
-            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
-            tp_lane += kt_stride_u32;
-            x_ptr0  += 8;
-            p_lo     = p_next;
-        }
-        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
-        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
-    } else if constexpr (M_EQ_1) {
+    if constexpr (M_EQ_1) {
         exl3_hip_dot2_m1_loop<BITS, NT, false>(
             tile_ptr, kt_stride_u32, x_ptr0, k_start, k_end, lane_id, m5, m6, d0, d2);
     } else
@@ -2442,25 +2381,12 @@ void exl3_multi_fused_k1_m1_kernel(
     Dq6LaneMeta m6(lane_id);
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    exl3_hip_dot2_m1_loop<K_BITS, NT, false>(
+        tile_ptr, kt_stride_u32, x_ptr0, 0, total_kt, lane_id, m5, m6, d0, d2);
+#else
     if constexpr (K_BITS == 4) {
         const uint32_t* tp_lane = tile_ptr + lane_id;
-#if defined(__HIP_PLATFORM_AMD__)
-        uint32_t p_lo = (total_kt > 0) ? ld_weight<NT>(tp_lane) : 0u;
-        for (int kt = 0; kt < total_kt; ++kt) {
-            const uint32_t p_next = (kt + 1 < total_kt) ? ld_weight<NT>(tp_lane + kt_stride_u32) : 0u;
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
-            const uint32_t b0 = __ldg(x_ptr0);
-            const uint32_t b1 = __ldg(x_ptr0 + 4);
-            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
-            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
-            tp_lane += kt_stride_u32;
-            x_ptr0  += 8;
-            p_lo     = p_next;
-        }
-        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
-        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
-#else
         const bool valid_b = (group_id == 0);
         for (int kt = 0; kt < total_kt; ++kt) {
             const uint32_t p_lo = ld_weight<NT>(tp_lane);
@@ -2472,53 +2398,7 @@ void exl3_multi_fused_k1_m1_kernel(
             tp_lane += kt_stride_u32;
             x_ptr0  += 8;
         }
-#endif
     } else if constexpr (K_BITS == 6) {
-#if defined(__HIP_PLATFORM_AMD__)
-        if (total_kt > 0) {
-            uint32_t c0 = ld_weight<NT>(tile_ptr + m6.idx0);
-            uint32_t c1 = ld_weight<NT>(tile_ptr + m6.idx1);
-            uint32_t c2 = ld_weight<NT>(tile_ptr + m6.idx2);
-            for (int kt = 0; kt < total_kt; ++kt) {
-                uint32_t n0 = 0u, n1 = 0u, n2 = 0u;
-                if (kt + 1 < total_kt) {
-                    const uint32_t* tpn = tile_ptr + kt_stride_u32;
-                    n0 = ld_weight<NT>(tpn + m6.idx0);
-                    n1 = ld_weight<NT>(tpn + m6.idx1);
-                    n2 = ld_weight<NT>(tpn + m6.idx2);
-                }
-                const uint32_t b0 = __ldg(x_ptr0);
-                const uint32_t b1 = __ldg(x_ptr0 + 4);
-                uint32_t lo  = __funnelshift_r(c2, c1, m6.sh);
-                uint32_t mid = __funnelshift_r(c1, c0, m6.sh);
-                uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
-                HF_FSHF_IMM(m0, lo, mid, 18);
-                w7 = lo & 0xFFFFu;
-                HF_BFE16_IMM(w6, lo, 6);
-                HF_BFE16_IMM(w5, lo, 12);
-                w4 = m0 & 0xFFFFu;
-                HF_BFE16_IMM(w3, m0, 6);
-                HF_BFE16_IMM(w2, m0, 12);
-                HF_BFE16_IMM(w1, mid, 4);
-                HF_BFE16_IMM(w0, mid, 10);
-                half2 f00 = decode_mul1_2(w0, w1);
-                half2 f01 = decode_mul1_2(w2, w3);
-                half2 f10 = decode_mul1_2(w4, w5);
-                half2 f11 = decode_mul1_2(w6, w7);
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&f00);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&f10);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&f01);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&f11);
-                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
-                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
-                c0 = n0; c1 = n1; c2 = n2;
-                tile_ptr += kt_stride_u32;
-                x_ptr0   += 8;
-            }
-        }
-        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
-        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
-#else
         const bool valid_b = (group_id == 0);
         for (int kt = 0; kt < total_kt; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -2529,12 +2409,7 @@ void exl3_multi_fused_k1_m1_kernel(
             tile_ptr += kt_stride_u32;
             x_ptr0   += 8;
         }
-#endif
     } else {
-#if defined(__HIP_PLATFORM_AMD__)
-        exl3_hip_dot2_m1_loop<K_BITS, NT, false>(
-            tile_ptr, kt_stride_u32, x_ptr0, 0, total_kt, lane_id, m5, m6, d0, d2);
-#else
         const bool valid_b = (group_id == 0);
         for (int kt = 0; kt < total_kt; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -2545,8 +2420,8 @@ void exl3_multi_fused_k1_m1_kernel(
             tile_ptr += kt_stride_u32;
             x_ptr0   += 8;
         }
-#endif
     }
+#endif
 
     __shared__ float s_out[128];
     const int n_lo = warp_id * 16 + group_id;
@@ -3261,52 +3136,11 @@ void exl3_lm_head_argmax_stage1_kernel(
     const uint32_t* tile_ptr = trellis_u32 + static_cast<size_t>(n_tile) * TILE_U32;
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    if constexpr (K_BITS == 6) {
 #if defined(__HIP_PLATFORM_AMD__)
-        if (total_kt > 0) {
-            uint32_t c0 = ld_weight<NT>(tile_ptr + m6.idx0);
-            uint32_t c1 = ld_weight<NT>(tile_ptr + m6.idx1);
-            uint32_t c2 = ld_weight<NT>(tile_ptr + m6.idx2);
-            for (int kt = 0; kt < total_kt; ++kt) {
-                uint32_t n0 = 0u, n1 = 0u, n2 = 0u;
-                if (kt + 1 < total_kt) {
-                    const uint32_t* tpn = tile_ptr + kt_stride_u32;
-                    n0 = ld_weight<NT>(tpn + m6.idx0);
-                    n1 = ld_weight<NT>(tpn + m6.idx1);
-                    n2 = ld_weight<NT>(tpn + m6.idx2);
-                }
-                const uint32_t b0 = __ldg(x_ptr0);
-                const uint32_t b1 = __ldg(x_ptr0 + 4);
-                uint32_t lo  = __funnelshift_r(c2, c1, m6.sh);
-                uint32_t mid = __funnelshift_r(c1, c0, m6.sh);
-                uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
-                HF_FSHF_IMM(m0, lo, mid, 18);
-                w7 = lo & 0xFFFFu;
-                HF_BFE16_IMM(w6, lo, 6);
-                HF_BFE16_IMM(w5, lo, 12);
-                w4 = m0 & 0xFFFFu;
-                HF_BFE16_IMM(w3, m0, 6);
-                HF_BFE16_IMM(w2, m0, 12);
-                HF_BFE16_IMM(w1, mid, 4);
-                HF_BFE16_IMM(w0, mid, 10);
-                half2 f00 = decode_mul1_2(w0, w1);
-                half2 f01 = decode_mul1_2(w2, w3);
-                half2 f10 = decode_mul1_2(w4, w5);
-                half2 f11 = decode_mul1_2(w6, w7);
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&f00);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&f10);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&f01);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&f11);
-                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
-                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
-                c0 = n0; c1 = n1; c2 = n2;
-                tile_ptr += kt_stride_u32;
-                x_ptr0   += 8;
-            }
-        }
-        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
-        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+    exl3_hip_dot2_m1_loop<K_BITS, NT, false>(
+        tile_ptr, kt_stride_u32, x_ptr0, 0, total_kt, lane_id, m5, m6, d0, d2);
 #else
+    if constexpr (K_BITS == 6) {
         const bool valid_b = (group_id == 0);
         for (int kt = 0; kt < total_kt; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -3317,24 +3151,8 @@ void exl3_lm_head_argmax_stage1_kernel(
             tile_ptr += kt_stride_u32;
             x_ptr0   += 8;
         }
-#endif
     } else if constexpr (K_BITS == 4) {
         const uint32_t* tp_lane = tile_ptr + lane_id;
-#if defined(__HIP_PLATFORM_AMD__)
-        for (int kt = 0; kt < total_kt; ++kt) {
-            uint32_t p_lo = ld_weight<NT>(tp_lane);
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
-            const uint32_t b0 = __ldg(x_ptr0);
-            const uint32_t b1 = __ldg(x_ptr0 + 4);
-            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
-            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
-            tp_lane += kt_stride_u32;
-            x_ptr0  += 8;
-        }
-        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
-        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
-#else
         const bool valid_b = (group_id == 0);
         for (int kt = 0; kt < total_kt; ++kt) {
             uint32_t p_lo = ld_weight<NT>(tp_lane);
@@ -3346,12 +3164,7 @@ void exl3_lm_head_argmax_stage1_kernel(
             tp_lane += kt_stride_u32;
             x_ptr0  += 8;
         }
-#endif
     } else {
-#if defined(__HIP_PLATFORM_AMD__)
-        exl3_hip_dot2_m1_loop<K_BITS, NT, false>(
-            tile_ptr, kt_stride_u32, x_ptr0, 0, total_kt, lane_id, m5, m6, d0, d2);
-#else
         const bool valid_b = (group_id == 0);
         for (int kt = 0; kt < total_kt; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -3362,8 +3175,8 @@ void exl3_lm_head_argmax_stage1_kernel(
             tile_ptr += kt_stride_u32;
             x_ptr0   += 8;
         }
-#endif
     }
+#endif
 
     __shared__ float s_out[128];
     const int n_lo = warp_id * 16 + group_id;

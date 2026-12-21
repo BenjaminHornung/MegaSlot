@@ -320,6 +320,9 @@ private:
 
     struct PrefixKvChunk {
         std::vector<uint8_t> data;
+        Hash128 parent_hash{};
+        int block_idx = -1;
+        std::vector<int64_t> tokens;
         uint64_t last_use = 0;
         bool dirty_spill = true;
         bool pinned = false;
@@ -327,11 +330,62 @@ private:
 
     struct PrefixStateEntry {
         std::vector<uint8_t> state_bytes;
+        Hash128 parent_hash{};
+        int block_idx = -1;
         int prefix_len = 0;
         uint64_t last_use = 0;
         bool dirty_spill = true;
         bool pinned = false;
     };
+
+    enum ProfPhase : uint8_t {
+        kProfDense = 0,
+        kProfMoe = 1,
+        kProfGdp = 2,
+        kProfDsa = 3,
+        kProfNorms = 4,
+        kProfLmHead = 5,
+        kProfOther = 6,
+        kNumProfPhases = 7
+    };
+    static constexpr int PROF_EVENT_CAP = 768;
+
+    struct M1WholeGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        int regime = -1;
+        int32_t banned_tok = -2;
+        bool dev_emb = false;
+        uint64_t last_use = 0;
+    };
+    static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 6;
+
+    struct MtpDraftGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        int g_idx = -1;
+        int regime = -1;
+        bool use_sl = false;
+        uint64_t last_use = 0;
+    };
+    static constexpr int MTP_DRAFT_GRAPH_CACHE_SLOTS = 8;
+
+    struct MtpChainGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        int is_cont = -1;
+        int len = 0;
+        int regime = -1;
+        bool use_sl = false;
+        uint64_t last_use = 0;
+    };
+    static constexpr int MTP_CHAIN_GRAPH_CACHE_SLOTS = 16;
+
+    struct VerifyGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        int regime = -1;
+        int32_t banned_tok = -2;
+        bool dev_emb = false;
+        uint64_t last_use = 0;
+    };
+    static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 8;
 
     MatrixWeight upload_matrix(const std::string& name, int rows, int cols, bool quantize_fp8);
     MatrixWeight upload_matrix_auto(const std::string& prefix_no_suffix, int rows, int cols, bool try_fp8);
@@ -369,6 +423,14 @@ private:
     void destroy_mtp_graphs();
     void destroy_verify_graphs();
     void check_cancelled(const std::function<bool()>& cancel_check);
+
+    void prof_reset_totals() noexcept;
+    void prof_start_chunk();
+    void prof_mark(ProfPhase phase);
+    void prof_flush();
+    void prof_print_summary() const;
+    void resolve_prefix_hashes_locked(
+        const int64_t* tokens, int max_blocks, std::vector<Hash128>& out_hashes) const;
 
     void run_mixer(
         const BlockWeights& bw, int M, int past_len, bool save_spec_hist,
@@ -459,6 +521,7 @@ private:
 
     NemoChonkKvMode kv_mode_ = NemoChonkKvMode::FP8;
     bool dsa_kv_is_host_ = false;
+    int dsa_host_stage_opt_ = 1; // 0=legacy full-prefix, 1=unique top-K stage, 2=direct zero-copy sparse
     bool idx_int4_ = false;
     size_t dsa_kv_row_bytes_ = 0;
     size_t dsa_idx_k_row_bytes_ = 0;
@@ -614,10 +677,11 @@ private:
     uint64_t m1_graph_launches_ = 0;
     uint64_t shortcut_overlaps_ = 0;
 
-    // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs
+    // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs (with fixed-size LRU caches)
     bool use_m1_graphs_ = false;
     bool use_mtp_graphs_ = false;
     bool use_verify_graphs_ = false;
+    bool use_graph_cache_ = true;
     bool fuse_graph_ac_ = true;
     int m1_dsa_graph_regime_ = -1;
     std::vector<cudaGraphExec_t> m1_graph_a_; // Shortcut-MoE pre-dispatch
@@ -627,31 +691,38 @@ private:
     int32_t m1_head_logits_graph_banned_tok_ = -2;
     cudaGraphExec_t m1_head_argmax_graph_ = nullptr;
     int32_t m1_head_argmax_graph_banned_tok_ = -2;
-    cudaGraphExec_t m1_whole_graph_[2] = {nullptr, nullptr}; // [0]=greedy argmax, [1]=logits+argmax (full-VRAM EXL3)
-    int m1_whole_graph_regime_[2] = {-1, -1};
-    int32_t m1_whole_graph_banned_tok_[2] = {-2, -2};
-    bool m1_whole_graph_dev_emb_[2] = {false, false};
-    cudaGraphExec_t mtp_draft_graph_[2] = {nullptr, nullptr}; // [0]: d==0 (d_last_trunk_hidden_), [1]: d>0 (d_mtp_hidden_)
-    bool mtp_draft_graph_use_sl_ = false;
-    int mtp_draft_graph_regime_ = -1;
-    cudaGraphExec_t mtp_chain_graph_[2][MAX_SPEC_K + 1] = {}; // [is_cont][len=1..MAX_SPEC_K] zero-sync chained MTP graphs
-    bool mtp_chain_graph_use_sl_ = false;
-    int mtp_chain_graph_regime_ = -1;
+    M1WholeGraphEntry m1_whole_graph_cache_[2][M1_WHOLE_GRAPH_CACHE_SLOTS] = {};
+    uint64_t m1_whole_graph_clock_ = 0;
+    MtpDraftGraphEntry mtp_draft_graph_cache_[MTP_DRAFT_GRAPH_CACHE_SLOTS] = {};
+    uint64_t mtp_draft_graph_clock_ = 0;
+    MtpChainGraphEntry mtp_chain_graph_cache_[MTP_CHAIN_GRAPH_CACHE_SLOTS] = {};
+    uint64_t mtp_chain_graph_clock_ = 0;
     int mtp_chain_k_ = 0; // 0 = auto (k_steps when spec_min<=0; env NEFON_NEMOCHONK_MTP_CHAIN_K)
     uint64_t mtp_graph_launches_ = 0;
     uint64_t mtp_chain_launches_ = 0;
-    cudaGraphExec_t verify_graph_[MAX_SPEC_K + 2] = {};
-    int verify_graph_regime_[MAX_SPEC_K + 2] = {};
-    int32_t verify_graph_banned_tok_[MAX_SPEC_K + 2] = {};
-    bool verify_graph_dev_emb_[MAX_SPEC_K + 2] = {};
+    VerifyGraphEntry verify_graph_cache_[MAX_SPEC_K + 2][VERIFY_GRAPH_CACHE_SLOTS] = {};
+    uint64_t verify_graph_clock_ = 0;
     uint64_t verify_graph_launches_ = 0;
     int32_t greedy_banned_tok_ = -1;
+
+    // Prefill P0 Phase Profiler (NEFON_NEMOCHONK_PREFILL_PROFILE=1, default 0)
+    bool prefill_profile_enabled_ = false;
+    bool prof_chunk_active_ = false;
+    std::vector<cudaEvent_t> prof_events_;
+    ProfPhase prof_phases_[PROF_EVENT_CAP] = {};
+    int prof_count_ = 0;
+    double prof_ms_[kNumProfPhases] = {};
+    int prof_tokens_ = 0;
+    int prof_chunks_ = 0;
 
     // Host-RAM Prefix Cache + Disk Spill + CacheScout
     mutable std::mutex prefix_mtx_;
     bool prefix_ring_enabled_ = false;
+    bool prefix_fast_lookup_ = true;
     int prefix_hashed_blocks_ = 0;
     Hash128 prefix_rolling_hash_{};
+    std::vector<Hash128> last_prefix_hashes_;
+    std::vector<int64_t> last_prefix_tokens_;
     std::unordered_map<Hash128, PrefixKvChunk, Hash128Hasher> prefix_kv_ring_;
     std::unordered_map<Hash128, PrefixStateEntry, Hash128Hasher> prefix_state_ring_;
     std::vector<uint8_t> h_kv_pack_stage_;
