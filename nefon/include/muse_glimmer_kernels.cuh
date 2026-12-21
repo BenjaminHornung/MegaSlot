@@ -345,6 +345,9 @@ void launch_mg_gqa_attention_kvarn(
 void launch_mg_top2_rows_f32(
     const float* logits, int M, int V, int32_t* d_top2_ids,
     cudaStream_t stream, int stride = 0);
+void launch_mg_top2_rows_f16(
+    const __half* logits, int M, int V, int32_t* d_top2_ids,
+    cudaStream_t stream, int stride = 0);
 
 void launch_mg_compact_tree_kv_f16(
     __half* k_cache, __half* v_cache,

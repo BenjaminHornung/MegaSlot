@@ -661,7 +661,7 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
         int32_t h_arg[32] = {};
         int32_t h_top2[4] = {-1, -1, -1, -1};
         HF_CUDA_CHECK(cudaMemcpyAsync(h_arg, d_argmax_, size_t(B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-        if (out_top2_01 != nullptr && !target_->is_exl3()) {
+        if (out_top2_01 != nullptr) {
             HF_CUDA_CHECK(cudaMemcpyAsync(h_top2, d_top2_, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -873,6 +873,7 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
     }
     if (target_->is_exl3()) {
         launch_mg_argmax_rows_f16(reinterpret_cast<const __half*>(d_logits_), B - 1, V, d_argmax_, stream, target_->logits_stride());
+        launch_mg_top2_rows_f16(reinterpret_cast<const __half*>(d_logits_), std::min(2, B - 1), V, d_top2_, stream, target_->logits_stride());
     } else {
         launch_mg_argmax_rows_f32(d_logits_, B - 1, V, d_argmax_, stream, target_->logits_stride());
         launch_mg_top2_rows_f32(d_logits_, std::min(2, B - 1), V, d_top2_, stream, target_->logits_stride());
@@ -888,7 +889,7 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
     int32_t h_arg[32] = {};
     int32_t h_top2[4] = {-1, -1, -1, -1};
     HF_CUDA_CHECK(cudaMemcpyAsync(h_arg, d_argmax_, size_t(B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-    if (out_top2_01 != nullptr && !target_->is_exl3()) {
+    if (out_top2_01 != nullptr) {
         HF_CUDA_CHECK(cudaMemcpyAsync(h_top2, d_top2_, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));

@@ -3964,9 +3964,10 @@ __device__ __forceinline__ void mg_merge_top2(
     }
 }
 
+template <typename T>
 __global__ __launch_bounds__(256)
-void mg_top2_rows_f32_kernel(
-    const float* __restrict__ logits,
+void mg_top2_rows_kernel(
+    const T* __restrict__ logits,
     int V, int stride,
     int32_t* __restrict__ d_top2_ids)
 {
@@ -3974,12 +3975,13 @@ void mg_top2_rows_f32_kernel(
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const float* row = logits + size_t(m) * size_t(stride);
+    const T* row = logits + size_t(m) * size_t(stride);
 
     float v1 = -1e30f, v2 = -1e30f;
     int32_t i1 = -1, i2 = -1;
     for (int idx = tid; idx < V; idx += 256) {
-        mg_merge_top2(v1, i1, v2, i2, row[idx], idx);
+        const float val = sizeof(T) == 2 ? __half2float(row[idx]) : float(row[idx]);
+        mg_merge_top2(v1, i1, v2, i2, val, idx);
     }
 
     #pragma unroll
@@ -4027,7 +4029,16 @@ void launch_mg_top2_rows_f32(
 {
     if (M <= 0 || V <= 0) return;
     const int eff_stride = (stride > 0) ? stride : V;
-    mg_top2_rows_f32_kernel<<<M, 256, 0, stream>>>(logits, V, eff_stride, d_top2_ids);
+    mg_top2_rows_kernel<float><<<M, 256, 0, stream>>>(logits, V, eff_stride, d_top2_ids);
+}
+
+void launch_mg_top2_rows_f16(
+    const __half* logits, int M, int V, int32_t* d_top2_ids,
+    cudaStream_t stream, int stride)
+{
+    if (M <= 0 || V <= 0) return;
+    const int eff_stride = (stride > 0) ? stride : V;
+    mg_top2_rows_kernel<__half><<<M, 256, 0, stream>>>(logits, V, eff_stride, d_top2_ids);
 }
 
 __global__ __launch_bounds__(256)
