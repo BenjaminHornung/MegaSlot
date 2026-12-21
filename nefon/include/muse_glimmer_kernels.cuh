@@ -102,7 +102,8 @@ void launch_mg_q_norm_rope(
     int rope_dim, float rope_theta, float eps,
     bool apply_rope, bool neox,
     cudaStream_t stream,
-    const int32_t* d_past_len = nullptr);
+    const int32_t* d_past_len = nullptr,
+    const int32_t* d_tree_depth = nullptr);
 
 // Per-head K RMSNorm + optional RoPE + store (K, V) into FP16 cache ring/linear buffer.
 void launch_mg_kv_norm_rope_store(
@@ -118,7 +119,8 @@ void launch_mg_kv_norm_rope_store(
     int cache_capacity,
     cudaStream_t stream,
     const int32_t* d_past_len = nullptr,
-    const int32_t* d_page_table = nullptr);
+    const int32_t* d_page_table = nullptr,
+    const int32_t* d_tree_depth = nullptr);
 
 // Causal GQA attention with optional sliding window (sliding_window <= 0 -> full causal),
 // optional fused `gate` (out *= sigmoid(gate)), and optional Split-K FlashDecoding scratch `d_partial`.
@@ -137,7 +139,9 @@ void launch_mg_gqa_attention(
     const int32_t* d_past_len = nullptr,
     __nv_bfloat16* out_bf16 = nullptr,
     const int32_t* d_page_table = nullptr,
-    __half* out_f16 = nullptr);
+    __half* out_f16 = nullptr,
+    const uint32_t* d_tree_mask = nullptr,
+    const int32_t* d_tree_depth = nullptr);
 
 // Symmetric per-head-token INT8 KV store (k_scale, v_scale: [cache_capacity, n_kv_heads])
 void launch_mg_kv_norm_rope_store_i8(
@@ -155,7 +159,8 @@ void launch_mg_kv_norm_rope_store_i8(
     int cache_capacity,
     cudaStream_t stream,
     const int32_t* d_past_len = nullptr,
-    const int32_t* d_page_table = nullptr);
+    const int32_t* d_page_table = nullptr,
+    const int32_t* d_tree_depth = nullptr);
 
 // Causal GQA attention over INT8 KV cache (D=128)
 void launch_mg_gqa_attention_i8(
@@ -174,7 +179,9 @@ void launch_mg_gqa_attention_i8(
     const int32_t* d_past_len = nullptr,
     __nv_bfloat16* out_bf16 = nullptr,
     const int32_t* d_page_table = nullptr,
-    __half* out_f16 = nullptr);
+    __half* out_f16 = nullptr,
+    const uint32_t* d_tree_mask = nullptr,
+    const int32_t* d_tree_depth = nullptr);
 
 // out[i] *= sigmoid(gate[i])
 void launch_mg_sigmoid_gate_mul(
@@ -332,7 +339,30 @@ void launch_mg_gqa_attention_kvarn(
     int past_len, int M, int n_q_heads, int n_kv_heads, int v_bits,
     cudaStream_t stream, const float* gate = nullptr, float* d_partial = nullptr,
     __nv_bfloat16* out_bf16 = nullptr, __half* out_f16 = nullptr,
-    const int32_t* d_past_len = nullptr);
+    const int32_t* d_past_len = nullptr,
+    const uint32_t* d_tree_mask = nullptr);
+
+void launch_mg_top2_rows_f32(
+    const float* logits, int M, int V, int32_t* d_top2_ids,
+    cudaStream_t stream, int stride = 0);
+
+void launch_mg_compact_tree_kv_f16(
+    __half* k_cache, __half* v_cache,
+    int num_layers, size_t layer_stride, size_t slot_kv_stride,
+    int slot_id, int base_pos, int cache_cap,
+    const int32_t* d_src_slots, int k_acc, int kvd,
+    const int32_t* d_page_table, cudaStream_t stream);
+
+void launch_mg_compact_tree_kv_i8(
+    int8_t* k_cache, int8_t* v_cache, float* k_scale, float* v_scale,
+    int num_layers, size_t layer_stride, size_t s_stride,
+    int base_pos, int cache_cap,
+    const int32_t* d_src_slots, int k_acc, int kvd, int n_kv_heads,
+    const int32_t* d_page_table, cudaStream_t stream);
+
+void launch_mg_compact_tree_taps(
+    float* d_taps, int num_taps, int taps_stride, int H,
+    const int32_t* d_src_slots, int k_acc, cudaStream_t stream);
 
 } // namespace muse_glimmer
 } // namespace hf

@@ -772,6 +772,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         std::vector<float> logits_all((!greedy && !use_topk64) ? size_t(B) * size_t(vocab_size) : 0);
         const bool df2_dbg = (std::getenv("NEFON_DF2_DEBUG") != nullptr);
         const bool use_ngram = (std::getenv("NEFON_NO_DF2_NGRAM") == nullptr);
+        const bool use_df2_tree = (std::getenv("NEFON_NO_DF2_TREE") == nullptr);
         NgramDraftMatcher ngram;
         if (use_ngram) {
             ngram.seed_prompt(prompt_ids.data(), prompt_ids.size());
@@ -793,6 +794,8 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             const auto td0 = std::chrono::steady_clock::now();
             const bool ngram_hit = use_ngram &&
                 ngram.try_match_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8);
+            const bool can_tree = (B == 16) && !ngram_hit && use_df2_tree && (base_pos >= 64) &&
+                                  (!engine_.use_kvarn_global() || ((base_pos & 127) + B < 128));
             if (!ngram_hit) {
                 int64_t mtp1_tok = -1;
                 if (mtp1_ && mtp1_->is_initialized() && mtp_hidden_row >= 0) {
@@ -800,12 +803,26 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                         size_t(mtp_hidden_row) * size_t(engine_.config().hidden_size);
                     mtp1_tok = mtp1_->predict_next(next_tok, h_ptr);
                 }
-                dflash_->draft_block(next_tok, base_pos, draft_block.data(), mtp1_tok);
+                int64_t top2_01[4] = {-1, -1, -1, -1};
+                dflash_->draft_block(next_tok, base_pos, draft_block.data(), mtp1_tok,
+                                     can_tree ? top2_01 : nullptr);
                 if (use_ngram) {
                     (void)ngram.try_splice_tail(next_tok, B, draft_block.data(), /*min_avail=*/4);
                 }
+                if (can_tree) {
+                    // Fixed 3-branch 16-slot tree:
+                    //   Branch A (slots 1..10):  linear top-1 chain
+                    //   Branch B (slots 11..13): 0 -> top2(row0) -> top1(row1) -> top1(row2)
+                    //   Branch C (slots 14..15): 0 -> 1 -> top2(row1) -> top1(row2)
+                    draft_block[11] = (top2_01[1] >= 0) ? top2_01[1] : draft_block[1];
+                    draft_block[12] = (top2_01[2] >= 0) ? top2_01[2] : draft_block[2];
+                    draft_block[13] = draft_block[3];
+                    draft_block[14] = (top2_01[3] >= 0) ? top2_01[3] : draft_block[2];
+                    draft_block[15] = draft_block[3];
+                }
             }
             const auto td1 = std::chrono::steady_clock::now();
+            engine_.set_tree_mode(can_tree);
             if (use_topk64) {
                 engine_.verify_block_topk64(draft_block.data(), B, argmax_all.data(),
                                             topk_ids.data(), topk_vals.data(), dflash_->taps_buffer());
@@ -813,6 +830,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 engine_.verify_block(draft_block.data(), B, argmax_all.data(),
                                      greedy ? nullptr : logits_all.data(), dflash_->taps_buffer());
             }
+            engine_.set_tree_mode(false);
             const auto td2 = std::chrono::steady_clock::now();
             if (df2_dbg) {
                 dbg_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -827,59 +845,131 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 std::fprintf(stderr, "\n");
             }
 
-            int k_acc = 1; // draft_block[0] == next_tok is always accepted
-            if (use_ngram) ngram.push_token(draft_block[0]);
-            int status = emit_tok(draft_block[0]);
-            if (status != 0) {
-                engine_.rewind_to(base_pos + k_acc);
-                break;
-            }
+            auto sample_row = [&](int slot) -> int32_t {
+                if (greedy) return argmax_all[size_t(slot)];
+                if (use_topk64) {
+                    return sample_topk_candidates(topk_ids.data() + size_t(slot) * 64ULL,
+                                                  topk_vals.data() + size_t(slot) * 64ULL,
+                                                  64, params.temperature, params.top_p, params.top_k, rng_state);
+                }
+                return sample_logits(logits_all.data() + size_t(slot) * size_t(vocab_size),
+                                     vocab_size, params.temperature, params.top_p, params.top_k, rng_state);
+            };
 
+            int k_acc = 1;
+            int accepted_slots[16] = {0};
+            int64_t accepted_toks[16] = {draft_block[0]};
             int64_t bonus_tok = 0;
             bool stopped = false;
-            for (int j = 0; j < B - 1; ++j) {
-                int32_t t_tok = argmax_all[size_t(j)];
-                if (!greedy) {
-                    if (use_topk64) {
-                        t_tok = sample_topk_candidates(topk_ids.data() + size_t(j) * 64ULL,
-                                                       topk_vals.data() + size_t(j) * 64ULL,
-                                                       64, params.temperature, params.top_p, params.top_k, rng_state);
-                    } else {
-                        t_tok = sample_logits(logits_all.data() + size_t(j) * size_t(vocab_size),
-                                              vocab_size, params.temperature, params.top_p, params.top_k, rng_state);
-                    }
-                }
-                if (t_tok == draft_block[size_t(j + 1)]) {
+
+            if (can_tree) {
+                const int32_t t0 = sample_row(0);
+                if (t0 == draft_block[1]) {
+                    accepted_slots[k_acc] = 1;
+                    accepted_toks[k_acc] = t0;
                     ++k_acc;
-                    ++res.spec_accepted;
-                    if (use_ngram) ngram.push_token(t_tok);
-                    status = emit_tok(t_tok);
-                    if (status != 0) {
+                    const int32_t t1 = sample_row(1);
+                    if (t1 == draft_block[2]) {
+                        accepted_slots[k_acc] = 2;
+                        accepted_toks[k_acc] = t1;
+                        ++k_acc;
+                        for (int j = 2; j <= 9; ++j) {
+                            const int32_t tj = sample_row(j);
+                            if (tj == draft_block[size_t(j + 1)]) {
+                                accepted_slots[k_acc] = j + 1;
+                                accepted_toks[k_acc] = tj;
+                                ++k_acc;
+                                if (j == 9) bonus_tok = sample_row(10);
+                            } else {
+                                bonus_tok = tj;
+                                break;
+                            }
+                        }
+                    } else if (t1 == draft_block[14]) {
+                        accepted_slots[k_acc] = 14;
+                        accepted_toks[k_acc] = t1;
+                        ++k_acc;
+                        const int32_t t14 = sample_row(14);
+                        if (t14 == draft_block[15]) {
+                            accepted_slots[k_acc] = 15;
+                            accepted_toks[k_acc] = t14;
+                            ++k_acc;
+                            bonus_tok = sample_row(15);
+                        } else {
+                            bonus_tok = t14;
+                        }
+                    } else {
+                        bonus_tok = t1;
+                    }
+                } else if (t0 == draft_block[11]) {
+                    accepted_slots[k_acc] = 11;
+                    accepted_toks[k_acc] = t0;
+                    ++k_acc;
+                    const int32_t t11 = sample_row(11);
+                    if (t11 == draft_block[12]) {
+                        accepted_slots[k_acc] = 12;
+                        accepted_toks[k_acc] = t11;
+                        ++k_acc;
+                        const int32_t t12 = sample_row(12);
+                        if (t12 == draft_block[13]) {
+                            accepted_slots[k_acc] = 13;
+                            accepted_toks[k_acc] = t12;
+                            ++k_acc;
+                            bonus_tok = sample_row(13);
+                        } else {
+                            bonus_tok = t12;
+                        }
+                    } else {
+                        bonus_tok = t11;
+                    }
+                } else {
+                    bonus_tok = t0;
+                }
+
+                int emitted = 0;
+                for (int i = 0; i < k_acc; ++i) {
+                    if (i > 0) ++res.spec_accepted;
+                    if (use_ngram) ngram.push_token(accepted_toks[i]);
+                    ++emitted;
+                    if (emit_tok(accepted_toks[i]) != 0) {
                         stopped = true;
                         break;
                     }
-                } else {
-                    bonus_tok = t_tok;
+                }
+                k_acc = emitted;
+                engine_.commit_tree_slots(base_pos, accepted_slots, k_acc, accepted_toks,
+                                          dflash_->taps_buffer(), B);
+                mtp_hidden_row = accepted_slots[k_acc - 1];
+            } else {
+                if (use_ngram) ngram.push_token(draft_block[0]);
+                int status = emit_tok(draft_block[0]);
+                if (status != 0) {
+                    engine_.rewind_to(base_pos + k_acc);
                     break;
                 }
-                if (j == B - 2) {
-                    int32_t last_t = argmax_all[size_t(B - 1)];
-                    if (!greedy) {
-                        if (use_topk64) {
-                            last_t = sample_topk_candidates(topk_ids.data() + size_t(B - 1) * 64ULL,
-                                                            topk_vals.data() + size_t(B - 1) * 64ULL,
-                                                            64, params.temperature, params.top_p, params.top_k, rng_state);
-                        } else {
-                            last_t = sample_logits(logits_all.data() + size_t(B - 1) * size_t(vocab_size),
-                                                   vocab_size, params.temperature, params.top_p, params.top_k, rng_state);
+                for (int j = 0; j < B - 1; ++j) {
+                    const int32_t t_tok = sample_row(j);
+                    if (t_tok == draft_block[size_t(j + 1)]) {
+                        ++k_acc;
+                        ++res.spec_accepted;
+                        if (use_ngram) ngram.push_token(t_tok);
+                        status = emit_tok(t_tok);
+                        if (status != 0) {
+                            stopped = true;
+                            break;
                         }
+                    } else {
+                        bonus_tok = t_tok;
+                        break;
                     }
-                    bonus_tok = last_t;
+                    if (j == B - 2) {
+                        bonus_tok = sample_row(B - 1);
+                    }
                 }
+                mtp_hidden_row = k_acc - 1;
             }
 
             engine_.rewind_to(base_pos + k_acc);
-            mtp_hidden_row = k_acc - 1;
             if (ngram_hit) ngram.note_fastpath_result(k_acc);
             if (stopped) break;
             const auto td3 = std::chrono::steady_clock::now();

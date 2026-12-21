@@ -49,6 +49,14 @@ void MuseGlimmerEngine::release() {
         cudaGraphExecDestroy(verify_topk_graph_);
         verify_topk_graph_ = nullptr;
     }
+    if (verify_tree_graph_) {
+        cudaGraphExecDestroy(verify_tree_graph_);
+        verify_tree_graph_ = nullptr;
+    }
+    if (verify_topk_tree_graph_) {
+        cudaGraphExecDestroy(verify_topk_tree_graph_);
+        verify_topk_tree_graph_ = nullptr;
+    }
     for (int i = 0; i < 17; ++i) {
         if (batched_graphs_[i]) {
             cudaGraphExecDestroy(batched_graphs_[i]);
@@ -57,6 +65,9 @@ void MuseGlimmerEngine::release() {
     }
     verify_graph_taps_ = nullptr;
     verify_topk_taps_ = nullptr;
+    verify_tree_graph_taps_ = nullptr;
+    verify_topk_tree_taps_ = nullptr;
+    tree_tables_uploaded_ = false;
     if (cublas_) {
         cublasDestroy(cublas_);
         cublas_ = nullptr;
@@ -534,6 +545,9 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     d_topk_ids_     = arena_.alloc_typed<int32_t>(16ULL * 64ULL, "mg_topk_ids", 256);
     d_topk_vals_    = arena_.alloc_typed<float>(16ULL * 64ULL, "mg_topk_vals", 256);
     d_cur_pos_      = arena_.alloc_typed<int32_t>(1, "mg_curpos", 256);
+    d_tree_mask_    = arena_.alloc_typed<uint32_t>(16, "mg_tmask", 256);
+    d_tree_depth_   = arena_.alloc_typed<int32_t>(16, "mg_tdepth", 256);
+    d_tree_slots_   = arena_.alloc_typed<int32_t>(16, "mg_tslots", 256);
     d_batch_slots_  = arena_.alloc_typed<int32_t>(32, "mg_bslots", 256);
     d_batch_pos_    = arena_.alloc_typed<int32_t>(32, "mg_bpos", 256);
     d_attn_partial_ = arena_.alloc_typed<float>(16ULL * size_t(cfg_.num_heads) * 32ULL * size_t(cfg_.head_dim + 2), "mg_partial", 256);
@@ -1095,6 +1109,89 @@ void MuseGlimmerEngine::rewind_to(int new_pos) {
     }
 }
 
+void MuseGlimmerEngine::set_tree_mode(bool enabled) {
+    tree_mode_ = enabled;
+    if (enabled && !tree_tables_uploaded_ && d_tree_mask_ && d_tree_depth_) {
+        static constexpr uint32_t kTreeMask[16] = {
+            0x0001u, 0x0003u, 0x0007u, 0x000Fu, 0x001Fu, 0x003Fu, 0x007Fu, 0x00FFu,
+            0x01FFu, 0x03FFu, 0x07FFu, 0x0801u, 0x1801u, 0x3801u, 0x4003u, 0xC003u
+        };
+        static constexpr int32_t kTreeDepth[16] = {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3, 2, 3
+        };
+        HF_CUDA_CHECK(cudaSetDevice(device_id_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_tree_mask_, kTreeMask, sizeof(kTreeMask), cudaMemcpyHostToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_tree_depth_, kTreeDepth, sizeof(kTreeDepth), cudaMemcpyHostToDevice, stream_));
+        tree_tables_uploaded_ = true;
+    }
+}
+
+void MuseGlimmerEngine::commit_tree_slots(
+    int base_pos, const int* slots, int k_acc,
+    const int64_t* accepted_tokens, float* d_taps, int taps_stride)
+{
+    if (k_acc <= 1 || k_acc > 16 || slots == nullptr) return;
+    bool needs_compact = false;
+    for (int i = 0; i < k_acc; ++i) {
+        if (slots[i] != i) {
+            needs_compact = true;
+            break;
+        }
+    }
+    if (!needs_compact) return;
+
+    HF_CUDA_CHECK(cudaSetDevice(device_id_));
+    int32_t h_slots[16] = {};
+    for (int i = 0; i < k_acc; ++i) h_slots[i] = static_cast<int32_t>(slots[i]);
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_tree_slots_, h_slots, size_t(k_acc) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream_));
+
+    const int HKV = cfg_.num_kv_heads;
+    const int KVD = HKV * cfg_.head_dim;
+    const size_t swa_layer_stride = size_t(swa_cap_) * size_t(KVD);
+    launch_mg_compact_tree_kv_f16(
+        d_swa_k_cache_, d_swa_v_cache_,
+        cfg_.num_swa_layers, swa_layer_stride, 0, 0,
+        base_pos, swa_cap_, d_tree_slots_, k_acc, KVD, nullptr, stream_);
+
+    if (use_kvarn_global_) {
+        const size_t tail_layer_stride = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+        launch_mg_compact_tree_kv_f16(
+            d_global_kvarn_tail_k_, d_global_kvarn_tail_v_,
+            cfg_.num_global_layers, tail_layer_stride, 0, 0,
+            (base_pos & 127), MG_KV_PAGE_SIZE, d_tree_slots_, k_acc, KVD, nullptr, stream_);
+    } else {
+        const size_t global_pool_tokens = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
+        const size_t glob_layer_stride = global_pool_tokens * size_t(KVD);
+        const int32_t* pt = d_global_page_table_;
+        if (kv_int8_) {
+            const size_t glob_s_stride = global_pool_tokens * size_t(HKV);
+            launch_mg_compact_tree_kv_i8(
+                d_global_k_cache_i8_, d_global_v_cache_i8_,
+                d_global_k_scale_, d_global_v_scale_,
+                cfg_.num_global_layers, glob_layer_stride, glob_s_stride,
+                base_pos, int(global_pool_tokens), d_tree_slots_, k_acc, KVD, HKV, pt, stream_);
+        } else {
+            launch_mg_compact_tree_kv_f16(
+                d_global_k_cache_, d_global_v_cache_,
+                cfg_.num_global_layers, glob_layer_stride, 0, 0,
+                base_pos, int(global_pool_tokens), d_tree_slots_, k_acc, KVD, pt, stream_);
+        }
+    }
+
+    if (d_taps != nullptr) {
+        launch_mg_compact_tree_taps(d_taps, 5, taps_stride, cfg_.hidden_size, d_tree_slots_, k_acc, stream_);
+    }
+
+    if (accepted_tokens != nullptr) {
+        for (int i = 0; i < k_acc; ++i) {
+            const size_t pos = size_t(base_pos + i);
+            if (pos < history_ids_.size()) history_ids_[pos] = accepted_tokens[i];
+            if (!slot_history_.empty() && pos < slot_history_[0].size()) slot_history_[0][pos] = accepted_tokens[i];
+        }
+    }
+}
+
 int32_t MuseGlimmerEngine::forward_chunk(
     const int64_t* h_tokens, int M, bool compute_logits, float* h_logits_out,
     float* d_taps_out, const int* tap_layers, int num_taps,
@@ -1380,7 +1477,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                                           cfg_.rms_norm_eps, apply_rope, rope_neox_, stream_);
         } else {
             launch_mg_q_norm_rope(d_q_, lw.q_norm, past_len, M, HQ, D, cfg_.rope_dim, theta,
-                                  cfg_.rms_norm_eps, apply_rope, rope_neox_, stream_, d_past_len);
+                                  cfg_.rms_norm_eps, apply_rope, rope_neox_, stream_, d_past_len,
+                                  verify_tree_active_ ? d_tree_depth_ : nullptr);
         }
         if (!lw.is_swa && use_kvarn_global_) {
             const int v_bits = (kvarn_mode_ == kvarn::KVarNMode::K4V2) ? 2 : 4;
@@ -1398,7 +1496,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                     launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
                                                   past_len, M, HQ, HKV, v_bits, stream_,
                                                   d_gate_, d_attn_partial_,
-                                                  nullptr, nullptr, d_past_len);
+                                                  nullptr, nullptr, d_past_len,
+                                                  verify_tree_active_ ? d_tree_mask_ : nullptr);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
                     if (std::getenv("NEFON_CHECK_NAN") != nullptr && l == 3 && M == 16) {
@@ -1420,7 +1519,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                   past_len, M, HQ, HKV, v_bits, stream_,
                                                   d_gate_, d_attn_partial_,
                                                   is_exl3_ ? nullptr : d_x_bf16_,
-                                                  is_exl3_ ? d_exl3_x_f16_ : nullptr, d_past_len);
+                                                  is_exl3_ ? d_exl3_x_f16_ : nullptr, d_past_len,
+                                                  verify_tree_active_ ? d_tree_mask_ : nullptr);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     if (is_exl3_) {
                         launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
@@ -1467,12 +1567,15 @@ void MuseGlimmerEngine::forward_layer_impl(
             } else {
                 launch_mg_kv_norm_rope_store_i8(d_k_, d_v_, lw.k_norm, kc, vc, ks, vs, past_len, M, HKV, D,
                                                 cfg_.rope_dim, theta, cfg_.rms_norm_eps, apply_rope, rope_neox_,
-                                                cache_cap, stream_, d_past_len, page_table);
+                                                cache_cap, stream_, d_past_len, page_table,
+                                                verify_tree_active_ ? d_tree_depth_ : nullptr);
                 if (M > 1 && HQ / HKV == 16 && D == 128) {
                     if (use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) {
                         launch_mg_gqa_attention_i8(d_q_, kc, vc, ks, vs, d_attn_out_, past_len, M, HQ, HKV, D,
                                                    lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                                   d_gate_, d_attn_partial_, d_past_len, nullptr, page_table);
+                                                   d_gate_, d_attn_partial_, d_past_len, nullptr, page_table, nullptr,
+                                                   verify_tree_active_ ? d_tree_mask_ : nullptr,
+                                                   verify_tree_active_ ? d_tree_depth_ : nullptr);
                         if (do_prof) cudaEventRecord(ev2, stream_);
                         launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
                         if (lw.wo.is_q4k_t16) {
@@ -1485,7 +1588,9 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                    lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                                    d_gate_, d_attn_partial_, d_past_len,
                                                    is_exl3_ ? nullptr : d_x_bf16_, page_table,
-                                                   is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                                                   is_exl3_ ? d_exl3_x_f16_ : nullptr,
+                                                   verify_tree_active_ ? d_tree_mask_ : nullptr,
+                                                   verify_tree_active_ ? d_tree_depth_ : nullptr);
                         if (do_prof) cudaEventRecord(ev2, stream_);
                         if (is_exl3_) {
                             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
@@ -1527,14 +1632,17 @@ void MuseGlimmerEngine::forward_layer_impl(
             } else {
                 launch_mg_kv_norm_rope_store(d_k_, d_v_, lw.k_norm, k_cache, v_cache, past_len, M, HKV, D,
                                              cfg_.rope_dim, theta, cfg_.rms_norm_eps, apply_rope, rope_neox_,
-                                             cache_cap, stream_, d_past_len, page_table);
+                                             cache_cap, stream_, d_past_len, page_table,
+                                             verify_tree_active_ ? d_tree_depth_ : nullptr);
 
                 if (M > 1 && HQ / HKV == 16 && D == 128) {
                     if (use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) {
                         launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, M, HQ, HKV, D,
                                                 lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                                 d_gate_, d_attn_partial_, d_past_len,
-                                                nullptr, page_table, nullptr);
+                                                nullptr, page_table, nullptr,
+                                                verify_tree_active_ ? d_tree_mask_ : nullptr,
+                                                verify_tree_active_ ? d_tree_depth_ : nullptr);
                         if (do_prof) cudaEventRecord(ev2, stream_);
                         launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
                         if (lw.wo.is_q4k_t16) {
@@ -1547,7 +1655,9 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                 lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                                 d_gate_, d_attn_partial_, d_past_len,
                                                 is_exl3_ ? nullptr : d_x_bf16_, page_table,
-                                                is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                                                is_exl3_ ? d_exl3_x_f16_ : nullptr,
+                                                verify_tree_active_ ? d_tree_mask_ : nullptr,
+                                                verify_tree_active_ ? d_tree_depth_ : nullptr);
                         if (do_prof) cudaEventRecord(ev2, stream_);
                         if (is_exl3_) {
                             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
@@ -1705,12 +1815,21 @@ void MuseGlimmerEngine::verify_block_impl(
         }
     };
 
+    const bool use_tree = tree_mode_ && (B == 16) && (cur_pos_ >= 64) &&
+                          (!use_kvarn_global_ || ((cur_pos_ & 127) + B < 128));
+
     if (use_m1_graph_ && B >= 4 && B <= 16 && h_logits_all == nullptr && h_argmax_all != nullptr &&
         cur_pos_ >= 64 && cur_pos_ + B <= max_seq_len_ &&
         (!use_kvarn_global_ || ((cur_pos_ & 127) + B < 128))) {
-        cudaGraphExec_t& g_exec = want_topk ? verify_topk_graph_ : verify_graph_;
-        float*& g_taps = want_topk ? verify_topk_taps_ : verify_graph_taps_;
-        int& g_b = want_topk ? verify_topk_b_ : verify_graph_b_;
+        cudaGraphExec_t& g_exec = use_tree
+            ? (want_topk ? verify_topk_tree_graph_ : verify_tree_graph_)
+            : (want_topk ? verify_topk_graph_ : verify_graph_);
+        float*& g_taps = use_tree
+            ? (want_topk ? verify_topk_tree_taps_ : verify_tree_graph_taps_)
+            : (want_topk ? verify_topk_taps_ : verify_graph_taps_);
+        int& g_b = use_tree
+            ? (want_topk ? verify_topk_tree_b_ : verify_tree_graph_b_)
+            : (want_topk ? verify_topk_b_ : verify_graph_b_);
         if (g_exec != nullptr && (g_taps != d_taps_out || g_b != B)) {
             (void)cudaGraphExecDestroy(g_exec);
             g_exec = nullptr;
@@ -1730,7 +1849,9 @@ void MuseGlimmerEngine::verify_block_impl(
         if (g_exec == nullptr) {
             cudaGraph_t graph = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+            verify_tree_active_ = use_tree;
             forward_chunk(nullptr, B, false, nullptr, d_taps_out, kTapLayers, d_taps_out ? 5 : 0, 0, nullptr, d_cur_pos_);
+            verify_tree_active_ = false;
             run_out_proj(true);
             if (want_topk) {
                 launch_mg_topk64_rows_f32(d_logits_, B, V, d_argmax_, d_topk_ids_, d_topk_vals_, stream_, logits_stride());

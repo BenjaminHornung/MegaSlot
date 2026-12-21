@@ -100,6 +100,13 @@ public:
         float* h_topk_vals,
         float* d_taps_out = nullptr);
 
+    // 3-branch speculative tree verification support (B=16).
+    void set_tree_mode(bool enabled);
+    bool tree_mode() const { return tree_mode_; }
+    void commit_tree_slots(
+        int base_pos, const int* slots, int k_acc,
+        const int64_t* accepted_tokens, float* d_taps, int taps_stride);
+
     // Multi-slot continuous-batching API (`max_batch_slots_ > 1`).
     int max_batch_slots() const { return max_batch_slots_; }
     int slot_pos(int slot) const { return (slot >= 0 && slot < max_batch_slots_) ? slot_pos_[size_t(slot)] : 0; }
@@ -132,6 +139,7 @@ public:
 
     bool is_initialized() const { return initialized_; }
     bool is_exl3() const { return is_exl3_; }
+    bool use_kvarn_global() const { return use_kvarn_global_; }
     int logits_stride() const { return (w_output_.rows > cfg_.vocab_size) ? w_output_.rows : cfg_.vocab_size; }
     void output_exl3_logits_to(const float* d_x_norm, float* d_logits_out, int B, cudaStream_t stream = nullptr);
     void output_exl3_logits_f16_to(const float* d_x_norm, __half* d_logits_out, int B, cudaStream_t stream = nullptr);
@@ -280,6 +288,9 @@ private:
     int32_t* d_topk_ids_    = nullptr;
     float* d_topk_vals_     = nullptr;
     int32_t* d_cur_pos_     = nullptr;
+    uint32_t* d_tree_mask_  = nullptr;
+    int32_t* d_tree_depth_  = nullptr;
+    int32_t* d_tree_slots_  = nullptr;
     float* d_attn_partial_  = nullptr;
     float* d_x_             = nullptr;
     float* d_x_norm_      = nullptr;
@@ -333,6 +344,15 @@ private:
     int verify_graph_b_                = 0;
     float* verify_topk_taps_           = nullptr;
     int verify_topk_b_                 = 0;
+    cudaGraphExec_t verify_tree_graph_      = nullptr;
+    cudaGraphExec_t verify_topk_tree_graph_ = nullptr;
+    float* verify_tree_graph_taps_          = nullptr;
+    int verify_tree_graph_b_                = 0;
+    float* verify_topk_tree_taps_           = nullptr;
+    int verify_topk_tree_b_                 = 0;
+    bool tree_mode_                         = false;
+    bool verify_tree_active_                = false;
+    bool tree_tables_uploaded_              = false;
     cudaGraphExec_t batched_graphs_[17] = {};
 
     bool enable_photon_     = false;
