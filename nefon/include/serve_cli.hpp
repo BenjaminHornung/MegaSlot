@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "http_server.hpp"
 #include "hyperfold_config.hpp"
+#include "json.hpp"
 #if defined(_WIN32)
 #include "win_compat.hpp"
 #endif
@@ -21,6 +23,10 @@ struct ServeCliOptions {
     ServerConfig scfg;
     bool show_help = false;
     bool show_version = false;
+    bool run_doctor = false;
+    std::string config_path;
+    std::string preset;                 // "", "balanced", "long-context", "low-vram", "auto"
+    bool kv_cache_explicit = false;
     std::vector<std::string> unknown_flags;
 
     // User-selectable optimization & PHOTON path overrides (CLI flags take precedence over env vars)
@@ -128,8 +134,81 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     }
 }
 
+inline void apply_serve_config_json(const nlohmann::json& j, ServeCliOptions& opt) {
+    if (!j.is_object()) throw std::invalid_argument("--config JSON root must be an object");
+    if (j.contains("model") && j["model"].is_string()) opt.model_dir = j["model"].get<std::string>();
+    if (j.contains("model_id") && j["model_id"].is_string()) opt.scfg.model_id = j["model_id"].get<std::string>();
+    else if (j.contains("alias") && j["alias"].is_string()) opt.scfg.model_id = j["alias"].get<std::string>();
+    if (j.contains("host") && j["host"].is_string()) opt.scfg.host = j["host"].get<std::string>();
+    if (j.contains("port") && j["port"].is_number_integer()) opt.scfg.port = j["port"].get<int>();
+    if (j.contains("device") && j["device"].is_number_integer()) {
+        opt.ecfg.device_id = j["device"].get<int>();
+        opt.scfg.device_id = opt.ecfg.device_id;
+    }
+    if (j.contains("preset") && j["preset"].is_string()) opt.preset = j["preset"].get<std::string>();
+    if (j.contains("prefill_profile") && j["prefill_profile"].is_string()) {
+        opt.prefill_profile = j["prefill_profile"].get<std::string>();
+    }
+    const std::string kv_key = j.contains("kv_cache") ? "kv_cache" : (j.contains("kv") ? "kv" : "");
+    if (!kv_key.empty() && j[kv_key].is_string()) {
+        opt.ecfg.kv_cache_mode = j[kv_key].get<std::string>();
+        opt.kv_cache_explicit = true;
+    }
+    if (j.contains("max_context") && j["max_context"].is_number_integer()) {
+        opt.scfg.max_context_override = j["max_context"].get<int>();
+    }
+    if (j.contains("max_batch") && j["max_batch"].is_number_integer()) {
+        opt.ecfg.max_batch_slots = std::clamp(j["max_batch"].get<int>(), 1, 32);
+    }
+    if (j.contains("lora") && j["lora"].is_string()) opt.ecfg.lora_dir = j["lora"].get<std::string>();
+    if (j.contains("lora_scale") && j["lora_scale"].is_number()) opt.ecfg.lora_scale = j["lora_scale"].get<float>();
+    if (j.contains("web_tools") && j["web_tools"].is_boolean()) {
+        const bool wt = j["web_tools"].get<bool>();
+        opt.scfg.web_fetch_enabled = wt;
+        opt.scfg.web_search_enabled = wt;
+    }
+    if (j.contains("think_budget") && j["think_budget"].is_number_integer()) {
+        opt.scfg.think_budget = j["think_budget"].get<int>();
+    }
+}
+
+inline void apply_serve_preset(ServeCliOptions& opt, double detected_vram_gib = 0.0) {
+    std::string p = opt.preset;
+    if (p.empty()) return;
+    if (p == "auto") {
+        if (detected_vram_gib > 0.0 && detected_vram_gib <= 17.5) p = "low-vram";
+        else p = "balanced";
+    }
+    if (p == "low-vram") {
+        if (opt.prefill_profile.empty()) opt.prefill_profile = "photon-dsa";
+        if (!opt.kv_cache_explicit) opt.ecfg.kv_cache_mode = "kvarn-k4v4";
+        if (opt.scfg.max_context_override <= 0) opt.scfg.max_context_override = 131072;
+    } else if (p == "balanced") {
+        if (opt.prefill_profile.empty()) opt.prefill_profile = "photon-dsa";
+        if (!opt.kv_cache_explicit) opt.ecfg.kv_cache_mode = "int8";
+    } else if (p == "long-context") {
+        if (opt.prefill_profile.empty()) opt.prefill_profile = "photon-dsa";
+        if (!opt.kv_cache_explicit) opt.ecfg.kv_cache_mode = "kvarn-k4v4";
+        if (opt.scfg.max_context_override <= 0) opt.scfg.max_context_override = 524288;
+    } else {
+        throw std::invalid_argument("--preset must be one of: balanced, long-context, low-vram, auto");
+    }
+}
+
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
     ServeCliOptions opt;
+    // Pre-pass for --config so explicit CLI flags always override config file entries.
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--config") {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for --config");
+            opt.config_path = argv[++i];
+            std::ifstream cf(opt.config_path);
+            if (!cf) throw std::invalid_argument("cannot open --config file: " + opt.config_path);
+            nlohmann::json j = nlohmann::json::parse(cf);
+            apply_serve_config_json(j, opt);
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -139,6 +218,17 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         if (a == "--version") {
             opt.show_version = true;
             return opt;
+        }
+        else if (a == "--doctor") {
+            opt.run_doctor = true;
+            return opt;
+        }
+        else if (a == "--config") { (void)next(); }
+        else if (a == "--preset") {
+            std::string p = next();
+            if (p != "balanced" && p != "long-context" && p != "low-vram" && p != "auto")
+                throw std::invalid_argument("--preset must be one of: balanced, long-context, low-vram, auto");
+            opt.preset = p;
         }
         else if (a == "--model" || a == "-m") opt.model_dir = next();
         else if (a == "--host") opt.scfg.host = next();
@@ -352,6 +442,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
                 throw std::invalid_argument("--kv-cache must be int8, kvarn-k4v2, or kvarn-k4v4");
             }
             opt.ecfg.kv_cache_mode = v;
+            opt.kv_cache_explicit = true;
         }
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
@@ -370,6 +461,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         if (opt.ecfg.vram_kv_cap_override <= 0) opt.ecfg.vram_kv_cap_override = 2048;
         if (opt.ecfg.t2_cache_blks < 0) opt.ecfg.t2_cache_blks = 12288;
     }
+    if (!opt.preset.empty() && opt.preset != "auto") {
+        apply_serve_preset(opt);
+    }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
@@ -379,7 +473,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
 }
 
 inline void print_serve_usage() {
-    std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
+    std::printf("Usage: nefon-serve [--config <file.json>] [--preset <balanced|long-context|low-vram|auto>] [--doctor] --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "

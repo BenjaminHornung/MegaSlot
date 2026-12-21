@@ -1062,6 +1062,28 @@ int main() {
         check(m2.try_splice_tail(30, 6, sblk, 4) && sblk[2] == 50 && sblk[5] == 80,
               "NgramDraftMatcher splices tail when 3-gram + d1 match");
     }
+    {
+        ServeCliOptions p_low;
+        p_low.preset = "auto";
+        apply_serve_preset(p_low, /*detected_vram_gib=*/16.0);
+        check(p_low.ecfg.kv_cache_mode == "kvarn-k4v4" && p_low.scfg.max_context_override == 131072,
+              "CLI --preset auto on 16GB selects low-vram defaults");
+
+        ServeCliOptions p_lc;
+        p_lc.preset = "long-context";
+        apply_serve_preset(p_lc, 24.0);
+        check(p_lc.ecfg.kv_cache_mode == "kvarn-k4v4" && p_lc.prefill_profile == "photon-dsa" &&
+                  p_lc.scfg.max_context_override == 524288,
+              "CLI --preset long-context selects kvarn-k4v4 + 512K");
+
+        ServeCliOptions cfg_opt;
+        const json cfg = json::parse(R"({"model":"/tmp/m","alias":"my-model","port":9001,"preset":"balanced"})");
+        apply_serve_config_json(cfg, cfg_opt);
+        apply_serve_preset(cfg_opt, 24.0);
+        check(cfg_opt.model_dir == "/tmp/m" && cfg_opt.scfg.model_id == "my-model" &&
+                  cfg_opt.scfg.port == 9001 && cfg_opt.ecfg.kv_cache_mode == "int8",
+              "apply_serve_config_json + balanced preset populates ServeCliOptions");
+    }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

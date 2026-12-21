@@ -114,6 +114,30 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!opt.preset.empty()) {
+        double detected_vram_gib = 0.0;
+        if (opt.preset == "auto") {
+            size_t free_b = 0, tot_b = 0;
+            if (cudaSetDevice(opt.ecfg.device_id) == cudaSuccess &&
+                cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && tot_b > 0) {
+                detected_vram_gib = static_cast<double>(tot_b) / (1024.0 * 1024.0 * 1024.0);
+            }
+        }
+        const std::string requested_preset = opt.preset;
+        apply_serve_preset(opt, detected_vram_gib);
+        const std::string resolved_preset =
+            (requested_preset == "auto")
+                ? ((detected_vram_gib > 0.0 && detected_vram_gib <= 17.5) ? "low-vram" : "balanced")
+                : requested_preset;
+        if (!resolved_preset.empty()) {
+            std::fprintf(stderr, "[nefon-serve] Applied preset '%s'", resolved_preset.c_str());
+            if (requested_preset == "auto" && detected_vram_gib > 0.0) {
+                std::fprintf(stderr, " (auto-detected %.1f GiB VRAM)", detected_vram_gib);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+
     apply_serve_cli_env(opt);
 
     try {
