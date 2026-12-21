@@ -198,7 +198,7 @@ void test_dense_exl3_linear() {
         w.out_features = N;
         w.bits = bits;
 
-        for (int M : {1, 4}) {
+        for (int M : {1, 2, 3, 4, 5, 6, 7}) {
             DeviceBuffer<half> d_x(static_cast<size_t>(M) * K);
             fill_f16(d_x.ptr, static_cast<size_t>(M) * K,
                      131u + static_cast<uint32_t>(bits * 10 + M), 0.25f);
@@ -327,7 +327,7 @@ void test_moe_decode_verify() {
 
     DeviceBuffer<uint8_t> d_scratch(96ULL << 20);
 
-    for (int M : {1, 4}) {
+    for (int M : {1, 2, 3, 4, 5, 6, 7}) {
         DeviceBuffer<half> d_x(static_cast<size_t>(M) * H);
         fill_f16(d_x.ptr, static_cast<size_t>(M) * H, 231u + static_cast<uint32_t>(M), 0.25f);
 
@@ -382,7 +382,7 @@ void test_hc_mixer_i8() {
 
     DeviceBuffer<uint8_t> d_scratch(16ULL << 20);
 
-    for (int M : {1, 4}) {
+    for (int M : {1, 2, 3, 4, 5, 6, 7}) {
         const size_t stream_count = static_cast<size_t>(M) * 4 * D;
         DeviceBuffer<float> d_streams0(stream_count);
         DeviceBuffer<float> d_streams1(stream_count);

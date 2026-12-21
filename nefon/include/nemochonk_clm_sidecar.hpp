@@ -281,10 +281,13 @@ public:
 
     // Ingests ONLY committed tokens into Tier-1 hot RAM table.
     // Sliding suffixes of length {4, 6, 8, 12} -> next up to 6 tokens.
+    // `first_target_idx` (P2-12): skip target positions < first_target_idx so
+    // prompt prefix tokens provide n-gram context without recording prompt->prompt continuations.
     void record_committed_tokens(
         const int32_t* tokens,
         size_t count,
-        uint8_t scope_id = 0);
+        uint8_t scope_id = 0,
+        size_t first_target_idx = 0);
 
     // Updates saturating spec_hits / spec_accepts (promotes cold Tier-2 hit if needed).
     bool record_draft_outcome(

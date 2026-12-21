@@ -550,7 +550,7 @@ void wide_res_read_rmsnorm_kernel(
     __shared__ float s_red[8];
 
     if (tid < num_res && tid < 32) {
-        s_r[tid] = sigmoid_safe(ld_weight<true>(read_logit + tid));
+        s_r[tid] = sigmoid_safe(ld_weight<false>(read_logit + tid));
     }
     __syncthreads();
 
@@ -604,7 +604,7 @@ void wide_res_read_rmsnorm_kernel(
             }
         }
         ++reg_idx;
-        const float w = norm_w ? ld_weight<true>(norm_w + d) : 1.0f;
+        const float w = norm_w ? ld_weight<false>(norm_w + d) : 1.0f;
         dst[d] = mix * inv * w;
     }
 }
@@ -626,8 +626,8 @@ void wide_res_write_kernel(
     __shared__ float s_ret[32];
     if (threadIdx.x < static_cast<unsigned int>(num_res) && threadIdx.x < 32u) {
         const int s = static_cast<int>(threadIdx.x);
-        s_w[s] = 2.0f * sigmoid_safe(ld_weight<true>(write_logit + s));
-        s_ret[s] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<true>(retention_logit + s));
+        s_w[s] = 2.0f * sigmoid_safe(ld_weight<false>(write_logit + s));
+        s_ret[s] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + s));
     }
     __syncthreads();
 
@@ -680,11 +680,11 @@ void wide_res_write_and_dual_read_rmsnorm_kernel(
     __shared__ float s_red2[8];
 
     if (tid < num_res && tid < 32) {
-        s_w[tid]   = 2.0f * sigmoid_safe(ld_weight<true>(write_logit + tid));
-        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<true>(retention_logit + tid));
-        s_r1[tid]  = sigmoid_safe(ld_weight<true>(read_logit1 + tid));
+        s_w[tid]   = 2.0f * sigmoid_safe(ld_weight<false>(write_logit + tid));
+        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + tid));
+        s_r1[tid]  = sigmoid_safe(ld_weight<false>(read_logit1 + tid));
         if (has_out2) {
-            s_r2[tid] = sigmoid_safe(ld_weight<true>(read_logit2 + tid));
+            s_r2[tid] = sigmoid_safe(ld_weight<false>(read_logit2 + tid));
         }
     }
     __syncthreads();
@@ -1069,10 +1069,10 @@ void wide_res_write_decensor_and_dual_read_rmsnorm_kernel(
     __shared__ float s_coeff[MAX_DEC_K];
 
     if (tid < num_res && tid < 32) {
-        s_w[tid]   = 2.0f * sigmoid_safe(ld_weight<true>(write_logit + tid));
-        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<true>(retention_logit + tid));
-        if (has_out1) s_r1[tid] = sigmoid_safe(ld_weight<true>(read_logit1 + tid));
-        if (has_out2) s_r2[tid] = sigmoid_safe(ld_weight<true>(read_logit2 + tid));
+        s_w[tid]   = 2.0f * sigmoid_safe(ld_weight<false>(write_logit + tid));
+        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + tid));
+        if (has_out1) s_r1[tid] = sigmoid_safe(ld_weight<false>(read_logit1 + tid));
+        if (has_out2) s_r2[tid] = sigmoid_safe(ld_weight<false>(read_logit2 + tid));
     }
     __syncthreads();
 

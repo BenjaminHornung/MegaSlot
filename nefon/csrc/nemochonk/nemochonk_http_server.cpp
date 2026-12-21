@@ -1,4 +1,5 @@
 #include "nemochonk_http_server.hpp"
+#include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
@@ -688,7 +689,9 @@ public:
     int query_tail(const std::vector<int64_t>& history,
                    const int64_t* tail, int tail_len,
                    int max_end_pos, int max_draft,
-                   int32_t* out_draft, int min_ng = 3) const {
+                   int32_t* out_draft, int min_ng = 3,
+                   int* out_matched_len = nullptr) const {
+        if (out_matched_len) *out_matched_len = 0;
         const int n_hist = static_cast<int>(history.size());
         if (tail_len < min_ng || max_draft <= 0 || n_hist < min_ng + 1) return 0;
         const int limit = std::min(max_end_pos, n_hist - 1);
@@ -729,6 +732,7 @@ public:
         for (int k = 0; k < avail; ++k) {
             out_draft[k] = static_cast<int32_t>(history[static_cast<size_t>(best_p + 1 + k)]);
         }
+        if (out_matched_len) *out_matched_len = best_ng;
         return avail;
     }
 
@@ -1089,6 +1093,10 @@ NemoChonkHttpServer::NemoChonkHttpServer(
         if (ccfg.vocab_size == 0 && engine_.is_initialized()) {
             ccfg.vocab_size = static_cast<uint32_t>(std::max(0, engine_.config().vocab_size));
         }
+        if (engine_.is_initialized()) {
+            // P1-3: Use weights+tokenizer-only fingerprint so KV/state/decensor changes don't invalidate .clm.
+            ccfg.model_hash64 = engine_.weights_tokenizer_fp();
+        }
         clm_ = std::make_unique<ClmSidecar>(ccfg);
         clm_denylist_ = build_clm_control_denylist(tok_);
         if (!cfg_.clm_cold_path.empty()) {
@@ -1103,14 +1111,60 @@ NemoChonkHttpServer::NemoChonkHttpServer(
             if (std::filesystem::exists(cfg_.clm_path, ec) && !ec) {
                 std::string err;
                 if (!clm_->load_tier1(cfg_.clm_path, &err)) {
-                    std::fprintf(stderr, "[NemoChonkServer] Warning: failed to load CLM Tier-1 (%s): %s\n",
-                                 cfg_.clm_path.c_str(), err.c_str());
+                    // P1-3 + R1: Never silently overwrite an existing .clm file (or an earlier .bak) on load failure/mismatch.
+                    std::string bak_suffix = ".bak";
+                    {
+                        std::ifstream hdr_in(cfg_.clm_path, std::ios::binary);
+                        ClmHeader old_hdr{};
+                        if (hdr_in.read(reinterpret_cast<char*>(&old_hdr), sizeof(old_hdr)) &&
+                            std::memcmp(old_hdr.magic, kClmMagic, sizeof(kClmMagic)) == 0 &&
+                            old_hdr.model_hash64 != 0) {
+                            char hbuf[24];
+                            std::snprintf(hbuf, sizeof(hbuf), ".bak.%016llx",
+                                          static_cast<unsigned long long>(old_hdr.model_hash64));
+                            bak_suffix = hbuf;
+                        }
+                    }
+                    std::string bak_path = cfg_.clm_path + bak_suffix;
+                    std::error_code eec;
+                    if (std::filesystem::exists(bak_path, eec) && !eec) {
+                        const auto ts = static_cast<unsigned long long>(
+                            std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::system_clock::now().time_since_epoch()).count());
+                        bak_path += "." + std::to_string(ts);
+                    }
+                    std::error_code rec;
+                    if (std::filesystem::exists(bak_path, eec) && !eec) {
+                        clm_save_disabled_ = true;
+                        std::fprintf(stderr,
+                            "[NemoChonkServer] Warning: failed to load CLM Tier-1 (%s): %s; "
+                            "backup target %s already exists; disabling CLM saves to preserve file!\n",
+                            cfg_.clm_path.c_str(), err.c_str(), bak_path.c_str());
+                    } else {
+                        std::filesystem::rename(cfg_.clm_path, bak_path, rec);
+                        if (rec) {
+                            clm_save_disabled_ = true;
+                            std::fprintf(stderr,
+                                "[NemoChonkServer] Warning: failed to load CLM Tier-1 (%s): %s; "
+                                "rename to %s failed (%s); disabling CLM saves to preserve file!\n",
+                                cfg_.clm_path.c_str(), err.c_str(), bak_path.c_str(), rec.message().c_str());
+                        } else {
+                            std::fprintf(stderr,
+                                "[NemoChonkServer] Warning: failed to load CLM Tier-1 (%s): %s; "
+                                "backed up existing file to %s.\n",
+                                cfg_.clm_path.c_str(), err.c_str(), bak_path.c_str());
+                        }
+                    }
                 }
             }
         }
+        if (!cfg_.clm_path.empty() && !clm_save_disabled_) {
+            start_clm_save_worker();
+        }
         std::fprintf(stdout,
-                     "[NemoChonkServer] CLM sidecar ready (tier1=%zu, tier2=%zu, spec=%s, residual=%s, autosave=%d, denylist=%zu)\n",
+                     "[NemoChonkServer] CLM sidecar ready (tier1=%zu, tier2=%zu, hash=%016llx, spec=%s, residual=%s, autosave=%d, denylist=%zu)\n",
                      clm_->tier1_size(), clm_->tier2_size(),
+                     static_cast<unsigned long long>(ccfg.model_hash64),
                      cfg_.clm_spec_enabled ? "on" : "off",
                      cfg_.clm_residual_enabled ? "on" : "off",
                      std::max(1, cfg_.clm_autosave_every),
@@ -1121,6 +1175,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
 
 NemoChonkHttpServer::~NemoChonkHttpServer() {
     stop();
+    stop_clm_save_worker();
     const bool need_session = !session_file_.empty() && engine_.is_initialized();
     const bool need_clm = (clm_ != nullptr) && !cfg_.clm_path.empty() && !clm_saved_on_stop_.load(std::memory_order_relaxed);
     if (need_session || need_clm) {
@@ -1132,8 +1187,58 @@ NemoChonkHttpServer::~NemoChonkHttpServer() {
     }
 }
 
+void NemoChonkHttpServer::start_clm_save_worker() {
+    if (!clm_ || cfg_.clm_path.empty() || clm_save_disabled_ || clm_save_thread_.joinable()) return;
+    clm_save_stop_ = false;
+    clm_save_pending_ = false;
+    clm_save_thread_ = std::thread([this]() {
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(clm_save_mtx_);
+                clm_save_cv_.wait(lk, [this]() { return clm_save_stop_ || clm_save_pending_; });
+                if (clm_save_stop_ && !clm_save_pending_) break;
+                clm_save_pending_ = false;
+            }
+            if (clm_ && !cfg_.clm_path.empty() && !clm_save_disabled_) {
+                try {
+                    std::string clm_err;
+                    if (!clm_->save_tier1_atomic(cfg_.clm_path, &clm_err)) {
+                        std::fprintf(stderr, "[NemoChonkServer] Async CLM autosave failed (%s): %s\n",
+                                     cfg_.clm_path.c_str(), clm_err.c_str());
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[NemoChonkServer] Async CLM autosave exception (%s): %s\n",
+                                 cfg_.clm_path.c_str(), e.what());
+                } catch (...) {
+                    std::fprintf(stderr, "[NemoChonkServer] Async CLM autosave unknown exception (%s)\n",
+                                 cfg_.clm_path.c_str());
+                }
+            }
+        }
+    });
+}
+
+void NemoChonkHttpServer::stop_clm_save_worker() {
+    if (!clm_save_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(clm_save_mtx_);
+        clm_save_stop_ = true;
+    }
+    clm_save_cv_.notify_all();
+    clm_save_thread_.join();
+}
+
+void NemoChonkHttpServer::trigger_clm_async_save() {
+    if (!clm_ || cfg_.clm_path.empty() || clm_save_disabled_ || !clm_save_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(clm_save_mtx_);
+        clm_save_pending_ = true;
+    }
+    clm_save_cv_.notify_one();
+}
+
 void NemoChonkHttpServer::save_clm_tier1_on_shutdown() {
-    if (!clm_ || cfg_.clm_path.empty()) return;
+    if (!clm_ || cfg_.clm_path.empty() || clm_save_disabled_) return;
     if (clm_saved_on_stop_.exchange(true, std::memory_order_acq_rel)) return;
     std::string err;
     if (!clm_->save_tier1_atomic(cfg_.clm_path, &err)) {
@@ -1695,6 +1800,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         ? std::min(std::max(mtp_draft_k_, adaedl_max_k), eng_vcap_cfg)
         : std::max(mtp_draft_k_, adaedl_max_k);
     const bool can_gaad = gaad.enabled();
+    const bool use_evict_planner = []() {
+        const char* s = std::getenv("NEFON_NEMOCHONK_EVICT_PLANNER");
+        if (!s || !s[0]) return true;
+        return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
+    }();
+    // P2-4: Reuse server-level planner so learned hardware costs persist across requests.
+    evict_planner_.reset_session();
+    auto& evict_planner = evict_planner_;
 
     PromptSuffixIndex suffix_idx;
     if (can_ngram) {
@@ -1812,12 +1925,18 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 rctx, rlen, params.clm_scope_id, think_budget.in_think, clm_denylist_);
         }
 
+        bool ran_mtp_this_step = false;
         if (!force_tool.active() && !step_grammar && !clm_residual_here &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
             int32_t draft_buf[kMaxSpecDraft] = {};
             int dk = 0;
             bool used_gaad = false;
             bool clm_draft_used = false;
+            bool used_hybrid_ext = false;
+            int mtp_pre_ext_dk = 0;
+            DraftSource chosen_src = DraftSource::None;
+            bool chosen_is_probe = false;
+            double chosen_draft_ms = 0.0;
             int32_t clm_last_suffix[kClmSpecMaxSuffixLen] = {};
             size_t clm_last_suffix_len = 0;
             uint8_t clm_last_scope = params.clm_scope_id;
@@ -1829,100 +1948,256 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             const int tail_n = std::min(6, n_hist);
             const int64_t* tail_ptr = (tail_n > 0) ? (history.data() + (n_hist - tail_n)) : nullptr;
 
-            if (ngram_before_mtp && max_dk >= 2 && tail_n >= 4) {
-                // O(1) 4..6-gram lookup across the ENTIRE 256K prompt+history skips MTP MoE passes at zero cost!
-                dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6), draft_buf, /*min_ng=*/4);
-                dk = trim_draft_barrier(draft_buf, dk);
-            }
-            if (dk < 2 && can_clm_spec && max_dk >= 2 && n_hist >= static_cast<int>(kClmSpecMinSuffixLen)) {
-                int32_t clm_ctx[kClmSpecMaxSuffixLen] = {};
-                const size_t clm_ctx_len = std::min<size_t>(kClmSpecMaxSuffixLen, static_cast<size_t>(n_hist));
-                const size_t clm_base = static_cast<size_t>(n_hist) - clm_ctx_len;
-                for (size_t i = 0; i < clm_ctx_len; ++i) {
-                    clm_ctx[i] = static_cast<int32_t>(history[clm_base + i]);
+            if (use_evict_planner) {
+                // C2: Query BOTH suffix AND .clm candidates, then compare all sources (including MTP,
+                // GAAD, and k=0 pure M=1) using CostBasedDraftPlanner before launching GPU draft work.
+                int32_t suf_buf[kMaxSpecDraft] = {};
+                int suf_dk = 0;
+                int suf_matched_len = 0;
+                DraftSource suf_src = DraftSource::None;
+                if (can_ngram && max_dk >= 2 && tail_n >= 3) {
+                    const int min_ng = (tail_n >= 4) ? 3 : 3;
+                    suf_dk = suffix_idx.query_tail(
+                        history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6),
+                        suf_buf, min_ng, &suf_matched_len);
+                    suf_dk = trim_draft_barrier(suf_buf, suf_dk);
+                    suf_src = suffix_source_for_match_len(suf_matched_len);
                 }
+
                 int32_t clm_buf[kClmMaxSpecLen] = {};
                 int clm_dk = 0;
-                size_t matched_len = 0;
-                uint8_t matched_scope = params.clm_scope_id;
-                const int clm_max_k = std::min({max_dk, static_cast<int>(kClmMaxSpecLen), eff_verify_k});
-                if (clm_->query_suffix_draft(
-                        clm_ctx, clm_ctx_len, params.clm_scope_id, clm_max_k,
-                        clm_buf, clm_dk, /*min_accept_rate=*/0.55f,
-                        &matched_len, &matched_scope) &&
-                    clm_dk > 0) {
-                    clm_dk = trim_draft_barrier(clm_buf, clm_dk);
-                    if (clm_dk > dk && matched_len >= kClmSpecMinSuffixLen && matched_len <= clm_ctx_len) {
-                        for (int i = 0; i < clm_dk; ++i) draft_buf[i] = clm_buf[i];
-                        dk = clm_dk;
-                        clm_draft_used = true;
-                        clm_last_suffix_len = matched_len;
-                        clm_last_scope = matched_scope;
-                        const size_t soff = clm_ctx_len - matched_len;
-                        for (size_t i = 0; i < matched_len; ++i) {
-                            clm_last_suffix[i] = clm_ctx[soff + i];
+                size_t clm_matched_len = 0;
+                uint8_t clm_matched_scope = params.clm_scope_id;
+                int32_t clm_ctx[kClmSpecMaxSuffixLen] = {};
+                size_t clm_ctx_len = 0;
+                if (can_clm_spec && max_dk >= 2 && n_hist >= static_cast<int>(kClmSpecMinSuffixLen)) {
+                    clm_ctx_len = std::min<size_t>(kClmSpecMaxSuffixLen, static_cast<size_t>(n_hist));
+                    const size_t clm_base = static_cast<size_t>(n_hist) - clm_ctx_len;
+                    for (size_t i = 0; i < clm_ctx_len; ++i) {
+                        clm_ctx[i] = static_cast<int32_t>(history[clm_base + i]);
+                    }
+                    const int clm_max_k = std::min({max_dk, static_cast<int>(kClmMaxSpecLen), eff_verify_k});
+                    if (clm_->query_suffix_draft(
+                            clm_ctx, clm_ctx_len, params.clm_scope_id, clm_max_k,
+                            clm_buf, clm_dk, /*min_accept_rate=*/0.55f,
+                            &clm_matched_len, &clm_matched_scope) &&
+                        clm_dk > 0) {
+                        clm_dk = trim_draft_barrier(clm_buf, clm_dk);
+                        if (clm_matched_len < kClmSpecMinSuffixLen || clm_matched_len > clm_ctx_len) {
+                            clm_dk = 0;
+                        }
+                    } else {
+                        clm_dk = 0;
+                    }
+                }
+
+                std::vector<int64_t> gaad_vec;
+                int gaad_dk = 0;
+                if (can_gaad && !think_budget.in_think) {
+                    gaad_vec = gaad.draft(content_tail, max_dk, pos);
+                    if (!gaad_vec.empty()) {
+                        int32_t tmp_gaad[kMaxSpecDraft] = {};
+                        const int gd_n = std::min(max_dk, static_cast<int>(gaad_vec.size()));
+                        for (int i = 0; i < gd_n; ++i) tmp_gaad[i] = static_cast<int32_t>(gaad_vec[static_cast<size_t>(i)]);
+                        gaad_dk = trim_draft_barrier(tmp_gaad, gd_n);
+                    }
+                }
+
+                CostBasedDraftPlanner::Candidate cands[4];
+                int n_cands = 0;
+                if (suf_dk >= 1 && suf_src != DraftSource::None) {
+                    // P2-6: Always include Suffix3 so the planner's probe budget decides.
+                    cands[n_cands++] = {suf_src, suf_dk};
+                }
+                const DraftSource clm_src = (clm_dk >= 1) ? clm_source_for_match_len(clm_matched_len) : DraftSource::None;
+                if (clm_dk >= 1 && clm_src != DraftSource::None) {
+                    // P2-7: Bucket CLM by matched suffix length (Clm4/6/8/12).
+                    cands[n_cands++] = {clm_src, clm_dk};
+                }
+                if (can_mtp) {
+                    cands[n_cands++] = {DraftSource::Mtp, std::min(max_dk, eff_mtp_k)};
+                }
+                if (gaad_dk >= 1) {
+                    cands[n_cands++] = {DraftSource::Gaad, gaad_dk};
+                }
+
+                const auto dec = evict_planner.choose_best(cands, n_cands, /*allow_probe=*/true);
+                chosen_src = dec.source;
+                chosen_is_probe = dec.is_probe;
+
+                if (dec.source == suf_src && suf_dk >= 1 && dec.k >= 1) {
+                    dk = std::min(dec.k, suf_dk);
+                    for (int i = 0; i < dk; ++i) draft_buf[i] = suf_buf[i];
+                } else if (dec.source == clm_src && clm_dk >= 1 && dec.k >= 1) {
+                    dk = std::min(dec.k, clm_dk);
+                    for (int i = 0; i < dk; ++i) draft_buf[i] = clm_buf[i];
+                    clm_draft_used = true;
+                    clm_last_suffix_len = clm_matched_len;
+                    clm_last_scope = clm_matched_scope;
+                    const size_t soff = clm_ctx_len - clm_matched_len;
+                    for (size_t i = 0; i < clm_matched_len; ++i) {
+                        clm_last_suffix[i] = clm_ctx[soff + i];
+                    }
+                } else if (dec.source == DraftSource::Gaad && gaad_dk >= 1 && dec.k >= 1) {
+                    dk = std::min(dec.k, gaad_dk);
+                    for (int i = 0; i < dk; ++i) draft_buf[i] = static_cast<int32_t>(gaad_vec[static_cast<size_t>(i)]);
+                    used_gaad = true;
+                } else if (dec.source == DraftSource::Mtp && can_mtp && dec.k >= 1) {
+                    ran_mtp_this_step = true;
+                    const int mtp_req_k = dec.is_probe ? 1 : std::min({max_dk, eff_mtp_k, dec.k});
+                    const auto dm0 = std::chrono::steady_clock::now();
+                    dk = engine_draft_mtp(engine_, next_tok, pos, mtp_req_k, draft_buf);
+                    const auto dm1 = std::chrono::steady_clock::now();
+                    chosen_draft_ms = std::chrono::duration<double, std::milli>(dm1 - dm0).count();
+
+                    if (early_exit.check_mtp_draft(
+                            think_budget.in_think, think_budget.used,
+                            engine_.last_draft_d0_token(), engine_.last_draft_d0_prob()) &&
+                        next_tok != tok_.think_close_id()) {
+                        const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                        const size_t gen_before = res.gen_ids.size();
+                        if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                            req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                            break;
+                        }
+                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                        early_exit.reset();
+                        continue;
+                    }
+                    if (dk == 0 && early_exit.entropy_think_exit > 0.0f &&
+                        engine_.last_draft_d0_token() >= 0 &&
+                        early_exit.observe_top1_prob(
+                            think_budget.in_think, think_budget.used, engine_.last_draft_d0_prob()) &&
+                        next_tok != tok_.think_close_id()) {
+                        const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                        const size_t gen_before = res.gen_ids.size();
+                        if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                            req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                            break;
+                        }
+                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                        early_exit.reset();
+                        continue;
+                    }
+
+                    const int pre_ext_dk = dk;
+                    dk = trim_draft_barrier(draft_buf, dk);
+                    const bool mtp_hit_barrier = (dk < pre_ext_dk);
+                    mtp_pre_ext_dk = dk;
+                    if (dk == 0) {
+                        // Record abstain cost + failed pos-0 survival so planner adapts quickly on cold prose.
+                        evict_planner.record_draft_only(DraftSource::Mtp, 0, static_cast<float>(chosen_draft_ms), chosen_is_probe);
+                    } else if (!dec.is_probe && !mtp_hit_barrier && suffix_hybrid && dk < std::min(max_dk, 6) && n_hist >= 4) {
+                        int64_t vtail[12];
+                        int vn = 0;
+                        const int keep_h = std::min(6, n_hist);
+                        for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
+                        for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
+                        const int extra_cap = std::min(max_dk, 6) - dk;
+                        int ext_mlen = 0;
+                        const int extra_k = suffix_idx.query_tail(
+                            history, vtail, vn, n_hist - 1, extra_cap, draft_buf + dk, /*min_ng=*/4, &ext_mlen);
+                        if (extra_k > 0 && ext_mlen >= 4 && evict_planner.should_extend_hybrid(dk, extra_k)) {
+                            dk += extra_k;
+                            used_hybrid_ext = true;
                         }
                     }
                 }
-            }
-            if (dk == 0 && can_mtp) {
-                dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, eff_mtp_k), draft_buf);
-                if (early_exit.check_mtp_draft(
-                        think_budget.in_think, think_budget.used,
-                        engine_.last_draft_d0_token(), engine_.last_draft_d0_prob()) &&
-                    next_tok != tok_.think_close_id()) {
-                    const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
-                    const size_t gen_before = res.gen_ids.size();
-                    if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
-                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
-                        break;
+            } else {
+                // Legacy path (NEFON_NEMOCHONK_EVICT_PLANNER=0) for A/B comparison.
+                if (ngram_before_mtp && max_dk >= 2 && tail_n >= 4) {
+                    // O(1) 4..6-gram lookup across the prompt+history (zero draft GPU cost; verify still costs ~1.02 ms/row).
+                    dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6), draft_buf, /*min_ng=*/4);
+                    dk = trim_draft_barrier(draft_buf, dk);
+                }
+                if (dk < 2 && can_clm_spec && max_dk >= 2 && n_hist >= static_cast<int>(kClmSpecMinSuffixLen)) {
+                    int32_t clm_ctx[kClmSpecMaxSuffixLen] = {};
+                    const size_t clm_ctx_len = std::min<size_t>(kClmSpecMaxSuffixLen, static_cast<size_t>(n_hist));
+                    const size_t clm_base = static_cast<size_t>(n_hist) - clm_ctx_len;
+                    for (size_t i = 0; i < clm_ctx_len; ++i) {
+                        clm_ctx[i] = static_cast<int32_t>(history[clm_base + i]);
                     }
-                    req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
-                    early_exit.reset();
-                    continue;
-                }
-                if (dk == 0 && early_exit.entropy_think_exit > 0.0f &&
-                    engine_.last_draft_d0_token() >= 0 &&
-                    early_exit.observe_top1_prob(
-                        think_budget.in_think, think_budget.used, engine_.last_draft_d0_prob()) &&
-                    next_tok != tok_.think_close_id()) {
-                    const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
-                    const size_t gen_before = res.gen_ids.size();
-                    if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
-                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
-                        break;
+                    int32_t clm_buf[kClmMaxSpecLen] = {};
+                    int clm_dk = 0;
+                    size_t matched_len = 0;
+                    uint8_t matched_scope = params.clm_scope_id;
+                    const int clm_max_k = std::min({max_dk, static_cast<int>(kClmMaxSpecLen), eff_verify_k});
+                    if (clm_->query_suffix_draft(
+                            clm_ctx, clm_ctx_len, params.clm_scope_id, clm_max_k,
+                            clm_buf, clm_dk, /*min_accept_rate=*/0.55f,
+                            &matched_len, &matched_scope) &&
+                        clm_dk > 0) {
+                        clm_dk = trim_draft_barrier(clm_buf, clm_dk);
+                        if (clm_dk > dk && matched_len >= kClmSpecMinSuffixLen && matched_len <= clm_ctx_len) {
+                            for (int i = 0; i < clm_dk; ++i) draft_buf[i] = clm_buf[i];
+                            dk = clm_dk;
+                            clm_draft_used = true;
+                            clm_last_suffix_len = matched_len;
+                            clm_last_scope = matched_scope;
+                            const size_t soff = clm_ctx_len - matched_len;
+                            for (size_t i = 0; i < matched_len; ++i) {
+                                clm_last_suffix[i] = clm_ctx[soff + i];
+                            }
+                        }
                     }
-                    req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
-                    early_exit.reset();
-                    continue;
                 }
-                // Phase-barrier before suffix extension so we never extend across [THINK]/[/THINK]/[EOS].
-                const int pre_ext_dk = dk;
-                dk = trim_draft_barrier(draft_buf, dk);
-                const bool mtp_hit_barrier = (dk < pre_ext_dk);
-                // Suffix-Hybrid extension: if MTP drafted dk < 6 tokens and the virtual tail
-                // matches a 4-gram anywhere in the 256K prompt+history, append up to K=6 at ZERO GPU cost!
-                if (!mtp_hit_barrier && suffix_hybrid && dk >= 1 && dk < std::min(max_dk, 6) && n_hist >= 4) {
-                    int64_t vtail[12];
-                    int vn = 0;
-                    const int keep_h = std::min(6, n_hist);
-                    for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
-                    for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
-                    const int extra_cap = std::min(max_dk, 6) - dk;
-                    const int extra_k = suffix_idx.query_tail(
-                        history, vtail, vn, n_hist - 1, extra_cap, draft_buf + dk, /*min_ng=*/4);
-                    dk += extra_k;
+                if (dk == 0 && can_mtp) {
+                    ran_mtp_this_step = true;
+                    dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, eff_mtp_k), draft_buf);
+                    if (early_exit.check_mtp_draft(
+                            think_budget.in_think, think_budget.used,
+                            engine_.last_draft_d0_token(), engine_.last_draft_d0_prob()) &&
+                        next_tok != tok_.think_close_id()) {
+                        const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                        const size_t gen_before = res.gen_ids.size();
+                        if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                            req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                            break;
+                        }
+                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                        early_exit.reset();
+                        continue;
+                    }
+                    if (dk == 0 && early_exit.entropy_think_exit > 0.0f &&
+                        engine_.last_draft_d0_token() >= 0 &&
+                        early_exit.observe_top1_prob(
+                            think_budget.in_think, think_budget.used, engine_.last_draft_d0_prob()) &&
+                        next_tok != tok_.think_close_id()) {
+                        const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                        const size_t gen_before = res.gen_ids.size();
+                        if (!think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                            req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                            break;
+                        }
+                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                        early_exit.reset();
+                        continue;
+                    }
+                    const int pre_ext_dk = dk;
+                    dk = trim_draft_barrier(draft_buf, dk);
+                    const bool mtp_hit_barrier = (dk < pre_ext_dk);
+                    if (!mtp_hit_barrier && suffix_hybrid && dk >= 1 && dk < std::min(max_dk, 6) && n_hist >= 4) {
+                        int64_t vtail[12];
+                        int vn = 0;
+                        const int keep_h = std::min(6, n_hist);
+                        for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
+                        for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
+                        const int extra_cap = std::min(max_dk, 6) - dk;
+                        const int extra_k = suffix_idx.query_tail(
+                            history, vtail, vn, n_hist - 1, extra_cap, draft_buf + dk, /*min_ng=*/4);
+                        dk += extra_k;
+                    }
                 }
-            }
-            if (dk == 0 && can_ngram && max_dk >= 2 && tail_n >= 3) {
-                dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6), draft_buf, /*min_ng=*/3);
-            }
-            if (dk == 0 && can_gaad && !think_budget.in_think) {
-                auto gd = gaad.draft(content_tail, max_dk, pos);
-                if (!gd.empty()) {
-                    dk = std::min(max_dk, static_cast<int>(gd.size()));
-                    for (int i = 0; i < dk; ++i) draft_buf[i] = static_cast<int32_t>(gd[static_cast<size_t>(i)]);
-                    used_gaad = true;
+                if (dk == 0 && can_ngram && max_dk >= 2 && tail_n >= 3) {
+                    dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6), draft_buf, /*min_ng=*/3);
+                }
+                if (dk == 0 && can_gaad && !think_budget.in_think) {
+                    auto gd = gaad.draft(content_tail, max_dk, pos);
+                    if (!gd.empty()) {
+                        dk = std::min(max_dk, static_cast<int>(gd.size()));
+                        for (int i = 0; i < dk; ++i) draft_buf[i] = static_cast<int32_t>(gd[static_cast<size_t>(i)]);
+                        used_gaad = true;
+                    }
                 }
             }
             // Final phase-barrier guard covering every draft source (MTP, suffix, hybrid, n-gram, GAAD).
@@ -1930,6 +2205,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
             if (dk >= 1) {
                 VerifyOut vr{};
+                const auto vt0 = std::chrono::steady_clock::now();
                 if (step_greedy_fast) {
                     vr = engine_verify_draft(
                         engine_, next_tok, draft_buf, dk, pos, /*return_logits=*/false);
@@ -1942,6 +2218,25 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     vr.n_accepted = std::clamp(svr.accepted, 0, dk);
                     for (int i = 0; i < vr.n_accepted; ++i) vr.accepted[i] = draft_buf[i];
                     vr.next_tok = svr.next_token;
+                }
+                const auto vt1 = std::chrono::steady_clock::now();
+                const double verify_ms = std::chrono::duration<double, std::milli>(vt1 - vt0).count();
+
+                // C3: Record EVERY (drafted, accepted) outcome including 0-accepted rounds!
+                if (use_evict_planner && chosen_src != DraftSource::None) {
+                    if (used_hybrid_ext && mtp_pre_ext_dk > 0 && dk > mtp_pre_ext_dk) {
+                        // P1-2: verify_ms covers the full extended draft dk, NOT mtp_pre_ext_dk!
+                        // Pass -1.0f for Mtp so verify_cost[mtp_pre_ext_dk] is never poisoned.
+                        evict_planner.record_outcome(
+                            DraftSource::Mtp, mtp_pre_ext_dk, std::min(vr.n_accepted, mtp_pre_ext_dk),
+                            static_cast<float>(chosen_draft_ms), -1.0f, chosen_is_probe);
+                        evict_planner.record_outcome(
+                            DraftSource::Hybrid, dk, vr.n_accepted, 0.0f, static_cast<float>(verify_ms), false);
+                    } else {
+                        evict_planner.record_outcome(
+                            chosen_src, dk, vr.n_accepted,
+                            static_cast<float>(chosen_draft_ms), static_cast<float>(verify_ms), chosen_is_probe);
+                    }
                 }
                 if (used_gaad) {
                     gaad.observe(pos, vr.n_accepted);
@@ -1956,6 +2251,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         clm_last_suffix, clm_last_suffix_len, clm_last_scope, clm_acc);
                 }
 
+                auto rollback_verify_to = [&](int keep_drafts) {
+                    if (!engine_.rollback_last_verify(keep_drafts)) {
+                        engine_.truncate_to(pos + 1 + keep_drafts);
+                    }
+                };
                 bool done = false;
                 int consumed = 0;
                 bool mid_burst_stop = false;
@@ -1968,7 +2268,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         persistent_ctrl.should_intercept(think_budget.in_think, acc_tok, max_new - emitted)) {
                         // Fallback only for unexpected mid-burst interruptions: normal phase-barrier
                         // drafting prevents [/THINK] from entering the draft batch in the first place.
-                        engine_.truncate_to(pos + 1 + consumed);
+                        rollback_verify_to(consumed);
                         persistent_intercepted = true;
                         mid_burst_stop = true;
                         break;
@@ -1982,7 +2282,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     ++consumed;
                     if (persistent_enabled &&
                         persistent_ctrl.should_force_close_mid_think(think_budget.in_think)) {
-                        engine_.truncate_to(pos + consumed);
+                        rollback_verify_to(std::max(0, consumed - 1));
                         next_tok = acc_tok;
                         persistent_mid_close = true;
                         mid_burst_stop = true;
@@ -1993,7 +2293,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     if (think_budget.due() || force_tool.due() || grammar_just_turned_on || nowait_just_turned_off) {
                         // Roll back so vr.accepted[i] (just emitted) is pending evaluation,
                         // guaranteeing exact post-[/THINK] grammar masking / zero-bias re-sampling.
-                        engine_.truncate_to(pos + consumed);
+                        rollback_verify_to(std::max(0, consumed - 1));
                         next_tok = acc_tok;
                         reeval_boundary_m1 = (!think_budget.due() && !force_tool.due());
                         done = false;
@@ -2011,7 +2311,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 if (done) {
                     const int target_len = pos + 1 + consumed;
                     if (engine_.current_seq_len() > target_len) {
-                        engine_.truncate_to(target_len);
+                        rollback_verify_to(consumed);
                     }
                     break;
                 }
@@ -2084,9 +2384,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
         // Standard M=1 step (zero-D2H greedy argmax fast-path, GPU sampler, OR grammar-masked host sample)
         ++req_m1_steps;
+        const auto m1_t0 = std::chrono::steady_clock::now();
+        // P2-8: Observe M=1 top-1 probability whenever MTP did not run this step (e.g. planner picked k=0).
         const bool need_m1_top1 =
             early_exit.entropy_think_exit > 0.0f &&
-            !can_mtp &&
+            !ran_mtp_this_step &&
             early_exit.eligible(think_budget.in_think, think_budget.used);
         bool clm_eval_ran = false;
         bool clm_override_fired = false;
@@ -2163,6 +2465,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 next_tok, pos,
                 make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit)));
         }
+        if (use_evict_planner && !clm_eval_ran && !step_grammar) {
+            // P2-4: Skip host-sampling grammar/CLM-residual steps so they don't skew T_m1.
+            const auto m1_t1 = std::chrono::steady_clock::now();
+            const double m1_ms = std::chrono::duration<double, std::milli>(m1_t1 - m1_t0).count();
+            evict_planner.record_m1(static_cast<float>(m1_ms));
+        }
         if (need_m1_top1 && !clm_eval_ran) {
             const float p1 = engine_.last_logits_top1_prob();
             if (p1 >= 0.0f &&
@@ -2187,20 +2495,24 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         (void)engine_.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), params.cache_breakpoints);
     }
     if (clm_ && cfg_.clm_spec_enabled && res.gen_ids.size() >= 6) {
-        std::vector<int32_t> gen_ids32(res.gen_ids.size());
-        for (size_t i = 0; i < res.gen_ids.size(); ++i) {
-            gen_ids32[i] = static_cast<int32_t>(res.gen_ids[i]);
+        // C4: Include last 12 prompt tokens as n-gram context so matches span the prompt boundary.
+        const size_t p_ctx = std::min<size_t>(12u, prompt_ids.size());
+        const size_t p_off = prompt_ids.size() - p_ctx;
+        std::vector<int32_t> rec_ids32;
+        rec_ids32.reserve(p_ctx + res.gen_ids.size());
+        for (size_t i = 0; i < p_ctx; ++i) {
+            rec_ids32.push_back(static_cast<int32_t>(prompt_ids[p_off + i]));
         }
-        clm_->record_committed_tokens(gen_ids32.data(), gen_ids32.size(), params.clm_scope_id);
-        if (!cfg_.clm_path.empty()) {
+        for (size_t i = 0; i < res.gen_ids.size(); ++i) {
+            rec_ids32.push_back(static_cast<int32_t>(res.gen_ids[i]));
+        }
+        // P2-12: Pass first_target_idx=p_ctx so prompt tokens act as context only (no prompt->prompt records).
+        clm_->record_committed_tokens(rec_ids32.data(), rec_ids32.size(), params.clm_scope_id, p_ctx);
+        if (!cfg_.clm_path.empty() && !clm_save_disabled_) {
             const int save_every = std::max(1, cfg_.clm_autosave_every);
             if (clm_requests_since_save_.fetch_add(1, std::memory_order_relaxed) + 1 >= save_every) {
                 clm_requests_since_save_.store(0, std::memory_order_relaxed);
-                std::string clm_err;
-                if (!clm_->save_tier1_atomic(cfg_.clm_path, &clm_err)) {
-                    std::fprintf(stderr, "[NemoChonkServer] CLM autosave failed (%s): %s\n",
-                                 cfg_.clm_path.c_str(), clm_err.c_str());
-                }
+                trigger_clm_async_save();
             }
         }
     }
@@ -2208,6 +2520,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     res.spec_verified = req_spec_verified;
     res.spec_accepted = req_spec_accepted;
     res.spec_consumed = req_spec_consumed;
+    res.mean_draft_k = (req_spec_steps > 0)
+        ? (static_cast<double>(req_spec_verified) / static_cast<double>(req_spec_steps))
+        : 0.0;
     res.injected_tokens = req_injected_tokens;
     res.m1_steps = req_m1_steps;
     res.reasoning_tokens = think_budget.used;
@@ -3044,6 +3359,8 @@ void NemoChonkHttpServer::run() {
                     {"tokens_per_second", tps},
                     {"predicted_per_second", tps},
                     {"spec_steps", gres.spec_steps},
+                    {"spec_rounds", gres.spec_steps},
+                    {"mean_draft_k", gres.mean_draft_k},
                     {"spec_verified", gres.spec_verified},
                     {"spec_accepted", gres.spec_accepted},
                     {"spec_consumed", gres.spec_consumed},
@@ -3196,6 +3513,8 @@ void NemoChonkHttpServer::run() {
                             {"tokens_per_second", tps},
                             {"predicted_per_second", tps},
                             {"spec_steps", gres.spec_steps},
+                            {"spec_rounds", gres.spec_steps},
+                            {"mean_draft_k", gres.mean_draft_k},
                             {"spec_verified", gres.spec_verified},
                             {"spec_accepted", gres.spec_accepted},
                             {"spec_consumed", gres.spec_consumed},
@@ -3636,7 +3955,9 @@ void NemoChonkHttpServer::run() {
     std::fflush(stdout);
     svr.listen(cfg_.host, cfg_.port);
     svr_ptr_ = nullptr;
-    if (clm_ && !cfg_.clm_path.empty()) {
+    // P2-9: Join autosave worker BEFORE final shutdown save so no race can occur.
+    stop_clm_save_worker();
+    if (clm_ && !cfg_.clm_path.empty() && !clm_save_disabled_) {
         auto lease = turn_gate_.acquire(RequestPriority::High, nullptr, 25, /*allow_after_stop=*/true);
         if (lease) {
             save_clm_tier1_on_shutdown();

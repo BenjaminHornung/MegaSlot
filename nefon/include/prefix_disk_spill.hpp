@@ -70,10 +70,10 @@ public:
     // `model_fp` identifies the model/tokenizer/decensor fingerprint so files from another model
     // revision or decensor config are never cross-loaded.
     bool init(const std::string& dir, size_t max_bytes, size_t kv_payload_bytes, size_t state_payload_bytes,
-              uint32_t kv_layout_tag = 0, uint64_t model_fp = 0);
+              uint32_t kv_layout_tag = 0, uint64_t model_fp = 0, bool scan_siblings = false);
     void release();
-    // Blocks until all queued writes finish. Returns true only if enabled, not stopped,
-    // and zero write/directory-sync errors have occurred.
+    // Blocks until all queued writes finish. Returns true if enabled, not stopped,
+    // and the most recent write/directory-sync succeeded (errors are non-sticky).
     bool flush();
     void clear();
 
@@ -110,6 +110,7 @@ public:
     uint64_t l3_state_hits() const { return l3_state_hits_.load(std::memory_order_relaxed); }
     uint64_t l3_spills() const { return l3_spills_.load(std::memory_order_relaxed); }
     uint64_t write_errors() const noexcept { return write_errors_.load(std::memory_order_relaxed); }
+    bool last_write_ok() const noexcept { return !last_write_failed_.load(std::memory_order_relaxed); }
     std::string last_error() const;
 
 private:
@@ -168,9 +169,12 @@ private:
     bool has_pending_locked(bool is_state, Hash128 hash) const noexcept;
     void enforce_disk_budget_locked();
     void scan_existing();
+    void scan_sibling_fp_dirs();
+    void remove_foreign_file_locked(const std::string& path);
     void release_lock() noexcept;
 
     std::atomic<bool> enabled_{false};
+    bool scan_siblings_ = false;
     std::string dir_;
     std::string kv_dir_;
     std::string st_dir_;
@@ -199,7 +203,15 @@ private:
     std::unordered_map<Hash128, uint64_t, Hash128Hasher> kv_gen_;
     std::unordered_map<Hash128, uint64_t, Hash128Hasher> st_gen_;
     uint64_t next_gen_ = 1;
+    struct ForeignFile {
+        std::string path;
+        uint64_t file_bytes = 0;
+        int64_t mtime_sec = 0;
+    };
     std::unordered_map<std::string, uint64_t> gdn_files_; // path -> size
+    std::vector<ForeignFile> foreign_files_; // other model_fp / layout files counted in budget (A4)
+    uint64_t foreign_bytes_ = 0; // guarded by mtx_
+    uint64_t errors_at_last_flush_ = 0; // guarded by mtx_ (P2-11)
 
     uint64_t epoch_ = 0;
     std::atomic<uint64_t> total_bytes_{0};
@@ -207,6 +219,7 @@ private:
     std::atomic<uint64_t> l3_state_hits_{0};
     std::atomic<uint64_t> l3_spills_{0};
     std::atomic<uint64_t> write_errors_{0};
+    std::atomic<bool> last_write_failed_{false};
     std::string last_error_; // guarded by mtx_
 };
 

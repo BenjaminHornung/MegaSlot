@@ -204,6 +204,9 @@ public:
     void capture_prefix_snapshot();
     void reset_sequence();
     void truncate_to(int new_len);
+    bool rollback_last_verify(int consumed);
+    uint64_t model_fp() const noexcept { return model_fp_; }
+    uint64_t weights_tokenizer_fp() const noexcept { return weights_tokenizer_fp_; }
 
     void eval_prefill(
         const int64_t* tokens,
@@ -416,6 +419,7 @@ private:
         int32_t banned_tok = -2;
         bool dev_emb = false;
         int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
+        bool skip_argmax = false; // true when sampled M=1 reads d_logits_ directly via GPU sampler
         uint64_t last_use = 0;
     };
     static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 6;
@@ -570,8 +574,23 @@ private:
     void save_prefix_boundaries(int old_pos, int new_pos, int ring_base_slot = -1);
     void save_prefix_state_at_slot(const Hash128& h, int prefix_len, int ring_slot);
     int restore_longest_prefix(const int64_t* tokens, int max_restore_tokens);
-    void evict_prefix_kv_if_needed(size_t incoming_bytes);
-    void evict_prefix_state_if_needed(size_t incoming_bytes);
+    struct EvictedKvVictim {
+        Hash128 hash{};
+        std::shared_ptr<std::vector<uint8_t>> data;
+        Hash128 parent_hash{};
+        int block_idx = -1;
+        uint64_t last_use = 0;
+    };
+    struct EvictedStateVictim {
+        Hash128 hash{};
+        std::shared_ptr<std::vector<uint8_t>> state_bytes;
+        int prefix_len = 0;
+        uint64_t last_use = 0;
+    };
+    void evict_prefix_kv_if_needed(size_t incoming_bytes, std::vector<EvictedKvVictim>* out_victims = nullptr);
+    void evict_prefix_state_if_needed(size_t incoming_bytes, std::vector<EvictedStateVictim>* out_victims = nullptr);
+    void flush_evicted_kv_victims(const std::vector<EvictedKvVictim>& victims);
+    void flush_evicted_state_victims(const std::vector<EvictedStateVictim>& victims);
     void flush_dirty_prefix_to_disk();
 
     SafetensorsLoader st_;
@@ -750,6 +769,8 @@ private:
 
     float* d_logits_ = nullptr;            // [MAX_SPEC_K + 1, vocab_size]
     float* d_argmax_scratch_ = nullptr;    // max(standard argmax+prob, lm_screen, nanospec)
+    float* d_argmax_stage_vals_ = nullptr; // [MAX_SPEC_K + 1, 64] two-stage argmax scratch
+    int32_t* d_argmax_stage_idx_ = nullptr;// [MAX_SPEC_K + 1, 64] two-stage argmax scratch
     int32_t* d_argmax_ = nullptr;          // [MAX_SPEC_K + 1]
     uint32_t* d_draft_pairs_ = nullptr;    // [2 * MAX_SPEC_K] packed {int32_t tok, float prob} per draft step
     uint32_t* d_draft_pair_ = nullptr;     // alias to d_draft_pairs_ (step 0 / single-pair helpers)
@@ -775,6 +796,7 @@ private:
     uint32_t* h_draft_pairs_ = nullptr;    // [2 * MAX_SPEC_K] pinned host pairs for single D2H readout
     uint32_t* h_draft_pair_ = nullptr;     // alias to h_draft_pairs_
     int32_t* d_sample_draft_ids_ = nullptr;   // [MAX_SPEC_K] device draft IDs for GPU sampler
+    int32_t* h_sample_draft_ids_ = nullptr;   // [MAX_SPEC_K] pinned host staging for async H2D (A5)
     GpuSampleRowOut* d_sample_out_ = nullptr; // [MAX_SPEC_K + 1] device output for GPU sampler
     GpuSampleRowOut* h_sample_out_ = nullptr; // [MAX_SPEC_K + 1] pinned host output for GPU sampler
     int32_t* d_pen_ids_ = nullptr;
@@ -849,10 +871,26 @@ private:
     bool use_graph_cache_ = true;
     bool fuse_graph_ac_ = true;
     bool ingraph_mtp_kv_ = true;
+    bool skip_mtp_row0_ = true;
+    int mtp_row0_valid_pos_ = -1;
+    int64_t mtp_row0_valid_tok_ = -1;
     int vocab_ema_stride_ = 4;
     uint64_t vocab_ema_round_ = 0;
     bool last_verify_ingraph_mtp_kv_ = false;
     bool last_verify_ingraph_greedy_commit_ = false;
+    // O(1) partial verify rollback state (A1 + P1-1)
+    bool last_verify_valid_ = false;
+    int last_verify_base_pos_ = 0;
+    int last_verify_old_ring_slot_ = 0;
+    int last_verify_old_mtp_kv_pos_ = 0;
+    int last_verify_old_hashed_blocks_ = 0;
+    Hash128 last_verify_old_rolling_hash_{};
+    int last_verify_n_acc_ = 0;
+    int64_t last_verify_toks_[MAX_SPEC_K + 1] = {};
+    uint8_t last_verify_row_phases_[MAX_SPEC_K + 1] = {};
+    int last_verify_row_phases_count_ = 0;
+    bool last_verify_row_decensor_[MAX_SPEC_K + 1] = {};
+    int last_verify_row_decensor_count_ = 0;
     bool gdp_decode_fused_ = true;
     bool gdp_wy_prefill_ = false;
     bool dsa_idx_bf16_fused_ = true;
@@ -908,6 +946,7 @@ private:
         };
     }
     uint64_t model_fp_ = 0;
+    uint64_t weights_tokenizer_fp_ = 0;
     Hash128 model_fp_hash_{};
     Hash128 folded_lora_fp_hash_{};
     Hash128 prefix_rolling_hash_{};

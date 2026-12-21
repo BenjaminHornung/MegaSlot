@@ -354,7 +354,7 @@ std::string PrefixDiskSpill::gdn_path(Hash128 root_h, int pos) const {
 
 bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
                            size_t kv_payload_bytes, size_t state_payload_bytes,
-                           uint32_t kv_layout_tag, uint64_t model_fp) {
+                           uint32_t kv_layout_tag, uint64_t model_fp, bool scan_siblings) {
     release();
     if (dir.empty() || max_bytes < (kv_payload_bytes + state_payload_bytes) * 2) {
         return false;
@@ -428,14 +428,19 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
     }
 
     dir_ = dir;
+    scan_siblings_ = scan_siblings;
     max_bytes_ = max_bytes;
     kv_payload_bytes_ = kv_payload_bytes;
     state_payload_bytes_ = state_payload_bytes;
     stop_ = false;
     write_errors_.store(0, std::memory_order_relaxed);
+    last_write_failed_.store(false, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(mtx_);
         last_error_.clear();
+        foreign_files_.clear();
+        foreign_bytes_ = 0;
+        errors_at_last_flush_ = 0;
     }
 
     scan_existing();
@@ -470,7 +475,12 @@ void PrefixDiskSpill::release() {
             kv_gen_.clear();
             st_gen_.clear();
             gdn_files_.clear();
+            foreign_files_.clear();
+            foreign_bytes_ = 0;
+            errors_at_last_flush_ = 0;
             total_bytes_.store(0);
+            last_write_failed_.store(false, std::memory_order_relaxed);
+            last_error_.clear();
         }
     }
     model_fp_ = 0;
@@ -481,7 +491,11 @@ bool PrefixDiskSpill::flush() {
     if (!enabled()) return false;
     std::unique_lock<std::mutex> lk(mtx_);
     cv_done_.wait(lk, [&]() { return stop_ || (pending_.empty() && !writer_busy_); });
-    return !stop_ && write_errors_.load(std::memory_order_relaxed) == 0;
+    // P2-11: Detect any write/dir-sync error since the previous flush even if a later write succeeded.
+    const uint64_t cur_errs = write_errors_.load(std::memory_order_relaxed);
+    const bool ok = !stop_ && (cur_errs == errors_at_last_flush_);
+    errors_at_last_flush_ = cur_errs;
+    return ok;
 }
 
 std::string PrefixDiskSpill::last_error() const {
@@ -524,7 +538,8 @@ void PrefixDiskSpill::clear() {
         }
     }
     if (kv_index_.empty() && st_index_.empty() && gdn_files_.empty()) {
-        total_bytes_.store(0, std::memory_order_relaxed);
+        // P2-10: Preserve foreign_bytes_ when active maps are cleared.
+        total_bytes_.store(foreign_bytes_, std::memory_order_relaxed);
     }
 }
 
@@ -556,8 +571,13 @@ void PrefixDiskSpill::scan_existing() {
         const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
         if (file_layout != kv_layout_tag_ || hdr.model_fp != model_fp_) {
             // Written under a different --kv-cache/state-format mode or model fingerprint;
-            // skip without touching or indexing so a later switch still finds its files intact.
+            // keep intact unless over budget, but count its bytes so disk budget holds (A4).
+            const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+            const int64_t f_mtime = static_cast<int64_t>(st.st_mtime);
             ::close(fd);
+            foreign_files_.push_back(ForeignFile{p, fsz, f_mtime});
+            foreign_bytes_ += fsz;
+            bytes += fsz;
             continue;
         }
         const bool ok = hdr.payload_bytes == kv_payload_bytes_ &&
@@ -604,8 +624,13 @@ void PrefixDiskSpill::scan_existing() {
         const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
         if (file_layout != kv_layout_tag_ || hdr.model_fp != model_fp_) {
             // Written under a different --kv-cache/state-format mode or model fingerprint;
-            // skip without touching or indexing so a later switch still finds its files intact.
+            // keep intact unless over budget, but count its bytes so disk budget holds (A4).
+            const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+            const int64_t f_mtime = static_cast<int64_t>(st.st_mtime);
             ::close(fd);
+            foreign_files_.push_back(ForeignFile{p, fsz, f_mtime});
+            foreign_bytes_ += fsz;
+            bytes += fsz;
             continue;
         }
         const bool ok = hdr.payload_bytes == state_payload_bytes_ &&
@@ -640,8 +665,97 @@ void PrefixDiskSpill::scan_existing() {
         (void)unlink_spill_file(ent.path().string());
     }
 
-    total_bytes_.store(bytes);
+    if (scan_siblings_) {
+        scan_sibling_fp_dirs();
+    }
+    std::sort(foreign_files_.begin(), foreign_files_.end(),
+              [](const ForeignFile& a, const ForeignFile& b) {
+                  return a.mtime_sec < b.mtime_sec;
+              });
+    uint64_t total = bytes;
+    // Account for any sibling foreign bytes appended by scan_sibling_fp_dirs().
+    uint64_t active_sum = 0;
+    for (const auto& kv : kv_index_) active_sum += kv.second.file_bytes;
+    for (const auto& st : st_index_) active_sum += st.second.file_bytes;
+    total = active_sum + foreign_bytes_;
+    total_bytes_.store(total);
     enforce_disk_budget_locked();
+}
+
+void PrefixDiskSpill::scan_sibling_fp_dirs() {
+    std::error_code ec;
+    const fs::path cur_dir = fs::path(dir_);
+    const fs::path parent = cur_dir.parent_path();
+    if (parent.empty() || !fs::exists(parent, ec) || ec) return;
+    const fs::path cur_canon = fs::weakly_canonical(cur_dir, ec);
+    if (ec) return;
+
+    for (const auto& ent : fs::directory_iterator(parent, ec)) {
+        if (ec || !ent.is_directory(ec)) continue;
+        std::error_code cec;
+        const fs::path sib = ent.path();
+        if (fs::weakly_canonical(sib, cec) == cur_canon || cec) continue;
+
+        // P2-10: Respect active .lock files on sibling fingerprint dirs (never touch live sibling dirs!).
+        const std::string sib_lock = (sib / ".lock").string();
+#if defined(_WIN32)
+        HANDLE h = CreateFileA(sib_lock.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+                CloseHandle(h);
+                continue;
+            }
+            UnlockFileEx(h, 0, 1, 0, &ov);
+            CloseHandle(h);
+        }
+#else
+        if (fs::exists(sib_lock, cec) && !cec) {
+            int lfd = ::open(sib_lock.c_str(), O_RDWR);
+            if (lfd >= 0) {
+                const int rc = ::flock(lfd, LOCK_EX | LOCK_NB);
+                if (rc != 0) {
+                    ::close(lfd);
+                    continue;
+                }
+                (void)::flock(lfd, LOCK_UN);
+                ::close(lfd);
+            }
+        }
+#endif
+        for (const char* sub : {"kv", "st"}) {
+            const fs::path sd = sib / sub;
+            std::error_code sec;
+            if (!fs::exists(sd, sec) || sec || !fs::is_directory(sd, sec)) continue;
+            for (const auto& fe : fs::directory_iterator(sd, sec)) {
+                if (sec || !fe.is_regular_file(sec)) continue;
+                if (is_temp_spill_file(fe.path())) continue;
+                struct stat st{};
+                const std::string p = fe.path().string();
+                if (::stat(p.c_str(), &st) == 0 && st.st_size > 0) {
+                    const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+                    foreign_files_.push_back(ForeignFile{p, fsz, static_cast<int64_t>(st.st_mtime)});
+                    foreign_bytes_ += fsz;
+                }
+            }
+        }
+    }
+}
+
+void PrefixDiskSpill::remove_foreign_file_locked(const std::string& path) {
+    for (auto it = foreign_files_.begin(); it != foreign_files_.end(); ) {
+        if (it->path == path) {
+            const uint64_t sz = it->file_bytes;
+            foreign_bytes_ = (foreign_bytes_ > sz) ? (foreign_bytes_ - sz) : 0;
+            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            it = foreign_files_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 bool PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
@@ -754,6 +868,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
             path, &hdr, sizeof(hdr), pw.payload.data(), pw.payload.size());
         if (!wres.committed) {
             write_errors_.fetch_add(1, std::memory_order_relaxed);
+            last_write_failed_.store(true, std::memory_order_relaxed);
             std::fprintf(stderr, "[PrefixSpill] Error: failed to persist KV %s: %s\n",
                          path.c_str(), wres.error.c_str());
             std::lock_guard<std::mutex> lk(mtx_);
@@ -761,15 +876,28 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         } else {
             if (!wres.dir_synced) {
                 write_errors_.fetch_add(1, std::memory_order_relaxed);
+                last_write_failed_.store(true, std::memory_order_relaxed);
+            } else {
+                last_write_failed_.store(false, std::memory_order_relaxed);
             }
             std::lock_guard<std::mutex> lk(mtx_);
             if (!wres.dir_synced) {
                 last_error_ = wres.error;
+            } else {
+                last_error_.clear();
             }
+            // P2-10: Drop matching foreign file entry if committing overwrites it.
+            remove_foreign_file_locked(path);
             auto it = kv_index_.find(pw.hash);
             uint64_t new_sz = sizeof(hdr) + pw.payload.size();
             if (it == kv_index_.end()) {
                 total_bytes_.fetch_add(new_sz, std::memory_order_relaxed);
+            } else {
+                const uint64_t old_sz = it->second.file_bytes;
+                if (new_sz != old_sz) {
+                    const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                    total_bytes_.store((cur > old_sz ? cur - old_sz : 0) + new_sz, std::memory_order_relaxed);
+                }
             }
             KvDiskMeta m = pw.kv_meta;
             m.file_bytes = new_sz;
@@ -804,6 +932,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
             path, &hdr, sizeof(hdr), pw.payload.data(), pw.payload.size());
         if (!wres.committed) {
             write_errors_.fetch_add(1, std::memory_order_relaxed);
+            last_write_failed_.store(true, std::memory_order_relaxed);
             std::fprintf(stderr, "[PrefixSpill] Error: failed to persist state %s: %s\n",
                          path.c_str(), wres.error.c_str());
             std::lock_guard<std::mutex> lk(mtx_);
@@ -811,15 +940,28 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         } else {
             if (!wres.dir_synced) {
                 write_errors_.fetch_add(1, std::memory_order_relaxed);
+                last_write_failed_.store(true, std::memory_order_relaxed);
+            } else {
+                last_write_failed_.store(false, std::memory_order_relaxed);
             }
             std::lock_guard<std::mutex> lk(mtx_);
             if (!wres.dir_synced) {
                 last_error_ = wres.error;
+            } else {
+                last_error_.clear();
             }
+            // P2-10: Drop matching foreign file entry if committing overwrites it.
+            remove_foreign_file_locked(path);
             auto it = st_index_.find(pw.hash);
             uint64_t new_sz = sizeof(hdr) + pw.payload.size();
             if (it == st_index_.end()) {
                 total_bytes_.fetch_add(new_sz, std::memory_order_relaxed);
+            } else {
+                const uint64_t old_sz = it->second.file_bytes;
+                if (new_sz != old_sz) {
+                    const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                    total_bytes_.store((cur > old_sz ? cur - old_sz : 0) + new_sz, std::memory_order_relaxed);
+                }
             }
             StateDiskMeta m = pw.st_meta;
             m.file_bytes = new_sz;
@@ -833,6 +975,20 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
 }
 
 void PrefixDiskSpill::enforce_disk_budget_locked() {
+    // A4: Collect oldest foreign-model/other-layout files first when over budget.
+    size_t foreign_skip = 0;
+    while (total_bytes_.load(std::memory_order_relaxed) > max_bytes_ &&
+           foreign_skip < foreign_files_.size()) {
+        const ForeignFile ff = foreign_files_[foreign_skip];
+        if (unlink_spill_file(ff.path)) {
+            foreign_bytes_ = (foreign_bytes_ > ff.file_bytes) ? (foreign_bytes_ - ff.file_bytes) : 0;
+            foreign_files_.erase(foreign_files_.begin() + static_cast<ptrdiff_t>(foreign_skip));
+            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+            total_bytes_.store(cur > ff.file_bytes ? cur - ff.file_bytes : 0, std::memory_order_relaxed);
+        } else {
+            ++foreign_skip;
+        }
+    }
     std::vector<std::pair<bool, Hash128>> failed_evictions;
     auto is_skipped = [&](bool is_st, Hash128 h) {
         for (const auto& fe : failed_evictions) {

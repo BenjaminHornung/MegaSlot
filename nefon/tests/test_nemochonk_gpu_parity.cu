@@ -9242,6 +9242,88 @@ void test_prefix_disk_spill_restart_persistence() {
     run_case(spill_wt, "1", "writethrough=1");
     run_case(spill_flush, "0", "shutdown_flush");
 
+    // Inline TurboChip v2 P1/P2 checks while synthetic model dir still exists.
+    {
+        // 1. P1-3: weights_tokenizer_fp() invariant across kv_cache_mode; model_fp() changes.
+        uint64_t mfp_fp8 = 0, wfp_fp8 = 0, mfp_k4 = 0, wfp_k4 = 0;
+        {
+            NemoChonkInitOptions opt;
+            opt.vram_arena_mib = 32;
+            opt.max_seq_len = 600;
+            opt.prefill_chunk = 64;
+            opt.backbone_quant = NemoChonkBackboneQuant::FP8;
+            opt.kv_cache_mode = "fp8";
+            opt.enable_mtp = false;
+            opt.enable_spec_verify = true;
+            opt.verify_k_max = 3;
+            opt.prefix_kv_budget_gb = 0.0625f;
+            opt.prefix_ring_ram_mib = 64;
+            NemoChonkEngine eng;
+            eng.init(model_dir.string(), opt);
+            mfp_fp8 = eng.model_fp();
+            wfp_fp8 = eng.weights_tokenizer_fp();
+
+            // 2. P1-1: rollback_last_verify crossing/near 256-token boundary matches exact replay.
+            const int V = eng.config().vocab_size;
+            std::vector<int64_t> p254(254);
+            for (int i = 0; i < 254; ++i) p254[i] = int64_t((i * 37 + 11) % V);
+            const int64_t pending = int64_t(17 % V);
+            const int64_t drafts[3] = {int64_t(23 % V), int64_t(29 % V), int64_t(31 % V)};
+            eng.eval_prefill(p254.data(), static_cast<int>(p254.size()), 0);
+            auto vr = eng.verify_draft_tokens(pending, drafts, 3, /*return_logits=*/false);
+            const bool rb_ok = eng.rollback_last_verify(0);
+            check(rb_ok && eng.current_seq_len() == 255,
+                  "P1-1: rollback_last_verify(0) after verify at pos=254 restores cur_pos==255");
+            const int64_t next_tok = int64_t(41 % V);
+            (void)eng.eval_step(next_tok, 255, /*return_logits=*/true);
+            std::vector<float> logits_after_rb(size_t(V), 0.0f);
+            std::memcpy(logits_after_rb.data(), eng.host_logits(), size_t(V) * sizeof(float));
+
+            eng.reset_sequence();
+            eng.eval_prefill(p254.data(), static_cast<int>(p254.size()), 0);
+            (void)eng.eval_step(pending, 254, /*return_logits=*/false);
+            (void)eng.eval_step(next_tok, 255, /*return_logits=*/true);
+            std::vector<float> logits_ref(size_t(V), 0.0f);
+            std::memcpy(logits_ref.data(), eng.host_logits(), size_t(V) * sizeof(float));
+            const float md = max_abs_diff(logits_after_rb, logits_ref);
+            check(md < 1e-3f, "P1-1: post-rollback_last_verify logits match fresh replay");
+
+            // 3. B1: Sampled M=1 (skip_argmax) produces identical greedy token at temp=0.
+            NemoChonkSampleParams sp{};
+            sp.temperature = 0.0f;
+            const int32_t greedy_t = eng.eval_step(int64_t(53 % V), 256, /*return_logits=*/true);
+            eng.reset_sequence();
+            eng.eval_prefill(p254.data(), static_cast<int>(p254.size()), 0);
+            (void)eng.eval_step(pending, 254, false);
+            (void)eng.eval_step(next_tok, 255, false);
+            const int32_t samp_t = eng.eval_step_sampled(int64_t(53 % V), 256, sp);
+            check(greedy_t == samp_t, "B1: sampled M=1 (skip_argmax) matches greedy M=1 token");
+            eng.release();
+            (void)vr;
+        }
+        {
+            NemoChonkInitOptions opt;
+            opt.vram_arena_mib = 32;
+            opt.max_seq_len = 600;
+            opt.prefill_chunk = 64;
+            opt.backbone_quant = NemoChonkBackboneQuant::FP8;
+            opt.kv_cache_mode = "kvarn-k4v2";
+            opt.enable_mtp = false;
+            opt.enable_spec_verify = false;
+            opt.prefix_kv_budget_gb = 0.0f;
+            opt.prefix_ring_ram_mib = 0;
+            NemoChonkEngine eng;
+            eng.init(model_dir.string(), opt);
+            mfp_k4 = eng.model_fp();
+            wfp_k4 = eng.weights_tokenizer_fp();
+            eng.release();
+        }
+        check(wfp_fp8 != 0 && wfp_fp8 == wfp_k4,
+              "P1-3: weights_tokenizer_fp() invariant across fp8 vs kvarn-k4v2");
+        check(mfp_fp8 != mfp_k4,
+              "P1-3: model_fp() still differs across fp8 vs kvarn-k4v2");
+    }
+
     fs::remove_all(base_dir, ec);
 }
 

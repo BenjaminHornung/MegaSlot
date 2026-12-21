@@ -186,6 +186,104 @@ int main() {
         check_near(q.surv_ema[0], 0.06f * 1.0f + 0.94f * 0.82f, "invalid alpha uses 0.06");
     }
 
+    // --- CostBasedDraftPlanner (k=0 floor, multi-source, Suffix3 gate, probe) -
+    {
+        using hf::CostBasedDraftPlanner;
+        using hf::DraftSource;
+        CostBasedDraftPlanner cp;
+
+        // Baseline k=0 utility = 1 / 7.03
+        check_near(cp.baseline_utility(), 1.0f / 7.03f, "CostBased baseline utility");
+
+        // Suffix3 starts below k=0 utility (conservative prior) so it is NOT selected cold.
+        check(cp.best_k_for_source(DraftSource::Suffix3, 4) == 0,
+              "Suffix3 stays gated OFF cold");
+        // Suffix4/5/6 and Clm start above k=0 utility because draft cost is zero.
+        check(cp.best_k_for_source(DraftSource::Suffix4, 4) >= 1,
+              "Suffix4 beats k=0 cold");
+        check(cp.best_k_for_source(DraftSource::Clm4, 4) >= 1,
+              "Clm4 beats k=0 cold");
+        // Higher match length beats shorter match length.
+        check(cp.utility(DraftSource::Suffix6, 4) > cp.utility(DraftSource::Suffix4, 4),
+              "Suffix6 utility > Suffix4 utility");
+
+        // Low-acceptance MTP falls below k=0 and selects None (k=0).
+        for (int i = 0; i < 30; ++i) {
+            cp.record_outcome(DraftSource::Mtp, 2, 0, 2.0f, 9.6f, false);
+        }
+        check(cp.best_k_for_source(DraftSource::Mtp, 3) == 0,
+              "Cold/failing MTP drops to k=0");
+        CostBasedDraftPlanner::Candidate cands[1] = {{DraftSource::Mtp, 3}};
+        // Disable probing by clearing budget -> guaranteed k=0 decision.
+        cp.probe_budget_frac = 0.0f;
+        const auto d_off = cp.choose_best(cands, 1, true);
+        check(d_off.source == DraftSource::None && d_off.k == 0,
+              "Zero probe budget enforces exact k=0 floor");
+
+        // With 1% probe budget and enough elapsed decode time, a single probe fires.
+        cp.probe_budget_frac = 0.01f;
+        cp.elapsed_decode_ms = 2000.0f; // budget = 20 ms
+        cp.probe_spent_ms = 0.0f;
+        cp.steps_since_probe = cp.probe_cooldown;
+        const auto d_probe = cp.choose_best(cands, 1, true);
+        check(d_probe.source == DraftSource::Mtp && d_probe.k == 1 && d_probe.is_probe,
+              "1% probe budget allows k=1 probe of losing source");
+        // Immediately after probing, cooldown blocks repeat probing.
+        const auto d_cool = cp.choose_best(cands, 1, true);
+        check(d_cool.source == DraftSource::None && d_cool.k == 0,
+              "Cooldown blocks back-to-back probes");
+
+        // Reset session restores survival EMAs while preserving blended learned costs (P2-4).
+        const float expected_m1 = 0.25f * 6.5f + 0.75f * cp.t_m1_ms;
+        cp.record_m1(6.5f);
+        cp.reset_session();
+        check(cp.best_k_for_source(DraftSource::Mtp, 3) >= 1,
+              "reset_session restores MTP prior");
+        check_near(cp.t_m1_ms, expected_m1, "reset_session preserves learned t_m1_ms");
+
+        // Suffix3 can unlock once observed survival beats k=0.
+        for (int i = 0; i < 30; ++i) {
+            cp.record_outcome(DraftSource::Suffix3, 2, 2, 0.0f, 9.6f, false);
+        }
+        check(cp.best_k_for_source(DraftSource::Suffix3, 2) >= 1,
+              "Suffix3 unlocks once observed acceptance beats k=0");
+
+        // P2-7: Clm4 < Suffix5 cold, while Clm12 > Suffix6 cold.
+        CostBasedDraftPlanner cp2;
+        check(cp2.utility(DraftSource::Clm4, 4) < cp2.utility(DraftSource::Suffix5, 4),
+              "P2-7: Clm4 utility < Suffix5 utility");
+        check(cp2.utility(DraftSource::Clm12, 4) > cp2.utility(DraftSource::Suffix6, 4),
+              "P2-7: Clm12 utility > Suffix6 utility");
+
+        // P2-4: First timing sample blends (doesn't overwrite) and outlier >2.5x is rejected.
+        const float orig_m1 = cp2.t_m1_ms;
+        cp2.record_m1(5.0f);
+        check_near(cp2.t_m1_ms, 0.25f * 5.0f + 0.75f * orig_m1, "P2-4: first M=1 sample blends");
+        const float after_first = cp2.t_m1_ms;
+        cp2.record_m1(50.0f); // > 2.5x outlier spike
+        check_near(cp2.t_m1_ms, after_first, "P2-4: outlier M=1 spike rejected");
+
+        // P1-2: Passing verify_ms = -1.0f for Mtp does NOT poison verify_cost[pre_ext_dk].
+        const float v1_before = cp2.verify_cost_ms[1];
+        cp2.record_outcome(DraftSource::Mtp, 1, 1, 1.5f, -1.0f, false);
+        check_near(cp2.verify_cost_ms[1], v1_before, "P1-2: negative verify_ms leaves verify_cost[1] untouched");
+        cp2.record_outcome(DraftSource::Hybrid, 4, 3, 0.0f, 11.67f, false);
+        check(cp2.verify_obs[4] == 1 && cp2.verify_obs[1] == 0,
+              "P1-2: Hybrid records verify_cost[4] only");
+
+        // P2-5: Successful probe (all accepted) credits emitted tokens -> 0 extra probe spend.
+        cp2.probe_spent_ms = 0.0f;
+        cp2.t_m1_ms = 7.0f;
+        cp2.record_outcome(DraftSource::Mtp, 1, 1, 1.5f, 8.6f, /*is_probe=*/true);
+        check_near(cp2.probe_spent_ms, 0.0f, "P2-5: successful probe credits emitted tokens");
+        // Failed probe (0 accepted) charges excess over 1 * T_m1.
+        cp2.record_outcome(DraftSource::Mtp, 1, 0, 1.5f, 8.6f, /*is_probe=*/true);
+        check_near(cp2.probe_spent_ms, (1.5f + 8.6f) - 7.0f, "P2-5: failed probe charges net overhead");
+
+        // P2-5: should_extend_hybrid compares base and extended on same non-abstain basis.
+        check(cp2.should_extend_hybrid(1, 2), "P2-5: should_extend_hybrid accepts profitable tail");
+    }
+
     if (g_fails == 0) {
         std::printf("ok\n");
         return 0;

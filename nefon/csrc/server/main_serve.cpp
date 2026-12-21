@@ -225,6 +225,13 @@ int main(int argc, char** argv) {
                         64ULL, static_cast<size_t>(total_gib * (1.0 - kv_frac) * 1024.0));
                 }
             }
+            if (!opt.draft_vocab_file.empty()) {
+                std::fprintf(stderr,
+                    "[nemochonk] Warning: --draft-vocab-file '%s' is ignored by NemoChonk "
+                    "(uses adaptive NEFON_NEMOCHONK_DRAFT_SHORTLIST instead).\n",
+                    opt.draft_vocab_file.c_str());
+                std::fflush(stderr);
+            }
             if (!opt.ecfg.prefix_spill_dir.empty()) {
                 nopt.prefix_disk_spill_dir = opt.ecfg.prefix_spill_dir;
             }

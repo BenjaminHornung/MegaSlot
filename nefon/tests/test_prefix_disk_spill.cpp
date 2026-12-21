@@ -18,6 +18,8 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <vector>
 
@@ -676,10 +678,75 @@ int main(int argc, char** argv) {
             fs::create_directory(bad_path);
             check(sp.enqueue_kv(h_bad, km, p_kv.data(), KV_SZ),
                   "p1(d): enqueue_kv accepts write whose rename will fail");
-            check(!sp.flush() && sp.write_errors() >= 1 && !sp.last_error().empty() && !sp.has_kv(h_bad),
-                  "p1(d): flush() returns false, increments write_errors, records last_error, and does not index failed write");
+            // P2-11: Even if a subsequent small write succeeds before flush(), flush() must report false!
+            const Hash128 h_after = mk_hash(3303);
+            check(sp.enqueue_kv(h_after, km, p_kv.data(), KV_SZ),
+                  "P2-11: enqueue subsequent good write before flush");
+            check(!sp.flush() && sp.write_errors() >= 1 && !sp.has_kv(h_bad) && sp.has_kv(h_after),
+                  "P2-11: flush() returns false even when later write succeeded");
+            // Next flush with no new errors returns true (non-sticky!).
+            const Hash128 h_clean = mk_hash(3304);
+            check(sp.enqueue_kv(h_clean, km, p_kv.data(), KV_SZ) && sp.flush(),
+                  "P2-11: subsequent clean flush() returns true (non-sticky)");
             sp.release();
             fs::remove_all(err_dir);
+        }
+
+        // (e) P2-10: foreign_bytes_ preserved on clear() + sibling scan respects .lock
+        {
+            const std::string sib_root = p1_dir + "_sib";
+            fs::remove_all(sib_root);
+            const std::string dir_a = sib_root + "/0000000000000001";
+            const std::string dir_b = sib_root + "/0000000000000002";
+            const std::string dir_c = sib_root + "/0000000000000003";
+            fs::create_directories(dir_b + "/kv");
+            fs::create_directories(dir_c + "/kv");
+            // Create a fake foreign file larger than min budget in unlocked sibling dir_b
+            const size_t min_budget = (KV_SZ + ST_SZ) * 2;
+            const size_t foreign_sz = min_budget + 4096;
+            const std::string sib_file = dir_b + "/kv/foreign_b.bin";
+            {
+                std::ofstream f(sib_file, std::ios::binary);
+                std::string pad(foreign_sz, 'B');
+                f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            }
+            // Create a locked sibling dir_c with a file that must NOT be deleted
+            const std::string sib_c_file = dir_c + "/kv/locked_c.bin";
+            {
+                std::ofstream f(sib_c_file, std::ios::binary);
+                std::string pad(foreign_sz, 'C');
+                f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            }
+            const std::string sib_c_lock = dir_c + "/.lock";
+            int c_lfd = ::open(sib_c_lock.c_str(), O_CREAT | O_RDWR, 0644);
+            const bool locked_c = (c_lfd >= 0 && ::flock(c_lfd, LOCK_EX | LOCK_NB) == 0);
+            check(locked_c, "P2-10: locked sibling dir_c");
+
+            // Budget == min_budget < foreign_sz forces unlocked foreign_b to be evicted, locked_c untouched.
+            PrefixDiskSpill sp;
+            check(sp.init(dir_a, min_budget, KV_SZ, ST_SZ, 0, 0xAAAAULL, /*scan_siblings=*/true),
+                  "P2-10: init with scan_siblings=true");
+            check(!fs::exists(sib_file), "P2-10: unlocked sibling foreign file evicted over budget");
+            check(fs::exists(sib_c_file), "P2-10: locked sibling file preserved");
+            sp.release();
+
+            // Re-test clear() preserves foreign_bytes_ when budget is large enough to keep foreign file.
+            {
+                std::ofstream f(sib_file, std::ios::binary);
+                std::string pad(2048, 'D');
+                f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            }
+            PrefixDiskSpill sp2;
+            check(sp2.init(dir_a, 4ULL << 20, KV_SZ, ST_SZ, 0, 0xAAAAULL, /*scan_siblings=*/true),
+                  "P2-10: init keeping foreign file under budget");
+            const uint64_t tb_before = sp2.total_bytes();
+            sp2.clear();
+            check(sp2.total_bytes() == tb_before && tb_before >= 2048,
+                  "P2-10: clear() preserves foreign_bytes_");
+            sp2.release();
+
+            if (c_lfd >= 0) { (void)::flock(c_lfd, LOCK_UN); ::close(c_lfd); }
+            fs::remove_all(sib_root);
         }
 
         fs::remove_all(p1_dir);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "constrained_grammar.hpp"
+#include "evict_planner.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
 #include "nemochonk_chat.hpp"
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1421,6 +1423,7 @@ struct NemoChonkGenResult {
     uint64_t spec_verified = 0;
     uint64_t spec_accepted = 0;
     uint64_t spec_consumed = 0;
+    double mean_draft_k = 0.0;
     uint64_t injected_tokens = 0;
     uint64_t m1_steps = 0;
     int reasoning_tokens = 0;
@@ -1709,6 +1712,9 @@ private:
 
     int effective_max_ctx() const;
     void save_clm_tier1_on_shutdown();
+    void start_clm_save_worker();
+    void stop_clm_save_worker();
+    void trigger_clm_async_save();
 
     NemoChonkEngine& engine_;
     const TekkenTokenizer& tok_;
@@ -1725,6 +1731,13 @@ private:
     std::atomic<uint64_t> clm_residual_fires_{0};
     std::atomic<int> clm_requests_since_save_{0};
     std::atomic<bool> clm_saved_on_stop_{false};
+    bool clm_save_disabled_ = false;
+    CostBasedDraftPlanner evict_planner_; // P2-4: persists learned costs across requests (turn_gate_ serialized)
+    std::mutex clm_save_mtx_;
+    std::condition_variable clm_save_cv_;
+    bool clm_save_pending_ = false;
+    bool clm_save_stop_ = false;
+    std::thread clm_save_thread_;
 
     std::once_flag grammar_vocab_once_;
     std::shared_ptr<const GrammarVocabIndex> grammar_vocab_;

@@ -600,7 +600,8 @@ bool ClmSidecar::query_suffix_draft(
 void ClmSidecar::record_committed_tokens(
     const int32_t* tokens,
     size_t count,
-    uint8_t scope_id)
+    uint8_t scope_id,
+    size_t first_target_idx)
 {
     if (!tokens || count <= kClmSpecMinSuffixLen) {
         return;
@@ -610,7 +611,8 @@ void ClmSidecar::record_committed_tokens(
 
     std::unique_lock<std::shared_mutex> lock(mtx_);
 
-    for (size_t pos = kClmSpecMinSuffixLen; pos < count; ++pos) {
+    const size_t start_pos = std::max(kClmSpecMinSuffixLen, first_target_idx);
+    for (size_t pos = start_pos; pos < count; ++pos) {
         size_t cont_len = std::min(kClmMaxSpecLen, count - pos);
         for (size_t j = 0; j < cont_len; ++j) {
             if (!clm_token_valid(tokens[pos + j], vocab_size_)) {

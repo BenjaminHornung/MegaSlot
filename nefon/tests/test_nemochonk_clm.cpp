@@ -694,6 +694,27 @@ int main() {
     test_phase_b_wilson_and_optimal_delta();
     test_persistence_and_two_tier();
     test_p1_halving_merge_vocab_and_hardening();
+
+    // P2-12: first_target_idx skips prompt->prompt continuations while recording prompt->output boundary.
+    {
+        ClmConfig cfg;
+        cfg.vocab_size = 1000;
+        ClmSidecar sidecar(cfg);
+        const int32_t seq[16] = {10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27};
+        // First 8 tokens are prompt context; first generated token is index 8 (value 20).
+        sidecar.record_committed_tokens(seq, 16, /*scope_id=*/0, /*first_target_idx=*/8);
+        int32_t out_d[6] = {};
+        int out_len = 0;
+        // Pure prompt->prompt suffix [10,11,12,13] must NOT be recorded.
+        check(!sidecar.query_suffix_draft(seq, 4, 0, 4, out_d, out_len, 0.0f),
+              "P2-12: prompt->prompt continuation is not recorded");
+        // Boundary suffix [14,15,16,17] -> [20,21,22,23] MUST be recorded.
+        const int32_t bctx[4] = {14, 15, 16, 17};
+        check(sidecar.query_suffix_draft(bctx, 4, 0, 4, out_d, out_len, 0.0f) &&
+              out_len == 4 && out_d[0] == 20 && out_d[1] == 21,
+              "P2-12: prompt->output boundary continuation is recorded");
+    }
+
     std::printf("== nemochonk clm sidecar: %s (%d failed) ==\n",
                 g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
