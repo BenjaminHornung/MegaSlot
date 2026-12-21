@@ -160,6 +160,7 @@ private:
         Exl3Linear exl3{};
         bool is_exl3  = false;
         bool is_q4k_t16 = false;
+        bool is_q4k_t16_kmaj = false;
     };
 
     struct LoraProj {

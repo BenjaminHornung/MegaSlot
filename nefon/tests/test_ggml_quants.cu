@@ -12,6 +12,17 @@
 using namespace hf;
 using namespace hf::ggml_q;
 
+__global__ void bench_raw_u4_read_kernel(const uint4* __restrict__ src, uint32_t* __restrict__ sink, size_t n_u4) {
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    uint32_t acc = 0;
+    for (; idx < n_u4; idx += stride) {
+        const uint4 v = src[idx];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if ((threadIdx.x & 31) == 0 && acc == 0xDEADBEEFu) sink[blockIdx.x] = acc;
+}
+
 static uint16_t f32_to_fp16_bits(float v) {
     __half h = __float2half(v);
     uint16_t b;
@@ -895,6 +906,84 @@ int main() {
             bench_fn("Q4K_T16_wo", [&]() {
                 launch_ggml_q4k_t16_linear_q8_in(dw_t16, dxb_i8, dxb_s, dxb_sum, dyb, Mb, 6656, 4096, nullptr);
             });
+            if (std::getenv("NEFON_BENCH_COLD") != nullptr) {
+                const int n_cold = 8; // 8 * 74.76 MB = 598 MB >> 96 MB Infinity Cache
+                std::vector<void*> cold_q(n_cold), cold_t(n_cold);
+                for (int i = 0; i < n_cold; ++i) {
+                    HF_CUDA_CHECK(cudaMalloc(&cold_q[i], w_bytes));
+                    HF_CUDA_CHECK(cudaMalloc(&cold_t[i], w_bytes));
+                    HF_CUDA_CHECK(cudaMemset(cold_q[i], 0x11 + i, w_bytes));
+                    launch_ggml_q4k_repack_t16(cold_q[i], cold_t[i], Nb, Kb, nullptr);
+                }
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                auto bench_cold = [&](const char* cname, auto fn) {
+                    for (int i = 0; i < n_cold; ++i) fn(i);
+                    cudaEvent_t e0, e1;
+                    HF_CUDA_CHECK(cudaEventCreate(&e0)); HF_CUDA_CHECK(cudaEventCreate(&e1));
+                    HF_CUDA_CHECK(cudaEventRecord(e0));
+                    for (int r = 0; r < 52; ++r) fn(r % n_cold);
+                    HF_CUDA_CHECK(cudaEventRecord(e1));
+                    HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                    float ms = 0.0f;
+                    HF_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+                    const double gb = (52.0 * double(w_bytes)) / 1e9;
+                    std::printf("  COLD  %-12s (52x M=16 N=%d K=%d): %.2f ms (%.1f GB/s)\n",
+                                cname, Nb, Kb, ms, gb / (ms * 1e-3));
+                    HF_CUDA_CHECK(cudaEventDestroy(e0)); HF_CUDA_CHECK(cudaEventDestroy(e1));
+                };
+                bench_cold("Q4_K_q8in", [&](int idx) {
+                    launch_ggml_q4k_linear_q8_in(cold_q[idx], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr);
+                });
+                bench_cold("Q4K_T16_BN32", [&](int idx) {
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr, false);
+                });
+                // Repack cold_t with kmaj=true (1024-row bands) and verify parity + cold bandwidth
+                for (int i = 0; i < n_cold; ++i) {
+                    launch_ggml_q4k_repack_t16(cold_q[i], cold_t[i], Nb, Kb, nullptr, true);
+                }
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                {
+                    std::vector<float> hy_q(size_t(Mb) * Nb), hy_k(size_t(Mb) * Nb);
+                    launch_ggml_q4k_linear_q8_in(cold_q[0], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_q.data(), dyb, hy_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[0], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr, true);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_k.data(), dyb, hy_k.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    float md = 0.0f;
+                    for (size_t i = 0; i < hy_q.size(); ++i) md = std::max(md, std::fabs(hy_q[i] - hy_k[i]));
+                    std::printf("  PARITY T16_KMAJ (M=%d N=%d K=%d): max_diff=%.2e\n", Mb, Nb, Kb, md);
+                    if (md > 1e-3f) { std::fprintf(stderr, "FAIL T16_KMAJ!\n"); return 1; }
+                }
+                bench_cold("T16_KMAJ_1024", [&](int idx) {
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr, true);
+                });
+                int8_t* d_gus_i8 = nullptr;
+                float *d_gus_s = nullptr, *d_gus_sum = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&d_gus_i8, size_t(Mb) * Nb));
+                HF_CUDA_CHECK(cudaMalloc(&d_gus_s, size_t(Mb) * (Nb >> 5) * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_gus_sum, size_t(Mb) * (Nb >> 5) * sizeof(float)));
+                bench_cold("Q4K_T16_GUS", [&](int idx) {
+                    launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                        cold_t[idx], cold_t[(idx + 1) % n_cold], dxb_i8, dxb_s, dxb_sum,
+                        d_gus_i8, d_gus_s, d_gus_sum, Mb, Nb, Kb, nullptr);
+                });
+                bench_cold("RAW_U4_READ", [&](int idx) {
+                    bench_raw_u4_read_kernel<<<624, 256>>>(
+                        reinterpret_cast<const uint4*>(cold_t[idx]),
+                        reinterpret_cast<uint32_t*>(dyb),
+                        w_bytes / sizeof(uint4));
+                });
+                bench_cold("Q4_K_ffndn", [&](int idx) {
+                    launch_ggml_q4k_linear_q8_in(cold_q[idx], d_gus_i8, d_gus_s, d_gus_sum, dyb, Mb, 6656, 19968, nullptr);
+                });
+                bench_cold("T16_ffndn", [&](int idx) {
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], d_gus_i8, d_gus_s, d_gus_sum, dyb, Mb, 6656, 19968, nullptr);
+                });
+                (void)cudaFree(d_gus_i8); (void)cudaFree(d_gus_s); (void)cudaFree(d_gus_sum);
+                for (int i = 0; i < n_cold; ++i) {
+                    (void)cudaFree(cold_q[i]);
+                    (void)cudaFree(cold_t[i]);
+                }
+            }
             (void)cudaFree(dw_q4k); (void)cudaFree(dw_t16);
             (void)cudaFree(dxb_i8); (void)cudaFree(dxb_s); (void)cudaFree(dxb_sum); (void)cudaFree(dyb);
         }

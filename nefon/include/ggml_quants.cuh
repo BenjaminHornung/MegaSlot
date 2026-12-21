@@ -229,12 +229,12 @@ void launch_ggml_q4k_t32_linear_bf16_in(
 // Repack standard Q4_K [N, K] into 16-row coalesced tile-interleaved Q4K_T16 (exact same byte size).
 bool launch_ggml_q4k_repack_t16(
     const void* src_q4k, void* dst_t16,
-    int N, int K, cudaStream_t stream);
+    int N, int K, cudaStream_t stream, bool kmaj = false);
 
 bool launch_ggml_q4k_t16_linear_q8_in(
     const void* W_t16_dev,
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
-    float* y_f32, int M, int N, int K, cudaStream_t stream);
+    float* y_f32, int M, int N, int K, cudaStream_t stream, bool kmaj = false);
 
 bool launch_ggml_q4k_t16_quad_q8_in(
     const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
@@ -252,7 +252,7 @@ void launch_ggml_q4k_t16_linear_bf16_in(
     const void* W_t16_dev, const __nv_bfloat16* x_bf16_buf, float* y_f32,
     int M, int N, int K,
     __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
-    __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream);
+    __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream, bool kmaj = false);
 
 bool launch_ggml_q4k_gate_up_silu_q8_in(
     const void* W_gate, const void* W_up,
