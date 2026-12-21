@@ -4,6 +4,7 @@
 #include "http_server.hpp"
 #include "json.hpp"
 #include "nemochonk_chat.hpp"
+#include "nemochonk_clm_sidecar.hpp"
 #include "nemochonk_engine.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -810,6 +811,567 @@ struct ThinkEarlyExitController {
     }
 };
 
+// ============================================================================
+// 5b. Persistent Thinking / True Continuous Self-Verification (Astra-Style)
+// ============================================================================
+// Triggered by `reasoning_effort: "persistent"` (or `"infinity"` / `"unlimited"`),
+// `"persistent": true`, `"reasoning": {"persistent": true}`, or OpenAI
+// Responses-style `"reasoning": {"experimental": {"persistent": {...}}}`.
+// Disables artificial thinking brakes (`think_budget = -1`, `nowait_bias = 0`,
+// `early_exit = 0`) and runs inside a single continuous `[THINK] ... [/THINK] <answer>`
+// generation with:
+//   - optional wall-clock deadline (`persistent_timeout_s` / `reasoning.experimental.persistent.deadline`)
+//   - optional periodic clock reminder cue (`[Time remaining: Ns]`)
+//   - autonomous continuous goal-satisfaction verification (until `[VERIFIED]` / `[GOAL_MET]`
+//     emitted AFTER a cue, or `max_checks`, or deadline, or anti-loop)
+//   - backwards-compatible fixed `persistent_verify_passes >= 0` override
+//   - zero-allocation anti-loop degeneration guard inside `[THINK]`
+inline bool is_persistent_effort_string(const std::string& raw) noexcept {
+    return raw == "persistent" || raw == "infinity" || raw == "unlimited";
+}
+
+inline double parse_duration_seconds(const std::string& raw) noexcept {
+    constexpr double kMaxSeconds = 86400.0; // 24h cap
+    size_t b = 0;
+    size_t e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    if (b >= e) return 0.0;
+    if (raw[b] == '-' || raw[b] == '+') return 0.0;
+
+    // Parse unsigned decimal number (digits, optional '.' and fractional digits).
+    // Cap accumulator against overflow to inf while preserving precision for ms units.
+    constexpr double kAccumCap = kMaxSeconds * 1000.0;
+    size_t p = b;
+    bool any_digit = false;
+    double value = 0.0;
+    while (p < e && std::isdigit(static_cast<unsigned char>(raw[p]))) {
+        if (value <= kAccumCap) {
+            value = value * 10.0 + static_cast<double>(raw[p] - '0');
+            if (value > kAccumCap) value = kAccumCap + 1.0;
+        }
+        any_digit = true;
+        ++p;
+    }
+    if (p < e && raw[p] == '.') {
+        ++p;
+        double scale = 0.1;
+        while (p < e && std::isdigit(static_cast<unsigned char>(raw[p]))) {
+            if (value <= kAccumCap) {
+                value += static_cast<double>(raw[p] - '0') * scale;
+            }
+            scale *= 0.1;
+            any_digit = true;
+            ++p;
+        }
+    }
+    if (!any_digit || !std::isfinite(value) || value <= 0.0) return 0.0;
+
+    // Optional whitespace between number and unit.
+    while (p < e && std::isspace(static_cast<unsigned char>(raw[p]))) ++p;
+    std::string unit;
+    unit.reserve(e - p);
+    for (size_t i = p; i < e; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (!std::isalpha(c)) return 0.0;
+        unit.push_back(static_cast<char>(std::tolower(c)));
+    }
+
+    double mult = 1.0;
+    if (unit.empty() || unit == "s" || unit == "sec" || unit == "secs" ||
+        unit == "second" || unit == "seconds") {
+        mult = 1.0;
+    } else if (unit == "ms" || unit == "msec" || unit == "msecs" ||
+               unit == "millisecond" || unit == "milliseconds") {
+        mult = 0.001;
+    } else if (unit == "m" || unit == "min" || unit == "mins" ||
+               unit == "minute" || unit == "minutes") {
+        mult = 60.0;
+    } else if (unit == "h" || unit == "hr" || unit == "hrs" ||
+               unit == "hour" || unit == "hours") {
+        mult = 3600.0;
+    } else if (unit == "d" || unit == "day" || unit == "days") {
+        mult = 86400.0;
+    } else {
+        return 0.0;
+    }
+
+    const double secs = value * mult;
+    if (!std::isfinite(secs) || secs <= 0.0) return 0.0;
+    return std::min(secs, kMaxSeconds);
+}
+
+inline double parse_duration_json_seconds(const nlohmann::json& v) noexcept {
+    constexpr double kMaxSeconds = 86400.0;
+    if (v.is_number()) {
+        const double s = v.get<double>();
+        if (!std::isfinite(s) || s <= 0.0) return 0.0;
+        return std::min(s, kMaxSeconds);
+    }
+    if (v.is_string()) {
+        return parse_duration_seconds(v.get<std::string>());
+    }
+    return 0.0;
+}
+
+inline double extract_persistent_deadline_seconds(const nlohmann::json& body) noexcept {
+    if (!body.is_object()) return 0.0;
+    if (body.contains("persistent_timeout_s")) {
+        return parse_duration_json_seconds(body["persistent_timeout_s"]);
+    }
+    if (body.contains("max_think_seconds")) {
+        return parse_duration_json_seconds(body["max_think_seconds"]);
+    }
+    if (body.contains("reasoning") && body["reasoning"].is_object()) {
+        const auto& r = body["reasoning"];
+        if (r.contains("experimental") && r["experimental"].is_object()) {
+            const auto& exp = r["experimental"];
+            if (exp.contains("persistent") && exp["persistent"].is_object()) {
+                const auto& p = exp["persistent"];
+                if (p.contains("deadline")) {
+                    return parse_duration_json_seconds(p["deadline"]);
+                }
+            }
+        }
+    }
+    return 0.0;
+}
+
+inline double extract_persistent_clock_interval_seconds(const nlohmann::json& body) noexcept {
+    if (!body.is_object()) return 0.0;
+    if (body.contains("persistent_clock_interval_s")) {
+        return parse_duration_json_seconds(body["persistent_clock_interval_s"]);
+    }
+    return 0.0;
+}
+
+inline bool is_persistent_reasoning_request(
+    const nlohmann::json& body,
+    const std::string& raw_effort) noexcept
+{
+    if (is_persistent_effort_string(raw_effort)) return true;
+    if (!body.is_object()) return false;
+    if (body.contains("persistent") && body["persistent"].is_boolean() &&
+        body["persistent"].get<bool>()) {
+        return true;
+    }
+    if (body.contains("reasoning") && body["reasoning"].is_object()) {
+        const auto& r = body["reasoning"];
+        if (r.contains("persistent") && r["persistent"].is_boolean() && r["persistent"].get<bool>()) {
+            return true;
+        }
+        if (r.contains("effort") && r["effort"].is_string() &&
+            is_persistent_effort_string(r["effort"].get<std::string>())) {
+            return true;
+        }
+        if (r.contains("experimental") && r["experimental"].is_object()) {
+            const auto& exp = r["experimental"];
+            if (exp.contains("persistent")) {
+                if (exp["persistent"].is_object()) return true;
+                if (exp["persistent"].is_boolean() && exp["persistent"].get<bool>()) return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline const char* default_persistent_verify_cue() noexcept {
+    return "\nWait, let me double-check every step, edge case, and calculation before finalizing.\n";
+}
+
+inline const char* default_persistent_continuous_cue() noexcept {
+    return "\nWait — before finalizing, strictly verify every requirement, edge case, and calculation against the original prompt. If any gap or mistake remains, fix it now and re-verify; ONLY once everything is 100% verified, write [VERIFIED] and close thinking.\n";
+}
+
+inline bool contains_ascii_ci(const std::string& haystack, const char* needle) noexcept {
+    if (!needle || !needle[0]) return false;
+    size_t nlen = 0;
+    while (needle[nlen] != '\0') ++nlen;
+    if (haystack.size() < nlen) return false;
+    const size_t limit = haystack.size() - nlen;
+    for (size_t i = 0; i <= limit; ++i) {
+        size_t j = 0;
+        for (; j < nlen; ++j) {
+            const unsigned char hc = static_cast<unsigned char>(haystack[i + j]);
+            const unsigned char nc = static_cast<unsigned char>(needle[j]);
+            if (std::tolower(hc) != std::tolower(nc)) break;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
+    // Only accept bracketed markers ([VERIFIED] / [GOAL_MET]) anchored within the
+    // last 64 right-trimmed characters before [/THINK], so restating instructions
+    // earlier in the thinking stream never false-triggers goal_met.
+    size_t end = text.size();
+    while (end > 0 && std::isspace(static_cast<unsigned char>(text[end - 1]))) {
+        --end;
+    }
+    if (end == 0) return false;
+    constexpr size_t kTailAnchor = 64;
+    const size_t start = (end > kTailAnchor) ? (end - kTailAnchor) : 0;
+    const std::string tail = text.substr(start, end - start);
+    return contains_ascii_ci(tail, "[VERIFIED]") ||
+           contains_ascii_ci(tail, "[GOAL_MET]");
+}
+
+// Zero-allocation degenerate loop detection over chronological recent think token IDs.
+// Returns true if the trailing `ngram_len`-token sequence contains at least
+// `min_distinct` distinct token IDs (ignoring horizontal rules / padding / zeros)
+// and occurs >= `min_repeats` non-overlapping times within `tokens[0..count-1]`.
+inline bool detect_think_loop(
+    const int64_t* tokens,
+    int count,
+    int ngram_len = 24,
+    int min_repeats = 3,
+    int min_distinct = 4) noexcept
+{
+    if (!tokens || count <= 0 || ngram_len <= 0 || min_repeats < 2) return false;
+    if (count < ngram_len * min_repeats) return false;
+    const int pat_start = count - ngram_len;
+    const int64_t* pat = tokens + pat_start;
+    if (min_distinct > 1) {
+        int distinct = 0;
+        for (int i = 0; i < ngram_len; ++i) {
+            bool seen = false;
+            for (int j = 0; j < i; ++j) {
+                if (pat[j] == pat[i]) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                ++distinct;
+                if (distinct >= min_distinct) break;
+            }
+        }
+        if (distinct < min_distinct) return false;
+    }
+    int hits = 1;
+    int pos = pat_start - ngram_len;
+    while (pos >= 0) {
+        bool eq = true;
+        for (int j = 0; j < ngram_len; ++j) {
+            if (tokens[pos + j] != pat[j]) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) {
+            ++hits;
+            if (hits >= min_repeats) return true;
+            pos -= ngram_len;
+        } else {
+            --pos;
+        }
+    }
+    return false;
+}
+
+struct ThinkLoopDetector {
+    static constexpr int kWindowCap = 1024;
+    static constexpr int kDefaultNGram = 24;
+    static constexpr int kDefaultMinRepeats = 3;
+    static constexpr int kDefaultMinDistinct = 4;
+
+    std::array<int64_t, kWindowCap> ring{};
+    int head = 0;
+    int count = 0;
+
+    void reset() noexcept {
+        head = 0;
+        count = 0;
+    }
+
+    void push(int64_t tok) noexcept {
+        ring[static_cast<size_t>(head)] = tok;
+        head = (head + 1) % kWindowCap;
+        if (count < kWindowCap) ++count;
+    }
+
+    bool is_looping(
+        int ngram_len = kDefaultNGram,
+        int min_repeats = kDefaultMinRepeats,
+        int min_distinct = kDefaultMinDistinct) const noexcept
+    {
+        if (count < ngram_len * min_repeats) return false;
+        int64_t linear[kWindowCap];
+        const int start = (count < kWindowCap) ? 0 : head;
+        for (int i = 0; i < count; ++i) {
+            linear[i] = ring[static_cast<size_t>((start + i) % kWindowCap)];
+        }
+        return detect_think_loop(linear, count, ngram_len, min_repeats, min_distinct);
+    }
+};
+
+// Speculative Phase-Barrier: truncate any draft chain (MTP, suffix, hybrid, n-gram, GAAD)
+// immediately before its first phase-changing token ([THINK], [/THINK], [EOS], or extra stop).
+// Returns safe draft length in [0, draft_k] so phase transitions are evaluated cleanly as the
+// single pending token without triggering expensive truncate_to() full-history replays.
+template <typename IsStopFn>
+inline int apply_speculative_phase_barrier(
+    const int32_t* draft_ids,
+    int draft_k,
+    int64_t think_open_id,
+    int64_t think_close_id,
+    int64_t eos_id,
+    IsStopFn&& is_stop) noexcept
+{
+    if (!draft_ids || draft_k <= 0) return 0;
+    for (int i = 0; i < draft_k; ++i) {
+        const int64_t tid = static_cast<int64_t>(draft_ids[i]);
+        if ((think_open_id >= 0 && tid == think_open_id) ||
+            (think_close_id >= 0 && tid == think_close_id) ||
+            (eos_id >= 0 && tid == eos_id) ||
+            is_stop(tid)) {
+            return i;
+        }
+    }
+    return draft_k;
+}
+
+inline int apply_speculative_phase_barrier(
+    const int32_t* draft_ids,
+    int draft_k,
+    int64_t think_open_id,
+    int64_t think_close_id,
+    int64_t eos_id) noexcept
+{
+    return apply_speculative_phase_barrier(
+        draft_ids, draft_k, think_open_id, think_close_id, eos_id,
+        [](int64_t) noexcept { return false; });
+}
+
+struct PersistentVerifyController {
+    static constexpr size_t kThinkTailCap = 2048;
+
+    bool continuous = false;
+    int passes_remaining = 0;
+    int passes_used = 0;
+    int max_checks = 8;
+    int min_headroom = 256;
+    int64_t think_close_id = 35;
+    std::vector<int64_t> cue_ids;
+
+    // Wall-clock deadline and periodic reminder (0.0 = disabled)
+    double timeout_s = 0.0;
+    double clock_interval_s = 0.0;
+    double next_clock_reminder_s = 0.0;
+    std::chrono::steady_clock::time_point start_time{};
+    bool clock_started = false;
+
+    // Model thinking text emitted after the last injected cue
+    std::string think_tail;
+    size_t since_last_cue_chars = 0;
+    bool in_cue_injection = false;
+
+    // Zero-allocation degenerate loop guard
+    bool anti_loop_enabled = false;
+    ThinkLoopDetector loop_detector;
+
+    // Telemetry
+    std::string stop_reason;
+    double elapsed_s = 0.0;
+
+    bool active() const noexcept {
+        if (cue_ids.empty() || think_close_id < 0) return false;
+        return continuous ? (passes_used < max_checks) : (passes_remaining > 0);
+    }
+
+    void start_clock(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
+        start_time = now;
+        clock_started = true;
+        elapsed_s = 0.0;
+        next_clock_reminder_s = (clock_interval_s > 0.0) ? clock_interval_s : 0.0;
+    }
+
+    double update_elapsed(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
+        if (!clock_started) return elapsed_s;
+        const double dt = std::chrono::duration<double>(now - start_time).count();
+        elapsed_s = (dt > 0.0) ? dt : 0.0;
+        return elapsed_s;
+    }
+
+    bool deadline_exceeded(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
+        if (timeout_s <= 0.0 || !clock_started) return false;
+        return update_elapsed(now) >= timeout_s;
+    }
+
+    bool clock_reminder_due(
+        bool in_think,
+        const std::string& last_piece,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
+    {
+        if (!in_think || clock_interval_s <= 0.0 || !clock_started) return false;
+        const double el = update_elapsed(now);
+        if (timeout_s > 0.0 && el >= timeout_s) return false;
+        if (el < next_clock_reminder_s) return false;
+        return !last_piece.empty() && last_piece.back() == '\n';
+    }
+
+    std::string peek_clock_reminder_text() const {
+        if (timeout_s > 0.0) {
+            const long long rem_s = std::max(0LL, static_cast<long long>(std::llround(timeout_s - elapsed_s)));
+            return "[Time remaining: " + std::to_string(rem_s) + "s]\n";
+        }
+        const long long el_s = std::max(0LL, static_cast<long long>(std::llround(elapsed_s)));
+        return "[Elapsed thinking time: " + std::to_string(el_s) + "s]\n";
+    }
+
+    void advance_clock_reminder() noexcept {
+        while (next_clock_reminder_s <= elapsed_s && clock_interval_s > 0.0) {
+            next_clock_reminder_s += clock_interval_s;
+        }
+    }
+
+    std::string consume_clock_reminder_text() {
+        advance_clock_reminder();
+        return peek_clock_reminder_text();
+    }
+
+    void observe_think_token(int64_t tok_id, const std::string& piece, int64_t think_open_id) {
+        if (in_cue_injection) return;
+        if (tok_id == think_open_id || tok_id == think_close_id) return;
+        loop_detector.push(tok_id);
+        if (!piece.empty()) {
+            think_tail += piece;
+            since_last_cue_chars += piece.size();
+            if (think_tail.size() > kThinkTailCap) {
+                think_tail.erase(0, think_tail.size() - kThinkTailCap);
+            }
+        }
+    }
+
+    bool should_force_close_mid_think(
+        bool in_think,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
+    {
+        if (!in_think) return false;
+        if (deadline_exceeded(now)) {
+            if (stop_reason.empty()) stop_reason = "deadline_exceeded";
+            return true;
+        }
+        if ((continuous || anti_loop_enabled) && loop_detector.is_looping()) {
+            if (stop_reason.empty()) stop_reason = "anti_loop";
+            return true;
+        }
+        return false;
+    }
+
+    bool should_intercept(
+        bool in_think,
+        int64_t candidate_tok,
+        int remaining_output_budget,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
+    {
+        if (!in_think || candidate_tok != think_close_id) return false;
+        if (cue_ids.empty() || think_close_id < 0) return false;
+
+        const int need = static_cast<int>(cue_ids.size()) + std::max(64, min_headroom);
+
+        if (!continuous) {
+            if (passes_remaining <= 0) {
+                if (passes_used > 0 && stop_reason.empty()) stop_reason = "fixed_passes";
+                return false;
+            }
+            if (remaining_output_budget < need) {
+                if (stop_reason.empty()) stop_reason = "headroom";
+                return false;
+            }
+            stop_reason.clear();
+            return true;
+        }
+
+        if (deadline_exceeded(now)) {
+            if (stop_reason.empty()) stop_reason = "deadline_exceeded";
+            return false;
+        }
+        if (passes_used > 0 && has_persistent_goal_met_marker(think_tail)) {
+            stop_reason = "goal_met";
+            return false;
+        }
+        if (passes_used >= max_checks) {
+            if (stop_reason.empty()) stop_reason = "max_checks";
+            return false;
+        }
+        if (loop_detector.is_looping()) {
+            if (stop_reason.empty()) stop_reason = "anti_loop";
+            return false;
+        }
+        if (remaining_output_budget < need) {
+            if (stop_reason.empty()) stop_reason = "headroom";
+            return false;
+        }
+        stop_reason.clear();
+        return true;
+    }
+
+    template <typename EngineT, typename EvalFn, typename EmitFn>
+    bool inject_cue(
+        EngineT& engine,
+        int64_t& next_tok,
+        int ctx_cap,
+        EvalFn&& eval_next,
+        EmitFn&& emit_one)
+    {
+        if (!active()) return true;
+        if (!continuous) --passes_remaining;
+        ++passes_used;
+        think_tail.clear();
+        since_last_cue_chars = 0;
+
+        struct CueFlagGuard {
+            bool& flag;
+            ~CueFlagGuard() noexcept { flag = false; }
+        } guard{in_cue_injection};
+        in_cue_injection = true;
+
+        for (size_t i = 0; i < cue_ids.size(); ++i) {
+            const int64_t ctok = cue_ids[i];
+            if (!emit_one(ctok)) return false;
+            const int cur_pos = engine.current_seq_len();
+            if (cur_pos >= ctx_cap) return false;
+            const bool is_last = (i + 1 == cue_ids.size());
+            next_tok = eval_next(ctok, cur_pos, is_last);
+        }
+        return true;
+    }
+
+    template <typename EngineT, typename EvalFn, typename EmitFn>
+    bool inject_inline_after_emitted(
+        EngineT& engine,
+        int64_t& pending,
+        int ctx_cap,
+        const std::vector<int64_t>& inline_ids,
+        EvalFn&& eval_next,
+        EmitFn&& emit_one)
+    {
+        if (inline_ids.empty()) return true;
+        const int p0 = engine.current_seq_len();
+        if (p0 + static_cast<int>(inline_ids.size()) + 1 >= ctx_cap) return false;
+
+        struct CueFlagGuard {
+            bool& flag;
+            ~CueFlagGuard() noexcept { flag = false; }
+        } guard{in_cue_injection};
+        in_cue_injection = true;
+
+        // `pending` was already emitted into output history but not yet evaluated by the engine.
+        (void)eval_next(pending, p0, false);
+        for (size_t i = 0; i < inline_ids.size(); ++i) {
+            const int64_t rtok = inline_ids[i];
+            if (!emit_one(rtok)) return false;
+            const int cur_pos = engine.current_seq_len();
+            if (cur_pos >= ctx_cap) return false;
+            const bool is_last = (i + 1 == inline_ids.size());
+            pending = eval_next(rtok, cur_pos, is_last);
+        }
+        return true;
+    }
+};
+
 struct NemoChonkGenParams {
     int max_tokens = 4096;
     float temperature = 0.0f;
@@ -838,6 +1400,14 @@ struct NemoChonkGenParams {
     int entropy_think_exit_steps = 8;
     std::string lora_adapter;
     int lora_phase_override = -1; // -1 = adapter default, 0=all, 1=think, 2=answer
+    bool persistent_mode = false;
+    int persistent_verify_passes = -1; // -1 = autonomous continuous mode when persistent_mode=true; >=0 = fixed passes
+    int persistent_max_checks = 8;     // max checks in autonomous continuous mode (1..32)
+    int persistent_min_headroom = 256;
+    double persistent_timeout_s = 0.0;        // 0 = no wall-clock deadline (max 86400s)
+    double persistent_clock_interval_s = 0.0; // 0 = off or auto (>=60s timeout)
+    std::string persistent_verify_cue;
+    uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
 };
 
 struct NemoChonkGenResult {
@@ -848,8 +1418,16 @@ struct NemoChonkGenResult {
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     uint64_t spec_steps = 0;
+    uint64_t spec_verified = 0;
     uint64_t spec_accepted = 0;
+    uint64_t spec_consumed = 0;
+    uint64_t injected_tokens = 0;
     uint64_t m1_steps = 0;
+    int reasoning_tokens = 0;
+    int persistent_verify_passes_used = 0;
+    std::string persistent_stop_reason;
+    double persistent_elapsed_s = 0.0;
+    double persistent_timeout_s = 0.0;
     bool aborted = false;
     bool think_forced = false;
 };
@@ -884,6 +1462,9 @@ struct NemoChonkMetricsSnapshot {
     uint64_t spec_accepted_tokens_total = 0;
     uint64_t m1_steps_total = 0;
     uint64_t think_budget_forced_total = 0;
+    uint64_t clm_draft_hits_total = 0;
+    uint64_t clm_draft_accepts_total = 0;
+    uint64_t clm_residual_fires_total = 0;
     bool busy = false;
     int seq_len = 0;
     int effective_max_context_tokens = 0;
@@ -1035,6 +1616,45 @@ inline std::string safe_json_dump(const nlohmann::json& j) {
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
+inline uint8_t parse_clm_scope_id(const nlohmann::json& body) noexcept {
+    if (!body.is_object() || !body.contains("clm_scope_id")) return 0;
+    const auto& v = body["clm_scope_id"];
+    if (!v.is_number_integer()) return 0;
+    return static_cast<uint8_t>(std::clamp(v.get<int64_t>(), int64_t{0}, int64_t{255}));
+}
+
+inline ClmControlDenylist build_clm_control_denylist(const TekkenTokenizer& tok) {
+    ClmControlDenylist dl;
+    auto add_id = [&](int64_t id) {
+        if (id >= 0 && id <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+            dl.add(static_cast<int32_t>(id));
+        }
+    };
+    add_id(tok.bos_token_id());
+    add_id(tok.eos_token_id());
+    add_id(tok.think_open_id());
+    add_id(tok.think_close_id());
+    add_id(tok.inst_open_id());
+    add_id(tok.inst_close_id());
+    add_id(tok.tool_calls_id());
+    add_id(tok.args_id());
+    add_id(tok.available_tools_open_id());
+    add_id(tok.available_tools_close_id());
+    add_id(tok.tool_results_open_id());
+    add_id(tok.tool_results_close_id());
+    add_id(tok.system_prompt_open_id());
+    add_id(tok.system_prompt_close_id());
+    add_id(tok.model_settings_open_id());
+    add_id(tok.model_settings_close_id());
+    const int V = tok.vocab_size();
+    for (int i = 0; i < V; ++i) {
+        if (tok.is_special_token(i)) {
+            dl.add(static_cast<int32_t>(i));
+        }
+    }
+    return dl;
+}
+
 // Standalone OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/1.1 + SSE server
 // backed by NemoChonkEngine (Mistral-5 hybrid GDP + DSA + Shortcut-MoE + MTP).
 class NemoChonkHttpServer {
@@ -1088,6 +1708,7 @@ private:
         int lora_phase_override = -1);
 
     int effective_max_ctx() const;
+    void save_clm_tier1_on_shutdown();
 
     NemoChonkEngine& engine_;
     const TekkenTokenizer& tok_;
@@ -1096,6 +1717,14 @@ private:
     std::string session_file_;
     int mtp_draft_k_ = 3;
     PriorityTurnGate turn_gate_;
+
+    std::unique_ptr<ClmSidecar> clm_;
+    ClmControlDenylist clm_denylist_;
+    std::atomic<uint64_t> clm_draft_hits_{0};
+    std::atomic<uint64_t> clm_draft_accepts_{0};
+    std::atomic<uint64_t> clm_residual_fires_{0};
+    std::atomic<int> clm_requests_since_save_{0};
+    std::atomic<bool> clm_saved_on_stop_{false};
 
     std::once_flag grammar_vocab_once_;
     std::shared_ptr<const GrammarVocabIndex> grammar_vocab_;

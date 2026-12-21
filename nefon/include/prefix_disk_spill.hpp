@@ -29,7 +29,9 @@ public:
     static constexpr uint32_t STATE_MAGIC   = 0x4E465354u; // "NFST"
     static constexpr uint32_t FORMAT_VER    = 1u;
     static constexpr uint32_t KV_LAYOUT_SHIFT = 1u;
-    static constexpr uint32_t KV_LAYOUT_MASK  = 0x3Fu; // bits [6:1] of flags: KV layout (0/1/2/3/4) + state-format tag (0x38 = STATETIER INT8)
+    // Full 31-bit tag mask in bits [31:1] of flags (bit 0 = has_exact_mask) so
+    // NemoChonk K4V2 (0x4200), MTP (0x10000), and INT4-idx (0x20000) tags are never truncated.
+    static constexpr uint32_t KV_LAYOUT_MASK  = 0x7FFFFFFFu;
     static constexpr int      MAX_HDR_TILES = 256;
 
     struct KvDiskMeta {

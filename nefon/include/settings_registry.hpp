@@ -542,6 +542,8 @@ inline const std::vector<Spec>& registry() {
                         "Cross-layer async prefetch of next DSA host KV layer into top of d_scratch_bf16_ when NEFON_DSA_HOST_STAGE_OPT=0"),
         detail::mk_bool("NEFON_PREFIX_FAST_LOOKUP", "1",
                         "Cache BLAKE3 chain hashes in prefix ring for O(blocks) restore lookup"),
+        detail::mk_bool("NEFON_PREFIX_DISK_WRITETHROUGH", "1",
+                        "Async write-through new prefix KV/state blocks to NVMe spill dir"),
         // ---- NemoChonk Speed8 engine & kernel knobs ----
         detail::mk_bool("NEFON_NEMOCHONK_GRAPH_CACHE", "1",
                         "Enable fixed-size LRU graph caches for NemoChonk M=1, MTP, and Verify graphs"),

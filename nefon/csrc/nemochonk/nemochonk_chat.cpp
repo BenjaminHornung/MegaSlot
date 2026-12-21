@@ -245,10 +245,11 @@ std::string Mistral5ChatEncoder::normalize_reasoning_effort(
     const std::string& default_effort
 ) {
     std::string re = reasoning_effort;
-    if (re == "off")          re = "none";
-    else if (re == "minimal") re = "low";
-    else if (re == "medium")  re = "high";
-    else if (re == "xhigh")   re = "max";
+    if (re == "off")               re = "none";
+    else if (re == "minimal")      re = "low";
+    else if (re == "medium")       re = "high";
+    else if (re == "xhigh")        re = "max";
+    else if (re == "persistent" || re == "infinity" || re == "unlimited") re = "max";
 
     if (!re.empty() && re != "none" && re != "low" && re != "high" && re != "max") {
         throw std::runtime_error("Unsupported reasoning_effort: " + re);

@@ -171,6 +171,11 @@ int main(int argc, char** argv) {
                     nopt.mtp_draft_k = nc_draft_k;
                 }
             }
+            if constexpr (requires { nopt.verify_k_max = opt.verify_k_max; }) {
+                if (opt.verify_k_max > 0) {
+                    nopt.verify_k_max = opt.verify_k_max;
+                }
+            }
             if constexpr (requires { nopt.lora_dir = opt.ecfg.lora_dir; }) {
                 nopt.lora_dir = opt.ecfg.lora_dir;
             }

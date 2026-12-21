@@ -54,7 +54,8 @@ struct NemoChonkInitOptions {
     int max_batch_slots = 1;
     bool enable_spec_verify = true;
     bool enable_mtp = true;
-    int mtp_draft_k = 0; // 0 = auto (NEFON_NEMOCHONK_DRAFT_K or default 3); 1..3 caps MTP draft depth
+    int mtp_draft_k = 0; // 0 = auto (NEFON_NEMOCHONK_DRAFT_K or default 3); 1..6 caps MTP draft depth
+    int verify_k_max = 0; // 0 = auto (NEFON_VERIFY_K_MAX or mtp_draft_k, safe for 100% MoE VRAM residency); 1..MAX_SPEC_K
     int cpu_threads = 0;
     std::string prefix_disk_spill_dir;
     size_t prefix_ring_ram_mib = 512;
@@ -127,7 +128,15 @@ public:
     int mtp_kv_pos() const { return mtp_kv_pos_; }
     bool has_mtp() const;
     int mtp_draft_k() const { return mtp_draft_k_; }
+    int verify_k_max() const noexcept { return verify_k_max_; }
+    int verify_capacity() const noexcept {
+        return (opt_.enable_spec_verify && gdp_ring_slots_ > 1)
+            ? std::min({verify_k_max_, MAX_SPEC_K, gdp_ring_slots_ - 1})
+            : 0;
+    }
+    int max_chunk() const noexcept { return max_chunk_; }
     static int resolve_mtp_draft_k(int opt_draft_k, int cfg_mtp_depth, const char* env_val = nullptr) noexcept;
+    static int resolve_verify_k_max(int opt_verify_k_max, int mtp_draft_k, const char* env_val = nullptr) noexcept;
     void set_spec_thresholds(float spec_min, float spec_chain1, float spec_chain2) noexcept {
         spec_min_ = spec_min;
         spec_chain1_ = spec_chain1;
@@ -406,6 +415,7 @@ private:
         int regime = -1;
         int32_t banned_tok = -2;
         bool dev_emb = false;
+        int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
         uint64_t last_use = 0;
     };
     static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 6;
@@ -434,6 +444,8 @@ private:
         int regime = -1;
         int32_t banned_tok = -2;
         bool dev_emb = false;
+        int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
+        bool skip_argmax = false; // true when sampled verify reads d_logits_ directly via GPU sampler
         uint64_t last_use = 0;
     };
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 8;
@@ -458,13 +470,36 @@ private:
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void refresh_draft_shortlist();
     void sync_decensor_think_mode_from_history();
+    void restore_committed_verify_phase(int n_acc, const int64_t* toks);
     void stage_runtime_lora_think_flags(
         const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok = -1);
     void sync_gdp_ring_slot_to_device();
+    static constexpr uint8_t lora_phase_gate_bitmask(LoRAPhaseGate gate) noexcept {
+        switch (gate) {
+            case LoRAPhaseGate::ThinkOnly:  return 1u << 1;
+            case LoRAPhaseGate::AnswerOnly: return 1u << 2;
+            case LoRAPhaseGate::All:
+            default:                        return 0x7u;
+        }
+    }
+    inline bool runtime_lora_effective_active() const noexcept {
+        return has_runtime_lora_ && lora_batch_active_;
+    }
+    inline bool runtime_lora_slot_active(int slot) const noexcept {
+        if (!has_runtime_lora_ || !lora_batch_active_ || slot < 0) return false;
+        if (active_runtime_lora_idx_ <= 0 ||
+            static_cast<size_t>(active_runtime_lora_idx_) >= host_lora_slot_tables_.size()) {
+            return false;
+        }
+        const auto& tbl = host_lora_slot_tables_[static_cast<size_t>(active_runtime_lora_idx_)];
+        if (static_cast<size_t>(slot) >= tbl.size()) return false;
+        const auto& desc = tbl[static_cast<size_t>(slot)];
+        return desc.rank > 0 && desc.scale != 0.0f;
+    }
     inline void apply_runtime_lora_if_targeted(
         int slot, const float* x, float* y, int M, int in_dim, int out_dim, int y_stride = 0) const
     {
-        if (has_runtime_lora_ && slot >= 0) {
+        if (runtime_lora_slot_active(slot)) {
             launch_nemochonk_runtime_lora_add(
                 d_active_lora_slots_, slot, x, y, M, in_dim, out_dim,
                 d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
@@ -537,6 +572,7 @@ private:
     int restore_longest_prefix(const int64_t* tokens, int max_restore_tokens);
     void evict_prefix_kv_if_needed(size_t incoming_bytes);
     void evict_prefix_state_if_needed(size_t incoming_bytes);
+    void flush_dirty_prefix_to_disk();
 
     SafetensorsLoader st_;
     NemoChonkConfig cfg_{};
@@ -557,10 +593,18 @@ private:
     float* d_lora_tmp_ = nullptr;
     uint8_t* d_lora_row_think_flags_ = nullptr;
     const uint8_t* active_lora_row_think_flags_ = nullptr;
+    const uint8_t* active_lora_row_phase_host_ = nullptr;
     uint8_t* h_lora_row_think_flags_ = nullptr;
     int lora_row_think_cap_ = 0;
     int lora_think_ring_slot_ = 0;
     uint8_t lora_phase_state_ = 2u; // 0=Prompt, 1=Think, 2=Answer
+    uint8_t lora_batch_phase_mask_ = 0u;
+    bool lora_batch_active_ = false;
+    uint8_t verify_row_phases_[MAX_SPEC_K + 1] = {};
+    int verify_row_phases_count_ = 0;
+    bool verify_row_decensor_think_[MAX_SPEC_K + 1] = {};
+    int verify_row_decensor_count_ = 0;
+    int m1_lora_graph_variant_ = -1;
     bool lora_expect_think_ = false;
     int64_t inst_open_id_ = -1;
     int64_t inst_close_id_ = -1;
@@ -589,6 +633,7 @@ private:
     int cur_pos_ = 0;
     int mtp_kv_pos_ = 0;
     int mtp_draft_k_ = 3;
+    int verify_k_max_ = 3;
     int psr_cap_ = 0;
     int psr_protect_ = 2;
     bool psr_strict_zero_ = false;
@@ -853,6 +898,7 @@ private:
     mutable std::mutex prefix_mtx_;
     bool prefix_ring_enabled_ = false;
     bool prefix_fast_lookup_ = true;
+    bool prefix_disk_writethrough_ = true;
     int prefix_hashed_blocks_ = 0;
     Hash128 prefix_rolling_hash_{};
     std::vector<Hash128> last_prefix_hashes_;

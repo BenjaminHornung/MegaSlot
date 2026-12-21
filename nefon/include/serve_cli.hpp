@@ -62,7 +62,9 @@ struct ServeCliOptions {
     std::string draft_vocab_file;       // --draft-vocab-file: curated draft rows (raw int32 IDs)
     int draft_head_q4 = -1;             // --draft-head-q4 / --no-draft-head-q4: -1 = unset
     int draft_head_q4_rows = 0;         // --draft-head-q4-rows: 0 = unset (registry default)
+    int verify_k_max = 0;               // --verify-k-max: 0 = auto (NEFON_VERIFY_K_MAX or mtp_draft_k); 1..6
     bool dump_settings = false;         // --dump-settings: print the NEFON_* registry JSON and exit
+    bool clm_spec_explicit = false;     // tracks whether --clm-spec or --no-clm-spec was explicitly passed
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -213,6 +215,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
+        else if (a == "--verify-k-max") {
+            int vk = std::stoi(next());
+            if (vk < 1 || vk > 6) throw std::invalid_argument("--verify-k-max must be in [1, 6]");
+            opt.verify_k_max = vk;
+        }
         else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
         else if (a == "--photon") { opt.ecfg.load_photon = true; opt.ecfg.photon_path = next(); }
         else if (a == "--lora") opt.ecfg.lora_dir = next();
@@ -457,6 +464,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--dsa-kv-host") opt.dsa_kv_host = 1;
         else if (a == "--no-dsa-kv-host") opt.dsa_kv_host = 0;
+        else if (a == "--clm-path") opt.scfg.clm_path = next();
+        else if (a == "--clm-cold-path") opt.scfg.clm_cold_path = next();
+        else if (a == "--clm-spec") { opt.scfg.clm_spec_enabled = true; opt.clm_spec_explicit = true; }
+        else if (a == "--no-clm-spec") { opt.scfg.clm_spec_enabled = false; opt.clm_spec_explicit = true; }
+        else if (a == "--clm-residual") opt.scfg.clm_residual_enabled = true;
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
             return opt;
@@ -474,6 +486,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         if (opt.ecfg.vram_kv_cap_override <= 0) opt.ecfg.vram_kv_cap_override = 2048;
         if (opt.ecfg.t2_cache_blks < 0) opt.ecfg.t2_cache_blks = 12288;
     }
+    if (!opt.clm_spec_explicit) {
+        opt.scfg.clm_spec_enabled = (!opt.scfg.clm_path.empty() || !opt.scfg.clm_cold_path.empty());
+    }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
@@ -489,7 +504,7 @@ inline void print_serve_usage() {
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--batch-mtp] [--no-ngram-draft] "
-                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-runtime <name=dir[:scale],...>] [--lora-scale 1.0] "
+                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--verify-k-max <1..6>] [--photon <path.hfp>] [--lora <dir>] [--lora-runtime <name=dir[:scale],...>] [--lora-scale 1.0] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "
@@ -505,6 +520,8 @@ inline void print_serve_usage() {
                 "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
                 "       Expert cache persistence (NemoChonk): [--hot-file <path> (= NEFON_NEMOCHONK_HOT_FILE)]\n"
                 "       Long-context VRAM savings (NemoChonk): [--dsa-kv-host | --no-dsa-kv-host (= NEFON_NEMOCHONK_KV_HOST)]\n"
+                "       2-Tier .clm Sidecar (NemoChonk): [--clm-path <path>] [--clm-cold-path <path>] "
+                "[--clm-spec | --no-clm-spec] [--clm-residual]\n"
                 "       Draft LM-head (PolyStrata, opt-in; the exact target output.weight is never modified):\n"
                 "       [--draft-vocab-file <draft_vocab.bin> (= NEFON_DRAFT_VOCAB_FILE)] "
                 "[--draft-head-q4 (= NEFON_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"

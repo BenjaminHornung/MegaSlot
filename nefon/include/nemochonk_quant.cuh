@@ -271,7 +271,8 @@ void launch_exl3_ffn_clamped_relu2(
     void* d_scratch,
     cudaStream_t stream,
     int nt_override = -1,
-    float* d_inter_f32 = nullptr);
+    float* d_inter_f32 = nullptr,
+    size_t scratch_budget_bytes = (64ULL << 20));
 
 // Portable CUDA+HIP zero-materialization M=1 EXL3-v5 GEMV + fused argmax (for 262K LM head).
 void launch_exl3_matrix_argmax(

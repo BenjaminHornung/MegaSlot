@@ -25,6 +25,17 @@
     } while (0)
 
 namespace hf {
+bool launch_exl3_linear_clamped_relu2_wht128_f16(
+    const half* x_rot,
+    void* scratch,
+    size_t scratch_bytes,
+    const Exl3Linear& w1,
+    const half* w2_suh,
+    float clamp_scale,
+    half* a1_rot_out,
+    int M,
+    cudaStream_t stream);
+
 namespace nemochonk {
 
 namespace {
@@ -2215,7 +2226,8 @@ void launch_exl3_ffn_clamped_relu2(
     void* d_scratch,
     cudaStream_t stream,
     int nt_override,
-    float* d_inter_f32)
+    float* d_inter_f32,
+    size_t scratch_budget_bytes)
 {
     if (M <= 0 || w1.in_features <= 0 || w1.out_features <= 0 || w2.out_features <= 0) return;
     if (d_scratch == nullptr) {
@@ -2226,12 +2238,45 @@ void launch_exl3_ffn_clamped_relu2(
             x_f32, d_scratch, w1, w2, clamp_scale, y_f32, M, stream, nt_override);
         return;
     }
-    if (d_inter_f32 == nullptr) {
-        throw std::invalid_argument("launch_exl3_ffn_clamped_relu2: d_inter_f32 required for M > 8");
-    }
     auto align256 = [](size_t n) noexcept -> size_t {
         return (n + 255ULL) & ~255ULL;
     };
+    static const bool use_fused_ffn_prefill = []() {
+        const char* s = std::getenv("NEFON_EXL3_FFN_FUSED_PREFILL");
+        return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+    }();
+    static const int cublas_mode = []() {
+        const char* s = std::getenv("HF_EXL3_CUBLAS");
+        return s ? std::atoi(s) : 0;
+    }();
+    if (use_fused_ffn_prefill && cublas_mode == 0 &&
+        (w1.in_features & 127) == 0 && (w1.out_features & 127) == 0 &&
+        w2.in_features == w1.out_features && (w2.out_features & 127) == 0 &&
+        w1.suh != nullptr && w1.svh != nullptr && w2.suh != nullptr && w2.svh != nullptr) {
+        uint8_t* base = static_cast<uint8_t*>(d_scratch);
+        half* a1_rot = reinterpret_cast<half*>(base);
+        const size_t a1_off = align256(static_cast<size_t>(M) * static_cast<size_t>(w1.out_features) * sizeof(half));
+        half* x_rot = reinterpret_cast<half*>(base + a1_off);
+        const size_t x_off = align256(static_cast<size_t>(M) * static_cast<size_t>(w1.in_features) * sizeof(half));
+        const size_t kScratchBudget = std::min<size_t>(64ULL << 20, scratch_budget_bytes);
+        if (a1_off + x_off <= kScratchBudget) {
+            void* w1_scratch = static_cast<void*>(base + a1_off + x_off);
+            const size_t w1_scratch_bytes = kScratchBudget - (a1_off + x_off);
+            const int in_warps = M * (w1.in_features >> 7);
+            nemochonk_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
+                x_f32, w1.suh, x_rot, M, w1.in_features);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            if (hf::launch_exl3_linear_clamped_relu2_wht128_f16(
+                    x_rot, w1_scratch, w1_scratch_bytes, w1, w2.suh, clamp_scale, a1_rot, M, stream)) {
+                void* w2_scratch = static_cast<void*>(base + a1_off);
+                hf::launch_exl3_linear_prerotated(a1_rot, w2_scratch, w2, y_f32, nullptr, M, stream, nt_override);
+                return;
+            }
+        }
+    }
+    if (d_inter_f32 == nullptr) {
+        throw std::invalid_argument("launch_exl3_ffn_clamped_relu2: d_inter_f32 required for M > 8");
+    }
     launch_exl3_matrix_linear(w1, x_f32, d_inter_f32, M, false, d_scratch, stream, nt_override);
     uint8_t* base = static_cast<uint8_t*>(d_scratch);
     half* a1_rot = reinterpret_cast<half*>(base);

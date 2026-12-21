@@ -8341,6 +8341,38 @@ void test_phase7_runtime_multi_lora_parity() {
         check(d_inst_t0 == 0.0f && d_inst_ans > 0.05f, gmsg6);
         epg.set_lora_expect_think(false);
 
+        // Phase-1A: Phase-gated LoRA fast-path across repeated [THINK] -> [/THINK] -> fresh [THINK]
+        // graph-keyed transitions must remain bit-exact 0.0e+00 vs Base on inactive Think steps
+        // (both before and after an active Answer graph is cached) and fire on active Answer steps.
+        std::vector<float> fp_base_t1(vocab_size), fp_base_a(vocab_size);
+        std::vector<float> fp_ans_t1(vocab_size), fp_ans_a(vocab_size), fp_ans_t2(vocab_size);
+        check(epg.set_active_runtime_lora(""), "Phase-1A fast-path base");
+        epg.eval_prefill(chat_prompt.data(), int(chat_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(chat_prompt.size()), true);
+        std::memcpy(fp_base_t1.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(chat_prompt.size()) + 1, true);
+        std::memcpy(fp_base_a.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        check(epg.set_active_runtime_lora("ans"), "Phase-1A fast-path AnswerOnly");
+        epg.eval_prefill(chat_prompt.data(), int(chat_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(chat_prompt.size()), true);
+        std::memcpy(fp_ans_t1.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(chat_prompt.size()) + 1, true);
+        std::memcpy(fp_ans_a.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        // Now replay inactive Think on a fresh sequence (same adapter active, active Answer graph cached)
+        epg.eval_prefill(chat_prompt.data(), int(chat_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(chat_prompt.size()), true);
+        std::memcpy(fp_ans_t2.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        const float d_fp_t1 = ldiff(fp_ans_t1, fp_base_t1);
+        const float d_fp_a  = ldiff(fp_ans_a, fp_base_a);
+        const float d_fp_t2 = ldiff(fp_ans_t2, fp_base_t1);
+        char gmsg7[224];
+        std::snprintf(gmsg7, sizeof(gmsg7),
+                      "Phase-1A LoRA fused inactive fast-path [THINK->/THINK->THINK]: t1=%.1e, ans=%.3f, t2=%.1e",
+                      d_fp_t1, d_fp_a, d_fp_t2);
+        check(d_fp_t1 == 0.0f && d_fp_a > 0.05f && d_fp_t2 == 0.0f, gmsg7);
+
         epg.release();
     }
 
@@ -8970,6 +9002,249 @@ static void test_speed8_wave1_and_wave2_parity() {
     chk(cudaStreamDestroy(stream), "speed8 stream destroy");
 }
 
+// Phase 3B: Persistent NVMe Prefix-State Cache (Async Write-Through + Clean Shutdown Flush)
+void test_prefix_disk_spill_restart_persistence() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_old = false;
+        std::string old_val;
+        ScopedEnv(const char* n, const char* v) : name(n) {
+            if (const char* cur = std::getenv(n)) {
+                had_old = true;
+                old_val = cur;
+            }
+            set_val(v);
+        }
+        ~ScopedEnv() {
+            if (had_old) set_val(old_val.c_str());
+            else unset_val();
+        }
+        void set_val(const char* v) const {
+#if defined(_WIN32)
+            _putenv_s(name.c_str(), v ? v : "");
+#else
+            if (v) setenv(name.c_str(), v, 1);
+            else unsetenv(name.c_str());
+#endif
+        }
+        void unset_val() const {
+#if defined(_WIN32)
+            _putenv_s(name.c_str(), "");
+#else
+            unsetenv(name.c_str());
+#endif
+        }
+    };
+
+    const fs::path base_dir = fs::temp_directory_path() / "nefon_test_prefix_persist";
+    const fs::path model_dir = base_dir / "model";
+    const fs::path spill_wt = base_dir / "spill_writethrough";
+    const fs::path spill_flush = base_dir / "spill_shutdown_flush";
+    std::error_code ec;
+    fs::remove_all(base_dir, ec);
+    fs::create_directories(model_dir, ec);
+
+    const int dim = 128;
+    const int head_dim = 256;
+    const int hidden_dim = 256;
+    const int n_heads = 2;
+    const int n_kv_heads = 1;
+    const int vocab_size = 256;
+    const int num_res = 3;
+    const int qk_h = 4, v_h = 4, dk = 32, dv = 32, ck = 4, r_hh = 3;
+    const int dsa_topk = 32, idx_h = 4, idx_d = 128;
+
+    nlohmann::json params = {
+        {"dim", dim},
+        {"n_layers", 3},
+        {"head_dim", head_dim},
+        {"hidden_dim", hidden_dim},
+        {"n_heads", n_heads},
+        {"n_kv_heads", n_kv_heads},
+        {"vocab_size", vocab_size},
+        {"max_position_embeddings", 1024},
+        {"norm_eps", 1e-5},
+        {"squared_relu_tanh_clamp_scale", 16.0},
+        {"hybrid_layer_pattern", "M-*"},
+        {"gdp", {
+            {"n_qk_heads", qk_h},
+            {"n_v_heads", v_h},
+            {"qk_head_dim", dk},
+            {"v_head_dim", dv},
+            {"conv_kernel_size", ck},
+            {"num_householder", r_hh},
+            {"output_gate", "mamba2"},
+            {"decay", {{"activation", "softplus"}, {"lower_bound", -10.0}}}
+        }},
+        {"dsa", {
+            {"topk", dsa_topk},
+            {"n_heads", idx_h},
+            {"head_dim", idx_d},
+            {"norm_eps", 1e-6},
+            {"fp8_indexer", true},
+            {"fp8_kv_cache", true}
+        }},
+        {"moe", {
+            {"num_experts", 4},
+            {"top_k", 2},
+            {"expert_hidden_dim", 64},
+            {"num_shared_experts", 1},
+            {"expert_latent_dim", 32}
+        }},
+        {"residual", {
+            {"wide_residual", {
+                {"num_residuals", num_res},
+                {"wide_embedding", false},
+                {"write_init_scale", 0.01},
+                {"retention", {{"init", 0.999}, {"max_forget", 0.1}}}
+            }}
+        }},
+        {"mtp", nullptr}
+    };
+    {
+        std::ofstream pf(model_dir / "params.json");
+        pf << params.dump(2);
+    }
+
+    auto make_bf16 = [](int rows, int cols, float sc, int seed) {
+        std::vector<uint16_t> out(static_cast<size_t>(rows) * cols);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const float v = sc * (std::sin(0.067f * (r + seed) + 0.109f * c) +
+                                      0.35f * std::cos(0.041f * r - 0.083f * (c + seed)));
+                out[static_cast<size_t>(r) * cols + c] = nemochonk_f32_to_bf16_bits(v);
+            }
+        }
+        return out;
+    };
+    auto make_f32 = [](size_t n, float base, float amp, int seed) {
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = base + amp * std::sin(0.13f * float(i + seed));
+        return out;
+    };
+
+    SyntheticSafetensorsWriter sw;
+    sw.add_bf16("tok_embeddings.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.45f, 1));
+    sw.add_f32("wide_residual_readout.read_logit", {num_res}, {0.4f, -0.2f, 0.3f});
+    sw.add_f32("norm.weight", {dim}, make_f32(dim, 1.0f, 0.05f, 2));
+    sw.add_bf16("output.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.14f, 3));
+    auto add_wc = [&](const std::string& pfx, const std::string& br, int seed) {
+        sw.add_f32(pfx + br + "_connection.reader.read_logit", {num_res}, {0.3f, -0.1f, 0.2f});
+        sw.add_f32(pfx + br + "_connection.writer.write_logit", {num_res}, {0.1f, 0.25f, -0.15f});
+        sw.add_f32(pfx + br + "_connection.writer.discount.retention_logit", {num_res}, {2.0f, 1.5f, 1.2f});
+        sw.add_f32(pfx + br + "_norm.weight", {dim}, make_f32(dim, 1.0f, 0.04f, seed * 10));
+    };
+    const int gq = qk_h * dk, gk = qk_h * r_hh * dk, gv = v_h * r_hh * dv, gvo = v_h * dv;
+    add_wc("layers.0.", "attention", 1);
+    sw.add_bf16("layers.0.attention.wq.weight", {gq, dim}, make_bf16(gq, dim, 0.10f, 11));
+    sw.add_bf16("layers.0.attention.wk.weight", {gk, dim}, make_bf16(gk, dim, 0.10f, 12));
+    sw.add_bf16("layers.0.attention.wv.weight", {gv, dim}, make_bf16(gv, dim, 0.10f, 13));
+    sw.add_bf16("layers.0.attention.wo_gate.weight", {gvo, dim}, make_bf16(gvo, dim, 0.10f, 14));
+    sw.add_bf16("layers.0.attention.w_decay.weight", {v_h, dim}, make_bf16(v_h, dim, 0.10f, 15));
+    sw.add_bf16("layers.0.attention.w_beta.weight", {v_h * r_hh, dim}, make_bf16(v_h * r_hh, dim, 0.10f, 16));
+    sw.add_bf16("layers.0.attention.wo.weight", {dim, gvo}, make_bf16(dim, gvo, 0.10f, 17));
+    sw.add_f32("layers.0.attention.q_conv1d.weight", {gq, ck}, make_f32(size_t(gq) * ck, 0.1f, 0.12f, 18));
+    sw.add_f32("layers.0.attention.k_conv1d.weight", {gk, ck}, make_f32(size_t(gk) * ck, 0.1f, 0.12f, 19));
+    sw.add_f32("layers.0.attention.v_conv1d.weight", {gv, ck}, make_f32(size_t(gv) * ck, 0.1f, 0.12f, 20));
+    sw.add_f32("layers.0.attention.decay.A_log", {v_h}, {-0.5f, -0.3f, -0.4f, -0.2f});
+    sw.add_f32("layers.0.attention.decay.dt_bias", {v_h}, {0.1f, -0.1f, 0.05f, -0.05f});
+    sw.add_f32("layers.0.attention.o_norm.weight", {gvo}, make_f32(gvo, 1.0f, 0.05f, 21));
+    add_wc("layers.1.", "ffn", 2);
+    sw.add_bf16("layers.1.ffn.ffn.w1.weight", {hidden_dim, dim}, make_bf16(hidden_dim, dim, 0.10f, 22));
+    sw.add_bf16("layers.1.ffn.ffn.w2.weight", {dim, hidden_dim}, make_bf16(dim, hidden_dim, 0.10f, 23));
+    const int dq = n_heads * head_dim, dkv = n_kv_heads * head_dim;
+    add_wc("layers.2.", "attention", 3);
+    sw.add_bf16("layers.2.attention.wq.weight", {dq, dim}, make_bf16(dq, dim, 0.10f, 31));
+    sw.add_bf16("layers.2.attention.wk.weight", {dkv, dim}, make_bf16(dkv, dim, 0.10f, 32));
+    sw.add_bf16("layers.2.attention.wv.weight", {dkv, dim}, make_bf16(dkv, dim, 0.10f, 33));
+    sw.add_bf16("layers.2.attention.wo.weight", {dim, dq}, make_bf16(dim, dq, 0.08f, 34));
+    sw.add_f32("layers.2.attention.indexer.q_input_norm.weight", {dim}, make_f32(dim, 1.0f, 0.03f, 35));
+    sw.add_f32("layers.2.attention.indexer.q_input_norm.bias", {dim}, make_f32(dim, 0.0f, 0.02f, 36));
+    sw.add_bf16("layers.2.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(idx_h * idx_d, dim, 0.12f, 37));
+    sw.add_bf16("layers.2.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(idx_d, dim, 0.12f, 38));
+    sw.add_bf16("layers.2.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(idx_h, dim, 0.12f, 39));
+    sw.add_f32("layers.2.attention.indexer.k_norm.weight", {idx_d}, make_f32(idx_d, 1.0f, 0.03f, 40));
+    sw.add_f32("layers.2.attention.indexer.k_norm.bias", {idx_d}, make_f32(idx_d, 0.0f, 0.02f, 41));
+    sw.write(model_dir / "model.safetensors");
+
+    std::vector<int64_t> prompt(520);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int64_t>((i * 37 + 11) % vocab_size);
+    }
+
+    auto greedy_tok = [](const std::vector<float>& logits) -> int32_t {
+        int32_t best = 0;
+        for (size_t i = 1; i < logits.size(); ++i) {
+            if (logits[i] > logits[size_t(best)]) best = static_cast<int32_t>(i);
+        }
+        return best;
+    };
+
+    auto run_case = [&](const fs::path& spill_dir, const char* wt_val, const char* label) {
+        // Use exact FP32 GDP state tier so cold-restart NVMe restore parity is tight (<1e-4).
+        ScopedEnv e_st("NEFON_STATETIER_INT8", "0");
+        ScopedEnv e_wt("NEFON_PREFIX_DISK_WRITETHROUGH", wt_val);
+
+        NemoChonkInitOptions opt;
+        opt.vram_arena_mib = 32;
+        opt.max_seq_len = 600;
+        opt.prefill_chunk = 64;
+        opt.backbone_quant = NemoChonkBackboneQuant::FP8;
+        opt.quantize_gdp_fp8 = true;
+        opt.quantize_lm_head_fp8 = true;
+        opt.kv_cache_mode = "fp8";
+        opt.enable_mtp = false;
+        opt.enable_spec_verify = false;
+        opt.prefix_kv_budget_gb = 0.0625f; // 64 MiB: ample RAM so RAM does NOT evict
+        opt.prefix_ring_ram_mib = 64;
+        opt.prefix_disk_spill_dir = spill_dir.string();
+
+        std::vector<float> logits1(vocab_size, 0.0f);
+        int32_t tok1 = -1;
+        size_t evictions1 = 0;
+        {
+            NemoChonkEngine eng1;
+            eng1.init(model_dir.string(), opt);
+            eng1.eval_prefill(prompt.data(), static_cast<int>(prompt.size()), 0);
+            std::memcpy(logits1.data(), eng1.host_logits(), size_t(vocab_size) * sizeof(float));
+            tok1 = greedy_tok(logits1);
+            evictions1 = eng1.prefix_cache_stats().evictions;
+            eng1.release();
+        }
+
+        std::vector<float> logits2(vocab_size, 0.0f);
+        int32_t tok2 = -1;
+        size_t match_len = 0;
+        NemoChonkPrefixCacheStats ps2{};
+        {
+            NemoChonkEngine eng2;
+            eng2.init(model_dir.string(), opt);
+            match_len = eng2.prefix_match_len(prompt.data(), prompt.size());
+            eng2.eval_prefill(prompt.data(), static_cast<int>(prompt.size()), 0);
+            std::memcpy(logits2.data(), eng2.host_logits(), size_t(vocab_size) * sizeof(float));
+            tok2 = greedy_tok(logits2);
+            ps2 = eng2.prefix_cache_stats();
+            eng2.release();
+        }
+
+        const float md = max_abs_diff(logits1, logits2);
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "Phase3B NVMe prefix persistence (%s): evictions=%zu match=%zu disk_hits=%zu hits=%zu tok=%d/%d max_abs=%.3e",
+                      label, evictions1, match_len, ps2.disk_hits, ps2.hits, tok1, tok2, md);
+        check(evictions1 == 0 && match_len >= 512 && ps2.disk_hits > 0 && ps2.hits >= 1 &&
+              tok1 == tok2 && md < 1e-4f, msg);
+    };
+
+    run_case(spill_wt, "1", "writethrough=1");
+    run_case(spill_flush, "0", "shutdown_flush");
+
+    fs::remove_all(base_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -9007,6 +9282,7 @@ int main() {
     test_per_layer_dead_neuron_narrowing_exl3_parity();
     test_phase7_runtime_multi_lora_parity();
     test_speed8_wave1_and_wave2_parity();
+    test_prefix_disk_spill_restart_persistence();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

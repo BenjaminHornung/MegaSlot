@@ -1368,6 +1368,19 @@ static inline void exl3_dispatch_bits_verify(int bits, F&& fn) {
     }
 }
 
+static inline bool exl3_exact_mcap567_enabled() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool en = []() {
+        const char* s = std::getenv("NEFON_EXL3_EXACT_MCAP567");
+        if (s && s[0] != '\0') return std::atoi(s) != 0;
+        return true;
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
 template <typename F>
 static inline void exl3_dispatch_hip_mcap(int M, bool use_hip_dot2, F&& fn) {
     if (!use_hip_dot2) {
@@ -1378,6 +1391,12 @@ static inline void exl3_dispatch_hip_mcap(int M, bool use_hip_dot2, F&& fn) {
         fn.template operator()<3>();
     } else if (M == 4) {
         fn.template operator()<4>();
+    } else if (M == 5 && exl3_exact_mcap567_enabled()) {
+        fn.template operator()<5>();
+    } else if (M == 6 && exl3_exact_mcap567_enabled()) {
+        fn.template operator()<6>();
+    } else if (M == 7 && exl3_exact_mcap567_enabled()) {
+        fn.template operator()<7>();
     } else {
         fn.template operator()<8>();
     }

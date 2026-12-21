@@ -50,8 +50,8 @@ struct RuntimeLoRASlotDesc {
 //        where `tmp_stride >= max_rank` across all loaded runtime adapters.
 // `y_stride`: row stride of `y` in floats (0 means packed = `out_dim`).
 //             Useful for strided GDP Q/K/V fused writes into packed `d_buf_qkv_`.
-// `d_row_think_flags`: optional device array of `M` bytes where `flags[m] != 0`
-//             means row `m` is inside [THINK] (Zone 1) and `0` means Zone 2 / Answer.
+// `d_row_think_flags`: optional device array of `M` bytes encoding the row phase:
+//             0=Prompt, 1=Think (Zone 1), 2=Answer (Zone 2).
 //             When `desc.phase_gate != 0`, gated-off rows early-exit before loading
 //             A or B weights and leave `y` bit-exact untouched.
 void launch_nemochonk_runtime_lora_add(

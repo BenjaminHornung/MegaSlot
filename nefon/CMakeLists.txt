@@ -109,6 +109,7 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
     csrc/nemochonk/nemochonk_chat.cpp
+    csrc/nemochonk/nemochonk_clm_sidecar.cpp
     csrc/nemochonk/nemochonk_lora.cpp
     csrc/nemochonk/nemochonk_mxfp4_cpu.cpp
     csrc/nemochonk/nemochonk_http_server.cpp
@@ -511,6 +512,11 @@ if(BUILD_TESTING)
     add_executable(test_nemochonk_cpu tests/test_nemochonk_cpu.cpp)
     target_link_libraries(test_nemochonk_cpu PRIVATE nefon_core)
     add_test(NAME nemochonk_cpu COMMAND test_nemochonk_cpu)
+
+    # Phase 2B/3 unified 2-tier .clm sidecar (suffix-spec + counterfactual logit memory, CPU).
+    add_executable(test_nemochonk_clm tests/test_nemochonk_clm.cpp)
+    target_link_libraries(test_nemochonk_clm PRIVATE nefon_core)
+    add_test(NAME nemochonk_clm COMMAND test_nemochonk_clm)
 
     add_executable(test_nemochonk_decensor_cpu tests/test_nemochonk_decensor_cpu.cpp)
     target_link_libraries(test_nemochonk_decensor_cpu PRIVATE nefon_core)

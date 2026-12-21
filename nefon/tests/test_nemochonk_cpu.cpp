@@ -9,6 +9,7 @@
 #include "serve_cli.hpp"
 #include "settings_registry.hpp"
 #include "tekken_tokenizer.hpp"
+#include "think_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3628,6 +3629,408 @@ void test_serving_quick_wins_cpu() {
         }
         check(bad_mtp && bad_ent,
               "Phase5A-1: parse_serve_cli rejects out-of-range early-exit thresholds");
+
+        // Persistent Thinking mode: effort normalization, request detection & verify-pass interception
+        check(Mistral5ChatEncoder::normalize_reasoning_effort(std::nullopt, "persistent", "high") == "max" &&
+              Mistral5ChatEncoder::normalize_reasoning_effort(std::nullopt, "infinity", "high") == "max" &&
+              Mistral5ChatEncoder::normalize_reasoning_effort(std::nullopt, "unlimited", "high") == "max" &&
+              Mistral5ChatEncoder::normalize_reasoning_effort(false, "persistent", "high") == "none",
+              "Persistent: normalize_reasoning_effort maps persistent/infinity/unlimited -> max (and respects enable_thinking=false)");
+
+        check(is_persistent_reasoning_request(nlohmann::json::object(), "persistent") &&
+              is_persistent_reasoning_request(nlohmann::json{{"persistent", true}}, "high") &&
+              is_persistent_reasoning_request(nlohmann::json{{"reasoning", {{"persistent", true}}}}, "") &&
+              !is_persistent_reasoning_request(nlohmann::json::object(), "max"),
+              "Persistent: is_persistent_reasoning_request detects effort/flags cleanly without affecting max");
+        check(hf::think_limit(-1, 0, 4096) == 0 && hf::think_limit(-1, 0, 32768) == 0 &&
+              hf::think_limit(0, 0, 4096) == 2048,
+              "Persistent: think_budget=-1 truly disables cap (0 would cap at max_tokens/2)");
+
+        PersistentVerifyController pctrl;
+        pctrl.passes_remaining = 2;
+        pctrl.min_headroom = 256;
+        pctrl.think_close_id = 35;
+        pctrl.cue_ids = {101, 102, 103};
+        check(!pctrl.should_intercept(/*in_think=*/false, 35, 1024),
+              "Persistent: does not intercept [/THINK] outside in_think");
+        check(!pctrl.should_intercept(/*in_think=*/true, 42, 1024),
+              "Persistent: does not intercept non-[/THINK] token");
+        check(!pctrl.should_intercept(/*in_think=*/true, 35, 200),
+              "Persistent: respects min_headroom before intercepting");
+        check(pctrl.should_intercept(/*in_think=*/true, 35, 512),
+              "Persistent: intercepts [/THINK] inside in_think with sufficient headroom");
+
+        struct FakeEngine {
+            int pos = 10;
+            int current_seq_len() const { return pos; }
+        } fake_eng;
+        std::vector<int64_t> emitted_cue;
+        int64_t next_t = 35;
+        const bool inj_ok = pctrl.inject_cue(
+            fake_eng, next_t, 1024,
+            [&](int64_t tok, int pos, bool is_last) -> int64_t {
+                (void)tok; (void)pos;
+                fake_eng.pos += 1;
+                return is_last ? 777 : 0;
+            },
+            [&](int64_t tok) -> bool {
+                emitted_cue.push_back(tok);
+                return true;
+            });
+        check(inj_ok && pctrl.passes_used == 1 && pctrl.passes_remaining == 1 &&
+              emitted_cue == std::vector<int64_t>({101, 102, 103}) &&
+              fake_eng.pos == 13 && next_t == 777,
+              "Persistent: inject_cue emits and evaluates all cue tokens and updates pass counters");
+
+        // True Continuous Single-Generation Astra-Style Persistent Mode unit tests
+        check(parse_duration_seconds("24h") == 86400.0 &&
+              parse_duration_seconds("5m") == 300.0 &&
+              parse_duration_seconds("45s") == 45.0 &&
+              parse_duration_seconds("2h") == 7200.0 &&
+              parse_duration_seconds("1.5m") == 90.0 &&
+              parse_duration_seconds("90") == 90.0 &&
+              parse_duration_seconds("0s") == 0.0 &&
+              parse_duration_seconds("-5s") == 0.0 &&
+              parse_duration_seconds("abc") == 0.0 &&
+              parse_duration_seconds("10x") == 0.0 &&
+              parse_duration_seconds("") == 0.0,
+              "Persistent: parse_duration_seconds parses valid durations and rejects invalid strings");
+
+        const nlohmann::json astra_req = {
+            {"reasoning", {{"experimental", {{"persistent", {{"deadline", "5m"}}}}}}}
+        };
+        check(is_persistent_reasoning_request(astra_req, "") &&
+              extract_persistent_deadline_seconds(astra_req) == 300.0 &&
+              extract_persistent_deadline_seconds(nlohmann::json{{"persistent_timeout_s", 120}}) == 120.0 &&
+              extract_persistent_deadline_seconds(nlohmann::json{{"max_think_seconds", "2h"}}) == 7200.0 &&
+              extract_persistent_deadline_seconds(nlohmann::json{{"persistent_timeout_s", 0}}) == 0.0,
+              "Persistent: detects reasoning.experimental.persistent.deadline and numeric timeouts");
+
+        // Autonomous continuous mode: [VERIFIED] BEFORE cue ignored; [VERIFIED] AFTER cue exits immediately
+        PersistentVerifyController cctrl;
+        cctrl.continuous = true;
+        cctrl.max_checks = 4;
+        cctrl.min_headroom = 128;
+        cctrl.think_close_id = 35;
+        cctrl.cue_ids = {201, 202};
+        const auto t0 = std::chrono::steady_clock::now();
+        cctrl.start_clock(t0);
+        cctrl.observe_think_token(10, "looks fine [VERIFIED] ", 34);
+        check(cctrl.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(1)),
+              "PersistentContinuous: intercepts first [/THINK] even if [VERIFIED] appeared before the cue");
+        int64_t cnext = 35;
+        struct FakeEngine2 {
+            int pos = 20;
+            int current_seq_len() const { return pos; }
+        } fake_eng2;
+        const bool cinj1 = cctrl.inject_cue(
+            fake_eng2, cnext, 1024,
+            [&](int64_t, int, bool is_last) -> int64_t {
+                fake_eng2.pos += 1;
+                return is_last ? 55 : 0;
+            },
+            [&](int64_t tok) -> bool {
+                // Simulate run_generation calling observe_think_token on cue tokens
+                cctrl.observe_think_token(tok, " [VERIFIED] ", 34);
+                return true;
+            });
+        check(cinj1 && cctrl.passes_used == 1 && cctrl.think_tail.empty(),
+              "PersistentContinuous: inject_cue clears tail and ignores cue tokens containing [VERIFIED]");
+        // Still no model-emitted [VERIFIED] after cue -> intercepts again
+        cctrl.observe_think_token(11, "Wait let me check edge case X.\n", 34);
+        check(cctrl.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(2)),
+              "PersistentContinuous: continues intercepting until model emits goal-met marker after cue");
+        // Now model emits [VERIFIED] after cue -> exits immediately with goal_met
+        cctrl.observe_think_token(12, "All cases checked [verified]!\n", 34);
+        check(!cctrl.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(3)) &&
+              cctrl.stop_reason == "goal_met",
+              "PersistentContinuous: stops intercepting immediately once [VERIFIED] appears after cue");
+
+        // Respects max_checks
+        PersistentVerifyController mctrl;
+        mctrl.continuous = true;
+        mctrl.max_checks = 2;
+        mctrl.min_headroom = 64;
+        mctrl.think_close_id = 35;
+        mctrl.cue_ids = {201};
+        mctrl.start_clock(t0);
+        check(mctrl.should_intercept(true, 35, 512, t0), "PersistentContinuous: check 1 allowed");
+        mctrl.passes_used = 1;
+        check(mctrl.should_intercept(true, 35, 512, t0), "PersistentContinuous: check 2 allowed");
+        mctrl.passes_used = 2;
+        check(!mctrl.should_intercept(true, 35, 512, t0) && mctrl.stop_reason == "max_checks",
+              "PersistentContinuous: stops at max_checks with stop_reason=max_checks");
+
+        // Respects wall-clock deadline both on [/THINK] and mid-[THINK]
+        PersistentVerifyController dctrl;
+        dctrl.continuous = true;
+        dctrl.max_checks = 8;
+        dctrl.min_headroom = 64;
+        dctrl.think_close_id = 35;
+        dctrl.cue_ids = {201};
+        dctrl.timeout_s = 10.0;
+        dctrl.clock_interval_s = 5.0;
+        dctrl.start_clock(t0);
+        check(!dctrl.should_force_close_mid_think(true, t0 + std::chrono::seconds(4)),
+              "PersistentDeadline: does not close before deadline");
+        check(dctrl.clock_reminder_due(true, "step done\n", t0 + std::chrono::seconds(6)),
+              "PersistentDeadline: triggers clock reminder on newline boundary");
+        const std::string rem_msg = dctrl.consume_clock_reminder_text();
+        check(rem_msg == "[Time remaining: 4s]\n",
+              "PersistentDeadline: clock reminder reports accurate remaining seconds");
+        check(!dctrl.clock_reminder_due(true, "step done\n", t0 + std::chrono::seconds(7)),
+              "PersistentDeadline: advances next_clock_reminder_s after emitting reminder");
+        check(!dctrl.should_intercept(true, 35, 1024, t0 + std::chrono::seconds(11)) &&
+              dctrl.stop_reason == "deadline_exceeded",
+              "PersistentDeadline: stops intercepting [/THINK] when deadline exceeded");
+        dctrl.stop_reason.clear();
+        check(dctrl.should_force_close_mid_think(true, t0 + std::chrono::seconds(11)) &&
+              dctrl.stop_reason == "deadline_exceeded",
+              "PersistentDeadline: force-closes mid-[THINK] when deadline exceeded");
+
+        // Anti-loop detection: catches 3x repeated 24-token loop; never false-fires on normal text
+        std::vector<int64_t> loop_seq;
+        for (int r = 0; r < 3; ++r) {
+            for (int k = 0; k < 24; ++k) loop_seq.push_back(1000 + k);
+        }
+        check(detect_think_loop(loop_seq.data(), static_cast<int>(loop_seq.size()), 24, 3),
+              "AntiLoop: detects 3x repeated 24-token loop");
+        std::vector<int64_t> twice_seq;
+        for (int r = 0; r < 2; ++r) {
+            for (int k = 0; k < 24; ++k) twice_seq.push_back(1000 + k);
+        }
+        check(!detect_think_loop(twice_seq.data(), static_cast<int>(twice_seq.size()), 24, 3),
+              "AntiLoop: does not false-fire on 2x repetition");
+        std::vector<int64_t> norm_seq;
+        for (int k = 0; k < 256; ++k) norm_seq.push_back(2000 + k);
+        check(!detect_think_loop(norm_seq.data(), static_cast<int>(norm_seq.size()), 24, 3),
+              "AntiLoop: never false-fires on non-repeating 256-token sequence");
+        ThinkLoopDetector ldet;
+        for (int64_t t : loop_seq) ldet.push(t);
+        check(ldet.is_looping(), "AntiLoop: ThinkLoopDetector ring buffer catches 3x 24-token loop");
+        ldet.reset();
+        for (int64_t t : norm_seq) ldet.push(t);
+        check(!ldet.is_looping(), "AntiLoop: ThinkLoopDetector stays silent on non-repeating sequence");
+
+        // F9: Huge duration strings clamp safely to 86400s instead of overflowing to inf/0
+        check(parse_duration_seconds(std::string(400, '9') + "s") == 86400.0 &&
+              parse_duration_seconds(std::string(400, '9') + "ms") == 86400.0,
+              "Persistent: parse_duration_seconds clamps huge digit strings without overflow");
+
+        // F1+F2: Marker must be bracketed and within last 64 right-trimmed chars
+        check(!has_persistent_goal_met_marker("GOAL_MET") &&
+              !has_persistent_goal_met_marker("VERIFICATION_PASSED") &&
+              has_persistent_goal_met_marker("All done [VERIFIED]   \n") &&
+              has_persistent_goal_met_marker("All done [goal_met]\n"),
+              "Persistent: only bracketed [VERIFIED]/[GOAL_MET] markers are accepted");
+        const std::string restated_cue =
+            "I will write [VERIFIED] later once every edge case and calculation in the entire specification has been double-checked thoroughly.";
+        check(!has_persistent_goal_met_marker(restated_cue),
+              "Persistent: restated [VERIFIED] more than 64 chars before [/THINK] does NOT false-trigger goal_met");
+        check(has_persistent_goal_met_marker(restated_cue + " Now truly complete [VERIFIED]\n"),
+              "Persistent: [VERIFIED] within last 64 right-trimmed chars DOES trigger goal_met");
+
+        // F5: Degenerate identical-token run & 2-token padding do NOT false-trigger anti_loop
+        ThinkLoopDetector rep_det;
+        for (int i = 0; i < 100; ++i) rep_det.push(42);
+        check(!rep_det.is_looping(),
+              "AntiLoop: 100x identical token run does NOT false-trigger ThinkLoopDetector");
+        rep_det.reset();
+        for (int i = 0; i < 120; ++i) rep_det.push((i % 2 == 0) ? 7 : 8);
+        check(!rep_det.is_looping(),
+              "AntiLoop: 2-token alternating padding run does NOT false-trigger ThinkLoopDetector");
+
+        // F6: Long-period (160-token period x 3 repeats) loop IS caught by kWindowCap=1024
+        static_assert(ThinkLoopDetector::kWindowCap == 1024, "ThinkLoopDetector window should be 1024 tokens");
+        ThinkLoopDetector long_det;
+        for (int r = 0; r < 3; ++r) {
+            for (int k = 0; k < 160; ++k) long_det.push(5000 + k);
+        }
+        check(long_det.is_looping(),
+              "AntiLoop: long-period 160-token x 3 loop caught by 1024-token window");
+
+        // F8: inject_inline_after_emitted exact (tok, pos) eval order & final pending token
+        struct InlineFakeEngine {
+            int pos = 100;
+            int current_seq_len() const { return pos; }
+        } inline_eng;
+        std::vector<std::pair<int64_t, int>> inline_evals;
+        std::vector<int64_t> inline_emits;
+        std::vector<bool> inline_last_flags;
+        int64_t inline_pending = 900; // already emitted, not yet evaluated
+        PersistentVerifyController ictrl;
+        ictrl.think_close_id = 35;
+        const bool inl_ok = ictrl.inject_inline_after_emitted(
+            inline_eng, inline_pending, 200, {301, 302, 303},
+            [&](int64_t tok, int pos, bool is_last) -> int64_t {
+                inline_evals.emplace_back(tok, pos);
+                inline_last_flags.push_back(is_last);
+                inline_eng.pos += 1;
+                return is_last ? 999 : (800 + pos);
+            },
+            [&](int64_t tok) -> bool {
+                // Verify cue flag shields observe_think_token during inline injection
+                ictrl.observe_think_token(tok, " [VERIFIED] ", 34);
+                inline_emits.push_back(tok);
+                return true;
+            });
+        const std::vector<std::pair<int64_t, int>> exp_evals = {
+            {900, 100}, {301, 101}, {302, 102}, {303, 103}
+        };
+        check(inl_ok &&
+              inline_evals == exp_evals &&
+              inline_emits == std::vector<int64_t>({301, 302, 303}) &&
+              inline_last_flags == std::vector<bool>({false, false, false, true}) &&
+              inline_eng.pos == 104 &&
+              inline_pending == 999 &&
+              !ictrl.in_cue_injection &&
+              ictrl.think_tail.empty(),
+              "Persistent: inject_inline_after_emitted preserves exact (tok, pos) eval order, pending token, and cue guard");
+
+        // Speculative phase-barrier draft truncation tests ([THINK]=34, [/THINK]=35, [EOS]=2)
+        const int32_t d_none[5] = {10, 11, 12, 13, 14};
+        check(apply_speculative_phase_barrier(d_none, 5, 34, 35, 2) == 5,
+              "PhaseBarrier: keeps full draft chain when no barrier token present");
+        const int32_t d_head_close[4] = {35, 10, 11, 12};
+        check(apply_speculative_phase_barrier(d_head_close, 4, 34, 35, 2) == 0,
+              "PhaseBarrier: trims to 0 when [/THINK] is at draft index 0");
+        const int32_t d_mid_close[5] = {10, 11, 35, 12, 13};
+        check(apply_speculative_phase_barrier(d_mid_close, 5, 34, 35, 2) == 2,
+              "PhaseBarrier: trims immediately before [/THINK] at index 2");
+        const int32_t d_open_then_close[5] = {10, 34, 11, 35, 12};
+        check(apply_speculative_phase_barrier(d_open_then_close, 5, 34, 35, 2) == 1,
+              "PhaseBarrier: trims at first [THINK] barrier before later [/THINK]");
+        const int32_t d_eos[4] = {10, 11, 12, 2};
+        check(apply_speculative_phase_barrier(d_eos, 4, 34, 35, 2) == 3,
+              "PhaseBarrier: trims immediately before [EOS]");
+        const int32_t d_custom_stop[4] = {10, 99, 11, 12};
+        check(apply_speculative_phase_barrier(d_custom_stop, 4, 34, 35, 2,
+                                              [](int64_t t) noexcept { return t == 99; }) == 1,
+              "PhaseBarrier: trims immediately before extra stop token");
+        check(apply_speculative_phase_barrier(nullptr, 4, 34, 35, 2) == 0 &&
+              apply_speculative_phase_barrier(d_none, 0, 34, 35, 2) == 0 &&
+              apply_speculative_phase_barrier(d_head_close, 4, -1, -1, -1) == 4,
+              "PhaseBarrier: handles null, zero-length, and disabled marker IDs safely");
+
+        // verify_k_max resolution and --verify-k-max CLI parsing
+        check(NemoChonkEngine::resolve_verify_k_max(0, 3, nullptr) == 3 &&
+              NemoChonkEngine::resolve_verify_k_max(0, 3, "6") == 6 &&
+              NemoChonkEngine::resolve_verify_k_max(5, 3, "6") == 5 &&
+              NemoChonkEngine::resolve_verify_k_max(9, 3, nullptr) == NemoChonkEngine::MAX_SPEC_K &&
+              NemoChonkEngine::resolve_verify_k_max(0, 2, "0") == 2,
+              "resolve_verify_k_max separates verify capacity from mtp_draft_k with safe auto default");
+        const char* argv_vk[] = {"nefon-serve", "--model", "/tmp/m", "--verify-k-max", "6"};
+        const auto cli_vk = hf::parse_serve_cli(5, argv_vk);
+        check(cli_vk.verify_k_max == 6, "parse_serve_cli parses --verify-k-max 6 cleanly");
+        bool bad_vk = false;
+        try {
+            const char* argv_vk_bad[] = {"nefon-serve", "--model", "/tmp/m", "--verify-k-max", "7"};
+            (void)hf::parse_serve_cli(5, argv_vk_bad);
+        } catch (const std::invalid_argument&) {
+            bad_vk = true;
+        }
+        check(bad_vk, "parse_serve_cli rejects out-of-range --verify-k-max > 6");
+    }
+}
+
+void test_clm_server_wiring_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== 2-Tier .clm Sidecar Server Wiring (CPU) ===\n");
+
+    // 1) Defaults: disabled when no --clm-path / --clm-cold-path given
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        const auto cli = hf::parse_serve_cli(3, argv);
+        check(cli.scfg.clm_path.empty() &&
+              cli.scfg.clm_cold_path.empty() &&
+              !cli.scfg.clm_spec_enabled &&
+              !cli.scfg.clm_residual_enabled &&
+              cli.scfg.clm_autosave_every == 32,
+              "CLM CLI: disabled by default with autosave_every=32");
+    }
+
+    // 2) Setting --clm-path auto-enables clm_spec_enabled while keeping clm_residual_enabled opt-in (false)
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--clm-path", "/tmp/t1.clm"};
+        const auto cli = hf::parse_serve_cli(5, argv);
+        check(cli.scfg.clm_path == "/tmp/t1.clm" &&
+              cli.scfg.clm_cold_path.empty() &&
+              cli.scfg.clm_spec_enabled &&
+              !cli.scfg.clm_residual_enabled,
+              "CLM CLI: --clm-path auto-enables clm_spec_enabled and leaves clm_residual_enabled false");
+    }
+
+    // 3) --clm-cold-path alone also auto-enables clm_spec_enabled
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--clm-cold-path", "/tmp/cold.clm"};
+        const auto cli = hf::parse_serve_cli(5, argv);
+        check(cli.scfg.clm_cold_path == "/tmp/cold.clm" &&
+              cli.scfg.clm_spec_enabled &&
+              !cli.scfg.clm_residual_enabled,
+              "CLM CLI: --clm-cold-path auto-enables clm_spec_enabled");
+    }
+
+    // 4) --no-clm-spec overrides auto-enable regardless of flag order; --clm-residual enables Phase B
+    {
+        const char* argv[] = {
+            "nefon-serve", "--model", "/tmp/m",
+            "--no-clm-spec", "--clm-path", "/tmp/t1.clm",
+            "--clm-cold-path", "/tmp/cold.clm", "--clm-residual"
+        };
+        const auto cli = hf::parse_serve_cli(9, argv);
+        check(cli.scfg.clm_path == "/tmp/t1.clm" &&
+              cli.scfg.clm_cold_path == "/tmp/cold.clm" &&
+              !cli.scfg.clm_spec_enabled &&
+              cli.scfg.clm_residual_enabled,
+              "CLM CLI: --no-clm-spec overrides auto-enable and --clm-residual enables Phase B");
+    }
+
+    // 5) Explicit --clm-spec works cleanly
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--clm-path", "/tmp/t1.clm", "--clm-spec"};
+        const auto cli = hf::parse_serve_cli(6, argv);
+        check(cli.scfg.clm_spec_enabled && !cli.scfg.clm_residual_enabled,
+              "CLM CLI: explicit --clm-spec sets clm_spec_enabled=true");
+    }
+
+    // 6) Existing flags unaffected alongside CLM flags
+    {
+        const char* argv[] = {
+            "nefon-serve", "--model", "/tmp/m", "--port", "9001",
+            "--verify-k-max", "6", "--clm-path", "/tmp/t1.clm", "--clm-residual"
+        };
+        const auto cli = hf::parse_serve_cli(10, argv);
+        check(cli.scfg.port == 9001 &&
+              cli.verify_k_max == 6 &&
+              cli.scfg.clm_path == "/tmp/t1.clm" &&
+              cli.scfg.clm_spec_enabled &&
+              cli.scfg.clm_residual_enabled,
+              "CLM CLI: coexists cleanly with existing serve flags");
+    }
+
+    // 7) parse_clm_scope_id clamps cleanly to [0, 255]
+    check(parse_clm_scope_id(nlohmann::json::object()) == 0 &&
+          parse_clm_scope_id(nlohmann::json{{"clm_scope_id", 7}}) == 7 &&
+          parse_clm_scope_id(nlohmann::json{{"clm_scope_id", -3}}) == 0 &&
+          parse_clm_scope_id(nlohmann::json{{"clm_scope_id", 999}}) == 255 &&
+          parse_clm_scope_id(nlohmann::json{{"clm_scope_id", "bad"}}) == 0,
+          "CLM scope parser clamps integers to [0, 255] and ignores invalid types");
+
+    // 8) build_clm_control_denylist rejects [THINK], [/THINK], [EOS], [BOS], and tool-call tokens
+    {
+        TekkenTokenizer tok;
+        tok.load_from_json_string(make_synthetic_tekken_json());
+        const ClmControlDenylist dl = build_clm_control_denylist(tok);
+        check(dl.contains(static_cast<int32_t>(tok.bos_token_id())) &&
+              dl.contains(static_cast<int32_t>(tok.eos_token_id())) &&
+              dl.contains(static_cast<int32_t>(tok.think_open_id())) &&
+              dl.contains(static_cast<int32_t>(tok.think_close_id())) &&
+              dl.contains(static_cast<int32_t>(tok.tool_calls_id())) &&
+              dl.contains(static_cast<int32_t>(tok.args_id())) &&
+              dl.contains(static_cast<int32_t>(tok.inst_open_id())) &&
+              dl.contains(static_cast<int32_t>(tok.inst_close_id())) &&
+              !dl.contains(1000) && !dl.contains(1001),
+              "build_clm_control_denylist blocks [BOS], [EOS], [THINK], [/THINK], tool-call/chat tokens and allows normal tokens");
     }
 }
 
@@ -3724,6 +4127,7 @@ int main(int argc, char** argv) {
     test_weg1_part_a_cpu();
     test_batch1_correctness_cpu();
     test_serving_quick_wins_cpu();
+    test_clm_server_wiring_cpu();
     test_per_layer_ff_dim_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);

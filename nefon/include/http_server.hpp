@@ -74,6 +74,12 @@ struct ServerConfig {
     std::string memory_dir;  // --memory-dir <dir>: enables /v1/memory/* endpoints
     std::string memory_acl;  // --memory-acl <path>: enables Bearer auth + KVGov Boundary Salting
     bool memory_acl_strict_chat = false;  // --memory-acl-strict-chat: require Bearer token on /v1/chat/completions & /v1/messages too
+    // 2-Tier .clm Sidecar (NemoChonk: Phase A lossless suffix-spec + Phase B opt-in residual logit memory)
+    std::string clm_path;                // --clm-path <path>: Tier-1 online R/W .clm file
+    std::string clm_cold_path;           // --clm-cold-path <path>: Tier-2 read-only cold .clm file
+    bool clm_spec_enabled = false;       // --clm-spec / --no-clm-spec (default true when clm_path or clm_cold_path set)
+    bool clm_residual_enabled = false;   // --clm-residual (opt-in Phase B counterfactual logit overrides; default false)
+    int clm_autosave_every = 32;         // periodic atomic Tier-1 save cadence (requests)
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
