@@ -2728,7 +2728,7 @@ void launch_mg_gqa_attention_i8(
             if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                 if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
-                    const int split_k = (d_past_len != nullptr) ? 24 : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
+                    const int split_k = (d_past_len != nullptr) ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : 24) : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
                     dim3 grid((M + 7) / 8, n_kv_heads, split_k);
                     mg_gqa_attention_d128_gqa16_wmma_m8_kernel<true><<<grid, 256, 0, stream>>>(
                         q, k_cache, v_cache, k_scale, v_scale, d_partial, split_k, past_len, d_past_len,
@@ -2808,7 +2808,7 @@ void launch_mg_gqa_attention(
                 if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                     if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
-                        const int split_k = (d_past_len != nullptr) ? 24 : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
+                        const int split_k = (d_past_len != nullptr) ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : 24) : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
                         dim3 grid((M + 7) / 8, n_kv_heads, split_k);
                         mg_gqa_attention_d128_gqa16_wmma_m8_kernel<false><<<grid, 256, 0, stream>>>(
                             q, k_cache, v_cache, nullptr, nullptr, d_partial, split_k, past_len, d_past_len,
@@ -3888,7 +3888,7 @@ void launch_mg_gqa_attention_kvarn(
     }
     if (M >= 2 && M <= 16 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
         d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
-        const int split_k = d_past_len ? 16 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
+        const int split_k = d_past_len ? 24 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
             dim3 grid((M + 7) / 8, n_kv_heads, split_k);
@@ -3921,7 +3921,7 @@ void launch_mg_gqa_attention_kvarn(
         return;
     }
     if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
-        const int split_k = d_past_len ? 16 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
+        const int split_k = d_past_len ? 24 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
         dim3 grid(M, n_q_heads, split_k);
         if (v_bits == 2) {
             mg_gqa_attention_d128_kvarn_kernel<2, true><<<grid, 32, 0, stream>>>(
