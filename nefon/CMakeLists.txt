@@ -488,3 +488,18 @@ if(NEFON_BUILD_TESTS)
     add_test(NAME hip_primitives COMMAND nefon-test-primitives)
     set_tests_properties(hip_primitives PROPERTIES LABELS "gpu")
 endif()
+
+include(GNUInstallDirs)
+install(TARGETS nefon-serve RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES
+    docs/RECIPES.md
+    docs/TROUBLESHOOTING.md
+    docs/CLIENTS.md
+    docs/nefon-serve.service
+    DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(PROGRAMS
+    scripts/nefon_bench.py
+    scripts/nefon_pull.py
+    scripts/smoke_clients.py
+    scripts/run_ctest_safe.py
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/nefon/scripts)

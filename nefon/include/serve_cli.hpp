@@ -24,6 +24,13 @@ struct ServeCliOptions {
     bool show_help = false;
     bool show_version = false;
     bool run_doctor = false;
+    bool list_models = false;
+    bool dry_run = false;
+    bool init_config = false;
+    bool interactive = false;
+    bool install_service = false;
+    bool inspect_model = false;
+    std::string save_preset_path;
     std::string config_path;
     std::string preset;                 // "", "balanced", "long-context", "low-vram", "auto"
     bool kv_cache_explicit = false;
@@ -160,6 +167,36 @@ inline void apply_serve_config_json(const nlohmann::json& j, ServeCliOptions& op
     if (j.contains("max_batch") && j["max_batch"].is_number_integer()) {
         opt.ecfg.max_batch_slots = std::clamp(j["max_batch"].get<int>(), 1, 32);
     }
+    if (j.contains("vram_arena_mib") && j["vram_arena_mib"].is_number_integer()) {
+        opt.ecfg.vram_arena_mib = static_cast<size_t>(std::max(0, j["vram_arena_mib"].get<int>()));
+        opt.ecfg.vram_arena_explicit = true;
+        opt.vram_arena_explicit = true;
+    }
+    if (j.contains("moe_ram_gib") && j["moe_ram_gib"].is_number_integer()) {
+        opt.ecfg.moe_ram_gib = static_cast<size_t>(std::max(0, j["moe_ram_gib"].get<int>()));
+    }
+    if (j.contains("prefix_ring_gib") && j["prefix_ring_gib"].is_number_integer()) {
+        opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::max(0, j["prefix_ring_gib"].get<int>()));
+    }
+    if (j.contains("prefix_ring_file") && j["prefix_ring_file"].is_string()) {
+        opt.ecfg.prefix_ring_file = j["prefix_ring_file"].get<std::string>();
+        opt.ecfg.alloc_prefix_ring = true;
+    }
+    if (j.contains("prefix_spill_dir") && j["prefix_spill_dir"].is_string()) {
+        opt.ecfg.prefix_spill_dir = j["prefix_spill_dir"].get<std::string>();
+    }
+    if (j.contains("prefix_spill_gib") && j["prefix_spill_gib"].is_number_integer()) {
+        opt.ecfg.prefix_spill_gib = static_cast<size_t>(std::max(1, j["prefix_spill_gib"].get<int>()));
+    }
+    if (j.contains("tier2_kv") && j["tier2_kv"].is_boolean()) {
+        opt.ecfg.alloc_tier2_cold_kv = j["tier2_kv"].get<bool>();
+    }
+    if (j.contains("vram_kv_cap") && j["vram_kv_cap"].is_number_integer()) {
+        opt.ecfg.vram_kv_cap_override = std::max(0, j["vram_kv_cap"].get<int>());
+    }
+    if (j.contains("persist_cache") && j["persist_cache"].is_boolean()) {
+        opt.ecfg.session_resume = j["persist_cache"].get<bool>();
+    }
     if (j.contains("lora") && j["lora"].is_string()) opt.ecfg.lora_dir = j["lora"].get<std::string>();
     if (j.contains("lora_scale") && j["lora_scale"].is_number()) opt.ecfg.lora_scale = j["lora_scale"].get<float>();
     if (j.contains("web_tools") && j["web_tools"].is_boolean()) {
@@ -221,8 +258,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--doctor") {
             opt.run_doctor = true;
-            return opt;
         }
+        else if (a == "--list-models") opt.list_models = true;
+        else if (a == "--dry-run") opt.dry_run = true;
+        else if (a == "--init-config") opt.init_config = true;
+        else if (a == "--interactive") opt.interactive = true;
+        else if (a == "--install-service") opt.install_service = true;
+        else if (a == "--inspect-model") opt.inspect_model = true;
+        else if (a == "--save-preset") opt.save_preset_path = next();
         else if (a == "--config") { (void)next(); }
         else if (a == "--preset") {
             std::string p = next();
@@ -426,7 +469,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--no-web-tools") { opt.scfg.web_fetch_enabled = false; opt.scfg.web_search_enabled = false; }
         else if (a == "--web-search") opt.scfg.web_search_enabled = true;
         else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
-        else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--session-resume" || a == "--persist-cache") opt.ecfg.session_resume = true;
         else if (a == "--memory-dir") opt.scfg.memory_dir = next();
         else if (a == "--memory-acl") opt.scfg.memory_acl = next();
         else if (a == "--memory-acl-strict-chat") opt.scfg.memory_acl_strict_chat = true;
@@ -473,7 +516,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
 }
 
 inline void print_serve_usage() {
-    std::printf("Usage: nefon-serve [--config <file.json>] [--preset <balanced|long-context|low-vram|auto>] [--doctor] --model <dir> [--host 127.0.0.1] [--port 8902] "
+    std::printf("Usage: nefon-serve [--config <file.json>] [--preset <balanced|long-context|low-vram|auto>] [--save-preset <file.json>] [--doctor] [--list-models] [--dry-run] [--inspect-model] [--init-config [--interactive]] [--install-service] --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
@@ -489,7 +532,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
-                "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
+                "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume|--persist-cache]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
