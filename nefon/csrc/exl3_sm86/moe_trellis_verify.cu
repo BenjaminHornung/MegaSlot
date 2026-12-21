@@ -103,7 +103,7 @@ void exl3_transposed_mma_fast_kernel(
     if constexpr (!M_EQ_1) {
 #if defined(NEFON_HIP_WMMA_GFX11)
         union WmmaSmem {
-            uint32_t s_w[NW_CTA][2][16][12];
+            uint32_t s_w[NW_CTA][4][16][12];
             float s_out_w[16][128];
         };
         __shared__ WmmaSmem wsmem;
@@ -133,7 +133,39 @@ void exl3_transposed_mma_fast_kernel(
             } else if constexpr (K_BITS == 4) {
                 const uint32_t* tp_lane = tile_ptr + lane_id;
                 uint32_t p_lo = (k_start < k_end) ? __ldg(tp_lane) : 0u;
-                for (int kt = k_start; kt < k_end; ++kt) {
+                int kt = k_start;
+#if defined(NEFON_HIP_WMMA_GFX11)
+                const int l16 = lane_id & 15;
+                const int hi_w = lane_id >> 4;
+                for (; kt + 3 < k_end; kt += 4) {
+                    const uint32_t p_1 = __ldg(tp_lane + 1 * kt_stride_u32);
+                    const uint32_t p_2 = __ldg(tp_lane + 2 * kt_stride_u32);
+                    const uint32_t p_3 = __ldg(tp_lane + 3 * kt_stride_u32);
+                    const uint32_t p_4 = (kt + 4 < k_end) ? __ldg(tp_lane + 4 * kt_stride_u32) : 0u;
+                    uint32_t a0, a1, a2, a3, c0, c1, c2, c3, e0, e1, e2, e3, f0, f1, f2, f3;
+                    dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
+                    dq8_mul1_4bit_reg_mma_a(p_1,  lane_id, c0, c1, c2, c3);
+                    dq8_mul1_4bit_reg_mma_a(p_2,  lane_id, e0, e1, e2, e3);
+                    dq8_mul1_4bit_reg_mma_a(p_3,  lane_id, f0, f1, f2, f3);
+                    mma_a_to_wmma_hv_lds_store(a0, a1, a2, a3, lane_id, wsmem.s_w[warp_id][0]);
+                    mma_a_to_wmma_hv_lds_store(c0, c1, c2, c3, lane_id, wsmem.s_w[warp_id][1]);
+                    mma_a_to_wmma_hv_lds_store(e0, e1, e2, e3, lane_id, wsmem.s_w[warp_id][2]);
+                    mma_a_to_wmma_hv_lds_store(f0, f1, f2, f3, lane_id, wsmem.s_w[warp_id][3]);
+                    const wmma_hv_t b0 = valid_w ? ld_wmma_hv(x_wptr,      hi_w) : zero_hv;
+                    const wmma_hv_t b1 = valid_w ? ld_wmma_hv(x_wptr + 16, hi_w) : zero_hv;
+                    const wmma_hv_t b2 = valid_w ? ld_wmma_hv(x_wptr + 32, hi_w) : zero_hv;
+                    const wmma_hv_t b3 = valid_w ? ld_wmma_hv(x_wptr + 48, hi_w) : zero_hv;
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&wsmem.s_w[warp_id][0][l16][0], hi_w), b0, wacc);
+                    wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&wsmem.s_w[warp_id][1][l16][0], hi_w), b1, wacc);
+                    wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&wsmem.s_w[warp_id][2][l16][0], hi_w), b2, wacc);
+                    wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&wsmem.s_w[warp_id][3][l16][0], hi_w), b3, wacc);
+                    tp_lane += 4 * kt_stride_u32;
+                    x_wptr  += 64;
+                    p_lo     = p_4;
+                }
+#endif
+                for (; kt < k_end; ++kt) {
                     const uint32_t p_next = (kt + 1 < k_end) ? __ldg(tp_lane + kt_stride_u32) : 0u;
                     uint32_t a0, a1, a2, a3;
                     dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
@@ -531,7 +563,7 @@ static void launch_exl3_linear_decode_with_partials(
     // Small/medium N (512..8192): High-occupancy NW_CTA=4 (128 threads/CTA) Split-K partial buffer
     const int n_ctas = (n_tiles + 3) / 4; // 4 warps/CTA = 64 cols/CTA (avoids 16-blk/SM warp cap!)
     const int total_kt = w.in_features >> 4;
-    const int target_ctas = get_hip_splitk_target_ctas(328, 4);
+    const int target_ctas = get_hip_splitk_target_ctas(328, 6);
     int k_grid = 1;
     while (n_ctas * k_grid < target_ctas && k_grid < 16 && (total_kt / (k_grid * 2)) >= 4) {
         k_grid *= 2;
@@ -629,8 +661,8 @@ void launch_exl3_linear(
 
     ScratchBumpAllocator sb(scratch, 32ULL << 20);
     auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(EXL3_MAX_DECODE_M) * w.in_features);
-    // Up to k_grid=16 partials for small/medium N
-    float* partials = (w.out_features <= 16384)
+    // Up to k_grid=16 partials for small/medium/FFN N (16*16*24576*4 = 24 MiB < 32 MiB scratch)
+    float* partials = (w.out_features <= 24576)
         ? sb.alloc_typed<float>(16ULL * static_cast<size_t>(EXL3_MAX_DECODE_M) * w.out_features)
         : nullptr;
 
@@ -1474,6 +1506,7 @@ struct Exl3MultiKernelArgs {
     const half*     gdn_conv_in;
     half*           gdn_conv_out;
     float*          gdn_qkv_silu;
+    half*           fuse_silu_mul_out;
 };
 
 __global__ __launch_bounds__(256)
@@ -1577,7 +1610,7 @@ void exl3_multi_splitk_6bit_kernel(
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     if constexpr (!M_EQ_1) {
 #if defined(NEFON_HIP_WMMA_GFX11)
-        __shared__ uint32_t s_w[4][2][16][12];
+        __shared__ uint32_t s_w[4][4][16][12];
 #endif
         if (M > 1) {
             const int wcol = lane_id & 15;
@@ -1701,8 +1734,49 @@ void wht128_reduce_multi_svh_kernel(
     Exl3MultiKernelArgs args,
     int M, int k_grid
 ) {
-    const int total_blks = args.blk128_off[args.count];
     const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (args.fuse_silu_mul_out != nullptr && args.count == 2 && args.out_n[0] == args.out_n[1]) {
+        const int n_blks = args.blk128_off[1];
+        if (warp_g >= M * n_blks) return;
+        const int m = warp_g / n_blks;
+        const int local_nb = warp_g - m * n_blks;
+        const int local_col = (local_nb << 7) + (lane << 2);
+        const size_t ks_stride = static_cast<size_t>(M) * args.total_N;
+        const size_t base0 = static_cast<size_t>(m) * args.total_N + args.n_off[0] + local_col;
+        const size_t base1 = static_cast<size_t>(m) * args.total_N + args.n_off[1] + local_col;
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        for (int ks = 0; ks < k_grid; ++ks) {
+            const float4 fg = *reinterpret_cast<const float4*>(partials + ks * ks_stride + base0);
+            const float4 fu = *reinterpret_cast<const float4*>(partials + ks * ks_stride + base1);
+            g0 += fg.x; g1 += fg.y; g2 += fg.z; g3 += fg.w;
+            u0 += fu.x; u1 += fu.y; u2 += fu.z; u3 += fu.w;
+        }
+        wht128_warp_f32(g0, g1, g2, g3, lane);
+        wht128_warp_f32(u0, u1, u2, u3, lane);
+        const uint2 sg = __ldg(reinterpret_cast<const uint2*>(args.svh[0] + local_col));
+        const uint2 su = __ldg(reinterpret_cast<const uint2*>(args.svh[1] + local_col));
+        const half2 sg0 = *reinterpret_cast<const half2*>(&sg.x);
+        const half2 sg1 = *reinterpret_cast<const half2*>(&sg.y);
+        const half2 su0 = *reinterpret_cast<const half2*>(&su.x);
+        const half2 su1 = *reinterpret_cast<const half2*>(&su.y);
+        g0 *= __low2float(sg0); g1 *= __high2float(sg0);
+        g2 *= __low2float(sg1); g3 *= __high2float(sg1);
+        u0 *= __low2float(su0); u1 *= __high2float(su0);
+        u2 *= __low2float(su1); u3 *= __high2float(su1);
+        auto silu = [](float x) -> float { return x / (1.0f + __expf(-x)); };
+        const half2 h0 = __floats2half2_rn(silu(g0) * u0, silu(g1) * u1);
+        const half2 h1 = __floats2half2_rn(silu(g2) * u2, silu(g3) * u3);
+        uint2 out_u2;
+        out_u2.x = *reinterpret_cast<const uint32_t*>(&h0);
+        out_u2.y = *reinterpret_cast<const uint32_t*>(&h1);
+        const size_t out_base = static_cast<size_t>(m) * args.out_n[0] + local_col;
+        *reinterpret_cast<uint2*>(args.fuse_silu_mul_out + out_base) = out_u2;
+        return;
+    }
+
+    const int total_blks = args.blk128_off[args.count];
     if (warp_g >= M * total_blks) return;
 
     const int m = warp_g / total_blks;
@@ -1713,7 +1787,6 @@ void wht128_reduce_multi_svh_kernel(
         if (i < args.count && g_nb >= args.blk128_off[i]) p = i;
     }
     const int local_nb = g_nb - args.blk128_off[p];
-    const int lane = threadIdx.x & 31;
     const int local_col = (local_nb << 7) + (lane << 2);
     const int part_col  = args.n_off[p] + local_col;
 
@@ -1934,6 +2007,7 @@ void launch_exl3_multi_linear_6bit(
     args.cta_off[spec.count]    = cum_cta;
     args.blk128_off[spec.count] = cum_blk128;
     args.total_N = cum_n;
+    args.fuse_silu_mul_out = (spec.count == 2 && args.out_n[0] == args.out_n[1]) ? spec.fuse_silu_mul_out : nullptr;
     args.gdn_conv_w   = spec.gdn_conv_w;
     args.gdn_conv_in  = spec.gdn_conv_in;
     args.gdn_conv_out = spec.gdn_conv_out;
@@ -1975,7 +2049,7 @@ void launch_exl3_multi_linear_6bit(
         exl3_multi_splitk_6bit_kernel<false><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
     }
 
-    const int tot_red = M * cum_blk128;
+    const int tot_red = (args.fuse_silu_mul_out != nullptr) ? (M * args.blk128_off[1]) : (M * cum_blk128);
     const int thr_red = (tot_red <= 128) ? 32 : 256;
     const int w_cta   = thr_red >> 5;
     const int red_blks = (tot_red + w_cta - 1) / w_cta;
@@ -2024,6 +2098,92 @@ void exl3_multi_splitk_kbit_kernel(
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
     const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_p) * TILE_U32;
     const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_p + n_tile) * TILE_U32;
+
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    if constexpr (!M_EQ_1) {
+#if defined(NEFON_HIP_WMMA_GFX11)
+        __shared__ uint32_t s_w[4][4][16][12];
+#endif
+        const int wcol = lane_id & 15;
+        const int whi  = lane_id >> 4;
+        const bool valid_w = (wcol < M);
+        const half* x_wptr = valid_w ? (x_p + static_cast<size_t>(wcol) * K + (k_start << 4)) : nullptr;
+        wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const wmma_hv_t zero_hv = {};
+        if constexpr (K_BITS == 4) {
+            const uint32_t* tp_lane = tile_ptr + lane_id;
+            uint32_t p_lo = (k_start < k_end) ? __ldg(tp_lane) : 0u;
+            int kt = k_start;
+#if defined(NEFON_HIP_WMMA_GFX11)
+            const int l16 = lane_id & 15;
+            const int hi_w = lane_id >> 4;
+            for (; kt + 3 < k_end; kt += 4) {
+                const uint32_t p_1 = __ldg(tp_lane + 1 * kt_stride_u32);
+                const uint32_t p_2 = __ldg(tp_lane + 2 * kt_stride_u32);
+                const uint32_t p_3 = __ldg(tp_lane + 3 * kt_stride_u32);
+                const uint32_t p_4 = (kt + 4 < k_end) ? __ldg(tp_lane + 4 * kt_stride_u32) : 0u;
+                uint32_t a0, a1, a2, a3, c0, c1, c2, c3, e0, e1, e2, e3, f0, f1, f2, f3;
+                dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
+                dq8_mul1_4bit_reg_mma_a(p_1,  lane_id, c0, c1, c2, c3);
+                dq8_mul1_4bit_reg_mma_a(p_2,  lane_id, e0, e1, e2, e3);
+                dq8_mul1_4bit_reg_mma_a(p_3,  lane_id, f0, f1, f2, f3);
+                mma_a_to_wmma_hv_lds_store(a0, a1, a2, a3, lane_id, s_w[warp_id][0]);
+                mma_a_to_wmma_hv_lds_store(c0, c1, c2, c3, lane_id, s_w[warp_id][1]);
+                mma_a_to_wmma_hv_lds_store(e0, e1, e2, e3, lane_id, s_w[warp_id][2]);
+                mma_a_to_wmma_hv_lds_store(f0, f1, f2, f3, lane_id, s_w[warp_id][3]);
+                const wmma_hv_t b0 = valid_w ? ld_wmma_hv(x_wptr,      hi_w) : zero_hv;
+                const wmma_hv_t b1 = valid_w ? ld_wmma_hv(x_wptr + 16, hi_w) : zero_hv;
+                const wmma_hv_t b2 = valid_w ? ld_wmma_hv(x_wptr + 32, hi_w) : zero_hv;
+                const wmma_hv_t b3 = valid_w ? ld_wmma_hv(x_wptr + 48, hi_w) : zero_hv;
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&s_w[warp_id][0][l16][0], hi_w), b0, wacc);
+                wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&s_w[warp_id][1][l16][0], hi_w), b1, wacc);
+                wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&s_w[warp_id][2][l16][0], hi_w), b2, wacc);
+                wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&s_w[warp_id][3][l16][0], hi_w), b3, wacc);
+                tp_lane += 4 * kt_stride_u32;
+                x_wptr  += 64;
+                p_lo     = p_4;
+            }
+#endif
+            for (; kt < k_end; ++kt) {
+                const uint32_t p_next = (kt + 1 < k_end) ? __ldg(tp_lane + kt_stride_u32) : 0u;
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
+#if defined(NEFON_HIP_WMMA_GFX11)
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, s_w[warp_id][kt & 1]);
+#else
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+#endif
+                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                tp_lane += kt_stride_u32;
+                x_wptr  += 16;
+                p_lo     = p_next;
+            }
+        } else {
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
+#if defined(NEFON_HIP_WMMA_GFX11)
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, s_w[warp_id][kt & 1]);
+#else
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+#endif
+                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                tile_ptr += kt_stride_u32;
+                x_wptr   += 16;
+            }
+        }
+        if (valid_w) {
+            float* dst_ks = partials + (static_cast<size_t>(ks) * M + wcol) * args.total_N
+                          + args.n_off[p] + n_tile * 16;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, whi)] = wacc[j];
+        }
+        return;
+    }
+#endif
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     if constexpr (K_BITS == 4) {
@@ -2109,6 +2269,7 @@ void launch_exl3_multi_linear_kbit(
     args.cta_off[spec.count]    = cum_cta;
     args.blk128_off[spec.count] = cum_blk128;
     args.total_N = cum_n;
+    args.fuse_silu_mul_out = (spec.count == 2 && args.out_n[0] == args.out_n[1]) ? spec.fuse_silu_mul_out : nullptr;
 
     const int total_kt = args.K >> 4;
     const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
@@ -2135,7 +2296,7 @@ void launch_exl3_multi_linear_kbit(
         else        exl3_multi_splitk_kbit_kernel<4, false><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
     }
 
-    const int tot_red = M * cum_blk128;
+    const int tot_red = (args.fuse_silu_mul_out != nullptr) ? (M * args.blk128_off[1]) : (M * cum_blk128);
     const int thr_red = (tot_red <= 128) ? 32 : 256;
     const int w_cta   = thr_red >> 5;
     wht128_reduce_multi_svh_kernel<<<(tot_red + w_cta - 1) / w_cta, thr_red, 0, stream>>>(partials, args, M, k_grid);
@@ -4721,7 +4882,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
 #if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
     {
 #if defined(NEFON_HIP_WMMA_GFX11)
-        __shared__ uint32_t s_w[4][2][16][12];
+        __shared__ uint32_t s_w[4][4][16][12];
 #endif
         const int wcol = lane & 15;
         const int whi  = lane >> 4;
@@ -5093,7 +5254,7 @@ void moe_down_verify_routed_4bit_splitk_kernel(
 #if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
     {
 #if defined(NEFON_HIP_WMMA_GFX11)
-        __shared__ uint32_t s_w[4][2][16][12];
+        __shared__ uint32_t s_w[4][4][16][12];
 #endif
         const int wcol = lane & 15;
         const int whi  = lane >> 4;
@@ -5894,7 +6055,7 @@ static void launch_moe_shared_expert_with_lora(
             exl3_multi_splitk_6bit_kernel<false><<<dim3(cum_cta, k_grid), 128, 0, stream>>>(
                 x_rot_all, args, gu_partials, M, k_grid);
         }
-        const int tot_red = M * cum_blk128;
+        const int tot_red = (args.fuse_silu_mul_out != nullptr) ? (M * args.blk128_off[1]) : (M * cum_blk128);
         const int thr_red = (tot_red <= 128) ? 32 : 256;
         const int w_cta   = thr_red >> 5;
         const int red_blks = (tot_red + w_cta - 1) / w_cta;

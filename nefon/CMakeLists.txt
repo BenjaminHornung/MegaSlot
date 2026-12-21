@@ -83,6 +83,10 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_moe.cu
     csrc/qwen4exp/qwen4exp_engine.cu
     csrc/qwen4exp/qwen4exp_draft.cu
+    csrc/muse_glimmer/muse_glimmer_kernels.cu
+    csrc/muse_glimmer/muse_glimmer_engine.cu
+    csrc/muse_glimmer/muse_glimmer_dflash2.cu
+    csrc/muse_glimmer/muse_glimmer_mtp1.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -98,6 +102,8 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
+    csrc/muse_glimmer/muse_glimmer_chat.cpp
+    csrc/muse_glimmer/muse_glimmer_http_server.cpp
 )
 
 set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
@@ -171,6 +177,9 @@ target_link_libraries(nefon-serve PRIVATE nefon_core)
 add_executable(nefon-lsa-dump csrc/tools/lsa_dump.cpp)
 target_link_libraries(nefon-lsa-dump PRIVATE nefon_core)
 
+add_executable(nefon-mtp1-calib csrc/muse_glimmer/mtp1_calib_dump.cpp)
+target_link_libraries(nefon-mtp1-calib PRIVATE nefon_core)
+
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
 #   NEFON_TEST_MODEL_DIR: when set, the model-backed tests are registered as well
@@ -188,7 +197,7 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
-            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -433,6 +442,15 @@ if(BUILD_TESTING)
     add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)
     add_test(NAME inkling2_chat COMMAND test_inkling2_chat)
+
+    add_executable(test_muse_glimmer_chat tests/test_muse_glimmer_chat.cpp)
+    target_link_libraries(test_muse_glimmer_chat PRIVATE nefon_core)
+    add_test(NAME muse_glimmer_chat COMMAND test_muse_glimmer_chat)
+
+    add_executable(test_muse_glimmer tests/test_muse_glimmer.cu)
+    target_link_libraries(test_muse_glimmer PRIVATE nefon_core)
+    add_test(NAME muse_glimmer COMMAND test_muse_glimmer)
+    set_tests_properties(muse_glimmer PROPERTIES LABELS "gpu")
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

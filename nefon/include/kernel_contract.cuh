@@ -240,6 +240,8 @@ struct Exl3MultiProj6 {
     const half* gdn_conv_in    = nullptr; // [8192, 3]
     half*       gdn_conv_out   = nullptr; // [8192, 3]
     float*      gdn_qkv_silu   = nullptr; // [8192] FP32 post-conv+SiLU output
+    // Optional fused SiLU(proj0) * proj1 -> FP16 output (when count == 2 && out_n[0] == out_n[1]):
+    half*       fuse_silu_mul_out = nullptr;
 };
 
 void launch_exl3_multi_linear_6bit(
