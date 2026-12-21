@@ -4,16 +4,20 @@
 #include <sys/stat.h>
 #if defined(_WIN32)
 #include <io.h>
+#include <process.h>
 #include "win_compat.hpp"
 #else
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -98,15 +102,91 @@ bool pread_all_fd(int fd, void* buf, size_t len, int64_t off) {
     return true;
 }
 
+static std::atomic<uint64_t> g_tmp_ctr{0};
+
+unsigned long current_pid() noexcept {
+#if defined(_WIN32)
+    return static_cast<unsigned long>(::_getpid());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
+
+uint64_t load_le64(const uint8_t* p) noexcept {
+    return static_cast<uint64_t>(p[0]) |
+           (static_cast<uint64_t>(p[1]) << 8) |
+           (static_cast<uint64_t>(p[2]) << 16) |
+           (static_cast<uint64_t>(p[3]) << 24) |
+           (static_cast<uint64_t>(p[4]) << 32) |
+           (static_cast<uint64_t>(p[5]) << 40) |
+           (static_cast<uint64_t>(p[6]) << 48) |
+           (static_cast<uint64_t>(p[7]) << 56);
+}
+
+inline uint64_t rotl64(uint64_t x, int r) noexcept {
+    return (x << r) | (x >> (64 - r));
+}
+
+inline uint64_t avalanche64(uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+
+bool fsync_fd_all(int fd) {
+#if defined(_WIN32)
+    return ::_commit(fd) == 0;
+#else
+    while (::fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        return false;
+    }
+    return true;
+#endif
+}
+
+void fsync_parent_dir(const std::string& path) {
+#if !defined(_WIN32)
+    const fs::path parent = fs::path(path).parent_path();
+    if (parent.empty()) return;
+    int dfd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        (void)::fsync(dfd);
+        ::close(dfd);
+    }
+#else
+    (void)path;
+#endif
+}
+
+bool unlink_spill_file(const std::string& path) {
+    if (::unlink(path.c_str()) == 0) return true;
+    if (errno == ENOENT) return true;
+    std::fprintf(stderr, "[PrefixSpill] Warning: failed to unlink %s: %s\n",
+                 path.c_str(), std::strerror(errno));
+    return false;
+}
+
+bool is_temp_spill_file(const fs::path& p) {
+    const std::string name = p.filename().string();
+    if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) return true;
+    return name.find(".tmp.") != std::string::npos;
+}
+
 bool atomic_write_file(const std::string& final_path,
                        const void* hdr, size_t hdr_bytes,
                        const void* payload, size_t payload_bytes) {
-    std::string tmp_path = final_path + ".tmp";
+    const uint64_t seq = g_tmp_ctr.fetch_add(1, std::memory_order_relaxed);
+    std::string tmp_path = final_path + ".tmp." + std::to_string(current_pid()) + "." + std::to_string(seq);
     int fd = spill_open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
     bool ok = true;
     if (hdr && hdr_bytes > 0) ok = write_all_fd(fd, hdr, hdr_bytes);
     if (ok && payload && payload_bytes > 0) ok = write_all_fd(fd, payload, payload_bytes);
+    if (ok) ok = fsync_fd_all(fd);
     if (::close(fd) != 0) ok = false;
     if (!ok) {
         ::unlink(tmp_path.c_str());
@@ -116,13 +196,94 @@ bool atomic_write_file(const std::string& final_path,
         ::unlink(tmp_path.c_str());
         return false;
     }
+    fsync_parent_dir(final_path);
     return true;
 }
 
 } // namespace
 
+uint64_t PrefixDiskSpill::compute_payload_checksum(const void* data, size_t bytes) noexcept {
+    static constexpr uint64_t P1 = 0x9E3779B185EBCA87ULL;
+    static constexpr uint64_t P2 = 0xC2B2AE3D27D4EB4FULL;
+    static constexpr uint64_t P4 = 0x85EBCA77C2B2AE63ULL;
+    static constexpr uint64_t P5 = 0x27D4EB2F165667C5ULL;
+
+    static_assert(sizeof(DiskKvHeader) == 136, "DiskKvHeader layout changed");
+    static_assert(offsetof(DiskKvHeader, flags) == 44, "DiskKvHeader::flags offset changed");
+    static_assert(offsetof(DiskKvHeader, payload_bytes) == 112, "DiskKvHeader::payload_bytes offset changed");
+    static_assert(offsetof(DiskKvHeader, payload_checksum) == 120, "DiskKvHeader::payload_checksum offset changed");
+    static_assert(offsetof(DiskKvHeader, model_fp) == 128, "DiskKvHeader::model_fp offset changed");
+    static_assert(sizeof(DiskStateHeader) == 1128, "DiskStateHeader layout changed");
+    static_assert(offsetof(DiskStateHeader, flags) == 56, "DiskStateHeader::flags offset changed");
+    static_assert(offsetof(DiskStateHeader, payload_bytes) == 80, "DiskStateHeader::payload_bytes offset changed");
+    static_assert(offsetof(DiskStateHeader, payload_checksum) == 88, "DiskStateHeader::payload_checksum offset changed");
+    static_assert(offsetof(DiskStateHeader, model_fp) == 96, "DiskStateHeader::model_fp offset changed");
+    static_assert(offsetof(DiskStateHeader, tiles) == 104, "DiskStateHeader::tiles offset changed");
+
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t rem = bytes;
+    uint64_t h = 0;
+
+    if (p && rem >= 32) {
+        uint64_t v1 = P1 + P2;
+        uint64_t v2 = P2;
+        uint64_t v3 = 0;
+        uint64_t v4 = 0ULL - P1;
+        while (rem >= 32) {
+            v1 = rotl64(v1 + load_le64(p + 0) * P2, 31) * P1;
+            v2 = rotl64(v2 + load_le64(p + 8) * P2, 31) * P1;
+            v3 = rotl64(v3 + load_le64(p + 16) * P2, 31) * P1;
+            v4 = rotl64(v4 + load_le64(p + 24) * P2, 31) * P1;
+            p += 32;
+            rem -= 32;
+        }
+        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h = (h ^ (rotl64(v1 * P2, 31) * P1)) * P1 + P4;
+        h = (h ^ (rotl64(v2 * P2, 31) * P1)) * P1 + P4;
+        h = (h ^ (rotl64(v3 * P2, 31) * P1)) * P1 + P4;
+        h = (h ^ (rotl64(v4 * P2, 31) * P1)) * P1 + P4;
+    } else {
+        h = P5;
+    }
+
+    h += static_cast<uint64_t>(bytes);
+    if (p) {
+        while (rem >= 8) {
+            const uint64_t k1 = rotl64(load_le64(p) * P2, 31) * P1;
+            h = rotl64(h ^ k1, 27) * P1 + P4;
+            p += 8;
+            rem -= 8;
+        }
+        while (rem > 0) {
+            h = rotl64(h ^ (static_cast<uint64_t>(*p++) * P5), 11) * P1;
+            --rem;
+        }
+    }
+    return avalanche64(h);
+}
+
 PrefixDiskSpill::~PrefixDiskSpill() {
     release();
+}
+
+void PrefixDiskSpill::release_lock() noexcept {
+#if defined(_WIN32)
+    if (lock_handle_) {
+        HANDLE h = static_cast<HANDLE>(lock_handle_);
+        OVERLAPPED ov{};
+        (void)::UnlockFileEx(h, 0, 1, 0, &ov);
+        (void)::CloseHandle(h);
+        lock_handle_ = nullptr;
+    }
+    lock_fd_ = -1;
+#else
+    if (lock_fd_ >= 0) {
+        (void)::flock(lock_fd_, LOCK_UN);
+        (void)::close(lock_fd_);
+        lock_fd_ = -1;
+    }
+    lock_handle_ = nullptr;
+#endif
 }
 
 std::string PrefixDiskSpill::kv_path(Hash128 h) const {
@@ -139,14 +300,65 @@ std::string PrefixDiskSpill::gdn_path(Hash128 root_h, int pos) const {
 
 bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
                            size_t kv_payload_bytes, size_t state_payload_bytes,
-                           uint32_t kv_layout_tag) {
+                           uint32_t kv_layout_tag, uint64_t model_fp) {
     release();
     if (dir.empty() || max_bytes < (kv_payload_bytes + state_payload_bytes) * 2) {
         return false;
     }
-    kv_layout_tag_ = kv_layout_tag & KV_LAYOUT_MASK;
     try {
         fs::create_directories(dir);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[PrefixSpill] Failed to create dir %s: %s\n", dir.c_str(), e.what());
+        return false;
+    }
+
+    // Acquire exclusive non-blocking process lock before touching any spill files.
+    const std::string lock_path = dir + "/.lock";
+#if defined(_WIN32)
+    HANDLE lh = ::CreateFileA(
+        lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (lh == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "[PrefixSpill] Failed to open lock file %s (err=%lu); disabling disk spill\n",
+                     lock_path.c_str(), static_cast<unsigned long>(::GetLastError()));
+        enabled_.store(false, std::memory_order_release);
+        return false;
+    }
+    OVERLAPPED ov{};
+    if (!::LockFileEx(lh, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+        const unsigned long err = static_cast<unsigned long>(::GetLastError());
+        ::CloseHandle(lh);
+        std::fprintf(stderr,
+                     "[PrefixSpill] Spill directory %s is locked by another process (err=%lu); disabling disk spill\n",
+                     dir.c_str(), err);
+        enabled_.store(false, std::memory_order_release);
+        return false;
+    }
+    lock_handle_ = lh;
+#else
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (lfd < 0) {
+        std::fprintf(stderr, "[PrefixSpill] Failed to open lock file %s: %s; disabling disk spill\n",
+                     lock_path.c_str(), std::strerror(errno));
+        enabled_.store(false, std::memory_order_release);
+        return false;
+    }
+    if (::flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        const int err = errno;
+        ::close(lfd);
+        std::fprintf(stderr,
+                     "[PrefixSpill] Spill directory %s is locked by another process (%s); disabling disk spill\n",
+                     dir.c_str(), std::strerror(err));
+        enabled_.store(false, std::memory_order_release);
+        return false;
+    }
+    lock_fd_ = lfd;
+#endif
+
+    kv_layout_tag_ = kv_layout_tag & KV_LAYOUT_MASK;
+    model_fp_ = model_fp;
+    try {
         kv_dir_  = dir + "/kv";
         st_dir_  = dir + "/st";
         gdn_dir_ = dir + "/gdn";
@@ -154,7 +366,10 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
         fs::create_directories(st_dir_);
         fs::create_directories(gdn_dir_);
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[PrefixSpill] Failed to create dir %s: %s\n", dir.c_str(), e.what());
+        std::fprintf(stderr, "[PrefixSpill] Failed to create subdirs under %s: %s\n", dir.c_str(), e.what());
+        release_lock();
+        model_fp_ = 0;
+        enabled_.store(false, std::memory_order_release);
         return false;
     }
 
@@ -163,14 +378,15 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
     kv_payload_bytes_ = kv_payload_bytes;
     state_payload_bytes_ = state_payload_bytes;
     stop_ = false;
-    enabled_ = true;
 
     scan_existing();
     writer_ = std::thread(&PrefixDiskSpill::writer_loop, this);
+    enabled_.store(true, std::memory_order_release);
 
     std::fprintf(stderr,
-                 "[PrefixSpill] L3 NVMe spillover ready at %s (budget=%.1f GiB, loaded %zu KV + %zu state, %.2f GiB on disk)\n",
+                 "[PrefixSpill] L3 NVMe spillover ready at %s (fp=%016llx, budget=%.1f GiB, loaded %zu KV + %zu state, %.2f GiB on disk)\n",
                  dir_.c_str(),
+                 static_cast<unsigned long long>(model_fp_),
                  static_cast<double>(max_bytes_) / static_cast<double>(1ULL << 30),
                  kv_index_.size(), st_index_.size(),
                  static_cast<double>(total_bytes_.load()) / static_cast<double>(1ULL << 30));
@@ -178,42 +394,71 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
 }
 
 void PrefixDiskSpill::release() {
-    if (!enabled_) return;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        stop_ = true;
+    const bool was_enabled = enabled_.exchange(false, std::memory_order_acq_rel);
+    if (was_enabled || writer_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        cv_space_.notify_all();
+        if (writer_.joinable()) writer_.join();
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            pending_.clear();
+            kv_index_.clear();
+            st_index_.clear();
+            gdn_files_.clear();
+            total_bytes_.store(0);
+        }
     }
-    cv_.notify_all();
-    cv_space_.notify_all();
-    if (writer_.joinable()) writer_.join();
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        pending_.clear();
-        kv_index_.clear();
-        st_index_.clear();
-        gdn_files_.clear();
-        total_bytes_.store(0);
-    }
-    enabled_ = false;
+    model_fp_ = 0;
+    release_lock();
 }
 
 void PrefixDiskSpill::flush() {
-    if (!enabled_) return;
+    if (!enabled()) return;
     std::unique_lock<std::mutex> lk(mtx_);
-    cv_done_.wait(lk, [&]() { return pending_.empty() && !writer_busy_; });
+    cv_done_.wait(lk, [&]() { return stop_ || (pending_.empty() && !writer_busy_); });
 }
 
 void PrefixDiskSpill::clear() {
-    if (!enabled_) return;
+    if (!enabled()) return;
     flush();
     std::lock_guard<std::mutex> lk(mtx_);
-    for (const auto& kv : kv_index_) ::unlink(kv_path(kv.first).c_str());
-    for (const auto& st : st_index_) ::unlink(state_path(st.first).c_str());
-    for (const auto& gf : gdn_files_) ::unlink(gf.first.c_str());
-    kv_index_.clear();
-    st_index_.clear();
-    gdn_files_.clear();
-    total_bytes_.store(0);
+    for (auto it = kv_index_.begin(); it != kv_index_.end(); ) {
+        if (unlink_spill_file(kv_path(it->first))) {
+            const uint64_t sz = it->second.file_bytes;
+            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            it = kv_index_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = st_index_.begin(); it != st_index_.end(); ) {
+        if (unlink_spill_file(state_path(it->first))) {
+            const uint64_t sz = it->second.file_bytes;
+            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            it = st_index_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = gdn_files_.begin(); it != gdn_files_.end(); ) {
+        if (unlink_spill_file(it->first)) {
+            const uint64_t sz = it->second;
+            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            it = gdn_files_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (kv_index_.empty() && st_index_.empty() && gdn_files_.empty()) {
+        total_bytes_.store(0, std::memory_order_relaxed);
+    }
 }
 
 void PrefixDiskSpill::scan_existing() {
@@ -224,8 +469,8 @@ void PrefixDiskSpill::scan_existing() {
     for (const auto& ent : fs::directory_iterator(kv_dir_, ec)) {
         if (!ent.is_regular_file()) continue;
         const std::string p = ent.path().string();
-        if (p.size() >= 4 && p.compare(p.size() - 4, 4, ".tmp") == 0) {
-            ::unlink(p.c_str());
+        if (is_temp_spill_file(ent.path())) {
+            (void)unlink_spill_file(p);
             continue;
         }
         int fd = spill_open(p, O_RDONLY);
@@ -238,13 +483,13 @@ void PrefixDiskSpill::scan_existing() {
                             hdr.version == FORMAT_VER;
         if (!hdr_ok) {
             ::close(fd);
-            ::unlink(p.c_str());
+            (void)unlink_spill_file(p);
             continue;
         }
         const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
-        if (file_layout != kv_layout_tag_) {
-            // Written under a different --kv-cache/state-format mode; skip without touching
-            // or indexing so a later mode switch still finds its files intact.
+        if (file_layout != kv_layout_tag_ || hdr.model_fp != model_fp_) {
+            // Written under a different --kv-cache/state-format mode or model fingerprint;
+            // skip without touching or indexing so a later switch still finds its files intact.
             ::close(fd);
             continue;
         }
@@ -252,7 +497,7 @@ void PrefixDiskSpill::scan_existing() {
                         static_cast<uint64_t>(st.st_size) == sizeof(hdr) + kv_payload_bytes_;
         ::close(fd);
         if (!ok) {
-            ::unlink(p.c_str());
+            (void)unlink_spill_file(p);
             continue;
         }
         Hash128 h{hdr.hash_hi, hdr.hash_lo};
@@ -271,8 +516,8 @@ void PrefixDiskSpill::scan_existing() {
     for (const auto& ent : fs::directory_iterator(st_dir_, ec)) {
         if (!ent.is_regular_file()) continue;
         const std::string p = ent.path().string();
-        if (p.size() >= 4 && p.compare(p.size() - 4, 4, ".tmp") == 0) {
-            ::unlink(p.c_str());
+        if (is_temp_spill_file(ent.path())) {
+            (void)unlink_spill_file(p);
             continue;
         }
         int fd = spill_open(p, O_RDONLY);
@@ -285,13 +530,13 @@ void PrefixDiskSpill::scan_existing() {
                             hdr.version == FORMAT_VER;
         if (!hdr_ok) {
             ::close(fd);
-            ::unlink(p.c_str());
+            (void)unlink_spill_file(p);
             continue;
         }
         const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
-        if (file_layout != kv_layout_tag_) {
-            // Written under a different --kv-cache/state-format mode; skip without touching
-            // or indexing so a later mode switch still finds its files intact.
+        if (file_layout != kv_layout_tag_ || hdr.model_fp != model_fp_) {
+            // Written under a different --kv-cache/state-format mode or model fingerprint;
+            // skip without touching or indexing so a later switch still finds its files intact.
             ::close(fd);
             continue;
         }
@@ -299,7 +544,7 @@ void PrefixDiskSpill::scan_existing() {
                         static_cast<uint64_t>(st.st_size) == sizeof(hdr) + state_payload_bytes_;
         ::close(fd);
         if (!ok) {
-            ::unlink(p.c_str());
+            (void)unlink_spill_file(p);
             continue;
         }
         Hash128 h{hdr.hash_hi, hdr.hash_lo};
@@ -323,17 +568,18 @@ void PrefixDiskSpill::scan_existing() {
     // so orphaned .f16 files would otherwise permanently eat into the L3 KV/state disk budget.
     for (const auto& ent : fs::directory_iterator(gdn_dir_, ec)) {
         if (!ent.is_regular_file()) continue;
-        ::unlink(ent.path().string().c_str());
+        (void)unlink_spill_file(ent.path().string());
     }
 
     total_bytes_.store(bytes);
     enforce_disk_budget_locked();
 }
 
-void PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
+bool PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
                                  const void* payload, size_t payload_bytes) {
-    if (!enabled_ || !payload || payload_bytes != kv_payload_bytes_) return;
+    if (!enabled() || !payload || payload_bytes != kv_payload_bytes_) return false;
     std::unique_lock<std::mutex> lk(mtx_);
+    if (stop_) return false;
     // Update queued duplicate if not currently being written by writer_loop (index 0 when writer_busy_)
     const size_t start_idx = writer_busy_ ? 1 : 0;
     for (size_t i = start_idx; i < pending_.size(); ++i) {
@@ -341,13 +587,13 @@ void PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
         if (!pw.is_state && pw.hash == hash) {
             pw.kv_meta = meta;
             std::memcpy(pw.payload.data(), payload, payload_bytes);
-            return;
+            return true;
         }
     }
     // Backpressure instead of dropping chunks during a burst eviction (e.g. 100 chunks from a 200K user),
     // so an evicted chain never loses a middle link while keeping staging RAM bounded to MAX_PENDING_WRITES.
     cv_space_.wait(lk, [&]() { return stop_ || pending_.size() < MAX_PENDING_WRITES; });
-    if (stop_) return;
+    if (stop_) return false;
     PendingWrite pw;
     pw.is_state = false;
     pw.hash = hash;
@@ -358,23 +604,25 @@ void PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
     std::memcpy(pw.payload.data(), payload, payload_bytes);
     pending_.push_back(std::move(pw));
     cv_.notify_one();
+    return true;
 }
 
-void PrefixDiskSpill::enqueue_state(Hash128 hash, const StateDiskMeta& meta,
+bool PrefixDiskSpill::enqueue_state(Hash128 hash, const StateDiskMeta& meta,
                                     const void* payload, size_t payload_bytes) {
-    if (!enabled_ || !payload || payload_bytes != state_payload_bytes_) return;
+    if (!enabled() || !payload || payload_bytes != state_payload_bytes_) return false;
     std::unique_lock<std::mutex> lk(mtx_);
+    if (stop_) return false;
     const size_t start_idx = writer_busy_ ? 1 : 0;
     for (size_t i = start_idx; i < pending_.size(); ++i) {
         auto& pw = pending_[i];
         if (pw.is_state && pw.hash == hash) {
             pw.st_meta = meta;
             std::memcpy(pw.payload.data(), payload, payload_bytes);
-            return;
+            return true;
         }
     }
     cv_space_.wait(lk, [&]() { return stop_ || pending_.size() < MAX_PENDING_WRITES; });
-    if (stop_) return;
+    if (stop_) return false;
     PendingWrite pw;
     pw.is_state = true;
     pw.hash = hash;
@@ -385,6 +633,7 @@ void PrefixDiskSpill::enqueue_state(Hash128 hash, const StateDiskMeta& meta,
     std::memcpy(pw.payload.data(), payload, payload_bytes);
     pending_.push_back(std::move(pw));
     cv_.notify_one();
+    return true;
 }
 
 void PrefixDiskSpill::writer_loop() {
@@ -424,6 +673,8 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.flags = (pw.kv_meta.has_exact_mask ? 1u : 0u) | (kv_layout_tag_ << KV_LAYOUT_SHIFT);
         std::memcpy(hdr.exact_mask, pw.kv_meta.exact_mask, sizeof(hdr.exact_mask));
         hdr.payload_bytes = pw.payload.size();
+        hdr.payload_checksum = compute_payload_checksum(pw.payload.data(), pw.payload.size());
+        hdr.model_fp = model_fp_;
 
         if (atomic_write_file(kv_path(pw.hash), &hdr, sizeof(hdr), pw.payload.data(), pw.payload.size())) {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -455,6 +706,8 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.ple_last_ids[0] = pw.st_meta.ple_last_ids[0];
         hdr.ple_last_ids[1] = pw.st_meta.ple_last_ids[1];
         hdr.payload_bytes = pw.payload.size();
+        hdr.payload_checksum = compute_payload_checksum(pw.payload.data(), pw.payload.size());
+        hdr.model_fp = model_fp_;
         std::memcpy(hdr.tiles, pw.st_meta.tiles, static_cast<size_t>(hdr.n_tiles) * sizeof(int));
 
         if (atomic_write_file(state_path(pw.hash), &hdr, sizeof(hdr), pw.payload.data(), pw.payload.size())) {
@@ -475,20 +728,27 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
 }
 
 void PrefixDiskSpill::enforce_disk_budget_locked() {
+    std::vector<std::pair<bool, Hash128>> failed_evictions;
+    auto is_skipped = [&](bool is_st, Hash128 h) {
+        for (const auto& fe : failed_evictions) {
+            if (fe.first == is_st && fe.second == h) return true;
+        }
+        return false;
+    };
     while (total_bytes_.load(std::memory_order_relaxed) > max_bytes_) {
         // Evict oldest LRU entry across KV and State files
         bool found_st = false;
         Hash128 best_h{};
         uint64_t best_ep = UINT64_MAX;
         for (const auto& kv : kv_index_) {
-            if (kv.second.last_epoch < best_ep) {
+            if (kv.second.last_epoch < best_ep && !is_skipped(false, kv.first)) {
                 best_ep = kv.second.last_epoch;
                 best_h = kv.first;
                 found_st = false;
             }
         }
         for (const auto& st : st_index_) {
-            if (st.second.last_epoch < best_ep) {
+            if (st.second.last_epoch < best_ep && !is_skipped(true, st.first)) {
                 best_ep = st.second.last_epoch;
                 best_h = st.first;
                 found_st = true;
@@ -498,23 +758,29 @@ void PrefixDiskSpill::enforce_disk_budget_locked() {
         if (found_st) {
             auto it = st_index_.find(best_h);
             uint64_t sz = it->second.file_bytes;
-            ::unlink(state_path(best_h).c_str());
-            st_index_.erase(it);
-            uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
-            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            if (unlink_spill_file(state_path(best_h))) {
+                st_index_.erase(it);
+                uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            } else {
+                failed_evictions.emplace_back(true, best_h);
+            }
         } else {
             auto it = kv_index_.find(best_h);
             uint64_t sz = it->second.file_bytes;
-            ::unlink(kv_path(best_h).c_str());
-            kv_index_.erase(it);
-            uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
-            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            if (unlink_spill_file(kv_path(best_h))) {
+                kv_index_.erase(it);
+                uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            } else {
+                failed_evictions.emplace_back(false, best_h);
+            }
         }
     }
 }
 
 bool PrefixDiskSpill::has_kv(Hash128 hash, KvDiskMeta* out_meta) const {
-    if (!enabled_) return false;
+    if (!enabled()) return false;
     std::lock_guard<std::mutex> lk(mtx_);
     for (const auto& pw : pending_) {
         if (!pw.is_state && pw.hash == hash) {
@@ -529,7 +795,7 @@ bool PrefixDiskSpill::has_kv(Hash128 hash, KvDiskMeta* out_meta) const {
 }
 
 bool PrefixDiskSpill::has_state(Hash128 hash, StateDiskMeta* out_meta) const {
-    if (!enabled_) return false;
+    if (!enabled()) return false;
     std::lock_guard<std::mutex> lk(mtx_);
     for (const auto& pw : pending_) {
         if (pw.is_state && pw.hash == hash) {
@@ -544,7 +810,7 @@ bool PrefixDiskSpill::has_state(Hash128 hash, StateDiskMeta* out_meta) const {
 }
 
 bool PrefixDiskSpill::read_kv(Hash128 hash, void* dst_payload, size_t payload_bytes, KvDiskMeta* out_meta) {
-    if (!enabled_ || !dst_payload || payload_bytes != kv_payload_bytes_) return false;
+    if (!enabled() || !dst_payload || payload_bytes != kv_payload_bytes_) return false;
     KvDiskMeta meta{};
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -562,24 +828,63 @@ bool PrefixDiskSpill::read_kv(Hash128 hash, void* dst_payload, size_t payload_by
         meta = it->second;
     }
 
-    int fd = spill_open(kv_path(hash), O_RDONLY);
-    if (fd < 0) return false;
+    const std::string path = kv_path(hash);
+    int fd = spill_open(path, O_RDONLY);
+    if (fd < 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = kv_index_.find(hash);
+        if (it != kv_index_.end()) {
+            const uint64_t sz = it->second.file_bytes;
+            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            kv_index_.erase(it);
+        }
+        return false;
+    }
     DiskKvHeader hdr{};
-    bool ok = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
-              hdr.magic == KV_MAGIC &&
-              hdr.version == FORMAT_VER &&
-              hdr.payload_bytes == payload_bytes &&
-              (((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) == kv_layout_tag_) &&
-              pread_all_fd(fd, dst_payload, payload_bytes, static_cast<off_t>(sizeof(DiskKvHeader)));
+    const bool hdr_read = pread_all_fd(fd, &hdr, sizeof(hdr), 0);
+    const bool hdr_struct_ok = hdr_read &&
+                               hdr.magic == KV_MAGIC &&
+                               hdr.version == FORMAT_VER &&
+                               hdr.hash_hi == hash.hi &&
+                               hdr.hash_lo == hash.lo &&
+                               hdr.payload_bytes == payload_bytes;
+    const bool foreign_scope = hdr_struct_ok &&
+                               ((((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) != kv_layout_tag_) ||
+                                (hdr.model_fp != model_fp_));
+    bool payload_ok = false;
+    if (hdr_struct_ok && !foreign_scope) {
+        payload_ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<int64_t>(sizeof(DiskKvHeader))) &&
+                     compute_payload_checksum(dst_payload, payload_bytes) == hdr.payload_checksum;
+    }
     ::close(fd);
-    if (!ok) return false;
+    if (!hdr_struct_ok || foreign_scope || !payload_ok) {
+        bool unlinked = false;
+        if (!foreign_scope) {
+            std::fprintf(stderr,
+                         "[PrefixSpill] Rejecting corrupted KV spill file %s (hdr_ok=%d payload_ok=%d)\n",
+                         path.c_str(), hdr_struct_ok ? 1 : 0, payload_ok ? 1 : 0);
+            unlinked = unlink_spill_file(path);
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = kv_index_.find(hash);
+        if (it != kv_index_.end()) {
+            if (unlinked) {
+                const uint64_t sz = it->second.file_bytes;
+                const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            }
+            kv_index_.erase(it);
+        }
+        return false;
+    }
     if (out_meta) *out_meta = meta;
     l3_kv_hits_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
 bool PrefixDiskSpill::read_state(Hash128 hash, void* dst_payload, size_t payload_bytes, StateDiskMeta* out_meta) {
-    if (!enabled_ || !dst_payload || payload_bytes != state_payload_bytes_) return false;
+    if (!enabled() || !dst_payload || payload_bytes != state_payload_bytes_) return false;
     StateDiskMeta meta{};
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -597,18 +902,63 @@ bool PrefixDiskSpill::read_state(Hash128 hash, void* dst_payload, size_t payload
         meta = it->second;
     }
 
-    int fd = spill_open(state_path(hash), O_RDONLY);
-    if (fd < 0) return false;
-    bool ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<off_t>(sizeof(DiskStateHeader)));
+    const std::string path = state_path(hash);
+    int fd = spill_open(path, O_RDONLY);
+    if (fd < 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = st_index_.find(hash);
+        if (it != st_index_.end()) {
+            const uint64_t sz = it->second.file_bytes;
+            const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            st_index_.erase(it);
+        }
+        return false;
+    }
+    DiskStateHeader hdr{};
+    const bool hdr_read = pread_all_fd(fd, &hdr, sizeof(hdr), 0);
+    const bool hdr_struct_ok = hdr_read &&
+                               hdr.magic == STATE_MAGIC &&
+                               hdr.version == FORMAT_VER &&
+                               hdr.hash_hi == hash.hi &&
+                               hdr.hash_lo == hash.lo &&
+                               hdr.payload_bytes == payload_bytes;
+    const bool foreign_scope = hdr_struct_ok &&
+                               ((((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) != kv_layout_tag_) ||
+                                (hdr.model_fp != model_fp_));
+    bool payload_ok = false;
+    if (hdr_struct_ok && !foreign_scope) {
+        payload_ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<int64_t>(sizeof(DiskStateHeader))) &&
+                     compute_payload_checksum(dst_payload, payload_bytes) == hdr.payload_checksum;
+    }
     ::close(fd);
-    if (!ok) return false;
+    if (!hdr_struct_ok || foreign_scope || !payload_ok) {
+        bool unlinked = false;
+        if (!foreign_scope) {
+            std::fprintf(stderr,
+                         "[PrefixSpill] Rejecting corrupted state spill file %s (hdr_ok=%d payload_ok=%d)\n",
+                         path.c_str(), hdr_struct_ok ? 1 : 0, payload_ok ? 1 : 0);
+            unlinked = unlink_spill_file(path);
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = st_index_.find(hash);
+        if (it != st_index_.end()) {
+            if (unlinked) {
+                const uint64_t sz = it->second.file_bytes;
+                const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+            }
+            st_index_.erase(it);
+        }
+        return false;
+    }
     if (out_meta) *out_meta = meta;
     l3_state_hits_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
 bool PrefixDiskSpill::write_gdn_ckpt(Hash128 root_hash, int pos, const void* f16_data, size_t bytes) {
-    if (!enabled_ || !f16_data || bytes == 0) return false;
+    if (!enabled() || !f16_data || bytes == 0) return false;
     const std::string p = gdn_path(root_hash, pos);
     if (!atomic_write_file(p, nullptr, 0, f16_data, bytes)) return false;
     std::lock_guard<std::mutex> lk(mtx_);
@@ -622,7 +972,7 @@ bool PrefixDiskSpill::write_gdn_ckpt(Hash128 root_hash, int pos, const void* f16
 }
 
 bool PrefixDiskSpill::read_gdn_ckpt(Hash128 root_hash, int pos, void* dst_f16, size_t bytes) {
-    if (!enabled_ || !dst_f16 || bytes == 0) return false;
+    if (!enabled() || !dst_f16 || bytes == 0) return false;
     const std::string p = gdn_path(root_hash, pos);
     int fd = spill_open(p, O_RDONLY);
     if (fd < 0) return false;
@@ -632,16 +982,19 @@ bool PrefixDiskSpill::read_gdn_ckpt(Hash128 root_hash, int pos, void* dst_f16, s
 }
 
 void PrefixDiskSpill::prune_gdn_ckpts_for_prefix(Hash128 root_hash) {
-    if (!enabled_) return;
+    if (!enabled()) return;
     const std::string prefix = gdn_dir_ + "/" + hex128(root_hash) + "_";
     std::lock_guard<std::mutex> lk(mtx_);
     for (auto it = gdn_files_.begin(); it != gdn_files_.end(); ) {
         if (it->first.compare(0, prefix.size(), prefix) == 0) {
-            ::unlink(it->first.c_str());
-            uint64_t sz = it->second;
-            uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
-            total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
-            it = gdn_files_.erase(it);
+            if (unlink_spill_file(it->first)) {
+                uint64_t sz = it->second;
+                uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+                it = gdn_files_.erase(it);
+            } else {
+                ++it;
+            }
         } else {
             ++it;
         }

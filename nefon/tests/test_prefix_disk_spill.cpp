@@ -11,10 +11,12 @@
 
 #include "prefix_disk_spill.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -47,6 +49,37 @@ std::vector<uint8_t> mk_payload(size_t bytes, uint8_t tag) {
         v[i] = static_cast<uint8_t>((i * 31u + tag * 17u) & 0xFFu);
     }
     return v;
+}
+
+std::string hex128_test(Hash128 h) {
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%016llx_%016llx",
+                  static_cast<unsigned long long>(h.hi),
+                  static_cast<unsigned long long>(h.lo));
+    return std::string(buf);
+}
+
+bool patch_file_bytes(const std::string& path, size_t offset, const void* data, size_t len) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!f) return false;
+    f.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+    f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+    f.flush();
+    return f.good();
+}
+
+bool flip_file_byte(const std::string& path, size_t offset, uint8_t xor_mask = 0x01) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!f) return false;
+    f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    char b = 0;
+    f.read(&b, 1);
+    if (!f) return false;
+    b = static_cast<char>(static_cast<uint8_t>(b) ^ xor_mask);
+    f.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+    f.write(&b, 1);
+    f.flush();
+    return f.good();
 }
 
 } // namespace
@@ -99,9 +132,9 @@ int main(int argc, char** argv) {
         sm2.ple_last_ids[1] = 67890;
         sm2.kv_has_exact_mask = true;
 
-        sp.enqueue_kv(h1, km1, kv1.data(), KV_SZ);
-        sp.enqueue_kv(h2, km2, kv2.data(), KV_SZ);
-        sp.enqueue_state(h2, sm2, st2.data(), ST_SZ);
+        check(sp.enqueue_kv(h1, km1, kv1.data(), KV_SZ), "enqueue_kv(h1) returns true when active");
+        check(sp.enqueue_kv(h2, km2, kv2.data(), KV_SZ), "enqueue_kv(h2) returns true when active");
+        check(sp.enqueue_state(h2, sm2, st2.data(), ST_SZ), "enqueue_state(h2) returns true when active");
 
         // Zero-race read immediately (may hit pending queue or disk)
         std::vector<uint8_t> rd_kv1(KV_SZ, 0);
@@ -201,6 +234,194 @@ int main(int argc, char** argv) {
         check(sp2.total_bytes() <= (4ULL << 20), "budget enforcement keeps disk usage <= max_bytes");
         check(sp2.has_kv(mk_hash(29)), "LRU disk eviction retains newest entries");
         sp2.clear();
+    }
+
+    // Audit fixes verification: checksum corruption, header verification, .lock, model_fp isolation, shutdown enqueue
+    {
+        constexpr size_t KV_HDR_SZ = 136;
+        constexpr size_t ST_HDR_SZ = 1128;
+        constexpr size_t ST_FLAGS_OFF = 56;
+        const std::string audit_dir = test_dir + "_audit";
+        fs::remove_all(audit_dir);
+
+        // (a) Payload bit-flip & zero-fill corruption rejected by BOTH read_kv and read_state
+        {
+            const Hash128 hk_flip = mk_hash(2001), hk_zero = mk_hash(2002);
+            const Hash128 hs_flip = mk_hash(2003), hs_zero = mk_hash(2004);
+            auto p_kv_f = mk_payload(KV_SZ, 101);
+            auto p_kv_z = mk_payload(KV_SZ, 102);
+            auto p_st_f = mk_payload(ST_SZ, 103);
+            auto p_st_z = mk_payload(ST_SZ, 104);
+            {
+                PrefixDiskSpill sp;
+                check(sp.init(audit_dir, 8ULL << 20, KV_SZ, ST_SZ, /*kv_layout_tag=*/0x4200u, /*model_fp=*/0xABCDEF1234567890ULL),
+                      "audit: init succeeds with model_fp");
+                PrefixDiskSpill::KvDiskMeta km{}; km.prefix_tokens = 256;
+                PrefixDiskSpill::StateDiskMeta sm{}; sm.prefix_tokens = 256;
+                sp.enqueue_kv(hk_flip, km, p_kv_f.data(), KV_SZ);
+                sp.enqueue_kv(hk_zero, km, p_kv_z.data(), KV_SZ);
+                sp.enqueue_state(hs_flip, sm, p_st_f.data(), ST_SZ);
+                sp.enqueue_state(hs_zero, sm, p_st_z.data(), ST_SZ);
+                sp.flush();
+                sp.release();
+            }
+
+            const std::string kv_flip_p = audit_dir + "/kv/" + hex128_test(hk_flip) + ".kv";
+            const std::string kv_zero_p = audit_dir + "/kv/" + hex128_test(hk_zero) + ".kv";
+            const std::string st_flip_p = audit_dir + "/st/" + hex128_test(hs_flip) + ".st";
+            const std::string st_zero_p = audit_dir + "/st/" + hex128_test(hs_zero) + ".st";
+            std::vector<uint8_t> zeros(4096, 0);
+            check(flip_file_byte(kv_flip_p, KV_HDR_SZ + 1234, 0x04), "audit: flipped 1 bit in KV payload");
+            check(patch_file_bytes(kv_zero_p, KV_HDR_SZ + 4096, zeros.data(), zeros.size()), "audit: zero-filled slice in KV payload");
+            check(flip_file_byte(st_flip_p, ST_HDR_SZ + 5678, 0x80), "audit: flipped 1 bit in state payload");
+            check(patch_file_bytes(st_zero_p, ST_HDR_SZ + 8192, zeros.data(), zeros.size()), "audit: zero-filled slice in state payload");
+
+            // Also drop a stale unique temp file (.tmp.<pid>.<ctr>) and confirm startup scan deletes it
+            const std::string stale_tmp = audit_dir + "/kv/0000000000000001_0000000000000002.kv.tmp.99999.7";
+            {
+                std::ofstream f(stale_tmp, std::ios::binary);
+                f << "partial";
+            }
+
+            PrefixDiskSpill sp_chk;
+            check(sp_chk.init(audit_dir, 8ULL << 20, KV_SZ, ST_SZ, /*kv_layout_tag=*/0x4200u, /*model_fp=*/0xABCDEF1234567890ULL),
+                  "audit: remount succeeds after corruption");
+            check(!fs::exists(stale_tmp), "audit: startup scan removes stale .tmp.<pid>.<ctr> file");
+            std::vector<uint8_t> rd_kv(KV_SZ, 0), rd_st(ST_SZ, 0);
+            check(!sp_chk.read_kv(hk_flip, rd_kv.data(), KV_SZ) && !fs::exists(kv_flip_p) && !sp_chk.has_kv(hk_flip),
+                  "audit: read_kv rejects bit-flip, deletes file, and evicts index");
+            check(!sp_chk.read_kv(hk_zero, rd_kv.data(), KV_SZ) && !fs::exists(kv_zero_p) && !sp_chk.has_kv(hk_zero),
+                  "audit: read_kv rejects zero-fill, deletes file, and evicts index");
+            check(!sp_chk.read_state(hs_flip, rd_st.data(), ST_SZ) && !fs::exists(st_flip_p) && !sp_chk.has_state(hs_flip),
+                  "audit: read_state rejects bit-flip, deletes file, and evicts index");
+            check(!sp_chk.read_state(hs_zero, rd_st.data(), ST_SZ) && !fs::exists(st_zero_p) && !sp_chk.has_state(hs_zero),
+                  "audit: read_state rejects zero-fill, deletes file, and evicts index");
+        }
+
+        // (b) Wrong DiskStateHeader tag / version / magic rejected by read_state
+        {
+            const Hash128 h_tag = mk_hash(2101), h_ver = mk_hash(2102), h_mag = mk_hash(2103);
+            auto p_st = mk_payload(ST_SZ, 111);
+            PrefixDiskSpill::StateDiskMeta sm{}; sm.prefix_tokens = 256;
+            PrefixDiskSpill sp;
+            check(sp.init(audit_dir, 8ULL << 20, KV_SZ, ST_SZ, /*kv_layout_tag=*/0x4200u, /*model_fp=*/0xABCDEF1234567890ULL),
+                  "audit(b): init succeeds");
+            sp.enqueue_state(h_tag, sm, p_st.data(), ST_SZ);
+            sp.enqueue_state(h_ver, sm, p_st.data(), ST_SZ);
+            sp.enqueue_state(h_mag, sm, p_st.data(), ST_SZ);
+            sp.flush();
+
+            const std::string p_tag = audit_dir + "/st/" + hex128_test(h_tag) + ".st";
+            const std::string p_ver = audit_dir + "/st/" + hex128_test(h_ver) + ".st";
+            const std::string p_mag = audit_dir + "/st/" + hex128_test(h_mag) + ".st";
+            const uint32_t bad_flags = (0x9999u << PrefixDiskSpill::KV_LAYOUT_SHIFT);
+            const uint32_t bad_ver = 1u;
+            const uint32_t bad_magic = 0xDEADBEEFu;
+            check(patch_file_bytes(p_tag, ST_FLAGS_OFF, &bad_flags, sizeof(bad_flags)), "audit(b): patched state layout tag");
+            check(patch_file_bytes(p_ver, 4, &bad_ver, sizeof(bad_ver)), "audit(b): patched state version");
+            check(patch_file_bytes(p_mag, 0, &bad_magic, sizeof(bad_magic)), "audit(b): patched state magic");
+
+            std::vector<uint8_t> rd_st(ST_SZ, 0);
+            check(!sp.read_state(h_tag, rd_st.data(), ST_SZ) && fs::exists(p_tag) && !sp.has_state(h_tag),
+                  "audit(b): read_state rejects wrong layout tag without deleting foreign file");
+            check(!sp.read_state(h_ver, rd_st.data(), ST_SZ) && !fs::exists(p_ver) && !sp.has_state(h_ver),
+                  "audit(b): read_state rejects wrong version and deletes file");
+            check(!sp.read_state(h_mag, rd_st.data(), ST_SZ) && !fs::exists(p_mag) && !sp.has_state(h_mag),
+                  "audit(b): read_state rejects wrong magic and deletes file");
+            sp.release();
+        }
+
+        // (c) Exclusive .lock prevents second instance from mounting/corrupting active dir
+        {
+            const std::string lock_dir = audit_dir + "_lock";
+            const Hash128 hl = mk_hash(2201);
+            auto p_kv = mk_payload(KV_SZ, 121);
+            PrefixDiskSpill sp1;
+            check(sp1.init(lock_dir, 4ULL << 20, KV_SZ, ST_SZ, 0, 0x1111ULL),
+                  "audit(c): first instance acquires .lock");
+            PrefixDiskSpill::KvDiskMeta km{}; km.prefix_tokens = 256;
+            check(sp1.enqueue_kv(hl, km, p_kv.data(), KV_SZ), "audit(c): first instance enqueue_kv succeeds");
+            sp1.flush();
+
+            PrefixDiskSpill sp2;
+            check(!sp2.init(lock_dir, 4ULL << 20, KV_SZ, ST_SZ, 0, 0x1111ULL) && !sp2.enabled(),
+                  "audit(c): second instance detects .lock and disables itself cleanly");
+            check(!sp2.enqueue_kv(mk_hash(2202), km, p_kv.data(), KV_SZ),
+                  "audit(c): locked-out second instance rejects enqueue_kv");
+            // First instance's file must remain intact and readable
+            std::vector<uint8_t> rd_kv(KV_SZ, 0);
+            check(sp1.read_kv(hl, rd_kv.data(), KV_SZ) && rd_kv == p_kv,
+                  "audit(c): first instance files untouched after second instance lock failure");
+
+            sp1.release();
+            // After first releases, second can acquire and recover
+            check(sp2.init(lock_dir, 4ULL << 20, KV_SZ, ST_SZ, 0, 0x1111ULL) && sp2.enabled(),
+                  "audit(c): second instance mounts after first releases .lock");
+            std::fill(rd_kv.begin(), rd_kv.end(), 0);
+            check(sp2.read_kv(hl, rd_kv.data(), KV_SZ) && rd_kv == p_kv,
+                  "audit(c): second instance recovers first instance entry after handoff");
+            sp2.release();
+        }
+
+        // (d) Different model fingerprints isolate cleanly and never cross-load
+        {
+            const std::string fp_dir = audit_dir + "_fp";
+            const Hash128 hf = mk_hash(2301);
+            auto p_kv_a = mk_payload(KV_SZ, 131);
+            auto p_st_a = mk_payload(ST_SZ, 132);
+            constexpr uint64_t FP_V3 = 0x3333333333333333ULL;
+            constexpr uint64_t FP_V4 = 0x4444444444444444ULL;
+            PrefixDiskSpill::KvDiskMeta km{}; km.prefix_tokens = 256;
+            PrefixDiskSpill::StateDiskMeta sm{}; sm.prefix_tokens = 256;
+            {
+                PrefixDiskSpill sp_v3;
+                check(sp_v3.init(fp_dir, 8ULL << 20, KV_SZ, ST_SZ, 0, FP_V3), "audit(d): v3 model_fp init");
+                sp_v3.enqueue_kv(hf, km, p_kv_a.data(), KV_SZ);
+                sp_v3.enqueue_state(hf, sm, p_st_a.data(), ST_SZ);
+                sp_v3.flush();
+            }
+            {
+                PrefixDiskSpill sp_v4;
+                check(sp_v4.init(fp_dir, 8ULL << 20, KV_SZ, ST_SZ, 0, FP_V4), "audit(d): v4 model_fp init on same dir");
+                check(sp_v4.num_kv_entries() == 0 && sp_v4.num_state_entries() == 0 &&
+                          !sp_v4.has_kv(hf) && !sp_v4.has_state(hf),
+                      "audit(d): v4 model_fp skips v3 KV and state entries");
+                sp_v4.release();
+            }
+            {
+                PrefixDiskSpill sp_v3_again;
+                check(sp_v3_again.init(fp_dir, 8ULL << 20, KV_SZ, ST_SZ, 0, FP_V3), "audit(d): v3 model_fp remount");
+                std::vector<uint8_t> rd_kv(KV_SZ, 0), rd_st(ST_SZ, 0);
+                check(sp_v3_again.read_kv(hf, rd_kv.data(), KV_SZ) && rd_kv == p_kv_a &&
+                          sp_v3_again.read_state(hf, rd_st.data(), ST_SZ) && rd_st == p_st_a,
+                      "audit(d): v3 files preserved untouched and recovered");
+                sp_v3_again.release();
+            }
+        }
+
+        // (e) enqueue_kv and enqueue_state return false after shutdown (release)
+        {
+            const std::string sd_dir = audit_dir + "_shutdown";
+            PrefixDiskSpill sp_sd;
+            check(sp_sd.init(sd_dir, 4ULL << 20, KV_SZ, ST_SZ), "audit(e): init succeeds");
+            auto p_kv = mk_payload(KV_SZ, 141);
+            auto p_st = mk_payload(ST_SZ, 142);
+            PrefixDiskSpill::KvDiskMeta km{}; km.prefix_tokens = 256;
+            PrefixDiskSpill::StateDiskMeta sm{}; sm.prefix_tokens = 256;
+            check(sp_sd.enqueue_kv(mk_hash(2401), km, p_kv.data(), KV_SZ) &&
+                      sp_sd.enqueue_state(mk_hash(2402), sm, p_st.data(), ST_SZ),
+                  "audit(e): enqueue_kv/enqueue_state return true before release()");
+            sp_sd.release();
+            check(!sp_sd.enabled() &&
+                      !sp_sd.enqueue_kv(mk_hash(2403), km, p_kv.data(), KV_SZ) &&
+                      !sp_sd.enqueue_state(mk_hash(2404), sm, p_st.data(), ST_SZ),
+                  "audit(e): enqueue_kv/enqueue_state return false after release()");
+        }
+
+        fs::remove_all(audit_dir);
+        fs::remove_all(audit_dir + "_lock");
+        fs::remove_all(audit_dir + "_fp");
+        fs::remove_all(audit_dir + "_shutdown");
     }
 
     if (run_bench) {

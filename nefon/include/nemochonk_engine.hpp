@@ -900,6 +900,14 @@ private:
     bool prefix_fast_lookup_ = true;
     bool prefix_disk_writethrough_ = true;
     int prefix_hashed_blocks_ = 0;
+    Hash128 active_prefix_seed_hash() const noexcept {
+        return Hash128{
+            model_fp_hash_.hi ^ active_runtime_lora_hash_.hi,
+            model_fp_hash_.lo ^ active_runtime_lora_hash_.lo
+        };
+    }
+    uint64_t model_fp_ = 0;
+    Hash128 model_fp_hash_{};
     Hash128 prefix_rolling_hash_{};
     std::vector<Hash128> last_prefix_hashes_;
     std::vector<int64_t> last_prefix_tokens_;

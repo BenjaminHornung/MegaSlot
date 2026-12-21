@@ -932,6 +932,8 @@ void NemoChonkEngine::release() {
         std::lock_guard<std::mutex> lk(prefix_mtx_);
         prefix_ring_enabled_ = false;
         prefix_hashed_blocks_ = 0;
+        model_fp_ = 0;
+        model_fp_hash_ = {};
         prefix_rolling_hash_ = {};
         last_prefix_hashes_.clear();
         last_prefix_tokens_.clear();
@@ -3210,15 +3212,187 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         }
     }
 
+    // 8b. Optional Runtime Conditional Decensoring (nemochonk_decensor_v1)
+    // Loaded BEFORE computing the prefix disk-spill model fingerprint so decensor
+    // map identity and effective strengths isolate persisted KV/state caches.
+    decensor_cfg_ = opt.decensor;
+    decensor_in_think_ = false;
+    DecensorMap loaded_dmap;
+    float eff_dec_think = 0.0f;
+    float eff_dec_ans = 0.0f;
+    float eff_dec_tau = 0.0f;
+    if (decensor_cfg_.is_enabled()) {
+        std::string derr;
+        if (!loaded_dmap.load_from_path(decensor_cfg_.map_path, &derr)) {
+            throw std::runtime_error("NemoChonkEngine: failed to load decensor map: " + derr);
+        }
+        if (loaded_dmap.dim != cfg_.dim) {
+            throw std::runtime_error(
+                "NemoChonkEngine: decensor map dim mismatch (" +
+                std::to_string(loaded_dmap.dim) + " != " + std::to_string(cfg_.dim) + ")");
+        }
+        if (loaded_dmap.num_blocks > cfg_.num_blocks) {
+            throw std::runtime_error(
+                "NemoChonkEngine: decensor map num_blocks (" + std::to_string(loaded_dmap.num_blocks) +
+                ") exceeds model blocks (" + std::to_string(cfg_.num_blocks) + ")");
+        }
+        if (!decensor_gpu_.upload(loaded_dmap, stream_)) {
+            throw std::runtime_error("NemoChonkEngine: failed to upload decensor map to GPU");
+        }
+        decensor_gpu_.set_think_mode(false, decensor_cfg_, stream_);
+        eff_dec_think = decensor_cfg_.strength_scale *
+            (decensor_cfg_.think_strength >= 0.0f ? decensor_cfg_.think_strength : loaded_dmap.default_think_strength);
+        eff_dec_ans = decensor_cfg_.strength_scale *
+            (decensor_cfg_.answer_strength >= 0.0f ? decensor_cfg_.answer_strength : loaded_dmap.default_answer_strength);
+        eff_dec_tau = (decensor_cfg_.threshold_scale >= 0.0f)
+            ? decensor_cfg_.threshold_scale
+            : loaded_dmap.default_threshold_scale;
+        std::fprintf(stderr,
+            "[nemochonk] Runtime Decensor loaded: %d/%d hotspot blocks, rank=%d, "
+            "think_strength=%.3f, answer_strength=%.3f, threshold_scale=%.3f (%.1f KiB VRAM)\n",
+            loaded_dmap.num_hotspots, cfg_.num_blocks, loaded_dmap.rank,
+            eff_dec_think, eff_dec_ans, eff_dec_tau,
+            double(loaded_dmap.directions.size() * sizeof(float)) / 1024.0);
+        std::fflush(stderr);
+    }
+
+    // 8c. Compute deterministic model + tokenizer + decensor + layout fingerprint for prefix cache isolation
+    const uint32_t spill_tag =
+        (statetier_int8_ ? 0x38u : 0u) |
+        ((kv_mode_ == NemoChonkKvMode::K4V2) ? 0x4200u : 0u) |
+        (has_mtp() ? 0x10000u : 0u) |
+        (idx_int4_ ? 0x20000u : 0u);
+    {
+        namespace fs = std::filesystem;
+        std::vector<uint8_t> fp_bytes;
+        fp_bytes.reserve(4096);
+        auto push_bytes = [&](const void* p, size_t n) {
+            const auto* b = static_cast<const uint8_t*>(p);
+            fp_bytes.insert(fp_bytes.end(), b, b + n);
+        };
+        auto push_u64 = [&](uint64_t v) { push_bytes(&v, sizeof(v)); };
+        auto push_u32 = [&](uint32_t v) { push_bytes(&v, sizeof(v)); };
+        auto push_f32 = [&](float f) {
+            if (f == 0.0f) f = 0.0f; // normalize -0.0f
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, sizeof(bits));
+            push_u32(bits);
+        };
+        auto push_str = [&](const std::string& s) {
+            push_u64(static_cast<uint64_t>(s.size()));
+            if (!s.empty()) push_bytes(s.data(), s.size());
+        };
+        auto hash_file_stream = [&](const fs::path& p, const std::string& label) {
+            std::error_code ec;
+            if (!fs::exists(p, ec) || ec || !fs::is_regular_file(p, ec) || ec) {
+                push_str(label);
+                push_u32(0u);
+                return;
+            }
+            const uint64_t fsz = static_cast<uint64_t>(fs::file_size(p, ec));
+            push_str(label);
+            push_u32(1u);
+            push_u64(fsz);
+            std::ifstream ifs(p, std::ios::binary);
+            if (!ifs) {
+                push_u32(0u);
+                return;
+            }
+            std::vector<uint8_t> chunk(1u << 20);
+            uint64_t acc = 0x9E3779B97F4A7C15ULL;
+            while (ifs) {
+                ifs.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+                const std::streamsize got = ifs.gcount();
+                if (got <= 0) break;
+                const uint64_t c = PrefixDiskSpill::compute_payload_checksum(chunk.data(), static_cast<size_t>(got));
+                acc ^= c + 0x9E3779B97F4A7C15ULL + (acc << 6) + (acc >> 2);
+            }
+            push_u64(acc);
+        };
+
+        push_str("nemochonk_prefix_fp_v1");
+        push_u32(static_cast<uint32_t>(PREFIX_BLOCK_TOKENS));
+        push_u64(static_cast<uint64_t>(kv_block_payload_bytes_));
+        push_u64(static_cast<uint64_t>(state_payload_bytes_));
+        push_u32(spill_tag);
+
+        const fs::path mdir(model_dir);
+        hash_file_stream(mdir / "params.json", "params.json");
+        hash_file_stream(mdir / "exl3_manifest.json", "exl3_manifest.json");
+        hash_file_stream(mdir / "model.safetensors.index.json", "model.safetensors.index.json");
+        hash_file_stream(mdir / "exl3_v5_summary.json", "exl3_v5_summary.json");
+        hash_file_stream(mdir / "tekken.json", "tekken.json");
+        hash_file_stream(mdir / "vocab_trim_map.json", "vocab_trim_map.json");
+
+        std::vector<std::pair<std::string, uint64_t>> shards;
+        std::error_code dec;
+        for (const auto& ent : fs::directory_iterator(mdir, dec)) {
+            if (!ent.is_regular_file(dec) || dec) continue;
+            const std::string fname = ent.path().filename().string();
+            const std::string ext = ".safetensors";
+            if (fname.size() > ext.size() &&
+                fname.compare(fname.size() - ext.size(), ext.size(), ext) == 0) {
+                std::error_code sec;
+                const uint64_t sz = static_cast<uint64_t>(ent.file_size(sec));
+                shards.emplace_back(fname, sec ? 0ULL : sz);
+            }
+        }
+        std::sort(shards.begin(), shards.end());
+        push_u64(static_cast<uint64_t>(shards.size()));
+        for (const auto& sh : shards) {
+            push_str(sh.first);
+            push_u64(sh.second);
+        }
+
+        if (decensor_cfg_.is_enabled()) {
+            push_u32(1u);
+            std::error_code pec;
+            const fs::path in_dp(decensor_cfg_.map_path);
+            const fs::path resolved_dp = fs::is_directory(in_dp, pec) && !pec
+                ? (in_dp / "nemochonk_decensor_map.safetensors")
+                : in_dp;
+            const fs::path canon_dp = fs::weakly_canonical(resolved_dp, pec);
+            hash_file_stream(resolved_dp, pec ? resolved_dp.string() : canon_dp.string());
+            push_u32(static_cast<uint32_t>(loaded_dmap.dim));
+            push_u32(static_cast<uint32_t>(loaded_dmap.num_blocks));
+            push_u32(static_cast<uint32_t>(loaded_dmap.num_hotspots));
+            push_u32(static_cast<uint32_t>(loaded_dmap.rank));
+            push_u64(PrefixDiskSpill::compute_payload_checksum(
+                loaded_dmap.layer_indices.data(), loaded_dmap.layer_indices.size() * sizeof(int32_t)));
+            push_u64(PrefixDiskSpill::compute_payload_checksum(
+                loaded_dmap.directions.data(), loaded_dmap.directions.size() * sizeof(float)));
+            push_u64(PrefixDiskSpill::compute_payload_checksum(
+                loaded_dmap.thresholds.data(), loaded_dmap.thresholds.size() * sizeof(float)));
+            push_u64(PrefixDiskSpill::compute_payload_checksum(
+                loaded_dmap.layer_weights.data(), loaded_dmap.layer_weights.size() * sizeof(float)));
+            push_f32(decensor_cfg_.strength_scale);
+            push_f32(eff_dec_think);
+            push_f32(eff_dec_ans);
+            push_f32(eff_dec_tau);
+        } else {
+            push_u32(0u);
+        }
+
+        const size_t nwords = (fp_bytes.size() + sizeof(int64_t) - 1) / sizeof(int64_t);
+        std::vector<int64_t> fp_words(nwords, 0);
+        if (!fp_bytes.empty()) {
+            std::memcpy(fp_words.data(), fp_bytes.data(), fp_bytes.size());
+        }
+        model_fp_hash_ = hf::blake3_128_chain(Hash128{}, fp_words.data(), static_cast<int>(fp_words.size()));
+        model_fp_ = model_fp_hash_.hi ^ (model_fp_hash_.lo * 0x9E3779B97F4A7C15ULL);
+    }
+
     if (prefix_ring_enabled_ && !opt.prefix_disk_spill_dir.empty() && kv_block_payload_bytes_ > 0) {
         const size_t disk_budget = std::max<size_t>(4ULL << 30, prefix_kv_bytes_budget_ * 4ULL);
-        const uint32_t spill_tag =
-            (statetier_int8_ ? 0x38u : 0u) |
-            ((kv_mode_ == NemoChonkKvMode::K4V2) ? 0x4200u : 0u) |
-            (has_mtp() ? 0x10000u : 0u) |
-            (idx_int4_ ? 0x20000u : 0u);
-        disk_spill_.init(opt.prefix_disk_spill_dir, disk_budget,
-                         kv_block_payload_bytes_, state_payload_bytes_, spill_tag);
+        char fp_hex[24];
+        std::snprintf(fp_hex, sizeof(fp_hex), "%016llx", static_cast<unsigned long long>(model_fp_));
+        const std::string spill_subdir = (std::filesystem::path(opt.prefix_disk_spill_dir) / fp_hex).string();
+        std::fprintf(stderr,
+            "[nemochonk] PrefixDiskSpill fingerprint=%s dir=%s\n",
+            fp_hex, spill_subdir.c_str());
+        std::fflush(stderr);
+        disk_spill_.init(spill_subdir, disk_budget,
+                         kv_block_payload_bytes_, state_payload_bytes_, spill_tag, model_fp_);
     }
 
     if (disk_spill_.enabled() && cache_scout_env_enabled() && prefix_kv_bytes_budget_ > 0) {
@@ -3244,45 +3418,6 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                 prefix_kv_ring_.emplace(h, std::move(chunk));
             }
         });
-    }
-
-    // 8b. Optional Runtime Conditional Decensoring (nemochonk_decensor_v1)
-    decensor_cfg_ = opt.decensor;
-    decensor_in_think_ = false;
-    if (decensor_cfg_.is_enabled()) {
-        DecensorMap dmap;
-        std::string derr;
-        if (!dmap.load_from_path(decensor_cfg_.map_path, &derr)) {
-            throw std::runtime_error("NemoChonkEngine: failed to load decensor map: " + derr);
-        }
-        if (dmap.dim != cfg_.dim) {
-            throw std::runtime_error(
-                "NemoChonkEngine: decensor map dim mismatch (" +
-                std::to_string(dmap.dim) + " != " + std::to_string(cfg_.dim) + ")");
-        }
-        if (dmap.num_blocks > cfg_.num_blocks) {
-            throw std::runtime_error(
-                "NemoChonkEngine: decensor map num_blocks (" + std::to_string(dmap.num_blocks) +
-                ") exceeds model blocks (" + std::to_string(cfg_.num_blocks) + ")");
-        }
-        if (!decensor_gpu_.upload(dmap, stream_)) {
-            throw std::runtime_error("NemoChonkEngine: failed to upload decensor map to GPU");
-        }
-        decensor_gpu_.set_think_mode(false, decensor_cfg_, stream_);
-        const float eff_think = decensor_cfg_.strength_scale *
-            (decensor_cfg_.think_strength >= 0.0f ? decensor_cfg_.think_strength : dmap.default_think_strength);
-        const float eff_ans = decensor_cfg_.strength_scale *
-            (decensor_cfg_.answer_strength >= 0.0f ? decensor_cfg_.answer_strength : dmap.default_answer_strength);
-        const float eff_tau = (decensor_cfg_.threshold_scale >= 0.0f)
-            ? decensor_cfg_.threshold_scale
-            : dmap.default_threshold_scale;
-        std::fprintf(stderr,
-            "[nemochonk] Runtime Decensor loaded: %d/%d hotspot blocks, rank=%d, "
-            "think_strength=%.3f, answer_strength=%.3f, threshold_scale=%.3f (%.1f KiB VRAM)\n",
-            dmap.num_hotspots, cfg_.num_blocks, dmap.rank,
-            eff_think, eff_ans, eff_tau,
-            double(dmap.directions.size() * sizeof(float)) / 1024.0);
-        std::fflush(stderr);
     }
 
     reset_sequence();
@@ -3653,7 +3788,7 @@ void NemoChonkEngine::reset_sequence() {
     last_verify_ingraph_mtp_kv_ = false;
     last_verify_ingraph_greedy_commit_ = false;
     prefix_hashed_blocks_ = 0;
-    prefix_rolling_hash_ = active_runtime_lora_hash_;
+    prefix_rolling_hash_ = active_prefix_seed_hash();
     active_prefix_adapter_hash_ = active_runtime_lora_hash_;
     history_ids_.clear();
     last_draft_ids_.clear();
@@ -7120,8 +7255,12 @@ void NemoChonkEngine::evict_prefix_kv_if_needed(size_t incoming_bytes) {
         }
         if (disk_spill_.enabled() && victim->second.dirty_spill) {
             PrefixDiskSpill::KvDiskMeta meta{};
+            meta.parent_hash = victim->second.parent_hash;
+            if (victim->second.block_idx >= 0) {
+                meta.prefix_tokens = (victim->second.block_idx + 1) * PREFIX_BLOCK_TOKENS;
+            }
             meta.last_epoch = victim->second.last_use;
-            disk_spill_.enqueue_kv(victim->first, meta, victim->second.data.data(), victim->second.data.size());
+            (void)disk_spill_.enqueue_kv(victim->first, meta, victim->second.data.data(), victim->second.data.size());
         }
         prefix_kv_bytes_used_ -= victim->second.data.size();
         prefix_kv_ring_.erase(victim);
@@ -7149,9 +7288,9 @@ void NemoChonkEngine::evict_prefix_state_if_needed(size_t incoming_bytes) {
             PrefixDiskSpill::StateDiskMeta meta{};
             meta.prefix_tokens = victim->second.prefix_len;
             meta.last_epoch = victim->second.last_use;
-            disk_spill_.enqueue_state(victim->first, meta,
-                                      victim->second.state_bytes.data(),
-                                      victim->second.state_bytes.size());
+            (void)disk_spill_.enqueue_state(victim->first, meta,
+                                            victim->second.state_bytes.data(),
+                                            victim->second.state_bytes.size());
         }
         prefix_state_bytes_used_ -= victim->second.state_bytes.size();
         prefix_state_ring_.erase(victim);
@@ -7172,10 +7311,15 @@ void NemoChonkEngine::flush_dirty_prefix_to_disk() {
                 if (!kv.second.dirty_spill) continue;
                 if (kv.second.data.size() != kv_block_payload_bytes_) continue;
                 PrefixDiskSpill::KvDiskMeta meta{};
+                meta.parent_hash = kv.second.parent_hash;
+                if (kv.second.block_idx >= 0) {
+                    meta.prefix_tokens = (kv.second.block_idx + 1) * PREFIX_BLOCK_TOKENS;
+                }
                 meta.last_epoch = kv.second.last_use;
-                disk_spill_.enqueue_kv(kv.first, meta, kv.second.data.data(), kv.second.data.size());
-                kv.second.dirty_spill = false;
-                ++kv_flushed;
+                if (disk_spill_.enqueue_kv(kv.first, meta, kv.second.data.data(), kv.second.data.size())) {
+                    kv.second.dirty_spill = false;
+                    ++kv_flushed;
+                }
             }
         }
         if (state_payload_bytes_ > 0) {
@@ -7185,11 +7329,12 @@ void NemoChonkEngine::flush_dirty_prefix_to_disk() {
                 PrefixDiskSpill::StateDiskMeta meta{};
                 meta.prefix_tokens = st.second.prefix_len;
                 meta.last_epoch = st.second.last_use;
-                disk_spill_.enqueue_state(st.first, meta,
-                                          st.second.state_bytes.data(),
-                                          st.second.state_bytes.size());
-                st.second.dirty_spill = false;
-                ++st_flushed;
+                if (disk_spill_.enqueue_state(st.first, meta,
+                                              st.second.state_bytes.data(),
+                                              st.second.state_bytes.size())) {
+                    st.second.dirty_spill = false;
+                    ++st_flushed;
+                }
             }
         }
     }
@@ -7231,7 +7376,7 @@ size_t NemoChonkEngine::pin_prefix_boundaries(
 
     std::lock_guard<std::mutex> lk(prefix_mtx_);
     size_t pinned_count = 0;
-    Hash128 h{};
+    Hash128 h = active_prefix_seed_hash();
     size_t ti = 0;
     for (int b = 0; b < max_blk; ++b) {
         h = hf::blake3_128_chain(h, tokens + size_t(b) * size_t(PREFIX_BLOCK_TOKENS), PREFIX_BLOCK_TOKENS);
@@ -7258,7 +7403,7 @@ void NemoChonkEngine::resolve_prefix_hashes_locked(
     const int64_t* tokens, int max_blocks, std::vector<Hash128>& out_hashes) const
 {
     out_hashes.resize(static_cast<size_t>(max_blocks));
-    Hash128 h = active_runtime_lora_hash_;
+    Hash128 h = active_prefix_seed_hash();
     bool fast_match = prefix_fast_lookup_ && !last_prefix_hashes_.empty() &&
                       (last_prefix_adapter_hash_ == active_runtime_lora_hash_);
     const size_t blk_bytes = size_t(PREFIX_BLOCK_TOKENS) * sizeof(int64_t);
@@ -7364,8 +7509,7 @@ void NemoChonkEngine::save_prefix_state_at_slot(const Hash128& h, int prefix_len
         st_buf.size() == state_payload_bytes_) {
         PrefixDiskSpill::StateDiskMeta meta{};
         meta.prefix_tokens = prefix_len;
-        disk_spill_.enqueue_state(h, meta, st_buf.data(), st_buf.size());
-        st_spilled = true;
+        st_spilled = disk_spill_.enqueue_state(h, meta, st_buf.data(), st_buf.size());
     }
 
     std::lock_guard<std::mutex> lk(prefix_mtx_);
@@ -7398,7 +7542,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
     if (last_blk <= first_blk) return;
 
     // Incremental O(new_blocks) rolling BLAKE3 chain hash (eliminates O(n^2/256) re-hashing!)
-    Hash128 h = active_runtime_lora_hash_;
+    Hash128 h = active_prefix_seed_hash();
     if (first_blk == prefix_hashed_blocks_) {
         h = prefix_rolling_hash_;
     } else if (first_blk > prefix_hashed_blocks_) {
@@ -7568,8 +7712,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
                         PrefixDiskSpill::KvDiskMeta meta{};
                         meta.parent_hash = pk.parent_h;
                         meta.prefix_tokens = (pk.b + 1) * PREFIX_BLOCK_TOKENS;
-                        disk_spill_.enqueue_kv(pk.h, meta, pk.data.data(), pk.data.size());
-                        pk.spilled = true;
+                        pk.spilled = disk_spill_.enqueue_kv(pk.h, meta, pk.data.data(), pk.data.size());
                     }
                 }
             }
@@ -7650,8 +7793,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
                         PrefixDiskSpill::StateDiskMeta meta{};
                         meta.parent_hash = be.parent_h;
                         meta.prefix_tokens = boundary_pos;
-                        disk_spill_.enqueue_state(be.h, meta, st_buf.data(), st_buf.size());
-                        st_spilled = true;
+                        st_spilled = disk_spill_.enqueue_state(be.h, meta, st_buf.data(), st_buf.size());
                     }
                     std::lock_guard<std::mutex> lk(prefix_mtx_);
                     if (prefix_state_ring_.find(be.h) == prefix_state_ring_.end()) {
@@ -7686,7 +7828,7 @@ void NemoChonkEngine::capture_prefix_snapshot() {
     // If cur_pos_ itself is aligned on a 256-token boundary, ensure its state is captured too
     if ((cur_pos_ % PREFIX_BLOCK_TOKENS) == 0 && int(history_ids_.size()) >= cur_pos_) {
         const int n_blks = cur_pos_ / PREFIX_BLOCK_TOKENS;
-        Hash128 h = active_runtime_lora_hash_;
+        Hash128 h = active_prefix_seed_hash();
         if (prefix_hashed_blocks_ == n_blks) {
             h = prefix_rolling_hash_;
         } else {
@@ -7751,9 +7893,16 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
         disk_st_bytes.resize(state_payload_bytes_);
         PrefixDiskSpill::StateDiskMeta smeta{};
         if (disk_spill_.read_state(target_hash, disk_st_bytes.data(), state_payload_bytes_, &smeta)) {
-            state_from_disk = true;
-            std::lock_guard<std::mutex> lk(prefix_mtx_);
-            ++prefix_disk_hits_;
+            if (smeta.prefix_tokens == n_blocks_restore * PREFIX_BLOCK_TOKENS) {
+                state_from_disk = true;
+                std::lock_guard<std::mutex> lk(prefix_mtx_);
+                ++prefix_disk_hits_;
+            } else {
+                std::fprintf(stderr,
+                    "[nemochonk][prefix-spill] state prefix_tokens mismatch (got %d, expected %d); ignoring\n",
+                    smeta.prefix_tokens, n_blocks_restore * PREFIX_BLOCK_TOKENS);
+                disk_st_bytes.clear();
+            }
         } else {
             disk_st_bytes.clear();
         }
@@ -8186,7 +8335,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     mtp_kv_pos_ = hdr.mtp_kv_pos;
     gdp_ring_slot_ = 0;
     prefix_hashed_blocks_ = 0;
-    prefix_rolling_hash_ = active_runtime_lora_hash_;
+    prefix_rolling_hash_ = active_prefix_seed_hash();
     active_prefix_adapter_hash_ = active_runtime_lora_hash_;
     sync_gdp_ring_slot_to_device();
     sync_decensor_think_mode_from_history();
