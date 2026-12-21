@@ -8630,7 +8630,11 @@ bool launch_ggml_q4k_t16_linear_q8_in(
     }
     if (std::getenv("NEFON_T16_BN64") == nullptr) {
         const int gx32 = (N + 31) / 32;
-        const int sk = (gx32 < 144 && n_sb >= 4) ? std::min(4, std::max(1, 208 / gx32)) : 1;
+        int sk = (gx32 < 144 && n_sb >= 4) ? std::min(4, std::max(1, 208 / gx32)) : 1;
+        if (sk == 1 && gx32 >= 144 && gx32 < 288 && (gx32 % 48) != 0 && n_sb >= 32 &&
+            std::getenv("NEFON_NO_SK3") == nullptr) {
+            sk = 3;
+        }
         const bool use_bk512 = (K >= 16384 && std::getenv("NEFON_NO_BK512") == nullptr) || (std::getenv("NEFON_T16_BK512") != nullptr);
         auto dispatch_bn32 = [&](auto tag_sk, auto tag_km) {
             constexpr bool SK = decltype(tag_sk)::value;
