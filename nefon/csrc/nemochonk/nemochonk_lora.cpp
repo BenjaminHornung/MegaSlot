@@ -161,7 +161,11 @@ bool parse_nonneg_int(const std::string& s, int& out) {
     return true;
 }
 
-void assert_not_forbidden_key(const std::string& raw_key, const std::string& normalized_check) {
+void assert_not_forbidden_key(
+    const std::string& raw_key,
+    const std::string& normalized_check,
+    bool allow_gdp = false)
+{
     static constexpr const char* kForbiddenPrefixes[] = {
         "vision_",
         "vision_encoder.",
@@ -173,7 +177,6 @@ void assert_not_forbidden_key(const std::string& raw_key, const std::string& nor
     };
     static constexpr const char* kForbiddenSubstrings[] = {
         ".experts.",
-        ".wo_gate",
         ".w_beta",
         ".w_decay",
         ".q_conv1d",
@@ -197,6 +200,10 @@ void assert_not_forbidden_key(const std::string& raw_key, const std::string& nor
                 throw std::runtime_error(
                     "SwiftLoRA: forbidden LoRA target on vision/MTP module: '" + raw_key + "'");
             }
+        }
+        if (!allow_gdp && s.find(".wo_gate") != std::string::npos) {
+            throw std::runtime_error(
+                "SwiftLoRA: forbidden LoRA target on GDP/non-LoRA module: '" + raw_key + "'");
         }
         for (const char* tok : kForbiddenSubstrings) {
             if (s.find(tok) != std::string::npos) {
@@ -515,6 +522,54 @@ void fold_entries_into_buffer(
     });
 }
 
+SwiftLoRASpec parse_dir_and_scale(
+    const std::string& tok,
+    float default_scale,
+    const char* flag_name)
+{
+    SwiftLoRASpec spec;
+    spec.dir = tok;
+    spec.scale = default_scale;
+
+    const size_t colon = tok.rfind(':');
+    if (colon != std::string::npos) {
+        const bool is_drive_colon =
+            (colon == 1 && std::isalpha(static_cast<unsigned char>(tok[0])) != 0);
+        const std::string suffix = tok.substr(colon + 1);
+        const bool suffix_has_sep =
+            (suffix.find('/') != std::string::npos || suffix.find('\\') != std::string::npos);
+
+        if (!is_drive_colon && !suffix_has_sep) {
+            float parsed_scale = 0.0f;
+            if (!try_parse_finite_float_exact(suffix, parsed_scale)) {
+                throw std::runtime_error(
+                    std::string("SwiftLoRA: invalid scale '") + suffix + "' in " + flag_name + " spec '" + tok + "'");
+            }
+            if (parsed_scale < 0.0f) {
+                throw std::runtime_error(
+                    std::string("SwiftLoRA: negative scale '") + suffix + "' in " + flag_name + " spec '" + tok + "'");
+            }
+            spec.dir = trim_ascii(tok.substr(0, colon));
+            if (spec.dir.empty()) {
+                throw std::runtime_error(
+                    std::string("SwiftLoRA: missing adapter directory in ") + flag_name + " spec '" + tok + "'");
+            }
+            spec.scale = parsed_scale;
+        }
+    }
+    return spec;
+}
+
+bool is_valid_adapter_name(const std::string& name) {
+    if (name.empty()) return false;
+    for (unsigned char ch : name) {
+        if (std::isspace(ch) || ch == ':' || ch == ',' || ch == '=' || ch == '/' || ch == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 std::vector<SwiftLoRASpec> parse_lora_specs(
@@ -542,38 +597,67 @@ std::vector<SwiftLoRASpec> parse_lora_specs(
             throw std::runtime_error("SwiftLoRA: empty adapter entry in --lora spec '" + raw_spec + "'");
         }
 
-        SwiftLoRASpec spec;
-        spec.dir = tok;
-        spec.scale = default_scale;
+        out.push_back(parse_dir_and_scale(tok, default_scale, "--lora"));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
 
-        const size_t colon = tok.rfind(':');
-        if (colon != std::string::npos) {
-            const bool is_drive_colon =
-                (colon == 1 && std::isalpha(static_cast<unsigned char>(tok[0])) != 0);
-            const std::string suffix = tok.substr(colon + 1);
-            const bool suffix_has_sep =
-                (suffix.find('/') != std::string::npos || suffix.find('\\') != std::string::npos);
+std::vector<NamedLoRASpec> parse_named_lora_specs(
+    const std::string& raw_spec,
+    float default_scale)
+{
+    if (!std::isfinite(default_scale) || default_scale < 0.0f) {
+        throw std::runtime_error("SwiftLoRA: default runtime lora_scale must be finite and >= 0");
+    }
 
-            if (!is_drive_colon && !suffix_has_sep) {
-                float parsed_scale = 0.0f;
-                if (!try_parse_finite_float_exact(suffix, parsed_scale)) {
-                    throw std::runtime_error(
-                        "SwiftLoRA: invalid scale '" + suffix + "' in --lora spec '" + tok + "'");
-                }
-                if (parsed_scale < 0.0f) {
-                    throw std::runtime_error(
-                        "SwiftLoRA: negative scale '" + suffix + "' in --lora spec '" + tok + "'");
-                }
-                spec.dir = trim_ascii(tok.substr(0, colon));
-                if (spec.dir.empty()) {
-                    throw std::runtime_error(
-                        "SwiftLoRA: missing adapter directory in --lora spec '" + tok + "'");
-                }
-                spec.scale = parsed_scale;
-            }
+    const std::string trimmed_all = trim_ascii(raw_spec);
+    if (trimmed_all.empty()) {
+        return {};
+    }
+
+    std::vector<NamedLoRASpec> out;
+    std::unordered_map<std::string, bool> seen_names;
+    size_t start = 0;
+    while (start <= trimmed_all.size()) {
+        const size_t comma = trimmed_all.find(',', start);
+        const std::string raw_tok = (comma == std::string::npos)
+            ? trimmed_all.substr(start)
+            : trimmed_all.substr(start, comma - start);
+        const std::string tok = trim_ascii(raw_tok);
+        if (tok.empty()) {
+            throw std::runtime_error("SwiftLoRA: empty adapter entry in --lora-runtime spec '" + raw_spec + "'");
         }
 
-        out.push_back(std::move(spec));
+        const size_t eq = tok.find('=');
+        if (eq == std::string::npos) {
+            throw std::runtime_error(
+                "SwiftLoRA: --lora-runtime entry '" + tok + "' must have format name=dir[:scale]");
+        }
+        const std::string name = trim_ascii(tok.substr(0, eq));
+        if (!is_valid_adapter_name(name)) {
+            throw std::runtime_error(
+                "SwiftLoRA: invalid runtime adapter name '" + name + "' in '" + tok + "'");
+        }
+        if (seen_names.count(name) > 0) {
+            throw std::runtime_error(
+                "SwiftLoRA: duplicate runtime adapter name '" + name + "' in --lora-runtime spec");
+        }
+        seen_names.emplace(name, true);
+
+        const std::string rhs = trim_ascii(tok.substr(eq + 1));
+        if (rhs.empty()) {
+            throw std::runtime_error(
+                "SwiftLoRA: missing adapter directory for runtime adapter '" + name + "'");
+        }
+        SwiftLoRASpec ds = parse_dir_and_scale(rhs, default_scale, "--lora-runtime");
+        NamedLoRASpec ns;
+        ns.name = name;
+        ns.dir = std::move(ds.dir);
+        ns.scale = ds.scale;
+        out.push_back(std::move(ns));
+
         if (comma == std::string::npos) break;
         start = comma + 1;
     }
@@ -583,7 +667,8 @@ std::vector<SwiftLoRASpec> parse_lora_specs(
 std::string SwiftLoRAAdapter::canonicalize_target_key(
     const std::string& raw_base_key,
     const NemoChonkConfig& cfg,
-    const std::unordered_map<std::string, std::string>* module_to_ckpt)
+    const std::unordered_map<std::string, std::string>* module_to_ckpt,
+    bool allow_gdp)
 {
     if (cfg.blocks.empty() && !cfg.hybrid_layer_pattern.empty()) {
         throw std::runtime_error("SwiftLoRA: NemoChonkConfig::parse_hybrid_pattern() must be called first");
@@ -596,12 +681,12 @@ std::string SwiftLoRAAdapter::canonicalize_target_key(
             it = module_to_ckpt->find(k);
         }
         if (it != module_to_ckpt->end() && !it->second.empty()) {
-            assert_not_forbidden_key(raw_base_key, it->second);
+            assert_not_forbidden_key(raw_base_key, it->second, allow_gdp);
             k = strip_prefix(it->second, "base_model.model.");
         }
     }
 
-    assert_not_forbidden_key(raw_base_key, k);
+    assert_not_forbidden_key(raw_base_key, k, allow_gdp);
 
     const bool has_model_prefix = starts_with(k, "model.layers.");
     if (has_model_prefix) {
@@ -644,20 +729,42 @@ std::string SwiftLoRAAdapter::canonicalize_target_key(
         const NemoChonkBlockSpec& spec = cfg.blocks[static_cast<size_t>(idx)];
 
         if (starts_with(rest, "mixer.") || starts_with(rest, "self_attn.")) {
-            if (spec.is_gdp) {
-                throw std::runtime_error(
-                    "SwiftLoRA: forbidden LoRA target on GDP layer M (block " +
-                    std::to_string(idx) + ", sublayer " + std::to_string(spec.mixer_sublayer_idx) +
-                    "): '" + raw_base_key + "'");
-            }
             const std::string proj = starts_with(rest, "mixer.")
                 ? strip_prefix(rest, "mixer.")
                 : strip_prefix(rest, "self_attn.");
+            if (spec.is_gdp) {
+                if (!allow_gdp) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: forbidden LoRA target on GDP layer M (block " +
+                        std::to_string(idx) + ", sublayer " + std::to_string(spec.mixer_sublayer_idx) +
+                        "): '" + raw_base_key + "'");
+                }
+                std::string ckpt_proj;
+                if (proj == "wq" || proj == "wk" || proj == "wv" || proj == "wo" || proj == "wo_gate") {
+                    ckpt_proj = proj;
+                } else if (proj == "o_proj") {
+                    ckpt_proj = "wo";
+                } else {
+                    throw std::runtime_error(
+                        "SwiftLoRA: unsupported GDP target '" + proj + "' in '" + raw_base_key + "'");
+                }
+                return "layers." + std::to_string(spec.mixer_sublayer_idx) + ".attention." + ckpt_proj + ".weight";
+            }
             std::string ckpt_proj;
             if (proj == "wq" || proj == "wk" || proj == "wv" || proj == "wo") {
                 ckpt_proj = proj;
             } else if (proj == "o_proj") {
                 ckpt_proj = "wo";
+            } else if (allow_gdp && (proj == "indexer.wq_b" || proj == "indexer.wk" ||
+                                     proj == "idx_wq_b" || proj == "idx_wk")) {
+                if (!spec.has_indexer) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: indexer target on non-indexer block " +
+                        std::to_string(idx) + ": '" + raw_base_key + "'");
+                }
+                ckpt_proj = (proj == "idx_wq_b" || proj == "indexer.wq_b")
+                    ? "indexer.wq_b"
+                    : "indexer.wk";
             } else {
                 throw std::runtime_error(
                     "SwiftLoRA: unsupported attention target '" + proj + "' in '" + raw_base_key + "'");
@@ -713,17 +820,44 @@ std::string SwiftLoRAAdapter::canonicalize_target_key(
     const NemoChonkBlockSpec& spec = cfg.blocks[static_cast<size_t>(block_idx)];
 
     if (starts_with(rest, "attention.")) {
-        if (spec.is_gdp || sublayer_idx != spec.mixer_sublayer_idx) {
+        if (sublayer_idx != spec.mixer_sublayer_idx) {
             throw std::runtime_error(
-                "SwiftLoRA: forbidden LoRA target on GDP layer M (sublayer " +
-                std::to_string(sublayer_idx) + "): '" + raw_base_key + "'");
+                "SwiftLoRA: attention target on non-mixer sublayer " +
+                std::to_string(sublayer_idx) + ": '" + raw_base_key + "'");
         }
         const std::string proj = strip_prefix(rest, "attention.");
+        if (spec.is_gdp) {
+            if (!allow_gdp) {
+                throw std::runtime_error(
+                    "SwiftLoRA: forbidden LoRA target on GDP layer M (sublayer " +
+                    std::to_string(sublayer_idx) + "): '" + raw_base_key + "'");
+            }
+            if (proj == "wq" || proj == "wk" || proj == "wv" || proj == "wo" || proj == "wo_gate") {
+                return "layers." + std::to_string(sublayer_idx) + ".attention." + proj + ".weight";
+            }
+            if (proj == "o_proj") {
+                return "layers." + std::to_string(sublayer_idx) + ".attention.wo.weight";
+            }
+            throw std::runtime_error(
+                "SwiftLoRA: unsupported GDP attention weight '" + proj + "' in '" + raw_base_key + "'");
+        }
         if (proj == "wq" || proj == "wk" || proj == "wv" || proj == "wo") {
             return "layers." + std::to_string(sublayer_idx) + ".attention." + proj + ".weight";
         }
         if (proj == "o_proj") {
             return "layers." + std::to_string(sublayer_idx) + ".attention.wo.weight";
+        }
+        if (allow_gdp && (proj == "indexer.wq_b" || proj == "indexer.wk" ||
+                          proj == "idx_wq_b" || proj == "idx_wk")) {
+            if (!spec.has_indexer) {
+                throw std::runtime_error(
+                    "SwiftLoRA: indexer target on non-indexer sublayer " +
+                    std::to_string(sublayer_idx) + ": '" + raw_base_key + "'");
+            }
+            const std::string canon_proj = (proj == "idx_wq_b" || proj == "indexer.wq_b")
+                ? "indexer.wq_b"
+                : "indexer.wk";
+            return "layers." + std::to_string(sublayer_idx) + ".attention." + canon_proj + ".weight";
         }
         throw std::runtime_error(
             "SwiftLoRA: unsupported attention weight '" + proj + "' in '" + raw_base_key + "'");
@@ -810,7 +944,8 @@ void SwiftLoRAAdapter::clear() {
 void SwiftLoRAAdapter::load(
     const std::string& adapter_dir,
     const NemoChonkConfig& cfg,
-    float user_lora_scale)
+    float user_lora_scale,
+    bool allow_gdp)
 {
     clear();
 
@@ -910,14 +1045,14 @@ void SwiftLoRAAdapter::load(
         } else if ((pos = full_k.find(".lora_B.")) != std::string::npos) {
             is_a = false;
         } else {
-            assert_not_forbidden_key(full_k, full_k);
+            assert_not_forbidden_key(full_k, full_k, allow_gdp);
             throw std::runtime_error(
                 "SwiftLoRA: unexpected tensor key without .lora_A/.lora_B suffix: '" + full_k + "'");
         }
 
         const std::string raw_base = full_k.substr(0, pos);
         const std::string canon = canonicalize_target_key(
-            raw_base, cfg, module_to_ckpt.empty() ? nullptr : &module_to_ckpt);
+            raw_base, cfg, module_to_ckpt.empty() ? nullptr : &module_to_ckpt, allow_gdp);
 
         auto& p = pending[canon];
         if (p.canonical_name.empty()) {

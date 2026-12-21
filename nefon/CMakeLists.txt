@@ -88,6 +88,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_q4_trunk.cu
     csrc/nemochonk/nemochonk_kernels.cu
     csrc/nemochonk/nemochonk_decensor.cu
+    csrc/nemochonk/nemochonk_runtime_lora.cu
     csrc/nemochonk/nemochonk_moe_pool.cu
     csrc/nemochonk/nemochonk_engine.cu
 )

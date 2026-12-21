@@ -9,6 +9,7 @@
 #include "nemochonk_moe_pool.cuh"
 #include "nemochonk_quant.cuh"
 #include "nemochonk_q4_trunk.cuh"
+#include "nemochonk_runtime_lora.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
 #include "safetensors_loader.hpp"
@@ -60,6 +61,8 @@ struct NemoChonkInitOptions {
     float prefix_kv_budget_gb = 4.0f;
     std::string lora_dir;
     float lora_scale = 1.0f;
+    std::string runtime_lora_spec;
+    float runtime_lora_scale = 1.0f;
     DecensorConfig decensor;
     std::string hot_file;
     bool dsa_kv_host = false;
@@ -152,6 +155,11 @@ public:
     bool w2_sparse_enabled() const noexcept { return moe_pool_.w2_sparse_enabled(); }
     bool save_hot_file(const std::string& path = {}) const { return moe_pool_.save_hot_file(path); }
     bool has_lora() const { return has_lora_; }
+    bool has_runtime_lora() const noexcept { return has_runtime_lora_; }
+    bool set_active_runtime_lora(const std::string& name);
+    const std::string& active_runtime_lora_name() const noexcept { return active_runtime_lora_name_; }
+    const std::vector<std::string>& runtime_lora_names() const noexcept { return runtime_lora_names_; }
+    size_t runtime_lora_vram_bytes() const noexcept { return runtime_lora_vram_bytes_; }
     bool has_decensor() const { return decensor_cfg_.is_enabled() && decensor_gpu_.is_uploaded(); }
     bool decensor_in_think() const noexcept { return decensor_in_think_; }
     void set_decensor_think_mode(bool in_think_mode);
@@ -280,6 +288,25 @@ private:
         MatrixWeight routed_up{};             // [dim, latent_dim] BF16
         MatrixWeight shexp_w1{};              // [sh_ff, dim]
         MatrixWeight shexp_w2{};              // [dim, sh_ff]
+
+        // Runtime Multi-LoRA target slot indices (-1 = untargeted by all loaded runtime LoRAs)
+        int lora_slot_gdp_wq = -1;
+        int lora_slot_gdp_wk = -1;
+        int lora_slot_gdp_wv = -1;
+        int lora_slot_gdp_wo_gate = -1;
+        int lora_slot_gdp_wo = -1;
+        int lora_slot_dsa_wq = -1;
+        int lora_slot_dsa_wk = -1;
+        int lora_slot_dsa_wv = -1;
+        int lora_slot_dsa_wo = -1;
+        int lora_slot_idx_wq_b = -1;
+        int lora_slot_idx_wk = -1;
+        int lora_slot_dense_w1 = -1;
+        int lora_slot_dense_w2 = -1;
+        int lora_slot_shexp_w1 = -1;
+        int lora_slot_shexp_w2 = -1;
+        int lora_slot_routed_down = -1;
+        int lora_slot_routed_up = -1;
     };
 
     struct MtpWeights {
@@ -406,6 +433,15 @@ private:
     void refresh_draft_shortlist();
     void sync_decensor_think_mode_from_history();
     void sync_gdp_ring_slot_to_device();
+    inline void apply_runtime_lora_if_targeted(
+        int slot, const float* x, float* y, int M, int in_dim, int out_dim, int y_stride = 0) const
+    {
+        if (has_runtime_lora_ && slot >= 0) {
+            launch_nemochonk_runtime_lora_add(
+                d_active_lora_slots_, slot, x, y, M, in_dim, out_dim,
+                d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride);
+        }
+    }
     float* current_gdp_state() const noexcept {
         return d_gdp_state_ ? (d_gdp_state_ + size_t(gdp_ring_slot_) * gdp_state_elems_) : nullptr;
     }
@@ -464,6 +500,22 @@ private:
     NemoChonkInitOptions opt_{};
     std::unique_ptr<SwiftLoRAStack> active_lora_stack_;
     bool has_lora_ = false;
+    bool has_runtime_lora_ = false;
+    std::vector<std::string> runtime_lora_names_;
+    std::unordered_map<std::string, int> runtime_lora_index_; // name -> table idx (1..N; base "" = 0)
+    std::vector<Hash128> runtime_lora_hashes_;                // [0] = {0,0}, [1..N] = blake3(name:scale)
+    std::vector<std::vector<RuntimeLoRASlotDesc>> host_lora_slot_tables_; // [N+1][num_target_slots]
+    RuntimeLoRASlotDesc* d_active_lora_slots_ = nullptr;
+    __nv_bfloat16* d_runtime_lora_weights_ = nullptr;
+    float* d_lora_tmp_ = nullptr;
+    int runtime_lora_num_slots_ = 0;
+    int runtime_lora_max_rank_ = 0;
+    int active_runtime_lora_idx_ = 0;
+    std::string active_runtime_lora_name_;
+    Hash128 active_runtime_lora_hash_{};
+    Hash128 active_prefix_adapter_hash_{};
+    Hash128 last_prefix_adapter_hash_{};
+    size_t runtime_lora_vram_bytes_ = 0;
     StaticGpuArena arena_;
     NemoChonkMoePool moe_pool_;
 

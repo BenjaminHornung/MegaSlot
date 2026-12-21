@@ -54,6 +54,7 @@ struct ServeCliOptions {
     float decensor_answer_strength = -1.0f;
     float decensor_threshold_scale = 1.0f;
     std::string hot_file;               // --hot-file: persist & preload Tier-0 hot MoE experts
+    std::string runtime_lora_spec;      // --lora-runtime name=dir[:scale],... (repeatable)
     int dsa_kv_host = -1;               // --dsa-kv-host / --no-dsa-kv-host: -1 = unset (auto)
     bool prefix_ring_gib_explicit = false;
 
@@ -150,6 +151,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (!opt.hot_file.empty()) {
         setenv("NEFON_NEMOCHONK_HOT_FILE", opt.hot_file.c_str(), 1);
     }
+    if (!opt.runtime_lora_spec.empty()) {
+        setenv("NEFON_NEMOCHONK_LORA_RUNTIME", opt.runtime_lora_spec.c_str(), 1);
+    }
     if (opt.dsa_kv_host >= 0) {
         set_i("NEFON_NEMOCHONK_KV_HOST", opt.dsa_kv_host);
     }
@@ -212,6 +216,13 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
         else if (a == "--photon") { opt.ecfg.load_photon = true; opt.ecfg.photon_path = next(); }
         else if (a == "--lora") opt.ecfg.lora_dir = next();
+        else if (a == "--lora-runtime") {
+            const std::string spec = next();
+            if (!spec.empty()) {
+                if (!opt.runtime_lora_spec.empty()) opt.runtime_lora_spec.push_back(',');
+                opt.runtime_lora_spec += spec;
+            }
+        }
         else if (a == "--lora-scale") {
             float sc = std::stof(next());
             if (!(sc >= 0.0f && sc <= 8.0f)) throw std::invalid_argument("--lora-scale must be in [0.0, 8.0]");
@@ -478,7 +489,7 @@ inline void print_serve_usage() {
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--batch-mtp] [--no-ngram-draft] "
-                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
+                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-runtime <name=dir[:scale],...>] [--lora-scale 1.0] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "

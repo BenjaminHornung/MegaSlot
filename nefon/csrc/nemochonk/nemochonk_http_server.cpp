@@ -1225,6 +1225,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     LiveTelemetry::ActiveGuard active(telemetry_);
     (void)cudaSetDevice(cfg_.device_id);
 
+    if (!engine_.set_active_runtime_lora(params.lora_adapter)) {
+        throw std::runtime_error("Unknown runtime LoRA adapter '" + params.lora_adapter + "'");
+    }
+
     const int V = engine_.config().vocab_size;
 
     // Zero-cost [TOOL_CALLS] (token ID 9) mask when no tools are provided:
@@ -1828,7 +1832,8 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
     const std::vector<int64_t>& prompt_ids,
     RequestPriority prio,
     const std::vector<int>& cache_breakpoints,
-    const std::function<bool()>& cancel_check)
+    const std::function<bool()>& cancel_check,
+    const std::string& lora_adapter)
 {
     NemoChonkWarmResult wres;
     wres.prompt_tokens = prompt_ids.size();
@@ -1841,6 +1846,10 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
     BusyGuard busy(busy_);
     LiveTelemetry::ActiveGuard active(telemetry_);
     (void)cudaSetDevice(cfg_.device_id);
+
+    if (!engine_.set_active_runtime_lora(lora_adapter)) {
+        throw std::runtime_error("Unknown runtime LoRA adapter '" + lora_adapter + "'");
+    }
 
     telemetry_.begin_prefill(rid, /*is_anthropic=*/false, prompt_ids.size());
 
@@ -1942,6 +1951,7 @@ void NemoChonkHttpServer::run() {
         });
         if (engine_.has_mtp()) feats.push_back("mtp");
         if (cfg_.ngram_draft) feats.push_back("ngram_draft");
+        if (engine_.has_runtime_lora()) feats.push_back("runtime_lora");
         nlohmann::json j = {
             {"status", "ok"},
             {"engine", "nemochonk"},
@@ -1955,6 +1965,8 @@ void NemoChonkHttpServer::run() {
             {"has_mtp", engine_.has_mtp()},
             {"mtp_draft_k", mtp_draft_k_},
             {"model_id", cfg_.model_id},
+            {"runtime_loras", engine_.runtime_lora_names()},
+            {"active_lora", engine_.active_runtime_lora_name()},
             {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
             {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
         };
@@ -2001,10 +2013,24 @@ void NemoChonkHttpServer::run() {
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
-        res.set_content(safe_json_dump(make_models_response(cfg_.model_id, effective_max_ctx(),
-                                                            0,
-                                                            static_cast<int64_t>(std::time(nullptr)))),
-                        "application/json");
+        const int ctx_len = effective_max_ctx();
+        const int64_t ts = static_cast<int64_t>(std::time(nullptr));
+        nlohmann::json models = make_models_response(cfg_.model_id, ctx_len, 0, ts);
+        if (engine_.has_runtime_lora() && models.contains("data") && models["data"].is_array()) {
+            for (const std::string& name : engine_.runtime_lora_names()) {
+                models["data"].push_back({
+                    {"id", cfg_.model_id + ":" + name},
+                    {"object", "model"},
+                    {"created", ts},
+                    {"owned_by", "hyperfold-3090"},
+                    {"parent", cfg_.model_id},
+                    {"lora_adapter", name},
+                    {"context_length", ctx_len},
+                    {"max_model_len", ctx_len}
+                });
+            }
+        }
+        res.set_content(safe_json_dump(models), "application/json");
     });
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
@@ -2033,6 +2059,8 @@ void NemoChonkHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"model_id", cfg_.model_id},
+            {"runtime_loras", engine_.runtime_lora_names()},
+            {"active_lora", engine_.active_runtime_lora_name()},
             {"kv_cache", kv_mode_str},
             {"statetier_int8", engine_.statetier_int8()},
             {"drafter", drafter_str},
@@ -2182,9 +2210,19 @@ void NemoChonkHttpServer::run() {
             return;
         }
 
+        std::string req_lora_adapter;
+        std::string req_lora_err;
+        if (!resolve_requested_lora_adapter(
+                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err)) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", req_lora_err}}), "application/json");
+            return;
+        }
+
         NemoChonkWarmResult wres;
         try {
-            wres = run_prefill_only(rid, prompt_ids, prio, cache_breaks, nullptr);
+            wres = run_prefill_only(rid, prompt_ids, prio, cache_breaks, nullptr, req_lora_adapter);
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 500;
@@ -2217,6 +2255,16 @@ void NemoChonkHttpServer::run() {
             err_count_.fetch_add(1);
             res.status = 400;
             res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", std::string("Invalid JSON: ") + e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
+            return;
+        }
+
+        std::string req_lora_adapter;
+        std::string req_lora_err;
+        if (!resolve_requested_lora_adapter(
+                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err)) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", req_lora_err}, {"type", "invalid_request_error"}}}}), "application/json");
             return;
         }
 
@@ -2325,6 +2373,7 @@ void NemoChonkHttpServer::run() {
         params.entropy_think_exit = std::clamp(json_float_or(body, "entropy_think_exit", cfg_.entropy_think_exit), 0.0f, 2.0f);
         params.think_exit_min_tokens = std::max(0, json_int_or(body, "think_exit_min_tokens", cfg_.think_exit_min_tokens));
         params.entropy_think_exit_steps = std::max(1, json_int_or(body, "entropy_think_exit_steps", cfg_.entropy_think_exit_steps));
+        params.lora_adapter = req_lora_adapter;
 
         int req_tb = client_think_budget(body);
         if (req_tb <= 0 && cfg_.think_budget_from_effort) {
@@ -2591,6 +2640,16 @@ void NemoChonkHttpServer::run() {
             return;
         }
 
+        std::string req_lora_adapter;
+        std::string req_lora_err;
+        if (!resolve_requested_lora_adapter(
+                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err)) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", req_lora_err}}}}), "application/json");
+            return;
+        }
+
         nlohmann::json o_msgs, o_tools;
         std::vector<int> msg_breaks;
         convert_anthropic_to_openai(body, o_msgs, o_tools, &msg_breaks);
@@ -2677,6 +2736,7 @@ void NemoChonkHttpServer::run() {
         params.entropy_think_exit = std::clamp(json_float_or(body, "entropy_think_exit", cfg_.entropy_think_exit), 0.0f, 2.0f);
         params.think_exit_min_tokens = std::max(0, json_int_or(body, "think_exit_min_tokens", cfg_.think_exit_min_tokens));
         params.entropy_think_exit_steps = std::max(1, json_int_or(body, "entropy_think_exit_steps", cfg_.entropy_think_exit_steps));
+        params.lora_adapter = req_lora_adapter;
 
         const size_t max_cc_bp = cache_break_offsets.empty()
             ? 0u

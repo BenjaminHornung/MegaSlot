@@ -177,6 +177,17 @@ int main(int argc, char** argv) {
             if constexpr (requires { nopt.lora_scale = opt.ecfg.lora_scale; }) {
                 nopt.lora_scale = opt.ecfg.lora_scale;
             }
+            if constexpr (requires { nopt.runtime_lora_spec = opt.runtime_lora_spec; }) {
+                nopt.runtime_lora_spec = opt.runtime_lora_spec;
+                if (nopt.runtime_lora_spec.empty()) {
+                    if (const char* env_rt = std::getenv("NEFON_NEMOCHONK_LORA_RUNTIME"); env_rt && env_rt[0] != '\0') {
+                        nopt.runtime_lora_spec = env_rt;
+                    }
+                }
+            }
+            if constexpr (requires { nopt.runtime_lora_scale = opt.ecfg.lora_scale; }) {
+                nopt.runtime_lora_scale = opt.ecfg.lora_scale;
+            }
             if constexpr (requires { nopt.decensor.map_path = opt.decensor_map_path; }) {
                 nopt.decensor.map_path = opt.decensor_map_path;
                 nopt.decensor.strength_scale = opt.decensor_strength;

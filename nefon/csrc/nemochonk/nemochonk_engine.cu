@@ -694,6 +694,7 @@ void NemoChonkEngine::release() {
         prefix_rolling_hash_ = {};
         last_prefix_hashes_.clear();
         last_prefix_tokens_.clear();
+        last_prefix_adapter_hash_ = {};
         prefix_kv_ring_.clear();
         prefix_state_ring_.clear();
         prefix_kv_bytes_used_ = 0;
@@ -773,6 +774,22 @@ void NemoChonkEngine::release() {
     st_.close();
     active_lora_stack_.reset();
     has_lora_ = false;
+    has_runtime_lora_ = false;
+    runtime_lora_names_.clear();
+    runtime_lora_index_.clear();
+    runtime_lora_hashes_.clear();
+    host_lora_slot_tables_.clear();
+    d_active_lora_slots_ = nullptr;
+    d_runtime_lora_weights_ = nullptr;
+    d_lora_tmp_ = nullptr;
+    runtime_lora_num_slots_ = 0;
+    runtime_lora_max_rank_ = 0;
+    active_runtime_lora_idx_ = 0;
+    active_runtime_lora_name_.clear();
+    active_runtime_lora_hash_ = {};
+    active_prefix_adapter_hash_ = {};
+    last_prefix_adapter_hash_ = {};
+    runtime_lora_vram_bytes_ = 0;
 
     blocks_.clear();
     mtp_ = {};
@@ -1481,11 +1498,11 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     }
 
     // Explicit P0 --lora + EXL3 startup guard (no silent no-op or late cryptic failure!)
-    if (!opt.lora_dir.empty() && checkpoint_has_exl3) {
+    if (!opt.lora_dir.empty() && opt.runtime_lora_spec.empty() && checkpoint_has_exl3) {
         throw std::runtime_error(
             "NemoChonkEngine: --lora ('" + opt.lora_dir +
-            "') cannot be applied at runtime to an EXL3-quantized checkpoint (.trellis tensors detected). "
-            "Merge the LoRA adapter offline into the BF16 checkpoint before EXL3 quantization.");
+            "') cannot be folded at load time into an EXL3-quantized checkpoint (.trellis tensors detected). "
+            "Use --lora-runtime name=dir instead, or merge the LoRA adapter offline into the BF16 checkpoint before EXL3 quantization.");
     }
 
     opt_.enable_spec_verify = resolve_bool_env("NEFON_NEMOCHONK_SPEC_VERIFY", opt_.enable_spec_verify);
@@ -2395,6 +2412,226 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     }
     d_scratch_bf16_ = arena_.alloc_typed<__nv_bfloat16>(scratch_bf16_elems_, "scratch_bf16");
 
+    // 5b. Load & upload Graph-Safe Runtime Multi-LoRA adapters into the static arena (0 bytes when unset!)
+    if (!opt.runtime_lora_spec.empty()) {
+        const auto rt_t0 = std::chrono::steady_clock::now();
+        const std::vector<NamedLoRASpec> rt_specs =
+            parse_named_lora_specs(opt.runtime_lora_spec, opt.runtime_lora_scale);
+        if (!rt_specs.empty()) {
+            // Map every supported canonical weight name in blocks_ to its (slot_ref, out_dim, in_dim).
+            struct TargetBinding {
+                int* slot_ptr = nullptr;
+                int out_dim = 0;
+                int in_dim = 0;
+            };
+            std::unordered_map<std::string, TargetBinding> bindings;
+            auto bind_mat = [&](const std::string& key, int* slot_ptr, int rows, int cols) {
+                bindings.emplace(key, TargetBinding{slot_ptr, rows, cols});
+            };
+            for (auto& bw : blocks_) {
+                const auto& sp = bw.spec;
+                const std::string mp = "layers." + std::to_string(sp.mixer_sublayer_idx) + ".";
+                if (sp.is_gdp) {
+                    bind_mat(mp + "attention.wq.weight",      &bw.lora_slot_gdp_wq,      gdp_q_dim,  H);
+                    bind_mat(mp + "attention.wk.weight",      &bw.lora_slot_gdp_wk,      gdp_k_dim,  H);
+                    bind_mat(mp + "attention.wv.weight",      &bw.lora_slot_gdp_wv,      gdp_v_dim,  H);
+                    bind_mat(mp + "attention.wo_gate.weight", &bw.lora_slot_gdp_wo_gate, gdp_vo_dim, H);
+                    bind_mat(mp + "attention.wo.weight",      &bw.lora_slot_gdp_wo,      H,          gdp_vo_dim);
+                } else {
+                    bind_mat(mp + "attention.wq.weight", &bw.lora_slot_dsa_wq, dsa_q_dim,  H);
+                    bind_mat(mp + "attention.wk.weight", &bw.lora_slot_dsa_wk, dsa_kv_dim, H);
+                    bind_mat(mp + "attention.wv.weight", &bw.lora_slot_dsa_wv, dsa_kv_dim, H);
+                    bind_mat(mp + "attention.wo.weight", &bw.lora_slot_dsa_wo, H,          dsa_q_dim);
+                    if (sp.has_indexer) {
+                        bind_mat(mp + "attention.indexer.wq_b.weight", &bw.lora_slot_idx_wq_b,
+                                 cfg_.dsa_n_heads * cfg_.dsa_head_dim, H);
+                        bind_mat(mp + "attention.indexer.wk.weight",   &bw.lora_slot_idx_wk,
+                                 cfg_.dsa_head_dim, H);
+                    }
+                }
+                if (sp.ffn_type == FfnType::Dense) {
+                    const std::string fp = "layers." + std::to_string(sp.ffn_sublayer_idx) + ".";
+                    bind_mat(fp + "ffn.ffn.w1.weight", &bw.lora_slot_dense_w1, cfg_.hidden_dim, H);
+                    bind_mat(fp + "ffn.ffn.w2.weight", &bw.lora_slot_dense_w2, H, cfg_.hidden_dim);
+                } else if (sp.ffn_type == FfnType::Moe) {
+                    bind_mat(mp + "shared_experts.w1.weight",        &bw.lora_slot_shexp_w1,    sh_ff, H);
+                    bind_mat(mp + "shared_experts.w2.weight",        &bw.lora_slot_shexp_w2,    H, sh_ff);
+                    bind_mat(mp + "routed_expert_down_proj.weight",  &bw.lora_slot_routed_down, cfg_.moe_latent_dim, H);
+                    bind_mat(mp + "routed_expert_up_proj.weight",    &bw.lora_slot_routed_up,   H, cfg_.moe_latent_dim);
+                }
+            }
+
+            // Load all adapters on CPU with allow_gdp=true.
+            struct LoadedRtAdapter {
+                NamedLoRASpec spec;
+                SwiftLoRAAdapter adapter;
+                Hash128 hash{};
+                size_t weight_elems = 0;
+            };
+            std::vector<LoadedRtAdapter> loaded;
+            loaded.reserve(rt_specs.size());
+
+            std::unordered_map<std::string, int> key_to_slot;
+            std::vector<std::string> slot_keys;
+            int max_rank = 0;
+            size_t total_bf16_elems = 0;
+
+            auto hash_adapter_seed = [](const std::string& name, float scale) -> Hash128 {
+                char sbuf[64];
+                std::snprintf(sbuf, sizeof(sbuf), "%.6g", static_cast<double>(scale));
+                std::string seed = name + ":" + sbuf;
+                const uint64_t len = static_cast<uint64_t>(seed.size());
+                const size_t nwords = 1 + (seed.size() + 7) / 8;
+                std::vector<int64_t> words(nwords, 0);
+                words[0] = static_cast<int64_t>(len);
+                if (!seed.empty()) {
+                    std::memcpy(words.data() + 1, seed.data(), seed.size());
+                }
+                return hf::blake3_128_chain(Hash128{}, words.data(), static_cast<int>(words.size()));
+            };
+
+            auto align16 = [](size_t n) -> size_t { return (n + 15ULL) & ~15ULL; };
+
+            for (const auto& sp : rt_specs) {
+                LoadedRtAdapter la;
+                la.spec = sp;
+                la.adapter.load(sp.dir, cfg_, sp.scale, /*allow_gdp=*/true);
+                la.hash = hash_adapter_seed(sp.name, sp.scale);
+                max_rank = std::max(max_rank, la.adapter.r);
+
+                for (const auto& tp : la.adapter.targets()) {
+                    auto bit = bindings.find(tp.mistral_weight_name);
+                    if (bit == bindings.end()) {
+                        throw std::runtime_error(
+                            "SwiftLoRA(--lora-runtime '" + sp.name + "'): target '" +
+                            tp.mistral_weight_name + "' does not match any supported matrix in model");
+                    }
+                    const TargetBinding& tb = bit->second;
+                    if (tp.out_dim != tb.out_dim || tp.in_dim != tb.in_dim) {
+                        throw std::runtime_error(
+                            "SwiftLoRA(--lora-runtime '" + sp.name + "'): shape mismatch for '" +
+                            tp.mistral_weight_name + "': adapter [" + std::to_string(tp.out_dim) +
+                            "," + std::to_string(tp.in_dim) + "] != model [" +
+                            std::to_string(tb.out_dim) + "," + std::to_string(tb.in_dim) + "]");
+                    }
+                    auto sit = key_to_slot.find(tp.mistral_weight_name);
+                    if (sit == key_to_slot.end()) {
+                        const int new_slot = static_cast<int>(slot_keys.size());
+                        key_to_slot.emplace(tp.mistral_weight_name, new_slot);
+                        slot_keys.push_back(tp.mistral_weight_name);
+                        *tb.slot_ptr = new_slot;
+                    }
+                    const size_t a_ne = align16(size_t(tp.rank) * size_t(tp.in_dim));
+                    const size_t b_ne = align16(size_t(tp.out_dim) * size_t(tp.rank));
+                    la.weight_elems += a_ne + b_ne;
+                }
+                total_bf16_elems += la.weight_elems;
+                loaded.push_back(std::move(la));
+            }
+
+            const int num_slots = static_cast<int>(slot_keys.size());
+            if (num_slots > 0 && max_rank > 0 && total_bf16_elems > 0) {
+                runtime_lora_num_slots_ = num_slots;
+                runtime_lora_max_rank_ = max_rank;
+                d_runtime_lora_weights_ =
+                    arena_.alloc_typed<__nv_bfloat16>(total_bf16_elems, "runtime_lora_weights");
+                d_active_lora_slots_ =
+                    arena_.alloc_typed<RuntimeLoRASlotDesc>(size_t(num_slots), "runtime_lora_slots");
+                d_lora_tmp_ =
+                    arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(max_rank), "runtime_lora_tmp");
+
+                runtime_lora_vram_bytes_ =
+                    total_bf16_elems * sizeof(__nv_bfloat16) +
+                    size_t(num_slots) * sizeof(RuntimeLoRASlotDesc) +
+                    size_t(max_chunk_) * size_t(max_rank) * sizeof(float);
+
+                // Pre-pack all adapters as BF16 on host and upload once.
+                std::vector<uint16_t> h_bf16_pack(total_bf16_elems, 0u);
+                host_lora_slot_tables_.assign(loaded.size() + 1, std::vector<RuntimeLoRASlotDesc>(size_t(num_slots)));
+                runtime_lora_names_.clear();
+                runtime_lora_index_.clear();
+                runtime_lora_hashes_.clear();
+                runtime_lora_hashes_.push_back(Hash128{}); // index 0 = base ""
+
+                size_t cursor = 0;
+                for (size_t ai = 0; ai < loaded.size(); ++ai) {
+                    const auto& la = loaded[ai];
+                    const int tbl_idx = static_cast<int>(ai + 1);
+                    runtime_lora_names_.push_back(la.spec.name);
+                    runtime_lora_index_.emplace(la.spec.name, tbl_idx);
+                    runtime_lora_hashes_.push_back(la.hash);
+
+                    auto& table = host_lora_slot_tables_[size_t(tbl_idx)];
+                    for (const auto& tp : la.adapter.targets()) {
+                        const int slot = key_to_slot.at(tp.mistral_weight_name);
+                        const size_t a_off = cursor;
+                        const size_t a_ne = size_t(tp.rank) * size_t(tp.in_dim);
+                        for (size_t i = 0; i < a_ne; ++i) {
+                            h_bf16_pack[a_off + i] = nemochonk_f32_to_bf16_bits(tp.a[i]);
+                        }
+                        cursor += align16(a_ne);
+
+                        const size_t b_off = cursor;
+                        const size_t b_ne = size_t(tp.out_dim) * size_t(tp.rank);
+                        for (size_t i = 0; i < b_ne; ++i) {
+                            h_bf16_pack[b_off + i] = nemochonk_f32_to_bf16_bits(tp.b[i]);
+                        }
+                        cursor += align16(b_ne);
+
+                        RuntimeLoRASlotDesc desc;
+                        desc.a = d_runtime_lora_weights_ + a_off;
+                        desc.b = d_runtime_lora_weights_ + b_off;
+                        desc.scale = la.adapter.effective_scale;
+                        desc.rank = tp.rank;
+                        desc.in_dim = tp.in_dim;
+                        desc.out_dim = tp.out_dim;
+                        table[size_t(slot)] = desc;
+                    }
+                }
+
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_runtime_lora_weights_, h_bf16_pack.data(),
+                    total_bf16_elems * sizeof(__nv_bfloat16),
+                    cudaMemcpyHostToDevice, stream_));
+                // Initialize active descriptor table to base ("", all rank=0).
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_active_lora_slots_, host_lora_slot_tables_[0].data(),
+                    size_t(num_slots) * sizeof(RuntimeLoRASlotDesc),
+                    cudaMemcpyHostToDevice, stream_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+                has_runtime_lora_ = true;
+                active_runtime_lora_idx_ = 0;
+                active_runtime_lora_name_.clear();
+                active_runtime_lora_hash_ = {};
+                active_prefix_adapter_hash_ = {};
+
+                const double rt_sec = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - rt_t0).count();
+                std::fprintf(stderr,
+                    "[nemochonk] Runtime Multi-LoRA loaded: %zu adapter(s), %d target slot(s), max_rank=%d, "
+                    "total=%.2f MiB VRAM (weights=%.2f MiB, desc=%.1f KiB, scratch=%.2f MiB) in %.2f s\n",
+                    loaded.size(), num_slots, max_rank,
+                    double(runtime_lora_vram_bytes_) / (1024.0 * 1024.0),
+                    double(total_bf16_elems * sizeof(__nv_bfloat16)) / (1024.0 * 1024.0),
+                    double(size_t(num_slots) * sizeof(RuntimeLoRASlotDesc)) / 1024.0,
+                    double(size_t(max_chunk_) * size_t(max_rank) * sizeof(float)) / (1024.0 * 1024.0),
+                    rt_sec);
+                for (size_t ai = 0; ai < loaded.size(); ++ai) {
+                    const auto& la = loaded[ai];
+                    std::fprintf(stderr,
+                        "  runtime_lora[%zu] '%s': %zu targets, r=%d, alpha=%.4g, rslora=%s, eff_scale=%.4g, %.2f MiB\n",
+                        ai, la.spec.name.c_str(), la.adapter.num_targets(), la.adapter.r,
+                        static_cast<double>(la.adapter.alpha),
+                        la.adapter.use_rslora ? "true" : "false",
+                        static_cast<double>(la.adapter.effective_scale),
+                        double(la.weight_elems * sizeof(__nv_bfloat16)) / (1024.0 * 1024.0));
+                }
+                std::fflush(stderr);
+            }
+        }
+    }
+
     // 6. Hand ALL remaining Static GPU Arena VRAM to NemoChonkMoePool (Tier-0 MXFP4 LRU+LFU)
     if (cfg_.num_moe_layers > 0) {
         const size_t moe_vram_rem = (arena_.capacity() > arena_.used() + 4096)
@@ -2662,6 +2899,35 @@ void NemoChonkEngine::sync_gdp_ring_slot_to_device() {
         cudaMemcpyHostToDevice, stream_));
 }
 
+bool NemoChonkEngine::set_active_runtime_lora(const std::string& name) {
+    if (!has_runtime_lora_) {
+        return name.empty();
+    }
+    int target_idx = 0;
+    if (!name.empty()) {
+        auto it = runtime_lora_index_.find(name);
+        if (it == runtime_lora_index_.end()) {
+            return false;
+        }
+        target_idx = it->second;
+    }
+    if (target_idx == active_runtime_lora_idx_) {
+        return true;
+    }
+    const auto& table = host_lora_slot_tables_[size_t(target_idx)];
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_active_lora_slots_, table.data(),
+        size_t(runtime_lora_num_slots_) * sizeof(RuntimeLoRASlotDesc),
+        cudaMemcpyHostToDevice, stream_));
+    active_runtime_lora_idx_ = target_idx;
+    active_runtime_lora_name_ = (target_idx == 0) ? std::string{} : runtime_lora_names_[size_t(target_idx - 1)];
+    active_runtime_lora_hash_ = runtime_lora_hashes_[size_t(target_idx)];
+    // Live KV/GDP states belong to the previous adapter; clear sequence so eval_prefill
+    // restores the newly selected adapter's isolated cached prefix from the RAM ring.
+    reset_sequence();
+    return true;
+}
+
 bool NemoChonkEngine::is_initialized() const { return initialized_; }
 const NemoChonkConfig& NemoChonkEngine::config() const { return cfg_; }
 int NemoChonkEngine::max_seq_len() const { return max_seq_len_; }
@@ -2768,7 +3034,8 @@ void NemoChonkEngine::reset_sequence() {
     mtp_kv_pos_ = 0;
     gdp_ring_slot_ = 0;
     prefix_hashed_blocks_ = 0;
-    prefix_rolling_hash_ = {};
+    prefix_rolling_hash_ = active_runtime_lora_hash_;
+    active_prefix_adapter_hash_ = active_runtime_lora_hash_;
     history_ids_.clear();
     last_draft_ids_.clear();
     last_draft_d0_tok_ = -1;
@@ -2930,9 +3197,13 @@ void NemoChonkEngine::run_mixer(
         } else {
             launch_linear(bw.gdp_wqkv, d_mixed_, d_buf_qkv_, M, false, d_scratch_bf16_, cublas_, stream_);
         }
+        apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wq, d_mixed_, d_buf_qkv_, M, H, q_dim, C);
+        apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wk, d_mixed_, d_buf_qkv_ + q_dim, M, H, k_dim, C);
+        apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wv, d_mixed_, d_buf_qkv_ + q_dim + k_dim, M, H, v_dim, C);
         if (!gdp_zgate_done) {
             launch_linear(bw.gdp_wo_gate, d_mixed_, d_buf_zgate_, M, false, d_scratch_bf16_, cublas_, stream_);
         }
+        apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wo_gate, d_mixed_, d_buf_zgate_, M, H, V_H * DV);
         if (M <= 8 && !bw.gdp_w_decay.is_exl3 && !bw.gdp_w_decay.is_q4 && !bw.gdp_w_decay.is_fp8 &&
             !bw.gdp_w_beta.is_exl3 && !bw.gdp_w_beta.is_q4 && !bw.gdp_w_beta.is_fp8 &&
             bw.gdp_w_decay.cols == bw.gdp_w_beta.cols) {
@@ -2962,6 +3233,7 @@ void NemoChonkEngine::run_mixer(
         launch_gdp_mamba2_gate_and_norm(d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm, M, V_H, DV, cfg_.norm_eps, stream_);
         if (prof_chunk_active_) prof_mark(kProfGdp);
         launch_linear(bw.gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+        apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, V_H * DV, H);
         if (prof_chunk_active_) prof_mark(kProfDense);
         return;
     }
@@ -2995,6 +3267,12 @@ void NemoChonkEngine::run_mixer(
         launch_linear(bw.dsa_wk, d_mixed_, d_dsa_k_, M, false, d_scratch_bf16_, cublas_, stream_);
         launch_linear(bw.dsa_wv, d_mixed_, d_dsa_v_, M, false, d_scratch_bf16_, cublas_, stream_);
     }
+    apply_runtime_lora_if_targeted(bw.lora_slot_dsa_wq, d_mixed_, d_dsa_q_, M, H, cfg_.q_dim());
+    apply_runtime_lora_if_targeted(bw.lora_slot_dsa_wk, d_mixed_, d_dsa_k_, M, H, cfg_.kv_dim());
+    apply_runtime_lora_if_targeted(bw.lora_slot_dsa_wv, d_mixed_, d_dsa_v_, M, H, cfg_.kv_dim());
+    if (idx_wk_fused) {
+        apply_runtime_lora_if_targeted(bw.lora_slot_idx_wk, d_mixed_, d_idx_k_, M, H, cfg_.dsa_head_dim);
+    }
     if (prof_chunk_active_) prof_mark(kProfDense);
     if (dsa_use_dpos) {
         if (kv_mode_ == NemoChonkKvMode::K4V2) {
@@ -3019,8 +3297,10 @@ void NemoChonkEngine::run_mixer(
 
         launch_layernorm_f32(d_mixed_, bw.idx_q_in_norm_w, bw.idx_q_in_norm_b, d_idx_q_in_, M, H, cfg_.dsa_norm_eps, stream_);
         launch_linear(bw.idx_wq_b, d_idx_q_in_, d_idx_q_, M, false, d_scratch_bf16_, cublas_, stream_);
+        apply_runtime_lora_if_targeted(bw.lora_slot_idx_wq_b, d_idx_q_in_, d_idx_q_, M, H, idx_h * idx_d);
         if (!idx_wk_fused) {
             launch_linear(bw.idx_wk, d_mixed_, d_idx_k_, M, false, d_scratch_bf16_, cublas_, stream_);
+            apply_runtime_lora_if_targeted(bw.lora_slot_idx_wk, d_mixed_, d_idx_k_, M, H, idx_d);
         }
         launch_linear(bw.idx_weights_proj, d_mixed_, d_idx_w_, M, false, d_scratch_bf16_, cublas_, stream_);
 
@@ -3153,6 +3433,7 @@ void NemoChonkEngine::run_mixer(
     }
     if (prof_chunk_active_) prof_mark(kProfDsa);
     launch_linear(bw.dsa_wo, d_dsa_attn_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+    apply_runtime_lora_if_targeted(bw.lora_slot_dsa_wo, d_dsa_attn_out_, d_sublayer_y_, M, cfg_.q_dim(), H);
     if (prof_chunk_active_) prof_mark(kProfDense);
 }
 
@@ -3216,6 +3497,7 @@ void NemoChonkEngine::run_block_multi(
             launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, M, false, d_scratch_bf16_, cublas_, stream_);
             launch_linear(bw.gate, d_sc_in_, d_router_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
         }
+        apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, d_moe_in_, M, H, cfg_.moe_latent_dim);
         if (prof_chunk_active_) prof_mark(kProfDense);
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
@@ -3253,15 +3535,19 @@ void NemoChonkEngine::run_block_multi(
     if (prof_chunk_active_) prof_mark(kProfNorms);
 
     if (spec.ffn_type == FfnType::Dense) {
-        if (bw.dense_w1.is_exl3 && bw.dense_w2.is_exl3) {
+        const bool has_dense_lora =
+            has_runtime_lora_ && (bw.lora_slot_dense_w1 >= 0 || bw.lora_slot_dense_w2 >= 0);
+        if (bw.dense_w1.is_exl3 && bw.dense_w2.is_exl3 && !has_dense_lora) {
             launch_exl3_ffn_clamped_relu2(
                 bw.dense_w1.exl3, bw.dense_w2.exl3, d_ffn_in_, d_sublayer_y_, M,
                 cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1, d_ffn_inter_);
         } else {
             launch_linear(bw.dense_w1, d_ffn_in_, d_ffn_inter_, M, false, d_scratch_bf16_, cublas_, stream_);
+            apply_runtime_lora_if_targeted(bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, M, H, cfg_.hidden_dim);
             launch_clamped_relu2_inplace(d_ffn_inter_, size_t(M) * size_t(cfg_.hidden_dim),
                                          cfg_.squared_relu_tanh_clamp_scale, stream_);
             launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+            apply_runtime_lora_if_targeted(bw.lora_slot_dense_w2, d_ffn_inter_, d_sublayer_y_, M, cfg_.hidden_dim, H);
         }
         if (prof_chunk_active_) prof_mark(kProfDense);
         emit_block_final_wr(d_sublayer_y_, nullptr, bw.ffn_conn);
@@ -3270,15 +3556,19 @@ void NemoChonkEngine::run_block_multi(
     }
 
     // Shortcut-MoE Shared Expert + Routed MoE + Epilogue + Fused Next Read (with fused Decensor on hotspots)
-    if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3) {
+    const bool has_shexp_lora =
+        has_runtime_lora_ && (bw.lora_slot_shexp_w1 >= 0 || bw.lora_slot_shexp_w2 >= 0);
+    if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && !has_shexp_lora) {
         launch_exl3_ffn_clamped_relu2(
             bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, M,
             cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1, d_shexp_inter_);
     } else {
         launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, M, false, d_scratch_bf16_, cublas_, stream_);
+        apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, M, H, sh_ff);
         launch_clamped_relu2_inplace(d_shexp_inter_, size_t(M) * size_t(sh_ff),
                                      cfg_.squared_relu_tanh_clamp_scale, stream_);
         launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+        apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, M, sh_ff, H);
     }
     if (prof_chunk_active_) prof_mark(kProfDense);
 
@@ -3289,6 +3579,7 @@ void NemoChonkEngine::run_block_multi(
     launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
     if (prof_chunk_active_) prof_mark(kProfNorms);
     launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+    apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, M, cfg_.moe_latent_dim, H);
     if (prof_chunk_active_) prof_mark(kProfDense);
 
     emit_block_final_wr(d_shexp_out_, d_routed_out_, bw.ffn_conn);
@@ -3763,6 +4054,7 @@ void NemoChonkEngine::forward_chunk(
             launch_linear(tbw.routed_down, d_sc_in_, d_moe_in_, 1, false, d_scratch_bf16_, cublas_, stream_);
             launch_linear(tbw.gate, d_sc_in_, d_router_logits_, 1, false, d_scratch_bf16_, cublas_, stream_);
         }
+        apply_runtime_lora_if_targeted(tbw.lora_slot_routed_down, d_sc_in_, d_moe_in_, 1, H, cfg_.moe_latent_dim);
         launch_nemochonk_router_topk(
             d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, 1, tbw.num_experts, cfg_.moe_top_k, stream_);
@@ -3856,15 +4148,19 @@ void NemoChonkEngine::forward_chunk(
                             bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
                             nullptr, nullptr, nullptr,
                             1, H, R_RES, cfg_.norm_eps, stream_);
-                        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3) {
+                        const bool has_shexp_lora =
+                            has_runtime_lora_ && (bw.lora_slot_shexp_w1 >= 0 || bw.lora_slot_shexp_w2 >= 0);
+                        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && !has_shexp_lora) {
                             launch_exl3_ffn_clamped_relu2(
                                 bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, 1,
                                 cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
                         } else {
                             launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                            apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, 1, H, sh_ff);
                             launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff),
                                                          cfg_.squared_relu_tanh_clamp_scale, stream_);
                             launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                            apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, 1, sh_ff, H);
                         }
                         moe_pool_.launch_m1_hits_gpu(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
                         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
@@ -3884,15 +4180,19 @@ void NemoChonkEngine::forward_chunk(
                             bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
                             nullptr, nullptr, nullptr,
                             1, H, R_RES, cfg_.norm_eps, stream_);
-                        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3) {
+                        const bool has_shexp_lora =
+                            has_runtime_lora_ && (bw.lora_slot_shexp_w1 >= 0 || bw.lora_slot_shexp_w2 >= 0);
+                        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && !has_shexp_lora) {
                             launch_exl3_ffn_clamped_relu2(
                                 bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, 1,
                                 cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
                         } else {
                             launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                            apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, 1, H, sh_ff);
                             launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff),
                                                          cfg_.squared_relu_tanh_clamp_scale, stream_);
                             launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                            apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, 1, sh_ff, H);
                         }
                         moe_pool_.launch_m1_hits_gpu(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
                         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
@@ -3913,6 +4213,7 @@ void NemoChonkEngine::forward_chunk(
                     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
                     launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, 1, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
                     launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                    apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, 1, cfg_.moe_latent_dim, H);
                     if (dec.valid()) {
                         launch_wide_res_write_decensor_and_dual_read_rmsnorm(
                             d_streams_, d_shexp_out_, d_routed_out_,
@@ -4216,7 +4517,9 @@ void NemoChonkEngine::eval_prefill(
 
     int eval_offset = 0;
     if (start_pos == 0) {
-        bool already_matches = (cur_pos_ > 0 && cur_pos_ < n_tokens);
+        bool already_matches =
+            (cur_pos_ > 0 && cur_pos_ < n_tokens &&
+             active_prefix_adapter_hash_ == active_runtime_lora_hash_);
         if (already_matches) {
             for (int i = 0; i < cur_pos_; ++i) {
                 if (history_ids_[i] != tokens[i]) {
@@ -5576,8 +5879,9 @@ void NemoChonkEngine::resolve_prefix_hashes_locked(
     const int64_t* tokens, int max_blocks, std::vector<Hash128>& out_hashes) const
 {
     out_hashes.resize(static_cast<size_t>(max_blocks));
-    Hash128 h{};
-    bool fast_match = prefix_fast_lookup_ && !last_prefix_hashes_.empty();
+    Hash128 h = active_runtime_lora_hash_;
+    bool fast_match = prefix_fast_lookup_ && !last_prefix_hashes_.empty() &&
+                      (last_prefix_adapter_hash_ == active_runtime_lora_hash_);
     const size_t blk_bytes = size_t(PREFIX_BLOCK_TOKENS) * sizeof(int64_t);
     for (int b = 0; b < max_blocks; ++b) {
         const size_t tok_off = size_t(b) * size_t(PREFIX_BLOCK_TOKENS);
@@ -5705,7 +6009,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
     if (last_blk <= first_blk) return;
 
     // Incremental O(new_blocks) rolling BLAKE3 chain hash (eliminates O(n^2/256) re-hashing!)
-    Hash128 h{};
+    Hash128 h = active_runtime_lora_hash_;
     if (first_blk == prefix_hashed_blocks_) {
         h = prefix_rolling_hash_;
     } else if (first_blk > prefix_hashed_blocks_) {
@@ -5745,9 +6049,11 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         std::lock_guard<std::mutex> lk(prefix_mtx_);
         const bool chain_ok =
             (first_blk == 0) ||
-            (size_t(first_blk) <= last_prefix_hashes_.size() &&
+            (last_prefix_adapter_hash_ == active_runtime_lora_hash_ &&
+             size_t(first_blk) <= last_prefix_hashes_.size() &&
              last_prefix_hashes_[size_t(first_blk - 1)] == blk_entries.front().parent_h);
         if (chain_ok) {
+            last_prefix_adapter_hash_ = active_runtime_lora_hash_;
             last_prefix_hashes_.resize(size_t(last_blk));
             last_prefix_tokens_.resize(size_t(last_blk) * size_t(PREFIX_BLOCK_TOKENS));
             for (const auto& be : blk_entries) {
@@ -5761,6 +6067,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         } else {
             last_prefix_hashes_.clear();
             last_prefix_tokens_.clear();
+            last_prefix_adapter_hash_ = {};
         }
     }
 
@@ -5967,7 +6274,7 @@ void NemoChonkEngine::capture_prefix_snapshot() {
     // If cur_pos_ itself is aligned on a 256-token boundary, ensure its state is captured too
     if ((cur_pos_ % PREFIX_BLOCK_TOKENS) == 0 && int(history_ids_.size()) >= cur_pos_) {
         const int n_blks = cur_pos_ / PREFIX_BLOCK_TOKENS;
-        Hash128 h{};
+        Hash128 h = active_runtime_lora_hash_;
         if (prefix_hashed_blocks_ == n_blks) {
             h = prefix_rolling_hash_;
         } else {
@@ -6208,6 +6515,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     mtp_kv_pos_ = has_mtp() ? std::max(0, restored_tokens - 1) : 0;
     prefix_hashed_blocks_ = n_blocks_restore;
     prefix_rolling_hash_ = target_hash;
+    active_prefix_adapter_hash_ = active_runtime_lora_hash_;
     sync_decensor_think_mode_from_history();
 
     if (state_from_disk) {
@@ -6466,7 +6774,8 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     mtp_kv_pos_ = hdr.mtp_kv_pos;
     gdp_ring_slot_ = 0;
     prefix_hashed_blocks_ = 0;
-    prefix_rolling_hash_ = {};
+    prefix_rolling_hash_ = active_runtime_lora_hash_;
+    active_prefix_adapter_hash_ = active_runtime_lora_hash_;
     sync_gdp_ring_slot_to_device();
     sync_decensor_think_mode_from_history();
     h_logits_ = std::move(logits);

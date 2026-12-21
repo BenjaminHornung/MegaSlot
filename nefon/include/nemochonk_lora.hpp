@@ -23,6 +23,17 @@ std::vector<SwiftLoRASpec> parse_lora_specs(
     const std::string& raw_spec,
     float default_scale = 1.0f);
 
+// Parsed named runtime adapter specification from `--lora-runtime name=dir[:scale],...`.
+struct NamedLoRASpec {
+    std::string name;
+    std::string dir;
+    float scale = 1.0f;
+};
+
+std::vector<NamedLoRASpec> parse_named_lora_specs(
+    const std::string& raw_spec,
+    float default_scale = 1.0f);
+
 // Load-time Swift-LoRA / rsLoRA adapter for NemoChonk (Mistral-5 hybrid GDP + DSA + Latent-MoE).
 //
 // Reads <adapter_dir>/swift_lora_config.json (or adapter_config.json) and
@@ -55,12 +66,14 @@ struct SwiftLoRAAdapter {
     void load(
         const std::string& adapter_dir,
         const NemoChonkConfig& cfg,
-        float user_lora_scale = 1.0f);
+        float user_lora_scale = 1.0f,
+        bool allow_gdp = false);
 
     void clear();
 
     bool empty() const { return targets_.empty(); }
     size_t num_targets() const { return targets_.size(); }
+    const std::vector<TargetPair>& targets() const noexcept { return targets_; }
     size_t applied_count() const;
 
     bool has_target(const std::string& mistral_weight_name) const;
@@ -95,7 +108,8 @@ struct SwiftLoRAAdapter {
     static std::string canonicalize_target_key(
         const std::string& raw_base_key,
         const NemoChonkConfig& cfg,
-        const std::unordered_map<std::string, std::string>* module_to_ckpt = nullptr);
+        const std::unordered_map<std::string, std::string>* module_to_ckpt = nullptr,
+        bool allow_gdp = false);
 
 private:
     friend struct SwiftLoRAStack;

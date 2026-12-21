@@ -836,6 +836,7 @@ struct NemoChonkGenParams {
     float entropy_think_exit = 0.0f;
     int think_exit_min_tokens = 32;
     int entropy_think_exit_steps = 8;
+    std::string lora_adapter;
 };
 
 struct NemoChonkGenResult {
@@ -926,6 +927,78 @@ inline NemoChonkPrefillPlan plan_nemochonk_prefill(
 
 /// Serialize JSON safely, replacing truncated or invalid UTF-8 sequences with U+FFFD
 /// instead of throwing nlohmann::json::type_error.
+inline bool resolve_requested_lora_adapter(
+    const nlohmann::json& body,
+    const std::string& base_model_id,
+    const std::vector<std::string>& loaded_names,
+    std::string& out_adapter,
+    std::string& out_err)
+{
+    out_adapter.clear();
+    out_err.clear();
+
+    auto is_loaded = [&](const std::string& n) -> bool {
+        return std::find(loaded_names.begin(), loaded_names.end(), n) != loaded_names.end();
+    };
+    auto format_available = [&]() -> std::string {
+        std::string s = "loaded: [";
+        for (size_t i = 0; i < loaded_names.size(); ++i) {
+            if (i > 0) s += ", ";
+            s += loaded_names[i];
+        }
+        s += "]";
+        return s;
+    };
+
+    // Priority 1: explicit "lora_adapter" field
+    if (body.is_object() && body.contains("lora_adapter")) {
+        const auto& v = body["lora_adapter"];
+        if (v.is_null()) {
+            return true;
+        }
+        if (!v.is_string()) {
+            out_err = "\"lora_adapter\" must be a string or null";
+            return false;
+        }
+        const std::string req = v.get<std::string>();
+        if (req.empty()) {
+            return true;
+        }
+        if (!is_loaded(req)) {
+            out_err = "Unknown lora_adapter '" + req + "' (" + format_available() + ")";
+            return false;
+        }
+        out_adapter = req;
+        return true;
+    }
+
+    // Priority 2: "model" field (<base>:<adapter>, <anything>:<adapter>, or exact <adapter>)
+    if (body.is_object() && body.contains("model") && body["model"].is_string()) {
+        const std::string req_model = body["model"].get<std::string>();
+        if (req_model.empty() || req_model == base_model_id) {
+            return true;
+        }
+        if (is_loaded(req_model)) {
+            out_adapter = req_model;
+            return true;
+        }
+        const size_t colon = req_model.rfind(':');
+        if (colon != std::string::npos) {
+            const std::string suffix = req_model.substr(colon + 1);
+            if (!suffix.empty() && is_loaded(suffix)) {
+                out_adapter = suffix;
+                return true;
+            }
+            if (!loaded_names.empty()) {
+                out_err = "Unknown runtime LoRA adapter '" + suffix + "' in model '" + req_model +
+                          "' (" + format_available() + ")";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 inline std::string safe_json_dump(const nlohmann::json& j) {
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
@@ -978,7 +1051,8 @@ private:
         const std::vector<int64_t>& prompt_ids,
         RequestPriority prio,
         const std::vector<int>& cache_breakpoints,
-        const std::function<bool()>& cancel_check = nullptr);
+        const std::function<bool()>& cancel_check = nullptr,
+        const std::string& lora_adapter = {});
 
     int effective_max_ctx() const;
 

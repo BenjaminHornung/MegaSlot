@@ -447,6 +447,8 @@ inline const std::vector<Spec>& registry() {
                         "Diagnostic: measure real post-ClampedReLU2 zero element & block-32 %"),
         detail::mk_str("NEFON_NEMOCHONK_HOT_FILE", "", nullptr,
                        "Binary expert-cache persistence path (--hot-file)"),
+        detail::mk_str("NEFON_NEMOCHONK_LORA_RUNTIME", "", nullptr,
+                       "Named runtime Multi-LoRA specs: name=dir[:scale],... (--lora-runtime)"),
         detail::mk_float("NEFON_NEMOCHONK_XC_HALF", "48.0", 1.0, 10000.0,
                          "Half-life in tokens for fast Tier-0 MoE expert cache decay"),
         detail::mk_str("NEFON_NEMOCHONK_KV_HOST", "auto", "auto|0|1|off|on|false|true",

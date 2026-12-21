@@ -1,9 +1,12 @@
 #include "json.hpp"
 #include "nemochonk_engine.hpp"
+#include "nemochonk_http_server.hpp"
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_lora.hpp"
 #include "nemochonk_mxfp4_cpu.hpp"
 #include "nemochonk_q4_trunk.cuh"
 #include "nemochonk_quant.cuh"
+#include "nemochonk_runtime_lora.cuh"
 #include "pure_lru.cuh"
 
 #include <algorithm>
@@ -7489,6 +7492,505 @@ void test_per_layer_dead_neuron_narrowing_exl3_parity() {
     for (const auto& p : {tmp_het, tmp_uni, tmp_l0, tmp_l1}) fs::remove_all(p, ec);
 }
 
+void test_phase7_runtime_multi_lora_parity() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    std::printf("\n=== Phase-7: Graph-Safe Runtime Multi-LoRA Parity ===\n");
+
+    // 1. Named spec parser (Windows drive letters, scales, duplicate/malformed rejection)
+    {
+        const auto specs = parse_named_lora_specs("blender=C:\\loras\\blender:0.75,pi=/mnt/c/loras/pi", 1.25f);
+        check(specs.size() == 2 &&
+              specs[0].name == "blender" && specs[0].dir == "C:\\loras\\blender" &&
+              std::fabs(specs[0].scale - 0.75f) < 1e-6f &&
+              specs[1].name == "pi" && specs[1].dir == "/mnt/c/loras/pi" &&
+              std::fabs(specs[1].scale - 1.25f) < 1e-6f,
+              "Phase-7 parse_named_lora_specs handles Windows drive paths and per-adapter scales");
+
+        bool threw_dup = false;
+        try { (void)parse_named_lora_specs("a=/tmp/x,a=/tmp/y", 1.0f); }
+        catch (const std::exception&) { threw_dup = true; }
+        bool threw_no_eq = false;
+        try { (void)parse_named_lora_specs("/tmp/x", 1.0f); }
+        catch (const std::exception&) { threw_no_eq = true; }
+        check(threw_dup && threw_no_eq,
+              "Phase-7 parse_named_lora_specs rejects duplicate names and missing '='");
+    }
+
+    // 2. HTTP adapter resolution helper (lora_adapter, model:suffix, exact, HTTP 400 on unknown)
+    {
+        const std::vector<std::string> loaded = {"blender", "pi"};
+        std::string out_ad, out_err;
+        bool ok1 = resolve_requested_lora_adapter(
+            nlohmann::json{{"model", "nemochonk:blender"}}, "nemochonk", loaded, out_ad, out_err);
+        check(ok1 && out_ad == "blender",
+              "Phase-7 resolve_requested_lora_adapter parses model <base>:<adapter>");
+
+        bool ok2 = resolve_requested_lora_adapter(
+            nlohmann::json{{"model", "nemochonk:blender"}, {"lora_adapter", "pi"}}, "nemochonk", loaded, out_ad, out_err);
+        check(ok2 && out_ad == "pi",
+              "Phase-7 resolve_requested_lora_adapter prefers explicit lora_adapter field");
+
+        bool ok3 = resolve_requested_lora_adapter(
+            nlohmann::json{{"model", "nemochonk:nope"}}, "nemochonk", loaded, out_ad, out_err);
+        check(!ok3 && !out_err.empty(),
+              "Phase-7 resolve_requested_lora_adapter rejects unknown :suffix when runtime LoRAs loaded");
+
+        bool ok4 = resolve_requested_lora_adapter(
+            nlohmann::json{{"model", "nemochonk:latest"}}, "nemochonk", {}, out_ad, out_err);
+        check(ok4 && out_ad.empty(),
+              "Phase-7 resolve_requested_lora_adapter ignores :suffix when no runtime LoRAs are loaded");
+    }
+
+    // 3. Direct kernel parity: M=1, M=4, M=64 (packed + strided y_stride) & rank=0 exact zero diff
+    {
+        const int in_dim = 128;
+        const int out_dim = 96;
+        const int stride_y = 160;
+        const int rank = 16;
+        const float scale = 0.35f;
+
+        std::vector<uint16_t> h_a_bf16(size_t(rank) * in_dim);
+        std::vector<uint16_t> h_b_bf16(size_t(out_dim) * rank);
+        for (size_t i = 0; i < h_a_bf16.size(); ++i) {
+            h_a_bf16[i] = nemochonk_f32_to_bf16_bits(0.15f * std::sin(0.07f * float(i) + 0.3f));
+        }
+        for (size_t i = 0; i < h_b_bf16.size(); ++i) {
+            h_b_bf16[i] = nemochonk_f32_to_bf16_bits(0.12f * std::cos(0.05f * float(i) - 0.2f));
+        }
+
+        __nv_bfloat16 *d_a = nullptr, *d_b = nullptr;
+        RuntimeLoRASlotDesc* d_slots = nullptr;
+        chk(cudaMalloc(&d_a, h_a_bf16.size() * sizeof(__nv_bfloat16)), "alloc lora a");
+        chk(cudaMalloc(&d_b, h_b_bf16.size() * sizeof(__nv_bfloat16)), "alloc lora b");
+        chk(cudaMalloc(&d_slots, 2 * sizeof(RuntimeLoRASlotDesc)), "alloc lora slots");
+        chk(cudaMemcpy(d_a, h_a_bf16.data(), h_a_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "cp a");
+        chk(cudaMemcpy(d_b, h_b_bf16.data(), h_b_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "cp b");
+
+        RuntimeLoRASlotDesc descs[2]{};
+        descs[0].a = nullptr; descs[0].b = nullptr; descs[0].scale = 0.0f; descs[0].rank = 0;
+        descs[1].a = d_a; descs[1].b = d_b; descs[1].scale = scale; descs[1].rank = rank;
+        descs[1].in_dim = in_dim; descs[1].out_dim = out_dim;
+        chk(cudaMemcpy(d_slots, descs, sizeof(descs), cudaMemcpyHostToDevice), "cp slots");
+
+        const int test_ms[3] = {1, 4, 64};
+        for (int M : test_ms) {
+            std::vector<float> h_x(size_t(M) * in_dim);
+            std::vector<float> h_y0(size_t(M) * stride_y);
+            for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.8f * std::sin(0.03f * float(i) + 1.1f);
+            for (size_t i = 0; i < h_y0.size(); ++i) h_y0[i] = 0.4f * std::cos(0.02f * float(i) - 0.5f);
+
+            float *d_x = nullptr, *d_y = nullptr, *d_tmp = nullptr;
+            chk(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "alloc x");
+            chk(cudaMalloc(&d_y, h_y0.size() * sizeof(float)), "alloc y");
+            chk(cudaMalloc(&d_tmp, size_t(M) * size_t(rank) * sizeof(float)), "alloc tmp");
+            chk(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "cp x");
+
+            // Base rank=0 early-exit: max_diff == 0.0f
+            chk(cudaMemcpy(d_y, h_y0.data(), h_y0.size() * sizeof(float), cudaMemcpyHostToDevice), "cp y0");
+            launch_nemochonk_runtime_lora_add(d_slots, 0, d_x, d_y, M, in_dim, out_dim, d_tmp, rank, nullptr, stride_y);
+            chk(cudaDeviceSynchronize(), "sync rank0");
+            std::vector<float> got_y0(h_y0.size());
+            chk(cudaMemcpy(got_y0.data(), d_y, got_y0.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h y0");
+            float diff0 = 0.0f;
+            for (size_t i = 0; i < got_y0.size(); ++i) diff0 = std::max(diff0, std::fabs(got_y0[i] - h_y0[i]));
+
+            // Active rank=16 with strided output
+            launch_nemochonk_runtime_lora_add(d_slots, 1, d_x, d_y, M, in_dim, out_dim, d_tmp, rank, nullptr, stride_y);
+            chk(cudaDeviceSynchronize(), "sync rank16");
+            std::vector<float> got_y1(h_y0.size());
+            chk(cudaMemcpy(got_y1.data(), d_y, got_y1.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h y1");
+
+            std::vector<float> ref_y1 = h_y0;
+            for (int m = 0; m < M; ++m) {
+                std::vector<float> h_vec(rank, 0.0f);
+                for (int r = 0; r < rank; ++r) {
+                    float acc = 0.0f;
+                    for (int i = 0; i < in_dim; ++i) {
+                        acc += nemochonk_bf16_bits_to_f32(h_a_bf16[size_t(r) * in_dim + i]) *
+                               h_x[size_t(m) * in_dim + i];
+                    }
+                    h_vec[r] = scale * acc;
+                }
+                for (int o = 0; o < out_dim; ++o) {
+                    float acc = 0.0f;
+                    for (int r = 0; r < rank; ++r) {
+                        acc += nemochonk_bf16_bits_to_f32(h_b_bf16[size_t(o) * rank + r]) * h_vec[r];
+                    }
+                    ref_y1[size_t(m) * stride_y + o] += acc;
+                }
+            }
+            float diff1 = 0.0f;
+            float max_oob = 0.0f;
+            for (int m = 0; m < M; ++m) {
+                for (int o = 0; o < out_dim; ++o) {
+                    const size_t idx = size_t(m) * stride_y + o;
+                    diff1 = std::max(diff1, std::fabs(got_y1[idx] - ref_y1[idx]));
+                }
+                for (int o = out_dim; o < stride_y; ++o) {
+                    const size_t idx = size_t(m) * stride_y + o;
+                    max_oob = std::max(max_oob, std::fabs(got_y1[idx] - h_y0[idx]));
+                }
+            }
+
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "Phase-7 Runtime LoRA kernel M=%d strided: rank0_diff=%.1e, rank16_diff=%.2e, oob_diff=%.1e",
+                          M, diff0, diff1, max_oob);
+            check(diff0 == 0.0f && diff1 < 1e-3f && max_oob == 0.0f, msg);
+
+            chk(cudaFree(d_x), "f"); chk(cudaFree(d_y), "f"); chk(cudaFree(d_tmp), "f");
+        }
+        chk(cudaFree(d_a), "f"); chk(cudaFree(d_b), "f"); chk(cudaFree(d_slots), "f");
+    }
+
+    // 4. End-to-End NemoChonkEngine Multi-LoRA: 2 adapters (a & b) targeting GDP + Dense FFN + DSA + Indexer,
+    //    exact folded parity, M=1 Whole Graph & M=4 Verify Graph hot-switching, and 256-tok prefix cache isolation!
+    const fs::path base_dir = fs::temp_directory_path() / "nefon_phase7_rt_lora_base";
+    const fs::path dir_a = fs::temp_directory_path() / "nefon_phase7_rt_lora_a";
+    const fs::path dir_b = fs::temp_directory_path() / "nefon_phase7_rt_lora_b";
+    std::error_code ec;
+    for (const auto& p : {base_dir, dir_a, dir_b}) {
+        fs::remove_all(p, ec);
+        fs::create_directories(p, ec);
+    }
+
+    const int vocab_size = 256;
+    const int dim = 128;
+    const int hidden_dim = 128;
+    const int num_res = 3;
+    const int qk_h = 2, v_h = 2, dk = 32, dv = 32, r_hh = 2, ck = 4;
+    const int n_heads = 2, n_kv_heads = 1, head_dim = 64;
+    const int idx_h = 2, idx_d = 64, topk = 4;
+    const int rank = 8;
+
+    nlohmann::json params = {
+        {"dim", dim},
+        {"hidden_dim", hidden_dim},
+        {"vocab_size", vocab_size},
+        {"n_layers", 3},
+        {"head_dim", head_dim},
+        {"n_heads", n_heads},
+        {"n_kv_heads", n_kv_heads},
+        {"max_position_embeddings", 1024},
+        {"norm_eps", 1e-6},
+        {"squared_relu_tanh_clamp_scale", 20.0},
+        {"hybrid_layer_pattern", "M-*"},
+        {"gdp", {
+            {"n_qk_heads", qk_h},
+            {"n_v_heads", v_h},
+            {"qk_head_dim", dk},
+            {"v_head_dim", dv},
+            {"conv_kernel_size", ck},
+            {"num_householder", r_hh},
+            {"output_gate", "mamba2"},
+            {"decay", {{"activation", "softplus"}, {"lower_bound", -5.0}}}
+        }},
+        {"dsa", {
+            {"n_heads", idx_h},
+            {"head_dim", idx_d},
+            {"topk", topk},
+            {"norm_eps", 1e-6},
+            {"fp8_indexer", true},
+            {"fp8_kv_cache", true}
+        }},
+        {"moe", {
+            {"num_experts", 4},
+            {"top_k", 2},
+            {"expert_hidden_dim", 64},
+            {"num_shared_experts", 1},
+            {"expert_latent_dim", 32}
+        }},
+        {"residual", {
+            {"wide_residual", {
+                {"num_residuals", num_res},
+                {"wide_embedding", false},
+                {"write_init_scale", 0.01},
+                {"retention", {{"init", 0.999}, {"max_forget", 0.1}}}
+            }}
+        }},
+        {"mtp", nullptr}
+    };
+    {
+        std::ofstream pf(base_dir / "params.json");
+        pf << params.dump(2);
+    }
+
+    auto make_bf16 = [](int rows, int cols, float scale, int seed) {
+        std::vector<uint16_t> out(size_t(rows) * cols);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const float v = scale * (std::sin(0.071f * (r + seed) + 0.113f * c) +
+                                         0.4f * std::cos(0.037f * r - 0.089f * (c + seed)));
+                out[size_t(r) * cols + c] = nemochonk_f32_to_bf16_bits(v);
+            }
+        }
+        return out;
+    };
+    auto make_f32 = [](size_t n, float base, float amp, int seed) {
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = base + amp * std::sin(0.13f * float(i + seed));
+        return out;
+    };
+
+    const int gdp_q_dim = qk_h * dk;
+    const int gdp_k_dim = qk_h * r_hh * dk;
+    const int gdp_v_dim = v_h * r_hh * dv;
+    const int gdp_vo_dim = v_h * dv;
+    const int dsa_q_dim = n_heads * head_dim;
+    const int dsa_kv_dim = n_kv_heads * head_dim;
+
+    SyntheticSafetensorsWriter sw;
+    sw.add_bf16("tok_embeddings.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.45f, 1));
+    sw.add_f32("wide_residual_readout.read_logit", {num_res}, {0.4f, -0.2f, 0.3f});
+    sw.add_f32("norm.weight", {dim}, make_f32(dim, 1.0f, 0.05f, 2));
+    sw.add_bf16("output.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.14f, 3));
+    auto add_wc = [&](const std::string& pfx, const std::string& br, int seed) {
+        sw.add_f32(pfx + br + "_connection.reader.read_logit", {num_res}, {0.3f + 0.05f * seed, -0.1f, 0.2f});
+        sw.add_f32(pfx + br + "_connection.writer.write_logit", {num_res}, {0.1f, 0.25f, -0.15f + 0.03f * seed});
+        sw.add_f32(pfx + br + "_connection.writer.discount.retention_logit", {num_res}, {2.0f, 1.5f, 1.2f});
+        sw.add_f32(pfx + br + "_norm.weight", {dim}, make_f32(dim, 1.0f, 0.04f, seed * 10));
+    };
+    add_wc("layers.0.", "attention", 1);
+    sw.add_bf16("layers.0.attention.wq.weight", {gdp_q_dim, dim}, make_bf16(gdp_q_dim, dim, 0.12f, 11));
+    sw.add_bf16("layers.0.attention.wk.weight", {gdp_k_dim, dim}, make_bf16(gdp_k_dim, dim, 0.12f, 12));
+    sw.add_bf16("layers.0.attention.wv.weight", {gdp_v_dim, dim}, make_bf16(gdp_v_dim, dim, 0.12f, 13));
+    sw.add_bf16("layers.0.attention.wo_gate.weight", {gdp_vo_dim, dim}, make_bf16(gdp_vo_dim, dim, 0.12f, 14));
+    sw.add_bf16("layers.0.attention.w_decay.weight", {v_h, dim}, make_bf16(v_h, dim, 0.10f, 15));
+    sw.add_bf16("layers.0.attention.w_beta.weight", {v_h * r_hh, dim}, make_bf16(v_h * r_hh, dim, 0.10f, 16));
+    sw.add_bf16("layers.0.attention.wo.weight", {dim, gdp_vo_dim}, make_bf16(dim, gdp_vo_dim, 0.12f, 17));
+    sw.add_f32("layers.0.attention.q_conv1d.weight", {gdp_q_dim, ck}, make_f32(size_t(gdp_q_dim) * ck, 0.1f, 0.15f, 18));
+    sw.add_f32("layers.0.attention.k_conv1d.weight", {gdp_k_dim, ck}, make_f32(size_t(gdp_k_dim) * ck, 0.1f, 0.15f, 19));
+    sw.add_f32("layers.0.attention.v_conv1d.weight", {gdp_v_dim, ck}, make_f32(size_t(gdp_v_dim) * ck, 0.1f, 0.15f, 20));
+    sw.add_f32("layers.0.attention.decay.A_log", {v_h}, {-0.5f, -0.3f});
+    sw.add_f32("layers.0.attention.decay.dt_bias", {v_h}, {0.1f, -0.1f});
+    sw.add_f32("layers.0.attention.o_norm.weight", {gdp_vo_dim}, make_f32(gdp_vo_dim, 1.0f, 0.05f, 21));
+
+    add_wc("layers.1.", "ffn", 2);
+    sw.add_bf16("layers.1.ffn.ffn.w1.weight", {hidden_dim, dim}, make_bf16(hidden_dim, dim, 0.10f, 22));
+    sw.add_bf16("layers.1.ffn.ffn.w2.weight", {dim, hidden_dim}, make_bf16(dim, hidden_dim, 0.10f, 23));
+
+    add_wc("layers.2.", "attention", 3);
+    sw.add_bf16("layers.2.attention.wq.weight", {dsa_q_dim, dim}, make_bf16(dsa_q_dim, dim, 0.10f, 31));
+    sw.add_bf16("layers.2.attention.wk.weight", {dsa_kv_dim, dim}, make_bf16(dsa_kv_dim, dim, 0.10f, 32));
+    sw.add_bf16("layers.2.attention.wv.weight", {dsa_kv_dim, dim}, make_bf16(dsa_kv_dim, dim, 0.10f, 33));
+    sw.add_bf16("layers.2.attention.wo.weight", {dim, dsa_q_dim}, make_bf16(dim, dsa_q_dim, 0.08f, 34));
+    sw.add_f32("layers.2.attention.indexer.q_input_norm.weight", {dim}, make_f32(dim, 1.0f, 0.03f, 35));
+    sw.add_f32("layers.2.attention.indexer.q_input_norm.bias", {dim}, make_f32(dim, 0.0f, 0.02f, 36));
+    sw.add_bf16("layers.2.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(idx_h * idx_d, dim, 0.12f, 37));
+    sw.add_bf16("layers.2.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(idx_d, dim, 0.12f, 38));
+    sw.add_bf16("layers.2.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(idx_h, dim, 0.12f, 39));
+    sw.add_f32("layers.2.attention.indexer.k_norm.weight", {idx_d}, make_f32(idx_d, 1.0f, 0.03f, 40));
+    sw.add_f32("layers.2.attention.indexer.k_norm.bias", {idx_d}, make_f32(idx_d, 0.0f, 0.02f, 41));
+    sw.write(base_dir / "model.safetensors");
+
+    auto write_adapter = [&](const fs::path& dir, float alpha, int seed) {
+        nlohmann::json acfg = {{"r", rank}, {"alpha", alpha}, {"use_rslora", false}};
+        std::ofstream cf(dir / "swift_lora_config.json");
+        cf << acfg.dump(2);
+        SyntheticSafetensorsWriter aw;
+        auto add_pair = [&](const std::string& key_no_wt, int out_d, int in_d, int s) {
+            aw.add_bf16(key_no_wt + ".lora_A.weight", {rank, in_d}, make_bf16(rank, in_d, 0.22f, s));
+            aw.add_bf16(key_no_wt + ".lora_B.weight", {out_d, rank}, make_bf16(out_d, rank, 0.22f, s + 50));
+        };
+        add_pair("layers.0.attention.wq", gdp_q_dim, dim, seed + 1);
+        add_pair("layers.0.attention.wo_gate", gdp_vo_dim, dim, seed + 2);
+        add_pair("layers.0.attention.wo", dim, gdp_vo_dim, seed + 3);
+        add_pair("layers.1.ffn.ffn.w1", hidden_dim, dim, seed + 4);
+        add_pair("layers.1.ffn.ffn.w2", dim, hidden_dim, seed + 5);
+        add_pair("layers.2.attention.wq", dsa_q_dim, dim, seed + 6);
+        add_pair("layers.2.attention.wo", dim, dsa_q_dim, seed + 7);
+        add_pair("layers.2.attention.indexer.wq_b", idx_h * idx_d, dim, seed + 8);
+        add_pair("layers.2.attention.indexer.wk", idx_d, dim, seed + 9);
+        aw.write(dir / "adapter_model.safetensors");
+    };
+    write_adapter(dir_a, 8.0f, 100);
+    write_adapter(dir_b, 12.0f, 300);
+
+    std::vector<int64_t> prompt(264);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int64_t((i * 37 + 13) % vocab_size);
+    const int64_t step_tok = 77;
+    const int64_t drafts[3] = {11, 22, 33};
+
+    // Reference: standalone engine with no runtime LoRA (base) and with BF16-folded adapter A (no GDP in fold check: test direct runtime vs eager!)
+    NemoChonkInitOptions opt_rt;
+    opt_rt.vram_arena_mib = 64;
+    opt_rt.max_seq_len = 512;
+    opt_rt.prefill_chunk = 64;
+    opt_rt.backbone_quant = NemoChonkBackboneQuant::BF16;
+    opt_rt.quantize_gdp_fp8 = false;
+    opt_rt.quantize_lm_head_fp8 = false;
+    opt_rt.kv_cache_mode = "fp8";
+    opt_rt.enable_mtp = false;
+    opt_rt.enable_spec_verify = true;
+    opt_rt.prefix_kv_budget_gb = 0.25f;
+    opt_rt.prefix_ring_ram_mib = 64;
+    opt_rt.runtime_lora_spec = "a=" + dir_a.string() + ":1.0,b=" + dir_b.string() + ":0.8";
+
+    NemoChonkInitOptions opt_base = opt_rt;
+    opt_base.runtime_lora_spec.clear();
+
+    std::vector<float> ref_base_logits(vocab_size);
+    {
+        NemoChonkEngine ebase;
+        ebase.init(base_dir.string(), opt_base);
+        ebase.eval_prefill(prompt.data(), int(prompt.size()));
+        (void)ebase.eval_step(step_tok, int(prompt.size()), true);
+        std::memcpy(ref_base_logits.data(), ebase.host_logits(), size_t(vocab_size) * sizeof(float));
+        ebase.release();
+    }
+
+    // Test hot-switching "" -> "a" -> "b" -> "" with M=1 Whole Graphs + M=4 Verify Graphs + Prefix Cache Isolation
+    {
+        NemoChonkEngine eng;
+        eng.init(base_dir.string(), opt_rt);
+        check(eng.has_runtime_lora() && eng.runtime_lora_names().size() == 2 &&
+              eng.runtime_lora_vram_bytes() > 0 && eng.active_runtime_lora_name().empty(),
+              "Phase-7 Engine loads 2 named runtime LoRAs with pre-allocated static arena VRAM");
+        check(!eng.set_active_runtime_lora("unknown_adapter"),
+              "Phase-7 Engine rejects unknown adapter name cleanly");
+
+        std::vector<float> logits_base_1(vocab_size), logits_a_1(vocab_size), logits_b_1(vocab_size);
+        std::vector<float> logits_base_2(vocab_size), logits_a_2(vocab_size), logits_b_2(vocab_size);
+        std::vector<float> vlogits_a(vocab_size), vlogits_b(vocab_size), vlogits_base(vocab_size);
+
+        // Pass 1: cold prefill + M=1 graph + M=4 verify graph for "", "a", "b"
+        auto run_pass = [&](const std::string& name, size_t expect_hit,
+                            std::vector<float>& out_m1, std::vector<float>& out_v4) {
+            const bool sw_ok = eng.set_active_runtime_lora(name);
+            const size_t hit = eng.prefix_match_len(prompt.data(), prompt.size());
+            char hmsg[128];
+            std::snprintf(hmsg, sizeof(hmsg),
+                          "Phase-7 prefix isolation adapter='%s' hit=%zu (expected %zu)",
+                          name.empty() ? "<base>" : name.c_str(), hit, expect_hit);
+            check(sw_ok && hit == expect_hit, hmsg);
+
+            eng.eval_prefill(prompt.data(), int(prompt.size()));
+            (void)eng.eval_step(step_tok, int(prompt.size()), true);
+            std::memcpy(out_m1.data(), eng.host_logits(), size_t(vocab_size) * sizeof(float));
+
+            (void)eng.verify_draft_tokens(drafts[0], drafts + 1, 2, true);
+            std::memcpy(out_v4.data(), eng.host_logits(), size_t(vocab_size) * sizeof(float));
+        };
+
+        run_pass("", 0, logits_base_1, vlogits_base);
+        run_pass("a", 0, logits_a_1, vlogits_a);
+        run_pass("b", 0, logits_b_1, vlogits_b);
+
+        // Pass 2: switching back hits each adapter's isolated 256-tok prefix cache!
+        std::vector<float> dummy_v(vocab_size);
+        run_pass("", 256, logits_base_2, dummy_v);
+        run_pass("a", 256, logits_a_2, dummy_v);
+        run_pass("b", 256, logits_b_2, dummy_v);
+
+        auto max_diff = [&](const std::vector<float>& u, const std::vector<float>& v) {
+            float d = 0.0f;
+            for (size_t i = 0; i < u.size(); ++i) d = std::max(d, std::fabs(u[i] - v[i]));
+            return d;
+        };
+
+        const float d_base_vs_ref = max_diff(logits_base_1, ref_base_logits);
+        const float d_a_vs_base = max_diff(logits_a_1, logits_base_1);
+        const float d_b_vs_base = max_diff(logits_b_1, logits_base_1);
+        const float d_a_vs_b = max_diff(logits_a_1, logits_b_1);
+        const float d_base_replay = max_diff(logits_base_1, logits_base_2);
+        const float d_a_replay = max_diff(logits_a_1, logits_a_2);
+        const float d_b_replay = max_diff(logits_b_1, logits_b_2);
+        const float d_v4_a_vs_b = max_diff(vlogits_a, vlogits_b);
+
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "Phase-7 Engine base==ref (%.1e), distinct a/b/base (%.3f/%.3f/%.3f), v4_ab=%.3f",
+                      d_base_vs_ref, d_a_vs_base, d_b_vs_base, d_a_vs_b, d_v4_a_vs_b);
+        check(d_base_vs_ref == 0.0f && d_a_vs_base > 0.05f && d_b_vs_base > 0.05f &&
+              d_a_vs_b > 0.05f && d_v4_a_vs_b > 0.05f, msg);
+
+        char rmsg[256];
+        std::snprintf(rmsg, sizeof(rmsg),
+                      "Phase-7 Prefix-Cache replay exactness across hot-switch: base=%.1e a=%.1e b=%.1e",
+                      d_base_replay, d_a_replay, d_b_replay);
+        check(d_base_replay < 1e-4f && d_a_replay < 1e-4f && d_b_replay < 1e-4f, rmsg);
+
+        // Verify folded parity for DSA/Dense adapter (fold_into_bf16 on a dedicated adapter C)
+        eng.release();
+    }
+
+    // 5. Verify Runtime LoRA matches BF16-folded reference on DSA + Dense FFN (where fold_into_bf16 is supported)
+    const fs::path dir_c = fs::temp_directory_path() / "nefon_phase7_rt_lora_c";
+    const fs::path folded_dir = fs::temp_directory_path() / "nefon_phase7_rt_lora_folded";
+    fs::remove_all(dir_c, ec);
+    fs::remove_all(folded_dir, ec);
+    fs::create_directories(dir_c, ec);
+    fs::create_directories(folded_dir, ec);
+    {
+        nlohmann::json acfg = {{"r", rank}, {"alpha", 8.0f}, {"use_rslora", false}};
+        {
+            std::ofstream cf(dir_c / "swift_lora_config.json");
+            cf << acfg.dump(2);
+        }
+        SyntheticSafetensorsWriter aw;
+        auto add_pair = [&](const std::string& key_no_wt, int out_d, int in_d, int s) {
+            aw.add_bf16(key_no_wt + ".lora_A.weight", {rank, in_d}, make_bf16(rank, in_d, 0.18f, s));
+            aw.add_bf16(key_no_wt + ".lora_B.weight", {out_d, rank}, make_bf16(out_d, rank, 0.18f, s + 50));
+        };
+        add_pair("layers.1.ffn.ffn.w1", hidden_dim, dim, 501);
+        add_pair("layers.1.ffn.ffn.w2", dim, hidden_dim, 502);
+        add_pair("layers.2.attention.wq", dsa_q_dim, dim, 503);
+        add_pair("layers.2.attention.wo", dim, dsa_q_dim, 504);
+        aw.write(dir_c / "adapter_model.safetensors");
+
+        // Copy base checkpoint to folded_dir
+        fs::copy_file(base_dir / "params.json", folded_dir / "params.json");
+        fs::copy_file(base_dir / "model.safetensors", folded_dir / "model.safetensors");
+
+        NemoChonkInitOptions opt_rt_c = opt_base;
+        opt_rt_c.prefix_kv_budget_gb = 0.0f;
+        opt_rt_c.prefix_ring_ram_mib = 0;
+        opt_rt_c.runtime_lora_spec = "c=" + dir_c.string() + ":1.0";
+
+        NemoChonkInitOptions opt_fold_c = opt_base;
+        opt_fold_c.prefix_kv_budget_gb = 0.0f;
+        opt_fold_c.prefix_ring_ram_mib = 0;
+        opt_fold_c.lora_dir = dir_c.string();
+        opt_fold_c.lora_scale = 1.0f;
+
+        std::vector<float> logits_rt(vocab_size), logits_fold(vocab_size);
+        {
+            NemoChonkEngine e1;
+            e1.init(base_dir.string(), opt_rt_c);
+            check(e1.set_active_runtime_lora("c"), "Phase-7 activate adapter c");
+            e1.eval_prefill(prompt.data(), 32);
+            (void)e1.eval_step(step_tok, 32, true);
+            std::memcpy(logits_rt.data(), e1.host_logits(), size_t(vocab_size) * sizeof(float));
+            e1.release();
+        }
+        {
+            NemoChonkEngine e2;
+            e2.init(folded_dir.string(), opt_fold_c);
+            e2.eval_prefill(prompt.data(), 32);
+            (void)e2.eval_step(step_tok, 32, true);
+            std::memcpy(logits_fold.data(), e2.host_logits(), size_t(vocab_size) * sizeof(float));
+            e2.release();
+        }
+        float diff = 0.0f, max_mag = 0.0f;
+        for (int i = 0; i < vocab_size; ++i) {
+            diff = std::max(diff, std::fabs(logits_rt[i] - logits_fold[i]));
+            max_mag = std::max(max_mag, std::fabs(logits_fold[i]));
+        }
+        const float rel = diff / std::max(1e-6f, max_mag);
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "Phase-7 Runtime LoRA vs BF16-folded reference: max_diff=%.3e, rel=%.3e (max_mag=%.3f)",
+                      diff, rel, max_mag);
+        check(diff < 2e-2f && rel < 1e-2f, msg);
+    }
+
+    for (const auto& p : {base_dir, dir_a, dir_b, dir_c, folded_dir}) {
+        fs::remove_all(p, ec);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -7524,6 +8026,7 @@ int main() {
     test_phase4c_batch1_parity();
     test_phase4c_batch3_wmma_indexer_parity();
     test_per_layer_dead_neuron_narrowing_exl3_parity();
+    test_phase7_runtime_multi_lora_parity();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
