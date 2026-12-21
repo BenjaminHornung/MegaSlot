@@ -231,6 +231,7 @@ void SafetensorsLoader::copy_to_gpu(const std::string& name, void* d_dst, size_t
         off += chunk;
         remaining -= chunk;
     }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 void SafetensorsLoader::load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes) const {
