@@ -32,12 +32,12 @@
 
 using namespace hf;
 
-static OpenAiHttpServer* g_server = nullptr;
-static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
-static qwen4exp::Qwen4ExpHttpServer* g_qwen4exp_server = nullptr;
-static muse_glimmer::MuseGlimmerHttpServer* g_muse_glimmer_server = nullptr;
+static std::atomic<OpenAiHttpServer*> g_server{nullptr};
+static std::atomic<inkling2::Inkling2HttpServer*> g_inkling2_server{nullptr};
+static std::atomic<qwen4exp::Qwen4ExpHttpServer*> g_qwen4exp_server{nullptr};
+static std::atomic<muse_glimmer::MuseGlimmerHttpServer*> g_muse_glimmer_server{nullptr};
 #if defined(NEFON_HAS_DSV41)
-static dsv41::Dsv41HttpServer* g_dsv41_server = nullptr;
+static std::atomic<dsv41::Dsv41HttpServer*> g_dsv41_server{nullptr};
 #endif
 static volatile sig_atomic_t g_signal_count = 0;
 static volatile sig_atomic_t g_stop_requested = 0;
@@ -64,12 +64,12 @@ struct SignalWatcher {
                     stop_at = std::chrono::steady_clock::now();
                     std::fprintf(stderr, "\n[nefon-serve] Shutting down (signal %d)...\n",
                                  static_cast<int>(g_last_sig));
-                    if (g_server) g_server->stop();
-                    if (g_inkling2_server) g_inkling2_server->stop();
-                    if (g_qwen4exp_server) g_qwen4exp_server->stop();
-                    if (g_muse_glimmer_server) g_muse_glimmer_server->stop();
+                    if (auto* s = g_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_inkling2_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_qwen4exp_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_muse_glimmer_server.load(std::memory_order_acquire)) s->stop();
 #if defined(NEFON_HAS_DSV41)
-                    if (g_dsv41_server) g_dsv41_server->stop();
+                    if (auto* s = g_dsv41_server.load(std::memory_order_acquire)) s->stop();
 #endif
                 } else if (stopped &&
                            std::chrono::steady_clock::now() - stop_at >= std::chrono::seconds(2)) {
@@ -161,14 +161,14 @@ int main(int argc, char** argv) {
             }
             if (opt.scfg.model_dir.empty()) opt.scfg.model_dir = opt.model_dir;
             dsv41::Dsv41HttpServer server(engine, engine.tokenizer(), opt.scfg);
-            g_dsv41_server = &server;
+            g_dsv41_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
-            g_dsv41_server = nullptr;
+            g_dsv41_server.store(nullptr, std::memory_order_release);
             return 0;
 #else
             std::fprintf(stderr, "Error: DeepSeek-V4.1 backend requires a CUDA build (reconfigure with -DNEFON_USE_HIP=OFF).\n");
@@ -298,14 +298,14 @@ int main(int argc, char** argv) {
                 opt.scfg.model_id = "muse-glimmer-1.5-30b";
             }
             muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr);
-            g_muse_glimmer_server = &server;
+            g_muse_glimmer_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
-            g_muse_glimmer_server = nullptr;
+            g_muse_glimmer_server.store(nullptr, std::memory_order_release);
             if (!session_file.empty()) {
                 (void)engine.save_session(session_file);
             }
@@ -411,13 +411,14 @@ int main(int argc, char** argv) {
             const int dk = opt.ecfg.dfly2_draft_k_explicit ? opt.ecfg.dfly2_draft_k : 5;
             qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
                                                 std::move(qwen38_session_file), std::move(mmproj_path));
-            g_qwen4exp_server = &server;
+            g_qwen4exp_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
+            g_qwen4exp_server.store(nullptr, std::memory_order_release);
             return 0;
         }
 
@@ -593,13 +594,14 @@ int main(int argc, char** argv) {
                                       opt.prefill_profile == "photon-dsa" ||
                                       opt.prefill_profile == "photon-dsa-fast");
             inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file), ink2_photon);
-            g_inkling2_server = &server;
+            g_inkling2_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
+            g_inkling2_server.store(nullptr, std::memory_order_release);
             return 0;
         }
 
@@ -611,13 +613,14 @@ int main(int argc, char** argv) {
 
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg);
-        g_server = &server;
+        g_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
         std::signal(SIGPIPE, SIG_IGN);
 #endif
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
         server.run();
+        g_server.store(nullptr, std::memory_order_release);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[FATAL] %s\n", e.what());
         return 1;
