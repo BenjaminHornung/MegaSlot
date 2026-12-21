@@ -516,6 +516,8 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
         };
         const bool use_kmaj = (std::getenv("NEFON_NO_Q4K_KMAJ") == nullptr);
         for (auto& lw : layers_) {
+            try_repack(lw.wq, use_kmaj);
+            try_repack(lw.wo, use_kmaj);
             try_repack(lw.ffn_gate, use_kmaj);
             try_repack(lw.ffn_up, use_kmaj);
             try_repack(lw.ffn_down, use_kmaj);
@@ -691,7 +693,11 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
         if (use_q8in && lw.wq.type == 12 && lw.wk.type == 12 && lw.wv.type == 12) {
             launch_mg_f32_to_i8(d_conv_, d_x_i8_, d_x_scale_, d_x_sum_, B, H, stream);
-            ggml_q::launch_ggml_q4k_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, B, QD, H, stream);
+            if (lw.wq.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, B, QD, H, stream, lw.wq.is_q4k_t16_kmaj);
+            } else {
+                ggml_q::launch_ggml_q4k_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, B, QD, H, stream);
+            }
             ggml_q::launch_ggml_q4k_pair_q8_in(lw.wk.ptr, lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                                                d_k_, d_v_, B, KVD, H, stream);
         } else if (B >= 16 && lw.wq.type == 12 && lw.wk.type == 12 && lw.wv.type == 12 && (H & 63) == 0) {
@@ -730,7 +736,11 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
         if (use_q8in && lw.wo.type == 12 && (QD & 255) == 0) {
             launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, B, QD, stream);
-            ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, B, H, QD, stream);
+            if (lw.wo.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, B, H, QD, stream, lw.wo.is_q4k_t16_kmaj);
+            } else {
+                ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, B, H, QD, stream);
+            }
         } else {
             ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, B, H, QD,
                                        d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
