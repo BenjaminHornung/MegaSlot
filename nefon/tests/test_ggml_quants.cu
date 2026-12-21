@@ -956,11 +956,32 @@ int main() {
                 bench_cold("T16_KMAJ_1024", [&](int idx) {
                     launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr, true);
                 });
+                bench_cold("T16_M8_KMAJ", [&](int idx) {
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], dxb_i8, dxb_s, dxb_sum, dyb, 8, Nb, Kb, nullptr, true);
+                });
                 int8_t* d_gus_i8 = nullptr;
                 float *d_gus_s = nullptr, *d_gus_sum = nullptr;
                 HF_CUDA_CHECK(cudaMalloc(&d_gus_i8, size_t(Mb) * Nb));
                 HF_CUDA_CHECK(cudaMalloc(&d_gus_s, size_t(Mb) * (Nb >> 5) * sizeof(float)));
                 HF_CUDA_CHECK(cudaMalloc(&d_gus_sum, size_t(Mb) * (Nb >> 5) * sizeof(float)));
+                {
+                    std::vector<int8_t> h_ref(size_t(8) * Nb), h_got(size_t(8) * Nb);
+                    launch_ggml_q4k_gate_up_silu_q8_in(cold_q[0], cold_q[1], dxb_i8, dxb_s, dxb_sum,
+                                                       d_gus_i8, d_gus_s, d_gus_sum, 8, Nb, Kb, nullptr);
+                    HF_CUDA_CHECK(cudaMemcpy(h_ref.data(), d_gus_i8, h_ref.size(), cudaMemcpyDeviceToHost));
+                    launch_ggml_q4k_t16_gate_up_silu_q8_in(cold_t[0], cold_t[1], dxb_i8, dxb_s, dxb_sum,
+                                                           d_gus_i8, d_gus_s, d_gus_sum, 8, Nb, Kb, nullptr, true);
+                    HF_CUDA_CHECK(cudaMemcpy(h_got.data(), d_gus_i8, h_got.size(), cudaMemcpyDeviceToHost));
+                    int md_g = 0;
+                    for (size_t i = 0; i < h_ref.size(); ++i) md_g = std::max(md_g, std::abs(int(h_ref[i]) - int(h_got[i])));
+                    std::printf("  PARITY T16_GUS_M8 (M=8 N=%d K=%d): max_i8_diff=%d\n", Nb, Kb, md_g);
+                    if (md_g > 1) { std::fprintf(stderr, "FAIL T16_GUS_M8!\n"); return 1; }
+                }
+                bench_cold("T16_GUS_M8", [&](int idx) {
+                    launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                        cold_t[idx], cold_t[(idx + 1) % n_cold], dxb_i8, dxb_s, dxb_sum,
+                        d_gus_i8, d_gus_s, d_gus_sum, 8, Nb, Kb, nullptr, true);
+                });
                 bench_cold("Q4K_T16_GUS", [&](int idx) {
                     launch_ggml_q4k_t16_gate_up_silu_q8_in(
                         cold_t[idx], cold_t[(idx + 1) % n_cold], dxb_i8, dxb_s, dxb_sum,

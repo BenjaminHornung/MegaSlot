@@ -246,7 +246,7 @@ bool launch_ggml_q4k_t16_gate_up_silu_q8_in(
     const void* W_gate_t16, const void* W_up_t16,
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int N, int K, cudaStream_t stream);
+    int M, int N, int K, cudaStream_t stream, bool kmaj = false);
 
 void launch_ggml_q4k_t16_linear_bf16_in(
     const void* W_t16_dev, const __nv_bfloat16* x_bf16_buf, float* y_f32,
