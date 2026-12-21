@@ -8628,7 +8628,9 @@ bool launch_ggml_q4k_t16_linear_q8_in(
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return true;
     }
-    if (std::getenv("NEFON_T16_BN64") == nullptr) {
+    const bool use_bn64 = (std::getenv("NEFON_T16_BN64") != nullptr) ||
+                          (M > 8 && N >= 65536 && std::getenv("NEFON_NO_LMHEAD_BN64") == nullptr);
+    if (!use_bn64) {
         const int gx32 = (N + 31) / 32;
         int sk = (gx32 < 144 && n_sb >= 4) ? std::min(4, std::max(1, 208 / gx32)) : 1;
         if (sk == 1 && gx32 >= 144 && gx32 < 288 && (gx32 % 48) != 0 && n_sb >= 32 &&
