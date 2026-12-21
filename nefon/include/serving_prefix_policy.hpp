@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // Serving-side prefix-cache policy: pure, dependency-free decisions shared by
 // `http_server.cpp` and `PrefixRingCache` (and unit-tested on CPU without a GPU).
 //
@@ -36,7 +38,7 @@ namespace hf {
 // Env switches
 // ---------------------------------------------------------------------------
 inline bool serving_env_flag(const char* name, bool default_value) {
-    const char* s = std::getenv(name);
+    const char* s = hf::env::get(name);
     if (s == nullptr || s[0] == '\0') return default_value;
     return std::atoi(s) != 0;
 }

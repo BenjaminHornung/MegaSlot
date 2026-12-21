@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // Exact-Prefix Multi-Turn Reasoning Restoration.
 //
 // Coding agents (Claude Code, OpenCode, Cline, ...) drop `reasoning_content` / the
@@ -237,10 +239,10 @@ struct ReasoningRestoreConfig {
 
     static ReasoningRestoreConfig from_env() {
         ReasoningRestoreConfig cfg;
-        if (const char* off = std::getenv("NEFON_RESTORE_REASONING")) {
+        if (const char* off = hf::env::get("NEFON_RESTORE_REASONING")) {
             cfg.enabled = std::atoi(off) != 0;
         }
-        if (const char* n = std::getenv("NEFON_RESTORE_REASONING_ENTRIES")) {
+        if (const char* n = hf::env::get("NEFON_RESTORE_REASONING_ENTRIES")) {
             const long v = std::atol(n);
             if (v > 0) cfg.max_entries = static_cast<size_t>(v);
             else if (v == 0) cfg.enabled = false;

@@ -1,8 +1,10 @@
-# Nefon (`nefon-serve`)
+# MegaSlot (`megaslot-serve`, formerly Nefon)
 
 Standalone C++20 inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (CUDA) or an AMD GPU / APU with enough memory (HIP). Zero Python at runtime.
 
 Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
+
+Runtime environment switches accept `MEGASLOT_*` as the primary spelling and keep a transparent `NEFON_*` fallback for existing scripts and notebooks (`MEGASLOT_*` wins when both are set).
 
 ## Where to Get the Models
 
@@ -23,14 +25,14 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthrop
      - `dfly2_qwen4_130m.hfd` (`116.14 MiB`) — **DFly2**: zero-KV-overhead speculative decoding draft head
    ```bash
    hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
-     --local-dir ./models/nefon-adapters
+     --local-dir ./models/megaslot-adapters
    ```
    Both adapters are **optional** and can be enabled independently (`--photon`, `--dfly2`).
 
 ## Requirements
 
 - Linux x86_64 with NVIDIA GPU (`>= 24 GiB` VRAM, e.g. RTX 3090 `sm_86`, RTX 4090 `sm_89`, RTX 5090 `sm_120`), or an AMD GPU with ROCm (HIP build below)
-- CUDA Toolkit (`>= 12.4`, tested with CUDA 13.4); for AMD: ROCm with `hipcc`, `hipblas` (`-DNEFON_USE_HIP=ON`)
+- CUDA Toolkit (`>= 12.4`, tested with CUDA 13.4); for AMD: ROCm with `hipcc`, `hipblas` (`-DMEGASLOT_USE_HIP=ON`)
 - CMake `>= 3.24` and a C++20 compiler (`g++` or `clang++`)
 - `libpcre2-dev` and `pkg-config` (`sudo apt install libpcre2-dev pkg-config`)
 - Host RAM: `>= 32 GiB` minimum (`>= 64 GiB` recommended if enabling `--tier2-kv` and prefix ring cache; optional 2 MB Linux HugePages improve host-to-GPU DMA throughput)
@@ -38,7 +40,7 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthrop
 ## Build
 
 ```bash
-cd nefon
+cd MegaSlot   # or your existing checkout directory (e.g. `cd nefon`)
 
 # RTX 3090 (sm_86 — default)
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
@@ -49,25 +51,25 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j$(nproc)
 ```
 
-This produces `./build/nefon-serve`. Run `./build/nefon-serve --version` to confirm the build.
+This produces `./build/megaslot-serve` (plus a backward-compatible `./build/nefon-serve` copy). Run `./build/megaslot-serve --version` to confirm the build.
 
 ### AMD (HIP)
 
 ```bash
 # RX 7900 XTX (gfx1100), Radeon 890M APU (gfx1150), or RDNA4 (gfx1200)
-cmake -B build-hip -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100
+cmake -B build-hip -DCMAKE_BUILD_TYPE=Release -DMEGASLOT_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100
 cmake --build build-hip -j$(nproc)
 ```
 
 The HIP backend brings its own kernels for the codebook, GEMM, attention and recurrence paths
-(`include/hip_compat/`, `NEFON_USE_HIP`); the CUDA sources are unchanged by it. On a laptop APU
+(`include/hip_compat/`, `MEGASLOT_USE_HIP`; `NEFON_USE_HIP` remains a deprecated alias); the CUDA sources are unchanged by it. On a laptop APU
 with shared memory, `--vram-arena-mib 20480` leaves room for the system.
 
 ### Tests
 
 ```bash
 ctest --test-dir build                      # unit tests, no model needed
-cmake -B build -DNEFON_TEST_MODEL_DIR=/path/to/model   # also registers the model-backed test
+cmake -B build -DMEGASLOT_TEST_MODEL_DIR=/path/to/model   # also registers the model-backed test (NEFON_TEST_MODEL_DIR alias still works)
 python3 tests/test_photon_prefix_e2e.py --url http://127.0.0.1:8902   # against a running server
 ```
 
@@ -76,7 +78,7 @@ python3 tests/test_photon_prefix_e2e.py --url http://127.0.0.1:8902   # against 
 ### Basic launch (single RTX 3090, 24 GB, no adapters)
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
   --model ./models/qwen4-35b-a3b-exl3 \
   --host 0.0.0.0 \
   --port 8902
@@ -85,10 +87,10 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 ### Full serving launch (with PHOTON v3 + DFly2 adapters and Tier-2 host KV)
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
   --model ./models/qwen4-35b-a3b-exl3 \
-  --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd \
-  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+  --dfly2 ./models/megaslot-adapters/dfly2_qwen4_130m.hfd \
+  --photon ./models/megaslot-adapters/photon_qwen4_adapter_v3.hfp \
   --tier2-kv \
   --host 0.0.0.0 \
   --port 8902
@@ -99,7 +101,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 Pass `--vram-arena-mib 30720` to allocate the larger static VRAM arena (use `--no-prefix-ring` on hosts with tighter RAM):
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
   --model ./models/qwen4-35b-a3b-exl3 \
   --vram-arena-mib 30720 \
   --no-prefix-ring \
@@ -172,7 +174,7 @@ A request can also ask for a thinking budget with `thinking_budget` (OpenAI rout
 
 ## Prefill Profiles (Levels 1–4) & Usage Guide
 
-`nefon-serve` exposes 4 ready-to-use levels via `--prefill-profile` (ordered from highest fidelity to highest cold prefill speed). Any individual flag (such as `--photon-dsa-min-tail`, `--photon-comp-bias`, `--no-photon-dsa`) can be appended to override the profile preset.
+`megaslot-serve` (or the legacy `nefon-serve` alias) exposes 4 ready-to-use levels via `--prefill-profile` (ordered from highest fidelity to highest cold prefill speed). Any individual flag (such as `--photon-dsa-min-tail`, `--photon-comp-bias`, `--no-photon-dsa`) can be appended to override the profile preset.
 
 > **24 GB GPU note (RTX 3090):** Profiles enabling `--exl3-cublas 3` + `--prefill-chunk 2048` (`lossless`, `photon-dsa`, `photon-dsa-fast`) require slightly more cuBLAS workspace outside the static arena. Pass `--vram-arena-mib 23200` on 24 GB cards (leaving ~400K Mode-A KV tokens with clean headroom).
 
@@ -190,25 +192,25 @@ A request can also ask for a thinking budget with `thinking_budget` (OpenAI rout
 - **Level 1 (`lossless`, no `--photon`) — Maximum Exactness:**
   - Best for strict code audits, legal/financial verbatim extraction, golden regression evaluation, or workloads that rarely exceed ~32K tokens.
   ```bash
-  CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+  CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
     --model ./models/qwen4-35b-a3b-exl3 \
     --vram-arena-mib 23200 \
     --prefill-profile lossless \
     --session-resume --prefix-ring-gib 16 \
-    --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
+    --dfly2 ./models/megaslot-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
     --host 0.0.0.0 --port 8080
   ```
 - **Level 2 (`photon-dsa`, with `--photon`) — Recommended Default for Coding & Tool-Use Agents:**
   - Best for Hermes Agent, Claude Code, multi-turn tool calling, repository editing, and long sessions (`32K–400K` tokens). Recovers `98.8%` of Exact fidelity, passes 100% of tool-call schema & 134K agent E2E gates, cuts dense/tool KL by `2.7×–16.3×` vs PHOTON v3, and keeps cold prefill nearly `2×` faster than Exact.
   ```bash
-  CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+  CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
     --model ./models/qwen4-35b-a3b-exl3 \
     --vram-arena-mib 23200 \
-    --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+    --photon ./models/megaslot-adapters/photon_qwen4_adapter_v3.hfp \
     --photon-threshold 16384 --photon-front-exact 8192 --photon-lazy-bursts 0 \
     --prefill-profile photon-dsa \
     --session-resume --prefix-ring-gib 16 \
-    --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
+    --dfly2 ./models/megaslot-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
     --default-max-tokens 8192 --think-budget 1024 \
     --host 0.0.0.0 --port 8080
   ```
@@ -286,13 +288,13 @@ curl -s http://127.0.0.1:8902/v1/messages \
   }'
 ```
 
-To point Claude Code directly at `nefon-serve` without a proxy, add to `~/.claude/settings.json`:
+To point Claude Code directly at `megaslot-serve` (or `nefon-serve`) without a proxy, add to `~/.claude/settings.json`:
 
 ```json
 {
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8902",
-    "ANTHROPIC_AUTH_TOKEN": "local-nefon",
+    "ANTHROPIC_AUTH_TOKEN": "local-megaslot",
     "ANTHROPIC_MODEL": "qwen4-35b-a3b-heretic-exl3-4bpw"
   }
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // Multi-slot batch-MTP speculative scheduling (Strata/PolyStrata `poly.16`
 // lane). Opt-in: NEFON_BATCH_MTP=1 / --batch-mtp. With the flag off every
 // decision below is skipped and the engine's existing B=1..8 continuous
@@ -88,10 +90,10 @@ inline int parse_int(const char* value, int fallback) noexcept {
 
 inline Config from_env() {
     Config c;
-    c.enabled       = parse_flag(std::getenv("NEFON_BATCH_MTP"));
-    c.fixed_buckets = parse_flag(std::getenv("NEFON_BATCH_FIXED_BUCKETS"));
-    c.max_draft_k   = std::clamp(parse_int(std::getenv("NEFON_BATCH_MTP_MAX_K"), 3), 0, MAX_VERIFY_M - 1);
-    if (const char* l = std::getenv("NEFON_BATCH_SPEC_LADDER")) c.set_ladder_csv(l);
+    c.enabled       = parse_flag(hf::env::get("NEFON_BATCH_MTP"));
+    c.fixed_buckets = parse_flag(hf::env::get("NEFON_BATCH_FIXED_BUCKETS"));
+    c.max_draft_k   = std::clamp(parse_int(hf::env::get("NEFON_BATCH_MTP_MAX_K"), 3), 0, MAX_VERIFY_M - 1);
+    if (const char* l = hf::env::get("NEFON_BATCH_SPEC_LADDER")) c.set_ladder_csv(l);
     return c;
 }
 

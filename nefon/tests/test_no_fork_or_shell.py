@@ -2,7 +2,7 @@
 """Guard: the server must never spawn a shell or use fork() to run a child process.
 
 * popen()/system() pass a request-derived string through /bin/sh (shell injection).
-* fork() fails with ENOMEM inside nefon-serve once the engine has cudaHostRegister'ed
+* fork() fails with ENOMEM inside megaslot-serve/nefon-serve once the engine has cudaHostRegister'ed
   its populated hugepage arenas (reproduced on RTX 3090 + CUDA 13.4: every image/video
   request died with "fork() failed"). posix_spawn (CLONE_VM|CLONE_VFORK) is fine.
 

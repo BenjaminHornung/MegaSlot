@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // PLE-AHEAD: overlap the next decode token's PLE (engram) row packing with the
 // GPU work that finishes the current step. Opt-in: NEFON_PLE_AHEAD=1.
 //
@@ -51,7 +53,7 @@ inline bool parse_flag(const char* value) noexcept {
 }
 
 inline bool enabled_from_env() noexcept {
-    static const bool on = parse_flag(std::getenv("NEFON_PLE_AHEAD"));
+    static const bool on = parse_flag(hf::env::get("NEFON_PLE_AHEAD"));
     return on;
 }
 

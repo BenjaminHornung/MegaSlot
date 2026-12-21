@@ -1,4 +1,5 @@
 #include "qwen4exp_engine.hpp"
+#include "env_compat.hpp"
 #include "ggml_quants.cuh"
 #include "qwen4exp_kernels.cuh"
 
@@ -247,8 +248,8 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     const int FF = cfg_.shared_intermediate;
 
     std::string hc_mode = opt.hc_quant;
-    if (std::getenv("NEFON_QWEN4EXP_NO_HC_Q8") != nullptr) hc_mode = "bf16";
-    if (std::getenv("NEFON_QWEN4EXP_HC_Q4") != nullptr)    hc_mode = "q4";
+    if (hf::env::get("NEFON_QWEN4EXP_NO_HC_Q8") != nullptr) hc_mode = "bf16";
+    if (hf::env::get("NEFON_QWEN4EXP_HC_Q4") != nullptr)    hc_mode = "q4";
     uint32_t hc_target_type = uint32_t(GgmlType::Q8_0);
     if (hc_mode == "bf16" || hc_mode == "none") hc_target_type = uint32_t(GgmlType::BF16);
     else if (hc_mode == "q4" || hc_mode == "q4_0") hc_target_type = uint32_t(GgmlType::Q4_0);
@@ -369,7 +370,7 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
 
     std::string kv_mode = opt.kv_cache_mode;
     if (kv_mode.empty() || kv_mode == "int8") {
-        if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+        if (const char* env_kv = hf::env::get("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
             kv_mode = env_kv;
         }
     }
@@ -454,17 +455,17 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     d_w_bf16_           = arena_.alloc_typed<__nv_bfloat16>(w_bf16_elems_, "w_bf16");
     d_y_bf16_           = arena_.alloc_typed<__nv_bfloat16>(x_bf_n, "y_bf16");
 
-    enable_photon_      = opt.enable_photon || (std::getenv("NEFON_QWEN4EXP_PHOTON") != nullptr &&
-                                                std::strcmp(std::getenv("NEFON_QWEN4EXP_PHOTON"), "0") != 0);
+    enable_photon_      = opt.enable_photon || (hf::env::get("NEFON_QWEN4EXP_PHOTON") != nullptr &&
+                                                std::strcmp(hf::env::get("NEFON_QWEN4EXP_PHOTON"), "0") != 0);
     photon_compress_    = std::clamp(opt.photon_compress, 2, 8);
-    if (const char* ec = std::getenv("NEFON_QWEN4EXP_PHOTON_C")) {
+    if (const char* ec = hf::env::get("NEFON_QWEN4EXP_PHOTON_C")) {
         int v = std::atoi(ec);
         if (v == 2 || v == 4 || v == 8) photon_compress_ = v;
     }
     photon_head_tokens_ = std::max(0, opt.photon_head_tokens);
     photon_tail_tokens_ = std::max(64, opt.photon_tail_tokens);
     photon_min_tokens_  = std::max(512, opt.photon_min_tokens);
-    if (const char* et = std::getenv("NEFON_QWEN4EXP_PHOTON_THRESHOLD")) {
+    if (const char* et = hf::env::get("NEFON_QWEN4EXP_PHOTON_THRESHOLD")) {
         int v = std::atoi(et);
         if (v >= 512) photon_min_tokens_ = v;
     }
@@ -486,7 +487,7 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     moe_pool_.init(gguf_, cfg_, moe_vram_base, moe_vram_rem, opt.moe_ram_gib << 30);
 
     float tail_skip = opt.moe_tail_skip;
-    if (const char* env_ts = std::getenv("NEFON_QWEN4EXP_TAIL_SKIP")) {
+    if (const char* env_ts = hf::env::get("NEFON_QWEN4EXP_TAIL_SKIP")) {
         tail_skip = std::strtof(env_ts, nullptr);
     }
     if (tail_skip > 0.0f) {
@@ -497,9 +498,9 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
 #if defined(__HIP_PLATFORM_AMD__)
     // On ROCm, 97 tiny hipGraphLaunch calls per token add ~0.67 ms vs eager GPU-side slot resolution;
     // keep opt-in via NEFON_QWEN4EXP_HIP_GRAPH=1 while keeping default-on on NVIDIA CUDA!
-    use_m1_graphs_ = (std::getenv("NEFON_QWEN4EXP_HIP_GRAPH") != nullptr);
+    use_m1_graphs_ = (hf::env::get("NEFON_QWEN4EXP_HIP_GRAPH") != nullptr);
 #else
-    use_m1_graphs_ = (std::getenv("NEFON_QWEN4EXP_NO_HIP_GRAPH") == nullptr);
+    use_m1_graphs_ = (hf::env::get("NEFON_QWEN4EXP_NO_HIP_GRAPH") == nullptr);
 #endif
     m1_graph_a_.assign(size_t(cfg_.num_layers), nullptr);
     m1_graph_b_.assign(size_t(cfg_.num_layers), nullptr);
@@ -513,7 +514,7 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
     ple_cache_keys_.assign(size_t(PLE_CACHE_WORKERS) * size_t(PLE_CACHE_SLOTS), -1);
     ple_cache_vals_.assign(size_t(PLE_CACHE_WORKERS) * size_t(PLE_CACHE_SLOTS) * size_t(cfg_.ple_head_dim), 0.0f);
     prefix_max_slots_ = opt.prefix_cache_slots;
-    if (const char* env_ps = std::getenv("NEFON_QWEN4EXP_PREFIX_SLOTS")) {
+    if (const char* env_ps = hf::env::get("NEFON_QWEN4EXP_PREFIX_SLOTS")) {
         prefix_max_slots_ = std::max(0, std::atoi(env_ps));
     }
     prefix_max_ram_bytes_ = (opt.prefix_ram_mib > 0 ? opt.prefix_ram_mib : 2048ULL) << 20;
@@ -1200,7 +1201,7 @@ void Qwen4ExpEngine::forward_chunk(
     const int H = cfg_.hidden_size;
     const int FF = cfg_.shared_intermediate;
 
-    const char* prof_env = std::getenv("NEFON_PROFILE_QWEN4EXP");
+    const char* prof_env = hf::env::get("NEFON_PROFILE_QWEN4EXP");
     const bool prof = (prof_env != nullptr) && ((M <= MAX_SPEC_M) || (std::strcmp(prof_env, "all") == 0) || (std::strcmp(prof_env, "prefill") == 0 && M > MAX_SPEC_M));
     const bool use_graphs = (M == 1) && use_m1_graphs_ && !prof;
     double t_ple = 0, t_hc = 0, t_gdn = 0, t_qsa = 0, t_router_sh = 0, t_moe = 0, t_head = 0;
@@ -1608,7 +1609,7 @@ void Qwen4ExpEngine::forward_photon_middle(const int64_t* h_tokens, int num_toke
         return;
     }
 
-    const char* prof_env = std::getenv("NEFON_PROFILE_QWEN4EXP");
+    const char* prof_env = hf::env::get("NEFON_PROFILE_QWEN4EXP");
     const bool prof = (prof_env != nullptr) &&
                       (std::strcmp(prof_env, "all") == 0 || std::strcmp(prof_env, "prefill") == 0);
     double t_ple = 0, t_hc = 0, t_gdn = 0, t_qsa = 0, t_router_sh = 0, t_moe = 0;
@@ -1867,7 +1868,7 @@ int32_t Qwen4ExpEngine::prefill(const int64_t* h_tokens, int num_tokens, float* 
 
         // Stage-3 Question-Probed Sparse Exact Span Refresh (<= 320 exact tokens, configurable via env)
         int refresh_spans = 4;
-        if (const char* rs_env = std::getenv("NEFON_QWEN4EXP_PHOTON_REFRESH_SPANS")) {
+        if (const char* rs_env = hf::env::get("NEFON_QWEN4EXP_PHOTON_REFRESH_SPANS")) {
             int v = std::atoi(rs_env);
             refresh_spans = (v <= 0) ? 0 : std::min(v, 16);
         }

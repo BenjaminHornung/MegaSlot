@@ -1,4 +1,5 @@
 #include "inkling2_engine.hpp"
+#include "env_compat.hpp"
 #include "inkling2_kernels.cuh"
 #include "inkling2_moe.cuh"
 #include "kernel_contract.cuh"
@@ -118,26 +119,26 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
 
     // Allocate per-logical-layer KV caches and conv states (48 logical layers)
     if (opts_.kvarn_mode == kvarn::KVarNMode::OFF) {
-        if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+        if (const char* env_kv = hf::env::get("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
             kvarn::KVarNMode parsed = kvarn::KVarNMode::OFF;
             if (kvarn::parse_kvarn_mode(env_kv, parsed)) {
                 opts_.kvarn_mode = parsed;
             }
         }
     }
-    if (const char* env_bf16_kv = std::getenv("NEFON_INK2_BF16_KV"); env_bf16_kv && env_bf16_kv[0] == '1') {
+    if (const char* env_bf16_kv = hf::env::get("NEFON_INK2_BF16_KV"); env_bf16_kv && env_bf16_kv[0] == '1') {
         opts_.int8_global_kv = false;
         opts_.kvarn_mode = kvarn::KVarNMode::OFF;
     }
     sparse_global_kv_ = true;
-    if (const char* env_sp = std::getenv("NEFON_INK2_SPARSE_KV"); env_sp && env_sp[0] == '0') {
+    if (const char* env_sp = hf::env::get("NEFON_INK2_SPARSE_KV"); env_sp && env_sp[0] == '0') {
         sparse_global_kv_ = false;
     }
     const bool use_kvarn_global = (opts_.kvarn_mode != kvarn::KVarNMode::OFF) && (D == 128);
     {
         int req_batch = opts_.max_batch_slots;
         if (req_batch == 0) {
-            if (const char* env_mb = std::getenv("NEFON_MAX_BATCH"); env_mb && env_mb[0]) {
+            if (const char* env_mb = hf::env::get("NEFON_MAX_BATCH"); env_mb && env_mb[0]) {
                 req_batch = std::atoi(env_mb);
             }
         }
@@ -253,7 +254,7 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
         cudaDeviceProp prop{};
         (void)cudaGetDeviceProperties(&prop, opts_.device_id);
         attn_max_splits_ = (prop.integrated == 0 && prop.multiProcessorCount >= 32) ? 32 : 8;
-        if (const char* env_sp = std::getenv("NEFON_INK2_ATTN_SPLITS"); env_sp && env_sp[0]) {
+        if (const char* env_sp = hf::env::get("NEFON_INK2_ATTN_SPLITS"); env_sp && env_sp[0]) {
             int v = std::atoi(env_sp);
             if (v >= 1 && v <= 32) attn_max_splits_ = v;
         }
@@ -887,7 +888,7 @@ void Inkling2Engine::run_layer(
     const size_t th = (size_t)num_tokens * H;
     const bool is_block_boundary = (lw.layer_idx % cfg.n_layers_per_attn_res_block) == 0;
 
-    const char* lprof_env = std::getenv("NEFON_INK2_LAYER_PROF");
+    const char* lprof_env = hf::env::get("NEFON_INK2_LAYER_PROF");
     const bool lprof = (lprof_env != nullptr) && (d_pos == nullptr) &&
         ((num_tokens >= 256 && logical_idx == 20) ||
          (lprof_env[0] == 'a' && (logical_idx == 1 || logical_idx == 5 || logical_idx == 20 || logical_idx == 23)));
@@ -1733,9 +1734,9 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
     }
 
     // Optional lightweight stage timing when NEFON_INK2_PROF=1
-    const bool prof = (std::getenv("NEFON_INK2_PROF") != nullptr);
+    const bool prof = (hf::env::get("NEFON_INK2_PROF") != nullptr);
     const bool use_graph = (active_prefill_slot_ == 0 && num_tokens == 1 && compute_last_logits && !verify_all_logits &&
-                            !prof && std::getenv("NEFON_NO_GRAPH") == nullptr);
+                            !prof && hf::env::get("NEFON_NO_GRAPH") == nullptr);
 
     if (use_graph) {
         HF_CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -2186,8 +2187,8 @@ void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32
     HF_CUDA_CHECK(cudaMemcpyAsync(d_branch_b_spec_, &branch_b_spec, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
     const bool use_graph = (K >= 2 && K <= MAX_VERIFY_K &&
-                            std::getenv("NEFON_INK2_PROF") == nullptr &&
-                            std::getenv("NEFON_NO_GRAPH") == nullptr);
+                            hf::env::get("NEFON_INK2_PROF") == nullptr &&
+                            hf::env::get("NEFON_NO_GRAPH") == nullptr);
     if (use_graph) {
         if (cur_pos_ + K > opts_.max_seq_len) {
             throw std::runtime_error("Inkling2Engine: sequence length exceeds max_seq_len");
@@ -2237,8 +2238,8 @@ void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_log
     HF_CUDA_CHECK(cudaMemcpyAsync(d_branch_b_spec_, &branch_b_spec, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
     const bool use_graph = (K >= 2 && K <= MAX_VERIFY_K &&
-                            std::getenv("NEFON_INK2_PROF") == nullptr &&
-                            std::getenv("NEFON_NO_GRAPH") == nullptr);
+                            hf::env::get("NEFON_INK2_PROF") == nullptr &&
+                            hf::env::get("NEFON_NO_GRAPH") == nullptr);
     if (use_graph) {
         if (cur_pos_ + K > opts_.max_seq_len) {
             throw std::runtime_error("Inkling2Engine: sequence length exceeds max_seq_len");
@@ -2306,8 +2307,8 @@ void Inkling2Engine::forward_batch_decode(
     HF_CUDA_CHECK(cudaMemcpyAsync(d_batch_slot_ids_, slot_ids, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_batch_pos_, h_pos, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
-    const bool use_graph = (std::getenv("NEFON_INK2_PROF") == nullptr &&
-                            std::getenv("NEFON_NO_GRAPH") == nullptr);
+    const bool use_graph = (hf::env::get("NEFON_INK2_PROF") == nullptr &&
+                            hf::env::get("NEFON_NO_GRAPH") == nullptr);
     if (use_graph) {
         if (!batch_graph_execs_[B]) {
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));

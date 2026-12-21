@@ -1,4 +1,5 @@
 #include "photon_adapter.cuh"
+#include "env_compat.hpp"
 #include "pure_lru.cuh"
 
 #if defined(_WIN32)
@@ -17,7 +18,7 @@ namespace {
 
 inline bool tier2_evict_lru_env() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_TIER2_EVICT");
+        const char* s = hf::env::get("NEFON_TIER2_EVICT");
         if (!s || !*s) return false;
         return std::strcmp(s, "lru") == 0 || std::strcmp(s, "LRU") == 0 || std::strcmp(s, "1") == 0;
     }();

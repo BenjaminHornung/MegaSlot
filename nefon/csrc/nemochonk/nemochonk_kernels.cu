@@ -1,4 +1,5 @@
 #include "nemochonk_kernels.cuh"
+#include "env_compat.hpp"
 #include "nemochonk_quant.cuh"
 #include "nontemporal_load.cuh"
 #include "../exl3_sm86/mcg_codebook.cuh"
@@ -8167,7 +8168,7 @@ void launch_gdp_conv1d_silu_2d(
         return;
     }
     static const bool use_conv2d = []() {
-        const char* s = std::getenv("NEFON_GDP_CONV1D_2D");
+        const char* s = hf::env::get("NEFON_GDP_CONV1D_2D");
         return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
     const bool aligned16 =
@@ -8260,7 +8261,7 @@ void launch_gdp_recurrence_h3(
     if (DK == 128 && DV == 64 && num_householder <= 8) {
         if (M >= 32 && num_householder == 3 && state_hist == nullptr) {
             static const bool use_c8_2r = []() {
-                const char* s = std::getenv("NEFON_GDP_PREFILL_C8");
+                const char* s = hf::env::get("NEFON_GDP_PREFILL_C8");
                 return s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
             }();
             if (use_c8_2r) {
@@ -8393,7 +8394,7 @@ void launch_gdp_recurrence_h3_wy_fp32(
         return;
     }
     static const bool use_wy = []() {
-        const char* s = std::getenv("NEFON_GDP_WY_PREFILL");
+        const char* s = hf::env::get("NEFON_GDP_WY_PREFILL");
         return s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
     }();
     const size_t one_chunk_bytes = gdp_wy_scratch_bytes(GDP_WY_BT, H_V, DK, DV, num_householder);
@@ -8542,7 +8543,7 @@ void launch_dsa_idx_q_prepare(
     const float iw_scale = 1.0f / std::sqrt(static_cast<float>(idx_h * idx_d));
     if (idx_int4 && idx_d == 128) {
         static const bool use_prenorm_q = []() {
-            const char* s = std::getenv("NEFON_DSA_IDX_PRENORM_Q");
+            const char* s = hf::env::get("NEFON_DSA_IDX_PRENORM_Q");
             return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
         }();
         const int total_vecs = M * idx_h;
@@ -8613,7 +8614,7 @@ inline void maybe_sync_dsa_idx_amd(cudaStream_t stream, int M, const char* calle
     // HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION faults.
     // Zero impact on native Linux KFD, CUDA, M==1 decode, or M<=8 verify on WSL2.
     static const int min_sync_m = []() -> int {
-        if (const char* env = std::getenv("NEFON_DSA_IDX_SYNC"); env && env[0]) {
+        if (const char* env = hf::env::get("NEFON_DSA_IDX_SYNC"); env && env[0]) {
             const bool on = (env[0] != '0' && env[0] != 'n' && env[0] != 'N' &&
                              env[0] != 'f' && env[0] != 'F');
             return on ? 2 : 0;
@@ -8673,7 +8674,7 @@ void launch_dsa_idx_score_topk(
     DsaFastScratch* fast_sc = (M <= DSA_FAST_MAX_M && max_seq >= 2048)
         ? get_dsa_fast_scratch(stream) : nullptr;
     static const bool use_idx_fused = []() {
-        const char* s = std::getenv("NEFON_DSA_IDX_BF16_FUSED");
+        const char* s = hf::env::get("NEFON_DSA_IDX_BF16_FUSED");
         return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
     bool hist_already_fused = false;
@@ -8718,17 +8719,17 @@ void launch_dsa_idx_score_topk(
             }
         } else if (idx_h == 4 && M > 8) {
             static const bool use_tiled16_i4 = []() {
-                const char* s = std::getenv("NEFON_DSA_IDX_TILED");
+                const char* s = hf::env::get("NEFON_DSA_IDX_TILED");
                 return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
             }();
 #if NEFON_HAS_IDX_WMMA_I4
             static const bool use_wmma_i4 = []() {
-                const char* s = std::getenv("NEFON_DSA_IDX_WMMA");
+                const char* s = hf::env::get("NEFON_DSA_IDX_WMMA");
                 return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
             }();
             if (use_wmma_i4 && nefon_gpu_supports_tensor_f16()) {
                 static const bool use_prenorm_q = []() {
-                    const char* s = std::getenv("NEFON_DSA_IDX_PRENORM_Q");
+                    const char* s = hf::env::get("NEFON_DSA_IDX_PRENORM_Q");
                     return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
                 }();
                 const half* iq_q16 = nullptr;
@@ -8824,7 +8825,7 @@ void launch_dsa_idx_score_topk(
         }
     } else if (idx_d == 128 && idx_h == 4 && M > 8) {
         static const bool use_tiled16 = []() {
-            const char* s = std::getenv("NEFON_DSA_IDX_TILED");
+            const char* s = hf::env::get("NEFON_DSA_IDX_TILED");
             return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
         }();
         if (use_tiled16) {
@@ -8896,7 +8897,7 @@ void launch_dsa_idx_score_topk_bf16(
     DsaFastScratch* fast_sc = (M <= DSA_FAST_MAX_M && max_seq >= 2048)
         ? get_dsa_fast_scratch(stream) : nullptr;
     static const bool use_idx_fused = []() {
-        const char* s = std::getenv("NEFON_DSA_IDX_BF16_FUSED");
+        const char* s = hf::env::get("NEFON_DSA_IDX_BF16_FUSED");
         return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
     bool hist_already_fused = false;
@@ -8904,7 +8905,7 @@ void launch_dsa_idx_score_topk_bf16(
 #if NEFON_HAS_IDX_WMMA_I4
     if (idx_int4 && idx_d == 128 && idx_h == 4 && M > 8 && nefon_gpu_supports_tensor_f16()) {
         static const bool use_prenorm_q = []() {
-            const char* s = std::getenv("NEFON_DSA_IDX_PRENORM_Q");
+            const char* s = hf::env::get("NEFON_DSA_IDX_PRENORM_Q");
             return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
         }();
         const half* iq_q16 = nullptr;
@@ -9063,7 +9064,7 @@ void launch_dsa_sparse_mqa_k4v2(
         } else {
 #if NEFON_HAS_DSA_MQA_FA2
             static const bool use_mqa_wmma = []() {
-                const char* s = std::getenv("NEFON_DSA_MQA_WMMA");
+                const char* s = hf::env::get("NEFON_DSA_MQA_WMMA");
                 return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
             }();
             if (use_mqa_wmma && M >= 16 && nefon_gpu_supports_tensor_f16()) {
@@ -9590,7 +9591,7 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
         } else {
 #if NEFON_HAS_DSA_MQA_FA2
             static const bool use_mqa_wmma = []() {
-                const char* s = std::getenv("NEFON_DSA_MQA_WMMA");
+                const char* s = hf::env::get("NEFON_DSA_MQA_WMMA");
                 return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
             }();
             if (use_mqa_wmma && M >= 16 && nefon_gpu_supports_tensor_f16()) {
@@ -10693,7 +10694,7 @@ void launch_nemochonk_router_topk(
         return;
     }
     static const bool use_router_w32 = []() {
-        const char* s = std::getenv("NEFON_ROUTER_TOPK_W32");
+        const char* s = hf::env::get("NEFON_ROUTER_TOPK_W32");
         return (s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T'));
     }();
     if (num_experts <= 128 && top_k <= 16) {

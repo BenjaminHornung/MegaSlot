@@ -1,4 +1,5 @@
 #include "nemochonk_mxfp4_cpu.hpp"
+#include "env_compat.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -872,7 +873,7 @@ void mxfp4_moe_w2_accum_range_scalar(
 
 float nemochonk_cpu_w2_act_thresh_env() noexcept {
     static const float thresh = []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_W2_ACT_THRESH");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_W2_ACT_THRESH");
         if (!s || !*s) {
             return 0.0f;
         }

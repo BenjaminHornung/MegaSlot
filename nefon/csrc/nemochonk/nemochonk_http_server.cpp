@@ -1,4 +1,5 @@
 #include "nemochonk_http_server.hpp"
+#include "env_compat.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
 #include "server_helpers.hpp"
@@ -1080,7 +1081,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
         ? mtp_draft_k
         : (engine_.is_initialized() ? engine_.mtp_draft_k() : 0);
     mtp_draft_k_ = NemoChonkEngine::resolve_mtp_draft_k(
-        eng_dk, cfg_depth, std::getenv("NEFON_NEMOCHONK_DRAFT_K"));
+        eng_dk, cfg_depth, hf::env::get("NEFON_NEMOCHONK_DRAFT_K"));
     if (!session_file_.empty()) {
         engine_try_load_session(engine_, session_file_);
     }
@@ -1777,12 +1778,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     const bool can_clm_spec = (clm_ != nullptr) && cfg_.clm_spec_enabled;
     const bool can_clm_residual = (clm_ != nullptr) && cfg_.clm_residual_enabled;
     const bool ngram_before_mtp = can_ngram && can_mtp && []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_NGRAM_FIRST");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_NGRAM_FIRST");
         if (!s || !s[0]) return true;
         return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
     }();
     const bool suffix_hybrid = can_ngram && can_mtp && []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_SUFFIX_HYBRID");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_SUFFIX_HYBRID");
         if (!s || !s[0]) return true;
         return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
     }();
@@ -1790,7 +1791,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     const int eng_vk_max = engine_.verify_k_max();
     const int eff_verify_k = std::min(6, (eng_vk_max > 0) ? eng_vk_max : ((eng_vcap_cfg > 0) ? eng_vcap_cfg : 6));
     const int adaedl_max_k = [&]() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_ADAEDL_MAX_K");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_ADAEDL_MAX_K");
         if (s && s[0]) return std::clamp(std::atoi(s), 0, 6);
         // Default AdaEDL burst up to verify_capacity (up to K=6 when engine ring allows it!)
         if (eng_vcap_cfg > 0) return std::min(6, eng_vcap_cfg);
@@ -1801,7 +1802,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         : std::max(mtp_draft_k_, adaedl_max_k);
     const bool can_gaad = gaad.enabled();
     const bool use_evict_planner = []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_EVICT_PLANNER");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_EVICT_PLANNER");
         if (!s || !s[0]) return true;
         return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
     }();

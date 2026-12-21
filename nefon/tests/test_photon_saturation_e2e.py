@@ -2,7 +2,7 @@
 """
 E2E multi-user PHOTON + PrefixRing + L3 NVMe saturation & tool-calling test.
 
-Exercises a live `nefon-serve` endpoint with:
+Exercises a live `megaslot-serve` (or legacy `nefon-serve`) endpoint with:
   1. A large ~7-8K-token tool schema block (`terminal`, `read_file`, `patch`, `tool_call`, ...)
      to confirm `pinned_prefix` stays exact under PHOTON and never blurs tool schemas.
   2. Interleaved multi-user sessions (User A, User B, plus one-shot cron noise) over

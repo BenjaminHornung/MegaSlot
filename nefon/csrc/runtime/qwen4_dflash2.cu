@@ -1,4 +1,5 @@
 #include "qwen4_dflash2.cuh"
+#include "env_compat.hpp"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -1122,7 +1123,7 @@ __global__ void __launch_bounds__(32) k_q4df2_topk16_stage2(
 // Cached runtime opt-out for the fused Q8 K/V projection (default on).
 bool df2_fused_kv_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_DF2_FUSED_KV");
+        const char* s = hf::env::get("NEFON_DF2_FUSED_KV");
         return s == nullptr || s[0] != '0';
     }();
     return enabled;

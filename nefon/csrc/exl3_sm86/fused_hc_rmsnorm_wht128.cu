@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "env_compat.hpp"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
 
@@ -285,7 +286,7 @@ void gr_apply_rmsnorm_inject_4h_kernel(
 static inline bool gr_hc_rms4_singlepass_enabled() {
 #if defined(__HIP_PLATFORM_AMD__)
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_HIP_HC_RMS4_SINGLEPASS");
+        const char* s = hf::env::get("NEFON_HIP_HC_RMS4_SINGLEPASS");
         if (s && *s) return std::atoi(s) != 0;
         return true;
     }();

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // Quick Win 3 / GaaD-lite: deterministic XML <tool_call> structural jump-forward
 // for encode-side speculative decoding (`decode_step_speculative_external`).
 //
@@ -31,7 +33,7 @@ inline bool gaad_lite_env_enabled(const char* value) {
 
 // Cached process-wide toggle (read NEFON_GAAD_LITE once).
 inline bool gaad_lite_enabled() {
-    static const bool enabled = gaad_lite_env_enabled(std::getenv("NEFON_GAAD_LITE"));
+    static const bool enabled = gaad_lite_env_enabled(hf::env::get("NEFON_GAAD_LITE"));
     return enabled;
 }
 

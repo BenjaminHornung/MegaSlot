@@ -1,4 +1,5 @@
 #include "qwen4exp_moe.cuh"
+#include "env_compat.hpp"
 #include "ggml_quants.cuh"
 #include "arena_allocator.cuh"
 #include "host_thp_guard.hpp"
@@ -49,7 +50,7 @@ static size_t detect_available_ram_bytes() {
 
 // NEFON_EXPDEC=1 opts the grouped verify kernels into LDS activation staging.
 static bool expdec_from_env() {
-    const char* s = std::getenv("NEFON_EXPDEC");
+    const char* s = hf::env::get("NEFON_EXPDEC");
     return s != nullptr && std::strcmp(s, "1") == 0;
 }
 
@@ -485,7 +486,7 @@ void Qwen4ExpMoePool::init(
         const size_t reserve = 8ULL << 30;
         ram_budget_bytes = (avail > reserve) ? (avail - reserve) : (4ULL << 30);
     }
-    if (std::getenv("NEFON_QWEN4EXP_NO_RAM_CACHE") != nullptr) {
+    if (hf::env::get("NEFON_QWEN4EXP_NO_RAM_CACHE") != nullptr) {
         ram_budget_bytes = 0;
     }
     ram_budget_bytes_ = std::min(ram_budget_bytes, total_moe_bytes);
@@ -495,16 +496,16 @@ void Qwen4ExpMoePool::init(
     int first_unpinned_layer = 0;
     std::vector<std::pair<uintptr_t, uintptr_t>> pin_iv;
 #if defined(__HIP_PLATFORM_AMD__)
-    const bool enable_prefetch = (ram_budget_bytes_ > 0 && std::getenv("NEFON_QWEN4EXP_NO_PREFETCH") == nullptr);
+    const bool enable_prefetch = (ram_budget_bytes_ > 0 && hf::env::get("NEFON_QWEN4EXP_NO_PREFETCH") == nullptr);
     int dev = 0;
     hipDeviceProp_t prop{};
     const bool is_discrete = (hipGetDevice(&dev) == hipSuccess &&
                               hipGetDeviceProperties(&prop, dev) == hipSuccess &&
                               prop.integrated == 0);
-    const char* pin_env = std::getenv("NEFON_QWEN4EXP_PIN_MMAP");
+    const char* pin_env = hf::env::get("NEFON_QWEN4EXP_PIN_MMAP");
     const bool force_sync_pin = (pin_env != nullptr && std::strcmp(pin_env, "sync") == 0);
     const bool want_pin_mmap = enable_prefetch && is_discrete &&
-        (std::getenv("NEFON_QWEN4EXP_NO_PIN_MMAP") == nullptr) &&
+        (hf::env::get("NEFON_QWEN4EXP_NO_PIN_MMAP") == nullptr) &&
         (pin_env == nullptr || (std::strcmp(pin_env, "0") != 0 && std::strcmp(pin_env, "off") != 0));
     size_t gtt_cap = size_t(22ULL << 30);
     if (want_pin_mmap) {
@@ -574,13 +575,13 @@ void Qwen4ExpMoePool::init(
     std::vector<int> layer_slots(size_t(L), min_slots);
     const double frac = std::min(1.0, double(tier0_budget) / double(total_moe_bytes));
     const bool bias_unpinned = (first_unpinned_layer > 0 && first_unpinned_layer < L &&
-                                std::getenv("NEFON_QWEN4EXP_UNIFORM_VRAM") == nullptr);
+                                hf::env::get("NEFON_QWEN4EXP_UNIFORM_VRAM") == nullptr);
     if (bias_unpinned) {
         // Reserve a healthy hot-decode floor on pinned layers (0..P-1, 21-28 GB/s H2D),
         // then give remaining Tier-0 VRAM first to unpinned layers (P..L-1) up to 100% (E slots),
         // and any leftover back evenly to pinned layers!
         int pinned_floor = std::min(E, std::max(min_slots, int(double(E) * frac * 0.80)));
-        if (const char* pf_env = std::getenv("NEFON_QWEN4EXP_PINNED_SLOTS")) {
+        if (const char* pf_env = hf::env::get("NEFON_QWEN4EXP_PINNED_SLOTS")) {
             int v = std::atoi(pf_env);
             if (v >= min_slots && v <= E) pinned_floor = v;
         }
@@ -719,7 +720,7 @@ void Qwen4ExpMoePool::init(
     const bool is_discrete_gpu = (cudaGetDevice(&cpu_dev) == cudaSuccess &&
                                   cudaGetDeviceProperties(&cpu_prop, cpu_dev) == cudaSuccess &&
                                   cpu_prop.integrated == 0);
-    const char* cm_env = std::getenv("NEFON_QWEN4EXP_CPU_MISS");
+    const char* cm_env = hf::env::get("NEFON_QWEN4EXP_CPU_MISS");
     cpu_miss_enabled_ = is_discrete_gpu && (cm_env != nullptr && std::strcmp(cm_env, "1") == 0);
     if (cpu_miss_enabled_) {
         HF_CUDA_CHECK(cudaHostAlloc(&h_x_m1_,     size_t(H) * sizeof(float), cudaHostAllocDefault));
@@ -736,7 +737,7 @@ void Qwen4ExpMoePool::init(
     stats_.vram_slots    = total_vram_slots;
     stats_.ram_experts   = 0;
 
-    if (ram_budget_bytes_ > 0 && std::getenv("NEFON_QWEN4EXP_NO_PREFETCH") == nullptr) {
+    if (ram_budget_bytes_ > 0 && hf::env::get("NEFON_QWEN4EXP_NO_PREFETCH") == nullptr) {
         const size_t budget = ram_budget_bytes_;
         size_t pinned_total = 0;
         std::vector<std::pair<uintptr_t, uintptr_t>> async_pin_iv;

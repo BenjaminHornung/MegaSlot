@@ -1,4 +1,5 @@
 #include "nemochonk_quant.cuh"
+#include "env_compat.hpp"
 #include "nemochonk_q4_trunk.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "nontemporal_load.cuh"
@@ -2242,7 +2243,7 @@ void launch_exl3_ffn_clamped_relu2(
         return (n + 255ULL) & ~255ULL;
     };
     static const bool use_fused_ffn_prefill = []() {
-        const char* s = std::getenv("NEFON_EXL3_FFN_FUSED_PREFILL");
+        const char* s = hf::env::get("NEFON_EXL3_FFN_FUSED_PREFILL");
         return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
     static const int cublas_mode = []() {
@@ -2685,7 +2686,7 @@ void bf16_linear_direct_small_n_pair_kernel(
 
 static bool nefon_bf16_direct_small_n_enabled() noexcept {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_BF16_DIRECT_SMALL_N");
+        const char* s = hf::env::get("NEFON_BF16_DIRECT_SMALL_N");
         return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
     return enabled;
@@ -3180,7 +3181,7 @@ void launch_mxfp4_moe_w1_clamped_relu2_m1(
 
 float nemochonk_w2_act_thresh_env() {
     static const float thresh = []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_W2_ACT_THRESH");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_W2_ACT_THRESH");
         if (!s || !*s) {
             return 0.0f;
         }
@@ -3941,8 +3942,8 @@ int nemochonk_mtp_nanospec_default_core(int cap) {
 
 int nemochonk_mtp_nanospec_env_core(int cap) {
     static const int raw_override = []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_MTP_NANOSPEC_CORE");
-        if (!s || !*s) s = std::getenv("NEFON_MTP_NANOSPEC_CORE");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_MTP_NANOSPEC_CORE");
+        if (!s || !*s) s = hf::env::get("NEFON_MTP_NANOSPEC_CORE");
         return (s != nullptr && *s != '\0') ? std::atoi(s) : -1;
     }();
     const int half_cap = std::max(1, cap / 2);
@@ -3970,7 +3971,7 @@ void NemoChonkLmHeadScreen::release() {
 
 bool nemochonk_lm_screen_env_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_LM_SCREEN");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_LM_SCREEN");
         return (s != nullptr && *s != '\0' && std::atoi(s) != 0);
     }();
     return enabled;
@@ -4160,8 +4161,8 @@ int nemochonk_mtp_nanospec_normalize_cap(int raw_cap) {
 
 bool nemochonk_mtp_nanospec_env_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_MTP_NANOSPEC");
-        if (!s || !*s) s = std::getenv("NEFON_MTP_NANOSPEC");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_MTP_NANOSPEC");
+        if (!s || !*s) s = hf::env::get("NEFON_MTP_NANOSPEC");
         return (s != nullptr && *s != '\0' && std::atoi(s) != 0);
     }();
     return enabled;
@@ -4169,8 +4170,8 @@ bool nemochonk_mtp_nanospec_env_enabled() {
 
 int nemochonk_mtp_nanospec_env_cap() {
     static const int cap = []() {
-        const char* s = std::getenv("NEFON_NEMOCHONK_MTP_NANOSPEC_CAP");
-        if (!s || !*s) s = std::getenv("NEFON_MTP_NANOSPEC_CAP");
+        const char* s = hf::env::get("NEFON_NEMOCHONK_MTP_NANOSPEC_CAP");
+        if (!s || !*s) s = hf::env::get("NEFON_MTP_NANOSPEC_CAP");
         if (s != nullptr && *s != '\0') {
             return nemochonk_mtp_nanospec_normalize_cap(std::atoi(s));
         }

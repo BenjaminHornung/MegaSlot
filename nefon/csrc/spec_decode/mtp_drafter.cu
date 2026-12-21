@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "env_compat.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "mtp_nanospec.cuh"
@@ -18,7 +19,7 @@ namespace {
 
 static inline bool mtp_fused_norm_wht_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_HIP_MTP_FUSED_NORM_WHT");
+        const char* s = hf::env::get("NEFON_HIP_MTP_FUSED_NORM_WHT");
         if (s && *s) return std::atoi(s) != 0;
 #if defined(__HIP_PLATFORM_AMD__)
         return true;
@@ -259,14 +260,14 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     // Windowed-MTP sliding sink+ring inside the same persistent allocation.
     // NEFON_MTP_RING=0 restores the strict linear baseline with no wrapping.
     bool ring_on = true;
-    if (const char* s = std::getenv("NEFON_MTP_RING")) {
+    if (const char* s = hf::env::get("NEFON_MTP_RING")) {
         if (*s) ring_on = (std::atoi(s) != 0);
     }
     mtp_kv.ring_wrapped_flag = 0;
     mtp_kv.slot_logical_pos = nullptr;
     if (ring_on && mtp_kv.max_tokens > 0) {
         int sink = 128;
-        if (const char* s = std::getenv("NEFON_MTP_SINK")) {
+        if (const char* s = hf::env::get("NEFON_MTP_SINK")) {
             if (*s) sink = std::atoi(s);
         }
         const int max_sink = mtp_kv.max_tokens / 4;

@@ -1,4 +1,5 @@
 #include "model_weights.cuh"
+#include "env_compat.hpp"
 #include "kernel_contract.cuh"
 #include "json.hpp"
 
@@ -135,7 +136,7 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
 
 inline bool hc_int4_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_HC_INT4");
+        const char* s = hf::env::get("NEFON_HC_INT4");
         return s != nullptr && *s != '\0' && std::atoi(s) != 0;
     }();
     return enabled;
@@ -143,7 +144,7 @@ inline bool hc_int4_enabled() {
 
 inline int hc_int4_pin_edges() {
     static const int edges = []() {
-        const char* s = std::getenv("NEFON_HC_INT4_PIN_EDGES");
+        const char* s = hf::env::get("NEFON_HC_INT4_PIN_EDGES");
         if (s == nullptr || *s == '\0') return 0;
         int v = std::atoi(s);
         if (v < 0) v = 0;
@@ -386,7 +387,7 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
 
     // 2. GPU PLE weights (layers.1.ple)
     const std::string ple_pfx = "model.language_model.layers.1.ple";
-    const char* ple_i8_env = std::getenv("NEFON_PLE_PROJ_INT8");
+    const char* ple_i8_env = hf::env::get("NEFON_PLE_PROJ_INT8");
     const bool use_ple_int8 = (ple_i8_env != nullptr && std::atoi(ple_i8_env) != 0);
     ple.key_proj = nullptr;
     ple.value_proj = nullptr;

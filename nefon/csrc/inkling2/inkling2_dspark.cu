@@ -1,4 +1,5 @@
 #include "inkling2_dspark.cuh"
+#include "env_compat.hpp"
 #include "gguf_loader.hpp"
 #include "inkling2_kernels.cuh"
 #include "safetensors_loader.hpp"
@@ -1339,7 +1340,7 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
         engine.unembed_i8().w == nullptr &&
         engine.unembed_exl3().trellis != nullptr) {
         const auto& ux = engine.unembed_exl3();
-        const bool use_i8_unembed = (std::getenv("NEFON_DSPARK_UNEMBED_I8") != nullptr);
+        const bool use_i8_unembed = (hf::env::get("NEFON_DSPARK_UNEMBED_I8") != nullptr);
         if (use_i8_unembed) {
             d_u_i8_.w     = arena.alloc_typed<int8_t>(size_t(vocab_unpadded_) * H, "dspark.unembed_i8.w");
             d_u_i8_.scale = arena.alloc_typed<float>(size_t(vocab_unpadded_), "dspark.unembed_i8.s");
@@ -1479,8 +1480,8 @@ int DSparkDrafter::draft_block8(
     cudaStream_t stream = engine_->stream();
 
     static int prof_calls = 0;
-    const bool prof = (std::getenv("NEFON_DSPARK_PROF") != nullptr && prof_calls < 5);
-    const bool use_graph = (!prof && std::getenv("NEFON_NO_GRAPH") == nullptr);
+    const bool prof = (hf::env::get("NEFON_DSPARK_PROF") != nullptr && prof_calls < 5);
+    const bool use_graph = (!prof && hf::env::get("NEFON_NO_GRAPH") == nullptr);
     const float inv_temp = (temperature > 1e-5f) ? (1.0f / temperature) : 0.0f;
     int32_t inv_temp_bits = 0;
     std::memcpy(&inv_temp_bits, &inv_temp, sizeof(int32_t));

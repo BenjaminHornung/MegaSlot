@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // MADV_NOHUGEPAGE guard for Linux host-RAM pools.
 //
 // Long-running servers keep multi-GiB host pools (2 MB hugepage DMA rings,
@@ -100,7 +102,7 @@ inline bool parse_allow_thp(const char* value) noexcept {
 
 // Cached opt-out for the hot allocation paths.
 inline bool allow_thp() noexcept {
-    static const bool allow = parse_allow_thp(std::getenv("NEFON_ALLOW_THP"));
+    static const bool allow = parse_allow_thp(hf::env::get("NEFON_ALLOW_THP"));
     return allow;
 }
 

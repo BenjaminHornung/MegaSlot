@@ -1,4 +1,5 @@
 #include "inkling2_kernels.cuh"
+#include "env_compat.hpp"
 #include <cmath>
 #include <cfloat>
 #include <type_traits>
@@ -5183,7 +5184,7 @@ void launch_inkling2_attention_bf16(
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (!is_batch && num_tokens >= 16 && d_pos == nullptr) {
         static const int env_fa_bq = []() {
-            const char* e = std::getenv("NEFON_INK2_FA_BQ");
+            const char* e = hf::env::get("NEFON_INK2_FA_BQ");
             return e ? std::atoi(e) : 0;
         }();
         const bool use_bq128 = (env_fa_bq == 64) ? false : (num_tokens >= 128);
@@ -5290,11 +5291,11 @@ void launch_inkling2_attention_int8kv(
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (!is_batch && num_tokens >= 16 && d_pos == nullptr) {
         static const int env_fa_bq = []() {
-            const char* e = std::getenv("NEFON_INK2_FA_BQ");
+            const char* e = hf::env::get("NEFON_INK2_FA_BQ");
             return e ? std::atoi(e) : 0;
         }();
         static const bool env_sp_prefill = []() {
-            const char* e = std::getenv("NEFON_INK2_SPARSE_PREFILL");
+            const char* e = hf::env::get("NEFON_INK2_SPARSE_PREFILL");
             return !(e && e[0] == '0');
         }();
         const bool use_bq128 = (env_fa_bq == 64) ? false : (num_tokens >= 128);

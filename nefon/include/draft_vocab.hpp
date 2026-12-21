@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // Curated draft vocabulary for speculative draft heads (PolyStrata).
 //
 // PolyStrata measured that the classic "top-N prefix" cutoff of the draft LM-head
@@ -401,7 +403,7 @@ inline std::vector<DraftRowSpan> plan_gather_spans(const std::vector<int32_t>& a
 // the rest of the fork (CLI flag -> env var -> default "off").
 inline const std::string& draft_vocab_env_path() {
     static const std::string path = []() {
-        const char* s = std::getenv("NEFON_DRAFT_VOCAB_FILE");
+        const char* s = hf::env::get("NEFON_DRAFT_VOCAB_FILE");
         return (s != nullptr && *s != '\0') ? std::string(s) : std::string();
     }();
     return path;

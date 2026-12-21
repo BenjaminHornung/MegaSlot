@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "env_compat.hpp"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
 
@@ -656,7 +657,7 @@ __device__ __forceinline__ void exl3_hip_wmma_m2p_loop(
 static inline int exl3_hip_mmode() {
 #if defined(__HIP_PLATFORM_AMD__)
     static const int mode = []() {
-        const char* s = std::getenv("NEFON_EXL3_MMODE");
+        const char* s = hf::env::get("NEFON_EXL3_MMODE");
         if (s && s[0] != '\0') return std::atoi(s);
         return 1;
     }();
@@ -1371,7 +1372,7 @@ static inline void exl3_dispatch_bits_verify(int bits, F&& fn) {
 static inline bool exl3_exact_mcap567_enabled() {
 #if defined(__HIP_PLATFORM_AMD__)
     static const bool en = []() {
-        const char* s = std::getenv("NEFON_EXL3_EXACT_MCAP567");
+        const char* s = hf::env::get("NEFON_EXL3_EXACT_MCAP567");
         if (s && s[0] != '\0') return std::atoi(s) != 0;
         return true;
     }();
@@ -1578,7 +1579,7 @@ void launch_exl3_linear(
 //   2 = 1-kernel FULL FUSION (per-split LDS-WHT-in + splitK + deterministic last-CTA epilogue)
 static inline int exl3_fused_sk_mode() {
     static const int mode = []() {
-        const char* s = std::getenv("NEFON_EXL3_FUSED_SK");
+        const char* s = hf::env::get("NEFON_EXL3_FUSED_SK");
         if (s && s[0] != '\0') return std::atoi(s);
         return 2; // Default 2: 1-kernel full fusion (per-split LDS-WHT-in + Split-K + last-CTA epilogue!)
     }();
@@ -1605,7 +1606,7 @@ static inline int pick_exl3_kblk_divisor(
 static inline bool exl3_m4_nw4_enabled() {
 #if defined(__HIP_PLATFORM_AMD__)
     static const bool en = []() {
-        const char* s = std::getenv("NEFON_EXL3_M4_NW4");
+        const char* s = hf::env::get("NEFON_EXL3_M4_NW4");
         if (s && s[0] != '\0') return std::atoi(s) != 0;
         return false;
     }();
@@ -1735,7 +1736,7 @@ void launch_exl3_linear_f32(
 
     const bool fused_reduce = (sk_mode == 2) && (n_blocks128 <= EXL3_SPLITK_MAX_BLK128);
     static const int env_target_ctas = []() {
-        if (const char* s = std::getenv("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
+        if (const char* s = hf::env::get("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
         return 0;
     }();
     const int nw_cta        = exl3_pick_m4_nw_cta(n_blocks128, M, fused_reduce);
@@ -2940,7 +2941,7 @@ void launch_exl3_multi_linear_f32(
         const bool fused_reduce = (sk_mode == 2) && (cum_blk128 <= EXL3_SPLITK_MAX_BLK128);
         const int base_ctas     = fused_reduce ? cum_blk128 : cum_cta;
         static const int env_multi_target = []() {
-            if (const char* s = std::getenv("NEFON_EXL3_MULTI_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
+            if (const char* s = hf::env::get("NEFON_EXL3_MULTI_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
             return 0;
         }();
         const int target_ctas   = (env_multi_target > 0)
@@ -3106,7 +3107,7 @@ void launch_exl3_ffn_clamped_relu2_f32(
 
     // 1) W1: Per-split LDS-WHT-in + Split-K + Fused ClampedReLU2 + w2.suh + WHT-128 -> a1_rot
     static const int env_ffn_target = []() {
-        if (const char* s = std::getenv("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
+        if (const char* s = hf::env::get("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
         return 0;
     }();
     const int nw1 = fused_reduce ? ((M >= 2 && M <= 8 && exl3_m4_nw4_enabled() && blk1 <= 36) ? 4 : 8) : 4;
@@ -7572,7 +7573,7 @@ static void launch_moe_shared_gate_up_swiglu_mbpw(
 }
 
 static inline bool moe_verify_xpf_enabled() {
-    if (const char* s = std::getenv("NEFON_HIP_MOE_VERIFY_XPF")) {
+    if (const char* s = hf::env::get("NEFON_HIP_MOE_VERIFY_XPF")) {
         return std::atoi(s) != 0;
     }
 #if defined(__HIP_PLATFORM_AMD__)
@@ -7703,12 +7704,12 @@ struct CopruneCfg {
 };
 
 static inline int coprune_env_int(const char* name, int def) {
-    if (const char* s = std::getenv(name)) return std::atoi(s);
+    if (const char* s = hf::env::get(name)) return std::atoi(s);
     return def;
 }
 
 static inline float coprune_env_float(const char* name, float def) {
-    if (const char* s = std::getenv(name)) return static_cast<float>(std::atof(s));
+    if (const char* s = hf::env::get(name)) return static_cast<float>(std::atof(s));
     return def;
 }
 
@@ -7756,7 +7757,7 @@ static inline bool hip_fuse_epilogue_enabled(int fuse_override = -1) {
     if (fuse_override >= 0) return fuse_override != 0;
 #if defined(__HIP_PLATFORM_AMD__)
     static const bool enabled = []() {
-        if (const char* s = std::getenv("NEFON_HIP_FUSE_EPILOGUE")) {
+        if (const char* s = hf::env::get("NEFON_HIP_FUSE_EPILOGUE")) {
             return std::atoi(s) != 0;
         }
         return true;
@@ -7769,7 +7770,7 @@ static inline bool hip_fuse_epilogue_enabled(int fuse_override = -1) {
 
 static inline bool moe_m1_mixed_bpw_fast_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_M1_MIXED_BPW_FAST");
+        const char* s = hf::env::get("NEFON_M1_MIXED_BPW_FAST");
         if (s == nullptr || *s == '\0') return true;
         return std::atoi(s) != 0;
     }();
@@ -7791,7 +7792,7 @@ struct S2MoeRedirectCfg {
 
 static inline int s2_env_redirect() {
     static const int v = []() {
-        const char* s = std::getenv("NEFON_S2_MOE_REDIRECT");
+        const char* s = hf::env::get("NEFON_S2_MOE_REDIRECT");
         return (s != nullptr && std::atoi(s) != 0) ? 1 : 0; // cached, default OFF
     }();
     return v;
@@ -7799,7 +7800,7 @@ static inline int s2_env_redirect() {
 
 static inline float s2_env_thresh() {
     static const float v = []() {
-        const char* s = std::getenv("NEFON_S2_MOE_THRESH");
+        const char* s = hf::env::get("NEFON_S2_MOE_THRESH");
         const float raw = (s != nullptr) ? static_cast<float>(std::atof(s)) : 0.08f;
         return std::max(0.0f, std::min(0.25f, raw));
     }();

@@ -1,9 +1,9 @@
 # Production Serving Configuration: NemoChonk-Nano-95B-A7B on AMD RX 7900 XTX (24 GB, gfx1100)
 # Profile: q4_p1_strict0_m1_k4v2 (verified Weg-1 Champion: 77.8 mean / 78.6 warm / 82.2 max tok/s, +0.0 pp on 60-item gate, 3K/6K needles PASS)
 #
-# NOTE: `nefon-serve` configures options via CLI flags (`include/serve_cli.hpp`) and
-# environment variables (there is no `--config <yaml>` loader in `nefon-serve`).
-# Use the companion launcher `./launch_nemochonk_95b_24gb.sh` to start `nefon-serve`
+# NOTE: `megaslot-serve` (legacy alias `nefon-serve`) configures options via CLI flags (`include/serve_cli.hpp`) and
+# environment variables (there is no `--config <yaml>` loader in `megaslot-serve`).
+# Use the companion launcher `./launch_nemochonk_95b_24gb.sh` to start `megaslot-serve`
 # with these exact verified settings, or pass the flags/env vars below directly.
 
 profile: q4_p1_strict0_m1_k4v2
@@ -40,6 +40,7 @@ engine:
   # decensor_answer_strength: 1.2
   # decensor_threshold_scale: 1.0
 
+# Env keys below use the legacy NEFON_* spelling; MEGASLOT_* equivalents (same suffix) are accepted and take precedence.
 env:
   HIP_VISIBLE_DEVICES: "1"
   NEFON_NEMOCHONK_ENABLE_MTP: "0"

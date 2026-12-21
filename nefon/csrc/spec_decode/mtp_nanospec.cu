@@ -1,4 +1,5 @@
 #include "mtp_nanospec.cuh"
+#include "env_compat.hpp"
 #include "model_weights.cuh"
 #include "kernel_contract.cuh"
 #include "arena_allocator.cuh"
@@ -671,7 +672,7 @@ int mtp_nanospec_normalize_cap(int raw_cap) {
 
 bool mtp_nanospec_env_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_MTP_NANOSPEC");
+        const char* s = hf::env::get("NEFON_MTP_NANOSPEC");
         return (s != nullptr && *s != '\0' && std::atoi(s) != 0);
     }();
     return enabled;
@@ -684,7 +685,7 @@ int mtp_nanospec_default_core(int cap) {
 
 int mtp_nanospec_env_core(int cap) {
     static const int raw_override = []() {
-        const char* s = std::getenv("NEFON_MTP_NANOSPEC_CORE");
+        const char* s = hf::env::get("NEFON_MTP_NANOSPEC_CORE");
         return (s != nullptr && *s != '\0') ? std::atoi(s) : -1;
     }();
     const int half_cap = std::max(256, cap / 2);
@@ -696,7 +697,7 @@ int mtp_nanospec_env_core(int cap) {
 
 int mtp_nanospec_env_cap() {
     static const int cap = []() {
-        const char* s = std::getenv("NEFON_MTP_NANOSPEC_CAP");
+        const char* s = hf::env::get("NEFON_MTP_NANOSPEC_CAP");
         if (s != nullptr && *s != '\0') {
             return mtp_nanospec_normalize_cap(std::atoi(s));
         }
@@ -707,7 +708,7 @@ int mtp_nanospec_env_cap() {
 
 bool mtp_draft_head_q4_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_DRAFT_HEAD_Q4");
+        const char* s = hf::env::get("NEFON_DRAFT_HEAD_Q4");
         return (s != nullptr && *s != '\0' && std::atoi(s) != 0);
     }();
     return enabled;
@@ -715,7 +716,7 @@ bool mtp_draft_head_q4_enabled() {
 
 int mtp_draft_head_q4_rows(int vocab_size) {
     static const int raw_rows = []() {
-        const char* s = std::getenv("NEFON_DRAFT_HEAD_Q4_ROWS");
+        const char* s = hf::env::get("NEFON_DRAFT_HEAD_Q4_ROWS");
         return (s != nullptr && *s != '\0') ? std::atoi(s) : MtpNanoSpecHead::Q4_DEFAULT_ROWS;
     }();
     return q4::default_head_rows(vocab_size, raw_rows, MtpNanoSpecHead::Q4_MIN_ROWS,

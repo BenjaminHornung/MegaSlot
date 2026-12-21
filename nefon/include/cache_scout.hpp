@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -24,7 +26,7 @@ inline bool parse_cache_scout_enabled(const char* value) noexcept {
 }
 
 inline bool cache_scout_env_enabled() noexcept {
-    static const bool enabled = parse_cache_scout_enabled(std::getenv("NEFON_CACHE_SCOUT"));
+    static const bool enabled = parse_cache_scout_enabled(hf::env::get("NEFON_CACHE_SCOUT"));
     return enabled;
 }
 

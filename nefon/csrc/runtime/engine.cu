@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "env_compat.hpp"
 #include "lsa_rope_utils.hpp"
 #include "json.hpp"
 #include "photon_prefix_layout.hpp"
@@ -42,7 +43,7 @@ void launch_qsa_write_kv_from_x(
 // Cached environment toggle (default on; =0 restores the exact baseline).
 bool mtp_idx_reuse_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_MTP_IDX_REUSE");
+        const char* s = hf::env::get("NEFON_MTP_IDX_REUSE");
         return s ? (std::atoi(s) != 0) : true;
     }();
     return enabled;
@@ -277,7 +278,7 @@ static void launch_fast_argmax_vocab(
 // Quick Win 4: cached opt-out for the zero-sync GPU MTP draft loop (=0 -> exact per-step-sync baseline).
 static bool mtp_fast_draft_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_MTP_FAST_DRAFT");
+        const char* s = hf::env::get("NEFON_MTP_FAST_DRAFT");
         return s == nullptr || *s == '\0' || std::atoi(s) != 0;
     }();
     return enabled;
@@ -1207,12 +1208,12 @@ HyperFoldEngine::~HyperFoldEngine() {
 }
 
 void HyperFoldEngine::init_overthink_config(const std::string& model_dir) {
-    overthink_penalty_ = overthink_penalty_from_env(std::getenv("NEFON_OVERTHINK_PENALTY"));
+    overthink_penalty_ = overthink_penalty_from_env(hf::env::get("NEFON_OVERTHINK_PENALTY"));
     if (!overthink_penalty_enabled(overthink_penalty_)) {
         overthink_penalty_ = 0.0f;
         return;
     }
-    overthink_markers_ = overthink_markers_from_env(std::getenv("NEFON_OVERTHINK_MARKERS"));
+    overthink_markers_ = overthink_markers_from_env(hf::env::get("NEFON_OVERTHINK_MARKERS"));
     resolve_think_token_ids(model_dir, think_start_id_, think_end_id_);
     think_tracker_.think_start_id = think_start_id_;
     think_tracker_.think_end_id   = think_end_id_;
@@ -1329,12 +1330,12 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     mtp_evict_enabled_ = false;
     evict_planner_.alpha = EvictPlanner::DEFAULT_ALPHA;
     evict_planner_.probe_interval = EvictPlanner::DEFAULT_PROBE_INTERVAL;
-    if (const char* ev = std::getenv("NEFON_MTP_EVICT")) mtp_evict_enabled_ = (std::atoi(ev) != 0);
-    if (const char* ea = std::getenv("NEFON_MTP_EVICT_ALPHA")) {
+    if (const char* ev = hf::env::get("NEFON_MTP_EVICT")) mtp_evict_enabled_ = (std::atoi(ev) != 0);
+    if (const char* ea = hf::env::get("NEFON_MTP_EVICT_ALPHA")) {
         const float v = std::strtof(ea, nullptr);
         if (std::isfinite(v) && v > 0.0f && v < 1.0f) evict_planner_.alpha = v;
     }
-    if (const char* ep = std::getenv("NEFON_MTP_EVICT_PROBE")) {
+    if (const char* ep = hf::env::get("NEFON_MTP_EVICT_PROBE")) {
         const int v = std::atoi(ep);
         if (v > 0) evict_planner_.probe_interval = v;
     }
@@ -1342,7 +1343,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
     (void)kvarn::parse_kvarn_mode(cfg_.kv_cache_mode, kv_mode);
     if (kv_mode == kvarn::KVarNMode::OFF) {
-        if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+        if (const char* env_kv = hf::env::get("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
             (void)kvarn::parse_kvarn_mode(env_kv, kv_mode);
         }
     }
@@ -1376,16 +1377,16 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         : 0ULL;
     int resolved_t2_cache_blks = (cfg_.t2_cache_blks >= 0) ? cfg_.t2_cache_blks : 8192;
     if (cfg_.t2_cache_blks < 0) {
-        if (const char* cb_env = std::getenv("NEFON_T2_CACHE_BLKS")) {
+        if (const char* cb_env = hf::env::get("NEFON_T2_CACHE_BLKS")) {
             resolved_t2_cache_blks = std::max(0, std::atoi(cb_env));
         }
     }
-    const char* opt_env_init = std::getenv("NEFON_TIER2_VRAM_OPT");
+    const char* opt_env_init = hf::env::get("NEFON_TIER2_VRAM_OPT");
     const bool enable_vram_opt_init = (opt_env_init == nullptr || std::atoi(opt_env_init) != 0);
-    const char* vi_env_init = std::getenv("NEFON_T2_VRAM_IDX");
+    const char* vi_env_init = hf::env::get("NEFON_T2_VRAM_IDX");
     const bool vram_idx_init = (vi_env_init == nullptr || std::atoi(vi_env_init) != 0);
     bool t2_idx_i8_init = cfg_.t2_idx_int8;
-    if (const char* i8_env = std::getenv("NEFON_T2_IDX_INT8")) {
+    if (const char* i8_env = hf::env::get("NEFON_T2_IDX_INT8")) {
         t2_idx_i8_init = (std::atoi(i8_env) != 0);
     }
 
@@ -1488,7 +1489,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     {
         int req_batch = cfg_.max_batch_slots;
         if (req_batch == 0) {
-            if (const char* env_mb = std::getenv("NEFON_MAX_BATCH"); env_mb && env_mb[0]) {
+            if (const char* env_mb = hf::env::get("NEFON_MAX_BATCH"); env_mb && env_mb[0]) {
                 req_batch = std::atoi(env_mb);
             }
         }
@@ -4153,7 +4154,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // the prompt end, so a near-end branch (<think> stripped / next turn label) still hits
     // Ring instead of re-prefilling the final 320..2047 tokens. Default ON; env 0 disables.
     static const bool prompt_subtail_on = []() {
-        if (const char* s = std::getenv("NEFON_PREFIX_PROMPT_SUBTAIL")) return std::atoi(s) != 0;
+        if (const char* s = hf::env::get("NEFON_PREFIX_PROMPT_SUBTAIL")) return std::atoi(s) != 0;
         return true;
     }();
 

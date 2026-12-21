@@ -1,4 +1,5 @@
 #include "nemochonk_engine.hpp"
+#include "env_compat.hpp"
 #include "nemochonk_kernels.cuh"
 
 #include <algorithm>
@@ -266,7 +267,7 @@ void launch_argmax_batch(
 {
     if (M <= 0 || V <= 0) return;
     static const bool use_two_stage = []() {
-        const char* s = std::getenv("NEFON_TWO_STAGE_ARGMAX");
+        const char* s = hf::env::get("NEFON_TWO_STAGE_ARGMAX");
         if (!s || !s[0]) return true;
         return std::atoi(s) != 0;
     }();
@@ -806,7 +807,7 @@ Hash128 derive_runtime_lora_hash(const Hash128& content_hash, float scale, LoRAP
 }
 
 bool nemochonk_statetier_int8_enabled() {
-    const char* s = std::getenv("NEFON_STATETIER_INT8");
+    const char* s = hf::env::get("NEFON_STATETIER_INT8");
     if (!s || !s[0]) return true; // Default ON: 30.19 -> 12.56 MiB/snapshot
     std::string low(s);
     for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -815,7 +816,7 @@ bool nemochonk_statetier_int8_enabled() {
 }
 
 bool resolve_bool_env(const char* env_name, bool default_val) {
-    const char* s = std::getenv(env_name);
+    const char* s = hf::env::get(env_name);
     if (!s || !s[0]) return default_val;
     std::string low(s);
     for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -826,7 +827,7 @@ bool resolve_bool_env(const char* env_name, bool default_val) {
 
 bool resolve_auto_bool_env(const char* env_name, bool opt_force, bool auto_default) {
     if (opt_force) return true;
-    const char* s = std::getenv(env_name);
+    const char* s = hf::env::get(env_name);
     if (!s || !s[0]) return auto_default;
     std::string low(s);
     for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -837,7 +838,7 @@ bool resolve_auto_bool_env(const char* env_name, bool opt_force, bool auto_defau
 }
 
 NemoChonkKvMode resolve_kv_mode(const std::string& opt_mode, int max_seq_len) {
-    const char* env = std::getenv("NEFON_NEMOCHONK_KV_MODE");
+    const char* env = hf::env::get("NEFON_NEMOCHONK_KV_MODE");
     std::string mode = (env && env[0]) ? std::string(env) : opt_mode;
     for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (mode == "k4v2" || mode == "kvarn" || mode == "kvarn-k4v2" || mode == "kvarn_k4v2") {
@@ -881,7 +882,7 @@ size_t detect_available_host_ram_bytes() {
 }
 
 size_t resolve_moe_ram_budget_bytes(float opt_moe_ram_gib) {
-    if (const char* s = std::getenv("NEFON_NEMOCHONK_MOE_RAM_GIB"); s != nullptr && s[0] != '\0') {
+    if (const char* s = hf::env::get("NEFON_NEMOCHONK_MOE_RAM_GIB"); s != nullptr && s[0] != '\0') {
         char* end = nullptr;
         const double gib = std::strtod(s, &end);
         if (end != s && std::isfinite(gib) && gib >= 0.0) {
@@ -901,14 +902,14 @@ size_t resolve_moe_ram_budget_bytes(float opt_moe_ram_gib) {
 }
 
 int resolve_pin_super_experts_env() {
-    if (const char* s = std::getenv("NEFON_NEMOCHONK_PIN_SUPER_EXPERTS"); s != nullptr && s[0] != '\0') {
+    if (const char* s = hf::env::get("NEFON_NEMOCHONK_PIN_SUPER_EXPERTS"); s != nullptr && s[0] != '\0') {
         return std::max(0, std::atoi(s));
     }
     return 32;
 }
 
 int resolve_int_env(const char* env_name, int default_val) noexcept {
-    const char* s = std::getenv(env_name);
+    const char* s = hf::env::get(env_name);
     if (!s || !s[0]) return default_val;
     char* end = nullptr;
     const long v = std::strtol(s, &end, 10);
@@ -2030,14 +2031,14 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
     opt_.enable_spec_verify = resolve_bool_env("NEFON_NEMOCHONK_SPEC_VERIFY", opt_.enable_spec_verify);
     mtp_draft_k_ = resolve_mtp_draft_k(
-        opt.mtp_draft_k, cfg_.mtp_depth, std::getenv("NEFON_NEMOCHONK_DRAFT_K"));
+        opt.mtp_draft_k, cfg_.mtp_depth, hf::env::get("NEFON_NEMOCHONK_DRAFT_K"));
     verify_k_max_ = resolve_verify_k_max(
-        opt.verify_k_max, mtp_draft_k_, std::getenv("NEFON_VERIFY_K_MAX"));
+        opt.verify_k_max, mtp_draft_k_, hf::env::get("NEFON_VERIFY_K_MAX"));
     psr_cap_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_CAP", 0));
     psr_protect_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_PROTECT", 2));
     psr_strict_zero_ = resolve_bool_env("NEFON_NEMOCHONK_PSR_STRICT_ZERO", false);
     psr_mtp_enabled_ = resolve_bool_env("NEFON_NEMOCHONK_PSR_MTP", false);
-    if (const char* psr_s = std::getenv("NEFON_NEMOCHONK_PSR_CAP")) {
+    if (const char* psr_s = hf::env::get("NEFON_NEMOCHONK_PSR_CAP")) {
         if (std::strcmp(psr_s, "strict0") == 0 || std::strcmp(psr_s, "zero") == 0) {
             psr_cap_ = 0;
             psr_strict_zero_ = true;
@@ -2142,7 +2143,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     dsa_idx_bf16_fused_    = resolve_bool_env("NEFON_DSA_IDX_BF16_FUSED", true);
     dsa_kv_cross_prefetch_ = resolve_bool_env("NEFON_DSA_KV_CROSS_PREFETCH", true);
 
-    const char* env_sb_str = std::getenv("NEFON_NEMOCHONK_MOE_SUPER_BATCH");
+    const char* env_sb_str = hf::env::get("NEFON_NEMOCHONK_MOE_SUPER_BATCH");
     const int env_sb = (env_sb_str && env_sb_str[0]) ? std::clamp(std::atoi(env_sb_str), 0, 4096) : 1024;
     const int env_prefill_chunk = resolve_int_env("NEFON_NEMOCHONK_PREFILL_CHUNK", 0);
     const bool auto_use_sb =
@@ -2959,7 +2960,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     draft_sl_since_ = 0;
     draft_sl_refreshes_ = 0;
     draft_sl_decay_ = 0.99f;
-    if (const char* s = std::getenv("NEFON_NEMOCHONK_DRAFT_SHORTLIST_DECAY"); s && s[0] != '\0') {
+    if (const char* s = hf::env::get("NEFON_NEMOCHONK_DRAFT_SHORTLIST_DECAY"); s && s[0] != '\0') {
         const float v = std::strtof(s, nullptr);
         if (std::isfinite(v) && v >= 0.5f && v <= 0.9999f) draft_sl_decay_ = v;
     }
@@ -2967,7 +2968,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         int raw_sl = w_output_.is_exl3
             ? ((cfg_.vocab_size <= 163840) ? 16384 : 49152)
             : 32768;
-        if (const char* s = std::getenv("NEFON_NEMOCHONK_DRAFT_SHORTLIST"); s && s[0] != '\0') {
+        if (const char* s = hf::env::get("NEFON_NEMOCHONK_DRAFT_SHORTLIST"); s && s[0] != '\0') {
             raw_sl = std::atoi(s);
         }
         if (raw_sl > 0 && raw_sl < cfg_.vocab_size) {
@@ -2983,7 +2984,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     // Shortlist omits ~81% vocab tail so calibrated (0.25 / 0.55 / 0.45) matches full-vocab (0.15 / 0.35 / 0.25)
     // and avoids wasting M=4 verify cycles on low-confidence draft chains!
     auto parse_prob_env = [](const char* name, float def_val) -> float {
-        const char* s = std::getenv(name);
+        const char* s = hf::env::get(name);
         if (!s || !s[0]) return def_val;
         char* end = nullptr;
         const float v = std::strtof(s, &end);
@@ -3312,8 +3313,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             }
         }
         if (moe_pool_.is_exl3_mode() && !moe_pool_.is_full_vram_exl3()) {
-            const char* env_sz  = std::getenv("NEFON_NEMOCHONK_PSR_STRICT_ZERO");
-            const char* env_cap = std::getenv("NEFON_NEMOCHONK_PSR_CAP");
+            const char* env_sz  = hf::env::get("NEFON_NEMOCHONK_PSR_STRICT_ZERO");
+            const char* env_cap = hf::env::get("NEFON_NEMOCHONK_PSR_CAP");
             const bool explicit_strict_zero_env =
                 (env_sz != nullptr && env_sz[0] != '\0') ||
                 (env_cap != nullptr && (std::strcmp(env_cap, "strict0") == 0 || std::strcmp(env_cap, "zero") == 0));
@@ -3400,7 +3401,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     arena_.freeze();
 
     // 7. Setup M=1, MTP & M=2..7 Verify HIP/CUDA Graphs & Host Buffers
-    use_m1_graphs_ = (std::getenv("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
+    use_m1_graphs_ = (hf::env::get("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
     const bool mtp_default_graphs = use_m1_graphs_ && (!mtp_has_moe_experts || moe_pool_.is_full_vram_exl3());
     use_mtp_graphs_ = use_m1_graphs_ && resolve_bool_env("NEFON_NEMOCHONK_MTP_GRAPHS", mtp_default_graphs);
     mtp_chain_k_ = std::clamp(resolve_int_env("NEFON_NEMOCHONK_MTP_CHAIN_K", 1), 0, MAX_SPEC_K);
@@ -5398,7 +5399,7 @@ void NemoChonkEngine::forward_chunk(
         }
         set_decensor_think_mode(next_think);
     }
-    static const bool dbg_blocks = (std::getenv("NEFON_NEMOCHONK_DEBUG_BLOCKS") && std::string(std::getenv("NEFON_NEMOCHONK_DEBUG_BLOCKS")) == "1");
+    static const bool dbg_blocks = (hf::env::get("NEFON_NEMOCHONK_DEBUG_BLOCKS") && std::string(hf::env::get("NEFON_NEMOCHONK_DEBUG_BLOCKS")) == "1");
     static int dbg_calls = 0;
     const bool do_dbg = dbg_blocks && (dbg_calls++ < 2);
 

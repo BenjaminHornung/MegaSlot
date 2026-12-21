@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-E2E suite for PHOTON prefix capture in nefon-serve (the behaviour PR #1 changes).
+E2E suite for PHOTON prefix capture in megaslot-serve (formerly nefon-serve; the behaviour PR #1 changes).
 
-Client only: it needs a running nefon-serve with PHOTON and DFly2 loaded, e.g.
+Client only: it needs a running megaslot-serve (or legacy nefon-serve) with PHOTON and DFly2 loaded, e.g.
 
-    nefon-serve --model <dir> --host 127.0.0.1 --port 8931 [--prefix-ring-gib 16] \\
+    megaslot-serve --model <dir> --host 127.0.0.1 --port 8931 [--prefix-ring-gib 16] \\
         --photon photon_qwen4_adapter_v3.hfp --dfly2 dfly2_qwen4_130m.hfd
     python3 tests/test_photon_prefix_e2e.py --url http://127.0.0.1:8931 --label pr1 --out pr1.json
 

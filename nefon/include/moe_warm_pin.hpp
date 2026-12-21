@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // Warm-Pin: bounded pinned host-RAM mirror of the top cold experts.
 // Opt-in: NEFON_MOE_WARM_PIN_MIB=<MiB> (default 0 = off, zero-overhead).
 //
@@ -47,9 +49,9 @@ inline int parse_env_int(const char* value, int fallback) noexcept {
 inline Config from_env(size_t granule_bytes = 0) {
     Config c;
     c.granule = granule_bytes;
-    const int mib = parse_env_int(std::getenv("NEFON_MOE_WARM_PIN_MIB"), 0);
+    const int mib = parse_env_int(hf::env::get("NEFON_MOE_WARM_PIN_MIB"), 0);
     c.budget_mib = (mib > 0) ? mib : 0;
-    c.max_entries = std::clamp(parse_env_int(std::getenv("NEFON_MOE_WARM_PIN_MAX"), 4096), 1, 1 << 20);
+    c.max_entries = std::clamp(parse_env_int(hf::env::get("NEFON_MOE_WARM_PIN_MAX"), 4096), 1, 1 << 20);
     return c;
 }
 

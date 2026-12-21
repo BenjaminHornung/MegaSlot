@@ -1,4 +1,5 @@
 #include "inkling2_dflash2.cuh"
+#include "env_compat.hpp"
 #include "inkling2_kernels.cuh"
 #include "nvfp4_mxfp8.cuh"
 
@@ -1009,7 +1010,7 @@ int DFlash2Drafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out
     HF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_tok_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_pos_, &anchor_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (std::getenv("NEFON_NO_GRAPH") == nullptr) {
+    if (hf::env::get("NEFON_NO_GRAPH") == nullptr) {
         if (!draft_graph_exec_) {
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
             run_draft_block8_body();

@@ -1,4 +1,5 @@
 #include "vision_tower.hpp"
+#include "env_compat.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -608,7 +609,7 @@ std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
     const OmpThreadGuard vit_threads(vit_thread_count());
 #endif
     // NEFON_VISION_DEBUG=1: one stderr line per embed with the team size actually used.
-    const bool debug = std::getenv("NEFON_VISION_DEBUG") != nullptr;
+    const bool debug = hf::env::get("NEFON_VISION_DEBUG") != nullptr;
     const auto t_embed0 = std::chrono::steady_clock::now();
     double t_qkv = 0.0, t_attn = 0.0, t_mlp = 0.0;  // per-phase totals for the debug line
     if (!loaded_)

@@ -1,4 +1,5 @@
 #include "prefix_ring_cache.cuh"
+#include "env_compat.hpp"
 #include "arena_allocator.cuh"
 
 #include <algorithm>
@@ -41,7 +42,7 @@ static KVarNRingLayout make_kvarn_ring_layout(int tile_bytes) {
 
 static inline bool prefix_async_dma_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_PREFIX_ASYNC_DMA");
+        const char* s = hf::env::get("NEFON_PREFIX_ASYNC_DMA");
         return s != nullptr && s[0] != '\0' && std::atoi(s) != 0;
     }();
     return enabled;
@@ -49,7 +50,7 @@ static inline bool prefix_async_dma_enabled() {
 
 static inline bool statetier_int8_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_STATETIER_INT8");
+        const char* s = hf::env::get("NEFON_STATETIER_INT8");
         return s != nullptr && s[0] != '\0' && std::atoi(s) != 0;
     }();
     return enabled;
@@ -974,7 +975,7 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, 
     }
     size_t tail_pool_bytes = 0;
     if (hugepage_base != nullptr && kvarn_tile_bytes > 0) {
-        const char* env_tail = std::getenv("NEFON_PREFIX_TAIL_CACHE");
+        const char* env_tail = hf::env::get("NEFON_PREFIX_TAIL_CACHE");
         const bool tail_enabled = !(env_tail != nullptr && std::strcmp(env_tail, "0") == 0);
         if (tail_enabled) {
             const KVarNTailLayout max_lay = make_kvarn_tail_layout(kvarn_tile_bytes, 15, 512, state_slot_bytes_);

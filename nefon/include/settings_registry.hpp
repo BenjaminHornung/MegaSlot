@@ -753,6 +753,34 @@ inline std::vector<std::string> current_environment() {
     return out;
 }
 
+// Map primary MEGASLOT_* names onto the legacy NEFON_* registry names.
+// When both spellings are present, MEGASLOT_* wins. The raw MEGASLOT_* entries
+// are dropped so the legacy-prefixed validator sees exactly one canonical value
+// and never reports a known switch as an unknown variable.
+inline std::vector<std::string> normalize_environment(const std::vector<std::string>& env) {
+    std::vector<std::string> out;
+    out.reserve(env.size());
+    for (const auto& kv : env) {
+        if (detail::starts_with(kv, "MEGASLOT_")) continue;
+        out.push_back(kv);
+    }
+    for (const auto& kv : env) {
+        if (!detail::starts_with(kv, "MEGASLOT_")) continue;
+        const size_t at = kv.find('=');
+        if (at == std::string::npos) continue;
+        const std::string legacy = std::string("NEFON_") + kv.substr(9, at - 9);
+        std::vector<std::string> next;
+        next.reserve(out.size() + 1);
+        for (const auto& cur : out) {
+            if (cur.compare(0, legacy.size() + 1, legacy + "=") == 0) continue;
+            next.push_back(cur);
+        }
+        next.push_back(legacy + kv.substr(at));
+        out.swap(next);
+    }
+    return out;
+}
+
 // Conflicting / redundant switch pairs.
 inline const std::vector<Conflict>& conflicts() {
     static const std::vector<Conflict> c = {
@@ -780,6 +808,7 @@ inline const std::vector<Conflict>& conflicts() {
 // Validate an environment snapshot. `entries` of the snapshot must be "NAME=VALUE".
 inline Report validate(const std::vector<std::string>& env) {
     Report rep;
+    const std::vector<std::string> norm_env = normalize_environment(env);
     const auto& reg = registry();
     rep.registered = static_cast<int>(reg.size());
     rep.entries.reserve(reg.size());
@@ -787,7 +816,7 @@ inline Report validate(const std::vector<std::string>& env) {
     for (const auto& spec : reg) {
         Entry e;
         e.spec = &spec;
-        for (const auto& kv : env) {
+        for (const auto& kv : norm_env) {
             if (!detail::starts_with(kv, spec.name)) continue;
             const size_t at = kv.find('=');
             if (at == std::string::npos) continue;
@@ -890,7 +919,7 @@ inline Report validate(const std::vector<std::string>& env) {
     }
 
     // Unknown NEFON_* names (almost always a typo) with a suggestion.
-    for (const auto& kv : env) {
+    for (const auto& kv : norm_env) {
         const size_t at = kv.find('=');
         if (at == std::string::npos) continue;
         const std::string name = kv.substr(0, at);
@@ -1072,7 +1101,7 @@ inline std::string banner(const Report& rep, size_t max_active_lines = 24) {
     std::string out;
     char head[192];
     std::snprintf(head, sizeof(head),
-                  "[settings] %d NEFON_* flags registered, %zu active, %zu warning(s), "
+                  "[settings] %d MEGASLOT_*/NEFON_* flags registered, %zu active, %zu warning(s), "
                   "%zu error(s)",
                   rep.registered, rep.active.size(), rep.warnings.size(),
                   rep.errors.size());

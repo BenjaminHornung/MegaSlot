@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Production launcher for NemoChonk-Nano-95B-A7B on AMD RX 7900 XTX (24 GB, gfx1100)
-# Profile: warm_k4v2_pure_lru (mirrors nefon/configs/nemochonk_95b_24gb.yaml)
+# Profile: warm_k4v2_pure_lru (mirrors configs/nemochonk_95b_24gb.yaml)
 #
 # Usage:
 #   ./launch_nemochonk_95b_24gb.sh /path/to/NemoChonk-Nano-95B-A7B-Preview
@@ -13,7 +13,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NEFON_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+MEGASLOT_ROOT="${MEGASLOT_ROOT:-${NEFON_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}}"
+NEFON_ROOT="${MEGASLOT_ROOT}"
 
 MODEL_DIR="${MODEL_DIR:-}"
 if [[ $# -gt 0 && "${1}" != -* ]]; then
@@ -22,7 +23,7 @@ if [[ $# -gt 0 && "${1}" != -* ]]; then
 fi
 
 if [[ -z "${MODEL_DIR}" ]]; then
-  echo "Usage: $0 <model-dir> [extra nefon-serve flags...]" >&2
+  echo "Usage: $0 <model-dir> [extra megaslot-serve / nefon-serve flags...]" >&2
   echo "   or: MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview $0 [extra flags...]" >&2
   exit 1
 fi
@@ -32,10 +33,17 @@ if [[ ! -d "${MODEL_DIR}" ]]; then
   exit 1
 fi
 
-NEFON_SERVE_BIN="${NEFON_SERVE_BIN:-${NEFON_ROOT}/build/nefon-serve}"
-if [[ ! -x "${NEFON_SERVE_BIN}" ]]; then
-  echo "Error: nefon-serve binary not found or not executable: ${NEFON_SERVE_BIN}" >&2
-  echo "Set NEFON_SERVE_BIN=/path/to/nefon-serve or build into ${NEFON_ROOT}/build." >&2
+MEGASLOT_SERVE_BIN="${MEGASLOT_SERVE_BIN:-${NEFON_SERVE_BIN:-}}"
+if [[ -z "${MEGASLOT_SERVE_BIN}" ]]; then
+  if [[ -x "${MEGASLOT_ROOT}/build/megaslot-serve" ]]; then
+    MEGASLOT_SERVE_BIN="${MEGASLOT_ROOT}/build/megaslot-serve"
+  else
+    MEGASLOT_SERVE_BIN="${MEGASLOT_ROOT}/build/nefon-serve"
+  fi
+fi
+if [[ ! -x "${MEGASLOT_SERVE_BIN}" ]]; then
+  echo "Error: megaslot-serve/nefon-serve binary not found or not executable: ${MEGASLOT_SERVE_BIN}" >&2
+  echo "Set MEGASLOT_SERVE_BIN=/path/to/megaslot-serve (or legacy NEFON_SERVE_BIN) or build into ${MEGASLOT_ROOT}/build." >&2
   exit 1
 fi
 
@@ -46,7 +54,8 @@ MAX_CONTEXT="${MAX_CONTEXT:-32768}"
 MOE_TAIL_SKIP="${MOE_TAIL_SKIP:-}"
 
 # Verified Weg-1 Champion RX 7900 XTX 24 GB environment (77.8 mean / 78.6 warm / 82.2 max tok/s, +0.0 pp vs MXFP8 exact on 60-item gate, 3K/6K needles PASS)
-# Override any variable in the caller env (e.g. NEFON_NEMOCHONK_Q4_TRUNK=0 NEFON_NEMOCHONK_PSR_CAP=0 for 100% MXFP8 exact).
+# Override any variable in the caller env (e.g. NEFON_NEMOCHONK_Q4_TRUNK=0 NEFON_NEMOCHONK_PSR_CAP=0 for 100% MXFP8 exact;
+# MEGASLOT_NEMOCHONK_* takes precedence over the legacy NEFON_* spelling).
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-1}"
 export NEFON_NEMOCHONK_ENABLE_MTP="${NEFON_NEMOCHONK_ENABLE_MTP:-0}"
 export NEFON_NEMOCHONK_Q4_TRUNK="${NEFON_NEMOCHONK_Q4_TRUNK:-1}"
@@ -59,7 +68,7 @@ export NEFON_NEMOCHONK_PIN_MMAP="${NEFON_NEMOCHONK_PIN_MMAP:-sync}"
 export NEFON_NEMOCHONK_KV_MODE="${NEFON_NEMOCHONK_KV_MODE:-k4v2}"
 
 CMD=(
-  "${NEFON_SERVE_BIN}"
+  "${MEGASLOT_SERVE_BIN}"
   --model "${MODEL_DIR}"
   --host "${HOST}"
   --port "${PORT}"

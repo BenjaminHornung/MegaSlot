@@ -1,4 +1,5 @@
 #include "constrained_grammar.hpp"
+#include "env_compat.hpp"
 
 #include "tokenizer.hpp"
 
@@ -1899,13 +1900,13 @@ bool constrained_grammar_env_enabled(const char* value) {
 }
 
 bool constrained_grammar_enabled() {
-    static const bool enabled = constrained_grammar_env_enabled(std::getenv("NEFON_CONSTRAINED_GRAMMAR"));
+    static const bool enabled = constrained_grammar_env_enabled(hf::env::get("NEFON_CONSTRAINED_GRAMMAR"));
     return enabled;
 }
 
 bool tool_grammar_enabled() {
     static const bool enabled = []() {
-        const char* v = std::getenv("NEFON_TOOL_GRAMMAR");
+        const char* v = hf::env::get("NEFON_TOOL_GRAMMAR");
         return v && v[0] && std::string_view(v) != "0";
     }();
     return enabled;

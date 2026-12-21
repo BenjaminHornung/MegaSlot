@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "env_compat.hpp"
 #include "photon_adapter.cuh"
 #include "pure_lru.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
@@ -16,7 +17,7 @@ int g_hf_diag_qsa_ksel = 0;
 // HIP QSA decode/prefill optimization toggles (static inline: safe when included by test TUs).
 static inline bool qsa_idx_reg_f16_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_QSA_IDX_REG_F16");
+        const char* s = hf::env::get("NEFON_QSA_IDX_REG_F16");
 #if defined(__HIP_PLATFORM_AMD__)
         return s ? (std::atoi(s) != 0) : true;
 #else
@@ -28,7 +29,7 @@ static inline bool qsa_idx_reg_f16_enabled() {
 
 static inline bool qsa_fused_idx_pf_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_QSA_FUSED_IDX_PF");
+        const char* s = hf::env::get("NEFON_QSA_FUSED_IDX_PF");
 #if defined(__HIP_PLATFORM_AMD__)
         return s ? (std::atoi(s) != 0) : true;
 #else
@@ -40,7 +41,7 @@ static inline bool qsa_fused_idx_pf_enabled() {
 
 static inline bool qsa_union8_group_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_QSA_UNION8_GROUP");
+        const char* s = hf::env::get("NEFON_QSA_UNION8_GROUP");
         if (s && *s) return std::atoi(s) != 0;
 #if defined(__HIP_PLATFORM_AMD__)
         return true;
@@ -53,7 +54,7 @@ static inline bool qsa_union8_group_enabled() {
 
 static inline bool qsa_q_f16_direct_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_QSA_Q_F16_DIRECT");
+        const char* s = hf::env::get("NEFON_QSA_Q_F16_DIRECT");
         if (s && *s) return std::atoi(s) != 0;
 #if defined(__HIP_PLATFORM_AMD__)
         return true;
@@ -67,7 +68,7 @@ static inline bool qsa_q_f16_direct_enabled() {
 // Batched-over-M uint4 LoRA decode kernels (M <= 8): default on for HIP, opt-in on CUDA.
 static inline bool qsa_lora_batch_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_QSA_LORA_BATCH");
+        const char* s = hf::env::get("NEFON_QSA_LORA_BATCH");
 #if defined(__HIP_PLATFORM_AMD__)
         return s ? (std::atoi(s) != 0) : true;
 #else
@@ -82,7 +83,7 @@ static inline bool qsa_lora_batch_enabled() {
 static inline bool qsa_kvarn_hoist_wht_enabled(int override_val = -1) {
     if (override_val >= 0) return override_val != 0;
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_KVARN_HOIST_WHT");
+        const char* s = hf::env::get("NEFON_KVARN_HOIST_WHT");
         return s ? (std::atoi(s) != 0) : true;
     }();
     return enabled;
@@ -4146,7 +4147,7 @@ void qsa_indexer_relu_sum_mask_kernel(
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
 static inline bool qsa_fused_indexer_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_QSA_FUSED_INDEXER");
+        const char* s = hf::env::get("NEFON_QSA_FUSED_INDEXER");
         if (s && *s) return std::atoi(s) != 0;
         return true;
     }();

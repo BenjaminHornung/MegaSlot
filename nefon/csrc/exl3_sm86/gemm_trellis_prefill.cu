@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "env_compat.hpp"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
 
@@ -2692,11 +2693,11 @@ void launch_exl3_linear_prefill(
         return s ? std::atoi(s) : 2; // target CTAs = wgp * mult
     }();
     static const int hip_sk_fp16 = []() {
-        const char* s = std::getenv("NEFON_EXL3_HIP_SK_FP16");
+        const char* s = hf::env::get("NEFON_EXL3_HIP_SK_FP16");
         return s ? std::atoi(s) : 1; // 1=coalesced FP16 partials (halves traffic), 0=FP32 fallback
     }();
     static const int hip_bm256_relax = []() {
-        const char* s = std::getenv("NEFON_EXL3_HIP_BM256_RELAX");
+        const char* s = hf::env::get("NEFON_EXL3_HIP_BM256_RELAX");
         return s ? std::atoi(s) : 1; // 1=allow BM256 when c256 >= 1.5*WGP (e.g. gdp_wv c256=72), 2=>1.0*WGP, 0=exact multiple
     }();
     static const int hip_wgp_count = []() {
@@ -2907,11 +2908,11 @@ bool launch_exl3_linear_clamped_relu2_wht128_f16(
         return s ? std::atoi(s) : 2;
     }();
     static const int hip_sk_fp16 = []() {
-        const char* s = std::getenv("NEFON_EXL3_HIP_SK_FP16");
+        const char* s = hf::env::get("NEFON_EXL3_HIP_SK_FP16");
         return s ? std::atoi(s) : 1;
     }();
     static const int hip_bm256_relax = []() {
-        const char* s = std::getenv("NEFON_EXL3_HIP_BM256_RELAX");
+        const char* s = hf::env::get("NEFON_EXL3_HIP_BM256_RELAX");
         return s ? std::atoi(s) : 1;
     }();
     static const int hip_wgp_count = []() {
@@ -3071,16 +3072,16 @@ bool launch_exl3_prefill_multi_4out(
         return s ? std::atoi(s) : 200;
     }();
     static const int hip_multi_bm256 = []() {
-        const char* s = std::getenv("NEFON_EXL3_HIP_MULTI_BM256");
+        const char* s = hf::env::get("NEFON_EXL3_HIP_MULTI_BM256");
         return s ? std::atoi(s) : 1; // 0=off, 1=ctas256 >= 1.5*WGP (GDP_4out/DSA_4out), 2=ctas256 >= 1.0*WGP
     }();
     static const bool use_wave_owned = []() {
         // Silicon-verified opt-in: standard BM256 beat wave-owned by ~25 ms at 56K prefill on RX 7900 XTX.
-        const char* s = std::getenv("NEFON_EXL3_GDP_WAVE_OWNED");
+        const char* s = hf::env::get("NEFON_EXL3_GDP_WAVE_OWNED");
         return (s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T'));
     }();
     static const bool allow_mixed_bpw = []() {
-        const char* s = std::getenv("NEFON_EXL3_HIP_MULTI_MIXED");
+        const char* s = hf::env::get("NEFON_EXL3_HIP_MULTI_MIXED");
         return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
     static const int hip_wgp_count = []() {
@@ -5231,7 +5232,7 @@ void launch_moe_prefill(
         return false;
     }();
     static const bool moe_multi_wht = []() {
-        if (const char* s = std::getenv("NEFON_HIP_PREFILL_MULTI_WHT")) {
+        if (const char* s = hf::env::get("NEFON_HIP_PREFILL_MULTI_WHT")) {
             return std::atoi(s) != 0;
         }
 #if defined(__HIP_PLATFORM_AMD__)

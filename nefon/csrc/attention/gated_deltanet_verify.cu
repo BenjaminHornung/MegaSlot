@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "env_compat.hpp"
 #include "photon_adapter.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
@@ -18,7 +19,7 @@ struct GdnFusionFlags {
 };
 
 static inline bool gdn_env_enabled(const char* name, bool default_on) {
-    const char* v = std::getenv(name);
+    const char* v = hf::env::get(name);
     if (v && *v) return std::atoi(v) != 0;
     return default_on;
 }

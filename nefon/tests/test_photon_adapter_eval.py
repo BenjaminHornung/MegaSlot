@@ -18,7 +18,7 @@ Three phases, each capturing a host-RSS / VRAM snapshot and server timings
 
 Ends with a recipe ranking the length sweep by recall, then latency.
 
-Client only: needs a running nefon-serve with PHOTON + DFly2 loaded.
+Client only: needs a running megaslot-serve (or legacy nefon-serve) with PHOTON + DFly2 loaded.
 
     python3 tests/test_photon_adapter_eval.py --url http://127.0.0.1:8902 --out eval.json
 """
@@ -68,7 +68,7 @@ def resolve_model_id(base_url, override=None):
 
 def find_server_pid():
     try:
-        out = subprocess.check_output(["pgrep", "-f", "nefon-serve"], text=True).strip()
+        out = subprocess.check_output(["pgrep", "-f", "megaslot-serve|nefon-serve"], text=True).strip()
         pids = [int(p) for p in out.split() if p.strip()]
         return pids[0] if pids else None
     except Exception:

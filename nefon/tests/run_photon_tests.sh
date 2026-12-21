@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Run the full PHOTON test suite for nefon: C++ unit tests + Python e2e + adapter eval.
+# Run the full PHOTON test suite for MegaSlot (formerly nefon): C++ unit tests + Python e2e + adapter eval.
 #
 # Usage:
 #   tests/run_photon_tests.sh [URL] [MODEL_DIR]
-#     URL        running nefon-serve for the Python tests (default http://127.0.0.1:8902)
+#     URL        running megaslot-serve (or legacy nefon-serve) for the Python tests (default http://127.0.0.1:8902)
 #     MODEL_DIR  optional model dir for the model-backed C++ tests
-#                (default $NEFON_TEST_MODEL_DIR, skipped if unset/missing)
+#                (default $MEGASLOT_TEST_MODEL_DIR or $NEFON_TEST_MODEL_DIR, skipped if unset/missing)
 #
-# Outputs land in $NEFON_TEST_OUT (default /tmp/nefon_photon_tests).
+# Outputs land in $MEGASLOT_TEST_OUT / $NEFON_TEST_OUT (default /tmp/nefon_photon_tests).
 # Exit code: 0 = all passed, 1 = at least one failure.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUILD="${NEFON_BUILD_DIR:-$ROOT/build}"
+BUILD="${MEGASLOT_BUILD_DIR:-${NEFON_BUILD_DIR:-$ROOT/build}}"
 URL="${1:-http://127.0.0.1:8902}"
-MODEL_DIR="${2:-${NEFON_TEST_MODEL_DIR:-}}"
-OUT="${NEFON_TEST_OUT:-/tmp/nefon_photon_tests}"
+MODEL_DIR="${2:-${MEGASLOT_TEST_MODEL_DIR:-${NEFON_TEST_MODEL_DIR:-}}}"
+OUT="${MEGASLOT_TEST_OUT:-${NEFON_TEST_OUT:-/tmp/nefon_photon_tests}}"
 mkdir -p "$OUT"
 fail=0
 

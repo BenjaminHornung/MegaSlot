@@ -1,4 +1,5 @@
 #include "inkling2_weights.cuh"
+#include "env_compat.hpp"
 #include "inkling2_kernels.cuh"
 #include "gguf_loader.hpp"
 #include <cmath>
@@ -316,7 +317,7 @@ void quantize_message_gate_i8(
     StaticGpuArena& arena,
     cudaStream_t stream)
 {
-    const char* env_bf16 = std::getenv("NEFON_INK2_MG_BF16");
+    const char* env_bf16 = hf::env::get("NEFON_INK2_MG_BF16");
     if (env_bf16 && env_bf16[0] == '1') return;
     const size_t down_elems   = size_t(gate_rank) * (2 * hidden_size);
     const size_t fg_elems     = size_t(hidden_size) * gate_rank;
@@ -462,7 +463,7 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
         load_linear_bf16_or_exl3(st, lp + ".attn.wv_dv",     lw.wv,        &lw.wv_exl3,        arena, stream);
         load_linear_bf16_or_exl3(st, lp + ".attn.wo_ud",     lw.wo,        &lw.wo_exl3,        arena, stream);
         load_linear_bf16_or_exl3(st, lp + ".attn.gate_attn", lw.gate_attn, &lw.gate_attn_exl3, arena, stream);
-        if (std::getenv("NEFON_NO_Q4_DECODE") == nullptr) {
+        if (hf::env::get("NEFON_NO_Q4_DECODE") == nullptr) {
             auto make_q4_shadow = [&](const __nv_bfloat16* src_bf16, Q4Matrix& dst, int N, int K, const char* tag) {
                 if (src_bf16 == nullptr || (K & 31) != 0) return;
                 dst.w     = arena.alloc_typed<uint8_t>(size_t(N) * (K / 2), tag);
@@ -971,8 +972,8 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
         return mat;
     };
 
-    const bool use_int8_decode = (std::getenv("NEFON_NO_INT8_DECODE") == nullptr);
-    const bool use_q4_decode   = use_int8_decode && (std::getenv("NEFON_NO_Q4_DECODE") == nullptr);
+    const bool use_int8_decode = (hf::env::get("NEFON_NO_INT8_DECODE") == nullptr);
+    const bool use_q4_decode   = use_int8_decode && (hf::env::get("NEFON_NO_Q4_DECODE") == nullptr);
     if (use_q4_decode) {
         unembed_q4 = gg_quantize_bf16_to_q4("output.weight", size_t(cfg.unpadded_vocab_size), size_t(H));
         unembed    = nullptr;
@@ -1156,7 +1157,7 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
             ex.w2_amax_per_expert = true;
         } else if (w13_ti.type == uint32_t(GgmlType::Q4_0) ||
                    w13_ti.type == uint32_t(GgmlType::Q4_K) ||
-                   (std::getenv("NEFON_INK2_Q4_EXPERTS") != nullptr && ggml_row_nbytes(w13_ti.type, size_t(H)) > 0)) {
+                   (hf::env::get("NEFON_INK2_Q4_EXPERTS") != nullptr && ggml_row_nbytes(w13_ti.type, size_t(H)) > 0)) {
             lw.expert_format = ExpertFormat::Q4;
             auto m13 = gg_quantize_bf16_to_q4(b + "ffn_gate_up_exps.weight", size_t(E) * 2 * inter, size_t(H));
             auto m2  = gg_quantize_bf16_to_q4(b + "ffn_down_exps.weight", size_t(E) * H, size_t(inter));

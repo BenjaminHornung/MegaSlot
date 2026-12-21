@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "env_compat.hpp"
 #include "server_helpers.hpp"
 #include "serving_prefix_policy.hpp"
 #include "settings_registry.hpp"
@@ -133,7 +134,7 @@ static int last_user_message_index(const nlohmann::json& messages) {
 
 static inline bool prefix_diff_log_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_PREFIX_DIFF_LOG");
+        const char* s = hf::env::get("NEFON_PREFIX_DIFF_LOG");
         return s != nullptr && s[0] != '\0' && std::atoi(s) != 0;
     }();
     return enabled;
@@ -291,12 +292,12 @@ struct ThinkGdnDecayEnv {
 static const ThinkGdnDecayEnv& think_gdn_decay_env() {
     static const ThinkGdnDecayEnv env = []() {
         ThinkGdnDecayEnv e;
-        if (const char* s = std::getenv("NEFON_THINK_GDN_KAPPA")) {
+        if (const char* s = hf::env::get("NEFON_THINK_GDN_KAPPA")) {
             char* end = nullptr;
             const float v = std::strtof(s, &end);
             if (end != s && std::isfinite(v)) e.kappa = std::clamp(v, 1.0f, 3.0f);
         }
-        if (const char* s = std::getenv("NEFON_THINK_GDN_GRACE")) {
+        if (const char* s = hf::env::get("NEFON_THINK_GDN_GRACE")) {
             char* end = nullptr;
             const long v = std::strtol(s, &end, 10);
             if (end != s) e.grace = static_cast<int>(std::clamp(v, 0L, 16384L));
@@ -561,7 +562,7 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             att.source = source;
 
             // NEFON_VISION_DEBUG=1: per-attachment breakdown of the visual time.
-            const bool vdbg = std::getenv("NEFON_VISION_DEBUG") != nullptr;
+            const bool vdbg = hf::env::get("NEFON_VISION_DEBUG") != nullptr;
             const auto td0 = std::chrono::steady_clock::now();
             VideoClip clip;
             if (kind == VisualKind::Image) {

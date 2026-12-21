@@ -1,4 +1,5 @@
 #include "nemochonk_moe_pool.cuh"
+#include "env_compat.hpp"
 #include "arena_allocator.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "nemochonk_mxfp4_cpu.hpp"
@@ -51,7 +52,7 @@ void parallel_host_for(int n, int max_threads, Fn&& fn) {
 }
 
 inline bool parse_bool_env(const char* name, bool default_val) noexcept {
-    const char* s = std::getenv(name);
+    const char* s = hf::env::get(name);
     if (!s || !s[0]) return default_val;
     if (std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0 ||
         std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0) {
@@ -277,7 +278,7 @@ void partition_verify_misses_readonly(
 }
 
 inline bool allow_thp_env() noexcept {
-    const char* s = std::getenv("NEFON_ALLOW_THP");
+    const char* s = hf::env::get("NEFON_ALLOW_THP");
     return (s != nullptr && std::strcmp(s, "1") == 0);
 }
 
@@ -6809,12 +6810,12 @@ void NemoChonkMoePool::init(
     release();
     hot_file_ = hot_file;
     if (hot_file_.empty()) {
-        if (const char* hf_env = std::getenv("NEFON_NEMOCHONK_HOT_FILE"); hf_env && hf_env[0] != '\0') {
+        if (const char* hf_env = hf::env::get("NEFON_NEMOCHONK_HOT_FILE"); hf_env && hf_env[0] != '\0') {
             hot_file_ = hf_env;
         }
     }
     hot_half_life_ = 48.0f;
-    if (const char* hl_env = std::getenv("NEFON_NEMOCHONK_XC_HALF"); hl_env && hl_env[0] != '\0') {
+    if (const char* hl_env = hf::env::get("NEFON_NEMOCHONK_XC_HALF"); hl_env && hl_env[0] != '\0') {
         const float v = std::strtof(hl_env, nullptr);
         if (std::isfinite(v) && v >= 1.0f && v <= 10000.0f) hot_half_life_ = v;
     }
@@ -6836,7 +6837,7 @@ void NemoChonkMoePool::init(
     async_dma_promote_     = parse_bool_env("NEFON_NEMOCHONK_ASYNC_DMA_PROMOTE", true);
     async_verify_dispatch_ = parse_bool_env("NEFON_NEMOCHONK_ASYNC_VERIFY_DISPATCH", true);
     cpu_miss_cap_ = DEFAULT_CPU_MISS_CAP;
-    if (const char* cap_env = std::getenv("NEFON_NEMOCHONK_CPU_MISS_CAP")) {
+    if (const char* cap_env = hf::env::get("NEFON_NEMOCHONK_CPU_MISS_CAP")) {
         if (cap_env[0] != '\0') {
             char* end = nullptr;
             const long v = std::strtol(cap_env, &end, 10);
@@ -6847,7 +6848,7 @@ void NemoChonkMoePool::init(
     }
 
     auto parse_nonneg_env = [](const char* name) -> float {
-        const char* s = std::getenv(name);
+        const char* s = hf::env::get(name);
         if (!s || !s[0]) return 0.0f;
         char* end = nullptr;
         const float v = std::strtof(s, &end);
@@ -6856,8 +6857,8 @@ void NemoChonkMoePool::init(
     };
     s2_redirect_thresh_ = parse_nonneg_env("NEFON_NEMOCHONK_S2_REDIRECT");
     tail_skip_thresh_   = parse_nonneg_env("NEFON_NEMOCHONK_TAIL_SKIP");
-    const char* ev = std::getenv("NEFON_NEMOCHONK_MOE_EVICT");
-    if (!ev || !ev[0]) ev = std::getenv("NEFON_NEMOCHONK_EVICT");
+    const char* ev = hf::env::get("NEFON_NEMOCHONK_MOE_EVICT");
+    if (!ev || !ev[0]) ev = hf::env::get("NEFON_NEMOCHONK_EVICT");
     if (ev && ev[0]) {
         use_pure_lru_ = (std::strcmp(ev, "pure_lru") == 0);
     }
@@ -7089,7 +7090,7 @@ void NemoChonkMoePool::init(
         const size_t reserve = 8ULL << 30;
         ram_budget_bytes = (avail > reserve) ? (avail - reserve) : (4ULL << 30);
     }
-    if (std::getenv("NEFON_NEMOCHONK_NO_RAM_CACHE") != nullptr) {
+    if (hf::env::get("NEFON_NEMOCHONK_NO_RAM_CACHE") != nullptr) {
         ram_budget_bytes = 0;
     }
     ram_budget_bytes_ = std::min(ram_budget_bytes, total_moe_bytes);
@@ -7098,16 +7099,16 @@ void NemoChonkMoePool::init(
 
     int first_unpinned_layer = 0;
     std::vector<std::pair<uintptr_t, uintptr_t>> pin_iv;
-    const bool enable_prefetch = (ram_budget_bytes_ > 0 && std::getenv("NEFON_NEMOCHONK_NO_PREFETCH") == nullptr);
+    const bool enable_prefetch = (ram_budget_bytes_ > 0 && hf::env::get("NEFON_NEMOCHONK_NO_PREFETCH") == nullptr);
     int dev = 0;
     cudaDeviceProp prop{};
     const bool is_discrete = (cudaGetDevice(&dev) == cudaSuccess &&
                               cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                               prop.integrated == 0);
-    const char* pin_env = std::getenv("NEFON_NEMOCHONK_PIN_MMAP");
+    const char* pin_env = hf::env::get("NEFON_NEMOCHONK_PIN_MMAP");
     const bool force_sync_pin = (pin_env != nullptr && std::strcmp(pin_env, "sync") == 0);
     const bool want_pin_mmap = enable_prefetch && is_discrete &&
-        (std::getenv("NEFON_NEMOCHONK_NO_PIN_MMAP") == nullptr) &&
+        (hf::env::get("NEFON_NEMOCHONK_NO_PIN_MMAP") == nullptr) &&
         (pin_env == nullptr || (std::strcmp(pin_env, "0") != 0 && std::strcmp(pin_env, "off") != 0));
 #if defined(__HIP_PLATFORM_AMD__)
     size_t gtt_cap = size_t(22ULL << 30);
@@ -7185,7 +7186,7 @@ void NemoChonkMoePool::init(
     std::vector<int> layer_slots = layer_min_slots;
     const double frac = (total_moe_bytes > 0) ? std::min(1.0, double(tier0_budget) / double(total_moe_bytes)) : 1.0;
     const bool bias_unpinned = (first_unpinned_layer > 0 && first_unpinned_layer < num_layers &&
-                                std::getenv("NEFON_NEMOCHONK_UNIFORM_VRAM") == nullptr);
+                                hf::env::get("NEFON_NEMOCHONK_UNIFORM_VRAM") == nullptr);
     if (bias_unpinned) {
         size_t used = 0;
         for (int l = 0; l < num_layers; ++l) {
@@ -7396,7 +7397,7 @@ void NemoChonkMoePool::init(
     }
 
     // Optional explicit pinned host pool (if NEFON_NEMOCHONK_HOST_POOL=1 and fits ram_budget_bytes_)
-    if (std::getenv("NEFON_NEMOCHONK_HOST_POOL") != nullptr && ram_budget_bytes_ > 0) {
+    if (hf::env::get("NEFON_NEMOCHONK_HOST_POOL") != nullptr && ram_budget_bytes_ > 0) {
         size_t host_acc = 0;
         for (int l = 0; l < num_layers; ++l) {
             auto& ld = layers_[l];
@@ -7433,7 +7434,7 @@ void NemoChonkMoePool::init(
     const bool is_discrete_gpu = (cudaGetDevice(&cpu_dev) == cudaSuccess &&
                                   cudaGetDeviceProperties(&cpu_prop, cpu_dev) == cudaSuccess &&
                                   cpu_prop.integrated == 0);
-    const char* cm_env = std::getenv("NEFON_NEMOCHONK_CPU_MISS");
+    const char* cm_env = hf::env::get("NEFON_NEMOCHONK_CPU_MISS");
     if (cm_env != nullptr) {
         cpu_miss_enabled_ = (std::strcmp(cm_env, "0") != 0 && std::strcmp(cm_env, "off") != 0);
     } else {
@@ -7446,7 +7447,7 @@ void NemoChonkMoePool::init(
         h_inter_cpu_.resize(16 * size_t(max_ff_dim_));
         start_cpu_pool();
 
-        const char* cvm_env = std::getenv("NEFON_NEMOCHONK_CPU_VERIFY_MISS");
+        const char* cvm_env = hf::env::get("NEFON_NEMOCHONK_CPU_VERIFY_MISS");
         bool want_cpu_verify = true;
         if (cvm_env != nullptr && cvm_env[0] != '\0') {
             want_cpu_verify = (std::strcmp(cvm_env, "0") != 0 &&
@@ -7479,7 +7480,7 @@ void NemoChonkMoePool::init(
     stats_.total_experts = total_experts_all;
     stats_.vram_slots = total_vram_slots;
 
-    if (ram_budget_bytes_ > 0 && std::getenv("NEFON_NEMOCHONK_NO_PREFETCH") == nullptr &&
+    if (ram_budget_bytes_ > 0 && hf::env::get("NEFON_NEMOCHONK_NO_PREFETCH") == nullptr &&
         pinned_host_slabs_.empty()) {
         const size_t budget = ram_budget_bytes_;
         size_t pinned_total = 0;
@@ -8798,12 +8799,12 @@ void NemoChonkMoePool::init_exl3(
     exl3_mode_ = true;
     {
         bool grouped_pf = true;
-        if (const char* env = std::getenv("NEFON_EXL3_PREFILL_GROUPED"); env && env[0]) {
+        if (const char* env = hf::env::get("NEFON_EXL3_PREFILL_GROUPED"); env && env[0]) {
             grouped_pf = (env[0] != '0' && env[0] != 'n' && env[0] != 'N' && env[0] != 'f' && env[0] != 'F');
         }
         exl3_prefill_grouped_ = grouped_pf;
         int wmma_pf = 1;
-        if (const char* env = std::getenv("NEFON_EXL3_PREFILL_WMMA"); env && env[0]) {
+        if (const char* env = hf::env::get("NEFON_EXL3_PREFILL_WMMA"); env && env[0]) {
             if (env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F') wmma_pf = 0;
             else if (env[0] == '2') wmma_pf = 2;
             else wmma_pf = 1;
@@ -9194,12 +9195,12 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     exl3_mode_ = true;
     {
         bool grouped_pf = true;
-        if (const char* env = std::getenv("NEFON_EXL3_PREFILL_GROUPED"); env && env[0]) {
+        if (const char* env = hf::env::get("NEFON_EXL3_PREFILL_GROUPED"); env && env[0]) {
             grouped_pf = (env[0] != '0' && env[0] != 'n' && env[0] != 'N' && env[0] != 'f' && env[0] != 'F');
         }
         exl3_prefill_grouped_ = grouped_pf;
         int wmma_pf = 1;
-        if (const char* env = std::getenv("NEFON_EXL3_PREFILL_WMMA"); env && env[0]) {
+        if (const char* env = hf::env::get("NEFON_EXL3_PREFILL_WMMA"); env && env[0]) {
             if (env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F') wmma_pf = 0;
             else if (env[0] == '2') wmma_pf = 2;
             else wmma_pf = 1;
@@ -9302,11 +9303,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
 
     // Optional runtime k_grid2 override for tuning sweeps (defaults: 8 for M=1, 4 for M>1)
     static const int env_kg2_m1 = []() {
-        if (const char* s = std::getenv("NEFON_EXL3_KG2_M1"); s && s[0]) return std::clamp(std::atoi(s), 1, 16);
+        if (const char* s = hf::env::get("NEFON_EXL3_KG2_M1"); s && s[0]) return std::clamp(std::atoi(s), 1, 16);
         return 8;
     }();
     static const int env_kg2_mb = []() {
-        if (const char* s = std::getenv("NEFON_EXL3_KG2_MB"); s && s[0]) return std::clamp(std::atoi(s), 1, 16);
+        if (const char* s = hf::env::get("NEFON_EXL3_KG2_MB"); s && s[0]) return std::clamp(std::atoi(s), 1, 16);
         return 4;
     }();
 
@@ -9761,7 +9762,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
     const int w12_mode = pick_bits_mode(static_cast<uint16_t>(ld.exl3_w1_bits_mask | ld.exl3_w2_bits_mask));
 
     static const int env_kg2_pf = []() {
-        if (const char* s = std::getenv("NEFON_EXL3_KG2_PREFILL"); s && s[0]) {
+        if (const char* s = hf::env::get("NEFON_EXL3_KG2_PREFILL"); s && s[0]) {
             return std::clamp(std::atoi(s), 1, 8);
         }
         return 0;

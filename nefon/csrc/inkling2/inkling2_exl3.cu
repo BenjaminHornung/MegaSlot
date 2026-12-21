@@ -1,4 +1,5 @@
 #include "inkling2_kernels.cuh"
+#include "env_compat.hpp"
 #include "inkling2_moe.cuh"
 #include "arena_allocator.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
@@ -2225,7 +2226,7 @@ void launch_exl3_embed_dequant_bf16(
 
 static inline std::pair<int, int> get_ink2_exl3_m1_kgrid() {
     static std::pair<int, int> cached = []() -> std::pair<int, int> {
-        if (const char* env = std::getenv("NEFON_INK2_MOE_SPLITK"); env && env[0]) {
+        if (const char* env = hf::env::get("NEFON_INK2_MOE_SPLITK"); env && env[0]) {
             int v = std::atoi(env);
             if (v >= 1 && v <= 8) return {v, v};
         }

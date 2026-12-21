@@ -1,4 +1,5 @@
 #include "inkling2_moe.cuh"
+#include "env_compat.hpp"
 #include "nvfp4_mxfp8.cuh"
 #include <cmath>
 #include <cstdio>
@@ -1351,7 +1352,7 @@ void launch_moe_nvfp4_bf16(
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (num_tokens >= 16) {
-            static const bool kMoeProf = (std::getenv("NEFON_INK2_MOE_PROF") != nullptr);
+            static const bool kMoeProf = (hf::env::get("NEFON_INK2_MOE_PROF") != nullptr);
             static int s_moe_prof_cnt = 0;
             const bool do_prof = kMoeProf && num_tokens >= 256 && ((s_moe_prof_cnt++ % 48) == 10);
             cudaEvent_t ev0, ev1, ev2, ev3;

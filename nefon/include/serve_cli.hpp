@@ -12,6 +12,7 @@
 #if defined(_WIN32)
 #include "win_compat.hpp"
 #endif
+#include "env_compat.hpp"
 
 namespace hf {
 
@@ -70,12 +71,14 @@ struct ServeCliOptions {
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     auto set_i = [](const char* k, int v) {
         std::string s = std::to_string(v);
-        setenv(k, s.c_str(), 1);
+        if (hf::env::is_legacy_name(k)) hf::env::set(k, s.c_str());
+        else setenv(k, s.c_str(), 1);
     };
     auto set_f = [](const char* k, float v) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%.4g", static_cast<double>(v));
-        setenv(k, buf, 1);
+        if (hf::env::is_legacy_name(k)) hf::env::set(k, buf);
+        else setenv(k, buf, 1);
     };
 
     // 1. Apply high-level profile presets first (explicit individual flags override these below)
@@ -84,7 +87,7 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
         setenv("HF_EXL3_CUBLAS", "0", 1);
         setenv("HF_MOE_FUSED_GATHER", "0", 1);
         setenv("HF_PHOTON_DSA", "0", 1);
-        unsetenv("NEFON_INK2_PHOTON");
+        hf::env::unset("NEFON_INK2_PHOTON");
     } else if (opt.prefill_profile == "lossless") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
@@ -92,9 +95,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
         setenv("HF_MOE_TILE_M", "32", 1);
 #endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
-        unsetenv("NEFON_INK2_PHOTON");
+        hf::env::unset("NEFON_INK2_PHOTON");
     } else if (opt.prefill_profile == "photon") {
-        setenv("NEFON_INK2_PHOTON", "1", 1);
+        hf::env::set("NEFON_INK2_PHOTON", "1");
     } else if (opt.prefill_profile == "photon-dsa") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
@@ -103,7 +106,7 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
 #endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         setenv("HF_PHOTON_DSA", "1", 1);
-        setenv("NEFON_INK2_PHOTON", "1", 1);
+        hf::env::set("NEFON_INK2_PHOTON", "1");
     } else if (opt.prefill_profile == "photon-dsa-fast") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
@@ -117,7 +120,7 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
         setenv("HF_PHOTON_DSA_TURN_BUDGET", "72", 1);
         setenv("HF_PHOTON_DSA_MAX_COH", "2", 1);
         setenv("HF_PHOTON_COMP_BIAS", "2.0", 1);
-        setenv("NEFON_INK2_PHOTON", "1", 1);
+        hf::env::set("NEFON_INK2_PHOTON", "1");
     }
     if (opt.photon_threshold_explicit) {
         set_i("NEFON_INK2_PHOTON_THRESHOLD", opt.ecfg.photon_threshold);
@@ -141,20 +144,20 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (opt.photon_dsa_debug > 0)       setenv("HF_PHOTON_DSA_DEBUG", "1", 1);
     else if (opt.photon_dsa_debug == 0) unsetenv("HF_PHOTON_DSA_DEBUG");
     if (!opt.ecfg.kv_cache_mode.empty() && opt.ecfg.kv_cache_mode != "int8") {
-        setenv("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str(), 1);
+        hf::env::set("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str());
     }
 
     // 3. PolyStrata draft-head upgrades (curated draft vocabulary + compact Q4_0 head).
     if (!opt.draft_vocab_file.empty()) {
-        setenv("NEFON_DRAFT_VOCAB_FILE", opt.draft_vocab_file.c_str(), 1);
+        hf::env::set("NEFON_DRAFT_VOCAB_FILE", opt.draft_vocab_file.c_str());
     }
     if (opt.draft_head_q4 >= 0)         set_i("NEFON_DRAFT_HEAD_Q4", opt.draft_head_q4);
     if (opt.draft_head_q4_rows > 0)     set_i("NEFON_DRAFT_HEAD_Q4_ROWS", opt.draft_head_q4_rows);
     if (!opt.hot_file.empty()) {
-        setenv("NEFON_NEMOCHONK_HOT_FILE", opt.hot_file.c_str(), 1);
+        hf::env::set("NEFON_NEMOCHONK_HOT_FILE", opt.hot_file.c_str());
     }
     if (!opt.runtime_lora_spec.empty()) {
-        setenv("NEFON_NEMOCHONK_LORA_RUNTIME", opt.runtime_lora_spec.c_str(), 1);
+        hf::env::set("NEFON_NEMOCHONK_LORA_RUNTIME", opt.runtime_lora_spec.c_str());
     }
     if (opt.dsa_kv_host >= 0) {
         set_i("NEFON_NEMOCHONK_KV_HOST", opt.dsa_kv_host);
@@ -210,8 +213,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
         else if (a == "--min-vram") opt.ecfg.min_vram = true;
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
-        // Multi-slot batch-MTP speculative lane (needs --mtp; NEFON_BATCH_MTP=1 is the env form).
-        else if (a == "--batch-mtp") { opt.ecfg.batch_mtp = true; setenv("NEFON_BATCH_MTP", "1", 1); }
+        // Multi-slot batch-MTP speculative lane (needs --mtp; MEGASLOT_BATCH_MTP=1, legacy NEFON_BATCH_MTP=1).
+        else if (a == "--batch-mtp") { opt.ecfg.batch_mtp = true; hf::env::set("NEFON_BATCH_MTP", "1"); }
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
@@ -498,7 +501,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
 }
 
 inline void print_serve_usage() {
-    std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
+    std::printf("Usage: megaslot-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
@@ -518,14 +521,14 @@ inline void print_serve_usage() {
                 "[--mtp-think-exit-prob <float>] [--entropy-think-exit <float>] [--think-exit-min-tokens <N>] [--entropy-think-exit-steps <N>] [--session-resume]\n"
                 "       Runtime conditional decensoring (NemoChonk): [--decensor <map_dir_or_safetensors>] "
                 "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
-                "       Expert cache persistence (NemoChonk): [--hot-file <path> (= NEFON_NEMOCHONK_HOT_FILE)]\n"
-                "       Long-context VRAM savings (NemoChonk): [--dsa-kv-host | --no-dsa-kv-host (= NEFON_NEMOCHONK_KV_HOST)]\n"
+                "       Expert cache persistence (NemoChonk): [--hot-file <path> (= MEGASLOT_NEMOCHONK_HOT_FILE)]\n"
+                "       Long-context VRAM savings (NemoChonk): [--dsa-kv-host | --no-dsa-kv-host (= MEGASLOT_NEMOCHONK_KV_HOST)]\n"
                 "       2-Tier .clm Sidecar (NemoChonk): [--clm-path <path>] [--clm-cold-path <path>] "
                 "[--clm-spec | --no-clm-spec] [--clm-residual]\n"
                 "       Draft LM-head (PolyStrata, opt-in; the exact target output.weight is never modified):\n"
-                "       [--draft-vocab-file <draft_vocab.bin> (= NEFON_DRAFT_VOCAB_FILE)] "
-                "[--draft-head-q4 (= NEFON_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"
-                "       [--dump-settings] prints the NEFON_* settings registry as JSON and exits\n"
+                "       [--draft-vocab-file <draft_vocab.bin> (= MEGASLOT_DRAFT_VOCAB_FILE)] "
+                "[--draft-head-q4 (= MEGASLOT_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"
+                "       [--dump-settings] prints the MEGASLOT_*/NEFON_* settings registry as JSON and exits\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 // ============================================================================
 // KVarN: Variance-Normalized KV-Cache Quantization (huawei-csl/KVarN, arXiv:2606.03458)
 //
@@ -66,7 +68,7 @@ inline bool parse_kvarn_mode(const std::string& s, KVarNMode& out) {
 inline bool kvarn_pp_scale_enabled(int override_val = -1) {
     if (override_val >= 0) return override_val != 0;
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_KVARN_PP_SCALE");
+        const char* s = hf::env::get("NEFON_KVARN_PP_SCALE");
         return s ? (std::atoi(s) != 0) : true;
     }();
     return enabled;

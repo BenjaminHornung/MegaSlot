@@ -15,6 +15,7 @@
 #include "nemochonk_engine.hpp"
 #include "nemochonk_http_server.hpp"
 #include "tekken_tokenizer.hpp"
+#include "env_compat.hpp"
 
 #include <algorithm>
 #include <csignal>
@@ -50,7 +51,7 @@ static void on_signal(int sig) {
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
 static void rocm_wsl_gpu_wakeup(int device_id) noexcept {
-    if (std::getenv("NEFON_NO_HIP_WAKEUP") != nullptr) return;
+    if (hf::env::get("NEFON_NO_HIP_WAKEUP") != nullptr) return;
     if (access("/dev/dxg", F_OK) != 0) return;
     const pid_t pid = fork();
     if (pid == 0) {
@@ -81,7 +82,7 @@ int main(int argc, char** argv) {
     }
 
     if (opt.show_version) {
-        std::printf("nefon-serve %s\n", NEFON_VERSION);
+        std::printf("megaslot-serve %s\n", MEGASLOT_VERSION);
         return 0;
     }
     if (opt.show_help) {
@@ -96,7 +97,7 @@ int main(int argc, char** argv) {
     // engine will read.
     apply_serve_cli_env(opt);
 
-    // ---- central NEFON_* settings registry -------------------------------------------
+    // ---- central MEGASLOT_*/NEFON_* settings registry --------------------------------
     // Catches the three failure modes plain getenv() cannot: a typo'd flag name, a value
     // that does not parse (silently 0 for atoi()), and mutually exclusive switches.
     const settings::Report settings_report = settings::validate_env();
@@ -107,7 +108,7 @@ int main(int argc, char** argv) {
     std::fputs(settings::banner(settings_report).c_str(), stderr);
     if (!settings_report.errors.empty()) {
         std::fprintf(stderr,
-                     "Error: %zu invalid NEFON_* setting(s) above; unset or fix them.\n",
+                     "Error: %zu invalid MEGASLOT_*/NEFON_* setting(s) above; unset or fix them.\n",
                      settings_report.errors.size());
         return 1;
     }
@@ -185,7 +186,7 @@ int main(int argc, char** argv) {
             if constexpr (requires { nopt.runtime_lora_spec = opt.runtime_lora_spec; }) {
                 nopt.runtime_lora_spec = opt.runtime_lora_spec;
                 if (nopt.runtime_lora_spec.empty()) {
-                    if (const char* env_rt = std::getenv("NEFON_NEMOCHONK_LORA_RUNTIME"); env_rt && env_rt[0] != '\0') {
+                    if (const char* env_rt = hf::env::get("NEFON_NEMOCHONK_LORA_RUNTIME"); env_rt && env_rt[0] != '\0') {
                         nopt.runtime_lora_spec = env_rt;
                     }
                 }
@@ -398,7 +399,7 @@ int main(int argc, char** argv) {
                     if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
                     return p;
                 }
-                if (const char* env_df2 = std::getenv("NEFON_INK2_DFLASH2"); env_df2 && env_df2[0] != '\0') {
+                if (const char* env_df2 = hf::env::get("NEFON_INK2_DFLASH2"); env_df2 && env_df2[0] != '\0') {
                     std::string p(env_df2);
                     if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
                     return p;
@@ -414,7 +415,7 @@ int main(int argc, char** argv) {
                 kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
                 (void)kvarn::parse_kvarn_mode(opt.ecfg.kv_cache_mode, kv_mode);
                 if (kv_mode == kvarn::KVarNMode::OFF) {
-                    if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+                    if (const char* env_kv = hf::env::get("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
                         (void)kvarn::parse_kvarn_mode(env_kv, kv_mode);
                     }
                 }
@@ -453,8 +454,8 @@ int main(int argc, char** argv) {
                         weights_est = std::max<size_t>(size_t(st_bytes * 112 / 100), 1ULL << 30);
                     }
                 }
-                const bool bf16_kv = (std::getenv("NEFON_INK2_BF16_KV") != nullptr &&
-                                      std::getenv("NEFON_INK2_BF16_KV")[0] == '1');
+                const bool bf16_kv = (hf::env::get("NEFON_INK2_BF16_KV") != nullptr &&
+                                      hf::env::get("NEFON_INK2_BF16_KV")[0] == '1');
                 if (bf16_kv) iopt.kvarn_mode = kvarn::KVarNMode::OFF;
                 const size_t bytes_per_tok = bf16_kv ? (18ULL * 1024)
                     : (iopt.kvarn_mode == kvarn::KVarNMode::K4V2) ? (18ULL * 224)
@@ -463,7 +464,7 @@ int main(int argc, char** argv) {
                 const size_t kv_est = size_t(iopt.max_seq_len) * bytes_per_tok;
                 int est_batch = iopt.max_batch_slots;
                 if (est_batch == 0) {
-                    if (const char* env_mb = std::getenv("NEFON_MAX_BATCH"); env_mb && env_mb[0]) {
+                    if (const char* env_mb = hf::env::get("NEFON_MAX_BATCH"); env_mb && env_mb[0]) {
                         est_batch = std::atoi(env_mb);
                     } else {
                         cudaDeviceProp p_est{};
@@ -476,10 +477,10 @@ int main(int argc, char** argv) {
                 const bool has_embedded_dspark =
                     (!is_gguf && inkling2::DSparkDrafter::has_embedded_safetensors(resolved_model));
                 size_t drafter_est = 0;
-                if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&
+                if (hf::env::get("NEFON_NO_DFLASH2") == nullptr &&
                     std::filesystem::exists(df2_path, ec)) {
                     drafter_est = 640ULL << 20;
-                } else if (std::getenv("NEFON_NO_DSPARK") == nullptr &&
+                } else if (hf::env::get("NEFON_NO_DSPARK") == nullptr &&
                            (std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec) ||
                             has_embedded_dspark)) {
                     drafter_est = 1280ULL << 20;
@@ -498,8 +499,8 @@ int main(int argc, char** argv) {
             (void)cudaGetDeviceProperties(&prop, iopt.device_id);
             const bool is_igpu = (prop.integrated != 0);
             {
-                const bool want_df2 = (std::getenv("NEFON_NO_DFLASH2") == nullptr) &&
-                                      (std::getenv("NEFON_DSPARK") == nullptr);
+                const bool want_df2 = (hf::env::get("NEFON_NO_DFLASH2") == nullptr) &&
+                                      (hf::env::get("NEFON_DSPARK") == nullptr);
                 if (want_df2 && std::filesystem::exists(df2_path)) {
                     dflash2.init(df2_path, engine);
                     engine.enable_tap_capture(true);
@@ -508,8 +509,8 @@ int main(int argc, char** argv) {
                     });
                     dflash2_ptr = &dflash2;
                 } else {
-                    const bool force_on  = (std::getenv("NEFON_DSPARK") != nullptr);
-                    const bool force_off = (std::getenv("NEFON_NO_DSPARK") != nullptr);
+                    const bool force_on  = (hf::env::get("NEFON_DSPARK") != nullptr);
+                    const bool force_off = (hf::env::get("NEFON_NO_DSPARK") != nullptr);
                     const bool want_dspark = force_on || (!force_off && !is_igpu);
                     const std::string dspark_gguf = tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf";
                     const std::string dspark_path =

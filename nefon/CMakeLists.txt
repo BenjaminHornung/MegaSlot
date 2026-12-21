@@ -1,16 +1,22 @@
 cmake_minimum_required(VERSION 3.24)
-option(NEFON_USE_HIP "Build Nefon with AMD ROCm/HIP backend instead of CUDA" OFF)
+option(MEGASLOT_USE_HIP "Build MegaSlot with AMD ROCm/HIP backend instead of CUDA" OFF)
+option(NEFON_USE_HIP "Deprecated alias for MEGASLOT_USE_HIP" OFF)
+if(MEGASLOT_USE_HIP)
+    set(NEFON_USE_HIP ON)
+elseif(NEFON_USE_HIP)
+    set(MEGASLOT_USE_HIP ON)
+endif()
 
 if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.28 LANGUAGES C CXX HIP)
+    project(megaslot VERSION 0.4.28 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.28 LANGUAGES C CXX CUDA)
+    project(megaslot VERSION 0.4.28 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -128,6 +134,7 @@ endif()
 
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
 target_compile_definitions(nefon_core PUBLIC NEFON_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(nefon_core PUBLIC MEGASLOT_VERSION="${PROJECT_VERSION}")
 if(LIBCURL_FOUND)
     target_compile_definitions(nefon_core PUBLIC NEFON_HAS_CURL=1)
     target_include_directories(nefon_core PUBLIC ${LIBCURL_INCLUDE_DIRS})
@@ -165,22 +172,38 @@ else()
     )
 endif()
 
-add_executable(nefon-serve csrc/server/main_serve.cpp)
-target_link_libraries(nefon-serve PRIVATE nefon_core)
+add_executable(megaslot-serve csrc/server/main_serve.cpp)
+target_link_libraries(megaslot-serve PRIVATE nefon_core)
+add_custom_command(TARGET megaslot-serve POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:megaslot-serve>"
+            "$<TARGET_FILE_DIR:megaslot-serve>/nefon-serve${CMAKE_EXECUTABLE_SUFFIX}"
+    COMMENT "Installing backward-compatible nefon-serve launcher copy")
 
-add_executable(nefon-lsa-dump csrc/tools/lsa_dump.cpp)
-target_link_libraries(nefon-lsa-dump PRIVATE nefon_core)
+add_executable(megaslot-lsa-dump csrc/tools/lsa_dump.cpp)
+target_link_libraries(megaslot-lsa-dump PRIVATE nefon_core)
+add_custom_command(TARGET megaslot-lsa-dump POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:megaslot-lsa-dump>"
+            "$<TARGET_FILE_DIR:megaslot-lsa-dump>/nefon-lsa-dump${CMAKE_EXECUTABLE_SUFFIX}"
+    COMMENT "Installing backward-compatible nefon-lsa-dump launcher copy")
 
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
-#   NEFON_TEST_MODEL_DIR: when set, the model-backed tests are registered as well
+#   NEFON_TEST_MODEL_DIR / MEGASLOT_TEST_MODEL_DIR: when set, model-backed tests are registered
 #   (they also need the PHOTON / DFly2 adapters, see the test file headers).
-#   tests/test_photon_prefix_e2e.py is a client for a running nefon-serve and is run
+#   tests/test_photon_prefix_e2e.py is a client for a running megaslot-serve (or the
+#   backward-compatible nefon-serve copy) and is run
 #   by hand: python3 tests/test_photon_prefix_e2e.py --url http://127.0.0.1:8902
 # ---------------------------------------------------------------------------
 include(CTest)
 set(NEFON_TEST_MODEL_DIR "" CACHE PATH
     "Qwen4-35B-A3B EXL3 model directory; when set, model-backed tests are registered in ctest")
+set(MEGASLOT_TEST_MODEL_DIR "" CACHE PATH
+    "MegaSlot alias for NEFON_TEST_MODEL_DIR; when set, model-backed tests are registered in ctest")
+if(MEGASLOT_TEST_MODEL_DIR AND NOT NEFON_TEST_MODEL_DIR)
+    set(NEFON_TEST_MODEL_DIR "${MEGASLOT_TEST_MODEL_DIR}")
+endif()
 if(BUILD_TESTING)
     if(NEFON_USE_HIP)
         set_source_files_properties(
@@ -563,7 +586,7 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-option(NEFON_BUILD_TESTS "Build Nefon GPU primitive parity tests" OFF)
+option(NEFON_BUILD_TESTS "Build MegaSlot GPU primitive parity tests" OFF)
 if(NEFON_BUILD_TESTS)
     if(NEFON_USE_HIP)
         set_source_files_properties(tests/test_hip_primitives.cu PROPERTIES LANGUAGE HIP)

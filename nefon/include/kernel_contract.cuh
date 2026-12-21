@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_compat.hpp"
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -25,12 +27,12 @@ inline bool nefon_nontemporal_weight_loads(int M, int nt_override = -1) {
     if (nt_override >= 0) return nt_override != 0;
 #if defined(__HIP_PLATFORM_AMD__)
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_HIP_NONTEMPORAL_W");
+        const char* s = hf::env::get("NEFON_HIP_NONTEMPORAL_W");
         if (!s || !*s) return true;
         return std::atoi(s) != 0;
     }();
     static const int max_m = []() {
-        const char* s = std::getenv("NEFON_HIP_NONTEMPORAL_MAX_M");
+        const char* s = hf::env::get("NEFON_HIP_NONTEMPORAL_MAX_M");
         if (!s || !*s) return 7;
         int v = std::atoi(s);
         return v < 1 ? 1 : (v > 8 ? 8 : v);
@@ -38,7 +40,7 @@ inline bool nefon_nontemporal_weight_loads(int M, int nt_override = -1) {
     return enabled && M <= max_m;
 #else
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_CUDA_NONTEMPORAL_W");
+        const char* s = hf::env::get("NEFON_CUDA_NONTEMPORAL_W");
         if (!s || !*s) return false;
         return std::atoi(s) != 0;
     }();
@@ -97,7 +99,7 @@ struct DualSlotRecurrentState {
 // ============================================================================
 inline bool qsa_idx_int8_enabled() {
     static const bool enabled = []() {
-        const char* s = std::getenv("NEFON_QSA_IDX_INT8");
+        const char* s = hf::env::get("NEFON_QSA_IDX_INT8");
         return s != nullptr && *s != '\0' && std::atoi(s) != 0;
     }();
     return enabled;

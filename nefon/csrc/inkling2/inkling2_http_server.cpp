@@ -1,4 +1,5 @@
 #include "inkling2_http_server.hpp"
+#include "env_compat.hpp"
 #include "web_tools.hpp"
 #include <algorithm>
 #include <chrono>
@@ -923,15 +924,15 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
     const std::string& prompt_text,
     float* logits_out)
 {
-    const bool allow_cache = (std::getenv("NEFON_NO_PREFIX_CACHE") == nullptr);
-    const bool use_photon  = use_photon_ || (std::getenv("NEFON_INK2_PHOTON") != nullptr);
+    const bool allow_cache = (hf::env::get("NEFON_NO_PREFIX_CACHE") == nullptr);
+    const bool use_photon  = use_photon_ || (hf::env::get("NEFON_INK2_PHOTON") != nullptr);
     size_t photon_thresh = 4096;
-    if (const char* th_env = std::getenv("NEFON_INK2_PHOTON_THRESHOLD")) {
+    if (const char* th_env = hf::env::get("NEFON_INK2_PHOTON_THRESHOLD")) {
         int v = std::atoi(th_env);
         if (v >= 1024) photon_thresh = size_t(v);
     }
     size_t photon_refresh_spans = 4;
-    if (const char* rs_env = std::getenv("NEFON_INK2_PHOTON_REFRESH_SPANS")) {
+    if (const char* rs_env = hf::env::get("NEFON_INK2_PHOTON_REFRESH_SPANS")) {
         int v = std::atoi(rs_env);
         photon_refresh_spans = (v <= 0) ? 0 : size_t(std::min(v, 16));
     }
@@ -1695,7 +1696,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         int32_t branch_b_tok = -1;
         bool dspark_used = false;
         bool dspark_used_stoch = false;
-        const bool dec_prof = (std::getenv("NEFON_INK2_DEC_PROF") != nullptr && res.spec_steps < 5);
+        const bool dec_prof = (hf::env::get("NEFON_INK2_DEC_PROF") != nullptr && res.spec_steps < 5);
         const auto td0 = dec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (use_spec) {
             int max_d = std::min(7, max_tokens - int(res.gen_ids.size()));
@@ -1727,7 +1728,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     n_draft = ng;
                     dspark_cooldown = 0;
                     dspark_low_streak = 0;
-                } else if (params.temperature > 0.35f && std::getenv("NEFON_DSPARK_STOCH_ALL") == nullptr) {
+                } else if (params.temperature > 0.35f && hf::env::get("NEFON_DSPARK_STOCH_ALL") == nullptr) {
                     // High-temperature creative spans have < 2.0 expected acceptance on 3-layer D-Spark;
                     // use zero-cost n-gram drafting so M=1 throughput never regresses.
                     if (ng >= 3) n_draft = ng;
@@ -1754,7 +1755,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                         for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
                         // Optimal-fork 1-token Branch B inside ONE 16x16x16 BF16 WMMA tile (K <= 9):
                         static const bool ink2_tree_en = []() {
-                            const char* s = std::getenv("NEFON_INK2_TREE");
+                            const char* s = hf::env::get("NEFON_INK2_TREE");
                             if (s) return std::atoi(s) != 0;
                             return (Inkling2Engine::MAX_VERIFY_K >= 9);
                         }();
@@ -2012,7 +2013,7 @@ void Inkling2HttpServer::run() {
         const char* drafter = (dflash2_ && dflash2_->is_ready()) ? "dflash2"
                             : ((dspark_ && dspark_->is_ready()) ? "dspark"
                             : (cfg_.ngram_draft ? "ngram" : "none"));
-        const bool photon_on = (std::getenv("NEFON_INK2_PHOTON") != nullptr);
+        const bool photon_on = (hf::env::get("NEFON_INK2_PHOTON") != nullptr);
         const uint64_t reqs = req_count_.load(std::memory_order_relaxed);
         nlohmann::json j = {
             {"engine", "inkling2"},
@@ -2069,7 +2070,7 @@ void Inkling2HttpServer::run() {
         const char* drafter = (dflash2_ && dflash2_->is_ready()) ? "dflash2"
                             : ((dspark_ && dspark_->is_ready()) ? "dspark"
                             : (cfg_.ngram_draft ? "ngram" : "none"));
-        const bool photon_on = (std::getenv("NEFON_INK2_PHOTON") != nullptr);
+        const bool photon_on = (hf::env::get("NEFON_INK2_PHOTON") != nullptr);
         nlohmann::json body = {
             {"status", "ok"},
             {"arch", "inkling2_loop"},
