@@ -953,6 +953,17 @@ int main() {
                     std::printf("  PARITY T16_KMAJ (M=%d N=%d K=%d): max_diff=%.2e\n", Mb, Nb, Kb, md);
                     if (md > 1e-3f) { std::fprintf(stderr, "FAIL T16_KMAJ!\n"); return 1; }
                 }
+                {
+                    std::vector<float> hy_q1(Nb), hy_k1(Nb);
+                    launch_ggml_q4k_linear_q8_in(cold_q[0], dxb_i8, dxb_s, dxb_sum, dyb, 1, Nb, Kb, nullptr);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_q1.data(), dyb, hy_q1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[0], dxb_i8, dxb_s, dxb_sum, dyb, 1, Nb, Kb, nullptr, true);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_k1.data(), dyb, hy_k1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    float md1 = 0.0f;
+                    for (size_t i = 0; i < hy_q1.size(); ++i) md1 = std::max(md1, std::fabs(hy_q1[i] - hy_k1[i]));
+                    std::printf("  PARITY T16_KMAJ (M=1 N=%d K=%d): max_diff=%.2e\n", Nb, Kb, md1);
+                    if (md1 > 1e-3f) { std::fprintf(stderr, "FAIL T16_KMAJ M=1!\n"); return 1; }
+                }
                 bench_cold("T16_KMAJ_1024", [&](int idx) {
                     launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr, true);
                 });
