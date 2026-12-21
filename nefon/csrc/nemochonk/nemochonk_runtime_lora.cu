@@ -14,10 +14,29 @@ constexpr int kStage2Threads = 256;
 constexpr int kStage2MTile   = 8;
 constexpr int kMaxSharedRank = 512;
 
+// d_row_phase_flags[m] encoding:
+//   0 = Prompt / Neutral (neither ThinkOnly nor AnswerOnly activates)
+//   1 = Think (Zone 1, inside [THINK] ... ; ThinkOnly activates)
+//   2 = Answer (Zone 2, post-[/THINK] or post-[/INST] without think; AnswerOnly activates)
+__device__ __forceinline__ bool lora_phase_row_active(
+    uint32_t phase_gate,
+    const uint8_t* __restrict__ d_row_phase_flags,
+    int m)
+{
+    if (phase_gate == 0u || d_row_phase_flags == nullptr) {
+        return true;
+    }
+    const uint8_t ph = d_row_phase_flags[m];
+    if (phase_gate == 1u) {
+        return (ph == 1u);
+    }
+    return (ph == 2u);
+}
+
 // Stage 1: h[m, r] = desc.scale * sum_{i=0}^{in_dim-1} A[r, i] * x[m, i]
 // Each block handles one row m = blockIdx.x and up to kStage1RTile rank rows
 // starting at r0 = blockIdx.y * kStage1RTile, reusing x[m, i] across all R_TILE ranks.
-// Early-exits immediately when desc.rank <= 0 || desc.scale == 0.0f.
+// Early-exits immediately when desc.rank <= 0 || desc.scale == 0.0f or phase-gated off.
 __global__ void runtime_lora_stage1_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slots,
     int slot,
@@ -25,7 +44,8 @@ __global__ void runtime_lora_stage1_kernel(
     float* __restrict__ tmp,
     int M,
     int in_dim_hint,
-    int tmp_stride)
+    int tmp_stride,
+    const uint8_t* __restrict__ d_row_think_flags)
 {
     const RuntimeLoRASlotDesc desc = d_slots[slot];
     if (desc.rank <= 0 || desc.scale == 0.0f || desc.a == nullptr || desc.b == nullptr) {
@@ -35,6 +55,9 @@ __global__ void runtime_lora_stage1_kernel(
     const int m = static_cast<int>(blockIdx.x);
     const int r0 = static_cast<int>(blockIdx.y) * kStage1RTile;
     if (m >= M || r0 >= desc.rank) {
+        return;
+    }
+    if (!lora_phase_row_active(desc.phase_gate, d_row_think_flags, m)) {
         return;
     }
 
@@ -90,7 +113,7 @@ __global__ void runtime_lora_stage1_kernel(
 
 // Stage 2 (M <= 8 decode/verify): one row per blockIdx.y, one output o per thread.
 // Stages h[m, 0..rank-1] into shared memory once per block.
-// Early-exits immediately when desc.rank <= 0 || desc.scale == 0.0f (leaves y untouched!).
+// Early-exits immediately when desc.rank <= 0 || desc.scale == 0.0f or phase-gated off (leaves y untouched!).
 __global__ void runtime_lora_stage2_decode_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slots,
     int slot,
@@ -99,7 +122,8 @@ __global__ void runtime_lora_stage2_decode_kernel(
     int M,
     int out_dim_hint,
     int tmp_stride,
-    int y_stride)
+    int y_stride,
+    const uint8_t* __restrict__ d_row_think_flags)
 {
     const RuntimeLoRASlotDesc desc = d_slots[slot];
     if (desc.rank <= 0 || desc.scale == 0.0f || desc.a == nullptr || desc.b == nullptr) {
@@ -110,6 +134,9 @@ __global__ void runtime_lora_stage2_decode_kernel(
     const int o = static_cast<int>(blockIdx.x) * kStage2Threads + static_cast<int>(threadIdx.x);
     const int out_dim = (desc.out_dim > 0) ? desc.out_dim : out_dim_hint;
     if (m >= M) {
+        return;
+    }
+    if (!lora_phase_row_active(desc.phase_gate, d_row_think_flags, m)) {
         return;
     }
 
@@ -141,6 +168,7 @@ __global__ void runtime_lora_stage2_decode_kernel(
 
 // Stage 2 (M > 8 prefill): tiles up to kStage2MTile rows per blockIdx.y so B[o, r]
 // is loaded ONCE and reused across up to 8 output rows.
+// Skips entire tile with 0 B-matrix loads when all rows in the tile are phase-gated off.
 __global__ void runtime_lora_stage2_prefill_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slots,
     int slot,
@@ -149,7 +177,8 @@ __global__ void runtime_lora_stage2_prefill_kernel(
     int M,
     int out_dim_hint,
     int tmp_stride,
-    int y_stride)
+    int y_stride,
+    const uint8_t* __restrict__ d_row_think_flags)
 {
     const RuntimeLoRASlotDesc desc = d_slots[slot];
     if (desc.rank <= 0 || desc.scale == 0.0f || desc.a == nullptr || desc.b == nullptr) {
@@ -164,6 +193,17 @@ __global__ void runtime_lora_stage2_prefill_kernel(
     }
 
     const int m_cnt = min(kStage2MTile, M - m0);
+    uint32_t active_mask = 0u;
+    #pragma unroll
+    for (int ml = 0; ml < kStage2MTile; ++ml) {
+        if (ml < m_cnt && lora_phase_row_active(desc.phase_gate, d_row_think_flags, m0 + ml)) {
+            active_mask |= (1u << ml);
+        }
+    }
+    if (active_mask == 0u) {
+        return;
+    }
+
     const int rank = min(desc.rank, kMaxSharedRank);
     __shared__ float sh_h[kStage2MTile][kMaxSharedRank];
 
@@ -172,7 +212,9 @@ __global__ void runtime_lora_stage2_prefill_kernel(
     for (int idx = tid; idx < total_h; idx += kStage2Threads) {
         const int ml = idx / rank;
         const int r  = idx - ml * rank;
-        sh_h[ml][r] = tmp[static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)];
+        sh_h[ml][r] = ((active_mask & (1u << ml)) != 0u)
+            ? tmp[static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)]
+            : 0.0f;
     }
     __syncthreads();
 
@@ -191,7 +233,7 @@ __global__ void runtime_lora_stage2_prefill_kernel(
         const float bv = __bfloat162float(b_row[r]);
         #pragma unroll
         for (int ml = 0; ml < kStage2MTile; ++ml) {
-            if (ml < m_cnt) {
+            if ((active_mask & (1u << ml)) != 0u) {
                 acc[ml] += bv * sh_h[ml][r];
             }
         }
@@ -200,7 +242,7 @@ __global__ void runtime_lora_stage2_prefill_kernel(
         const float bv = __bfloat162float(b_row[r]);
         #pragma unroll
         for (int ml = 0; ml < kStage2MTile; ++ml) {
-            if (ml < m_cnt) {
+            if ((active_mask & (1u << ml)) != 0u) {
                 acc[ml] += bv * tmp[static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)];
             }
         }
@@ -209,7 +251,7 @@ __global__ void runtime_lora_stage2_prefill_kernel(
     const int eff_stride = (y_stride > 0) ? y_stride : out_dim;
     #pragma unroll
     for (int ml = 0; ml < kStage2MTile; ++ml) {
-        if (ml < m_cnt) {
+        if ((active_mask & (1u << ml)) != 0u) {
             y[static_cast<size_t>(m0 + ml) * static_cast<size_t>(eff_stride) + static_cast<size_t>(o)] += acc[ml];
         }
     }
@@ -228,7 +270,8 @@ void launch_nemochonk_runtime_lora_add(
     float* tmp,
     int tmp_stride,
     cudaStream_t stream,
-    int y_stride)
+    int y_stride,
+    const uint8_t* d_row_think_flags)
 {
     if (!d_slots || slot < 0 || !x || !y || !tmp || M <= 0 || in_dim <= 0 || out_dim <= 0 || tmp_stride <= 0) {
         return;
@@ -237,18 +280,18 @@ void launch_nemochonk_runtime_lora_add(
     const int r_blocks = (tmp_stride + kStage1RTile - 1) / kStage1RTile;
     const dim3 grid1(static_cast<unsigned int>(M), static_cast<unsigned int>(r_blocks));
     runtime_lora_stage1_kernel<<<grid1, kStage1Threads, 0, stream>>>(
-        d_slots, slot, x, tmp, M, in_dim, tmp_stride);
+        d_slots, slot, x, tmp, M, in_dim, tmp_stride, d_row_think_flags);
 
     const int o_blocks = (out_dim + kStage2Threads - 1) / kStage2Threads;
     if (M <= 8) {
         const dim3 grid2(static_cast<unsigned int>(o_blocks), static_cast<unsigned int>(M));
         runtime_lora_stage2_decode_kernel<<<grid2, kStage2Threads, 0, stream>>>(
-            d_slots, slot, tmp, y, M, out_dim, tmp_stride, y_stride);
+            d_slots, slot, tmp, y, M, out_dim, tmp_stride, y_stride, d_row_think_flags);
     } else {
         const int m_blocks = (M + kStage2MTile - 1) / kStage2MTile;
         const dim3 grid2(static_cast<unsigned int>(o_blocks), static_cast<unsigned int>(m_blocks));
         runtime_lora_stage2_prefill_kernel<<<grid2, kStage2Threads, 0, stream>>>(
-            d_slots, slot, tmp, y, M, out_dim, tmp_stride, y_stride);
+            d_slots, slot, tmp, y, M, out_dim, tmp_stride, y_stride, d_row_think_flags);
     }
 }
 

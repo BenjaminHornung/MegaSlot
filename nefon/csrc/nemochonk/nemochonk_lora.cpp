@@ -604,6 +604,38 @@ std::vector<SwiftLoRASpec> parse_lora_specs(
     return out;
 }
 
+bool try_parse_lora_phase_gate(const std::string& raw, uint8_t& out_gate) {
+    std::string s = trim_ascii(raw);
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (s.rfind("phase=", 0) == 0) {
+        s = trim_ascii(s.substr(6));
+    }
+    if (s == "all" || s == "both") {
+        out_gate = 0u;
+        return true;
+    }
+    if (s == "think" || s == "think_only" || s == "think-only" || s == "zone1") {
+        out_gate = 1u;
+        return true;
+    }
+    if (s == "answer" || s == "answer_only" || s == "answer-only" || s == "zone2") {
+        out_gate = 2u;
+        return true;
+    }
+    return false;
+}
+
+const char* lora_phase_gate_cstr(uint8_t gate) noexcept {
+    switch (gate) {
+        case 1u: return "think";
+        case 2u: return "answer";
+        case 0u:
+        default: return "all";
+    }
+}
+
 std::vector<NamedLoRASpec> parse_named_lora_specs(
     const std::string& raw_spec,
     float default_scale)
@@ -633,7 +665,7 @@ std::vector<NamedLoRASpec> parse_named_lora_specs(
         const size_t eq = tok.find('=');
         if (eq == std::string::npos) {
             throw std::runtime_error(
-                "SwiftLoRA: --lora-runtime entry '" + tok + "' must have format name=dir[:scale]");
+                "SwiftLoRA: --lora-runtime entry '" + tok + "' must have format name=dir[:scale][:phase=all|think|answer]");
         }
         const std::string name = trim_ascii(tok.substr(0, eq));
         if (!is_valid_adapter_name(name)) {
@@ -646,16 +678,48 @@ std::vector<NamedLoRASpec> parse_named_lora_specs(
         }
         seen_names.emplace(name, true);
 
-        const std::string rhs = trim_ascii(tok.substr(eq + 1));
+        std::string rhs = trim_ascii(tok.substr(eq + 1));
         if (rhs.empty()) {
             throw std::runtime_error(
                 "SwiftLoRA: missing adapter directory for runtime adapter '" + name + "'");
         }
+
+        // Optional trailing :phase=all|think|answer or shorthand :all|:think|:answer
+        uint8_t phase_gate = 0u;
+        const size_t last_colon = rhs.rfind(':');
+        if (last_colon != std::string::npos) {
+            const bool is_drive_colon =
+                (last_colon == 1 && std::isalpha(static_cast<unsigned char>(rhs[0])) != 0);
+            const std::string suffix = trim_ascii(rhs.substr(last_colon + 1));
+            const bool suffix_has_sep =
+                (suffix.find('/') != std::string::npos || suffix.find('\\') != std::string::npos);
+            if (!is_drive_colon && !suffix_has_sep && !suffix.empty()) {
+                std::string lower_suf = suffix;
+                for (char& ch : lower_suf) {
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                uint8_t parsed_gate = 0u;
+                if (try_parse_lora_phase_gate(suffix, parsed_gate)) {
+                    phase_gate = parsed_gate;
+                    rhs = trim_ascii(rhs.substr(0, last_colon));
+                    if (rhs.empty()) {
+                        throw std::runtime_error(
+                            "SwiftLoRA: missing adapter directory for runtime adapter '" + name + "'");
+                    }
+                } else if (lower_suf.rfind("phase=", 0) == 0) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: invalid phase gate '" + suffix + "' for runtime adapter '" + name +
+                        "' (expected all, think, or answer)");
+                }
+            }
+        }
+
         SwiftLoRASpec ds = parse_dir_and_scale(rhs, default_scale, "--lora-runtime");
         NamedLoRASpec ns;
         ns.name = name;
         ns.dir = std::move(ds.dir);
         ns.scale = ds.scale;
+        ns.phase_gate = phase_gate;
         out.push_back(std::move(ns));
 
         if (comma == std::string::npos) break;

@@ -1020,6 +1020,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     : engine_(engine), tok_(tok), chat_(tok), cfg_(cfg), session_file_(std::move(session_file))
 {
     engine_.set_think_token_ids(tok_.think_open_id(), tok_.think_close_id());
+    engine_.set_chat_phase_token_ids(tok_.inst_open_id(), tok_.inst_close_id(), tok_.eos_token_id());
     const int cfg_depth = engine_.is_initialized() ? engine_.config().mtp_depth : 3;
     const int eng_dk = (mtp_draft_k > 0)
         ? mtp_draft_k
@@ -1225,9 +1226,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     LiveTelemetry::ActiveGuard active(telemetry_);
     (void)cudaSetDevice(cfg_.device_id);
 
-    if (!engine_.set_active_runtime_lora(params.lora_adapter)) {
+    if (!engine_.set_active_runtime_lora(params.lora_adapter, params.lora_phase_override)) {
         throw std::runtime_error("Unknown runtime LoRA adapter '" + params.lora_adapter + "'");
     }
+    engine_.set_lora_expect_think(params.start_in_think);
 
     const int V = engine_.config().vocab_size;
 
@@ -1833,7 +1835,8 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
     RequestPriority prio,
     const std::vector<int>& cache_breakpoints,
     const std::function<bool()>& cancel_check,
-    const std::string& lora_adapter)
+    const std::string& lora_adapter,
+    int lora_phase_override)
 {
     NemoChonkWarmResult wres;
     wres.prompt_tokens = prompt_ids.size();
@@ -1847,7 +1850,7 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
     LiveTelemetry::ActiveGuard active(telemetry_);
     (void)cudaSetDevice(cfg_.device_id);
 
-    if (!engine_.set_active_runtime_lora(lora_adapter)) {
+    if (!engine_.set_active_runtime_lora(lora_adapter, lora_phase_override)) {
         throw std::runtime_error("Unknown runtime LoRA adapter '" + lora_adapter + "'");
     }
 
@@ -1951,7 +1954,14 @@ void NemoChonkHttpServer::run() {
         });
         if (engine_.has_mtp()) feats.push_back("mtp");
         if (cfg_.ngram_draft) feats.push_back("ngram_draft");
-        if (engine_.has_runtime_lora()) feats.push_back("runtime_lora");
+        if (engine_.has_runtime_lora()) {
+            feats.push_back("runtime_lora");
+            feats.push_back("runtime_lora_phase_gate");
+        }
+        nlohmann::json rt_phases = nlohmann::json::object();
+        for (const std::string& n : engine_.runtime_lora_names()) {
+            rt_phases[n] = lora_phase_gate_name(engine_.runtime_lora_phase_gate(n));
+        }
         nlohmann::json j = {
             {"status", "ok"},
             {"engine", "nemochonk"},
@@ -1966,7 +1976,9 @@ void NemoChonkHttpServer::run() {
             {"mtp_draft_k", mtp_draft_k_},
             {"model_id", cfg_.model_id},
             {"runtime_loras", engine_.runtime_lora_names()},
+            {"runtime_lora_phases", rt_phases},
             {"active_lora", engine_.active_runtime_lora_name()},
+            {"active_lora_phase", lora_phase_gate_name(engine_.active_runtime_lora_phase_gate())},
             {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
             {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
         };
@@ -2025,6 +2037,7 @@ void NemoChonkHttpServer::run() {
                     {"owned_by", "hyperfold-3090"},
                     {"parent", cfg_.model_id},
                     {"lora_adapter", name},
+                    {"lora_phase", lora_phase_gate_name(engine_.runtime_lora_phase_gate(name))},
                     {"context_length", ctx_len},
                     {"max_model_len", ctx_len}
                 });
@@ -2050,6 +2063,10 @@ void NemoChonkHttpServer::run() {
             : ((engine_.kv_mode() == NemoChonkKvMode::FP8) ? "fp8" : "auto");
 
         const auto qcounts = turn_gate_.queue_counts();
+        nlohmann::json rt_phases_stats = nlohmann::json::object();
+        for (const std::string& n : engine_.runtime_lora_names()) {
+            rt_phases_stats[n] = lora_phase_gate_name(engine_.runtime_lora_phase_gate(n));
+        }
         nlohmann::json j = {
             {"engine", "nemochonk"},
             {"version", NEFON_VERSION},
@@ -2060,7 +2077,9 @@ void NemoChonkHttpServer::run() {
 #endif
             {"model_id", cfg_.model_id},
             {"runtime_loras", engine_.runtime_lora_names()},
+            {"runtime_lora_phases", rt_phases_stats},
             {"active_lora", engine_.active_runtime_lora_name()},
+            {"active_lora_phase", lora_phase_gate_name(engine_.active_runtime_lora_phase_gate())},
             {"kv_cache", kv_mode_str},
             {"statetier_int8", engine_.statetier_int8()},
             {"drafter", drafter_str},
@@ -2212,8 +2231,10 @@ void NemoChonkHttpServer::run() {
 
         std::string req_lora_adapter;
         std::string req_lora_err;
+        int req_lora_phase = -1;
         if (!resolve_requested_lora_adapter(
-                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err)) {
+                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err) ||
+            !resolve_requested_lora_phase(body, req_lora_phase, req_lora_err)) {
             err_count_.fetch_add(1);
             res.status = 400;
             res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", req_lora_err}}), "application/json");
@@ -2222,7 +2243,7 @@ void NemoChonkHttpServer::run() {
 
         NemoChonkWarmResult wres;
         try {
-            wres = run_prefill_only(rid, prompt_ids, prio, cache_breaks, nullptr, req_lora_adapter);
+            wres = run_prefill_only(rid, prompt_ids, prio, cache_breaks, nullptr, req_lora_adapter, req_lora_phase);
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 500;
@@ -2260,8 +2281,10 @@ void NemoChonkHttpServer::run() {
 
         std::string req_lora_adapter;
         std::string req_lora_err;
+        int req_lora_phase = -1;
         if (!resolve_requested_lora_adapter(
-                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err)) {
+                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err) ||
+            !resolve_requested_lora_phase(body, req_lora_phase, req_lora_err)) {
             err_count_.fetch_add(1);
             res.status = 400;
             res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", req_lora_err}, {"type", "invalid_request_error"}}}}), "application/json");
@@ -2374,6 +2397,7 @@ void NemoChonkHttpServer::run() {
         params.think_exit_min_tokens = std::max(0, json_int_or(body, "think_exit_min_tokens", cfg_.think_exit_min_tokens));
         params.entropy_think_exit_steps = std::max(1, json_int_or(body, "entropy_think_exit_steps", cfg_.entropy_think_exit_steps));
         params.lora_adapter = req_lora_adapter;
+        params.lora_phase_override = req_lora_phase;
 
         int req_tb = client_think_budget(body);
         if (req_tb <= 0 && cfg_.think_budget_from_effort) {
@@ -2642,8 +2666,10 @@ void NemoChonkHttpServer::run() {
 
         std::string req_lora_adapter;
         std::string req_lora_err;
+        int req_lora_phase = -1;
         if (!resolve_requested_lora_adapter(
-                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err)) {
+                body, cfg_.model_id, engine_.runtime_lora_names(), req_lora_adapter, req_lora_err) ||
+            !resolve_requested_lora_phase(body, req_lora_phase, req_lora_err)) {
             err_count_.fetch_add(1);
             res.status = 400;
             res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", req_lora_err}}}}), "application/json");
@@ -2737,6 +2763,7 @@ void NemoChonkHttpServer::run() {
         params.think_exit_min_tokens = std::max(0, json_int_or(body, "think_exit_min_tokens", cfg_.think_exit_min_tokens));
         params.entropy_think_exit_steps = std::max(1, json_int_or(body, "entropy_think_exit_steps", cfg_.entropy_think_exit_steps));
         params.lora_adapter = req_lora_adapter;
+        params.lora_phase_override = req_lora_phase;
 
         const size_t max_cc_bp = cache_break_offsets.empty()
             ? 0u

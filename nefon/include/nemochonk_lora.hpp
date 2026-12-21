@@ -23,12 +23,22 @@ std::vector<SwiftLoRASpec> parse_lora_specs(
     const std::string& raw_spec,
     float default_scale = 1.0f);
 
-// Parsed named runtime adapter specification from `--lora-runtime name=dir[:scale],...`.
+// Parsed named runtime adapter specification from
+// `--lora-runtime name=dir[:scale][:phase=all|think|answer],...`
+// (also accepts shorthand `:all`, `:think`, `:answer` after dir or scale).
+// `phase_gate` uses the same encoding as LoRAPhaseGate: 0=All, 1=ThinkOnly, 2=AnswerOnly.
 struct NamedLoRASpec {
     std::string name;
     std::string dir;
     float scale = 1.0f;
+    uint8_t phase_gate = 0u;
 };
+
+// Parses phase gate string ("all", "think", "think_only", "zone1", "answer", "answer_only", "zone2",
+// with optional leading "phase="). Case-insensitive. Returns false if unrecognized.
+bool try_parse_lora_phase_gate(const std::string& raw, uint8_t& out_gate);
+
+const char* lora_phase_gate_cstr(uint8_t gate) noexcept;
 
 std::vector<NamedLoRASpec> parse_named_lora_specs(
     const std::string& raw_spec,

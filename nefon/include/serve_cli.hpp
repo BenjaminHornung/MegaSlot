@@ -54,7 +54,7 @@ struct ServeCliOptions {
     float decensor_answer_strength = -1.0f;
     float decensor_threshold_scale = 1.0f;
     std::string hot_file;               // --hot-file: persist & preload Tier-0 hot MoE experts
-    std::string runtime_lora_spec;      // --lora-runtime name=dir[:scale],... (repeatable)
+    std::string runtime_lora_spec;      // --lora-runtime name=dir[:scale][:phase=all|think|answer],... (repeatable)
     int dsa_kv_host = -1;               // --dsa-kv-host / --no-dsa-kv-host: -1 = unset (auto)
     bool prefix_ring_gib_explicit = false;
 

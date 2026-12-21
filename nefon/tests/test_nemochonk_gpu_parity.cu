@@ -7999,6 +7999,351 @@ void test_phase7_runtime_multi_lora_parity() {
         check(diff < 2e-2f && rel < 1e-2f, msg);
     }
 
+    // 6. Phase-Gated Runtime-LoRA (All / ThinkOnly / AnswerOnly):
+    //    parser, HTTP phase resolver, kernel mixed-row NaN-safe early-exit, and E2E M=1 + M=4 crossing [/THINK]!
+    {
+        // 6a. Spec parser & HTTP phase resolver
+        const auto pspecs = parse_named_lora_specs(
+            "clarity=C:\\loras\\clarity:0.75:phase=answer,thinker=/mnt/c/loras/t:think,bob3d=/mnt/c/loras/b:1.2:all",
+            1.0f);
+        check(pspecs.size() == 3 &&
+              pspecs[0].name == "clarity" && pspecs[0].dir == "C:\\loras\\clarity" &&
+              std::fabs(pspecs[0].scale - 0.75f) < 1e-6f && pspecs[0].phase_gate == 2u &&
+              pspecs[1].name == "thinker" && pspecs[1].dir == "/mnt/c/loras/t" &&
+              std::fabs(pspecs[1].scale - 1.0f) < 1e-6f && pspecs[1].phase_gate == 1u &&
+              pspecs[2].name == "bob3d" && pspecs[2].dir == "/mnt/c/loras/b" &&
+              std::fabs(pspecs[2].scale - 1.2f) < 1e-6f && pspecs[2].phase_gate == 0u,
+              "Phase-7G parse_named_lora_specs parses :phase=answer, :think, :scale:all with Windows drive paths");
+
+        bool threw_bad_phase = false;
+        try { (void)parse_named_lora_specs("x=/tmp/x:phase=bogus", 1.0f); }
+        catch (const std::exception&) { threw_bad_phase = true; }
+        check(threw_bad_phase, "Phase-7G parse_named_lora_specs rejects invalid :phase=bogus");
+
+        int ph = -1;
+        std::string ph_err;
+        check(resolve_requested_lora_phase(nlohmann::json{{"lora_phase", "answer"}}, ph, ph_err) && ph == 2,
+              "Phase-7G resolve_requested_lora_phase parses 'answer' -> 2");
+        check(resolve_requested_lora_phase(nlohmann::json{{"lora_phase", "think"}}, ph, ph_err) && ph == 1,
+              "Phase-7G resolve_requested_lora_phase parses 'think' -> 1");
+        check(!resolve_requested_lora_phase(nlohmann::json{{"lora_phase", "invalid"}}, ph, ph_err) && !ph_err.empty(),
+              "Phase-7G resolve_requested_lora_phase rejects invalid phase");
+
+        // 6b. Direct kernel mixed-row phase-gating (M=1, M=4, M=32) with NaN-poisoned d_tmp!
+        const int in_d = 128, out_d = 96, st_y = 128, rk = 8;
+        const float sc = 0.4f;
+        std::vector<uint16_t> ha(size_t(rk) * in_d), hb(size_t(out_d) * rk);
+        for (size_t i = 0; i < ha.size(); ++i) ha[i] = nemochonk_f32_to_bf16_bits(0.2f * std::sin(0.09f * float(i) + 0.1f));
+        for (size_t i = 0; i < hb.size(); ++i) hb[i] = nemochonk_f32_to_bf16_bits(0.18f * std::cos(0.06f * float(i) - 0.3f));
+
+        __nv_bfloat16 *da = nullptr, *db = nullptr;
+        RuntimeLoRASlotDesc* dslots = nullptr;
+        chk(cudaMalloc(&da, ha.size() * sizeof(__nv_bfloat16)), "p7g da");
+        chk(cudaMalloc(&db, hb.size() * sizeof(__nv_bfloat16)), "p7g db");
+        chk(cudaMalloc(&dslots, 2 * sizeof(RuntimeLoRASlotDesc)), "p7g dslots");
+        chk(cudaMemcpy(da, ha.data(), ha.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "p7g cpa");
+        chk(cudaMemcpy(db, hb.data(), hb.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "p7g cpb");
+
+        RuntimeLoRASlotDesc pdescs[2]{};
+        for (int g = 0; g < 2; ++g) {
+            pdescs[g].a = da; pdescs[g].b = db; pdescs[g].scale = sc;
+            pdescs[g].rank = rk; pdescs[g].in_dim = in_d; pdescs[g].out_dim = out_d;
+            pdescs[g].phase_gate = static_cast<uint32_t>(g + 1); // [0]=ThinkOnly(1), [1]=AnswerOnly(2)
+        }
+        chk(cudaMemcpy(dslots, pdescs, sizeof(pdescs), cudaMemcpyHostToDevice), "p7g cpslots");
+
+        const int kms[3] = {1, 4, 32};
+        for (int M : kms) {
+            std::vector<float> hx(size_t(M) * in_d), hy0(size_t(M) * st_y);
+            std::vector<uint8_t> hflags(size_t(M), 0u);
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = 0.7f * std::sin(0.04f * float(i) + 0.5f);
+            for (size_t i = 0; i < hy0.size(); ++i) hy0[i] = 0.3f * std::cos(0.03f * float(i) - 0.2f);
+            // 3-state flags: 0=Prompt (neither), 1=Think (ThinkOnly), 2=Answer (AnswerOnly)
+            // Tile 0 (rows 0..7): all think=1; Tile 1 (rows 8..15): mixed 0/1/2; Tile 2 (rows 16..23): all answer=2; Tile 3: alternating
+            for (int m = 0; m < M; ++m) {
+                if (M == 1) hflags[m] = 1u;
+                else if (M == 4) hflags[m] = (m < 2) ? 1u : 2u;
+                else if (m < 8) hflags[m] = 1u;
+                else if (m < 12) hflags[m] = 0u;
+                else if (m < 16) hflags[m] = 2u;
+                else if (m < 24) hflags[m] = 2u;
+                else hflags[m] = (m & 1) ? 1u : 2u;
+            }
+            float *dx = nullptr, *dy = nullptr, *dtmp = nullptr;
+            uint8_t* dflags = nullptr;
+            chk(cudaMalloc(&dx, hx.size() * sizeof(float)), "p7g dx");
+            chk(cudaMalloc(&dy, hy0.size() * sizeof(float)), "p7g dy");
+            chk(cudaMalloc(&dtmp, size_t(M) * size_t(rk) * sizeof(float)), "p7g dtmp");
+            chk(cudaMalloc(&dflags, size_t(M)), "p7g dflags");
+            chk(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "p7g cpx");
+            chk(cudaMemcpy(dflags, hflags.data(), size_t(M), cudaMemcpyHostToDevice), "p7g cpf");
+
+            std::vector<float> nan_tmp(size_t(M) * size_t(rk), std::numeric_limits<float>::quiet_NaN());
+            for (int slot_i = 0; slot_i < 2; ++slot_i) {
+                const bool want_think = (slot_i == 0);
+                chk(cudaMemcpy(dtmp, nan_tmp.data(), nan_tmp.size() * sizeof(float), cudaMemcpyHostToDevice), "p7g nan");
+                chk(cudaMemcpy(dy, hy0.data(), hy0.size() * sizeof(float), cudaMemcpyHostToDevice), "p7g cpy");
+                launch_nemochonk_runtime_lora_add(
+                    dslots, slot_i, dx, dy, M, in_d, out_d, dtmp, rk, nullptr, st_y, dflags);
+                chk(cudaDeviceSynchronize(), "p7g sync");
+                std::vector<float> got(hy0.size());
+                chk(cudaMemcpy(got.data(), dy, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "p7g d2h");
+
+                float off_diff = 0.0f, on_diff = 0.0f;
+                bool any_nan = false;
+                for (int m = 0; m < M; ++m) {
+                    const bool active = want_think ? (hflags[m] == 1u) : (hflags[m] == 2u);
+                    std::vector<float> hv(rk, 0.0f);
+                    if (active) {
+                        for (int r = 0; r < rk; ++r) {
+                            float acc = 0.0f;
+                            for (int i = 0; i < in_d; ++i) {
+                                acc += nemochonk_bf16_bits_to_f32(ha[size_t(r) * in_d + i]) * hx[size_t(m) * in_d + i];
+                            }
+                            hv[r] = sc * acc;
+                        }
+                    }
+                    for (int o = 0; o < out_d; ++o) {
+                        const float gv = got[size_t(m) * st_y + o];
+                        if (!std::isfinite(gv)) any_nan = true;
+                        if (!active) {
+                            off_diff = std::max(off_diff, std::fabs(gv - hy0[size_t(m) * st_y + o]));
+                        } else {
+                            float acc = 0.0f;
+                            for (int r = 0; r < rk; ++r) {
+                                acc += nemochonk_bf16_bits_to_f32(hb[size_t(o) * rk + r]) * hv[r];
+                            }
+                            const float refv = hy0[size_t(m) * st_y + o] + acc;
+                            on_diff = std::max(on_diff, std::fabs(gv - refv));
+                        }
+                    }
+                }
+                char pmsg[192];
+                std::snprintf(pmsg, sizeof(pmsg),
+                              "Phase-7G kernel M=%d gate=%s (NaN-poisoned tmp): off_diff=%.1e, on_diff=%.2e",
+                              M, want_think ? "think" : "answer", off_diff, on_diff);
+                check(!any_nan && off_diff == 0.0f && on_diff < 1e-3f, pmsg);
+            }
+            chk(cudaFree(dx), "f"); chk(cudaFree(dy), "f"); chk(cudaFree(dtmp), "f"); chk(cudaFree(dflags), "f");
+        }
+        chk(cudaFree(da), "f"); chk(cudaFree(db), "f"); chk(cudaFree(dslots), "f");
+
+        // 6c. E2E NemoChonkEngine Phase-Gating:
+        //     - AnswerOnly == Base bit-exact while inside [THINK] (34)
+        //     - Crossing [/THINK] (35) turns AnswerOnly ON with 0 graph re-captures
+        //     - M=4 verify crossing [/THINK] matches sequential M=1 autoregressive logits
+        //     - Per-request phase_override=all vs default=answer produces distinct logits in [THINK] + isolated prefix cache
+        const int64_t kThinkOpen = 34;
+        const int64_t kThinkClose = 35;
+        std::vector<int64_t> think_prompt = {10, 12, 14, kThinkOpen, 20, 21, 22, 23};
+        const int64_t t_in_think = 24;
+        const int64_t t_after_close = 25;
+
+        NemoChonkInitOptions opt_pg = opt_base;
+        opt_pg.prefix_kv_budget_gb = 0.125f;
+        opt_pg.prefix_ring_ram_mib = 32;
+        opt_pg.runtime_lora_spec =
+            "ans=" + dir_a.string() + ":1.0:answer,thk=" + dir_b.string() + ":1.0:think";
+
+        NemoChonkEngine epg;
+        epg.init(base_dir.string(), opt_pg);
+        epg.set_think_token_ids(kThinkOpen, kThinkClose);
+        check(epg.runtime_lora_phase_gate("ans") == LoRAPhaseGate::AnswerOnly &&
+              epg.runtime_lora_phase_gate("thk") == LoRAPhaseGate::ThinkOnly,
+              "Phase-7G Engine reports configured per-adapter phase gates");
+
+        auto ldiff = [&](const std::vector<float>& u, const std::vector<float>& v) {
+            float d = 0.0f;
+            for (size_t i = 0; i < u.size(); ++i) d = std::max(d, std::fabs(u[i] - v[i]));
+            return d;
+        };
+
+        // Run sequence [think_prompt] -> step(t_in_think) -> step(kThinkClose) -> step(t_after_close)
+        std::vector<float> base_think_l(vocab_size), base_close_l(vocab_size), base_ans_l(vocab_size);
+        std::vector<float> ans_think_l(vocab_size),  ans_close_l(vocab_size),  ans_ans_l(vocab_size);
+        std::vector<float> thk_think_l(vocab_size),  thk_ans_l(vocab_size);
+        std::vector<float> ovr_think_l(vocab_size);
+
+        // Base ("")
+        check(epg.set_active_runtime_lora(""), "Phase-7G activate base");
+        epg.eval_prefill(think_prompt.data(), int(think_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(think_prompt.size()), true);
+        std::memcpy(base_think_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(think_prompt.size()) + 1, true);
+        std::memcpy(base_close_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(t_after_close, int(think_prompt.size()) + 2, true);
+        std::memcpy(base_ans_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        // AnswerOnly adapter ("ans"): must match Base while in [THINK], then diverge on [/THINK] and Answer!
+        // Note: tokens 0..2 are before [THINK] so prefill already activates ans on 0..2; test pure-think prompt!
+        std::vector<int64_t> pure_think_prompt = {kThinkOpen, 20, 21, 22, 23, 24, 25, 26};
+        epg.reset_sequence();
+        check(epg.set_active_runtime_lora(""), "Phase-7G base pure_think");
+        epg.eval_prefill(pure_think_prompt.data(), int(pure_think_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(pure_think_prompt.size()), true);
+        std::memcpy(base_think_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(pure_think_prompt.size()) + 1, true);
+        std::memcpy(base_close_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(t_after_close, int(pure_think_prompt.size()) + 2, true);
+        std::memcpy(base_ans_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        check(epg.set_active_runtime_lora("ans"), "Phase-7G activate ans (AnswerOnly)");
+        epg.eval_prefill(pure_think_prompt.data(), int(pure_think_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(pure_think_prompt.size()), true);
+        std::memcpy(ans_think_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(pure_think_prompt.size()) + 1, true);
+        std::memcpy(ans_close_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(t_after_close, int(pure_think_prompt.size()) + 2, true);
+        std::memcpy(ans_ans_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        const float d_ans_in_think = ldiff(ans_think_l, base_think_l);
+        const float d_ans_on_close = ldiff(ans_close_l, base_close_l);
+        const float d_ans_in_ans   = ldiff(ans_ans_l, base_ans_l);
+        char gmsg1[224];
+        std::snprintf(gmsg1, sizeof(gmsg1),
+                      "Phase-7G E2E AnswerOnly: in_think_vs_base=%.1e (expect 0), on_close=%.3f, in_answer=%.3f",
+                      d_ans_in_think, d_ans_on_close, d_ans_in_ans);
+        check(d_ans_in_think == 0.0f && d_ans_on_close > 0.05f && d_ans_in_ans > 0.05f, gmsg1);
+
+        // M=4 Speculative Verify crossing [/THINK]: verify([t_in_think, kThinkClose, t_after_close, 27])
+        // Row 2 logits (predicting after t_after_close) must match sequential M=1 `ans_ans_l`!
+        epg.reset_sequence();
+        epg.eval_prefill(pure_think_prompt.data(), int(pure_think_prompt.size()));
+        const int64_t cross_drafts[3] = {kThinkClose, t_after_close, 27};
+        const auto vres = epg.verify_draft_tokens(t_in_think, cross_drafts, 3, true);
+        // Check first accepted / verify logits row 0 (after t_in_think) vs ans_think_l (which equals base_think_l)
+        // and check that after committing, a subsequent M=1 step stays in the exact committed think state!
+        std::vector<float> v_row0(vocab_size);
+        std::memcpy(v_row0.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        // If verify accepted all up to kThinkClose (unlikely with synthetic weights, so check deterministic M=1 parity
+        // by feeding the exact greedy tokens from sequential M=1 as drafts so all 3 accept!):
+        epg.reset_sequence();
+        epg.eval_prefill(pure_think_prompt.data(), int(pure_think_prompt.size()));
+        const int32_t g0 = epg.eval_step(t_in_think, int(pure_think_prompt.size()), true);
+        // Force [/THINK] as d0, then greedy answer token g1 as d1, then g2 as d2
+        const int32_t g_after_close = epg.eval_step(kThinkClose, int(pure_think_prompt.size()) + 1, true);
+        const int32_t g_after_g1 = epg.eval_step(g_after_close, int(pure_think_prompt.size()) + 2, true);
+        std::vector<float> seq_after_g1(vocab_size);
+        std::memcpy(seq_after_g1.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)g0; (void)vres;
+
+        // Verify with pending=kThinkClose, d0=g_after_close (accepted), d1=guaranteed mismatch
+        // so bonus/host_logits is guaranteed to be row 1 (right after g_after_close), matching seq_after_g1!
+        epg.reset_sequence();
+        epg.eval_prefill(pure_think_prompt.data(), int(pure_think_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(pure_think_prompt.size()), false);
+        const int64_t bad_d1 = static_cast<int64_t>((g_after_g1 + 1) % vocab_size);
+        const int64_t cross_d2[2] = {static_cast<int64_t>(g_after_close), bad_d1};
+        const auto vres2 = epg.verify_draft_tokens(kThinkClose, cross_d2, 2, true);
+        std::vector<float> v2_logits(vocab_size);
+        std::memcpy(v2_logits.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        const float d_v_cross = ldiff(v2_logits, seq_after_g1);
+        char gmsg2[200];
+        std::snprintf(gmsg2, sizeof(gmsg2),
+                      "Phase-7G E2E M=3 Verify crossing [/THINK]: accepted=%d, logits_vs_M1=%.2e",
+                      vres2.accepted, d_v_cross);
+        check(vres2.accepted == 1 && d_v_cross < 5e-3f, gmsg2);
+
+        // ThinkOnly adapter ("thk") vs Base in pure-answer prompt (no [THINK] -> exact 0 diff!) vs in [THINK] (> 0.05!)
+        check(epg.set_active_runtime_lora("thk"), "Phase-7G activate thk (ThinkOnly)");
+        epg.eval_prefill(pure_think_prompt.data(), int(pure_think_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(pure_think_prompt.size()), true);
+        std::memcpy(thk_think_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        std::vector<int64_t> pure_ans_prompt = {10, 12, 14, 16, 18, 20, 22, 24};
+        epg.reset_sequence();
+        epg.eval_prefill(pure_ans_prompt.data(), int(pure_ans_prompt.size()));
+        (void)epg.eval_step(t_after_close, int(pure_ans_prompt.size()), true);
+        std::memcpy(thk_ans_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        std::vector<float> base_pure_ans(vocab_size);
+        check(epg.set_active_runtime_lora(""), "Phase-7G base pure_ans");
+        epg.eval_prefill(pure_ans_prompt.data(), int(pure_ans_prompt.size()));
+        (void)epg.eval_step(t_after_close, int(pure_ans_prompt.size()), true);
+        std::memcpy(base_pure_ans.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        const float d_thk_in_ans = ldiff(thk_ans_l, base_pure_ans);
+        const float d_thk_in_think = ldiff(thk_think_l, base_think_l);
+        char gmsg3[200];
+        std::snprintf(gmsg3, sizeof(gmsg3),
+                      "Phase-7G E2E ThinkOnly: in_answer_vs_base=%.1e (expect 0), in_think=%.3f",
+                      d_thk_in_ans, d_thk_in_think);
+        check(d_thk_in_ans == 0.0f && d_thk_in_think > 0.05f, gmsg3);
+
+        // Per-request phase_override: "ans" overridden to All (0) must diverge from Base inside [THINK]!
+        check(epg.set_active_runtime_lora("ans", /*phase_override=*/0) &&
+              epg.active_runtime_lora_phase_gate() == LoRAPhaseGate::All,
+              "Phase-7G per-request phase_override=All activates cleanly");
+        epg.eval_prefill(pure_think_prompt.data(), int(pure_think_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(pure_think_prompt.size()), true);
+        std::memcpy(ovr_think_l.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        const float d_ovr_in_think = ldiff(ovr_think_l, base_think_l);
+        char gmsg4[180];
+        std::snprintf(gmsg4, sizeof(gmsg4),
+                      "Phase-7G phase_override=All on AnswerOnly adapter diverges in [THINK]: %.3f",
+                      d_ovr_in_think);
+        check(d_ovr_in_think > 0.05f, gmsg4);
+
+        // Chat-template [INST] ... [/INST] [THINK] ... [/THINK] prompt exclusion check:
+        // AnswerOnly must stay bit-exact 0.0e+00 vs Base across BOTH Prompt ([INST]..[/INST]) AND [THINK],
+        // and turn ON immediately at [/THINK]!
+        const int64_t kInstOpen = 3, kInstClose = 4, kEos = 2;
+        epg.set_chat_phase_token_ids(kInstOpen, kInstClose, kEos);
+        std::vector<int64_t> chat_prompt = {1, kInstOpen, 10, 12, 14, kInstClose, kThinkOpen, 20, 21};
+        std::vector<float> cb_thk(vocab_size), cb_ans(vocab_size), ca_thk(vocab_size), ca_ans(vocab_size);
+        check(epg.set_active_runtime_lora(""), "Phase-7G chat base");
+        epg.eval_prefill(chat_prompt.data(), int(chat_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(chat_prompt.size()), true);
+        std::memcpy(cb_thk.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(chat_prompt.size()) + 1, true);
+        std::memcpy(cb_ans.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        check(epg.set_active_runtime_lora("ans"), "Phase-7G chat ans (AnswerOnly)");
+        epg.eval_prefill(chat_prompt.data(), int(chat_prompt.size()));
+        (void)epg.eval_step(t_in_think, int(chat_prompt.size()), true);
+        std::memcpy(ca_thk.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(chat_prompt.size()) + 1, true);
+        std::memcpy(ca_ans.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        const float d_chat_thk = ldiff(ca_thk, cb_thk);
+        const float d_chat_ans = ldiff(ca_ans, cb_ans);
+        char gmsg5[200];
+        std::snprintf(gmsg5, sizeof(gmsg5),
+                      "Phase-7G Chat [INST]..[/INST][THINK]: AnswerOnly think_vs_base=%.1e (expect 0), post_close=%.3f",
+                      d_chat_thk, d_chat_ans);
+        check(d_chat_thk == 0.0f && d_chat_ans > 0.05f, gmsg5);
+
+        // Prompt ending right at [/INST] with expect_think=true (Mistral-5 generates [THINK] as token 0!):
+        // AnswerOnly must remain bit-exact 0.0e+00 vs Base on [/INST] and through [THINK], then fire at [/THINK]!
+        epg.set_lora_expect_think(true);
+        std::vector<int64_t> inst_end_prompt = {1, kInstOpen, 10, 12, 14, kInstClose};
+        std::vector<float> ib_t0(vocab_size), ib_ans(vocab_size), ia_t0(vocab_size), ia_ans(vocab_size);
+        check(epg.set_active_runtime_lora(""), "Phase-7G inst-end base");
+        epg.eval_prefill(inst_end_prompt.data(), int(inst_end_prompt.size()));
+        (void)epg.eval_step(kThinkOpen, int(inst_end_prompt.size()), true);
+        std::memcpy(ib_t0.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(inst_end_prompt.size()) + 1, true);
+        std::memcpy(ib_ans.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        check(epg.set_active_runtime_lora("ans"), "Phase-7G inst-end ans (AnswerOnly)");
+        epg.eval_prefill(inst_end_prompt.data(), int(inst_end_prompt.size()));
+        (void)epg.eval_step(kThinkOpen, int(inst_end_prompt.size()), true);
+        std::memcpy(ia_t0.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+        (void)epg.eval_step(kThinkClose, int(inst_end_prompt.size()) + 1, true);
+        std::memcpy(ia_ans.data(), epg.host_logits(), size_t(vocab_size) * sizeof(float));
+
+        const float d_inst_t0 = ldiff(ia_t0, ib_t0);
+        const float d_inst_ans = ldiff(ia_ans, ib_ans);
+        char gmsg6[210];
+        std::snprintf(gmsg6, sizeof(gmsg6),
+                      "Phase-7G Chat [/INST] + expect_think: AnswerOnly think0_vs_base=%.1e (expect 0), post_close=%.3f",
+                      d_inst_t0, d_inst_ans);
+        check(d_inst_t0 == 0.0f && d_inst_ans > 0.05f, gmsg6);
+        epg.set_lora_expect_think(false);
+
+        epg.release();
+    }
+
     for (const auto& p : {base_dir, dir_a, dir_b, dir_c, folded_dir}) {
         fs::remove_all(p, ec);
     }

@@ -156,9 +156,12 @@ public:
     bool save_hot_file(const std::string& path = {}) const { return moe_pool_.save_hot_file(path); }
     bool has_lora() const { return has_lora_; }
     bool has_runtime_lora() const noexcept { return has_runtime_lora_; }
-    bool set_active_runtime_lora(const std::string& name);
+    bool set_active_runtime_lora(const std::string& name, int phase_override = -1);
     const std::string& active_runtime_lora_name() const noexcept { return active_runtime_lora_name_; }
+    LoRAPhaseGate active_runtime_lora_phase_gate() const noexcept { return active_runtime_lora_phase_gate_; }
     const std::vector<std::string>& runtime_lora_names() const noexcept { return runtime_lora_names_; }
+    const std::vector<LoRAPhaseGate>& runtime_lora_phase_gates() const noexcept { return runtime_lora_phase_gates_; }
+    LoRAPhaseGate runtime_lora_phase_gate(const std::string& name) const noexcept;
     size_t runtime_lora_vram_bytes() const noexcept { return runtime_lora_vram_bytes_; }
     bool has_decensor() const { return decensor_cfg_.is_enabled() && decensor_gpu_.is_uploaded(); }
     bool decensor_in_think() const noexcept { return decensor_in_think_; }
@@ -167,6 +170,15 @@ public:
         think_open_id_ = open_id;
         think_close_id_ = close_id;
     }
+    void set_chat_phase_token_ids(int64_t inst_open_id, int64_t inst_close_id, int64_t eos_id) noexcept {
+        inst_open_id_ = inst_open_id;
+        inst_close_id_ = inst_close_id;
+        phase_eos_id_ = eos_id;
+        if (history_ids_.empty()) {
+            lora_phase_state_ = (inst_open_id_ >= 0 && inst_close_id_ >= 0) ? 0u : 2u;
+        }
+    }
+    void set_lora_expect_think(bool expect_think) noexcept { lora_expect_think_ = expect_think; }
     int64_t think_open_id() const noexcept { return think_open_id_; }
     int64_t think_close_id() const noexcept { return think_close_id_; }
     void set_greedy_banned_token(int32_t tok) noexcept { greedy_banned_tok_ = tok; }
@@ -446,6 +458,8 @@ private:
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void refresh_draft_shortlist();
     void sync_decensor_think_mode_from_history();
+    void stage_runtime_lora_think_flags(
+        const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok = -1);
     void sync_gdp_ring_slot_to_device();
     inline void apply_runtime_lora_if_targeted(
         int slot, const float* x, float* y, int M, int in_dim, int out_dim, int y_stride = 0) const
@@ -453,7 +467,8 @@ private:
         if (has_runtime_lora_ && slot >= 0) {
             launch_nemochonk_runtime_lora_add(
                 d_active_lora_slots_, slot, x, y, M, in_dim, out_dim,
-                d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride);
+                d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                active_lora_row_think_flags_);
         }
     }
     float* current_gdp_state() const noexcept {
@@ -503,7 +518,8 @@ private:
         bool compute_logits,
         bool return_logits,
         const std::function<bool()>& cancel_check,
-        bool skip_host_sync_if_no_copy);
+        bool skip_host_sync_if_no_copy,
+        int64_t peek_next_tok = -1);
     void forward_chunk(
         const int64_t* tokens,
         int M,
@@ -513,7 +529,8 @@ private:
         bool save_spec_hist,
         int32_t* h_argmax_out,
         const std::function<bool()>& cancel_check,
-        bool skip_host_sync_if_no_copy = false);
+        bool skip_host_sync_if_no_copy = false,
+        int64_t peek_next_tok = -1);
 
     void save_prefix_boundaries(int old_pos, int new_pos, int ring_base_slot = -1);
     void save_prefix_state_at_slot(const Hash128& h, int prefix_len, int ring_slot);
@@ -526,17 +543,32 @@ private:
     NemoChonkInitOptions opt_{};
     std::unique_ptr<SwiftLoRAStack> active_lora_stack_;
     bool has_lora_ = false;
+    static constexpr int kLoraThinkRingSlots = 8;
     bool has_runtime_lora_ = false;
     std::vector<std::string> runtime_lora_names_;
+    std::vector<float> runtime_lora_scales_;                  // [0] = 0.0f, [1..N] = user scale
+    std::vector<LoRAPhaseGate> runtime_lora_phase_gates_;     // [0..N-1] default phase gate per adapter
     std::unordered_map<std::string, int> runtime_lora_index_; // name -> table idx (1..N; base "" = 0)
-    std::vector<Hash128> runtime_lora_hashes_;                // [0] = {0,0}, [1..N] = blake3(name:scale)
+    std::vector<Hash128> runtime_lora_hashes_;                // [0] = {0,0}, [1..N] = blake3(name:scale:phase)
     std::vector<std::vector<RuntimeLoRASlotDesc>> host_lora_slot_tables_; // [N+1][num_target_slots]
+    std::vector<RuntimeLoRASlotDesc> scratch_lora_slot_table_;
     RuntimeLoRASlotDesc* d_active_lora_slots_ = nullptr;
     __nv_bfloat16* d_runtime_lora_weights_ = nullptr;
     float* d_lora_tmp_ = nullptr;
+    uint8_t* d_lora_row_think_flags_ = nullptr;
+    const uint8_t* active_lora_row_think_flags_ = nullptr;
+    uint8_t* h_lora_row_think_flags_ = nullptr;
+    int lora_row_think_cap_ = 0;
+    int lora_think_ring_slot_ = 0;
+    uint8_t lora_phase_state_ = 2u; // 0=Prompt, 1=Think, 2=Answer
+    bool lora_expect_think_ = false;
+    int64_t inst_open_id_ = -1;
+    int64_t inst_close_id_ = -1;
+    int64_t phase_eos_id_ = -1;
     int runtime_lora_num_slots_ = 0;
     int runtime_lora_max_rank_ = 0;
     int active_runtime_lora_idx_ = 0;
+    LoRAPhaseGate active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
     std::string active_runtime_lora_name_;
     Hash128 active_runtime_lora_hash_{};
     Hash128 active_prefix_adapter_hash_{};

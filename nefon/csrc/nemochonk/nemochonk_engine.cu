@@ -972,6 +972,7 @@ void NemoChonkEngine::release() {
     pf_tok_ids_cap_ = 0;
     pf_tok_ids_slot_ = 0;
     if (h_gdp_ring_slot_) { (void)cudaFreeHost(h_gdp_ring_slot_); h_gdp_ring_slot_ = nullptr; }
+    if (h_lora_row_think_flags_) { (void)cudaFreeHost(h_lora_row_think_flags_); h_lora_row_think_flags_ = nullptr; }
     if (h_verify_argmax_) { (void)cudaFreeHost(h_verify_argmax_); h_verify_argmax_ = nullptr; }
     if (h_draft_pairs_)   { (void)cudaFreeHost(h_draft_pairs_); h_draft_pairs_ = nullptr; }
     h_draft_pair_ = nullptr;
@@ -1019,15 +1020,24 @@ void NemoChonkEngine::release() {
     has_lora_ = false;
     has_runtime_lora_ = false;
     runtime_lora_names_.clear();
+    runtime_lora_scales_.clear();
+    runtime_lora_phase_gates_.clear();
     runtime_lora_index_.clear();
     runtime_lora_hashes_.clear();
     host_lora_slot_tables_.clear();
+    scratch_lora_slot_table_.clear();
     d_active_lora_slots_ = nullptr;
     d_runtime_lora_weights_ = nullptr;
     d_lora_tmp_ = nullptr;
+    d_lora_row_think_flags_ = nullptr;
+    active_lora_row_think_flags_ = nullptr;
+    lora_row_think_cap_ = 0;
+    lora_think_ring_slot_ = 0;
+    lora_phase_state_ = (inst_open_id_ >= 0 && inst_close_id_ >= 0) ? 0u : 2u;
     runtime_lora_num_slots_ = 0;
     runtime_lora_max_rank_ = 0;
     active_runtime_lora_idx_ = 0;
+    active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
     active_runtime_lora_name_.clear();
     active_runtime_lora_hash_ = {};
     active_prefix_adapter_hash_ = {};
@@ -2799,10 +2809,10 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             int max_rank = 0;
             size_t total_bf16_elems = 0;
 
-            auto hash_adapter_seed = [](const std::string& name, float scale) -> Hash128 {
+            auto hash_adapter_seed = [](const std::string& name, float scale, LoRAPhaseGate gate) -> Hash128 {
                 char sbuf[64];
                 std::snprintf(sbuf, sizeof(sbuf), "%.6g", static_cast<double>(scale));
-                std::string seed = name + ":" + sbuf;
+                std::string seed = name + ":" + sbuf + ":" + lora_phase_gate_name(gate);
                 const uint64_t len = static_cast<uint64_t>(seed.size());
                 const size_t nwords = 1 + (seed.size() + 7) / 8;
                 std::vector<int64_t> words(nwords, 0);
@@ -2819,7 +2829,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                 LoadedRtAdapter la;
                 la.spec = sp;
                 la.adapter.load(sp.dir, cfg_, sp.scale, /*allow_gdp=*/true);
-                la.hash = hash_adapter_seed(sp.name, sp.scale);
+                la.hash = hash_adapter_seed(sp.name, sp.scale, static_cast<LoRAPhaseGate>(sp.phase_gate));
                 max_rank = std::max(max_rank, la.adapter.r);
 
                 for (const auto& tp : la.adapter.targets()) {
@@ -2856,22 +2866,42 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             if (num_slots > 0 && max_rank > 0 && total_bf16_elems > 0) {
                 runtime_lora_num_slots_ = num_slots;
                 runtime_lora_max_rank_ = max_rank;
+                lora_row_think_cap_ = std::max(max_chunk_, std::max(moe_super_batch_, 16));
                 d_runtime_lora_weights_ =
                     arena_.alloc_typed<__nv_bfloat16>(total_bf16_elems, "runtime_lora_weights");
                 d_active_lora_slots_ =
                     arena_.alloc_typed<RuntimeLoRASlotDesc>(size_t(num_slots), "runtime_lora_slots");
                 d_lora_tmp_ =
                     arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(max_rank), "runtime_lora_tmp");
+                d_lora_row_think_flags_ =
+                    arena_.alloc_typed<uint8_t>(size_t(lora_row_think_cap_), "runtime_lora_think_flags");
+                active_lora_row_think_flags_ = d_lora_row_think_flags_;
+                HF_CUDA_CHECK(cudaHostAlloc(
+                    &h_lora_row_think_flags_,
+                    size_t(kLoraThinkRingSlots) * size_t(lora_row_think_cap_) * sizeof(uint8_t),
+                    cudaHostAllocDefault));
+                std::memset(
+                    h_lora_row_think_flags_, 0,
+                    size_t(kLoraThinkRingSlots) * size_t(lora_row_think_cap_) * sizeof(uint8_t));
+                HF_CUDA_CHECK(cudaMemsetAsync(
+                    d_lora_row_think_flags_, 0, size_t(lora_row_think_cap_) * sizeof(uint8_t), stream_));
+                lora_think_ring_slot_ = 0;
+                lora_phase_state_ = (inst_open_id_ >= 0 && inst_close_id_ >= 0) ? 0u : 2u;
 
                 runtime_lora_vram_bytes_ =
                     total_bf16_elems * sizeof(__nv_bfloat16) +
                     size_t(num_slots) * sizeof(RuntimeLoRASlotDesc) +
-                    size_t(max_chunk_) * size_t(max_rank) * sizeof(float);
+                    size_t(max_chunk_) * size_t(max_rank) * sizeof(float) +
+                    size_t(lora_row_think_cap_) * sizeof(uint8_t);
 
                 // Pre-pack all adapters as BF16 on host and upload once.
                 std::vector<uint16_t> h_bf16_pack(total_bf16_elems, 0u);
                 host_lora_slot_tables_.assign(loaded.size() + 1, std::vector<RuntimeLoRASlotDesc>(size_t(num_slots)));
+                scratch_lora_slot_table_.resize(size_t(num_slots));
                 runtime_lora_names_.clear();
+                runtime_lora_scales_.clear();
+                runtime_lora_scales_.push_back(0.0f);
+                runtime_lora_phase_gates_.clear();
                 runtime_lora_index_.clear();
                 runtime_lora_hashes_.clear();
                 runtime_lora_hashes_.push_back(Hash128{}); // index 0 = base ""
@@ -2880,7 +2910,10 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                 for (size_t ai = 0; ai < loaded.size(); ++ai) {
                     const auto& la = loaded[ai];
                     const int tbl_idx = static_cast<int>(ai + 1);
+                    const LoRAPhaseGate gate = static_cast<LoRAPhaseGate>(la.spec.phase_gate);
                     runtime_lora_names_.push_back(la.spec.name);
+                    runtime_lora_scales_.push_back(la.spec.scale);
+                    runtime_lora_phase_gates_.push_back(gate);
                     runtime_lora_index_.emplace(la.spec.name, tbl_idx);
                     runtime_lora_hashes_.push_back(la.hash);
 
@@ -2908,6 +2941,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                         desc.rank = tp.rank;
                         desc.in_dim = tp.in_dim;
                         desc.out_dim = tp.out_dim;
+                        desc.phase_gate = static_cast<uint32_t>(gate);
                         table[size_t(slot)] = desc;
                     }
                 }
@@ -2925,6 +2959,7 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
                 has_runtime_lora_ = true;
                 active_runtime_lora_idx_ = 0;
+                active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
                 active_runtime_lora_name_.clear();
                 active_runtime_lora_hash_ = {};
                 active_prefix_adapter_hash_ = {};
@@ -2943,11 +2978,12 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                 for (size_t ai = 0; ai < loaded.size(); ++ai) {
                     const auto& la = loaded[ai];
                     std::fprintf(stderr,
-                        "  runtime_lora[%zu] '%s': %zu targets, r=%d, alpha=%.4g, rslora=%s, eff_scale=%.4g, %.2f MiB\n",
+                        "  runtime_lora[%zu] '%s': %zu targets, r=%d, alpha=%.4g, rslora=%s, eff_scale=%.4g, phase=%s, %.2f MiB\n",
                         ai, la.spec.name.c_str(), la.adapter.num_targets(), la.adapter.r,
                         static_cast<double>(la.adapter.alpha),
                         la.adapter.use_rslora ? "true" : "false",
                         static_cast<double>(la.adapter.effective_scale),
+                        lora_phase_gate_cstr(la.spec.phase_gate),
                         double(la.weight_elems * sizeof(__nv_bfloat16)) / (1024.0 * 1024.0));
                 }
                 std::fflush(stderr);
@@ -3210,19 +3246,90 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
 
 void NemoChonkEngine::set_decensor_think_mode(bool in_think_mode) {
     decensor_in_think_ = in_think_mode;
+    if (in_think_mode) {
+        lora_phase_state_ = 1u;
+    } else if (lora_phase_state_ == 1u) {
+        lora_phase_state_ = 2u;
+    }
     if (has_decensor()) {
         decensor_gpu_.set_think_mode(in_think_mode, decensor_cfg_, stream_);
     }
 }
 
 void NemoChonkEngine::sync_decensor_think_mode_from_history() {
-    if (!has_decensor()) return;
+    if (!has_decensor() && !has_runtime_lora_) return;
     bool in_think = false;
-    for (int64_t tid : history_ids_) {
-        if (think_open_id_ >= 0 && tid == think_open_id_) in_think = true;
-        else if (think_close_id_ >= 0 && tid == think_close_id_) in_think = false;
+    const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
+    uint8_t ph = has_chat_markers ? 0u : 2u;
+    const size_t n = history_ids_.size();
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t tid = history_ids_[i];
+        if (think_open_id_ >= 0 && tid == think_open_id_) {
+            in_think = true;
+            ph = 1u;
+        } else if (think_close_id_ >= 0 && tid == think_close_id_) {
+            in_think = false;
+            ph = 2u;
+        } else if (has_chat_markers) {
+            if (tid == inst_open_id_ || (phase_eos_id_ >= 0 && tid == phase_eos_id_)) {
+                ph = 0u;
+                in_think = false;
+            } else if (tid == inst_close_id_) {
+                const bool next_is_think =
+                    lora_expect_think_ ||
+                    (think_open_id_ >= 0 && (i + 1 < n) && history_ids_[i + 1] == think_open_id_);
+                ph = next_is_think ? 0u : 2u;
+                in_think = false;
+            }
+        }
     }
-    set_decensor_think_mode(in_think);
+    lora_phase_state_ = ph;
+    decensor_in_think_ = in_think;
+    if (has_decensor()) {
+        decensor_gpu_.set_think_mode(in_think, decensor_cfg_, stream_);
+    }
+}
+
+void NemoChonkEngine::stage_runtime_lora_think_flags(
+    const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok)
+{
+    if (!has_runtime_lora_ || !d_lora_row_think_flags_ || !h_lora_row_think_flags_ || M <= 0) {
+        return;
+    }
+    const int n = std::min(M, lora_row_think_cap_);
+    uint8_t* h_dst = h_lora_row_think_flags_ +
+        size_t(lora_think_ring_slot_) * size_t(lora_row_think_cap_);
+    lora_think_ring_slot_ = (lora_think_ring_slot_ + 1) & (kLoraThinkRingSlots - 1);
+
+    const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
+    uint8_t ph = lora_phase_state_;
+    uint8_t committed_ph = lora_phase_state_;
+    for (int m = 0; m < n; ++m) {
+        const int64_t tid = tokens[m];
+        if (think_open_id_ >= 0 && tid == think_open_id_) {
+            ph = 1u;
+        } else if (think_close_id_ >= 0 && tid == think_close_id_) {
+            ph = 2u;
+        } else if (has_chat_markers) {
+            if (tid == inst_open_id_ || (phase_eos_id_ >= 0 && tid == phase_eos_id_)) {
+                ph = 0u;
+            } else if (tid == inst_close_id_) {
+                const int64_t next_t = (m + 1 < M) ? tokens[m + 1] : peek_next_tok;
+                const bool next_is_think =
+                    lora_expect_think_ || (think_open_id_ >= 0 && next_t == think_open_id_);
+                ph = next_is_think ? 0u : 2u;
+            }
+        }
+        h_dst[m] = ph;
+        if (!save_spec_hist || m == 0) {
+            committed_ph = ph;
+        }
+    }
+    lora_phase_state_ = committed_ph;
+    active_lora_row_think_flags_ = d_lora_row_think_flags_;
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_lora_row_think_flags_, h_dst, size_t(n) * sizeof(uint8_t),
+        cudaMemcpyHostToDevice, stream_));
 }
 
 void NemoChonkEngine::sync_gdp_ring_slot_to_device() {
@@ -3233,7 +3340,16 @@ void NemoChonkEngine::sync_gdp_ring_slot_to_device() {
         cudaMemcpyHostToDevice, stream_));
 }
 
-bool NemoChonkEngine::set_active_runtime_lora(const std::string& name) {
+LoRAPhaseGate NemoChonkEngine::runtime_lora_phase_gate(const std::string& name) const noexcept {
+    auto it = runtime_lora_index_.find(name);
+    if (it == runtime_lora_index_.end() || it->second <= 0) {
+        return LoRAPhaseGate::All;
+    }
+    const size_t idx = static_cast<size_t>(it->second - 1);
+    return (idx < runtime_lora_phase_gates_.size()) ? runtime_lora_phase_gates_[idx] : LoRAPhaseGate::All;
+}
+
+bool NemoChonkEngine::set_active_runtime_lora(const std::string& name, int phase_override) {
     if (!has_runtime_lora_) {
         return name.empty();
     }
@@ -3245,19 +3361,51 @@ bool NemoChonkEngine::set_active_runtime_lora(const std::string& name) {
         }
         target_idx = it->second;
     }
-    if (target_idx == active_runtime_lora_idx_) {
+    LoRAPhaseGate eff_phase = LoRAPhaseGate::All;
+    if (target_idx > 0) {
+        if (phase_override >= 0 && phase_override <= 2) {
+            eff_phase = static_cast<LoRAPhaseGate>(phase_override);
+        } else if (phase_override > 2) {
+            return false;
+        } else {
+            eff_phase = runtime_lora_phase_gates_[size_t(target_idx - 1)];
+        }
+    }
+    if (target_idx == active_runtime_lora_idx_ && eff_phase == active_runtime_lora_phase_gate_) {
         return true;
     }
-    const auto& table = host_lora_slot_tables_[size_t(target_idx)];
+    const auto& base_table = host_lora_slot_tables_[size_t(target_idx)];
+    const RuntimeLoRASlotDesc* src_ptr = base_table.data();
+    Hash128 new_hash = runtime_lora_hashes_[size_t(target_idx)];
+    if (target_idx > 0 && eff_phase != runtime_lora_phase_gates_[size_t(target_idx - 1)]) {
+        scratch_lora_slot_table_ = base_table;
+        for (auto& desc : scratch_lora_slot_table_) {
+            desc.phase_gate = static_cast<uint32_t>(eff_phase);
+        }
+        src_ptr = scratch_lora_slot_table_.data();
+        char sbuf[64];
+        std::snprintf(sbuf, sizeof(sbuf), "%.6g", static_cast<double>(runtime_lora_scales_[size_t(target_idx)]));
+        const std::string seed =
+            runtime_lora_names_[size_t(target_idx - 1)] + ":" + sbuf + ":" + lora_phase_gate_name(eff_phase);
+        const uint64_t len = static_cast<uint64_t>(seed.size());
+        const size_t nwords = 1 + (seed.size() + 7) / 8;
+        std::vector<int64_t> words(nwords, 0);
+        words[0] = static_cast<int64_t>(len);
+        if (!seed.empty()) {
+            std::memcpy(words.data() + 1, seed.data(), seed.size());
+        }
+        new_hash = hf::blake3_128_chain(Hash128{}, words.data(), static_cast<int>(words.size()));
+    }
     HF_CUDA_CHECK(cudaMemcpyAsync(
-        d_active_lora_slots_, table.data(),
+        d_active_lora_slots_, src_ptr,
         size_t(runtime_lora_num_slots_) * sizeof(RuntimeLoRASlotDesc),
         cudaMemcpyHostToDevice, stream_));
     active_runtime_lora_idx_ = target_idx;
+    active_runtime_lora_phase_gate_ = eff_phase;
     active_runtime_lora_name_ = (target_idx == 0) ? std::string{} : runtime_lora_names_[size_t(target_idx - 1)];
-    active_runtime_lora_hash_ = runtime_lora_hashes_[size_t(target_idx)];
-    // Live KV/GDP states belong to the previous adapter; clear sequence so eval_prefill
-    // restores the newly selected adapter's isolated cached prefix from the RAM ring.
+    active_runtime_lora_hash_ = new_hash;
+    // Live KV/GDP states belong to the previous adapter/phase; clear sequence so eval_prefill
+    // restores the newly selected adapter+phase's isolated cached prefix from the RAM ring.
     reset_sequence();
     return true;
 }
@@ -3416,6 +3564,7 @@ void NemoChonkEngine::reset_sequence() {
     last_draft_d0_prob_ = 0.0f;
     last_logits_rows_ = 0;
     last_logits_selected_row_ = 0;
+    lora_phase_state_ = (inst_open_id_ >= 0 && inst_close_id_ >= 0) ? 0u : 2u;
     set_decensor_think_mode(false);
     sync_gdp_ring_slot_to_device();
     if (d_gdp_state_ && gdp_state_elems_ > 0) {
@@ -4097,11 +4246,14 @@ void NemoChonkEngine::run_block_superbatch(
         : DecensorBlockDeviceView{};
 
     float* const orig_streams = d_streams_;
+    const uint8_t* const orig_lora_flags = active_lora_row_think_flags_;
     struct StreamsRestore {
         float*& ref;
         float* saved;
-        ~StreamsRestore() { ref = saved; }
-    } restore_guard{d_streams_, orig_streams};
+        const uint8_t*& flags_ref;
+        const uint8_t* flags_saved;
+        ~StreamsRestore() { ref = saved; flags_ref = flags_saved; }
+    } restore_guard{d_streams_, orig_streams, active_lora_row_think_flags_, orig_lora_flags};
 
     if (spec.ffn_type != FfnType::Moe) {
         // Non-MoE (GDP/DSA + Dense/None): process causal micro-batches of S while threading cross-layer KV prefetch.
@@ -4110,6 +4262,7 @@ void NemoChonkEngine::run_block_superbatch(
             const bool is_first = (off == 0);
             const bool is_last  = (off + cm >= M_wide);
             d_streams_ = orig_streams + size_t(off) * size_t(R_RES * H);
+            active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + off) : nullptr;
 
             launch_wide_res_read_rmsnorm(
                 d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w,
@@ -4190,6 +4343,7 @@ void NemoChonkEngine::run_block_superbatch(
         const bool is_first = (off == 0);
         const bool is_last  = (off + cm >= M_wide);
         d_streams_ = orig_streams + size_t(off) * size_t(R_RES * H);
+        active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + off) : nullptr;
 
         launch_wide_res_read_rmsnorm(
             d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w,
@@ -4255,6 +4409,7 @@ void NemoChonkEngine::run_block_superbatch(
     for (int off = 0; off < M_wide; off += S) {
         const int cm = std::min(S, M_wide - off);
         d_streams_ = orig_streams + size_t(off) * size_t(R_RES * H);
+        active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + off) : nullptr;
 
         launch_wide_res_read_rmsnorm(
             d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
@@ -4302,7 +4457,8 @@ void NemoChonkEngine::forward_prefill_superbatch(
     bool compute_logits,
     bool return_logits,
     const std::function<bool()>& cancel_check,
-    bool skip_host_sync_if_no_copy)
+    bool skip_host_sync_if_no_copy,
+    int64_t peek_next_tok)
 {
     if (M_wide <= 0) return;
     const int past_len = cur_pos_;
@@ -4315,6 +4471,9 @@ void NemoChonkEngine::forward_prefill_superbatch(
     last_verify_ingraph_greedy_commit_ = false;
 
     for (int m = 0; m < M_wide; ++m) history_ids_.push_back(tokens[m]);
+    if (has_runtime_lora_) {
+        stage_runtime_lora_think_flags(tokens, M_wide, /*save_spec_hist=*/false, peek_next_tok);
+    }
     if (has_decensor()) {
         bool next_think = decensor_in_think_;
         for (int m = 0; m < M_wide; ++m) {
@@ -4454,7 +4613,8 @@ void NemoChonkEngine::forward_chunk(
     bool save_spec_hist,
     int32_t* h_argmax_out,
     const std::function<bool()>& cancel_check,
-    bool skip_host_sync_if_no_copy)
+    bool skip_host_sync_if_no_copy,
+    int64_t peek_next_tok)
 {
     if (M <= 0) return;
     last_verify_ingraph_mtp_kv_ = false;
@@ -4467,6 +4627,9 @@ void NemoChonkEngine::forward_chunk(
     }
 
     for (int m = 0; m < M; ++m) history_ids_.push_back(tokens[m]);
+    if (has_runtime_lora_) {
+        stage_runtime_lora_think_flags(tokens, M, save_spec_hist, peek_next_tok);
+    }
     if (has_decensor()) {
         // Track tokenizer [THINK] / [/THINK] boundaries automatically.
         // During speculative verify (save_spec_hist && M > 1), only advance think mode for
@@ -5528,13 +5691,15 @@ void NemoChonkEngine::eval_prefill(
         const bool is_last = (off + m == rem);
         const bool is_snap_boundary =
             (next_snap_idx < snap_targets.size() && cur_pos_ + m == snap_targets[next_snap_idx]);
+        const int64_t peek_next = (off + m < rem) ? tokens[eval_offset + off + m] : -1;
         if (use_sb && m >= 512 && (m % max_chunk_) == 0) {
             forward_prefill_superbatch(
                 tokens + eval_offset + off, m,
                 /*compute_logits=*/is_last,
                 /*return_logits=*/is_last,
                 cancel_check,
-                /*skip_host_sync_if_no_copy=*/!is_last);
+                /*skip_host_sync_if_no_copy=*/!is_last,
+                peek_next);
         } else {
             forward_chunk(tokens + eval_offset + off, m,
                           /*compute_logits=*/is_last,
@@ -5542,7 +5707,8 @@ void NemoChonkEngine::eval_prefill(
                           /*all_token_logits=*/false,
                           /*save_spec_hist=*/false,
                           nullptr, cancel_check,
-                          /*skip_host_sync_if_no_copy=*/!is_last);
+                          /*skip_host_sync_if_no_copy=*/!is_last,
+                          peek_next);
         }
         if (prof_chunk_active_) {
             prof_flush();

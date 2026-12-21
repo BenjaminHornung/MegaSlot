@@ -837,6 +837,7 @@ struct NemoChonkGenParams {
     int think_exit_min_tokens = 32;
     int entropy_think_exit_steps = 8;
     std::string lora_adapter;
+    int lora_phase_override = -1; // -1 = adapter default, 0=all, 1=think, 2=answer
 };
 
 struct NemoChonkGenResult {
@@ -927,6 +928,37 @@ inline NemoChonkPrefillPlan plan_nemochonk_prefill(
 
 /// Serialize JSON safely, replacing truncated or invalid UTF-8 sequences with U+FFFD
 /// instead of throwing nlohmann::json::type_error.
+inline bool resolve_requested_lora_phase(
+    const nlohmann::json& body,
+    int& out_phase_override,
+    std::string& out_err)
+{
+    out_phase_override = -1;
+    out_err.clear();
+    if (!body.is_object() || !body.contains("lora_phase")) {
+        return true;
+    }
+    const auto& v = body["lora_phase"];
+    if (v.is_null()) {
+        return true;
+    }
+    if (!v.is_string()) {
+        out_err = "\"lora_phase\" must be a string (\"all\", \"think\", \"answer\") or null";
+        return false;
+    }
+    const std::string raw = v.get<std::string>();
+    if (raw.empty()) {
+        return true;
+    }
+    uint8_t gate = 0u;
+    if (!try_parse_lora_phase_gate(raw, gate)) {
+        out_err = "Invalid \"lora_phase\" '" + raw + "' (expected \"all\", \"think\", or \"answer\")";
+        return false;
+    }
+    out_phase_override = static_cast<int>(gate);
+    return true;
+}
+
 inline bool resolve_requested_lora_adapter(
     const nlohmann::json& body,
     const std::string& base_model_id,
@@ -1052,7 +1084,8 @@ private:
         RequestPriority prio,
         const std::vector<int>& cache_breakpoints,
         const std::function<bool()>& cancel_check = nullptr,
-        const std::string& lora_adapter = {});
+        const std::string& lora_adapter = {},
+        int lora_phase_override = -1);
 
     int effective_max_ctx() const;
 
