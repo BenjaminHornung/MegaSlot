@@ -199,6 +199,82 @@ bool is_temp_spill_file(const fs::path& p) {
     return name.find(".tmp.") != std::string::npos;
 }
 
+bool is_16_hex_dirname(const std::string& name) noexcept {
+    if (name.size() != 16) return false;
+    for (char c : name) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool has_suffix(const std::string& s, const char* suffix) noexcept {
+    const size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+struct SiblingLockGuard {
+#if defined(_WIN32)
+    HANDLE h = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
+    bool locked = false;
+
+    SiblingLockGuard() = default;
+    SiblingLockGuard(const SiblingLockGuard&) = delete;
+    SiblingLockGuard& operator=(const SiblingLockGuard&) = delete;
+
+    // Attempts to acquire a non-blocking exclusive lock if `lock_path` exists.
+    // If `lock_path` does not exist, returns true (unlocked) with `locked == false`.
+    bool try_lock_if_exists(const std::string& lock_path) {
+        if (lock_path.empty()) return true;
+#if defined(_WIN32)
+        h = ::CreateFileA(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return true;
+        OVERLAPPED ov{};
+        if (!::LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+            ::CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        locked = true;
+        return true;
+#else
+        std::error_code ec;
+        if (!fs::exists(lock_path, ec) || ec) return true;
+        fd = ::open(lock_path.c_str(), O_RDWR);
+        if (fd < 0) return true;
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            fd = -1;
+            return false;
+        }
+        locked = true;
+        return true;
+#endif
+    }
+
+    ~SiblingLockGuard() {
+#if defined(_WIN32)
+        if (h != INVALID_HANDLE_VALUE) {
+            if (locked) {
+                OVERLAPPED ov{};
+                (void)::UnlockFileEx(h, 0, 1, 0, &ov);
+            }
+            ::CloseHandle(h);
+        }
+#else
+        if (fd >= 0) {
+            if (locked) (void)::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+#endif
+    }
+};
+
 struct WriteFileResult {
     bool committed = false;
     bool dir_synced = false;
@@ -575,7 +651,7 @@ void PrefixDiskSpill::scan_existing() {
             const uint64_t fsz = static_cast<uint64_t>(st.st_size);
             const int64_t f_mtime = static_cast<int64_t>(st.st_mtime);
             ::close(fd);
-            foreign_files_.push_back(ForeignFile{p, fsz, f_mtime});
+            foreign_files_.push_back(ForeignFile{p, std::string{}, fsz, f_mtime});
             foreign_bytes_ += fsz;
             bytes += fsz;
             continue;
@@ -628,7 +704,7 @@ void PrefixDiskSpill::scan_existing() {
             const uint64_t fsz = static_cast<uint64_t>(st.st_size);
             const int64_t f_mtime = static_cast<int64_t>(st.st_mtime);
             ::close(fd);
-            foreign_files_.push_back(ForeignFile{p, fsz, f_mtime});
+            foreign_files_.push_back(ForeignFile{p, std::string{}, fsz, f_mtime});
             foreign_bytes_ += fsz;
             bytes += fsz;
             continue;
@@ -694,49 +770,50 @@ void PrefixDiskSpill::scan_sibling_fp_dirs() {
         if (ec || !ent.is_directory(ec)) continue;
         std::error_code cec;
         const fs::path sib = ent.path();
+        // R4: Only inspect canonical 16-lowercase-hex model fingerprint directories.
+        if (!is_16_hex_dirname(sib.filename().string())) continue;
         if (fs::weakly_canonical(sib, cec) == cur_canon || cec) continue;
 
-        // P2-10: Respect active .lock files on sibling fingerprint dirs (never touch live sibling dirs!).
+        // P2-10 / R4: Respect active .lock files on sibling fingerprint dirs (never touch live sibling dirs!).
         const std::string sib_lock = (sib / ".lock").string();
-#if defined(_WIN32)
-        HANDLE h = CreateFileA(sib_lock.c_str(), GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            OVERLAPPED ov{};
-            if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
-                CloseHandle(h);
-                continue;
-            }
-            UnlockFileEx(h, 0, 1, 0, &ov);
-            CloseHandle(h);
-        }
-#else
-        if (fs::exists(sib_lock, cec) && !cec) {
-            int lfd = ::open(sib_lock.c_str(), O_RDWR);
-            if (lfd >= 0) {
-                const int rc = ::flock(lfd, LOCK_EX | LOCK_NB);
-                if (rc != 0) {
-                    ::close(lfd);
-                    continue;
-                }
-                (void)::flock(lfd, LOCK_UN);
-                ::close(lfd);
-            }
-        }
-#endif
-        for (const char* sub : {"kv", "st"}) {
-            const fs::path sd = sib / sub;
-            std::error_code sec;
-            if (!fs::exists(sd, sec) || sec || !fs::is_directory(sd, sec)) continue;
-            for (const auto& fe : fs::directory_iterator(sd, sec)) {
-                if (sec || !fe.is_regular_file(sec)) continue;
-                if (is_temp_spill_file(fe.path())) continue;
-                struct stat st{};
-                const std::string p = fe.path().string();
-                if (::stat(p.c_str(), &st) == 0 && st.st_size > 0) {
+        {
+            SiblingLockGuard guard;
+            if (!guard.try_lock_if_exists(sib_lock)) continue;
+            for (const char* sub : {"kv", "st"}) {
+                const bool is_st = (std::strcmp(sub, "st") == 0);
+                const char* expected_ext = is_st ? ".st" : ".kv";
+                const fs::path sd = sib / sub;
+                std::error_code sec;
+                if (!fs::exists(sd, sec) || sec || !fs::is_directory(sd, sec)) continue;
+                for (const auto& fe : fs::directory_iterator(sd, sec)) {
+                    if (sec || !fe.is_regular_file(sec)) continue;
+                    if (is_temp_spill_file(fe.path())) continue;
+                    const std::string fname = fe.path().filename().string();
+                    if (!has_suffix(fname, expected_ext)) continue;
+                    const std::string p = fe.path().string();
+                    int fd = spill_open(p, O_RDONLY);
+                    if (fd < 0) continue;
+                    struct stat st{};
+                    bool valid_hdr = false;
+                    if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+                        if (is_st) {
+                            DiskStateHeader hdr{};
+                            valid_hdr = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                                        hdr.magic == STATE_MAGIC &&
+                                        hdr.version == FORMAT_VER &&
+                                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + hdr.payload_bytes;
+                        } else {
+                            DiskKvHeader hdr{};
+                            valid_hdr = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                                        hdr.magic == KV_MAGIC &&
+                                        hdr.version == FORMAT_VER &&
+                                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + hdr.payload_bytes;
+                        }
+                    }
+                    ::close(fd);
+                    if (!valid_hdr) continue;
                     const uint64_t fsz = static_cast<uint64_t>(st.st_size);
-                    foreign_files_.push_back(ForeignFile{p, fsz, static_cast<int64_t>(st.st_mtime)});
+                    foreign_files_.push_back(ForeignFile{p, sib_lock, fsz, static_cast<int64_t>(st.st_mtime)});
                     foreign_bytes_ += fsz;
                 }
             }
@@ -883,8 +960,6 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!wres.dir_synced) {
                 last_error_ = wres.error;
-            } else {
-                last_error_.clear();
             }
             // P2-10: Drop matching foreign file entry if committing overwrites it.
             remove_foreign_file_locked(path);
@@ -947,8 +1022,6 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!wres.dir_synced) {
                 last_error_ = wres.error;
-            } else {
-                last_error_.clear();
             }
             // P2-10: Drop matching foreign file entry if committing overwrites it.
             remove_foreign_file_locked(path);
@@ -980,6 +1053,12 @@ void PrefixDiskSpill::enforce_disk_budget_locked() {
     while (total_bytes_.load(std::memory_order_relaxed) > max_bytes_ &&
            foreign_skip < foreign_files_.size()) {
         const ForeignFile ff = foreign_files_[foreign_skip];
+        // R4: Re-check and hold sibling .lock immediately before deleting a sibling foreign file.
+        SiblingLockGuard guard;
+        if (!ff.sib_lock_path.empty() && !guard.try_lock_if_exists(ff.sib_lock_path)) {
+            ++foreign_skip;
+            continue;
+        }
         if (unlink_spill_file(ff.path)) {
             foreign_bytes_ = (foreign_bytes_ > ff.file_bytes) ? (foreign_bytes_ - ff.file_bytes) : 0;
             foreign_files_.erase(foreign_files_.begin() + static_cast<ptrdiff_t>(foreign_skip));

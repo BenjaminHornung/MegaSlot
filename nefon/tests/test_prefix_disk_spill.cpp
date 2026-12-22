@@ -678,12 +678,15 @@ int main(int argc, char** argv) {
             fs::create_directory(bad_path);
             check(sp.enqueue_kv(h_bad, km, p_kv.data(), KV_SZ),
                   "p1(d): enqueue_kv accepts write whose rename will fail");
-            // P2-11: Even if a subsequent small write succeeds before flush(), flush() must report false!
+            // P2-11 / R4: Even if a subsequent small write succeeds before flush(), flush() must report false
+            // AND preserve last_error() (not clear it on the subsequent clean write).
             const Hash128 h_after = mk_hash(3303);
             check(sp.enqueue_kv(h_after, km, p_kv.data(), KV_SZ),
                   "P2-11: enqueue subsequent good write before flush");
             check(!sp.flush() && sp.write_errors() >= 1 && !sp.has_kv(h_bad) && sp.has_kv(h_after),
                   "P2-11: flush() returns false even when later write succeeded");
+            check(!sp.last_error().empty(),
+                  "R4: last_error() preserved after subsequent succeeding write");
             // Next flush with no new errors returns true (non-sticky!).
             const Hash128 h_clean = mk_hash(3304);
             check(sp.enqueue_kv(h_clean, km, p_kv.data(), KV_SZ) && sp.flush(),
@@ -692,56 +695,80 @@ int main(int argc, char** argv) {
             fs::remove_all(err_dir);
         }
 
-        // (e) P2-10: foreign_bytes_ preserved on clear() + sibling scan respects .lock
+        // (e) P2-10 / R4: foreign_bytes_ preserved on clear(), sibling scan requires 16-hex dirs + valid spill headers,
+        //     and re-checks sibling .lock right before deletion.
         {
             const std::string sib_root = p1_dir + "_sib";
             fs::remove_all(sib_root);
             const std::string dir_a = sib_root + "/0000000000000001";
             const std::string dir_b = sib_root + "/0000000000000002";
             const std::string dir_c = sib_root + "/0000000000000003";
-            fs::create_directories(dir_b + "/kv");
-            fs::create_directories(dir_c + "/kv");
-            // Create a fake foreign file larger than min budget in unlocked sibling dir_b
+            const std::string dir_nonhex = sib_root + "/not_a_fp_dir_xx";
+            const std::string dir_relock = sib_root + "/0000000000000004";
+            fs::create_directories(dir_nonhex + "/kv");
+
             const size_t min_budget = (KV_SZ + ST_SZ) * 2;
-            const size_t foreign_sz = min_budget + 4096;
-            const std::string sib_file = dir_b + "/kv/foreign_b.bin";
+            const size_t sib_kv_sz = min_budget + 4096;
+            auto write_valid_sib_kv = [&](const std::string& d, uint64_t fp, uint64_t seed) -> std::string {
+                PrefixDiskSpill tmp;
+                if (!tmp.init(d, sib_kv_sz * 4, sib_kv_sz, ST_SZ, 0, fp, /*scan_siblings=*/false)) return {};
+                const Hash128 h = mk_hash(seed);
+                std::vector<uint8_t> payload(sib_kv_sz, 0x42);
+                PrefixDiskSpill::KvDiskMeta km{};
+                km.prefix_tokens = 256;
+                tmp.enqueue_kv(h, km, payload.data(), sib_kv_sz);
+                tmp.flush();
+                const std::string p = PrefixDiskSpillTestAccess::kv_path(tmp, h);
+                tmp.release();
+                return p;
+            };
+
+            const std::string sib_file = write_valid_sib_kv(dir_b, 0xBBBBULL, 4101);
+            const std::string sib_c_file = write_valid_sib_kv(dir_c, 0xCCCCULL, 4102);
+            const std::string sib_relock_file = write_valid_sib_kv(dir_relock, 0xDDDDULL, 4103);
+            check(!sib_file.empty() && !sib_c_file.empty() && !sib_relock_file.empty(),
+                  "R4: wrote valid spill-header sibling KV files");
+
+            // Invalid/non-header file inside a 16-hex dir must NOT be scanned or deleted.
+            const std::string sib_bad_hdr = dir_b + "/kv/junk.kv";
             {
-                std::ofstream f(sib_file, std::ios::binary);
-                std::string pad(foreign_sz, 'B');
+                std::ofstream f(sib_bad_hdr, std::ios::binary);
+                std::string pad(sib_kv_sz, 'J');
                 f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
             }
-            // Create a locked sibling dir_c with a file that must NOT be deleted
-            const std::string sib_c_file = dir_c + "/kv/locked_c.bin";
+            // Non-16-hex sibling dir must NOT be scanned or deleted even with .kv extension.
+            const std::string nonhex_file = dir_nonhex + "/kv/keep_me.kv";
             {
-                std::ofstream f(sib_c_file, std::ios::binary);
-                std::string pad(foreign_sz, 'C');
+                std::ofstream f(nonhex_file, std::ios::binary);
+                std::string pad(sib_kv_sz, 'N');
                 f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
             }
+
             const std::string sib_c_lock = dir_c + "/.lock";
             int c_lfd = ::open(sib_c_lock.c_str(), O_CREAT | O_RDWR, 0644);
             const bool locked_c = (c_lfd >= 0 && ::flock(c_lfd, LOCK_EX | LOCK_NB) == 0);
             check(locked_c, "P2-10: locked sibling dir_c");
 
-            // Budget == min_budget < foreign_sz forces unlocked foreign_b to be evicted, locked_c untouched.
+            // Budget == min_budget < sib_kv_sz forces unlocked valid sibling_b to be evicted;
+            // locked dir_c, non-hex dir, and invalid-header junk.kv must all remain intact.
             PrefixDiskSpill sp;
             check(sp.init(dir_a, min_budget, KV_SZ, ST_SZ, 0, 0xAAAAULL, /*scan_siblings=*/true),
                   "P2-10: init with scan_siblings=true");
-            check(!fs::exists(sib_file), "P2-10: unlocked sibling foreign file evicted over budget");
+            check(!fs::exists(sib_file), "P2-10/R4: unlocked valid-header sibling foreign file evicted over budget");
             check(fs::exists(sib_c_file), "P2-10: locked sibling file preserved");
+            check(fs::exists(sib_bad_hdr), "R4: invalid-header file inside 16-hex sibling dir preserved");
+            check(fs::exists(nonhex_file), "R4: non-16-hex sibling dir untouched");
             sp.release();
 
-            // Re-test clear() preserves foreign_bytes_ when budget is large enough to keep foreign file.
-            {
-                std::ofstream f(sib_file, std::ios::binary);
-                std::string pad(2048, 'D');
-                f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
-            }
+            // Re-test re-checking .lock right before deletion during enforce_disk_budget_locked()
+            // + clear() preserving foreign_bytes_ when under budget.
+            const std::string sib_small = write_valid_sib_kv(dir_b, 0xBBBBULL, 4104);
             PrefixDiskSpill sp2;
-            check(sp2.init(dir_a, 4ULL << 20, KV_SZ, ST_SZ, 0, 0xAAAAULL, /*scan_siblings=*/true),
+            check(sp2.init(dir_a, sib_kv_sz * 4, KV_SZ, ST_SZ, 0, 0xAAAAULL, /*scan_siblings=*/true),
                   "P2-10: init keeping foreign file under budget");
             const uint64_t tb_before = sp2.total_bytes();
             sp2.clear();
-            check(sp2.total_bytes() == tb_before && tb_before >= 2048,
+            check(sp2.total_bytes() == tb_before && tb_before >= sib_kv_sz,
                   "P2-10: clear() preserves foreign_bytes_");
             sp2.release();
 

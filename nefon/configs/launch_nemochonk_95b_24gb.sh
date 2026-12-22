@@ -57,7 +57,12 @@ MOE_TAIL_SKIP="${MOE_TAIL_SKIP:-}"
 # Override any variable in the caller env (e.g. NEFON_NEMOCHONK_Q4_TRUNK=0 NEFON_NEMOCHONK_PSR_CAP=0 for 100% MXFP8 exact;
 # MEGASLOT_NEMOCHONK_* takes precedence over the legacy NEFON_* spelling).
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-1}"
-export NEFON_NEMOCHONK_ENABLE_MTP="${NEFON_NEMOCHONK_ENABLE_MTP:-0}"
+# Only export ENABLE_MTP if explicitly set by the caller so CLI --mtp is not silently overridden.
+if [[ -n "${MEGASLOT_NEMOCHONK_ENABLE_MTP+x}" ]]; then
+  export MEGASLOT_NEMOCHONK_ENABLE_MTP
+elif [[ -n "${NEFON_NEMOCHONK_ENABLE_MTP+x}" ]]; then
+  export NEFON_NEMOCHONK_ENABLE_MTP
+fi
 export NEFON_NEMOCHONK_Q4_TRUNK="${NEFON_NEMOCHONK_Q4_TRUNK:-1}"
 export NEFON_NEMOCHONK_PSR_PROTECT="${NEFON_NEMOCHONK_PSR_PROTECT:-1}"
 export NEFON_NEMOCHONK_PSR_CAP="${NEFON_NEMOCHONK_PSR_CAP:-strict0}"

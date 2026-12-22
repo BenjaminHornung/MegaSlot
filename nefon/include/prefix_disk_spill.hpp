@@ -73,7 +73,8 @@ public:
               uint32_t kv_layout_tag = 0, uint64_t model_fp = 0, bool scan_siblings = false);
     void release();
     // Blocks until all queued writes finish. Returns true if enabled, not stopped,
-    // and the most recent write/directory-sync succeeded (errors are non-sticky).
+    // and no write/directory-sync errors occurred since the previous flush()
+    // (the return status is non-sticky across subsequent clean flushes).
     bool flush();
     void clear();
 
@@ -205,6 +206,7 @@ private:
     uint64_t next_gen_ = 1;
     struct ForeignFile {
         std::string path;
+        std::string sib_lock_path; // non-empty for files discovered in sibling 16-hex fp dirs
         uint64_t file_bytes = 0;
         int64_t mtime_sec = 0;
     };

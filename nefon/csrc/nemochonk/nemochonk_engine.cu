@@ -946,6 +946,19 @@ bool is_q4_trunk_eligible(
 
 } // namespace
 
+void launch_nemochonk_argmax_batch_for_test(
+    const float* d_logits,
+    int32_t* d_out_argmax,
+    int M,
+    int V,
+    cudaStream_t stream,
+    int banned_tok,
+    float* d_stage_vals,
+    int32_t* d_stage_idx)
+{
+    launch_argmax_batch(d_logits, d_out_argmax, M, V, stream, banned_tok, d_stage_vals, d_stage_idx);
+}
+
 int NemoChonkEngine::resolve_mtp_draft_k(int opt_draft_k, int cfg_mtp_depth, const char* env_val) noexcept {
     if (opt_draft_k > 0) {
         return std::clamp(opt_draft_k, 1, MAX_SPEC_K);
@@ -1347,6 +1360,7 @@ void NemoChonkEngine::release() {
     prefix_fast_lookup_ = true;
     m1_dsa_graph_regime_ = -1;
     shortcut_overlaps_ = 0;
+    dsa_prefill_flushes_ = 0;
     gdp_heads_total_ = 0;
     gdp_ring_slots_ = 1;
     gdp_ring_slot_ = 0;
@@ -4499,6 +4513,10 @@ void NemoChonkEngine::run_mixer(
     const float dsa_scale = 1.0f / std::sqrt(float(D));
     uint8_t* kv_cache = d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_;
     const int total_pos = past_len + M;
+    if (dsa_prefill_needs_flush(dsa_use_dpos, dsa_kv_is_host_, M, total_pos, cfg_.dsa_topk)) {
+        launch_dsa_prefill_flush(stream_, M);
+        ++dsa_prefill_flushes_;
+    }
     const bool sparse_all_rows = spec.use_sparse && (past_len >= cfg_.dsa_topk);
     const bool allow_full_prefix_stage = (dsa_host_stage_opt_ == 0) || !sparse_all_rows;
 

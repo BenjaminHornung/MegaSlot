@@ -573,7 +573,7 @@ inline const std::vector<Spec>& registry() {
                         "Enable direct f32 x bf16 small-N (N<=128) prefill kernel"),
         // ---- DSA indexer & MQA knobs ----
         detail::mk_bool("NEFON_DSA_IDX_SYNC", "0",
-                        "Force stream sync before DSA indexer scoring (default 1 on Windows, 0 on Linux/WSL)"),
+                        "Force stream sync before DSA indexer scoring (default 1 on Windows, M>=9 on WSL2/DXG, 0 on native Linux KFD)"),
         detail::mk_bool("NEFON_DSA_IDX_TILED", "1",
                         "Enable tiled-16 DSA indexer score kernel for M>8"),
         detail::mk_bool("NEFON_DSA_IDX_WMMA", "1",

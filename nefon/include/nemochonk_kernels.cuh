@@ -393,6 +393,14 @@ void launch_dsa_idx_k_quant_store_i4(
     int past_len, int M, int max_seq, int idx_d,
     cudaStream_t stream);
 
+// Returns true when a dense non-dpos VRAM-KV prefill micro-batch needs a WSL2/DXG
+// stream flush because the indexer scorer returns early before maybe_sync_dsa_idx_amd.
+inline bool dsa_prefill_needs_flush(bool dpos, bool kv_host, int M,
+                                    int total_pos, int topk) noexcept {
+    return !dpos && !kv_host && M > 8 && total_pos <= topk;
+}
+void launch_dsa_prefill_flush(cudaStream_t stream, int M);
+
 // Scores indexer keys and selects exact Top-K indices per token m.
 // Dense fast-path when past_len + M <= topk: sets d_topk_counts[m] = past_len + m + 1.
 // d_scores_scratch must hold at least M * (past_len + M) floats when past_len + M > topk.

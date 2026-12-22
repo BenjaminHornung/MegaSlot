@@ -8639,6 +8639,15 @@ inline void maybe_sync_dsa_idx_amd(cudaStream_t stream, int M, const char* calle
 }
 #endif
 
+void launch_dsa_prefill_flush(cudaStream_t stream, int M) {
+#if defined(__HIP_PLATFORM_AMD__)
+    maybe_sync_dsa_idx_amd(stream, M, "launch_dsa_prefill_flush");
+#else
+    (void)stream;
+    (void)M;
+#endif
+}
+
 void launch_dsa_idx_score_topk(
     const float* iq,
     const float* iw_scaled,

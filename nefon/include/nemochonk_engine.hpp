@@ -263,6 +263,7 @@ public:
     bool gdp_decode_fused_enabled() const noexcept { return gdp_decode_fused_; }
     bool dsa_idx_bf16_fused_enabled() const noexcept { return dsa_idx_bf16_fused_; }
     bool dsa_kv_cross_prefetch_enabled() const noexcept { return dsa_kv_cross_prefetch_; }
+    uint64_t dsa_prefill_flushes() const noexcept { return dsa_prefill_flushes_; }
 
     void save_session(const std::string& path) const;
     bool load_session(const std::string& path);
@@ -863,6 +864,7 @@ private:
     std::vector<float> h_verify_logits_;
     uint64_t m1_graph_launches_ = 0;
     uint64_t shortcut_overlaps_ = 0;
+    uint64_t dsa_prefill_flushes_ = 0;
 
     // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs (with fixed-size LRU caches)
     bool use_m1_graphs_ = false;
@@ -974,6 +976,17 @@ private:
     std::unique_ptr<CacheScout> cache_scout_;
     std::vector<int> pending_prefix_breakpoints_;
 };
+
+// Test entry point forwarding directly to the engine's internal two-stage argmax launcher.
+void launch_nemochonk_argmax_batch_for_test(
+    const float* d_logits,
+    int32_t* d_out_argmax,
+    int M,
+    int V,
+    cudaStream_t stream,
+    int banned_tok,
+    float* d_stage_vals,
+    int32_t* d_stage_idx);
 
 } // namespace nemochonk
 } // namespace hf

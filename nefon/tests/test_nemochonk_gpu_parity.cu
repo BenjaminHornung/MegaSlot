@@ -1,3 +1,4 @@
+#include "env_compat.hpp"
 #include "json.hpp"
 #include "nemochonk_engine.hpp"
 #include "nemochonk_http_server.hpp"
@@ -10,6 +11,7 @@
 #include "pure_lru.cuh"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -9263,43 +9265,95 @@ void test_prefix_disk_spill_restart_persistence() {
             mfp_fp8 = eng.model_fp();
             wfp_fp8 = eng.weights_tokenizer_fp();
 
-            // 2. P1-1: rollback_last_verify crossing/near 256-token boundary matches exact replay.
+            // 2. P1-1 / R3-a: Real rollback cache test drafting greedy tokens across 256-token boundary,
+            //    asserting accepted==3, rolling back to 255, continuing with different tokens past 256,
+            //    and verifying prefix restore matches a fresh reference run.
             const int V = eng.config().vocab_size;
             std::vector<int64_t> p254(254);
             for (int i = 0; i < 254; ++i) p254[i] = int64_t((i * 37 + 11) % V);
             const int64_t pending = int64_t(17 % V);
-            const int64_t drafts[3] = {int64_t(23 % V), int64_t(29 % V), int64_t(31 % V)};
-            eng.eval_prefill(p254.data(), static_cast<int>(p254.size()), 0);
-            auto vr = eng.verify_draft_tokens(pending, drafts, 3, /*return_logits=*/false);
-            const bool rb_ok = eng.rollback_last_verify(0);
-            check(rb_ok && eng.current_seq_len() == 255,
-                  "P1-1: rollback_last_verify(0) after verify at pos=254 restores cur_pos==255");
-            const int64_t next_tok = int64_t(41 % V);
-            (void)eng.eval_step(next_tok, 255, /*return_logits=*/true);
-            std::vector<float> logits_after_rb(size_t(V), 0.0f);
-            std::memcpy(logits_after_rb.data(), eng.host_logits(), size_t(V) * sizeof(float));
 
-            eng.reset_sequence();
+            // Compute 3 real greedy tokens starting from pending @ pos=254.
             eng.eval_prefill(p254.data(), static_cast<int>(p254.size()), 0);
-            (void)eng.eval_step(pending, 254, /*return_logits=*/false);
-            (void)eng.eval_step(next_tok, 255, /*return_logits=*/true);
+            int64_t g0 = eng.eval_step(pending, 254, /*return_logits=*/false);
+            int64_t g1 = eng.eval_step(g0, 255, /*return_logits=*/false);
+            int64_t g2 = eng.eval_step(g1, 256, /*return_logits=*/false);
+            const int64_t drafts[3] = {g0, g1, g2};
+
+            // Run verify on a fresh engine (empty prefix cache) so save_prefix_boundaries runs across 256.
+            std::vector<float> logits_after_rb(size_t(V), 0.0f);
+            std::vector<float> logits_restored(size_t(V), 0.0f);
             std::vector<float> logits_ref(size_t(V), 0.0f);
-            std::memcpy(logits_ref.data(), eng.host_logits(), size_t(V) * sizeof(float));
-            const float md = max_abs_diff(logits_after_rb, logits_ref);
-            check(md < 1e-3f, "P1-1: post-rollback_last_verify logits match fresh replay");
+            std::vector<int64_t> alt_seq = p254;
+            int64_t tail_tok = 0;
+            size_t match_alt = 0;
+            size_t hits_before = 0, hits_after = 0;
+            {
+                NemoChonkEngine eng_rb;
+                eng_rb.init(model_dir.string(), opt);
+                eng_rb.eval_prefill(p254.data(), static_cast<int>(p254.size()), 0);
+                auto vr = eng_rb.verify_draft_tokens(pending, drafts, 3, /*return_logits=*/false);
+                check(vr.accepted == 3, "R3-a P1-1: verify_draft_tokens accepts all 3 real greedy tokens across pos 256");
+
+                const bool rb_ok = eng_rb.rollback_last_verify(0);
+                check(rb_ok && eng_rb.current_seq_len() == 255,
+                      "P1-1: rollback_last_verify(0) after verify at pos=254 restores cur_pos==255");
+
+                // Continue with DIFFERENT tokens past 256 so a stale prefix hash would poison the cache.
+                const int64_t alt_tok = int64_t((g0 + 7) % V);
+                tail_tok = int64_t((alt_tok + 13) % V);
+                alt_seq.push_back(pending);
+                alt_seq.push_back(alt_tok);
+                for (int t = 0; t < 4; ++t) alt_seq.push_back(int64_t((alt_tok + 19 + t * 5) % V));
+                for (size_t pos = 255; pos < alt_seq.size(); ++pos) {
+                    (void)eng_rb.eval_step(alt_seq[pos], static_cast<int>(pos), /*return_logits=*/false);
+                }
+                (void)eng_rb.eval_step(tail_tok, static_cast<int>(alt_seq.size()), /*return_logits=*/true);
+                std::memcpy(logits_after_rb.data(), eng_rb.host_logits(), size_t(V) * sizeof(float));
+
+                // Restore from prefix cache (must hit >=256 with the NEW alt_seq hash, NOT the rolled-back draft hash!).
+                hits_before = eng_rb.prefix_cache_stats().hits;
+                eng_rb.reset_sequence();
+                match_alt = eng_rb.prefix_match_len(alt_seq.data(), alt_seq.size());
+                eng_rb.eval_prefill(alt_seq.data(), static_cast<int>(alt_seq.size()), 0);
+                hits_after = eng_rb.prefix_cache_stats().hits;
+                (void)eng_rb.eval_step(tail_tok, static_cast<int>(alt_seq.size()), /*return_logits=*/true);
+                std::memcpy(logits_restored.data(), eng_rb.host_logits(), size_t(V) * sizeof(float));
+                eng_rb.release();
+            }
+
+            // Compare against a completely fresh reference engine with an empty prefix cache.
+            {
+                NemoChonkInitOptions opt_ref = opt;
+                opt_ref.prefix_kv_budget_gb = 0.0f;
+                opt_ref.prefix_ring_ram_mib = 0;
+                NemoChonkEngine eng_ref;
+                eng_ref.init(model_dir.string(), opt_ref);
+                eng_ref.eval_prefill(alt_seq.data(), static_cast<int>(alt_seq.size()), 0);
+                (void)eng_ref.eval_step(tail_tok, static_cast<int>(alt_seq.size()), /*return_logits=*/true);
+                std::memcpy(logits_ref.data(), eng_ref.host_logits(), size_t(V) * sizeof(float));
+                eng_ref.release();
+            }
+
+            const float md_rb = max_abs_diff(logits_after_rb, logits_ref);
+            const float md_restore = max_abs_diff(logits_restored, logits_ref);
+            check(md_rb < 1e-3f, "P1-1: post-rollback_last_verify logits match fresh replay");
+            check(match_alt >= 256 && hits_after > hits_before && md_restore < 1e-3f,
+                  "R3-a P1-1: prefix restore after rollback+alt-continuation matches fresh reference (<1e-3f)");
 
             // 3. B1: Sampled M=1 (skip_argmax) produces identical greedy token at temp=0.
             NemoChonkSampleParams sp{};
             sp.temperature = 0.0f;
-            const int32_t greedy_t = eng.eval_step(int64_t(53 % V), 256, /*return_logits=*/true);
             eng.reset_sequence();
-            eng.eval_prefill(p254.data(), static_cast<int>(p254.size()), 0);
-            (void)eng.eval_step(pending, 254, false);
-            (void)eng.eval_step(next_tok, 255, false);
-            const int32_t samp_t = eng.eval_step_sampled(int64_t(53 % V), 256, sp);
+            eng.eval_prefill(alt_seq.data(), static_cast<int>(alt_seq.size()), 0);
+            (void)eng.eval_step(tail_tok, static_cast<int>(alt_seq.size()), false);
+            const int32_t greedy_t = eng.eval_step(int64_t(53 % V), static_cast<int>(alt_seq.size()) + 1, /*return_logits=*/true);
+            eng.reset_sequence();
+            eng.eval_prefill(alt_seq.data(), static_cast<int>(alt_seq.size()), 0);
+            (void)eng.eval_step(tail_tok, static_cast<int>(alt_seq.size()), false);
+            const int32_t samp_t = eng.eval_step_sampled(int64_t(53 % V), static_cast<int>(alt_seq.size()) + 1, sp);
             check(greedy_t == samp_t, "B1: sampled M=1 (skip_argmax) matches greedy M=1 token");
             eng.release();
-            (void)vr;
         }
         {
             NemoChonkInitOptions opt;
@@ -9325,6 +9379,487 @@ void test_prefix_disk_spill_restart_persistence() {
     }
 
     fs::remove_all(base_dir, ec);
+}
+
+// A1 regression test: dsa_prefill_needs_flush predicate + tiny 8-DSA-block engine parity
+// across fp8/k4v2 and KV_HOST=0 vs 1 for prompts of 1536, 2048, 2049, 4096 tokens.
+void test_a1_dsa_prefill_flush_parity() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    // 1. Predicate checks
+    check(dsa_prefill_needs_flush(false, false, 512, 2048, 2048),
+          "A1 predicate: (dpos=false, kv_host=false, M=512, total_pos=2048, topk=2048) == true");
+    check(!dsa_prefill_needs_flush(true, false, 512, 2048, 2048),
+          "A1 predicate: dpos=true == false");
+    check(!dsa_prefill_needs_flush(false, true, 512, 2048, 2048),
+          "A1 predicate: kv_host=true == false");
+    check(!dsa_prefill_needs_flush(false, false, 8, 2048, 2048),
+          "A1 predicate: M=8 == false");
+    check(!dsa_prefill_needs_flush(false, false, 512, 2049, 2048),
+          "A1 predicate: total_pos=2049 > topk=2048 == false");
+
+    // 2. Tiny 8-DSA-block engine parity (dsa_topk=2048, chunk=512)
+    const fs::path tmp_dir = fs::temp_directory_path() / "megaslot_test_a1_dsa_flush_8blk";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const int dim = 128, head_dim = 256, hidden_dim = 128;
+    const int n_heads = 2, n_kv_heads = 1, vocab_size = 256, num_res = 3;
+    const int dsa_topk = 2048, idx_h = 4, idx_d = 128;
+    constexpr int n_dsa = 8;
+
+    nlohmann::json params = {
+        {"dim", dim},
+        {"n_layers", n_dsa},
+        {"head_dim", head_dim},
+        {"hidden_dim", hidden_dim},
+        {"n_heads", n_heads},
+        {"n_kv_heads", n_kv_heads},
+        {"vocab_size", vocab_size},
+        {"max_position_embeddings", 4200},
+        {"norm_eps", 1e-5},
+        {"squared_relu_tanh_clamp_scale", 16.0},
+        {"hybrid_layer_pattern", "********"},
+        {"dsa", {
+            {"topk", dsa_topk},
+            {"n_heads", idx_h},
+            {"head_dim", idx_d},
+            {"norm_eps", 1e-6},
+            {"fp8_indexer", true},
+            {"fp8_kv_cache", true}
+        }},
+        {"residual", {
+            {"wide_residual", {
+                {"num_residuals", num_res},
+                {"wide_embedding", false},
+                {"write_init_scale", 0.01},
+                {"retention", {{"init", 0.999}, {"max_forget", 0.1}}}
+            }}
+        }},
+        {"mtp", nullptr}
+    };
+    {
+        std::ofstream pf(tmp_dir / "params.json");
+        pf << params.dump(2);
+    }
+
+    auto make_bf16 = [](int rows, int cols, float sc, int seed) {
+        std::vector<uint16_t> out(static_cast<size_t>(rows) * cols);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const float v = sc * (std::sin(0.067f * (r + seed) + 0.109f * c) +
+                                      0.35f * std::cos(0.041f * r - 0.083f * (c + seed)));
+                out[static_cast<size_t>(r) * cols + c] = nemochonk_f32_to_bf16_bits(v);
+            }
+        }
+        return out;
+    };
+    auto make_f32 = [](size_t n, float base, float amp, int seed) {
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = base + amp * std::sin(0.13f * float(i + seed));
+        return out;
+    };
+
+    SyntheticSafetensorsWriter sw;
+    sw.add_bf16("tok_embeddings.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.35f, 1));
+    sw.add_f32("wide_residual_readout.read_logit", {num_res}, {0.4f, -0.2f, 0.3f});
+    sw.add_f32("norm.weight", {dim}, make_f32(dim, 1.0f, 0.05f, 2));
+    sw.add_bf16("output.weight", {vocab_size, dim}, make_bf16(vocab_size, dim, 0.14f, 3));
+    const int dq = n_heads * head_dim, dkv = n_kv_heads * head_dim;
+    for (int b = 0; b < n_dsa; ++b) {
+        const std::string pfx = "layers." + std::to_string(b) + ".";
+        const int sd = 10 + b * 20;
+        sw.add_f32(pfx + "attention_connection.reader.read_logit", {num_res}, {0.3f, -0.1f, 0.2f});
+        sw.add_f32(pfx + "attention_connection.writer.write_logit", {num_res}, {0.1f, 0.25f, -0.15f});
+        sw.add_f32(pfx + "attention_connection.writer.discount.retention_logit", {num_res}, {2.0f, 1.5f, 1.2f});
+        sw.add_f32(pfx + "attention_norm.weight", {dim}, make_f32(dim, 1.0f, 0.04f, sd));
+        sw.add_bf16(pfx + "attention.wq.weight", {dq, dim}, make_bf16(dq, dim, 0.08f, sd + 1));
+        sw.add_bf16(pfx + "attention.wk.weight", {dkv, dim}, make_bf16(dkv, dim, 0.08f, sd + 2));
+        sw.add_bf16(pfx + "attention.wv.weight", {dkv, dim}, make_bf16(dkv, dim, 0.08f, sd + 3));
+        sw.add_bf16(pfx + "attention.wo.weight", {dim, dq}, make_bf16(dim, dq, 0.06f, sd + 4));
+        sw.add_f32(pfx + "attention.indexer.q_input_norm.weight", {dim}, make_f32(dim, 1.0f, 0.03f, sd + 5));
+        sw.add_f32(pfx + "attention.indexer.q_input_norm.bias", {dim}, make_f32(dim, 0.0f, 0.02f, sd + 6));
+        sw.add_bf16(pfx + "attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(idx_h * idx_d, dim, 0.10f, sd + 7));
+        sw.add_bf16(pfx + "attention.indexer.wk.weight", {idx_d, dim}, make_bf16(idx_d, dim, 0.10f, sd + 8));
+        sw.add_bf16(pfx + "attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(idx_h, dim, 0.10f, sd + 9));
+        sw.add_f32(pfx + "attention.indexer.k_norm.weight", {idx_d}, make_f32(idx_d, 1.0f, 0.03f, sd + 10));
+        sw.add_f32(pfx + "attention.indexer.k_norm.bias", {idx_d}, make_f32(idx_d, 0.0f, 0.02f, sd + 11));
+    }
+    sw.write(tmp_dir / "model.safetensors");
+
+    const int lengths[4] = {1536, 2048, 2049, 4096};
+    for (const char* kv_mode : {"fp8", "k4v2"}) {
+        for (int len : lengths) {
+            std::vector<int64_t> prompt(static_cast<size_t>(len));
+            for (int i = 0; i < len; ++i) prompt[size_t(i)] = int64_t((i * 37 + 13) % vocab_size);
+
+            std::vector<float> logits_host(vocab_size, 0.0f);
+            std::vector<float> logits_vram(vocab_size, 0.0f);
+            uint64_t flushes_vram = 0;
+
+            hf::env::set("NEFON_NEMOCHONK_IDX_INT4", "0");
+            hf::env::set("NEFON_DSA_IDX_BF16_FUSED", "0");
+            hf::env::set("NEFON_NEMOCHONK_KV_HOST", "1");
+            {
+                NemoChonkInitOptions opt;
+                opt.vram_arena_mib = 128;
+                opt.max_seq_len = 4200;
+                opt.prefill_chunk = 512;
+                opt.kv_cache_mode = kv_mode;
+                opt.dsa_kv_host = true;
+                opt.enable_mtp = false;
+                opt.enable_spec_verify = false;
+                opt.prefix_kv_budget_gb = 0.0f;
+                opt.prefix_ring_ram_mib = 0;
+                NemoChonkEngine eng;
+                eng.init(tmp_dir.string(), opt);
+                eng.eval_prefill(prompt.data(), len, 0);
+                std::memcpy(logits_host.data(), eng.host_logits(), size_t(vocab_size) * sizeof(float));
+                check(eng.dsa_prefill_flushes() == 0, "A1 8-blk: KV_HOST=1 reports 0 prefill flushes");
+                eng.release();
+            }
+
+            hf::env::set("NEFON_NEMOCHONK_KV_HOST", "0");
+            {
+                NemoChonkInitOptions opt;
+                opt.vram_arena_mib = 128;
+                opt.max_seq_len = 4200;
+                opt.prefill_chunk = 512;
+                opt.kv_cache_mode = kv_mode;
+                opt.dsa_kv_host = false;
+                opt.enable_mtp = false;
+                opt.enable_spec_verify = false;
+                opt.prefix_kv_budget_gb = 0.0f;
+                opt.prefix_ring_ram_mib = 0;
+                NemoChonkEngine eng;
+                eng.init(tmp_dir.string(), opt);
+                eng.eval_prefill(prompt.data(), len, 0);
+                std::memcpy(logits_vram.data(), eng.host_logits(), size_t(vocab_size) * sizeof(float));
+                flushes_vram = eng.dsa_prefill_flushes();
+                eng.release();
+            }
+
+            float vram_noise = 0.0f;
+            if (len == 4096) {
+                std::vector<float> logits_vram2(vocab_size, 0.0f);
+                hf::env::set("NEFON_NEMOCHONK_KV_HOST", "0");
+                {
+                    NemoChonkInitOptions opt;
+                    opt.vram_arena_mib = 128; opt.max_seq_len = 4200; opt.prefill_chunk = 512;
+                    opt.kv_cache_mode = kv_mode; opt.dsa_kv_host = false;
+                    opt.enable_mtp = false; opt.enable_spec_verify = false;
+                    opt.prefix_kv_budget_gb = 0.0f; opt.prefix_ring_ram_mib = 0;
+                    NemoChonkEngine eng;
+                    eng.init(tmp_dir.string(), opt);
+                    eng.eval_prefill(prompt.data(), len, 0);
+                    std::memcpy(logits_vram2.data(), eng.host_logits(), size_t(vocab_size) * sizeof(float));
+                    eng.release();
+                }
+                vram_noise = max_abs_diff(logits_vram, logits_vram2);
+                std::printf("  [DIAG] A1 8-blk %s len=4096: vram1_vs_vram2=%.3e host_vs_vram=%.3e\n",
+                            kv_mode, vram_noise, max_abs_diff(logits_vram, logits_host));
+            }
+            const float md = max_abs_diff(logits_vram, logits_host);
+            // len<=2049 is strictly deterministic (<=1e-3f); len=4096 engages multi-CTA atomicAdd
+            // partition11 top-K selection across 8 stacked DSA blocks (same noise floor as vram1_vs_vram2).
+            const float tol = (len == 4096) ? std::max(2e-2f, 4.0f * vram_noise) : 1e-3f;
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "A1 8-blk %s len=%d: KV_HOST=0 vs 1 max_diff=%.3e tol=%.3e flushes=%llu",
+                          kv_mode, len, md, tol, static_cast<unsigned long long>(flushes_vram));
+            check(md <= tol, msg);
+            if (len == 2048) {
+                check(flushes_vram == 32, "A1 8-blk: 2048-token prompt reports exactly 32 flushes (8 blocks x 4 chunks)");
+            } else if (len == 1536) {
+                check(flushes_vram == 24, "A1 8-blk: 1536-token prompt reports exactly 24 flushes (8 blocks x 3 chunks)");
+            } else if (len == 4096) {
+                check(flushes_vram == 32, "A1 8-blk: 4096-token prompt reports exactly 32 flushes (dense chunks only)");
+            }
+        }
+    }
+    hf::env::unset("NEFON_NEMOCHONK_IDX_INT4");
+    hf::env::unset("NEFON_DSA_IDX_BF16_FUSED");
+    hf::env::unset("NEFON_NEMOCHONK_KV_HOST");
+    fs::remove_all(tmp_dir, ec);
+}
+
+// R3-b: Two-stage argmax kernel test (V>=4096, ties, banned token, M=1..7)
+//       and MTP KV row-0 skip (0 vs 1) end-to-end parity test.
+void test_r3b_two_stage_argmax_and_row0_skip() {
+    using namespace hf::nemochonk;
+    namespace fs = std::filesystem;
+
+    // 1. Two-stage argmax at V=4096 and V=8197 (non-multiple tail), M=1..7
+    {
+        cudaStream_t stream = nullptr;
+        chk(cudaStreamCreate(&stream), "r3b argmax stream");
+        hf::env::set("NEFON_TWO_STAGE_ARGMAX", "1");
+
+        constexpr int MAX_M = 7;
+        float* d_stage_vals = nullptr;
+        int32_t* d_stage_idx = nullptr;
+        int32_t* d_out = nullptr;
+        chk(cudaMalloc(&d_stage_vals, size_t(MAX_M) * 64 * sizeof(float)), "r3b sv");
+        chk(cudaMalloc(&d_stage_idx, size_t(MAX_M) * 64 * sizeof(int32_t)), "r3b si");
+        chk(cudaMalloc(&d_out, size_t(MAX_M) * sizeof(int32_t)), "r3b out");
+
+        for (int V : {4096, 8197}) {
+            float* d_logits = nullptr;
+            chk(cudaMalloc(&d_logits, size_t(MAX_M) * size_t(V) * sizeof(float)), "r3b logits");
+
+            for (int M = 1; M <= MAX_M; ++M) {
+                std::vector<float> h_logits(size_t(M) * size_t(V), -1.0f);
+                for (int m = 0; m < M; ++m) {
+                    float* row = h_logits.data() + size_t(m) * size_t(V);
+                    for (int i = 0; i < V; ++i) {
+                        row[i] = -5.0f + std::sin(0.013f * float(i + m * 31));
+                    }
+                    if (m == 0) {
+                        // Exact tie across distant chunks: lowest index must win.
+                        row[17] = 9.5f;
+                        row[V - 1] = 9.5f;
+                        row[V / 2] = 9.5f;
+                    } else if (m == 1) {
+                        // Single peak right at the tail element.
+                        row[V - 1] = 12.0f;
+                    } else if (m == 2) {
+                        // All equal row (tie at index 0, or 1 if 0 banned).
+                        std::fill(row, row + V, 3.25f);
+                    } else {
+                        row[(m * 997) % V] = 7.75f;
+                    }
+                }
+                chk(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice), "r3b h2d");
+
+                auto run_and_check = [&](int banned, const char* label) {
+                    launch_nemochonk_argmax_batch_for_test(
+                        d_logits, d_out, M, V, stream, banned, d_stage_vals, d_stage_idx);
+                    chk(cudaStreamSynchronize(stream), "r3b sync");
+                    std::vector<int32_t> got(static_cast<size_t>(M), -1);
+                    chk(cudaMemcpy(got.data(), d_out, size_t(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "r3b d2h");
+                    bool ok = true;
+                    for (int m = 0; m < M; ++m) {
+                        const float* row = h_logits.data() + size_t(m) * size_t(V);
+                        float bv = -FLT_MAX;
+                        int32_t bi = 0x7FFFFFFF;
+                        for (int i = 0; i < V; ++i) {
+                            if (i == banned) continue;
+                            if (row[i] > bv || (row[i] == bv && i < bi)) {
+                                bv = row[i];
+                                bi = i;
+                            }
+                        }
+                        if (got[size_t(m)] != bi) ok = false;
+                    }
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg), "R3-b two-stage argmax V=%d M=%d banned=%d (%s)",
+                                  V, M, banned, label);
+                    check(ok, msg);
+                };
+
+                run_and_check(-1, "none");
+                run_and_check(17, "tie-winner-banned");
+                run_and_check(0, "index0-banned");
+                run_and_check(V - 1, "tail-banned");
+            }
+            chk(cudaFree(d_logits), "r3b free logits");
+        }
+
+        hf::env::unset("NEFON_TWO_STAGE_ARGMAX");
+        chk(cudaFree(d_stage_vals), "r3b f");
+        chk(cudaFree(d_stage_idx), "r3b f");
+        chk(cudaFree(d_out), "r3b f");
+        chk(cudaStreamDestroy(stream), "r3b f");
+    }
+
+    // 2. MTP KV row-0 skip parity (SKIP_MTP_ROW0=0 vs 1)
+    {
+        const fs::path tmp_dir = fs::temp_directory_path() / "megaslot_test_r3b_row0_skip";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+
+        const int dim = 256, head_dim = 128, n_heads = 2, n_kv_heads = 1, vocab_size = 256;
+        const int idx_h = 2, idx_d = 128, topk = 32;
+        const int E = 4, K = 2, L = 128, FF = 128, sh_ff = 128, num_res = 3;
+
+        nlohmann::json params = {
+            {"dim", dim}, {"n_layers", 2}, {"head_dim", head_dim}, {"hidden_dim", 256},
+            {"n_heads", n_heads}, {"n_kv_heads", n_kv_heads}, {"vocab_size", vocab_size},
+            {"max_position_embeddings", 128}, {"norm_eps", 1e-5}, {"squared_relu_tanh_clamp_scale", 16.0},
+            {"hybrid_layer_pattern", "*E"},
+            {"dsa", {{"topk", topk}, {"n_heads", idx_h}, {"head_dim", idx_d}, {"norm_eps", 1e-6}, {"fp8_indexer", true}, {"fp8_kv_cache", true}}},
+            {"moe", {{"num_experts", E}, {"top_k", K}, {"expert_hidden_dim", FF}, {"num_shared_experts", 1}, {"expert_latent_dim", L}}},
+            {"residual", {{"wide_residual", {{"num_residuals", num_res}, {"wide_embedding", false}, {"write_init_scale", 0.01}, {"retention", {{"init", 0.999}, {"max_forget", 0.1}}}}}}},
+            {"mtp", {
+                {"depth", 3},
+                {"is_moe", true},
+                {"shortcut_moe", true},
+                {"dsa", {{"topk", topk}, {"n_heads", idx_h}, {"head_dim", idx_d}, {"norm_eps", 1e-6}}}
+            }}
+        };
+        {
+            std::ofstream pf(tmp_dir / "params.json");
+            pf << params.dump(2);
+        }
+
+        auto make_bf16 = [](size_t n, float amp, float seed) {
+            std::vector<uint16_t> out(n);
+            for (size_t i = 0; i < n; ++i) out[i] = nemochonk_f32_to_bf16_bits(amp * std::sin(0.031f * float(i) + seed));
+            return out;
+        };
+        auto make_f32 = [](size_t n, float amp, float seed) {
+            std::vector<float> out(n);
+            for (size_t i = 0; i < n; ++i) out[i] = amp * std::cos(0.023f * float(i) + seed);
+            return out;
+        };
+        SyntheticSafetensorsWriter sw;
+        sw.add_bf16("tok_embeddings.weight", {vocab_size, dim}, make_bf16(size_t(vocab_size) * dim, 0.3f, 0.1f));
+        sw.add_f32("wide_residual_readout.read_logit", {num_res}, {0.4f, -0.2f, 0.3f});
+        sw.add_f32("norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("output.weight", {vocab_size, dim}, make_bf16(size_t(vocab_size) * dim, 0.2f, 0.3f));
+        for (int b = 0; b < 2; ++b) {
+            const std::string pfx = "layers." + std::to_string(b) + ".";
+            const std::string br = (b == 0) ? "attention" : "ffn";
+            sw.add_f32(pfx + br + "_connection.reader.read_logit", {num_res}, {0.2f, -0.1f, 0.1f});
+            sw.add_f32(pfx + br + "_connection.writer.write_logit", {num_res}, {0.1f, 0.2f, -0.1f});
+            sw.add_f32(pfx + br + "_connection.writer.discount.retention_logit", {num_res}, {2.0f, 1.5f, 1.2f});
+            sw.add_f32(pfx + br + "_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        }
+        sw.add_bf16("layers.0.attention.wq.weight", {n_heads * head_dim, dim}, make_bf16(size_t(n_heads * head_dim) * dim, 0.08f, 0.5f));
+        sw.add_bf16("layers.0.attention.wk.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 0.6f));
+        sw.add_bf16("layers.0.attention.wv.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 0.7f));
+        sw.add_bf16("layers.0.attention.wo.weight", {dim, n_heads * head_dim}, make_bf16(size_t(dim) * n_heads * head_dim, 0.08f, 0.8f));
+        sw.add_f32("layers.0.attention.indexer.q_input_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("layers.0.attention.indexer.q_input_norm.bias", {dim}, std::vector<float>(dim, 0.0f));
+        sw.add_bf16("layers.0.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(size_t(idx_h * idx_d) * dim, 0.08f, 0.9f));
+        sw.add_bf16("layers.0.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(size_t(idx_d) * dim, 0.08f, 1.0f));
+        sw.add_bf16("layers.0.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(size_t(idx_h) * dim, 0.08f, 1.1f));
+        sw.add_f32("layers.0.attention.indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+        sw.add_f32("layers.0.attention.indexer.k_norm.bias", {idx_d}, std::vector<float>(idx_d, 0.0f));
+        sw.add_f32("layers.1.shortcut_moe_reader.read_logit", {num_res}, {0.1f, 0.2f, -0.1f});
+        sw.add_f32("layers.1.shortcut_moe_pre_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("layers.1.gate.weight", {E, dim}, make_bf16(size_t(E) * dim, 0.1f, 1.2f));
+        sw.add_f32("layers.1.router_biases", {E}, make_f32(size_t(E), 0.05f, 1.3f));
+        sw.add_bf16("layers.1.routed_expert_down_proj.weight", {L, dim}, make_bf16(size_t(L) * dim, 0.08f, 1.4f));
+        sw.add_f32("layers.1.routed_expert_norm.weight", {L}, std::vector<float>(L, 1.0f));
+        sw.add_bf16("layers.1.routed_expert_up_proj.weight", {dim, L}, make_bf16(size_t(dim) * L, 0.08f, 1.5f));
+        sw.add_bf16("layers.1.shared_experts.w1.weight", {sh_ff, dim}, make_bf16(size_t(sh_ff) * dim, 0.08f, 1.6f));
+        sw.add_bf16("layers.1.shared_experts.w2.weight", {dim, sh_ff}, make_bf16(size_t(dim) * sh_ff, 0.08f, 1.7f));
+        auto add_exl3_mat = [&](SyntheticSafetensorsWriter& w, const std::string& pfx,
+                                int in_f, int out_f, int bits, uint32_t seed) {
+            const size_t n_u16 = size_t(in_f / 16) * size_t(out_f / 16) * size_t(16 * bits);
+            std::vector<uint16_t> trellis(n_u16);
+            uint32_t s = seed ^ 0x9e3779b9u;
+            for (size_t i = 0; i < n_u16; ++i) {
+                s = s * 1664525u + 1013904223u;
+                trellis[i] = static_cast<uint16_t>((s >> 16) & 0xFFFFu);
+            }
+            auto f32_to_f16_u16 = [](float x) -> uint16_t {
+                const half h = __float2half_rn(x);
+                uint16_t out_b = 0;
+                std::memcpy(&out_b, &h, sizeof(out_b));
+                return out_b;
+            };
+            std::vector<uint16_t> suh(static_cast<size_t>(in_f));
+            std::vector<uint16_t> svh(static_cast<size_t>(out_f));
+            for (int i = 0; i < in_f; ++i) {
+                const float val = ((i & 1) ? 0.12f : -0.12f) * (0.8f + 0.2f * std::sin(0.11f * i + float(seed & 15u)));
+                suh[size_t(i)] = f32_to_f16_u16(val);
+            }
+            for (int i = 0; i < out_f; ++i) {
+                const float val = ((i & 2) ? 0.15f : -0.15f) * (0.8f + 0.2f * std::cos(0.09f * i + float(seed & 31u)));
+                svh[size_t(i)] = f32_to_f16_u16(val);
+            }
+            w.add_u16(pfx + ".trellis", {in_f / 16, out_f / 16, 16 * bits}, trellis);
+            w.add_f16(pfx + ".suh", {in_f}, suh);
+            w.add_f16(pfx + ".svh", {out_f}, svh);
+        };
+        const int exp_bits[4] = {2, 3, 4, 6};
+        for (int e = 0; e < E; ++e) {
+            add_exl3_mat(sw, "layers.1.experts." + std::to_string(e) + ".w1", L, FF, exp_bits[e], 110u + uint32_t(e) * 7u);
+            add_exl3_mat(sw, "layers.1.experts." + std::to_string(e) + ".w2", FF, L, exp_bits[(e + 1) & 3], 210u + uint32_t(e) * 11u);
+        }
+        sw.add_f32("mtp_norm_e.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("mtp_norm_h.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("mtp_linear.weight", {dim, 2 * dim}, make_bf16(size_t(dim) * 2 * dim, 0.08f, 3.0f));
+        sw.add_f32("mtp_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("mtp_layers.0.attention_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("mtp_layers.0.attention.wq.weight", {n_heads * head_dim, dim}, make_bf16(size_t(n_heads * head_dim) * dim, 0.08f, 3.1f));
+        sw.add_bf16("mtp_layers.0.attention.wk.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 3.2f));
+        sw.add_bf16("mtp_layers.0.attention.wv.weight", {n_kv_heads * head_dim, dim}, make_bf16(size_t(n_kv_heads * head_dim) * dim, 0.08f, 3.3f));
+        sw.add_bf16("mtp_layers.0.attention.wo.weight", {dim, n_heads * head_dim}, make_bf16(size_t(dim) * n_heads * head_dim, 0.08f, 3.4f));
+        sw.add_f32("mtp_layers.0.attention.indexer.q_input_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("mtp_layers.0.attention.indexer.q_input_norm.bias", {dim}, std::vector<float>(dim, 0.0f));
+        sw.add_bf16("mtp_layers.0.attention.indexer.wq_b.weight", {idx_h * idx_d, dim}, make_bf16(size_t(idx_h * idx_d) * dim, 0.08f, 3.5f));
+        sw.add_bf16("mtp_layers.0.attention.indexer.wk.weight", {idx_d, dim}, make_bf16(size_t(idx_d) * dim, 0.08f, 3.6f));
+        sw.add_bf16("mtp_layers.0.attention.indexer.weights_proj.weight", {idx_h, dim}, make_bf16(size_t(idx_h) * dim, 0.08f, 3.7f));
+        sw.add_f32("mtp_layers.0.attention.indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+        sw.add_f32("mtp_layers.0.attention.indexer.k_norm.bias", {idx_d}, std::vector<float>(idx_d, 0.0f));
+        sw.add_f32("mtp_layers.0.ffn_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_f32("mtp_layers.0.shortcut_moe_pre_norm.weight", {dim}, std::vector<float>(dim, 1.0f));
+        sw.add_bf16("mtp_layers.0.gate.weight", {E, dim}, make_bf16(size_t(E) * dim, 0.1f, 3.8f));
+        sw.add_f32("mtp_layers.0.router_biases", {E}, make_f32(size_t(E), 0.05f, 3.9f));
+        sw.add_bf16("mtp_layers.0.routed_expert_down_proj.weight", {L, dim}, make_bf16(size_t(L) * dim, 0.08f, 4.0f));
+        sw.add_f32("mtp_layers.0.routed_expert_norm.weight", {L}, std::vector<float>(L, 1.0f));
+        sw.add_bf16("mtp_layers.0.routed_expert_up_proj.weight", {dim, L}, make_bf16(size_t(dim) * L, 0.08f, 4.1f));
+        sw.add_bf16("mtp_layers.0.shared_experts.w1.weight", {sh_ff, dim}, make_bf16(size_t(sh_ff) * dim, 0.08f, 4.2f));
+        sw.add_bf16("mtp_layers.0.shared_experts.w2.weight", {dim, sh_ff}, make_bf16(size_t(dim) * sh_ff, 0.08f, 4.3f));
+        for (int e = 0; e < E; ++e) {
+            add_exl3_mat(sw, "mtp_layers.0.experts." + std::to_string(e) + ".w1", L, FF, exp_bits[e], 310u + uint32_t(e) * 13u);
+            add_exl3_mat(sw, "mtp_layers.0.experts." + std::to_string(e) + ".w2", FF, L, exp_bits[(e + 2) & 3], 410u + uint32_t(e) * 17u);
+        }
+        sw.write(tmp_dir / "model.safetensors");
+
+        auto run_row0 = [&](const char* val) -> std::pair<std::vector<int64_t>, std::vector<float>> {
+            hf::env::set("NEFON_NEMOCHONK_SKIP_MTP_ROW0", val);
+            NemoChonkInitOptions opt;
+            opt.max_seq_len = 128;
+            opt.prefill_chunk = 32;
+            opt.vram_arena_mib = 128;
+            opt.enable_mtp = true;
+            opt.enable_spec_verify = true;
+            opt.mtp_draft_k = 3;
+            opt.verify_k_max = 3;
+            opt.backbone_quant = NemoChonkBackboneQuant::BF16;
+            opt.quantize_gdp_fp8 = false;
+            opt.quantize_lm_head_fp8 = false;
+            NemoChonkEngine eng;
+            eng.init(tmp_dir.string(), opt);
+            eng.set_spec_thresholds(0.0f, 0.0f, 0.0f);
+            const std::vector<int64_t> prompt = {1, 9, 17, 25, 33, 41, 49, 57};
+            eng.eval_prefill(prompt.data(), static_cast<int>(prompt.size()), 0);
+            int64_t tok = int64_t(std::max_element(eng.host_logits(), eng.host_logits() + vocab_size) - eng.host_logits());
+            std::vector<int64_t> trace;
+            for (int r = 0; r < 6; ++r) {
+                std::vector<int64_t> drafts;
+                const int nd = eng.draft_mtp(tok, eng.current_seq_len(), 3, drafts);
+                for (int i = 0; i < nd; ++i) trace.push_back(drafts[size_t(i)]);
+                if (r % 2 == 0) {
+                    auto vr = eng.verify_draft_tokens(tok, drafts.data(), nd, /*return_logits=*/true);
+                    trace.push_back(vr.next_token);
+                    tok = vr.next_token;
+                } else {
+                    tok = eng.eval_step(tok, eng.current_seq_len(), /*return_logits=*/true);
+                    trace.push_back(tok);
+                }
+            }
+            std::vector<float> logits(eng.host_logits(), eng.host_logits() + vocab_size);
+            eng.release();
+            return {trace, logits};
+        };
+
+        auto [t_off, l_off] = run_row0("0");
+        auto [t_on, l_on]   = run_row0("1");
+        hf::env::unset("NEFON_NEMOCHONK_SKIP_MTP_ROW0");
+        const float md = max_abs_diff(l_off, l_on);
+        check(t_off == t_on && md < 1e-3f,
+              "R3-b: SKIP_MTP_ROW0=1 matches SKIP_MTP_ROW0=0 across draft_mtp + verify + eval_step (<1e-3f)");
+
+        fs::remove_all(tmp_dir, ec);
+    }
 }
 
 } // namespace
@@ -9365,6 +9900,8 @@ int main() {
     test_phase7_runtime_multi_lora_parity();
     test_speed8_wave1_and_wave2_parity();
     test_prefix_disk_spill_restart_persistence();
+    test_a1_dsa_prefill_flush_parity();
+    test_r3b_two_stage_argmax_and_row0_skip();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
