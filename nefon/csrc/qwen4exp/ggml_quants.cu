@@ -5520,8 +5520,8 @@ void launch_linear_bf16_bm16_gfx11_impl(
 }
 
 template <uint32_t TYPE, typename X_T>
-__global__ __launch_bounds__(128)
-void ggml_linear_quant_bm16_bn64_gfx11_kernel(
+__global__ __launch_bounds__(64)
+void ggml_linear_quant_bm16_bn32_gfx11_kernel(
     const uint8_t* __restrict__ W_dev,
     const X_T* __restrict__ X_in,
     float* __restrict__ Y_f32,
@@ -5529,22 +5529,22 @@ void ggml_linear_quant_bm16_bn64_gfx11_kernel(
 {
     constexpr int K_STRIDE = 72;
     __shared__ __nv_bfloat16 s_A[16][K_STRIDE];
-    __shared__ __nv_bfloat16 s_B[64][K_STRIDE];
+    __shared__ __nv_bfloat16 s_B[32][K_STRIDE];
 
-    const int cta_n = int(blockIdx.x) * 64;
+    const int cta_n = int(blockIdx.x) * 32;
     const int tid   = int(threadIdx.x);
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
     const int l16   = lane & 15;
     const int hi    = lane >> 4;
 
-    const int b_r   = tid >> 1; // 0..63
+    const int b_r   = tid >> 1; // 0..31
     const int g_off = tid & 1;  // 0 or 1 (2x 32-elem groups = 64)
     const bool b_valid = (cta_n + b_r) < N;
     const uint8_t* w_row = W_dev + size_t(min(cta_n + b_r, N - 1)) * rbytes;
 
-    const int a_r  = tid >> 3; // 0..15
-    const int a_k8 = tid & 7;  // 0..7
+    const int a_r   = tid >> 2; // 0..15
+    const int a_k16 = tid & 3;  // 0..3
     const bool a_valid = a_r < M;
     const X_T* x_row = X_in + size_t(min(a_r, M - 1)) * size_t(K);
 
@@ -5569,26 +5569,34 @@ void ggml_linear_quant_bm16_bn64_gfx11_kernel(
                 sb4[j] = out;
             }
         }
-        uint4 a_u4 = {0, 0, 0, 0};
+        uint4 a_u4_0 = {0, 0, 0, 0};
+        uint4 a_u4_1 = {0, 0, 0, 0};
         if (a_valid) {
+            const int base_k8 = (k0 >> 3) + a_k16 * 2;
             if constexpr (sizeof(X_T) == 2) {
-                a_u4 = reinterpret_cast<const uint4*>(x_row)[(k0 >> 3) + a_k8];
+                const uint4* x_u4 = reinterpret_cast<const uint4*>(x_row);
+                a_u4_0 = x_u4[base_k8 + 0];
+                a_u4_1 = x_u4[base_k8 + 1];
             } else {
                 const float4* x_f4 = reinterpret_cast<const float4*>(x_row);
-                const int idx4 = ((k0 >> 3) + a_k8) * 2;
-                const float4 v0 = x_f4[idx4 + 0];
-                const float4 v1 = x_f4[idx4 + 1];
-                const __nv_bfloat162 p0 = __halves2bfloat162(__float2bfloat16(v0.x), __float2bfloat16(v0.y));
-                const __nv_bfloat162 p1 = __halves2bfloat162(__float2bfloat16(v0.z), __float2bfloat16(v0.w));
-                const __nv_bfloat162 p2 = __halves2bfloat162(__float2bfloat16(v1.x), __float2bfloat16(v1.y));
-                const __nv_bfloat162 p3 = __halves2bfloat162(__float2bfloat16(v1.z), __float2bfloat16(v1.w));
-                a_u4.x = *reinterpret_cast<const uint32_t*>(&p0);
-                a_u4.y = *reinterpret_cast<const uint32_t*>(&p1);
-                a_u4.z = *reinterpret_cast<const uint32_t*>(&p2);
-                a_u4.w = *reinterpret_cast<const uint32_t*>(&p3);
+                auto cvt = [](float4 v0, float4 v1) -> uint4 {
+                    const __nv_bfloat162 p0 = __halves2bfloat162(__float2bfloat16(v0.x), __float2bfloat16(v0.y));
+                    const __nv_bfloat162 p1 = __halves2bfloat162(__float2bfloat16(v0.z), __float2bfloat16(v0.w));
+                    const __nv_bfloat162 p2 = __halves2bfloat162(__float2bfloat16(v1.x), __float2bfloat16(v1.y));
+                    const __nv_bfloat162 p3 = __halves2bfloat162(__float2bfloat16(v1.z), __float2bfloat16(v1.w));
+                    uint4 u;
+                    u.x = *reinterpret_cast<const uint32_t*>(&p0);
+                    u.y = *reinterpret_cast<const uint32_t*>(&p1);
+                    u.z = *reinterpret_cast<const uint32_t*>(&p2);
+                    u.w = *reinterpret_cast<const uint32_t*>(&p3);
+                    return u;
+                };
+                a_u4_0 = cvt(x_f4[base_k8 * 2 + 0], x_f4[base_k8 * 2 + 1]);
+                a_u4_1 = cvt(x_f4[base_k8 * 2 + 2], x_f4[base_k8 * 2 + 3]);
             }
         }
-        *reinterpret_cast<uint4*>(&s_A[a_r][a_k8 * 8]) = a_u4;
+        *reinterpret_cast<uint4*>(&s_A[a_r][a_k16 * 16 + 0]) = a_u4_0;
+        *reinterpret_cast<uint4*>(&s_A[a_r][a_k16 * 16 + 8]) = a_u4_1;
         __syncthreads();
 
         #pragma unroll
@@ -5618,8 +5626,8 @@ void launch_linear_quant_bm16_f32in_gfx11_impl(
     int M, int N, int K, cudaStream_t stream)
 {
     const size_t rb = row_bytes(TYPE, K);
-    dim3 grid((N + 63) / 64);
-    ggml_linear_quant_bm16_bn64_gfx11_kernel<TYPE, float><<<grid, 128, 0, stream>>>(
+    dim3 grid((N + 31) / 32);
+    ggml_linear_quant_bm16_bn32_gfx11_kernel<TYPE, float><<<grid, 64, 0, stream>>>(
         static_cast<const uint8_t*>(W_dev), x_f32, y_f32, M, N, K, rb);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -5630,8 +5638,8 @@ void launch_linear_quant_bm16_bf16in_gfx11_impl(
     int M, int N, int K, cudaStream_t stream)
 {
     const size_t rb = row_bytes(TYPE, K);
-    dim3 grid((N + 63) / 64);
-    ggml_linear_quant_bm16_bn64_gfx11_kernel<TYPE, __nv_bfloat16><<<grid, 128, 0, stream>>>(
+    dim3 grid((N + 31) / 32);
+    ggml_linear_quant_bm16_bn32_gfx11_kernel<TYPE, __nv_bfloat16><<<grid, 64, 0, stream>>>(
         static_cast<const uint8_t*>(W_dev), x_bf16, y_f32, M, N, K, rb);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
