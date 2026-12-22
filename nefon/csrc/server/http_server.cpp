@@ -447,7 +447,8 @@ void respond_invalid_visual(httplib::Response& res, const std::string& client_me
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
                                    const Qwen4Tokenizer& tokenizer,
                                    const ServerConfig& cfg)
-    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {
+    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg),
+      living_core_(cfg_.living_core_dir, cfg_.living_core_readonly) {
     // Eagerly load the vision tower when a model directory is provided so the
     // first multimodal request doesn't pay the weight-load cost. Failure is
     // non-fatal for text traffic: the server keeps serving, and a request that
@@ -1162,7 +1163,7 @@ void OpenAiHttpServer::run() {
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
             ? req.get_header_value("Access-Control-Request-Headers")
-            : "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority";
+            : "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority, X-MegaSlot-Client";
         res.set_header("Access-Control-Allow-Headers", req_hdrs);
         if (req.method == "OPTIONS") {
             res.status = 204;
@@ -1246,6 +1247,48 @@ void OpenAiHttpServer::run() {
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
     web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+
+    svr.Get("/api/live-session", [&](const httplib::Request& req, httplib::Response& res) {
+        uint64_t since_seq = 0;
+        if (req.has_param("since_seq")) {
+            try {
+                since_seq = std::stoull(req.get_param_value("since_seq"));
+            } catch (...) {}
+        }
+        const size_t seq_len = static_cast<size_t>(std::max(0, engine_.seq_len()));
+        res.set_content(live_monitor_.to_json(since_seq, seq_len).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                        "application/json");
+    });
+
+    auto make_living_core_snap = [&]() -> LivingCoreEngineSnapshot {
+        (void)cudaSetDevice(cfg_.device_id);
+        size_t free_b = 0, tot_b = 0;
+        (void)cudaMemGetInfo(&free_b, &tot_b);
+        LivingCoreEngineSnapshot snap;
+        snap.model_id = cfg_.model_id;
+        snap.busy = busy_.load();
+        snap.vram_used_mib = (tot_b >= free_b) ? ((tot_b - free_b) / 1048576.0) : 0.0;
+        snap.vram_total_mib = tot_b / 1048576.0;
+        snap.context_seq_len = engine_.seq_len();
+        snap.max_context = effective_max_ctx();
+        snap.statetier_int8 = engine_.prefix_ring().gdn_state_int8();
+        snap.prefix_live_slots = engine_.prefix_ring().live_kv_slots();
+        snap.prefix_max_slots = engine_.prefix_ring().num_kv_slots();
+        return snap;
+    };
+    svr.Get("/v1/living-core/status", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(living_core_.build_status_json(make_living_core_snap()).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                        "application/json");
+    });
+    for (const char* act : {"harvest", "train-start", "remote-stop", "prepare-bundle", "rollback"}) {
+        const std::string route = std::string("/v1/living-core/") + act;
+        const std::string act_name(act);
+        svr.Post(route, [this, act_name](const httplib::Request& req, httplib::Response& res) {
+            const auto ar = living_core_.handle_action_raw(act_name, req.body);
+            res.status = ar.http_status;
+            res.set_content(ar.body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
+        });
+    }
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
@@ -2023,6 +2066,22 @@ void OpenAiHttpServer::run() {
                 auto t_start = std::chrono::steady_clock::now();
                 LiveTelemetry::ActiveGuard tguard(telemetry_);
                 telemetry_.begin_prefill(rseq, false, prompt_ids.size());
+                LiveSessionMonitor::BeginTurnInfo lt;
+                lt.req_id = rseq;
+                lt.client = LiveSessionMonitor::detect_client_name(
+                    req.get_header_value("X-MegaSlot-Client"),
+                    req.get_header_value("User-Agent"),
+                    "/v1/chat/completions");
+                lt.endpoint = "/v1/chat/completions";
+                lt.model = cfg_.model_id;
+                lt.effort = copts.reasoning_effort;
+                lt.prompt_preview = LiveSessionMonitor::extract_prompt_preview(render_msgs);
+                lt.incoming_tools = LiveSessionMonitor::extract_incoming_tools(render_msgs);
+                lt.prompt_tokens = prompt_ids.size();
+                lt.is_linear_followup = (render_msgs.is_array() && render_msgs.size() >= 2);
+                lt.starts_in_think = start_in_think;
+                const uint64_t live_seq = live_monitor_.begin_turn(lt);
+                LiveSessionMonitor::StreamBatch live_batch(&live_monitor_, live_seq);
                 VisualOverrideGuard vguard(engine_);
                 if (has_visuals && !visual_rows.empty()) {
                     vguard.arm(); // from here every exit path clears both engine overrides
@@ -2041,6 +2100,10 @@ void OpenAiHttpServer::run() {
                     req_tenant_salt);
                 vguard.clear();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
+                const double prefill_done_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_start).count();
+                live_monitor_.mark_prefill_done(
+                    live_seq, restored > 0 ? static_cast<size_t>(restored) : 0, prefill_done_ms, start_in_think);
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
@@ -2218,6 +2281,24 @@ void OpenAiHttpServer::run() {
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
                                rseq, "openai", false);
+                if (tool_calls.is_array()) {
+                    for (const auto& tc : tool_calls) {
+                        if (tc.contains("function") && tc["function"].is_object()) {
+                            live_monitor_.record_tool_call(
+                                live_seq,
+                                tc["function"].value("name", ""),
+                                tc["function"].value("arguments", ""));
+                        }
+                    }
+                }
+                live_batch.flush();
+                live_monitor_.finish_turn(
+                    live_seq, finish_reason, prefill_ms, decode_ms,
+                    static_cast<size_t>(std::max(0, out_tokens)),
+                    static_cast<size_t>(std::max(0, think.used)),
+                    static_cast<size_t>(std::max(0, spec.total_spec_steps)),
+                    static_cast<size_t>(std::max(0, spec.total_accepted)),
+                    0.0, acc_reasoning, clean_content);
                 std::fprintf(stderr,
                     "[Req #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=0%s\n",
                     static_cast<unsigned long long>(rseq), prompt_ids.size(), restored,
@@ -2245,6 +2326,13 @@ void OpenAiHttpServer::run() {
         auto sp_forced_ids = std::make_shared<std::vector<int64_t>>(std::move(forced_tool_ids));
         auto sp_visual_rows = std::make_shared<std::vector<float>>(std::move(visual_rows));
         auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
+        const std::string live_client_oai = LiveSessionMonitor::detect_client_name(
+            req.get_header_value("X-MegaSlot-Client"),
+            req.get_header_value("User-Agent"),
+            "/v1/chat/completions");
+        const std::string live_prompt_oai = LiveSessionMonitor::extract_prompt_preview(render_msgs);
+        const auto live_tools_oai = LiveSessionMonitor::extract_incoming_tools(render_msgs);
+        const bool live_linear_oai = (render_msgs.is_array() && render_msgs.size() >= 2);
         const bool has_visuals_stream = has_visuals;
         set_reasoning_restore_header(res, reasoning_restored);
         res.set_chunked_content_provider("text/event-stream",
@@ -2537,6 +2625,19 @@ void OpenAiHttpServer::run() {
                     auto t_start = std::chrono::steady_clock::now();
                     LiveTelemetry::ActiveGuard tguard(telemetry_);
                     telemetry_.begin_prefill(rseq, false, pids.size());
+                    LiveSessionMonitor::BeginTurnInfo lt;
+                    lt.req_id = rseq;
+                    lt.client = live_client_oai;
+                    lt.endpoint = "/v1/chat/completions";
+                    lt.model = cfg_.model_id;
+                    lt.effort = copts.reasoning_effort;
+                    lt.prompt_preview = live_prompt_oai;
+                    lt.incoming_tools = live_tools_oai;
+                    lt.prompt_tokens = pids.size();
+                    lt.is_linear_followup = live_linear_oai;
+                    lt.starts_in_think = start_in_think;
+                    const uint64_t live_seq = live_monitor_.begin_turn(lt);
+                    LiveSessionMonitor::StreamBatch live_batch(&live_monitor_, live_seq);
                     VisualOverrideGuard vguard(engine_);
                     if (has_visuals_stream && !sp_visual_rows->empty()) {
                         vguard.arm(); // from here every exit path clears both engine overrides
@@ -2556,6 +2657,9 @@ void OpenAiHttpServer::run() {
                     vguard.clear();
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
                     t_prefill = std::chrono::steady_clock::now();
+                    live_monitor_.mark_prefill_done(
+                        live_seq, restored > 0 ? static_cast<size_t>(restored) : 0,
+                        std::chrono::duration<double, std::milli>(t_prefill - t_start).count(), start_in_think);
                     int out_tokens = 0;
 
                     // Initial role delta
@@ -2570,6 +2674,7 @@ void OpenAiHttpServer::run() {
                     auto emit_content_delta = [&](const std::string& txt) {
                         stream_content += txt;
                         if (txt.empty()) return;
+                        live_batch.push({}, txt, 0, 1);
                         queue_sse({
                             {"id", req_id}, {"object", "chat.completion.chunk"},
                             {"created", created}, {"model", cfg_.model_id},
@@ -2578,6 +2683,12 @@ void OpenAiHttpServer::run() {
                     };
                     auto emit_tool_delta = [&](const nlohmann::json& tc) {
                         stream_tools.push_back(tc);
+                        if (tc.contains("function") && tc["function"].is_object()) {
+                            live_monitor_.record_tool_call(
+                                live_seq,
+                                tc["function"].value("name", ""),
+                                tc["function"].value("arguments", ""));
+                        }
                         queue_sse({
                             {"id", req_id}, {"object", "chat.completion.chunk"},
                             {"created", created}, {"model", cfg_.model_id},
@@ -2790,6 +2901,14 @@ void OpenAiHttpServer::run() {
                     record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
                                    rseq, "openai", true);
+                    live_batch.flush();
+                    live_monitor_.finish_turn(
+                        live_seq, finish_reason, prefill_ms, decode_ms,
+                        static_cast<size_t>(std::max(0, out_tokens)),
+                        static_cast<size_t>(std::max(0, think.used)),
+                        static_cast<size_t>(std::max(0, spec.total_spec_steps)),
+                        static_cast<size_t>(std::max(0, spec.total_accepted)),
+                        0.0, stream_reasoning, stream_content);
                     std::fprintf(stderr,
                         "[Req #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored,
@@ -3024,6 +3143,22 @@ void OpenAiHttpServer::run() {
                 auto t_start = std::chrono::steady_clock::now();
                 LiveTelemetry::ActiveGuard tguard(telemetry_);
                 telemetry_.begin_prefill(rseq, true, prompt_ids.size());
+                LiveSessionMonitor::BeginTurnInfo lt;
+                lt.req_id = rseq;
+                lt.client = LiveSessionMonitor::detect_client_name(
+                    req.get_header_value("X-MegaSlot-Client"),
+                    req.get_header_value("User-Agent"),
+                    "/v1/messages");
+                lt.endpoint = "/v1/messages";
+                lt.model = req_model;
+                lt.effort = copts.reasoning_effort;
+                lt.prompt_preview = LiveSessionMonitor::extract_prompt_preview(render_msgs);
+                lt.incoming_tools = LiveSessionMonitor::extract_incoming_tools(render_msgs);
+                lt.prompt_tokens = prompt_ids.size();
+                lt.is_linear_followup = (render_msgs.is_array() && render_msgs.size() >= 2);
+                lt.starts_in_think = start_in_think;
+                const uint64_t live_seq = live_monitor_.begin_turn(lt);
+                LiveSessionMonitor::StreamBatch live_batch(&live_monitor_, live_seq);
                 VisualOverrideGuard vguard(engine_);
                 if (has_visuals && !visual_rows.empty()) {
                     vguard.arm(); // from here every exit path clears both engine overrides
@@ -3042,6 +3177,10 @@ void OpenAiHttpServer::run() {
                     req_tenant_salt);
                 vguard.clear();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
+                live_monitor_.mark_prefill_done(
+                    live_seq, restored > 0 ? static_cast<size_t>(restored) : 0,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count(),
+                    start_in_think);
                 for (int off : cache_break_pin_offsets) {
                     if (off < PrefixRingCache::BLOCK_TOKENS) continue;
                     engine_.prefix_ring().pin_boundary(
@@ -3233,6 +3372,24 @@ void OpenAiHttpServer::run() {
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
                                rseq, "anthropic", false);
+                if (tool_calls.is_array()) {
+                    for (const auto& tc : tool_calls) {
+                        if (tc.contains("function") && tc["function"].is_object()) {
+                            live_monitor_.record_tool_call(
+                                live_seq,
+                                tc["function"].value("name", ""),
+                                tc["function"].value("arguments", ""));
+                        }
+                    }
+                }
+                live_batch.flush();
+                live_monitor_.finish_turn(
+                    live_seq, stop_reason, prefill_ms, decode_ms,
+                    static_cast<size_t>(std::max(0, out_tokens)),
+                    static_cast<size_t>(std::max(0, think.used)),
+                    static_cast<size_t>(std::max(0, spec.total_spec_steps)),
+                    static_cast<size_t>(std::max(0, spec.total_accepted)),
+                    0.0, acc_reasoning, clean_content);
                 std::fprintf(stderr,
                     "[Anthropic #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=0%s\n",
                     static_cast<unsigned long long>(rseq), prompt_ids.size(), restored,
@@ -3260,6 +3417,13 @@ void OpenAiHttpServer::run() {
         auto sp_visual_rows = std::make_shared<std::vector<float>>(std::move(visual_rows));
         auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
         const bool has_visuals_stream = has_visuals;
+        const std::string live_client_anth = LiveSessionMonitor::detect_client_name(
+            req.get_header_value("X-MegaSlot-Client"),
+            req.get_header_value("User-Agent"),
+            "/v1/messages");
+        const std::string live_prompt_anth = LiveSessionMonitor::extract_prompt_preview(render_msgs);
+        const auto live_tools_anth = LiveSessionMonitor::extract_incoming_tools(render_msgs);
+        const bool live_linear_anth = (render_msgs.is_array() && render_msgs.size() >= 2);
         set_reasoning_restore_header(res, reasoning_restored);
         set_cache_breakpoint_header(res, cache_break_offsets);
         res.set_chunked_content_provider("text/event-stream",
@@ -3316,6 +3480,19 @@ void OpenAiHttpServer::run() {
                     auto t_start = std::chrono::steady_clock::now();
                     LiveTelemetry::ActiveGuard tguard(telemetry_);
                     telemetry_.begin_prefill(rseq, true, pids.size());
+                    LiveSessionMonitor::BeginTurnInfo lt;
+                    lt.req_id = rseq;
+                    lt.client = live_client_anth;
+                    lt.endpoint = "/v1/messages";
+                    lt.model = req_model;
+                    lt.effort = copts.reasoning_effort;
+                    lt.prompt_preview = live_prompt_anth;
+                    lt.incoming_tools = live_tools_anth;
+                    lt.prompt_tokens = pids.size();
+                    lt.is_linear_followup = live_linear_anth;
+                    lt.starts_in_think = start_in_think;
+                    const uint64_t live_seq = live_monitor_.begin_turn(lt);
+                    LiveSessionMonitor::StreamBatch live_batch(&live_monitor_, live_seq);
                     VisualOverrideGuard vguard(engine_);
                     if (has_visuals_stream && !sp_visual_rows->empty()) {
                         vguard.arm(); // from here every exit path clears both engine overrides
@@ -3340,6 +3517,9 @@ void OpenAiHttpServer::run() {
                             PrefixRingCache::chain_hash(pids.data(), off / PrefixRingCache::BLOCK_TOKENS));
                     }
                     auto t_prefill = std::chrono::steady_clock::now();
+                    live_monitor_.mark_prefill_done(
+                        live_seq, restored > 0 ? static_cast<size_t>(restored) : 0,
+                        std::chrono::duration<double, std::milli>(t_prefill - t_start).count(), start_in_think);
 
                     const size_t uncached_in = (pids.size() > static_cast<size_t>(restored))
                         ? (pids.size() - static_cast<size_t>(restored)) : 0;
@@ -3386,6 +3566,7 @@ void OpenAiHttpServer::run() {
                     auto emit_think_delta = [&](const std::string& dr) {
                         stream_reasoning += dr;
                         if (dr.empty()) return;
+                        live_batch.push(dr, {}, 1, 0);
                         if (cur_blk != BlkType::Thinking) {
                             close_open_blk();
                             cur_blk_idx = next_blk_idx++;
@@ -3405,6 +3586,7 @@ void OpenAiHttpServer::run() {
                     auto emit_text_delta = [&](const std::string& txt) {
                         stream_content += txt;
                         if (txt.empty()) return;
+                        live_batch.push({}, txt, 0, 1);
                         if (cur_blk != BlkType::Text) {
                             close_open_blk();
                             cur_blk_idx = next_blk_idx++;
@@ -3428,6 +3610,7 @@ void OpenAiHttpServer::run() {
                         const auto& fn = tc["function"];
                         const std::string args_str = fn["arguments"].is_string()
                             ? fn["arguments"].get<std::string>() : fn["arguments"].dump();
+                        live_monitor_.record_tool_call(live_seq, fn.value("name", ""), args_str);
                         queue_ev("content_block_start", {
                             {"type", "content_block_start"},
                             {"index", tidx},
@@ -3606,6 +3789,14 @@ void OpenAiHttpServer::run() {
                     record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
                                    rseq, "anthropic", true);
+                    live_batch.flush();
+                    live_monitor_.finish_turn(
+                        live_seq, stop_reason, prefill_ms, decode_ms,
+                        static_cast<size_t>(std::max(0, out_tokens)),
+                        static_cast<size_t>(std::max(0, think.used)),
+                        static_cast<size_t>(std::max(0, spec.total_spec_steps)),
+                        static_cast<size_t>(std::max(0, spec.total_accepted)),
+                        0.0, stream_reasoning, stream_content);
                     std::fprintf(stderr,
                         "[Anthropic #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored,

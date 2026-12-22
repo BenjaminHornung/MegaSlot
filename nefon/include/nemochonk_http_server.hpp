@@ -1699,7 +1699,8 @@ private:
         bool is_anthropic,
         bool is_stream,
         const std::function<bool()>& cancel_check = nullptr,
-        const std::function<bool(size_t)>& on_prefill_done = nullptr);
+        const std::function<bool(size_t)>& on_prefill_done = nullptr,
+        uint64_t live_turn_seq = 0);
 
     NemoChonkWarmResult run_prefill_only(
         uint64_t rid,
@@ -1765,6 +1766,8 @@ private:
 
     PrefixHitTelemetry prefix_telemetry_;
     LiveTelemetry telemetry_;
+    LiveSessionMonitor live_monitor_;
+    LivingCoreApi living_core_;
     std::atomic<void*> svr_ptr_{nullptr};
 };
 

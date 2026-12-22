@@ -66,6 +66,8 @@ struct ServeCliOptions {
     int verify_k_max = 0;               // --verify-k-max: 0 = auto (NEFON_VERIFY_K_MAX or mtp_draft_k); 1..6
     bool dump_settings = false;         // --dump-settings: print the NEFON_* registry JSON and exit
     bool clm_spec_explicit = false;     // tracks whether --clm-spec or --no-clm-spec was explicitly passed
+    bool living_core_dir_explicit = false;
+    bool living_core_readonly_explicit = false;
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -161,6 +163,12 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     }
     if (opt.dsa_kv_host >= 0) {
         set_i("NEFON_NEMOCHONK_KV_HOST", opt.dsa_kv_host);
+    }
+    if (opt.living_core_dir_explicit && !opt.scfg.living_core_dir.empty()) {
+        hf::env::set("NEFON_LIVING_CORE_DIR", opt.scfg.living_core_dir.c_str());
+    }
+    if (opt.living_core_readonly_explicit) {
+        set_i("NEFON_LIVING_CORE_READONLY", opt.scfg.living_core_readonly ? 1 : 0);
     }
 }
 
@@ -430,6 +438,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--memory-dir") opt.scfg.memory_dir = next();
         else if (a == "--memory-acl") opt.scfg.memory_acl = next();
         else if (a == "--memory-acl-strict-chat") opt.scfg.memory_acl_strict_chat = true;
+        else if (a == "--living-core-dir") {
+            opt.scfg.living_core_dir = next();
+            opt.living_core_dir_explicit = true;
+        }
+        else if (a == "--living-core-readonly") {
+            opt.scfg.living_core_readonly = true;
+            opt.living_core_readonly_explicit = true;
+        }
         else if (a == "--max-batch") {
             int mb = std::stoi(next());
             if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
@@ -492,6 +508,17 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
     if (!opt.clm_spec_explicit) {
         opt.scfg.clm_spec_enabled = (!opt.scfg.clm_path.empty() || !opt.scfg.clm_cold_path.empty());
     }
+    if (!opt.living_core_dir_explicit) {
+        if (const char* lcd = hf::env::get("NEFON_LIVING_CORE_DIR"); lcd && lcd[0] != '\0') {
+            opt.scfg.living_core_dir = lcd;
+        }
+    }
+    if (!opt.living_core_readonly_explicit) {
+        if (const char* lcr = hf::env::get("NEFON_LIVING_CORE_READONLY"); lcr && lcr[0] != '\0') {
+            opt.scfg.living_core_readonly = (std::string(lcr) == "1" || std::string(lcr) == "true" ||
+                                             std::string(lcr) == "on" || std::string(lcr) == "yes");
+        }
+    }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
@@ -529,6 +556,8 @@ inline void print_serve_usage() {
                 "       [--draft-vocab-file <draft_vocab.bin> (= MEGASLOT_DRAFT_VOCAB_FILE)] "
                 "[--draft-head-q4 (= MEGASLOT_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"
                 "       [--dump-settings] prints the MEGASLOT_*/NEFON_* settings registry as JSON and exits\n"
+                "       Living Core & UI: [--living-core-dir <path> (= MEGASLOT_LIVING_CORE_DIR)] "
+                "[--living-core-readonly (= MEGASLOT_LIVING_CORE_READONLY=1)]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

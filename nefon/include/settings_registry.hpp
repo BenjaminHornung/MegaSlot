@@ -584,6 +584,13 @@ inline const std::vector<Spec>& registry() {
                         "Use BF16 score buffer + fused hist11 accumulation in DSA prefill indexer"),
         detail::mk_bool("NEFON_DSA_MQA_WMMA", "1",
                         "Enable WMMA FA2 DSA sparse MQA kernel for M>=16"),
+        // ---- SNES Studio Console v4 UI & Living Core ----
+        detail::mk_bool("NEFON_UI_LIVE_MONITOR", "1",
+                        "Capture prompt/reasoning/content text in /api/live-session (0 strips text while keeping telemetry)"),
+        detail::mk_str("NEFON_LIVING_CORE_DIR", "data/living_core", nullptr,
+                       "Directory containing Living Core JSON status files and pending_action.json queue (--living-core-dir)"),
+        detail::mk_bool("NEFON_LIVING_CORE_READONLY", "0",
+                        "Disable POST /v1/living-core/* mutation endpoints with HTTP 403 (--living-core-readonly)"),
     };
     return reg;
 }

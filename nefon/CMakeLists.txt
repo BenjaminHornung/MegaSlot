@@ -277,6 +277,13 @@ if(BUILD_TESTING)
                          ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CMAKE_CURRENT_SOURCE_DIR}/include)
     endif()
 
+    # CPU-only: MegaSlot SNES Studio Console v4 UI + LiveSessionMonitor + LivingCoreApi.
+    add_executable(test_megaslot_ui_api tests/test_megaslot_ui_api.cpp)
+    target_include_directories(test_megaslot_ui_api PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME megaslot_ui_api COMMAND test_megaslot_ui_api)
+
     # CPU-only: PolyStrata curated draft vocabulary (loader/remap), the Q4_0 block-32
     # planar draft-head math the GEMV kernels call, and the NEFON_* settings registry.
     # Header-only on purpose: no GPU, no nefon_core, runs in seconds.

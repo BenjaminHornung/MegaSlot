@@ -15,6 +15,8 @@
 #include "vision_tower.hpp"
 #include "lsa_auth.hpp"
 #include "lsa_memory_bank.hpp"
+#include "live_session_monitor.hpp"
+#include "living_core_api.hpp"
 #include "web_ui.hpp"
 
 namespace hf {
@@ -74,6 +76,9 @@ struct ServerConfig {
     std::string memory_dir;  // --memory-dir <dir>: enables /v1/memory/* endpoints
     std::string memory_acl;  // --memory-acl <path>: enables Bearer auth + KVGov Boundary Salting
     bool memory_acl_strict_chat = false;  // --memory-acl-strict-chat: require Bearer token on /v1/chat/completions & /v1/messages too
+    // Living Core & Training observability / atomic command queue
+    std::string living_core_dir = "data/living_core"; // --living-core-dir <path>
+    bool living_core_readonly = false;                // --living-core-readonly
     // 2-Tier .clm Sidecar (NemoChonk: Phase A lossless suffix-spec + Phase B opt-in residual logit memory)
     std::string clm_path;                // --clm-path <path>: Tier-1 online R/W .clm file
     std::string clm_cold_path;           // --clm-cold-path <path>: Tier-2 read-only cold .clm file
@@ -158,6 +163,8 @@ private:
     std::mutex finish_mtx_;
     std::map<std::string, uint64_t> finish_; // completed requests by finish/stop reason
     LiveTelemetry telemetry_;
+    LiveSessionMonitor live_monitor_;
+    LivingCoreApi living_core_;
     void record_request(size_t in, int hit, int out, double prefill_ms, double decode_ms,
                         int spec_steps, int spec_accepted, int m1_steps,
                         const std::string& reason, bool think_forced, int reasoning,
