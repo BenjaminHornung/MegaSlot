@@ -7439,6 +7439,105 @@ __device__ __forceinline__ void dequant_iq_group32_to_i8(
                 (uint32_t(uint8_t(d_kvalues_iq4nl[q2 >> 4])) << 16) |
                 (uint32_t(uint8_t(d_kvalues_iq4nl[q3 >> 4])) << 24);
         }
+    } else if constexpr (TYPE == uint32_t(GgmlType::Q3_K)) {
+        const uint8_t* hmask = blk + 0;
+        const uint8_t* qs    = blk + 32;
+        const uint8_t* sc_p  = blk + 96;
+        const float d_all = fp16_bits_to_f32(load_u16(blk + 108));
+        uint32_t aux[4];
+        aux[0] = load_u32(sc_p + 0);
+        aux[1] = load_u32(sc_p + 4);
+        aux[2] = load_u32(sc_p + 8);
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4);
+        aux[3] = ((aux[1] >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4);
+        aux[0] = (aux[0] & 0x0F0F0F0Fu) | (((tmp >> 0) & 0x03030303u) << 4);
+        aux[1] = (aux[1] & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4);
+        const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+        db0 = d_all * float(int(scales[g * 2 + 0]) - 32);
+        db1 = d_all * float(int(scales[g * 2 + 1]) - 32);
+        const int half128 = g >> 2;
+        const int sub = g & 3;
+        const uint8_t* qptr = qs + half128 * 32;
+        const int sh = sub * 2;
+        const uint8_t m = uint8_t(1u << g);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t w0 = 0, w1 = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int l0 = k * 4 + j;
+                const int l1 = l0 + 16;
+                const int8_t v0 = int8_t(int((qptr[l0] >> sh) & 3u) - ((hmask[l0] & m) ? 0 : 4));
+                const int8_t v1 = int8_t(int((qptr[l1] >> sh) & 3u) - ((hmask[l1] & m) ? 0 : 4));
+                w0 |= (uint32_t(uint8_t(v0)) << (8 * j));
+                w1 |= (uint32_t(uint8_t(v1)) << (8 * j));
+            }
+            dst_u32[k]     = w0;
+            dst_u32[k + 4] = w1;
+        }
+    } else if constexpr (TYPE == uint32_t(GgmlType::IQ1_S)) {
+        const float d = fp16_bits_to_f32(load_u16(blk + 0));
+        const uint16_t qh = load_u16(blk + 34 + g * 2);
+        db0 = d * float(2 * ((qh >> 12) & 7u) + 1) * 0.125f;
+        db1 = db0;
+        const int8_t dlt = (qh & 0x8000u) ? int8_t(-1) : int8_t(1);
+        const uint8_t* qs = blk + 2 + g * 4;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = uint32_t(qs[l]) | (((uint32_t(qh) >> (3 * l)) & 7u) << 8);
+            const uint64_t g64 = d_iq1s_grid[idx];
+            uint32_t w0 = 0, w1 = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int8_t v0 = static_cast<int8_t>(uint8_t((g64 >> (8 * j)) & 0xFFu)) * int8_t(8) + dlt;
+                const int8_t v1 = static_cast<int8_t>(uint8_t((g64 >> (8 * (j + 4))) & 0xFFu)) * int8_t(8) + dlt;
+                w0 |= (uint32_t(uint8_t(v0)) << (8 * j));
+                w1 |= (uint32_t(uint8_t(v1)) << (8 * j));
+            }
+            dst_u32[2 * l + 0] = w0;
+            dst_u32[2 * l + 1] = w1;
+        }
+    } else if constexpr (TYPE == uint32_t(GgmlType::IQ1_M)) {
+        const uint16_t sc0 = load_u16(blk + 48);
+        const uint16_t sc1 = load_u16(blk + 50);
+        const uint16_t sc2 = load_u16(blk + 52);
+        const uint16_t sc3 = load_u16(blk + 54);
+        const uint16_t d_u16 = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+        const float d = fp16_bits_to_f32(d_u16);
+        const uint16_t sc_ib = load_u16(blk + 48 + (g >> 1) * 2);
+        const int sh = 6 * (g & 1);
+        db0 = d * float(2 * ((sc_ib >> (sh + 0)) & 7u) + 1) * 0.125f;
+        db1 = d * float(2 * ((sc_ib >> (sh + 3)) & 7u) + 1) * 0.125f;
+        const uint8_t* qs = blk + g * 4;
+        const uint8_t* qh = blk + 32 + g * 2;
+        const uint32_t idxs[4] = {
+            uint32_t(qs[0]) | ((uint32_t(qh[0]) << 8) & 0x700u),
+            uint32_t(qs[1]) | ((uint32_t(qh[0]) << 4) & 0x700u),
+            uint32_t(qs[2]) | ((uint32_t(qh[1]) << 8) & 0x700u),
+            uint32_t(qs[3]) | ((uint32_t(qh[1]) << 4) & 0x700u)
+        };
+        const int8_t dlts[4] = {
+            (qh[0] & 0x08u) ? int8_t(-1) : int8_t(1),
+            (qh[0] & 0x80u) ? int8_t(-1) : int8_t(1),
+            (qh[1] & 0x08u) ? int8_t(-1) : int8_t(1),
+            (qh[1] & 0x80u) ? int8_t(-1) : int8_t(1)
+        };
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g64 = d_iq1s_grid[idxs[l]];
+            const int8_t dlt = dlts[l];
+            uint32_t w0 = 0, w1 = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int8_t v0 = static_cast<int8_t>(uint8_t((g64 >> (8 * j)) & 0xFFu)) * int8_t(8) + dlt;
+                const int8_t v1 = static_cast<int8_t>(uint8_t((g64 >> (8 * (j + 4))) & 0xFFu)) * int8_t(8) + dlt;
+                w0 |= (uint32_t(uint8_t(v0)) << (8 * j));
+                w1 |= (uint32_t(uint8_t(v1)) << (8 * j));
+            }
+            dst_u32[2 * l + 0] = w0;
+            dst_u32[2 * l + 1] = w1;
+        }
     }
 }
 
@@ -7452,13 +7551,17 @@ void ggml_linear_iq_bm16_bn64_bk128_q8in_gfx11_kernel(
     int M, int N, int K, size_t rbytes)
 {
     constexpr bool HAS_HALF_SCALE =
-        (TYPE == uint32_t(GgmlType::IQ2_XS)) || (TYPE == uint32_t(GgmlType::IQ2_S));
+        (TYPE == uint32_t(GgmlType::IQ2_XS)) || (TYPE == uint32_t(GgmlType::IQ2_S)) ||
+        (TYPE == uint32_t(GgmlType::Q3_K))   || (TYPE == uint32_t(GgmlType::IQ1_M));
     constexpr size_t SB_BYTES =
         (TYPE == uint32_t(GgmlType::IQ3_S))   ? 110 :
         (TYPE == uint32_t(GgmlType::IQ3_XXS)) ? 98 :
         (TYPE == uint32_t(GgmlType::IQ2_XXS)) ? 66 :
         (TYPE == uint32_t(GgmlType::IQ2_XS))  ? 74 :
-        (TYPE == uint32_t(GgmlType::IQ2_S))   ? 82 : 136;
+        (TYPE == uint32_t(GgmlType::IQ2_S))   ? 82 :
+        (TYPE == uint32_t(GgmlType::Q3_K))    ? 110 :
+        (TYPE == uint32_t(GgmlType::IQ1_S))   ? 50 :
+        (TYPE == uint32_t(GgmlType::IQ1_M))   ? 56 : 136;
 
     __shared__ int8_t s_A[16][136];
     __shared__ int8_t s_B[64][136];
@@ -7573,7 +7676,7 @@ void launch_iq_q8in_dispatch(
     const size_t rb = row_bytes(TYPE, K);
     const int n_sb = K >> 8;
     const int gx64 = (N + 63) / 64;
-    const int sk = (gx64 < 96 && n_sb >= 4) ? std::min(4, std::max(1, 192 / gx64)) : 1;
+    const int sk = (gx64 < 192 && n_sb >= 4) ? std::min(4, std::max(1, 384 / gx64)) : 1;
     if (sk > 1) {
         HF_CUDA_CHECK(cudaMemsetAsync(y_f32, 0, size_t(M) * size_t(N) * sizeof(float), stream));
         dim3 grid(gx64, sk);
@@ -7598,6 +7701,9 @@ bool supports_iq_linear_q8_in(uint32_t type) {
         case uint32_t(GgmlType::IQ2_XS):
         case uint32_t(GgmlType::IQ2_S):
         case uint32_t(GgmlType::IQ4_XS):
+        case uint32_t(GgmlType::Q3_K):
+        case uint32_t(GgmlType::IQ1_S):
+        case uint32_t(GgmlType::IQ1_M):
             return true;
         default:
             return false;
@@ -7619,6 +7725,9 @@ bool launch_ggml_iq_linear_q8_in(
         case uint32_t(GgmlType::IQ2_XS):  launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ2_XS)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
         case uint32_t(GgmlType::IQ2_S):   launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ2_S)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
         case uint32_t(GgmlType::IQ4_XS):  launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ4_XS)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q3_K):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q3_K)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ1_S):   launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ1_S)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ1_M):   launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ1_M)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
         default: return false;
     }
 }
