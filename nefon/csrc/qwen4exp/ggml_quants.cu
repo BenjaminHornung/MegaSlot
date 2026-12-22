@@ -5173,7 +5173,7 @@ void ggml_linear_q4k_bm16_bn64_gfx11_kernel(
 }
 
 
-template <uint32_t TYPE, bool SPLIT_K>
+template <uint32_t TYPE, bool SPLIT_K, bool T32 = false>
 __global__ __launch_bounds__(64)
 void ggml_linear_q4k_pair_bm16_bn32_gfx11_kernel(
     const uint8_t* __restrict__ W0_dev,
@@ -7579,7 +7579,7 @@ __device__ __forceinline__ void dequant_iq_group32_to_i8(
     }
 }
 
-template <uint32_t TYPE, bool SPLIT_K>
+template <uint32_t TYPE, bool SPLIT_K, bool T32 = false>
 __global__ __launch_bounds__(64)
 void ggml_linear_iq_bm16_bn32_bk128_q8in_gfx11_kernel(
     const uint8_t* __restrict__ W_dev,
@@ -7645,7 +7645,9 @@ void ggml_linear_iq_bm16_bn32_bk128_q8in_gfx11_kernel(
     const int col = warp * 16 + l16;
 
     for (int sb = sb_start; sb < sb_end; ++sb) {
-        const uint8_t* blk = w_row_ptr + size_t(sb) * SB_BYTES;
+        const uint8_t* blk = T32
+            ? (W_dev + (size_t(blockIdx.x) * size_t(n_sb) + size_t(sb)) * (32 * SB_BYTES) + size_t(b_r) * SB_BYTES)
+            : (w_row_ptr + size_t(sb) * SB_BYTES);
         s_xs[a_r][a_c]     = xs_row[sb * 8 + a_c];
         s_xs[a_r][a_c + 4] = xs_row[sb * 8 + a_c + 4];
 
@@ -7739,7 +7741,7 @@ void ggml_linear_iq_bm16_bn32_bk128_q8in_gfx11_kernel(
     }
 }
 
-template <uint32_t TYPE>
+template <uint32_t TYPE, bool T32 = false>
 void launch_iq_q8in_dispatch(
     const void* W_dev, const int8_t* x_i8, const float* x_scale,
     float* y_f32, int M, int N, int K, cudaStream_t stream)
@@ -7747,21 +7749,25 @@ void launch_iq_q8in_dispatch(
     const size_t rb = row_bytes(TYPE, K);
     const int n_sb = K >> 8;
     const int gx32 = (N + 31) / 32;
-    const int sk = (gx32 < 384 && n_sb >= 4) ? std::min(12, std::max(1, 512 / gx32)) : 1;
+    static const int sk_target = []() {
+        const char* e = std::getenv("NEFON_IQ_SK_TARGET");
+        return (e && e[0]) ? std::max(1, std::atoi(e)) : 1536;
+    }();
+    const int sk = (gx32 < sk_target && n_sb >= 4) ? std::min(12, std::max(1, sk_target / gx32)) : 1;
     if (sk > 1) {
         HF_CUDA_CHECK(cudaMemsetAsync(y_f32, 0, size_t(M) * size_t(N) * sizeof(float), stream));
         dim3 grid(gx32, sk);
-        ggml_linear_iq_bm16_bn32_bk128_q8in_gfx11_kernel<TYPE, true><<<grid, 64, 0, stream>>>(
+        ggml_linear_iq_bm16_bn32_bk128_q8in_gfx11_kernel<TYPE, true, T32><<<grid, 64, 0, stream>>>(
             static_cast<const uint8_t*>(W_dev), x_i8, x_scale, y_f32, M, N, K, rb);
     } else {
         dim3 grid(gx32);
-        ggml_linear_iq_bm16_bn32_bk128_q8in_gfx11_kernel<TYPE, false><<<grid, 64, 0, stream>>>(
+        ggml_linear_iq_bm16_bn32_bk128_q8in_gfx11_kernel<TYPE, false, T32><<<grid, 64, 0, stream>>>(
             static_cast<const uint8_t*>(W_dev), x_i8, x_scale, y_f32, M, N, K, rb);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-template <uint32_t TYPE, bool FUSED_GATE_UP = false>
+template <uint32_t TYPE, bool FUSED_GATE_UP = false, bool T32 = false>
 __global__ __launch_bounds__(256)
 void ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel(
     const uint8_t* __restrict__ W_dev,
@@ -7836,8 +7842,13 @@ void ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel(
     const int col1 = wn * 32 + 16 + l16;
 
     for (int sb = 0; sb < n_sb; ++sb) {
-        const uint8_t* blk = w_row_ptr + size_t(sb) * SB_BYTES;
-        const uint8_t* blk_up = FUSED_GATE_UP ? (w_up_row_ptr + size_t(sb) * SB_BYTES) : nullptr;
+        const size_t t32_off = T32
+            ? ((size_t(blockIdx.x * 2 + (b_r >> 5)) * size_t(n_sb) + size_t(sb)) * (32 * SB_BYTES) + size_t(b_r & 31) * SB_BYTES)
+            : 0;
+        const uint8_t* blk = T32 ? (W_dev + t32_off) : (w_row_ptr + size_t(sb) * SB_BYTES);
+        const uint8_t* blk_up = FUSED_GATE_UP
+            ? (T32 ? (W_up_dev + t32_off) : (w_up_row_ptr + size_t(sb) * SB_BYTES))
+            : nullptr;
         s_xs[a_r0][a_c]      = xs_row0[sb * 8 + a_c];
         s_xs[a_r0 + 32][a_c] = xs_row1[sb * 8 + a_c];
 
@@ -7978,19 +7989,19 @@ void ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel(
     }
 }
 
-template <uint32_t TYPE>
+template <uint32_t TYPE, bool T32 = false>
 void launch_iq_q8in_prefill_dispatch(
     const void* W_dev, const int8_t* x_i8, const float* x_scale,
     float* y_f32, int M, int N, int K, cudaStream_t stream)
 {
     const size_t rb = row_bytes(TYPE, K);
     dim3 grid((N + 63) / 64, (M + 63) / 64);
-    ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel<TYPE, false><<<grid, 256, 0, stream>>>(
+    ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel<TYPE, false, T32><<<grid, 256, 0, stream>>>(
         static_cast<const uint8_t*>(W_dev), nullptr, x_i8, x_scale, y_f32, nullptr, nullptr, M, N, K, rb);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-template <uint32_t TYPE>
+template <uint32_t TYPE, bool T32 = false>
 void launch_iq_q8in_gate_up_silu_dispatch(
     const void* W_gate, const void* W_up,
     const int8_t* x_i8, const float* x_scale,
@@ -7999,7 +8010,7 @@ void launch_iq_q8in_gate_up_silu_dispatch(
 {
     const size_t rb = row_bytes(TYPE, K);
     dim3 grid(N / 64, (M + 63) / 64);
-    ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel<TYPE, true><<<grid, 256, 0, stream>>>(
+    ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel<TYPE, true, T32><<<grid, 256, 0, stream>>>(
         static_cast<const uint8_t*>(W_gate), static_cast<const uint8_t*>(W_up),
         x_i8, x_scale, nullptr, y_i8, y_scale, M, N, K, rb);
     HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -8066,6 +8077,75 @@ bool launch_ggml_iq_linear_q8_in(
         case uint32_t(GgmlType::Q8_0):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q8_0)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
         case uint32_t(GgmlType::Q2_K):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q2_K)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
         case uint32_t(GgmlType::Q2_0):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q2_0)>(W_dev, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        default: return false;
+    }
+}
+
+bool launch_ggml_iq_t32_linear_q8_in(
+    uint32_t type, const void* W_t32,
+    const int8_t* x_i8, const float* x_scale,
+    float* y_f32, int M, int N, int K, cudaStream_t stream)
+{
+    if (M <= 0 || (N & 31) != 0 || (K & 255) != 0 || !supports_iq_linear_q8_in(type)) {
+        return false;
+    }
+    if (M > 16) {
+        switch (type) {
+            case uint32_t(GgmlType::IQ3_S):   launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::IQ3_S), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::IQ3_XXS): launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::IQ3_XXS), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::IQ2_XXS): launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::IQ2_XXS), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::IQ2_XS):  launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::IQ2_XS), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::IQ2_S):   launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::IQ2_S), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::IQ4_XS):  launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::IQ4_XS), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::Q3_K):    launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::Q3_K), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::IQ1_S):   launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::IQ1_S), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::IQ1_M):   launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::IQ1_M), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::Q8_0):    launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::Q8_0), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::Q2_K):    launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::Q2_K), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            case uint32_t(GgmlType::Q2_0):    launch_iq_q8in_prefill_dispatch<uint32_t(GgmlType::Q2_0), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+            default: return false;
+        }
+    }
+    switch (type) {
+        case uint32_t(GgmlType::IQ3_S):   launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ3_S), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ3_XXS): launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ3_XXS), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_XXS): launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ2_XXS), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_XS):  launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ2_XS), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_S):   launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ2_S), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ4_XS):  launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ4_XS), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q3_K):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q3_K), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ1_S):   launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ1_S), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ1_M):   launch_iq_q8in_dispatch<uint32_t(GgmlType::IQ1_M), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q8_0):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q8_0), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q2_K):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q2_K), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q2_0):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q2_0), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
+        default: return false;
+    }
+}
+
+bool launch_ggml_iq_t32_gate_up_silu_q8_in(
+    uint32_t type_gate, const void* W_gate_t32,
+    uint32_t type_up, const void* W_up_t32,
+    const int8_t* x_i8, const float* x_scale,
+    int8_t* y_i8, float* y_scale,
+    int M, int N, int K, cudaStream_t stream)
+{
+    if (M <= 16 || type_gate != type_up || (N & 63) != 0 || (K & 255) != 0 || !supports_iq_linear_q8_in(type_gate)) {
+        return false;
+    }
+    switch (type_gate) {
+        case uint32_t(GgmlType::IQ3_S):   launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ3_S), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ3_XXS): launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ3_XXS), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_XXS): launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ2_XXS), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_XS):  launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ2_XS), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_S):   launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ2_S), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ4_XS):  launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ4_XS), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q3_K):    launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::Q3_K), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ1_S):   launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ1_S), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ1_M):   launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ1_M), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q8_0):    launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::Q8_0), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q2_K):    launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::Q2_K), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q2_0):    launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::Q2_0), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
         default: return false;
     }
 }
@@ -10804,6 +10884,12 @@ bool launch_ggml_q4k_repack_t32(const void*, void*, int, int, cudaStream_t) { re
 bool launch_ggml_q4k_t32_linear_q8_in(
     const void*, const int8_t*, const float*, const float*, float*,
     int, int, int, cudaStream_t) { return false; }
+bool launch_ggml_iq_t32_linear_q8_in(
+    uint32_t, const void*, const int8_t*, const float*, float*,
+    int, int, int, cudaStream_t) { return false; }
+bool launch_ggml_iq_t32_gate_up_silu_q8_in(
+    uint32_t, const void*, uint32_t, const void*, const int8_t*, const float*,
+    int8_t*, float*, int, int, int, cudaStream_t) { return false; }
 bool launch_ggml_q4k_t32_quad_q8_in(
     const void*, const void*, const void*, const void*,
     const int8_t*, const float*, const float*,
@@ -11050,6 +11136,25 @@ void launch_ggml_shexp_down_gated_m1(
 {
     DISPATCH_GGML_TYPE(down_type, launch_shexp_down_gated_impl,
                        down_dev, inter_f32, d_shexp_logit, y_out_f32, H, FF, add_to_y, stream);
+}
+
+void repack_iq_to_t32_cpu(uint32_t type, const void* src, void* dst, int N, int K) {
+    const size_t rb = row_bytes(type, K);
+    const size_t n_sb = size_t(K) >> 8;
+    const size_t sb_bytes = rb / n_sb;
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const int n_tiles = N / 32;
+    for (int tn = 0; tn < n_tiles; ++tn) {
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+            uint8_t* d_tile = d + (size_t(tn) * n_sb + sb) * (32 * sb_bytes);
+            for (int r = 0; r < 32; ++r) {
+                std::memcpy(d_tile + size_t(r) * sb_bytes,
+                            s + size_t(tn * 32 + r) * rb + sb * sb_bytes,
+                            sb_bytes);
+            }
+        }
+    }
 }
 
 } // namespace ggml_q
