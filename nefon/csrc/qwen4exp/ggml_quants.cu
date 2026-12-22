@@ -5550,19 +5550,23 @@ void ggml_linear_quant_bm16_bn32_gfx11_kernel(
 
     wmma_f32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
 
+    auto fast_bf16x2 = [](float a, float b) -> uint32_t {
+        const uint32_t ua = __float_as_uint(a);
+        const uint32_t ub = __float_as_uint(b);
+        const uint32_t ba = (ua + 0x7FFFu + ((ua >> 16) & 1u)) >> 16;
+        const uint32_t bb = (ub + 0x7FFFu + ((ub >> 16) & 1u)) >> 16;
+        return ba | (bb << 16);
+    };
+
     auto store_b32 = [&](int dst_k, const float vals[32]) {
         uint4* sb4 = reinterpret_cast<uint4*>(&s_B[b_r][dst_k]);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const __nv_bfloat162 p0 = __halves2bfloat162(__float2bfloat16(vals[j * 8 + 0]), __float2bfloat16(vals[j * 8 + 1]));
-            const __nv_bfloat162 p1 = __halves2bfloat162(__float2bfloat16(vals[j * 8 + 2]), __float2bfloat16(vals[j * 8 + 3]));
-            const __nv_bfloat162 p2 = __halves2bfloat162(__float2bfloat16(vals[j * 8 + 4]), __float2bfloat16(vals[j * 8 + 5]));
-            const __nv_bfloat162 p3 = __halves2bfloat162(__float2bfloat16(vals[j * 8 + 6]), __float2bfloat16(vals[j * 8 + 7]));
             uint4 out;
-            out.x = *reinterpret_cast<const uint32_t*>(&p0);
-            out.y = *reinterpret_cast<const uint32_t*>(&p1);
-            out.z = *reinterpret_cast<const uint32_t*>(&p2);
-            out.w = *reinterpret_cast<const uint32_t*>(&p3);
+            out.x = fast_bf16x2(vals[j * 8 + 0], vals[j * 8 + 1]);
+            out.y = fast_bf16x2(vals[j * 8 + 2], vals[j * 8 + 3]);
+            out.z = fast_bf16x2(vals[j * 8 + 4], vals[j * 8 + 5]);
+            out.w = fast_bf16x2(vals[j * 8 + 6], vals[j * 8 + 7]);
             sb4[j] = out;
         }
     };
@@ -5578,16 +5582,12 @@ void ggml_linear_quant_bm16_bn32_gfx11_kernel(
                 a_u4_1 = x_u4[base_k8 + 1];
             } else {
                 const float4* x_f4 = reinterpret_cast<const float4*>(x_row);
-                auto cvt = [](float4 v0, float4 v1) -> uint4 {
-                    const __nv_bfloat162 p0 = __halves2bfloat162(__float2bfloat16(v0.x), __float2bfloat16(v0.y));
-                    const __nv_bfloat162 p1 = __halves2bfloat162(__float2bfloat16(v0.z), __float2bfloat16(v0.w));
-                    const __nv_bfloat162 p2 = __halves2bfloat162(__float2bfloat16(v1.x), __float2bfloat16(v1.y));
-                    const __nv_bfloat162 p3 = __halves2bfloat162(__float2bfloat16(v1.z), __float2bfloat16(v1.w));
+                auto cvt = [&](float4 v0, float4 v1) -> uint4 {
                     uint4 u;
-                    u.x = *reinterpret_cast<const uint32_t*>(&p0);
-                    u.y = *reinterpret_cast<const uint32_t*>(&p1);
-                    u.z = *reinterpret_cast<const uint32_t*>(&p2);
-                    u.w = *reinterpret_cast<const uint32_t*>(&p3);
+                    u.x = fast_bf16x2(v0.x, v0.y);
+                    u.y = fast_bf16x2(v0.z, v0.w);
+                    u.z = fast_bf16x2(v1.x, v1.y);
+                    u.w = fast_bf16x2(v1.z, v1.w);
                     return u;
                 };
                 a_u4_0 = cvt(x_f4[base_k8 * 2 + 0], x_f4[base_k8 * 2 + 1]);
