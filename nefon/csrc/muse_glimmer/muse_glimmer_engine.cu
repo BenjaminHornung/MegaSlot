@@ -52,6 +52,18 @@ __global__ void mg_bf16_to_i8_kernel(
     if (lane == 0) out_scale[size_t(m) * size_t(ng) + size_t(g)] = sc;
 }
 
+__global__ void mg_silu_mul_to_bf16_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    __nv_bfloat16* __restrict__ out,
+    size_t n)
+{
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = gate[i];
+        out[i] = __float2bfloat16((g / (1.0f + expf(-g))) * up[i]);
+    }
+}
 } // namespace
 
 MuseGlimmerEngine::~MuseGlimmerEngine() {
@@ -378,7 +390,27 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     const int QD = cfg_.q_dim();
     const int KVD = cfg_.kv_dim();
     const int max_act = std::max({H, QD, FF});
-    w_bf16_elems_ = is_exl3_ ? 0ULL : (8ULL << 20);
+    w_bf16_elems_ = is_exl3_ ? 0ULL : []() -> size_t {
+        const char* e = std::getenv("NEFON_W_BF16_SCRATCH_MB");
+        if (e && e[0]) return size_t(std::max(16, std::atoi(e))) << 19; // MiB -> BF16 elems
+#if defined(__HIP_PLATFORM_AMD__)
+#if defined(NEFON_HIP_ARCH_RDNA35) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+        return 8ULL << 20; // 16 MiB on RDNA3.5 UMA iGPUs
+#else
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            const bool is_rdna35 = (std::strncmp(prop.gcnArchName, "gfx115", 6) == 0);
+            if (prop.integrated == 0 && !is_rdna35 && prop.totalGlobalMem >= (16ULL << 30)) {
+                return 32ULL << 20; // 64 MiB fits inside 96 MiB Infinity Cache (4 tiles vs 16)
+            }
+        }
+        return 8ULL << 20;
+#endif
+#else
+        return 32ULL << 20;
+#endif
+    }();
 
     const size_t partial_elems = 16ULL * size_t(cfg_.num_heads) * 32ULL * size_t(cfg_.head_dim + 2);
     const int logits_stride = std::max(cfg_.vocab_size, lm_head_rows);
@@ -2039,8 +2071,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                 linear_bf16_in(lw.ffn_up, d_x_bf16_, d_ffn_up_, M);
                 if (do_prof) cudaEventRecord(ev4, stream_);
                 const size_t n_ff = size_t(M) * size_t(FF);
-                launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, n_ff, stream_);
-                ggml_q::launch_f32_to_bf16(d_ffn_gate_, d_x_bf16_, n_ff, stream_);
+                mg_silu_mul_to_bf16_kernel<<<int((n_ff + 255) / 256), 256, 0, stream_>>>(
+                    d_ffn_gate_, d_ffn_up_, d_x_bf16_, n_ff);
                 linear_bf16_in(lw.ffn_down, d_x_bf16_, d_res_, M);
             }
         } else if (is_exl3_) {
