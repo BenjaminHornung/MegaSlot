@@ -6,6 +6,7 @@
 #include "session_policy.hpp"
 #include "serve_cli.hpp"
 #include "ngram_draft_matcher.hpp"
+#include "preflight_doctor.hpp"
 #include "video_ingest.hpp"
 #include "json.hpp"
 
@@ -1061,6 +1062,64 @@ int main() {
         m2.seed_prompt(p2.data(), p2.size());
         check(m2.try_splice_tail(30, 6, sblk, 4) && sblk[2] == 50 && sblk[5] == 80,
               "NgramDraftMatcher splices tail when 3-gram + d1 match");
+    }
+    {
+        ServeCliOptions p_low;
+        p_low.preset = "auto";
+        apply_serve_preset(p_low, /*detected_vram_gib=*/16.0);
+        check(p_low.ecfg.kv_cache_mode == "kvarn-k4v4" && p_low.scfg.max_context_override == 131072,
+              "CLI --preset auto on 16GB selects low-vram defaults");
+
+        ServeCliOptions p_lc;
+        p_lc.preset = "long-context";
+        apply_serve_preset(p_lc, 24.0);
+        check(p_lc.ecfg.kv_cache_mode == "kvarn-k4v4" && p_lc.prefill_profile == "photon-dsa" &&
+                  p_lc.scfg.max_context_override == 524288,
+              "CLI --preset long-context selects kvarn-k4v4 + 512K");
+
+        ServeCliOptions cfg_opt;
+        const json cfg = json::parse(R"({"model":"/tmp/m","alias":"my-model","port":9001,"preset":"balanced"})");
+        apply_serve_config_json(cfg, cfg_opt);
+        apply_serve_preset(cfg_opt, 24.0);
+        check(cfg_opt.model_dir == "/tmp/m" && cfg_opt.scfg.model_id == "my-model" &&
+                  cfg_opt.scfg.port == 9001 && cfg_opt.ecfg.kv_cache_mode == "int8",
+              "apply_serve_config_json + balanced preset populates ServeCliOptions");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--doctor", "--list-models", "--dry-run", "--inspect-model",
+                              "--init-config", "--interactive", "--install-service",
+                              "--save-preset", "/tmp/p.json", "--persist-cache", "--model", "/tmp/m"};
+        const ServeCliOptions cli = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(cli.run_doctor && cli.list_models && cli.dry_run && cli.inspect_model &&
+                  cli.init_config && cli.interactive && cli.install_service &&
+                  cli.save_preset_path == "/tmp/p.json" && cli.ecfg.session_resume &&
+                  cli.model_dir == "/tmp/m",
+              "CLI UX/ops flags parse together cleanly");
+
+        const MemorySplitPlan split = plan_auto_memory_split(
+            /*weight_gib=*/80.0, /*companion_gib=*/2.0,
+            /*vram_free_gib=*/22.0, /*ram_avail_gib=*/96.0, /*disk_free_gib=*/200.0,
+            /*req_ctx=*/131072, /*explicit_kv=*/"", "/tmp/spill");
+        check(split.fits_with_offload && split.vram_arena_mib > 0 && split.moe_ram_gib > 0 &&
+                  split.kv_cache_mode == "kvarn-k4v4",
+              "plan_auto_memory_split enables MoE RAM + 4-bit KV offload for 80GiB model on 22GiB VRAM");
+
+        ServeCliOptions split_opt;
+        split_opt.model_dir = "/tmp/m";
+        apply_memory_split_plan(split, split_opt);
+        const std::string preset_txt = format_memory_split_preset_json(split_opt, split);
+        const json pj = json::parse(preset_txt);
+        ServeCliOptions roundtrip;
+        apply_serve_config_json(pj, roundtrip);
+        check(roundtrip.ecfg.vram_arena_mib == split_opt.ecfg.vram_arena_mib &&
+                  roundtrip.ecfg.moe_ram_gib == split_opt.ecfg.moe_ram_gib &&
+                  roundtrip.ecfg.prefix_ring_gib == split_opt.ecfg.prefix_ring_gib,
+              "format_memory_split_preset_json roundtrips through apply_serve_config_json");
+
+        const std::string init_txt = format_init_config_json("/tmp/m", "alias-m", 8902, "auto", "");
+        const json ij = json::parse(init_txt);
+        check(ij["model"] == "/tmp/m" && ij["alias"] == "alias-m" && ij["port"] == 8902,
+              "format_init_config_json produces valid JSON");
     }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
