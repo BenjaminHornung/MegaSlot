@@ -835,6 +835,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                              params.repeat_penalty == 1.0f && params.presence_penalty == 0.0f &&
                              params.frequency_penalty == 0.0f &&
                              params.top_k <= 64);
+    bool df2_fallback_m1 = false;
     if (use_df2 && limit > 1) {
         const int B = dflash_->block_size();
         std::vector<int64_t> draft_block(static_cast<size_t>(B));
@@ -1051,6 +1052,12 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 dbg_accept_ms += std::chrono::duration<double, std::milli>(td4 - td3).count();
             }
             next_tok = bonus_tok;
+            if (B >= 8 && res.spec_steps >= 4 &&
+                double(res.spec_accepted) < 1.2 * double(res.spec_steps) &&
+                std::getenv("NEFON_NO_DF2_ADAPTIVE") == nullptr) {
+                df2_fallback_m1 = true;
+                break;
+            }
         }
         if (df2_dbg && res.spec_steps > 0) {
             std::fprintf(stderr,
@@ -1062,8 +1069,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 dbg_verify_ms / double(res.spec_steps),
                 dbg_accept_ms / double(res.spec_steps));
         }
-    } else {
-        for (int step = 0; step < limit; ++step) {
+    }
+    if (!use_df2 || limit <= 1 || df2_fallback_m1) {
+        while (static_cast<int>(res.gen_ids.size()) < limit) {
             const int status = emit_tok(next_tok);
             if (status != 0) break;
             ++res.m1_steps;
