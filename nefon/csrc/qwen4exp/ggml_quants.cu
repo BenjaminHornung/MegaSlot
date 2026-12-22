@@ -7445,18 +7445,15 @@ __device__ __forceinline__ void dequant_iq_group32_to_i8(
         const uint8_t* qs    = blk + 32;
         const uint8_t* sc_p  = blk + 96;
         const float d_all = fp16_bits_to_f32(load_u16(blk + 108));
-        uint32_t aux[4];
-        aux[0] = load_u32(sc_p + 0);
-        aux[1] = load_u32(sc_p + 4);
-        aux[2] = load_u32(sc_p + 8);
-        const uint32_t tmp = aux[2];
-        aux[2] = ((aux[0] >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4);
-        aux[3] = ((aux[1] >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4);
-        aux[0] = (aux[0] & 0x0F0F0F0Fu) | (((tmp >> 0) & 0x03030303u) << 4);
-        aux[1] = (aux[1] & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4);
-        const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
-        db0 = d_all * float(int(scales[g * 2 + 0]) - 32);
-        db1 = d_all * float(int(scales[g * 2 + 1]) - 32);
+        const int idx0 = g * 2;
+        const int byte_idx = idx0 & 7;
+        const int lo_sh = (idx0 & 8) ? 4 : 0;
+        const int hi_sh = (idx0 >> 2) * 2;
+        const int sc_off = (idx0 & 2);
+        const int s0 = ((sc_p[byte_idx]     >> lo_sh) & 0x0F) | (((sc_p[8 + sc_off]     >> hi_sh) & 3) << 4);
+        const int s1 = ((sc_p[byte_idx + 1] >> lo_sh) & 0x0F) | (((sc_p[8 + sc_off + 1] >> hi_sh) & 3) << 4);
+        db0 = d_all * float(s0 - 32);
+        db1 = d_all * float(s1 - 32);
         const int half128 = g >> 2;
         const int sub = g & 3;
         const uint8_t* qptr = qs + half128 * 32;
@@ -7464,15 +7461,18 @@ __device__ __forceinline__ void dequant_iq_group32_to_i8(
         const uint8_t m = uint8_t(1u << g);
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
+            const uint32_t q4_0 = load_u32(qptr + k * 4);
+            const uint32_t q4_1 = load_u32(qptr + 16 + k * 4);
+            const uint32_t hm0  = load_u32(hmask + k * 4);
+            const uint32_t hm1  = load_u32(hmask + 16 + k * 4);
             uint32_t w0 = 0, w1 = 0;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int l0 = k * 4 + j;
-                const int l1 = l0 + 16;
-                const int8_t v0 = int8_t(int((qptr[l0] >> sh) & 3u) - ((hmask[l0] & m) ? 0 : 4));
-                const int8_t v1 = int8_t(int((qptr[l1] >> sh) & 3u) - ((hmask[l1] & m) ? 0 : 4));
-                w0 |= (uint32_t(uint8_t(v0)) << (8 * j));
-                w1 |= (uint32_t(uint8_t(v1)) << (8 * j));
+                const int bsh = 8 * j;
+                const int8_t v0 = int8_t(int((q4_0 >> (bsh + sh)) & 3u) - (((hm0 >> bsh) & m) ? 0 : 4));
+                const int8_t v1 = int8_t(int((q4_1 >> (bsh + sh)) & 3u) - (((hm1 >> bsh) & m) ? 0 : 4));
+                w0 |= (uint32_t(uint8_t(v0)) << bsh);
+                w1 |= (uint32_t(uint8_t(v1)) << bsh);
             }
             dst_u32[k]     = w0;
             dst_u32[k + 4] = w1;
@@ -7564,15 +7564,16 @@ __device__ __forceinline__ void dequant_iq_group32_to_i8(
         const int sh = sub * 2;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
+            const uint32_t q4_0 = load_u32(qptr + k * 4);
+            const uint32_t q4_1 = load_u32(qptr + 16 + k * 4);
             uint32_t w0 = 0, w1 = 0;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int l0 = k * 4 + j;
-                const int l1 = l0 + 16;
-                const uint32_t v0 = (qptr[l0] >> sh) & 3u;
-                const uint32_t v1 = (qptr[l1] >> sh) & 3u;
-                w0 |= (v0 << (8 * j));
-                w1 |= (v1 << (8 * j));
+                const int bsh = 8 * j;
+                const uint32_t v0 = (q4_0 >> (bsh + sh)) & 3u;
+                const uint32_t v1 = (q4_1 >> (bsh + sh)) & 3u;
+                w0 |= (v0 << bsh);
+                w1 |= (v1 << bsh);
             }
             dst_u32[k]     = w0;
             dst_u32[k + 4] = w1;
