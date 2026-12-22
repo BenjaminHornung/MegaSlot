@@ -729,7 +729,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         std::getenv("NEFON_NO_IQ_T32") == nullptr && std::getenv("NEFON_NO_Q8IN") == nullptr) {
         auto try_repack_iq_t32 = [&](QuantWeight& w) {
             if (w.is_exl3 || w.is_q4k_t16 || w.ptr == nullptr ||
-                w.type == uint32_t(GgmlType::Q4_K) || w.type == uint32_t(GgmlType::IQ2_S) ||
+                w.type == uint32_t(GgmlType::Q4_K) ||
                 !ggml_q::supports_iq_linear_q8_in(w.type) ||
                 w.rows < 512 || (w.rows & 31) != 0 || (w.cols & 255) != 0) {
                 return;
