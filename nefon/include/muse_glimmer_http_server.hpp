@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace httplib {
@@ -101,7 +102,8 @@ private:
         uint64_t& rng_state,
         const std::function<bool(int64_t)>& on_token,
         bool allow_batch = true,
-        const std::function<bool()>& should_abort = {});
+        const std::function<bool()>& should_abort = {},
+        const std::string& session_id = "default");
 
     struct BatchRequest;
     MuseGlimmerGenResult run_batched_generation(
@@ -147,6 +149,7 @@ private:
         uint64_t id = 0;
         double uptime_s = 0.0;
         std::string api = "oai";
+        std::string session_id = "default";
         size_t in_tokens = 0;
         size_t prefix_hit = 0;
         std::string prefix_miss_reason;
@@ -154,6 +157,18 @@ private:
         double prefill_ms = 0.0;
         double decode_tps = 0.0;
         std::string finish_reason;
+    };
+    struct SessionStats {
+        std::string session_id = "default";
+        uint64_t requests = 0;
+        uint64_t prompt_tokens = 0;
+        uint64_t prefix_hit_tokens = 0;
+        uint64_t output_tokens = 0;
+        double prefill_ms = 0.0;
+        double decode_ms = 0.0;
+        uint64_t spec_steps = 0;
+        uint64_t spec_accepted = 0;
+        double last_uptime_s = 0.0;
     };
     struct LifetimeBucket {
         uint64_t minute = 0;
@@ -166,6 +181,8 @@ private:
     };
     std::mutex stats_mtx_;
     std::deque<RecentRecord> recent_records_;
+    std::unordered_map<std::string, SessionStats> session_stats_;
+    std::string active_session_id_ = "default";
     std::string last_prefix_miss_reason_ = "cold_empty";
     std::deque<LifetimeBucket> history_buckets_;
     std::atomic<bool> active_busy_{false};

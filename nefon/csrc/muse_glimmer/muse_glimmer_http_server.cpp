@@ -557,6 +557,18 @@ int32_t MuseGlimmerHttpServer::sample_logits(
     return chosen;
 }
 
+static std::string resolve_session_id(const httplib::Request& req, const nlohmann::json& body) {
+    std::string sid = req.get_header_value("X-Nefon-Session-Id");
+    if (sid.empty()) sid = req.get_header_value("X-Session-Id");
+    if (sid.empty() && body.contains("session_id") && body["session_id"].is_string()) {
+        sid = body["session_id"].get<std::string>();
+    }
+    if (sid.empty() && body.contains("user") && body["user"].is_string()) {
+        sid = body["user"].get<std::string>();
+    }
+    return sid.empty() ? std::string("default") : sid;
+}
+
 MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     uint64_t rid,
     const std::vector<int64_t>& prompt_ids,
@@ -564,7 +576,8 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     uint64_t& rng_state,
     const std::function<bool(int64_t)>& on_token,
     bool allow_batch,
-    const std::function<bool()>& should_abort)
+    const std::function<bool()>& should_abort,
+    const std::string& session_id)
 {
     if (allow_batch && engine_.max_batch_slots() > 1) {
         return run_batched_generation(rid, prompt_ids, params, rng_state, on_token);
@@ -578,6 +591,11 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     } q_guard(queue_depth_);
     std::lock_guard<std::mutex> lk(gen_mtx_);
     q_guard.disarm();
+    const std::string eff_sid = session_id.empty() ? std::string("default") : session_id;
+    {
+        std::lock_guard<std::mutex> slk(stats_mtx_);
+        active_session_id_ = eff_sid;
+    }
     last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
     cudaSetDevice(engine_.device_id());
 
@@ -588,8 +606,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     }
 
     const auto& hist = engine_.history_ids();
+    const size_t prev_hist_size = hist.size();
     size_t lcp = 0;
-    const size_t max_lcp = std::min(hist.size(), prompt_ids.size());
+    const size_t max_lcp = std::min(prev_hist_size, prompt_ids.size());
     while (lcp < max_lcp && hist[lcp] == prompt_ids[lcp]) {
         ++lcp;
     }
@@ -637,7 +656,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     }
     if (!no_cache) {
         res.prefix_miss_reason = hf::classify_prefix_miss_reason(
-            hist.size(), raw_lcp, res.prefix_hit, swa_clamped, photon_cleared, reuse_failed,
+            prev_hist_size, raw_lcp, res.prefix_hit, swa_clamped, photon_cleared, reuse_failed,
             session_switched_.load(std::memory_order_relaxed));
     }
     if (const char* pd = std::getenv("NEFON_PREFIX_DIFF_LOG"); pd && pd[0] != '\0' && std::atoi(pd) != 0) {
@@ -1115,6 +1134,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         rec.id = rid;
         rec.uptime_s = up_s;
         rec.api = "oai";
+        rec.session_id = eff_sid;
         rec.in_tokens = prompt_ids.size();
         rec.prefix_hit = res.prefix_hit;
         rec.prefix_miss_reason = res.prefix_miss_reason;
@@ -1153,6 +1173,18 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         cur_b.out_tokens += res.gen_ids.size();
         cur_b.prefill_ms += res.prefill_ms;
         cur_b.decode_ms += res.decode_ms;
+
+        auto& ss = session_stats_[eff_sid];
+        ss.session_id = eff_sid;
+        ss.requests += 1;
+        ss.prompt_tokens += prompt_ids.size();
+        ss.prefix_hit_tokens += res.prefix_hit;
+        ss.output_tokens += res.gen_ids.size();
+        ss.prefill_ms += res.prefill_ms;
+        ss.decode_ms += res.decode_ms;
+        ss.spec_steps += res.spec_steps;
+        ss.spec_accepted += res.spec_accepted;
+        ss.last_uptime_s = up_s;
     }
     return res;
 }
@@ -1211,13 +1243,60 @@ void MuseGlimmerHttpServer::run() {
 
         nlohmann::json recent_arr = nlohmann::json::array();
         nlohmann::json buckets_arr = nlohmann::json::array();
+        nlohmann::json sessions_arr = nlohmann::json::array();
+        nlohmann::json cur_sess_json = nlohmann::json::object();
+        std::string cur_sid;
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
+            cur_sid = active_busy_.load() ? active_session_id_
+                                          : (last_session_id_.empty() ? active_session_id_ : last_session_id_);
+            auto make_sess_json = [](const SessionStats& s) {
+                const uint64_t new_tok = (s.prompt_tokens > s.prefix_hit_tokens) ? (s.prompt_tokens - s.prefix_hit_tokens) : 0;
+                const double pre_tps = (s.prefill_ms > 0.0 && new_tok > 0) ? (double(new_tok) * 1000.0 / s.prefill_ms) : 0.0;
+                const double dec_tps = (s.decode_ms > 0.0 && s.output_tokens > 0) ? (double(s.output_tokens) * 1000.0 / s.decode_ms) : 0.0;
+                const double hit_pct = (s.prompt_tokens > 0) ? (100.0 * double(s.prefix_hit_tokens) / double(s.prompt_tokens)) : 0.0;
+                const double spec_avg = (s.spec_steps > 0) ? (double(s.spec_accepted) / double(s.spec_steps)) : 0.0;
+                return nlohmann::json{
+                    {"session_id", s.session_id},
+                    {"requests", s.requests},
+                    {"prompt_tokens", s.prompt_tokens},
+                    {"prefix_hit_tokens", s.prefix_hit_tokens},
+                    {"new_prefill_tokens", new_tok},
+                    {"output_tokens", s.output_tokens},
+                    {"prefill_s", s.prefill_ms / 1000.0},
+                    {"decode_s", s.decode_ms / 1000.0},
+                    {"avg_prefill_tps", pre_tps},
+                    {"avg_decode_tps", dec_tps},
+                    {"hit_pct", hit_pct},
+                    {"spec_steps", s.spec_steps},
+                    {"spec_accepted", s.spec_accepted},
+                    {"spec_avg", spec_avg},
+                    {"last_uptime_s", s.last_uptime_s}
+                };
+            };
+            auto it_cur = session_stats_.find(cur_sid);
+            if (it_cur != session_stats_.end()) {
+                cur_sess_json = make_sess_json(it_cur->second);
+            } else {
+                SessionStats empty_ss;
+                empty_ss.session_id = cur_sid;
+                cur_sess_json = make_sess_json(empty_ss);
+            }
+            std::vector<const SessionStats*> slist;
+            slist.reserve(session_stats_.size());
+            for (const auto& kv : session_stats_) slist.push_back(&kv.second);
+            std::sort(slist.begin(), slist.end(), [](const SessionStats* a, const SessionStats* b) {
+                return a->last_uptime_s > b->last_uptime_s;
+            });
+            for (size_t i = 0; i < std::min<size_t>(slist.size(), 16); ++i) {
+                sessions_arr.push_back(make_sess_json(*slist[i]));
+            }
             for (const auto& r : recent_records_) {
                 recent_arr.push_back({
                     {"id", r.id},
                     {"uptime_s", r.uptime_s},
                     {"api", r.api},
+                    {"session_id", r.session_id},
                     {"in_tokens", r.in_tokens},
                     {"prefix_hit", r.prefix_hit},
                     {"prefix_miss_reason", r.prefix_miss_reason},
@@ -1257,7 +1336,7 @@ void MuseGlimmerHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"model_id", cfg_.model_id},
-            {"kv_cache", engine_.kv_cache_int8() ? "int8" : "fp16"},
+            {"kv_cache", engine_.use_kvarn_global() ? "kvarn-k4v4" : (engine_.kv_cache_int8() ? "int8" : "fp16")},
             {"max_seq_len", engine_.max_seq_len()},
             {"max_batch_slots", engine_.max_batch_slots()},
             {"global_kv_tokens", engine_.total_kv_capacity_tokens()},
@@ -1272,6 +1351,7 @@ void MuseGlimmerHttpServer::run() {
             {"active", {
                 {"phase", ph_str},
                 {"req_id", active_req_id_.load()},
+                {"session_id", cur_sid},
                 {"api", "oai"},
                 {"prompt_tokens", active_prompt_tokens_.load()},
                 {"output_tokens", act_out},
@@ -1303,6 +1383,8 @@ void MuseGlimmerHttpServer::run() {
                 {"seq_len", engine_.cur_pos()},
                 {"max_context", engine_.max_seq_len()}
             }},
+            {"current_session", cur_sess_json},
+            {"sessions", sessions_arr},
             {"recent", recent_arr},
             {"history_buckets", buckets_arr}
         };
@@ -1419,7 +1501,7 @@ void MuseGlimmerHttpServer::run() {
         const std::string nc_hdr = req.get_header_value("X-Nefon-No-Cache");
         const bool no_cache = (nc_hdr == "1" || nc_hdr == "true");
         no_cache_req_.store(no_cache, std::memory_order_relaxed);
-        const std::string sid = req.get_header_value("X-Nefon-Session-Id");
+        const std::string sid = resolve_session_id(req, body);
         if (!no_cache && !sid.empty()) {
             std::lock_guard<std::mutex> lk(stats_mtx_);
             session_switched_.store(!last_session_id_.empty() && last_session_id_ != sid, std::memory_order_relaxed);
@@ -1478,7 +1560,7 @@ void MuseGlimmerHttpServer::run() {
                 return;
             }
             const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
-                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); });
+                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid);
             std::string raw = tok_.decode(gr.gen_ids, false);
             if (!gr.matched_stop_sequence.empty() && raw.size() >= gr.matched_stop_sequence.size()) {
                 raw.resize(raw.size() - gr.matched_stop_sequence.size());
@@ -1558,7 +1640,7 @@ void MuseGlimmerHttpServer::run() {
 
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, rid, model, prompt_ids, params, rng](size_t, httplib::DataSink& sink) mutable {
+            [this, rid, model, prompt_ids, params, rng, sid](size_t, httplib::DataSink& sink) mutable {
                 const std::string cid = "chatcmpl-muse-" + std::to_string(rid);
                 {
                     nlohmann::json first = {
@@ -1618,7 +1700,7 @@ void MuseGlimmerHttpServer::run() {
                         if (!sink.write(s.data(), s.size())) return false;
                     }
                     return true;
-                });
+                }, true, {}, sid);
 
                 const auto final_parsed = parse_muse_glimmer_response(raw_acc);
                 if (!final_parsed.tool_calls.empty()) {
@@ -1698,7 +1780,7 @@ void MuseGlimmerHttpServer::run() {
         const std::string nc_hdr = req.get_header_value("X-Nefon-No-Cache");
         const bool no_cache = (nc_hdr == "1" || nc_hdr == "true");
         no_cache_req_.store(no_cache, std::memory_order_relaxed);
-        const std::string sid = req.get_header_value("X-Nefon-Session-Id");
+        const std::string sid = resolve_session_id(req, body);
         if (!no_cache && !sid.empty()) {
             std::lock_guard<std::mutex> lk(stats_mtx_);
             session_switched_.store(!last_session_id_.empty() && last_session_id_ != sid, std::memory_order_relaxed);
@@ -1761,7 +1843,7 @@ void MuseGlimmerHttpServer::run() {
             return;
         }
         const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
-                                      [&req]() { return req.is_connection_closed && req.is_connection_closed(); });
+                                      [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid);
         const std::string raw = tok_.decode(gr.gen_ids, false);
         const auto parsed = parse_muse_glimmer_response(raw);
 
@@ -1895,7 +1977,7 @@ void MuseGlimmerHttpServer::run() {
         const std::string nc_hdr = req.get_header_value("X-Nefon-No-Cache");
         const bool no_cache = (nc_hdr == "1" || nc_hdr == "true");
         no_cache_req_.store(no_cache, std::memory_order_relaxed);
-        const std::string sid = req.get_header_value("X-Nefon-Session-Id");
+        const std::string sid = resolve_session_id(req, body);
         if (!no_cache && !sid.empty()) {
             std::lock_guard<std::mutex> lk(stats_mtx_);
             session_switched_.store(!last_session_id_.empty() && last_session_id_ != sid, std::memory_order_relaxed);
@@ -1941,7 +2023,7 @@ void MuseGlimmerHttpServer::run() {
                 return;
             }
             const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
-                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); });
+                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid);
             std::string raw = tok_.decode(gr.gen_ids, false);
             if (!gr.matched_stop_sequence.empty() && raw.size() >= gr.matched_stop_sequence.size()) {
                 raw.resize(raw.size() - gr.matched_stop_sequence.size());
@@ -1968,7 +2050,7 @@ void MuseGlimmerHttpServer::run() {
 
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, rid, model, prompt_ids, params, rng](size_t, httplib::DataSink& sink) mutable {
+            [this, rid, model, prompt_ids, params, rng, sid](size_t, httplib::DataSink& sink) mutable {
                 const std::string cid = "cmpl-muse-" + std::to_string(rid);
                 const auto gr = run_generation(rid, prompt_ids, params, rng, [&](int64_t tok_id) -> bool {
                     nlohmann::json chunk = {
@@ -1984,7 +2066,7 @@ void MuseGlimmerHttpServer::run() {
                     };
                     const auto s = format_sse_data(chunk);
                     return sink.write(s.data(), s.size());
-                });
+                }, true, {}, sid);
                 nlohmann::json fin = {
                     {"id", cid},
                     {"object", "text_completion"},
