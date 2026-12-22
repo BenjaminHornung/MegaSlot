@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "http_common.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
 #include "gaad_lite_drafter.hpp"
@@ -1305,6 +1306,12 @@ void OpenAiHttpServer::run() {
             static_cast<int64_t>(std::time(nullptr)));
         res.set_content(j.dump(), "application/json");
     });
+    http_common::register_model_detail_endpoint(svr, cfg_.model_id, effective_max_ctx(), "nefon");
+    http_common::register_tokenize_endpoints(svr, tok_);
+    static std::atomic<uint64_t> q4_qdepth{0};
+    static http_common::LogRingBuffer q4_log_ring{128};
+    http_common::register_queue_and_logs_endpoints(
+        svr, q4_qdepth, q4_log_ring, [this]() { return busy_.load(); });
 
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
         Hash128 req_tenant_salt{};
@@ -1597,6 +1604,10 @@ void OpenAiHttpServer::run() {
                         }}
                     };
                     res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(prefix_first_diff));
+                    http_common::set_nefon_telemetry_headers(
+                        res, restored > 0 ? static_cast<size_t>(restored) : 0,
+                        restored > 0 ? "hit" : ("mismatch_at_" + std::to_string(prefix_first_diff)),
+                        static_cast<uint64_t>(spec_accepted), static_cast<uint64_t>(spec_steps));
                     res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                     record_request(job->prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
@@ -1805,7 +1816,12 @@ void OpenAiHttpServer::run() {
                         {"avg_accepted", spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0}
                     }}
                 };
-                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
+                const int pfd = last_prefix_first_diff_.load(std::memory_order_relaxed);
+                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(pfd));
+                http_common::set_nefon_telemetry_headers(
+                    res, restored > 0 ? static_cast<size_t>(restored) : 0,
+                    restored > 0 ? "hit" : ("mismatch_at_" + std::to_string(pfd)),
+                    static_cast<uint64_t>(spec.total_accepted), static_cast<uint64_t>(spec.total_spec_steps));
                 res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
@@ -2746,7 +2762,12 @@ void OpenAiHttpServer::run() {
                         {"output_tokens", out_tokens}
                     }}
                 };
-                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
+                const int pfd = last_prefix_first_diff_.load(std::memory_order_relaxed);
+                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(pfd));
+                http_common::set_nefon_telemetry_headers(
+                    res, restored > 0 ? static_cast<size_t>(restored) : 0,
+                    restored > 0 ? "hit" : ("mismatch_at_" + std::to_string(pfd)),
+                    static_cast<uint64_t>(spec.total_accepted), static_cast<uint64_t>(spec.total_spec_steps));
                 res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,

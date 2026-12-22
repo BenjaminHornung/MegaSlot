@@ -59,6 +59,8 @@ struct ServeCliOptions {
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
     std::string mtp1_model_path;        // Optional Muse-Glimmer MTP-1 GGUF head (--mtp1-model)
     bool enable_dflash2 = true;         // Auto-enable DFlash-2 when available (--no-dflash2 to disable)
+    bool log_prefix_diff = false;       // --log-prefix-diff -> NEFON_PREFIX_DIFF_LOG=1
+    std::string log_format = "text";    // --log-format text|json -> NEFON_LOG_FORMAT
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
 };
@@ -120,6 +122,8 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     }
 
     // 2. Apply explicit individual CLI overrides
+    if (opt.log_prefix_diff)            setenv("NEFON_PREFIX_DIFF_LOG", "1", 1);
+    if (opt.log_format == "json")       setenv("NEFON_LOG_FORMAT", "json", 1);
     if (opt.prefill_chunk > 0)          set_i("HF_PREFILL_CHUNK", opt.prefill_chunk);
     if (opt.exl3_cublas_mode >= 0) {
         set_i("HF_EXL3_CUBLAS", opt.exl3_cublas_mode);
@@ -437,6 +441,27 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
         else if (a == "--think-budget-from-effort") opt.scfg.think_budget_from_effort = true;
+        else if (a == "--think-budget-ratio") {
+            float r = std::stof(next());
+            if (!(r >= 0.0f && r <= 0.95f)) throw std::invalid_argument("--think-budget-ratio must be in [0, 0.95]");
+            opt.scfg.think_budget_ratio = r;
+        }
+        else if (a == "--idle-exit-s") {
+            int s = std::stoi(next());
+            if (s < 0) throw std::invalid_argument("--idle-exit-s must be >= 0");
+            opt.scfg.idle_exit_s = s;
+        }
+        else if (a == "--max-queue") {
+            int q = std::stoi(next());
+            if (q < 0) throw std::invalid_argument("--max-queue must be >= 0");
+            opt.scfg.max_queue = q;
+        }
+        else if (a == "--log-prefix-diff") opt.log_prefix_diff = true;
+        else if (a == "--log-format") {
+            std::string f = next();
+            if (f != "text" && f != "json") throw std::invalid_argument("--log-format must be text or json");
+            opt.log_format = f;
+        }
         else if (a == "--no-vision") opt.scfg.vision_enabled = false;
         else if (a == "--vision-max-attachments") {
             int n = std::stoi(next());
@@ -532,7 +557,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
-                "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume|--persist-cache]\n"
+                "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] [--idle-exit-s <sec>] [--max-queue <N>] [--log-prefix-diff] [--log-format <text|json>] [--session-resume|--persist-cache]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

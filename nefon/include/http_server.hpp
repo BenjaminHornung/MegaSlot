@@ -55,6 +55,9 @@ struct ServerConfig {
     // Derive a thinking budget from the request's reasoning_effort (see effort_think_budget) when the
     // request sends no explicit budget. Off by default for the same reason as think_budget.
     bool think_budget_from_effort = false;
+    float think_budget_ratio = 0.0f;       // --think-budget-ratio <0..0.95>: cap reasoning as fraction of max_tokens
+    int idle_exit_s = 0;                   // --idle-exit-s <sec>: cleanly exit after N idle seconds (0=off)
+    int max_queue = 0;                     // --max-queue <N>: return 429 when queue_depth >= N (0=unlimited)
     int photon_threshold = 8192;
     int device_id = 0;                     // GPU device index for cudaSetDevice on worker threads
     bool web_fetch_enabled = false;        // --web-tools / --no-web-tools (opt-in by default)

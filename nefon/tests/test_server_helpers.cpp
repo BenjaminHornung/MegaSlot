@@ -1,6 +1,7 @@
 // Unit tests for HTTP server helpers (tool-call gating, tool_choice, usage, Anthropic mapping, SSE keep-alive). CPU only.
 
 #include "server_helpers.hpp"
+#include "http_common.hpp"
 #include "web_ui.hpp"
 #include "web_tools.hpp"
 #include "session_policy.hpp"
@@ -1120,6 +1121,42 @@ int main() {
         const json ij = json::parse(init_txt);
         check(ij["model"] == "/tmp/m" && ij["alias"] == "alias-m" && ij["port"] == 8902,
               "format_init_config_json produces valid JSON");
+    }
+    {
+        check(classify_prefix_miss_reason(0, 0, 0, false, false, false) == "cold_empty",
+              "classify_prefix_miss_reason reports cold_empty");
+        check(classify_prefix_miss_reason(1024, 1024, 1024, false, false, false) == "hit",
+              "classify_prefix_miss_reason reports hit");
+        check(classify_prefix_miss_reason(4096, 2048, 512, true, false, false) == "swa_window_miss",
+              "classify_prefix_miss_reason reports swa_window_miss when clamped");
+        check(classify_prefix_miss_reason(2048, 128, 0, false, true, false) == "photon_min_tokens",
+              "classify_prefix_miss_reason reports photon_min_tokens");
+        check(classify_prefix_miss_reason(2048, 37, 0, false, false, false) == "mismatch_at_37",
+              "classify_prefix_miss_reason reports mismatch_at_<pos>");
+        check(classify_prefix_miss_reason(2048, 0, 0, false, false, false, true) == "session_switched",
+              "classify_prefix_miss_reason reports session_switched");
+
+        const char* av[] = {"nefon-serve", "--model", "m", "--think-budget-ratio", "0.65", "--log-prefix-diff"};
+        auto o = parse_serve_cli(6, const_cast<char**>(av));
+        check(o.log_prefix_diff && o.scfg.think_budget_ratio > 0.64f && o.scfg.think_budget_ratio < 0.66f,
+              "CLI --think-budget-ratio and --log-prefix-diff parsed cleanly");
+
+        const char* av_lf[] = {"nefon-serve", "--model", "m", "--log-format", "json"};
+        auto o_lf = parse_serve_cli(5, const_cast<char**>(av_lf));
+        check(o_lf.log_format == "json", "CLI --log-format json parsed cleanly");
+
+        http_common::LogRingBuffer ring(2);
+        ring.push("req", {{"id", 1}});
+        ring.push("req", {{"id", 2}});
+        ring.push("req", {{"id", 3}});
+        const auto snap = ring.snapshot();
+        check(snap.size() == 2 && snap[0]["id"] == 2 && snap[1]["id"] == 3,
+              "LogRingBuffer caps entries and preserves newest order");
+
+        const char* av_pc[] = {"nefon-serve", "--model", "m", "--idle-exit-s", "300", "--max-queue", "4"};
+        auto o_pc = parse_serve_cli(7, const_cast<char**>(av_pc));
+        check(o_pc.scfg.idle_exit_s == 300 && o_pc.scfg.max_queue == 4,
+              "CLI --idle-exit-s and --max-queue parsed cleanly");
     }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
