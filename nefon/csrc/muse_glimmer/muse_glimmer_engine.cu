@@ -257,7 +257,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
             req_chunk = std::atoi(env_pc);
         }
     }
-    max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : 1024, 1, std::min(2048, max_seq_len_));
+    max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : 2048, 1, std::min(2048, max_seq_len_));
     swa_cap_     = std::min(cfg_.sliding_window > 0 ? (cfg_.sliding_window + 32) : 2080, max_seq_len_);
     max_batch_slots_ = use_kvarn_global_ ? 1 : std::clamp(opt.max_batch_slots, 1, 32);
     if (!use_kvarn_global_) {
@@ -1792,19 +1792,28 @@ void MuseGlimmerEngine::forward_layer_impl(
             }
         } else if (!is_exl3_ && M >= 9 && (H & 255) == 0 && (FF & 255) == 0 &&
                    std::getenv("NEFON_NO_Q8IN") == nullptr && (fg_iq || fu_iq || fd_iq)) {
+            bool iq_gu_fused = false;
             if (fg_iq && fu_iq) {
                 launch_mg_rmsnorm_res_add_norm_i8(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
                                                   d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_);
-                if (aux_stream_ != nullptr && std::getenv("NEFON_NO_PAR_STREAMS") == nullptr) {
-                    (void)cudaEventRecord(fork_ev_, stream_);
-                    (void)cudaStreamWaitEvent(aux_stream_, fork_ev_, 0);
-                    ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_gate.type, lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_ffn_gate_, M, FF, H, stream_);
-                    ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_up.type, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_ffn_up_, M, FF, H, aux_stream_);
-                    (void)cudaEventRecord(join_ev_, aux_stream_);
-                    (void)cudaStreamWaitEvent(stream_, join_ev_, 0);
-                } else {
-                    ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_gate.type, lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_ffn_gate_, M, FF, H, stream_);
-                    ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_up.type, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_ffn_up_, M, FF, H, stream_);
+                if (fd_iq && lw.ffn_gate.type == lw.ffn_up.type && M > 16) {
+                    iq_gu_fused = ggml_q::launch_ggml_iq_gate_up_silu_q8_in(
+                        lw.ffn_gate.type, lw.ffn_gate.ptr,
+                        lw.ffn_up.type, lw.ffn_up.ptr,
+                        d_x_i8_, d_x_scale_, d_y_i8_, d_y_scale_, M, FF, H, stream_);
+                }
+                if (!iq_gu_fused) {
+                    if (aux_stream_ != nullptr && std::getenv("NEFON_NO_PAR_STREAMS") == nullptr) {
+                        (void)cudaEventRecord(fork_ev_, stream_);
+                        (void)cudaStreamWaitEvent(aux_stream_, fork_ev_, 0);
+                        ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_gate.type, lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_ffn_gate_, M, FF, H, stream_);
+                        ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_up.type, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_ffn_up_, M, FF, H, aux_stream_);
+                        (void)cudaEventRecord(join_ev_, aux_stream_);
+                        (void)cudaStreamWaitEvent(stream_, join_ev_, 0);
+                    } else {
+                        ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_gate.type, lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_ffn_gate_, M, FF, H, stream_);
+                        ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_up.type, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_ffn_up_, M, FF, H, stream_);
+                    }
                 }
             } else {
                 launch_mg_rmsnorm_res_add_norm_bf16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
@@ -1819,7 +1828,9 @@ void MuseGlimmerEngine::forward_layer_impl(
             }
             if (do_prof) cudaEventRecord(ev4, stream_);
             if (fd_iq) {
-                launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, M, FF, stream_);
+                if (!iq_gu_fused) {
+                    launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, M, FF, stream_);
+                }
                 ggml_q::launch_ggml_iq_linear_q8_in(lw.ffn_down.type, lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_res_, M, H, FF, stream_);
             } else {
                 launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(M) * size_t(FF), stream_);

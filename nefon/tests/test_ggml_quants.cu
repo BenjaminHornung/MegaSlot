@@ -1236,6 +1236,55 @@ int main() {
                 const double tflops = 10.0 * 2.0 * double(Mp) * double(Np) * double(Kp) / 1e12;
                 std::printf("  PREFILL IQ3_XXS M=2048: int8_wmma=%.2f ms (%.1f TFLOPS) vs rocblas_bf16=%.2f ms (%.1f TFLOPS)\n",
                             ms_i8 / 10.0, tflops / (ms_i8 * 1e-3), ms_bf / 10.0, tflops / (ms_bf * 1e-3));
+                {
+                    int8_t* dy_fused_i8 = nullptr;
+                    float* dy_fused_s = nullptr;
+                    HF_CUDA_CHECK(cudaMalloc(&dy_fused_i8, size_t(Mp) * Np));
+                    HF_CUDA_CHECK(cudaMalloc(&dy_fused_s, size_t(Mp) * (Np / 32) * sizeof(float)));
+                    const bool ok = launch_ggml_iq_gate_up_silu_q8_in(
+                        uint32_t(GgmlType::IQ3_XXS), dwp,
+                        uint32_t(GgmlType::IQ3_XXS), dwp,
+                        dxp_i8, dxp_s, dy_fused_i8, dy_fused_s, Mp, Np, Kp, nullptr);
+                    if (!ok) {
+                        std::fprintf(stderr, "FAIL launch_ggml_iq_gate_up_silu_q8_in returned false\n");
+                        return 1;
+                    }
+                    HF_CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<int8_t> hf_i8(size_t(Mp) * Np);
+                    std::vector<float> hf_s(size_t(Mp) * (Np / 32));
+                    std::vector<float> hy_q(size_t(Mp) * Np);
+                    HF_CUDA_CHECK(cudaMemcpy(hf_i8.data(), dy_fused_i8, hf_i8.size(), cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(hf_s.data(), dy_fused_s, hf_s.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(hy_q.data(), dyp_q, hy_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    double max_abs = 0.0, max_ref = 0.0;
+                    for (int m = 0; m < Mp; ++m) {
+                        for (int n = 0; n < Np; ++n) {
+                            const size_t idx = size_t(m) * Np + n;
+                            const float got = float(hf_i8[idx]) * hf_s[size_t(m) * (Np / 32) + (n >> 5)];
+                            const float g = hy_q[idx];
+                            const float ref = (g / (1.0f + std::exp(-g))) * g;
+                            max_abs = std::max(max_abs, double(std::fabs(got - ref)));
+                            max_ref = std::max(max_ref, double(std::fabs(ref)));
+                        }
+                    }
+                    const double rel = max_abs / std::max(max_ref, 1e-6);
+                    HF_CUDA_CHECK(cudaEventRecord(e0));
+                    for (int it = 0; it < 10; ++it) {
+                        launch_ggml_iq_gate_up_silu_q8_in(
+                            uint32_t(GgmlType::IQ3_XXS), dwp,
+                            uint32_t(GgmlType::IQ3_XXS), dwp,
+                            dxp_i8, dxp_s, dy_fused_i8, dy_fused_s, Mp, Np, Kp, nullptr);
+                    }
+                    HF_CUDA_CHECK(cudaEventRecord(e1)); HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                    float ms_gu = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&ms_gu, e0, e1));
+                    std::printf("  [PASS] iq_q8in fused gate_up_silu M=2048 IQ3_XXS rel=%.6f time=%.2f ms (%.1f TFLOPS)\n",
+                                rel, ms_gu / 10.0, (2.0 * tflops) / (ms_gu * 1e-3));
+                    if (rel > 0.02) {
+                        std::fprintf(stderr, "FAIL iq_q8in fused gate_up_silu rel=%.6f > 0.02\n", rel);
+                        return 1;
+                    }
+                    (void)cudaFree(dy_fused_i8); (void)cudaFree(dy_fused_s);
+                }
                 HF_CUDA_CHECK(cudaEventDestroy(e0)); HF_CUDA_CHECK(cudaEventDestroy(e1));
                 (void)cudaFree(dwp); (void)cudaFree(dxp_i8); (void)cudaFree(dxp_s); (void)cudaFree(dxp_f);
                 (void)cudaFree(dxp_bf); (void)cudaFree(dwp_bf); (void)cudaFree(dyp_bf);
