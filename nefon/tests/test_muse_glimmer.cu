@@ -872,6 +872,69 @@ int main() {
         cudaFree(de); cudaFree(dh); cudaFree(dwe); cudaFree(dwh); cudaFree(dcat);
     }
 
+    // DoSA++ folded-query page selector test
+    {
+        const int M = 4, HQ = 32, HKV = 2, D = 128, n_pages = 64, topk = 8;
+        const int past_len = n_pages * 128 + 17 - M; // tail_len = 17
+        std::vector<float> hq(size_t(M) * HQ * D, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int h = 0; h < HQ; ++h) hq[(size_t(m) * HQ + h) * D + 0] = 1.0f;
+        }
+        std::vector<__half> hpk(size_t(n_pages) * HKV * D, __float2half(0.0f));
+        // Spike page 23 so DoSA++ must select page 0 (sink), page 23 (high score), and pages 60..63 (recent).
+        for (int hk = 0; hk < HKV; ++hk) {
+            hpk[size_t(23) * HKV * D + hk * D + 0] = __float2half(5.0f);
+            hpk[size_t(11) * HKV * D + hk * D + 0] = __float2half(3.0f);
+            hpk[size_t(42) * HKV * D + hk * D + 0] = __float2half(2.0f);
+        }
+        std::vector<int32_t> hpt(n_pages);
+        for (int p = 0; p < n_pages; ++p) hpt[p] = p;
+        float *dq = nullptr, *dqf = nullptr, *dsc = nullptr;
+        __half *dpk = nullptr;
+        int32_t *dpt = nullptr, *dout_pt = nullptr, *depast = nullptr, *dpast_dev = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dpk, hpk.size() * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dpt, n_pages * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dout_pt, topk * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dqf, HKV * D * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dsc, n_pages * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&depast, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dpast_dev, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpk, hpk.data(), hpk.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpast_dev, &past_len, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, dpast_dev,
+                                    M, HQ, HKV, topk, stream);
+        std::vector<int32_t> got_pt(topk);
+        int32_t got_epast = 0;
+        HF_CUDA_CHECK(cudaMemcpyAsync(got_pt.data(), dout_pt, topk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(&got_epast, depast, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int expected_epast = topk * 128 + 17 - M;
+        bool has_sink = false, has_23 = false, has_11 = false, has_42 = false, has_recent = true;
+        for (int p : got_pt) {
+            if (p == 0) has_sink = true;
+            if (p == 23) has_23 = true;
+            if (p == 11) has_11 = true;
+            if (p == 42) has_42 = true;
+        }
+        for (int r = 60; r < 64; ++r) {
+            bool found = false;
+            for (int p : got_pt) if (p == r) found = true;
+            if (!found) has_recent = false;
+        }
+        std::printf("[test_muse_glimmer] DoSA++ select_pages epast=%d (exp %d) sink=%d p23=%d p11=%d p42=%d recent=%d\n",
+                    got_epast, expected_epast, int(has_sink), int(has_23), int(has_11), int(has_42), int(has_recent));
+        if (got_epast != expected_epast || !has_sink || !has_23 || !has_11 || !has_42 || !has_recent) {
+            std::fprintf(stderr, "FAIL: DoSA++ select_pages mismatch\n");
+            return 1;
+        }
+        cudaFree(dq); cudaFree(dpk); cudaFree(dpt); cudaFree(dout_pt);
+        cudaFree(dqf); cudaFree(dsc); cudaFree(depast); cudaFree(dpast_dev);
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;

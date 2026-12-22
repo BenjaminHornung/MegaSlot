@@ -330,7 +330,16 @@ void launch_mg_kv_store_kvarn(
     __half* k_tail, __half* v_tail, __half* kv_f16_scratch, float* rot_scratch,
     uint8_t* kvarn_tiles, size_t tile_bytes, const int32_t* h_page_table,
     int past_len, int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream,
-    const int32_t* d_past_len = nullptr);
+    const int32_t* d_past_len = nullptr,
+    __half* page_keys = nullptr);
+
+void launch_mg_dosa_select_pages(
+    const float* q, const __half* page_keys,
+    const int32_t* d_page_table, int32_t* d_out_page_table,
+    float* d_q_fold, float* d_scores, int32_t* d_out_eff_past_len,
+    int past_len, const int32_t* d_past_len,
+    int M, int n_q_heads, int n_kv_heads, int topk,
+    cudaStream_t stream);
 
 void launch_mg_gqa_attention_kvarn(
     const float* q, const uint8_t* kvarn_tiles, size_t tile_bytes,
