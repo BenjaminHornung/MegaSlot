@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "chat_encoder.hpp"
+#include "env_compat.hpp"
 #include "json.hpp"
 
 namespace hf {
@@ -303,10 +304,47 @@ inline int resolve_anthropic_think_budget(const nlohmann::json& body, int defaul
     return default_think_budget;
 }
 
+inline bool should_drop_attribution_header() {
+    const char* v = hf::env::get("NEFON_DROP_ATTRIBUTION_HEADER");
+    if (!v || v[0] == '\0') return true;
+    std::string s(v);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    return true;
+}
+
+inline bool is_claude_attribution_header(std::string_view text) noexcept {
+    constexpr std::string_view kPrefix = "x-anthropic-billing-header:";
+    return text.size() >= kPrefix.size() && text.substr(0, kPrefix.size()) == kPrefix;
+}
+
+inline std::string strip_claude_attribution_header(std::string_view text) {
+    if (!is_claude_attribution_header(text)) return std::string(text);
+    const size_t nl = text.find('\n');
+    if (nl == std::string_view::npos) return {};
+    std::string_view rest = text.substr(nl + 1);
+    if (!rest.empty() && rest.front() == '\r') rest.remove_prefix(1);
+    if (!rest.empty() && rest.front() == '\n') rest.remove_prefix(1);
+    return std::string(rest);
+}
+
+inline bool anthropic_preserve_thinking_default() {
+    const char* v = hf::env::get("NEFON_ANTHROPIC_PRESERVE_THINKING");
+    if (!v || v[0] == '\0') return true;
+    std::string s(v);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    return true;
+}
+
 inline ChatEncodeOptions parse_anthropic_think_opts(const nlohmann::json& body) {
     ChatEncodeOptions copts;
     copts.add_generation_prompt = true;
-    copts.preserve_thinking = false;
+    if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
+        copts.preserve_thinking = body["preserve_thinking"].get<bool>();
+    } else {
+        copts.preserve_thinking = anthropic_preserve_thinking_default();
+    }
 
     std::string effort;
     if (body.contains("output_config") && body["output_config"].is_object() &&
@@ -371,18 +409,31 @@ inline void convert_anthropic_to_openai(
     auto mark_last = [&]() { mark_break(static_cast<int>(out_messages.size()) - 1); };
 
     // 1. Top-level `system` (string OR array of {type:"text", text:...})
+    const bool drop_attr_hdr = should_drop_attribution_header();
     if (body.contains("system")) {
         const auto& sys = body["system"];
         std::string sys_text;
         bool sys_break = false;
         if (sys.is_string()) {
-            sys_text = sys.get<std::string>();
+            const std::string s = sys.get<std::string>();
+            sys_text = drop_attr_hdr ? strip_claude_attribution_header(s) : s;
         } else if (sys.is_array()) {
             for (const auto& blk : sys) {
-                if (blk.is_object() && block_wants_cache(blk)) sys_break = true;
-                if (blk.is_object() && blk.value("type", "") == "text" && blk.contains("text") && blk["text"].is_string()) {
+                if (!blk.is_object()) continue;
+                const bool is_text_blk =
+                    (blk.value("type", "") == "text" && blk.contains("text") && blk["text"].is_string());
+                if (is_text_blk) {
+                    const std::string raw_bt = blk["text"].get<std::string>();
+                    const bool was_attr = drop_attr_hdr && is_claude_attribution_header(raw_bt);
+                    const std::string bt = was_attr ? strip_claude_attribution_header(raw_bt) : raw_bt;
+                    if (was_attr && bt.empty()) {
+                        continue;
+                    }
+                    if (block_wants_cache(blk)) sys_break = true;
                     if (!sys_text.empty()) sys_text += "\n\n";
-                    sys_text += blk["text"].get<std::string>();
+                    sys_text += bt;
+                } else if (block_wants_cache(blk)) {
+                    sys_break = true;
                 }
             }
         }

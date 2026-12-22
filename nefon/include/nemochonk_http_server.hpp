@@ -305,47 +305,16 @@ public:
                   int poll_ms = 25,
                   bool allow_after_stop = false)
     {
-        std::unique_lock<std::mutex> lk(mtx_);
-        auto is_cancelled = [&]() -> bool {
-            if (!allow_after_stop && stop_requested_) return true;
-            return cancel_check && cancel_check();
-        };
-        if (is_cancelled()) return Lease{};
+        return acquire_impl(prio, cancel_check, /*has_timeout=*/false, 0, poll_ms, allow_after_stop);
+    }
 
-        if (!occupied_ && waiters_.empty()) {
-            occupied_ = true;
-            high_streak_ = 0;
-            normal_streak_ = 0;
-            return Lease(this);
-        }
-
-        Waiter w;
-        w.seq = ++next_seq_;
-        w.prio = prio;
-        w.granted = false;
-        waiters_.push_back(&w);
-
-        while (!w.granted) {
-            if (is_cancelled()) {
-                erase_waiter_locked(&w);
-                return Lease{};
-            }
-            if (cancel_check) {
-                cv_.wait_for(lk, std::chrono::milliseconds(std::max(1, poll_ms)), [&] {
-                    return w.granted || (!allow_after_stop && stop_requested_);
-                });
-            } else {
-                cv_.wait(lk, [&] {
-                    return w.granted || (!allow_after_stop && stop_requested_);
-                });
-            }
-        }
-
-        if (is_cancelled()) {
-            release_slot_locked();
-            return Lease{};
-        }
-        return Lease(this);
+    Lease acquire_for(RequestPriority prio,
+                      const std::function<bool()>& cancel_check,
+                      int timeout_ms,
+                      int poll_ms = 25,
+                      bool allow_after_stop = false)
+    {
+        return acquire_impl(prio, cancel_check, /*has_timeout=*/true, std::max(0, timeout_ms), poll_ms, allow_after_stop);
     }
 
     void notify_stop() {
@@ -366,6 +335,78 @@ public:
     }
 
 private:
+    Lease acquire_impl(RequestPriority prio,
+                       const std::function<bool()>& cancel_check,
+                       bool has_timeout,
+                       int timeout_ms,
+                       int poll_ms,
+                       bool allow_after_stop)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> lk(mtx_);
+        auto is_cancelled = [&]() -> bool {
+            if (!allow_after_stop && stop_requested_) return true;
+            return cancel_check && cancel_check();
+        };
+        if (is_cancelled()) return Lease{};
+
+        if (!occupied_ && waiters_.empty()) {
+            occupied_ = true;
+            high_streak_ = 0;
+            normal_streak_ = 0;
+            return Lease(this);
+        }
+        if (has_timeout && timeout_ms <= 0) {
+            return Lease{};
+        }
+
+        Waiter w;
+        w.seq = ++next_seq_;
+        w.prio = prio;
+        w.granted = false;
+        waiters_.push_back(&w);
+
+        while (!w.granted) {
+            if (is_cancelled()) {
+                erase_waiter_locked(&w);
+                return Lease{};
+            }
+            if (has_timeout) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    erase_waiter_locked(&w);
+                    return Lease{};
+                }
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+                const auto wait_dur = cancel_check
+                    ? std::min(rem, std::chrono::milliseconds(std::max(1, poll_ms)))
+                    : rem;
+                const auto capped_wait = (wait_dur.count() <= 0) ? std::chrono::milliseconds(1) : wait_dur;
+                cv_.wait_for(lk, capped_wait, [&] {
+                    return w.granted || (!allow_after_stop && stop_requested_);
+                });
+                if (!w.granted && std::chrono::steady_clock::now() >= deadline) {
+                    erase_waiter_locked(&w);
+                    return Lease{};
+                }
+            } else if (cancel_check) {
+                cv_.wait_for(lk, std::chrono::milliseconds(std::max(1, poll_ms)), [&] {
+                    return w.granted || (!allow_after_stop && stop_requested_);
+                });
+            } else {
+                cv_.wait(lk, [&] {
+                    return w.granted || (!allow_after_stop && stop_requested_);
+                });
+            }
+        }
+
+        if (is_cancelled()) {
+            release_slot_locked();
+            return Lease{};
+        }
+        return Lease(this);
+    }
+
     struct Waiter {
         uint64_t seq = 0;
         RequestPriority prio = RequestPriority::Normal;
@@ -490,6 +531,412 @@ inline WarmRequestFormat detect_warm_request_format(const nlohmann::json& body) 
         }
     }
     return WarmRequestFormat::OpenAI;
+}
+
+// ============================================================================
+// 2b. HTTP Security Helpers (Host rebinding guard, same-origin CORS, API key exemption, pool sizing)
+// ============================================================================
+
+inline size_t parse_http_thread_count() {
+    const char* v = hf::env::get("NEFON_HTTP_THREADS");
+    if (!v || v[0] == '\0') return 32;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || n <= 0) return 32;
+    return static_cast<size_t>(std::clamp<long>(n, 1, 256));
+}
+
+inline bool is_api_key_exempt_path(std::string_view path) noexcept {
+    return path == "/health" || path == "/" || path == "/ui";
+}
+
+struct HostOriginPolicy {
+    std::vector<std::string> allowed_hosts;   // lowercase hostnames without port (IPv6 bracketed or bare)
+    std::vector<std::string> allowed_origins; // lowercase exact origin URLs
+    bool wildcard_bind = false;               // true when binding 0.0.0.0, ::, [::], or empty
+    bool allow_any_origin = false;            // explicit rollback switch: MEGASLOT_ALLOW_ANY_ORIGIN=1
+
+    static std::string to_lower_trim(std::string_view sv) {
+        size_t b = 0;
+        while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+        size_t e = sv.size();
+        while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+        std::string out(sv.substr(b, e - b));
+        for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return out;
+    }
+
+    static std::vector<std::string> split_csv_lower(const char* raw) {
+        std::vector<std::string> out;
+        if (!raw || raw[0] == '\0') return out;
+        std::string_view sv(raw);
+        while (!sv.empty()) {
+            const size_t comma = sv.find(',');
+            const std::string_view tok = (comma == std::string_view::npos) ? sv : sv.substr(0, comma);
+            std::string item = to_lower_trim(tok);
+            while (!item.empty() && item.back() == '/') item.pop_back();
+            if (!item.empty()) out.push_back(std::move(item));
+            if (comma == std::string_view::npos) break;
+            sv.remove_prefix(comma + 1);
+        }
+        return out;
+    }
+
+    static bool is_valid_port(std::string_view port) noexcept {
+        if (port.empty() || port.size() > 5) return false;
+        unsigned long val = 0;
+        for (char c : port) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+            val = val * 10ul + static_cast<unsigned long>(c - '0');
+        }
+        return val >= 1ul && val <= 65535ul;
+    }
+
+    // Strict parser for HTTP Host / Origin authority (`host` or `host:port`, `[ipv6]` or `[ipv6]:port`).
+    static bool parse_authority(std::string_view raw, std::string& out_host_lc, std::string& out_port) {
+        out_host_lc.clear();
+        out_port.clear();
+        std::string s = to_lower_trim(raw);
+        if (s.empty() || s.find('/') != std::string::npos ||
+            s.find('@') != std::string::npos ||
+            s.find('?') != std::string::npos ||
+            s.find('#') != std::string::npos ||
+            s.find(' ') != std::string::npos ||
+            s.find('\t') != std::string::npos) {
+            return false;
+        }
+        if (s.front() == '[') {
+            const size_t rb = s.find(']');
+            if (rb == std::string::npos) return false;
+            out_host_lc = s.substr(0, rb + 1);
+            const std::string_view tail = std::string_view(s).substr(rb + 1);
+            if (tail.empty()) return true;
+            if (tail.front() != ':') return false;
+            const std::string_view port = tail.substr(1);
+            if (!is_valid_port(port)) return false;
+            out_port.assign(port);
+            return true;
+        }
+        const size_t colon = s.find(':');
+        if (colon == std::string::npos) {
+            out_host_lc = std::move(s);
+            return !out_host_lc.empty();
+        }
+        if (s.find(':', colon + 1) != std::string::npos) {
+            // Bare IPv6 (e.g. "::1" when passed as bind_host without brackets); no port allowed.
+            out_host_lc = std::move(s);
+            return true;
+        }
+        out_host_lc = s.substr(0, colon);
+        const std::string_view port = std::string_view(s).substr(colon + 1);
+        if (out_host_lc.empty() || !is_valid_port(port)) return false;
+        out_port.assign(port);
+        return true;
+    }
+
+    static bool is_valid_ipv4(std::string_view s) noexcept {
+        int octets = 0;
+        size_t i = 0;
+        while (i < s.size()) {
+            if (octets == 4) return false;
+            const size_t dot = s.find('.', i);
+            const std::string_view part = (dot == std::string_view::npos) ? s.substr(i) : s.substr(i, dot - i);
+            if (part.empty() || part.size() > 3) return false;
+            if (part.size() > 1 && part.front() == '0') return false;
+            int val = 0;
+            for (char c : part) {
+                if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+                val = val * 10 + (c - '0');
+            }
+            if (val > 255) return false;
+            ++octets;
+            if (dot == std::string_view::npos) break;
+            i = dot + 1;
+            if (i == s.size()) return false; // trailing dot
+        }
+        return octets == 4;
+    }
+
+    static bool is_hex_digit(char c) noexcept {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+
+    static bool is_valid_ipv6_inner(std::string_view inner) noexcept {
+        if (inner.size() < 2) return false;
+        // Optional RFC 6874 zone ID (%25<zone> or %<zone>).
+        if (const size_t pct = inner.find('%'); pct != std::string_view::npos) {
+            std::string_view zone = inner.substr(pct + 1);
+            if (zone.size() >= 2 && zone[0] == '2' && zone[1] == '5') zone.remove_prefix(2);
+            if (zone.empty()) return false;
+            for (char c : zone) {
+                const bool ok = std::isalnum(static_cast<unsigned char>(c)) ||
+                                c == '-' || c == '.' || c == '_' || c == '~';
+                if (!ok) return false;
+            }
+            inner = inner.substr(0, pct);
+            if (inner.size() < 2) return false;
+        }
+        if (inner.find(':') == std::string_view::npos) return false;
+
+        int groups = 0;
+        bool seen_double_colon = false;
+        size_t i = 0;
+        if (inner[0] == ':') {
+            if (inner.size() < 2 || inner[1] != ':') return false;
+            seen_double_colon = true;
+            i = 2;
+            if (i == inner.size()) return true; // "::"
+        }
+        while (i < inner.size()) {
+            const size_t colon = inner.find(':', i);
+            const std::string_view tok =
+                (colon == std::string_view::npos) ? inner.substr(i) : inner.substr(i, colon - i);
+            if (tok.find('.') != std::string_view::npos) {
+                // IPv4-mapped suffix must be the final segment and counts as 2 groups.
+                if (colon != std::string_view::npos) return false;
+                if (!is_valid_ipv4(tok)) return false;
+                groups += 2;
+                break;
+            }
+            if (tok.empty() || tok.size() > 4) return false;
+            for (char c : tok) {
+                if (!is_hex_digit(c)) return false;
+            }
+            ++groups;
+            if (colon == std::string_view::npos) break;
+            if (colon + 1 < inner.size() && inner[colon + 1] == ':') {
+                if (seen_double_colon) return false;
+                seen_double_colon = true;
+                i = colon + 2;
+                if (i == inner.size()) break;
+            } else {
+                i = colon + 1;
+                if (i == inner.size()) return false; // trailing single colon
+            }
+        }
+        return seen_double_colon ? (groups < 8) : (groups == 8);
+    }
+
+    // DNS rebinding requires a hostname; IPv4 / bracketed IPv6 literals are immune.
+    static bool is_ip_literal(std::string_view host_lc) noexcept {
+        if (host_lc.empty()) return false;
+        if (host_lc.front() == '[') {
+            if (host_lc.back() != ']' || host_lc.size() < 4) return false;
+            return is_valid_ipv6_inner(host_lc.substr(1, host_lc.size() - 2));
+        }
+        return is_valid_ipv4(host_lc);
+    }
+
+    static bool is_loopback_host(std::string_view host_lc) noexcept {
+        return host_lc == "127.0.0.1" || host_lc == "localhost" ||
+               host_lc == "[::1]" || host_lc == "::1";
+    }
+
+    static std::string extract_host_no_port(std::string_view host_hdr) {
+        std::string h = to_lower_trim(host_hdr);
+        if (h.empty()) return h;
+        if (h.front() == '[') {
+            const size_t rb = h.find(']');
+            if (rb != std::string::npos) return h.substr(0, rb + 1);
+            return h;
+        }
+        const size_t colon = h.find(':');
+        if (colon != std::string::npos && h.find(':', colon + 1) == std::string::npos) {
+            return h.substr(0, colon);
+        }
+        return h;
+    }
+
+    static bool parse_origin(std::string_view origin_lc,
+                             std::string& out_scheme,
+                             std::string& out_host,
+                             std::string& out_port_norm) {
+        out_scheme.clear();
+        out_host.clear();
+        out_port_norm.clear();
+        std::string_view rest;
+        std::string_view default_port;
+        if (origin_lc.size() >= 7 && origin_lc.substr(0, 7) == "http://") {
+            out_scheme = "http";
+            default_port = "80";
+            rest = origin_lc.substr(7);
+        } else if (origin_lc.size() >= 8 && origin_lc.substr(0, 8) == "https://") {
+            out_scheme = "https";
+            default_port = "443";
+            rest = origin_lc.substr(8);
+        } else {
+            return false;
+        }
+        std::string port;
+        if (!parse_authority(rest, out_host, port)) return false;
+        // Reject bare unbracketed IPv6 in Origin.
+        if (out_host.front() != '[' && out_host.find(':') != std::string::npos) return false;
+        out_port_norm = (port.empty() || port == default_port) ? std::string() : std::move(port);
+        return true;
+    }
+
+    static bool is_loopback_origin(std::string_view origin_lc) noexcept {
+        std::string scheme, host, port;
+        if (!parse_origin(origin_lc, scheme, host, port)) return false;
+        return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+    }
+
+    static HostOriginPolicy from_env(const std::string& bind_host) {
+        HostOriginPolicy p;
+        p.allowed_hosts = {"127.0.0.1", "localhost", "[::1]", "::1"};
+        const std::string bh = extract_host_no_port(bind_host);
+        p.wildcard_bind = bh.empty() || bh == "0.0.0.0" || bh == "::" || bh == "[::]";
+        auto add_host = [&](const std::string& host) {
+            if (host.empty()) return;
+            if (std::find(p.allowed_hosts.begin(), p.allowed_hosts.end(), host) == p.allowed_hosts.end()) {
+                p.allowed_hosts.push_back(host);
+            }
+            // Bare IPv6 address (e.g. "fd00::5") is sent bracketed ("[fd00::5]") by browsers in Host headers.
+            if (host.front() != '[' && host.find(':') != std::string::npos) {
+                const std::string bracketed = "[" + host + "]";
+                if (std::find(p.allowed_hosts.begin(), p.allowed_hosts.end(), bracketed) == p.allowed_hosts.end()) {
+                    p.allowed_hosts.push_back(bracketed);
+                }
+            }
+        };
+        if (!p.wildcard_bind) {
+            add_host(bh);
+        }
+        for (auto& h : split_csv_lower(hf::env::get("NEFON_ALLOWED_HOSTS"))) {
+            add_host(extract_host_no_port(h));
+        }
+        p.allowed_origins = split_csv_lower(hf::env::get("NEFON_ALLOWED_ORIGINS"));
+        if (const char* ao = hf::env::get("NEFON_ALLOW_ANY_ORIGIN"); ao && ao[0] != '\0') {
+            const std::string s = to_lower_trim(ao);
+            p.allow_any_origin = (s == "1" || s == "true" || s == "on" || s == "yes");
+        }
+        return p;
+    }
+
+    bool host_allowed(std::string_view host_hdr) const {
+        if (allow_any_origin) return true;
+        if (host_hdr.empty()) return true; // HTTP/1.0 health checks may omit Host
+        std::string host, port;
+        if (!parse_authority(host_hdr, host, port)) return false;
+        if (host.empty()) return false;
+        if (is_loopback_host(host)) return true;
+        if (wildcard_bind && is_ip_literal(host)) return true;
+        return std::find(allowed_hosts.begin(), allowed_hosts.end(), host) != allowed_hosts.end();
+    }
+
+    // Returns true if origin is absent (non-browser client) or allowed.
+    // Sets `echo_origin` to the exact Origin string to echo in Access-Control-Allow-Origin.
+    // When `host_hdr` is non-empty and passes `host_allowed(host_hdr)`, also accepts true
+    // same-origin requests whose authority (host + effective port) matches the Host header.
+    bool check_origin(std::string_view origin_hdr,
+                      std::string_view host_hdr,
+                      std::string& echo_origin) const {
+        echo_origin.clear();
+        if (allow_any_origin) {
+            echo_origin = "*";
+            return true;
+        }
+        if (origin_hdr.empty()) {
+            return true;
+        }
+        std::string orig_lc = to_lower_trim(origin_hdr);
+        while (!orig_lc.empty() && orig_lc.back() == '/') orig_lc.pop_back();
+        if (orig_lc.empty() || orig_lc == "null") return false;
+        std::string orig_scheme, orig_host, orig_port_norm;
+        const bool parsed_orig = parse_origin(orig_lc, orig_scheme, orig_host, orig_port_norm);
+        if (parsed_orig && (orig_host == "127.0.0.1" || orig_host == "localhost" || orig_host == "[::1]")) {
+            echo_origin = std::string(origin_hdr);
+            return true;
+        }
+        if (parsed_orig && !host_hdr.empty() && host_allowed(host_hdr)) {
+            std::string hdr_host, hdr_port;
+            if (parse_authority(host_hdr, hdr_host, hdr_port)) {
+                const std::string_view default_port = (orig_scheme == "https") ? "443" : "80";
+                const std::string hdr_port_norm =
+                    (hdr_port.empty() || hdr_port == default_port) ? std::string() : std::move(hdr_port);
+                if (orig_host == hdr_host && orig_port_norm == hdr_port_norm) {
+                    echo_origin = std::string(origin_hdr);
+                    return true;
+                }
+            }
+        }
+        if (std::find(allowed_origins.begin(), allowed_origins.end(), orig_lc) != allowed_origins.end()) {
+            echo_origin = std::string(origin_hdr);
+            return true;
+        }
+        return false;
+    }
+
+    bool check_origin(std::string_view origin_hdr, std::string& echo_origin) const {
+        return check_origin(origin_hdr, std::string_view{}, echo_origin);
+    }
+};
+
+// Shared pre-routing security handler used directly by BOTH NemoChonkHttpServer::run()
+// and test_sprint_a_hardening so tests always exercise the exact production logic.
+template <typename ResponseT>
+inline void reject_and_close(ResponseT& res, int status, const char* json_body) {
+    res.status = status;
+    res.set_header("Connection", "close");
+    res.set_content(json_body, "application/json");
+}
+
+template <typename RequestT, typename ResponseT>
+inline bool apply_pre_routing_policy(
+    const RequestT& req,
+    ResponseT& res,
+    const HostOriginPolicy& host_origin_policy,
+    const std::string& required_api_key)
+{
+    const std::string host_hdr = req.has_header("Host") ? req.get_header_value("Host") : std::string();
+    if (!host_origin_policy.host_allowed(host_hdr)) {
+        reject_and_close(
+            res,
+            403,
+            "{\"error\":{\"message\":\"Forbidden Host header; set MEGASLOT_ALLOWED_HOSTS to allow custom hostnames\",\"type\":\"forbidden\"}}");
+        return true;
+    }
+    const std::string origin_hdr = req.has_header("Origin") ? req.get_header_value("Origin") : std::string();
+    std::string echo_origin;
+    if (!host_origin_policy.check_origin(origin_hdr, host_hdr, echo_origin)) {
+        reject_and_close(
+            res,
+            403,
+            "{\"error\":{\"message\":\"Forbidden Origin; set MEGASLOT_ALLOWED_ORIGINS to allow cross-origin clients\",\"type\":\"forbidden\"}}");
+        return true;
+    }
+    if (!echo_origin.empty()) {
+        res.set_header("Access-Control-Allow-Origin", echo_origin);
+        if (echo_origin != "*") {
+            res.set_header("Vary", "Origin");
+        }
+    }
+    res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
+        ? req.get_header_value("Access-Control-Request-Headers")
+        : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority, X-MegaSlot-Client";
+    res.set_header("Access-Control-Allow-Headers", req_hdrs);
+    if (req.method == "OPTIONS") {
+        res.status = 204;
+        if (req.has_header("Content-Length") || req.has_header("Transfer-Encoding")) {
+            res.set_header("Connection", "close");
+        }
+        return true;
+    }
+    if (!required_api_key.empty() && !is_api_key_exempt_path(req.path)) {
+        const std::string got = extract_api_key_headers(
+            req.has_header("Authorization") ? req.get_header_value("Authorization") : std::string(),
+            req.has_header("x-api-key") ? req.get_header_value("x-api-key") : std::string());
+        if (!const_time_str_eq(got, required_api_key)) {
+            res.set_header("WWW-Authenticate", "Bearer");
+            reject_and_close(
+                res,
+                401,
+                "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}");
+            return true;
+        }
+    }
+    return false;
 }
 
 // ============================================================================
@@ -1433,6 +1880,7 @@ struct NemoChonkGenResult {
     double persistent_timeout_s = 0.0;
     bool aborted = false;
     bool think_forced = false;
+    double clm_hit_pct = 0.0;
 };
 
 struct NemoChonkWarmResult {
@@ -1758,6 +2206,7 @@ private:
     std::atomic<uint64_t> total_decode_us_{0};
     std::atomic<uint64_t> total_decode_tokens_{0};
     std::atomic<uint64_t> total_spec_steps_{0};
+    std::atomic<uint64_t> total_spec_verified_{0};
     std::atomic<uint64_t> total_spec_accepted_{0};
     std::atomic<uint64_t> total_m1_steps_{0};
     std::atomic<uint64_t> total_think_forced_{0};

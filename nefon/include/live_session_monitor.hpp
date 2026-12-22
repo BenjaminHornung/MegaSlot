@@ -13,6 +13,7 @@
 #include <ctime>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -32,6 +33,8 @@ public:
     static constexpr size_t kMaxTextBytes = 16384; // 16 KiB cap per text field
     static constexpr size_t kMaxToolCallsPerTurn = 16;
     static constexpr size_t kMaxIncomingTools = 16;
+    static constexpr size_t kMaxSessionPromptEntries = 64;
+    static constexpr size_t kMinTrackedPromptTokens = 4096;
     static constexpr size_t kFlushTokenThreshold = 8;
     static constexpr int64_t kFlushIntervalMs = 150;
 
@@ -50,6 +53,7 @@ public:
         uint64_t seq = 0;
         uint64_t req_id = 0;
         int64_t ts_ms = 0;
+        int64_t prefill_start_ms = 0;
         int64_t prefill_done_ms = 0;
         bool active = false;
         std::string phase = "idle"; // idle|prefill|thinking|generating|tool_call|done
@@ -64,7 +68,10 @@ public:
         std::string content;
         std::vector<ToolCallEntry> tool_calls;
         size_t prompt_tokens = 0;
+        size_t prev_prompt_tokens = 0;
         size_t prefix_hit = 0;
+        size_t prefill_base_pos = 0;
+        size_t prefill_total_toks = 0;
         size_t reasoning_tokens = 0;
         size_t answer_tokens = 0;
         size_t spec_verified = 0;
@@ -124,6 +131,8 @@ public:
         size_t pending_reasoning_toks = 0;
         size_t pending_answer_toks = 0;
         size_t pending_total_toks = 0;
+        size_t pending_spec_verified = 0;
+        size_t pending_spec_accepted = 0;
         int64_t last_flush_ms = 0;
 
         StreamBatch() = default;
@@ -134,19 +143,24 @@ public:
                   std::string_view content_delta,
                   size_t n_reasoning_toks,
                   size_t n_answer_toks,
-                  bool force = false) {
+                  bool force = false,
+                  size_t n_spec_verified = 0,
+                  size_t n_spec_accepted = 0) {
             if (!mon || turn_seq == 0) return;
-            if (!reasoning_delta.empty() && pending_reasoning.size() < kMaxTextBytes) {
-                pending_reasoning.append(reasoning_delta.data(),
-                    std::min(reasoning_delta.size(), kMaxTextBytes - pending_reasoning.size()));
+            const bool head_cap = read_head_cap_env();
+            if (!reasoning_delta.empty()) {
+                if (head_cap) append_capped_utf8(pending_reasoning, reasoning_delta, kMaxTextBytes);
+                else append_tail_utf8(pending_reasoning, reasoning_delta, kMaxTextBytes);
             }
-            if (!content_delta.empty() && pending_content.size() < kMaxTextBytes) {
-                pending_content.append(content_delta.data(),
-                    std::min(content_delta.size(), kMaxTextBytes - pending_content.size()));
+            if (!content_delta.empty()) {
+                if (head_cap) append_capped_utf8(pending_content, content_delta, kMaxTextBytes);
+                else append_tail_utf8(pending_content, content_delta, kMaxTextBytes);
             }
             pending_reasoning_toks += n_reasoning_toks;
             pending_answer_toks += n_answer_toks;
             pending_total_toks += (n_reasoning_toks + n_answer_toks);
+            pending_spec_verified += n_spec_verified;
+            pending_spec_accepted += n_spec_accepted;
 
             const int64_t tnow = now_ms();
             if (force || pending_total_toks >= kFlushTokenThreshold || (tnow - last_flush_ms) >= kFlushIntervalMs) {
@@ -154,27 +168,95 @@ public:
             }
         }
 
+        void push_spec(size_t n_spec_verified, size_t n_spec_accepted, bool force = false) {
+            if (!mon || turn_seq == 0 || (n_spec_verified == 0 && n_spec_accepted == 0)) return;
+            pending_spec_verified += n_spec_verified;
+            pending_spec_accepted += n_spec_accepted;
+            const int64_t tnow = now_ms();
+            if (force || (tnow - last_flush_ms) >= kFlushIntervalMs) {
+                flush(tnow);
+            }
+        }
+
         void flush(int64_t tnow = 0) {
             if (!mon || turn_seq == 0) return;
-            if (pending_total_toks == 0 && pending_reasoning.empty() && pending_content.empty()) return;
+            if (pending_total_toks == 0 && pending_reasoning.empty() && pending_content.empty() &&
+                pending_spec_verified == 0 && pending_spec_accepted == 0) return;
             if (tnow == 0) tnow = now_ms();
             mon->append_stream_delta(
                 turn_seq,
                 pending_reasoning,
                 pending_content,
                 pending_reasoning_toks,
-                pending_answer_toks);
+                pending_answer_toks,
+                pending_spec_verified,
+                pending_spec_accepted);
             pending_reasoning.clear();
             pending_content.clear();
             pending_reasoning_toks = 0;
             pending_answer_toks = 0;
             pending_total_toks = 0;
+            pending_spec_verified = 0;
+            pending_spec_accepted = 0;
             last_flush_ms = tnow;
         }
     };
 
+    // RAII scope guard guaranteeing active turns are always finished on cancel, abort, or throw.
+    class TurnGuard {
+    public:
+        TurnGuard() = default;
+        TurnGuard(LiveSessionMonitor* mon, uint64_t seq, std::string reason = "cancelled") noexcept
+            : mon_(mon), seq_(seq), reason_(std::move(reason)) {}
+        ~TurnGuard() {
+            if (mon_ && seq_ > 0) {
+                mon_->finish_turn_if_active(seq_, reason_);
+            }
+        }
+        TurnGuard(const TurnGuard&) = delete;
+        TurnGuard& operator=(const TurnGuard&) = delete;
+        TurnGuard(TurnGuard&& o) noexcept : mon_(o.mon_), seq_(o.seq_), reason_(std::move(o.reason_)) {
+            o.mon_ = nullptr;
+            o.seq_ = 0;
+        }
+        TurnGuard& operator=(TurnGuard&& o) noexcept {
+            if (this != &o) {
+                if (mon_ && seq_ > 0) mon_->finish_turn_if_active(seq_, reason_);
+                mon_ = o.mon_;
+                seq_ = o.seq_;
+                reason_ = std::move(o.reason_);
+                o.mon_ = nullptr;
+                o.seq_ = 0;
+            }
+            return *this;
+        }
+        void set_reason(std::string reason) { reason_ = std::move(reason); }
+        void dismiss() noexcept { mon_ = nullptr; seq_ = 0; }
+    private:
+        LiveSessionMonitor* mon_ = nullptr;
+        uint64_t seq_ = 0;
+        std::string reason_;
+    };
+
     LiveSessionMonitor()
-        : capture_text_(read_capture_text_env()) {}
+        : capture_text_(read_capture_text_env()),
+          head_cap_(read_head_cap_env()) {}
+
+    static bool read_head_cap_env() {
+        const char* v = hf::env::get("NEFON_MONITOR_HEAD_CAP");
+        if (!v || v[0] == '\0') return false;
+        std::string s(v);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return (s == "1" || s == "true" || s == "on" || s == "yes");
+    }
+
+    void set_max_context(size_t max_ctx) noexcept {
+        max_context_.store(max_ctx, std::memory_order_release);
+    }
+
+    size_t max_context() const noexcept {
+        return max_context_.load(std::memory_order_acquire);
+    }
 
     static bool read_capture_text_env() {
         const char* v = hf::env::get("NEFON_UI_LIVE_MONITOR");
@@ -225,6 +307,33 @@ public:
                 --cut;
             }
             dst.append(delta.data(), cut);
+        }
+        return dst;
+    }
+
+    // UTF-8 safe sliding tail window: retains the most recent `max_bytes` bytes.
+    static std::string cap_tail_utf8(std::string_view s, size_t max_bytes = kMaxTextBytes) {
+        if (s.size() <= max_bytes) return std::string(s);
+        size_t start = s.size() - max_bytes;
+        while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u) {
+            ++start;
+        }
+        return std::string(s.substr(start));
+    }
+
+    static std::string append_tail_utf8(std::string& dst, std::string_view delta, size_t max_bytes = kMaxTextBytes) {
+        if (delta.empty() || max_bytes == 0) return dst;
+        if (delta.size() >= max_bytes) {
+            dst = cap_tail_utf8(delta, max_bytes);
+            return dst;
+        }
+        dst.append(delta.data(), delta.size());
+        if (dst.size() > max_bytes) {
+            size_t start = dst.size() - max_bytes;
+            while (start < dst.size() && (static_cast<unsigned char>(dst[start]) & 0xC0u) == 0x80u) {
+                ++start;
+            }
+            dst.erase(0, start);
         }
         return dst;
     }
@@ -371,6 +480,24 @@ public:
         return out;
     }
 
+    // Returns true for divider/ruler runs made of one repeated non-whitespace char
+    // (e.g., "----", "====", "####", "    ", or "// --------...").
+    static bool is_single_char_run(std::string_view s) noexcept {
+        size_t counts[256] = {};
+        size_t non_ws = 0;
+        size_t distinct = 0;
+        size_t max_count = 0;
+        for (unsigned char c : s) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            ++non_ws;
+            if (counts[c] == 0) ++distinct;
+            ++counts[c];
+            if (counts[c] > max_count) max_count = counts[c];
+        }
+        if (non_ws == 0 || distinct <= 1) return true;
+        return (max_count * 100 >= non_ws * 85);
+    }
+
     // Detects high line/chunk repetition (looping) inside text or reasoning.
     static bool has_repetition_loop(std::string_view text) {
         if (text.size() < 240) return false;
@@ -380,12 +507,14 @@ public:
         constexpr size_t kChunk = 48;
         if (tail.size() >= kChunk * 4) {
             const std::string_view needle = tail.substr(tail.size() - kChunk);
-            size_t count = 0;
-            size_t pos = 0;
-            while ((pos = tail.find(needle, pos)) != std::string_view::npos) {
-                ++count;
-                pos += kChunk / 2;
-                if (count >= 4) return true;
+            if (!is_single_char_run(needle)) {
+                size_t count = 0;
+                size_t pos = 0;
+                while ((pos = tail.find(needle, pos)) != std::string_view::npos) {
+                    ++count;
+                    pos += kChunk / 2;
+                    if (count >= 4) return true;
+                }
             }
         }
         // 2. Check identical non-trivial lines repeated >= 5 times in the tail.
@@ -398,7 +527,7 @@ public:
                 line.remove_prefix(1);
             while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r'))
                 line.remove_suffix(1);
-            if (line.size() >= 18) {
+            if (line.size() >= 18 && !is_single_char_run(line)) {
                 if (++line_counts[line] >= 5) return true;
             }
             if (nl == std::string_view::npos) break;
@@ -408,51 +537,61 @@ public:
     }
 
     static CircuitBreakers evaluate_circuit_breakers(const TurnSnapshot* t,
-                                                     size_t live_seq_len) {
+                                                     size_t live_seq_len,
+                                                     size_t max_context = 0) {
         CircuitBreakers cb;
         cb.prefix_bust = {"ok", "OK"};
         cb.ctx_rot = {"ok", "OK"};
         cb.mtp_collapse = {"ok", "OK"};
         cb.loop_warn = {"ok", "OK"};
 
-        if (live_seq_len >= 81920) {
+        const size_t ctx_warn_thresh = (max_context > 0) ? ((max_context * 70u) / 100u) : 65536u;
+        const size_t ctx_alert_thresh = (max_context > 0) ? ((max_context * 88u) / 100u) : 81920u;
+
+        if (live_seq_len >= ctx_alert_thresh) {
             cb.ctx_rot.status = "alert";
-            cb.ctx_rot.detail = "ctx=" + std::to_string(live_seq_len) + " (>=81920)";
-        } else if (live_seq_len >= 65536) {
+            cb.ctx_rot.detail = "ctx=" + std::to_string(live_seq_len) + " (>=" + std::to_string(ctx_alert_thresh) + ")";
+        } else if (live_seq_len >= ctx_warn_thresh) {
             cb.ctx_rot.status = "warn";
-            cb.ctx_rot.detail = "ctx=" + std::to_string(live_seq_len) + " (>=65536)";
+            cb.ctx_rot.detail = "ctx=" + std::to_string(live_seq_len) + " (>=" + std::to_string(ctx_warn_thresh) + ")";
         }
 
         if (!t) return cb;
 
-        // 1. PREFIX_BUST: linear turn with prompt_tokens > 8192 and prefix_hit_ratio < 0.95
-        if (t->is_linear_followup && t->prompt_tokens > 8192) {
+        // 1. PREFIX_BUST: skip brand-new sessions and append-only turns that reused the prior prompt.
+        if (t->is_linear_followup && t->prompt_tokens > 8192 && (t->prefill_done_ms > 0 || !t->active)) {
             const size_t hit = std::min(t->prefix_hit, t->prompt_tokens);
             const size_t uncached = t->prompt_tokens - hit;
             const double ratio = double(hit) / double(t->prompt_tokens);
-            if (t->prefill_done_ms > 0 || !t->active) {
-                if (uncached > 32768) {
-                    cb.prefix_bust.status = "alert";
-                    char buf[64];
-                    std::snprintf(buf, sizeof(buf), "uncached=%zu (%.1f%% hit)", uncached, ratio * 100.0);
-                    cb.prefix_bust.detail = buf;
-                } else if (ratio < 0.95) {
-                    cb.prefix_bust.status = "warn";
-                    char buf[64];
-                    std::snprintf(buf, sizeof(buf), "hit=%.1f%% (<95%%)", ratio * 100.0);
-                    cb.prefix_bust.detail = buf;
-                }
+            const bool new_session = (hit == 0 && t->prev_prompt_tokens == 0);
+            const bool append_only = (t->prev_prompt_tokens > 0 && hit + 256 >= t->prev_prompt_tokens);
+            if (new_session) {
+                cb.prefix_bust.status = "ok";
+                cb.prefix_bust.detail = "new session";
+            } else if (append_only) {
+                cb.prefix_bust.status = "ok";
+                cb.prefix_bust.detail = "append-only";
+            } else if (uncached > 32768) {
+                cb.prefix_bust.status = "alert";
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "uncached=%zu (%.1f%% hit)", uncached, ratio * 100.0);
+                cb.prefix_bust.detail = buf;
+            } else if (ratio < 0.95) {
+                cb.prefix_bust.status = "warn";
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "hit=%.1f%% (<95%%)", ratio * 100.0);
+                cb.prefix_bust.detail = buf;
             }
         }
 
         // Also check turn prompt+out for ctx_rot if live_seq_len wasn't larger.
         const size_t turn_ctx = t->prompt_tokens + t->reasoning_tokens + t->answer_tokens;
-        if (turn_ctx >= 81920) {
+        if (turn_ctx >= ctx_alert_thresh) {
             cb.ctx_rot.status = "alert";
-            cb.ctx_rot.detail = "ctx=" + std::to_string(turn_ctx) + " (>=81920)";
-        } else if (turn_ctx >= 65536 && cb.ctx_rot.status == "ok") {
+            cb.ctx_rot.detail = "ctx=" + std::to_string(turn_ctx) + " (>=" + std::to_string(ctx_alert_thresh) + ")";
+        } else if (turn_ctx >= ctx_warn_thresh && cb.ctx_rot.status == "ok") {
             cb.ctx_rot.status = "warn";
-            cb.ctx_rot.detail = "ctx=" + std::to_string(turn_ctx) + " (>=65536)";
+            cb.ctx_rot.detail = "ctx=" + std::to_string(turn_ctx) + " (>=" + std::to_string(ctx_warn_thresh) + ")";
         }
 
         // 3. MTP_COLLAPSE: over >= 16 verified tokens, warn < 0.45, alert < 0.32
@@ -506,14 +645,39 @@ public:
         ts.seq = seq;
         ts.req_id = info.req_id;
         ts.ts_ms = tnow;
+        ts.prefill_start_ms = 0;
         ts.active = true;
-        ts.phase = "prefill";
+        ts.phase = "queued";
         ts.client = info.client.empty() ? "openai-api" : info.client;
         ts.endpoint = info.endpoint;
         ts.model = info.model;
         ts.effort = info.effort;
         ts.active_lora = info.active_lora;
         ts.prompt_tokens = info.prompt_tokens;
+        ts.prefill_base_pos = 0;
+        ts.prefill_total_toks = info.prompt_tokens;
+        const std::string sess_key = ts.client + "|" + ts.endpoint;
+        if (auto it = last_prompt_by_session_.find(sess_key); it != last_prompt_by_session_.end()) {
+            ts.prev_prompt_tokens = it->second.prompt_tokens;
+        }
+        // Ignore small side/guest calls (e.g. title generation) so they cannot mask a large prefix bust,
+        // and bound the map at kMaxSessionPromptEntries evicting the oldest entry.
+        if (info.prompt_tokens >= kMinTrackedPromptTokens && info.is_linear_followup) {
+            auto it = last_prompt_by_session_.find(sess_key);
+            if (it != last_prompt_by_session_.end()) {
+                it->second = SessionPromptEntry{info.prompt_tokens, seq};
+            } else {
+                if (last_prompt_by_session_.size() >= kMaxSessionPromptEntries) {
+                    auto oldest = std::min_element(
+                        last_prompt_by_session_.begin(), last_prompt_by_session_.end(),
+                        [](const auto& a, const auto& b) { return a.second.last_seq < b.second.last_seq; });
+                    if (oldest != last_prompt_by_session_.end()) {
+                        last_prompt_by_session_.erase(oldest);
+                    }
+                }
+                last_prompt_by_session_.emplace(sess_key, SessionPromptEntry{info.prompt_tokens, seq});
+            }
+        }
         ts.is_linear_followup = info.is_linear_followup;
         ts.think_open = info.starts_in_think;
         if (keep_text) {
@@ -538,12 +702,26 @@ public:
         return seq;
     }
 
+    void mark_prefill_base(uint64_t turn_seq, size_t prefix_hit, int64_t start_ms_override = 0) {
+        const int64_t tnow = (start_ms_override > 0) ? start_ms_override : now_ms();
+        std::lock_guard<std::mutex> lk(mtx_);
+        TurnSnapshot* t = find_turn_locked(turn_seq);
+        if (!t) return;
+        t->phase = "prefill";
+        t->prefix_hit = std::min(prefix_hit, t->prompt_tokens);
+        t->prefill_base_pos = t->prefix_hit;
+        t->prefill_total_toks = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
+        t->prefill_start_ms = tnow;
+    }
+
     void mark_prefill_done(uint64_t turn_seq, size_t prefix_hit, double prefill_ms, bool starts_in_think = false) {
         const int64_t tnow = now_ms();
         std::lock_guard<std::mutex> lk(mtx_);
         TurnSnapshot* t = find_turn_locked(turn_seq);
         if (!t) return;
         t->prefix_hit = std::min(prefix_hit, t->prompt_tokens);
+        t->prefill_base_pos = t->prefix_hit;
+        t->prefill_total_toks = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
         t->prefill_done_ms = tnow;
         const size_t new_tok = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
         t->prefill_tps = (prefill_ms > 0.5 && new_tok > 0)
@@ -556,9 +734,13 @@ public:
         if (t->prompt_tokens > 0) {
             const double pct = (double(t->prefix_hit) / double(t->prompt_tokens)) * 100.0;
             std::snprintf(metric, sizeof(metric), "%.1f%%", pct);
-            const char* st = (t->prompt_tokens > 8192 && (t->prompt_tokens - t->prefix_hit) > 32768)
-                ? "alert"
-                : ((t->prompt_tokens > 8192 && pct < 95.0) ? "warn" : "ok");
+            const bool new_session = (t->prefix_hit == 0 && t->prev_prompt_tokens == 0);
+            const bool append_only = (t->prev_prompt_tokens > 0 && t->prefix_hit + 256 >= t->prev_prompt_tokens);
+            const char* st = (new_session || append_only)
+                ? "ok"
+                : ((t->prompt_tokens > 8192 && (t->prompt_tokens - t->prefix_hit) > 32768)
+                    ? "alert"
+                    : ((t->prompt_tokens > 8192 && pct < 95.0) ? "warn" : "ok"));
             add_trace_locked(tnow, "PREFIX",
                              std::to_string(t->prefix_hit) + "/" + std::to_string(t->prompt_tokens) + " hit",
                              metric, st);
@@ -569,18 +751,32 @@ public:
                              std::string_view reasoning_delta,
                              std::string_view content_delta,
                              size_t n_reasoning_toks,
-                             size_t n_answer_toks) {
+                             size_t n_answer_toks,
+                             size_t n_spec_verified = 0,
+                             size_t n_spec_accepted = 0) {
         const bool keep_text = capture_text_.load(std::memory_order_acquire);
         const int64_t tnow = now_ms();
         std::lock_guard<std::mutex> lk(mtx_);
         TurnSnapshot* t = find_turn_locked(turn_seq);
         if (!t) return;
         if (keep_text) {
-            if (!reasoning_delta.empty()) append_capped_utf8(t->reasoning, reasoning_delta, kMaxTextBytes);
-            if (!content_delta.empty()) append_capped_utf8(t->content, content_delta, kMaxTextBytes);
+            if (head_cap_) {
+                if (!reasoning_delta.empty()) append_capped_utf8(t->reasoning, reasoning_delta, kMaxTextBytes);
+                if (!content_delta.empty()) append_capped_utf8(t->content, content_delta, kMaxTextBytes);
+            } else {
+                if (!reasoning_delta.empty()) append_tail_utf8(t->reasoning, reasoning_delta, kMaxTextBytes);
+                if (!content_delta.empty()) append_tail_utf8(t->content, content_delta, kMaxTextBytes);
+            }
         }
         t->reasoning_tokens += n_reasoning_toks;
         t->answer_tokens += n_answer_toks;
+        if (n_spec_verified > 0 || n_spec_accepted > 0) {
+            t->spec_verified += n_spec_verified;
+            t->spec_accepted += n_spec_accepted;
+            if (t->spec_verified > 0) {
+                t->spec_accept_pct = std::min(100.0, (double(t->spec_accepted) / double(t->spec_verified)) * 100.0);
+            }
+        }
         if (n_reasoning_toks > 0 && n_answer_toks == 0) {
             t->think_open = true;
             if (t->phase != "tool_call") t->phase = "thinking";
@@ -628,8 +824,16 @@ public:
         if (!t) return;
 
         if (keep_text) {
-            if (!final_reasoning.empty()) t->reasoning = cap_utf8(final_reasoning, kMaxTextBytes);
-            if (!final_content.empty()) t->content = cap_utf8(final_content, kMaxTextBytes);
+            if (!final_reasoning.empty()) {
+                t->reasoning = head_cap_
+                    ? cap_utf8(final_reasoning, kMaxTextBytes)
+                    : cap_tail_utf8(final_reasoning, kMaxTextBytes);
+            }
+            if (!final_content.empty()) {
+                t->content = head_cap_
+                    ? cap_utf8(final_content, kMaxTextBytes)
+                    : cap_tail_utf8(final_content, kMaxTextBytes);
+            }
         }
         t->active = false;
         t->phase = "done";
@@ -651,7 +855,7 @@ public:
         t->spec_verified = spec_verified;
         t->spec_accepted = spec_accepted;
         t->spec_accept_pct = (spec_verified > 0)
-            ? (double(spec_accepted) / double(spec_verified)) * 100.0
+            ? std::min(100.0, (double(spec_accepted) / double(spec_verified)) * 100.0)
             : 0.0;
         t->clm_hit_pct = std::clamp(clm_hit_pct, 0.0, 100.0);
 
@@ -663,6 +867,21 @@ public:
                          m, st);
     }
 
+    bool finish_turn_if_active(uint64_t turn_seq, const std::string& finish_reason) {
+        const int64_t tnow = now_ms();
+        std::lock_guard<std::mutex> lk(mtx_);
+        TurnSnapshot* t = find_turn_locked(turn_seq);
+        if (!t || !t->active) return false;
+        t->active = false;
+        t->phase = "done";
+        t->finish_reason = finish_reason;
+        add_trace_locked(tnow, "DONE",
+                         t->client + " (" + finish_reason + ")",
+                         "abort",
+                         (finish_reason == "error") ? "alert" : "warn");
+        return true;
+    }
+
     void add_trace(std::string_view tag,
                    std::string_view detail,
                    std::string_view metric = {},
@@ -672,39 +891,59 @@ public:
         add_trace_locked(tnow, tag, detail, metric, status);
     }
 
-    nlohmann::json to_json(uint64_t since_seq = 0, size_t live_seq_len = 0) const {
+    nlohmann::json to_json(uint64_t since_seq = 0,
+                           size_t live_seq_len = 0,
+                           std::optional<uint64_t> since_trace = std::nullopt,
+                           size_t max_context = 0) const {
+        const size_t eff_max_ctx = (max_context > 0) ? max_context : max_context_.load(std::memory_order_acquire);
         std::lock_guard<std::mutex> lk(mtx_);
-        const TurnSnapshot* latest = turns_.empty() ? nullptr : &turns_.front();
-        const CircuitBreakers cb = evaluate_circuit_breakers(latest, live_seq_len);
+        const TurnSnapshot* latest = nullptr;
+        for (const auto& t : turns_) {
+            if (t.active && t.phase != "queued") {
+                latest = &t;
+                break;
+            }
+        }
+        if (!latest && !turns_.empty()) {
+            latest = &turns_.front();
+        }
+        const CircuitBreakers cb = evaluate_circuit_breakers(latest, live_seq_len, eff_max_ctx);
 
+        const int64_t tnow = now_ms();
         nlohmann::json turns_arr = nlohmann::json::array();
         for (const auto& t : turns_) {
             if (since_seq > 0 && t.seq <= since_seq && !t.active) continue;
-            turns_arr.push_back(turn_to_json(t));
+            turns_arr.push_back(turn_to_json(t, live_seq_len, tnow));
         }
 
         nlohmann::json trace_arr = nlohmann::json::array();
-        for (const auto& tr : trace_) {
-            if (since_seq > 0 && tr.seq <= since_seq) continue;
-            trace_arr.push_back({
-                {"seq", tr.seq},
-                {"ts_ms", tr.ts_ms},
-                {"ts_str", tr.ts_str},
-                {"tag", tr.tag},
-                {"detail", tr.detail},
-                {"metric", tr.metric},
-                {"status", tr.status}
-            });
+        const bool skip_traces = (!since_trace.has_value() && since_seq > 0);
+        if (!skip_traces) {
+            const uint64_t tr_cursor = since_trace.value_or(0);
+            for (const auto& tr : trace_) {
+                if (tr_cursor > 0 && tr.seq <= tr_cursor) continue;
+                trace_arr.push_back({
+                    {"seq", tr.seq},
+                    {"ts_ms", tr.ts_ms},
+                    {"ts_str", tr.ts_str},
+                    {"tag", tr.tag},
+                    {"detail", tr.detail},
+                    {"metric", tr.metric},
+                    {"status", tr.status}
+                });
+            }
         }
 
         const bool keep_text = capture_text_.load(std::memory_order_acquire);
         return {
             {"capture_text", keep_text},
             {"latest_seq", next_seq_},
+            {"latest_trace_seq", trace_seq_},
+            {"max_context", eff_max_ctx},
             {"active", latest ? latest->active : false},
             {"phase", latest ? latest->phase : "idle"},
             {"turns", std::move(turns_arr)},
-            {"current", latest ? turn_to_json(*latest) : nlohmann::json(nullptr)},
+            {"current", latest ? turn_to_json(*latest, live_seq_len, tnow) : nlohmann::json(nullptr)},
             {"router_trace", std::move(trace_arr)},
             {"circuit_breakers", {
                 {"prefix_bust",  {{"status", cb.prefix_bust.status},  {"detail", cb.prefix_bust.detail}}},
@@ -728,7 +967,7 @@ private:
         return s;
     }
 
-    static nlohmann::json turn_to_json(const TurnSnapshot& t) {
+    static nlohmann::json turn_to_json(const TurnSnapshot& t, size_t live_seq_len = 0, int64_t tnow_ms = 0) {
         nlohmann::json inc = nlohmann::json::array();
         for (const auto& it : t.incoming_tools) {
             inc.push_back({{"name", it.name}, {"count", it.count}, {"chars", it.chars}});
@@ -740,6 +979,37 @@ private:
         const double hit_ratio = (t.prompt_tokens > 0)
             ? (double(t.prefix_hit) / double(t.prompt_tokens))
             : 0.0;
+        const size_t pre_total = t.prefill_total_toks > 0
+            ? t.prefill_total_toks
+            : ((t.prompt_tokens > t.prefix_hit) ? (t.prompt_tokens - t.prefix_hit) : 0);
+        size_t pre_done = 0;
+        double pre_elapsed_s = 0.0;
+        double live_pre_tps = t.prefill_tps;
+        double pre_pct = 0.0;
+        double pre_eta_s = 0.0;
+        if (t.active && t.phase == "prefill") {
+            const int64_t now = (tnow_ms > 0) ? tnow_ms : now_ms();
+            pre_done = (live_seq_len > t.prefill_base_pos)
+                ? std::min(live_seq_len - t.prefill_base_pos, pre_total)
+                : 0;
+            pre_elapsed_s = (t.prefill_start_ms > 0 && now >= t.prefill_start_ms)
+                ? std::max(0.05, double(now - t.prefill_start_ms) / 1000.0)
+                : 0.05;
+            live_pre_tps = (pre_done > 0) ? (double(pre_done) / pre_elapsed_s) : 0.0;
+            pre_pct = (pre_total > 0)
+                ? std::clamp(100.0 * double(pre_done) / double(pre_total), 0.0, 100.0)
+                : 100.0;
+            pre_eta_s = (live_pre_tps > 1.0 && pre_total > pre_done)
+                ? (double(pre_total - pre_done) / live_pre_tps)
+                : 0.0;
+        } else if (t.prefill_done_ms > 0 || !t.active) {
+            pre_done = pre_total;
+            pre_elapsed_s = (t.prefill_done_ms > t.prefill_start_ms && t.prefill_start_ms > 0)
+                ? (double(t.prefill_done_ms - t.prefill_start_ms) / 1000.0)
+                : 0.0;
+            pre_pct = (pre_total > 0 || t.prompt_tokens > 0) ? 100.0 : 0.0;
+            pre_eta_s = 0.0;
+        }
         return {
             {"seq", t.seq},
             {"req_id", t.req_id},
@@ -759,6 +1029,13 @@ private:
             {"prompt_tokens", t.prompt_tokens},
             {"prefix_hit", t.prefix_hit},
             {"prefix_hit_ratio", std::round(hit_ratio * 1000.0) / 10.0},
+            {"prefill_base_pos", t.prefill_base_pos},
+            {"prefill_total_toks", pre_total},
+            {"prefill_done_toks", pre_done},
+            {"prefill_elapsed_s", std::round(pre_elapsed_s * 100.0) / 100.0},
+            {"live_prefill_tps", std::round(live_pre_tps * 10.0) / 10.0},
+            {"prefill_pct", std::round(pre_pct * 10.0) / 10.0},
+            {"prefill_eta_s", std::round(pre_eta_s * 10.0) / 10.0},
             {"reasoning_tokens", t.reasoning_tokens},
             {"answer_tokens", t.answer_tokens},
             {"spec_verified", t.spec_verified},
@@ -797,10 +1074,18 @@ private:
         }
     }
 
+    struct SessionPromptEntry {
+        size_t prompt_tokens = 0;
+        uint64_t last_seq = 0;
+    };
+
     std::atomic<bool> capture_text_{true};
+    bool head_cap_ = false;
+    std::atomic<size_t> max_context_{0};
     mutable std::mutex mtx_;
     uint64_t next_seq_ = 0;
     uint64_t trace_seq_ = 0;
+    std::unordered_map<std::string, SessionPromptEntry> last_prompt_by_session_;
     std::deque<TurnSnapshot> turns_;
     std::deque<TraceEntry> trace_;
 };

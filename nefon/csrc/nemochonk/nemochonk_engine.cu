@@ -19,6 +19,7 @@
 
 #if defined(_WIN32)
 #include "win_compat.hpp"
+#include <io.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -733,7 +734,101 @@ struct SessionHeader {
     uint64_t lora_hash_hi;
     uint64_t lora_hash_lo;
 };
-constexpr uint64_t kSessionMagic = 0x3230534B48434D4EULL; // "NMCHKS02"
+constexpr uint64_t kSessionMagic   = 0x3230534B48434D4EULL; // "NMCHKS02" (legacy, no trailer)
+constexpr uint64_t kSessionMagicV3 = 0x3330534B48434D4EULL; // "NMCHKS03" (legacy trailer, payload only)
+constexpr uint64_t kSessionMagicV4 = 0x3430534B48434D4EULL; // "NMCHKS04" (trailer covers SessionHeader + payload)
+constexpr uint64_t kSessionTrailerMagic = 0x31524C544B48434EULL; // "NCHKTML1"
+
+struct SessionTrailer {
+    uint64_t magic = 0;
+    uint64_t payload_bytes = 0;
+    uint64_t hash_hi = 0;
+    uint64_t hash_lo = 0;
+};
+
+struct SessionChecksum128 {
+    uint64_t h1 = 0xcbf29ce484222325ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    uint64_t total = 0;
+    uint8_t  tail[8] = {};
+    size_t   tail_len = 0;
+
+    static inline uint64_t mix64(uint64_t x) noexcept {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    inline void feed_word(uint64_t w, uint64_t byte_off) noexcept {
+        h1 ^= w;
+        h1 *= 0x100000001b3ULL;
+        h2 = mix64(h2 ^ (w + byte_off));
+    }
+
+    void update(const void* data, size_t nbytes) noexcept {
+        if (!data || nbytes == 0) return;
+        const auto* p = static_cast<const uint8_t*>(data);
+        size_t off = 0;
+        if (tail_len > 0) {
+            const size_t need = std::min(8 - tail_len, nbytes);
+            std::memcpy(tail + tail_len, p, need);
+            tail_len += need;
+            off += need;
+            if (tail_len == 8) {
+                uint64_t w = 0;
+                std::memcpy(&w, tail, 8);
+                feed_word(w, total);
+                total += 8;
+                tail_len = 0;
+            }
+        }
+        while (off + 8 <= nbytes) {
+            uint64_t w = 0;
+            std::memcpy(&w, p + off, 8);
+            feed_word(w, total);
+            total += 8;
+            off += 8;
+        }
+        if (off < nbytes) {
+            tail_len = nbytes - off;
+            std::memcpy(tail, p + off, tail_len);
+        }
+    }
+
+    Hash128 finish() const noexcept {
+        uint64_t f1 = h1;
+        uint64_t f2 = h2;
+        uint64_t full_total = total + tail_len;
+        if (tail_len > 0) {
+            uint64_t w = 0;
+            std::memcpy(&w, tail, tail_len);
+            f1 ^= w;
+            f1 *= 0x100000001b3ULL;
+            f2 = mix64(f2 ^ (w + total));
+        }
+        return Hash128{mix64(f1 ^ full_total), mix64(f2 ^ (full_total * 0x9e3779b97f4a7c15ULL))};
+    }
+
+    uint64_t bytes_seen() const noexcept { return total + tail_len; }
+};
+
+static bool sync_and_close_file(FILE* fp) noexcept {
+    if (!fp) return false;
+    if (std::fflush(fp) != 0) {
+        (void)std::fclose(fp);
+        return false;
+    }
+#if defined(_WIN32)
+    const int fd = _fileno(fp);
+    const bool synced = (fd >= 0 && _commit(fd) == 0);
+#else
+    const int fd = fileno(fp);
+    const bool synced = (fd >= 0 && ::fsync(fd) == 0);
+#endif
+    const bool closed = (std::fclose(fp) == 0);
+    return synced && closed;
+}
 
 Hash128 hash_lora_adapter_content(const SwiftLoRAAdapter& ad) {
     std::vector<uint8_t> bytes;
@@ -1299,9 +1394,12 @@ void NemoChonkEngine::release() {
     m1_lora_graph_variant_ = -1;
     runtime_lora_num_slots_ = 0;
     runtime_lora_max_rank_ = 0;
-    active_runtime_lora_idx_ = 0;
-    active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
-    active_runtime_lora_name_.clear();
+    {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        active_runtime_lora_idx_ = 0;
+        active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
+        active_runtime_lora_name_.clear();
+    }
     active_runtime_lora_hash_ = {};
     active_prefix_adapter_hash_ = {};
     last_prefix_adapter_hash_ = {};
@@ -1320,7 +1418,7 @@ void NemoChonkEngine::release() {
     tok_emb_dtype_.clear();
     tok_emb_dtype_code_ = 0;
     tok_emb_wide_ = false;
-    cur_pos_ = 0;
+    set_cur_pos(0);
     mtp_kv_pos_ = 0;
     mtp_kv_batch_cap_ = 1;
     mtp_draft_k_ = 3;
@@ -2230,6 +2328,8 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     dsa_host_stage_opt_ = std::clamp(resolve_int_env("NEFON_DSA_HOST_STAGE_OPT", 0), 0, 2);
     prefix_fast_lookup_ = resolve_bool_env("NEFON_PREFIX_FAST_LOOKUP", true);
     prefix_disk_writethrough_ = resolve_bool_env("NEFON_PREFIX_DISK_WRITETHROUGH", true);
+    disable_sb_kv_prefetch_fix_ = resolve_bool_env("NEFON_DISABLE_SUPERBATCH_KV_PREFETCH_FIX", false);
+    disable_session_checksum_ = resolve_bool_env("NEFON_DISABLE_SESSION_CHECKSUM", false);
 
     // Allocate Static GPU Arena.
     // For EXL3 checkpoints (static VRAM layout, no dynamic PureLRU bloat),
@@ -3267,9 +3367,12 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
                 HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
                 has_runtime_lora_ = true;
-                active_runtime_lora_idx_ = 0;
-                active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
-                active_runtime_lora_name_.clear();
+                {
+                    std::lock_guard<std::mutex> lk(active_lora_mtx_);
+                    active_runtime_lora_idx_ = 0;
+                    active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
+                    active_runtime_lora_name_.clear();
+                }
                 active_runtime_lora_hash_ = {};
                 active_prefix_adapter_hash_ = {};
 
@@ -3796,13 +3899,15 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     }
 
     if (prefix_ring_enabled_ && !opt.prefix_disk_spill_dir.empty() && kv_block_payload_bytes_ > 0) {
-        const size_t disk_budget = std::max<size_t>(4ULL << 30, prefix_kv_bytes_budget_ * 4ULL);
+        const size_t disk_budget = (opt.prefix_disk_spill_gib > 0.0f)
+            ? static_cast<size_t>(double(opt.prefix_disk_spill_gib) * 1024.0 * 1024.0 * 1024.0)
+            : std::max<size_t>(4ULL << 30, prefix_kv_bytes_budget_ * 4ULL);
         char fp_hex[24];
         std::snprintf(fp_hex, sizeof(fp_hex), "%016llx", static_cast<unsigned long long>(model_fp_));
         const std::string spill_subdir = (std::filesystem::path(opt.prefix_disk_spill_dir) / fp_hex).string();
         std::fprintf(stderr,
-            "[nemochonk] PrefixDiskSpill fingerprint=%s dir=%s\n",
-            fp_hex, spill_subdir.c_str());
+            "[nemochonk] PrefixDiskSpill fingerprint=%s dir=%s budget=%.2f GiB\n",
+            fp_hex, spill_subdir.c_str(), double(disk_budget) / (1024.0 * 1024.0 * 1024.0));
         std::fflush(stderr);
         disk_spill_.init(spill_subdir, disk_budget,
                          kv_block_payload_bytes_, state_payload_bytes_, spill_tag, model_fp_,
@@ -4130,9 +4235,12 @@ bool NemoChonkEngine::set_active_runtime_lora(const std::string& name, int phase
         d_active_lora_slots_, src_ptr,
         size_t(runtime_lora_num_slots_) * sizeof(RuntimeLoRASlotDesc),
         cudaMemcpyHostToDevice, stream_));
-    active_runtime_lora_idx_ = target_idx;
-    active_runtime_lora_phase_gate_ = eff_phase;
-    active_runtime_lora_name_ = (target_idx == 0) ? std::string{} : runtime_lora_names_[size_t(target_idx - 1)];
+    {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        active_runtime_lora_idx_ = target_idx;
+        active_runtime_lora_phase_gate_ = eff_phase;
+        active_runtime_lora_name_ = (target_idx == 0) ? std::string{} : runtime_lora_names_[size_t(target_idx - 1)];
+    }
     active_runtime_lora_hash_ = new_hash;
     // Live KV/GDP states belong to the previous adapter/phase; clear sequence so eval_prefill
     // restores the newly selected adapter+phase's isolated cached prefix from the RAM ring.
@@ -4143,7 +4251,7 @@ bool NemoChonkEngine::set_active_runtime_lora(const std::string& name, int phase
 bool NemoChonkEngine::is_initialized() const { return initialized_; }
 const NemoChonkConfig& NemoChonkEngine::config() const { return cfg_; }
 int NemoChonkEngine::max_seq_len() const { return max_seq_len_; }
-int NemoChonkEngine::current_seq_len() const { return cur_pos_; }
+int NemoChonkEngine::current_seq_len() const { return cur_pos_atomic_.load(std::memory_order_relaxed); }
 bool NemoChonkEngine::has_mtp() const { return cfg_.has_mtp && opt_.enable_mtp && mtp_.loaded; }
 float NemoChonkEngine::last_logits_top1_prob() {
     if (!initialized_ || last_logits_rows_ <= 0 || !d_logits_ || !d_argmax_scratch_ || !d_draft_pair_) {
@@ -4279,7 +4387,7 @@ void NemoChonkEngine::stage_prefill_token_ids(const int64_t* tokens, int count) 
 
 void NemoChonkEngine::reset_sequence() {
     wait_clear_kv_prefetch();
-    cur_pos_ = 0;
+    set_cur_pos(0);
     mtp_kv_pos_ = 0;
     mtp_row0_valid_pos_ = -1;
     mtp_row0_valid_tok_ = -1;
@@ -4366,7 +4474,7 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
         mtp_kv_pos_ = 0;
     }
 
-    cur_pos_ = target_pos;
+    set_cur_pos(target_pos);
     if (history_ids_.size() > size_t(cur_pos_)) {
         history_ids_.resize(size_t(cur_pos_));
     }
@@ -5226,7 +5334,7 @@ void NemoChonkEngine::run_block_superbatch(
         run_mixer(bw, cm, past_len + off, /*save_spec_hist=*/false,
                   /*dsa_use_dpos=*/false, /*dsa_sparse_mode=*/false,
                   /*dsa_use_hist11=*/false, /*dsa_mqa_splits=*/1,
-                  is_last ? next_dsa_qo : -1,
+                  (is_last && (disable_sb_kv_prefetch_fix_ || M_wide <= S)) ? next_dsa_qo : -1,
                   is_first, is_last, M_wide);
 
         launch_wide_res_write(
@@ -5384,7 +5492,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
     }
     wait_clear_kv_prefetch();
 
-    cur_pos_ += M_wide;
+    set_cur_pos(cur_pos_ + M_wide);
     if (cfg_.num_moe_layers > 0) {
         moe_pool_.record_tokens_processed(static_cast<uint64_t>(M_wide));
     }
@@ -5754,7 +5862,7 @@ void NemoChonkEngine::forward_chunk(
         m1_entry->last_use = ++m1_whole_graph_clock_;
         HF_CUDA_CHECK(cudaGraphLaunch(m1_entry->exec, stream_));
         ++m1_graph_launches_;
-        cur_pos_ += 1;
+        set_cur_pos(cur_pos_ + 1);
         last_logits_rows_ = (slot == 1) ? 1 : 0;
         last_logits_selected_row_ = 0;
         if (cfg_.num_moe_layers > 0) {
@@ -5974,7 +6082,7 @@ void NemoChonkEngine::forward_chunk(
         ++verify_graph_launches_;
         last_verify_ingraph_mtp_kv_ = v_mtp_spec;
         last_verify_ingraph_greedy_commit_ = v_greedy_commit;
-        cur_pos_ += M;
+        set_cur_pos(cur_pos_ + M);
         last_logits_rows_ = M;
         last_logits_selected_row_ = 0;
         if (cfg_.num_moe_layers > 0) {
@@ -6300,7 +6408,7 @@ void NemoChonkEngine::forward_chunk(
     }
     wait_clear_kv_prefetch();
 
-    cur_pos_ += M;
+    set_cur_pos(cur_pos_ + M);
     if (cfg_.num_moe_layers > 0) {
         moe_pool_.record_tokens_processed(static_cast<uint64_t>(M));
     }
@@ -6621,7 +6729,8 @@ void NemoChonkEngine::eval_prefill(
                           /*return_logits=*/is_last,
                           /*all_token_logits=*/false,
                           /*save_spec_hist=*/false,
-                          nullptr, cancel_check,
+                          nullptr,
+                          (m == 1 ? std::function<bool()>{} : cancel_check),
                           /*skip_host_sync_if_no_copy=*/!is_last,
                           peek_next);
         }
@@ -6923,7 +7032,7 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
     std::memcpy(last_verify_row_decensor_, verify_row_decensor_think_, size_t(MAX_SPEC_K + 1) * sizeof(bool));
     last_verify_row_decensor_count_ = verify_row_decensor_count_;
 
-    cur_pos_ = base_pos + n_acc + 1;
+    set_cur_pos(base_pos + n_acc + 1);
     history_ids_.resize(size_t(cur_pos_));
     restore_committed_verify_phase(n_acc, toks);
     // No redundant second cudaStreamSynchronize here (h_mtp_emb_buf_ is pinned;
@@ -7061,7 +7170,7 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens_sampled(
     std::memcpy(last_verify_row_decensor_, verify_row_decensor_think_, size_t(MAX_SPEC_K + 1) * sizeof(bool));
     last_verify_row_decensor_count_ = verify_row_decensor_count_;
 
-    cur_pos_ = base_pos + n_acc + 1;
+    set_cur_pos(base_pos + n_acc + 1);
     history_ids_.resize(size_t(cur_pos_));
     restore_committed_verify_phase(n_acc, toks);
     save_prefix_boundaries(base_pos, cur_pos_, old_ring_slot);
@@ -8770,7 +8879,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
 
     const int restored_tokens = n_blocks_restore * PREFIX_BLOCK_TOKENS;
     history_ids_.assign(tokens, tokens + restored_tokens);
-    cur_pos_ = restored_tokens;
+    set_cur_pos(restored_tokens);
     mtp_kv_pos_ = has_mtp() ? std::max(0, restored_tokens - 1) : 0;
     mtp_row0_valid_pos_ = -1;
     mtp_row0_valid_tok_ = -1;
@@ -8842,16 +8951,43 @@ void NemoChonkEngine::save_session(const std::string& path) const {
         std::filesystem::create_directories(p.parent_path());
     }
     const std::string tmp_path = path + ".tmp";
-    std::ofstream os(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!os) {
+    // Declare tmp_guard before fp_guard so FILE* closes before any unlink (required on Windows).
+    struct TmpFileGuard {
+        const std::string& path;
+        bool committed = false;
+        ~TmpFileGuard() noexcept {
+            if (!committed) {
+                std::error_code rm_ec;
+                std::filesystem::remove(path, rm_ec);
+            }
+        }
+    } tmp_guard{tmp_path};
+    auto file_closer = [](FILE* f) noexcept {
+        if (f) (void)std::fclose(f);
+    };
+    std::unique_ptr<FILE, decltype(file_closer)> fp_guard(std::fopen(tmp_path.c_str(), "wb"), file_closer);
+    if (!fp_guard) {
         throw std::runtime_error("NemoChonkEngine::save_session: failed to open " + tmp_path);
     }
+    FILE* fp = fp_guard.get();
+
+    const bool write_checksum = !disable_session_checksum_;
+    SessionChecksum128 cksum;
+    bool write_ok = true;
+    auto write_raw = [&](const void* ptr, size_t nbytes, bool hash_it) {
+        if (!write_ok || nbytes == 0) return;
+        if (std::fwrite(ptr, 1, nbytes, fp) != nbytes) {
+            write_ok = false;
+            return;
+        }
+        if (hash_it && write_checksum) cksum.update(ptr, nbytes);
+    };
 
     const bool save_i8_gdp = (statetier_int8_ && gdp_state_elems_ > 0 && d_gdp_state_q_ && d_gdp_state_s_);
     const bool save_k4v2   = (kv_mode_ == NemoChonkKvMode::K4V2);
 
     SessionHeader hdr{};
-    hdr.magic          = kSessionMagic;
+    hdr.magic          = write_checksum ? kSessionMagicV4 : kSessionMagic;
     hdr.version        = ((save_k4v2 ? 3u : 1u) + (save_i8_gdp ? 1u : 0u)) + (idx_int4_ ? 4u : 0u);
     hdr.dim            = uint32_t(cfg_.dim);
     hdr.num_blocks     = uint32_t(cfg_.num_blocks);
@@ -8869,18 +9005,18 @@ void NemoChonkEngine::save_session(const std::string& path) const {
     const Hash128 ah_save = active_adapter_state_hash();
     hdr.lora_hash_hi   = ah_save.hi;
     hdr.lora_hash_lo   = ah_save.lo;
-    os.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    // V4 trailer checksum covers the serialized SessionHeader plus all payload bytes.
+    write_raw(&hdr, sizeof(hdr), /*hash_it=*/true);
     if (hdr.history_len > 0) {
-        os.write(reinterpret_cast<const char*>(history_ids_.data()),
-                 std::streamsize(hdr.history_len * sizeof(int64_t)));
+        write_raw(history_ids_.data(), hdr.history_len * sizeof(int64_t), /*hash_it=*/true);
     }
 
     std::vector<uint8_t> tmp;
     auto write_dev = [&](const void* d_ptr, size_t nbytes) {
-        if (nbytes == 0) return;
+        if (!write_ok || nbytes == 0) return;
         tmp.resize(nbytes);
         HF_CUDA_CHECK(cudaMemcpy(tmp.data(), d_ptr, nbytes, cudaMemcpyDefault));
-        os.write(reinterpret_cast<const char*>(tmp.data()), std::streamsize(nbytes));
+        write_raw(tmp.data(), nbytes, /*hash_it=*/true);
     };
 
     if (save_i8_gdp) {
@@ -8899,8 +9035,7 @@ void NemoChonkEngine::save_session(const std::string& path) const {
         const size_t kv_used = size_t(cur_pos_) * dsa_kv_row_bytes_;
         for (int qo = 0; qo < cfg_.num_dsa_layers; ++qo) {
             if (dsa_kv_is_host_) {
-                os.write(reinterpret_cast<const char*>(h_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_),
-                         std::streamsize(kv_used));
+                write_raw(h_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_, kv_used, /*hash_it=*/true);
             } else {
                 write_dev(d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_, kv_used);
             }
@@ -8915,27 +9050,33 @@ void NemoChonkEngine::save_session(const std::string& path) const {
         write_dev(d_last_trunk_hidden_, size_t(cfg_.dim) * sizeof(float));
         if (mtp_kv_pos_ > 0) {
             if (dsa_kv_is_host_) {
-                os.write(reinterpret_cast<const char*>(h_mtp_kv_cache_),
-                         std::streamsize(size_t(mtp_kv_pos_) * dsa_kv_row_bytes_));
+                write_raw(h_mtp_kv_cache_, size_t(mtp_kv_pos_) * dsa_kv_row_bytes_, /*hash_it=*/true);
             } else {
                 write_dev(d_mtp_kv_cache_, size_t(mtp_kv_pos_) * dsa_kv_row_bytes_);
             }
             write_dev(d_mtp_idx_k_cache_, size_t(mtp_kv_pos_) * mtp_idx_k_row_bytes_);
         }
     }
-    os.write(reinterpret_cast<const char*>(h_logits_.data()),
-             std::streamsize(h_logits_.size() * sizeof(float)));
-    os.flush();
-    if (!os.good()) {
-        throw std::runtime_error("NemoChonkEngine::save_session: write failed for " + tmp_path);
+    write_raw(h_logits_.data(), h_logits_.size() * sizeof(float), /*hash_it=*/true);
+    if (write_checksum && write_ok) {
+        const Hash128 digest = cksum.finish();
+        SessionTrailer tr{};
+        tr.magic = kSessionTrailerMagic;
+        tr.payload_bytes = cksum.bytes_seen();
+        tr.hash_hi = digest.hi;
+        tr.hash_lo = digest.lo;
+        write_raw(&tr, sizeof(tr), /*hash_it=*/false);
     }
-    os.close();
+    if (!write_ok || !sync_and_close_file(fp_guard.release())) {
+        throw std::runtime_error("NemoChonkEngine::save_session: write/fsync failed for " + tmp_path);
+    }
 
     std::error_code ec;
     std::filesystem::rename(tmp_path, path, ec);
     if (ec) {
         throw std::runtime_error("NemoChonkEngine::save_session: rename failed: " + ec.message());
     }
+    tmp_guard.committed = true;
 }
 
 bool NemoChonkEngine::load_session(const std::string& path) {
@@ -8945,11 +9086,15 @@ bool NemoChonkEngine::load_session(const std::string& path) {
 
     SessionHeader hdr{};
     is.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    const bool has_trailer_v4 = (hdr.magic == kSessionMagicV4);
+    const bool has_trailer_v3 = (hdr.magic == kSessionMagicV3);
+    const bool has_trailer = has_trailer_v4 || has_trailer_v3;
+    const bool magic_ok = (hdr.magic == kSessionMagic || has_trailer);
     const bool file_idx_int4 = (hdr.version >= 5u && hdr.version <= 8u);
     const uint32_t base_ver  = file_idx_int4 ? (hdr.version - 4u) : hdr.version;
     const bool file_k4v2     = (base_ver == 3u || base_ver == 4u);
     const bool file_i8_gdp   = (base_ver == 2u || base_ver == 4u);
-    if (!is || hdr.magic != kSessionMagic || hdr.version < 1u || hdr.version > 8u ||
+    if (!is || !magic_ok || hdr.version < 1u || hdr.version > 8u ||
         file_idx_int4 != idx_int4_ ||
         file_k4v2 != (kv_mode_ == NemoChonkKvMode::K4V2) ||
         hdr.dim != uint32_t(cfg_.dim) ||
@@ -8970,6 +9115,42 @@ bool NemoChonkEngine::load_session(const std::string& path) {
         return false;
     }
 
+    // Verify checksum trailer (V4 covers SessionHeader + payload; V3 covers payload only)
+    // before writing anything to GPU/host KV memory.
+    std::streamoff file_size = 0;
+    if (has_trailer) {
+        is.seekg(0, std::ios::end);
+        file_size = is.tellg();
+        const std::streamoff min_size = static_cast<std::streamoff>(sizeof(SessionHeader) + sizeof(SessionTrailer));
+        if (file_size < min_size) return false;
+        const std::streamoff hash_start = has_trailer_v4 ? 0 : static_cast<std::streamoff>(sizeof(SessionHeader));
+        const uint64_t expected_hashed =
+            static_cast<uint64_t>(file_size - static_cast<std::streamoff>(sizeof(SessionTrailer)) - hash_start);
+        is.seekg(file_size - static_cast<std::streamoff>(sizeof(SessionTrailer)), std::ios::beg);
+        SessionTrailer tr{};
+        is.read(reinterpret_cast<char*>(&tr), sizeof(tr));
+        if (!is || tr.magic != kSessionTrailerMagic || tr.payload_bytes != expected_hashed) {
+            return false;
+        }
+        is.seekg(hash_start, std::ios::beg);
+        SessionChecksum128 cksum;
+        std::vector<uint8_t> buf(1u << 20);
+        uint64_t rem = expected_hashed;
+        while (rem > 0) {
+            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, buf.size()));
+            is.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk));
+            if (!is) return false;
+            cksum.update(buf.data(), chunk);
+            rem -= chunk;
+        }
+        const Hash128 got = cksum.finish();
+        if (got.hi != tr.hash_hi || got.lo != tr.hash_lo) {
+            return false;
+        }
+        is.clear();
+        is.seekg(static_cast<std::streamoff>(sizeof(SessionHeader)), std::ios::beg);
+    }
+
     std::vector<int64_t> hist(size_t(hdr.history_len));
     if (!hist.empty()) {
         is.read(reinterpret_cast<char*>(hist.data()), std::streamsize(hist.size() * sizeof(int64_t)));
@@ -8979,6 +9160,20 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     if (dsa_kv_is_host_) {
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
+
+    // Guarantee clean engine state if any subsequent read fails after touching GPU/host KV memory.
+    bool committed = false;
+    struct LoadResetGuard {
+        NemoChonkEngine& eng;
+        bool& ok;
+        ~LoadResetGuard() noexcept {
+            if (!ok) {
+                try {
+                    eng.reset_sequence();
+                } catch (...) {}
+            }
+        }
+    } reset_guard{*this, committed};
 
     std::vector<uint8_t> tmp;
     auto read_to_dev = [&](void* d_ptr, size_t nbytes) -> bool {
@@ -9061,9 +9256,20 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     std::vector<float> logits(size_t(cfg_.vocab_size));
     is.read(reinterpret_cast<char*>(logits.data()), std::streamsize(logits.size() * sizeof(float)));
     if (!is) return false;
+    // Reject truncated payloads or trailing garbage bytes.
+    if (has_trailer) {
+        const std::streamoff cur_off = is.tellg();
+        if (!is || cur_off != file_size - static_cast<std::streamoff>(sizeof(SessionTrailer))) {
+            return false;
+        }
+    } else {
+        if (is.peek() != std::char_traits<char>::eof()) {
+            return false;
+        }
+    }
 
     history_ids_ = std::move(hist);
-    cur_pos_ = hdr.cur_pos;
+    set_cur_pos(hdr.cur_pos);
     mtp_kv_pos_ = hdr.mtp_kv_pos;
     mtp_row0_valid_pos_ = -1;
     mtp_row0_valid_tok_ = -1;
@@ -9078,6 +9284,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     if (mtp_nanospec_.valid() && !history_ids_.empty()) {
         mtp_nanospec_.ingest_tokens(history_ids_.data(), static_cast<int>(history_ids_.size()), stream_);
     }
+    committed = true;
     return true;
 }
 

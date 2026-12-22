@@ -4,6 +4,8 @@
 
 Launch `megaslot-serve` and open `http://127.0.0.1:4481/` in any browser.
 
+> **LAN access (`--host 0.0.0.0`) & custom hostnames:** Requests addressed by IP literal (e.g. `http://192.168.1.42:4481/` or `http://[fe80::1]:4481/`) and matching same-origin browser calls work out of the box. For custom DNS/mDNS hostnames or cross-origin clients, set `MEGASLOT_ALLOWED_HOSTS` (e.g. `nas.local,megaslot.lan`) and/or `MEGASLOT_ALLOWED_ORIGINS` (e.g. `http://nas.local:4481`). Legacy `NEFON_ALLOWED_HOSTS` / `NEFON_ALLOWED_ORIGINS` fallbacks are supported.
+
 ---
 
 ## URL Modes & Bookmark Shortcuts

@@ -72,7 +72,10 @@ Run `./megaslot-serve` to see active non-default flags printed cleanly at startu
 | `MEGASLOT_NEMOCHONK_IDX_INT4` | *(auto)* | WHT-128 INT4 DSA indexer quantization (`1` = `1.84×` faster 64K prefill, `-135 MiB` VRAM) |
 | `MEGASLOT_NEMOCHONK_KV_HOST` | *(auto)* | Zero-copy pinned host-mapped DSA KV (`1` auto-enabled for `> 64K` context) |
 | `MEGASLOT_NEMOCHONK_EVICT_PLANNER` | `1` | Enable online `EVICT` cost-based speculative draft planner (supports `k=0` fallback on prose) |
-| `MEGASLOT_API_KEY` | *(off)* | Optional Bearer API key enforcing `Authorization: Bearer <key>` on `/v1/*` and `/api/*` (`/health` stays public; enables CORS preflight) |
+| `MEGASLOT_API_KEY` | *(off)* | Optional Bearer API key enforcing `Authorization: Bearer <key>` on `/v1/*` and `/api/*` (`/health`, `/`, and `/ui` stay public) |
+| `MEGASLOT_ALLOWED_HOSTS` | *(loopback + bind host)* | Comma-separated extra hostnames accepted in HTTP `Host` header (DNS-rebinding guard). On `--host 0.0.0.0` / `::`, any IPv4 or bracketed IPv6 literal `Host` is accepted automatically; add custom LAN/proxy hostnames here |
+| `MEGASLOT_ALLOWED_ORIGINS` | *(loopback + same-origin)* | Comma-separated extra exact browser `Origin` URLs echoed in `Access-Control-Allow-Origin` (same-origin requests matching a validated `Host` header are always allowed) |
+| `MEGASLOT_ALLOW_ANY_ORIGIN` | `0` | Emergency rollback switch (`1` restores permissive `Access-Control-Allow-Origin: *` and disables Host/Origin checks) |
 | `MEGASLOT_UI_LIVE_MONITOR` | `1` | Passive live session text capture for `/api/live-session` (`0` strips prompt/reasoning/content/tool-arg text while preserving numeric telemetry & circuit breakers) |
 | `MEGASLOT_LIVING_CORE_DIR` | `data/living_core` | Env equivalent of `--living-core-dir` |
 | `MEGASLOT_LIVING_CORE_READONLY` | `0` | Env equivalent of `--living-core-readonly` (`1` locks out `POST /v1/living-core/*` with HTTP `403`) |

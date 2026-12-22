@@ -550,6 +550,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_cpu PRIVATE nefon_core)
     add_test(NAME nemochonk_cpu COMMAND test_nemochonk_cpu)
 
+    # CPU-only Sprint A runtime hardening (streaming catch, TurnGate timeout, 32-worker pool,
+    # Host/Origin CORS, API key exemption, LiveSessionMonitor, attribution header, UI v4.1).
+    add_executable(test_sprint_a_hardening tests/test_sprint_a_hardening.cpp)
+    target_link_libraries(test_sprint_a_hardening PRIVATE nefon_core)
+    add_test(NAME sprint_a_hardening COMMAND test_sprint_a_hardening)
+
     # Phase 2B/3 unified 2-tier .clm sidecar (suffix-spec + counterfactual logit memory, CPU).
     add_executable(test_nemochonk_clm tests/test_nemochonk_clm.cpp)
     target_link_libraries(test_nemochonk_clm PRIVATE nefon_core)

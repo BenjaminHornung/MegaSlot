@@ -6430,7 +6430,8 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
   if (need_apply_ranges) { apply_ranges(req, res, content_type, boundary); }
 
   // Prepare additional headers
-  if (close_connection || req.get_header_value("Connection") == "close") {
+  if (close_connection || req.get_header_value("Connection") == "close" ||
+      res.get_header_value("Connection") == "close") {
     res.set_header("Connection", "close");
   } else {
     std::string s = "timeout=";
@@ -7068,7 +7069,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     Headers dummy;
     detail::read_headers(strm, dummy);
     res.status = StatusCode::InternalServerError_500;
-    return write_response(strm, close_connection, req, res);
+    connection_closed = true;
+    return write_response(strm, /*close_connection=*/true, req, res);
   }
 #endif
 #endif
@@ -7078,14 +7080,16 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     Headers dummy;
     detail::read_headers(strm, dummy);
     res.status = StatusCode::UriTooLong_414;
-    return write_response(strm, close_connection, req, res);
+    connection_closed = true;
+    return write_response(strm, /*close_connection=*/true, req, res);
   }
 
   // Request line and headers
   if (!parse_request_line(line_reader.ptr(), req) ||
       !detail::read_headers(strm, req.headers)) {
     res.status = StatusCode::BadRequest_400;
-    return write_response(strm, close_connection, req, res);
+    connection_closed = true;
+    return write_response(strm, /*close_connection=*/true, req, res);
   }
 
   if (req.get_header_value("Connection") == "close") {
@@ -7112,7 +7116,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     const auto &range_header_value = req.get_header_value("Range");
     if (!detail::parse_range_header(range_header_value, req.ranges)) {
       res.status = StatusCode::RangeNotSatisfiable_416;
-      return write_response(strm, close_connection, req, res);
+      connection_closed = true;
+      return write_response(strm, /*close_connection=*/true, req, res);
     }
   }
 
@@ -7182,7 +7187,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       res.content_length_ = 0;
       res.content_provider_ = nullptr;
       res.status = StatusCode::RangeNotSatisfiable_416;
-      return write_response(strm, close_connection, req, res);
+      connection_closed = true;
+      return write_response(strm, /*close_connection=*/true, req, res);
     }
 
     // Serve file content by using a content provider
@@ -7211,10 +7217,18 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
           });
     }
 
+    if (res.get_header_value("Connection") == "close") {
+      connection_closed = true;
+      close_connection = true;
+    }
     return write_response_with_content(strm, close_connection, req, res);
   } else {
     if (res.status == -1) { res.status = StatusCode::NotFound_404; }
 
+    if (res.get_header_value("Connection") == "close") {
+      connection_closed = true;
+      close_connection = true;
+    }
     return write_response(strm, close_connection, req, res);
   }
 }

@@ -138,6 +138,7 @@ static void test_live_session_monitor() {
         uint64_t sq2 = m3.begin_turn(bi);
         m3.append_stream_delta(sq2, "still thinking...", "", 5000, 0);
         check(m3.to_json(0, 5000)["circuit_breakers"]["loop_warn"]["status"] == "warn", "loop_warn unclosed think");
+        m3.finish_turn(sq2, "stop", 10.0, 50.0, 5000, 5000, 0, 0);
 
         std::string rep;
         for (int i = 0; i < 8; ++i) rep += "Repeating the exact same sentence over and over again!\n";
@@ -193,6 +194,53 @@ static void test_live_session_monitor() {
     });
     auto inc = LiveSessionMonitor::extract_incoming_tools(msgs);
     check(inc.size() == 1 && inc[0].name == "grep_search" && inc[0].count == 1, "extract_incoming_tools OpenAI");
+
+    // 10. Real-time live prefill speed / progress % / ETA & live spec_accept_pct during decode
+    {
+        LiveSessionMonitor lm;
+        LiveSessionMonitor::BeginTurnInfo bi;
+        bi.client = "pi";
+        bi.endpoint = "/v1/messages";
+        bi.prompt_tokens = 250000;
+        const uint64_t sq = lm.begin_turn(bi);
+        const int64_t start_10s_ago = LiveSessionMonitor::now_ms() - 10000;
+        lm.mark_prefill_base(sq, 50000, start_10s_ago); // 200K remaining to prefill
+        auto jp = lm.to_json(0, 100000); // 50K done out of 200K in ~10s -> ~5000 tok/s, 25%, ~30s ETA
+        const auto& cur = jp["current"];
+        check(cur["phase"] == "prefill", "live prefill phase == prefill");
+        check(cur["prefill_base_pos"] == 50000, "prefill_base_pos == 50000");
+        check(cur["prefill_total_toks"] == 200000, "prefill_total_toks == 200000");
+        check(cur["prefill_done_toks"] == 50000, "prefill_done_toks == 50000");
+        check(cur["prefill_pct"].get<double>() >= 24.9 && cur["prefill_pct"].get<double>() <= 25.1, "prefill_pct ~25%");
+        check(cur["live_prefill_tps"].get<double>() > 1000.0, "live_prefill_tps > 1000 tok/s");
+        check(cur["prefill_eta_s"].get<double>() > 10.0, "prefill_eta_s positive");
+
+        // Live spec_accept_pct update via append_stream_delta and StreamBatch::push_spec
+        lm.mark_prefill_done(sq, 50000, 40000.0, true);
+        lm.append_stream_delta(sq, "think", "", 2, 0, /*n_spec_verified=*/10, /*n_spec_accepted=*/7);
+        auto jd1 = lm.to_json(0, 250002);
+        check(jd1["current"]["spec_verified"] == 10 && jd1["current"]["spec_accepted"] == 7, "live spec counts recorded");
+        check(jd1["current"]["spec_accept_pct"].get<double>() >= 69.9 && jd1["current"]["spec_accept_pct"].get<double>() <= 70.1,
+              "live spec_accept_pct ~70%");
+
+        LiveSessionMonitor::StreamBatch sb(&lm, sq);
+        sb.push_spec(10, 9, /*force=*/true);
+        auto jd2 = lm.to_json(0, 250011);
+        check(jd2["current"]["spec_verified"] == 20 && jd2["current"]["spec_accepted"] == 16, "StreamBatch::push_spec accumulated");
+        check(jd2["current"]["spec_accept_pct"].get<double>() >= 79.9 && jd2["current"]["spec_accept_pct"].get<double>() <= 80.1,
+              "StreamBatch::push_spec updated spec_accept_pct ~80%");
+
+        // LiveTelemetry::active_json live prefill check
+        hf::LiveTelemetry tel;
+        tel.begin_prefill(7, true, 100000);
+        tel.set_prefill_base(20000, 100000, hf::LiveTelemetry::now_ms() - 4000); // 80K remaining, 4s elapsed
+        auto act = tel.active_json(40000); // 20K done -> 25%, ~5000 tok/s, ~12s ETA
+        check(act["phase"] == "prefill", "LiveTelemetry active phase == prefill");
+        check(act["prefill_done_toks"] == 20000, "LiveTelemetry prefill_done_toks == 20000");
+        check(act["prefill_pct"].get<double>() >= 24.9 && act["prefill_pct"].get<double>() <= 25.1, "LiveTelemetry prefill_pct ~25%");
+        check(act["live_prefill_tps"].get<double>() > 1000.0, "LiveTelemetry live_prefill_tps > 1000");
+        check(act["prefill_eta_s"].get<double>() > 5.0, "LiveTelemetry prefill_eta_s > 5s");
+    }
 
     std::printf("PASS: test_live_session_monitor\n");
 }
@@ -308,6 +356,19 @@ static void test_web_ui_html() {
     check(html.find("/api/live-session") != std::string_view::npos, "live-session endpoint wired");
     check(html.find("/api/decensor") != std::string_view::npos, "decensor endpoint wired");
     check(html.find("decensor-dip-row") != std::string_view::npos, "main-page decensor DIP switch present");
+    check(html.find("slot0-opsdc-bar") != std::string_view::npos, "Slot 0 OPSDC bar present");
+    check(html.find("MemCard V2.5") != std::string_view::npos, "MemCard V2.5 label present");
+    check(html.find("Late-Blocks") != std::string_view::npos, "Late-Blocks-Only local preset present");
+    check(html.find("CLAUDE_CODE_ATTRIBUTION_HEADER") != std::string_view::npos, "CLAUDE_CODE_ATTRIBUTION_HEADER in snippet");
+    check(html.find("OFF (Unlim.)") != std::string_view::npos, "OFF (Unlim.) budget label present");
+    check(html.find("SAME-ORIGIN") != std::string_view::npos, "honest SAME-ORIGIN CORS readout present");
+    check(html.find("btn-scale-toggle") != std::string_view::npos, "UI scale topbar toggle present");
+    check(html.find("applyUiScale") != std::string_view::npos, "applyUiScale present");
+    check(html.find("PREFILLING") != std::string_view::npos, "PREFILLING indicator present");
+    check(html.find("live_prefill_tps") != std::string_view::npos, "live_prefill_tps wired in UI");
+    check(html.find("prefill_eta_s") != std::string_view::npos, "prefill_eta_s wired in UI");
+    check(html.find("837 MiB") == std::string_view::npos, "no killed XL 837 MiB text");
+    check(html.find("6 GiB") == std::string_view::npos, "no killed 6 GiB cartridge slab text");
     check(html.find("/v1/living-core/status") != std::string_view::npos, "living-core status wired");
     check(html.find("DEMO PREVIEW") != std::string_view::npos, "DEMO PREVIEW toggle present");
     check(html.find(")MS_UI_") == std::string_view::npos, "no raw-string delimiter leak");

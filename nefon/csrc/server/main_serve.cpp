@@ -29,6 +29,8 @@
 #if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#include <windows.h>
 #endif
 #if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
 #include <hip/hip_runtime.h>
@@ -260,6 +262,35 @@ int main(int argc, char** argv) {
                     nopt.prefix_ring_ram_mib = std::max<size_t>(
                         64ULL, static_cast<size_t>(total_gib * (1.0 - kv_frac) * 1024.0));
                 }
+            } else {
+                uint64_t host_ram_bytes = 0;
+#if defined(_WIN32)
+                MEMORYSTATUSEX msx{};
+                msx.dwLength = sizeof(msx);
+                if (GlobalMemoryStatusEx(&msx)) host_ram_bytes = static_cast<uint64_t>(msx.ullTotalPhys);
+#else
+                const long pages = ::sysconf(_SC_PHYS_PAGES);
+                const long page_sz = ::sysconf(_SC_PAGE_SIZE);
+                if (pages > 0 && page_sz > 0) {
+                    host_ram_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
+                }
+#endif
+                if (const char* env_st = hf::env::get("NEFON_DEFAULT_PREFIX_STATE_MIB"); env_st && env_st[0] != '\0') {
+                    char* end = nullptr;
+                    const long mib = std::strtol(env_st, &end, 10);
+                    if (end != env_st && mib >= 0) {
+                        nopt.prefix_ring_ram_mib = static_cast<size_t>(mib);
+                    }
+                } else if (host_ram_bytes >= (32ULL << 30)) {
+                    nopt.prefix_ring_ram_mib = 3072; // 3 GiB (~240 checkpoints) when host RAM >= 32 GiB
+                } else {
+                    nopt.prefix_ring_ram_mib = 512;
+                }
+                std::fprintf(stderr,
+                    "[nemochonk] Default prefix state budget: %zu MiB (host RAM: %.1f GiB)\n",
+                    nopt.prefix_ring_ram_mib,
+                    double(host_ram_bytes) / (1024.0 * 1024.0 * 1024.0));
+                std::fflush(stderr);
             }
             if (!opt.draft_vocab_file.empty()) {
                 std::fprintf(stderr,
@@ -270,6 +301,9 @@ int main(int argc, char** argv) {
             }
             if (!opt.ecfg.prefix_spill_dir.empty()) {
                 nopt.prefix_disk_spill_dir = opt.ecfg.prefix_spill_dir;
+                if (opt.ecfg.prefix_spill_gib > 0) {
+                    nopt.prefix_disk_spill_gib = static_cast<float>(opt.ecfg.prefix_spill_gib);
+                }
             }
             engine.init(opt.model_dir, nopt);
 

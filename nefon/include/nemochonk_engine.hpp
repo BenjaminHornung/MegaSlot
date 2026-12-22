@@ -18,6 +18,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -58,6 +59,7 @@ struct NemoChonkInitOptions {
     int verify_k_max = 0; // 0 = auto (NEFON_VERIFY_K_MAX or mtp_draft_k, safe for 100% MoE VRAM residency); 1..MAX_SPEC_K
     int cpu_threads = 0;
     std::string prefix_disk_spill_dir;
+    float prefix_disk_spill_gib = 0.0f; // 0 = auto max(4 GiB, 4 * kv_budget)
     size_t prefix_ring_ram_mib = 512;
     float prefix_kv_budget_gb = 4.0f;
     std::string lora_dir;
@@ -165,9 +167,23 @@ public:
     bool save_hot_file(const std::string& path = {}) const { return moe_pool_.save_hot_file(path); }
     bool has_lora() const { return has_lora_; }
     bool has_runtime_lora() const noexcept { return has_runtime_lora_; }
+    struct ActiveLoRASnapshot {
+        std::string name;
+        LoRAPhaseGate phase = LoRAPhaseGate::All;
+    };
     bool set_active_runtime_lora(const std::string& name, int phase_override = -1);
-    const std::string& active_runtime_lora_name() const noexcept { return active_runtime_lora_name_; }
-    LoRAPhaseGate active_runtime_lora_phase_gate() const noexcept { return active_runtime_lora_phase_gate_; }
+    std::string active_runtime_lora_name() const {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return active_runtime_lora_name_;
+    }
+    LoRAPhaseGate active_runtime_lora_phase_gate() const noexcept {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return active_runtime_lora_phase_gate_;
+    }
+    ActiveLoRASnapshot active_runtime_lora_snapshot() const {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return ActiveLoRASnapshot{active_runtime_lora_name_, active_runtime_lora_phase_gate_};
+    }
     const std::vector<std::string>& runtime_lora_names() const noexcept { return runtime_lora_names_; }
     const std::vector<LoRAPhaseGate>& runtime_lora_phase_gates() const noexcept { return runtime_lora_phase_gates_; }
     LoRAPhaseGate runtime_lora_phase_gate(const std::string& name) const noexcept;
@@ -639,6 +655,7 @@ private:
     int64_t phase_eos_id_ = -1;
     int runtime_lora_num_slots_ = 0;
     int runtime_lora_max_rank_ = 0;
+    mutable std::mutex active_lora_mtx_;
     int active_runtime_lora_idx_ = 0;
     LoRAPhaseGate active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
     std::string active_runtime_lora_name_;
@@ -646,6 +663,8 @@ private:
     Hash128 active_prefix_adapter_hash_{};
     Hash128 last_prefix_adapter_hash_{};
     size_t runtime_lora_vram_bytes_ = 0;
+    bool disable_sb_kv_prefetch_fix_ = false;
+    bool disable_session_checksum_ = false;
     StaticGpuArena arena_;
     NemoChonkMoePool moe_pool_;
 
@@ -659,6 +678,11 @@ private:
     int max_chunk_ = 512;
     int moe_super_batch_ = 0;
     int cur_pos_ = 0;
+    std::atomic<int> cur_pos_atomic_{0};
+    void set_cur_pos(int p) noexcept {
+        cur_pos_ = p;
+        cur_pos_atomic_.store(p, std::memory_order_relaxed);
+    }
     int mtp_kv_pos_ = 0;
     int mtp_draft_k_ = 3;
     int verify_k_max_ = 3;
