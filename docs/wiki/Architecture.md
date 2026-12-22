@@ -41,6 +41,21 @@ The official `NemoChonk-Nano-95B-A7B-Preview` checkpoint is `177.31 GiB` in BF16
 
 ---
 
+## 2.5 Native Half-Bit EXL3 (`1.5 / 2.5 / 3.5 bpw`, `mul1`) & `v0.5.1` Kernel Sync
+
+MegaSlot natively supports **Half-Bit EXL3 (`K_BITS = 15 / 25 / 35` -> `1.5 / 2.5 / 3.5 bpw`, `mul1` codebook)** across both core EXL3 dense GEMMs and NemoChonk-95B MoE pools (`exl3_format.hpp`, `mcg_codebook.cuh`, `gemm_trellis_prefill.cu`, `moe_trellis_verify.cu`, `nemochonk_moe_pool.cu`):
+
+| Format | Code (`K_BITS`) | Tile Geometry (`16×16`) | Verified Silicon Parity (`RX 7900 XTX`, `gfx1100`) |
+| :--- | :---: | :---: | :--- |
+| **`1.5 bpw`** | `15` | `24 uint16` (`48 B / tile`, `KA=1`, `3 bits/pair`) | Bit-exact tile (`0` mismatches), dense & MoE `cos >= 0.9999999` |
+| **`2.5 bpw`** | `25` | `40 uint16` (`80 B / tile`, `KA=2`, `5 bits/pair`) | Bit-exact tile (`0` mismatches), uniform `2.5` & mixed `2.5/3.0` + narrowed MoE `cos >= 0.9999999` |
+| **`3.5 bpw`** | `35` | `56 uint16` (`112 B / tile`, `KA=3`, `7 bits/pair`) | Bit-exact tile (`0` mismatches), dense & MoE `cos >= 0.9999999` |
+
+- Verified by **`test_exl3_half_bit_parity`** (`63/63 PASS` on RX 7900 XTX, covering `M=1,4,7,32,64`, `NT=0/1`, uniform & mixed `2.5/3.0` + narrowed MoE, plus strict `.mcg` non-`mul1` rejection).
+- Paired with upstream `v0.5.1` runtime improvements: `K_BITS=4` RDNA3 WMMA 4× unroll (`lgkmcnt(0)`), `SiLU*up` fusion, **Double-Buffered `SafetensorsLoader`** (`-4.2%` to `-6.0%` faster model boot), atomic `SignalWatcher` graceful 2s shutdown, and optional `MEGASLOT_API_KEY` Bearer auth + CORS.
+
+---
+
 ## 3. NemoChonk-95B Hybrid Trunk (`32 × GDP-H3` + `8 × NoPE-DSA`)
 
 NemoChonk-95B interleaves two sequence-mixing mechanisms across 40 blocks (`72` sublayers):
@@ -49,8 +64,14 @@ NemoChonk-95B interleaves two sequence-mixing mechanisms across 40 blocks (`72` 
 
 ---
 
-## 4. Opt-in Runtime Steering & Adapters
+## 4. Strict 2-Slot Cartridges, Steering & Embedded Console APIs
 
+- **Strict 2-Slot Runtime LoRA (`--lora-runtime`):** Separates persistent general reasoning improvement from on-demand domain skills with zero base weight mutation:
+  - **Slot 1 (`Always-On`, `~15–30 MiB` BF16):** `Δ_t` Pure Thinking (`Core_t = Core_0 + Δ_t`, trained fresh from frozen `Core_0` + `40%` Anchor-Replay to prevent cumulative forgetting).
+  - **Slot 2 (`On-Demand Auto-Routed`, `~15 MiB` BF16):** Modular domain cartridges (Software/Agentic, Pure UI, Pure 3D) with selective `think`/`answer`/`all` phase gating and full fused-FFN speed whenever inactive.
 - **Conditional Runtime Decensoring (`--decensor`):** Loads a tiny `288 KiB` rank-2 directional steering map across `12/40` hotspot blocks (orthogonalized against prose PCs), with independent `--decensor-strength`, `--decensor-think-strength`, and `--decensor-answer-strength` controls. Zero cost when disabled.
-- **Phase-Gated Runtime LoRA (`--lora-runtime`):** Supports attaching lightweight adapters selectively to `think`, `answer`, or `all` phases while restoring full fused-FFN speed whenever inactive.
-- **API Compatibility:** Native **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) endpoints plus `/health`, `/api/stats`, `/metrics` (Prometheus), and an embedded Web UI at `GET /`.
+- **Live Observability & Living Core (`LiveSessionMonitor` + `LivingCoreApi`):**
+  - `GET /` serves the zero-dependency **4-Tab SNES Studio Console Web UI (`v4`)** (`/?mode=monitor2`, `/?tab=living`, `/?tab=settings`, `/?demo=1`) — see [Retro Console Web UI](Retro-Console-Web-UI.md).
+  - `GET /api/live-session` streams passive `pi`/Claude Code/Cursor turns and 4 drift circuit breakers (`PREFIX_BUST`, `CTX_ROT`, `MTP_COLLAPSE`, `LOOP_WARN`) via lock-free hot-path batching (`MEGASLOT_UI_LIVE_MONITOR=0` strips text).
+  - `GET /v1/living-core/status` & `POST /v1/living-core/*` aggregate external JSON telemetry and queue validated commands atomically to `pending_action.json` (zero `fork()`/`system()`, lockable via `--living-core-readonly`).
+- **API Compatibility:** Native **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) endpoints plus `/health`, `/api/stats`, `/v1/clm/stats`, and `/metrics` (Prometheus).

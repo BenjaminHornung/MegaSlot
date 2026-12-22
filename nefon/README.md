@@ -1,10 +1,10 @@
 # MegaSlot Engine (`megaslot-serve`, formerly Nefon)
 
-Standalone C++20 inference server for **NemoChonk-Nano-95B-A7B (`EXL3-v5` / `MXFP4`)**, **Qwen4-35B-A3B (`EXL3 4.0bpw`)**, **Qwen3.8-Flash-Next 176B (`GGUF`)**, and **Inkling-2-Mini** on a single 24 GB+ AMD (ROCm/HIP) or NVIDIA (CUDA) GPU. Zero Python at runtime.
+Standalone C++20 inference server for **NemoChonk-Nano-95B-A7B (`EXL3-v5` / Half-Bit `1.5/2.5/3.5 bpw` / `MXFP4`)**, **Qwen4-35B-A3B (`EXL3 4.0bpw`)**, **Qwen3.8-Flash-Next 176B (`GGUF`)**, and **Inkling-2-Mini** on a single 24 GB+ AMD (ROCm/HIP) or NVIDIA (CUDA) GPU. Zero Python at runtime.
 
-Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary. See the full **[MegaSlot Wiki](../docs/wiki/Home.md)** for architecture deep-dives, `TurboChip` speculative decoding, 256K context guides, and RX 7900 XTX benchmarks.
+Exposes **OpenAI-compatible** (`/v1/chat/completions`), native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`), live session observability (`/api/live-session`), Living Core status/action APIs (`/v1/living-core/*`), and an embedded **4-Tab Retro SNES Studio Console Web UI (`v4`)** directly from a single binary. See the full **[MegaSlot Wiki](../docs/wiki/Home.md)** and **[Retro Console Web UI Guide](../docs/wiki/Retro-Console-Web-UI.md)** for architecture deep-dives, `TurboChip` speculative decoding, 256K context guides, and RX 7900 XTX benchmarks.
 
-Runtime environment switches accept `MEGASLOT_*` as the primary spelling and keep a transparent `NEFON_*` fallback for existing scripts and notebooks (`MEGASLOT_*` wins when both are set).
+Runtime environment switches accept `MEGASLOT_*` as the primary spelling and keep a transparent `NEFON_*` fallback for existing scripts and notebooks (`MEGASLOT_*` wins when both are set). Optional Bearer authentication (`MEGASLOT_API_KEY` / `NEFON_API_KEY`) and CORS are supported natively.
 
 ## Where to Get the Models
 
@@ -152,7 +152,9 @@ CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
 | `--clm-spec` / `--no-clm-spec` | *(auto)* | Explicitly enable or disable `.clm` speculative proposals |
 | `--decensor <path.safetensors>` | *(off)* | Opt-in conditional runtime steering map for NemoChonk (`--decensor-strength`, `--decensor-think-strength`, `--decensor-answer-strength`) |
 | `--dsa-kv-host` / `--no-dsa-kv-host` | *(auto)* | Force-enable/disable Phase-4A zero-copy host-mapped DSA KV (auto-on for `> 64K` context) |
-| `--lora-runtime <spec>` | *(off)* | NemoChonk phase-gated runtime LoRA registry (`name=dir[:scale],...`) |
+| `--lora-runtime <spec>` | *(off)* | NemoChonk phase-gated runtime LoRA registry (`name=dir[:scale][:phase=all\|think\|answer],...`) |
+| `--living-core-dir <dir>` | `data/living_core` | Directory for Living Core status JSONs (`training_live_status.json`, `staging_status.json`, `canary_report.json`) and atomic `pending_action.json` queue (`MEGASLOT_LIVING_CORE_DIR`) |
+| `--living-core-readonly` | *(off)* | Lock out all `POST /v1/living-core/*` action endpoints with HTTP `403` (`MEGASLOT_LIVING_CORE_READONLY=1`) |
 | `--no-ngram-draft` | *(enabled)* | Disable n-gram speculative lookahead drafting |
 | `--lora <dir>` | *(off)* | Optional Hugging Face PEFT QSA LoRA / rsLoRA adapter directory (`F32`/`F16`/`BF16`, rank `1..128`) |
 | `--lora-scale <float>` | `1.0` | Scaling multiplier for `--lora` (range `[0.0, 8.0]`) |
@@ -285,9 +287,17 @@ With session resume on, a small unrelated request (title generation, prediction;
 
 ## API Endpoints
 
-- `GET /` — Built-in Web UI chat interface
+- `GET /` — Embedded **4-Tab Retro SNES Studio Console Web UI (`v4`)**:
+  - `/?mode=monitor2` — Dedicated 2nd-screen `pi` / Claude Code observability cockpit
+  - `/?tab=living` — Standalone Local (`RX 7900 XTX`, `0 €`) + optional Remote GPU (`G4` / `SSH`) Living Core workbench
+  - `/?tab=settings` — Live runtime readouts & copy-paste `pi` / Claude Code / `curl` config snippets
+  - `/?demo=1` — Sample telemetry preview mode
 - `GET /health` — Server status, VRAM arena usage, active adapters (`lora_enabled`, `lora_rank`, `lora_vram_mib`), and context capacity
 - `GET /api/stats` — Live JSON telemetry (prefix ring hits/restores, tail snapshots, speculative stats, LoRA status)
+- `GET /api/live-session` — Bounded, thread-safe passive external-client observer (`pi`, Claude Code, Cursor, API) with live `[THINK]`/tool streaming & 4 drift circuit breakers (`PREFIX_BUST`, `CTX_ROT`, `MTP_COLLAPSE`, `LOOP_WARN`; set `MEGASLOT_UI_LIVE_MONITOR=0` to strip prompt/output text while keeping numeric telemetry)
+- `GET /v1/clm/stats` — Active `.clm` hot/cold path and hit-rate telemetry
+- `GET /v1/living-core/status` — Graceful Living Core status aggregator (`training_live_status.json`, `staging_status.json`, `canary_report.json`, `cycle_history.json`, `memcard_status.json`, `pending_action.json` + live engine snapshot)
+- `POST /v1/living-core/{harvest,train-start,remote-stop,prepare-bundle,rollback}` — Strictly validated atomic `pending_action.json` command queue (zero `fork()`/`system()`; disabled with HTTP `403` under `--living-core-readonly`)
 - `GET /metrics` — Prometheus text metrics
 - `GET /v1/models` — Available model metadata
 - `POST /v1/chat/completions` — OpenAI Chat Completions API (streaming SSE and non-streaming, `reasoning_effort` / `enable_thinking`, function `tools`)

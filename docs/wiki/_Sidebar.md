@@ -1,6 +1,7 @@
 ### MegaSlot Wiki
 
 - **[Home](Home)**
+- **[Retro Console Web UI (v4)](Retro-Console-Web-UI)**
 - **[Architecture](Architecture)**
 
 **Quickstarts**

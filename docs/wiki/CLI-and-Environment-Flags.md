@@ -51,7 +51,9 @@ Environment variables accept **`MEGASLOT_*`** as the primary prefix and transpar
 | `--decensor <map.safetensors>` | *(off)* | Opt-in conditional runtime steering map (`nemochonk_decensor_map.safetensors`, `288 KiB` VRAM) |
 | `--decensor-strength <0..10>` | `1.0` | Global steering scale (override per phase with `--decensor-think-strength` / `--decensor-answer-strength`) |
 | `--lora <dir>` / `--lora-scale <f>` | *(off)* | PEFT LoRA adapter (Qwen4 QSA/Shared-Expert) |
-| `--lora-runtime <name=dir[:scale]>` | *(off)* | NemoChonk phase-gated runtime LoRA registry |
+| `--lora-runtime <name=dir[:scale]>` | *(off)* | NemoChonk phase-gated runtime LoRA registry (`[:phase=all\|think\|answer]`, repeatable) |
+| `--living-core-dir <dir>` | `data/living_core` | Directory for Living Core status JSONs and atomic `pending_action.json` command queue |
+| `--living-core-readonly` | *(off)* | Reject all `POST /v1/living-core/*` actions with HTTP `403` |
 | `--prefill-profile <name>` | `default` | Qwen4 PHOTON preset: `default`, `lossless`, `photon-dsa`, `photon-dsa-fast` |
 | `--max-batch <1..8>` | `1` | Continuous batching slots (Qwen4 / Inkling-2) |
 
@@ -70,3 +72,25 @@ Run `./megaslot-serve` to see active non-default flags printed cleanly at startu
 | `MEGASLOT_NEMOCHONK_IDX_INT4` | *(auto)* | WHT-128 INT4 DSA indexer quantization (`1` = `1.84×` faster 64K prefill, `-135 MiB` VRAM) |
 | `MEGASLOT_NEMOCHONK_KV_HOST` | *(auto)* | Zero-copy pinned host-mapped DSA KV (`1` auto-enabled for `> 64K` context) |
 | `MEGASLOT_NEMOCHONK_EVICT_PLANNER` | `1` | Enable online `EVICT` cost-based speculative draft planner (supports `k=0` fallback on prose) |
+| `MEGASLOT_API_KEY` | *(off)* | Optional Bearer API key enforcing `Authorization: Bearer <key>` on `/v1/*` and `/api/*` (`/health` stays public; enables CORS preflight) |
+| `MEGASLOT_UI_LIVE_MONITOR` | `1` | Passive live session text capture for `/api/live-session` (`0` strips prompt/reasoning/content/tool-arg text while preserving numeric telemetry & circuit breakers) |
+| `MEGASLOT_LIVING_CORE_DIR` | `data/living_core` | Env equivalent of `--living-core-dir` |
+| `MEGASLOT_LIVING_CORE_READONLY` | `0` | Env equivalent of `--living-core-readonly` (`1` locks out `POST /v1/living-core/*` with HTTP `403`) |
+
+---
+
+## 5. HTTP Endpoints Summary
+
+| Route | Method | Description |
+| :--- | :---: | :--- |
+| `/` | `GET` | Embedded **4-Tab SNES Studio Console Web UI (`v4`)** (`/?mode=monitor2`, `/?tab=living`, `/?tab=settings`, `/?demo=1`) |
+| `/health` | `GET` | Server readiness, VRAM arena & context metadata (always unauthenticated) |
+| `/api/stats` | `GET` | Live JSON server telemetry (VRAM, prefix cache, speculative stats, runtime LoRAs) |
+| `/api/live-session` | `GET` | Bounded live external-client session stream (`pi`, Claude Code, Cursor) + 4 drift circuit breakers |
+| `/v1/clm/stats` | `GET` | Active `.clm` hot/cold file paths and hit statistics |
+| `/v1/living-core/status` | `GET` | Living Core JSON status aggregator + live engine snapshot |
+| `/v1/living-core/{harvest,train-start,remote-stop,prepare-bundle,rollback}` | `POST` | Validated atomic `pending_action.json` action queue (disabled under `--living-core-readonly`) |
+| `/metrics` | `GET` | Prometheus text metrics |
+| `/v1/models` | `GET` | OpenAI-compatible model listing |
+| `/v1/chat/completions` | `POST` | OpenAI Chat Completions API (streaming SSE + non-streaming, `reasoning_effort`, `tools`) |
+| `/v1/messages`, `/v1/messages/count_tokens` | `POST` | Native Anthropic Messages API & exact token counter (drop-in for Claude Code & `pi`) |
