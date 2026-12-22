@@ -1090,9 +1090,16 @@ inline void register_web_tool_routes(
         }
         const std::string url = body.value("url", "");
         size_t max_chars = 12000;
-        if (body.contains("max_chars") && body["max_chars"].is_number_integer()) {
-            int mc = body["max_chars"].get<int>();
-            max_chars = static_cast<size_t>(std::clamp(mc, 500, 32000));
+        if (body.contains("max_chars")) {
+            int mc = 0;
+            if (body["max_chars"].is_number_integer()) {
+                mc = body["max_chars"].get<int>();
+            } else if (body["max_chars"].is_string()) {
+                try { mc = std::stoi(body["max_chars"].get<std::string>()); } catch (...) { mc = 0; }
+            }
+            if (mc > 0) {
+                max_chars = static_cast<size_t>(std::clamp(mc, 500, 65536));
+            }
         }
 
         auto fetched = http_get_url(url);
