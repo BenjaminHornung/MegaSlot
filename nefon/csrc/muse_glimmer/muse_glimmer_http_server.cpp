@@ -606,8 +606,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     }
 
     const auto& hist = engine_.history_ids();
+    const size_t prev_hist_size = hist.size();
     size_t lcp = 0;
-    const size_t max_lcp = std::min(hist.size(), prompt_ids.size());
+    const size_t max_lcp = std::min(prev_hist_size, prompt_ids.size());
     while (lcp < max_lcp && hist[lcp] == prompt_ids[lcp]) {
         ++lcp;
     }
@@ -655,7 +656,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     }
     if (!no_cache) {
         res.prefix_miss_reason = hf::classify_prefix_miss_reason(
-            hist.size(), raw_lcp, res.prefix_hit, swa_clamped, photon_cleared, reuse_failed,
+            prev_hist_size, raw_lcp, res.prefix_hit, swa_clamped, photon_cleared, reuse_failed,
             session_switched_.load(std::memory_order_relaxed));
     }
     if (const char* pd = std::getenv("NEFON_PREFIX_DIFF_LOG"); pd && pd[0] != '\0' && std::atoi(pd) != 0) {
@@ -1335,7 +1336,7 @@ void MuseGlimmerHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"model_id", cfg_.model_id},
-            {"kv_cache", engine_.kv_cache_int8() ? "int8" : "fp16"},
+            {"kv_cache", engine_.use_kvarn_global() ? "kvarn-k4v4" : (engine_.kv_cache_int8() ? "int8" : "fp16")},
             {"max_seq_len", engine_.max_seq_len()},
             {"max_batch_slots", engine_.max_batch_slots()},
             {"global_kv_tokens", engine_.total_kv_capacity_tokens()},
