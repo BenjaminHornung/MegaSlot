@@ -585,12 +585,12 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         d_x_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * size_t(max_act), "mg_xbf16", 256);
         d_y_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * size_t(max_act), "mg_ybf16", 256);
         d_w_bf16_   = arena_.alloc_typed<__nv_bfloat16>(w_bf16_elems_, "mg_wbf16", 256);
-        d_x_i8_     = arena_.alloc_typed<int8_t>(16ULL * size_t(max_act), "mg_xi8", 256);
-        d_y_i8_     = arena_.alloc_typed<int8_t>(16ULL * size_t(max_act), "mg_yi8", 256);
-        d_x_scale_  = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_xs", 256);
-        d_x_sum_    = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_xsum", 256);
-        d_y_scale_  = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_ys", 256);
-        d_y_sum_    = arena_.alloc_typed<float>(16ULL * size_t(max_act / 32 + 1), "mg_ysum", 256);
+        d_x_i8_     = arena_.alloc_typed<int8_t>(size_t(max_chunk_) * size_t(max_act), "mg_xi8", 256);
+        d_y_i8_     = arena_.alloc_typed<int8_t>(size_t(max_chunk_) * size_t(max_act), "mg_yi8", 256);
+        d_x_scale_  = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(max_act / 32 + 1), "mg_xs", 256);
+        d_x_sum_    = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(max_act / 32 + 1), "mg_xsum", 256);
+        d_y_scale_  = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(max_act / 32 + 1), "mg_ys", 256);
+        d_y_sum_    = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(max_act / 32 + 1), "mg_ysum", 256);
     }
 
     if (lora_r > 0) {
@@ -1391,7 +1391,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                                std::getenv("NEFON_NO_Q8IN") == nullptr);
         const bool wq_iq = ggml_q::supports_iq_linear_q8_in(lw.wq.type);
         const bool wg_iq = ggml_q::supports_iq_linear_q8_in(lw.wgate.type);
-        const bool use_iq_qkv = (!is_exl3_ && M >= 9 && M <= 16 && (H & 255) == 0 && (wq_iq || wg_iq));
+        const bool use_iq_qkv = (!is_exl3_ && M >= 9 && (H & 255) == 0 && (wq_iq || wg_iq) &&
+                                 std::getenv("NEFON_NO_Q8IN") == nullptr);
         if (use_q8in) {
             launch_mg_rmsnorm_i8(d_x_, lw.attn_norm, d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_);
             const bool all_t16 = lw.wq.is_q4k_t16 && lw.wgate.is_q4k_t16 && lw.wk.is_q4k_t16 && lw.wv.is_q4k_t16;
@@ -1420,10 +1421,10 @@ void MuseGlimmerEngine::forward_layer_impl(
         } else if (use_iq_qkv) {
             const bool wk_iq = ggml_q::supports_iq_linear_q8_in(lw.wk.type);
             const bool wv_iq = ggml_q::supports_iq_linear_q8_in(lw.wv.type);
-            const bool wq_q4 = (lw.wq.type == uint32_t(GgmlType::Q4_K));
-            const bool wg_q4 = (lw.wgate.type == uint32_t(GgmlType::Q4_K));
-            const bool wk_q4 = (lw.wk.type == uint32_t(GgmlType::Q4_K));
-            const bool wv_q4 = (lw.wv.type == uint32_t(GgmlType::Q4_K));
+            const bool wq_q4 = (M <= 16 && lw.wq.type == uint32_t(GgmlType::Q4_K));
+            const bool wg_q4 = (M <= 16 && lw.wgate.type == uint32_t(GgmlType::Q4_K));
+            const bool wk_q4 = (M <= 16 && lw.wk.type == uint32_t(GgmlType::Q4_K));
+            const bool wv_q4 = (M <= 16 && lw.wv.type == uint32_t(GgmlType::Q4_K));
             launch_mg_rmsnorm_i8(d_x_, lw.attn_norm, d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_);
             const bool all_q8 = (wq_iq || wq_q4) && (wg_iq || wg_q4) && (wk_iq || wk_q4) && (wv_iq || wv_q4);
             if (all_q8 && aux_stream_ != nullptr && std::getenv("NEFON_NO_PAR_STREAMS") == nullptr) {
@@ -1628,7 +1629,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                 cache_cap, stream_, d_past_len, page_table,
                                                 verify_tree_active_ ? d_tree_depth_ : nullptr);
                 if (M > 1 && HQ / HKV == 16 && D == 128) {
-                    const bool wo_iq = (!is_exl3_ && M >= 9 && M <= 16 && (QD & 255) == 0 &&
+                    const bool wo_iq = (!is_exl3_ && M >= 9 && (QD & 255) == 0 &&
                                         std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                         ggml_q::supports_iq_linear_q8_in(lw.wo.type));
                     if ((use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) || wo_iq) {
@@ -1699,7 +1700,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                              verify_tree_active_ ? d_tree_depth_ : nullptr);
 
                 if (M > 1 && HQ / HKV == 16 && D == 128) {
-                    const bool wo_iq = (!is_exl3_ && M >= 9 && M <= 16 && (QD & 255) == 0 &&
+                    const bool wo_iq = (!is_exl3_ && M >= 9 && (QD & 255) == 0 &&
                                         std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                         ggml_q::supports_iq_linear_q8_in(lw.wo.type));
                     if ((use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) || wo_iq) {
@@ -1788,7 +1789,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                 launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(M) * size_t(FF), stream_);
                 linear_f32(lw.ffn_down, d_ffn_gate_, d_res_, M);
             }
-        } else if (!is_exl3_ && M >= 9 && M <= 16 && (H & 255) == 0 && (FF & 255) == 0 &&
+        } else if (!is_exl3_ && M >= 9 && (H & 255) == 0 && (FF & 255) == 0 &&
                    std::getenv("NEFON_NO_Q8IN") == nullptr && (fg_iq || fu_iq || fd_iq)) {
             if (fg_iq && fu_iq) {
                 launch_mg_rmsnorm_res_add_norm_i8(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,

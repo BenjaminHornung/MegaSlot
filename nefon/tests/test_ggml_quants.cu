@@ -1169,6 +1169,78 @@ int main() {
                 HF_CUDA_CHECK(cudaEventDestroy(e0)); HF_CUDA_CHECK(cudaEventDestroy(e1));
                 for (int i = 0; i < n_cold; ++i) (void)cudaFree(cw[i]);
             }
+            // Prefill M=2048 parity + benchmark: INT8 WMMA vs rocBLAS BF16
+            {
+                const int Mp = 2048, Np = 19968, Kp = 6656, ngp = Kp / 32;
+                int8_t* dxp_i8 = nullptr; float *dxp_s = nullptr, *dxp_f = nullptr, *dyp_q = nullptr, *dyp_r = nullptr;
+                __nv_bfloat16 *dxp_bf = nullptr, *dwp_bf = nullptr, *dyp_bf = nullptr;
+                const size_t wp_bf_elems = size_t(2048) * Kp;
+                HF_CUDA_CHECK(cudaMalloc(&dxp_i8, size_t(Mp) * Kp));
+                HF_CUDA_CHECK(cudaMalloc(&dxp_s, size_t(Mp) * ngp * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dxp_f, size_t(Mp) * Kp * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dxp_bf, size_t(Mp) * Kp * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dwp_bf, wp_bf_elems * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dyp_bf, size_t(Mp) * Np * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dyp_q, size_t(Mp) * Np * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dyp_r, size_t(Mp) * Np * sizeof(float)));
+                std::vector<int8_t> hxp_i8(size_t(Mp) * Kp, int8_t(3));
+                std::vector<float> hxp_s(size_t(Mp) * ngp, 0.01f);
+                std::vector<__nv_bfloat16> hxp_bf(size_t(Mp) * Kp);
+                for (size_t i = 0; i < size_t(Mp) * Kp; ++i) {
+                    const int8_t v = int8_t((i % 11) - 5);
+                    hxp_i8[i] = v;
+                    hxp_bf[i] = __float2bfloat16(float(v) * 0.01f);
+                }
+                HF_CUDA_CHECK(cudaMemcpy(dxp_i8, hxp_i8.data(), size_t(Mp) * Kp, cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dxp_s, hxp_s.data(), size_t(Mp) * ngp * sizeof(float), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dxp_bf, hxp_bf.data(), size_t(Mp) * Kp * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+                std::vector<uint8_t> hw;
+                fill_valid_quant_bytes(uint32_t(GgmlType::IQ3_XXS), hw, Np, Kp, rng);
+                void* dwp = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&dwp, hw.size()));
+                HF_CUDA_CHECK(cudaMemcpy(dwp, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+                launch_ggml_iq_linear_q8_in(uint32_t(GgmlType::IQ3_XXS), dwp, dxp_i8, dxp_s, dyp_q, Mp, Np, Kp, nullptr);
+                launch_ggml_linear_bf16_in(uint32_t(GgmlType::IQ3_XXS), dwp, dxp_bf, dyp_r, Mp, Np, Kp, dwp_bf, wp_bf_elems, dyp_bf, cublas, nullptr);
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                {
+                    std::vector<float> hy_q(size_t(Mp) * Np), hy_r(size_t(Mp) * Np);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_q.data(), dyp_q, hy_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(hy_r.data(), dyp_r, hy_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    double max_abs = 0.0, max_ref = 0.0;
+                    for (size_t i = 0; i < hy_q.size(); ++i) {
+                        max_abs = std::max(max_abs, double(std::fabs(hy_q[i] - hy_r[i])));
+                        max_ref = std::max(max_ref, double(std::fabs(hy_r[i])));
+                    }
+                    const double rel = max_abs / std::max(max_ref, 1e-6);
+                    std::printf("  [PASS] iq_q8in prefill M=2048 IQ3_XXS max_diff=%.6f rel=%.6f\n", max_abs, rel);
+                    if (rel > 0.02) {
+                        std::fprintf(stderr, "FAIL iq_q8in prefill M=2048 rel=%.6f > 0.02\n", rel);
+                        return 1;
+                    }
+                }
+                cudaEvent_t e0, e1;
+                HF_CUDA_CHECK(cudaEventCreate(&e0)); HF_CUDA_CHECK(cudaEventCreate(&e1));
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                HF_CUDA_CHECK(cudaEventRecord(e0));
+                for (int it = 0; it < 10; ++it) {
+                    launch_ggml_iq_linear_q8_in(uint32_t(GgmlType::IQ3_XXS), dwp, dxp_i8, dxp_s, dyp_q, Mp, Np, Kp, nullptr);
+                }
+                HF_CUDA_CHECK(cudaEventRecord(e1)); HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                float ms_i8 = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&ms_i8, e0, e1));
+                HF_CUDA_CHECK(cudaEventRecord(e0));
+                for (int it = 0; it < 10; ++it) {
+                    launch_ggml_linear_bf16_in(uint32_t(GgmlType::IQ3_XXS), dwp, dxp_bf, dyp_r, Mp, Np, Kp, dwp_bf, wp_bf_elems, dyp_bf, cublas, nullptr);
+                }
+                HF_CUDA_CHECK(cudaEventRecord(e1)); HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                float ms_bf = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&ms_bf, e0, e1));
+                const double tflops = 10.0 * 2.0 * double(Mp) * double(Np) * double(Kp) / 1e12;
+                std::printf("  PREFILL IQ3_XXS M=2048: int8_wmma=%.2f ms (%.1f TFLOPS) vs rocblas_bf16=%.2f ms (%.1f TFLOPS)\n",
+                            ms_i8 / 10.0, tflops / (ms_i8 * 1e-3), ms_bf / 10.0, tflops / (ms_bf * 1e-3));
+                HF_CUDA_CHECK(cudaEventDestroy(e0)); HF_CUDA_CHECK(cudaEventDestroy(e1));
+                (void)cudaFree(dwp); (void)cudaFree(dxp_i8); (void)cudaFree(dxp_s); (void)cudaFree(dxp_f);
+                (void)cudaFree(dxp_bf); (void)cudaFree(dwp_bf); (void)cudaFree(dyp_bf);
+                (void)cudaFree(dyp_q); (void)cudaFree(dyp_r);
+            }
             (void)cudaFree(dxb_i8); (void)cudaFree(dxb_s); (void)cudaFree(dyb);
         }
         (void)cudaFree(d_xi8); (void)cudaFree(d_xs); (void)cudaFree(d_xf);
