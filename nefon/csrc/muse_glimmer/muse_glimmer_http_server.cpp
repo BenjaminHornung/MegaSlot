@@ -1052,8 +1052,8 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 dbg_accept_ms += std::chrono::duration<double, std::milli>(td4 - td3).count();
             }
             next_tok = bonus_tok;
-            if (B >= 8 && res.spec_steps >= 4 &&
-                double(res.spec_accepted) < 1.2 * double(res.spec_steps) &&
+            if (B >= 8 && res.spec_steps >= 6 &&
+                double(res.spec_accepted) < 0.4 * double(res.spec_steps) &&
                 std::getenv("NEFON_NO_DF2_ADAPTIVE") == nullptr) {
                 df2_fallback_m1 = true;
                 break;
