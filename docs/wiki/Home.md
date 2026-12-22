@@ -1,0 +1,35 @@
+# MegaSlot Wiki
+
+Welcome to the **MegaSlot** documentation — the single-box, zero-Python C++20/CUDA/ROCm inference engine built to run **95B–176B hybrid MoE models at full speed on a single 24 GB GPU**.
+
+> **New here?** Start with **[Quickstart: NemoChonk-95B (24 GB / 256K)](Quickstart-NemoChonk-95B.md)** to download [`hdbenni/Swift-NemoChonk-95B-v5-EXL3-2.1bpw`](https://huggingface.co/hdbenni/Swift-NemoChonk-95B-v5-EXL3-2.1bpw) and launch `megaslot-serve` at **200–408 tok/s** with **256K context**.
+
+---
+
+## The 4-Layer Single-Box AI Console Model
+
+MegaSlot organizes local frontier inference into four cleanly separated, zero-forgetting layers:
+
+| Layer | Role | Storage / VRAM | Status in MegaSlot |
+|---|---|---|---|
+| **1. `Core`** | Frozen, high-fidelity compressed base model (`Swift-NemoChonk-95B-v5-EXL3`, `Qwen4-35B-A3B`, `Qwen3.8-176B`, `Inkling-2-Mini`) | `100%` VRAM-resident on 1× 24 GB GPU (`~22.1 GiB` for 95B EXL3-v5) | **Production** |
+| **2. `TurboChip`** | **100% lossless** speculative acceleration: bundled `FastMTP-v5-208` + `EVICT` cost planner + 2-tier `.clm` suffix memory + persistent NVMe prefix-state cache | `465 MiB` VRAM (`FastMTP`) + DDR5/NVMe (`.clm` & prefix cache) | **Production** (`143 → 200–408 tok/s`) |
+| **3. `MemCard`** | Pure DDR5/NVMe version-tagged knowledge & documentation cards (0 VRAM weights, instant updates, zero catastrophic forgetting) | `0 MiB` VRAM, SSD/DDR5 | **Companion / Active** |
+| **4. `Cartridge`** | Modular, orthogonal plug-in skill weights (phase-gated runtime LoRA today; `SAGE-OLSC` / `LoopCart` `.nsp3` cartridges on roadmap) | `<= 640 MiB` segregated VRAM bay (`0` base experts evicted) | **Runtime LoRA Live / `.nsp3` Roadmap** |
+
+---
+
+## Documentation Index
+
+### Getting Started
+- **[Quickstart: NemoChonk-95B (24 GB / 256K)](Quickstart-NemoChonk-95B.md)** — Build, download, serve `Swift-NemoChonk-95B-v5-EXL3` (100% VRAM) or official `MXFP4` Base, OpenAI & Anthropic / Claude Code setup.
+- **[CLI & Environment Flags Reference](CLI-and-Environment-Flags.md)** — Complete `megaslot-serve` flags and `MEGASLOT_*` / `NEFON_*` environment variables.
+- **[Troubleshooting (ROCm, HIP, WSL2 & 24 GB VRAM)](Troubleshooting-ROCm-WSL2.md)** — Solving common ROCm/WSL2, device-index, host-RAM, and 256K arena issues.
+
+### Deep Dives
+- **[Architecture Overview](Architecture.md)** — Static GPU Arena, EXL3-v5 multi-BPW + Per-Layer Dead-Neuron Narrowing + Lingotrim 147K, GDP-H3 + NoPE-DSA hybrid trunk, and unified multi-family binary.
+- **[TurboChip Speculative Decoding & `.clm` Memory](TurboChip-Speculative-Decoding.md)** — Cold vs. Warm TurboChip, `FastMTP-v5-208`, `EVICT` adaptive planner, and cross-session `.clm` persistence.
+- **[256K Long Context & Persistent NVMe Prefix Cache](Long-Context-256K-and-Prefix-Cache.md)** — Phase-4A zero-copy host-mapped KV, WHT-128 INT4 DSA indexing, `kvarn-k4v2`, and BLAKE3-fingerprinted NVMe prefix spillover.
+
+### Verification & Performance
+- **[RX 7900 XTX & Single-GPU Benchmarks](Benchmarks-RX-7900-XTX.md)** — Verified single-card numbers: Official Base `MXFP4` vs. `Swift-v5-EXL3`, Test-C speedups (`12×–16.2×`), 12-task Effort Matrix, 32K–252K Needle gates (`37/37`), Tool-Calling (`60/60`), and Termination.

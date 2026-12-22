@@ -1,0 +1,55 @@
+# RX 7900 XTX & Single-GPU Benchmarks
+
+All NemoChonk-95B measurements below ran sequentially and uncontended on a **single desktop PC**:
+- **GPU:** 1× AMD Radeon RX 7900 XTX 24 GB GDDR6 (`gfx1100`, ROCm 10.3, `--vram-arena-mib 23300`)
+- **Host RAM:** 64 GB DDR5
+- **Engine:** `megaslot-serve` (`feat/nemochonk-engine @ 63bbb84`), `--kv-cache k4v2 --max-context 262144 --no-prefix-ring --mtp --draft-k 3 --verify-k-max 6`, `cached_tokens = 0`
+
+---
+
+## 1. Official Base `MXFP4` (`59 GiB`) vs. `Swift-NemoChonk-95B-v5-EXL3` (`23 GiB`)
+
+### A. 4-Prompt Coding / Math / Refactor / German Suite (`Test-C`, ~`2,070` output tokens, `cached_tokens = 0`)
+
+| Model & Mode (1× 24 GB RX 7900 XTX) | VRAM Experts | Decode `tok/s` (Mean / Wtd) | `p1` Math | `p2` Codegen | `p3` Refactor | `p4` DE Tech | **Total Wall (4 Tasks)** | **Speedup vs. Base** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Official Base `NemoChonk-95B` (`MXFP4`, `--moe-ram-gib 48`)** | `37.0%` (`5,497/14,848`) | `21.84 / 21.73` | `17.24 s` | `48.96 s` | `38.63 s` | `26.77 s` | **`131.60 s`** *(Ø `32.90 s`)* | `1.00×` |
+| **`Swift-v4-EXL3` (`T2-Cold`)** | `100.0%` (`12,752/12,752`) | `170.91 / 174.78` | `1.21 s` | `3.60 s` | `4.00 s` | `3.57 s` | `12.39 s` *(Ø `3.10 s`)* | `10.62×` |
+| **`Swift-v5-EXL3` (`T2-Cold`, `FastMTP-v5` + Suffix)** | **`100.0%`** (`12,752/12,752`) | **`198.72 / 197.97`** | **`0.97 s`** | **`2.83 s`** | **`3.50 s`** | **`3.66 s`** | **`10.97 s`** *(Ø `2.74 s`)* | **`12.00× faster`** |
+| **`Swift-v5-EXL3` (`T2-Warm` + `.clm`, `cached=0`)** | **`100.0%`** (`12,752/12,752`) | **`296.81 / 269.96`** | **`0.72 s`** | **`1.53 s`** | **`2.77 s`** | **`3.09 s`** | **`8.12 s`** *(Ø `2.03 s`)* | **`16.21× faster`** *(`p2`: `32.0×`!)* |
+
+### B. 12-Task Uncapped 32K Math & Coding Effort Matrix (`T=0.0`, `max_tokens=32768`)
+
+| Model & Effort (1× 24 GB RX 7900 XTX) | Pass@1 (Coding) | Ø Think Tokens | Med Think | Ø Answer | E2E `tok/s` | **Ø Wall / Task** | **Total Wall (12 Tasks)** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Official Base `MXFP4` (`low`)** | `12/12` (`6/6`) | `569.7t` | `377.0t` | `213.2t` | `37.6 t/s` | `20.83 s` | `249.9 s` |
+| **`Swift-v5-EXL3` (`low`)** | `11/12` (`6/6`) | `1,374.8t` | `898.5t` | `192.0t` | `188.5 t/s` | **`8.31 s`** (`2.51×` faster) | **`99.8 s`** |
+| **`Swift-v5-EXL3` (`low`, `T=1.0, min_p=0.005`)** | `10/12` (`6/6`) | *(sampled)* | — | — | — | **`4.93 s`** (`4.23×` faster) | **`59.2 s`** |
+| **`Swift-v5-EXL3` (`high`)** | **`12/12` (`6/6`)** | `2,362.2t` | `1,801.5t` | `197.3t` | `188.4 t/s` | **`13.59 s`** | **`163.0 s`** |
+| **`Swift-v5-EXL3` (`max` / `xhigh`)** | `11/12` (`6/6`) | `10,532.5t` | `5,488.0t` | `188.6t` | **`212.8 t/s`** | **`50.38 s`** | **`604.5 s`** |
+| **`Swift-v5-EXL3` (`persistent`, uncapped)** | `11/12` (`6/6`, `0` runaways) | `5,721.5t` (`-22.6%` vs v4) | `6,049.5t` | `212.3t` | `191.0 t/s` | `31.07 s` | `372.8 s` |
+
+> *Honest `low`-effort tradeoff note:* `Swift-v5` currently thinks longer than Official Base on `low` (`1,374.8t` vs. `569.7t`) because Stage 1 tagged all `122` `OpenR1-Math`/`OpenCodeReasoning` `[THINK]` traces under `reasoning_effort="low"`. Even with `2.41×` more thinking tokens, `Swift-v5` finishes `2.51×–4.23×` faster on `low`, achieves **`12/12 (100%)`** on `high` in just **`13.59 s/task`**, and fixes `low` effort bucketing in `Core v6`.
+
+---
+
+## 2. `TurboChip` Speculative Ladder (`Swift-v5-EXL3`, `cached_tokens = 0`)
+
+| Mode | Mean `tok/s` | Weighted `tok/s` | `p1_math` | `p2_codegen` | `p3_refactor` | `p4_de_tech` | Accept `%` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`T0` Pure `M=1` Core** (no MTP, no suffix) | `143.22` | `143.97` | `141.2` | `144.4` | `144.1` | `143.1` | `0.0%` |
+| **`T1` Pure `FastMTP-v5-208`** (`--mtp --no-ngram-draft`) | **`200.28`** (`+39.8%`) | **`199.53`** | `198.9` | **`221.4`** | **`221.1`** | `159.7` | **`66.3%`** |
+| **`T2-Cold`** (`FastMTP-v5` + Suffix, empty `.clm`) | **`198.72`** | **`197.97`** | `194.8` | `211.2` | `241.0` | `147.9` | **`61.3%`** |
+| **`T2-Warm`** (`FastMTP-v5` + Suffix + Warm `.clm`) | **`296.81`** | **`269.96`** | `309.9` | **`407.5`** | `309.7` | `160.2` | **`77.3%`** |
+
+---
+
+## 3. Quality, Tool-Calling & Long-Context Gates (`Swift-v5-EXL3`)
+
+| Gate | Measured Result | Notes |
+|---|---|---|
+| **Tool-Call + "Don't Call" Precision (60 prompts, DE+EN)** | **`60/60 (100.0%)`** | `30/30` valid JSON + exact function/keys; `30/30` clean abstention |
+| **Termination & Repetition Loops (60 prompts)** | **`57/60 (95.0%)`** greedy / **`58/60 (96.7%)`** `T=1.0, min_p=0.005` | `-87.5%` fewer loops vs `v4`, `10/10` strict JSON |
+| **32K / 64K / 128K Needle Gate (30 tests)** | **`30/30 (100.0%)`** | `18` Single + `6` 2-Hop + `6` Version-Conflict (`~2,840 tok/s` prefill) |
+| **200K–252K Needle Gate (`256K` ceiling, 7 tests)** | **`7/7 (100.0%)`** | Up to `252,310` tokens (`2,541–2,724 t/s` prefill, `131–209 t/s` decode, `0` OOMs) |
+| **Qwen4-35B-A3B EXL3 4.0bpw (same binary)** | **19,845 tok/s** PHOTON (142.6K) · **6,895.5 tok/s** lossless (255K) · **265.8 tok/s** MTP+LoRA · **555.2 tok/s** B=8 | Full Qwen4 / 176B / Inkling-2 leaderboard in root `README.md` |

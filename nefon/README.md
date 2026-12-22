@@ -1,14 +1,22 @@
-# MegaSlot (`megaslot-serve`, formerly Nefon)
+# MegaSlot Engine (`megaslot-serve`, formerly Nefon)
 
-Standalone C++20 inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (CUDA) or an AMD GPU / APU with enough memory (HIP). Zero Python at runtime.
+Standalone C++20 inference server for **NemoChonk-Nano-95B-A7B (`EXL3-v5` / `MXFP4`)**, **Qwen4-35B-A3B (`EXL3 4.0bpw`)**, **Qwen3.8-Flash-Next 176B (`GGUF`)**, and **Inkling-2-Mini** on a single 24 GB+ AMD (ROCm/HIP) or NVIDIA (CUDA) GPU. Zero Python at runtime.
 
-Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
+Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary. See the full **[MegaSlot Wiki](../docs/wiki/Home.md)** for architecture deep-dives, `TurboChip` speculative decoding, 256K context guides, and RX 7900 XTX benchmarks.
 
 Runtime environment switches accept `MEGASLOT_*` as the primary spelling and keep a transparent `NEFON_*` fallback for existing scripts and notebooks (`MEGASLOT_*` wins when both are set).
 
 ## Where to Get the Models
 
-1. **Base Model Weights (Required, ~30 GB)** — Qwen4-35B-A3B EXL3 4.0bpw (`mul1` codebook):
+1. **NemoChonk-Nano-95B-A7B (`Swift-v5-EXL3`, `22.98 GiB`, 100% 24 GB VRAM-resident, 256K Context)** *(Flagship)*:
+   - Hugging Face: [**hdbenni/Swift-NemoChonk-95B-v5-EXL3-2.1bpw**](https://huggingface.co/hdbenni/Swift-NemoChonk-95B-v5-EXL3-2.1bpw) — EXL3-v5 mixed-BPW (`2.13 bpw`) + Per-Layer Dead-Neuron Narrowing (`-396 MiB`) + Lingotrim `147K` + bundled `FastMTP-v5-208` (`66.3%` cold accept) + opt-in `nemochonk_decensor_map.safetensors`. Runs **100% in VRAM (`12,752/12,752` experts)** on 1× 24 GB RX 7900 XTX (`200.3 tok/s` cold / `296.8–407.5 tok/s` warm, `37/37` needles up to `252K`, `60/60` tools, `12/12` `high` math+coding).
+   ```bash
+   hf download hdbenni/Swift-NemoChonk-95B-v5-EXL3-2.1bpw \
+     --local-dir ./models/Swift-NemoChonk-95B-v5-EXL3
+   ```
+   *(Official `58.98 GiB` `mistralai/NemoChonk-Nano-95B-A7B-Preview` MXFP4 is also supported natively via `--moe-ram-gib 48`.)*
+
+2. **Qwen4-35B-A3B Base Model Weights (~30 GB)** — EXL3 4.0bpw (`mul1` codebook):
    - Hugging Face: [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw)
    - **Swift Community Drop-In Alternative (`4.08 bpw`, `all_4_6`)**: [hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw](https://huggingface.co/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw) — EXL3 quantization of [Swift-Qwen4-35B-A3B-Uncensored-Heretic](https://huggingface.co/OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic) (4-bit experts, 6-bit trunk/shared/`lm_head`, 4-bit MTP, BF16 vision, bundled PLE n-gram table). Produces concise thinking traces (`-32%` to `-41%` thinking chars, `-19%` to `-31%` output tokens, `1.48x–1.76x` faster end-to-end wall-clock on RX 7900 XTX with `--mtp --draft-k 3` while keeping 100% accuracy on coding/reasoning/284K 3-needle recall).
    ```bash
@@ -19,7 +27,7 @@ Runtime environment switches accept `MEGASLOT_*` as the primary spelling and kee
      --local-dir ./models/swift-qwen4-heretic-exl3
    ```
 
-2. **Optional Sidecar Adapters (~230 MiB total)** — Pre-distilled for Qwen4-35B-A3B:
+3. **Optional Qwen4 Sidecar Adapters (~230 MiB total)** — Pre-distilled for Qwen4-35B-A3B:
    - Hugging Face: [catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold)
      - `photon_qwen4_adapter_v3.hfp` (`112.46 MiB`) — **PHOTON v3 (`HFP5`)**: 8× prefill compression (`8.7K–14K tok/s` on 1× RTX 3090)
      - `dfly2_qwen4_130m.hfd` (`116.14 MiB`) — **DFly2**: zero-KV-overhead speculative decoding draft head
@@ -75,7 +83,23 @@ python3 tests/test_photon_prefix_e2e.py --url http://127.0.0.1:8902   # against 
 
 ## Quick Start
 
-### Basic launch (single RTX 3090, 24 GB, no adapters)
+### NemoChonk-95B on 1× 24 GB GPU (`256K` Context + `TurboChip v2` + NVMe Prefix Cache)
+
+```bash
+./build-hip/megaslot-serve \
+  --model ./models/Swift-NemoChonk-95B-v5-EXL3 \
+  --vram-arena-mib 23300 \
+  --kv-cache k4v2 \
+  --max-context 262144 \
+  --mtp --draft-k 3 --verify-k-max 6 \
+  --clm-path ./cache/swift_v5.clm \
+  --prefix-spill-dir ./cache/prefix_nvme \
+  --host 127.0.0.1 \
+  --port 4481
+```
+*(See [Quickstart: NemoChonk-95B](../docs/wiki/Quickstart-NemoChonk-95B.md) for optional `--decensor`, reasoning efforts `none`/`low`/`high`/`max`/`persistent`, and WSL2/ROCm notes.)*
+
+### Qwen4-35B basic launch (single RTX 3090, 24 GB, no adapters)
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
@@ -121,7 +145,14 @@ CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
 | `--vram-arena-mib <MiB>` | `24256` | Static GPU memory arena size (`24256` for 24 GB, `30720` for 32 GB; `20480` still gives ~200k tokens of KV and frees ~3.8 GiB on shared-memory laptops) |
 | `--dfly2 <path.hfd>` | *(off)* | Optional speculative drafter checkpoint (`.hfd`) |
 | `--dflash2 <dir>` | *(off)* | Optional DFlash-2 / D-Spark tree speculative drafter directory |
-| `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` / `--mtp` is enabled |
+| `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` / `--mtp` is enabled (`3` recommended for NemoChonk-95B) |
+| `--verify-k-max <1..6>` | *(auto)* | Max total speculative tokens verified per step (`6` = `M=7` verify graph for suffix/`.clm` bursts) |
+| `--clm-path <file.clm>` | *(off)* | Persistent read/write `.clm` suffix table (`NFCLM01` format, auto-enables `--clm-spec`) |
+| `--clm-cold-path <file.clm>` | *(off)* | Optional read-only L0 `.clm` cold starter table |
+| `--clm-spec` / `--no-clm-spec` | *(auto)* | Explicitly enable or disable `.clm` speculative proposals |
+| `--decensor <path.safetensors>` | *(off)* | Opt-in conditional runtime steering map for NemoChonk (`--decensor-strength`, `--decensor-think-strength`, `--decensor-answer-strength`) |
+| `--dsa-kv-host` / `--no-dsa-kv-host` | *(auto)* | Force-enable/disable Phase-4A zero-copy host-mapped DSA KV (auto-on for `> 64K` context) |
+| `--lora-runtime <spec>` | *(off)* | NemoChonk phase-gated runtime LoRA registry (`name=dir[:scale],...`) |
 | `--no-ngram-draft` | *(enabled)* | Disable n-gram speculative lookahead drafting |
 | `--lora <dir>` | *(off)* | Optional Hugging Face PEFT QSA LoRA / rsLoRA adapter directory (`F32`/`F16`/`BF16`, rank `1..128`) |
 | `--lora-scale <float>` | `1.0` | Scaling multiplier for `--lora` (range `[0.0, 8.0]`) |
