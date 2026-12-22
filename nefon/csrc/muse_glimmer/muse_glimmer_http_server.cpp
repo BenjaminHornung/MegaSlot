@@ -1194,7 +1194,7 @@ void MuseGlimmerHttpServer::run() {
     };
     svr_->Get("/", serve_web_ui);
     svr_->Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(*svr_, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+    web_tools::register_web_tool_routes(*svr_, cfg_.web_fetch_enabled, cfg_.web_search_enabled, cfg_.ext_tools_path);
 
     svr_->Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(engine_.device_id());
