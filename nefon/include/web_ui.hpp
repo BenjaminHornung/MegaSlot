@@ -742,7 +742,7 @@ function setStatsScope(sc){
   const gEl = document.getElementById('sc-global');
   if(sEl) sEl.style.borderColor = (sc === 'session') ? 'var(--accent)' : 'var(--border)';
   if(gEl) gEl.style.borderColor = (sc === 'global') ? 'var(--accent)' : 'var(--border)';
-  if(window.__nefonLastStats) applyStatsToUI(window.__nefonLastStats);
+  if(window.__nefonLastStats) pollStats();
 }
 
 function setHorizon(hz){
