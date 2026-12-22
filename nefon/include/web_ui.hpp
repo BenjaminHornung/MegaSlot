@@ -465,14 +465,23 @@ button { cursor: pointer; }
 }
 .dip-row {
   display: flex; align-items: center; justify-content: space-between;
-  background: #14171c; border: 1px solid #353b45; padding: 2px 6px;
-  transition: border-color 120ms, background 120ms;
+  background: #1f252e; border: 1px solid #637082; padding: 3px 6px;
+  cursor: pointer; transition: border-color 120ms, background 120ms;
 }
-.dip-row.on { background: #231b10; border-color: #d99a26; }
-.dip-row.unavail { opacity: 0.72; }
-.dip-meta { font-size: 7.2px; font-weight: 700; color: #8e9b97; white-space: nowrap; }
-.dip-row.on .dip-meta { color: #f2c14e; }
-.dip-row.on .switch-knob { background: #e0b341; border-top-color: #fff2b8; border-right-color: #7a580f; }
+.dip-row:hover { border-color: #f2c14e; background: #262d38; }
+.dip-row.on { background: #36260f; border-color: #f2a93b; box-shadow: inset 0 0 0 1px rgba(242,169,59,0.28); }
+.dip-row.unavail { opacity: 0.78; }
+.dip-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  background: transparent; border: 0; color: #f2f6f4; font-size: 8.5px; font-weight: 700;
+  letter-spacing: 0.2px; padding: 0;
+}
+.dip-chip {
+  padding: 1px 5px; font-size: 7.4px; font-weight: 700; white-space: nowrap;
+  background: #12161c; color: #b7c4bf; border: 1px solid #4c5664;
+}
+.dip-row.on .dip-chip { background: #d99a26; color: #191205; border-color: #ffe291; }
+.dip-row.on .switch-knob { background: #f2c14e; border-top-color: #fff6cf; border-right-color: #7a580f; }
 .m2-dec-pill {
   padding: 0 4px; font-size: 6.5px; font-weight: 700;
   background: #33240d; color: #f2c14e; border: 1px solid #d99a26;
@@ -1556,10 +1565,10 @@ pre.snippet {
     <!-- Right Console Deck + Telemetry + CRT Monitor -->
     <div class="console-right">
       <section class="console-deck bevel-out">
-        <!-- Core Bay with PWR ON Switch -->
+        <!-- Core Bay with PWR ON & DECENSOR Hardware Switches -->
         <div class="deck-section">
           <div class="deck-label">
-            <span>CORE BAY · POWER</span>
+            <span>CORE BAY · SWITCHES</span>
             <span style="color:#2b8a56;display:flex;align-items:center;gap:4px"><span class="led g" id="core-led"></span><span id="core-residency-lbl">—</span></span>
           </div>
           <div class="core-bay bevel-in">
@@ -1594,13 +1603,13 @@ pre.snippet {
                 </div>
                 <button class="reset-btn" onclick="toast('Soft-reset skipped: Core stays warm in VRAM')">RST</button>
               </div>
-              <div class="dip-row" id="decensor-dip-row" title="Runtime Steering DIP-Switch (0 Core weight edits · 240 KiB · 0 Cartridge slots used)">
-                <button class="pwr-btn" id="decensor-main-btn" onclick="toggleDecensorMain()">
+              <div class="dip-row" id="decensor-dip-row" onclick="toggleDecensorMain()" title="Runtime Steering DIP-Switch (0 Core weight edits · 240 KiB · 0 Cartridge slots used)">
+                <button class="dip-btn" id="decensor-main-btn" type="button">
                   <span class="led" id="dec-led"></span>
-                  <span id="dec-lbl">DECENSOR OFF</span>
+                  <span id="dec-lbl">DECENSOR</span>
                   <span class="switch-track off" id="dec-track"><span class="switch-knob"></span></span>
                 </button>
-                <span class="dip-meta" id="dec-meta">240K · BASE</span>
+                <span class="dip-chip" id="dec-meta">OFF · BASE</span>
               </div>
             </div>
             <div>
@@ -2360,15 +2369,15 @@ pre.snippet {
             </div>
           </div>
           <div class="cfg-row">
-            <div class="cfg-lbl">--think-budget Backstop<small>Hard cap before answer emission</small></div>
+            <div class="cfg-lbl">--think-budget (Not-Limit)<small>OFF = unlimited (Effort controls thinking)</small></div>
             <div class="cfg-ctrl">
               <div class="seg-select" id="budget-sel">
-                <button onclick="setBudget('OFF',this)">OFF</button>
+                <button class="active" onclick="setBudget('OFF',this)">OFF</button>
                 <button onclick="setBudget('768',this)">768</button>
-                <button class="active" onclick="setBudget('2048',this)">2048</button>
+                <button onclick="setBudget('2048',this)">2048</button>
                 <button onclick="setBudget('4096',this)">4096</button>
               </div>
-              <span class="ro-chip">Active: <b id="budget-val">2048t</b></span>
+              <span class="ro-chip">Active: <b id="budget-val">OFF (Unlim.)</b></span>
             </div>
           </div>
           <div class="cfg-row">
@@ -2627,7 +2636,7 @@ function fmtUptime(s) {
 
 // ---------- Persistent Client Settings ----------
 const STORAGE_KEY = 'megaslot_ui_v4_cfg';
-let uiCfg = { effort: 'HIGH', thinkBudget: 2048, temp: 0.0, topP: 1.0, minP: 0.0, apiKey: '' };
+let uiCfg = { effort: 'HIGH', thinkBudget: -1, temp: 0.0, topP: 1.0, minP: 0.0, apiKey: '' };
 try {
   const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
   if (saved && typeof saved === 'object') Object.assign(uiCfg, saved);
@@ -2772,16 +2781,16 @@ function renderDecensorSwitch() {
     led.className = 'led' + (on ? ' a' : '');
     trk.className = 'switch-track' + (on ? '' : ' off');
     if (!loaded) {
-      lbl.textContent = 'DECENSOR N/A';
-      meta.textContent = '--decensor';
+      lbl.textContent = 'DECENSOR';
+      meta.textContent = 'NO MAP';
       row.title = 'No --decensor map loaded. Launch megaslot-serve with --decensor <map.safetensors> (0 Core weight edits, 0 Cartridge slots).';
     } else if (on) {
-      lbl.textContent = 'DECENSOR ON';
-      meta.textContent = `${Number(d.think_strength||0).toFixed(1)}/${Number(d.answer_strength||0).toFixed(1)}`;
+      lbl.textContent = 'DECENSOR';
+      meta.textContent = `ON · ${Number(d.think_strength||0).toFixed(1)}/${Number(d.answer_strength||0).toFixed(1)}`;
       row.title = `Runtime Decensor ACTIVE (${d.map_name || 'map'} · ${Math.round(d.vram_kib||240)} KiB · ${d.hotspots||0} blocks · 0 Core weight edits)`;
     } else {
-      lbl.textContent = 'DECENSOR OFF';
-      meta.textContent = `${Math.round(d.vram_kib||240)}K · BASE`;
+      lbl.textContent = 'DECENSOR';
+      meta.textContent = 'OFF · BASE';
       row.title = `Runtime Decensor STANDBY (${d.map_name || 'map'} · ${Math.round(d.vram_kib||240)} KiB) — Core behaves bit-exact as clean Base. Click to toggle ON.`;
     }
   }
@@ -3675,7 +3684,7 @@ function pickSeg(btn, name) {
 function setBudget(val, btn) {
   pickSeg(btn, '--think-budget');
   uiCfg.thinkBudget = val === 'OFF' ? -1 : parseInt(val, 10);
-  document.getElementById('budget-val').textContent = val === 'OFF' ? 'OFF' : val + 't';
+  document.getElementById('budget-val').textContent = val === 'OFF' ? 'OFF (Unlim.)' : val + 't';
   saveCfgLocal();
 }
 function setSampling(mode, btn) {
