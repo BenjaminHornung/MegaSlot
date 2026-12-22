@@ -3945,9 +3945,9 @@ void mg_dosa_select_topk_kernel(
         return;
     }
 
-    const int n_cap = (n_pages <= 4096) ? n_pages : 4096;
-    __shared__ float s_scores[4096];
-    __shared__ uint8_t s_keep[4096];
+    const int n_cap = (n_pages <= 8192) ? n_pages : 8192;
+    __shared__ float s_scores[8192];
+    __shared__ uint32_t s_keep_bits[256];
     __shared__ float s_min_w[8];
     __shared__ float s_max_w[8];
     __shared__ int s_cnt_w[8];
@@ -3957,12 +3957,12 @@ void mg_dosa_select_topk_kernel(
     for (int p = tid; p < n_cap; p += 256) {
         const float v = d_scores[p];
         s_scores[p] = v;
-        s_keep[p] = 0;
         if (v < 1e29f) {
             lmin = fminf(lmin, v);
             lmax = fmaxf(lmax, v);
         }
     }
+    s_keep_bits[tid] = 0u;
     for (int off = 16; off > 0; off >>= 1) {
         lmin = fminf(lmin, __shfl_xor_sync(0xffffffffu, lmin, off));
         lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, off));
@@ -4007,14 +4007,17 @@ void mg_dosa_select_topk_kernel(
     if (tid == 0) {
         int out_n = 0;
         for (int p = 0; p < n_cap && out_n < topk; ++p) {
-            if (s_scores[p] > th) { s_keep[p] = 1; ++out_n; }
+            if (s_scores[p] > th) { s_keep_bits[p >> 5] |= (1u << (p & 31)); ++out_n; }
         }
         for (int p = 0; p < n_cap && out_n < topk; ++p) {
-            if (!s_keep[p] && s_scores[p] >= th) { s_keep[p] = 1; ++out_n; }
+            if (((s_keep_bits[p >> 5] >> (p & 31)) & 1u) == 0u && s_scores[p] >= th) {
+                s_keep_bits[p >> 5] |= (1u << (p & 31));
+                ++out_n;
+            }
         }
         int idx = 0;
         for (int p = 0; p < n_cap && idx < topk; ++p) {
-            if (s_keep[p]) d_out_page_table[idx++] = d_page_table[p];
+            if ((s_keep_bits[p >> 5] >> (p & 31)) & 1u) d_out_page_table[idx++] = d_page_table[p];
         }
         if (d_out_eff_past_len != nullptr) {
             *d_out_eff_past_len = (idx << 7) + (total_tok & 127) - M;
@@ -4104,7 +4107,7 @@ void launch_mg_dosa_select_pages(
     cudaStream_t stream)
 {
     if (M <= 0 || topk <= 0 || n_kv_heads <= 0) return;
-    const int n_pages_hint = (d_past_len != nullptr) ? 4096 : ((past_len + M) >> 7);
+    const int n_pages_hint = (d_past_len != nullptr) ? 8192 : ((past_len + M) >> 7);
     if (d_past_len == nullptr && n_pages_hint <= topk) return;
     mg_dosa_fold_query_kernel<<<n_kv_heads, 128, 0, stream>>>(
         q, page_keys, d_page_table, d_q_fold, past_len, d_past_len, M, n_q_heads, n_kv_heads, topk);
