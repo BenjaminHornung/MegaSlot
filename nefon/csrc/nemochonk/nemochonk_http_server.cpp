@@ -1095,9 +1095,10 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     }
     {
         RuntimeConfig init_rc;
-        init_rc.turbo = (cfg_.clm_spec_enabled && (!cfg_.clm_path.empty() || !cfg_.clm_cold_path.empty()))
-            ? 2
-            : (engine_.has_mtp() ? 1 : (cfg_.ngram_draft ? 2 : 0));
+        init_rc.turbo = resolve_initial_turbo_tier(
+            cfg_.ngram_draft,
+            cfg_.clm_spec_enabled,
+            (!cfg_.clm_path.empty() || !cfg_.clm_cold_path.empty()));
         init_rc.evict = []() {
             const char* s = hf::env::get("NEFON_NEMOCHONK_EVICT_PLANNER");
             if (!s || !s[0]) return true;
@@ -3859,7 +3860,8 @@ void NemoChonkHttpServer::run() {
                 total_tokens += esc_ids.size();
                 for (int64_t tid : esc_ids) job.esc_tokens.push_back(static_cast<int32_t>(tid));
             }
-            if (!job.raw_tokens.empty() || !job.esc_tokens.empty()) {
+            if (!job.raw_tokens.empty() || !job.esc_tokens.empty() ||
+                (!job.path.empty() && !job.rev.empty())) {
                 jobs.push_back(std::move(job));
             }
         }
@@ -3870,7 +3872,9 @@ void NemoChonkHttpServer::run() {
             res.status = shutting_down ? 503 : 429;
             res.set_content(safe_json_dump(nlohmann::json{
                 {"ok", false},
-                {"error", shutting_down ? "Server shutting down" : "CLM ingest queue full (max 64)"}
+                {"error", shutting_down
+                    ? std::string("Server shutting down")
+                    : ("CLM ingest queue full (max " + std::to_string(kMaxClmIngestQueue) + ")")}
             }), "application/json");
             return;
         }
@@ -4155,6 +4159,7 @@ void NemoChonkHttpServer::run() {
                 ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
                 const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
                 ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
+                apply_live_default_effort(copts, rt_cfg_.load()->default_effort);
                 std::vector<int> msg_ends;
                 int tools_end = 0;
                 prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, eff_tools, copts, &msg_ends, &tools_end);
@@ -4176,6 +4181,7 @@ void NemoChonkHttpServer::run() {
                 if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
                     copts.preserve_thinking = body["preserve_thinking"].get<bool>();
                 }
+                apply_live_default_effort(copts, rt_cfg_.load()->default_effort);
                 std::vector<int> msg_ends;
                 int tools_end = 0;
                 prompt_ids = chat_.render_tokens_with_boundaries(messages, eff_tools, copts, &msg_ends, &tools_end);
@@ -4319,6 +4325,8 @@ void NemoChonkHttpServer::run() {
                    body["reasoning"].contains("effort") && body["reasoning"]["effort"].is_string()) {
             copts.reasoning_effort = body["reasoning"]["effort"].get<std::string>();
         }
+        const auto rc_snap = rt_cfg_.load();
+        apply_live_default_effort(copts, rc_snap->default_effort);
         const bool req_persistent = is_persistent_reasoning_request(body, copts.reasoning_effort);
         if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
             copts.preserve_thinking = body["preserve_thinking"].get<bool>();
@@ -4337,7 +4345,6 @@ void NemoChonkHttpServer::run() {
         std::string forced_prefix;
         std::vector<int64_t> forced_ids;
         try {
-            const auto rc_snap = rt_cfg_.load();
             eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                 copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
             eff_res = resolve_effort_for_request(messages, eff_tools, copts, eff_max_tokens, eff_norm, rc_snap.get());
@@ -4833,6 +4840,7 @@ void NemoChonkHttpServer::run() {
             ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
             const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
             ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
+            apply_live_default_effort(copts, rt_cfg_.load()->default_effort);
             auto pids = chat_.render_tokens(o_msgs, eff_tools, copts);
             res.set_content(safe_json_dump(nlohmann::json{{"input_tokens", pids.size()}}), "application/json");
         } catch (const std::exception& e) {
@@ -4887,6 +4895,8 @@ void NemoChonkHttpServer::run() {
         const bool allow_parallel = parse_allow_parallel_tool_calls(body, true);
 
         ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
+        const auto rc_snap = rt_cfg_.load();
+        apply_live_default_effort(copts, rc_snap->default_effort);
         const bool anth_persistent = is_persistent_reasoning_request(body, copts.reasoning_effort);
         const bool anth_thinking_disabled =
             body.contains("thinking") && body["thinking"].is_object() &&
@@ -4904,7 +4914,6 @@ void NemoChonkHttpServer::run() {
         std::string forced_prefix;
         std::vector<int64_t> forced_ids;
         try {
-            const auto rc_snap = rt_cfg_.load();
             eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                 copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
             eff_res = resolve_effort_for_request(o_msgs, eff_tools, copts, anth_max_tokens, eff_norm, rc_snap.get());

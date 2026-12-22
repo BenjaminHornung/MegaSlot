@@ -2240,8 +2240,23 @@ inline constexpr int      kMaxSseViewers          = 4;
 inline constexpr size_t   kClmIngestMaxTokens     = 32768u;
 inline constexpr size_t   kClmIngestMaxFiles      = 256u;
 inline constexpr size_t   kClmIngestMaxRawBytes   = 256u * 1024u;
-inline constexpr size_t   kMaxClmIngestQueue      = 64u;
+inline constexpr size_t   kMaxClmIngestQueue      = 256u;
 inline constexpr size_t   kClmIngestSliceTokens   = 2048u;
+
+inline int resolve_initial_turbo_tier(bool ngram_draft,
+                                      bool clm_spec_enabled,
+                                      bool has_clm_files) noexcept {
+    const bool clm_on = clm_spec_enabled && has_clm_files;
+    return (ngram_draft || clm_on) ? 2 : 1;
+}
+
+template <typename ChatOpts>
+inline void apply_live_default_effort(ChatOpts& copts,
+                                      const std::string& live_default_effort) {
+    if (copts.reasoning_effort.empty() && !live_default_effort.empty()) {
+        copts.reasoning_effort = live_default_effort;
+    }
+}
 
 inline bool apply_active_ctl_command(std::atomic<uint64_t>& active_ctl,
                                      uint64_t want_turn_seq,

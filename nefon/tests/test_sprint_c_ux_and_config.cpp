@@ -1050,6 +1050,62 @@ void test_sse_10hz_coalescing() {
     cli_th.join();
 }
 
+static void test_opus_signoff_regressions() {
+    std::printf("[11/11] test_opus_signoff_regressions\n");
+    // P1-2: MTP without .clm boots at turbo == 2 when ngram_draft is true (default),
+    // keeping n-gram / suffix drafting enabled; --no-ngram-draft without .clm boots at 1.
+    check(resolve_initial_turbo_tier(/*ngram_draft=*/true, /*clm_spec=*/false, /*has_clm=*/false) == 2,
+          "MTP without .clm + default ngram_draft boots at turbo=2");
+    check(resolve_initial_turbo_tier(/*ngram_draft=*/true, /*clm_spec=*/false, /*has_clm=*/true) == 2,
+          "--no-clm-spec with default ngram_draft still boots at turbo=2");
+    check(resolve_initial_turbo_tier(/*ngram_draft=*/false, /*clm_spec=*/true, /*has_clm=*/true) == 2,
+          "CLM enabled without ngram_draft boots at turbo=2");
+    check(resolve_initial_turbo_tier(/*ngram_draft=*/false, /*clm_spec=*/false, /*has_clm=*/false) == 1,
+          "both ngram_draft and CLM off boots at turbo=1 (keeps MTP/GAAD active)");
+
+    // P1-1: Live default_effort reaches rendered prompt text via ChatEncodeOptions.
+    TekkenTokenizer dummy_tok;
+    Mistral5ChatEncoder enc(dummy_tok);
+    const nlohmann::json msgs = nlohmann::json::array({
+        {{"role", "user"}, {"content", "Hello"}}
+    });
+    auto render_flat = [&](const hf::nemochonk::ChatEncodeOptions& copts) {
+        std::string flat;
+        for (const auto& seg : enc.encode_segments(msgs, nlohmann::json::array(), copts)) {
+            flat += seg.text;
+        }
+        return flat;
+    };
+    {
+        hf::nemochonk::ChatEncodeOptions copts;
+        apply_live_default_effort(copts, "none");
+        check(copts.reasoning_effort == "none", "apply_live_default_effort populates empty reasoning_effort");
+        const std::string rendered = render_flat(copts);
+        check(rendered.find("\"reasoning_effort\": \"none\"") != std::string::npos ||
+              rendered.find("\"reasoning_effort\":\"none\"") != std::string::npos,
+              "rendered prompt embeds live default_effort=none (not tokenizer default high)");
+    }
+    {
+        hf::nemochonk::ChatEncodeOptions copts;
+        apply_live_default_effort(copts, "max");
+        const std::string rendered = render_flat(copts);
+        check(rendered.find("\"reasoning_effort\": \"max\"") != std::string::npos ||
+              rendered.find("\"reasoning_effort\":\"max\"") != std::string::npos,
+              "rendered prompt embeds live default_effort=max");
+    }
+    {
+        hf::nemochonk::ChatEncodeOptions copts;
+        copts.reasoning_effort = "low";
+        apply_live_default_effort(copts, "none");
+        check(copts.reasoning_effort == "low",
+              "apply_live_default_effort preserves explicit per-request reasoning_effort");
+    }
+
+    // P2-1: CLM ingest queue capacity covers max files per request (256 >= 256).
+    check(kMaxClmIngestQueue >= kClmIngestMaxFiles,
+          "kMaxClmIngestQueue >= kClmIngestMaxFiles so 65..256 file ingests do not always 429");
+}
+
 } // namespace
 
 int main() {
@@ -1064,6 +1120,7 @@ int main() {
     test_web_ui_sprint_c_assertions();
     test_cached_vram_priority_and_registry();
     test_sse_10hz_coalescing();
+    test_opus_signoff_regressions();
     std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
