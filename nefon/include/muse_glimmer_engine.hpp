@@ -330,7 +330,7 @@ private:
         int raw_pos = 0;
         std::vector<uint8_t> buf;
     };
-    static constexpr int kMaxSwaCheckpoints = 4;
+    static constexpr int kMaxSwaCheckpoints = 8;
     std::vector<SwaCheckpoint> swa_ckpts_;
     int swa_ckpt_pos_ = 0;
     int swa_ckpt_raw_pos_ = 0;

@@ -2201,25 +2201,43 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                     }
                 }
                 int32_t last_tok = 0;
+                const int rem_aligned = (slot == 0 && use_kvarn_global_)
+                    ? (((cur_pos_ + rem_tail) & ~127) - cur_pos_)
+                    : 0;
                 for (int off = 0; off < rem_tail; ) {
-                    const int c = std::min(max_chunk_, rem_tail - off);
+                    int c = std::min(max_chunk_, rem_tail - off);
+                    if (rem_aligned > 0 && off < rem_aligned && off + c > rem_aligned) {
+                        c = rem_aligned - off;
+                    }
                     const bool is_last = (off + c == rem_tail);
                     last_tok = forward_chunk(h_tokens + head + mid_aligned + off, c, is_last, is_last ? h_logits_out : nullptr,
                                              nullptr, nullptr, 0, slot, nullptr);
                     off += c;
+                    if (rem_aligned > 0 && off == rem_aligned && off < rem_tail) {
+                        save_prefill_checkpoint();
+                    }
                 }
                 return last_tok;
         }
     }
 
     int32_t last_tok = 0;
+    const int aligned_end = (slot == 0 && use_kvarn_global_)
+        ? (((cur_pos_ + num_tokens) & ~127) - cur_pos_)
+        : 0;
     int offset = 0;
     while (offset < num_tokens) {
-        const int chunk = std::min(max_chunk_, num_tokens - offset);
+        int chunk = std::min(max_chunk_, num_tokens - offset);
+        if (aligned_end > 0 && offset < aligned_end && offset + chunk > aligned_end) {
+            chunk = aligned_end - offset;
+        }
         const bool is_last = (offset + chunk == num_tokens);
         last_tok = forward_chunk(h_tokens + offset, chunk, is_last, is_last ? h_logits_out : nullptr,
                                  nullptr, nullptr, 0, slot, nullptr);
         offset += chunk;
+        if (aligned_end > 0 && offset == aligned_end && offset < num_tokens) {
+            save_prefill_checkpoint();
+        }
         if (slot == 0 && !is_last && cancel_check_ && cancel_check_()) {
             return 0;
         }
