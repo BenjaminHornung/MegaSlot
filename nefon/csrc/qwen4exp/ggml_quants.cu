@@ -7322,14 +7322,10 @@ void ggml_linear_q4k_pair_bm16_fdot2_gfx11_kernel(
 #endif
 
 __device__ __forceinline__ uint32_t pack_u32_signed(uint32_t g, uint32_t sg4) {
-    uint32_t out = 0;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int8_t v = static_cast<int8_t>(uint8_t((g >> (8 * j)) & 0xFFu));
-        const int8_t sv = (sg4 & (1u << j)) ? int8_t(-v) : v;
-        out |= (uint32_t(uint8_t(sv)) << (8 * j));
-    }
-    return out;
+    const uint32_t bits = ((sg4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m = bits * 0xFFu;
+    const uint32_t neg = (0x80808080u - g) ^ 0x80808080u;
+    return (g & ~m) | (neg & m);
 }
 
 template <uint32_t TYPE>
@@ -7459,23 +7455,19 @@ __device__ __forceinline__ void dequant_iq_group32_to_i8(
         const uint8_t* qptr = qs + half128 * 32;
         const int sh = sub * 2;
         const uint8_t m = uint8_t(1u << g);
+        const uint32_t hm_mask = 0x01010101u;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint32_t q4_0 = load_u32(qptr + k * 4);
             const uint32_t q4_1 = load_u32(qptr + 16 + k * 4);
             const uint32_t hm0  = load_u32(hmask + k * 4);
             const uint32_t hm1  = load_u32(hmask + 16 + k * 4);
-            uint32_t w0 = 0, w1 = 0;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int bsh = 8 * j;
-                const int8_t v0 = int8_t(int((q4_0 >> (bsh + sh)) & 3u) - (((hm0 >> bsh) & m) ? 0 : 4));
-                const int8_t v1 = int8_t(int((q4_1 >> (bsh + sh)) & 3u) - (((hm1 >> bsh) & m) ? 0 : 4));
-                w0 |= (uint32_t(uint8_t(v0)) << bsh);
-                w1 |= (uint32_t(uint8_t(v1)) << bsh);
-            }
-            dst_u32[k]     = w0;
-            dst_u32[k + 4] = w1;
+            const uint32_t q0 = (q4_0 >> sh) & 0x03030303u;
+            const uint32_t q1 = (q4_1 >> sh) & 0x03030303u;
+            const uint32_t h0 = (hm0 >> g) & hm_mask;
+            const uint32_t h1 = (hm1 >> g) & hm_mask;
+            dst_u32[k]     = q0 | ((hm_mask - h0) * 0xFCu);
+            dst_u32[k + 4] = q1 | ((hm_mask - h1) * 0xFCu);
         }
     } else if constexpr (TYPE == uint32_t(GgmlType::IQ1_S)) {
         const float d = fp16_bits_to_f32(load_u16(blk + 0));
@@ -7566,17 +7558,8 @@ __device__ __forceinline__ void dequant_iq_group32_to_i8(
         for (int k = 0; k < 4; ++k) {
             const uint32_t q4_0 = load_u32(qptr + k * 4);
             const uint32_t q4_1 = load_u32(qptr + 16 + k * 4);
-            uint32_t w0 = 0, w1 = 0;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int bsh = 8 * j;
-                const uint32_t v0 = (q4_0 >> (bsh + sh)) & 3u;
-                const uint32_t v1 = (q4_1 >> (bsh + sh)) & 3u;
-                w0 |= (v0 << bsh);
-                w1 |= (v1 << bsh);
-            }
-            dst_u32[k]     = w0;
-            dst_u32[k + 4] = w1;
+            dst_u32[k]     = (q4_0 >> sh) & 0x03030303u;
+            dst_u32[k + 4] = (q4_1 >> sh) & 0x03030303u;
         }
     }
 }
