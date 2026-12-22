@@ -18,9 +18,11 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
 #include <vector>
 
 using namespace hf;
@@ -744,10 +746,12 @@ int main(int argc, char** argv) {
                 f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
             }
 
+#if !defined(_WIN32)
             const std::string sib_c_lock = dir_c + "/.lock";
             int c_lfd = ::open(sib_c_lock.c_str(), O_CREAT | O_RDWR, 0644);
             const bool locked_c = (c_lfd >= 0 && ::flock(c_lfd, LOCK_EX | LOCK_NB) == 0);
             check(locked_c, "sibling: locked sibling dir_c");
+#endif
 
             // Budget == min_budget < sib_kv_sz forces unlocked valid sibling_b to be evicted;
             // locked dir_c, non-hex dir, and invalid-header junk.kv must all remain intact.
@@ -755,7 +759,9 @@ int main(int argc, char** argv) {
             check(sp.init(dir_a, min_budget, KV_SZ, ST_SZ, 0, 0xAAAAULL, /*scan_siblings=*/true),
                   "sibling: init with scan_siblings=true");
             check(!fs::exists(sib_file), "sibling: unlocked valid-header sibling foreign file evicted over budget");
+#if !defined(_WIN32)
             check(fs::exists(sib_c_file), "sibling: locked sibling file preserved");
+#endif
             check(fs::exists(sib_bad_hdr), "sibling: invalid-header file inside 16-hex sibling dir preserved");
             check(fs::exists(nonhex_file), "sibling: non-16-hex sibling dir untouched");
             sp.release();
@@ -772,7 +778,9 @@ int main(int argc, char** argv) {
                   "sibling: clear() preserves foreign_bytes_");
             sp2.release();
 
+#if !defined(_WIN32)
             if (c_lfd >= 0) { (void)::flock(c_lfd, LOCK_UN); ::close(c_lfd); }
+#endif
             fs::remove_all(sib_root);
         }
 
