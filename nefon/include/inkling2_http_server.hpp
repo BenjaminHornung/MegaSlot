@@ -127,7 +127,7 @@ private:
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
     LiveTelemetry telemetry_;
-    void* svr_ptr_ = nullptr;
+    std::atomic<void*> svr_ptr_{nullptr};
 
     // Cached special token IDs for streaming & thinking-budget enforcement
     int32_t tok_think_ = -1;

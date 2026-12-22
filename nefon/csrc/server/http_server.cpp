@@ -757,8 +757,8 @@ void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefil
 }
 
 void OpenAiHttpServer::stop() {
-    if (svr_ptr_) {
-        static_cast<httplib::Server*>(svr_ptr_)->stop();
+    if (void* p = svr_ptr_.load(std::memory_order_acquire)) {
+        static_cast<httplib::Server*>(p)->stop();
     }
 }
 
@@ -1147,11 +1147,42 @@ void OpenAiHttpServer::run() {
 #endif
 #endif
     httplib::Server svr;
-    svr_ptr_ = &svr;
+    svr_ptr_.store(&svr, std::memory_order_release);
     svr.set_read_timeout(600, 0);
     svr.set_write_timeout(600, 0);
     svr.set_keep_alive_timeout(30);
     svr.set_payload_max_length(64ULL << 20); // 64 MiB JSON body for 400K..2M prompts
+
+    std::string required_api_key;
+    if (const char* ak = hf::env::get("NEFON_API_KEY"); ak && ak[0] != '\0') {
+        required_api_key = trim_ascii_ws(ak);
+    }
+    svr.set_pre_routing_handler([required_api_key](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
+            ? req.get_header_value("Access-Control-Request-Headers")
+            : "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority";
+        res.set_header("Access-Control-Allow-Headers", req_hdrs);
+        if (req.method == "OPTIONS") {
+            res.status = 204;
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (!required_api_key.empty() && req.path != "/health") {
+            const std::string got = extract_api_key_headers(
+                req.has_header("Authorization") ? req.get_header_value("Authorization") : std::string(),
+                req.has_header("x-api-key") ? req.get_header_value("x-api-key") : std::string());
+            if (!const_time_str_eq(got, required_api_key)) {
+                res.status = 401;
+                res.set_header("WWW-Authenticate", "Bearer");
+                res.set_content(
+                    "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
+                    "application/json");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
 
     // CacheScout installs host-RAM ring slots only while inference is idle; disk I/O runs unlocked.
     engine_.set_prefetch_install_gate([this](const std::function<void()>& fn) {
@@ -3970,7 +4001,7 @@ void OpenAiHttpServer::run() {
     std::fprintf(stderr, "[Server] HyperFold-3090 (100%% C++20/CUDA) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, Web UI: http://%s:%d/, model=%s)\n",
                  cfg_.host.c_str(), cfg_.port, cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
-    svr_ptr_ = nullptr;
+    svr_ptr_.store(nullptr, std::memory_order_release);
 }
 
 } // namespace hf

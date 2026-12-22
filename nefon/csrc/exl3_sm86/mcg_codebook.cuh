@@ -712,6 +712,17 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv_lds_pp(
     return ld_wmma_hv(&s_w[l16][0], hi);
 }
 
+__device__ __forceinline__ void mma_a_to_wmma_hv_lds_store(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane, uint32_t (*s_w)[12]
+) {
+    const int wr = lane >> 2;
+    const int wc = lane & 3;
+    s_w[wr][wc]         = a0;
+    s_w[wr + 8][wc]     = a1;
+    s_w[wr][wc + 4]     = a2;
+    s_w[wr + 8][wc + 4] = a3;
+}
+
 // Convert Ampere m16n8k16 Operand-B registers (b0,b1 holding 8 rows x 16 cols across the warp)
 // into native 16x16x16 WMMA operand layout (rows 0..7 valid, rows 8..15 zero-padded).
 __device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1, int lane) {

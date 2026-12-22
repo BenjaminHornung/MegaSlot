@@ -544,6 +544,8 @@ inline const std::vector<Spec>& registry() {
                         "Cache BLAKE3 chain hashes in prefix ring for O(blocks) restore lookup"),
         detail::mk_bool("NEFON_PREFIX_DISK_WRITETHROUGH", "1",
                         "Async write-through new prefix KV/state blocks to NVMe spill dir"),
+        detail::mk_str("NEFON_API_KEY", "", nullptr,
+                       "Optional API key required on HTTP endpoints (except /health and OPTIONS); supports Bearer and x-api-key"),
         // ---- NemoChonk Speed8 engine & kernel knobs ----
         detail::mk_bool("NEFON_NEMOCHONK_GRAPH_CACHE", "1",
                         "Enable fixed-size LRU graph caches for NemoChonk M=1, MTP, and Verify graphs"),

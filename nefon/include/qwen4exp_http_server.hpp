@@ -121,7 +121,7 @@ private:
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
     LiveTelemetry telemetry_;
-    void* svr_ptr_ = nullptr;
+    std::atomic<void*> svr_ptr_{nullptr};
 
     // Continuous batching scheduler (active when engine_.max_batch_slots() > 1)
     struct BatchJob {

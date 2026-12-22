@@ -1038,4 +1038,35 @@ struct AdaptiveSpecController {
     }
 };
 
+// Constant-time string equality for optional MEGASLOT_API_KEY / NEFON_API_KEY checks.
+inline bool const_time_str_eq(const std::string& a, const std::string& b) {
+    const size_t n = std::max(a.size(), b.size());
+    unsigned char diff = static_cast<unsigned char>(a.size() ^ b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+        diff |= static_cast<unsigned char>(ca ^ cb);
+    }
+    return diff == 0u;
+}
+
+// Extract bearer token from Authorization header or raw key from x-api-key header.
+inline std::string extract_api_key_headers(const std::string& authorization_hdr,
+                                           const std::string& x_api_key_hdr) {
+    if (!authorization_hdr.empty()) {
+        std::string auth = trim_ascii_ws(authorization_hdr);
+        if (auth.size() > 7 &&
+            (auth[0] == 'B' || auth[0] == 'b') && (auth[1] == 'E' || auth[1] == 'e') &&
+            (auth[2] == 'A' || auth[2] == 'a') && (auth[3] == 'R' || auth[3] == 'r') &&
+            (auth[4] == 'E' || auth[4] == 'e') && (auth[5] == 'R' || auth[5] == 'r') &&
+            auth[6] == ' ') {
+            return trim_ascii_ws(auth.substr(7));
+        }
+    }
+    if (!x_api_key_hdr.empty()) {
+        return trim_ascii_ws(x_api_key_hdr);
+    }
+    return {};
+}
+
 } // namespace hf

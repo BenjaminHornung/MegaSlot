@@ -1765,7 +1765,7 @@ private:
 
     PrefixHitTelemetry prefix_telemetry_;
     LiveTelemetry telemetry_;
-    void* svr_ptr_ = nullptr;
+    std::atomic<void*> svr_ptr_{nullptr};
 };
 
 } // namespace nemochonk

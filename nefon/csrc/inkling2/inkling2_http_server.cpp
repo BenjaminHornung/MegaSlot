@@ -1,5 +1,6 @@
 #include "inkling2_http_server.hpp"
 #include "env_compat.hpp"
+#include "server_helpers.hpp"
 #include "web_tools.hpp"
 #include <algorithm>
 #include <chrono>
@@ -611,8 +612,8 @@ Inkling2HttpServer::Inkling2HttpServer(
 
 void Inkling2HttpServer::stop() {
     stop_requested_.store(true, std::memory_order_relaxed);
-    if (svr_ptr_) {
-        static_cast<httplib::Server*>(svr_ptr_)->stop();
+    if (void* p = svr_ptr_.load(std::memory_order_acquire)) {
+        static_cast<httplib::Server*>(p)->stop();
     }
 }
 
@@ -1978,10 +1979,41 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 
 void Inkling2HttpServer::run() {
     httplib::Server svr;
-    svr_ptr_ = &svr;
+    svr_ptr_.store(&svr, std::memory_order_release);
     svr.set_read_timeout(600, 0);
     svr.set_write_timeout(600, 0);
     svr.set_keep_alive_timeout(5);
+
+    std::string required_api_key;
+    if (const char* ak = hf::env::get("NEFON_API_KEY"); ak && ak[0] != '\0') {
+        required_api_key = trim_ascii_ws(ak);
+    }
+    svr.set_pre_routing_handler([required_api_key](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
+            ? req.get_header_value("Access-Control-Request-Headers")
+            : "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority";
+        res.set_header("Access-Control-Allow-Headers", req_hdrs);
+        if (req.method == "OPTIONS") {
+            res.status = 204;
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (!required_api_key.empty() && req.path != "/health") {
+            const std::string got = extract_api_key_headers(
+                req.has_header("Authorization") ? req.get_header_value("Authorization") : std::string(),
+                req.has_header("x-api-key") ? req.get_header_value("x-api-key") : std::string());
+            if (!const_time_str_eq(got, required_api_key)) {
+                res.status = 401;
+                res.set_header("WWW-Authenticate", "Bearer");
+                res.set_content(
+                    "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
+                    "application/json");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
 
     if (engine_.max_batch_slots() > 1) {
         scheduler_ = std::make_unique<BatchScheduler>(*this);
@@ -2617,7 +2649,7 @@ void Inkling2HttpServer::run() {
     std::printf("[Server] Nefon Inkling-2-Mini (48-pass Looped MoE) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, Web UI: http://%s:%d/, model=%s)\n",
                 cfg_.host.c_str(), cfg_.port, cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
-    svr_ptr_ = nullptr;
+    svr_ptr_.store(nullptr, std::memory_order_release);
     if (!session_file_.empty() && engine_.seq_len() > 0) {
         std::lock_guard<std::mutex> lk(gen_mtx_);
         (void)engine_.save_session(session_file_, cached_tokens_, snap_tokens_);

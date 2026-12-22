@@ -162,7 +162,7 @@ private:
                         int spec_steps, int spec_accepted, int m1_steps,
                         const std::string& reason, bool think_forced, int reasoning,
                         uint64_t req_id = 0, const char* api = "openai", bool stream = false);
-    void* svr_ptr_ = nullptr;
+    std::atomic<void*> svr_ptr_{nullptr};
     struct BatchScheduler;
     std::unique_ptr<BatchScheduler> scheduler_;
     std::atomic<int> exclusive_waiters_{0};

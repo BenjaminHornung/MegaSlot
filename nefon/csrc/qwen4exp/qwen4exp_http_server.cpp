@@ -1,5 +1,6 @@
 #include "qwen4exp_http_server.hpp"
 #include "server_helpers.hpp"
+#include "env_compat.hpp"
 #include "think_budget.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
@@ -546,8 +547,8 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation_batched(
 
 void Qwen4ExpHttpServer::stop() {
     stop_requested_.store(true);
-    if (svr_ptr_) {
-        static_cast<httplib::Server*>(svr_ptr_)->stop();
+    if (void* p = svr_ptr_.load(std::memory_order_acquire)) {
+        static_cast<httplib::Server*>(p)->stop();
     }
 }
 
@@ -984,19 +985,43 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
 
 void Qwen4ExpHttpServer::run() {
     httplib::Server svr;
-    svr_ptr_ = &svr;
+    svr_ptr_.store(&svr, std::memory_order_release);
 
     svr.set_read_timeout(600, 0);
     svr.set_write_timeout(600, 0);
     svr.set_keep_alive_max_count(128);
     svr.set_payload_max_length(64 * 1024 * 1024);
 
-    svr.set_default_headers({
-        {"Access-Control-Allow-Origin", "*"},
-        {"Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta"},
-        {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"}
+    std::string required_api_key;
+    if (const char* ak = hf::env::get("NEFON_API_KEY"); ak && ak[0] != '\0') {
+        required_api_key = trim_ascii_ws(ak);
+    }
+    svr.set_pre_routing_handler([required_api_key](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
+            ? req.get_header_value("Access-Control-Request-Headers")
+            : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta";
+        res.set_header("Access-Control-Allow-Headers", req_hdrs);
+        if (req.method == "OPTIONS") {
+            res.status = 204;
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (!required_api_key.empty() && req.path != "/health") {
+            const std::string got = extract_api_key_headers(
+                req.has_header("Authorization") ? req.get_header_value("Authorization") : std::string(),
+                req.has_header("x-api-key") ? req.get_header_value("x-api-key") : std::string());
+            if (!const_time_str_eq(got, required_api_key)) {
+                res.status = 401;
+                res.set_header("WWW-Authenticate", "Bearer");
+                res.set_content(
+                    "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
+                    "application/json");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
     });
-    svr.Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
 
     auto serve_web_ui = [&](const httplib::Request&, httplib::Response& res) {
         const auto html = web_ui_html();
@@ -1755,7 +1780,7 @@ void Qwen4ExpHttpServer::run() {
                 cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str(), effective_max_ctx());
     std::fflush(stdout);
     svr.listen(cfg_.host, cfg_.port);
-    svr_ptr_ = nullptr;
+    svr_ptr_.store(nullptr, std::memory_order_release);
 }
 
 } // namespace qwen4exp

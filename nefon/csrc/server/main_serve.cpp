@@ -18,11 +18,14 @@
 #include "env_compat.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,21 +36,53 @@
 
 using namespace hf;
 
-static OpenAiHttpServer* g_server = nullptr;
-static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
-static qwen4exp::Qwen4ExpHttpServer* g_qwen4exp_server = nullptr;
-static nemochonk::NemoChonkHttpServer* g_nemochonk_server = nullptr;
+static std::atomic<OpenAiHttpServer*> g_server{nullptr};
+static std::atomic<inkling2::Inkling2HttpServer*> g_inkling2_server{nullptr};
+static std::atomic<qwen4exp::Qwen4ExpHttpServer*> g_qwen4exp_server{nullptr};
+static std::atomic<nemochonk::NemoChonkHttpServer*> g_nemochonk_server{nullptr};
 static volatile sig_atomic_t g_signal_count = 0;
+static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_last_sig = SIGINT;
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
+    g_last_sig = sig;
+    g_stop_requested = 1;
     if (g_signal_count >= 2) {
         _exit(128 + sig);
     }
-    if (g_server) g_server->stop();
-    if (g_inkling2_server) g_inkling2_server->stop();
-    if (g_qwen4exp_server) g_qwen4exp_server->stop();
-    if (g_nemochonk_server) g_nemochonk_server->stop();
 }
+
+struct SignalWatcher {
+    std::atomic<bool> done{false};
+    std::thread th;
+    SignalWatcher() {
+        th = std::thread([this]() {
+            bool stopped = false;
+            std::chrono::steady_clock::time_point stop_at{};
+            while (!done.load(std::memory_order_relaxed)) {
+                if (!stopped && g_stop_requested) {
+                    stopped = true;
+                    stop_at = std::chrono::steady_clock::now();
+                    std::fprintf(stderr, "\n[megaslot-serve] Shutting down (signal %d)...\n",
+                                 static_cast<int>(g_last_sig));
+                    if (auto* s = g_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_inkling2_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_qwen4exp_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_nemochonk_server.load(std::memory_order_acquire)) s->stop();
+                } else if (stopped &&
+                           std::chrono::steady_clock::now() - stop_at >= std::chrono::seconds(2)) {
+                    std::fprintf(stderr, "[megaslot-serve] Shutdown timeout reached; forcing exit.\n");
+                    _exit(128 + static_cast<int>(g_last_sig));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        });
+    }
+    ~SignalWatcher() {
+        done.store(true, std::memory_order_relaxed);
+        if (th.joinable()) th.join();
+    }
+};
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
 static void rocm_wsl_gpu_wakeup(int device_id) noexcept {
@@ -262,13 +297,15 @@ int main(int argc, char** argv) {
                 opt.scfg.model_id = "nemochonk-nano-95b-a7b-preview";
             }
             nemochonk::NemoChonkHttpServer server(engine, tok, opt.scfg, std::move(session_file), nc_draft_k);
-            g_nemochonk_server = &server;
+            SignalWatcher sig_watch;
+            g_nemochonk_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
+            g_nemochonk_server.store(nullptr, std::memory_order_release);
             return 0;
         }
 
@@ -371,13 +408,15 @@ int main(int argc, char** argv) {
             const int dk = opt.ecfg.dfly2_draft_k_explicit ? opt.ecfg.dfly2_draft_k : 5;
             qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
                                                 std::move(qwen38_session_file), std::move(mmproj_path));
-            g_qwen4exp_server = &server;
+            SignalWatcher sig_watch;
+            g_qwen4exp_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
+            g_qwen4exp_server.store(nullptr, std::memory_order_release);
             return 0;
         }
 
@@ -553,13 +592,15 @@ int main(int argc, char** argv) {
                                       opt.prefill_profile == "photon-dsa" ||
                                       opt.prefill_profile == "photon-dsa-fast");
             inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file), ink2_photon);
-            g_inkling2_server = &server;
+            SignalWatcher sig_watch;
+            g_inkling2_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
+            g_inkling2_server.store(nullptr, std::memory_order_release);
             return 0;
         }
 
@@ -571,13 +612,15 @@ int main(int argc, char** argv) {
 
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg);
-        g_server = &server;
+        SignalWatcher sig_watch;
+        g_server.store(&server, std::memory_order_release);
 #if !defined(_WIN32)
         std::signal(SIGPIPE, SIG_IGN);
 #endif
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
         server.run();
+        g_server.store(nullptr, std::memory_order_release);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[FATAL] %s\n", e.what());
         return 1;
