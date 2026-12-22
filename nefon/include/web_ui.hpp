@@ -458,9 +458,24 @@ button { cursor: pointer; }
 .core-top { display: flex; align-items: center; gap: 7px; }
 .core-name { font-size: 10px; font-weight: 700; color: #fff; line-height: 1.2; }
 .core-sub { font-size: 8px; color: #aeb9b5; margin-top: 2px; }
+.hw-switches { display: flex; flex-direction: column; gap: 3px; }
 .pwr-row {
   display: flex; align-items: center; justify-content: space-between;
-  background: #14171c; border: 1px solid #353b45; padding: 3px 6px;
+  background: #14171c; border: 1px solid #353b45; padding: 2px 6px;
+}
+.dip-row {
+  display: flex; align-items: center; justify-content: space-between;
+  background: #14171c; border: 1px solid #353b45; padding: 2px 6px;
+  transition: border-color 120ms, background 120ms;
+}
+.dip-row.on { background: #231b10; border-color: #d99a26; }
+.dip-row.unavail { opacity: 0.72; }
+.dip-meta { font-size: 7.2px; font-weight: 700; color: #8e9b97; white-space: nowrap; }
+.dip-row.on .dip-meta { color: #f2c14e; }
+.dip-row.on .switch-knob { background: #e0b341; border-top-color: #fff2b8; border-right-color: #7a580f; }
+.m2-dec-pill {
+  padding: 0 4px; font-size: 6.5px; font-weight: 700;
+  background: #33240d; color: #f2c14e; border: 1px solid #d99a26;
 }
 .pwr-btn {
   display: inline-flex; align-items: center; gap: 5px;
@@ -1567,16 +1582,26 @@ pre.snippet {
                 <div class="core-sub g" id="core-model-detail">Waiting for /health</div>
               </div>
             </div>
-            <div class="pwr-row">
-              <button class="pwr-btn" onclick="togglePwr()">
-                <span class="led g" id="pwr-led"></span>
-                <span id="pwr-lbl">PWR ON</span>
-                <span class="switch-track" id="pwr-track"><span class="switch-knob"></span></span>
-              </button>
-              <div class="vents" aria-hidden="true">
-                <div class="vent"></div><div class="vent"></div><div class="vent"></div><div class="vent"></div>
+            <div class="hw-switches">
+              <div class="pwr-row">
+                <button class="pwr-btn" onclick="togglePwr()">
+                  <span class="led g" id="pwr-led"></span>
+                  <span id="pwr-lbl">PWR ON</span>
+                  <span class="switch-track" id="pwr-track"><span class="switch-knob"></span></span>
+                </button>
+                <div class="vents" aria-hidden="true">
+                  <div class="vent"></div><div class="vent"></div><div class="vent"></div><div class="vent"></div>
+                </div>
+                <button class="reset-btn" onclick="toast('Soft-reset skipped: Core stays warm in VRAM')">RST</button>
               </div>
-              <button class="reset-btn" onclick="toast('Soft-reset skipped: Core stays warm in VRAM')">RST</button>
+              <div class="dip-row" id="decensor-dip-row" title="Runtime Steering DIP-Switch (0 Core weight edits · 240 KiB · 0 Cartridge slots used)">
+                <button class="pwr-btn" id="decensor-main-btn" onclick="toggleDecensorMain()">
+                  <span class="led" id="dec-led"></span>
+                  <span id="dec-lbl">DECENSOR OFF</span>
+                  <span class="switch-track off" id="dec-track"><span class="switch-knob"></span></span>
+                </button>
+                <span class="dip-meta" id="dec-meta">240K · BASE</span>
+              </div>
             </div>
             <div>
               <div class="vram-meta"><span>VRAM TOTAL</span><span id="core-vram-txt">— / — GiB</span></div>
@@ -1718,7 +1743,7 @@ pre.snippet {
     <!-- Ultra-Compact Horizontal SNES Hardware Deck -->
     <div class="m2-deck bevel-out">
       <div class="mini-bay bevel-in">
-        <div class="mb-hd"><span>CORE</span><span class="g">100% VRAM</span></div>
+        <div class="mb-hd"><span>CORE</span><span style="display:flex;align-items:center;gap:4px"><span id="m2-dec-pill" class="m2-dec-pill" style="display:none">DECENSOR</span><span class="g">100% VRAM</span></span></div>
         <div>
           <div class="mb-title" id="m2-core-name">connecting...</div>
           <div class="mb-sub" id="m2-core-sub">—</div>
@@ -2464,15 +2489,19 @@ pre.snippet {
             </div>
           </div>
           <div class="cfg-row">
-            <div class="cfg-lbl">--decensor (Opt-in)<small>Map loaded: refusal_vec_v5.pt</small></div>
-            <div class="cfg-ctrl" style="gap:10px">
-              <label style="font-size:8px;display:flex;align-items:center;gap:5px">
-                Think <input type="range" class="retro-slider" style="width:92px" min="0" max="100" value="0" oninput="document.getElementById('dc-th').textContent=(this.value/100).toFixed(2)">
-                <b class="a" id="dc-th">0.00</b>
+            <div class="cfg-lbl">--decensor (Opt-in)<small id="set-dec-map">Not loaded (pass --decensor &lt;map&gt;)</small></div>
+            <div class="cfg-ctrl" style="gap:8px">
+              <button class="toggle-sw" id="set-dec-toggle" onclick="toggleDecensorMain()">
+                <span class="tsw-track" id="set-dec-track"><span class="tsw-knob"></span></span>
+                <span id="set-dec-state">OFF</span>
+              </button>
+              <label style="font-size:8px;display:flex;align-items:center;gap:4px">
+                Think <input type="range" id="set-dec-th-slider" class="retro-slider" style="width:72px" min="0" max="200" step="5" value="100" oninput="document.getElementById('dc-th').textContent=(this.value/100).toFixed(2)" onchange="updateDecensorSliders()">
+                <b class="a" id="dc-th">1.00</b>
               </label>
-              <label style="font-size:8px;display:flex;align-items:center;gap:5px">
-                Ans <input type="range" class="retro-slider" style="width:92px" min="0" max="100" value="0" oninput="document.getElementById('dc-an').textContent=(this.value/100).toFixed(2)">
-                <b class="a" id="dc-an">0.00</b>
+              <label style="font-size:8px;display:flex;align-items:center;gap:4px">
+                Ans <input type="range" id="set-dec-an-slider" class="retro-slider" style="width:72px" min="0" max="200" step="5" value="120" oninput="document.getElementById('dc-an').textContent=(this.value/100).toFixed(2)" onchange="updateDecensorSliders()">
+                <b class="a" id="dc-an">1.20</b>
               </label>
             </div>
           </div>
@@ -2619,6 +2648,8 @@ let lastPollMs = 0;
 let peakTps = 0;
 const sparkHist = [];
 let pwrOn = true;
+let demoDecensor = { loaded: true, enabled: false, map_name: 'nemochonk_decensor_map.safetensors', hotspots: 19, rank: 2, vram_kib: 240.0, strength_scale: 1.0, think_strength: 1.0, answer_strength: 1.2 };
+let decensorBusy = false;
 let slot2Pinned = false;
 let curTab = 'console';
 let monMode = 'monitor'; // 'monitor' | 'chat'
@@ -2718,6 +2749,129 @@ function toggleDemoMode() {
   if (demoMode && !userPickedTarget) { t3Target = 'g4'; g4State = 'training'; }
   toast(demoMode ? 'DEMO PREVIEW enabled — showing sample telemetry' : 'LIVE MODE active — reading real server APIs');
   renderAll();
+}
+
+function getDecensorState() {
+  if (demoMode) return demoDecensor;
+  if (liveStats && liveStats.decensor && typeof liveStats.decensor === 'object') return liveStats.decensor;
+  return { loaded: false, enabled: false, map_name: '', hotspots: 0, rank: 0, vram_kib: 0, strength_scale: 0, think_strength: 0, answer_strength: 0 };
+}
+
+function renderDecensorSwitch() {
+  const d = getDecensorState();
+  const row = document.getElementById('decensor-dip-row');
+  const led = document.getElementById('dec-led');
+  const lbl = document.getElementById('dec-lbl');
+  const trk = document.getElementById('dec-track');
+  const meta = document.getElementById('dec-meta');
+  const m2p = document.getElementById('m2-dec-pill');
+  if (row && led && lbl && trk && meta) {
+    const loaded = !!d.loaded;
+    const on = loaded && !!d.enabled;
+    row.className = 'dip-row' + (on ? ' on' : (!loaded ? ' unavail' : ''));
+    led.className = 'led' + (on ? ' a' : '');
+    trk.className = 'switch-track' + (on ? '' : ' off');
+    if (!loaded) {
+      lbl.textContent = 'DECENSOR N/A';
+      meta.textContent = '--decensor';
+      row.title = 'No --decensor map loaded. Launch megaslot-serve with --decensor <map.safetensors> (0 Core weight edits, 0 Cartridge slots).';
+    } else if (on) {
+      lbl.textContent = 'DECENSOR ON';
+      meta.textContent = `${Number(d.think_strength||0).toFixed(1)}/${Number(d.answer_strength||0).toFixed(1)}`;
+      row.title = `Runtime Decensor ACTIVE (${d.map_name || 'map'} · ${Math.round(d.vram_kib||240)} KiB · ${d.hotspots||0} blocks · 0 Core weight edits)`;
+    } else {
+      lbl.textContent = 'DECENSOR OFF';
+      meta.textContent = `${Math.round(d.vram_kib||240)}K · BASE`;
+      row.title = `Runtime Decensor STANDBY (${d.map_name || 'map'} · ${Math.round(d.vram_kib||240)} KiB) — Core behaves bit-exact as clean Base. Click to toggle ON.`;
+    }
+  }
+  if (m2p) m2p.style.display = (d.loaded && d.enabled) ? 'inline-block' : 'none';
+
+  const sMap = document.getElementById('set-dec-map');
+  const sTrk = document.getElementById('set-dec-track');
+  const sSt = document.getElementById('set-dec-state');
+  const sTh = document.getElementById('set-dec-th-slider');
+  const sAn = document.getElementById('set-dec-an-slider');
+  const dTh = document.getElementById('dc-th');
+  const dAn = document.getElementById('dc-an');
+  if (sMap) {
+    sMap.textContent = d.loaded
+      ? `Map: ${d.map_name || 'loaded'} (${Math.round(d.vram_kib||0)} KiB · ${d.hotspots||0} blk · rank ${d.rank||0})`
+      : 'Not loaded (pass --decensor <map.safetensors>)';
+  }
+  if (sTrk) sTrk.className = 'tsw-track' + (d.loaded && d.enabled ? ' on' : '');
+  if (sSt) sSt.textContent = d.loaded ? (d.enabled ? 'ON' : 'OFF') : 'N/A';
+  if (sTh && sTh !== document.activeElement) {
+    const tv = Math.round(Math.min(2, Math.max(0, Number(d.think_strength || 0))) * 100);
+    sTh.value = String(tv);
+    sTh.disabled = !d.loaded;
+    if (dTh) dTh.textContent = (tv / 100).toFixed(2);
+  }
+  if (sAn && sAn !== document.activeElement) {
+    const av = Math.round(Math.min(2, Math.max(0, Number(d.answer_strength || 0))) * 100);
+    sAn.value = String(av);
+    sAn.disabled = !d.loaded;
+    if (dAn) dAn.textContent = (av / 100).toFixed(2);
+  }
+}
+
+async function applyDecensorUpdate(payload) {
+  if (demoMode) {
+    if (typeof payload.enabled === 'boolean') demoDecensor.enabled = payload.enabled;
+    if (typeof payload.think_strength === 'number') demoDecensor.think_strength = payload.think_strength;
+    if (typeof payload.answer_strength === 'number') demoDecensor.answer_strength = payload.answer_strength;
+    const msg = demoDecensor.enabled
+      ? `DECENSOR ON (Demo · ${demoDecensor.think_strength.toFixed(2)}/${demoDecensor.answer_strength.toFixed(2)} · 240 KiB · 0 Core edits)`
+      : 'DECENSOR OFF (Demo · Clean Base · bit-exact zero-op)';
+    toast(msg); setToast(msg);
+    renderDecensorSwitch();
+    return;
+  }
+  const cur = getDecensorState();
+  if (!cur.loaded) {
+    const msg = 'No --decensor map loaded — start megaslot-serve with --decensor <map.safetensors>';
+    toast(msg); setToast(msg);
+    return;
+  }
+  if (decensorBusy) return;
+  decensorBusy = true;
+  try {
+    const resp = await fetch('/api/decensor', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok || !j.ok) {
+      const em = `DECENSOR toggle failed (HTTP ${resp.status}): ${j.error || 'error'}`;
+      toast(em); setToast(em);
+      return;
+    }
+    if (liveStats && j.decensor) liveStats.decensor = j.decensor;
+    const d = j.decensor || getDecensorState();
+    const okm = d.enabled
+      ? `DECENSOR ON (${Number(d.think_strength).toFixed(2)}/${Number(d.answer_strength).toFixed(2)} · ${Math.round(d.vram_kib)} KiB · prefix isolated)`
+      : 'DECENSOR OFF — Clean Base active (bit-exact zero-op)';
+    toast(okm); setToast(okm);
+    renderDecensorSwitch();
+  } catch (e) {
+    toast('DECENSOR request error: ' + e.message);
+  } finally {
+    decensorBusy = false;
+  }
+}
+
+function toggleDecensorMain() {
+  const cur = getDecensorState();
+  applyDecensorUpdate({ enabled: !cur.enabled });
+}
+
+function updateDecensorSliders() {
+  const sTh = document.getElementById('set-dec-th-slider');
+  const sAn = document.getElementById('set-dec-an-slider');
+  const th = sTh ? Number(sTh.value) / 100 : 1.0;
+  const an = sAn ? Number(sAn.value) / 100 : 1.2;
+  applyDecensorUpdate({ enabled: (th > 0 || an > 0), think_strength: th, answer_strength: an });
 }
 
 function togglePwr() {
@@ -3561,6 +3715,7 @@ function renderAll() {
   renderCircuitBreakers();
   renderSlotsAndShelves();
   renderCoreAndTelemetry();
+  renderDecensorSwitch();
   renderSessionViews();
   renderTab3();
   renderSettings();

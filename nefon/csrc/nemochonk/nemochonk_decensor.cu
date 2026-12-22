@@ -891,7 +891,7 @@ DecensorBlockDeviceView DecensorGpuState::block_device_view(
     DecensorBlockDeviceView v{};
     if (!uploaded_ || d_directions_ == nullptr || d_thresholds_ == nullptr ||
         d_layer_weights_ == nullptr || d_mode_strength_ == nullptr ||
-        cfg.strength_scale <= 0.0f || block_idx < 0 || block_idx >= num_blocks_) {
+        block_idx < 0 || block_idx >= num_blocks_) {
         return v;
     }
     const int slot = block_to_slot_[static_cast<size_t>(block_idx)];
@@ -1091,7 +1091,7 @@ void DecensorGpuState::launch_apply_wide_res_f32(
     cudaStream_t stream) const
 {
     if (!uploaded_ || d_streams_f32 == nullptr || d_mode_strength_ == nullptr ||
-        M <= 0 || num_residuals <= 0 || cfg.strength_scale <= 0.0f) {
+        M <= 0 || num_residuals <= 0) {
         return;
     }
     if (block_idx < 0 || block_idx >= num_blocks_) {

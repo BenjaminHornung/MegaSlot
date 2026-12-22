@@ -172,7 +172,14 @@ public:
     const std::vector<LoRAPhaseGate>& runtime_lora_phase_gates() const noexcept { return runtime_lora_phase_gates_; }
     LoRAPhaseGate runtime_lora_phase_gate(const std::string& name) const noexcept;
     size_t runtime_lora_vram_bytes() const noexcept { return runtime_lora_vram_bytes_; }
-    bool has_decensor() const { return decensor_cfg_.is_enabled() && decensor_gpu_.is_uploaded(); }
+    bool has_decensor_loaded() const noexcept { return decensor_gpu_.is_uploaded(); }
+    bool has_decensor() const noexcept { return decensor_gpu_.is_uploaded() && decensor_cfg_.is_enabled(); }
+    DecensorRuntimeStatus decensor_status() const;
+    bool set_decensor_runtime(
+        bool enabled,
+        float think_strength = -1.0f,
+        float answer_strength = -1.0f,
+        float strength_scale = -1.0f);
     bool decensor_in_think() const noexcept { return decensor_in_think_; }
     void set_decensor_think_mode(bool in_think_mode);
     void set_think_token_ids(int64_t open_id, int64_t close_id) noexcept {
@@ -854,9 +861,15 @@ private:
     // Optional Runtime Conditional Decensoring (nemochonk_decensor_v1 / prose_pc32_gs_v1)
     DecensorConfig decensor_cfg_;
     DecensorGpuState decensor_gpu_;
+    std::string decensor_map_name_;
+    double decensor_vram_kib_ = 0.0;
+    float decensor_saved_strength_scale_ = 1.0f;
+    Hash128 decensor_map_content_hash_{};
+    Hash128 active_decensor_hash_{};
     bool decensor_in_think_ = false;
     int64_t think_open_id_ = 34;
     int64_t think_close_id_ = 35;
+    void recompute_decensor_hash() noexcept;
 
     // Host history, logits, and telemetry
     std::vector<int64_t> history_ids_;
@@ -941,10 +954,17 @@ private:
     bool prefix_fast_lookup_ = true;
     bool prefix_disk_writethrough_ = true;
     int prefix_hashed_blocks_ = 0;
-    Hash128 active_prefix_seed_hash() const noexcept {
+    Hash128 active_adapter_state_hash() const noexcept {
         return Hash128{
-            model_fp_hash_.hi ^ active_runtime_lora_hash_.hi,
-            model_fp_hash_.lo ^ active_runtime_lora_hash_.lo
+            active_runtime_lora_hash_.hi ^ active_decensor_hash_.hi,
+            active_runtime_lora_hash_.lo ^ active_decensor_hash_.lo
+        };
+    }
+    Hash128 active_prefix_seed_hash() const noexcept {
+        const Hash128 ah = active_adapter_state_hash();
+        return Hash128{
+            model_fp_hash_.hi ^ ah.hi,
+            model_fp_hash_.lo ^ ah.lo
         };
     }
     uint64_t model_fp_ = 0;

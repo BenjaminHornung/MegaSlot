@@ -23,7 +23,7 @@ Launch `megaslot-serve` and open `http://127.0.0.1:4481/` in any browser.
 ![MegaSlot Tab 1 — Console Desk](../assets/ui_console_v4.png)
 
 - **Left Storage Racks (Zero Manual Load/Eject):** MegaSlot auto-routes **Slot 2** domain cartridges, `0 MiB` **MemCard** banks (`dev-docs`, `ui-tokens`, `wiki-50k`), and `.clm` **Turbo Lager** tables per request — shelves display real-time standby status and hit telemetry.
-- **Top Hardware Deck:** Core Bay residency (`100% VRAM`), strict **2-Slot** active bays (`Slot 1: Δ_t Pure Thinking` always-on + `Slot 2: On-Demand Domain`), `0 MiB` MemCard bay, and `Turbo Bay` (`FastMTP-v5-208` + `EVICT` + `.clm` speedometer).
+- **Top Hardware Deck:** Core Bay residency (`100% VRAM`), tactile **`PWR ON` / `RST`** controls plus a live **`DECENSOR` Hardware DIP-Switch** (`POST /api/decensor`, `240 KiB` runtime directional steering — zero Core weight edits, zero Cartridge slots consumed, bit-exact clean Base when `OFF`), strict **2-Slot** active bays (`Slot 1: Δ_t Pure Thinking` always-on + `Slot 2: On-Demand Domain`), `0 MiB` MemCard bay, and `Turbo Bay` (`FastMTP-v5-208` + `EVICT` + `.clm` speedometer).
 - **Live Telemetry Bridge:** Prefill rate & TTFT, live Thinking/Answer/Context token counters, live Decode & Speculative Accept %, and VRAM / Prefix Ring status.
 - **Dark CRT Monitor:** Defaults to **`LIVE MONITOR (pi)`** (passive observer — no chat input box required when coding from `pi`, Claude Code, or Cursor) with a 1-click toggle to **`CHAT`** (streams directly to `/v1/chat/completions` with `X-MegaSlot-Client: megaslot-chat`, `reasoning_effort`, `thinking_budget`, and `temperature`).
 
@@ -104,3 +104,10 @@ Implemented in [`nefon/include/living_core_api.hpp`](../../nefon/include/living_
 | `/v1/living-core/remote-stop` | `POST` | `{ "provider": "colab_g4\|ssh_remote" }` |
 | `/v1/living-core/prepare-bundle` | `POST` | `{ "target": "local\|remote" }` |
 | `/v1/living-core/rollback` | `POST` | `{ "slot": 1\|2, "target_version": "<safe_id>" }` |
+
+### 3. Live Runtime Decensor Switch (`GET` / `POST /api/decensor`)
+
+When `megaslot-serve` is started with `--decensor <map.safetensors>` (even with `--decensor-strength 0` to boot cleanly in `OFF` standby), the tiny `~240–288 KiB` steering vectors stay resident on GPU and can be flipped live from the **Tab 1 Core Bay DIP-Switch** or the **Tab 4 `Think`/`Ans` sliders** with **zero restart** and **zero HIP/CUDA graph re-capture**:
+
+- **`GET /api/decensor`** (and `"decensor"` in `GET /api/stats`): returns `{ loaded, enabled, map_name, hotspots, rank, vram_kib, strength_scale, think_strength, answer_strength, threshold_scale }`.
+- **`POST /api/decensor`**: accepts `{ "enabled": true|false, "think_strength": 0..10, "answer_strength": 0..10, "strength_scale": 0..10 }`, updates the graph-safe device scalar `d_mode_strength_`, and isolates prefix cache keys via a dynamic BLAKE3 hash so clean Base and steered KV/state blocks never cross-contaminate.

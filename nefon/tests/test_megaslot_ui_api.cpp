@@ -306,6 +306,8 @@ static void test_web_ui_html() {
     check(html.find("SETTINGS") != std::string_view::npos, "tab SETTINGS present");
     check(html.find("STANDALONE LOCAL MODE") != std::string_view::npos, "local offline status text present");
     check(html.find("/api/live-session") != std::string_view::npos, "live-session endpoint wired");
+    check(html.find("/api/decensor") != std::string_view::npos, "decensor endpoint wired");
+    check(html.find("decensor-dip-row") != std::string_view::npos, "main-page decensor DIP switch present");
     check(html.find("/v1/living-core/status") != std::string_view::npos, "living-core status wired");
     check(html.find("DEMO PREVIEW") != std::string_view::npos, "DEMO PREVIEW toggle present");
     check(html.find(")MS_UI_") == std::string_view::npos, "no raw-string delimiter leak");

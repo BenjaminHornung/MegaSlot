@@ -295,6 +295,7 @@ With session resume on, a small unrelated request (title generation, prediction;
 - `GET /health` — Server status, VRAM arena usage, active adapters (`lora_enabled`, `lora_rank`, `lora_vram_mib`), and context capacity
 - `GET /api/stats` — Live JSON telemetry (prefix ring hits/restores, tail snapshots, speculative stats, LoRA status)
 - `GET /api/live-session` — Bounded, thread-safe passive external-client observer (`pi`, Claude Code, Cursor, API) with live `[THINK]`/tool streaming & 4 drift circuit breakers (`PREFIX_BUST`, `CTX_ROT`, `MTP_COLLAPSE`, `LOOP_WARN`; set `MEGASLOT_UI_LIVE_MONITOR=0` to strip prompt/output text while keeping numeric telemetry)
+- `GET` / `POST /api/decensor` — Read or live-toggle runtime `--decensor` steering (`enabled`, `think_strength`, `answer_strength`, `strength_scale`) with zero restart, zero HIP/CUDA graph re-capture, and automatic BLAKE3 prefix-cache isolation
 - `GET /v1/clm/stats` — Active `.clm` hot/cold path and hit-rate telemetry
 - `GET /v1/living-core/status` — Graceful Living Core status aggregator (`training_live_status.json`, `staging_status.json`, `canary_report.json`, `cycle_history.json`, `memcard_status.json`, `pending_action.json` + live engine snapshot)
 - `POST /v1/living-core/{harvest,train-start,remote-stop,prepare-bundle,rollback}` — Strictly validated atomic `pending_action.json` command queue (zero `fork()`/`system()`; disabled with HTTP `403` under `--living-core-readonly`)

@@ -87,6 +87,7 @@ Run `./megaslot-serve` to see active non-default flags printed cleanly at startu
 | `/health` | `GET` | Server readiness, VRAM arena & context metadata (always unauthenticated) |
 | `/api/stats` | `GET` | Live JSON server telemetry (VRAM, prefix cache, speculative stats, runtime LoRAs) |
 | `/api/live-session` | `GET` | Bounded live external-client session stream (`pi`, Claude Code, Cursor) + 4 drift circuit breakers |
+| `/api/decensor` | `GET` / `POST` | Read or live-toggle runtime `--decensor` steering (`enabled`, `think_strength`, `answer_strength`, `strength_scale`) with automatic prefix-cache isolation |
 | `/v1/clm/stats` | `GET` | Active `.clm` hot/cold file paths and hit statistics |
 | `/v1/living-core/status` | `GET` | Living Core JSON status aggregator + live engine snapshot |
 | `/v1/living-core/{harvest,train-start,remote-stop,prepare-bundle,rollback}` | `POST` | Validated atomic `pending_action.json` action queue (disabled under `--living-core-readonly`) |

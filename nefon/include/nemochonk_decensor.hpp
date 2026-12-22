@@ -36,9 +36,26 @@ struct DecensorConfig {
     float answer_strength = -1.0f; // < 0 uses map JSON default_answer_strength
     float threshold_scale = 1.0f;  // < 0 uses map JSON default_threshold_scale
 
+    bool has_map() const noexcept {
+        return !map_path.empty();
+    }
+
     bool is_enabled() const noexcept {
         return !map_path.empty() && strength_scale > 0.0f;
     }
+};
+
+struct DecensorRuntimeStatus {
+    bool loaded = false;
+    bool enabled = false;
+    std::string map_name;
+    int hotspots = 0;
+    int rank = 0;
+    double vram_kib = 0.0;
+    float strength_scale = 0.0f;
+    float think_strength = 0.0f;
+    float answer_strength = 0.0f;
+    float threshold_scale = 1.0f;
 };
 
 struct DecensorMap {

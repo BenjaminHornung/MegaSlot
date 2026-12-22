@@ -1194,6 +1194,11 @@ void NemoChonkEngine::release() {
     mtp_nanospec_.release();
     decensor_gpu_.free();
     decensor_cfg_ = {};
+    decensor_map_name_.clear();
+    decensor_vram_kib_ = 0.0;
+    decensor_saved_strength_scale_ = 1.0f;
+    decensor_map_content_hash_ = {};
+    active_decensor_hash_ = {};
     decensor_in_think_ = false;
 
     if (h_emb_buf_)       { (void)cudaFreeHost(h_emb_buf_); h_emb_buf_ = nullptr; }
@@ -3478,15 +3483,18 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     }
 
     // 8b. Optional Runtime Conditional Decensoring (nemochonk_decensor_v1)
-    // Loaded BEFORE computing the prefix disk-spill model fingerprint so decensor
-    // map identity and effective strengths isolate persisted KV/state caches.
+    // Loaded whenever --decensor <map> is passed (even with --decensor-strength 0)
+    // so the hardware DIP-switch in the Web UI / POST /api/decensor can toggle live
+    // without restarting or re-capturing HIP/CUDA graphs.
     decensor_cfg_ = opt.decensor;
+    decensor_map_name_.clear();
+    decensor_vram_kib_ = 0.0;
+    decensor_saved_strength_scale_ = (decensor_cfg_.strength_scale > 0.0f) ? decensor_cfg_.strength_scale : 1.0f;
+    decensor_map_content_hash_ = {};
+    active_decensor_hash_ = {};
     decensor_in_think_ = false;
     DecensorMap loaded_dmap;
-    float eff_dec_think = 0.0f;
-    float eff_dec_ans = 0.0f;
-    float eff_dec_tau = 0.0f;
-    if (decensor_cfg_.is_enabled()) {
+    if (decensor_cfg_.has_map()) {
         std::string derr;
         if (!loaded_dmap.load_from_path(decensor_cfg_.map_path, &derr)) {
             throw std::runtime_error("NemoChonkEngine: failed to load decensor map: " + derr);
@@ -3505,19 +3513,38 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
             throw std::runtime_error("NemoChonkEngine: failed to upload decensor map to GPU");
         }
         decensor_gpu_.set_think_mode(false, decensor_cfg_, stream_);
-        eff_dec_think = decensor_cfg_.strength_scale *
-            (decensor_cfg_.think_strength >= 0.0f ? decensor_cfg_.think_strength : loaded_dmap.default_think_strength);
-        eff_dec_ans = decensor_cfg_.strength_scale *
-            (decensor_cfg_.answer_strength >= 0.0f ? decensor_cfg_.answer_strength : loaded_dmap.default_answer_strength);
-        eff_dec_tau = (decensor_cfg_.threshold_scale >= 0.0f)
-            ? decensor_cfg_.threshold_scale
-            : loaded_dmap.default_threshold_scale;
+        std::error_code pec;
+        const std::filesystem::path in_dp(decensor_cfg_.map_path);
+        const std::filesystem::path resolved_dp = std::filesystem::is_directory(in_dp, pec) && !pec
+            ? (in_dp / "nemochonk_decensor_map.safetensors")
+            : in_dp;
+        decensor_map_name_ = resolved_dp.filename().string();
+        if (decensor_map_name_.empty()) decensor_map_name_ = decensor_cfg_.map_path;
+        decensor_vram_kib_ = double(loaded_dmap.directions.size() * sizeof(float)) / 1024.0;
+
+        const uint64_t dc_words[6] = {
+            (uint64_t(uint32_t(loaded_dmap.dim)) << 32) | uint64_t(uint32_t(loaded_dmap.num_blocks)),
+            (uint64_t(uint32_t(loaded_dmap.num_hotspots)) << 32) | uint64_t(uint32_t(loaded_dmap.rank)),
+            PrefixDiskSpill::compute_payload_checksum(
+                loaded_dmap.layer_indices.data(), loaded_dmap.layer_indices.size() * sizeof(int32_t)),
+            PrefixDiskSpill::compute_payload_checksum(
+                loaded_dmap.directions.data(), loaded_dmap.directions.size() * sizeof(float)),
+            PrefixDiskSpill::compute_payload_checksum(
+                loaded_dmap.thresholds.data(), loaded_dmap.thresholds.size() * sizeof(float)),
+            PrefixDiskSpill::compute_payload_checksum(
+                loaded_dmap.layer_weights.data(), loaded_dmap.layer_weights.size() * sizeof(float))
+        };
+        decensor_map_content_hash_ = hf::blake3_128_chain(
+            Hash128{}, reinterpret_cast<const int64_t*>(dc_words), 6);
+        recompute_decensor_hash();
+
+        const DecensorRuntimeStatus dst = decensor_status();
         std::fprintf(stderr,
-            "[nemochonk] Runtime Decensor loaded: %d/%d hotspot blocks, rank=%d, "
-            "think_strength=%.3f, answer_strength=%.3f, threshold_scale=%.3f (%.1f KiB VRAM)\n",
-            loaded_dmap.num_hotspots, cfg_.num_blocks, loaded_dmap.rank,
-            eff_dec_think, eff_dec_ans, eff_dec_tau,
-            double(loaded_dmap.directions.size() * sizeof(float)) / 1024.0);
+            "[nemochonk] Runtime Decensor loaded (%s): %d/%d hotspot blocks, rank=%d, "
+            "enabled=%s, think_strength=%.3f, answer_strength=%.3f, threshold_scale=%.3f (%.1f KiB VRAM)\n",
+            dst.map_name.c_str(), dst.hotspots, cfg_.num_blocks, dst.rank,
+            dst.enabled ? "ON" : "OFF",
+            dst.think_strength, dst.answer_strength, dst.threshold_scale, dst.vram_kib);
         std::fflush(stderr);
     }
 
@@ -3754,34 +3781,10 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
         const Hash128 wt_h = hf::blake3_128_chain(Hash128{}, wt_words.data(), static_cast<int>(wt_words.size()));
         weights_tokenizer_fp_ = wt_h.hi ^ (wt_h.lo * 0x9E3779B97F4A7C15ULL);
 
-        if (decensor_cfg_.is_enabled()) {
-            push_u32(1u);
-            std::error_code pec;
-            const fs::path in_dp(decensor_cfg_.map_path);
-            const fs::path resolved_dp = fs::is_directory(in_dp, pec) && !pec
-                ? (in_dp / "nemochonk_decensor_map.safetensors")
-                : in_dp;
-            const fs::path canon_dp = fs::weakly_canonical(resolved_dp, pec);
-            hash_file_stream(resolved_dp, pec ? resolved_dp.string() : canon_dp.string());
-            push_u32(static_cast<uint32_t>(loaded_dmap.dim));
-            push_u32(static_cast<uint32_t>(loaded_dmap.num_blocks));
-            push_u32(static_cast<uint32_t>(loaded_dmap.num_hotspots));
-            push_u32(static_cast<uint32_t>(loaded_dmap.rank));
-            push_u64(PrefixDiskSpill::compute_payload_checksum(
-                loaded_dmap.layer_indices.data(), loaded_dmap.layer_indices.size() * sizeof(int32_t)));
-            push_u64(PrefixDiskSpill::compute_payload_checksum(
-                loaded_dmap.directions.data(), loaded_dmap.directions.size() * sizeof(float)));
-            push_u64(PrefixDiskSpill::compute_payload_checksum(
-                loaded_dmap.thresholds.data(), loaded_dmap.thresholds.size() * sizeof(float)));
-            push_u64(PrefixDiskSpill::compute_payload_checksum(
-                loaded_dmap.layer_weights.data(), loaded_dmap.layer_weights.size() * sizeof(float)));
-            push_f32(decensor_cfg_.strength_scale);
-            push_f32(eff_dec_think);
-            push_f32(eff_dec_ans);
-            push_f32(eff_dec_tau);
-        } else {
-            push_u32(0u);
-        }
+        // Runtime decensor state is isolated dynamically via active_decensor_hash_
+        // inside active_prefix_seed_hash() so live ON/OFF toggles preserve clean base
+        // prefix caches and never cross-contaminate KV/state blocks.
+        push_u32(0u);
 
         const size_t nwords = (fp_bytes.size() + sizeof(int64_t) - 1) / sizeof(int64_t);
         std::vector<int64_t> fp_words(nwords, 0);
@@ -3839,6 +3842,94 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     initialized_ = true;
 }
 
+void NemoChonkEngine::recompute_decensor_hash() noexcept {
+    if (!decensor_gpu_.is_uploaded() || !decensor_cfg_.is_enabled()) {
+        active_decensor_hash_ = {};
+        return;
+    }
+    const float th = (decensor_cfg_.think_strength >= 0.0f)
+        ? decensor_cfg_.think_strength : decensor_gpu_.default_think_strength();
+    const float an = (decensor_cfg_.answer_strength >= 0.0f)
+        ? decensor_cfg_.answer_strength : decensor_gpu_.default_answer_strength();
+    const float eff_th = decensor_cfg_.strength_scale * std::max(0.0f, th);
+    const float eff_an = decensor_cfg_.strength_scale * std::max(0.0f, an);
+    if (eff_th <= 0.0f && eff_an <= 0.0f) {
+        active_decensor_hash_ = {};
+        return;
+    }
+    const float eff_tau = (decensor_cfg_.threshold_scale >= 0.0f)
+        ? decensor_cfg_.threshold_scale : decensor_gpu_.default_threshold_scale();
+    uint32_t f_th = 0, f_an = 0, f_tau = 0;
+    std::memcpy(&f_th, &eff_th, sizeof(uint32_t));
+    std::memcpy(&f_an, &eff_an, sizeof(uint32_t));
+    std::memcpy(&f_tau, &eff_tau, sizeof(uint32_t));
+    const uint64_t words[4] = {
+        0x444543454E534F52ULL, // "DECENSOR"
+        decensor_map_content_hash_.hi ^ decensor_map_content_hash_.lo,
+        (uint64_t(f_th) << 32) | uint64_t(f_an),
+        uint64_t(f_tau)
+    };
+    active_decensor_hash_ = hf::blake3_128_chain(
+        decensor_map_content_hash_, reinterpret_cast<const int64_t*>(words), 4);
+}
+
+DecensorRuntimeStatus NemoChonkEngine::decensor_status() const {
+    DecensorRuntimeStatus st;
+    st.loaded = decensor_gpu_.is_uploaded();
+    st.map_name = decensor_map_name_;
+    if (!st.loaded) {
+        return st;
+    }
+    st.hotspots = decensor_gpu_.num_hotspots();
+    st.rank = decensor_gpu_.rank();
+    st.vram_kib = std::round(decensor_vram_kib_ * 10.0) / 10.0;
+    st.strength_scale = decensor_cfg_.strength_scale;
+    st.think_strength = (decensor_cfg_.think_strength >= 0.0f)
+        ? decensor_cfg_.think_strength : decensor_gpu_.default_think_strength();
+    st.answer_strength = (decensor_cfg_.answer_strength >= 0.0f)
+        ? decensor_cfg_.answer_strength : decensor_gpu_.default_answer_strength();
+    st.threshold_scale = (decensor_cfg_.threshold_scale >= 0.0f)
+        ? decensor_cfg_.threshold_scale : decensor_gpu_.default_threshold_scale();
+    st.enabled = decensor_cfg_.is_enabled() && (st.think_strength > 0.0f || st.answer_strength > 0.0f);
+    return st;
+}
+
+bool NemoChonkEngine::set_decensor_runtime(
+    bool enabled, float think_strength, float answer_strength, float strength_scale)
+{
+    if (!decensor_gpu_.is_uploaded()) {
+        return false;
+    }
+    const Hash128 old_hash = active_decensor_hash_;
+    if (think_strength >= 0.0f) {
+        decensor_cfg_.think_strength = std::clamp(think_strength, 0.0f, 10.0f);
+    }
+    if (answer_strength >= 0.0f) {
+        decensor_cfg_.answer_strength = std::clamp(answer_strength, 0.0f, 10.0f);
+    }
+    if (!enabled) {
+        if (decensor_cfg_.strength_scale > 0.0f) {
+            decensor_saved_strength_scale_ = decensor_cfg_.strength_scale;
+        }
+        decensor_cfg_.strength_scale = 0.0f;
+    } else {
+        if (strength_scale > 0.0f) {
+            decensor_cfg_.strength_scale = std::clamp(strength_scale, 0.0f, 10.0f);
+            decensor_saved_strength_scale_ = decensor_cfg_.strength_scale;
+        } else if (decensor_cfg_.strength_scale <= 0.0f) {
+            decensor_cfg_.strength_scale = (decensor_saved_strength_scale_ > 0.0f)
+                ? decensor_saved_strength_scale_ : 1.0f;
+        }
+    }
+    recompute_decensor_hash();
+    decensor_gpu_.set_think_mode(decensor_in_think_, decensor_cfg_, stream_);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (active_decensor_hash_ != old_hash) {
+        reset_sequence();
+    }
+    return true;
+}
+
 void NemoChonkEngine::set_decensor_think_mode(bool in_think_mode) {
     decensor_in_think_ = in_think_mode;
     if (in_think_mode) {
@@ -3846,13 +3937,13 @@ void NemoChonkEngine::set_decensor_think_mode(bool in_think_mode) {
     } else if (lora_phase_state_ == 1u) {
         lora_phase_state_ = 2u;
     }
-    if (has_decensor()) {
+    if (has_decensor_loaded()) {
         decensor_gpu_.set_think_mode(in_think_mode, decensor_cfg_, stream_);
     }
 }
 
 void NemoChonkEngine::sync_decensor_think_mode_from_history() {
-    if (!has_decensor() && !has_runtime_lora_) return;
+    if (!has_decensor_loaded() && !has_runtime_lora_) return;
     bool in_think = false;
     const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
     uint8_t ph = has_chat_markers ? 0u : 2u;
@@ -3880,13 +3971,13 @@ void NemoChonkEngine::sync_decensor_think_mode_from_history() {
     }
     lora_phase_state_ = ph;
     decensor_in_think_ = in_think;
-    if (has_decensor()) {
+    if (has_decensor_loaded()) {
         decensor_gpu_.set_think_mode(in_think, decensor_cfg_, stream_);
     }
 }
 
 void NemoChonkEngine::restore_committed_verify_phase(int n_acc, const int64_t* toks) {
-    if (!has_decensor() && !has_runtime_lora_) {
+    if (!has_decensor_loaded() && !has_runtime_lora_) {
         verify_row_phases_count_ = 0;
         verify_row_decensor_count_ = 0;
         return;
@@ -3904,7 +3995,7 @@ void NemoChonkEngine::restore_committed_verify_phase(int n_acc, const int64_t* t
             need_full_rescan = true;
         }
     }
-    if (!need_full_rescan && has_decensor()) {
+    if (!need_full_rescan && has_decensor_loaded()) {
         if (verify_row_decensor_count_ > n_acc && n_acc >= 0) {
             decensor_in_think_ = verify_row_decensor_think_[n_acc];
             decensor_gpu_.set_think_mode(decensor_in_think_, decensor_cfg_, stream_);
@@ -4201,7 +4292,7 @@ void NemoChonkEngine::reset_sequence() {
     last_verify_old_rolling_hash_ = {};
     prefix_hashed_blocks_ = 0;
     prefix_rolling_hash_ = active_prefix_seed_hash();
-    active_prefix_adapter_hash_ = active_runtime_lora_hash_;
+    active_prefix_adapter_hash_ = active_adapter_state_hash();
     history_ids_.clear();
     last_draft_ids_.clear();
     last_draft_d0_tok_ = -1;
@@ -4279,7 +4370,7 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
     if (history_ids_.size() > size_t(cur_pos_)) {
         history_ids_.resize(size_t(cur_pos_));
     }
-    if (has_decensor() || has_runtime_lora_) {
+    if (has_decensor_loaded() || has_runtime_lora_) {
         std::memcpy(verify_row_phases_, last_verify_row_phases_, size_t(MAX_SPEC_K + 1));
         verify_row_phases_count_ = last_verify_row_phases_count_;
         std::memcpy(verify_row_decensor_think_, last_verify_row_decensor_, size_t(MAX_SPEC_K + 1) * sizeof(bool));
@@ -4802,7 +4893,7 @@ void NemoChonkEngine::run_block_multi(
     const int H = cfg_.dim;
     const int R_RES = cfg_.num_residuals;
     const int sh_ff = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
-    const DecensorBlockDeviceView dec = has_decensor()
+    const DecensorBlockDeviceView dec = has_decensor_loaded()
         ? decensor_gpu_.block_device_view(b, decensor_cfg_)
         : DecensorBlockDeviceView{};
 
@@ -4958,7 +5049,7 @@ void NemoChonkEngine::run_block_superbatch(
     const int sh_ff = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
     const int L = cfg_.moe_latent_dim;
     const int K = cfg_.moe_top_k;
-    const DecensorBlockDeviceView dec = has_decensor()
+    const DecensorBlockDeviceView dec = has_decensor_loaded()
         ? decensor_gpu_.block_device_view(b, decensor_cfg_)
         : DecensorBlockDeviceView{};
 
@@ -5236,7 +5327,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
     if (has_runtime_lora_) {
         stage_runtime_lora_think_flags(tokens, M_wide, /*save_spec_hist=*/false, peek_next_tok);
     }
-    if (has_decensor()) {
+    if (has_decensor_loaded()) {
         bool next_think = decensor_in_think_;
         for (int m = 0; m < M_wide; ++m) {
             if (think_open_id_ >= 0 && tokens[m] == think_open_id_) next_think = true;
@@ -5392,7 +5483,7 @@ void NemoChonkEngine::forward_chunk(
     if (has_runtime_lora_) {
         stage_runtime_lora_think_flags(tokens, M, save_spec_hist, peek_next_tok);
     }
-    if (has_decensor()) {
+    if (has_decensor_loaded()) {
         // Track tokenizer [THINK] / [/THINK] boundaries automatically.
         // During speculative verify (save_spec_hist && M > 1), only advance think mode for
         // tokens[0] (the confirmed pending token) so rejected draft tokens cannot flip mode;
@@ -6013,7 +6104,7 @@ void NemoChonkEngine::forward_chunk(
         const auto& spec = bw.spec;
         const bool fuse_next_moe =
             fuse_graph_ac && (b + 1 < n_blocks) && (blocks_[b + 1].spec.ffn_type == FfnType::Moe);
-        const DecensorBlockDeviceView dec = has_decensor()
+        const DecensorBlockDeviceView dec = has_decensor_loaded()
             ? decensor_gpu_.block_device_view(b, decensor_cfg_)
             : DecensorBlockDeviceView{};
 
@@ -6442,7 +6533,7 @@ void NemoChonkEngine::eval_prefill(
     if (start_pos == 0) {
         bool already_matches =
             (cur_pos_ > 0 && cur_pos_ < n_tokens &&
-             active_prefix_adapter_hash_ == active_runtime_lora_hash_);
+             active_prefix_adapter_hash_ == active_adapter_state_hash());
         if (already_matches) {
             for (int i = 0; i < cur_pos_; ++i) {
                 if (history_ids_[i] != tokens[i]) {
@@ -8014,7 +8105,7 @@ void NemoChonkEngine::resolve_prefix_hashes_locked(
     out_hashes.resize(static_cast<size_t>(max_blocks));
     Hash128 h = active_prefix_seed_hash();
     bool fast_match = prefix_fast_lookup_ && !last_prefix_hashes_.empty() &&
-                      (last_prefix_adapter_hash_ == active_runtime_lora_hash_);
+                      (last_prefix_adapter_hash_ == active_adapter_state_hash());
     const size_t blk_bytes = size_t(PREFIX_BLOCK_TOKENS) * sizeof(int64_t);
     for (int b = 0; b < max_blocks; ++b) {
         const size_t tok_off = size_t(b) * size_t(PREFIX_BLOCK_TOKENS);
@@ -8196,11 +8287,11 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         std::lock_guard<std::mutex> lk(prefix_mtx_);
         const bool chain_ok =
             (first_blk == 0) ||
-            (last_prefix_adapter_hash_ == active_runtime_lora_hash_ &&
+            (last_prefix_adapter_hash_ == active_adapter_state_hash() &&
              size_t(first_blk) <= last_prefix_hashes_.size() &&
              last_prefix_hashes_[size_t(first_blk - 1)] == blk_entries.front().parent_h);
         if (chain_ok) {
-            last_prefix_adapter_hash_ = active_runtime_lora_hash_;
+            last_prefix_adapter_hash_ = active_adapter_state_hash();
             last_prefix_hashes_.resize(size_t(last_blk));
             last_prefix_tokens_.resize(size_t(last_blk) * size_t(PREFIX_BLOCK_TOKENS));
             for (const auto& be : blk_entries) {
@@ -8686,7 +8777,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     last_verify_valid_ = false;
     prefix_hashed_blocks_ = n_blocks_restore;
     prefix_rolling_hash_ = target_hash;
-    active_prefix_adapter_hash_ = active_runtime_lora_hash_;
+    active_prefix_adapter_hash_ = active_adapter_state_hash();
     sync_decensor_think_mode_from_history();
 
     // Promote disk-loaded KV blocks and state into the RAM rings AFTER GPU restore completes.
@@ -8775,8 +8866,9 @@ void NemoChonkEngine::save_session(const std::string& path) const {
     hdr.history_len    = uint64_t(history_ids_.size());
     hdr.has_mtp        = mtp_.loaded ? 1ULL : 0ULL;
     hdr.model_fp       = model_fp_;
-    hdr.lora_hash_hi   = active_runtime_lora_hash_.hi;
-    hdr.lora_hash_lo   = active_runtime_lora_hash_.lo;
+    const Hash128 ah_save = active_adapter_state_hash();
+    hdr.lora_hash_hi   = ah_save.hi;
+    hdr.lora_hash_lo   = ah_save.lo;
     os.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     if (hdr.history_len > 0) {
         os.write(reinterpret_cast<const char*>(history_ids_.data()),
@@ -8873,8 +8965,8 @@ bool NemoChonkEngine::load_session(const std::string& path) {
         hdr.history_len != uint64_t(hdr.cur_pos) ||
         hdr.has_mtp != (mtp_.loaded ? 1ULL : 0ULL) ||
         hdr.model_fp != model_fp_ ||
-        hdr.lora_hash_hi != active_runtime_lora_hash_.hi ||
-        hdr.lora_hash_lo != active_runtime_lora_hash_.lo) {
+        hdr.lora_hash_hi != active_adapter_state_hash().hi ||
+        hdr.lora_hash_lo != active_adapter_state_hash().lo) {
         return false;
     }
 
@@ -8979,7 +9071,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     gdp_ring_slot_ = 0;
     prefix_hashed_blocks_ = 0;
     prefix_rolling_hash_ = active_prefix_seed_hash();
-    active_prefix_adapter_hash_ = active_runtime_lora_hash_;
+    active_prefix_adapter_hash_ = active_adapter_state_hash();
     sync_gdp_ring_slot_to_device();
     sync_decensor_think_mode_from_history();
     h_logits_ = std::move(logits);

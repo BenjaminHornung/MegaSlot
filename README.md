@@ -41,7 +41,7 @@
     <img src="docs/assets/ui_console_v4.png" alt="MegaSlot SNES Studio Console v4 — Tab 1 Console Desk" width="100%">
   </a>
   <br>
-  <sub><b>Tab 1 — CONSOLE (`/`):</b> Super Famicom hardware deck, strict 2-Slot auto-routed Cartridge bays (<code>Slot 1: Δ_t Pure Thinking</code> + <code>Slot 2: On-Demand Domain</code>), <code>0 MiB</code> MemCard rack, <code>.clm</code> Turbo Lager, live telemetry bridge, and dark CRT <code>LIVE MONITOR (pi)</code> / <code>CHAT</code> screen.</sub>
+  <sub><b>Tab 1 — CONSOLE (`/`):</b> Super Famicom hardware deck with tactile <code>PWR ON</code> &amp; live <code>DECENSOR</code> DIP-switch (<code>POST /api/decensor</code>, <code>0</code> Core weight edits, <code>0</code> Cartridge slots used), strict 2-Slot auto-routed Cartridge bays (<code>Slot 1: Δ_t Pure Thinking</code> + <code>Slot 2: On-Demand Domain</code>), <code>0 MiB</code> MemCard rack, <code>.clm</code> Turbo Lager, live telemetry bridge, and dark CRT <code>LIVE MONITOR (pi)</code> / <code>CHAT</code> screen.</sub>
 </p>
 
 <table>

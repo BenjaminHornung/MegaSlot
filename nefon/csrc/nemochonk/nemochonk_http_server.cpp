@@ -2781,6 +2781,91 @@ void NemoChonkHttpServer::run() {
         });
     }
 
+    auto decensor_status_json = [&]() -> nlohmann::json {
+        const auto dst = engine_.decensor_status();
+        return {
+            {"loaded", dst.loaded},
+            {"enabled", dst.enabled},
+            {"map_name", dst.map_name},
+            {"hotspots", dst.hotspots},
+            {"rank", dst.rank},
+            {"vram_kib", dst.vram_kib},
+            {"strength_scale", std::round(dst.strength_scale * 1000.0) / 1000.0},
+            {"think_strength", std::round(dst.think_strength * 1000.0) / 1000.0},
+            {"answer_strength", std::round(dst.answer_strength * 1000.0) / 1000.0},
+            {"threshold_scale", std::round(dst.threshold_scale * 1000.0) / 1000.0}
+        };
+    };
+
+    svr.Get("/api/decensor", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(safe_json_dump(nlohmann::json{{"ok", true}, {"decensor", decensor_status_json()}}), "application/json");
+    });
+
+    svr.Post("/api/decensor", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!engine_.has_decensor_loaded()) {
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{
+                {"ok", false},
+                {"error", "No --decensor map loaded at startup"},
+                {"decensor", decensor_status_json()}
+            }), "application/json");
+            return;
+        }
+        nlohmann::json body = nlohmann::json::object();
+        if (!req.body.empty()) {
+            try {
+                body = nlohmann::json::parse(req.body);
+            } catch (const std::exception& e) {
+                res.status = 400;
+                res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", std::string("Invalid JSON: ") + e.what()}}), "application/json");
+                return;
+            }
+        }
+        if (!body.is_object()) {
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", "Expected JSON object"}}), "application/json");
+            return;
+        }
+        const auto cur = engine_.decensor_status();
+        bool enabled = cur.enabled;
+        if (body.contains("enabled")) {
+            if (!body["enabled"].is_boolean()) {
+                res.status = 400;
+                res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", "'enabled' must be a boolean"}}), "application/json");
+                return;
+            }
+            enabled = body["enabled"].get<bool>();
+        }
+        auto parse_opt_strength = [&](const char* key, float& out_val) -> bool {
+            if (!body.contains(key)) return true;
+            if (!body[key].is_number()) return false;
+            const double v = body[key].get<double>();
+            if (!std::isfinite(v) || v < 0.0 || v > 10.0) return false;
+            out_val = static_cast<float>(v);
+            return true;
+        };
+        float think_s = -1.0f;
+        float answer_s = -1.0f;
+        float scale_s = -1.0f;
+        if (!parse_opt_strength("think_strength", think_s) ||
+            !parse_opt_strength("answer_strength", answer_s) ||
+            !parse_opt_strength("strength_scale", scale_s)) {
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", "Strength fields must be numbers in [0.0, 10.0]"}}), "application/json");
+            return;
+        }
+        auto lease = turn_gate_.acquire(RequestPriority::High, nullptr, 5000);
+        if (!lease) {
+            res.status = 503;
+            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"error", "Engine busy — retry decensor toggle"}}), "application/json");
+            return;
+        }
+        (void)cudaSetDevice(cfg_.device_id);
+        const bool ok = engine_.set_decensor_runtime(enabled, think_s, answer_s, scale_s);
+        res.status = ok ? 200 : 400;
+        res.set_content(safe_json_dump(nlohmann::json{{"ok", ok}, {"decensor", decensor_status_json()}}), "application/json");
+    });
+
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
@@ -2796,6 +2881,9 @@ void NemoChonkHttpServer::run() {
         if (engine_.has_runtime_lora()) {
             feats.push_back("runtime_lora");
             feats.push_back("runtime_lora_phase_gate");
+        }
+        if (engine_.has_decensor_loaded()) {
+            feats.push_back("runtime_decensor");
         }
         nlohmann::json rt_phases = nlohmann::json::object();
         for (const std::string& n : engine_.runtime_lora_names()) {
@@ -2820,6 +2908,8 @@ void NemoChonkHttpServer::run() {
             {"runtime_lora_phases", rt_phases},
             {"active_lora", engine_.active_runtime_lora_name()},
             {"active_lora_phase", lora_phase_gate_name(engine_.active_runtime_lora_phase_gate())},
+            {"decensor_loaded", engine_.has_decensor_loaded()},
+            {"decensor_enabled", engine_.has_decensor()},
             {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
             {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
         };
@@ -2924,6 +3014,7 @@ void NemoChonkHttpServer::run() {
             {"runtime_lora_phases", rt_phases_stats},
             {"active_lora", engine_.active_runtime_lora_name()},
             {"active_lora_phase", lora_phase_gate_name(engine_.active_runtime_lora_phase_gate())},
+            {"decensor", decensor_status_json()},
             {"kv_cache", kv_mode_str},
             {"statetier_int8", engine_.statetier_int8()},
             {"drafter", drafter_str},
