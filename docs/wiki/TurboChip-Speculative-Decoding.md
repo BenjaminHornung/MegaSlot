@@ -82,3 +82,18 @@ Switch `TurboChip` tiers live without restarting `megaslot-serve` (`turbo: 0 | 1
 | **`T1`** | `FastMTP` (`turbo: 1`) | **`200.0 t/s`** | **`1.41×`** | `58.9%` spec acceptance |
 | **`T2 Cold`** | `FastMTP` + suffix (`turbo: 2`, empty `.clm`) | `206.0 t/s` | `1.45×` | Instant in-session copy boost |
 | **`T2 Warm`** | `FastMTP` + suffix + warm `.clm` | **`394.4 t/s`** | **`2.78×`** | `86.2%` spec, `92.7%` `.clm` accept *(up to `499 t/s` in steady-state Gate 4b)* |
+
+---
+
+## 6. Pillar #1: `TurboChip v3` Fused MTP Kernels & `[mtp-prof]` (Opt-In)
+
+Four fused MTP kernels (single-graph multi-step predicated draft with Scalar-L0 early-exit and optional closed-form Bellman cumulative survival gates) plus per-turn `[mtp-prof]` timing instrumentation (`MEGASLOT_MTP_PROFILE=1` / `NEFON_MTP_PROFILE=1`) are shipped in the engine.
+
+**Honest Default Decision (`=0` opt-in):** Live RX 7900 XTX (`gfx1100`) A/B testing proved the legacy `MTP_CHAIN_K` scheduling faster than predicated v3 on current silicon:
+
+| Path | Env Toggle | RX 7900 XTX Result (Weighted `tok/s`) | Default |
+| :--- | :--- | :---: | :---: |
+| **Legacy `MTP_CHAIN_K` scheduling** | `NEFON_TURBOCHIP_V3=0`, `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` | **`200.94 / 208.56 wtd tok/s`** | **Default ON** |
+| **Opt-in `TurboChip v3` predicated draft** | `NEFON_TURBOCHIP_V3=1` (+ optional `_BELLMAN`, `_GATE_A=0.23`, `_GATE_B0=0.46`) | `194.32 / 202.25 wtd tok/s` | Opt-in (`0`) |
+
+Both `NEFON_TURBOCHIP_V3=0` and `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` remain opt-in defaults for reproducible re-testing on future architectures (e.g. RDNA4 / Blackwell) and `Core v6` checkpoints. Enable `MEGASLOT_MTP_PROFILE=1` (alias `NEFON_MTP_PROFILE=1`) to log per-turn `draft / shortlist / verify / kv` timings to `stderr`.

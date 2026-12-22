@@ -2,6 +2,7 @@
 
 - **[Home](Home)**
 - **[Retro Console Web UI (v4.1)](Retro-Console-Web-UI)**
+- **[MegaSlot Studio Chat (:4482)](MegaSlot-Studio-Chat)**
 - **[Architecture](Architecture)**
 
 **Quickstarts & Guides**

@@ -54,6 +54,34 @@ Every number below was measured live on physical **RX 7900 XTX (`gfx1100`)** har
 
 ---
 
+## 1b. Pillars #1–#4 & MegaSlot Studio Live RX 7900 XTX Verification
+
+Measured directly on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, ROCm 10.3)**:
+
+| Pillar / Gate | Metric / Scenario | Verified Result | Notes / Defaults |
+| :--- | :--- | :--- | :--- |
+| **Pillar #1: `TurboChip v3` A/B** | Legacy `MTP_CHAIN_K` vs. predicated `v3` (`4` fused kernels + `[mtp-prof]`) | Legacy **`200.94 / 208.56 wtd tok/s`** vs. `v3` `194.32 / 202.25 wtd tok/s` | `NEFON_TURBOCHIP_V3=0` & `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` kept opt-in |
+| **Pillar #2: `.mslot` Fast Boot** | Cold Safetensors → Warm `.mslot` (`verify=0`) | **`44.13 s` → `5.29–6.84 s`** (**`6.46×–8.35×`**) | `2.22–3.41 s` GPU restore @ `6.9–10.7 GB/s`, **`4/4` bit-exact SHA-256 parity** |
+| **Pillar #2: `.mslot` + PrefixRing** | `+PrefixRing 8G / Spill 16G` warm console boot | **`6.21 s`** (**`7.10×`** vs. `44.13 s`) | Currently bypassed when `--lora-slot0`, `--lora-slot1`, or `--lora-runtime` is active |
+| **Pillar #2: Big↔Big Switching** | `35K↔35K` interactive switch | **`98.9–256.3 ms`** (**`42×–108×`** faster) | **`99.9%`** cache hit, **`6/6`** needles PASS |
+| **Pillar #2: Big↔Big Switching** | `71K↔71K` interactive switch | **`101.3–411.7 ms`** (**`54×–222×`** faster) | **`100.0%`** cache hit, **`6/6`** needles PASS |
+| **Studio: Zero-Cache-Break Effort** | 7-turn `HIGH → MAX → PERSIST → NONE → MAX → LOW → HIGH` (`Core v6`) | **`96.7%–99.6%`** prefix cache hit | `cap` + Token-`34` `-inf` mask: **exact `0` think tokens on `NONE`** |
+| **Studio: Byte-Exact `[BRANCH]`** | Turn 1 of newly branched chat (`Core v6`) | **`99.0%`** prefix cache hit | Shares prefix checkpoints automatically; `[REWIND]` protects shared memories via `origin_message_id` |
+| **Studio: Stage M3 T4 Retrieval Gate** | Frozen 120-query suite (pure stdlib Phase 1 `Seeder`s) | **`97.50%`** Overall (`117/120`) | **`100.0%`** Mono · **`95.0%`** DE↔EN (`57/60`) · `< 2.5 ms` CPU verifier |
+
+### Full Verification Test Matrix (`0` Failures)
+
+| Test Suite | Result | Scope |
+| :--- | :---: | :--- |
+| C++ CPU CTests | **`34/34` PASS** | `.mslot`, `TurboChip v3` CPU, Pillar #3 & M1, hardening & UX |
+| RX 7900 XTX GPU Parity | **`365/365` PASS** | Full NemoChonk & kernel silicon parity (`gfx1100`) |
+| MegaSlot Studio + Playwright | **`28/28` PASS** | Offline CSP, rich-text + ` ```chart `, rewind/branch, memories, HUD |
+| Stage M3 Compaction & Taint | **`15/15` PASS** | 6-step APEC verifier, CAS+Rebase, 5-level taint anti-laundering, redaction |
+| PowerShell Tooling | **`7/7` PASS** | `scripts/start_megaslot.ps1` & `scripts/megaslot_clm_sync.py` |
+| Live RX 7900 XTX (`Core v6`) + Playwright E2E | **`8/8` PASS** | End-to-end effort, branch, tools, telemetry & console checks |
+
+---
+
 ## 2. Official Base `MXFP4` (`59 GiB`) vs. `Swift-NemoChonk-95B-v5-EXL3` (`23 GiB`)
 
 *(Measured at `feat/nemochonk-engine @ 63bbb84`, `--kv-cache k4v2 --max-context 262144 --no-prefix-ring --mtp --draft-k 3 --verify-k-max 6`, `cached_tokens = 0`.)*
@@ -112,6 +140,8 @@ Every number below was measured live on physical **RX 7900 XTX (`gfx1100`)** har
 ## 5. Post-`Core v6` Engineering Roadmap (Tracked Items)
 
 - **Long-prompt greedy determinism & safe guest preemption:** Resolve `>= 1,120`-token uninterrupted baseline non-determinism (observed even on `T0 M=1`) and design a serialized, lock-safe token-boundary preemption path before re-introducing `MEGASLOT_GUEST_PREEMPT=1` (the unsafe lock-bypass path was removed; `TurnGate::Priority::High` queuing remains active).
-- **`EffortLog` `append` mode:** Fix the `none → high` thinking bias (`2/4` vs `exact` `4/4`) and re-benchmark with user/assistant-history chats before changing `MEGASLOT_EFFORT_SWITCH_MODE` from `exact`.
+- **`EffortLog` `append` mode:** Legacy default remains `MEGASLOT_EFFORT_SWITCH_MODE=exact` (`4/4` PASS on `Swift-v5` vs. `2/4` on `none→high`). In **MegaSlot Studio** on **`Core v6`**, `cap` + Token-`34` mask on `NONE` paired with `append` on `LOW/HIGH/MAX/PERSIST` passed the full 7-turn effort gate at **`96.7%–99.6%`** hit with **exact `0` think tokens on `NONE`**.
+- **`.mslot` with active runtime LoRAs:** Extend `.mslot` warm boot to cover active `--lora-slot0`, `--lora-slot1`, and `--lora-runtime` combinations (currently cleanly bypassed to Safetensors load).
+- **`TurboChip v3` re-evaluation:** Kept opt-in (`NEFON_TURBOCHIP_V3=0`, `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0`) after live RX 7900 XTX A/B favored legacy scheduling (`200.94 / 208.56` vs. `194.32 / 202.25 wtd tok/s`); re-test on RDNA4 / Blackwell and future `Core` releases.
 - **Stage-1 length-bucketed effort tagging & `LoopCart`:** Ship bucketed effort labels (`0t→none`, `1..550t→low`, `551..1800t→high`, `>1800t→max`), Half-Bit EXL3 `Core v6` checkpoints, and `Slot 2` Power LoopCarts (`MAX_ACTIVE_LOOPERS=1`). See **[Build Your Own Cartridges](Build-Your-Own-Cartridges.md)** to train custom adapters today.
 - **Standalone ROCm `RPATH` polish:** Align `megaslot-serve`'s embedded ROCm `RPATH` with `test_nemochonk_gpu_parity` on dual-ROCm hosts so `LD_LIBRARY_PATH` overrides aren't needed.

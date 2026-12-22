@@ -1,0 +1,261 @@
+{
+  "description": "Pinned 100%-offline vendored runtime assets for MegaSlot Studio Chat (zero CDN, zero node_modules)",
+  "total_bytes": 3410538,
+  "total_kb": 3330.6,
+  "packages": {
+    "markdown-it": {
+      "version": "14.1.0",
+      "license": "MIT"
+    },
+    "dompurify": {
+      "version": "3.2.6",
+      "license": "MPL-2.0 OR Apache-2.0"
+    },
+    "katex": {
+      "version": "0.16.22",
+      "license": "MIT"
+    },
+    "@highlightjs/cdn-assets": {
+      "version": "11.11.1",
+      "license": "BSD-3-Clause"
+    },
+    "mermaid": {
+      "version": "11.4.1",
+      "license": "MIT"
+    }
+  },
+  "files": [
+    {
+      "path": "markdown-it.min.js",
+      "package": "markdown-it",
+      "version": "14.1.0",
+      "license": "MIT",
+      "bytes": 123618,
+      "sha256": "38c70a1e7ca91ab40e2d9e6e60129851a717ed1c7d4acbbdd41bf9503791cf68"
+    },
+    {
+      "path": "purify.min.js",
+      "package": "dompurify",
+      "version": "3.2.6",
+      "license": "MPL-2.0 OR Apache-2.0",
+      "bytes": 22305,
+      "sha256": "89e1fa7647cb495370d3a997ace4387f5d15d9f4c5af12352c53daa400956287"
+    },
+    {
+      "path": "katex.min.js",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 276701,
+      "sha256": "e8d885505949f3a5f4abdd5dd0d53696bd1371ad26ffbf4f310dcd77c8cdae89"
+    },
+    {
+      "path": "katex.min.css",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 21219,
+      "sha256": "d84ea43bc9f3d9dadda3378058d93f51c4129408570d17bcaa3642068997740b"
+    },
+    {
+      "path": "highlight.min.js",
+      "package": "@highlightjs/cdn-assets",
+      "version": "11.11.1",
+      "license": "BSD-3-Clause",
+      "bytes": 127496,
+      "sha256": "c4a399dd6f488bc97a3546e3476747b3e714c99c57b9473154c6fb8d259b9381"
+    },
+    {
+      "path": "langs/powershell.min.js",
+      "package": "@highlightjs/cdn-assets",
+      "version": "11.11.1",
+      "license": "BSD-3-Clause",
+      "bytes": 4448,
+      "sha256": "8357484cd585fb36f36d0b3eab33518e7fdfdc2e54f1066a4ce73e505567e166"
+    },
+    {
+      "path": "langs/dockerfile.min.js",
+      "package": "@highlightjs/cdn-assets",
+      "version": "11.11.1",
+      "license": "BSD-3-Clause",
+      "bytes": 521,
+      "sha256": "7b11edef6889d2bf9dd30799ce2212bae9b469cbb1793d4d216b65c274c96079"
+    },
+    {
+      "path": "langs/cmake.min.js",
+      "package": "@highlightjs/cdn-assets",
+      "version": "11.11.1",
+      "license": "BSD-3-Clause",
+      "bytes": 2538,
+      "sha256": "f5aea94d0a349d118d14237cb350bd01b91c512e6c7c06801af1697066dfafab"
+    },
+    {
+      "path": "fonts/KaTeX_AMS-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 28076,
+      "sha256": "0cdd387c9590a1a9f9794560022dbb59654a7d86f187aa0c81495ad42d3a7308"
+    },
+    {
+      "path": "fonts/KaTeX_Caligraphic-Bold.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 6912,
+      "sha256": "de7701e42cf1f4cf0b766c03fb27977207eee2f4fd5d76fa82188406da43ea4c"
+    },
+    {
+      "path": "fonts/KaTeX_Caligraphic-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 6908,
+      "sha256": "5d53e70ad607c2352162dec9e0923fb54ecdafaccbf604cd8dcf7d00facb989b"
+    },
+    {
+      "path": "fonts/KaTeX_Fraktur-Bold.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 11348,
+      "sha256": "74444efd593c005e3f4573b44524704c0af0a937fe911cca9e94068d0d140d3f"
+    },
+    {
+      "path": "fonts/KaTeX_Fraktur-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 11316,
+      "sha256": "51814d270d06ff0255dba0799994fa4d8c84d11f09951d47595f4abb1f3602dc"
+    },
+    {
+      "path": "fonts/KaTeX_Main-Bold.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 25324,
+      "sha256": "0f60d1b897938ec918c8ce073092411baf9438f6739465693ff18b0f9d20b021"
+    },
+    {
+      "path": "fonts/KaTeX_Main-BoldItalic.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 16780,
+      "sha256": "99cd42a3c072d918f2f44984a807cf7aa16e13545fd0875fc07c6c65f99e715b"
+    },
+    {
+      "path": "fonts/KaTeX_Main-Italic.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 16988,
+      "sha256": "97479ca6cce906abc961ecac96faa5f9ca2e61b8e7670d475826bcdee9a7c267"
+    },
+    {
+      "path": "fonts/KaTeX_Main-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 26272,
+      "sha256": "c2342cd8b869e01752a9321dc17213fc40d4d04c79688c1d43f2cf316abd7866"
+    },
+    {
+      "path": "fonts/KaTeX_Math-BoldItalic.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 16400,
+      "sha256": "dc47344dbb6cb5b655c8460d561f4df5f501b90c804ad3c6cec65fe322351ab1"
+    },
+    {
+      "path": "fonts/KaTeX_Math-Italic.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 16440,
+      "sha256": "7af58c5ec8f132a2ddde9027c6d7814decce4d3b822a11192a42a20e2e973264"
+    },
+    {
+      "path": "fonts/KaTeX_SansSerif-Bold.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 12216,
+      "sha256": "e99ae51144bf1232efcc1bfe5add36262c6866b0faab24fa75740e1b98577a62"
+    },
+    {
+      "path": "fonts/KaTeX_SansSerif-Italic.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 12028,
+      "sha256": "00b26ac825e2095056396e0553b8ac26d3f8ad158c3826e28b4c45b385c4714a"
+    },
+    {
+      "path": "fonts/KaTeX_SansSerif-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 10344,
+      "sha256": "68e8c73ef42afd3ccec58bf0fba302cce448938e7fc020a5e31f8a952eee1342"
+    },
+    {
+      "path": "fonts/KaTeX_Script-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 9644,
+      "sha256": "036d4e95149b69ff9bcc0cd55771efeb25ffa3947293e69acd78d5ac328c684b"
+    },
+    {
+      "path": "fonts/KaTeX_Size1-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 5468,
+      "sha256": "6b47c40166b6dbe21a5dfca7718413f2147fd2399be1ba605d8ad39cedf25dfe"
+    },
+    {
+      "path": "fonts/KaTeX_Size2-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 5208,
+      "sha256": "d04c54219f9eaec6d4d4fd42dfb28785975a4794d6b2fc71e566b9cd6db842dd"
+    },
+    {
+      "path": "fonts/KaTeX_Size3-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 3624,
+      "sha256": "73d591271b1604960cb10bb90fee021670af7297017e0e98480b332d11f51995"
+    },
+    {
+      "path": "fonts/KaTeX_Size4-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 4928,
+      "sha256": "a4af7d414440a1c1790825cfb700cf9cf43b0f2c4b04f0ebc523011ad9853ec0"
+    },
+    {
+      "path": "fonts/KaTeX_Typewriter-Regular.woff2",
+      "package": "katex",
+      "version": "0.16.22",
+      "license": "MIT",
+      "bytes": 13568,
+      "sha256": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b"
+    },
+    {
+      "path": "mermaid.min.js",
+      "package": "mermaid",
+      "version": "11.4.1",
+      "license": "MIT",
+      "bytes": 2571900,
+      "sha256": "a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e"
+    }
+  ]
+}

@@ -21,6 +21,7 @@
 <p align="center">
   <a href="docs/wiki/Home.md"><b>Wiki Home</b></a> ·
   <a href="docs/wiki/Retro-Console-Web-UI.md"><b>Retro Web UI v4.1</b></a> ·
+  <a href="docs/wiki/MegaSlot-Studio-Chat.md"><b>Studio Chat (:4482)</b></a> ·
   <a href="docs/wiki/Quickstart-NemoChonk-95B.md"><b>Quickstart (95B / 256K)</b></a> ·
   <a href="docs/wiki/Build-Your-Own-Cartridges.md"><b>Build Your Own Cartridges</b></a> ·
   <a href="https://huggingface.co/hdbenni/Swift-NemoChonk-95B-v5-EXL3-2.1bpw"><b>HF Weights (22.98 GiB)</b></a> ·
@@ -35,7 +36,7 @@
 
 ## Retro SNES Studio Console Web UI (`v4.1`)
 
-`megaslot-serve` embeds a **zero-dependency, single-binary Retro SNES Studio Console (`v4.1`)** directly at `http://127.0.0.1:4481/` (zero CDN, zero external JS/CSS, zero GPU overhead). Now with **`1440p AUTO` proportional scaling** (`135% @ 2560×1440`), **live prefill `tok/s · % · ETA`**, prominent **`GPU SILICON LIVE` sensor telemetry** (Linux AMD `sysfs`, NVIDIA `NVML`, Windows/WSL2 AMD `ADL2` bridge via [`scripts/win_gpu_telemetry_bridge.py`](scripts/win_gpu_telemetry_bridge.py)), **3-line live-tail CRT blocks + `AUTO-SCROLL`**, **`PREFIX_BUST` X-Ray**, **`[✂ ABORT]` (`73.5 ms`) & `[⚡ FORCE </THINK>]` (`41.3–43.6 ms`)**, unified **`/api/ui-snapshot` + 4-viewer `10 Hz` SSE** (`+0.42%` @ `T1`, `-0.18%` noise floor @ `T2 Warm`, `0` HIP capture errors), live **`POST /api/config` + SSD Cache Limit dry-run preview**, **Daily Savings Ledger**, and **anti-smuggling security hardening**.
+`megaslot-serve` embeds a **zero-dependency, single-binary Retro SNES Studio Console (`v4.1`)** directly at `http://127.0.0.1:4481/` (zero CDN, zero external JS/CSS, zero GPU overhead; disable with `--no-web-ui` for headless API serving). Now with **5 navigation entries** (adding the live-probed **`STUDIO CHAT`** link to optional **[MegaSlot Studio `:4482`](docs/wiki/MegaSlot-Studio-Chat.md)**), **`1440p AUTO` proportional scaling** (`135% @ 2560×1440`), **stepped pixel micro-animations across all 5 views** (`prefers-reduced-motion`), **live `Slot 0` bar (`GET/POST /api/slot0`)**, **live prefill `tok/s · % · ETA`**, prominent **`GPU SILICON LIVE` sensor telemetry** (Linux AMD `sysfs`, NVIDIA `NVML`, Windows/WSL2 AMD `ADL2` bridge via [`scripts/win_gpu_telemetry_bridge.py`](scripts/win_gpu_telemetry_bridge.py)), **3-line live-tail CRT blocks + `AUTO-SCROLL`**, **`PREFIX_BUST` X-Ray**, **`[✂ ABORT]` (`73.5 ms`) & `[⚡ FORCE </THINK>]` (`41.3–43.6 ms`)**, unified **`/api/ui-snapshot` + 4-viewer `10 Hz` SSE** backed by **`NemoChonkMoePool::cached_stats()`** (eliminating blocking GPU→host `cudaMemcpy`; `+0.42%` @ `T1`, `-0.18%` noise floor @ `T2 Warm`, `0` HIP capture errors), live **`POST /api/config` + SSD Cache Limit dry-run preview**, **Daily Savings Ledger**, and **anti-smuggling security hardening**.
 
 <p align="center">
   <a href="docs/wiki/Retro-Console-Web-UI.md">
@@ -82,10 +83,10 @@ MegaSlot splits local frontier inference into four cleanly isolated hardware-ins
 
 | Slot / Layer | What It Is | Footprint | Status |
 | :--- | :--- | :--- | :--- |
-| **1. `Core`** *(Frozen Base)* | Immutable high-fidelity compressed base model (`Swift-NemoChonk-95B-v5-EXL3`, `Qwen4-35B-A3B`, `Qwen3.8-176B`, `Inkling-2-Mini`) — now with native **Half-Bit EXL3 (`1.5 / 2.5 / 3.5 bpw`, `mul1`)** ready for `Core v6` | **`19.81 GiB`** experts + **`2.05 GiB`** backbone = **`100%` VRAM** on 1× 24 GB GPU | **Production** |
-| **2. `TurboChip`** *(Lossless Speed)* | **100% lossless** speculative acceleration: bundled `FastMTP-v5-208` + `EVICT` online cost planner + 2-tier `.clm` suffix memory + persistent NVMe prefix cache (`--prefix-spill-dir`) | `465 MiB` VRAM (`FastMTP`) + DDR5/NVMe | **Production** (`143 → 200–408 tok/s`) |
-| **3. `MemCard`** *(Zero-VRAM Knowledge)* | Pure DDR5/NVMe version-tagged knowledge & documentation banks (`dev_docs`, `ui_tokens`, `wiki_core_50k`) — instant updates, `0` weight drift | **`0 MiB` VRAM** | **Active (`mid_turn_append`)** |
-| **4. `Cartridge`** *(Strict 2-Slot Skills)* | **Slot 1 (Always-On):** `Δ_t` Pure Thinking (`Core_t = Core_0 + Δ_t`, trained fresh from `Core_0`) · **Slot 2 (On-Demand Auto-Routed):** Software/Agentic, Pure UI, Pure 3D (`--lora-runtime`) | **`~15–35 MiB`** BF16 runtime LoRA (`0` base experts evicted) | **Runtime LoRA Live / `LoopCart` Roadmap** |
+| **1. `Core`** *(Frozen Base)* | Immutable high-fidelity compressed base model (`Swift-NemoChonk-95B-v5-EXL3`, `Qwen4-35B-A3B`, `Qwen3.8-176B`, `Inkling-2-Mini`) — native **Half-Bit EXL3 (`1.5 / 2.5 / 3.5 bpw`, `mul1`)** + **`.mslot`** hashed GPU-arena fast boot (`5.29–6.84 s` warm, `4/4` SHA-256 parity) | **`19.81 GiB`** experts + **`2.05 GiB`** backbone = **`100%` VRAM** on 1× 24 GB GPU | **Production** |
+| **2. `TurboChip`** *(Lossless Speed)* | **100% lossless** speculative acceleration: bundled `FastMTP-v5-208` + `EVICT` online cost planner + 2-tier `.clm` suffix memory + persistent NVMe prefix cache (`--prefix-spill-dir`) + Big↔Big switching (`98.9–411.7 ms`). Opt-in `TurboChip v3` fused MTP kernels shipped (`=0` default after A/B) | `465 MiB` VRAM (`FastMTP`) + DDR5/NVMe | **Production** (`143 → 200–408 tok/s`) |
+| **3. `MemCard`** *(Zero-VRAM Knowledge)* | Pure DDR5/NVMe version-tagged knowledge banks (`dev_docs`, `ui_tokens`, `wiki_core_50k`) + optional **MegaSlot Studio** `L3`/`L4b` memories (4-tier trust matrix, 5-level taint, Stage M3 zero-loss APEC compaction) | **`0 MiB` VRAM** | **Active** |
+| **4. `Cartridge`** *(3-Slot Additive LoRA)* | **Slot 0 (`--lora-slot0`, live `GET/POST /api/slot0`)** reversible `OPSDC` thinking efficiency · **Slot 1 (`--lora-slot1`)** always-on `Δ_t` Pure Thinking · **Slot 2 (`--lora-runtime` / `--lora-pinned`)** `128 MiB` VRAM hot-pool (`0 µs` swap) | **`128 MiB`** hot-pool (`0` base experts evicted) | **Live** (`LoopCart` Roadmap) |
 
 ---
 
@@ -94,6 +95,11 @@ MegaSlot splits local frontier inference into four cleanly isolated hardware-ins
 | Capability | Measured Result | Hardware / Model Path |
 | :--- | :--- | :--- |
 | **95B MoE 100% in 24 GB VRAM (`Swift-v5-EXL3`)** | **`200.0 tok/s`** cold (`T1`) · **`394.4–499 tok/s`** warm (`.clm`) · **`427.6 tok/s`** workspace `.clm` ingest (`1.80×` vs cold, `3.02×` vs `T0`) | 1× RX 7900 XTX (`12,752/12,752` experts in VRAM, `0 MiB` offload) |
+| **`.mslot` Fast Console Boot (Pillar #2)** | Cold Safetensors **`44.13 s`** → Warm `.mslot` (`verify=0`) **`5.29–6.84 s`** (**`6.46×–8.35×`**, `2.22–3.41 s` GPU restore @ `6.9–10.7 GB/s`, **`4/4` bit-exact SHA-256**); w/ `+PrefixRing 8G / Spill 16G` **`6.21 s` (`7.10×`)** | Bypassed when `--lora-slot0`/`--lora-slot1`/`--lora-runtime` is active |
+| **Big↔Big Interactive Session Switching** | **`35K↔35K`:** **`98.9–256.3 ms`** (`99.9%` hit, **`42×–108×`**, `6/6` needles) · **`71K↔71K`:** **`101.3–411.7 ms`** (`100.0%` hit, **`54×–222×`**, `6/6` needles) | 1× RX 7900 XTX (`0 B` extra VRAM) |
+| **`TurboChip v3` A/B (Pillar #1, Honest Default)** | `4` fused MTP kernels + `MEGASLOT_MTP_PROFILE=1` shipped; legacy **`200.94 / 208.56 wtd tok/s`** beat opt-in `v3` (`194.32 / 202.25`) | `NEFON_TURBOCHIP_V3=0`, `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` |
+| **MegaSlot Studio (`:4482`) Live Gates (`Core v6`)** | 7-turn effort **`96.7%–99.6%`** hit (**exact `0` think tok on `NONE`**) · **`[BRANCH]` Turn 1:** **`99.0%`** hit · **Stage M3 120-Query T4 Gate:** **`97.50%` (`117/120`)** / `100.0%` Mono / `95.0%` DE↔EN (`57/60`) | Pure stdlib + SQLite WAL/FTS5 (`0 MiB` VRAM, offline CSP) |
+| **Full Verification Matrix (`0` Failures)** | **`34/34`** C++ CPU CTests · **`365/365`** GPU Parity · **`28/28`** Studio + Playwright · **`15/15`** Stage M3 · **`7/7`** PowerShell Tooling · **`8/8`** Live RX 7900 XTX + Playwright E2E | `gfx1100` (ROCm 10.3) + CPU CI |
 | **Sprint B Cold Prefill & NVMe Spill (`fffc1c0`, 7 patches)** | **64K:** `21.16 s` → **`19.72 s` (`3,241 t/s`, `-6.8%`, DSA `-32.9%`)** · **252K:** `95.31 s` → **`89.06 s` (`2,798 t/s`, `-6.5%`, DSA `-17.2%`)** · Write-through `+1,725 ms` → **`≈ 0 ms`** · 8T restore `838 → 589 ms` (`-29.7%`) | 1× RX 7900 XTX (`340/340` GPU parity, `40/40` WSL2 stress) |
 | **8K Checkpoint Ladder & `ResidentMap + 4× ParkedSession`** | Mid-edit `@50K/64K`: `19.37 s` → **`4.67 s` (`4.14×` faster)** · Guest return 64K: `289.5 →` **`85.6 ms` (`3.38×`)** · 120K: `511.0 →` **`79.6 ms` (`6.42×`, O(1)!)** · SSD 40K trim: `36 s →` **`276 ms` (`>100×`)** | Bit-exact greedy parity (`0 B` extra VRAM, `<dir>/sessions/*.sess`) |
 | **Claude Code `/v1/messages` & Live Control (Sprints A & C)** | **`98.96–99.01%`** multi-turn cache hit (`161–167 ms` vs `6,099 ms` = **`37×`**) · Prefill cancel **`54.5–71.7 ms`** · Preemptible `/api/warm` **`40.5 ms`** (`494×`) · `10 Hz` SSE **`+0.42%` / `-0.18%`** (`0` capture errors) | `x-anthropic-billing-header` stripped · `smuggled_hits=0` |
@@ -183,6 +189,18 @@ Connect **Claude Code** directly via the native Anthropic Messages API (zero pro
 }
 ```
 
+### 4. 1-Click Daily Launcher & Optional MegaSlot Studio (`:4482`)
+
+On Windows + WSL2, launch the full stack in one command (PowerShell 5.1 & 7+; auto-detects `Core-v6` & `Swift-v5` and starts `win_gpu_telemetry_bridge.py` + `megaslot-serve` + `studio/megaslot_studio.py`):
+
+```powershell
+.\scripts\start_megaslot.ps1 -Studio
+# Optional toggles: -NoStudio  -NoGpuBridge  -NoMslotCache  -WatchRepo <dir>  -Monitor2  -DryRun
+```
+
+- **Feed live git diffs or watched files to `.clm`:** `python scripts/megaslot_clm_sync.py --git-diff` (or `--watch`).
+- **[MegaSlot Studio (`studio/`, `:4482`)](docs/wiki/MegaSlot-Studio-Chat.md):** Optional, 100%-offline local pixel chat cockpit (`0 MiB` VRAM, pure Python 3 stdlib + SQLite WAL/FTS5, vendored `markdown-it@14.1.0` / `DOMPurify@3.2.6` / `KaTeX@0.16.22` / `highlight.js@11.11.1` / `mermaid@11.4.1` strict + pure-SVG Pixel CRT ` ```chart `). Includes separate `[THINK]` tail, collapsible `[WEB LIVE]` tool groups, attachments + lightbox, zero-cache-break effort (`NONE ↔ LOW ↔ HIGH ↔ MAX ↔ PERSIST`), 2-click armed `[REWIND]` & byte-exact `[BRANCH]`, 4-tier trust matrix + 5-level `blob_taint` anti-laundering + secret redaction, DuckDuckGo / allowlisted TinyFish MCP + SSRF image proxy, and Stage M3 async APEC compaction (`chat_recall`, `memory_recall`). Disable components anytime with `-NoStudio`, `--no-mcp`, or `--no-compaction`.
+
 > Want to run **Qwen4-35B-A3B** with PHOTON-DSA v2 + DFly2 instead? See [nefon/README.md](nefon/README.md) for the complete Qwen4 Quickstart, Prefill Profiles (Levels 1–4), and multi-turn reuse guide.
 
 ---
@@ -192,17 +210,18 @@ Connect **Claude Code** directly via the native Anthropic Messages API (zero pro
 Full technical guides live in [`docs/wiki/`](docs/wiki/Home.md) (and mirror cleanly into the GitHub Wiki tab via [`scripts/sync_github_wiki.sh`](scripts/sync_github_wiki.sh)):
 
 - **[Wiki Home](docs/wiki/Home.md)** — 4-layer console model & full guide index
-- **[Retro Console Web UI (SNES Studio v4.1)](docs/wiki/Retro-Console-Web-UI.md)** — All 4 tabs, `1440p AUTO` scaling, `GPU SILICON LIVE` + Windows/WSL2 bridge, `PREFIX_BUST` X-Ray, `[✂ ABORT]`/`[⚡ FORCE </THINK>]`, `/api/ui-snapshot` + 4-viewer `10 Hz` SSE, live `POST /api/config`, Daily Savings Ledger & `/v1/living-core/*`
+- **[Retro Console Web UI (SNES Studio v4.1)](docs/wiki/Retro-Console-Web-UI.md)** — 5-entry rail (incl. live `STUDIO CHAT` link), `slot0` bar, stepped pixel micro-animations (`prefers-reduced-motion`), `1440p AUTO` scaling, `GPU SILICON LIVE` + Windows/WSL2 bridge, `PREFIX_BUST` X-Ray, `[✂ ABORT]`/`[⚡ FORCE </THINK>]`, `/api/ui-snapshot` + 4-viewer `10 Hz` SSE (`cached_stats()`), live `POST /api/config`, Daily Savings Ledger & `/v1/living-core/*`
+- **[MegaSlot Studio Chat (`studio/`, `:4482`)](docs/wiki/MegaSlot-Studio-Chat.md)** — Optional 100%-offline local pixel chat cockpit: SQLite WAL/FTS5, vendored rich-text + ` ```chart `, zero-cache-break effort (`96.7%–99.6%` hit, `0` think on `NONE`), armed `[REWIND]` & `[BRANCH]` (`99.0%` hit), 4-tier trust + 5-level taint, DuckDuckGo/TinyFish MCP + SSRF proxy, and Stage M3 APEC compaction (`97.50%` T4 gate)
 - **[Build Your Own Cartridges (Community Cookbook)](docs/wiki/Build-Your-Own-Cartridges.md)** — 100% generic guide to build `0 MiB` MemCards, `Slot 1` Living Core `Δ_t` adapters (via `living_core_triage.py`), and `Slot 2` Domain Cartridges from your own docs, agent sessions, or public MIT/Apache-2.0 datasets
-- **[Architecture](docs/wiki/Architecture.md)** — Static GPU Arena, EXL3-v5 mixed-BPW + **Half-Bit EXL3 (`1.5/2.5/3.5 bpw`)**, Per-Layer Narrowing, Lingotrim `147K`, `GDP-H3` + `NoPE-DSA`, Double-Buffered `SafetensorsLoader`
+- **[Architecture](docs/wiki/Architecture.md)** — Static GPU Arena, `.mslot` fast boot, EXL3-v5 mixed-BPW + **Half-Bit EXL3 (`1.5/2.5/3.5 bpw`)**, 3-Slot Runtime-LoRA (`128 MiB` hot-pool), `992..995` & Token-34 masks, `cached_stats()`, Per-Layer Narrowing, Lingotrim `147K`, `GDP-H3` + `NoPE-DSA`, Double-Buffered `SafetensorsLoader`
 - **[Quickstart: NemoChonk-95B (24 GB / 256K)](docs/wiki/Quickstart-NemoChonk-95B.md)** — Build, download, launch, reasoning efforts (`none`/`low`/`high`/`max`/`persistent`)
-- **[TurboChip Speculative Decoding & `.clm` Memory](docs/wiki/TurboChip-Speculative-Decoding.md)** — Cold vs. Warm TurboChip, `FastMTP-v5-208`, `EVICT` planner, workspace `.clm` hunk ingest (`427.6 t/s`), live `POST /api/config` tier switching, `--lora-pinned`
-- **[256K Long Context & Persistent NVMe Prefix Cache](docs/wiki/Long-Context-256K-and-Prefix-Cache.md)** — Phase-4A host-mapped KV, WHT-128 INT4 indexer, Sprint B 7 patches, 8K checkpoint ladder, whole-session SSD limit, `ResidentMap + 4× ParkedSession` & `EffortLog`
-- **[RX 7900 XTX & Single-GPU Benchmarks](docs/wiki/Benchmarks-RX-7900-XTX.md)** — Complete Sprint A/B/C before-vs-after silicon tables, paired Base `MXFP4` vs. `Swift-v5-EXL3` numbers (`low`/`high`/`max`), Needle gates (`37/37`), Tool-Calling (`60/60`), Termination & Post-`Core v6` roadmap
-- **[CLI & Environment Flags Reference](docs/wiki/CLI-and-Environment-Flags.md)** — Complete `megaslot-serve` flags, HTTP endpoints & `MEGASLOT_*` / `NEFON_*` environment registry (`251` registered)
+- **[TurboChip Speculative Decoding & `.clm` Memory](docs/wiki/TurboChip-Speculative-Decoding.md)** — Cold vs. Warm TurboChip, `FastMTP-v5-208`, `EVICT` planner, opt-in `TurboChip v3` + `[mtp-prof]`, workspace `.clm` hunk ingest (`427.6 t/s`), live `POST /api/config` tier switching, `--lora-pinned`
+- **[256K Long Context & Persistent NVMe Prefix Cache](docs/wiki/Long-Context-256K-and-Prefix-Cache.md)** — Phase-4A host-mapped KV, WHT-128 INT4 indexer, **`.mslot` fast boot (`6.46×–8.35×`)**, **Big↔Big switching (`35K↔35K` / `71K↔71K`)**, Sprint B 7 patches, 8K checkpoint ladder, whole-session SSD limit, `ResidentMap + 4× ParkedSession` & `/api/warm` `EffortLog` + `PriorityTurnGate`
+- **[RX 7900 XTX & Single-GPU Benchmarks](docs/wiki/Benchmarks-RX-7900-XTX.md)** — Complete Pillars #1–#4, Sprint A/B/C tables, 6-suite Test Matrix (`0` failures), paired Base `MXFP4` vs. `Swift-v5-EXL3`, Needle gates (`37/37`), Tool-Calling (`60/60`), & Post-`Core v6` roadmap
+- **[CLI & Environment Flags Reference](docs/wiki/CLI-and-Environment-Flags.md)** — Complete `megaslot-serve` flags (incl. `--mslot-cache`, `--lora-slot0/1`, `--no-web-ui`, `--studio-url`), HTTP endpoints (`GET/POST /api/slot0`), scripts & `MEGASLOT_*` / `NEFON_*` environment registry (`267` registered)
 - **[Troubleshooting (ROCm, HIP, WSL2 & 24 GB VRAM)](docs/wiki/Troubleshooting-ROCm-WSL2.md)** — Device ordinals, ROCm 10.3/7.2 libs, VRAM tuning, and `Swift-v5` think budgets
 
-> **Honest Opt-In Defaults & Post-`Core v6` Roadmap:** `MEGASLOT_EFFORT_SWITCH_MODE=exact` (`append` opt-in), `MEGASLOT_GUEST_PREEMPT=0` (experimental opt-in — parity blocked on `>=1,120`-tok baseline non-determinism & `T1` `300`-tok guest divergence), and `MEGASLOT_DSA_IDX_SPLIT_HIST=0` (faster on RX 7900 XTX). Upcoming `Core v6` work focuses on length-bucketed Stage-1 effort tagging, Half-Bit EXL3 checkpoints, `LoopCart` Power Cartridges (`MAX_ACTIVE_LOOPERS=1`), long-prompt determinism, and standalone ROCm `RPATH` polish.
+> **Honest Opt-In Defaults & Limitations:** `NEFON_TURBOCHIP_V3=0` & `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` (legacy scheduling won live RX 7900 XTX A/B: `200.94 / 208.56` vs. `194.32 / 202.25 wtd tok/s`), `.mslot` fast boot is bypassed while `--lora-slot0`/`--lora-slot1`/`--lora-runtime` is active, `MEGASLOT_EFFORT_SWITCH_MODE=exact` (legacy default; Studio `Core v6` verifies `cap`+Token-34 on `NONE` + `append` on `LOW..PERSIST` at `96.7%–99.6%` hit), `MEGASLOT_GUEST_PREEMPT=0` (mid-decode bypass disabled), and `MEGASLOT_DSA_IDX_SPLIT_HIST=0` (faster on RX 7900 XTX). Upcoming `Core v6` work covers length-bucketed Stage-1 effort tagging, Half-Bit EXL3 checkpoints, `LoopCart` Power Cartridges (`MAX_ACTIVE_LOOPERS=1`), long-prompt determinism, and standalone ROCm `RPATH` polish.
 
 ---
 
@@ -242,12 +261,13 @@ nefon/                       Active C++20/CUDA/HIP engine (builds `megaslot-serv
   CMakeLists.txt             Build config (CUDA default, -DMEGASLOT_USE_HIP=ON for AMD ROCm)
   README.md                  Engine CLI reference, prefill profiles (Levels 1-4), API examples & metrics
   include/
-    web_ui.hpp               Embedded 4-Tab SNES Studio Console v4 HTML/CSS/JS (zero external assets)
+    web_ui.hpp               Embedded 5-entry SNES Studio Console v4.1 HTML/CSS/JS (zero external assets)
+    mslot_arena_cache.hpp      .mslot hashed GPU-arena fast-boot cache (NMGSLOT1, BLAKE3-256 Merkle)
     live_session_monitor.hpp Bounded thread-safe live `pi`/Claude Code observer + 4 drift circuit breakers
     living_core_api.hpp      Living Core status aggregator + atomic pending_action.json command queue
     exl3_format.hpp          Shared EXL3 integer + half-bit (1.5/2.5/3.5 bpw) tile geometry helpers
     gpu_telemetry.hpp        Cross-platform GPU silicon sensors (Linux sysfs, NVML, Windows/WSL2 ADL2 bridge)
-    serve_cli.hpp            Unified CLI parser & settings_registry.hpp (251 MEGASLOT_*/NEFON_* flags)
+    serve_cli.hpp            Unified CLI parser & settings_registry.hpp (267 MEGASLOT_*/NEFON_* flags)
     hip_compat/              RDNA3/4 HIP compatibility layer & kernels
   csrc/
     nemochonk/               Native NemoChonk-95B engine (GDP-H3, NoPE-DSA, EXL3-v5 + half-bit, FastMTP, EVICT, .clm, decensor)
@@ -262,10 +282,13 @@ nefon/                       Active C++20/CUDA/HIP engine (builds `megaslot-serv
     tokenizer/               Tekken v15 & Qwen4 tiktoken/PCRE2 tokenizers & chat/tool encoders
     server/                  OpenAI + Anthropic HTTP/SSE server, auth/CORS, /api/live-session, /v1/living-core/*
   tests/                     CTest suites (CPU + GPU parity, test_exl3_half_bit_parity, test_megaslot_ui_api, EVICT, .clm, spill, NT)
+studio/                      Optional MegaSlot Studio (:4482) — pure stdlib + SQLite WAL/FTS5 + offline vendored UI
 docs/
   assets/                    Retro SNES SVG banner & authentic 1440x900 shipping Web UI screenshots
-  wiki/                      Full MegaSlot Wiki (incl. Build-Your-Own-Cartridges, Retro Web UI v4.1, Benchmarks, 256K, CLI)
+  wiki/                      Full MegaSlot Wiki (incl. MegaSlot-Studio-Chat, Build-Your-Own-Cartridges, Web UI v4.1, Benchmarks)
 scripts/
+  start_megaslot.ps1         1-click Windows/WSL2 launcher (PowerShell 5.1 & 7+, auto-detects Core-v6 / Swift-v5)
+  megaslot_clm_sync.py       Git-diff / live-watch workspace hunk sync into POST /v1/clm/ingest_workspace
   win_gpu_telemetry_bridge.py Zero-dependency Windows AMD ADL2 PMLog telemetry bridge for WSL2
   sync_github_wiki.sh        One-command mirror from docs/wiki/ into GitHub Wiki (with automatic asset URL rewrite)
 ROADMAP.md                   Tracked architecture & experiment roadmap

@@ -80,4 +80,30 @@ Sprint B cuts cold prefill latency, eliminates write-through spill overhead, mak
 - **Claude Code `/v1/messages` Stability:** Strips volatile `x-anthropic-billing-header` lines cleanly, defaults `preserve_thinking=true` (opt-out with `false`), and uses a **3 GiB default state ring** (`>= 32 GiB` host RAM) + `--prefix-spill-gib` (e.g. `25 GiB`). Measured across 4 turns: **`98.96%–99.01%` cache hit rate** (`161–167 ms` TTFT vs. `6,099 ms` = **`37×` faster**).
 - **`EffortLog` (`MEGASLOT_EFFORT_SWITCH_MODE`):** Supports `exact` (**default**, verified `4/4` PASS), `append` (**opt-in**, `2/4` PASS due to `none→high` thinking bias — keep opt-in pending `Core v6` re-test), and `cap` via the `X-MegaSlot-Effort` header.
 - **Guest Preemption (`MEGASLOT_GUEST_PREEMPT=0` — mid-decode path disabled):** The earlier experimental mid-decode lock-bypass preemption path was removed in Sprint C audit fixes after failing parity (`0/7` main exact + `3/3` `300`-tok guest divergence under `T1`) and exposing concurrent-GPU hazards. `X-MegaSlot-Priority: high` / `X-Nefon-Priority: high` now safely jump ahead of queued Normal/Low requests via `TurnGate::Priority::High` with zero concurrent GPU access.
-- **Preemptible `/api/warm`:** Yields in **`40.5 ms`** (`HTTP 409`) when a real request arrives (down from `~20,000 ms`, **`494×` faster**).
+- **Preemptible `/api/warm`:** Wired through **`EffortLog`**, **`SessionParking`**, and **`PriorityTurnGate`** preemption — yields in **`40.5 ms`** (`HTTP 409`) when a real request arrives (down from `~20,000 ms`, **`494×` faster**).
+
+---
+
+## 5. Pillar #2: `.mslot` Hashed GPU-Arena Fast Console Boot & Big↔Big Session Switching
+
+### A. `.mslot` Fast Boot (`--mslot-cache`, `nefon/include/mslot_arena_cache.hpp`)
+
+Saves the fully initialized GPU arena once (`NMGSLOT1` v1 header, `256 B`, `16 MiB` chunked BLAKE3-256 Merkle leaves, double-buffered pinned host DMA staging) so subsequent launches skip Safetensors parsing and repacking:
+
+| Boot Path (RX 7900 XTX, `gfx1100`) | Boot Wall Time | Speedup vs. Cold | Details |
+| :--- | :---: | :---: | :--- |
+| **Cold Safetensors Load** | **`44.13 s`** | `1.00×` | First-time load (writes `.mslot` cache when `--mslot-cache` is set) |
+| **Warm `.mslot` (`verify=0`)** | **`5.29–6.84 s`** | **`6.46×–8.35×`** | `2.22–3.41 s` GPU restore @ `6.9–10.7 GB/s`, **`4/4` bit-exact SHA-256 parity** |
+| **Warm `.mslot` + `PrefixRing 8G / Spill 16G`** | **`6.21 s`** | **`7.10×`** | Full daily-driver console configuration |
+
+- Pass `MEGASLOT_MSLOT_VERIFY=1` for full payload BLAKE3-256 verification on load (`verify=0` performs fast header/metadata/bounds validation).
+- **Honest Limitation:** `.mslot` fast boot is currently bypassed cleanly back to Safetensors whenever `--lora-slot0`, `--lora-slot1`, or `--lora-runtime` is active.
+
+### B. Live Big↔Big Interactive Session Switching (`1× RX 7900 XTX`)
+
+| Switch Scenario | Turn TTFT | Cache Hit | Speedup vs. Cold | Needle Recall |
+| :--- | :---: | :---: | :---: | :---: |
+| **`35K ↔ 35K`** | **`98.9–256.3 ms`** | **`99.9%`** | **`42×–108×` faster** | **`6/6` PASS** |
+| **`71K ↔ 71K`** | **`101.3–411.7 ms`** | **`100.0%`** | **`54×–222×` faster** | **`6/6` PASS** |
+
+In **[MegaSlot Studio (`:4482`)](MegaSlot-Studio-Chat.md)**, the same checkpoint layer delivers **`96.7%–99.6%`** cache hits across the 7-turn effort sequence (`HIGH → MAX → PERSIST → NONE → MAX → LOW → HIGH`, exact `0` think tokens on `NONE`) and **`99.0%`** cache hit on Turn 1 of a newly branched chat (`[BRANCH]`).

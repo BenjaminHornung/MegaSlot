@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MEGASLOT STUDIO — Pixel Chat Cockpit</title>
+<link rel="stylesheet" href="/static/vendor/katex.min.css">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app" id="app-shell">
+  <!-- UNIFIED SNES HARDWARE TOP NAVIGATION BAR -->
+  <header class="topbar bevel-out">
+    <div class="brand-group">
+      <svg class="px" width="28" height="24" viewBox="0 0 13 11" aria-hidden="true">
+        <rect x="0" y="2" width="13" height="9" fill="#23252a"/>
+        <rect x="1" y="3" width="11" height="7" fill="#dfddd4"/>
+        <rect x="2" y="1" width="9" height="4" fill="#2e5ea8"/>
+        <rect x="3" y="2" width="7" height="2" fill="#f2f0e8"/>
+        <rect x="2" y="7" width="3" height="2" fill="#c63737"/>
+        <rect x="6" y="7" width="2" height="1" fill="#2b8a56"/>
+        <rect x="9" y="7" width="2" height="1" fill="#d99a26"/>
+        <rect x="4" y="5" width="5" height="1" fill="#14161a"/>
+      </svg>
+      <div>
+        <div class="brand-title">MEGASLOT STUDIO</div>
+      </div>
+      <div class="sfc-dots" aria-hidden="true">
+        <span class="sfc-dot sfc-blue"></span>
+        <span class="sfc-dot sfc-red"></span>
+        <span class="sfc-dot sfc-green"></span>
+        <span class="sfc-dot sfc-amber"></span>
+      </div>
+    </div>
+
+    <nav class="tab-rail" role="navigation" aria-label="MegaSlot views">
+      <a class="hw-tab" id="nav-console" data-tab="console" href="http://127.0.0.1:4481/#console" rel="noopener">
+        <span class="tab-pip"></span>CONSOLE (:4481)
+      </a>
+      <button type="button" class="hw-tab active" data-tab="studio" aria-current="page">
+        <span class="tab-pip"></span>STUDIO CHAT
+      </button>
+      <a class="hw-tab" id="nav-monitor2" data-tab="monitor2" href="http://127.0.0.1:4481/?mode=monitor2" rel="noopener">
+        <span class="tab-pip"></span>2ND MONITOR
+      </a>
+      <a class="hw-tab" id="nav-living" data-tab="living" href="http://127.0.0.1:4481/#living" rel="noopener">
+        <span class="tab-pip"></span>LIVING CORE
+      </a>
+      <a class="hw-tab" id="nav-settings" data-tab="settings" href="http://127.0.0.1:4481/#settings" rel="noopener">
+        <span class="tab-pip"></span>SETTINGS
+      </a>
+    </nav>
+
+    <div class="top-pills">
+      <span class="sys-pill" id="engine-status-pill" title="Live MegaSlot engine status">
+        <span class="led" id="engine-led"></span>
+        <span id="engine-pill-txt">ENGINE: CHECKING…</span>
+      </span>
+      <button type="button" class="sys-pill top-mini-hud" id="top-mini-hud" hidden title="Live telemetry (click to open right rail)">READY</button>
+      <button type="button" class="demo-btn" id="btn-scale-toggle" title="Cycle UI Scale (AUTO / 100% / 115% / 135% / 150%)">AUTO 100%</button>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE: LEFT HISTORY SHELF + CENTER CRT CHAT PANE -->
+  <main class="studio-main" id="studio-main">
+    <!-- Left Collapsible History Rail (warm SNES wood/shell shelf) -->
+    <aside class="history-rail" id="history-rail" aria-label="Chat history">
+      <div class="shelf-head">
+        <span>PROJECTS</span>
+        <button type="button" class="cc-btn proj-add-btn" id="btn-new-project" title="Create a new project cartridge">+ NEW</button>
+      </div>
+      <div class="proj-new-form" id="proj-new-form" hidden>
+        <input type="text" id="proj-name-input" class="retro-search proj-name-inp" placeholder="Project name…" maxlength="120">
+        <div class="proj-new-actions">
+          <button type="button" class="cc-btn pin-on" id="btn-proj-create">CREATE</button>
+          <button type="button" class="cc-btn" id="btn-proj-cancel">CANCEL</button>
+        </div>
+      </div>
+      <div class="proj-filter-bar" id="proj-filter-bar" role="tablist" aria-label="Project filter">
+        <button type="button" class="proj-pill active" data-proj-filter="all">ALL</button>
+        <button type="button" class="proj-pill" data-proj-filter="free">NO PROJECT</button>
+      </div>
+      <div class="proj-list-bay" id="proj-list" role="list"></div>
+
+      <div class="shelf-head">
+        <span>CHATS</span>
+        <span class="sub" id="chat-count-lbl">0 CHATS</span>
+      </div>
+
+      <button type="button" class="snes-btn primary-b new-chat-btn" id="btn-new-chat">
+        <span class="btn-glyph">+</span> NEW CHAT
+      </button>
+
+      <div class="search-bay">
+        <input
+          type="search"
+          id="search-input"
+          class="retro-search"
+          placeholder="Search chats &amp; messages…"
+          aria-label="Search chats and messages"
+          autocomplete="off"
+        >
+        <button type="button" class="search-clear" id="btn-search-clear" title="Clear search" hidden>✕</button>
+      </div>
+
+      <div class="chat-list-bay" id="chat-list" role="list">
+        <div class="rail-empty">No chats yet</div>
+      </div>
+    </aside>
+
+    <!-- Center Rich Pixel CRT Chat Pane -->
+    <section class="crt-frame bevel-out" aria-label="Chat workspace">
+      <div class="crt-screen" id="crt-screen">
+        <!-- Drag-and-drop pixel overlay -->
+        <div class="drop-overlay" id="drop-overlay" hidden>
+          <div class="drop-overlay-box">
+            <div class="drop-overlay-title">DROP FILES HERE</div>
+          </div>
+        </div>
+        <!-- CRT Toolbar -->
+        <div class="crt-toolbar">
+          <div class="crt-title-group">
+            <button type="button" class="ctl-btn rail-toggle" id="btn-toggle-rail" title="Collapse or expand chat history rail">◧ RAIL</button>
+            <span class="led g" id="crt-led"></span>
+            <span class="tape-glyph" id="tape-glyph" aria-hidden="true">
+              <svg class="px tape-rew" width="14" height="10" viewBox="0 0 14 10"><path d="M6 0v10H5V9H4V8H3V7H2V6H1V4h1V3h1V2h1V1h1V0zM13 0v10h-1V9h-1V8h-1V7H9V6H8V4h1V3h1V2h1V1h1V0z" fill="#f2b43b"/></svg>
+              <svg class="px tape-split" width="14" height="10" viewBox="0 0 14 10"><path d="M0 4h5v2H0z" fill="#98a9a3"/><path class="split-a" d="M5 1h2V0h7v2H7v2H5z" fill="#61a5ff"/><path class="split-b" d="M5 6h2v2h7v2H7V9H5z" fill="#39d353"/></svg>
+            </span>
+            <h1 class="crt-title-txt" id="active-chat-title">MEGASLOT STUDIO</h1>
+            <span class="epoch-badge" id="epoch-badge" hidden></span>
+            <span class="header-effort-chip" id="header-effort-chip" title="Re-reads conversation when effort header changes"></span>
+          </div>
+
+          <div class="crt-controls">
+            <div class="ctl-strip" aria-label="Live stream controls">
+              <button type="button" class="ctl-btn think" id="btn-force-think" disabled hidden title="Stop thinking and answer now">ANSWER NOW</button>
+              <button type="button" class="ctl-btn" id="btn-abort-engine" disabled hidden title="Abort active generation">✂ ABORT</button>
+              <button type="button" class="ctl-btn autoscroll-btn paused" id="btn-autoscroll" hidden title="Jump to latest message">↓ LATEST</button>
+            </div>
+            <label class="web-pill" title="Web search mode">
+              <span class="web-pill-lbl">🌐 WEB:</span>
+              <select id="web-mode-select" aria-label="Web search mode">
+                <option value="off">OFF</option>
+                <option value="auto">AUTO</option>
+                <option value="tinyfish">TINYFISH</option>
+                <option value="ddg">DDG</option>
+              </select>
+            </label>
+            <button type="button" class="ctl-btn neutral" id="btn-mcp-modal" title="Web search settings">⚙ MCP</button>
+            <button type="button" class="ctl-btn neutral mem-btn" id="btn-toggle-mem" title="Toggle Memory Bank">
+              <svg class="px mc-icon" id="mc-nav" width="9" height="10" viewBox="0 0 9 10" aria-hidden="true">
+                <path d="M0 0h7v1h1v1h1v8H0z" fill="#5a6675"/>
+                <path d="M2 1h1v2H2zM4 1h1v2H4zM6 1h1v2H6z" fill="#d9b04a"/>
+                <rect x="1" y="4" width="7" height="2" fill="#1a2028"/>
+                <rect class="mc-lamp" x="5" y="7" width="3" height="2"/>
+              </svg>
+              MEM <span class="mem-nav-badge" id="mem-nav-badge">0</span></button>
+            <button type="button" class="ctl-btn neutral" id="btn-font-toggle" title="Toggle reading font (MONO / SANS)">FONT: MONO</button>
+            <button type="button" class="ctl-btn neutral" id="btn-sys-prompt" title="Edit system prompt for this chat">SYS</button>
+          </div>
+        </div>
+
+        <!-- Optional Collapsible System Prompt Drawer -->
+        <div class="sys-drawer" id="sys-drawer" hidden>
+          <div class="sys-drawer-hd">
+            <span>SYSTEM PROMPT</span>
+            <div class="sys-drawer-actions">
+              <button type="button" class="ctl-btn ok" id="btn-sys-save">SAVE</button>
+              <button type="button" class="ctl-btn neutral" id="btn-sys-close">CLOSE</button>
+            </div>
+          </div>
+          <textarea id="sys-prompt-input" class="sys-textarea" rows="3" placeholder="Instructions for this chat…"></textarea>
+        </div>
+
+        <!-- Transcript Viewport (Stable Block-Frozen Streaming) -->
+        <div class="chat-scroll" id="chat-scroll" role="log">
+          <div class="empty-crt" id="empty-state">What are you working on?</div>
+          <div class="msg-list" id="msg-list"></div>
+        </div>
+
+        <!-- Composer Bar (Dark SNES .chat-pill controls, zero white spinners) -->
+        <div class="composer-wrap">
+          <div class="composer-meta-row">
+            <div class="effort-group" role="group" aria-label="Reasoning effort (cache-safe switching)">
+              <span class="cp-lbl">EFFORT</span>
+              <div class="effort-seg" id="effort-seg">
+                <button type="button" data-effort="none" title="Answer right away">NONE</button>
+                <button type="button" data-effort="low" title="Think briefly">LOW</button>
+                <button type="button" data-effort="high" class="active" title="Think it through">HIGH</button>
+                <button type="button" data-effort="max" title="Think as deeply as possible">MAX</button>
+                <button type="button" data-effort="persist" title="Keep working on hard problems">PERSIST</button>
+              </div>
+              <span class="cache-badge ok" id="cache-badge"></span>
+            </div>
+
+            <div class="composer-right-pills">
+              <div class="chat-pill maxrun-pill" role="group" aria-label="Max runtime limit">
+                <label class="cp-lbl" for="max-run-select">MAX RUN</label>
+                <select id="max-run-select" class="maxrun-select" aria-label="Max runtime limit">
+                  <option value="0">No limit</option>
+                  <option value="300">5m</option>
+                  <option value="900">15m</option>
+                  <option value="1800">30m</option>
+                  <option value="3600">1h</option>
+                  <option value="7200">2h</option>
+                  <option value="14400">4h</option>
+                  <option value="custom">Custom…</option>
+                </select>
+                <input
+                  type="number"
+                  id="input-maxrun-min"
+                  class="maxrun-custom"
+                  min="0"
+                  max="1440"
+                  step="1"
+                  placeholder="min"
+                  hidden
+                  aria-label="Custom max runtime in minutes (0 to 1440)"
+                  title="Custom minutes (0 = No limit, max 1440 = 24h)"
+                >
+              </div>
+              <div class="chat-pill temp-pill" title="Sampling temperature (0.0 – 2.0)">
+                <span class="cp-lbl">TEMP</span>
+                <button type="button" class="spin-btn" id="btn-temp-dec" aria-label="Decrease temperature">−</button>
+                <input type="number" id="input-temp" min="0" max="2" step="0.1" value="0.6" aria-label="Temperature">
+                <button type="button" class="spin-btn" id="btn-temp-inc" aria-label="Increase temperature">+</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="pending-attachments" id="pending-attachments" hidden></div>
+
+          <div class="composer-input-row">
+            <input
+              type="file"
+              id="file-input"
+              hidden
+              multiple
+              accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.xlsx,.pptx,.odt,.txt,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.c,.cpp,.h,.hpp,.cu,.cuh,.rs,.go,.java,.cs,.sql,.sh,.ps1,.log,.diff,.patch,.ini,.cfg"
+            >
+            <button type="button" class="attach-btn" id="btn-attach" title="Attach documents or images (max 8, 10 MiB each)">+</button>
+            <textarea
+              id="composer-input"
+              class="composer-textarea"
+              rows="1"
+              placeholder="Message…"
+              aria-label="Message input"
+            ></textarea>
+            <button type="button" class="send-btn" id="btn-send">SEND ▶</button>
+            <button type="button" class="send-btn stop" id="btn-stop" hidden>■ STOP</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-strip">
+        <span class="status-left">
+          <span id="status-msg" class="toast" role="status" aria-live="polite"></span>
+          <span id="runtime-countdown-pill" class="runtime-pill" hidden>MAX RUN 05:00</span>
+        </span>
+      </div>
+    </section>
+
+    <!-- Right Collapsible Telemetry HUD (1/4) + Living Project Memory Bank (3/4) -->
+    <aside class="memory-drawer bevel-out" id="memory-drawer" aria-label="Live Telemetry and Project Memory">
+      <section class="hud-screen" id="live-hud" aria-label="Live Telemetry HUD">
+        <div class="hud-row-head">
+          <span class="hud-phase-wrap">
+            <span class="led g" id="hud-led"></span>
+            <span class="hud-phase-lbl" id="hud-phase-lbl">ENGINE</span>
+          </span>
+          <span class="hud-maxrun" id="hud-maxrun" title="MAX RUN countdown">—</span>
+        </div>
+
+        <div class="hud-row-hero">
+          <div class="hud-hero-wrap">
+            <span class="hud-hero-val ready" id="hud-hero-val">READY</span>
+            <span class="hud-hero-unit" id="hud-hero-unit"></span>
+          </div>
+          <div class="hud-side-stats">
+            <div class="hud-kv" title="Time to first token (browser-measured send to first delta)">
+              <span>TTFT</span>
+              <strong id="hud-ttft">—</strong>
+            </div>
+            <div class="hud-kv" title="Speculative / MTP draft acceptance rate">
+              <span class="turbo-leds" id="turbo-leds" aria-hidden="true"><i></i><i></i></span>
+              <span>MTP</span>
+              <strong id="hud-mtp">—</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="hud-row-bar">
+          <div class="hud-bar-track">
+            <div class="hud-bar-fill" id="hud-phase-fill"></div>
+          </div>
+          <span class="hud-phase-meta" id="hud-phase-meta"></span>
+        </div>
+
+        <div class="hud-row-ctx">
+          <span class="hud-lbl">CTX</span>
+          <div class="hud-bar-track ctx">
+            <div class="hud-bar-fill ctx" id="hud-ctx-fill"></div>
+          </div>
+          <span class="hud-ctx-txt" id="hud-ctx-txt">—</span>
+        </div>
+
+        <div class="hud-row-cache">
+          <span class="hud-lbl">CACHE</span>
+          <span class="hud-cache-badge muted" id="hud-cache-badge">NEW</span>
+        </div>
+
+        <div class="hud-row-gpu" id="hud-gpu-strip">GPU — · VRAM —</div>
+      </section>
+
+      <div class="mem-screen">
+        <div class="mem-hd">
+          <div>
+            <div class="mem-hd-title">
+              <svg class="px mc-icon" id="mc-bank" width="9" height="10" viewBox="0 0 9 10" aria-hidden="true">
+                <path d="M0 0h7v1h1v1h1v8H0z" fill="#5a6675"/>
+                <path d="M2 1h1v2H2zM4 1h1v2H4zM6 1h1v2H6z" fill="#d9b04a"/>
+                <rect x="1" y="4" width="7" height="2" fill="#1a2028"/>
+                <rect class="mc-lamp" x="5" y="7" width="3" height="2"/>
+              </svg>
+              MEMORY BANK
+            </div>
+            <div class="mem-hd-sub" id="mem-scope-lbl">No project</div>
+          </div>
+          <div class="mem-hd-actions">
+            <button type="button" class="ctl-btn ok" id="btn-mem-add-toggle" title="Add a memory card">+ ADD</button>
+            <button type="button" class="ctl-btn neutral" id="btn-mem-close" title="Collapse telemetry &amp; memory rail">×</button>
+          </div>
+        </div>
+
+        <form class="mem-add-form" id="mem-add-form" hidden>
+          <input type="text" id="mem-add-title" class="mcp-input" placeholder="Short title…" maxlength="120" required>
+          <textarea id="mem-add-content" class="sys-textarea" rows="3" placeholder="What should be remembered?" required></textarea>
+          <input type="url" id="mem-add-url" class="mcp-input" placeholder="Optional source https:// URL…">
+          <div class="mem-add-actions">
+            <button type="submit" class="ctl-btn ok" id="btn-mem-save">SAVE</button>
+            <button type="button" class="ctl-btn neutral" id="btn-mem-cancel">CANCEL</button>
+          </div>
+        </form>
+
+        <div class="mem-body" id="mem-list-body">
+          <div class="mem-empty">
+            <div class="mem-empty-title">No notes yet</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<!-- MCP & Web-Search Hub Settings Modal -->
+<div class="lightbox-backdrop" id="mcp-modal" hidden role="dialog" aria-modal="true" aria-label="Web search settings">
+  <div class="lightbox-box mcp-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <span>WEB SEARCH</span>
+      <button type="button" class="ctl-btn neutral" id="btn-mcp-close">✕ CLOSE</button>
+    </div>
+    <div class="mcp-modal-body">
+      <div class="mcp-status-list" id="mcp-status-list">Loading provider status…</div>
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="mcp-tinyfish-key">TinyFish API key</label>
+        <div class="mcp-key-row">
+          <input type="password" id="mcp-tinyfish-key" class="mcp-input" placeholder="Paste API key">
+          <button type="button" class="ctl-btn ok" id="btn-mcp-save-key">SAVE KEY</button>
+        </div>
+      </div>
+      <div class="mcp-row mcp-toggle-row">
+        <span class="mcp-lbl">Images in results</span>
+        <button type="button" class="ctl-btn neutral" id="btn-auto-img-toggle">CLICK TO LOAD</button>
+      </div>
+      <div class="mcp-row">
+        <div class="mcp-toggle-row" style="display:flex;align-items:center;justify-content:space-between;">
+          <span class="mcp-lbl">DATE &amp; LOCATION</span>
+          <button type="button" class="ctl-btn ok" id="btn-ctx-loc-toggle">ON</button>
+        </div>
+        <div class="mcp-key-row">
+          <input type="text" id="mcp-ctx-location" class="mcp-input" placeholder="e.g. Austria or Lower Austria, Austria" maxlength="120" aria-label="User location">
+          <button type="button" class="ctl-btn neutral" id="btn-ctx-detect" title="Detect approximate region offline from browser geolocation">📍 DETECT</button>
+          <button type="button" class="ctl-btn ok" id="btn-ctx-save">SAVE</button>
+        </div>
+      </div>
+      <div class="mcp-row mcp-toggle-row">
+        <span class="mcp-lbl">AUTO-COMPACTION</span>
+        <button type="button" class="ctl-btn ok" id="btn-auto-compact-toggle">ON</button>
+      </div>
+      <div class="mcp-note" id="mcp-modal-note" hidden>TinyFish strict allowlist: <code>search</code> &amp; <code>fetch_content</code> ONLY (paid automation tools hard-blocked).</div>
+    </div>
+  </div>
+</div>
+
+<!-- Image Lightbox Modal (100% local /api/attachments/<id>, zero external requests) -->
+<div class="lightbox-backdrop" id="img-lightbox" hidden role="dialog" aria-modal="true" aria-label="Image preview">
+  <div class="lightbox-box bevel-out">
+    <div class="lightbox-hd">
+      <span id="lightbox-title">IMAGE PREVIEW</span>
+      <button type="button" class="ctl-btn neutral" id="btn-lightbox-close">✕ CLOSE</button>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightbox-img" alt="Attached image preview">
+    </div>
+  </div>
+</div>
+
+<script src="/static/vendor/markdown-it.min.js"></script>
+<script src="/static/vendor/purify.min.js"></script>
+<script src="/static/vendor/katex.min.js"></script>
+<script src="/static/vendor/highlight.min.js"></script>
+<script src="/static/vendor/langs/powershell.min.js"></script>
+<script src="/static/vendor/langs/dockerfile.min.js"></script>
+<script src="/static/vendor/langs/cmake.min.js"></script>
+<script src="/static/vendor/mermaid.min.js"></script>
+<script src="/static/render.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

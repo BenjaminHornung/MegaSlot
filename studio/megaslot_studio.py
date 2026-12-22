@@ -1,0 +1,2952 @@
+#!/usr/bin/env python3
+"""MegaSlot Studio Chat — zero-dependency Python 3 stdlib server & SSE proxy.
+
+Serves the SNES Pixel Chat Cockpit UI and proxies streaming SSE completions
+to megaslot-serve while persisting full byte-exact reasoning_content in SQLite
+(WAL + FTS5) and enforcing cache-safe high-header effort switching.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from datetime import datetime
+import hashlib
+import http.client
+import json
+import mimetypes
+import os
+import re
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# Support both `python studio/megaslot_studio.py` and `import studio.megaslot_studio`.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from studio import __version__
+from studio.attachments import (
+    MAX_ATTACHMENTS_PER_MSG,
+    MAX_FILE_BYTES,
+    format_attachment_prompt_content,
+    parse_multipart_file,
+    process_attachment,
+)
+from studio.compaction import (
+    CompactionManager,
+    DEFAULT_COMPACT_TRIGGER_RATIO,
+    DEFAULT_COMPACT_TRIGGER_TOKENS,
+    DEFAULT_TAIL_ROUNDS,
+)
+from studio.db import PlanConflictError, StudioDB, VALID_EFFORTS, VALID_WEB_MODES
+from studio.mcp_hub import (
+    CANONICAL_RECALL_TOOLS,
+    CANONICAL_WEB_TOOLS,
+    MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOTAL_TOOL_CHARS_PER_TURN,
+    McpHub,
+    fetch_safe_image,
+)
+from studio.memory_bank import (
+    TAINT_ASSISTANT,
+    TAINT_ATTACHMENT,
+    TAINT_USER_TYPED,
+    TAINT_WEB,
+    build_memory_context_tail,
+    clamp_taint,
+    classify_memory_candidate,
+    looks_like_user_directive,
+    normalize_candidate_text,
+)
+from studio.recall import (
+    RECALL_TOOL_NAMES,
+    execute_chat_recall,
+    execute_memory_recall,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GPU_BRIDGE_SCRIPT = REPO_ROOT / "scripts" / "win_gpu_telemetry_bridge.py"
+GPU_TELEMETRY_STALE_SEC = 5.0
+GPU_BRIDGE_INTERVAL_SEC = 0.5
+ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+EFFORT_THINK_BUDGET: Dict[str, Optional[int]] = {
+    "none": 1,
+    "low": 768,
+    "high": None,
+    "max": None,
+    "persist": None,
+}
+DEFAULT_RUNTIME_CAP_GRACE_SEC = 15.0
+
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+}
+
+def _build_csp_header(engine_url: str) -> str:
+    engine_origin = ""
+    try:
+        parsed = urllib.parse.urlsplit((engine_url or "").strip())
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            engine_origin = f" {parsed.scheme}://{parsed.netloc}"
+    except ValueError:
+        engine_origin = ""
+    return (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        f"connect-src 'self'{engine_origin}; "
+        "font-src 'self'; "
+        "frame-ancestors 'self'; "
+        "base-uri 'none'; "
+        "form-action 'none'"
+    )
+
+
+ALLOWED_CHAT_PATCH_FIELDS = frozenset(
+    {
+        "title",
+        "header_effort",
+        "current_effort",
+        "temperature",
+        "max_runtime_s",
+        "web_mode",
+        "system_prompt",
+        "pinned",
+        "archived",
+        "project_id",
+        "compaction_enabled",
+    }
+)
+ALLOWED_PROJECT_PATCH_FIELDS = frozenset({"name", "description", "pinned_summary"})
+ALLOWED_MEMORY_PATCH_FIELDS = frozenset({"title", "content", "pinned", "entity_key"})
+
+
+def _safe_download_content_type(filename: str, stored_mime: str, kind: str) -> str:
+    """Prevent active browser rendering of uploaded HTML/SVG/XML attachments."""
+    if kind == "image":
+        return stored_mime
+    ext = Path(filename or "").suffix.lower()
+    low_mime = (stored_mime or "").lower()
+    if ext in (".html", ".htm", ".xhtml") or low_mime in ("text/html", "application/xhtml+xml"):
+        return "text/plain; charset=utf-8"
+    if ext in (".xml", ".svg") or low_mime in ("application/xml", "text/xml", "image/svg+xml"):
+        return "application/octet-stream"
+    return stored_mime or "application/octet-stream"
+
+
+_INT_SEQ_RE = re.compile(r"\b\d{1,6}\b")
+
+
+def _detect_think_loop(text: str) -> Optional[str]:
+    """Detect degenerate counting or n-gram repetition loops inside [THINK] traces."""
+    if not text or len(text) < 280:
+        return None
+    tail = text[-1200:]
+    # 1. Monotonic integer counting loop (e.g. '2001? 2002? 2003? ... 2014?').
+    nums = [int(m.group(0)) for m in _INT_SEQ_RE.finditer(tail[-500:])]
+    if len(nums) >= 12:
+        run = 1
+        for i in range(1, len(nums)):
+            if nums[i] == nums[i - 1] + 1:
+                run += 1
+                if run >= 12:
+                    return "counting-loop"
+            else:
+                run = 1
+    # 2. High 8-gram repetition ratio over recent reasoning tokens.
+    if len(text) >= 1400:
+        words = tail.lower().split()
+        if len(words) >= 80:
+            grams = [tuple(words[i : i + 8]) for i in range(len(words) - 7)]
+            if grams:
+                unique_ratio = len(set(grams)) / float(len(grams))
+                if unique_ratio <= 0.45:
+                    return "repeat-loop"
+    return None
+
+
+def build_replay_assistant_messages(prev: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Rebuild byte-exact grouped assistant(tool_calls)+tool replay messages for KV cache hits."""
+    full_ct = str(prev.get("content") or "")
+    full_rc = str(prev.get("reasoning_content") or "")
+    t_recs = prev.get("tool_records") or []
+    if not isinstance(t_recs, list) or not t_recs:
+        item: Dict[str, Any] = {"role": "assistant", "content": full_ct}
+        if full_rc:
+            item["reasoning_content"] = full_rc
+        return [item]
+
+    has_round_meta = any(isinstance(tr, dict) and "round_idx" in tr for tr in t_recs)
+    groups: List[List[Dict[str, Any]]] = []
+    if has_round_meta:
+        by_round: Dict[int, List[Dict[str, Any]]] = {}
+        order: List[int] = []
+        for idx, tr in enumerate(t_recs):
+            if not isinstance(tr, dict):
+                continue
+            r_key = int(tr.get("round_idx", idx))
+            if r_key not in by_round:
+                by_round[r_key] = []
+                order.append(r_key)
+            by_round[r_key].append(tr)
+        for r_key in order:
+            groups.append(by_round[r_key])
+    else:
+        for tr in t_recs:
+            if isinstance(tr, dict):
+                groups.append([tr])
+
+    out: List[Dict[str, Any]] = []
+    consumed_rc_parts: List[str] = []
+    consumed_ct_parts: List[str] = []
+    for grp in groups:
+        r_rc = str(grp[0].get("round_reasoning_content") or "") if has_round_meta else ""
+        r_ct = str(grp[0].get("round_content") or "") if has_round_meta else ""
+        consumed_rc_parts.append(r_rc)
+        consumed_ct_parts.append(r_ct)
+
+        tc_payload: List[Dict[str, Any]] = []
+        tool_msgs: List[Dict[str, Any]] = []
+        for tr in grp:
+            tc_id = str(tr.get("id") or "")
+            tc_name = str(tr.get("name") or "")
+            tc_args = tr.get("arguments_raw")
+            if not isinstance(tc_args, str):
+                tc_args = json.dumps(tr.get("arguments") or {}, ensure_ascii=False)
+            tc_payload.append(
+                {
+                    "id": tc_id,
+                    "type": "function",
+                    "function": {"name": tc_name, "arguments": tc_args},
+                }
+            )
+            tool_msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "name": tc_name,
+                    "content": str(tr.get("content") or "{}"),
+                }
+            )
+        asst_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": r_ct,
+            "tool_calls": tc_payload,
+        }
+        if r_rc:
+            asst_msg["reasoning_content"] = r_rc
+        out.append(asst_msg)
+        out.extend(tool_msgs)
+
+    if has_round_meta:
+        rc_prefix = "".join(consumed_rc_parts)
+        ct_prefix = "".join(consumed_ct_parts)
+        final_rc = full_rc[len(rc_prefix) :] if full_rc.startswith(rc_prefix) else full_rc
+        final_ct = full_ct[len(ct_prefix) :] if full_ct.startswith(ct_prefix) else full_ct
+    else:
+        final_rc = full_rc
+        final_ct = full_ct
+
+    final_item: Dict[str, Any] = {"role": "assistant", "content": final_ct}
+    if final_rc:
+        final_item["reasoning_content"] = final_rc
+    out.append(final_item)
+    return out
+
+
+EFFORT_PLAN: Dict[str, Tuple[str, Optional[int], str, bool]] = {
+    # button -> (reasoning_effort, thinking_budget, X-MegaSlot-Effort-Switch, persistent)
+    "none": ("none", 1, "cap", False),
+    "low": ("high", 768, "append", False),
+    "high": ("high", None, "append", False),
+    "max": ("max", None, "append", False),
+    "persist": ("max", None, "append", True),
+}
+
+
+def resolve_effort_params(header_effort: str, target_effort: str) -> Dict[str, Any]:
+    """Compute zero-cache-break reasoning_effort + switch-header + persistent parameters.
+
+    Uses 'append' for low/high/max/persist (never rewrites the opening header) and
+    'cap' for none. 'persist' maps to native 'max' + persistent=True (never sends 'persist').
+    """
+    hdr = (header_effort or "high").strip().lower()
+    if hdr not in VALID_EFFORTS:
+        hdr = "high"
+    tgt = (target_effort or hdr).strip().lower()
+    if tgt not in VALID_EFFORTS:
+        raise ValueError(f"Invalid effort: {target_effort!r}")
+
+    eff, budget, mode, persistent = EFFORT_PLAN[tgt]
+    return {
+        "reasoning_effort": eff,
+        "thinking_budget": budget,
+        "cache_kept": True,
+        "effort_used": tgt,
+        "header_effort": hdr,
+        "effort_switch_header": mode,
+        "persistent": persistent,
+    }
+
+
+def _build_context_header(
+    context_prefs: Dict[str, Any],
+    *,
+    override_tz: str = "",
+    override_loc: str = "",
+) -> str:
+    """Build a date-only (never HH:MM) cache-safe system-prompt context line."""
+    tz_name = re.sub(r"[\r\n\t]+", " ", str(override_tz or context_prefs.get("timezone") or "")).strip()[:80]
+    loc = re.sub(r"[\r\n\t]+", " ", str(override_loc if override_loc != "" else (context_prefs.get("location") or ""))).strip()[:120]
+    tz_obj = None
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+
+            tz_obj = ZoneInfo(tz_name)
+        except Exception:
+            tz_obj = None
+    now = datetime.now(tz_obj) if tz_obj is not None else datetime.now().astimezone()
+    eff_tz = tz_name or (now.tzname() or "local")
+    header = f"Current date: {now.strftime('%A')}, {now.strftime('%Y-%m-%d')} ({eff_tz})."
+    if loc:
+        header += f" User location: {loc}."
+    return header
+
+
+def _estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def _parse_host_header(host_header: str) -> Tuple[Optional[str], Optional[int]]:
+    raw = (host_header or "").strip()
+    if not raw or any(ch.isspace() for ch in raw) or "/" in raw or "@" in raw:
+        return None, None
+    try:
+        parsed = urllib.parse.urlsplit(f"//{raw}")
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None, None
+    if not hostname:
+        return None, None
+    return hostname.lower(), port
+
+
+def _validate_loopback_request(
+    host_header: str,
+    origin_header: Optional[str],
+    bound_port: int,
+) -> Tuple[bool, str]:
+    hostname, host_port = _parse_host_header(host_header)
+    if hostname not in ALLOWED_LOOPBACK_HOSTS:
+        return False, f"Forbidden Host: {host_header!r}"
+    if host_port is not None and host_port != bound_port:
+        return False, f"Host port mismatch: expected {bound_port}, got {host_port}"
+
+    if origin_header is not None and origin_header.strip() != "":
+        orig = origin_header.strip()
+        if orig.lower() == "null":
+            return False, "Forbidden null Origin"
+        try:
+            parsed = urllib.parse.urlsplit(orig)
+            o_scheme = (parsed.scheme or "").lower()
+            o_host = (parsed.hostname or "").lower()
+            o_port = parsed.port
+        except ValueError:
+            return False, f"Malformed Origin: {orig!r}"
+        if o_scheme not in ("http", "https"):
+            return False, f"Forbidden Origin scheme: {o_scheme!r}"
+        if o_host not in ALLOWED_LOOPBACK_HOSTS:
+            return False, f"Forbidden Origin host: {o_host!r}"
+        eff_port = o_port if o_port is not None else (443 if o_scheme == "https" else 80)
+        if eff_port != bound_port:
+            return False, f"Forbidden Origin port: {eff_port} (expected {bound_port})"
+
+    return True, ""
+
+
+def _open_engine_connection(engine_url: str, timeout: float) -> Tuple[http.client.HTTPConnection, str]:
+    parsed = urllib.parse.urlsplit(engine_url.rstrip("/"))
+    scheme = (parsed.scheme or "http").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported engine URL scheme: {scheme!r}")
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    base_path = parsed.path.rstrip("/")
+    if scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=ssl.create_default_context()
+        )
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    return conn, base_path
+
+
+def default_gpu_telemetry_path() -> Path:
+    temp_root = os.environ.get("TEMP") or tempfile.gettempdir()
+    return Path(temp_root) / "megaslot_gpu_telemetry.json"
+
+
+def is_telemetry_stale(path: Path, max_age_s: float = GPU_TELEMETRY_STALE_SEC) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return True
+    age = time.time() - st.st_mtime
+    return age > max_age_s
+
+
+def read_fresh_gpu_telemetry(path: Optional[Path], max_age_s: float = GPU_TELEMETRY_STALE_SEC) -> Optional[Dict[str, Any]]:
+    if path is None or is_telemetry_stale(path, max_age_s=max_age_s):
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+class GpuBridgeManager:
+    """Manages optional auto-spawned Windows AMD ADL2 GPU telemetry bridge."""
+
+    def __init__(
+        self,
+        telemetry_path: Path,
+        bridge_script: Path = GPU_BRIDGE_SCRIPT,
+        enabled: bool = True,
+        interval_s: float = GPU_BRIDGE_INTERVAL_SEC,
+        stale_sec: float = GPU_TELEMETRY_STALE_SEC,
+        platform_name: Optional[str] = None,
+        popen_fn: Any = None,
+    ) -> None:
+        self.telemetry_path = Path(telemetry_path)
+        self.bridge_script = Path(bridge_script)
+        self.enabled = bool(enabled)
+        self.interval_s = float(interval_s)
+        self.stale_sec = float(stale_sec)
+        self.platform_name = platform_name if platform_name is not None else sys.platform
+        self._popen = popen_fn or subprocess.Popen
+        self.proc: Any = None
+
+    def maybe_start(self) -> bool:
+        if not self.enabled:
+            return False
+        if self.platform_name != "win32":
+            return False
+        if not self.bridge_script.is_file():
+            return False
+        if not is_telemetry_stale(self.telemetry_path, max_age_s=self.stale_sec):
+            return False
+        cmd = [
+            sys.executable,
+            str(self.bridge_script),
+            "--out",
+            str(self.telemetry_path),
+            "--interval",
+            str(self.interval_s),
+        ]
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window and self.platform_name == "win32":
+            kwargs["creationflags"] = create_no_window
+        try:
+            self.proc = self._popen(cmd, **kwargs)
+            return True
+        except OSError:
+            self.proc = None
+            return False
+
+    def stop(self, timeout_s: float = 2.0) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                return
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=timeout_s)
+        except Exception:
+            pass
+
+
+class StudioState:
+    """Shared runtime state injected into request handlers."""
+
+    def __init__(
+        self,
+        db: StudioDB,
+        engine_url: str,
+        api_key: str = "",
+        static_dir: Path = STATIC_DIR,
+        telemetry_path: Optional[Path] = None,
+        vision_passthrough: bool = False,
+        mcp_hub: Optional[McpHub] = None,
+        image_fetcher: Optional[Any] = None,
+        compaction_enabled: bool = True,
+        compaction_manager: Optional[CompactionManager] = None,
+        compact_trigger_ratio: float = DEFAULT_COMPACT_TRIGGER_RATIO,
+        compact_trigger_tokens: int = DEFAULT_COMPACT_TRIGGER_TOKENS,
+    ) -> None:
+        self.db = db
+        self.engine_url = engine_url.rstrip("/")
+        self.api_key = (api_key or "").strip()
+        self.static_dir = Path(static_dir).resolve()
+        self.telemetry_path = Path(telemetry_path) if telemetry_path is not None else None
+        self.vision_passthrough = bool(vision_passthrough)
+        self.mcp_hub = mcp_hub if mcp_hub is not None else McpHub(enabled=True)
+        self.image_fetcher = image_fetcher or fetch_safe_image
+        self.compaction_enabled = bool(compaction_enabled)
+        self._live_cache_lock = threading.Lock()
+        self._live_cache_ts = 0.0
+        self._live_cache_val: Optional[Dict[str, Any]] = None
+        self._cached_vram_used_gib: Optional[float] = None
+        self._cached_vram_total_gib: Optional[float] = None
+        self._cached_vision_enabled: bool = bool(vision_passthrough)
+        self._cached_ctx_max: int = 0
+        self._turn_guard_lock = threading.Lock()
+        self._active_turns_by_chat: Dict[str, int] = {}
+        self.compaction_manager = (
+            compaction_manager
+            if compaction_manager is not None
+            else CompactionManager(
+                db=self.db,
+                engine_url=self.engine_url,
+                api_key=self.api_key,
+                trigger_ratio=compact_trigger_ratio,
+                trigger_tokens=compact_trigger_tokens,
+                enabled=self.compaction_enabled,
+                is_chat_busy_fn=self.is_chat_busy,
+            )
+        )
+
+    def is_chat_busy(self, chat_id: str) -> bool:
+        with self._turn_guard_lock:
+            return self._active_turns_by_chat.get(chat_id, 0) > 0
+
+    def engine_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        hdrs: Dict[str, str] = {"X-MegaSlot-Client": "megaslot-studio"}
+        if self.api_key:
+            hdrs["Authorization"] = f"Bearer {self.api_key}"
+        if extra:
+            hdrs.update(extra)
+        return hdrs
+
+    def engine_request_json(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 2.5,
+    ) -> Tuple[int, Optional[Dict[str, Any]], str]:
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn, base_path = _open_engine_connection(self.engine_url, timeout=timeout)
+            headers = self.engine_headers({"Accept": "application/json"})
+            body_bytes: Optional[bytes] = None
+            if payload is not None:
+                body_bytes = json.dumps(payload).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+                headers["Content-Length"] = str(len(body_bytes))
+            conn.request(method, f"{base_path}{path}", body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            text = raw.decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(text) if text else {}
+            except json.JSONDecodeError:
+                parsed = None
+            return resp.status, parsed if isinstance(parsed, dict) else None, text
+        except Exception as exc:
+            return 0, None, str(exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def get_engine_status(self, timeout: float = 1.8) -> Dict[str, Any]:
+        status, snap, _ = self.engine_request_json("GET", "/api/ui-snapshot", timeout=timeout)
+        if status >= 200 and status < 300 and isinstance(snap, dict):
+            health = snap.get("health") if isinstance(snap.get("health"), dict) else {}
+            stats = snap.get("stats") if isinstance(snap.get("stats"), dict) else {}
+            vram = stats.get("vram") if isinstance(stats.get("vram"), dict) else {}
+            ctx = stats.get("context") if isinstance(stats.get("context"), dict) else {}
+            active = stats.get("active") if isinstance(stats.get("active"), dict) else {}
+            ls = snap.get("live_session") if isinstance(snap.get("live_session"), dict) else {}
+            cur = ls.get("current") if isinstance(ls.get("current"), dict) else {}
+            gpu = snap.get("gpu_telemetry") if isinstance(snap.get("gpu_telemetry"), dict) else {}
+            if not gpu.get("available"):
+                local_gpu = read_fresh_gpu_telemetry(self.telemetry_path)
+                if local_gpu:
+                    gpu = dict(local_gpu)
+                    gpu["available"] = True
+
+            active_seq = snap.get("active_turn_seq")
+            if not isinstance(active_seq, int):
+                active_seq = stats.get("active_turn_seq")
+            if not isinstance(active_seq, int):
+                active_seq = cur.get("seq") if cur.get("active") else 0
+            if not isinstance(active_seq, int):
+                active_seq = 0
+
+            active_session = str(
+                cur.get("session_id")
+                or cur.get("chat_id")
+                or active.get("session_id")
+                or active.get("chat_id")
+                or ls.get("session_id")
+                or ""
+            )
+
+            engine_caps = stats.get("capabilities") if isinstance(stats.get("capabilities"), dict) else {}
+            engine_vision = bool(
+                health.get("vision")
+                or stats.get("vision")
+                or stats.get("supports_vision")
+                or engine_caps.get("vision")
+                or self.vision_passthrough
+            )
+            used_mib = float(vram.get("used_mib") or 0.0)
+            total_mib = float(vram.get("total_mib") or 0.0)
+            ctx_max_val = int(ctx.get("max_context") or 0)
+            with self._live_cache_lock:
+                if total_mib > 0.0:
+                    self._cached_vram_used_gib = round(used_mib / 1024.0, 2)
+                    self._cached_vram_total_gib = round(total_mib / 1024.0, 2)
+                self._cached_vision_enabled = engine_vision
+                if ctx_max_val > 0:
+                    self._cached_ctx_max = ctx_max_val
+            return {
+                "online": True,
+                "engine_url": self.engine_url,
+                "has_api_key": bool(self.api_key),
+                "vision_enabled": engine_vision,
+                "model_id": stats.get("model_id") or health.get("model_id") or "megaslot",
+                "backend": stats.get("backend") or health.get("backend") or "",
+                "kv_cache": stats.get("kv_cache") or "",
+                "busy": bool(stats.get("busy") or ls.get("active") or cur.get("active")),
+                "active_turn_seq": active_seq,
+                "active_req_id": active.get("req_id") or 0,
+                "active_session_id": active_session,
+                "active_phase": cur.get("phase") or active.get("phase") or "idle",
+                "vram_used_mib": used_mib,
+                "vram_total_mib": total_mib,
+                "ctx_seq_len": int(ctx.get("seq_len") or 0),
+                "ctx_max": int(ctx.get("max_context") or 0),
+                "live_decode_tps": float(cur.get("live_decode_tps") or active.get("live_decode_tps") or 0.0),
+                "gpu_available": bool(gpu.get("available")),
+                "gpu_source": str(gpu.get("source") or ""),
+                "gpu_util_pct": float(gpu.get("gpu_util_pct") or gpu.get("duty_busy_pct") or 0.0),
+                "gpu_power_w": float(gpu.get("power_w") or 0.0),
+                "gpu_temp_edge_c": float(gpu.get("temp_edge_c") or 0.0),
+                "gpu_temp_hotspot_c": float(gpu.get("temp_hotspot_c") or 0.0),
+                "gpu_fan_pct": float(gpu.get("fan_pct") or 0.0),
+            }
+
+        # Fallback to bare /health for minimal servers.
+        h_status, h_json, _ = self.engine_request_json("GET", "/health", timeout=timeout)
+        online = 200 <= h_status < 300
+        local_gpu = read_fresh_gpu_telemetry(self.telemetry_path)
+        return {
+            "online": online,
+            "engine_url": self.engine_url,
+            "has_api_key": bool(self.api_key),
+            "vision_enabled": bool((h_json or {}).get("vision") or self.vision_passthrough),
+            "model_id": (h_json or {}).get("model_id") or ("megaslot" if online else "OFFLINE"),
+            "backend": (h_json or {}).get("backend") or "",
+            "kv_cache": "",
+            "busy": False,
+            "active_turn_seq": 0,
+            "active_req_id": 0,
+            "active_session_id": "",
+            "active_phase": "idle",
+            "vram_used_mib": 0.0,
+            "vram_total_mib": 0.0,
+            "ctx_seq_len": 0,
+            "ctx_max": 0,
+            "live_decode_tps": 0.0,
+            "gpu_available": bool(local_gpu),
+            "gpu_source": str((local_gpu or {}).get("source") or ""),
+            "gpu_util_pct": float((local_gpu or {}).get("gpu_util_pct") or 0.0),
+            "gpu_power_w": float((local_gpu or {}).get("power_w") or 0.0),
+            "gpu_temp_edge_c": float((local_gpu or {}).get("temp_edge_c") or 0.0),
+            "gpu_temp_hotspot_c": float((local_gpu or {}).get("temp_hotspot_c") or 0.0),
+            "gpu_fan_pct": float((local_gpu or {}).get("fan_pct") or 0.0),
+        }
+
+    def get_engine_live(self, since_seq: int = 0) -> Dict[str, Any]:
+        """Pure-CPU live telemetry poll via /api/live-session (cached 300ms, zero /api/ui-snapshot)."""
+        now_m = time.monotonic()
+        with self._live_cache_lock:
+            if self._live_cache_val is not None and (now_m - self._live_cache_ts) < 0.300:
+                return dict(self._live_cache_val)
+            cached_vram_used_gib = self._cached_vram_used_gib
+            cached_vram_total_gib = self._cached_vram_total_gib
+
+        seq_param = max(0, int(since_seq or 0))
+        status, ls, _ = self.engine_request_json(
+            "GET", f"/api/live-session?since_seq={seq_param}", timeout=0.8
+        )
+        local_gpu = read_fresh_gpu_telemetry(self.telemetry_path)
+        if 200 <= status < 300 and isinstance(ls, dict):
+            c = ls.get("current") if isinstance(ls.get("current"), dict) else {}
+            on = bool(c.get("active"))
+            raw_queued = ls.get("queued")
+            queued = [t for t in raw_queued if isinstance(t, dict)] if isinstance(raw_queued, list) else []
+            ls_gpu = ls.get("gpu_telemetry")
+            if isinstance(ls_gpu, dict) and ls_gpu.get("available"):
+                gpu = ls_gpu
+            else:
+                gpu = local_gpu or {}
+            gpu_util = gpu.get("gpu_util_pct")
+            if gpu_util is None:
+                gpu_util = gpu.get("duty_busy_pct")
+            # Explicit allowlist: NEVER forward reasoning, content, prompt_preview, or session_key.
+            result: Dict[str, Any] = {
+                "online": True,
+                "busy": on,
+                "latest_seq": ls.get("latest_seq", 0),
+                "seq": c.get("seq") if on else None,
+                "client": c.get("client") if on else None,
+                "phase": c.get("phase") if on else "idle",
+                "prefill_tps": c.get("live_prefill_tps") if on else None,
+                "prefill_pct": c.get("prefill_pct") if on else None,
+                "prefill_eta_s": c.get("prefill_eta_s") if on else None,
+                "prefill_done": c.get("prefill_done_toks") if on else None,
+                "prefill_total": c.get("prefill_total_toks") if on else None,
+                "decode_tps": c.get("live_decode_tps") if on else None,
+                "think_tokens": c.get("reasoning_tokens") if on else None,
+                "answer_tokens": c.get("answer_tokens") if on else None,
+                "prompt_tokens": c.get("prompt_tokens"),
+                "prefix_hit": c.get("prefix_hit"),
+                "prefix_hit_pct": c.get("prefix_hit_ratio"),
+                "mtp_accept_pct": c.get("spec_accept_pct") if c.get("spec_verified") else None,
+                "ctx_max": ls.get("max_context", 0),
+                "queue_depth": len(queued),
+                "own_queued": any(t.get("client") == "megaslot-studio" for t in queued),
+                "gpu_util_pct": gpu_util,
+                "gpu_power_w": gpu.get("power_w"),
+                "gpu_temp_hotspot_c": gpu.get("temp_hotspot_c"),
+                "gpu_temp_edge_c": gpu.get("temp_edge_c"),
+                "vram_used_gib": cached_vram_used_gib,
+                "vram_total_gib": cached_vram_total_gib,
+            }
+        else:
+            gpu = local_gpu or {}
+            gpu_util = gpu.get("gpu_util_pct")
+            if gpu_util is None:
+                gpu_util = gpu.get("duty_busy_pct")
+            result = {
+                "online": False,
+                "busy": False,
+                "latest_seq": 0,
+                "seq": None,
+                "client": None,
+                "phase": "offline",
+                "prefill_tps": None,
+                "prefill_pct": None,
+                "prefill_eta_s": None,
+                "prefill_done": None,
+                "prefill_total": None,
+                "decode_tps": None,
+                "think_tokens": None,
+                "answer_tokens": None,
+                "prompt_tokens": None,
+                "prefix_hit": None,
+                "prefix_hit_pct": None,
+                "mtp_accept_pct": None,
+                "ctx_max": 0,
+                "queue_depth": 0,
+                "own_queued": False,
+                "gpu_util_pct": gpu_util,
+                "gpu_power_w": gpu.get("power_w"),
+                "gpu_temp_hotspot_c": gpu.get("temp_hotspot_c"),
+                "gpu_temp_edge_c": gpu.get("temp_edge_c"),
+                "vram_used_gib": cached_vram_used_gib,
+                "vram_total_gib": cached_vram_total_gib,
+            }
+
+        with self._live_cache_lock:
+            self._live_cache_ts = time.monotonic()
+            self._live_cache_val = dict(result)
+        return dict(result)
+
+
+class StudioServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows, SO_REUSEADDR allows silent double-binding of an occupied port.
+    allow_reuse_address = (sys.platform != "win32")
+
+    def __init__(self, server_address: Tuple[str, int], state: StudioState) -> None:
+        self.studio_state = state
+        super().__init__(server_address, StudioRequestHandler)
+
+
+_CHAT_ITEM_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)$")
+_CHAT_EXPORT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/export$")
+_CHAT_MSGS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/messages$")
+_CHAT_ROLLBACK_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/rollback$")
+_CHAT_BRANCH_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/branch$")
+_CHAT_COMPACT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/compact$")
+_CHAT_COMPACTION_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/compaction$")
+_ATT_ITEM_RE = re.compile(r"^/api/attachments/([A-Za-z0-9_-]+)$")
+_PROJ_ITEM_RE = re.compile(r"^/api/projects/([A-Za-z0-9_-]+)$")
+_MEM_ITEM_RE = re.compile(r"^/api/memories/([A-Za-z0-9_-]+)$")
+_MEM_APPROVE_RE = re.compile(r"^/api/memories/([A-Za-z0-9_-]+)/approve$")
+_MEM_UNDO_RE = re.compile(r"^/api/memories/([A-Za-z0-9_-]+)/undo$")
+
+
+class StudioRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 30.0
+    server: StudioServer
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        if os.environ.get("MEGASLOT_STUDIO_QUIET") == "1":
+            return
+        super().log_message(format, *args)
+
+    def _state(self) -> StudioState:
+        return self.server.studio_state
+
+    def _bound_port(self) -> int:
+        return int(self.server.server_address[1])
+
+    def _validate_request_framing(self) -> Tuple[bool, str]:
+        if self.headers.get("Transfer-Encoding") is not None:
+            return False, "Transfer-Encoding request header rejected"
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if len(cl_vals) > 1:
+            norm = {v.strip() for v in cl_vals}
+            if len(norm) > 1:
+                return False, "Conflicting Content-Length headers rejected"
+        for raw_v in cl_vals:
+            stripped = raw_v.strip()
+            if "," in stripped or not stripped.isdigit():
+                return False, "Invalid Content-Length header"
+        return True, ""
+
+    def _health_cors_origin(self) -> Optional[str]:
+        """Allow safe loopback cross-origin read-only probes ONLY on /health (e.g. :4481 Console -> :4482/health)."""
+        origin_hdr = (self.headers.get("Origin") or "").strip()
+        if not origin_hdr:
+            return None
+        try:
+            parsed = urllib.parse.urlsplit(origin_hdr)
+        except ValueError:
+            return None
+        if parsed.scheme != "http":
+            return None
+        if (parsed.hostname or "").lower() not in ALLOWED_LOOPBACK_HOSTS:
+            return None
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return None
+        return origin_hdr
+
+    def _security_ok(self) -> bool:
+        frame_ok, frame_reason = self._validate_request_framing()
+        if not frame_ok:
+            self._send_json(400, {"error": frame_reason}, force_close=True)
+            return False
+        path = urllib.parse.urlsplit(self.path).path
+        host_hdr = self.headers.get("Host", "")
+        origin_hdr = self.headers.get("Origin")
+        # Read-only /health allows loopback cross-port probes from MegaSlot Console (:4481).
+        if path == "/health" and self.command in ("GET", "HEAD", "OPTIONS") and self._health_cors_origin():
+            ok, reason = _validate_loopback_request(host_hdr, None, self._bound_port())
+        else:
+            ok, reason = _validate_loopback_request(host_hdr, origin_hdr, self._bound_port())
+        if not ok:
+            self._send_json(403, {"error": reason}, force_close=True)
+            return False
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if path.startswith("/api/") and sec_fetch_site == "cross-site":
+            self._send_json(403, {"error": "Forbidden cross-site API request"}, force_close=True)
+            return False
+        return True
+
+    def _send_common_headers(self, force_close: bool = True) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Content-Security-Policy", _build_csp_header(self._state().engine_url))
+        if force_close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+
+    def _send_bytes(
+        self,
+        status: int,
+        content_type: str,
+        body: bytes,
+        extra_headers: Optional[Dict[str, str]] = None,
+        force_close: bool = True,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self._send_common_headers(force_close=force_close)
+        try:
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Dict[str, Any],
+        force_close: bool = True,
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(
+            status,
+            "application/json; charset=utf-8",
+            body,
+            extra_headers={"Cache-Control": "no-store"},
+            force_close=force_close,
+        )
+
+    def _read_json_body(self, max_bytes: int = 16 * 1024 * 1024) -> Dict[str, Any]:
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return {}
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ValueError("Invalid Content-Length header")
+        if length < 0 or length > max_bytes:
+            raise ValueError("Request body too large")
+        if length == 0:
+            return {}
+        data = self.rfile.read(length)
+        parsed = json.loads(data.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON body must be an object")
+        return parsed
+
+    def _send_chunked_bytes(self, data: bytes) -> None:
+        if not data:
+            return
+        frame = f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+        self.wfile.write(frame)
+        self.wfile.flush()
+
+    def _finish_chunked(self) -> None:
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def _send_sse_event(self, event: str, data: Dict[str, Any]) -> None:
+        frame = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+        self._send_chunked_bytes(frame)
+
+    def _serve_static(self, rel_path: str) -> None:
+        static_dir = self._state().static_dir
+        clean = rel_path.lstrip("/")
+        if clean in ("", "index.html"):
+            target = static_dir / "index.html"
+        elif clean.startswith("static/"):
+            target = static_dir / clean[len("static/") :]
+        else:
+            self._send_json(404, {"error": "Not found"})
+            return
+        try:
+            resolved = target.resolve()
+            resolved.relative_to(static_dir)
+        except (ValueError, OSError):
+            self._send_json(403, {"error": "Forbidden path"})
+            return
+        if not resolved.is_file():
+            self._send_json(404, {"error": "Static file not found"})
+            return
+        ctype = _CONTENT_TYPES.get(resolved.suffix.lower())
+        if not ctype:
+            ctype = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+        data = resolved.read_bytes()
+        self._send_bytes(
+            200,
+            ctype,
+            data,
+            extra_headers={"Cache-Control": "no-cache"},
+        )
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._security_ok():
+            return
+        extra: Dict[str, str] = {}
+        if urllib.parse.urlsplit(self.path).path == "/health":
+            cors_origin = self._health_cors_origin()
+            if cors_origin:
+                extra["Access-Control-Allow-Origin"] = cors_origin
+                extra["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
+                extra["Vary"] = "Origin"
+        self._send_bytes(204, "text/plain; charset=utf-8", b"", extra_headers=extra or None)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._security_ok():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        st = self._state()
+
+        if path == "/favicon.ico":
+            self._send_bytes(204, "image/x-icon", b"", extra_headers={"Cache-Control": "public, max-age=86400"})
+            return
+
+        if path == "/health":
+            eng = st.get_engine_status(timeout=1.2)
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "service": "megaslot-studio",
+                    "version": __version__,
+                    "engine_url": st.engine_url,
+                    "engine_online": bool(eng["online"]),
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            extra_hdrs: Dict[str, str] = {"Cache-Control": "no-store"}
+            cors_origin = self._health_cors_origin()
+            if cors_origin:
+                extra_hdrs["Access-Control-Allow-Origin"] = cors_origin
+                extra_hdrs["Vary"] = "Origin"
+            self._send_bytes(200, "application/json; charset=utf-8", body, extra_headers=extra_hdrs)
+            return
+
+        if path == "/api/config":
+            self._send_json(
+                200,
+                {
+                    "version": __version__,
+                    "engine_url": st.engine_url,
+                    "has_api_key": bool(st.api_key),
+                    "vision_passthrough": bool(st.vision_passthrough),
+                    "mcp_enabled": bool(st.mcp_hub.enabled),
+                    "compaction_enabled": bool(st.compaction_enabled),
+                },
+            )
+            return
+
+        if path == "/api/mcp/status":
+            self._send_json(200, st.mcp_hub.get_status())
+            return
+
+        if path == "/api/image-proxy":
+            img_url = qs.get("url", [""])[0].strip()
+            user_clicked = qs.get("clicked", ["0"])[0] in ("1", "true", "yes")
+            if not img_url:
+                self._send_json(400, {"error": "Missing url query parameter"})
+                return
+            try:
+                mime, img_bytes, _, _ = st.image_fetcher(img_url, user_clicked=user_clicked)
+            except ValueError as exc:
+                msg = str(exc)
+                code = 403 if any(k in msg.lower() for k in ("ssrf", "blocked", "tracking")) else 400
+                self._send_json(code, {"error": msg})
+                return
+            except Exception as exc:
+                self._send_json(502, {"error": f"Image proxy error: {exc}"})
+                return
+            self._send_bytes(
+                200,
+                mime,
+                img_bytes,
+                extra_headers={"Cache-Control": "private, max-age=3600"},
+            )
+            return
+
+        m_att = _ATT_ITEM_RE.match(path)
+        if m_att:
+            att = st.db.get_attachment(m_att.group(1), include_blob=True)
+            if att is None:
+                self._send_json(404, {"error": "Attachment not found"})
+                return
+            if qs.get("meta", ["0"])[0] == "1":
+                att_meta = {k: v for k, v in att.items() if k != "blob"}
+                att_meta["extracted_chars"] = len(att.get("extracted_text") or "")
+                self._send_json(200, att_meta)
+                return
+            if qs.get("preview", ["0"])[0] == "1":
+                text_bytes = (att.get("extracted_text") or "").encode("utf-8")
+                self._send_bytes(
+                    200,
+                    "text/plain; charset=utf-8",
+                    text_bytes,
+                    extra_headers={"Cache-Control": "private, max-age=3600"},
+                )
+                return
+            blob = att.get("blob") or b""
+            safe_name = att["filename"].replace('"', "'")
+            extra_hdrs = {"Cache-Control": "private, max-age=3600"}
+            dl_ctype = _safe_download_content_type(att["filename"], att["mime_type"], att["kind"])
+            if att["kind"] != "image":
+                extra_hdrs["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+            self._send_bytes(200, dl_ctype, blob, extra_headers=extra_hdrs)
+            return
+
+        if path == "/api/engine/status":
+            self._send_json(200, st.get_engine_status(timeout=1.8))
+            return
+
+        if path == "/api/engine/live":
+            raw_since = qs.get("since_seq", ["0"])[0]
+            try:
+                since_seq = max(0, int(raw_since))
+            except (TypeError, ValueError):
+                since_seq = 0
+            self._send_json(200, st.get_engine_live(since_seq=since_seq))
+            return
+
+        if path == "/api/projects":
+            self._send_json(200, {"projects": st.db.list_projects()})
+            return
+
+        m_proj = _PROJ_ITEM_RE.match(path)
+        if m_proj:
+            proj = st.db.get_project(m_proj.group(1))
+            if proj is None:
+                self._send_json(404, {"error": "Project not found"})
+                return
+            self._send_json(200, proj)
+            return
+
+        if path == "/api/memories":
+            proj_q = qs.get("project_id", [""])[0].strip()
+            all_proj = proj_q == "all"
+            pid: Optional[str] = None if (not proj_q or proj_q in ("free", "all")) else proj_q
+            bank_q = qs.get("bank", [""])[0].strip()
+            status_q = qs.get("status", [""])[0].strip()
+            search_q = qs.get("q", [""])[0].strip()
+            inc_undone = qs.get("include_undone", ["0"])[0] in ("1", "true", "yes")
+            items = st.db.list_memories(
+                project_id=pid,
+                all_projects=all_proj,
+                bank=bank_q,
+                status=status_q,
+                q=search_q,
+                include_undone=inc_undone,
+            )
+            self._send_json(200, {"memories": items, "project_id": proj_q or "free"})
+            return
+
+        m_mem = _MEM_ITEM_RE.match(path)
+        if m_mem:
+            mem = st.db.get_memory(m_mem.group(1))
+            if mem is None:
+                self._send_json(404, {"error": "Memory not found"})
+                return
+            self._send_json(200, mem)
+            return
+
+        if path == "/api/chats":
+            q = qs.get("q", [""])[0]
+            include_archived = qs.get("archived", ["0"])[0] in ("1", "true", "yes")
+            project_filter = qs.get("project_id", ["all"])[0]
+            chats = st.db.list_chats(q=q, include_archived=include_archived, project_filter=project_filter)
+            self._send_json(200, {"chats": chats, "query": q, "project_id": project_filter})
+            return
+
+        m_rb_get = _CHAT_ROLLBACK_RE.match(path)
+        if m_rb_get:
+            chat_id = m_rb_get.group(1)
+            msg_id = qs.get("message_id", [""])[0].strip()
+            if not msg_id:
+                self._send_json(400, {"error": "Missing message_id query parameter"})
+                return
+            try:
+                preview = st.db.preview_rollback(chat_id, msg_id)
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_json(200, preview)
+            return
+
+        m_cmp_get = _CHAT_COMPACTION_RE.match(path)
+        if m_cmp_get:
+            chat_id = m_cmp_get.group(1)
+            auto_cmp = bool(st.mcp_hub.get_context_prefs().get("auto_compaction", True))
+            info = st.compaction_manager.get_compaction_status(chat_id, auto_compaction=auto_cmp)
+            if info is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            self._send_json(200, info)
+            return
+
+        m_exp = _CHAT_EXPORT_RE.match(path)
+        if m_exp:
+            chat_id = m_exp.group(1)
+            fmt = qs.get("format", ["md"])[0]
+            exported = st.db.export_chat(chat_id, fmt=fmt)
+            if exported is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            ctype, filename, text = exported
+            self._send_bytes(
+                200,
+                ctype,
+                text.encode("utf-8"),
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+            return
+
+        m_chat = _CHAT_ITEM_RE.match(path)
+        if m_chat:
+            chat_id = m_chat.group(1)
+            chat = st.db.get_chat(chat_id, include_messages=True)
+            if chat is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            self._send_json(200, chat)
+            return
+
+        if path in ("/", "/index.html") or path.startswith("/static/"):
+            self._serve_static(path)
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._security_ok():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        st = self._state()
+
+        if path == "/api/projects":
+            try:
+                body = self._read_json_body()
+                proj = st.db.create_project(
+                    name=str(body.get("name") or ""),
+                    description=str(body.get("description") or ""),
+                    pinned_summary=str(body.get("pinned_summary") or ""),
+                )
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(201, proj)
+            return
+
+        if path == "/api/memories":
+            try:
+                body = self._read_json_body()
+                raw_pid = body.get("project_id")
+                pid = None if (raw_pid is None or str(raw_pid).strip() in ("", "free", "null")) else str(raw_pid).strip()
+                if pid is not None and st.db.get_project(pid) is None:
+                    self._send_json(404, {"error": "Project not found"})
+                    return
+                mem, cls_res = _classify_and_store_memory(
+                    st.db,
+                    content=str(body.get("content") or ""),
+                    title=str(body.get("title") or ""),
+                    origin=str(body.get("origin") or "user_explicit"),
+                    project_id=pid,
+                    final_url=str(body.get("source_url") or ""),
+                    entity_key=str(body.get("entity_key") or ""),
+                    tainted_by_web=bool(body.get("tainted_by_web", False)),
+                )
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if not cls_res.get("allowed"):
+                self._send_json(422, {"error": f"Blocked by Tier D trust policy: {cls_res['reason']}", "classification": cls_res})
+                return
+            self._send_json(201, {"memory": mem, "classification": cls_res})
+            return
+
+        if path == "/api/memories/from-tool":
+            try:
+                body = self._read_json_body()
+                raw_pid = body.get("project_id")
+                pid = None if (raw_pid is None or str(raw_pid).strip() in ("", "free", "null")) else str(raw_pid).strip()
+                if pid is not None and st.db.get_project(pid) is None:
+                    self._send_json(404, {"error": "Project not found"})
+                    return
+                src_url = str(body.get("source_url") or body.get("url") or "").strip()
+                origin = str(body.get("origin") or "tool_manual").strip()
+                if origin not in ("web_fetch", "web_search", "tool_manual"):
+                    origin = "tool_manual"
+                mem, cls_res = _classify_and_store_memory(
+                    st.db,
+                    content=str(body.get("content") or ""),
+                    title=str(body.get("title") or ""),
+                    origin=origin,
+                    project_id=pid,
+                    final_url=src_url,
+                    entity_key=str(body.get("entity_key") or ""),
+                    source_chat_id=body.get("chat_id"),
+                    source_message_id=body.get("message_id"),
+                    source_taint=TAINT_WEB if origin in ("web_fetch", "web_search") else TAINT_ATTACHMENT,
+                    explicit_user_action=True,
+                )
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if not cls_res.get("allowed"):
+                self._send_json(422, {"error": f"Blocked by Tier D trust policy: {cls_res['reason']}", "classification": cls_res})
+                return
+            if mem is not None:
+                st.db.record_audit(
+                    actor="user",
+                    action="save_from_tool",
+                    target_id=mem["id"],
+                    detail=json.dumps(
+                        {"origin": origin, "project_id": pid, "taint": mem.get("taint", TAINT_WEB)},
+                        ensure_ascii=False,
+                    ),
+                )
+            self._send_json(201, {"memory": mem, "classification": cls_res})
+            return
+
+        m_mem_app = _MEM_APPROVE_RE.match(path)
+        if m_mem_app:
+            try:
+                body = self._read_json_body()
+                resolution = str(body.get("resolution") or "use_new")
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            updated = st.db.approve_memory(m_mem_app.group(1), resolution=resolution)
+            if updated is None:
+                self._send_json(404, {"error": "Memory not found"})
+                return
+            self._send_json(200, updated)
+            return
+
+        m_mem_undo = _MEM_UNDO_RE.match(path)
+        if m_mem_undo:
+            updated = st.db.undo_memory(m_mem_undo.group(1))
+            if updated is None:
+                self._send_json(404, {"error": "Memory not found"})
+                return
+            self._send_json(200, updated)
+            return
+
+        if path == "/api/chats":
+            try:
+                body = self._read_json_body()
+                raw_pid = body.get("project_id")
+                pid = None if (raw_pid is None or str(raw_pid).strip() in ("", "free", "null")) else str(raw_pid).strip()
+                if pid is not None and st.db.get_project(pid) is None:
+                    self._send_json(404, {"error": "Project not found"})
+                    return
+                default_wm = "auto" if st.mcp_hub.enabled else "off"
+                chat = st.db.create_chat(
+                    title=str(body.get("title") or "New Chat"),
+                    system_prompt=str(body.get("system_prompt") or ""),
+                    header_effort=str(body.get("header_effort") or "high"),
+                    current_effort=body.get("current_effort"),
+                    temperature=float(body.get("temperature", 0.6)),
+                    max_runtime_s=float(body.get("max_runtime_s", 0.0)),
+                    project_id=pid,
+                    web_mode=str(body.get("web_mode") or default_wm),
+                )
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(201, chat)
+            return
+
+        if path == "/api/mcp/config":
+            try:
+                body = self._read_json_body()
+                status_obj = st.mcp_hub.save_config(body)
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, status_obj)
+            return
+
+        if path == "/api/attachments":
+            self._handle_upload_attachment()
+            return
+
+        if path in ("/api/engine/abort", "/api/engine/close-think"):
+            self._handle_engine_ctl("abort" if path.endswith("/abort") else "close-think")
+            return
+
+        m_rb_post = _CHAT_ROLLBACK_RE.match(path)
+        if m_rb_post:
+            chat_id = m_rb_post.group(1)
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            msg_id = str(body.get("message_id") or "").strip()
+            expected_plan = str(body.get("plan") or "").strip()
+            if not msg_id or not expected_plan:
+                self._send_json(400, {"error": "Missing message_id or plan"})
+                return
+            with st._turn_guard_lock:
+                if st._active_turns_by_chat.get(chat_id, 0) > 0:
+                    self._send_json(409, {"error": "busy"})
+                    return
+                try:
+                    res = st.db.rollback_chat(chat_id, msg_id, expected_plan=expected_plan)
+                except PlanConflictError as exc:
+                    payload_c = {"error": "changed"}
+                    payload_c.update(exc.preview)
+                    self._send_json(409, payload_c)
+                    return
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+            self._send_json(200, res)
+            return
+
+        m_branch = _CHAT_BRANCH_RE.match(path)
+        if m_branch:
+            chat_id = m_branch.group(1)
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            msg_id = str(body.get("message_id") or "").strip()
+            if not msg_id:
+                self._send_json(400, {"error": "Missing message_id"})
+                return
+            try:
+                res = st.db.branch_chat(chat_id, msg_id)
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_json(201, res)
+            return
+
+        m_compact = _CHAT_COMPACT_RE.match(path)
+        if m_compact:
+            chat_id = m_compact.group(1)
+            if st.db.get_chat(chat_id, include_messages=False) is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            do_sync = bool(body.get("sync", False))
+            raw_tail = body.get("tail_rounds", DEFAULT_TAIL_ROUNDS)
+            try:
+                tail_rounds = max(1, int(raw_tail if raw_tail is not None else DEFAULT_TAIL_ROUNDS))
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "Invalid tail_rounds"})
+                return
+            if do_sync:
+                res = st.compaction_manager.compact_chat(chat_id, tail_rounds=tail_rounds)
+                code = 200 if res.get("status") in ("done", "noop", "disabled") else (409 if res.get("status") == "busy" else 500)
+                self._send_json(code, res)
+            else:
+                res = st.compaction_manager.schedule_async(chat_id, tail_rounds=tail_rounds)
+                code = 202 if res.get("status") in ("queued", "already_running") else 200
+                self._send_json(code, res)
+            return
+
+        m_msgs = _CHAT_MSGS_RE.match(path)
+        if m_msgs:
+            self._handle_send_message(m_msgs.group(1))
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        if not self._security_ok():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        st = self._state()
+
+        m_proj = _PROJ_ITEM_RE.match(parsed.path)
+        if m_proj:
+            try:
+                body = self._read_json_body()
+                unknown = set(body.keys()) - ALLOWED_PROJECT_PATCH_FIELDS
+                if unknown:
+                    self._send_json(400, {"error": f"Disallowed project patch field(s): {sorted(unknown)}"})
+                    return
+                updated = st.db.update_project(m_proj.group(1), **body)
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if updated is None:
+                self._send_json(404, {"error": "Project not found"})
+                return
+            self._send_json(200, updated)
+            return
+
+        m_mem = _MEM_ITEM_RE.match(parsed.path)
+        if m_mem:
+            try:
+                body = self._read_json_body()
+                unknown = set(body.keys()) - ALLOWED_MEMORY_PATCH_FIELDS
+                if unknown:
+                    self._send_json(400, {"error": f"Disallowed memory patch field(s): {sorted(unknown)}"})
+                    return
+                updated = st.db.update_memory(m_mem.group(1), **body)
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if updated is None:
+                self._send_json(404, {"error": "Memory not found"})
+                return
+            self._send_json(200, updated)
+            return
+
+        m_chat = _CHAT_ITEM_RE.match(parsed.path)
+        if not m_chat:
+            self._send_json(404, {"error": "Not found"})
+            return
+        try:
+            body = self._read_json_body()
+            unknown = set(body.keys()) - ALLOWED_CHAT_PATCH_FIELDS
+            if unknown:
+                self._send_json(400, {"error": f"Disallowed chat patch field(s): {sorted(unknown)}"})
+                return
+            if "project_id" in body and body["project_id"] is not None:
+                pid_raw = str(body["project_id"]).strip()
+                if pid_raw in ("", "free", "null"):
+                    body["project_id"] = None
+                elif st.db.get_project(pid_raw) is None:
+                    self._send_json(404, {"error": "Project not found"})
+                    return
+                else:
+                    body["project_id"] = pid_raw
+            updated = st.db.update_chat(m_chat.group(1), **body)
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        if updated is None:
+            self._send_json(404, {"error": "Chat not found"})
+            return
+        self._send_json(200, updated)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if not self._security_ok():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        st = self._state()
+        m_proj = _PROJ_ITEM_RE.match(parsed.path)
+        if m_proj:
+            if not st.db.delete_project(m_proj.group(1)):
+                self._send_json(404, {"error": "Project not found"})
+                return
+            self._send_json(200, {"ok": True, "deleted": m_proj.group(1)})
+            return
+        m_mem = _MEM_ITEM_RE.match(parsed.path)
+        if m_mem:
+            if not st.db.delete_memory(m_mem.group(1)):
+                self._send_json(404, {"error": "Memory not found"})
+                return
+            self._send_json(200, {"ok": True, "deleted": m_mem.group(1)})
+            return
+        m_att = _ATT_ITEM_RE.match(parsed.path)
+        if m_att:
+            att_id = m_att.group(1)
+            ok, reason = st.db.delete_attachment(att_id, only_unattached=True)
+            if not ok:
+                status = 409 if reason == "attached" else 404
+                err = "Cannot delete attachment already linked to a message" if reason == "attached" else "Attachment not found"
+                self._send_json(status, {"error": err})
+                return
+            self._send_json(200, {"ok": True, "deleted": att_id})
+            return
+        m_chat = _CHAT_ITEM_RE.match(parsed.path)
+        if not m_chat:
+            self._send_json(404, {"error": "Not found"})
+            return
+        chat_id = m_chat.group(1)
+        if not st.db.delete_chat(chat_id):
+            self._send_json(404, {"error": "Chat not found"})
+            return
+        self._send_json(200, {"ok": True, "deleted": chat_id})
+
+    def _handle_upload_attachment(self) -> None:
+        st = self._state()
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        try:
+            raw_len = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length header"})
+            return
+        max_req = int(MAX_FILE_BYTES * 1.5) + 65536
+        if raw_len <= 0 or raw_len > max_req:
+            self._send_json(413 if raw_len > max_req else 400, {"error": "Attachment payload size out of bounds (max 10 MiB)"})
+            return
+        raw_body = self.rfile.read(raw_len)
+        try:
+            if ctype.startswith("multipart/form-data"):
+                filename, mime, file_bytes = parse_multipart_file(self.headers.get("Content-Type", ""), raw_body)
+            else:
+                obj = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    raise ValueError("JSON body must be an object")
+                filename = str(obj.get("filename") or "attachment")
+                mime = str(obj.get("mime_type") or "")
+                b64 = str(obj.get("data_base64") or "")
+                if not b64:
+                    raise ValueError("Missing data_base64")
+                if "," in b64 and b64.startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                file_bytes = base64.b64decode(b64, validate=True)
+            processed = process_attachment(filename, file_bytes, claimed_mime=mime)
+        except Exception as exc:
+            msg = str(exc)
+            status = 413 if "too large" in msg.lower() else 400
+            self._send_json(status, {"error": msg})
+            return
+
+        rec = st.db.create_attachment(
+            filename=processed["filename"],
+            mime_type=processed["mime_type"],
+            kind=processed["kind"],
+            size_bytes=processed["size_bytes"],
+            sha256=processed["sha256"],
+            extracted_text=processed["extracted_text"],
+            blob=processed["blob"],
+        )
+        self._send_json(
+            201,
+            {
+                "id": rec["id"],
+                "filename": rec["filename"],
+                "kind": rec["kind"],
+                "mime_type": rec["mime_type"],
+                "size_bytes": rec["size_bytes"],
+                "extracted_chars": len(processed["extracted_text"]),
+                "preview": processed["preview"],
+                "warning": processed["warning"],
+                "width": processed["width"],
+                "height": processed["height"],
+            },
+        )
+
+    def _handle_engine_ctl(self, action: str) -> None:
+        st = self._state()
+        try:
+            body = self._read_json_body()
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        seq_raw = body.get("turn_seq")
+        if seq_raw is None:
+            seq_raw = body.get("req_id")
+        if seq_raw is None:
+            eng = st.get_engine_live()
+            if not eng["online"]:
+                self._send_json(502, {"ok": False, "error": "Engine offline"})
+                return
+            seq_raw = eng.get("seq") or 0
+
+        try:
+            turn_seq = int(seq_raw)
+        except (TypeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "Invalid turn_seq/req_id"})
+            return
+
+        if turn_seq <= 0:
+            self._send_json(409, {"ok": False, "error": "No active turn to control"})
+            return
+
+        status, parsed, raw_text = st.engine_request_json(
+            "POST",
+            f"/api/active/{action}",
+            payload={"turn_seq": turn_seq},
+            timeout=3.0,
+        )
+        if status == 0:
+            self._send_json(502, {"ok": False, "error": f"Engine unreachable: {raw_text}"})
+            return
+        if parsed is not None:
+            self._send_json(status, parsed)
+        else:
+            self._send_json(status, {"ok": 200 <= status < 300, "raw": raw_text[:400]})
+
+    def _handle_send_message(self, chat_id: str) -> None:
+        st = self._state()
+        try:
+            body = self._read_json_body()
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        with st._turn_guard_lock:
+            st._active_turns_by_chat[chat_id] = st._active_turns_by_chat.get(chat_id, 0) + 1
+        try:
+            self._handle_send_message_guarded(chat_id, body)
+        finally:
+            with st._turn_guard_lock:
+                rem = st._active_turns_by_chat.get(chat_id, 1) - 1
+                if rem <= 0:
+                    st._active_turns_by_chat.pop(chat_id, None)
+                else:
+                    st._active_turns_by_chat[chat_id] = rem
+
+    def _handle_send_message_guarded(self, chat_id: str, body: Dict[str, Any]) -> None:
+        st = self._state()
+        chat = st.db.get_chat(chat_id, include_messages=True)
+        if chat is None:
+            self._send_json(404, {"error": "Chat not found"})
+            return
+
+        content = str(body.get("content") or "")
+        attachment_ids_raw = body.get("attachment_ids") or []
+        if not isinstance(attachment_ids_raw, list):
+            self._send_json(400, {"error": "attachment_ids must be a list"})
+            return
+        attachment_ids = [str(x) for x in attachment_ids_raw if x]
+        if len(attachment_ids) > MAX_ATTACHMENTS_PER_MSG:
+            self._send_json(400, {"error": f"Too many attachments (max {MAX_ATTACHMENTS_PER_MSG})"})
+            return
+        if not content.strip() and not attachment_ids:
+            self._send_json(400, {"error": "Message content cannot be empty"})
+            return
+
+        # Pre-validate attachments before persisting user message (and track blob_taint!).
+        attachment_shas: List[str] = []
+        turn_user_taint = TAINT_USER_TYPED
+        for aid in attachment_ids:
+            att_row = st.db.get_attachment(aid, include_blob=False)
+            if att_row is None:
+                self._send_json(404, {"error": f"Attachment not found: {aid}"})
+                return
+            if att_row.get("message_id") is not None:
+                self._send_json(409, {"error": f"Attachment already used: {aid}"})
+                return
+            att_sha = str(att_row.get("sha256") or "").strip().lower()
+            if not att_sha and att_row.get("extracted_text"):
+                att_sha = hashlib.sha256(str(att_row["extracted_text"]).encode("utf-8")).hexdigest()
+            if att_sha:
+                attachment_shas.append(att_sha)
+                # Inherit max(existing_blob_taint, 3): prevents web->file->re-read laundering!
+                turn_user_taint = max(turn_user_taint, st.db.record_blob_taint(att_sha, TAINT_ATTACHMENT))
+            else:
+                turn_user_taint = max(turn_user_taint, TAINT_ATTACHMENT)
+        first_blob_sha = attachment_shas[0] if attachment_shas else ""
+
+        effort_req = str(body.get("effort") or chat["current_effort"] or "high").strip().lower()
+        try:
+            effort_plan = resolve_effort_params(chat["header_effort"], effort_req)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        temp_raw = body.get("temperature", chat["temperature"])
+        try:
+            temperature = float(temp_raw)
+            if not (0.0 <= temperature <= 2.0):
+                raise ValueError("temperature must be between 0.0 and 2.0")
+        except (TypeError, ValueError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        max_rt_raw = body.get("max_runtime_s", chat.get("max_runtime_s", 0.0))
+        try:
+            max_runtime_s = float(max_rt_raw if max_rt_raw is not None else 0.0)
+            if not (0.0 <= max_runtime_s <= 86400.0):
+                raise ValueError("max_runtime_s must be between 0 and 86400")
+        except (TypeError, ValueError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        grace_env = os.environ.get("MEGASLOT_RUNTIME_CAP_GRACE_S")
+        try:
+            grace_s = float(grace_env) if grace_env is not None else DEFAULT_RUNTIME_CAP_GRACE_SEC
+            if grace_s < 0.05:
+                grace_s = 0.05
+        except ValueError:
+            grace_s = DEFAULT_RUNTIME_CAP_GRACE_SEC
+
+        web_mode_raw = body.get("web_mode", chat.get("web_mode", "off"))
+        web_mode = str(web_mode_raw or "off").strip().lower()
+        if web_mode not in VALID_WEB_MODES:
+            self._send_json(400, {"error": f"Invalid web_mode: {web_mode_raw!r}"})
+            return
+
+        web_ever = bool(chat.get("web_tools_ever_enabled")) or (web_mode != "off" and st.mcp_hub.enabled)
+        include_web_tools = bool(st.mcp_hub.enabled and web_ever)
+        include_recall_tools = bool(st.compaction_enabled and chat.get("compaction_enabled", 1))
+        has_any_tools = include_web_tools or include_recall_tools
+        upstream_tools: List[Dict[str, Any]] = []
+        if include_web_tools:
+            upstream_tools.extend(CANONICAL_WEB_TOOLS)
+        if include_recall_tools:
+            upstream_tools.extend(CANONICAL_RECALL_TOOLS)
+
+        # Persist updated effort/temperature/max_runtime_s/web_mode preference on chat (keep header_effort intact!).
+        patch_fields: Dict[str, Any] = {
+            "current_effort": effort_plan["effort_used"],
+            "temperature": temperature,
+            "max_runtime_s": max_runtime_s,
+            "web_mode": web_mode,
+            "web_tools_ever_enabled": 1 if web_ever else 0,
+        }
+        ctx_prefs = st.mcp_hub.get_context_prefs()
+        ctx_header = str(chat.get("context_header") or "")
+        if not ctx_header and ctx_prefs.get("inject_date_location", True):
+            saved_loc = str(ctx_prefs.get("location") or "").strip()
+            saved_tz = str(ctx_prefs.get("timezone") or "").strip()
+            eff_loc = saved_loc or str(body.get("client_location") or "").strip()
+            eff_tz = saved_tz or str(body.get("client_timezone") or "").strip()
+            ctx_header = _build_context_header(ctx_prefs, override_tz=eff_tz, override_loc=eff_loc)
+            patch_fields["context_header"] = ctx_header
+        st.db.update_chat(chat_id, **patch_fields)
+
+        # Stage M2: cache-safe project memory injection (isolated: free chats get zero project memories!).
+        project_id: Optional[str] = chat.get("project_id") or None
+        memory_tail = ""
+        injected_memory_ids: List[str] = []
+        injected_mem_taint = 0
+        if project_id:
+            proj_active_cards = st.db.list_memories(project_id=project_id, status="active")
+            memory_tail, injected_memory_ids = build_memory_context_tail(content, proj_active_cards)
+            if injected_memory_ids:
+                inj_set = set(injected_memory_ids)
+                for card in proj_active_cards:
+                    if str(card.get("id")) in inj_set:
+                        c_taint = clamp_taint(card.get("taint", 0))
+                        if card.get("bank") == "web_l4b":
+                            c_taint = max(c_taint, TAINT_WEB)
+                        if c_taint >= TAINT_ATTACHMENT:
+                            injected_mem_taint = max(injected_mem_taint, c_taint)
+
+        # Stage M3: snapshot prior ctx_taint BEFORE saving the current user message.
+        prev_ctx_taint = st.db.get_chat_max_ctx_taint(chat_id)
+        user_ctx_taint = max(prev_ctx_taint, turn_user_taint, injected_mem_taint)
+
+        # Persist user message + exact rendered memory_tail immediately for KV-safe future replay.
+        user_msg = st.db.add_message(
+            chat_id=chat_id,
+            role="user",
+            content=content,
+            parent_id=body.get("parent_id"),
+            effort_used=effort_plan["effort_used"],
+            memory_tail=memory_tail,
+            auto_title_first_user=True,
+            taint=turn_user_taint,
+            ctx_taint=user_ctx_taint,
+            blob_sha=first_blob_sha,
+        )
+        linked_atts = st.db.link_attachments_to_message(attachment_ids, chat_id, user_msg["id"])
+        user_msg["attachments"] = linked_atts
+        updated_chat = st.db.get_chat(chat_id, include_messages=False)
+
+        # Check engine vision capability & snapshot active turn info without hitting /api/ui-snapshot mid-turn.
+        eng_live_pre = st.get_engine_live()
+        if eng_live_pre.get("busy"):
+            vision_enabled = bool(st._cached_vision_enabled or st.vision_passthrough)
+            pre_turn_seq = int(eng_live_pre.get("seq") or 0)
+            eng_pre_busy = True
+        else:
+            eng_now = st.get_engine_status(timeout=1.2)
+            vision_enabled = bool(eng_now.get("vision_enabled") or st.vision_passthrough)
+            pre_turn_seq = int(eng_now.get("active_turn_seq") or eng_now.get("active_req_id") or 0)
+            eng_pre_busy = bool(eng_now.get("busy"))
+
+        def _load_blob(aid: str) -> Optional[bytes]:
+            row = st.db.get_attachment(aid, include_blob=True)
+            return row.get("blob") if row else None
+
+        def _append_tail(base_content: Any, tail: str) -> Any:
+            if not tail:
+                return base_content
+            if isinstance(base_content, list):
+                parts_copy = list(base_content)
+                for idx_p, part in enumerate(parts_copy):
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        parts_copy[idx_p] = {"type": "text", "text": f"{part.get('text', '')}\n\n{tail}"}
+                        return parts_copy
+                parts_copy.append({"type": "text", "text": tail})
+                return parts_copy
+            return f"{base_content}\n\n{tail}" if base_content else tail
+
+        # Build OpenAI message history with exact byte-for-byte reasoning_content, grouped tool rounds, & memory tails!
+        # Stage M3: when an active compacted epoch exists, replace prefix messages <= cut_seq with rendered_prefix
+        # while the lossless messages table remains completely untouched.
+        active_epoch = st.db.get_active_epoch(chat_id) if include_recall_tools else None
+        epoch_cut_seq = int(active_epoch.get("cut_seq") or 0) if active_epoch is not None else 0
+        if active_epoch is not None:
+            prev_ctx_taint = max(prev_ctx_taint, clamp_taint(active_epoch.get("ctx_taint", 0)))
+
+        upstream_messages: List[Dict[str, Any]] = []
+        sys_parts: List[str] = []
+        if chat.get("system_prompt"):
+            sys_parts.append(str(chat["system_prompt"]).strip())
+        if ctx_header:
+            sys_parts.append(ctx_header)
+        if include_web_tools:
+            sys_parts.append(
+                "You have live web_search and web_fetch tools available. "
+                "For current facts, local officials, dates, recent releases, or anything you are not 100% certain about, "
+                "call web_search immediately instead of guessing."
+            )
+        if sys_parts:
+            upstream_messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
+        if active_epoch is not None and active_epoch.get("rendered_prefix"):
+            upstream_messages.append({"role": "system", "content": str(active_epoch["rendered_prefix"])})
+        for prev in chat["messages"]:
+            if epoch_cut_seq > 0 and int(prev.get("seq") or 0) <= epoch_cut_seq:
+                continue
+            if prev["role"] == "assistant":
+                upstream_messages.extend(build_replay_assistant_messages(prev))
+            elif prev["role"] == "user":
+                p_atts = prev.get("attachments") or []
+                p_content = format_attachment_prompt_content(
+                    prev["content"], p_atts, vision_enabled=vision_enabled, blob_loader=_load_blob
+                )
+                p_content = _append_tail(p_content, str(prev.get("memory_tail") or ""))
+                upstream_messages.append({"role": "user", "content": p_content})
+            else:
+                upstream_messages.append({"role": prev["role"], "content": prev["content"]})
+        cur_content = format_attachment_prompt_content(
+            content, linked_atts, vision_enabled=vision_enabled, blob_loader=_load_blob
+        )
+        cur_content = _append_tail(cur_content, memory_tail)
+        upstream_messages.append({"role": "user", "content": cur_content})
+
+        upstream_payload: Dict[str, Any] = {
+            "model": str(body.get("model") or "megaslot"),
+            "messages": upstream_messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "temperature": temperature,
+            "reasoning_effort": effort_plan["reasoning_effort"],
+        }
+        if temperature > 0.0:
+            upstream_payload["top_p"] = 0.95
+        if upstream_tools:
+            upstream_payload["tools"] = upstream_tools
+        if effort_plan["thinking_budget"] is not None:
+            upstream_payload["thinking_budget"] = effort_plan["thinking_budget"]
+        if effort_plan["persistent"]:
+            upstream_payload["persistent"] = True
+        if effort_plan["effort_used"] in ("max", "persist"):
+            upstream_payload["max_tokens"] = 32768
+
+        # Begin chunked SSE stream to browser immediately (clean 0\r\n\r\n EOF).
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Transfer-Encoding", "chunked")
+        self._send_common_headers(force_close=True)
+        self.end_headers()
+
+        sse_lock = threading.Lock()
+        client_alive = True
+
+        def emit_sse(event: str, data: Dict[str, Any]) -> bool:
+            nonlocal client_alive
+            with sse_lock:
+                if not client_alive:
+                    return False
+                try:
+                    self._send_sse_event(event, data)
+                    return True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_alive = False
+                    return False
+
+        assistant_id = uuid.uuid4().hex
+        if not emit_sse(
+            "meta",
+            {
+                "chat_id": chat_id,
+                "title": (updated_chat or chat)["title"],
+                "user_message": user_msg,
+                "assistant_message_id": assistant_id,
+                "effort_used": effort_plan["effort_used"],
+                "header_effort": effort_plan["header_effort"],
+                "sent_reasoning_effort": effort_plan["reasoning_effort"],
+                "effort_switch_header": effort_plan.get("effort_switch_header"),
+                "persistent": effort_plan["persistent"],
+                "thinking_budget": effort_plan["thinking_budget"],
+                "cache_kept": effort_plan["cache_kept"],
+                "max_runtime_s": max_runtime_s,
+                "runtime_cap_grace_s": grace_s,
+                "vision_enabled": vision_enabled,
+                "web_mode": web_mode,
+                "web_provider": st.mcp_hub.resolve_provider(web_mode) if include_web_tools else "off",
+                "project_id": project_id,
+                "injected_memory_ids": injected_memory_ids,
+            },
+        ):
+            return
+
+        reasoning_parts: List[str] = []
+        content_parts: List[str] = []
+        tool_records: List[Dict[str, Any]] = []
+        seen_tool_calls: set[Tuple[str, str]] = set()
+        total_tool_chars = 0
+        tool_call_count = 0
+        max_tool_taint = 0
+        think_started_at: Optional[float] = None
+        think_ended_at: Optional[float] = None
+        decode_started_at: Optional[float] = None
+        think_done_sent = False
+        saved_msg: Optional[Dict[str, Any]] = None
+        finish_reason = ""
+        upstream_usage: Dict[str, Any] = {}
+        upstream_tps = 0.0
+        error_msg = ""
+        error_status = 0
+        runtime_cap_fired = ""
+        stream_start_t = time.monotonic()
+        cap_stop = threading.Event()
+        cap_thread: Optional[threading.Thread] = None
+        captured_seq_lock = threading.Lock()
+        captured_turn_seq = 0
+
+        def _is_client_alive() -> bool:
+            with sse_lock:
+                return client_alive
+
+        def _capture_turn_seq_from_snap(eng: Dict[str, Any]) -> int:
+            nonlocal captured_turn_seq
+            if not eng.get("online"):
+                return 0
+            seq_val = int(eng.get("seq") or eng.get("active_turn_seq") or eng.get("active_req_id") or 0)
+            if seq_val <= 0:
+                return 0
+            client_val = str(eng.get("client") or "")
+            if client_val and client_val != "megaslot-studio":
+                return 0
+            sess_val = str(eng.get("active_session_id") or "")
+            with captured_seq_lock:
+                if captured_turn_seq > 0:
+                    return captured_turn_seq
+                if sess_val:
+                    # Strict session match when engine reports session_id/chat_id.
+                    if sess_val == chat_id:
+                        captured_turn_seq = seq_val
+                        return captured_turn_seq
+                    return 0
+                if seq_val > pre_turn_seq:
+                    captured_turn_seq = seq_val
+                    return captured_turn_seq
+                if not eng_pre_busy:
+                    # Engine was idle before our turn (or static mock without busy/session_id).
+                    captured_turn_seq = seq_val
+                    return captured_turn_seq
+                return 0
+
+        def _invoke_engine_ctl(action: str) -> None:
+            if cap_stop.is_set():
+                return
+            with captured_seq_lock:
+                seq_val = captured_turn_seq
+            if seq_val <= 0:
+                eng = st.get_engine_live()
+                seq_val = _capture_turn_seq_from_snap(eng)
+            if cap_stop.is_set():
+                return
+            if seq_val > 0:
+                st.engine_request_json(
+                    "POST",
+                    f"/api/active/{action}",
+                    payload={"turn_seq": seq_val},
+                    timeout=2.0,
+                )
+
+        if max_runtime_s > 0.0:
+            def _runtime_cap_watcher() -> None:
+                nonlocal runtime_cap_fired
+                if cap_stop.wait(timeout=max_runtime_s):
+                    return
+                elapsed = round(time.monotonic() - stream_start_t, 2)
+                runtime_cap_fired = "close-think"
+                emit_sse(
+                    "runtime_cap",
+                    {
+                        "phase": "close-think",
+                        "elapsed_s": elapsed,
+                        "max_runtime_s": max_runtime_s,
+                        "grace_s": grace_s,
+                        "message": "MAX RUN reached — forcing </THINK> to wrap up cleanly.",
+                    },
+                )
+                _invoke_engine_ctl("close-think")
+                if cap_stop.wait(timeout=grace_s):
+                    return
+                elapsed2 = round(time.monotonic() - stream_start_t, 2)
+                runtime_cap_fired = "abort"
+                emit_sse(
+                    "runtime_cap",
+                    {
+                        "phase": "abort",
+                        "elapsed_s": elapsed2,
+                        "max_runtime_s": max_runtime_s,
+                        "grace_s": grace_s,
+                        "message": "Grace period expired — aborting active turn.",
+                    },
+                )
+                _invoke_engine_ctl("abort")
+
+            cap_thread = threading.Thread(target=_runtime_cap_watcher, daemon=True)
+            cap_thread.start()
+
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            upstream_timeout = max(300.0, max_runtime_s + grace_s + 60.0) if max_runtime_s > 0.0 else 300.0
+            max_rounds = MAX_TOOL_CALLS_PER_TURN + 2
+            force_final_answer = False
+            for _round in range(max_rounds):
+                if not _is_client_alive():
+                    break
+                round_tool_calls: Dict[int, Dict[str, str]] = {}
+                round_reasoning_parts: List[str] = []
+                round_content_parts: List[str] = []
+                round_finish = ""
+                round_loop_guard_fired = False
+                round_think_chars = 0
+                next_loop_check_chars = 320
+                upstream_payload["messages"] = upstream_messages
+                if has_any_tools:
+                    # On the final synthesis pass after hitting tool budget/rounds, keep `tools`
+                    # intact for KV prefix reuse while forcing tool_choice="none" so the model
+                    # always synthesizes a complete answer instead of returning empty content.
+                    if force_final_answer or _round >= max_rounds - 1:
+                        upstream_payload["tool_choice"] = "none"
+                    else:
+                        upstream_payload["tool_choice"] = "auto"
+                conn, base_path = _open_engine_connection(st.engine_url, timeout=upstream_timeout)
+                req_bytes = json.dumps(upstream_payload, ensure_ascii=False).encode("utf-8")
+                extra_req_hdrs: Dict[str, str] = {
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                    "Content-Length": str(len(req_bytes)),
+                    "X-MegaSlot-Session": chat_id,
+                }
+                if effort_plan.get("effort_switch_header"):
+                    extra_req_hdrs["X-MegaSlot-Effort-Switch"] = str(effort_plan["effort_switch_header"])
+                req_headers = st.engine_headers(extra_req_hdrs)
+                conn.request("POST", f"{base_path}/v1/chat/completions", body=req_bytes, headers=req_headers)
+                resp = conn.getresponse()
+
+                if resp.status < 200 or resp.status >= 300:
+                    err_body = resp.read().decode("utf-8", errors="replace")
+                    error_status = resp.status
+                    error_msg = f"Engine HTTP {resp.status}: {err_body[:400]}"
+                    break
+
+                buf = ""
+                stream_done = False
+                while not stream_done and _is_client_alive():
+                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(256)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+                    buf = buf.replace("\r\n", "\n")
+                    while "\n\n" in buf:
+                        frame, buf = buf.split("\n\n", 1)
+                        for line in frame.split("\n"):
+                            if not line.startswith("data:"):
+                                continue
+                            raw_data = line[5:].strip()
+                            if not raw_data:
+                                continue
+                            if raw_data == "[DONE]":
+                                stream_done = True
+                                break
+                            try:
+                                evt = json.loads(raw_data)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(evt.get("usage"), dict):
+                                upstream_usage = evt["usage"]
+                            timings = evt.get("timings")
+                            if isinstance(timings, dict) and timings.get("predicted_per_second"):
+                                upstream_tps = float(timings["predicted_per_second"])
+                            choices = evt.get("choices")
+                            if not isinstance(choices, list) or not choices:
+                                continue
+                            ch0 = choices[0] or {}
+                            if ch0.get("finish_reason"):
+                                round_finish = str(ch0["finish_reason"])
+                                finish_reason = round_finish
+                            delta = ch0.get("delta") or {}
+                            if not isinstance(delta, dict):
+                                continue
+
+                            rc_piece = delta.get("reasoning_content")
+                            if rc_piece:
+                                now_t = time.monotonic()
+                                if think_started_at is None:
+                                    think_started_at = now_t
+                                if decode_started_at is None:
+                                    decode_started_at = now_t
+                                rc_s = str(rc_piece)
+                                round_reasoning_parts.append(rc_s)
+                                reasoning_parts.append(rc_s)
+                                if not emit_sse("think_delta", {"delta": rc_s}):
+                                    stream_done = True
+                                    break
+                                # Live [THINK] loop guard: stop runaway counting or n-gram loops cleanly via close-think.
+                                if not round_loop_guard_fired:
+                                    round_think_chars += len(rc_s)
+                                    if round_think_chars >= next_loop_check_chars:
+                                        next_loop_check_chars = round_think_chars + 160
+                                        loop_reason = _detect_think_loop("".join(round_reasoning_parts))
+                                        if loop_reason:
+                                            round_loop_guard_fired = True
+                                            emit_sse(
+                                                "status",
+                                                {
+                                                    "phase": "loop_guard",
+                                                    "message": f"Thinking loop detected ({loop_reason}) — closing </think> cleanly.",
+                                                },
+                                            )
+                                            threading.Thread(
+                                                target=_invoke_engine_ctl,
+                                                args=("close-think",),
+                                                daemon=True,
+                                            ).start()
+
+                            tc_deltas = delta.get("tool_calls")
+                            if isinstance(tc_deltas, list):
+                                for tc in tc_deltas:
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    t_idx = int(tc.get("index", 0))
+                                    slot = round_tool_calls.setdefault(
+                                        t_idx, {"id": "", "name": "", "arguments": ""}
+                                    )
+                                    if tc.get("id"):
+                                        slot["id"] = str(tc["id"])
+                                    fn = tc.get("function") or {}
+                                    if isinstance(fn, dict):
+                                        if fn.get("name"):
+                                            slot["name"] += str(fn["name"])
+                                        if fn.get("arguments"):
+                                            slot["arguments"] += str(fn["arguments"])
+
+                            ct_piece = delta.get("content")
+                            if ct_piece:
+                                now_t = time.monotonic()
+                                if decode_started_at is None:
+                                    decode_started_at = now_t
+                                if reasoning_parts and not think_done_sent:
+                                    think_ended_at = now_t
+                                    think_done_sent = True
+                                    t_ms = round((think_ended_at - (think_started_at or think_ended_at)) * 1000.0, 1)
+                                    t_tok = _estimate_tokens("".join(reasoning_parts))
+                                    emit_sse("think_done", {"think_tokens": t_tok, "think_ms": t_ms})
+                                ct_s = str(ct_piece)
+                                round_content_parts.append(ct_s)
+                                content_parts.append(ct_s)
+                                if not emit_sse("content_delta", {"delta": ct_s}):
+                                    stream_done = True
+                                    break
+                        if stream_done:
+                            break
+
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+
+                if not _is_client_alive():
+                    break
+
+                # Execute accumulated tool calls if present and loop back to stream grounded answer!
+                ordered_calls = [round_tool_calls[k] for k in sorted(round_tool_calls.keys())]
+                if not ordered_calls or not has_any_tools:
+                    break
+                if reasoning_parts and not think_done_sent:
+                    now_t = time.monotonic()
+                    think_ended_at = now_t
+                    think_done_sent = True
+                    t_ms = round((think_ended_at - (think_started_at or think_ended_at)) * 1000.0, 1)
+                    emit_sse("think_done", {"think_tokens": _estimate_tokens("".join(reasoning_parts)), "think_ms": t_ms})
+
+                round_rc = "".join(round_reasoning_parts)
+                round_ct = "".join(round_content_parts)
+                assistant_tc_payload: List[Dict[str, Any]] = []
+                tool_msg_payloads: List[Dict[str, Any]] = []
+                for idx_c, tc in enumerate(ordered_calls):
+                    tc_id = tc["id"] or f"call_{uuid.uuid4().hex[:10]}_{idx_c}"
+                    tc_name = tc["name"].strip()
+                    raw_args = tc["arguments"].strip() or "{}"
+                    try:
+                        parsed_args = json.loads(raw_args)
+                        if not isinstance(parsed_args, dict):
+                            parsed_args = {}
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                    canon_key = (tc_name, json.dumps(parsed_args, sort_keys=True, ensure_ascii=False))
+                    is_recall_tool = tc_name in RECALL_TOOL_NAMES
+                    if is_recall_tool:
+                        prov = "local_recall"
+                        prov_lbl = "Chat Recall" if tc_name == "chat_recall" else "Memory Recall"
+                    else:
+                        prov = st.mcp_hub.resolve_provider(web_mode)
+                        prov_lbl = "TinyFish (search)" if (prov == "tinyfish" and tc_name == "web_search") else (
+                            "TinyFish (fetch_content)" if (prov == "tinyfish" and tc_name == "web_fetch") else (
+                                "DuckDuckGo" if tc_name == "web_search" else "Web Fetch"
+                            )
+                        )
+                    emit_sse(
+                        "tool_call",
+                        {
+                            "id": tc_id,
+                            "name": tc_name,
+                            "arguments": parsed_args,
+                            "provider": prov,
+                            "provider_label": prov_lbl,
+                        },
+                    )
+
+                    if tool_call_count >= MAX_TOOL_CALLS_PER_TURN:
+                        force_final_answer = True
+                        exec_res: Dict[str, Any] = {
+                            "ok": False,
+                            "provider": prov,
+                            "provider_label": prov_lbl,
+                            "tool": tc_name,
+                            "error": f"max_tool_calls_per_turn ({MAX_TOOL_CALLS_PER_TURN}) reached",
+                            "content": json.dumps({
+                                "error": "max_tool_calls_per_turn_reached",
+                                "notice": "Tool budget reached. Provide your complete final answer now using the tool results already gathered above.",
+                            }),
+                            "urls": [],
+                        }
+                    elif canon_key in seen_tool_calls:
+                        exec_res = {
+                            "ok": False,
+                            "provider": prov,
+                            "provider_label": prov_lbl,
+                            "tool": tc_name,
+                            "error": "duplicate_tool_call_blocked",
+                            "content": json.dumps({"error": "duplicate_tool_call_blocked"}),
+                            "urls": [],
+                        }
+                    elif total_tool_chars >= MAX_TOTAL_TOOL_CHARS_PER_TURN:
+                        force_final_answer = True
+                        exec_res = {
+                            "ok": False,
+                            "provider": prov,
+                            "provider_label": prov_lbl,
+                            "tool": tc_name,
+                            "error": "max_total_tool_chars_reached",
+                            "content": json.dumps({
+                                "error": "max_total_tool_chars_reached",
+                                "notice": "Tool output budget reached. Provide your complete final answer now using the results above.",
+                            }),
+                            "urls": [],
+                        }
+                    elif is_recall_tool:
+                        if not include_recall_tools:
+                            exec_res = {
+                                "ok": False,
+                                "provider": "local_recall",
+                                "provider_label": prov_lbl,
+                                "tool": tc_name,
+                                "error": "recall_disabled",
+                                "content": '{"error": "recall_disabled"}',
+                                "urls": [],
+                                "taint": 0,
+                            }
+                        else:
+                            seen_tool_calls.add(canon_key)
+                            tool_call_count += 1
+                            if tc_name == "chat_recall":
+                                exec_res = execute_chat_recall(
+                                    st.db,
+                                    parsed_args,
+                                    chat_id=chat_id,
+                                    project_id=project_id,
+                                )
+                            else:
+                                exec_res = execute_memory_recall(
+                                    st.db,
+                                    parsed_args,
+                                    project_id=project_id,
+                                )
+                    else:
+                        seen_tool_calls.add(canon_key)
+                        tool_call_count += 1
+                        exec_res = st.mcp_hub.execute_tool(tc_name, parsed_args, web_mode=web_mode)
+
+                    res_text = str(exec_res.get("content") or "{}")
+                    remaining_budget = max(0, MAX_TOTAL_TOOL_CHARS_PER_TURN - total_tool_chars)
+                    if len(res_text) > remaining_budget:
+                        res_text = res_text[:remaining_budget]
+                    total_tool_chars += len(res_text)
+
+                    if is_recall_tool:
+                        t_from_tool = clamp_taint(exec_res.get("taint", 0))
+                    elif tc_name in ("web_search", "web_fetch") and exec_res.get("ok"):
+                        t_from_tool = TAINT_WEB
+                        # Anti-laundering: record SHA-256 of fetched web payloads as taint=4!
+                        raw_web_text = str(exec_res.get("content") or "")
+                        if raw_web_text:
+                            st.db.record_blob_taint(
+                                hashlib.sha256(raw_web_text.encode("utf-8")).hexdigest(),
+                                TAINT_WEB,
+                            )
+                            try:
+                                parsed_web = json.loads(raw_web_text)
+                                if isinstance(parsed_web, dict) and parsed_web.get("text"):
+                                    body_txt = str(parsed_web["text"])
+                                    st.db.record_blob_taint(
+                                        hashlib.sha256(body_txt.encode("utf-8")).hexdigest(),
+                                        TAINT_WEB,
+                                    )
+                            except json.JSONDecodeError:
+                                pass
+                    else:
+                        t_from_tool = 0
+                    max_tool_taint = max(max_tool_taint, t_from_tool)
+
+                    rec = {
+                        "id": tc_id,
+                        "name": tc_name,
+                        "arguments": parsed_args,
+                        "arguments_raw": raw_args,
+                        "round_idx": _round,
+                        "round_reasoning_content": round_rc,
+                        "round_content": round_ct,
+                        "provider": exec_res.get("provider", prov),
+                        "provider_label": exec_res.get("provider_label", prov_lbl),
+                        "ok": bool(exec_res.get("ok")),
+                        "content": res_text,
+                        "urls": exec_res.get("urls") or [],
+                        "count": len(exec_res.get("results") or []) if isinstance(exec_res.get("results"), list) else exec_res.get("count", 0),
+                        "error": exec_res.get("error", ""),
+                        "taint": t_from_tool,
+                        "can_save_memcard": bool((not is_recall_tool) and exec_res.get("ok") and res_text.strip()),
+                    }
+                    tool_records.append(rec)
+                    emit_sse("tool_result", rec)
+
+                    # Stage M2/M3 hook on successful web tool results (taint=4 -> proposed only, NEVER auto-promoted!).
+                    if (not is_recall_tool) and exec_res.get("ok") and project_id:
+                        auto_mems = _auto_distill_tool_result(
+                            st.db,
+                            project_id=project_id,
+                            chat_id=chat_id,
+                            message_id=assistant_id,
+                            tool_name=tc_name,
+                            exec_res=exec_res,
+                        )
+                        for am in auto_mems:
+                            if am.get("status") == "active":
+                                emit_sse("memory_saved", {"memory": am, "auto": True})
+
+                    assistant_tc_payload.append(
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {"name": tc_name, "arguments": raw_args},
+                        }
+                    )
+                    tool_msg_payloads.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": tc_name,
+                            "content": res_text,
+                        }
+                    )
+
+                asst_round_msg: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": round_ct,
+                    "tool_calls": assistant_tc_payload,
+                }
+                if round_rc:
+                    asst_round_msg["reasoning_content"] = round_rc
+                upstream_messages.append(asst_round_msg)
+                upstream_messages.extend(tool_msg_payloads)
+                if tool_call_count >= MAX_TOOL_CALLS_PER_TURN or total_tool_chars >= MAX_TOTAL_TOOL_CHARS_PER_TURN:
+                    force_final_answer = True
+                if round_finish != "tool_calls" and not ordered_calls:
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            error_status = error_status or 502
+            error_msg = error_msg or f"Engine connection error: {exc}"
+        except Exception as exc:
+            error_status = error_status or 500
+            error_msg = error_msg or str(exc)
+        finally:
+            cap_stop.set()
+            if cap_thread is not None:
+                cap_thread.join(timeout=1.5)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+            full_reasoning = "".join(reasoning_parts)
+            full_content = "".join(content_parts)
+            now_end = time.monotonic()
+
+            if full_reasoning and think_ended_at is None:
+                think_ended_at = now_end
+                if not think_done_sent and not error_msg:
+                    t_ms_tmp = round((think_ended_at - (think_started_at or think_ended_at)) * 1000.0, 1)
+                    if emit_sse(
+                        "think_done",
+                        {
+                            "think_tokens": _estimate_tokens(full_reasoning),
+                            "think_ms": t_ms_tmp,
+                        },
+                    ):
+                        think_done_sent = True
+
+            think_ms = 0.0
+            if think_started_at is not None and think_ended_at is not None:
+                think_ms = round(max(0.0, (think_ended_at - think_started_at) * 1000.0), 1)
+
+            comp_details = upstream_usage.get("completion_tokens_details") or {}
+            prompt_details = upstream_usage.get("prompt_tokens_details") or {}
+            prompt_tokens = int(upstream_usage.get("prompt_tokens") or 0)
+            cached_tokens = int(
+                prompt_details.get("cached_tokens")
+                or upstream_usage.get("cached_tokens")
+                or 0
+            )
+            think_tokens = int(
+                comp_details.get("reasoning_tokens") or _estimate_tokens(full_reasoning)
+            )
+            if upstream_usage.get("completion_tokens") is not None:
+                comp_total = int(upstream_usage["completion_tokens"])
+                answer_tokens = max(0, comp_total - think_tokens) if full_content else 0
+            else:
+                answer_tokens = _estimate_tokens(full_content)
+
+            if upstream_tps > 0.0:
+                decode_tps = round(upstream_tps, 1)
+            elif decode_started_at is not None and (think_tokens + answer_tokens) > 0:
+                elapsed_s = max(0.05, now_end - decode_started_at)
+                decode_tps = round((think_tokens + answer_tokens) / elapsed_s, 1)
+            else:
+                decode_tps = 0.0
+
+            # Always persist assistant output verbatim even on abort/partial stream.
+            assistant_taint = max(TAINT_ASSISTANT, max_tool_taint)
+            assistant_ctx_taint = max(prev_ctx_taint, turn_user_taint, injected_mem_taint, assistant_taint)
+            if full_reasoning or full_content or tool_records or not error_msg:
+                saved_msg = st.db.add_message(
+                    chat_id=chat_id,
+                    role="assistant",
+                    content=full_content,
+                    reasoning_content=full_reasoning,
+                    tool_calls_json=json.dumps(tool_records, ensure_ascii=False) if tool_records else "",
+                    parent_id=user_msg["id"],
+                    effort_used=effort_plan["effort_used"],
+                    think_tokens=think_tokens,
+                    answer_tokens=answer_tokens,
+                    think_ms=think_ms,
+                    decode_tps=decode_tps,
+                    prompt_tokens=prompt_tokens,
+                    cached_tokens=cached_tokens,
+                    message_id=assistant_id,
+                    taint=assistant_taint,
+                    ctx_taint=assistant_ctx_taint,
+                )
+                saved_msg["tool_records"] = tool_records
+
+        # Stage M2/M3: auto-save explicit short user project directives ONLY when source taint <= 1 AND effective ctx_taint <= 1!
+        eff_prev_ctx_taint = max(prev_ctx_taint, injected_mem_taint)
+        if (
+            project_id
+            and not tool_records
+            and not error_msg
+            and looks_like_user_directive(content)
+            and turn_user_taint <= 1
+            and eff_prev_ctx_taint <= 1
+        ):
+            auto_u, cls_u = _classify_and_store_memory(
+                st.db,
+                content=content,
+                title="",
+                origin="user_explicit",
+                project_id=project_id,
+                source_chat_id=chat_id,
+                source_message_id=user_msg["id"],
+                tainted_by_web=False,
+                source_taint=turn_user_taint,
+                ctx_taint=eff_prev_ctx_taint,
+            )
+            if auto_u is not None and cls_u.get("status") in ("active", "conflict_review"):
+                emit_sse("memory_saved", {"memory": auto_u, "auto": True})
+
+        # Stage M3: schedule background zero-loss compaction when estimated context crosses threshold.
+        if (
+            not error_msg
+            and include_recall_tools
+            and ctx_prefs.get("auto_compaction", True)
+        ):
+            est_ctx = prompt_tokens if prompt_tokens > 0 else _estimate_tokens(
+                json.dumps(upstream_messages, ensure_ascii=False) + full_reasoning + full_content
+            )
+            with st._live_cache_lock:
+                eng_ctx_max = int(st._cached_ctx_max or 0)
+            if st.compaction_manager.should_auto_compact(est_ctx, engine_ctx_max=eng_ctx_max):
+                st.compaction_manager.schedule_async(chat_id)
+
+        with sse_lock:
+            if not client_alive:
+                return
+            try:
+                if error_msg:
+                    self._send_sse_event(
+                        "error",
+                        {
+                            "message": error_msg,
+                            "status": error_status,
+                            "saved_message": saved_msg,
+                        },
+                    )
+                else:
+                    final_chat = st.db.get_chat(chat_id, include_messages=False)
+                    self._send_sse_event(
+                        "done",
+                        {
+                            "message": saved_msg,
+                            "chat": final_chat,
+                            "finish_reason": finish_reason or (runtime_cap_fired or "stop"),
+                            "runtime_cap": runtime_cap_fired or None,
+                            "usage": upstream_usage,
+                        },
+                    )
+                self._finish_chunked()
+                client_alive = False
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                client_alive = False
+                return
+
+
+def _classify_and_store_memory(
+    db: StudioDB,
+    *,
+    content: str,
+    title: str = "",
+    origin: str = "user_explicit",
+    project_id: Optional[str] = None,
+    final_url: str = "",
+    entity_key: str = "",
+    source_chat_id: Optional[str] = None,
+    source_message_id: Optional[str] = None,
+    tainted_by_web: bool = False,
+    source_taint: Optional[int] = None,
+    ctx_taint: int = 0,
+    explicit_user_action: bool = False,
+    evidence_quote: str = "",
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    norm_content = normalize_candidate_text(content)
+    norm_title = normalize_candidate_text(title)
+    if not norm_content:
+        raise ValueError("Memory content cannot be empty")
+    existing_active = db.list_memories(project_id=project_id, status="active")
+    # Compute candidate entity key before lookup so Tier B corroboration matches reliably.
+    probe = classify_memory_candidate(
+        content=norm_content,
+        title=norm_title,
+        origin=origin,
+        project_id=project_id,
+        final_url=final_url,
+        entity_key=entity_key,
+        tainted_by_web=tainted_by_web,
+        source_taint=source_taint,
+        ctx_taint=ctx_taint,
+        explicit_user_action=explicit_user_action,
+        existing_active_cards=existing_active,
+    )
+    if not probe.get("allowed"):
+        return None, probe
+
+    cands = db.list_memory_candidates(project_id=project_id, topic_key=probe["entity_key"])
+    cls_res = classify_memory_candidate(
+        content=norm_content,
+        title=norm_title,
+        origin=origin,
+        project_id=project_id,
+        final_url=final_url,
+        entity_key=entity_key,
+        tainted_by_web=tainted_by_web,
+        source_taint=source_taint,
+        ctx_taint=ctx_taint,
+        explicit_user_action=explicit_user_action,
+        corroborating_candidates=cands,
+        existing_active_cards=existing_active,
+    )
+    if not cls_res.get("allowed"):
+        return None, cls_res
+
+    if cls_res.get("record_tier_b_candidate") and cls_res.get("source_domain"):
+        db.record_memory_candidate(
+            project_id=project_id,
+            topic_key=cls_res["entity_key"],
+            root_domain=cls_res["source_domain"],
+            source_url=cls_res["source_url"],
+            title=cls_res["title"],
+            content=cls_res["content"],
+            simhash=cls_res["simhash"],
+            source_message_id=source_message_id,
+        )
+
+    mem = db.create_memory(
+        project_id=project_id,
+        bank=cls_res["bank"],
+        entity_key=cls_res["entity_key"],
+        title=cls_res["title"],
+        content=cls_res["content"],
+        source_url=cls_res["source_url"],
+        source_domain=cls_res["source_domain"],
+        source_chat_id=source_chat_id,
+        source_message_id=source_message_id,
+        origin=origin,
+        tier=cls_res["tier"],
+        status=cls_res["status"],
+        badge=cls_res["badge"],
+        instruct=cls_res["instruct"],
+        probation=cls_res["probation"],
+        pinned=cls_res["pinned"],
+        ttl_days=cls_res["ttl_days"],
+        expires_at=cls_res["expires_at"],
+        simhash=cls_res["simhash"],
+        corroborating_domains=cls_res["corroborating_domains"],
+        conflicts_with_id=cls_res["conflicts_with_id"],
+        reason=cls_res["reason"],
+        taint=cls_res.get("taint", 0),
+        evidence_quote=evidence_quote or norm_content[:240],
+    )
+    return mem, cls_res
+
+
+def _auto_distill_tool_result(
+    db: StudioDB,
+    *,
+    project_id: str,
+    chat_id: str,
+    message_id: str,
+    tool_name: str,
+    exec_res: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Stage M3-guarded web tool candidate recorder (taint=4 -> proposed only, never auto-active)."""
+    saved: List[Dict[str, Any]] = []
+    urls = exec_res.get("urls") or []
+    if not urls:
+        return saved
+    if tool_name == "web_fetch":
+        raw_content = str(exec_res.get("content") or "")
+        title = ""
+        text = raw_content
+        try:
+            obj = json.loads(raw_content)
+            if isinstance(obj, dict):
+                text = str(obj.get("text") or obj.get("content") or raw_content)
+                title = str(obj.get("title") or "")
+        except json.JSONDecodeError:
+            pass
+        snippet = normalize_candidate_text(text)[:600]
+        if snippet:
+            mem, _cls_res = _classify_and_store_memory(
+                db,
+                content=snippet,
+                title=title,
+                origin="web_fetch",
+                project_id=project_id,
+                final_url=str(urls[0]),
+                source_chat_id=chat_id,
+                source_message_id=message_id,
+                source_taint=TAINT_WEB,
+                ctx_taint=TAINT_WEB,
+                explicit_user_action=False,
+            )
+            if mem is not None:
+                saved.append(mem)
+        return saved
+
+    results = exec_res.get("results") or []
+    if isinstance(results, list):
+        for r in results[:3]:
+            if not isinstance(r, dict):
+                continue
+            r_url = str(r.get("url") or "").strip()
+            r_title = str(r.get("title") or "").strip()
+            r_snip = str(r.get("snippet") or "").strip()
+            if not r_url or not r_snip:
+                continue
+            mem, _cls_res = _classify_and_store_memory(
+                db,
+                content=r_snip,
+                title=r_title,
+                origin="web_search",
+                project_id=project_id,
+                final_url=r_url,
+                source_chat_id=chat_id,
+                source_message_id=message_id,
+                source_taint=TAINT_WEB,
+                ctx_taint=TAINT_WEB,
+                explicit_user_action=False,
+            )
+            if mem is not None:
+                saved.append(mem)
+    return saved
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 4482,
+    engine_url: str = "http://127.0.0.1:4481",
+    db_path: str | os.PathLike[str] = "~/.megaslot/studio.db",
+    api_key: str = "",
+    telemetry_path: Optional[Path] = None,
+    vision_passthrough: bool = False,
+    mcp_hub: Optional[McpHub] = None,
+    image_fetcher: Optional[Any] = None,
+    compaction_enabled: bool = True,
+    compaction_manager: Optional[CompactionManager] = None,
+) -> StudioServer:
+    db = StudioDB(db_path)
+    state = StudioState(
+        db=db,
+        engine_url=engine_url,
+        api_key=api_key,
+        telemetry_path=telemetry_path,
+        vision_passthrough=vision_passthrough,
+        mcp_hub=mcp_hub,
+        image_fetcher=image_fetcher,
+        compaction_enabled=compaction_enabled,
+        compaction_manager=compaction_manager,
+    )
+    return StudioServer((host, port), state)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    env_port_raw = os.environ.get("MEGASLOT_STUDIO_PORT", "4482")
+    try:
+        default_port = int(env_port_raw)
+    except ValueError:
+        default_port = 4482
+    default_engine = os.environ.get("MEGASLOT_ENGINE_URL", "http://127.0.0.1:4481")
+    default_db = os.environ.get("MEGASLOT_STUDIO_DB", str(Path.home() / ".megaslot" / "studio.db"))
+    default_key = os.environ.get("MEGASLOT_API_KEY") or os.environ.get("NEFON_API_KEY") or ""
+    default_tel = str(default_gpu_telemetry_path())
+
+    p = argparse.ArgumentParser(description="MegaSlot Studio Chat server (zero-dependency stdlib)")
+    p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=default_port, help="Bind port (env MEGASLOT_STUDIO_PORT, default: 4482)")
+    p.add_argument("--engine-url", default=default_engine, help="megaslot-serve base URL (env MEGASLOT_ENGINE_URL)")
+    p.add_argument("--db-path", default=default_db, help="SQLite DB path (env MEGASLOT_STUDIO_DB)")
+    p.add_argument("--api-key", default=default_key, help="Server-side API key (env MEGASLOT_API_KEY / NEFON_API_KEY)")
+    p.add_argument(
+        "--gpu-telemetry-file",
+        default=default_tel,
+        help="Windows GPU telemetry JSON path (default: %%TEMP%%\\megaslot_gpu_telemetry.json)",
+    )
+    p.add_argument(
+        "--no-gpu-bridge",
+        action="store_true",
+        help="Do not auto-spawn scripts/win_gpu_telemetry_bridge.py on Windows",
+    )
+    p.add_argument(
+        "--vision-passthrough",
+        action="store_true",
+        help="Send OpenAI image_url multimodal arrays to engine for attached images",
+    )
+    p.add_argument(
+        "--no-mcp",
+        action="store_true",
+        help="Disable Stage M4 Web-Search & MCP Hub completely (no outbound calls)",
+    )
+    p.add_argument(
+        "--no-compaction",
+        action="store_true",
+        help="Disable Stage M3 zero-loss context compaction and recall tools",
+    )
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.port < 0 or args.port > 65535:
+        print(f"[megaslot-studio] Invalid port: {args.port}", file=sys.stderr)
+        return 2
+    telemetry_path = Path(args.gpu_telemetry_file) if args.gpu_telemetry_file else None
+    bridge = GpuBridgeManager(
+        telemetry_path=telemetry_path or default_gpu_telemetry_path(),
+        enabled=(not args.no_gpu_bridge),
+    )
+    if bridge.maybe_start():
+        print(
+            f"[megaslot-studio] Auto-started GPU telemetry bridge -> {bridge.telemetry_path} "
+            f"(interval {bridge.interval_s:.1f}s)",
+            flush=True,
+        )
+    server = create_server(
+        host=args.host,
+        port=args.port,
+        engine_url=args.engine_url,
+        db_path=args.db_path,
+        api_key=args.api_key,
+        telemetry_path=telemetry_path,
+        vision_passthrough=bool(args.vision_passthrough),
+        mcp_hub=McpHub(enabled=(not args.no_mcp)),
+        compaction_enabled=(not args.no_compaction),
+    )
+    bound_host, bound_port = server.server_address[:2]
+    print(
+        f"[megaslot-studio] v{__version__} listening on http://{bound_host}:{bound_port} "
+        f"(engine: {server.studio_state.engine_url}, db: {server.studio_state.db.db_path})",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[megaslot-studio] Shutting down...", flush=True)
+    finally:
+        server.server_close()
+        server.studio_state.db.close()
+        bridge.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

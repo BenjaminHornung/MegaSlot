@@ -2,7 +2,7 @@
 
 Standalone C++20 inference server for **NemoChonk-Nano-95B-A7B (`EXL3-v5` / Half-Bit `1.5/2.5/3.5 bpw` / `MXFP4`)**, **Qwen4-35B-A3B (`EXL3 4.0bpw`)**, **Qwen3.8-Flash-Next 176B (`GGUF`)**, and **Inkling-2-Mini** on a single 24 GB+ AMD (ROCm/HIP) or NVIDIA (CUDA) GPU. Zero Python at runtime.
 
-Exposes **OpenAI-compatible** (`/v1/chat/completions`), native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`), live session & telemetry observability (`/api/ui-snapshot`, `/api/live-session/stream`, `/api/ledger`), live runtime config (`/api/config`), workspace `.clm` ingest (`/v1/clm/ingest_workspace`), Living Core APIs (`/v1/living-core/*`), and an embedded **4-Tab Retro SNES Studio Console Web UI (`v4.1`)** directly from a single binary. See the full **[MegaSlot Wiki](../docs/wiki/Home.md)**, **[Retro Console Web UI Guide](../docs/wiki/Retro-Console-Web-UI.md)**, **[Build Your Own Cartridges](../docs/wiki/Build-Your-Own-Cartridges.md)**, and **[RX 7900 XTX Benchmarks](../docs/wiki/Benchmarks-RX-7900-XTX.md)** (Sprint A/B/C: `64K` `19.72 s`, `252K` `89.06 s`, `4.14×` mid-edit recovery, `6.42×` 120K guest return, `427.6 t/s` workspace `.clm` ingest).
+Exposes **OpenAI-compatible** (`/v1/chat/completions`), native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`), live session & telemetry observability (`/api/ui-snapshot`, `/api/live-session/stream`, `/api/ledger` — backed by `NemoChonkMoePool::cached_stats()` to avoid blocking GPU→host `cudaMemcpy`), live runtime config (`/api/config`), live Slot-0 adapter scaling (`/api/slot0`), workspace `.clm` ingest (`/v1/clm/ingest_workspace`), Living Core APIs (`/v1/living-core/*`), and the embedded **Retro SNES Studio Console Web UI (`v4.1`)** directly from a single binary (or `--no-web-ui` headless alongside the optional **[MegaSlot Studio Chat (`:4482`)](../docs/wiki/MegaSlot-Studio-Chat.md)**). See the full **[MegaSlot Wiki](../docs/wiki/Home.md)**, **[Retro Console Web UI Guide](../docs/wiki/Retro-Console-Web-UI.md)**, **[Build Your Own Cartridges](../docs/wiki/Build-Your-Own-Cartridges.md)**, and **[RX 7900 XTX Benchmarks](../docs/wiki/Benchmarks-RX-7900-XTX.md)** (`.mslot` warm boot **`5.29–6.84 s`**, **`6.46×–8.35×`**; Big↔Big `35K↔35K` **`98.9–256.3 ms`**, `71K↔71K` **`101.3–411.7 ms`**; Sprint A/B/C: `64K` `19.72 s`, `252K` `89.06 s`, `4.14×` mid-edit recovery, `6.42×` 120K guest return, `427.6 t/s` workspace `.clm` ingest).
 
 Runtime environment switches accept `MEGASLOT_*` as the primary spelling and keep a transparent `NEFON_*` fallback for existing scripts and notebooks (`MEGASLOT_*` wins when both are set). Optional Bearer authentication (`MEGASLOT_API_KEY` / `NEFON_API_KEY`) and CORS are supported natively.
 
@@ -152,8 +152,13 @@ CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
 | `--clm-spec` / `--no-clm-spec` | *(auto)* | Explicitly enable or disable `.clm` speculative proposals |
 | `--decensor <path.safetensors>` | *(off)* | Opt-in conditional runtime steering map for NemoChonk (`--decensor-strength`, `--decensor-think-strength`, `--decensor-answer-strength`) |
 | `--dsa-kv-host` / `--no-dsa-kv-host` | *(auto)* | Force-enable/disable Phase-4A zero-copy host-mapped DSA KV (auto-on for `> 64K` context) |
-| `--lora-runtime <spec>` | *(off)* | NemoChonk phase-gated runtime LoRA registry (`name=dir[:scale][:phase=all\|think\|answer],...`) |
-| `--lora-pinned <name>` | *(off)* | Server-level pinned runtime LoRA inherited by untagged requests (`MEGASLOT_LORA_PINNED`) |
+| `--mslot-cache <path\|dir>` | *(off)* | `.mslot` hashed GPU-arena fast-boot cache (`MEGASLOT_MSLOT_CACHE`; `44.13 s` → `5.29–6.84 s`, `4/4` SHA-256 parity; bypassed while `--lora-slot0`/`--lora-slot1`/`--lora-runtime` is active) |
+| `--lora-slot0 <dir[:scale]>` | *(off)* | Always-on reversible Slot 0 (`OPSDC`) runtime LoRA (`alpha_0 ∈ [0.0, 1.15]`, live `GET/POST /api/slot0`) |
+| `--lora-slot1 <dir[:scale]>` | *(off)* | Always-on locked Slot 1 (`Δ_t` Living Core) runtime LoRA |
+| `--lora-runtime <spec>` | *(off)* | NemoChonk Slot 2 phase-gated runtime LoRA registry (`name=dir[:scale][:phase=all\|think\|answer],...`, `128 MiB` VRAM hot-pool, `0 µs` swap) |
+| `--lora-pinned <name>` | *(off)* | Server-level pinned Slot 2 runtime LoRA inherited by untagged requests (`MEGASLOT_LORA_PINNED`) |
+| `--no-web-ui` | *(off)* | Headless mode: disable `/` and `/ui` HTML routes (`404` JSON) while keeping API routes active (`MEGASLOT_NO_WEB_UI=1`) |
+| `--studio-url <url>` | `http://127.0.0.1:4482` | Base URL of optional `studio/megaslot_studio.py` for the Web UI `STUDIO CHAT` link (`MEGASLOT_STUDIO_URL`) |
 | `--gpu-telemetry-file <path>` | *(auto)* | Explicit Windows/WSL2 AMD ADL2 bridge JSON file (`../scripts/win_gpu_telemetry_bridge.py`; `MEGASLOT_GPU_TELEMETRY_FILE`) |
 | `--living-core-dir <dir>` | `data/living_core` | Directory for Living Core status JSONs (`training_live_status.json`, `staging_status.json`, `canary_report.json`) and atomic `pending_action.json` queue (`MEGASLOT_LIVING_CORE_DIR`) |
 | `--living-core-readonly` | *(off)* | Lock out all `POST /v1/living-core/*` action endpoints with HTTP `403` (`MEGASLOT_LIVING_CORE_READONLY=1`) |
@@ -302,7 +307,8 @@ With session resume on, a small unrelated request (title generation, prediction;
 - `POST /api/active/abort`, `POST /api/active/close-think` — Live CRT intervention (`{ "turn_seq": N }`, `73.5 ms` abort / `41.3–43.6 ms` force `</THINK>`, stale turn `409`)
 - `GET /api/ledger` — Daily Savings Ledger per client (`pi`, `claude-code`, lowercased `X-MegaSlot-Client`)
 - `GET` / `POST /api/config` & `GET /api/config/spill-preview?limit_gib=1..16384` — Live runtime tuning (`turbo`, `evict`, `clm_spec`, `think_budget`, `default_effort`, `effort_switch_mode`, `spill_limit_gib`, `pinned_lora`, one-way `living_core_readonly`) + dry-run trim preview
-- `POST /api/warm` — Preemptible cache warm-up (`40.5 ms` yield with HTTP `409` on incoming request)
+- `POST /api/warm` — Preemptible cache warm-up wired through `EffortLog`, `SessionParking`, and `PriorityTurnGate` (`40.5 ms` yield with HTTP `409` on incoming request)
+- `GET` / `POST /api/slot0` — Read or live-toggle always-on reversible `--lora-slot0` (`OPSDC`) scale (`alpha_0 ∈ [0.0, 1.15]`, zero restart, `409` if busy)
 - `GET` / `POST /api/decensor` — Read or live-toggle runtime `--decensor` steering (`409` if busy) with zero restart, zero HIP/CUDA graph re-capture, and automatic BLAKE3 prefix-cache isolation
 - `GET /v1/clm/stats` & `POST /v1/clm/ingest_workspace` — Active `.clm` stats + async `2,048`-tok workspace hunk ingest (`427.6 t/s` verified, raw + JSON-escaped, `replace=true`)
 - `GET /v1/living-core/status` & `POST /v1/living-core/{harvest,train-start,remote-stop,prepare-bundle,rollback}` — Strictly validated atomic `pending_action.json` command queue (zero `fork()`/`system()`; disabled with HTTP `403` under `--living-core-readonly` or `LOCK RO`)
@@ -311,6 +317,8 @@ With session resume on, a small unrelated request (title generation, prediction;
 - `POST /v1/chat/completions` — OpenAI Chat Completions API (streaming SSE and non-streaming, `reasoning_effort` / `enable_thinking`, function `tools`)
 - `POST /v1/messages` — Native Anthropic Messages API (streaming SSE `thinking` / `text` / `tool_use` blocks and non-streaming JSON)
 - `POST /v1/messages/count_tokens` — Exact token counter for Anthropic Messages requests
+
+> **Core-v6 sampler masks & opt-in `TurboChip v3`:** `megaslot-serve` applies a Core-v6 reserved token `-inf` mask on IDs `992..995` and a hard `[THINK]` (**Token ID `34`**) `-inf` mask when `reasoning_effort=="none"` (exact `0` think tokens). `NEFON_TURBOCHIP_V3=0` and `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` stay opt-in (RX 7900 XTX A/B: legacy `200.94 / 208.56` vs. `v3` `194.32 / 202.25 wtd tok/s`); pass `MEGASLOT_MTP_PROFILE=1` for `[mtp-prof]` logs. Daily Windows/WSL2 launch: [`../scripts/start_megaslot.ps1`](../scripts/start_megaslot.ps1) (starts telemetry bridge + `megaslot-serve` + optional `studio/megaslot_studio.py`) and [`../scripts/megaslot_clm_sync.py`](../scripts/megaslot_clm_sync.py).
 
 ### OpenAI example
 
