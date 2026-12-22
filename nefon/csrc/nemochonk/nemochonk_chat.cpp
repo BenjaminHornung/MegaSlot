@@ -1,4 +1,5 @@
 #include "nemochonk_chat.hpp"
+#include "effort_log.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -314,7 +315,13 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
     sp(kTagBos);
 
     const bool has_tools = tools.is_array() && !tools.empty();
+    const bool use_effort_layout = !opts.effort_layout.empty();
     bool tools_and_settings_emitted = false;
+    auto emit_settings_block = [&](const std::string& effort_str) {
+        sp(kTagSettingsOpen);
+        dt("{\"reasoning_effort\": \"" + effort_str + "\"}");
+        sp(kTagSettingsClose);
+    };
     auto emit_tools_and_settings = [&]() {
         if (tools_and_settings_emitted) return;
         tools_and_settings_emitted = true;
@@ -323,11 +330,13 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
             dt(format_available_tools_json(tools));
             sp(kTagToolsClose);
         }
-        sp(kTagSettingsOpen);
-        dt("{\"reasoning_effort\": \"" + eff + "\"}");
-        sp(kTagSettingsClose);
+        const std::string hdr_eff = use_effort_layout
+            ? std::string(effort_id_to_string(opts.effort_layout[0]))
+            : eff;
+        emit_settings_block(hdr_eff);
     };
 
+    size_t user_idx = 0;
     for (const auto& m : msgs) {
         const std::string role = m.value("role", "");
         const std::string content = m.contains("content") ? json_to_text(m["content"]) : "";
@@ -338,6 +347,12 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
             sp(kTagSysClose);
         } else if (role == "user") {
             emit_tools_and_settings();
+            if (use_effort_layout && user_idx > 0 &&
+                user_idx < opts.effort_layout.size() &&
+                EffortLog::block_before(opts.effort_layout, user_idx)) {
+                emit_settings_block(effort_id_to_string(opts.effort_layout[user_idx]));
+            }
+            ++user_idx;
             sp(kTagInstOpen);
             dt(content);
             sp(kTagInstClose);
@@ -467,7 +482,13 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
     push_seg(kTagBos, true);
 
     const bool has_tools = tools.is_array() && !tools.empty();
+    const bool use_effort_layout = !opts.effort_layout.empty();
     bool tools_and_settings_emitted = false;
+    auto push_settings_block = [&](const std::string& effort_str) {
+        push_seg(kTagSettingsOpen, true);
+        push_seg("{\"reasoning_effort\": \"" + effort_str + "\"}", false);
+        push_seg(kTagSettingsClose, true);
+    };
     auto emit_tools_and_settings = [&]() {
         if (tools_and_settings_emitted) return;
         tools_and_settings_emitted = true;
@@ -477,11 +498,13 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
             push_seg(kTagToolsClose, true);
             if (out_tools_end_token) *out_tools_end_token = static_cast<int>(ids.size());
         }
-        push_seg(kTagSettingsOpen, true);
-        push_seg("{\"reasoning_effort\": \"" + eff + "\"}", false);
-        push_seg(kTagSettingsClose, true);
+        const std::string hdr_eff = use_effort_layout
+            ? std::string(effort_id_to_string(opts.effort_layout[0]))
+            : eff;
+        push_settings_block(hdr_eff);
     };
 
+    size_t user_idx = 0;
     if (out_msg_end_tokens) out_msg_end_tokens->reserve(msgs.size());
     for (const auto& m : msgs) {
         const std::string role = m.value("role", "");
@@ -493,6 +516,12 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
             push_seg(kTagSysClose, true);
         } else if (role == "user") {
             emit_tools_and_settings();
+            if (use_effort_layout && user_idx > 0 &&
+                user_idx < opts.effort_layout.size() &&
+                EffortLog::block_before(opts.effort_layout, user_idx)) {
+                push_settings_block(effort_id_to_string(opts.effort_layout[user_idx]));
+            }
+            ++user_idx;
             push_seg(kTagInstOpen, true);
             push_seg(content, false);
             push_seg(kTagInstClose, true);

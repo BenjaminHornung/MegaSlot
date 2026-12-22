@@ -5552,6 +5552,8 @@ void dsa_idx_topk_finish_cut_t_kernel(
     __shared__ int s_cut_bin;
     __shared__ int s_warp_cnt[8];
     __shared__ int s_exact_ties;
+    constexpr int TIE_CAP = 512;
+    __shared__ int32_t s_tie[TIE_CAP];
 
     if (tid == 0) {
         s_rem_k = dm.rem_k;
@@ -5701,7 +5703,12 @@ void dsa_idx_topk_finish_cut_t_kernel(
 
     // Emit remaining exact ties at target_key (vectorized 1024 keys/iter -> 6x fewer barriers!)
     if (s_out_cnt < topk) {
-        const uint32_t target_key = s_prefix;
+        uint32_t target_key = s_prefix;
+        if constexpr (sizeof(ScoreT) == 2) {
+            // f32_to_sortable_u32 flips negative floats so their low 16 bits are 0xFFFF,
+            // while s_prefix keeps zero low 16 bits.
+            if (target_key != 0u && !(target_key & 0x80000000u)) target_key |= 0xFFFFu;
+        }
         if (use_cands && s_exact_ties <= (topk - s_out_cnt)) {
             for (int i = tid; i < cand_cnt; i += 256) {
                 if (ck[i] == target_key) {
@@ -5709,6 +5716,30 @@ void dsa_idx_topk_finish_cut_t_kernel(
                     if (pos < topk) out_idx[pos] = ci[i];
                 }
             }
+            __syncthreads();
+        } else if (use_cands && s_exact_ties <= TIE_CAP) {
+            // Keep the lowest-index ties, taken from the candidate list instead of a full-context rescan.
+            // Same set as the scan below: every tied key sits in the cut bin, so partition11 already collected it.
+            const int need = topk - s_out_cnt;
+            __syncthreads();
+            if (tid == 0) s_rem_k = 0; // reused as the write cursor
+            __syncthreads();
+            for (int i = tid; i < cand_cnt; i += 256) {
+                if (ck[i] == target_key) {
+                    const int pos = atomicAdd(&s_rem_k, 1);
+                    if (pos < TIE_CAP) s_tie[pos] = ci[i];
+                }
+            }
+            __syncthreads();
+            const int n_tie = min(s_rem_k, TIE_CAP);
+            for (int t = tid; t < n_tie; t += 256) {
+                const int32_t j = s_tie[t];
+                int rank = 0;
+                for (int u = 0; u < n_tie; ++u) rank += (s_tie[u] < j) ? 1 : 0;
+                if (rank < need) out_idx[topk - need + rank] = j;
+            }
+            __syncthreads();
+            if (tid == 0) s_out_cnt = min(topk, topk - need + n_tie);
             __syncthreads();
         } else {
             int cur_base = s_out_cnt;
@@ -8648,6 +8679,25 @@ void launch_dsa_prefill_flush(cudaStream_t stream, int M) {
 #endif
 }
 
+// A/B switch: build the top-k histogram in its own LDS pass instead of one global atomic per scored pair.
+static bool dsa_idx_split_hist() {
+    static const bool on = []() {
+        const char* s = hf::env::get("NEFON_DSA_IDX_SPLIT_HIST");
+        return s && s[0] && !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F');
+    }();
+    return on;
+}
+
+// The 64-row (MAX_MT=4) scorer needs more than 256 VGPRs and spills to scratch, so 33..64 rows run as two 32-row tiles.
+// Check a build with -Rpass-analysis=kernel-resource-usage before turning MAX_MT=4 back on.
+static bool dsa_idx_use_mt4() {
+    static const bool on = []() {
+        const char* s = hf::env::get("NEFON_DSA_IDX_MT4");
+        return s && s[0] && !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F');
+    }();
+    return on;
+}
+
 void launch_dsa_idx_score_topk(
     const float* iq,
     const float* iw_scaled,
@@ -8657,7 +8707,8 @@ void launch_dsa_idx_score_topk(
     int32_t* d_topk_counts,
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
-    bool idx_int4)
+    bool idx_int4,
+    bool already_flushed)
 {
     if (M <= 0) {
         return;
@@ -8677,7 +8728,9 @@ void launch_dsa_idx_score_topk(
     const dim3 score_grid(num_k_tiles, M);
 
 #if defined(__HIP_PLATFORM_AMD__)
-    maybe_sync_dsa_idx_amd(stream, M, "launch_dsa_idx_score_topk");
+    if (!already_flushed) maybe_sync_dsa_idx_amd(stream, M, "launch_dsa_idx_score_topk");
+#else
+    (void)already_flushed;
 #endif
 
     DsaFastScratch* fast_sc = (M <= DSA_FAST_MAX_M && max_seq >= 2048)
@@ -8746,7 +8799,7 @@ void launch_dsa_idx_score_topk(
                 const bool prenorm_ok = use_prenorm_q &&
                     lookup_dsa_prenorm_q(iq, iw_scaled, M, idx_h, idx_d, stream, &iq_q16, &iw_prenorm);
                 const float* eff_iw = prenorm_ok ? iw_prenorm : iw_scaled;
-                const bool fuse_h = use_idx_fused && (fast_sc != nullptr);
+                const bool fuse_h = use_idx_fused && !dsa_idx_split_hist() && (fast_sc != nullptr);
                 uint32_t* g_hist = fuse_h ? fast_sc->idx_hist : nullptr;
                 auto launch_wmma = [&]<int MT>(dim3 grid, size_t smem) {
                     if (prenorm_ok) {
@@ -8758,7 +8811,7 @@ void launch_dsa_idx_score_topk(
                     }
                 };
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-                if (M > 32) {
+                if (M > 32 && dsa_idx_use_mt4()) {
                     const int m_tiles = (M + 63) / 64;
                     const int k_tiles = std::max(1, std::min((max_seq + 127) / 128, std::max(32, 384 / std::max(1, m_tiles))));
                     launch_wmma.template operator()<4>(dim3(k_tiles, m_tiles), 4ULL * 4ULL * 16ULL * 128ULL * sizeof(half));
@@ -8887,7 +8940,8 @@ void launch_dsa_idx_score_topk_bf16(
     int32_t* d_topk_counts,
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
-    bool idx_int4)
+    bool idx_int4,
+    bool already_flushed)
 {
     if (M <= 0) return;
     if (past_len + M <= topk) {
@@ -8900,7 +8954,9 @@ void launch_dsa_idx_score_topk_bf16(
     const size_t score_stride = static_cast<size_t>(max_seq);
 
 #if defined(__HIP_PLATFORM_AMD__)
-    maybe_sync_dsa_idx_amd(stream, M, "launch_dsa_idx_score_topk_bf16");
+    if (!already_flushed) maybe_sync_dsa_idx_amd(stream, M, "launch_dsa_idx_score_topk_bf16");
+#else
+    (void)already_flushed;
 #endif
 
     DsaFastScratch* fast_sc = (M <= DSA_FAST_MAX_M && max_seq >= 2048)
@@ -8922,7 +8978,7 @@ void launch_dsa_idx_score_topk_bf16(
         const bool prenorm_ok = use_prenorm_q &&
             lookup_dsa_prenorm_q(iq, iw_scaled, M, idx_h, idx_d, stream, &iq_q16, &iw_prenorm);
         const float* eff_iw = prenorm_ok ? iw_prenorm : iw_scaled;
-        const bool fuse_h = use_idx_fused && (fast_sc != nullptr);
+        const bool fuse_h = use_idx_fused && !dsa_idx_split_hist() && (fast_sc != nullptr);
         uint32_t* g_hist = fuse_h ? fast_sc->idx_hist : nullptr;
         auto launch_wmma = [&]<int MT>(dim3 grid, size_t smem) {
             if (prenorm_ok) {
@@ -8934,7 +8990,7 @@ void launch_dsa_idx_score_topk_bf16(
             }
         };
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-        if (M > 32) {
+        if (M > 32 && dsa_idx_use_mt4()) {
             const int m_tiles = (M + 63) / 64;
             const int k_tiles = std::max(1, std::min((max_seq + 127) / 128, std::max(32, 384 / std::max(1, m_tiles))));
             launch_wmma.template operator()<4>(dim3(k_tiles, m_tiles), 4ULL * 4ULL * 16ULL * 128ULL * sizeof(half));

@@ -413,7 +413,8 @@ void launch_dsa_idx_score_topk(
     int32_t* d_topk_counts,
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
-    bool idx_int4 = false);
+    bool idx_int4 = false,
+    bool already_flushed = false); // WSL2: caller already drained the stream for this micro-batch
 
 // BF16-score variant (uint16_t*): halves scores buffer traffic and doubles idx_score_rows_ in the same 16 MiB.
 // Fuses hist11 accumulation into the WMMA INT4 epilogue when NEFON_DSA_IDX_BF16_FUSED != 0 (default 1).
@@ -427,7 +428,8 @@ void launch_dsa_idx_score_topk_bf16(
     int32_t* d_topk_counts,
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
-    bool idx_int4 = true);
+    bool idx_int4 = true,
+    bool already_flushed = false);
 
 // Max rows supported by the multi-CTA hist11 fast top-K scratch pool (DsaFastScratch).
 constexpr int DSA_FAST_MAX_M_PUBLIC = 64;

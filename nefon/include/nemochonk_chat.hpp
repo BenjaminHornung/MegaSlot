@@ -24,6 +24,9 @@ struct ChatEncodeOptions {
     std::optional<bool> enable_thinking = std::nullopt;
     std::string reasoning_effort; // "", "none"/"off", "low"/"minimal", "high"/"medium", "max"/"xhigh"
     bool preserve_thinking = true;
+    // Design C: optional per-user-message effort layout (0=none, 1=low, 2=high, 3=max).
+    // Empty = legacy single [MODEL_SETTINGS] header.
+    std::vector<uint8_t> effort_layout;
 };
 
 // Pure C++20 Mistral-5 v15 chat serializer (matching mistral-common InstructTokenizerV15).

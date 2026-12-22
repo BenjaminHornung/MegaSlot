@@ -8705,6 +8705,83 @@ static void test_speed8_wave1_and_wave2_parity() {
         chk(cudaFree(d_kw), "f"); chk(cudaFree(d_ik), "f");
     }
 
+    // (c2) P1-1 regression: mixed-sign / negative BF16 weights hitting max_seq >= 2048 negative cutoff tie path (need < ties <= 512)
+    {
+        const int past_len = 2560, M = 1, max_seq = past_len + M;
+        const int idx_h = 4, idx_d = 128, topk = 256;
+        const size_t row_b = dsa_idx_k_row_bytes(idx_d);
+
+        std::vector<float> h_ik(size_t(max_seq) * idx_d, 0.0f);
+        std::vector<float> h_kw(idx_d, 1.0f), h_kb(idx_d, 0.0f);
+        std::vector<float> h_iq(size_t(M) * idx_h * idx_d, 0.0f);
+        // Orthonormal basis queries: only the matching head yields dot > 0 after LayerNorm mean subtraction.
+        for (int h = 0; h < idx_h; ++h) h_iq[size_t(h) * idx_d + h] = 1.0f;
+        // Mixed-sign weights with non-zero mantissa bits in BF16:
+        //   class 0 (e0): +1.5f    -> 100 items strictly above cutoff
+        //   class 1 (e1): -2.375f  -> ~288 items tied at exact negative BF16 cutoff (156 < ties <= 512)
+        //   class 2 (e2): -4.5f    -> remaining items strictly below cutoff
+        const std::vector<float> h_iw = {1.5f, -2.375f, -4.5f, -0.5f};
+
+        int n_hi = 0, n_tie = 0;
+        for (int j = 0; j < max_seq; ++j) {
+            if (j % 25 == 0 && n_hi < 100) {
+                h_ik[size_t(j) * idx_d + 0] = 1.0f;
+                ++n_hi;
+            } else if (j % 8 == 1 && n_tie < 300) {
+                h_ik[size_t(j) * idx_d + 1] = 1.0f;
+                ++n_tie;
+            } else {
+                h_ik[size_t(j) * idx_d + 2] = 1.0f;
+            }
+        }
+
+        std::vector<uint8_t> h_cache(size_t(max_seq) * row_b);
+        cpu_ref::dsa_idx_k_quant_store_fp8_cpu(
+            h_ik.data(), h_kw.data(), h_kb.data(), 1e-6f,
+            h_cache.data(), 0, max_seq, max_seq, idx_d);
+
+        std::vector<float> ref_scores(size_t(M) * max_seq, 0.0f);
+        std::vector<int32_t> ref_tk(topk, -1), ref_cnt(M, 0);
+        cpu_ref::dsa_idx_score_topk_cpu(
+            h_iq.data(), h_iw.data(), h_cache.data(),
+            ref_scores.data(), ref_tk.data(), ref_cnt.data(),
+            past_len, M, idx_h, idx_d, topk);
+
+        float *d_iq = nullptr, *d_iw = nullptr;
+        uint8_t* d_cache = nullptr;
+        uint16_t* d_sc16 = nullptr;
+        int32_t *d_tk16 = nullptr, *d_cnt16 = nullptr;
+        chk(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)), "neg d_iq");
+        chk(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)), "neg d_iw");
+        chk(cudaMalloc(&d_cache, h_cache.size()), "neg d_cache");
+        chk(cudaMalloc(&d_sc16, size_t(M) * max_seq * sizeof(uint16_t)), "neg d_sc16");
+        chk(cudaMalloc(&d_tk16, size_t(topk) * sizeof(int32_t)), "neg d_tk16");
+        chk(cudaMalloc(&d_cnt16, size_t(M) * sizeof(int32_t)), "neg d_cnt16");
+        chk(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice), "neg cpy iq");
+        chk(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice), "neg cpy iw");
+        chk(cudaMemcpy(d_cache, h_cache.data(), h_cache.size(), cudaMemcpyHostToDevice), "neg cpy cache");
+
+        launch_dsa_idx_score_topk_bf16(
+            d_iq, d_iw, d_cache, d_sc16, d_tk16, d_cnt16,
+            past_len, M, idx_h, idx_d, topk, stream, /*idx_int4=*/false);
+        chk(cudaStreamSynchronize(stream), "sync idx bf16 neg tie");
+
+        std::vector<int32_t> got_tk(topk, -1), got_cnt(M, 0);
+        chk(cudaMemcpy(got_tk.data(), d_tk16, size_t(topk) * sizeof(int32_t), cudaMemcpyDeviceToHost), "neg d2h tk");
+        chk(cudaMemcpy(got_cnt.data(), d_cnt16, size_t(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "neg d2h cnt");
+
+        std::sort(got_tk.begin(), got_tk.end());
+        std::sort(ref_tk.begin(), ref_tk.end());
+        const bool exact_match = (n_hi == 100 && n_tie > (topk - n_hi) && n_tie <= 512 &&
+                                  got_cnt[0] == topk && ref_cnt[0] == topk && got_tk == ref_tk);
+        check(exact_match,
+              "P1-1 DSA idx_score_topk_bf16 negative cutoff tie path (max_seq=2561, need=156 < ties<=512) matches cpu_ref");
+
+        chk(cudaFree(d_cnt16), "f"); chk(cudaFree(d_tk16), "f");
+        chk(cudaFree(d_sc16), "f"); chk(cudaFree(d_cache), "f");
+        chk(cudaFree(d_iw), "f"); chk(cudaFree(d_iq), "f");
+    }
+
     // (d) NEFON_GDP_CONV1D_2D=1 vs 0 (M={1,8,512,1024}, C=128, conv_k=4)
     {
         const int C = 128, CK = 4;
@@ -8953,6 +9030,13 @@ static void test_speed8_wave1_and_wave2_parity() {
 
     // (h) launch_gdp_recurrence_h3_wy_fp32 (BT=16, M=64) vs CPU ref
     {
+        // Force NEFON_GDP_WY_PREFILL=1 so this parity test exercises the chunkwise WY kernel
+        // instead of silently falling back to the serial recurrence.
+        const char* prev_wy = std::getenv("NEFON_GDP_WY_PREFILL");
+        const char* prev_ms_wy = std::getenv("MEGASLOT_GDP_WY_PREFILL");
+        const std::string saved_wy = prev_wy ? prev_wy : "";
+        const std::string saved_ms_wy = prev_ms_wy ? prev_ms_wy : "";
+        hf::env::set("NEFON_GDP_WY_PREFILL", "1");
         const int M = 64, H_QK = 4, H_V = 4, DK = 128, DV = 64, R = 3;
         const int C = H_QK * DK + H_QK * R * DK + H_V * R * DV;
         std::vector<float> h_qkv(size_t(M) * C), h_g(size_t(M) * H_V), h_beta(size_t(M) * H_V * R);
@@ -8999,6 +9083,10 @@ static void test_speed8_wave1_and_wave2_parity() {
 
         chk(cudaFree(d_sc), "f"); chk(cudaFree(d_out), "f"); chk(cudaFree(d_st), "f");
         chk(cudaFree(d_beta), "f"); chk(cudaFree(d_g), "f"); chk(cudaFree(d_qkv), "f");
+        if (prev_wy) setenv("NEFON_GDP_WY_PREFILL", saved_wy.c_str(), 1);
+        else unsetenv("NEFON_GDP_WY_PREFILL");
+        if (prev_ms_wy) setenv("MEGASLOT_GDP_WY_PREFILL", saved_ms_wy.c_str(), 1);
+        else unsetenv("MEGASLOT_GDP_WY_PREFILL");
     }
 
     chk(cudaStreamDestroy(stream), "speed8 stream destroy");

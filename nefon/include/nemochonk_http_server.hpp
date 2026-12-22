@@ -1,6 +1,7 @@
 #pragma once
 
 #include "constrained_grammar.hpp"
+#include "effort_log.hpp"
 #include "evict_planner.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
@@ -9,6 +10,7 @@
 #include "nemochonk_engine.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
+#include "session_parking.hpp"
 #include "tekken_tokenizer.hpp"
 #include "web_ui.hpp"
 
@@ -914,7 +916,7 @@ inline bool apply_pre_routing_policy(
     res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
         ? req.get_header_value("Access-Control-Request-Headers")
-        : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority, X-MegaSlot-Client";
+        : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority, X-MegaSlot-Client, X-MegaSlot-Workspace";
     res.set_header("Access-Control-Allow-Headers", req_hdrs);
     if (req.method == "OPTIONS") {
         res.status = 204;
@@ -1996,7 +1998,8 @@ inline bool resolve_requested_lora_adapter(
     const std::string& base_model_id,
     const std::vector<std::string>& loaded_names,
     std::string& out_adapter,
-    std::string& out_err)
+    std::string& out_err,
+    const std::string& pinned_adapter = {})
 {
     out_adapter.clear();
     out_err.clear();
@@ -2014,7 +2017,7 @@ inline bool resolve_requested_lora_adapter(
         return s;
     };
 
-    // Priority 1: explicit "lora_adapter" field
+    // Priority 1: explicit "lora_adapter" field (null or "" explicitly forces base model!)
     if (body.is_object() && body.contains("lora_adapter")) {
         const auto& v = body["lora_adapter"];
         if (v.is_null()) {
@@ -2039,26 +2042,37 @@ inline bool resolve_requested_lora_adapter(
     // Priority 2: "model" field (<base>:<adapter>, <anything>:<adapter>, or exact <adapter>)
     if (body.is_object() && body.contains("model") && body["model"].is_string()) {
         const std::string req_model = body["model"].get<std::string>();
-        if (req_model.empty() || req_model == base_model_id) {
+        if (req_model == base_model_id) {
+            // Base/default model name without explicit lora_adapter inherits pinned adapter if set.
+            if (!pinned_adapter.empty() && is_loaded(pinned_adapter)) {
+                out_adapter = pinned_adapter;
+            }
             return true;
         }
-        if (is_loaded(req_model)) {
-            out_adapter = req_model;
-            return true;
-        }
-        const size_t colon = req_model.rfind(':');
-        if (colon != std::string::npos) {
-            const std::string suffix = req_model.substr(colon + 1);
-            if (!suffix.empty() && is_loaded(suffix)) {
-                out_adapter = suffix;
+        if (!req_model.empty()) {
+            if (is_loaded(req_model)) {
+                out_adapter = req_model;
                 return true;
             }
-            if (!loaded_names.empty()) {
-                out_err = "Unknown runtime LoRA adapter '" + suffix + "' in model '" + req_model +
-                          "' (" + format_available() + ")";
-                return false;
+            const size_t colon = req_model.rfind(':');
+            if (colon != std::string::npos) {
+                const std::string suffix = req_model.substr(colon + 1);
+                if (!suffix.empty() && is_loaded(suffix)) {
+                    out_adapter = suffix;
+                    return true;
+                }
+                if (!loaded_names.empty()) {
+                    out_err = "Unknown runtime LoRA adapter '" + suffix + "' in model '" + req_model +
+                              "' (" + format_available() + ")";
+                    return false;
+                }
             }
         }
+    }
+
+    // Priority 3: untagged request inherits server-level pinned adapter (--lora-pinned).
+    if (!pinned_adapter.empty() && is_loaded(pinned_adapter)) {
+        out_adapter = pinned_adapter;
     }
     return true;
 }
@@ -2123,7 +2137,34 @@ public:
     void run();
     void stop();
 
+    // Runtime setter/getter for server-level pinned Slot-2 LoRA adapter (Sprint C /api/config hook).
+    void set_pinned_lora(const std::string& name) {
+        std::lock_guard<std::mutex> lk(pinned_lora_mtx_);
+        pinned_lora_ = name;
+    }
+    std::string pinned_lora() const {
+        std::lock_guard<std::mutex> lk(pinned_lora_mtx_);
+        return pinned_lora_;
+    }
+
+    // Helper for preemptible /api/warm checks (exposed for unit tests).
+    static bool should_preempt_warm(bool stop_requested, int waiting_real_requests, bool conn_closed) noexcept {
+        return stop_requested || waiting_real_requests > 0 || conn_closed;
+    }
+
+    struct EffortResolution {
+        std::string effective_effort;
+        std::string header_value;
+        int cap_think_budget = 0; // > 0 forces immediate ThinkBudget cap (e.g. 768 for "low")
+    };
+
 private:
+    EffortResolution resolve_effort_for_request(
+        const nlohmann::json& messages,
+        const nlohmann::json& tools,
+        ChatEncodeOptions& copts,
+        int max_tokens,
+        const std::string& eff_norm);
     std::shared_ptr<const GrammarVocabIndex> ensure_grammar_vocab();
     const std::vector<int32_t>& ensure_nowait_tokens();
 
@@ -2172,6 +2213,11 @@ private:
     std::string session_file_;
     int mtp_draft_k_ = 3;
     PriorityTurnGate turn_gate_;
+    std::atomic<int> waiting_real_requests_{0};
+    mutable std::mutex pinned_lora_mtx_;
+    std::string pinned_lora_;
+    EffortLog effort_log_;
+    std::string effort_log_path_;
 
     std::unique_ptr<ClmSidecar> clm_;
     ClmControlDenylist clm_denylist_;

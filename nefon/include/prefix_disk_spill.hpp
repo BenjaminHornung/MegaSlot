@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -17,22 +18,29 @@ namespace hf {
 
 // L3 Cold Disk Spillover for PrefixRingCache (NVMe + OS Page Cache).
 //
-// Evicted protected KV chunks (22.5 MiB) and recurrent states (61.56 MiB) are written
-// asynchronously by a single background thread using temp-file + atomic rename.
-// On startup, init() scans existing files' headers to rebuild the in-memory index so
-// cached multi-user sessions survive server restarts.
-// Also stores per-prefix PHOTON-DSA FP16 GDN checkpoints on disk so 200K+ contexts do
-// not bloat host heap RAM.
+// Evicted protected KV chunks and recurrent states are written asynchronously by a
+// single background thread using temp-file + atomic rename, with a byte-bounded
+// deferred write-through queue (default 256 MiB, shared_ptr zero-copy) and one
+// syncfs() per burst on Linux.
+//
+// Design D: atomic whole-session manifests under <dir>/sessions/<leaf>.sess track
+// refcounts across shared blocks (e.g. system prompts). When over budget, trim()
+// deletes orphans first and then whole non-in_use sessions oldest-first (unified
+// across all models/KV formats in the cache dir) in O(N log N) with 10% headroom,
+// performing all filesystem unlink() calls outside the lock.
 class PrefixDiskSpill {
 public:
     static constexpr uint32_t KV_MAGIC      = 0x4E464B56u; // "NFKV"
     static constexpr uint32_t STATE_MAGIC   = 0x4E465354u; // "NFST"
+    static constexpr uint32_t SESSION_MAGIC = 0x4E465345u; // "NFSE"
     static constexpr uint32_t FORMAT_VER    = 2u;
+    static constexpr uint32_t SESSION_VER   = 1u;
     static constexpr uint32_t KV_LAYOUT_SHIFT = 1u;
     // Full 31-bit tag mask in bits [31:1] of flags (bit 0 = has_exact_mask) so
     // NemoChonk K4V2 (0x4200), MTP (0x10000), and INT4-idx (0x20000) tags are never truncated.
     static constexpr uint32_t KV_LAYOUT_MASK  = 0x7FFFFFFFu;
     static constexpr int      MAX_HDR_TILES = 256;
+    static constexpr size_t   DEFAULT_MAX_PENDING_BYTES = 256ULL << 20; // 256 MiB
 
     struct KvDiskMeta {
         Hash128  parent_hash{};
@@ -58,23 +66,28 @@ public:
         uint64_t file_bytes = 0;
     };
 
+    struct TrimPreview {
+        uint64_t used_bytes = 0;
+        uint64_t limit_bytes = 0;
+        size_t   session_count = 0;
+        int64_t  oldest_unix = 0;
+        size_t   would_delete_sessions = 0;
+        uint64_t would_free_bytes = 0;
+    };
+
     PrefixDiskSpill() = default;
     ~PrefixDiskSpill();
 
     PrefixDiskSpill(const PrefixDiskSpill&) = delete;
     PrefixDiskSpill& operator=(const PrefixDiskSpill&) = delete;
 
-    // Initialize L3 directory and scan existing headers. Returns true if enabled.
-    // `kv_layout_tag` identifies the KV byte layout (0=int8, 1=kvarn-k4v2, 2=kvarn-k4v4) so
-    // files written under a different --kv-cache mode are never loaded into an incompatible layout.
-    // `model_fp` identifies the model/tokenizer/decensor fingerprint so files from another model
-    // revision or decensor config are never cross-loaded.
+    // Initialize L3 directory and scan existing headers + session manifests + settings.json.
+    // Returns true if enabled.
     bool init(const std::string& dir, size_t max_bytes, size_t kv_payload_bytes, size_t state_payload_bytes,
               uint32_t kv_layout_tag = 0, uint64_t model_fp = 0, bool scan_siblings = false);
     void release();
-    // Blocks until all queued writes finish. Returns true if enabled, not stopped,
-    // and no write/directory-sync errors occurred since the previous flush()
-    // (the return status is non-sticky across subsequent clean flushes).
+    // Blocks until all queued writes finish (draining even if deferred). Returns true if enabled,
+    // not stopped, and no write/directory-sync errors occurred since the previous flush().
     bool flush();
     void clear();
 
@@ -85,16 +98,41 @@ public:
     // Fast deterministic 64-bit payload checksum (zero external deps, identical layout on MSVC & GCC).
     static uint64_t compute_payload_checksum(const void* data, size_t bytes) noexcept;
 
-    // Non-blocking async spill of a KV chunk or recurrent state from L2 pinned RAM.
-    // Returns true if accepted into the write queue (or merged with an existing queued entry).
+    // Non-blocking async spill of a KV chunk or recurrent state.
+    // The *_shared overloads retain existing shared_ptr buffers with zero copy.
     bool enqueue_kv(Hash128 hash, const KvDiskMeta& meta, const void* payload, size_t payload_bytes);
     bool enqueue_state(Hash128 hash, const StateDiskMeta& meta, const void* payload, size_t payload_bytes);
+    bool enqueue_kv_shared(Hash128 hash, const KvDiskMeta& meta,
+                           std::shared_ptr<const std::vector<uint8_t>> payload);
+    bool enqueue_state_shared(Hash128 hash, const StateDiskMeta& meta,
+                              std::shared_ptr<const std::vector<uint8_t>> payload);
+
+    // Pause/resume background NVMe draining (e.g. defer writes during active prefill, drain after TTFT).
+    // Pending entries remain immediately readable via has_*/read_*.
+    void set_writes_deferred(bool deferred);
+    bool writes_deferred() const noexcept { return writes_deferred_.load(std::memory_order_relaxed); }
+
+    // Design D: whole-session manifests, refcounting, unified trim, preview, and live settings.json.
+    bool record_session(Hash128 leaf,
+                        const std::vector<Hash128>& blocks,
+                        const std::vector<Hash128>& states,
+                        int64_t last_used_unix = 0,
+                        Hash128 supersede_leaf = {});
+    bool touch_session(Hash128 leaf, int64_t last_used_unix = 0);
+    void set_session_in_use(Hash128 leaf, bool in_use);
+    bool has_session(Hash128 leaf) const;
+    size_t num_sessions() const;
+
+    TrimPreview preview_trim(uint64_t new_limit_bytes) const;
+    bool set_budget_bytes(uint64_t new_limit_bytes, bool persist = true);
+    uint64_t budget_bytes() const noexcept { return max_bytes_atomic_.load(std::memory_order_relaxed); }
+    void trim(uint64_t limit_bytes, std::vector<std::string>* out_unlinked = nullptr);
 
     // Index queries (metadata only, no disk I/O).
     bool has_kv(Hash128 hash, KvDiskMeta* out_meta = nullptr) const;
     bool has_state(Hash128 hash, StateDiskMeta* out_meta = nullptr) const;
 
-    // Synchronous read directly into a pinned L2 slot buffer (checks pending queue first).
+    // Synchronous read directly into a buffer (checks pending queue first).
     bool read_kv(Hash128 hash, void* dst_payload, size_t payload_bytes, KvDiskMeta* out_meta = nullptr);
     bool read_state(Hash128 hash, void* dst_payload, size_t payload_bytes, StateDiskMeta* out_meta = nullptr);
 
@@ -152,39 +190,121 @@ private:
         int32_t  tiles[MAX_HDR_TILES];
     };
 
+    struct DiskSessionHeader {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t leaf_hi;
+        uint64_t leaf_lo;
+        int64_t  last_used_unix;
+        uint64_t model_fp;
+        uint32_t kv_layout_tag;
+        uint32_t n_blocks;
+        uint32_t n_states;
+        uint32_t reserved;
+        uint64_t payload_checksum;
+    };
+
+    struct SessionRecord {
+        Hash128 leaf{};
+        std::string manifest_path;
+        std::string sib_lock_path; // non-empty for manifests discovered in sibling 16-hex fp dirs
+        int64_t last_used_unix = 0;
+        uint64_t seq = 0;
+        uint64_t model_fp = 0;
+        uint32_t kv_layout_tag = 0;
+        std::vector<Hash128> blocks;
+        std::vector<Hash128> states;
+        bool is_foreign = false;
+        bool in_use = false;
+    };
+
+    struct ForeignFile {
+        std::string path;
+        std::string sib_lock_path; // non-empty for files discovered in sibling 16-hex fp dirs
+        Hash128 hash{};
+        bool is_state = false;
+        uint64_t file_bytes = 0;
+        int64_t mtime_sec = 0;
+    };
+
+    struct UnlinkItem {
+        std::string path;
+        std::string sib_lock_path;
+        uint64_t file_bytes = 0;
+        bool is_manifest = false;
+        bool is_foreign = false;
+        bool is_state = false;
+        Hash128 hash{};
+        KvDiskMeta kv_meta{};
+        StateDiskMeta st_meta{};
+        int64_t mtime_sec = 0;
+    };
+
     struct PendingWrite {
         bool is_state = false;
         Hash128 hash{};
         KvDiskMeta kv_meta{};
         StateDiskMeta st_meta{};
         std::vector<uint8_t> payload;
+        std::shared_ptr<const std::vector<uint8_t>> shared_payload;
+
+        const uint8_t* data_ptr() const noexcept {
+            return shared_payload ? shared_payload->data() : payload.data();
+        }
+        size_t data_size() const noexcept {
+            return shared_payload ? shared_payload->size() : payload.size();
+        }
     };
 
     std::string kv_path(Hash128 h) const;
     std::string state_path(Hash128 h) const;
     std::string gdn_path(Hash128 root_h, int pos) const;
+    std::string session_path(Hash128 leaf) const;
+    std::string settings_path() const;
+    bool enqueue_impl(bool is_state, Hash128 hash,
+                      const KvDiskMeta* kv_meta, const StateDiskMeta* st_meta,
+                      const void* raw_payload, size_t payload_bytes,
+                      std::shared_ptr<const std::vector<uint8_t>> shared_payload);
     void writer_loop();
     void write_one(const PendingWrite& pw);
     bool try_handle_bad_kv_locked(Hash128 hash, const std::string& path, uint64_t read_gen, bool unlink_file);
     bool try_handle_bad_state_locked(Hash128 hash, const std::string& path, uint64_t read_gen, bool unlink_file);
     bool has_pending_locked(bool is_state, Hash128 hash) const noexcept;
+    void add_session_refs_locked(const SessionRecord& s);
+    void sub_session_refs_locked(const SessionRecord& s);
+    bool write_session_manifest(const SessionRecord& s);
+    bool load_settings_limit(uint64_t& out_limit_bytes) const;
+    bool save_settings_limit(uint64_t limit_bytes) const;
+    void collect_trim_locked(uint64_t limit_bytes,
+                             bool use_headroom,
+                             std::vector<UnlinkItem>& out_manifests,
+                             std::vector<UnlinkItem>& out_files);
+    void execute_unlinks(const std::vector<UnlinkItem>& manifests,
+                         const std::vector<UnlinkItem>& files,
+                         std::vector<std::string>* out_unlinked = nullptr);
     void enforce_disk_budget_locked();
     void scan_existing();
+    void scan_sessions_from_dir_locked(const std::string& sess_dir, const std::string& sib_lock_path);
+    void scan_sessions_locked();
     void scan_sibling_fp_dirs();
     void remove_foreign_file_locked(const std::string& path);
     void release_lock() noexcept;
 
     std::atomic<bool> enabled_{false};
+    std::atomic<bool> writes_deferred_{false};
     bool scan_siblings_ = false;
     std::string dir_;
     std::string kv_dir_;
     std::string st_dir_;
     std::string gdn_dir_;
+    std::string sessions_dir_;
     size_t max_bytes_ = 0;
+    std::atomic<uint64_t> max_bytes_atomic_{0};
     uint32_t kv_layout_tag_ = 0;
     uint64_t model_fp_ = 0;
     size_t kv_payload_bytes_ = 0;
     size_t state_payload_bytes_ = 0;
+    size_t max_pending_bytes_ = DEFAULT_MAX_PENDING_BYTES;
     int lock_fd_ = -1;
     void* lock_handle_ = nullptr;
 
@@ -194,28 +314,32 @@ private:
     std::condition_variable cv_space_;
     bool stop_ = false;
     bool writer_busy_ = false;
+    bool flush_requested_ = false;
+    size_t enqueuer_waiting_ = 0;
     std::thread writer_;
 
     static constexpr size_t MAX_PENDING_WRITES = 6;
     std::deque<PendingWrite> pending_;
+    size_t pending_bytes_ = 0;
 
     std::unordered_map<Hash128, KvDiskMeta, Hash128Hasher> kv_index_;
     std::unordered_map<Hash128, StateDiskMeta, Hash128Hasher> st_index_;
     std::unordered_map<Hash128, uint64_t, Hash128Hasher> kv_gen_;
     std::unordered_map<Hash128, uint64_t, Hash128Hasher> st_gen_;
+    std::unordered_map<Hash128, uint32_t, Hash128Hasher> kv_refs_;
+    std::unordered_map<Hash128, uint32_t, Hash128Hasher> st_refs_;
+    std::unordered_map<Hash128, SessionRecord, Hash128Hasher> sessions_;
+    uint64_t next_session_seq_ = 1;
     uint64_t next_gen_ = 1;
-    struct ForeignFile {
-        std::string path;
-        std::string sib_lock_path; // non-empty for files discovered in sibling 16-hex fp dirs
-        uint64_t file_bytes = 0;
-        int64_t mtime_sec = 0;
-    };
     std::unordered_map<std::string, uint64_t> gdn_files_; // path -> size
     std::vector<ForeignFile> foreign_files_; // other model_fp / layout files counted in budget (A4)
+    std::unordered_map<Hash128, size_t, Hash128Hasher> foreign_kv_idx_;
+    std::unordered_map<Hash128, size_t, Hash128Hasher> foreign_st_idx_;
     uint64_t foreign_bytes_ = 0; // guarded by mtx_
     uint64_t errors_at_last_flush_ = 0; // guarded by mtx_ (P2-11)
 
     uint64_t epoch_ = 0;
+    uint64_t protect_epoch_ = 0;
     std::atomic<uint64_t> total_bytes_{0};
     std::atomic<uint64_t> l3_kv_hits_{0};
     std::atomic<uint64_t> l3_state_hits_{0};

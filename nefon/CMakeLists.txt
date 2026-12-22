@@ -556,6 +556,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_sprint_a_hardening PRIVATE nefon_core)
     add_test(NAME sprint_a_hardening COMMAND test_sprint_a_hardening)
 
+    # CPU-only Sprint B cache core (Design B/C/D, 40k spill shrink, EffortLog 30k,
+    # ResidentMap, ParkedSession policy, workspace .clm scope, pinned LoRA, preemptible warm).
+    add_executable(test_sprint_b_cache_core tests/test_sprint_b_cache_core.cpp)
+    target_link_libraries(test_sprint_b_cache_core PRIVATE nefon_core)
+    add_test(NAME sprint_b_cache_core COMMAND test_sprint_b_cache_core)
+
     # Phase 2B/3 unified 2-tier .clm sidecar (suffix-spec + counterfactual logit memory, CPU).
     add_executable(test_nemochonk_clm tests/test_nemochonk_clm.cpp)
     target_link_libraries(test_nemochonk_clm PRIVATE nefon_core)

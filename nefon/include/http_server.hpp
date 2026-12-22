@@ -85,6 +85,7 @@ struct ServerConfig {
     bool clm_spec_enabled = false;       // --clm-spec / --no-clm-spec (default true when clm_path or clm_cold_path set)
     bool clm_residual_enabled = false;   // --clm-residual (opt-in Phase B counterfactual logit overrides; default false)
     int clm_autosave_every = 32;         // periodic atomic Tier-1 save cadence (requests)
+    std::string pinned_lora;             // --lora-pinned <name>: untagged requests inherit this adapter
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).

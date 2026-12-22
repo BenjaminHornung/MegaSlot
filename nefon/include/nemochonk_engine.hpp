@@ -13,11 +13,13 @@
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
 #include "safetensors_loader.hpp"
+#include "session_parking.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -225,11 +227,45 @@ public:
     size_t pin_prefix_boundaries(const int64_t* tokens, size_t n_tokens, const std::vector<int>& offsets);
     static constexpr int prefix_block_tokens() noexcept { return PREFIX_BLOCK_TOKENS; }
     void capture_prefix_snapshot();
+    void commit_decode_checkpoint();
     void reset_sequence();
     void truncate_to(int new_len);
     bool rollback_last_verify(int consumed);
     uint64_t model_fp() const noexcept { return model_fp_; }
     uint64_t weights_tokenizer_fp() const noexcept { return weights_tokenizer_fp_; }
+
+    // Whole-session SSD cache limit hooks (Design D).
+    bool spill_enabled() const noexcept { return disk_spill_.enabled(); }
+    std::string spill_dir() const { return disk_spill_.dir(); }
+    uint64_t spill_budget_bytes() const noexcept { return disk_spill_.budget_bytes(); }
+    uint64_t spill_used_bytes() const noexcept { return disk_spill_.total_bytes(); }
+    size_t spill_session_count() const { return disk_spill_.num_sessions(); }
+    PrefixDiskSpill::TrimPreview preview_spill_trim(uint64_t new_limit_bytes) const {
+        return disk_spill_.preview_trim(new_limit_bytes);
+    }
+    bool set_spill_budget_bytes(uint64_t new_limit_bytes, bool persist = true) {
+        return disk_spill_.set_budget_bytes(new_limit_bytes, persist);
+    }
+
+    // ResidentMap + 4x ParkedSession guest isolation & multi-agent switching.
+    bool session_parking_enabled() const noexcept { return session_parking_enabled_; }
+    SessionDecision classify_session_request(const int64_t* tokens, size_t n_tokens, int max_tokens);
+    int park_current_session(int exclude_slot = -1);
+    bool resume_parked_session(int slot, const int64_t* tokens, size_t n_tokens);
+    bool begin_guest();
+    void end_guest();
+    bool in_guest_mode() const noexcept { return in_guest_mode_; }
+    int pending_hot_resume_slot() const noexcept { return pending_hot_resume_slot_; }
+    void set_pending_hot_resume_slot(int slot) noexcept {
+        pending_hot_resume_slot_ = (slot >= 0 && slot < SessionParkingPolicy::kMaxParkedSlots) ? slot : -1;
+    }
+    void clear_session_on_error() noexcept;
+    const ResidentMap& resident_map() const noexcept { return resident_; }
+    Hash128 active_adapter_hash() const noexcept {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return active_runtime_lora_hash_;
+    }
+    Hash128 active_decensor_hash_val() const noexcept { return active_decensor_hash_; }
 
     void eval_prefill(
         const int64_t* tokens,
@@ -420,6 +456,7 @@ private:
         Hash128 parent_hash{};
         int block_idx = -1;
         int prefix_len = 0;
+        CkptKind kind = CkptKind::Prompt;
         uint64_t last_use = 0;
         bool dirty_spill = true;
         bool pinned = false;
@@ -595,8 +632,28 @@ private:
         bool skip_host_sync_if_no_copy = false,
         int64_t peek_next_tok = -1);
 
-    void save_prefix_boundaries(int old_pos, int new_pos, int ring_base_slot = -1);
-    void save_prefix_state_at_slot(const Hash128& h, int prefix_len, int ring_slot);
+    void save_prefix_boundaries(
+        int old_pos, int new_pos, int ring_base_slot = -1, CkptKind kind = CkptKind::Prompt);
+    void save_prefix_state_at_slot(
+        const Hash128& h, int prefix_len, int ring_slot, CkptKind kind = CkptKind::Prompt);
+    void touch_chain_root_last_locked(const std::vector<Hash128>& hashes, int n_blocks);
+    void set_current_leaf(Hash128 n) noexcept;
+    void record_session_manifest(
+        Hash128 leaf, const std::vector<Hash128>& blocks, const std::vector<Hash128>& states);
+    void dirty_kv_write(int pos, int m, int mtp_pos = -1, int mtp_m = 0) noexcept;
+    void gather_indexer_blocks_to_pending(
+        const std::vector<int>& block_ids,
+        std::vector<std::vector<uint8_t>>& dst_bufs,
+        size_t idx_base_off,
+        size_t mtp_base_off,
+        size_t mtp_idx_rb);
+    void scatter_indexer_blocks_from_restore(
+        const std::vector<int>& copy_blocks,
+        const std::vector<std::shared_ptr<std::vector<uint8_t>>>& restore_bufs,
+        size_t idx_base_off,
+        size_t mtp_base_off,
+        size_t mtp_idx_rb);
+    void free_parked_session_slots() noexcept;
     int restore_longest_prefix(const int64_t* tokens, int max_restore_tokens);
     struct EvictedKvVictim {
         Hash128 hash{};
@@ -979,9 +1036,14 @@ private:
     bool prefix_disk_writethrough_ = true;
     int prefix_hashed_blocks_ = 0;
     Hash128 active_adapter_state_hash() const noexcept {
+        Hash128 rt{};
+        {
+            std::lock_guard<std::mutex> lk(active_lora_mtx_);
+            rt = active_runtime_lora_hash_;
+        }
         return Hash128{
-            active_runtime_lora_hash_.hi ^ active_decensor_hash_.hi,
-            active_runtime_lora_hash_.lo ^ active_decensor_hash_.lo
+            rt.hi ^ active_decensor_hash_.hi,
+            rt.lo ^ active_decensor_hash_.lo
         };
     }
     Hash128 active_prefix_seed_hash() const noexcept {
@@ -1003,12 +1065,18 @@ private:
     std::vector<uint8_t> h_kv_pack_stage_;
     uint8_t* h_prefix_stage_ = nullptr; // pinned host staging for 24 GB/s prefix state & KV D2H
     size_t h_prefix_stage_bytes_ = 0;
+    uint8_t* h_idx_stage_ = nullptr;    // pinned gather/scatter staging for DSA+MTP indexer rows (1 copy/layer)
+    size_t h_idx_stage_bytes_ = 0;
     size_t prefix_kv_bytes_used_ = 0;
     size_t prefix_kv_bytes_budget_ = 0;
     size_t prefix_state_bytes_used_ = 0;
     size_t prefix_state_bytes_budget_ = 0;
     size_t kv_block_payload_bytes_ = 0;
     size_t state_payload_bytes_ = 0;
+    bool has_rolling_decode_ckpt_ = false;
+    Hash128 rolling_decode_hash_{};
+    int rolling_decode_pos_ = 0;
+    Hash128 current_session_leaf_{};
     mutable uint64_t prefix_clock_ = 0;
     mutable size_t prefix_hits_ = 0;
     mutable size_t prefix_misses_ = 0;
@@ -1019,6 +1087,17 @@ private:
     mutable PrefixDiskSpill disk_spill_;
     std::unique_ptr<CacheScout> cache_scout_;
     std::vector<int> pending_prefix_breakpoints_;
+
+    // ResidentMap + 4x ParkedSession Guest Isolation
+    ResidentMap resident_;
+    bool session_parking_enabled_ = true;
+    std::array<ParkedSession, SessionParkingPolicy::kMaxParkedSlots> parked_sessions_{};
+    SessionParkingPolicy parking_policy_{};
+    uint64_t parked_clock_ = 0;
+    bool in_guest_mode_ = false;
+    int guest_parked_slot_ = -1;
+    int pending_hot_resume_slot_ = -1;
+    int guest_max_extent_ = 0;
 };
 
 // Test entry point forwarding directly to the engine's internal two-stage argmax launcher.
