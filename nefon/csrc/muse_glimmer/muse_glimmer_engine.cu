@@ -314,7 +314,8 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     const size_t ggml_scratch_bytes = is_exl3_
         ? 0ULL
         : ((2ULL * size_t(max_chunk_) * size_t(max_act) + w_bf16_elems_) * sizeof(__nv_bfloat16) +
-           32ULL * size_t(max_act) + 64ULL * size_t(max_act / 32 + 1) * sizeof(float));
+           2ULL * size_t(max_chunk_) * size_t(max_act) +
+           4ULL * size_t(max_chunk_) * size_t(max_act / 32 + 1) * sizeof(float));
     const size_t kvarn_scratch_bytes = use_kvarn_global_
         ? (2ULL * size_t(std::max(1, cfg_.num_global_layers)) * size_t(MG_KV_PAGE_SIZE) * size_t(KVD) * sizeof(__half) +
            2ULL * size_t(max_chunk_) * size_t(KVD) * sizeof(__half) +
