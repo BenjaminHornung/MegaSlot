@@ -591,12 +591,12 @@ static constexpr uint32_t h_iq3s_grid[512] = {
 #if defined(__CUDACC__) || defined(__HIPCC__)
 // Use vector L1-cached __device__ const (not __constant__) so divergent lane-indexed IQ table
 // lookups run 32-wide in parallel without RDNA3 scalar/constant-cache waterfall serialization!
-static __device__ const int8_t d_kvalues_iq4nl[16] = {
+static __constant__ int8_t d_kvalues_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
     1, 13, 25, 38, 53, 69, 89, 113,
 };
 
-static __device__ const uint8_t d_ksigns_iq2xs[128] = {
+static __constant__ uint8_t d_ksigns_iq2xs[128] = {
     0, 129, 130, 3, 132, 5, 6, 135,
     136, 9, 10, 139, 12, 141, 142, 15,
     144, 17, 18, 147, 20, 149, 150, 23,
@@ -615,7 +615,7 @@ static __device__ const uint8_t d_ksigns_iq2xs[128] = {
     120, 249, 250, 123, 252, 125, 126, 255,
 };
 
-static __device__ const uint64_t d_iq2xxs_grid[256] = {
+static __constant__ uint64_t d_iq2xxs_grid[256] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
@@ -682,7 +682,7 @@ static __device__ const uint64_t d_iq2xxs_grid[256] = {
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 };
 
-static __device__ const uint64_t d_iq2xs_grid[512] = {
+static __constant__ uint64_t d_iq2xs_grid[512] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,
     0x0808080808192b19, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b1919,
@@ -813,7 +813,7 @@ static __device__ const uint64_t d_iq2xs_grid[512] = {
     0x2b2b2b2b082b2b08, 0x2b2b2b2b082b2b2b, 0x2b2b2b2b2b190819, 0x2b2b2b2b2b2b2b2b,
 };
 
-static __device__ const uint64_t d_iq2s_grid[1024] = {
+static __constant__ uint64_t d_iq2s_grid[1024] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,
     0x0808080808192b19, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b1919,
@@ -1072,7 +1072,7 @@ static __device__ const uint64_t d_iq2s_grid[1024] = {
     0x2b2b2b2b082b082b, 0x2b2b2b2b082b2b08, 0x2b2b2b2b2b082b08, 0x2b2b2b2b2b2b2b2b,
 };
 
-static __device__ const uint32_t d_iq3xxs_grid[256] = {
+static __constant__ uint32_t d_iq3xxs_grid[256] = {
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
     0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
@@ -1107,7 +1107,7 @@ static __device__ const uint32_t d_iq3xxs_grid[256] = {
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 };
 
-static __device__ const uint32_t d_iq3s_grid[512] = {
+static __constant__ uint32_t d_iq3s_grid[512] = {
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
     0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
@@ -1693,7 +1693,7 @@ static constexpr uint64_t h_iq1s_grid[2048] = {
 };
 
 
-static __device__ const uint64_t d_iq1s_grid[2048] = {
+static __constant__ uint64_t d_iq1s_grid[2048] = {
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,
     0xffffffffff01ff01, 0xffffffffff0101ff, 0xffffffffff010101, 0xffffffff00ff0000,
