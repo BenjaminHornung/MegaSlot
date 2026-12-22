@@ -77,6 +77,14 @@ static void fill_valid_quant_bytes(uint32_t type, std::vector<uint8_t>& buf, int
                 } else if (type == uint32_t(GgmlType::Q4_K) || type == uint32_t(GgmlType::Q5_K)) {
                     std::memcpy(blk + 0, &d, 2);
                     std::memcpy(blk + 2, &dm, 2);
+                } else if (type == uint32_t(GgmlType::IQ1_M)) {
+                    uint16_t sc[4];
+                    std::memcpy(sc, blk + 48, 8);
+                    sc[0] = uint16_t((sc[0] & 0x0FFFu) | ((d & 0x000Fu) << 12));
+                    sc[1] = uint16_t((sc[1] & 0x0FFFu) | ((d & 0x00F0u) << 8));
+                    sc[2] = uint16_t((sc[2] & 0x0FFFu) | ((d & 0x0F00u) << 4));
+                    sc[3] = uint16_t((sc[3] & 0x0FFFu) | (d & 0xF000u));
+                    std::memcpy(blk + 48, sc, 8);
                 } else {
                     std::memcpy(blk + 0, &d, 2);
                 }
@@ -109,6 +117,8 @@ int main() {
         uint32_t(GgmlType::IQ2_XXS),
         uint32_t(GgmlType::IQ2_XS),
         uint32_t(GgmlType::IQ2_S),
+        uint32_t(GgmlType::IQ1_S),
+        uint32_t(GgmlType::IQ1_M),
     };
 
     const int N = 64, K = 512, M = 6;
