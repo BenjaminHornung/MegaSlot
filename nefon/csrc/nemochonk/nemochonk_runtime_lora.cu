@@ -39,6 +39,7 @@ __device__ __forceinline__ bool lora_phase_row_active(
 // Early-exits immediately when desc.rank <= 0 || desc.scale == 0.0f or phase-gated off.
 __global__ void runtime_lora_stage1_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slots,
+    const RuntimeLoRASlotDesc* const* __restrict__ d_table_ptr,
     int slot,
     const float* __restrict__ x,
     float* __restrict__ tmp,
@@ -47,7 +48,11 @@ __global__ void runtime_lora_stage1_kernel(
     int tmp_stride,
     const uint8_t* __restrict__ d_row_think_flags)
 {
-    const RuntimeLoRASlotDesc desc = d_slots[slot];
+    const RuntimeLoRASlotDesc* tbl = (d_table_ptr != nullptr) ? *d_table_ptr : d_slots;
+    if (tbl == nullptr) {
+        return;
+    }
+    const RuntimeLoRASlotDesc desc = tbl[slot];
     if (desc.rank <= 0 || desc.scale == 0.0f || desc.a == nullptr || desc.b == nullptr) {
         return;
     }
@@ -116,6 +121,7 @@ __global__ void runtime_lora_stage1_kernel(
 // Early-exits immediately when desc.rank <= 0 || desc.scale == 0.0f or phase-gated off (leaves y untouched!).
 __global__ void runtime_lora_stage2_decode_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slots,
+    const RuntimeLoRASlotDesc* const* __restrict__ d_table_ptr,
     int slot,
     const float* __restrict__ tmp,
     float* __restrict__ y,
@@ -125,7 +131,11 @@ __global__ void runtime_lora_stage2_decode_kernel(
     int y_stride,
     const uint8_t* __restrict__ d_row_think_flags)
 {
-    const RuntimeLoRASlotDesc desc = d_slots[slot];
+    const RuntimeLoRASlotDesc* tbl = (d_table_ptr != nullptr) ? *d_table_ptr : d_slots;
+    if (tbl == nullptr) {
+        return;
+    }
+    const RuntimeLoRASlotDesc desc = tbl[slot];
     if (desc.rank <= 0 || desc.scale == 0.0f || desc.a == nullptr || desc.b == nullptr) {
         return;
     }
@@ -171,6 +181,7 @@ __global__ void runtime_lora_stage2_decode_kernel(
 // Skips entire tile with 0 B-matrix loads when all rows in the tile are phase-gated off.
 __global__ void runtime_lora_stage2_prefill_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slots,
+    const RuntimeLoRASlotDesc* const* __restrict__ d_table_ptr,
     int slot,
     const float* __restrict__ tmp,
     float* __restrict__ y,
@@ -180,7 +191,11 @@ __global__ void runtime_lora_stage2_prefill_kernel(
     int y_stride,
     const uint8_t* __restrict__ d_row_think_flags)
 {
-    const RuntimeLoRASlotDesc desc = d_slots[slot];
+    const RuntimeLoRASlotDesc* tbl = (d_table_ptr != nullptr) ? *d_table_ptr : d_slots;
+    if (tbl == nullptr) {
+        return;
+    }
+    const RuntimeLoRASlotDesc desc = tbl[slot];
     if (desc.rank <= 0 || desc.scale == 0.0f || desc.a == nullptr || desc.b == nullptr) {
         return;
     }
@@ -280,18 +295,54 @@ void launch_nemochonk_runtime_lora_add(
     const int r_blocks = (tmp_stride + kStage1RTile - 1) / kStage1RTile;
     const dim3 grid1(static_cast<unsigned int>(M), static_cast<unsigned int>(r_blocks));
     runtime_lora_stage1_kernel<<<grid1, kStage1Threads, 0, stream>>>(
-        d_slots, slot, x, tmp, M, in_dim, tmp_stride, d_row_think_flags);
+        d_slots, nullptr, slot, x, tmp, M, in_dim, tmp_stride, d_row_think_flags);
 
     const int o_blocks = (out_dim + kStage2Threads - 1) / kStage2Threads;
     if (M <= 8) {
         const dim3 grid2(static_cast<unsigned int>(o_blocks), static_cast<unsigned int>(M));
         runtime_lora_stage2_decode_kernel<<<grid2, kStage2Threads, 0, stream>>>(
-            d_slots, slot, tmp, y, M, out_dim, tmp_stride, y_stride, d_row_think_flags);
+            d_slots, nullptr, slot, tmp, y, M, out_dim, tmp_stride, y_stride, d_row_think_flags);
     } else {
         const int m_blocks = (M + kStage2MTile - 1) / kStage2MTile;
         const dim3 grid2(static_cast<unsigned int>(o_blocks), static_cast<unsigned int>(m_blocks));
         runtime_lora_stage2_prefill_kernel<<<grid2, kStage2Threads, 0, stream>>>(
-            d_slots, slot, tmp, y, M, out_dim, tmp_stride, y_stride, d_row_think_flags);
+            d_slots, nullptr, slot, tmp, y, M, out_dim, tmp_stride, y_stride, d_row_think_flags);
+    }
+}
+
+void launch_nemochonk_runtime_lora_add_indirect(
+    const RuntimeLoRASlotDesc* const* d_table_ptr,
+    int slot,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    float* tmp,
+    int tmp_stride,
+    cudaStream_t stream,
+    int y_stride,
+    const uint8_t* d_row_think_flags)
+{
+    if (!d_table_ptr || slot < 0 || !x || !y || !tmp || M <= 0 || in_dim <= 0 || out_dim <= 0 || tmp_stride <= 0) {
+        return;
+    }
+
+    const int r_blocks = (tmp_stride + kStage1RTile - 1) / kStage1RTile;
+    const dim3 grid1(static_cast<unsigned int>(M), static_cast<unsigned int>(r_blocks));
+    runtime_lora_stage1_kernel<<<grid1, kStage1Threads, 0, stream>>>(
+        nullptr, d_table_ptr, slot, x, tmp, M, in_dim, tmp_stride, d_row_think_flags);
+
+    const int o_blocks = (out_dim + kStage2Threads - 1) / kStage2Threads;
+    if (M <= 8) {
+        const dim3 grid2(static_cast<unsigned int>(o_blocks), static_cast<unsigned int>(M));
+        runtime_lora_stage2_decode_kernel<<<grid2, kStage2Threads, 0, stream>>>(
+            nullptr, d_table_ptr, slot, tmp, y, M, out_dim, tmp_stride, y_stride, d_row_think_flags);
+    } else {
+        const int m_blocks = (M + kStage2MTile - 1) / kStage2MTile;
+        const dim3 grid2(static_cast<unsigned int>(o_blocks), static_cast<unsigned int>(m_blocks));
+        runtime_lora_stage2_prefill_kernel<<<grid2, kStage2Threads, 0, stream>>>(
+            nullptr, d_table_ptr, slot, tmp, y, M, out_dim, tmp_stride, y_stride, d_row_think_flags);
     }
 }
 

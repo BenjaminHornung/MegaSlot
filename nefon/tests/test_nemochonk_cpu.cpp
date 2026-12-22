@@ -4132,6 +4132,153 @@ void test_exl3_half_bit_format_cpu() {
           "exl3_bpw_from_code / k2 ordering (2.5 < 3.0) / 64-bit mask");
 }
 
+void test_turbochip_v3_gate_and_registry_cpu() {
+    using hf::nemochonk::TurboV3DraftCtrl;
+    using hf::nemochonk::turbo_v3_gate_step_decision;
+    static_assert(sizeof(TurboV3DraftCtrl) == 128);
+    static_assert(alignof(TurboV3DraftCtrl) >= 64);
+    check(sizeof(TurboV3DraftCtrl) == 128 && alignof(TurboV3DraftCtrl) == 64,
+          "TurboV3DraftCtrl is 64B-aligned and 128B total");
+
+    auto legacy_process_step = [](int d, int k_steps, float prob, float& cum_prob,
+                                  int32_t& n_emit, float spec_min, float spec_chain1,
+                                  float spec_chain2) -> int {
+        cum_prob *= prob;
+        if (spec_min > 0.0f) {
+            if (d == 0) {
+                if (prob < spec_min) return -1;
+                n_emit = d + 1;
+                if (d + 1 >= k_steps || prob < spec_chain1) return 0;
+            } else if (d < 3) {
+                if (prob < spec_chain2) return 0;
+                n_emit = d + 1;
+                if (d + 1 >= k_steps) return 0;
+                if (d == 1) {
+                    if (prob < spec_chain1) return 0;
+                } else {
+                    if (prob < 0.78f || cum_prob < 0.48f) return 0;
+                }
+            } else {
+                if (prob < 0.65f) return 0;
+                n_emit = d + 1;
+                if (d + 1 >= k_steps) return 0;
+                const float next_p_min = (d == 3) ? 0.82f : 0.85f;
+                const float next_c_min = (d == 3) ? 0.42f : 0.36f;
+                if (prob < next_p_min || cum_prob < next_c_min) return 0;
+            }
+        } else {
+            n_emit = d + 1;
+            if (d + 1 >= k_steps) return 0;
+        }
+        return 1;
+    };
+
+    // 1. Exact bit-for-bit parity across 1,000 random probability chains (spec_min=0.25 and 0.0)
+    uint32_t rng = 0x12345678u;
+    auto next_u01 = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return static_cast<float>(rng >> 8) * (1.0f / 16777216.0f);
+    };
+    bool all_match = true;
+    for (int trial = 0; trial < 1000; ++trial) {
+        const int k_steps = 1 + (trial % 6);
+        const bool disabled = (trial % 5 == 0);
+        const float spec_min    = disabled ? 0.0f : 0.25f;
+        const float spec_chain1 = 0.55f;
+        const float spec_chain2 = 0.45f;
+        float leg_cum = 1.0f, v3_cum = 1.0f;
+        int32_t leg_emit = 0, v3_emit = 0;
+        for (int d = 0; d < k_steps; ++d) {
+            const float p = next_u01();
+            const int rc_leg = legacy_process_step(d, k_steps, p, leg_cum, leg_emit,
+                                                   spec_min, spec_chain1, spec_chain2);
+            const int rc_v3 = turbo_v3_gate_step_decision(
+                d, k_steps, p, v3_cum, v3_emit,
+                /*bellman_mode=*/false, spec_min, spec_chain1, spec_chain2, 0.23f, 0.46f);
+            if (rc_leg != rc_v3 || leg_emit != v3_emit || leg_cum != v3_cum) {
+                all_match = false;
+                break;
+            }
+            if (rc_leg <= 0) break;
+        }
+        if (!all_match) break;
+    }
+    check(all_match, "TurboV3 gate (bellman=false) matches legacy process_draft_pair across 1000 random chains");
+
+    // 2. Bellman Gate A (S_d < 0.23 pruned) & Gate B (tau_b = 0.46 + 0.03*d stops chaining)
+    {
+        float cum = 1.0f; int32_t n_emit = 0;
+        check(turbo_v3_gate_step_decision(0, 4, 0.22f, cum, n_emit, true, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f) == 0 &&
+              n_emit == 0,
+              "TurboV3 Bellman Gate A prunes d=0 when S_0=0.22 < 0.23");
+    }
+    {
+        float cum = 1.0f; int32_t n_emit = 0;
+        check(turbo_v3_gate_step_decision(0, 4, 0.23f, cum, n_emit, true, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f) == 0 &&
+              n_emit == 1,
+              "TurboV3 Bellman emits d=0 at S_0=0.23 and stops chain (< 0.46)");
+    }
+    {
+        float cum = 1.0f; int32_t n_emit = 0;
+        const int rc0 = turbo_v3_gate_step_decision(0, 4, 0.80f, cum, n_emit, true, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f);
+        const int rc1 = turbo_v3_gate_step_decision(1, 4, 0.60f, cum, n_emit, true, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f); // S_1 = 0.48 < 0.49
+        check(rc0 == 1 && rc1 == 0 && n_emit == 2,
+              "TurboV3 Bellman Gate B stops at d=1 when S_1=0.48 < 0.49");
+    }
+    {
+        float cum = 1.0f; int32_t n_emit = 0;
+        const int rc0 = turbo_v3_gate_step_decision(0, 4, 0.90f, cum, n_emit, true, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f);
+        const int rc1 = turbo_v3_gate_step_decision(1, 4, 0.90f, cum, n_emit, true, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f); // 0.81 >= 0.49
+        const int rc2 = turbo_v3_gate_step_decision(2, 4, 0.64f, cum, n_emit, true, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f); // 0.5184 < 0.52
+        check(rc0 == 1 && rc1 == 1 && rc2 == 0 && n_emit == 3,
+              "TurboV3 Bellman Gate B stops at d=2 when S_2=0.5184 < 0.52");
+    }
+    {
+        float cum = 0.50f; int32_t n_emit = 1;
+        const int rc1 = turbo_v3_gate_step_decision(1, 4, 0.40f, cum, n_emit, true, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f); // S_1 = 0.20 < 0.23
+        check(rc1 == 0 && n_emit == 1,
+              "TurboV3 Bellman Gate A does not emit d=1 when S_1=0.20 < 0.23");
+    }
+
+    // 3. Registry validation for all TurboChip v3 / SPEC_ALWAYS_D0 / MTP_PROFILE flags (NEFON_* and MEGASLOT_*)
+    {
+        const auto* v3_spec = hf::settings::find_spec("NEFON_TURBOCHIP_V3");
+        check(v3_spec != nullptr && std::strcmp(v3_spec->default_value, "0") == 0,
+              "NEFON_TURBOCHIP_V3 registry default flipped to 0 (opt-in)");
+
+        float cum_d0 = 1.0f; int32_t emit_d0 = 0;
+        const int rc_d0_stop = turbo_v3_gate_step_decision(
+            0, 3, 0.10f, cum_d0, emit_d0, false, 0.25f, 0.55f, 0.45f, 0.23f, 0.46f, true);
+        cum_d0 = 1.0f; emit_d0 = 0;
+        const int rc_d0_cont = turbo_v3_gate_step_decision(
+            0, 3, 0.60f, cum_d0, emit_d0, false, 0.70f, 0.55f, 0.45f, 0.23f, 0.46f, true);
+        check(rc_d0_stop == 0 && rc_d0_cont == 1 && emit_d0 == 1,
+              "spec_always_d0=true emits 1 below spec_min and obeys spec_chain1");
+
+        const auto rep_nefon = hf::settings::validate({
+            "NEFON_TURBOCHIP_V3=0",
+            "NEFON_TURBOCHIP_V3_BELLMAN=0",
+            "NEFON_TURBOCHIP_V3_GATE_A=0.23",
+            "NEFON_TURBOCHIP_V3_GATE_B0=0.46",
+            "NEFON_NEMOCHONK_SPEC_ALWAYS_D0=1",
+            "NEFON_MTP_PROFILE=1",
+        });
+        check(rep_nefon.ok() && rep_nefon.warnings.empty() && rep_nefon.unknown.empty(),
+              "All 6 NEFON_* TurboChip v3 / SPEC_ALWAYS_D0 / MTP_PROFILE flags registered with 0 warnings/errors/unknown");
+
+        const auto rep_ms = hf::settings::validate({
+            "MEGASLOT_TURBOCHIP_V3=1",
+            "MEGASLOT_TURBOCHIP_V3_BELLMAN=1",
+            "MEGASLOT_TURBOCHIP_V3_GATE_A=0.25",
+            "MEGASLOT_TURBOCHIP_V3_GATE_B0=0.50",
+            "MEGASLOT_NEMOCHONK_SPEC_ALWAYS_D0=1",
+            "MEGASLOT_MTP_PROFILE=1",
+        });
+        check(rep_ms.ok() && rep_ms.warnings.empty() && rep_ms.unknown.empty(),
+              "All 6 MEGASLOT_* TurboChip v3 / SPEC_ALWAYS_D0 / MTP_PROFILE flags validate with 0 warnings/errors/unknown");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4152,6 +4299,7 @@ int main(int argc, char** argv) {
     test_clm_server_wiring_cpu();
     test_per_layer_ff_dim_cpu();
     test_exl3_half_bit_format_cpu();
+    test_turbochip_v3_gate_and_registry_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

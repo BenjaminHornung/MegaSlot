@@ -55,10 +55,15 @@ struct ServeCliOptions {
     float decensor_answer_strength = -1.0f;
     float decensor_threshold_scale = 1.0f;
     std::string hot_file;               // --hot-file: persist & preload Tier-0 hot MoE experts
+    std::string mslot_cache;            // --mslot-cache: .mslot hashed GPU-arena fast-boot file or dir
     std::string runtime_lora_spec;      // --lora-runtime name=dir[:scale][:phase=all|think|answer],... (repeatable)
+    std::string lora_slot0_spec;        // --lora-slot0 dir[:scale] (OPSDC always-on reversible alpha0 in [0.0, 1.15])
+    std::string lora_slot1_spec;        // --lora-slot1 dir[:scale] (Living Core delta_t always-on)
     std::string pinned_lora;            // --lora-pinned <name>: untagged requests inherit this adapter
     int dsa_kv_host = -1;               // --dsa-kv-host / --no-dsa-kv-host: -1 = unset (auto)
     bool prefix_ring_gib_explicit = false;
+    bool no_web_ui_explicit = false;
+    bool studio_url_explicit = false;
 
     // PolyStrata draft-head upgrades (MTP + DFlash-2); all opt-in, target verify untouched.
     std::string draft_vocab_file;       // --draft-vocab-file: curated draft rows (raw int32 IDs)
@@ -159,8 +164,23 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (!opt.hot_file.empty()) {
         hf::env::set("NEFON_NEMOCHONK_HOT_FILE", opt.hot_file.c_str());
     }
+    if (!opt.mslot_cache.empty()) {
+        hf::env::set("NEFON_MSLOT_CACHE", opt.mslot_cache.c_str());
+    }
     if (!opt.runtime_lora_spec.empty()) {
         hf::env::set("NEFON_NEMOCHONK_LORA_RUNTIME", opt.runtime_lora_spec.c_str());
+    }
+    if (!opt.lora_slot0_spec.empty()) {
+        hf::env::set("NEFON_LORA_SLOT0", opt.lora_slot0_spec.c_str());
+    }
+    if (!opt.lora_slot1_spec.empty()) {
+        hf::env::set("NEFON_LORA_SLOT1", opt.lora_slot1_spec.c_str());
+    }
+    if (opt.no_web_ui_explicit) {
+        set_i("NEFON_NO_WEB_UI", opt.scfg.no_web_ui ? 1 : 0);
+    }
+    if (opt.studio_url_explicit && !opt.scfg.studio_url.empty()) {
+        hf::env::set("NEFON_STUDIO_URL", opt.scfg.studio_url.c_str());
     }
     if (!opt.pinned_lora.empty()) {
         hf::env::set("NEFON_LORA_PINNED", opt.pinned_lora.c_str());
@@ -244,6 +264,20 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
                 if (!opt.runtime_lora_spec.empty()) opt.runtime_lora_spec.push_back(',');
                 opt.runtime_lora_spec += spec;
             }
+        }
+        else if (a == "--lora-slot0") {
+            opt.lora_slot0_spec = next();
+        }
+        else if (a == "--lora-slot1") {
+            opt.lora_slot1_spec = next();
+        }
+        else if (a == "--no-web-ui") {
+            opt.scfg.no_web_ui = true;
+            opt.no_web_ui_explicit = true;
+        }
+        else if (a == "--studio-url") {
+            opt.scfg.studio_url = next();
+            opt.studio_url_explicit = true;
         }
         else if (a == "--lora-pinned") {
             opt.pinned_lora = next();
@@ -492,6 +526,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.decensor_threshold_scale = f;
         }
         else if (a == "--hot-file") opt.hot_file = next();
+        else if (a == "--mslot-cache") opt.mslot_cache = next();
         else if (a == "--dsa-kv-host") opt.dsa_kv_host = 1;
         else if (a == "--no-dsa-kv-host") opt.dsa_kv_host = 0;
         else if (a == "--clm-path") opt.scfg.clm_path = next();
@@ -530,6 +565,27 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
                                              std::string(lcr) == "on" || std::string(lcr) == "yes");
         }
     }
+    if (opt.lora_slot0_spec.empty()) {
+        if (const char* s0 = hf::env::get("NEFON_LORA_SLOT0"); s0 && s0[0] != '\0') {
+            opt.lora_slot0_spec = s0;
+        }
+    }
+    if (opt.lora_slot1_spec.empty()) {
+        if (const char* s1 = hf::env::get("NEFON_LORA_SLOT1"); s1 && s1[0] != '\0') {
+            opt.lora_slot1_spec = s1;
+        }
+    }
+    if (!opt.no_web_ui_explicit) {
+        if (const char* nw = hf::env::get("NEFON_NO_WEB_UI"); nw && nw[0] != '\0') {
+            opt.scfg.no_web_ui = (std::string(nw) == "1" || std::string(nw) == "true" ||
+                                  std::string(nw) == "on" || std::string(nw) == "yes");
+        }
+    }
+    if (!opt.studio_url_explicit) {
+        if (const char* su = hf::env::get("NEFON_STUDIO_URL"); su && su[0] != '\0') {
+            opt.scfg.studio_url = su;
+        }
+    }
     if (opt.pinned_lora.empty()) {
         if (const char* lp = hf::env::get("NEFON_LORA_PINNED"); lp && lp[0] != '\0') {
             opt.pinned_lora = lp;
@@ -556,7 +612,7 @@ inline void print_serve_usage() {
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--batch-mtp] [--no-ngram-draft] "
-                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--verify-k-max <1..6>] [--photon <path.hfp>] [--lora <dir>] [--lora-runtime <name=dir[:scale],...>] [--lora-pinned <name>] [--lora-scale 1.0] "
+                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--verify-k-max <1..6>] [--photon <path.hfp>] [--lora <dir>] [--lora-slot0 <dir[:scale]>] [--lora-slot1 <dir[:scale]>] [--lora-runtime <name=dir[:scale],...>] [--lora-pinned <name>] [--lora-scale 1.0] [--no-web-ui] [--studio-url <url>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "
@@ -571,6 +627,7 @@ inline void print_serve_usage() {
                 "       Runtime conditional decensoring (NemoChonk): [--decensor <map_dir_or_safetensors>] "
                 "[--decensor-strength 1.0] [--decensor-think-strength <f>] [--decensor-answer-strength <f>] [--decensor-threshold-scale 1.0]\n"
                 "       Expert cache persistence (NemoChonk): [--hot-file <path> (= MEGASLOT_NEMOCHONK_HOT_FILE)]\n"
+                "       Fast GPU-arena boot cache (NemoChonk): [--mslot-cache <path_or_dir> (= MEGASLOT_MSLOT_CACHE)]\n"
                 "       Long-context VRAM savings (NemoChonk): [--dsa-kv-host | --no-dsa-kv-host (= MEGASLOT_NEMOCHONK_KV_HOST)]\n"
                 "       2-Tier .clm Sidecar (NemoChonk): [--clm-path <path>] [--clm-cold-path <path>] "
                 "[--clm-spec | --no-clm-spec] [--clm-residual]\n"

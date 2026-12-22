@@ -361,6 +361,13 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; marg
 .hw-tab[data-tab="settings"].active .tab-pip { background: var(--sfc-red); }
 
 .top-pills { display: flex; gap: 5px; align-items: center; flex-shrink: 0; }
+.studio-link { text-decoration: none; cursor: pointer; opacity: 0.78; }
+.studio-link:hover { opacity: 1; }
+.studio-link.online {
+  opacity: 1; color: #5af275; background: #16261e;
+  border-color: #2b8a56; box-shadow: inset 0 -3px 0 #39d353;
+}
+.studio-link.online:hover { background: #1d3529; color: #8aff9f; }
 .sys-pill {
   font-size: 9.5px; font-weight: 700; padding: 4px 7px;
   background: #1f2329; color: #e5ece8;
@@ -473,17 +480,10 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; marg
 .clm-sub { font-size: 7.5px; color: #b7c2be; }
 .clm-rate { font-size: 8px; font-weight: 700; color: #f2c14e; text-align: right; }
 
-.shelf-note {
-  margin-top: auto;
-  background: #362315; border: 2px solid #1e130b;
-  box-shadow: inset 0 0 0 1px #6a472e;
-  padding: 6px 8px; color: #e8d7bc; font-size: 8.5px; line-height: 1.4;
-}
-
 /* Console Right Column */
 .console-right {
   display: grid;
-  grid-template-rows: 214px 58px 1fr;
+  grid-template-rows: 214px 72px 1fr;
   gap: 8px;
   min-width: 0; min-height: 0;
 }
@@ -574,7 +574,8 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; marg
 }
 .slot0-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  background: #172030; border: 1px solid #496fa8; padding: 2px 7px;
+)MS_UI_1";
+        s += R"MS_UI_2(  background: #172030; border: 1px solid #496fa8; padding: 2px 7px;
   font-size: 7.8px; color: #dce9ff; cursor: pointer; flex-shrink: 0;
   transition: border-color 120ms, background 120ms;
 }
@@ -679,7 +680,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; marg
 }
 .tm-k { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 8px; font-weight: 700; color: #95a59f; white-space: nowrap; overflow: hidden; }
 .tm-v { font-size: 11px; font-weight: 700; color: #f0f5f2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tm-s { font-size: 7.5px; color: #a7b6b0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tm-s { font-size: 7.5px; line-height: 1.35; color: #a7b6b0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-bottom: 1px; }
 .tag-pill {
   padding: 0 4px; font-size: 7px; font-weight: 700; letter-spacing: 0.2px;
   border: 1px solid #355a44; background: #172b20; color: #6ee7b7;
@@ -687,6 +688,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; marg
 }
 .tag-pill.off { border-color: #46515c; background: #1c222a; color: #9fb0aa; }
 .tele-mod.gpu-tile { border-right-color: #2f5e45; border-bottom-color: #2f5e45; }
+.tele-mod.gpu-tile .tm-s { line-height: 1.35; margin-bottom: 4px; padding-bottom: 1px; flex-shrink: 0; }
 .tm-v.gpu-main { color: #6ee7b7; font-size: 11.5px; letter-spacing: 0.1px; }
 .tm-v.gpu-main.hot { color: #f2b43b; }
 .tm-v.gpu-main.off { color: #c7d4cf; }
@@ -878,7 +880,8 @@ pre.code {
 }
 .th-top { display: flex; justify-content: space-between; align-items: baseline; }
 .th-name { font-size: 8.5px; font-weight: 700; color: #f2c14e; }
-.th-spd { font-size: 22px; font-weight: 700; color: #39d353; line-height: 1; }
+)MS_UI_2";
+        s += R"MS_UI_3(.th-spd { font-size: 22px; font-weight: 700; color: #39d353; line-height: 1; }
 .th-unit { font-size: 7.5px; color: #a7b4af; }
 .th-bot { display: flex; justify-content: space-between; font-size: 7.5px; color: #b8c4be; }
 
@@ -1167,7 +1170,8 @@ pre.code {
 .preset-grid-5 .jc-cost { font-size: 6.7px; }
 .preset-grid-3 .jc-title { font-size: 8px; line-height: 1.15; }
 .preset-grid-3 .jc-sub { font-size: 6.7px; line-height: 1.15; }
-.preset-grid-3 .jc-cost { font-size: 7px; }
+)MS_UI_3";
+        s += R"MS_UI_4(.preset-grid-3 .jc-cost { font-size: 7px; }
 
 /* Tab 1/2 pi Drift Circuit-Breaker Micro-Badges */
 .cb-strip { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; margin-right: 10px; }
@@ -1275,8 +1279,7 @@ pre.code {
   min-height: 0;
 }
 .target-bar {
-  display: flex; align-items: center; justify-content: space-betw)MS_UI_1";
-        s += R"MS_UI_2(een; gap: 8px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding-bottom: 4px; border-bottom: 2px solid #aba79b;
 }
 .target-switch {
@@ -1512,7 +1515,146 @@ pre.code {
   background: #0e1217; color: #edf4f0; border: 1px solid #445162;
   padding: 4px 8px; font-size: 9.5px; outline: none;
 }
-.retro-input:focus { border-color: var(--sfc-blue); }
+)MS_UI_4";
+        s += R"MS_UI_4B(
+/* ---- Hardware micro-FX: stepped, one-shot, no layout properties (see playFx / fxSync) ---- */
+.snes-btn:active:not(:disabled), .send-btn:active, .reset-btn:active { transform: translateY(1px); }
+
+/* Cartridges: slot-in with contact-pin glint and latch LED, unseat on unload/swap-out */
+[data-fx="slot"]:not(.cart-slot), .cart-slot[data-fx="slot"] .plugged-cart { animation: fx-slot 300ms step-end; }
+.cart-slot[data-fx="slot"] .gold-pin { animation: fx-pins 300ms step-end; }
+[data-fx="slot"] .led { animation: fx-latch 300ms step-end; }
+[data-fx="unseat"]:not(.cart-slot), .cart-slot[data-fx="unseat"] .plugged-cart { animation: fx-unseat 240ms step-end; }
+@keyframes fx-slot {
+  0% { transform: translateY(-4px); }
+  30% { transform: translateY(-2px); }
+  50% { transform: translateY(1px); }
+  75%, 100% { transform: none; }
+}
+@keyframes fx-pins {
+  0%, 100% { background: #e0b341; }
+  50% { background: #fff3c4; }
+  75% { background: #61a5ff; }
+}
+@keyframes fx-latch {
+  0%, 50% { background: var(--led-a); }
+  30%, 75% { background: #363a42; }
+}
+@keyframes fx-unseat {
+  0% { transform: translateY(-6px); opacity: 0.4; }
+  33% { transform: translateY(-4px); opacity: 0.7; }
+  66% { transform: translateY(-2px); opacity: 1; }
+  100% { transform: none; }
+}
+
+/* Memory-card access lamp: green = recall hit, amber = card written or changed */
+.mem-bay-well, .mem-mini-well { position: relative; }
+.mem-bay-well::after, .mem-mini-well::after {
+  content: ''; position: absolute; top: 1px; right: 1px; width: 4px; height: 3px;
+  background: #2f3a46; pointer-events: none;
+}
+[data-fx="mem-read"]::after { animation: fx-mem-read 480ms step-end; }
+[data-fx="mem-write"]::after { animation: fx-mem-write 480ms step-end; }
+@keyframes fx-mem-read {
+  0%, 40%, 80% { background: var(--led-g); }
+  20%, 60%, 100% { background: #2f3a46; }
+}
+@keyframes fx-mem-write {
+  0%, 40%, 80% { background: var(--led-a); }
+  20%, 60%, 100% { background: #2f3a46; }
+}
+
+/* Turbo twin LEDs: lit only while draft tokens are being accepted */
+.turbo-bay, .turbo-horiz { position: relative; }
+[data-draft]::before, [data-draft]::after {
+  content: ''; position: absolute; top: 1px; right: 6px; width: 3px; height: 3px;
+  background: var(--led-g); pointer-events: none;
+  animation: fx-turbo 1.2s steps(4) infinite alternate;
+}
+[data-draft]::after { right: 1px; animation-delay: -1.2s; }
+@keyframes fx-turbo { from { opacity: 0.3; } to { opacity: 1; } }
+
+/* Live activity: 3-dot scan above the decode bars, training pip in the stage badge */
+.spark-wrap, #run-stage-badge { position: relative; }
+.spark-wrap[data-live]::after {
+  content: ''; position: absolute; top: 2px; right: 2px; width: 15px; height: 3px;
+  background:
+    linear-gradient(var(--led-g), var(--led-g)) 0 0 / 3px 3px no-repeat,
+    repeating-linear-gradient(90deg, #2c4a38 0 3px, #0f1318 3px 6px);
+  box-shadow: 0 0 0 2px #0f1318; /* keeps the dots legible over full-height bars */
+  animation: fx-scan 0.9s steps(3) infinite;
+}
+@keyframes fx-scan {
+  from { background-position: 0 0, 0 0; }
+  to { background-position: 18px 0, 0 0; }
+}
+#run-stage-badge[data-live]::before {
+  content: ''; position: absolute; left: 1px; top: 50%; width: 3px; height: 3px; margin-top: -1px;
+  background: var(--led-g);
+}
+#run-stage-badge[data-live]::before, #g4-state-led[data-live] {
+  animation: fx-turbo 1.2s steps(4) infinite alternate;
+}
+
+/* Hardware switches: knob travels in 3 steps, segment buttons give a 1px detent */
+[data-fx="sw-on"] > span { animation: fx-sw-on 120ms steps(3); }
+[data-fx="sw-off"] > span { animation: fx-sw-off 120ms steps(3); }
+@keyframes fx-sw-on { from { transform: translateX(-14px); } }
+@keyframes fx-sw-off { from { transform: translateX(14px); } }
+[data-fx="detent"] { animation: fx-detent 120ms step-end; }
+@keyframes fx-detent { 0% { transform: translateY(1px); } 100% { transform: none; } }
+
+/* Confirmation stamp, status glint, LED flash */
+[data-fx="stamp"] { animation: fx-stamp 300ms step-end; }
+@keyframes fx-stamp {
+  0% { transform: translateY(-2px); box-shadow: 0 0 0 2px var(--led-g); }
+  40% { transform: translateY(1px); box-shadow: 0 0 0 1px var(--led-g); }
+  70%, 100% { transform: none; box-shadow: none; }
+}
+[data-fx="glint"] { animation: fx-glint 360ms step-end; }
+@keyframes fx-glint {
+  0%, 66% { box-shadow: inset 0 0 0 1px var(--led-b); }
+  33%, 100% { box-shadow: none; }
+}
+[data-fx="led-flash"] { animation: fx-led-flash 420ms step-end; }
+@keyframes fx-led-flash {
+  0%, 50% { filter: brightness(0.35); }
+  25%, 75% { filter: brightness(1.6); }
+  100% { filter: none; }
+}
+
+/* Power-on line, tab pip, SFC dot ripple (hover only), modal reveal */
+[data-fx="power-on"] { position: relative; }
+[data-fx="power-on"]::after {
+  content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 2px;
+  background: #cfe0d9; pointer-events: none;
+  animation: fx-power-on 360ms step-end;
+}
+@keyframes fx-power-on {
+  0% { transform: scaleX(0.04); opacity: 0.9; }
+  20% { transform: scaleX(0.4); opacity: 0.8; }
+  40% { transform: none; opacity: 0.6; }
+  70% { transform: none; opacity: 0.25; }
+  100% { opacity: 0; }
+}
+.hw-tab.active .tab-pip { animation: fx-led-flash 240ms step-end; }
+.brand-group:hover .sfc-dot { animation: fx-ripple 240ms step-end; }
+.brand-group:hover .sfc-dot:nth-child(2) { animation-delay: 60ms; }
+.brand-group:hover .sfc-dot:nth-child(3) { animation-delay: 120ms; }
+.brand-group:hover .sfc-dot:nth-child(4) { animation-delay: 180ms; }
+@keyframes fx-ripple {
+  0% { transform: translateY(-1px); filter: brightness(1.4); }
+  50% { transform: none; filter: brightness(1.2); }
+  100% { filter: none; }
+}
+.modal-backdrop.show .modal-box { animation: fx-reveal 180ms steps(3); }
+@keyframes fx-reveal { from { transform: translateY(-6px); opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+)MS_UI_4B";
+        s += R"MS_UI_5(.retro-input:focus { border-color: var(--sfc-blue); }
 
 .retro-slider {
   -webkit-appearance: none; appearance: none;
@@ -1691,7 +1833,6 @@ pre.snippet {
       </svg>
       <div>
         <div class="brand-title">MEGASLOT-95B</div>
-        <div class="brand-sub">SNES STUDIO CONSOLE v4.1</div>
       </div>
       <div class="sfc-dots" aria-hidden="true">
         <span class="sfc-dot" style="background:var(--sfc-blue)"></span>
@@ -1705,6 +1846,9 @@ pre.snippet {
       <button class="hw-tab active" data-tab="console" onclick="setTab('console')">
         <span class="tab-pip"></span>CONSOLE
       </button>
+      <a class="hw-tab studio-link" id="top-studio-link" href="http://127.0.0.1:4482" target="_blank" rel="noopener noreferrer" title="Run start_megaslot.ps1 to enable Studio Chat">
+        <span class="led" id="top-studio-led"></span><span id="top-studio-txt">STUDIO CHAT</span>
+      </a>
       <button class="hw-tab" data-tab="monitor2" onclick="setTab('monitor2')">
         <span class="tab-pip"></span>2ND MONITOR
       </button>
@@ -1751,11 +1895,6 @@ pre.snippet {
         <span class="sub">AUTO-MATCH</span>
       </div>
       <div class="steel-bay" id="turbo-lager-list"></div>
-
-      <div class="shelf-note">
-        <div style="font-weight:700;color:#f2c14e">SLOT 0/1/2 · 0 µs HOT-POOL</div>
-        <div>128 MiB VRAM pool (MAX 1 LOOPER) · Standard [S] &amp; Power [LoopCart-V4 S+/M]. Organic 3D: TRELLIS.2-4B ext. HIP swap.</div>
-      </div>
     </aside>
 
     <!-- Right Console Deck + Telemetry + CRT Monitor -->
@@ -1799,7 +1938,8 @@ pre.snippet {
                 </div>
                 <button class="reset-btn" onclick="toast('Soft-reset skipped: Core stays warm in VRAM')">RST</button>
               </div>
-              <div class="dip-row" id="decensor-dip-row" onclick="toggleDecensorMain()" title="Runtime Steering DIP-Switch (0 Core weight edits · 240 KiB · 0 Cartridge slots used)">
+)MS_UI_5";
+        s += R"MS_UI_6(              <div class="dip-row" id="decensor-dip-row" onclick="toggleDecensorMain()" title="Runtime Steering DIP-Switch (0 Core weight edits · 240 KiB · 0 Cartridge slots used)">
                 <button class="dip-btn" id="decensor-main-btn" type="button">
                   <span class="led" id="dec-led"></span>
                   <span id="dec-lbl">DECENSOR</span>
@@ -1878,9 +2018,9 @@ pre.snippet {
           <div class="tm-s" id="tm-tok-sub">Context: 0 / —</div>
         </div>
         <div class="tele-mod">
-          <div class="tm-k"><span>DECODE &amp; TURBO LIVE</span><span id="tm-dec-state" class="muted">● IDLE</span></div>
-          <div class="tm-v"><span class="g" id="tele-spd">0.0 tok/s</span> · <span id="tm-drafter">—</span></div>
-          <div class="tm-s" id="tele-acc">Accept —</div>
+          <div class="tm-k"><span>SPEC &amp; CACHE LIVE</span><span id="tm-dec-state" class="muted">● IDLE</span></div>
+          <div class="tm-v"><span class="g" id="tele-acc">Accept —</span></div>
+          <div class="tm-s" id="tele-spec-sub">Drafter — · Mean k — · Steps 0</div>
         </div>
         <div class="tele-mod">
           <div class="tm-k"><span>MEMORY / VRAM LIVE</span><span id="tm-mem-tag">PREFIX RING</span></div>
@@ -1890,8 +2030,8 @@ pre.snippet {
         <div class="tele-mod gpu-tile" id="gpu-tile-1">
           <div class="tm-k"><span>GPU SILICON LIVE</span><span id="gpu-src-1" class="tag-pill off">DUTY</span></div>
           <div class="tm-v gpu-main off" id="gpu-main-1">DUTY 0%</div>
-          <div class="tm-s" id="gpu-sub-1" title="No HW sensor (run win_gpu_telemetry_bridge.py)">No HW sensor (run win_gpu_telemetry_bridge.py)</div>
-          <div class="gpu-mini-row" style="margin-top:1px"><span class="gpu-led-bar gpu-led-wide" id="gpu-led-1"></span></div>
+          <div class="tm-s" id="gpu-sub-1" title="No HW sensor (auto-started via start_megaslot.ps1)">No HW sensor (auto-started via start_megaslot.ps1)</div>
+          <div class="gpu-mini-row" style="margin-top:2px;flex-shrink:0"><span class="gpu-led-bar gpu-led-wide" id="gpu-led-1"></span></div>
         </div>
       </section>
 
@@ -1923,9 +2063,7 @@ pre.snippet {
 
           <div class="session-log" id="session-log">
             <div class="empty-crt">
-              <h3>READY · WAITING FOR LIVE SESSION</h3>
-              <div>Send a request from <b>pi</b>, <b>Claude Code</b>, <b>Cursor</b>, or any OpenAI/Anthropic client to observe live streaming <code>[THINK]</code>, tool calls, prefix hits, and drift circuit breakers here.</div>
-              <div class="sub">Switch to <b>CHAT</b> above to talk directly, or click <b>DEMO PREVIEW</b> in the top bar.</div>
+              <h3>Waiting for a session</h3>
             </div>
           </div>
           <div class="composer" id="composer">
@@ -1957,8 +2095,7 @@ pre.snippet {
           <div class="ledger-strip" id="ledger-strip-1"><b class="lk">TODAY'S SAVINGS</b><span>No completed turns yet</span></div>
         </div>
         <div class="status-strip">
-          <span id="status-msg" class="toast">CONNECTING · Polling /health &amp; /api/stats</span>
-          <span>TAB 1 · CONSOLE · MEGASLOT LIVE v4</span>
+          <span id="status-msg" class="toast">Connecting…</span>
         </div>
       </section>
     </div>
@@ -1981,25 +2118,25 @@ pre.snippet {
 
       <div class="slots-horiz bevel-in" id="m2-slots"></div>
 
-      <div class="mem-mini-well bevel-in">
-        <div class="mm-row"><span>MEM-1 · dev-docs</span><b>4.2ms</b></div>
-        <div class="mm-row"><span>MEM-2 · ui-tokens</span><b>3.8ms</b></div>
+      <div class="mem-mini-well bevel-in" id="m2-mem-mini">
+        <div class="mm-row"><span>MEM-1</span><b>—</b></div>
+        <div class="mm-row"><span>MEM-2</span><b>—</b></div>
         <div style="display:flex;justify-content:space-between;font-size:7px;color:#8f9ea8;padding:0 2px">
-          <span>MEMCARD V2.5 CPU</span><span>10-30ms · 0M</span>
+          <span>MEMCARD V2.5 CPU</span><span>0M</span>
         </div>
       </div>
 
       <div class="turbo-horiz bevel-in">
         <div class="th-top">
           <span style="font-size:7.5px;color:#a7b4af;font-weight:700" id="m2-drafter-name">—</span>
-          <span class="th-name" id="m2-top-clm">megaslot-cpp.clm</span>
+          <span class="th-name" id="m2-top-clm">—</span>
         </div>
         <div style="display:flex;align-items:baseline;justify-content:space-between">
           <span class="th-spd" id="m2-top-spd">296.8</span>
           <span class="th-unit" id="m2-top-unit">tok/s · PEAK 0.0</span>
         </div>
         <div class="th-bot">
-          <span id="m2-top-acc">ACCEPT 77.3%</span>
+          <span id="m2-top-acc">ACCEPT —</span>
           <span>EVICT k=4</span>
         </div>
       </div>
@@ -2011,18 +2148,10 @@ pre.snippet {
       <div class="sr-bay" id="m2-rail-carts"></div>
 
       <div class="sr-hd"><span>MEM-CARD V2.5</span><span>0 MiB</span></div>
-      <div class="sr-bay">
-        <div class="sr-mem"><span style="font-weight:700">wiki-50k</span><span style="font-size:7.5px;font-weight:700;color:#3d4047">READY</span></div>
-        <div class="sr-mem"><span style="font-weight:700">user_rules</span><span style="font-size:7.5px;font-weight:700;color:#2b8a56">38 CARDS</span></div>
-      </div>
+      <div class="sr-bay" id="m2-rail-mems"></div>
 
       <div class="sr-hd"><span>.clm TURBO CHIPS</span><span>MATCH</span></div>
       <div class="sr-steel" id="m2-rail-clms"></div>
-
-      <div class="sr-note">
-        <b class="a">?mode=monitor2</b><br>
-        Bookmark this view on a second display. Compact hardware deck keeps ~70% viewport for live <code>pi</code> output &amp; trace telemetry.
-      </div>
     </aside>
 
     <!-- Massive ~70% Dark Cockpit -->
@@ -2031,13 +2160,14 @@ pre.snippet {
         <div class="crt-toolbar">
           <div class="crt-title">
             <span class="led g"></span>
-            <span id="m2-title-txt">2ND-MONITOR · READY · WAITING FOR SESSION</span>
+            <span id="m2-title-txt">Waiting for a session</span>
           </div>
             <div class="cb-strip" aria-label="pi drift circuit breakers">
               <button class="cb-pill" data-cb="PREFIX_BUST" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>PREFIX_BUST OK</button>
               <button class="cb-pill" data-cb="CTX_ROT" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>CTX_ROT OK</button>
               <button class="cb-pill" data-cb="MTP_COLLAPSE" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>MTP_COLLAPSE OK</button>
-              <button class="cb-pill" data-cb="LOOP_WARN" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>LOOP_WARN OK</button>
+)MS_UI_6";
+        s += R"MS_UI_7(              <button class="cb-pill" data-cb="LOOP_WARN" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>LOOP_WARN OK</button>
             </div>
           <div class="ctl-strip" aria-label="live turn intervention">
             <button class="ctl-btn" id="btn-abort-2" onclick="sendActiveCtl('abort')" disabled title="Abort active turn cleanly">✂ ABORT</button>
@@ -2055,8 +2185,7 @@ pre.snippet {
           <!-- Left (~64%): Full-Height Live Pi Stream -->
           <div class="pi-stream" id="m2-pi-stream">
             <div class="empty-crt">
-              <h3>2ND MONITOR READY · WAITING FOR SESSION</h3>
-              <div>Bookmark <code>?mode=monitor2</code> on your second screen. Live <code>pi</code> / Claude Code / API output, tool calls, and circuit breakers stream here automatically.</div>
+              <h3>Waiting for a session</h3>
             </div>
           </div>
 
@@ -2065,15 +2194,15 @@ pre.snippet {
             <div class="t-card">
               <div class="t-hd"><span>DECODE &amp; TURBO LIVE · 32-BAR</span><span id="m2-rail-state" class="muted">● IDLE</span></div>
               <div style="display:flex;justify-content:space-between;align-items:baseline">
-                <span class="t-big" id="rail-spd">296.8 <span style="font-size:9.5px;color:#93a39d">tok/s</span></span>
+                <span class="t-big" id="rail-spd">— <span style="font-size:9.5px;color:#93a39d">tok/s</span></span>
                 <span style="font-size:8.5px;color:#a7b6b0">PEAK <b class="a" id="m2-rail-peak">0.0</b></span>
               </div>
               <div class="spark-wrap" id="sparkline"></div>
               <div class="kv-grid">
-                <div class="kv-item"><span class="kv-k">TURBO ACCEPT</span><span class="kv-v a" id="rail-acc">77.3%</span></div>
+                <div class="kv-item"><span class="kv-k">TURBO ACCEPT</span><span class="kv-v a" id="rail-acc">—</span></div>
                 <div class="kv-item"><span class="kv-k">SPECULATIVE</span><span class="kv-v">Fused Draft · A/B</span></div>
-                <div class="kv-item"><span class="kv-k">TURBO CHIP</span><span class="kv-v">FastMTP-v6 + 1.5M</span></div>
-                <div class="kv-item"><span class="kv-k">ACTIVE CHIP</span><span class="kv-v a" id="rail-clm">megaslot-cpp.clm</span></div>
+                <div class="kv-item"><span class="kv-k">TURBO CHIP</span><span class="kv-v" id="rail-turbo-chip">—</span></div>
+                <div class="kv-item"><span class="kv-k">ACTIVE CHIP</span><span class="kv-v a" id="rail-clm">—</span></div>
               </div>
             </div>
 
@@ -2109,13 +2238,11 @@ pre.snippet {
                 <span id="m2-vram-txt">— / — GiB</span><span style="color:#a7b6b0" id="m2-vram-sub">0 MiB MemCards</span>
               </div>
               <div class="vram-stack">
-                <div class="v-core" style="width:85%"></div>
-                <div class="v-cart" style="width:0.8%"></div>
-                <div class="v-kv" style="width:4.8%"></div>
+                <div class="v-core" id="m2-v-core" style="width:0%"></div>
+                <div class="v-cart" id="m2-v-cart" style="width:0%"></div>
+                <div class="v-kv" id="m2-v-kv" style="width:0%"></div>
               </div>
-              <div style="display:flex;justify-content:space-between;font-size:7.5px;color:#93a49e">
-                <span>19.81 Core</span><span>0.03 Carts</span><span>1.13 KV</span>
-              </div>
+              <div id="m2-vram-breakdown" style="display:flex;justify-content:space-between;font-size:7.5px;color:#93a49e"></div>
             </div>
 
             <div class="t-card">
@@ -2136,16 +2263,7 @@ pre.snippet {
             <div class="t-card" style="flex:1">
               <div class="t-hd"><span>LIVE AUTO-ROUTER TRACE</span><span id="m2-trace-seq">LIVE</span></div>
               <div class="route-log" id="route-log">
-                <div class="rl-row"><span class="rl-ts">10:01:44</span><span>SLOT 1 · Δ<sub>t</sub> Pure Thinking</span><span class="rl-tag g">18M</span></div>
-                <div class="rl-row a"><span class="rl-ts">10:01:44</span><span>SLOT 2 · Software + Agentic</span><span class="rl-tag">15M</span></div>
-                <div class="rl-row b"><span class="rl-ts">10:01:45</span><span>MEM-1 · dev-docs</span><span class="rl-tag b">4.2ms</span></div>
-                <div class="rl-row b"><span class="rl-ts">10:01:45</span><span>MEM-2 · ui-tokens</span><span class="rl-tag b">3.8ms</span></div>
-                <div class="rl-row"><span class="rl-ts">10:01:45</span><span>CLM · megaslot-cpp.clm</span><span class="rl-tag">84%</span></div>
-                <div class="rl-row a"><span class="rl-ts">10:01:46</span><span>EVICT k=4 · cold→DDR5</span><span class="rl-tag">OK</span></div>
-                <div class="rl-row b"><span class="rl-ts">10:01:46</span><span>PREFIX · 38.4K hit</span><span class="rl-tag g">90.1%</span></div>
-                <div class="rl-row"><span class="rl-ts">10:01:47</span><span>DECODE · FastMTP+clm</span><span class="rl-tag g">77.3%</span></div>
-                <div class="rl-row b"><span class="rl-ts">10:01:47</span><span>TOOL · read evict_planner.hpp</span><span class="rl-tag b">1.2K</span></div>
-                <div class="rl-row"><span class="rl-ts">10:01:48</span><span>MEM · mid_turn_append HIT</span><span class="rl-tag g">0.9ms</span></div>
+                <div style="font-size:8px;color:#7e8f89;padding:6px">No activity yet</div>
               </div>
             </div>
           </aside>
@@ -2159,8 +2277,7 @@ pre.snippet {
         <div class="ledger-strip" id="ledger-strip-2"><b class="lk">TODAY'S SAVINGS</b><span>No completed turns yet</span></div>
       </div>
       <div class="status-strip">
-        <span class="toast" id="m2-toast">2ND-MONITOR MODE ACTIVE · Watching pi session #42 · URL: ?mode=monitor2</span>
-        <span>TAB 2 · 2ND MONITOR · PI OBSERVABILITY COCKPIT</span>
+        <span class="toast" id="m2-toast">Waiting for a session</span>
       </div>
     </div>
   </section>
@@ -2194,8 +2311,7 @@ pre.snippet {
           <span class="hw-title">
             <svg class="px" width="12" height="10" viewBox="0 0 12 10" aria-hidden="true">
               <rect x="0" y="0" width="12" height="7" fill="#23262d"/><rect x="1" y="1" width="10" height="5" fill="#2b8a56"/>
-              <rect x="4)MS_UI_2";
-        s += R"MS_UI_3(" y="7" width="4" height="1" fill="#555"/><rect x="2" y="8" width="8" height="2" fill="#23262d"/>
+              <rect x="4" y="7" width="4" height="1" fill="#555"/><rect x="2" y="8" width="8" height="2" fill="#23262d"/>
             </svg>
             <span id="loc-card-title">LOCAL RIG (RX 7900 XTX · 7950X3D · 0 CU)</span>
           </span>
@@ -2208,22 +2324,22 @@ pre.snippet {
           <div class="hw-metrics">
             <div class="hw-m">
               <div class="hw-mk">GPU UTIL</div>
-              <div class="hw-mv" id="loc-gpu-val">34%</div>
+              <div class="hw-mv" id="loc-gpu-val">—</div>
               <div class="hw-bar-seg" id="loc-gpu-seg"></div>
             </div>
             <div class="hw-m">
-              <div class="hw-mk">VRAM (24.0 GiB)</div>
-              <div class="hw-mv" id="loc-vram-val">20.97 / 24.0 GiB</div>
+              <div class="hw-mk">VRAM</div>
+              <div class="hw-mv" id="loc-vram-val">— / — GiB</div>
               <div class="hw-bar-seg" id="loc-vram-seg"></div>
             </div>
             <div class="hw-m">
               <div class="hw-mk">THERMAL · POWER</div>
-              <div class="hw-mv" id="loc-temp-val">61°C · 185 W</div>
-              <div class="hw-ms" id="loc-mode-sub">Inference active · 0 CU</div>
+              <div class="hw-mv" id="loc-temp-val">—</div>
+              <div class="hw-ms" id="loc-mode-sub">—</div>
             </div>
             <div class="hw-m">
-              <div class="hw-mk">CPU · DDR5 (64 GiB)</div>
-              <div class="hw-mv" id="loc-cpu-val">18% · 28.4 GiB</div>
+              <div class="hw-mk" id="loc-cpu-lbl">PREFIX RING</div>
+              <div class="hw-mv" id="loc-cpu-val">—</div>
               <div class="hw-bar-seg" id="loc-ram-seg"></div>
             </div>
           </div>
@@ -2249,7 +2365,8 @@ pre.snippet {
               <span class="led g" id="ckpt-sync-led"></span><span id="ckpt-sync-txt">SYNCED 6m → HF ✓</span>
             </button>
             <button class="g4-state-btn" id="g4-state-btn" onclick="cycleG4State()" title="Click to inspect TRAINING / IDLE WARNING / STOPPED states">
-              <span class="led g" id="g4-state-led"></span><span id="g4-state-txt">TRAINING</span>
+)MS_UI_7";
+        s += R"MS_UI_8(              <span class="led g" id="g4-state-led"></span><span id="g4-state-txt">TRAINING</span>
             </button>
           </div>
         </div>
@@ -2257,22 +2374,22 @@ pre.snippet {
           <div class="hw-metrics g4-cols">
             <div class="hw-m">
               <div class="hw-mk">GPU · TEMP</div>
-              <div class="hw-mv" id="g4-gpu-val">96%</div>
-              <div class="hw-ms" id="g4-temp-val">68°C · 340 W</div>
+              <div class="hw-mv" id="g4-gpu-val">—</div>
+              <div class="hw-ms" id="g4-temp-val">—</div>
             </div>
             <div class="hw-m">
               <div class="hw-mk">VRAM (96.0 GiB)</div>
-              <div class="hw-mv" id="g4-vram-val">78.4 / 96.0 GiB</div>
+              <div class="hw-mv" id="g4-vram-val">—</div>
               <div class="hw-bar-seg" id="g4-vram-seg"></div>
             </div>
             <div class="hw-m">
               <div class="hw-mk" id="g4-bal-lbl">CU BALANCE · BURN</div>
-              <div class="hw-mv a" id="g4-cu-bal">1,416.0 CU</div>
-              <div class="hw-ms" id="g4-burn-val">Burn: 11.6 CU/h</div>
+              <div class="hw-mv a" id="g4-cu-bal">—</div>
+              <div class="hw-ms" id="g4-burn-val">—</div>
             </div>
             <div class="hw-m">
               <div class="hw-mk" id="g4-cap-lbl">JOB CU · 20m CKPT SYNC</div>
-              <div class="hw-mv" id="g4-job-cu">14.2 / 40.0 Cap</div>
+              <div class="hw-mv" id="g4-job-cu">—</div>
               <div class="hw-bar-seg" id="g4-cap-seg"></div>
             </div>
           </div>
@@ -2287,7 +2404,6 @@ pre.snippet {
           <span style="font-size:6.8px;color:#8fa19b">OPTIONAL</span>
         </div>
         <button class="snes-btn ghost" style="justify-content:center;padding:3px 6px;font-size:7.5px" onclick="setPreviewMode('g4')">+ CONNECT G4 / SSH HOST</button>
-        <div class="rc-sub">Zero vendor lock-in · 0.00 CU/h</div>
       </article>
     </div>
 
@@ -2306,7 +2422,7 @@ pre.snippet {
               REMOTE GPU (G4 96 GB / SSH)
             </button>
           </div>
-          <span style="font-size:7.6px;font-weight:700;color:#41444c" id="tgt-hint">OPTIONAL REMOTE · ZERO LOCK-IN</span>
+          <span style="font-size:7.6px;font-weight:700;color:#41444c" id="tgt-hint"></span>
         </div>
 
         <!-- Dynamic Presets Well (switches between LOCAL and COLAB G4) -->
@@ -2324,12 +2440,12 @@ pre.snippet {
 
           <div class="run-crt-body">
             <div class="run-metrics-row">
-              <span class="rm-item"><span class="rm-k">STEP</span><span class="rm-v b" id="rm-step">112 / 180</span></span>
-              <span class="rm-item"><span class="rm-k">ETA</span><span class="rm-v a" id="rm-eta">11m</span></span>
-              <span class="rm-item"><span class="rm-k">THROUGHPUT</span><span class="rm-v g" id="rm-tps">4,820 tok/s</span></span>
-              <span class="rm-item"><span class="rm-k">LR</span><span class="rm-v" id="rm-lr">1.5e-5</span></span>
-              <span class="rm-item"><span class="rm-k">LOSS</span><span class="rm-v g" id="rm-loss">0.418</span></span>
-              <span class="rm-item"><span class="rm-k">KL</span><span class="rm-v a" id="rm-kl">0.011</span></span>
+              <span class="rm-item"><span class="rm-k">STEP</span><span class="rm-v b" id="rm-step">—</span></span>
+              <span class="rm-item"><span class="rm-k">ETA</span><span class="rm-v a" id="rm-eta">—</span></span>
+              <span class="rm-item"><span class="rm-k">THROUGHPUT</span><span class="rm-v g" id="rm-tps">—</span></span>
+              <span class="rm-item"><span class="rm-k">LR</span><span class="rm-v" id="rm-lr">—</span></span>
+              <span class="rm-item"><span class="rm-k">LOSS</span><span class="rm-v g" id="rm-loss">—</span></span>
+              <span class="rm-item"><span class="rm-k">KL</span><span class="rm-v a" id="rm-kl">—</span></span>
             </div>
 
             <!-- Dual-Sparkline SVG Chart (Loss emerald + KL Anchor amber) -->
@@ -2337,15 +2453,15 @@ pre.snippet {
               <div class="chart-hd">
                 <span style="color:#c8d8d2">LOSS &amp; KL ANCHOR TRACE (DUAL-SPARKLINE)</span>
                 <div class="chart-legend">
-                  <span style="color:#5bf578" id="spark-leg-loss"><span class="lg-dot" style="background:#39d353"></span>Loss (0.89 → 0.418)</span>
-                  <span style="color:#f2c14e" id="spark-leg-kl"><span class="lg-dot" style="background:#f2b43b"></span>KL Anchor (0.004 → 0.011 nats)</span>
+                  <span style="color:#5bf578" id="spark-leg-loss"><span class="lg-dot" style="background:#39d353"></span>Loss</span>
+                  <span style="color:#f2c14e" id="spark-leg-kl"><span class="lg-dot" style="background:#f2b43b"></span>KL Anchor</span>
                 </div>
               </div>
               <svg id="dual-spark-svg" class="spark-svg" viewBox="0 0 700 185" preserveAspectRatio="xMidYMid meet" aria-label="Training Loss and KL Anchor chart"></svg>
             </div>
 
-            <!-- Opus-#13 Live Health Badges Strip -->
-            <div class="opus-strip">
+            <!-- Opus-#13 Live Health Badges Strip (Demo Preview only) -->
+            <div class="opus-strip" id="opus-health-strip" style="display:none">
               <div class="opus-badge">
                 <span class="ob-k">KL REMOVED</span>
                 <span class="ob-v">18.4% (0.011) <span class="ok-sq">✓</span></span>
@@ -2412,7 +2528,7 @@ pre.snippet {
               </div>
             </div>
 
-            <div class="bucket-grid">
+            <div class="bucket-grid" id="lc-bucket-grid" style="display:none">
               <div class="bk-row">
                 <div class="bk-top"><span class="b"><b>Δ<sub>t</sub></b> Pure Think</span><span><b>418</b> ep</span></div>
                 <div class="bk-bar"><div class="bk-fill" style="width:94%;background:#2e5ea8"></div></div>
@@ -2431,7 +2547,7 @@ pre.snippet {
               </div>
             </div>
 
-            <div style="display:flex;justify-content:space-between;font-size:7.1px;color:#9eb0a9;line-height:1.1">
+            <div id="lc-triage-row" style="display:none;justify-content:space-between;font-size:7.1px;color:#9eb0a9;line-height:1.1">
               <span><b>3-Lane Triage:</b> <span class="g">A:612</span> · <span class="a">B:214</span> · <span class="muted">C:62</span></span>
               <span>Last: <b class="b">pi #42</b> (+1) · Harvest: <b class="g" id="harvest-status-sm">IDLE</b></span>
             </div>
@@ -2507,7 +2623,8 @@ pre.snippet {
           <div class="wb-well bevel-in" style="padding:5px 7px;gap:3px">
             <div class="canary-top">
               <div class="gate-badge">
-                <div class="gate-big" id="lc-canary-big">—</div>
+)MS_UI_8";
+        s += R"MS_UI_9(                <div class="gate-big" id="lc-canary-big">—</div>
                 <div class="gate-lbl" id="lc-canary-lbl">PENDING</div>
                 <div class="gate-sub" id="lc-canary-term">Term: —</div>
                 <div class="gate-sub" style="color:#79b8ff" id="lc-canary-kl">KL: —</div>
@@ -2543,32 +2660,18 @@ pre.snippet {
               <span>10–30ms CPU: <b>BM25F + Lockfile + blink-code-16M + bekko-a25m</b></span>
               <span class="g">0 MiB VRAM</span>
             </div>
-            <div class="mem-cards-3">
-              <div class="mc-tile">
-                <div class="n"><span>dev_docs</span><span class="led g"></span></div>
-                <div class="v">46</div>
-                <div class="s">BM25F+Lock · 12ms</div>
-              </div>
-              <div class="mc-tile">
-                <div class="n"><span>wiki_50k</span><span class="led b"></span></div>
-                <div class="v">50K</div>
-                <div class="s">NVMe-mmap · 0M</div>
-              </div>
-              <div class="mc-tile">
-                <div class="n"><span>user_rules</span><span class="led g"></span></div>
-                <div class="v">38</div>
-                <div class="s">Diff-BAN Warn</div>
-              </div>
+            <div class="mem-cards-3" id="lc-mem-cards">
+              <div style="grid-column:1/-1;font-size:7.5px;color:#8fa19b;padding:4px;text-align:center">No memory cards</div>
             </div>
 
             <div class="prog-box" style="gap:2px">
               <div style="display:flex;justify-content:space-between;font-size:7.3px;color:#dce7e2">
-                <span>Prefix Slots: <b class="b" id="lc-prefix-slots">—</b> · .msess raw: <b class="g">47–107ms</b></span>
+                <span>Prefix Slots: <b class="b" id="lc-prefix-slots">—</b></span>
                 <span class="pill-sm g-p" style="font-size:6.6px;padding:0 4px" id="lc-statetier-pill">STATETIER_INT8=—</span>
               </div>
               <div style="display:flex;justify-content:space-between;font-size:7.3px;color:#a5b6b0">
                 <span>Ctx <b class="g" id="lc-ctx-live">—</b></span>
-                <span>.mslot Boot: <b class="a">3.5–4.9s</b> · Spilled: <b>11</b></span>
+                <span id="lc-mslot-boot"></span>
               </div>
               <div class="prog-track" style="height:6px;grid-template-columns:repeat(22,1fr)" id="clean-slate-bar"></div>
             </div>
@@ -2579,8 +2682,7 @@ pre.snippet {
 
     <!-- Row 4: Status Strip -->
     <div class="status-strip" style="padding-top:0">
-      <span class="toast" id="lc-toast">LIVING CORE LIVE · Checking /v1/living-core/status</span>
-      <span>TAB 3 · LIVING CORE &amp; TRAINING · v4 DUAL-TARGET</span>
+      <span class="toast" id="lc-toast">Connecting…</span>
     </div>
   </section>
 
@@ -2592,7 +2694,6 @@ pre.snippet {
       <div class="vb-left">
         <span class="led r"></span>
         <span>MEGASLOT RUNTIME SETTINGS</span>
-        <span style="font-size:8.5px;color:#52545c;font-weight:400">SAMPLING · TURBOCHIP · PREFIX CACHE · DECENSOR · API CLIENTS</span>
       </div>
       <div class="vb-right">
         <span class="chip-dark ok"><span class="led g"></span>/health 200 OK</span>
@@ -2689,7 +2790,7 @@ pre.snippet {
       <article class="wb-panel bevel-out">
         <div class="wb-hd">
           <span>2 · TURBOCHIP v3 &amp; SPECULATIVE ENGINE</span>
-          <span class="badge g-b" id="set-turbo-badge">FastMTP-v6 + 1.5M LoRA</span>
+          <span class="badge g-b" id="set-turbo-badge">—</span>
         </div>
         <div class="wb-well bevel-in">
           <div class="cfg-row">
@@ -2766,7 +2867,8 @@ pre.snippet {
                 <span class="tsw-track on" id="set-opsdc-track"><span class="tsw-knob"></span></span>
                 <span id="set-opsdc-state">ON</span>
               </button>
-              <label style="font-size:8px;display:flex;align-items:center;gap:4px">
+)MS_UI_9";
+        s += R"MS_UI_10(              <label style="font-size:8px;display:flex;align-items:center;gap:4px">
                 α<sub>0</sub> <input type="range" id="set-opsdc-slider" class="retro-slider" style="width:96px" min="0" max="115" step="5" value="100" oninput="setOpsdcAlpha(this.value/100)">
                 <b class="b" id="set-opsdc-val">1.00</b>
               </label>
@@ -2819,8 +2921,8 @@ pre.snippet {
           <div class="cfg-row">
             <div class="cfg-lbl">Core &amp; Pool Guards<small>128 MiB VRAM hot-pool · IDs 992..995 masked</small></div>
             <div class="cfg-ctrl">
-              <span class="ro-chip">KV_HOST: <b class="g">DDR5 64 GiB</b></span>
-              <span class="ro-chip">IDX_INT4: <b class="g">ACTIVE</b></span>
+              <span class="ro-chip" id="set-kvhost-chip" style="display:none">KV_HOST: <b class="g">DDR5 64 GiB</b></span>
+              <span class="ro-chip" id="set-idxint4-chip" style="display:none">IDX_INT4: <b class="g">ACTIVE</b></span>
               <span class="ro-chip">POOL: <b class="b">128M·0µs</b></span>
             </div>
           </div>
@@ -2866,8 +2968,7 @@ pre.snippet {
     </div>
 
     <div class="status-strip">
-      <span class="toast" id="set-toast">SETTINGS · Synced with live server /health &amp; /api/stats</span>
-      <span>TAB 4 · SETTINGS · MEGASLOT RUNTIME &amp; API CLIENTS</span>
+      <span class="toast" id="set-toast"></span>
     </div>
   </section>
 </div>
@@ -2883,11 +2984,7 @@ pre.snippet {
       <div style="font-size:9.5px;line-height:1.45">
         Frozen snapshot ready for cloud Slot-1 <b class="b">Δ<sub>t</sub> Pure Thinking</b> refresh from <code>Core_0 (Core v6)</code> + <code>40% Anchor-Replay</code>:
       </div>
-      <div class="ro-chip" style="padding:6px 9px;font-size:9px">
-        FILE: <b>staging_ready.parquet</b> · 888 episodes · 84.2 MiB<br>
-        SHA-256: <b class="g">9f4e2a8c71d0b5e3...4c18a9d2f7061b34</b><br>
-        EST. COST: <b class="a">~18 CU</b> · REMAINING BALANCE: <b class="g">1,416 CU</b>
-      </div>
+      <div class="ro-chip" id="bundle-meta-chip" style="padding:6px 9px;font-size:9px">No staging bundle ready</div>
       <pre class="snippet" id="colab-cmd">python scripts/living_core_trigger.py --bundle staging_ready.parquet --max-cu-cap 40 --auto-stop</pre>
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button class="snes-btn primary-g" style="padding:4px 10px;font-size:8.5px" onclick="queueLivingCoreAction('prepare-bundle',{target:'local'});closeBundleModal()">QUEUE LOCAL BUNDLE</button>
@@ -2986,7 +3083,141 @@ function setUiScale(pref) {
   const eff = computeUiScale(uiCfg.uiScale, window.innerWidth || 1440, window.innerHeight || 900);
   setToast(`UI Scale set to ${uiCfg.uiScale === 'auto' ? 'AUTO (' + Math.round(eff * 100) + '%)' : Math.round(eff * 100) + '%'}`, 5000);
 }
-function cycleUiScale() {
+)MS_UI_10";
+        s += R"MS_UI_10B(// ---------- Hardware micro-FX ----------
+// Snapshots re-render at up to 10 Hz. Skipping identical markup keeps nodes (and their animations) alive.
+const htmlCache = new WeakMap();
+function setHtml(el, html) {
+  if (!el || htmlCache.get(el) === html) return;
+  htmlCache.set(el, html);
+  el.innerHTML = html;
+}
+
+// One-shot effects live in data-fx (not a class) because renderers rewrite className on every snapshot.
+// Each effect's longest keyframe is named "fx-<name>"; its animationend clears the attribute.
+const fxReduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+const fxStops = new WeakMap();
+function playFx(node, name) {
+  if (!node) return;
+  const stopPrev = fxStops.get(node);
+  if (stopPrev) {
+    stopPrev();
+    void node.getBoundingClientRect(); // flush styles so a re-triggered animation restarts
+  }
+  if (fxReduced.matches) return;
+  const stop = () => {
+    clearTimeout(timer);
+    node.removeEventListener('animationend', onEnd);
+    fxStops.delete(node);
+    delete node.dataset.fx;
+  };
+  const onEnd = ev => { if (ev.animationName === 'fx-' + name) stop(); };
+  const timer = setTimeout(stop, 700); // hidden tabs and replaced nodes never fire animationend
+  fxStops.set(node, stop);
+  node.addEventListener('animationend', onEnd);
+  node.dataset.fx = name;
+}
+
+// Returns the previous value when a known value changed, else undefined. First sight only primes.
+let fxSeen = new Map();
+let fxSeenDemo = null;
+function fxChanged(key, val) {
+  if (val === undefined) return undefined;
+  const prev = fxSeen.get(key);
+  fxSeen.set(key, val);
+  return prev !== undefined && prev !== val ? prev : undefined;
+}
+
+function fxSwitches() {
+  document.querySelectorAll('.tsw-track, .switch-track').forEach((t, i) => {
+    const on = t.classList.contains('tsw-track') ? t.classList.contains('on') : !t.classList.contains('off');
+    if (fxChanged('sw' + i, on) !== undefined) playFx(t, on ? 'sw-on' : 'sw-off');
+  });
+}
+
+function fxNewCards(key, names, sel) {
+  const prev = fxChanged(key, names === undefined ? undefined : JSON.stringify(names));
+  if (prev === undefined) return;
+  const old = new Set(JSON.parse(prev));
+  const cards = document.querySelectorAll(sel);
+  names.forEach((n, i) => { if (!old.has(n)) playFx(cards[i], 'slot'); });
+}
+
+// Runs after every render: compares live state with the last snapshot and animates real changes only.
+function fxSync() {
+  const el = id => document.getElementById(id);
+  if (fxSeenDemo !== demoMode) { fxSeen = new Map(); fxSeenDemo = demoMode; }
+  const st = demoMode ? null : liveStats;
+  const online = demoMode || !!(liveStats || liveHealth);
+  if (fxChanged('online', online) === false) playFx(el('top-core-led'), 'led-flash');
+
+  if (demoMode || st) {
+    const loras = (st && st.runtime_loras) || [];
+    const active = (st && st.active_lora) || '';
+    const pin = (liveConfig && liveConfig.config && liveConfig.config.pinned_lora) || '';
+    const standby = loras.filter(n => n !== active);
+    [active, demoMode ? '' : (pin || standby[0] || '')].forEach((name, i) => {
+      if (fxChanged('slot' + (i + 1), name) === undefined) return;
+      const fx = name ? 'slot' : 'unseat';
+      playFx(document.querySelectorAll('#console-slots .cart-slot')[i], fx);
+      playFx(document.querySelectorAll('#m2-slots .slot-pill')[i], fx);
+    });
+    fxNewCards('shelf', standby, '#shelf-list .shelf-cart');
+  }
+  const s0On = demoMode ? (opsdcState.enabled && opsdcState.alpha > 0.001) : (liveSlot0.loaded && liveSlot0.alpha > 0.001);
+  if (fxChanged('slot0', demoMode || st ? s0On : undefined) !== undefined) {
+    playFx(el('slot0-opsdc-bar'), s0On ? 'slot' : 'unseat');
+  }
+
+  const mc = !demoMode && liveLiving && liveLiving.memcard_status;
+  const cards = mc && Array.isArray(mc.cards) ? mc.cards : [];
+  const memPrev = fxChanged('mem', liveLiving && !demoMode ? JSON.stringify(cards.map(c => [c.name, c.status])) : undefined);
+  if (memPrev !== undefined) {
+    const old = new Map(JSON.parse(memPrev));
+    const hit = cards.some(c => /^hit/i.test(c.status || '') && old.has(c.name) && old.get(c.name) !== c.status);
+    ['console-mems', 'm2-mem-mini'].forEach(id => playFx(el(id), hit ? 'mem-read' : 'mem-write'));
+  }
+
+  const cur = (liveSession && liveSession.current) || {};
+  const decoding = demoMode || (!!cur.active && cur.phase !== 'prefill' && Number(cur.live_decode_tps || 0) > 0);
+  const turbo = demoMode || (decoding && Number(cur.spec_accept_pct || 0) > 0);
+  document.querySelectorAll('.turbo-bay, .turbo-horiz').forEach(n => n.toggleAttribute('data-draft', turbo));
+  el('sparkline').toggleAttribute('data-live', decoding);
+
+  const tl = demoMode ? null : (liveLiving && liveLiving.training_live_status);
+  const tst = String((tl && (tl.status || tl.stage)) || '');
+  const training = demoMode ? g4State === 'training' : (!!tst && !/idle|stop|done|finish|complete|fail|error|pause|queue/i.test(tst));
+  el('run-stage-badge').toggleAttribute('data-live', training);
+  el('g4-state-led').toggleAttribute('data-live', training && t3Target !== 'local');
+  if (fxChanged('stage', liveLiving && !demoMode ? tst + '|' + ((tl && tl.stage) || '') : undefined) !== undefined) {
+    playFx(el('run-stage-badge'), 'stamp');
+  }
+  const stg = demoMode ? null : (liveLiving && liveLiving.staging_status);
+  [['lc-sessions', 'sessions'], ['lc-gold', 'gold_episodes'], ['lc-fixes', 'mistake_fix_pairs'], ['lc-parquet', 'parquet_mb']].forEach(([id, k]) => {
+    if (fxChanged(id, stg ? stg[k] : undefined) !== undefined) playFx(el(id).parentElement, 'glint');
+  });
+  fxSwitches();
+}
+
+// Success feedback for the SETTINGS and LIVING CORE status strips.
+function fxSaved(toastId, viewId) {
+  playFx(document.getElementById(toastId), 'stamp');
+  playFx(document.querySelector('#' + viewId + ' .led'), 'led-flash');
+}
+
+// Runs after the inline onclick handlers, which may already have replaced the clicked button.
+document.addEventListener('click', ev => {
+  fxSwitches();
+  const hit = ev.target.closest && ev.target.closest('.seg-select button, .mode-toggle button, .preview-switch button, .prov-toggle button, .sn-tab, .pin-toggle, .cap-btn, .sf-toggle, .job-card');
+  if (!hit || hit.disabled) return;
+  const isCard = hit.classList.contains('job-card');
+  const live = hit.isConnected ? hit
+    : (isCard && Array.from(document.querySelectorAll('.job-card')).find(b => b.getAttribute('onclick') === hit.getAttribute('onclick')));
+  playFx(live, isCard ? 'slot' : 'detent');
+});
+
+)MS_UI_10B";
+        s += R"MS_UI_11(function cycleUiScale() {
   const cur = String(uiCfg.uiScale || 'auto');
   const idx = SCALE_CYCLE.indexOf(cur);
   setUiScale(SCALE_CYCLE[(idx + 1) % SCALE_CYCLE.length]);
@@ -3017,6 +3248,12 @@ let peakTps = 0;
 const sparkHist = [];
 let pwrOn = true;
 let opsdcState = { enabled: true, alpha: 1.00, savedAlpha: 1.00 };
+let liveSlot0 = { loaded: false, name: '', alpha: 0.0, vram_mib: 0.0, savedAlpha: 1.0 };
+let slot0Busy = false;
+let slot0SliderTimer = null;
+let liveStudioUrl = 'http://127.0.0.1:4482';
+let studioOnline = false;
+let studioProbeInFlight = false;
 let demoDecensor = { loaded: true, enabled: false, map_name: 'nemochonk_decensor_map.safetensors', hotspots: 19, rank: 2, vram_kib: 240.0, strength_scale: 1.0, think_strength: 1.0, answer_strength: 1.2 };
 let decensorBusy = false;
 let slot2Pinned = false;
@@ -3057,8 +3294,7 @@ const DEMO_CLMS = [
 ];
 const DEMO_SPARK = [190,215,248,270,295,288,312,330,318,302,291,340,368,407,385,350,310,285,296,304,315,298,289,296,302,318,310,294,288,295,297,297];
 
-const LOCAL)MS_UI_3";
-        s += R"MS_UI_4(_PARALLEL = [
+const LOCAL_PARALLEL = [
   { id:'passive', name:'Passive Capture',   sub:'0 W · pi/IDE/CLI',     cost:'0 MiB · 0 €' },
   { id:'harvest', name:'Kurz-Harvest 90m',  sub:'GPU-IDLE-GUARD',       cost:'0 CU · idle' },
   { id:'triage',  name:'3-Lane Triage',     sub:'A/B/C CPU router',     cost:'CPU router' },
@@ -3248,7 +3484,8 @@ function toast(m, holdMs = 0) {
 }
 function lcToast(m, holdMs = 0) {
   const now = Date.now();
-  if (holdMs > 0) lcToastHoldUntil = now + holdMs;
+)MS_UI_11";
+        s += R"MS_UI_12(  if (holdMs > 0) lcToastHoldUntil = now + holdMs;
   else if (now < lcToastHoldUntil) return;
   const el = document.getElementById('lc-toast');
   if (el) el.textContent = m;
@@ -3378,7 +3615,7 @@ async function applyDecensorUpdate(payload) {
     const d = j.decensor || getDecensorState();
     const okm = d.enabled
       ? `DECENSOR ON (${Number(d.think_strength).toFixed(2)}/${Number(d.answer_strength).toFixed(2)} · ${Math.round(d.vram_kib)} KiB · prefix isolated)`
-      : 'DECENSOR OFF — Clean Base active (bit-exact zero-op)';
+      : 'Decensor off';
     toast(okm, 5000); setToast(okm, 5000);
     renderDecensorSwitch();
   } catch (e) {
@@ -3402,38 +3639,107 @@ function updateDecensorSliders() {
   applyDecensorUpdate({ enabled: (th > 0 || an > 0), think_strength: th, answer_strength: an });
 }
 
-function toggleOpsdcSlot0() {
-  if (!demoMode) return;
-  if (opsdcState.enabled && opsdcState.alpha > 0) {
-    opsdcState.savedAlpha = opsdcState.alpha;
-    opsdcState.enabled = false;
-    opsdcState.alpha = 0.0;
-  } else {
-    opsdcState.enabled = true;
-    opsdcState.alpha = opsdcState.savedAlpha > 0 ? opsdcState.savedAlpha : 1.0;
+async function applySlot0Update(payload, prevAlpha) {
+  if (slot0Busy) return;
+  slot0Busy = true;
+  try {
+    const resp = await fetch('/api/slot0', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok || !j.ok) {
+      if (typeof prevAlpha === 'number') liveSlot0.alpha = prevAlpha;
+      const em = resp.status === 409
+        ? 'Engine is busy. Try again.'
+        : `SLOT 0 update failed (HTTP ${resp.status}): ${j.error || 'error'}`;
+      toast(em, 5000); setToast(em, 5000);
+      renderSlotsAndShelves(); renderOpsdcControls();
+      return;
+    }
+    if (j.slot0) {
+      liveSlot0.loaded = !!j.slot0.loaded;
+      liveSlot0.name = j.slot0.name || '';
+      liveSlot0.alpha = Number(j.slot0.alpha || 0);
+      liveSlot0.vram_mib = Number(j.slot0.vram_mib || 0);
+      if (liveSlot0.alpha > 0.001) liveSlot0.savedAlpha = liveSlot0.alpha;
+    }
+    const okm = liveSlot0.alpha > 0.001
+      ? `Slot 0 on · ${liveSlot0.alpha.toFixed(2)}`
+      : 'SLOT 0 OPSDC OFF (α₀=0.00 · bit-exact Base parity)';
+    toast(okm, 5000); setToast(okm, 5000);
+    renderSlotsAndShelves(); renderOpsdcControls();
+  } catch (e) {
+    if (typeof prevAlpha === 'number') liveSlot0.alpha = prevAlpha;
+    toast('SLOT 0 request error: ' + e.message, 5000);
+    setToast('SLOT 0 request error: ' + e.message, 5000);
+    renderSlotsAndShelves(); renderOpsdcControls();
+  } finally {
+    slot0Busy = false;
   }
-  const msg = opsdcState.enabled
-    ? `SLOT 0 OPSDC ON (Typ S · 12.4 MiB · α₀=${opsdcState.alpha.toFixed(2)} · Concise low)`
-    : 'SLOT 0 OPSDC OFF (α₀=0.00 · Original Core_0 low verbosity)';
-  toast(msg, 5000); setToast(msg, 5000);
+}
+
+function toggleOpsdcSlot0() {
+  if (demoMode) {
+    if (opsdcState.enabled && opsdcState.alpha > 0) {
+      opsdcState.savedAlpha = opsdcState.alpha;
+      opsdcState.enabled = false;
+      opsdcState.alpha = 0.0;
+    } else {
+      opsdcState.enabled = true;
+      opsdcState.alpha = opsdcState.savedAlpha > 0 ? opsdcState.savedAlpha : 1.0;
+    }
+    const msg = opsdcState.enabled
+      ? `SLOT 0 OPSDC ON (Typ S · 12.4 MiB · α₀=${opsdcState.alpha.toFixed(2)} · Concise low)`
+      : 'SLOT 0 OPSDC OFF (α₀=0.00 · Original Core_0 low verbosity)';
+    toast(msg, 5000); setToast(msg, 5000);
+    renderSlotsAndShelves();
+    renderOpsdcControls();
+    return;
+  }
+  if (!liveSlot0.loaded) {
+    toast('No --lora-slot0 adapter loaded', 3500);
+    return;
+  }
+  const prev = liveSlot0.alpha;
+  const turningOff = prev > 0.001;
+  const nextAlpha = turningOff ? 0.0 : (liveSlot0.savedAlpha > 0.001 ? liveSlot0.savedAlpha : 1.0);
+  if (turningOff) liveSlot0.savedAlpha = prev;
+  liveSlot0.alpha = nextAlpha;
   renderSlotsAndShelves();
   renderOpsdcControls();
+  applySlot0Update({ enabled: !turningOff, alpha: nextAlpha }, prev);
 }
 
 function setOpsdcAlpha(val) {
-  if (!demoMode) return;
   const a = Math.min(1.15, Math.max(0.0, Number(val) || 0.0));
-  opsdcState.alpha = a;
-  opsdcState.enabled = a > 0.001;
-  if (opsdcState.enabled) opsdcState.savedAlpha = a;
+  if (demoMode) {
+    opsdcState.alpha = a;
+    opsdcState.enabled = a > 0.001;
+    if (opsdcState.enabled) opsdcState.savedAlpha = a;
+    renderSlotsAndShelves();
+    renderOpsdcControls();
+    return;
+  }
+  if (!liveSlot0.loaded) return;
+  const prev = liveSlot0.alpha;
+  liveSlot0.alpha = a;
+  if (a > 0.001) liveSlot0.savedAlpha = a;
   renderSlotsAndShelves();
   renderOpsdcControls();
+  if (slot0SliderTimer) clearTimeout(slot0SliderTimer);
+  slot0SliderTimer = setTimeout(() => {
+    slot0SliderTimer = null;
+    applySlot0Update({ alpha: a }, prev);
+  }, 120);
 }
 
 function renderOpsdcControls() {
-  const wired = demoMode;
-  const on = wired && opsdcState.enabled && opsdcState.alpha > 0.001;
-  const aStr = opsdcState.alpha.toFixed(2);
+  const wired = demoMode || liveSlot0.loaded;
+  const curAlpha = demoMode ? opsdcState.alpha : liveSlot0.alpha;
+  const on = wired && (demoMode ? (opsdcState.enabled && opsdcState.alpha > 0.001) : (liveSlot0.alpha > 0.001));
+  const aStr = curAlpha.toFixed(2);
   const tg = document.getElementById('set-opsdc-toggle');
   const trk = document.getElementById('set-opsdc-track');
   const st = document.getElementById('set-opsdc-state');
@@ -3443,20 +3749,22 @@ function renderOpsdcControls() {
   const lc = document.getElementById('lc-slot0-pill');
   if (tg) {
     tg.disabled = !wired;
-    tg.title = wired ? 'Toggle Slot 0 OPSDC demo preview' : 'Not wired to a live server route yet (preview available in ?demo=1)';
+    tg.title = wired
+      ? (demoMode ? 'Toggle Slot 0 OPSDC demo preview' : 'Toggle live Slot 0 OPSDC (/api/slot0)')
+      : 'No --lora-slot0 adapter loaded at startup';
   }
   if (trk) trk.className = 'tsw-track' + (on ? ' on' : '');
-  if (st) st.textContent = wired ? (on ? 'ON' : 'OFF') : 'CORE v6 · NOT WIRED';
+  if (st) st.textContent = wired ? (on ? 'ON' : 'OFF') : 'NO ADAPTER';
   if (sl) {
     sl.disabled = !wired;
-    if (sl !== document.activeElement) sl.value = String(Math.round(opsdcState.alpha * 100));
+    if (sl !== document.activeElement) sl.value = String(Math.round(curAlpha * 100));
   }
   if (vl) vl.textContent = wired ? aStr : '—';
   if (m2) {
     m2.style.display = on ? 'inline-block' : 'none';
-    m2.textContent = 'S0 α' + opsdcState.alpha.toFixed(1);
+    m2.textContent = 'S0 α' + curAlpha.toFixed(1);
   }
-  if (lc) lc.textContent = wired ? (on ? ('α₀ ' + aStr) : 'OFF') : 'NOT WIRED';
+  if (lc) lc.textContent = wired ? (on ? ('α₀ ' + aStr) : 'OFF') : 'NO ADAPTER';
 }
 
 function togglePwr() {
@@ -3488,7 +3796,27 @@ function toggleCircuitBreaker(el) {
   toast(cur, 5000);
 }
 function toggleTailLog() { tailExpanded = !tailExpanded; renderTab3(); }
-function openBundleModal() { document.getElementById('bundle-modal').classList.add('show'); }
+function updateBundleModalMeta() {
+  const el = document.getElementById('bundle-meta-chip');
+  if (!el) return;
+  if (demoMode) {
+    el.innerHTML = 'DEMO PREVIEW · FILE: <b>staging_ready.parquet</b> · 888 episodes · 84.2 MiB<br>SHA-256: <b class="g">9f4e2a8c71d0b5e3...4c18a9d2f7061b34</b><br>EST. COST: <b class="a">~18 CU</b> · REMAINING BALANCE: <b class="g">1,416 CU</b>';
+    return;
+  }
+  const stg = liveLiving && liveLiving.staging_status;
+  if (stg && (stg.gold_episodes != null || stg.parquet_mb != null || stg.file)) {
+    const parts = [];
+    if (stg.file) parts.push('FILE: <b>' + esc(stg.file) + '</b>');
+    if (stg.gold_episodes != null) parts.push(esc(String(stg.gold_episodes)) + ' episodes');
+    if (stg.parquet_mb != null) parts.push(esc(String(stg.parquet_mb)) + ' MiB');
+    let html = parts.join(' · ') || 'Staging bundle ready';
+    if (stg.sha256) html += '<br>SHA-256: <b class="g">' + esc(String(stg.sha256)) + '</b>';
+    el.innerHTML = html;
+  } else {
+    el.textContent = 'No staging bundle ready';
+  }
+}
+function openBundleModal() { updateBundleModalMeta(); document.getElementById('bundle-modal').classList.add('show'); }
 function closeBundleModal() { document.getElementById('bundle-modal').classList.remove('show'); }
 function toggleMtpHeal() {
   mtpHealedPreview = !mtpHealedPreview;
@@ -3501,7 +3829,8 @@ function toggleMtpHeal() {
 function setMode(m) {
   monMode = m === 'chat' ? 'chat' : 'monitor';
   document.getElementById('btn-mon').classList.toggle('active', monMode === 'monitor');
-  document.getElementById('btn-chat').classList.toggle('active', monMode === 'chat');
+)MS_UI_12";
+        s += R"MS_UI_13(  document.getElementById('btn-chat').classList.toggle('active', monMode === 'chat');
   document.getElementById('composer').classList.toggle('show', monMode === 'chat');
   renderSessionViews();
 }
@@ -3564,6 +3893,21 @@ function applyUiSnapshot(snap) {
   if (snap.clm_stats) liveClm = snap.clm_stats;
   if (snap.live_session) mergeLiveSession(snap.live_session);
   if (snap.config) liveConfig = snap.config;
+  const s0 = snap.slot0 || (snap.stats && snap.stats.slot0) || null;
+  if (s0 && typeof s0 === 'object' && !slot0Busy) {
+    liveSlot0.loaded = !!s0.loaded;
+    liveSlot0.name = s0.name || '';
+    liveSlot0.alpha = Number(s0.alpha || 0);
+    liveSlot0.vram_mib = Number(s0.vram_mib || 0);
+    if (liveSlot0.alpha > 0.001) liveSlot0.savedAlpha = liveSlot0.alpha;
+  }
+  const sUrl = (liveConfig && liveConfig.boot && liveConfig.boot.studio_url) ||
+               (liveHealth && liveHealth.studio_url) || '';
+  if (sUrl && sUrl !== liveStudioUrl) {
+    liveStudioUrl = sUrl;
+    const slink = document.getElementById('top-studio-link');
+    if (slink) slink.href = liveStudioUrl;
+  }
   if (snap.ledger) liveLedger = snap.ledger;
   if (snap.gpu_telemetry) liveGpu = snap.gpu_telemetry;
   if (snap.living_core_summary) {
@@ -3686,19 +4030,21 @@ async function pollOnce() {
     return;
   } catch (_) {
     // Graceful fallback for legacy mock servers that only expose individual endpoints.
-    const [hRes, sRes, cRes, lsRes, lcRes] = await Promise.allSettled([
+    const [hRes, sRes, cRes, lsRes, lcRes, s0Res] = await Promise.allSettled([
       fetchJson('/health'),
       fetchJson('/api/stats'),
       fetchJson('/v1/clm/stats'),
       fetchJson('/api/live-session'),
-      fetchJson('/v1/living-core/status')
+      fetchJson('/v1/living-core/status'),
+      fetchJson('/api/slot0')
     ]);
     applyUiSnapshot({
       health: hRes.status === 'fulfilled' ? hRes.value : null,
       stats: sRes.status === 'fulfilled' ? sRes.value : null,
       clm_stats: cRes.status === 'fulfilled' ? cRes.value : null,
       live_session: lsRes.status === 'fulfilled' ? lsRes.value : null,
-      living_core_summary: lcRes.status === 'fulfilled' ? lcRes.value : null
+      living_core_summary: lcRes.status === 'fulfilled' ? lcRes.value : null,
+      slot0: (s0Res.status === 'fulfilled' && s0Res.value && s0Res.value.slot0) ? s0Res.value.slot0 : null
     });
     const isBusy = !!(liveStats && liveStats.busy) || !!(liveSession && liveSession.active) || chatStreaming;
     schedulePoll(isBusy ? 500 : 1400);
@@ -3776,8 +4122,7 @@ function ledBar10(pct) {
     `<i class="${i < n ? (i >= 8 ? 'r' : (i >= 6 ? 'a' : 'g')) : ''}"></i>`).join('');
 }
 
-function renderGpuTelemetry() {)MS_UI_4";
-        s += R"MS_UI_5(
+function renderGpuTelemetry() {
   const g = demoMode
     ? { available:true, source:'adl_bridge', gpu_name:'RX 7900 XTX', gpu_util_pct:92, mem_util_pct:64, sclk_mhz:2480, mclk_mhz:1250, power_w:318, temp_edge_c:61, temp_hotspot_c:78, temp_vram_c:74, fan_rpm:1840, fan_pct:54, duty_busy_pct:92 }
     : (liveGpu || { available:false, source:'duty_est', duty_busy_pct:(liveStats && liveStats.busy ? 100 : 0) });
@@ -3787,7 +4132,7 @@ function renderGpuTelemetry() {)MS_UI_4";
   const main1 = document.getElementById('gpu-main-1');
   const sub1 = document.getElementById('gpu-sub-1');
   const isHot = g.available && (Math.max(Number(g.temp_edge_c||0), Number(g.temp_hotspot_c||0)) >= 80 || Number(g.power_w||0) >= 350);
-  if (led1) led1.innerHTML = ledBar10(util);
+  if (led1) setHtml(led1, ledBar10(util));
   if (src1) {
     const rawSrc = String(g.source || 'hw');
     src1.textContent = g.available ? (rawSrc === 'adl_bridge' ? 'ADL' : rawSrc.replace('_bridge','').toUpperCase().slice(0,6)) : 'DUTY';
@@ -3802,7 +4147,7 @@ function renderGpuTelemetry() {)MS_UI_4";
   if (sub1) {
     const subTxt = g.available
       ? `${g.sclk_mhz||0} MHz · ${Math.round(g.temp_edge_c||0)}/${Math.round(g.temp_hotspot_c||0)}°C · Fan ${Math.round(g.fan_pct||0)}%`
-      : 'No HW sensor (run win_gpu_telemetry_bridge.py)';
+      : 'No HW sensor (auto-started via start_megaslot.ps1)';
     sub1.textContent = subTxt;
     sub1.title = subTxt;
   }
@@ -3812,13 +4157,14 @@ function renderGpuTelemetry() {)MS_UI_4";
     srcEl.className = g.available ? 'g' : 'muted';
   }
   const led2 = document.getElementById('gpu-led-2');
-  if (led2) led2.innerHTML = ledBar10(util);
+  if (led2) setHtml(led2, ledBar10(util));
   const uEl = document.getElementById('m2-gpu-util');
   if (uEl) uEl.textContent = Math.round(util) + '%';
   const clkEl = document.getElementById('m2-gpu-clk');
   if (clkEl) clkEl.textContent = g.available ? `${g.sclk_mhz||0} / ${g.mclk_mhz||0} MHz` : '— / — MHz';
   const pwrEl = document.getElementById('m2-gpu-pwr');
-  if (pwrEl) pwrEl.textContent = g.available ? `${Number(g.power_w||0).toFixed(0)} W` : '— W';
+)MS_UI_13";
+        s += R"MS_UI_14(  if (pwrEl) pwrEl.textContent = g.available ? `${Number(g.power_w||0).toFixed(0)} W` : '— W';
   const fanEl = document.getElementById('m2-gpu-fan');
   if (fanEl) fanEl.textContent = g.available ? `${Math.round(g.fan_pct||0)}% (${g.fan_rpm||0})` : '— %';
   const tmpEl = document.getElementById('m2-gpu-temp');
@@ -3857,7 +4203,7 @@ function renderCircuitBreakers() {
     const st = stObj.status || 'ok';
     btn.className = 'cb-pill' + (st === 'alert' ? ' trip' : (st === 'warn' ? ' warn' : ''));
     const ledCls = st === 'alert' ? 'r' : (st === 'warn' ? 'a' : 'g');
-    btn.innerHTML = `<span class="led ${ledCls}"></span>${key} ${st.toUpperCase()}`;
+    setHtml(btn, `<span class="led ${ledCls}"></span>${key} ${st.toUpperCase()}`);
     btn.title = key + ': ' + (stObj.detail || st);
   });
 }
@@ -3878,26 +4224,29 @@ function renderSlotsAndShelves() {
   const slot2Target = pinnedName || (shelfItems[0] ? shelfItems[0].name : '');
   const slot2Name = demoMode ? 'Software + Agentic' : (slot2Target || 'Empty / Auto');
   const slot2Sub = demoMode ? 'Typ S/S+ · 9.2 MiB @ 3b · 0µs' : (pinnedName ? 'pinned runtime LoRA' : (shelfItems[0] ? 'standby runtime LoRA' : 'no extra LoRAs'));
-  const s0On = demoMode && opsdcState.enabled && opsdcState.alpha > 0.001;
-  const slot0Html = demoMode
-    ? `<div class="slot0-bar ${s0On ? '' : 'off'}" id="slot0-opsdc-bar" onclick="toggleOpsdcSlot0()" title="Slot 0 OPSDC (Typ S · 12.4 MiB BF16 · Reversible α₀ ∈ [0.00, 1.15]) — Concise low thinking (demo preview)">
+  const s0Wired = demoMode || liveSlot0.loaded;
+  const s0Alpha = demoMode ? opsdcState.alpha : liveSlot0.alpha;
+  const s0On = s0Wired && (demoMode ? (opsdcState.enabled && opsdcState.alpha > 0.001) : (liveSlot0.alpha > 0.001));
+  const s0Sub = demoMode ? '12.4M BF16 · Concise low' : `${liveSlot0.name || 'opsdc'} · ${liveSlot0.vram_mib.toFixed(1)}M`;
+  const slot0Html = s0Wired
+    ? `<div class="slot0-bar ${s0On ? '' : 'off'}" id="slot0-opsdc-bar" onclick="toggleOpsdcSlot0()" title="Slot 0 OPSDC (Reversible α₀ ∈ [0.00, 1.15]) — click to toggle via /api/slot0">
       <span style="display:flex;align-items:center;gap:5px;font-weight:700">
         <span class="led ${s0On ? 'b' : ''}"></span>
         <span>SLOT 0 · OPSDC [S]</span>
-        <span style="font-size:7px;opacity:0.82;font-weight:400">12.4M BF16 · Concise low</span>
+        <span style="font-size:7px;opacity:0.82;font-weight:400">${esc(s0Sub)}</span>
       </span>
-      <span class="slot0-chip">${s0On ? ('ON · α₀=' + opsdcState.alpha.toFixed(2)) : 'OFF · α₀=0.00'}</span>
+      <span class="slot0-chip">${s0On ? ('ON · α₀=' + s0Alpha.toFixed(2)) : 'OFF · α₀=0.00'}</span>
     </div>`
-    : `<div class="slot0-bar off readonly" id="slot0-opsdc-bar" title="Slot 0 OPSDC is not wired to a live server route yet (interactive preview available in ?demo=1)">
+    : `<div class="slot0-bar off readonly" id="slot0-opsdc-bar" title="No --lora-slot0 adapter loaded at startup">
       <span style="display:flex;align-items:center;gap:5px;font-weight:700">
         <span class="led"></span>
         <span>SLOT 0 · OPSDC [S]</span>
-        <span style="font-size:7px;opacity:0.75;font-weight:400">Core v6 slot · read-only</span>
+        <span style="font-size:7px;opacity:0.75;font-weight:400">No --lora-slot0 loaded</span>
       </span>
-      <span class="slot0-chip">CORE v6 · NOT WIRED</span>
+      <span class="slot0-chip">NO ADAPTER</span>
     </div>`;
 
-  document.getElementById('console-slots').innerHTML = `
+  setHtml(document.getElementById('console-slots'), `
     ${slot0Html}
     <div class="slots-grid">
       <div class="cart-slot">
@@ -3930,9 +4279,9 @@ function renderSlotsAndShelves() {
         </div>
         ${goldPins()}
       </div>
-    </div>`;
+    </div>`);
 
-  document.getElementById('m2-slots').innerHTML = `
+  setHtml(document.getElementById('m2-slots'), `
     <div class="slot-pill">
       <div class="sp-hd"><span>SLOT 1 [S]</span><span style="color:#1e7342">● ${activeLora || demoMode ? 'ACTIVE' : 'BASE'}</span></div>
       <div class="sp-label" style="background:#2e5ea8">${esc(slot1Name)}</div>
@@ -3942,9 +4291,9 @@ function renderSlotsAndShelves() {
       <div class="sp-hd"><span>SLOT 2 [S/S+]</span><span style="color:#9a6209">● ${slot2Pinned?'PINNED':'0µs SWAP'}</span></div>
       <div class="sp-label" style="background:${demoMode||shelfItems[0]?'#2b8a56':'#3c434d'}">${esc(slot2Name)}</div>
       <div class="sp-foot"><span>${esc(slot2Sub)}</span><button class="pin-toggle ${slot2Pinned?'on':''}" style="padding:1px 4px;font-size:6.5px" onclick="togglePin()">${slot2Pinned?'PINNED':'PIN'}</button></div>
-    </div>`;
+    </div>`);
 
-  document.getElementById('shelf-list').innerHTML = (shelfItems.length > 0
+  setHtml(document.getElementById('shelf-list'), (shelfItems.length > 0
     ? shelfItems.map(c => `
       <div class="shelf-cart">
         <div style="border:2px solid #222;background:${c.color};padding:2px;display:grid;place-items:center">${iconSvg(c.icon,c.color,20)}</div>
@@ -3952,11 +4301,11 @@ function renderSlotsAndShelves() {
         <div class="sc-col"><span class="state-chip ${c.state==='AUTO'?'auto':''}"><span class="led ${c.state==='AUTO'?'b':''}"></span>${c.state}</span>${c.hits?`<span class="hit-ct">${c.hits} hits</span>`:''}</div>
       </div>`).join('')
     : '<div style="padding:8px;font-size:8px;color:#d8be96;text-align:center">No standby runtime LoRAs loaded</div>'
-  ) + '<div class="wood-ledge"><div class="ledge-bracket"></div><div class="ledge-bracket"></div></div>';
+  ) + '<div class="wood-ledge"><div class="ledge-bracket"></div><div class="ledge-bracket"></div></div>');
 
-  document.getElementById('m2-rail-carts').innerHTML = shelfItems.length > 0
+  setHtml(document.getElementById('m2-rail-carts'), shelfItems.length > 0
     ? shelfItems.map(c => `<div class="sr-cart"><div class="sr-bar" style="background:${c.color}"></div><div style="min-width:0"><div class="sr-name">${esc(c.name)}</div><div class="sr-meta"><span>${esc(c.tier ? c.tier.split('·')[0].trim() : (c.mb?c.mb+'M':'LoRA'))}</span><span class="sr-tag">${c.state}</span></div></div></div>`).join('')
-    : '<div style="font-size:7.5px;color:#d8be96;padding:4px">No standby LoRAs</div>';
+    : '<div style="font-size:7.5px;color:#d8be96;padding:4px">No standby LoRAs</div>');
 
   // MemCards from liveLiving.memcard_status or demo
   const mcData = demoMode
@@ -3964,15 +4313,41 @@ function renderSlotsAndShelves() {
     : ((liveLiving && liveLiving.memcard_status && Array.isArray(liveLiving.memcard_status.cards))
         ? liveLiving.memcard_status.cards.map((c,i) => ({name:c.name||('card-'+i), status:c.status||'READY', seated:i<2, bay:c.tier||'DDR5'}))
         : []);
-  document.getElementById('console-mems').innerHTML = mcData.length > 0
+  setHtml(document.getElementById('console-mems'), mcData.length > 0
     ? mcData.slice(0,2).map((m,i) => `<div class="mem-slot"><div class="mem-sub"><span>MEM-${i+1}</span><span class="led g"></span></div><div class="mem-plugged"><span>${esc(m.name)}</span><span style="font-size:7px;color:#2b8a56">${esc(m.status)}</span></div></div>`).join('')
-    : '<div class="mem-slot"><div class="mem-sub"><span>MEM-1</span><span class="led"></span></div><div class="mem-plugged"><span>None</span><span style="font-size:7px;color:#555">IDLE</span></div></div><div class="mem-slot"><div class="mem-sub"><span>MEM-2</span><span class="led"></span></div><div class="mem-plugged"><span>None</span><span style="font-size:7px;color:#555">IDLE</span></div></div>';
-  document.getElementById('mem-shelf-list').innerHTML = mcData.length > 0
+    : '<div class="mem-slot"><div class="mem-sub"><span>MEM-1</span><span class="led"></span></div><div class="mem-plugged"><span>None</span><span style="font-size:7px;color:#555">IDLE</span></div></div><div class="mem-slot"><div class="mem-sub"><span>MEM-2</span><span class="led"></span></div><div class="mem-plugged"><span>None</span><span style="font-size:7px;color:#555">IDLE</span></div></div>');
+  setHtml(document.getElementById('mem-shelf-list'), mcData.length > 0
     ? mcData.map(m => `<div class="mem-card-chip ${m.seated?'active':''}"><svg class="px" width="16" height="19" viewBox="0 0 8 10"><rect x="0" y="0" width="8" height="10" fill="#3a3d45"/><rect x="1" y="1" width="6" height="5" fill="${m.seated?'#2b8a56':'#7a7d85'}"/><rect x="2" y="7" width="1" height="2" fill="#e0b341"/><rect x="4" y="7" width="1" height="2" fill="#e0b341"/><rect x="6" y="7" width="1" height="2" fill="#e0b341"/></svg><div><div class="t">${esc(m.name)}</div><div class="s">0 MiB · ${esc(m.bay)}</div></div><span class="mem-hit ${m.seated?'on':''}">${esc(m.status)}</span></div>`).join('')
-    : '<div style="padding:6px;font-size:7.8px;color:#d8be96;text-align:center">memcard_status.json not mounted</div>';
+    : '<div style="padding:6px;font-size:7.8px;color:#d8be96;text-align:center">No memory cards</div>');
+  const m2RailMems = document.getElementById('m2-rail-mems');
+  if (m2RailMems) {
+    setHtml(m2RailMems, mcData.length > 0
+      ? mcData.slice(0,2).map(m => `<div class="sr-mem"><span style="font-weight:700">${esc(m.name)}</span><span style="font-size:7.5px;font-weight:700;color:${m.seated?'#2b8a56':'#3d4047'}">${esc(m.status)}</span></div>`).join('')
+      : '<div class="sr-mem"><span style="color:#666">No memory cards</span><span>—</span></div>');
+  }
+  const m2MemMini = document.getElementById('m2-mem-mini');
+  if (m2MemMini) {
+    setHtml(m2MemMini, (mcData.length > 0
+      ? mcData.slice(0,2).map((m,i) => `<div class="mm-row"><span>MEM-${i+1} · ${esc(m.name)}</span><b>${esc(m.status)}</b></div>`).join('')
+      : '<div class="mm-row"><span>MEM-1</span><b>—</b></div><div class="mm-row"><span>MEM-2</span><b>—</b></div>')
+      + '<div style="display:flex;justify-content:space-between;font-size:7px;color:#8f9ea8;padding:0 2px"><span>MEMCARD V2.5 CPU</span><span>0M</span></div>');
+  }
+  const lcMemCards = document.getElementById('lc-mem-cards');
+  if (lcMemCards) {
+    if (demoMode) {
+      setHtml(lcMemCards, '<div class="mc-tile"><div class="n"><span>dev_docs</span><span class="led g"></span></div><div class="v">46</div><div class="s">BM25F+Lock · 12ms</div></div>' +
+        '<div class="mc-tile"><div class="n"><span>wiki_50k</span><span class="led b"></span></div><div class="v">50K</div><div class="s">NVMe-mmap · 0M</div></div>' +
+        '<div class="mc-tile"><div class="n"><span>user_rules</span><span class="led g"></span></div><div class="v">38</div><div class="s">Diff-BAN Warn</div></div>');
+    } else if (mcData.length > 0) {
+      setHtml(lcMemCards, mcData.slice(0,3).map(m => `<div class="mc-tile"><div class="n"><span>${esc(m.name)}</span><span class="led ${m.seated?'g':'b'}"></span></div><div class="v">${esc(m.status)}</div><div class="s">${esc(m.bay)}</div></div>`).join(''));
+    } else {
+      setHtml(lcMemCards, '<div style="grid-column:1/-1;font-size:7.5px;color:#8fa19b;padding:4px;text-align:center">No memory cards</div>');
+    }
+  }
 
   // CLM Turbo Lager
-  const clmHits = liveClm ? Number(liveClm.clm_draft_hits || 0) : 0;
+)MS_UI_14";
+        s += R"MS_UI_14B(  const clmHits = liveClm ? Number(liveClm.clm_draft_hits || 0) : 0;
   const clmAcc = liveClm ? Number(liveClm.clm_draft_accepts || 0) : 0;
   const clmPct = clmHits > 0 ? ((clmAcc / clmHits) * 100).toFixed(0) + '%' : '—';
   const clmList = demoMode
@@ -3980,12 +4355,12 @@ function renderSlotsAndShelves() {
     : (liveClm && liveClm.enabled
         ? [{ id:'live-t1', name:(liveClm.clm_path||'tier1.clm').split(/[\\/]/).pop(), hit:clmPct, sub:'T1: '+fmtTok(liveClm.tier1_entries||0)+' · T2: '+fmtTok(liveClm.tier2_entries||0), active:true }]
         : []);
-  document.getElementById('turbo-lager-list').innerHTML = clmList.length > 0
+  setHtml(document.getElementById('turbo-lager-list'), clmList.length > 0
     ? clmList.map(ch => `<div class="clm-item ${ch.active||demoMode?'active':''}"><svg class="px" width="22" height="18" viewBox="0 0 12 10"><rect x="1" y="1" width="10" height="8" fill="#181b20"/><rect x="2" y="2" width="8" height="4" fill="#2b8a56"/><rect x="3" y="3" width="6" height="1" fill="#f2c14e"/><rect x="2" y="7" width="2" height="1" fill="#e0b341"/><rect x="5" y="7" width="2" height="1" fill="#e0b341"/><rect x="8" y="7" width="2" height="1" fill="#e0b341"/></svg><div><div class="clm-name">${esc(ch.name)}</div><div class="clm-sub">${esc(ch.sub || 'AUTO-MATCH')}</div></div><div class="clm-rate">HIT ${esc(ch.hit)}</div></div>`).join('')
-    : '<div style="padding:6px;font-size:7.8px;color:#b7c2be;text-align:center">CLM sidecar disabled</div>';
-  document.getElementById('m2-rail-clms').innerHTML = clmList.length > 0
+    : '<div style="padding:6px;font-size:7.8px;color:#b7c2be;text-align:center">CLM sidecar disabled</div>');
+  setHtml(document.getElementById('m2-rail-clms'), clmList.length > 0
     ? clmList.map(ch => `<div class="sr-clm active"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ch.name)}</span><b>${esc(ch.hit)}</b></div>`).join('')
-    : '<div style="font-size:7.5px;color:#b7c2be;padding:4px">CLM off</div>';
+    : '<div style="font-size:7.5px;color:#b7c2be;padding:4px">CLM off</div>');
 }
 
 function renderCoreAndTelemetry() {
@@ -3998,7 +4373,8 @@ function renderCoreAndTelemetry() {
   const vramUsedGib = demoMode ? 20.97 : (s && s.vram ? (s.vram.used_mib / 1024) : 0);
   const vramTotGib = demoMode ? 23.30 : (s && s.vram ? (s.vram.total_mib / 1024) : 0);
   const vramRatio = vramTotGib > 0 ? (vramUsedGib / vramTotGib) : 0;
-  const seqLen = demoMode ? 43600 : (s && s.context ? Number(s.context.seq_len || 0) : 0);
+)MS_UI_14B";
+        s += R"MS_UI_15(  const seqLen = demoMode ? 43600 : (s && s.context ? Number(s.context.seq_len || 0) : 0);
   const maxCtx = demoMode ? 262144 : (s && s.context ? Number(s.context.max_context || 0) : 0);
   const ctxPct = maxCtx > 0 ? ((seqLen / maxCtx) * 100) : 0;
 
@@ -4017,6 +4393,8 @@ function renderCoreAndTelemetry() {
   document.getElementById('top-core-led').className = 'led ' + (s || h || demoMode ? 'g' : 'r');
   document.getElementById('top-core-txt').textContent = 'CORE: ' + (modelId.length > 22 ? modelId.slice(0,22) : modelId);
   document.getElementById('top-vram-pill').textContent = vramTotGib > 0 ? `${vramUsedGib.toFixed(2)}/${vramTotGib.toFixed(2)} GiB` : '— / — GiB';
+  // TURBO BAY is the only live decode tok/s readout on the CONSOLE tab.
+  const genLbl = curTab === 'console' ? 'GENERATING' : `GENERATING ${tps.toFixed(1)} t/s`;
   const genPill = document.getElementById('top-gen-pill');
   const genLed = document.getElementById('top-gen-led');
   const genTxt = document.getElementById('top-gen-txt');
@@ -4024,7 +4402,7 @@ function renderCoreAndTelemetry() {
   genLed.className = 'led ' + (isPrefill ? 'a' : (busy ? 'g' : ''));
   genTxt.textContent = isPrefill
     ? (prePct > 0 ? `PREFILLING ${prePct.toFixed(0)}%` : 'PREFILLING')
-    : (busy ? `GENERATING ${tps.toFixed(1)} t/s` : 'IDLE');
+    : (busy ? genLbl : 'IDLE');
 
   // Core bay
   document.getElementById('core-model-name').textContent = modelId;
@@ -4038,8 +4416,8 @@ function renderCoreAndTelemetry() {
   document.getElementById('core-vram-left').textContent = demoMode ? 'Core 19.81 + Cart 0.03' : moeVramLbl;
   document.getElementById('core-vram-right').textContent = maxCtx ? `Ctx ${fmtTok(seqLen)}/${fmtTok(maxCtx)}` : '—';
   const vFill = Math.round(Math.min(1, vramRatio) * 20);
-  document.getElementById('vram-seg').innerHTML = Array.from({length:20}, (_,i) => `<div class="seg ${i < vFill ? (i >= 18 ? 'on-r' : (i >= 15 ? 'on-a' : 'on-g')) : ''}"></div>`).join('');
-  document.getElementById('m2-vram-seg').innerHTML = Array.from({length:20}, (_,i) => `<div class="ms ${i < vFill ? (i >= 17 ? 'g' : 'c') : ''}"></div>`).join('');
+  setHtml(document.getElementById('vram-seg'), Array.from({length:20}, (_,i) => `<div class="seg ${i < vFill ? (i >= 18 ? 'on-r' : (i >= 15 ? 'on-a' : 'on-g')) : ''}"></div>`).join(''));
+  setHtml(document.getElementById('m2-vram-seg'), Array.from({length:20}, (_,i) => `<div class="ms ${i < vFill ? (i >= 17 ? 'g' : 'c') : ''}"></div>`).join(''));
 
   // Turbo Bay
   document.getElementById('turbo-title-txt').textContent = demoMode ? 'FastMTP-v6 + 1.5M LoRA' : ('Drafter: ' + drafter);
@@ -4050,7 +4428,7 @@ function renderCoreAndTelemetry() {
   document.getElementById('acc-txt').textContent = specPct > 0 ? `ACCEPT ${specPct.toFixed(1)}%` : 'ACCEPT —';
   document.getElementById('turbo-breakdown').textContent = demoMode ? 'MTP 66% · .clm 91%' : (s && s.totals ? `Steps ${s.totals.spec_steps} · Out ${fmtTok(s.totals.output_tokens)}` : 'MTP — · .clm —');
   const sFill = isPrefill ? 0 : Math.round(Math.min(1, tps / Math.max(peak, 250)) * 22);
-  document.getElementById('speed-seg').innerHTML = Array.from({length:22}, (_,i) => `<div class="seg ${i < sFill ? (i >= 17 ? 'on-r' : (i >= 12 ? 'on-a' : 'on-g')) : ''}"></div>`).join('');
+  setHtml(document.getElementById('speed-seg'), Array.from({length:22}, (_,i) => `<div class="seg ${i < sFill ? (i >= 17 ? 'on-r' : (i >= 12 ? 'on-a' : 'on-g')) : ''}"></div>`).join(''));
 
   // Telemetry Bar
   const promptTok = demoMode ? 42600 : Number((curTurn && curTurn.prompt_tokens) || act.prompt_tokens || 0);
@@ -4075,8 +4453,9 @@ function renderCoreAndTelemetry() {
   document.getElementById('tm-tok-sub').textContent = `Context: ${fmtTok(seqLen)} / ${maxCtx ? fmtTok(maxCtx) : '—'}`;
   document.getElementById('tm-dec-state').className = isPrefill ? 'a' : (busy ? 'g' : 'muted');
   document.getElementById('tm-dec-state').textContent = isPrefill ? '● PREFILLING' : (busy ? '● GENERATING' : '● IDLE');
-  document.getElementById('tele-spd').textContent = isPrefill ? '—' : (tps.toFixed(1) + ' tok/s');
-  document.getElementById('tm-drafter').textContent = drafter;
+  const specSteps = demoMode ? 338 : Number((s && s.totals && s.totals.spec_steps) || 0);
+  const meanK = demoMode ? 2.84 : (specSteps > 0 ? Number(s.totals.spec_verified || 0) / specSteps : 0);
+  document.getElementById('tele-spec-sub').textContent = `Drafter ${drafter} · Mean k ${meanK > 0 ? meanK.toFixed(2) : '—'} · Steps ${fmtTok(specSteps)}`;
   document.getElementById('tele-acc').textContent = specPct > 0 ? `Accept ${specPct.toFixed(1)}%` : 'Accept —';
   document.getElementById('tm-vram-main').textContent = vramTotGib > 0 ? `${vramUsedGib.toFixed(2)} / ${vramTotGib.toFixed(2)} GiB` : '— / — GiB';
   document.getElementById('tm-vram-sub').textContent = s && s.prefix_ring ? `Prefix Ring ${s.prefix_ring.kv_live}/${s.prefix_ring.kv_slots} slots` : (demoMode ? '19.81 Core + 0.03 Carts + 1.13 KV' : 'Waiting for /api/stats');
@@ -4096,6 +4475,8 @@ function renderCoreAndTelemetry() {
     : `${tps.toFixed(1)} <span style="font-size:9.5px;color:#93a39d">tok/s</span>`;
   document.getElementById('m2-rail-peak').textContent = peak.toFixed(1);
   document.getElementById('rail-acc').textContent = specPct > 0 ? specPct.toFixed(1)+'%' : '—';
+  const tcEl = document.getElementById('rail-turbo-chip');
+  if (tcEl) tcEl.textContent = demoMode ? 'FastMTP-v6 + 1.5M' : drafter;
   document.getElementById('rail-clm').textContent = demoMode ? 'megaslot-cpp.clm' : (liveClm && liveClm.enabled ? 'ACTIVE' : 'OFF');
   document.getElementById('m2-pre-tps').textContent = preTps > 0 ? Math.round(preTps).toLocaleString()+' tok/s' : '—';
   document.getElementById('m2-ttft').textContent = isPrefill
@@ -4111,19 +4492,36 @@ function renderCoreAndTelemetry() {
   document.getElementById('m2-ctx-bar-th').style.width = Math.min(100, maxCtx > 0 ? (thinkTok / maxCtx * 100) : 0).toFixed(2) + '%';
   document.getElementById('m2-ctx-bar-an').style.width = Math.min(100, maxCtx > 0 ? (ansTok / maxCtx * 100) : 0).toFixed(2) + '%';
   document.getElementById('m2-vram-txt').textContent = vramTotGib > 0 ? `${vramUsedGib.toFixed(2)} / ${vramTotGib.toFixed(2)} GiB` : '— / — GiB';
+  const m2vc = document.getElementById('m2-v-core');
+  const m2vca = document.getElementById('m2-v-cart');
+  const m2vk = document.getElementById('m2-v-kv');
+  const m2vbr = document.getElementById('m2-vram-breakdown');
+  if (demoMode) {
+    if (m2vc) m2vc.style.width = '85%';
+    if (m2vca) m2vca.style.width = '0.8%';
+    if (m2vk) m2vk.style.width = '4.8%';
+    if (m2vbr) m2vbr.innerHTML = '<span>19.81 Core</span><span>0.03 Carts</span><span>1.13 KV</span>';
+  } else {
+    if (m2vc) m2vc.style.width = (vramTotGib > 0 ? Math.min(100, vramRatio * 100).toFixed(1) : '0') + '%';
+    if (m2vca) m2vca.style.width = '0%';
+    if (m2vk) m2vk.style.width = '0%';
+    const mv = (s && s.moe_cache && s.moe_cache.vram_mib != null) ? (Number(s.moe_cache.vram_mib) / 1024).toFixed(2) + ' GiB MoE' : '';
+    if (m2vbr) m2vbr.innerHTML = mv ? `<span>${esc(mv)}</span>` : '';
+  }
 
   const spBars = demoMode ? DEMO_SPARK : sparkHist;
-  const spMax = Math.max(100, ...spBars);
+)MS_UI_15";
+        s += R"MS_UI_15B(  const spMax = Math.max(100, ...spBars);
   if (spBars.length > 0) {
     const padded = spBars.length >= 32 ? spBars.slice(-32) : Array(32 - spBars.length).fill(0).concat(spBars);
-    document.getElementById('sparkline').innerHTML = padded.map(v => {
+    setHtml(document.getElementById('sparkline'), padded.map(v => {
       if (v <= 0) return '<div class="s-bar" style="height:4%;background:#1e242c"></div>';
       const h = Math.max(12, Math.round((v / spMax) * 100));
       const cls = v >= spMax * 0.92 ? 'pk' : (v >= spMax * 0.7 ? 'hi' : '');
       return `<div class="s-bar ${cls}" style="height:${h}%"></div>`;
-    }).join('');
+    }).join(''));
   } else {
-    document.getElementById('sparkline').innerHTML = '<div style="margin:auto;font-size:7.5px;color:#7e8f89">No decode samples yet</div>';
+    setHtml(document.getElementById('sparkline'), '<div style="margin:auto;font-size:7.5px;color:#7e8f89">No decode samples yet</div>');
   }
 
   // Router trace
@@ -4133,13 +4531,19 @@ function renderCoreAndTelemetry() {
        {ts_str:'10:01:46',tag:'PREFIX',detail:'38.4K/42.6K hit',metric:'90.1%',status:'ok'},
        {ts_str:'10:01:47',tag:'DONE',detail:'pi 960t (stop)',metric:'296.8 t/s',status:'ok'}]
     : ((liveSession && Array.isArray(liveSession.router_trace)) ? liveSession.router_trace.slice(0, 10) : []);
-  document.getElementById('route-log').innerHTML = traces.length > 0
+  setHtml(document.getElementById('route-log'), traces.length > 0
     ? traces.map(r => `<div class="rl-row ${r.status==='warn'||r.status==='alert'?'a':(r.status==='info'?'b':'')}"><span class="rl-ts">${esc(r.ts_str||'')}</span><span>${esc(r.tag)} · ${esc(r.detail)}</span><span class="rl-tag">${esc(r.metric||'')}</span></div>`).join('')
-    : '<div style="font-size:8px;color:#7e8f89;padding:6px">Waiting for live router events...</div>';
+    : '<div style="font-size:8px;color:#7e8f89;padding:6px">No activity yet</div>');
   document.getElementById('m2-trace-seq').textContent = liveSession ? ('SEQ #' + (liveSession.latest_seq || 0)) : 'LIVE';
+  const m2t = document.getElementById('m2-toast');
+  if (m2t) {
+    m2t.textContent = demoMode
+      ? 'DEMO PREVIEW · Watching pi session #42'
+      : (curTurn ? `Watching ${curTurn.client || 'session'} #${curTurn.seq || 0}` : 'Waiting for a session');
+  }
 
   if (liveHealth || liveStats) {
-    toast((demoMode ? 'DEMO PREVIEW · ' : 'LIVE · ') + `${modelId} · ${backend.toUpperCase()} · ${busy ? 'GENERATING '+tps.toFixed(1)+' t/s' : 'IDLE'} · /health OK`);
+    toast((demoMode ? 'DEMO PREVIEW · ' : 'LIVE · ') + `${modelId} · ${backend.toUpperCase()} · ${busy ? genLbl : 'IDLE'} · /health OK`);
   }
 }
 
@@ -4152,8 +4556,26 @@ function blkToggleHtml(bkey, text, extraCls, detKey) {
   return `<button type="button" class="blk-toggle-btn ${extraCls||''} ${exp?'expanded':''}" data-bkey="${esc(bkey)}" ${detKey?`data-tkey="${esc(detKey)}"`:''} data-force-show="${forceShow}" style="display:${disp}">${esc(lbl)}</button>`;
 }
 
+// Compact (CONSOLE tab) variants omit decode tok/s: TURBO BAY already shows it.
+function turnTokTotal(turn) { return (Number(turn.reasoning_tokens)||0) + (Number(turn.answer_tokens)||0); }
+function turnBadgeText(turn, compact) {
+  const pre = turn.active && turn.phase === 'prefill';
+  const preTps = Math.round(Number(turn.live_prefill_tps) || 0);
+  const pct = (Number(turn.prefill_pct) || 0).toFixed(0);
+  const phase = (turn.phase||'idle').toUpperCase();
+  if (!compact) return pre ? `PREFILL · ${preTps} tok/s (${pct}%)` : `${phase} · ${(Number(turn.live_decode_tps)||0).toFixed(1)} tok/s`;
+  const eta = Number(turn.prefill_eta_s) || 0;
+  if (pre) return `PREFILL · ${preTps} tok/s · ${pct}%${eta > 0 ? ` · ETA ${eta.toFixed(1)}s` : ''}`;
+  return `${turn.active ? 'DECODING' : phase} · ${turnTokTotal(turn)}t`;
+}
+function turnFootText(turn, compact) {
+  if (turn.active && turn.phase === 'prefill') return `Prefill ${Math.round(Number(turn.live_prefill_tps) || 0)} tok/s`;
+  return compact ? `Out ${turnTokTotal(turn)}t` : `${(Number(turn.live_decode_tps)||0).toFixed(1)} tok/s`;
+}
+
 function renderTurnHtml(turn, compact, scope) {
-  if (!turn) return '';
+)MS_UI_15B";
+        s += R"MS_UI_16(  if (!turn) return '';
   const inc = Array.isArray(turn.incoming_tools) ? turn.incoming_tools : [];
   const tcs = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
   const privacyOff = liveSession && liveSession.capture_text === false;
@@ -4177,12 +4599,8 @@ function renderTurnHtml(turn, compact, scope) {
   const bodyContent = turn.content
     ? `<div class="ans-content blk-tail ${isBlockExpanded(anKey)?'blk-expanded':''}" data-bkey="${esc(anKey)}" data-lines="${anLines}" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">${esc(turn.content)}${turn.active?'<span class="stream-cursor"></span>':''}</div>`
     : (turn.active ? `<div class="ans-content ans-placeholder blk-tail" data-bkey="${esc(anKey)}" data-lines="1" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">Streaming<span class="stream-cursor"></span></div>` : (privacyOff ? `<div class="ans-content ans-placeholder blk-tail" data-bkey="${esc(anKey)}" data-lines="1" style="white-space:pre-wrap;word-break:break-word">(output text hidden by MEGASLOT_UI_LIVE_MONITOR=0)</div>` : `<div class="ans-content blk-tail" data-bkey="${esc(anKey)}" data-lines="0" style="white-space:pre-wrap;word-break:break-word"></div>`));
-  const badgeTxt = (turn.active && turn.phase === 'prefill')
-    ? `PREFILL · ${Math.round(Number(turn.live_prefill_tps) || 0)} tok/s (${(Number(turn.prefill_pct) || 0).toFixed(0)}%)`
-    : `${(turn.phase||'idle').toUpperCase()} · ${(Number(turn.live_decode_tps)||0).toFixed(1)} tok/s`;
-  const footSpdTxt = (turn.active && turn.phase === 'prefill')
-    ? `Prefill ${Math.round(Number(turn.live_prefill_tps) || 0)} tok/s`
-    : `${(Number(turn.live_decode_tps)||0).toFixed(1)} tok/s`;
+  const badgeTxt = turnBadgeText(turn, compact);
+  const footSpdTxt = turnFootText(turn, compact);
   return `
     <div class="session-meta">
       <span><strong>CLIENT:</strong> ${esc(turn.client)} · <strong>ENDPOINT:</strong> ${esc(turn.endpoint)} · <strong>LORA:</strong> <span class="a">${esc(turn.active_lora||'base')}</span></span>
@@ -4218,9 +4636,7 @@ function patchTurnDom(el, turn, compact, scope) {
   const lb = el.querySelector('.live-badge');
   if (lb) {
     const ledCls = turn.active ? (turn.phase === 'prefill' ? 'a' : 'g') : 'b';
-    const nextTxt = (turn.active && turn.phase === 'prefill')
-      ? `PREFILL · ${Math.round(Number(turn.live_prefill_tps) || 0)} tok/s (${(Number(turn.prefill_pct) || 0).toFixed(0)}%)`
-      : `${(turn.phase||'idle').toUpperCase()} · ${(Number(turn.live_decode_tps)||0).toFixed(1)} tok/s`;
+    const nextTxt = turnBadgeText(turn, compact);
     const ledEl = lb.querySelector('.led');
     if (ledEl && ledEl.className !== 'led ' + ledCls) ledEl.className = 'led ' + ledCls;
     if (lb.lastChild && lb.lastChild.textContent !== nextTxt) lb.lastChild.textContent = nextTxt;
@@ -4298,9 +4714,7 @@ function patchTurnDom(el, turn, compact, scope) {
   if (fEl && fEl.textContent !== (turn.finish_reason||'')) fEl.textContent = turn.finish_reason||'';
   const sEl = el.querySelector('.turn-spd-meta');
   if (sEl) {
-    const st = (turn.active && turn.phase === 'prefill')
-      ? `Prefill ${Math.round(Number(turn.live_prefill_tps) || 0)} tok/s`
-      : `${(Number(turn.live_decode_tps)||0).toFixed(1)} tok/s`;
+    const st = turnFootText(turn, compact);
     if (sEl.textContent !== st) sEl.textContent = st;
   }
   const tkEl = el.querySelector('.turn-tok-meta');
@@ -4318,7 +4732,7 @@ function patchTurnDom(el, turn, compact, scope) {
 
 function renderChatHtml(scope) {
   if (chatHistory.length === 0) {
-    return `<div class="empty-crt"><h3>BUILT-IN CHAT READY</h3><div>Send a message below to stream directly from <code>/v1/chat/completions</code> with live <code>[THINK]</code> rendering, effort control, and instant abort.</div></div>`;
+    return `<div class="empty-crt"><h3>What are you working on?</h3></div>`;
   }
   return chatHistory.map((m, idx) => {
     if (m.role === 'user') {
@@ -4343,7 +4757,7 @@ function renderSessionViews() {
 
   const t1 = document.getElementById('session-log');
   if (monMode === 'chat') {
-    document.getElementById('crt-title-txt').textContent = 'BUILT-IN CHAT · POST /v1/chat/completions';
+    document.getElementById('crt-title-txt').textContent = 'CHAT';
     const nextChat = renderChatHtml('m1');
     if (t1.dataset.turnKey !== 'chat' || t1.dataset.chatHtml !== nextChat) {
       t1.innerHTML = nextChat;
@@ -4355,15 +4769,16 @@ function renderSessionViews() {
     }
   } else {
     document.getElementById('crt-title-txt').textContent = curTurn
-      ? `LIVE MONITOR · ${curTurn.client} · ${curTurn.endpoint} · #${curTurn.seq}`
-      : 'LIVE MONITOR · READY · WAITING FOR SESSION';
+)MS_UI_16";
+        s += R"MS_UI_17(      ? `LIVE MONITOR · ${curTurn.client} · ${curTurn.endpoint} · #${curTurn.seq}`
+      : 'Waiting for a session';
     if (curTurn) patchTurnDom(t1, curTurn, true, 'm1');
   }
   applyAutoScroll(t1);
 
   const t2 = document.getElementById('m2-pi-stream');
   if (m2Mode === 'chat') {
-    document.getElementById('m2-title-txt').textContent = 'BUILT-IN CHAT · POST /v1/chat/completions';
+    document.getElementById('m2-title-txt').textContent = 'CHAT';
     const nextChat = renderChatHtml('m2');
     if (t2.dataset.turnKey !== 'chat' || t2.dataset.chatHtml !== nextChat) {
       t2.innerHTML = nextChat;
@@ -4376,7 +4791,7 @@ function renderSessionViews() {
   } else {
     document.getElementById('m2-title-txt').textContent = curTurn
       ? `2ND-MONITOR · ${curTurn.client} · ${curTurn.endpoint} · #${curTurn.seq}`
-      : '2ND-MONITOR · READY · WAITING FOR SESSION';
+      : 'Waiting for a session';
     if (curTurn) patchTurnDom(t2, curTurn, false, 'm2');
   }
   applyAutoScroll(t2);
@@ -4403,7 +4818,11 @@ async function sendChatMessage(inputId) {
   const tempVal = parseFloat((document.getElementById('chat-temp') && document.getElementById('chat-temp').value) || String(uiCfg.temp || 0));
   const payload = {
     model: (liveStats && liveStats.model_id) || (liveHealth && liveHealth.model_id) || 'megaslot',
-    messages: chatHistory.slice(0, -1).map(m => ({ role:m.role, content:m.content })),
+    messages: chatHistory.slice(0, -1).map(m => {
+      const o = { role: m.role, content: m.content };
+      if (m.role === 'assistant' && m.reasoning) o.reasoning_content = m.reasoning;
+      return o;
+    }),
     stream: true,
     temperature: Number.isFinite(tempVal) ? tempVal : 0.0,
     top_p: uiCfg.topP,
@@ -4480,6 +4899,7 @@ async function queueLivingCoreAction(action, payload) {
       return;
     }
     lcToast(`QUEUED ${action} → ${j.action_id || 'pending_action.json'} (atomic file write)`, 5000);
+    fxSaved('lc-toast', 'view-living');
     pollOnce();
   } catch (e) {
     lcToast(`Action ${action} failed: ${e.message}`, 5000);
@@ -4517,9 +4937,9 @@ function drawDualSparkline(lossArr, klArr) {
   svg.innerHTML = `${grid}<polygon points="${areaPts}" fill="rgba(57,211,83,0.12)"/><polyline points="${lossPts}" fill="none" stroke="#39d353" stroke-width="2.6"/><polyline points="${klPts}" fill="none" stroke="#f2b43b" stroke-width="2.3" stroke-dasharray="6,3.5"/>`;
 }
 
-function renderTab3() {)MS_UI_5";
-        s += R"MS_UI_6(
-  const localOnly = (t3Target === 'local');
+function renderTab3() {
+)MS_UI_17";
+        s += R"MS_UI_17B(  const localOnly = (t3Target === 'local');
   const readonly = !!(liveLiving && liveLiving.readonly);
   const tl = demoMode ? null : (liveLiving && liveLiving.training_live_status);
   const stg = demoMode ? null : (liveLiving && liveLiving.staging_status);
@@ -4542,7 +4962,28 @@ function renderTab3() {)MS_UI_5";
   document.getElementById('remote-card-title').textContent = isSsh ? 'REMOTE SSH GPU (96 GB LINUX HOST)' : 'COLAB G4 (96 GB BLACKWELL)';
   document.getElementById('tgt-btn-local').className = localOnly ? 'active local' : '';
   document.getElementById('tgt-btn-g4').className = !localOnly ? 'active g4' : '';
-  document.getElementById('tgt-hint').textContent = localOnly ? '100% SOVEREIGN · ZERO CLOUD' : 'OPTIONAL ACCELERATOR · ZERO LOCK-IN';
+  document.getElementById('tgt-hint').textContent = localOnly ? '100% SOVEREIGN · ZERO CLOUD' : '';
+  const g4GpuEl = document.getElementById('g4-gpu-val');
+  if (g4GpuEl) g4GpuEl.textContent = demoMode ? '96%' : '—';
+  const g4TmpEl = document.getElementById('g4-temp-val');
+  if (g4TmpEl) g4TmpEl.textContent = demoMode ? '68°C · 340 W' : '—';
+  const g4VrEl = document.getElementById('g4-vram-val');
+  if (g4VrEl) g4VrEl.textContent = demoMode ? '78.4 / 96.0 GiB' : '—';
+  const g4CuEl = document.getElementById('g4-cu-bal');
+  if (g4CuEl) g4CuEl.textContent = demoMode ? '1,416.0 CU' : '—';
+  const g4BnEl = document.getElementById('g4-burn-val');
+  if (g4BnEl) g4BnEl.textContent = demoMode ? 'Burn: 11.6 CU/h' : '—';
+  const g4JcEl = document.getElementById('g4-job-cu');
+  if (g4JcEl) g4JcEl.textContent = demoMode ? '14.2 / 40.0 Cap' : '—';
+  const opusEl = document.getElementById('opus-health-strip');
+  if (opusEl) opusEl.style.display = demoMode ? '' : 'none';
+  const bktEl = document.getElementById('lc-bucket-grid');
+  if (bktEl) bktEl.style.display = demoMode ? '' : 'none';
+  const trgEl = document.getElementById('lc-triage-row');
+  if (trgEl) trgEl.style.display = demoMode ? 'flex' : 'none';
+  const msbEl = document.getElementById('lc-mslot-boot');
+  if (msbEl) msbEl.innerHTML = demoMode ? '.mslot Boot: <b class="a">3.5–4.9s</b> · Spilled: <b>11</b>' : '';
+  updateBundleModalMeta();
 
   // Local rig real VRAM + GPU Silicon readout
   const lUsedG = eng.vram_total_mib ? (eng.vram_used_mib/1024) : (demoMode ? 20.97 : 0);
@@ -4551,20 +4992,20 @@ function renderTab3() {)MS_UI_5";
     ? { available:true, gpu_util_pct:enginePaused?94:34, temp_edge_c:61, power_w:185, sclk_mhz:2480 }
     : (liveGpu || { available:false, duty_busy_pct:eng.busy?100:0 });
   document.getElementById('loc-vram-val').textContent = lTotG > 0 ? `${lUsedG.toFixed(2)} / ${lTotG.toFixed(1)} GiB` : '— / — GiB';
-  document.getElementById('loc-vram-seg').innerHTML = segHtml(lTotG>0 ? Math.round((lUsedG/lTotG)*12) : 0, 12, enginePaused?'a':'b');
+  setHtml(document.getElementById('loc-vram-seg'), segHtml(lTotG>0 ? Math.round((lUsedG/lTotG)*12) : 0, 12, enginePaused?'a':'b'));
   if (g3.available) {
     const gu = Math.round(Number(g3.gpu_util_pct || 0));
     document.getElementById('loc-gpu-val').textContent = `${gu}% · ${g3.sclk_mhz||0}MHz`;
-    document.getElementById('loc-gpu-seg').innerHTML = segHtml(Math.round((gu/100)*12), 12, enginePaused?'a':'g');
+    setHtml(document.getElementById('loc-gpu-seg'), segHtml(Math.round((gu/100)*12), 12, enginePaused?'a':'g'));
     document.getElementById('loc-temp-val').textContent = `${Math.round(g3.temp_edge_c||0)}°C · ${Math.round(g3.power_w||0)} W`;
   } else {
     document.getElementById('loc-gpu-val').textContent = eng.busy ? 'ACTIVE' : 'IDLE';
-    document.getElementById('loc-gpu-seg').innerHTML = segHtml(eng.busy?9:2, 12, enginePaused?'a':'g');
+    setHtml(document.getElementById('loc-gpu-seg'), segHtml(eng.busy?9:2, 12, enginePaused?'a':'g'));
     document.getElementById('loc-temp-val').textContent = `DUTY ${Math.round(Number(g3.duty_busy_pct||0))}%`;
   }
   document.getElementById('loc-mode-sub').textContent = localOnly ? '100% offline · 0 € · 0 CU' : 'Inference active · 0 CU';
   document.getElementById('loc-cpu-val').textContent = demoMode ? '18% · 28.4 GiB' : (eng.prefix_max_slots ? `Ring ${eng.prefix_live_slots}/${eng.prefix_max_slots}` : '—');
-  document.getElementById('loc-ram-seg').innerHTML = segHtml(demoMode ? 5 : (eng.prefix_max_slots ? Math.round((eng.prefix_live_slots/eng.prefix_max_slots)*12) : 0), 12, 'b');
+  setHtml(document.getElementById('loc-ram-seg'), segHtml(demoMode ? 5 : (eng.prefix_max_slots ? Math.round((eng.prefix_live_slots/eng.prefix_max_slots)*12) : 0), 12, 'b'));
 
   // Staging card
   document.getElementById('lc-sessions').textContent = demoMode ? '14 / 312' : (stg && stg.sessions != null ? String(stg.sessions) : '—');
@@ -4584,11 +5025,12 @@ function renderTab3() {)MS_UI_5";
     : (can && Array.isArray(can.domains) ? can.domains : []);
   document.getElementById('canary-bars').innerHTML = CANARY_DOMAINS.length > 0
     ? CANARY_DOMAINS.map(d => `<div class="dom-row"><span style="color:#d8e5e0">${esc(d.label)}</span><div class="dom-leds">${Array.from({length:16},(_,i)=>i>=d.total?'<div class="dled unused"></div>':`<div class="dled ${i<d.pass?(d.cls === 'b-on' ? 'b-on' : 'on'):''}"></div>`).join('')}</div><span style="text-align:right;font-weight:700;color:#5bf578">${d.pass}/${d.total}</span></div>`).join('')
-    : '<div style="font-size:7.5px;color:#8fa19b;padding:8px;text-align:center">canary_report.json not yet generated</div>';
+)MS_UI_17B";
+        s += R"MS_UI_18(    : '<div style="font-size:7.5px;color:#8fa19b;padding:8px;text-align:center">No test results yet</div>';
 
   // Consolidation + Hybrid-SSM bars
-  document.getElementById('consolidation-bar').innerHTML = Array.from({length:24},(_,i)=>`<div class="pseg ${i<(demoMode?6:0)?'on':''}"></div>`).join('');
-  document.getElementById('clean-slate-bar').innerHTML = Array.from({length:22},(_,i)=>`<div class="pseg ${i<(eng.max_context?Math.round((eng.context_seq_len/eng.max_context)*22):(demoMode?10:0))?'hi':''}"></div>`).join('');
+  setHtml(document.getElementById('consolidation-bar'), Array.from({length:24},(_,i)=>`<div class="pseg ${i<(demoMode?6:0)?'on':''}"></div>`).join(''));
+  setHtml(document.getElementById('clean-slate-bar'), Array.from({length:22},(_,i)=>`<div class="pseg ${i<(eng.max_context?Math.round((eng.context_seq_len/eng.max_context)*22):(demoMode?10:0))?'hi':''}"></div>`).join(''));
   document.getElementById('lc-consol-txt').textContent = demoMode ? '12,480 / 50,000 = 25.0%' : '— / 50,000';
   document.getElementById('lc-prefix-slots').textContent = eng.prefix_max_slots ? `${eng.prefix_live_slots}/${eng.prefix_max_slots}` : (demoMode ? '184/542' : '—');
   document.getElementById('lc-statetier-pill').textContent = `STATETIER_INT8=${eng.statetier_int8 ? '1' : '0'}`;
@@ -4598,7 +5040,7 @@ function renderTab3() {)MS_UI_5";
   const pc = document.getElementById('presets-container');
   const disAttr = readonly ? 'disabled title="Disabled by --living-core-readonly"' : '';
   if (localOnly) {
-    pc.innerHTML = `
+    setHtml(pc, `
       <div class="preset-group-hd"><span class="vram-tag"><span class="led g"></span>LIVE-PARALLEL (0 VRAM Conflict · 5 Jobs)</span><span style="font-size:6.8px;color:#93a59f">100% offline · 0 €</span></div>
       <div class="preset-grid-5">${LOCAL_PARALLEL.map(j=>`<button class="job-card ${selectedLocalPreset===j.id?'sel-g':''}" ${j.id==='harvest'?disAttr:''} onclick="selectedLocalPreset='${j.id}';if('${j.id}'==='harvest')queueLivingCoreAction('harvest',{action:'start',max_minutes:90,only_when_idle:true});renderTab3()"><div class="jc-title">${j.name}</div><div class="jc-sub">${j.sub}</div><div class="jc-cost free">${j.cost}</div></button>`).join('')}</div>
       <div class="preset-group-hd" style="margin-top:2px"><span class="vram-tag excl"><span class="led a"></span>EXKLUSIV-GPU (AUTO-PAUSE ENGINE · seq_len=2048)</span><span style="font-size:6.8px;color:#d6b87a">Triton 3.6+ Autotune · 0 €</span></div>
@@ -4606,9 +5048,9 @@ function renderTab3() {)MS_UI_5";
       <div class="excl-box" style="padding:4px 8px">
         <div style="font-size:7.2px;color:#e6d5b2"><b>ROCm GUARD:</b> <code>Triton 3.6+ Autotune</code> · no <code>64/64/64</code> clamp · no <code>expandable_segments=True</code>. Late-Blocks (6.4 GiB) or Full-Site (~21–22 GiB).</div>
         <button class="snes-btn primary-a" style="padding:4px 8px;font-size:7.6px" ${disAttr} onclick="queueLivingCoreAction('train-start',{backend:'local_rx7900xtx',job_type:selectedLocalExcl,max_cu_cap:0,auto_stop_on_finish:true,auto_import_canary:true})">⏸ QUEUE LOCAL TRAIN</button>
-      </div>`;
+      </div>`);
   } else {
-    pc.innerHTML = `
+    setHtml(pc, `
       <div class="preset-group-hd"><span class="vram-tag cloud"><span class="led b"></span>LIVING CORE PRESETS (${isSsh?'SSH 96 GB':'COLAB G4'})</span><span style="font-size:7px;color:#93a59f">Same jobs also run locally (0 €)</span></div>
       <div class="preset-grid-4">${G4_LIVING_PRESETS.map(p=>`<button class="job-card ${selectedG4Preset===p.id?'sel':''}" onclick="selectedG4Preset='${p.id}';hardCap=${p.cap};renderTab3()"><div class="jc-title">${p.name}</div><div class="jc-sub">${p.sub}</div><div class="jc-cost">${p.cost}</div></button>`).join('')}</div>
       <div class="preset-group-hd" style="margin-top:2px"><span class="vram-tag excl"><span class="led a"></span>CORE v6/v7 FORGE PRESETS</span><span style="font-size:7px;color:#93a59f">Optional remote GPU</span></div>
@@ -4620,7 +5062,7 @@ function renderTab3() {)MS_UI_5";
           <button class="sf-toggle ${autoImport?'':'off'}" onclick="autoImport=!autoImport;renderTab3()">Canary-64: ${autoImport?'ON':'OFF'}</button>
         </div>
         <button class="snes-btn primary-b" style="padding:2px 8px;font-size:7.5px" ${disAttr} onclick="queueLivingCoreAction('train-start',{backend:remoteProvider==='ssh'?'ssh_remote':'colab_g4',job_type:selectedG4Preset,max_cu_cap:hardCap,auto_stop_on_finish:autoStop,auto_import_canary:autoImport})">▶ RUN ON ${isSsh?'SSH':'G4'}</button>
-      </div>`;
+      </div>`);
   }
 
   // Active Run CRT + Sparkline
@@ -4760,7 +5202,8 @@ function renderSettings() {
     if (evTr) evTr.classList.toggle('on', !!rc.evict);
     const csTr = document.getElementById('cfg-clm-spec-track');
     if (csTr) csTr.classList.toggle('on', !!rc.clm_spec);
-    const caTr = document.getElementById('cfg-clm-autosave-track');
+)MS_UI_18";
+        s += R"MS_UI_19(    const caTr = document.getElementById('cfg-clm-autosave-track');
     if (caTr) caTr.classList.toggle('on', !!rc.clm_autosave);
     document.querySelectorAll('#effort-sel button').forEach(b => b.classList.toggle('active', b.dataset.effort === rc.default_effort));
     document.querySelectorAll('#effort-mode-sel button').forEach(b => b.classList.toggle('active', b.dataset.emode === rc.effort_switch_mode));
@@ -4799,6 +5242,12 @@ function renderSettings() {
       spPrev.textContent = '62 GiB used · 14 sessions · oldest 12d ago → 50 GiB would delete 4 sessions (17 GiB)';
     }
   }
+  const kvHostChip = document.getElementById('set-kvhost-chip');
+  if (kvHostChip) kvHostChip.style.display = demoMode ? '' : 'none';
+  const idxInt4Chip = document.getElementById('set-idxint4-chip');
+  if (idxInt4Chip) idxInt4Chip.style.display = demoMode ? '' : 'none';
+  const tbBadge = document.getElementById('set-turbo-badge');
+  if (tbBadge) tbBadge.textContent = demoMode ? 'FastMTP-v6 + 1.5M LoRA' : ((s && s.drafter) || '—');
   document.getElementById('set-uptime-chip').textContent = s ? 'Uptime: ' + fmtUptime(s.uptime_s) : 'Uptime: —';
   const ak = document.getElementById('set-api-key');
   if (ak && ak !== document.activeElement) ak.value = uiCfg.apiKey || '';
@@ -4816,6 +5265,8 @@ async function postLiveConfig(patch, okLabel) {
     Object.assign(liveConfig.config, patch);
     setToast('DEMO config updated: ' + (okLabel || JSON.stringify(patch)), 5000);
     renderSettings();
+    fxSwitches();
+    fxSaved('set-toast', 'view-settings');
     return;
   }
   try {
@@ -4835,6 +5286,7 @@ async function postLiveConfig(patch, okLabel) {
     setToast('LIVE config applied: ' + (okLabel || 'OK'), 5000);
     toast('LIVE config applied: ' + (okLabel || 'OK'), 4000);
     renderAll();
+    fxSaved('set-toast', 'view-settings');
   } catch (e) {
     setToast('Config update error: ' + e.message, 5000);
   }
@@ -4923,6 +5375,50 @@ function showSnippet(k, btn) {
   btn.classList.add('active');
   document.getElementById('api-snippet').textContent = buildSnippets()[k];
 }
+function copyText(text, btn) {
+  const s = String(text == null ? '' : text);
+  const msg = (typeof btn === 'string' && btn) ? btn : 'Copied to clipboard';
+  const targetBtn = (btn && typeof btn === 'object' && 'textContent' in btn) ? btn : null;
+  const finish = ok => {
+    const out = ok ? msg : 'Copy failed — select text manually';
+    if (curTab === 'living' && typeof lcToast === 'function') lcToast(out, 4000);
+    else if (curTab === 'settings' && typeof setToast === 'function') setToast(out, 4000);
+    else if (typeof toast === 'function') toast(out, 4000);
+    if (targetBtn) {
+      const orig = targetBtn.dataset.origLabel || targetBtn.textContent;
+      targetBtn.dataset.origLabel = orig;
+      targetBtn.textContent = ok ? 'COPIED!' : 'COPY FAILED';
+      clearTimeout(targetBtn._cpTimer);
+      targetBtn._cpTimer = setTimeout(() => { targetBtn.textContent = orig; }, 1400);
+    }
+  };
+  const fallback = () => {
+    let ok = false;
+    const prev = document.activeElement;
+    const ta = document.createElement('textarea');
+    ta.value = s;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none';
+    document.body.appendChild(ta);
+    try {
+      ta.focus({ preventScroll: true });
+      ta.select();
+      if (ta.setSelectionRange) ta.setSelectionRange(0, s.length);
+      ok = !!(document.execCommand && document.execCommand('copy'));
+    } catch (_) {
+      ok = false;
+    } finally {
+      document.body.removeChild(ta);
+      if (prev && prev.focus) { try { prev.focus({ preventScroll: true }); } catch (_) {} }
+    }
+    finish(ok);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(s).then(() => finish(true), fallback);
+  } else {
+    fallback();
+  }
+}
 function copySnippet() {
   const txt = buildSnippets()[curSnippet];
   if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(()=>{});
@@ -4937,6 +5433,7 @@ function saveSettings() {
     connectSseStream();
   }
   setToast('UI settings saved to localStorage');
+  fxSaved('set-toast', 'view-settings');
 }
 
 function renderAll() {
@@ -4951,6 +5448,37 @@ function renderAll() {
   renderSessionViews();
   renderTab3();
   renderSettings();
+  fxSync();
+}
+
+function renderStudioLink() {
+  const a = document.getElementById('top-studio-link');
+  const l = document.getElementById('top-studio-led');
+  const t = document.getElementById('top-studio-txt');
+  if (!a) return;
+  a.href = liveStudioUrl;
+  a.classList.toggle('online', studioOnline);
+  if (l) l.className = 'led ' + (studioOnline ? 'g' : '');
+  if (t) t.textContent = studioOnline ? 'STUDIO CHAT ↗' : 'STUDIO CHAT';
+  a.title = studioOnline ? ('Open MegaSlot Studio Chat (' + liveStudioUrl + ')') : 'Run start_megaslot.ps1 to enable Studio Chat';
+}
+
+async function probeStudioChat() {
+  if (studioProbeInFlight || document.hidden) return;
+  studioProbeInFlight = true;
+  const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const tm = ctrl ? setTimeout(() => ctrl.abort(), 1500) : null;
+  try {
+    const url = liveStudioUrl.replace(/\/+$/, '') + '/health';
+    const r = await fetch(url, { method: 'GET', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+    studioOnline = !!r.ok;
+  } catch (_) {
+    studioOnline = false;
+  } finally {
+    if (tm) clearTimeout(tm);
+    studioProbeInFlight = false;
+    renderStudioLink();
+  }
 }
 
 (function init() {
@@ -4971,12 +5499,15 @@ function renderAll() {
   bindAutoScrollListener(document.getElementById('m2-pi-stream'));
   renderAutoScrollButtons();
   applyUiScale();
+  playFx(document.querySelector('.view.active .crt-screen, .view.active .cockpit-crt'), 'power-on');
   pollOnce();
+  probeStudioChat();
+  setInterval(probeStudioChat, 10000);
 })();
 </script>
 </body>
 </html>
-)MS_UI_6";
+)MS_UI_19";
         return s;
     }();
     return kHtml;

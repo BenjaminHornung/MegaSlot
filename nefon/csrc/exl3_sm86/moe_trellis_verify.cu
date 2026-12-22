@@ -714,8 +714,10 @@ void exl3_transposed_mma_fast_kernel(
     const half* __restrict__ svh,         // [N] fp16
     float* __restrict__ y_f32,            // [M, N] or [k_grid, M, N] partials if SPLIT_K_PARTIAL
     half* __restrict__ y_f16,             // [M, N] if !SPLIT_K_PARTIAL && !OUT_FP32
-    int M, int K, int N, int k_grid
+    int M, int K, int N, int k_grid,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int TILE_U32 = exl3_tile_u32(K_BITS); // 8 u32 per bit
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
 
@@ -1026,8 +1028,10 @@ void exl3_splitk_f32_lds_kernel(
     half* __restrict__ y_f16,             // [M, N]
     const half* __restrict__ w2_suh,      // [N] fp16 (if FFN_RELU2_ROT)
     float clamp_scale,
-    int M, int K, int N, int k_grid
+    int M, int K, int N, int k_grid,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [M * slice_K] when !PREROT_IN
     constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
     const int cta_x   = blockIdx.x;
@@ -1283,8 +1287,10 @@ void wht128_reduce_ffn_relu2_rot_kernel(
     const half* __restrict__ w1_svh,    // [N]
     const half* __restrict__ w2_suh,    // [N]
     float clamp_scale,
-    int M, int N, int k_grid
+    int M, int N, int k_grid,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int n_blocks = N >> 7;
     const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (warp_g >= M * n_blocks) return;
@@ -1324,8 +1330,10 @@ void wht128_reduce_out_svh_kernel(
     float* __restrict__ y_f32,          // [M, N] if OUT_FP32
     half* __restrict__ y_f16,           // [M, N] if !OUT_FP32
     const half* __restrict__ svh,       // [N]
-    int M, int N, int k_grid
+    int M, int N, int k_grid,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int n_blocks = N >> 7;
     const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (warp_g >= M * n_blocks) return;
@@ -1449,7 +1457,8 @@ void launch_exl3_linear_decode_with_partials(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    bool nt = false
+    bool nt = false,
+    const int32_t* d_early_stop = nullptr
 ) {
     const int n_tiles = w.out_features >> 4;
     const int n_blocks128 = w.out_features >> 7;
@@ -1461,15 +1470,15 @@ void launch_exl3_linear_decode_with_partials(
         auto dispatch_b = [&]<int B>() {
             if (M == 1) {
                 if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, true, NT><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1, d_early_stop);
                 else          exl3_transposed_mma_fast_kernel<B, 8, false, false, true, NT><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1, d_early_stop);
             } else {
                 exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
                     if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, false, NT, MCAP><<<n_blocks128, 256, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                        x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1, d_early_stop);
                     else          exl3_transposed_mma_fast_kernel<B, 8, false, false, false, NT, MCAP><<<n_blocks128, 256, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                        x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1, d_early_stop);
                 });
             }
         };
@@ -1505,21 +1514,21 @@ void launch_exl3_linear_decode_with_partials(
                 dim3 grid_nw2(n_tiles >> 1, k_grid);
                 if (w.bits == 8) {
                     exl3_transposed_mma_fast_kernel<8, 2, true, true, true, NT><<<grid_nw2, 64, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid, d_early_stop);
                 } else {
                     exl3_transposed_mma_fast_kernel<6, 2, true, true, true, NT><<<grid_nw2, 64, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid, d_early_stop);
                 }
             } else {
                 dim3 grid(n_ctas, k_grid);
                 auto dispatch_sk = [&]<int B>() {
                     if (M == 1) {
                         exl3_transposed_mma_fast_kernel<B, 4, true, true, true, NT><<<grid, 128, 0, stream>>>(
-                            x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                            x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid, d_early_stop);
                     } else {
                         exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
                             exl3_transposed_mma_fast_kernel<B, 4, true, true, false, NT, MCAP><<<grid, 128, 0, stream>>>(
-                                x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
+                                x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid, d_early_stop);
                         });
                     }
                 };
@@ -1535,10 +1544,10 @@ void launch_exl3_linear_decode_with_partials(
         const int blks = (total_blks + warps_cta - 1) / warps_cta;
         if (out_fp32) {
             wht128_reduce_out_svh_kernel<true><<<blks, threads_red, 0, stream>>>(
-                partials_buf, y_f32, nullptr, w.svh, M, w.out_features, k_grid);
+                partials_buf, y_f32, nullptr, w.svh, M, w.out_features, k_grid, d_early_stop);
         } else {
             wht128_reduce_out_svh_kernel<false><<<blks, threads_red, 0, stream>>>(
-                partials_buf, nullptr, y_f16, w.svh, M, w.out_features, k_grid);
+                partials_buf, nullptr, y_f16, w.svh, M, w.out_features, k_grid, d_early_stop);
         }
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -1704,8 +1713,10 @@ void wht128_in_single_f32_kernel(
     const float* __restrict__ x_f32,
     const half* __restrict__ suh,
     half* __restrict__ x_rot,
-    int M, int K
+    int M, int K,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int k_blocks = K >> 7;
     const int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (warp_global >= M * k_blocks) return;
@@ -1741,7 +1752,8 @@ void launch_exl3_linear_f32(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    int nt_override
+    int nt_override,
+    const int32_t* d_early_stop
 ) {
     if (M <= 0 || w.in_features <= 0 || w.out_features <= 0) return;
     const int sk_mode = exl3_fused_sk_mode();
@@ -1763,12 +1775,12 @@ void launch_exl3_linear_f32(
             ScratchBumpAllocator sb(scratch, 32ULL << 20);
             auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
             const int in_warps = M * k_blocks;
-            if (in_warps <= 64) wht128_in_single_f32_kernel<<<in_warps, 32, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features);
-            else                wht128_in_single_f32_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features);
-            launch_exl3_linear_decode_with_partials(x_rot, w, nullptr, y_f32, y_f16, M, stream, lm_nt);
+            if (in_warps <= 64) wht128_in_single_f32_kernel<<<in_warps, 32, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features, d_early_stop);
+            else                wht128_in_single_f32_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features, d_early_stop);
+            launch_exl3_linear_decode_with_partials(x_rot, w, nullptr, y_f32, y_f16, M, stream, lm_nt, d_early_stop);
             return;
         }
-        launch_exl3_multi_linear_f32(x_f32, scratch, spec, M, stream, nt_override);
+        launch_exl3_multi_linear_f32(x_f32, scratch, spec, M, stream, nt_override, d_early_stop);
         return;
     }
 
@@ -1795,9 +1807,9 @@ void launch_exl3_linear_f32(
             ? sb.alloc_typed<float>(16ULL * static_cast<size_t>(M) * w.out_features)
             : nullptr;
         const int in_warps = M * k_blocks;
-        if (in_warps <= 64) wht128_in_single_f32_kernel<<<in_warps, 32, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features);
-        else                wht128_in_single_f32_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features);
-        launch_exl3_linear_decode_with_partials(x_rot, w, partials, y_f32, y_f16, M, stream, nt);
+        if (in_warps <= 64) wht128_in_single_f32_kernel<<<in_warps, 32, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features, d_early_stop);
+        else                wht128_in_single_f32_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(x_f32, w.suh, x_rot, M, w.in_features, d_early_stop);
+        launch_exl3_linear_decode_with_partials(x_rot, w, partials, y_f32, y_f16, M, stream, nt, d_early_stop);
         return;
     }
 
@@ -1811,40 +1823,40 @@ void launch_exl3_linear_f32(
             if (fused_reduce) {
                 if (M == 1) {
                     if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid);
+                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop);
                     else          exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid);
+                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
                         if (nw_cta == 2) {
                             if (out_fp32) exl3_splitk_f32_lds_kernel<B, 2, true,  false, NT, true,  false, false, MCAP><<<grid, 64, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
                             else          exl3_splitk_f32_lds_kernel<B, 2, false, false, NT, true,  false, false, MCAP><<<grid, 64, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
                         } else if (nw_cta == 4) {
                             if (out_fp32) exl3_splitk_f32_lds_kernel<B, 4, true,  false, NT, true,  false, false, MCAP><<<grid, 128, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
                             else          exl3_splitk_f32_lds_kernel<B, 4, false, false, NT, true,  false, false, MCAP><<<grid, 128, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
                         } else
 #endif
                         {
                             if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
                             else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
                         }
                     });
                 }
             } else {
                 if (M == 1) {
                     exl3_splitk_f32_lds_kernel<B, 4, true, true,  NT, false, false, false><<<grid, 128, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid);
+                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
                         exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, false, MCAP><<<grid, 128, smem_x, stream>>>(
-                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid);
+                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
                     });
                 }
             }
@@ -1858,8 +1870,8 @@ void launch_exl3_linear_f32(
         const int threads_red = (total_blks <= 128) ? 32 : 256;
         const int warps_cta   = threads_red >> 5;
         const int blks = (total_blks + warps_cta - 1) / warps_cta;
-        if (out_fp32) wht128_reduce_out_svh_kernel<true> <<<blks, threads_red, 0, stream>>>(partials, y_f32, nullptr, w.svh, M, w.out_features, k_grid);
-        else          wht128_reduce_out_svh_kernel<false><<<blks, threads_red, 0, stream>>>(partials, nullptr, y_f16, w.svh, M, w.out_features, k_grid);
+        if (out_fp32) wht128_reduce_out_svh_kernel<true> <<<blks, threads_red, 0, stream>>>(partials, y_f32, nullptr, w.svh, M, w.out_features, k_grid, d_early_stop);
+        else          wht128_reduce_out_svh_kernel<false><<<blks, threads_red, 0, stream>>>(partials, nullptr, y_f16, w.svh, M, w.out_features, k_grid, d_early_stop);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -1873,7 +1885,8 @@ void launch_exl3_linear_prerotated(
     int M,
     cudaStream_t stream,
     int nt_override,
-    int y_row_stride
+    int y_row_stride,
+    const int32_t* d_early_stop
 ) {
     if (M > 8) {
         launch_exl3_linear_prefill(x_rot, scratch, w, y_f32, y_f16, M, stream, true, y_row_stride);
@@ -1890,7 +1903,7 @@ void launch_exl3_linear_prerotated(
         half*  ym_f16 = y_f16 ? (y_f16 + static_cast<size_t>(off) * w.out_features) : nullptr;
         launch_exl3_linear_decode_with_partials(
             xm, w, partials, ym_f32, ym_f16, mb, stream,
-            nefon_nontemporal_weight_loads(mb, nt_override));
+            nefon_nontemporal_weight_loads(mb, nt_override), d_early_stop);
     }
 }
 
@@ -1982,8 +1995,10 @@ void exl3_multi_splitk_6bit_kernel(
     const half* __restrict__ x_rot_all, // [count, M, K]
     Exl3MultiKernelArgs args,
     float* __restrict__ partials,       // [k_grid, M, total_N]
-    int M, int k_grid
+    int M, int k_grid,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int TILE_U32 = exl3_tile_u32(BITS); // 8 u32 per bit
     const int g_cta = blockIdx.x;
     int p = 0;
@@ -2100,8 +2115,10 @@ __global__ __launch_bounds__(256)
 void wht128_reduce_multi_svh_kernel(
     const float* __restrict__ partials, // [k_grid, M, total_N]
     Exl3MultiKernelArgs args,
-    int M, int k_grid
+    int M, int k_grid,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     if (args.fuse_silu_mul_out != nullptr && args.count == 2 && args.out_n[0] == args.out_n[1]) {
@@ -2467,8 +2484,10 @@ void wht128_in_multi_f32_kernel(
     const float* __restrict__ x_f32,
     Exl3MultiKernelArgs args,
     half* __restrict__ x_rot_all, // [count, M, K]
-    int M
+    int M,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int p = blockIdx.y;
     if (p >= args.count) return;
     const int K = args.K;
@@ -2504,8 +2523,10 @@ template <int K_BITS, bool NT>
 __global__ __launch_bounds__(256)
 void exl3_multi_fused_k1_m1_kernel(
     const half* __restrict__ x_rot_all, // [count, K]
-    Exl3MultiKernelArgs args
+    Exl3MultiKernelArgs args,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
     const int g_blk = blockIdx.x;
     int p = 0;
@@ -2622,8 +2643,10 @@ void exl3_multi_splitk_f32_lds_kernel(
     const float* __restrict__ x_f32, // [M, K]
     Exl3MultiKernelArgs args,
     float* __restrict__ partials,    // [k_grid, M, total_N]
-    int M, int k_grid
+    int M, int k_grid,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [M * slice_K]
     constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const int g_cta = blockIdx.x;
@@ -2905,7 +2928,8 @@ void launch_exl3_multi_linear_f32(
     const Exl3MultiProj6& spec,
     int M,
     cudaStream_t stream,
-    int nt_override
+    int nt_override,
+    const int32_t* d_early_stop
 ) {
     if (spec.count <= 0 || M <= 0) return;
     auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
@@ -2982,11 +3006,11 @@ void launch_exl3_multi_linear_f32(
             void* rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + x_off);
             const int in_warps = M * (single_args.K >> 7);
             if (in_warps <= 64) {
-                wht128_in_multi_f32_kernel<<<dim3(in_warps, 1), 32, 0, stream>>>(x_f32, single_args, x_rot, M);
+                wht128_in_multi_f32_kernel<<<dim3(in_warps, 1), 32, 0, stream>>>(x_f32, single_args, x_rot, M, d_early_stop);
             } else {
-                wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, 1), 256, 0, stream>>>(x_f32, single_args, x_rot, M);
+                wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, 1), 256, 0, stream>>>(x_f32, single_args, x_rot, M, d_early_stop);
             }
-            launch_exl3_linear_prerotated(x_rot, rest, *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override);
+            launch_exl3_linear_prerotated(x_rot, rest, *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override, 0, d_early_stop);
         }
         return;
     }
@@ -3049,18 +3073,18 @@ void launch_exl3_multi_linear_f32(
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
                     if (fused_reduce) {
                         if (M == 1) {
-                            exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, 1, k_grid);
+                            exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop);
                         } else {
                             exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
+                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop);
                             });
                         }
                     } else {
                         if (M == 1) {
-                            exl3_multi_splitk_f32_lds_kernel<4, true, B, NT, false><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, 1, k_grid);
+                            exl3_multi_splitk_f32_lds_kernel<4, true, B, NT, false><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop);
                         } else {
                             exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                                exl3_multi_splitk_f32_lds_kernel<4, false, B, NT, false, MCAP><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, M, k_grid);
+                                exl3_multi_splitk_f32_lds_kernel<4, false, B, NT, false, MCAP><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop);
                             });
                         }
                     }
@@ -3073,7 +3097,7 @@ void launch_exl3_multi_linear_f32(
                 const int thr_red = (tot_red <= 128) ? 32 : 256;
                 const int w_cta   = thr_red >> 5;
                 const int red_blks = (tot_red + w_cta - 1) / w_cta;
-                wht128_reduce_multi_svh_kernel<<<red_blks, thr_red, 0, stream>>>(partials, args, M, k_grid);
+                wht128_reduce_multi_svh_kernel<<<red_blks, thr_red, 0, stream>>>(partials, args, M, k_grid, d_early_stop);
             }
             HF_CUDA_CHECK(cudaPeekAtLastError());
             return;
@@ -3099,9 +3123,9 @@ void launch_exl3_multi_linear_f32(
 
     const int in_warps = M * (args.K >> 7);
     if (in_warps * spec.count <= 96) {
-        wht128_in_multi_f32_kernel<<<dim3(in_warps, spec.count), 32, 0, stream>>>(x_f32, args, x_rot_all, M);
+        wht128_in_multi_f32_kernel<<<dim3(in_warps, spec.count), 32, 0, stream>>>(x_f32, args, x_rot_all, M, d_early_stop);
     } else {
-        wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, spec.count), 256, 0, stream>>>(x_f32, args, x_rot_all, M);
+        wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, spec.count), 256, 0, stream>>>(x_f32, args, x_rot_all, M, d_early_stop);
     }
 
     bool did_fused_k1 = false;
@@ -3109,14 +3133,14 @@ void launch_exl3_multi_linear_f32(
         if (M == 1) {
             if (use_fused_k1) {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
-                    exl3_multi_fused_k1_m1_kernel<B, NT><<<cum_blk128, 256, 0, stream>>>(x_rot_all, args);
+                    exl3_multi_fused_k1_m1_kernel<B, NT><<<cum_blk128, 256, 0, stream>>>(x_rot_all, args, d_early_stop);
                 });
                 did_fused_k1 = true;
                 return;
             }
             dim3 grid_mm(cum_cta, k_grid);
             exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
-                exl3_multi_splitk_6bit_kernel<true, B, NT><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, 1, k_grid);
+                exl3_multi_splitk_6bit_kernel<true, B, NT><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, 1, k_grid, d_early_stop);
             });
         } else {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
@@ -3130,7 +3154,7 @@ void launch_exl3_multi_linear_f32(
 #endif
             dim3 grid_mm(cum_cta, k_grid);
             exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
-                exl3_multi_splitk_6bit_kernel<false, B, NT><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
+                exl3_multi_splitk_6bit_kernel<false, B, NT><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid, d_early_stop);
             });
         }
     };
@@ -3145,7 +3169,7 @@ void launch_exl3_multi_linear_f32(
     const int thr_red = (tot_red <= 128) ? 32 : 256;
     const int w_cta   = thr_red >> 5;
     const int red_blks = (tot_red + w_cta - 1) / w_cta;
-    wht128_reduce_multi_svh_kernel<<<red_blks, thr_red, 0, stream>>>(partials, args, M, k_grid);
+    wht128_reduce_multi_svh_kernel<<<red_blks, thr_red, 0, stream>>>(partials, args, M, k_grid, d_early_stop);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -3162,7 +3186,8 @@ void launch_exl3_ffn_clamped_relu2_f32(
     float* y_f32,
     int M,
     cudaStream_t stream,
-    int nt_override
+    int nt_override,
+    const int32_t* d_early_stop
 ) {
     if (M <= 0 || M > EXL3_MAX_DECODE_M) {
         throw std::invalid_argument("launch_exl3_ffn_clamped_relu2_f32: M must be in 1..EXL3_MAX_DECODE_M");
@@ -3202,29 +3227,29 @@ void launch_exl3_ffn_clamped_relu2_f32(
             if (fused_reduce) {
                 if (M == 1) {
                     exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  true, false><<<g1, 256, smem1, stream>>>(
-                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, 1, K1, FF, kg1);
+                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, 1, K1, FF, kg1, d_early_stop);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
                         if (nw1 == 4) {
                             exl3_splitk_f32_lds_kernel<B, 4, false, false, NT, true,  true, false, MCAP><<<g1, 128, smem1, stream>>>(
-                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
+                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop);
                         } else
 #endif
                         {
                             exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  true, false, MCAP><<<g1, 256, smem1, stream>>>(
-                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1);
+                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop);
                         }
                     });
                 }
             } else {
                 if (M == 1) {
                     exl3_splitk_f32_lds_kernel<B, 4, true,  true,  NT, false, false, false><<<g1, 128, smem1, stream>>>(
-                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, K1, FF, kg1);
+                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, K1, FF, kg1, d_early_stop);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
                         exl3_splitk_f32_lds_kernel<B, 4, true,  false, NT, false, false, false, MCAP><<<g1, 128, smem1, stream>>>(
-                            x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, K1, FF, kg1);
+                            x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, K1, FF, kg1, d_early_stop);
                     });
                 }
             }
@@ -3237,7 +3262,7 @@ void launch_exl3_ffn_clamped_relu2_f32(
         const int thr1 = (tot1 <= 128) ? 32 : 256;
         const int blks1 = (tot1 + (thr1 >> 5) - 1) / (thr1 >> 5);
         wht128_reduce_ffn_relu2_rot_kernel<<<blks1, thr1, 0, stream>>>(
-            partials, a1_rot, w1.svh, w2.suh, clamp_scale, M, FF, kg1);
+            partials, a1_rot, w1.svh, w2.suh, clamp_scale, M, FF, kg1, d_early_stop);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
@@ -3253,29 +3278,29 @@ void launch_exl3_ffn_clamped_relu2_f32(
             if (fused_reduce) {
                 if (M == 1) {
                     exl3_splitk_f32_lds_kernel<B, 8, true, true,  NT, true,  false, true><<<g2, 256, smem2, stream>>>(
-                        nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2);
+                        nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2, d_early_stop);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
                         if (nw2 == 4) {
                             exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, true,  false, true, MCAP><<<g2, 128, smem2, stream>>>(
-                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop);
                         } else
 #endif
                         {
                             exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, MCAP><<<g2, 256, smem2, stream>>>(
-                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop);
                         }
                     });
                 }
             } else {
                 if (M == 1) {
                     exl3_splitk_f32_lds_kernel<B, 4, true, true,  NT, false, false, true><<<g2, 128, smem2, stream>>>(
-                        nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, FF, N2, kg2);
+                        nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, 1, FF, N2, kg2, d_early_stop);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
                         exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, false, false, true, MCAP><<<g2, 128, smem2, stream>>>(
-                            nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, FF, N2, kg2);
+                            nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, nullptr, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop);
                     });
                 }
             }
@@ -3288,7 +3313,7 @@ void launch_exl3_ffn_clamped_relu2_f32(
         const int thr2 = (tot2 <= 128) ? 32 : 256;
         const int blks2 = (tot2 + (thr2 >> 5) - 1) / (thr2 >> 5);
         wht128_reduce_out_svh_kernel<true><<<blks2, thr2, 0, stream>>>(
-            partials, y_f32, nullptr, w2.svh, M, N2, kg2);
+            partials, y_f32, nullptr, w2.svh, M, N2, kg2, d_early_stop);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -3305,8 +3330,12 @@ void exl3_lm_head_argmax_stage1_kernel(
     float* __restrict__ block_sumexp,     // [num_blocks] (used when WITH_PROB)
     const int32_t* __restrict__ d_block_ids, // optional [num_blocks] WHT-128 block indices
     int K, int N,
-    int banned_tok = -1
+    int banned_tok = -1,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool mask_reserved_992_995 = false,
+    int banned_tok2 = -1
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
     const int warp_id = threadIdx.x >> 5; // 0..7
@@ -3400,6 +3429,20 @@ void exl3_lm_head_argmax_stage1_kernel(
             else if (rem == 2) v2 = -3.402823466e+38f;
             else v3 = -3.402823466e+38f;
         }
+        if (banned_tok2 >= 0 && (banned_tok2 >> 2) == (out_col >> 2)) {
+            const int rem = banned_tok2 & 3;
+            if (rem == 0) v0 = -3.402823466e+38f;
+            else if (rem == 1) v1 = -3.402823466e+38f;
+            else if (rem == 2) v2 = -3.402823466e+38f;
+            else v3 = -3.402823466e+38f;
+        }
+        // Core v6 reserved Self-SoftCoT token IDs [992..995] (aligned 4-column group).
+        if (mask_reserved_992_995 && N > 995 && out_col == 992) {
+            v0 = -3.402823466e+38f;
+            v1 = -3.402823466e+38f;
+            v2 = -3.402823466e+38f;
+            v3 = -3.402823466e+38f;
+        }
 
         float bv = v0;
         int32_t bi = out_col;
@@ -3467,8 +3510,10 @@ void exl3_lm_head_argmax_prob_stage2_kernel(
     const float* __restrict__ block_sumexp,
     int32_t* __restrict__ out_argmax,
     float* __restrict__ out_prob,
-    int num_blocks
+    int num_blocks,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -3551,7 +3596,9 @@ void launch_exl3_linear_argmax_f32(
     int32_t* d_out_argmax,
     cudaStream_t stream,
     int nt_override,
-    int banned_tok
+    int banned_tok,
+    bool mask_reserved_992_995,
+    int banned_tok2
 ) {
     const int n_blocks128 = w.out_features >> 7;
     if (n_blocks128 <= 0 || w.in_features <= 0) return;
@@ -3577,7 +3624,7 @@ void launch_exl3_linear_argmax_f32(
     auto dispatch_s1 = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
             exl3_lm_head_argmax_stage1_kernel<B, NT, false><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, block_vals, block_idx, nullptr, nullptr, w.in_features, w.out_features, banned_tok);
+                x_rot, w.trellis, w.svh, block_vals, block_idx, nullptr, nullptr, w.in_features, w.out_features, banned_tok, nullptr, mask_reserved_992_995, banned_tok2);
         });
     };
     if (nt) dispatch_s1.template operator()<true>();
@@ -3596,7 +3643,9 @@ void launch_exl3_linear_argmax_prob_f32(
     cudaStream_t stream,
     const int32_t* d_block_ids,
     int num_blocks,
-    int nt_override
+    int nt_override,
+    const int32_t* d_early_stop,
+    bool mask_reserved_992_995
 ) {
     const int total_blocks128 = w.out_features >> 7;
     const int n_blocks = (d_block_ids != nullptr && num_blocks > 0)
@@ -3612,9 +3661,9 @@ void launch_exl3_linear_argmax_prob_f32(
     in_args.suh[0] = w.suh;
     const int in_warps = w.in_features >> 7;
     if (in_warps <= 64) {
-        wht128_in_multi_f32_kernel<<<dim3(in_warps, 1), 32, 0, stream>>>(x_f32, in_args, x_rot, 1);
+        wht128_in_multi_f32_kernel<<<dim3(in_warps, 1), 32, 0, stream>>>(x_f32, in_args, x_rot, 1, d_early_stop);
     } else {
-        wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, 1), 256, 0, stream>>>(x_f32, in_args, x_rot, 1);
+        wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, 1), 256, 0, stream>>>(x_f32, in_args, x_rot, 1, d_early_stop);
     }
 
     float* block_vals = d_argmax_scratch;
@@ -3628,13 +3677,13 @@ void launch_exl3_linear_argmax_prob_f32(
             exl3_lm_head_argmax_stage1_kernel<B, NT, true><<<n_blocks, 256, 0, stream>>>(
                 x_rot, w.trellis, w.svh, block_vals, block_idx, block_sumexp,
                 (d_block_ids != nullptr && num_blocks > 0) ? d_block_ids : nullptr,
-                w.in_features, w.out_features);
+                w.in_features, w.out_features, -1, d_early_stop, mask_reserved_992_995, -1);
         });
     };
     if (nt) dispatch_s1.template operator()<true>();
     else    dispatch_s1.template operator()<false>();
     exl3_lm_head_argmax_prob_stage2_kernel<<<1, 256, 0, stream>>>(
-        block_vals, block_idx, block_sumexp, d_out_argmax, d_out_prob, n_blocks);
+        block_vals, block_idx, block_sumexp, d_out_argmax, d_out_prob, n_blocks, d_early_stop);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

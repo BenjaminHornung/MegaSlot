@@ -550,6 +550,34 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_cpu PRIVATE nefon_core)
     add_test(NAME nemochonk_cpu COMMAND test_nemochonk_cpu)
 
+    # CPU-only: Pillar #1 TurboChip v3 defaults + NEFON_NEMOCHONK_SPEC_ALWAYS_D0 gates.
+    add_executable(test_turbov3_cpu tests/test_turbov3_cpu.cpp)
+    target_include_directories(test_turbov3_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_turbov3_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_turbov3_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_turbov3_cpu PRIVATE hip::host)
+    else()
+        target_link_libraries(test_turbov3_cpu PRIVATE CUDA::cudart)
+    endif()
+    add_test(NAME test_turbov3_cpu COMMAND test_turbov3_cpu)
+
+    # CPU-only: Pillar #2 .mslot hashed GPU-arena cache (fingerprint, reloc, corruption, atomic write).
+    add_executable(test_mslot_arena_cache tests/test_mslot_arena_cache.cpp)
+    target_include_directories(test_mslot_arena_cache PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_mslot_arena_cache BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_mslot_arena_cache PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_mslot_arena_cache PRIVATE hip::host Threads::Threads OpenMP::OpenMP_CXX)
+    else()
+        target_link_libraries(test_mslot_arena_cache PRIVATE CUDA::cudart Threads::Threads OpenMP::OpenMP_CXX)
+    endif()
+    add_test(NAME test_mslot_arena_cache COMMAND test_mslot_arena_cache)
+
     # CPU-only Sprint A runtime hardening (streaming catch, TurnGate timeout, 32-worker pool,
     # Host/Origin CORS, API key exemption, LiveSessionMonitor, attribution header, UI v4.1).
     add_executable(test_sprint_a_hardening tests/test_sprint_a_hardening.cpp)
@@ -567,6 +595,14 @@ if(BUILD_TESTING)
     add_executable(test_sprint_c_ux_and_config tests/test_sprint_c_ux_and_config.cpp)
     target_link_libraries(test_sprint_c_ux_and_config PRIVATE nefon_core)
     add_test(NAME sprint_c_ux_and_config COMMAND test_sprint_c_ux_and_config)
+
+    # CPU-only Pillar #3 (3-slot LoRA, 128 MiB hot-pool, Slot 0 HTTP, 992..995 mask)
+    # and Stage M1 (--no-web-ui, hybrid/cap effort, PriorityTurnGate aging/preemption, UI chunks).
+    add_executable(test_pillar3_and_m1 tests/test_pillar3_and_m1.cpp)
+    target_link_libraries(test_pillar3_and_m1 PRIVATE nefon_core)
+    target_compile_definitions(test_pillar3_and_m1 PRIVATE
+        NEFON_WEB_UI_HPP_PATH="${CMAKE_CURRENT_SOURCE_DIR}/include/web_ui.hpp")
+    add_test(NAME pillar3_and_m1 COMMAND test_pillar3_and_m1)
 
     # Phase 2B/3 unified 2-tier .clm sidecar (suffix-spec + counterfactual logit memory, CPU).
     add_executable(test_nemochonk_clm tests/test_nemochonk_clm.cpp)

@@ -66,10 +66,15 @@ struct NemoChonkInitOptions {
     float prefix_kv_budget_gb = 4.0f;
     std::string lora_dir;
     float lora_scale = 1.0f;
+    std::string lora_slot0_spec;      // --lora-slot0 <dir[:scale]> (reversible OPSDC alpha0 in [0.0, 1.15])
+    std::string lora_slot1_spec;      // --lora-slot1 <dir[:scale]> (always-on Living Core delta_t)
+    size_t lora_hotpool_mib = 128;    // NEFON_LORA_HOTPOOL_MIB (clamped [0, 1024])
     std::string runtime_lora_spec;
     float runtime_lora_scale = 1.0f;
+    bool mask_reserved_992_995 = true; // Core v6 reserved Self-SoftCoT token IDs 992..995
     DecensorConfig decensor;
     std::string hot_file;
+    std::string mslot_cache;
     bool dsa_kv_host = false;
 };
 
@@ -149,6 +154,8 @@ public:
     float spec_min() const noexcept { return spec_min_; }
     float spec_chain1() const noexcept { return spec_chain1_; }
     float spec_chain2() const noexcept { return spec_chain2_; }
+    bool spec_always_d0() const noexcept { return spec_always_d0_; }
+    void set_spec_always_d0(bool enabled) noexcept { spec_always_d0_ = enabled; }
     float last_draft_prob() const noexcept { return last_draft_prob_; }
     int32_t last_draft_d0_token() const noexcept { return last_draft_d0_tok_; }
     float last_draft_d0_prob() const noexcept { return last_draft_d0_prob_; }
@@ -161,6 +168,40 @@ public:
     uint64_t mtp_chain_launches() const noexcept { return mtp_chain_launches_; }
     int mtp_chain_k() const noexcept { return mtp_chain_k_; }
     void set_mtp_chain_k(int k) noexcept { mtp_chain_k_ = k; }
+    bool turbochip_v3_enabled() const noexcept { return turbochip_v3_enabled_; }
+    void set_turbochip_v3_enabled(bool enabled) noexcept {
+        if (turbochip_v3_enabled_ != enabled) {
+            turbochip_v3_enabled_ = enabled;
+        }
+    }
+    bool turbochip_v3_bellman() const noexcept { return turbochip_v3_bellman_; }
+    float turbochip_v3_gate_a() const noexcept { return turbochip_v3_gate_a_; }
+    float turbochip_v3_gate_b0() const noexcept { return turbochip_v3_gate_b0_; }
+    void set_turbochip_v3_bellman(bool bellman, float gate_a = 0.23f, float gate_b0 = 0.46f) noexcept {
+        turbochip_v3_bellman_ = bellman;
+        turbochip_v3_gate_a_ = gate_a;
+        turbochip_v3_gate_b0_ = gate_b0;
+    }
+    uint64_t turbo_v3_launches() const noexcept { return turbo_v3_launches_; }
+    uint64_t turbo_v3_steps_run() const noexcept { return turbo_v3_steps_run_; }
+    uint64_t turbo_v3_steps_skipped() const noexcept { return turbo_v3_steps_skipped_; }
+    struct MtpProfileStats {
+        uint64_t draft_calls = 0;
+        uint64_t draft_steps_run = 0;
+        uint64_t draft_emitted = 0;
+        double   draft_ms = 0.0;
+        uint64_t shortlist_refreshes = 0;
+        double   shortlist_ms = 0.0;
+        uint64_t verify_calls = 0;
+        uint64_t verify_acc = 0;
+        double   verify_ms = 0.0;
+        uint64_t mtp_kv_eager_calls = 0;
+        double   mtp_kv_eager_ms = 0.0;
+    };
+    bool mtp_profile_enabled() const noexcept { return mtp_profile_enabled_; }
+    void reset_mtp_profile() noexcept { mtp_prof_ = {}; }
+    MtpProfileStats mtp_profile_stats() const noexcept { return mtp_prof_; }
+    void dump_mtp_profile() const;
     bool has_mapped_embeddings() const noexcept { return d_tok_emb_mapped_ != nullptr; }
     bool verify_graphs_enabled() const noexcept { return use_verify_graphs_; }
     void set_verify_graphs_enabled(bool enabled);
@@ -169,6 +210,21 @@ public:
     bool save_hot_file(const std::string& path = {}) const { return moe_pool_.save_hot_file(path); }
     bool has_lora() const { return has_lora_; }
     bool has_runtime_lora() const noexcept { return has_runtime_lora_; }
+    bool has_any_runtime_lora() const noexcept { return has_runtime_lora_ || has_slot0_ || has_slot1_; }
+    // Slot 0 (OPSDC Always-On Reversible Adapter, alpha0 in [0.0, 1.15])
+    bool has_slot0() const noexcept { return has_slot0_; }
+    bool set_slot0_alpha(float alpha);
+    Slot0Status slot0_status() const;
+    // Slot 1 (Living Core delta_t Locked Always-On Adapter)
+    bool has_slot1() const noexcept { return has_slot1_; }
+    Slot1Status slot1_status() const;
+    // Slot 2 (Domain Cartridge Hot-Pool)
+    Slot2Status slot2_status(const std::string& pinned_name = {}) const;
+    size_t lora_hotpool_cap_mib() const noexcept { return lora_hotpool_cap_mib_; }
+    size_t lora_hotpool_used_bytes() const noexcept { return lora_hotpool_used_bytes_; }
+    // Core v6 Reserved Token IDs 992..995 Sampler Mask
+    bool mask_reserved_992_995() const noexcept { return mask_reserved_992_995_; }
+    void set_mask_reserved_992_995(bool enabled);
     struct ActiveLoRASnapshot {
         std::string name;
         LoRAPhaseGate phase = LoRAPhaseGate::All;
@@ -217,6 +273,9 @@ public:
     int64_t think_close_id() const noexcept { return think_close_id_; }
     void set_greedy_banned_token(int32_t tok) noexcept { greedy_banned_tok_ = tok; }
     int32_t greedy_banned_token() const noexcept { return greedy_banned_tok_; }
+    // Second, independent greedy ban ([THINK] at reasoning_effort=none); -1 = off.
+    void set_greedy_banned_token2(int32_t tok) noexcept { greedy_banned_tok2_ = tok; }
+    int32_t greedy_banned_token2() const noexcept { return greedy_banned_tok2_; }
     int gdp_ring_slots() const noexcept { return gdp_ring_slots_; }
     int gdp_ring_slot() const noexcept { return gdp_ring_slot_; }
     size_t arena_used_bytes() const noexcept { return arena_.used(); }
@@ -304,6 +363,11 @@ public:
     const float* host_logits() const;
     NemoChonkPrefixCacheStats prefix_cache_stats() const;
     NemoChonkMoeStats moe_stats() const;
+    // Refreshes cached MoE stats snapshot (blocking GPU->host copy inside moe_pool_).
+    // Call ONLY at safe idle / turn-end boundaries; never from HTTP GET or SSE threads.
+    void refresh_moe_stats_snapshot() noexcept;
+    // Returns last refreshed MoE stats snapshot with zero CUDA/HIP calls.
+    NemoChonkMoeStats cached_moe_stats() const noexcept;
 
     void set_gdp_decay_shift(float shift);
     float gdp_decay_shift() const { return gdp_decay_shift_; }
@@ -483,6 +547,7 @@ private:
         cudaGraphExec_t exec = nullptr;
         int regime = -1;
         int32_t banned_tok = -2;
+        int32_t banned_tok2 = -2;
         bool dev_emb = false;
         int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
         bool skip_argmax = false; // true when sampled M=1 reads d_logits_ directly via GPU sampler
@@ -509,10 +574,29 @@ private:
     };
     static constexpr int MTP_CHAIN_GRAPH_CACHE_SLOTS = 16;
 
+    struct TurboV3GraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        int base_d = -1;
+        int len = 0;
+        int k_steps = 0;
+        int regime = -1;
+        bool use_sl = false;
+        bool bellman = false;
+        float spec_min = 0.0f;
+        float spec_chain1 = 0.0f;
+        float spec_chain2 = 0.0f;
+        bool spec_always_d0 = false;
+        float gate_a = 0.0f;
+        float gate_b0 = 0.0f;
+        uint64_t last_use = 0;
+    };
+    static constexpr int TURBO_V3_GRAPH_CACHE_SLOTS = 16;
+
     struct VerifyGraphEntry {
         cudaGraphExec_t exec = nullptr;
         int regime = -1;
         int32_t banned_tok = -2;
+        int32_t banned_tok2 = -2;
         bool dev_emb = false;
         int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
         bool skip_argmax = false; // true when sampled verify reads d_logits_ directly via GPU sampler
@@ -520,6 +604,7 @@ private:
     };
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 8;
 
+    void init_impl(const std::string& model_dir, const NemoChonkInitOptions& opt, bool allow_mslot);
     MatrixWeight upload_matrix(const std::string& name, int rows, int cols, bool quantize_fp8);
     MatrixWeight upload_matrix_auto(const std::string& prefix_no_suffix, int rows, int cols, bool try_fp8);
     MatrixWeight upload_packed_bf16_3(
@@ -552,10 +637,19 @@ private:
             default:                        return 0x7u;
         }
     }
-    inline bool runtime_lora_effective_active() const noexcept {
-        return has_runtime_lora_ && lora_batch_active_;
+    inline bool slot0_slot_active(int slot) const noexcept {
+        if (!has_slot0_ || slot0_alpha_ <= 0.0f || slot < 0) return false;
+        if (static_cast<size_t>(slot) >= host_slot0_table_.size()) return false;
+        const auto& desc = host_slot0_table_[static_cast<size_t>(slot)];
+        return desc.rank > 0 && desc.scale != 0.0f;
     }
-    inline bool runtime_lora_slot_active(int slot) const noexcept {
+    inline bool slot1_slot_active(int slot) const noexcept {
+        if (!has_slot1_ || slot < 0) return false;
+        if (static_cast<size_t>(slot) >= host_slot1_table_.size()) return false;
+        const auto& desc = host_slot1_table_[static_cast<size_t>(slot)];
+        return desc.rank > 0 && desc.scale != 0.0f;
+    }
+    inline bool slot2_slot_active(int slot) const noexcept {
         if (!has_runtime_lora_ || !lora_batch_active_ || slot < 0) return false;
         if (active_runtime_lora_idx_ <= 0 ||
             static_cast<size_t>(active_runtime_lora_idx_) >= host_lora_slot_tables_.size()) {
@@ -566,15 +660,53 @@ private:
         const auto& desc = tbl[static_cast<size_t>(slot)];
         return desc.rank > 0 && desc.scale != 0.0f;
     }
+    inline bool runtime_lora_effective_active() const noexcept {
+        return (has_slot0_ && slot0_alpha_ > 0.0f) || has_slot1_ ||
+               (has_runtime_lora_ && lora_batch_active_);
+    }
+    inline int current_lora_graph_variant() const noexcept {
+        const int s0 = (has_slot0_ && slot0_alpha_ > 0.0f) ? 1 : 0;
+        const int s1 = has_slot1_ ? 2 : 0;
+        const int s2 = (has_runtime_lora_ && lora_batch_active_ && active_runtime_lora_idx_ > 0)
+            ? ((1 + active_runtime_lora_idx_) << 2)
+            : 0;
+        return s0 | s1 | s2;
+    }
+    inline bool runtime_lora_slot_active(int slot) const noexcept {
+        return slot0_slot_active(slot) || slot1_slot_active(slot) || slot2_slot_active(slot);
+    }
     inline void apply_runtime_lora_if_targeted(
         int slot, const float* x, float* y, int M, int in_dim, int out_dim, int y_stride = 0) const
     {
-        if (runtime_lora_slot_active(slot)) {
+        if (slot0_slot_active(slot)) {
             launch_nemochonk_runtime_lora_add(
-                d_active_lora_slots_, slot, x, y, M, in_dim, out_dim,
+                d_slot0_slots_, slot, x, y, M, in_dim, out_dim,
                 d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
                 active_lora_row_think_flags_);
         }
+        if (slot1_slot_active(slot)) {
+            launch_nemochonk_runtime_lora_add(
+                d_slot1_slots_, slot, x, y, M, in_dim, out_dim,
+                d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                active_lora_row_think_flags_);
+        }
+        if (slot2_slot_active(slot)) {
+            if (d_slot2_active_table_ptr_ != nullptr) {
+                launch_nemochonk_runtime_lora_add_indirect(
+                    d_slot2_active_table_ptr_, slot, x, y, M, in_dim, out_dim,
+                    d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                    active_lora_row_think_flags_);
+            } else {
+                launch_nemochonk_runtime_lora_add(
+                    d_active_lora_slots_, slot, x, y, M, in_dim, out_dim,
+                    d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                    active_lora_row_think_flags_);
+            }
+        }
+    }
+    void recompute_combined_lora_hash_locked() noexcept {
+        active_runtime_lora_hash_ = combine_3slot_adapter_hash(
+            slot0_content_hash_, slot0_alpha_, slot1_hash_, slot2_active_hash_);
     }
     float* current_gdp_state() const noexcept {
         return d_gdp_state_ ? (d_gdp_state_ + size_t(gdp_ring_slot_) * gdp_state_elems_) : nullptr;
@@ -722,9 +854,46 @@ private:
     LoRAPhaseGate active_runtime_lora_phase_gate_ = LoRAPhaseGate::All;
     std::string active_runtime_lora_name_;
     Hash128 active_runtime_lora_hash_{};
+    Hash128 slot2_active_hash_{};
     Hash128 active_prefix_adapter_hash_{};
     Hash128 last_prefix_adapter_hash_{};
     size_t runtime_lora_vram_bytes_ = 0;
+
+    // 3-Slot Stacking: Slot 0 (OPSDC reversible) + Slot 1 (Living Core delta_t) + Slot 2 (Hot-Pool)
+    bool has_slot0_ = false;
+    std::string slot0_name_;
+    float slot0_alpha_ = 0.0f;
+    float slot0_base_scale_ = 1.0f;
+    size_t slot0_vram_bytes_ = 0;
+    Hash128 slot0_content_hash_{};
+    std::vector<RuntimeLoRASlotDesc> host_slot0_base_table_;
+    std::vector<RuntimeLoRASlotDesc> host_slot0_table_;
+    RuntimeLoRASlotDesc* d_slot0_slots_ = nullptr;
+    __nv_bfloat16* d_slot0_weights_ = nullptr;
+
+    bool has_slot1_ = false;
+    std::string slot1_name_;
+    float slot1_scale_ = 0.0f;
+    size_t slot1_vram_bytes_ = 0;
+    Hash128 slot1_hash_{};
+    std::vector<RuntimeLoRASlotDesc> host_slot1_table_;
+    RuntimeLoRASlotDesc* d_slot1_slots_ = nullptr;
+    __nv_bfloat16* d_slot1_weights_ = nullptr;
+
+    size_t lora_hotpool_cap_mib_ = kDefaultLoraHotPoolMiB;
+    size_t lora_hotpool_used_bytes_ = 0;
+    std::vector<bool> slot2_resident_;
+    std::vector<RuntimeLoRASlotDesc*> d_slot2_tables_;
+    const RuntimeLoRASlotDesc** d_slot2_active_table_ptr_ = nullptr;
+    const RuntimeLoRASlotDesc** h_slot2_active_table_ptr_ = nullptr;
+    bool slot2_ptr_mapped_ = false;
+    std::vector<std::vector<uint16_t>> host_slot2_cold_weights_;
+    __nv_bfloat16* d_slot2_cold_weights_ = nullptr;
+    RuntimeLoRASlotDesc* d_slot2_cold_slots_ = nullptr;
+    int loaded_cold_slot2_idx_ = -1;
+    std::vector<RuntimeLoRASlotDesc> scratch_slot2_cold_table_;
+
+    bool mask_reserved_992_995_ = true;
     bool disable_sb_kv_prefetch_fix_ = false;
     bool disable_session_checksum_ = false;
     StaticGpuArena arena_;
@@ -873,6 +1042,8 @@ private:
     int32_t* d_mtp_pos_ = nullptr;         // dedicated device scalar kv_pos (alias to d_mtp_ctrl_[1])
     int32_t* h_mtp_ctrl_ = nullptr;        // [2] pinned host {last_tok, kv_pos}
     int32_t* h_mtp_pos_ = nullptr;         // alias to h_mtp_ctrl_[1]
+    TurboV3DraftCtrl* d_turbo_v3_ctrl_ = nullptr; // 128B device control block for TurboChip v3
+    TurboV3DraftCtrl* h_turbo_v3_ctrl_ = nullptr; // 128B pinned host control block for TurboChip v3
     int32_t* d_dsa_ctrl_ = nullptr;        // [MAX_SPEC_K + 2] contiguous {past_len, tok_0..tok_M-1}
     int32_t* d_dsa_pos_ = nullptr;         // dedicated device scalar past_len (alias to d_dsa_ctrl_[0])
     int32_t* d_dsa_toks_ = nullptr;        // alias to d_dsa_ctrl_[1]
@@ -909,6 +1080,7 @@ private:
     float spec_min_ = 0.30f;
     float spec_chain1_ = 0.85f;
     float spec_chain2_ = 0.70f;
+    bool spec_always_d0_ = false;
     float last_draft_prob_ = 1.0f;
     int32_t last_draft_d0_tok_ = -1;
     float last_draft_d0_prob_ = 0.0f;
@@ -963,6 +1135,10 @@ private:
     std::vector<float> h_verify_logits_;
     uint64_t m1_graph_launches_ = 0;
     uint64_t shortcut_overlaps_ = 0;
+    std::atomic<uint64_t> cached_m1_graphs_{0};
+    std::atomic<uint64_t> cached_shortcut_overlaps_{0};
+    static NemoChonkMoeStats convert_moe_cache_stats(
+        const MoeCacheStats& ms, uint64_t m1_graphs, uint64_t shortcut_overlaps) noexcept;
     uint64_t dsa_prefill_flushes_ = 0;
     int last_prefill_reused_ = 0;
     bool last_prefill_ckpt_evicted_ = false;
@@ -1012,14 +1188,27 @@ private:
     std::vector<cudaGraphExec_t> m1_graph_c_; // Shortcut-MoE epilogue + fused next wide_res read (+ optional next Graph A)
     cudaGraphExec_t m1_head_logits_graph_ = nullptr;
     int32_t m1_head_logits_graph_banned_tok_ = -2;
+    int32_t m1_head_logits_graph_banned_tok2_ = -2;
     cudaGraphExec_t m1_head_argmax_graph_ = nullptr;
     int32_t m1_head_argmax_graph_banned_tok_ = -2;
+    int32_t m1_head_argmax_graph_banned_tok2_ = -2;
     M1WholeGraphEntry m1_whole_graph_cache_[2][M1_WHOLE_GRAPH_CACHE_SLOTS] = {};
     uint64_t m1_whole_graph_clock_ = 0;
     MtpDraftGraphEntry mtp_draft_graph_cache_[MTP_DRAFT_GRAPH_CACHE_SLOTS] = {};
     uint64_t mtp_draft_graph_clock_ = 0;
     MtpChainGraphEntry mtp_chain_graph_cache_[MTP_CHAIN_GRAPH_CACHE_SLOTS] = {};
     uint64_t mtp_chain_graph_clock_ = 0;
+    TurboV3GraphEntry turbo_v3_graph_cache_[TURBO_V3_GRAPH_CACHE_SLOTS] = {};
+    uint64_t turbo_v3_graph_clock_ = 0;
+    bool turbochip_v3_enabled_ = false;
+    bool turbochip_v3_bellman_ = false;
+    float turbochip_v3_gate_a_ = 0.23f;
+    float turbochip_v3_gate_b0_ = 0.46f;
+    uint64_t turbo_v3_launches_ = 0;
+    uint64_t turbo_v3_steps_run_ = 0;
+    uint64_t turbo_v3_steps_skipped_ = 0;
+    bool mtp_profile_enabled_ = false;
+    MtpProfileStats mtp_prof_{};
     int mtp_chain_k_ = 0; // 0 = auto (k_steps when spec_min<=0; env NEFON_NEMOCHONK_MTP_CHAIN_K)
     uint64_t mtp_graph_launches_ = 0;
     uint64_t mtp_chain_launches_ = 0;
@@ -1027,6 +1216,8 @@ private:
     uint64_t verify_graph_clock_ = 0;
     uint64_t verify_graph_launches_ = 0;
     int32_t greedy_banned_tok_ = -1;
+    int32_t greedy_banned_tok2_ = -1;
+    bool has_greedy_ban() const noexcept { return greedy_banned_tok_ >= 0 || greedy_banned_tok2_ >= 0; }
 
     // Prefill P0 Phase Profiler (NEFON_NEMOCHONK_PREFILL_PROFILE=1, default 0)
     bool prefill_profile_enabled_ = false;
@@ -1118,7 +1309,9 @@ void launch_nemochonk_argmax_batch_for_test(
     cudaStream_t stream,
     int banned_tok,
     float* d_stage_vals,
-    int32_t* d_stage_idx);
+    int32_t* d_stage_idx,
+    bool mask_reserved_992_995 = false,
+    int banned_tok2 = -1);
 
 } // namespace nemochonk
 } // namespace hf

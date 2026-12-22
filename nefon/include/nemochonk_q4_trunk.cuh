@@ -537,7 +537,8 @@ void launch_q4_trunk_gemv_argmax_f32(
     float* d_out_val,
     float* d_scratch_vals,
     int32_t* d_scratch_idx,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false);
 
 // Gather `num_rows` rows indexed by d_row_ids[0..num_rows) from `src` into contiguous `dst`.
 void launch_q4_trunk_gather_rows(
@@ -563,7 +564,8 @@ void launch_q4_trunk_gemv_argmax_prob_f32(
     cudaStream_t stream,
     const int32_t* d_row_ids = nullptr,
     int num_rows = 0,
-    bool indirect_rows = false);
+    bool indirect_rows = false,
+    bool mask_reserved_992_995 = false);
 
 #endif // defined(NEMOCHONK_Q4_HAS_CUDA_STREAM)
 

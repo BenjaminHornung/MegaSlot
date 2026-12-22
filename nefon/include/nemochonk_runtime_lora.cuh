@@ -1,9 +1,17 @@
 #pragma once
 
+#include "prefix_hash.hpp"
+#include "prefix_ring_cache.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace hf {
 namespace nemochonk {
@@ -26,10 +34,189 @@ inline const char* lora_phase_gate_name(LoRAPhaseGate gate) noexcept {
     }
 }
 
+// Live reversible Slot 0 (OPSDC) scalar bounds.
+constexpr float kSlot0AlphaMin = 0.0f;
+constexpr float kSlot0AlphaMax = 1.15f;
+constexpr size_t kDefaultLoraHotPoolMiB = 128;
+constexpr size_t kMaxLoraHotPoolMiB = 1024;
+
+inline float clamp_slot0_alpha(float alpha) noexcept {
+    if (!std::isfinite(alpha) || alpha <= 0.0f) return 0.0f;
+    return (alpha > kSlot0AlphaMax) ? kSlot0AlphaMax : alpha;
+}
+
+inline bool is_valid_slot0_alpha(float alpha) noexcept {
+    return std::isfinite(alpha) && alpha >= kSlot0AlphaMin && alpha <= kSlot0AlphaMax;
+}
+
+// Quantize alpha0 in [0.0, 1.15] to milli-alpha [0..1150] for cache/prefix fingerprinting.
+inline uint32_t quantize_slot0_alpha_u32(float alpha) noexcept {
+    const float c = clamp_slot0_alpha(alpha);
+    if (c == 0.0f) return 0u;
+    const long q = std::lround(static_cast<double>(c) * 1000.0);
+    return static_cast<uint32_t>(std::clamp<long>(q, 0L, 1150L));
+}
+
+// Combined adapter prefix-cache fingerprint over the full tuple:
+//   (slot0_id, quantized_alpha0, slot1_id, slot2_id[, decensor_hash])
+// When quantized_alpha0 == 0, Slot 0 contributes exact 0.0 (bit-exact Base parity),
+// so slot0_eff hashes identically to unloaded Base. Order-sensitive BLAKE3 chain prevents
+// aliasing across slots or alpha toggles (e.g. 0.0 vs 1.0 vs 0.85).
+inline Hash128 combine_3slot_adapter_hash(
+    const Hash128& slot0_content_hash,
+    float slot0_alpha,
+    const Hash128& slot1_hash,
+    const Hash128& slot2_hash) noexcept
+{
+    const uint32_t q_alpha0 = quantize_slot0_alpha_u32(slot0_alpha);
+    const Hash128 eff_s0 = (q_alpha0 == 0u) ? Hash128{} : slot0_content_hash;
+    if (q_alpha0 == 0u &&
+        slot1_hash.hi == 0u && slot1_hash.lo == 0u &&
+        slot2_hash.hi == 0u && slot2_hash.lo == 0u) {
+        return Hash128{};
+    }
+    const int64_t words[8] = {
+        static_cast<int64_t>(eff_s0.hi),
+        static_cast<int64_t>(eff_s0.lo),
+        static_cast<int64_t>(q_alpha0),
+        static_cast<int64_t>(0x33534C4F54ULL), // "3SLOT" domain tag
+        static_cast<int64_t>(slot1_hash.hi),
+        static_cast<int64_t>(slot1_hash.lo),
+        static_cast<int64_t>(slot2_hash.hi),
+        static_cast<int64_t>(slot2_hash.lo),
+    };
+    return hf::blake3_128_chain(Hash128{}, words, 8);
+}
+
+struct Slot0Status {
+    bool loaded = false;
+    std::string name;
+    float alpha = 0.0f;
+    double vram_mib = 0.0;
+};
+
+struct Slot1Status {
+    bool loaded = false;
+    std::string name;
+    float scale = 0.0f;
+    double vram_mib = 0.0;
+};
+
+struct Slot2Status {
+    std::string active;
+    std::string pinned;
+    double hotpool_mib = 0.0;
+    size_t hotpool_cap_mib = kDefaultLoraHotPoolMiB;
+    std::vector<std::string> adapters;
+};
+
+struct HotPoolPlan {
+    size_t cap_bytes = 0;
+    size_t used_bytes = 0;
+    int resident_count = 0;
+    std::vector<bool> resident;
+};
+
+// Pure budget accounting for the Slot-2 VRAM hot-pool (cap clamped to [0, 1024] MiB).
+inline HotPoolPlan plan_slot2_hotpool(
+    const std::vector<size_t>& adapter_weight_bytes,
+    size_t cap_mib = kDefaultLoraHotPoolMiB) noexcept
+{
+    HotPoolPlan p;
+    const size_t clamped_mib = std::min(cap_mib, kMaxLoraHotPoolMiB);
+    p.cap_bytes = clamped_mib * (1024ULL * 1024ULL);
+    p.resident.assign(adapter_weight_bytes.size(), false);
+    for (size_t i = 0; i < adapter_weight_bytes.size(); ++i) {
+        const size_t b = adapter_weight_bytes[i];
+        if (b <= p.cap_bytes && p.used_bytes <= p.cap_bytes - b) {
+            p.resident[i] = true;
+            p.used_bytes += b;
+            ++p.resident_count;
+        }
+    }
+    return p;
+}
+
+// Pure FP32 CPU reference for 3-slot additive Runtime LoRA:
+//   y[m, o] = base[m, o]
+//           + (alpha0 > 0 ? slot0(x)[m, o] : 0)
+//           + (slot1 ? slot1(x)[m, o] : 0)
+//           + (slot2 ? slot2(x)[m, o] : 0)
+struct LoRACpuRefMatrix {
+    const float* a = nullptr; // [rank, in_dim]
+    const float* b = nullptr; // [out_dim, rank]
+    float scale = 0.0f;
+    int rank = 0;
+    int in_dim = 0;
+    int out_dim = 0;
+};
+
+inline void apply_lora_matrix_cpu_ref(
+    const LoRACpuRefMatrix& mat,
+    float alpha_mult,
+    const float* x,
+    float* y,
+    int M,
+    int y_stride = 0)
+{
+    if (!mat.a || !mat.b || mat.rank <= 0 || mat.scale == 0.0f || alpha_mult == 0.0f) {
+        return; // Bit-exact untouched
+    }
+    const float eff = mat.scale * alpha_mult;
+    if (eff == 0.0f) return;
+    const int eff_stride = (y_stride > 0) ? y_stride : mat.out_dim;
+    std::vector<float> h(static_cast<size_t>(mat.rank), 0.0f);
+    for (int m = 0; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(mat.in_dim);
+        for (int r = 0; r < mat.rank; ++r) {
+            const float* ar = mat.a + static_cast<size_t>(r) * static_cast<size_t>(mat.in_dim);
+            float acc = 0.0f;
+            for (int i = 0; i < mat.in_dim; ++i) {
+                acc += ar[i] * xr[i];
+            }
+            h[static_cast<size_t>(r)] = eff * acc;
+        }
+        float* yr = y + static_cast<size_t>(m) * static_cast<size_t>(eff_stride);
+        for (int o = 0; o < mat.out_dim; ++o) {
+            const float* br = mat.b + static_cast<size_t>(o) * static_cast<size_t>(mat.rank);
+            float acc = 0.0f;
+            for (int r = 0; r < mat.rank; ++r) {
+                acc += br[r] * h[static_cast<size_t>(r)];
+            }
+            yr[o] += acc;
+        }
+    }
+}
+
+inline void apply_3slot_lora_cpu_ref(
+    const LoRACpuRefMatrix* slot0,
+    float alpha0,
+    const LoRACpuRefMatrix* slot1,
+    const LoRACpuRefMatrix* slot2,
+    const float* x,
+    float* y,
+    int M,
+    int y_stride = 0)
+{
+    const float a0 = clamp_slot0_alpha(alpha0);
+    if (slot0 && a0 > 0.0f) {
+        apply_lora_matrix_cpu_ref(*slot0, a0, x, y, M, y_stride);
+    }
+    if (slot1) {
+        apply_lora_matrix_cpu_ref(*slot1, 1.0f, x, y, M, y_stride);
+    }
+    if (slot2) {
+        apply_lora_matrix_cpu_ref(*slot2, 1.0f, x, y, M, y_stride);
+    }
+}
+
 // Device-side descriptor for a single target matrix slot in Runtime Multi-LoRA.
 // Stored in a pre-allocated table `d_active_slots_[num_target_slots]`.
 // Switching adapters copies a pre-built host descriptor table (a few KiB) into
 // `d_active_slots_` via one cudaMemcpyAsync H2D — zero graph re-capture required.
+// For resident Slot-2 hot-pool adapters, `launch_nemochonk_runtime_lora_add_indirect`
+// dereferences a fixed pointer-to-descriptor-table (`const RuntimeLoRASlotDesc* const*`)
+// so switching active Slot-2 adapter is a single 8-byte pointer write (0 us, zero H2D).
 // Base mode ("") sets `rank = 0` (and `scale = 0.0f`) on every slot so both stages
 // early-exit immediately and leave `y` bit-exact untouched.
 struct RuntimeLoRASlotDesc {
@@ -56,6 +243,24 @@ struct RuntimeLoRASlotDesc {
 //             A or B weights and leave `y` bit-exact untouched.
 void launch_nemochonk_runtime_lora_add(
     const RuntimeLoRASlotDesc* d_slots,
+    int slot,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    float* tmp,
+    int tmp_stride,
+    cudaStream_t stream,
+    int y_stride = 0,
+    const uint8_t* d_row_think_flags = nullptr);
+
+// Zero-copy pointer-swap variant for resident Slot-2 hot-pool adapters.
+// Reads `const RuntimeLoRASlotDesc* d_slots = *d_table_ptr;` on device inside the kernel
+// so switching adapters inside HIP graphs requires only updating `*d_table_ptr` (8 bytes,
+// zero H2D re-upload, zero graph rebuild). When `*d_table_ptr == nullptr`, leaves `y` untouched.
+void launch_nemochonk_runtime_lora_add_indirect(
+    const RuntimeLoRASlotDesc* const* d_table_ptr,
     int slot,
     const float* x,
     float* y,

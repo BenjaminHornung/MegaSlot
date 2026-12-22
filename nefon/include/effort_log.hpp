@@ -31,6 +31,7 @@ enum class EffortSwitchMode : uint8_t {
     Exact  = 0, // default until GPU quality gate verifies append
     Append = 1, // leave old effort header untouched; append new block where effort changes
     Cap    = 2, // keep old effort header; enforce lower think budget via ThinkBudget
+    Hybrid = 3, // cap when <= latest header effort; fall back to exact only when exceeding it
 };
 
 inline const char* effort_switch_mode_name(EffortSwitchMode m) noexcept {
@@ -38,11 +39,12 @@ inline const char* effort_switch_mode_name(EffortSwitchMode m) noexcept {
         case EffortSwitchMode::Exact:  return "exact";
         case EffortSwitchMode::Append: return "append";
         case EffortSwitchMode::Cap:    return "cap";
+        case EffortSwitchMode::Hybrid: return "hybrid";
     }
     return "exact";
 }
 
-inline EffortSwitchMode parse_effort_switch_mode(std::string_view raw) noexcept {
+inline bool try_parse_effort_switch_mode(std::string_view raw, EffortSwitchMode& out) noexcept {
     std::string s;
     s.reserve(raw.size());
     for (char c : raw) {
@@ -50,9 +52,17 @@ inline EffortSwitchMode parse_effort_switch_mode(std::string_view raw) noexcept 
             s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
         }
     }
-    if (s == "append" || s == "appended") return EffortSwitchMode::Append;
-    if (s == "cap" || s == "capped")      return EffortSwitchMode::Cap;
-    return EffortSwitchMode::Exact;
+    if (s == "exact") { out = EffortSwitchMode::Exact; return true; }
+    if (s == "append" || s == "appended") { out = EffortSwitchMode::Append; return true; }
+    if (s == "cap" || s == "capped") { out = EffortSwitchMode::Cap; return true; }
+    if (s == "hybrid") { out = EffortSwitchMode::Hybrid; return true; }
+    return false;
+}
+
+inline EffortSwitchMode parse_effort_switch_mode(std::string_view raw) noexcept {
+    EffortSwitchMode out = EffortSwitchMode::Exact;
+    (void)try_parse_effort_switch_mode(raw, out);
+    return out;
 }
 
 inline EffortSwitchMode resolve_effort_switch_mode_from_env() noexcept {
@@ -82,6 +92,17 @@ inline const char* effort_id_to_string(uint8_t id) noexcept {
 
 // Wiki-recommended immediate cap when lowering to "low" (instead of max_tokens / 4).
 constexpr int kEffortLowThinkCapTokens = 768;
+// Fixed cap when lowering max -> high (instead of 75% of max_tokens).
+constexpr int kEffortMaxToHighCapTokens = 4096;
+
+inline int resolve_max_to_high_cap_tokens() noexcept {
+    const char* v = hf::env::get("NEFON_EFFORT_MAX_TO_HIGH_CAP");
+    if (!v || v[0] == '\0') return kEffortMaxToHighCapTokens;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || n <= 0) return kEffortMaxToHighCapTokens;
+    return static_cast<int>(std::clamp<long>(n, 1, 65536));
+}
 
 inline std::string format_effort_response_header(
     const std::string& want_effort,
@@ -230,21 +251,45 @@ struct EffortLog {
         return p;
     }
 
-    // Lookup existing layout without mutating log (used by `cap` mode to keep initial header untouched).
+    // Lookup existing layout (used by `cap` mode to keep latest header untouched).
+    // Compares against the LATEST effort header in history (`l.back()`, not `l.front()`).
+    // Records extended layouts so subsequent turns (e.g. HIGH -> NONE -> MAX) see the kept header.
     Layout lookup_cap_layout(const std::vector<uint64_t>& keys, uint8_t want) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (keys.empty()) return Layout{want};
+        if (keys.empty()) return Layout{want == 0u ? uint8_t(2) : want};
         for (int j = int(keys.size()) - 1; j >= 0; --j) {
             if (auto it = log_.find(keys[size_t(j)]); it != log_.end() && !it->second.empty()) {
                 Layout l = it->second.front();
-                const uint8_t keep = l.empty() ? want : l.front();
+                const uint8_t keep = l.empty() ? (want == 0u ? uint8_t(2) : want) : l.back();
                 l.resize(keys.size(), keep);
+                if (j + 1 < int(keys.size())) insert_locked(keys.back(), l);
                 return l;
             }
         }
-        Layout fresh(keys.size(), want);
+        Layout fresh(keys.size(), want == 0u ? uint8_t(2) : want);
         insert_locked(keys.back(), fresh);
         return fresh;
+    }
+
+    // Read-only lookup of the most recent history layout (returns false if no prior history exists).
+    bool peek_latest_layout(const std::vector<uint64_t>& keys, Layout& out) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (keys.empty()) return false;
+        for (int j = int(keys.size()) - 1; j >= 0; --j) {
+            if (auto it = log_.find(keys[size_t(j)]); it != log_.end() && !it->second.empty()) {
+                out = it->second.front();
+                return !out.empty();
+            }
+        }
+        return false;
+    }
+
+    // Record a fresh uniform exact-mode header so subsequent cap/hybrid turns see the new active header.
+    void record_exact_layout(const std::vector<uint64_t>& keys, uint8_t want) {
+        if (keys.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        Layout fresh(keys.size(), want);
+        insert_locked(keys.back(), fresh);
     }
 
     static bool block_before(const Layout& l, size_t i) noexcept {

@@ -231,6 +231,37 @@ int main(int argc, char** argv) {
             if constexpr (requires { nopt.runtime_lora_scale = opt.ecfg.lora_scale; }) {
                 nopt.runtime_lora_scale = opt.ecfg.lora_scale;
             }
+            if constexpr (requires { nopt.lora_slot0_spec = opt.lora_slot0_spec; }) {
+                nopt.lora_slot0_spec = opt.lora_slot0_spec;
+                if (nopt.lora_slot0_spec.empty()) {
+                    if (const char* s0 = hf::env::get("NEFON_LORA_SLOT0"); s0 && s0[0] != '\0') {
+                        nopt.lora_slot0_spec = s0;
+                    }
+                }
+            }
+            if constexpr (requires { nopt.lora_slot1_spec = opt.lora_slot1_spec; }) {
+                nopt.lora_slot1_spec = opt.lora_slot1_spec;
+                if (nopt.lora_slot1_spec.empty()) {
+                    if (const char* s1 = hf::env::get("NEFON_LORA_SLOT1"); s1 && s1[0] != '\0') {
+                        nopt.lora_slot1_spec = s1;
+                    }
+                }
+            }
+            if constexpr (requires { nopt.lora_hotpool_mib = size_t{128}; }) {
+                if (const char* hp = hf::env::get("NEFON_LORA_HOTPOOL_MIB"); hp && hp[0] != '\0') {
+                    char* end = nullptr;
+                    const long v = std::strtol(hp, &end, 10);
+                    if (end != hp && v >= 0) {
+                        nopt.lora_hotpool_mib = static_cast<size_t>(std::clamp<long>(v, 0L, 1024L));
+                    }
+                }
+            }
+            if constexpr (requires { nopt.mask_reserved_992_995 = true; }) {
+                if (const char* mr = hf::env::get("NEFON_MASK_RESERVED_992_995"); mr && mr[0] != '\0') {
+                    const std::string s(mr);
+                    nopt.mask_reserved_992_995 = !(s == "0" || s == "false" || s == "off" || s == "no");
+                }
+            }
             if constexpr (requires { nopt.decensor.map_path = opt.decensor_map_path; }) {
                 nopt.decensor.map_path = opt.decensor_map_path;
                 nopt.decensor.strength_scale = opt.decensor_strength;
@@ -241,6 +272,11 @@ int main(int argc, char** argv) {
             if constexpr (requires { nopt.hot_file = opt.hot_file; }) {
                 if (!opt.hot_file.empty()) {
                     nopt.hot_file = opt.hot_file;
+                }
+            }
+            if constexpr (requires { nopt.mslot_cache = opt.mslot_cache; }) {
+                if (!opt.mslot_cache.empty()) {
+                    nopt.mslot_cache = opt.mslot_cache;
                 }
             }
             if constexpr (requires { nopt.dsa_kv_host = true; }) {

@@ -743,8 +743,19 @@ void test_web_ui_sprint_c_assertions() {
           html.find("gpu-sub-1") != std::string_view::npos &&
           html.find("GPU SILICON LIVE") != std::string_view::npos &&
           html.find("repeat(5, minmax(0, 1fr))") != std::string_view::npos &&
-          html.find("win_gpu_telemetry_bridge.py") != std::string_view::npos,
+          html.find("No HW sensor (auto-started via start_megaslot.ps1)") != std::string_view::npos,
           "Tab 1 prominent 5-column GPU SILICON LIVE tile present");
+    check(html.find("Organic 3D: TRELLIS.2-4B ext. HIP swap.") == std::string_view::npos &&
+          html.find("shelf-note") == std::string_view::npos,
+          "CONSOLE shelf HOT-POOL / TRELLIS.2-4B clutter box removed");
+    check(html.find("SPEC &amp; CACHE LIVE") != std::string_view::npos &&
+          html.find("tele-spec-sub") != std::string_view::npos &&
+          html.find("tele-spd") == std::string_view::npos,
+          "CONSOLE middle tile shows spec metrics, not tok/s");
+    check(html.find("id=\"speed-num\"") != std::string_view::npos &&
+          html.find("'DECODING'") != std::string_view::npos &&
+          html.find("turnBadgeText(turn, compact)") != std::string_view::npos,
+          "TURBO BAY keeps tok/s; compact CRT badge shows DECODING token count");
     check(html.find("TODAY'S SAVINGS") != std::string_view::npos,
           "Daily Savings Ledger strip present");
     check(html.find("/api/ui-snapshot") != std::string_view::npos &&
@@ -780,6 +791,9 @@ void test_web_ui_sprint_c_assertions() {
           "CANARY_DOMAINS uses allowlisted d.cls === 'b-on' (no raw ${d.cls} XSS sink)");
     check(html.find("if (ctrl.signal.aborted) return;") != std::string_view::npos,
           "connectSseStream guards .catch() against aborted streams");
+    check(html.find("copyText(") == std::string_view::npos ||
+          html.find("function copyText(") != std::string_view::npos,
+          "copyText( call sites have a matching function copyText( definition");
 }
 
 // ---------------------------------------------------------------------------
@@ -851,21 +865,59 @@ void test_cached_vram_priority_and_registry() {
                   health_fn.find("cached_vram_snapshot()") != std::string::npos,
               "build_health_json uses cached VRAM with zero CUDA calls");
         check(count_occ(stats_fn, "cudaSetDevice") == 0 && count_occ(stats_fn, "cudaMemGetInfo") == 0 &&
-                  stats_fn.find("cached_vram_snapshot()") != std::string::npos,
-              "build_stats_json uses cached VRAM with zero CUDA calls");
+                  stats_fn.find("cached_vram_snapshot()") != std::string::npos &&
+                  stats_fn.find("get_cached_moe_stats(engine_)") != std::string::npos &&
+                  count_occ(stats_fn, "get_moe_stats(") == 0 &&
+                  count_occ(stats_fn, "engine_.moe_stats(") == 0 &&
+                  count_occ(stats_fn, "eng.moe_stats(") == 0,
+              "build_stats_json uses cached VRAM + cached MoE stats with zero CUDA calls");
         check(count_occ(snap_fn, "cudaSetDevice") == 0 && count_occ(snap_fn, "cudaMemGetInfo") == 0 &&
                   snap_fn.find("build_health_json()") != std::string::npos &&
                   snap_fn.find("build_stats_json()") != std::string::npos,
               "build_ui_snapshot_json delegates to cached VRAM builders with zero CUDA calls");
         check(count_occ(metrics_fn, "cudaSetDevice") == 0 && count_occ(metrics_fn, "cudaMemGetInfo") == 0 &&
-                  metrics_fn.find("cached_vram_snapshot()") != std::string::npos,
-              "/metrics uses cached VRAM with zero CUDA calls");
+                  metrics_fn.find("cached_vram_snapshot()") != std::string::npos &&
+                  metrics_fn.find("engine_.cached_moe_stats()") != std::string::npos &&
+                  count_occ(metrics_fn, "engine_.moe_stats()") == 0,
+              "/metrics uses cached VRAM + cached MoE stats with zero CUDA calls");
         check(count_occ(sse_fn, "cudaSetDevice") == 0 && count_occ(sse_fn, "cudaMemGetInfo") == 0 &&
                   sse_fn.find("SseFrameCoalescer") != std::string::npos,
               "SSE stream uses 10 Hz SseFrameCoalescer with zero CUDA calls");
+        check(count_occ(refresh_fn, "refresh_moe_stats_snapshot()") == 1,
+              "refresh_vram_snapshot refreshes MoE stats snapshot at idle/turn-end boundary");
+        const std::string warm_fn = extract_range(
+            "svr.Post(\"/api/warm\",",
+            "svr.Post(\"/v1/chat/completions\",");
+        check(!warm_fn.empty() &&
+                  warm_fn.find("resolve_per_request_effort_mode(") != std::string::npos &&
+                  warm_fn.find("resolve_effort_for_request(") != std::string::npos &&
+                  warm_fn.find("\"X-MegaSlot-Effort\"") != std::string::npos,
+              "POST /api/warm wires EffortLog + X-MegaSlot-Effort-Switch + X-MegaSlot-Effort header");
         check(count_occ(src, "get_header_value(\"X-MegaSlot-Priority\")") == 3 &&
                   count_occ(src, "get_header_value(\"X-Nefon-Priority\")") == 3,
               "all 3 priority routes accept both X-MegaSlot-Priority and X-Nefon-Priority");
+    }
+
+    // Also audit NemoChonkMoePool::cached_stats() has zero CUDA memcpy calls.
+    const fs::path pool_path =
+        fs::path(__FILE__).parent_path().parent_path() / "csrc" / "nemochonk" / "nemochonk_moe_pool.cu";
+    std::ifstream pool_ifs(pool_path);
+    check(pool_ifs.is_open(), "open nemochonk_moe_pool.cu for cached_stats audit");
+    if (pool_ifs.is_open()) {
+        const std::string psrc((std::istreambuf_iterator<char>(pool_ifs)), std::istreambuf_iterator<char>());
+        const size_t ps = psrc.find("MoeCacheStats NemoChonkMoePool::cached_stats()");
+        const size_t pe = (ps == std::string::npos) ? std::string::npos : psrc.find("void NemoChonkMoePool::reset_counters()", ps);
+        check(ps != std::string::npos && pe != std::string::npos, "located NemoChonkMoePool::cached_stats()");
+        if (ps != std::string::npos && pe != std::string::npos) {
+            const size_t body_start = psrc.find('{', ps);
+            const std::string fn = (body_start != std::string::npos && body_start < pe)
+                ? psrc.substr(body_start, pe - body_start)
+                : std::string{};
+            check(!fn.empty() && fn.find("cudaMemcpy") == std::string::npos &&
+                      fn.find("hipMemcpy") == std::string::npos &&
+                      fn.find("stats()") == std::string::npos,
+                  "NemoChonkMoePool::cached_stats() performs zero GPU copies");
+        }
     }
 
     // Dual priority header parsing (case-insensitive values + precedence + JSON body fallback).

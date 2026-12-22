@@ -13,6 +13,7 @@
 #include "server_helpers.hpp"
 #include "session_parking.hpp"
 #include "tekken_tokenizer.hpp"
+#include "think_budget.hpp"
 #include "web_ui.hpp"
 
 #include <algorithm>
@@ -28,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -360,8 +362,10 @@ private:
 
 // Deadlock-free 3-level priority turn gate (High > Normal > Background) with:
 //   - strict FIFO ordering within the same priority level,
-//   - bounded anti-starvation promotion (after `anti_starvation_limit` consecutive higher-prio
-//     grants while a lower-prio waiter is queued, promotes the oldest lower-prio waiter once),
+//   - bounded anti-starvation promotion with fair alternation across Normal & Background,
+//   - time-based aging so Background waiters aged >= `bg_aging_timeout` are always promoted,
+//   - safe preemptible Background generation (entering High/Normal signals the active
+//     Background holder's atomic cancel flag; cleared safely on release before return),
 //   - clean cancellation if a queued client disconnects before receiving its slot.
 class PriorityTurnGate {
 public:
@@ -405,24 +409,30 @@ public:
         PriorityTurnGate* gate_ = nullptr;
     };
 
-    explicit PriorityTurnGate(int anti_starvation_limit = 4) noexcept
-        : anti_starvation_limit_(std::max(0, anti_starvation_limit)) {}
+    explicit PriorityTurnGate(
+        int anti_starvation_limit = 4,
+        std::chrono::milliseconds bg_aging_timeout = std::chrono::milliseconds(60000)) noexcept
+        : anti_starvation_limit_(std::max(0, anti_starvation_limit)),
+          bg_aging_timeout_(bg_aging_timeout) {}
 
+    // `preempt_flag` MUST outlive the returned Lease (guaranteed when declared before Lease).
     Lease acquire(RequestPriority prio,
                   const std::function<bool()>& cancel_check = nullptr,
                   int poll_ms = 25,
-                  bool allow_after_stop = false)
+                  bool allow_after_stop = false,
+                  std::atomic<bool>* preempt_flag = nullptr)
     {
-        return acquire_impl(prio, cancel_check, /*has_timeout=*/false, 0, poll_ms, allow_after_stop);
+        return acquire_impl(prio, cancel_check, /*has_timeout=*/false, 0, poll_ms, allow_after_stop, preempt_flag);
     }
 
     Lease acquire_for(RequestPriority prio,
                       const std::function<bool()>& cancel_check,
                       int timeout_ms,
                       int poll_ms = 25,
-                      bool allow_after_stop = false)
+                      bool allow_after_stop = false,
+                      std::atomic<bool>* preempt_flag = nullptr)
     {
-        return acquire_impl(prio, cancel_check, /*has_timeout=*/true, std::max(0, timeout_ms), poll_ms, allow_after_stop);
+        return acquire_impl(prio, cancel_check, /*has_timeout=*/true, std::max(0, timeout_ms), poll_ms, allow_after_stop, preempt_flag);
     }
 
     void notify_stop() {
@@ -448,7 +458,8 @@ private:
                        bool has_timeout,
                        int timeout_ms,
                        int poll_ms,
-                       bool allow_after_stop)
+                       bool allow_after_stop,
+                       std::atomic<bool>* preempt_flag)
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         std::unique_lock<std::mutex> lk(mtx_);
@@ -460,17 +471,28 @@ private:
 
         if (!occupied_ && waiters_.empty()) {
             occupied_ = true;
+            holder_prio_ = prio;
+            holder_preempt_flag_ = (prio == RequestPriority::Background) ? preempt_flag : nullptr;
             high_streak_ = 0;
             normal_streak_ = 0;
             return Lease(this);
         }
+
         if (has_timeout && timeout_ms <= 0) {
             return Lease{};
+        }
+
+        // Preempt active Background generation cleanly when High or Normal arrives.
+        if (occupied_ && prio != RequestPriority::Background &&
+            holder_prio_ == RequestPriority::Background && holder_preempt_flag_ != nullptr) {
+            holder_preempt_flag_->store(true, std::memory_order_release);
         }
 
         Waiter w;
         w.seq = ++next_seq_;
         w.prio = prio;
+        w.preempt_flag = (prio == RequestPriority::Background) ? preempt_flag : nullptr;
+        w.enqueued_at = std::chrono::steady_clock::now();
         w.granted = false;
         waiters_.push_back(&w);
 
@@ -518,6 +540,8 @@ private:
     struct Waiter {
         uint64_t seq = 0;
         RequestPriority prio = RequestPriority::Normal;
+        std::atomic<bool>* preempt_flag = nullptr;
+        std::chrono::steady_clock::time_point enqueued_at{};
         bool granted = false;
     };
 
@@ -532,10 +556,15 @@ private:
     }
 
     void release_slot_locked() {
+        // Always clear holder preemption pointer before the previous holder's Lease returns.
+        holder_preempt_flag_ = nullptr;
+
         if (waiters_.empty()) {
             occupied_ = false;
+            holder_prio_ = RequestPriority::Normal;
             high_streak_ = 0;
             normal_streak_ = 0;
+            last_promoted_bg_ = false;
             cv_.notify_all();
             return;
         }
@@ -549,12 +578,30 @@ private:
         }
 
         Waiter* chosen = nullptr;
+        const auto now = std::chrono::steady_clock::now();
+        const bool bg_aged =
+            (best[2] != nullptr) &&
+            (bg_aging_timeout_.count() > 0) &&
+            ((now - best[2]->enqueued_at) >= bg_aging_timeout_);
         const bool lower_than_high = (best[1] != nullptr || best[2] != nullptr);
         const bool lower_than_normal = (best[2] != nullptr);
 
-        if (best[0] != nullptr) {
+        if (bg_aged) {
+            // Time-based aging guarantees Background never starves under continuous High+Normal traffic.
+            chosen = best[2];
+            high_streak_ = 0;
+            normal_streak_ = 0;
+            last_promoted_bg_ = true;
+        } else if (best[0] != nullptr) {
             if (anti_starvation_limit_ > 0 && lower_than_high && high_streak_ >= anti_starvation_limit_) {
-                chosen = best[1] ? best[1] : best[2];
+                if (best[1] != nullptr && best[2] != nullptr) {
+                    // Fair alternation across waiting lower tiers (fixes Background starvation!).
+                    chosen = last_promoted_bg_ ? best[1] : best[2];
+                    last_promoted_bg_ = (chosen == best[2]);
+                } else {
+                    chosen = best[1] ? best[1] : best[2];
+                    last_promoted_bg_ = (chosen == best[2]);
+                }
                 high_streak_ = 0;
                 if (chosen == best[1]) {
                     normal_streak_ = lower_than_normal ? (normal_streak_ + 1) : 0;
@@ -570,6 +617,7 @@ private:
             if (anti_starvation_limit_ > 0 && lower_than_normal && normal_streak_ >= anti_starvation_limit_) {
                 chosen = best[2];
                 normal_streak_ = 0;
+                last_promoted_bg_ = true;
             } else {
                 chosen = best[1];
                 normal_streak_ = lower_than_normal ? (normal_streak_ + 1) : 0;
@@ -578,11 +626,14 @@ private:
             chosen = best[2];
             high_streak_ = 0;
             normal_streak_ = 0;
+            last_promoted_bg_ = true;
         }
 
         erase_waiter_locked(chosen);
         chosen->granted = true;
         occupied_ = true;
+        holder_prio_ = chosen->prio;
+        holder_preempt_flag_ = (chosen->prio == RequestPriority::Background) ? chosen->preempt_flag : nullptr;
         cv_.notify_all();
     }
 
@@ -590,10 +641,14 @@ private:
     std::condition_variable cv_;
     bool occupied_ = false;
     bool stop_requested_ = false;
+    RequestPriority holder_prio_ = RequestPriority::Normal;
+    std::atomic<bool>* holder_preempt_flag_ = nullptr;
     uint64_t next_seq_ = 0;
     int high_streak_ = 0;
     int normal_streak_ = 0;
+    bool last_promoted_bg_ = false;
     int anti_starvation_limit_ = 4;
+    std::chrono::milliseconds bg_aging_timeout_{60000};
     std::vector<Waiter*> waiters_;
 };
 
@@ -1022,7 +1077,7 @@ inline bool apply_pre_routing_policy(
     res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
         ? req.get_header_value("Access-Control-Request-Headers")
-        : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-MegaSlot-Priority, X-Nefon-Priority, X-MegaSlot-Client, X-MegaSlot-Workspace";
+        : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-MegaSlot-Priority, X-Nefon-Priority, X-MegaSlot-Client, X-MegaSlot-Workspace, X-MegaSlot-Effort-Switch";
     res.set_header("Access-Control-Allow-Headers", req_hdrs);
     if (req.method == "OPTIONS") {
         res.status = 204;
@@ -1967,6 +2022,58 @@ struct NemoChonkGenParams {
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
 };
 
+// [THINK] opener to hard-ban for this request, or -1. Keyed on the REQUESTED effort, so a
+// "none" served under a cached higher-effort header (cap/hybrid/append) is guarded as well.
+// Purely a sampler mask: prompt tokens and prefix cache are untouched.
+inline int32_t resolve_think_open_ban(
+    const std::string& requested_effort, int64_t think_open_id, int vocab_size) noexcept
+{
+    return (requested_effort == "none" && think_open_id >= 0 && think_open_id < vocab_size)
+        ? static_cast<int32_t>(think_open_id)
+        : -1;
+}
+
+// Builds the per-request GPU-sampler bias list. Client biases on a banned token are dropped
+// so they can never lift it back above the -1e30 ban.
+inline void build_base_logit_bias(
+    const std::unordered_map<int32_t, float>& client_bias,
+    int vocab_size,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    std::vector<int32_t>& out_ids,
+    std::vector<float>& out_vals)
+{
+    out_ids.clear();
+    out_vals.clear();
+    for (const auto& [tok, bias] : client_bias) {
+        if (tok >= 0 && tok < vocab_size && tok != banned_tok && tok != banned_tok2) {
+            out_ids.push_back(tok);
+            out_vals.push_back(bias);
+        }
+    }
+    auto add_ban = [&](int32_t tok) {
+        if (tok >= 0 && tok < vocab_size) {
+            out_ids.push_back(tok);
+            out_vals.push_back(-1e30f);
+        }
+    };
+    add_ban(banned_tok);
+    if (banned_tok2 != banned_tok) add_ban(banned_tok2);
+}
+
+// CPU sampler behind NemoChonkHttpServer::sample_logits (engine-free, unit-testable).
+int32_t sample_logits_host(
+    const float* logits,
+    int vocab_size,
+    const NemoChonkGenParams& params,
+    const std::vector<int64_t>& gen_ids,
+    uint64_t& rng_state,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    const uint32_t* grammar_mask,
+    bool mask_reserved_992_995,
+    int32_t eos_id);
+
 struct NemoChonkGenResult {
     std::vector<int64_t> gen_ids;
     std::string finish_reason = "length";
@@ -1987,6 +2094,7 @@ struct NemoChonkGenResult {
     double persistent_elapsed_s = 0.0;
     double persistent_timeout_s = 0.0;
     bool aborted = false;
+    bool preempted = false;
     bool console_aborted = false;
     bool think_forced = false;
     double clm_hit_pct = 0.0;
@@ -2338,7 +2446,7 @@ struct RuntimeConfig {
     bool clm_autosave = true;
     int think_budget = 0;                   // 0 = OFF/unlimited
     std::string default_effort = "high";    // "none"|"low"|"high"|"max"|"persistent"
-    std::string effort_switch_mode = "exact"; // "exact"|"append"|"cap"
+    std::string effort_switch_mode = "exact"; // "exact"|"append"|"cap"|"hybrid"
     uint64_t spill_limit_gib = 0;
     std::string pinned_lora;
     bool living_core_readonly = false;      // strictly ONE-WAY: false -> true only
@@ -2441,8 +2549,8 @@ public:
             }
             std::string em = patch["effort_switch_mode"].get<std::string>();
             for (char& c : em) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (em != "exact" && em != "append" && em != "cap") {
-                err = "'effort_switch_mode' must be one of: exact, append, cap";
+            if (em != "exact" && em != "append" && em != "cap" && em != "hybrid") {
+                err = "'effort_switch_mode' must be one of: exact, append, cap, hybrid";
                 return 400;
             }
             out.effort_switch_mode = std::move(em);
@@ -2597,6 +2705,206 @@ private:
     std::unordered_map<std::string, FileState> files_;
 };
 
+// Shared testable helpers for Pillar #3 / M1 HTTP contracts.
+inline bool resolve_per_request_effort_mode(
+    const std::string& header_value,
+    const nlohmann::json& body,
+    std::optional<EffortSwitchMode>& out_mode,
+    std::string& err_out)
+{
+    out_mode.reset();
+    err_out.clear();
+    if (!header_value.empty()) {
+        EffortSwitchMode m = EffortSwitchMode::Exact;
+        if (!try_parse_effort_switch_mode(header_value, m)) {
+            err_out = "Invalid X-MegaSlot-Effort-Switch header (expected exact|cap|append|hybrid)";
+            return false;
+        }
+        out_mode = m;
+        return true;
+    }
+    if (body.is_object() && body.contains("effort_switch_mode")) {
+        if (!body["effort_switch_mode"].is_string()) {
+            err_out = "'effort_switch_mode' must be a string (exact|cap|append|hybrid)";
+            return false;
+        }
+        EffortSwitchMode m = EffortSwitchMode::Exact;
+        if (!try_parse_effort_switch_mode(body["effort_switch_mode"].get<std::string>(), m)) {
+            err_out = "Invalid 'effort_switch_mode' (expected exact|cap|append|hybrid)";
+            return false;
+        }
+        out_mode = m;
+    }
+    return true;
+}
+
+template <typename ServerT>
+inline void register_web_ui_routes(ServerT& svr, bool no_web_ui) {
+    if (no_web_ui) {
+        auto disabled_ui = [](const auto&, auto& res) {
+            res.status = 404;
+            res.set_content("{\"error\":\"web_ui_disabled\"}", "application/json");
+        };
+        svr.Get("/", disabled_ui);
+        svr.Get("/ui", disabled_ui);
+    } else {
+        auto serve_web_ui = [](const auto&, auto& res) {
+            const auto html = web_ui_html();
+            res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
+        };
+        svr.Get("/", serve_web_ui);
+        svr.Get("/ui", serve_web_ui);
+    }
+}
+
+struct Slot0HttpResult {
+    int http_status = 200;
+    nlohmann::json body;
+};
+
+template <typename StatusFn, typename ApplyFn>
+inline Slot0HttpResult handle_slot0_post(
+    const std::string& raw_body,
+    bool loaded,
+    float saved_alpha,
+    PriorityTurnGate& gate,
+    int busy_timeout_ms,
+    StatusFn&& status_fn,
+    ApplyFn&& apply_fn)
+{
+    if (!loaded) {
+        return {400, nlohmann::json{
+            {"ok", false},
+            {"error", "No --lora-slot0 adapter loaded at startup"},
+            {"slot0", status_fn()}
+        }};
+    }
+    nlohmann::json body = nlohmann::json::object();
+    if (!raw_body.empty()) {
+        try {
+            body = nlohmann::json::parse(raw_body);
+        } catch (const std::exception& e) {
+            return {400, nlohmann::json{{"ok", false}, {"error", std::string("Invalid JSON: ") + e.what()}}};
+        }
+    }
+    if (!body.is_object()) {
+        return {400, nlohmann::json{{"ok", false}, {"error", "Expected JSON object"}}};
+    }
+    bool has_enabled = body.contains("enabled");
+    bool has_alpha = body.contains("alpha");
+    if (!has_enabled && !has_alpha) {
+        return {400, nlohmann::json{{"ok", false}, {"error", "Expected 'alpha' and/or 'enabled'"}}};
+    }
+    bool enabled = true;
+    if (has_enabled) {
+        if (!body["enabled"].is_boolean()) {
+            return {400, nlohmann::json{{"ok", false}, {"error", "'enabled' must be a boolean"}}};
+        }
+        enabled = body["enabled"].get<bool>();
+    }
+    float target_alpha = 0.0f;
+    if (has_alpha) {
+        if (!body["alpha"].is_number()) {
+            return {400, nlohmann::json{{"ok", false}, {"error", "'alpha' must be a number in [0.0, 1.15]"}}};
+        }
+        const double dv = body["alpha"].get<double>();
+        const float av = static_cast<float>(dv);
+        if (!std::isfinite(dv) || !is_valid_slot0_alpha(av)) {
+            return {400, nlohmann::json{{"ok", false}, {"error", "'alpha' must be in [0.0, 1.15]"}}};
+        }
+        target_alpha = enabled ? av : 0.0f;
+    } else {
+        target_alpha = enabled ? (saved_alpha > 0.0f ? saved_alpha : 1.0f) : 0.0f;
+    }
+    auto lease = gate.acquire_for(RequestPriority::High, nullptr, busy_timeout_ms);
+    if (!lease) {
+        return {409, nlohmann::json{
+            {"ok", false},
+            {"pending", false},
+            {"error", "Engine busy — retry slot0 update"}
+        }};
+    }
+    const bool ok = apply_fn(target_alpha);
+    return {ok ? 200 : 400, nlohmann::json{{"ok", ok}, {"slot0", status_fn()}}};
+}
+
+// Standalone testable EffortSwitch resolution helper (mirrors NemoChonkHttpServer).
+struct EffortSwitchOutcome {
+    std::vector<uint8_t> layout;
+    std::string effective_effort;
+    std::string header_value;
+    int cap_think_budget = 0;
+    bool used_exact_fallback = false;
+};
+
+inline EffortSwitchOutcome resolve_effort_switch_policy(
+    EffortLog& log,
+    const std::vector<uint64_t>& keys,
+    const std::string& eff_norm,
+    EffortSwitchMode mode,
+    int max_tokens,
+    int max_to_high_cap = -1)
+{
+    EffortSwitchOutcome er;
+    er.effective_effort = eff_norm;
+    if (mode == EffortSwitchMode::Exact) {
+        log.record_exact_layout(keys, effort_string_to_id(eff_norm));
+        er.header_value = format_effort_response_header(eff_norm, "exact");
+        return er;
+    }
+
+    const uint8_t want_id = effort_string_to_id(eff_norm);
+    const int eff_max_to_high = (max_to_high_cap > 0) ? max_to_high_cap : resolve_max_to_high_cap_tokens();
+    auto compute_cap_budget = [&](uint8_t want, uint8_t active) -> int {
+        if (want >= active) return 0;
+        if (want == 0u) return 1; // 0 means unlimited in ThinkBudget
+        if (want == 1u) return kEffortLowThinkCapTokens;
+        if (active == 3u && want == 2u) return eff_max_to_high;
+        return std::max(1, hf::effort_think_budget(eff_norm, max_tokens));
+    };
+
+    if (mode == EffortSwitchMode::Hybrid) {
+        EffortLog::Layout existing;
+        if (!log.peek_latest_layout(keys, existing) || existing.empty()) {
+            log.record_exact_layout(keys, want_id);
+            er.layout.assign(keys.size(), want_id);
+            er.header_value = format_effort_response_header(eff_norm, "exact");
+            return er;
+        }
+        const uint8_t latest_id = existing.back();
+        if (want_id > latest_id) {
+            // Exceeds active header effort: fall back cleanly to exact re-prefill!
+            log.record_exact_layout(keys, want_id);
+            er.used_exact_fallback = true;
+            er.header_value = format_effort_response_header(eff_norm, "exact");
+            return er;
+        }
+        er.layout = existing;
+        er.layout.resize(keys.size(), latest_id);
+        if (want_id < latest_id) {
+            er.cap_think_budget = compute_cap_budget(want_id, latest_id);
+            er.header_value = format_effort_response_header(eff_norm, "capped");
+        } else {
+            er.header_value = format_effort_response_header(eff_norm, "unchanged");
+        }
+        return er;
+    }
+
+    // EffortSwitchMode::Cap: compare against LATEST effort header (l.back()), report truthfully!
+    er.layout = log.lookup_cap_layout(keys, want_id);
+    const uint8_t latest_id = er.layout.empty() ? want_id : er.layout.back();
+    if (want_id < latest_id) {
+        er.cap_think_budget = compute_cap_budget(want_id, latest_id);
+        er.header_value = format_effort_response_header(eff_norm, "capped");
+    } else if (want_id == latest_id) {
+        er.header_value = format_effort_response_header(eff_norm, "unchanged");
+    } else {
+        er.effective_effort = effort_id_to_string(latest_id);
+        er.header_value = format_effort_response_header(eff_norm, "re-prefill-required");
+    }
+    return er;
+}
+
 // Standalone OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/1.1 + SSE server
 // backed by NemoChonkEngine (Mistral-5 hybrid GDP + DSA + Shortcut-MoE + MTP).
 class NemoChonkHttpServer {
@@ -2664,7 +2972,8 @@ private:
         ChatEncodeOptions& copts,
         int max_tokens,
         const std::string& eff_norm,
-        const RuntimeConfig* rc = nullptr);
+        const RuntimeConfig* rc = nullptr,
+        std::optional<EffortSwitchMode> mode_override = std::nullopt);
     std::shared_ptr<const GrammarVocabIndex> ensure_grammar_vocab();
     const std::vector<int32_t>& ensure_nowait_tokens();
 
@@ -2675,6 +2984,7 @@ private:
         const std::vector<int64_t>& gen_ids,
         uint64_t& rng_state,
         int32_t banned_tok = -1,
+        int32_t banned_tok2 = -1,
         const uint32_t* grammar_mask = nullptr) const;
 
     NemoChonkGenResult run_generation(
@@ -2728,6 +3038,7 @@ private:
     std::atomic<int> waiting_real_requests_{0};
     mutable std::mutex pinned_lora_mtx_;
     std::string pinned_lora_;
+    std::atomic<float> slot0_saved_alpha_{1.0f};
     EffortLog effort_log_;
     std::string effort_log_path_;
 

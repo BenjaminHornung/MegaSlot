@@ -14,6 +14,27 @@
 #include "kvarn_kv.cuh"
 #include "model_weights.cuh"
 
+// Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
+// Executes before any shared memory access, global weight load, or __syncthreads();
+// readfirstlane ensures every lane in a wavefront takes the exact same branch.
+#ifndef MEGA_EARLY_EXIT_IF_STOPPED
+#if defined(__HIP_PLATFORM_AMD__)
+#define MEGA_EARLY_EXIT_IF_STOPPED(d_stop_ptr) \
+  do { \
+    if ((d_stop_ptr) != nullptr) { \
+      const int _ms_st = __builtin_amdgcn_readfirstlane( \
+          __scoped_atomic_load_n(const_cast<int32_t*>(d_stop_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)); \
+      if (_ms_st != 0) return; \
+    } \
+  } while (0)
+#else
+#define MEGA_EARLY_EXIT_IF_STOPPED(d_stop_ptr) \
+  do { \
+    if ((d_stop_ptr) != nullptr && *((const volatile int32_t*)(d_stop_ptr)) != 0) return; \
+  } while (0)
+#endif
+#endif
+
 namespace hf {
 
 // Streaming (non-temporal) weight loads for EXL3 decode kernels:
@@ -300,7 +321,8 @@ void launch_exl3_linear_prerotated(
     int M,
     cudaStream_t stream,
     int nt_override = -1,
-    int y_row_stride = 0
+    int y_row_stride = 0,
+    const int32_t* d_early_stop = nullptr
 );
 
 // Fused multi-projection 6-bpw EXL3 linear sharing the same input x (M <= 8, count in 2..4).
@@ -339,7 +361,8 @@ void launch_exl3_linear_f32(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    int nt_override = -1
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr
 );
 
 // Portable CUDA+HIP fused multi-output EXL3 linear taking FP32 input directly (zero f32->f16 launch!).
@@ -350,7 +373,8 @@ void launch_exl3_multi_linear_f32(
     const Exl3MultiProj6& spec,
     int M,
     cudaStream_t stream,
-    int nt_override = -1
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr
 );
 
 // Portable CUDA+HIP fused EXL3 FFN (SharedExp / Dense) for M <= 8:
@@ -365,7 +389,8 @@ void launch_exl3_ffn_clamped_relu2_f32(
     float* y_f32,
     int M,
     cudaStream_t stream,
-    int nt_override = -1
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr
 );
 
 // Portable CUDA+HIP fused M=1 EXL3 GEMV + WHT128 + svh + zero-materialization argmax (ideal for 262K LM head).
@@ -378,7 +403,9 @@ void launch_exl3_linear_argmax_f32(
     int32_t* d_out_argmax,
     cudaStream_t stream,
     int nt_override = -1,
-    int banned_tok = -1
+    int banned_tok = -1,
+    bool mask_reserved_992_995 = false,
+    int banned_tok2 = -1
 );
 
 // Portable CUDA+HIP fused M=1 EXL3 GEMV + WHT128 + svh + argmax + exact online softmax top-1 prob.
@@ -396,7 +423,9 @@ void launch_exl3_linear_argmax_prob_f32(
     cudaStream_t stream,
     const int32_t* d_block_ids = nullptr,
     int num_blocks = 0,
-    int nt_override = -1
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr,
+    bool mask_reserved_992_995 = false
 );
 
 void launch_moe_decode_verify(

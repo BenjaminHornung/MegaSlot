@@ -88,6 +88,8 @@ struct ServerConfig {
     bool clm_residual_enabled = false;   // --clm-residual (opt-in Phase B counterfactual logit overrides; default false)
     int clm_autosave_every = 32;         // periodic atomic Tier-1 save cadence (requests)
     std::string pinned_lora;             // --lora-pinned <name>: untagged requests inherit this adapter
+    bool no_web_ui = false;              // --no-web-ui: disable Web UI HTML routes (/, /ui -> 404 JSON)
+    std::string studio_url = "http://127.0.0.1:4482"; // --studio-url: Studio Chat health/link URL
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).

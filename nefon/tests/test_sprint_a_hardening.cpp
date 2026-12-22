@@ -905,7 +905,8 @@ static void test_web_ui_sprint_a_assertions() {
     check(html.find("suppressThinkToggle") == std::string_view::npos, "suppressThinkToggle hack removed");
     check(html.find("ans-placeholder") != std::string_view::npos, "answer placeholder class present");
     check(html.find("word-break:break-word") != std::string_view::npos, "answer wrapping rule present");
-    check(html.find("CORE v6 · NOT WIRED") != std::string_view::npos, "honest live Slot 0 read-only chip present");
+    check(html.find("/api/slot0") != std::string_view::npos, "live Slot 0 /api/slot0 route wired");
+    check(html.find("NO ADAPTER") != std::string_view::npos, "honest NO ADAPTER Slot 0 chip present");
     check(html.find("patchTurnDom") != std::string_view::npos, "in-place turn DOM patcher present");
 
     // Ensure fake non-wired Tab 4 switches are gone.

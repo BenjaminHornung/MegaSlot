@@ -579,14 +579,15 @@ void mxfp8_gemv_argmax_stage1_kernel(
     float* __restrict__ block_max_val,
     int32_t* __restrict__ block_max_idx,
     int N,
-    int K)
+    int K,
+    bool mask_reserved_992_995)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
 
     float val = -3.402823466e+38f;
-    if (row < N) {
+    if (row < N && !(mask_reserved_992_995 && N > 995 && row >= 992 && row <= 995)) {
         const int n16 = K >> 4;
         const int ng = K >> 5;
         const uint4* w_row16 = reinterpret_cast<const uint4*>(W_fp8 + size_t(row) * size_t(K));
@@ -634,8 +635,10 @@ void bf16_gemv_m1_kernel(
     float* __restrict__ y_f32,
     int N,
     int K,
-    bool add_to_y)
+    bool add_to_y,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
@@ -664,8 +667,10 @@ void bf16_gemv_m1_splitk_kernel(
     float* __restrict__ y_f32,
     int N,
     int K,
-    bool add_to_y)
+    bool add_to_y,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int row = blockIdx.x;
     if (row >= N) return;
     const int tid = threadIdx.x;
@@ -893,8 +898,10 @@ void bf16_gemm_generic_kernel(
     int M,
     int N,
     int K,
-    bool add_to_y)
+    bool add_to_y,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
@@ -922,14 +929,15 @@ void bf16_gemv_argmax_stage1_kernel(
     float* __restrict__ block_max_val,
     int32_t* __restrict__ block_max_idx,
     int N,
-    int K)
+    int K,
+    bool mask_reserved_992_995)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
 
     float val = -3.402823466e+38f;
-    if (row < N) {
+    if (row < N && !(mask_reserved_992_995 && N > 995 && row >= 992 && row <= 995)) {
         const uint16_t* w_row = W_bf16 + size_t(row) * size_t(K);
         float acc = 0.0f;
         if ((K & 7) == 0) {
@@ -2134,7 +2142,8 @@ void launch_exl3_matrix_linear(
     bool add_to_y,
     void* d_scratch,
     cudaStream_t stream,
-    int nt_override)
+    int nt_override,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || w.in_features <= 0 || w.out_features <= 0) return;
     if (d_scratch == nullptr) {
@@ -2163,7 +2172,7 @@ void launch_exl3_matrix_linear(
     void* scratch_rest = static_cast<void*>(base + off);
     if (M <= 8) {
         // 1-kernel zero-atomic fused LDS-WHT-in + EXL3 GEMV + WHT-out when eligible (fallback to split-K!)
-        hf::launch_exl3_linear_f32(x_f32, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+        hf::launch_exl3_linear_f32(x_f32, scratch_rest, w, y_target, nullptr, M, stream, nt_override, d_early_stop);
     } else {
         // Fused F32 -> suh*x -> WHT128 -> FP16 (eliminates separate f32_to_f16 + wht128_in!)
         half* x_rot = reinterpret_cast<half*>(base);
@@ -2190,19 +2199,20 @@ void launch_exl3_matrix_linear_multi(
     void* d_scratch,
     cudaStream_t stream,
     int nt_override,
-    const int* y_row_stride)
+    const int* y_row_stride,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || count <= 0 || !weights || !y_f32) return;
     if (d_scratch == nullptr) {
         throw std::invalid_argument("launch_exl3_matrix_linear_multi: d_scratch must not be null");
     }
     if (count == 1 && (!y_row_stride || y_row_stride[0] <= 0 || y_row_stride[0] == weights[0]->out_features)) {
-        launch_exl3_matrix_linear(*weights[0], x_f32, y_f32[0], M, false, d_scratch, stream, nt_override);
+        launch_exl3_matrix_linear(*weights[0], x_f32, y_f32[0], M, false, d_scratch, stream, nt_override, d_early_stop);
         return;
     }
     if (count > 4) {
         for (int i = 0; i < count; ++i) {
-            launch_exl3_matrix_linear(*weights[i], x_f32, y_f32[i], M, false, d_scratch, stream, nt_override);
+            launch_exl3_matrix_linear(*weights[i], x_f32, y_f32[i], M, false, d_scratch, stream, nt_override, d_early_stop);
         }
         return;
     }
@@ -2214,7 +2224,7 @@ void launch_exl3_matrix_linear_multi(
         spec.y_f16[i] = nullptr;
         spec.y_row_stride[i] = y_row_stride ? y_row_stride[i] : 0;
     }
-    hf::launch_exl3_multi_linear_f32(x_f32, d_scratch, spec, M, stream, nt_override);
+    hf::launch_exl3_multi_linear_f32(x_f32, d_scratch, spec, M, stream, nt_override, d_early_stop);
 }
 
 void launch_exl3_ffn_clamped_relu2(
@@ -2228,7 +2238,8 @@ void launch_exl3_ffn_clamped_relu2(
     cudaStream_t stream,
     int nt_override,
     float* d_inter_f32,
-    size_t scratch_budget_bytes)
+    size_t scratch_budget_bytes,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || w1.in_features <= 0 || w1.out_features <= 0 || w2.out_features <= 0) return;
     if (d_scratch == nullptr) {
@@ -2236,7 +2247,7 @@ void launch_exl3_ffn_clamped_relu2(
     }
     if (M <= 8) {
         hf::launch_exl3_ffn_clamped_relu2_f32(
-            x_f32, d_scratch, w1, w2, clamp_scale, y_f32, M, stream, nt_override);
+            x_f32, d_scratch, w1, w2, clamp_scale, y_f32, M, stream, nt_override, d_early_stop);
         return;
     }
     auto align256 = [](size_t n) noexcept -> size_t {
@@ -2298,14 +2309,17 @@ void launch_exl3_matrix_argmax(
     void* d_scratch,
     cudaStream_t stream,
     int nt_override,
-    int banned_tok)
+    int banned_tok,
+    bool mask_reserved_992_995,
+    int banned_tok2)
 {
     if (w.in_features <= 0 || w.out_features <= 0) return;
     if (d_scratch == nullptr || d_argmax_scratch == nullptr || d_out_argmax == nullptr) {
         throw std::invalid_argument("launch_exl3_matrix_argmax: null scratch/output pointer");
     }
     hf::launch_exl3_linear_argmax_f32(
-        x_f32, d_scratch, w, d_argmax_scratch, d_out_argmax, stream, nt_override, banned_tok);
+        x_f32, d_scratch, w, d_argmax_scratch, d_out_argmax, stream, nt_override, banned_tok,
+        mask_reserved_992_995, banned_tok2);
 }
 
 void launch_exl3_matrix_argmax_prob(
@@ -2318,7 +2332,9 @@ void launch_exl3_matrix_argmax_prob(
     cudaStream_t stream,
     const int32_t* d_block_ids,
     int num_blocks,
-    int nt_override)
+    int nt_override,
+    const int32_t* d_early_stop,
+    bool mask_reserved_992_995)
 {
     if (w.in_features <= 0 || w.out_features <= 0) return;
     if (d_scratch == nullptr || d_argmax_scratch == nullptr || d_out_argmax == nullptr) {
@@ -2326,7 +2342,7 @@ void launch_exl3_matrix_argmax_prob(
     }
     hf::launch_exl3_linear_argmax_prob_f32(
         x_f32, d_scratch, w, d_argmax_scratch, d_out_argmax, d_out_prob, stream,
-        d_block_ids, num_blocks, nt_override);
+        d_block_ids, num_blocks, nt_override, d_early_stop, mask_reserved_992_995);
 }
 
 void launch_mxfp8_dequant_bf16(
@@ -2798,7 +2814,8 @@ void launch_bf16_linear(
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int nt_override)
+    int nt_override,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if (M > 8 && N <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&
@@ -2813,19 +2830,19 @@ void launch_bf16_linear(
         if (N <= 512 && K >= 1024) {
             if (use_nt) {
                 bf16_gemv_m1_splitk_kernel<true><<<N, 128, 0, stream>>>(
-                    W_bf16, x_f32, y_f32, N, K, add_to_y);
+                    W_bf16, x_f32, y_f32, N, K, add_to_y, d_early_stop);
             } else {
                 bf16_gemv_m1_splitk_kernel<false><<<N, 128, 0, stream>>>(
-                    W_bf16, x_f32, y_f32, N, K, add_to_y);
+                    W_bf16, x_f32, y_f32, N, K, add_to_y, d_early_stop);
             }
         } else {
             const int blocks = (N + 3) / 4;
             if (use_nt) {
                 bf16_gemv_m1_kernel<true><<<blocks, 128, 0, stream>>>(
-                    W_bf16, x_f32, y_f32, N, K, add_to_y);
+                    W_bf16, x_f32, y_f32, N, K, add_to_y, d_early_stop);
             } else {
                 bf16_gemv_m1_kernel<false><<<blocks, 128, 0, stream>>>(
-                    W_bf16, x_f32, y_f32, N, K, add_to_y);
+                    W_bf16, x_f32, y_f32, N, K, add_to_y, d_early_stop);
             }
         }
         HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -2879,7 +2896,7 @@ void launch_bf16_linear(
 
     // Generic unaligned K fallback
     dim3 grid((N + 3) / 4, M);
-    bf16_gemm_generic_kernel<<<grid, 128, 0, stream>>>(W_bf16, x_f32, y_f32, M, N, K, add_to_y);
+    bf16_gemm_generic_kernel<<<grid, 128, 0, stream>>>(W_bf16, x_f32, y_f32, M, N, K, add_to_y, d_early_stop);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -2934,12 +2951,13 @@ void launch_linear(
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int nt_override)
+    int nt_override,
+    const int32_t* d_early_stop)
 {
     if (w.is_exl3) {
         launch_exl3_matrix_linear(
             w.exl3, x_f32, y_f32, M, add_to_y,
-            static_cast<void*>(d_scratch_bf16), stream, nt_override);
+            static_cast<void*>(d_scratch_bf16), stream, nt_override, d_early_stop);
         return;
     }
     if (w.is_q4) {
@@ -3006,7 +3024,7 @@ void launch_linear(
         launch_bf16_linear(
             static_cast<const uint16_t*>(w.ptr),
             x_f32, y_f32, M, w.rows, w.cols,
-            add_to_y, d_scratch_bf16, cublas, stream, nt_override);
+            add_to_y, d_scratch_bf16, cublas, stream, nt_override, d_early_stop);
     }
 }
 
@@ -3018,7 +3036,8 @@ void launch_mxfp8_gemv_argmax_f32(
     int32_t* d_argmax_out,
     int N,
     int K,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool mask_reserved_992_995)
 {
     if (N <= 0 || K <= 0) return;
     if ((K & 31) != 0) {
@@ -3028,7 +3047,7 @@ void launch_mxfp8_gemv_argmax_f32(
     float* b_vals = d_scratch;
     int32_t* b_idxs = reinterpret_cast<int32_t*>(d_scratch + blocks);
     mxfp8_gemv_argmax_stage1_kernel<<<blocks, 128, 0, stream>>>(
-        W_fp8, W_ue8m0, x_f32, b_vals, b_idxs, N, K);
+        W_fp8, W_ue8m0, x_f32, b_vals, b_idxs, N, K, mask_reserved_992_995);
     HF_CUDA_CHECK(cudaPeekAtLastError());
     argmax_reduce_blocks_kernel<<<1, 256, 0, stream>>>(
         b_vals, b_idxs, d_argmax_out, blocks);
@@ -3042,14 +3061,15 @@ void launch_bf16_gemv_argmax_f32(
     int32_t* d_argmax_out,
     int N,
     int K,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool mask_reserved_992_995)
 {
     if (N <= 0 || K <= 0) return;
     const int blocks = (N + 3) / 4;
     float* b_vals = d_scratch;
     int32_t* b_idxs = reinterpret_cast<int32_t*>(d_scratch + blocks);
     bf16_gemv_argmax_stage1_kernel<<<blocks, 128, 0, stream>>>(
-        W_bf16, x_f32, b_vals, b_idxs, N, K);
+        W_bf16, x_f32, b_vals, b_idxs, N, K, mask_reserved_992_995);
     HF_CUDA_CHECK(cudaPeekAtLastError());
     argmax_reduce_blocks_kernel<<<1, 256, 0, stream>>>(
         b_vals, b_idxs, d_argmax_out, blocks);
@@ -4611,8 +4631,11 @@ void mxfp8_gemv_argmax_prob_stage1_kernel(
     int32_t* __restrict__ block_max_idx,
     float* __restrict__ block_sumexp,
     int num_rows,
-    int K)
+    int K,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool mask_reserved_992_995 = false)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int local_r = blockIdx.x * 4 + warp;
@@ -4620,18 +4643,21 @@ void mxfp8_gemv_argmax_prob_stage1_kernel(
     float val = -3.402823466e+38f;
     int32_t row_id = 0x7FFFFFFF;
     if (local_r < num_rows) {
-        row_id = (d_row_ids != nullptr) ? d_row_ids[local_r] : local_r;
-        const int n16 = K >> 4;
-        const int ng = K >> 5;
-        const uint4* w_row16 = reinterpret_cast<const uint4*>(W_fp8 + size_t(row_id) * size_t(K));
-        const uint8_t* s_row = W_ue8m0 + size_t(row_id) * size_t(ng);
-        float acc = 0.0f;
-        for (int g16 = lane; g16 < n16; g16 += 32) {
-            const uint4 w_vec = w_row16[g16];
-            const float sc = nemochonk_ue8m0_to_f32(s_row[g16 >> 1]);
-            acc = fmaf(mxfp8_16_dot_f32(w_vec, x_f32 + (g16 << 4)), sc, acc);
+        const int32_t cand_id = (d_row_ids != nullptr) ? d_row_ids[local_r] : local_r;
+        if (!(mask_reserved_992_995 && cand_id >= 992 && cand_id <= 995)) {
+            row_id = cand_id;
+            const int n16 = K >> 4;
+            const int ng = K >> 5;
+            const uint4* w_row16 = reinterpret_cast<const uint4*>(W_fp8 + size_t(row_id) * size_t(K));
+            const uint8_t* s_row = W_ue8m0 + size_t(row_id) * size_t(ng);
+            float acc = 0.0f;
+            for (int g16 = lane; g16 < n16; g16 += 32) {
+                const uint4 w_vec = w_row16[g16];
+                const float sc = nemochonk_ue8m0_to_f32(s_row[g16 >> 1]);
+                acc = fmaf(mxfp8_16_dot_f32(w_vec, x_f32 + (g16 << 4)), sc, acc);
+            }
+            val = nc_warp_sum32(acc);
         }
-        val = nc_warp_sum32(acc);
     }
 
     __shared__ float s_v[4];
@@ -4666,8 +4692,11 @@ void bf16_gemv_argmax_prob_stage1_kernel(
     int32_t* __restrict__ block_max_idx,
     float* __restrict__ block_sumexp,
     int num_rows,
-    int K)
+    int K,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool mask_reserved_992_995 = false)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int local_r = blockIdx.x * 4 + warp;
@@ -4675,21 +4704,24 @@ void bf16_gemv_argmax_prob_stage1_kernel(
     float val = -3.402823466e+38f;
     int32_t row_id = 0x7FFFFFFF;
     if (local_r < num_rows) {
-        row_id = (d_row_ids != nullptr) ? d_row_ids[local_r] : local_r;
-        const uint16_t* w_row = W_bf16 + size_t(row_id) * size_t(K);
-        float acc = 0.0f;
-        if ((K & 7) == 0) {
-            const int n8 = K >> 3;
-            const uint4* w_row8 = reinterpret_cast<const uint4*>(w_row);
-            for (int g8 = lane; g8 < n8; g8 += 32) {
-                acc += bf16_8_dot_f32(w_row8[g8], x_f32 + (g8 << 3));
+        const int32_t cand_id = (d_row_ids != nullptr) ? d_row_ids[local_r] : local_r;
+        if (!(mask_reserved_992_995 && cand_id >= 992 && cand_id <= 995)) {
+            row_id = cand_id;
+            const uint16_t* w_row = W_bf16 + size_t(row_id) * size_t(K);
+            float acc = 0.0f;
+            if ((K & 7) == 0) {
+                const int n8 = K >> 3;
+                const uint4* w_row8 = reinterpret_cast<const uint4*>(w_row);
+                for (int g8 = lane; g8 < n8; g8 += 32) {
+                    acc += bf16_8_dot_f32(w_row8[g8], x_f32 + (g8 << 3));
+                }
+            } else {
+                for (int k = lane; k < K; k += 32) {
+                    acc = fmaf(nemochonk_bf16_bits_to_f32(w_row[k]), x_f32[k], acc);
+                }
             }
-        } else {
-            for (int k = lane; k < K; k += 32) {
-                acc = fmaf(nemochonk_bf16_bits_to_f32(w_row[k]), x_f32[k], acc);
-            }
+            val = nc_warp_sum32(acc);
         }
-        val = nc_warp_sum32(acc);
     }
 
     __shared__ float s_v[4];
@@ -4722,8 +4754,10 @@ void argmax_prob_reduce_blocks_kernel(
     const float* __restrict__ sumexp,
     int32_t* __restrict__ out_argmax,
     float* __restrict__ out_prob,
-    int nblocks)
+    int nblocks,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int tid = threadIdx.x;
     float bv = -3.402823466e+38f;
     int32_t bi = 0x7FFFFFFF;
@@ -5302,7 +5336,9 @@ void launch_mxfp8_gemv_argmax_prob_f32(
     int K,
     cudaStream_t stream,
     const int32_t* d_row_ids,
-    int num_rows)
+    int num_rows,
+    const int32_t* d_early_stop,
+    bool mask_reserved_992_995)
 {
     const int rows_eff = (d_row_ids != nullptr && num_rows > 0) ? num_rows : N;
     if (rows_eff <= 0 || K <= 0) return;
@@ -5314,10 +5350,11 @@ void launch_mxfp8_gemv_argmax_prob_f32(
     int32_t* b_idxs = reinterpret_cast<int32_t*>(d_scratch + blocks);
     float* b_sumexp = d_scratch + 2 * blocks;
     mxfp8_gemv_argmax_prob_stage1_kernel<<<blocks, 128, 0, stream>>>(
-        W_fp8, W_ue8m0, x_f32, d_row_ids, b_vals, b_idxs, b_sumexp, rows_eff, K);
+        W_fp8, W_ue8m0, x_f32, d_row_ids, b_vals, b_idxs, b_sumexp, rows_eff, K, d_early_stop,
+        mask_reserved_992_995 && (N > 995));
     HF_CUDA_CHECK(cudaPeekAtLastError());
     argmax_prob_reduce_blocks_kernel<<<1, 256, 0, stream>>>(
-        b_vals, b_idxs, b_sumexp, d_argmax_out, d_prob_out, blocks);
+        b_vals, b_idxs, b_sumexp, d_argmax_out, d_prob_out, blocks, d_early_stop);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -5331,7 +5368,9 @@ void launch_bf16_gemv_argmax_prob_f32(
     int K,
     cudaStream_t stream,
     const int32_t* d_row_ids,
-    int num_rows)
+    int num_rows,
+    const int32_t* d_early_stop,
+    bool mask_reserved_992_995)
 {
     const int rows_eff = (d_row_ids != nullptr && num_rows > 0) ? num_rows : N;
     if (rows_eff <= 0 || K <= 0) return;
@@ -5340,10 +5379,11 @@ void launch_bf16_gemv_argmax_prob_f32(
     int32_t* b_idxs = reinterpret_cast<int32_t*>(d_scratch + blocks);
     float* b_sumexp = d_scratch + 2 * blocks;
     bf16_gemv_argmax_prob_stage1_kernel<<<blocks, 128, 0, stream>>>(
-        W_bf16, x_f32, d_row_ids, b_vals, b_idxs, b_sumexp, rows_eff, K);
+        W_bf16, x_f32, d_row_ids, b_vals, b_idxs, b_sumexp, rows_eff, K, d_early_stop,
+        mask_reserved_992_995 && (N > 995));
     HF_CUDA_CHECK(cudaPeekAtLastError());
     argmax_prob_reduce_blocks_kernel<<<1, 256, 0, stream>>>(
-        b_vals, b_idxs, b_sumexp, d_argmax_out, d_prob_out, blocks);
+        b_vals, b_idxs, b_sumexp, d_argmax_out, d_prob_out, blocks, d_early_stop);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

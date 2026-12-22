@@ -457,14 +457,15 @@ void q4_trunk_gemv_argmax_stage1_kernel(
     float* __restrict__ d_block_vals,
     int32_t* __restrict__ d_block_idx,
     int rows,
-    int cols)
+    int cols,
+    bool mask_reserved_992_995)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * 4 + warp;
 
     float val = -INFINITY;
-    if (row < rows) {
+    if (row < rows && !(mask_reserved_992_995 && rows > 995 && row >= 992 && row <= 995)) {
         const int ng = cols >> 5;
         const uint4* w_row    = reinterpret_cast<const uint4*>(d_q4 + static_cast<size_t>(row) * static_cast<size_t>(cols >> 1));
         const uint16_t* s_row = d_scales + static_cast<size_t>(row) * static_cast<size_t>(ng);
@@ -675,7 +676,8 @@ void launch_q4_trunk_gemv_argmax_f32(
     float* d_out_val,
     float* d_scratch_vals,
     int32_t* d_scratch_idx,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool mask_reserved_992_995)
 {
     if (!w.valid() || (w.cols & 31) != 0) {
         throw std::invalid_argument("launch_q4_trunk_gemv_argmax_f32: invalid Q4TrunkWeight (cols must be multiple of 32)");
@@ -686,7 +688,8 @@ void launch_q4_trunk_gemv_argmax_f32(
 
     const int nblocks = q4_trunk_argmax_scratch_elems(w.rows);
     q4_trunk_gemv_argmax_stage1_kernel<<<nblocks, 128, 0, stream>>>(
-        w.d_q4, w.d_scales, d_x, d_scratch_vals, d_scratch_idx, w.rows, w.cols);
+        w.d_q4, w.d_scales, d_x, d_scratch_vals, d_scratch_idx, w.rows, w.cols,
+        mask_reserved_992_995);
     Q4_TRUNK_CUDA_CHECK(cudaPeekAtLastError());
 
     q4_trunk_argmax_reduce_kernel<<<1, 256, 0, stream>>>(
@@ -757,7 +760,8 @@ void q4_trunk_gemv_argmax_prob_stage1_kernel(
     int32_t* __restrict__ d_block_idx,
     float* __restrict__ d_block_sumexp,
     int num_rows,
-    int cols)
+    int cols,
+    bool mask_reserved_992_995)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -766,21 +770,24 @@ void q4_trunk_gemv_argmax_prob_stage1_kernel(
     float val = -INFINITY;
     int32_t out_id = 0x7FFFFFFF;
     if (local_r < num_rows) {
-        const int src_row = INDIRECT ? d_row_ids[local_r] : local_r;
-        out_id = (d_row_ids != nullptr) ? d_row_ids[local_r] : local_r;
-        const int ng = cols >> 5;
-        const uint4* w_row = reinterpret_cast<const uint4*>(
-            d_q4 + static_cast<size_t>(src_row) * static_cast<size_t>(cols >> 1));
-        const uint16_t* s_row = d_scales + static_cast<size_t>(src_row) * static_cast<size_t>(ng);
+        const int32_t cand_id = (d_row_ids != nullptr) ? d_row_ids[local_r] : local_r;
+        if (!(mask_reserved_992_995 && cand_id >= 992 && cand_id <= 995)) {
+            const int src_row = INDIRECT ? d_row_ids[local_r] : local_r;
+            out_id = cand_id;
+            const int ng = cols >> 5;
+            const uint4* w_row = reinterpret_cast<const uint4*>(
+                d_q4 + static_cast<size_t>(src_row) * static_cast<size_t>(cols >> 1));
+            const uint16_t* s_row = d_scales + static_cast<size_t>(src_row) * static_cast<size_t>(ng);
 
-        float acc = 0.0f;
-        for (int g = lane; g < ng; g += 32) {
-            const uint4 w_vec     = q4_ld_streaming(w_row + g);
-            const uint16_t s_bits = q4_ld_streaming(s_row + g);
-            const float sc        = q4_fp16_bits_to_f32(s_bits);
-            acc = fmaf(q4_group32_dot_f32(w_vec, d_x + (g << 5)), sc, acc);
+            float acc = 0.0f;
+            for (int g = lane; g < ng; g += 32) {
+                const uint4 w_vec     = q4_ld_streaming(w_row + g);
+                const uint16_t s_bits = q4_ld_streaming(s_row + g);
+                const float sc        = q4_fp16_bits_to_f32(s_bits);
+                acc = fmaf(q4_group32_dot_f32(w_vec, d_x + (g << 5)), sc, acc);
+            }
+            val = q4_warp_sum32(acc);
         }
-        val = q4_warp_sum32(acc);
     }
 
     __shared__ float   s_v[4];
@@ -887,7 +894,8 @@ void launch_q4_trunk_gemv_argmax_prob_f32(
     cudaStream_t stream,
     const int32_t* d_row_ids,
     int num_rows,
-    bool indirect_rows)
+    bool indirect_rows,
+    bool mask_reserved_992_995)
 {
     if (!w.valid() || (w.cols & 31) != 0) {
         throw std::invalid_argument("launch_q4_trunk_gemv_argmax_prob_f32: invalid Q4TrunkWeight");
@@ -899,15 +907,16 @@ void launch_q4_trunk_gemv_argmax_prob_f32(
     if (indirect_rows && !d_row_ids) {
         throw std::invalid_argument("launch_q4_trunk_gemv_argmax_prob_f32: indirect_rows requires d_row_ids");
     }
+    const bool eff_mask = mask_reserved_992_995 && (w.rows > 995 || num_rows > 995);
     const int nblocks = q4_trunk_argmax_scratch_elems(rows_eff);
     if (indirect_rows) {
         q4_trunk_gemv_argmax_prob_stage1_kernel<true><<<nblocks, 128, 0, stream>>>(
             w.d_q4, w.d_scales, d_x, d_row_ids,
-            d_scratch_vals, d_scratch_idx, d_scratch_sumexp, rows_eff, w.cols);
+            d_scratch_vals, d_scratch_idx, d_scratch_sumexp, rows_eff, w.cols, eff_mask);
     } else {
         q4_trunk_gemv_argmax_prob_stage1_kernel<false><<<nblocks, 128, 0, stream>>>(
             w.d_q4, w.d_scales, d_x, d_row_ids,
-            d_scratch_vals, d_scratch_idx, d_scratch_sumexp, rows_eff, w.cols);
+            d_scratch_vals, d_scratch_idx, d_scratch_sumexp, rows_eff, w.cols, eff_mask);
     }
     Q4_TRUNK_CUDA_CHECK(cudaPeekAtLastError());
 

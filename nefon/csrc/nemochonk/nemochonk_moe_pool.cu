@@ -4020,8 +4020,10 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
     const Exl3MoeExpertDev* __restrict__ experts,    // [E]
     half* __restrict__ a1_rot,                       // [K, FF]
     int L, int FF, int K, int E,
-    float clamp_scale)
+    float clamp_scale,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [L]
     __shared__ float s_out[128];
 
@@ -4998,8 +5000,10 @@ void nemochonk_exl3_moe_w2_splitk_2n_kernel(
     uint32_t* __restrict__ done_counters = nullptr,
     int M_out = 1,
     int K_out = 1,
-    bool add_to_y = false)
+    bool add_to_y = false,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nb   = blockIdx.x;
@@ -5277,8 +5281,10 @@ void nemochonk_exl3_moe_splitk_kernel(
     uint32_t* __restrict__ done_counters = nullptr,
     int M_out = 1,
     int K_out = 1,
-    bool add_to_y = false)
+    bool add_to_y = false,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nt   = blockIdx.x * 4 + warp;
@@ -5417,8 +5423,10 @@ void nemochonk_exl3_moe_w2_reduce_kernel(
     float* __restrict__ y_out_f32,                   // [M, L]
     int L, int M, int K, int E, int k_grid,
     bool add_to_y,
-    const int32_t* __restrict__ pair_to_slot = nullptr)
+    const int32_t* __restrict__ pair_to_slot = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     __shared__ float s_acc[8][128];
     const int nb   = blockIdx.x;
     const int m    = blockIdx.y;
@@ -5518,8 +5526,10 @@ void nemochonk_exl3_moe_w2_reduce_10w_kernel(
     float* __restrict__ y_out_f32,                   // [M, L]
     int L, int M, int E, int k_grid,
     bool add_to_y,
-    const int32_t* __restrict__ pair_to_slot = nullptr)
+    const int32_t* __restrict__ pair_to_slot = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     __shared__ float s_acc[10][128];
     const int nb   = blockIdx.x;
     const int m    = blockIdx.y;
@@ -5621,16 +5631,17 @@ inline void nc_launch_exl3_w2_reduce(
     bool add_to_y,
     bool use_10w,
     const int32_t* d_pair_to_slot,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr)
 {
     if (use_10w && K == 10) {
         nemochonk_exl3_moe_w2_reduce_10w_kernel<<<dim3(L >> 7, M), 320, 0, stream>>>(
             d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
-            L, M, E, k_grid, add_to_y, d_pair_to_slot);
+            L, M, E, k_grid, add_to_y, d_pair_to_slot, d_early_stop);
     } else {
         nemochonk_exl3_moe_w2_reduce_kernel<<<dim3(L >> 7, M), 256, 0, stream>>>(
             d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
-            L, M, K, E, k_grid, add_to_y, d_pair_to_slot);
+            L, M, K, E, k_grid, add_to_y, d_pair_to_slot, d_early_stop);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -5949,6 +5960,17 @@ MoeCacheStats NemoChonkMoePool::stats() const {
     return s;
 }
 
+void NemoChonkMoePool::refresh_cached_stats() noexcept {
+    const MoeCacheStats s = stats();
+    std::lock_guard<std::mutex> lk(cached_stats_mtx_);
+    cached_stats_ = s;
+}
+
+MoeCacheStats NemoChonkMoePool::cached_stats() const noexcept {
+    std::lock_guard<std::mutex> lk(cached_stats_mtx_);
+    return cached_stats_;
+}
+
 void NemoChonkMoePool::reset_counters() {
     stats_.hits_vram = 0;
     stats_.hits_ram = 0;
@@ -5965,6 +5987,10 @@ void NemoChonkMoePool::reset_counters() {
     next_stats_print_tokens_ = 256;
     if (d_psr_reranks_ != nullptr) {
         (void)cudaMemset(d_psr_reranks_, 0, sizeof(uint64_t));
+    }
+    {
+        std::lock_guard<std::mutex> lk(cached_stats_mtx_);
+        cached_stats_ = stats_;
     }
 }
 
@@ -6685,6 +6711,8 @@ void NemoChonkMoePool::release() {
     exl3_max_expert_bytes_ = 0;
     exl3_max_pairs_ = 0;
     exl3_ws_bytes_ = 0;
+    exl3_experts_rel_start_ = 0;
+    exl3_experts_rel_end_ = 0;
     d_exl3_expert_table_ = nullptr;
     d_exl3_x_rot_ = nullptr;
     d_exl3_a1_rot_ = nullptr;
@@ -6722,6 +6750,10 @@ void NemoChonkMoePool::release() {
     moe_stats_enabled_ = false;
     next_stats_print_tokens_ = 256;
     lru_scratch_cap_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(cached_stats_mtx_);
+        cached_stats_ = MoeCacheStats{};
+    }
 
     if (h_lru_keys_)         { (void)cudaFreeHost(h_lru_keys_); h_lru_keys_ = nullptr; }
     if (h_lru_slots_)        { (void)cudaFreeHost(h_lru_slots_); h_lru_slots_ = nullptr; }
@@ -8675,6 +8707,7 @@ void NemoChonkMoePool::init_exl3(
 
     // Upload resident experts into vram_base (256-byte aligned).
     // Round-robin across layers when partial so every layer gets balanced VRAM coverage.
+    exl3_experts_rel_start_ = v_off;
     std::vector<uint8_t> upload_buf(align256(exl3_max_expert_bytes_));
     size_t resident_bytes = 0;
     int resident_experts = 0;
@@ -8791,6 +8824,7 @@ void NemoChonkMoePool::init_exl3(
         }
     }
 
+    exl3_experts_rel_end_ = v_off;
     int trunk_resident = 0;
     int trunk_total = 0;
     trunk_full_vram_exl3_ = true;
@@ -8981,6 +9015,405 @@ void NemoChonkMoePool::init_exl3(
             double(uniform_base_exl3_bytes - total_exl3_bytes) / (1024.0 * 1024.0),
             base_FF);
     }
+}
+
+bool NemoChonkMoePool::export_exl3_mslot_meta(
+    const void* arena_base,
+    uint64_t arena_capacity,
+    const void* moe_vram_base,
+    size_t moe_vram_bytes,
+    const void* ext_exl3_ws,
+    mslot::MslotMoeMeta& out) const
+{
+    out = {};
+    if (!is_strict_full_vram_exl3() || arena_base == nullptr || moe_vram_base == nullptr) {
+        return false;
+    }
+    const uintptr_t ab = reinterpret_cast<uintptr_t>(arena_base);
+    const uintptr_t mb = reinterpret_cast<uintptr_t>(moe_vram_base);
+    if (mb < ab || uint64_t(mb - ab) > arena_capacity ||
+        uint64_t(moe_vram_bytes) > arena_capacity - uint64_t(mb - ab)) {
+        return false;
+    }
+    if (exl3_experts_rel_start_ > exl3_experts_rel_end_ ||
+        exl3_experts_rel_end_ > moe_vram_bytes) {
+        return false;
+    }
+    auto rel_moe = [&](const void* p, uint64_t& dst) -> bool {
+        if (p == nullptr) { dst = 0; return true; }
+        const uintptr_t pu = reinterpret_cast<uintptr_t>(p);
+        if (pu < mb || uint64_t(pu - mb) >= uint64_t(moe_vram_bytes)) return false;
+        dst = static_cast<uint64_t>(pu - mb);
+        return true;
+    };
+    const uint64_t experts_abs_start = static_cast<uint64_t>(mb - ab) + exl3_experts_rel_start_;
+    const uint64_t experts_abs_end   = static_cast<uint64_t>(mb - ab) + exl3_experts_rel_end_;
+    auto rel_expert_arena = [&](const void* p, size_t min_bytes, uint64_t& dst) -> bool {
+        if (p == nullptr) return false;
+        const uintptr_t pu = reinterpret_cast<uintptr_t>(p);
+        if (pu < ab) return false;
+        const uint64_t off = static_cast<uint64_t>(pu - ab);
+        if (off < experts_abs_start || off > experts_abs_end ||
+            min_bytes > experts_abs_end - off) {
+            return false;
+        }
+        dst = off;
+        return true;
+    };
+
+    out.present = 1u;
+    out.exl3_mode = 1u;
+    out.full_vram_exl3 = full_vram_exl3_ ? 1u : 0u;
+    out.trunk_full_vram_exl3 = trunk_full_vram_exl3_ ? 1u : 0u;
+    out.has_ext_ws = (ext_exl3_ws != nullptr && d_exl3_ws_ == ext_exl3_ws) ? 1u : 0u;
+    out.has_x_rot = (d_exl3_x_rot_ != nullptr) ? 1u : 0u;
+    out.has_cold_scratch = (d_exl3_x_f16_ != nullptr) ? 1u : 0u;
+    out.num_layers = static_cast<int32_t>(layers_.size());
+    out.max_num_experts = max_num_experts_;
+    out.max_ff_dim = max_ff_dim_;
+    out.exl3_max_m_slot = exl3_max_m_slot_;
+    out.exl3_max_expert_bytes = exl3_max_expert_bytes_;
+    out.exl3_max_pairs = exl3_max_pairs_;
+    out.exl3_ws_bytes = exl3_ws_bytes_;
+    out.exl3_reclaimed_scratch_bytes = exl3_reclaimed_scratch_bytes_;
+    out.experts_rel_start = exl3_experts_rel_start_;
+    out.experts_rel_end = exl3_experts_rel_end_;
+    if (!rel_moe(d_exl3_expert_table_, out.rel_expert_table) ||
+        !rel_moe(d_exl3_x_rot_, out.rel_x_rot) ||
+        !rel_moe(d_exl3_a1_rot_, out.rel_a1_rot) ||
+        !rel_moe(d_exl3_x_f16_, out.rel_x_f16) ||
+        !rel_moe(d_exl3_h1_f32_, out.rel_h1_f32) ||
+        !rel_moe(d_exl3_a1_f16_, out.rel_a1_f16) ||
+        !rel_moe(d_exl3_y_f32_, out.rel_y_f32) ||
+        !rel_moe(d_exl3_tok_idx_, out.rel_tok_idx) ||
+        !rel_moe(d_exl3_tok_w_, out.rel_tok_w) ||
+        (!out.has_ext_ws && !rel_moe(d_exl3_ws_, out.rel_ws))) {
+        out = {};
+        return false;
+    }
+    out.stats_vram_bytes = stats_.vram_bytes;
+    out.stats_ram_bytes = stats_.ram_bytes;
+    out.stats_nvme_bytes = stats_.nvme_bytes;
+    out.stats_total_experts = stats_.total_experts;
+    out.stats_vram_slots = stats_.vram_slots;
+    out.stats_ram_experts = stats_.ram_experts;
+    out.pref_grouped = exl3_prefill_grouped_ ? 1u : 0u;
+    out.pref_wmma_mode = exl3_prefill_wmma_mode_;
+    out.pref_fused_w1w2 = exl3_prefill_fused_w1w2_ ? 1u : 0u;
+    out.pref_atomic_y = exl3_prefill_atomic_y_ ? 1u : 0u;
+    out.pref_nt = exl3_prefill_nt_ ? 1u : 0u;
+    out.moe_twobucket = exl3_moe_twobucket_ ? 1u : 0u;
+    out.moe_2b_vara = exl3_moe_2b_vara_ ? 1u : 0u;
+    out.moe_w2_red_10w = exl3_moe_w2_red_10w_ ? 1u : 0u;
+    out.moe_w2_fused_sk = exl3_moe_w2_fused_sk_ ? 1u : 0u;
+    out.moe_w2_a1_lds = exl3_moe_w2_a1_lds_ ? 1u : 0u;
+    out.moe_w2_xpref = exl3_moe_w2_xpref_ ? 1u : 0u;
+    out.moe_w2_2n_m1 = exl3_moe_w2_2n_m1_ ? 1u : 0u;
+    out.moe_w2_2n_mb = exl3_moe_w2_2n_mb_ ? 1u : 0u;
+
+    const int L = cfg_.moe_latent_dim;
+    out.layers.resize(layers_.size());
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        const auto& ld = layers_[l];
+        auto& lm = out.layers[l];
+        lm.layer_idx = ld.layer_idx;
+        lm.num_experts = ld.num_experts;
+        lm.ff_dim = ld.ff_dim;
+        lm.num_vram_slots = ld.num_vram_slots;
+        lm.exl3_w1_bits_mask = ld.exl3_w1_bits_mask;
+        lm.exl3_w2_bits_mask = ld.exl3_w2_bits_mask;
+        lm.expert_to_slot = ld.expert_to_slot;
+        lm.experts.resize(ld.exl3_experts.size());
+        for (size_t e = 0; e < ld.exl3_experts.size(); ++e) {
+            const auto& ex = ld.exl3_experts[e];
+            auto& em = lm.experts[e];
+            if (!ex.in_vram) { out = {}; return false; }
+            em.w1_bits = ex.w1_bits;
+            em.w2_bits = ex.w2_bits;
+            em.w1_trellis_bytes = ex.w1_trellis_bytes;
+            em.w2_trellis_bytes = ex.w2_trellis_bytes;
+            em.vram_bytes = ex.vram_bytes;
+            em.in_vram = 1u;
+            if (!rel_expert_arena(ex.w1_gpu.trellis, ex.w1_trellis_bytes, em.off_w1_t) ||
+                !rel_expert_arena(ex.w1_gpu.suh, size_t(L) * sizeof(half), em.off_w1_suh) ||
+                !rel_expert_arena(ex.w1_gpu.svh, size_t(ld.ff_dim) * sizeof(half), em.off_w1_svh) ||
+                !rel_expert_arena(ex.w2_gpu.trellis, ex.w2_trellis_bytes, em.off_w2_t) ||
+                !rel_expert_arena(ex.w2_gpu.suh, size_t(ld.ff_dim) * sizeof(half), em.off_w2_suh) ||
+                !rel_expert_arena(ex.w2_gpu.svh, size_t(L) * sizeof(half), em.off_w2_svh)) {
+                out = {};
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool NemoChonkMoePool::init_exl3_from_mslot(
+    const NemoChonkConfig& cfg,
+    void* arena_base,
+    uint64_t arena_capacity,
+    void* moe_vram_base,
+    size_t moe_vram_bytes,
+    int cpu_threads,
+    int max_m_route,
+    const std::string& hot_file,
+    void* ext_exl3_ws,
+    size_t ext_exl3_ws_bytes,
+    const mslot::MslotMoeMeta& meta,
+    std::string* err_out)
+{
+    auto fail = [&](const char* msg) -> bool {
+        if (err_out) *err_out = msg;
+        release();
+        return false;
+    };
+    release();
+    if (!meta.present || !meta.exl3_mode || !meta.full_vram_exl3 ||
+        meta.stats_ram_experts != 0 || meta.stats_total_experts <= 0 ||
+        meta.stats_vram_slots != meta.stats_total_experts) {
+        return fail("mslot_moe_not_strict_full_vram_exl3");
+    }
+    if (arena_base == nullptr || moe_vram_base == nullptr || meta.num_layers <= 0 ||
+        meta.max_num_experts <= 0 || meta.max_ff_dim <= 0 ||
+        static_cast<size_t>(meta.num_layers) != meta.layers.size()) {
+        return fail("mslot_moe_invalid_dims");
+    }
+    const uintptr_t ab = reinterpret_cast<uintptr_t>(arena_base);
+    const uintptr_t mb = reinterpret_cast<uintptr_t>(moe_vram_base);
+    if (mb < ab || uint64_t(mb - ab) > arena_capacity ||
+        uint64_t(moe_vram_bytes) > arena_capacity - uint64_t(mb - ab)) {
+        return fail("mslot_moe_vram_out_of_arena");
+    }
+    if (meta.experts_rel_start > meta.experts_rel_end ||
+        meta.experts_rel_end > moe_vram_bytes ||
+        meta.stats_vram_bytes > moe_vram_bytes) {
+        return fail("mslot_moe_experts_span_out_of_bounds");
+    }
+    if (meta.has_ext_ws && (ext_exl3_ws == nullptr || ext_exl3_ws_bytes < meta.exl3_ws_bytes)) {
+        return fail("mslot_moe_ext_ws_mismatch");
+    }
+    const int L = cfg.moe_latent_dim;
+    if (L <= 0 || (L & 127) != 0) {
+        return fail("mslot_moe_invalid_latent_dim");
+    }
+    auto check_moe_off = [&](uint64_t rel, size_t need_bytes) -> uint8_t* {
+        if (rel > moe_vram_bytes || need_bytes > moe_vram_bytes - rel) return nullptr;
+        return static_cast<uint8_t*>(moe_vram_base) + rel;
+    };
+    const uint64_t experts_abs_start = static_cast<uint64_t>(mb - ab) + meta.experts_rel_start;
+    const uint64_t experts_abs_end   = static_cast<uint64_t>(mb - ab) + meta.experts_rel_end;
+    auto check_expert_off = [&](uint64_t off, size_t need_bytes) -> uint8_t* {
+        if (off < experts_abs_start || off > experts_abs_end ||
+            need_bytes > experts_abs_end - off) {
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(arena_base) + off;
+    };
+
+    const size_t table_bytes = align256(size_t(meta.num_layers) * size_t(meta.max_num_experts) * sizeof(Exl3MoeExpertDev));
+    uint8_t* p_table = check_moe_off(meta.rel_expert_table, table_bytes);
+    uint8_t* p_a1_rot = check_moe_off(meta.rel_a1_rot, 256);
+    uint8_t* p_tok_idx = check_moe_off(meta.rel_tok_idx, size_t(meta.exl3_max_pairs) * sizeof(int32_t));
+    uint8_t* p_tok_w = check_moe_off(meta.rel_tok_w, size_t(meta.exl3_max_pairs) * sizeof(float));
+    uint8_t* p_x_rot = meta.has_x_rot ? check_moe_off(meta.rel_x_rot, 256) : nullptr;
+    uint8_t* p_ws = meta.has_ext_ws
+        ? static_cast<uint8_t*>(ext_exl3_ws)
+        : check_moe_off(meta.rel_ws, static_cast<size_t>(meta.exl3_ws_bytes));
+    if (!p_table || !p_a1_rot || !p_tok_idx || !p_tok_w || (meta.has_x_rot && !p_x_rot) || !p_ws) {
+        return fail("mslot_moe_scratch_ptr_out_of_bounds");
+    }
+
+    // Validate all layers and experts and rebuild GPU pointer table with NEW arena_base!
+    cfg_ = cfg;
+    if (cudaGetDevice(&device_id_) != cudaSuccess) {
+        (void)cudaGetLastError();
+        device_id_ = 0;
+    }
+    const int hw_threads = std::max(1, int(std::thread::hardware_concurrency()));
+    cpu_threads_ = (cpu_threads > 0) ? cpu_threads : std::clamp(hw_threads / 2, 4, 16);
+    hot_file_ = hot_file;
+    hot_half_life_ = 48.0f;
+    if (const char* hl_env = hf::env::get("NEFON_NEMOCHONK_XC_HALF"); hl_env && hl_env[0] != '\0') {
+        const float v = std::strtof(hl_env, nullptr);
+        if (std::isfinite(v) && v >= 1.0f && v <= 10000.0f) hot_half_life_ = v;
+    }
+    hot_fast_inc_ = 1.0f;
+    hot_aged_tokens_ = 0;
+    next_hot_save_toks_ = 500;
+    max_m_route_ = std::max(64, max_m_route);
+    max_batch_pairs_ = std::max(2048, max_m_route_);
+    max_num_experts_ = meta.max_num_experts;
+    max_ff_dim_ = meta.max_ff_dim;
+    exl3_max_m_slot_ = meta.exl3_max_m_slot;
+    exl3_max_expert_bytes_ = meta.exl3_max_expert_bytes;
+    exl3_max_pairs_ = meta.exl3_max_pairs;
+    exl3_ws_bytes_ = meta.exl3_ws_bytes;
+    exl3_reclaimed_scratch_bytes_ = meta.exl3_reclaimed_scratch_bytes;
+    exl3_experts_rel_start_ = static_cast<size_t>(meta.experts_rel_start);
+    exl3_experts_rel_end_ = static_cast<size_t>(meta.experts_rel_end);
+
+    layers_.resize(static_cast<size_t>(meta.num_layers));
+    std::vector<Exl3MoeExpertDev> h_table(size_t(meta.num_layers) * size_t(max_num_experts_));
+    std::vector<int32_t> h_e2s(size_t(meta.num_layers) * size_t(max_num_experts_), -1);
+    int total_e_check = 0;
+    int total_res_check = 0;
+
+    for (int l = 0; l < meta.num_layers; ++l) {
+        const auto& lm = meta.layers[static_cast<size_t>(l)];
+        if (lm.num_experts <= 0 || lm.num_experts > max_num_experts_ ||
+            lm.ff_dim <= 0 || (lm.ff_dim & 127) != 0 ||
+            lm.expert_to_slot.size() != static_cast<size_t>(lm.num_experts) ||
+            lm.experts.size() != static_cast<size_t>(lm.num_experts)) {
+            return fail("mslot_moe_layer_meta_invalid");
+        }
+        auto& ld = layers_[static_cast<size_t>(l)];
+        ld.layer_idx = lm.layer_idx;
+        ld.num_experts = lm.num_experts;
+        ld.ff_dim = lm.ff_dim;
+        ld.num_vram_slots = lm.num_vram_slots;
+        ld.expert_to_slot = lm.expert_to_slot;
+        ld.exl3_w1_bits_mask = 0;
+        ld.exl3_w2_bits_mask = 0;
+        ld.exl3_experts.resize(static_cast<size_t>(lm.num_experts));
+
+        for (int e = 0; e < lm.num_experts; ++e) {
+            const auto& em = lm.experts[static_cast<size_t>(e)];
+            if (!em.in_vram ||
+                !hf::exl3_is_valid_k_code(em.w1_bits) ||
+                !hf::exl3_is_valid_k_code(em.w2_bits)) {
+                return fail("mslot_moe_expert_meta_invalid");
+            }
+            uint8_t* w1_t   = check_expert_off(em.off_w1_t, em.w1_trellis_bytes);
+            uint8_t* w1_suh = check_expert_off(em.off_w1_suh, size_t(L) * sizeof(half));
+            uint8_t* w1_svh = check_expert_off(em.off_w1_svh, size_t(lm.ff_dim) * sizeof(half));
+            uint8_t* w2_t   = check_expert_off(em.off_w2_t, em.w2_trellis_bytes);
+            uint8_t* w2_suh = check_expert_off(em.off_w2_suh, size_t(lm.ff_dim) * sizeof(half));
+            uint8_t* w2_svh = check_expert_off(em.off_w2_svh, size_t(L) * sizeof(half));
+            if (!w1_t || !w1_suh || !w1_svh || !w2_t || !w2_suh || !w2_svh) {
+                return fail("mslot_moe_expert_ptr_out_of_bounds");
+            }
+            auto& ex = ld.exl3_experts[static_cast<size_t>(e)];
+            ex.w1_bits = em.w1_bits;
+            ex.w2_bits = em.w2_bits;
+            ex.w1_trellis_bytes = em.w1_trellis_bytes;
+            ex.w2_trellis_bytes = em.w2_trellis_bytes;
+            ex.vram_bytes = em.vram_bytes;
+            ex.in_vram = true;
+            ex.w1_gpu = hf::Exl3Linear{
+                reinterpret_cast<const uint16_t*>(w1_t),
+                reinterpret_cast<const half*>(w1_suh),
+                reinterpret_cast<const half*>(w1_svh),
+                L, lm.ff_dim, em.w1_bits
+            };
+            ex.w2_gpu = hf::Exl3Linear{
+                reinterpret_cast<const uint16_t*>(w2_t),
+                reinterpret_cast<const half*>(w2_suh),
+                reinterpret_cast<const half*>(w2_svh),
+                lm.ff_dim, L, em.w2_bits
+            };
+            auto& dev = h_table[size_t(l) * size_t(max_num_experts_) + size_t(e)];
+            dev.w1_trellis = ex.w1_gpu.trellis;
+            dev.w1_suh     = ex.w1_gpu.suh;
+            dev.w1_svh     = ex.w1_gpu.svh;
+            dev.w2_trellis = ex.w2_gpu.trellis;
+            dev.w2_suh     = ex.w2_gpu.suh;
+            dev.w2_svh     = ex.w2_gpu.svh;
+            dev.w1_bits    = ex.w1_bits;
+            dev.w2_bits    = ex.w2_bits;
+            ld.exl3_w1_bits_mask |= hf::exl3_bits_mask_bit(ex.w1_bits);
+            ld.exl3_w2_bits_mask |= hf::exl3_bits_mask_bit(ex.w2_bits);
+            ++total_e_check;
+            ++total_res_check;
+        }
+        std::memcpy(h_e2s.data() + size_t(l) * size_t(max_num_experts_),
+                    ld.expert_to_slot.data(),
+                    size_t(lm.num_experts) * sizeof(int32_t));
+    }
+    if (total_e_check != meta.stats_total_experts || total_res_check != meta.stats_vram_slots) {
+        return fail("mslot_moe_expert_count_mismatch");
+    }
+
+    d_exl3_expert_table_ = reinterpret_cast<Exl3MoeExpertDev*>(p_table);
+    d_exl3_x_rot_ = reinterpret_cast<half*>(p_x_rot);
+    d_exl3_a1_rot_ = reinterpret_cast<half*>(p_a1_rot);
+    d_exl3_x_f16_ = nullptr;
+    d_exl3_h1_f32_ = nullptr;
+    d_exl3_a1_f16_ = nullptr;
+    d_exl3_y_f32_ = nullptr;
+    d_exl3_tok_idx_ = reinterpret_cast<int32_t*>(p_tok_idx);
+    d_exl3_tok_w_ = reinterpret_cast<float*>(p_tok_w);
+    d_exl3_ws_ = p_ws;
+    d_exl3_stage_ = nullptr;
+
+    // Upload relocated device pointer table (independent of old hipMalloc/cudaMalloc virtual base!).
+    HF_CUDA_CHECK(cudaMemcpy(
+        d_exl3_expert_table_, h_table.data(),
+        h_table.size() * sizeof(Exl3MoeExpertDev), cudaMemcpyHostToDevice));
+
+    exl3_counts_.assign(size_t(max_num_experts_), 0);
+    exl3_offsets_.assign(size_t(max_num_experts_), 0);
+    exl3_cursors_.assign(size_t(max_num_experts_), 0);
+
+    HF_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_done_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_route_copy_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_exl3_tok_h2d_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_topk_ids_, exl3_max_pairs_ * sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_topk_w_,   exl3_max_pairs_ * sizeof(float),   cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_idx_, exl3_max_pairs_ * sizeof(int32_t), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_exl3_tok_w_,   exl3_max_pairs_ * sizeof(float),   cudaHostAllocDefault));
+
+    HF_CUDA_CHECK(cudaMalloc(&d_expert_to_slot_, size_t(meta.num_layers) * size_t(max_num_experts_) * sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMemcpy(d_expert_to_slot_, h_e2s.data(),
+                             h_e2s.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMalloc(&d_psr_reranks_, sizeof(uint64_t)));
+    HF_CUDA_CHECK(cudaMemset(d_psr_reranks_, 0, sizeof(uint64_t)));
+    exl3_w2_done_cap_ = std::max(1, L >> 7);
+    {
+        const size_t done_bytes = size_t(exl3_w2_done_cap_) * size_t(EXL3_W2_DONE_STRIDE) * sizeof(uint32_t);
+        HF_CUDA_CHECK(cudaMalloc(&d_exl3_w2_done_, done_bytes));
+        HF_CUDA_CHECK(cudaMemset(d_exl3_w2_done_, 0, done_bytes));
+    }
+
+    full_vram_exl3_ = true;
+    trunk_full_vram_exl3_ = true;
+    exl3_resident_only_ = false;
+    exl3_mode_ = true;
+
+    // Re-read runtime kernel dispatch toggles so A/B kernel flips work on warm .mslot hits.
+    {
+        bool grouped_pf = true;
+        if (const char* env = hf::env::get("NEFON_EXL3_PREFILL_GROUPED"); env && env[0]) {
+            grouped_pf = (env[0] != '0' && env[0] != 'n' && env[0] != 'N' && env[0] != 'f' && env[0] != 'F');
+        }
+        exl3_prefill_grouped_ = grouped_pf;
+        int wmma_pf = 1;
+        if (const char* env = hf::env::get("NEFON_EXL3_PREFILL_WMMA"); env && env[0]) {
+            if (env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F') wmma_pf = 0;
+            else if (env[0] == '2') wmma_pf = 2;
+            else wmma_pf = 1;
+        }
+        exl3_prefill_wmma_mode_ = wmma_pf;
+        exl3_prefill_fused_w1w2_ = parse_bool_env("NEFON_EXL3_MOE_FUSED_W1W2", false);
+        exl3_prefill_atomic_y_   = parse_bool_env("NEFON_EXL3_MOE_ATOMIC_Y", false);
+        exl3_prefill_nt_         = parse_bool_env("NEFON_EXL3_MOE_PF_NT", false);
+        exl3_moe_twobucket_      = parse_bool_env("NEFON_EXL3_MOE_TWOBUCKET", false);
+        exl3_moe_2b_vara_        = parse_bool_env("NEFON_EXL3_MOE_2B_VARA", false);
+        exl3_moe_w2_red_10w_     = parse_bool_env("NEFON_EXL3_MOE_W2_RED_10W", false);
+        exl3_moe_w2_fused_sk_    = parse_bool_env("NEFON_EXL3_MOE_W2_FUSED_SK", false);
+        exl3_moe_w2_a1_lds_      = parse_bool_env("NEFON_EXL3_MOE_W2_A1_LDS", true);
+        exl3_moe_w2_xpref_       = parse_bool_env("NEFON_EXL3_MOE_W2_X_PREFETCH", false);
+        exl3_moe_w2_2n_m1_       = parse_bool_env("NEFON_EXL3_W2_2N_M1", true);
+        exl3_moe_w2_2n_mb_       = parse_bool_env("NEFON_EXL3_W2_2N_MB", true);
+    }
+
+    stats_.vram_bytes = static_cast<size_t>(meta.stats_vram_bytes);
+    stats_.ram_bytes = static_cast<size_t>(meta.stats_ram_bytes);
+    stats_.nvme_bytes = static_cast<size_t>(meta.stats_nvme_bytes);
+    stats_.total_experts = meta.stats_total_experts;
+    stats_.vram_slots = meta.stats_vram_slots;
+    stats_.ram_experts = 0;
+    return true;
 }
 
 void NemoChonkMoePool::init_exl3_synthetic(
@@ -9353,7 +9786,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const float* d_topk_weights,
     int M,
     bool add_to_y,
-    cudaStream_t compute_stream)
+    cudaStream_t compute_stream,
+    const int32_t* d_early_stop)
 {
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0 || M > EXL3_GPU_BATCH_MAX_M) {
         return;
@@ -9411,19 +9845,19 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             switch (w1_mode) {
                 case 2:
                     nemochonk_exl3_moe_w1_fused_m1_kernel<2, NT, VARA2><<<g_w1, 256, smem_bytes, compute_stream>>>(
-                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
                     break;
                 case 3:
                     nemochonk_exl3_moe_w1_fused_m1_kernel<3, NT, true><<<g_w1, 256, smem_bytes, compute_stream>>>(
-                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
                     break;
                 case 23:
                     nemochonk_exl3_moe_w1_fused_m1_kernel<23, NT, VARA2><<<g_w1, 256, smem_bytes, compute_stream>>>(
-                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
                     break;
                 default:
                     nemochonk_exl3_moe_w1_fused_m1_kernel<0, NT, true><<<g_w1, 256, smem_bytes, compute_stream>>>(
-                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
                     break;
             }
             HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -9434,22 +9868,22 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                     case 2:
                         nemochonk_exl3_moe_w2_splitk_2n_kernel<2, NT, FUSED, VARA2><<<g_w2_2n, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
                     case 3:
                         nemochonk_exl3_moe_w2_splitk_2n_kernel<3, NT, FUSED, true><<<g_w2_2n, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
                     case 23:
                         nemochonk_exl3_moe_w2_splitk_2n_kernel<23, NT, FUSED, VARA2><<<g_w2_2n, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
                     default:
                         nemochonk_exl3_moe_w2_splitk_2n_kernel<0, NT, FUSED, true><<<g_w2_2n, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
                 }
             } else {
@@ -9458,22 +9892,22 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                     case 2:
                         nemochonk_exl3_moe_splitk_kernel<true, 2, NT, FUSED><<<g_w2, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
                     case 3:
                         nemochonk_exl3_moe_splitk_kernel<true, 3, NT, FUSED><<<g_w2, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
                     case 23:
                         nemochonk_exl3_moe_splitk_kernel<true, 23, NT, FUSED><<<g_w2, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
                     default:
                         nemochonk_exl3_moe_splitk_kernel<true, 0, NT, FUSED><<<g_w2, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
                 }
             }
@@ -9492,7 +9926,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             }
             nc_launch_exl3_w2_reduce(
                 d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
-                L, 1, K, E, k_grid2, add_to_y, use_w2_red_10w, nullptr, compute_stream);
+                L, 1, K, E, k_grid2, add_to_y, use_w2_red_10w, nullptr, compute_stream, d_early_stop);
         }
         return;
     }
@@ -10342,13 +10776,14 @@ void NemoChonkMoePool::launch_m1_exl3_full_vram_direct(
     const float* d_topk_weights,
     const float* d_x_f32,
     float* d_y_out_f32,
-    cudaStream_t compute_stream)
+    cudaStream_t compute_stream,
+    const int32_t* d_early_stop)
 {
     if (!is_full_vram_exl3()) return;
     launch_exl3_gpu_routed(
         layer_idx, d_x_f32, d_y_out_f32,
         d_topk_ids, d_topk_weights,
-        1, /*add_to_y=*/false, compute_stream);
+        1, /*add_to_y=*/false, compute_stream, d_early_stop);
 }
 
 void NemoChonkMoePool::record_m1_exl3_full_vram_stats() noexcept {

@@ -2,12 +2,133 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+// Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
+#ifndef MEGA_EARLY_EXIT_IF_STOPPED
+#if defined(__HIP_PLATFORM_AMD__)
+#define MEGA_EARLY_EXIT_IF_STOPPED(d_stop_ptr) \
+  do { \
+    if ((d_stop_ptr) != nullptr) { \
+      const int _ms_st = __builtin_amdgcn_readfirstlane( \
+          __scoped_atomic_load_n(const_cast<int32_t*>(d_stop_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)); \
+      if (_ms_st != 0) return; \
+    } \
+  } while (0)
+#else
+#define MEGA_EARLY_EXIT_IF_STOPPED(d_stop_ptr) \
+  do { \
+    if ((d_stop_ptr) != nullptr && *((const volatile int32_t*)(d_stop_ptr)) != 0) return; \
+  } while (0)
+#endif
+#endif
+
 namespace hf {
 namespace nemochonk {
+
+// 64-byte-aligned control block for TurboChip v3 single-graph predicated multi-step drafting.
+struct alignas(64) TurboV3DraftCtrl {
+    int32_t  tok_in;
+    int32_t  kv_pos;
+    int32_t  stop_flag;    // 0 = active, 1 = early-stopped (set atomically by gate kernel)
+    int32_t  n_emit;       // count of emitted draft tokens [0..k_steps]
+    float    cum_prob;     // cumulative survival S_d
+    int32_t  steps_run;    // telemetry: how many steps actually executed
+    int32_t  pad[2];
+    uint32_t pairs[12];    // up to 6x {int32_t tok, float prob}
+};
+static_assert(sizeof(TurboV3DraftCtrl) == 128, "TurboV3DraftCtrl must be 128 bytes");
+
+// Shared host+device decision logic for TurboChip v3 gate kernel (bellman=false matches
+// legacy host process_draft_pair bit-for-bit; bellman=true applies Gate A/B on S_d).
+// Returns: 1 = continue, 0 = stop (keep n_emit), -1 = abort at d==0 (n_emit = 0).
+__host__ __device__ __forceinline__ int turbo_v3_gate_step_decision(
+    int step_d, int k_steps, float prob, float& cum_prob, int32_t& n_emit,
+    bool bellman_mode, float spec_min, float spec_chain1, float spec_chain2,
+    float gate_a, float gate_b0, bool spec_always_d0 = false) noexcept
+{
+    cum_prob *= prob;
+    if (!bellman_mode) {
+        if (spec_min > 0.0f) {
+            if (step_d == 0) {
+                if (!spec_always_d0 && prob < spec_min) {
+                    n_emit = 0;
+                    return -1;
+                }
+                n_emit = step_d + 1;
+                if (step_d + 1 >= k_steps || prob < spec_chain1) {
+                    return 0;
+                }
+            } else if (step_d < 3) {
+                if (prob < spec_chain2) {
+                    return 0;
+                }
+                n_emit = step_d + 1;
+                if (step_d + 1 >= k_steps) {
+                    return 0;
+                }
+                if (step_d == 1) {
+                    if (prob < spec_chain1) return 0;
+                } else {
+                    if (prob < 0.78f || cum_prob < 0.48f) return 0;
+                }
+            } else {
+                if (prob < 0.65f) {
+                    return 0;
+                }
+                n_emit = step_d + 1;
+                if (step_d + 1 >= k_steps) {
+                    return 0;
+                }
+                const float next_p_min = (step_d == 3) ? 0.82f : 0.85f;
+                const float next_c_min = (step_d == 3) ? 0.42f : 0.36f;
+                if (prob < next_p_min || cum_prob < next_c_min) {
+                    return 0;
+                }
+            }
+        } else {
+            n_emit = step_d + 1;
+            if (step_d + 1 >= k_steps) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    // Gate A (Pre-Verify Prune): do NOT emit step_d if cumulative survival S_d < gate_a
+    // (unless spec_always_d0 forces step 0 to emit).
+    if (!(spec_always_d0 && step_d == 0) && cum_prob < gate_a) {
+        return 0;
+    }
+    n_emit = step_d + 1;
+    // Gate B (Chain Continue): tau_b(d) = gate_b0 + 0.03 * d
+    const float tau_b = gate_b0 + 0.03f * static_cast<float>(step_d);
+    if (step_d + 1 >= k_steps || cum_prob < tau_b) {
+        return 0;
+    }
+    return 1;
+}
+
+void launch_inc_i32_pred(
+    int32_t* d_pos,
+    const int32_t* d_stop,
+    cudaStream_t stream);
+
+void launch_turbo_v3_gate(
+    TurboV3DraftCtrl* d_ctrl,
+    int step_d,
+    int k_steps,
+    bool bellman_mode,
+    float spec_min,
+    float spec_chain1,
+    float spec_chain2,
+    float gate_a,
+    float gate_b0,
+    cudaStream_t stream,
+    bool spec_always_d0 = false);
 
 // ============================================================================
 // NemoChonk (Mistral-5) Kernel & CPU Reference Declarations
@@ -144,14 +265,16 @@ void launch_clamped_relu2_inplace(
     float* x,
     size_t n,
     float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_rmsnorm_f32(
     const float* x,
     const float* w,
     float* out,
     int M, int H, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 // Standard LayerNorm: (x - mean) * rsqrt(var + eps) * w + b (w and b optional nullptr).
 void launch_layernorm_f32(
@@ -160,14 +283,61 @@ void launch_layernorm_f32(
     const float* b,
     float* out,
     int M, int H, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_vec_add_f32(
     const float* a,
     const float* b,
     float* out,
     size_t n,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+// ---- TurboChip v3 M=1 Fused Step Kernels (all support d_early_stop) ----
+// 1. Fuses norm_e(e) -> out_2h[0..H) and norm_h(h) -> out_2h[H..2H).
+//    When w_e (or w_h) is nullptr, copies e (or h) unnormalized to match legacy emit_mtp_step_body.
+void launch_rmsnorm_concat_pair_f32(
+    const float* e,
+    const float* w_e,
+    const float* h,
+    const float* w_h,
+    float* out_2h,
+    int H, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+// 2. Fuses two RMSNorms sharing input x (reads x once -> y1 = norm(x, w1), y2 = norm(x, w2)).
+void launch_dual_rmsnorm_f32(
+    const float* x,
+    const float* w1,
+    float* y1,
+    const float* w2,
+    float* y2,
+    int H, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+// 3. Fuses res_inplace += addend and y_normed = rmsnorm(res_inplace, w, eps).
+void launch_add_rmsnorm_f32(
+    float* res_inplace,
+    const float* addend,
+    const float* w,
+    float* y_normed,
+    int H, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+// 4. Fuses res_inplace += a + b and y_normed = rmsnorm(res_inplace, w, eps).
+void launch_add2_rmsnorm_f32(
+    float* res_inplace,
+    const float* a,
+    const float* b,
+    const float* w,
+    float* y_normed,
+    int H, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 // ============================================================================
 // 3. GDP (Gated Delta Product: H_QK=24, H_V=24, DK=128, DV=64, R=3, conv_k=4)
@@ -369,7 +539,8 @@ void launch_dsa_idx_q_prepare(
     float* iw_scaled_out,
     int M, int idx_h, int idx_d,
     cudaStream_t stream,
-    bool idx_int4 = false);
+    bool idx_int4 = false,
+    const int32_t* d_early_stop = nullptr);
 
 // Applies LayerNorm(idx_d, norm_eps) with weight+bias, FP8 per-token power-of-2 quant,
 // writing 132-byte rows (for idx_d=128) at past_len + m in idx_k_cache_bytes.
@@ -473,7 +644,8 @@ void launch_dsa_kv_quant_store_fp8_dpos(
     uint8_t* kv_cache_bytes,
     const int32_t* d_past_len, int max_seq, int D,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_dsa_kv_quant_store_k4v2_dpos(
     const float* k_in,
@@ -481,7 +653,8 @@ void launch_dsa_kv_quant_store_k4v2_dpos(
     uint8_t* kv_cache_bytes,
     const int32_t* d_past_len, int max_seq, int D,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_dsa_idx_k_quant_store_fp8_dpos(
     const float* ik_in,
@@ -491,7 +664,8 @@ void launch_dsa_idx_k_quant_store_fp8_dpos(
     uint8_t* idx_k_cache_bytes,
     const int32_t* d_past_len, int max_seq, int idx_d,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_dsa_idx_k_quant_store_i4_dpos(
     const float* ik_in,
@@ -501,7 +675,8 @@ void launch_dsa_idx_k_quant_store_i4_dpos(
     uint8_t* idx_k_cache_bytes,
     const int32_t* d_past_len, int max_seq, int idx_d,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_dsa_idx_score_topk_dpos(
     const float* iq,
@@ -515,7 +690,8 @@ void launch_dsa_idx_score_topk_dpos(
     int idx_h, int idx_d, int topk,
     cudaStream_t stream,
     int M = 1,
-    bool idx_int4 = false);
+    bool idx_int4 = false,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_dsa_sparse_mqa_fp8_dpos(
     const float* q_in,
@@ -526,7 +702,8 @@ void launch_dsa_sparse_mqa_fp8_dpos(
     const int32_t* d_past_len, int mqa_splits,
     int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
@@ -537,7 +714,8 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     const int32_t* d_past_len, int mqa_splits,
     int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    const int32_t* d_early_stop = nullptr);
 
 // Ultra-Long Prefill Host-KV Staging (Zero-Extra-VRAM):
 // When total_pos * row_bytes > staging_bytes and all queries are sparse (past_len >= topk_cap),
@@ -604,6 +782,54 @@ void launch_sampler_apply_penalties_bias(
     float freq_penalty,
     cudaStream_t stream);
 
+// Core v6 reserved Self-SoftCoT token IDs (992..995): EXL3 decodes zeroed rows as 0.0,
+// so sampling and argmax paths hard-mask [992..995] to -inf when enabled and V > 995.
+inline constexpr int kReservedMaskLo = 992;
+inline constexpr int kReservedMaskHi = 995;
+
+__host__ __device__ __forceinline__ bool is_reserved_token_992_995(
+    int tok_id, int vocab_size, bool enabled) noexcept
+{
+    return enabled && vocab_size > kReservedMaskHi &&
+           tok_id >= kReservedMaskLo && tok_id <= kReservedMaskHi;
+}
+
+// Shared greedy-argmax skip rule (GPU kernels + CPU tests): up to two request-scoped banned
+// tokens ([TOOL_CALLS] without tools, [THINK] at reasoning_effort=none) plus reserved IDs.
+__host__ __device__ __forceinline__ bool is_argmax_masked_token(
+    int tok_id, int vocab_size, int banned_tok, int banned_tok2, bool mask_reserved) noexcept
+{
+    return tok_id == banned_tok || tok_id == banned_tok2 ||
+           is_reserved_token_992_995(tok_id, vocab_size, mask_reserved);
+}
+
+// Lowest token ID that is not request-banned (all-masked argmax fallback).
+__host__ __device__ __forceinline__ int first_unbanned_token(
+    int vocab_size, int banned_tok, int banned_tok2) noexcept
+{
+    int t = 0;
+    while (t + 1 < vocab_size && (t == banned_tok || t == banned_tok2)) ++t;
+    return t;
+}
+
+inline void mask_reserved_logits_992_995_host(
+    float* logits, int M, int V, bool enabled) noexcept
+{
+    if (!enabled || !logits || M <= 0 || V <= kReservedMaskHi) return;
+    for (int m = 0; m < M; ++m) {
+        float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+        for (int t = kReservedMaskLo; t <= kReservedMaskHi; ++t) {
+            row[t] = -std::numeric_limits<float>::infinity();
+        }
+    }
+}
+
+void launch_mask_reserved_logits_992_995(
+    float* d_logits,
+    int M,
+    int V,
+    cudaStream_t stream);
+
 // Exact GPU Sampler + Lossless Speculative Verification over d_logits [M, V] (1 <= M <= 8).
 // For each row m in [0..M-1]:
 //   - If d_draft_ids != nullptr && m < n_drafts: tests lossless acceptance u < p_m(x_m),
@@ -621,7 +847,8 @@ void launch_nemochonk_gpu_sample_verify(
     const int32_t* d_draft_ids, // optional [n_drafts] on device
     int n_drafts,
     GpuSampleRowOut* d_out,     // [M] on device
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false);
 
 // Exact single-row softmax top-1 probability reduction (zero 1-MB D2H).
 // Writes top1_prob in [0, 1] into d_out_prob (1 float).
@@ -645,7 +872,8 @@ void launch_nemochonk_router_topk(
     int32_t* topk_ids,
     float* topk_weights,
     int M, int num_experts, int top_k,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 // PSR Training-Free Cache-Prior Reranking (arXiv:2610.34721) over Tier-0 VRAM residency:
 //   - Always keeps top `psr_protect` (default 2) experts unchanged.
@@ -667,7 +895,8 @@ void launch_nemochonk_psr_rerank(
     int psr_cap, int psr_protect,
     uint64_t* d_rerank_count,
     cudaStream_t stream,
-    bool allow_zero_cap = false);
+    bool allow_zero_cap = false,
+    const int32_t* d_early_stop = nullptr);
 
 // Pure-CPU reference implementation of PSR cache-prior reranking (returns total experts replaced).
 uint64_t nemochonk_psr_rerank_cpu(

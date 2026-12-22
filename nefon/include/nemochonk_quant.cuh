@@ -242,7 +242,8 @@ void launch_exl3_matrix_linear(
     bool add_to_y,
     void* d_scratch,
     cudaStream_t stream,
-    int nt_override = -1);
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
 
 // Portable CUDA+HIP fused multi-output EXL3-v5 linear for 2..4 projections sharing x_f32[M, K].
 // Optional `y_row_stride[i]` (>0) overrides row stride for projection i (e.g. direct QKV pack on M=2..8!).
@@ -255,7 +256,8 @@ void launch_exl3_matrix_linear_multi(
     void* d_scratch,
     cudaStream_t stream,
     int nt_override = -1,
-    const int* y_row_stride = nullptr);
+    const int* y_row_stride = nullptr,
+    const int32_t* d_early_stop = nullptr);
 
 // Portable CUDA+HIP fused EXL3-v5 FFN (SharedExp / Dense):
 // w1 -> WHT128 -> *w1.svh -> ClampedReLU2 -> *w2.suh -> WHT128 -> w2 -> y_f32.
@@ -272,7 +274,8 @@ void launch_exl3_ffn_clamped_relu2(
     cudaStream_t stream,
     int nt_override = -1,
     float* d_inter_f32 = nullptr,
-    size_t scratch_budget_bytes = (64ULL << 20));
+    size_t scratch_budget_bytes = (64ULL << 20),
+    const int32_t* d_early_stop = nullptr);
 
 // Portable CUDA+HIP zero-materialization M=1 EXL3-v5 GEMV + fused argmax (for 262K LM head).
 void launch_exl3_matrix_argmax(
@@ -283,7 +286,9 @@ void launch_exl3_matrix_argmax(
     void* d_scratch,
     cudaStream_t stream,
     int nt_override = -1,
-    int banned_tok = -1);
+    int banned_tok = -1,
+    bool mask_reserved_992_995 = false,
+    int banned_tok2 = -1);
 
 // Portable CUDA+HIP zero-materialization M=1 EXL3-v5 GEMV + fused argmax + exact top-1 prob.
 // Optional 128-row WHT block shortlist (`d_block_ids`, `num_blocks`, e.g. 256 blocks = 32,768 rows).
@@ -297,7 +302,9 @@ void launch_exl3_matrix_argmax_prob(
     cudaStream_t stream,
     const int32_t* d_block_ids = nullptr,
     int num_blocks = 0,
-    int nt_override = -1);
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr,
+    bool mask_reserved_992_995 = false);
 
 // Dequantizes MXFP8 [N, K] (K % 32 == 0) into row-major BF16 [N, K].
 void launch_mxfp8_dequant_bf16(
@@ -338,7 +345,8 @@ void launch_bf16_linear(
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int nt_override = -1);
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
 
 // Fused pair of small BF16 linears sharing x_f32[M, K] (e.g. GDP w_decay [24,3072] + w_beta [72,3072] -> 96 CTAs = 1 full wave!).
 void launch_bf16_linear_pair(
@@ -362,7 +370,8 @@ void launch_linear(
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int nt_override = -1);
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
 
 // M=1 Fused GEMV + Argmax for lm_head.
 // d_scratch needs at least ((N + 3) / 4) * 2 floats.
@@ -374,7 +383,8 @@ void launch_mxfp8_gemv_argmax_f32(
     int32_t* d_argmax_out,
     int N,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false);
 
 void launch_bf16_gemv_argmax_f32(
     const uint16_t* W_bf16,
@@ -383,7 +393,8 @@ void launch_bf16_gemv_argmax_f32(
     int32_t* d_argmax_out,
     int N,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false);
 
 // Fused M=1 GEMV + Argmax + Exact Online Softmax Top-1 Prob for MXFP8 & BF16 LM-heads.
 // Optional `d_row_ids` + `num_rows` restricts GEMV to a shortlisted row subset with 0 extra VRAM.
@@ -399,7 +410,9 @@ void launch_mxfp8_gemv_argmax_prob_f32(
     int K,
     cudaStream_t stream,
     const int32_t* d_row_ids = nullptr,
-    int num_rows = 0);
+    int num_rows = 0,
+    const int32_t* d_early_stop = nullptr,
+    bool mask_reserved_992_995 = false);
 
 void launch_bf16_gemv_argmax_prob_f32(
     const uint16_t* W_bf16,
@@ -411,7 +424,9 @@ void launch_bf16_gemv_argmax_prob_f32(
     int K,
     cudaStream_t stream,
     const int32_t* d_row_ids = nullptr,
-    int num_rows = 0);
+    int num_rows = 0,
+    const int32_t* d_early_stop = nullptr,
+    bool mask_reserved_992_995 = false);
 
 // Update vocab softmax EMA in place on GPU (multi-CTA vectorized):
 //   ema[i] = decay^n_rows * ema[i] + sum_r decay^(n_rows-1-r) * softmax(logits_r)[i].

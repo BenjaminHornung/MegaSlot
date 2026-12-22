@@ -2,6 +2,10 @@
 __pycache__/
 nefon/build/
 nefon/build-*/
+cache/
+data/
+*.clm
+*.mslot
 *.hfd
 *.hfp
 *.bin

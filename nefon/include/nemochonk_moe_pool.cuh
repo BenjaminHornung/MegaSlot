@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nemochonk_config.hpp"
+#include "mslot_arena_cache.hpp"
 #include "nemochonk_quant.cuh"
 #include "pure_lru.cuh"
 #include "safetensors_loader.hpp"
@@ -133,7 +134,8 @@ public:
         const float* d_topk_weights,
         const float* d_x_f32,
         float* d_y_out_f32,
-        cudaStream_t compute_stream);
+        cudaStream_t compute_stream,
+        const int32_t* d_early_stop = nullptr);
     void record_m1_exl3_full_vram_stats() noexcept;
 
     // Split API + convenience wrapper for M > 1 (prefill & M=2..8 speculative verification):
@@ -187,6 +189,32 @@ public:
     bool is_exl3_resident_only() const noexcept { return exl3_mode_ && exl3_resident_only_; }
     bool is_trunk_full_vram_exl3() const noexcept { return exl3_mode_ && trunk_full_vram_exl3_; }
     bool is_full_vram_exl3() const noexcept { return exl3_mode_ && (full_vram_exl3_ || exl3_resident_only_); }
+    bool is_strict_full_vram_exl3() const noexcept {
+        return exl3_mode_ && full_vram_exl3_ &&
+               stats_.total_experts > 0 &&
+               stats_.vram_slots == stats_.total_experts &&
+               stats_.ram_experts == 0;
+    }
+    bool export_exl3_mslot_meta(
+        const void* arena_base,
+        uint64_t arena_capacity,
+        const void* moe_vram_base,
+        size_t moe_vram_bytes,
+        const void* ext_exl3_ws,
+        mslot::MslotMoeMeta& out) const;
+    bool init_exl3_from_mslot(
+        const NemoChonkConfig& cfg,
+        void* arena_base,
+        uint64_t arena_capacity,
+        void* moe_vram_base,
+        size_t moe_vram_bytes,
+        int cpu_threads,
+        int max_m_route,
+        const std::string& hot_file,
+        void* ext_exl3_ws,
+        size_t ext_exl3_ws_bytes,
+        const mslot::MslotMoeMeta& meta,
+        std::string* err_out = nullptr);
     bool exl3_prefill_grouped() const noexcept { return exl3_prefill_grouped_; }
     void set_exl3_prefill_grouped(bool enabled) noexcept { exl3_prefill_grouped_ = enabled; }
     bool exl3_prefill_wmma() const noexcept { return exl3_prefill_wmma_mode_ != 0; }
@@ -289,6 +317,11 @@ public:
     int max_num_experts() const noexcept { return max_num_experts_; }
     int max_ff_dim() const noexcept { return max_ff_dim_; }
     MoeCacheStats stats() const;
+    // Updates the mutex-guarded CPU snapshot of stats() (incl. device PSR reranks D2H copy).
+    // Call ONLY at safe idle / turn-end boundaries; never from HTTP GET or SSE threads.
+    void refresh_cached_stats() noexcept;
+    // Returns the last refreshed CPU snapshot with zero CUDA/HIP calls.
+    MoeCacheStats cached_stats() const noexcept;
     void reset_counters();
 
 private:
@@ -432,7 +465,8 @@ private:
         const float* d_topk_weights,
         int M,
         bool add_to_y,
-        cudaStream_t compute_stream);
+        cudaStream_t compute_stream,
+        const int32_t* d_early_stop = nullptr);
     void launch_exl3_gpu_routed_prefill(
         int layer_idx,
         const float* d_x_f32,
@@ -484,6 +518,8 @@ private:
     size_t exl3_max_expert_bytes_ = 0;
     size_t exl3_max_pairs_ = 0;
     size_t exl3_ws_bytes_ = 0;
+    size_t exl3_experts_rel_start_ = 0;
+    size_t exl3_experts_rel_end_ = 0;
 
     Exl3MoeExpertDev* d_exl3_expert_table_ = nullptr; // [num_layers, E]
     half* d_exl3_x_rot_ = nullptr;                     // [EXL3_GPU_BATCH_MAX_M * K, L]
@@ -516,6 +552,8 @@ private:
     std::unique_ptr<std::atomic<uint8_t>[]> layer_pinned_;
     int layer_pinned_count_ = 0;
     MoeCacheStats stats_{};
+    mutable std::mutex cached_stats_mtx_;
+    MoeCacheStats cached_stats_{};
     int device_id_ = 0;
     uint64_t step_clock_ = 0;
     uint64_t in_flight_since_clock_ = 1;
