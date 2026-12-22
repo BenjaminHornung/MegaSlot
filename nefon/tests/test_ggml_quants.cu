@@ -1064,6 +1064,7 @@ int main() {
             uint32_t(GgmlType::IQ1_M),
             uint32_t(GgmlType::Q8_0),
             uint32_t(GgmlType::Q2_K),
+            uint32_t(GgmlType::Q2_0),
         };
         const int Mq = 16, Nq = 128, Kq = 512;
         const int ngq = Kq / 32;
