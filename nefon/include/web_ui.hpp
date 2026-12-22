@@ -586,6 +586,14 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
         <span id="active-right">uptime 0s</span>
       </div>
 
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0 4px">
+        <span style="font-size:11px;color:var(--muted)" id="scope-label">Rates: Current Session</span>
+        <span style="display:flex;gap:4px">
+          <button type="button" class="btn" id="sc-session" style="padding:2px 6px;font-size:10px;border-color:var(--accent)" onclick="setStatsScope('session')">Session</button>
+          <button type="button" class="btn" id="sc-global" style="padding:2px 6px;font-size:10px" onclick="setStatsScope('global')">Global</button>
+        </span>
+      </div>
+
       <div class="kpi-grid">
         <div class="kpi">
           <div class="kpi-label">Decode Speed</div>
@@ -634,7 +642,17 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
       </div>
 
       <div class="card">
-        <div class="card-title"><span>Lifetime Summary</span><span id="lt-uptime">—</span></div>
+        <div class="card-title"><span>Current Session</span><span id="cs-id" style="font-family:var(--mono)">default</span></div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;font-size:12px">
+          <div><span style="color:var(--muted)">Processed:</span> <span id="cs-toks" style="font-family:var(--mono)">—</span></div>
+          <div><span style="color:var(--muted)">Cache Hit:</span> <span id="cs-hit" style="font-family:var(--mono);color:var(--ok)">—</span></div>
+          <div><span style="color:var(--muted)">Requests:</span> <span id="cs-reqs" style="font-family:var(--mono)">—</span></div>
+          <div><span style="color:var(--muted)">Throughput:</span> <span id="cs-avg" style="font-family:var(--mono)">—</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Global Lifetime</span><span id="lt-uptime">—</span></div>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;font-size:12px">
           <div><span style="color:var(--muted)">Processed:</span> <span id="lt-toks" style="font-family:var(--mono)">—</span></div>
           <div><span style="color:var(--muted)">Cache Saved:</span> <span id="lt-saved" style="font-family:var(--mono);color:var(--ok)">—</span></div>
@@ -716,6 +734,16 @@ const sparkState = { dec: { pts: [], meta: [], line: null, fill: null }, pre: { 
 let seededHistory = false;
 let chartHorizon = 'live';
 const MAX_POINTS = 240;
+
+let statsScope = 'session';
+function setStatsScope(sc){
+  statsScope = sc;
+  const sEl = document.getElementById('sc-session');
+  const gEl = document.getElementById('sc-global');
+  if(sEl) sEl.style.borderColor = (sc === 'session') ? 'var(--accent)' : 'var(--border)';
+  if(gEl) gEl.style.borderColor = (sc === 'global') ? 'var(--accent)' : 'var(--border)';
+  if(window.__nefonLastStats) applyStatsToUI(window.__nefonLastStats);
+}
 
 function setHorizon(hz){
   chartHorizon = hz;
@@ -1895,13 +1923,13 @@ async function pollStats(){
     banner.className = 'active-banner' + (phase === 'idle' ? ' idle' : '');
     if(phase === 'prefill'){
       document.getElementById('active-left').textContent =
-        '#' + act.req_id + ' [' + act.api + '] Prefilling ' + fmtNum(c.seq_len||0) + ' / ' + fmtNum(act.prompt_tokens) + ' tok' +
+        '#' + act.req_id + ' [' + (act.session_id || act.api) + '] Prefilling ' + fmtNum(c.seq_len||0) + ' / ' + fmtNum(act.prompt_tokens) + ' tok' +
         (livePreTps > 0 ? (' @ ' + livePreTps.toFixed(0) + ' t/s') : '') + ' (' + ((act.elapsed_ms||0)/1000).toFixed(1) + 's)';
     } else if(phase === 'decode'){
       document.getElementById('active-left').textContent =
-        '#' + act.req_id + ' [' + act.api + '] Decoding ' + act.output_tokens + ' tok @ ' + (act.live_decode_tps||0).toFixed(1) + ' tok/s (hit ' + fmtNum(act.prefix_hit||0) + ')';
+        '#' + act.req_id + ' [' + (act.session_id || act.api) + '] Decoding ' + act.output_tokens + ' tok @ ' + (act.live_decode_tps||0).toFixed(1) + ' tok/s (hit ' + fmtNum(act.prefix_hit||0) + ')';
     } else {
-      document.getElementById('active-left').textContent = 'Idle — ready';
+      document.getElementById('active-left').textContent = 'Idle — ready (' + (act.session_id || 'default') + ')';
     }
     document.getElementById('active-right').textContent = 'uptime ' + fmtDur(d.uptime_s);
 
@@ -1912,16 +1940,46 @@ async function pollStats(){
     const hitPct = (t.prompt_tokens > 0) ? (100.0 * (t.prefix_hit_tokens || 0) / t.prompt_tokens) : 0;
     const specAvg = (t.spec_steps > 0) ? ((t.spec_accepted || 0) / t.spec_steps) : 0;
 
-    const showDec = (phase === 'decode' && act.live_decode_tps > 0) ? act.live_decode_tps : avgDec;
+    const cs = d.current_session || {};
+    const csSid = cs.session_id || act.session_id || 'default';
+    const csDec = cs.avg_decode_tps || 0;
+    const csPre = cs.avg_prefill_tps || 0;
+    const csNewPre = cs.new_prefill_tokens || Math.max(0, (cs.prompt_tokens||0) - (cs.prefix_hit_tokens||0));
+    const csHitPct = cs.hit_pct || 0;
+    const csSpecAvg = cs.spec_avg || 0;
+
+    const sl = document.getElementById('scope-label');
+    if(sl) sl.textContent = (statsScope === 'session') ? ('Rates: Session (' + csSid + ')') : 'Rates: Global Lifetime';
+
+    const useSess = (statsScope === 'session');
+    const kDecBase = useSess ? csDec : avgDec;
+    const kPreBase = useSess ? csPre : avgPre;
+    const kHitPct = useSess ? csHitPct : hitPct;
+    const kHitTok = useSess ? (cs.prefix_hit_tokens||0) : (t.prefix_hit_tokens||0);
+    const kPromptTok = useSess ? (cs.prompt_tokens||0) : (t.prompt_tokens||0);
+    const kOutTok = useSess ? (cs.output_tokens||0) : (t.output_tokens||0);
+    const kNewPre = useSess ? csNewPre : newPre;
+    const kPreS = useSess ? (cs.prefill_s||0) : (t.prefill_s||0);
+    const kSpecAvg = useSess ? csSpecAvg : specAvg;
+    const kSpecAcc = useSess ? (cs.spec_accepted||0) : (t.spec_accepted||0);
+    const kSpecSteps = useSess ? (cs.spec_steps||0) : (t.spec_steps||0);
+
+    const showDec = (phase === 'decode' && act.live_decode_tps > 0) ? act.live_decode_tps : kDecBase;
     document.getElementById('k-dec').textContent = showDec > 0 ? showDec.toFixed(1) + ' t/s' : '—';
-    document.getElementById('k-dec-sub').textContent = (phase === 'decode' ? 'live · ' : '') + 'avg ' + avgDec.toFixed(1) + ' t/s (' + fmtNum(t.output_tokens||0) + ' out)';
-    const showPre = (phase === 'prefill' && livePreTps > 0) ? livePreTps : avgPre;
+    document.getElementById('k-dec-sub').textContent = (phase === 'decode' ? 'live · ' : '') + 'avg ' + kDecBase.toFixed(1) + ' t/s (' + fmtNum(kOutTok) + ' out)';
+    const showPre = (phase === 'prefill' && livePreTps > 0) ? livePreTps : kPreBase;
     document.getElementById('k-pre').textContent = showPre > 0 ? showPre.toFixed(0) + ' t/s' : '—';
-    document.getElementById('k-pre-sub').textContent = (phase === 'prefill' && livePreTps > 0 ? 'live · ' : '') + fmtNum(newPre) + ' new / ' + (t.prefill_s||0).toFixed(1) + 's';
-    document.getElementById('k-hit').textContent = (t.prompt_tokens > 0) ? hitPct.toFixed(1) + '%' : '—';
-    document.getElementById('k-hit-sub').textContent = fmtNum(t.prefix_hit_tokens||0) + ' / ' + fmtNum(t.prompt_tokens||0) + ' tok';
-    document.getElementById('k-spec').textContent = (t.spec_steps > 0) ? ('+' + specAvg.toFixed(2)) : '—';
-    document.getElementById('k-spec-sub').textContent = fmtNum(t.spec_accepted||0) + ' / ' + fmtNum(t.spec_steps||0) + ' steps';
+    document.getElementById('k-pre-sub').textContent = (phase === 'prefill' && livePreTps > 0 ? 'live · ' : '') + fmtNum(kNewPre) + ' new / ' + kPreS.toFixed(1) + 's';
+    document.getElementById('k-hit').textContent = (kPromptTok > 0) ? kHitPct.toFixed(1) + '%' : '—';
+    document.getElementById('k-hit-sub').textContent = fmtNum(kHitTok) + ' / ' + fmtNum(kPromptTok) + ' tok';
+    document.getElementById('k-spec').textContent = (kSpecSteps > 0) ? ('+' + kSpecAvg.toFixed(2)) : '—';
+    document.getElementById('k-spec-sub').textContent = fmtNum(kSpecAcc) + ' / ' + fmtNum(kSpecSteps) + ' steps';
+
+    document.getElementById('cs-id').textContent = csSid;
+    document.getElementById('cs-toks').textContent = fmtNum(cs.prompt_tokens||0) + ' in / ' + fmtNum(cs.output_tokens||0) + ' out';
+    document.getElementById('cs-hit').textContent = (cs.prompt_tokens > 0 ? csHitPct.toFixed(1) + '%' : '—') + ' (' + fmtNum(cs.prefix_hit_tokens||0) + ')';
+    document.getElementById('cs-reqs').textContent = (cs.requests||0) + ' reqs · +' + csSpecAvg.toFixed(2) + ' spec';
+    document.getElementById('cs-avg').textContent = (csPre > 0 ? csPre.toFixed(0) : '—') + ' pre / ' + (csDec > 0 ? csDec.toFixed(1) : '—') + ' dec';
 
     const v = d.vram || {};
     const vPct = v.total_mib > 0 ? Math.min(100, 100 * v.used_mib / v.total_mib) : 0;
@@ -2223,7 +2281,7 @@ async function sendMessage(){
 
       const resp = await fetch('/v1/chat/completions', {
         method:'POST',
-        headers: authHeaders({'Content-Type':'application/json'}),
+        headers: authHeaders({'Content-Type':'application/json', 'X-Nefon-Session-Id': activeThreadId || 'default'}),
         body:JSON.stringify(body),
         signal:abortCtrl.signal
       });
