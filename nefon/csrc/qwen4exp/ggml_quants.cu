@@ -5520,7 +5520,7 @@ void launch_linear_bf16_bm16_gfx11_impl(
 }
 
 template <uint32_t TYPE, typename X_T, int BK>
-__global__ __launch_bounds__(64)
+__global__ __launch_bounds__((BK == 128) ? 128 : 64)
 void ggml_linear_quant_bm16_bn32_gfx11_kernel(
     const uint8_t* __restrict__ W_dev,
     const X_T* __restrict__ X_in,
@@ -5538,13 +5538,13 @@ void ggml_linear_quant_bm16_bn32_gfx11_kernel(
     const int l16   = lane & 15;
     const int hi    = lane >> 4;
 
-    const int b_r   = tid >> 1; // 0..31
-    const int g_off = tid & 1;  // 0 or 1
+    const int b_r   = (BK == 128) ? (tid >> 2) : (tid >> 1); // 0..31
+    const int g_off = (BK == 128) ? (tid & 3)  : (tid & 1);  // 0..3 or 0..1
     const bool b_valid = (cta_n + b_r) < N;
     const uint8_t* w_row = W_dev + size_t(min(cta_n + b_r, N - 1)) * rbytes;
 
-    const int a_r   = tid >> 2; // 0..15
-    const int a_k16 = tid & 3;  // 0..3
+    const int a_r   = (BK == 128) ? (tid >> 3) : (tid >> 2); // 0..15
+    const int a_k16 = (BK == 128) ? (tid & 7)  : (tid & 3);  // 0..7 or 0..3
     const bool a_valid = a_r < M;
     const X_T* x_row = X_in + size_t(min(a_r, M - 1)) * size_t(K);
 
@@ -5571,7 +5571,7 @@ void ggml_linear_quant_bm16_bn32_gfx11_kernel(
         }
     };
 
-    auto load_a16 = [&](int k_base_elem, int dst_k) {
+    auto load_a16 = [&](int k_base_elem) {
         uint4 a_u4_0 = {0, 0, 0, 0};
         uint4 a_u4_1 = {0, 0, 0, 0};
         if (a_valid) {
@@ -5594,45 +5594,64 @@ void ggml_linear_quant_bm16_bn32_gfx11_kernel(
                 a_u4_1 = cvt(x_f4[base_k8 * 2 + 2], x_f4[base_k8 * 2 + 3]);
             }
         }
-        *reinterpret_cast<uint4*>(&s_A[a_r][dst_k + a_k16 * 16 + 0]) = a_u4_0;
-        *reinterpret_cast<uint4*>(&s_A[a_r][dst_k + a_k16 * 16 + 8]) = a_u4_1;
+        *reinterpret_cast<uint4*>(&s_A[a_r][a_k16 * 16 + 0]) = a_u4_0;
+        *reinterpret_cast<uint4*>(&s_A[a_r][a_k16 * 16 + 8]) = a_u4_1;
     };
+
+    const int n_warp = (BK == 128) ? (warp & 1) : warp;
+    const int k_warp = (BK == 128) ? (warp >> 1) : 0;
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         if (b_valid) {
             float vals[32];
-            if constexpr (BK == 128) {
-                dequant_group32<TYPE>(w_row, (k0 >> 5) + g_off * 2 + 0, vals);
-                store_b32(g_off * 64 + 0, vals);
-                dequant_group32<TYPE>(w_row, (k0 >> 5) + g_off * 2 + 1, vals);
-                store_b32(g_off * 64 + 32, vals);
-            } else {
-                dequant_group32<TYPE>(w_row, (k0 >> 5) + g_off, vals);
-                store_b32(g_off * 32, vals);
-            }
+            dequant_group32<TYPE>(w_row, (k0 >> 5) + g_off, vals);
+            store_b32(g_off * 32, vals);
         }
-        load_a16(k0, 0);
-        if constexpr (BK == 128) {
-            load_a16(k0 + 64, 64);
-        }
+        load_a16(k0);
         __syncthreads();
 
         #pragma unroll
-        for (int ks = 0; ks < (BK >> 4); ++ks) {
-            const wmma_bf16x16_t a = ld_bf16x16_wmma(&s_A[l16][ks * 16]);
-            const wmma_bf16x16_t b = ld_bf16x16_wmma(&s_B[warp * 16 + l16][ks * 16]);
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_tile = (k_warp * 4 + ks) * 16;
+            const wmma_bf16x16_t a = ld_bf16x16_wmma(&s_A[l16][k_tile]);
+            const wmma_bf16x16_t b = ld_bf16x16_wmma(&s_B[n_warp * 16 + l16][k_tile]);
             acc = wmma_bf16_16x16x16(a, b, acc);
         }
         __syncthreads();
     }
 
-    const int n0 = cta_n + warp * 16 + l16;
-    if (n0 < N) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int m_idx = 2 * i + hi;
-            if (m_idx < M) {
-                Y_f32[size_t(m_idx) * size_t(N) + size_t(n0)] = acc[i];
+    if constexpr (BK == 128) {
+        float* s_red = reinterpret_cast<float*>(&s_A[0][0]);
+        const int n_local = n_warp * 16 + l16;
+        if (k_warp == 1) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m_idx = 2 * i + hi;
+                s_red[m_idx * 32 + n_local] = acc[i];
+            }
+        }
+        __syncthreads();
+        if (k_warp == 0) {
+            const int n0 = cta_n + n_local;
+            if (n0 < N) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int m_idx = 2 * i + hi;
+                    if (m_idx < M) {
+                        Y_f32[size_t(m_idx) * size_t(N) + size_t(n0)] = acc[i] + s_red[m_idx * 32 + n_local];
+                    }
+                }
+            }
+        }
+    } else {
+        const int n0 = cta_n + warp * 16 + l16;
+        if (n0 < N) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m_idx = 2 * i + hi;
+                if (m_idx < M) {
+                    Y_f32[size_t(m_idx) * size_t(N) + size_t(n0)] = acc[i];
+                }
             }
         }
     }
@@ -5646,7 +5665,7 @@ void launch_linear_quant_bm16_f32in_gfx11_impl(
     const size_t rb = row_bytes(TYPE, K);
     dim3 grid((N + 31) / 32);
     if ((K & 127) == 0) {
-        ggml_linear_quant_bm16_bn32_gfx11_kernel<TYPE, float, 128><<<grid, 64, 0, stream>>>(
+        ggml_linear_quant_bm16_bn32_gfx11_kernel<TYPE, float, 128><<<grid, 128, 0, stream>>>(
             static_cast<const uint8_t*>(W_dev), x_f32, y_f32, M, N, K, rb);
     } else {
         ggml_linear_quant_bm16_bn32_gfx11_kernel<TYPE, float, 64><<<grid, 64, 0, stream>>>(
@@ -5663,7 +5682,7 @@ void launch_linear_quant_bm16_bf16in_gfx11_impl(
     const size_t rb = row_bytes(TYPE, K);
     dim3 grid((N + 31) / 32);
     if ((K & 127) == 0) {
-        ggml_linear_quant_bm16_bn32_gfx11_kernel<TYPE, __nv_bfloat16, 128><<<grid, 64, 0, stream>>>(
+        ggml_linear_quant_bm16_bn32_gfx11_kernel<TYPE, __nv_bfloat16, 128><<<grid, 128, 0, stream>>>(
             static_cast<const uint8_t*>(W_dev), x_bf16, y_f32, M, N, K, rb);
     } else {
         ggml_linear_quant_bm16_bn32_gfx11_kernel<TYPE, __nv_bfloat16, 64><<<grid, 64, 0, stream>>>(
