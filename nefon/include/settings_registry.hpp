@@ -605,6 +605,8 @@ inline const std::vector<Spec>& registry() {
                        "Directory containing Living Core JSON status files and pending_action.json queue (--living-core-dir)"),
         detail::mk_bool("NEFON_LIVING_CORE_READONLY", "0",
                         "Disable POST /v1/living-core/* mutation endpoints with HTTP 403 (--living-core-readonly)"),
+        detail::mk_bool("NEFON_GUEST_PREEMPT", "0",
+                        "Deprecated/disabled pending redesign: mid-decode preemption bypassed safely; high-priority requests use TurnGate::Priority::High queuing (MEGASLOT_GUEST_PREEMPT / NEFON_GUEST_PREEMPT)"),
     };
     return reg;
 }

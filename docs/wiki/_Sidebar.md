@@ -1,11 +1,12 @@
 ### MegaSlot Wiki
 
 - **[Home](Home)**
-- **[Retro Console Web UI (v4)](Retro-Console-Web-UI)**
+- **[Retro Console Web UI (v4.1)](Retro-Console-Web-UI)**
 - **[Architecture](Architecture)**
 
-**Quickstarts**
+**Quickstarts & Guides**
 - **[NemoChonk-95B (24 GB / 256K)](Quickstart-NemoChonk-95B)**
+- **[Build Your Own Cartridges](Build-Your-Own-Cartridges)**
 - **[CLI & Env Flags](CLI-and-Environment-Flags)**
 - **[Troubleshooting (ROCm / WSL2)](Troubleshooting-ROCm-WSL2)**
 

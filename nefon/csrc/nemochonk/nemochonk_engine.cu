@@ -2130,6 +2130,24 @@ void NemoChonkEngine::init(const std::string& model_dir, const NemoChonkInitOpti
     const bool eff_enable_mtp = resolve_bool_env("NEFON_NEMOCHONK_ENABLE_MTP", opt.enable_mtp);
     opt_.enable_mtp = eff_enable_mtp;
     HF_CUDA_CHECK(cudaSetDevice(opt.device_id));
+    {
+        char bus_buf[64] = {};
+#if defined(NEFON_USE_HIP)
+        if (hipDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), opt.device_id) == hipSuccess) {
+            pci_bus_id_.assign(bus_buf);
+        } else {
+            pci_bus_id_.clear();
+            (void)hipGetLastError();
+        }
+#else
+        if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), opt.device_id) == cudaSuccess) {
+            pci_bus_id_.assign(bus_buf);
+        } else {
+            pci_bus_id_.clear();
+            (void)cudaGetLastError();
+        }
+#endif
+    }
     HF_CUDA_CHECK(cudaStreamCreate(&stream_));
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&kv_stage_stream_, cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_kv_stage_start_, cudaEventDisableTiming));
@@ -6679,6 +6697,9 @@ void NemoChonkEngine::eval_prefill(
         throw std::invalid_argument("NemoChonkEngine::eval_prefill: null tokens");
     }
     last_verify_valid_ = false;
+    last_prefill_reused_ = 0;
+    last_prefill_ckpt_evicted_ = false;
+    last_restore_had_evicted_ = false;
     mtp_row0_valid_pos_ = -1;
     mtp_row0_valid_tok_ = -1;
 
@@ -6728,7 +6749,10 @@ void NemoChonkEngine::eval_prefill(
         } else if (start_pos > cur_pos_) {
             throw std::invalid_argument("NemoChonkEngine::eval_prefill: start_pos > current_seq_len");
         }
+        eval_offset = start_pos;
     }
+    last_prefill_reused_ = std::max(0, eval_offset);
+    last_prefill_ckpt_evicted_ = last_restore_had_evicted_;
 
     const int rem = n_tokens - eval_offset;
     const bool want_prefix_snap =
@@ -9513,6 +9537,7 @@ void NemoChonkEngine::capture_prefix_snapshot() {
 }
 
 int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_restore_tokens) {
+    last_restore_had_evicted_ = false;
     if (!initialized_ || !tokens || max_restore_tokens < PREFIX_BLOCK_TOKENS) {
         if (prefix_kv_bytes_budget_ > 0 || prefix_state_bytes_budget_ > 0) {
             std::lock_guard<std::mutex> lk(prefix_mtx_);
@@ -9539,6 +9564,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
             if (st_ok) candidate_state_blocks.push_back(b);
         }
         if (candidate_state_blocks.empty()) {
+            last_restore_had_evicted_ = (prefix_evictions_ > 0);
             ++prefix_misses_;
             return 0;
         }
@@ -9651,8 +9677,12 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
 
     if (chosen_block < 0 || !state_buf || state_buf->size() != state_payload_bytes_) {
         std::lock_guard<std::mutex> lk(prefix_mtx_);
+        last_restore_had_evicted_ = (prefix_evictions_ > 0) || (first_bad_kv < max_cand_blocks);
         ++prefix_misses_;
         return 0;
+    }
+    if (chosen_block + 1 < max_blocks && prefix_evictions_ > 0) {
+        last_restore_had_evicted_ = true;
     }
 
     const int n_blocks_restore = chosen_block + 1;

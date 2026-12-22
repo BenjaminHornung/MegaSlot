@@ -49,7 +49,13 @@ public:
           readonly_(readonly) {}
 
     const std::string& dir() const noexcept { return dir_; }
-    bool readonly() const noexcept { return readonly_; }
+    bool readonly() const noexcept { return readonly_.load(std::memory_order_acquire); }
+    // Strictly one-way latch: false -> true allowed live; true -> false is ALWAYS rejected.
+    bool set_readonly(bool ro) noexcept {
+        if (!ro) return !readonly_.load(std::memory_order_acquire);
+        readonly_.store(true, std::memory_order_release);
+        return true;
+    }
 
     static bool has_path_traversal(std::string_view p) noexcept {
         if (p.empty()) return false;
@@ -101,7 +107,7 @@ public:
         return {
             {"ok", true},
             {"living_core_dir", dir_},
-            {"readonly", readonly_},
+            {"readonly", readonly_.load(std::memory_order_acquire)},
             {"files_present", {
                 {"training_live_status", has_training},
                 {"staging_status", has_staging},
@@ -134,7 +140,7 @@ public:
 
     LivingCoreActionResult handle_action_raw(const std::string& route_name,
                                              const std::string& raw_body) const {
-        if (readonly_) {
+        if (readonly_.load(std::memory_order_acquire)) {
             return {403, {
                 {"ok", false},
                 {"error", "Living Core is running in read-only mode (--living-core-readonly)"}
@@ -162,7 +168,7 @@ public:
 
     LivingCoreActionResult handle_action(const std::string& route_name,
                                          const nlohmann::json& payload) const {
-        if (readonly_) {
+        if (readonly_.load(std::memory_order_acquire)) {
             return {403, {
                 {"ok", false},
                 {"error", "Living Core is running in read-only mode (--living-core-readonly)"}
@@ -439,7 +445,7 @@ private:
     }
 
     std::string dir_;
-    bool readonly_ = false;
+    std::atomic<bool> readonly_{false};
     mutable std::mutex write_mtx_;
     mutable std::atomic<uint64_t> action_seq_{0};
     mutable std::atomic<uint64_t> tmp_seq_{0};

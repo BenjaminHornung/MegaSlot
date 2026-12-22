@@ -3,6 +3,7 @@
 #include "constrained_grammar.hpp"
 #include "effort_log.hpp"
 #include "evict_planner.hpp"
+#include "gpu_telemetry.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
 #include "nemochonk_chat.hpp"
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -251,6 +253,110 @@ inline RequestPriority parse_request_priority(
     }
     return default_prio;
 }
+
+inline RequestPriority parse_request_priority_headers(
+    const std::string& megaslot_header_value,
+    const std::string& nefon_header_value,
+    const nlohmann::json& body,
+    RequestPriority default_prio = RequestPriority::Normal) noexcept
+{
+    RequestPriority parsed = default_prio;
+    if (!megaslot_header_value.empty() && parse_priority_string(megaslot_header_value, parsed)) {
+        return parsed;
+    }
+    if (!nefon_header_value.empty() && parse_priority_string(nefon_header_value, parsed)) {
+        return parsed;
+    }
+    if (body.is_object() && body.contains("priority") && body["priority"].is_string()) {
+        if (parse_priority_string(body["priority"].get<std::string>(), parsed)) {
+            return parsed;
+        }
+    }
+    return default_prio;
+}
+
+struct CachedVramSnapshot {
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    size_t used_bytes = 0;
+};
+
+inline CachedVramSnapshot decode_cached_vram(size_t free_bytes, size_t total_bytes) noexcept {
+    CachedVramSnapshot snap;
+    snap.total_bytes = total_bytes;
+    snap.free_bytes = (free_bytes <= total_bytes) ? free_bytes : total_bytes;
+    snap.used_bytes = (total_bytes >= snap.free_bytes) ? (total_bytes - snap.free_bytes) : 0;
+    return snap;
+}
+
+struct SseStateKey {
+    bool busy = false;
+    uint64_t active_turn_seq = 0;
+    int phase = 0; // 0=idle, 1=prefill, 2=decode
+
+    bool operator==(const SseStateKey& o) const noexcept {
+        return busy == o.busy && active_turn_seq == o.active_turn_seq && phase == o.phase;
+    }
+    bool operator!=(const SseStateKey& o) const noexcept { return !(*this == o); }
+};
+
+// Coalesces high-frequency SSE snapshot notifications to at most 1 frame per `min_interval`
+// (default 100 ms / 10 Hz) during steady-state generation, while flushing immediately on
+// phase changes, turn start/completion, and idle wakeups after cooldown.
+class SseFrameCoalescer {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    explicit SseFrameCoalescer(std::chrono::milliseconds min_interval = std::chrono::milliseconds(100)) noexcept
+        : min_interval_(min_interval) {}
+
+    void mark_emitted(Clock::time_point now, const SseStateKey& state) noexcept {
+        has_emitted_ = true;
+        pending_dirty_ = false;
+        last_emit_ = now;
+        last_state_ = state;
+    }
+
+    bool should_emit(Clock::time_point now, const SseStateKey& state, bool has_new_version) noexcept {
+        if (!has_emitted_) {
+            return true;
+        }
+        if (state != last_state_) {
+            return true;
+        }
+        if (!has_new_version && !pending_dirty_) {
+            return false;
+        }
+        if ((now - last_emit_) >= min_interval_) {
+            return true;
+        }
+        pending_dirty_ = true;
+        return false;
+    }
+
+    std::chrono::milliseconds next_wait(
+        Clock::time_point now,
+        std::chrono::milliseconds idle_timeout = std::chrono::milliseconds(250)) const noexcept {
+        if (!pending_dirty_ || !has_emitted_) {
+            return idle_timeout;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit_);
+        if (elapsed >= min_interval_) {
+            return std::chrono::milliseconds(1);
+        }
+        const auto rem = min_interval_ - elapsed;
+        return (rem < idle_timeout) ? std::max(std::chrono::milliseconds(1), rem) : idle_timeout;
+    }
+
+    bool pending_dirty() const noexcept { return pending_dirty_; }
+
+private:
+    std::chrono::milliseconds min_interval_;
+    bool has_emitted_ = false;
+    bool pending_dirty_ = false;
+    Clock::time_point last_emit_{};
+    SseStateKey last_state_{};
+};
 
 // Deadlock-free 3-level priority turn gate (High > Normal > Background) with:
 //   - strict FIFO ordering within the same priority level,
@@ -916,7 +1022,7 @@ inline bool apply_pre_routing_policy(
     res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
         ? req.get_header_value("Access-Control-Request-Headers")
-        : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Nefon-Priority, X-MegaSlot-Client, X-MegaSlot-Workspace";
+        : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-MegaSlot-Priority, X-Nefon-Priority, X-MegaSlot-Client, X-MegaSlot-Workspace";
     res.set_header("Access-Control-Allow-Headers", req_hdrs);
     if (req.method == "OPTIONS") {
         res.status = 204;
@@ -1881,8 +1987,12 @@ struct NemoChonkGenResult {
     double persistent_elapsed_s = 0.0;
     double persistent_timeout_s = 0.0;
     bool aborted = false;
+    bool console_aborted = false;
     bool think_forced = false;
     double clm_hit_pct = 0.0;
+    size_t mtp_accepted_tokens = 0;
+    size_t clm_accepted_tokens = 0;
+    size_t actual_reused_tokens = 0;
 };
 
 struct NemoChonkWarmResult {
@@ -2120,6 +2230,358 @@ inline ClmControlDenylist build_clm_control_denylist(const TekkenTokenizer& tok)
     return dl;
 }
 
+// ============================================================================
+// Sprint C: Immutable RuntimeConfig Snapshot, ActiveCtl CAS, SSE Cap & Helpers
+// ============================================================================
+
+inline constexpr uint64_t kActiveCtlAbortBit      = 1ULL;
+inline constexpr uint64_t kActiveCtlCloseThinkBit = 2ULL;
+inline constexpr int      kMaxSseViewers          = 4;
+inline constexpr size_t   kClmIngestMaxTokens     = 32768u;
+inline constexpr size_t   kClmIngestMaxFiles      = 256u;
+inline constexpr size_t   kClmIngestMaxRawBytes   = 256u * 1024u;
+inline constexpr size_t   kMaxClmIngestQueue      = 64u;
+inline constexpr size_t   kClmIngestSliceTokens   = 2048u;
+
+inline bool apply_active_ctl_command(std::atomic<uint64_t>& active_ctl,
+                                     uint64_t want_turn_seq,
+                                     uint64_t bit) noexcept {
+    if (want_turn_seq == 0 || bit == 0) return false;
+    uint64_t cur = active_ctl.load(std::memory_order_acquire);
+    while (true) {
+        if ((cur >> 2) != want_turn_seq) return false;
+        if (active_ctl.compare_exchange_weak(
+                cur, cur | bit, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+inline bool consume_active_ctl_bit(std::atomic<uint64_t>& active_ctl,
+                                   uint64_t turn_seq,
+                                   uint64_t bit) noexcept {
+    if (turn_seq == 0 || bit == 0) return false;
+    uint64_t cur = active_ctl.load(std::memory_order_acquire);
+    while ((cur >> 2) == turn_seq && (cur & bit) != 0) {
+        if (active_ctl.compare_exchange_weak(
+                cur, cur & ~bit, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool check_active_ctl_bit(const std::atomic<uint64_t>& active_ctl,
+                                 uint64_t turn_seq,
+                                 uint64_t bit) noexcept {
+    if (turn_seq == 0) return false;
+    const uint64_t cur = active_ctl.load(std::memory_order_relaxed);
+    return ((cur >> 2) == turn_seq) && ((cur & bit) != 0);
+}
+
+inline bool try_acquire_sse_viewer(std::atomic<int>& viewers, int max_viewers = kMaxSseViewers) noexcept {
+    int cur = viewers.load(std::memory_order_acquire);
+    while (cur < max_viewers) {
+        if (viewers.compare_exchange_weak(
+                cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+class SseViewerGuard {
+public:
+    SseViewerGuard() = default;
+    SseViewerGuard(std::atomic<int>& counter, int max_viewers = kMaxSseViewers) noexcept
+        : counter_(try_acquire_sse_viewer(counter, max_viewers) ? &counter : nullptr) {}
+    ~SseViewerGuard() noexcept {
+        if (counter_) counter_->fetch_sub(1, std::memory_order_acq_rel);
+    }
+    SseViewerGuard(const SseViewerGuard&) = delete;
+    SseViewerGuard& operator=(const SseViewerGuard&) = delete;
+    SseViewerGuard(SseViewerGuard&& o) noexcept : counter_(o.counter_) { o.counter_ = nullptr; }
+    SseViewerGuard& operator=(SseViewerGuard&& o) noexcept {
+        if (this != &o) {
+            if (counter_) counter_->fetch_sub(1, std::memory_order_acq_rel);
+            counter_ = o.counter_;
+            o.counter_ = nullptr;
+        }
+        return *this;
+    }
+    bool acquired() const noexcept { return counter_ != nullptr; }
+    explicit operator bool() const noexcept { return acquired(); }
+private:
+    std::atomic<int>* counter_ = nullptr;
+};
+
+struct RuntimeConfig {
+    uint64_t gen = 1;
+    int turbo = 2;                          // 0=T0 M=1, 1=T1 FastMTP, 2=T2 FastMTP+.clm
+    bool evict = true;
+    bool clm_spec = true;
+    bool clm_autosave = true;
+    int think_budget = 0;                   // 0 = OFF/unlimited
+    std::string default_effort = "high";    // "none"|"low"|"high"|"max"|"persistent"
+    std::string effort_switch_mode = "exact"; // "exact"|"append"|"cap"
+    uint64_t spill_limit_gib = 0;
+    std::string pinned_lora;
+    bool living_core_readonly = false;      // strictly ONE-WAY: false -> true only
+
+    nlohmann::json to_json() const {
+        return {
+            {"gen", gen},
+            {"turbo", turbo},
+            {"evict", evict},
+            {"clm_spec", clm_spec},
+            {"clm_autosave", clm_autosave},
+            {"think_budget", think_budget},
+            {"default_effort", default_effort},
+            {"effort_switch_mode", effort_switch_mode},
+            {"spill_limit_gib", spill_limit_gib},
+            {"pinned_lora", pinned_lora},
+            {"living_core_readonly", living_core_readonly}
+        };
+    }
+};
+
+class RuntimeConfigStore {
+public:
+    explicit RuntimeConfigStore(RuntimeConfig initial = {})
+        : snap_(std::make_shared<const RuntimeConfig>(std::move(initial))) {}
+
+    std::shared_ptr<const RuntimeConfig> load() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return snap_;
+    }
+
+    void store(RuntimeConfig next) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        next.gen = (snap_ ? snap_->gen : 0) + 1;
+        snap_ = std::make_shared<const RuntimeConfig>(std::move(next));
+    }
+
+    // Validates and merges a partial JSON patch into current snapshot.
+    // Returns HTTP status (200 ok, 400 validation error, 403 one-way readonly violation).
+    static int validate_and_merge(const RuntimeConfig& cur,
+                                  const nlohmann::json& patch,
+                                  const std::vector<std::string>& loaded_loras,
+                                  RuntimeConfig& out,
+                                  std::string& err,
+                                  bool& pinned_lora_changed,
+                                  bool& spill_limit_changed) {
+        out = cur;
+        err.clear();
+        pinned_lora_changed = false;
+        spill_limit_changed = false;
+        if (!patch.is_object()) {
+            err = "Expected JSON object";
+            return 400;
+        }
+        if (patch.contains("turbo")) {
+            int64_t tv = 0;
+            if (!parse_checked_int(patch["turbo"], 0, 2, tv)) {
+                err = "'turbo' must be integer 0 (T0 M=1), 1 (T1 FastMTP), or 2 (T2 FastMTP+.clm)";
+                return 400;
+            }
+            out.turbo = static_cast<int>(tv);
+        }
+        if (patch.contains("evict")) {
+            if (!patch["evict"].is_boolean()) { err = "'evict' must be boolean"; return 400; }
+            out.evict = patch["evict"].get<bool>();
+        }
+        if (patch.contains("clm_spec")) {
+            if (!patch["clm_spec"].is_boolean()) { err = "'clm_spec' must be boolean"; return 400; }
+            out.clm_spec = patch["clm_spec"].get<bool>();
+        }
+        if (patch.contains("clm_autosave")) {
+            if (!patch["clm_autosave"].is_boolean()) { err = "'clm_autosave' must be boolean"; return 400; }
+            out.clm_autosave = patch["clm_autosave"].get<bool>();
+        }
+        if (patch.contains("think_budget")) {
+            int64_t tb = 0;
+            if (!parse_checked_int(patch["think_budget"], 0, 65536, tb)) {
+                err = "'think_budget' must be integer in [0, 65536] (0 = OFF/unlimited)";
+                return 400;
+            }
+            out.think_budget = static_cast<int>(tb);
+        }
+        if (patch.contains("default_effort")) {
+            if (!patch["default_effort"].is_string()) {
+                err = "'default_effort' must be string";
+                return 400;
+            }
+            std::string ef = patch["default_effort"].get<std::string>();
+            for (char& c : ef) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ef != "none" && ef != "low" && ef != "high" && ef != "max" && ef != "persistent") {
+                err = "'default_effort' must be one of: none, low, high, max, persistent";
+                return 400;
+            }
+            out.default_effort = std::move(ef);
+        }
+        if (patch.contains("effort_switch_mode")) {
+            if (!patch["effort_switch_mode"].is_string()) {
+                err = "'effort_switch_mode' must be string";
+                return 400;
+            }
+            std::string em = patch["effort_switch_mode"].get<std::string>();
+            for (char& c : em) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (em != "exact" && em != "append" && em != "cap") {
+                err = "'effort_switch_mode' must be one of: exact, append, cap";
+                return 400;
+            }
+            out.effort_switch_mode = std::move(em);
+        }
+        if (patch.contains("spill_limit_gib")) {
+            int64_t sg = 0;
+            if (!parse_checked_int(patch["spill_limit_gib"], 1, 16384, sg)) {
+                err = "'spill_limit_gib' must be integer in [1, 16384]";
+                return 400;
+            }
+            if (static_cast<uint64_t>(sg) != cur.spill_limit_gib) {
+                out.spill_limit_gib = static_cast<uint64_t>(sg);
+                spill_limit_changed = true;
+            }
+        }
+        if (patch.contains("pinned_lora")) {
+            if (!patch["pinned_lora"].is_string() && !patch["pinned_lora"].is_null()) {
+                err = "'pinned_lora' must be string or null";
+                return 400;
+            }
+            const std::string nl = patch["pinned_lora"].is_null() ? std::string{} : patch["pinned_lora"].get<std::string>();
+            if (!nl.empty() &&
+                std::find(loaded_loras.begin(), loaded_loras.end(), nl) == loaded_loras.end()) {
+                err = "Unknown runtime LoRA adapter '" + nl + "'";
+                return 400;
+            }
+            if (nl != cur.pinned_lora) {
+                out.pinned_lora = nl;
+                pinned_lora_changed = true;
+            }
+        }
+        if (patch.contains("living_core_readonly")) {
+            if (!patch["living_core_readonly"].is_boolean()) {
+                err = "'living_core_readonly' must be boolean";
+                return 400;
+            }
+            const bool want_ro = patch["living_core_readonly"].get<bool>();
+            if (cur.living_core_readonly && !want_ro) {
+                err = "living_core_readonly is strictly one-way (cannot unlock true -> false live)";
+                return 403;
+            }
+            out.living_core_readonly = cur.living_core_readonly || want_ro;
+        }
+        return 200;
+    }
+
+private:
+    static bool parse_checked_int(const nlohmann::json& v, int64_t lo, int64_t hi, int64_t& out) noexcept {
+        if (v.is_number_unsigned()) {
+            const uint64_t uv = v.get<uint64_t>();
+            if (hi < 0 || uv > static_cast<uint64_t>(hi)) return false;
+            const int64_t sv = static_cast<int64_t>(uv);
+            if (sv < lo) return false;
+            out = sv;
+            return true;
+        }
+        if (v.is_number_integer()) {
+            const int64_t sv = v.get<int64_t>();
+            if (sv < lo || sv > hi) return false;
+            out = sv;
+            return true;
+        }
+        return false;
+    }
+
+    mutable std::mutex mtx_;
+    std::shared_ptr<const RuntimeConfig> snap_;
+};
+
+// Bounded per-file tag registry for workspace -> .clm rev invalidation (spec_len = 0).
+class ClmWorkspaceIngestTracker {
+public:
+    struct FileState {
+        std::string rev;
+        std::vector<ClmRecordKey> keys;
+    };
+
+    static constexpr size_t kMaxTrackedFiles = 4096;
+    static constexpr size_t kMaxKeysPerFile = 32768;
+
+    // Replaces tracked keys for (scope_id, path). Returns keys that were in the prior
+    // revision (when `rev` changed) and were NOT rewritten in `new_keys`.
+    std::vector<ClmRecordKey> update_file(uint8_t scope_id,
+                                          const std::string& path,
+                                          const std::string& rev,
+                                          std::vector<ClmRecordKey> new_keys) {
+        auto dedup_and_cap = [](std::vector<ClmRecordKey>& vec) {
+            std::vector<ClmRecordKey> out;
+            out.reserve(std::min(vec.size(), kMaxKeysPerFile));
+            std::unordered_map<uint64_t, std::vector<uint8_t>> seen;
+            seen.reserve(std::min(vec.size(), kMaxKeysPerFile) + 1);
+            for (const auto& k : vec) {
+                auto& lens = seen[k.tag64];
+                bool dup = false;
+                for (uint8_t l : lens) {
+                    if (l == k.suffix_len) { dup = true; break; }
+                }
+                if (dup) continue;
+                lens.push_back(k.suffix_len);
+                out.push_back(k);
+            }
+            if (out.size() > kMaxKeysPerFile) {
+                const size_t drop = out.size() - kMaxKeysPerFile;
+                out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(drop));
+            }
+            vec = std::move(out);
+        };
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        const std::string key = std::to_string(scope_id) + ':' + path;
+        std::vector<ClmRecordKey> stale;
+        auto it = files_.find(key);
+        if (it != files_.end()) {
+            const bool rev_changed = !rev.empty() && it->second.rev != rev;
+            if (rev_changed && !it->second.keys.empty()) {
+                std::unordered_map<uint64_t, std::vector<uint8_t>> kept;
+                kept.reserve(new_keys.size() + 1);
+                for (const auto& nk : new_keys) kept[nk.tag64].push_back(nk.suffix_len);
+                for (const auto& ok : it->second.keys) {
+                    auto kit = kept.find(ok.tag64);
+                    bool found = false;
+                    if (kit != kept.end()) {
+                        for (uint8_t l : kit->second) {
+                            if (l == ok.suffix_len) { found = true; break; }
+                        }
+                    }
+                    if (!found) {
+                        stale.push_back(ok);
+                    }
+                }
+            }
+            it->second.rev = rev;
+            if (rev_changed) {
+                dedup_and_cap(new_keys);
+                it->second.keys = std::move(new_keys);
+            } else {
+                it->second.keys.insert(it->second.keys.end(), new_keys.begin(), new_keys.end());
+                dedup_and_cap(it->second.keys);
+            }
+        } else {
+            if (files_.size() >= kMaxTrackedFiles) {
+                files_.erase(files_.begin());
+            }
+            dedup_and_cap(new_keys);
+            files_.emplace(key, FileState{rev, std::move(new_keys)});
+        }
+        return stale;
+    }
+
+private:
+    std::mutex mtx_;
+    std::unordered_map<std::string, FileState> files_;
+};
+
 // Standalone OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/1.1 + SSE server
 // backed by NemoChonkEngine (Mistral-5 hybrid GDP + DSA + Shortcut-MoE + MTP).
 class NemoChonkHttpServer {
@@ -2137,14 +2599,36 @@ public:
     void run();
     void stop();
 
+    // Queries cudaMemGetInfo ONLY at safe idle boundaries (startup before listen,
+    // or engine thread after work finishes while TurnGate is still held and busy_ == false).
+    // NEVER call from HTTP GET or SSE worker threads.
+    void refresh_vram_snapshot() noexcept;
+    CachedVramSnapshot cached_vram_snapshot() const noexcept {
+        return decode_cached_vram(
+            cached_vram_free_bytes_.load(std::memory_order_relaxed),
+            cached_vram_total_bytes_.load(std::memory_order_relaxed));
+    }
+
     // Runtime setter/getter for server-level pinned Slot-2 LoRA adapter (Sprint C /api/config hook).
     void set_pinned_lora(const std::string& name) {
-        std::lock_guard<std::mutex> lk(pinned_lora_mtx_);
-        pinned_lora_ = name;
+        std::lock_guard<std::mutex> cfg_lk(cfg_mut_mtx_);
+        {
+            std::lock_guard<std::mutex> lk(pinned_lora_mtx_);
+            pinned_lora_ = name;
+        }
+        auto rc = *rt_cfg_.load();
+        rc.pinned_lora = name;
+        rt_cfg_.store(std::move(rc));
     }
     std::string pinned_lora() const {
         std::lock_guard<std::mutex> lk(pinned_lora_mtx_);
         return pinned_lora_;
+    }
+
+    static bool guest_preempt_enabled() noexcept {
+        const char* v = hf::env::get("NEFON_GUEST_PREEMPT");
+        if (!v || v[0] == '\0') return false;
+        return std::string(v) == "1" || std::string(v) == "true" || std::string(v) == "on";
     }
 
     // Helper for preemptible /api/warm checks (exposed for unit tests).
@@ -2164,7 +2648,8 @@ private:
         const nlohmann::json& tools,
         ChatEncodeOptions& copts,
         int max_tokens,
-        const std::string& eff_norm);
+        const std::string& eff_norm,
+        const RuntimeConfig* rc = nullptr);
     std::shared_ptr<const GrammarVocabIndex> ensure_grammar_vocab();
     const std::vector<int32_t>& ensure_nowait_tokens();
 
@@ -2189,7 +2674,9 @@ private:
         bool is_stream,
         const std::function<bool()>& cancel_check = nullptr,
         const std::function<bool(size_t)>& on_prefill_done = nullptr,
-        uint64_t live_turn_seq = 0);
+        uint64_t live_turn_seq = 0,
+        const std::shared_ptr<const RuntimeConfig>& rc = nullptr,
+        const std::string& client_name = {});
 
     NemoChonkWarmResult run_prefill_only(
         uint64_t rid,
@@ -2202,9 +2689,19 @@ private:
 
     int effective_max_ctx() const;
     void save_clm_tier1_on_shutdown();
+    struct ClmIngestJob {
+        uint8_t scope_id = 0;
+        std::string path;
+        std::string rev;
+        std::vector<int32_t> raw_tokens;
+        std::vector<int32_t> esc_tokens;
+    };
+
     void start_clm_save_worker();
     void stop_clm_save_worker();
     void trigger_clm_async_save();
+    bool enqueue_clm_ingest_jobs(std::vector<ClmIngestJob> jobs, bool* shutting_down = nullptr);
+    void process_clm_ingest_job(ClmIngestJob& job);
 
     NemoChonkEngine& engine_;
     const TekkenTokenizer& tok_;
@@ -2224,15 +2721,24 @@ private:
     std::atomic<uint64_t> clm_draft_hits_{0};
     std::atomic<uint64_t> clm_draft_accepts_{0};
     std::atomic<uint64_t> clm_residual_fires_{0};
+    std::atomic<uint64_t> clm_ingest_replaced_{0};
     std::atomic<int> clm_requests_since_save_{0};
     std::atomic<bool> clm_saved_on_stop_{false};
     bool clm_save_disabled_ = false;
     CostBasedDraftPlanner evict_planner_; // P2-4: persists learned costs across requests (turn_gate_ serialized)
+    ClmWorkspaceIngestTracker clm_ingest_tracker_;
     std::mutex clm_save_mtx_;
     std::condition_variable clm_save_cv_;
     bool clm_save_pending_ = false;
     bool clm_save_stop_ = false;
+    std::deque<ClmIngestJob> clm_ingest_queue_;
     std::thread clm_save_thread_;
+
+    mutable std::mutex cfg_mut_mtx_;
+    RuntimeConfigStore rt_cfg_;
+    std::atomic<uint64_t> active_ctl_{0};      // (turn_seq << 2) | bits (1=abort, 2=close_think)
+    std::atomic<uint64_t> active_turn_seq_{0};
+    std::atomic<int> sse_viewers_{0};
 
     std::once_flag grammar_vocab_once_;
     std::shared_ptr<const GrammarVocabIndex> grammar_vocab_;
@@ -2258,11 +2764,14 @@ private:
     std::atomic<uint64_t> total_think_forced_{0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<size_t> cached_vram_free_bytes_{0};
+    std::atomic<size_t> cached_vram_total_bytes_{0};
 
     PrefixHitTelemetry prefix_telemetry_;
     LiveTelemetry telemetry_;
     LiveSessionMonitor live_monitor_;
     LivingCoreApi living_core_;
+    GpuTelemetryMonitor gpu_telemetry_;
     std::atomic<void*> svr_ptr_{nullptr};
 };
 

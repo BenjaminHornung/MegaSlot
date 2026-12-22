@@ -79,6 +79,8 @@ struct ServerConfig {
     // Living Core & Training observability / atomic command queue
     std::string living_core_dir = "data/living_core"; // --living-core-dir <path>
     bool living_core_readonly = false;                // --living-core-readonly
+    // Optional WSL2/Windows GPU silicon telemetry bridge JSON file (--gpu-telemetry-file / MEGASLOT_GPU_TELEMETRY_FILE)
+    std::string gpu_telemetry_file;
     // 2-Tier .clm Sidecar (NemoChonk: Phase A lossless suffix-spec + Phase B opt-in residual logit memory)
     std::string clm_path;                // --clm-path <path>: Tier-1 online R/W .clm file
     std::string clm_cold_path;           // --clm-cold-path <path>: Tier-2 read-only cold .clm file

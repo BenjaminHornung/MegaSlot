@@ -454,6 +454,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.scfg.living_core_readonly = true;
             opt.living_core_readonly_explicit = true;
         }
+        else if (a == "--gpu-telemetry-file") {
+            opt.scfg.gpu_telemetry_file = next();
+        }
         else if (a == "--max-batch") {
             int mb = std::stoi(next());
             if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
@@ -533,6 +536,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.scfg.pinned_lora = lp;
         }
     }
+    if (opt.scfg.gpu_telemetry_file.empty()) {
+        if (const char* gtf = hf::env::get("NEFON_GPU_TELEMETRY_FILE"); gtf && gtf[0] != '\0') {
+            opt.scfg.gpu_telemetry_file = gtf;
+        }
+    }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
@@ -571,7 +579,8 @@ inline void print_serve_usage() {
                 "[--draft-head-q4 (= MEGASLOT_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"
                 "       [--dump-settings] prints the MEGASLOT_*/NEFON_* settings registry as JSON and exits\n"
                 "       Living Core & UI: [--living-core-dir <path> (= MEGASLOT_LIVING_CORE_DIR)] "
-                "[--living-core-readonly (= MEGASLOT_LIVING_CORE_READONLY=1)]\n"
+                "[--living-core-readonly (= MEGASLOT_LIVING_CORE_READONLY=1)] "
+                "[--gpu-telemetry-file <path> (= MEGASLOT_GPU_TELEMETRY_FILE)]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

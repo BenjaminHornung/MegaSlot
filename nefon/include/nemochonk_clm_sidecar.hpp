@@ -253,6 +253,42 @@ struct ClmConfig {
     uint64_t model_hash64 = 0;
 };
 
+struct ClmRecordKey {
+    uint64_t tag64 = 0;
+    uint32_t exact_tail[kClmExactTailLen]{};
+    uint8_t  suffix_len = 0;
+    uint8_t  scope_id = 0;
+};
+
+// JSON-escapes a raw hunk string (\" \\ \b \f \n \r \t and control chars < 0x20)
+// so workspace .clm ingests match inside JSON tool-call string arguments.
+inline std::string clm_json_escape(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size() + raw.size() / 8 + 4);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (unsigned char c : raw) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20u) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0xFu]);
+                    out.push_back(kHex[c & 0xFu]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 class ClmSidecar {
 public:
     explicit ClmSidecar(const ClmConfig& cfg = ClmConfig{});
@@ -283,11 +319,29 @@ public:
     // Sliding suffixes of length {4, 6, 8, 12} -> next up to 6 tokens.
     // `first_target_idx` (P2-12): skip target positions < first_target_idx so
     // prompt prefix tokens provide n-gram context without recording prompt->prompt continuations.
+    // `replace`: when true, overwrites conflicting continuations and resets hit/accept counters
+    // (draft-only: NEVER sets kClmFlagResidual!).
     void record_committed_tokens(
         const int32_t* tokens,
         size_t count,
         uint8_t scope_id = 0,
-        size_t first_target_idx = 0);
+        size_t first_target_idx = 0,
+        bool replace = false);
+
+    // Same as record_committed_tokens() but returns the number of conflicting
+    // continuations replaced (and optionally emits touched keys for per-file rev tracking).
+    // Strictly draft-only: NEVER sets kClmFlagResidual.
+    size_t record_token_sequence(
+        const int32_t* tokens,
+        size_t count,
+        uint8_t scope_id = 0,
+        size_t first_target_idx = 0,
+        bool replace = false,
+        std::vector<ClmRecordKey>* out_keys = nullptr);
+
+    // Zeros spec_len (and hit/accept counters) on the given keys in Tier-1 while keeping
+    // suffix_len intact so linear-probing chains never break. Query skips spec_len == 0.
+    size_t clear_spec_for_keys(const std::vector<ClmRecordKey>& keys);
 
     // Updates saturating spec_hits / spec_accepts (promotes cold Tier-2 hit if needed).
     bool record_draft_outcome(

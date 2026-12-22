@@ -1,0 +1,1069 @@
+// Sprint C CPU Unit Test Suite (0% GPU):
+//   1. prefix_xray_and_latched_breakers - NewSession, +10K append, ClientEdit +-12 snippets,
+//                                         NoCheckpoint vs Evicted, privacy strip, latched per-session alarm,
+//                                         online cost recalibration
+//   2. active_ctl_abort_and_close_think - atomic CAS bit packing, 200 valid / 409 stale, independent bits
+//   3. sse_viewer_cap_and_clean_shutdown - 4 concurrent SSE viewers ok, 5th returns 503, disconnect frees slot,
+//                                         stop exits cleanly in < 1 s
+//   4. runtime_config_and_one_way_readonly - POST /api/config live fields, spill-preview matches trim,
+//                                         pinned_lora 409 busy / 400 unknown, one-way living_core_readonly (403)
+//   5. daily_savings_ledger             - s_prefix, s_spec, MTP/.clm split, per-client rows, midnight reset
+//   6. clm_workspace_hunk_ingest        - Opus clm_test stale-rule fix (replace=true), JSON-escaped \n hits,
+//                                         rev invalidation (spec_len=0 preserves probe chains), residual stays false
+//   7. gpu_telemetry_bridge_json        - fresh JSON ok, stale >5000ms rejected to duty_est, pp_dpm parser,
+//                                         clean 1 Hz thread stop
+//   8. web_ui_sprint_c_assertions       - Sprint C UI hooks present
+
+#include "gpu_telemetry.hpp"
+#include "httplib.h"
+#include "live_session_monitor.hpp"
+#include "living_core_api.hpp"
+#include "nemochonk_clm_sidecar.hpp"
+#include "nemochonk_http_server.hpp"
+#include "prefix_disk_spill.hpp"
+#include "settings_registry.hpp"
+#include "web_ui.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace hf;
+using namespace hf::nemochonk;
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+    }
+}
+
+std::string unique_tmp_dir(const char* tag) {
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now().time_since_epoch()).count();
+    return (fs::temp_directory_path() / (std::string("megaslot_sprint_c_") + tag + "_" + std::to_string(ns))).string();
+}
+
+Hash128 mk_hash(uint64_t s, uint64_t i) {
+    uint64_t x = (s << 32) ^ (i + 1);
+    x *= 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 29;
+    return Hash128{x * 0xBF58476D1CE4E5B9ULL, x * 0x94D049BB133111EBULL ^ s};
+}
+
+// ---------------------------------------------------------------------------
+// 1. PrefixXray & Per-Session Latched Circuit Breakers
+// ---------------------------------------------------------------------------
+void test_prefix_xray_and_latched_breakers() {
+    std::printf("  [1/8] prefix_xray_and_latched_breakers...\n");
+    using M = LiveSessionMonitor;
+    using Xr = M::PrefixXray;
+
+    auto mk_toks = [](size_t n, int64_t base = 100) {
+        std::vector<int64_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = base + static_cast<int64_t>(i % 997);
+        return v;
+    };
+    auto decode_fn = [](int64_t tid) -> std::string {
+        if (tid == 7771) return "13:17";
+        if (tid == 7772) return "13:18";
+        return "tok" + std::to_string(tid % 10) + " ";
+    };
+
+    M m;
+    // NewSession (24K prompt, 0 reused) -> NEVER trips PREFIX_BUST
+    auto p1 = mk_toks(24000);
+    p1[8214] = 7771;
+    M::BeginTurnInfo i1;
+    i1.client = "pi";
+    i1.endpoint = "/v1/messages";
+    i1.prompt_tokens = p1.size();
+    i1.is_linear_followup = true;
+    auto s1 = m.begin_turn(i1);
+    auto xr1 = m.record_prefix_xray(s1, p1.data(), p1.size(), 0, false, decode_fn, 7200.0);
+    m.mark_prefill_done(s1, 0, 7200.0, true);
+    m.finish_turn(s1, "stop", 7200.0, 200.0, 20, 10, 0, 0);
+    check(xr1.cause == Xr::Cause::NewSession, "first turn classified as NewSession");
+    check(m.to_json(0, p1.size())["circuit_breakers"]["prefix_bust"]["status"] == "ok",
+          "NewSession never trips PREFIX_BUST");
+
+    // Clean append + 10K tool result (24K -> 34K, 24K reused) -> NEVER false-alarms
+    auto p2 = p1;
+    auto extra = mk_toks(10000, 500);
+    p2.insert(p2.end(), extra.begin(), extra.end());
+    M::BeginTurnInfo i2 = i1;
+    i2.prompt_tokens = p2.size();
+    auto s2 = m.begin_turn(i2);
+    auto xr2 = m.record_prefix_xray(s2, p2.data(), p2.size(), p1.size(), false, decode_fn, 3000.0);
+    m.mark_prefill_done(s2, p1.size(), 3000.0, true);
+    m.finish_turn(s2, "stop", 3000.0, 200.0, 20, 10, 0, 0);
+    check(xr2.cause == Xr::Cause::None, "clean +10K append classified as None");
+    check(m.to_json(0, p2.size())["circuit_breakers"]["prefix_bust"]["status"] == "ok",
+          "clean +10K tool result never false-alarms PREFIX_BUST");
+
+    // ClientEdit at token 8214 ("13:17" -> "13:18")
+    auto p3 = p2;
+    p3[8214] = 7772;
+    M::BeginTurnInfo i3 = i1;
+    i3.prompt_tokens = p3.size();
+    auto s3 = m.begin_turn(i3);
+    auto xr3 = m.record_prefix_xray(s3, p3.data(), p3.size(), 8192, false, decode_fn, 8000.0);
+    m.mark_prefill_done(s3, 8192, 8000.0, true);
+    m.finish_turn(s3, "stop", 8000.0, 200.0, 20, 10, 0, 0);
+    check(xr3.cause == Xr::Cause::ClientEdit, "mid-prompt edit classified as ClientEdit");
+    check(xr3.first_diff == 8214, "exact first_diff == 8214");
+    check(xr3.before.find("13:17") != std::string::npos, "before snippet captures 13:17");
+    check(xr3.after.find("13:18") != std::string::npos, "after snippet captures 13:18");
+    check(xr3.lost_s > 5.0f, "lost_s positive from T(lcp, prev_len)");
+    const std::string banner = M::format_xray_banner(xr3);
+    check(banner.find("BUST @ tok 8,214") != std::string::npos && banner.find("client edit") != std::string::npos,
+          "banner formatted cleanly with token & cause");
+    check(m.to_json(0, p3.size())["circuit_breakers"]["prefix_bust"]["status"] != "ok",
+          "ClientEdit trips PREFIX_BUST breaker");
+
+    // Small guest/title call MUST NOT clear main session's latched alarm!
+    M::BeginTurnInfo ig;
+    ig.client = "title-guest";
+    ig.endpoint = "/v1/chat/completions";
+    ig.prompt_tokens = 400;
+    ig.is_linear_followup = false;
+    auto sg = m.begin_turn(ig);
+    auto gtoks = mk_toks(400, 99);
+    (void)m.record_prefix_xray(sg, gtoks.data(), gtoks.size(), 0, false, decode_fn, 80.0);
+    m.mark_prefill_done(sg, 0, 80.0, false);
+    m.finish_turn(sg, "stop", 80.0, 50.0, 10, 0, 0, 0);
+    const auto j_after_guest = m.to_json(0, 410);
+    check(j_after_guest["circuit_breakers"]["prefix_bust"]["status"] != "ok",
+          "guest/title call does NOT clear main session's latched PREFIX_BUST alarm");
+    check(!j_after_guest["prefix_bust_sessions"].empty(),
+          "prefix_bust_sessions tracks latched session");
+
+    // Another clean session ALSO does NOT clear pi's latched alarm!
+    M::BeginTurnInfo ic2;
+    ic2.client = "claude-code";
+    ic2.endpoint = "/v1/messages";
+    ic2.prompt_tokens = 12000;
+    ic2.is_linear_followup = true;
+    auto pc2 = mk_toks(12000, 300);
+    auto sc2a = m.begin_turn(ic2);
+    (void)m.record_prefix_xray(sc2a, pc2.data(), pc2.size(), 0, false, decode_fn, 3500.0);
+    m.mark_prefill_done(sc2a, 0, 3500.0, true);
+    m.finish_turn(sc2a, "stop", 3500.0, 100.0, 10, 5, 0, 0);
+    auto sc2b = m.begin_turn(ic2);
+    (void)m.record_prefix_xray(sc2b, pc2.data(), pc2.size(), pc2.size(), false, decode_fn, 200.0);
+    m.mark_prefill_done(sc2b, pc2.size(), 200.0, true);
+    m.finish_turn(sc2b, "stop", 200.0, 100.0, 10, 5, 0, 0);
+    check(m.to_json(0, 12000)["circuit_breakers"]["prefix_bust"]["status"] != "ok",
+          "different session clean turn does NOT clear pi's latched alarm");
+
+    // Clean turn on THAT SAME session (pi) clears the latch!
+    auto p4 = p3;
+    auto extra2 = mk_toks(512, 800);
+    p4.insert(p4.end(), extra2.begin(), extra2.end());
+    M::BeginTurnInfo i4 = i1;
+    i4.prompt_tokens = p4.size();
+    auto s4 = m.begin_turn(i4);
+    auto xr4 = m.record_prefix_xray(s4, p4.data(), p4.size(), p3.size(), false, decode_fn, 200.0);
+    m.mark_prefill_done(s4, p3.size(), 200.0, true);
+    m.finish_turn(s4, "stop", 200.0, 100.0, 10, 5, 0, 0);
+    check(xr4.cause == Xr::Cause::None, "clean follow-up on pi is None");
+    check(m.to_json(0, p4.size())["circuit_breakers"]["prefix_bust"]["status"] == "ok",
+          "clean turn on SAME session clears latched PREFIX_BUST");
+
+    // NoCheckpoint vs Evicted
+    auto s5 = m.begin_turn(i4);
+    auto xr5 = m.record_prefix_xray(s5, p4.data(), p4.size(), 1024, false, decode_fn, 9000.0);
+    check(xr5.cause == Xr::Cause::NoCheckpoint, "reused < lcp - 256 without eviction -> NoCheckpoint");
+    auto s6 = m.begin_turn(i4);
+    auto xr6 = m.record_prefix_xray(s6, p4.data(), p4.size(), 1024, true, decode_fn, 9000.0);
+    check(xr6.cause == Xr::Cause::Evicted, "reused < lcp - 256 with eviction -> Evicted");
+
+    // Privacy mode: capture_text=false strips before/after strictly!
+    M mp;
+    mp.set_capture_text(false);
+    auto sp1 = mp.begin_turn(i1);
+    (void)mp.record_prefix_xray(sp1, p1.data(), p1.size(), 0, false, decode_fn, 7000.0);
+    auto sp2 = mp.begin_turn(i3);
+    auto xrp = mp.record_prefix_xray(sp2, p3.data(), p3.size(), 8192, false, decode_fn, 7000.0);
+    check(xrp.cause == Xr::Cause::ClientEdit && xrp.first_diff == 8214, "privacy mode still detects ClientEdit");
+    check(xrp.before.empty() && xrp.after.empty(), "privacy mode strictly strips before/after snippets");
+    check(M::format_xray_banner(xrp).find("13:17") == std::string::npos, "privacy banner omits snippets");
+
+    // Runtime toggle set_capture_text(false) scrubs already-stored snippets, latched_bust, and XRAY traces!
+    {
+        M ms;
+        auto a1 = ms.begin_turn(i1);
+        (void)ms.record_prefix_xray(a1, p1.data(), p1.size(), 0, false, decode_fn, 7000.0);
+        auto a2 = ms.begin_turn(i3);
+        (void)ms.record_prefix_xray(a2, p3.data(), p3.size(), 8192, false, decode_fn, 7000.0);
+        check(ms.to_json(0, p3.size()).dump().find("13:17") != std::string::npos,
+              "pre-scrub snapshot contains xray snippet 13:17");
+        ms.set_capture_text(false);
+        const std::string scrubbed = ms.to_json(0, p3.size()).dump();
+        check(scrubbed.find("13:17") == std::string::npos && scrubbed.find("13:18") == std::string::npos,
+              "set_capture_text(false) scrubs xray.before/after, latched_bust detail, and XRAY trace");
+    }
+
+    // Small < 4096 side call on the SAME client|endpoint MUST NOT emit bogus BUST @ tok 0 or overwrite prefix_xray!
+    {
+        M m_side;
+        auto b1 = m_side.begin_turn(i1);
+        (void)m_side.record_prefix_xray(b1, p1.data(), p1.size(), 0, false, decode_fn, 7000.0);
+        m_side.mark_prefill_done(b1, 0, 7000.0, true);
+        m_side.finish_turn(b1, "stop", 7000.0, 200.0, 20, 10, 0, 0);
+        auto b2 = m_side.begin_turn(i3);
+        (void)m_side.record_prefix_xray(b2, p3.data(), p3.size(), 8192, false, decode_fn, 7000.0);
+        m_side.mark_prefill_done(b2, 8192, 7000.0, true);
+        m_side.finish_turn(b2, "stop", 7000.0, 200.0, 20, 10, 0, 0);
+
+        M::BeginTurnInfo isame = i1; // SAME client="pi", endpoint="/v1/messages"
+        isame.prompt_tokens = 300;
+        isame.is_linear_followup = true;
+        auto small_toks = mk_toks(300, 900);
+        auto bs = m_side.begin_turn(isame);
+        auto xr_small = m_side.record_prefix_xray(bs, small_toks.data(), small_toks.size(), 0, false, decode_fn, 50.0);
+        m_side.mark_prefill_done(bs, 0, 50.0, false);
+        m_side.finish_turn(bs, "stop", 50.0, 20.0, 5, 0, 0, 0);
+        check(xr_small.cause == Xr::Cause::None && !xr_small.is_bust(),
+              "small <4096 side call on same client|endpoint returns Cause::None (no bogus BUST @ tok 0)");
+        const auto j_side = m_side.to_json(0, 305);
+        check(!j_side["prefix_xray"].is_null() &&
+                  j_side["prefix_xray"]["first_diff"] == 8214 &&
+                  j_side["prefix_xray"]["cause"] == "client_edit",
+              "to_json() preserves latest tracked turn's prefix_xray across small <4096 side call");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. ActiveCtl Atomic CAS Abort & Force-Close-Think (200 / 409)
+// ---------------------------------------------------------------------------
+void test_active_ctl_abort_and_close_think() {
+    std::printf("  [2/8] active_ctl_abort_and_close_think...\n");
+    std::atomic<uint64_t> active_ctl{0};
+    active_ctl.store(812ULL << 2, std::memory_order_release);
+
+    check(!apply_active_ctl_command(active_ctl, 811, kActiveCtlAbortBit), "stale turn_seq 811 rejected");
+    check(!apply_active_ctl_command(active_ctl, 813, kActiveCtlCloseThinkBit), "future turn_seq 813 rejected");
+    check(!apply_active_ctl_command(active_ctl, 0, kActiveCtlAbortBit), "zero turn_seq rejected");
+    check(apply_active_ctl_command(active_ctl, 812, kActiveCtlCloseThinkBit), "valid close_think accepted");
+    check(check_active_ctl_bit(active_ctl, 812, kActiveCtlCloseThinkBit), "close_think bit set");
+    check(!check_active_ctl_bit(active_ctl, 812, kActiveCtlAbortBit), "abort bit still clear");
+    check(apply_active_ctl_command(active_ctl, 812, kActiveCtlAbortBit), "valid abort accepted");
+    check(check_active_ctl_bit(active_ctl, 812, kActiveCtlAbortBit), "abort bit set");
+    check(check_active_ctl_bit(active_ctl, 812, kActiveCtlCloseThinkBit), "close_think bit preserved");
+    check(consume_active_ctl_bit(active_ctl, 812, kActiveCtlCloseThinkBit), "consume close_think returns true once");
+    check(!consume_active_ctl_bit(active_ctl, 812, kActiveCtlCloseThinkBit), "consume close_think returns false second time");
+    check(check_active_ctl_bit(active_ctl, 812, kActiveCtlAbortBit), "abort bit still set after consuming close_think");
+
+    // HTTP endpoint test verifying 200 vs 409 semantics
+    httplib::Server svr;
+    auto handle_ctl = [&](const httplib::Request& req, httplib::Response& res, uint64_t bit) {
+        nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+        if (!body.is_object() || !body.contains("turn_seq") || !body["turn_seq"].is_number_unsigned()) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad\"}", "application/json");
+            return;
+        }
+        const uint64_t seq = body["turn_seq"].get<uint64_t>();
+        if (!apply_active_ctl_command(active_ctl, seq, bit)) {
+            res.status = 409;
+            res.set_content("{\"error\":\"turn already finished\"}", "application/json");
+            return;
+        }
+        res.status = 200;
+        res.set_content("{\"ok\":true}", "application/json");
+    };
+    svr.Post("/api/active/abort", [&](const httplib::Request& req, httplib::Response& res) {
+        handle_ctl(req, res, kActiveCtlAbortBit);
+    });
+    svr.Post("/api/active/close-think", [&](const httplib::Request& req, httplib::Response& res) {
+        handle_ctl(req, res, kActiveCtlCloseThinkBit);
+    });
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    check(port > 0, "bind ephemeral port for active_ctl test");
+    std::thread th([&] { svr.listen_after_bind(); });
+    svr.wait_until_ready();
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_read_timeout(3);
+    auto r_stale = cli.Post("/api/active/abort", "{\"turn_seq\":999}", "application/json");
+    check(r_stale && r_stale->status == 409, "POST /api/active/abort stale turn_seq -> 409");
+    auto r_ok1 = cli.Post("/api/active/abort", "{\"turn_seq\":812}", "application/json");
+    check(r_ok1 && r_ok1->status == 200, "POST /api/active/abort valid turn_seq -> 200");
+    auto r_ok2 = cli.Post("/api/active/close-think", "{\"turn_seq\":812}", "application/json");
+    check(r_ok2 && r_ok2->status == 200, "POST /api/active/close-think valid turn_seq -> 200");
+    active_ctl.store(0);
+    auto r_fin = cli.Post("/api/active/close-think", "{\"turn_seq\":812}", "application/json");
+    check(r_fin && r_fin->status == 409, "POST /api/active/close-think after clear -> 409");
+
+    svr.stop();
+    th.join();
+}
+
+// ---------------------------------------------------------------------------
+// 3. Capped SSE (max 4 viewers, 5th -> 503) & Clean Shutdown (< 1 s)
+// ---------------------------------------------------------------------------
+void test_sse_viewer_cap_and_clean_shutdown() {
+    std::printf("  [3/8] sse_viewer_cap_and_clean_shutdown...\n");
+    httplib::Server svr;
+    svr.new_task_queue = [] { return new httplib::ThreadPool(32); };
+    LiveSessionMonitor mon;
+    std::atomic<int> viewers{0};
+    std::atomic<bool> stop_flag{false};
+
+    svr.Get("/api/live-session/stream", [&](const httplib::Request&, httplib::Response& res) {
+        auto guard = std::make_shared<SseViewerGuard>(viewers, kMaxSseViewers);
+        if (!guard->acquired()) {
+            res.status = 503;
+            res.set_content("{\"error\":\"max SSE viewers reached (4)\"}", "application/json");
+            return;
+        }
+        res.set_chunked_content_provider("text/event-stream",
+            [&, guard](size_t, httplib::DataSink& sink) mutable -> bool {
+                uint64_t last_ver = mon.version();
+                try {
+                    const std::string init_f = "event: snapshot\ndata: {\"ok\":true}\n\n";
+                    if (!sink.write(init_f.data(), init_f.size())) { sink.done(); return false; }
+                    while (!stop_flag.load(std::memory_order_relaxed) && sink.is_writable()) {
+                        (void)mon.wait_for_update(last_ver, std::chrono::milliseconds(250), stop_flag);
+                        if (stop_flag.load(std::memory_order_relaxed) || !sink.is_writable()) break;
+                        last_ver = mon.version();
+                        const char ping[] = ": keepalive\n\n";
+                        if (!sink.write(ping, sizeof(ping) - 1)) break;
+                    }
+                } catch (...) {}
+                sink.done();
+                return false;
+            });
+    });
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    check(port > 0, "bind ephemeral port for SSE test");
+    std::thread srv_th([&] { svr.listen_after_bind(); });
+    svr.wait_until_ready();
+
+    std::atomic<bool> cli_stop[4];
+    std::atomic<int> cli_status[4];
+    std::thread cli_th[4];
+    for (int i = 0; i < 4; ++i) {
+        cli_stop[i] = false;
+        cli_status[i] = 0;
+        cli_th[i] = std::thread([&, i] {
+            httplib::Client c("127.0.0.1", port);
+            c.set_read_timeout(10);
+            auto r = c.Get("/api/live-session/stream",
+                [&](const httplib::Response& resp) {
+                    cli_status[i].store(resp.status);
+                    return !cli_stop[i].load(std::memory_order_relaxed);
+                },
+                [&](const char*, size_t) {
+                    return !cli_stop[i].load(std::memory_order_relaxed);
+                });
+            (void)r;
+        });
+    }
+    for (int w = 0; w < 50 && viewers.load() < 4; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(viewers.load() == 4, "all 4 SSE viewers connected simultaneously");
+
+    // 5th viewer MUST get 503!
+    {
+        httplib::Client c5("127.0.0.1", port);
+        c5.set_read_timeout(3);
+        auto r5 = c5.Get("/api/live-session/stream");
+        check(r5 && r5->status == 503, "5th concurrent SSE viewer returns HTTP 503");
+    }
+
+    // Disconnect viewer 0 -> frees slot!
+    cli_stop[0].store(true);
+    mon.notify_stop(); // wake immediately
+    cli_th[0].join();
+    for (int w = 0; w < 50 && viewers.load() > 3; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(viewers.load() == 3, "disconnecting 1 SSE viewer frees slot immediately");
+
+    // Clean shutdown with 3 viewers still connected MUST complete in < 1.0 s!
+    const auto t0 = Clock::now();
+    stop_flag.store(true);
+    mon.notify_stop();
+    svr.stop();
+    srv_th.join();
+    const double stop_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    for (int i = 1; i < 4; ++i) {
+        cli_stop[i].store(true);
+        cli_th[i].join();
+    }
+    check(stop_ms < 1000.0, "SSE server shutdown completes in < 1 s with active viewers");
+    check(viewers.load() == 0, "all SSE viewer guards released cleanly");
+    std::printf("     (SSE stop=%.1f ms)\n", stop_ms);
+}
+
+// ---------------------------------------------------------------------------
+// 4. RuntimeConfig, SSD Spill Preview & One-Way living_core_readonly
+// ---------------------------------------------------------------------------
+void test_runtime_config_and_one_way_readonly() {
+    std::printf("  [4/8] runtime_config_and_one_way_readonly...\n");
+    const std::string dir = unique_tmp_dir("cfg_spill");
+    fs::remove_all(dir);
+    constexpr size_t KV = 4096, ST = 8192;
+    std::vector<uint8_t> kv(KV, 0x33), st(ST, 0x44);
+
+    PrefixDiskSpill spill;
+    check(spill.init(dir, 100ULL << 30, KV, ST, 0, 77), "spill init ok");
+    for (int s = 0; s < 4; ++s) {
+        std::vector<Hash128> blks, sts;
+        for (int b = 0; b < 4; ++b) {
+            Hash128 h = mk_hash(s + 1, b);
+            PrefixDiskSpill::KvDiskMeta km{};
+            km.prefix_tokens = (b + 1) * 256;
+            spill.enqueue_kv(h, km, kv.data(), KV);
+            blks.push_back(h);
+        }
+        Hash128 sh = mk_hash(s + 1, 3);
+        PrefixDiskSpill::StateDiskMeta sm{};
+        sm.prefix_tokens = 1024;
+        spill.enqueue_state(sh, sm, st.data(), ST);
+        sts.push_back(sh);
+        check(spill.flush(), "spill flush ok");
+        check(spill.record_session(sh, blks, sts, 1000 + s * 100), "record session ok");
+    }
+    const uint64_t used_before = spill.total_bytes();
+    const auto prev_half = spill.preview_trim(used_before / 2);
+    check(prev_half.session_count == 4, "preview sees 4 sessions");
+    check(prev_half.would_delete_sessions >= 2 && prev_half.would_free_bytes > 0,
+          "preview_trim predicts real deletions matching lower budget");
+
+    RuntimeConfig cur;
+    cur.spill_limit_gib = 100;
+    const std::vector<std::string> loras = {"software-agentic", "pure-think"};
+    RuntimeConfig next;
+    std::string err;
+    bool lora_chg = false, spill_chg = false;
+
+    int st_ok = RuntimeConfigStore::validate_and_merge(
+        cur,
+        nlohmann::json{
+            {"turbo", 1}, {"evict", false}, {"clm_spec", false}, {"clm_autosave", false},
+            {"think_budget", 2048}, {"default_effort", "max"},
+            {"effort_switch_mode", "append"}, {"spill_limit_gib", 50},
+            {"pinned_lora", "software-agentic"}
+        },
+        loras, next, err, lora_chg, spill_chg);
+    check(st_ok == 200 && lora_chg && spill_chg, "valid POST /api/config patch accepted");
+    check(next.turbo == 1 && !next.evict && !next.clm_spec && !next.clm_autosave &&
+              next.think_budget == 2048 && next.default_effort == "max" &&
+              next.effort_switch_mode == "append" && next.spill_limit_gib == 50 &&
+              next.pinned_lora == "software-agentic",
+          "all live config fields updated");
+
+    // Unknown LoRA rejected (400)
+    int st_bad_lora = RuntimeConfigStore::validate_and_merge(
+        next, nlohmann::json{{"pinned_lora", "does-not-exist"}}, loras, cur, err, lora_chg, spill_chg);
+    check(st_bad_lora == 400, "unknown pinned_lora rejected with 400");
+
+    // Full 64-bit integer validation: 4294967296 (1ULL << 32) MUST be rejected with 400 (never truncate to 0)!
+    int st_turbo_ovf = RuntimeConfigStore::validate_and_merge(
+        next, nlohmann::json{{"turbo", uint64_t{4294967296ULL}}}, loras, cur, err, lora_chg, spill_chg);
+    check(st_turbo_ovf == 400, "turbo=4294967296 rejected with 400");
+    int st_tb_ovf = RuntimeConfigStore::validate_and_merge(
+        next, nlohmann::json{{"think_budget", uint64_t{4294967296ULL}}}, loras, cur, err, lora_chg, spill_chg);
+    check(st_tb_ovf == 400, "think_budget=4294967296 rejected with 400");
+    int st_sg_ovf = RuntimeConfigStore::validate_and_merge(
+        next, nlohmann::json{{"spill_limit_gib", uint64_t{4294967296ULL}}}, loras, cur, err, lora_chg, spill_chg);
+    check(st_sg_ovf == 400, "spill_limit_gib=4294967296 rejected with 400");
+    int st_tb_maxu64 = RuntimeConfigStore::validate_and_merge(
+        next, nlohmann::json{{"think_budget", UINT64_MAX}}, loras, cur, err, lora_chg, spill_chg);
+    check(st_tb_maxu64 == 400, "think_budget=UINT64_MAX rejected with 400");
+
+    // One-way living_core_readonly: false -> true (200), true -> false (403)!
+    LivingCoreApi lc(dir + "_lc", false);
+    check(lc.handle_action("harvest", {{"action", "start"}}).http_status == 200, "LC R/W allows action");
+    RuntimeConfig locked;
+    int st_lock = RuntimeConfigStore::validate_and_merge(
+        next, nlohmann::json{{"living_core_readonly", true}}, loras, locked, err, lora_chg, spill_chg);
+    check(st_lock == 200 && locked.living_core_readonly, "living_core_readonly false -> true returns 200");
+    check(lc.set_readonly(true) && lc.readonly(), "LivingCoreApi switches readonly true");
+    check(lc.handle_action("harvest", {{"action", "start"}}).http_status == 403, "LC now rejects writes with 403");
+    check(!lc.set_readonly(false) && lc.readonly(), "LivingCoreApi refuses true -> false");
+    int st_unlock = RuntimeConfigStore::validate_and_merge(
+        locked, nlohmann::json{{"living_core_readonly", false}}, loras, cur, err, lora_chg, spill_chg);
+    check(st_unlock == 403, "living_core_readonly true -> false rejected with HTTP 403");
+
+    spill.release();
+    fs::remove_all(dir);
+    fs::remove_all(dir + "_lc");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Daily Savings Ledger
+// ---------------------------------------------------------------------------
+void test_daily_savings_ledger() {
+    std::printf("  [5/8] daily_savings_ledger...\n");
+    LiveSessionMonitor m;
+    const int day1 = 20261222;
+    const int day2 = 20261223;
+    // pi: 50K reused / 52K prompt, 1000 out in 3.5 s, t_m1_ms = 6.98 ms, MTP=600, CLM=200
+    m.record_ledger_turn("pi", 50000, 52000, 1000, 3.5, 6.98, 600, 200, day1);
+    m.record_ledger_turn("claude-code", 20000, 20000, 500, 2.0, 6.98, 300, 0, day1);
+
+    const auto j1 = m.ledger_json(day1);
+    check(j1["date"] == "2026-12-22", "ledger date formatted");
+    check(j1["totals"]["turns"] == 2 && j1["totals"]["reused"] == 70000, "ledger totals summed");
+    const double expect_pi_prefix = 2.95e-4 * 50000.0 + 2.4e-10 * 50000.0 * 50000.0;
+    const double expect_pi_spec = std::max(0.0, 1000.0 * 6.98 / 1000.0 - 3.5);
+    bool found_pi = false;
+    for (const auto& c : j1["clients"]) {
+        if (c["client"] == "pi") {
+            found_pi = true;
+            check(std::fabs(c["s_prefix"].get<double>() - expect_pi_prefix) < 0.05, "pi s_prefix matches a*r + b*r^2");
+            check(std::fabs(c["s_spec"].get<double>() - expect_pi_spec) < 0.05, "pi s_spec matches out*t_m1/1000 - decode_s");
+            check(c["mtp_accepted"] == 600 && c["clm_accepted"] == 200, "MTP vs .clm split recorded");
+            check(c["s_spec_clm"].get<double>() > 0.0 && c["s_spec_mtp"].get<double>() > c["s_spec_clm"].get<double>(),
+                  "s_spec split proportional to accepted tokens");
+        }
+    }
+    check(found_pi, "pi row present in ledger");
+
+    // Local midnight reset
+    const auto j2 = m.ledger_json(day2);
+    check(j2["totals"]["turns"] == 0 && j2["clients"].empty(), "ledger resets cleanly at midnight");
+    m.record_ledger_turn("pi", 1000, 1000, 100, 0.4, 6.98, 50, 0, day2);
+    check(m.ledger_json(day2)["totals"]["turns"] == 1, "new day starts fresh at 1 turn");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Workspace -> .clm Hunk Ingest (Opus clm_test.cpp port!)
+// ---------------------------------------------------------------------------
+void test_clm_workspace_hunk_ingest() {
+    std::printf("  [6/8] clm_workspace_hunk_ingest...\n");
+    ClmConfig c;
+    c.vocab_size = 147456;
+    ClmSidecar s(c);
+
+    // Exact Opus stale-code-wins scenario:
+    // Record old continuation, accept 6x across lengths {4,6,8}, then ingest edited hunk with replace=true!
+    std::vector<int32_t> old_seq = {11,12,13,14,15,16,17,18, 21,22,23,24,25,26};
+    std::vector<int32_t> new_seq = {11,12,13,14,15,16,17,18, 31,32,33,34,35,36};
+    s.record_committed_tokens(old_seq.data(), old_seq.size(), 37);
+    for (int i = 0; i < 6; ++i) {
+        for (size_t L : {size_t{4}, size_t{6}, size_t{8}}) {
+            (void)s.record_draft_outcome(old_seq.data() + 8 - L, L, 37, true);
+        }
+    }
+    // Without replace=true, old code 21 still wins (confirms stale rule exists for normal traffic)
+    s.record_committed_tokens(new_seq.data(), new_seq.size(), 37, 0, /*replace=*/false);
+    int32_t draft[6] = {};
+    int dlen = 0;
+    check(s.query_suffix_draft(new_seq.data(), 8, 37, 6, draft, dlen) && dlen > 0 && draft[0] == 21,
+          "default replace=false preserves accepted continuation 21");
+
+    // With replace=true (workspace ingest!), new token 31 immediately replaces stale 21!
+    std::vector<ClmRecordKey> keys_v1;
+    const size_t repl = s.record_token_sequence(new_seq.data(), new_seq.size(), 37, 0, /*replace=*/true, &keys_v1);
+    check(repl > 0 && !keys_v1.empty(), "replace=true reports replaced entries and emits keys");
+    dlen = 0;
+    check(s.query_suffix_draft(new_seq.data(), 8, 37, 6, draft, dlen) && dlen > 0 && draft[0] == 31,
+          "after workspace replace=true ingest, draft immediately returns NEW token 31");
+
+    // Verify draft-only: NEVER sets residual flag!
+    ClmControlDenylist empty_dl;
+    check(!s.has_residual_candidate(new_seq.data(), 8, 37, false, empty_dl),
+          "workspace ingest is strictly draft-only (residual flag stays false)");
+
+    // JSON-escaped helper verification
+    const std::string esc = clm_json_escape("a\n\"b\"\\c\t");
+    check(esc == "a\\n\\\"b\\\"\\\\c\\t", "clm_json_escape encodes \\n, \\\", \\\\, \\t");
+
+    // Per-file rev invalidation: zero spec_len on stale keys without breaking probe chains!
+    ClmWorkspaceIngestTracker tracker;
+    (void)tracker.update_file(37, "evict.hpp", "sha1", keys_v1);
+    std::vector<int32_t> v2_seq = {41,42,43,44,45,46,47,48, 51,52,53,54,55,56};
+    std::vector<ClmRecordKey> keys_v2;
+    (void)s.record_token_sequence(v2_seq.data(), v2_seq.size(), 37, 0, /*replace=*/true, &keys_v2);
+    const auto stale = tracker.update_file(37, "evict.hpp", "sha2", keys_v2);
+    check(!stale.empty(), "rev change detects stale keys from sha1");
+    const size_t cleared = s.clear_spec_for_keys(stale);
+    check(cleared > 0, "clear_spec_for_keys zeros spec_len on stale keys");
+    dlen = 0;
+    check(!s.query_suffix_draft(new_seq.data(), 8, 37, 6, draft, dlen),
+          "invalidated sha1 hunk no longer drafted");
+    dlen = 0;
+    check(s.query_suffix_draft(v2_seq.data(), 8, 37, 6, draft, dlen) && dlen > 0 && draft[0] == 51,
+          "sha2 hunk still reachable after spec_len=0 invalidation (probe chain intact)");
+
+    // Non-collision regression: (1, "2a.cpp") vs (12, "a.cpp") MUST NOT collide (':' separator, not "\0")!
+    ClmRecordKey k1{}; k1.tag64 = 0x1111ULL; k1.suffix_len = 4; k1.scope_id = 1;
+    ClmRecordKey k2{}; k2.tag64 = 0x2222ULL; k2.suffix_len = 6; k2.scope_id = 12;
+    check(tracker.update_file(1, "2a.cpp", "rev1", {k1}).empty(), "insert (1, 2a.cpp)");
+    check(tracker.update_file(12, "a.cpp", "rev2", {k2}).empty(), "insert (12, a.cpp) without collision");
+    const auto stale_s1 = tracker.update_file(1, "2a.cpp", "rev3", {});
+    check(stale_s1.size() == 1 && stale_s1[0].tag64 == 0x1111ULL,
+          "(1, 2a.cpp) rev change invalidates only k1 (scope 1 != scope 12)");
+    const auto stale_s12 = tracker.update_file(12, "a.cpp", "rev4", {});
+    check(stale_s12.size() == 1 && stale_s12[0].tag64 == 0x2222ULL,
+          "(12, a.cpp) rev change invalidates only k2 (scope 12 intact)");
+
+    // Deduplication on unchanged rev
+    check(tracker.update_file(5, "dup.cpp", "same", {k1, k1}).empty(), "insert dup rev same");
+    check(tracker.update_file(5, "dup.cpp", "same", {k1}).empty(), "append dup rev same");
+    const auto stale_dup = tracker.update_file(5, "dup.cpp", "next", {});
+    check(stale_dup.size() == 1 && stale_dup[0].tag64 == 0x1111ULL,
+          "ClmWorkspaceIngestTracker deduplicates repeated keys when !rev_changed");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Live GPU Silicon Telemetry Bridge JSON Parsing & Freshness
+// ---------------------------------------------------------------------------
+void test_gpu_telemetry_bridge_json() {
+    std::printf("  [7/8] gpu_telemetry_bridge_json...\n");
+    const int64_t now_ms = GpuTelemetryMonitor::epoch_now_ms();
+    const std::string fresh_json = nlohmann::json{
+        {"ts_ms", now_ms - 400},
+        {"gpu_name", "AMD Radeon RX 7900 XTX"},
+        {"gpu_util_pct", 88.5},
+        {"mem_util_pct", 62.0},
+        {"sclk_mhz", 2520},
+        {"mclk_mhz", 1250},
+        {"power_w", 342.0},
+        {"temp_edge_c", 63.0},
+        {"temp_hotspot_c", 81.0},
+        {"temp_vram_c", 76.0},
+        {"fan_rpm", 1910},
+        {"fan_pct", 56.0}
+    }.dump();
+
+    GpuTelemetryMonitor::Snapshot snap;
+    check(GpuTelemetryMonitor::parse_bridge_json(fresh_json, now_ms, snap, 5000),
+          "fresh bridge JSON accepted");
+    check(snap.available && snap.source == "adl_bridge" && snap.sclk_mhz == 2520 &&
+              snap.power_w == 342.0 && snap.temp_hotspot_c == 81.0 && snap.fan_rpm == 1910,
+          "all RX 7900 XTX telemetry fields parsed accurately");
+
+    // Stale JSON (> 5000 ms) rejected cleanly!
+    const std::string stale_json = nlohmann::json{
+        {"ts_ms", now_ms - 6500},
+        {"gpu_name", "AMD Radeon RX 7900 XTX"},
+        {"power_w", 342.0}
+    }.dump();
+    check(!GpuTelemetryMonitor::parse_bridge_json(stale_json, now_ms, snap, 5000),
+          "stale bridge JSON (>5000ms) rejected");
+
+    // End-to-end file fallback to duty_est when file is stale
+    const std::string dir = unique_tmp_dir("gputel");
+    fs::create_directories(dir);
+    const std::string jpath = (fs::path(dir) / "gpu_telemetry.json").string();
+    {
+        std::ofstream ofs(jpath);
+        ofs << stale_json;
+    }
+    GpuTelemetryMonitor mon(jpath, dir, "");
+    mon.set_busy(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    mon.sample_now();
+    const auto st_snap = mon.snapshot();
+    check(!st_snap.available && st_snap.source == "duty_est" && st_snap.power_w == 0.0 && st_snap.temp_edge_c == 0.0,
+          "stale bridge file falls back cleanly to honest duty_est (0 fake watts/temps)");
+    check(st_snap.duty_busy_pct > 0.0, "duty_est reports non-zero busy % while active");
+
+    // Fresh file accepted & thread starts/stops cleanly
+    {
+        std::ofstream ofs(jpath);
+        ofs << fresh_json;
+    }
+    mon.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto ok_snap = mon.snapshot();
+    check(ok_snap.available && ok_snap.source == "adl_bridge", "monitor reads fresh bridge JSON on background thread");
+    mon.stop();
+    mon.set_busy(false);
+
+    // pp_dpm parser (incl. overflow guard)
+    check(GpuTelemetryMonitor::parse_pp_dpm_active_mhz("0: 500Mhz \n1: 1200Mhz \n2: 2485Mhz *\n") == 2485,
+          "parse_pp_dpm_active_mhz extracts active '*' clock");
+    check(GpuTelemetryMonitor::parse_pp_dpm_active_mhz("2: 99999999999999999999Mhz *\n") > 0,
+          "parse_pp_dpm_active_mhz guards against signed int overflow");
+
+    // 1e30 regression: safely rejected/clamped without std::llround UB!
+    const std::string bad_ts_json = R"({"ts_ms": 1e30, "gpu_name": "RX"})";
+    check(!GpuTelemetryMonitor::parse_bridge_json(bad_ts_json, now_ms, snap, 5000),
+          "parse_bridge_json rejects ts_ms=1e30 cleanly without UB");
+    const std::string bad_fields_json = nlohmann::json{
+        {"ts_ms", now_ms},
+        {"gpu_name", "AMD Radeon RX 7900 XTX"},
+        {"sclk_mhz", 1e30},
+        {"mclk_mhz", 1e30},
+        {"fan_rpm", 1e30}
+    }.dump();
+    check(GpuTelemetryMonitor::parse_bridge_json(bad_fields_json, now_ms, snap, 5000) &&
+              snap.sclk_mhz == 0 && snap.mclk_mhz == 0 && snap.fan_rpm == 0,
+          "parse_bridge_json safely ignores 1e30 numeric fields without UB");
+
+    fs::remove_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Web UI Sprint C Hooks Check
+// ---------------------------------------------------------------------------
+void test_web_ui_sprint_c_assertions() {
+    std::printf("  [8/8] web_ui_sprint_c_assertions...\n");
+    const std::string_view html = hf::web_ui_html();
+    check(html.find("btn-abort-1") != std::string_view::npos &&
+          html.find("btn-closethink-1") != std::string_view::npos,
+          "Tab 1 ABORT / FORCE </THINK> buttons present");
+    check(html.find("btn-abort-2") != std::string_view::npos &&
+          html.find("btn-closethink-2") != std::string_view::npos,
+          "Tab 2 ABORT / FORCE </THINK> buttons present");
+    check(html.find("xray-banner-1") != std::string_view::npos &&
+          html.find("xray-banner-2") != std::string_view::npos,
+          "PREFIX_BUST X-Ray banners present");
+    check(html.find("gpu-led-1") != std::string_view::npos &&
+          html.find("gpu-tile-1") != std::string_view::npos &&
+          html.find("gpu-src-1") != std::string_view::npos &&
+          html.find("gpu-main-1") != std::string_view::npos &&
+          html.find("gpu-sub-1") != std::string_view::npos &&
+          html.find("GPU SILICON LIVE") != std::string_view::npos &&
+          html.find("repeat(5, minmax(0, 1fr))") != std::string_view::npos &&
+          html.find("win_gpu_telemetry_bridge.py") != std::string_view::npos,
+          "Tab 1 prominent 5-column GPU SILICON LIVE tile present");
+    check(html.find("TODAY'S SAVINGS") != std::string_view::npos,
+          "Daily Savings Ledger strip present");
+    check(html.find("/api/ui-snapshot") != std::string_view::npos &&
+          html.find("/api/live-session/stream") != std::string_view::npos,
+          "Unified snapshot + SSE transport wired");
+    check(html.find("/api/config/spill-preview") != std::string_view::npos &&
+          html.find("cfg-lc-ro-btn") != std::string_view::npos &&
+          html.find("cfg-pinned-lora") != std::string_view::npos &&
+          html.find("cfg-turbo-sel") != std::string_view::npos,
+          "Live POST /api/config + SSD preview + pinned LoRA + one-way lock wired");
+    check(html.find("color-scheme: dark") != std::string_view::npos &&
+          html.find("-webkit-inner-spin-button") != std::string_view::npos &&
+          html.find("-webkit-outer-spin-button") != std::string_view::npos &&
+          html.find("appearance: textfield") != std::string_view::npos &&
+          html.find("chat-pill") != std::string_view::npos,
+          "Dark SNES CRT controls hide native number spinners globally");
+    check(html.find("expandedBlockKeys") != std::string_view::npos &&
+          html.find("blk-tail") != std::string_view::npos &&
+          html.find("blk-expanded") != std::string_view::npos &&
+          html.find("max-height: 4.5em") != std::string_view::npos &&
+          html.find("[+ EXPAND]") != std::string_view::npos &&
+          html.find("[- 3L]") != std::string_view::npos,
+          "3-line live-tail wrapper and persistent expand toggle present");
+    check(html.find("ms_autoscroll") != std::string_view::npos &&
+          html.find("btn-autoscroll-1") != std::string_view::npos &&
+          html.find("btn-autoscroll-2") != std::string_view::npos &&
+          html.find("AUTO: ON") != std::string_view::npos &&
+          html.find("AUTO: OFF") != std::string_view::npos &&
+          html.find("PAUSED") != std::string_view::npos,
+          "Global CRT auto-scroll toggle and pause state present in Tab 1 & Tab 2");
+    check(html.find("${d.cls}") == std::string_view::npos &&
+          html.find("d.cls === 'b-on' ? 'b-on' : 'on'") != std::string_view::npos,
+          "CANARY_DOMAINS uses allowlisted d.cls === 'b-on' (no raw ${d.cls} XSS sink)");
+    check(html.find("if (ctrl.signal.aborted) return;") != std::string_view::npos,
+          "connectSseStream guards .catch() against aborted streams");
+}
+
+// ---------------------------------------------------------------------------
+// 9. P0 Cached VRAM Audit, Priority Headers & NEFON_GUEST_PREEMPT Registry
+// ---------------------------------------------------------------------------
+void test_cached_vram_priority_and_registry() {
+    std::printf("  [9/10] cached_vram_priority_and_registry...\n");
+    // Lock-free VRAM math (including underflow guard when free > total).
+    const size_t gib = 1024ULL * 1024ULL * 1024ULL;
+    const auto v1 = decode_cached_vram(3ULL * gib, 24ULL * gib);
+    check(v1.total_bytes == 24ULL * gib && v1.free_bytes == 3ULL * gib && v1.used_bytes == 21ULL * gib,
+          "decode_cached_vram computes used/free/total accurately");
+    const auto v0 = decode_cached_vram(0, 0);
+    check(v0.total_bytes == 0 && v0.free_bytes == 0 && v0.used_bytes == 0,
+          "decode_cached_vram handles zero uninitialized cache");
+    const auto v_ovf = decode_cached_vram(30ULL * gib, 24ULL * gib);
+    check(v_ovf.used_bytes == 0 && v_ovf.free_bytes == 24ULL * gib,
+          "decode_cached_vram prevents unsigned underflow when free > total");
+
+    // Audit nemochonk_http_server.cpp directly: cudaMemGetInfo ONLY in refresh_vram_snapshot(),
+    // ZERO cudaMemGetInfo/cudaSetDevice in any read-only HTTP/SSE snapshot builder.
+    const fs::path src_path =
+        fs::path(__FILE__).parent_path().parent_path() / "csrc" / "nemochonk" / "nemochonk_http_server.cpp";
+    std::ifstream ifs(src_path);
+    check(ifs.is_open(), "open nemochonk_http_server.cpp for P0 CUDA audit");
+    if (ifs.is_open()) {
+        const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        auto count_occ = [&](const std::string& hay, const std::string& needle) -> size_t {
+            size_t cnt = 0, pos = 0;
+            while ((pos = hay.find(needle, pos)) != std::string::npos) {
+                ++cnt;
+                pos += needle.size();
+            }
+            return cnt;
+        };
+        auto extract_range = [&](const char* start_marker, const char* end_marker) -> std::string {
+            const size_t s = src.find(start_marker);
+            if (s == std::string::npos) return {};
+            const size_t e = src.find(end_marker, s);
+            return (e == std::string::npos) ? src.substr(s) : src.substr(s, e - s);
+        };
+
+        const std::string refresh_fn = extract_range(
+            "void NemoChonkHttpServer::refresh_vram_snapshot()",
+            "void NemoChonkHttpServer::stop()");
+        check(count_occ(src, "cudaMemGetInfo") == 1 && count_occ(refresh_fn, "cudaMemGetInfo") == 1,
+              "cudaMemGetInfo appears ONLY once in nemochonk_http_server.cpp inside refresh_vram_snapshot()");
+
+        const std::string lc_fn = extract_range(
+            "auto make_living_core_snap =", "svr.Get(\"/v1/living-core/status\"");
+        const std::string health_fn = extract_range(
+            "auto build_health_json =", "auto build_clm_stats_json =");
+        const std::string stats_fn = extract_range(
+            "auto build_stats_json =", "auto build_ui_snapshot_json =");
+        const std::string snap_fn = extract_range(
+            "auto build_ui_snapshot_json =", "// Upgrade 2:");
+        const std::string metrics_fn = extract_range(
+            "svr.Get(\"/metrics\",", "svr.Get(\"/v1/models\",");
+        const std::string sse_fn = extract_range(
+            "svr.Get(\"/api/live-session/stream\",", "// Upgrade 4:");
+
+        check(!lc_fn.empty() && !health_fn.empty() && !stats_fn.empty() &&
+                  !snap_fn.empty() && !metrics_fn.empty() && !sse_fn.empty(),
+              "located all HTTP/SSE snapshot handlers for audit");
+        check(count_occ(lc_fn, "cudaSetDevice") == 0 && count_occ(lc_fn, "cudaMemGetInfo") == 0 &&
+                  lc_fn.find("cached_vram_snapshot()") != std::string::npos,
+              "make_living_core_snap uses cached VRAM with zero CUDA calls");
+        check(count_occ(health_fn, "cudaSetDevice") == 0 && count_occ(health_fn, "cudaMemGetInfo") == 0 &&
+                  health_fn.find("cached_vram_snapshot()") != std::string::npos,
+              "build_health_json uses cached VRAM with zero CUDA calls");
+        check(count_occ(stats_fn, "cudaSetDevice") == 0 && count_occ(stats_fn, "cudaMemGetInfo") == 0 &&
+                  stats_fn.find("cached_vram_snapshot()") != std::string::npos,
+              "build_stats_json uses cached VRAM with zero CUDA calls");
+        check(count_occ(snap_fn, "cudaSetDevice") == 0 && count_occ(snap_fn, "cudaMemGetInfo") == 0 &&
+                  snap_fn.find("build_health_json()") != std::string::npos &&
+                  snap_fn.find("build_stats_json()") != std::string::npos,
+              "build_ui_snapshot_json delegates to cached VRAM builders with zero CUDA calls");
+        check(count_occ(metrics_fn, "cudaSetDevice") == 0 && count_occ(metrics_fn, "cudaMemGetInfo") == 0 &&
+                  metrics_fn.find("cached_vram_snapshot()") != std::string::npos,
+              "/metrics uses cached VRAM with zero CUDA calls");
+        check(count_occ(sse_fn, "cudaSetDevice") == 0 && count_occ(sse_fn, "cudaMemGetInfo") == 0 &&
+                  sse_fn.find("SseFrameCoalescer") != std::string::npos,
+              "SSE stream uses 10 Hz SseFrameCoalescer with zero CUDA calls");
+        check(count_occ(src, "get_header_value(\"X-MegaSlot-Priority\")") == 3 &&
+                  count_occ(src, "get_header_value(\"X-Nefon-Priority\")") == 3,
+              "all 3 priority routes accept both X-MegaSlot-Priority and X-Nefon-Priority");
+    }
+
+    // Dual priority header parsing (case-insensitive values + precedence + JSON body fallback).
+    check(parse_request_priority_headers("high", "", nlohmann::json::object()) == RequestPriority::High,
+          "X-MegaSlot-Priority: high -> High");
+    check(parse_request_priority_headers("HiGh", "", nlohmann::json::object()) == RequestPriority::High,
+          "X-MegaSlot-Priority: HiGh -> High");
+    check(parse_request_priority_headers("", "high", nlohmann::json::object()) == RequestPriority::High,
+          "X-Nefon-Priority: high -> High");
+    check(parse_request_priority_headers("", "HIGH", nlohmann::json::object()) == RequestPriority::High,
+          "X-Nefon-Priority: HIGH -> High");
+    check(parse_request_priority_headers("background", "high", nlohmann::json{{"priority", "high"}}) ==
+              RequestPriority::Background,
+          "X-MegaSlot-Priority takes precedence over X-Nefon-Priority and JSON body");
+    check(parse_request_priority_headers("bogus", "high", nlohmann::json::object()) == RequestPriority::High,
+          "invalid X-MegaSlot-Priority falls back to valid X-Nefon-Priority");
+    check(parse_request_priority_headers("", "", nlohmann::json{{"priority", "HIGH"}}) == RequestPriority::High,
+          "JSON body priority fallback works case-insensitively");
+    check(parse_request_priority_headers("", "", nlohmann::json::object(), RequestPriority::Background) ==
+              RequestPriority::Background,
+          "missing priority headers/body preserve default priority");
+
+    // Settings registry knows both MEGASLOT_GUEST_PREEMPT and NEFON_GUEST_PREEMPT with zero warnings.
+    const auto rep_ms = hf::settings::validate({"MEGASLOT_GUEST_PREEMPT=1"});
+    check(rep_ms.errors.empty() && rep_ms.unknown.empty() && rep_ms.is_active("NEFON_GUEST_PREEMPT"),
+          "MEGASLOT_GUEST_PREEMPT=1 registered with zero unknown warnings");
+    const auto rep_nf = hf::settings::validate({"NEFON_GUEST_PREEMPT=1"});
+    check(rep_nf.errors.empty() && rep_nf.unknown.empty() && rep_nf.is_active("NEFON_GUEST_PREEMPT"),
+          "NEFON_GUEST_PREEMPT=1 registered with zero unknown warnings");
+    const auto rep_off = hf::settings::validate({"MEGASLOT_GUEST_PREEMPT=0"});
+    check(rep_off.errors.empty() && rep_off.unknown.empty() && !rep_off.is_active("NEFON_GUEST_PREEMPT"),
+          "MEGASLOT_GUEST_PREEMPT=0 validated cleanly as inactive");
+}
+
+// ---------------------------------------------------------------------------
+// 10. SSE 10 Hz Frame Coalescing Under Rapid notify_update() Bursts
+// ---------------------------------------------------------------------------
+void test_sse_10hz_coalescing() {
+    std::printf("  [10/10] sse_10hz_coalescing...\n");
+    using C = SseFrameCoalescer::Clock;
+    const auto t0 = C::now();
+    SseFrameCoalescer coal(std::chrono::milliseconds(100));
+    const SseStateKey decode_st{true, 7, 2};
+    const SseStateKey idle_st{false, 0, 0};
+
+    check(coal.should_emit(t0, decode_st, false), "first SSE frame emitted immediately");
+    coal.mark_emitted(t0, decode_st);
+    check(!coal.should_emit(t0 + std::chrono::milliseconds(10), decode_st, true),
+          "burst update at +10ms coalesced");
+    check(coal.pending_dirty(), "pending_dirty set during coalescing window");
+    check(coal.next_wait(t0 + std::chrono::milliseconds(30)).count() == 70,
+          "next_wait targets exact remaining cooldown");
+    check(!coal.should_emit(t0 + std::chrono::milliseconds(99), decode_st, true),
+          "burst update at +99ms still coalesced");
+    check(coal.should_emit(t0 + std::chrono::milliseconds(100), decode_st, false),
+          "trailing coalesced frame emitted at +100ms");
+    coal.mark_emitted(t0 + std::chrono::milliseconds(100), decode_st);
+    check(!coal.pending_dirty(), "pending_dirty cleared after emit");
+    check(coal.should_emit(t0 + std::chrono::milliseconds(115), idle_st, true),
+          "turn completion phase change emits immediately inside 100ms cooldown");
+    coal.mark_emitted(t0 + std::chrono::milliseconds(115), idle_st);
+    check(coal.should_emit(t0 + std::chrono::milliseconds(220), idle_st, true),
+          "idle wakeup after >=100ms emits immediately");
+
+    // End-to-end localhost SSE burst test.
+    httplib::Server svr;
+    svr.new_task_queue = [] { return new httplib::ThreadPool(8); };
+    LiveSessionMonitor mon;
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> busy_flag{true};
+    std::atomic<uint64_t> turn_seq{7};
+    std::atomic<int> phase_flag{2};
+    std::atomic<int> emitted_frames{0};
+    std::mutex ts_mtx;
+    std::vector<C::time_point> emit_times;
+
+    svr.Get("/api/live-session/stream", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_chunked_content_provider("text/event-stream",
+            [&](size_t, httplib::DataSink& sink) -> bool {
+                uint64_t last_ver = mon.version();
+                SseFrameCoalescer c(std::chrono::milliseconds(100));
+                auto cur_st = [&]() {
+                    return SseStateKey{busy_flag.load(), turn_seq.load(), phase_flag.load()};
+                };
+                auto send_frame = [&]() -> bool {
+                    const auto st = cur_st();
+                    const uint64_t ver_before = mon.version();
+                    const std::string f = "event: snapshot\ndata: {\"phase\":" + std::to_string(st.phase) + "}\n\n";
+                    last_ver = ver_before;
+                    c.mark_emitted(C::now(), st);
+                    return sink.write(f.data(), f.size());
+                };
+                try {
+                    if (!send_frame()) { sink.done(); return false; }
+                    while (!stop_flag.load(std::memory_order_relaxed) && sink.is_writable()) {
+                        const auto w = c.next_wait(C::now(), std::chrono::milliseconds(250));
+                        const bool changed = mon.wait_for_update(last_ver, w, stop_flag);
+                        if (stop_flag.load(std::memory_order_relaxed) || !sink.is_writable()) break;
+                        const uint64_t cur_ver = mon.version();
+                        const bool has_new = changed && (cur_ver != last_ver);
+                        if (c.should_emit(C::now(), cur_st(), has_new)) {
+                            if (!send_frame()) break;
+                        } else if (has_new) {
+                            last_ver = cur_ver;
+                        }
+                    }
+                } catch (...) {}
+                sink.done();
+                return false;
+            });
+    });
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    check(port > 0, "bind ephemeral port for SSE 10Hz coalescing test");
+    std::thread srv_th([&] { svr.listen_after_bind(); });
+    svr.wait_until_ready();
+
+    std::atomic<bool> cli_stop{false};
+    std::thread cli_th([&] {
+        httplib::Client c("127.0.0.1", port);
+        c.set_read_timeout(10);
+        std::string buf;
+        (void)c.Get("/api/live-session/stream",
+            [&](const httplib::Response&) { return !cli_stop.load(); },
+            [&](const char* data, size_t len) {
+                buf.append(data, len);
+                size_t p = 0;
+                while ((p = buf.find("\n\n")) != std::string::npos) {
+                    const std::string blk = buf.substr(0, p);
+                    buf.erase(0, p + 2);
+                    if (blk.find("event: snapshot") != std::string::npos) {
+                        std::lock_guard<std::mutex> lk(ts_mtx);
+                        emit_times.push_back(C::now());
+                        emitted_frames.fetch_add(1);
+                    }
+                }
+                return !cli_stop.load();
+            });
+    });
+
+    for (int i = 0; i < 50 && emitted_frames.load() < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(emitted_frames.load() == 1, "initial SSE snapshot received");
+
+    // Fire 35 rapid notify_update() bursts across ~280 ms.
+    const int before_burst = emitted_frames.load();
+    for (int i = 0; i < 35; ++i) {
+        mon.notify_update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(140)); // allow trailing frame
+    const int burst_frames = emitted_frames.load() - before_burst;
+    check(burst_frames >= 2 && burst_frames <= 6,
+          "35 rapid notify_update() bursts coalesced to 10 Hz (2..6 frames)");
+
+    // Phase change / turn completion right after a fresh frame must flush immediately!
+    mon.notify_update();
+    const int before_done = emitted_frames.load();
+    for (int i = 0; i < 20 && emitted_frames.load() == before_done; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto t_phase = C::now();
+    busy_flag.store(false);
+    turn_seq.store(0);
+    phase_flag.store(0);
+    mon.notify_update();
+    const int target_frames = emitted_frames.load() + 1;
+    for (int i = 0; i < 30 && emitted_frames.load() < target_frames; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const double flush_ms = std::chrono::duration<double, std::milli>(C::now() - t_phase).count();
+    check(emitted_frames.load() >= target_frames && flush_ms < 60.0,
+          "turn completion phase change flushes SSE immediately (<60ms)");
+    std::printf("     (burst_frames=%d/35, completion_flush=%.1f ms)\n", burst_frames, flush_ms);
+
+    cli_stop.store(true);
+    stop_flag.store(true);
+    mon.notify_stop();
+    svr.stop();
+    srv_th.join();
+    cli_th.join();
+}
+
+} // namespace
+
+int main() {
+    std::printf("Running Sprint C UX & Config CPU tests...\n");
+    test_prefix_xray_and_latched_breakers();
+    test_active_ctl_abort_and_close_think();
+    test_sse_viewer_cap_and_clean_shutdown();
+    test_runtime_config_and_one_way_readonly();
+    test_daily_savings_ledger();
+    test_clm_workspace_hunk_ingest();
+    test_gpu_telemetry_bridge_json();
+    test_web_ui_sprint_c_assertions();
+    test_cached_vram_priority_and_registry();
+    test_sse_10hz_coalescing();
+    std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

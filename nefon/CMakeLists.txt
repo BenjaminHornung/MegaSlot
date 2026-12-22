@@ -562,6 +562,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_sprint_b_cache_core PRIVATE nefon_core)
     add_test(NAME sprint_b_cache_core COMMAND test_sprint_b_cache_core)
 
+    # CPU-only Sprint C UX, telemetry & config (PrefixXray, latched breakers, active_ctl CAS,
+    # capped SSE, live RuntimeConfig, daily ledger, CLM hunk ingest, GPU telemetry bridge).
+    add_executable(test_sprint_c_ux_and_config tests/test_sprint_c_ux_and_config.cpp)
+    target_link_libraries(test_sprint_c_ux_and_config PRIVATE nefon_core)
+    add_test(NAME sprint_c_ux_and_config COMMAND test_sprint_c_ux_and_config)
+
     # Phase 2B/3 unified 2-tier .clm sidecar (suffix-spec + counterfactual logit memory, CPU).
     add_executable(test_nemochonk_clm tests/test_nemochonk_clm.cpp)
     target_link_libraries(test_nemochonk_clm PRIVATE nefon_core)

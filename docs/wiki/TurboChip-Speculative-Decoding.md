@@ -46,3 +46,39 @@ MegaSlot's **EVICT Cost Planner** solves this automatically online:
 - **Per-project `.clm` files:** Point `--clm-path` at a project-specific file (e.g. `./cache/backend_repo.clm`) for maximum hit rate without cross-project noise.
 - **Automatic model-change safety:** Every `.clm` file embeds a fingerprint of the loaded model weights and tokenizer. If you upgrade from `v5` to `v6`, MegaSlot detects the mismatch cleanly, backs up the old `.clm`, and never feeds stale token IDs.
 - **Pure `FastMTP` A/B testing:** Pass `--no-ngram-draft` to benchmark `FastMTP` without suffix/CLM drafting.
+- **Pinned multi-agent LoRA (`--lora-pinned`):** Untagged requests automatically inherit a server-level runtime LoRA (`MEGASLOT_LORA_PINNED`) while tagged callers switch cleanly per request.
+
+---
+
+## 4. Async Workspace `.clm` Hunk Ingest (`POST /v1/clm/ingest_workspace`)
+
+Feed active editor diffs or workspace files directly into the `.clm` sidecar **before** the model writes a line of code — boosting first-attempt coding decode speed from **`237.8 t/s` → `427.6 t/s` (`1.80×` vs. cold, `3.02×` vs. `T0`)**:
+
+- **Zero-blocking async slices:** Processes `2,048`-token chunks in the background (safe request cap: `32,768` tokens) and indexes **both raw and JSON-escaped** forms (`tool_use` arguments match seamlessly!).
+- **Automatic scope & revision invalidation:** Derives a per-workspace `scope_id` from `workspace` (or `X-MegaSlot-Workspace`) and atomically replaces prior entries when a file's `rev` changes (`replace=true`, draft-only — never corrupts model weights).
+- **Verified RX 7900 XTX Gate 6 (`1,536`-tok C++ header):**
+  - `T2-Cold`: `237.8 t/s` (`spec 66.3%`, `clm_hits=10`, `clm_acc=7`)
+  - **`T2-Ingest` (`rev1`):** **`427.6 t/s`** (**`1.80×` vs. cold, `3.02×` vs. `T0 141.5 t/s`**, `spec 90.6%`, `clm_hits=60`, **`clm_acc=50`**)
+  - **`rev2` invalidation (`1,542` tok):** `replaced_delta=1,936`, `queue=0`, `residual_delta=0`
+
+```bash
+curl -s http://127.0.0.1:4481/v1/clm/ingest_workspace \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "workspace": "/path/to/my-repo",
+    "files": [{"path": "src/cache.hpp", "rev": "abc123", "hunks": ["...code..."]}]
+  }'
+```
+
+---
+
+## 5. Live Runtime Speed Tier Switching (`POST /api/config`)
+
+Switch `TurboChip` tiers live without restarting `megaslot-serve` (`turbo: 0 | 1 | 2`, `evict`, `clm_spec`, `clm_autosave`). Verified **bit-exact parity (`T0 == T1 == T2`, 384 tok)** on RX 7900 XTX:
+
+| Tier | Config | Decode `tok/s` | Speedup vs. `T0` | Notes |
+|---|---|---:|---:|---|
+| **`T0`** | `M=1` pure core (`turbo: 0`) | `141.9 t/s` | `1.00×` | `0%` spec (baseline verification) |
+| **`T1`** | `FastMTP` (`turbo: 1`) | **`200.0 t/s`** | **`1.41×`** | `58.9%` spec acceptance |
+| **`T2 Cold`** | `FastMTP` + suffix (`turbo: 2`, empty `.clm`) | `206.0 t/s` | `1.45×` | Instant in-session copy boost |
+| **`T2 Warm`** | `FastMTP` + suffix + warm `.clm` | **`394.4 t/s`** | **`2.78×`** | `86.2%` spec, `92.7%` `.clm` accept *(up to `499 t/s` in steady-state Gate 4b)* |

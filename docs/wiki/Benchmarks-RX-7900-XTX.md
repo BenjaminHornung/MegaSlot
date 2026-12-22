@@ -2,12 +2,61 @@
 
 All NemoChonk-95B measurements below ran sequentially and uncontended on a **single desktop PC**:
 - **GPU:** 1× AMD Radeon RX 7900 XTX 24 GB GDDR6 (`gfx1100`, ROCm 10.3, `--vram-arena-mib 23300`)
-- **Host RAM:** 64 GB DDR5
-- **Engine:** `megaslot-serve` (`feat/nemochonk-engine @ 63bbb84`), `--kv-cache k4v2 --max-context 262144 --no-prefix-ring --mtp --draft-k 3 --verify-k-max 6`, `cached_tokens = 0`
+- **Host RAM:** 64 GB DDR5 *(47–64 GiB addressable under WSL2)*
+- **Model:** `Swift-NemoChonk-95B-v5-EXL3` (`12,752/12,752` experts `100.0%` VRAM-resident, `19.81 GiB`, `kvarn-k4v2`, `max_ctx=262144`, `mtp_draft_k=3`, `verify_k_max=6`)
 
 ---
 
-## 1. Official Base `MXFP4` (`59 GiB`) vs. `Swift-NemoChonk-95B-v5-EXL3` (`23 GiB`)
+## 1. Sprint A / B / C Before-vs-After Silicon Progression (`1× RX 7900 XTX`)
+
+Every number below was measured live on physical **RX 7900 XTX (`gfx1100`)** hardware across **Baseline (`b680a50`)**, **Sprint A (`5856ca7`)**, **Sprint B (`fffc1c0`)**, and **Sprint C** *(incl. P0 SSE-capture fix, `10 Hz` coalescing, and Gate 7 re-test)*:
+
+### A. Prefill, Spill, Restore, Parking & Checkpoint Ladder
+
+| Metric / Workload | Baseline (`b680a50`) | Sprint A (`5856ca7`) | Sprint B (`fffc1c0`) | Best Δ vs. Baseline |
+|---|---:|---:|---:|---:|
+| **64K Cold Prefill** (`[prefill-prof]`, DSA phase) | `21.16 s` (`3,028 t/s`, DSA `4.71 s`) | `20.99 s` (`3,053 t/s`, Gate-2 `20.50 s`) | **`19.72 s` (`3,241 t/s`, DSA `3.16 s`)** | **`-6.8%` total · `-32.9%` DSA** |
+| **252K Cold Prefill** (`[prefill-prof]`, DSA phase) | `95.31 s` (`2,623 t/s`, DSA `32.63 s`) | `93.49 s` (`2,674 t/s`, `-1.81 s`) | **`89.06 s` (`2,798 t/s`, DSA `27.02 s`)** | **`-6.5%` total · `-17.2%` DSA** |
+| **64K Cold Write-Through Spill Penalty** | `+1,725.0 ms` (`+8.12%`) | — | **`≈ 0 ms`** (`19.62 s` spill ON, `-142 ms` vs Arm A; **`0` mid-decode `.st` flushes**) | **`-100%` penalty** |
+| **64K Cold-Restart 8-Thread NVMe Restore** | `838.0 ms` (`810.3 ms` server) | — | **`589.4 ms`** (`615.7 ms` wall TTFT, `.sess` loaded) | **`-29.7%`** |
+| **Whole-Session SSD Cache Trim** *(40,000 entries, CPU)* | `36,000 ms` | — | **`276 ms`** (`583 ms` incl. dir scan, `<dir>/sessions/*.sess`) | **`>100×` faster** |
+| **64K Guest Return TTFT** (`A → 1.3K Guest → A`) | `289.5 ms` (`269.6 ms` server) | — | **`85.6 ms`** (`111.7 ms` wall, bit-exact greedy parity) | **`-70.4%` (`3.38×` faster)** |
+| **120K Guest Return TTFT** (`A → 1.3K Guest → A`) | `511.0 ms` (`477.4 ms` server) | — | **`79.6 ms`** (`116.4 ms` wall, **O(1)**, bit-exact parity) | **`-84.4%` (`6.42×` faster)** |
+| **32K `A ↔ 32K B` Switch** *(8K shared system)* | — | — | `A: 112.7 ms` / `B: 114.0 ms` (`31,744` cached) | `~113 ms` switch |
+| **8K Prefill Ladder Mid-Edit Recovery** (`@50K / 64K`) | `19.37 s` *(full re-prefill)* | — | **`4.67 s`** (`49,152/63,810 = 77.0%` cached, needles PASS) | **`-75.9%` (`4.14×` faster)** |
+| **Preemptible `/api/warm` Yield** | `~20,000 ms` *(blocking)* | — | **`40.5 ms`** (`HTTP 409`, real request TTFT `88.6 ms`) | **`494×` faster** |
+
+> **A/B Note — `MEGASLOT_DSA_IDX_SPLIT_HIST`:** Tested head-to-head in Sprint B (`340/340` GPU parity in both arms). Default **`SPLIT_HIST=0`** is faster on RX 7900 XTX at both **64K** (`19,765 ms` vs `19,833 ms`, `-68.0 ms`) and **252K** (`89,256 ms` vs `90,795 ms`, **`-1,543.6 ms` / `-1.73%`**).
+
+> **Parity & Aperture Note:** Sprint B `test_nemochonk_gpu_parity` passed **`340/340`** (`0` failures) in both `SPLIT_HIST=0` and `=1`, and Patch-0001 WSL2 aperture stress passed **`40/40`** (`0` faults across `KV_HOST={0,1} × Decensor={off,on}`). Daily decode with `PrefixRing` + spill ON measured `177.35 tok/s` mean at baseline (`185.47` / `169.24`) vs. `164.3 tok/s` on Sprint B's two prompts (`avg_acc=0.625/0.717`, `0` mid-decode `.st` flushes).
+
+### B. Security, Multi-Turn Agents, Live UI v4.1, Speculative Scaling & Telemetry (Sprints A & C)
+
+| Capability / Gate | Before / Unoptimized | After / Verified on Silicon | Sprint / Verdict |
+|---|---|---|---|
+| **Claude Code `/v1/messages` Multi-Turn Cache** *(rotating `x-anthropic-billing-header`)* | T1 cold: `6,098.9 ms` (`0.0%` hit) | T2–T4: **`98.96% / 98.25% / 99.01%`** hit rate (`161.3–167.1 ms` TTFT) | **Sprint A · `37×` faster** |
+| **Live 64K Prefill Cancellation** *(25 / 50 / 75%)* | Non-cancellable / blocking | **`71.7 / 70.5 / 54.5 ms`** abort, `health=200`, `100%` bit-exact greedy parity | **Sprint A · PASS** |
+| **Anti-Smuggling & DNS-Rebinding Guards** | Permissive `*` CORS / open sockets | **`6/6` HTTP checks PASS** (`403` bad Host/Origin), `8`-case split-TCP `smuggled_hits=0` | **Sprint A · PASS** |
+| **Live Prefill Telemetry & `spec_accept_pct`** | Static / post-turn only | **`46` monotonic samples** (`2.5% → 98.7%`, ETA `78.2 → 1.2 s`), `12` mid-stream `spec_accept` (`<=100%`) | **Sprint A · PASS** |
+| **`/v1/messages` Tool Calling & `preserve_thinking`** | Unverified billing header | **`6/6` tool/abstention PASS**; `preserve_thinking=true` default (`false` strips `20–36` tok) | **Sprint A · PASS** |
+| **`GPU SILICON LIVE` Telemetry (`adl_bridge`)** | Idle: `0%`, `0 MHz`, `4–7 W`, `0 RPM` | Peak active: **`100%`**, **`2,560–3,001 MHz` SCLK**, `2,487 MHz` MCLK, **`374–376 W`**, `46–58 / 58–76 / 68–79 °C` (`Edge/Hotspot/VRAM`), `751–763 RPM`, age `576–740 ms` | **Sprint C · PASS (10/10)** |
+| **`PREFIX_BUST` X-Ray & Latched Breakers** | Opaque cache miss | Exact `first_diff=4,294`, `before`/`after` snippets, `lost_s=5.68 s`, breaker `warn` *(alerts `>32K` or `>=10 s`)*, latched across guest, cleared on hit | **Sprint C · PASS** |
+| **Live CRT Intervention (`turn_seq` CAS)** | Wait for full generation | **`FORCE </THINK>`: `41.3–43.6 ms`** · **`ABORT`: `73.5 ms`** · stale turn **`409`** | **Sprint C · PASS** |
+| **`/api/ui-snapshot` Delta & 4-Viewer SSE Cap** | `32,132 B` (`/api/live-session`) · `39,850 B` (full snapshot) | `?since_seq=` delta: **`12,041 B`** (**`-62.5%` / `-69.8%`**); **`4× 200`**, `5th → 503` | **Sprint C · PASS** |
+| **SSE `10 Hz` Coalesced Overhead** *(2 open UI tabs, ID-matched)* | Pre-fix: `+0.57%` (`T1`) / `+2.01%` (`T2 Warm`) | **`+0.42%` @ `T1` (`215.88 → 214.97 t/s`)** · **`-0.18%` noise floor @ `T2 Warm` (`498.48 → 499.38 t/s`)** | **Sprint C Re-Test · PASS** |
+| **P0 Fix: SSE + `hipStreamBeginCapture()`** | Pre-fix: `6/6` capture failures | **`6/6` fresh pre-inference live SSE captures (`0` HIP errors)**, `0` unknown flag warnings (`251` registered) | **Sprint C Re-Test · PASS** |
+| **Live `POST /api/config` Speed Scaling** *(bit-exact `T0==T1==T2`)* | `T0 (M=1)`: `141.9 t/s` (`0%` spec) | `T1 (FastMTP)`: **`200.0 t/s` (`1.41×`)** → `T2 Cold`: `206.0 t/s` → **`T2 Warm (.clm)`: `394.4 t/s` (`2.78×`, `clm 92.7%`)** | **Sprint C · PASS** |
+| **SSD Cache Limit UI + One-Way `LOCK RO` + Ledger** | Boot-only config | Preview `limit=0 → 400`, `limit=1 → 200` (`331.5 MB`, `5` sessions), apply **`23.1 ms`**, `settings.json` saved; `LOCK RO` → `403` on harvest & unlock; Ledger tracks `4` clients (`20` turns, `10.73 s` prefix + `21.68 s` spec saved) | **Sprint C · PASS** |
+| **Workspace `.clm` Hunk Ingest** *(1,536 tok, `rev1`/`rev2`)* | `T2-Cold`: `237.8 t/s` (`66.3%` spec, `clm_acc=7`) | **`T2-Ingest`: `427.6 t/s`** (**`1.80×`** vs cold, **`3.02×`** vs `T0 141.5 t/s`, `90.6%` spec, `clm_acc=50`); `rev2` `replaced_delta=1,936`, `residual_delta=0` | **Sprint C · PASS** |
+| **Clean `SIGTERM` Shutdown w/ Active SSE** | — | **`1,636.2 ms`** exit `0` (`11,943` CLM entries saved; prior run `1,115 ms` / `23,012` entries), no `SIGKILL` | **Sprint C Re-Test · PASS** |
+| **`EffortLog` (`append` vs `exact`)** | — | `exact` **`4/4` PASS** vs `append` `2/4` (`none→high` regression) | **Keep `exact` default** |
+| **`MEGASLOT_GUEST_PREEMPT=1`** *(removed / disabled)* | Non-preemptive guest queue | Earlier prototype achieved `67–185 ms` guest TTFT, **parity FAIL** (`0/7` main exact + `3/3` `300`-tok guest diverged under `T1`) and audit found concurrent-GPU hazards; unsafe mid-decode bypass removed, `X-MegaSlot-Priority: high` now routes safely via `TurnGate::Priority::High` | **Disabled pending redesign** |
+
+---
+
+## 2. Official Base `MXFP4` (`59 GiB`) vs. `Swift-NemoChonk-95B-v5-EXL3` (`23 GiB`)
+
+*(Measured at `feat/nemochonk-engine @ 63bbb84`, `--kv-cache k4v2 --max-context 262144 --no-prefix-ring --mtp --draft-k 3 --verify-k-max 6`, `cached_tokens = 0`.)*
 
 ### A. 4-Prompt Coding / Math / Refactor / German Suite (`Test-C`, ~`2,070` output tokens, `cached_tokens = 0`)
 
@@ -31,11 +80,11 @@ All NemoChonk-95B measurements below ran sequentially and uncontended on a **sin
 | **`Swift-v5-EXL3` (`max` / `xhigh`)** | `11/12` (`6/6`) | `10,532.5t` | `5,488.0t` | `188.6t` | **`212.8 t/s`** | **`50.38 s`** | **`604.5 s`** *(10.1 min)* | **`3.71× faster!`** |
 | **`Swift-v5-EXL3` (`persistent`, uncapped)** | `11/12` (`6/6`, `0` runaways) | `5,721.5t` (`-22.6%` vs v4) | `6,049.5t` | `212.3t` | `191.0 t/s` | `31.07 s` | `372.8 s` | `-19.5%` wall vs v4 |
 
-> *Honest `low`-effort tradeoff note:* `Swift-v5` thinks longer than Official Base on `low` (`1,374.8t` vs. `569.7t`) because Stage 1 tagged all `122` `OpenR1-Math`/`OpenCodeReasoning` `[THINK]` traces under `reasoning_effort="low"`. Even so, `Swift-v5` finishes `2.51×–4.23×` faster on `low`, matches Base's exact **`12/12 (100%)`** on **`high`** **`6.04×` faster** (`2.7 min` vs. `16.4 min`!), and saves **`27.3 min`** on **`max`/`xhigh`** (`3.71×` faster; e.g. `code_alien_order` `32.0 s` vs. `598.1 s` = `18.7×` faster!). Length-bucketed Stage-1 effort tagging (`0t→none`, `1..550t→low`, `551..1800t→high`, `>1800t→max`) is scheduled for `Core v6`.
+> *Honest `low`-effort tradeoff note:* `Swift-v5` thinks longer than Official Base on `low` (`1,374.8t` vs. `569.7t`) because Stage 1 tagged all `122` reasoning traces under `reasoning_effort="low"`. Even so, `Swift-v5` finishes `2.51×–4.23×` faster on `low`, matches Base's exact **`12/12 (100%)`** on **`high`** **`6.04×` faster** (`2.7 min` vs. `16.4 min`!), and saves **`27.3 min`** on **`max`/`xhigh`** (`3.71×` faster). Length-bucketed Stage-1 effort tagging (`0t→none`, `1..550t→low`, `551..1800t→high`, `>1800t→max`) is scheduled for `Core v6`.
 
 ---
 
-## 2. `TurboChip` Speculative Ladder (`Swift-v5-EXL3`, `cached_tokens = 0`)
+## 3. `TurboChip` Speculative Ladder (`Swift-v5-EXL3`, `cached_tokens = 0`)
 
 | Mode | Mean `tok/s` | Weighted `tok/s` | `p1_math` | `p2_codegen` | `p3_refactor` | `p4_de_tech` | Accept `%` |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -44,14 +93,25 @@ All NemoChonk-95B measurements below ran sequentially and uncontended on a **sin
 | **`T2-Cold`** (`FastMTP-v5` + Suffix, empty `.clm`) | **`198.72`** | **`197.97`** | `194.8` | `211.2` | `241.0` | `147.9` | **`61.3%`** |
 | **`T2-Warm`** (`FastMTP-v5` + Suffix + Warm `.clm`) | **`296.81`** | **`269.96`** | `309.9` | **`407.5`** | `309.7` | `160.2` | **`77.3%`** |
 
+*(On Sprint C's live `POST /api/config` scaling check with 384-tok bit-exact parity `T0 == T1 == T2`, `T0` ran `141.9 t/s` → `T1` `200.0 t/s` → `T2 Cold` `206.0 t/s` → `T2 Warm` **`394.4 t/s` (`2.78×`)**; workspace `.clm` hunk ingest reached **`427.6 t/s` (`3.02×` vs `T0`)**; Gate 4b warm `.clm` steady-state averaged **`498.5–499.4 t/s`**.)*
+
 ---
 
-## 3. Quality, Tool-Calling & Long-Context Gates (`Swift-v5-EXL3`)
+## 4. Quality, Tool-Calling & Long-Context Gates (`Swift-v5-EXL3`)
 
 | Gate | Measured Result | Notes |
 |---|---|---|
 | **Tool-Call + "Don't Call" Precision (60 prompts, DE+EN)** | **`60/60 (100.0%)`** | `30/30` valid JSON + exact function/keys; `30/30` clean abstention |
 | **Termination & Repetition Loops (60 prompts)** | **`57/60 (95.0%)`** greedy / **`58/60 (96.7%)`** `T=1.0, min_p=0.005` | `-87.5%` fewer loops vs `v4`, `10/10` strict JSON |
 | **32K / 64K / 128K Needle Gate (30 tests)** | **`30/30 (100.0%)`** | `18` Single + `6` 2-Hop + `6` Version-Conflict (`~2,840 tok/s` prefill) |
-| **200K–252K Needle Gate (`256K` ceiling, 7 tests)** | **`7/7 (100.0%)`** | Up to `252,310` tokens (`2,541–2,724 t/s` prefill, `131–209 t/s` decode, `0` OOMs) |
+| **200K–252K Needle Gate (`256K` ceiling, 7 tests)** | **`7/7 (100.0%)`** | Up to `252,310` tokens (`2,541–2,798 t/s` prefill post-Sprint B, `131–209 t/s` decode, `0` OOMs) |
 | **Qwen4-35B-A3B EXL3 4.0bpw (same binary)** | **19,845 tok/s** PHOTON (142.6K) · **6,895.5 tok/s** lossless (255K) · **265.8 tok/s** MTP+LoRA · **555.2 tok/s** B=8 | Full Qwen4 / 176B / Inkling-2 leaderboard in root `README.md` |
+
+---
+
+## 5. Post-`Core v6` Engineering Roadmap (Tracked Items)
+
+- **Long-prompt greedy determinism & safe guest preemption:** Resolve `>= 1,120`-token uninterrupted baseline non-determinism (observed even on `T0 M=1`) and design a serialized, lock-safe token-boundary preemption path before re-introducing `MEGASLOT_GUEST_PREEMPT=1` (the unsafe lock-bypass path was removed; `TurnGate::Priority::High` queuing remains active).
+- **`EffortLog` `append` mode:** Fix the `none → high` thinking bias (`2/4` vs `exact` `4/4`) and re-benchmark with user/assistant-history chats before changing `MEGASLOT_EFFORT_SWITCH_MODE` from `exact`.
+- **Stage-1 length-bucketed effort tagging & `LoopCart`:** Ship bucketed effort labels (`0t→none`, `1..550t→low`, `551..1800t→high`, `>1800t→max`), Half-Bit EXL3 `Core v6` checkpoints, and `Slot 2` Power LoopCarts (`MAX_ACTIVE_LOOPERS=1`). See **[Build Your Own Cartridges](Build-Your-Own-Cartridges.md)** to train custom adapters today.
+- **Standalone ROCm `RPATH` polish:** Align `megaslot-serve`'s embedded ROCm `RPATH` with `test_nemochonk_gpu_parity` on dual-ROCm hosts so `LD_LIBRARY_PATH` overrides aren't needed.

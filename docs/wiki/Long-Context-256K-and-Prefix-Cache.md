@@ -44,4 +44,40 @@ Re-prefilling a 100K–256K repository context on every session restart wastes t
 ### Cryptographic Safety Guarantees (Phase-3B Hardening)
 - **Full Model + Shard + Settings Fingerprint (`nemochonk_prefix_fp_v2`):** Binds checkpoint shard headers & sampled weight slices, KV mode, `STATETIER` precision, `IDX_INT4`, GDP decay shift, tokenizer, decensor map/strengths, and active LoRA adapter identity into every NVMe spill header.
 - **Zero stale cross-model loads:** Upgrading from `Swift-v5` to `Swift-v6` or toggling `--decensor` automatically invalidates mismatched spill files without ever corrupting KV/recurrent states.
-- **Corruption & concurrency guards:** 4-lane 64-bit payload checksums on every KV/state file, non-blocking exclusive `.lock` file acquisition (`flock` / `LockFileEx`), and rollback-safe rolling prefix-hash rewind across 256-token boundaries.
+- **Corruption & concurrency guards:** Session v4 header+payload 4-lane 64-bit checksums + `fsync` + RAII cleanup on every KV/state file, non-blocking exclusive `.lock` file acquisition (`flock` / `LockFileEx`), and rollback-safe rolling prefix-hash rewind across 256-token boundaries.
+
+---
+
+## 4. Sprint B Prefill, Checkpoint Ladder, Parking & Whole-Session SSD Cache (`fffc1c0`)
+
+Sprint B cuts cold prefill latency, eliminates write-through spill overhead, makes mid-edit recovery `4.14×` faster, and isolates concurrent agents cleanly with **`0 B` extra VRAM**:
+
+### 7 Prefill & Spill Patches (Patches `0001–0007`)
+1. **WSL2 single-drain DSA prefill sync** (`0001`): Drains once per DSA layer and micro-batch instead of per scorer chunk (`40/40` aperture stress PASS across `KV_HOST × Decensor`, `0` faults).
+2. **Candidate-list BF16/FP32 top-k tie resolution** (`0002`): Fixes negative-cutoff BF16 `0xFFFF` ties with mixed-sign GPU parity (`340/340`).
+3. **64-row `2×32`-tile DSA scoring** (`0003`): Replaces VGPR-spilling `MAX_MT=4` kernel with two `32`-row tiles (`MEGASLOT_DSA_IDX_MT4=0`).
+4. **DSA histogram A/B switch** (`0004`): `MEGASLOT_DSA_IDX_SPLIT_HIST=0` (default) beats `=1` on RX 7900 XTX at both 64K (`-68.0 ms`) and 252K (`-1,543.6 ms` / `-1.73%`).
+5. **Fused decay+beta prefill projection** (`0005`): Reduces GDP-H3 prefill launch overhead.
+6. **Burst `syncfs()` write-through & 8-thread parallel cold restore** (`0006`): Drops 64K cold write-through penalty from **`+1,725 ms` → `≈ 0 ms`** (`19.62 s` spill ON) and 64K cold-restart restore from **`838.0 ms` → `589.4 ms` (`-29.7%`)**.
+7. **FP32 chunkwise WY parity fix** (`0007`): Fixes parity test coverage for opt-in `MEGASLOT_GDP_WY_PREFILL=1`.
+
+> **Combined RX 7900 XTX Prefill Gains:** **64K Cold** `21.16 s` (`3,028 t/s`) → **`19.72 s` (`3,241 t/s`, `-6.8%`, DSA `-32.9%`)** · **252K Cold** `95.31 s` (`2,623 t/s`) → **`89.06 s` (`2,798 t/s`, `-6.5%`, DSA `-17.2%`)**. *(Sprint A also eliminated discarded Super-Batch KV-prefetch work for `-1.81 s` at 252K.)*
+
+### 8K Prefill Checkpoint Ladder & Rolling Decode Policy (`Design B`)
+- Tags checkpoints as `CkptKind {Prompt, Ladder, Decode}` with an **8K prefill checkpoint ladder**, root-last reverse timestamping, corrupt-block fallback, deferred `shared_ptr` write-through queue (`MEGASLOT_PREFIX_DISK_QUEUE_MIB=256`), and pinned DSA indexer gather/scatter.
+- **Mid-edit recovery (`@50K / 64K`):** `19.37 s` → **`4.67 s` (`-75.9%`, `4.14×` faster, `49,152/63,810 = 77.0%` cached)**.
+- **Zero mid-decode `.st` flushes:** A single rolling `Decode` checkpoint is flushed once at turn end (`0` mid-decode state stalls).
+
+### Whole-Session SSD Cache Limit (`Design D`, `<dir>/sessions/*.sess`)
+- Atomic `<dir>/sessions/<leaf>.sess` manifests with reference counts keep whole sessions coherent and restart-safe.
+- `O(N log N)` oldest-first whole-session trim with `10%` headroom and an active-burst `protect_epoch_` guard halves **40,000 entries in `276 ms`** (`583 ms` incl. directory scan) vs. **`36,000 ms` (`>100×` faster)**.
+- Supports unified sibling-dir LRU, dry-run preview (`GET /api/config/spill-preview?limit_gib=N`), live adjustment (`POST /api/config`), and persistence via `settings.json`.
+
+### Multi-Agent Isolation: `ResidentMap + 4× ParkedSession` & `EffortLog`
+- **`ResidentMap` (`16 KiB`) + `4× ParkedSession` (pinned DDR5 pool, `0 B` VRAM):** Saves exact FP32 recurrent state + tail rows on guest switches (disable only via `MEGASLOT_DISABLE_SESSION_PARKING=1`):
+  - **64K `A → 1.3K Guest → A`:** `289.5 ms` → **`85.6 ms` (`-70.4%`, `3.38×` faster, bit-exact greedy parity)**
+  - **120K `A → 1.3K Guest → A`:** `511.0 ms` → **`79.6 ms` (`-84.4%`, `6.42×` faster, O(1)!, bit-exact greedy parity)**
+- **Claude Code `/v1/messages` Stability:** Strips volatile `x-anthropic-billing-header` lines cleanly, defaults `preserve_thinking=true` (opt-out with `false`), and uses a **3 GiB default state ring** (`>= 32 GiB` host RAM) + `--prefix-spill-gib` (e.g. `25 GiB`). Measured across 4 turns: **`98.96%–99.01%` cache hit rate** (`161–167 ms` TTFT vs. `6,099 ms` = **`37×` faster**).
+- **`EffortLog` (`MEGASLOT_EFFORT_SWITCH_MODE`):** Supports `exact` (**default**, verified `4/4` PASS), `append` (**opt-in**, `2/4` PASS due to `none→high` thinking bias — keep opt-in pending `Core v6` re-test), and `cap` via the `X-MegaSlot-Effort` header.
+- **Guest Preemption (`MEGASLOT_GUEST_PREEMPT=0` — mid-decode path disabled):** The earlier experimental mid-decode lock-bypass preemption path was removed in Sprint C audit fixes after failing parity (`0/7` main exact + `3/3` `300`-tok guest divergence under `T1`) and exposing concurrent-GPU hazards. `X-MegaSlot-Priority: high` / `X-Nefon-Priority: high` now safely jump ahead of queued Normal/Low requests via `TurnGate::Priority::High` with zero concurrent GPU access.
+- **Preemptible `/api/warm`:** Yields in **`40.5 ms`** (`HTTP 409`) when a real request arrives (down from `~20,000 ms`, **`494×` faster**).

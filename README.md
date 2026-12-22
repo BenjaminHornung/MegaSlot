@@ -5,10 +5,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/C%2B%2B20-ROCm%20HIP%20%7C%20CUDA-2E5EAA?style=flat-square" alt="C++20 ROCm HIP and CUDA">
   <img src="https://img.shields.io/badge/95B%20MoE-100%25%20in%2024%20GB%20VRAM-2D8A4E?style=flat-square" alt="95B MoE in 24 GB VRAM">
-  <img src="https://img.shields.io/badge/Decode-200--408%20tok%2Fs-E5A91F?style=flat-square" alt="200 to 408 tokens per second">
+  <img src="https://img.shields.io/badge/Decode-200--499%20tok%2Fs-E5A91F?style=flat-square" alt="200 to 499 tokens per second">
   <img src="https://img.shields.io/badge/EXL3-1.5%20%7C%202.5%20%7C%203.5%20bpw-D9383A?style=flat-square" alt="EXL3 Half-Bit 1.5 2.5 3.5 bpw">
   <img src="https://img.shields.io/badge/Context-256K%20Verified-3B4D6B?style=flat-square" alt="256K Verified Context">
-  <img src="https://img.shields.io/badge/Web%20UI-SNES%20Studio%20v4-6B4FA0?style=flat-square" alt="SNES Studio Console Web UI v4">
+  <img src="https://img.shields.io/badge/Web%20UI-SNES%20Studio%20v4.1-6B4FA0?style=flat-square" alt="SNES Studio Console Web UI v4.1">
   <a href="https://huggingface.co/hdbenni/Swift-NemoChonk-95B-v5-EXL3-2.1bpw"><img src="https://img.shields.io/badge/HuggingFace-Swift--v5%20Weights-FF9D00?style=flat-square" alt="HuggingFace Swift-v5 Weights"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
@@ -20,8 +20,9 @@
 
 <p align="center">
   <a href="docs/wiki/Home.md"><b>Wiki Home</b></a> ·
-  <a href="docs/wiki/Retro-Console-Web-UI.md"><b>Retro Web UI v4</b></a> ·
+  <a href="docs/wiki/Retro-Console-Web-UI.md"><b>Retro Web UI v4.1</b></a> ·
   <a href="docs/wiki/Quickstart-NemoChonk-95B.md"><b>Quickstart (95B / 256K)</b></a> ·
+  <a href="docs/wiki/Build-Your-Own-Cartridges.md"><b>Build Your Own Cartridges</b></a> ·
   <a href="https://huggingface.co/hdbenni/Swift-NemoChonk-95B-v5-EXL3-2.1bpw"><b>HF Weights (22.98 GiB)</b></a> ·
   <a href="docs/wiki/TurboChip-Speculative-Decoding.md"><b>TurboChip &amp; .clm</b></a> ·
   <a href="docs/wiki/Benchmarks-RX-7900-XTX.md"><b>RX 7900 XTX Benchmarks</b></a> ·
@@ -32,9 +33,9 @@
 
 ---
 
-## Retro SNES Studio Console Web UI (`v4`)
+## Retro SNES Studio Console Web UI (`v4.1`)
 
-`megaslot-serve` embeds a **zero-dependency, single-binary Retro SNES Studio Console** directly at `http://127.0.0.1:4481/` (zero CDN, zero external JS/CSS, zero GPU overhead). Watch live `pi` / Claude Code / Cursor agent streams without an input box, inspect auto-routed Cartridges, MemCards & `.clm` TurboChips, monitor **4 real-time drift circuit breakers**, or run **100% sovereign local** vs. optional remote Living Core workflows.
+`megaslot-serve` embeds a **zero-dependency, single-binary Retro SNES Studio Console (`v4.1`)** directly at `http://127.0.0.1:4481/` (zero CDN, zero external JS/CSS, zero GPU overhead). Now with **`1440p AUTO` proportional scaling** (`135% @ 2560×1440`), **live prefill `tok/s · % · ETA`**, prominent **`GPU SILICON LIVE` sensor telemetry** (Linux AMD `sysfs`, NVIDIA `NVML`, Windows/WSL2 AMD `ADL2` bridge via [`scripts/win_gpu_telemetry_bridge.py`](scripts/win_gpu_telemetry_bridge.py)), **3-line live-tail CRT blocks + `AUTO-SCROLL`**, **`PREFIX_BUST` X-Ray**, **`[✂ ABORT]` (`73.5 ms`) & `[⚡ FORCE </THINK>]` (`41.3–43.6 ms`)**, unified **`/api/ui-snapshot` + 4-viewer `10 Hz` SSE** (`+0.42%` @ `T1`, `-0.18%` noise floor @ `T2 Warm`, `0` HIP capture errors), live **`POST /api/config` + SSD Cache Limit dry-run preview**, **Daily Savings Ledger**, and **anti-smuggling security hardening**.
 
 <p align="center">
   <a href="docs/wiki/Retro-Console-Web-UI.md">
@@ -92,7 +93,10 @@ MegaSlot splits local frontier inference into four cleanly isolated hardware-ins
 
 | Capability | Measured Result | Hardware / Model Path |
 | :--- | :--- | :--- |
-| **95B MoE 100% in 24 GB VRAM (`Swift-v5-EXL3`)** | **`200.3 tok/s`** cold (`T1` `FastMTP-v5`) · **`203.3 tok/s`** `T2-Cold` · **`296.8` mean / `407.5` peak `tok/s`** warm (`.clm`) | 1× RX 7900 XTX (`12,752/12,752` experts in VRAM, `0 MiB` offload) |
+| **95B MoE 100% in 24 GB VRAM (`Swift-v5-EXL3`)** | **`200.0 tok/s`** cold (`T1`) · **`394.4–499 tok/s`** warm (`.clm`) · **`427.6 tok/s`** workspace `.clm` ingest (`1.80×` vs cold, `3.02×` vs `T0`) | 1× RX 7900 XTX (`12,752/12,752` experts in VRAM, `0 MiB` offload) |
+| **Sprint B Cold Prefill & NVMe Spill (`fffc1c0`, 7 patches)** | **64K:** `21.16 s` → **`19.72 s` (`3,241 t/s`, `-6.8%`, DSA `-32.9%`)** · **252K:** `95.31 s` → **`89.06 s` (`2,798 t/s`, `-6.5%`, DSA `-17.2%`)** · Write-through `+1,725 ms` → **`≈ 0 ms`** · 8T restore `838 → 589 ms` (`-29.7%`) | 1× RX 7900 XTX (`340/340` GPU parity, `40/40` WSL2 stress) |
+| **8K Checkpoint Ladder & `ResidentMap + 4× ParkedSession`** | Mid-edit `@50K/64K`: `19.37 s` → **`4.67 s` (`4.14×` faster)** · Guest return 64K: `289.5 →` **`85.6 ms` (`3.38×`)** · 120K: `511.0 →` **`79.6 ms` (`6.42×`, O(1)!)** · SSD 40K trim: `36 s →` **`276 ms` (`>100×`)** | Bit-exact greedy parity (`0 B` extra VRAM, `<dir>/sessions/*.sess`) |
+| **Claude Code `/v1/messages` & Live Control (Sprints A & C)** | **`98.96–99.01%`** multi-turn cache hit (`161–167 ms` vs `6,099 ms` = **`37×`**) · Prefill cancel **`54.5–71.7 ms`** · Preemptible `/api/warm` **`40.5 ms`** (`494×`) · `10 Hz` SSE **`+0.42%` / `-0.18%`** (`0` capture errors) | `x-anthropic-billing-header` stripped · `smuggled_hits=0` |
 | **Paired Uncapped 32K Reasoning Matrix vs. Base `MXFP4`** | **`high`: `12/12` (`100%`, `6/6` coding) in `163.0 s` vs `985.0 s` (`6.04×` faster!)** · **`max`: `11/12` in `604.5 s` vs `2,244.8 s` (`3.71×` faster, −27.3 min)** | Same 1× RX 7900 XTX (`Swift-v5` vs. official `59 GiB` MXFP4 Base, `T=0.0`) |
 | **Wall-Clock Speedup on `Test-C` (`cached=0`)** | **`12.0×` faster** cold (`10.97 s` vs `131.60 s`) · **`16.2×` faster** warm (`8.12 s`) | 1× RX 7900 XTX + 64 GB DDR5 |
 | **Native Half-Bit EXL3 (`1.5 / 2.5 / 3.5 bpw`)** | **`63/63` RX 7900 XTX silicon bit-parity PASS** (`0` tile mismatches, `cos >= 0.9999999` uniform `2.5` & mixed `2.5/3.0` + narrowed MoE) | `test_exl3_half_bit_parity` (`gfx1100`, ROCm 10.3) |
@@ -188,14 +192,17 @@ Connect **Claude Code** directly via the native Anthropic Messages API (zero pro
 Full technical guides live in [`docs/wiki/`](docs/wiki/Home.md) (and mirror cleanly into the GitHub Wiki tab via [`scripts/sync_github_wiki.sh`](scripts/sync_github_wiki.sh)):
 
 - **[Wiki Home](docs/wiki/Home.md)** — 4-layer console model & full guide index
-- **[Retro Console Web UI (SNES Studio v4)](docs/wiki/Retro-Console-Web-UI.md)** — All 4 tabs, passive `pi` live monitor (`/api/live-session`), 4 drift circuit breakers, and `/v1/living-core/*` JSON/HTTP contract
+- **[Retro Console Web UI (SNES Studio v4.1)](docs/wiki/Retro-Console-Web-UI.md)** — All 4 tabs, `1440p AUTO` scaling, `GPU SILICON LIVE` + Windows/WSL2 bridge, `PREFIX_BUST` X-Ray, `[✂ ABORT]`/`[⚡ FORCE </THINK>]`, `/api/ui-snapshot` + 4-viewer `10 Hz` SSE, live `POST /api/config`, Daily Savings Ledger & `/v1/living-core/*`
+- **[Build Your Own Cartridges (Community Cookbook)](docs/wiki/Build-Your-Own-Cartridges.md)** — 100% generic guide to build `0 MiB` MemCards, `Slot 1` Living Core `Δ_t` adapters (via `living_core_triage.py`), and `Slot 2` Domain Cartridges from your own docs, agent sessions, or public MIT/Apache-2.0 datasets
 - **[Architecture](docs/wiki/Architecture.md)** — Static GPU Arena, EXL3-v5 mixed-BPW + **Half-Bit EXL3 (`1.5/2.5/3.5 bpw`)**, Per-Layer Narrowing, Lingotrim `147K`, `GDP-H3` + `NoPE-DSA`, Double-Buffered `SafetensorsLoader`
 - **[Quickstart: NemoChonk-95B (24 GB / 256K)](docs/wiki/Quickstart-NemoChonk-95B.md)** — Build, download, launch, reasoning efforts (`none`/`low`/`high`/`max`/`persistent`)
-- **[TurboChip Speculative Decoding & `.clm` Memory](docs/wiki/TurboChip-Speculative-Decoding.md)** — Cold vs. Warm TurboChip, `FastMTP-v5-208`, `EVICT` planner, cross-session `.clm` persistence
-- **[256K Long Context & Persistent NVMe Prefix Cache](docs/wiki/Long-Context-256K-and-Prefix-Cache.md)** — Phase-4A host-mapped KV, WHT-128 INT4 indexer, BLAKE3-fingerprinted NVMe spillover
-- **[RX 7900 XTX & Single-GPU Benchmarks](docs/wiki/Benchmarks-RX-7900-XTX.md)** — Complete paired Base `MXFP4` vs. `Swift-v5-EXL3` numbers (`low`/`high`/`max`), Needle gates (`37/37`), Tool-Calling (`60/60`), and Termination
-- **[CLI & Environment Flags Reference](docs/wiki/CLI-and-Environment-Flags.md)** — Complete `megaslot-serve` flags, HTTP endpoints & `MEGASLOT_*` / `NEFON_*` environment registry
+- **[TurboChip Speculative Decoding & `.clm` Memory](docs/wiki/TurboChip-Speculative-Decoding.md)** — Cold vs. Warm TurboChip, `FastMTP-v5-208`, `EVICT` planner, workspace `.clm` hunk ingest (`427.6 t/s`), live `POST /api/config` tier switching, `--lora-pinned`
+- **[256K Long Context & Persistent NVMe Prefix Cache](docs/wiki/Long-Context-256K-and-Prefix-Cache.md)** — Phase-4A host-mapped KV, WHT-128 INT4 indexer, Sprint B 7 patches, 8K checkpoint ladder, whole-session SSD limit, `ResidentMap + 4× ParkedSession` & `EffortLog`
+- **[RX 7900 XTX & Single-GPU Benchmarks](docs/wiki/Benchmarks-RX-7900-XTX.md)** — Complete Sprint A/B/C before-vs-after silicon tables, paired Base `MXFP4` vs. `Swift-v5-EXL3` numbers (`low`/`high`/`max`), Needle gates (`37/37`), Tool-Calling (`60/60`), Termination & Post-`Core v6` roadmap
+- **[CLI & Environment Flags Reference](docs/wiki/CLI-and-Environment-Flags.md)** — Complete `megaslot-serve` flags, HTTP endpoints & `MEGASLOT_*` / `NEFON_*` environment registry (`251` registered)
 - **[Troubleshooting (ROCm, HIP, WSL2 & 24 GB VRAM)](docs/wiki/Troubleshooting-ROCm-WSL2.md)** — Device ordinals, ROCm 10.3/7.2 libs, VRAM tuning, and `Swift-v5` think budgets
+
+> **Honest Opt-In Defaults & Post-`Core v6` Roadmap:** `MEGASLOT_EFFORT_SWITCH_MODE=exact` (`append` opt-in), `MEGASLOT_GUEST_PREEMPT=0` (experimental opt-in — parity blocked on `>=1,120`-tok baseline non-determinism & `T1` `300`-tok guest divergence), and `MEGASLOT_DSA_IDX_SPLIT_HIST=0` (faster on RX 7900 XTX). Upcoming `Core v6` work focuses on length-bucketed Stage-1 effort tagging, Half-Bit EXL3 checkpoints, `LoopCart` Power Cartridges (`MAX_ACTIVE_LOOPERS=1`), long-prompt determinism, and standalone ROCm `RPATH` polish.
 
 ---
 
@@ -239,7 +246,8 @@ nefon/                       Active C++20/CUDA/HIP engine (builds `megaslot-serv
     live_session_monitor.hpp Bounded thread-safe live `pi`/Claude Code observer + 4 drift circuit breakers
     living_core_api.hpp      Living Core status aggregator + atomic pending_action.json command queue
     exl3_format.hpp          Shared EXL3 integer + half-bit (1.5/2.5/3.5 bpw) tile geometry helpers
-    serve_cli.hpp            Unified CLI parser & settings_registry.hpp (239+ MEGASLOT_*/NEFON_* flags)
+    gpu_telemetry.hpp        Cross-platform GPU silicon sensors (Linux sysfs, NVML, Windows/WSL2 ADL2 bridge)
+    serve_cli.hpp            Unified CLI parser & settings_registry.hpp (251 MEGASLOT_*/NEFON_* flags)
     hip_compat/              RDNA3/4 HIP compatibility layer & kernels
   csrc/
     nemochonk/               Native NemoChonk-95B engine (GDP-H3, NoPE-DSA, EXL3-v5 + half-bit, FastMTP, EVICT, .clm, decensor)
@@ -255,9 +263,11 @@ nefon/                       Active C++20/CUDA/HIP engine (builds `megaslot-serv
     server/                  OpenAI + Anthropic HTTP/SSE server, auth/CORS, /api/live-session, /v1/living-core/*
   tests/                     CTest suites (CPU + GPU parity, test_exl3_half_bit_parity, test_megaslot_ui_api, EVICT, .clm, spill, NT)
 docs/
-  assets/                    Retro SNES SVG banner & authentic 1440x900 shipping Web UI v4 screenshots
-  wiki/                      Full MegaSlot Wiki (Architecture, Retro Web UI, Quickstart, TurboChip, 256K, Benchmarks, CLI, Troubleshooting)
-scripts/sync_github_wiki.sh  One-command mirror from docs/wiki/ into GitHub Wiki (with automatic asset URL rewrite)
+  assets/                    Retro SNES SVG banner & authentic 1440x900 shipping Web UI screenshots
+  wiki/                      Full MegaSlot Wiki (incl. Build-Your-Own-Cartridges, Retro Web UI v4.1, Benchmarks, 256K, CLI)
+scripts/
+  win_gpu_telemetry_bridge.py Zero-dependency Windows AMD ADL2 PMLog telemetry bridge for WSL2
+  sync_github_wiki.sh        One-command mirror from docs/wiki/ into GitHub Wiki (with automatic asset URL rewrite)
 ROADMAP.md                   Tracked architecture & experiment roadmap
 CONTRIBUTING.md              PR rules & mandatory quality gates
 AGENTS.md                    Quick-reference invariants & commands for AI coding agents

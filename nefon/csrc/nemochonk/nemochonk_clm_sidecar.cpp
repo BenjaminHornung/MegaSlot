@@ -601,13 +601,26 @@ void ClmSidecar::record_committed_tokens(
     const int32_t* tokens,
     size_t count,
     uint8_t scope_id,
-    size_t first_target_idx)
+    size_t first_target_idx,
+    bool replace)
+{
+    (void)record_token_sequence(tokens, count, scope_id, first_target_idx, replace, nullptr);
+}
+
+size_t ClmSidecar::record_token_sequence(
+    const int32_t* tokens,
+    size_t count,
+    uint8_t scope_id,
+    size_t first_target_idx,
+    bool replace,
+    std::vector<ClmRecordKey>* out_keys)
 {
     if (!tokens || count <= kClmSpecMinSuffixLen) {
-        return;
+        return 0;
     }
 
     static constexpr std::array<size_t, 4> kSuffixLengths = {4, 6, 8, 12};
+    size_t replaced = 0;
 
     std::unique_lock<std::shared_mutex> lock(mtx_);
 
@@ -639,6 +652,15 @@ void ClmSidecar::record_committed_tokens(
             uint32_t tail[kClmExactTailLen]{};
             fill_clm_exact_tail(suffix, len, tail);
 
+            if (out_keys) {
+                ClmRecordKey k;
+                k.tag64 = tag;
+                std::memcpy(k.exact_tail, tail, sizeof(tail));
+                k.suffix_len = static_cast<uint8_t>(len);
+                k.scope_id = scope_id;
+                out_keys->push_back(k);
+            }
+
             bool existed = false;
             ClmRecord* slot = acquire_slot_for_key_locked(
                 tag, tail, static_cast<uint8_t>(len), scope_id, existed);
@@ -648,6 +670,10 @@ void ClmSidecar::record_committed_tokens(
                     tag, tail, static_cast<uint8_t>(len), scope_id);
                 if (t2) {
                     *slot = *t2;
+                    // Strictly draft-only on replace ingests: never introduce residual flag here.
+                    if (replace) {
+                        slot->flags = static_cast<uint8_t>(slot->flags & ~kClmFlagResidual);
+                    }
                 } else {
                     slot->tag64 = tag;
                     std::memcpy(slot->exact_tail, tail, sizeof(tail));
@@ -695,7 +721,7 @@ void ClmSidecar::record_committed_tokens(
                         slot->spec_len = static_cast<uint8_t>(cont_len);
                     }
                 } else {
-                    const bool keep_existing =
+                    const bool keep_existing = !replace &&
                         slot->spec_accepts >= 2 &&
                         slot->spec_hits >= 4 &&
                         (static_cast<float>(slot->spec_accepts) /
@@ -710,11 +736,34 @@ void ClmSidecar::record_committed_tokens(
                         slot->spec_len = static_cast<uint8_t>(cont_len);
                         slot->spec_hits = 0;
                         slot->spec_accepts = 0;
+                        ++replaced;
                     }
                 }
             }
         }
     }
+    return replaced;
+}
+
+size_t ClmSidecar::clear_spec_for_keys(const std::vector<ClmRecordKey>& keys) {
+    if (keys.empty()) return 0;
+    size_t cleared = 0;
+    std::unique_lock<std::shared_mutex> lock(mtx_);
+    for (const ClmRecordKey& k : keys) {
+        if (k.suffix_len < kClmSpecMinSuffixLen || k.suffix_len > kClmSpecMaxSuffixLen) continue;
+        const int64_t t1 = find_tier1_index_locked(k.tag64, k.exact_tail, k.suffix_len, k.scope_id);
+        if (t1 >= 0) {
+            ClmRecord& rec = tier1_[static_cast<size_t>(t1)];
+            if (rec.spec_len != 0) {
+                // Zero spec_len only; leave suffix_len intact so linear probe chains never break.
+                rec.spec_len = 0;
+                rec.spec_hits = 0;
+                rec.spec_accepts = 0;
+                ++cleared;
+            }
+        }
+    }
+    return cleared;
 }
 
 bool ClmSidecar::record_draft_outcome(

@@ -96,6 +96,10 @@ public:
         active_phase_.store(0, std::memory_order_release);
     }
 
+    int active_phase() const noexcept {
+        return active_phase_.load(std::memory_order_acquire);
+    }
+
     void record_history(RequestRecord rec) {
         if (rec.ts_ms == 0) rec.ts_ms = now_ms();
         std::lock_guard<std::mutex> lk(hist_mtx_);
@@ -216,7 +220,7 @@ private:
 inline std::string_view web_ui_html() {
     static const std::string kHtml = []() {
         std::string s;
-        s.reserve(188176);
+        s.reserve(192512);
         s += R"MS_UI_1(<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -264,6 +268,10 @@ html, body {
 svg.px { shape-rendering: crispEdges; display: block; }
 button, input, select { font-family: var(--mono); }
 button { cursor: pointer; }
+.crt-screen, .cockpit-crt, .composer, .chat-bar, .set-grid, input, select { color-scheme: dark; }
+input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 
 .delta-svg {
   display: inline-block; vertical-align: -1px;
@@ -658,7 +666,7 @@ button { cursor: pointer; }
 .tele-deck {
   padding: 5px 7px;
   display: grid;
-  grid-template-columns: 1.3fr 1fr 1.15fr 1.3fr;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 7px;
 }
 .tele-mod {
@@ -667,11 +675,25 @@ button { cursor: pointer; }
   border-right: 1px solid #f0ede4; border-bottom: 1px solid #f0ede4;
   padding: 4px 8px;
   display: flex; flex-direction: column; justify-content: space-between;
-  color: #e4ece8;
+  color: #e4ece8; min-width: 0; overflow: hidden;
 }
-.tm-k { display: flex; justify-content: space-between; font-size: 8px; font-weight: 700; color: #95a59f; }
-.tm-v { font-size: 11px; font-weight: 700; color: #f0f5f2; }
-.tm-s { font-size: 8px; color: #a7b6b0; }
+.tm-k { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 8px; font-weight: 700; color: #95a59f; white-space: nowrap; overflow: hidden; }
+.tm-v { font-size: 11px; font-weight: 700; color: #f0f5f2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tm-s { font-size: 7.5px; color: #a7b6b0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tag-pill {
+  padding: 0 4px; font-size: 7px; font-weight: 700; letter-spacing: 0.2px;
+  border: 1px solid #355a44; background: #172b20; color: #6ee7b7;
+  white-space: nowrap; flex-shrink: 0;
+}
+.tag-pill.off { border-color: #46515c; background: #1c222a; color: #9fb0aa; }
+.tele-mod.gpu-tile { border-right-color: #2f5e45; border-bottom-color: #2f5e45; }
+.tm-v.gpu-main { color: #6ee7b7; font-size: 11.5px; letter-spacing: 0.1px; }
+.tm-v.gpu-main.hot { color: #f2b43b; }
+.tm-v.gpu-main.off { color: #c7d4cf; }
+.gpu-led-bar.gpu-led-wide {
+  display: grid; width: 100%; grid-template-columns: repeat(10, 1fr); gap: 2px;
+}
+.gpu-led-bar.gpu-led-wide i { height: 5px; }
 
 /* CRT Monitor */
 .crt-frame { padding: 8px; display: flex; flex-direction: column; min-height: 0; }
@@ -683,12 +705,18 @@ button { cursor: pointer; }
   position: relative;
 }
 .crt-toolbar {
-  display: flex; justify-content: space-between; align-items: center;
+  display: flex; justify-content: space-between; align-items: center; gap: 6px; min-width: 0;
   padding: 6px 10px; background: #1f252c; border-bottom: 2px solid #0f1318;
   font-size: 9.5px;
 }
-.crt-title { font-weight: 700; color: #d8e5df; display: flex; align-items: center; gap: 7px; }
-.mode-toggle { display: inline-flex; background: #13171c; border: 1px solid #44505f; }
+.crt-title {
+  font-weight: 700; color: #d8e5df; display: flex; align-items: center; gap: 7px;
+  min-width: 0; overflow: hidden;
+}
+.crt-title > span:last-child {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mode-toggle { display: inline-flex; background: #13171c; border: 1px solid #44505f; flex-shrink: 0; }
 .mode-toggle button {
   padding: 4px 9px; font-size: 9px; font-weight: 700; border: 0;
   background: transparent; color: #95a59f; display: inline-flex; align-items: center; gap: 5px;
@@ -709,7 +737,8 @@ button { cursor: pointer; }
   color: #6df784; font-weight: 700; font-size: 9px;
 }
 .msg-block { display: flex; flex-direction: column; gap: 4px; }
-.msg-head { font-size: 9px; font-weight: 700; color: #95a59f; display: flex; gap: 10px; }
+.msg-head { font-size: 9px; font-weight: 700; color: #95a59f; display: flex; align-items: center; gap: 10px; }
+.msg-head-right { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
 .msg-body {
   padding: 8px 11px; font-size: 11px; line-height: 1.44;
   background: #202730; border: 1px solid #35414f;
@@ -724,15 +753,39 @@ button { cursor: pointer; }
 .think-box { border: 1px solid #594b26; background: #15191f; }
 .think-box summary {
   padding: 4px 9px; cursor: pointer; list-style: none;
-  display: flex; justify-content: space-between;
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
   font-size: 9px; font-weight: 700; color: #e2b857;
 }
+.think-sum-right { display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0; }
 .think-content {
   padding: 6px 9px; border-top: 1px solid #353944;
-  color: #adb9b3; font-size: 10px; line-height: 1.4;
+  color: #adb9b3; font-size: 10px; line-height: 1.5;
 }
-.ans-content { white-space: pre-wrap; word-break: break-word; }
+.ans-content { white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .ans-placeholder { color: #8fa19b; }
+.blk-tail {
+  max-height: 4.5em; overflow-y: auto; overflow-x: hidden;
+  white-space: pre-wrap; word-break: break-word; line-height: 1.5;
+  scrollbar-width: thin; scrollbar-color: #3a4654 #101419;
+}
+.blk-tail.blk-expanded { max-height: none; overflow-y: visible; }
+.blk-tail::-webkit-scrollbar { width: 5px; }
+.blk-tail::-webkit-scrollbar-track { background: #101419; }
+.blk-tail::-webkit-scrollbar-thumb { background: #3a4654; }
+.blk-toggle-btn {
+  display: none; align-items: center;
+  background: #171d25; color: #9ec0b5; border: 1px solid #384655;
+  padding: 0 5px; font-size: 7.5px; font-weight: 700; line-height: 1.45;
+  letter-spacing: 0.25px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
+}
+.blk-toggle-btn:hover { background: #222b36; color: #edf4f0; border-color: #5b7188; }
+.blk-toggle-btn.expanded { background: #1d334f; color: #9cc6ff; border-color: #4a89e8; }
+.blk-toggle-btn.think { background: #241e12; color: #e2b857; border-color: #6b5624; }
+.blk-toggle-btn.think.expanded { background: #3a2d12; color: #ffd97d; border-color: #c9972c; }
+.autoscroll-btn { border-color: #3c4654; background: #1a1f26; color: #849690; }
+.autoscroll-btn.on { border-color: #2b8a56; background: #163322; color: #6ef785; }
+.autoscroll-btn.off { border-color: #3c4654; background: #1a1f26; color: #849690; }
+.autoscroll-btn.paused { border-color: #d99a26; background: #36260f; color: #f7c95e; }
 pre.code {
   margin-top: 6px; background: #0f1318; border: 1px solid #333e4c;
   padding: 7px 10px; font-size: 10px; line-height: 1.42; color: #dce5e1;
@@ -750,10 +803,12 @@ pre.code {
   padding: 7px 10px; background: #1d2229; border-top: 2px solid #0e1115;
 }
 .composer.show { display: flex; }
-.composer input {
-  flex: 1; background: #101419; color: #edf2f0; border: 2px solid #3a4452;
-  padding: 6px 10px; font-size: 11px; outline: none;
+.composer > input {
+  flex: 1; min-width: 140px; height: 28px;
+  background: #101419; color: #edf2f0; border: 2px solid #3a4452;
+  padding: 0 10px; font-size: 11px; outline: none;
 }
+.composer > input:focus { border-color: var(--sfc-blue); }
 .send-btn {
   font-size: 10px; font-weight: 700; padding: 6px 14px;
   background: var(--sfc-red); color: #fff;
@@ -1538,12 +1593,85 @@ pre.snippet {
   border-right-color: #1c1f25; border-bottom-color: #1c1f25;
 }
 .chat-opts {
-  display: flex; align-items: center; gap: 6px; font-size: 8px; color: #9eb0a9;
+  display: flex; align-items: center; gap: 5px; flex-shrink: 0;
 }
-.chat-opts select, .chat-opts input {
+.chat-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 28px; padding: 0 7px;
+  background: #101419; color: #e6ece9;
+  border-top: 2px solid #090b0e; border-left: 2px solid #090b0e;
+  border-right: 1px solid #3f4b5a; border-bottom: 1px solid #3f4b5a;
+  font-size: 9px; font-weight: 700; white-space: nowrap;
+}
+.chat-pill:focus-within { border-color: var(--sfc-blue); }
+.chat-pill .cp-lbl {
+  font-size: 7.5px; font-weight: 700; color: #8ea39b; letter-spacing: 0.35px;
+  user-select: none;
+}
+.chat-pill select, .chat-pill input {
+  flex: 0 0 auto; background: transparent; color: #edf4f0; border: 0; outline: none;
+  padding: 0; margin: 0; font-size: 9.5px; font-weight: 700; font-family: var(--mono);
+  height: 100%; line-height: 24px; color-scheme: dark;
+}
+.chat-pill select { cursor: pointer; padding-right: 2px; }
+.chat-pill select option { background: #141920; color: #edf4f0; }
+.chat-pill input#chat-think-budget { width: 42px; text-align: right; color: #f2c14e; }
+.chat-pill input#chat-think-budget::placeholder { color: #79b8ff; font-size: 11px; }
+.chat-pill input#chat-temp { width: 34px; text-align: right; color: #6ee7b7; }
+/* Sprint C: CRT Live Intervention, PREFIX_BUST X-Ray, GPU Silicon & Daily Ledger */
+.ctl-strip { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.ctl-btn {
+  font-size: 7.5px; font-weight: 700; padding: 2px 6px; letter-spacing: 0.2px;
+  border: 1px solid #593333; background: #2c1616; color: #ff9c9c;
+  cursor: pointer; white-space: nowrap; font-family: var(--mono);
+}
+.ctl-btn.think { border-color: #7d5c1a; background: #2c2210; color: #f7c95e; }
+.ctl-btn:hover:not(:disabled) { filter: brightness(1.18); }
+.ctl-btn:disabled { opacity: 0.36; cursor: not-allowed; filter: grayscale(0.5); }
+.xray-banner {
+  display: none; padding: 3px 9px; font-size: 8px; font-weight: 700;
+  font-family: var(--mono); color: #ffd4d4; background: #3b1717;
+  border-bottom: 1px solid #963333; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; flex-shrink: 0;
+}
+.xray-banner.warn { background: #38270f; border-bottom-color: #b8821d; color: #f7c95e; }
+.xray-banner.show { display: block; }
+.gpu-mini-row {
+  display: flex; align-items: center; gap: 5px; margin-top: 2px;
+  font-size: 7.2px; font-family: var(--mono); color: #b7c8c2; white-space: nowrap;
+  overflow: hidden;
+}
+.gpu-led-bar {
+  display: inline-grid; grid-template-columns: repeat(10, 4px); gap: 1px;
+  background: #0c0f13; border: 1px solid #35414d; padding: 1px; flex-shrink: 0;
+}
+.gpu-led-bar i { display: block; height: 5px; background: #1e242c; }
+.gpu-led-bar i.g { background: #39d353; }
+.gpu-led-bar i.a { background: #f2a93b; }
+.gpu-led-bar i.r { background: #e84b4b; }
+.ledger-strip {
+  display: flex; align-items: center; gap: 8px; padding: 2px 8px;
+  background: #10141a; border-top: 1px solid #2b3540;
+  font-size: 7.2px; font-family: var(--mono); color: #a7b8b2;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0;
+}
+.ledger-strip b.lk { color: #f2c14e; letter-spacing: 0.3px; }
+.ledger-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 0 5px; background: #182028; border: 1px solid #2f3b48; color: #d6e4df;
+}
+.cfg-live-sel {
   background: #101419; color: #e6ece9; border: 1px solid #3c4755;
-  padding: 2px 5px; font-size: 8.5px; font-family: var(--mono);
+  padding: 2px 5px; font-size: 8px; font-family: var(--mono);
 }
+.spill-preview-txt {
+  font-size: 7.1px; font-family: var(--mono); color: #b9cac4;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.snes-btn.lock-btn { background: #332110; color: #f7c95e; border-color: #9e6f1e; padding: 2px 7px; font-size: 7.5px; }
+.snes-btn.lock-btn.locked { background: #361919; color: #ff9c9c; border-color: #8f3232; cursor: not-allowed; }
+.tele-rail .t-card { padding: 5px 7px; gap: 3px; }
+.tele-rail .kv-grid { gap: 2px 6px; }
 </style>
 </head>
 <body>
@@ -1759,6 +1887,12 @@ pre.snippet {
           <div class="tm-v" id="tm-vram-main">— / — GiB</div>
           <div class="tm-s" id="tm-vram-sub">Waiting for /api/stats</div>
         </div>
+        <div class="tele-mod gpu-tile" id="gpu-tile-1">
+          <div class="tm-k"><span>GPU SILICON LIVE</span><span id="gpu-src-1" class="tag-pill off">DUTY</span></div>
+          <div class="tm-v gpu-main off" id="gpu-main-1">DUTY 0%</div>
+          <div class="tm-s" id="gpu-sub-1" title="No HW sensor (run win_gpu_telemetry_bridge.py)">No HW sensor (run win_gpu_telemetry_bridge.py)</div>
+          <div class="gpu-mini-row" style="margin-top:1px"><span class="gpu-led-bar gpu-led-wide" id="gpu-led-1"></span></div>
+        </div>
       </section>
 
       <!-- Dark CRT Pi Monitor -->
@@ -1775,11 +1909,17 @@ pre.snippet {
               <button class="cb-pill" data-cb="MTP_COLLAPSE" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>MTP_COLLAPSE OK</button>
               <button class="cb-pill" data-cb="LOOP_WARN" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>LOOP_WARN OK</button>
             </div>
+            <div class="ctl-strip" aria-label="live turn intervention">
+              <button class="ctl-btn" id="btn-abort-1" onclick="sendActiveCtl('abort')" disabled title="Abort active turn cleanly">✂ ABORT</button>
+              <button class="ctl-btn think" id="btn-closethink-1" onclick="sendActiveCtl('close-think')" disabled title="Force close [THINK] immediately">⚡ FORCE &lt;/THINK&gt;</button>
+              <button class="ctl-btn autoscroll-btn on" id="btn-autoscroll-1" onclick="toggleAutoScroll()" title="Toggle global CRT auto-scroll">↓ AUTO: ON</button>
+            </div>
             <div class="mode-toggle">
               <button id="btn-mon" class="active" onclick="setMode('monitor')"><span class="led g"></span>LIVE MONITOR (pi)</button>
               <button id="btn-chat" onclick="setMode('chat')">CHAT</button>
             </div>
           </div>
+          <div class="xray-banner" id="xray-banner-1"></div>
 
           <div class="session-log" id="session-log">
             <div class="empty-crt">
@@ -1790,20 +1930,31 @@ pre.snippet {
           </div>
           <div class="composer" id="composer">
             <div class="chat-opts">
-              <select id="chat-effort" title="reasoning_effort">
-                <option value="">effort:def</option>
-                <option value="none">none</option>
-                <option value="low">low</option>
-                <option value="medium">med</option>
-                <option value="high">high</option>
-              </select>
-              <input id="chat-think-budget" type="number" style="width:62px" min="-1" max="16384" placeholder="tb" title="thinking_budget (-1=off)">
-              <input id="chat-temp" type="number" style="width:52px" step="0.05" min="0" max="2" value="0.0" title="temperature">
+              <label class="chat-pill" title="reasoning_effort">
+                <span class="cp-lbl">EFFORT</span>
+                <select id="chat-effort" title="reasoning_effort">
+                  <option value="">DEF</option>
+                  <option value="none">NONE</option>
+                  <option value="low">LOW</option>
+                  <option value="high">HIGH</option>
+                  <option value="max">MAX</option>
+                  <option value="persistent">PERSIST</option>
+                </select>
+              </label>
+              <label class="chat-pill" title="thinking_budget (empty / -1 = unlimited)">
+                <span class="cp-lbl">BUDGET</span>
+                <input id="chat-think-budget" type="number" min="-1" max="16384" placeholder="∞" title="thinking_budget (empty / -1 = unlimited)">
+              </label>
+              <label class="chat-pill" title="temperature (0.0 – 2.0)">
+                <span class="cp-lbl">TEMP</span>
+                <input id="chat-temp" type="number" step="0.05" min="0" max="2" value="0.0" title="temperature">
+              </label>
             </div>
             <input id="prompt-input" type="text" placeholder="Message MEGASLOT-95B via /v1/chat/completions... (Enter)" onkeydown="if(event.key==='Enter')sendChatMessage('prompt-input')">
             <button class="send-btn" id="btn-chat-send" onclick="sendChatMessage('prompt-input')">SEND ▶</button>
             <button class="send-btn stop" id="btn-chat-stop" style="display:none" onclick="stopChatStream()">■ STOP</button>
           </div>
+          <div class="ledger-strip" id="ledger-strip-1"><b class="lk">TODAY'S SAVINGS</b><span>No completed turns yet</span></div>
         </div>
         <div class="status-strip">
           <span id="status-msg" class="toast">CONNECTING · Polling /health &amp; /api/stats</span>
@@ -1888,11 +2039,17 @@ pre.snippet {
               <button class="cb-pill" data-cb="MTP_COLLAPSE" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>MTP_COLLAPSE OK</button>
               <button class="cb-pill" data-cb="LOOP_WARN" onclick="toggleCircuitBreaker(this)"><span class="led g"></span>LOOP_WARN OK</button>
             </div>
+          <div class="ctl-strip" aria-label="live turn intervention">
+            <button class="ctl-btn" id="btn-abort-2" onclick="sendActiveCtl('abort')" disabled title="Abort active turn cleanly">✂ ABORT</button>
+            <button class="ctl-btn think" id="btn-closethink-2" onclick="sendActiveCtl('close-think')" disabled title="Force close [THINK] immediately">⚡ FORCE &lt;/THINK&gt;</button>
+            <button class="ctl-btn autoscroll-btn on" id="btn-autoscroll-2" onclick="toggleAutoScroll()" title="Toggle global CRT auto-scroll">↓ AUTO: ON</button>
+          </div>
           <div class="mode-toggle">
             <button id="m2-btn-mon" class="active" onclick="setM2Mode('monitor')"><span class="led g"></span>LIVE MONITOR (pi)</button>
             <button id="m2-btn-chat" onclick="setM2Mode('chat')">CHAT</button>
           </div>
         </div>
+        <div class="xray-banner" id="xray-banner-2"></div>
 
         <div class="cp-split">
           <!-- Left (~64%): Full-Height Live Pi Stream -->
@@ -1961,6 +2118,21 @@ pre.snippet {
               </div>
             </div>
 
+            <div class="t-card">
+              <div class="t-hd"><span>GPU SILICON</span><span id="m2-gpu-src" class="muted">DUTY EST</span></div>
+              <div class="gpu-mini-row" style="margin-top:0">
+                <span class="gpu-led-bar" id="gpu-led-2"></span>
+                <b id="m2-gpu-util">0%</b>
+                <span style="margin-left:auto;color:#c9d8d2" id="m2-gpu-clk">— / — MHz</span>
+              </div>
+              <div class="kv-grid">
+                <div class="kv-item"><span class="kv-k">POWER</span><span class="kv-v a" id="m2-gpu-pwr">— W</span></div>
+                <div class="kv-item"><span class="kv-k">FAN</span><span class="kv-v" id="m2-gpu-fan">— %</span></div>
+                <div class="kv-item"><span class="kv-k">EDGE / HOT</span><span class="kv-v" id="m2-gpu-temp">— / — °C</span></div>
+                <div class="kv-item"><span class="kv-k">VRAM TEMP</span><span class="kv-v" id="m2-gpu-vramt">— °C</span></div>
+              </div>
+            </div>
+
             <div class="t-card" style="flex:1">
               <div class="t-hd"><span>LIVE AUTO-ROUTER TRACE</span><span id="m2-trace-seq">LIVE</span></div>
               <div class="route-log" id="route-log">
@@ -1984,6 +2156,7 @@ pre.snippet {
           <button class="send-btn" id="m2-chat-send" onclick="sendChatMessage('m2-chat-in')">SEND ▶</button>
           <button class="send-btn stop" id="m2-chat-stop" style="display:none" onclick="stopChatStream()">■ STOP</button>
         </div>
+        <div class="ledger-strip" id="ledger-strip-2"><b class="lk">TODAY'S SAVINGS</b><span>No completed turns yet</span></div>
       </div>
       <div class="status-strip">
         <span class="toast" id="m2-toast">2ND-MONITOR MODE ACTIVE · Watching pi session #42 · URL: ?mode=monitor2</span>
@@ -2437,14 +2610,24 @@ pre.snippet {
         </div>
         <div class="wb-well bevel-in">
           <div class="cfg-row">
-            <div class="cfg-lbl">Default Effort<small>Per-request overrideable via API</small></div>
+            <div class="cfg-lbl">Default Effort<small>Live server default (/api/config)</small></div>
             <div class="cfg-ctrl">
               <div class="seg-select amber" id="effort-sel">
-                <button onclick="pickSeg(this,'Effort')">NONE</button>
-                <button onclick="pickSeg(this,'Effort')">LOW</button>
-                <button class="active" onclick="pickSeg(this,'Effort')">HIGH</button>
-                <button onclick="pickSeg(this,'Effort')">MAX</button>
-                <button onclick="pickSeg(this,'Effort')">PERSIST</button>
+                <button data-effort="none" onclick="setLiveEffort('none')">NONE</button>
+                <button data-effort="low" onclick="setLiveEffort('low')">LOW</button>
+                <button data-effort="high" class="active" onclick="setLiveEffort('high')">HIGH</button>
+                <button data-effort="max" onclick="setLiveEffort('max')">MAX</button>
+                <button data-effort="persistent" onclick="setLiveEffort('persistent')">PERSIST</button>
+              </div>
+            </div>
+          </div>
+          <div class="cfg-row">
+            <div class="cfg-lbl">Effort Switch Mode<small>Live cache behavior on mid-chat changes</small></div>
+            <div class="cfg-ctrl">
+              <div class="seg-select" id="effort-mode-sel">
+                <button data-emode="exact" class="active" onclick="setEffortSwitchMode('exact')">EXACT</button>
+                <button data-emode="append" onclick="setEffortSwitchMode('append')">APPEND</button>
+                <button data-emode="cap" onclick="setEffortSwitchMode('cap')">CAP</button>
               </div>
             </div>
           </div>
@@ -2510,10 +2693,14 @@ pre.snippet {
         </div>
         <div class="wb-well bevel-in">
           <div class="cfg-row">
-            <div class="cfg-lbl">Turbo Mode<small>Active server drafter (read-only from /api/stats)</small></div>
+            <div class="cfg-lbl">Turbo Mode<small>Live drafter tier (POST /api/config)</small></div>
             <div class="cfg-ctrl">
-              <span class="ro-chip">drafter: <b class="g" id="set-turbo-ro">—</b></span>
-              <span class="ro-chip">BOOT CONFIG</span>
+              <div class="seg-select green" id="cfg-turbo-sel">
+                <button data-turbo="0" onclick="setLiveTurbo(0)">T0 M=1</button>
+                <button data-turbo="1" onclick="setLiveTurbo(1)">T1 FastMTP</button>
+                <button data-turbo="2" class="active" onclick="setLiveTurbo(2)">T2 +clm</button>
+              </div>
+              <span class="ro-chip">active: <b class="g" id="set-turbo-ro">—</b></span>
             </div>
           </div>
           <div class="cfg-row">
@@ -2525,10 +2712,20 @@ pre.snippet {
             </div>
           </div>
           <div class="cfg-row">
-            <div class="cfg-lbl">EVICT Planner<small>Read-only boot env flag (MEGASLOT_EVICT_PLANNER)</small></div>
-            <div class="cfg-ctrl">
-              <span class="ro-chip">MODE: <b>BOOT FLAG</b></span>
-              <span class="ro-chip">watermark: <b>0.92</b></span>
+            <div class="cfg-lbl">EVICT &amp; .clm Live<small>Runtime switches (POST /api/config)</small></div>
+            <div class="cfg-ctrl" style="gap:6px">
+              <button class="toggle-sw" id="cfg-evict-btn" onclick="toggleLiveCfgBool('evict')">
+                <span class="tsw-track on" id="cfg-evict-track"><span class="tsw-knob"></span></span>
+                <span>EVICT</span>
+              </button>
+              <button class="toggle-sw" id="cfg-clm-spec-btn" onclick="toggleLiveCfgBool('clm_spec')">
+                <span class="tsw-track on" id="cfg-clm-spec-track"><span class="tsw-knob"></span></span>
+                <span>clm_spec</span>
+              </button>
+              <button class="toggle-sw" id="cfg-clm-autosave-btn" onclick="toggleLiveCfgBool('clm_autosave')">
+                <span class="tsw-track on" id="cfg-clm-autosave-track"><span class="tsw-knob"></span></span>
+                <span>autosave</span>
+              </button>
             </div>
           </div>
           <div class="cfg-row">
@@ -2576,10 +2773,30 @@ pre.snippet {
             </div>
           </div>
           <div class="cfg-row">
-            <div class="cfg-lbl">--living-core-dir<small>Living Core status (read-only boot flag)</small></div>
+            <div class="cfg-lbl">Pinned Slot-2 Adapter<small>Under turn gate (HTTP 409 if busy)</small></div>
             <div class="cfg-ctrl">
-              <input class="retro-input" id="set-lc-dir" style="width:230px" readonly value="data/living_core">
+              <select class="cfg-live-sel" id="cfg-pinned-lora" onchange="setPinnedLoraLive(this.value)">
+                <option value="">(none / auto)</option>
+              </select>
+            </div>
+          </div>
+          <div class="cfg-row">
+            <div class="cfg-lbl">SSD Cache Limit<small id="cfg-spill-path">Path: (boot flag)</small></div>
+            <div class="cfg-ctrl" style="flex-direction:column;align-items:flex-end;gap:2px">
+              <div style="display:flex;align-items:center;gap:5px">
+                <input class="retro-input" id="cfg-spill-limit" type="number" min="1" max="16384" style="width:62px" value="100" oninput="previewSpillLimitLive()">
+                <span style="font-size:8px;color:#b7c6c0">GiB</span>
+                <button class="snes-btn primary-b" id="cfg-spill-apply" style="padding:2px 7px;font-size:7.5px" onclick="applySpillLimitLive()">APPLY</button>
+              </div>
+              <div class="spill-preview-txt" id="cfg-spill-preview">SSD spill disabled or awaiting /api/config</div>
+            </div>
+          </div>
+          <div class="cfg-row">
+            <div class="cfg-lbl">--living-core-dir<small>One-way read-only lock (false → true only)</small></div>
+            <div class="cfg-ctrl">
+              <input class="retro-input" id="set-lc-dir" style="width:170px" readonly value="data/living_core">
               <span class="ro-chip" id="set-lc-mode"><b>R/W</b></span>
+              <button class="snes-btn lock-btn" id="cfg-lc-ro-btn" onclick="lockLivingCoreReadonly()">LOCK RO</button>
             </div>
           </div>
           <div class="cfg-row">
@@ -2783,6 +3000,17 @@ let liveStats = null;
 let liveClm = null;
 let liveSession = null;
 let liveLiving = null;
+let liveConfig = null;
+let liveLedger = null;
+let liveGpu = null;
+let activeTurnSeq = 0;
+let sseAbort = null;
+let sseEs = null;
+let sseRetryTimer = null;
+let sseConnected = false;
+let lastSeqCursor = 0;
+let lastTraceCursor = 0;
+let spillPreviewTimer = null;
 let pollTimer = null;
 let lastPollMs = 0;
 let peakTps = 0;
@@ -2875,18 +3103,134 @@ let lcToastHoldUntil = 0;
 let setToastHoldUntil = 0;
 const openThinkKeys = new Set();
 const closedThinkKeys = new Set();
+const expandedBlockKeys = new Set();
+let autoScroll = true;
+try {
+  const savedAs = localStorage.getItem('ms_autoscroll');
+  if (savedAs === '0') autoScroll = false;
+} catch (_) {}
+let autoScrollPaused = false;
+
+function countTextLines(txt) {
+  if (!txt) return 0;
+  return String(txt).split('\n').length;
+}
+function isBlockExpanded(bkey) {
+  return expandedBlockKeys.has(bkey);
+}
+function renderAutoScrollButtons() {
+  const cls = !autoScroll ? 'off' : (autoScrollPaused ? 'paused' : 'on');
+  const txt = !autoScroll ? '↓ AUTO: OFF' : (autoScrollPaused ? '↓ PAUSED' : '↓ AUTO: ON');
+  const tip = !autoScroll
+    ? 'Auto-scroll OFF (click to enable and jump to bottom)'
+    : (autoScrollPaused ? 'Auto-scroll paused (scrolled up — click to jump to bottom and resume)' : 'Auto-scroll ON (click to disable)');
+  ['btn-autoscroll-1', 'btn-autoscroll-2'].forEach(id => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    b.className = 'ctl-btn autoscroll-btn ' + cls;
+    b.textContent = txt;
+    b.title = tip;
+  });
+}
+function applyAutoScroll(el) {
+  if (!el || !autoScroll || autoScrollPaused || el.clientHeight <= 0) return;
+  el.scrollTop = el.scrollHeight;
+}
+function toggleAutoScroll() {
+  if (autoScroll && autoScrollPaused) {
+    autoScrollPaused = false;
+    try { localStorage.setItem('ms_autoscroll', '1'); } catch (_) {}
+  } else {
+    autoScroll = !autoScroll;
+    autoScrollPaused = false;
+    try { localStorage.setItem('ms_autoscroll', autoScroll ? '1' : '0'); } catch (_) {}
+  }
+  renderAutoScrollButtons();
+  if (autoScroll) {
+    applyAutoScroll(document.getElementById('session-log'));
+    applyAutoScroll(document.getElementById('m2-pi-stream'));
+  }
+}
+function bindAutoScrollListener(el) {
+  if (!el || el.dataset.asBound === '1') return;
+  el.dataset.asBound = '1';
+  el.addEventListener('scroll', () => {
+    if (!autoScroll || el.clientHeight <= 0) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (el.scrollHeight > el.clientHeight + 4 && dist > 36) {
+      if (!autoScrollPaused) { autoScrollPaused = true; renderAutoScrollButtons(); }
+    } else if (autoScrollPaused && dist <= 24) {
+      autoScrollPaused = false;
+      renderAutoScrollButtons();
+    }
+  }, { passive: true });
+}
+function syncBlockTailState(root) {
+  if (!root) return;
+  const btns = new Map();
+  root.querySelectorAll('.blk-toggle-btn[data-bkey]').forEach(btn => btns.set(btn.dataset.bkey, btn));
+  root.querySelectorAll('.blk-tail[data-bkey]').forEach(tail => {
+    const bkey = tail.dataset.bkey;
+    const exp = isBlockExpanded(bkey);
+    tail.classList.toggle('blk-expanded', exp);
+    const btn = btns.get(bkey);
+    if (btn) {
+      const overflows = tail.clientHeight > 0 && (tail.scrollHeight > tail.clientHeight + 2);
+      const showBtn = exp || overflows || btn.dataset.forceShow === '1';
+      btn.style.display = showBtn ? 'inline-flex' : 'none';
+      const lines = Number(tail.dataset.lines || 0);
+      btn.classList.toggle('expanded', exp);
+      btn.textContent = exp ? '[- 3L]' : (lines > 3 ? `[+ EXPAND · ${lines}L]` : '[+ EXPAND]');
+    }
+    if (!exp && tail.clientHeight > 0) {
+      tail.scrollTop = tail.scrollHeight;
+    }
+  });
+}
+function toggleBlockExpand(bkey, detKey) {
+  if (!bkey) return;
+  const nowExp = !expandedBlockKeys.has(bkey);
+  if (nowExp) {
+    expandedBlockKeys.add(bkey);
+    if (detKey) { openThinkKeys.add(detKey); closedThinkKeys.delete(detKey); }
+  } else {
+    expandedBlockKeys.delete(bkey);
+  }
+  document.querySelectorAll('.session-log, .pi-stream').forEach(root => {
+    if (detKey && nowExp) {
+      root.querySelectorAll('details.think-box').forEach(det => {
+        if (det.dataset.tkey === detKey && !det.open) det.open = true;
+      });
+    }
+    syncBlockTailState(root);
+  });
+}
+function bindBlockToggleHandlers(root) {
+  if (!root) return;
+  root.querySelectorAll('.blk-toggle-btn[data-bkey]').forEach(btn => {
+    if (btn.dataset.bkeyBound === '1') return;
+    btn.dataset.bkeyBound = '1';
+    btn.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleBlockExpand(btn.dataset.bkey, btn.dataset.tkey || '');
+    });
+  });
+}
 function bindThinkSummaryHandlers(root) {
   if (!root) return;
   root.querySelectorAll('details.think-box > summary').forEach(sum => {
     if (sum.dataset.thinkBound === '1') return;
     sum.dataset.thinkBound = '1';
-    sum.addEventListener('click', () => {
+    sum.addEventListener('click', ev => {
+      if (ev.target && ev.target.closest && ev.target.closest('.blk-toggle-btn')) return;
       const det = sum.parentElement;
       const key = det && det.dataset ? det.dataset.tkey : '';
       if (!det || !key) return;
       // Click fires before the browser toggles det.open, so !det.open is the user's intended state.
       if (!det.open) { openThinkKeys.add(key); closedThinkKeys.delete(key); }
       else { closedThinkKeys.add(key); openThinkKeys.delete(key); }
+      setTimeout(() => syncBlockTailState(root), 0);
     });
   });
 }
@@ -3123,7 +3467,20 @@ function togglePwr() {
   document.getElementById('core-led').className = pwrOn ? 'led g' : 'led a';
   toast(pwrOn ? 'Core Bay PWR ON' : 'Standby visual toggle only — engine stays warm in VRAM', 5000);
 }
-function togglePin() { slot2Pinned = !slot2Pinned; renderAll(); }
+function togglePin() {
+  if (demoMode) { slot2Pinned = !slot2Pinned; renderAll(); return; }
+  const loras = (liveStats && Array.isArray(liveStats.runtime_loras)) ? liveStats.runtime_loras : [];
+  const activeLora = (liveStats && liveStats.active_lora) || '';
+  const curPin = (liveConfig && liveConfig.config && liveConfig.config.pinned_lora) || '';
+  if (curPin) {
+    postLiveConfig({ pinned_lora: '' }, 'pinned=none');
+    return;
+  }
+  const standby = loras.filter(n => n !== activeLora);
+  const target = standby[0] || loras[0] || '';
+  if (!target) { setToast('No runtime LoRAs loaded to pin', 4000); return; }
+  postLiveConfig({ pinned_lora: target }, 'pinned=' + target);
+}
 function toggleCircuitBreaker(el) {
   if (!el) return;
   const name = el.dataset.cb || '';
@@ -3156,26 +3513,40 @@ function setM2Mode(m) {
   renderSessionViews();
 }
 
-// ---------- Live API Polling ----------
-async function fetchJson(url) {
-  const r = await fetch(url, { headers: authHeaders(), cache: 'no-store' });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  return r.json();
+// ---------- Unified /api/ui-snapshot + Capped SSE Transport ----------
+function mergeLiveSession(nextLs) {
+  if (!nextLs || typeof nextLs !== 'object') return;
+  if (!liveSession || lastSeqCursor === 0) {
+    liveSession = nextLs;
+  } else {
+    const prevTurns = Array.isArray(liveSession.turns) ? liveSession.turns : [];
+    const newTurns = Array.isArray(nextLs.turns) ? nextLs.turns : [];
+    const bySeq = new Map();
+    prevTurns.forEach(t => bySeq.set(t.seq, t));
+    newTurns.forEach(t => bySeq.set(t.seq, t));
+    const mergedTurns = Array.from(bySeq.values()).sort((a, b) => b.seq - a.seq).slice(0, 16);
+
+    const prevTr = Array.isArray(liveSession.router_trace) ? liveSession.router_trace : [];
+    const newTr = Array.isArray(nextLs.router_trace) ? nextLs.router_trace : [];
+    const trSeen = new Set();
+    const mergedTr = [];
+    for (const r of newTr.concat(prevTr)) {
+      if (trSeen.has(r.seq)) continue;
+      trSeen.add(r.seq);
+      mergedTr.push(r);
+      if (mergedTr.length >= 48) break;
+    }
+    liveSession = Object.assign({}, nextLs, { turns: mergedTurns, router_trace: mergedTr });
+  }
+  if (typeof nextLs.latest_seq === 'number') lastSeqCursor = Math.max(lastSeqCursor, nextLs.latest_seq);
+  if (typeof nextLs.latest_trace_seq === 'number') lastTraceCursor = Math.max(lastTraceCursor, nextLs.latest_trace_seq);
 }
 
-async function pollOnce() {
-  if (document.hidden) { schedulePoll(1500); return; }
-  lastPollMs = Date.now();
-  const [hRes, sRes, cRes, lsRes, lcRes] = await Promise.allSettled([
-    fetchJson('/health'),
-    fetchJson('/api/stats'),
-    fetchJson('/v1/clm/stats'),
-    fetchJson('/api/live-session'),
-    fetchJson('/v1/living-core/status')
-  ]);
-  if (hRes.status === 'fulfilled') liveHealth = hRes.value;
-  if (sRes.status === 'fulfilled') {
-    liveStats = sRes.value;
+function applyUiSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return;
+  if (snap.health) liveHealth = snap.health;
+  if (snap.stats) {
+    liveStats = snap.stats;
     const act = liveStats.active || {};
     const spd = Number(act.live_decode_tps || 0);
     if (spd > 0) {
@@ -3190,10 +3561,13 @@ async function pollOnce() {
       });
     }
   }
-  if (cRes.status === 'fulfilled') liveClm = cRes.value;
-  if (lsRes.status === 'fulfilled') liveSession = lsRes.value;
-  if (lcRes.status === 'fulfilled') {
-    liveLiving = lcRes.value;
+  if (snap.clm_stats) liveClm = snap.clm_stats;
+  if (snap.live_session) mergeLiveSession(snap.live_session);
+  if (snap.config) liveConfig = snap.config;
+  if (snap.ledger) liveLedger = snap.ledger;
+  if (snap.gpu_telemetry) liveGpu = snap.gpu_telemetry;
+  if (snap.living_core_summary) {
+    liveLiving = snap.living_core_summary;
     const tl = liveLiving && liveLiving.training_live_status;
     if (tl && !userPickedTarget && !demoMode) {
       if (tl.backend === 'colab_g4' || tl.backend === 'ssh_remote') {
@@ -3206,8 +3580,16 @@ async function pollOnce() {
       }
     }
   }
+  if (typeof snap.active_turn_seq === 'number') {
+    activeTurnSeq = snap.active_turn_seq;
+  } else if (snap.stats && typeof snap.stats.active_turn_seq === 'number') {
+    activeTurnSeq = snap.stats.active_turn_seq;
+  } else if (liveSession && liveSession.current && liveSession.current.active) {
+    activeTurnSeq = Number(liveSession.current.seq || 0);
+  } else {
+    activeTurnSeq = 0;
+  }
 
-  // Update health chips in Settings
   const setChip = (id, ledId, ok, txt) => {
     const c = document.getElementById(id), l = document.getElementById(ledId);
     if (!c || !l) return;
@@ -3215,16 +3597,112 @@ async function pollOnce() {
     l.className = 'led ' + (ok ? 'g' : 'r');
     c.lastChild.textContent = txt;
   };
-  setChip('set-health-chip', 'set-health-led', hRes.status === 'fulfilled',
-    hRes.status === 'fulfilled' ? '/health 200 OK' : '/health ERR');
-  setChip('set-stats-chip', 'set-stats-led', sRes.status === 'fulfilled',
-    sRes.status === 'fulfilled' ? '/api/stats 200 OK' : '/api/stats ERR');
-  setChip('set-lc-chip', 'set-lc-led', lcRes.status === 'fulfilled',
-    lcRes.status === 'fulfilled' ? '/v1/living-core OK' : '/v1/living-core —');
-
+  setChip('set-health-chip', 'set-health-led', !!liveHealth, liveHealth ? '/health 200 OK' : '/health ERR');
+  setChip('set-stats-chip', 'set-stats-led', !!liveStats, liveStats ? '/api/stats 200 OK' : '/api/stats ERR');
+  setChip('set-lc-chip', 'set-lc-led', !!liveLiving, liveLiving ? '/v1/living-core OK' : '/v1/living-core —');
   renderAll();
-  const isBusy = !!(liveStats && liveStats.busy) || !!(liveSession && liveSession.active) || chatStreaming;
-  schedulePoll(isBusy ? 400 : 1200);
+}
+
+function disconnectSse() {
+  sseConnected = false;
+  if (sseEs) { try { sseEs.close(); } catch (_) {} sseEs = null; }
+  if (sseAbort) { try { sseAbort.abort(); } catch (_) {} sseAbort = null; }
+}
+
+function scheduleSseRetry() {
+  if (sseRetryTimer) clearTimeout(sseRetryTimer);
+  if (document.hidden || demoMode) return;
+  sseRetryTimer = setTimeout(() => { if (!sseConnected && !document.hidden) connectSseStream(); }, 8000);
+}
+
+function connectSseStream() {
+  disconnectSse();
+  if (document.hidden || demoMode) return;
+  const qs = `?since_seq=${lastSeqCursor}&since_trace=${lastTraceCursor}`;
+  const url = '/api/live-session/stream' + qs;
+  if (uiCfg.apiKey) {
+    const ctrl = new AbortController();
+    sseAbort = ctrl;
+    fetch(url, { headers: authHeaders(), signal: ctrl.signal, cache: 'no-store' }).then(async resp => {
+      if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
+      sseConnected = true;
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const blk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLine = blk.split('\n').find(l => l.startsWith('data: '));
+          if (dataLine) {
+            try { applyUiSnapshot(JSON.parse(dataLine.slice(6))); } catch (_) {}
+          }
+        }
+      }
+      throw new Error('SSE closed');
+    }).catch(() => {
+      if (sseAbort === ctrl) sseAbort = null;
+      if (ctrl.signal.aborted) return;
+      sseConnected = false;
+      scheduleSseRetry();
+      schedulePoll(900);
+    });
+    return;
+  }
+  if (typeof EventSource === 'undefined') { schedulePoll(900); return; }
+  const es = new EventSource(url);
+  sseEs = es;
+  es.addEventListener('snapshot', ev => {
+    sseConnected = true;
+    try { applyUiSnapshot(JSON.parse(ev.data)); } catch (_) {}
+  });
+  es.onerror = () => {
+    if (sseEs === es) { try { es.close(); } catch (_) {} sseEs = null; }
+    sseConnected = false;
+    scheduleSseRetry();
+    schedulePoll(900);
+  };
+}
+
+async function fetchJson(url) {
+  const r = await fetch(url, { headers: authHeaders(), cache: 'no-store' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+async function pollOnce() {
+  if (document.hidden) { schedulePoll(1500); return; }
+  lastPollMs = Date.now();
+  try {
+    const snap = await fetchJson(`/api/ui-snapshot?since_seq=${lastSeqCursor}&since_trace=${lastTraceCursor}`);
+    applyUiSnapshot(snap);
+    if (!sseConnected && !demoMode) connectSseStream();
+    const isBusy = !!(liveStats && liveStats.busy) || !!(liveSession && liveSession.active) || chatStreaming;
+    if (!sseConnected) schedulePoll(isBusy ? 450 : 1200);
+    return;
+  } catch (_) {
+    // Graceful fallback for legacy mock servers that only expose individual endpoints.
+    const [hRes, sRes, cRes, lsRes, lcRes] = await Promise.allSettled([
+      fetchJson('/health'),
+      fetchJson('/api/stats'),
+      fetchJson('/v1/clm/stats'),
+      fetchJson('/api/live-session'),
+      fetchJson('/v1/living-core/status')
+    ]);
+    applyUiSnapshot({
+      health: hRes.status === 'fulfilled' ? hRes.value : null,
+      stats: sRes.status === 'fulfilled' ? sRes.value : null,
+      clm_stats: cRes.status === 'fulfilled' ? cRes.value : null,
+      live_session: lsRes.status === 'fulfilled' ? lsRes.value : null,
+      living_core_summary: lcRes.status === 'fulfilled' ? lcRes.value : null
+    });
+    const isBusy = !!(liveStats && liveStats.busy) || !!(liveSession && liveSession.active) || chatStreaming;
+    schedulePoll(isBusy ? 500 : 1400);
+  }
 }
 
 function schedulePoll(ms) {
@@ -3234,6 +3712,138 @@ function schedulePoll(ms) {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && Date.now() - lastPollMs > 800) pollOnce();
 });
+
+// ---------- Live CRT Intervention (Abort / Force Close-Think) ----------
+async function sendActiveCtl(action) {
+  const seq = demoMode ? 42 : activeTurnSeq;
+  if (!seq) {
+    toast('No active turn to control', 3000);
+    return;
+  }
+  if (demoMode) {
+    const msg = action === 'abort' ? 'DEMO: Sent ABORT for turn #42' : 'DEMO: Sent FORCE </THINK> for turn #42';
+    toast(msg, 5000);
+    return;
+  }
+  try {
+    const resp = await fetch('/api/active/' + action, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ turn_seq: seq })
+    });
+    const j = await resp.json().catch(() => ({}));
+    if (resp.status === 409) {
+      toast('Turn already finished (HTTP 409)', 5000);
+    } else if (!resp.ok) {
+      toast(`Control failed (HTTP ${resp.status}): ${j.error || 'error'}`, 5000);
+    } else {
+      toast(action === 'abort' ? `✂ Abort sent for turn #${seq}` : `⚡ Force </THINK> sent for turn #${seq}`, 5000);
+    }
+  } catch (e) {
+    toast('Control error: ' + e.message, 5000);
+  }
+}
+
+function renderActiveCtlAndXray() {
+  const hasActive = demoMode ? true : (activeTurnSeq > 0);
+  ['btn-abort-1','btn-closethink-1','btn-abort-2','btn-closethink-2'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.disabled = !hasActive;
+  });
+  const xr = demoMode
+    ? { is_bust: false, cause: 'none', banner: '' }
+    : (liveSession && liveSession.prefix_xray);
+  const showBanner = !!(xr && xr.is_bust && xr.banner);
+  ['xray-banner-1','xray-banner-2'].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (showBanner) {
+      const isAlert = liveSession && liveSession.circuit_breakers &&
+        liveSession.circuit_breakers.prefix_bust && liveSession.circuit_breakers.prefix_bust.status === 'alert';
+      el.className = 'xray-banner show' + (isAlert ? '' : ' warn');
+      el.textContent = xr.banner;
+      el.title = xr.banner;
+    } else {
+      el.className = 'xray-banner';
+      el.textContent = '';
+    }
+  });
+}
+
+function ledBar10(pct) {
+  const n = Math.round(Math.max(0, Math.min(100, Number(pct) || 0)) / 10);
+  return Array.from({length: 10}, (_, i) =>
+    `<i class="${i < n ? (i >= 8 ? 'r' : (i >= 6 ? 'a' : 'g')) : ''}"></i>`).join('');
+}
+
+function renderGpuTelemetry() {)MS_UI_4";
+        s += R"MS_UI_5(
+  const g = demoMode
+    ? { available:true, source:'adl_bridge', gpu_name:'RX 7900 XTX', gpu_util_pct:92, mem_util_pct:64, sclk_mhz:2480, mclk_mhz:1250, power_w:318, temp_edge_c:61, temp_hotspot_c:78, temp_vram_c:74, fan_rpm:1840, fan_pct:54, duty_busy_pct:92 }
+    : (liveGpu || { available:false, source:'duty_est', duty_busy_pct:(liveStats && liveStats.busy ? 100 : 0) });
+  const util = g.available ? Number(g.gpu_util_pct || 0) : Number(g.duty_busy_pct || 0);
+  const led1 = document.getElementById('gpu-led-1');
+  const src1 = document.getElementById('gpu-src-1');
+  const main1 = document.getElementById('gpu-main-1');
+  const sub1 = document.getElementById('gpu-sub-1');
+  const isHot = g.available && (Math.max(Number(g.temp_edge_c||0), Number(g.temp_hotspot_c||0)) >= 80 || Number(g.power_w||0) >= 350);
+  if (led1) led1.innerHTML = ledBar10(util);
+  if (src1) {
+    const rawSrc = String(g.source || 'hw');
+    src1.textContent = g.available ? (rawSrc === 'adl_bridge' ? 'ADL' : rawSrc.replace('_bridge','').toUpperCase().slice(0,6)) : 'DUTY';
+    src1.className = 'tag-pill' + (g.available ? '' : ' off');
+  }
+  if (main1) {
+    main1.textContent = g.available
+      ? `${Math.round(util)}% · ${Math.round(g.power_w||0)} W`
+      : `DUTY ${Math.round(util)}%`;
+    main1.className = 'tm-v gpu-main' + (g.available ? (isHot ? ' hot' : '') : ' off');
+  }
+  if (sub1) {
+    const subTxt = g.available
+      ? `${g.sclk_mhz||0} MHz · ${Math.round(g.temp_edge_c||0)}/${Math.round(g.temp_hotspot_c||0)}°C · Fan ${Math.round(g.fan_pct||0)}%`
+      : 'No HW sensor (run win_gpu_telemetry_bridge.py)';
+    sub1.textContent = subTxt;
+    sub1.title = subTxt;
+  }
+  const srcEl = document.getElementById('m2-gpu-src');
+  if (srcEl) {
+    srcEl.textContent = g.available ? String(g.source || 'sensor').toUpperCase() : 'DUTY EST';
+    srcEl.className = g.available ? 'g' : 'muted';
+  }
+  const led2 = document.getElementById('gpu-led-2');
+  if (led2) led2.innerHTML = ledBar10(util);
+  const uEl = document.getElementById('m2-gpu-util');
+  if (uEl) uEl.textContent = Math.round(util) + '%';
+  const clkEl = document.getElementById('m2-gpu-clk');
+  if (clkEl) clkEl.textContent = g.available ? `${g.sclk_mhz||0} / ${g.mclk_mhz||0} MHz` : '— / — MHz';
+  const pwrEl = document.getElementById('m2-gpu-pwr');
+  if (pwrEl) pwrEl.textContent = g.available ? `${Number(g.power_w||0).toFixed(0)} W` : '— W';
+  const fanEl = document.getElementById('m2-gpu-fan');
+  if (fanEl) fanEl.textContent = g.available ? `${Math.round(g.fan_pct||0)}% (${g.fan_rpm||0})` : '— %';
+  const tmpEl = document.getElementById('m2-gpu-temp');
+  if (tmpEl) tmpEl.textContent = g.available ? `${Math.round(g.temp_edge_c||0)} / ${Math.round(g.temp_hotspot_c||0)} °C` : '— / — °C';
+  const vtEl = document.getElementById('m2-gpu-vramt');
+  if (vtEl) vtEl.textContent = g.available && g.temp_vram_c > 0 ? `${Math.round(g.temp_vram_c)} °C` : '— °C';
+}
+
+function renderLedgerStrips() {
+  const lg = demoMode
+    ? { date:'demo', clients:[
+        { client:'pi', turns:42, hit_pct:93.4, s_prefix:412.5, s_spec:186.2 },
+        { client:'claude-code', turns:18, hit_pct:95.1, s_prefix:204.8, s_spec:91.4 }
+      ]}
+    : liveLedger;
+  const rows = (lg && Array.isArray(lg.clients)) ? lg.clients : [];
+  const html = rows.length > 0
+    ? `<b class="lk">TODAY'S SAVINGS</b>` + rows.slice(0, 4).map(r =>
+        `<span class="ledger-pill"><b>${esc(r.client)}</b> ${r.turns}t · ${Number(r.hit_pct||0).toFixed(1)}% hit · pre -${Number(r.s_prefix||0).toFixed(1)}s · dec -${Number(r.s_spec||0).toFixed(1)}s</span>`).join('')
+    : `<b class="lk">TODAY'S SAVINGS</b><span>No completed turns yet today</span>`;
+  ['ledger-strip-1','ledger-strip-2'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.innerHTML !== html) el.innerHTML = html;
+  });
+}
 
 // ---------- Renderers ----------
 function renderCircuitBreakers() {
@@ -3261,10 +3871,13 @@ function renderSlotsAndShelves() {
         id: n, name: n, mb: 0, hits: 0, state: 'STANDBY',
         color: ['#2b8a56','#c63737','#d99a26','#6b4fa0'][i % 4], icon: 'code'
       }));
+  const pinnedName = (!demoMode && liveConfig && liveConfig.config && liveConfig.config.pinned_lora) ? liveConfig.config.pinned_lora : '';
+  if (!demoMode) slot2Pinned = !!pinnedName;
   const slot1Name = demoMode ? 'Pure Thinking' : (activeLora || 'Base Core');
   const slot1Sub = demoMode ? 'Typ S · ~18 MiB BF16 · v4' : (activeLora ? ('active_lora · ' + ((liveStats && liveStats.active_lora_phase) || 'all')) : 'no runtime LoRA');
-  const slot2Name = demoMode ? 'Software + Agentic' : (shelfItems[0] ? shelfItems[0].name : 'Empty / Auto');
-  const slot2Sub = demoMode ? 'Typ S/S+ · 9.2 MiB @ 3b · 0µs' : (shelfItems[0] ? 'standby runtime LoRA' : 'no extra LoRAs');
+  const slot2Target = pinnedName || (shelfItems[0] ? shelfItems[0].name : '');
+  const slot2Name = demoMode ? 'Software + Agentic' : (slot2Target || 'Empty / Auto');
+  const slot2Sub = demoMode ? 'Typ S/S+ · 9.2 MiB @ 3b · 0µs' : (pinnedName ? 'pinned runtime LoRA' : (shelfItems[0] ? 'standby runtime LoRA' : 'no extra LoRAs'));
   const s0On = demoMode && opsdcState.enabled && opsdcState.alpha > 0.001;
   const slot0Html = demoMode
     ? `<div class="slot0-bar ${s0On ? '' : 'off'}" id="slot0-opsdc-bar" onclick="toggleOpsdcSlot0()" title="Slot 0 OPSDC (Typ S · 12.4 MiB BF16 · Reversible α₀ ∈ [0.00, 1.15]) — Concise low thinking (demo preview)">
@@ -3530,13 +4143,28 @@ function renderCoreAndTelemetry() {
   }
 }
 
+function blkToggleHtml(bkey, text, extraCls, detKey) {
+  const lines = countTextLines(text);
+  const exp = isBlockExpanded(bkey);
+  const forceShow = (lines > 3 || String(text || '').length > 260) ? 1 : 0;
+  const lbl = exp ? '[- 3L]' : (lines > 3 ? `[+ EXPAND · ${lines}L]` : '[+ EXPAND]');
+  const disp = (exp || forceShow) ? 'inline-flex' : 'none';
+  return `<button type="button" class="blk-toggle-btn ${extraCls||''} ${exp?'expanded':''}" data-bkey="${esc(bkey)}" ${detKey?`data-tkey="${esc(detKey)}"`:''} data-force-show="${forceShow}" style="display:${disp}">${esc(lbl)}</button>`;
+}
+
 function renderTurnHtml(turn, compact, scope) {
   if (!turn) return '';
   const inc = Array.isArray(turn.incoming_tools) ? turn.incoming_tools : [];
   const tcs = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
   const privacyOff = liveSession && liveSession.capture_text === false;
   const tKey = `${scope}:${turn.seq}`;
+  const prKey = `${turn.seq}:prompt`;
+  const thKey = `${turn.seq}:think`;
+  const anKey = `${turn.seq}:ans`;
   const isOpen = isThinkOpen(tKey, turn.active && turn.phase === 'thinking');
+  const prLines = countTextLines(turn.prompt_preview);
+  const thLines = countTextLines(turn.reasoning);
+  const anLines = countTextLines(turn.content);
   const toolsHtml = inc.length > 0
     ? `<div class="${compact?'tools-strip':'tool-stack'}">${inc.map(t => `<div class="${compact?'tool-pill':'tool-item'}"><span><span class="ok">✓</span> <b>${esc(t.name)}</b> ×${t.count}</span><span class="dim">${fmtTok(t.chars)} ch</span></div>`).join('')}</div>`
     : '';
@@ -3544,11 +4172,11 @@ function renderTurnHtml(turn, compact, scope) {
     ? `<div class="${compact?'tools-strip':'tool-stack'}">${tcs.map(tc => `<div class="${compact?'tool-pill':'tool-item'}"><span><span class="a">→</span> <b>${esc(tc.name)}</b>&nbsp;</span><span class="dim">${esc((tc.args_preview||'').slice(0,80))}</span></div>`).join('')}</div>`
     : '';
   const thinkBlock = turn.reasoning
-    ? `<details class="think-box" data-tkey="${esc(tKey)}" ${isOpen?'open':''}><summary><span class="think-sum-lbl">[THINK] · ${turn.reasoning_tokens||0}t</span><span>▾ TOGGLE</span></summary><div class="think-content">${esc(turn.reasoning)}</div></details>`
+    ? `<details class="think-box" data-tkey="${esc(tKey)}" ${isOpen?'open':''}><summary><span class="think-sum-lbl">[THINK] · ${turn.reasoning_tokens||0}t</span><span class="think-sum-right">${blkToggleHtml(thKey, turn.reasoning, 'think', tKey)}<span>▾ TOGGLE</span></span></summary><div class="think-content"><div class="blk-tail ${isBlockExpanded(thKey)?'blk-expanded':''}" data-bkey="${esc(thKey)}" data-lines="${thLines}">${esc(turn.reasoning)}</div></div></details>`
     : (privacyOff && turn.reasoning_tokens > 0 ? `<div class="msg-head"><span class="a">[THINK] ${turn.reasoning_tokens}t (text stripped: LIVE_MONITOR=0)</span></div>` : '');
   const bodyContent = turn.content
-    ? `<div class="ans-content" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">${esc(turn.content)}${turn.active?'<span class="stream-cursor"></span>':''}</div>`
-    : (turn.active ? '<div class="ans-content ans-placeholder" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">Streaming<span class="stream-cursor"></span></div>' : (privacyOff ? '<div class="ans-content ans-placeholder" style="white-space:pre-wrap;word-break:break-word">(output text hidden by MEGASLOT_UI_LIVE_MONITOR=0)</div>' : '<div class="ans-content" style="white-space:pre-wrap;word-break:break-word"></div>'));
+    ? `<div class="ans-content blk-tail ${isBlockExpanded(anKey)?'blk-expanded':''}" data-bkey="${esc(anKey)}" data-lines="${anLines}" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">${esc(turn.content)}${turn.active?'<span class="stream-cursor"></span>':''}</div>`
+    : (turn.active ? `<div class="ans-content ans-placeholder blk-tail" data-bkey="${esc(anKey)}" data-lines="1" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">Streaming<span class="stream-cursor"></span></div>` : (privacyOff ? `<div class="ans-content ans-placeholder blk-tail" data-bkey="${esc(anKey)}" data-lines="1" style="white-space:pre-wrap;word-break:break-word">(output text hidden by MEGASLOT_UI_LIVE_MONITOR=0)</div>` : `<div class="ans-content blk-tail" data-bkey="${esc(anKey)}" data-lines="0" style="white-space:pre-wrap;word-break:break-word"></div>`));
   const badgeTxt = (turn.active && turn.phase === 'prefill')
     ? `PREFILL · ${Math.round(Number(turn.live_prefill_tps) || 0)} tok/s (${(Number(turn.prefill_pct) || 0).toFixed(0)}%)`
     : `${(turn.phase||'idle').toUpperCase()} · ${(Number(turn.live_decode_tps)||0).toFixed(1)} tok/s`;
@@ -3560,10 +4188,10 @@ function renderTurnHtml(turn, compact, scope) {
       <span><strong>CLIENT:</strong> ${esc(turn.client)} · <strong>ENDPOINT:</strong> ${esc(turn.endpoint)} · <strong>LORA:</strong> <span class="a">${esc(turn.active_lora||'base')}</span></span>
       <span class="live-badge"><span class="led ${turn.active?(turn.phase==='prefill'?'a':'g'):'b'}"></span>${esc(badgeTxt)}</span>
     </div>
-    ${turn.prompt_preview ? `<div class="msg-block"><div class="msg-head"><span style="color:#8ab4f8">${esc(turn.client)} · TASK PROMPT</span><span>#${turn.seq} · ${fmtTok(turn.prompt_tokens)} tok</span></div><div class="msg-body pi-user">${esc(turn.prompt_preview)}</div></div>` : ''}
+    ${turn.prompt_preview ? `<div class="msg-block"><div class="msg-head"><span style="color:#8ab4f8">${esc(turn.client)} · TASK PROMPT</span><span>#${turn.seq} · ${fmtTok(turn.prompt_tokens)} tok</span><span class="msg-head-right">${blkToggleHtml(prKey, turn.prompt_preview, '', '')}</span></div><div class="msg-body pi-user"><div class="blk-tail ${isBlockExpanded(prKey)?'blk-expanded':''}" data-bkey="${esc(prKey)}" data-lines="${prLines}">${esc(turn.prompt_preview)}</div></div></div>` : ''}
     ${toolsHtml}
     <div class="msg-block">
-      <div class="msg-head"><span class="g">${esc(turn.model||'MEGASLOT')}</span><span class="turn-hit-meta">Hit ${Number(turn.prefix_hit_ratio||0).toFixed(1)}%</span><span class="turn-fin-meta">${esc(turn.finish_reason||'')}</span></div>
+      <div class="msg-head"><span class="g">${esc(turn.model||'MEGASLOT')}</span><span class="turn-hit-meta">Hit ${Number(turn.prefix_hit_ratio||0).toFixed(1)}%</span><span class="turn-fin-meta">${esc(turn.finish_reason||'')}</span><span class="msg-head-right">${turn.content?blkToggleHtml(anKey, turn.content, '', ''):''}</span></div>
       <div class="msg-body">${thinkBlock}${bodyContent}</div>
       ${callsHtml}
       <div class="msg-footer"><strong class="turn-spd-meta">${esc(footSpdTxt)}</strong><span>·</span><span class="turn-tok-meta">Think ${turn.reasoning_tokens||0}t · Answer ${turn.answer_tokens||0}t</span><span>·</span><span class="turn-spec-meta">Spec ${Math.min(100, Number(turn.spec_accept_pct)||0).toFixed(1)}%</span></div>
@@ -3574,16 +4202,19 @@ function patchTurnDom(el, turn, compact, scope) {
   if (!el || !turn) return;
   const incLen = Array.isArray(turn.incoming_tools) ? turn.incoming_tools.length : 0;
   const tcLen = Array.isArray(turn.tool_calls) ? turn.tool_calls.length : 0;
+  const hasPrompt = !!turn.prompt_preview;
   const hasThink = !!turn.reasoning;
   const hasContent = !!turn.content;
-  const key = `${scope}:${turn.seq}:${incLen}:${tcLen}:${hasThink?1:0}:${hasContent?1:0}`;
+  const key = `${scope}:${turn.seq}:${incLen}:${tcLen}:${hasPrompt?1:0}:${hasThink?1:0}:${hasContent?1:0}`;
   if (el.dataset.turnKey !== key) {
     el.innerHTML = renderTurnHtml(turn, compact, scope);
     bindThinkSummaryHandlers(el);
+    bindBlockToggleHandlers(el);
+    syncBlockTailState(el);
     el.dataset.turnKey = key;
     return;
   }
-  // In-place update preserves <details> open state and active text selection across 400ms polls.
+  // In-place update preserves <details> open state, expanded blocks, and active text selection across SSE/poll frames.
   const lb = el.querySelector('.live-badge');
   if (lb) {
     const ledCls = turn.active ? (turn.phase === 'prefill' ? 'a' : 'g') : 'b';
@@ -3594,14 +4225,27 @@ function patchTurnDom(el, turn, compact, scope) {
     if (ledEl && ledEl.className !== 'led ' + ledCls) ledEl.className = 'led ' + ledCls;
     if (lb.lastChild && lb.lastChild.textContent !== nextTxt) lb.lastChild.textContent = nextTxt;
   }
+  const prKey = `${turn.seq}:prompt`;
+  const thKey = `${turn.seq}:think`;
+  const anKey = `${turn.seq}:ans`;
+  el.querySelectorAll('.blk-tail[data-bkey]').forEach(tail => {
+    if (tail.dataset.bkey === prKey && typeof turn.prompt_preview === 'string') {
+      if (tail.textContent !== turn.prompt_preview) tail.textContent = turn.prompt_preview;
+      tail.dataset.lines = String(countTextLines(turn.prompt_preview));
+    }
+  });
   const tSum = el.querySelector('.think-sum-lbl');
   if (tSum) {
     const nextSum = `[THINK] · ${turn.reasoning_tokens||0}t`;
     if (tSum.textContent !== nextSum) tSum.textContent = nextSum;
   }
-  const tBody = el.querySelector('.think-content');
-  if (tBody && typeof turn.reasoning === 'string' && tBody.textContent !== turn.reasoning) {
-    tBody.textContent = turn.reasoning;
+  const tBody = el.querySelector('.think-content .blk-tail') || el.querySelector('.think-content');
+  if (tBody && typeof turn.reasoning === 'string') {
+    if (tBody.textContent !== turn.reasoning) tBody.textContent = turn.reasoning;
+    const thL = countTextLines(turn.reasoning);
+    tBody.dataset.lines = String(thL);
+    const tb = el.querySelector(`.blk-toggle-btn[data-bkey="${thKey}"]`);
+    if (tb) tb.dataset.forceShow = (thL > 3 || turn.reasoning.length > 260) ? '1' : '0';
   }
   const dEl = el.querySelector('details.think-box');
   if (dEl) {
@@ -3635,6 +4279,10 @@ function patchTurnDom(el, turn, compact, scope) {
           if (sc) sc.remove();
         }
       }
+      const anL = countTextLines(turn.content);
+      aEl.dataset.lines = String(anL);
+      const ab = el.querySelector(`.blk-toggle-btn[data-bkey="${anKey}"]`);
+      if (ab) ab.dataset.forceShow = (anL > 3 || turn.content.length > 260) ? '1' : '0';
     } else if (!turn.active) {
       const privacyOff = liveSession && liveSession.capture_text === false;
       const wantTxt = privacyOff ? '(output text hidden by MEGASLOT_UI_LIVE_MONITOR=0)' : '';
@@ -3665,6 +4313,7 @@ function patchTurnDom(el, turn, compact, scope) {
     const spt = `Spec ${Math.min(100, Number(turn.spec_accept_pct)||0).toFixed(1)}%`;
     if (spEl.textContent !== spt) spEl.textContent = spt;
   }
+  syncBlockTailState(el);
 }
 
 function renderChatHtml(scope) {
@@ -3673,12 +4322,17 @@ function renderChatHtml(scope) {
   }
   return chatHistory.map((m, idx) => {
     if (m.role === 'user') {
-      return `<div class="msg-block"><div class="msg-head"><span style="color:#8ab4f8">YOU · megaslot-chat</span></div><div class="msg-body pi-user" style="white-space:pre-wrap">${esc(m.content)}</div></div>`;
+      const pk = `chat-${idx}:prompt`;
+      return `<div class="msg-block"><div class="msg-head"><span style="color:#8ab4f8">YOU · megaslot-chat</span><span class="msg-head-right">${blkToggleHtml(pk, m.content, '', '')}</span></div><div class="msg-body pi-user"><div class="blk-tail ${isBlockExpanded(pk)?'blk-expanded':''}" data-bkey="${esc(pk)}" data-lines="${countTextLines(m.content)}">${esc(m.content)}</div></div></div>`;
     }
     const ck = `${scope}:chat:${idx}`;
+    const thKey = `chat-${idx}:think`;
+    const anKey = `chat-${idx}:ans`;
     const open = isThinkOpen(ck, m.streaming && !m.content);
-    const tb = m.reasoning ? `<details class="think-box" data-tkey="${esc(ck)}" ${open?'open':''}><summary><span>[THINK]</span><span>▾ TOGGLE</span></summary><div class="think-content">${esc(m.reasoning)}</div></details>` : '';
-    return `<div class="msg-block"><div class="msg-head"><span class="g">MEGASLOT</span><span>${esc(m.meta||'')}</span></div><div class="msg-body">${tb}<div style="white-space:pre-wrap">${esc(m.content)}${m.streaming?'<span class="stream-cursor"></span>':''}</div></div></div>`;
+    const tb = m.reasoning
+      ? `<details class="think-box" data-tkey="${esc(ck)}" ${open?'open':''}><summary><span>[THINK]</span><span class="think-sum-right">${blkToggleHtml(thKey, m.reasoning, 'think', ck)}<span>▾ TOGGLE</span></span></summary><div class="think-content"><div class="blk-tail ${isBlockExpanded(thKey)?'blk-expanded':''}" data-bkey="${esc(thKey)}" data-lines="${countTextLines(m.reasoning)}">${esc(m.reasoning)}</div></div></details>`
+      : '';
+    return `<div class="msg-block"><div class="msg-head"><span class="g">MEGASLOT</span><span>${esc(m.meta||'')}</span><span class="msg-head-right">${m.content?blkToggleHtml(anKey, m.content, '', ''):''}</span></div><div class="msg-body">${tb}<div class="ans-content blk-tail ${isBlockExpanded(anKey)?'blk-expanded':''}" data-bkey="${esc(anKey)}" data-lines="${countTextLines(m.content)}" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">${esc(m.content)}${m.streaming?'<span class="stream-cursor"></span>':''}</div></div></div>`;
   }).join('');
 }
 
@@ -3694,6 +4348,8 @@ function renderSessionViews() {
     if (t1.dataset.turnKey !== 'chat' || t1.dataset.chatHtml !== nextChat) {
       t1.innerHTML = nextChat;
       bindThinkSummaryHandlers(t1);
+      bindBlockToggleHandlers(t1);
+      syncBlockTailState(t1);
       t1.dataset.turnKey = 'chat';
       t1.dataset.chatHtml = nextChat;
     }
@@ -3703,6 +4359,7 @@ function renderSessionViews() {
       : 'LIVE MONITOR · READY · WAITING FOR SESSION';
     if (curTurn) patchTurnDom(t1, curTurn, true, 'm1');
   }
+  applyAutoScroll(t1);
 
   const t2 = document.getElementById('m2-pi-stream');
   if (m2Mode === 'chat') {
@@ -3711,6 +4368,8 @@ function renderSessionViews() {
     if (t2.dataset.turnKey !== 'chat' || t2.dataset.chatHtml !== nextChat) {
       t2.innerHTML = nextChat;
       bindThinkSummaryHandlers(t2);
+      bindBlockToggleHandlers(t2);
+      syncBlockTailState(t2);
       t2.dataset.turnKey = 'chat';
       t2.dataset.chatHtml = nextChat;
     }
@@ -3720,6 +4379,7 @@ function renderSessionViews() {
       : '2ND-MONITOR · READY · WAITING FOR SESSION';
     if (curTurn) patchTurnDom(t2, curTurn, false, 'm2');
   }
+  applyAutoScroll(t2);
 }
 
 // ---------- Built-in Streaming SSE Chat ----------
@@ -3735,8 +4395,7 @@ async function sendChatMessage(inputId) {
   document.getElementById('btn-chat-send').style.display = 'none';
   document.getElementById('btn-chat-stop').style.display = '';
   document.getElementById('m2-chat-send').style.display = 'none';
-  document.getElementById('m2-chat-st)MS_UI_4";
-        s += R"MS_UI_5(op').style.display = '';
+  document.getElementById('m2-chat-stop').style.display = '';
   renderSessionViews();
 
   const effort = (document.getElementById('chat-effort') && document.getElementById('chat-effort').value) || '';
@@ -3858,7 +4517,8 @@ function drawDualSparkline(lossArr, klArr) {
   svg.innerHTML = `${grid}<polygon points="${areaPts}" fill="rgba(57,211,83,0.12)"/><polyline points="${lossPts}" fill="none" stroke="#39d353" stroke-width="2.6"/><polyline points="${klPts}" fill="none" stroke="#f2b43b" stroke-width="2.3" stroke-dasharray="6,3.5"/>`;
 }
 
-function renderTab3() {
+function renderTab3() {)MS_UI_5";
+        s += R"MS_UI_6(
   const localOnly = (t3Target === 'local');
   const readonly = !!(liveLiving && liveLiving.readonly);
   const tl = demoMode ? null : (liveLiving && liveLiving.training_live_status);
@@ -3884,14 +4544,24 @@ function renderTab3() {
   document.getElementById('tgt-btn-g4').className = !localOnly ? 'active g4' : '';
   document.getElementById('tgt-hint').textContent = localOnly ? '100% SOVEREIGN · ZERO CLOUD' : 'OPTIONAL ACCELERATOR · ZERO LOCK-IN';
 
-  // Local rig real VRAM readout
+  // Local rig real VRAM + GPU Silicon readout
   const lUsedG = eng.vram_total_mib ? (eng.vram_used_mib/1024) : (demoMode ? 20.97 : 0);
   const lTotG = eng.vram_total_mib ? (eng.vram_total_mib/1024) : (demoMode ? 24.0 : 0);
+  const g3 = demoMode
+    ? { available:true, gpu_util_pct:enginePaused?94:34, temp_edge_c:61, power_w:185, sclk_mhz:2480 }
+    : (liveGpu || { available:false, duty_busy_pct:eng.busy?100:0 });
   document.getElementById('loc-vram-val').textContent = lTotG > 0 ? `${lUsedG.toFixed(2)} / ${lTotG.toFixed(1)} GiB` : '— / — GiB';
   document.getElementById('loc-vram-seg').innerHTML = segHtml(lTotG>0 ? Math.round((lUsedG/lTotG)*12) : 0, 12, enginePaused?'a':'b');
-  document.getElementById('loc-gpu-val').textContent = demoMode ? (enginePaused?'94%':'34%') : (eng.busy ? 'ACTIVE' : 'IDLE');
-  document.getElementById('loc-gpu-seg').innerHTML = segHtml(demoMode ? (enginePaused?11:4) : (eng.busy?9:2), 12, enginePaused?'a':'g');
-  document.getElementById('loc-temp-val').textContent = demoMode ? '61°C · 185 W' : '— °C · — W';
+  if (g3.available) {
+    const gu = Math.round(Number(g3.gpu_util_pct || 0));
+    document.getElementById('loc-gpu-val').textContent = `${gu}% · ${g3.sclk_mhz||0}MHz`;
+    document.getElementById('loc-gpu-seg').innerHTML = segHtml(Math.round((gu/100)*12), 12, enginePaused?'a':'g');
+    document.getElementById('loc-temp-val').textContent = `${Math.round(g3.temp_edge_c||0)}°C · ${Math.round(g3.power_w||0)} W`;
+  } else {
+    document.getElementById('loc-gpu-val').textContent = eng.busy ? 'ACTIVE' : 'IDLE';
+    document.getElementById('loc-gpu-seg').innerHTML = segHtml(eng.busy?9:2, 12, enginePaused?'a':'g');
+    document.getElementById('loc-temp-val').textContent = `DUTY ${Math.round(Number(g3.duty_busy_pct||0))}%`;
+  }
   document.getElementById('loc-mode-sub').textContent = localOnly ? '100% offline · 0 € · 0 CU' : 'Inference active · 0 CU';
   document.getElementById('loc-cpu-val').textContent = demoMode ? '18% · 28.4 GiB' : (eng.prefix_max_slots ? `Ring ${eng.prefix_live_slots}/${eng.prefix_max_slots}` : '—');
   document.getElementById('loc-ram-seg').innerHTML = segHtml(demoMode ? 5 : (eng.prefix_max_slots ? Math.round((eng.prefix_live_slots/eng.prefix_max_slots)*12) : 0), 12, 'b');
@@ -3913,7 +4583,7 @@ function renderTab3() {
     ? [{label:'Math',pass:16,total:16,cls:'on'},{label:'Code',pass:16,total:16,cls:'on'},{label:'DE Prose',pass:16,total:16,cls:'on'},{label:'Abstention',pass:8,total:8,cls:'b-on'},{label:'Control IDs',pass:8,total:8,cls:'b-on'}]
     : (can && Array.isArray(can.domains) ? can.domains : []);
   document.getElementById('canary-bars').innerHTML = CANARY_DOMAINS.length > 0
-    ? CANARY_DOMAINS.map(d => `<div class="dom-row"><span style="color:#d8e5e0">${esc(d.label)}</span><div class="dom-leds">${Array.from({length:16},(_,i)=>i>=d.total?'<div class="dled unused"></div>':`<div class="dled ${i<d.pass?(d.cls||'on'):''}"></div>`).join('')}</div><span style="text-align:right;font-weight:700;color:#5bf578">${d.pass}/${d.total}</span></div>`).join('')
+    ? CANARY_DOMAINS.map(d => `<div class="dom-row"><span style="color:#d8e5e0">${esc(d.label)}</span><div class="dom-leds">${Array.from({length:16},(_,i)=>i>=d.total?'<div class="dled unused"></div>':`<div class="dled ${i<d.pass?(d.cls === 'b-on' ? 'b-on' : 'on'):''}"></div>`).join('')}</div><span style="text-align:right;font-weight:700;color:#5bf578">${d.pass}/${d.total}</span></div>`).join('')
     : '<div style="font-size:7.5px;color:#8fa19b;padding:8px;text-align:center">canary_report.json not yet generated</div>';
 
   // Consolidation + Hybrid-SSM bars
@@ -4075,12 +4745,149 @@ function renderSettings() {
   document.getElementById('set-clm-hot').value = (liveClm && liveClm.clm_path) || '(not set)';
   document.getElementById('set-clm-cold').value = (liveClm && liveClm.clm_cold_path) || '(not set)';
   document.getElementById('set-lc-dir').value = (lc && lc.living_core_dir) || 'data/living_core';
-  document.getElementById('set-lc-mode').innerHTML = `<b>${lc && lc.readonly ? 'READ-ONLY' : 'R/W'}</b>`;
+  const rc = (liveConfig && liveConfig.config) || null;
+  const lcRo = !!((lc && lc.readonly) || (rc && rc.living_core_readonly));
+  document.getElementById('set-lc-mode').innerHTML = `<b>${lcRo ? 'READ-ONLY' : 'R/W'}</b>`;
+  const roBtn = document.getElementById('cfg-lc-ro-btn');
+  if (roBtn) {
+    roBtn.textContent = lcRo ? 'LOCKED (RO)' : 'LOCK RO';
+    roBtn.disabled = lcRo;
+    roBtn.classList.toggle('locked', lcRo);
+  }
+  if (rc) {
+    document.querySelectorAll('#cfg-turbo-sel button').forEach(b => b.classList.toggle('active', Number(b.dataset.turbo) === Number(rc.turbo)));
+    const evTr = document.getElementById('cfg-evict-track');
+    if (evTr) evTr.classList.toggle('on', !!rc.evict);
+    const csTr = document.getElementById('cfg-clm-spec-track');
+    if (csTr) csTr.classList.toggle('on', !!rc.clm_spec);
+    const caTr = document.getElementById('cfg-clm-autosave-track');
+    if (caTr) caTr.classList.toggle('on', !!rc.clm_autosave);
+    document.querySelectorAll('#effort-sel button').forEach(b => b.classList.toggle('active', b.dataset.effort === rc.default_effort));
+    document.querySelectorAll('#effort-mode-sel button').forEach(b => b.classList.toggle('active', b.dataset.emode === rc.effort_switch_mode));
+    const tbVal = Number(rc.think_budget || 0);
+    document.getElementById('budget-val').textContent = tbVal <= 0 ? 'OFF (Unlim.)' : tbVal + 't';
+    document.querySelectorAll('#budget-sel button').forEach(b => {
+      const want = tbVal <= 0 ? 'OFF' : String(tbVal);
+      b.classList.toggle('active', b.textContent.trim() === want);
+    });
+  }
+  const loraSel = document.getElementById('cfg-pinned-lora');
+  if (loraSel && loraSel !== document.activeElement) {
+    const lnames = (s && Array.isArray(s.runtime_loras)) ? s.runtime_loras : [];
+    const curPin = (rc && rc.pinned_lora) || '';
+    const wantOpts = ['<option value="">(none / auto)</option>'].concat(lnames.map(n => `<option value="${esc(n)}">${esc(n)}</option>`)).join('');
+    if (loraSel.innerHTML !== wantOpts) loraSel.innerHTML = wantOpts;
+    loraSel.value = curPin;
+  }
+  const sp = (liveConfig && liveConfig.spill) || null;
+  const spPath = document.getElementById('cfg-spill-path');
+  const spIn = document.getElementById('cfg-spill-limit');
+  const spPrev = document.getElementById('cfg-spill-preview');
+  if (sp && sp.enabled) {
+    if (spPath) spPath.textContent = 'Path: ' + (sp.dir || '(boot flag)');
+    if (spIn && spIn !== document.activeElement && rc && rc.spill_limit_gib > 0) {
+      spIn.value = String(rc.spill_limit_gib);
+    }
+    const usedG = (Number(sp.used_bytes || 0) / (1024*1024*1024)).toFixed(1);
+    const ageD = sp.oldest_unix > 0 ? Math.max(0, Math.round((Date.now()/1000 - sp.oldest_unix) / 86400)) : 0;
+    if (spPrev && !spPrev.dataset.customPreview) {
+      spPrev.textContent = `${usedG} GiB used · ${sp.session_count||0} sessions · oldest ${ageD}d ago`;
+    }
+  } else if (demoMode && spPrev) {
+    if (spPath) spPath.textContent = 'Path: /mnt/nvme/megaslot-cache';
+    if (!spPrev.dataset.customPreview) {
+      spPrev.textContent = '62 GiB used · 14 sessions · oldest 12d ago → 50 GiB would delete 4 sessions (17 GiB)';
+    }
+  }
   document.getElementById('set-uptime-chip').textContent = s ? 'Uptime: ' + fmtUptime(s.uptime_s) : 'Uptime: —';
   const ak = document.getElementById('set-api-key');
   if (ak && ak !== document.activeElement) ak.value = uiCfg.apiKey || '';
   applyUiScale();
   document.getElementById('api-snippet').textContent = buildSnippets()[curSnippet];
+}
+
+async function postLiveConfig(patch, okLabel) {
+  if (demoMode) {
+    if (!liveConfig) liveConfig = { config: { turbo:2, evict:true, clm_spec:true, clm_autosave:true, think_budget:0, default_effort:'high', effort_switch_mode:'exact', spill_limit_gib:100, pinned_lora:'', living_core_readonly:false } };
+    if (patch.living_core_readonly === false && liveConfig.config.living_core_readonly) {
+      setToast('Blocked: living_core_readonly is one-way', 5000);
+      return;
+    }
+    Object.assign(liveConfig.config, patch);
+    setToast('DEMO config updated: ' + (okLabel || JSON.stringify(patch)), 5000);
+    renderSettings();
+    return;
+  }
+  try {
+    const resp = await fetch('/api/config', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(patch)
+    });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok || !j.ok) {
+      setToast(`Config rejected (HTTP ${resp.status}): ${j.error || 'error'}`, 5000);
+      return;
+    }
+    liveConfig = j;
+    const spPrev = document.getElementById('cfg-spill-preview');
+    if (spPrev) delete spPrev.dataset.customPreview;
+    setToast('LIVE config applied: ' + (okLabel || 'OK'), 5000);
+    toast('LIVE config applied: ' + (okLabel || 'OK'), 4000);
+    renderAll();
+  } catch (e) {
+    setToast('Config update error: ' + e.message, 5000);
+  }
+}
+
+function setLiveTurbo(v) { postLiveConfig({ turbo: v }, 'T' + v); }
+function setLiveEffort(ef) { postLiveConfig({ default_effort: ef }, 'effort=' + ef); }
+function setEffortSwitchMode(em) { postLiveConfig({ effort_switch_mode: em }, 'switch=' + em); }
+function setPinnedLoraLive(name) { postLiveConfig({ pinned_lora: name }, 'pinned=' + (name || 'none')); }
+function toggleLiveCfgBool(field) {
+  const cur = liveConfig && liveConfig.config ? !!liveConfig.config[field] : true;
+  const patch = {}; patch[field] = !cur;
+  postLiveConfig(patch, `${field}=${!cur ? 'ON' : 'OFF'}`);
+}
+function lockLivingCoreReadonly() {
+  postLiveConfig({ living_core_readonly: true }, 'living_core_readonly=LOCKED');
+}
+function previewSpillLimitLive() {
+  const inEl = document.getElementById('cfg-spill-limit');
+  const pvEl = document.getElementById('cfg-spill-preview');
+  if (!inEl || !pvEl) return;
+  const lim = Number(inEl.value);
+  if (!(lim >= 1 && lim <= 16384)) {
+    pvEl.dataset.customPreview = '1';
+    pvEl.textContent = 'Enter a limit in [1, 16384] GiB';
+    return;
+  }
+  if (demoMode) {
+    pvEl.dataset.customPreview = '1';
+    pvEl.textContent = lim < 62 ? `62 GiB used · 14 sessions → ${lim} GiB would delete 4 sessions (17 GiB)` : `62 GiB used · 14 sessions → ${lim} GiB keeps all sessions`;
+    return;
+  }
+  if (spillPreviewTimer) clearTimeout(spillPreviewTimer);
+  spillPreviewTimer = setTimeout(async () => {
+    try {
+      const resp = await fetch(`/api/config/spill-preview?limit_gib=${encodeURIComponent(lim)}`, { headers: authHeaders(), cache: 'no-store' });
+      const j = await resp.json().catch(() => ({}));
+      if (!resp.ok || !j.ok) return;
+      const usedG = (Number(j.used_bytes || 0) / (1024*1024*1024)).toFixed(1);
+      const freeG = (Number(j.would_free_bytes || 0) / (1024*1024*1024)).toFixed(1);
+      const ageD = j.oldest_unix > 0 ? Math.max(0, Math.round((Date.now()/1000 - j.oldest_unix) / 86400)) : 0;
+      pvEl.dataset.customPreview = '1';
+      pvEl.textContent = j.enabled
+        ? `${usedG} GiB used · ${j.session_count||0} sessions · oldest ${ageD}d ago → ${lim} GiB would delete ${j.would_delete_sessions||0} sessions (${freeG} GiB)`
+        : 'SSD spill disabled at boot';
+    } catch (_) {}
+  }, 150);
+}
+function applySpillLimitLive() {
+  const inEl = document.getElementById('cfg-spill-limit');
+  const lim = inEl ? Math.round(Number(inEl.value)) : 0;
+  if (!(lim >= 1 && lim <= 16384)) { setToast('Invalid SSD limit GiB', 5000); return; }
+  postLiveConfig({ spill_limit_gib: lim }, `spill=${lim} GiB`);
 }
 function pickSeg(btn, name) {
   btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active'));
@@ -4089,9 +4896,11 @@ function pickSeg(btn, name) {
 }
 function setBudget(val, btn) {
   pickSeg(btn, '--think-budget');
-  uiCfg.thinkBudget = val === 'OFF' ? -1 : parseInt(val, 10);
-  document.getElementById('budget-val').textContent = val === 'OFF' ? 'OFF (Unlim.)' : val + 't';
+  const num = val === 'OFF' ? 0 : parseInt(val, 10);
+  uiCfg.thinkBudget = num <= 0 ? -1 : num;
+  document.getElementById('budget-val').textContent = num <= 0 ? 'OFF (Unlim.)' : num + 't';
   saveCfgLocal();
+  postLiveConfig({ think_budget: num }, 'think_budget=' + (num <= 0 ? 'OFF' : num));
 }
 function setSampling(mode, btn) {
   pickSeg(btn, 'Sampling Preset');
@@ -4120,16 +4929,23 @@ function copySnippet() {
   setToast(`Copied ${curSnippet} snippet for ${window.location.origin}`);
 }
 function saveSettings() {
+  const prevKey = uiCfg.apiKey || '';
   const ak = document.getElementById('set-api-key');
   if (ak) uiCfg.apiKey = ak.value || '';
   saveCfgLocal();
+  if (uiCfg.apiKey !== prevKey && !demoMode) {
+    connectSseStream();
+  }
   setToast('UI settings saved to localStorage');
 }
 
 function renderAll() {
   renderCircuitBreakers();
+  renderActiveCtlAndXray();
   renderSlotsAndShelves();
   renderCoreAndTelemetry();
+  renderGpuTelemetry();
+  renderLedgerStrips();
   renderDecensorSwitch();
   renderOpsdcControls();
   renderSessionViews();
@@ -4151,13 +4967,16 @@ function renderAll() {
   else if (tab === 'living' || hash === 'living') setTab('living');
   else if (tab === 'settings' || hash === 'settings') setTab('settings');
   else setTab('console');
+  bindAutoScrollListener(document.getElementById('session-log'));
+  bindAutoScrollListener(document.getElementById('m2-pi-stream'));
+  renderAutoScrollButtons();
   applyUiScale();
   pollOnce();
 })();
 </script>
 </body>
 </html>
-)MS_UI_5";
+)MS_UI_6";
         return s;
     }();
     return kHtml;

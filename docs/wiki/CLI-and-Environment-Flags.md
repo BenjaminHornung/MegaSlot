@@ -52,8 +52,10 @@ Environment variables accept **`MEGASLOT_*`** as the primary prefix and transpar
 | `--decensor-strength <0..10>` | `1.0` | Global steering scale (override per phase with `--decensor-think-strength` / `--decensor-answer-strength`) |
 | `--lora <dir>` / `--lora-scale <f>` | *(off)* | PEFT LoRA adapter (Qwen4 QSA/Shared-Expert) |
 | `--lora-runtime <name=dir[:scale]>` | *(off)* | NemoChonk phase-gated runtime LoRA registry (`[:phase=all\|think\|answer]`, repeatable) |
+| `--lora-pinned <name>` | *(off)* | Server-level pinned runtime LoRA inherited by untagged requests (`MEGASLOT_LORA_PINNED`) |
 | `--living-core-dir <dir>` | `data/living_core` | Directory for Living Core status JSONs and atomic `pending_action.json` command queue |
 | `--living-core-readonly` | *(off)* | Reject all `POST /v1/living-core/*` actions with HTTP `403` |
+| `--gpu-telemetry-file <path>` | *(auto)* | Explicit Windows/WSL2 ADL2 bridge JSON file path (`MEGASLOT_GPU_TELEMETRY_FILE`) |
 | `--prefill-profile <name>` | `default` | Qwen4 PHOTON preset: `default`, `lossless`, `photon-dsa`, `photon-dsa-fast` |
 | `--max-batch <1..8>` | `1` | Continuous batching slots (Qwen4 / Inkling-2) |
 
@@ -61,7 +63,7 @@ Environment variables accept **`MEGASLOT_*`** as the primary prefix and transpar
 
 ## 4. Key Runtime Environment Variables (`MEGASLOT_*` / `NEFON_*`)
 
-Run `./megaslot-serve` to see active non-default flags printed cleanly at startup (`[settings] 239 MEGASLOT_*/NEFON_* flags registered`).
+Run `./megaslot-serve` to see active non-default flags printed cleanly at startup (`[settings] 251 MEGASLOT_*/NEFON_* flags registered`).
 
 | Variable (`MEGASLOT_*` or `NEFON_*`) | Default | Purpose |
 |---|---|---|
@@ -72,6 +74,16 @@ Run `./megaslot-serve` to see active non-default flags printed cleanly at startu
 | `MEGASLOT_NEMOCHONK_IDX_INT4` | *(auto)* | WHT-128 INT4 DSA indexer quantization (`1` = `1.84×` faster 64K prefill, `-135 MiB` VRAM) |
 | `MEGASLOT_NEMOCHONK_KV_HOST` | *(auto)* | Zero-copy pinned host-mapped DSA KV (`1` auto-enabled for `> 64K` context) |
 | `MEGASLOT_NEMOCHONK_EVICT_PLANNER` | `1` | Enable online `EVICT` cost-based speculative draft planner (supports `k=0` fallback on prose) |
+| `MEGASLOT_DSA_IDX_SYNC_EACH_CHUNK` | `0` | WSL2/DXG: `0` drains once per layer+micro-batch (fast, `40/40` stress PASS); `1` restores legacy per-chunk drain |
+| `MEGASLOT_DSA_IDX_MT4` | `0` | `0` uses two `32`-row WMMA tiles (default, avoids VGPR spill); `1` uses legacy `MAX_MT=4` kernel |
+| `MEGASLOT_DSA_IDX_SPLIT_HIST` | `0` | Separate LDS top-k histogram pass A/B switch. **Default `0` is faster on RX 7900 XTX** (`-68 ms` @ 64K, `-1,544 ms` @ 252K) |
+| `MEGASLOT_GDP_WY_PREFILL` | `0` | Opt-in pure-FP32 chunkwise WY (`BT=16`) GDP-H3 prefill kernel (parity fixed in Sprint B) |
+| `MEGASLOT_PREFIX_DISK_QUEUE_MIB` | `256` | Byte cap (MiB) for deferred background `PrefixDiskSpill` write-through queue (`0` = minimal 6-entry) |
+| `MEGASLOT_EFFORT_SWITCH_MODE` | `exact` | Mid-chat effort switching (`X-MegaSlot-Effort`): **`exact` (default, `4/4` PASS)**, `append` (**opt-in**, `2/4` PASS on `none→high`), or `cap` |
+| `MEGASLOT_DISABLE_SESSION_PARKING` | `0` | `0` enables `ResidentMap + 4× ParkedSession` guest isolation (`3.38×–6.42×` faster return); `1` falls back to cold prefix ring |
+| `MEGASLOT_GUEST_PREEMPT` | `0` | **Disabled pending redesign.** Mid-decode lock-bypass preemption was removed in Sprint C audit fixes after failing bit-exact parity (`3/3` `T1` guest divergence); setting `=1` logs a notice and uses safe `TurnGate::Priority::High` queuing |
+| `MEGASLOT_LORA_PINNED` | *(off)* | Env equivalent of `--lora-pinned` |
+| `MEGASLOT_GPU_TELEMETRY_FILE` | *(auto)* | Env equivalent of `--gpu-telemetry-file` (auto-probes `<living-core-dir>/gpu_telemetry.json` and `/tmp/megaslot_gpu_telemetry.json`) |
 | `MEGASLOT_API_KEY` | *(off)* | Optional Bearer API key enforcing `Authorization: Bearer <key>` on `/v1/*` and `/api/*` (`/health`, `/`, and `/ui` stay public) |
 | `MEGASLOT_ALLOWED_HOSTS` | *(loopback + bind host)* | Comma-separated extra hostnames accepted in HTTP `Host` header (DNS-rebinding guard). On `--host 0.0.0.0` / `::`, any IPv4 or bracketed IPv6 literal `Host` is accepted automatically; add custom LAN/proxy hostnames here |
 | `MEGASLOT_ALLOWED_ORIGINS` | *(loopback + same-origin)* | Comma-separated extra exact browser `Origin` URLs echoed in `Access-Control-Allow-Origin` (same-origin requests matching a validated `Host` header are always allowed) |
@@ -82,19 +94,29 @@ Run `./megaslot-serve` to see active non-default flags printed cleanly at startu
 
 ---
 
-## 5. HTTP Endpoints Summary
+## 5. HTTP Endpoints & Client Headers Summary
 
 | Route | Method | Description |
 | :--- | :---: | :--- |
-| `/` | `GET` | Embedded **4-Tab SNES Studio Console Web UI (`v4`)** (`/?mode=monitor2`, `/?tab=living`, `/?tab=settings`, `/?demo=1`) |
-| `/health` | `GET` | Server readiness, VRAM arena & context metadata (always unauthenticated) |
-| `/api/stats` | `GET` | Live JSON server telemetry (VRAM, prefix cache, speculative stats, runtime LoRAs) |
-| `/api/live-session` | `GET` | Bounded live external-client session stream (`pi`, Claude Code, Cursor) + 4 drift circuit breakers |
-| `/api/decensor` | `GET` / `POST` | Read or live-toggle runtime `--decensor` steering (`enabled`, `think_strength`, `answer_strength`, `strength_scale`) with automatic prefix-cache isolation |
+| `/` | `GET` | Embedded **4-Tab SNES Studio Console Web UI (`v4.1`)** (`/?mode=monitor2`, `/?tab=living`, `/?tab=settings`, `/?demo=1`) |
+| `/health` | `GET` | Server readiness, cached VRAM arena & context metadata (always unauthenticated) |
+| `/api/stats` | `GET` | Live JSON server telemetry (VRAM, prefix cache, speculative stats, runtime LoRAs, `gpu_telemetry`) |
+| `/api/live-session` | `GET` | Bounded live external-client session stream (`pi`, Claude Code, Cursor) + 4 drift circuit breakers + `PREFIX_BUST` X-Ray |
+| `/api/live-session/stream` | `GET` | `10 Hz` coalesced SSE snapshot stream (max **4** concurrent viewers; `5th → 503`; `0` HIP capture errors) |
+| `/api/ui-snapshot` | `GET` | Unified incremental UI snapshot (`?since_seq=&since_trace=`, `-62.5%` to `-69.8%` smaller deltas) |
+| `/api/active/abort`, `/api/active/close-think` | `POST` | Live CRT intervention (`{ "turn_seq": N }`, `73.5 ms` abort / `41.3–43.6 ms` force `</THINK>`, stale turn `409`) |
+| `/api/ledger` | `GET` | Daily Savings Ledger per client (`pi`, `claude-code`, lowercased `X-MegaSlot-Client`) |
+| `/api/config` | `GET` / `POST` | Read or live-update `turbo`, `evict`, `clm_spec`, `clm_autosave`, `think_budget`, `default_effort`, `effort_switch_mode`, `spill_limit_gib`, `pinned_lora`, and one-way `living_core_readonly` |
+| `/api/config/spill-preview` | `GET` | Dry-run SSD whole-session trim preview (`?limit_gib=1..16384`) |
+| `/api/decensor` | `GET` / `POST` | Read or live-toggle runtime `--decensor` steering (`409` when busy) with automatic prefix-cache isolation |
+| `/api/warm` | `POST` | Preemptible cache warm-up (yields in `40.5 ms` with HTTP `409` when a real request arrives) |
 | `/v1/clm/stats` | `GET` | Active `.clm` hot/cold file paths and hit statistics |
+| `/v1/clm/ingest_workspace` | `POST` | Async workspace hunk ingest (`2,048`-tok slices, raw + JSON-escaped, `32,768`-tok cap, `replace=true` on `rev` change) |
 | `/v1/living-core/status` | `GET` | Living Core JSON status aggregator + live engine snapshot |
-| `/v1/living-core/{harvest,train-start,remote-stop,prepare-bundle,rollback}` | `POST` | Validated atomic `pending_action.json` action queue (disabled under `--living-core-readonly`) |
+| `/v1/living-core/{harvest,train-start,remote-stop,prepare-bundle,rollback}` | `POST` | Validated atomic `pending_action.json` action queue (disabled under `--living-core-readonly` / `LOCK RO`) |
 | `/metrics` | `GET` | Prometheus text metrics |
 | `/v1/models` | `GET` | OpenAI-compatible model listing |
 | `/v1/chat/completions` | `POST` | OpenAI Chat Completions API (streaming SSE + non-streaming, `reasoning_effort`, `tools`) |
-| `/v1/messages`, `/v1/messages/count_tokens` | `POST` | Native Anthropic Messages API & exact token counter (drop-in for Claude Code & `pi`) |
+| `/v1/messages`, `/v1/messages/count_tokens` | `POST` | Native Anthropic Messages API (`preserve_thinking=true` default, billing-header stripping, `10 s` SSE keepalive) |
+
+**Useful Request Headers:** `X-MegaSlot-Client` (lowercased in `/api/ledger`), `X-MegaSlot-Workspace` (auto `.clm` scope), `X-MegaSlot-Effort` (response header from `EffortLog`), and `X-MegaSlot-Priority` / `X-Nefon-Priority` (or JSON body `"priority": "high"` to route safely via `TurnGate::Priority::High` queuing ahead of queued Normal/Low requests).

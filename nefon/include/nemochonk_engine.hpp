@@ -273,6 +273,11 @@ public:
         int start_pos = 0,
         const std::function<bool()>& cancel_check = nullptr);
 
+    // Exact reused token count from the most recent eval_prefill() call (Sprint C PrefixXray).
+    int last_prefill_reused() const noexcept { return last_prefill_reused_; }
+    bool last_prefill_ckpt_evicted() const noexcept { return last_prefill_ckpt_evicted_; }
+    std::string pci_bus_id() const { return pci_bus_id_; }
+
     int32_t eval_step(int64_t token, int pos, bool return_logits = true);
 
     int32_t sample_last_logits_gpu(const NemoChonkSampleParams& sp);
@@ -959,6 +964,10 @@ private:
     uint64_t m1_graph_launches_ = 0;
     uint64_t shortcut_overlaps_ = 0;
     uint64_t dsa_prefill_flushes_ = 0;
+    int last_prefill_reused_ = 0;
+    bool last_prefill_ckpt_evicted_ = false;
+    bool last_restore_had_evicted_ = false;
+    std::string pci_bus_id_;
 
     // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs (with fixed-size LRU caches)
     bool use_m1_graphs_ = false;
