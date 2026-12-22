@@ -1050,6 +1050,81 @@ int main() {
         }
     }
 
+    // Parity test for IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S / IQ4_XS INT8 WMMA (q8_in)
+    if (has_fused_moe_wmma()) {
+        const uint32_t iq_types[] = {
+            uint32_t(GgmlType::IQ3_S),
+            uint32_t(GgmlType::IQ3_XXS),
+            uint32_t(GgmlType::IQ2_XXS),
+            uint32_t(GgmlType::IQ2_XS),
+            uint32_t(GgmlType::IQ2_S),
+            uint32_t(GgmlType::IQ4_XS),
+        };
+        const int Mq = 16, Nq = 128, Kq = 512;
+        const int ngq = Kq / 32;
+        std::vector<int8_t> h_xi8(size_t(Mq) * size_t(Kq));
+        std::vector<float> h_xs(size_t(Mq) * size_t(ngq));
+        std::vector<float> h_xf(size_t(Mq) * size_t(Kq));
+        std::uniform_int_distribution<int> i8_dist(-120, 120);
+        for (int m = 0; m < Mq; ++m) {
+            for (int g = 0; g < ngq; ++g) {
+                const float sc = 0.01f * (1.0f + 0.5f * x_dist(rng));
+                h_xs[size_t(m) * size_t(ngq) + size_t(g)] = sc;
+                for (int j = 0; j < 32; ++j) {
+                    const int8_t q = int8_t(i8_dist(rng));
+                    h_xi8[size_t(m) * size_t(Kq) + size_t(g) * 32 + size_t(j)] = q;
+                    h_xf[size_t(m) * size_t(Kq) + size_t(g) * 32 + size_t(j)] = float(q) * sc;
+                }
+            }
+        }
+        int8_t* d_xi8 = nullptr;
+        float *d_xs = nullptr, *d_xf = nullptr, *d_yq = nullptr, *d_yr = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&d_xi8, h_xi8.size()));
+        HF_CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_xf, h_xf.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_yq, size_t(Mq) * size_t(Nq) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_yr, size_t(Mq) * size_t(Nq) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(d_xi8, h_xi8.data(), h_xi8.size(), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_xf, h_xf.data(), h_xf.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (uint32_t t : iq_types) {
+            if (!supports_iq_linear_q8_in(t)) {
+                std::fprintf(stderr, "FAIL: supports_iq_linear_q8_in(%u) returned false\n", t);
+                return 1;
+            }
+            std::vector<uint8_t> h_w;
+            fill_valid_quant_bytes(t, h_w, Nq, Kq, rng);
+            void* d_w = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+            HF_CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+
+            if (!launch_ggml_iq_linear_q8_in(t, d_w, d_xi8, d_xs, d_yq, Mq, Nq, Kq, nullptr)) {
+                std::fprintf(stderr, "FAIL: launch_ggml_iq_linear_q8_in(%u) returned false\n", t);
+                return 1;
+            }
+            launch_ggml_linear(t, d_w, d_xf, d_yr, Mq, Nq, Kq, d_x_bf, d_w_bf, size_t(Nq) * size_t(Kq), d_y_bf, cublas, nullptr);
+            HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> hyq(size_t(Mq) * size_t(Nq)), hyr(size_t(Mq) * size_t(Nq));
+            HF_CUDA_CHECK(cudaMemcpy(hyq.data(), d_yq, hyq.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(hyr.data(), d_yr, hyr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < hyq.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(hyq[i] - hyr[i]));
+            }
+            if (max_diff > 0.05f || !std::isfinite(max_diff)) {
+                std::fprintf(stderr, "FAIL: iq_q8in type=%s max_diff=%.6f\n", ggml_type_name(t), max_diff);
+                return 1;
+            }
+            std::printf("  [PASS] iq_q8in %-8s max_diff=%.6f\n", ggml_type_name(t), max_diff);
+            (void)cudaFree(d_w);
+        }
+        (void)cudaFree(d_xi8); (void)cudaFree(d_xs); (void)cudaFree(d_xf);
+        (void)cudaFree(d_yq); (void)cudaFree(d_yr);
+    }
+
     cublasDestroy(cublas);
     (void)cudaFree(d_x); (void)cudaFree(d_y); (void)cudaFree(d_x_bf); (void)cudaFree(d_w_bf); (void)cudaFree(d_y_bf);
     std::printf("[test_ggml_quants] ALL 19 GGML TYPES + MoE M=1 PASSED!\n");

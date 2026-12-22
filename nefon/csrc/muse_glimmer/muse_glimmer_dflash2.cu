@@ -855,6 +855,10 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
             ggml_q::launch_ggml_q4k_linear_q8_in(target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_,
                                                  d_logits_, B - 1, V, H, stream);
         }
+    } else if (use_q8in && (B - 1) >= 9 && ggml_q::supports_iq_linear_q8_in(target_->output_type())) {
+        launch_mg_rmsnorm_i8(d_x_ + size_t(H), w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, B - 1, H, rms_eps_, stream, ls_mult);
+        ggml_q::launch_ggml_iq_linear_q8_in(target_->output_type(), target_->output_ptr(),
+                                            d_x_i8_, d_x_scale_, d_logits_, B - 1, V, H, stream);
     } else {
         launch_mg_rmsnorm(d_x_ + size_t(H), w_out_norm_, d_x_norm_, B - 1, H, rms_eps_, stream);
         if (ls != 1.0f && ls > 0.0f) {

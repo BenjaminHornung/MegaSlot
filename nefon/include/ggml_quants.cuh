@@ -186,6 +186,13 @@ bool launch_ggml_q4k_linear_q8_in(
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y_f32, int M, int N, int K, cudaStream_t stream);
 
+bool supports_iq_linear_q8_in(uint32_t type);
+
+bool launch_ggml_iq_linear_q8_in(
+    uint32_t type, const void* W_dev,
+    const int8_t* x_i8, const float* x_scale,
+    float* y_f32, int M, int N, int K, cudaStream_t stream);
+
 bool launch_ggml_q4k_pair_q8_in(
     const void* W0_dev, const void* W1_dev,
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
