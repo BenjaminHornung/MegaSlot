@@ -20,16 +20,18 @@ All NemoChonk-95B measurements below ran sequentially and uncontended on a **sin
 
 ### B. 12-Task Uncapped 32K Math & Coding Effort Matrix (`T=0.0`, `max_tokens=32768`)
 
-| Model & Effort (1× 24 GB RX 7900 XTX) | Pass@1 (Coding) | Ø Think Tokens | Med Think | Ø Answer | E2E `tok/s` | **Ø Wall / Task** | **Total Wall (12 Tasks)** |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Official Base `MXFP4` (`low`)** | `12/12` (`6/6`) | `569.7t` | `377.0t` | `213.2t` | `37.6 t/s` | `20.83 s` | `249.9 s` |
-| **`Swift-v5-EXL3` (`low`)** | `11/12` (`6/6`) | `1,374.8t` | `898.5t` | `192.0t` | `188.5 t/s` | **`8.31 s`** (`2.51×` faster) | **`99.8 s`** |
-| **`Swift-v5-EXL3` (`low`, `T=1.0, min_p=0.005`)** | `10/12` (`6/6`) | *(sampled)* | — | — | — | **`4.93 s`** (`4.23×` faster) | **`59.2 s`** |
-| **`Swift-v5-EXL3` (`high`)** | **`12/12` (`6/6`)** | `2,362.2t` | `1,801.5t` | `197.3t` | `188.4 t/s` | **`13.59 s`** | **`163.0 s`** |
-| **`Swift-v5-EXL3` (`max` / `xhigh`)** | `11/12` (`6/6`) | `10,532.5t` | `5,488.0t` | `188.6t` | **`212.8 t/s`** | **`50.38 s`** | **`604.5 s`** |
-| **`Swift-v5-EXL3` (`persistent`, uncapped)** | `11/12` (`6/6`, `0` runaways) | `5,721.5t` (`-22.6%` vs v4) | `6,049.5t` | `212.3t` | `191.0 t/s` | `31.07 s` | `372.8 s` |
+| Model & Effort (1× 24 GB RX 7900 XTX) | Pass@1 (Coding) | Ø Think Tokens | Med Think | Ø Answer | E2E `tok/s` | **Ø Wall / Task** | **Total Wall (12 Tasks)** | **Speedup vs. Base** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Official Base `MXFP4` (`low`)** | `12/12` (`6/6`) | `569.7t` | `377.0t` | `213.2t` | `37.6 t/s` | `20.83 s` | `249.9 s` | `1.00×` |
+| **`Swift-v5-EXL3` (`low`)** | `11/12` (`6/6`) | `1,374.8t` | `898.5t` | `192.0t` | `188.5 t/s` | **`8.31 s`** | **`99.8 s`** | **`2.51× faster`** |
+| **`Swift-v5-EXL3` (`low`, `T=1.0, min_p=0.005`)** | `10/12` (`6/6`) | *(sampled)* | — | — | — | **`4.93 s`** | **`59.2 s`** | **`4.23× faster`** |
+| **Official Base `MXFP4` (`high`)** | `12/12` (`6/6`) | `2,041.8t` | `1,127.0t` | `235.9t` | `27.8 t/s` | `82.08 s` | `985.0 s` *(16.4 min)* | `1.00×` |
+| **`Swift-v5-EXL3` (`high`)** *(Sweet Spot!)* | **`12/12` (`6/6`)** | `2,362.2t` | `1,801.5t` | `197.3t` | **`188.4 t/s`** | **`13.59 s`** | **`163.0 s`** *(2.7 min)* | **`6.04× faster!`** |
+| **Official Base `MXFP4` (`max` / `xhigh`)** | `12/12` (`6/6`) | `6,891.3t` | `2,408.5t` | `224.6t` | `38.0 t/s` | `187.06 s` | `2,244.8 s` *(37.4 min)* | `1.00×` |
+| **`Swift-v5-EXL3` (`max` / `xhigh`)** | `11/12` (`6/6`) | `10,532.5t` | `5,488.0t` | `188.6t` | **`212.8 t/s`** | **`50.38 s`** | **`604.5 s`** *(10.1 min)* | **`3.71× faster!`** |
+| **`Swift-v5-EXL3` (`persistent`, uncapped)** | `11/12` (`6/6`, `0` runaways) | `5,721.5t` (`-22.6%` vs v4) | `6,049.5t` | `212.3t` | `191.0 t/s` | `31.07 s` | `372.8 s` | `-19.5%` wall vs v4 |
 
-> *Honest `low`-effort tradeoff note:* `Swift-v5` currently thinks longer than Official Base on `low` (`1,374.8t` vs. `569.7t`) because Stage 1 tagged all `122` `OpenR1-Math`/`OpenCodeReasoning` `[THINK]` traces under `reasoning_effort="low"`. Even with `2.41×` more thinking tokens, `Swift-v5` finishes `2.51×–4.23×` faster on `low`, achieves **`12/12 (100%)`** on `high` in just **`13.59 s/task`**, and fixes `low` effort bucketing in `Core v6`.
+> *Honest `low`-effort tradeoff note:* `Swift-v5` thinks longer than Official Base on `low` (`1,374.8t` vs. `569.7t`) because Stage 1 tagged all `122` `OpenR1-Math`/`OpenCodeReasoning` `[THINK]` traces under `reasoning_effort="low"`. Even so, `Swift-v5` finishes `2.51×–4.23×` faster on `low`, matches Base's exact **`12/12 (100%)`** on **`high`** **`6.04×` faster** (`2.7 min` vs. `16.4 min`!), and saves **`27.3 min`** on **`max`/`xhigh`** (`3.71×` faster; e.g. `code_alien_order` `32.0 s` vs. `598.1 s` = `18.7×` faster!). Length-bucketed Stage-1 effort tagging (`0t→none`, `1..550t→low`, `551..1800t→high`, `>1800t→max`) is scheduled for `Core v6`.
 
 ---
 
