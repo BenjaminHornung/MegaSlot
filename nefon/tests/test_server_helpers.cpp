@@ -885,7 +885,8 @@ void test_web_ui_telemetry() {
     }
     check(tel.active_json()["phase"] == "idle", "ActiveGuard resets telemetry to idle");
 
-    for (uint64_t i = 1; i <= 40; ++i) {
+    const uint64_t total_recs = LiveTelemetry::kMaxHistory + 8;
+    for (uint64_t i = 1; i <= total_recs; ++i) {
         LiveTelemetry::RequestRecord r;
         r.id = i;
         r.api = (i % 2 == 0) ? "anthropic" : "openai";
@@ -898,7 +899,7 @@ void test_web_ui_telemetry() {
         tel.record_history(std::move(r));
     }
     auto recent = tel.recent_json();
-    check(recent.size() == LiveTelemetry::kMaxHistory && recent[0]["id"] == 40 &&
+    check(recent.size() == LiveTelemetry::kMaxHistory && recent[0]["id"] == total_recs &&
           recent[0]["decode_tps"] == 20.0 && recent[0]["prefill_tps"] == 1000.0,
           "telemetry history ring buffer caps at kMaxHistory with newest-first rates");
 

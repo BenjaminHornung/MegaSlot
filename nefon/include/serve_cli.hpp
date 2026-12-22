@@ -494,13 +494,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--no-web-tools") { opt.scfg.web_fetch_enabled = false; opt.scfg.web_search_enabled = false; }
         else if (a == "--web-search") opt.scfg.web_search_enabled = true;
         else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
+        else if (a == "--ext-tools") opt.scfg.ext_tools_path = next();
         else if (a == "--session-resume" || a == "--persist-cache") opt.ecfg.session_resume = true;
         else if (a == "--memory-dir") opt.scfg.memory_dir = next();
         else if (a == "--memory-acl") opt.scfg.memory_acl = next();
         else if (a == "--memory-acl-strict-chat") opt.scfg.memory_acl_strict_chat = true;
         else if (a == "--max-batch") {
             int mb = std::stoi(next());
-            if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
+            if (mb < 1 || mb > 32) throw std::invalid_argument("--max-batch must be in [1, 32]");
             opt.ecfg.max_batch_slots = mb;
         }
         else if (a == "--kv-cache") {
@@ -558,7 +559,7 @@ inline void print_serve_usage() {
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] [--idle-exit-s <sec>] [--max-queue <N>] [--log-prefix-diff] [--log-format <text|json>] [--session-resume|--persist-cache]\n"
-                "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
+                "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search] [--ext-tools <script>]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"

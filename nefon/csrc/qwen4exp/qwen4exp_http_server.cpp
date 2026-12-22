@@ -732,6 +732,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
         }
     }
     res.prefix_hit = prefix_hit;
+    telemetry_.set_prefix_hit(prefix_hit);
 
     const auto tp0 = std::chrono::steady_clock::now();
     int32_t first_argmax = 0;
@@ -1009,7 +1010,7 @@ void Qwen4ExpHttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled, cfg_.ext_tools_path);
 
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
@@ -1168,7 +1169,8 @@ void Qwen4ExpHttpServer::run() {
                 {"spec_accepted", total_spec_accepted_.load()}
             }},
             {"active", telemetry_.active_json()},
-            {"recent", telemetry_.recent_json()}
+            {"recent", telemetry_.recent_json()},
+            {"history_buckets", telemetry_.history_buckets_json()}
         };
         res.set_content(j.dump(), "application/json");
     });
