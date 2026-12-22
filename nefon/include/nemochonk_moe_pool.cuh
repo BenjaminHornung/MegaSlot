@@ -358,8 +358,8 @@ private:
 
         // EXL3-v5 mixed-BPW per-expert descriptors (used when exl3_mode_ == true)
         std::vector<Exl3ExpertDesc> exl3_experts; // [E]
-        uint16_t exl3_w1_bits_mask = 0;           // bitmask of (1u << w1_bits) present in layer
-        uint16_t exl3_w2_bits_mask = 0;           // bitmask of (1u << w2_bits) present in layer
+        uint64_t exl3_w1_bits_mask = 0;           // bitmask of (1ULL << w1_bits) present in layer
+        uint64_t exl3_w2_bits_mask = 0;           // bitmask of (1ULL << w2_bits) present in layer
     };
 
     struct SlotUpdate {

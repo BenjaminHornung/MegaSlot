@@ -716,7 +716,7 @@ void exl3_transposed_mma_fast_kernel(
     half* __restrict__ y_f16,             // [M, N] if !SPLIT_K_PARTIAL && !OUT_FP32
     int M, int K, int N, int k_grid
 ) {
-    constexpr int TILE_U32 = 8 * K_BITS; // 8 u32 per bit
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS); // 8 u32 per bit
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
 
     const int warp_id = threadIdx.x >> 5;
@@ -1029,7 +1029,7 @@ void exl3_splitk_f32_lds_kernel(
     int M, int K, int N, int k_grid
 ) {
     extern __shared__ half s_x[]; // [M * slice_K] when !PREROT_IN
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
     const int cta_x   = blockIdx.x;
     const int ks      = blockIdx.y;
     const int warp_id = threadIdx.x >> 5;
@@ -1397,8 +1397,13 @@ static inline void exl3_dispatch_bits_verify(int bits, F&& fn) {
         case 3: fn.template operator()<3>(); break;
         case 4: fn.template operator()<4>(); break;
         case 5: fn.template operator()<5>(); break;
+        case 6: fn.template operator()<6>(); break;
         case 8: fn.template operator()<8>(); break;
-        default: fn.template operator()<6>(); break;
+        case 15: fn.template operator()<15>(); break;
+        case 25: fn.template operator()<25>(); break;
+        case 35: fn.template operator()<35>(); break;
+        default:
+            throw std::runtime_error("exl3_dispatch_bits_verify: unsupported EXL3 bit-width code " + std::to_string(bits));
     }
 }
 
@@ -1979,7 +1984,7 @@ void exl3_multi_splitk_6bit_kernel(
     float* __restrict__ partials,       // [k_grid, M, total_N]
     int M, int k_grid
 ) {
-    constexpr int TILE_U32 = 8 * BITS; // 8 u32 per bit
+    constexpr int TILE_U32 = exl3_tile_u32(BITS); // 8 u32 per bit
     const int g_cta = blockIdx.x;
     int p = 0;
     #pragma unroll
@@ -2241,7 +2246,7 @@ void exl3_multi_fused_k1_6bit_wmma_kernel(
     Exl3MultiKernelArgs args,
     int M
 ) {
-    constexpr int TILE_U32 = 8 * BITS; // 8 u32 per bit
+    constexpr int TILE_U32 = exl3_tile_u32(BITS); // 8 u32 per bit
     const int g_blk = blockIdx.x;
     int p = 0;
     #pragma unroll
@@ -2501,7 +2506,7 @@ void exl3_multi_fused_k1_m1_kernel(
     const half* __restrict__ x_rot_all, // [count, K]
     Exl3MultiKernelArgs args
 ) {
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
     const int g_blk = blockIdx.x;
     int p = 0;
     #pragma unroll
@@ -2620,7 +2625,7 @@ void exl3_multi_splitk_f32_lds_kernel(
     int M, int k_grid
 ) {
     extern __shared__ half s_x[]; // [M * slice_K]
-    constexpr int TILE_U32 = 8 * BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const int g_cta = blockIdx.x;
     const int ks    = blockIdx.y;
     int p = 0;
@@ -3302,7 +3307,7 @@ void exl3_lm_head_argmax_stage1_kernel(
     int K, int N,
     int banned_tok = -1
 ) {
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
     const int warp_id = threadIdx.x >> 5; // 0..7
     const int lane_id = threadIdx.x & 31;
@@ -5573,6 +5578,9 @@ __device__ __forceinline__ void mbpw_m1_mma_dispatch(
         case 5: mbpw_m1_mma_loop<5, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
         case 6: mbpw_m1_mma_loop<6, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
         case 8: mbpw_m1_mma_loop<8, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 15: mbpw_m1_mma_loop<15, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 25: mbpw_m1_mma_loop<25, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
+        case 35: mbpw_m1_mma_loop<35, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
         default: mbpw_m1_mma_loop<6, NT, X_SMEM>(tile_ptr, kt_stride, x_ptr0, kt_count, lane, valid_b, m5, m6, d0, d1, d2, d3); break;
     }
 }
@@ -6781,7 +6789,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
     const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(
         xrot_routed + (static_cast<size_t>(is_up) * max_slots + x_slot) * K + (k_start << 4) + k_off0);
 
-    constexpr int TILE_U32 = 8 * BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const size_t trellis_stride = is_up ? up_trellis_stride : gate_trellis_stride;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(
         (is_up ? up_trellis : gate_trellis) + static_cast<size_t>(eid) * trellis_stride);
@@ -7229,7 +7237,7 @@ void moe_down_verify_routed_4bit_splitk_kernel(
     const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(
         interm_routed + static_cast<size_t>(x_slot) * K + (k_start << 4) + k_off0);
 
-    constexpr int TILE_U32 = 8 * BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(
         down_trellis + static_cast<size_t>(eid) * down_trellis_stride);
     const size_t kt_stride = static_cast<size_t>(N_TILES_TOTAL) * TILE_U32;

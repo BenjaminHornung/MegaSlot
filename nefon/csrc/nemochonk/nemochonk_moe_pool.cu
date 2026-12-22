@@ -1538,7 +1538,7 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
     float& acc0,
     float& acc1)
 {
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
     const uint32_t* x_u32 = x_u32_base + (k_start << 3) + (lane & 3);
@@ -1689,7 +1689,7 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
     uint32_t pre_reg0 = 0u,
     uint32_t pre_reg1 = 0u)
 {
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp = trellis_u32 + static_cast<size_t>(nt) * static_cast<size_t>(TILE_U32);
     const uint32_t* xp = s_x_u32 + (lane & 3);
@@ -1831,7 +1831,7 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact(
     uint32_t pre_reg0 = 0u,
     uint32_t pre_reg1 = 0u)
 {
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp = trellis_u32 + static_cast<size_t>(nt) * static_cast<size_t>(TILE_U32);
     int x_off = (lane & 3);
@@ -1971,7 +1971,7 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
         }
     }
 
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp = trellis_u32 + static_cast<size_t>(nt) * static_cast<size_t>(TILE_U32);
     int x_off = (lane & 3);
@@ -2098,7 +2098,7 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_exact(
     float* acc1,
     int x_row_u32 = 0)
 {
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
     const size_t row_u32 = FROM_LDS ? static_cast<size_t>(x_row_u32) : static_cast<size_t>(K_DIM >> 1);
@@ -2317,7 +2317,7 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
     float* acc0_1, float* acc1_1,
     int x_row_u32 = 0)
 {
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp0 = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) * static_cast<size_t>(TILE_U32);
     const size_t row_u32 = FROM_LDS ? static_cast<size_t>(x_row_u32) : static_cast<size_t>(K_DIM >> 1);
@@ -2585,7 +2585,7 @@ __device__ __forceinline__ void nc_exl3_hip_wmma16_tile_loop_1n(
     size_t kb_stride_override = 0ULL)
 {
     if (k_start >= k_end) return;
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
     const int wr  = lane >> 2;
@@ -2938,7 +2938,7 @@ __device__ __forceinline__ void nc_exl3_cuda_mma16_tile_loop_1n(
     size_t kb_stride_override = 0ULL)
 {
     if (k_start >= k_end) return;
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
     const size_t kb_stride_u32 = (kb_stride_override != 0ULL) ? (kb_stride_override >> 1) : (static_cast<size_t>(cnt) * 64ULL);
@@ -3077,6 +3077,9 @@ void nemochonk_exl3_moe_w1_wmma_prefill_kernel(
             case 5: run_b.template operator()<5>(); break;
             case 6: run_b.template operator()<6>(); break;
             case 8: run_b.template operator()<8>(); break;
+            case 15: run_b.template operator()<15>(); break;
+            case 25: run_b.template operator()<25>(); break;
+            case 35: run_b.template operator()<35>(); break;
             default: break;
         }
     }
@@ -3179,6 +3182,9 @@ void nemochonk_exl3_moe_w1_wmma_prefill_kernel(
             case 5: run_b.template operator()<5>(); break;
             case 6: run_b.template operator()<6>(); break;
             case 8: run_b.template operator()<8>(); break;
+            case 15: run_b.template operator()<15>(); break;
+            case 25: run_b.template operator()<25>(); break;
+            case 35: run_b.template operator()<35>(); break;
             default: break;
         }
     }
@@ -3328,6 +3334,9 @@ void nemochonk_exl3_moe_w2_wmma_prefill_kernel(
                 case 5: run_b.template operator()<5>(); break;
                 case 6: run_b.template operator()<6>(); break;
                 case 8: run_b.template operator()<8>(); break;
+                case 15: run_b.template operator()<15>(); break;
+                case 25: run_b.template operator()<25>(); break;
+                case 35: run_b.template operator()<35>(); break;
                 default: break;
             }
         }
@@ -3393,6 +3402,9 @@ void nemochonk_exl3_moe_w2_wmma_prefill_kernel(
                 case 5: run_b.template operator()<5>(); break;
                 case 6: run_b.template operator()<6>(); break;
                 case 8: run_b.template operator()<8>(); break;
+                case 15: run_b.template operator()<15>(); break;
+                case 25: run_b.template operator()<25>(); break;
+                case 35: run_b.template operator()<35>(); break;
                 default: break;
             }
         }
@@ -3596,6 +3608,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
                     case 5: pick_nm.template operator()<5>(); break;
                     case 6: pick_nm.template operator()<6>(); break;
                     case 8: pick_nm.template operator()<8>(); break;
+                    case 15: pick_nm.template operator()<15>(); break;
+                    case 25: pick_nm.template operator()<25>(); break;
+                    case 35: pick_nm.template operator()<35>(); break;
                     default: break;
                 }
             }
@@ -3636,6 +3651,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
                     case 5: pick_nm.template operator()<5>(); break;
                     case 6: pick_nm.template operator()<6>(); break;
                     case 8: pick_nm.template operator()<8>(); break;
+                    case 15: pick_nm.template operator()<15>(); break;
+                    case 25: pick_nm.template operator()<25>(); break;
+                    case 35: pick_nm.template operator()<35>(); break;
                     default: break;
                 }
             }
@@ -3807,6 +3825,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
                     case 5: pick_nm.template operator()<5>(); break;
                     case 6: pick_nm.template operator()<6>(); break;
                     case 8: pick_nm.template operator()<8>(); break;
+                    case 15: pick_nm.template operator()<15>(); break;
+                    case 25: pick_nm.template operator()<25>(); break;
+                    case 35: pick_nm.template operator()<35>(); break;
                     default: break;
                 }
             }
@@ -3849,6 +3870,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
                     case 5: pick_nm.template operator()<5>(); break;
                     case 6: pick_nm.template operator()<6>(); break;
                     case 8: pick_nm.template operator()<8>(); break;
+                    case 15: pick_nm.template operator()<15>(); break;
+                    case 25: pick_nm.template operator()<25>(); break;
+                    case 35: pick_nm.template operator()<35>(); break;
                     default: break;
                 }
             }
@@ -3987,7 +4011,7 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
     }
 }
 
-// BITS_MODE: 2 = 2b only, 3 = 3b only, 23 = {2b,3b} mixed (Aligned-REAM-448), 0 = all {1..8}b.
+// BITS_MODE: 2 = 2b only, 3 = 3b only, 23 = {2b,3b} mixed (Aligned-REAM-448), 0 = all {1..8, 15, 25, 35}b.
 template <int BITS_MODE, bool NT, bool VARA2 = true>
 __global__ __launch_bounds__(256)
 void nemochonk_exl3_moe_w1_fused_m1_kernel(
@@ -4080,6 +4104,9 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
             case 5: nc_exl3_lds_tile_loop_m1<5, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             case 6: nc_exl3_lds_tile_loop_m1<6, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             case 8: nc_exl3_lds_tile_loop_m1<8, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 15: nc_exl3_lds_tile_loop_m1<15, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 25: nc_exl3_lds_tile_loop_m1<25, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 35: nc_exl3_lds_tile_loop_m1<35, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             default: break;
         }
     }
@@ -4225,6 +4252,9 @@ void nemochonk_exl3_moe_w1_fused_uniq1_kernel(
             case 5: nc_exl3_lds_tile_loop_m1<5, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             case 6: nc_exl3_lds_tile_loop_m1<6, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             case 8: nc_exl3_lds_tile_loop_m1<8, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 15: nc_exl3_lds_tile_loop_m1<15, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 25: nc_exl3_lds_tile_loop_m1<25, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 35: nc_exl3_lds_tile_loop_m1<35, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             default: break;
         }
     }
@@ -4393,6 +4423,9 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
                 case 5: nc_exl3_lds_tile_loop_m1<5, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]); break;
                 case 6: nc_exl3_lds_tile_loop_m1<6, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]); break;
                 case 8: nc_exl3_lds_tile_loop_m1<8, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]); break;
+                case 15: nc_exl3_lds_tile_loop_m1<15, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]); break;
+                case 25: nc_exl3_lds_tile_loop_m1<25, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]); break;
+                case 35: nc_exl3_lds_tile_loop_m1<35, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]); break;
                 default: break;
             }
         }
@@ -4415,6 +4448,9 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
             case 5: nc_exl3_lds_tile_loop_grouped<5, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             case 6: nc_exl3_lds_tile_loop_grouped<6, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             case 8: nc_exl3_lds_tile_loop_grouped<8, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 15: nc_exl3_lds_tile_loop_grouped<15, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 25: nc_exl3_lds_tile_loop_grouped<25, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
+            case 35: nc_exl3_lds_tile_loop_grouped<35, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1); break;
             default: break;
         }
     }
@@ -4553,6 +4589,9 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
                             case 5: run_1.template operator()<5>(); break;
                             case 6: run_1.template operator()<6>(); break;
                             case 8: run_1.template operator()<8>(); break;
+                            case 15: run_1.template operator()<15>(); break;
+                            case 25: run_1.template operator()<25>(); break;
+                            case 35: run_1.template operator()<35>(); break;
                             default: break;
                         }
                     }
@@ -4575,6 +4614,9 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
                             case 5: run_g.template operator()<5>(); break;
                             case 6: run_g.template operator()<6>(); break;
                             case 8: run_g.template operator()<8>(); break;
+                            case 15: run_g.template operator()<15>(); break;
+                            case 25: run_g.template operator()<25>(); break;
+                            case 35: run_g.template operator()<35>(); break;
                             default: break;
                         }
                     }
@@ -4634,7 +4676,7 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
     float& acc0_0, float& acc1_0,
     float& acc0_1, float& acc1_1)
 {
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp0 = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) * static_cast<size_t>(TILE_U32);
     const uint32_t* x_u32 = x_u32_base + (k_start << 3) + (lane & 3);
@@ -4868,6 +4910,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
                             case 5: run_1.template operator()<5>(); break;
                             case 6: run_1.template operator()<6>(); break;
                             case 8: run_1.template operator()<8>(); break;
+                            case 15: run_1.template operator()<15>(); break;
+                            case 25: run_1.template operator()<25>(); break;
+                            case 35: run_1.template operator()<35>(); break;
                             default: break;
                         }
                     }
@@ -4891,6 +4936,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
                             case 5: run_g.template operator()<5>(); break;
                             case 6: run_g.template operator()<6>(); break;
                             case 8: run_g.template operator()<8>(); break;
+                            case 15: run_g.template operator()<15>(); break;
+                            case 25: run_g.template operator()<25>(); break;
+                            case 35: run_g.template operator()<35>(); break;
                             default: break;
                         }
                     }
@@ -4995,6 +5043,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_kernel(
                         case 5: run_b.template operator()<5>(); break;
                         case 6: run_b.template operator()<6>(); break;
                         case 8: run_b.template operator()<8>(); break;
+                        case 15: run_b.template operator()<15>(); break;
+                        case 25: run_b.template operator()<25>(); break;
+                        case 35: run_b.template operator()<35>(); break;
                         default: break;
                     }
                 }
@@ -5077,6 +5128,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel(
             case 5: run_b.template operator()<5>(); break;
             case 6: run_b.template operator()<6>(); break;
             case 8: run_b.template operator()<8>(); break;
+            case 15: run_b.template operator()<15>(); break;
+            case 25: run_b.template operator()<25>(); break;
+            case 35: run_b.template operator()<35>(); break;
             default: break;
         }
     }
@@ -5149,6 +5203,9 @@ void nemochonk_exl3_moe_w2_splitk_uniq1_kernel(
             case 5: run_b.template operator()<5>(); break;
             case 6: run_b.template operator()<6>(); break;
             case 8: run_b.template operator()<8>(); break;
+            case 15: run_b.template operator()<15>(); break;
+            case 25: run_b.template operator()<25>(); break;
+            case 35: run_b.template operator()<35>(); break;
             default: break;
         }
     }
@@ -5270,6 +5327,9 @@ void nemochonk_exl3_moe_splitk_kernel(
                             case 5: nc_exl3_splitk_tile_loop<5, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
                             case 6: nc_exl3_splitk_tile_loop<6, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
                             case 8: nc_exl3_splitk_tile_loop<8, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                            case 15: nc_exl3_splitk_tile_loop<15, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                            case 25: nc_exl3_splitk_tile_loop<25, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
+                            case 35: nc_exl3_splitk_tile_loop<35, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1); break;
                             default: break;
                         }
                     }
@@ -8339,9 +8399,9 @@ void NemoChonkMoePool::init_exl3(
     max_ff_dim_ = 0;
 
     auto validate_bits = [](int b, const std::string& key) {
-        if (b != 1 && b != 2 && b != 3 && b != 4 && b != 5 && b != 6 && b != 8) {
+        if (!hf::exl3_is_valid_k_code(b)) {
             throw std::runtime_error(
-                "NemoChonkMoePool(EXL3): unsupported bit width " + std::to_string(b) + " for " + key);
+                "NemoChonkMoePool(EXL3): unsupported bit width code " + std::to_string(b) + " for " + key);
         }
     };
 
@@ -8370,12 +8430,13 @@ void NemoChonkMoePool::init_exl3(
             throw std::runtime_error("NemoChonkMoePool(EXL3): zero experts detected at " + pfx);
         }
 
-        // Auto-detect per-layer FF_l directly from expert 0's w1.trellis shape [L/16, FF_l/16, bits*16].
+        // Auto-detect per-layer FF_l directly from expert 0's w1.trellis shape [L/16, FF_l/16, tile_u16].
         const std::string w1_tk0 = is_pt_split
             ? (pfx + "w1_experts.0.trellis")
             : (pfx + "0.w1.trellis");
         const auto& t1_0 = st.get_info(w1_tk0);
-        if (t1_0.shape.size() != 3 || t1_0.shape[0] != L / 16 || t1_0.shape[1] <= 0 || (t1_0.shape[2] % 16) != 0) {
+        if (t1_0.shape.size() != 3 || t1_0.shape[0] != L / 16 || t1_0.shape[1] <= 0 ||
+            hf::exl3_code_from_tile_u16(static_cast<int>(t1_0.shape[2])) == 0) {
             throw std::runtime_error("NemoChonkMoePool(EXL3): unexpected trellis shape for " + w1_tk0);
         }
         const int FF_l = static_cast<int>(t1_0.shape[1] * 16);
@@ -8417,12 +8478,17 @@ void NemoChonkMoePool::init_exl3(
 
             const std::string w1_tk = w1_pfx + ".trellis";
             const auto& t1 = st.get_info(w1_tk);
-            if (t1.shape.size() != 3 || t1.shape[0] != L / 16 || t1.shape[1] != FF_l / 16 || (t1.shape[2] % 16) != 0) {
+            if (t1.shape.size() != 3 || t1.shape[0] != L / 16 || t1.shape[1] != FF_l / 16) {
                 throw std::runtime_error("NemoChonkMoePool(EXL3): unexpected trellis shape for " + w1_tk);
             }
-            ex.w1_bits = static_cast<int>(t1.shape[2] / 16);
+            ex.w1_bits = hf::exl3_code_from_tile_u16(static_cast<int>(t1.shape[2]));
             validate_bits(ex.w1_bits, w1_tk);
-            ex.w1_trellis_bytes = size_t(L / 16) * size_t(FF_l / 16) * size_t(16 * ex.w1_bits) * sizeof(uint16_t);
+            if (hf::exl3_is_half_bit_code(ex.w1_bits) &&
+                (st.has_tensor(w1_pfx + ".mcg") || st.has_tensor(w1_pfx + ".codebook"))) {
+                throw std::runtime_error(
+                    "NemoChonkMoePool(EXL3): half-bit EXL3 requires mul1 codebook only for " + w1_tk);
+            }
+            ex.w1_trellis_bytes = size_t(L / 16) * size_t(FF_l / 16) * size_t(hf::exl3_tile_bytes(ex.w1_bits));
             if (t1.nbytes < ex.w1_trellis_bytes) {
                 throw std::runtime_error("NemoChonkMoePool(EXL3): truncated trellis for " + w1_tk);
             }
@@ -8438,12 +8504,17 @@ void NemoChonkMoePool::init_exl3(
 
             const std::string w2_tk = w2_pfx + ".trellis";
             const auto& t2 = st.get_info(w2_tk);
-            if (t2.shape.size() != 3 || t2.shape[0] != FF_l / 16 || t2.shape[1] != L / 16 || (t2.shape[2] % 16) != 0) {
+            if (t2.shape.size() != 3 || t2.shape[0] != FF_l / 16 || t2.shape[1] != L / 16) {
                 throw std::runtime_error("NemoChonkMoePool(EXL3): unexpected trellis shape for " + w2_tk);
             }
-            ex.w2_bits = static_cast<int>(t2.shape[2] / 16);
+            ex.w2_bits = hf::exl3_code_from_tile_u16(static_cast<int>(t2.shape[2]));
             validate_bits(ex.w2_bits, w2_tk);
-            ex.w2_trellis_bytes = size_t(FF_l / 16) * size_t(L / 16) * size_t(16 * ex.w2_bits) * sizeof(uint16_t);
+            if (hf::exl3_is_half_bit_code(ex.w2_bits) &&
+                (st.has_tensor(w2_pfx + ".mcg") || st.has_tensor(w2_pfx + ".codebook"))) {
+                throw std::runtime_error(
+                    "NemoChonkMoePool(EXL3): half-bit EXL3 requires mul1 codebook only for " + w2_tk);
+            }
+            ex.w2_trellis_bytes = size_t(FF_l / 16) * size_t(L / 16) * size_t(hf::exl3_tile_bytes(ex.w2_bits));
             if (t2.nbytes < ex.w2_trellis_bytes) {
                 throw std::runtime_error("NemoChonkMoePool(EXL3): truncated trellis for " + w2_tk);
             }
@@ -8462,12 +8533,12 @@ void NemoChonkMoePool::init_exl3(
             ex.vram_bytes = offs.total;
             total_exl3_bytes += ex.vram_bytes;
             {
-                const size_t base_w1_b = size_t(L / 16) * size_t(base_FF / 16) * size_t(16 * ex.w1_bits) * sizeof(uint16_t);
-                const size_t base_w2_b = size_t(base_FF / 16) * size_t(L / 16) * size_t(16 * ex.w2_bits) * sizeof(uint16_t);
+                const size_t base_w1_b = size_t(L / 16) * size_t(base_FF / 16) * size_t(hf::exl3_tile_bytes(ex.w1_bits));
+                const size_t base_w2_b = size_t(base_FF / 16) * size_t(L / 16) * size_t(hf::exl3_tile_bytes(ex.w2_bits));
                 uniform_base_exl3_bytes += compute_exl3_expert_offsets(base_w1_b, base_w2_b, L, base_FF).total;
             }
             exl3_max_expert_bytes_ = std::max(exl3_max_expert_bytes_, ex.vram_bytes);
-            total_bits_weighted_sum += uint64_t(ex.w1_bits + ex.w2_bits) * uint64_t(FF_l);
+            total_bits_weighted_sum += uint64_t(hf::exl3_k2_from_code(ex.w1_bits) + hf::exl3_k2_from_code(ex.w2_bits)) * uint64_t(FF_l);
             total_ff_weight_sum += 2ULL * uint64_t(FF_l);
         }
     }
@@ -8688,8 +8759,8 @@ void NemoChonkMoePool::init_exl3(
                  static_cast<int>((*router_biases_host)[size_t(l)].size()) >= E_l);
             const std::vector<float>* biases_ptr = has_bias ? &(*router_biases_host)[size_t(l)] : nullptr;
             std::sort(order.begin(), order.end(), [&exs, biases_ptr](int a, int b) {
-                const int bits_a = exs[size_t(a)].w1_bits + exs[size_t(a)].w2_bits;
-                const int bits_b = exs[size_t(b)].w1_bits + exs[size_t(b)].w2_bits;
+                const int bits_a = hf::exl3_k2_from_code(exs[size_t(a)].w1_bits) + hf::exl3_k2_from_code(exs[size_t(a)].w2_bits);
+                const int bits_b = hf::exl3_k2_from_code(exs[size_t(b)].w1_bits) + hf::exl3_k2_from_code(exs[size_t(b)].w2_bits);
                 if (bits_a != bits_b) return bits_a > bits_b;
                 if (biases_ptr != nullptr) {
                     const float ba = (*biases_ptr)[size_t(a)];
@@ -8754,8 +8825,8 @@ void NemoChonkMoePool::init_exl3(
                     dev.w2_svh     = ex.w2_gpu.svh;
                     dev.w1_bits    = ex.w1_bits;
                     dev.w2_bits    = ex.w2_bits;
-                    layers_[size_t(l)].exl3_w1_bits_mask |= static_cast<uint16_t>(1u << ex.w1_bits);
-                    layers_[size_t(l)].exl3_w2_bits_mask |= static_cast<uint16_t>(1u << ex.w2_bits);
+                    layers_[size_t(l)].exl3_w1_bits_mask |= hf::exl3_bits_mask_bit(ex.w1_bits);
+                    layers_[size_t(l)].exl3_w2_bits_mask |= hf::exl3_bits_mask_bit(ex.w2_bits);
                 }
             }
         }
@@ -8878,7 +8949,7 @@ void NemoChonkMoePool::init_exl3(
     }
 
     const double avg_bpw = (total_ff_weight_sum > 0)
-        ? (double(total_bits_weighted_sum) / double(total_ff_weight_sum))
+        ? (0.5 * double(total_bits_weighted_sum) / double(total_ff_weight_sum))
         : 0.0;
     if (mtp_total > 0) {
         std::printf(
@@ -8993,8 +9064,11 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
             auto& ex = ld.exl3_experts[size_t(e)];
             ex.w1_bits = w1_bits_per_layer[size_t(l)][size_t(e)];
             ex.w2_bits = w2_bits_per_layer[size_t(l)][size_t(e)];
-            ex.w1_trellis_bytes = (size_t(L) / 16ULL) * (size_t(FF_l) / 16ULL) * size_t(ex.w1_bits) * 16ULL * sizeof(uint16_t);
-            ex.w2_trellis_bytes = (size_t(FF_l) / 16ULL) * (size_t(L) / 16ULL) * size_t(ex.w2_bits) * 16ULL * sizeof(uint16_t);
+            if (!hf::exl3_is_valid_k_code(ex.w1_bits) || !hf::exl3_is_valid_k_code(ex.w2_bits)) {
+                throw std::runtime_error("NemoChonkMoePool::init_exl3_synthetic: unsupported EXL3 bit-width code");
+            }
+            ex.w1_trellis_bytes = (size_t(L) / 16ULL) * (size_t(FF_l) / 16ULL) * size_t(hf::exl3_tile_bytes(ex.w1_bits));
+            ex.w2_trellis_bytes = (size_t(FF_l) / 16ULL) * (size_t(L) / 16ULL) * size_t(hf::exl3_tile_bytes(ex.w2_bits));
             const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
                 ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF_l);
             ex.vram_bytes = align256(offs.total);
@@ -9152,8 +9226,8 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
             dev.w2_svh     = ex.w2_gpu.svh;
             dev.w1_bits    = ex.w1_bits;
             dev.w2_bits    = ex.w2_bits;
-            ld.exl3_w1_bits_mask |= static_cast<uint16_t>(1u << ex.w1_bits);
-            ld.exl3_w2_bits_mask |= static_cast<uint16_t>(1u << ex.w2_bits);
+            ld.exl3_w1_bits_mask |= hf::exl3_bits_mask_bit(ex.w1_bits);
+            ld.exl3_w2_bits_mask |= hf::exl3_bits_mask_bit(ex.w2_bits);
         }
     }
     HF_CUDA_CHECK(cudaMemcpy(
@@ -9292,10 +9366,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const int total_pairs = M * K;
     const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
 
-    auto pick_bits_mode = [](uint16_t mask) noexcept -> int {
-        if (mask == (1u << 2)) return 2;
-        if (mask == (1u << 3)) return 3;
-        if (mask != 0 && (mask & ~((1u << 2) | (1u << 3))) == 0) return 23;
+    auto pick_bits_mode = [](uint64_t mask) noexcept -> int {
+        if (mask == (uint64_t{1} << 2)) return 2;
+        if (mask == (uint64_t{1} << 3)) return 3;
+        if (mask != 0 && (mask & ~((uint64_t{1} << 2) | (uint64_t{1} << 3))) == 0) return 23;
         return 0;
     };
     const int w1_mode = pick_bits_mode(ld.exl3_w1_bits_mask);
@@ -9751,15 +9825,15 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
     const int K = cfg_.moe_top_k;
     const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
 
-    auto pick_bits_mode = [](uint16_t mask) noexcept -> int {
-        if (mask == (1u << 2)) return 2;
-        if (mask == (1u << 3)) return 3;
-        if (mask != 0 && (mask & ~((1u << 2) | (1u << 3))) == 0) return 23;
+    auto pick_bits_mode = [](uint64_t mask) noexcept -> int {
+        if (mask == (uint64_t{1} << 2)) return 2;
+        if (mask == (uint64_t{1} << 3)) return 3;
+        if (mask != 0 && (mask & ~((uint64_t{1} << 2) | (uint64_t{1} << 3))) == 0) return 23;
         return 0;
     };
     const int w1_mode = pick_bits_mode(ld.exl3_w1_bits_mask);
     const int w2_mode = pick_bits_mode(ld.exl3_w2_bits_mask);
-    const int w12_mode = pick_bits_mode(static_cast<uint16_t>(ld.exl3_w1_bits_mask | ld.exl3_w2_bits_mask));
+    const int w12_mode = pick_bits_mode(ld.exl3_w1_bits_mask | ld.exl3_w2_bits_mask);
 
     static const int env_kg2_pf = []() {
         if (const char* s = hf::env::get("NEFON_EXL3_KG2_PREFILL"); s && s[0]) {

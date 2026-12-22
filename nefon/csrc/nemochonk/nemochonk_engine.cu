@@ -1,5 +1,6 @@
 #include "nemochonk_engine.hpp"
 #include "env_compat.hpp"
+#include "exl3_format.hpp"
 #include "nemochonk_kernels.cuh"
 
 #include <algorithm>
@@ -1640,23 +1641,27 @@ MatrixWeight NemoChonkEngine::upload_matrix_auto(
         const auto& ti = st_.get_info(tkey);
         if (ti.shape.size() != 3 ||
             ti.shape[0] != cols / 16 ||
-            ti.shape[1] != rows / 16 ||
-            (ti.shape[2] % 16) != 0) {
+            ti.shape[1] != rows / 16) {
             throw std::runtime_error(
                 "NemoChonkEngine: unexpected EXL3 trellis shape for " + tkey);
         }
-        const int bits = static_cast<int>(ti.shape[2] / 16);
-        if (bits != 1 && bits != 2 && bits != 3 && bits != 4 &&
-            bits != 5 && bits != 6 && bits != 8) {
+        const int bits = hf::exl3_code_from_tile_u16(static_cast<int>(ti.shape[2]));
+        if (!hf::exl3_is_valid_k_code(bits)) {
             throw std::runtime_error(
-                "NemoChonkEngine: unsupported EXL3 bit width " + std::to_string(bits) +
+                "NemoChonkEngine: unsupported EXL3 tile_u16=" + std::to_string(ti.shape[2]) +
                 " for " + tkey);
+        }
+        if (hf::exl3_is_half_bit_code(bits) &&
+            (st_.has_tensor(prefix_no_suffix + ".mcg") ||
+             st_.has_tensor(prefix_no_suffix + ".codebook"))) {
+            throw std::runtime_error(
+                "NemoChonkEngine: half-bit EXL3 requires mul1 codebook only for " + tkey);
         }
         if ((cols & 127) != 0 || (rows & 127) != 0) {
             throw std::runtime_error(
                 "NemoChonkEngine: EXL3 matrix dims must be multiples of 128 for " + tkey);
         }
-        const size_t trellis_elems = size_t(cols / 16) * size_t(rows / 16) * size_t(16 * bits);
+        const size_t trellis_elems = size_t(cols / 16) * size_t(rows / 16) * size_t(hf::exl3_tile_u16(bits));
         const size_t trellis_bytes = trellis_elems * sizeof(uint16_t);
         if (ti.nbytes < trellis_bytes) {
             throw std::runtime_error("NemoChonkEngine: EXL3 trellis size mismatch for " + tkey);

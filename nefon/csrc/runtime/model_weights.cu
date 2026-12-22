@@ -119,10 +119,18 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
     if (tinfo.shape.size() != 3 || tinfo.shape[0] != in_f / 16 || tinfo.shape[1] != out_f / 16) {
         throw std::runtime_error("Unexpected EXL3 trellis shape for " + tkey);
     }
-    w.bits = static_cast<int>(tinfo.shape[2] / 16);
-    if ((tinfo.shape[2] % 16) != 0 ||
-        (w.bits != 1 && w.bits != 2 && w.bits != 3 && w.bits != 4 && w.bits != 5 && w.bits != 6 && w.bits != 8)) {
-        throw std::runtime_error("Unsupported EXL3 bit width " + std::to_string(w.bits) + " for " + tkey);
+    w.bits = exl3_code_from_tile_u16(static_cast<int>(tinfo.shape[2]));
+    if (!exl3_is_valid_k_code(w.bits)) {
+        throw std::runtime_error("Unsupported EXL3 tile_u16=" + std::to_string(tinfo.shape[2]) + " for " + tkey);
+    }
+    if (exl3_is_half_bit_code(w.bits) &&
+        (loader.has_tensor(prefix + ".mcg") || loader.has_tensor(prefix + ".codebook"))) {
+        throw std::runtime_error("Half-bit EXL3 requires mul1 codebook only (rejected non-mul1): " + tkey);
+    }
+    const size_t expected_bytes = static_cast<size_t>(in_f / 16) * static_cast<size_t>(out_f / 16) *
+                                  static_cast<size_t>(exl3_tile_bytes(w.bits));
+    if (tinfo.nbytes < expected_bytes) {
+        throw std::runtime_error("Truncated EXL3 trellis tensor for " + tkey);
     }
 
     uint16_t* d_trellis = arena.alloc_typed<uint16_t>(tinfo.nbytes / 2, tkey.c_str());
@@ -261,14 +269,24 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
         const std::string ep0 = prefix + ".experts.0." + proj + ".trellis";
         const auto& info0 = loader.get_info(ep0);
         if (info0.shape.size() != 3 || info0.shape[0] != static_cast<int64_t>(in_f / 16) ||
-            info0.shape[1] != static_cast<int64_t>(out_f / 16) || (info0.shape[2] % 16) != 0) {
+            info0.shape[1] != static_cast<int64_t>(out_f / 16)) {
             throw std::runtime_error("Unexpected routed EXL3 trellis shape for " + ep0);
         }
-        bits = static_cast<int>(info0.shape[2] / 16);
-        if (bits != 1 && bits != 2 && bits != 3 && bits != 4 && bits != 5 && bits != 6 && bits != 8) {
-            throw std::runtime_error("Unsupported routed EXL3 bit width " + std::to_string(bits) + " for " + ep0);
+        bits = exl3_code_from_tile_u16(static_cast<int>(info0.shape[2]));
+        if (!exl3_is_valid_k_code(bits)) {
+            throw std::runtime_error("Unsupported routed EXL3 tile_u16=" + std::to_string(info0.shape[2]) + " for " + ep0);
+        }
+        if (exl3_is_half_bit_code(bits) &&
+            (loader.has_tensor(prefix + ".experts.0." + proj + ".mcg") ||
+             loader.has_tensor(prefix + ".experts.0." + proj + ".codebook"))) {
+            throw std::runtime_error("Half-bit routed EXL3 requires mul1 codebook only: " + ep0);
         }
         stride = static_cast<size_t>(info0.nbytes / sizeof(uint16_t));
+        const size_t expected_u16 = static_cast<size_t>(in_f / 16) * static_cast<size_t>(out_f / 16) *
+                                    static_cast<size_t>(exl3_tile_u16(bits));
+        if (stride < expected_u16) {
+            throw std::runtime_error("Truncated routed EXL3 trellis for " + ep0);
+        }
     };
     detect_family("gate_proj", H, I, moe.gate_bits, moe.gate_trellis_stride);
     detect_family("up_proj",   H, I, moe.up_bits,   moe.up_trellis_stride);

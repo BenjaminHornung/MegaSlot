@@ -65,7 +65,7 @@ void exl3_prefill_gemm_142t_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B (16B-aligned + ZERO Smem bank conflicts!)
     constexpr int WN_TILES = 8;      // 2 warps along N -> WN = 64 (8 x n8 tiles)
-    constexpr int TILE_U32 = 8 * K_BITS; // 32 (4-bit) or 48 (6-bit)
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS); // 32 (4-bit) or 48 (6-bit)
 
 #if defined(__HIP_PLATFORM_AMD__)
     // 2D L2 cache swizzle: group 4 M-tiles across N-tiles so both x_rot (1 MiB)
@@ -535,7 +535,7 @@ void exl3_prefill_gemm_hip_db_kernel(
     constexpr int BK = 32;
     constexpr int STRIDE_K = BK + 8; // 40 halfs = 80 B (16B aligned, bank-conflict-free)
     constexpr int BM_TILES = BM / 64; // 1 or 2
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
 
     constexpr int GROUP_M = 4;
     const int num_n = gridDim.x;
@@ -883,7 +883,7 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
     constexpr int BN = 128;
     constexpr int BK = 32;
     constexpr int STRIDE_K = BK + 8; // 40 halfs = 80 B (16B aligned, bank-conflict-free)
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
 
     constexpr int GROUP_M = 4;
     const int num_n = gridDim.x;
@@ -1189,7 +1189,7 @@ __device__ __forceinline__ void exl3_wave_bm256_multi_body(
     constexpr int BM = 256;
     constexpr int BN = 128;
     constexpr int BK = 32;
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
 
     const int N_p = args.out_n[p];
     const int bn = (tile_n - args.blk128_off[p]) * BN;
@@ -1452,6 +1452,9 @@ void exl3_prefill_gemm_hip_wave_bm256_multi_mixed_kernel(
         case 4: exl3_wave_bm256_multi_body<4>(args, p, tile_m, tile_n, M, K, s_B); break;
         case 5: exl3_wave_bm256_multi_body<5>(args, p, tile_m, tile_n, M, K, s_B); break;
         case 8: exl3_wave_bm256_multi_body<8>(args, p, tile_m, tile_n, M, K, s_B); break;
+        case 15: exl3_wave_bm256_multi_body<15>(args, p, tile_m, tile_n, M, K, s_B); break;
+        case 25: exl3_wave_bm256_multi_body<25>(args, p, tile_m, tile_n, M, K, s_B); break;
+        case 35: exl3_wave_bm256_multi_body<35>(args, p, tile_m, tile_n, M, K, s_B); break;
         default: exl3_wave_bm256_multi_body<6>(args, p, tile_m, tile_n, M, K, s_B); break;
     }
 }
@@ -1467,7 +1470,7 @@ void exl3_prefill_gemm_hip_db_bm256_multi_kernel(
     constexpr int BN = 128;
     constexpr int BK = 32;
     constexpr int STRIDE_K = BK + 8;
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
 
     constexpr int GROUP_M = 4;
     const int num_n = gridDim.x;
@@ -1740,7 +1743,7 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
     constexpr int BN = 128;
     constexpr int BK = 32;
     constexpr int STRIDE_K = BK + 8;
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
 
     const int tile_n = blockIdx.x;
     const int tile_m = blockIdx.y;
@@ -1987,7 +1990,7 @@ void exl3_prefill_gemm_hip_db_splitk_kernel(
     constexpr int BN = 128;
     constexpr int BK = 32;
     constexpr int STRIDE_K = BK + 8;
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
 
     const int tile_n = blockIdx.x;
     const int tile_m = blockIdx.y;
@@ -2312,7 +2315,7 @@ void exl3_dequant_wht_svh_f16_kernel(
     constexpr int BN = 128;
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8;
-    constexpr int TILE_U32 = 8 * K_BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
 
     const int bn_loc = blockIdx.x * BN;
     const int bk = blockIdx.y * BK;
@@ -2458,8 +2461,13 @@ inline void exl3_dispatch_bits(int bits, F&& fn) {
         case 3: fn.template operator()<3>(); break;
         case 4: fn.template operator()<4>(); break;
         case 5: fn.template operator()<5>(); break;
+        case 6: fn.template operator()<6>(); break;
         case 8: fn.template operator()<8>(); break;
-        default: fn.template operator()<6>(); break;
+        case 15: fn.template operator()<15>(); break;
+        case 25: fn.template operator()<25>(); break;
+        case 35: fn.template operator()<35>(); break;
+        default:
+            throw std::runtime_error("exl3_dispatch_bits: unsupported EXL3 bit-width code " + std::to_string(bits));
     }
 }
 
@@ -2484,8 +2492,7 @@ void launch_exl3_dequant_wht_svh_chunk_f16(
         exl3_dequant_wht_svh_f16_kernel<B, true><<<dq_grid, 256, 0, stream>>>(
             w.trellis, w.svh, d_w_eff, w.in_features, chunk_n, n_offset, w.out_features);
     };
-    if (w.bits != 1 && w.bits != 2 && w.bits != 3 && w.bits != 4 &&
-        w.bits != 5 && w.bits != 6 && w.bits != 8) {
+    if (!exl3_is_valid_k_code(w.bits)) {
         throw std::runtime_error("launch_exl3_dequant_wht_svh_chunk_f16: unsupported EXL3 bit-width");
     }
     exl3_dispatch_bits(w.bits, launch_chunk);
@@ -2716,7 +2723,7 @@ void launch_exl3_linear_prefill(
 
         // BM=256 Split-K for 5b/6b N=3072..4096, K>=3072 shapes (shexp_w1/w2, dense_w2, DSA_wq/wo)
         // when base grid does not already saturate >= hip_splitk_mult * WGPs evenly.
-        if (hip_splitk_en >= 2 && hip_splitk_mult >= 2 && M >= 256 && w.bits >= 5 &&
+        if (hip_splitk_en >= 2 && hip_splitk_mult >= 2 && M >= 256 && exl3_bpw_from_code(w.bits) >= 5.0f &&
             w.out_features >= 3072 && w.out_features <= 4096 &&
             w.in_features >= 3072 && (w.in_features & 31) == 0 && (w.out_features & 127) == 0) {
             const int m_blks256 = (M + 255) / 256;
@@ -2930,7 +2937,7 @@ bool launch_exl3_linear_clamped_relu2_wht128_f16(
         const size_t sk_elem_bytes = use_sk_fp16 ? sizeof(half) : sizeof(float);
 
         // BM=256 Split-K (e.g. shexp_w1 N=4096, K=3072, bits>=5).
-        if (scratch != nullptr && hip_splitk_en >= 2 && hip_splitk_mult >= 2 && M >= 256 && w1.bits >= 5 &&
+        if (scratch != nullptr && hip_splitk_en >= 2 && hip_splitk_mult >= 2 && M >= 256 && exl3_bpw_from_code(w1.bits) >= 5.0f &&
             w1.out_features >= 3072 && w1.out_features <= 4096 &&
             w1.in_features >= 3072 && (w1.in_features & 31) == 0 && (w1.out_features & 127) == 0) {
             const int m_blks256 = (M + 255) / 256;
@@ -3576,7 +3583,7 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B
     constexpr int NUM_STEPS = ModelConfig::HIDDEN_SIZE / BK; // 32
-    constexpr int TILE_U32 = 8 * BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const Dq5LaneMeta m5(lane);
     const Dq6LaneMeta m6(lane);
 
@@ -3958,7 +3965,7 @@ void moe_prefill_grouped_down_store_t_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B
     constexpr int NUM_STEPS = ModelConfig::MOE_INTERMEDIATE / BK; // 8
-    constexpr int TILE_U32 = 8 * BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const Dq5LaneMeta m5(lane);
     const Dq6LaneMeta m6(lane);
 
@@ -4296,7 +4303,7 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B (16B-aligned + ZERO Smem bank conflicts!)
     constexpr int NUM_STEPS = ModelConfig::HIDDEN_SIZE / BK; // 32
-    constexpr int TILE_U32 = 8 * BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const Dq5LaneMeta m5(lane);
     const Dq6LaneMeta m6(lane);
 
@@ -4603,7 +4610,7 @@ void moe_prefill_grouped_down_store_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B
     constexpr int NUM_STEPS = ModelConfig::MOE_INTERMEDIATE / BK; // 8
-    constexpr int TILE_U32 = 8 * BITS;
+    constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const Dq5LaneMeta m5(lane);
     const Dq6LaneMeta m6(lane);
 

@@ -1,3 +1,4 @@
+#include "exl3_format.hpp"
 #include "nemochonk_chat.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_http_server.hpp"
@@ -4110,6 +4111,27 @@ void test_per_layer_ff_dim_cpu() {
     check(threw, "NemoChonkConfig rejects mismatched moe.expert_hidden_dims length");
 }
 
+void test_exl3_half_bit_format_cpu() {
+    check(hf::exl3_is_half_bit_code(15) && hf::exl3_is_half_bit_code(25) && hf::exl3_is_half_bit_code(35),
+          "exl3_is_half_bit_code accepts 15/25/35");
+    check(!hf::exl3_is_half_bit_code(2) && !hf::exl3_is_half_bit_code(3) && !hf::exl3_is_half_bit_code(4),
+          "exl3_is_half_bit_code rejects integer bitwidths");
+    check(hf::exl3_tile_u16(15) == 24 && hf::exl3_tile_u16(25) == 40 && hf::exl3_tile_u16(35) == 56,
+          "exl3_tile_u16(15/25/35) == 24/40/56");
+    check(hf::exl3_tile_bytes(15) == 48 && hf::exl3_tile_bytes(25) == 80 && hf::exl3_tile_bytes(35) == 112,
+          "exl3_tile_bytes(15/25/35) == 48/80/112");
+    check(hf::exl3_code_from_tile_u16(24) == 15 && hf::exl3_code_from_tile_u16(40) == 25 &&
+          hf::exl3_code_from_tile_u16(56) == 35 && hf::exl3_code_from_tile_u16(32) == 2 &&
+          hf::exl3_code_from_tile_u16(48) == 3 && hf::exl3_code_from_tile_u16(72) == 0,
+          "exl3_code_from_tile_u16 maps 24/40/56 and rejects invalid");
+    check(std::fabs(hf::exl3_bpw_from_code(15) - 1.5f) < 1e-6f &&
+          std::fabs(hf::exl3_bpw_from_code(25) - 2.5f) < 1e-6f &&
+          std::fabs(hf::exl3_bpw_from_code(35) - 3.5f) < 1e-6f &&
+          hf::exl3_k2_from_code(25) == 5 && hf::exl3_k2_from_code(3) == 6 &&
+          hf::exl3_bits_mask_bit(35) == (uint64_t{1} << 35),
+          "exl3_bpw_from_code / k2 ordering (2.5 < 3.0) / 64-bit mask");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4129,6 +4151,7 @@ int main(int argc, char** argv) {
     test_serving_quick_wins_cpu();
     test_clm_server_wiring_cpu();
     test_per_layer_ff_dim_cpu();
+    test_exl3_half_bit_format_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
