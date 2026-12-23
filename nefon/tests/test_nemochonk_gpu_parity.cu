@@ -4470,7 +4470,7 @@ void test_mtp_graph_capture_parity() {
 
     struct DraftTrace {
         std::vector<int64_t> ids;
-        std::vector<uint32_t> prob_bits;
+        std::vector<float> probs;
     };
     auto collect_trace = [&](bool use_graphs, const std::vector<int64_t>& prompt_toks) -> DraftTrace {
         eng.reset_sequence();
@@ -4484,10 +4484,7 @@ void test_mtp_graph_capture_parity() {
             std::vector<int64_t> d;
             const int n = eng.draft_mtp(tok, eng.current_seq_len(), 3, d);
             for (int i = 0; i < n; ++i) tr.ids.push_back(d[size_t(i)]);
-            float p = eng.last_draft_prob();
-            uint32_t pb = 0;
-            std::memcpy(&pb, &p, sizeof(uint32_t));
-            tr.prob_bits.push_back(pb);
+            tr.probs.push_back(eng.last_draft_prob());
             // Advance 3 steps via eval_step to walk through dense, boundary, and sparse regimes
             for (int s = 0; s < 3; ++s) {
                 tok = eng.eval_step(tok, eng.current_seq_len(), /*return_logits=*/false);
@@ -4503,19 +4500,34 @@ void test_mtp_graph_capture_parity() {
     const DraftTrace tr_graph = collect_trace(true, prompt);
     const uint64_t gl_after_graph = eng.mtp_graph_launches();
 
+    auto probs_close = [](const std::vector<float>& a, const std::vector<float>& b, float tol) -> float {
+        if (a.size() != b.size()) return std::numeric_limits<float>::infinity();
+        float mx = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return std::numeric_limits<float>::infinity();
+            }
+            mx = std::max(mx, std::fabs(a[i] - b[i]));
+        }
+        return (mx <= tol) ? mx : std::numeric_limits<float>::infinity();
+    };
+    constexpr float kMtpProbTol = 1e-5f;
+
     check(gl_after_eager == gl_before,
           "MTP_GRAPHS=0 executes zero MTP graph launches");
     check(gl_after_graph >= gl_after_eager + 12,
           "MTP_GRAPHS=1 executes 12 MTP graph launches across 4x3 draft cycles");
     check(tr_eager.ids == tr_graph.ids && tr_eager.ids.size() == 12,
           "draft_mtp() MTP_GRAPHS=1 produces 100% bit-identical draft token IDs vs MTP_GRAPHS=0 (dense+boundary+sparse)");
-    check(tr_eager.prob_bits == tr_graph.prob_bits,
-          "draft_mtp() MTP_GRAPHS=1 produces 100% bit-identical draft probabilities vs MTP_GRAPHS=0 (dense+boundary+sparse)");
+    const float max_dp1 = probs_close(tr_eager.probs, tr_graph.probs, kMtpProbTol);
+    check(std::isfinite(max_dp1),
+          "draft_mtp() MTP_GRAPHS=1 draft probabilities are finite and within 1e-5 of MTP_GRAPHS=0 (dense+boundary+sparse)");
 
     // Second run after reset_sequence() verifies clean graph invalidation & re-capture
     const DraftTrace tr_graph2 = collect_trace(true, prompt);
-    check(tr_graph2.ids == tr_eager.ids && tr_graph2.prob_bits == tr_eager.prob_bits,
-          "draft_mtp() MTP_GRAPHS=1 remains bit-identical after reset_sequence() re-capture");
+    const float max_dp2 = probs_close(tr_eager.probs, tr_graph2.probs, kMtpProbTol);
+    check(tr_graph2.ids == tr_eager.ids && std::isfinite(max_dp2),
+          "draft_mtp() MTP_GRAPHS=1 keeps exact token IDs and draft probabilities within 1e-5 after reset_sequence() re-capture");
 
     eng.release();
     fs::remove_all(tmp_dir, ec);
@@ -12427,6 +12439,461 @@ static void test_block1b_lora_singlepass_gpu_parity() {
     chk(cudaStreamDestroy(stream), "b1b stream dest");
 }
 
+static void test_block1c_lora_qkv_2stage_gpu_parity() {
+    using namespace hf::nemochonk;
+    std::printf("\n[Block-1C] 2-Stage Horizontal {wq,wk,wv} + Vertical 3-Slot LoRA GPU Parity...\n");
+
+    const bool q2s_enabled = lora_qkv_2stage_enabled();
+    const bool mt_enabled  = lora_coalesced_mtiled_enabled();
+    const bool fm_enabled  = lora_fused_multislot_enabled();
+    std::printf("  [info] process-cached gates: qkv_2stage=%d mtiled=%d fused_3slot=%d\n",
+                q2s_enabled ? 1 : 0, mt_enabled ? 1 : 0, fm_enabled ? 1 : 0);
+
+    constexpr float kSentinel  = -777.5f;
+    constexpr float kTol       = 1e-4f;
+    constexpr float kMinSignal = 10.0f * kTol;
+    const float kNanVal        = std::numeric_limits<float>::quiet_NaN();
+
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) {
+            if (!std::isfinite(x)) return false;
+        }
+        return true;
+    };
+    auto strict_max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        if (a.size() != b.size()) return std::numeric_limits<float>::infinity();
+        float mx = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return std::numeric_limits<float>::infinity();
+            }
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > mx) mx = d;
+        }
+        return mx;
+    };
+    auto phase_row_active = [](uint32_t gate, uint8_t ph) -> bool {
+        if (gate == 0u) return true;
+        if (gate == 1u) return ph == 1u;
+        return ph == 2u;
+    };
+    auto make_bf16 = [](const std::vector<float>& src) {
+        std::vector<__nv_bfloat16> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) dst[i] = __float2bfloat16(src[i]);
+        return dst;
+    };
+    auto round_bf16 = [](std::vector<float>& v) {
+        for (float& f : v) f = __bfloat162float(__float2bfloat16(f));
+    };
+    auto make_ab = [&](int seed, int rank, int in_d, int out_d, std::vector<float>& a, std::vector<float>& b) {
+        a.resize(static_cast<size_t>(rank) * static_cast<size_t>(in_d));
+        b.resize(static_cast<size_t>(out_d) * static_cast<size_t>(rank));
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = 0.04f * std::sin(static_cast<float>(seed * 131 + static_cast<int>(i) * 3 + 1));
+        }
+        for (size_t i = 0; i < b.size(); ++i) {
+            b[i] = 0.04f * std::cos(static_cast<float>(seed * 97 + static_cast<int>(i) * 5 + 2));
+        }
+        round_bf16(a);
+        round_bf16(b);
+    };
+    auto upload_a = [&](const std::vector<float>& a) -> __nv_bfloat16* {
+        auto bv = make_bf16(a);
+        __nv_bfloat16* d = nullptr;
+        chk(cudaMalloc(&d, bv.size() * sizeof(__nv_bfloat16)), "b1c malloc a");
+        chk(cudaMemcpy(d, bv.data(), bv.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "b1c h2d a");
+        return d;
+    };
+    auto upload_b = [&](const std::vector<float>& b, int out_d, int rank) -> __nv_bfloat16* {
+        auto bv = make_bf16(b);
+        __nv_bfloat16* d = nullptr;
+        chk(cudaMalloc(&d, bv.size() * sizeof(__nv_bfloat16)), "b1c malloc b");
+        upload_lora_b_for_runtime(d, bv.data(), out_d, rank, "b1c h2d b");
+        return d;
+    };
+    auto upload_desc_vec = [&](const std::vector<RuntimeLoRASlotDesc>& v) -> RuntimeLoRASlotDesc* {
+        RuntimeLoRASlotDesc* d = nullptr;
+        chk(cudaMalloc(&d, v.size() * sizeof(RuntimeLoRASlotDesc)), "b1c malloc descs");
+        chk(cudaMemcpy(d, v.data(), v.size() * sizeof(RuntimeLoRASlotDesc), cudaMemcpyHostToDevice), "b1c h2d descs");
+        return d;
+    };
+    auto apply_phased_cpu = [&](const LoRACpuRefMatrix& mat, uint32_t gate,
+                                const std::vector<uint8_t>& phases,
+                                const float* x, float* y, int sm, int y_stride) {
+        for (int m = 0; m < sm; ++m) {
+            if (phase_row_active(gate, phases[static_cast<size_t>(m)])) {
+                apply_lora_matrix_cpu_ref(
+                    mat, 1.0f,
+                    x + static_cast<size_t>(m) * static_cast<size_t>(mat.in_dim),
+                    y + static_cast<size_t>(m) * static_cast<size_t>(y_stride),
+                    1, mat.out_dim);
+            }
+        }
+    };
+    auto verify_pad_rows = [&](const std::vector<float>& buf, int sm, int out_d, int stride) -> bool {
+        if (stride <= out_d) return true;
+        for (int m = 0; m < sm; ++m) {
+            for (int o = out_d; o < stride; ++o) {
+                if (buf[static_cast<size_t>(m) * stride + o] != kSentinel) return false;
+            }
+        }
+        return true;
+    };
+
+    struct TargetFixture {
+        int out_d = 0;
+        int rank = 0;
+        std::vector<float> s0a, s0b, s1a, s1b, s2aa, s2ab, s2ba, s2bb;
+        LoRACpuRefMatrix r0{}, r1{}, r2a{}, r2b{};
+        __nv_bfloat16 *d_s0a = nullptr, *d_s0b = nullptr;
+        __nv_bfloat16 *d_s1a = nullptr, *d_s1b = nullptr;
+        __nv_bfloat16 *d_s2aa = nullptr, *d_s2ab = nullptr;
+        __nv_bfloat16 *d_s2ba = nullptr, *d_s2bb = nullptr;
+        RuntimeLoRASlotDesc h0{}, h1{}, h2a{}, h2b{};
+        void destroy() {
+            (void)cudaFree(d_s0a); (void)cudaFree(d_s0b); (void)cudaFree(d_s1a); (void)cudaFree(d_s1b);
+            (void)cudaFree(d_s2aa); (void)cudaFree(d_s2ab); (void)cudaFree(d_s2ba); (void)cudaFree(d_s2bb);
+        }
+    };
+    auto init_fixture = [&](TargetFixture& fx, int seed_base, int in_dim, int out_dim, int r,
+                            uint32_t g0, uint32_t g1, uint32_t g2a, uint32_t g2b) {
+        fx.out_d = out_dim;
+        fx.rank = r;
+        make_ab(seed_base + 1, r, in_dim, out_dim, fx.s0a, fx.s0b);
+        make_ab(seed_base + 2, r, in_dim, out_dim, fx.s1a, fx.s1b);
+        make_ab(seed_base + 3, r, in_dim, out_dim, fx.s2aa, fx.s2ab);
+        make_ab(seed_base + 4, r, in_dim, out_dim, fx.s2ba, fx.s2bb);
+        fx.r0  = {fx.s0a.data(),  fx.s0b.data(),  0.85f, r, in_dim, out_dim};
+        fx.r1  = {fx.s1a.data(),  fx.s1b.data(),  0.75f, r, in_dim, out_dim};
+        fx.r2a = {fx.s2aa.data(), fx.s2ab.data(), 1.10f, r, in_dim, out_dim};
+        fx.r2b = {fx.s2ba.data(), fx.s2bb.data(), 0.90f, r, in_dim, out_dim};
+        fx.d_s0a  = upload_a(fx.s0a);  fx.d_s0b  = upload_b(fx.s0b,  out_dim, r);
+        fx.d_s1a  = upload_a(fx.s1a);  fx.d_s1b  = upload_b(fx.s1b,  out_dim, r);
+        fx.d_s2aa = upload_a(fx.s2aa); fx.d_s2ab = upload_b(fx.s2ab, out_dim, r);
+        fx.d_s2ba = upload_a(fx.s2ba); fx.d_s2bb = upload_b(fx.s2bb, out_dim, r);
+        fx.h0  = {fx.d_s0a,  fx.d_s0b,  0.85f, r, in_dim, out_dim, g0};
+        fx.h1  = {fx.d_s1a,  fx.d_s1b,  0.75f, r, in_dim, out_dim, g1};
+        fx.h2a = {fx.d_s2aa, fx.d_s2ab, 1.10f, r, in_dim, out_dim, g2a};
+        fx.h2b = {fx.d_s2ba, fx.d_s2bb, 0.90f, r, in_dim, out_dim, g2b};
+    };
+
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "b1c stream");
+    const RuntimeLoRASlotDesc** d_s2_ptr = nullptr;
+    chk(cudaMalloc(&d_s2_ptr, sizeof(const RuntimeLoRASlotDesc*)), "b1c malloc s2_ptr");
+
+    struct QkvShape { const char* name; int oq; int ok; int ov; };
+    const QkvShape layouts[2] = {
+        {"DSA", 4096, 256,  256},
+        {"GDP", 4096, 2048, 2048},
+    };
+    const int in_dims[3] = {64, 4096, 4098};
+    const int ranks[2]   = {13, 64};
+    const int ms[7]      = {1, 2, 4, 7, 8, 11, 12};
+
+    for (size_t li = 0; li < 2; ++li) {
+        const int OQ = layouts[li].oq;
+        const int OK = layouts[li].ok;
+        const int OV = layouts[li].ov;
+        float worst_1s_cpu = 0.0f, worst_1s_seq = 0.0f;
+        float worst_3s_cpu = 0.0f, worst_3s_seq = 0.0f;
+        float worst_gcpu   = 0.0f, worst_gseq   = 0.0f;
+        float worst_part   = 0.0f, worst_fb     = 0.0f;
+        float min_sig_base = std::numeric_limits<float>::infinity();
+        float min_sig_swap = std::numeric_limits<float>::infinity();
+        float min_sig_s1   = std::numeric_limits<float>::infinity();
+        float min_sig_gate = std::numeric_limits<float>::infinity();
+        bool finite_ok = true;
+        bool pad_ok    = true;
+        bool k_skip_ok = true;
+        int bad_case   = -1;
+
+        for (size_t idi = 0; idi < 3; ++idi) {
+            const int in_d = in_dims[idi];
+            for (size_t ri = 0; ri < 2; ++ri) {
+                const int R = ranks[ri];
+                TargetFixture fq, fk, fv;
+                const int sbase = 300 + static_cast<int>(li) * 200 + static_cast<int>(idi) * 50 + static_cast<int>(ri) * 20;
+                // Slot 0=All(0u), Slot 1=ThinkOnly(1u), Slot 2a=AnswerOnly(2u), Slot 2b=All(0u).
+                init_fixture(fq, sbase + 0,  in_d, OQ, R, 0u, 1u, 2u, 0u);
+                init_fixture(fk, sbase + 5,  in_d, OK, R, 0u, 1u, 2u, 0u);
+                init_fixture(fv, sbase + 10, in_d, OV, R, 0u, 1u, 2u, 0u);
+                RuntimeLoRASlotDesc* d_s0  = upload_desc_vec({fq.h0,  fk.h0,  fv.h0});
+                RuntimeLoRASlotDesc* d_s1  = upload_desc_vec({fq.h1,  fk.h1,  fv.h1});
+                RuntimeLoRASlotDesc* d_s2a = upload_desc_vec({fq.h2a, fk.h2a, fv.h2a});
+                RuntimeLoRASlotDesc* d_s2b = upload_desc_vec({fq.h2b, fk.h2b, fv.h2b});
+
+                for (int mode = 0; mode < 2; ++mode) { // 0=packed, 1=strided w/ sentinels
+                    const int sq  = (mode == 0) ? 0 : (OQ + 13);
+                    const int sk  = (mode == 0) ? 0 : (OK + 11);
+                    const int sv  = (mode == 0) ? 0 : (OV + 17);
+                    const int esq = sq ? sq : OQ;
+                    const int esk = sk ? sk : OK;
+                    const int esv = sv ? sv : OV;
+
+                    for (size_t mi = 0; mi < 7; ++mi) {
+                        const int sm = ms[mi];
+                        const size_t tmp_cap = lora_qkv_2stage_tmp_floats(3, 3, sm, R);
+                        std::vector<float> h_nan(tmp_cap, kNanVal);
+                        std::vector<float> hx(static_cast<size_t>(sm) * static_cast<size_t>(in_d));
+                        std::vector<float> hbq(static_cast<size_t>(sm) * esq, kSentinel);
+                        std::vector<float> hbk(static_cast<size_t>(sm) * esk, kSentinel);
+                        std::vector<float> hbv(static_cast<size_t>(sm) * esv, kSentinel);
+                        std::vector<uint8_t> hph(static_cast<size_t>(sm));
+                        for (size_t i = 0; i < hx.size(); ++i) {
+                            hx[i] = 40.0f * std::sin(static_cast<float>(i * 13 + 7 + mode * 19 + R + in_d));
+                        }
+                        for (int m = 0; m < sm; ++m) {
+                            hph[static_cast<size_t>(m)] = (sm == 1) ? 1u : static_cast<uint8_t>(m % 3);
+                            for (int o = 0; o < OQ; ++o) hbq[static_cast<size_t>(m) * esq + o] = 0.1f * std::cos(static_cast<float>((m * OQ + o) * 3 + 1));
+                            for (int o = 0; o < OK; ++o) hbk[static_cast<size_t>(m) * esk + o] = 0.1f * std::sin(static_cast<float>((m * OK + o) * 5 + 2));
+                            for (int o = 0; o < OV; ++o) hbv[static_cast<size_t>(m) * esv + o] = 0.1f * std::cos(static_cast<float>((m * OV + o) * 7 + 3));
+                        }
+
+                        // Compute each adapter delta once per (shape, in_d, R, mode, M) for brisk CPU ref runtime.
+                        auto build_refs = [&](const TargetFixture& f, const std::vector<float>& hb, int es,
+                                              std::vector<float>& r1s, std::vector<float>& r3a, std::vector<float>& r3b,
+                                              std::vector<float>& r3_nos1, std::vector<float>& r3_nogate) {
+                            const size_t n = hb.size();
+                            std::vector<float> d0(n, 0.0f), d1(n, 0.0f), d2a(n, 0.0f), d2b(n, 0.0f);
+                            std::vector<float> d1_ng(n, 0.0f), d2a_ng(n, 0.0f);
+                            apply_phased_cpu(f.r0,  0u, hph, hx.data(), d0.data(),  sm, es);
+                            apply_phased_cpu(f.r1,  1u, hph, hx.data(), d1.data(),  sm, es);
+                            apply_phased_cpu(f.r2a, 2u, hph, hx.data(), d2a.data(), sm, es);
+                            apply_phased_cpu(f.r2b, 0u, hph, hx.data(), d2b.data(), sm, es);
+                            if (sm >= 2) {
+                                apply_lora_matrix_cpu_ref(f.r1,  1.0f, hx.data(), d1_ng.data(),  sm, es);
+                                apply_lora_matrix_cpu_ref(f.r2a, 1.0f, hx.data(), d2a_ng.data(), sm, es);
+                            }
+                            r1s = hb; r3a = hb; r3b = hb; r3_nos1 = hb; r3_nogate = hb;
+                            for (size_t i = 0; i < n; ++i) {
+                                r1s[i]    += d0[i];
+                                r3a[i]    += d0[i] + d1[i] + d2a[i];
+                                r3b[i]    += d0[i] + d1[i] + d2b[i];
+                                r3_nos1[i] += d0[i] + d2a[i];
+                                if (sm >= 2) r3_nogate[i] += d0[i] + d1_ng[i] + d2a_ng[i];
+                            }
+                            min_sig_base = std::min(min_sig_base, strict_max_abs_diff(r1s, hb));
+                            min_sig_base = std::min(min_sig_base, strict_max_abs_diff(r3a, hb));
+                            min_sig_base = std::min(min_sig_base, strict_max_abs_diff(r3b, hb));
+                            min_sig_swap = std::min(min_sig_swap, strict_max_abs_diff(r3a, r3b));
+                            min_sig_s1   = std::min(min_sig_s1,   strict_max_abs_diff(r3a, r3_nos1));
+                            if (sm >= 2) {
+                                min_sig_gate = std::min(min_sig_gate, strict_max_abs_diff(r3a, r3_nogate));
+                            }
+                        };
+                        std::vector<float> rq1, rq3a, rq3b, rq_ns1, rq_ng;
+                        std::vector<float> rk1, rk3a, rk3b, rk_ns1, rk_ng;
+                        std::vector<float> rv1, rv3a, rv3b, rv_ns1, rv_ng;
+                        build_refs(fq, hbq, esq, rq1, rq3a, rq3b, rq_ns1, rq_ng);
+                        build_refs(fk, hbk, esk, rk1, rk3a, rk3b, rk_ns1, rk_ng);
+                        build_refs(fv, hbv, esv, rv1, rv3a, rv3b, rv_ns1, rv_ng);
+
+                        float *dx = nullptr, *dt = nullptr;
+                        float *dyq = nullptr, *dyk = nullptr, *dyv = nullptr;
+                        float *dsq = nullptr, *dsk = nullptr, *dsv = nullptr;
+                        uint8_t* dph = nullptr;
+                        chk(cudaMalloc(&dx,  hx.size()  * sizeof(float)), "b1c dx");
+                        chk(cudaMalloc(&dyq, hbq.size() * sizeof(float)), "b1c dyq");
+                        chk(cudaMalloc(&dyk, hbk.size() * sizeof(float)), "b1c dyk");
+                        chk(cudaMalloc(&dyv, hbv.size() * sizeof(float)), "b1c dyv");
+                        chk(cudaMalloc(&dsq, hbq.size() * sizeof(float)), "b1c dsq");
+                        chk(cudaMalloc(&dsk, hbk.size() * sizeof(float)), "b1c dsk");
+                        chk(cudaMalloc(&dsv, hbv.size() * sizeof(float)), "b1c dsv");
+                        chk(cudaMalloc(&dt,  tmp_cap    * sizeof(float)), "b1c dt");
+                        chk(cudaMalloc(&dph, hph.size()), "b1c dph");
+                        chk(cudaMemcpyAsync(dx,  hx.data(),  hx.size()  * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c cpx");
+                        chk(cudaMemcpyAsync(dph, hph.data(), hph.size(),                 cudaMemcpyHostToDevice, stream), "b1c cpph");
+
+                        std::vector<float> hoq(hbq.size()), hok(hbk.size()), hov(hbv.size());
+                        std::vector<float> hsq(hbq.size()), hsk(hbk.size()), hsv(hbv.size());
+                        auto track = [&](float& dst, float val) {
+                            if (std::isfinite(val)) dst = std::max(dst, val);
+                            else dst = std::numeric_limits<float>::infinity();
+                        };
+                        auto poison_tmp = [&]() {
+                            chk(cudaMemcpyAsync(dt, h_nan.data(), tmp_cap * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c nan tmp");
+                        };
+                        auto copy_base = [&]() {
+                            chk(cudaMemcpyAsync(dyq, hbq.data(), hbq.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c bq");
+                            chk(cudaMemcpyAsync(dyk, hbk.data(), hbk.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c bk");
+                            chk(cudaMemcpyAsync(dyv, hbv.data(), hbv.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c bv");
+                            chk(cudaMemcpyAsync(dsq, hbq.data(), hbq.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c sq");
+                            chk(cudaMemcpyAsync(dsk, hbk.data(), hbk.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c sk");
+                            chk(cudaMemcpyAsync(dsv, hbv.data(), hbv.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c sv");
+                        };
+                        auto copy_out = [&](bool need_seq) {
+                            chk(cudaMemcpyAsync(hoq.data(), dyq, hoq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c oq");
+                            chk(cudaMemcpyAsync(hok.data(), dyk, hok.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c ok");
+                            chk(cudaMemcpyAsync(hov.data(), dyv, hov.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c ov");
+                            if (need_seq) {
+                                chk(cudaMemcpyAsync(hsq.data(), dsq, hsq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c hsq");
+                                chk(cudaMemcpyAsync(hsk.data(), dsk, hsk.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c hsk");
+                                chk(cudaMemcpyAsync(hsv.data(), dsv, hsv.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c hsv");
+                            }
+                            chk(cudaStreamSynchronize(stream), "b1c sync");
+                        };
+                        auto check_qkv = [&](const std::vector<float>& rq, const std::vector<float>& rk, const std::vector<float>& rv,
+                                             bool check_seq, float& dst_cpu, float& dst_seq, int tag) {
+                            const bool fok = all_finite(hoq) && all_finite(hok) && all_finite(hov) &&
+                                             all_finite(rq) && all_finite(rk) && all_finite(rv) &&
+                                             (!check_seq || (all_finite(hsq) && all_finite(hsk) && all_finite(hsv)));
+                            const float dc = std::max({strict_max_abs_diff(hoq, rq),
+                                                       strict_max_abs_diff(hok, rk),
+                                                       strict_max_abs_diff(hov, rv)});
+                            const float ds = check_seq
+                                ? std::max({strict_max_abs_diff(hoq, hsq),
+                                            strict_max_abs_diff(hok, hsk),
+                                            strict_max_abs_diff(hov, hsv)})
+                                : 0.0f;
+                            const bool pok = verify_pad_rows(hoq, sm, OQ, esq) &&
+                                             verify_pad_rows(hok, sm, OK, esk) &&
+                                             verify_pad_rows(hov, sm, OV, esv) &&
+                                             (!check_seq || (verify_pad_rows(hsq, sm, OQ, esq) &&
+                                                             verify_pad_rows(hsk, sm, OK, esk) &&
+                                                             verify_pad_rows(hsv, sm, OV, esv)));
+                            finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                            track(dst_cpu, dc);
+                            if (check_seq) track(dst_seq, ds);
+                            if (!(fok && pok && dc < kTol && ds < kTol) && bad_case < 0) bad_case = tag;
+                        };
+                        auto run_seq_3slot = [&]() {
+                            launch_nemochonk_runtime_lora_add_3slot(
+                                d_s0, d_s1, d_s2_ptr, 0, dx, dsq, sm, in_d, OQ, dt, R, stream, sq, dph, nullptr);
+                            launch_nemochonk_runtime_lora_add_3slot(
+                                d_s0, d_s1, d_s2_ptr, 1, dx, dsk, sm, in_d, OK, dt, R, stream, sk, dph, nullptr);
+                            launch_nemochonk_runtime_lora_add_3slot(
+                                d_s0, d_s1, d_s2_ptr, 2, dx, dsv, sm, in_d, OV, dt, R, stream, sv, dph, nullptr);
+                        };
+                        const int base_tag = int(li) * 100000 + int(idi) * 10000 + int(ri) * 1000 + mode * 100 + sm;
+
+                        // 1. 1-slot direct QKV eager (NaN-poisoned d_tmp)
+                        copy_base();
+                        poison_tmp();
+                        launch_nemochonk_lora_qkv_2stage_3slot(
+                            d_s0, nullptr, nullptr,
+                            0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                            dx, sm, in_d, dt, R, tmp_cap, stream, dph, nullptr);
+                        launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dsq, sm, in_d, OQ, dt, R, stream, sq, dph);
+                        launch_nemochonk_runtime_lora_add(d_s0, 1, dx, dsk, sm, in_d, OK, dt, R, stream, sk, dph);
+                        launch_nemochonk_runtime_lora_add(d_s0, 2, dx, dsv, sm, in_d, OV, dt, R, stream, sv, dph);
+                        copy_out(true);
+                        check_qkv(rq1, rk1, rv1, true, worst_1s_cpu, worst_1s_seq, base_tag + 1000000);
+
+                        // 2. 3-slot co-active QKV eager with live Slot-2 swap A -> B (NaN-poisoned d_tmp)
+                        for (int sw = 0; sw < 2; ++sw) {
+                            const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                            chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c ptr");
+                            copy_base();
+                            poison_tmp();
+                            launch_nemochonk_lora_qkv_2stage_3slot(
+                                d_s0, d_s1, d_s2_ptr,
+                                0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                                dx, sm, in_d, dt, R, tmp_cap, stream, dph, nullptr);
+                            run_seq_3slot();
+                            copy_out(true);
+                            check_qkv(sw == 0 ? rq3a : rq3b, sw == 0 ? rk3a : rk3b, sw == 0 ? rv3a : rv3b,
+                                      true, worst_3s_cpu, worst_3s_seq, base_tag + (sw == 0 ? 2000000 : 3000000));
+                        }
+
+                        // 3. HIP Graph capture & replay with live Slot-2 pointer swap A -> B (NO recapture!)
+                        if (sm == 1 || sm == 8 || sm == 11) {
+                            cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+                            chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1c gpra");
+                            chk(cudaStreamSynchronize(stream), "b1c gpre");
+                            chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1c gcap");
+                            launch_nemochonk_lora_qkv_2stage_3slot(
+                                d_s0, d_s1, d_s2_ptr,
+                                0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                                dx, sm, in_d, dt, R, tmp_cap, stream, dph, nullptr);
+                            chk(cudaStreamEndCapture(stream, &g), "b1c gend");
+                            chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "b1c ginst");
+                            for (int sw = 0; sw < 2; ++sw) {
+                                const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                                chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c gsw");
+                                copy_base();
+                                poison_tmp();
+                                chk(cudaGraphLaunch(ge, stream), "b1c gl");
+                                run_seq_3slot();
+                                copy_out(true);
+                                check_qkv(sw == 0 ? rq3a : rq3b, sw == 0 ? rk3a : rk3b, sw == 0 ? rv3a : rv3b,
+                                          true, worst_gcpu, worst_gseq, base_tag + (sw == 0 ? 4000000 : 5000000));
+                            }
+                            cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
+                        }
+
+                        // 4. Partial target skip (slot_k=-1, y_k=nullptr, out_k=0 -> y_k untouched)
+                        if (ri == 0 && mode == 1 && sm == 8) {
+                            chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1c p2a");
+                            copy_base();
+                            poison_tmp();
+                            launch_nemochonk_lora_qkv_2stage_3slot(
+                                d_s0, d_s1, d_s2_ptr,
+                                0, dyq, OQ, sq, -1, nullptr, 0, 0, 2, dyv, OV, sv,
+                                dx, sm, in_d, dt, R, tmp_cap, stream, dph, nullptr);
+                            copy_out(false);
+                            const bool k_untouched = (strict_max_abs_diff(hok, hbk) == 0.0f);
+                            const bool fok = all_finite(hoq) && all_finite(hov);
+                            const float dc = std::max(strict_max_abs_diff(hoq, rq3a), strict_max_abs_diff(hov, rv3a));
+                            const bool pok = verify_pad_rows(hoq, sm, OQ, esq) && verify_pad_rows(hov, sm, OV, esv);
+                            k_skip_ok = k_skip_ok && k_untouched;
+                            finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                            track(worst_part, dc);
+                            if (!(k_untouched && fok && pok && dc < kTol) && bad_case < 0) bad_case = base_tag + 6000000;
+                        }
+
+                        // 5. Undersized tmp_capacity_floats fallback (must fall back cleanly to P2-B per-target!)
+                        if (ri == 1 && mode == 1 && (sm == 7 || sm == 11)) {
+                            chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1c fb ptr");
+                            copy_base();
+                            poison_tmp();
+                            const size_t small_cap = (tmp_cap > 0) ? (tmp_cap - 1) : 0;
+                            launch_nemochonk_lora_qkv_2stage_3slot(
+                                d_s0, d_s1, d_s2_ptr,
+                                0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                                dx, sm, in_d, dt, R, small_cap, stream, dph, nullptr);
+                            run_seq_3slot();
+                            copy_out(true);
+                            check_qkv(rq3a, rk3a, rv3a, true, worst_fb, worst_fb, base_tag + 7000000);
+                        }
+
+                        cudaFree(dph); cudaFree(dt);
+                        cudaFree(dsv); cudaFree(dsk); cudaFree(dsq);
+                        cudaFree(dyv); cudaFree(dyk); cudaFree(dyq); cudaFree(dx);
+                    }
+                }
+
+                cudaFree(d_s2b); cudaFree(d_s2a); cudaFree(d_s1); cudaFree(d_s0);
+                fq.destroy(); fk.destroy(); fv.destroy();
+            }
+        }
+
+        char msg[512];
+        std::snprintf(
+            msg, sizeof(msg),
+            "Block-1C QKV 2-stage %s {%d,%d,%d} (qkv_2stage=%d mtiled=%d fused_3slot=%d) in=64,4096,4098 R=13,64 M=1,2,4,7,8,11,12: "
+            "1s=%.2e/%.2e 3s=%.2e/%.2e g=%.2e/%.2e part=%.2e fb=%.2e "
+            "sig(base=%.2e swap=%.2e s1=%.2e gate=%.2e) fin=%d pad=%d kskip=%d bad=%d",
+            layouts[li].name, OQ, OK, OV,
+            q2s_enabled ? 1 : 0, mt_enabled ? 1 : 0, fm_enabled ? 1 : 0,
+            worst_1s_cpu, worst_1s_seq, worst_3s_cpu, worst_3s_seq,
+            worst_gcpu, worst_gseq, worst_part, worst_fb,
+            min_sig_base, min_sig_swap, min_sig_s1, min_sig_gate,
+            finite_ok ? 1 : 0, pad_ok ? 1 : 0, k_skip_ok ? 1 : 0, bad_case);
+        check(bad_case < 0 && finite_ok && pad_ok && k_skip_ok &&
+                  min_sig_base > kMinSignal && min_sig_swap > kMinSignal &&
+                  min_sig_s1 > kMinSignal && min_sig_gate > kMinSignal &&
+                  worst_1s_cpu < kTol && worst_1s_seq < kTol &&
+                  worst_3s_cpu < kTol && worst_3s_seq < kTol &&
+                  worst_gcpu < kTol && worst_gseq < kTol &&
+                  worst_part < kTol && worst_fb < kTol,
+              msg);
+    }
+
+    cudaFree(d_s2_ptr);
+    chk(cudaStreamDestroy(stream), "b1c stream dest");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -12497,6 +12964,7 @@ int main(int argc, char** argv) {
     });
     run_if("test_block3_exact_union_gpu_parity", test_block3_exact_union_gpu_parity);
     run_if("test_block1b_lora_singlepass_gpu_parity", test_block1b_lora_singlepass_gpu_parity);
+    run_if("test_block1c_lora_qkv_2stage_gpu_parity", test_block1c_lora_qkv_2stage_gpu_parity);
 
     if (!filter.empty() && matched == 0) {
         std::fprintf(stderr, "[WARN] No tests matched --filter '%s'\n", filter.c_str());

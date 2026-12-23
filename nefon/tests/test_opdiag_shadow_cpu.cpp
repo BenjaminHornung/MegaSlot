@@ -678,8 +678,8 @@ void test_transactional_pending_dirty_state() {
     de.expert_idx = 0;
     de.kind = OpDiagScaleKind::Suh1;
     de.storage = OpDiagStorage::SparseF32;
-    de.indices = {5};
-    de.values_f32 = {0.1f};
+    de.indices.push_back(5);
+    de.values_f32.push_back(0.1f);
     cart.entries.push_back(std::move(de));
     cart.rebuild_index();
 
@@ -722,6 +722,451 @@ void test_transactional_pending_dirty_state() {
     std::printf("  PASS (deferred apply/reset commit & partial-write mark_item_dirty)\n");
 }
 
+// ----------------------------------------------------------------------------
+// Test 6: Real Core-v6 Phase B1 exl3_gains_delta.safetensors loader & parity
+// ----------------------------------------------------------------------------
+void test_real_phase_b1_safetensors() {
+    std::printf("[Test 6] Real Core-v6 Phase B1 exl3_gains_delta.safetensors...\n");
+    const std::string real_path =
+        "/home/hornung/AI/nemochonk/models/Core-v6-NemoChonk-95B-REAP352-EXL3-2.675bpw/"
+        "companion/slot1_super_living_core/exl3_gains_delta.safetensors";
+    if (!std::filesystem::exists(real_path)) {
+        std::printf("  [SKIP] Real Phase B1 asset not present on this host: %s\n", real_path.c_str());
+        return;
+    }
+
+    OpDiagDelta delta;
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(load_opdiag_delta_safetensors(real_path, delta, kDefaultOpDiagDeltaClamp, &err));
+    const auto t1 = std::chrono::steady_clock::now();
+    const double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    CHECK(delta.num_tensors == 56u);
+    CHECK(delta.num_moe_layers == 28u);
+    CHECK(delta.num_experts == 352u);
+    CHECK(delta.latent_dim == 768u);
+    CHECK(!delta.has_4_scales);
+    CHECK(delta.has_json_metadata);
+    CHECK(std::fabs(delta.outer_limit - 0.12f) <= 1e-6f);
+    CHECK(delta.meta_scales == "2");
+    CHECK(delta.total_params == 15138816ULL);
+    CHECK(delta.payload_bytes == 30277632ULL);
+    CHECK(delta.max_abs > 0.0f && delta.max_abs < 0.01f);
+
+    const std::vector<uint32_t> expect_layers = {
+        5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34,
+        36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66
+    };
+    const auto got_layers = delta.layer_indices();
+    CHECK(got_layers == expect_layers);
+
+    // Loading without sibling `.json` must still succeed identically.
+    const std::string no_json_path = "/tmp/megaslot_opdiag_b1_nojson.safetensors";
+    std::filesystem::copy_file(real_path, no_json_path, std::filesystem::copy_options::overwrite_existing);
+    OpDiagDelta delta_no_json;
+    CHECK(load_opdiag_delta_safetensors(no_json_path, delta_no_json, 0.25f, &err));
+    CHECK(!delta_no_json.has_json_metadata);
+    CHECK(delta_no_json.num_tensors == 56u);
+    CHECK(delta_no_json.max_abs == delta.max_abs);
+    std::filesystem::remove(no_json_path);
+
+    // Recompose full 28x352 = 9,856-expert shadow with real Phase B1 delta and verify exact parity.
+    std::unordered_map<uint32_t, uint32_t> sub_map;
+    for (uint32_t i = 0; i < expect_layers.size(); ++i) {
+        sub_map[expect_layers[i]] = i;
+    }
+    const std::vector<uint32_t> e_per_layer(28, 352u);
+    OpDiagShadowState shadow;
+    shadow.configure(e_per_layer, 768u);
+    std::vector<uint16_t> proto_suh1(768), proto_svh2(768);
+    for (uint32_t i = 0; i < 768; ++i) {
+        proto_suh1[i] = f32_to_fp16_rn_clamped(((i & 1u) ? -1.0f : 1.0f) * (0.75f + 0.001f * static_cast<float>(i)));
+        proto_svh2[i] = f32_to_fp16_rn_clamped(((i & 2u) ? -1.0f : 1.0f) * (0.5f + 0.002f * static_cast<float>(i)));
+    }
+    for (uint32_t l = 0; l < 28; ++l) {
+        for (uint32_t e = 0; e < 352; ++e) {
+            CHECK(shadow.capture_expert(l, e, proto_suh1.data(), proto_svh2.data()));
+        }
+    }
+    shadow.finalize_capture();
+    CHECK(shadow.base_shadow_bytes() == 30277632ULL); // exact 28.875 MiB
+    CHECK(!shadow.ff_ready());
+    CHECK(shadow.ff_base_shadow_bytes() == 0ULL);
+
+    std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots> slots{};
+    slots[kOpDiagSlotLivingCore] = OpDiagDeltaActiveSlot{&delta, 1.0f};
+    std::vector<OpDiagShadowState::UploadItem> uploads;
+    CHECK(shadow.recompose_delta_slots(slots, 0.25f, &sub_map, uploads, nullptr, 0, false, &err));
+    CHECK(uploads.size() == 19712ULL); // 56 * 352
+
+    // Verify exact bit-level formula parity across all 56 tensors on representative experts.
+    int parity_checked = 0;
+    for (const auto& u : uploads) {
+        if (u.expert_idx != 0u && u.expert_idx != 175u && u.expert_idx != 351u) continue;
+        const uint32_t ckpt_l = expect_layers[u.layer_idx];
+        const auto* td = delta.find(ckpt_l, u.kind);
+        CHECK(td != nullptr);
+        const auto& base = (u.kind == OpDiagScaleKind::Suh1) ? proto_suh1 : proto_svh2;
+        for (uint32_t i = 0; i < 768u; ++i) {
+            const float th = std::clamp(td->value_at(u.expert_idx, i), -0.25f, 0.25f);
+            const uint16_t expect_h = (th == 0.0f)
+                ? base[i]
+                : f32_to_fp16_rn_clamped(fp16_bits_to_f32(base[i]) * std::exp(th));
+            CHECK(u.host_src[i] == expect_h);
+            ++parity_checked;
+        }
+    }
+    CHECK(parity_checked == 56 * 3 * 768);
+
+    // Clear slot back to base -> exact 0-bit diff restoration.
+    slots[kOpDiagSlotLivingCore] = {};
+    CHECK(shadow.recompose_delta_slots(slots, 0.25f, &sub_map, uploads, nullptr, 0, false, &err));
+    CHECK(shadow.dirty_vector_count() == 0);
+    CHECK(shadow.ram_override_bytes() == 0);
+
+    std::printf(
+        "  PASS (56 tensors, 28 layers, [352,768], F16, max_abs=%.6f, outer_limit=%.2f, base=28.875 MiB, parity=%d elems, load=%.2f ms)\n",
+        delta.max_abs, delta.outer_limit, parity_checked, load_ms);
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: Synthetic 4-scale (112 tensors), narrowed-FF, 1,000x swaps & rollback
+// ----------------------------------------------------------------------------
+void test_4scale_narrowed_ff_and_1k_swaps() {
+    std::printf("[Test 7] Synthetic 4-scale (112 tensors), narrowed-FF, 1,000x swaps & rollback...\n");
+    const std::vector<uint32_t> ckpt_layers = {
+        5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34,
+        36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66
+    };
+    constexpr uint32_t kLayers = 28;
+    constexpr uint32_t E = 4;
+    constexpr uint32_t L = 32;
+    // Mirror Core v6's 5 narrowed layers (ordinals 0,1,2,3,6) scaled to fast test dims.
+    std::vector<uint32_t> ff_dims(kLayers, 64u);
+    ff_dims[0] = 52u; // akin to 3328 < 4096
+    ff_dims[1] = 62u; // akin to 3968 < 4096
+    ff_dims[2] = 60u; // akin to 3840 < 4096
+    ff_dims[3] = 58u; // akin to 3712 < 4096
+    ff_dims[6] = 62u; // akin to 3968 < 4096
+
+    std::unordered_map<uint32_t, uint32_t> sub_map;
+    for (uint32_t l = 0; l < kLayers; ++l) sub_map[ckpt_layers[l]] = l;
+
+    auto make_delta_st = [&](uint32_t seed, bool four_scale, bool unnarrowed_layer0 = false,
+                             bool force_f32 = false, float amp = 0.14f) -> std::vector<uint8_t> {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-amp, amp);
+        std::vector<uint8_t> payload;
+        std::string hdr = "{\"__metadata__\":{\"format\":\"pt\"},";
+        bool first = true;
+        auto add_tensor = [&](uint32_t ckpt_l, const char* suffix, uint32_t dim, const char* dtype) {
+            const size_t n = static_cast<size_t>(E) * static_cast<size_t>(dim);
+            const size_t b0 = payload.size();
+            if (std::strcmp(dtype, "F16") == 0) {
+                payload.resize(b0 + n * 2);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint16_t h = f32_to_fp16_rn_clamped(dist(rng));
+                    std::memcpy(payload.data() + b0 + i * 2, &h, 2);
+                }
+            } else if (std::strcmp(dtype, "BF16") == 0) {
+                payload.resize(b0 + n * 2);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint16_t b = f32_to_bf16_trunc(dist(rng));
+                    std::memcpy(payload.data() + b0 + i * 2, &b, 2);
+                }
+            } else {
+                payload.resize(b0 + n * 4);
+                for (size_t i = 0; i < n; ++i) {
+                    const float v = dist(rng);
+                    std::memcpy(payload.data() + b0 + i * 4, &v, 4);
+                }
+            }
+            const size_t b1 = payload.size();
+            if (!first) hdr += ",";
+            first = false;
+            hdr += "\"exl3_gains." + std::to_string(ckpt_l) + "." + suffix +
+                   "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" +
+                   std::to_string(E) + "," + std::to_string(dim) +
+                   "],\"data_offsets\":[" + std::to_string(b0) + "," + std::to_string(b1) + "]}";
+        };
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            const char* dt = force_f32 ? "F32" : ((l % 3 == 0) ? "F16" : ((l % 3 == 1) ? "BF16" : "F32"));
+            add_tensor(ckpt_layers[l], "theta_suh1", L, dt);
+            add_tensor(ckpt_layers[l], "theta_svh2", L, dt);
+            if (four_scale) {
+                const uint32_t ff = (unnarrowed_layer0 && l == 0) ? 64u : ff_dims[l];
+                add_tensor(ckpt_layers[l], "theta_svh1", ff, dt);
+                add_tensor(ckpt_layers[l], "theta_suh2", ff, dt);
+            }
+        }
+        hdr += "}";
+        return build_safetensors_blob(hdr, payload);
+    };
+
+    OpDiagDelta d0_2s, d1_4s, d2_4s, d_unnarrowed;
+    std::string err;
+    const auto b0 = make_delta_st(101, false, false, false, 0.14f);
+    const auto b1 = make_delta_st(202, true,  false, false, 0.14f);
+    const auto b2 = make_delta_st(303, true,  false, true,  0.14f);
+    const auto bu = make_delta_st(404, true,  true,  false, 0.05f);
+    CHECK(load_opdiag_delta_safetensors_bytes(b0.data(), b0.size(), d0_2s, 0.25f, &err));
+    CHECK(load_opdiag_delta_safetensors_bytes(b1.data(), b1.size(), d1_4s, 0.25f, &err));
+    CHECK(load_opdiag_delta_safetensors_bytes(b2.data(), b2.size(), d2_4s, 0.25f, &err));
+    CHECK(load_opdiag_delta_safetensors_bytes(bu.data(), bu.size(), d_unnarrowed, 0.25f, &err));
+    CHECK(d0_2s.num_tensors == 56u && !d0_2s.has_4_scales);
+    CHECK(d1_4s.num_tensors == 112u && d1_4s.has_4_scales && d1_4s.max_ff_dim == 64u);
+    CHECK(d2_4s.num_tensors == 112u && d2_4s.has_4_scales);
+
+    // Build shadow with mixed VRAM-like experts (dev ptrs) and RAM-cached experts (nullptr on e==3).
+    std::mt19937 srng(777);
+    std::uniform_real_distribution<float> sdist(0.25f, 2.5f);
+    std::vector<uint32_t> e_per_layer(kLayers, E);
+    OpDiagShadowState shadow;
+    shadow.configure(e_per_layer, L);
+    CHECK(shadow.configure_ff_shadow(ff_dims));
+
+    std::vector<std::vector<uint16_t>> base_vecs(kLayers * E * 4);
+    std::vector<std::vector<uint16_t>> sim_vecs(kLayers * E * 4);
+    auto vec_idx = [](uint32_t l, uint32_t e, OpDiagScaleKind k) {
+        return (static_cast<size_t>(l) * E + e) * 4 + static_cast<size_t>(k);
+    };
+    for (uint32_t l = 0; l < kLayers; ++l) {
+        const uint32_t ff = ff_dims[l];
+        for (uint32_t e = 0; e < E; ++e) {
+            for (int ki = 0; ki < 4; ++ki) {
+                const auto kind = static_cast<OpDiagScaleKind>(ki);
+                const size_t dim = opdiag_is_ff_kind(kind) ? ff : L;
+                auto& bv = base_vecs[vec_idx(l, e, kind)];
+                bv.resize(dim);
+                for (size_t i = 0; i < dim; ++i) {
+                    const float sgn = ((srng() & 1u) != 0u) ? 1.0f : -1.0f;
+                    bv[i] = f32_to_fp16_rn_clamped(sgn * sdist(srng));
+                }
+                sim_vecs[vec_idx(l, e, kind)] = bv;
+            }
+            const bool is_ram_only = (e == 3u);
+            CHECK(shadow.capture_expert(
+                l, e,
+                base_vecs[vec_idx(l, e, OpDiagScaleKind::Suh1)].data(),
+                base_vecs[vec_idx(l, e, OpDiagScaleKind::Svh2)].data(),
+                is_ram_only ? nullptr : sim_vecs[vec_idx(l, e, OpDiagScaleKind::Suh1)].data(),
+                is_ram_only ? nullptr : sim_vecs[vec_idx(l, e, OpDiagScaleKind::Svh2)].data()));
+            CHECK(shadow.capture_expert_ff(
+                l, e,
+                base_vecs[vec_idx(l, e, OpDiagScaleKind::Svh1)].data(),
+                base_vecs[vec_idx(l, e, OpDiagScaleKind::Suh2)].data(),
+                is_ram_only ? nullptr : sim_vecs[vec_idx(l, e, OpDiagScaleKind::Svh1)].data(),
+                is_ram_only ? nullptr : sim_vecs[vec_idx(l, e, OpDiagScaleKind::Suh2)].data()));
+        }
+    }
+    shadow.finalize_capture();
+    shadow.finalize_ff_capture();
+    CHECK(shadow.ff_ready());
+
+    // Narrowing validation: strict mode rejects 64 != 52; explicit prefix-slice clamps cleanly to 52.
+    std::vector<OpDiagShadowState::UploadItem> uploads;
+    std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots> un_slots{};
+    un_slots[0] = OpDiagDeltaActiveSlot{&d_unnarrowed, 1.0f};
+    CHECK(!shadow.recompose_delta_slots(un_slots, 0.25f, &sub_map, uploads, nullptr, 0, false, &err));
+    CHECK(shadow.dirty_vector_count() == 0);
+    CHECK(shadow.recompose_delta_slots(un_slots, 0.25f, &sub_map, uploads, nullptr, 0, true, &err));
+    CHECK(uploads.size() == kLayers * E * 4);
+    for (const auto& u : uploads) {
+        if (u.layer_idx == 0 && opdiag_is_ff_kind(u.kind)) {
+            CHECK(u.bytes == size_t(52) * sizeof(uint16_t));
+        }
+    }
+    // Reset back to base before 1,000x hot-swap test.
+    std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots> empty_slots{};
+    CHECK(shadow.recompose_delta_slots(empty_slots, 0.25f, &sub_map, uploads, nullptr, 0, false, &err));
+    CHECK(shadow.dirty_vector_count() == 0);
+    CHECK(shadow.ram_override_bytes() == 0);
+
+    // Build golden snapshots for 3 configs + base (-1).
+    auto make_slots = [&](int cfg) {
+        std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots> s{};
+        if (cfg == 0) {
+            s[0] = {&d0_2s, 1.0f};
+        } else if (cfg == 1) {
+            s[0] = {&d0_2s, 0.8f};
+            s[1] = {&d1_4s, 1.0f};
+        } else if (cfg == 2) {
+            s[0] = {&d0_2s, 1.0f};
+            s[1] = {&d1_4s, 1.0f};
+            s[2] = {&d2_4s, 1.0f}; // max raw sum up to 0.42 > 0.25 -> exercises hard clamp!
+        }
+        return s;
+    };
+    auto apply_cfg = [&](int cfg) -> bool {
+        auto s = make_slots(cfg);
+        if (!shadow.recompose_delta_slots(s, 0.25f, &sub_map, uploads, nullptr, 0, false, &err)) {
+            return false;
+        }
+        for (const auto& u : uploads) {
+            if (u.dev_dst != nullptr) std::memcpy(u.dev_dst, u.host_src, u.bytes);
+        }
+        return true;
+    };
+
+    std::vector<std::vector<std::vector<uint16_t>>> golden(3);
+    for (int c = 0; c < 3; ++c) {
+        CHECK(apply_cfg(c));
+        golden[static_cast<size_t>(c)] = sim_vecs;
+    }
+    // Check RAM-cached expert e==3 has active override when cfg==2.
+    CHECK(shadow.ram_override_ptr(0, 3, OpDiagScaleKind::Suh1) != nullptr);
+    CHECK(shadow.ram_override_ptr(0, 3, OpDiagScaleKind::Svh1) != nullptr);
+
+    // 1,000 randomized hot-swaps -> 0 ULP drift!
+    std::mt19937 crng(999);
+    std::uniform_int_distribution<int> cdist(-1, 2);
+    int drift_mismatches = 0;
+    for (int step = 0; step < 1000; ++step) {
+        const int cfg = (step == 999) ? -1 : cdist(crng);
+        CHECK(apply_cfg(cfg));
+        if (cfg == -1) {
+            CHECK(shadow.dirty_vector_count() == 0);
+            CHECK(shadow.ram_override_bytes() == 0);
+            CHECK(shadow.ram_override_ptr(0, 3, OpDiagScaleKind::Suh1) == nullptr);
+        }
+        if ((step % 50) == 0 || step == 999) {
+            const auto& exp = (cfg < 0) ? base_vecs : golden[static_cast<size_t>(cfg)];
+            for (size_t i = 0; i < sim_vecs.size(); ++i) {
+                if (sim_vecs[i] != exp[i]) ++drift_mismatches;
+            }
+        }
+    }
+    CHECK(drift_mismatches == 0);
+
+    // Verify transactional rollback on bad slot (active state & dirty flags preserved).
+    CHECK(apply_cfg(2));
+    const size_t dirty_before = shadow.dirty_vector_count();
+    const auto vram_before = sim_vecs;
+    auto bad_slots = make_slots(2);
+    bad_slots[2].scale = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!shadow.recompose_delta_slots(bad_slots, 0.25f, &sub_map, uploads, nullptr, 0, false, &err));
+    CHECK(shadow.dirty_vector_count() == dirty_before);
+    CHECK(sim_vecs == vram_before);
+
+    // Bad unmapped checkpoint layer in sub_map -> rejected transactionally.
+    OpDiagDelta d_bad_layer;
+    const auto bad_layer_blob = build_safetensors_blob(
+        "{\"exl3_gains.99.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[4,32],\"data_offsets\":[0,256]}}",
+        std::vector<uint8_t>(256, 0));
+    CHECK(load_opdiag_delta_safetensors_bytes(bad_layer_blob.data(), bad_layer_blob.size(), d_bad_layer, 0.25f, &err));
+    bad_slots = make_slots(2);
+    bad_slots[2] = {&d_bad_layer, 1.0f};
+    CHECK(!shadow.recompose_delta_slots(bad_slots, 0.25f, &sub_map, uploads, nullptr, 0, false, &err));
+    CHECK(shadow.dirty_vector_count() == dirty_before);
+
+    // Delta FF smaller than pool narrowed FF_l -> rejected.
+    OpDiagDelta d_too_small;
+    const auto small_blob = build_safetensors_blob(
+        "{\"exl3_gains.5.theta_svh1\":{\"dtype\":\"F16\",\"shape\":[4,48],\"data_offsets\":[0,384]}}",
+        std::vector<uint8_t>(384, 0));
+    CHECK(load_opdiag_delta_safetensors_bytes(small_blob.data(), small_blob.size(), d_too_small, 0.25f, &err));
+    bad_slots = make_slots(2);
+    bad_slots[2] = {&d_too_small, 1.0f};
+    CHECK(!shadow.recompose_delta_slots(bad_slots, 0.25f, &sub_map, uploads, nullptr, 0, true, &err));
+    CHECK(shadow.dirty_vector_count() == dirty_before);
+
+    std::printf("  PASS (112 tensors, F16/BF16/F32, 5 narrowed layers, RAM overrides, 1,000 swaps 0-ULP drift, rollback)\n");
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: Strict rejection of corrupted / NaN / Inf / mismatched delta files
+// ----------------------------------------------------------------------------
+void test_delta_safetensors_rejections() {
+    std::printf("[Test 8] Strict rejection of corrupted/NaN/Inf/mismatched delta safetensors...\n");
+    OpDiagDelta out;
+    std::string err;
+
+    // Missing file, too small, zero hdr_len, truncated header, truncated payload, trailing JSON.
+    CHECK(!load_opdiag_delta_safetensors("/tmp/does_not_exist_opdiag_12345.safetensors", out, 0.25f, &err));
+    CHECK(!load_opdiag_delta_safetensors_bytes(nullptr, 0, out, 0.25f, &err));
+    const std::vector<uint8_t> tiny(4, 0);
+    CHECK(!load_opdiag_delta_safetensors_bytes(tiny.data(), tiny.size(), out, 0.25f, &err));
+    const std::vector<uint8_t> zero_hdr(8, 0);
+    CHECK(!load_opdiag_delta_safetensors_bytes(zero_hdr.data(), zero_hdr.size(), out, 0.25f, &err));
+
+    const std::string ok_hdr = "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}";
+    const auto ok_blob = build_safetensors_blob(ok_hdr, std::vector<uint8_t>(16, 0));
+    CHECK(load_opdiag_delta_safetensors_bytes(ok_blob.data(), ok_blob.size(), out, 0.25f, &err));
+    CHECK(!load_opdiag_delta_safetensors_bytes(ok_blob.data(), ok_blob.size() - 1, out, 0.25f, &err)); // truncated payload
+    CHECK(!load_opdiag_delta_safetensors_bytes(ok_blob.data(), 12, out, 0.25f, &err)); // truncated header
+    CHECK(!load_opdiag_delta_safetensors_bytes(ok_blob.data(), ok_blob.size(), out, 0.0f, &err)); // invalid clamp
+    CHECK(!load_opdiag_delta_safetensors_bytes(ok_blob.data(), ok_blob.size(), out, std::numeric_limits<float>::quiet_NaN(), &err));
+
+    // Trailing JSON garbage, bad tensor name, 1-D shape, dup key, wrong dtype, wrong byte size.
+    auto bad_tail = build_safetensors_blob(ok_hdr + "x", std::vector<uint8_t>(16, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(bad_tail.data(), bad_tail.size(), out, 0.25f, &err));
+    auto bad_name = build_safetensors_blob(
+        "{\"bad.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}",
+        std::vector<uint8_t>(16, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(bad_name.data(), bad_name.size(), out, 0.25f, &err));
+    auto bad_1d = build_safetensors_blob(
+        "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[8],\"data_offsets\":[0,16]}}",
+        std::vector<uint8_t>(16, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(bad_1d.data(), bad_1d.size(), out, 0.25f, &err));
+    auto bad_dup = build_safetensors_blob(
+        "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]},"
+        "\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}",
+        std::vector<uint8_t>(16, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(bad_dup.data(), bad_dup.size(), out, 0.25f, &err));
+    auto bad_dt = build_safetensors_blob(
+        "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"I32\",\"shape\":[2,4],\"data_offsets\":[0,32]}}",
+        std::vector<uint8_t>(32, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(bad_dt.data(), bad_dt.size(), out, 0.25f, &err));
+    auto bad_sz = build_safetensors_blob(
+        "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,14]}}",
+        std::vector<uint8_t>(16, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(bad_sz.data(), bad_sz.size(), out, 0.25f, &err));
+
+    // Shape mismatches: num_experts, latent_dim, and svh1/suh2 FF dim at same layer.
+    auto mm_e = build_safetensors_blob(
+        "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]},"
+        "\"exl3_gains.5.theta_svh2\":{\"dtype\":\"F16\",\"shape\":[3,4],\"data_offsets\":[16,40]}}",
+        std::vector<uint8_t>(40, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(mm_e.data(), mm_e.size(), out, 0.25f, &err));
+    auto mm_l = build_safetensors_blob(
+        "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]},"
+        "\"exl3_gains.5.theta_svh2\":{\"dtype\":\"F16\",\"shape\":[2,8],\"data_offsets\":[16,48]}}",
+        std::vector<uint8_t>(48, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(mm_l.data(), mm_l.size(), out, 0.25f, &err));
+    auto mm_ff = build_safetensors_blob(
+        "{\"exl3_gains.5.theta_svh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]},"
+        "\"exl3_gains.5.theta_suh2\":{\"dtype\":\"F16\",\"shape\":[2,8],\"data_offsets\":[16,48]}}",
+        std::vector<uint8_t>(48, 0));
+    CHECK(!load_opdiag_delta_safetensors_bytes(mm_ff.data(), mm_ff.size(), out, 0.25f, &err));
+
+    // NaN / +Inf / -Inf rejection in F16, BF16, and F32.
+    for (uint16_t bad_h : {uint16_t(0x7E00u), uint16_t(0x7C00u), uint16_t(0xFC00u)}) {
+        std::vector<uint8_t> pl(16, 0);
+        std::memcpy(pl.data() + 4, &bad_h, 2);
+        auto bl = build_safetensors_blob(ok_hdr, pl);
+        CHECK(!load_opdiag_delta_safetensors_bytes(bl.data(), bl.size(), out, 0.25f, &err));
+    }
+    const std::string bf16_hdr = "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}";
+    for (uint16_t bad_b : {uint16_t(0x7FC0u), uint16_t(0x7F80u), uint16_t(0xFF80u)}) {
+        std::vector<uint8_t> pl(16, 0);
+        std::memcpy(pl.data() + 2, &bad_b, 2);
+        auto bl = build_safetensors_blob(bf16_hdr, pl);
+        CHECK(!load_opdiag_delta_safetensors_bytes(bl.data(), bl.size(), out, 0.25f, &err));
+    }
+    const std::string f32_hdr = "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F32\",\"shape\":[2,4],\"data_offsets\":[0,32]}}";
+    for (float bad_f : {std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::infinity(),
+                        -std::numeric_limits<float>::infinity()}) {
+        std::vector<uint8_t> pl(32, 0);
+        std::memcpy(pl.data() + 8, &bad_f, 4);
+        auto bl = build_safetensors_blob(f32_hdr, pl);
+        CHECK(!load_opdiag_delta_safetensors_bytes(bl.data(), bl.size(), out, 0.25f, &err));
+    }
+
+    std::printf("  PASS (all header/shape/dtype/truncation/NaN/Inf rejections)\n");
+}
+
 } // namespace
 
 int main() {
@@ -730,6 +1175,9 @@ int main() {
     test_cap_signs_and_loaders();
     test_core_v6_scale_and_perf();
     test_transactional_pending_dirty_state();
+    test_real_phase_b1_safetensors();
+    test_4scale_narrowed_ff_and_1k_swaps();
+    test_delta_safetensors_rejections();
 
     std::printf("\nSUMMARY: %d checks passed, %d failed\n", g_checks_passed, g_checks_failed);
     return (g_checks_failed == 0) ? 0 : 1;

@@ -11,6 +11,7 @@
 #include "nemochonk_q4_trunk.cuh"
 #include "nemochonk_runtime_lora.cuh"
 #include "nemochonk_lora_singlepass.cuh"
+#include "nemochonk_lora_qkv_2stage.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
 #include "safetensors_loader.hpp"
@@ -69,6 +70,9 @@ struct NemoChonkInitOptions {
     float lora_scale = 1.0f;
     std::string lora_slot0_spec;      // --lora-slot0 <dir[:scale]> (reversible OPSDC alpha0 in [0.0, 1.15])
     std::string lora_slot1_spec;      // --lora-slot1 <dir[:scale]> (always-on Living Core delta_t)
+    std::string opdiag_slot0_spec;    // --opdiag-slot0 <path[:scale]> (EXL3 scale-shadow delta safetensors)
+    std::string opdiag_slot1_spec;    // --opdiag-slot1 <path[:scale]> (EXL3 scale-shadow delta safetensors)
+    std::string opdiag_slot2_spec;    // --opdiag-slot2 <path[:scale]> (EXL3 scale-shadow delta safetensors)
     size_t lora_hotpool_mib = 128;    // NEFON_LORA_HOTPOOL_MIB (clamped [0, 1024])
     std::string runtime_lora_spec;
     float runtime_lora_scale = 1.0f;
@@ -221,6 +225,8 @@ public:
     Slot1Status slot1_status() const;
     // Slot 2 (Domain Cartridge Hot-Pool)
     Slot2Status slot2_status(const std::string& pinned_name = {}) const;
+    // OP-Diag EXL3 Scale-Shadow Status (0.00 ms/step, 0.00 MiB extra VRAM)
+    OpDiagPoolStatus opdiag_status() const { return moe_pool_.opdiag_status(); }
     size_t lora_hotpool_cap_mib() const noexcept { return lora_hotpool_cap_mib_; }
     size_t lora_hotpool_used_bytes() const noexcept { return lora_hotpool_used_bytes_; }
     // Core v6 Reserved Token IDs 992..995 Sampler Mask
@@ -786,6 +792,30 @@ private:
                 v_act ? slot_v : -1, y_v, out_v, stride_v,
                 x, M, in_dim,
                 d_lora_tmp_, runtime_lora_max_rank_, stream_,
+                active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
+            return;
+        }
+        // Block-1C (W3A-1): 2-stage horizontal {wq, wk, wv} + vertical 3-slot fusion (default 1).
+        if (active_targets >= 2 &&
+            lora_qkv_2stage_enabled() &&
+            lora_coalesced_mtiled_enabled() &&
+            M >= 1 && M <= kLoraQkv2StageMaxM &&
+            max_chunk_ > 0 &&
+            runtime_lora_max_rank_ > 0 &&
+            d_lora_tmp_ != nullptr &&
+            (!any_s2 || d_slot2_active_table_ptr_ != nullptr))
+        {
+            const size_t tmp_capacity_floats =
+                3 * static_cast<size_t>(max_chunk_) * static_cast<size_t>(runtime_lora_max_rank_);
+            launch_nemochonk_lora_qkv_2stage_3slot(
+                any_s0 ? d_slot0_slots_ : nullptr,
+                any_s1 ? d_slot1_slots_ : nullptr,
+                any_s2 ? d_slot2_active_table_ptr_ : nullptr,
+                q_act ? slot_q : -1, y_q, out_q, stride_q,
+                k_act ? slot_k : -1, y_k, out_k, stride_k,
+                v_act ? slot_v : -1, y_v, out_v, stride_v,
+                x, M, in_dim,
+                d_lora_tmp_, runtime_lora_max_rank_, tmp_capacity_floats, stream_,
                 active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
             return;
         }

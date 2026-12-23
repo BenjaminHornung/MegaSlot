@@ -96,6 +96,10 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_decensor.cu
     csrc/nemochonk/nemochonk_runtime_lora.cu
     csrc/nemochonk/nemochonk_lora_singlepass.cu
+    csrc/nemochonk/nemochonk_lora_qkv_2stage.cu
+    csrc/nemochonk/nemochonk_wbalsa_kernels.cu
+    csrc/nemochonk/nemochonk_4m_native.cu
+    csrc/nemochonk/nemochonk_longctx_4m_controller.cu
     csrc/nemochonk/nemochonk_moe_pool.cu
     csrc/nemochonk/nemochonk_engine.cu
 )
@@ -612,6 +616,19 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_lora_singlepass_cpu COMMAND test_lora_singlepass_cpu)
+
+    # CPU-only: Block-1C 2-stage horizontal QKV + vertical 3-slot LoRA reference & gating suite.
+    add_executable(test_lora_qkv_2stage_cpu tests/test_lora_qkv_2stage_cpu.cpp)
+    target_include_directories(test_lora_qkv_2stage_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_lora_qkv_2stage_cpu COMMAND test_lora_qkv_2stage_cpu)
+
+    # CPU-only: W3A-3 LongCtx4MController policy & non-aliasing orchestration suite.
+    add_executable(test_longctx_4m_controller_cpu tests/test_longctx_4m_controller_cpu.cpp)
+    target_include_directories(test_longctx_4m_controller_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_longctx_4m_controller_cpu COMMAND test_longctx_4m_controller_cpu)
 
     # CPU-only: Block-5 Homothetic + Layer-Allocated k & RELAY multi-hop replay suite.
     add_executable(test_block5_relay_k_alloc_cpu tests/test_block5_relay_k_alloc_cpu.cpp)

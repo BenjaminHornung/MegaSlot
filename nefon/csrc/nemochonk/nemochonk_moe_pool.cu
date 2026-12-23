@@ -6704,6 +6704,11 @@ void NemoChonkMoePool::release() {
     opdiag_h2d_recorded_ = false;
     opdiag_shadow_.clear();
     opdiag_shadow_enabled_ = false;
+    for (auto& d : opdiag_slot_deltas_) d.reset();
+    opdiag_slot_scales_.fill(0.0f);
+    for (auto& p : opdiag_slot_paths_) p.clear();
+    opdiag_clamp_limit_ = kDefaultOpDiagDeltaClamp;
+    opdiag_swap_count_ = 0;
     if (ev_exl3_stage_)   { (void)cudaEventDestroy(ev_exl3_stage_); ev_exl3_stage_ = nullptr; }
     if (ev_exl3_tok_h2d_) { (void)cudaEventDestroy(ev_exl3_tok_h2d_); ev_exl3_tok_h2d_ = nullptr; }
     if (h_exl3_stage_)    { (void)cudaFreeHost(h_exl3_stage_); h_exl3_stage_ = nullptr; }
@@ -8502,6 +8507,20 @@ void NemoChonkMoePool::init_exl3(
         }
 
         ld.layer_idx = l;
+        ld.checkpoint_layer_idx = l;
+        if (pfx.rfind("layers.", 0) == 0) {
+            size_t pos = 7;
+            int parsed_sub = 0;
+            bool got_digit = false;
+            while (pos < pfx.size() && pfx[pos] >= '0' && pfx[pos] <= '9') {
+                parsed_sub = parsed_sub * 10 + (pfx[pos] - '0');
+                got_digit = true;
+                ++pos;
+            }
+            if (got_digit && pos < pfx.size() && pfx[pos] == '.') {
+                ld.checkpoint_layer_idx = parsed_sub;
+            }
+        }
         ld.num_experts = E_l;
         ld.ff_dim = FF_l;
         max_num_experts_ = std::max(max_num_experts_, E_l);
@@ -8853,6 +8872,27 @@ void NemoChonkMoePool::init_exl3(
 
     exl3_experts_rel_end_ = v_off;
     if (opdiag_shadow_enabled_) {
+        // Also capture RAM-cached (non-VRAM) expert base scales so cold staging stays 0-ULP consistent.
+        std::vector<uint16_t> tmp_suh1(static_cast<size_t>(L));
+        std::vector<uint16_t> tmp_svh2(static_cast<size_t>(L));
+        for (int l = 0; l < num_layers; ++l) {
+            const auto& ld = layers_[size_t(l)];
+            for (int e = 0; e < ld.num_experts; ++e) {
+                const auto& ex = ld.exl3_experts[size_t(e)];
+                if (ex.in_vram || ex.w1_suh_raw == nullptr || ex.w2_svh_raw == nullptr) continue;
+                copy_scale_to_f16_host(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L),
+                                       reinterpret_cast<half*>(tmp_suh1.data()));
+                copy_scale_to_f16_host(ex.w2_svh_raw, ex.w2_svh_dtype, size_t(L),
+                                       reinterpret_cast<half*>(tmp_svh2.data()));
+                (void)opdiag_shadow_.capture_expert(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    tmp_suh1.data(),
+                    tmp_svh2.data(),
+                    nullptr,
+                    nullptr);
+            }
+        }
         opdiag_shadow_.finalize_capture();
         std::printf(
             "[NemoChonkMoE][OPDiag] Captured immutable base shadow: %zu/%zu experts, L=%d, base=%.3f MiB (0.0 MiB extra VRAM)\n",
@@ -9306,6 +9346,13 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
         }
         auto& ld = layers_[static_cast<size_t>(l)];
         ld.layer_idx = lm.layer_idx;
+        ld.checkpoint_layer_idx = l;
+        for (const auto& blk : cfg_.blocks) {
+            if (blk.ffn_type == FfnType::Moe && blk.moe_ordinal == l && blk.mixer_sublayer_idx >= 0) {
+                ld.checkpoint_layer_idx = blk.mixer_sublayer_idx;
+                break;
+            }
+        }
         ld.num_experts = lm.num_experts;
         ld.ff_dim = lm.ff_dim;
         ld.num_vram_slots = lm.num_vram_slots;
@@ -9457,7 +9504,7 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
     return true;
 }
 
-void NemoChonkMoePool::capture_opdiag_shadow_from_device() {
+void NemoChonkMoePool::capture_opdiag_shadow_from_device(bool include_ff) {
     if (!exl3_mode_ || layers_.empty() || cfg_.moe_latent_dim <= 0) {
         return;
     }
@@ -9474,21 +9521,183 @@ void NemoChonkMoePool::capture_opdiag_shadow_from_device() {
         const auto& ld = layers_[l];
         for (size_t e = 0; e < ld.exl3_experts.size(); ++e) {
             const auto& ex = ld.exl3_experts[e];
-            if (!ex.in_vram || ex.w1_gpu.suh == nullptr || ex.w2_gpu.svh == nullptr) {
-                continue;
+            if (ex.in_vram && ex.w1_gpu.suh != nullptr && ex.w2_gpu.svh != nullptr) {
+                HF_CUDA_CHECK(cudaMemcpy(tmp_suh1.data(), ex.w1_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(tmp_svh2.data(), ex.w2_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost));
+                (void)opdiag_shadow_.capture_expert(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    tmp_suh1.data(),
+                    tmp_svh2.data(),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
+            } else if (!ex.in_vram && ex.w1_suh_raw != nullptr && ex.w2_svh_raw != nullptr) {
+                copy_scale_to_f16_host(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L),
+                                       reinterpret_cast<half*>(tmp_suh1.data()));
+                copy_scale_to_f16_host(ex.w2_svh_raw, ex.w2_svh_dtype, size_t(L),
+                                       reinterpret_cast<half*>(tmp_svh2.data()));
+                (void)opdiag_shadow_.capture_expert(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    tmp_suh1.data(),
+                    tmp_svh2.data(),
+                    nullptr,
+                    nullptr);
             }
-            HF_CUDA_CHECK(cudaMemcpy(tmp_suh1.data(), ex.w1_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost));
-            HF_CUDA_CHECK(cudaMemcpy(tmp_svh2.data(), ex.w2_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost));
-            (void)opdiag_shadow_.capture_expert(
-                static_cast<uint32_t>(l),
-                static_cast<uint32_t>(e),
-                tmp_suh1.data(),
-                tmp_svh2.data(),
-                const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
-                const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
         }
     }
     opdiag_shadow_.finalize_capture();
+    if (include_ff) {
+        capture_opdiag_ff_shadow_from_device();
+    }
+}
+
+void NemoChonkMoePool::capture_opdiag_ff_shadow_from_device() {
+    if (!exl3_mode_ || layers_.empty() || !opdiag_shadow_.ready()) {
+        return;
+    }
+    std::vector<uint32_t> ff_per_layer(layers_.size(), 0u);
+    size_t max_ff = 0;
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        const int ff_l = (layers_[l].ff_dim > 0) ? layers_[l].ff_dim : cfg_.moe_expert_hidden_dim;
+        if (ff_l <= 0) return;
+        ff_per_layer[l] = static_cast<uint32_t>(ff_l);
+        max_ff = std::max(max_ff, static_cast<size_t>(ff_l));
+    }
+    if (!opdiag_shadow_.configure_ff_shadow(ff_per_layer)) {
+        return;
+    }
+    std::vector<uint16_t> tmp_svh1(max_ff);
+    std::vector<uint16_t> tmp_suh2(max_ff);
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        const auto& ld = layers_[l];
+        const size_t ff_l = static_cast<size_t>(ff_per_layer[l]);
+        const size_t vec_bytes = ff_l * sizeof(uint16_t);
+        for (size_t e = 0; e < ld.exl3_experts.size(); ++e) {
+            const auto& ex = ld.exl3_experts[e];
+            if (ex.in_vram && ex.w1_gpu.svh != nullptr && ex.w2_gpu.suh != nullptr) {
+                HF_CUDA_CHECK(cudaMemcpy(tmp_svh1.data(), ex.w1_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(tmp_suh2.data(), ex.w2_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost));
+                (void)opdiag_shadow_.capture_expert_ff(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    tmp_svh1.data(),
+                    tmp_suh2.data(),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.svh)),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.suh)));
+            } else if (!ex.in_vram && ex.w1_svh_raw != nullptr && ex.w2_suh_raw != nullptr) {
+                copy_scale_to_f16_host(ex.w1_svh_raw, ex.w1_svh_dtype, ff_l,
+                                       reinterpret_cast<half*>(tmp_svh1.data()));
+                copy_scale_to_f16_host(ex.w2_suh_raw, ex.w2_suh_dtype, ff_l,
+                                       reinterpret_cast<half*>(tmp_suh2.data()));
+                (void)opdiag_shadow_.capture_expert_ff(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    tmp_svh1.data(),
+                    tmp_suh2.data(),
+                    nullptr,
+                    nullptr);
+            }
+        }
+    }
+    opdiag_shadow_.finalize_ff_capture();
+}
+
+std::unordered_map<uint32_t, uint32_t> NemoChonkMoePool::build_opdiag_sublayer_map() const {
+    std::unordered_map<uint32_t, uint32_t> map;
+    map.reserve(layers_.size() * 2 + 4);
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        const int ckpt_l = (layers_[l].checkpoint_layer_idx >= 0)
+            ? layers_[l].checkpoint_layer_idx
+            : static_cast<int>(l);
+        map[static_cast<uint32_t>(ckpt_l)] = static_cast<uint32_t>(l);
+    }
+    return map;
+}
+
+bool NemoChonkMoePool::flush_opdiag_uploads(
+    const std::vector<OpDiagShadowState::UploadItem>& uploads,
+    const OpDiagShadowState::PendingDirtyUpdate& pending,
+    cudaStream_t stream,
+    std::string* err)
+{
+    std::vector<size_t> issued_indices;
+    issued_indices.reserve(uploads.size());
+    for (size_t i = 0; i < uploads.size(); ++i) {
+        const auto& item = uploads[i];
+        if (item.dev_dst == nullptr) {
+            continue; // RAM-cached expert: updated in ram_scale_overrides_ on commit
+        }
+        if (cudaMemcpyAsync(item.dev_dst, item.host_src, item.bytes,
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (err) *err = "opdiag: cudaMemcpyAsync failed during scale upload";
+            for (size_t idx : issued_indices) {
+                opdiag_shadow_.mark_item_dirty(
+                    uploads[idx].layer_idx, uploads[idx].expert_idx, uploads[idx].kind);
+            }
+            return false;
+        }
+        issued_indices.push_back(i);
+    }
+    if (!issued_indices.empty()) {
+        if (cudaEventRecord(ev_opdiag_h2d_, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (err) *err = "opdiag: cudaEventRecord failed after scale upload";
+            for (size_t idx : issued_indices) {
+                opdiag_shadow_.mark_item_dirty(
+                    uploads[idx].layer_idx, uploads[idx].expert_idx, uploads[idx].kind);
+            }
+            return false;
+        }
+        opdiag_h2d_recorded_ = true;
+    }
+    opdiag_shadow_.commit_dirty_update(pending);
+    return true;
+}
+
+bool NemoChonkMoePool::recompute_and_apply_opdiag_slots(
+    const std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots>& slots,
+    float clamp_limit,
+    cudaStream_t stream,
+    std::string* err)
+{
+    if (!opdiag_shadow_enabled_ || !exl3_mode_ || !opdiag_shadow_.ready()) {
+        if (err) *err = "opdiag: shadow state is not ready";
+        return false;
+    }
+    if (opdiag_h2d_recorded_ && ev_opdiag_h2d_ != nullptr) {
+        if (cudaEventSynchronize(ev_opdiag_h2d_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (err) *err = "opdiag: cudaEventSynchronize failed";
+            return false;
+        }
+        opdiag_h2d_recorded_ = false;
+    }
+    const auto sub_map = build_opdiag_sublayer_map();
+    size_t need_elems = 0;
+    if (!opdiag_shadow_.estimate_delta_upload_elems(slots, &sub_map, need_elems, false, err)) {
+        return false;
+    }
+    if (!ensure_opdiag_pinned_stage(need_elems)) {
+        if (err) *err = "opdiag: failed to allocate pinned staging buffer";
+        return false;
+    }
+    if (need_elems > 0 && ev_opdiag_h2d_ == nullptr) {
+        if (cudaEventCreateWithFlags(&ev_opdiag_h2d_, cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (err) *err = "opdiag: failed to create H2D sync event";
+            return false;
+        }
+    }
+    std::vector<OpDiagShadowState::UploadItem> uploads;
+    OpDiagShadowState::PendingDirtyUpdate pending;
+    if (!opdiag_shadow_.recompose_delta_slots(
+            slots, clamp_limit, &sub_map, uploads,
+            h_opdiag_stage_, h_opdiag_stage_elems_, false, err, &pending)) {
+        return false;
+    }
+    return flush_opdiag_uploads(uploads, pending, stream, err);
 }
 
 bool NemoChonkMoePool::ensure_opdiag_pinned_stage(size_t need_elems) noexcept {
@@ -9560,6 +9769,11 @@ void NemoChonkMoePool::set_opdiag_shadow_enabled(bool on) {
             h_opdiag_stage_elems_ = 0;
         }
         opdiag_shadow_.clear();
+        for (auto& d : opdiag_slot_deltas_) d.reset();
+        opdiag_slot_scales_.fill(0.0f);
+        for (auto& p : opdiag_slot_paths_) p.clear();
+        opdiag_clamp_limit_ = kDefaultOpDiagDeltaClamp;
+        opdiag_swap_count_ = 0;
         return;
     }
     opdiag_shadow_enabled_ = true;
@@ -9655,8 +9869,8 @@ bool NemoChonkMoePool::reset_opdiag_to_base(cudaStream_t stream) {
     if (opdiag_shadow_.dirty_vector_count() == 0) {
         return true;
     }
-    const size_t full_elems = opdiag_shadow_.base_shadow_bytes() / sizeof(uint16_t);
-    if (!ensure_opdiag_pinned_stage(full_elems)) {
+    const size_t need_elems = opdiag_shadow_.dirty_staging_elems();
+    if (!ensure_opdiag_pinned_stage(need_elems)) {
         return false;
     }
     if (ev_opdiag_h2d_ == nullptr) {
@@ -9671,27 +9885,164 @@ bool NemoChonkMoePool::reset_opdiag_to_base(cudaStream_t stream) {
             uploads, h_opdiag_stage_, h_opdiag_stage_elems_, false, &pending)) {
         return false;
     }
-    bool issued_any = false;
-    for (const auto& item : uploads) {
-        if (item.dev_dst == nullptr) {
-            continue;
-        }
-        if (cudaMemcpyAsync(item.dev_dst, item.host_src, item.bytes,
-                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        issued_any = true;
+    return flush_opdiag_uploads(uploads, pending, stream, nullptr);
+}
+
+bool NemoChonkMoePool::apply_opdiag_slot_from_file(
+    int slot_idx,
+    const std::string& path,
+    float scale,
+    cudaStream_t stream,
+    std::string* err)
+{
+    auto fail = [&](const std::string& msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= kMaxOpDiagSlots) {
+        return fail("opdiag: slot_idx out of range");
     }
-    if (issued_any) {
-        if (cudaEventRecord(ev_opdiag_h2d_, stream) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        opdiag_h2d_recorded_ = true;
+    if (!std::isfinite(scale)) {
+        return fail("opdiag: non-finite slot scale");
     }
-    opdiag_shadow_.commit_dirty_update(pending);
+    if (!exl3_mode_ || layers_.empty() || cfg_.moe_latent_dim <= 0) {
+        return fail("opdiag: MoE pool is not initialized in EXL3 mode");
+    }
+
+    auto next_delta = std::make_unique<OpDiagDelta>();
+    if (!load_opdiag_delta_safetensors(path, *next_delta, opdiag_clamp_limit_, err)) {
+        return false;
+    }
+
+    // Validate full compatibility against pool geometry BEFORE mutating shadow or slots.
+    const auto sub_map = build_opdiag_sublayer_map();
+    if (next_delta->latent_dim != 0 &&
+        next_delta->latent_dim != static_cast<uint32_t>(cfg_.moe_latent_dim)) {
+        return fail("opdiag: delta latent_dim (" + std::to_string(next_delta->latent_dim) +
+                    ") != pool latent_dim (" + std::to_string(cfg_.moe_latent_dim) + ")");
+    }
+    for (const auto& t : next_delta->tensors) {
+        const auto it = sub_map.find(t.layer_idx);
+        if (it == sub_map.end()) {
+            return fail("opdiag: delta layer_idx " + std::to_string(t.layer_idx) +
+                        " does not match any MoE layer in pool");
+        }
+        const auto& ld = layers_[static_cast<size_t>(it->second)];
+        if (t.num_experts > static_cast<uint32_t>(ld.num_experts)) {
+            return fail("opdiag: delta num_experts (" + std::to_string(t.num_experts) +
+                        ") exceeds pool layer " + std::to_string(it->second) +
+                        " experts (" + std::to_string(ld.num_experts) + ")");
+        }
+        if (opdiag_is_ff_kind(t.kind)) {
+            const uint32_t target_ff = static_cast<uint32_t>(
+                (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim);
+            if (t.dim != target_ff) {
+                return fail("opdiag: delta FF dim (" + std::to_string(t.dim) +
+                            ") != pool narrowed FF_l (" + std::to_string(target_ff) +
+                            ") at checkpoint layer " + std::to_string(t.layer_idx));
+            }
+        } else if (t.dim != static_cast<uint32_t>(cfg_.moe_latent_dim)) {
+            return fail("opdiag: delta dim (" + std::to_string(t.dim) +
+                        ") != pool latent_dim (" + std::to_string(cfg_.moe_latent_dim) + ")");
+        }
+    }
+
+    // Lazily activate 2-scale (and 4-scale only when required) immutable base shadows.
+    if (!opdiag_shadow_enabled_) {
+        opdiag_shadow_enabled_ = true;
+    }
+    if (!opdiag_shadow_.ready()) {
+        capture_opdiag_shadow_from_device(next_delta->has_4_scales);
+    } else if (next_delta->has_4_scales && !opdiag_shadow_.ff_ready()) {
+        capture_opdiag_ff_shadow_from_device();
+    }
+    if (!opdiag_shadow_.ready()) {
+        return fail("opdiag: failed to capture base shadow");
+    }
+    if (next_delta->has_4_scales && !opdiag_shadow_.ff_ready()) {
+        return fail("opdiag: failed to capture 4-scale FF base shadow");
+    }
+
+    std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots> next_slots{};
+    for (size_t s = 0; s < kMaxOpDiagSlots; ++s) {
+        if (s == static_cast<size_t>(slot_idx)) {
+            next_slots[s] = OpDiagDeltaActiveSlot{next_delta.get(), scale};
+        } else {
+            next_slots[s] = OpDiagDeltaActiveSlot{opdiag_slot_deltas_[s].get(), opdiag_slot_scales_[s]};
+        }
+    }
+    if (!recompute_and_apply_opdiag_slots(next_slots, opdiag_clamp_limit_, stream, err)) {
+        return false;
+    }
+    opdiag_slot_deltas_[static_cast<size_t>(slot_idx)] = std::move(next_delta);
+    opdiag_slot_scales_[static_cast<size_t>(slot_idx)] = scale;
+    opdiag_slot_paths_[static_cast<size_t>(slot_idx)] = path;
+    ++opdiag_swap_count_;
     return true;
+}
+
+bool NemoChonkMoePool::clear_opdiag_slot(int slot_idx, cudaStream_t stream) {
+    if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= kMaxOpDiagSlots) {
+        return false;
+    }
+    const size_t idx = static_cast<size_t>(slot_idx);
+    if (!opdiag_slot_deltas_[idx]) {
+        return true;
+    }
+    bool any_other = false;
+    std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots> next_slots{};
+    for (size_t s = 0; s < kMaxOpDiagSlots; ++s) {
+        if (s == idx) continue;
+        if (opdiag_slot_deltas_[s]) {
+            next_slots[s] = OpDiagDeltaActiveSlot{opdiag_slot_deltas_[s].get(), opdiag_slot_scales_[s]};
+            if (opdiag_slot_scales_[s] != 0.0f) any_other = true;
+        }
+    }
+    const bool ok = any_other
+        ? recompute_and_apply_opdiag_slots(next_slots, opdiag_clamp_limit_, stream, nullptr)
+        : reset_opdiag_to_base(stream);
+    if (!ok) {
+        return false;
+    }
+    opdiag_slot_deltas_[idx].reset();
+    opdiag_slot_scales_[idx] = 0.0f;
+    opdiag_slot_paths_[idx].clear();
+    ++opdiag_swap_count_;
+    return true;
+}
+
+OpDiagPoolStatus NemoChonkMoePool::opdiag_status() const {
+    OpDiagPoolStatus st{};
+    st.enabled = opdiag_shadow_enabled_;
+    st.ready = opdiag_shadow_.ready();
+    st.ff_shadow_ready = opdiag_shadow_.ff_ready();
+    st.captured_experts = opdiag_shadow_.captured_experts();
+    st.total_experts = opdiag_shadow_.total_experts();
+    st.dirty_vectors = opdiag_shadow_.dirty_vector_count();
+    st.base_shadow_bytes = opdiag_shadow_.base_shadow_bytes();
+    st.staging_bytes = h_opdiag_stage_elems_ * sizeof(uint16_t) + opdiag_shadow_.staging_bytes();
+    st.ram_override_bytes = opdiag_shadow_.ram_override_bytes();
+    st.extra_vram_bytes = 0;
+    st.swap_count = opdiag_swap_count_;
+    size_t delta_bytes = 0;
+    for (size_t s = 0; s < kMaxOpDiagSlots; ++s) {
+        if (!opdiag_slot_deltas_[s]) continue;
+        const auto& d = *opdiag_slot_deltas_[s];
+        st.slots[s].active = true;
+        st.slots[s].path = opdiag_slot_paths_[s];
+        st.slots[s].scale = opdiag_slot_scales_[s];
+        st.slots[s].clamp_limit = d.clamp_limit;
+        st.slots[s].num_tensors = d.num_tensors;
+        st.slots[s].num_layers = d.num_moe_layers;
+        st.slots[s].has_4_scales = d.has_4_scales;
+        st.slots[s].payload_bytes = d.payload_bytes;
+        delta_bytes += d.payload_bytes;
+    }
+    st.delta_bytes = delta_bytes;
+    st.total_host_bytes = opdiag_shadow_.total_host_bytes() +
+                          h_opdiag_stage_elems_ * sizeof(uint16_t) +
+                          delta_bytes;
+    return st;
 }
 
 void NemoChonkMoePool::init_exl3_synthetic(
@@ -9766,6 +10117,7 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         }
         auto& ld = layers_[size_t(l)];
         ld.layer_idx = l;
+        ld.checkpoint_layer_idx = l;
         ld.num_experts = E_l;
         ld.ff_dim = FF_l;
         max_num_experts_ = std::max(max_num_experts_, E_l);
@@ -10020,7 +10372,9 @@ void NemoChonkMoePool::stage_cold_exl3_expert_async(
     int ff_dim,
     hf::Exl3Linear& out_w1,
     hf::Exl3Linear& out_w2,
-    cudaStream_t compute_stream)
+    cudaStream_t compute_stream,
+    int layer_idx,
+    int expert_idx)
 {
     const int L = cfg_.moe_latent_dim;
     const int FF = (ff_dim > 0) ? ff_dim : cfg_.moe_expert_hidden_dim;
@@ -10032,15 +10386,30 @@ void NemoChonkMoePool::stage_cold_exl3_expert_async(
     const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
         ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF);
     std::memcpy(h_exl3_stage_ + offs.off_w1_t, ex.w1_trellis_raw, ex.w1_trellis_bytes);
-    copy_scale_to_f16_host(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L),
-                           reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w1_suh));
-    copy_scale_to_f16_host(ex.w1_svh_raw, ex.w1_svh_dtype, size_t(FF),
-                           reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w1_svh));
+    const bool check_ram_opdiag =
+        (opdiag_shadow_enabled_ && layer_idx >= 0 && expert_idx >= 0 &&
+         opdiag_shadow_.dirty_vector_count() > 0);
+    auto fill_scale = [&](const void* raw, const std::string& dtype, size_t cnt,
+                          OpDiagScaleKind kind, half* dst) {
+        if (check_ram_opdiag) {
+            if (const uint16_t* ov = opdiag_shadow_.ram_override_ptr(
+                    static_cast<uint32_t>(layer_idx),
+                    static_cast<uint32_t>(expert_idx), kind)) {
+                std::memcpy(dst, ov, cnt * sizeof(uint16_t));
+                return;
+            }
+        }
+        copy_scale_to_f16_host(raw, dtype, cnt, dst);
+    };
+    fill_scale(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L), OpDiagScaleKind::Suh1,
+               reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w1_suh));
+    fill_scale(ex.w1_svh_raw, ex.w1_svh_dtype, size_t(FF), OpDiagScaleKind::Svh1,
+               reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w1_svh));
     std::memcpy(h_exl3_stage_ + offs.off_w2_t, ex.w2_trellis_raw, ex.w2_trellis_bytes);
-    copy_scale_to_f16_host(ex.w2_suh_raw, ex.w2_suh_dtype, size_t(FF),
-                           reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w2_suh));
-    copy_scale_to_f16_host(ex.w2_svh_raw, ex.w2_svh_dtype, size_t(L),
-                           reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w2_svh));
+    fill_scale(ex.w2_suh_raw, ex.w2_suh_dtype, size_t(FF), OpDiagScaleKind::Suh2,
+               reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w2_suh));
+    fill_scale(ex.w2_svh_raw, ex.w2_svh_dtype, size_t(L), OpDiagScaleKind::Svh2,
+               reinterpret_cast<half*>(h_exl3_stage_ + offs.off_w2_svh));
 
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_exl3_stage_, h_exl3_stage_, ex.vram_bytes,
@@ -11150,7 +11519,7 @@ void NemoChonkMoePool::finish_exl3_m1(
 
         hf::Exl3Linear w1{};
         hf::Exl3Linear w2{};
-        stage_cold_exl3_expert_async(ex, FF, w1, w2, compute_stream);
+        stage_cold_exl3_expert_async(ex, FF, w1, w2, compute_stream, layer_idx, e);
 
         hf::launch_exl3_linear(d_exl3_x_f16_, d_exl3_ws_, w1, d_exl3_h1_f32_, nullptr, 1, compute_stream);
         clamped_relu2_f32_to_f16_kernel<<<(FF + 255) / 256, 256, 0, compute_stream>>>(
@@ -11287,7 +11656,7 @@ void NemoChonkMoePool::finish_exl3_batch(
                 stats_.hits_vram += uint64_t(cnt);
                 stats_.total_vram_hits += uint64_t(cnt);
             } else {
-                stage_cold_exl3_expert_async(ex, FF, w1, w2, compute_stream);
+                stage_cold_exl3_expert_async(ex, FF, w1, w2, compute_stream, layer_idx, e);
                 stats_.hits_ram += uint64_t(cnt);
                 stats_.total_ram_misses += uint64_t(cnt);
             }

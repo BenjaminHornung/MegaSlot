@@ -247,6 +247,30 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if constexpr (requires { nopt.opdiag_slot0_spec = opt.opdiag_slot0_spec; }) {
+                nopt.opdiag_slot0_spec = opt.opdiag_slot0_spec;
+                if (nopt.opdiag_slot0_spec.empty()) {
+                    if (const char* od0 = hf::env::get("NEFON_OPDIAG_SLOT0"); od0 && od0[0] != '\0') {
+                        nopt.opdiag_slot0_spec = od0;
+                    }
+                }
+            }
+            if constexpr (requires { nopt.opdiag_slot1_spec = opt.opdiag_slot1_spec; }) {
+                nopt.opdiag_slot1_spec = opt.opdiag_slot1_spec;
+                if (nopt.opdiag_slot1_spec.empty()) {
+                    if (const char* od1 = hf::env::get("NEFON_OPDIAG_SLOT1"); od1 && od1[0] != '\0') {
+                        nopt.opdiag_slot1_spec = od1;
+                    }
+                }
+            }
+            if constexpr (requires { nopt.opdiag_slot2_spec = opt.opdiag_slot2_spec; }) {
+                nopt.opdiag_slot2_spec = opt.opdiag_slot2_spec;
+                if (nopt.opdiag_slot2_spec.empty()) {
+                    if (const char* od2 = hf::env::get("NEFON_OPDIAG_SLOT2"); od2 && od2[0] != '\0') {
+                        nopt.opdiag_slot2_spec = od2;
+                    }
+                }
+            }
             if constexpr (requires { nopt.lora_hotpool_mib = size_t{128}; }) {
                 if (const char* hp = hf::env::get("NEFON_LORA_HOTPOOL_MIB"); hp && hp[0] != '\0') {
                     char* end = nullptr;

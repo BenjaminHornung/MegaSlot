@@ -1760,7 +1760,7 @@ inline int apply_speculative_phase_barrier(
 struct PersistentVerifyController {
     static constexpr size_t kThinkTailCap = 2048;
     static constexpr int kDefaultMaxContinuousNudges = 6;
-    static constexpr int kDefaultMaxToolNudges = 2;
+    static constexpr int kDefaultMaxToolNudges = 0;
     static constexpr size_t kSegmentDigestCap = 4;
     static constexpr int kMinInterNudgeTokens = 16;
     static constexpr size_t kMinInterNudgeNonWsBytes = 24;
@@ -1897,7 +1897,7 @@ struct PersistentVerifyController {
     }
 
     bool active() const noexcept {
-        if (disabled_for_turn || cue_ids.empty() || think_close_id < 0) return false;
+        if (disabled_for_turn || has_active_tools || cue_ids.empty() || think_close_id < 0) return false;
         return continuous ? (passes_used < effective_max_checks()) : (passes_remaining > 0);
     }
 
@@ -1991,6 +1991,13 @@ struct PersistentVerifyController {
         return false;
     }
 
+    static bool has_raw_tool_markup_in_think_tail(const std::string& tail) noexcept {
+        return tail.find("</parameter>") != std::string::npos ||
+               tail.find("</invoke>") != std::string::npos ||
+               tail.find("<invoke ") != std::string::npos ||
+               tail.find("[TOOL_CALLS]") != std::string::npos;
+    }
+
     bool should_intercept(
         bool in_think,
         int64_t candidate_tok,
@@ -2000,6 +2007,14 @@ struct PersistentVerifyController {
         if (disabled_for_turn) return false;
         if (!in_think || candidate_tok != think_close_id) return false;
         if (cue_ids.empty() || think_close_id < 0) return false;
+        if (has_raw_tool_markup_in_think_tail(think_tail)) {
+            disable_for_turn("tool_xml_in_think");
+            return false;
+        }
+        if (has_active_tools) {
+            if (stop_reason.empty()) stop_reason = "active_tools_round";
+            return false;
+        }
 
         // Inter-nudge repetition / near-empty guard (O(1) memory, arbitrary period length).
         if (passes_used > 0 && segment_digest_count > 0) {
@@ -2047,8 +2062,7 @@ struct PersistentVerifyController {
         const int eff_max = effective_max_checks();
         if (passes_used >= eff_max) {
             if (stop_reason.empty()) {
-                const int base_max = std::min(std::max(0, max_checks), std::max(0, max_continuous_nudges));
-                stop_reason = (has_active_tools && eff_max < base_max) ? "max_checks_tools" : "max_checks";
+                stop_reason = has_active_tools ? "active_tools_round" : "max_checks";
             }
             return false;
         }

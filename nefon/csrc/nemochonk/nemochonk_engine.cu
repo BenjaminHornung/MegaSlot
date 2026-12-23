@@ -2329,6 +2329,21 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             opt_.lora_slot1_spec = s1;
         }
     }
+    if (opt_.opdiag_slot0_spec.empty()) {
+        if (const char* od0 = hf::env::get("NEFON_OPDIAG_SLOT0"); od0 && od0[0] != '\0') {
+            opt_.opdiag_slot0_spec = od0;
+        }
+    }
+    if (opt_.opdiag_slot1_spec.empty()) {
+        if (const char* od1 = hf::env::get("NEFON_OPDIAG_SLOT1"); od1 && od1[0] != '\0') {
+            opt_.opdiag_slot1_spec = od1;
+        }
+    }
+    if (opt_.opdiag_slot2_spec.empty()) {
+        if (const char* od2 = hf::env::get("NEFON_OPDIAG_SLOT2"); od2 && od2[0] != '\0') {
+            opt_.opdiag_slot2_spec = od2;
+        }
+    }
     {
         size_t hp_mib = opt.lora_hotpool_mib;
         if (const char* hp = hf::env::get("NEFON_LORA_HOTPOOL_MIB"); hp && hp[0] != '\0') {
@@ -2926,6 +2941,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                                    lora_fused_multislot_enabled() ? "1" : "0");
         fpi.env_flags.emplace_back("NEFON_LORA_SINGLE_PASS",
                                    lora_single_pass_enabled() ? "1" : "0");
+        fpi.env_flags.emplace_back("NEFON_LORA_QKV_2STAGE",
+                                   lora_qkv_2stage_enabled() ? "1" : "0");
 
         mslot_fp = mslot::compute_mslot_fingerprint(fpi);
         mslot_fp_hex = mslot::hex16(mslot_fp);
@@ -4153,9 +4170,10 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             double(lora_hotpool_used_bytes_) / (1024.0 * 1024.0),
             lora_hotpool_cap_mib_);
         std::fprintf(stderr,
-            "[nemochonk] Runtime LoRA dispatch: mtiled=%d fused_3slot=%d single_pass=%d\n",
+            "[nemochonk] Runtime LoRA dispatch: mtiled=%d fused_3slot=%d qkv_2stage=%d single_pass=%d\n",
             lora_coalesced_mtiled_enabled() ? 1 : 0,
             lora_fused_multislot_enabled() ? 1 : 0,
+            lora_qkv_2stage_enabled() ? 1 : 0,
             lora_single_pass_enabled() ? 1 : 0);
         std::fflush(stderr);
     } else if (!mslot_hit && (!opt_.lora_slot0_spec.empty() || !opt_.lora_slot1_spec.empty() || !opt_.runtime_lora_spec.empty())) {
@@ -4637,9 +4655,10 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                     double(slot0_vram_bytes_ + slot1_vram_bytes_ + runtime_lora_vram_bytes_) / (1024.0 * 1024.0),
                     rt_sec);
                 std::fprintf(stderr,
-                    "[nemochonk] Runtime LoRA dispatch: mtiled=%d fused_3slot=%d single_pass=%d\n",
+                    "[nemochonk] Runtime LoRA dispatch: mtiled=%d fused_3slot=%d qkv_2stage=%d single_pass=%d\n",
                     lora_coalesced_mtiled_enabled() ? 1 : 0,
                     lora_fused_multislot_enabled() ? 1 : 0,
+                    lora_qkv_2stage_enabled() ? 1 : 0,
                     lora_single_pass_enabled() ? 1 : 0);
                 for (size_t ai = 0; ai < loaded.size(); ++ai) {
                     const auto& la = loaded[ai];
@@ -5042,6 +5061,57 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                     mslot_path.c_str(), mslot_fp_hex.c_str());
                 std::fflush(stderr);
             }
+        }
+    }
+
+    // ---- W3A-2: OP-Diag EXL3 Scale-Shadow Delta Slots (applied after .mslot load/save) ----
+    // Applying post-save keeps .mslot strictly clean base weights and covers both cold & warm boots.
+    {
+        auto parse_opdiag_spec = [](const std::string& spec, std::string& out_path, float& out_scale) {
+            out_path = spec;
+            out_scale = 1.0f;
+            const size_t sep = spec.rfind(':');
+            // Avoid splitting Windows drive letters (e.g. "C:\foo\delta.safetensors" where sep == 1).
+            if (sep != std::string::npos && sep > 2 && sep + 1 < spec.size()) {
+                const std::string suffix = spec.substr(sep + 1);
+                if (!std::isspace(static_cast<unsigned char>(suffix[0]))) {
+                    char* end = nullptr;
+                    const float sc = std::strtof(suffix.c_str(), &end);
+                    if (end == suffix.c_str() + suffix.size() && std::isfinite(sc)) {
+                        out_path = spec.substr(0, sep);
+                        out_scale = sc;
+                    }
+                }
+            }
+        };
+        const std::string* od_specs[3] = {
+            &opt_.opdiag_slot0_spec,
+            &opt_.opdiag_slot1_spec,
+            &opt_.opdiag_slot2_spec,
+        };
+        for (int slot_idx = 0; slot_idx < 3; ++slot_idx) {
+            if (od_specs[slot_idx]->empty()) continue;
+            std::string od_path;
+            float od_scale = 1.0f;
+            parse_opdiag_spec(*od_specs[slot_idx], od_path, od_scale);
+            if (od_path.empty()) {
+                throw std::runtime_error(
+                    "Invalid OP-Diag slot" + std::to_string(slot_idx) +
+                    " spec '" + *od_specs[slot_idx] + "': empty path");
+            }
+            std::string od_err;
+            if (!moe_pool_.apply_opdiag_slot_from_file(slot_idx, od_path, od_scale, stream_, &od_err)) {
+                throw std::runtime_error(
+                    "Failed to apply OP-Diag slot" + std::to_string(slot_idx) +
+                    " ('" + od_path + "'): " + (od_err.empty() ? "unknown error" : od_err));
+            }
+            const OpDiagPoolStatus od_st = moe_pool_.opdiag_status();
+            std::fprintf(stderr,
+                "[nemochonk] OP-Diag slot%d applied: '%s' (scale=%.2f, host_shadow=%.2f MiB, 0.00 MiB VRAM)\n",
+                slot_idx, od_path.c_str(),
+                static_cast<double>(od_scale),
+                double(od_st.total_host_bytes) / (1024.0 * 1024.0));
+            std::fflush(stderr);
         }
     }
 

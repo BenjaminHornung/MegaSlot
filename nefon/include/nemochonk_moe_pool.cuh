@@ -235,14 +235,22 @@ public:
     size_t exl3_reclaimed_scratch_bytes() const noexcept { return exl3_reclaimed_scratch_bytes_; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
 
-    // P2-A OP-Diag EXL3 FP32-Base-Shadow Hot-Swap (opt-in via NEFON_OPDIAG_SHADOW / MEGASLOT_*; default 0).
-    // Writes recomposed FP16 scales into existing resident w1_suh / w2_svh device buffers:
-    //   0.00 ms/step decode overhead, 0.0 MiB extra VRAM, 0 HIP graph recaptures.
+    // P2-A / W3A-2 OP-Diag EXL3 FP32-Base-Shadow Hot-Swap (opt-in via NEFON_OPDIAG_SHADOW / MEGASLOT_*; default 0).
+    // Writes recomposed FP16 scales into existing resident w1_suh / w2_svh (and w1_svh / w2_suh for 4-scale)
+    // device buffers: 0.00 ms/step decode overhead, 0.00 MiB extra VRAM, 0 HIP graph recaptures.
     void set_opdiag_shadow_enabled(bool on);
     bool opdiag_shadow_ready() const noexcept;
     size_t opdiag_shadow_host_bytes() const noexcept;
     bool apply_opdiag_deltas(const OpDiagActiveSet& active, cudaStream_t stream);
     bool reset_opdiag_to_base(cudaStream_t stream);
+    bool apply_opdiag_slot_from_file(
+        int slot_idx,
+        const std::string& path,
+        float scale,
+        cudaStream_t stream,
+        std::string* err = nullptr);
+    bool clear_opdiag_slot(int slot_idx, cudaStream_t stream);
+    OpDiagPoolStatus opdiag_status() const;
 
     // Synthetic 100%-VRAM (or partial when max_resident_per_layer >= 0) EXL3-v5 initializer for GPU tests.
     void init_exl3_synthetic(
@@ -360,6 +368,7 @@ private:
 
     struct LayerDesc {
         int layer_idx = 0;
+        int checkpoint_layer_idx = -1; // sublayer idx from checkpoint (e.g. 5,7,9,...,66) for exl3_gains.<L>
         int num_experts = 0; // per-layer routed expert count E_l (layer-adaptive REAM)
         int ff_dim = 0;      // per-layer routed expert hidden dim FF_l (dead-neuron narrowing)
         size_t w1_q_bytes = 0;
@@ -466,7 +475,9 @@ private:
         int ff_dim,
         hf::Exl3Linear& out_w1,
         hf::Exl3Linear& out_w2,
-        cudaStream_t compute_stream);
+        cudaStream_t compute_stream,
+        int layer_idx = -1,
+        int expert_idx = -1);
     void launch_exl3_gpu_routed(
         int layer_idx,
         const float* d_x_f32,
@@ -500,7 +511,19 @@ private:
         int M,
         bool add_to_y,
         cudaStream_t compute_stream);
-    void capture_opdiag_shadow_from_device();
+    void capture_opdiag_shadow_from_device(bool include_ff = false);
+    void capture_opdiag_ff_shadow_from_device();
+    std::unordered_map<uint32_t, uint32_t> build_opdiag_sublayer_map() const;
+    bool flush_opdiag_uploads(
+        const std::vector<OpDiagShadowState::UploadItem>& uploads,
+        const OpDiagShadowState::PendingDirtyUpdate& pending,
+        cudaStream_t stream,
+        std::string* err = nullptr);
+    bool recompute_and_apply_opdiag_slots(
+        const std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots>& slots,
+        float clamp_limit,
+        cudaStream_t stream,
+        std::string* err = nullptr);
     bool ensure_opdiag_pinned_stage(size_t need_elems) noexcept;
 
     static constexpr int EXL3_GPU_BATCH_MAX_M = 8;
@@ -561,13 +584,18 @@ private:
     std::vector<int> exl3_offsets_;
     std::vector<int> exl3_cursors_;
 
-    // P2-A OP-Diag immutable base shadow state (0 extra Host RAM & 0 VRAM when disabled).
+    // P2-A / W3A-2 OP-Diag immutable base shadow state (0 extra Host RAM & 0 VRAM when disabled).
     bool opdiag_shadow_enabled_ = false;
     OpDiagShadowState opdiag_shadow_;
     uint16_t* h_opdiag_stage_ = nullptr;
     size_t h_opdiag_stage_elems_ = 0;
     cudaEvent_t ev_opdiag_h2d_ = nullptr;
     bool opdiag_h2d_recorded_ = false;
+    std::array<std::unique_ptr<OpDiagDelta>, kMaxOpDiagSlots> opdiag_slot_deltas_{};
+    std::array<float, kMaxOpDiagSlots> opdiag_slot_scales_{};
+    std::array<std::string, kMaxOpDiagSlots> opdiag_slot_paths_{};
+    float opdiag_clamp_limit_ = kDefaultOpDiagDeltaClamp;
+    uint64_t opdiag_swap_count_ = 0;
     std::vector<LayerDesc> layers_;
     std::unique_ptr<std::atomic<uint8_t>[]> layer_pinned_;
     int layer_pinned_count_ = 0;

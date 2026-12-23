@@ -59,6 +59,9 @@ struct ServeCliOptions {
     std::string runtime_lora_spec;      // --lora-runtime name=dir[:scale][:phase=all|think|answer],... (repeatable)
     std::string lora_slot0_spec;        // --lora-slot0 dir[:scale] (OPSDC always-on reversible alpha0 in [0.0, 1.15])
     std::string lora_slot1_spec;        // --lora-slot1 dir[:scale] (Living Core delta_t always-on)
+    std::string opdiag_slot0_spec;      // --opdiag-slot0 path[:scale] (EXL3 scale-shadow delta safetensors)
+    std::string opdiag_slot1_spec;      // --opdiag-slot1 path[:scale] (EXL3 scale-shadow delta safetensors)
+    std::string opdiag_slot2_spec;      // --opdiag-slot2 path[:scale] (EXL3 scale-shadow delta safetensors)
     std::string pinned_lora;            // --lora-pinned <name>: untagged requests inherit this adapter
     int dsa_kv_host = -1;               // --dsa-kv-host / --no-dsa-kv-host: -1 = unset (auto)
     bool prefix_ring_gib_explicit = false;
@@ -176,6 +179,15 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (!opt.lora_slot1_spec.empty()) {
         hf::env::set("NEFON_LORA_SLOT1", opt.lora_slot1_spec.c_str());
     }
+    if (!opt.opdiag_slot0_spec.empty()) {
+        hf::env::set("NEFON_OPDIAG_SLOT0", opt.opdiag_slot0_spec.c_str());
+    }
+    if (!opt.opdiag_slot1_spec.empty()) {
+        hf::env::set("NEFON_OPDIAG_SLOT1", opt.opdiag_slot1_spec.c_str());
+    }
+    if (!opt.opdiag_slot2_spec.empty()) {
+        hf::env::set("NEFON_OPDIAG_SLOT2", opt.opdiag_slot2_spec.c_str());
+    }
     if (opt.no_web_ui_explicit) {
         set_i("NEFON_NO_WEB_UI", opt.scfg.no_web_ui ? 1 : 0);
     }
@@ -270,6 +282,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--lora-slot1") {
             opt.lora_slot1_spec = next();
+        }
+        else if (a == "--opdiag-slot0") {
+            opt.opdiag_slot0_spec = next();
+        }
+        else if (a == "--opdiag-slot1") {
+            opt.opdiag_slot1_spec = next();
+        }
+        else if (a == "--opdiag-slot2") {
+            opt.opdiag_slot2_spec = next();
         }
         else if (a == "--no-web-ui") {
             opt.scfg.no_web_ui = true;
@@ -575,6 +596,21 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.lora_slot1_spec = s1;
         }
     }
+    if (opt.opdiag_slot0_spec.empty()) {
+        if (const char* od0 = hf::env::get("NEFON_OPDIAG_SLOT0"); od0 && od0[0] != '\0') {
+            opt.opdiag_slot0_spec = od0;
+        }
+    }
+    if (opt.opdiag_slot1_spec.empty()) {
+        if (const char* od1 = hf::env::get("NEFON_OPDIAG_SLOT1"); od1 && od1[0] != '\0') {
+            opt.opdiag_slot1_spec = od1;
+        }
+    }
+    if (opt.opdiag_slot2_spec.empty()) {
+        if (const char* od2 = hf::env::get("NEFON_OPDIAG_SLOT2"); od2 && od2[0] != '\0') {
+            opt.opdiag_slot2_spec = od2;
+        }
+    }
     if (!opt.no_web_ui_explicit) {
         if (const char* nw = hf::env::get("NEFON_NO_WEB_UI"); nw && nw[0] != '\0') {
             opt.scfg.no_web_ui = (std::string(nw) == "1" || std::string(nw) == "true" ||
@@ -612,7 +648,7 @@ inline void print_serve_usage() {
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--batch-mtp] [--no-ngram-draft] "
-                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--verify-k-max <1..6>] [--photon <path.hfp>] [--lora <dir>] [--lora-slot0 <dir[:scale]>] [--lora-slot1 <dir[:scale]>] [--lora-runtime <name=dir[:scale],...>] [--lora-pinned <name>] [--lora-scale 1.0] [--no-web-ui] [--studio-url <url>] "
+                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--verify-k-max <1..6>] [--photon <path.hfp>] [--lora <dir>] [--lora-slot0 <dir[:scale]>] [--lora-slot1 <dir[:scale]>] [--opdiag-slot0 <path[:scale]>] [--opdiag-slot1 <path[:scale]>] [--opdiag-slot2 <path[:scale]>] [--lora-runtime <name=dir[:scale],...>] [--lora-pinned <name>] [--lora-scale 1.0] [--no-web-ui] [--studio-url <url>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "

@@ -2213,6 +2213,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         (params.persistent_mode || persistent_fixed);
     if (persistent_enabled) {
         persistent_ctrl.continuous = persistent_continuous;
+        // tool_choice=="none" empties eff_tools before run_generation, so has_tools is false
+        // on disabled-tool rounds (allowing final-answer verification) and true only on active tool rounds.
         persistent_ctrl.has_active_tools = has_tools;
         persistent_ctrl.anti_loop_enabled = params.persistent_mode;
         persistent_ctrl.max_continuous_nudges = resolve_persistent_max_nudges_from_env();
@@ -3612,6 +3614,60 @@ void NemoChonkHttpServer::run() {
         };
     };
 
+    auto build_opdiag_json = [&]() -> nlohmann::json {
+        auto round_mib = [](size_t bytes) -> double {
+            return std::round((static_cast<double>(bytes) / (1024.0 * 1024.0)) * 10.0) / 10.0;
+        };
+        auto build_opdiag_for = [&round_mib](const auto& eng) -> nlohmann::json {
+            if constexpr (requires { eng.opdiag_status(); }) {
+                const auto od = eng.opdiag_status();
+                size_t ff_bytes = 0;
+                if constexpr (requires { od.ff_shadow_bytes; }) {
+                    ff_bytes = static_cast<size_t>(od.ff_shadow_bytes);
+                }
+                int active_slots = 0;
+                nlohmann::json slots_arr = nlohmann::json::array();
+                for (size_t s = 0; s < od.slots.size(); ++s) {
+                    const auto& sl = od.slots[s];
+                    if (sl.active) ++active_slots;
+                    slots_arr.push_back({
+                        {"slot", static_cast<int>(s)},
+                        {"active", sl.active},
+                        {"path", sl.path},
+                        {"scale", sl.scale},
+                        {"clamp_limit", sl.clamp_limit},
+                        {"num_tensors", sl.num_tensors},
+                        {"num_layers", sl.num_layers},
+                        {"has_4_scales", sl.has_4_scales},
+                        {"payload_mib", round_mib(sl.payload_bytes)}
+                    });
+                }
+                return {
+                    {"shadow_enabled", od.enabled},
+                    {"ff_shadow_enabled", od.ff_shadow_ready},
+                    {"base_shadow_mib", round_mib(od.base_shadow_bytes)},
+                    {"ff_shadow_mib", round_mib(ff_bytes)},
+                    {"vram_extra_mib", round_mib(od.extra_vram_bytes)},
+                    {"active_slots", active_slots},
+                    {"swap_count", od.swap_count},
+                    {"slots", std::move(slots_arr)}
+                };
+            } else {
+                return {
+                    {"shadow_enabled", false},
+                    {"ff_shadow_enabled", false},
+                    {"base_shadow_mib", 0.0},
+                    {"ff_shadow_mib", 0.0},
+                    {"vram_extra_mib", 0.0},
+                    {"active_slots", 0},
+                    {"swap_count", uint64_t{0}},
+                    {"slots", nlohmann::json::array()}
+                };
+            }
+        };
+        return build_opdiag_for(engine_);
+    };
+
     auto build_stats_json = [&]() -> nlohmann::json {
         const auto vram = cached_vram_snapshot();
         const auto ms = get_cached_moe_stats(engine_);
@@ -3653,6 +3709,7 @@ void NemoChonkHttpServer::run() {
             {"slot1", slots["slot1"]},
             {"slot2", slots["slot2"]},
             {"decensor", decensor_status_json()},
+            {"opdiag", build_opdiag_json()},
             {"kv_cache", kv_mode_str},
             {"statetier_int8", engine_.statetier_int8()},
             {"drafter", drafter_str},
@@ -3756,6 +3813,7 @@ void NemoChonkHttpServer::run() {
             {"live_session", live_monitor_.to_json(since_seq, seq_len, since_trace, max_ctx)},
             {"clm_stats", build_clm_stats_json()},
             {"decensor", decensor_status_json()},
+            {"opdiag", build_opdiag_json()},
             {"slot0", slots["slot0"]},
             {"slot1", slots["slot1"]},
             {"slot2", slots["slot2"]},

@@ -1315,8 +1315,11 @@ static void test_persistent_loop_and_close_think_guards() {
               "PersistGoalShort: short [VERIFIED] still exits with goal_met");
     }
 
-    // 5. Hard safety cap: default max_continuous_nudges=6 (no tools), 2 (has_active_tools=true), env override.
+    // 5. Hard safety cap: default max_continuous_nudges=6 (no tools), 0 (has_active_tools=true), env override.
     {
+        check(PersistentVerifyController::kDefaultMaxToolNudges == 0,
+              "PersistCapTools: kDefaultMaxToolNudges == 0");
+
         PersistentVerifyController ctrl;
         ctrl.continuous = true;
         ctrl.has_active_tools = false;
@@ -1336,28 +1339,57 @@ static void test_persistent_loop_and_close_think_guards() {
         check(nudges == 6 && ctrl.stop_reason == "max_checks",
               "PersistCapNoTools: continuous mode hard-capped at 6 nudges even when max_checks=32");
 
+        // W3A-5 regression (3489a736 Round 0): active tool-calling rounds never receive
+        // final-answer verification nudges, while timeout_s and anti_loop stay live.
         PersistentVerifyController ctrl_tools;
         ctrl_tools.continuous = true;
+        ctrl_tools.anti_loop_enabled = true;
         ctrl_tools.has_active_tools = true;
         ctrl_tools.max_checks = 32;
         ctrl_tools.min_headroom = 64;
         ctrl_tools.think_close_id = 35;
         ctrl_tools.cue_ids = {201};
+        ctrl_tools.timeout_s = 10.0;
         ctrl_tools.start_clock(t0);
+        check(ctrl_tools.effective_max_checks() == 0 && !ctrl_tools.active(),
+              "PersistCapTools: active-tools round yields effective_max_checks==0 and active()==false");
         int tool_nudges = 0;
-        for (int r = 0; r < 62; ++r) {
+        for (int r = 0; r < 5; ++r) {
             feed_segment(ctrl_tools, 7000 + r * 40, 24, "tl_" + std::to_string(r) + "_");
             if (!ctrl_tools.should_intercept(true, 35, 8192, t0)) break;
             check(run_inject(ctrl_tools, eng), "PersistCapTools: inject ok");
             ++tool_nudges;
         }
-        check(tool_nudges == 2 && ctrl_tools.stop_reason == "max_checks_tools",
-              "PersistCapTools: active-tools request capped tightly at 2 nudges (never 62x)");
+        check(tool_nudges == 0 && ctrl_tools.stop_reason == "active_tools_round" &&
+                  !ctrl_tools.disabled_for_turn,
+              "PersistCapTools: active-tools round emits 0 nudges with stop_reason=active_tools_round");
+        check(ctrl_tools.should_force_close_mid_think(true, t0 + std::chrono::seconds(11)),
+              "PersistCapTools: timeout_s still force-closes mid-think on active-tools round");
 
-        // Fixed explicit passes still honor user count on distinct segments, but break on repeat.
+        PersistentVerifyController ctrl_tools_loop;
+        ctrl_tools_loop.continuous = true;
+        ctrl_tools_loop.anti_loop_enabled = true;
+        ctrl_tools_loop.has_active_tools = true;
+        ctrl_tools_loop.max_checks = 6;
+        ctrl_tools_loop.min_headroom = 64;
+        ctrl_tools_loop.think_close_id = 35;
+        ctrl_tools_loop.cue_ids = {201};
+        ctrl_tools_loop.start_clock(t0);
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int k = 0; k < ThinkLoopDetector::kDefaultNGram; ++k) {
+                ctrl_tools_loop.observe_think_token(8000 + k, "lp ", 34);
+            }
+        }
+        check(ctrl_tools_loop.should_force_close_mid_think(true, t0) &&
+                  ctrl_tools_loop.stop_reason == "anti_loop" &&
+                  ctrl_tools_loop.disabled_for_turn,
+              "PersistCapTools: anti_loop still force-closes mid-think on active-tools round");
+
+        // Fixed explicit passes honor user count on final-answer / tool_choice="none" rounds,
+        // and emit 0 nudges on active tool-calling rounds.
         PersistentVerifyController ctrl_fixed;
         ctrl_fixed.continuous = false;
-        ctrl_fixed.has_active_tools = true;
+        ctrl_fixed.has_active_tools = false;
         ctrl_fixed.passes_remaining = 8;
         ctrl_fixed.min_headroom = 64;
         ctrl_fixed.think_close_id = 35;
@@ -1370,7 +1402,51 @@ static void test_persistent_loop_and_close_think_guards() {
             ++fixed_nudges;
         }
         check(fixed_nudges == 8 && ctrl_fixed.stop_reason == "fixed_passes",
-              "PersistFixed: explicit persistent_verify_passes=8 respected on distinct segments");
+              "PersistFixed: explicit persistent_verify_passes=8 respected on no-tools round");
+
+        PersistentVerifyController ctrl_fixed_tools;
+        ctrl_fixed_tools.continuous = false;
+        ctrl_fixed_tools.has_active_tools = true;
+        ctrl_fixed_tools.passes_remaining = 8;
+        ctrl_fixed_tools.min_headroom = 64;
+        ctrl_fixed_tools.think_close_id = 35;
+        ctrl_fixed_tools.cue_ids = {201};
+        feed_segment(ctrl_fixed_tools, 11000, 24, "fxt_");
+        check(ctrl_fixed_tools.effective_max_checks() == 0 && !ctrl_fixed_tools.active() &&
+                  !ctrl_fixed_tools.should_intercept(true, 35, 8192, t0) &&
+                  ctrl_fixed_tools.stop_reason == "active_tools_round",
+              "PersistFixedTools: active-tools round suppresses fixed passes too");
+
+        // W3A-5 regression (3489a736 Round 1): raw tool-call XML/[TOOL_CALLS] leaking inside
+        // [THINK] immediately disarms the controller with stop_reason=tool_xml_in_think.
+        check(!PersistentVerifyController::has_raw_tool_markup_in_think_tail("Normal reasoning about APIs."),
+              "PersistToolXml: clean think_tail does not trigger guard");
+        check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("</parameter>\n</invoke>"),
+              "PersistToolXml: detects </parameter> and </invoke>");
+        check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("<invoke name=\"web_search\">"),
+              "PersistToolXml: detects <invoke ");
+        check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("[TOOL_CALLS]web_search"),
+              "PersistToolXml: detects [TOOL_CALLS]");
+
+        for (const char* leaked : {
+                 "I should call:\n</parameter>\n</invoke>",
+                 "Trying <invoke name=\"web_search\">now",
+                 "Drafting [TOOL_CALLS]web_search[ARGS]{}"}) {
+            PersistentVerifyController ctrl_xml;
+            ctrl_xml.continuous = true;
+            ctrl_xml.has_active_tools = false; // tool_choice="none" final-answer round
+            ctrl_xml.max_checks = 6;
+            ctrl_xml.min_headroom = 64;
+            ctrl_xml.think_close_id = 35;
+            ctrl_xml.cue_ids = {201};
+            ctrl_xml.start_clock(t0);
+            feed_segment(ctrl_xml, 12000, 24, "xml_");
+            ctrl_xml.observe_think_token(12999, leaked, 34);
+            check(!ctrl_xml.should_intercept(true, 35, 8192, t0) &&
+                      ctrl_xml.disabled_for_turn && !ctrl_xml.active() &&
+                      ctrl_xml.stop_reason == "tool_xml_in_think",
+                  "PersistToolXml: leaked tool markup disarms controller with tool_xml_in_think");
+        }
 
         // NEFON_PERSISTENT_MAX_NUDGES env parser checks.
         hf::env::unset("NEFON_PERSISTENT_MAX_NUDGES");
