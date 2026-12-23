@@ -1903,8 +1903,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 : SessionPriorityClass::Interactive;
             // Never admit oversized requests as guests here; guest admission happens exclusively
             // in evaluate_tool_wait_guest_policy with the kGuestMaxTotalTokens cap enforced.
+            const auto tw_st = tool_wait_arb_.status(sched_now_ms);
+            const bool key_matches_primary =
+                !tw_st.primary_session_id.empty() && (req_session_key == tw_st.primary_session_id);
             tw_req.is_guest_eligible = false;
-            tw_req.is_tool_continuation = !is_guest_run && is_primary_cont;
+            tw_req.is_tool_continuation = !is_guest_run && is_primary_cont && key_matches_primary;
             tw_req.request_4m_pin = !is_guest_run;
             tw_req.estimated_budget_bytes = est_budget_bytes;
             tw_req.kv_bytes = static_cast<uint64_t>(prompt_ids.size()) * 256ULL;
