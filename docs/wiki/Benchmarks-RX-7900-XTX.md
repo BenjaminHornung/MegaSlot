@@ -133,36 +133,28 @@ Configuration: **P2-B Fused 3-Slot LoRA=ON** + **`EVICT v3=ON`** + **`Block 3A E
 
 ---
 
-## 1e. Live `Wave 3B` (`8b8ab59`, `[M]`) & `Wave 3A` Progression (`d350d34`, `[M]`)
+## 1e. Live `Wave 4A` (`9b5a770`, `[M]`) & `Wave 3B` / `3A` Progression
 
-### A. Live on `:4481` — Commit `8b8ab59` (`Wave 3B` / `Block 1D` + `Phase B1` + `Phase C-1 Software Full` + `2× OP-Diag` + `Block-7A` HTTP) `[M]`
+### A. Live on `:4481` — Commit `9b5a770` (`Wave 4A` + `--no-dsa-kv-host` + `W4-PERSIST-2` + `Phase C-2a` + `Block 1D` + `2× OP-Diag`) `[M]`
 
-**Gate:** **`50/50` CPU CTests PASS** + **`436/436` 2-Pass RX 7900 XTX GPU Parity Gate PASS** (both `=1` & `=0`) · **VRAM:** **`23,704.5 / 24,516.8 MiB` GDDR6** (**`812.3 MiB` free**; `10,112/10,112` experts `100%` VRAM, `0.0 GiB` DMA) · **CLM Tier-1 Live:** **`683,174` entries** (`scope_id=0`, balanced across `E:\DEV`, `E:\AI`, `C:\AI` + live chat).
+**Gate:** **`54/54` CPU CTests PASS** + **`920/920` 2-Pass RX 7900 XTX GPU Parity Gate PASS** (`460×2`, `0` failures) · **VRAM:** **`24,204.5 / 24,516.8 MiB` GDDR6** (**`312.3 MiB` free**; `10,112/10,112` experts `100%` VRAM + **`480 MiB` `262K K4V2` 100% in VRAM**, `0.0 GiB` DMA) · **CLM Tier-1 Live:** **`682,121` entries** · **Studio `:4482`:** `HTTP 200`.
 
-| Workload (`Core v6`, `Slot 0 + Slot 1 + Slot 2 + 2× OP-Diag`, `temp=0.0`) | Prior `d350d34` (`Wave 3A`) | Live `[M]` (`8b8ab59`) | Δ / Notes |
+| Workload (`Core v6`, `Slot 0 + Slot 1 + Slot 2 + 2× OP-Diag`, `temp=0.0`) | Prior `8b8ab59` (`Wave 3B`, `kv_host=ON`) | **Live `[M]` (`9b5a770`, `kv_host=OFF`, `arena=23800`)** | Δ / Notes |
 | :--- | :---: | :---: | :--- |
-| **Step Latency** | `19.1–20.6 ms/step` | **`17.18–18.10 ms/step`** | **`−2.0 to −3.4 ms/step`** (cold A/B `15.78–17.52 ms/step`) |
-| **Short Code** | `161.5 tok/s` | **`187.0 tok/s`** | **`+15.8%`**, `18.10 ms/step`, `spec_avg=2.24` |
-| **Short Math** | `172.7 tok/s` | **`182.0 tok/s`** | **`+5.4%`**, `17.40 ms/step`, `spec_avg=2.10` |
-| **Short DE** | `122.5 tok/s` | **`17.18 ms/step`** | `110.8–166.1 tok/s` cold, up to **`372.3 tok/s`** warm CLM |
-| **Persist (`23 * 21`)** | — | **`159.8 tok/s`** | Exact **`483`**, **`0` leak** |
-| **`16.6K` NIAH** | `2,638 tok/s` (`18.6K`) | **Prefill `3,054.8 tok/s`** | **`+15.8%`**, Decode `22.82 ms/step`, Needle `ZX-4918-DELTA` / `73.5 °C` PASS |
+| **Short Code** | `18.10 ms/step` (`187.0 tok/s`) | **`16.69 ms/step`** (`154.3 tok/s`, `spec_avg=1.53`) | **`−1.41 ms/step` (`−7.8%`)** |
+| **Short Math** | `17.40 ms/step` (`182.0 tok/s`) | **`16.59 ms/step`** (**`190.3 tok/s`**, `spec_avg=2.14`) | **`−0.81 ms/step` · `+8.3 tok/s`** |
+| **Short DE** | `17.18 ms/step` | **`16.41 ms/step`** (`119.3 tok/s`) | **`−0.77 ms/step`** |
+| **`17.6K` NIAH** (`in=17,585`) | `22.82 ms/step` (`@16.6K`), Prefill `3,054.8 t/s` | **`19.29 ms/step`** (**`136.4 tok/s`**), Prefill **`3,069 t/s`** | **`−3.53 ms/step` (`−15.5%`!)**, Needle `QUARTZ-FALCON-74918` / `73.5 °C` PASS |
+| **`W4-PERSIST-2` + Tools** (`chat_recall`, `persistent: true`) | `0` nudges (disabled) | **`187.3 tok/s`** (`20.62 ms/step`, `spec_avg=2.49`) | **`verifier_fired=True`**, `$0.05` exact, **`0` XML leak** |
+| **`Phase C-2a` (`c2a_ui_text`) Slot-2 Hot-Swap** | — | **`0.14–0.23 s`** Host-Cold swap | Exact `{"action":"click","target":[480,198]}` |
+| **`76.2K` Real Mix-Text `Page-BALSA-64` Stage-2 Probe** *(opt-in)* | — | **`in=76,186`**, Needle `OBSIDIAN-COMPASS-88341` PASS | `tau_active=M/M`, `ovf=0`, **`100%` sequential page survival (`1191/1191`)** → confirms Opus P2 **`QKLT` pivot for `8M`** |
 
-| Live Stack / GPU-Verified Opt-In Module | Flag (Default) | Status & Measured / Verified Result |
-| :--- | :--- | :--- |
-| **Block-1D LoRA Speed** | `NEFON_LORA_VEC4=1`, `NEFON_LORA_FUSED_CLAMPED_RELU2=1` | **LIVE `[M]`** — 24 `gfx1100` Wave32 kernels (`0/0` spills, `16 waves/SIMD`), **`−32` kernels & `−32` FP32 RMWs/step** |
-| **All 3 LoRA Slots + 2× `OP-Diag`** | `--lora-slot0/1/runtime`, `--opdiag-slot1/2` | **LIVE `[M]` (`0.00 MiB` extra VRAM)** — `Slot 0` (`opsdc_bf16`, `110.76 MiB`), `Slot 1` (`Phase B1 Super-Living-Core EMA`, `55.38 MiB` + 2-scale `OP-Diag`), `Slot 2` (`Phase C-1 Software Full`, `110.75 MiB` Hot-Pool, `0 µs` swap, **`32/32 = 100%` Held-Out** + 4-scale `OP-Diag` `112/112` tensors `suh1/svh1/suh2/svh2`) |
-| **Block 7A `Delta-Seam` & `.mcard` HTTP** | `NEFON_DELTA_SEAM_INJECT=0`, `NEFON_MCARD_ISOLATED_HEAP=0` | **LIVE `[M]`** — 4 HTTP routes (`/api/deltaseam/inject\|status`, `/api/mcard/attach\|detach`) + `/api/stats.deltaseam`, `Defect-D6` (`m<=3`, `K_card<=768`, `eta in [0,2]`) |
-| **`Page-BALSA-64`** | `NEFON_DSA_PAGE_BALSA64=0` | **GPU-VERIFIED Opt-In** (`436/436` 2-pass PASS) — `130.00 MiB @ 4M`, **`93.75%` pruned**, signed-`w_h` ReLU **`0-FN`** certificate |
-| **`Block-WY GDP-H3` 2-Slot Shadow** | `NEFON_GDP_WY_SHADOW=0` | **GPU-VERIFIED Opt-In** (`436/436` 2-pass PASS) — **`−150.9 MiB @ K=6`** / **`−271.7 MiB @ K=10`** |
-| **Selective Slow-Head `CDER` + `L6510` Fix** | `NEFON_GDP_CDER_MODE=0` | **GPU-VERIFIED Opt-In** (`436/436` 2-pass PASS) — smooth `α_ref=0.99` for `L > 262K` + `nemochonk_engine.cu:6510` `M<=8` fix |
-| **2-Stream `Shared-Expert \|\| MoE Routed` DAG** | `NEFON_MOE_SHEXP_PARALLEL_DAG=0` | Opt-in disabled (ROCm 7.2 `MEMORY_APERTURE_VIOLATION` until scratch fix) |
+### B. Prior `Wave 3B` (`8b8ab59`) / `Wave 3A` (`d350d34`) & Hardware Probes `[M]`
 
-### B. Prior `Wave 3A` Baseline (`d350d34`, `407/407` Gate) & Hardware Probes `[M]`
-
-- **Prior `d350d34` (`Slot 0 + Slot 1 + 1× OP-Diag`, `23.74 / 24.52 GiB`, `~779 MiB` free):** Short EN Persist **`253.5 tok/s`** (`spec_avg=4.19`, `W3A-5` + `W3A-6` live in Studio `PERSIST`), Short EN Math `172.7 tok/s` (`+15.4%`, `2.50`), Short Code `161.5 tok/s` (`+27.9%`, `2.08`), Short DE `122.5 tok/s` (`+34.6%`, `1.18`), Studio DE Turns **`111.6–131.7 tok/s`** (`99.2%` prefix hit on Rewind / Fork), `18.6K` NIAH `128.4 tok/s` (`+21.0%`, `2,638 tok/s` prefill, Needle PASS).
-- **`probe_wsl2_pinned`:** **`ZERO_COPY_4M_OK | monolithic 9.500 GiB | slabbed 9.844 GiB`** (`8.50 GiB` 4M `K4V2` + `864 MiB` `tok_embeddings` PASS).
-- **Ryzen 9 7950X3D DDR5 / AVX-512 VNNI:** Real DDR5 BW = **`63.58 GB/s`** (16T phys), `4,608 B` page-gather **`44.3–50.1 GB/s`**, `H_idx=4, M=1 @ 4M` AVX-512 VNNI = **`0.521–1.846 ms` cold (`0.269–1.244 ms` warm)** at `S=0.5–2%`, whereas `M=7` verify routes over **PCIe 4.0 GPU (`5–16×` faster than CPU)**.
+- **Prior `8b8ab59` (`kv_host=ON`, `23,704.5 / 24,516.8 MiB`, `812.3 MiB` free):** Block-1D `VEC4` + fused `ClampedReLU2` (`436/436` 2-pass PASS) cut step latency `19.1–20.6` → `17.18–18.10 ms/step`, Short Code `187.0 tok/s`, Short Math `182.0 tok/s`, Short DE up to `372.3 tok/s` warm CLM, `16.6K` NIAH `22.82 ms/step`.
+- **Prior `d350d34` (`Slot 0 + Slot 1 + 1× OP-Diag`):** Short EN Persist `253.5 tok/s` (`spec_avg=4.19`), Studio DE Turns `111.6–131.7 tok/s` (`99.2%` prefix hit on Rewind / Fork).
+- **`probe_wsl2_pinned`:** **`ZERO_COPY_4M_OK | monolithic 9.500 GiB | slabbed 9.844 GiB`**.
+- **Ryzen 9 7950X3D DDR5 / `1.5 GiB` Unpinned Gather & AVX-512 VNNI:** Real DDR5 BW = **`63.58 GB/s`** (16T phys); `2 MiB`-THP + `256 B`-pad / `B>=8` gather = **`30.3–31.8 GB/s`** (`U=5500`, `C=4 = 0.523 ms`) and **`40.4–49.4 GB/s`** (`U=2048`, `C=4 = 0.184 ms`); `H_idx=4, M=1 @ 4M` AVX-512 VNNI = **`0.521–1.846 ms` cold**, whereas `M=7` verify routes over **PCIe 4.0 GPU (`5–16×` faster than CPU)**.
 
 ---
 
