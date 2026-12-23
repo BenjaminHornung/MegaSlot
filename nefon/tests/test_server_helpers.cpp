@@ -867,6 +867,10 @@ void test_web_ui_telemetry() {
           html.find("/api/stats") != std::string_view::npos &&
           html.find("/v1/chat/completions") != std::string_view::npos,
           "embedded web UI HTML contains realtime stats and chat endpoints");
+    check(html.find("syncSparkCanvasSize") != std::string_view::npos &&
+          html.find("ResizeObserver") != std::string_view::npos &&
+          html.find("main.mode-stats canvas.spark") != std::string_view::npos,
+          "embedded web UI sparklines dynamically resize backing canvas on pane resize");
 
     LiveTelemetry tel;
     check(tel.active_json()["phase"] == "idle", "telemetry starts idle");

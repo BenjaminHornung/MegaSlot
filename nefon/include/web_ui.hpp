@@ -489,6 +489,7 @@ main.mode-stats .stats-pane{flex:1 1 100%;max-width:100%}
 }
 .active-banner.idle{background:var(--panel2);border-color:var(--border);color:var(--muted)}
 canvas.spark{width:100%;height:74px;display:block;background:var(--code-bg);border:1px solid var(--border);border-radius:6px}
+main.mode-stats canvas.spark{height:150px}
 .tbl-wrap{overflow-x:auto;max-height:240px;overflow-y:auto}
 table{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:11.5px}
 th,td{padding:5px 6px;border-bottom:1px solid var(--border);text-align:right;white-space:nowrap}
@@ -672,7 +673,7 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
           </span>
         </div>
         <div class="spark-wrap">
-          <canvas class="spark" id="spark-dec" width="380" height="74"></canvas>
+          <canvas class="spark" id="spark-dec"></canvas>
           <div class="spark-tip" id="tip-dec"></div>
         </div>
       </div>
@@ -680,7 +681,7 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
       <div class="card">
         <div class="card-title"><span>Prefill Throughput (tok/s)</span><span id="spark-pre-max">—</span></div>
         <div class="spark-wrap">
-          <canvas class="spark" id="spark-pre" width="380" height="64"></canvas>
+          <canvas class="spark" id="spark-pre"></canvas>
           <div class="spark-tip" id="tip-pre"></div>
         </div>
       </div>
@@ -1555,6 +1556,7 @@ function setView(mode){
   for(const k of ['split','chat','stats']){
     document.getElementById('v-' + k).classList.toggle('active', k === mode);
   }
+  scheduleSparkRedraw();
 }
 
 function toggleSettings(){
@@ -1769,35 +1771,71 @@ function fmtDur(s){
   return sec + 's';
 }
 
+let sparkRedrawRaf = 0;
+function scheduleSparkRedraw(){
+  if(sparkRedrawRaf) return;
+  sparkRedrawRaf = requestAnimationFrame(() => {
+    sparkRedrawRaf = 0;
+    renderChartsFromStats(window.__nefonLastStats);
+  });
+}
+
+function syncSparkCanvasSize(canvas){
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.round(rect.width);
+  const cssH = Math.round(rect.height);
+  if(cssW < 2 || cssH < 2) return null;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const bufW = Math.max(1, Math.round(cssW * dpr));
+  const bufH = Math.max(1, Math.round(cssH * dpr));
+  if(canvas.width !== bufW || canvas.height !== bufH){
+    canvas.width = bufW;
+    canvas.height = bufH;
+  }
+  return { w: cssW, h: cssH, dpr };
+}
+
 function drawSpark(canvas, pts, labelId, customLine, customFill, hoverIdx){
   if(!canvas) return;
+  const sz = syncSparkCanvasSize(canvas);
+  if(!sz) return;
   const ctx = canvas.getContext('2d');
-  const w = canvas.width, h = canvas.height;
+  const w = sz.w, h = sz.h;
+  ctx.setTransform(sz.dpr, 0, 0, sz.dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   if(pts.length < 1) return;
   const peak = Math.max(...pts);
   const avg = pts.reduce((a, b) => a + b, 0) / pts.length;
   const maxV = Math.max(1, peak) * 1.15;
+  const fmtTick = v => v >= 1000 ? (v / 1000).toFixed(1) + 'k' : (v >= 100 ? Math.round(v) : v.toFixed(1));
   const lbl = document.getElementById(labelId || 'spark-max');
   if(lbl) lbl.textContent = 'peak ' + (peak >= 1000 ? (peak/1000).toFixed(1)+'k' : peak.toFixed(1)) + ' · avg ' + (avg >= 1000 ? (avg/1000).toFixed(1)+'k' : avg.toFixed(1));
   const cs = getComputedStyle(document.documentElement);
   const gridCol = cs.getPropertyValue('--spark-grid').trim() || 'rgba(56,189,248,0.14)';
   const lineCol = customLine || cs.getPropertyValue('--spark-line').trim() || '#38bdf8';
   const fillCol = customFill || cs.getPropertyValue('--spark-fill').trim() || 'rgba(56,189,248,0.28)';
+  const mutedCol = cs.getPropertyValue('--muted').trim() || '#8a99b3';
+  const padY = Math.max(6, Math.round(h * 0.08));
+  const plotH = Math.max(4, h - padY * 2);
+  const yOf = v => (h - padY) - (v / maxV) * plotH;
+
   ctx.strokeStyle = gridCol;
   ctx.lineWidth = 1;
   for(let g = 1; g <= 3; g++){
-    const y = h - (h * g / 4);
-    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    const gy = Math.floor(h - (h * g / 4)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
   }
-  const avgY = h - (avg / maxV) * (h - 8) - 4;
+  const avgY = Math.floor(yOf(avg)) + 0.5;
   ctx.save();
   ctx.setLineDash([4, 4]);
   ctx.strokeStyle = 'rgba(148,163,184,0.35)';
   ctx.beginPath(); ctx.moveTo(0, avgY); ctx.lineTo(w, avgY); ctx.stroke();
   ctx.restore();
+
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
   if(pts.length === 1){
-    const y = h - (pts[0] / maxV) * (h - 8) - 4;
+    const y = yOf(pts[0]);
     ctx.strokeStyle = lineCol;
     ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
@@ -1814,7 +1852,7 @@ function drawSpark(canvas, pts, labelId, customLine, customFill, hoverIdx){
   ctx.beginPath();
   pts.forEach((v, i) => {
     const x = (i / denom) * w;
-    const y = h - (v / maxV) * (h - 8) - 4;
+    const y = yOf(v);
     if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
   ctx.strokeStyle = lineCol;
@@ -1828,9 +1866,32 @@ function drawSpark(canvas, pts, labelId, customLine, customFill, hoverIdx){
   grad.addColorStop(1, 'rgba(0,0,0,0.0)');
   ctx.fillStyle = grad;
   ctx.fill();
+
+  if(pts.length <= 64 && (w / denom) >= 14){
+    ctx.fillStyle = lineCol;
+    for(let i = 0; i < pts.length; i++){
+      ctx.beginPath();
+      ctx.arc((i / denom) * w, yOf(pts[i]), 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  if(h >= 100){
+    ctx.save();
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.fillStyle = mutedCol;
+    ctx.globalAlpha = 0.72;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText(fmtTick(maxV), w - 6, 4);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(fmtTick(maxV * 0.5), w - 6, h * 0.5);
+    ctx.restore();
+  }
+
   if(typeof hoverIdx === 'number' && hoverIdx >= 0 && hoverIdx < pts.length){
-    const hx = (hoverIdx / denom) * w;
-    const hy = h - (pts[hoverIdx] / maxV) * (h - 8) - 4;
+    const hx = Math.floor((hoverIdx / denom) * w) + 0.5;
+    const hy = yOf(pts[hoverIdx]);
     ctx.strokeStyle = 'rgba(229,236,246,0.4)';
     ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(hx, 0); ctx.lineTo(hx, h); ctx.stroke();
@@ -2450,6 +2511,14 @@ document.addEventListener('keydown', e => {
 
 attachSparkHover('spark-dec', 'tip-dec', 'dec', 'spark-max');
 attachSparkHover('spark-pre', 'tip-pre', 'pre', 'spark-pre-max');
+if(typeof ResizeObserver === 'function'){
+  const ro = new ResizeObserver(() => scheduleSparkRedraw());
+  const sd = document.getElementById('spark-dec');
+  const sp = document.getElementById('spark-pre');
+  if(sd) ro.observe(sd);
+  if(sp) ro.observe(sp);
+}
+window.addEventListener('resize', scheduleSparkRedraw);
 loadExtTools();
 pollStats();
 setInterval(pollStats, 500);
