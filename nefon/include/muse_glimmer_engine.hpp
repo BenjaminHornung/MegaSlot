@@ -223,6 +223,9 @@ private:
     MuseGlimmerConfig cfg_;
     StaticGpuArena arena_;
     cudaStream_t stream_  = nullptr;
+    cudaStream_t aux_stream_ = nullptr;
+    cudaEvent_t fork_ev_  = nullptr;
+    cudaEvent_t join_ev_  = nullptr;
     cublasHandle_t cublas_ = nullptr;
     int device_id_        = 0;
     bool initialized_     = false;
@@ -327,7 +330,7 @@ private:
         int raw_pos = 0;
         std::vector<uint8_t> buf;
     };
-    static constexpr int kMaxSwaCheckpoints = 4;
+    static constexpr int kMaxSwaCheckpoints = 8;
     std::vector<SwaCheckpoint> swa_ckpts_;
     int swa_ckpt_pos_ = 0;
     int swa_ckpt_raw_pos_ = 0;
