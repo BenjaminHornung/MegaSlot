@@ -11829,42 +11829,46 @@ static void test_block1b_lora_singlepass_gpu_parity() {
         }
     };
     auto init_fixture = [&](TargetFixture& fx, int seed_base, int out_dim, int r,
-                            uint32_t g0, uint32_t g1, uint32_t g2a, uint32_t g2b) {
+                            uint32_t g0, uint32_t g1, uint32_t g2a, uint32_t g2b,
+                            int in_dim = IN_D) {
         fx.out_d = out_dim;
         fx.rank = r;
-        make_ab(seed_base + 1, r, IN_D, out_dim, fx.s0a, fx.s0b);
-        make_ab(seed_base + 2, r, IN_D, out_dim, fx.s1a, fx.s1b);
-        make_ab(seed_base + 3, r, IN_D, out_dim, fx.s2aa, fx.s2ab);
-        make_ab(seed_base + 4, r, IN_D, out_dim, fx.s2ba, fx.s2bb);
-        fx.r0  = {fx.s0a.data(),  fx.s0b.data(),  0.85f, r, IN_D, out_dim};
-        fx.r1  = {fx.s1a.data(),  fx.s1b.data(),  0.75f, r, IN_D, out_dim};
-        fx.r2a = {fx.s2aa.data(), fx.s2ab.data(), 1.10f, r, IN_D, out_dim};
-        fx.r2b = {fx.s2ba.data(), fx.s2bb.data(), 0.90f, r, IN_D, out_dim};
+        make_ab(seed_base + 1, r, in_dim, out_dim, fx.s0a, fx.s0b);
+        make_ab(seed_base + 2, r, in_dim, out_dim, fx.s1a, fx.s1b);
+        make_ab(seed_base + 3, r, in_dim, out_dim, fx.s2aa, fx.s2ab);
+        make_ab(seed_base + 4, r, in_dim, out_dim, fx.s2ba, fx.s2bb);
+        fx.r0  = {fx.s0a.data(),  fx.s0b.data(),  0.85f, r, in_dim, out_dim};
+        fx.r1  = {fx.s1a.data(),  fx.s1b.data(),  0.75f, r, in_dim, out_dim};
+        fx.r2a = {fx.s2aa.data(), fx.s2ab.data(), 1.10f, r, in_dim, out_dim};
+        fx.r2b = {fx.s2ba.data(), fx.s2bb.data(), 0.90f, r, in_dim, out_dim};
         fx.d_s0a  = upload_a(fx.s0a);  fx.d_s0b  = upload_b(fx.s0b,  out_dim, r);
         fx.d_s1a  = upload_a(fx.s1a);  fx.d_s1b  = upload_b(fx.s1b,  out_dim, r);
         fx.d_s2aa = upload_a(fx.s2aa); fx.d_s2ab = upload_b(fx.s2ab, out_dim, r);
         fx.d_s2ba = upload_a(fx.s2ba); fx.d_s2bb = upload_b(fx.s2bb, out_dim, r);
-        fx.h0  = {fx.d_s0a,  fx.d_s0b,  0.85f, r, IN_D, out_dim, g0};
-        fx.h1  = {fx.d_s1a,  fx.d_s1b,  0.75f, r, IN_D, out_dim, g1};
-        fx.h2a = {fx.d_s2aa, fx.d_s2ab, 1.10f, r, IN_D, out_dim, g2a};
-        fx.h2b = {fx.d_s2ba, fx.d_s2bb, 0.90f, r, IN_D, out_dim, g2b};
+        fx.h0  = {fx.d_s0a,  fx.d_s0b,  0.85f, r, in_dim, out_dim, g0};
+        fx.h1  = {fx.d_s1a,  fx.d_s1b,  0.75f, r, in_dim, out_dim, g1};
+        fx.h2a = {fx.d_s2aa, fx.d_s2ab, 1.10f, r, in_dim, out_dim, g2a};
+        fx.h2b = {fx.d_s2ba, fx.d_s2bb, 0.90f, r, in_dim, out_dim, g2b};
     };
 
     // ------------------------------------------------------------------------
     // 1. Single-target launch_nemochonk_lora_singlepass_add_3slot:
     //    out_dim in {256, 768, 3072, 4096} (BT=256 and BT=1024) x M in {1,2,4,7,8,11,12}
-    //    R=13 (unroll-4 + scalar tail) plus R=64 boundary check at out_dim in {256, 4096}, M=11.
+    //    R=13 (unroll-4 + scalar tail) plus R=64 boundary check at out_dim in {256, 4096}, M=11,
+    //    plus production-width in_dim=4096 (multi-iter vec4 Stage-1) and in_dim=4098 (scalar fallback).
     //    Covers: 1-slot direct (Slot 0), 1-slot indirect (Slot 2 A->B), and 3-slot co-active (0+1+2).
     // ------------------------------------------------------------------------
     {
-        struct ShapeCfg { int out_d; int rank; bool full_m_sweep; };
-        const ShapeCfg shapes[6] = {
-            {256,  13, true},
-            {768,  13, true},
-            {3072, 13, true},
-            {4096, 13, true},
-            {256,  64, false},
-            {4096, 64, false},
+        struct ShapeCfg { int in_d; int out_d; int rank; bool full_m_sweep; };
+        const ShapeCfg shapes[8] = {
+            {IN_D, 256,  13, true},
+            {IN_D, 768,  13, true},
+            {IN_D, 3072, 13, true},
+            {IN_D, 4096, 13, true},
+            {IN_D, 256,  64, false},
+            {IN_D, 4096, 64, false},
+            {4096, 256,  13, false},
+            {4098, 256,  13, false},
         };
         float worst_1s_cpu = 0.0f, worst_1s_seq = 0.0f, worst_1s_gcpu = 0.0f;
         float worst_1i_cpu = 0.0f, worst_1i_seq = 0.0f, worst_1i_gcpu = 0.0f;
@@ -11877,13 +11881,14 @@ static void test_block1b_lora_singlepass_gpu_parity() {
         bool pad_ok = true;
         int bad_out = -1, bad_m = -1, bad_r = -1;
 
-        for (size_t si = 0; si < 6; ++si) {
+        for (size_t si = 0; si < 8; ++si) {
+            const int in_d = shapes[si].in_d;
             const int out_d = shapes[si].out_d;
             const int R = shapes[si].rank;
             const int y_stride = out_d + 13;
             TargetFixture fx;
             // Slot 0=All(0u), Slot 1=ThinkOnly(1u), Slot 2a=AnswerOnly(2u), Slot 2b=All(0u).
-            init_fixture(fx, 10 + static_cast<int>(si) * 10, out_d, R, 0u, 1u, 2u, 0u);
+            init_fixture(fx, 10 + static_cast<int>(si) * 10, out_d, R, 0u, 1u, 2u, 0u, in_d);
             RuntimeLoRASlotDesc* d_s0  = upload_desc_vec({fx.h0});
             RuntimeLoRASlotDesc* d_s1  = upload_desc_vec({fx.h1});
             RuntimeLoRASlotDesc* d_s2a = upload_desc_vec({fx.h2a});
@@ -11894,7 +11899,7 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                 : std::vector<int>{11};
 
             for (int sm : ms) {
-                std::vector<float> hx(static_cast<size_t>(sm) * IN_D);
+                std::vector<float> hx(static_cast<size_t>(sm) * static_cast<size_t>(in_d));
                 std::vector<float> hb(static_cast<size_t>(sm) * y_stride, kSentinel);
                 std::vector<uint8_t> hph(static_cast<size_t>(sm));
                 for (size_t i = 0; i < hx.size(); ++i) {
@@ -11973,8 +11978,8 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                 chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 1s cpy");
                 chk(cudaMemcpyAsync(dy_seq, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 1s cpys");
                 launch_nemochonk_lora_singlepass_add_3slot(
-                    d_s0, nullptr, nullptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
-                launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                    d_s0, nullptr, nullptr, 0, dx, dy, sm, in_d, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, in_d, out_d, dt, R, stream, y_stride, dph);
                 chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 1s d2h");
                 chk(cudaMemcpyAsync(ho_seq.data(), dy_seq, ho_seq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 1s d2hs");
                 chk(cudaStreamSynchronize(stream), "b1b 1s sync");
@@ -11996,8 +12001,8 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                     chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 1i cpy");
                     chk(cudaMemcpyAsync(dy_seq, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 1i cpys");
                     launch_nemochonk_lora_singlepass_add_3slot(
-                        nullptr, nullptr, d_s2_ptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
-                    launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                        nullptr, nullptr, d_s2_ptr, 0, dx, dy, sm, in_d, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                    launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, in_d, out_d, dt, R, stream, y_stride, dph);
                     chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 1i d2h");
                     chk(cudaMemcpyAsync(ho_seq.data(), dy_seq, ho_seq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 1i d2hs");
                     chk(cudaStreamSynchronize(stream), "b1b 1i sync");
@@ -12018,10 +12023,10 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                     chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 3s cpy");
                     chk(cudaMemcpyAsync(dy_seq, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 3s cpys");
                     launch_nemochonk_lora_singlepass_add_3slot(
-                        d_s0, d_s1, d_s2_ptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
-                    launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
-                    launch_nemochonk_runtime_lora_add(d_s1, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
-                    launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                        d_s0, d_s1, d_s2_ptr, 0, dx, dy, sm, in_d, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                    launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, in_d, out_d, dt, R, stream, y_stride, dph);
+                    launch_nemochonk_runtime_lora_add(d_s1, 0, dx, dy_seq, sm, in_d, out_d, dt, R, stream, y_stride, dph);
+                    launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, in_d, out_d, dt, R, stream, y_stride, dph);
                     chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 3s d2h");
                     chk(cudaMemcpyAsync(ho_seq.data(), dy_seq, ho_seq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 3s d2hs");
                     chk(cudaStreamSynchronize(stream), "b1b 3s sync");
@@ -12040,7 +12045,7 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                     cudaGraph_t g1 = nullptr; cudaGraphExec_t ge1 = nullptr;
                     chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1b g1 cap");
                     launch_nemochonk_lora_singlepass_add_3slot(
-                        d_s0, nullptr, nullptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                        d_s0, nullptr, nullptr, 0, dx, dy, sm, in_d, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
                     chk(cudaStreamEndCapture(stream, &g1), "b1b g1 end");
                     chk(cudaGraphInstantiate(&ge1, g1, nullptr, nullptr, 0), "b1b g1 inst");
                     chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b g1 cpy");
@@ -12063,7 +12068,7 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                     chk(cudaStreamSynchronize(stream), "b1b gi pre");
                     chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1b gi cap");
                     launch_nemochonk_lora_singlepass_add_3slot(
-                        nullptr, nullptr, d_s2_ptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                        nullptr, nullptr, d_s2_ptr, 0, dx, dy, sm, in_d, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
                     chk(cudaStreamEndCapture(stream, &gi), "b1b gi end");
                     chk(cudaGraphInstantiate(&gei, gi, nullptr, nullptr, 0), "b1b gi inst");
                     for (int sw = 0; sw < 2; ++sw) {
@@ -12089,7 +12094,7 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                     chk(cudaStreamSynchronize(stream), "b1b g3 pre");
                     chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1b g3 cap");
                     launch_nemochonk_lora_singlepass_add_3slot(
-                        d_s0, d_s1, d_s2_ptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                        d_s0, d_s1, d_s2_ptr, 0, dx, dy, sm, in_d, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
                     chk(cudaStreamEndCapture(stream, &g3), "b1b g3 end");
                     chk(cudaGraphInstantiate(&ge3, g3, nullptr, nullptr, 0), "b1b g3 inst");
                     for (int sw = 0; sw < 2; ++sw) {
@@ -12099,9 +12104,9 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                         chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b g3 cpy");
                         chk(cudaMemcpyAsync(dy_seq, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b g3 cpys");
                         chk(cudaGraphLaunch(ge3, stream), "b1b g3 launch");
-                        launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
-                        launch_nemochonk_runtime_lora_add(d_s1, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
-                        launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                        launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, in_d, out_d, dt, R, stream, y_stride, dph);
+                        launch_nemochonk_runtime_lora_add(d_s1, 0, dx, dy_seq, sm, in_d, out_d, dt, R, stream, y_stride, dph);
+                        launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, in_d, out_d, dt, R, stream, y_stride, dph);
                         chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b g3 d2h");
                         chk(cudaMemcpyAsync(ho_seq.data(), dy_seq, ho_seq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b g3 d2hs");
                         chk(cudaStreamSynchronize(stream), "b1b g3 sync");
@@ -12126,7 +12131,7 @@ static void test_block1b_lora_singlepass_gpu_parity() {
         char msg[448];
         std::snprintf(
             msg, sizeof(msg),
-            "Block-1B single-target (single_pass=%d mtiled=%d fused_3slot=%d) out=256,768,3072,4096 R=13,64 M=1,2,4,7,8,11,12: "
+            "Block-1B single-target (single_pass=%d mtiled=%d fused_3slot=%d) in=64,4096,4098 out=256,768,3072,4096 R=13,64 M=1,2,4,7,8,11,12: "
             "1s=%.2e/%.2e/g%.2e 1i=%.2e/%.2e/g%.2e 3s=%.2e/%.2e/g%.2e/gs%.2e "
             "sig(base=%.2e swap=%.2e s1=%.2e gate=%.2e) fin=%d pad=%d bad=(%d,%d,%d)",
             sp_enabled ? 1 : 0, mt_enabled ? 1 : 0, fm_enabled ? 1 : 0,
