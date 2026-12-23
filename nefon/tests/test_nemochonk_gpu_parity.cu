@@ -14188,8 +14188,21 @@ static void test_page_balsa64_gpu_parity() {
             check(vaulted_flags_ok && h_ovf == 0 && vs.count(7) == 1 && vs.count(11) == 1 && int(vs.size()) < MAX_PAGES,
                   "Page-BALSA-64 vaulted_inf (NaN & +Inf keys) always survive extreme tau while normal pages prune");
 
-            // (b) tau_active == 0 keeps all causally visible pages.
-            std::vector<int32_t> h_act_off = {1, 0, 1, 1};
+            // (b) tau_active == 0 keeps all causally visible pages for that row:
+            //     row m=1 sees seq_len=1983 (31 pages: 0..30); row m=3 sees seq_len=1985 (all 32 pages: 0..31).
+            std::vector<int32_t> h_act_off_m1 = {1, 0, 1, 1};
+            chk(cudaMemcpy(d_tau_act, h_act_off_m1.data(), h_act_off_m1.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 aoff m1");
+            chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 az cnt m1");
+            chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 az ovf m1");
+            chk(pb::launch_page_balsa64_prune_decode(
+                    d_pages, d_q, d_w, d_tau, d_tau_act, d_surv, d_cnt, d_ovf,
+                    M_DEC, MAX_PAGES, SEQ_LEN - M_DEC, TOPK, MAX_PAGES, nullptr, nullptr, stream), "pb64 aprune m1");
+            chk(cudaStreamSynchronize(stream), "pb64 aprune m1 sync");
+            chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 acnt m1");
+            chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 aovf m1");
+            const bool tau_off_m1_ok = (h_ovf == 0 && h_cnt == MAX_PAGES - 1);
+
+            std::vector<int32_t> h_act_off = {1, 1, 1, 0};
             chk(cudaMemcpy(d_tau_act, h_act_off.data(), h_act_off.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 aoff");
             chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 az cnt");
             chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 az ovf");
@@ -14199,7 +14212,8 @@ static void test_page_balsa64_gpu_parity() {
             chk(cudaStreamSynchronize(stream), "pb64 aprune sync");
             chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 acnt");
             chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 aovf");
-            check(h_ovf == 0 && h_cnt == MAX_PAGES, "Page-BALSA-64 tau_active==0 keeps all pages");
+            check(tau_off_m1_ok && h_ovf == 0 && h_cnt == MAX_PAGES,
+                  "Page-BALSA-64 tau_active==0 keeps exact causal pages (m=1->31, m=3->32)");
 
             // (c) d_pos indirect mode for both build and prune_decode.
             int32_t* d_pos = nullptr;
