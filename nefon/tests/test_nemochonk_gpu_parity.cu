@@ -8,6 +8,7 @@
 #include "nemochonk_q4_trunk.cuh"
 #include "nemochonk_quant.cuh"
 #include "nemochonk_runtime_lora.cuh"
+#include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_stream_index.hpp"
 #include "nemochonk_exact_union.hpp"
 #include "pure_lru.cuh"
@@ -11704,6 +11705,723 @@ static void test_block3_exact_union_gpu_parity() {
     chk(cudaStreamDestroy(stream), "b3 stream dest");
 }
 
+static void test_block1b_lora_singlepass_gpu_parity() {
+    using namespace hf::nemochonk;
+    std::printf("\n[Block-1B] Single-Pass Fused A+B + Horizontal {wq,wk,wv} LoRA GPU Parity...\n");
+
+    const bool sp_enabled = lora_single_pass_enabled();
+    const bool mt_enabled = lora_coalesced_mtiled_enabled();
+    const bool fm_enabled = lora_fused_multislot_enabled();
+    std::printf("  [info] process-cached gates: single_pass=%d mtiled=%d fused_3slot=%d\n",
+                sp_enabled ? 1 : 0, mt_enabled ? 1 : 0, fm_enabled ? 1 : 0);
+
+    constexpr int IN_D = 64;
+    constexpr float kSentinel = -777.5f;
+    constexpr float kTol = 1e-4f;
+    constexpr float kMinSignal = 10.0f * kTol;
+    const int test_ms[7] = {1, 2, 4, 7, 8, 11, 12};
+
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) {
+            if (!std::isfinite(x)) return false;
+        }
+        return true;
+    };
+    auto strict_max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        if (a.size() != b.size()) return std::numeric_limits<float>::infinity();
+        float mx = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return std::numeric_limits<float>::infinity();
+            }
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > mx) mx = d;
+        }
+        return mx;
+    };
+    auto phase_row_active = [](uint32_t gate, uint8_t ph) -> bool {
+        if (gate == 0u) return true;
+        if (gate == 1u) return ph == 1u;
+        return ph == 2u;
+    };
+    auto make_bf16 = [](const std::vector<float>& src) {
+        std::vector<__nv_bfloat16> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) dst[i] = __float2bfloat16(src[i]);
+        return dst;
+    };
+    auto round_bf16 = [](std::vector<float>& v) {
+        for (float& f : v) f = __bfloat162float(__float2bfloat16(f));
+    };
+    auto make_ab = [&](int seed, int rank, int in_d, int out_d, std::vector<float>& a, std::vector<float>& b) {
+        a.resize(static_cast<size_t>(rank) * static_cast<size_t>(in_d));
+        b.resize(static_cast<size_t>(out_d) * static_cast<size_t>(rank));
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = 0.04f * std::sin(static_cast<float>(seed * 131 + static_cast<int>(i) * 3 + 1));
+        }
+        for (size_t i = 0; i < b.size(); ++i) {
+            b[i] = 0.04f * std::cos(static_cast<float>(seed * 97 + static_cast<int>(i) * 5 + 2));
+        }
+        round_bf16(a);
+        round_bf16(b);
+    };
+    auto upload_a = [&](const std::vector<float>& a) -> __nv_bfloat16* {
+        auto bv = make_bf16(a);
+        __nv_bfloat16* d = nullptr;
+        chk(cudaMalloc(&d, bv.size() * sizeof(__nv_bfloat16)), "b1b malloc a");
+        chk(cudaMemcpy(d, bv.data(), bv.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "b1b h2d a");
+        return d;
+    };
+    auto upload_b = [&](const std::vector<float>& b, int out_d, int rank) -> __nv_bfloat16* {
+        auto bv = make_bf16(b);
+        __nv_bfloat16* d = nullptr;
+        chk(cudaMalloc(&d, bv.size() * sizeof(__nv_bfloat16)), "b1b malloc b");
+        upload_lora_b_for_runtime(d, bv.data(), out_d, rank, "b1b h2d b");
+        return d;
+    };
+    auto upload_desc_vec = [&](const std::vector<RuntimeLoRASlotDesc>& v) -> RuntimeLoRASlotDesc* {
+        RuntimeLoRASlotDesc* d = nullptr;
+        chk(cudaMalloc(&d, v.size() * sizeof(RuntimeLoRASlotDesc)), "b1b malloc descs");
+        chk(cudaMemcpy(d, v.data(), v.size() * sizeof(RuntimeLoRASlotDesc), cudaMemcpyHostToDevice), "b1b h2d descs");
+        return d;
+    };
+    auto apply_phased_cpu = [&](const LoRACpuRefMatrix& mat, uint32_t gate,
+                                const std::vector<uint8_t>& phases,
+                                const float* x, float* y, int sm, int y_stride) {
+        for (int m = 0; m < sm; ++m) {
+            if (phase_row_active(gate, phases[static_cast<size_t>(m)])) {
+                apply_lora_matrix_cpu_ref(
+                    mat, 1.0f,
+                    x + static_cast<size_t>(m) * static_cast<size_t>(mat.in_dim),
+                    y + static_cast<size_t>(m) * static_cast<size_t>(y_stride),
+                    1, mat.out_dim);
+            }
+        }
+    };
+    auto verify_pad_rows = [&](const std::vector<float>& buf, int sm, int out_d, int stride) -> bool {
+        if (stride <= out_d) return true;
+        for (int m = 0; m < sm; ++m) {
+            for (int o = out_d; o < stride; ++o) {
+                if (buf[static_cast<size_t>(m) * stride + o] != kSentinel) return false;
+            }
+        }
+        return true;
+    };
+
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "b1b stream");
+
+    const RuntimeLoRASlotDesc** d_s2_ptr = nullptr;
+    chk(cudaMalloc(&d_s2_ptr, sizeof(const RuntimeLoRASlotDesc*)), "b1b malloc s2_ptr");
+
+    struct TargetFixture {
+        int out_d = 0;
+        int rank = 0;
+        std::vector<float> s0a, s0b, s1a, s1b, s2aa, s2ab, s2ba, s2bb;
+        LoRACpuRefMatrix r0{}, r1{}, r2a{}, r2b{};
+        __nv_bfloat16 *d_s0a = nullptr, *d_s0b = nullptr;
+        __nv_bfloat16 *d_s1a = nullptr, *d_s1b = nullptr;
+        __nv_bfloat16 *d_s2aa = nullptr, *d_s2ab = nullptr;
+        __nv_bfloat16 *d_s2ba = nullptr, *d_s2bb = nullptr;
+        RuntimeLoRASlotDesc h0{}, h1{}, h2a{}, h2b{};
+        void destroy() {
+            (void)cudaFree(d_s0a); (void)cudaFree(d_s0b); (void)cudaFree(d_s1a); (void)cudaFree(d_s1b);
+            (void)cudaFree(d_s2aa); (void)cudaFree(d_s2ab); (void)cudaFree(d_s2ba); (void)cudaFree(d_s2bb);
+        }
+    };
+    auto init_fixture = [&](TargetFixture& fx, int seed_base, int out_dim, int r,
+                            uint32_t g0, uint32_t g1, uint32_t g2a, uint32_t g2b) {
+        fx.out_d = out_dim;
+        fx.rank = r;
+        make_ab(seed_base + 1, r, IN_D, out_dim, fx.s0a, fx.s0b);
+        make_ab(seed_base + 2, r, IN_D, out_dim, fx.s1a, fx.s1b);
+        make_ab(seed_base + 3, r, IN_D, out_dim, fx.s2aa, fx.s2ab);
+        make_ab(seed_base + 4, r, IN_D, out_dim, fx.s2ba, fx.s2bb);
+        fx.r0  = {fx.s0a.data(),  fx.s0b.data(),  0.85f, r, IN_D, out_dim};
+        fx.r1  = {fx.s1a.data(),  fx.s1b.data(),  0.75f, r, IN_D, out_dim};
+        fx.r2a = {fx.s2aa.data(), fx.s2ab.data(), 1.10f, r, IN_D, out_dim};
+        fx.r2b = {fx.s2ba.data(), fx.s2bb.data(), 0.90f, r, IN_D, out_dim};
+        fx.d_s0a  = upload_a(fx.s0a);  fx.d_s0b  = upload_b(fx.s0b,  out_dim, r);
+        fx.d_s1a  = upload_a(fx.s1a);  fx.d_s1b  = upload_b(fx.s1b,  out_dim, r);
+        fx.d_s2aa = upload_a(fx.s2aa); fx.d_s2ab = upload_b(fx.s2ab, out_dim, r);
+        fx.d_s2ba = upload_a(fx.s2ba); fx.d_s2bb = upload_b(fx.s2bb, out_dim, r);
+        fx.h0  = {fx.d_s0a,  fx.d_s0b,  0.85f, r, IN_D, out_dim, g0};
+        fx.h1  = {fx.d_s1a,  fx.d_s1b,  0.75f, r, IN_D, out_dim, g1};
+        fx.h2a = {fx.d_s2aa, fx.d_s2ab, 1.10f, r, IN_D, out_dim, g2a};
+        fx.h2b = {fx.d_s2ba, fx.d_s2bb, 0.90f, r, IN_D, out_dim, g2b};
+    };
+
+    // ------------------------------------------------------------------------
+    // 1. Single-target launch_nemochonk_lora_singlepass_add_3slot:
+    //    out_dim in {256, 768, 3072, 4096} (BT=256 and BT=1024) x M in {1,2,4,7,8,11,12}
+    //    R=13 (unroll-4 + scalar tail) plus R=64 boundary check at out_dim in {256, 4096}, M=11.
+    //    Covers: 1-slot direct (Slot 0), 1-slot indirect (Slot 2 A->B), and 3-slot co-active (0+1+2).
+    // ------------------------------------------------------------------------
+    {
+        struct ShapeCfg { int out_d; int rank; bool full_m_sweep; };
+        const ShapeCfg shapes[6] = {
+            {256,  13, true},
+            {768,  13, true},
+            {3072, 13, true},
+            {4096, 13, true},
+            {256,  64, false},
+            {4096, 64, false},
+        };
+        float worst_1s_cpu = 0.0f, worst_1s_seq = 0.0f, worst_1s_gcpu = 0.0f;
+        float worst_1i_cpu = 0.0f, worst_1i_seq = 0.0f, worst_1i_gcpu = 0.0f;
+        float worst_3s_cpu = 0.0f, worst_3s_seq = 0.0f, worst_3s_gcpu = 0.0f, worst_3s_gseq = 0.0f;
+        float min_sig_base = std::numeric_limits<float>::infinity();
+        float min_sig_swap = std::numeric_limits<float>::infinity();
+        float min_sig_s1   = std::numeric_limits<float>::infinity();
+        float min_sig_gate = std::numeric_limits<float>::infinity();
+        bool finite_ok = true;
+        bool pad_ok = true;
+        int bad_out = -1, bad_m = -1, bad_r = -1;
+
+        for (size_t si = 0; si < 6; ++si) {
+            const int out_d = shapes[si].out_d;
+            const int R = shapes[si].rank;
+            const int y_stride = out_d + 13;
+            TargetFixture fx;
+            // Slot 0=All(0u), Slot 1=ThinkOnly(1u), Slot 2a=AnswerOnly(2u), Slot 2b=All(0u).
+            init_fixture(fx, 10 + static_cast<int>(si) * 10, out_d, R, 0u, 1u, 2u, 0u);
+            RuntimeLoRASlotDesc* d_s0  = upload_desc_vec({fx.h0});
+            RuntimeLoRASlotDesc* d_s1  = upload_desc_vec({fx.h1});
+            RuntimeLoRASlotDesc* d_s2a = upload_desc_vec({fx.h2a});
+            RuntimeLoRASlotDesc* d_s2b = upload_desc_vec({fx.h2b});
+
+            const std::vector<int> ms = shapes[si].full_m_sweep
+                ? std::vector<int>{1, 2, 4, 7, 8, 11, 12}
+                : std::vector<int>{11};
+
+            for (int sm : ms) {
+                std::vector<float> hx(static_cast<size_t>(sm) * IN_D);
+                std::vector<float> hb(static_cast<size_t>(sm) * y_stride, kSentinel);
+                std::vector<uint8_t> hph(static_cast<size_t>(sm));
+                for (size_t i = 0; i < hx.size(); ++i) {
+                    hx[i] = 10.0f * std::sin(static_cast<float>(i * 11 + 5 + out_d));
+                }
+                for (int m = 0; m < sm; ++m) {
+                    // Use Think/Answer/Prompt mix; for M=1 use Think(1) so all 3 phase gates vary clearly.
+                    hph[static_cast<size_t>(m)] = (sm == 1) ? 1u : static_cast<uint8_t>(m % 3);
+                    for (int o = 0; o < out_d; ++o) {
+                        hb[static_cast<size_t>(m) * y_stride + o] =
+                            0.1f * std::cos(static_cast<float>((m * out_d + o) * 7 + 2));
+                    }
+                }
+
+                // CPU references
+                std::vector<float> ref_1s = hb;
+                apply_phased_cpu(fx.r0, 0u, hph, hx.data(), ref_1s.data(), sm, y_stride);
+
+                std::vector<float> ref_1i_a = hb, ref_1i_b = hb;
+                apply_phased_cpu(fx.r2a, 2u, hph, hx.data(), ref_1i_a.data(), sm, y_stride);
+                apply_phased_cpu(fx.r2b, 0u, hph, hx.data(), ref_1i_b.data(), sm, y_stride);
+
+                std::vector<float> ref_3s_a = hb, ref_3s_b = hb;
+                std::vector<float> ref_3s_no_s1 = hb, ref_3s_nogate = hb;
+                apply_phased_cpu(fx.r0, 0u, hph, hx.data(), ref_3s_a.data(), sm, y_stride);
+                apply_phased_cpu(fx.r1, 1u, hph, hx.data(), ref_3s_a.data(), sm, y_stride);
+                apply_phased_cpu(fx.r2a, 2u, hph, hx.data(), ref_3s_a.data(), sm, y_stride);
+
+                apply_phased_cpu(fx.r0, 0u, hph, hx.data(), ref_3s_b.data(), sm, y_stride);
+                apply_phased_cpu(fx.r1, 1u, hph, hx.data(), ref_3s_b.data(), sm, y_stride);
+                apply_phased_cpu(fx.r2b, 0u, hph, hx.data(), ref_3s_b.data(), sm, y_stride);
+
+                apply_phased_cpu(fx.r0, 0u, hph, hx.data(), ref_3s_no_s1.data(), sm, y_stride);
+                apply_phased_cpu(fx.r2a, 2u, hph, hx.data(), ref_3s_no_s1.data(), sm, y_stride);
+
+                apply_lora_matrix_cpu_ref(fx.r0, 1.0f, hx.data(), ref_3s_nogate.data(), sm, y_stride);
+                apply_lora_matrix_cpu_ref(fx.r1, 1.0f, hx.data(), ref_3s_nogate.data(), sm, y_stride);
+                apply_lora_matrix_cpu_ref(fx.r2a, 1.0f, hx.data(), ref_3s_nogate.data(), sm, y_stride);
+
+                min_sig_base = std::min(min_sig_base, strict_max_abs_diff(ref_1s, hb));
+                min_sig_base = std::min(min_sig_base, strict_max_abs_diff(ref_3s_a, hb));
+                min_sig_base = std::min(min_sig_base, strict_max_abs_diff(ref_3s_b, hb));
+                min_sig_swap = std::min(min_sig_swap, strict_max_abs_diff(ref_3s_a, ref_3s_b));
+                min_sig_s1   = std::min(min_sig_s1,   strict_max_abs_diff(ref_3s_a, ref_3s_no_s1));
+                if (sm >= 2) {
+                    min_sig_gate = std::min(min_sig_gate, strict_max_abs_diff(ref_3s_a, ref_3s_nogate));
+                }
+
+                float *dx = nullptr, *dy = nullptr, *dy_seq = nullptr, *dt = nullptr;
+                uint8_t* dph = nullptr;
+                chk(cudaMalloc(&dx, hx.size() * sizeof(float)), "b1b dx");
+                chk(cudaMalloc(&dy, hb.size() * sizeof(float)), "b1b dy");
+                chk(cudaMalloc(&dy_seq, hb.size() * sizeof(float)), "b1b dy_seq");
+                chk(cudaMalloc(&dt, static_cast<size_t>(3) * static_cast<size_t>(sm) * static_cast<size_t>(R) * sizeof(float)), "b1b dt");
+                chk(cudaMalloc(&dph, hph.size()), "b1b dph");
+                chk(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b cpx");
+                chk(cudaMemcpyAsync(dph, hph.data(), hph.size(), cudaMemcpyHostToDevice, stream), "b1b cpph");
+                chk(cudaStreamSynchronize(stream), "b1b init sync");
+
+                // Prove single-pass fast path never reads/writes d_tmp when enabled and eligible!
+                const bool expect_sp_fast = sp_enabled && mt_enabled && sm <= kLoraSinglePassMaxM && R <= kLoraSinglePassMaxRank;
+                float* dt_sp = expect_sp_fast ? nullptr : dt;
+
+                std::vector<float> ho(hb.size()), ho_seq(hb.size());
+                auto track = [&](float& dst, float val) {
+                    if (std::isfinite(val)) dst = std::max(dst, val);
+                    else dst = std::numeric_limits<float>::infinity();
+                };
+                auto record_fail = [&](bool ok_case) {
+                    if (!ok_case && bad_out < 0) {
+                        bad_out = out_d; bad_m = sm; bad_r = R;
+                    }
+                };
+
+                // 1a. 1-slot direct (Slot 0) eager
+                chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 1s cpy");
+                chk(cudaMemcpyAsync(dy_seq, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 1s cpys");
+                launch_nemochonk_lora_singlepass_add_3slot(
+                    d_s0, nullptr, nullptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 1s d2h");
+                chk(cudaMemcpyAsync(ho_seq.data(), dy_seq, ho_seq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 1s d2hs");
+                chk(cudaStreamSynchronize(stream), "b1b 1s sync");
+                {
+                    const bool fok = all_finite(ho) && all_finite(ho_seq) && all_finite(ref_1s);
+                    const float dc = strict_max_abs_diff(ho, ref_1s);
+                    const float ds = strict_max_abs_diff(ho, ho_seq);
+                    const bool pok = verify_pad_rows(ho, sm, out_d, y_stride) && verify_pad_rows(ho_seq, sm, out_d, y_stride);
+                    finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                    track(worst_1s_cpu, dc); track(worst_1s_seq, ds);
+                    record_fail(fok && pok && dc < kTol && ds < kTol);
+                }
+
+                // 1b. 1-slot indirect (Slot 2 A -> B) eager
+                for (int sw = 0; sw < 2; ++sw) {
+                    const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                    const std::vector<float>& ref = (sw == 0) ? ref_1i_a : ref_1i_b;
+                    chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1b 1i ptr");
+                    chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 1i cpy");
+                    chk(cudaMemcpyAsync(dy_seq, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 1i cpys");
+                    launch_nemochonk_lora_singlepass_add_3slot(
+                        nullptr, nullptr, d_s2_ptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                    launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                    chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 1i d2h");
+                    chk(cudaMemcpyAsync(ho_seq.data(), dy_seq, ho_seq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 1i d2hs");
+                    chk(cudaStreamSynchronize(stream), "b1b 1i sync");
+                    const bool fok = all_finite(ho) && all_finite(ho_seq) && all_finite(ref);
+                    const float dc = strict_max_abs_diff(ho, ref);
+                    const float ds = strict_max_abs_diff(ho, ho_seq);
+                    const bool pok = verify_pad_rows(ho, sm, out_d, y_stride) && verify_pad_rows(ho_seq, sm, out_d, y_stride);
+                    finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                    track(worst_1i_cpu, dc); track(worst_1i_seq, ds);
+                    record_fail(fok && pok && dc < kTol && ds < kTol);
+                }
+
+                // 1c. 3-slot co-active (Slot 0 + Slot 1 + Slot 2 A -> B) eager
+                for (int sw = 0; sw < 2; ++sw) {
+                    const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                    const std::vector<float>& ref = (sw == 0) ? ref_3s_a : ref_3s_b;
+                    chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1b 3s ptr");
+                    chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 3s cpy");
+                    chk(cudaMemcpyAsync(dy_seq, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b 3s cpys");
+                    launch_nemochonk_lora_singlepass_add_3slot(
+                        d_s0, d_s1, d_s2_ptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                    launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                    launch_nemochonk_runtime_lora_add(d_s1, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                    launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                    chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 3s d2h");
+                    chk(cudaMemcpyAsync(ho_seq.data(), dy_seq, ho_seq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b 3s d2hs");
+                    chk(cudaStreamSynchronize(stream), "b1b 3s sync");
+                    const bool fok = all_finite(ho) && all_finite(ho_seq) && all_finite(ref);
+                    const float dc = strict_max_abs_diff(ho, ref);
+                    const float ds = strict_max_abs_diff(ho, ho_seq);
+                    const bool pok = verify_pad_rows(ho, sm, out_d, y_stride) && verify_pad_rows(ho_seq, sm, out_d, y_stride);
+                    finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                    track(worst_3s_cpu, dc); track(worst_3s_seq, ds);
+                    record_fail(fok && pok && dc < kTol && ds < kTol);
+                }
+
+                // 1d. Graph capture & replay (1-slot direct, 1-slot indirect swap, 3-slot swap) without recapture
+                if (sm == 1 || sm == 8 || sm == 11) {
+                    // 1-slot direct graph
+                    cudaGraph_t g1 = nullptr; cudaGraphExec_t ge1 = nullptr;
+                    chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1b g1 cap");
+                    launch_nemochonk_lora_singlepass_add_3slot(
+                        d_s0, nullptr, nullptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                    chk(cudaStreamEndCapture(stream, &g1), "b1b g1 end");
+                    chk(cudaGraphInstantiate(&ge1, g1, nullptr, nullptr, 0), "b1b g1 inst");
+                    chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b g1 cpy");
+                    chk(cudaGraphLaunch(ge1, stream), "b1b g1 launch");
+                    chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b g1 d2h");
+                    chk(cudaStreamSynchronize(stream), "b1b g1 sync");
+                    {
+                        const bool fok = all_finite(ho) && all_finite(ref_1s);
+                        const float dc = strict_max_abs_diff(ho, ref_1s);
+                        const bool pok = verify_pad_rows(ho, sm, out_d, y_stride);
+                        finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                        track(worst_1s_gcpu, dc);
+                        record_fail(fok && pok && dc < kTol);
+                    }
+                    cudaGraphExecDestroy(ge1); cudaGraphDestroy(g1);
+
+                    // 1-slot indirect graph with live Slot-2 pointer swap A -> B
+                    cudaGraph_t gi = nullptr; cudaGraphExec_t gei = nullptr;
+                    chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1b gi ptr a");
+                    chk(cudaStreamSynchronize(stream), "b1b gi pre");
+                    chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1b gi cap");
+                    launch_nemochonk_lora_singlepass_add_3slot(
+                        nullptr, nullptr, d_s2_ptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                    chk(cudaStreamEndCapture(stream, &gi), "b1b gi end");
+                    chk(cudaGraphInstantiate(&gei, gi, nullptr, nullptr, 0), "b1b gi inst");
+                    for (int sw = 0; sw < 2; ++sw) {
+                        const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                        const std::vector<float>& ref = (sw == 0) ? ref_1i_a : ref_1i_b;
+                        chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1b gi swap");
+                        chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b gi cpy");
+                        chk(cudaGraphLaunch(gei, stream), "b1b gi launch");
+                        chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b gi d2h");
+                        chk(cudaStreamSynchronize(stream), "b1b gi sync");
+                        const bool fok = all_finite(ho) && all_finite(ref);
+                        const float dc = strict_max_abs_diff(ho, ref);
+                        const bool pok = verify_pad_rows(ho, sm, out_d, y_stride);
+                        finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                        track(worst_1i_gcpu, dc);
+                        record_fail(fok && pok && dc < kTol);
+                    }
+                    cudaGraphExecDestroy(gei); cudaGraphDestroy(gi);
+
+                    // 3-slot graph with live Slot-2 pointer swap A -> B
+                    cudaGraph_t g3 = nullptr; cudaGraphExec_t ge3 = nullptr;
+                    chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1b g3 ptr a");
+                    chk(cudaStreamSynchronize(stream), "b1b g3 pre");
+                    chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1b g3 cap");
+                    launch_nemochonk_lora_singlepass_add_3slot(
+                        d_s0, d_s1, d_s2_ptr, 0, dx, dy, sm, IN_D, out_d, dt_sp, R, stream, y_stride, dph, nullptr);
+                    chk(cudaStreamEndCapture(stream, &g3), "b1b g3 end");
+                    chk(cudaGraphInstantiate(&ge3, g3, nullptr, nullptr, 0), "b1b g3 inst");
+                    for (int sw = 0; sw < 2; ++sw) {
+                        const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                        const std::vector<float>& ref = (sw == 0) ? ref_3s_a : ref_3s_b;
+                        chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1b g3 swap");
+                        chk(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b g3 cpy");
+                        chk(cudaMemcpyAsync(dy_seq, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1b g3 cpys");
+                        chk(cudaGraphLaunch(ge3, stream), "b1b g3 launch");
+                        launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                        launch_nemochonk_runtime_lora_add(d_s1, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                        launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dy_seq, sm, IN_D, out_d, dt, R, stream, y_stride, dph);
+                        chk(cudaMemcpyAsync(ho.data(), dy, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b g3 d2h");
+                        chk(cudaMemcpyAsync(ho_seq.data(), dy_seq, ho_seq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1b g3 d2hs");
+                        chk(cudaStreamSynchronize(stream), "b1b g3 sync");
+                        const bool fok = all_finite(ho) && all_finite(ho_seq) && all_finite(ref);
+                        const float dc = strict_max_abs_diff(ho, ref);
+                        const float ds = strict_max_abs_diff(ho, ho_seq);
+                        const bool pok = verify_pad_rows(ho, sm, out_d, y_stride) && verify_pad_rows(ho_seq, sm, out_d, y_stride);
+                        finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                        track(worst_3s_gcpu, dc); track(worst_3s_gseq, ds);
+                        record_fail(fok && pok && dc < kTol && ds < kTol);
+                    }
+                    cudaGraphExecDestroy(ge3); cudaGraphDestroy(g3);
+                }
+
+                cudaFree(dph); cudaFree(dt); cudaFree(dy_seq); cudaFree(dy); cudaFree(dx);
+            }
+
+            cudaFree(d_s2b); cudaFree(d_s2a); cudaFree(d_s1); cudaFree(d_s0);
+            fx.destroy();
+        }
+
+        char msg[448];
+        std::snprintf(
+            msg, sizeof(msg),
+            "Block-1B single-target (single_pass=%d mtiled=%d fused_3slot=%d) out=256,768,3072,4096 R=13,64 M=1,2,4,7,8,11,12: "
+            "1s=%.2e/%.2e/g%.2e 1i=%.2e/%.2e/g%.2e 3s=%.2e/%.2e/g%.2e/gs%.2e "
+            "sig(base=%.2e swap=%.2e s1=%.2e gate=%.2e) fin=%d pad=%d bad=(%d,%d,%d)",
+            sp_enabled ? 1 : 0, mt_enabled ? 1 : 0, fm_enabled ? 1 : 0,
+            worst_1s_cpu, worst_1s_seq, worst_1s_gcpu,
+            worst_1i_cpu, worst_1i_seq, worst_1i_gcpu,
+            worst_3s_cpu, worst_3s_seq, worst_3s_gcpu, worst_3s_gseq,
+            min_sig_base, min_sig_swap, min_sig_s1, min_sig_gate,
+            finite_ok ? 1 : 0, pad_ok ? 1 : 0, bad_out, bad_m, bad_r);
+        check(bad_out < 0 && finite_ok && pad_ok &&
+                  min_sig_base > kMinSignal && min_sig_swap > kMinSignal &&
+                  min_sig_s1 > kMinSignal && min_sig_gate > kMinSignal &&
+                  worst_1s_cpu < kTol && worst_1s_seq < kTol && worst_1s_gcpu < kTol &&
+                  worst_1i_cpu < kTol && worst_1i_seq < kTol && worst_1i_gcpu < kTol &&
+                  worst_3s_cpu < kTol && worst_3s_seq < kTol &&
+                  worst_3s_gcpu < kTol && worst_3s_gseq < kTol,
+              msg);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Horizontal QKV launch_nemochonk_lora_singlepass_qkv_3slot:
+    //    Realistic {out_q=4096, out_k=256, out_v=256}, packed & strided sentinel check,
+    //    1-slot & 3-slot, mixed LoRAPhaseGate, Slot-2 swap A->B, graph replay,
+    //    M in {1,2,4,7,8,11,12}, R=13 (plus R=64 at M=11), and partial-target (k skipped).
+    // ------------------------------------------------------------------------
+    {
+        constexpr int OQ = 4096, OK = 256, OV = 256;
+        float worst_cpu = 0.0f, worst_seq = 0.0f, worst_gcpu = 0.0f, worst_gseq = 0.0f;
+        float min_sig_base = std::numeric_limits<float>::infinity();
+        float min_sig_swap = std::numeric_limits<float>::infinity();
+        float min_sig_s1   = std::numeric_limits<float>::infinity();
+        float min_sig_gate = std::numeric_limits<float>::infinity();
+        bool finite_ok = true;
+        bool pad_ok = true;
+        int bad_case = -1;
+
+        for (int r_cfg = 0; r_cfg < 2; ++r_cfg) {
+            const int R = (r_cfg == 0) ? 13 : 64;
+            TargetFixture fq, fk, fv;
+            init_fixture(fq, 100 + r_cfg * 40, OQ, R, 0u, 1u, 2u, 0u);
+            init_fixture(fk, 110 + r_cfg * 40, OK, R, 0u, 1u, 2u, 0u);
+            init_fixture(fv, 120 + r_cfg * 40, OV, R, 0u, 1u, 2u, 0u);
+            RuntimeLoRASlotDesc* d_s0  = upload_desc_vec({fq.h0,  fk.h0,  fv.h0});
+            RuntimeLoRASlotDesc* d_s1  = upload_desc_vec({fq.h1,  fk.h1,  fv.h1});
+            RuntimeLoRASlotDesc* d_s2a = upload_desc_vec({fq.h2a, fk.h2a, fv.h2a});
+            RuntimeLoRASlotDesc* d_s2b = upload_desc_vec({fq.h2b, fk.h2b, fv.h2b});
+
+            const std::vector<int> ms = (r_cfg == 0)
+                ? std::vector<int>{1, 2, 4, 7, 8, 11, 12}
+                : std::vector<int>{11};
+
+            for (int mode = 0; mode < 2; ++mode) { // 0=packed, 1=strided w/ sentinels
+                const int sq = (mode == 0) ? 0 : (OQ + 13);
+                const int sk = (mode == 0) ? 0 : (OK + 11);
+                const int sv = (mode == 0) ? 0 : (OV + 17);
+                const int esq = sq ? sq : OQ;
+                const int esk = sk ? sk : OK;
+                const int esv = sv ? sv : OV;
+
+                for (int sm : ms) {
+                    std::vector<float> hx(static_cast<size_t>(sm) * IN_D);
+                    std::vector<float> hbq(static_cast<size_t>(sm) * esq, kSentinel);
+                    std::vector<float> hbk(static_cast<size_t>(sm) * esk, kSentinel);
+                    std::vector<float> hbv(static_cast<size_t>(sm) * esv, kSentinel);
+                    std::vector<uint8_t> hph(static_cast<size_t>(sm));
+                    for (size_t i = 0; i < hx.size(); ++i) {
+                        hx[i] = 10.0f * std::sin(static_cast<float>(i * 13 + 7 + mode * 19 + R));
+                    }
+                    for (int m = 0; m < sm; ++m) {
+                        hph[static_cast<size_t>(m)] = (sm == 1) ? 1u : static_cast<uint8_t>(m % 3);
+                        for (int o = 0; o < OQ; ++o) hbq[static_cast<size_t>(m) * esq + o] = 0.1f * std::cos(static_cast<float>((m * OQ + o) * 3 + 1));
+                        for (int o = 0; o < OK; ++o) hbk[static_cast<size_t>(m) * esk + o] = 0.1f * std::sin(static_cast<float>((m * OK + o) * 5 + 2));
+                        for (int o = 0; o < OV; ++o) hbv[static_cast<size_t>(m) * esv + o] = 0.1f * std::cos(static_cast<float>((m * OV + o) * 7 + 3));
+                    }
+
+                    auto build_refs = [&](const TargetFixture& f, const std::vector<float>& hb, int es,
+                                          std::vector<float>& r1s, std::vector<float>& r3a, std::vector<float>& r3b,
+                                          std::vector<float>& r3_nos1, std::vector<float>& r3_nogate) {
+                        r1s = hb; r3a = hb; r3b = hb; r3_nos1 = hb; r3_nogate = hb;
+                        apply_phased_cpu(f.r0, 0u, hph, hx.data(), r1s.data(), sm, es);
+                        apply_phased_cpu(f.r0, 0u, hph, hx.data(), r3a.data(), sm, es);
+                        apply_phased_cpu(f.r1, 1u, hph, hx.data(), r3a.data(), sm, es);
+                        apply_phased_cpu(f.r2a, 2u, hph, hx.data(), r3a.data(), sm, es);
+                        apply_phased_cpu(f.r0, 0u, hph, hx.data(), r3b.data(), sm, es);
+                        apply_phased_cpu(f.r1, 1u, hph, hx.data(), r3b.data(), sm, es);
+                        apply_phased_cpu(f.r2b, 0u, hph, hx.data(), r3b.data(), sm, es);
+                        apply_phased_cpu(f.r0, 0u, hph, hx.data(), r3_nos1.data(), sm, es);
+                        apply_phased_cpu(f.r2a, 2u, hph, hx.data(), r3_nos1.data(), sm, es);
+                        apply_lora_matrix_cpu_ref(f.r0, 1.0f, hx.data(), r3_nogate.data(), sm, es);
+                        apply_lora_matrix_cpu_ref(f.r1, 1.0f, hx.data(), r3_nogate.data(), sm, es);
+                        apply_lora_matrix_cpu_ref(f.r2a, 1.0f, hx.data(), r3_nogate.data(), sm, es);
+                        min_sig_base = std::min(min_sig_base, strict_max_abs_diff(r1s, hb));
+                        min_sig_base = std::min(min_sig_base, strict_max_abs_diff(r3a, hb));
+                        min_sig_base = std::min(min_sig_base, strict_max_abs_diff(r3b, hb));
+                        min_sig_swap = std::min(min_sig_swap, strict_max_abs_diff(r3a, r3b));
+                        min_sig_s1   = std::min(min_sig_s1,   strict_max_abs_diff(r3a, r3_nos1));
+                        if (sm >= 2) {
+                            min_sig_gate = std::min(min_sig_gate, strict_max_abs_diff(r3a, r3_nogate));
+                        }
+                    };
+                    std::vector<float> rq1, rq3a, rq3b, rq_ns1, rq_ng;
+                    std::vector<float> rk1, rk3a, rk3b, rk_ns1, rk_ng;
+                    std::vector<float> rv1, rv3a, rv3b, rv_ns1, rv_ng;
+                    build_refs(fq, hbq, esq, rq1, rq3a, rq3b, rq_ns1, rq_ng);
+                    build_refs(fk, hbk, esk, rk1, rk3a, rk3b, rk_ns1, rk_ng);
+                    build_refs(fv, hbv, esv, rv1, rv3a, rv3b, rv_ns1, rv_ng);
+
+                    float *dx = nullptr, *dt = nullptr;
+                    float *dyq = nullptr, *dyk = nullptr, *dyv = nullptr;
+                    float *dsq = nullptr, *dsk = nullptr, *dsv = nullptr;
+                    uint8_t* dph = nullptr;
+                    chk(cudaMalloc(&dx, hx.size() * 4), "b1b qkv dx");
+                    chk(cudaMalloc(&dyq, hbq.size() * 4), "b1b qkv dyq");
+                    chk(cudaMalloc(&dyk, hbk.size() * 4), "b1b qkv dyk");
+                    chk(cudaMalloc(&dyv, hbv.size() * 4), "b1b qkv dyv");
+                    chk(cudaMalloc(&dsq, hbq.size() * 4), "b1b qkv dsq");
+                    chk(cudaMalloc(&dsk, hbk.size() * 4), "b1b qkv dsk");
+                    chk(cudaMalloc(&dsv, hbv.size() * 4), "b1b qkv dsv");
+                    chk(cudaMalloc(&dt, static_cast<size_t>(3) * static_cast<size_t>(sm) * static_cast<size_t>(R) * 4), "b1b qkv dt");
+                    chk(cudaMalloc(&dph, hph.size()), "b1b qkv dph");
+                    chk(cudaMemcpyAsync(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, stream), "b1b qkv cpx");
+                    chk(cudaMemcpyAsync(dph, hph.data(), hph.size(), cudaMemcpyHostToDevice, stream), "b1b qkv cpph");
+                    chk(cudaStreamSynchronize(stream), "b1b qkv init");
+
+                    const bool expect_sp_fast = sp_enabled && mt_enabled && sm <= kLoraSinglePassMaxM && R <= kLoraSinglePassMaxRank;
+                    float* dt_sp = expect_sp_fast ? nullptr : dt;
+
+                    std::vector<float> hoq(hbq.size()), hok(hbk.size()), hov(hbv.size());
+                    std::vector<float> hsq(hbq.size()), hsk(hbk.size()), hsv(hbv.size());
+                    auto track = [&](float& dst, float val) {
+                        if (std::isfinite(val)) dst = std::max(dst, val);
+                        else dst = std::numeric_limits<float>::infinity();
+                    };
+                    auto check_qkv = [&](const std::vector<float>& rq, const std::vector<float>& rk, const std::vector<float>& rv,
+                                         bool check_seq, bool is_graph, int case_tag) {
+                        const bool fok = all_finite(hoq) && all_finite(hok) && all_finite(hov) &&
+                                         all_finite(rq) && all_finite(rk) && all_finite(rv) &&
+                                         (!check_seq || (all_finite(hsq) && all_finite(hsk) && all_finite(hsv)));
+                        const float dc = std::max({strict_max_abs_diff(hoq, rq),
+                                                   strict_max_abs_diff(hok, rk),
+                                                   strict_max_abs_diff(hov, rv)});
+                        const float ds = check_seq
+                            ? std::max({strict_max_abs_diff(hoq, hsq),
+                                        strict_max_abs_diff(hok, hsk),
+                                        strict_max_abs_diff(hov, hsv)})
+                            : 0.0f;
+                        const bool pok = verify_pad_rows(hoq, sm, OQ, esq) &&
+                                         verify_pad_rows(hok, sm, OK, esk) &&
+                                         verify_pad_rows(hov, sm, OV, esv) &&
+                                         (!check_seq || (verify_pad_rows(hsq, sm, OQ, esq) &&
+                                                         verify_pad_rows(hsk, sm, OK, esk) &&
+                                                         verify_pad_rows(hsv, sm, OV, esv)));
+                        finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                        track(is_graph ? worst_gcpu : worst_cpu, dc);
+                        if (check_seq) track(is_graph ? worst_gseq : worst_seq, ds);
+                        if (!(fok && pok && dc < kTol && ds < kTol) && bad_case < 0) bad_case = case_tag;
+                    };
+                    auto copy_base = [&]() {
+                        chk(cudaMemcpyAsync(dyq, hbq.data(), hbq.size() * 4, cudaMemcpyHostToDevice, stream), "b1b qkv bq");
+                        chk(cudaMemcpyAsync(dyk, hbk.data(), hbk.size() * 4, cudaMemcpyHostToDevice, stream), "b1b qkv bk");
+                        chk(cudaMemcpyAsync(dyv, hbv.data(), hbv.size() * 4, cudaMemcpyHostToDevice, stream), "b1b qkv bv");
+                        chk(cudaMemcpyAsync(dsq, hbq.data(), hbq.size() * 4, cudaMemcpyHostToDevice, stream), "b1b qkv sq");
+                        chk(cudaMemcpyAsync(dsk, hbk.data(), hbk.size() * 4, cudaMemcpyHostToDevice, stream), "b1b qkv sk");
+                        chk(cudaMemcpyAsync(dsv, hbv.data(), hbv.size() * 4, cudaMemcpyHostToDevice, stream), "b1b qkv sv");
+                    };
+                    auto copy_out = [&](bool need_seq) {
+                        chk(cudaMemcpyAsync(hoq.data(), dyq, hoq.size() * 4, cudaMemcpyDeviceToHost, stream), "b1b qkv oq");
+                        chk(cudaMemcpyAsync(hok.data(), dyk, hok.size() * 4, cudaMemcpyDeviceToHost, stream), "b1b qkv ok");
+                        chk(cudaMemcpyAsync(hov.data(), dyv, hov.size() * 4, cudaMemcpyDeviceToHost, stream), "b1b qkv ov");
+                        if (need_seq) {
+                            chk(cudaMemcpyAsync(hsq.data(), dsq, hsq.size() * 4, cudaMemcpyDeviceToHost, stream), "b1b qkv hsq");
+                            chk(cudaMemcpyAsync(hsk.data(), dsk, hsk.size() * 4, cudaMemcpyDeviceToHost, stream), "b1b qkv hsk");
+                            chk(cudaMemcpyAsync(hsv.data(), dsv, hsv.size() * 4, cudaMemcpyDeviceToHost, stream), "b1b qkv hsv");
+                        }
+                        chk(cudaStreamSynchronize(stream), "b1b qkv sync");
+                    };
+
+                    // 2a. 1-slot QKV eager
+                    copy_base();
+                    launch_nemochonk_lora_singlepass_qkv_3slot(
+                        d_s0, nullptr, nullptr,
+                        0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                        dx, sm, IN_D, dt_sp, R, stream, dph, nullptr);
+                    launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dsq, sm, IN_D, OQ, dt, R, stream, sq, dph);
+                    launch_nemochonk_runtime_lora_add(d_s0, 1, dx, dsk, sm, IN_D, OK, dt, R, stream, sk, dph);
+                    launch_nemochonk_runtime_lora_add(d_s0, 2, dx, dsv, sm, IN_D, OV, dt, R, stream, sv, dph);
+                    copy_out(true);
+                    check_qkv(rq1, rk1, rv1, true, false, 1000 + mode * 100 + sm);
+
+                    // 2b. 3-slot QKV eager (Slot2=A and Slot2=B)
+                    for (int sw = 0; sw < 2; ++sw) {
+                        const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                        chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1b qkv ptr");
+                        copy_base();
+                        launch_nemochonk_lora_singlepass_qkv_3slot(
+                            d_s0, d_s1, d_s2_ptr,
+                            0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                            dx, sm, IN_D, dt_sp, R, stream, dph, nullptr);
+                        launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dsq, sm, IN_D, OQ, dt, R, stream, sq, dph);
+                        launch_nemochonk_runtime_lora_add(d_s1, 0, dx, dsq, sm, IN_D, OQ, dt, R, stream, sq, dph);
+                        launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dsq, sm, IN_D, OQ, dt, R, stream, sq, dph);
+                        launch_nemochonk_runtime_lora_add(d_s0, 1, dx, dsk, sm, IN_D, OK, dt, R, stream, sk, dph);
+                        launch_nemochonk_runtime_lora_add(d_s1, 1, dx, dsk, sm, IN_D, OK, dt, R, stream, sk, dph);
+                        launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 1, dx, dsk, sm, IN_D, OK, dt, R, stream, sk, dph);
+                        launch_nemochonk_runtime_lora_add(d_s0, 2, dx, dsv, sm, IN_D, OV, dt, R, stream, sv, dph);
+                        launch_nemochonk_runtime_lora_add(d_s1, 2, dx, dsv, sm, IN_D, OV, dt, R, stream, sv, dph);
+                        launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 2, dx, dsv, sm, IN_D, OV, dt, R, stream, sv, dph);
+                        copy_out(true);
+                        check_qkv(sw == 0 ? rq3a : rq3b, sw == 0 ? rk3a : rk3b, sw == 0 ? rv3a : rv3b,
+                                  true, false, 2000 + sw * 500 + mode * 100 + sm);
+                    }
+
+                    // 2c. Graph capture & replay with live Slot-2 pointer swap A -> B (NO recapture!)
+                    if (sm == 1 || sm == 8 || sm == 11) {
+                        cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+                        chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1b qkv gpra");
+                        chk(cudaStreamSynchronize(stream), "b1b qkv gpre");
+                        chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1b qkv gcap");
+                        launch_nemochonk_lora_singlepass_qkv_3slot(
+                            d_s0, d_s1, d_s2_ptr,
+                            0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                            dx, sm, IN_D, dt_sp, R, stream, dph, nullptr);
+                        chk(cudaStreamEndCapture(stream, &g), "b1b qkv gend");
+                        chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "b1b qkv ginst");
+                        for (int sw = 0; sw < 2; ++sw) {
+                            const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                            chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1b qkv gsw");
+                            copy_base();
+                            chk(cudaGraphLaunch(ge, stream), "b1b qkv gl");
+                            launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dsq, sm, IN_D, OQ, dt, R, stream, sq, dph);
+                            launch_nemochonk_runtime_lora_add(d_s1, 0, dx, dsq, sm, IN_D, OQ, dt, R, stream, sq, dph);
+                            launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 0, dx, dsq, sm, IN_D, OQ, dt, R, stream, sq, dph);
+                            launch_nemochonk_runtime_lora_add(d_s0, 1, dx, dsk, sm, IN_D, OK, dt, R, stream, sk, dph);
+                            launch_nemochonk_runtime_lora_add(d_s1, 1, dx, dsk, sm, IN_D, OK, dt, R, stream, sk, dph);
+                            launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 1, dx, dsk, sm, IN_D, OK, dt, R, stream, sk, dph);
+                            launch_nemochonk_runtime_lora_add(d_s0, 2, dx, dsv, sm, IN_D, OV, dt, R, stream, sv, dph);
+                            launch_nemochonk_runtime_lora_add(d_s1, 2, dx, dsv, sm, IN_D, OV, dt, R, stream, sv, dph);
+                            launch_nemochonk_runtime_lora_add_indirect(d_s2_ptr, 2, dx, dsv, sm, IN_D, OV, dt, R, stream, sv, dph);
+                            copy_out(true);
+                            check_qkv(sw == 0 ? rq3a : rq3b, sw == 0 ? rk3a : rk3b, sw == 0 ? rv3a : rv3b,
+                                      true, true, 3000 + sw * 500 + mode * 100 + sm);
+                        }
+                        cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
+                    }
+
+                    // 2d. Partial target (k skipped: slot_k=-1, y_k=nullptr, out_k=0) on strided M=8
+                    if (r_cfg == 0 && mode == 1 && sm == 8) {
+                        chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1b qkv p2a");
+                        copy_base();
+                        launch_nemochonk_lora_singlepass_qkv_3slot(
+                            d_s0, d_s1, d_s2_ptr,
+                            0, dyq, OQ, sq, -1, nullptr, 0, 0, 2, dyv, OV, sv,
+                            dx, sm, IN_D, dt_sp, R, stream, dph, nullptr);
+                        copy_out(false);
+                        // k buffer must remain untouched (hb == hok)!
+                        const bool k_untouched = (strict_max_abs_diff(hok, hbk) == 0.0f);
+                        const bool fok = all_finite(hoq) && all_finite(hov);
+                        const float dc = std::max(strict_max_abs_diff(hoq, rq3a), strict_max_abs_diff(hov, rv3a));
+                        const bool pok = verify_pad_rows(hoq, sm, OQ, esq) && verify_pad_rows(hov, sm, OV, esv);
+                        finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                        track(worst_cpu, dc);
+                        if (!(k_untouched && fok && pok && dc < kTol) && bad_case < 0) bad_case = 9999;
+                    }
+
+                    cudaFree(dph); cudaFree(dt);
+                    cudaFree(dsv); cudaFree(dsk); cudaFree(dsq);
+                    cudaFree(dyv); cudaFree(dyk); cudaFree(dyq); cudaFree(dx);
+                }
+            }
+
+            cudaFree(d_s2b); cudaFree(d_s2a); cudaFree(d_s1); cudaFree(d_s0);
+            fq.destroy(); fk.destroy(); fv.destroy();
+        }
+
+        char msg[448];
+        std::snprintf(
+            msg, sizeof(msg),
+            "Block-1B horizontal QKV {4096,256,256} (single_pass=%d mtiled=%d fused_3slot=%d) packed+strided R=13,64 M=1,2,4,7,8,11,12: "
+            "eager_cpu=%.2e eager_seq=%.2e graph_cpu=%.2e graph_seq=%.2e "
+            "sig(base=%.2e swap=%.2e s1=%.2e gate=%.2e) fin=%d pad=%d bad=%d",
+            sp_enabled ? 1 : 0, mt_enabled ? 1 : 0, fm_enabled ? 1 : 0,
+            worst_cpu, worst_seq, worst_gcpu, worst_gseq,
+            min_sig_base, min_sig_swap, min_sig_s1, min_sig_gate,
+            finite_ok ? 1 : 0, pad_ok ? 1 : 0, bad_case);
+        check(bad_case < 0 && finite_ok && pad_ok &&
+                  min_sig_base > kMinSignal && min_sig_swap > kMinSignal &&
+                  min_sig_s1 > kMinSignal && min_sig_gate > kMinSignal &&
+                  worst_cpu < kTol && worst_seq < kTol &&
+                  worst_gcpu < kTol && worst_gseq < kTol,
+              msg);
+    }
+
+    cudaFree(d_s2_ptr);
+    chk(cudaStreamDestroy(stream), "b1b stream dest");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -11773,6 +12491,7 @@ int main(int argc, char** argv) {
         test_block2_stream_index_gpu_parity(stream_stress_iters);
     });
     run_if("test_block3_exact_union_gpu_parity", test_block3_exact_union_gpu_parity);
+    run_if("test_block1b_lora_singlepass_gpu_parity", test_block1b_lora_singlepass_gpu_parity);
 
     if (!filter.empty() && matched == 0) {
         std::fprintf(stderr, "[WARN] No tests matched --filter '%s'\n", filter.c_str());

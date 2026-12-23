@@ -95,6 +95,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_kernels.cu
     csrc/nemochonk/nemochonk_decensor.cu
     csrc/nemochonk/nemochonk_runtime_lora.cu
+    csrc/nemochonk/nemochonk_lora_singlepass.cu
     csrc/nemochonk/nemochonk_moe_pool.cu
     csrc/nemochonk/nemochonk_engine.cu
 )
@@ -604,6 +605,31 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(test_session_scheduler_cpu PRIVATE Threads::Threads)
     add_test(NAME test_session_scheduler_cpu COMMAND test_session_scheduler_cpu)
+
+    # CPU-only: Block-1B Single-Pass + Horizontal QKV LoRA reference & gating suite.
+    add_executable(test_lora_singlepass_cpu tests/test_lora_singlepass_cpu.cpp)
+    target_include_directories(test_lora_singlepass_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_lora_singlepass_cpu COMMAND test_lora_singlepass_cpu)
+
+    # CPU-only: Block-5 Homothetic + Layer-Allocated k & RELAY multi-hop replay suite.
+    add_executable(test_block5_relay_k_alloc_cpu tests/test_block5_relay_k_alloc_cpu.cpp)
+    target_include_directories(test_block5_relay_k_alloc_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_block5_relay_k_alloc_cpu COMMAND test_block5_relay_k_alloc_cpu)
+
+    # CPU-only: Block-6A 4M+ native engine profile & indirect hot-slot table suite.
+    add_executable(test_block6a_4m_native_cpu tests/test_block6a_4m_native_cpu.cpp)
+    target_include_directories(test_block6a_4m_native_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_block6a_4m_native_cpu COMMAND test_block6a_4m_native_cpu)
+
+    # CPU-only: Block-7A Delta-Seam W=32..128 & .mcard disjoint K_card heap suite.
+    add_executable(test_block7a_deltaseam_mcard_cpu tests/test_block7a_deltaseam_mcard_cpu.cpp)
+    target_include_directories(test_block7a_deltaseam_mcard_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_block7a_deltaseam_mcard_cpu COMMAND test_block7a_deltaseam_mcard_cpu)
 
     # CPU-only: Pillar #2 .mslot hashed GPU-arena cache (fingerprint, reloc, corruption, atomic write).
     add_executable(test_mslot_arena_cache tests/test_mslot_arena_cache.cpp)

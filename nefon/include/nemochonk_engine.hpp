@@ -10,6 +10,7 @@
 #include "nemochonk_quant.cuh"
 #include "nemochonk_q4_trunk.cuh"
 #include "nemochonk_runtime_lora.cuh"
+#include "nemochonk_lora_singlepass.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
 #include "safetensors_loader.hpp"
@@ -682,6 +683,26 @@ private:
         const bool s0 = slot0_slot_active(slot);
         const bool s1 = slot1_slot_active(slot);
         const bool s2 = slot2_slot_active(slot);
+        if (!s0 && !s1 && !s2) {
+            return;
+        }
+        // Block-1B fast path: single-launch fused A+B (304 -> 152 for 1 slot, 912 -> 152 for 3 slots).
+        if (lora_single_pass_enabled() &&
+            lora_coalesced_mtiled_enabled() &&
+            M >= 1 && M <= kLoraSinglePassMaxM &&
+            runtime_lora_max_rank_ > 0 &&
+            runtime_lora_max_rank_ <= kLoraSinglePassMaxRank &&
+            (!s2 || d_slot2_active_table_ptr_ != nullptr))
+        {
+            launch_nemochonk_lora_singlepass_add_3slot(
+                s0 ? d_slot0_slots_ : nullptr,
+                s1 ? d_slot1_slots_ : nullptr,
+                s2 ? d_slot2_active_table_ptr_ : nullptr,
+                slot, x, y, M, in_dim, out_dim,
+                d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
+            return;
+        }
         if ((int(s0) + int(s1) + int(s2)) >= 2 &&
             lora_fused_multislot_enabled() &&
             lora_coalesced_mtiled_enabled() &&
@@ -721,6 +742,56 @@ private:
                     active_lora_row_think_flags_);
             }
         }
+    }
+    inline void apply_runtime_lora_qkv_if_targeted(
+        int slot_q, float* y_q, int out_q, int stride_q,
+        int slot_k, float* y_k, int out_k, int stride_k,
+        int slot_v, float* y_v, int out_v, int stride_v,
+        const float* x, int M, int in_dim) const
+    {
+        const bool q_s0 = slot0_slot_active(slot_q);
+        const bool q_s1 = slot1_slot_active(slot_q);
+        const bool q_s2 = slot2_slot_active(slot_q);
+        const bool k_s0 = slot0_slot_active(slot_k);
+        const bool k_s1 = slot1_slot_active(slot_k);
+        const bool k_s2 = slot2_slot_active(slot_k);
+        const bool v_s0 = slot0_slot_active(slot_v);
+        const bool v_s1 = slot1_slot_active(slot_v);
+        const bool v_s2 = slot2_slot_active(slot_v);
+        const bool q_act = q_s0 || q_s1 || q_s2;
+        const bool k_act = k_s0 || k_s1 || k_s2;
+        const bool v_act = v_s0 || v_s1 || v_s2;
+        const int active_targets = int(q_act) + int(k_act) + int(v_act);
+        if (active_targets == 0) {
+            return;
+        }
+        const bool any_s0 = q_s0 || k_s0 || v_s0;
+        const bool any_s1 = q_s1 || k_s1 || v_s1;
+        const bool any_s2 = q_s2 || k_s2 || v_s2;
+        // Block-1B horizontal shared-x {wq, wk, wv} fusion (152 -> 136 nodes across 8 DSA groups).
+        if (active_targets >= 2 &&
+            lora_single_pass_enabled() &&
+            lora_coalesced_mtiled_enabled() &&
+            M >= 1 && M <= kLoraSinglePassMaxM &&
+            runtime_lora_max_rank_ > 0 &&
+            runtime_lora_max_rank_ <= kLoraSinglePassMaxRank &&
+            (!any_s2 || d_slot2_active_table_ptr_ != nullptr))
+        {
+            launch_nemochonk_lora_singlepass_qkv_3slot(
+                any_s0 ? d_slot0_slots_ : nullptr,
+                any_s1 ? d_slot1_slots_ : nullptr,
+                any_s2 ? d_slot2_active_table_ptr_ : nullptr,
+                q_act ? slot_q : -1, y_q, out_q, stride_q,
+                k_act ? slot_k : -1, y_k, out_k, stride_k,
+                v_act ? slot_v : -1, y_v, out_v, stride_v,
+                x, M, in_dim,
+                d_lora_tmp_, runtime_lora_max_rank_, stream_,
+                active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
+            return;
+        }
+        apply_runtime_lora_if_targeted(slot_q, x, y_q, M, in_dim, out_q, stride_q);
+        apply_runtime_lora_if_targeted(slot_k, x, y_k, M, in_dim, out_k, stride_k);
+        apply_runtime_lora_if_targeted(slot_v, x, y_v, M, in_dim, out_v, stride_v);
     }
     void recompute_combined_lora_hash_locked() noexcept {
         active_runtime_lora_hash_ = combine_3slot_adapter_hash(

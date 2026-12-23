@@ -2924,6 +2924,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                                    lora_coalesced_mtiled_enabled() ? "1" : "0");
         fpi.env_flags.emplace_back("NEFON_LORA_FUSED_MULTISLOT",
                                    lora_fused_multislot_enabled() ? "1" : "0");
+        fpi.env_flags.emplace_back("NEFON_LORA_SINGLE_PASS",
+                                   lora_single_pass_enabled() ? "1" : "0");
 
         mslot_fp = mslot::compute_mslot_fingerprint(fpi);
         mslot_fp_hex = mslot::hex16(mslot_fp);
@@ -4150,6 +4152,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             runtime_lora_names_.size(),
             double(lora_hotpool_used_bytes_) / (1024.0 * 1024.0),
             lora_hotpool_cap_mib_);
+        std::fprintf(stderr,
+            "[nemochonk] Runtime LoRA dispatch: mtiled=%d fused_3slot=%d single_pass=%d\n",
+            lora_coalesced_mtiled_enabled() ? 1 : 0,
+            lora_fused_multislot_enabled() ? 1 : 0,
+            lora_single_pass_enabled() ? 1 : 0);
         std::fflush(stderr);
     } else if (!mslot_hit && (!opt_.lora_slot0_spec.empty() || !opt_.lora_slot1_spec.empty() || !opt_.runtime_lora_spec.empty())) {
         rt_lora_arena_start = arena_.used();
@@ -4629,6 +4636,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                     loaded.size(), num_slots, max_rank,
                     double(slot0_vram_bytes_ + slot1_vram_bytes_ + runtime_lora_vram_bytes_) / (1024.0 * 1024.0),
                     rt_sec);
+                std::fprintf(stderr,
+                    "[nemochonk] Runtime LoRA dispatch: mtiled=%d fused_3slot=%d single_pass=%d\n",
+                    lora_coalesced_mtiled_enabled() ? 1 : 0,
+                    lora_fused_multislot_enabled() ? 1 : 0,
+                    lora_single_pass_enabled() ? 1 : 0);
                 for (size_t ai = 0; ai < loaded.size(); ++ai) {
                     const auto& la = loaded[ai];
                     std::fprintf(stderr,
@@ -6359,9 +6371,11 @@ void NemoChonkEngine::run_mixer(
         } else {
             launch_linear(bw.gdp_wqkv, d_mixed_, d_buf_qkv_, M, false, d_scratch_bf16_, cublas_, stream_);
         }
-        apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wq, d_mixed_, d_buf_qkv_, M, H, q_dim, C);
-        apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wk, d_mixed_, d_buf_qkv_ + q_dim, M, H, k_dim, C);
-        apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wv, d_mixed_, d_buf_qkv_ + q_dim + k_dim, M, H, v_dim, C);
+        apply_runtime_lora_qkv_if_targeted(
+            bw.lora_slot_gdp_wq, d_buf_qkv_,                 q_dim, C,
+            bw.lora_slot_gdp_wk, d_buf_qkv_ + q_dim,         k_dim, C,
+            bw.lora_slot_gdp_wv, d_buf_qkv_ + q_dim + k_dim, v_dim, C,
+            d_mixed_, M, H);
         if (!gdp_zgate_done) {
             launch_linear(bw.gdp_wo_gate, d_mixed_, d_buf_zgate_, M, false, d_scratch_bf16_, cublas_, stream_);
         }
@@ -6468,9 +6482,11 @@ void NemoChonkEngine::run_mixer(
         launch_linear(bw.dsa_wk, d_mixed_, d_dsa_k_, M, false, d_scratch_bf16_, cublas_, stream_);
         launch_linear(bw.dsa_wv, d_mixed_, d_dsa_v_, M, false, d_scratch_bf16_, cublas_, stream_);
     }
-    apply_runtime_lora_if_targeted(bw.lora_slot_dsa_wq, d_mixed_, d_dsa_q_, M, H, cfg_.q_dim());
-    apply_runtime_lora_if_targeted(bw.lora_slot_dsa_wk, d_mixed_, d_dsa_k_, M, H, cfg_.kv_dim());
-    apply_runtime_lora_if_targeted(bw.lora_slot_dsa_wv, d_mixed_, d_dsa_v_, M, H, cfg_.kv_dim());
+    apply_runtime_lora_qkv_if_targeted(
+        bw.lora_slot_dsa_wq, d_dsa_q_, cfg_.q_dim(),  0,
+        bw.lora_slot_dsa_wk, d_dsa_k_, cfg_.kv_dim(), 0,
+        bw.lora_slot_dsa_wv, d_dsa_v_, cfg_.kv_dim(), 0,
+        d_mixed_, M, H);
     if (idx_wk_fused) {
         apply_runtime_lora_if_targeted(bw.lora_slot_idx_wk, d_mixed_, d_idx_k_, M, H, cfg_.dsa_head_dim);
     }
