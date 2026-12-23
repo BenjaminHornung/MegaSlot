@@ -60,6 +60,7 @@ public:
     // Rewind or reuse prefix of `history_ids_` up to `new_pos`.
     // Returns true if prefix up to `new_pos` was safely preserved without reset.
     bool try_reuse_prefix(int new_pos);
+    bool can_reuse_prefix(int new_pos) const;
     void save_prefill_checkpoint();
 
     // O(1) lossless rewind within the 16-token speculative slack window.

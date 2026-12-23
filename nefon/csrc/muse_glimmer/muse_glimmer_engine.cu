@@ -1041,6 +1041,26 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     return false;
 }
 
+bool MuseGlimmerEngine::can_reuse_prefix(int new_raw_pos) const {
+    const int cur = cur_pos_;
+    const int cur_raw = static_cast<int>(history_ids_.size());
+    if (new_raw_pos < 0 || new_raw_pos > cur_raw) return false;
+    const int trim = cur_raw - new_raw_pos;
+    const int new_pos = cur - trim;
+    if (use_kvarn_global_ && (new_pos & 127) != 0 && (cur >> 7) != (new_pos >> 7)) {
+        return false;
+    }
+    if (new_pos < 0 || new_pos > cur) return false;
+    const int slack = std::max(32, swa_cap_ - ((cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048));
+    if (new_pos == cur || cur <= swa_cap_ || (cur - new_pos) <= slack) return true;
+    if (swa_ckpt_pos_ > 0 && new_pos <= swa_ckpt_pos_ && (swa_ckpt_pos_ - new_pos) <= slack) return true;
+    for (int ci = static_cast<int>(swa_ckpts_.size()) - 1; ci >= 0; --ci) {
+        const auto& ck = swa_ckpts_[size_t(ci)];
+        if (ck.pos > 0 && new_pos <= ck.pos && (ck.pos - new_pos) <= slack) return true;
+    }
+    return false;
+}
+
 bool MuseGlimmerEngine::try_reuse_prefix(int new_pos) {
     return try_reuse_prefix_slot(0, new_pos);
 }
@@ -1065,7 +1085,8 @@ bool MuseGlimmerEngine::stash_active_prefix(
     const int n_glob = std::max(1, cfg_.num_global_layers);
     const int KVD = cfg_.kv_dim();
     const int hkv = cfg_.num_kv_heads;
-    const int n_pages = static_cast<int>(slot_page_tables_[0].size());
+    const int needed_pages = (cpos + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
+    const int n_pages = std::min(static_cast<int>(slot_page_tables_[0].size()), needed_pages);
     const int tail_toks = use_kvarn_global_ ? (cpos & 127) : 0;
     const size_t swa_bytes = size_t(n_swa) * 2ULL * size_t(swa_cap_) * size_t(KVD) * sizeof(__half);
     const int swa_slack_toks = std::max(32, swa_cap_ - ((cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048));
@@ -1136,7 +1157,8 @@ bool MuseGlimmerEngine::stash_active_prefix(
             if (use_kvarn_global_) {
                 const size_t tile_stride = size_t(hkv) * size_t(kvarn_layout_.tile_bytes);
                 const size_t layer_tile_stride = size_t(num_global_pages_) * tile_stride;
-                for (int32_t pid : slot_page_tables_[0]) {
+                for (int p = 0; p < n_pages; ++p) {
+                    const int32_t pid = slot_page_tables_[0][size_t(p)];
                     HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_kv.data() + g_off,
                         d_global_kvarn_tiles_ + size_t(g) * layer_tile_stride + size_t(pid) * tile_stride,
                         tile_stride, cudaMemcpyDeviceToHost, stream_));
@@ -1153,7 +1175,8 @@ bool MuseGlimmerEngine::stash_active_prefix(
                     t_off += tb;
                 }
             } else {
-                for (int32_t pid : slot_page_tables_[0]) {
+                for (int p = 0; p < n_pages; ++p) {
+                    const int32_t pid = slot_page_tables_[0][size_t(p)];
                     const size_t tok_off = size_t(pid) * size_t(MG_KV_PAGE_SIZE);
                     if (kv_int8_) {
                         const size_t nb = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);

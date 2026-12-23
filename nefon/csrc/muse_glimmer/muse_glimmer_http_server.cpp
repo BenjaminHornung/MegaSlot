@@ -773,23 +773,26 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         const bool prefer_host = has_host_match && (lcp == 0 || host_snap_lcp > raw_lcp + 512);
 
         if (!prefer_host && lcp > 0) {
-            // If a branched/sub-agent prompt shares an early system prompt and would rewind a long
-            // live conversation by >= 8K tokens, snapshot the live state before truncating KV.
-            if (engine_.cur_pos() >= 16384 &&
-                (engine_.cur_pos() - static_cast<int>(lcp)) >= 8192) {
-                stash_current_to_host(has_host_match ? host_snap_id : 0);
-            }
-            if (engine_.try_reuse_prefix(static_cast<int>(lcp))) {
-                res.prefix_hit = lcp;
+            if (engine_.can_reuse_prefix(static_cast<int>(lcp))) {
+                // If a branched/sub-agent prompt shares an early system prompt and would rewind a long
+                // live conversation by >= 8K tokens, snapshot the live state before truncating KV.
+                if (engine_.cur_pos() >= 16384 &&
+                    (engine_.cur_pos() - static_cast<int>(lcp)) >= 8192) {
+                    stash_current_to_host(has_host_match ? host_snap_id : 0);
+                }
+                if (engine_.try_reuse_prefix(static_cast<int>(lcp))) {
+                    res.prefix_hit = lcp;
+                } else {
+                    reuse_failed = true;
+                }
             } else {
                 reuse_failed = true;
             }
         }
         if (res.prefix_hit == 0) {
-            if (!reuse_failed || engine_.cur_pos() < 16384 ||
-                (engine_.cur_pos() - static_cast<int>(lcp)) < 8192) {
-                stash_current_to_host(has_host_match ? host_snap_id : 0);
-            }
+            // Note: when can_reuse_prefix() returned false, try_reuse_prefix() was NOT called,
+            // so the live GPU KV state is still intact and can be stashed cleanly before reset().
+            stash_current_to_host(has_host_match ? host_snap_id : 0);
             if (has_host_match) {
                 std::vector<uint8_t> df2_kv, df2_ckpt_kv;
                 int df2_pos = 0, df2_ckpt_pos = 0;
