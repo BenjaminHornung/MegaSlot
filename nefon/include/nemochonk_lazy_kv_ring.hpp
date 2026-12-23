@@ -47,6 +47,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -348,6 +349,18 @@ struct GatherChunkStats {
 //   invalidate HotKvLruTracker entries >= new_seq_len on all layers (including
 //   pinned entries) via HotKvLruTracker::invalidate_all_layers_from(...) — or
 //   call rollback_kv_pool_and_tracker(pool, tracker, new_seq_len).
+//
+// Written-row validity contract (Opus Window #1 P2, C4):
+//   active_seq_len_per_layer_[layer] is a HIGH-WATER mark only — it does NOT
+//   imply every row below it exists. Rows become valid exclusively via
+//   write_row() or row_ptr_mut() (which marks the row written on handout);
+//   ensure_chunk()/ensure_capacity_for_pos()/commit_rows() never mark rows
+//   written. gather_layer_chunked(), read_row() and row_ptr() reject rows
+//   that were never written (counted in GatherChunkStats::oob_or_missing_count),
+//   so unwritten gap rows can never be read back as valid KV data.
+//   truncate_and_shrink() clears written marks >= the new length in kept
+//   slabs; released slabs take their bitmaps with them. The per-chunk bitmap
+//   (1 bit/row, calloc'd with the slab) is metadata outside the KV byte cap.
 class LazyChunkedKvPool {
 public:
     LazyChunkedKvPool() = default;
@@ -572,6 +585,9 @@ public:
         if (nbytes < row_stride_bytes_) {
             std::memset(dst + nbytes, 0, row_stride_bytes_ - nbytes);
         }
+        // Opus Window #1 P2 (C4): mark the row as written so gather/read
+        // paths can reject never-written gap rows below the high-water length.
+        mark_row_written(slabs_[slab_index(layer, chunk_id)], row_in_chunk);
         size_t& layer_len = active_seq_len_per_layer_[static_cast<size_t>(layer)];
         if (pos + 1ULL > layer_len) {
             layer_len = pos + 1ULL;
@@ -581,6 +597,10 @@ public:
 
     // Commits a range [begin_pos, begin_pos + count) written via row_ptr_mut() on one layer,
     // verifying all spanned chunks are allocated before advancing active_seq_len_per_layer_[layer].
+    // Opus Window #1 P2 (C4): commit_rows() advances the high-water length ONLY — it does
+    // NOT mark rows as written. Written-ness comes exclusively from write_row() /
+    // row_ptr_mut(), so committing a range across a gap does NOT validate the
+    // unwritten gap rows (gather/read_row still reject them).
     bool commit_rows(size_t layer, size_t begin_pos, size_t count) noexcept {
         if (!initialized_ || layer >= static_cast<size_t>(cfg_.num_layers)) {
             return false;
@@ -606,8 +626,12 @@ public:
         return true;
     }
 
+    // Raw READ pointer. Opus Window #1 P2 (C4): returns nullptr for rows that
+    // were never written via write_row()/row_ptr_mut() — unwritten gap rows
+    // below the high-water active_seq_len are NOT readable. Use row_ptr_mut()
+    // for the write path.
     const uint8_t* row_ptr(int layer, size_t pos) const noexcept {
-        if (!initialized_ || layer < 0 || layer >= cfg_.num_layers || pos >= cfg_.max_seq_tokens) {
+        if (!row_written(layer, pos)) {
             return nullptr;
         }
         const size_t chunk_id     = pos / cfg_.chunk_tokens;
@@ -617,10 +641,29 @@ public:
         return base + row_in_chunk * row_stride_bytes_;
     }
 
+    // Raw WRITE pointer. Returns nullptr for invalid layer/pos or unallocated
+    // chunk (allocation alone does NOT mark a row written). Opus Window #1
+    // P2 (C4): handing out a mutable row pointer marks the row as WRITTEN —
+    // callers must actually write the row before commit_rows(); commit_rows()
+    // itself does not validate unwritten rows.
     uint8_t* row_ptr_mut(int layer, size_t pos) noexcept {
-        return const_cast<uint8_t*>(static_cast<const LazyChunkedKvPool*>(this)->row_ptr(layer, pos));
+        if (!initialized_ || layer < 0 || layer >= cfg_.num_layers ||
+            pos >= cfg_.max_seq_tokens) {
+            return nullptr;
+        }
+        const size_t chunk_id     = pos / cfg_.chunk_tokens;
+        const size_t row_in_chunk = pos % cfg_.chunk_tokens;
+        ChunkSlab& slab = slabs_[slab_index(layer, chunk_id)];
+        if (slab.data == nullptr) {
+            return nullptr;
+        }
+        mark_row_written(slab, row_in_chunk);
+        return slab.data + row_in_chunk * row_stride_bytes_;
     }
 
+    // Checked row copy. Opus Window #1 P2 (C4): fails for rows that were
+    // never written (row_ptr rejects them), so gap rows can never be read
+    // back as if they were valid KV data.
     bool read_row(int layer, size_t pos, void* dst, size_t dst_bytes = 0ULL) const noexcept {
         if (dst == nullptr) return false;
         const uint8_t* src = row_ptr(layer, pos);
@@ -649,6 +692,19 @@ public:
             for (int l = 0; l < cfg_.num_layers; ++l) {
                 if (release_slab(l, c)) {
                     ++released;
+                }
+            }
+        }
+        // Opus Window #1 P2 (C4): drop written marks at/after the new length
+        // in every KEPT slab (released slabs take their bitmaps with them),
+        // so truncated rows cannot reappear as valid after a later write
+        // re-extends the high-water length.
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            for (size_t c = 0ULL; c < keep_chunks; ++c) {
+                ChunkSlab& slab = slabs_[slab_index(l, c)];
+                if (slab.data != nullptr) {
+                    clear_written_range(slab, c, clamped_len,
+                                        (c + 1ULL) * cfg_.chunk_tokens);
                 }
             }
         }
@@ -685,7 +741,11 @@ public:
     //   1. Sorts and deduplicates requested indices for ONE layer (keeps 1 layer's
     //      2 MiB THP pages inside Zen-4's 3,072-entry L2 DTLB!).
     //   2. Strictly checks EVERY requested index against active_seq_len_per_layer_[layer],
-    //      max_seq_tokens, and chunk allocation. When allow_missing == false (default),
+    //      max_seq_tokens, chunk allocation, AND the per-row written bitmap
+    //      (Opus Window #1 P2 C4: unwritten gap rows below the high-water
+    //      length are rejected as missing — an allocated chunk or a raised
+    //      length alone never makes a row valid). When allow_missing == false
+    //      (default),
     //      ANY missing/unwritten/OOB row fails immediately by returning false (never
     //      silently dropping/compacting rows, which would shift scatter offsets!).
     //   3. Gathers rows in ascending token order into caller-supplied contiguous
@@ -725,8 +785,10 @@ public:
         sorted.reserve(indices.size());
         for (uint32_t tok : indices) {
             const size_t pos = static_cast<size_t>(tok);
+            // C4: gatherable only if inside the high-water length AND actually
+            // written (allocated chunk + written bit) — gap rows are missing.
             if (pos >= layer_seq_len || pos >= cfg_.max_seq_tokens ||
-                slabs_[slab_index(layer, pos / cfg_.chunk_tokens)].data == nullptr) {
+                !row_written(layer, pos)) {
                 ++stats.oob_or_missing_count;
                 continue;
             }
@@ -806,6 +868,14 @@ private:
         uint8_t* data         = nullptr; // Usable chunk start (2 MiB-aligned when THP enabled)
         size_t   mapped_bytes = 0;
         bool     thp_advised  = false;
+        // Opus Window #1 P2 (C4): per-chunk written-row bitmap (1 bit per
+        // row, calloc'd with the slab, freed with it). Tracks which rows were
+        // actually written via write_row()/row_ptr_mut() so gather/read paths
+        // can reject never-written gap rows below the high-water length.
+        // Metadata only: NOT counted in allocated_bytes_/mapped_bytes_ (the
+        // KV cap accounts chunk data only; bitmap is <= 1/8 byte per row).
+        uint64_t* written_bits  = nullptr;
+        size_t    written_words = 0;
     };
 
     bool valid_layer_chunk(int layer, size_t chunk_id) const noexcept {
@@ -820,6 +890,11 @@ private:
         const size_t page_sz = lazy_kv_os_page_size();
         const size_t need_bytes = lazy_kv_align_up(chunk_bytes_per_layer_, page_sz);
         if (need_bytes == 0ULL) return false;
+        // C4: written-row bitmap word count (guard against size_t overflow).
+        if (cfg_.chunk_tokens > (std::numeric_limits<size_t>::max() - 63ULL)) {
+            return false;
+        }
+        const size_t written_words = (cfg_.chunk_tokens + 63ULL) >> 6ULL;
 
         const bool want_thp = cfg_.use_thp_hint &&
                               (cfg_.thp_min_chunk_bytes > 0ULL) &&
@@ -835,6 +910,13 @@ private:
         slab.mapped_bytes = alloc_bytes;
         slab.thp_advised  = false;
         (void)want_thp;
+        slab.written_words = written_words;
+        slab.written_bits  = static_cast<uint64_t*>(
+            std::calloc(written_words, sizeof(uint64_t)));
+        if (slab.written_bits == nullptr) {
+            free_slab_memory(slab);
+            return false;
+        }
         return true;
 #else
         size_t map_bytes = need_bytes;
@@ -872,6 +954,13 @@ private:
         slab.data         = aligned;
         slab.mapped_bytes = map_bytes;
         slab.thp_advised  = advised;
+        slab.written_words = written_words;
+        slab.written_bits  = static_cast<uint64_t*>(
+            std::calloc(written_words, sizeof(uint64_t)));
+        if (slab.written_bits == nullptr) {
+            free_slab_memory(slab);
+            return false;
+        }
         return true;
 #endif
     }
@@ -884,7 +973,69 @@ private:
             ::munmap(slab.raw_ptr, slab.raw_bytes);
 #endif
         }
+        if (slab.written_bits != nullptr) {
+            std::free(slab.written_bits);
+        }
         slab = {};
+    }
+
+    // ---- C4 written-row bitmap helpers (Opus Window #1 P2) ----------------
+
+    // Marks row_in_chunk of this slab as written (write_row / row_ptr_mut).
+    static void mark_row_written(ChunkSlab& slab, size_t row_in_chunk) noexcept {
+        if (slab.written_bits != nullptr) {
+            slab.written_bits[row_in_chunk >> 6ULL] |=
+                uint64_t{1} << (row_in_chunk & 63ULL);
+        }
+    }
+
+    // True iff (layer, pos) names a row that was actually written via
+    // write_row()/row_ptr_mut() — NOT merely covered by the high-water
+    // active_seq_len_per_layer_[layer] or by an allocated chunk.
+    bool row_written(int layer, size_t pos) const noexcept {
+        if (!initialized_ || layer < 0 || layer >= cfg_.num_layers ||
+            pos >= cfg_.max_seq_tokens) {
+            return false;
+        }
+        const ChunkSlab& slab =
+            slabs_[slab_index(layer, pos / cfg_.chunk_tokens)];
+        if (slab.data == nullptr || slab.written_bits == nullptr) {
+            return false;
+        }
+        const size_t row_in_chunk = pos % cfg_.chunk_tokens;
+        return (slab.written_bits[row_in_chunk >> 6ULL] &
+                (uint64_t{1} << (row_in_chunk & 63ULL))) != 0ULL;
+    }
+
+    // Clears written bits for global positions [from_pos, to_pos) that fall
+    // inside this slab's chunk (word-level; used by truncate_and_shrink on
+    // kept slabs so truncated rows cannot reappear as valid later).
+    void clear_written_range(ChunkSlab& slab, size_t chunk_id, size_t from_pos,
+                             size_t to_pos) noexcept {
+        if (slab.written_bits == nullptr) {
+            return;
+        }
+        const size_t chunk_start = chunk_id * cfg_.chunk_tokens;
+        const size_t chunk_end   = chunk_start + cfg_.chunk_tokens;
+        const size_t lo = std::max(from_pos, chunk_start);
+        const size_t hi = std::min(to_pos, chunk_end);
+        if (lo >= hi) {
+            return;
+        }
+        const size_t lo_r = lo - chunk_start;
+        const size_t hi_r = hi - chunk_start;  // exclusive
+        const size_t w_lo = lo_r >> 6ULL;
+        const size_t w_hi = (hi_r - 1ULL) >> 6ULL;
+        for (size_t w = w_lo; w <= w_hi; ++w) {
+            const size_t bit_lo = (w == w_lo) ? (lo_r & 63ULL) : 0ULL;
+            const size_t bit_hi = (w == w_hi) ? ((hi_r - 1ULL) & 63ULL) : 63ULL;
+            const uint64_t lo_mask =
+                (bit_lo == 0ULL) ? 0ULL : ((uint64_t{1} << bit_lo) - 1ULL);
+            const uint64_t hi_mask =
+                (bit_hi == 63ULL) ? ~uint64_t{0}
+                                  : ((uint64_t{1} << (bit_hi + 1ULL)) - 1ULL);
+            slab.written_bits[w] &= ~(hi_mask & ~lo_mask);
+        }
     }
 
     bool release_slab(int layer, size_t chunk_id) noexcept {

@@ -1631,20 +1631,118 @@ inline bool contains_ascii_ci(const std::string& haystack, const char* needle) n
     return false;
 }
 
-inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
-    // Only accept bracketed markers ([VERIFIED] / [GOAL_MET]) anchored within the
-    // last 64 right-trimmed characters before [/THINK], so restating instructions
-    // earlier in the thinking stream never false-triggers goal_met.
-    size_t end = text.size();
-    while (end > 0 && std::isspace(static_cast<unsigned char>(text[end - 1]))) {
-        --end;
+// Count non-overlapping ASCII-case-insensitive occurrences of `needle` in `haystack`.
+inline int count_ascii_ci_occurrences(const std::string& haystack, const char* needle) noexcept {
+    if (!needle || !needle[0]) return 0;
+    size_t nlen = 0;
+    while (needle[nlen] != '\0') ++nlen;
+    if (haystack.size() < nlen) return 0;
+    int hits = 0;
+    size_t i = 0;
+    const size_t limit = haystack.size() - nlen;
+    while (i <= limit) {
+        size_t j = 0;
+        for (; j < nlen; ++j) {
+            const unsigned char hc = static_cast<unsigned char>(haystack[i + j]);
+            const unsigned char nc = static_cast<unsigned char>(needle[j]);
+            if (std::tolower(hc) != std::tolower(nc)) break;
+        }
+        if (j == nlen) {
+            ++hits;
+            i += nlen; // non-overlapping
+        } else {
+            ++i;
+        }
     }
-    if (end == 0) return false;
-    constexpr size_t kTailAnchor = 64;
-    const size_t start = (end > kTailAnchor) ? (end - kTailAnchor) : 0;
-    const std::string tail = text.substr(start, end - start);
-    return contains_ascii_ci(tail, "[VERIFIED]") ||
-           contains_ascii_ci(tail, "[GOAL_MET]");
+    return hits;
+}
+
+// B4 negation guard: true when a lowercased word preceding a goal-met marker negates
+// it ("not", "yet", "never", "without", "unverified", or an "n't" contraction).
+inline bool persistent_marker_word_is_negation(const char* word, size_t wlen) noexcept {
+    static constexpr const char* kNegations[] = {
+        "not", "yet", "never", "without", "unverified",
+    };
+    for (const char* n : kNegations) {
+        size_t nlen = 0;
+        while (n[nlen] != '\0') ++nlen;
+        if (nlen != wlen) continue;
+        bool eq = true;
+        for (size_t i = 0; i < wlen; ++i) {
+            if (word[i] != n[i]) { eq = false; break; }
+        }
+        if (eq) return true;
+    }
+    return wlen >= 3 && word[wlen - 3] == 'n' && word[wlen - 2] == '\'' && word[wlen - 1] == 't';
+}
+
+// B4 (Opus Window #1): exact goal-met marker rule. A bracketed marker ([VERIFIED] /
+// [GOAL_MET], ASCII case-insensitive) counts ONLY when, after right-trimming trailing
+// whitespace and repeatedly stripping trailing sentence punctuation ('.', '!', '?', ',',
+// ';', ':') interleaved with whitespace, the text ENDS with the marker. This covers both
+// accepted shapes: the marker as the last token ("... all verified [VERIFIED]") and the
+// marker on a line by itself as the last non-empty line ("...\n[VERIFIED]\n"). A marker
+// embedded mid-sentence with text after it never counts, so restating the instructions
+// (both default cues contain "[VERIFIED]" mid-text) or writing "I will emit [VERIFIED]
+// later" cannot false-trigger goal_met. Negation guard: when one of the up-to-two words
+// preceding the marker on the SAME line is a negation (see
+// persistent_marker_word_is_negation), the marker does not count, so
+// "Not yet [VERIFIED]" is not a goal-met signal. (This end-anchored rule subsumes the
+// old 64-char tail-window substring check: an end-anchored marker always lies within it.)
+inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
+    size_t end = text.size();
+    for (;;) {
+        while (end > 0 && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+        if (end == 0) return false;
+        const char c = text[end - 1];
+        if (c == '.' || c == '!' || c == '?' || c == ',' || c == ';' || c == ':') {
+            --end;
+            continue;
+        }
+        break;
+    }
+    static constexpr const char* kMarkers[] = {"[VERIFIED]", "[GOAL_MET]"};
+    for (const char* m : kMarkers) {
+        size_t mlen = 0;
+        while (m[mlen] != '\0') ++mlen;
+        if (end < mlen) continue;
+        const size_t mstart = end - mlen;
+        bool eq = true;
+        for (size_t i = 0; i < mlen; ++i) {
+            if (std::tolower(static_cast<unsigned char>(text[mstart + i])) !=
+                std::tolower(static_cast<unsigned char>(m[i]))) {
+                eq = false;
+                break;
+            }
+        }
+        if (!eq) continue;
+        // Negation guard: scan back up to 2 words on the same line (never cross '\n').
+        size_t pos = mstart;
+        for (int w = 0; w < 2; ++w) {
+            while (pos > 0 && text[pos - 1] != '\n' &&
+                   !std::isalnum(static_cast<unsigned char>(text[pos - 1])) &&
+                   text[pos - 1] != '\'') {
+                --pos;
+            }
+            if (pos == 0 || text[pos - 1] == '\n') break;
+            size_t wend = pos;
+            while (pos > 0 && text[pos - 1] != '\n' &&
+                   (std::isalnum(static_cast<unsigned char>(text[pos - 1])) ||
+                    text[pos - 1] == '\'')) {
+                --pos;
+            }
+            const size_t wlen = wend - pos;
+            if (wlen == 0 || wlen > 15) continue;
+            char word[16];
+            for (size_t i = 0; i < wlen; ++i) {
+                word[i] = static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(text[pos + i])));
+            }
+            if (persistent_marker_word_is_negation(word, wlen)) return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 // P1 (Opus Packet #8): lenient read of the request's tool_choice — true when the client
@@ -1674,9 +1772,12 @@ inline bool tool_choice_json_is_none(const nlohmann::json& body) noexcept
     }
 }
 
-// P1 (Opus Packet #8): true when one of the last 2 role=="tool" messages of the request
-// carries the client's tool-budget exhaustion notice ("[STUDIO NOTICE: Tool budget ...
-// further tool calls are disabled"). When set, the persistent verifier must NOT keep
+// P1 (Opus Packet #8) + B3 (Opus Window #1): true when one of the last 2 role=="tool"
+// messages AFTER the last role=="user" message carries the client's tool-budget
+// exhaustion notice ("[STUDIO NOTICE: Tool budget ... further tool calls are disabled").
+// The backwards scan stops at the first user message, so a stale notice from an
+// earlier turn (before a new user message) is ignored. When set, the persistent
+// verifier must NOT keep
 // nudging the model to "call the appropriate tool" — that instruction contradicts the
 // notice and was the root cause of the 2026-12-23 21:42 CET persist echo-loop (50K chars
 // of alternating cue/NOTICE echo persisted into the visible answer). OpenAI-shaped
@@ -1693,7 +1794,12 @@ inline bool messages_indicate_tool_budget_exhausted(const nlohmann::json& body) 
             const auto& m = msgs[i];
             if (!m.is_object()) continue;
             const auto rit = m.find("role");
-            if (rit == m.end() || !rit->is_string() || rit->get<std::string>() != "tool") continue;
+            if (rit == m.end() || !rit->is_string()) continue;
+            const std::string role = rit->get<std::string>();
+            // B3: stop at the first role=="user" message — only tool messages after
+            // the last user message are considered (stale notices are ignored).
+            if (role == "user") break;
+            if (role != "tool") continue;
             ++tool_msgs_seen;
             const auto cit = m.find("content");
             if (cit == m.end() || cit->is_null()) continue;
@@ -1887,6 +1993,207 @@ inline int apply_speculative_phase_barrier(
         [](int64_t) noexcept { return false; });
 }
 
+// B1 (Opus Window #1): known cue/notice fragments whose repeated echo inside the
+// visible content text indicates the persistent-verifier echo loop (2026-12-23
+// incident: 50K chars of alternating cue / STUDIO NOTICE echo) rather than valid
+// structured output. Matched ASCII-case-insensitively against recent content text;
+// returns the maximum occurrence count over all fragments.
+inline int count_cue_notice_fragment_repeats(const std::string& recent_content_text) noexcept {
+    static constexpr const char* kFragments[] = {
+        "strictly verify every number",
+        "strictly verify every requirement",
+        "STUDIO NOTICE: Tool budget",
+        "Wait — before finalizing",
+        "ONLY once 100% verified emit [VERIFIED]",
+    };
+    int best = 0;
+    for (const char* f : kFragments) {
+        const int c = count_ascii_ci_occurrences(recent_content_text, f);
+        if (c > best) best = c;
+    }
+    return best;
+}
+
+// B1 (Opus Window #1, Scope 3): content-phase anti-loop guard with window-coverage
+// semantics. Replaces the old "trailing 24-gram repeated 4x anywhere in the window"
+// rule, which cut valid structured output (zero matrices, identical JSON rows,
+// Markdown tables, boilerplate test functions) once 1024 content tokens elapsed.
+//
+// Exact stop rule, evaluated at check points (callers gate the every-kCheckEvery
+// content-token cadence):
+//  1. Tool-call latch: once a tool-call start marker was observed in the content
+//     stream, the guard is suspended for the rest of the generation (never cut
+//     inside a tool call). One-way, fail-open latch.
+//  2. Warm-up: fewer than kMinTokensWarmup content tokens -> never stop.
+//  3. Cue/notice prong: any known cue/notice fragment occurring >= kMinRepeats
+//     times in the recent content text stops immediately once the window is
+//     saturated (no coverage or streak requirement). This catches the verifier
+//     echo loop, whose period (cue + notice text) is far longer than kNGramLen
+//     tokens, so the coverage prong below cannot see it.
+//  4. Coverage prong: stop when the window coverage metric (below) is
+//     >= kCoveragePermille at kConsecutiveChecks consecutive check points; the
+//     streak resets whenever a check falls below the threshold.
+//
+// Window coverage metric (deterministic, O(window), zero-allocation): over the
+// sliding window of the last kWindowCap content tokens, hash every kNGramLen-token
+// n-gram (FNV-1a, ThinkLoopDetector::hash_ngram). For each distinct n-gram hash
+// occurring >= kMinRepeats times, compute how many window tokens are covered by
+// the union of its occurrence spans; the metric is the maximum coverage over all
+// hashes, in permille of the window size. A tight degenerate loop (repeat period
+// <= ~kNGramLen tokens) covers ~100% of the window; valid structured output whose
+// repeated rows are longer than ~32 tokens stays well below 75%. The metric never
+// consults prompt n-grams, so the old prompt-quote raise bypass (raise=false) is
+// inherent: echoed prompt text can never desensitize the guard. (64-bit FNV-1a
+// hash collisions are neglected; probability ~1e-19 per pair.)
+struct PersistentContentLoopGuard {
+    static constexpr int kWindowCap = 1024;
+    static constexpr int kNGramLen = 24;
+    static constexpr int kMinRepeats = 4;
+    static constexpr int kMinTokensWarmup = 1024;
+    static constexpr int kCheckEvery = 64;
+    static constexpr int kCoveragePermille = 750; // 75.0%
+    static constexpr int kConsecutiveChecks = 2;
+    static constexpr size_t kMaxMarkerLen = 12; // "[TOOL_CALLS]" / "</parameter>"
+
+    std::array<int64_t, kWindowCap> ring{};
+    int head = 0;
+    int count = 0;
+    int64_t tokens_seen = 0;
+    int coverage_streak = 0;
+    bool tool_call_active = false;
+    std::string marker_probe;
+
+    void reset() noexcept {
+        head = 0;
+        count = 0;
+        tokens_seen = 0;
+        coverage_streak = 0;
+        tool_call_active = false;
+        marker_probe.clear();
+    }
+
+    void push(int64_t tok) noexcept {
+        ring[static_cast<size_t>(head)] = tok;
+        head = (head + 1) % kWindowCap;
+        if (count < kWindowCap) ++count;
+        ++tokens_seen;
+    }
+
+    bool warmed_up() const noexcept { return tokens_seen >= kMinTokensWarmup; }
+
+    // One-way latch: suspend the guard for the rest of the generation.
+    void note_tool_call_started() noexcept { tool_call_active = true; }
+
+    // Scan one decoded content piece for tool-call start markers. Boundary-safe:
+    // the last kMaxMarkerLen-1 chars of earlier content are prepended, so a marker
+    // split across two pieces is still seen. Fail-open: any marker latches.
+    void observe_piece(const std::string& piece) noexcept {
+        if (tool_call_active || piece.empty()) return;
+        static constexpr const char* kMarkers[] = {
+            "[TOOL_CALLS]", "[ARGS]", "<invoke", "</invoke>",
+            "<tool_call", "</tool_call>", "<function=", "</parameter>",
+        };
+        std::string probe;
+        probe.reserve(marker_probe.size() + piece.size());
+        probe += marker_probe;
+        probe += piece;
+        for (const char* m : kMarkers) {
+            if (probe.find(m) != std::string::npos) {
+                note_tool_call_started();
+                marker_probe.clear();
+                return;
+            }
+        }
+        if (probe.size() >= kMaxMarkerLen) {
+            marker_probe = probe.substr(probe.size() - (kMaxMarkerLen - 1));
+        } else {
+            marker_probe = probe;
+        }
+    }
+
+    void observe(int64_t tok, const std::string& piece) noexcept {
+        push(tok);
+        observe_piece(piece);
+    }
+
+    // Linearize the ring chronologically into out[0..count-1]; returns count.
+    int linearize(int64_t* out) const noexcept {
+        const int start = (count < kWindowCap) ? 0 : head;
+        for (int i = 0; i < count; ++i) {
+            out[i] = ring[static_cast<size_t>((start + i) % kWindowCap)];
+        }
+        return count;
+    }
+
+    // Deterministic window coverage metric in permille [0, 1000] (see struct doc).
+    int window_coverage_permille() const noexcept {
+        const int W = count;
+        if (W < kNGramLen) return 0;
+        int64_t linear[kWindowCap];
+        linearize(linear);
+        const int positions = W - kNGramLen + 1;
+        // Fixed open-addressing table; 2048 slots > max 1001 distinct n-grams, so
+        // probing always terminates. Zero-initialized per call (count == 0 = empty).
+        struct Slot {
+            uint64_t key;
+            int count;
+            int covered;
+            int last_end;
+        };
+        Slot table[2048] = {};
+        for (int i = 0; i < positions; ++i) {
+            const uint64_t h = ThinkLoopDetector::hash_ngram(linear + i, kNGramLen);
+            size_t slot = static_cast<size_t>(h) & 2047u;
+            while (table[slot].count != 0 && table[slot].key != h) {
+                slot = (slot + 1) & 2047u;
+            }
+            Slot& s = table[slot];
+            if (s.count == 0) {
+                s.key = h;
+                s.count = 1;
+                s.covered = kNGramLen;
+                s.last_end = i + kNGramLen;
+            } else {
+                ++s.count;
+                const int new_end = i + kNGramLen;
+                if (i >= s.last_end) {
+                    s.covered += kNGramLen;
+                    s.last_end = new_end;
+                } else if (new_end > s.last_end) {
+                    s.covered += new_end - s.last_end;
+                    s.last_end = new_end;
+                }
+            }
+        }
+        int best = 0;
+        for (int i = 0; i < 2048; ++i) {
+            if (table[i].count >= kMinRepeats) {
+                const int permille = static_cast<int>(
+                    (static_cast<int64_t>(table[i].covered) * 1000) / W);
+                if (permille > best) best = permille;
+            }
+        }
+        return best;
+    }
+
+    // Check point (callers gate the every-kCheckEvery cadence). recent_content_text
+    // is the recent decoded content tail feeding the cue/notice prong; pass an empty
+    // string to disable that prong. Returns true when the guard demands a stop.
+    bool check(const std::string& recent_content_text) noexcept {
+        if (tool_call_active) return false; // never cut inside a tool call
+        if (!warmed_up()) return false;
+        if (count_cue_notice_fragment_repeats(recent_content_text) >= kMinRepeats) {
+            return true; // cue/notice echo: kMinRepeats repeats suffice at saturation
+        }
+        if (window_coverage_permille() >= kCoveragePermille) {
+            ++coverage_streak;
+            return coverage_streak >= kConsecutiveChecks;
+        }
+        coverage_streak = 0;
+        return false;
+    }
+};
+
 struct PersistentVerifyController {
     static constexpr size_t kThinkTailCap = 2048;
     static constexpr int kDefaultMaxContinuousNudges = 6;
@@ -1966,18 +2273,19 @@ struct PersistentVerifyController {
     std::string cue_text;
     static constexpr size_t kCueEchoWindow = 48;
 
-    // P3 (Opus Packet #8): content-phase degenerate-loop guard (persistent mode only).
-    // The think-phase loop_detector never sees answer tokens, so a model that moves the
-    // echo loop into the visible content phase previously generated until max_tokens.
-    // content_loop_detector is deliberately NOT prompt-seeded and is queried with
-    // apply_prompt_quote_raise=false: the echoed cue/notice text was part of the replayed
-    // prompt, and the prompt-quote desensitization must not mask exactly this failure mode.
+    // P3/B1 (Opus Packet #8 + Opus Window #1): content-phase degenerate-loop guard
+    // (persistent mode only). The think-phase loop_detector never sees answer tokens,
+    // so a model that moves the echo loop into the visible content phase previously
+    // generated until max_tokens. B1 refined the stop rule to window-coverage
+    // semantics (see PersistentContentLoopGuard): valid structured output is no
+    // longer cut, tool-call streams suspend the guard, and cue/notice echo text
+    // still hard-stops. The guard never consults prompt n-grams, so the old
+    // prompt-quote raise bypass (raise=false) is inherent.
     bool content_anti_loop_enabled = false;
-    ThinkLoopDetector content_loop_detector;
-    int content_tokens_seen = 0;
-    static constexpr int kContentAntiLoopMinTokens = 1024;
-    static constexpr int kContentAntiLoopMinRepeats = 4;
-    static constexpr int kContentAntiLoopCheckEvery = 64;
+    PersistentContentLoopGuard content_loop_guard;
+    static constexpr int kContentAntiLoopMinTokens = PersistentContentLoopGuard::kMinTokensWarmup;
+    static constexpr int kContentAntiLoopMinRepeats = PersistentContentLoopGuard::kMinRepeats;
+    static constexpr int kContentAntiLoopCheckEvery = PersistentContentLoopGuard::kCheckEvery;
 
     // Telemetry
     std::string stop_reason;
@@ -2151,25 +2459,23 @@ struct PersistentVerifyController {
         return false;
     }
 
-    // P3: feed one answer-phase (post-[/THINK]) token into the content loop detector.
-    void observe_content_token(int64_t tok_id) noexcept
+    // P3/B1: feed one answer-phase (post-[/THINK]) token into the content loop guard.
+    // `piece` is the token's decoded text: it feeds the tool-call marker latch
+    // (never cut inside a tool call).
+    void observe_content_token(int64_t tok_id, const std::string& piece = {}) noexcept
     {
         if (!content_anti_loop_enabled) return;
-        content_loop_detector.push(tok_id);
-        ++content_tokens_seen;
+        content_loop_guard.observe(tok_id, piece);
     }
 
-    // P3: true when the content phase has degenerated into a repeated n-gram loop.
-    // Callers check at most every kContentAntiLoopCheckEvery content tokens.
-    bool content_loop_detected() const noexcept
+    // P3/B1: check-point query — true when the content phase has degenerated into a
+    // loop per the PersistentContentLoopGuard rule. Callers check at most every
+    // kContentAntiLoopCheckEvery content tokens. `recent_content_text` is the recent
+    // decoded content tail feeding the cue/notice echo prong (empty disables it).
+    bool content_loop_detected(const std::string& recent_content_text = {}) noexcept
     {
         if (!content_anti_loop_enabled) return false;
-        if (content_tokens_seen < kContentAntiLoopMinTokens) return false;
-        return content_loop_detector.is_looping(
-            ThinkLoopDetector::kDefaultNGram,
-            kContentAntiLoopMinRepeats,
-            ThinkLoopDetector::kDefaultMinDistinct,
-            /*apply_prompt_quote_raise=*/false);
+        return content_loop_guard.check(recent_content_text);
     }
 
     bool should_force_close_mid_think(
@@ -2212,11 +2518,14 @@ struct PersistentVerifyController {
             disable_for_turn("tool_xml_in_think");
             return false;
         }
-        // P2 (Opus Packet #8): verbatim cue-echo hard stop. The model is repeating the
+        // P2/B4 (Opus Packet #8 + Opus Window #1): verbatim cue-echo hard stop, evaluated
+        // BEFORE every goal-met check and unconditionally. The model is repeating the
         // injected cue instead of verifying; injecting it again would feed the echo loop.
-        // Let [/THINK] pass through. A tail ending in [VERIFIED]/[GOAL_MET] is compliant
-        // and never hard-stops here (goal_met is reported by the checks below).
-        if (think_tail_echoes_cue() && !has_persistent_goal_met_marker(think_tail)) {
+        // A tail echoing >= kCueEchoWindow contiguous chars of the cue is an echo loop
+        // even when it ends with [VERIFIED]/[GOAL_MET]: both default cues contain the
+        // marker mid-text, so an echo cut at the marker must not read as compliant
+        // (goal_met is only reported by the checks below when there is NO cue echo).
+        if (think_tail_echoes_cue()) {
             disable_for_turn("cue_echo");
             return false;
         }
@@ -2550,6 +2859,10 @@ struct NemoChonkGenResult {
     int reasoning_tokens = 0;
     int persistent_verify_passes_used = 0;
     std::string persistent_stop_reason;
+    // B2 (Opus Window #1): separate telemetry flag for the client tool-budget notice
+    // (Studio budget notice / tool_choice=="none"). persistent_stop_reason itself is
+    // never suffixed — Studio compares it exactly (e.g. == "deadline_exceeded").
+    bool persistent_budget_notice = false;
     double persistent_elapsed_s = 0.0;
     double persistent_timeout_s = 0.0;
     bool aborted = false;

@@ -2353,7 +2353,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 content_tail.erase(0, content_tail.size() - 2048);
             }
             if (persistent_enabled) {
-                persistent_ctrl.observe_content_token(tok_id); // P3 content-phase anti-loop
+                // P3/B1: content-phase anti-loop; the decoded piece feeds the tool-call
+                // marker latch (never cut inside a tool call).
+                persistent_ctrl.observe_content_token(tok_id, piece);
             }
         }
         telemetry_.add_output_tokens(1, think_budget.in_think ? 1 : 0);
@@ -2379,15 +2381,18 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 return false;
             }
         }
-        // P3 (Opus Packet #8): content-phase degenerate-loop guard (persistent mode only).
-        // The think-phase detectors never see answer tokens; without this stop, a model that
-        // moves the verifier echo loop into the visible content phase generates until
-        // max_tokens (2026-12-23 incident: 50K chars of cue/NOTICE echo persisted to the
-        // user). Checked at most every kContentAntiLoopCheckEvery content tokens.
+        // P3 (Opus Packet #8) + B1 (Opus Window #1): content-phase degenerate-loop guard
+        // (persistent mode only). The think-phase detectors never see answer tokens; without
+        // this stop, a model that moves the verifier echo loop into the visible content phase
+        // generates until max_tokens (2026-12-23 incident: 50K chars of cue/NOTICE echo
+        // persisted to the user). B1: window-coverage stop rule (see PersistentContentLoopGuard)
+        // — valid structured output is not cut, tool-call streams suspend the guard, and
+        // content_tail feeds the cue/notice echo prong. Checked at most every
+        // kContentAntiLoopCheckEvery content tokens.
         if (persistent_enabled && persistent_ctrl.content_anti_loop_enabled &&
-            persistent_ctrl.content_tokens_seen > 0 &&
-            (persistent_ctrl.content_tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0 &&
-            persistent_ctrl.content_loop_detected()) {
+            persistent_ctrl.content_loop_guard.tokens_seen > 0 &&
+            (persistent_ctrl.content_loop_guard.tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0 &&
+            persistent_ctrl.content_loop_detected(content_tail)) {
             persistent_ctrl.stop_reason = "content_anti_loop";
             res.finish_reason = "length";
             return false;
@@ -2444,8 +2449,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
     const auto td0 = std::chrono::steady_clock::now();
     if (persistent_enabled) {
-        // Deadline clock starts at request entry (req_start_tp) so prefill counts against
-        // the wall-clock budget; td0 remains the decode-loop start for decode_ms.
+        // B5 (Opus Window #1) deadline semantics: the clock starts at request entry
+        // (req_start_tp), so the wall-clock deadline includes in-server queueing AND
+        // prefill, not just the decode loop; td0 remains the decode-loop start for
+        // decode_ms. A long cold prefill can consume the entire budget, so thinking
+        // may close at the first decoded token (deadline_exceeded at first close).
+        // persistent_timeout_s must be sent by the client for enforcement — 0 (or no
+        // client value) disables the deadline entirely.
         persistent_ctrl.start_clock(req_start_tp);
     }
     uint64_t req_spec_steps = 0;
@@ -3201,12 +3211,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         res.persistent_elapsed_s = persistent_ctrl.elapsed_s;
         res.persistent_timeout_s = persistent_ctrl.timeout_s;
         res.persistent_stop_reason = persistent_ctrl.stop_reason;
-        // P1 telemetry: surface that the no-tool cue was forced by a client tool-exhaustion
-        // signal (Studio budget notice / tool_choice=="none") despite an attached schema.
-        if (persistent_ctrl.tools_budget_notice) {
-            if (!res.persistent_stop_reason.empty()) res.persistent_stop_reason += "+";
-            res.persistent_stop_reason += "budget_notice";
-        }
+        // B2 (Opus Window #1): surface the client tool-exhaustion signal (Studio budget
+        // notice / tool_choice=="none") as a SEPARATE field. persistent_stop_reason is
+        // never suffixed — Studio compares it exactly (e.g. == "deadline_exceeded").
+        res.persistent_budget_notice = persistent_ctrl.tools_budget_notice;
     }
     res.think_forced = think_budget.fired;
     res.mtp_accepted_tokens = static_cast<size_t>(req_mtp_accepted_toks);
@@ -5106,6 +5114,7 @@ void NemoChonkHttpServer::run() {
                     {"reasoning_tokens", gres.reasoning_tokens},
                     {"persistent_verify_passes", gres.persistent_verify_passes_used},
                     {"persistent_stop_reason", gres.persistent_stop_reason},
+                    {"persistent_budget_notice", gres.persistent_budget_notice},
                     {"persistent_elapsed_s", gres.persistent_elapsed_s},
                     {"persistent_timeout_s", gres.persistent_timeout_s}
                 }}
@@ -5291,6 +5300,7 @@ void NemoChonkHttpServer::run() {
                                 {"reasoning_tokens", gres.reasoning_tokens},
                                 {"persistent_verify_passes", gres.persistent_verify_passes_used},
                                 {"persistent_stop_reason", gres.persistent_stop_reason},
+                                {"persistent_budget_notice", gres.persistent_budget_notice},
                                 {"persistent_elapsed_s", gres.persistent_elapsed_s},
                                 {"persistent_timeout_s", gres.persistent_timeout_s}
                             }}

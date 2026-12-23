@@ -1496,7 +1496,9 @@ void test_ville_evalue_gate() {
             for (int t = 0; t < kSteps; ++t) {
                 const double x = rng.normal();  // H0: N(0, 1)
                 const double lr = gl::VilleEValueGate::gaussian_mean_lr(x, kMu1, 1.0);
-                const auto dec = gate.update(lr);
+                // Opus Window #1 P2 (C2): update() is private — the public
+                // route is observe_user_text(log_lr) (external source check).
+                const auto dec = gate.observe_user_text(std::log(lr));
                 if (dec.e_value > 1.0) {
                     map_fired = true;
                 }
@@ -1522,7 +1524,7 @@ void test_ville_evalue_gate() {
             gl::VilleEValueGate gate(20.0);
             for (int t = 0; t < 400; ++t) {
                 const double lr = (rng.next_u64() & 1ULL) ? 1.5 : 0.5;
-                gate.update(lr);
+                gate.observe_user_text(std::log(lr));
             }
             if (gate.ever_triggered()) {
                 ++disc_false_triggers;
@@ -1541,7 +1543,7 @@ void test_ville_evalue_gate() {
             for (int t = 1; t <= 300; ++t) {
                 const double x = 0.5 + rng.normal();  // H1
                 const double lr = gl::VilleEValueGate::gaussian_mean_lr(x, 0.5, 1.0);
-                const auto dec = gate.update(lr);
+                const auto dec = gate.observe_user_text(std::log(lr));
                 if (dec.triggered && first_hit < 0) {
                     first_hit = t;
                 }
@@ -1561,13 +1563,18 @@ void test_ville_evalue_gate() {
                     ville_fpr, map_fpr, disc_fpr, h1_detected, median_detect);
     }
 
-    // 3. Input validation: NaN / +-inf / negative lr_t clamped to 1.0 safe no-op!
+    // 3. Input validation via the PUBLIC observe_* routes (Opus Window #1
+    //    P2 C2: update()/update_log_lr() are private now). NaN / +-inf /
+    //    negative log_lr clamp to 1.0 safe no-op. NOTE: observe_* takes
+    //    log-lr, so raw lr values round-trip through exp(log(lr)) — test
+    //    values below were chosen whose round-trip is exact (2.5, 0.5, 40.0)
+    //    or whose 1-ULP error cannot flip a threshold comparison.
     {
         gl::VilleEValueGate gate(20.0);
         CHECK(gate.e_value() == 1.0);
         CHECK(std::abs(gate.alpha_bound() - 0.05) < 1e-15);
 
-        auto d1 = gate.update(2.5);
+        auto d1 = gate.observe_user_text(std::log(2.5));  // exp(log(2.5)) == 2.5 exact
         CHECK(!d1.triggered && !d1.lr_sanitized && std::abs(d1.e_value - 2.5) < 1e-15);
 
         // Non-finite & negative values must NOT mutate e_value!
@@ -1579,29 +1586,44 @@ void test_ville_evalue_gate() {
             -1e9,
         };
         for (size_t i = 0; i < bad_lrs.size(); ++i) {
-            const auto d = gate.update(bad_lrs[i]);
+            // log(NaN)=NaN, log(+inf)=+inf, log(negative)=NaN — all sanitize.
+            const auto d = gate.observe_user_text(std::log(bad_lrs[i]));
             CHECK(d.lr_sanitized);
             CHECK(d.lr_applied == 1.0);
             CHECK(std::abs(d.e_value - 2.5) < 1e-15);
             CHECK(!d.triggered);
             CHECK(gate.invalid_lr_count() == i + 1);
         }
-        // float overload negative & NaN
-        const auto df_bad = gate.update(-3.0f);
+        // negative log_lr (log of a negative raw lr) -> NaN -> sanitized
+        const auto df_bad = gate.observe_user_text(std::log(-3.0));
         CHECK(df_bad.lr_sanitized && df_bad.lr_applied == 1.0 &&
               std::abs(df_bad.e_value - 2.5) < 1e-15);
 
-        // Trigger crossing + overflow clamp to max_e_value (1e12, never +inf/NaN).
-        const auto d_trig = gate.update(8.0f);  // 2.5 * 8.0 = 20.0
-        CHECK(d_trig.triggered && d_trig.newly_triggered && d_trig.ever_triggered);
-        CHECK(std::abs(d_trig.e_value - 20.0) < 1e-12);
+        // Exact-threshold boundary crossing through the public route:
+        // exp(log(0.5)) == 0.5 and exp(log(40.0)) == 40.0 exactly, so
+        // E = 0.5 * 40.0 = 20.0 == threshold triggers exactly.
+        {
+            gl::VilleEValueGate bg(20.0);
+            const auto b1 = bg.observe_user_text(std::log(0.5));
+            CHECK(std::abs(b1.e_value - 0.5) < 1e-15 && !b1.triggered);
+            const auto b2 = bg.observe_tool_output(std::log(40.0));
+            CHECK(b2.triggered && b2.newly_triggered && b2.ever_triggered);
+            CHECK(b2.e_value == 20.0);  // exact boundary crossing
+        }
 
-        const auto d_clamp = gate.update(1e100);
+        // Trigger crossing + overflow clamp to max_e_value (1e12, never +inf/NaN).
+        const auto d_trig = gate.observe_tool_output(std::log(40.0));  // E = 2.5 * 40 = 100
+        CHECK(d_trig.triggered && d_trig.newly_triggered && d_trig.ever_triggered);
+        CHECK(std::abs(d_trig.e_value - 100.0) < 1e-12);
+
+        const auto d_clamp = gate.observe_user_text(std::log(1e100));
         CHECK(std::isfinite(d_clamp.e_value));
         CHECK(d_clamp.e_value == gate.max_e_value());
         CHECK(d_clamp.triggered && !d_clamp.newly_triggered);
 
-        // Regime-boundary decay (Jensen E^0.5 = sqrt(E)) & multiplicative scale & epoch reset.
+        // Regime-boundary decay at E > 1: min(E, E^0.5) == E^0.5 = sqrt(E)
+        // (identical to the old tempering for E >= 1) & multiplicative scale
+        // & epoch reset.
         gate.decay_on_regime_boundary(0.5);
         CHECK(std::abs(gate.e_value() - std::sqrt(gate.max_e_value())) /
                   std::sqrt(gate.max_e_value()) <
@@ -1617,22 +1639,262 @@ void test_ville_evalue_gate() {
         CHECK(gate.steps() == steps_before_epoch);
 
         // Zero lr_t cleanly sets E_t = 0.0; log_lr NaN/+inf sanitized.
-        const auto d_llr_bad = gate.update_log_lr(std::numeric_limits<double>::infinity());
+        const auto d_llr_bad = gate.observe_user_text(
+            std::numeric_limits<double>::infinity());
         CHECK(d_llr_bad.lr_sanitized && d_llr_bad.e_value == 1.0);
-        const auto d_zero = gate.update(0.0);
+        const auto d_zero = gate.observe_user_text(std::log(0.0));  // log(0) = -inf
         CHECK(!d_zero.lr_sanitized && d_zero.e_value == 0.0 && !d_zero.triggered);
-        const auto d_after_zero = gate.update(1e10);
+        const auto d_after_zero = gate.observe_user_text(std::log(1e10));
         CHECK(d_after_zero.e_value == 0.0);
 
-        // Deep subnormal underflow recovery via log-space + Jensen regime decay.
+        // Deep subnormal underflow: log-space keeps log_e finite while E
+        // underflows to exactly 0. Opus Window #1 P2 (C1): decay must NOT
+        // resurrect E — the old E^lambda tempering raised E from 0 to
+        // exp(-460.5) > 0 here, breaking the supermartingale property across
+        // regime boundaries. min(E, E^lambda) keeps E == 0 (exact no-op).
         gl::VilleEValueGate deep(20.0);
         for (int i = 0; i < 400; ++i) {
-            deep.update(0.1);  // log_e = 400 * ln(0.1) = -921.03 (< -745 double subnormal!)
+            deep.observe_user_text(
+                std::log(0.1));  // log_e -> 400 * ln(0.1) = -921.03 (< -745!)
         }
         CHECK(deep.e_value() == 0.0);
         CHECK(std::isfinite(deep.log_e_value()) && deep.log_e_value() < -900.0);
-        deep.decay_on_regime_boundary(0.5);  // log_e = -460.5 -> exp(-460.5) > 0!
-        CHECK(deep.e_value() > 0.0 && std::isfinite(deep.e_value()));
+        const double deep_log_before = deep.log_e_value();
+        deep.decay_on_regime_boundary(0.5);
+        CHECK(deep.e_value() == 0.0);  // never raised out of the zero state
+        CHECK(deep.log_e_value() == deep_log_before);
+    }
+}
+
+// ============================================================================
+// Suite 6b: Regime-Boundary Decay min(E, E^lambda) — Opus Window #1 P2 (C1)
+// ============================================================================
+// Simulates one H0 session with regime-boundary tempering every epoch.
+// use_fixed_gate = true  -> real VilleEValueGate with the C1 fix
+//                            (decay_on_regime_boundary = min(E, E^lambda)).
+// use_fixed_gate = false -> reference implementation of the PRE-FIX semantics
+//                            (log_e *= lambda, i.e. E <- E^lambda), which
+//                            RAISES E whenever E < 1 and breaks the
+//                            supermartingale property across boundaries.
+static double sim_boundary_fpr(int epochs, int steps_per_epoch, double mu1,
+                               double lambda, int trials, uint64_t seed,
+                               bool use_fixed_gate, double threshold = 20.0) {
+    TestRng rng(seed);
+    int triggered_sessions = 0;
+    const double log_thr = std::log(threshold);
+    for (int t = 0; t < trials; ++t) {
+        bool ever = false;
+        if (use_fixed_gate) {
+            gl::VilleEValueGate gate(threshold);
+            for (int ep = 0; ep < epochs && !ever; ++ep) {
+                for (int s = 0; s < steps_per_epoch; ++s) {
+                    const double x = rng.normal();  // H0: N(0, 1)
+                    const double lr =
+                        gl::VilleEValueGate::gaussian_mean_lr(x, mu1, 1.0);
+                    gate.observe_user_text(std::log(lr));
+                    if (gate.is_triggered()) {
+                        ever = true;
+                        break;
+                    }
+                }
+                if (!ever && ep + 1 < epochs) {
+                    gate.decay_on_regime_boundary(lambda);
+                    if (gate.is_triggered()) {
+                        ever = true;
+                    }
+                }
+            }
+            if (gate.ever_triggered()) {
+                ever = true;
+            }
+        } else {
+            // PRE-FIX reference: log-space product + E^lambda boundaries.
+            double log_e = 0.0;
+            for (int ep = 0; ep < epochs && !ever; ++ep) {
+                for (int s = 0; s < steps_per_epoch; ++s) {
+                    const double x = rng.normal();  // H0: N(0, 1)
+                    log_e += mu1 * x - 0.5 * mu1 * mu1;
+                    if (log_e >= log_thr) {
+                        ever = true;
+                        break;
+                    }
+                }
+                if (!ever && ep + 1 < epochs) {
+                    log_e *= lambda;  // PRE-FIX BUG: raises E when E < 1!
+                    if (log_e >= log_thr) {
+                        ever = true;
+                    }
+                }
+            }
+        }
+        if (ever) {
+            ++triggered_sessions;
+        }
+    }
+    return static_cast<double>(triggered_sessions) /
+           static_cast<double>(trials);
+}
+
+void test_ville_regime_boundary_decay() {
+    // 1. Unit semantics: min(E, E^lambda) NEVER increases E.
+    {
+        // E < 1: decay is an exact no-op (old code raised E: 0.25 -> 0.5).
+        gl::VilleEValueGate g_low(20.0);
+        g_low.observe_user_text(std::log(0.25));  // E = 0.25 exact
+        CHECK(g_low.e_value() == 0.25);
+        const double log_low_before = g_low.log_e_value();
+        g_low.decay_on_regime_boundary(0.5);
+        CHECK(g_low.e_value() == 0.25);
+        CHECK(g_low.log_e_value() == log_low_before);
+
+        // E > 1: min(E, E^lambda) == E^lambda (old tempering preserved).
+        gl::VilleEValueGate g_high(20.0);
+        g_high.observe_user_text(std::log(16.0));  // E ~ 16
+        const double e_high_before = g_high.e_value();
+        g_high.decay_on_regime_boundary(0.5);
+        CHECK(g_high.e_value() < e_high_before);
+        CHECK(std::abs(g_high.e_value() - std::sqrt(e_high_before)) /
+                  std::sqrt(e_high_before) <
+              1e-12);
+
+        // E == 1: exact no-op.
+        gl::VilleEValueGate g_one(20.0);
+        g_one.decay_on_regime_boundary(0.5);
+        CHECK(g_one.e_value() == 1.0 && g_one.log_e_value() == 0.0);
+
+        // E == 0 absorbing (via lr = 0): stays 0, log stays -inf.
+        gl::VilleEValueGate g_zero(20.0);
+        g_zero.observe_user_text(std::log(0.0));  // -inf -> lr 0 -> E = 0
+        CHECK(g_zero.e_value() == 0.0);
+        g_zero.decay_on_regime_boundary(0.5);
+        CHECK(g_zero.e_value() == 0.0);
+        CHECK(g_zero.log_e_value() ==
+              -std::numeric_limits<double>::infinity());
+
+        // lambda edge cases: 0 -> epoch reset (fresh budget, documented),
+        // 1 -> no-op, >1 clamps to 1, <0 clamps to 0, NaN -> 0 (reset).
+        gl::VilleEValueGate g_lam(20.0);
+        g_lam.observe_user_text(std::log(4.0));  // E = 4 exact
+        g_lam.decay_on_regime_boundary(1.0);
+        CHECK(g_lam.e_value() == 4.0);
+        g_lam.decay_on_regime_boundary(2.5);  // clamps to 1.0 -> no-op
+        CHECK(g_lam.e_value() == 4.0);
+        g_lam.decay_on_regime_boundary(0.0);  // exact epoch reset
+        CHECK(g_lam.e_value() == 1.0 && g_lam.log_e_value() == 0.0);
+        g_lam.observe_user_text(std::log(4.0));
+        g_lam.decay_on_regime_boundary(-1.0);  // clamps to 0 -> reset
+        CHECK(g_lam.e_value() == 1.0);
+        g_lam.observe_user_text(std::log(4.0));
+        g_lam.decay_on_regime_boundary(
+            std::numeric_limits<double>::quiet_NaN());  // -> 0 -> reset
+        CHECK(g_lam.e_value() == 1.0);
+    }
+
+    // 2. Randomized never-raise sweep: for random E and lambda in (0, 1],
+    //    decay must never increase E (not even by 1 ULP) nor log E.
+    //    (lambda <= 0 is an exact epoch RESET — raises E to 1.0 by design,
+    //    see the fresh-budget note — and is covered in block 1 above.)
+    {
+        TestRng rng(0xC1DECA7000000001ULL);
+        for (int i = 0; i < 3000; ++i) {
+            gl::VilleEValueGate g(20.0);
+            // Random E in [1e-300, 1e12] via an external observation.
+            const double target_log_e = rng.uniform(-690.0, 27.0);
+            g.observe_user_text(target_log_e);
+            const double e_before = g.e_value();
+            const double log_before = g.log_e_value();
+            const double lam = rng.uniform(0.001, 1.0);  // decay range only
+            g.decay_on_regime_boundary(lam);
+            CHECK(g.e_value() <= e_before);
+            CHECK(g.log_e_value() <= log_before);
+            CHECK(g.e_value() >= 0.0 && std::isfinite(g.e_value()));
+        }
+    }
+
+    // 3. Session-level H0 simulation across many temper cycles
+    //    (Opus audit: pre-fix FPR 10.3% / 25.8% vs 5% bound for 50x5 / 200x2).
+    //    Gaussian lr with mu1 = 1.0: lr = exp(x - 0.5), E[lr | H0] == 1 exactly.
+    {
+        constexpr double kMu1 = 1.0;
+        constexpr double kLam = 0.5;
+        constexpr int kTrials = 4000;
+        struct Cfg {
+            int epochs;
+            int steps;
+        };
+        for (const Cfg cfg : {Cfg{50, 5}, Cfg{200, 2}}) {
+            const double fpr_fixed = sim_boundary_fpr(
+                cfg.epochs, cfg.steps, kMu1, kLam, kTrials,
+                0xC1F1CED0000000FULL + static_cast<uint64_t>(cfg.epochs),
+                /*use_fixed_gate=*/true);
+            const double fpr_prefix = sim_boundary_fpr(
+                cfg.epochs, cfg.steps, kMu1, kLam, kTrials,
+                0xC1F1CED0000000FULL + static_cast<uint64_t>(cfg.epochs),
+                /*use_fixed_gate=*/false);
+            // C1 fix: session-level FPR stays within the 5% Ville bound.
+            CHECK(fpr_fixed <= 0.05);
+            // Demonstrates the audited bug: pre-fix E^lambda semantics
+            // exceed the bound across boundary cycles.
+            CHECK(fpr_prefix > 0.05);
+            CHECK(fpr_prefix > fpr_fixed);
+            std::printf(
+                "[VilleRegimeDecay] %dx%d epochs: fixed_FPR=%.4f (<=0.05) "
+                "pre_fix_FPR=%.4f (>0.05, audited bug)\n",
+                cfg.epochs, cfg.steps, fpr_fixed, fpr_prefix);
+        }
+    }
+
+    // 4. reset_epoch() fresh-budget caveat (documented in the header):
+    //    per-epoch FPR stays <= 5% (each epoch is a fresh anytime-valid
+    //    test), but the SESSION-level rate compounds across epochs.
+    {
+        constexpr double kMu1 = 1.0;
+        constexpr int kEpochs = 200;
+        constexpr int kSteps = 5;
+        constexpr int kTrials = 2000;
+        TestRng rng(0xC1E50D000000000FULL);
+        uint64_t epoch_triggers = 0;
+        uint64_t total_epochs = 0;
+        int session_triggers = 0;
+        for (int t = 0; t < kTrials; ++t) {
+            gl::VilleEValueGate gate(20.0);
+            bool session_ever = false;
+            for (int ep = 0; ep < kEpochs; ++ep) {
+                if (ep > 0) {
+                    gate.reset_epoch();  // fresh 5% budget per epoch
+                }
+                bool epoch_ever = false;
+                for (int s = 0; s < kSteps; ++s) {
+                    const double x = rng.normal();
+                    const double lr =
+                        gl::VilleEValueGate::gaussian_mean_lr(x, kMu1, 1.0);
+                    const auto d = gate.observe_user_text(std::log(lr));
+                    if (d.triggered) {
+                        epoch_ever = true;
+                    }
+                }
+                ++total_epochs;
+                if (epoch_ever) {
+                    ++epoch_triggers;
+                    session_ever = true;
+                }
+            }
+            if (session_ever) {
+                ++session_triggers;
+            }
+        }
+        const double per_epoch_fpr =
+            static_cast<double>(epoch_triggers) /
+            static_cast<double>(total_epochs);
+        const double session_fpr =
+            static_cast<double>(session_triggers) /
+            static_cast<double>(kTrials);
+        CHECK(per_epoch_fpr <= 0.05);   // fresh budget holds per epoch
+        CHECK(session_fpr > 0.5);        // ...but compounds across epochs
+        std::printf(
+            "[VilleRegimeDecay] reset_epoch %dx%d: per_epoch_FPR=%.4f "
+            "(<=0.05) session_FPR=%.4f (fresh-budget compounding)\n",
+            kEpochs, kSteps, per_epoch_fpr, session_fpr);
     }
 }
 
@@ -2009,14 +2271,66 @@ void test_ville_session_level_observation() {
         CHECK(s1.ville_gate.rejected_self_generated_updates() == 0);
     }
 
-    // 6. Legacy update()/update_log_lr() keep working unchanged.
+    // 6. Opus Window #1 P2 (C2): update()/update_log_lr() are PRIVATE — the
+    //    only public update route is observe_external() with an explicit
+    //    VilleObservationSource. SpecGateRollbackBuffer steps route through
+    //    the same source check (default kUserText = external observation;
+    //    kDecodeSelfGenerated / unknown sources = strict counted no-op on E
+    //    while the SpecGateState step_counter still advances).
     {
         gl::VilleEValueGate gate(20.0);
-        const auto d1 = gate.update(2.0);
+        const auto d1 = gate.observe_user_text(std::log(2.0));
         CHECK(std::abs(d1.e_value - 2.0) < 1e-15 && d1.step == 1);
-        const auto d2 = gate.update_log_lr(std::log(3.0));
+        const auto d2 = gate.observe_tool_output(std::log(3.0));
         CHECK(std::abs(d2.e_value - 6.0) < 1e-12 && d2.step == 2);
         CHECK(gate.rejected_self_generated_updates() == 0);
+
+        // Spec buffer, default source: raw lr 2.0 updates E like an external
+        // user-text observation (exp(log(2.0)) == 2.0 exact).
+        gl::SpecGateRollbackBuffer<32> buf;
+        const auto s1 = buf.step_committed_lr_only(2.0);
+        CHECK(s1.ok);
+        CHECK(std::abs(buf.committed_state().ville_gate.e_value() - 2.0) < 1e-12);
+        CHECK(buf.committed_state().step_counter == 1);
+        CHECK(buf.committed_state().ville_gate.rejected_self_generated_updates() == 0);
+
+        // Self-generated source: strict counted no-op on E, step_counter moves.
+        const double e_before = buf.committed_state().ville_gate.e_value();
+        const auto s2 = buf.step_committed_lr_only(
+            1e100, gl::VilleObservationSource::kDecodeSelfGenerated);
+        CHECK(s2.ok);
+        CHECK(s2.ville.lr_applied == 1.0 && !s2.ville.lr_sanitized);
+        CHECK(buf.committed_state().ville_gate.e_value() == e_before);
+        CHECK(buf.committed_state().ville_gate.rejected_self_generated_updates() == 1);
+        CHECK(buf.committed_state().step_counter == 2);
+
+        // Unknown source value through the buffer: also rejected + counted.
+        const auto s3 = buf.step_committed_lr_only(
+            5.0, static_cast<gl::VilleObservationSource>(77));
+        CHECK(s3.ok && s3.ville.lr_applied == 1.0 && !s3.ville.lr_sanitized);
+        CHECK(buf.committed_state().ville_gate.e_value() == e_before);
+        CHECK(buf.committed_state().ville_gate.rejected_self_generated_updates() == 2);
+        CHECK(buf.committed_state().step_counter == 3);
+
+        // Spec-wave vs sequential parity with the self-generated source:
+        // E never moves in either buffer, states stay bit-exact.
+        gl::SpecGateRollbackBuffer<32> seq_buf, spec_buf;
+        CHECK(spec_buf.begin_spec_wave());
+        for (int i = 0; i < 4; ++i) {
+            CHECK(spec_buf.step_spec_lr_only(
+                      50.0, gl::VilleObservationSource::kDecodeSelfGenerated)
+                      .ok);
+        }
+        CHECK(spec_buf.commit_accepted(4));
+        for (int i = 0; i < 4; ++i) {
+            CHECK(seq_buf.step_committed_lr_only(
+                      50.0, gl::VilleObservationSource::kDecodeSelfGenerated)
+                      .ok);
+        }
+        CHECK(spec_buf.committed_state() == seq_buf.committed_state());
+        CHECK(spec_buf.committed_state().ville_gate.e_value() == 1.0);
+        CHECK(spec_buf.committed_state().ville_gate.rejected_self_generated_updates() == 4);
+        CHECK(spec_buf.committed_state().step_counter == 4);
     }
 
     std::printf("[VilleSessionLevel] external-only observe contract OK "
@@ -2167,8 +2481,107 @@ void test_running_product_clamp() {
         CHECK(s1 == s2);
     }
 
+    // 7. Opus Window #1 P2 (C3a): invalid M_cur (NaN / <= 0 / > cap) is
+    //    EXHAUSTED — the old code reset it to 1.0 and handed back the full
+    //    budget. Positive deltas must be fully blocked and the state heals
+    //    to the cap, never to 1.0.
+    {
+        for (const double bad_m :
+             {std::numeric_limits<double>::quiet_NaN(), 0.0, -1.0, 1e300}) {
+            gl::RunningProductClampState st{};
+            st.m_cur = bad_m;
+            const float applied = gl::apply_running_product_clamp(st, 0.5f, 17);
+            CHECK(applied == 0.0f);  // lim_pos == 0 at the cap
+            CHECK(st.m_cur == 1.25);  // healed to exhausted cap
+            CHECK(st.hard_blocks_applied == 1);
+            const float applied2 = gl::apply_running_product_clamp(st, 0.5f, 22);
+            CHECK(applied2 == 0.0f);  // still exhausted, no budget restore
+            CHECK(st.m_cur == 1.25);
+        }
+    }
+
+    // 8. C3b: negative deltas stay ALLOWED at the cap and shrink M_cur (the
+    //    old symmetric clamp wrongly zeroed them at M_cur == 1.25); positive
+    //    deltas at the cap remain blocked.
+    {
+        gl::RunningProductClampState st{};
+        st.m_cur = 1.25;  // exactly at cap (exhausted)
+        const float pos = gl::apply_running_product_clamp(st, 0.05f, 17);
+        CHECK(pos == 0.0f);
+        CHECK(st.m_cur == 1.25);
+        const float neg = gl::apply_running_product_clamp(st, -0.05f, 17);
+        CHECK(neg == -0.05f);  // NOT clamped to 0
+        CHECK(st.m_cur == 1.25 * (1.0 + static_cast<double>(neg)));
+        CHECK(st.m_cur < 1.25 && st.m_cur > 0.0);
+        // Huge negative delta is bounded by the per-site safe clamp.
+        const float neg_big = gl::apply_running_product_clamp(st, -1e30f, 22);
+        CHECK(neg_big == -gl::kSafePerSiteDeltaClamp);
+        CHECK(st.m_cur > 0.0 && st.m_cur <= 1.25);
+        // Invariant over a mixed huge-delta sequence at/near the cap.
+        gl::RunningProductClampState st2{};
+        st2.m_cur = 1.25;
+        for (int i = 0; i < 500; ++i) {
+            gl::apply_running_product_clamp(
+                st2, (i % 2 == 0) ? 1e30f : -1e30f,
+                17u + static_cast<uint32_t>(i % 4) * 5u);
+            CHECK(st2.m_cur > 0.0 && st2.m_cur <= 1.25);
+        }
+    }
+
+    // 9. C3b: one reset per forward pass. Without it a saturated pass
+    //    starves the next (~0.00035/block, then 0); reset_for_new_forward_pass()
+    //    makes the next pass behave identically to the first.
+    {
+        gl::RunningProductClamp clamp;
+        const uint32_t hard[4] = {17, 22, 27, 32};
+        float first_pass[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int i = 0; i < 4; ++i) {
+            first_pass[i] = clamp.apply(1e30f, hard[i]);
+        }
+        const double m_after_pass1 = clamp.running_m_cur();
+        CHECK(m_after_pass1 > 1.24 && m_after_pass1 <= 1.25);
+        // 2nd pass WITHOUT reset: starved.
+        const float starved = clamp.apply(1e30f, 17);
+        CHECK(starved >= 0.0f && starved < 0.001f);
+        // Reset for a new forward pass -> identical limits to pass 1.
+        clamp.reset_for_new_forward_pass();
+        CHECK(clamp.running_m_cur() == 1.0 && clamp.hard_blocks_applied() == 0);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(clamp.apply(1e30f, hard[i]) == first_pass[i]);
+        }
+        CHECK(clamp.running_m_cur() == m_after_pass1);
+        // Free-function reset works at state level too.
+        gl::RunningProductClampState st{};
+        gl::apply_running_product_clamp(st, 1e30f, 17);
+        CHECK(st.m_cur > 1.0);
+        gl::reset_running_product_clamp_for_new_forward_pass(st);
+        CHECK(st.m_cur == 1.0 && st.hard_blocks_applied == 0);
+    }
+
+    // 10. C3c: the non-hard +/-3% cap is PER BLOCK and is NOT compounded
+    //     into M_cur (documented Packet-#8 limitation) — the helper exposes
+    //     the compound exposure so callers can bound the non-hard count.
+    {
+        CHECK(gl::kNonHardBlockDeltaCap == 0.03f);
+        CHECK(std::abs(gl::nonhard_compound_gain(0) - 1.0) < 1e-15);
+        CHECK(std::abs(gl::nonhard_compound_gain(1) -
+                       (1.0 + static_cast<double>(gl::kNonHardBlockDeltaCap))) <
+              1e-15);
+        const double g24 = gl::nonhard_compound_gain(24);
+        CHECK(g24 > 2.0 && g24 < 2.06);  // 1.03^24 = 2.03x — outside M_cur!
+        CHECK(gl::nonhard_compound_gain(7) <= 1.25);
+        CHECK(gl::nonhard_compound_gain(8) > 1.25);
+        CHECK(std::isnan(gl::nonhard_compound_gain(4, -2.0)));
+        gl::RunningProductClamp clamp;
+        clamp.apply(0.5f, 17);  // hard block moves M_cur
+        const double m_before = clamp.running_m_cur();
+        CHECK(clamp.apply(0.5f, 3) == 0.03f);    // non-hard capped at +3%
+        CHECK(clamp.apply(-0.5f, 3) == -0.03f);  // non-hard capped at -3%
+        CHECK(clamp.running_m_cur() == m_before);  // NOT compounded into M_cur
+    }
+
     std::printf("[RunningProductClamp] M_cur<=1.25 invariant OK over blocks "
-                "17/22/27/32, non-hard 3%% (Opus Packet #8)\n");
+                "17/22/27/32, non-hard 3%% (Opus Packet #8 + Window#1 P2 C3)\n");
 }
 
 }  // namespace
@@ -2180,6 +2593,7 @@ int main() {
     test_evaluate_ghost_controls();
     test_fixed_share_mixture();
     test_ville_evalue_gate();
+    test_ville_regime_boundary_decay();
     test_per_site_delta_clamp();
     test_spec_gate_rollback_buffer();
     test_ville_session_level_observation();

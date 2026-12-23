@@ -354,6 +354,40 @@ inline PerHeadAlphaParseResult parse_dsa_per_head_alpha(
 }
 
 // ----------------------------------------------------------------------------
+// 4b. Per-Head Alpha Graph-Key Regime Bit (Audit A2)
+//
+// The host selects the per-head alpha pointer from (past_len + M) > n0 at graph
+// capture time and that pointer is baked into the captured graph. All three graph
+// keys (m1_regime / v_regime / dsa_regime in nemo chonk_engine.cu) must therefore
+// record whether alpha was active, otherwise a graph captured on one side of the
+// n0 boundary is wrongly reused on the other side (alpha missing or spurious).
+//
+// Bit layout of the existing keys (verified against nemo chonk_engine.cu):
+//   bits  0..1   sparse regime (0..3)
+//   bits  4..10  mqa_splits << 4 (splits <= 64)
+//   bits 12..13  v_mtp_mode << 12 (verify key only, mode 0..2)
+//   bit  14      kVerifyRegimeAllSparseBit (verify key only)
+//   bit  20      Page-BALSA-64 active
+//   bit  21      FREE in all three keys -> per-head alpha regime bit.
+// ----------------------------------------------------------------------------
+constexpr int kDsaAlphaRegimeBit = (1 << 21);
+
+// Returns kDsaAlphaRegimeBit when per-head alpha is active for this step
+// (has_per_head_alpha && past_len + m > n0), else 0. Matches the host-side alpha
+// pointer selection in run_mixer exactly (boundary: past_len + m == n0 -> OFF,
+// past_len + m == n0 + 1 -> ON). Pure/deterministic; int64 arithmetic avoids
+// overflow for 1M..8M contexts. For M=1 keys call with m=1.
+inline int dsa_alpha_regime_bit(
+    bool has_per_head_alpha, int past_len, int m, int n0) noexcept
+{
+    if (!has_per_head_alpha) {
+        return 0;
+    }
+    const int64_t total = static_cast<int64_t>(past_len) + static_cast<int64_t>(m);
+    return (total > static_cast<int64_t>(n0)) ? kDsaAlphaRegimeBit : 0;
+}
+
+// ----------------------------------------------------------------------------
 // 5. HTTP 1M+ Payload Limit & PrefixRing Capture Guardrail Helpers
 // ----------------------------------------------------------------------------
 
@@ -396,6 +430,96 @@ inline PrefixCaptureGuardPlan plan_prefix_capture_guard(
     plan.capture_batch_blocks = std::max<size_t>(1u, std::min(kPrefixCaptureBatchBlks, plan.max_ram_blocks));
     plan.truncate_to_ram_cap = !disk_spill_enabled;
     return plan;
+}
+
+// Audit A1: pure candidate-selection predicate for PrefixRing capture.
+//
+// The capture path must decide WHICH missing chain blocks to save into the RAM
+// ring. Cutting by remaining ring *room* (max_ram_blocks - ring.size()) stalls
+// capture forever once the ring is full of foreign sessions (room == 0 -> empty
+// candidate list -> the LRU eviction path is never reached, so new chats lose
+// prefix reuse). Cutting by chain *position* instead keeps the leading blocks of
+// the new chain (0 <= b < max_ram_blocks) and lets evict_prefix_kv_if_needed
+// LRU-evict foreign blocks at insert time so the new chain gets captured.
+//
+//   - truncate_to_ram_cap == false (disk spill ON):  keep every candidate (no cut).
+//   - truncate_to_ram_cap == true  (disk spill OFF): keep candidates whose chain
+//     position b satisfies 0 <= b < max_ram_blocks; negative positions and
+//     positions >= max_ram_blocks are dropped (they cannot be part of a
+//     residable leading prefix and would only churn the ring).
+// Deterministic for unsorted/negative inputs: each candidate is decided
+// independently and input order is preserved.
+inline bool prefix_capture_block_within_cap(
+    int block_idx, const PrefixCaptureGuardPlan& guard) noexcept
+{
+    if (!guard.truncate_to_ram_cap) {
+        return true;
+    }
+    if (block_idx < 0) {
+        return false;
+    }
+    return static_cast<size_t>(block_idx) < guard.max_ram_blocks;
+}
+
+// Vector form of prefix_capture_block_within_cap: returns the selected candidate
+// indices in input order (clear API for tests/tools; the engine hot path uses the
+// allocation-free predicate above to compact its parallel entry/id vectors).
+inline std::vector<int> select_prefix_capture_blocks(
+    const std::vector<int>& candidate_block_indices,
+    const PrefixCaptureGuardPlan& guard)
+{
+    std::vector<int> selected;
+    selected.reserve(candidate_block_indices.size());
+    for (int b : candidate_block_indices) {
+        if (prefix_capture_block_within_cap(b, guard)) {
+            selected.push_back(b);
+        }
+    }
+    return selected;
+}
+
+// ----------------------------------------------------------------------------
+// 6. Host-Side LayerNorm Mirror for Audit Dumps (Audit A4)
+//
+// The live indexer-K cache applies LayerNorm to d_idx_k_ inside the quant-store
+// kernel (dsa_idx_k_quant_store_fp8/i4_kernel in nemo chonk_kernels.cu) before
+// quantization and scoring:
+//   mean    = sum(x[d]) / H
+//   inv_std = rsqrtf(sum((x[d] - mean)^2) / H + eps)
+//   y[d]    = ((x[d] - mean) * inv_std) * w[d] + b[d]   (w==nullptr -> 1, b==nullptr -> 0)
+//
+// Audit hooks must dump the SAME normalized keys, otherwise Gate 1/3 evaluate a
+// different score function than the live cache. This host mirror reproduces the
+// device FP32 operation order exactly; the only differences are (a) sequential
+// host summation vs the device warp-tree reduction and (b) 1.0f/sqrtf vs the
+// approximate rsqrtf instruction — both ~1-ulp level and acceptable for an
+// offline audit dump (documented; opt-in path only).
+// ----------------------------------------------------------------------------
+inline void apply_layernorm_f32_host(
+    float* x, int rows, int cols,
+    const float* w, const float* b, float eps) noexcept
+{
+    if (x == nullptr || rows <= 0 || cols <= 0) {
+        return;
+    }
+    for (int r = 0; r < rows; ++r) {
+        float* row = x + static_cast<size_t>(r) * static_cast<size_t>(cols);
+        float sum = 0.0f;
+        for (int d = 0; d < cols; ++d) {
+            sum += row[d];
+        }
+        const float mean = sum / static_cast<float>(cols);
+        float var_sum = 0.0f;
+        for (int d = 0; d < cols; ++d) {
+            const float diff = row[d] - mean;
+            var_sum = std::fma(diff, diff, var_sum);
+        }
+        const float inv_std = 1.0f / std::sqrt(var_sum / static_cast<float>(cols) + eps);
+        for (int d = 0; d < cols; ++d) {
+            const float norm = (row[d] - mean) * inv_std;
+            row[d] = norm * (w != nullptr ? w[d] : 1.0f) + (b != nullptr ? b[d] : 0.0f);
+        }
+    }
 }
 
 } // namespace nemochonk

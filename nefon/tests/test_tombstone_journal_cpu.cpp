@@ -249,8 +249,13 @@ void test_file_span_index_and_journal() {
         CHECK(c1.gdp_anchor.commit_seq == 1);
         CHECK(c1.gdp_anchor.live_tokens_before == 2000);
         CHECK(c1.gdp_anchor.dead_tokens_before == 500);
+        // Opus Window #1 P2 (C5): s_e2 (lines 101..200) is tombstoned IN FULL,
+        // so the erratum must name the WHOLE superseded span union
+        // [101,200] — not just the edited lines [110,180].
+        CHECK(c1.superseded_line_start == 101);
+        CHECK(c1.superseded_line_end == 200);
         CHECK(c1.erratum_header ==
-              "[ERRATUM: supersedes src/engine.cpp lines 110-180; treat prior "
+              "[ERRATUM: supersedes src/engine.cpp lines 101-200; treat prior "
               "lines as obsolete]");
         CHECK(journal.dead_tokens() == 500);
         CHECK(journal.live_tokens() == 2520);
@@ -276,6 +281,13 @@ void test_file_span_index_and_journal() {
         CHECK(c2.gdp_anchor.anchor_pos == 3020);
         CHECK(c2.gdp_anchor.live_tokens_before == 1500);
         CHECK(journal.span_index().active_spans_for_file("src/engine.cpp").size() == 2);
+        // C5: c2 tombstones c1's span [101,205] AND s_e3 [201,300] in full ->
+        // erratum names the whole union [101,300].
+        CHECK(c2.superseded_line_start == 101);
+        CHECK(c2.superseded_line_end == 300);
+        CHECK(c2.erratum_header ==
+              "[ERRATUM: supersedes src/engine.cpp lines 101-300; treat prior "
+              "lines as obsolete]");
 
         // Dead ratio is 1520 / 3720 = 40.86% >= 25% -> needs_compaction(0.25) == true!
         CHECK(journal.dead_ratio() > 0.40);
@@ -286,6 +298,12 @@ void test_file_span_index_and_journal() {
         const auto c3 = journal.apply_edit("src/engine.cpp", 150, 160, 680, 101, 300);
         CHECK(c3.commit_seq == 3 && c3.newly_tombstoned_tokens == 700);
         CHECK(journal.dead_tokens() == 1520 + 700);
+        // C5: c3 tombstons c2's span [101,300] in full -> union [101,300].
+        CHECK(c3.superseded_line_start == 101);
+        CHECK(c3.superseded_line_end == 300);
+        CHECK(c3.erratum_header ==
+              "[ERRATUM: supersedes src/engine.cpp lines 101-300; treat prior "
+              "lines as obsolete]");
 
         const auto c4 = journal.delete_file("src/util.cpp", 20);
         CHECK(c4.commit_seq == 4 && c4.newly_tombstoned_tokens == 400);
@@ -298,6 +316,11 @@ void test_file_span_index_and_journal() {
         const auto c5 = journal.apply_edit("src/brand_new.cpp", 1, 40, 200);
         CHECK(c5.commit_seq == 5 && c5.newly_tombstoned_tokens == 0);
         CHECK(c5.tombstoned_ranges.empty());
+        // C5: no spans superseded -> union is just the edited range [1,40].
+        CHECK(c5.superseded_line_start == 1 && c5.superseded_line_end == 40);
+        CHECK(c5.erratum_header ==
+              "[ERRATUM: supersedes src/brand_new.cpp lines 1-40; treat prior "
+              "lines as obsolete]");
         CHECK(journal.span_index().active_spans_for_file("src/brand_new.cpp").size() == 1);
 
         // Verify live_token_positions consistency across all 5 commits.
@@ -453,6 +476,7 @@ void test_dsa_topk_masking_and_certificate() {
             s32.data(), s32.size(), 8, all_dead);
         CHECK(c_all_dead.valid && c_all_dead.certified &&
               c_all_dead.effective_k == 0);
+        CHECK(c_all_dead.top_k_clamped);  // 8 > 0 live
 
         // K > live_count -> effective_k == live_count, certified!
         tj::TombstoneBitmap few_live(32);
@@ -460,6 +484,48 @@ void test_dsa_topk_masking_and_certificate() {
         const auto c_few = tj::verify_zero_change_certificate(
             s32.data(), s32.size(), 16, few_live);
         CHECK(c_few.valid && c_few.certified && c_few.effective_k == 3);
+        CHECK(c_few.top_k_clamped);  // 16 > 3 live
+        CHECK(c_few.safe_top_k(16) == 3 && c_few.safe_top_k(2) == 2);
+
+        // Opus Window #1 P2 (C5): live_count < top_k — effective_k is the SAFE
+        // bound. Selecting with effective_k over masked scores excludes all
+        // dead tokens, whereas plain top_k leaks dead sentinel entries.
+        {
+            tj::TombstoneBitmap bm64(64);
+            bm64.mark_range_dead(0, 60);  // live tokens: 60..63 only
+            std::vector<float> s64(64);
+            for (size_t i = 0; i < 64; ++i) {
+                s64[i] = static_cast<float>(i);  // strictly increasing
+            }
+            const auto c_safe = tj::verify_zero_change_certificate(
+                s64.data(), s64.size(), 32, bm64);
+            CHECK(c_safe.valid && c_safe.certified);
+            CHECK(c_safe.live_count == 4);
+            CHECK(c_safe.effective_k == 4);
+            CHECK(c_safe.top_k_clamped);
+            CHECK(c_safe.safe_top_k(32) == 4);
+
+            std::vector<float> masked(s64);
+            tj::mask_scores_with_tombstones(masked.data(), masked.size(), bm64);
+            // Safe bound: only live tokens selected.
+            const auto safe_topk = tj::select_topk_scores(
+                masked.data(), masked.size(), c_safe.effective_k);
+            CHECK(safe_topk.size() == 4);
+            for (const auto& item : safe_topk) {
+                CHECK(!bm64.is_dead(item.token_idx));
+            }
+            // Hazard demonstrated: plain top_k = 32 pads with 28 dead entries.
+            const auto unsafe_topk = tj::select_topk_scores(
+                masked.data(), masked.size(), 32);
+            CHECK(unsafe_topk.size() == 32);
+            size_t dead_in_unsafe = 0;
+            for (const auto& item : unsafe_topk) {
+                if (bm64.is_dead(item.token_idx)) {
+                    ++dead_in_unsafe;
+                }
+            }
+            CHECK(dead_in_unsafe == 28);
+        }
 
         // Live score equal to -FLT_MAX fails NegMaxFinite cleanly, passes NegInfinity.
         tj::TombstoneBitmap bm4(4);
@@ -533,6 +599,40 @@ void test_dsa_revidx_graph() {
         // Empty & OOB queries handled safely.
         CHECK(idx.affected_downstream_blocks({}, 2, 0.2).affected_blocks.empty());
         CHECK(idx.affected_downstream_blocks({999}, 2, 0.2).affected_blocks.empty());
+
+        // Opus Window #1 P2 (C5): fail-open guards — coverage_ok / truncated.
+        // h0 (max_hops=0): cut off immediately with frontier {2} unexplored.
+        CHECK(h0.truncated && !h0.coverage_ok);
+        CHECK(h0.unexplored_block_count == 1ULL);
+        CHECK(h0.out_of_range_src_count == 0ULL);
+        // h1/h2/h3: hop budget exhausted with unexplored frontier remaining.
+        CHECK(h1.truncated && !h1.coverage_ok);
+        CHECK(h1.unexplored_block_count == 2ULL);  // {5,6}
+        CHECK(h2.truncated && !h2.coverage_ok);
+        CHECK(h2.unexplored_block_count == 2ULL);  // {9,12}
+        CHECK(h3.truncated && !h3.coverage_ok);
+        CHECK(h3.unexplored_block_count == 1ULL);  // {14}
+        CHECK(multi.truncated && !multi.coverage_ok);  // frontier {6,9}
+        // One more hop explores the whole chain -> full coverage.
+        const auto h4 = idx.affected_downstream_blocks({2}, 4, 0.99);
+        CHECK(!h4.truncated && h4.coverage_ok);
+        CHECK(h4.affected_blocks == (std::vector<uint32_t>{5, 6, 9, 12, 14}));
+        CHECK(h4.hops_explored == 4);
+        // Out-of-range source blocks are COUNTED, never silent.
+        const auto oob = idx.affected_downstream_blocks({2, 999, 1000}, 4, 0.99);
+        CHECK(!oob.coverage_ok);
+        CHECK(oob.out_of_range_src_count == 2ULL);
+        CHECK(!oob.truncated);  // 4 hops fully explore the chain
+        CHECK(oob.affected_blocks == (std::vector<uint32_t>{5, 6, 9, 12, 14}));
+        const auto all_oob = idx.affected_downstream_blocks({999}, 2, 0.2);
+        CHECK(all_oob.affected_blocks.empty());
+        CHECK(!all_oob.coverage_ok);
+        CHECK(all_oob.out_of_range_src_count == 1ULL);
+        const auto empty_q = idx.affected_downstream_blocks({}, 2, 0.2);
+        CHECK(empty_q.coverage_ok && !empty_q.truncated);  // vacuous query
+        // Cumulative counters across queries on this index.
+        CHECK(idx.total_out_of_range_src_blocks() >= 4ULL);
+        CHECK(idx.total_truncated_queries() >= 5ULL);
     }
 
     // 2. Central-header auto-fallback vs surgical leaf-file re-append
@@ -559,6 +659,9 @@ void test_dsa_revidx_graph() {
         CHECK(leaf.downstream_block_count == 4);
         CHECK(leaf.affected_blocks == (std::vector<uint32_t>{405, 412, 420, 450}));
         CHECK(leaf.contamination_ratio < 0.01);
+        // C5: hop budget (2) exhausted with frontier {450} unexplored.
+        CHECK(leaf.truncated && !leaf.coverage_ok);
+        CHECK(leaf.unexplored_block_count == 1ULL);
 
         // Central header edit: > 20% fan-out -> auto-fallback to suffix prefill!
         const auto header = idx.affected_downstream_blocks({0}, 2, 0.20);
@@ -568,6 +671,14 @@ void test_dsa_revidx_graph() {
         CHECK(header.suffix_block_count == 1000);
         CHECK(header.downstream_block_count >= 350);
         CHECK(header.contamination_ratio > 0.20);
+        // C5: hop budget 2 exhausted with frontier {450} unexplored (leaf edge
+        // 412->450 was discovered at hop 2) -> truncated, not full coverage.
+        CHECK(header.truncated && !header.coverage_ok);
+        CHECK(header.unexplored_block_count == 1ULL);
+        // One more hop explores {450} (no outgoing edges) -> full coverage.
+        const auto header3 = idx.affected_downstream_blocks({0}, 3, 0.20);
+        CHECK(header3.coverage_ok && !header3.truncated);
+        CHECK(header3.downstream_block_count == header.downstream_block_count);
 
         std::printf("[DsaRevIdx] leaf(4/600=%.4f fallback=%d) "
                     "central_hdr(%zu/1000=%.4f fallback=%d)\n",
@@ -599,6 +710,18 @@ void test_dsa_revidx_graph() {
             rev.affected_downstream_blocks_for_ranges(edit.tombstoned_ranges, 2, 0.25);
         CHECK(!impact.should_fallback_to_suffix_prefill);
         CHECK(impact.affected_blocks == (std::vector<uint32_t>{3, 7}));
+        // C5: hop budget 2 exhausted with frontier {7} unexplored.
+        CHECK(impact.truncated && !impact.coverage_ok);
+        CHECK(impact.out_of_range_src_count == 0ULL);
+
+        // C5: token ranges extending beyond the index are COUNTED (not
+        // silently clipped) and set coverage_ok = false.
+        const auto clipped = rev.affected_downstream_blocks_for_ranges(
+            {{7680, 999999}}, 2, 0.25);  // blocks 15..1953; index has 15
+        CHECK(!clipped.coverage_ok);
+        CHECK(clipped.out_of_range_src_count == 1939ULL);
+        CHECK(clipped.affected_blocks.empty());
+        CHECK(rev.total_out_of_range_src_blocks() >= 1939ULL);
 
         // Verify 0-Change Certificate on the live journal bitmap.
         TestRng rng(0xE2E0000000000004ULL);

@@ -3954,9 +3954,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         if (has_per_head_alpha_) {
             const size_t alpha_elems = size_t(cfg_.num_dsa_layers) * size_t(cfg_.n_heads);
             d_dsa_per_head_alpha_ = arena_.alloc_typed<float>(alpha_elems, "dsa_per_head_alpha");
-            HF_CUDA_CHECK(cudaMemcpyAsync(
+            // Audit A5: synchronous H2D copy — alpha_res.values is a short-lived
+            // pageable vector; an async copy could still be in flight after it dies.
+            HF_CUDA_CHECK(cudaMemcpy(
                 d_dsa_per_head_alpha_, alpha_res.values.data(),
-                alpha_elems * sizeof(float), cudaMemcpyHostToDevice, stream_));
+                alpha_elems * sizeof(float), cudaMemcpyHostToDevice));
             std::fprintf(stderr,
                 "[nemochonk] NEFON_DSA_PER_HEAD_ALPHA ACTIVE: %zu values (%d layers x %d heads), applied for L > %d\n",
                 alpha_elems, cfg_.num_dsa_layers, cfg_.n_heads, dsa_per_head_alpha_n0_);
@@ -3964,10 +3966,38 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         }
     }
     // Wave-4C: opt-in Core-v6 activation dump (NEFON_COREV6_AUDIT_DUMP=<dir>; 0 B / 0.00 ms when unset)
-    if (audit_dumper_.init_from_env()) {
-        std::fprintf(stderr, "[nemochonk] CoreV6AuditDumper ENABLED (NEFON_COREV6_AUDIT_DUMP=%s)\n",
-                     hf::env::get("NEFON_COREV6_AUDIT_DUMP"));
-        std::fflush(stderr);
+    // Audit A5: seed the dumper with the ACTUAL model geometry from cfg_ (the built-in
+    // defaults are Core-v6 reference values); only valid positive cfg_ fields override
+    // (CoreV6AuditDumper::init rejects zero fields, so non-positive cfg_ fields keep
+    // the reference defaults — metadata only, no records are produced for them).
+    {
+        CoreV6AuditConfig audit_base{};
+        if (cfg_.num_dsa_layers > 0)      audit_base.num_dsa_layers  = static_cast<uint32_t>(cfg_.num_dsa_layers);
+        if (cfg_.n_heads > 0)             audit_base.n_heads         = static_cast<uint32_t>(cfg_.n_heads);
+        if (cfg_.n_kv_heads > 0)          audit_base.n_kv_heads      = static_cast<uint32_t>(cfg_.n_kv_heads);
+        if (cfg_.head_dim > 0)            audit_base.head_dim        = static_cast<uint32_t>(cfg_.head_dim);
+        if (cfg_.dsa_n_heads > 0)         audit_base.idx_heads       = static_cast<uint32_t>(cfg_.dsa_n_heads);
+        if (cfg_.dsa_head_dim > 0)        audit_base.idx_dim         = static_cast<uint32_t>(cfg_.dsa_head_dim);
+        if (cfg_.dsa_topk > 0)            audit_base.topk            = static_cast<uint32_t>(cfg_.dsa_topk);
+        if (cfg_.num_gdp_layers > 0)      audit_base.num_gdp_layers  = static_cast<uint32_t>(cfg_.num_gdp_layers);
+        if (cfg_.gdp_n_qk_heads > 0)      audit_base.gdp_heads       = static_cast<uint32_t>(cfg_.gdp_n_qk_heads);
+        if (cfg_.gdp_num_householder > 0) audit_base.gdp_householder = static_cast<uint32_t>(cfg_.gdp_num_householder);
+        if (cfg_.num_moe_layers > 0)      audit_base.num_moe_layers  = static_cast<uint32_t>(cfg_.num_moe_layers);
+        if (cfg_.moe_num_experts > 0)     audit_base.num_experts     = static_cast<uint32_t>(cfg_.moe_num_experts);
+        if (cfg_.moe_top_k > 0)           audit_base.moe_topk        = static_cast<uint32_t>(cfg_.moe_top_k);
+        const bool audit_env_requested = !audit_detail::is_disabled_dir_token(
+            audit_detail::trim_copy(hf::env::get("NEFON_COREV6_AUDIT_DUMP")));
+        if (audit_dumper_.init_from_env(audit_base)) {
+            std::fprintf(stderr, "[nemochonk] CoreV6AuditDumper ENABLED (NEFON_COREV6_AUDIT_DUMP=%s)\n",
+                         hf::env::get("NEFON_COREV6_AUDIT_DUMP"));
+            std::fflush(stderr);
+        } else if (audit_env_requested) {
+            std::fprintf(stderr,
+                "[nemochonk] WARNING: NEFON_COREV6_AUDIT_DUMP=%s requested but CoreV6AuditDumper init failed "
+                "(invalid geometry or unwritable directory); audit dump stays OFF\n",
+                hf::env::get("NEFON_COREV6_AUDIT_DUMP"));
+            std::fflush(stderr);
+        }
     }
 
     // 5. Allocate Activation & GEMM Scratch Buffers (with d_shared_big_ aliasing & S=512/M_wide=1024 super-batch!)
@@ -5483,6 +5513,18 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     const bool verify_default_graphs =
         use_m1_graphs_ && (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3());
     use_verify_graphs_ = use_m1_graphs_ && resolve_bool_env("NEFON_NEMOCHONK_VERIFY_GRAPHS", verify_default_graphs);
+    // Audit A3: the audit-dump hooks do D2H copies + cudaStreamSynchronize, which are
+    // illegal inside graph capture -> force all graph paths off while the dumper is
+    // enabled (opt-in; zero impact when the dumper is off). Use-site gates below also
+    // check audit_dumper_.enabled() so runtime re-enable cannot reintroduce capture.
+    if (audit_dumper_.enabled() && (use_m1_graphs_ || use_mtp_graphs_ || use_verify_graphs_)) {
+        std::fprintf(stderr,
+            "[nemochonk] CoreV6AuditDumper active: disabling M1/MTP/verify CUDA graphs (audit hooks synchronize inside capture)\n");
+        std::fflush(stderr);
+        use_m1_graphs_ = false;
+        use_mtp_graphs_ = false;
+        use_verify_graphs_ = false;
+    }
     use_graph_cache_ = resolve_bool_env("NEFON_NEMOCHONK_GRAPH_CACHE", true);
     fuse_graph_ac_ = resolve_bool_env("NEFON_NEMOCHONK_FUSE_GRAPH_AC", true);
     m1_dsa_graph_regime_ = -1;
@@ -7200,10 +7242,29 @@ void NemoChonkEngine::run_mixer(
             std::vector<float> h_idx_k(size_t(M) * size_t(idx_d));
             std::vector<float> h_k(size_t(M) * size_t(cfg_.kv_dim()));
             std::vector<float> h_v(size_t(M) * size_t(cfg_.kv_dim()));
+            // Audit A4: the live indexer-K cache applies LayerNorm (bw.idx_k_norm_w/b,
+            // cfg_.dsa_norm_eps) inside the quant-store kernel before scoring, so the
+            // dump must contain the SAME normalized keys (otherwise Gate 1/3 evaluate a
+            // different score function). Copy the norm params to host and apply the
+            // identical device FP32 formula host-side (apply_layernorm_f32_host).
+            std::vector<float> h_k_norm_w;
+            std::vector<float> h_k_norm_b;
+            if (bw.idx_k_norm_w != nullptr) {
+                h_k_norm_w.resize(size_t(idx_d));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_k_norm_w.data(), bw.idx_k_norm_w, h_k_norm_w.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            }
+            if (bw.idx_k_norm_b != nullptr) {
+                h_k_norm_b.resize(size_t(idx_d));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_k_norm_b.data(), bw.idx_k_norm_b, h_k_norm_b.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            }
             HF_CUDA_CHECK(cudaMemcpyAsync(h_idx_k.data(), d_idx_k_, h_idx_k.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaMemcpyAsync(h_k.data(), d_dsa_k_, h_k.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaMemcpyAsync(h_v.data(), d_dsa_v_, h_v.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            apply_layernorm_f32_host(h_idx_k.data(), M, idx_d,
+                                     h_k_norm_w.empty() ? nullptr : h_k_norm_w.data(),
+                                     h_k_norm_b.empty() ? nullptr : h_k_norm_b.data(),
+                                     cfg_.dsa_norm_eps);
             audit_dumper_.record_dsa_keys(qo, static_cast<int64_t>(past_len), M,
                                           h_idx_k.data(), h_k.data(), h_v.data());
             std::vector<float> h_idx_q(size_t(M) * size_t(idx_h) * size_t(idx_d));
@@ -8328,7 +8389,7 @@ void NemoChonkEngine::forward_chunk(
     const int R_RES = cfg_.num_residuals;
     const int sh_ff = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
     const int n_blocks = cfg_.num_blocks;
-    const bool use_graphs = (M == 1) && use_m1_graphs_;
+    const bool use_graphs = (M == 1) && use_m1_graphs_ && !audit_dumper_.enabled();
     const bool fuse_graph_ac = use_graphs && fuse_graph_ac_;
 
     // Whole-Pass M=1 Full-VRAM Graph Capture (1 single graph launch for embed + all 40 blocks + LM-head!)
@@ -8348,7 +8409,7 @@ void NemoChonkEngine::forward_chunk(
         (cfg_.num_dsa_layers > 0 && past_len < cfg_.dsa_topk && past_len + M > cfg_.dsa_topk);
     const bool can_verify_graph =
         (M >= 2 && M <= MAX_SPEC_K + 1) &&
-        use_verify_graphs_ && !cder_dynamic_active &&
+        use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active &&
         (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3()) &&
         save_spec_hist && compute_logits && all_token_logits &&
         (cancel_check == nullptr) && !do_dbg && !straddles_dsa_topk &&
@@ -8424,7 +8485,10 @@ void NemoChonkEngine::forward_chunk(
         const int m1_regime =
             (m1_sparse ? (m1_hist11 ? 3 : 2) : ((m1_splits > 1) ? 1 : 0)) |
             (m1_splits << 4) |
-            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_sparse && m1_pb64_fit && past_len >= 65536) ? (1 << 20) : 0);
+            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_sparse && m1_pb64_fit && past_len >= 65536) ? (1 << 20) : 0) |
+            // Audit A2: record whether per-head alpha is active for this step
+            // (M=1 -> past_len + 1); bit 21 is free in this key (bits 0..1, 4..10, 20 used).
+            dsa_alpha_regime_bit(has_per_head_alpha_, past_len, 1, dsa_per_head_alpha_n0_);
 
         warmup_dsa_fast_scratch(stream_);
         if (use_dev_emb_in_graph) {
@@ -8649,7 +8713,10 @@ void NemoChonkEngine::forward_chunk(
             (v_mqa_splits << 4) |
             (v_mtp_mode << 12) |
             (v_all_sparse ? kVerifyRegimeAllSparseBit : 0) |
-            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && v_sparse && v_pb64_fit && past_len >= 65536) ? (1 << 20) : 0);
+            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && v_sparse && v_pb64_fit && past_len >= 65536) ? (1 << 20) : 0) |
+            // Audit A2: record whether per-head alpha is active for this step
+            // (past_len + M); bit 21 is free in this key (bits 0..1, 4..10, 12..14, 20 used).
+            dsa_alpha_regime_bit(has_per_head_alpha_, past_len, M, dsa_per_head_alpha_n0_);
 
         warmup_dsa_fast_scratch(stream_);
         if (use_dev_emb_in_graph) {
@@ -8885,7 +8952,10 @@ void NemoChonkEngine::forward_chunk(
         const int dsa_regime =
             (m1_dsa_sparse ? (m1_dsa_hist11 ? 3 : 2) : ((m1_dsa_splits > 1) ? 1 : 0)) |
             (m1_dsa_splits << 4) |
-            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_dsa_sparse && dsa_pb64_fit && past_len >= 65536) ? (1 << 20) : 0);
+            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_dsa_sparse && dsa_pb64_fit && past_len >= 65536) ? (1 << 20) : 0) |
+            // Audit A2: record whether per-head alpha is active for this step
+            // (M=1 -> past_len + 1); bit 21 is free in this key (bits 0..1, 4..10, 20 used).
+            dsa_alpha_regime_bit(has_per_head_alpha_, past_len, 1, dsa_per_head_alpha_n0_);
         if (dsa_regime != m1_dsa_graph_regime_) {
             destroy_m1_dsa_graphs();
             m1_dsa_graph_regime_ = dsa_regime;
@@ -10340,7 +10410,7 @@ int NemoChonkEngine::draft_mtp(
     const bool mtp_has_moe_pool = mtp_.is_moe && (moe_pool_.num_layers() > cfg_.num_moe_layers);
     const bool use_sl = (draft_sl_n_ > 0 && draft_sl_ready_);
     const bool can_mtp_graph =
-        use_m1_graphs_ && use_mtp_graphs_ && !mtp_nanospec_.valid() &&
+        use_m1_graphs_ && use_mtp_graphs_ && !audit_dumper_.enabled() && !mtp_nanospec_.valid() &&
         (!mtp_has_moe_pool || moe_pool_.is_full_vram_exl3()) &&
         (d_mtp_pos_ != nullptr) && (h_mtp_pos_ != nullptr);
 
@@ -12353,14 +12423,25 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
                 }
             }
             if (capture_guard.truncate_to_ram_cap) {
-                const size_t ring_blocks = prefix_kv_ring_.size();
-                const size_t room = (capture_guard.max_ram_blocks > ring_blocks)
-                    ? (capture_guard.max_ram_blocks - ring_blocks)
-                    : 0u;
-                if (need_save.size() > room) {
-                    need_save.resize(room);
-                    need_save_ids.resize(room);
+                // Audit A1: cut candidates by CHAIN POSITION (0 <= b < max_ram_blocks),
+                // not by remaining ring room. The old room-based cut emptied need_save
+                // whenever the ring was full (room==0), so the LRU eviction path was
+                // never reached and new chats could not capture prefix blocks once the
+                // budget filled with foreign sessions. Position-based selection keeps
+                // the new chain's leading blocks; evict_prefix_kv_if_needed then
+                // LRU-evicts foreign blocks at insert time so they get saved.
+                size_t wr = 0;
+                for (size_t rd = 0; rd < need_save.size(); ++rd) {
+                    if (prefix_capture_block_within_cap(need_save[rd].b, capture_guard)) {
+                        if (wr != rd) {
+                            need_save[wr] = std::move(need_save[rd]);
+                            need_save_ids[wr] = need_save_ids[rd];
+                        }
+                        ++wr;
+                    }
                 }
+                need_save.resize(wr);
+                need_save_ids.resize(wr);
             }
         }
 

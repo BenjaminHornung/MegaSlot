@@ -2025,6 +2025,37 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
         check(!messages_indicate_tool_budget_exhausted(body_old),
               "P1: NOTICE older than the last 2 tool messages does not trigger");
 
+        // B3 (Opus Window #1): the backwards scan stops at the last user message.
+        const nlohmann::json body_stale = {
+            {"messages", {
+                {{"role", "tool"}, {"content", "[STUDIO NOTICE: Tool budget old turn]"}},
+                {{"role", "user"}, {"content", "new question, fresh turn"}},
+            }},
+        };
+        check(!messages_indicate_tool_budget_exhausted(body_stale),
+              "B3: stale NOTICE before a new user message is ignored");
+
+        const nlohmann::json body_fresh = {
+            {"messages", {
+                {{"role", "user"}, {"content", "question"}},
+                {{"role", "assistant"}, {"content", "working"}},
+                {{"role", "tool"}, {"content", "result\n[STUDIO NOTICE: Tool budget reached; further tool calls are disabled.]"}},
+            }},
+        };
+        check(messages_indicate_tool_budget_exhausted(body_fresh),
+              "B3: NOTICE in a tool message after the last user message is detected");
+
+        const nlohmann::json body_fresh_old = {
+            {"messages", {
+                {{"role", "tool"}, {"content", "[STUDIO NOTICE: Tool budget older]"}},
+                {{"role", "user"}, {"content", "question"}},
+                {{"role", "tool"}, {"content", "r2"}},
+                {{"role", "tool"}, {"content", "r3"}},
+            }},
+        };
+        check(!messages_indicate_tool_budget_exhausted(body_fresh_old),
+              "B3: NOTICE older than the last 2 tool messages after the user message is ignored");
+
         const nlohmann::json body_ci = {
             {"messages", {
                 {{"role", "tool"}, {"content", {{{"type", "text"}, {"text", "[studio notice: tool BUDGET reached]"}}}}},
@@ -2122,17 +2153,20 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
             check(c.should_intercept(true, 35, 8192),
                   "P2: benign short quote still allows the nudge");
         }
-        // (c) echo WITH a trailing [VERIFIED] does NOT hard-stop (compliant tail -> goal_met)
+        // (c) B4 (Opus Window #1): echo WITH a trailing [VERIFIED] now hard-stops as
+        //     cue_echo — the cue-echo check runs BEFORE the goal-met check, because both
+        //     default cues contain [VERIFIED] mid-text and an echo cut at the marker
+        //     must not read as compliant.
         {
             PersistentVerifyController c = make_ctrl();
             c.passes_used = 1; // post-first-nudge, like the goal_met path
             c.observe_think_token(1000, cue.substr(10, 120), 34);
             c.observe_think_token(1001, " [VERIFIED]", 34);
             check(c.think_tail_echoes_cue(),
-                  "P2: echo present but goal marker at tail");
+                  "P2: echo present with trailing goal marker");
             const bool intercepted = c.should_intercept(true, 35, 8192);
-            check(!intercepted && !c.disabled_for_turn && c.stop_reason == "goal_met",
-                  "P2: [VERIFIED] tail reports goal_met, not cue_echo");
+            check(!intercepted && c.disabled_for_turn && c.stop_reason == "cue_echo",
+                  "B4: cue echo hard-stops even with a trailing [VERIFIED] (echo check first)");
         }
         // (d) custom cues hard-stop the same way
         {
@@ -2158,20 +2192,26 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
         int64_t pat[24];
         for (int i = 0; i < 24; ++i) pat[i] = 500 + i; // 24 distinct token ids
 
-        // (a) repeated 24-gram content loop (>=1024 tokens) is detected, and the
-        //     prompt-quote raise must NOT mask it (echoed text was in the replayed prompt)
+        // (a) B1 (Opus Window #1): a recent repeat burst covering only a small fraction
+        //     of the 1024-token window does NOT trigger anymore (the old trailing-n-gram
+        //     rule cut valid content here). 5 back-to-back 24-gram repeats cover
+        //     120/1024 ~= 12% < 75%.
         {
             PersistentVerifyController c;
             c.content_anti_loop_enabled = true;
-            c.content_loop_detector.seed_prompt_tokens(pat, 24); // pattern WAS in the prompt
             for (int i = 0; i < 1000; ++i) c.observe_content_token(100000 + i); // diverse filler
             for (int r = 0; r < 5; ++r)
                 for (int i = 0; i < 24; ++i) c.observe_content_token(pat[i]);
-            check(c.content_tokens_seen == 1120, "P3: content token count tracked");
-            check(!c.content_loop_detector.is_looping(24, 4, 4, /*apply_prompt_quote_raise=*/true),
-                  "P3: prompt-quote raise alone would mask 5 repeats (needs 8)");
-            check(c.content_loop_detected(),
-                  "P3: content loop detected with prompt-quote raise bypassed");
+            check(c.content_loop_guard.tokens_seen == 1120, "P3: content token count tracked");
+            // The OLD rule would have stopped here (trailing 24-gram repeated 5x):
+            ThinkLoopDetector old_rule;
+            for (int i = 0; i < 1000; ++i) old_rule.push(100000 + i);
+            for (int r = 0; r < 5; ++r)
+                for (int i = 0; i < 24; ++i) old_rule.push(pat[i]);
+            check(old_rule.is_looping(24, 4, 4, /*apply_prompt_quote_raise=*/false),
+                  "P3/B1: old trailing-n-gram rule would have cut this content");
+            check(!c.content_loop_detected(),
+                  "P3/B1: repeat burst covering <75% of the window does NOT trigger");
         }
         // (b) normal diverse content never triggers
         {
@@ -2181,13 +2221,16 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
             check(!c.content_loop_detected(),
                   "P3: diverse content never triggers the content guard");
         }
-        // (c) below the 1024-token threshold no stop, even when the detector itself loops
+        // (c) below the 1024-token warm-up no stop, even when the window coverage
+        //     metric itself is saturated (100% tight loop)
         {
             PersistentVerifyController c;
             c.content_anti_loop_enabled = true;
             for (int r = 0; r < 5; ++r)
                 for (int i = 0; i < 24; ++i) c.observe_content_token(pat[i]);
-            check(c.content_loop_detector.is_looping(24, 4, 4, false) && !c.content_loop_detected(),
+            check(c.content_loop_guard.window_coverage_permille() == 1000,
+                  "P3: tight 24-token loop saturates the coverage metric");
+            check(!c.content_loop_guard.warmed_up() && !c.content_loop_detected(),
                   "P3: below 1024 content tokens the guard holds off");
         }
         // (d) disabled flag (env off) -> observer is a no-op and nothing is detected
@@ -2195,7 +2238,7 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
             PersistentVerifyController c;
             c.content_anti_loop_enabled = false;
             for (int i = 0; i < 2000; ++i) c.observe_content_token(pat[i % 24]);
-            check(c.content_tokens_seen == 0 && !c.content_loop_detected(),
+            check(c.content_loop_guard.tokens_seen == 0 && !c.content_loop_detected(),
                   "P3: disabled guard neither counts nor detects");
         }
         // (e) env gate: default on; 0/off/false (any case) disable; other values keep it on
@@ -2218,6 +2261,297 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
     }
 }
 
+// B1 (Opus Window #1) window-coverage content guard + B4 marker contract tests.
+static void test_persistent_content_guard_window_coverage_b1_b4() {
+    std::printf("[15/15] test_persistent_content_guard_window_coverage_b1_b4\n");
+
+    int64_t pat24[24];
+    for (int i = 0; i < 24; ++i) pat24[i] = 500 + i; // 24 distinct token ids
+
+    // --- B1: valid structured content must NOT trigger (the old rule cut these) ---
+    // (1) zero matrix: 24 identical rows x 50 tokens (exact period 50), 1200 tokens
+    {
+        PersistentContentLoopGuard g;
+        ThinkLoopDetector old_rule;
+        bool stopped = false;
+        int cov_at_1024 = -1;
+        for (int r = 0; r < 24 && !stopped; ++r) {
+            for (int k = 0; k < 50 && !stopped; ++k) {
+                const int64_t tok = 1 + k; // ids 1..50 per row, all distinct
+                g.push(tok);
+                old_rule.push(tok);
+                if (g.tokens_seen == 1024) {
+                    cov_at_1024 = g.window_coverage_permille();
+                    stopped = g.check("");
+                } else if (g.tokens_seen == 1088 || g.tokens_seen == 1152) {
+                    stopped = g.check("");
+                }
+            }
+        }
+        check(cov_at_1024 >= 0 && cov_at_1024 < 750,
+              "B1: zero-matrix window coverage stays below 75%");
+        check(!stopped, "B1: zero matrix (24 identical rows) does NOT trigger");
+        check(old_rule.is_looping(24, 4, 4, false),
+              "B1: old trailing-n-gram rule WOULD have cut the 24-row zero matrix");
+    }
+    // (2) Markdown table with unique names: 100 rows x 12 tokens, 1200 tokens
+    {
+        PersistentContentLoopGuard g;
+        bool stopped = false;
+        for (int r = 0; r < 100 && !stopped; ++r) {
+            const int64_t row[12] = {200, 201, 1000 + r, 202, 203, 5000 + r,
+                                     204, 205, 206, 207, 208, 209};
+            for (int k = 0; k < 12 && !stopped; ++k) {
+                g.push(row[k]);
+                if (g.tokens_seen == 1024 || g.tokens_seen == 1088 || g.tokens_seen == 1152) {
+                    stopped = g.check("");
+                }
+            }
+        }
+        check(!stopped, "B1: Markdown table with unique names does NOT trigger");
+    }
+    // (3) 12 identical JSON rows: row = 100 tokens (exact period 100), 1200 tokens
+    {
+        PersistentContentLoopGuard g;
+        ThinkLoopDetector old_rule;
+        bool stopped = false;
+        for (int r = 0; r < 12 && !stopped; ++r) {
+            for (int k = 0; k < 100 && !stopped; ++k) {
+                const int64_t tok = 300 + k; // ids 300..399 per row, all distinct
+                g.push(tok);
+                old_rule.push(tok);
+                if (g.tokens_seen == 1024 || g.tokens_seen == 1088 || g.tokens_seen == 1152) {
+                    stopped = g.check("");
+                }
+            }
+        }
+        check(!stopped, "B1: 12 identical JSON rows do NOT trigger");
+        check(old_rule.is_looping(24, 4, 4, false),
+              "B1: old trailing-n-gram rule WOULD have cut the 12 identical JSON rows");
+    }
+    // (4) 40 JSON rows with unique ids: row = 30 tokens, unique token every 6 positions
+    {
+        PersistentContentLoopGuard g;
+        bool stopped = false;
+        for (int r = 0; r < 40 && !stopped; ++r) {
+            for (int k = 0; k < 30 && !stopped; ++k) {
+                const bool unique_pos = (k % 6 == 2);
+                const int64_t tok = unique_pos ? (10000 + r * 100 + k) : (400 + (k % 6));
+                g.push(tok);
+                if (g.tokens_seen == 1024 || g.tokens_seen == 1088 || g.tokens_seen == 1152) {
+                    stopped = g.check("");
+                }
+            }
+        }
+        check(!stopped, "B1: 40 JSON rows with unique ids do NOT trigger");
+    }
+    // (5) 20 similar test functions: 48-token shared header + 48-token unique body
+    {
+        PersistentContentLoopGuard g;
+        ThinkLoopDetector old_rule;
+        bool stopped = false;
+        bool old_rule_would_cut = false;
+        for (int f = 0; f < 20 && !stopped; ++f) {
+            for (int k = 0; k < 96 && !stopped; ++k) {
+                const int64_t tok = (k < 48) ? (500 + k) : (20000 + f * 100 + (k - 48));
+                g.push(tok);
+                old_rule.push(tok);
+                if (g.tokens_seen == 1088) {
+                    old_rule_would_cut = old_rule.is_looping(24, 4, 4, false);
+                }
+                if ((g.tokens_seen % PersistentContentLoopGuard::kCheckEvery) == 0) {
+                    stopped = g.check("");
+                }
+            }
+        }
+        check(old_rule_would_cut,
+              "B1: old trailing-n-gram rule WOULD have cut the boilerplate functions");
+        check(!stopped, "B1: 20 similar test functions (boilerplate) do NOT trigger");
+    }
+
+    // --- B1: actual degenerate loops MUST trigger ---
+    // (6) alternating cue + STUDIO NOTICE echo long stream (cue/notice prong)
+    {
+        const std::string cue = default_persistent_tool_verify_cue();
+        const std::string notice =
+            "[STUDIO NOTICE: Tool budget for this turn is now reached; further tool calls are disabled. Write your complete, grounded final answer now.]";
+        std::string echo;
+        for (int r = 0; r < 6; ++r) { echo += cue; echo += notice; }
+        // simulate run_generation's 2048-char content_tail cap
+        const std::string tail = echo.size() > 2048 ? echo.substr(echo.size() - 2048) : echo;
+
+        PersistentContentLoopGuard g;
+        for (int i = 0; i < 1024; ++i) g.push(70000 + i); // diverse tokens
+        check(g.window_coverage_permille() < 750,
+              "B1: echo stream tokens are diverse (coverage prong alone is blind to it)");
+        check(count_cue_notice_fragment_repeats(tail) >= 4,
+              "B1: cue/notice fragments repeat >=4x in the echo tail");
+        check(g.check(tail),
+              "B1: alternating cue+STUDIO NOTICE echo long stream MUST trigger");
+
+        // negative control: a single quote of the cue is below the 4-repeat threshold
+        PersistentContentLoopGuard g2;
+        for (int i = 0; i < 1024; ++i) g2.push(70000 + i);
+        const std::string quoted = std::string("The instructions say: ") + cue + " I will comply.\n";
+        check(count_cue_notice_fragment_repeats(quoted) < 4,
+              "B1: a single cue quote is below the 4-repeat threshold");
+        check(!g2.check(quoted), "B1: single cue quote does not trigger the guard");
+    }
+    // (7) repeated 24-gram covering >=75% of the window on two consecutive checks
+    {
+        PersistentContentLoopGuard g;
+        for (int i = 0; i < 1024; ++i) g.push(pat24[i % 24]);
+        check(g.window_coverage_permille() >= 750,
+              "B1: back-to-back 24-gram loop covers >=75% of the window");
+        check(!g.check(""), "B1: first high-coverage check alone does not stop (streak=1)");
+        for (int i = 0; i < 64; ++i) g.push(pat24[i % 24]);
+        check(g.check(""), "B1: second consecutive high-coverage check stops (streak=2)");
+    }
+    // (8) streak resets when coverage drops below the threshold
+    {
+        PersistentContentLoopGuard g;
+        for (int i = 0; i < 1024; ++i) g.push(pat24[i % 24]);
+        check(!g.check(""), "B1: streak=1 after first high-coverage check");
+        for (int i = 0; i < 320; ++i) g.push(90000 + i); // diverse content breaks the loop
+        check(g.window_coverage_permille() < 750,
+              "B1: coverage dropped below threshold after diverse content");
+        check(!g.check(""), "B1: sub-threshold check resets the streak (no stop)");
+    }
+    // (9) tool-call-in-progress latch prevents the stop
+    {
+        // control: same tight-loop stream stops without the latch
+        PersistentContentLoopGuard ctrl;
+        for (int i = 0; i < 1024; ++i) ctrl.push(pat24[i % 24]);
+        check(!ctrl.check(""), "B1: control check 1 (streak=1)");
+        for (int i = 0; i < 64; ++i) ctrl.push(pat24[i % 24]);
+        check(ctrl.check(""), "B1: control stream stops at check 2 without tool-call latch");
+
+        PersistentContentLoopGuard g;
+        for (int i = 0; i < 1024 + 128; ++i) g.push(pat24[i % 24]);
+        g.observe_piece("Here is the result:\n[TOOL_CALLS]\n");
+        check(g.tool_call_active, "B1: tool-call marker latches the guard");
+        check(!g.check(""), "B1: tool-call latch suspends the guard (check 1)");
+        check(!g.check(""), "B1: tool-call latch suspends the guard (check 2)");
+
+        // marker split across two pieces still latches (boundary-safe probe)
+        PersistentContentLoopGuard g2;
+        g2.observe_piece("prefix [TOOL_");
+        check(!g2.tool_call_active, "B1: split marker not yet latched");
+        g2.observe_piece("CALLS] args");
+        check(g2.tool_call_active, "B1: marker split across pieces still latches");
+    }
+
+    // --- B1: controller-level integration (cadence simulation like run_generation) ---
+    {
+        PersistentVerifyController c;
+        c.content_anti_loop_enabled = true;
+        bool stopped = false;
+        for (int i = 0; i < 1200 && !stopped; ++i) {
+            c.observe_content_token(pat24[i % 24], "loop ");
+            if ((c.content_loop_guard.tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0) {
+                stopped = c.content_loop_detected("");
+            }
+        }
+        check(stopped && c.content_loop_guard.coverage_streak >= 2,
+              "B1: sustained tight loop stops at the 2nd consecutive check (controller level)");
+    }
+    {
+        PersistentVerifyController c;
+        c.content_anti_loop_enabled = true;
+        bool stopped = false;
+        for (int i = 0; i < 1200 && !stopped; ++i) {
+            c.observe_content_token(pat24[i % 24], (i == 100) ? "[TOOL_CALLS]" : "loop ");
+            if ((c.content_loop_guard.tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0) {
+                stopped = c.content_loop_detected("");
+            }
+        }
+        check(!stopped && c.content_loop_guard.tool_call_active,
+              "B1: tool-call piece suspends the content guard for the rest of the generation");
+    }
+    {
+        PersistentVerifyController c;
+        c.content_anti_loop_enabled = true;
+        for (int i = 0; i < 1024; ++i) c.observe_content_token(70000 + i, "text ");
+        const std::string cue = default_persistent_tool_verify_cue();
+        const std::string notice =
+            "[STUDIO NOTICE: Tool budget for this turn is now reached; further tool calls are disabled. Write your complete, grounded final answer now.]";
+        std::string echo;
+        for (int r = 0; r < 6; ++r) { echo += cue; echo += notice; }
+        check(c.content_loop_detected(echo),
+              "B1: controller-level cue/notice echo prong triggers at window saturation");
+    }
+
+    // --- B4: has_persistent_goal_met_marker exact rule ---
+    {
+        check(!has_persistent_goal_met_marker("Not yet [VERIFIED]"),
+              "B4: 'Not yet [VERIFIED]' is NOT goal_met (negation guard)");
+        check(!has_persistent_goal_met_marker("Not yet [GOAL_MET]"),
+              "B4: 'Not yet [GOAL_MET]' is NOT goal_met (negation guard)");
+        check(has_persistent_goal_met_marker("All checks passed [VERIFIED]"),
+              "B4: [VERIFIED] as last token is goal_met");
+        check(has_persistent_goal_met_marker("All checks passed\n[VERIFIED]\n"),
+              "B4: [VERIFIED] on its own final line is goal_met");
+        check(has_persistent_goal_met_marker("Done\n[GOAL_MET]"),
+              "B4: [GOAL_MET] on its own final line is goal_met");
+        check(has_persistent_goal_met_marker("All verified [VERIFIED].\n"),
+              "B4: trailing punctuation after the marker is trimmed");
+        check(has_persistent_goal_met_marker("All cases checked [verified]!\n"),
+              "B4: case-insensitive marker with trailing '!' is goal_met");
+        check(!has_persistent_goal_met_marker("I will emit [VERIFIED] later once done"),
+              "B4: mid-sentence marker with text after it is NOT goal_met");
+        check(!has_persistent_goal_met_marker(default_persistent_tool_verify_cue()),
+              "B4: full tool-cue echo is NOT goal_met (marker mid-text)");
+        check(!has_persistent_goal_met_marker(default_persistent_continuous_cue()),
+              "B4: full continuous-cue echo is NOT goal_met (marker mid-text)");
+        check(!has_persistent_goal_met_marker(""),
+              "B4: empty text is NOT goal_met");
+    }
+
+    // --- B4: cue-echo check runs BEFORE goal-met at should_intercept level ---
+    {
+        const std::string tool_cue = default_persistent_tool_verify_cue();
+        const auto make_ctrl = [&]() {
+            PersistentVerifyController c;
+            c.continuous = true;
+            c.has_active_tools = true;
+            c.max_checks = 8;
+            c.max_continuous_nudges = 6;
+            c.max_tool_nudges = 3;
+            c.min_headroom = 64;
+            c.think_close_id = 35;
+            c.cue_ids = {201, 202};
+            c.cue_text = tool_cue;
+            return c;
+        };
+
+        // full default tool-cue echo -> cue_echo hard stop (not goal_met)
+        {
+            PersistentVerifyController c = make_ctrl();
+            c.observe_think_token(1000, tool_cue, 34);
+            check(c.think_tail_echoes_cue(), "B4: full tool-cue echo detected");
+            check(!has_persistent_goal_met_marker(c.think_tail),
+                  "B4: full tool-cue echo has NO tail goal marker (marker is mid-text)");
+            const bool intercepted = c.should_intercept(true, 35, 8192);
+            check(!intercepted && c.disabled_for_turn && c.stop_reason == "cue_echo",
+                  "B4: full default tool-cue echo -> stop_reason cue_echo (not goal_met)");
+        }
+        // compliant tail -> goal_met still works
+        {
+            PersistentVerifyController c = make_ctrl();
+            c.observe_think_token(1000, "All numbers verified [VERIFIED]\n", 34);
+            check(!c.should_intercept(true, 35, 8192) && c.stop_reason == "goal_met",
+                  "B4: compliant trailing [VERIFIED] still reports goal_met");
+        }
+        // "Not yet [VERIFIED]" -> NOT goal_met -> verification continues
+        {
+            PersistentVerifyController c = make_ctrl();
+            c.observe_think_token(1000, "Not yet [VERIFIED]", 34);
+            check(c.should_intercept(true, 35, 8192),
+                  "B4: 'Not yet [VERIFIED]' does not skip verification (still intercepts)");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2236,6 +2570,7 @@ int main() {
     test_persistent_loop_and_close_think_guards();
     test_session_slots_p2c_http_integration();
     test_persistent_budget_notice_cue_echo_content_guard();
+    test_persistent_content_guard_window_coverage_b1_b4();
     std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

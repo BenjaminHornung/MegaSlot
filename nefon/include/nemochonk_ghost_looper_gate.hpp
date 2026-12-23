@@ -2494,6 +2494,9 @@ inline Stage1Decision GhostGenerateGate::evaluate_stage1_logits(
 // Feed external observations via observe_external() / observe_user_text() /
 // observe_tool_output(); observe_decode_self_generated() is a strict counted
 // no-op. Empirical session-level power: 87% Turn 1, 100% Turn 3, 3.7% FPR.
+// Opus Window #1 P2 (C2): update()/update_log_lr() are PRIVATE —
+// observe_external() (with an explicit VilleObservationSource) is the only
+// public route that can move E_t, so no caller can bypass the source check.
 //
 // Input safety: any non-finite (NaN / +-inf) or negative lr_t is clamped to
 // 1.0 (exact safe no-op) and counted in invalid_lr_count().
@@ -2616,16 +2619,41 @@ public:
     // Start a fresh e-process epoch at a regime boundary while keeping
     // cumulative counters (steps_, trigger_count_, invalid_lr_count_,
     // rejected_self_generated_updates_).
+    //
+    // TYPE-I BUDGET NOTE (Opus Window #1 P2, C1): reset_epoch() starts a NEW
+    // epoch and therefore spends a FRESH 5% Type-I budget per epoch — the
+    // anytime-valid bound P(ever trigger | H0) <= 1/threshold holds PER EPOCH,
+    // not across the whole session. Over N epochs the session-level false-
+    // trigger rate can grow up to 1 - (1 - 1/threshold)^N. Callers that need
+    // a single session-level bound must not reset epochs (use
+    // decay_on_regime_boundary() tempering instead, which never raises E and
+    // preserves the supermartingale property across boundaries), or must
+    // Bonferroni-split alpha across epochs themselves.
     void reset_epoch() noexcept {
         e_value_ = 1.0;
         log_e_value_ = 0.0;
         flags_ = 0;
     }
 
-    // Jensen-valid regime-boundary power tempering: E <- E^lambda for
-    // lambda in [0, 1]. Because x -> x^lambda is concave on [0, inf),
-    // E_H0[E^lambda] <= (E_H0[E])^lambda <= 1 still holds!
-    // lambda == 0.0 performs an exact epoch reset to E = 1.0.
+    // Regime-boundary power tempering: E <- min(E, E^lambda) for lambda in
+    // [0, 1].
+    //
+    // Opus Window #1 P2 (C1): plain E <- E^lambda tempering RAISES E whenever
+    // E < 1 (e.g. E = 0.01, lambda = 0.5 -> 0.1; E = 0 -> exp(lambda*log_e) > 0
+    // in log space), so across regime boundaries the process is no longer a
+    // supermartingale — simulated H0 false-trigger rates of 10.3% / 25.8% vs
+    // the 5% bound for 50x5 / 200x2 epoch cycles. The fix tempers with
+    // min(E, E^lambda): in log space
+    //     log(E_new) = min(log E, lambda * log E) <= log E,
+    // so decay can only ever LOWER E (never raise it, not even by 1 ULP of
+    // exp/log roundtrip). min(E, E^lambda) <= E pointwise, hence the stitched
+    // process remains a nonnegative supermartingale under H0 and Ville's
+    // bound P(sup_t E_t >= threshold) <= 1/threshold holds across boundaries.
+    // For E >= 1 this is identical to the old E^lambda tempering; for E < 1
+    // (including the absorbing E == 0 state) it is an exact no-op.
+    //
+    // lambda == 0.0 performs an exact epoch reset to E = 1.0 (reset_epoch() —
+    // see the fresh-per-epoch Type-I budget note there).
     // lambda == 1.0 is an exact no-op.
     void decay_on_regime_boundary(double exponent_lambda = 0.5) noexcept {
         const double lam = std::isfinite(exponent_lambda)
@@ -2639,21 +2667,36 @@ public:
             return;
         }
         if (!std::isfinite(log_e_value_)) {
-            e_value_ = std::clamp(0.0, min_e_value_, max_e_value_);
+            // Absorbing zero state (E == 0, log E == -inf): 0^lam == 0 and
+            // min(0, 0) == 0, so decay is an exact no-op here and can never
+            // raise E out of the zero state.
+            e_value_ = std::min(e_value_, max_e_value_);
             log_e_value_ = (e_value_ > 0.0)
                                ? std::log(e_value_)
                                : -std::numeric_limits<double>::infinity();
         } else {
-            const double next_log = lam * log_e_value_;
-            log_e_value_ = next_log;
+            const double old_e = e_value_;
+            const double old_log = log_e_value_;
+            // Log-space min: log(E_new) = min(log E, lam * log E) <= log E.
+            const double next_log = std::min(old_log, lam * old_log);
             const double raw_e =
                 (next_log > -745.0) ? std::exp(next_log) : 0.0;
-            e_value_ = std::clamp(raw_e, min_e_value_, max_e_value_);
-            if (e_value_ == max_e_value_) {
-                log_e_value_ = std::log(max_e_value_);
-            } else if (min_e_value_ > 0.0 && e_value_ == min_e_value_) {
-                log_e_value_ = std::log(min_e_value_);
+            double new_e = std::clamp(raw_e, min_e_value_, max_e_value_);
+            if (new_e > old_e) {
+                new_e = old_e;  // hard guarantee: decay never raises E
             }
+            double new_log = next_log;
+            if (new_e == max_e_value_) {
+                new_log = std::log(max_e_value_);
+            } else if (min_e_value_ > 0.0 && new_e == min_e_value_ &&
+                       next_log > std::log(min_e_value_)) {
+                new_log = std::log(min_e_value_);
+            }
+            if (new_log > old_log) {
+                new_log = old_log;  // never raise log E either
+            }
+            e_value_ = new_e;
+            log_e_value_ = new_log;
         }
         if (e_value_ >= threshold_) {
             flags_ |= kFlagTriggered;
@@ -2683,12 +2726,15 @@ public:
         }
     }
 
-    // Update with likelihood ratio lr_t (requiring E[lr_t | H0] <= 1).
+private:
+    // INTERNAL raw likelihood-ratio update (Opus Window #1 P2, C2): PRIVATE
+    // since the source-check audit — the ONLY public update route is
+    // observe_external() / observe_user_text() / observe_tool_output(), which
+    // enforce the VilleObservationSource check required by the Opus Packet #8
+    // session-level contract (external observations only; decode-time
+    // self-generated tokens carry zero power: E[log lr] = -KL <= 0).
+    // Updates with likelihood ratio lr_t (requiring E[lr_t | H0] <= 1).
     // Any non-finite (NaN, +-inf) or negative lr_t is clamped to 1.0 safe no-op!
-    // SESSION-LEVEL external observations only (Opus Packet #8) — NEVER feed
-    // decode-time self-generated tokens (zero power: E[log lr] = -KL <= 0);
-    // route observations through observe_external() with an explicit
-    // VilleObservationSource instead.
     template <typename T>
     VilleGateDecision update(T lr_raw) noexcept {
         static_assert(std::is_floating_point_v<T>);
@@ -2761,9 +2807,9 @@ public:
         return dec;
     }
 
-    // Convenience log-likelihood-ratio update (NaN / +inf -> 1.0 safe no-op).
-    // SESSION-LEVEL external observations only (Opus Packet #8) — NEVER feed
-    // decode-time self-generated tokens; use observe_external() instead.
+    // INTERNAL convenience log-likelihood-ratio update (NaN / +inf -> 1.0
+    // safe no-op). PRIVATE (Opus Window #1 P2, C2): external callers must go
+    // through observe_external() with an explicit VilleObservationSource.
     template <typename T>
     VilleGateDecision update_log_lr(T log_lr_raw) noexcept {
         static_assert(std::is_floating_point_v<T>);
@@ -2774,6 +2820,7 @@ public:
         return update(safe_lr_from_log_lr(llr));
     }
 
+public:
     // Session-level external-observation update (Opus Packet #8).
     // Applies update_log_lr(log_lr) ONLY for external sources (user text /
     // tool output). Decode-time self-generated tokens — and any unknown
@@ -2997,16 +3044,53 @@ inline double clamp_site_delta_vector(
 //     clamp instead reserves an equal share of the remaining compound-gain
 //     budget for each hard block at or after the current one:
 //       remaining = #{hard blocks >= block_idx}  (17->4, 22->3, 27->2, 32->1)
-//       lim = min(kSafePerSiteDeltaClamp,
+//       lim_pos = min(kSafePerSiteDeltaClamp,
 //                 (kDefaultMaxTotalCompoundGain / M_cur)^(1/remaining) - 1) >= 0
 //     applied float-rounding-safe (nextafter) so that
-//     M_cur * (1 + lim)^remaining <= 1.25 strictly. With saturating positive
+//     M_cur * (1 + lim_pos)^remaining <= 1.25 strictly. With saturating positive
 //     inputs all 4 hard blocks receive the SAME limit (~5.7%), so block 32 is
 //     never starved. Invariant: for ANY input sequence (huge / negative /
 //     NaN / Inf / out-of-order / repeated indices), 0 < M_cur <= 1.25 always.
 //     Zero-heap, trivially copyable state for bit-exact rollback.
+//
+//     Opus Window #1 P2 (C3) semantics:
+//     - POSITIVE vs NEGATIVE deltas are clamped asymmetrically:
+//       delta in [-lim_neg, +lim_pos] with lim_pos from the remaining
+//       headroom above (0 at the cap) and lim_neg = kSafePerSiteDeltaClamp
+//       (negative deltas SHRINK the product, so they stay allowed even at
+//       M_cur == 1.25 where lim_pos == 0; the old symmetric clamp wrongly
+//       zeroed them at the cap). The absolute gain floor -0.9999 still
+//       guarantees M_cur > 0.
+//     - INVALID M_cur (NaN / <= 0 / > cap) is treated as EXHAUSTED
+//       (M_cur = max_total), never reset to 1.0 — the old fallback handed
+//       back the full budget on corrupted state.
+//     - STATE LIFETIME: M_cur accumulates over the hard blocks of ONE
+//       forward pass. Call reset_for_new_forward_pass() at the start of each
+//       new forward pass; without it a saturated previous pass starves the
+//       next one (2nd pass allows only ~0.00035/block, 3rd pass 0).
+//     - NON-HARD BLOCKS: the +/-3% cap is PER BLOCK and is NOT compounded
+//       into M_cur (Packet #8 spec keeps M_cur <= 1.25 over the hard blocks
+//       only). 24 non-hard blocks at +3% would compound to 1.03^24 = 2.03x —
+//       callers must bound the non-hard block count or track that compound
+//       separately (see nonhard_compound_gain()).
 // ============================================================================
 inline constexpr float kNonHardBlockDeltaCap = 0.03f;
+
+// Compound gain of n non-hard blocks each at +kNonHardBlockDeltaCap — NOT
+// tracked inside M_cur (see the 7b header). 1.03^24 = 2.03x, so at most
+// floor(log(1.25)/log(1.03)) = 7 non-hard blocks at +3% stay within a 1.25
+// total budget if the caller wants them covered by the same cap.
+inline double nonhard_compound_gain(
+    uint32_t n_blocks,
+    double per_block_delta = static_cast<double>(kNonHardBlockDeltaCap)) noexcept {
+    if (!std::isfinite(per_block_delta) || per_block_delta <= -1.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (n_blocks == 0) {
+        return 1.0;
+    }
+    return std::pow(1.0 + per_block_delta, static_cast<double>(n_blocks));
+}
 
 struct RunningProductClampState {
     double m_cur = 1.0;  // cumulative compound gain over hard blocks
@@ -3022,6 +3106,15 @@ struct RunningProductClampState {
 };
 
 static_assert(std::is_trivially_copyable_v<RunningProductClampState>);
+
+// One reset per forward pass (Opus Window #1 P2, C3): clears M_cur to 1.0
+// and hard_blocks_applied to 0 so a saturated previous forward pass cannot
+// starve the next one (without it, a 2nd saturated pass allows only
+// ~0.00035/block and a 3rd pass 0).
+inline void reset_running_product_clamp_for_new_forward_pass(
+    RunningProductClampState& st) noexcept {
+    st = RunningProductClampState{};
+}
 
 namespace detail {
 
@@ -3048,14 +3141,22 @@ inline uint32_t remaining_hard_blocks(uint32_t block_idx) noexcept {
 
 }  // namespace detail
 
-// Symmetric running-product clamp for one block's per-site delta (Opus Packet #8).
+// Running-product clamp for one block's per-site delta (Opus Packet #8,
+// tightened by Opus Window #1 P2 C3 — see the 7b header for full semantics).
 //
 // Non-hard block: delta is symmetrically clamped to
-// [-kNonHardBlockDeltaCap, +kNonHardBlockDeltaCap] (3%) and the state is left
-// unchanged. Hard block {17, 22, 27, 32}: the equal-share limit lim (see the
-// 7b header) is derived from the current M_cur, delta is symmetrically
-// clamped to [-lim, +lim], then M_cur *= (1 + clamped) with M_cur floored
-// strictly above 0 and capped at kDefaultMaxTotalCompoundGain, and
+// [-kNonHardBlockDeltaCap, +kNonHardBlockDeltaCap] (3%, PER BLOCK — not
+// compounded into M_cur) and the state is left unchanged.
+// Hard block {17, 22, 27, 32}: delta is clamped to [-lim_neg, +lim_pos]
+//   - lim_pos: equal-share positive headroom from the current M_cur
+//     (0 when M_cur >= cap), float-rounding-safe via nextafter;
+//   - lim_neg = kSafePerSiteDeltaClamp: negative deltas shrink the product,
+//     so they remain allowed even at the cap (C3: the old symmetric clamp
+//     wrongly zeroed them there).
+// Invalid M_cur (NaN / <= 0 / > cap) is treated as EXHAUSTED (m = max_total;
+// C3: the old code reset it to 1.0 and handed back the full budget).
+// Then M_cur *= (1 + clamped) with M_cur floored strictly above 0 (absolute
+// gain floor -0.9999) and capped at kDefaultMaxTotalCompoundGain, and
 // hard_blocks_applied is incremented. Non-finite delta clamps to 0.
 // Returns the clamped delta actually applied.
 inline float apply_running_product_clamp(RunningProductClampState& st,
@@ -3068,34 +3169,42 @@ inline float apply_running_product_clamp(RunningProductClampState& st,
 
     const uint32_t remaining = detail::remaining_hard_blocks(block_idx);
     const double max_total = static_cast<double>(kDefaultMaxTotalCompoundGain);
-    const double m =
-        (std::isfinite(st.m_cur) && st.m_cur > 0.0) ? st.m_cur : 1.0;
-    double lim_d = 0.0;
+    // C3a: invalid M_cur (NaN / <= 0) or M_cur above the cap must NOT hand
+    // back budget — treat the state as exhausted (m = max_total) instead of
+    // the old fallback m = 1.0.
+    const double m = (std::isfinite(st.m_cur) && st.m_cur > 0.0)
+                         ? std::min(st.m_cur, max_total)
+                         : max_total;
+    double lim_pos_d = 0.0;
     if (remaining > 0 && m < max_total) {
         const double share = std::expm1(std::log(max_total / m) /
                                         static_cast<double>(remaining));
-        lim_d = std::min(static_cast<double>(kSafePerSiteDeltaClamp), share);
+        lim_pos_d = std::min(static_cast<double>(kSafePerSiteDeltaClamp), share);
     }
-    if (!std::isfinite(lim_d) || lim_d < 0.0) {
-        lim_d = 0.0;
+    if (!std::isfinite(lim_pos_d) || lim_pos_d < 0.0) {
+        lim_pos_d = 0.0;
     }
-    float lim = static_cast<float>(lim_d);
-    // Float-rounding-safe: guarantee M_cur * (1 + lim)^remaining <= max_total
-    // strictly (bounded nextafter walk; double->float rounding overshoots by
-    // at most a couple of ULPs).
+    float lim_pos = static_cast<float>(lim_pos_d);
+    // Float-rounding-safe: guarantee M_cur * (1 + lim_pos)^remaining <=
+    // max_total strictly (bounded nextafter walk; double->float rounding
+    // overshoots by at most a couple of ULPs).
     for (int i = 0;
-         i < 8 && lim > 0.0f &&
-         m * std::pow(1.0 + static_cast<double>(lim),
+         i < 8 && lim_pos > 0.0f &&
+         m * std::pow(1.0 + static_cast<double>(lim_pos),
                       static_cast<double>(remaining)) > max_total;
          ++i) {
-        lim = std::nextafter(lim, 0.0f);
+        lim_pos = std::nextafter(lim_pos, 0.0f);
     }
+    // C3b: negative deltas shrink the product, so they are bounded by the
+    // constant per-site safe clamp (not by the positive headroom) and stay
+    // allowed even at M_cur == cap where lim_pos == 0.
+    const float lim_neg = kSafePerSiteDeltaClamp;
 
-    const float clamped = std::clamp(d, -lim, lim);
+    const float clamped = std::clamp(d, -lim_neg, lim_pos);
     const double gain = std::max(static_cast<double>(clamped), -0.9999);
     double next = m * (1.0 + gain);
     if (std::isnan(next)) {
-        next = 1.0;
+        next = max_total;  // corrupted state stays exhausted, never resets
     } else if (next == std::numeric_limits<double>::infinity()) {
         next = max_total;
     }
@@ -3108,6 +3217,9 @@ inline float apply_running_product_clamp(RunningProductClampState& st,
 }
 
 // Zero-heap owner wrapper around RunningProductClampState (Opus Packet #8).
+// State lifetime (Opus Window #1 P2, C3): M_cur accumulates over the hard
+// blocks of ONE forward pass — call reset_for_new_forward_pass() at the
+// start of every new forward pass.
 class RunningProductClamp {
 public:
     RunningProductClamp() noexcept = default;
@@ -3123,6 +3235,13 @@ public:
     const RunningProductClampState& state() const noexcept { return state_; }
 
     void reset() noexcept { state_ = RunningProductClampState{}; }
+
+    // Opus Window #1 P2 (C3): one reset per forward pass. Without it a
+    // saturated previous pass starves the next (2nd pass ~0.00035/block,
+    // 3rd pass 0).
+    void reset_for_new_forward_pass() noexcept {
+        reset_running_product_clamp_for_new_forward_pass(state_);
+    }
 
     bool operator==(const RunningProductClamp& other) const noexcept {
         return state_ == other.state_;
@@ -3216,17 +3335,32 @@ public:
 
     // Canonical single-step state transition shared identically by both
     // M=1 sequential execution and M>1 speculative wave execution.
+    //
+    // Opus Window #1 P2 (C2): the Ville update is routed through
+    // observe_external(log(lr_t), source) — VilleEValueGate::update() is
+    // private, so every E_t mutation now carries an explicit
+    // VilleObservationSource instead of bypassing the source check.
+    // Default kUserText treats the step as an external observation (a
+    // speculative rollback snapshot replays an external observation step);
+    // callers processing self-generated decode tokens MUST pass
+    // kDecodeSelfGenerated, which is a strict counted no-op on E_t.
+    // std::log(lr_t) maps non-positive lr_t to NaN / -inf, which
+    // observe_external sanitizes identically to the old direct update() call
+    // (negative / NaN -> 1.0 safe no-op; zero -> absorbing E = 0); positive
+    // finite lr_t round-trips through exp(log(lr_t)) within 1 ULP.
     template <typename T>
     static SpecStepResult apply_step(SpecGateState& state,
                                      const T* log_p_target, size_t n_experts,
-                                     double lr_t) noexcept {
+                                     double lr_t,
+                                     VilleObservationSource source =
+                                         VilleObservationSource::kUserText) noexcept {
         static_assert(std::is_floating_point_v<T>);
         SpecStepResult res{};
         res.ok = true;
         if (log_p_target != nullptr && n_experts > 0) {
             res.mixture_updated = state.mixture.update(log_p_target, n_experts);
         }
-        res.ville = state.ville_gate.update(lr_t);
+        res.ville = state.ville_gate.observe_external(std::log(lr_t), source);
         ++state.step_counter;
         return res;
     }
@@ -3234,12 +3368,14 @@ public:
     // M=1 sequential step directly on committed state (requires no active wave).
     template <typename T>
     SpecStepResult step_committed(const T* log_p_target, size_t n_experts,
-                                  double lr_t) noexcept {
+                                  double lr_t,
+                                  VilleObservationSource source =
+                                      VilleObservationSource::kUserText) noexcept {
         if (wave_active_) {
             return SpecStepResult{};
         }
         SpecStepResult res =
-            apply_step(committed_state_, log_p_target, n_experts, lr_t);
+            apply_step(committed_state_, log_p_target, n_experts, lr_t, source);
         working_state_ = committed_state_;
         res.spec_depth = 0;
         return res;
@@ -3247,12 +3383,17 @@ public:
 
     template <typename T, size_t N>
     SpecStepResult step_committed(const std::array<T, N>& log_p_target,
-                                  double lr_t) noexcept {
-        return step_committed(log_p_target.data(), N, lr_t);
+                                  double lr_t,
+                                  VilleObservationSource source =
+                                      VilleObservationSource::kUserText) noexcept {
+        return step_committed(log_p_target.data(), N, lr_t, source);
     }
 
-    SpecStepResult step_committed_lr_only(double lr_t) noexcept {
-        return step_committed(static_cast<const double*>(nullptr), 0, lr_t);
+    SpecStepResult step_committed_lr_only(
+        double lr_t, VilleObservationSource source =
+                         VilleObservationSource::kUserText) noexcept {
+        return step_committed(static_cast<const double*>(nullptr), 0, lr_t,
+                              source);
     }
 
     // Begin a speculative wave (snapshots committed state at depth 0).
@@ -3270,14 +3411,19 @@ public:
 
     // Advance one speculative token inside the active wave and snapshot
     // the resulting state at snapshots_[spec_depth_ + 1].
+    // `source` is forwarded to apply_step (see the C2 note there): pass
+    // kDecodeSelfGenerated for self-generated draft tokens so they never
+    // move the session-level Ville E-value.
     template <typename T>
     SpecStepResult step_spec(const T* log_p_target, size_t n_experts,
-                             double lr_t) noexcept {
+                             double lr_t,
+                             VilleObservationSource source =
+                                 VilleObservationSource::kUserText) noexcept {
         if (!wave_active_ || spec_depth_ >= L) {
             return SpecStepResult{};
         }
         SpecStepResult res =
-            apply_step(working_state_, log_p_target, n_experts, lr_t);
+            apply_step(working_state_, log_p_target, n_experts, lr_t, source);
         ++spec_depth_;
         snapshots_[spec_depth_] = working_state_;
         res.spec_depth = spec_depth_;
@@ -3286,12 +3432,16 @@ public:
 
     template <typename T, size_t N>
     SpecStepResult step_spec(const std::array<T, N>& log_p_target,
-                             double lr_t) noexcept {
-        return step_spec(log_p_target.data(), N, lr_t);
+                             double lr_t,
+                             VilleObservationSource source =
+                                 VilleObservationSource::kUserText) noexcept {
+        return step_spec(log_p_target.data(), N, lr_t, source);
     }
 
-    SpecStepResult step_spec_lr_only(double lr_t) noexcept {
-        return step_spec(static_cast<const double*>(nullptr), 0, lr_t);
+    SpecStepResult step_spec_lr_only(
+        double lr_t, VilleObservationSource source =
+                         VilleObservationSource::kUserText) noexcept {
+        return step_spec(static_cast<const double*>(nullptr), 0, lr_t, source);
     }
 
     // Commit exactly n_acc in [0..spec_depth_] accepted speculative steps,

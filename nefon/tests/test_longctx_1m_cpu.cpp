@@ -9,6 +9,7 @@
 
 #include "nemochonk_1m_safety.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -653,6 +654,228 @@ static void test_plan_prefix_capture_guard() {
           "guard 2.5 blocks -> floors to 2/2");
 }
 
+// ============================================================================
+// prefix_capture_block_within_cap / select_prefix_capture_blocks (Audit A1a)
+// ============================================================================
+static void test_select_prefix_capture_blocks() {
+    // guard: 4000 B budget / 1000 B blocks = 4 blocks, disk spill OFF -> truncate on
+    const auto guard_cap4 = hs::plan_prefix_capture_guard(4000, 1000, false);
+    check(guard_cap4.max_ram_blocks == 4 && guard_cap4.truncate_to_ram_cap,
+          "A1 guard cap4 spill=off -> 4 blocks, truncate on");
+    // same budget with disk spill ON -> no truncation
+    const auto guard_spill = hs::plan_prefix_capture_guard(4000, 1000, true);
+    check(guard_spill.max_ram_blocks == 4 && !guard_spill.truncate_to_ram_cap,
+          "A1 guard cap4 spill=on -> 4 blocks, no truncate");
+
+    // (a) max_ram_blocks=4, candidates {0,1,2,3,4,5} -> keeps {0,1,2,3}
+    const std::vector<int> cands{0, 1, 2, 3, 4, 5};
+    const auto sel = hs::select_prefix_capture_blocks(cands, guard_cap4);
+    check(sel == std::vector<int>({0, 1, 2, 3}), "A1 cap4 keeps chain positions {0,1,2,3}");
+
+    // non-truncating (disk spill on) -> keeps all
+    const auto sel_spill = hs::select_prefix_capture_blocks(cands, guard_spill);
+    check(sel_spill == cands, "A1 spill=on keeps all candidates");
+
+    // max_ram_blocks=0 -> none
+    const auto guard_cap0 = hs::plan_prefix_capture_guard(0, 1000, false);
+    check(guard_cap0.max_ram_blocks == 0 && guard_cap0.truncate_to_ram_cap,
+          "A1 guard cap0 -> truncate on");
+    check(hs::select_prefix_capture_blocks(cands, guard_cap0).empty(),
+          "A1 cap0 selects none");
+
+    // negative/unsorted inputs handled deterministically (input order preserved)
+    const std::vector<int> messy{5, -1, 2, 0, 4, 1, 3, -7};
+    check(hs::select_prefix_capture_blocks(messy, guard_cap4) == std::vector<int>({2, 0, 1, 3}),
+          "A1 unsorted/negative deterministic -> {2,0,1,3}");
+    check(hs::select_prefix_capture_blocks(messy, guard_spill) == messy,
+          "A1 spill=on keeps unsorted/negative as-is");
+
+    // predicate spot checks
+    check(hs::prefix_capture_block_within_cap(0, guard_cap4), "A1 pred b=0 kept");
+    check(hs::prefix_capture_block_within_cap(3, guard_cap4), "A1 pred b=3 kept");
+    check(!hs::prefix_capture_block_within_cap(4, guard_cap4), "A1 pred b=4 dropped");
+    check(!hs::prefix_capture_block_within_cap(-1, guard_cap4), "A1 pred b=-1 dropped");
+    check(hs::prefix_capture_block_within_cap(4, guard_spill), "A1 pred spill=on keeps b=4");
+    check(hs::prefix_capture_block_within_cap(-1, guard_spill), "A1 pred spill=on keeps b=-1");
+
+    // empty input -> empty output
+    check(hs::select_prefix_capture_blocks({}, guard_cap4).empty(),
+          "A1 empty candidates -> empty");
+}
+
+// ============================================================================
+// Audit A1b: full-ring stall simulation (why the position-based cut fixes it)
+// ============================================================================
+static void test_prefix_capture_full_ring_sim() {
+    // Ring capacity 4 blocks (4000 B / 1000 B), disk spill OFF (default path:
+    // truncate_to_ram_cap ON). Ring is FULL: 4 foreign blocks from other sessions
+    // (none of their hashes match the new chain's hashes).
+    const auto guard = hs::plan_prefix_capture_guard(4000, 1000, false);
+    const size_t ring_size = 4; // == max_ram_blocks, all foreign
+    check(ring_size == guard.max_ram_blocks, "A1b ring full (size == max_ram_blocks)");
+
+    // New chat chain blocks [0..5], all missing from the ring.
+    std::vector<int> chain;
+    for (int b = 0; b < 6; ++b) chain.push_back(b);
+
+    // OLD room-based cut: room = max_ram_blocks - ring_size = 0 -> need_save emptied
+    // -> capture loop never runs -> evict_prefix_kv_if_needed never reached -> stall.
+    const size_t old_room = (guard.max_ram_blocks > ring_size)
+        ? (guard.max_ram_blocks - ring_size) : 0u;
+    check(old_room == 0, "A1b old room-based cut yields room==0 (the stall)");
+    std::vector<int> old_need_save = chain;
+    if (old_need_save.size() > old_room) old_need_save.resize(old_room);
+    check(old_need_save.empty(), "A1b old logic selects nothing -> capture stalls");
+
+    // NEW position-based cut: keep chain positions < max_ram_blocks -> non-empty, so
+    // the capture loop runs and evict_prefix_kv_if_needed LRU-evicts the foreign
+    // blocks at insert time; the new chain's leading blocks get saved.
+    const auto selected = hs::select_prefix_capture_blocks(chain, guard);
+    check(!selected.empty(), "A1b new logic selects non-empty candidates (stall fixed)");
+    check(selected == std::vector<int>({0, 1, 2, 3}),
+          "A1b new logic keeps leading blocks {0,1,2,3}");
+    bool all_within_cap = true;
+    for (int b : selected) {
+        if (b < 0 || static_cast<size_t>(b) >= guard.max_ram_blocks) all_within_cap = false;
+    }
+    check(all_within_cap, "A1b all selected positions < max_ram_blocks");
+    // The selected leading blocks fit in the ring once foreign blocks are evicted:
+    // selected.size() <= max_ram_blocks, so LRU eviction of the 4 foreign blocks
+    // makes room for all of them (the insert loop evicts before each insert).
+    check(selected.size() <= guard.max_ram_blocks,
+          "A1b selected fit after LRU eviction of foreign blocks");
+
+    // Partially-full ring (2 foreign of cap 4): old logic kept only room=2 blocks
+    // ({0,1}); new logic keeps the full leading prefix {0,1,2,3}.
+    const size_t ring_partial = 2;
+    const size_t old_room2 = guard.max_ram_blocks - ring_partial;
+    check(old_room2 == 2, "A1b partial ring old room == 2");
+    const auto selected2 = hs::select_prefix_capture_blocks(chain, guard);
+    check(selected2.size() == 4,
+          "A1b partial ring new logic keeps 4 leading blocks (old kept 2)");
+}
+
+// ============================================================================
+// dsa_alpha_regime_bit (Audit A2: per-head alpha graph-key regime bit)
+// ============================================================================
+static void test_dsa_alpha_regime_bit() {
+    const int N0 = 262144; // kPerHeadAlphaDefaultN0
+
+    // bit is 0 when alpha is off, for any length
+    check(hs::dsa_alpha_regime_bit(false, 0, 1, N0) == 0, "A2 alpha bit off @past=0");
+    check(hs::dsa_alpha_regime_bit(false, N0, 1, N0) == 0, "A2 alpha bit off @boundary");
+    check(hs::dsa_alpha_regime_bit(false, N0 + 1, 1, N0) == 0, "A2 alpha bit off above boundary");
+    check(hs::dsa_alpha_regime_bit(false, 8388608, 8, N0) == 0, "A2 alpha bit off @8M");
+
+    // with alpha on: 0 at past_len+M <= N0, set at > N0 (boundary exact)
+    check(hs::dsa_alpha_regime_bit(true, 0, 1, N0) == 0, "A2 alpha on @past=0 -> 0");
+    check(hs::dsa_alpha_regime_bit(true, N0 - 1, 1, N0) == 0,
+          "A2 alpha on total==N0 -> 0 (boundary 262144 exactly)");
+    check(hs::dsa_alpha_regime_bit(true, N0, 1, N0) == hs::kDsaAlphaRegimeBit,
+          "A2 alpha on total==N0+1 -> set (262145)");
+    check(hs::dsa_alpha_regime_bit(true, N0 - 4, 4, N0) == 0, "A2 alpha on M=4 total==N0 -> 0");
+    check(hs::dsa_alpha_regime_bit(true, N0 - 3, 4, N0) == hs::kDsaAlphaRegimeBit,
+          "A2 alpha on M=4 total==N0+1 -> set");
+    check(hs::dsa_alpha_regime_bit(true, 8388608, 1, N0) == hs::kDsaAlphaRegimeBit,
+          "A2 alpha on @8M -> set");
+
+    // M=1 keys must pass m=1 (past_len+1): same past_len, different m -> different bit
+    check(hs::dsa_alpha_regime_bit(true, N0 - 1, 1, N0) == 0, "A2 m=1 below boundary -> 0");
+    check(hs::dsa_alpha_regime_bit(true, N0 - 1, 2, N0) == hs::kDsaAlphaRegimeBit,
+          "A2 m=2 crosses boundary -> set");
+
+    // custom n0
+    check(hs::dsa_alpha_regime_bit(true, 49, 1, 50) == 0, "A2 custom n0 boundary -> 0");
+    check(hs::dsa_alpha_regime_bit(true, 50, 1, 50) == hs::kDsaAlphaRegimeBit,
+          "A2 custom n0 above -> set");
+
+    // degenerate inputs deterministic (int64 math, no overflow)
+    check(hs::dsa_alpha_regime_bit(true, -5, 1, N0) == 0, "A2 negative past -> 0");
+    check(hs::dsa_alpha_regime_bit(true, 0, 0, 0) == 0, "A2 total==n0==0 -> 0");
+    check(hs::dsa_alpha_regime_bit(true, 1, 0, 0) == hs::kDsaAlphaRegimeBit,
+          "A2 n0=0 total=1 -> set");
+
+    // bit 21 is disjoint from every bit used by the three graph keys
+    const int used_bits = 0b11 | (64 << 4) | (2 << 12) | (1 << 14) | (1 << 20);
+    check((hs::kDsaAlphaRegimeBit & used_bits) == 0, "A2 bit 21 disjoint from key bits");
+    check(hs::kDsaAlphaRegimeBit == (1 << 21), "A2 alpha regime bit == 1<<21");
+
+    // key differs across the boundary only with alpha on; identical with alpha off
+    const int base_key = 2 | (64 << 4) | (1 << 20); // sparse+hist11, splits=64, pb64
+    const int key_below_off = base_key | hs::dsa_alpha_regime_bit(false, N0 - 1, 1, N0);
+    const int key_above_off = base_key | hs::dsa_alpha_regime_bit(false, N0, 1, N0);
+    check(key_below_off == key_above_off, "A2 key identical across boundary when alpha off");
+    const int key_below_on = base_key | hs::dsa_alpha_regime_bit(true, N0 - 1, 1, N0);
+    const int key_above_on = base_key | hs::dsa_alpha_regime_bit(true, N0, 1, N0);
+    check(key_below_on != key_above_on, "A2 key differs across boundary when alpha on");
+    check(key_below_on == base_key && key_above_on == (base_key | hs::kDsaAlphaRegimeBit),
+          "A2 key boundary values exact (below=base, above=base|bit)");
+}
+
+// ============================================================================
+// apply_layernorm_f32_host (Audit A4: host mirror of the indexer-K LayerNorm)
+// ============================================================================
+static bool near_f(float a, float b, float tol) {
+    return std::fabs(a - b) <= tol;
+}
+
+static void test_apply_layernorm_f32_host() {
+    // Hand-computed: row {1,2,3,4}, eps=0, no w/b ->
+    // mean=2.5, var=1.25, inv_std=1/sqrt(1.25), y=(x-mean)*inv_std
+    {
+        std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f};
+        hs::apply_layernorm_f32_host(x.data(), 1, 4, nullptr, nullptr, 0.0f);
+        const float inv = 1.0f / std::sqrt(1.25f);
+        check(near_f(x[0], -1.5f * inv, 1e-6f), "A4 LN y0 == -1.5/sqrt(1.25)");
+        check(near_f(x[1], -0.5f * inv, 1e-6f), "A4 LN y1 == -0.5/sqrt(1.25)");
+        check(near_f(x[2], 0.5f * inv, 1e-6f), "A4 LN y2 == 0.5/sqrt(1.25)");
+        check(near_f(x[3], 1.5f * inv, 1e-6f), "A4 LN y3 == 1.5/sqrt(1.25)");
+        // normalized row has ~zero mean and ~unit variance
+        const float m = (x[0] + x[1] + x[2] + x[3]) / 4.0f;
+        float v = 0.0f;
+        for (float t : x) v += (t - m) * (t - m);
+        v /= 4.0f;
+        check(near_f(m, 0.0f, 1e-6f) && near_f(v, 1.0f, 1e-5f), "A4 LN output ~N(0,1)");
+    }
+    // with weight and bias: y = ((x-mean)*inv_std)*w + b (device FP32 order)
+    {
+        std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f};
+        const std::vector<float> w{2.0f, 2.0f, 2.0f, 2.0f};
+        const std::vector<float> b{1.0f, 1.0f, 1.0f, 1.0f};
+        hs::apply_layernorm_f32_host(x.data(), 1, 4, w.data(), b.data(), 0.0f);
+        const float inv = 1.0f / std::sqrt(1.25f);
+        check(near_f(x[0], (-1.5f * inv) * 2.0f + 1.0f, 1e-6f), "A4 LN w/b y0 exact");
+        check(near_f(x[3], (1.5f * inv) * 2.0f + 1.0f, 1e-6f), "A4 LN w/b y3 exact");
+    }
+    // constant row: var=0 -> norm=0 -> y == b (eps>0 keeps inv_std finite, no NaN)
+    {
+        std::vector<float> x{5.0f, 5.0f, 5.0f, 5.0f};
+        const std::vector<float> b{0.5f, 0.5f, 0.5f, 0.5f};
+        hs::apply_layernorm_f32_host(x.data(), 1, 4, nullptr, b.data(), 1e-6f);
+        bool ok = true;
+        for (float t : x) ok = ok && near_f(t, 0.5f, 1e-5f) && std::isfinite(t);
+        check(ok, "A4 LN constant row -> y == b, finite");
+    }
+    // multiple rows normalized independently
+    {
+        std::vector<float> x{1.0f, 2.0f, 3.0f, 10.0f, 20.0f, 30.0f};
+        hs::apply_layernorm_f32_host(x.data(), 2, 3, nullptr, nullptr, 1e-6f);
+        const float m0 = (x[0] + x[1] + x[2]) / 3.0f;
+        const float m1 = (x[3] + x[4] + x[5]) / 3.0f;
+        check(near_f(m0, 0.0f, 1e-6f) && near_f(m1, 0.0f, 1e-6f),
+              "A4 LN rows independent (zero mean)");
+    }
+    // degenerate inputs are safe no-ops
+    {
+        hs::apply_layernorm_f32_host(nullptr, 1, 4, nullptr, nullptr, 1e-6f);
+        std::vector<float> x{1.0f, 2.0f};
+        hs::apply_layernorm_f32_host(x.data(), 0, 2, nullptr, nullptr, 1e-6f);
+        hs::apply_layernorm_f32_host(x.data(), -1, 2, nullptr, nullptr, 1e-6f);
+        hs::apply_layernorm_f32_host(x.data(), 1, 0, nullptr, nullptr, 1e-6f);
+        check(x[0] == 1.0f && x[1] == 2.0f, "A4 LN degenerate inputs no-op");
+    }
+}
+
 int main() {
     test_constants();
     test_safe_arith();
@@ -665,6 +888,10 @@ int main() {
     test_parse_dsa_per_head_alpha();
     test_resolve_http_payload_max_bytes();
     test_plan_prefix_capture_guard();
+    test_select_prefix_capture_blocks();
+    test_prefix_capture_full_ring_sim();
+    test_dsa_alpha_regime_bit();
+    test_apply_layernorm_f32_host();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

@@ -476,10 +476,17 @@ public:
 
     // Apply an append-only commit edit:
     //   1. Supersede overlapping active spans of file_id on [line_start..line_end]
-    //      and tombstone them in O(span_len / 64).
+    //      and tombstone them IN FULL in O(span_len / 64).
     //   2. Record GDP Checkpoint Anchor right before the appended hunk.
     //   3. Append new hunk [anchor_pos, anchor_pos + new_token_count).
     //   4. Generate deterministic Erratum Header.
+    //
+    // Opus Window #1 P2 (C5): because every overlapping span is tombstoned IN
+    // FULL, the supersede metadata (superseded_line_start/end) and the erratum
+    // header name the WHOLE affected span union — min/max over the edited line
+    // range AND the line ranges of all fully-tombstoned spans — never just the
+    // edited lines. A consumer reading the header can therefore never miss
+    // tombstoned lines that lie outside the edited range.
     HunkJournalEntry apply_edit(const std::string& file_id,
                                 uint32_t line_start, uint32_t line_end,
                                 size_t new_token_count,
@@ -501,15 +508,18 @@ public:
         HunkJournalEntry entry{};
         entry.commit_seq = commit_seq_;
         entry.file_id = file_id;
-        entry.superseded_line_start = lo;
-        entry.superseded_line_end = hi;
         entry.new_line_start = eff_new_lo;
         entry.new_line_end = eff_new_hi;
 
         const auto superseded =
             index_.supersede_overlapping_spans(file_id, lo, hi);
         entry.tombstoned_ranges.reserve(superseded.size());
+        // C5: union of the edited range and ALL fully-tombstoned spans.
+        uint32_t full_lo = lo;
+        uint32_t full_hi = hi;
         for (const auto& s : superseded) {
+            full_lo = std::min(full_lo, s.line_start);
+            full_hi = std::max(full_hi, s.line_end);
             if (s.token_end > s.token_start) {
                 entry.tombstoned_ranges.emplace_back(s.token_start,
                                                      s.token_end);
@@ -517,6 +527,8 @@ public:
                     bitmap_.mark_range_dead(s.token_start, s.token_end);
             }
         }
+        entry.superseded_line_start = full_lo;
+        entry.superseded_line_end = full_hi;
 
         // Capture GDP checkpoint anchor immediately before appending new hunk.
         entry.gdp_anchor = record_gdp_checkpoint();
@@ -532,7 +544,7 @@ public:
                 index_.register_span(file_id, eff_new_lo, eff_new_hi,
                                      app_start, app_end, commit_seq_);
         }
-        entry.erratum_header = format_erratum_header(file_id, lo, hi);
+        entry.erratum_header = format_erratum_header(file_id, full_lo, full_hi);
         entries_.push_back(entry);
         return entry;
     }
@@ -754,11 +766,25 @@ struct ZeroChangeCertificate {
     bool unmasked_had_zero_tombstones = false;
     bool bit_identical_to_unmasked = false;
     bool certified = false;
+    // Opus Window #1 P2 (C5) — SAFE TOP-K BOUND: effective_k == min(top_k,
+    // live_count) is the largest k for which a Top-K selection over MASKED
+    // scores cannot contain dead tokens. Consumers MUST clamp their requested
+    // top_k to effective_k (or safe_top_k(requested)) before selecting: with
+    // plain top_k > live_count the selection pads with dead sentinel entries
+    // (the mask value) and returns DEAD token indices.
     size_t effective_k = 0;
     size_t live_count = 0;
     size_t compacted_mismatches = 0;
     size_t unmasked_tombstone_hits = 0;
     size_t dead_leaked_into_masked_topk = 0;
+    // C5: true iff the requested top_k exceeded live_count (i.e. plain top_k
+    // would have selected dead sentinel entries; effective_k is the safe bound).
+    bool top_k_clamped = false;
+
+    // C5: safe Top-K bound for consumers — min(requested, live_count).
+    size_t safe_top_k(size_t requested_top_k) const noexcept {
+        return std::min(requested_top_k, live_count);
+    }
 };
 
 template <typename T>
@@ -798,6 +824,9 @@ inline ZeroChangeCertificate verify_zero_change_certificate(
     cert.valid = true;
     cert.live_count = compacted_scores.size();
     cert.effective_k = std::min(top_k, cert.live_count);
+    // C5: flag when the requested top_k exceeded the live count — consumers
+    // must use effective_k / safe_top_k() as the selection bound.
+    cert.top_k_clamped = (top_k > cert.live_count);
 
     // Unmasked Top-K over raw scores.
     const auto unmasked_topk = select_topk_scores(raw_scores, n_tokens, top_k);
@@ -869,6 +898,11 @@ inline ZeroChangeCertificate verify_zero_change_certificate(
 // fallback_ratio_thresh): returns either the small sorted downstream block list
 // for surgical re-append OR should_fallback_to_suffix_prefill = true when
 // contamination fan-out exceeds fallback_ratio_thresh (e.g. central header).
+// Opus Window #1 P2 (C5): queries NEVER fail open — out-of-range source blocks
+// and max_hops cut-offs set DownstreamImpactResult::coverage_ok = false (with
+// truncated / out_of_range_src_count / unexplored_block_count details and
+// cumulative counters), so an empty affected_blocks list can no longer be
+// mistaken for "nothing else affected".
 // ============================================================================
 struct DownstreamImpactResult {
     bool should_fallback_to_suffix_prefill = false;
@@ -879,6 +913,18 @@ struct DownstreamImpactResult {
     double contamination_ratio = 0.0;
     double global_contamination_ratio = 0.0;
     uint32_t hops_explored = 0;
+    // Opus Window #1 P2 (C5) — FAIL-OPEN GUARDS. coverage_ok == false whenever
+    // the query could NOT cover the full downstream closure:
+    //   - requested source blocks outside [0, num_blocks) were skipped
+    //     (counted in out_of_range_src_count), or
+    //   - the BFS hop budget was exhausted while unexplored frontier blocks
+    //     remained (truncated == true, unexplored_block_count = frontier size).
+    // Consumers MUST NOT treat affected_blocks as a complete affected-set when
+    // !coverage_ok: an empty or partial list then means "unknown", not "none".
+    bool coverage_ok = true;
+    bool truncated = false;
+    size_t out_of_range_src_count = 0;
+    size_t unexplored_block_count = 0;
 };
 
 class DsaReverseAttentionIndex {
@@ -973,6 +1019,15 @@ public:
         return csr_dst_blocks_.size();
     }
 
+    // Opus Window #1 P2 (C5): cumulative fail-open counters across all
+    // affected_downstream_blocks*() queries on this index.
+    uint64_t total_out_of_range_src_blocks() const noexcept {
+        return total_out_of_range_src_blocks_;
+    }
+    uint64_t total_truncated_queries() const noexcept {
+        return total_truncated_queries_;
+    }
+
     size_t memory_bytes() const {
         materialize_csr();
         return sizeof(*this) + csr_offsets_.capacity() * sizeof(uint32_t) +
@@ -982,6 +1037,10 @@ public:
     }
 
     // Query direct 1-hop downstream neighbors of src_block.
+    // NOTE (Opus Window #1 P2 C5): an out-of-range src_block returns an empty
+    // vector — use affected_downstream_blocks() when the coverage_ok /
+    // out_of_range_src_count guards are needed (this raw accessor keeps its
+    // signature for existing callers).
     std::vector<uint32_t> direct_dependents(uint32_t src_block) const {
         materialize_csr();
         if (src_block >= num_blocks_) {
@@ -996,17 +1055,30 @@ public:
     // Returns either the small sorted downstream block list for surgical
     // re-append OR should_fallback_to_suffix_prefill = true if contamination
     // ratio exceeds fallback_ratio_thresh.
+    //
+    // Opus Window #1 P2 (C5): the result carries fail-open guards — see
+    // DownstreamImpactResult::coverage_ok / truncated. Out-of-range source
+    // blocks and max_hops cut-offs are COUNTED (per result and cumulatively
+    // via total_out_of_range_src_blocks() / total_truncated_queries()) instead
+    // of silently looking like "nothing else affected".
     DownstreamImpactResult affected_downstream_blocks(
         const std::vector<uint32_t>& modified_src_blocks,
         uint32_t max_hops = kDefaultRevIdxMaxHops,
         double fallback_ratio_thresh = kDefaultRevIdxFallbackRatio) const {
         materialize_csr();
         DownstreamImpactResult res{};
-        if (num_blocks_ == 0 || modified_src_blocks.empty()) {
+        if (modified_src_blocks.empty()) {
+            return res;  // vacuous query: nothing requested, coverage OK
+        }
+        if (num_blocks_ == 0) {
+            // C5: every requested source block is outside the (empty) index.
+            res.out_of_range_src_count = modified_src_blocks.size();
+            res.coverage_ok = false;
+            total_out_of_range_src_blocks_ += res.out_of_range_src_count;
             return res;
         }
 
-        // Deduplicate valid modified source blocks.
+        // Deduplicate valid modified source blocks; count out-of-range ones.
         std::vector<uint8_t> is_source(num_blocks_, 0);
         std::vector<uint8_t> visited(num_blocks_, 0);
         std::vector<uint32_t> frontier;
@@ -1014,7 +1086,11 @@ public:
 
         uint32_t min_mod = std::numeric_limits<uint32_t>::max();
         for (uint32_t b : modified_src_blocks) {
-            if (b >= num_blocks_ || is_source[b] != 0) {
+            if (b >= num_blocks_) {
+                ++res.out_of_range_src_count;  // C5: counted, never silent
+                continue;
+            }
+            if (is_source[b] != 0) {
                 continue;
             }
             is_source[b] = 1;
@@ -1022,14 +1098,25 @@ public:
             frontier.push_back(b);
             min_mod = std::min(min_mod, b);
         }
+        if (res.out_of_range_src_count > 0) {
+            res.coverage_ok = false;
+            total_out_of_range_src_blocks_ += res.out_of_range_src_count;
+        }
         if (frontier.empty()) {
-            return res;
+            return res;  // all requested sources were out of range
         }
 
         res.min_modified_block = min_mod;
         res.suffix_block_count = num_blocks_ - static_cast<size_t>(min_mod);
 
         if (max_hops == 0) {
+            // C5: zero hop budget with a non-empty frontier — the search is
+            // cut off immediately; an empty affected_blocks would look like
+            // "nothing else affected" although downstream blocks may exist.
+            res.truncated = true;
+            res.unexplored_block_count = frontier.size();
+            res.coverage_ok = false;
+            ++total_truncated_queries_;
             return res;
         }
 
@@ -1054,9 +1141,19 @@ public:
             }
             ++hop;
             if (!discovered_any) {
+                frontier.clear();  // fully explored: nothing left to visit
                 break;
             }
             frontier.swap(next_frontier);
+        }
+        // C5: truncated iff the hop budget ran out while unexplored frontier
+        // blocks remained (the loop can only exit with a non-empty frontier
+        // via hop >= max_hops). affected_blocks may then be incomplete.
+        if (!frontier.empty()) {
+            res.truncated = true;
+            res.unexplored_block_count = frontier.size();
+            res.coverage_ok = false;
+            ++total_truncated_queries_;
         }
         res.hops_explored = hop;
         res.downstream_block_count = downstream.size();
@@ -1089,23 +1186,41 @@ public:
 
     // Convenience overload converting tombstoned token ranges [start, end)
     // directly into modified source blocks.
+    // Opus Window #1 P2 (C5): token ranges extending beyond the index are
+    // COUNTED (out_of_range_src_count) and set coverage_ok = false instead of
+    // being silently clipped.
     DownstreamImpactResult affected_downstream_blocks_for_ranges(
         const std::vector<std::pair<size_t, size_t>>& tombstoned_token_ranges,
         uint32_t max_hops = kDefaultRevIdxMaxHops,
         double fallback_ratio_thresh = kDefaultRevIdxFallbackRatio) const {
         std::vector<uint32_t> src_blocks;
+        size_t clipped_blocks = 0;
         for (const auto& [t_start, t_end] : tombstoned_token_ranges) {
             if (t_end <= t_start) {
                 continue;
             }
             const size_t b_start = block_of_token(t_start);
             const size_t b_end = block_of_token(t_end - 1);
-            for (size_t b = b_start; b <= b_end && b < num_blocks_; ++b) {
-                src_blocks.push_back(static_cast<uint32_t>(b));
+            if (b_start < num_blocks_) {
+                const size_t last = std::min(b_end, num_blocks_ - size_t{1});
+                for (size_t b = b_start; b <= last; ++b) {
+                    src_blocks.push_back(static_cast<uint32_t>(b));
+                }
+                if (b_end >= num_blocks_) {
+                    clipped_blocks += (b_end - num_blocks_ + 1ULL);
+                }
+            } else {
+                clipped_blocks += (b_end - b_start + 1ULL);
             }
         }
-        return affected_downstream_blocks(src_blocks, max_hops,
-                                          fallback_ratio_thresh);
+        DownstreamImpactResult res = affected_downstream_blocks(
+            src_blocks, max_hops, fallback_ratio_thresh);
+        if (clipped_blocks > 0) {
+            res.out_of_range_src_count += clipped_blocks;
+            res.coverage_ok = false;
+            total_out_of_range_src_blocks_ += clipped_blocks;
+        }
+        return res;
     }
 
     void clear() noexcept {
@@ -1169,6 +1284,10 @@ private:
     mutable std::vector<uint32_t> csr_dst_blocks_{};
     mutable std::vector<std::pair<uint32_t, uint32_t>> pending_edges_{};
     mutable bool csr_dirty_ = false;
+    // C5: cumulative fail-open counters (updated by the const query methods;
+    // the class is externally synchronized per its contract, like csr_ above).
+    mutable uint64_t total_out_of_range_src_blocks_ = 0;
+    mutable uint64_t total_truncated_queries_ = 0;
 };
 
 }  // namespace tombstone_journal

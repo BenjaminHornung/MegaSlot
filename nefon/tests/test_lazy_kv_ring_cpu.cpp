@@ -1092,6 +1092,159 @@ void test_regression_per_layer_commit_and_strict_gather() {
     CHECK(pool.allocated_bytes() == 0ULL);
 }
 
+// ----------------------------------------------------------------------------
+// Regression 5 (Opus Window #1 P2, C4): written-row gap detection.
+// active_seq_len is a high-water mark ONLY — rows become valid exclusively
+// via write_row()/row_ptr_mut(); gather/read_row/row_ptr must reject
+// never-written gap rows, commit_rows across a gap must not validate them,
+// and truncate_and_shrink must clear written marks in kept slabs.
+// ----------------------------------------------------------------------------
+void test_regression_written_row_gap_detection() {
+    std::printf("== Regression 5 (Window#1 P2 C4): Written-Row Gap Detection ==\n");
+    constexpr size_t kChunkToks = 64;
+    constexpr size_t kRowBytes  = 240;
+    constexpr size_t kStride    = 256;
+
+    LazyChunkedKvPoolConfig cfg{};
+    cfg.num_layers           = 2;
+    cfg.chunk_tokens         = kChunkToks;
+    cfg.row_bytes            = kRowBytes;
+    cfg.cacheline_align_rows = true;
+    cfg.max_seq_tokens       = 256;
+    cfg.max_total_bytes      = 4ULL * kLazyKvMiB;
+    cfg.use_thp_hint         = false;
+
+    LazyChunkedKvPool pool(cfg);
+    CHECK(pool.is_initialized());
+
+    // 1. write rows 0,1 then 5 -> high-water length 6, but rows 2..4 were
+    //    never written and must be rejected by every read path.
+    for (const uint32_t p : {0u, 1u, 5u}) {
+        auto row = make_row_pattern(0, p, kRowBytes);
+        CHECK(pool.write_row(0, p, row.data()));
+    }
+    CHECK(pool.active_seq_len(0) == 6ULL);  // high-water mark (documented)
+
+    std::vector<uint8_t> staging(8 * kStride, 0xEE);
+    std::vector<uint32_t> unique_idx;
+    GatherChunkStats stats{};
+
+    // Written rows gather fine.
+    CHECK(pool.gather_layer_chunked(0, {0u, 1u, 5u}, staging.data(), 8,
+                                    unique_idx, &stats));
+    CHECK((unique_idx == std::vector<uint32_t>{0u, 1u, 5u}));
+    CHECK(stats.oob_or_missing_count == 0ULL);
+    for (size_t i = 0; i < unique_idx.size(); ++i) {
+        auto expect = make_row_pattern(0, unique_idx[i], kRowBytes);
+        CHECK(std::memcmp(staging.data() + i * kStride, expect.data(),
+                          kRowBytes) == 0);
+    }
+
+    // Gap rows 2..4: strict gather FAILS, counted as missing.
+    CHECK(!pool.gather_layer_chunked(0, {2u, 3u, 4u}, staging.data(), 8,
+                                     unique_idx, &stats));
+    CHECK(unique_idx.empty());
+    CHECK(stats.oob_or_missing_count == 3ULL);
+    // allow_missing filters them out cleanly.
+    CHECK(pool.gather_layer_chunked(0, {0u, 2u, 5u}, staging.data(), 8,
+                                    unique_idx, &stats, 4, true, nullptr,
+                                    /*allow_missing=*/true));
+    CHECK((unique_idx == std::vector<uint32_t>{0u, 5u}));
+    CHECK(stats.oob_or_missing_count == 1ULL);
+
+    // read_row / row_ptr reject gap rows, accept written rows.
+    std::vector<uint8_t> got(kRowBytes, 0);
+    CHECK(!pool.read_row(0, 2, got.data()));
+    CHECK(!pool.read_row(0, 3, got.data()));
+    CHECK(!pool.read_row(0, 4, got.data()));
+    CHECK(pool.row_ptr(0, 2) == nullptr);
+    CHECK(pool.row_ptr(0, 4) == nullptr);
+    auto expect5 = make_row_pattern(0, 5u, kRowBytes);
+    CHECK(pool.read_row(0, 5, got.data()) && got == expect5);
+    CHECK(pool.row_ptr(0, 5) != nullptr);
+    CHECK(pool.row_ptr(0, 0) != nullptr);
+
+    // 2. commit_rows across a gap does NOT validate unwritten rows:
+    //    row_ptr_mut marks only the rows it hands out.
+    for (const uint32_t p : {6u, 7u}) {
+        uint8_t* dst = pool.row_ptr_mut(0, p);
+        CHECK(dst != nullptr);
+        auto row = make_row_pattern(0, p, kRowBytes);
+        std::memcpy(dst, row.data(), kRowBytes);
+    }
+    CHECK(pool.commit_rows(0, 6, 4));  // commits [6,10) -> high-water len 10
+    CHECK(pool.active_seq_len(0) == 10ULL);
+    CHECK(pool.gather_layer_chunked(0, {6u, 7u}, staging.data(), 8,
+                                    unique_idx, &stats));
+    CHECK((unique_idx == std::vector<uint32_t>{6u, 7u}));
+    // Rows 8,9 were inside the committed range but never written -> rejected.
+    CHECK(!pool.gather_layer_chunked(0, {8u, 9u}, staging.data(), 8,
+                                     unique_idx, &stats));
+    CHECK(stats.oob_or_missing_count == 2ULL);
+    CHECK(!pool.read_row(0, 8, got.data()));
+
+    // 3. Chunk allocation alone (ensure_chunk / ensure_capacity_for_pos)
+    //    never marks rows written.
+    CHECK(pool.ensure_chunk(1, 0));
+    CHECK(pool.has_chunk(1, 0));
+    CHECK(!pool.gather_layer_chunked(1, {0u}, staging.data(), 8, unique_idx,
+                                     &stats));
+    CHECK(stats.oob_or_missing_count == 1ULL);
+    CHECK(pool.row_ptr(1, 0) == nullptr);
+    CHECK(!pool.read_row(1, 0, got.data()));
+
+    // 4. truncate_and_shrink clears written marks in KEPT slabs: after
+    //    re-extending the length, truncated rows must NOT reappear valid.
+    for (uint32_t p = 0; p < 6u; ++p) {  // rows 0..5 all in chunk 0
+        auto row = make_row_pattern(0, p, kRowBytes);
+        CHECK(pool.write_row(0, p, row.data()));
+    }
+    CHECK(pool.active_seq_len(0) == 10ULL);  // still high-water 10 from above
+    CHECK(pool.truncate_and_shrink(3) == 0ULL);  // chunk 0 kept (len 3 < 64)
+    CHECK(pool.active_seq_len(0) == 3ULL);
+    CHECK(pool.gather_layer_chunked(0, {0u, 1u, 2u}, staging.data(), 8,
+                                    unique_idx, &stats));
+    CHECK(!pool.gather_layer_chunked(0, {3u}, staging.data(), 8, unique_idx,
+                                     &stats));  // >= new len
+    // Re-extend the length by rewriting ONLY row 5:
+    auto row5 = make_row_pattern(0, 5u, kRowBytes);
+    CHECK(pool.write_row(0, 5u, row5.data()));
+    CHECK(pool.active_seq_len(0) == 6ULL);
+    CHECK(pool.gather_layer_chunked(0, {5u}, staging.data(), 8, unique_idx,
+                                    &stats));  // rewritten row is valid
+    // Rows 3,4 were truncated (marks cleared) and never rewritten -> invalid
+    // even though they are below the new high-water length 6!
+    CHECK(!pool.gather_layer_chunked(0, {3u, 4u}, staging.data(), 8,
+                                     unique_idx, &stats));
+    CHECK(stats.oob_or_missing_count == 2ULL);
+    CHECK(!pool.read_row(0, 3, got.data()));
+    CHECK(pool.row_ptr(0, 4) == nullptr);
+
+    // 5. Move semantics preserve the written bitmaps.
+    LazyChunkedKvPool moved(std::move(pool));
+    CHECK(!pool.is_initialized());
+    CHECK(moved.active_seq_len(0) == 6ULL);
+    CHECK(moved.gather_layer_chunked(0, {0u, 5u}, staging.data(), 8,
+                                     unique_idx, &stats));
+    CHECK(!moved.gather_layer_chunked(0, {3u}, staging.data(), 8, unique_idx,
+                                      &stats));
+
+    // 6. Full release frees bitmaps; a fresh write starts clean.
+    CHECK(moved.release_all_chunks() >= 1ULL);
+    CHECK(moved.allocated_bytes() == 0ULL);
+    auto row0 = make_row_pattern(0, 0u, kRowBytes);
+    CHECK(moved.write_row(0, 0u, row0.data()));
+    CHECK(moved.gather_layer_chunked(0, {0u}, staging.data(), 8, unique_idx,
+                                     &stats));
+    CHECK(!moved.gather_layer_chunked(0, {1u}, staging.data(), 8, unique_idx,
+                                      &stats));  // never written after release
+    CHECK(moved.release_all_chunks() == 1ULL);
+    CHECK(moved.allocated_bytes() == 0ULL);
+
+    std::printf("[WrittenRowGap] high-water len never implies unwritten rows; "
+                "gather/read reject gaps (C4)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1106,6 +1259,7 @@ int main() {
     test_regression_invalidate_from_and_rollback();
     test_regression_inflight_protection_and_abort();
     test_regression_per_layer_commit_and_strict_gather();
+    test_regression_written_row_gap_detection();
 
     std::printf("\nSUMMARY: passed=%d failed=%d\n", g_checks_passed, g_checks_failed);
     return (g_checks_failed == 0) ? 0 : 1;

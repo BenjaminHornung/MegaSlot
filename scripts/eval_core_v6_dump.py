@@ -526,10 +526,31 @@ def eval_gate1_zero_plateau(
                 "max": zp.get("max"),
             }
         elif l_ord in layers_bin and len(layers_bin[l_ord]["idx_q"]) > 0 and len(layers_bin[l_ord]["idx_k"]) > 0:
-            # Fallback: compute directly from dumped idx_q, idx_w, idx_k
+            # Fallback: compute directly from dumped idx_q, idx_w, idx_k.
+            #
+            # Opus Window #1 P2 (C6): the dump stores only a SUBSAMPLE of the
+            # context KV tokens (stored_kv_tokens of total_ctx_tokens_seen).
+            # The gate metric is t_topk = the topk-th largest index score over
+            # the FULL context; inside an r-rate uniform subsample the matching
+            # order statistic is the round(topk * r)-th largest (the top-k of
+            # the full set contributes ~k*r members to the subsample). Ranking
+            # plain k=topk inside the subsample would estimate the (topk/r)-th
+            # full-context score instead — the wrong order statistic whenever
+            # r < 1 (e.g. r = 2048/512K = 1/256 would rank k=2048 of 2048
+            # stored rows, i.e. the per-query MINIMUM score).
             any_data = True
             lb = layers_bin[l_ord]
-            k_eff = min(int(lb["header"]["topk"]), len(lb["idx_k"]))
+            hdr = lb["header"]
+            topk = int(hdr.get("topk", 0))
+            total_ctx = int(hdr.get("total_ctx_tokens_seen", 0))
+            stored_kv = int(hdr.get("stored_kv_tokens", 0))
+            if total_ctx > 0 and stored_kv > 0:
+                kv_ratio = min(max(stored_kv / total_ctx, 0.0), 1.0)
+            else:
+                kv_ratio = 1.0  # no subsampling metadata -> assume full store
+            n_stored = len(lb["idx_k"])
+            k_eff = int(round(topk * kv_ratio)) if topk > 0 else n_stored
+            k_eff = max(1, min(k_eff, n_stored))
             sc = dsa_index_score(lb["idx_q"], lb["idx_w"], lb["idx_k"])
             kth = np.partition(sc, sc.shape[1] - k_eff, axis=1)[:, -k_eff]
             zp_cnt = int(np.sum(kth <= 0.0))
@@ -538,6 +559,9 @@ def eval_gate1_zero_plateau(
                 "layer_ord": l_ord,
                 "block_idx": int(entry.get("block_idx", l_ord)),
                 "source": "recomputed_from_binary",
+                "kv_sampling_ratio": kv_ratio,
+                "requested_topk": topk,
+                "effective_k": k_eff,
                 "total_queries": int(len(kth)),
                 "zero_plateau_count": zp_cnt,
                 "zero_plateau_fraction": zp_frac,
@@ -1095,6 +1119,10 @@ def eval_gate5_gdp_beta(summary: Dict[str, Any], beta_threshold: float = 1e-4) -
     return {
         "gate": "Gate 5: GDP-H3 768-Head beta_bar Check (< 1e-4)",
         "verdict": verdict,
+        # Opus Window #1 P2 (C6): explicit machine-readable data status so
+        # consumers can never mistake "0 heads below 1e-4" for a PASS when no
+        # GDP beta data was recorded at all.
+        "data_status": "NO_DATA" if observed == 0 else "OK",
         "total_heads": total_heads,
         "observed_heads": observed,
         "threshold": beta_threshold,
@@ -1227,8 +1255,13 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     lines.append(
         f"| **Gate 4** (`Per-Head α_h`) | `{g4['verdict']}` | sharp heads: `{g4['sharp_heads_calibrated']}/{g4['total_heads']}`, α ∈ [{_fmt(g4['alpha_min'], '.3f')}, {_fmt(g4['alpha_max'], '.3f')}] |"
     )
+    g5_metric = (
+        f"NO_DATA (`0/{g5['total_heads']}` heads observed)"
+        if g5["observed_heads"] == 0
+        else f"flagged `<1e-4`: `{g5['flagged_count']}/{g5['observed_heads']}`, min β̄ = {_fmt(g5['beta_mean_min'], '.3e')}"
+    )
     lines.append(
-        f"| **Gate 5** (`GDP-H3 β̄`) | `{g5['verdict']}` | flagged `<1e-4`: `{g5['flagged_count']}/{g5['observed_heads']}`, min β̄ = {_fmt(g5['beta_mean_min'], '.3e')} |"
+        f"| **Gate 5** (`GDP-H3 β̄`) | `{g5['verdict']}` | {g5_metric} |"
     )
     lines.append(
         f"| **Gate 6** (`MoE U(M) & m_e`) | `{g6['verdict']}` | M={g6['headline_M']}: U={_fmt(g6['headline_u_mean'], '.1f')}, cold `m_e<=3` = {_fmt(g6['headline_cold_me_le3_fraction'], '.1%')} |"
@@ -1317,24 +1350,34 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     # Gate 5
     lines.append("## Gate 5 — `GDP-H3` `768`-Head `β̄` Check (`< 1e-4`)")
     lines.append("")
-    lines.append(
-        f"- Observed heads: `{g5['observed_heads']}/{g5['total_heads']}` · "
-        f"`β̄` min / P5 / median / max: `{_fmt(g5['beta_mean_min'], '.3e')}` / "
-        f"`{_fmt(g5['beta_mean_p5'], '.3e')}` / `{_fmt(g5['beta_mean_median'], '.3e')}` / "
-        f"`{_fmt(g5['beta_mean_max'], '.3e')}` · "
-        f"max estimated overwrite half-life (`29.57/β̄`): `{_fmt(g5['max_estimated_halflife_tokens'], '.1f')}` tokens"
-    )
-    if g5["flagged_heads"]:
-        lines.append("")
-        lines.append("| GDP Layer | Head | Samples | `β̄` | Est. Half-Life (tok) |")
-        lines.append("|---:|---:|---:|---:|---:|")
-        for f in g5["flagged_heads"]:
-            lines.append(
-                f"| G{f['gdp_ord']} | H{f['head']} | {f['count']} | "
-                f"{f['beta_mean']:.3e} | {f['estimated_halflife_tokens']:.0f} |"
-            )
+    if g5["observed_heads"] == 0:
+        # Opus Window #1 P2 (C6): NEVER claim "0 heads below 1e-4" when no
+        # GDP beta data was recorded — emit an explicit NO_DATA status.
+        lines.append(
+            f"- **NO_DATA**: no GDP-H3 beta heads observed in this dump "
+            f"(`0/{g5['total_heads']}`). The `β̄ < 1e-4` check was **not "
+            f"evaluated** — `β-CDER` status is **UNKNOWN** (not confirmed "
+            f"KILLED). Re-export the dump with GDP beta recording enabled."
+        )
     else:
-        lines.append("- **0 heads** below `1e-4` — `β-CDER` stays **KILLED** at 8M.")
+        lines.append(
+            f"- Observed heads: `{g5['observed_heads']}/{g5['total_heads']}` · "
+            f"`β̄` min / P5 / median / max: `{_fmt(g5['beta_mean_min'], '.3e')}` / "
+            f"`{_fmt(g5['beta_mean_p5'], '.3e')}` / `{_fmt(g5['beta_mean_median'], '.3e')}` / "
+            f"`{_fmt(g5['beta_mean_max'], '.3e')}` · "
+            f"max estimated overwrite half-life (`29.57/β̄`): `{_fmt(g5['max_estimated_halflife_tokens'], '.1f')}` tokens"
+        )
+        if g5["flagged_heads"]:
+            lines.append("")
+            lines.append("| GDP Layer | Head | Samples | `β̄` | Est. Half-Life (tok) |")
+            lines.append("|---:|---:|---:|---:|---:|")
+            for f in g5["flagged_heads"]:
+                lines.append(
+                    f"| G{f['gdp_ord']} | H{f['head']} | {f['count']} | "
+                    f"{f['beta_mean']:.3e} | {f['estimated_halflife_tokens']:.0f} |"
+                )
+        else:
+            lines.append("- **0 heads** below `1e-4` — `β-CDER` stays **KILLED** at 8M.")
     lines.append("")
 
     # Gate 6
