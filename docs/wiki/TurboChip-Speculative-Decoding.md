@@ -100,21 +100,25 @@ Both `NEFON_TURBOCHIP_V3=0` and `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` remain opt-in
 
 ---
 
-## 7. `Core v6` + `FastMTP-v6-256 v3` Live Silicon Results & EVICT Prior Calibration
+## 7. `Core v6` + `FastMTP-v6-256 v3` Live Silicon Results & Wave-13/14 Speculative Backlog
 
-### A. Live Silicon Verified `[M]` (`evict=OFF`, `temp=0.0`, `effort=low`, 1× RX 7900 XTX)
+### A. Live Silicon Verified `[M]` — Commit `d350d34` (`Wave 3A` + `Phase B1` + `OP-Diag` Slot 1 on `:4481`)
 
-`Core v6` keeps **`10,112 / 10,112` experts** (`9,856` trunk + `256` MTP) `100%` VRAM-resident in **`19.52 GiB`** (`23.70 / 24.52 GiB` total VRAM incl. Slot 0 `110.8 MiB`, Slot 2 `27.7 MiB`, Decensor, and `8 MiB` `StreamIndex`). With `evict=OFF` (unthrottling the legacy `k_cap=3` prior):
+**`407/407` GPU Gate PASS** (`NEFON_LORA_QKV_2STAGE=1` & `=0`). `10,112 / 10,112` experts (`100%` VRAM), `Slot 0` (`110.76 MiB`) + `Slot 1 Phase B1 EMA` (`55.38 MiB`) + `OP-Diag Slot 1` (`56` tensors, `0.00 MiB` extra VRAM) + `FastMTP-v6-256 v3` + `Decensor v6` = **`23.74 / 24.52 GiB` VRAM** (`~779 MiB` free):
 
-| Workload | Base (`a0=0.0`) | Active Slot 0 (`a0=1.0`) |
+| Workload (`temp=0.0`) | Live `Slot 0 + Slot 1 + OP-Diag` `[M]` | Unloaded Base (`a0=0.0`, `evict=OFF`) `[M]` |
 | :--- | :---: | :---: |
-| **Code** | **`325.6 tok/s`** (`74.4%` accept, `avg_acc=3.52`) | **`202.9 tok/s`** (`72.0%` accept, `avg_acc=2.84`) |
-| **German** | **`199.8 tok/s`** (`52.3%` accept, `avg_acc=1.38`) | **`122.5 tok/s`** (`44.2%` accept, `avg_acc=1.09`) |
-| **Math** | **`443.9 tok/s`** (`avg_acc=5.25` warm CLM) | **`169.3 tok/s`** (`avg_acc=2.39`) |
+| **Short EN Persist** | **`253.5 tok/s`** (`spec_avg=4.19`) | — |
+| **Short EN Math** | **`172.7 tok/s`** (`+15.4%`, `spec_avg=2.50`) | `443.9 tok/s` *(warm CLM)* |
+| **Short Code** | **`161.5 tok/s`** (`+27.9%`, `spec_avg=2.08`) | `325.6 tok/s` (`avg_acc=3.52`) |
+| **Short DE** | **`122.5 tok/s`** (`+34.6%`, `spec_avg=1.18`) | `199.8 tok/s` (`avg_acc=1.38`) |
+| **Studio DE Turns** | **`111.6–131.7 tok/s`** (`99.2%` prefix hit on Rewind/Fork) | — |
+| **`18.6K` NIAH** | **`128.4 tok/s`** (`+21.0%`, `2,638 tok/s` prefill, Needle PASS) | — |
 
-> **Honest Slot-0 Bottleneck Note `[M]`:** Active Slot 0 (`152` targets × 2 stages = `304` serialized HIP launches) costs **`~5.8 ms/step`** on `gfx1100` due to wave-drain launch latency (`~18 µs/launch`, not HBM bandwidth). Targeted by **P2-B** vertical 3-slot fusion (`NEFON_LORA_FUSED_MULTISLOT=1`, `912 → 304` nodes), upcoming horizontal shared-`x` fusion, and **P2-A** `OP-Diag` (`0.00 ms/step`).
-
-### B. Wave-2 Speculative & Verifier Updates `[CPU-verified / Pending GPU Gate]`
-- **EVICT `FastMTP-v6-256 v3` Prior Calibration (`nefon/include/evict_planner.hpp`):** Updates `CostBasedDraftPlanner::init_source_priors(DraftSource::Mtp)` to `{0.74f, 0.62f, 0.52f, 0.44f, 0.36f, 0.28f}` (`MAX_K=6`, `t_m1_ms=7.03f`), fixing legacy `k_cap=3` turn-start starvation while continuing to adapt downward online via EMA.
-- **Trunk-Seeded MTP Candidate Union (`NEFON_MTP_TRUNK_SEEDED_UNION=0`, opt-in):** Reuses the deduplicated Block-3 trunk union (`U ∪ [eff_past+M-256, eff_past+M)`, `kMtpSeedMaxCap=45,312`, `+0.173 MiB` VRAM) to narrow MTP draft scoring at long context.
-- **Post-Think Persistent-Verifier Latch Fix (`nefon/include/nemochonk_http_server.hpp`):** `observe_think_phase(false)` permanently disarms the persistent verifier once the initial thinking phase exits, preventing stray `[THINK]` tokens inside `delta.content` from injecting verification cues into the answer/tool-call stream.
+### B. `FastMTP v7` (`K=10`) & Wave-13/14 Speculative Speed Roadmap
+- **`Block-WY GDP-H3` 2-Slot Shadow (`NEFON_GDP_WY_SHADOW=0`, `[C]` `c70aea2`):** Saves **`−271.69 MiB` (`−228.93 MiB` net) @ `K=10`** (and `−150.94 / −123.78 MiB @ K=6`), paying 100% for `Page-BALSA-64` `4M` and unlocking **`FastMTP v7` (`Phase D`)** drop-in (`K=10`) once training completes its full 1,000-step DE+Slot0+1 run.
+- **Wave-14 GO #1 — File-Buffer Speculative Edits / Fast-Apply `[E]`:** Draft `k=16..32` tokens straight from the open file buffer, verified in a normal target pass → **`500–1,300 tok/s` lossless** on code edits.
+- **Wave-14 GO #2 — `XGrammar-2` / `DOMINO` FSM-Forced-Token-Jumps `[E]`:** **`+10–60%`** on JSON / tool-calls.
+- **Wave-13 `CCVS` `[C]`:** `54 MiB` VRAM certified greedy `lm_head` shortlist (`0` false accepts, gated on Carbon review).
+- **Explicit Kills:** Never re-introduce tiny diffusion sidecars, `VOPD` on ROCm 7.2 `gfx11`, or cooperative `grid.sync()`.
+- **Previously Verified Supporting Updates:** EVICT `FastMTP-v6-256 v3` priors (`{0.74f, 0.62f, 0.52f, 0.44f, 0.36f, 0.28f}`), opt-in Trunk-Seeded MTP Candidate Union (`NEFON_MTP_TRUNK_SEEDED_UNION=0`, `+0.173 MiB` VRAM), and `W3A-5`/`W3A-6` (`kDefaultMaxToolNudges=0`, raw XML disarm, user-prompt quote exclusion — live `[M]`).

@@ -108,7 +108,7 @@ Configuration: **P2-B Fused 3-Slot LoRA=ON** + **`EVICT v3=ON`** + **`Block 3A E
 | **`/api/warm` (`P1-1`)** | **`0.08 s`** | — | Warm cache path |
 | **Persistent Mode (`seq=8` + `seq=27` fixes)** | **`0` leak** | — | Post-think latch verified live |
 
-> **Honest Launch-Latency Bottleneck & Block-1B A/B `[M]`:** Pre-Wave-2 active Slot 0 (`152` targets × 2 stages = **`304` serialized HIP launches**) cost **`~5.8 ms/step`** on `gfx1100` due to wave-drain launch latency (`~18 µs/launch`, **not** HBM bandwidth). **P2-B** vertical 3-slot fusion (`912 → 304` nodes) cut `Slot 0` step time immediately (`18.36 → 14.95 ms/real-step` short Code; `22.9–25.7 → 20.01 ms/real-step` `18.6K` NIAH). Testing single-pass **Block-1B (`NEFON_LORA_SINGLE_PASS=1`)** on real RX 7900 XTX silicon **regressed to `33.06 ms/step`** because 1–4 CTAs/target under-occupied `gfx1100`'s 96 CUs — so `NEFON_LORA_SINGLE_PASS` is defaulted to **`0` (opt-in)** and superseded by 2-stage **Block-1C (`[C]`, commit `687dc10`)**.
+> **Honest Launch-Latency Bottleneck & Block-1B A/B `[M]`:** Pre-Wave-2 active Slot 0 (`152` targets × 2 stages = **`304` serialized HIP launches**) cost **`~5.8 ms/step`** on `gfx1100` due to wave-drain launch latency (`~18 µs/launch`, **not** HBM bandwidth). **P2-B** vertical 3-slot fusion (`912 → 304` nodes) cut `Slot 0` step time immediately (`18.36 → 14.95 ms/real-step` short Code; `22.9–25.7 → 20.01 ms/real-step` `18.6K` NIAH). Testing single-pass **Block-1B (`NEFON_LORA_SINGLE_PASS=1`)** on real RX 7900 XTX silicon **regressed to `33.06 ms/step`** because 1–4 CTAs/target under-occupied `gfx1100`'s 96 CUs — so `NEFON_LORA_SINGLE_PASS` is defaulted to **`0` (opt-in)** and superseded by 2-stage **Block-1C (`NEFON_LORA_QKV_2STAGE=1`, now live `[M]` on `d350d34`, `407/407` GPU gate PASS)**.
 
 ### C. Blocks 0–2 Silicon Gates (`[M]`)
 
@@ -133,16 +133,39 @@ Configuration: **P2-B Fused 3-Slot LoRA=ON** + **`EVICT v3=ON`** + **`Block 3A E
 
 ---
 
-## 1e. Wave-3A Capabilities `[C]` — Commit `687dc10` (`46/46` CPU Suites PASS, NOT Live Yet)
+## 1e. Live `Wave 3A` (`d350d34`, `[M]`), Staged `Phase C-1` (`[C]`) & Wave-3B/4A (`c873e97`, `c70aea2`, `[C]`)
 
-Committed at `687dc10` and awaiting **Opus review + RX 7900 XTX GPU gate** before live deploy — **do not treat as `[M]` live yet**:
+### A. Live on `:4481` — Commit `d350d34` (`Wave 3A` + `Phase B1` + `OP-Diag` Slot 1) `[M]`
 
-| Wave-3A Capability | CLI / Env Flag (Default) | Design & `[C]` Verification |
+**Gate:** **`407/407` GPU Gate PASS** (`NEFON_LORA_QKV_2STAGE=1` & `=0`) · **VRAM:** **`23.74 / 24.52 GiB`** (`~779 MiB` free; `10,112/10,112` experts `100%` VRAM, `Slot 0` `110.76 MiB` + `Slot 1 Phase B1 EMA` `55.38 MiB` + `OP-Diag Slot 1` `56` tensors `0.00 MiB` extra VRAM + `FastMTP-v6-256 v3` + `Decensor v6`).
+
+| Workload (`Core v6`, `Slot 0 + Slot 1 + OP-Diag`, `temp=0.0`) | Live `[M]` (`d350d34`) | Δ vs. Pre-Wave-3A / Notes |
+| :--- | :---: | :--- |
+| **Short EN Persist** | **`253.5 tok/s`** | `spec_avg=4.19` (`W3A-5` + `W3A-6` live in Studio `PERSIST`) |
+| **Short EN Math** | **`172.7 tok/s`** | **`+15.4%`**, `spec_avg=2.50` |
+| **Short Code** | **`161.5 tok/s`** | **`+27.9%`**, `spec_avg=2.08` |
+| **Short DE** | **`122.5 tok/s`** | **`+34.6%`**, `spec_avg=1.18` |
+| **Studio DE Turns** | **`111.6–131.7 tok/s`** | **`99.2%`** prefix hit on Rewind / Fork |
+| **`18.6K` NIAH** | **`128.4 tok/s`** | **`+21.0%`**, `2,638 tok/s` prefill, **Needle PASS** |
+
+**Hardware Probes `[M]`:**
+- **`probe_wsl2_pinned`:** **`ZERO_COPY_4M_OK | monolithic 9.500 GiB | slabbed 9.844 GiB`** (`8.50 GiB` 4M `K4V2` + `864 MiB` `tok_embeddings` PASS).
+- **Ryzen 9 7950X3D DDR5 / AVX-512 VNNI:** Real DDR5 BW = **`63.58 GB/s`** (16T phys), `4,608 B` page-gather **`44.3–50.1 GB/s`**, `H_idx=4, M=1 @ 4M` AVX-512 VNNI = **`0.521–1.846 ms` cold (`0.269–1.244 ms` warm)** at `S=0.5–2%`, whereas `M=7` verify routes over **PCIe 4.0 GPU (`5–16×` faster than CPU)**.
+
+### B. Staged Companion (`0%` GPU, Pure-CPU Verified) `[C]`
+- **`Phase C-1 Software Full`** (`32/32 = 100%` Held-Out on Blackwell): `Slot 2` BF16 OPLoRA+SSL (`110.78 MiB`, `r=64, a=24`, `slot2_c1_software`) + **4-Scale `OP-Diag`** (`180.65 MiB`, `112/112` tensors `suh1/svh1/suh2/svh2`, `has_4_scales=1`, `outer_limit=0.2`) staged at `companion/slot2_c1_software/`, CPU-loaded with `0` errors.
+
+### C. Wave-3B / Block-1D / Block-7A — `c873e97`, `c70aea2` (`50/50` CPU CTests PASS, `0/0` Spills) `[C]`
+
+Pending adversarial audit + User-GO GPU gate (NOT live yet):
+
+| Module | Flag (Default) | Key `[C]` Numbers |
 | :--- | :--- | :--- |
-| **Block-1C (`W3A-1`)** | `NEFON_LORA_QKV_2STAGE=1` | 2-stage horizontal `{wq,wk,wv}` + vertical 3-slot LoRA: **`192` CTAs** Stage 1, **`72–128` CTAs** Stage 2 @ `BT=64`, **`16 waves/SIMD`**, **`0` spills**, **`912 → 144` launches/step** (supersedes `NEFON_LORA_SINGLE_PASS=0`) |
-| **`OP-Diag` EXL3 Scale-Shadow** | `--opdiag-slot0/1/2` / `NEFON_OPDIAG_SLOT0/1/2` (`""`), `NEFON_OPDIAG_SHADOW=0` | Loads real 2-scale (`Phase B1`, **`56` tensors**) and 4-scale (`Phase C-1`, **`112` tensors**) `exl3_gains_delta.safetensors` with immutable Host-RAM binary16 base shadow embedded into FP32 (**`28.88 MiB`** Host RAM for 2-scale `Core v6`, **`0.00 MiB` VRAM**, **`0.00 ms/step`**, **`0` ULP swap-drift**; exposed in `/api/stats.opdiag`) |
-| **`LongCtx4MController` (`W3A-3`)** | 9 opt-in `NEFON_*` flags (all default `0`) | Unified `256K → 1M → 4M` native & `Delta-Seam/.mcard` orchestration controller (**`217/217` CPU+ASan PASS**; `is_legacy_256k_noop() == true` at defaults) |
-| **`PERSIST` Tool-Round & Raw Tool-XML Guard (`W3A-5`)** | `NEFON_PERSISTENT_MAX_NUDGES=6` (`kDefaultMaxToolNudges=0`) | Disables persistent nudges on active tool rounds (`kDefaultMaxToolNudges=0`) + immediate **`tool_xml_in_think`** disarm when raw tool markup appears inside `[THINK]` |
+| **Block-1D LoRA Speed + Branch DAG** | `NEFON_LORA_VEC4=1`, `NEFON_LORA_FUSED_CLAMPED_RELU2=1`, `NEFON_MOE_SHEXP_PARALLEL_DAG=0` | `24` `gfx1100` specs all `16 waves/SIMD`, `0/0` spills (`global_load_b128/b64`, `BT=32` for `out_dim<=1024`, kills `32` kernels + `32` FP32 RMWs/step); opt-in 2-stream `Shared-Expert \|\| MoE Routed` (`d_shexp_routed_out_`) |
+| **`Page-BALSA-64`** | `NEFON_DSA_PAGE_BALSA64=0` | **`130.00 MiB @ 4M`** (`32.50 MiB @ 1M`), signed-`w_h` ReLU `0-FN` certificate (`0/100K` FN vs `51%` naive unsigned), `Dual-Page-BALSA`, Cross-Layer Warm-Start, `1M → 4M` native unlock, `0/0` spills (`16/10/16 waves/SIMD`) |
+| **`Block-WY GDP-H3` 2-Slot Shadow** | `NEFON_GDP_WY_SHADOW=0` | **`−150.94 MiB @ K=6`** (`−123.78 MiB` net) / **`−271.69 MiB @ K=10`** (`−228.93 MiB` net — pays 100% for `Page-BALSA-64` `4M` + unlocks `FastMTP v7` `K=10`); `5` kernels `0/0` spills, `WY-FP64` `4.43×/16.31×` more accurate than `SeqFP32` |
+| **Selective Slow-Head `CDER` + `M<=8` Fix** | `NEFON_GDP_CDER_MODE=0` | Smooth `α_ref=0.99` scaling for `L > 262K` (`0` clamped heads, `1.0×` local SNR, `0` change `<= 262K`) + `nemochonk_engine.cu:6510` `M<=8` bugfix |
+| **Block 7A `Delta-Seam` & `.mcard` HTTP** | `NEFON_DELTA_SEAM_INJECT=0`, `NEFON_MCARD_ISOLATED_HEAP=0`, `NEFON_DELTA_SEAM_DIR` | 4 HTTP routes (`/api/deltaseam/inject\|status`, `/api/mcard/attach\|detach`) + `/api/stats.deltaseam`, `Defect-D6` (`m<=3`, `K_card<=768`, `eta in [0,2]`), 1:1 with `studio/corpus.py` |
 
 ---
 
@@ -203,9 +226,10 @@ Committed at `687dc10` and awaiting **Opus review + RX 7900 XTX GPU gate** befor
 
 ## 5. Post-`Core v6` Engineering Roadmap (Locked Blueprint & Tracked Items)
 
-- **`4M` Native (`Block 4B–6`):** Implement GPU kernels for `W-BALSA-38` / `RQ-BALSA-28` + `Page-BALSA` + `GVR` threshold seeding over slabbed zero-copy `hipHostMallocMapped` Host-KV (unblocked by Block 0 `ZERO_COPY_4M_OK`).
-- **`10M–100M` Zero-Stall Hybrid (`Block 7A/7B`):** Windows-native `corpus.db` + `chunks.szst` + 2-Step PPR + isolated `K_card=256..512` `.mcard` / `Delta-Seam` injection (strictly zero unload of active `4M` chat, zero CPU-LLM contention; gated on the **40-layer `Delta-Seam` KL divergence gate**).
-- **Horizontal Shared-`x` LoRA Fusion:** Complement **P2-B** vertical fusion (`912→304`) and **P2-A** `OP-Diag` (`0.00 ms/step`) to further shrink Slot 0's measured `~5.8 ms/step` launch-latency tax on `gfx1100`.
+- **Wave-14 Immediate Speed Candidates:** **GO #1** File-Buffer Speculative Edits / Fast-Apply (`k=16..32` draft tokens verified in normal target pass → `500–1,300 tok/s` lossless on code edits `[E]`); **GO #2** `XGrammar-2` / `DOMINO` FSM-Forced-Token-Jumps (`+10–60%` on JSON/tool-calls `[E]`).
+- **Wave-13 `PROVEN` Follow-Ups *(gated on `EXTERNAL_CARBON_REVIEW_WAVE13_4M_AND_SPEED.md`)*:** `R-WHT-32` on `K4V2-V` (`+2.9..+3.9 dB` free on outliers), Truncated-Gaussian `MC-DSA` (`0 B` VRAM / `128 MiB` INT8 DDR5, `8.6–229×` lower error at `L > 262K`), `CCVS` (`54 MiB` VRAM certified greedy `lm_head` shortlist), `CA-K4V2` multi-slot/fork dedup (`29.7–70.3%` savings), `FastMTP v7` (`Phase D`, unlocked by `Block-WY K=10`), `OpticPak` Vision & `5.74 KiB` Wide-Residual Steering (`Gate 0A` PASS).
+- **Explicit Kills (Never Re-Introduce):** Naive `MC-DSA` Jensen, uniform `CDER`, fixed `ENT-MATCH γ=2.30`, axis-aligned ellipsoid nesting, VOPD on ROCm 7.2 `gfx11`, cooperative `grid.sync()`, tiny diffusion sidecars.
+- **Remaining Wave-3B / Block-7A GPU Gates (`[C]`, `c873e97` / `c70aea2`):** Adversarial audit + RX 7900 XTX GPU gate for Block-1D LoRA + 2-Stream Branch DAG, `Page-BALSA-64` (`130.00 MiB @ 4M`), `Block-WY GDP-H3` 2-slot shadow, selective slow-head `CDER`, and Block 7A `Delta-Seam`/`.mcard` HTTP routes.
 - **Long-prompt greedy determinism & safe guest preemption:** Resolve `>= 1,120`-token uninterrupted baseline non-determinism (observed even on `T0 M=1`) and design a serialized, lock-safe token-boundary preemption path before re-introducing `MEGASLOT_GUEST_PREEMPT=1` (the unsafe lock-bypass path was removed; `TurnGate::Priority::High` queuing remains active).
 - **`EffortLog` `append` mode:** Legacy default remains `MEGASLOT_EFFORT_SWITCH_MODE=exact` (`4/4` PASS on `Swift-v5` vs. `2/4` on `none→high`). In **MegaSlot Studio** on **`Core v6`**, `cap` + Token-`34` mask on `NONE` paired with `append` on `LOW/HIGH/MAX/PERSIST` passed the full 7-turn effort gate at **`96.7%–99.6%`** hit with **exact `0` think tokens on `NONE`**.
 - **`.mslot` with active runtime LoRAs:** Extend `.mslot` warm boot to cover active `--lora-slot0`, `--lora-slot1`, and `--lora-runtime` combinations (currently cleanly bypassed to Safetensors load).
