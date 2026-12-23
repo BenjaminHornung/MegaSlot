@@ -3707,7 +3707,10 @@ void test_serving_quick_wins_cpu() {
               extract_persistent_deadline_seconds(nlohmann::json{{"persistent_timeout_s", 0}}) == 0.0,
               "Persistent: detects reasoning.experimental.persistent.deadline and numeric timeouts");
 
-        // Autonomous continuous mode: [VERIFIED] BEFORE cue ignored; [VERIFIED] AFTER cue exits immediately
+        // Autonomous continuous mode: goal-met marker at the FIRST think-close now exits
+        // immediately (Engine-owned semantics: a pre-cue [VERIFIED]/[GOAL_MET] in think_tail
+        // counts even at passes_used==0); [VERIFIED] AFTER cue also exits immediately.
+        // (a) pre-cue [VERIFIED] in tail -> first think-close NOT intercepted, stop_reason=goal_met
         PersistentVerifyController cctrl;
         cctrl.continuous = true;
         cctrl.max_checks = 4;
@@ -3717,14 +3720,27 @@ void test_serving_quick_wins_cpu() {
         const auto t0 = std::chrono::steady_clock::now();
         cctrl.start_clock(t0);
         cctrl.observe_think_token(10, "looks fine [VERIFIED] ", 34);
-        check(cctrl.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(1)),
-              "PersistentContinuous: intercepts first [/THINK] even if [VERIFIED] appeared before the cue");
+        check(!cctrl.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(1)) &&
+                  cctrl.stop_reason == "goal_met" && !cctrl.disabled_for_turn,
+              "PersistentContinuous: pre-cue [VERIFIED] at first think-close -> no intercept, stop_reason=goal_met");
+
+        // (b) regression: NO pre-cue marker -> first think-close still intercepted; original flow continues
+        PersistentVerifyController cctrl2;
+        cctrl2.continuous = true;
+        cctrl2.max_checks = 4;
+        cctrl2.min_headroom = 128;
+        cctrl2.think_close_id = 35;
+        cctrl2.cue_ids = {201, 202};
+        cctrl2.start_clock(t0);
+        cctrl2.observe_think_token(10, "looks fine so far ", 34);
+        check(cctrl2.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(1)),
+              "PersistentContinuous: no pre-cue marker -> first think-close still intercepted");
         int64_t cnext = 35;
         struct FakeEngine2 {
             int pos = 20;
             int current_seq_len() const { return pos; }
         } fake_eng2;
-        const bool cinj1 = cctrl.inject_cue(
+        const bool cinj1 = cctrl2.inject_cue(
             fake_eng2, cnext, 1024,
             [&](int64_t, int, bool is_last) -> int64_t {
                 fake_eng2.pos += 1;
@@ -3732,20 +3748,32 @@ void test_serving_quick_wins_cpu() {
             },
             [&](int64_t tok) -> bool {
                 // Simulate run_generation calling observe_think_token on cue tokens
-                cctrl.observe_think_token(tok, " [VERIFIED] ", 34);
+                cctrl2.observe_think_token(tok, " [VERIFIED] ", 34);
                 return true;
             });
-        check(cinj1 && cctrl.passes_used == 1 && cctrl.think_tail.empty(),
+        check(cinj1 && cctrl2.passes_used == 1 && cctrl2.think_tail.empty(),
               "PersistentContinuous: inject_cue clears tail and ignores cue tokens containing [VERIFIED]");
         // Still no model-emitted [VERIFIED] after cue -> intercepts again
-        cctrl.observe_think_token(11, "Wait let me check edge case X.\n", 34);
-        check(cctrl.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(2)),
+        cctrl2.observe_think_token(11, "Wait let me check edge case X.\n", 34);
+        check(cctrl2.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(2)),
               "PersistentContinuous: continues intercepting until model emits goal-met marker after cue");
         // Now model emits [VERIFIED] after cue -> exits immediately with goal_met
-        cctrl.observe_think_token(12, "All cases checked [verified]!\n", 34);
-        check(!cctrl.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(3)) &&
-              cctrl.stop_reason == "goal_met",
+        cctrl2.observe_think_token(12, "All cases checked [verified]!\n", 34);
+        check(!cctrl2.should_intercept(/*in_think=*/true, 35, 1024, t0 + std::chrono::seconds(3)) &&
+              cctrl2.stop_reason == "goal_met",
               "PersistentContinuous: stops intercepting immediately once [VERIFIED] appears after cue");
+
+        // (c) fixed-pass (non-continuous) mode unchanged: pre-cue [VERIFIED] does NOT stop interception
+        PersistentVerifyController fctrl;
+        fctrl.continuous = false;
+        fctrl.passes_remaining = 2;
+        fctrl.min_headroom = 64;
+        fctrl.think_close_id = 35;
+        fctrl.cue_ids = {201};
+        fctrl.start_clock(t0);
+        fctrl.observe_think_token(10, "looks fine [VERIFIED] ", 34);
+        check(fctrl.should_intercept(/*in_think=*/true, 35, 1024, t0),
+              "PersistentFixed: pre-cue [VERIFIED] does not stop fixed-pass interception (unchanged)");
 
         // Respects max_checks
         PersistentVerifyController mctrl;

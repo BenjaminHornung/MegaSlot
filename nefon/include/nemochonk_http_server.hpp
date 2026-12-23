@@ -2268,7 +2268,10 @@ struct PersistentVerifyController {
             if (stop_reason.empty()) stop_reason = "deadline_exceeded";
             return false;
         }
-        if (passes_used > 0 && has_persistent_goal_met_marker(think_tail)) {
+        // Goal-met marker counts even before the first cue (passes_used == 0): with the
+        // persist contract in the prompt the model can finish small tasks at the FIRST
+        // think-close instead of burning verify nudges (faster than max on easy tasks).
+        if (has_persistent_goal_met_marker(think_tail)) {
             stop_reason = "goal_met";
             return false;
         }

@@ -1722,6 +1722,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     const std::shared_ptr<const RuntimeConfig>& rc_in,
     const std::string& client_name)
 {
+    // Request-entry timestamp: the persistent wall-clock deadline must include prefill
+    // (and any in-server queueing), not just the decode loop (Astra-style absolute deadline).
+    const auto req_start_tp = std::chrono::steady_clock::now();
     const std::shared_ptr<const RuntimeConfig> rc = rc_in ? rc_in : rt_cfg_.load();
     NemoChonkGenResult res;
     LiveSessionMonitor::TurnGuard gen_turn_guard(
@@ -2441,7 +2444,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
     const auto td0 = std::chrono::steady_clock::now();
     if (persistent_enabled) {
-        persistent_ctrl.start_clock(td0);
+        // Deadline clock starts at request entry (req_start_tp) so prefill counts against
+        // the wall-clock budget; td0 remains the decode-loop start for decode_ms.
+        persistent_ctrl.start_clock(req_start_tp);
     }
     uint64_t req_spec_steps = 0;
     uint64_t req_spec_verified = 0;
