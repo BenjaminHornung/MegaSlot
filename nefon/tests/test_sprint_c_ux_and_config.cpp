@@ -1509,44 +1509,167 @@ static void test_session_slots_p2c_http_integration() {
     check(ka1 == ka2, "tool continuation preserves scheduler session key");
     check(ka1 != kb1, "distinct conversation gets distinct scheduler session key");
 
-    // TOOL_WAIT_HOT guest policy protects primary even for larger side/background requests.
+    // TOOL_WAIT_HOT guest policy admits ONLY small (<= kGuestMaxTotalTokens) guest-eligible
+    // requests; oversized requests (e.g. 100K) MUST get run_as_guest=false so they fall
+    // through cleanly to ResumeParked/StartNew instead of dropping their prefill!
     ToolWaitArbitrator arb;
     check(arb.promote_to_tool_wait(ka1, 1000, 30000, true, 8ULL << 30, 64ULL << 20),
           "promote primary session into TOOL_WAIT_HOT");
-    const auto g_small = evaluate_tool_wait_guest_policy(arb, kb1, false, true, 8ULL << 20, 1100);
+    const auto g_small = evaluate_tool_wait_guest_policy(
+        arb, kb1, false, true, 8ULL << 20, 1100, /*total_tokens=*/4096);
     check(g_small.run_as_guest && g_small.protect_primary && g_small.evicted_primary_bytes == 0 &&
               g_small.slot_admitted,
-          "small guest admitted as non-evicting with slot_admitted=true");
-    check(arb.finish_turn(kb1, "stop", 1200), "small guest finished cleanly");
+          "small <=8192 guest admitted as non-evicting with slot_admitted=true");
+    check(arb.finish_turn_by_slot(g_small.slot_id, "stop", 1200), "small guest finished cleanly by slot_id");
 
-    const auto g_big = evaluate_tool_wait_guest_policy(arb, "big_side", false, false, 128ULL << 20, 1300);
-    check(g_big.run_as_guest && g_big.protect_primary && g_big.evicted_primary_bytes == 0 &&
+    const auto g_oversized_eligible = evaluate_tool_wait_guest_policy(
+        arb, "big_100k", false, true, 100000ULL * 64ULL, 1250, /*total_tokens=*/100000);
+    check(!g_oversized_eligible.run_as_guest && g_oversized_eligible.protect_primary &&
+              g_oversized_eligible.evicted_primary_bytes == 0 &&
+              g_oversized_eligible.decision == ArbitrateDecision::ProtectPrimaryConstrained,
+          "100K request during TOOL_WAIT_HOT MUST NOT enter guest mode (falls through to park/resume)");
+
+    const auto g_big = evaluate_tool_wait_guest_policy(
+        arb, "big_side", false, false, 128ULL << 20, 1300, /*total_tokens=*/16384);
+    check(!g_big.run_as_guest && g_big.protect_primary && g_big.evicted_primary_bytes == 0 &&
               g_big.decision == ArbitrateDecision::ProtectPrimaryConstrained,
-          "larger side request routed to guest protection with 0 B primary eviction");
+          "non-eligible oversized side request does NOT enter guest mode and keeps 0 B primary eviction");
 
-    const auto g_res = evaluate_tool_wait_guest_policy(arb, ka2, true, false, 0, 1400);
+    const auto g_res = evaluate_tool_wait_guest_policy(arb, ka2, true, false, 0, 1400, 1024);
     check(g_res.is_primary_resume && !g_res.run_as_guest && g_res.evicted_primary_bytes == 0,
           "primary tool continuation resumes directly without guest wrapper");
 
-    // Chunk-granular /api/warm helper commits up to last completed 512-token boundary!
-    int cancel_after_chunks = 0;
-    size_t captured_end = 0;
-    std::vector<size_t> ran_lens;
-    WarmChunkPreemptGuard wg(512);
-    const size_t committed = run_chunk_granular_warm(
-        0, 3000, 512,
-        [&]() -> bool { return cancel_after_chunks >= 2; },
-        [&](size_t, size_t chunk_len) -> bool {
-            ran_lens.push_back(chunk_len);
-            ++cancel_after_chunks;
+    // P2 #1: >12 distinct sessions with request_4m_pin=true never exhaust HotSlotPool
+    // because only the single CURRENT primary remains pinned.
+    ToolWaitArbitrator pin_arb;
+    bool all_admitted = true;
+    bool single_pin_ok = true;
+    for (int i = 0; i < 16; ++i) {
+        ToolWaitArbitrator::IncomingRequest req;
+        req.session_id = "sess_" + std::to_string(i);
+        req.label = req.session_id;
+        req.priority = SessionPriorityClass::Interactive;
+        req.is_guest_eligible = false;
+        req.request_4m_pin = true;
+        req.kv_bytes = 1024ULL;
+        const auto ar = pin_arb.admit_request(req, 2000ULL + static_cast<uint64_t>(i) * 10ULL);
+        if (ar.slot_id < 0) all_admitted = false;
+        if (pin_arb.pool_summary().pinned_4m_slots > 1) single_pin_ok = false;
+        // P2 #2: finish strictly by slot_id (works even if a short prompt changes session key next turn).
+        if (ar.slot_id >= 0) {
+            check(pin_arb.finish_turn_by_slot(ar.slot_id, "stop", 2005ULL + static_cast<uint64_t>(i) * 10ULL),
+                  "finish_turn_by_slot releases slot cleanly");
+        }
+    }
+    check(all_admitted && single_pin_ok && pin_arb.pool_summary().running_slots == 0,
+          "16 distinct pinned sessions cycle cleanly with <=1 pinned slot and 0 orphaned Running slots");
+
+    // P1-1: Realistic fake-engine test of run_warm_prefill_once modeling full-prompt
+    // restore_longest_prefix (100K cached + 2048 delta -> only 2048 evaluated),
+    // boundary-only cancellation after 1024 delta tokens, snapshot commit, and retry resume
+    // with 0 cold restarts!
+    struct FakeWarmEngine {
+        size_t cur_seq = 0;
+        size_t cached_prefix = 100000;
+        int last_reused = 0;
+        int snapshots_captured = 0;
+        int pins_called = 0;
+        size_t total_eval_calls = 0;
+        size_t last_passed_n = 0;
+        size_t last_passed_start = 0;
+        bool last_boundary_only = false;
+        int chunks_before_cancel = -1;
+        std::vector<std::pair<size_t, size_t>> eval_spans;
+        int cold_restarts = 0;
+
+        int current_seq_len() const noexcept { return static_cast<int>(cur_seq); }
+        int last_prefill_reused() const noexcept { return last_reused; }
+        void capture_prefix_snapshot() {
+            ++snapshots_captured;
+            if (cur_seq > cached_prefix) cached_prefix = cur_seq;
+        }
+        bool pin_prefix_boundaries(const int64_t*, size_t, const std::vector<int>&) {
+            ++pins_called;
             return true;
+        }
+        void eval_prefill(
+            const int64_t*, int n_tokens, int start_pos,
+            const std::function<bool()>& cancel_check,
+            bool cancel_at_chunk_boundary_only)
+        {
+            ++total_eval_calls;
+            last_passed_n = static_cast<size_t>(n_tokens);
+            last_passed_start = static_cast<size_t>(start_pos);
+            last_boundary_only = cancel_at_chunk_boundary_only;
+            // Model restore_longest_prefix on the full prompt passed at start_pos == 0.
+            size_t restored = (start_pos == 0) ? std::min(cached_prefix, static_cast<size_t>(n_tokens)) : static_cast<size_t>(start_pos);
+            if (restored == 0 && cached_prefix > 0) ++cold_restarts;
+            last_reused = static_cast<int>(restored);
+            cur_seq = restored;
+            int done_chunks = 0;
+            while (cur_seq < static_cast<size_t>(start_pos + n_tokens)) {
+                if ((chunks_before_cancel >= 0 && done_chunks >= chunks_before_cancel) ||
+                    (cancel_check && cancel_check())) {
+                    throw NemoChonkCancelled{};
+                }
+                const size_t step = std::min(size_t{1024}, static_cast<size_t>(start_pos + n_tokens) - cur_seq);
+                eval_spans.emplace_back(cur_seq, cur_seq + step);
+                cur_seq += step;
+                ++done_chunks;
+            }
+        }
+    };
+
+    constexpr size_t kCached = 100000;
+    constexpr size_t kTotal = 102048;
+    std::vector<int64_t> full_prompt64(kTotal, 42);
+    std::vector<int32_t> full_prompt32(kTotal, 42);
+    FakeWarmEngine feng;
+    feng.chunks_before_cancel = 1; // cancel cleanly at boundary 101024 after first 1024-tok super-batch
+
+    const NemoChonkPrefillPlan plan1 = plan_nemochonk_prefill(kTotal, kCached, 0);
+    NemoChonkWarmResult w1;
+    w1.prompt_tokens = kTotal;
+    w1.prefix_hit_tokens = plan1.prefix_hit;
+    run_warm_prefill_once(
+        feng, full_prompt32, full_prompt64, plan1, {50000, 100000},
+        /*boundary_cancel_only=*/true, nullptr,
+        [&](const int32_t*, const int64_t* p64, int n, int sp,
+            const std::function<bool()>& cc, bool bo) {
+            feng.eval_prefill(p64, n, sp, cc, bo);
         },
-        [&](size_t end_pos) { captured_end = end_pos; },
-        &wg);
-    check(committed == 1024 && captured_end == 1024 && ran_lens.size() == 2 &&
-              ran_lens[0] == 512 && ran_lens[1] == 512 &&
-              wg.yielded() && wg.gdp_valid_at_boundary() && wg.cold_restarts() == 0,
-          "chunk-granular warm preempts cleanly at 1024-tok boundary and preserves valid progress");
+        w1);
+    check(feng.total_eval_calls == 1 && feng.last_passed_n == kTotal && feng.last_passed_start == 0 &&
+              feng.last_boundary_only,
+          "warm calls eval_prefill ONCE with full 102048-tok prompt & boundary_cancel_only=true");
+    check(w1.aborted && w1.chunk_preempted && w1.cached &&
+              w1.committed_tokens == 101024 && w1.prefix_hit_tokens == kCached &&
+              feng.snapshots_captured == 1 && feng.cold_restarts == 0,
+          "boundary-cancel commits 101024, captures prefix snapshot, sets chunk_preempted+cached, 0 cold restarts");
+    check(feng.eval_spans.size() == 1 &&
+              feng.eval_spans[0].first == 100000 && feng.eval_spans[0].second == 101024,
+          "first warm only evaluated [100000, 101024) delta (never re-prefilled 100K prefix!)");
+
+    // Retry the exact same 102048-tok warm: must resume from 101024 and evaluate ONLY [101024, 102048)!
+    feng.chunks_before_cancel = -1;
+    feng.eval_spans.clear();
+    const NemoChonkPrefillPlan plan2 = plan_nemochonk_prefill(kTotal, feng.cached_prefix, feng.current_seq_len());
+    NemoChonkWarmResult w2;
+    w2.prompt_tokens = kTotal;
+    w2.prefix_hit_tokens = plan2.prefix_hit;
+    run_warm_prefill_once(
+        feng, full_prompt32, full_prompt64, plan2, {50000, 100000},
+        /*boundary_cancel_only=*/true, nullptr,
+        [&](const int32_t*, const int64_t* p64, int n, int sp,
+            const std::function<bool()>& cc, bool bo) {
+            feng.eval_prefill(p64, n, sp, cc, bo);
+        },
+        w2);
+    check(!w2.aborted && !w2.chunk_preempted && w2.committed_tokens == kTotal &&
+              w2.prefix_hit_tokens == 101024 && feng.cold_restarts == 0 &&
+              feng.eval_spans.size() == 1 &&
+              feng.eval_spans[0].first == 101024 && feng.eval_spans[0].second == kTotal,
+          "warm retry resumes from 101024 boundary, evaluates only remaining 1024 delta, 0 cold restarts");
 }
 
 } // namespace

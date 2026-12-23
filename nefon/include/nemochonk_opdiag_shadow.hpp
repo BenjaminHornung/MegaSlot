@@ -1180,6 +1180,14 @@ public:
         OpDiagScaleKind kind       = OpDiagScaleKind::Suh1;
     };
 
+    struct PendingDirtyUpdate {
+        bool                  valid = false;
+        bool                  is_reset = false;
+        std::vector<uint64_t> work_keys;
+        std::vector<uint8_t>  new_dirty_flags;
+        std::vector<uint64_t> next_dirty_keys;
+    };
+
     OpDiagShadowState() = default;
     ~OpDiagShadowState() { free_aligned_staging(); }
 
@@ -1305,13 +1313,19 @@ public:
     // Recompose every touched (layer, expert, kind) vector from immutable base shadow
     // into either caller-supplied pinned staging or internal 64B-aligned staging.
     // Transactional: on validation or non-finite error, dirty state is untouched.
+    // When `out_pending != nullptr`, dirty flags are NOT mutated here; call
+    // `commit_dirty_update(*out_pending)` only after all device copies succeed.
     bool recompose_active(
         const OpDiagActiveSet& active,
         std::vector<UploadItem>& out_uploads,
         uint16_t* ext_staging_ptr = nullptr,
         size_t ext_staging_elems = 0,
-        std::string* err = nullptr)
+        std::string* err = nullptr,
+        PendingDirtyUpdate* out_pending = nullptr)
     {
+        if (out_pending != nullptr) {
+            *out_pending = PendingDirtyUpdate{};
+        }
         auto fail = [&](const std::string& msg) -> bool {
             if (err) *err = msg;
             return false;
@@ -1538,29 +1552,42 @@ public:
             staged_uploads.push_back(item);
         }
 
-        // Commit dirty flags atomically after all vectors succeeded.
-        for (size_t wi = 0; wi < work_keys.size(); ++wi) {
-            const uint64_t key = work_keys[wi];
-            const uint32_t l = static_cast<uint32_t>(key >> 33);
-            const uint32_t e = static_cast<uint32_t>((key >> 1) & 0xFFFFFFFFu);
-            const OpDiagScaleKind kind = static_cast<OpDiagScaleKind>(key & 1u);
-            ExpertSlot& slot = entries_[layer_expert_offset_[l] + static_cast<size_t>(e)];
-            if (kind == OpDiagScaleKind::Suh1) slot.dirty_suh1 = new_dirty_flags[wi];
-            else slot.dirty_svh2 = new_dirty_flags[wi];
+        // Commit dirty flags atomically after all vectors succeeded (or defer until H2D completes).
+        if (out_pending != nullptr) {
+            out_pending->valid = true;
+            out_pending->is_reset = false;
+            out_pending->work_keys = std::move(work_keys);
+            out_pending->new_dirty_flags = std::move(new_dirty_flags);
+            out_pending->next_dirty_keys = std::move(next_dirty_keys);
+        } else {
+            for (size_t wi = 0; wi < work_keys.size(); ++wi) {
+                const uint64_t key = work_keys[wi];
+                const uint32_t l = static_cast<uint32_t>(key >> 33);
+                const uint32_t e = static_cast<uint32_t>((key >> 1) & 0xFFFFFFFFu);
+                const OpDiagScaleKind kind = static_cast<OpDiagScaleKind>(key & 1u);
+                ExpertSlot& slot = entries_[layer_expert_offset_[l] + static_cast<size_t>(e)];
+                if (kind == OpDiagScaleKind::Suh1) slot.dirty_suh1 = new_dirty_flags[wi];
+                else slot.dirty_svh2 = new_dirty_flags[wi];
+            }
+            active_dirty_keys_ = std::move(next_dirty_keys);
         }
-        active_dirty_keys_ = std::move(next_dirty_keys);
         out_uploads = std::move(staged_uploads);
         return true;
     }
 
     // Build exact bit-identical reset uploads for all currently dirty vectors
     // (or all captured vectors when force_all == true).
+    // When `out_pending != nullptr`, dirty flags remain set until `commit_dirty_update()`.
     bool build_reset_to_base(
         std::vector<UploadItem>& out_uploads,
         uint16_t* ext_staging_ptr = nullptr,
         size_t ext_staging_elems = 0,
-        bool force_all = false)
+        bool force_all = false,
+        PendingDirtyUpdate* out_pending = nullptr)
     {
+        if (out_pending != nullptr) {
+            *out_pending = PendingDirtyUpdate{};
+        }
         out_uploads.clear();
         if (!ready_) return false;
         const size_t L = static_cast<size_t>(latent_dim_);
@@ -1599,8 +1626,10 @@ public:
                 std::memcpy(dst, base_ptr, L * sizeof(uint16_t));
                 src_ptr = dst;
             }
-            if (kind == OpDiagScaleKind::Suh1) slot.dirty_suh1 = 0u;
-            else slot.dirty_svh2 = 0u;
+            if (out_pending == nullptr) {
+                if (kind == OpDiagScaleKind::Suh1) slot.dirty_suh1 = 0u;
+                else slot.dirty_svh2 = 0u;
+            }
 
             UploadItem item{};
             item.dev_dst = (kind == OpDiagScaleKind::Suh1) ? slot.dev_w1_suh : slot.dev_w2_svh;
@@ -1611,8 +1640,53 @@ public:
             item.kind = kind;
             out_uploads.push_back(item);
         }
-        active_dirty_keys_.clear();
+        if (out_pending != nullptr) {
+            out_pending->valid = true;
+            out_pending->is_reset = true;
+            out_pending->work_keys = std::move(keys);
+        } else {
+            active_dirty_keys_.clear();
+        }
         return true;
+    }
+
+    void commit_dirty_update(const PendingDirtyUpdate& pending) {
+        if (!pending.valid) return;
+        if (pending.is_reset) {
+            for (uint64_t key : pending.work_keys) {
+                const uint32_t l = static_cast<uint32_t>(key >> 33);
+                const uint32_t e = static_cast<uint32_t>((key >> 1) & 0xFFFFFFFFu);
+                const OpDiagScaleKind kind = static_cast<OpDiagScaleKind>(key & 1u);
+                if (l >= num_layers_ || e >= layer_experts_[l]) continue;
+                ExpertSlot& slot = entries_[layer_expert_offset_[l] + static_cast<size_t>(e)];
+                if (kind == OpDiagScaleKind::Suh1) slot.dirty_suh1 = 0u;
+                else slot.dirty_svh2 = 0u;
+            }
+            active_dirty_keys_.clear();
+            return;
+        }
+        for (size_t wi = 0; wi < pending.work_keys.size(); ++wi) {
+            const uint64_t key = pending.work_keys[wi];
+            const uint32_t l = static_cast<uint32_t>(key >> 33);
+            const uint32_t e = static_cast<uint32_t>((key >> 1) & 0xFFFFFFFFu);
+            const OpDiagScaleKind kind = static_cast<OpDiagScaleKind>(key & 1u);
+            if (l >= num_layers_ || e >= layer_experts_[l]) continue;
+            ExpertSlot& slot = entries_[layer_expert_offset_[l] + static_cast<size_t>(e)];
+            if (kind == OpDiagScaleKind::Suh1) slot.dirty_suh1 = pending.new_dirty_flags[wi];
+            else slot.dirty_svh2 = pending.new_dirty_flags[wi];
+        }
+        active_dirty_keys_ = pending.next_dirty_keys;
+    }
+
+    void mark_item_dirty(uint32_t layer_idx, uint32_t expert_idx, OpDiagScaleKind kind) {
+        if (layer_idx >= num_layers_ || expert_idx >= layer_experts_[layer_idx]) return;
+        ExpertSlot& slot = entries_[layer_expert_offset_[layer_idx] + static_cast<size_t>(expert_idx)];
+        if (kind == OpDiagScaleKind::Suh1) slot.dirty_suh1 = 1u;
+        else slot.dirty_svh2 = 1u;
+        const uint64_t key = opdiag_pack_key(layer_idx, expert_idx, kind);
+        if (std::find(active_dirty_keys_.begin(), active_dirty_keys_.end(), key) == active_dirty_keys_.end()) {
+            active_dirty_keys_.push_back(key);
+        }
     }
 
 private:

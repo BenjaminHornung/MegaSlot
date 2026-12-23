@@ -3127,7 +3127,8 @@ inline ToolWaitGuestOutcome evaluate_tool_wait_guest_policy(
     bool is_primary_continuation,
     bool is_guest_eligible,
     uint64_t estimated_budget_bytes,
-    uint64_t now_ms)
+    uint64_t now_ms,
+    size_t total_tokens = 0)
 {
     ToolWaitGuestOutcome out;
     const auto pre = arb.status(now_ms);
@@ -3141,12 +3142,14 @@ inline ToolWaitGuestOutcome evaluate_tool_wait_guest_policy(
         out.decision = ArbitrateDecision::ResumePrimary;
         return out;
     }
+    const bool fits_guest_token_cap =
+        (total_tokens <= static_cast<size_t>(SessionParkingPolicy::kGuestMaxTotalTokens));
     ToolWaitArbitrator::IncomingRequest req;
     req.session_id = session_id;
     req.label = session_id;
     req.priority = is_guest_eligible ? SessionPriorityClass::Background : SessionPriorityClass::Interactive;
     req.is_tool_continuation = false;
-    req.is_guest_eligible = is_guest_eligible;
+    req.is_guest_eligible = is_guest_eligible && fits_guest_token_cap;
     req.estimated_budget_bytes = estimated_budget_bytes;
     const auto ar = arb.admit_request(req, now_ms);
     out.decision = ar.decision;
@@ -3154,12 +3157,77 @@ inline ToolWaitGuestOutcome evaluate_tool_wait_guest_policy(
     out.slot_admitted = (ar.slot_id >= 0);
     out.protect_primary = ar.primary_protected;
     out.evicted_primary_bytes = ar.evicted_primary_bytes;
-    // While primary is TOOL_WAIT_HOT, route secondary/background requests through guest
-    // protection rather than evicting the primary session (even for larger requests).
-    out.run_as_guest = (ar.decision == ArbitrateDecision::RunNonEvictingGuest ||
-                        ar.decision == ArbitrateDecision::ProtectPrimaryConstrained ||
-                        ar.primary_protected);
+    // Only route genuinely small, guest-eligible requests (<= kGuestMaxTotalTokens) through
+    // guest mode. Oversized or non-eligible requests fall through cleanly to ResumeParked /
+    // StartNew, which park the primary losslessly without dropping the secondary's prefill.
+    out.run_as_guest =
+        (ar.decision == ArbitrateDecision::RunNonEvictingGuest) && fits_guest_token_cap;
     return out;
+}
+
+template <typename Eng, typename EvalPrefillFn>
+inline void run_warm_prefill_once(
+    Eng& eng,
+    const std::vector<int32_t>& prompt_ids32,
+    const std::vector<int64_t>& prompt_ids,
+    const NemoChonkPrefillPlan& prefill_plan,
+    const std::vector<int>& cache_breakpoints,
+    bool boundary_cancel_only,
+    const std::function<bool()>& cancel_check,
+    EvalPrefillFn&& eval_prefill_fn,
+    NemoChonkWarmResult& wres)
+{
+    const int suf_len = static_cast<int>(prompt_ids.size() - prefill_plan.eval_start);
+    if (suf_len <= 0) {
+        eng.capture_prefix_snapshot();
+        if (!cache_breakpoints.empty()) {
+            (void)eng.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
+        }
+        wres.committed_tokens = prompt_ids.size();
+        return;
+    }
+
+    try {
+        eval_prefill_fn(
+            prompt_ids32.data() + prefill_plan.eval_start,
+            prompt_ids.data() + prefill_plan.eval_start,
+            suf_len,
+            static_cast<int>(prefill_plan.eval_start),
+            cancel_check,
+            boundary_cancel_only);
+        const size_t reused = static_cast<size_t>(std::max(0, eng.last_prefill_reused()));
+        wres.prefix_hit_tokens = std::max(wres.prefix_hit_tokens, std::min(reused, prompt_ids.size()));
+        wres.committed_tokens = prompt_ids.size();
+        eng.capture_prefix_snapshot();
+        if (!cache_breakpoints.empty()) {
+            (void)eng.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
+        }
+    } catch (const NemoChonkCancelled&) {
+        const size_t reused = static_cast<size_t>(std::max(0, eng.last_prefill_reused()));
+        wres.prefix_hit_tokens = std::max(wres.prefix_hit_tokens, std::min(reused, prompt_ids.size()));
+        if (boundary_cancel_only) {
+            const int cur_i = eng.current_seq_len();
+            const size_t committed = (cur_i > 0) ? static_cast<size_t>(cur_i) : 0;
+            if (committed > 0) {
+                eng.capture_prefix_snapshot();
+                if (!cache_breakpoints.empty()) {
+                    std::vector<int> done_bps;
+                    for (int bp : cache_breakpoints) {
+                        if (bp > 0 && static_cast<size_t>(bp) <= committed) {
+                            done_bps.push_back(bp);
+                        }
+                    }
+                    if (!done_bps.empty()) {
+                        (void)eng.pin_prefix_boundaries(prompt_ids.data(), committed, done_bps);
+                    }
+                }
+            }
+            wres.committed_tokens = committed;
+            wres.chunk_preempted = true;
+            wres.cached = (committed > 0);
+        }
+        wres.aborted = true;
+    }
 }
 
 template <typename EvalChunkFn, typename CaptureFn>

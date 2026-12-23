@@ -330,7 +330,8 @@ public:
         const int64_t* tokens,
         int n_tokens,
         int start_pos = 0,
-        const std::function<bool()>& cancel_check = nullptr);
+        const std::function<bool()>& cancel_check = nullptr,
+        bool cancel_at_chunk_boundary_only = false);
 
     // Exact reused token count from the most recent eval_prefill() call (Sprint C PrefixXray).
     int last_prefill_reused() const noexcept { return last_prefill_reused_; }

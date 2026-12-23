@@ -41,9 +41,12 @@
 #include <numeric>
 #include <vector>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #  define WBALSA_HD __host__ __device__
 #  define WBALSA_INLINE __forceinline__
+#elif defined(__CUDACC__) || defined(__HIPCC__)
+#  define WBALSA_HD __host__ __device__
+#  define WBALSA_INLINE inline
 #else
 #  define WBALSA_HD
 #  define WBALSA_INLINE inline
@@ -85,13 +88,25 @@ inline constexpr uint16_t kRqBalsaVaultBit          = 0x8000u; // free sign bit 
 
 WBALSA_HD WBALSA_INLINE uint32_t bitcast_f32_u32(float f) noexcept {
     uint32_t u = 0u;
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&u, &f, sizeof(uint32_t));
+#elif defined(__CUDA_ARCH__)
+    memcpy(&u, &f, sizeof(uint32_t));
+#else
     std::memcpy(&u, &f, sizeof(uint32_t));
+#endif
     return u;
 }
 
 WBALSA_HD WBALSA_INLINE float bitcast_u32_f32(uint32_t u) noexcept {
     float f = 0.0f;
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&f, &u, sizeof(float));
+#elif defined(__CUDA_ARCH__)
+    memcpy(&f, &u, sizeof(float));
+#else
     std::memcpy(&f, &u, sizeof(float));
+#endif
     return f;
 }
 
@@ -154,21 +169,53 @@ WBALSA_HD WBALSA_INLINE float l2_dist_upper_f32(const float* a, const float* b, 
 }
 
 // FP32-only device-friendly norm upper bound (zero FP64 instructions — great for RDNA3 VALU!).
+// Returns +infinity on NaN/Inf input and avoids underflow/overflow on extreme magnitudes.
 WBALSA_HD WBALSA_INLINE float l2_norm_upper_fast_f32(const float* x, int n) noexcept {
+    if (n <= 0) {
+        return 0.0f;
+    }
+    float max_abs = 0.0f;
+    bool saw_nan = false;
+    for (int i = 0; i < n; ++i) {
+        const float ax = std::fabs(x[i]);
+        if (std::isnan(ax)) {
+            saw_nan = true;
+        } else if (ax > max_abs) {
+            max_abs = ax;
+        }
+    }
+    if (saw_nan || !std::isfinite(max_abs)) {
+        return std::numeric_limits<float>::infinity();
+    }
+    if (max_abs == 0.0f) {
+        return 0.0f;
+    }
+    const float margin = sqrt_norm_round_margin(n);
+    // Avoid FP32 square underflow (< 1e-18f) or overflow (> 1e18f) using ||x||_2 <= sqrt(n) * max_abs.
+    if (max_abs < 1e-18f || max_abs > 1e18f) {
+        const float up = max_abs * std::sqrt(static_cast<float>(n)) * (1.0f + margin);
+        if (std::isfinite(up) && up > 0.0f) {
+            return bitcast_u32_f32(bitcast_f32_u32(up) + 1u);
+        }
+        return (up == 0.0f) ? max_abs : std::numeric_limits<float>::infinity();
+    }
     float sum_sq = 0.0f;
     for (int i = 0; i < n; ++i) {
         sum_sq += x[i] * x[i];
     }
-    if (!(sum_sq > 0.0f)) {
-        return 0.0f;
+    if (std::isnan(sum_sq)) {
+        return std::numeric_limits<float>::infinity();
     }
-    const float margin = sqrt_norm_round_margin(n);
     const float r = std::sqrt(sum_sq) * (1.0f + margin);
+    if (std::isnan(r)) {
+        return std::numeric_limits<float>::infinity();
+    }
     // Guarantee finite non-negative bump of +1 ULP if needed for extreme boundary values.
     if (std::isfinite(r) && r > 0.0f) {
         return bitcast_u32_f32(bitcast_f32_u32(r) + 1u);
     }
-    return r;
+    // Underflow floor when max_abs > 0 yet product underflowed to 0.
+    return (r == 0.0f) ? max_abs : r;
 }
 
 // ----------------------------------------------------------------------------
@@ -623,16 +670,26 @@ inline bool cholesky_lower_spd(const std::vector<double>& a, int n, std::vector<
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j <= i; ++j) {
             double s = a[static_cast<size_t>(i) * n + j];
+            if (!std::isfinite(s)) {
+                return false;
+            }
             for (int k = 0; k < j; ++k) {
                 s -= L[static_cast<size_t>(i) * n + k] * L[static_cast<size_t>(j) * n + k];
             }
+            if (!std::isfinite(s)) {
+                return false;
+            }
             if (i == j) {
-                if (!(s > 0.0) || !std::isfinite(s)) {
+                if (!(s > 0.0)) {
                     return false;
                 }
                 L[static_cast<size_t>(i) * n + j] = std::sqrt(s);
             } else {
-                L[static_cast<size_t>(i) * n + j] = s / L[static_cast<size_t>(j) * n + j];
+                const double v = s / L[static_cast<size_t>(j) * n + j];
+                if (!std::isfinite(v)) {
+                    return false;
+                }
+                L[static_cast<size_t>(i) * n + j] = v;
             }
         }
     }
@@ -640,14 +697,24 @@ inline bool cholesky_lower_spd(const std::vector<double>& a, int n, std::vector<
 }
 
 inline std::vector<double> safe_cholesky_lower(const std::vector<double>& mat, int n) {
+    if (n <= 0 || mat.size() < static_cast<size_t>(n) * static_cast<size_t>(n)) {
+        return {};
+    }
     std::vector<double> sym(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0);
     double tr = 0.0;
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
-            sym[static_cast<size_t>(i) * n + j] =
-                0.5 * (mat[static_cast<size_t>(i) * n + j] + mat[static_cast<size_t>(j) * n + i]);
+            const double aij = mat[static_cast<size_t>(i) * n + j];
+            const double aji = mat[static_cast<size_t>(j) * n + i];
+            if (!std::isfinite(aij) || !std::isfinite(aji)) {
+                return {};
+            }
+            sym[static_cast<size_t>(i) * n + j] = 0.5 * (aij + aji);
         }
         tr += sym[static_cast<size_t>(i) * n + i];
+    }
+    if (!std::isfinite(tr)) {
+        return {};
     }
     const double diag_mean = tr / static_cast<double>(std::max(1, n));
     double jitter = std::max(1e-14, std::fabs(diag_mean) * 1e-12);
@@ -665,7 +732,7 @@ inline std::vector<double> safe_cholesky_lower(const std::vector<double>& mat, i
         }
         jitter *= 10.0;
     }
-    return L;
+    return {};
 }
 
 // Invert lower-triangular matrix L via forward substitution (exact to machine precision).
@@ -797,8 +864,26 @@ inline BalsaBasis build_tikhonov_balsa_basis_from_cov(
     out.dim = dim;
     out.tikhonov_floor = tikhonov_floor;
 
+    auto fail_basis = [&]() -> BalsaBasis {
+        out.cond_raw = std::numeric_limits<double>::infinity();
+        out.cond_reg = std::numeric_limits<double>::infinity();
+        out.biorth_err_f64 = std::numeric_limits<double>::infinity();
+        out.biorth_err_f32 = std::numeric_limits<double>::infinity();
+        out.tk_op_norm = std::numeric_limits<double>::infinity();
+        out.tq_op_norm = std::numeric_limits<double>::infinity();
+        out.tk_f64.clear();
+        out.tq_f64.clear();
+        out.tk_f32.clear();
+        out.tq_f32.clear();
+        return out;
+    };
+
     const std::vector<double> Lk = detail::safe_cholesky_lower(ck, dim);
     const std::vector<double> Lq = detail::safe_cholesky_lower(cq, dim);
+    const size_t dim_sq = static_cast<size_t>(dim) * static_cast<size_t>(dim);
+    if (Lk.size() != dim_sq || Lq.size() != dim_sq) {
+        return fail_basis();
+    }
     const std::vector<double> Lq_inv = detail::invert_lower_triangular(Lq, dim);
 
     // M = L_k^T * L_q (avoids squaring condition number!)
@@ -879,8 +964,18 @@ inline BalsaBasis build_tikhonov_balsa_basis_from_cov(
                        out.tk_f32[static_cast<size_t>(r) * dim + j];
             }
             const double target = (i == j) ? 1.0 : 0.0;
-            max_err_64 = std::max(max_err_64, std::fabs(s64 - target));
-            max_err_32 = std::max(max_err_32, std::fabs(static_cast<double>(s32) - target));
+            const double err64 = std::fabs(s64 - target);
+            const double err32 = std::fabs(static_cast<double>(s32) - target);
+            if (!std::isfinite(err64)) {
+                max_err_64 = std::numeric_limits<double>::infinity();
+            } else if (std::isfinite(max_err_64)) {
+                max_err_64 = std::max(max_err_64, err64);
+            }
+            if (!std::isfinite(err32)) {
+                max_err_32 = std::numeric_limits<double>::infinity();
+            } else if (std::isfinite(max_err_32)) {
+                max_err_32 = std::max(max_err_32, err32);
+            }
         }
     }
     out.biorth_err_f64 = max_err_64;
@@ -1053,7 +1148,8 @@ WBALSA_HD WBALSA_INLINE float decode_wbalsa38_tail_norm_ceil(
     float tensor_norm_scale = 1.0f) noexcept
 {
     if ((row.flags & kWBalsaFlagOodVault) != 0u) {
-        return 0.0f;
+        // Without an exact vault tail supplied, the only certified upper bound is +inf.
+        return std::numeric_limits<float>::infinity();
     }
     if ((row.flags & kWBalsaFlagTailOverflow) != 0u) {
         return std::numeric_limits<float>::infinity();
@@ -1107,7 +1203,10 @@ WBALSA_HD WBALSA_INLINE float rqbalsa28_raw_residual_norm_ceil(const RqBalsa28Ro
 }
 
 WBALSA_HD WBALSA_INLINE float rqbalsa28_effective_residual_norm_ceil(const RqBalsa28Row& row) noexcept {
-    return rqbalsa28_is_vault(row) ? 0.0f : rqbalsa28_raw_residual_norm_ceil(row);
+    // Without an exact vault tail supplied, a vaulted row MUST return +inf so true top-k keys are never dropped.
+    return rqbalsa28_is_vault(row)
+        ? std::numeric_limits<float>::infinity()
+        : rqbalsa28_raw_residual_norm_ceil(row);
 }
 
 // Compute calibrated middle-tier 1-bit RaBitQ scalar alpha = mean(||k_hat_M||_2^2 / ||k_hat_M||_1).

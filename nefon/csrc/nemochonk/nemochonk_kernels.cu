@@ -11618,8 +11618,9 @@ void dsa_mtp_seed_build_from_union_kernel(
         const int eff_past = d_past_len ? *d_past_len : host_past_len;
         const int raw_ucnt = d_union_count ? *d_union_count : 0;
         const int ucnt = min(max(raw_ucnt, 0), kExactUnionMaxN);
-        const int win_hi = max(0, eff_past + M);
-        const int win_lo = max(0, win_hi - kMtpSeedWindowTokens);
+        const int win_base_hi = max(0, eff_past + M);
+        const int win_hi = max(0, eff_past + M + kMtpSeedFutureSlack);
+        const int win_lo = max(0, win_base_hi - kMtpSeedWindowTokens);
         const int win_len = win_hi - win_lo;
 
         int lo = 0, hi = ucnt;

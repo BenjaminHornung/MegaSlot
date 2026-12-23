@@ -660,6 +660,68 @@ void test_core_v6_scale_and_perf() {
         base_mib, stage_mib, sp_ms, full_ms, reset_ms, pcie_ms_dec, pcie_ms_bin);
 }
 
+void test_transactional_pending_dirty_state() {
+    std::printf("[Test 5] Transactional deferred dirty-state commit & partial-write marking...\n");
+    constexpr uint32_t L = 64;
+    OpDiagShadowState shadow;
+    shadow.configure({2}, L);
+    std::vector<uint16_t> base0(L, 0x3C00u), base1(L, 0xBC00u);
+    CHECK(shadow.capture_expert(0, 0, base0.data(), base1.data()));
+    CHECK(shadow.capture_expert(0, 1, base0.data(), base1.data()));
+    shadow.finalize_capture();
+
+    OpDiagCartridge cart;
+    cart.num_layers = 1;
+    cart.latent_dim = L;
+    OpDiagDeltaEntry de;
+    de.layer_idx = 0;
+    de.expert_idx = 0;
+    de.kind = OpDiagScaleKind::Suh1;
+    de.storage = OpDiagStorage::SparseF32;
+    de.indices = {5};
+    de.values_f32 = {0.1f};
+    cart.entries.push_back(std::move(de));
+    cart.rebuild_index();
+
+    OpDiagActiveSet active;
+    active.set_slot(0, &cart, 1.0f);
+    std::vector<OpDiagShadowState::UploadItem> uploads;
+    OpDiagShadowState::PendingDirtyUpdate pending;
+    std::string err;
+
+    // Deferred recompose must NOT mutate dirty state before commit_dirty_update().
+    CHECK(shadow.recompose_active(active, uploads, nullptr, 0, &err, &pending));
+    CHECK(uploads.size() == 1 && pending.valid && !pending.is_reset);
+    CHECK(shadow.dirty_vector_count() == 0);
+    CHECK(shadow.expert_slot(0, 0)->dirty_suh1 == 0u);
+
+    // Partial failure marking records only the issued item as dirty (without calling commit_dirty_update).
+    OpDiagShadowState partial_shadow;
+    partial_shadow.configure({2}, L);
+    CHECK(partial_shadow.capture_expert(0, 0, base0.data(), base1.data()));
+    CHECK(partial_shadow.capture_expert(0, 1, base0.data(), base1.data()));
+    partial_shadow.finalize_capture();
+    partial_shadow.mark_item_dirty(0, 1, OpDiagScaleKind::Svh2);
+    CHECK(partial_shadow.dirty_vector_count() == 1);
+    CHECK(partial_shadow.expert_slot(0, 1)->dirty_svh2 == 1u);
+    CHECK(partial_shadow.expert_slot(0, 0)->dirty_suh1 == 0u);
+
+    // Committing pending apply updates dirty state atomically.
+    shadow.commit_dirty_update(pending);
+    CHECK(shadow.dirty_vector_count() == 1);
+    CHECK(shadow.expert_slot(0, 0)->dirty_suh1 == 1u);
+
+    // Deferred reset must NOT clear dirty state until commit_dirty_update().
+    OpDiagShadowState::PendingDirtyUpdate reset_pending;
+    CHECK(shadow.build_reset_to_base(uploads, nullptr, 0, false, &reset_pending));
+    CHECK(uploads.size() == 1 && reset_pending.valid && reset_pending.is_reset);
+    CHECK(shadow.dirty_vector_count() == 1);
+    shadow.commit_dirty_update(reset_pending);
+    CHECK(shadow.dirty_vector_count() == 0);
+    CHECK(shadow.expert_slot(0, 0)->dirty_suh1 == 0u);
+    std::printf("  PASS (deferred apply/reset commit & partial-write mark_item_dirty)\n");
+}
+
 } // namespace
 
 int main() {
@@ -667,6 +729,7 @@ int main() {
     test_10k_hot_swaps_zero_drift();
     test_cap_signs_and_loaders();
     test_core_v6_scale_and_perf();
+    test_transactional_pending_dirty_state();
 
     std::printf("\nSUMMARY: %d checks passed, %d failed\n", g_checks_passed, g_checks_failed);
     return (g_checks_failed == 0) ? 0 : 1;

@@ -388,20 +388,21 @@ void test_part3b_mtp_seed_and_candidate_scorer() {
         const int32_t cnt = exact_union_build_mtp_seed_cpu(
             U.data(), static_cast<int32_t>(U.size()), /*eff_past=*/1000, /*M=*/5,
             kMtpSeedWindowTokens, kMtpSeedMaxCap, seed.data());
-        // win_hi = 1005, win_lo = 749 -> U < 749 = {0,2,10,500} (4) + [749..1005) (256) = 260
-        check(cnt == 260, "seed count == 4 + 256 == 260");
+        // win_base_hi = 1005, win_hi = 1005 + kMtpSeedFutureSlack(11) = 1016, win_lo = 749
+        // -> U < 749 = {0,2,10,500} (4) + [749..1016) (267) = 271
+        check(cnt == 271, "seed count == 4 + 256 + 11 == 271");
         for (int i = 1; i < cnt; ++i) check(seed[i] > seed[i - 1], "seed strictly ascending & dedup");
-        check(seed[0] == 0 && seed[3] == 500 && seed[4] == 749 && seed[cnt - 1] == 1004, "seed boundary values exact");
+        check(seed[0] == 0 && seed[3] == 500 && seed[4] == 749 && seed[cnt - 1] == 1015, "seed boundary values exact");
 
-        // Short sequence < 256
+        // Short sequence < 256 (win_hi = 13 + 11 = 24)
         const int32_t short_cnt = exact_union_build_mtp_seed_cpu(
             U.data(), 3, /*eff_past=*/10, /*M=*/3, kMtpSeedWindowTokens, kMtpSeedMaxCap, seed.data());
-        check(short_cnt == 13 && seed[0] == 0 && seed[12] == 12, "short sequence seed == [0..13)");
+        check(short_cnt == 24 && seed[0] == 0 && seed[23] == 23, "short sequence seed == [0..24)");
 
-        // Empty U
+        // Empty U (win_lo = 246, win_hi = 502 + 11 = 513 -> 267 tokens)
         const int32_t empty_cnt = exact_union_build_mtp_seed_cpu(
             nullptr, 0, /*eff_past=*/500, /*M=*/2, kMtpSeedWindowTokens, kMtpSeedMaxCap, seed.data());
-        check(empty_cnt == 256 && seed[0] == 246 && seed[255] == 501, "empty U emits exact recent 256 window");
+        check(empty_cnt == 267 && seed[0] == 246 && seed[266] == 512, "empty U emits exact recent 256 + 11 future slack window");
     }
 
     // Candidate scorer tests (i4 with -7.5f offset vs wrong -8.0f sanity check + fp8 + causal mask + ties)

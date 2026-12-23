@@ -219,7 +219,8 @@ int32_t engine_eval_prefill(Eng& eng,
                             int start_pos,
                             bool return_logits,
                             bool& got_logits,
-                            const std::function<bool()>& cancel_check = nullptr) {
+                            const std::function<bool()>& cancel_check = nullptr,
+                            bool cancel_at_chunk_boundary_only = false) {
     got_logits = return_logits;
     auto run_fn = [&](auto&& fn) -> int32_t {
         using Ret = decltype(fn(return_logits));
@@ -236,7 +237,14 @@ int32_t engine_eval_prefill(Eng& eng,
         if (!v || v[0] == '\0') return false;
         return std::string(v) == "1" || std::string(v) == "true";
     }();
-    if constexpr (requires { eng.eval_prefill(ptr64, n, start_pos, std::function<bool()>{}); }) {
+    if constexpr (requires { eng.eval_prefill(ptr64, n, start_pos, std::function<bool()>{}, false); }) {
+        got_logits = true;
+        eng.eval_prefill(
+            ptr64, n, start_pos,
+            disable_prefill_cancel ? std::function<bool()>{} : cancel_check,
+            cancel_at_chunk_boundary_only);
+        return -1;
+    } else if constexpr (requires { eng.eval_prefill(ptr64, n, start_pos, std::function<bool()>{}); }) {
         got_logits = true;
         eng.eval_prefill(ptr64, n, start_pos, disable_prefill_cancel ? std::function<bool()>{} : cancel_check);
         return -1;
@@ -1827,16 +1835,21 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     if (toolwait_preempt_enabled()) {
         (void)tool_wait_arb_.tick_ttl(sched_now_ms);
     }
+    const size_t req_total_tokens = prompt_ids.size() + static_cast<size_t>(std::max(0, params.max_tokens));
+    const uint64_t est_budget_bytes = static_cast<uint64_t>(req_total_tokens) * 64ULL;
     struct ToolWaitTurnGuard {
         ToolWaitArbitrator& arb;
-        std::string sess_key;
+        int slot_id = -1;
+        std::string finish_reason = "stop";
+        uint64_t ttl_ms = 0;
         bool active = false;
         ~ToolWaitTurnGuard() noexcept {
-            if (active) {
-                (void)arb.finish_turn(sess_key, "stop", NemoChonkHttpServer::scheduler_now_ms());
+            if (active && slot_id >= 0) {
+                (void)arb.finish_turn_by_slot(
+                    slot_id, finish_reason, NemoChonkHttpServer::scheduler_now_ms(), ttl_ms);
             }
         }
-    } tw_turn_guard{tool_wait_arb_, req_session_key, false};
+    } tw_turn_guard{tool_wait_arb_, -1, "stop", 0, false};
     bool is_primary_cont = false;
     if (engine_.session_parking_enabled() && !prompt_ids.empty()) {
         const SessionDecision sdec = engine_.classify_session_request(
@@ -1854,9 +1867,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 is_primary_cont,
                 /*is_guest_eligible=*/(sdec.action == SessionAction::RunGuest ||
                                        params.priority == RequestPriority::Background),
-                static_cast<uint64_t>(prompt_ids.size() + static_cast<size_t>(std::max(0, params.max_tokens))) * 64ULL,
-                sched_now_ms);
+                est_budget_bytes,
+                sched_now_ms,
+                req_total_tokens);
             if (tw_out.slot_admitted) {
+                tw_turn_guard.slot_id = tw_out.slot_id;
                 tw_turn_guard.active = true;
             }
         }
@@ -1886,11 +1901,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             tw_req.priority = (params.priority == RequestPriority::Background)
                 ? SessionPriorityClass::Background
                 : SessionPriorityClass::Interactive;
-            tw_req.is_guest_eligible = is_guest_run;
+            // Never admit oversized requests as guests here; guest admission happens exclusively
+            // in evaluate_tool_wait_guest_policy with the kGuestMaxTotalTokens cap enforced.
+            tw_req.is_guest_eligible = false;
             tw_req.is_tool_continuation = !is_guest_run && is_primary_cont;
             tw_req.request_4m_pin = !is_guest_run;
+            tw_req.estimated_budget_bytes = est_budget_bytes;
             tw_req.kv_bytes = static_cast<uint64_t>(prompt_ids.size()) * 256ULL;
             const auto tw_admit = tool_wait_arb_.admit_request(tw_req, sched_now_ms);
+            tw_turn_guard.slot_id = tw_admit.slot_id;
             tw_turn_guard.active = (tw_admit.slot_id >= 0);
         }
         {
@@ -3193,6 +3212,26 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         gen_turn_guard.dismiss();
     }
 
+    // Promote to TOOL_WAIT_HOT strictly inside the TurnGate lease (tw_turn_guard destructs
+    // before lease releases), so an already-queued request cannot sneak in ahead of promotion.
+    if (toolwait_preempt_enabled() && tw_turn_guard.active && !is_guest_run &&
+        !res.aborted && !res.preempted && !res.console_aborted && has_tools) {
+        std::string tw_check_text;
+        if (!forced_tool_name.empty() && !params.start_in_think) {
+            tw_check_text = "[TOOL_CALLS]" + forced_tool_name + "[ARGS]";
+        }
+        tw_check_text += raw_text;
+        std::string dummy_r, dummy_c;
+        nlohmann::json parsed_tw_calls;
+        Mistral5StreamParser::parse_response(tw_check_text, dummy_r, dummy_c, parsed_tw_calls, "tw_");
+        if (parsed_tw_calls.is_array() && !parsed_tw_calls.empty()) {
+            tw_turn_guard.finish_reason = "tool_calls";
+            tw_turn_guard.ttl_ms = toolwait_ttl_ms_from_env();
+            std::lock_guard<std::mutex> lk(last_turn_sess_mtx_);
+            last_turn_sess_.erase(rid);
+        }
+    }
+
     return res;
 }
 
@@ -3275,86 +3314,31 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
         engine_.set_pending_prefix_breakpoints(cache_breakpoints);
     }
 
-    const int suf_len = static_cast<int>(prompt_ids.size() - prefill_plan.eval_start);
     bool got_logits = false;
-    bool chunk_preempted = false;
-    size_t committed_end = prefill_plan.eval_start;
-    if (suf_len > 0) {
-        if (warm_chunk_preempt_enabled()) {
-            WarmChunkPreemptGuard warm_guard(kDefaultWarmChunkTokens);
-            committed_end = run_chunk_granular_warm(
-                prefill_plan.eval_start,
-                prompt_ids.size(),
-                kDefaultWarmChunkTokens,
-                combined_cancel,
-                [&](size_t chunk_start, size_t chunk_len) -> bool {
-                    // Pass null mid-chunk cancel so engine_eval_prefill NEVER resets GDP-H3
-                    // state mid-chunk; cancellation takes effect strictly at completed 512-tok boundaries.
-                    (void)engine_eval_prefill(
-                        engine_,
-                        prompt_ids32.data() + chunk_start,
-                        prompt_ids.data() + chunk_start,
-                        static_cast<int>(chunk_len),
-                        static_cast<int>(chunk_start),
-                        /*return_logits=*/false,
-                        got_logits,
-                        nullptr);
-                    return true;
-                },
-                [&](size_t done_end) {
-                    engine_.capture_prefix_snapshot();
-                    if (!cache_breakpoints.empty()) {
-                        std::vector<int> done_bps;
-                        for (int bp : cache_breakpoints) {
-                            if (bp > 0 && static_cast<size_t>(bp) <= done_end) {
-                                done_bps.push_back(bp);
-                            }
-                        }
-                        if (!done_bps.empty()) {
-                            (void)engine_.pin_prefix_boundaries(prompt_ids.data(), done_end, done_bps);
-                        }
-                    }
-                },
-                &warm_guard);
-            chunk_preempted = warm_guard.yielded();
-            wres.committed_tokens = committed_end;
-            wres.chunk_preempted = chunk_preempted;
-        } else {
-            try {
-                (void)engine_eval_prefill(
-                    engine_,
-                    prompt_ids32.data() + prefill_plan.eval_start,
-                    prompt_ids.data() + prefill_plan.eval_start,
-                    suf_len,
-                    static_cast<int>(prefill_plan.eval_start),
-                    /*return_logits=*/false,
-                    got_logits,
-                    combined_cancel);
-                committed_end = prompt_ids.size();
-                wres.committed_tokens = committed_end;
-            } catch (const NemoChonkCancelled&) {
-                wres.aborted = true;
-                cancelled_.fetch_add(1);
-                return wres;
-            }
-            engine_.capture_prefix_snapshot();
-            if (!cache_breakpoints.empty()) {
-                (void)engine_.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
-            }
-        }
-    } else {
-        engine_.capture_prefix_snapshot();
-        if (!cache_breakpoints.empty()) {
-            (void)engine_.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
-        }
-        wres.committed_tokens = prompt_ids.size();
-    }
+    run_warm_prefill_once(
+        engine_,
+        prompt_ids32,
+        prompt_ids,
+        prefill_plan,
+        cache_breakpoints,
+        /*boundary_cancel_only=*/warm_chunk_preempt_enabled(),
+        combined_cancel,
+        [&](const int32_t* p32, const int64_t* p64, int n, int start_pos,
+            const std::function<bool()>& cc, bool boundary_only) {
+            (void)engine_eval_prefill(
+                engine_, p32, p64, n, start_pos, /*return_logits=*/false, got_logits, cc, boundary_only);
+        },
+        wres);
     const auto tp1 = std::chrono::steady_clock::now();
     wres.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
-    if (chunk_preempted || stop_requested_.load(std::memory_order_relaxed) || combined_cancel()) {
+    if (wres.aborted) {
+        cancelled_.fetch_add(1);
+        return wres;
+    }
+    if (stop_requested_.load(std::memory_order_relaxed) || combined_cancel()) {
         wres.aborted = true;
-        wres.cached = (committed_end > prefill_plan.eval_start);
+        wres.cached = (wres.committed_tokens > 0);
         cancelled_.fetch_add(1);
         return wres;
     }

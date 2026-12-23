@@ -1126,6 +1126,72 @@ static void test_layouts_and_budgets() {
                 mib(tok_16m_bin * 8 * 28), mib(tok_16m_bin * 9 * 28));
 }
 
+static void test_opus_p2_bounds_cholesky_and_norm() {
+    std::printf("=== Test 7: Opus P2 #4/#5/#6 (Vault +inf, NaN Cholesky, NaN/Underflow Norm) ===\n");
+    // P2 #4: Vaulted W-BALSA-38 and RQ-BALSA-28 rows MUST return +inf without an exact tail.
+    WBalsa38Row wrow{};
+    wrow.flags = kWBalsaFlagOodVault;
+    CHECK(std::isinf(decode_wbalsa38_tail_norm_ceil(wrow, 1.0f)) &&
+              decode_wbalsa38_tail_norm_ceil(wrow, 1.0f) > 0.0f,
+          "Vaulted WBalsa38Row tail norm must be +inf");
+    float q_h[128] = {};
+    float q_tn[1] = {1.0f};
+    float w_h[1] = {1.0f};
+    const ScoreBounds wb = wbalsa38_score_bounds(q_h, q_tn, w_h, 1, wrow, 1.0f);
+    CHECK(std::isinf(wb.upper) && wb.upper > 0.0f && std::isinf(wb.lower) && wb.lower < 0.0f,
+          "Vaulted WBalsa38Row score_bounds must be {-inf, +inf}");
+
+    RqBalsa28Row rrow{};
+    rrow.tail_norm_fp16 = f32_to_fp16_ceil_bits(1.25f);
+    rqbalsa28_set_vault(&rrow, true);
+    CHECK(std::isinf(rqbalsa28_effective_residual_norm_ceil(rrow)) &&
+              rqbalsa28_effective_residual_norm_ceil(rrow) > 0.0f,
+          "Vaulted RqBalsa28Row effective residual norm must be +inf");
+    const ScoreBounds rb_no_tail = rqbalsa28_sign64_score_bounds(q_h, q_tn, w_h, 1, rrow, 0.5f, nullptr);
+    CHECK(std::isinf(rb_no_tail.upper) && rb_no_tail.upper > 0.0f,
+          "Vaulted RqBalsa28Row sign64 without exact tail must return +inf upper bound");
+    float exact_tail[96] = {};
+    const ScoreBounds rb_with_tail = rqbalsa28_sign64_score_bounds(q_h, q_tn, w_h, 1, rrow, 0.5f, exact_tail);
+    CHECK(std::isfinite(rb_with_tail.upper) && std::isfinite(rb_with_tail.lower),
+          "Vaulted RqBalsa28Row sign64 WITH exact tail must return finite bounds");
+    const ScoreBounds rb_2bit = rqbalsa28_2bit32_score_bounds(q_h, q_tn, w_h, 1, rrow, 0.5f);
+    CHECK(std::isinf(rb_2bit.upper) && rb_2bit.upper > 0.0f,
+          "Vaulted RqBalsa28Row 2bit32 without exact tail must return +inf upper bound");
+
+    // P2 #5: Cholesky must fail cleanly on NaN covariance (never report biorth_err == 0.0).
+    constexpr int B = 4;
+    std::vector<double> ck(B * B, 0.0), cq(B * B, 0.0);
+    for (int i = 0; i < B; ++i) {
+        ck[static_cast<size_t>(i) * B + i] = 1.0;
+        cq[static_cast<size_t>(i) * B + i] = 1.0;
+    }
+    ck[0] = std::numeric_limits<double>::quiet_NaN();
+    const BalsaBasis bad_basis = build_tikhonov_balsa_basis_from_cov(ck, cq, B);
+    CHECK(bad_basis.tk_f64.empty() && bad_basis.tq_f64.empty() &&
+              !std::isfinite(bad_basis.biorth_err_f64) && !std::isfinite(bad_basis.biorth_err_f32),
+          "NaN covariance must fail cleanly from Cholesky with non-finite biorth_err");
+
+    // P2 #6: Fast FP32 norm returns +inf on NaN/Inf and stays positive on underflowing inputs.
+    const float nan_vec[4] = {0.5f, std::numeric_limits<float>::quiet_NaN(), 0.25f, 0.0f};
+    const float inf_vec[4] = {0.5f, std::numeric_limits<float>::infinity(), 0.25f, 0.0f};
+    const float zero_vec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float tiny_vec[4] = {1e-25f, 1e-25f, 1e-25f, 1e-25f};
+    const float sub_vec[4]  = {1e-44f, 0.0f, 0.0f, 0.0f};
+    CHECK(std::isinf(l2_norm_upper_fast_f32(nan_vec, 4)) && l2_norm_upper_fast_f32(nan_vec, 4) > 0.0f,
+          "l2_norm_upper_fast_f32(NaN) must be +inf");
+    CHECK(std::isinf(l2_norm_upper_fast_f32(inf_vec, 4)) && l2_norm_upper_fast_f32(inf_vec, 4) > 0.0f,
+          "l2_norm_upper_fast_f32(Inf) must be +inf");
+    CHECK(l2_norm_upper_fast_f32(zero_vec, 4) == 0.0f,
+          "l2_norm_upper_fast_f32(0) must be 0.0f");
+    const float tiny_n = l2_norm_upper_fast_f32(tiny_vec, 4);
+    const float sub_n  = l2_norm_upper_fast_f32(sub_vec, 4);
+    CHECK(tiny_n >= 2e-25f && std::isfinite(tiny_n),
+          "l2_norm_upper_fast_f32(1e-25) must stay positive and >= true norm");
+    CHECK(sub_n >= 1e-44f && std::isfinite(sub_n),
+          "l2_norm_upper_fast_f32(1e-44) must stay positive and >= true norm");
+    std::printf("  PASS (vault +inf, NaN Cholesky rejection, NaN/Inf/underflow fast norm)\n");
+}
+
 int main() {
     test_subspace_rwht_orthogonality();
     test_tikhonov_biorthogonality();
@@ -1133,6 +1199,7 @@ int main() {
     test_100k_bound_stress_and_sqnr();
     test_64k_exact_topk_gvr_and_page_balsa();
     test_layouts_and_budgets();
+    test_opus_p2_bounds_cholesky_and_norm();
 
     if (g_failures == 0) {
         std::printf("\n[PASS] ALL Block 4A W-BALSA/RQ-BALSA/Page-BALSA/GVR CPU tests PASSED with 0 failures!\n");

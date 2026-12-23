@@ -31,7 +31,8 @@ inline constexpr int      kExactUnionRadixBins     = 1 << kExactUnionRadixBits; 
 inline constexpr uint32_t kExactUnionSentinel      = 0xFFFFFFFFu;
 inline constexpr int      kExactUnion3PassMaxSeq   = 16777215; // 0x00FFFFFF: max valid p <= 0x00FFFFFE < 0x00FFFFFF (sentinel low 24b)
 inline constexpr int      kMtpSeedWindowTokens     = 256;
-inline constexpr int      kMtpSeedMaxCap           = kExactUnionMaxN + kMtpSeedWindowTokens; // 45,312
+inline constexpr int      kMtpSeedFutureSlack      = kExactUnionMaxM; // 11 (covers post-verify accepted steps)
+inline constexpr int      kMtpSeedMaxCap           = kExactUnionMaxN + kMtpSeedWindowTokens + kMtpSeedFutureSlack; // 45,323
 inline constexpr int      kVerifyRegimeAllSparseBit = (1 << 14); // unused bit in v_regime (bits 0..1, 4..10, 12..13 used)
 
 inline constexpr size_t exact_union_align_256(size_t n) noexcept {
@@ -533,8 +534,9 @@ inline int32_t exact_union_build_mtp_seed_cpu(
 {
     if (!out_seed || max_cap <= 0) return 0;
     const int clamped_ucnt = std::max(0, static_cast<int>(ucnt));
-    const int win_hi = std::max(0, eff_past + M);
-    const int win_lo = std::max(0, win_hi - std::max(0, window_tokens));
+    const int win_base_hi = std::max(0, eff_past + M);
+    const int win_hi = std::max(0, eff_past + M + kMtpSeedFutureSlack);
+    const int win_lo = std::max(0, win_base_hi - std::max(0, window_tokens));
     const int win_len = win_hi - win_lo;
 
     // lower_bound in strictly ascending unique_pos[0..clamped_ucnt)

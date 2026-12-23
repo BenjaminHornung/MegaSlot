@@ -2920,6 +2920,10 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         // so old pre-StreamIndex caches cleanly miss and unset/=1/=true produce the same key.
         const bool fp_stream_index = dsa_stream_index_env && (preview_max_idx_k <= kStreamIndexMaxTopK);
         fpi.env_flags.emplace_back("NEFON_DSA_STREAM_INDEX", fp_stream_index ? "1" : "0");
+        fpi.env_flags.emplace_back("NEFON_LORA_COALESCED_MTILED",
+                                   lora_coalesced_mtiled_enabled() ? "1" : "0");
+        fpi.env_flags.emplace_back("NEFON_LORA_FUSED_MULTISLOT",
+                                   lora_fused_multislot_enabled() ? "1" : "0");
 
         mslot_fp = mslot::compute_mslot_fingerprint(fpi);
         mslot_fp_hex = mslot::hex16(mslot_fp);
@@ -8550,7 +8554,8 @@ void NemoChonkEngine::eval_prefill(
     const int64_t* tokens,
     int n_tokens,
     int start_pos,
-    const std::function<bool()>& cancel_check)
+    const std::function<bool()>& cancel_check,
+    bool cancel_at_chunk_boundary_only)
 {
     if (!initialized_) {
         throw std::runtime_error("NemoChonkEngine::eval_prefill: engine not initialized");
@@ -8669,13 +8674,15 @@ void NemoChonkEngine::eval_prefill(
             (next_snap_idx < snap_targets.size() && cur_pos_ + m == snap_targets[next_snap_idx]);
         const int64_t peek_next = (off + m < rem) ? tokens[eval_offset + off + m] : -1;
         const int chunk_start_pos = cur_pos_;
+        const std::function<bool()> mid_chunk_cancel =
+            cancel_at_chunk_boundary_only ? std::function<bool()>{} : cancel_check;
         try {
             if (use_sb && m >= 512 && (m % max_chunk_) == 0) {
                 forward_prefill_superbatch(
                     tokens + eval_offset + off, m,
                     /*compute_logits=*/is_last,
                     /*return_logits=*/is_last,
-                    cancel_check,
+                    mid_chunk_cancel,
                     /*skip_host_sync_if_no_copy=*/!is_last,
                     peek_next);
             } else {
@@ -8685,7 +8692,7 @@ void NemoChonkEngine::eval_prefill(
                               /*all_token_logits=*/false,
                               /*save_spec_hist=*/false,
                               nullptr,
-                              (m == 1 ? std::function<bool()>{} : cancel_check),
+                              (m == 1 ? std::function<bool()>{} : mid_chunk_cancel),
                               /*skip_host_sync_if_no_copy=*/!is_last,
                               peek_next);
             }

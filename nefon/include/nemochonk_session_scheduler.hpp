@@ -335,6 +335,13 @@ public:
         return true;
     }
 
+    bool set_pinned_4m_primary(int slot_id, bool pinned) noexcept {
+        Slot* s = slot_ptr(slot_id);
+        if (!s || s->session_id.empty()) return false;
+        s->is_pinned_4m_primary = pinned;
+        return true;
+    }
+
     bool release_slot(int slot_id) noexcept {
         Slot* s = slot_ptr(slot_id);
         if (!s) return false;
@@ -654,7 +661,7 @@ public:
         uint64_t ev_bytes = 0;
         const bool was_parked = (pool_.find_by_session(req.session_id) >= 0);
         const int sid = pool_.allocate_or_get(
-            req.session_id, now_ms, req.priority, req.request_4m_pin,
+            req.session_id, now_ms, req.priority, /*pin_4m_primary=*/false,
             req.kv_bytes, req.idx_bytes, &ev_bytes, nullptr);
         if (sid < 0) {
             out.decision = ArbitrateDecision::RejectedNoSlot;
@@ -666,8 +673,12 @@ public:
         active_running_slot_id_ = sid;
         if (req.request_4m_pin || primary_slot_id_ < 0 || req.priority == SessionPriorityClass::Interactive) {
             if (primary_slot_id_ < 0 || req.request_4m_pin || primary_session_id_ == req.session_id) {
+                if (primary_slot_id_ >= 0 && primary_slot_id_ != sid) {
+                    (void)pool_.set_pinned_4m_primary(primary_slot_id_, false);
+                }
                 primary_slot_id_ = sid;
                 primary_session_id_ = req.session_id;
+                (void)pool_.set_pinned_4m_primary(sid, req.request_4m_pin);
             }
         }
         out.slot_id = sid;
@@ -689,50 +700,17 @@ public:
                      uint64_t ttl_ms_override = 0) {
         std::lock_guard<std::mutex> lk(mtx_);
         (void)tick_ttl_locked(now_ms);
-
         const int sid = pool_.find_by_session(session_id);
-        if (sid < 0) return false;
-        const auto sopt = pool_.get_slot(sid);
-        if (!sopt) return false;
+        return finish_turn_by_slot_locked(sid, finish_reason, now_ms, ttl_ms_override);
+    }
 
-        // Guest turn completion.
-        if (sid == active_guest_slot_id_ || sopt->state == HotSlotState::GuestActive) {
-            pool_.release_slot(sid);
-            if (sid == active_guest_slot_id_) {
-                active_guest_slot_id_ = -1;
-                active_guest_session_id_.clear();
-                active_guest_label_.clear();
-            }
-            return true;
-        }
-
-        // Non-guest running turn completion.
-        if (sid == active_running_slot_id_) {
-            active_running_slot_id_ = -1;
-        }
-
-        if (cfg_.enabled && is_tool_call_finish_reason(finish_reason)) {
-            const uint64_t ttl = (ttl_ms_override > 0) ? ttl_ms_override : cfg_.tool_wait_ttl_ms;
-            if (pool_.enter_tool_wait(sid, now_ms, ttl)) {
-                primary_slot_id_ = sid;
-                primary_session_id_ = session_id;
-                tool_wait_hot_ = true;
-                primary_resume_pending_ = false;
-                ++total_tool_waits_entered_;
-                return true;
-            }
-        }
-
-        if (sopt->is_pinned_4m_primary) {
-            pool_.park_slot(sid, now_ms);
-        } else {
-            pool_.park_slot(sid, now_ms);
-        }
-        if (sid == primary_slot_id_ && tool_wait_hot_) {
-            tool_wait_hot_ = false;
-            primary_resume_pending_ = false;
-        }
-        return true;
+    bool finish_turn_by_slot(int slot_id,
+                             std::string_view finish_reason,
+                             uint64_t now_ms,
+                             uint64_t ttl_ms_override = 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        (void)tick_ttl_locked(now_ms);
+        return finish_turn_by_slot_locked(slot_id, finish_reason, now_ms, ttl_ms_override);
     }
 
     // Promotes an already-completed non-guest turn (which parked on RAII exit) into TOOL_WAIT_HOT.
@@ -748,13 +726,19 @@ public:
         int sid = pool_.find_by_session(session_id);
         if (sid < 0) {
             sid = pool_.allocate_or_get(
-                session_id, now_ms, SessionPriorityClass::Interactive, pin_4m_primary,
+                session_id, now_ms, SessionPriorityClass::Interactive, /*pin_4m_primary=*/false,
                 kv_bytes, idx_bytes, nullptr, nullptr);
             if (sid < 0) return false;
         }
         pool_.mark_running(sid, now_ms, false);
         const uint64_t ttl = (ttl_ms_override > 0) ? ttl_ms_override : cfg_.tool_wait_ttl_ms;
         if (!pool_.enter_tool_wait(sid, now_ms, ttl)) return false;
+        if (primary_slot_id_ >= 0 && primary_slot_id_ != sid) {
+            (void)pool_.set_pinned_4m_primary(primary_slot_id_, false);
+        }
+        if (pin_4m_primary) {
+            (void)pool_.set_pinned_4m_primary(sid, true);
+        }
         active_running_slot_id_ = -1;
         primary_slot_id_ = sid;
         primary_session_id_ = session_id;
@@ -851,6 +835,53 @@ public:
     }
 
 private:
+    bool finish_turn_by_slot_locked(int sid,
+                                    std::string_view finish_reason,
+                                    uint64_t now_ms,
+                                    uint64_t ttl_ms_override) {
+        if (sid < 0) return false;
+        const auto sopt = pool_.get_slot(sid);
+        if (!sopt || sopt->state == HotSlotState::Idle) return false;
+
+        // Guest turn completion.
+        if (sid == active_guest_slot_id_ || sopt->state == HotSlotState::GuestActive) {
+            pool_.release_slot(sid);
+            if (sid == active_guest_slot_id_) {
+                active_guest_slot_id_ = -1;
+                active_guest_session_id_.clear();
+                active_guest_label_.clear();
+            }
+            return true;
+        }
+
+        // Non-guest running turn completion.
+        if (sid == active_running_slot_id_) {
+            active_running_slot_id_ = -1;
+        }
+
+        if (cfg_.enabled && is_tool_call_finish_reason(finish_reason)) {
+            const uint64_t ttl = (ttl_ms_override > 0) ? ttl_ms_override : cfg_.tool_wait_ttl_ms;
+            if (pool_.enter_tool_wait(sid, now_ms, ttl)) {
+                if (primary_slot_id_ >= 0 && primary_slot_id_ != sid) {
+                    (void)pool_.set_pinned_4m_primary(primary_slot_id_, false);
+                }
+                primary_slot_id_ = sid;
+                primary_session_id_ = sopt->session_id;
+                tool_wait_hot_ = true;
+                primary_resume_pending_ = false;
+                ++total_tool_waits_entered_;
+                return true;
+            }
+        }
+
+        pool_.park_slot(sid, now_ms);
+        if (sid == primary_slot_id_ && tool_wait_hot_) {
+            tool_wait_hot_ = false;
+            primary_resume_pending_ = false;
+        }
+        return true;
+    }
+
     size_t tick_ttl_locked(uint64_t now_ms) {
         const std::vector<int> expired = pool_.expire_tool_waits(now_ms);
         for (int sid : expired) {

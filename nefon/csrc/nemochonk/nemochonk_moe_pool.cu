@@ -9521,8 +9521,31 @@ bool NemoChonkMoePool::ensure_opdiag_pinned_stage(size_t need_elems) noexcept {
 }
 
 void NemoChonkMoePool::set_opdiag_shadow_enabled(bool on) {
-    opdiag_shadow_enabled_ = on;
     if (!on) {
+        // Restore any modified GPU scales back to immutable base BEFORE clearing the shadow.
+        if (opdiag_shadow_enabled_ && exl3_mode_ && opdiag_shadow_.ready() &&
+            opdiag_shadow_.dirty_vector_count() > 0) {
+            bool restored = reset_opdiag_to_base(nullptr);
+            if (!restored) {
+                std::vector<OpDiagShadowState::UploadItem> uploads;
+                OpDiagShadowState::PendingDirtyUpdate pending;
+                if (opdiag_shadow_.build_reset_to_base(uploads, nullptr, 0, false, &pending)) {
+                    bool all_ok = true;
+                    for (const auto& item : uploads) {
+                        if (item.dev_dst == nullptr) continue;
+                        if (cudaMemcpy(item.dev_dst, item.host_src, item.bytes,
+                                       cudaMemcpyHostToDevice) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            all_ok = false;
+                        }
+                    }
+                    if (all_ok) {
+                        opdiag_shadow_.commit_dirty_update(pending);
+                    }
+                }
+            }
+        }
+        opdiag_shadow_enabled_ = false;
         if (opdiag_h2d_recorded_ && ev_opdiag_h2d_ != nullptr) {
             (void)cudaEventSynchronize(ev_opdiag_h2d_);
             opdiag_h2d_recorded_ = false;
@@ -9539,6 +9562,7 @@ void NemoChonkMoePool::set_opdiag_shadow_enabled(bool on) {
         opdiag_shadow_.clear();
         return;
     }
+    opdiag_shadow_enabled_ = true;
     if (exl3_mode_ && !opdiag_shadow_.ready() && !layers_.empty()) {
         capture_opdiag_shadow_from_device();
     }
@@ -9577,30 +9601,43 @@ bool NemoChonkMoePool::apply_opdiag_deltas(const OpDiagActiveSet& active, cudaSt
         }
     }
     std::vector<OpDiagShadowState::UploadItem> uploads;
+    OpDiagShadowState::PendingDirtyUpdate pending;
     std::string err;
     if (!opdiag_shadow_.recompose_active(
-            active, uploads, h_opdiag_stage_, h_opdiag_stage_elems_, &err)) {
+            active, uploads, h_opdiag_stage_, h_opdiag_stage_elems_, &err, &pending)) {
         return false;
     }
-    bool issued_any = false;
-    for (const auto& item : uploads) {
+    std::vector<size_t> issued_indices;
+    issued_indices.reserve(uploads.size());
+    for (size_t i = 0; i < uploads.size(); ++i) {
+        const auto& item = uploads[i];
         if (item.dev_dst == nullptr) {
             continue;
         }
         if (cudaMemcpyAsync(item.dev_dst, item.host_src, item.bytes,
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             (void)cudaGetLastError();
+            // Conservatively mark already-issued device writes dirty so reset/disable restores them.
+            for (size_t idx : issued_indices) {
+                opdiag_shadow_.mark_item_dirty(
+                    uploads[idx].layer_idx, uploads[idx].expert_idx, uploads[idx].kind);
+            }
             return false;
         }
-        issued_any = true;
+        issued_indices.push_back(i);
     }
-    if (issued_any) {
+    if (!issued_indices.empty()) {
         if (cudaEventRecord(ev_opdiag_h2d_, stream) != cudaSuccess) {
             (void)cudaGetLastError();
+            for (size_t idx : issued_indices) {
+                opdiag_shadow_.mark_item_dirty(
+                    uploads[idx].layer_idx, uploads[idx].expert_idx, uploads[idx].kind);
+            }
             return false;
         }
         opdiag_h2d_recorded_ = true;
     }
+    opdiag_shadow_.commit_dirty_update(pending);
     return true;
 }
 
@@ -9629,8 +9666,9 @@ bool NemoChonkMoePool::reset_opdiag_to_base(cudaStream_t stream) {
         }
     }
     std::vector<OpDiagShadowState::UploadItem> uploads;
+    OpDiagShadowState::PendingDirtyUpdate pending;
     if (!opdiag_shadow_.build_reset_to_base(
-            uploads, h_opdiag_stage_, h_opdiag_stage_elems_, false)) {
+            uploads, h_opdiag_stage_, h_opdiag_stage_elems_, false, &pending)) {
         return false;
     }
     bool issued_any = false;
@@ -9652,6 +9690,7 @@ bool NemoChonkMoePool::reset_opdiag_to_base(cudaStream_t stream) {
         }
         opdiag_h2d_recorded_ = true;
     }
+    opdiag_shadow_.commit_dirty_update(pending);
     return true;
 }
 
