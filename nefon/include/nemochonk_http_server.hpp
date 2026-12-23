@@ -1687,15 +1687,56 @@ struct ThinkLoopDetector {
     static constexpr int kWindowCap = 1024;
     static constexpr int kDefaultNGram = 24;
     static constexpr int kDefaultMinRepeats = 3;
+    static constexpr int kPromptQuoteMinRepeats = 6;
     static constexpr int kDefaultMinDistinct = 4;
+    static constexpr size_t kPromptSeedTailCap = 4096;
 
     std::array<int64_t, kWindowCap> ring{};
     int head = 0;
     int count = 0;
+    std::unordered_set<uint64_t> prompt_ngrams;
+    int prompt_ngram_len = 0;
+
+    static uint64_t hash_ngram(const int64_t* toks, int len) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        for (int i = 0; i < len; ++i) {
+            const uint64_t u = static_cast<uint64_t>(toks[i]);
+            for (int shift = 0; shift < 64; shift += 8) {
+                h ^= (u >> shift) & 0xFFULL;
+                h *= 1099511628211ULL;
+            }
+        }
+        return h;
+    }
 
     void reset() noexcept {
         head = 0;
         count = 0;
+        prompt_ngrams.clear();
+        prompt_ngram_len = 0;
+    }
+
+    void seed_prompt_tokens(
+        const int64_t* prompt_toks,
+        size_t n,
+        int ngram_len = kDefaultNGram)
+    {
+        prompt_ngrams.clear();
+        prompt_ngram_len = 0;
+        if (!prompt_toks || ngram_len <= 0 || n < static_cast<size_t>(ngram_len)) {
+            return;
+        }
+        const size_t start = (n > kPromptSeedTailCap) ? (n - kPromptSeedTailCap) : 0;
+        const size_t span = n - start;
+        if (span < static_cast<size_t>(ngram_len)) {
+            return;
+        }
+        const size_t windows = span - static_cast<size_t>(ngram_len) + 1;
+        prompt_ngrams.reserve(windows);
+        for (size_t i = 0; i < windows; ++i) {
+            prompt_ngrams.insert(hash_ngram(prompt_toks + start + i, ngram_len));
+        }
+        prompt_ngram_len = ngram_len;
     }
 
     void push(int64_t tok) noexcept {
@@ -1715,7 +1756,14 @@ struct ThinkLoopDetector {
         for (int i = 0; i < count; ++i) {
             linear[i] = ring[static_cast<size_t>((start + i) % kWindowCap)];
         }
-        return detect_think_loop(linear, count, ngram_len, min_repeats, min_distinct);
+        int eff_min_repeats = min_repeats;
+        if (!prompt_ngrams.empty() && ngram_len == prompt_ngram_len && count >= ngram_len) {
+            const uint64_t pat_h = hash_ngram(linear + count - ngram_len, ngram_len);
+            if (prompt_ngrams.find(pat_h) != prompt_ngrams.end()) {
+                eff_min_repeats = std::max(min_repeats * 2, kPromptQuoteMinRepeats);
+            }
+        }
+        return detect_think_loop(linear, count, ngram_len, eff_min_repeats, min_distinct);
     }
 };
 

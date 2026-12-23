@@ -2217,6 +2217,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         // on disabled-tool rounds (allowing final-answer verification) and true only on active tool rounds.
         persistent_ctrl.has_active_tools = has_tools;
         persistent_ctrl.anti_loop_enabled = params.persistent_mode;
+        if (persistent_ctrl.anti_loop_enabled && !prompt_ids.empty()) {
+            persistent_ctrl.loop_detector.seed_prompt_tokens(prompt_ids.data(), prompt_ids.size());
+        }
         persistent_ctrl.max_continuous_nudges = resolve_persistent_max_nudges_from_env();
         persistent_ctrl.max_checks = std::clamp(params.persistent_max_checks, 0, 32);
         persistent_ctrl.passes_remaining = persistent_fixed

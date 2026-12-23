@@ -1448,6 +1448,39 @@ static void test_persistent_loop_and_close_think_guards() {
                   "PersistToolXml: leaked tool markup disarms controller with tool_xml_in_think");
         }
 
+        // W3A-6 regression (id=10, 6959ea12): quoting a 24-token user prompt 3-5x while
+        // analyzing the question must NOT false-positive ThinkLoopDetector, whereas 6x+
+        // verbatim echo or 3x novel reasoning degeneration still triggers immediately.
+        {
+            std::vector<int64_t> user_prompt(32);
+            for (size_t i = 0; i < user_prompt.size(); ++i) {
+                user_prompt[i] = 5000 + static_cast<int64_t>(i);
+            }
+            ThinkLoopDetector det;
+            det.seed_prompt_tokens(user_prompt.data(), user_prompt.size());
+            // Quote tokens [4..27] (24 tokens) 4 times with reasoning tokens in between.
+            for (int rep = 0; rep < 4; ++rep) {
+                for (int k = 0; k < 24; ++k) det.push(user_prompt[static_cast<size_t>(4 + k)]);
+                if (rep < 3) {
+                    for (int filler = 0; filler < 10; ++filler) det.push(9000 + rep * 20 + filler);
+                }
+            }
+            check(!det.is_looping(), "ThinkLoopPromptQuote: 4x user-prompt quote must not false-positive");
+            // 2 more verbatim echoes (total 6x) must still trigger loop stop.
+            for (int rep = 0; rep < 2; ++rep) {
+                for (int k = 0; k < 24; ++k) det.push(user_prompt[static_cast<size_t>(4 + k)]);
+            }
+            check(det.is_looping(), "ThinkLoopPromptQuote: 6x verbatim prompt echo still caught");
+
+            // Novel non-prompt 24-token loop still triggers at 3x immediately.
+            ThinkLoopDetector det_novel;
+            det_novel.seed_prompt_tokens(user_prompt.data(), user_prompt.size());
+            for (int rep = 0; rep < 3; ++rep) {
+                for (int k = 0; k < 24; ++k) det_novel.push(7000 + k);
+            }
+            check(det_novel.is_looping(), "ThinkLoopPromptQuote: 3x novel reasoning loop still triggers");
+        }
+
         // NEFON_PERSISTENT_MAX_NUDGES env parser checks.
         hf::env::unset("NEFON_PERSISTENT_MAX_NUDGES");
         check(resolve_persistent_max_nudges_from_env() == 6,
