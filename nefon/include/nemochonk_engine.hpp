@@ -16,6 +16,7 @@
 #include "nemochonk_page_balsa64.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
+#include "nemochonk_audit_dump.hpp"
 #include "safetensors_loader.hpp"
 #include "session_parking.hpp"
 
@@ -142,6 +143,9 @@ public:
     int max_seq_len() const;
     int current_seq_len() const;
     int mtp_kv_pos() const { return mtp_kv_pos_; }
+    bool dsa_idx_is_host() const noexcept { return dsa_idx_is_host_; }
+    bool has_per_head_alpha() const noexcept { return has_per_head_alpha_; }
+    int dsa_per_head_alpha_n0() const noexcept { return dsa_per_head_alpha_n0_; }
     bool has_mtp() const;
     int mtp_draft_k() const { return mtp_draft_k_; }
     int verify_k_max() const noexcept { return verify_k_max_; }
@@ -1231,8 +1235,13 @@ private:
 
     NemoChonkKvMode kv_mode_ = NemoChonkKvMode::FP8;
     bool dsa_kv_is_host_ = false;
+    bool dsa_idx_is_host_ = false;
     int dsa_host_stage_opt_ = 1; // 0=legacy full-prefix, 1=unique top-K stage, 2=direct zero-copy sparse
     bool idx_int4_ = false;
+    bool has_per_head_alpha_ = false;
+    int dsa_per_head_alpha_n0_ = 262144;
+    float* d_dsa_per_head_alpha_ = nullptr; // [num_dsa_layers * n_heads] when opt-in NEFON_DSA_PER_HEAD_ALPHA active
+    CoreV6AuditDumper audit_dumper_;
     size_t dsa_kv_row_bytes_ = 0;
     size_t dsa_idx_k_row_bytes_ = 0;
     size_t mtp_idx_k_row_bytes_ = 0;
@@ -1242,12 +1251,14 @@ private:
     int num_indexer_layers_ = 0;
     uint8_t* h_dsa_kv_cache_ = nullptr;
     uint8_t* d_dsa_kv_cache_ = nullptr;
+    uint8_t* h_dsa_idx_k_cache_ = nullptr;
     uint8_t* d_dsa_idx_k_cache_ = nullptr;
 
     // MTP KV & Indexer K cache + hidden state
     int mtp_kv_batch_cap_ = 1;
     uint8_t* h_mtp_kv_cache_ = nullptr;
     uint8_t* d_mtp_kv_cache_ = nullptr;
+    uint8_t* h_mtp_idx_k_cache_ = nullptr;
     uint8_t* d_mtp_idx_k_cache_ = nullptr;
     float* d_last_trunk_hidden_ = nullptr; // [dim]
     float* d_mtp_hidden_ = nullptr;        // [dim]

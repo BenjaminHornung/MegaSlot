@@ -4343,7 +4343,7 @@ void dsa_idx_score_h4_d128_mt_kernel(
                               fmaf(w1, fmaxf(0.0f, d_1 * k_scale),
                               fmaf(w2, fmaxf(0.0f, d_2 * k_scale),
                                    w3 * fmaxf(0.0f, d_3 * k_scale))));
-                dst[j] = total;
+                dst[static_cast<size_t>(j)] = total;
             }
         }
     } else {
@@ -4375,7 +4375,7 @@ void dsa_idx_score_h4_d128_mt_kernel(
                                       fmaf(s_w[m][1], fmaxf(0.0f, d_1 * k_scale),
                                       fmaf(s_w[m][2], fmaxf(0.0f, d_2 * k_scale),
                                            s_w[m][3] * fmaxf(0.0f, d_3 * k_scale))));
-                        scores[static_cast<size_t>(m) * score_stride + j] = total;
+                        scores[static_cast<size_t>(m) * score_stride + static_cast<size_t>(j)] = total;
                     }
                 }
             }
@@ -4498,7 +4498,7 @@ void dsa_idx_score_h4_d128_tiled16_kernel(
                 fmaf(w1, fmaxf(0.0f, d1 * ks),
                 fmaf(w2, fmaxf(0.0f, d2 * ks),
                      w3 * fmaxf(0.0f, d3 * ks))));
-            scores[static_cast<size_t>(m_global) * score_stride + j_out] = total;
+            scores[static_cast<size_t>(m_global) * score_stride + static_cast<size_t>(j_out)] = total;
         }
         __syncthreads();
     }
@@ -4658,7 +4658,7 @@ void dsa_idx_score_h4_d128_mt_i4_kernel(
                               fmaf(w1, fmaxf(0.0f, d_1),
                               fmaf(w2, fmaxf(0.0f, d_2),
                                    w3 * fmaxf(0.0f, d_3))));
-                dst[j] = total;
+                dst[static_cast<size_t>(j)] = total;
             }
         }
     } else {
@@ -4691,7 +4691,7 @@ void dsa_idx_score_h4_d128_mt_i4_kernel(
                                       fmaf(s_w[m][1], fmaxf(0.0f, d_1),
                                       fmaf(s_w[m][2], fmaxf(0.0f, d_2),
                                            s_w[m][3] * fmaxf(0.0f, d_3))));
-                        scores[static_cast<size_t>(m) * score_stride + j] = total;
+                        scores[static_cast<size_t>(m) * score_stride + static_cast<size_t>(j)] = total;
                     }
                 }
             }
@@ -5501,7 +5501,7 @@ void dsa_idx_score_h4_d128_tiled16_i4_kernel(
                 fmaf(w1, fmaxf(0.0f, d1),
                 fmaf(w2, fmaxf(0.0f, d2),
                      w3 * fmaxf(0.0f, d3))));
-            scores[static_cast<size_t>(m_global) * score_stride + j_out] = total;
+            scores[static_cast<size_t>(m_global) * score_stride + static_cast<size_t>(j_out)] = total;
         }
         __syncthreads();
     }
@@ -7549,7 +7549,8 @@ void dsa_sparse_mqa_fp8_d256_kvreuse_kernel(
     float* __restrict__ split_o,
     int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
@@ -7582,18 +7583,20 @@ void dsa_sparse_mqa_fp8_d256_kvreuse_kernel(
     float q0_0 = 0.f, q0_1 = 0.f, q0_2 = 0.f, q0_3 = 0.f, q0_4 = 0.f, q0_5 = 0.f, q0_6 = 0.f, q0_7 = 0.f;
     float q1_0 = 0.f, q1_1 = 0.f, q1_2 = 0.f, q1_3 = 0.f, q1_4 = 0.f, q1_5 = 0.f, q1_6 = 0.f, q1_7 = 0.f;
     if (has_h0) {
-        const size_t qb0 = (static_cast<size_t>(m) * n_heads + qh0) * D + d0;
+        const float s0 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh0]) : scale;
+        const size_t qb0 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh0)) * D + static_cast<size_t>(d0);
         const float4 qa = *reinterpret_cast<const float4*>(q_in + qb0);
         const float4 qb = *reinterpret_cast<const float4*>(q_in + qb0 + 4);
-        q0_0 = qa.x * scale; q0_1 = qa.y * scale; q0_2 = qa.z * scale; q0_3 = qa.w * scale;
-        q0_4 = qb.x * scale; q0_5 = qb.y * scale; q0_6 = qb.z * scale; q0_7 = qb.w * scale;
+        q0_0 = qa.x * s0; q0_1 = qa.y * s0; q0_2 = qa.z * s0; q0_3 = qa.w * s0;
+        q0_4 = qb.x * s0; q0_5 = qb.y * s0; q0_6 = qb.z * s0; q0_7 = qb.w * s0;
     }
     if (has_h1) {
-        const size_t qb1 = (static_cast<size_t>(m) * n_heads + qh1) * D + d0;
+        const float s1 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh1]) : scale;
+        const size_t qb1 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh1)) * D + static_cast<size_t>(d0);
         const float4 qa = *reinterpret_cast<const float4*>(q_in + qb1);
         const float4 qb = *reinterpret_cast<const float4*>(q_in + qb1 + 4);
-        q1_0 = qa.x * scale; q1_1 = qa.y * scale; q1_2 = qa.z * scale; q1_3 = qa.w * scale;
-        q1_4 = qb.x * scale; q1_5 = qb.y * scale; q1_6 = qb.z * scale; q1_7 = qb.w * scale;
+        q1_0 = qa.x * s1; q1_1 = qa.y * s1; q1_2 = qa.z * s1; q1_3 = qa.w * s1;
+        q1_4 = qb.x * s1; q1_5 = qb.y * s1; q1_6 = qb.z * s1; q1_7 = qb.w * s1;
     }
 
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
@@ -7602,8 +7605,8 @@ void dsa_sparse_mqa_fp8_d256_kvreuse_kernel(
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
 
-    const int k_begin = SPLIT_KV ? ((n_sel * split_id) / num_splits) : 0;
-    const int k_end   = SPLIT_KV ? ((n_sel * (split_id + 1)) / num_splits) : n_sel;
+    const int k_begin = SPLIT_KV ? static_cast<int>((static_cast<int64_t>(n_sel) * split_id) / num_splits) : 0;
+    const int k_end   = SPLIT_KV ? static_cast<int>((static_cast<int64_t>(n_sel) * (split_id + 1)) / num_splits) : n_sel;
 
     float m0 = -FLT_MAX, l0 = 0.0f;
     float a0_0 = 0.f, a0_1 = 0.f, a0_2 = 0.f, a0_3 = 0.f, a0_4 = 0.f, a0_5 = 0.f, a0_6 = 0.f, a0_7 = 0.f;
@@ -7723,7 +7726,8 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
     const int32_t* __restrict__ topk_counts,
     float* __restrict__ out_f32,
     int past_len, int M, int n_heads, int topk_cap, float scale,
-    const int32_t* __restrict__ d_past_len = nullptr)
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr)
 {
 #if (defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
     constexpr int D = 256;
@@ -7757,7 +7761,7 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
     for (int h_loc = warp; h_loc < 16; h_loc += 8) {
         const int qh = q_base_h + h_loc;
         if (qh < n_heads) {
-            const float* qp = q_in + (static_cast<size_t>(m) * n_heads + qh) * D;
+            const float* qp = q_in + (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * D;
             const float4 q0 = *reinterpret_cast<const float4*>(qp + (lane << 3));
             const float4 q1 = *reinterpret_cast<const float4*>(qp + (lane << 3) + 4);
             float am = fmaxf(
@@ -7777,7 +7781,8 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
             u4.w = *reinterpret_cast<const uint32_t*>(&h3);
             *reinterpret_cast<uint4*>(&s_q[h_loc][lane << 3]) = u4;
             if (lane == 0) {
-                s_qscale[h_loc] = q_sc * scale;
+                const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
+                s_qscale[h_loc] = q_sc * eff_scale;
                 s_m[h_loc] = -FLT_MAX;
                 s_l[h_loc] = 0.0f;
             }
@@ -8099,7 +8104,7 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
 #else
     (void)q_in; (void)kv_cache_bytes; (void)topk_idx; (void)topk_counts;
     (void)out_f32; (void)past_len; (void)M; (void)n_heads; (void)topk_cap;
-    (void)scale; (void)d_past_len;
+    (void)scale; (void)d_past_len; (void)d_head_alpha;
 #endif
 }
 #else
@@ -8141,7 +8146,8 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
     float* __restrict__ split_o,
     int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
@@ -8170,18 +8176,20 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
     float q0_0 = 0.f, q0_1 = 0.f, q0_2 = 0.f, q0_3 = 0.f, q0_4 = 0.f, q0_5 = 0.f, q0_6 = 0.f, q0_7 = 0.f;
     float q1_0 = 0.f, q1_1 = 0.f, q1_2 = 0.f, q1_3 = 0.f, q1_4 = 0.f, q1_5 = 0.f, q1_6 = 0.f, q1_7 = 0.f;
     if (has_h0) {
-        const size_t qb0 = (static_cast<size_t>(m) * n_heads + qh0) * D + d0;
+        const float s0 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh0]) : scale;
+        const size_t qb0 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh0)) * D + static_cast<size_t>(d0);
         const float4 qa = *reinterpret_cast<const float4*>(q_in + qb0);
         const float4 qb = *reinterpret_cast<const float4*>(q_in + qb0 + 4);
-        q0_0 = qa.x * scale; q0_1 = qa.y * scale; q0_2 = qa.z * scale; q0_3 = qa.w * scale;
-        q0_4 = qb.x * scale; q0_5 = qb.y * scale; q0_6 = qb.z * scale; q0_7 = qb.w * scale;
+        q0_0 = qa.x * s0; q0_1 = qa.y * s0; q0_2 = qa.z * s0; q0_3 = qa.w * s0;
+        q0_4 = qb.x * s0; q0_5 = qb.y * s0; q0_6 = qb.z * s0; q0_7 = qb.w * s0;
     }
     if (has_h1) {
-        const size_t qb1 = (static_cast<size_t>(m) * n_heads + qh1) * D + d0;
+        const float s1 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh1]) : scale;
+        const size_t qb1 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh1)) * D + static_cast<size_t>(d0);
         const float4 qa = *reinterpret_cast<const float4*>(q_in + qb1);
         const float4 qb = *reinterpret_cast<const float4*>(q_in + qb1 + 4);
-        q1_0 = qa.x * scale; q1_1 = qa.y * scale; q1_2 = qa.z * scale; q1_3 = qa.w * scale;
-        q1_4 = qb.x * scale; q1_5 = qb.y * scale; q1_6 = qb.z * scale; q1_7 = qb.w * scale;
+        q1_0 = qa.x * s1; q1_1 = qa.y * s1; q1_2 = qa.z * s1; q1_3 = qa.w * s1;
+        q1_4 = qb.x * s1; q1_5 = qb.y * s1; q1_6 = qb.z * s1; q1_7 = qb.w * s1;
     }
 
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
@@ -8190,8 +8198,8 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
 
-    const int k_begin = SPLIT_KV ? ((n_sel * split_id) / num_splits) : 0;
-    const int k_end   = SPLIT_KV ? ((n_sel * (split_id + 1)) / num_splits) : n_sel;
+    const int k_begin = SPLIT_KV ? static_cast<int>((static_cast<int64_t>(n_sel) * split_id) / num_splits) : 0;
+    const int k_end   = SPLIT_KV ? static_cast<int>((static_cast<int64_t>(n_sel) * (split_id + 1)) / num_splits) : n_sel;
 
     float m0 = -FLT_MAX, l0 = 0.0f;
     float a0_0 = 0.f, a0_1 = 0.f, a0_2 = 0.f, a0_3 = 0.f, a0_4 = 0.f, a0_5 = 0.f, a0_6 = 0.f, a0_7 = 0.f;
@@ -8478,7 +8486,8 @@ void dsa_sparse_mqa_fp8_general_kernel(
     float* __restrict__ out_f32,
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
@@ -8486,6 +8495,7 @@ void dsa_sparse_mqa_fp8_general_kernel(
     if (m >= M || qh >= n_heads) {
         return;
     }
+    const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -8493,7 +8503,7 @@ void dsa_sparse_mqa_fp8_general_kernel(
     const int n_groups = (D + DSA_KV_QUANT_GROUP - 1) / DSA_KV_QUANT_GROUP;
     const size_t row_bytes = dsa_kv_row_bytes(D);
 
-    const size_t q_base = (static_cast<size_t>(m) * n_heads + qh) * static_cast<size_t>(D);
+    const size_t q_base = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * static_cast<size_t>(D);
     const float* q_ptr = q_in + q_base;
     float* o_ptr = out_f32 + q_base;
 
@@ -8522,7 +8532,7 @@ void dsa_sparse_mqa_fp8_general_kernel(
             const int g = d / DSA_KV_QUANT_GROUP;
             float ks;
             dev_memcpy(&ks, sc_ptr + static_cast<size_t>(g) * sizeof(float), sizeof(float));
-            dot = fmaf(q_ptr[d] * scale, nemochonk_fp8_e4m3fn_to_f32(row[d]) * ks, dot);
+            dot = fmaf(q_ptr[d] * eff_scale, nemochonk_fp8_e4m3fn_to_f32(row[d]) * ks, dot);
         }
         dot = warp_reduce_sum(dot);
         if (lane == 0) {
@@ -8564,7 +8574,7 @@ void dsa_sparse_mqa_fp8_general_kernel(
             const int g = d / DSA_KV_QUANT_GROUP;
             float ks;
             dev_memcpy(&ks, sc_ptr + static_cast<size_t>(g) * sizeof(float), sizeof(float));
-            dot = fmaf(q_ptr[d] * scale, nemochonk_fp8_e4m3fn_to_f32(row[d]) * ks, dot);
+            dot = fmaf(q_ptr[d] * eff_scale, nemochonk_fp8_e4m3fn_to_f32(row[d]) * ks, dot);
         }
         dot = warp_reduce_sum(dot);
         if (lane == 0) {
@@ -8903,7 +8913,8 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     float* __restrict__ out_f32,
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
@@ -8911,6 +8922,7 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     if (m >= M || qh >= n_heads) {
         return;
     }
+    const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -8920,7 +8932,7 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
     const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
 
-    const size_t q_base = (static_cast<size_t>(m) * n_heads + qh) * static_cast<size_t>(D);
+    const size_t q_base = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * static_cast<size_t>(D);
     const float* q_ptr = q_in + q_base;
     float* o_ptr = out_f32 + q_base;
 
@@ -8950,7 +8962,7 @@ void dsa_sparse_mqa_k4v2_general_kernel(
             const uint8_t kb = row[d >> 1];
             const uint32_t nib = (d & 1) ? ((kb >> 4) & 0xFu) : (kb & 0xFu);
             const float kv = (static_cast<float>(nib) - 8.0f) * nc_fp16_bits_to_f32(ks_bits);
-            dot = fmaf(q_ptr[d] * scale, kv, dot);
+            dot = fmaf(q_ptr[d] * eff_scale, kv, dot);
         }
         dot = warp_reduce_sum(dot);
         if (lane == 0) {
@@ -8997,7 +9009,7 @@ void dsa_sparse_mqa_k4v2_general_kernel(
             const uint8_t kb = row[d >> 1];
             const uint32_t nib = (d & 1) ? ((kb >> 4) & 0xFu) : (kb & 0xFu);
             const float kv = (static_cast<float>(nib) - 8.0f) * nc_fp16_bits_to_f32(ks_bits);
-            dot = fmaf(q_ptr[d] * scale, kv, dot);
+            dot = fmaf(q_ptr[d] * eff_scale, kv, dot);
         }
         dot = warp_reduce_sum(dot);
         if (lane == 0) {
@@ -10899,7 +10911,8 @@ void launch_dsa_sparse_mqa_fp8(
     const int32_t* d_topk_counts,
     float* out_f32,
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const float* d_head_alpha)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) {
         return;
@@ -10915,7 +10928,7 @@ void launch_dsa_sparse_mqa_fp8(
             dsa_sparse_mqa_fp8_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                past_len, M, n_heads, topk_cap, scale, want_s);
+                past_len, M, n_heads, topk_cap, scale, want_s, nullptr, nullptr, d_head_alpha);
             dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                 M, n_heads, want_s);
@@ -10923,13 +10936,13 @@ void launch_dsa_sparse_mqa_fp8(
             dsa_sparse_mqa_fp8_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 nullptr, nullptr, nullptr,
-                past_len, M, n_heads, topk_cap, scale, 1);
+                past_len, M, n_heads, topk_cap, scale, 1, nullptr, nullptr, d_head_alpha);
         }
     } else {
         const dim3 grid(M, n_heads);
         dsa_sparse_mqa_fp8_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-            past_len, M, n_heads, D, topk_cap, scale);
+            past_len, M, n_heads, D, topk_cap, scale, nullptr, nullptr, d_head_alpha);
     }
 }
 
@@ -10959,7 +10972,8 @@ void launch_dsa_sparse_mqa_k4v2(
     const int32_t* d_topk_counts,
     float* out_f32,
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const float* d_head_alpha)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) {
         return;
@@ -10975,7 +10989,7 @@ void launch_dsa_sparse_mqa_k4v2(
             dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                past_len, M, n_heads, topk_cap, scale, want_s);
+                past_len, M, n_heads, topk_cap, scale, want_s, nullptr, nullptr, d_head_alpha);
             dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                 M, n_heads, want_s);
@@ -10988,21 +11002,21 @@ void launch_dsa_sparse_mqa_k4v2(
             if (use_mqa_wmma && M >= 16 && nefon_gpu_supports_tensor_f16()) {
                 dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel<<<dim3(M, q_groups), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                    past_len, M, n_heads, topk_cap, scale);
+                    past_len, M, n_heads, topk_cap, scale, nullptr, d_head_alpha);
             } else
 #endif
             {
                 dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     nullptr, nullptr, nullptr,
-                    past_len, M, n_heads, topk_cap, scale, 1);
+                    past_len, M, n_heads, topk_cap, scale, 1, nullptr, nullptr, d_head_alpha);
             }
         }
     } else {
         const dim3 grid(M, n_heads);
         dsa_sparse_mqa_k4v2_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-            past_len, M, n_heads, D, topk_cap, scale);
+            past_len, M, n_heads, D, topk_cap, scale, nullptr, nullptr, d_head_alpha);
     }
 }
 
@@ -11034,8 +11048,8 @@ void dsa_stage_block_count_kernel(
 {
     __shared__ int32_t s_cnt[256];
     const int tid = threadIdx.x;
-    const int p = blockIdx.x * 256 + tid;
-    s_cnt[tid] = (p < total_pos && d_mark[p] != 0u) ? 1 : 0;
+    const int64_t p = static_cast<int64_t>(blockIdx.x) * 256 + tid;
+    s_cnt[tid] = (p < static_cast<int64_t>(total_pos) && d_mark[static_cast<size_t>(p)] != 0u) ? 1 : 0;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) s_cnt[tid] += s_cnt[tid + s];
@@ -11085,8 +11099,8 @@ void dsa_stage_assign_compact_kernel(
 {
     __shared__ int32_t s[256];
     const int tid = threadIdx.x;
-    const int p = blockIdx.x * 256 + tid;
-    const int32_t mk = (p < total_pos && d_mark[p] != 0u) ? 1 : 0;
+    const int64_t p = static_cast<int64_t>(blockIdx.x) * 256 + tid;
+    const int32_t mk = (p < static_cast<int64_t>(total_pos) && d_mark[static_cast<size_t>(p)] != 0u) ? 1 : 0;
     s[tid] = mk;
     __syncthreads();
     for (int off = 1; off < 256; off <<= 1) {
@@ -11095,13 +11109,13 @@ void dsa_stage_assign_compact_kernel(
         s[tid] += add;
         __syncthreads();
     }
-    if (p < total_pos) {
+    if (p < static_cast<int64_t>(total_pos)) {
         if (mk != 0) {
             const int32_t slot = d_block_offsets[blockIdx.x] + ((tid > 0) ? s[tid - 1] : 0);
-            d_pos_to_compact[p] = slot;
-            d_unique_pos[slot] = p;
+            d_pos_to_compact[static_cast<size_t>(p)] = slot;
+            d_unique_pos[static_cast<size_t>(slot)] = static_cast<int32_t>(p);
         } else {
-            d_pos_to_compact[p] = -1;
+            d_pos_to_compact[static_cast<size_t>(p)] = -1;
         }
     }
 }
@@ -12929,7 +12943,8 @@ void launch_dsa_sparse_mqa_fp8_dpos(
     int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream,
     int M,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const float* d_head_alpha)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) return;
     if (D == 256) {
@@ -12943,7 +12958,7 @@ void launch_dsa_sparse_mqa_fp8_dpos(
             dsa_sparse_mqa_fp8_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop);
+                0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop, d_head_alpha);
             dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                 M, n_heads, want_s, d_early_stop);
@@ -12951,13 +12966,13 @@ void launch_dsa_sparse_mqa_fp8_dpos(
             dsa_sparse_mqa_fp8_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 nullptr, nullptr, nullptr,
-                0, M, n_heads, topk_cap, scale, 1, d_past_len, d_early_stop);
+                0, M, n_heads, topk_cap, scale, 1, d_past_len, d_early_stop, d_head_alpha);
         }
     } else {
         const dim3 grid(M, n_heads);
         dsa_sparse_mqa_fp8_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-            0, M, n_heads, D, topk_cap, scale, d_past_len, d_early_stop);
+            0, M, n_heads, D, topk_cap, scale, d_past_len, d_early_stop, d_head_alpha);
     }
 }
 
@@ -12971,7 +12986,8 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream,
     int M,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const float* d_head_alpha)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) return;
     if (D == 256) {
@@ -12985,7 +13001,7 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
             dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop);
+                0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop, d_head_alpha);
             dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                 M, n_heads, want_s, d_early_stop);
@@ -12998,21 +13014,21 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
             if (use_mqa_wmma && M >= 16 && nefon_gpu_supports_tensor_f16()) {
                 dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel<<<dim3(M, q_groups), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                    0, M, n_heads, topk_cap, scale, d_past_len);
+                    0, M, n_heads, topk_cap, scale, d_past_len, d_head_alpha);
             } else
 #endif
             {
                 dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     nullptr, nullptr, nullptr,
-                    0, M, n_heads, topk_cap, scale, 1, d_past_len, d_early_stop);
+                    0, M, n_heads, topk_cap, scale, 1, d_past_len, d_early_stop, d_head_alpha);
             }
         }
     } else {
         const dim3 grid(M, n_heads);
         dsa_sparse_mqa_k4v2_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-            0, M, n_heads, D, topk_cap, scale, d_past_len, d_early_stop);
+            0, M, n_heads, D, topk_cap, scale, d_past_len, d_early_stop, d_head_alpha);
     }
 }
 

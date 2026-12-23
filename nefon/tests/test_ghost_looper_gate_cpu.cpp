@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <vector>
@@ -1230,6 +1231,647 @@ void test_evaluate_ghost_controls() {
                 sum_rand.lcb_net_gain_vs_orth_p95);
 }
 
+// ============================================================================
+// Suite 5: FixedShareMixture (Opus Paket #3 §5.4 — 20,000-step Regime Shift)
+// ============================================================================
+void test_fixed_share_mixture() {
+    static_assert(std::is_trivially_copyable_v<gl::FixedShareMixture>);
+
+    // 1. Exact formula verification against direct double-precision computation
+    //    including extreme probability near 1.0 where naive 1 - exp(lw) fails.
+    {
+        constexpr size_t K = 6;
+        const double alpha = 1e-4;
+        gl::FixedShareMixture fs(K, alpha);
+        CHECK(fs.num_experts() == K);
+        CHECK(std::abs(fs.alpha_share() - alpha) < 1e-18);
+        CHECK(fs.tokens_seen() == 0);
+        for (size_t k = 0; k < K; ++k) {
+            CHECK(std::abs(fs.weight(k) - (1.0 / 6.0)) < 1e-15);
+        }
+
+        // Single step: compare exact log-space update vs direct formula.
+        const std::array<double, K> lp = {-0.2, -1.5, -2.0, -3.0, -4.0, -5.0};
+        std::array<double, K> unnorm{};
+        double s = 0.0;
+        for (size_t k = 0; k < K; ++k) {
+            unnorm[k] = (1.0 / 6.0) * std::exp(lp[k]);
+            s += unnorm[k];
+        }
+        std::array<double, K> w_expected{};
+        for (size_t k = 0; k < K; ++k) {
+            const double w_post = unnorm[k] / s;
+            w_expected[k] = (1.0 - alpha) * w_post +
+                            (alpha / static_cast<double>(K - 1)) * (1.0 - w_post);
+        }
+        CHECK(fs.update(lp));
+        for (size_t k = 0; k < K; ++k) {
+            CHECK(std::abs(fs.weight(k) - w_expected[k]) < 1e-14);
+        }
+        CHECK(std::abs(fs.mix_nll() - (-std::log(s))) < 1e-14);
+
+        // Extreme domination where log_w_post[0] ~ -1e-20: verify no -inf/NaN
+        // collapse on non-dominant experts and exact switching floor alpha/(K-1).
+        gl::FixedShareMixture extreme(K, 1.0 / 20000.0);
+        for (int t = 0; t < 200; ++t) {
+            const std::array<double, K> lp_dom = {-0.1, -50.0, -50.0,
+                                                  -50.0, -50.0, -50.0};
+            CHECK(extreme.update(lp_dom));
+        }
+        const double expected_floor = (1.0 / 20000.0) / 5.0;
+        CHECK(extreme.best_index() == 0);
+        CHECK(extreme.weight(0) > 0.9999);
+        for (size_t k = 1; k < K; ++k) {
+            CHECK(std::isfinite(extreme.log_weight(k)));
+            CHECK(std::abs(extreme.weight(k) - expected_floor) / expected_floor <
+                  1e-6);
+        }
+    }
+
+    // 2. 20,000-step mid-session regime shift (Opus Paket #3 43_gate.py check):
+    //    Static Bayes suffers ~1,900+ nats regret; Fixed-Share(1/T) achieves
+    //    <= 2 ln K + ln T + 1 (<= 14.487 nats, ~12.3 nats empirically!).
+    {
+        constexpr uint64_t T = 20000;
+        constexpr uint64_t kSwitchAt = 10000;
+        constexpr size_t K = gl::kNumGammas;
+
+        gl::BayesGammaMixture static_bayes;
+        gl::FixedShareMixture fixed_share =
+            gl::FixedShareMixture::from_horizon(T, K);
+        CHECK(std::abs(fixed_share.alpha_share() - (1.0 / 20000.0)) < 1e-18);
+
+        TestRng rng(0xF1CED54A8E000005ULL);
+        double oracle_nll = 0.0;
+        uint64_t recovery_steps = T;
+        bool recovered = false;
+
+        for (uint64_t t = 0; t < T; ++t) {
+            std::array<double, K> lp{};
+            if (t < kSwitchAt) {
+                // Regime 1: gamma=1.0 (k=5) beats gamma=0.0 (k=0) by ~0.20 nats/tok
+                const double noise = rng.uniform(-0.04, 0.04);
+                for (size_t k = 0; k < K; ++k) {
+                    const double g = gl::kGammaGrid[k];
+                    lp[k] = -1.20 + 0.20 * g + noise;
+                }
+                oracle_nll -= lp[5];
+            } else {
+                // Regime 2 (mid-session shift!): gamma=0.0 (k=0) beats gamma=1.0 by ~0.30 nats/tok
+                const double noise = rng.uniform(-0.04, 0.04);
+                for (size_t k = 0; k < K; ++k) {
+                    const double g = gl::kGammaGrid[k];
+                    lp[k] = -1.00 - 0.30 * g + noise;
+                }
+                oracle_nll -= lp[0];
+            }
+            CHECK(static_bayes.update(lp));
+            CHECK(fixed_share.update(lp));
+
+            if (t >= kSwitchAt && !recovered && fixed_share.best_index() == 0) {
+                recovery_steps = (t - kSwitchAt) + 1;
+                recovered = true;
+            }
+        }
+
+        const double static_switch_regret = static_bayes.mix_nll() - oracle_nll;
+        const double fs_switch_regret = fixed_share.mix_nll() - oracle_nll;
+        const double loose_bound =
+            gl::FixedShareMixture::one_switch_regret_bound(K, T);
+        const double exact_bound =
+            gl::FixedShareMixture::exact_m_switch_regret_bound(
+                K, T, 1, fixed_share.alpha_share());
+
+        CHECK(std::abs(loose_bound - (2.0 * std::log(6.0) + std::log(20000.0) + 1.0)) <
+              1e-12);
+        CHECK(static_switch_regret > 1500.0);  // Static Bayes collapses under shift!
+        CHECK(fs_switch_regret <= loose_bound + 1e-9);
+        CHECK(fs_switch_regret <= exact_bound + 1e-9);
+        CHECK(fs_switch_regret < 15.0);
+        CHECK(recovered && recovery_steps <= 60);
+        CHECK(fixed_share.best_index() == 0 && fixed_share.best_gamma() == 0.0);
+        CHECK(fixed_share.is_collapsed_to_zero());
+
+        double wsum = 0.0;
+        for (size_t k = 0; k < K; ++k) {
+            wsum += fixed_share.weight(k);
+        }
+        CHECK(std::abs(wsum - 1.0) < 1e-12);
+
+        std::printf("[FixedShareMixture] T=%llu shift: static_regret=%.2f nats, "
+                    "fixed_share_regret=%.4f nats (bound=%.4f, exact=%.4f), "
+                    "recovery=%llu steps\n",
+                    static_cast<unsigned long long>(T), static_switch_regret,
+                    fs_switch_regret, loose_bound, exact_bound,
+                    static_cast<unsigned long long>(recovery_steps));
+    }
+
+    // 3. Multi-K (K=2, 16, 64) + multi-switch bound + alpha=0 equivalence to
+    //    static Bayes + alpha=1 full switch + float/double/logits/NaN/Inf safety.
+    {
+        for (size_t K : {size_t{2}, size_t{16}, size_t{64}}) {
+            constexpr uint64_t T = 600;
+            const double alpha = 3.0 / static_cast<double>(T);
+            gl::FixedShareMixture fs(K, alpha);
+            CHECK(fs.num_experts() == K);
+            double oracle_nll = 0.0;
+            std::vector<float> lpf(K, -3.0f);
+            for (uint64_t t = 0; t < T; ++t) {
+                const size_t best =
+                    (t < 150) ? 0 : ((t < 300) ? (K - 1) : ((t < 450) ? (K / 2) : 0));
+                std::fill(lpf.begin(), lpf.end(), -3.0f);
+                lpf[best] = -0.5f;
+                oracle_nll -= static_cast<double>(lpf[best]);
+                CHECK(fs.update(lpf));
+            }
+            const double bound =
+                gl::FixedShareMixture::exact_m_switch_regret_bound(K, T, 3, alpha);
+            CHECK((fs.mix_nll() - oracle_nll) <= bound + 1e-7);
+            const auto wv = fs.weights_vec();
+            double sum = 0.0;
+            for (double wk : wv) {
+                CHECK(std::isfinite(wk) && wk >= 0.0);
+                sum += wk;
+            }
+            CHECK(std::abs(sum - 1.0) < 1e-12);
+        }
+
+        // alpha = 0 matches BayesGammaMixture bit-tightly.
+        gl::BayesGammaMixture bm;
+        gl::FixedShareMixture fs0(gl::kNumGammas, 0.0);
+        TestRng rng(0xA1F0A00000000001ULL);
+        for (int t = 0; t < 100; ++t) {
+            std::array<double, gl::kNumGammas> lp{};
+            for (size_t k = 0; k < gl::kNumGammas; ++k) {
+                lp[k] = rng.uniform(-8.0, -0.05);
+            }
+            CHECK(bm.update(lp));
+            CHECK(fs0.update(lp));
+        }
+        CHECK(std::abs(bm.mix_nll() - fs0.mix_nll()) < 1e-12);
+        for (size_t k = 0; k < gl::kNumGammas; ++k) {
+            CHECK(std::abs(bm.weights()[k] - fs0.weight(k)) < 1e-13);
+        }
+
+        // alpha = 1.0 shifts all mass away from posterior winner without NaN.
+        gl::FixedShareMixture fs1(4, 1.0);
+        const double ninf = -std::numeric_limits<double>::infinity();
+        CHECK(fs1.update(std::array<double, 4>{-0.1, ninf, ninf, ninf}));
+        CHECK(fs1.weight(0) == 0.0);
+        for (size_t k = 1; k < 4; ++k) {
+            CHECK(std::abs(fs1.weight(k) - (1.0 / 3.0)) < 1e-13);
+        }
+
+        // -inf expert gets revived on next step when alpha > 0.
+        gl::FixedShareMixture revive(4, 0.01);
+        CHECK(revive.update(std::array<double, 4>{-0.2, ninf, -1.0, -2.0}));
+        CHECK(revive.weight(1) > 0.0 && std::isfinite(revive.log_weight(1)));
+        CHECK(revive.update(std::array<double, 4>{-5.0, -0.01, -5.0, -5.0}));
+        CHECK(std::isfinite(revive.mix_nll()));
+
+        // Invalid inputs rejected atomically without mutating state.
+        const auto snap = revive;
+        CHECK(!revive.update(std::array<double, 4>{
+            std::numeric_limits<double>::quiet_NaN(), -1.0, -1.0, -1.0}));
+        CHECK(!revive.update(std::array<double, 4>{
+            std::numeric_limits<double>::infinity(), -1.0, -1.0, -1.0}));
+        CHECK(!revive.update(std::array<double, 4>{ninf, ninf, ninf, ninf}));
+        CHECK(!revive.update(std::array<double, 3>{-1.0, -1.0, -1.0}));
+        CHECK(!revive.update(static_cast<const double*>(nullptr), 4));
+        CHECK(revive == snap);
+
+        // Freeze & unfreeze + update_from_logits (float + double).
+        gl::FixedShareMixture fsl;
+        const std::vector<float> z1f = {2.0f, 1.0f, 0.0f, -1.0f};
+        const std::vector<float> z2f = {0.5f, 4.0f, 0.0f, -1.0f};
+        CHECK(fsl.update_from_logits(z1f.data(), z2f.data(), z1f.size(), 1));
+        CHECK(fsl.best_gamma() == 1.0);
+        fsl.freeze_for_generation();
+        CHECK(fsl.is_frozen());
+        const auto frozen_snap = fsl;
+        CHECK(!fsl.update_from_logits(z1f.data(), z2f.data(), z1f.size(), 0));
+        CHECK(fsl == frozen_snap);
+        fsl.unfreeze();
+        CHECK(!fsl.is_frozen());
+        CHECK(fsl.update_from_logits(z1f.data(), z2f.data(), z1f.size(), 0));
+        CHECK(fsl.tokens_seen() == 2);
+
+        // GhostGenerateGate Stage-1 integration with FixedShareMixture.
+        gl::GhostGenerateGate ggate;
+        gl::FixedShareMixture fs_zero = gl::FixedShareMixture::from_horizon(20000);
+        for (int t = 0; t < 20; ++t) {
+            CHECK(fs_zero.update(std::array<double, 6>{
+                -0.4, -1.4, -2.4, -3.4, -4.4, -6.4}));
+        }
+        CHECK(fs_zero.is_collapsed_to_zero());
+        const auto s1_fs_skip = ggate.evaluate_stage1(0.1, 3.0, fs_zero);
+        CHECK(!s1_fs_skip.run_pass2 &&
+              s1_fs_skip.status == gl::Stage1Status::SkipBayesZero);
+        const auto s1_fs_run = ggate.evaluate_stage1(0.1, 3.0, fsl);
+        CHECK(s1_fs_run.run_pass2 &&
+              s1_fs_run.status == gl::Stage1Status::RunPass2);
+    }
+}
+
+// ============================================================================
+// Suite 6: VilleEValueGate (Opus Packet #7 — Anytime-Valid <= 5% False Trigger)
+// ============================================================================
+void test_ville_evalue_gate() {
+    static_assert(std::is_trivially_copyable_v<gl::VilleEValueGate>);
+
+    // 1. Anytime-valid H0 test (Gaussian LR, E[lr | H0] == 1 exactly):
+    //    4,000 trials x 500 steps -> empirical P(exists t: E_t >= 20 | H0) <= 5%
+    //    while naive MAP (> 1.0) suffers massive false-trigger rate (~40%+).
+    {
+        constexpr int kTrials = 4000;
+        constexpr int kSteps = 500;
+        constexpr double kMu1 = 0.25;
+        TestRng rng(0x5111E00000000006ULL);
+
+        int ville_false_triggers = 0;
+        int map_false_triggers = 0;
+        for (int tr = 0; tr < kTrials; ++tr) {
+            gl::VilleEValueGate gate(20.0);
+            bool map_fired = false;
+            for (int t = 0; t < kSteps; ++t) {
+                const double x = rng.normal();  // H0: N(0, 1)
+                const double lr = gl::VilleEValueGate::gaussian_mean_lr(x, kMu1, 1.0);
+                const auto dec = gate.update(lr);
+                if (dec.e_value > 1.0) {
+                    map_fired = true;
+                }
+            }
+            if (gate.ever_triggered()) {
+                ++ville_false_triggers;
+            }
+            if (map_fired) {
+                ++map_false_triggers;
+            }
+        }
+        const double ville_fpr =
+            static_cast<double>(ville_false_triggers) / static_cast<double>(kTrials);
+        const double map_fpr =
+            static_cast<double>(map_false_triggers) / static_cast<double>(kTrials);
+
+        CHECK(ville_fpr <= 0.05);
+        CHECK(map_fpr > 0.30);  // Naive MAP triggers way too often under H0!
+
+        // Also test bounded discrete martingale LR in {0.5, 1.5} (E[lr] == 1.0).
+        int disc_false_triggers = 0;
+        for (int tr = 0; tr < 2000; ++tr) {
+            gl::VilleEValueGate gate(20.0);
+            for (int t = 0; t < 400; ++t) {
+                const double lr = (rng.next_u64() & 1ULL) ? 1.5 : 0.5;
+                gate.update(lr);
+            }
+            if (gate.ever_triggered()) {
+                ++disc_false_triggers;
+            }
+        }
+        const double disc_fpr = static_cast<double>(disc_false_triggers) / 2000.0;
+        CHECK(disc_fpr <= 0.05);
+
+        // 2. Rapid detection under H1 (X ~ N(0.5, 1), mu1 = 0.5).
+        int h1_detected = 0;
+        std::vector<int> detect_steps;
+        detect_steps.reserve(500);
+        for (int tr = 0; tr < 500; ++tr) {
+            gl::VilleEValueGate gate(20.0);
+            int first_hit = -1;
+            for (int t = 1; t <= 300; ++t) {
+                const double x = 0.5 + rng.normal();  // H1
+                const double lr = gl::VilleEValueGate::gaussian_mean_lr(x, 0.5, 1.0);
+                const auto dec = gate.update(lr);
+                if (dec.triggered && first_hit < 0) {
+                    first_hit = t;
+                }
+            }
+            if (first_hit > 0) {
+                ++h1_detected;
+                detect_steps.push_back(first_hit);
+            }
+        }
+        std::sort(detect_steps.begin(), detect_steps.end());
+        const int median_detect = detect_steps[detect_steps.size() / 2];
+        CHECK(h1_detected >= 495);  // >= 99% power under H1
+        CHECK(median_detect <= 45);
+
+        std::printf("[VilleEValueGate] H0_gauss_FPR=%.4f (bound<=0.05, map_FPR=%.4f) "
+                    "H0_disc_FPR=%.4f H1_power=%d/500 median_detect=%d steps\n",
+                    ville_fpr, map_fpr, disc_fpr, h1_detected, median_detect);
+    }
+
+    // 3. Input validation: NaN / +-inf / negative lr_t clamped to 1.0 safe no-op!
+    {
+        gl::VilleEValueGate gate(20.0);
+        CHECK(gate.e_value() == 1.0);
+        CHECK(std::abs(gate.alpha_bound() - 0.05) < 1e-15);
+
+        auto d1 = gate.update(2.5);
+        CHECK(!d1.triggered && !d1.lr_sanitized && std::abs(d1.e_value - 2.5) < 1e-15);
+
+        // Non-finite & negative values must NOT mutate e_value!
+        const std::array<double, 5> bad_lrs = {
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
+            -0.0001,
+            -1e9,
+        };
+        for (size_t i = 0; i < bad_lrs.size(); ++i) {
+            const auto d = gate.update(bad_lrs[i]);
+            CHECK(d.lr_sanitized);
+            CHECK(d.lr_applied == 1.0);
+            CHECK(std::abs(d.e_value - 2.5) < 1e-15);
+            CHECK(!d.triggered);
+            CHECK(gate.invalid_lr_count() == i + 1);
+        }
+        // float overload negative & NaN
+        const auto df_bad = gate.update(-3.0f);
+        CHECK(df_bad.lr_sanitized && df_bad.lr_applied == 1.0 &&
+              std::abs(df_bad.e_value - 2.5) < 1e-15);
+
+        // Trigger crossing + overflow clamp to max_e_value (1e12, never +inf/NaN).
+        const auto d_trig = gate.update(8.0f);  // 2.5 * 8.0 = 20.0
+        CHECK(d_trig.triggered && d_trig.newly_triggered && d_trig.ever_triggered);
+        CHECK(std::abs(d_trig.e_value - 20.0) < 1e-12);
+
+        const auto d_clamp = gate.update(1e100);
+        CHECK(std::isfinite(d_clamp.e_value));
+        CHECK(d_clamp.e_value == gate.max_e_value());
+        CHECK(d_clamp.triggered && !d_clamp.newly_triggered);
+
+        // Regime-boundary decay (Jensen E^0.5 = sqrt(E)) & multiplicative scale & epoch reset.
+        gate.decay_on_regime_boundary(0.5);
+        CHECK(std::abs(gate.e_value() - std::sqrt(gate.max_e_value())) /
+                  std::sqrt(gate.max_e_value()) <
+              1e-12);
+        const double before_scale = gate.e_value();
+        gate.scale_on_regime_boundary(0.5);
+        CHECK(std::abs(gate.e_value() - 0.5 * before_scale) / before_scale < 1e-12);
+
+        const uint64_t steps_before_epoch = gate.steps();
+        gate.reset_epoch();
+        CHECK(gate.e_value() == 1.0 && gate.log_e_value() == 0.0);
+        CHECK(!gate.is_triggered() && !gate.ever_triggered());
+        CHECK(gate.steps() == steps_before_epoch);
+
+        // Zero lr_t cleanly sets E_t = 0.0; log_lr NaN/+inf sanitized.
+        const auto d_llr_bad = gate.update_log_lr(std::numeric_limits<double>::infinity());
+        CHECK(d_llr_bad.lr_sanitized && d_llr_bad.e_value == 1.0);
+        const auto d_zero = gate.update(0.0);
+        CHECK(!d_zero.lr_sanitized && d_zero.e_value == 0.0 && !d_zero.triggered);
+        const auto d_after_zero = gate.update(1e10);
+        CHECK(d_after_zero.e_value == 0.0);
+
+        // Deep subnormal underflow recovery via log-space + Jensen regime decay.
+        gl::VilleEValueGate deep(20.0);
+        for (int i = 0; i < 400; ++i) {
+            deep.update(0.1);  // log_e = 400 * ln(0.1) = -921.03 (< -745 double subnormal!)
+        }
+        CHECK(deep.e_value() == 0.0);
+        CHECK(std::isfinite(deep.log_e_value()) && deep.log_e_value() < -900.0);
+        deep.decay_on_regime_boundary(0.5);  // log_e = -460.5 -> exp(-460.5) > 0!
+        CHECK(deep.e_value() > 0.0 && std::isfinite(deep.e_value()));
+    }
+}
+
+// ============================================================================
+// Suite 7: Per-Site Delta Clamp (5.7% across 4 Looped NoPE-DSA Blocks)
+// ============================================================================
+void test_per_site_delta_clamp() {
+    CHECK(gl::kSafePerSiteDeltaClamp == 0.057f);
+    CHECK(gl::kDefaultLoopedDsaBlocks == 4);
+    CHECK(gl::kLoopedNoPeDsaLayers == (std::array<uint32_t, 4>{17, 22, 27, 32}));
+
+    constexpr double g4_safe = gl::max_4block_compound_gain();
+    CHECK(g4_safe <= 1.25);
+    CHECK(g4_safe > 1.248 && g4_safe < 1.249);
+
+    // Old 19.9% per-site clamp compounded to ~2.067x!
+    const double g4_old = gl::compound_gain_for_blocks(0.199, 4);
+    CHECK(g4_old > 2.06 && g4_old < 2.07);
+
+    // Exact 4-block limit = 1.25^(1/4) - 1 = 0.05737126...
+    const double lim4 = gl::per_site_delta_limit(4, 1.25);
+    CHECK(std::abs(lim4 - (std::pow(1.25, 0.25) - 1.0)) < 1e-15);
+    CHECK(std::abs(std::pow(1.0 + lim4, 4.0) - 1.25) < 1e-14);
+
+    // float & double clamp_per_site_delta guarantees (1 + |clamped|)^n <= gain.
+    const float cf_hi = gl::clamp_per_site_delta(0.199f, 4, 1.25f);
+    const float cf_lo = gl::clamp_per_site_delta(-0.199f, 4, 1.25f);
+    const float cf_in = gl::clamp_per_site_delta(0.03f, 4, 1.25f);
+    CHECK(cf_hi > 0.057f && cf_hi < 0.0574f);
+    CHECK(cf_lo == -cf_hi);
+    CHECK(cf_in == 0.03f);
+    CHECK(std::pow(1.0 + static_cast<double>(cf_hi), 4.0) <= 1.25);
+
+    for (uint32_t nb : {1u, 2u, 4u, 8u, 16u}) {
+        for (double max_g : {1.10, 1.25, 1.50, 2.00}) {
+            const double cd = gl::clamp_per_site_delta(10.0, nb, max_g);
+            const double comp = std::pow(1.0 + cd, static_cast<double>(nb));
+            CHECK(comp <= max_g + 1e-14);
+            CHECK(std::abs(comp - max_g) < 1e-12);
+
+            const float cf = gl::clamp_per_site_delta(
+                10.0f, nb, static_cast<float>(max_g));
+            CHECK(std::pow(1.0 + static_cast<double>(cf),
+                           static_cast<double>(nb)) <=
+                  static_cast<double>(static_cast<float>(max_g)));
+        }
+    }
+
+    // Invalid inputs clamp safely to 0.
+    CHECK(gl::clamp_per_site_delta(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+    CHECK(gl::clamp_per_site_delta(std::numeric_limits<double>::infinity()) == 0.0);
+    CHECK(gl::clamp_per_site_delta(0.5f, 0, 1.25f) == 0.0f);
+    CHECK(gl::clamp_per_site_delta(0.5f, 4, 1.0f) == 0.0f);
+    CHECK(gl::clamp_per_site_delta(0.5f, 4, 0.9f) == 0.0f);
+
+    // Vector L2 norm clamp preserves direction and enforces compound bound.
+    std::vector<float> vec = {3.0f, 4.0f, 0.0f, 0.0f};  // norm = 5.0
+    const double base_norm = 10.0;  // 5.0 / 10.0 = 50% > 5.737%
+    const double scale =
+        gl::clamp_site_delta_vector(vec.data(), vec.size(), base_norm, 4, 1.25);
+    CHECK(scale > 0.0 && scale < 1.0);
+    const double new_norm = std::sqrt(static_cast<double>(vec[0]) * vec[0] +
+                                      static_cast<double>(vec[1]) * vec[1]);
+    CHECK(new_norm <= lim4 * base_norm + 1e-5);
+    CHECK(std::abs(vec[0] / vec[1] - 0.75f) < 1e-6f);
+    // Already within budget -> untouched (scale == 1.0).
+    CHECK(gl::clamp_site_delta_vector(vec.data(), vec.size(), base_norm, 4, 1.25) ==
+          1.0);
+
+    std::printf("[PerSiteDeltaClamp] safe_4blk=%.6f (<=1.25), old_19.9%%_4blk=%.4fx, "
+                "exact_lim4=%.6f\n",
+                g4_safe, g4_old, lim4);
+}
+
+// ============================================================================
+// Suite 8: SpecGateRollbackBuffer<32> (0-ULP Bit-Exact M=8 vs M=1 Parity)
+// ============================================================================
+void test_spec_gate_rollback_buffer() {
+    static_assert(gl::SpecGateRollbackBuffer<32>::capacity() == 32);
+    static_assert(std::is_trivially_copyable_v<gl::SpecGateState>);
+
+    TestRng rng(0x5FEC8011BAC00008ULL);
+
+    // 1. 200 randomized sessions x 40 M=8 spec waves (64,000 spec steps)
+    //    with arbitrary n_acc in [0..8] + occasional full rollback_all() +
+    //    regime shifts + Ville triggers + NaN/negative lr_t on rejected tokens!
+    constexpr int kSessions = 200;
+    constexpr int kWavesPerSession = 40;
+    constexpr size_t kDraftM = 8;
+    std::array<uint64_t, kDraftM + 1> n_acc_hist{};
+    uint64_t total_waves_verified = 0;
+    uint64_t total_bit_exact_matches = 0;
+
+    for (int sess = 0; sess < kSessions; ++sess) {
+        gl::FixedShareMixture init_fs =
+            gl::FixedShareMixture::from_horizon(20000, gl::kNumGammas);
+        gl::VilleEValueGate init_ville(20.0);
+        gl::SpecGateRollbackBuffer<32> seq_buf(init_fs, init_ville, 0);
+        gl::SpecGateRollbackBuffer<32> spec_buf(init_fs, init_ville, 0);
+
+        // Initial states must be bit-identical via memcmp.
+        CHECK(std::memcmp(&seq_buf.committed_state(),
+                          &spec_buf.committed_state(),
+                          sizeof(gl::SpecGateState)) == 0);
+
+        for (int w = 0; w < kWavesPerSession; ++w) {
+            // Switch to frozen generation phase midway in half the sessions.
+            if (w == kWavesPerSession / 2 && (sess % 2 == 1)) {
+                CHECK(seq_buf.freeze_mixture_for_generation());
+                CHECK(spec_buf.freeze_mixture_for_generation());
+            }
+
+            // Generate M=8 speculative token inputs (including occasional
+            // hostile NaN/negative lr_t, large Ville triggers, and -inf expert).
+            std::array<std::array<double, gl::kNumGammas>, kDraftM> wave_lp{};
+            std::array<double, kDraftM> wave_lr{};
+            const bool shifted_regime = (w >= kWavesPerSession / 3);
+            for (size_t m = 0; m < kDraftM; ++m) {
+                for (size_t k = 0; k < gl::kNumGammas; ++k) {
+                    const double g = gl::kGammaGrid[k];
+                    wave_lp[m][k] = shifted_regime
+                                        ? (-0.8 - 2.5 * g + rng.uniform(-0.3, 0.3))
+                                        : (-2.2 + 1.8 * g + rng.uniform(-0.3, 0.3));
+                }
+                const uint64_t coin = rng.next_u64() % 20;
+                if (coin == 0) {
+                    wave_lr[m] = std::numeric_limits<double>::quiet_NaN();
+                } else if (coin == 1) {
+                    wave_lr[m] = -2.5;
+                } else if (coin == 2) {
+                    wave_lr[m] = 35.0;  // Strong spike that triggers Ville gate!
+                } else {
+                    const double x = rng.normal() + (shifted_regime ? 0.3 : 0.0);
+                    wave_lr[m] =
+                        gl::VilleEValueGate::gaussian_mean_lr(x, 0.3, 1.0);
+                }
+            }
+
+            // Choose n_acc uniformly in [0..8], with explicit full rollback cases.
+            const bool do_full_rollback = ((w + sess) % 19 == 0);
+            const size_t n_acc =
+                do_full_rollback ? 0 : static_cast<size_t>(rng.next_u64() % (kDraftM + 1));
+            ++n_acc_hist[n_acc];
+
+            // Execute M=8 speculative wave on spec_buf.
+            CHECK(spec_buf.begin_spec_wave());
+            CHECK(!spec_buf.begin_spec_wave());  // double-begin rejected
+            for (size_t m = 0; m < kDraftM; ++m) {
+                const auto sr =
+                    spec_buf.committed_state().mixture.is_frozen()
+                        ? spec_buf.step_spec_lr_only(wave_lr[m])
+                        : spec_buf.step_spec(wave_lp[m], wave_lr[m]);
+                CHECK(sr.ok && sr.spec_depth == m + 1);
+            }
+            CHECK(spec_buf.spec_depth() == kDraftM);
+
+            if (do_full_rollback) {
+                spec_buf.rollback_all();
+                CHECK(!spec_buf.wave_active() && spec_buf.spec_depth() == 0);
+            } else {
+                CHECK(!spec_buf.commit_accepted(kDraftM + 1));  // OOB commit rejected
+                CHECK(spec_buf.commit_accepted(n_acc));
+                CHECK(!spec_buf.wave_active() && spec_buf.spec_depth() == 0);
+            }
+
+            // Execute M=1 sequential steps ONLY for the n_acc accepted tokens!
+            for (size_t m = 0; m < n_acc; ++m) {
+                const auto sr =
+                    seq_buf.committed_state().mixture.is_frozen()
+                        ? seq_buf.step_committed_lr_only(wave_lr[m])
+                        : seq_buf.step_committed(wave_lp[m], wave_lr[m]);
+                CHECK(sr.ok && sr.spec_depth == 0);
+            }
+
+            // Verify 0-ULP bit-exact parity (both == AND raw memcmp on EVERY byte!).
+            const bool eq_op =
+                (spec_buf.committed_state() == seq_buf.committed_state());
+            const bool eq_bytes =
+                (std::memcmp(&spec_buf.committed_state(),
+                             &seq_buf.committed_state(),
+                             sizeof(gl::SpecGateState)) == 0);
+            CHECK(eq_op);
+            CHECK(eq_bytes);
+            ++total_waves_verified;
+            if (eq_op && eq_bytes) {
+                ++total_bit_exact_matches;
+            }
+        }
+    }
+    for (size_t k = 0; k <= kDraftM; ++k) {
+        CHECK(n_acc_hist[k] > 0);  // Every n_acc in [0..8] was exercised!
+    }
+
+    // 2. Full L=32 capacity, overflow rejection, and mid-depth commit parity.
+    {
+        gl::SpecGateRollbackBuffer<32> seq32;
+        gl::SpecGateRollbackBuffer<32> spec32;
+        CHECK(spec32.begin_spec_wave());
+        for (size_t i = 0; i < 32; ++i) {
+            const std::array<double, gl::kNumGammas> lp = {
+                -1.0, -1.2, -1.4, -1.6, -1.8, -0.5 - 0.01 * static_cast<double>(i)};
+            const double lr = 1.0 + 0.05 * static_cast<double>(i);
+            const auto r = spec32.step_spec(lp, lr);
+            CHECK(r.ok && r.spec_depth == i + 1);
+            if (i < 17) {
+                CHECK(seq32.step_committed(lp, lr).ok);
+            }
+        }
+        // 33rd step exceeds L=32 capacity -> cleanly rejected!
+        const std::array<double, gl::kNumGammas> extra_lp = {-1.0, -1.0, -1.0,
+                                                             -1.0, -1.0, -1.0};
+        CHECK(!spec32.step_spec(extra_lp, 1.0).ok);
+        CHECK(spec32.spec_depth() == 32);
+
+        // step_committed rejected while wave active.
+        CHECK(!spec32.step_committed(extra_lp, 1.0).ok);
+
+        CHECK(spec32.commit_accepted(17));
+        CHECK(spec32.committed_state().step_counter == 17);
+        CHECK(std::memcmp(&spec32.committed_state(),
+                          &seq32.committed_state(),
+                          sizeof(gl::SpecGateState)) == 0);
+        CHECK(spec32.total_commits() == 1);
+        CHECK(spec32.total_discarded_steps() == 15);
+
+        // Idempotent rollback_all when no wave is active.
+        const auto saved = spec32.committed_state();
+        spec32.rollback_all();
+        CHECK(std::memcmp(&spec32.committed_state(), &saved,
+                          sizeof(gl::SpecGateState)) == 0);
+    }
+
+    std::printf("[SpecGateRollbackBuffer<32>] waves_verified=%llu "
+                "bit_exact_memcmp=%llu/%llu\n",
+                static_cast<unsigned long long>(total_waves_verified),
+                static_cast<unsigned long long>(total_bit_exact_matches),
+                static_cast<unsigned long long>(total_waves_verified));
+}
+
 }  // namespace
 
 int main() {
@@ -1237,6 +1879,10 @@ int main() {
     test_ghost_generate_gate();
     test_verify_ghost_frontier();
     test_evaluate_ghost_controls();
+    test_fixed_share_mixture();
+    test_ville_evalue_gate();
+    test_per_site_delta_clamp();
+    test_spec_gate_rollback_buffer();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -1366,6 +1366,7 @@ struct MslotFingerprintInputs {
     int32_t     moe_super_batch = 0;
     bool        dsa_kv_host = false;
     bool        idx_int4 = false;
+    bool        dsa_idx_host = false;
     bool        statetier_int8 = false;
     bool        dsa_idx_bf16_fused = true;
     float       moe_ram_gib = 0.0f;
@@ -1561,6 +1562,7 @@ inline Hash256 compute_mslot_fingerprint(const MslotFingerprintInputs& in) {
     w.write_i32(in.moe_super_batch);
     w.write_u8(in.dsa_kv_host ? 1u : 0u);
     w.write_u8(in.idx_int4 ? 1u : 0u);
+    w.write_u8(in.dsa_idx_host ? 1u : 0u);
     w.write_u8(in.statetier_int8 ? 1u : 0u);
     w.write_u8(in.dsa_idx_bf16_fused ? 1u : 0u);
     w.write_f32(in.moe_ram_gib == 0.0f ? 0.0f : in.moe_ram_gib);

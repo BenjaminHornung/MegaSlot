@@ -1,9 +1,13 @@
 #pragma once
 
 // ============================================================================
-// W4-B3: Ghost Looper (GESR) Hybrid Safety Gate
+// W4-B3 / W4C-3: Ghost Looper (GESR) Hybrid Safety Gate
 //        + n+1 Wave Frontier Verification Controller
 //        + Scientific Control-Check Harness
+//        + Fixed-Share(1/T) Adaptive Mixture (Opus Paket #3 §5.4)
+//        + Ville E-Value Anytime-Valid Loop Gate (Opus Packet #7)
+//        + 5.7% 4-Block Compound Per-Site Delta Clamp (Opus Packet #7)
+//        + L=32 Zero-Heap Speculative Gate-Buffer-Rollback (Opus Packet #7)
 //
 // Converged design (Opus P2 + Model #3 P2 + Verify-Triad):
 //   1. BayesGammaMixture: 6-weight log-space Bayes mixture over
@@ -32,6 +36,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <vector>
@@ -39,6 +44,13 @@
 namespace hf {
 namespace nemochonk {
 namespace ghost_looper {
+
+namespace detail {
+
+// Forward declaration needed by GhostGenerateGate FixedShareMixture overloads.
+}  // namespace detail
+
+class FixedShareMixture;
 
 // ----------------------------------------------------------------------------
 // Constants & Shared Helpers
@@ -852,6 +864,17 @@ public:
         }
         return evaluate_stage1(stats.margin, stats.entropy, mixture);
     }
+
+    // Overload accepting FixedShareMixture (by const ref to avoid nullptr
+    // overload ambiguity with BayesGammaMixture*).
+    Stage1Decision evaluate_stage1(
+        double margin_1, double entropy_1,
+        const FixedShareMixture& mixture) const noexcept;
+
+    template <typename T>
+    Stage1Decision evaluate_stage1_logits(
+        const T* z1, size_t vocab_size,
+        const FixedShareMixture& mixture) const;
 
     // Stage 2 directly on pre-gathered Top-64 logits (matches GPU readout).
     // Uses shift-invariant centered logits (z_c = z - mean(z)) for cosine
@@ -1917,6 +1940,1208 @@ inline GhostControlBatchSummary evaluate_ghost_controls_batch(
     }
     return sum;
 }
+
+// ============================================================================
+// 5. Fixed-Share(1/T) Adaptive Mixture (Opus Paket #3 §5.4)
+//
+// Herbster & Warmuth (1998) Fixed-Share switching prior in exact log-space:
+//   Step 1 (Bayes loss update):
+//     log w_k_post = log w_k + log p_k(y_t) - logsumexp_j(log w_j + log p_j(y_t))
+//   Step 2 (Fixed-Share mixing with rate alpha_share = 1/T):
+//     w_k' = (1 - alpha) * w_k_post + (alpha / (K - 1)) * (1 - w_k_post)
+//
+// Evaluated with zero catastrophic cancellation via:
+//   log(1 - w_k_post) = logsumexp_{j != k}(log w_j_post)
+//   log w_k' = logaddexp(log1p(-alpha) + log w_k_post,
+//                        log(alpha / (K - 1)) + logsumexp_{j != k}(log w_j_post))
+//
+// Guarantees 1-switch regret <= ln K + ln(K - 1) + ln T + (T - 2)/(T - 1)
+//                             < 2 ln K + ln T + 1
+// (e.g. ~12.3 nats vs 1,942 nats for static Bayes on a 20,000-step shift).
+// Zero-heap, trivially copyable, zero-padding layout for bit-exact rollback.
+// ============================================================================
+inline constexpr size_t kMaxFixedShareExperts = 64;
+inline constexpr uint64_t kDefaultFixedShareHorizon = 20000;
+inline constexpr double kDefaultFixedShareAlpha =
+    1.0 / static_cast<double>(kDefaultFixedShareHorizon);
+
+namespace detail {
+
+inline double logaddexp(double a, double b) noexcept {
+    if (std::isnan(a) || std::isnan(b)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (a == -std::numeric_limits<double>::infinity()) {
+        return b;
+    }
+    if (b == -std::numeric_limits<double>::infinity()) {
+        return a;
+    }
+    if (a < b) {
+        std::swap(a, b);
+    }
+    if (!std::isfinite(a)) {
+        return a;
+    }
+    return a + std::log1p(std::exp(b - a));
+}
+
+inline double logsumexp_slice(const double* xs, size_t n) noexcept {
+    if (xs == nullptr || n == 0) {
+        return -std::numeric_limits<double>::infinity();
+    }
+    double max_val = -std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isnan(xs[i])) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        if (xs[i] > max_val) {
+            max_val = xs[i];
+        }
+    }
+    if (!std::isfinite(max_val)) {
+        return max_val;
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(xs[i])) {
+            sum += std::exp(xs[i] - max_val);
+        }
+    }
+    return max_val + std::log(sum);
+}
+
+inline double logsumexp_except(const double* xs, size_t n,
+                               size_t skip_idx) noexcept {
+    double max_val = -std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        if (i == skip_idx) {
+            continue;
+        }
+        if (std::isnan(xs[i])) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        if (xs[i] > max_val) {
+            max_val = xs[i];
+        }
+    }
+    if (!std::isfinite(max_val)) {
+        return max_val;
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (i != skip_idx && std::isfinite(xs[i])) {
+            sum += std::exp(xs[i] - max_val);
+        }
+    }
+    return max_val + std::log(sum);
+}
+
+inline double sanitize_alpha_share(double alpha) noexcept {
+    if (!std::isfinite(alpha)) {
+        return 0.0;
+    }
+    return std::clamp(alpha, 0.0, 1.0);
+}
+
+inline uint32_t sanitize_num_experts(size_t k) noexcept {
+    if (k < 2) {
+        return 2;
+    }
+    if (k > kMaxFixedShareExperts) {
+        return static_cast<uint32_t>(kMaxFixedShareExperts);
+    }
+    return static_cast<uint32_t>(k);
+}
+
+}  // namespace detail
+
+class FixedShareMixture {
+public:
+    explicit FixedShareMixture(
+        size_t num_experts = kNumGammas,
+        double alpha_share = kDefaultFixedShareAlpha) noexcept {
+        reset(num_experts, alpha_share);
+    }
+
+    FixedShareMixture(const FixedShareMixture&) noexcept = default;
+    FixedShareMixture& operator=(const FixedShareMixture&) noexcept = default;
+    FixedShareMixture(FixedShareMixture&&) noexcept = default;
+    FixedShareMixture& operator=(FixedShareMixture&&) noexcept = default;
+    ~FixedShareMixture() noexcept = default;
+
+    static FixedShareMixture from_horizon(
+        uint64_t horizon_T, size_t num_experts = kNumGammas) noexcept {
+        return FixedShareMixture(num_experts,
+                                 default_alpha_for_horizon(horizon_T));
+    }
+
+    static double default_alpha_for_horizon(uint64_t horizon_T) noexcept {
+        if (horizon_T < 2) {
+            return 0.0;
+        }
+        return 1.0 / static_cast<double>(horizon_T);
+    }
+
+    // Upper bound on 1-switch regret for Fixed-Share(1/T): 2 ln K + ln T + 1.
+    static double one_switch_regret_bound(size_t num_experts,
+                                          uint64_t horizon_T) noexcept {
+        if (num_experts < 2 || horizon_T == 0) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return 2.0 * std::log(static_cast<double>(num_experts)) +
+               std::log(static_cast<double>(horizon_T)) + 1.0;
+    }
+
+    // Exact Herbster-Warmuth m-switch regret bound for arbitrary alpha in (0, 1).
+    static double exact_m_switch_regret_bound(size_t num_experts,
+                                              uint64_t horizon_T,
+                                              uint64_t num_switches,
+                                              double alpha) noexcept {
+        if (num_experts < 2 || horizon_T == 0 || num_switches >= horizon_T) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        if (!std::isfinite(alpha) || alpha < 0.0 || alpha > 1.0) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const double ln_k = std::log(static_cast<double>(num_experts));
+        if (num_switches == 0) {
+            if (alpha == 1.0) {
+                return (horizon_T <= 1)
+                           ? ln_k
+                           : std::numeric_limits<double>::infinity();
+            }
+            return ln_k -
+                   static_cast<double>(horizon_T - 1) * std::log1p(-alpha);
+        }
+        if (alpha <= 0.0 || alpha >= 1.0) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const double ln_km1 = std::log(static_cast<double>(num_experts - 1));
+        const double stays =
+            static_cast<double>(horizon_T - 1 - num_switches);
+        return ln_k +
+               static_cast<double>(num_switches) * (ln_km1 - std::log(alpha)) -
+               stays * std::log1p(-alpha);
+    }
+
+    void reset() noexcept { reset(num_experts_, alpha_share_); }
+
+    void reset(size_t num_experts, double alpha_share) noexcept {
+        const uint32_t k = detail::sanitize_num_experts(num_experts);
+        const double a = detail::sanitize_alpha_share(alpha_share);
+        log_w_.fill(-std::numeric_limits<double>::infinity());
+        expert_nll_.fill(0.0);
+        const double log_prior = -std::log(static_cast<double>(k));
+        for (uint32_t i = 0; i < k; ++i) {
+            log_w_[i] = log_prior;
+        }
+        alpha_share_ = a;
+        mix_nll_ = 0.0;
+        tokens_seen_ = 0;
+        num_experts_ = k;
+        flags_ = 0;
+    }
+
+    void set_alpha_share(double alpha_share) noexcept {
+        alpha_share_ = detail::sanitize_alpha_share(alpha_share);
+    }
+
+    double alpha_share() const noexcept { return alpha_share_; }
+    size_t num_experts() const noexcept { return num_experts_; }
+    uint64_t tokens_seen() const noexcept { return tokens_seen_; }
+
+    void freeze_for_generation() noexcept { flags_ |= kFlagFrozen; }
+    void unfreeze() noexcept { flags_ &= ~kFlagFrozen; }
+    bool is_frozen() const noexcept { return (flags_ & kFlagFrozen) != 0; }
+
+    // Exact log-space Fixed-Share update from raw pointer (float or double).
+    // Returns false without mutating state if frozen or if inputs are invalid
+    // (null, mismatched length, NaN, +inf, or zero total mixture probability).
+    template <typename T>
+    bool update(const T* log_p_target, size_t n) noexcept {
+        static_assert(std::is_floating_point_v<T>);
+        if (is_frozen() || log_p_target == nullptr || n != num_experts_) {
+            return false;
+        }
+        const size_t k = num_experts_;
+        std::array<double, kMaxFixedShareExperts> lp{};
+        std::array<double, kMaxFixedShareExperts> log_unnorm{};
+        bool any_finite_lp = false;
+        for (size_t i = 0; i < k; ++i) {
+            const double v = static_cast<double>(log_p_target[i]);
+            if (std::isnan(v) || (std::isinf(v) && v > 0.0)) {
+                return false;
+            }
+            lp[i] = v;
+            if (std::isfinite(v)) {
+                any_finite_lp = true;
+            }
+            if (std::isfinite(log_w_[i]) && std::isfinite(v)) {
+                log_unnorm[i] = log_w_[i] + v;
+            } else {
+                log_unnorm[i] = -std::numeric_limits<double>::infinity();
+            }
+        }
+        if (!any_finite_lp) {
+            return false;
+        }
+        const double log_p_mix = detail::logsumexp_slice(log_unnorm.data(), k);
+        if (!std::isfinite(log_p_mix)) {
+            return false;
+        }
+
+        // Step 1: Exact Bayes posterior in log-space.
+        std::array<double, kMaxFixedShareExperts> log_w_post{};
+        for (size_t i = 0; i < k; ++i) {
+            if (std::isfinite(log_unnorm[i])) {
+                log_w_post[i] = log_unnorm[i] - log_p_mix;
+            } else {
+                log_w_post[i] = -std::numeric_limits<double>::infinity();
+            }
+        }
+
+        // Step 2: Exact Fixed-Share mixing in log-space:
+        //   w_i' = (1 - alpha) * w_i_post + (alpha / (K - 1)) * sum_{j != i} w_j_post
+        std::array<double, kMaxFixedShareExperts> log_w_next{};
+        const double alpha = alpha_share_;
+        if (alpha <= 0.0) {
+            for (size_t i = 0; i < k; ++i) {
+                log_w_next[i] = log_w_post[i];
+            }
+        } else {
+            const double log_stay =
+                (alpha < 1.0) ? std::log1p(-alpha)
+                              : -std::numeric_limits<double>::infinity();
+            const double log_switch =
+                std::log(alpha / static_cast<double>(k - 1));
+            for (size_t i = 0; i < k; ++i) {
+                const double term_stay =
+                    (std::isfinite(log_stay) && std::isfinite(log_w_post[i]))
+                        ? (log_stay + log_w_post[i])
+                        : -std::numeric_limits<double>::infinity();
+                const double log_other =
+                    detail::logsumexp_except(log_w_post.data(), k, i);
+                const double term_switch =
+                    std::isfinite(log_other)
+                        ? (log_switch + log_other)
+                        : -std::numeric_limits<double>::infinity();
+                log_w_next[i] = detail::logaddexp(term_stay, term_switch);
+            }
+            // Eliminate sub-ULP normalization drift across long horizons.
+            const double norm_lse =
+                detail::logsumexp_slice(log_w_next.data(), k);
+            if (!std::isfinite(norm_lse)) {
+                return false;
+            }
+            for (size_t i = 0; i < k; ++i) {
+                if (std::isfinite(log_w_next[i])) {
+                    log_w_next[i] -= norm_lse;
+                }
+            }
+        }
+
+        // Commit state atomically.
+        for (size_t i = 0; i < k; ++i) {
+            log_w_[i] = log_w_next[i];
+            if (std::isfinite(lp[i])) {
+                expert_nll_[i] -= lp[i];
+            } else {
+                expert_nll_[i] = std::numeric_limits<double>::infinity();
+            }
+        }
+        mix_nll_ -= log_p_mix;
+        ++tokens_seen_;
+        return true;
+    }
+
+    template <typename T, size_t N>
+    bool update(const std::array<T, N>& log_p_target) noexcept {
+        return update(log_p_target.data(), N);
+    }
+
+    template <typename T>
+    bool update(const std::vector<T>& log_p_target) noexcept {
+        return update(log_p_target.data(), log_p_target.size());
+    }
+
+    // Convenience update directly from Pass-1/Pass-2 logits when K == kNumGammas.
+    template <typename T>
+    bool update_from_logits(const T* z1, const T* z2, size_t vocab_size,
+                            size_t target_idx) {
+        static_assert(std::is_floating_point_v<T>);
+        if (is_frozen() || num_experts_ != kNumGammas || z1 == nullptr ||
+            z2 == nullptr || vocab_size == 0 || target_idx >= vocab_size) {
+            return false;
+        }
+        if (!detail::all_finite(z1, vocab_size) ||
+            !detail::all_finite(z2, vocab_size)) {
+            return false;
+        }
+        std::array<double, kNumGammas> log_p{};
+        std::vector<double> z_mix(vocab_size);
+        for (size_t k = 0; k < kNumGammas; ++k) {
+            const double g = kGammaGrid[k];
+            for (size_t i = 0; i < vocab_size; ++i) {
+                const double v1 = static_cast<double>(z1[i]);
+                const double v2 = static_cast<double>(z2[i]);
+                z_mix[i] = v1 + g * (v2 - v1);
+            }
+            log_p[k] =
+                detail::log_softmax_at(z_mix.data(), vocab_size, target_idx);
+            if (!std::isfinite(log_p[k])) {
+                return false;
+            }
+        }
+        return update(log_p);
+    }
+
+    double log_weight(size_t idx) const noexcept {
+        if (idx >= num_experts_) {
+            return -std::numeric_limits<double>::infinity();
+        }
+        return log_w_[idx];
+    }
+
+    double weight(size_t idx) const noexcept {
+        const double lw = log_weight(idx);
+        return std::isfinite(lw) ? std::exp(lw) : 0.0;
+    }
+
+    std::vector<double> log_weights_vec() const {
+        return std::vector<double>(log_w_.begin(),
+                                   log_w_.begin() + num_experts_);
+    }
+
+    std::vector<double> weights_vec() const {
+        std::vector<double> w(num_experts_, 0.0);
+        for (size_t i = 0; i < num_experts_; ++i) {
+            w[i] = weight(i);
+        }
+        return w;
+    }
+
+    // Fixed 6-expert convenience view (matches BayesGammaMixture API).
+    std::array<double, kNumGammas> weights() const noexcept {
+        std::array<double, kNumGammas> w{};
+        for (size_t i = 0; i < kNumGammas; ++i) {
+            w[i] = weight(i);
+        }
+        return w;
+    }
+
+    // Ties break conservatively toward smaller index (k = 0 first).
+    size_t best_index() const noexcept {
+        size_t best_k = 0;
+        double best_lw = log_w_[0];
+        for (size_t i = 1; i < num_experts_; ++i) {
+            if (log_w_[i] > best_lw) {
+                best_lw = log_w_[i];
+                best_k = i;
+            }
+        }
+        return best_k;
+    }
+
+    double best_gamma() const noexcept {
+        const size_t idx = best_index();
+        return (idx < kNumGammas) ? kGammaGrid[idx] : 0.0;
+    }
+
+    double expected_gamma() const noexcept {
+        const size_t lim = std::min(static_cast<size_t>(num_experts_), kNumGammas);
+        double eg = 0.0;
+        for (size_t i = 0; i < lim; ++i) {
+            eg += weight(i) * kGammaGrid[i];
+        }
+        return eg;
+    }
+
+    bool is_collapsed_to_zero(double min_zero_weight = 0.5) const noexcept {
+        if (tokens_seen_ == 0 || best_index() != 0) {
+            return false;
+        }
+        return weight(0) >= min_zero_weight;
+    }
+
+    double mix_nll() const noexcept { return mix_nll_; }
+
+    double expert_nll(size_t idx) const noexcept {
+        if (idx >= num_experts_) {
+            return std::numeric_limits<double>::infinity();
+        }
+        return expert_nll_[idx];
+    }
+
+    double best_expert_nll() const noexcept {
+        double best = expert_nll_[0];
+        for (size_t i = 1; i < num_experts_; ++i) {
+            if (expert_nll_[i] < best) {
+                best = expert_nll_[i];
+            }
+        }
+        return best;
+    }
+
+    double regret() const noexcept { return mix_nll_ - best_expert_nll(); }
+
+    bool operator==(const FixedShareMixture& other) const noexcept {
+        return log_w_ == other.log_w_ &&
+               expert_nll_ == other.expert_nll_ &&
+               alpha_share_ == other.alpha_share_ &&
+               mix_nll_ == other.mix_nll_ &&
+               tokens_seen_ == other.tokens_seen_ &&
+               num_experts_ == other.num_experts_ &&
+               flags_ == other.flags_;
+    }
+
+    bool operator!=(const FixedShareMixture& other) const noexcept {
+        return !(*this == other);
+    }
+
+private:
+    static constexpr uint32_t kFlagFrozen = 1u;
+
+    std::array<double, kMaxFixedShareExperts> log_w_{};
+    std::array<double, kMaxFixedShareExperts> expert_nll_{};
+    double alpha_share_ = kDefaultFixedShareAlpha;
+    double mix_nll_ = 0.0;
+    uint64_t tokens_seen_ = 0;
+    uint32_t num_experts_ = static_cast<uint32_t>(kNumGammas);
+    uint32_t flags_ = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<FixedShareMixture>);
+static_assert(sizeof(FixedShareMixture) ==
+              sizeof(double) * (2 * kMaxFixedShareExperts + 2) +
+                  sizeof(uint64_t) + 2 * sizeof(uint32_t));
+
+inline Stage1Decision GhostGenerateGate::evaluate_stage1(
+    double margin_1, double entropy_1,
+    const FixedShareMixture& mixture) const noexcept {
+    Stage1Decision out{};
+    out.margin_1 = margin_1;
+    out.entropy_1 = entropy_1;
+
+    if (std::isnan(margin_1) || std::isnan(entropy_1) ||
+        !std::isfinite(entropy_1) || (margin_1 < 0.0 && !std::isinf(margin_1))) {
+        out.status = Stage1Status::SkipInvalidInput;
+        out.run_pass2 = false;
+        return out;
+    }
+    if (mixture.is_collapsed_to_zero(cfg_.bayes_zero_weight_thresh)) {
+        out.status = Stage1Status::SkipBayesZero;
+        out.run_pass2 = false;
+        return out;
+    }
+    if (margin_1 >= cfg_.margin_thresh && entropy_1 <= cfg_.entropy_thresh) {
+        out.status = Stage1Status::SkipConfident;
+        out.run_pass2 = false;
+        return out;
+    }
+    out.status = Stage1Status::RunPass2;
+    out.run_pass2 = true;
+    return out;
+}
+
+template <typename T>
+inline Stage1Decision GhostGenerateGate::evaluate_stage1_logits(
+    const T* z1, size_t vocab_size,
+    const FixedShareMixture& mixture) const {
+    const detail::LogitValidity validity =
+        detail::classify_logits(z1, vocab_size);
+    if (validity != detail::LogitValidity::AllFinite) {
+        Stage1Decision out{};
+        out.status = Stage1Status::SkipInvalidInput;
+        out.run_pass2 = false;
+        if (validity == detail::LogitValidity::MaskedNegInfFallback) {
+            out.masked_inf_fallback = true;
+            masked_inf_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return out;
+    }
+    const TopKLogitStats stats = compute_top_k_stats(z1, vocab_size, cfg_.top_k);
+    if (!stats.valid) {
+        Stage1Decision out{};
+        out.status = Stage1Status::SkipInvalidInput;
+        out.run_pass2 = false;
+        return out;
+    }
+    return evaluate_stage1(stats.margin, stats.entropy, mixture);
+}
+
+// ============================================================================
+// 6. Ville E-Value Anytime-Valid Loop Gate (Opus Packet #7)
+//
+// Maintains nonnegative test supermartingale E_t = clamp(E_{t-1} * lr_t)
+// with E_0 = 1.0. For any valid e-variable sequence satisfying E[lr_t | H0] <= 1:
+//   P(exists t >= 1 : E_t >= threshold | H0) <= 1 / threshold
+// Default threshold = 20.0 => <= 5% anytime-valid false-trigger guarantee
+// (vs 42.5% false triggers for naive MAP gating).
+//
+// Input safety: any non-finite (NaN / +-inf) or negative lr_t is clamped to
+// 1.0 (exact safe no-op) and counted in invalid_lr_count().
+// Zero-heap, trivially copyable, zero-padding layout for bit-exact rollback.
+// ============================================================================
+inline constexpr double kDefaultVilleThreshold = 20.0;
+inline constexpr double kDefaultVilleMinE = 0.0;
+inline constexpr double kDefaultVilleMaxE = 1e12;
+
+struct VilleGateDecision {
+    bool triggered = false;        // true iff E_t >= threshold
+    bool ever_triggered = false;   // true iff exists s <= t : E_s >= threshold
+    bool newly_triggered = false;  // true iff crossed threshold on this step
+    bool lr_sanitized = false;     // true iff non-finite or negative lr_t -> 1.0
+    double lr_applied = 1.0;       // effective likelihood ratio applied
+    double e_value = 1.0;          // updated E_t
+    double log_e_value = 0.0;      // log(E_t)
+    double alpha_bound = 0.05;     // Ville Type-I bound 1 / threshold
+    uint64_t step = 0;             // step count after update
+};
+
+class VilleEValueGate {
+public:
+    explicit VilleEValueGate(double threshold = kDefaultVilleThreshold,
+                             double max_e_value = kDefaultVilleMaxE,
+                             double min_e_value = kDefaultVilleMinE) noexcept {
+        configure(threshold, max_e_value, min_e_value);
+        reset();
+    }
+
+    VilleEValueGate(const VilleEValueGate&) noexcept = default;
+    VilleEValueGate& operator=(const VilleEValueGate&) noexcept = default;
+    VilleEValueGate(VilleEValueGate&&) noexcept = default;
+    VilleEValueGate& operator=(VilleEValueGate&&) noexcept = default;
+    ~VilleEValueGate() noexcept = default;
+
+    // Exact Gaussian likelihood ratio exp((mu1*x - 0.5*mu1^2) / sigma^2),
+    // which satisfies E[lr | X ~ N(0, sigma^2)] == 1 identically.
+    static double gaussian_mean_lr(double x, double mu1,
+                                   double sigma = 1.0) noexcept {
+        if (!std::isfinite(x) || !std::isfinite(mu1) || !std::isfinite(sigma) ||
+            sigma <= 0.0) {
+            return 1.0;
+        }
+        const double inv_var = 1.0 / (sigma * sigma);
+        const double log_lr = (mu1 * x - 0.5 * mu1 * mu1) * inv_var;
+        if (!std::isfinite(log_lr)) {
+            return 1.0;
+        }
+        if (log_lr > 700.0) {
+            return std::exp(700.0);
+        }
+        if (log_lr < -745.0) {
+            return 0.0;
+        }
+        return std::exp(log_lr);
+    }
+
+    // Convert log-likelihood ratio log(p_H1 / p_H0) safely into lr_t >= 0.
+    // NaN or +inf returns 1.0 (safe no-op); -inf returns 0.0.
+    static double safe_lr_from_log_lr(double log_lr) noexcept {
+        if (std::isnan(log_lr) || (std::isinf(log_lr) && log_lr > 0.0)) {
+            return 1.0;
+        }
+        if (std::isinf(log_lr) && log_lr < 0.0) {
+            return 0.0;
+        }
+        if (log_lr > 700.0) {
+            return std::exp(700.0);
+        }
+        if (log_lr < -745.0) {
+            return 0.0;
+        }
+        const double lr = std::exp(log_lr);
+        return (std::isfinite(lr) && lr >= 0.0) ? lr : 1.0;
+    }
+
+    static double alpha_bound_for_threshold(double threshold) noexcept {
+        if (!std::isfinite(threshold) || threshold <= 1.0) {
+            return 1.0;
+        }
+        return 1.0 / threshold;
+    }
+
+    void configure(double threshold,
+                   double max_e_value = kDefaultVilleMaxE,
+                   double min_e_value = kDefaultVilleMinE) noexcept {
+        threshold_ = (std::isfinite(threshold) && threshold > 1.0)
+                         ? threshold
+                         : kDefaultVilleThreshold;
+        max_e_value_ = (std::isfinite(max_e_value) && max_e_value >= threshold_)
+                           ? max_e_value
+                           : std::max(kDefaultVilleMaxE, threshold_);
+        min_e_value_ = (std::isfinite(min_e_value) && min_e_value >= 0.0 &&
+                        min_e_value <= 1.0)
+                           ? min_e_value
+                           : kDefaultVilleMinE;
+    }
+
+    void reset() noexcept {
+        e_value_ = 1.0;
+        log_e_value_ = 0.0;
+        steps_ = 0;
+        trigger_count_ = 0;
+        invalid_lr_count_ = 0;
+        flags_ = 0;
+    }
+
+    // Start a fresh e-process epoch at a regime boundary while keeping
+    // cumulative counters (steps_, trigger_count_, invalid_lr_count_).
+    void reset_epoch() noexcept {
+        e_value_ = 1.0;
+        log_e_value_ = 0.0;
+        flags_ = 0;
+    }
+
+    // Jensen-valid regime-boundary power tempering: E <- E^lambda for
+    // lambda in [0, 1]. Because x -> x^lambda is concave on [0, inf),
+    // E_H0[E^lambda] <= (E_H0[E])^lambda <= 1 still holds!
+    // lambda == 0.0 performs an exact epoch reset to E = 1.0.
+    // lambda == 1.0 is an exact no-op.
+    void decay_on_regime_boundary(double exponent_lambda = 0.5) noexcept {
+        const double lam = std::isfinite(exponent_lambda)
+                               ? std::clamp(exponent_lambda, 0.0, 1.0)
+                               : 0.0;
+        if (lam == 0.0) {
+            reset_epoch();
+            return;
+        }
+        if (lam == 1.0) {
+            return;
+        }
+        if (!std::isfinite(log_e_value_)) {
+            e_value_ = std::clamp(0.0, min_e_value_, max_e_value_);
+            log_e_value_ = (e_value_ > 0.0)
+                               ? std::log(e_value_)
+                               : -std::numeric_limits<double>::infinity();
+        } else {
+            const double next_log = lam * log_e_value_;
+            log_e_value_ = next_log;
+            const double raw_e =
+                (next_log > -745.0) ? std::exp(next_log) : 0.0;
+            e_value_ = std::clamp(raw_e, min_e_value_, max_e_value_);
+            if (e_value_ == max_e_value_) {
+                log_e_value_ = std::log(max_e_value_);
+            } else if (min_e_value_ > 0.0 && e_value_ == min_e_value_) {
+                log_e_value_ = std::log(min_e_value_);
+            }
+        }
+        if (e_value_ >= threshold_) {
+            flags_ |= kFlagTriggered;
+        } else {
+            flags_ &= ~kFlagTriggered;
+        }
+    }
+
+    // Multiplicative regime-boundary dampening: E <- factor * E for factor in
+    // (0, 1]. Preserves E_H0[factor * E] <= factor <= 1.
+    void scale_on_regime_boundary(double factor) noexcept {
+        if (!std::isfinite(factor) || factor <= 0.0) {
+            reset_epoch();
+            return;
+        }
+        const double f = std::clamp(factor, 0.0, 1.0);
+        const double next_e =
+            std::clamp(e_value_ * f, min_e_value_, max_e_value_);
+        e_value_ = next_e;
+        log_e_value_ = (next_e > 0.0)
+                           ? std::log(next_e)
+                           : -std::numeric_limits<double>::infinity();
+        if (e_value_ >= threshold_) {
+            flags_ |= kFlagTriggered;
+        } else {
+            flags_ &= ~kFlagTriggered;
+        }
+    }
+
+    // Update with likelihood ratio lr_t (requiring E[lr_t | H0] <= 1).
+    // Any non-finite (NaN, +-inf) or negative lr_t is clamped to 1.0 safe no-op!
+    template <typename T>
+    VilleGateDecision update(T lr_raw) noexcept {
+        static_assert(std::is_floating_point_v<T>);
+        const double lr_in = static_cast<double>(lr_raw);
+        bool sanitized = false;
+        double lr = lr_in;
+        if (!std::isfinite(lr) || lr < 0.0) {
+            lr = 1.0;
+            sanitized = true;
+            ++invalid_lr_count_;
+        }
+
+        const bool was_triggered = is_triggered();
+        if (lr == 0.0) {
+            e_value_ = min_e_value_;
+            log_e_value_ = (e_value_ > 0.0)
+                               ? std::log(e_value_)
+                               : -std::numeric_limits<double>::infinity();
+        } else if (!std::isfinite(log_e_value_)) {
+            // True absorbing zero state (reached only via lr_t == 0.0).
+            e_value_ = min_e_value_;
+            log_e_value_ = (e_value_ > 0.0)
+                               ? std::log(e_value_)
+                               : -std::numeric_limits<double>::infinity();
+        } else {
+            // Hybrid exact-normal / log-underflow-safe product:
+            // Avoids 1-ULP log/exp drift in the normal range while preventing
+            // subnormal underflow from trapping E_t permanently at 0.0.
+            const double log_max = std::log(max_e_value_);
+            const double next_log = log_e_value_ + std::log(lr);
+            if (next_log >= log_max) {
+                e_value_ = max_e_value_;
+                log_e_value_ = log_max;
+            } else if (min_e_value_ > 0.0 &&
+                       next_log <= std::log(min_e_value_)) {
+                e_value_ = min_e_value_;
+                log_e_value_ = std::log(min_e_value_);
+            } else if (e_value_ > 1e-290 && lr > 1e-290 &&
+                       (lr <= 1.0 || e_value_ <= max_e_value_ / lr)) {
+                const double prod = e_value_ * lr;
+                e_value_ = std::clamp(prod, min_e_value_, max_e_value_);
+                log_e_value_ = (e_value_ > 0.0) ? std::log(e_value_) : next_log;
+            } else {
+                log_e_value_ = next_log;
+                const double raw_e =
+                    (next_log > -745.0) ? std::exp(next_log) : 0.0;
+                e_value_ = std::clamp(raw_e, min_e_value_, max_e_value_);
+            }
+        }
+
+        ++steps_;
+        const bool now_triggered = (e_value_ >= threshold_);
+        if (now_triggered) {
+            flags_ |= (kFlagTriggered | kFlagEverTriggered);
+            ++trigger_count_;
+        } else {
+            flags_ &= ~kFlagTriggered;
+        }
+
+        VilleGateDecision dec{};
+        dec.triggered = now_triggered;
+        dec.ever_triggered = ever_triggered();
+        dec.newly_triggered = now_triggered && !was_triggered;
+        dec.lr_sanitized = sanitized;
+        dec.lr_applied = lr;
+        dec.e_value = e_value_;
+        dec.log_e_value = log_e_value_;
+        dec.alpha_bound = alpha_bound();
+        dec.step = steps_;
+        return dec;
+    }
+
+    // Convenience log-likelihood-ratio update (NaN / +inf -> 1.0 safe no-op).
+    template <typename T>
+    VilleGateDecision update_log_lr(T log_lr_raw) noexcept {
+        static_assert(std::is_floating_point_v<T>);
+        const double llr = static_cast<double>(log_lr_raw);
+        if (std::isnan(llr) || (std::isinf(llr) && llr > 0.0)) {
+            return update(std::numeric_limits<double>::quiet_NaN());
+        }
+        return update(safe_lr_from_log_lr(llr));
+    }
+
+    double e_value() const noexcept { return e_value_; }
+    double log_e_value() const noexcept { return log_e_value_; }
+    double threshold() const noexcept { return threshold_; }
+    double max_e_value() const noexcept { return max_e_value_; }
+    double min_e_value() const noexcept { return min_e_value_; }
+    double alpha_bound() const noexcept {
+        return alpha_bound_for_threshold(threshold_);
+    }
+    uint64_t steps() const noexcept { return steps_; }
+    uint64_t trigger_count() const noexcept { return trigger_count_; }
+    uint64_t invalid_lr_count() const noexcept { return invalid_lr_count_; }
+    bool is_triggered() const noexcept { return (flags_ & kFlagTriggered) != 0; }
+    bool ever_triggered() const noexcept {
+        return (flags_ & kFlagEverTriggered) != 0;
+    }
+
+    bool operator==(const VilleEValueGate& other) const noexcept {
+        return e_value_ == other.e_value_ &&
+               log_e_value_ == other.log_e_value_ &&
+               threshold_ == other.threshold_ &&
+               max_e_value_ == other.max_e_value_ &&
+               min_e_value_ == other.min_e_value_ &&
+               steps_ == other.steps_ &&
+               trigger_count_ == other.trigger_count_ &&
+               invalid_lr_count_ == other.invalid_lr_count_ &&
+               flags_ == other.flags_ &&
+               reserved_ == other.reserved_;
+    }
+
+    bool operator!=(const VilleEValueGate& other) const noexcept {
+        return !(*this == other);
+    }
+
+private:
+    static constexpr uint32_t kFlagTriggered = 1u;
+    static constexpr uint32_t kFlagEverTriggered = 2u;
+
+    double e_value_ = 1.0;
+    double log_e_value_ = 0.0;
+    double threshold_ = kDefaultVilleThreshold;
+    double max_e_value_ = kDefaultVilleMaxE;
+    double min_e_value_ = kDefaultVilleMinE;
+    uint64_t steps_ = 0;
+    uint64_t trigger_count_ = 0;
+    uint64_t invalid_lr_count_ = 0;
+    uint32_t flags_ = 0;
+    uint32_t reserved_ = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<VilleEValueGate>);
+static_assert(sizeof(VilleEValueGate) ==
+              5 * sizeof(double) + 3 * sizeof(uint64_t) + 2 * sizeof(uint32_t));
+
+// ============================================================================
+// 7. Tighter Per-Site Delta Clamp across 4 Looped NoPE-DSA Blocks
+//    (Opus Packet #7: [17, 22, 27, 32])
+//
+// Old 19.9% per-site clamp compounded to 1.199^4 = 2.067x across 4 looped
+// blocks. Tightening to kSafePerSiteDeltaClamp = 0.057f bounds total 4-block
+// compound gain to (1 + 0.057)^4 = 1.2482 <= 1.25.
+// ============================================================================
+inline constexpr float kSafePerSiteDeltaClamp = 0.057f;
+inline constexpr uint32_t kDefaultLoopedDsaBlocks = 4;
+inline constexpr std::array<uint32_t, kDefaultLoopedDsaBlocks>
+    kLoopedNoPeDsaLayers = {17, 22, 27, 32};
+inline constexpr float kDefaultMaxTotalCompoundGain = 1.25f;
+
+inline constexpr double max_4block_compound_gain(
+    double per_site_delta = static_cast<double>(kSafePerSiteDeltaClamp)) noexcept {
+    const double g = 1.0 + per_site_delta;
+    const double g2 = g * g;
+    return g2 * g2;
+}
+
+inline double compound_gain_for_blocks(
+    double per_site_delta, uint32_t n_blocks = kDefaultLoopedDsaBlocks) noexcept {
+    if (!std::isfinite(per_site_delta) || per_site_delta < -1.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (n_blocks == 0) {
+        return 1.0;
+    }
+    return std::pow(1.0 + per_site_delta, static_cast<double>(n_blocks));
+}
+
+// Exact per-site delta ceiling: (max_total_gain)^(1 / n_blocks) - 1.
+inline double per_site_delta_limit(
+    uint32_t n_blocks = kDefaultLoopedDsaBlocks,
+    double max_total_gain =
+        static_cast<double>(kDefaultMaxTotalCompoundGain)) noexcept {
+    if (n_blocks == 0 || !std::isfinite(max_total_gain) ||
+        max_total_gain <= 1.0) {
+        return 0.0;
+    }
+    const double lim =
+        std::expm1(std::log(max_total_gain) / static_cast<double>(n_blocks));
+    return (std::isfinite(lim) && lim > 0.0) ? lim : 0.0;
+}
+
+// Symmetrically clamp a per-site delta scalar to [-lim, +lim] where
+// lim = (max_total_gain)^(1/n_blocks) - 1, ensuring (1 + |clamped|)^n_blocks
+// <= max_total_gain even after float rounding. Non-finite inputs clamp to 0.
+template <typename T>
+inline T clamp_per_site_delta(
+    T delta, uint32_t n_blocks = kDefaultLoopedDsaBlocks,
+    T max_total_gain = static_cast<T>(kDefaultMaxTotalCompoundGain)) noexcept {
+    static_assert(std::is_floating_point_v<T>);
+    const double d = static_cast<double>(delta);
+    const double g = static_cast<double>(max_total_gain);
+    if (!std::isfinite(d) || !std::isfinite(g) || n_blocks == 0 || g <= 1.0) {
+        return static_cast<T>(0);
+    }
+    const double exact_lim = per_site_delta_limit(n_blocks, g);
+    T lim_t = static_cast<T>(exact_lim);
+    // Guarantee strict (1 + lim_t)^n_blocks <= max_total_gain under T rounding.
+    if (lim_t > static_cast<T>(0) &&
+        std::pow(1.0 + static_cast<double>(lim_t),
+                 static_cast<double>(n_blocks)) > g) {
+        lim_t = std::nextafter(lim_t, static_cast<T>(0));
+    }
+    return std::clamp(delta, -lim_t, lim_t);
+}
+
+// In-place L2-norm clamp for a site residual delta vector so
+// ||delta||_2 <= per_site_delta_limit(n_blocks, max_total_gain) * base_norm.
+// Returns the multiplicative scale factor applied in [0, 1] (0 on invalid input).
+template <typename T>
+inline double clamp_site_delta_vector(
+    T* delta, size_t n, double base_norm,
+    uint32_t n_blocks = kDefaultLoopedDsaBlocks,
+    double max_total_gain =
+        static_cast<double>(kDefaultMaxTotalCompoundGain)) noexcept {
+    static_assert(std::is_floating_point_v<T>);
+    if (delta == nullptr || n == 0 || !std::isfinite(base_norm) ||
+        base_norm < 0.0) {
+        return 0.0;
+    }
+    const double delta_norm = detail::stable_norm2(delta, n);
+    if (!std::isfinite(delta_norm)) {
+        for (size_t i = 0; i < n; ++i) {
+            delta[i] = static_cast<T>(0);
+        }
+        return 0.0;
+    }
+    const double max_norm =
+        per_site_delta_limit(n_blocks, max_total_gain) * base_norm;
+    if (delta_norm <= max_norm) {
+        return 1.0;
+    }
+    if (max_norm <= 0.0) {
+        for (size_t i = 0; i < n; ++i) {
+            delta[i] = static_cast<T>(0);
+        }
+        return 0.0;
+    }
+    const double scale = max_norm / delta_norm;
+    for (size_t i = 0; i < n; ++i) {
+        delta[i] = static_cast<T>(static_cast<double>(delta[i]) * scale);
+    }
+    return scale;
+}
+
+// ============================================================================
+// 8. Zero-Heap L=32 Speculative Gate-Buffer-Rollback (Opus Packet #7)
+//
+// Guarantees 0-ULP bit-exact parity between M=8 speculative verification
+// (with arbitrary accepted prefix n_acc in [0..M]) and M=1 sequential
+// execution by snapshotting the complete gate state (FixedShareMixture +
+// VilleEValueGate + step_counter) in a fixed-capacity zero-heap buffer.
+// ============================================================================
+inline constexpr size_t kDefaultSpecRollbackDepth = 32;
+
+struct SpecGateState {
+    FixedShareMixture mixture{};
+    VilleEValueGate ville_gate{};
+    uint64_t step_counter = 0;
+
+    bool operator==(const SpecGateState& other) const noexcept {
+        return mixture == other.mixture &&
+               ville_gate == other.ville_gate &&
+               step_counter == other.step_counter;
+    }
+
+    bool operator!=(const SpecGateState& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<SpecGateState>);
+static_assert(sizeof(SpecGateState) ==
+              sizeof(FixedShareMixture) + sizeof(VilleEValueGate) +
+                  sizeof(uint64_t));
+
+struct SpecStepResult {
+    bool ok = false;
+    bool mixture_updated = false;
+    size_t spec_depth = 0;
+    VilleGateDecision ville{};
+};
+
+template <size_t L = kDefaultSpecRollbackDepth>
+class SpecGateRollbackBuffer {
+    static_assert(L >= 1, "SpecGateRollbackBuffer capacity L must be >= 1");
+
+public:
+    SpecGateRollbackBuffer() noexcept { reset(); }
+
+    explicit SpecGateRollbackBuffer(const SpecGateState& initial_state) noexcept {
+        reset(initial_state);
+    }
+
+    SpecGateRollbackBuffer(const FixedShareMixture& mixture,
+                           const VilleEValueGate& ville_gate,
+                           uint64_t step_counter = 0) noexcept {
+        SpecGateState init{};
+        init.mixture = mixture;
+        init.ville_gate = ville_gate;
+        init.step_counter = step_counter;
+        reset(init);
+    }
+
+    static constexpr size_t capacity() noexcept { return L; }
+
+    void reset() noexcept {
+        SpecGateState fresh{};
+        reset(fresh);
+    }
+
+    void reset(const SpecGateState& state) noexcept {
+        committed_state_ = state;
+        working_state_ = state;
+        snapshots_[0] = state;
+        spec_depth_ = 0;
+        wave_active_ = false;
+        total_commits_ = 0;
+        total_rollbacks_ = 0;
+        total_discarded_steps_ = 0;
+    }
+
+    // Canonical single-step state transition shared identically by both
+    // M=1 sequential execution and M>1 speculative wave execution.
+    template <typename T>
+    static SpecStepResult apply_step(SpecGateState& state,
+                                     const T* log_p_target, size_t n_experts,
+                                     double lr_t) noexcept {
+        static_assert(std::is_floating_point_v<T>);
+        SpecStepResult res{};
+        res.ok = true;
+        if (log_p_target != nullptr && n_experts > 0) {
+            res.mixture_updated = state.mixture.update(log_p_target, n_experts);
+        }
+        res.ville = state.ville_gate.update(lr_t);
+        ++state.step_counter;
+        return res;
+    }
+
+    // M=1 sequential step directly on committed state (requires no active wave).
+    template <typename T>
+    SpecStepResult step_committed(const T* log_p_target, size_t n_experts,
+                                  double lr_t) noexcept {
+        if (wave_active_) {
+            return SpecStepResult{};
+        }
+        SpecStepResult res =
+            apply_step(committed_state_, log_p_target, n_experts, lr_t);
+        working_state_ = committed_state_;
+        res.spec_depth = 0;
+        return res;
+    }
+
+    template <typename T, size_t N>
+    SpecStepResult step_committed(const std::array<T, N>& log_p_target,
+                                  double lr_t) noexcept {
+        return step_committed(log_p_target.data(), N, lr_t);
+    }
+
+    SpecStepResult step_committed_lr_only(double lr_t) noexcept {
+        return step_committed(static_cast<const double*>(nullptr), 0, lr_t);
+    }
+
+    // Begin a speculative wave (snapshots committed state at depth 0).
+    // Returns false if a wave is already active.
+    bool begin_spec_wave() noexcept {
+        if (wave_active_) {
+            return false;
+        }
+        snapshots_[0] = committed_state_;
+        working_state_ = committed_state_;
+        spec_depth_ = 0;
+        wave_active_ = true;
+        return true;
+    }
+
+    // Advance one speculative token inside the active wave and snapshot
+    // the resulting state at snapshots_[spec_depth_ + 1].
+    template <typename T>
+    SpecStepResult step_spec(const T* log_p_target, size_t n_experts,
+                             double lr_t) noexcept {
+        if (!wave_active_ || spec_depth_ >= L) {
+            return SpecStepResult{};
+        }
+        SpecStepResult res =
+            apply_step(working_state_, log_p_target, n_experts, lr_t);
+        ++spec_depth_;
+        snapshots_[spec_depth_] = working_state_;
+        res.spec_depth = spec_depth_;
+        return res;
+    }
+
+    template <typename T, size_t N>
+    SpecStepResult step_spec(const std::array<T, N>& log_p_target,
+                             double lr_t) noexcept {
+        return step_spec(log_p_target.data(), N, lr_t);
+    }
+
+    SpecStepResult step_spec_lr_only(double lr_t) noexcept {
+        return step_spec(static_cast<const double*>(nullptr), 0, lr_t);
+    }
+
+    // Commit exactly n_acc in [0..spec_depth_] accepted speculative steps,
+    // deterministically rolling back steps [n_acc + 1 .. spec_depth_].
+    bool commit_accepted(size_t n_acc) noexcept {
+        if (!wave_active_ || n_acc > spec_depth_) {
+            return false;
+        }
+        const size_t discarded = spec_depth_ - n_acc;
+        committed_state_ = snapshots_[n_acc];
+        working_state_ = committed_state_;
+        spec_depth_ = 0;
+        wave_active_ = false;
+        ++total_commits_;
+        total_discarded_steps_ += static_cast<uint64_t>(discarded);
+        return true;
+    }
+
+    // Roll back the entire active speculative wave to snapshots_[0].
+    // Idempotent when called with no active wave.
+    void rollback_all() noexcept {
+        if (wave_active_) {
+            total_discarded_steps_ += static_cast<uint64_t>(spec_depth_);
+            committed_state_ = snapshots_[0];
+            working_state_ = committed_state_;
+            spec_depth_ = 0;
+            wave_active_ = false;
+            ++total_rollbacks_;
+        } else {
+            working_state_ = committed_state_;
+        }
+    }
+
+    // Convenience: freeze/unfreeze mixture on committed state (no active wave).
+    bool freeze_mixture_for_generation() noexcept {
+        if (wave_active_) {
+            return false;
+        }
+        committed_state_.mixture.freeze_for_generation();
+        working_state_ = committed_state_;
+        return true;
+    }
+
+    // Convenience: apply regime-boundary decay/reset on committed Ville gate.
+    bool reset_ville_epoch() noexcept {
+        if (wave_active_) {
+            return false;
+        }
+        committed_state_.ville_gate.reset_epoch();
+        working_state_ = committed_state_;
+        return true;
+    }
+
+    bool wave_active() const noexcept { return wave_active_; }
+    size_t spec_depth() const noexcept { return spec_depth_; }
+
+    const SpecGateState& committed_state() const noexcept {
+        return committed_state_;
+    }
+
+    const SpecGateState& active_state() const noexcept {
+        return wave_active_ ? working_state_ : committed_state_;
+    }
+
+    const SpecGateState& snapshot(size_t depth) const noexcept {
+        const size_t clamped = std::min(depth, spec_depth_);
+        return snapshots_[clamped];
+    }
+
+    uint64_t total_commits() const noexcept { return total_commits_; }
+    uint64_t total_rollbacks() const noexcept { return total_rollbacks_; }
+    uint64_t total_discarded_steps() const noexcept {
+        return total_discarded_steps_;
+    }
+
+private:
+    SpecGateState committed_state_{};
+    SpecGateState working_state_{};
+    std::array<SpecGateState, L + 1> snapshots_{};
+    size_t spec_depth_ = 0;
+    bool wave_active_ = false;
+    uint64_t total_commits_ = 0;
+    uint64_t total_rollbacks_ = 0;
+    uint64_t total_discarded_steps_ = 0;
+};
 
 }  // namespace ghost_looper
 }  // namespace nemochonk

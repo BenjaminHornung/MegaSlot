@@ -680,6 +680,24 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_ghost_looper_gate_cpu COMMAND test_ghost_looper_gate_cpu)
 
+    # CPU-only: Wave-4C native 1M..8M addressing safety, budget policy & per-head alpha.
+    add_executable(test_longctx_1m_cpu tests/test_longctx_1m_cpu.cpp)
+    target_include_directories(test_longctx_1m_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_longctx_1m_cpu COMMAND test_longctx_1m_cpu)
+
+    # CPU-only: Wave-4C Core v6 512K activation dump (CV6DUMP1) writer suite.
+    add_executable(test_corev6_audit_dump_cpu tests/test_corev6_audit_dump_cpu.cpp)
+    target_include_directories(test_corev6_audit_dump_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_corev6_audit_dump_cpu COMMAND test_corev6_audit_dump_cpu)
+
+    # CPU-only: Wave-4C tombstone bitmap, hunk journal & DSA reverse attention index suite.
+    add_executable(test_tombstone_journal_cpu tests/test_tombstone_journal_cpu.cpp)
+    target_include_directories(test_tombstone_journal_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_tombstone_journal_cpu COMMAND test_tombstone_journal_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

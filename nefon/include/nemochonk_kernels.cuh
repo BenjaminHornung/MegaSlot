@@ -678,7 +678,8 @@ void launch_dsa_sparse_mqa_fp8(
     const int32_t* d_topk_counts,
     float* out_f32,
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* d_head_alpha = nullptr);
 
 // Group-32 packed K4V2 (4-bit symmetric K + 2-bit asymmetric V, 240 B/tok for D=256) DSA KV store.
 void launch_dsa_kv_quant_store_k4v2(
@@ -696,7 +697,8 @@ void launch_dsa_sparse_mqa_k4v2(
     const int32_t* d_topk_counts,
     float* out_f32,
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* d_head_alpha = nullptr);
 
 // Device-position (M=1..8 Graph-Capturable) DSA overloads: read past_len from *d_past_len on GPU.
 // Call warmup_dsa_fast_scratch(stream) once outside graph capture before capturing sparse/split-KV graphs.
@@ -767,7 +769,8 @@ void launch_dsa_sparse_mqa_fp8_dpos(
     int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream,
     int M = 1,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const float* d_head_alpha = nullptr);
 
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
@@ -779,7 +782,8 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream,
     int M = 1,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const float* d_head_alpha = nullptr);
 
 // Ultra-Long Prefill Host-KV Staging (Zero-Extra-VRAM):
 // When total_pos * row_bytes > staging_bytes and all queries are sparse (past_len >= topk_cap),

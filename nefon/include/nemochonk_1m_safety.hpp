@@ -1,0 +1,402 @@
+#pragma once
+// ============================================================================
+// NemoChonk Native-1M..8M Addressing Safety, Budget Policy & Per-Head Alpha
+//
+// Pure C++20 header (zero CUDA/HIP dependencies) shared by:
+//   - nefon/csrc/nemochonk/nemochonk_engine.cu
+//   - nefon/csrc/nemochonk/nemochonk_http_server.cpp
+//   - nefon/tests/test_longctx_1m_cpu.cpp (CPU + ASan/UBSan test)
+// ============================================================================
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace hf {
+namespace nemochonk {
+
+constexpr int      kNative1MSeqLen          = 1048576; // 1 Mi tokens (native max_position_embeddings)
+constexpr int      kExtrap4MSeqLen          = 4194304; // 4 Mi tokens (NoPE / Page-BALSA-64)
+constexpr int      kExtrap8MSeqLen          = 8388608; // 8 Mi tokens (explicit NEFON_ALLOW_EXTRAP_CTX=1)
+constexpr int      kPerHeadAlphaDefaultN0   = 262144;  // Base context threshold N0 (matches GDP CDER)
+constexpr size_t   kWsl2ZeroCopyCapBytes    = 9728ULL * 1024ULL * 1024ULL; // 9.500 GiB verified WSL2 cap
+constexpr size_t   kHttpMinPayloadMaxMiB    = 64ULL;
+constexpr size_t   kHttpMaxPayloadMaxMiB    = 512ULL;
+constexpr size_t   kPrefixCaptureBatchBlks  = 128ULL;  // ~90 MiB peak transient RAM per capture batch
+constexpr float    kPerHeadAlphaMin         = 1e-4f;
+constexpr float    kPerHeadAlphaMax         = 64.0f;
+
+// ----------------------------------------------------------------------------
+// 1. Overflow-safe 64-bit addressing arithmetic for 1M..8M+ contexts
+// ----------------------------------------------------------------------------
+
+inline bool safe_mul_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a == 0u || b == 0u) {
+        out = 0u;
+        return true;
+    }
+    if (a > (std::numeric_limits<size_t>::max() / b)) {
+        out = 0u;
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+inline bool safe_add_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a > (std::numeric_limits<size_t>::max() - b)) {
+        out = 0u;
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+inline size_t dsa_layer_stride_bytes(int max_seq_len, size_t row_bytes) noexcept {
+    if (max_seq_len <= 0 || row_bytes == 0u) return 0u;
+    return static_cast<size_t>(max_seq_len) * row_bytes;
+}
+
+inline size_t dsa_cache_offset_bytes(
+    int layer, int pos, int max_seq_len, size_t row_bytes) noexcept
+{
+    if (layer < 0 || pos < 0 || max_seq_len <= 0 || row_bytes == 0u) return 0u;
+    const size_t layer_bytes = static_cast<size_t>(max_seq_len) * row_bytes;
+    return static_cast<size_t>(layer) * layer_bytes + static_cast<size_t>(pos) * row_bytes;
+}
+
+inline size_t dsa_score_offset_elems(int q_row, int k_col, size_t score_stride) noexcept {
+    if (q_row < 0 || k_col < 0 || score_stride == 0u) return 0u;
+    return static_cast<size_t>(q_row) * score_stride + static_cast<size_t>(k_col);
+}
+
+inline void dsa_split_kv_range(
+    int n_sel, int split_id, int num_splits, int& k_begin, int& k_end) noexcept
+{
+    if (n_sel <= 0 || num_splits <= 1) {
+        k_begin = 0;
+        k_end   = (n_sel > 0) ? n_sel : 0;
+        return;
+    }
+    const int64_t ns = static_cast<int64_t>(n_sel);
+    const int64_t sp = static_cast<int64_t>(num_splits);
+    k_begin = static_cast<int>((ns * static_cast<int64_t>(split_id)) / sp);
+    k_end   = static_cast<int>((ns * static_cast<int64_t>(split_id + 1)) / sp);
+}
+
+inline int dsa_stream_index_key_blocks(int seq_len, int b_k = 65536) noexcept {
+    if (seq_len <= 0 || b_k <= 0) return 0;
+    const int64_t s = static_cast<int64_t>(seq_len);
+    const int64_t b = static_cast<int64_t>(b_k);
+    return static_cast<int>((s + b - 1) / b);
+}
+
+// ----------------------------------------------------------------------------
+// 2. Context-Cap & NEFON_NEMOCHONK_IDX_HOST Auto Policy
+// ----------------------------------------------------------------------------
+
+inline std::string trim_lower_ascii(const char* raw) {
+    if (raw == nullptr) return {};
+    const char* b = raw;
+    while (*b != '\0' && std::isspace(static_cast<unsigned char>(*b))) ++b;
+    const char* e = b;
+    while (*e != '\0') ++e;
+    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) --e;
+    std::string out;
+    out.reserve(static_cast<size_t>(e - b));
+    for (const char* p = b; p < e; ++p) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+    return out;
+}
+
+// Auto policy for NEFON_NEMOCHONK_IDX_HOST:
+//   - max_seq_len <= 1,048,576 -> false (keep 648 MiB INT4 indexer 100% in VRAM @ 750 GB/s!)
+//   - max_seq_len >  1,048,576 -> true  (spill indexer cleanly to pinned mapped Host RAM, 0 MiB VRAM)
+//   - Explicit 0/false/off/no or 1/true/on/yes overrides auto in either direction.
+inline bool resolve_dsa_idx_host_policy(int max_seq_len, const char* env_val) noexcept {
+    const bool auto_val = (max_seq_len > kNative1MSeqLen);
+    if (env_val == nullptr || env_val[0] == '\0') {
+        return auto_val;
+    }
+    const std::string v = trim_lower_ascii(env_val);
+    if (v.empty() || v == "auto") {
+        return auto_val;
+    }
+    if (v == "1" || v == "true" || v == "on" || v == "yes") {
+        return true;
+    }
+    if (v == "0" || v == "false" || v == "off" || v == "no") {
+        return false;
+    }
+    return auto_val;
+}
+
+// Clean max_pos_cap resolver:
+//   - Native cfg_max_pos_emb (1,048,576 on NemoChonk) is always allowed directly.
+//   - Extrapolation above cfg_max_pos_emb:
+//       * NEFON_ALLOW_EXTRAP_CTX=1 -> up to 8,388,608 (8M).
+//       * NoPE / Page-BALSA-64     -> up to 4,194,304 (4M, preserves existing 4M native tier).
+//       * Otherwise cleanly capped at native cfg_max_pos_emb.
+inline int resolve_max_pos_cap(
+    int opt_max_seq_len,
+    int cfg_max_pos_emb,
+    bool is_nope,
+    bool pb64_enabled,
+    bool allow_extrap_ctx) noexcept
+{
+    int cap = (cfg_max_pos_emb > 0) ? cfg_max_pos_emb : kNative1MSeqLen;
+    if (opt_max_seq_len > cap) {
+        if (allow_extrap_ctx) {
+            cap = std::max(cap, kExtrap8MSeqLen);
+        } else if (is_nope || pb64_enabled) {
+            cap = std::max(cap, kExtrap4MSeqLen);
+        }
+    }
+    return cap;
+}
+
+// ----------------------------------------------------------------------------
+// 3. Exact 1M..8M VRAM + Pinned Host-RAM Budget Accounting
+// ----------------------------------------------------------------------------
+
+struct LongCtxMemoryBudget {
+    int    max_seq_len             = 0;
+    size_t dsa_kv_bytes            = 0;
+    size_t mtp_kv_bytes            = 0;
+    size_t total_kv_bytes          = 0;
+    size_t dsa_idx_bytes           = 0;
+    size_t mtp_idx_bytes           = 0;
+    size_t total_idx_bytes         = 0;
+    size_t vram_bytes              = 0;
+    size_t host_pinned_bytes       = 0;
+    bool   kv_is_host              = false;
+    bool   idx_is_host             = false;
+    bool   fits_wsl2_zero_copy_cap = true;
+    bool   overflow                = false;
+};
+
+inline LongCtxMemoryBudget compute_longctx_memory_budget(
+    int max_seq_len,
+    int num_dsa_layers,
+    int num_idx_layers,
+    bool has_mtp,
+    size_t kv_row_bytes,
+    size_t dsa_idx_row_bytes,
+    size_t mtp_idx_row_bytes,
+    bool kv_is_host,
+    bool idx_is_host) noexcept
+{
+    LongCtxMemoryBudget b{};
+    b.max_seq_len = max_seq_len;
+    b.kv_is_host  = kv_is_host;
+    b.idx_is_host = idx_is_host;
+    if (max_seq_len <= 0) {
+        return b;
+    }
+
+    const size_t seq = static_cast<size_t>(max_seq_len);
+    size_t kv_layer = 0, idx_layer = 0;
+    bool ok = true;
+    ok = ok && safe_mul_size(seq, kv_row_bytes, kv_layer);
+    ok = ok && safe_mul_size(seq, dsa_idx_row_bytes, idx_layer);
+    ok = ok && safe_mul_size(static_cast<size_t>(std::max(0, num_dsa_layers)), kv_layer, b.dsa_kv_bytes);
+    b.mtp_kv_bytes = has_mtp ? kv_layer : 0u;
+    ok = ok && safe_add_size(b.dsa_kv_bytes, b.mtp_kv_bytes, b.total_kv_bytes);
+
+    ok = ok && safe_mul_size(static_cast<size_t>(std::max(0, num_idx_layers)), idx_layer, b.dsa_idx_bytes);
+    if (has_mtp) {
+        ok = ok && safe_mul_size(seq, mtp_idx_row_bytes, b.mtp_idx_bytes);
+    }
+    ok = ok && safe_add_size(b.dsa_idx_bytes, b.mtp_idx_bytes, b.total_idx_bytes);
+
+    size_t vram = 0u, host = 0u;
+    if (kv_is_host) {
+        ok = ok && safe_add_size(host, b.total_kv_bytes, host);
+    } else {
+        ok = ok && safe_add_size(vram, b.total_kv_bytes, vram);
+    }
+    if (idx_is_host) {
+        ok = ok && safe_add_size(host, b.total_idx_bytes, host);
+    } else {
+        ok = ok && safe_add_size(vram, b.total_idx_bytes, vram);
+    }
+
+    b.overflow = !ok;
+    b.vram_bytes = ok ? vram : 0u;
+    b.host_pinned_bytes = ok ? host : 0u;
+    b.fits_wsl2_zero_copy_cap = ok && (b.host_pinned_bytes <= kWsl2ZeroCopyCapBytes);
+    return b;
+}
+
+// ----------------------------------------------------------------------------
+// 4. Opt-In Per-Head alpha_h Attention Temperature Parser (NEFON_DSA_PER_HEAD_ALPHA)
+//    - Empty / whitespace / all-1.0f -> ok=true, active=false (0-ULP bit-exact no-op!)
+//    - Accepts exactly n_heads (broadcast across num_dsa_layers) OR
+//      num_dsa_layers * n_heads positive finite floats in [1e-4, 64.0].
+//    - Rejects NaN, Inf, <=0, malformed tokens, trailing/empty commas, or wrong count.
+// ----------------------------------------------------------------------------
+
+struct PerHeadAlphaParseResult {
+    bool               ok     = true;
+    bool               active = false;
+    std::vector<float> values; // size = num_dsa_layers * n_heads when active
+    std::string        error;
+};
+
+inline PerHeadAlphaParseResult parse_dsa_per_head_alpha(
+    const char* raw, int num_dsa_layers, int n_heads)
+{
+    PerHeadAlphaParseResult res{};
+    if (raw == nullptr) {
+        return res;
+    }
+
+    // Trim surrounding ASCII whitespace
+    const char* b = raw;
+    while (*b != '\0' && std::isspace(static_cast<unsigned char>(*b))) ++b;
+    const char* e = b;
+    while (*e != '\0') ++e;
+    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) --e;
+    if (b == e) {
+        return res; // empty -> 0-ULP no-op
+    }
+
+    if (num_dsa_layers <= 0 || n_heads <= 0) {
+        res.ok = false;
+        res.error = "invalid DSA geometry for per-head alpha";
+        return res;
+    }
+
+    const size_t expected_per_head = static_cast<size_t>(n_heads);
+    const size_t expected_full     = static_cast<size_t>(num_dsa_layers) * static_cast<size_t>(n_heads);
+
+    std::vector<float> parsed;
+    parsed.reserve(expected_full);
+
+    const char* cur = b;
+    while (true) {
+        const char* comma = cur;
+        while (comma < e && *comma != ',') ++comma;
+
+        // Trim token [cur, comma)
+        const char* tb = cur;
+        while (tb < comma && std::isspace(static_cast<unsigned char>(*tb))) ++tb;
+        const char* te = comma;
+        while (te > tb && std::isspace(static_cast<unsigned char>(*(te - 1)))) --te;
+        if (tb == te) {
+            res.ok = false;
+            res.error = "empty element in NEFON_DSA_PER_HEAD_ALPHA CSV";
+            return res;
+        }
+
+        const std::string tok(tb, static_cast<size_t>(te - tb));
+        errno = 0;
+        char* endp = nullptr;
+        const float v = std::strtof(tok.c_str(), &endp);
+        if (endp == tok.c_str() || *endp != '\0' || errno == ERANGE ||
+            !std::isfinite(v) || v < kPerHeadAlphaMin || v > kPerHeadAlphaMax) {
+            res.ok = false;
+            res.error = "invalid alpha value '" + tok + "' (expected finite float in [1e-4, 64.0])";
+            return res;
+        }
+        parsed.push_back(v);
+
+        if (comma == e) break;
+        cur = comma + 1;
+        if (cur == e) {
+            res.ok = false;
+            res.error = "trailing comma in NEFON_DSA_PER_HEAD_ALPHA CSV";
+            return res;
+        }
+    }
+
+    if (parsed.size() != expected_per_head && parsed.size() != expected_full) {
+        res.ok = false;
+        res.error = "expected " + std::to_string(expected_per_head) + " or " +
+                    std::to_string(expected_full) + " floats, got " + std::to_string(parsed.size());
+        return res;
+    }
+
+    bool all_one = true;
+    for (float v : parsed) {
+        if (v != 1.0f) {
+            all_one = false;
+            break;
+        }
+    }
+    if (all_one) {
+        // Exact identity -> keep active=false for 0-ULP bit-exact no-op!
+        res.ok = true;
+        res.active = false;
+        return res;
+    }
+
+    res.ok = true;
+    res.active = true;
+    if (parsed.size() == expected_per_head) {
+        res.values.resize(expected_full);
+        for (int l = 0; l < num_dsa_layers; ++l) {
+            std::copy(parsed.begin(), parsed.end(),
+                      res.values.begin() + static_cast<size_t>(l) * expected_per_head);
+        }
+    } else {
+        res.values = std::move(parsed);
+    }
+    return res;
+}
+
+// ----------------------------------------------------------------------------
+// 5. HTTP 1M+ Payload Limit & PrefixRing Capture Guardrail Helpers
+// ----------------------------------------------------------------------------
+
+inline size_t resolve_http_payload_max_bytes(const char* env_val) noexcept {
+    size_t mib = kHttpMinPayloadMaxMiB;
+    if (env_val != nullptr && env_val[0] != '\0') {
+        errno = 0;
+        char* endp = nullptr;
+        const long long parsed = std::strtoll(env_val, &endp, 10);
+        if (endp != env_val && errno != ERANGE && parsed > 0) {
+            const size_t u = static_cast<size_t>(parsed);
+            mib = std::clamp(u, kHttpMinPayloadMaxMiB, kHttpMaxPayloadMaxMiB);
+        }
+    }
+    return mib << 20;
+}
+
+// Computes how many leading blocks of a contiguous capture range fit safely in the RAM
+// PrefixRing when disk spill is disabled (prevents tail blocks from evicting root block 0),
+// and returns the bounded transient batch size so 1M..8M captures never spike multi-GiB RAM.
+struct PrefixCaptureGuardPlan {
+    size_t max_ram_blocks       = 0;
+    size_t capture_batch_blocks = kPrefixCaptureBatchBlks;
+    bool   truncate_to_ram_cap  = false;
+};
+
+inline PrefixCaptureGuardPlan plan_prefix_capture_guard(
+    size_t prefix_kv_budget_bytes,
+    size_t kv_block_payload_bytes,
+    bool disk_spill_enabled) noexcept
+{
+    PrefixCaptureGuardPlan plan{};
+    if (kv_block_payload_bytes == 0u || prefix_kv_budget_bytes < kv_block_payload_bytes) {
+        plan.max_ram_blocks = 0u;
+        plan.capture_batch_blocks = 0u;
+        plan.truncate_to_ram_cap = !disk_spill_enabled;
+        return plan;
+    }
+    plan.max_ram_blocks = prefix_kv_budget_bytes / kv_block_payload_bytes;
+    plan.capture_batch_blocks = std::max<size_t>(1u, std::min(kPrefixCaptureBatchBlks, plan.max_ram_blocks));
+    plan.truncate_to_ram_cap = !disk_spill_enabled;
+    return plan;
+}
+
+} // namespace nemochonk
+} // namespace hf

@@ -1,0 +1,671 @@
+// Wave-4C pure-CPU + ASan/UBSan test for nemochonk_1m_safety.hpp:
+// native 1M..8M addressing safety, long-context budget policy, per-head alpha
+// parser, HTTP payload clamp and prefix-capture guard planning.
+//
+// Standalone build (0 % GPU):
+//   g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+//       -I <repo>/nefon/include nefon/tests/test_longctx_1m_cpu.cpp
+//       -o /tmp/test_longctx_1m_asan -lpthread && /tmp/test_longctx_1m_asan
+
+#include "nemochonk_1m_safety.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace hs = hf::nemochonk;
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+static void check(bool cond, const std::string& msg) {
+    if (cond) {
+        ++g_passed;
+    } else {
+        ++g_failed;
+        std::fprintf(stderr, "FAIL: %s\n", msg.c_str());
+    }
+}
+
+static std::string join_csv(const std::vector<std::string>& toks) {
+    std::string out;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (i) out += ',';
+        out += toks[i];
+    }
+    return out;
+}
+
+static std::vector<std::string> repeat_tok(const char* tok, size_t n) {
+    return std::vector<std::string>(n, tok);
+}
+
+// ============================================================================
+// Constants
+// ============================================================================
+static void test_constants() {
+    check(hs::kNative1MSeqLen == 1048576, "kNative1MSeqLen == 1 Mi tokens");
+    check(hs::kExtrap4MSeqLen == 4194304, "kExtrap4MSeqLen == 4 Mi tokens");
+    check(hs::kExtrap8MSeqLen == 8388608, "kExtrap8MSeqLen == 8 Mi tokens");
+    check(hs::kWsl2ZeroCopyCapBytes == 9728ULL * 1024ULL * 1024ULL,
+          "kWsl2ZeroCopyCapBytes == 9728 MiB");
+    check(hs::kWsl2ZeroCopyCapBytes == 10200547328ULL,
+          "kWsl2ZeroCopyCapBytes literal 10,200,547,328");
+    check(hs::kPerHeadAlphaDefaultN0 == 262144, "default per-head alpha N0 == 256 Ki");
+    check(hs::kHttpMinPayloadMaxMiB == 64ULL, "HTTP payload clamp min == 64 MiB");
+    check(hs::kHttpMaxPayloadMaxMiB == 512ULL, "HTTP payload clamp max == 512 MiB");
+    check(hs::kPrefixCaptureBatchBlks == 128ULL, "prefix capture batch cap == 128");
+    check(hs::kPerHeadAlphaMin == 1e-4f, "kPerHeadAlphaMin == 1e-4");
+    check(hs::kPerHeadAlphaMax == 64.0f, "kPerHeadAlphaMax == 64.0");
+}
+
+// ============================================================================
+// Overflow-safe size arithmetic
+// ============================================================================
+static void test_safe_arith() {
+    size_t out = 999;
+    const size_t SZMAX = std::numeric_limits<size_t>::max();
+
+    check(hs::safe_mul_size(6, 7, out) && out == 42, "safe_mul 6*7 == 42");
+    check(hs::safe_mul_size(0, 5, out) && out == 0, "safe_mul 0*5 == 0");
+    check(hs::safe_mul_size(5, 0, out) && out == 0, "safe_mul 5*0 == 0");
+    check(hs::safe_mul_size(0, 0, out) && out == 0, "safe_mul 0*0 == 0");
+    check(hs::safe_mul_size(1048576, 240, out) && out == 251658240ULL,
+          "safe_mul 1M*240 exact");
+    check(hs::safe_mul_size(1, SZMAX, out) && out == SZMAX, "safe_mul 1*SIZE_MAX ok");
+    check(hs::safe_mul_size(2, SZMAX / 2, out) && out == SZMAX - 1,
+          "safe_mul 2*(SIZE_MAX/2) == SIZE_MAX-1");
+    out = 999;
+    check(!hs::safe_mul_size(SZMAX / 2, 4, out) && out == 0,
+          "safe_mul overflow (SIZE_MAX/2)*4 -> false, out=0");
+    out = 999;
+    check(!hs::safe_mul_size(SZMAX, 2, out) && out == 0,
+          "safe_mul overflow SIZE_MAX*2 -> false, out=0");
+    out = 999;
+    check(!hs::safe_mul_size(SZMAX, SZMAX, out) && out == 0,
+          "safe_mul overflow SIZE_MAX*SIZE_MAX -> false, out=0");
+
+    check(hs::safe_add_size(3, 4, out) && out == 7, "safe_add 3+4 == 7");
+    check(hs::safe_add_size(0, 0, out) && out == 0, "safe_add 0+0 == 0");
+    check(hs::safe_add_size(SZMAX, 0, out) && out == SZMAX, "safe_add SIZE_MAX+0 ok");
+    check(hs::safe_add_size(SZMAX - 5, 5, out) && out == SZMAX,
+          "safe_add (SIZE_MAX-5)+5 == SIZE_MAX");
+    out = 999;
+    check(!hs::safe_add_size(SZMAX, 1, out) && out == 0,
+          "safe_add overflow SIZE_MAX+1 -> false, out=0");
+    out = 999;
+    check(!hs::safe_add_size(SZMAX - 5, 6, out) && out == 0,
+          "safe_add overflow (SIZE_MAX-5)+6 -> false, out=0");
+}
+
+// ============================================================================
+// 64-bit addressing helpers (no 32-bit wrap at 8M)
+// ============================================================================
+static void test_addressing() {
+    // dsa_layer_stride_bytes
+    check(hs::dsa_layer_stride_bytes(8388608, 240) == 2013265920ULL,
+          "stride 8M*240 == 2,013,265,920");
+    check(hs::dsa_layer_stride_bytes(1048576, 240) == 251658240ULL,
+          "stride 1M*240 == 251,658,240");
+    check(hs::dsa_layer_stride_bytes(1048576, 132) == 138412032ULL,
+          "stride 1M*132 == 138,412,032");
+    check(hs::dsa_layer_stride_bytes(0, 240) == 0, "stride seq=0 -> 0");
+    check(hs::dsa_layer_stride_bytes(-5, 240) == 0, "stride seq<0 -> 0");
+    check(hs::dsa_layer_stride_bytes(100, 0) == 0, "stride row_bytes=0 -> 0");
+
+    // dsa_cache_offset_bytes: layer=7, pos=8388607, row=240 at 8M must not wrap 32-bit
+    check(hs::dsa_cache_offset_bytes(7, 8388607, 8388608, 240) == 16106127120ULL,
+          "offset L7 pos8M-1 row240 == 16,106,127,120 (>2^32, exact 64-bit)");
+    check(hs::dsa_cache_offset_bytes(0, 8388607, 8388608, 240) == 2013265680ULL,
+          "offset pos-only 8M-1 == 2,013,265,680");
+    check(hs::dsa_cache_offset_bytes(0, 0, 8388608, 240) == 0, "offset origin -> 0");
+    check(hs::dsa_cache_offset_bytes(3, 100, 1048576, 132) == 415249296ULL,
+          "offset L3 pos100 1M row132 == 415,249,296");
+    check(hs::dsa_cache_offset_bytes(-1, 0, 100, 240) == 0, "offset layer<0 -> 0");
+    check(hs::dsa_cache_offset_bytes(0, -1, 100, 240) == 0, "offset pos<0 -> 0");
+    check(hs::dsa_cache_offset_bytes(0, 0, 0, 240) == 0, "offset seq=0 -> 0");
+    check(hs::dsa_cache_offset_bytes(0, 0, -5, 240) == 0, "offset seq<0 -> 0");
+    check(hs::dsa_cache_offset_bytes(0, 0, 100, 0) == 0, "offset row_bytes=0 -> 0");
+
+    // dsa_score_offset_elems
+    check(hs::dsa_score_offset_elems(8388607, 8388607, 8388608) == 70368744177663ULL,
+          "score offset (8M-1,8M-1,8M) == 2^46-1 exact");
+    check(hs::dsa_score_offset_elems(5, 7, 100) == 507, "score offset 5*100+7 == 507");
+    check(hs::dsa_score_offset_elems(0, 0, 100) == 0, "score offset origin -> 0");
+    check(hs::dsa_score_offset_elems(-1, 0, 10) == 0, "score q_row<0 -> 0");
+    check(hs::dsa_score_offset_elems(0, -1, 10) == 0, "score k_col<0 -> 0");
+    check(hs::dsa_score_offset_elems(0, 0, 0) == 0, "score stride=0 -> 0");
+}
+
+// ============================================================================
+// dsa_split_kv_range: contiguous non-overlapping union == [0, n_sel)
+// ============================================================================
+static void test_dsa_split_kv_range() {
+    const int n_sel_values[] = {0, 1, 2048};
+    for (int n_sel : n_sel_values) {
+        for (int num_splits = 1; num_splits <= 8; ++num_splits) {
+            const std::string tag = "n_sel=" + std::to_string(n_sel) +
+                                    " splits=" + std::to_string(num_splits);
+            int prev_end = 0;
+            bool contiguous = true;
+            int union_begin = -1;
+            int union_end = -1;
+            for (int split_id = 0; split_id < num_splits; ++split_id) {
+                int kb = -1, ke = -1;
+                hs::dsa_split_kv_range(n_sel, split_id, num_splits, kb, ke);
+                check(kb >= 0 && ke >= kb && ke <= n_sel,
+                      "split bounds " + tag + " id=" + std::to_string(split_id));
+                if (split_id == 0) {
+                    if (kb != 0) contiguous = false;
+                    union_begin = kb;
+                } else if (kb != prev_end) {
+                    contiguous = false; // gap or overlap vs previous split
+                }
+                prev_end = ke;
+                union_end = ke;
+            }
+            check(contiguous, "split contiguous non-overlapping " + tag);
+            check(union_begin == 0 && union_end == n_sel,
+                  "split union == [0,n_sel) " + tag);
+        }
+    }
+
+    // Degenerate clauses
+    int kb = -1, ke = -1;
+    hs::dsa_split_kv_range(0, 0, 4, kb, ke);
+    check(kb == 0 && ke == 0, "split n_sel=0 -> [0,0)");
+    hs::dsa_split_kv_range(-5, 2, 4, kb, ke);
+    check(kb == 0 && ke == 0, "split n_sel<0 -> [0,0)");
+    hs::dsa_split_kv_range(2048, 0, 1, kb, ke);
+    check(kb == 0 && ke == 2048, "split num_splits=1 -> full range");
+    hs::dsa_split_kv_range(2048, 5, 1, kb, ke);
+    check(kb == 0 && ke == 2048, "split num_splits=1 ignores split_id");
+    hs::dsa_split_kv_range(2048, 0, 0, kb, ke);
+    check(kb == 0 && ke == 2048, "split num_splits=0 -> full range");
+    hs::dsa_split_kv_range(2048, 3, -2, kb, ke);
+    check(kb == 0 && ke == 2048, "split num_splits<0 -> full range");
+
+    // Exact split points
+    hs::dsa_split_kv_range(2048, 0, 2, kb, ke);
+    check(kb == 0 && ke == 1024, "split 2048/2 id0 == [0,1024)");
+    hs::dsa_split_kv_range(2048, 1, 2, kb, ke);
+    check(kb == 1024 && ke == 2048, "split 2048/2 id1 == [1024,2048)");
+    hs::dsa_split_kv_range(2048, 0, 4, kb, ke);
+    check(kb == 0 && ke == 512, "split 2048/4 id0 == [0,512)");
+    hs::dsa_split_kv_range(2048, 3, 4, kb, ke);
+    check(kb == 1536 && ke == 2048, "split 2048/4 id3 == [1536,2048)");
+    hs::dsa_split_kv_range(2048, 0, 3, kb, ke);
+    check(kb == 0 && ke == 682, "split 2048/3 id0 == [0,682)");
+    hs::dsa_split_kv_range(2048, 2, 3, kb, ke);
+    check(kb == 1365 && ke == 2048, "split 2048/3 id2 == [1365,2048)");
+}
+
+// ============================================================================
+// dsa_stream_index_key_blocks
+// ============================================================================
+static void test_stream_index_key_blocks() {
+    check(hs::dsa_stream_index_key_blocks(0) == 0, "blocks seq=0 -> 0");
+    check(hs::dsa_stream_index_key_blocks(1) == 1, "blocks seq=1 -> 1");
+    check(hs::dsa_stream_index_key_blocks(65535) == 1, "blocks 65535 -> 1");
+    check(hs::dsa_stream_index_key_blocks(65536) == 1, "blocks 65536 -> 1");
+    check(hs::dsa_stream_index_key_blocks(65537) == 2, "blocks 65537 -> 2");
+    check(hs::dsa_stream_index_key_blocks(131072) == 2, "blocks 128K -> 2");
+    check(hs::dsa_stream_index_key_blocks(1048576) == 16, "blocks 1M -> 16");
+    check(hs::dsa_stream_index_key_blocks(8388608) == 128, "blocks 8M -> 128");
+    check(hs::dsa_stream_index_key_blocks(-5) == 0, "blocks seq<0 -> 0");
+    check(hs::dsa_stream_index_key_blocks(100, 0) == 0, "blocks b_k=0 -> 0");
+    check(hs::dsa_stream_index_key_blocks(100, -7) == 0, "blocks b_k<0 -> 0");
+    check(hs::dsa_stream_index_key_blocks(100000, 1000) == 100, "blocks custom b_k=1000");
+    check(hs::dsa_stream_index_key_blocks(8388608, 1048576) == 8, "blocks 8M/1M -> 8");
+}
+
+// ============================================================================
+// resolve_dsa_idx_host_policy (NEFON_NEMOCHONK_IDX_HOST)
+// ============================================================================
+static void test_resolve_dsa_idx_host_policy() {
+    const int M1 = 1048576, M1p1 = 1048577, M8 = 8388608;
+
+    // nullptr / empty -> auto (>1M)
+    check(!hs::resolve_dsa_idx_host_policy(M1, nullptr), "idx_host nullptr @1M -> false");
+    check(hs::resolve_dsa_idx_host_policy(M1p1, nullptr), "idx_host nullptr @1M+1 -> true");
+    check(hs::resolve_dsa_idx_host_policy(M8, nullptr), "idx_host nullptr @8M -> true");
+    check(!hs::resolve_dsa_idx_host_policy(100, nullptr), "idx_host nullptr @100 -> false");
+    check(!hs::resolve_dsa_idx_host_policy(M1, ""), "idx_host empty @1M -> false");
+    check(hs::resolve_dsa_idx_host_policy(M8, ""), "idx_host empty @8M -> true");
+
+    // "auto" (any case / whitespace) -> auto
+    check(!hs::resolve_dsa_idx_host_policy(M1, "auto"), "idx_host 'auto' @1M -> false");
+    check(hs::resolve_dsa_idx_host_policy(M8, "auto"), "idx_host 'auto' @8M -> true");
+    check(!hs::resolve_dsa_idx_host_policy(M1, "  AUTO  "), "idx_host '  AUTO  ' @1M -> false");
+    check(hs::resolve_dsa_idx_host_policy(M8, "Auto"), "idx_host 'Auto' @8M -> true");
+
+    // explicit true overrides auto in either direction
+    check(hs::resolve_dsa_idx_host_policy(M1, "1"), "idx_host '1' @1M -> true");
+    check(hs::resolve_dsa_idx_host_policy(M1, "true"), "idx_host 'true' @1M -> true");
+    check(hs::resolve_dsa_idx_host_policy(M1, "on"), "idx_host 'on' @1M -> true");
+    check(hs::resolve_dsa_idx_host_policy(M1, "yes"), "idx_host 'yes' @1M -> true");
+    check(hs::resolve_dsa_idx_host_policy(100, "on"), "idx_host 'on' @100 -> true");
+    check(hs::resolve_dsa_idx_host_policy(M1, "  ON  "), "idx_host '  ON  ' @1M -> true");
+    check(hs::resolve_dsa_idx_host_policy(M1, "Yes"), "idx_host 'Yes' @1M -> true");
+    check(hs::resolve_dsa_idx_host_policy(M1, "TRUE"), "idx_host 'TRUE' @1M -> true");
+
+    // explicit false overrides auto in either direction
+    check(!hs::resolve_dsa_idx_host_policy(M8, "0"), "idx_host '0' @8M -> false");
+    check(!hs::resolve_dsa_idx_host_policy(M8, "false"), "idx_host 'false' @8M -> false");
+    check(!hs::resolve_dsa_idx_host_policy(M8, "off"), "idx_host 'off' @8M -> false");
+    check(!hs::resolve_dsa_idx_host_policy(M8, "no"), "idx_host 'no' @8M -> false");
+    check(!hs::resolve_dsa_idx_host_policy(M8, " FALSE "), "idx_host ' FALSE ' @8M -> false");
+    check(!hs::resolve_dsa_idx_host_policy(M8, "Off"), "idx_host 'Off' @8M -> false");
+    check(!hs::resolve_dsa_idx_host_policy(M1p1, "0"), "idx_host '0' @1M+1 -> false");
+
+    // invalid strings fall back to auto
+    check(!hs::resolve_dsa_idx_host_policy(M1, "banana"), "idx_host 'banana' @1M -> auto false");
+    check(hs::resolve_dsa_idx_host_policy(M8, "banana"), "idx_host 'banana' @8M -> auto true");
+    check(!hs::resolve_dsa_idx_host_policy(M1, "2"), "idx_host '2' @1M -> auto false");
+    check(hs::resolve_dsa_idx_host_policy(M8, "maybe"), "idx_host 'maybe' @8M -> auto true");
+    check(!hs::resolve_dsa_idx_host_policy(M1, "1.5"), "idx_host '1.5' @1M -> auto false");
+    check(hs::resolve_dsa_idx_host_policy(M8, "ONN"), "idx_host 'ONN' @8M -> auto true");
+}
+
+// ============================================================================
+// resolve_max_pos_cap
+// ============================================================================
+static void test_resolve_max_pos_cap() {
+    const int M1 = 1048576, M4 = 4194304, M8 = 8388608;
+
+    // opt <= cfg -> cfg (never raised)
+    check(hs::resolve_max_pos_cap(1000, M1, false, false, false) == M1, "cap opt<cfg -> cfg");
+    check(hs::resolve_max_pos_cap(M1, M1, false, false, false) == M1, "cap opt==cfg -> cfg");
+    check(hs::resolve_max_pos_cap(-5, M1, true, true, true) == M1, "cap opt<0 -> cfg");
+
+    // opt > cfg with no flags -> cleanly capped at cfg
+    check(hs::resolve_max_pos_cap(2000000, M1, false, false, false) == M1,
+          "cap opt>cfg no flags -> cfg");
+    check(hs::resolve_max_pos_cap(M8, M1, false, false, false) == M1,
+          "cap opt=8M no flags -> 1M");
+
+    // NoPE / Page-BALSA-64 -> 4M tier
+    check(hs::resolve_max_pos_cap(M8, M1, true, false, false) == M4, "cap nope -> 4M");
+    check(hs::resolve_max_pos_cap(M8, M1, false, true, false) == M4, "cap pb64 -> 4M");
+    check(hs::resolve_max_pos_cap(M8, M1, true, true, false) == M4, "cap nope+pb64 -> 4M");
+    check(hs::resolve_max_pos_cap(2000000, M1, true, false, false) == M4,
+          "cap opt=2M nope -> 4M tier");
+
+    // NEFON_ALLOW_EXTRAP_CTX -> 8M tier, precedence over nope/pb64
+    check(hs::resolve_max_pos_cap(M8, M1, false, false, true) == M8, "cap allow_extrap -> 8M");
+    check(hs::resolve_max_pos_cap(M8, M1, true, false, true) == M8,
+          "cap allow_extrap precedence over nope -> 8M");
+    check(hs::resolve_max_pos_cap(M8, M1, false, true, true) == M8,
+          "cap allow_extrap precedence over pb64 -> 8M");
+    check(hs::resolve_max_pos_cap(M1 + 1, M1, false, false, true) == M8,
+          "cap opt=1M+1 allow_extrap -> 8M tier");
+
+    // cfg=0 -> native 1M default
+    check(hs::resolve_max_pos_cap(500, 0, false, false, false) == M1, "cap cfg=0 opt<1M -> 1M");
+    check(hs::resolve_max_pos_cap(2000000, 0, false, false, false) == M1,
+          "cap cfg=0 opt>1M no flags -> 1M");
+    check(hs::resolve_max_pos_cap(2000000, 0, true, false, false) == M4, "cap cfg=0 nope -> 4M");
+    check(hs::resolve_max_pos_cap(M8, 0, false, false, true) == M8, "cap cfg=0 allow_extrap -> 8M");
+
+    // cfg already at/above a tier -> never lowered
+    check(hs::resolve_max_pos_cap(10000000, M8, true, false, false) == M8,
+          "cap cfg=8M nope -> stays 8M");
+    check(hs::resolve_max_pos_cap(10000000, M8, false, false, true) == M8,
+          "cap cfg=8M allow_extrap -> stays 8M");
+    check(hs::resolve_max_pos_cap(10000000, M4, false, true, false) == M4,
+          "cap cfg=4M pb64 -> stays 4M");
+}
+
+// ============================================================================
+// compute_longctx_memory_budget (hand-computed exact expectations)
+// ============================================================================
+static void test_compute_longctx_memory_budget() {
+    const int M1 = 1048576, M8 = 8388608;
+
+    // 1M reference: 8 DSA layers, 5 idx layers, MTP, kv_row=240, idx_row=132
+    const size_t kv_layer = size_t(M1) * 240;        // 251,658,240
+    const size_t idx_layer = size_t(M1) * 132;       // 138,412,032
+    const size_t dsa_kv = 8 * kv_layer;              // 2,013,265,920
+    const size_t mtp_kv = kv_layer;                  // 251,658,240
+    const size_t total_kv = dsa_kv + mtp_kv;         // 2,264,924,160
+    const size_t dsa_idx = 5 * idx_layer;            // 692,060,160
+    const size_t mtp_idx = idx_layer;                // 138,412,032
+    const size_t total_idx = dsa_idx + mtp_idx;      // 830,472,192
+
+    auto b = hs::compute_longctx_memory_budget(M1, 8, 5, true, 240, 132, 132, false, false);
+    check(b.max_seq_len == M1, "budget max_seq_len echoed");
+    check(b.dsa_kv_bytes == dsa_kv && dsa_kv == 2013265920ULL, "budget dsa_kv exact");
+    check(b.mtp_kv_bytes == mtp_kv && mtp_kv == 251658240ULL, "budget mtp_kv exact");
+    check(b.total_kv_bytes == total_kv && total_kv == 2264924160ULL, "budget total_kv exact");
+    check(b.dsa_idx_bytes == dsa_idx && dsa_idx == 692060160ULL, "budget dsa_idx exact");
+    check(b.mtp_idx_bytes == mtp_idx && mtp_idx == 138412032ULL, "budget mtp_idx exact");
+    check(b.total_idx_bytes == total_idx && total_idx == 830472192ULL, "budget total_idx exact");
+    check(b.vram_bytes == total_kv + total_idx && b.vram_bytes == 3095396352ULL,
+          "budget vram exact 3,095,396,352");
+    check(b.host_pinned_bytes == 0, "budget host == 0 (all VRAM)");
+    check(!b.overflow, "budget no overflow");
+    check(b.fits_wsl2_zero_copy_cap, "budget fits WSL2 cap (host=0)");
+    check(!b.kv_is_host && !b.idx_is_host, "budget host flags false");
+
+    // idx_host=true moves total_idx to pinned host
+    b = hs::compute_longctx_memory_budget(M1, 8, 5, true, 240, 132, 132, false, true);
+    check(b.vram_bytes == total_kv, "budget idx_host: vram == total_kv");
+    check(b.host_pinned_bytes == total_idx, "budget idx_host: host == total_idx");
+    check(b.idx_is_host && !b.kv_is_host, "budget idx_host flags");
+    check(b.fits_wsl2_zero_copy_cap && !b.overflow, "budget idx_host fits cap");
+
+    // kv_host=true moves total_kv to pinned host
+    b = hs::compute_longctx_memory_budget(M1, 8, 5, true, 240, 132, 132, true, false);
+    check(b.vram_bytes == total_idx, "budget kv_host: vram == total_idx");
+    check(b.host_pinned_bytes == total_kv, "budget kv_host: host == total_kv");
+    check(b.kv_is_host && !b.idx_is_host, "budget kv_host flags");
+    check(b.fits_wsl2_zero_copy_cap, "budget kv_host fits cap (2.26 GB < 9.5 GiB)");
+
+    // both host at 1M still fits
+    b = hs::compute_longctx_memory_budget(M1, 8, 5, true, 240, 132, 132, true, true);
+    check(b.vram_bytes == 0, "budget both-host 1M: vram == 0");
+    check(b.host_pinned_bytes == total_kv + total_idx, "budget both-host 1M: host == all");
+    check(b.fits_wsl2_zero_copy_cap, "budget both-host 1M fits cap");
+
+    // 8M with kv_host+idx_host exceeds the WSL2 zero-copy cap
+    const size_t kv_layer8 = size_t(M8) * 240;       // 2,013,265,920
+    const size_t idx_layer8 = size_t(M8) * 132;      // 1,107,296,256
+    const size_t total_kv8 = 9 * kv_layer8;          // 18,119,393,280 (8 DSA + 1 MTP)
+    const size_t total_idx8 = 6 * idx_layer8;        // 6,643,777,536 (5 idx + 1 MTP)
+    b = hs::compute_longctx_memory_budget(M8, 8, 5, true, 240, 132, 132, true, true);
+    check(b.total_kv_bytes == total_kv8 && total_kv8 == 18119393280ULL, "budget 8M total_kv exact");
+    check(b.total_idx_bytes == total_idx8 && total_idx8 == 6643777536ULL, "budget 8M total_idx exact");
+    check(b.host_pinned_bytes == total_kv8 + total_idx8 &&
+          b.host_pinned_bytes == 24763170816ULL, "budget 8M host exact 24,763,170,816");
+    check(b.vram_bytes == 0, "budget 8M both-host: vram == 0");
+    check(!b.fits_wsl2_zero_copy_cap, "budget 8M both-host exceeds WSL2 zero-copy cap");
+    check(!b.overflow, "budget 8M no arithmetic overflow");
+
+    // 8M all-VRAM: host == 0 -> fits
+    b = hs::compute_longctx_memory_budget(M8, 8, 5, true, 240, 132, 132, false, false);
+    check(b.host_pinned_bytes == 0 && b.fits_wsl2_zero_copy_cap, "budget 8M all-VRAM fits");
+    check(b.vram_bytes == total_kv8 + total_idx8, "budget 8M all-VRAM vram exact");
+
+    // has_mtp=false zeroes the MTP terms
+    b = hs::compute_longctx_memory_budget(M1, 8, 5, false, 240, 132, 132, false, false);
+    check(b.mtp_kv_bytes == 0 && b.mtp_idx_bytes == 0, "budget no-MTP zeroes mtp terms");
+    check(b.total_kv_bytes == dsa_kv && b.total_idx_bytes == dsa_idx, "budget no-MTP totals");
+
+    // max_seq <= 0 -> zeroed budget
+    b = hs::compute_longctx_memory_budget(0, 8, 5, true, 240, 132, 132, true, true);
+    check(b.max_seq_len == 0 && b.dsa_kv_bytes == 0 && b.mtp_kv_bytes == 0 &&
+          b.total_kv_bytes == 0 && b.dsa_idx_bytes == 0 && b.mtp_idx_bytes == 0 &&
+          b.total_idx_bytes == 0 && b.vram_bytes == 0 && b.host_pinned_bytes == 0,
+          "budget seq=0 fully zeroed");
+    check(!b.overflow && b.fits_wsl2_zero_copy_cap, "budget seq=0 flags (no overflow, fits)");
+    b = hs::compute_longctx_memory_budget(-7, 8, 5, true, 240, 132, 132, false, false);
+    check(b.vram_bytes == 0 && b.host_pinned_bytes == 0 && !b.overflow, "budget seq<0 zeroed");
+
+    // negative layer counts clamp to zero
+    b = hs::compute_longctx_memory_budget(M1, -3, -2, false, 240, 132, 132, false, false);
+    check(b.dsa_kv_bytes == 0 && b.dsa_idx_bytes == 0, "budget negative layers clamped to 0");
+    check(b.total_kv_bytes == 0 && b.total_idx_bytes == 0 && b.vram_bytes == 0,
+          "budget negative layers zero totals");
+
+    // overflow via safe_mul (huge row bytes) -> overflow=true, bytes zeroed
+    b = hs::compute_longctx_memory_budget(
+        M8, 8, 5, true, std::numeric_limits<size_t>::max() / 2, 132, 132, false, false);
+    check(b.overflow, "budget mul-overflow flagged");
+    check(b.vram_bytes == 0 && b.host_pinned_bytes == 0, "budget mul-overflow zeroes vram/host");
+    check(!b.fits_wsl2_zero_copy_cap, "budget mul-overflow does not fit cap");
+
+    // overflow via safe_add: terms individually fit, sum does not
+    // kv_layer = 2^20 * (3*2^42) = 3*2^62 (< 2^64); dsa_kv + mtp_kv = 2 * 3*2^62 > SIZE_MAX
+    const size_t big_row = 3ULL << 42;
+    b = hs::compute_longctx_memory_budget(M1, 1, 0, true, big_row, 132, 132, false, false);
+    check(b.overflow, "budget add-overflow flagged");
+    check(b.vram_bytes == 0 && b.host_pinned_bytes == 0, "budget add-overflow zeroes vram/host");
+    check(!b.fits_wsl2_zero_copy_cap, "budget add-overflow does not fit cap");
+}
+
+// ============================================================================
+// parse_dsa_per_head_alpha (NEFON_DSA_PER_HEAD_ALPHA)
+// ============================================================================
+static void test_parse_dsa_per_head_alpha() {
+    const int L = 8, H = 16;
+    const size_t FULL = size_t(L) * size_t(H); // 128
+
+    // nullptr / empty / whitespace -> ok, inactive, no values (0-ULP no-op)
+    auto r = hs::parse_dsa_per_head_alpha(nullptr, L, H);
+    check(r.ok && !r.active && r.values.empty() && r.error.empty(),
+          "alpha nullptr -> ok/inactive/empty");
+    r = hs::parse_dsa_per_head_alpha("", L, H);
+    check(r.ok && !r.active && r.values.empty(), "alpha '' -> ok/inactive/empty");
+    r = hs::parse_dsa_per_head_alpha("   ", L, H);
+    check(r.ok && !r.active && r.values.empty(), "alpha '   ' -> ok/inactive/empty");
+    r = hs::parse_dsa_per_head_alpha(" \t\r\n ", L, H);
+    check(r.ok && !r.active && r.values.empty(), "alpha mixed whitespace -> ok/inactive");
+
+    // all-ones -> exact identity -> active=false (0-ULP bit-exact no-op)
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("1.0", H)).c_str(), L, H);
+    check(r.ok && !r.active && r.values.empty(), "alpha 16x'1.0' -> inactive no-op");
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("1.0", FULL)).c_str(), L, H);
+    check(r.ok && !r.active && r.values.empty(), "alpha 128x'1.0' -> inactive no-op");
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("1", H)).c_str(), L, H);
+    check(r.ok && !r.active && r.values.empty(), "alpha 16x'1' -> inactive no-op");
+
+    // uniform per-head CSV (n_heads values) broadcasts across layers, exact floats
+    const char* toks[H] = {"0.5", "1.5", "2.5", "0.25", "4", "8", "0.125", "16",
+                           "32", "64", "0.0625", "3", "5", "6", "7", "9"};
+    const float expect[H] = {0.5f, 1.5f, 2.5f, 0.25f, 4.0f, 8.0f, 0.125f, 16.0f,
+                             32.0f, 64.0f, 0.0625f, 3.0f, 5.0f, 6.0f, 7.0f, 9.0f};
+    r = hs::parse_dsa_per_head_alpha(join_csv(std::vector<std::string>(toks, toks + H)).c_str(), L, H);
+    check(r.ok && r.active, "alpha 16-value CSV -> active");
+    check(r.values.size() == FULL, "alpha broadcast values.size() == layers*heads");
+    if (r.values.size() == FULL) {
+        bool all_exact = true;
+        for (int l = 0; l < L && all_exact; ++l) {
+            for (int h = 0; h < H; ++h) {
+                if (r.values[size_t(l) * H + size_t(h)] != expect[h]) {
+                    all_exact = false;
+                    break;
+                }
+            }
+        }
+        check(all_exact, "alpha broadcast exact float values in every layer");
+        check(r.values[0] == 0.5f && r.values[15] == 9.0f && r.values[16] == 0.5f &&
+              r.values[FULL - 1] == 9.0f && r.values[5 * H + 9] == 64.0f,
+              "alpha broadcast spot checks (layer stride + boundaries)");
+    }
+
+    // full layers*heads CSV accepted in order
+    std::vector<std::string> full_toks(FULL, "1.0");
+    full_toks[57] = "2.0";
+    r = hs::parse_dsa_per_head_alpha(join_csv(full_toks).c_str(), L, H);
+    check(r.ok && r.active && r.values.size() == FULL, "alpha full 128-value CSV accepted");
+    if (r.values.size() == FULL) {
+        check(r.values[57] == 2.0f && r.values[0] == 1.0f && r.values[56] == 1.0f &&
+              r.values[58] == 1.0f && r.values[FULL - 1] == 1.0f,
+              "alpha full CSV preserves input order");
+    }
+
+    // whitespace around tokens accepted
+    {
+        std::vector<std::string> ws(H, "1.0");
+        ws[0] = "  0.5  ";
+        ws[1] = "\t2.0 ";
+        ws[2] = " 1.0";
+        r = hs::parse_dsa_per_head_alpha(join_csv(ws).c_str(), L, H);
+        check(r.ok && r.active && r.values.size() == FULL, "alpha whitespace tokens accepted");
+        if (r.values.size() == FULL) {
+            check(r.values[0] == 0.5f && r.values[1] == 2.0f && r.values[2] == 1.0f &&
+                  r.values[H] == 0.5f, "alpha whitespace tokens exact after broadcast");
+        }
+    }
+
+    // boundary values: min (1e-4) and max (64.0) are inclusive
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("0.0001", H)).c_str(), L, H);
+    check(r.ok && r.active && r.values.size() == FULL, "alpha min boundary 1e-4 accepted");
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("64", H)).c_str(), L, H);
+    check(r.ok && r.active && r.values.size() == FULL, "alpha max boundary 64 accepted");
+
+    // rejects: invalid values
+    const char* bad_values[] = {"nan", "inf", "-inf", "0", "-1", "65", "64.5",
+                                "0.00001", "abc", "1.0abc", "1e999"};
+    for (const char* bad : bad_values) {
+        r = hs::parse_dsa_per_head_alpha(bad, L, H);
+        check(!r.ok && !r.error.empty(),
+              std::string("alpha rejects invalid value '") + bad + "'");
+    }
+
+    // rejects: malformed CSV structure
+    const char* bad_csv[] = {"1,,1", "1,", ",1", ",", "1,,", "0.5,,2.0"};
+    for (const char* bad : bad_csv) {
+        r = hs::parse_dsa_per_head_alpha(bad, L, H);
+        check(!r.ok, std::string("alpha rejects malformed CSV '") + bad + "'");
+    }
+
+    // rejects: wrong element counts (valid values, wrong number)
+    const size_t bad_counts[] = {1, 15, 17, 32, 127, 129, 2 * FULL};
+    for (size_t n : bad_counts) {
+        r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("2.0", n)).c_str(), L, H);
+        check(!r.ok, "alpha rejects count " + std::to_string(n) + " (need 16 or 128)");
+    }
+    r = hs::parse_dsa_per_head_alpha("0.5", L, H);
+    check(!r.ok, "alpha rejects single '0.5' (wrong count)");
+
+    // rejects: invalid geometry when input is non-empty
+    r = hs::parse_dsa_per_head_alpha("0.5", 0, H);
+    check(!r.ok, "alpha rejects num_layers=0 (non-empty input)");
+    r = hs::parse_dsa_per_head_alpha("0.5", L, 0);
+    check(!r.ok, "alpha rejects n_heads=0 (non-empty input)");
+    r = hs::parse_dsa_per_head_alpha("0.5", -1, H);
+    check(!r.ok, "alpha rejects num_layers<0 (non-empty input)");
+    r = hs::parse_dsa_per_head_alpha("0.5", L, -2);
+    check(!r.ok, "alpha rejects n_heads<0 (non-empty input)");
+
+    // empty input with invalid geometry is still a clean no-op (early return)
+    r = hs::parse_dsa_per_head_alpha(nullptr, 0, 0);
+    check(r.ok && !r.active && r.values.empty(), "alpha nullptr + bad geometry -> no-op");
+    r = hs::parse_dsa_per_head_alpha("", 0, 0);
+    check(r.ok && !r.active, "alpha '' + bad geometry -> no-op");
+    r = hs::parse_dsa_per_head_alpha("   ", 0, 0);
+    check(r.ok && !r.active, "alpha whitespace + bad geometry -> no-op");
+
+    // different geometry: L=2, H=8 -> per-head 8, full 16
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("2.0", 8)).c_str(), 2, 8);
+    check(r.ok && r.active && r.values.size() == 16 && r.values[0] == 2.0f &&
+          r.values[8] == 2.0f && r.values[15] == 2.0f, "alpha L2H8 broadcast to 16");
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("1.0", 8)).c_str(), 2, 8);
+    check(r.ok && !r.active && r.values.empty(), "alpha L2H8 all-ones -> no-op");
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("3.0", 16)).c_str(), 2, 8);
+    check(r.ok && r.active && r.values.size() == 16, "alpha L2H8 full-count 16 accepted");
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("2.0", 9)).c_str(), 2, 8);
+    check(!r.ok, "alpha L2H8 rejects count 9");
+    // L=1, H=16 -> per-head count == full count == 16
+    r = hs::parse_dsa_per_head_alpha(join_csv(repeat_tok("2.0", 16)).c_str(), 1, 16);
+    check(r.ok && r.active && r.values.size() == 16, "alpha L1H16 count-16 accepted");
+}
+
+// ============================================================================
+// resolve_http_payload_max_bytes
+// ============================================================================
+static void test_resolve_http_payload_max_bytes() {
+    const size_t MiB = 1024ULL * 1024ULL;
+    check(hs::resolve_http_payload_max_bytes(nullptr) == 64 * MiB, "http nullptr -> 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("") == 64 * MiB, "http '' -> 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("128") == 128 * MiB, "http '128' -> 128 MiB");
+    check(hs::resolve_http_payload_max_bytes("256") == 256 * MiB, "http '256' -> 256 MiB");
+    check(hs::resolve_http_payload_max_bytes("1") == 64 * MiB, "http '1' -> clamp low 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("63") == 64 * MiB, "http '63' -> clamp low 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("64") == 64 * MiB, "http '64' -> 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("512") == 512 * MiB, "http '512' -> 512 MiB");
+    check(hs::resolve_http_payload_max_bytes("513") == 512 * MiB, "http '513' -> clamp high 512 MiB");
+    check(hs::resolve_http_payload_max_bytes("9999") == 512 * MiB, "http '9999' -> clamp high 512 MiB");
+    check(hs::resolve_http_payload_max_bytes("abc") == 64 * MiB, "http 'abc' -> 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("x12") == 64 * MiB, "http 'x12' -> 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("0") == 64 * MiB, "http '0' -> 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("-5") == 64 * MiB, "http '-5' -> 64 MiB");
+    check(hs::resolve_http_payload_max_bytes("99999999999999999999999") == 64 * MiB,
+          "http ERANGE overflow -> 64 MiB");
+}
+
+// ============================================================================
+// plan_prefix_capture_guard
+// ============================================================================
+static void test_plan_prefix_capture_guard() {
+    // zero payload -> no capture, truncate iff disk spill disabled
+    auto p = hs::plan_prefix_capture_guard(1000, 0, false);
+    check(p.max_ram_blocks == 0 && p.capture_batch_blocks == 0 && p.truncate_to_ram_cap,
+          "guard payload=0 spill=off -> 0/0/truncate");
+    p = hs::plan_prefix_capture_guard(1000, 0, true);
+    check(p.max_ram_blocks == 0 && p.capture_batch_blocks == 0 && !p.truncate_to_ram_cap,
+          "guard payload=0 spill=on -> 0/0/no-truncate");
+
+    // budget < payload -> no capture
+    p = hs::plan_prefix_capture_guard(100, 200, false);
+    check(p.max_ram_blocks == 0 && p.capture_batch_blocks == 0 && p.truncate_to_ram_cap,
+          "guard budget<payload spill=off -> 0/0/truncate");
+    p = hs::plan_prefix_capture_guard(100, 200, true);
+    check(p.max_ram_blocks == 0 && p.capture_batch_blocks == 0 && !p.truncate_to_ram_cap,
+          "guard budget<payload spill=on -> 0/0/no-truncate");
+    p = hs::plan_prefix_capture_guard(0, 1000, false);
+    check(p.max_ram_blocks == 0 && p.capture_batch_blocks == 0 && p.truncate_to_ram_cap,
+          "guard budget=0 -> 0/0/truncate");
+
+    // exact 128-block budget -> batch capped at 128
+    p = hs::plan_prefix_capture_guard(128000, 1000, false);
+    check(p.max_ram_blocks == 128 && p.capture_batch_blocks == 128 && p.truncate_to_ram_cap,
+          "guard exact 128 blocks spill=off -> 128/128/truncate");
+    p = hs::plan_prefix_capture_guard(128000, 1000, true);
+    check(p.max_ram_blocks == 128 && p.capture_batch_blocks == 128 && !p.truncate_to_ram_cap,
+          "guard exact 128 blocks spill=on -> 128/128/no-truncate");
+
+    // huge budget (4 GiB / 1.5 MiB blocks) -> batch bounded at 128, >= 1
+    const size_t GiB4 = 4ULL << 30;   // 4,294,967,296
+    const size_t blk15 = 1572864;     // 1.5 MiB
+    p = hs::plan_prefix_capture_guard(GiB4, blk15, false);
+    check(p.max_ram_blocks == 2730, "guard 4GiB/1.5MiB -> max_ram_blocks == 2730");
+    check(p.capture_batch_blocks == 128, "guard 4GiB/1.5MiB -> batch capped at 128");
+    check(p.capture_batch_blocks >= 1, "guard batch >= 1");
+    check(p.truncate_to_ram_cap, "guard 4GiB spill=off -> truncate");
+    p = hs::plan_prefix_capture_guard(GiB4, blk15, true);
+    check(p.max_ram_blocks == 2730 && p.capture_batch_blocks == 128 && !p.truncate_to_ram_cap,
+          "guard 4GiB spill=on -> 2730/128/no-truncate");
+
+    // small budget (30 blocks) -> batch == 30
+    p = hs::plan_prefix_capture_guard(30000, 1000, false);
+    check(p.max_ram_blocks == 30 && p.capture_batch_blocks == 30 && p.truncate_to_ram_cap,
+          "guard 30 blocks spill=off -> 30/30/truncate");
+    p = hs::plan_prefix_capture_guard(30000, 1000, true);
+    check(p.max_ram_blocks == 30 && p.capture_batch_blocks == 30 && !p.truncate_to_ram_cap,
+          "guard 30 blocks spill=on -> 30/30/no-truncate");
+
+    // single-block budget
+    p = hs::plan_prefix_capture_guard(1000, 1000, false);
+    check(p.max_ram_blocks == 1 && p.capture_batch_blocks == 1 && p.truncate_to_ram_cap,
+          "guard 1 block spill=off -> 1/1/truncate");
+    p = hs::plan_prefix_capture_guard(1000, 1000, true);
+    check(p.max_ram_blocks == 1 && p.capture_batch_blocks == 1 && !p.truncate_to_ram_cap,
+          "guard 1 block spill=on -> 1/1/no-truncate");
+
+    // non-multiple budget floors
+    p = hs::plan_prefix_capture_guard(2500, 1000, false);
+    check(p.max_ram_blocks == 2 && p.capture_batch_blocks == 2,
+          "guard 2.5 blocks -> floors to 2/2");
+}
+
+int main() {
+    test_constants();
+    test_safe_arith();
+    test_addressing();
+    test_dsa_split_kv_range();
+    test_stream_index_key_blocks();
+    test_resolve_dsa_idx_host_policy();
+    test_resolve_max_pos_cap();
+    test_compute_longctx_memory_budget();
+    test_parse_dsa_per_head_alpha();
+    test_resolve_http_payload_max_bytes();
+    test_plan_prefix_capture_guard();
+
+    std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}

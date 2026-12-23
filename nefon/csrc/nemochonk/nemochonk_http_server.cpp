@@ -2,6 +2,7 @@
 #include "env_compat.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
+#include "nemochonk_1m_safety.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
 #ifndef NEFON_VERSION
@@ -3380,7 +3381,9 @@ void NemoChonkHttpServer::run() {
     svr.set_read_timeout(600, 0);
     svr.set_write_timeout(600, 0);
     svr.set_keep_alive_max_count(128);
-    svr.set_payload_max_length(64 * 1024 * 1024);
+    const size_t http_payload_max_bytes =
+        resolve_http_payload_max_bytes(hf::env::get("NEFON_HTTP_MAX_PAYLOAD_MIB"));
+    svr.set_payload_max_length(http_payload_max_bytes);
     const size_t http_threads = parse_http_thread_count();
     svr.new_task_queue = [http_threads] { return new httplib::ThreadPool(http_threads); };
     live_monitor_.set_max_context(static_cast<size_t>(std::max(0, effective_max_ctx())));
